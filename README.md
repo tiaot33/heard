@@ -8,15 +8,17 @@
 heard/
 ├── AGENTS.md                 # 架构红线、技术约束与协作规范
 ├── docs/
-│   ├── background-handoff.md # 项目背景交接与已拍板决策
-│   ├── architecture.md       # 系统整体架构与低配 VPS 设计说明
-│   └── research/             # macOS/Windows 系统内录深度调研与核查
+│   ├── background-handoff.md        # 项目背景交接与已拍板决策
+│   ├── architecture.md              # 系统整体架构与低配 VPS 设计说明
+│   ├── local-infer-architecture.md  # 可选本地推理端（声纹等）架构与云端 API 评估
+│   └── research/                    # macOS/Windows 系统内录深度调研与核查
 ├── contracts/
 │   ├── ingest-meta.schema.json
 │   └── mcp-tools.md
 ├── apps/
-│   ├── recorder/             # Rust：电脑极简双轨内录器（只采不转写）
-│   └── hub/                  # Go：统一收件箱、云端处理流水线、SQLite 记忆库、MCP & CLI
+│   ├── recorder/                    # Rust：电脑极简双轨内录器（只采不转写）
+│   ├── server/                      # Go：统一收件箱、云端处理流水线、SQLite 记忆库、MCP & CLI
+│   └── local-infer/                 # 可选：本地算力推理端（无状态 ONNX，首期跑声纹特征提取）
 └── packages/
     └── skill/                # 教 AI Agent 查记忆、看统计、提草稿的 SKILL.md
 ```

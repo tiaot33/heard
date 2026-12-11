@@ -10,11 +10,11 @@
 
 1. **采集端与处理端彻底解耦**：
    - `apps/recorder`（Rust）只做**电脑双轨录音 + 断电切片暂存 + 上传到收件箱**，严禁把转写、LLM、数据库或搜索引擎塞进电脑录音软件。
-   - `apps/recorder` 与 `apps/hub` 之间只通过标准契约（`POST /api/v1/ingest/upload` 或本地监控目录 + `contracts/ingest-meta.schema.json`）通信，绝不直接读写服务端数据库。
+   - `apps/recorder` 与 `apps/server` 之间只通过标准契约（`POST /api/v1/ingest/upload` 或本地监控目录 + `contracts/ingest-meta.schema.json`）通信，绝不直接读写服务端数据库。
    - 保持收件箱协议通用：后续任何外部录音豆导出文件、iPhone 语音备忘录、快捷指令上传或自研硬件都走同一个入口。
 2. **服务端纯接云端 API，面向低配 VPS（1C1G / 2C2G）极简部署**：
-   - `apps/hub`（Go）编译为单一静态二进制，内置 HTTP 收件箱、目录监听、异步处理流水线、MCP Server（stdio + Streamable HTTP）、CLI 与极薄 Web 管理页（`embed.FS`）。
-   - **不在 VPS 上跑本地 PyTorch / ASR / 声纹推理**：说话人分离、中文转写、向量 Embedding、AI 纪要与说话人姓名推断均调用云端 API。
+   - `apps/server`（Go）编译为单一静态二进制，内置 HTTP 收件箱、目录监听、异步处理流水线、MCP Server（stdio + Streamable HTTP）、CLI 与极薄 Web 管理页（`embed.FS`）。
+   - **不在 VPS 上跑本地 PyTorch / ASR / 声纹推理**：说话人分离、中文转写、向量 Embedding、AI 纪要与说话人姓名推断均调用云端 API；如需跨场声纹等本地模型推理，通过独立无状态的 `apps/local-infer` 外挂接入。
    - **零外部中间件**：使用单文件 **SQLite（WAL 模式）** 存结构化数据 + **FTS5 中文全文索引** + **向量字节块（BLOB）**，语义检索在 Go 进程内按需过滤后做内存余弦计算（个人年量级 3~5 万切片，内存几十 MB、耗时 5~15 ms），不引入 PostgreSQL / Redis / Milvus / Qdrant。
 3. **不篡改原始逐字稿**：
    - 外部 Agent 建议修改纪要、标题或说话人真实姓名时，通过 `propose_edit` 生成待审草稿（含 diff），经人确认后再应用。
@@ -28,10 +28,11 @@
   - Windows 进程内录：`wasapi-rs`（MIT）
   - 本地麦克风：`cpal`（Apache-2.0，Windows 必须使用 2026-06+ 修复版）
   - 音频切片压缩：`Opus`（BSD）或无损 WAV（避开 LGPL 的 MP3 编码器）
-- **服务端 & AI 接入层 (`apps/hub`)**：**Go**
+- **服务端 & AI 接入层 (`apps/server`)**：**Go**
   - 单文件 SQLite（优先纯 Go `modernc.org/sqlite` 避免跨平台 CGO 负担，确认启用 FTS5）
   - 可选依赖系统 `ffmpeg` 用于立体声拆单声道/轻量转码
   - MCP Server + CLI + 极薄管理台
+- **可选本地算力推理端 (`apps/local-infer`)**：**Python / ONNX Runtime**（`sherpa-onnx` + `Silero VAD` + `3D-Speaker` / `WeSpeaker`，Apache-2.0 / MIT，免 PyTorch，纯无状态推理）
 - **开源许可证红线**：全栈坚持商用友好的 **MIT / Apache-2.0 / BSD**，严禁引入 GPL-3.0 强传染依赖（如 `librepods`、`MagicPodsCore`）或 LGPL 编码器。
 
 ---
@@ -60,10 +61,12 @@
 - `AGENTS.md`：本文件，架构红线与协作规范。
 - `docs/background-handoff.md`：从前期调研与讨论带入的完整背景交接、已拍板决策与待确认项。
 - `docs/architecture.md`：整体四层架构、数据流、云端处理流水线与低配 VPS 性能论证。
+- `docs/local-infer-architecture.md`：可选本地算力推理端（`apps/local-infer`）架构设计与云端声纹 API 评估。
 - `docs/research/desktop-meeting-audio-capture/`：macOS/Windows 电脑会议内录深度调研报告、独立核查（`verify.md`）与四个一手专题笔记（`notes/`）。
 - `contracts/`：前后端与 AI 工具契约（`ingest-meta.schema.json`、`mcp-tools.md`）。
 - `apps/recorder/`：Rust 电脑极简双轨内录器。
-- `apps/hub/`：Go 统一收件箱、云端转写/纪要流水线、SQLite 记忆与统计库、MCP/CLI 与极薄 Web 管理台。
+- `apps/server/`：Go 统一收件箱、云端转写/纪要流水线、SQLite 记忆与统计库、MCP/CLI 与极薄 Web 管理台。
+- `apps/local-infer/`：可选本地算力推理端（无状态 ONNX 推理，首期承载跨场声纹特征提取）。
 - `packages/skill/`：供外部 AI Agent 加载的 `SKILL.md`。
 
 ---

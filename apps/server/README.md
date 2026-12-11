@@ -1,4 +1,4 @@
-# apps/hub（Go 统一处理中心 & AI 接入层）
+# apps/server（Go 统一处理服务端 & AI 接入层）
 
 > 待初始化 Go Module。核心定位：**单体静态二进制 + 纯云端 API + 单文件 SQLite，低配 VPS（1C1G / 2C2G）常驻。**
 

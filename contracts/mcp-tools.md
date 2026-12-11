@@ -1,13 +1,13 @@
 # MCP 工具契约草案（`heard`）
 
-所有工具均由 `apps/hub`（Go）统一提供，同时支持：
+所有工具均由 `apps/server`（Go）统一提供，同时支持：
 * **本机部署**：`stdio` MCP
 * **云服务器部署**：`Streamable HTTP` MCP（Bearer Token 鉴权）
 * **CLI 同名能力**：`heard <subcommand> --json` 复用同一套 Service 逻辑
 
 ---
 
-## 一、记忆与统计中心工具（`apps/hub`）
+## 一、记忆与统计中心工具（`apps/server`）
 
 | 工具名 | 用途 | 关键输入参数 | 核心返回字段 |
 |---|---|---|---|

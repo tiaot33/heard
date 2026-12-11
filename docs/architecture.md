@@ -14,10 +14,10 @@ flowchart LR
     end
 
     subgraph S2["② 统一音频收件箱（Ingest）"]
-        Inbox["apps/hub（Go）收件箱入口<br>• HTTPS 上传 POST /api/v1/ingest/upload（带鉴权与幂等校验）<br>• 同步目录监控（WebDAV / Syncthing / 本地 inbox）"]
+        Inbox["apps/server（Go）收件箱入口<br>• HTTPS 上传 POST /api/v1/ingest/upload（带鉴权与幂等校验）<br>• 同步目录监控（WebDAV / Syncthing / 本地 inbox）"]
     end
 
-    subgraph S3["③ 统一处理与存储中心（apps/hub，Go 单体二进制）"]
+    subgraph S3["③ 统一处理与存储中心（apps/server，Go 单体二进制）"]
         Worker["自动化云端处理流水线<br>1. 原件归档与哈希去重<br>2. 跨设备时间轴重合合并<br>3. 双轨拆声道（左=[我] / 右→云端 ASR 说话人分离）<br>4. 云端中文 ASR 转写 + 云端 Embedding 切片<br>5. 统计指标聚合 + 云端 LLM 纪要 & 说话人姓名草稿"]
         Store[("单文件 SQLite（WAL）<br>• 会话 / 逐字稿 / 统计 / 草稿表<br>• FTS5 中文全文索引<br>• 向量 BLOB（Go 内存余弦检索）<br>+ 原始音频归档目录")]
     end
@@ -51,14 +51,14 @@ flowchart LR
    * **断网续传上传**：录完（或每切片/散会封存后）自动走 HTTPS 调用 `POST /api/v1/ingest/upload`，附带 `meta.json`（契约见 [contracts/ingest-meta.schema.json](../contracts/ingest-meta.schema.json)）；断网先存本地队列，联网续传，校验成功后按策略清理缓存。
 2. **可选本地控制面**：暴露极简本机 CLI/MCP（`recorder_status` / `recorder_start` / `recorder_stop`），与历史记忆库解耦。
 
-### ② 统一音频收件箱（`apps/hub` Ingest 模块，Go）
+### ② 统一音频收件箱（`apps/server` Ingest 模块，Go）
 
 电脑内录器和所有外部音频来源进**同一扇门**：
 
 * **HTTPS 上传接口**：`POST /api/v1/ingest/upload`（Bearer Token 鉴权，基于音频 SHA-256 哈希幂等去重，防重复扣云端转写费）。支持电脑内录器直传，也支持手机快捷指令一键分享上传。
 * **同步目录监听**：监控配置的 `inbox/` 目录（可对接 iCloud / Syncthing / WebDAV），丢入 WAV / M4A / MP3 / Opus 文件自动收走、按文件时间或元数据补齐 `recorded_at`，处理完成后归档。
 
-### ③ 统一处理与存储中心（`apps/hub`，Go 单体二进制 + 纯云端 API）
+### ③ 统一处理与存储中心（`apps/server`，Go 单体二进制 + 纯云端 API）
 
 ```mermaid
 flowchart TD
@@ -66,10 +66,12 @@ flowchart TD
     S1 --> S2["2. 跨设备时间轴重合合并<br>同一时段若既有电脑双轨又有外部录音：<br>合并为同一会话，优先电脑双轨为主轨，外部录音存为备份轨"]
     S2 --> S3{"3. 声道与说话人处理"}
     S3 -->|"电脑双轨（左=我 / 右=远端）"| Dual["左轨直接标 [我] 送云端 ASR<br>右轨送云端 ASR（开启云端说话人分离 → spk_0 / spk_1）<br>按时间戳合并成统一对话流"]
-    S3 -->|"外部单轨（录音豆 / 语音备忘录）"| Mono["直接送云端 ASR（开启云端说话人分离）<br>后续按需接云端声纹比对或可选外挂 Worker 认出 [我]"]
+    S3 -->|"外部单轨（录音豆 / 语音备忘录）"| Mono["直接送云端 ASR（开启云端说话人分离）<br>后续按需接云端声纹比对或可选 apps/local-infer 认出 [我]"]
     Dual & Mono --> S4["4. 切片 + 云端 Embedding + 统计聚合<br>• 按 300~500 字切语义块，调云端 Embedding API<br>• 计算时长、发言占比、来源分布、互动轮次"]
     S4 --> S5["5. 云端 LLM 纪要 & 说话人姓名草稿<br>• 生成摘要 / 结论 / 待办 / 话题标签<br>• 根据称呼上下文推断 spk_1 真实姓名（写入待审草稿）<br>• 全部写入单文件 SQLite（表 + FTS5 + 向量 BLOB）"]
 ```
+
+> 可选的跨场声纹识别与本地推理扩展设计（含云端声纹 API 与 `apps/local-infer` 对比评估、Pull 任务队列契约、SQLite 向量表与防漂移机制）详见 [docs/local-infer-architecture.md](local-infer-architecture.md)。
 
 #### 为什么一台 1C1G / 2C2G 便宜 VPS 就能轻松跑稳？
 * **零本地神经网络推理**：ASR、说话人分离、Embedding、LLM 全部外包给云端按量计费 API，Go 服务端几乎只做网络 I/O 和 JSON 编排（仅在云端 ASR 不支持立体声输入时，调系统 `ffmpeg` 做秒级左右声道拆分）。
@@ -95,7 +97,8 @@ flowchart TD
 | 模块 | 直接复用组件 | 自己写的核心部分 |
 |---|---|---|
 | **电脑内录器 (`apps/recorder`, Rust)** | `cidre` (MIT)、`wasapi-rs` (MIT)、`cpal` 2026-06+ (Apache-2.0)、`Opus` (BSD) | 双轨采集封装、进程黑名单、macOS 蓝牙断流 Watchdog & 采样率防护、Windows 通信流自动降级、国内会议进程检测 + 10 秒预录、60 秒切片与断网上传队列 |
-| **服务端与接入层 (`apps/hub`, Go)** | 纯 Go SQLite（`modernc.org/sqlite`，BSD/MIT，含 FTS5）、官方 Go MCP SDK（MIT）、系统 `ffmpeg`（仅 CLI 进程调用拆声道，不静态链接） | HTTP/目录收件箱与哈希幂等、跨设备时间轴合并、可插拔云端 ASR/LLM/Embedding Provider 接口、统计聚合、SQLite + 内存余弦混合检索、MCP/CLI/草稿审核流、极薄管理页 |
+| **服务端与接入层 (`apps/server`, Go)** | 纯 Go SQLite（`modernc.org/sqlite`，BSD/MIT，含 FTS5）、官方 Go MCP SDK（MIT）、系统 `ffmpeg`（仅 CLI 进程调用拆声道，不静态链接） | HTTP/目录收件箱与哈希幂等、跨设备时间轴合并、可插拔云端 ASR/LLM/Embedding Provider 接口、统计聚合、SQLite + 内存余弦混合检索、MCP/CLI/草稿审核流、极薄管理页 |
+| **可选本地推理端 (`apps/local-infer`, Python/ONNX)** | `sherpa-onnx` (Apache-2.0)、`ONNX Runtime` (MIT)、`Silero VAD` (MIT)、`3D-Speaker CAM++ / ERes2Net` (Apache-2.0) | 无状态音频推理节点（Pull 队列客户端、VAD 有效语音过滤、声纹向量提取与质量打分） |
 | **Agent Skill (`packages/skill`)** | Markdown 规范 | `SKILL.md` 工具使用守则与引用规范 |
 
 ---

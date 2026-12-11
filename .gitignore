@@ -12,7 +12,7 @@ Thumbs.db
 !.env.example
 
 # Go
-/apps/hub/bin/
+/apps/server/bin/
 *.exe
 *.out
 coverage.txt
