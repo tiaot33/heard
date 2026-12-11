@@ -1,0 +1,74 @@
+# AGENTS.md — heard
+
+`heard` 是一套**个人全场景语音记忆系统**：用极简电脑双轨内录器采集会议声音，经由统一音频收件箱汇聚到轻量 Go 服务端完成云端转写、说话人归类、统计分析与 AI 纪要，最终通过 MCP / CLI / SDK + `SKILL.md` 开放给个人 AI 使用。
+
+> **新会话交接必读**：本项目从 `/Users/dur/code/airpods-record` 的路线 B 方案独立拆出（不含硬件录音豆研发）。开始设计或写代码前，请先阅读 [docs/background-handoff.md](docs/background-handoff.md) 和 [docs/architecture.md](docs/architecture.md)。
+
+---
+
+## 1. 核心架构原则与模块边界（不可破坏）
+
+1. **采集端与处理端彻底解耦**：
+   - `apps/recorder`（Rust）只做**电脑双轨录音 + 断电切片暂存 + 上传到收件箱**，严禁把转写、LLM、数据库或搜索引擎塞进电脑录音软件。
+   - `apps/recorder` 与 `apps/hub` 之间只通过标准契约（`POST /api/v1/ingest/upload` 或本地监控目录 + `contracts/ingest-meta.schema.json`）通信，绝不直接读写服务端数据库。
+   - 保持收件箱协议通用：后续任何外部录音豆导出文件、iPhone 语音备忘录、快捷指令上传或自研硬件都走同一个入口。
+2. **服务端纯接云端 API，面向低配 VPS（1C1G / 2C2G）极简部署**：
+   - `apps/hub`（Go）编译为单一静态二进制，内置 HTTP 收件箱、目录监听、异步处理流水线、MCP Server（stdio + Streamable HTTP）、CLI 与极薄 Web 管理页（`embed.FS`）。
+   - **不在 VPS 上跑本地 PyTorch / ASR / 声纹推理**：说话人分离、中文转写、向量 Embedding、AI 纪要与说话人姓名推断均调用云端 API。
+   - **零外部中间件**：使用单文件 **SQLite（WAL 模式）** 存结构化数据 + **FTS5 中文全文索引** + **向量字节块（BLOB）**，语义检索在 Go 进程内按需过滤后做内存余弦计算（个人年量级 3~5 万切片，内存几十 MB、耗时 5~15 ms），不引入 PostgreSQL / Redis / Milvus / Qdrant。
+3. **不篡改原始逐字稿**：
+   - 外部 Agent 建议修改纪要、标题或说话人真实姓名时，通过 `propose_edit` 生成待审草稿（含 diff），经人确认后再应用。
+
+---
+
+## 2. 技术栈约定
+
+- **本地电脑采集端 (`apps/recorder`)**：**Rust**
+  - macOS 系统内录：`cidre`（MIT，CoreAudio Process Tap）
+  - Windows 进程内录：`wasapi-rs`（MIT）
+  - 本地麦克风：`cpal`（Apache-2.0，Windows 必须使用 2026-06+ 修复版）
+  - 音频切片压缩：`Opus`（BSD）或无损 WAV（避开 LGPL 的 MP3 编码器）
+- **服务端 & AI 接入层 (`apps/hub`)**：**Go**
+  - 单文件 SQLite（优先纯 Go `modernc.org/sqlite` 避免跨平台 CGO 负担，确认启用 FTS5）
+  - 可选依赖系统 `ffmpeg` 用于立体声拆单声道/轻量转码
+  - MCP Server + CLI + 极薄管理台
+- **开源许可证红线**：全栈坚持商用友好的 **MIT / Apache-2.0 / BSD**，严禁引入 GPL-3.0 强传染依赖（如 `librepods`、`MagicPodsCore`）或 LGPL 编码器。
+
+---
+
+## 3. 电脑端内录硬性技术红线（动手前必看）
+
+完整一手证据与交叉核查见 [docs/research/desktop-meeting-audio-capture/report.md](docs/research/desktop-meeting-audio-capture/report.md) 与 [verify.md](docs/research/desktop-meeting-audio-capture/verify.md)：
+
+1. **macOS 走 CoreAudio Process Tap（系统基线 ≥ 14.4），彻底放弃 ScreenCaptureKit 与虚拟声卡**：
+   - 必须**非沙盒 + Developer ID 公证直发**（不上 Mac App Store）。
+   - **严禁同进程开启 Apple VPIO**（会静默破坏 Process Tap 并导致会议软件麦克风异常）。
+   - 空闲时必须销毁 Tap 以熄灭菜单栏紫色录音指示灯。
+   - **戴 AirPods / 蓝牙耳机必配断流 Watchdog**：切通话模式（HFP）或通话中按音量键都可能静默卡死 Tap，监测无回调或全零 2~5 秒自动重建；且不能盲信 `kAudioTapPropertyFormat`，防止采样率漂移导致录音变“2 倍速花栗鼠”。
+2. **Windows 必须实现“Process Loopback 为主 + 设备级 Loopback 自动降级”**：
+   - 常规走 Process Loopback（支持按进程黑名单排除音乐/视频，且绕过蓝牙 HFP Bypass 吐 0 字节缺陷）。
+   - 应对 Windows 静默吞掉 `AudioCategory_Communications`（如 New Teams 桌面端人声全静音）的系统 Bug：检测到目标会议活跃却录不到有效音频时，自动降级到设备级 Loopback。
+   - 采集本地麦克风时**严禁传 `AUTOCONVERTPCM`**（否则 Win11 24H2/25H2 会静默衰减 -82 dB）。
+3. **默认策略与已知盲区**：
+   - 电脑端默认**全局系统内录 + 黑名单排除**（屏蔽音乐、视频等娱乐进程），物理双轨：**左声道 = 我（本地麦），右声道 = 远端会议声音**；带 10 秒内存预录，每 60 秒切片落盘防断电丢稿。
+   - 诚实接受盲区：手机戴耳机通话/微信语音无法由电脑端覆盖（靠外部导入）；同一浏览器多标签页声音在系统层混在一起无法按标签页分离。
+
+---
+
+## 4. 仓库目录结构
+
+- `AGENTS.md`：本文件，架构红线与协作规范。
+- `docs/background-handoff.md`：从前期调研与讨论带入的完整背景交接、已拍板决策与待确认项。
+- `docs/architecture.md`：整体四层架构、数据流、云端处理流水线与低配 VPS 性能论证。
+- `docs/research/desktop-meeting-audio-capture/`：macOS/Windows 电脑会议内录深度调研报告、独立核查（`verify.md`）与四个一手专题笔记（`notes/`）。
+- `contracts/`：前后端与 AI 工具契约（`ingest-meta.schema.json`、`mcp-tools.md`）。
+- `apps/recorder/`：Rust 电脑极简双轨内录器。
+- `apps/hub/`：Go 统一收件箱、云端转写/纪要流水线、SQLite 记忆与统计库、MCP/CLI 与极薄 Web 管理台。
+- `packages/skill/`：供外部 AI Agent 加载的 `SKILL.md`。
+
+---
+
+## 5. 写作与沟通约定
+
+- 面向人类阅读的文档默认使用**简明中文**：先给结论、少堆缩写术语、诚实写明限制与代价。
+- 除非用户明确要求，不在方案文档里主动塞排期或甘特图。

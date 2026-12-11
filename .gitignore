@@ -1,0 +1,34 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Env & Secrets
+.env
+.env.*
+!.env.example
+
+# Go
+/apps/hub/bin/
+*.exe
+*.out
+coverage.txt
+
+# Rust
+/apps/recorder/target/
+
+# Local runtime data & audio
+*.db
+*.db-wal
+*.db-shm
+*.wav
+*.opus
+*.ogg
+*.m4a
+*.mp3
+data/
+inbox/
+tmp/

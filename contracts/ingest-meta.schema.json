@@ -1,0 +1,98 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://heard.local/contracts/ingest-meta.schema.json",
+  "title": "Heard Audio Ingest Metadata",
+  "description": "Standard metadata accompanying every audio upload or inbox drop from apps/recorder or external sources.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "source_type",
+    "channel_layout",
+    "started_at",
+    "sha256"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "session_client_id": {
+      "type": "string",
+      "description": "Client-generated UUID grouping multiple 60s chunks belonging to the same recording session."
+    },
+    "chunk_index": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Zero-based chunk sequence number within a session; omit or 0 for single-file uploads."
+    },
+    "is_final_chunk": {
+      "type": "boolean",
+      "default": true,
+      "description": "True when this file completes the recording session."
+    },
+    "source_type": {
+      "type": "string",
+      "enum": [
+        "desktop_macos",
+        "desktop_windows",
+        "offline_bean",
+        "phone_memo",
+        "phone_call",
+        "manual_import"
+      ]
+    },
+    "source_app": {
+      "type": "string",
+      "description": "Detected meeting app or label, e.g. 'tencent_meeting', 'feishu', 'dingtalk', 'wechat', 'zoom', 'teams', 'browser', 'unknown'."
+    },
+    "device_name": {
+      "type": "string",
+      "description": "Optional hostname or device identifier."
+    },
+    "channel_layout": {
+      "type": "string",
+      "enum": [
+        "dual_me_remote",
+        "mono_mixed",
+        "stereo_mixed"
+      ],
+      "description": "dual_me_remote: left channel = local mic ([我]), right channel = remote system audio."
+    },
+    "sample_rate_hz": {
+      "type": "integer",
+      "minimum": 8000
+    },
+    "codec": {
+      "type": "string",
+      "enum": ["wav", "opus", "ogg_opus", "m4a", "mp3", "flac"]
+    },
+    "started_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 recording start timestamp (with timezone)."
+    },
+    "ended_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 recording end timestamp (with timezone)."
+    },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "Hex-encoded SHA-256 of the audio payload for idempotent deduplication."
+    },
+    "title_hint": {
+      "type": "string",
+      "description": "Optional meeting title or user note."
+    },
+    "tags": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  },
+  "additionalProperties": false
+}
