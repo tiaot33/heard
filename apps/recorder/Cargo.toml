@@ -1,0 +1,23 @@
+[package]
+name = "heard-recorder"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Minimal dual-track meeting audio recorder for heard"
+
+[[bin]]
+name = "heard-recorder"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+cpal = "0.18.2"
+ctrlc = { version = "3.5.4", features = ["termination"] }
+hound = "3.5.1"
+libc = "0.2"
+ringbuf = "0.6.0"
+thiserror = "2.0.21"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cidre = { version = "0.30.1", default-features = false, features = ["core_audio", "macos_14_4"] }
