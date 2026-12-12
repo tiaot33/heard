@@ -92,6 +92,32 @@
     "tags": {
       "type": "array",
       "items": { "type": "string" }
+    },
+    "external_source": {
+      "type": "string",
+      "description": "Optional pull-sync source adapter name (e.g. 'plaud', 'anker_work')."
+    },
+    "external_id": {
+      "type": "string",
+      "description": "Optional external recording identifier within external_source."
+    }
+  },
+  "if": {
+    "required": ["external_id"],
+    "properties": {
+      "external_id": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  },
+  "then": {
+    "required": ["external_source"],
+    "properties": {
+      "external_source": {
+        "type": "string",
+        "pattern": "\\S"
+      }
     }
   },
   "additionalProperties": false
