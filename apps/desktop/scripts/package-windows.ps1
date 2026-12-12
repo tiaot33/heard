@@ -1,5 +1,7 @@
 Param(
     [string]$OutputDir = "",
+    [string]$Target = "x86_64-pc-windows-msvc",
+    [string]$BinaryPath = "",
     [switch]$SkipBuild,
     [switch]$Zip
 )
@@ -7,35 +9,67 @@ Param(
 $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$DesktopDir = Resolve-Path (Join-Path $ScriptDir "..")
+$DesktopDir = (Resolve-Path -LiteralPath (Join-Path $ScriptDir "..")).Path
+$ManifestPath = Join-Path $DesktopDir "Cargo.toml"
+
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
     $OutputDir = Join-Path $DesktopDir "dist"
 }
+New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
+$ResolvedOutputDir = (Resolve-Path -LiteralPath $OutputDir).Path
+
+$ReleaseExe = $BinaryPath
 
 if (-not $SkipBuild) {
-    Write-Host "Building heard-desktop (release) for Windows..."
+    Write-Host "Building heard-desktop (release, locked, target=$Target) for Windows..."
     # Required by longbridge/nsh Windows bindings compilation (deep Win32/D2D type graph).
     $env:RUST_MIN_STACK = "268435456"
-    cargo build --release --manifest-path (Join-Path $DesktopDir "Cargo.toml")
+    $BuildOutput = & cargo build --release --locked --target $Target --manifest-path $ManifestPath --message-format=json-render-diagnostics
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }
+    if ([string]::IsNullOrWhiteSpace($ReleaseExe)) {
+        foreach ($line in $BuildOutput) {
+            if ($line -and $line.TrimStart().StartsWith("{")) {
+                try {
+                    $msg = $line | ConvertFrom-Json
+                    if (
+                        $msg.reason -eq "compiler-artifact" -and
+                        $msg.target.name -eq "heard-desktop" -and
+                        ($msg.target.kind -contains "bin") -and
+                        -not [string]::IsNullOrWhiteSpace($msg.executable)
+                    ) {
+                        $ReleaseExe = $msg.executable
+                    }
+                } catch {
+                    # Ignore non-JSON diagnostic lines.
+                }
+            }
+        }
+    }
+} elseif ([string]::IsNullOrWhiteSpace($ReleaseExe)) {
+    $MetaJson = & cargo metadata --no-deps --format-version 1 --manifest-path $ManifestPath | ConvertFrom-Json
+    $ReleaseExe = Join-Path $MetaJson.target_directory (Join-Path $Target "release\heard-desktop.exe")
 }
 
-$ReleaseExe = Join-Path $DesktopDir "target\release\heard-desktop.exe"
-if (-not (Test-Path $ReleaseExe)) {
+if ([string]::IsNullOrWhiteSpace($ReleaseExe) -or -not (Test-Path -LiteralPath $ReleaseExe -PathType Leaf)) {
     throw "Release binary not found at $ReleaseExe"
 }
 
-$BundleDir = Join-Path $OutputDir "Heard-windows-x64"
-if (Test-Path $BundleDir) {
-    Remove-Item -Recurse -Force $BundleDir
+$BundleName = "Heard-windows-x64"
+$BundleDir = Join-Path $ResolvedOutputDir $BundleName
+$ParentOfBundle = Split-Path -Parent $BundleDir
+if ($ParentOfBundle -ne $ResolvedOutputDir) {
+    throw "Refusing to write outside OutputDir: $BundleDir"
 }
-New-Item -ItemType Directory -Force -Path $BundleDir | Out-Null
 
-Copy-Item -Path $ReleaseExe -Destination (Join-Path $BundleDir "heard-desktop.exe") -Force
+$StagingDir = Join-Path $ResolvedOutputDir (".staging-$BundleName-" + [System.Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $StagingDir | Out-Null
 
-$ReadmeContent = @"
+try {
+    Copy-Item -LiteralPath $ReleaseExe -Destination (Join-Path $StagingDir "heard-desktop.exe") -Force
+
+    $ReadmeContent = @"
 Heard Desktop (Windows x64)
 ===========================
 
@@ -49,20 +83,32 @@ Run:
 
 Audio Capture Notes:
 - Uses WASAPI Process Loopback by default and automatically falls back to Device Loopback for AudioCategory_Communications clients (such as New Teams).
-- If an extreme loopback conflict (Communications + Bluetooth HFP) causes silent remote audio, Heard surfaces an alert in the tray and Settings window.
+- Process Loopback excludes one active blacklisted process tree at a time; Device Loopback fallback captures the full output mix.
+- If an extreme loopback conflict (Communications + Bluetooth HFP) causes silent remote audio, Heard surfaces a native notification and alert banner in the tray and Settings window.
 "@
-Set-Content -Path (Join-Path $BundleDir "README.txt") -Value $ReadmeContent -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $StagingDir "README.txt") -Value $ReadmeContent -Encoding UTF8
 
-$ExeSize = (Get-Item (Join-Path $BundleDir "heard-desktop.exe")).Length
+    if (Test-Path -LiteralPath $BundleDir) {
+        Remove-Item -LiteralPath $BundleDir -Recurse -Force
+    }
+    Move-Item -LiteralPath $StagingDir -Destination $BundleDir
+} finally {
+    if (Test-Path -LiteralPath $StagingDir) {
+        Remove-Item -LiteralPath $StagingDir -Recurse -Force
+    }
+}
+
+$ExeSize = (Get-Item -LiteralPath (Join-Path $BundleDir "heard-desktop.exe")).Length
 Write-Host "Packaged: $BundleDir"
+Write-Host "source_binary=$ReleaseExe"
 Write-Host "binary_bytes=$ExeSize"
 
 if ($Zip) {
-    $ZipPath = Join-Path $OutputDir "Heard-windows-x64.zip"
-    if (Test-Path $ZipPath) {
-        Remove-Item -Force $ZipPath
+    $ZipPath = Join-Path $ResolvedOutputDir "$BundleName.zip"
+    if (Test-Path -LiteralPath $ZipPath) {
+        Remove-Item -LiteralPath $ZipPath -Force
     }
-    Compress-Archive -Path $BundleDir -DestinationPath $ZipPath -Force
-    $ZipSize = (Get-Item $ZipPath).Length
+    Compress-Archive -LiteralPath $BundleDir -DestinationPath $ZipPath -Force
+    $ZipSize = (Get-Item -LiteralPath $ZipPath).Length
     Write-Host "archive=$ZipPath ($ZipSize bytes)"
 }
