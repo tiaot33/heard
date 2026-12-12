@@ -35,47 +35,70 @@ fn validate_server_id(raw: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
-/// Redacts credential-like fragments (e.g. legacy `Bearer <token>` or `Authorization:` values)
-/// when displaying persisted `last_error` strings.
-pub fn redact_sensitive_error_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while !rest.is_empty() {
-        let lower = rest.to_ascii_lowercase();
-        let next_bearer = lower.find("bearer ");
-        let next_auth = lower.find("authorization:");
-        let match_pos = match (next_bearer, next_auth) {
-            (Some(a), Some(b)) => Some((a.min(b), a <= b)),
-            (Some(a), None) => Some((a, true)),
-            (None, Some(b)) => Some((b, false)),
-            (None, None) => None,
-        };
-        let Some((pos, is_bearer)) = match_pos else {
-            out.push_str(rest);
-            break;
-        };
-        out.push_str(&rest[..pos]);
-        if is_bearer {
-            out.push_str("Bearer [REDACTED]");
-            let after_prefix = &rest[pos + "bearer ".len()..];
-            let skip_ws = after_prefix
-                .find(|c: char| !c.is_whitespace())
-                .unwrap_or(after_prefix.len());
-            let after_ws = &after_prefix[skip_ws..];
-            let token_end = after_ws
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | '}' | ';'))
-                .unwrap_or(after_ws.len());
-            rest = &after_ws[token_end..];
-        } else {
-            out.push_str("Authorization: [REDACTED]");
-            let after_prefix = &rest[pos + "authorization:".len()..];
-            let line_end = after_prefix
-                .find(['\n', '\r', '}', '"', ')'])
-                .unwrap_or(after_prefix.len());
-            rest = &after_prefix[line_end..];
-        }
+/// Maps any persisted `last_error` string (including legacy free-text entries) to a closed
+/// set of trusted error categories so untrusted server bodies or credentials are never echoed.
+pub fn classify_safe_error_summary(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("401") || lower.contains("unauthorized") || lower.contains("authentication error")
+    {
+        return "http_401_unauthorized".to_owned();
     }
-    out
+    if lower.contains("403") || lower.contains("forbidden") {
+        return "http_403_forbidden".to_owned();
+    }
+    if lower.contains("413") || lower.contains("payload too large") {
+        return "http_413_payload_too_large".to_owned();
+    }
+    if lower.contains("415") || lower.contains("unsupported media type") {
+        return "http_415_unsupported_media_type".to_owned();
+    }
+    if lower.contains("400") || lower.contains("bad request") {
+        return "http_400_bad_request".to_owned();
+    }
+    if lower.contains("422") || lower.contains("unprocessable") {
+        return "http_422_unprocessable_entity".to_owned();
+    }
+    if lower.contains("408") || lower.contains("request timeout") {
+        return "http_408_request_timeout".to_owned();
+    }
+    if lower.contains("429") || lower.contains("too many requests") {
+        return "http_429_too_many_requests".to_owned();
+    }
+    if lower.contains("http 5")
+        || lower.contains("server error")
+        || lower.contains("500")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+    {
+        return "http_5xx_server_error".to_owned();
+    }
+    if lower.contains("contradictory") || lower.contains("invalid or incomplete json") || lower.contains("missing or invalid session_id") {
+        return "invalid_server_response".to_owned();
+    }
+    if lower.contains("network")
+        || lower.contains("timed out")
+        || lower.contains("connection")
+        || lower.contains("broken pipe")
+        || lower.contains("tls")
+        || lower.contains("dns")
+    {
+        return "network_or_io_error".to_owned();
+    }
+    if lower.contains("audio") || lower.contains("meta.json") || lower.contains("sha256") {
+        return "local_audio_or_meta_error".to_owned();
+    }
+    if lower.contains("http ") {
+        return "http_status_error".to_owned();
+    }
+    "upload_error".to_owned()
+}
+
+fn format_upload_success_log(session_client_id: &str, deduplicated: bool) -> String {
+    let status = if deduplicated { 200 } else { 201 };
+    format!(
+        "uploader: uploaded session_client_id={session_client_id} http_status={status} deduplicated={deduplicated}"
+    )
 }
 
 #[derive(Clone)]
@@ -506,8 +529,8 @@ impl Uploader {
                         report.deduplicated += 1;
                     }
                     eprintln!(
-                        "uploader: uploaded session_client_id={} -> session_id={} job_id={} deduplicated={}",
-                        entry.session_client_id, resp.session_id, resp.job_id, resp.deduplicated
+                        "{}",
+                        format_upload_success_log(&entry.session_client_id, resp.deduplicated)
                     );
                 }
                 UploadAttemptOutcome::RetryableError {
@@ -1494,10 +1517,27 @@ mod tests {
             "echoed token must never be persisted to upload_state.json: {raw_state}"
         );
 
-        let legacy = format!("HTTP 401: Authorization: Bearer {secret}");
-        let redacted = redact_sensitive_error_text(&legacy);
-        assert!(!redacted.contains(secret));
-        assert!(redacted.contains("[REDACTED]"));
+        let legacy_bearer = format!("HTTP 401: Authorization: Bearer {secret}");
+        let legacy_json = format!("{{\"error\":\"fail\",\"auth_token\":\"{secret}\"}}");
+        let legacy_quoted = format!("\"Authorization\": \"Bearer {secret}\"");
+        for sample in [&legacy_bearer, &legacy_json, &legacy_quoted] {
+            let safe = classify_safe_error_summary(sample);
+            assert!(
+                !safe.contains(secret),
+                "safe error classification leaked secret: {safe}"
+            );
+        }
+        assert_eq!(
+            classify_safe_error_summary(&legacy_bearer),
+            "http_401_unauthorized"
+        );
+        assert_eq!(classify_safe_error_summary(&legacy_json), "upload_error");
+
+        // Success logs omit server-controlled session_id/job_id even if the server echoes a token.
+        let success_log = format_upload_success_log(&sid, false);
+        assert!(success_log.contains(&sid));
+        assert!(success_log.contains("http_status=201"));
+        assert!(!success_log.contains(secret));
 
         server.join().unwrap();
         let _ = fs::remove_dir_all(&data_dir);

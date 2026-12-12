@@ -205,6 +205,7 @@ fn main() -> Result<()> {
                 audio_codec,
             },
             install_signal_handler: true,
+            external_stop_flag: None,
         });
     }
 

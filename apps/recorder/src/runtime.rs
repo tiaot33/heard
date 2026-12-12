@@ -5,8 +5,8 @@ use crate::chunker::{self, StagedSessionForSeal};
 use crate::chunker::{ChunkedSessionConfig, RiffCapacityLimitError, recover_incomplete_sessions};
 #[cfg(target_os = "macos")]
 use crate::cli::{
-    self, ConfigDirLock, ConfigPatch, ConfigReloadEffects, ControlRequest, ControlResponse,
-    PreparedConfigReload, RecorderStatus, ResolvedRuntimeArgs,
+    self, ConfigDirLock, ConfigPatch, ConfigReloadEffects, ControlRequest, ControlRequestMeta,
+    ControlResponse, PreparedConfigReload, RecorderStatus, ResolvedRuntimeArgs,
     validate_blacklist_snapshot_ipc_bounds,
 };
 use crate::cli::{
@@ -177,6 +177,9 @@ pub struct RuntimeStartupArgs {
     pub no_default_blacklist: bool,
     pub overrides: DaemonCliOverrides,
     pub install_signal_handler: bool,
+    /// Optional caller-owned stop flag checked from the start of initialization so early
+    /// termination signals abort startup before binding or leaving control endpoints behind.
+    pub external_stop_flag: Option<Arc<AtomicBool>>,
 }
 
 impl fmt::Debug for RuntimeStartupArgs {
@@ -209,6 +212,7 @@ impl RuntimeStartupArgs {
             no_default_blacklist: false,
             overrides: DaemonCliOverrides::default(),
             install_signal_handler: false,
+            external_stop_flag: None,
         }
     }
 }
@@ -591,10 +595,13 @@ impl RecorderRuntime {
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub fn spawn(startup: RuntimeStartupArgs) -> Result<RecorderRuntimeHandle> {
+    pub fn spawn(mut startup: RuntimeStartupArgs) -> Result<RecorderRuntimeHandle> {
         let initial_cfg = RecorderConfig::load(&startup.data_dir).unwrap_or_default();
         let initial_snapshot = RuntimeStatusSnapshot::initial(&startup, &initial_cfg, false);
-        let stop_requested = Arc::new(AtomicBool::new(false));
+        let stop_requested = startup
+            .external_stop_flag
+            .take()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let shared = Arc::new(RuntimeShared {
             status: RwLock::new(initial_snapshot),
             listeners: Mutex::new(Vec::new()),
@@ -701,22 +708,26 @@ pub fn log_recovery_report(report: &chunker::RecoveryReport) {
 #[cfg(target_os = "macos")]
 fn probe_base_tap_api_available() -> bool {
     use std::ffi::{c_char, c_void};
+    use std::sync::OnceLock;
 
-    unsafe extern "C" {
-        fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
-        fn objc_getClass(name: *const c_char) -> *mut c_void;
-    }
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        unsafe extern "C" {
+            fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
+            fn objc_getClass(name: *const c_char) -> *mut c_void;
+        }
 
-    const RTLD_LAZY: i32 = 0x1;
-    // SAFETY: Passive read-only Objective-C runtime class lookup for `CATapDescription`
-    // (introduced in macOS 14.4 CoreAudio). Uses static NUL-terminated `c""` literals.
-    unsafe {
-        let _ = dlopen(
-            c"/System/Library/Frameworks/CoreAudio.framework/CoreAudio".as_ptr(),
-            RTLD_LAZY,
-        );
-        !objc_getClass(c"CATapDescription".as_ptr()).is_null()
-    }
+        const RTLD_LAZY: i32 = 0x1;
+        // SAFETY: Passive read-only Objective-C runtime class lookup for `CATapDescription`
+        // (introduced in macOS 14.4 CoreAudio). Cached in `OnceLock` so `dlopen` runs at most once.
+        unsafe {
+            let _ = dlopen(
+                c"/System/Library/Frameworks/CoreAudio.framework/CoreAudio".as_ptr(),
+                RTLD_LAZY,
+            );
+            !objc_getClass(c"CATapDescription".as_ptr()).is_null()
+        }
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -1868,6 +1879,7 @@ fn apply_macos_prepared_reload(
 fn handle_macos_control_request(
     req: ControlRequest,
     ctx: &mut MacosDaemonControlState<'_>,
+    ipc_meta: Option<&ControlRequestMeta>,
 ) -> ControlResponse {
     if ctx.stop_requested.load(Ordering::Acquire) && cli::is_mutating_control_request(&req) {
         return ControlResponse::err("daemon is shutting down");
@@ -1934,9 +1946,7 @@ fn handle_macos_control_request(
                         cap.session_client_id = Some(sid.clone());
                         cap.active_meeting_app = Some("manual".to_owned());
                         cap.manual_recording = true;
-                        cap.zero_alert_baseline_nonzero = None;
                         clear_alert(ctx.alerts, PlatformAlertKind::CaptureWarning);
-                        clear_alert(ctx.alerts, PlatformAlertKind::MacosTapAllZeroWarning);
                         return ControlResponse {
                             ok: true,
                             error: None,
@@ -2079,18 +2089,27 @@ fn handle_macos_control_request(
             apps,
             use_default_blacklist,
         } => {
-            let lock_deadline = Instant::now() + Duration::from_secs(5);
+            if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
+                return ControlResponse::err("blacklist update timed out or client disconnected");
+            }
+            let lock_deadline = ipc_meta
+                .map(|m| m.deadline)
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
+            let cancelled_flag = ipc_meta.map(|m| m.cancelled.as_ref());
             let _lock = match ConfigDirLock::acquire_cancellable(
                 &ctx.opts.data_dir,
                 lock_deadline,
                 ctx.stop_requested,
-                None,
+                cancelled_flag,
             ) {
                 Ok(l) => l,
                 Err(err) => {
                     return ControlResponse::err(format!("failed to lock config dir: {err:#}"));
                 }
             };
+            if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
+                return ControlResponse::err("blacklist update timed out or client disconnected");
+            }
             let mut disk_cfg = match RecorderConfig::load(&ctx.opts.data_dir) {
                 Ok(cfg) => cfg,
                 Err(err) => {
@@ -2113,6 +2132,9 @@ fn handle_macos_control_request(
             );
             if let Err(err) = validate_blacklist_snapshot_ipc_bounds(&snap) {
                 return ControlResponse::err(format!("{err:#}"));
+            }
+            if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
+                return ControlResponse::err("blacklist update timed out or client disconnected");
             }
             if let Err(err) = disk_cfg.save(&ctx.opts.data_dir) {
                 return ControlResponse::err(format!("failed to persist config.json: {err:#}"));
@@ -2151,18 +2173,27 @@ fn handle_macos_control_request(
             message: None,
         },
         ControlRequest::ConfigSet(patch) => {
-            let lock_deadline = Instant::now() + Duration::from_secs(5);
+            if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
+                return ControlResponse::err("config update timed out or client disconnected");
+            }
+            let lock_deadline = ipc_meta
+                .map(|m| m.deadline)
+                .unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
+            let cancelled_flag = ipc_meta.map(|m| m.cancelled.as_ref());
             let _lock = match ConfigDirLock::acquire_cancellable(
                 &ctx.opts.data_dir,
                 lock_deadline,
                 ctx.stop_requested,
-                None,
+                cancelled_flag,
             ) {
                 Ok(l) => l,
                 Err(err) => {
                     return ControlResponse::err(format!("failed to lock config dir: {err:#}"));
                 }
             };
+            if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
+                return ControlResponse::err("config update timed out or client disconnected");
+            }
             let prepared = match ctx.opts.runtime_cfg.prepare_live_patch(
                 &ctx.opts.data_dir,
                 &patch,
@@ -2174,6 +2205,9 @@ fn handle_macos_control_request(
                     return ControlResponse::err(format!("failed to update config: {err:#}"));
                 }
             };
+            if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
+                return ControlResponse::err("config update timed out or client disconnected");
+            }
             match apply_macos_prepared_reload(ctx, prepared, true, None) {
                 Ok(snapshot) => ControlResponse {
                     ok: true,
@@ -2224,8 +2258,11 @@ fn dispatch_macos_runtime_command(
                 let _ = reply.send(Err(anyhow::anyhow!("start request expired or cancelled")));
                 return false;
             }
-            let resp =
-                handle_macos_control_request(ControlRequest::Start { title_hint, tags }, ctx);
+            let resp = handle_macos_control_request(
+                ControlRequest::Start { title_hint, tags },
+                ctx,
+                None,
+            );
             let res = if resp.ok {
                 Ok(resp.session_client_id.unwrap_or_default())
             } else {
@@ -2241,7 +2278,7 @@ fn dispatch_macos_runtime_command(
                 let _ = reply.send(Err(anyhow::anyhow!("stop request expired or cancelled")));
                 return false;
             }
-            let resp = handle_macos_control_request(ControlRequest::Stop, ctx);
+            let resp = handle_macos_control_request(ControlRequest::Stop, ctx, None);
             *cached_outbox = ctx.outbox.summary().unwrap_or_default();
             *last_outbox_refresh = Instant::now();
             let res = if resp.ok {
@@ -2459,12 +2496,19 @@ fn run_macos_daemon_loop(
 
     let mut ready_tx = ready_tx;
     let init_res: Result<_> = (|| {
+        if stop_requested.load(Ordering::Acquire) {
+            bail!("startup cancelled by termination signal");
+        }
         let recovery = recover_incomplete_sessions(&startup.data_dir)?;
         log_recovery_report(&recovery);
 
-        let control_server = ControlServer::bind(&startup.data_dir)?;
         let runtime_cfg = {
-            let _lock = ConfigDirLock::acquire(&startup.data_dir)?;
+            let _lock = ConfigDirLock::acquire_cancellable(
+                &startup.data_dir,
+                Instant::now() + Duration::from_secs(3600),
+                &stop_requested,
+                None,
+            )?;
             let runtime = ResolvedRuntimeArgs::from_cli(
                 Some(startup.data_dir.clone()),
                 startup.server_url,
@@ -2473,6 +2517,10 @@ fn run_macos_daemon_loop(
             )?;
             DaemonRuntimeConfig::from_runtime(&runtime, startup.overrides)?
         };
+        if stop_requested.load(Ordering::Acquire) {
+            bail!("startup cancelled by termination signal");
+        }
+        let control_server = ControlServer::bind(&startup.data_dir)?;
         let end_grace_period =
             validate_positive_duration("end_grace_secs", runtime_cfg.effective.end_grace_secs)?;
         let detector_config = DetectorConfig {
@@ -2656,7 +2704,7 @@ fn run_macos_daemon_loop(
             break;
         }
 
-        control_server.poll_once(|req| {
+        control_server.poll_once_with_meta(|req, meta| {
             force_publish = true;
             let mut ctx = MacosDaemonControlState {
                 opts: &mut opts,
@@ -2671,7 +2719,7 @@ fn run_macos_daemon_loop(
                 stop_requested: &stop_requested,
                 alerts: &mut alerts,
             };
-            handle_macos_control_request(req, &mut ctx)
+            handle_macos_control_request(req, &mut ctx, Some(&meta))
         });
 
         let defer_standby_eval = state_machine.state() == RecorderState::StandbyPreRoll
@@ -2715,7 +2763,6 @@ fn run_macos_daemon_loop(
                                 cap.session_client_id = Some(sid.clone());
                                 cap.active_meeting_app = Some(app_id.as_str().to_owned());
                                 cap.manual_recording = false;
-                                cap.zero_alert_baseline_nonzero = None;
                                 clear_alert(&mut alerts, PlatformAlertKind::CaptureWarning);
                                 force_publish = true;
                                 eprintln!(
@@ -2881,7 +2928,7 @@ fn run_macos_daemon_loop(
             }
         }
 
-        // Only refresh UI outbox summary periodically when a desktop consumer is attached (P2-22).
+        // Only refresh UI outbox summary periodically when a desktop consumer is attached.
         if let Some(ref sh) = shared {
             let sealing_now = sealer.pending_count();
             if sealing_now != last_sealing_count {
@@ -2929,22 +2976,26 @@ fn run_macos_daemon_loop(
                 break;
             }
             let slice = remaining.min(Duration::from_millis(15));
-            let _ = control_server.poll_wait_cancellable(slice, &stop_requested, |req| {
-                let mut ctx = MacosDaemonControlState {
-                    opts: &mut opts,
-                    outbox: &outbox,
-                    blacklist: &mut blacklist,
-                    uploader: &mut uploader,
-                    sealer: &sealer,
-                    process_watcher: &process_watcher,
-                    meeting_detector: &mut meeting_detector,
-                    state_machine: &mut state_machine,
-                    active_capture: &mut active_capture,
-                    stop_requested: &stop_requested,
-                    alerts: &mut alerts,
-                };
-                handle_macos_control_request(req, &mut ctx)
-            });
+            let _ = control_server.poll_wait_cancellable_with_meta(
+                slice,
+                &stop_requested,
+                |req, meta| {
+                    let mut ctx = MacosDaemonControlState {
+                        opts: &mut opts,
+                        outbox: &outbox,
+                        blacklist: &mut blacklist,
+                        uploader: &mut uploader,
+                        sealer: &sealer,
+                        process_watcher: &process_watcher,
+                        meeting_detector: &mut meeting_detector,
+                        state_machine: &mut state_machine,
+                        active_capture: &mut active_capture,
+                        stop_requested: &stop_requested,
+                        alerts: &mut alerts,
+                    };
+                    handle_macos_control_request(req, &mut ctx, Some(&meta))
+                },
+            );
             if let Ok(cmd) = cmd_rx.try_recv() {
                 let mut ctx = MacosDaemonControlState {
                     opts: &mut opts,
@@ -3049,8 +3100,9 @@ pub mod windows_runtime {
     };
     use crate::cli::{
         self, ConfigDirLock, ConfigPatch, ConfigReloadEffects, ConfigSnapshot, ControlRequest,
-        ControlResponse, ControlServer, DaemonRuntimeConfig, PreparedConfigReload, RecorderConfig,
-        RecorderStatus, ResolvedRuntimeArgs, validate_blacklist_snapshot_ipc_bounds,
+        ControlRequestMeta, ControlResponse, ControlServer, DaemonRuntimeConfig,
+        PreparedConfigReload, RecorderConfig, RecorderStatus, ResolvedRuntimeArgs,
+        validate_blacklist_snapshot_ipc_bounds,
     };
     use crate::detect::DEFAULT_HAL_DEBOUNCE;
     use crate::detect::rules::{BlacklistConfig, DetectorConfig, MeetingDetector, MeetingEvent};
@@ -3699,8 +3751,7 @@ pub mod windows_runtime {
             ctx.meeting_detector.set_end_grace_period(dur);
         }
 
-        // Mirror macOS detector reset semantics (P2-20): clear sustained timer when auto-detect is disabled
-        // unless an active auto-detected recording is currently finishing.
+        // Clear sustained timer when auto-detect is disabled unless an auto-detected recording is finishing.
         let in_auto_recording = matches!(
             ctx.state_machine.state(),
             RecorderState::Recording | RecorderState::RecoveringTap
@@ -3759,6 +3810,7 @@ pub mod windows_runtime {
     fn handle_windows_daemon_control_request(
         req: ControlRequest,
         ctx: &mut WindowsDaemonControlState<'_>,
+        ipc_meta: Option<&ControlRequestMeta>,
     ) -> ControlResponse {
         if ctx.stop_requested.load(Ordering::Acquire) && cli::is_mutating_control_request(&req) {
             return ControlResponse::err("daemon is shutting down");
@@ -3985,18 +4037,31 @@ pub mod windows_runtime {
                 apps,
                 use_default_blacklist,
             } => {
-                let lock_deadline = Instant::now() + Duration::from_secs(5);
+                if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
+                    return ControlResponse::err(
+                        "blacklist update timed out or client disconnected",
+                    );
+                }
+                let lock_deadline = ipc_meta
+                    .map(|m| m.deadline)
+                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
+                let cancelled_flag = ipc_meta.map(|m| m.cancelled.as_ref());
                 let _lock = match ConfigDirLock::acquire_cancellable(
                     &ctx.opts.data_dir,
                     lock_deadline,
                     ctx.stop_requested,
-                    None,
+                    cancelled_flag,
                 ) {
                     Ok(l) => l,
                     Err(err) => {
                         return ControlResponse::err(format!("failed to lock config dir: {err:#}"));
                     }
                 };
+                if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
+                    return ControlResponse::err(
+                        "blacklist update timed out or client disconnected",
+                    );
+                }
                 let mut disk_cfg = match RecorderConfig::load(&ctx.opts.data_dir) {
                     Ok(cfg) => cfg,
                     Err(err) => {
@@ -4019,6 +4084,11 @@ pub mod windows_runtime {
                 );
                 if let Err(err) = validate_blacklist_snapshot_ipc_bounds(&snap) {
                     return ControlResponse::err(format!("{err:#}"));
+                }
+                if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
+                    return ControlResponse::err(
+                        "blacklist update timed out or client disconnected",
+                    );
                 }
                 if let Err(err) = disk_cfg.save(&ctx.opts.data_dir) {
                     return ControlResponse::err(format!("failed to persist config.json: {err:#}"));
@@ -4051,18 +4121,27 @@ pub mod windows_runtime {
                 message: None,
             },
             ControlRequest::ConfigSet(patch) => {
-                let lock_deadline = Instant::now() + Duration::from_secs(5);
+                if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
+                    return ControlResponse::err("config update timed out or client disconnected");
+                }
+                let lock_deadline = ipc_meta
+                    .map(|m| m.deadline)
+                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
+                let cancelled_flag = ipc_meta.map(|m| m.cancelled.as_ref());
                 let _lock = match ConfigDirLock::acquire_cancellable(
                     &ctx.opts.data_dir,
                     lock_deadline,
                     ctx.stop_requested,
-                    None,
+                    cancelled_flag,
                 ) {
                     Ok(l) => l,
                     Err(err) => {
                         return ControlResponse::err(format!("failed to lock config dir: {err:#}"));
                     }
                 };
+                if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
+                    return ControlResponse::err("config update timed out or client disconnected");
+                }
                 let prepared = match ctx.opts.runtime_cfg.prepare_live_patch(
                     &ctx.opts.data_dir,
                     &patch,
@@ -4074,6 +4153,9 @@ pub mod windows_runtime {
                         return ControlResponse::err(format!("failed to update config: {err:#}"));
                     }
                 };
+                if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
+                    return ControlResponse::err("config update timed out or client disconnected");
+                }
                 match apply_windows_prepared_reload(ctx, prepared, true, None) {
                     Ok(snapshot) => ControlResponse {
                         ok: true,
@@ -4110,6 +4192,7 @@ pub mod windows_runtime {
                 let resp = handle_windows_daemon_control_request(
                     ControlRequest::Start { title_hint, tags },
                     ctx,
+                    None,
                 );
                 let res = if resp.ok {
                     Ok(resp.session_client_id.unwrap_or_default())
@@ -4126,7 +4209,7 @@ pub mod windows_runtime {
                     let _ = reply.send(Err(anyhow::anyhow!("stop request expired or cancelled")));
                     return false;
                 }
-                let resp = handle_windows_daemon_control_request(ControlRequest::Stop, ctx);
+                let resp = handle_windows_daemon_control_request(ControlRequest::Stop, ctx, None);
                 *cached_outbox = ctx.outbox.summary().unwrap_or_default();
                 *last_outbox_refresh = Instant::now();
                 let res = if resp.ok {
@@ -4287,21 +4370,23 @@ pub mod windows_runtime {
                         RecorderState::Recording | RecorderState::RecoveringTap
                     ) =>
                 {
+                    let mode = cap.fallback_machine.mode();
+                    let active_excluded = (mode == WindowsLoopbackMode::ProcessLoopback)
+                        .then_some(cap.applied_excluded_pid);
                     (
                         cap.active_meeting_app.clone(),
                         cap.recording_duration_sec(),
                         cap.session_client_id.clone(),
-                        Some(cap.fallback_machine.mode().to_string()),
-                        Some(cap.applied_excluded_pid),
+                        Some(mode.to_string()),
+                        active_excluded,
                     )
                 }
-                Some(cap) => (
-                    None,
-                    0.0,
-                    None,
-                    Some(cap.fallback_machine.mode().to_string()),
-                    Some(cap.applied_excluded_pid),
-                ),
+                Some(cap) => {
+                    let mode = cap.fallback_machine.mode();
+                    let active_excluded = (mode == WindowsLoopbackMode::ProcessLoopback)
+                        .then_some(cap.applied_excluded_pid);
+                    (None, 0.0, None, Some(mode.to_string()), active_excluded)
+                }
                 None => (None, 0.0, None, None, None),
             };
         RuntimeStatusSnapshot {
@@ -4341,12 +4426,19 @@ pub mod windows_runtime {
     ) -> Result<()> {
         let mut ready_tx = ready_tx;
         let init_res: Result<_> = (|| {
+            if stop_requested.load(Ordering::Acquire) {
+                bail!("startup cancelled by termination signal");
+            }
             let recovery = recover_incomplete_sessions(&startup.data_dir)?;
             log_recovery_report(&recovery);
 
-            let control_server = ControlServer::bind(&startup.data_dir)?;
             let runtime_cfg = {
-                let _lock = ConfigDirLock::acquire(&startup.data_dir)?;
+                let _lock = ConfigDirLock::acquire_cancellable(
+                    &startup.data_dir,
+                    Instant::now() + Duration::from_secs(3600),
+                    &stop_requested,
+                    None,
+                )?;
                 let runtime = ResolvedRuntimeArgs::from_cli(
                     Some(startup.data_dir.clone()),
                     startup.server_url,
@@ -4355,6 +4447,10 @@ pub mod windows_runtime {
                 )?;
                 DaemonRuntimeConfig::from_runtime(&runtime, startup.overrides)?
             };
+            if stop_requested.load(Ordering::Acquire) {
+                bail!("startup cancelled by termination signal");
+            }
+            let control_server = ControlServer::bind(&startup.data_dir)?;
             let end_grace_period =
                 validate_positive_duration("end_grace_secs", runtime_cfg.effective.end_grace_secs)?;
             let detector_config = DetectorConfig {
@@ -4520,7 +4616,7 @@ pub mod windows_runtime {
                 break;
             }
 
-            control_server.poll_once(|req| {
+            control_server.poll_once_with_meta(|req, meta| {
                 force_publish = true;
                 let mut ctx = WindowsDaemonControlState {
                     opts: &mut opts,
@@ -4535,7 +4631,7 @@ pub mod windows_runtime {
                     stop_requested: &stop_requested,
                     alerts: &mut alerts,
                 };
-                handle_windows_daemon_control_request(req, &mut ctx)
+                handle_windows_daemon_control_request(req, &mut ctx, Some(&meta))
             });
 
             let summary = process_watcher.latest_summary().clone();
@@ -4768,7 +4864,7 @@ pub mod windows_runtime {
                 }
             }
 
-            // Only refresh UI outbox summary periodically when a desktop consumer is attached (P2-22).
+            // Only refresh UI outbox summary periodically when a desktop consumer is attached.
             if let Some(ref sh) = shared {
                 let sealing_now = sealer.pending_count();
                 if sealing_now != last_sealing_count {
@@ -4816,22 +4912,26 @@ pub mod windows_runtime {
                     break;
                 }
                 let slice = remaining.min(Duration::from_millis(15));
-                let _ = control_server.poll_wait_cancellable(slice, &stop_requested, |req| {
-                    let mut ctx = WindowsDaemonControlState {
-                        opts: &mut opts,
-                        outbox: &outbox,
-                        blacklist: &mut blacklist,
-                        uploader: &mut uploader,
-                        sealer: &sealer,
-                        process_watcher: &process_watcher,
-                        meeting_detector: &mut meeting_detector,
-                        state_machine: &mut state_machine,
-                        active_capture: &mut active_capture,
-                        stop_requested: &stop_requested,
-                        alerts: &mut alerts,
-                    };
-                    handle_windows_daemon_control_request(req, &mut ctx)
-                });
+                let _ = control_server.poll_wait_cancellable_with_meta(
+                    slice,
+                    &stop_requested,
+                    |req, meta| {
+                        let mut ctx = WindowsDaemonControlState {
+                            opts: &mut opts,
+                            outbox: &outbox,
+                            blacklist: &mut blacklist,
+                            uploader: &mut uploader,
+                            sealer: &sealer,
+                            process_watcher: &process_watcher,
+                            meeting_detector: &mut meeting_detector,
+                            state_machine: &mut state_machine,
+                            active_capture: &mut active_capture,
+                            stop_requested: &stop_requested,
+                            alerts: &mut alerts,
+                        };
+                        handle_windows_daemon_control_request(req, &mut ctx, Some(&meta))
+                    },
+                );
                 if let Ok(cmd) = cmd_rx.try_recv() {
                     let mut ctx = WindowsDaemonControlState {
                         opts: &mut opts,
@@ -5233,18 +5333,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        RecorderConfig {
+        let initial_disk = RecorderConfig {
             server_url: Some("http://127.0.0.1:19001".to_owned()),
             auth_token: Some("disk-token-old".to_owned()),
             retain_uploaded: false,
             auto_detect: false,
             audio_codec: AudioCodec::Wav,
             ..RecorderConfig::default()
-        }
-        .save(&dir)
-        .unwrap();
+        };
+        initial_disk.save(&dir).unwrap();
+        let initial_fp = cli::credential_fingerprint(&initial_disk);
 
-        // Start runtime with startup override server_url (port 19008) & token (P1-02).
         let mut startup = RuntimeStartupArgs::new(dir.clone());
         startup.server_url = Some("http://127.0.0.1:19008".to_owned());
         startup.auth_token = Some("override-token".to_owned());
@@ -5254,15 +5353,13 @@ mod tests {
         assert!(snap0.server_url_override_active);
         assert!(snap0.auth_token_override_active);
 
-        // Unrelated field edit via SettingsSaveDelta MUST preserve startup server_url override!
         let unrelated_delta = SettingsSaveDelta {
             patch: ConfigPatch {
                 chunk_secs: Some(71),
                 ..ConfigPatch::default()
             },
             blacklist: BlacklistDelta::default(),
-            expected_disk_server_url: Some(Some("http://127.0.0.1:19001".to_owned())),
-            expected_disk_auth_token_configured: Some(true),
+            expected_credential_fingerprint: Some(initial_fp.clone()),
         };
         let after_unrelated = handle.apply_settings_delta(unrelated_delta).unwrap();
         assert_eq!(after_unrelated.chunk_secs, 71);
@@ -5282,7 +5379,6 @@ mod tests {
             Some("disk-token-old")
         );
 
-        // Concurrent CLI clears server_url + token, enables retain_uploaded, adds private app (P1-01).
         let cli_clear = cli::try_send_control_request(
             &dir,
             &ControlRequest::ConfigSet(ConfigPatch {
@@ -5305,15 +5401,13 @@ mod tests {
         .unwrap();
         assert!(cli_bl.ok);
 
-        // Stale settings form only changes audio_codec -> MUST NOT resurrect cleared URL/token or drop blacklist!
         let stale_codec_delta = SettingsSaveDelta {
             patch: ConfigPatch {
                 audio_codec: Some(AudioCodec::OggOpus),
                 ..ConfigPatch::default()
             },
             blacklist: BlacklistDelta::default(),
-            expected_disk_server_url: Some(Some("http://127.0.0.1:19001".to_owned())),
-            expected_disk_auth_token_configured: Some(true),
+            expected_credential_fingerprint: Some(initial_fp.clone()),
         };
         let after_stale = handle.apply_settings_delta(stale_codec_delta).unwrap();
         assert_eq!(after_stale.audio_codec, AudioCodec::OggOpus);
@@ -5328,19 +5422,58 @@ mod tests {
         assert!(disk_final.retain_uploaded);
         assert_eq!(disk_final.custom_blacklist, vec!["com.example.private"]);
 
-        // Stale form attempting to touch credentials after external change MUST be rejected.
         let stale_cred_delta = SettingsSaveDelta {
             patch: ConfigPatch {
                 server_url: Some("http://127.0.0.1:19002".to_owned()),
                 ..ConfigPatch::default()
             },
             blacklist: BlacklistDelta::default(),
-            expected_disk_server_url: Some(Some("http://127.0.0.1:19001".to_owned())),
-            expected_disk_auth_token_configured: Some(true),
+            expected_credential_fingerprint: Some(initial_fp),
         };
         assert!(
             handle.apply_settings_delta(stale_cred_delta).is_err(),
             "stale credential edit must be rejected on conflict"
+        );
+
+        // Same-URL token rotation externally must also be caught by credential_fingerprint.
+        let cli_set = cli::try_send_control_request(
+            &dir,
+            &ControlRequest::ConfigSet(ConfigPatch {
+                server_url: Some("http://127.0.0.1:19001".to_owned()),
+                auth_token: Some("tok-v1".to_owned()),
+                ..ConfigPatch::default()
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cli_set.ok);
+        let fp_v1 = cli::credential_fingerprint(&RecorderConfig::load(&dir).unwrap());
+
+        let cli_rot = cli::try_send_control_request(
+            &dir,
+            &ControlRequest::ConfigSet(ConfigPatch {
+                auth_token: Some("tok-v2".to_owned()),
+                ..ConfigPatch::default()
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cli_rot.ok);
+        let stale_rot = SettingsSaveDelta {
+            patch: ConfigPatch {
+                auth_token: Some("tok-stale".to_owned()),
+                ..ConfigPatch::default()
+            },
+            blacklist: BlacklistDelta::default(),
+            expected_credential_fingerprint: Some(fp_v1),
+        };
+        assert!(
+            handle.apply_settings_delta(stale_rot).is_err(),
+            "same-URL token rotation must be detected by credential_fingerprint"
+        );
+        assert_eq!(
+            RecorderConfig::load(&dir).unwrap().auth_token.as_deref(),
+            Some("tok-v2")
         );
 
         handle.shutdown_and_join();
@@ -5365,7 +5498,7 @@ mod tests {
 
         let handle = RecorderRuntime::spawn(RuntimeStartupArgs::new(dir.clone())).unwrap();
 
-        // Hold external ConfigDirLock so apply_settings_delta times out (P2-15).
+        // Hold external ConfigDirLock so apply_settings_delta times out.
         let ext_lock = ConfigDirLock::acquire(&dir).unwrap();
         let delta = SettingsSaveDelta {
             patch: ConfigPatch {
@@ -5391,7 +5524,7 @@ mod tests {
             "timed-out settings delta must never commit after lock release"
         );
 
-        // Concurrent shutdown_and_join: BOTH callers must wait until runtime is fully stopped (P2-16).
+        // Concurrent shutdown_and_join: BOTH callers must wait until runtime is fully stopped.
         let h1 = handle.clone();
         let h2 = handle.clone();
         let t1 = thread::spawn(move || {
@@ -5460,7 +5593,7 @@ mod tests {
         }
         assert_eq!(hit_count.load(Ordering::Acquire), 1);
 
-        // Entry is now in 5s backoff; manual flush_outbox() must retry immediately (P3-27).
+        // Entry is now in 5s backoff; manual flush_outbox() must retry immediately.
         handle.flush_outbox().unwrap();
         let wait2 = Instant::now() + Duration::from_secs(3);
         while hit_count.load(Ordering::Acquire) < 2 && Instant::now() < wait2 {
@@ -5474,6 +5607,178 @@ mod tests {
 
         handle.shutdown_and_join();
         let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reload_config_never_sends_startup_token_to_different_server_url() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir1 = std::env::temp_dir().join(format!("hr-rl1-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir1);
+        std::fs::create_dir_all(&dir1).unwrap();
+
+        // Case 1: startup --server-url A equals disk URL A, with separate startup token.
+        RecorderConfig {
+            server_url: Some("http://127.0.0.1:19101".to_owned()),
+            auth_token: Some("disk-tok-a".to_owned()),
+            ..RecorderConfig::default()
+        }
+        .save(&dir1)
+        .unwrap();
+
+        let mut startup1 = RuntimeStartupArgs::new(dir1.clone());
+        startup1.server_url = Some("http://127.0.0.1:19101".to_owned());
+        startup1.auth_token = Some("startup-tok-a".to_owned());
+        let h1 = RecorderRuntime::spawn(startup1).unwrap();
+        assert!(h1.status_snapshot().server_url_override_active);
+        assert!(h1.status_snapshot().auth_token_override_active);
+
+        // Disk changes to server B without a token; reload_config must keep startup URL A.
+        RecorderConfig {
+            server_url: Some("http://127.0.0.1:19102".to_owned()),
+            auth_token: None,
+            ..RecorderConfig::default()
+        }
+        .save(&dir1)
+        .unwrap();
+        let reloaded1 = h1.reload_config().unwrap();
+        assert_eq!(
+            reloaded1.server_url.as_deref(),
+            Some("http://127.0.0.1:19101"),
+            "explicit startup --server-url matching disk must still stay pinned on reload"
+        );
+        h1.shutdown_and_join();
+        let _ = std::fs::remove_dir_all(&dir1);
+
+        // Case 2: startup passes --auth-token only (no --server-url), bound to disk URL A.
+        let dir2 = std::env::temp_dir().join(format!("hr-rl2-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        RecorderConfig {
+            server_url: Some("http://127.0.0.1:19101".to_owned()),
+            auth_token: None,
+            ..RecorderConfig::default()
+        }
+        .save(&dir2)
+        .unwrap();
+
+        let mut startup2 = RuntimeStartupArgs::new(dir2.clone());
+        startup2.auth_token = Some("startup-tok-a".to_owned());
+        let h2 = RecorderRuntime::spawn(startup2).unwrap();
+        assert!(!h2.status_snapshot().server_url_override_active);
+        assert!(h2.status_snapshot().auth_token_override_active);
+
+        RecorderConfig {
+            server_url: Some("http://127.0.0.1:19102".to_owned()),
+            auth_token: None,
+            ..RecorderConfig::default()
+        }
+        .save(&dir2)
+        .unwrap();
+        assert!(
+            h2.reload_config().is_err(),
+            "reload_config must refuse to attach startup auth_token to a different server_url"
+        );
+        h2.shutdown_and_join();
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn disconnected_queued_ipc_config_and_blacklist_never_commit_after_lock_release() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hr-ipc-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        RecorderConfig {
+            chunk_secs: 60,
+            ..RecorderConfig::default()
+        }
+        .save(&dir)
+        .unwrap();
+
+        let handle = RecorderRuntime::spawn(RuntimeStartupArgs::new(dir.clone())).unwrap();
+        let sock_path = cli::control_socket_path(&dir);
+
+        // Hold external ConfigDirLock, queue two IPC mutations, then close both client sockets.
+        let ext_lock = ConfigDirLock::acquire(&dir).unwrap();
+        let req1 = serde_json::to_vec(&ControlRequest::ConfigSet(ConfigPatch {
+            chunk_secs: Some(71),
+            ..ConfigPatch::default()
+        }))
+        .unwrap();
+        let req2 = serde_json::to_vec(&ControlRequest::BlacklistSet {
+            apps: vec!["com.example.late".to_owned()],
+            use_default_blacklist: None,
+        })
+        .unwrap();
+
+        {
+            let mut s1 = UnixStream::connect(&sock_path).unwrap();
+            s1.write_all(&req1).unwrap();
+            s1.write_all(b"\n").unwrap();
+            s1.flush().unwrap();
+            let mut s2 = UnixStream::connect(&sock_path).unwrap();
+            s2.write_all(&req2).unwrap();
+            s2.write_all(b"\n").unwrap();
+            s2.flush().unwrap();
+            thread::sleep(Duration::from_millis(80));
+            // Drop both client sockets simulating timed-out CLI callers.
+        }
+        thread::sleep(Duration::from_millis(80));
+        drop(ext_lock);
+        thread::sleep(Duration::from_millis(150));
+
+        let after = RecorderConfig::load(&dir).unwrap();
+        assert_eq!(
+            after.chunk_secs, 60,
+            "disconnected queued IPC ConfigSet must never commit after lock release"
+        );
+        assert!(
+            after.custom_blacklist.is_empty(),
+            "disconnected queued IPC BlacklistSet must never commit after lock release"
+        );
+
+        handle.shutdown_and_join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn early_termination_during_startup_lock_exits_cleanly_without_leaving_control_sock() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hr-sig-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ext_lock = ConfigDirLock::acquire(&dir).unwrap();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_trigger = Arc::clone(&stop_flag);
+        let trigger_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            stop_trigger.store(true, Ordering::Release);
+        });
+
+        let mut startup = RuntimeStartupArgs::new(dir.clone());
+        startup.external_stop_flag = Some(stop_flag);
+        let res = RecorderRuntime::spawn(startup);
+        trigger_thread.join().unwrap();
+        drop(ext_lock);
+
+        assert!(res.is_err(), "cancelled startup should return early");
+        assert!(
+            !cli::control_socket_path(&dir).exists(),
+            "cancelled startup must not leave control.sock behind"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

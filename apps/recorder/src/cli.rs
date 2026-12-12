@@ -9,7 +9,7 @@ use crate::detect::rules::{
 use crate::meta::{default_data_dir, hex_encode_lower, write_atomic_file_with_mode};
 use crate::outbox::Outbox;
 use crate::preroll::DEFAULT_PREROLL_SECS;
-use crate::uploader::{FlushReport, Uploader, UploaderConfig, redact_sensitive_error_text};
+use crate::uploader::{FlushReport, Uploader, UploaderConfig, classify_safe_error_summary};
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -539,16 +539,38 @@ impl BlacklistDelta {
     }
 }
 
+/// Returns a SHA-256 hex digest of the normalized `server_url` and `auth_token` pair
+/// so concurrent credential edits (including same-URL token rotation) can be detected
+/// without exposing the raw token.
+pub fn credential_fingerprint(cfg: &RecorderConfig) -> String {
+    let mut hasher = Sha256::new();
+    if let Some(url) = cfg
+        .server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        hasher.update(normalized_server_url_key(url).as_bytes());
+    }
+    hasher.update(b"\0");
+    if let Some(tok) = cfg
+        .auth_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        hasher.update(tok.as_bytes());
+    }
+    hex_encode_lower(&hasher.finalize())
+}
+
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SettingsSaveDelta {
     pub patch: ConfigPatch,
     pub blacklist: BlacklistDelta,
-    /// Expected disk `server_url` observed when the form was loaded (checked when URL/token changes).
+    /// Expected `credential_fingerprint` of disk `config.json` observed when the form was loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_disk_server_url: Option<Option<String>>,
-    /// Expected disk `auth_token_configured` observed when the form was loaded (checked when URL/token changes).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_disk_auth_token_configured: Option<bool>,
+    pub expected_credential_fingerprint: Option<String>,
 }
 
 impl fmt::Debug for SettingsSaveDelta {
@@ -556,10 +578,9 @@ impl fmt::Debug for SettingsSaveDelta {
         f.debug_struct("SettingsSaveDelta")
             .field("patch", &self.patch)
             .field("blacklist", &self.blacklist)
-            .field("expected_disk_server_url", &self.expected_disk_server_url)
             .field(
-                "expected_disk_auth_token_configured",
-                &self.expected_disk_auth_token_configured,
+                "expected_credential_fingerprint",
+                &self.expected_credential_fingerprint,
             )
             .finish()
     }
@@ -593,6 +614,7 @@ pub struct DaemonRuntimeConfig {
     pub effective: RecorderConfig,
     pub server_url_override_active: bool,
     pub auth_token_override_active: bool,
+    pub startup_bound_server_url: Option<String>,
 }
 
 impl DaemonRuntimeConfig {
@@ -623,15 +645,15 @@ impl DaemonRuntimeConfig {
         }
         effective.normalize();
         effective.validate()?;
-        let server_url_override_active =
-            effective.server_url != runtime.persisted_config.server_url;
-        let auth_token_override_active =
-            effective.auth_token != runtime.persisted_config.auth_token;
+        let server_url_override_active = runtime.server_url_from_startup;
+        let auth_token_override_active = runtime.auth_token_from_startup;
+        let startup_bound_server_url = effective.server_url.clone();
         Ok(Self {
             persisted: runtime.persisted_config.clone(),
             effective,
             server_url_override_active,
             auth_token_override_active,
+            startup_bound_server_url,
         })
     }
 
@@ -744,26 +766,31 @@ impl DaemonRuntimeConfig {
 
         let mut disk_cfg = RecorderConfig::load_unvalidated(data_dir)?;
 
-        if delta.touches_credentials() {
-            if let Some(ref expected_url) = delta.expected_disk_server_url {
-                let current_key = disk_cfg.server_url.as_deref().map(normalized_server_url_key);
-                let expected_key = expected_url.as_deref().map(normalized_server_url_key);
-                if current_key != expected_key {
-                    bail!(
-                        "server_url was modified externally since settings were opened; reload settings before saving credential changes"
-                    );
-                }
+        if delta.touches_credentials()
+            && let Some(ref expected_fp) = delta.expected_credential_fingerprint
+        {
+            let current_fp = credential_fingerprint(&disk_cfg);
+            if current_fp != *expected_fp {
+                bail!(
+                    "server credentials were modified externally since settings were opened; reload settings before saving credential changes"
+                );
             }
-            if let Some(expected_tok) = delta.expected_disk_auth_token_configured {
-                let current_tok = disk_cfg
-                    .auth_token
-                    .as_deref()
-                    .is_some_and(|t| !t.trim().is_empty());
-                if current_tok != expected_tok {
-                    bail!(
-                        "auth_token was modified or cleared externally since settings were opened; reload settings before saving credential changes"
-                    );
-                }
+        }
+
+        if let Some(ref new_url) = delta.patch.server_url
+            && delta.patch.auth_token.is_none()
+            && !delta.patch.clear_auth_token
+            && self.auth_token_override_active
+        {
+            let bound_key = self
+                .startup_bound_server_url
+                .as_deref()
+                .map(normalized_server_url_key);
+            let next_key = Some(normalized_server_url_key(new_url));
+            if bound_key != next_key {
+                bail!(
+                    "refusing to forward startup auth_token override to a different server_url; set or clear auth_token explicitly"
+                );
             }
         }
 
@@ -890,6 +917,19 @@ impl DaemonRuntimeConfig {
             next_effective.server_url = self.effective.server_url.clone();
         }
         if self.auth_token_override_active {
+            let bound_key = self
+                .startup_bound_server_url
+                .as_deref()
+                .map(normalized_server_url_key);
+            let next_key = next_effective
+                .server_url
+                .as_deref()
+                .map(normalized_server_url_key);
+            if bound_key != next_key {
+                bail!(
+                    "refusing to reload disk server_url change while a startup auth_token override is bound to a different server"
+                );
+            }
             next_effective.auth_token = self.effective.auth_token.clone();
         }
         next_effective.normalize();
@@ -1281,18 +1321,16 @@ impl ControlResponse {
 }
 
 #[cfg(any(unix, windows))]
-struct PendingControlRequest {
-    request: ControlRequest,
-    resp_tx: mpsc::SyncSender<ControlResponse>,
-    deadline: Instant,
-    cancelled: Arc<AtomicBool>,
+pub struct ControlRequestMeta {
+    pub deadline: Instant,
+    pub cancelled: Arc<AtomicBool>,
     #[cfg(unix)]
     peer_stream: Option<UnixStream>,
 }
 
 #[cfg(any(unix, windows))]
-impl PendingControlRequest {
-    fn is_expired_or_disconnected(&self) -> bool {
+impl ControlRequestMeta {
+    pub fn is_expired_or_cancelled(&self) -> bool {
         let expired = self.cancelled.load(Ordering::Acquire) || Instant::now() >= self.deadline;
         #[cfg(unix)]
         {
@@ -1306,6 +1344,20 @@ impl PendingControlRequest {
         {
             expired
         }
+    }
+}
+
+#[cfg(any(unix, windows))]
+struct PendingControlRequest {
+    request: ControlRequest,
+    resp_tx: mpsc::SyncSender<ControlResponse>,
+    meta: ControlRequestMeta,
+}
+
+#[cfg(any(unix, windows))]
+impl PendingControlRequest {
+    fn is_expired_or_disconnected(&self) -> bool {
+        self.meta.is_expired_or_cancelled()
     }
 }
 
@@ -1440,11 +1492,18 @@ impl ControlServer {
     where
         F: FnMut(ControlRequest) -> ControlResponse,
     {
+        self.poll_once_with_meta(|req, _meta| handler(req));
+    }
+
+    pub fn poll_once_with_meta<F>(&self, mut handler: F)
+    where
+        F: FnMut(ControlRequest, ControlRequestMeta) -> ControlResponse,
+    {
         while let Ok(pending) = self.req_rx.try_recv() {
             if pending.is_expired_or_disconnected() {
                 continue;
             }
-            let response = handler(pending.request);
+            let response = handler(pending.request, pending.meta);
             let _ = pending.resp_tx.send(response);
         }
     }
@@ -1484,6 +1543,18 @@ impl ControlServer {
     where
         F: FnMut(ControlRequest) -> ControlResponse,
     {
+        self.poll_wait_cancellable_with_meta(timeout, stop_requested, |req, _meta| handler(req))
+    }
+
+    pub fn poll_wait_cancellable_with_meta<F>(
+        &self,
+        timeout: Duration,
+        stop_requested: &AtomicBool,
+        mut handler: F,
+    ) -> bool
+    where
+        F: FnMut(ControlRequest, ControlRequestMeta) -> ControlResponse,
+    {
         if stop_requested.load(Ordering::Acquire) {
             return false;
         }
@@ -1496,7 +1567,7 @@ impl ControlServer {
                     {
                         ControlResponse::err("daemon is shutting down")
                     } else {
-                        handler(pending.request)
+                        handler(pending.request, pending.meta)
                     };
                     let _ = pending.resp_tx.send(response);
                     handled = true;
@@ -1510,7 +1581,7 @@ impl ControlServer {
                     {
                         ControlResponse::err("daemon is shutting down")
                     } else {
-                        handler(next.request)
+                        handler(next.request, next.meta)
                     };
                     let _ = next.resp_tx.send(response);
                     handled = true;
@@ -1601,9 +1672,11 @@ fn serve_ipc_client_thread(stream: UnixStream, req_tx: mpsc::SyncSender<PendingC
     let pending = PendingControlRequest {
         request,
         resp_tx,
-        deadline,
-        cancelled: Arc::clone(&cancelled),
-        peer_stream: stream.try_clone().ok(),
+        meta: ControlRequestMeta {
+            deadline,
+            cancelled: Arc::clone(&cancelled),
+            peer_stream: stream.try_clone().ok(),
+        },
     };
 
     if req_tx.try_send(pending).is_err() {
@@ -2224,8 +2297,10 @@ mod windows_pipe_ipc {
         let pending = PendingControlRequest {
             request,
             resp_tx,
-            deadline,
-            cancelled: Arc::clone(&cancelled),
+            meta: super::ControlRequestMeta {
+                deadline,
+                cancelled: Arc::clone(&cancelled),
+            },
         };
 
         if req_tx.try_send(pending).is_err() {
@@ -2764,6 +2839,8 @@ pub struct ResolvedRuntimeArgs {
     pub data_dir: PathBuf,
     pub server_url: Option<String>,
     pub auth_token: Option<String>,
+    pub server_url_from_startup: bool,
+    pub auth_token_from_startup: bool,
     pub persisted_config: RecorderConfig,
     pub json: bool,
 }
@@ -2843,6 +2920,8 @@ impl ResolvedRuntimeArgs {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
+        let server_url_from_startup = explicit_server_url.is_some();
+        let auth_token_from_startup = explicit_auth_token.is_some();
         let resolved_server_url = explicit_server_url
             .clone()
             .or_else(|| persisted_server_url.clone());
@@ -2872,6 +2951,8 @@ impl ResolvedRuntimeArgs {
             data_dir,
             server_url: resolved_server_url,
             auth_token: resolved_auth_token,
+            server_url_from_startup,
+            auth_token_from_startup,
             persisted_config: persisted,
             json,
         })
@@ -3290,7 +3371,7 @@ pub fn cmd_outbox(runtime: &ResolvedRuntimeArgs, action: OutboxAction) -> Result
                     info.last_error = info
                         .last_error
                         .as_deref()
-                        .map(redact_sensitive_error_text);
+                        .map(classify_safe_error_summary);
                     info
                 })
                 .collect();
@@ -3461,6 +3542,8 @@ mod tests {
             data_dir: data_dir.clone(),
             server_url: Some("http://127.0.0.1:8080".to_owned()),
             auth_token: None,
+            server_url_from_startup: true,
+            auth_token_from_startup: false,
             persisted_config: RecorderConfig::default(),
             json: true,
         };
@@ -4887,6 +4970,8 @@ mod tests {
             data_dir: PathBuf::from("/tmp/heard-debug"),
             server_url: cfg.server_url.clone(),
             auth_token: cfg.auth_token.clone(),
+            server_url_from_startup: false,
+            auth_token_from_startup: false,
             persisted_config: cfg.clone(),
             json: false,
         };
