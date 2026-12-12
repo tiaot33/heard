@@ -483,6 +483,7 @@ type TranscriptEntry struct {
 	StartMs      int64  `json:"start_ms"`
 	EndMs        int64  `json:"end_ms"`
 	Text         string `json:"text"`
+	RawText      string `json:"raw_text,omitempty"`
 }
 
 type TranscriptPageOutput struct {
@@ -500,6 +501,7 @@ type transcriptSlice struct {
 	startMs      int64
 	endMs        int64
 	text         string
+	rawText      string
 }
 
 type segmentPage struct {
@@ -514,21 +516,32 @@ func splitOversizedSegments(segs []db.TranscriptSegment, pageSize int) []transcr
 	pageSize = clampTranscriptPageSize(pageSize)
 	out := make([]transcriptSlice, 0, len(segs))
 	for _, seg := range segs {
-		if utf8.RuneCountInString(seg.Text) <= pageSize {
+		effective := seg.EffectiveText()
+		rawText := ""
+		if seg.CorrectedText != "" && seg.CorrectedText != seg.Text {
+			rawText = seg.Text
+		}
+		if utf8.RuneCountInString(effective) <= pageSize {
 			out = append(out, transcriptSlice{
 				speakerLabel: seg.SpeakerLabel,
 				startMs:      seg.StartMs,
 				endMs:        seg.EndMs,
-				text:         seg.Text,
+				text:         effective,
+				rawText:      rawText,
 			})
 			continue
 		}
-		for _, part := range splitTextByRunes(seg.Text, pageSize) {
+		for i, part := range splitTextByRunes(effective, pageSize) {
+			partRaw := ""
+			if i == 0 {
+				partRaw = rawText
+			}
 			out = append(out, transcriptSlice{
 				speakerLabel: seg.SpeakerLabel,
 				startMs:      seg.StartMs,
 				endMs:        seg.EndMs,
 				text:         part,
+				rawText:      partRaw,
 			})
 		}
 	}
@@ -768,6 +781,7 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 			StartMs:      sl.startMs,
 			EndMs:        sl.endMs,
 			Text:         sl.text,
+			RawText:      sl.rawText,
 		})
 	}
 

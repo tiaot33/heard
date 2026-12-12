@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -138,6 +139,7 @@ func runServe(args []string) error {
 			"workers", cfg.PipelineWorkers,
 			"embedding_enabled", cfg.EmbeddingEnabled(),
 			"llm_enabled", cfg.LLMEnabled(),
+			"correction_enabled", cfg.CorrectionEnabled,
 		)
 		wg.Go(func() {
 			pipelineWorker.Run(ctx)
@@ -230,15 +232,41 @@ func buildPipelineWorker(cfg config.Config, store *db.Store, emb provider.Embedd
 		}
 	}
 
-	var llm provider.LLMProvider
+	var (
+		llmClient *provider.OpenAICompatLLM
+		llm       provider.LLMProvider
+	)
 	if cfg.LLMEnabled() {
-		llm, err = provider.NewOpenAICompatLLM(provider.OpenAICompatLLMConfig{
+		llmClient, err = provider.NewOpenAICompatLLM(provider.OpenAICompatLLMConfig{
 			BaseURL: cfg.LLMBaseURL,
 			APIKey:  cfg.LLMAPIKey,
 			Model:   cfg.LLMModel,
 		})
 		if err != nil {
 			return nil, err
+		}
+		llm = llmClient
+	}
+
+	var corrector provider.TranscriptCorrector
+	if cfg.CorrectionEnabled {
+		corrBaseURL := cfg.EffectiveCorrectionBaseURL()
+		corrAPIKey := cfg.EffectiveCorrectionAPIKey()
+		corrModel := cfg.EffectiveCorrectionModel()
+		if llmClient != nil &&
+			corrBaseURL == strings.TrimSpace(cfg.LLMBaseURL) &&
+			corrAPIKey == strings.TrimSpace(cfg.LLMAPIKey) &&
+			corrModel == strings.TrimSpace(cfg.LLMModel) {
+			corrector = llmClient
+		} else {
+			corrector, err = provider.NewOpenAICompatLLM(provider.OpenAICompatLLMConfig{
+				BaseURL: corrBaseURL,
+				APIKey:  corrAPIKey,
+				Model:   corrModel,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("init transcript corrector: %w", err)
+			}
 		}
 	}
 
@@ -248,6 +276,7 @@ func buildPipelineWorker(cfg config.Config, store *db.Store, emb provider.Embedd
 		ASR:          asr,
 		Embedding:    emb,
 		LLM:          llm,
+		Corrector:    corrector,
 		ASRLanguage:  cfg.ASRLanguage,
 		FFmpegBin:    cfg.FFmpegBin,
 		Workers:      cfg.PipelineWorkers,
