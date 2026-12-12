@@ -1,5 +1,7 @@
 mod capture;
+mod detect;
 mod mixer;
+mod preroll;
 mod state;
 
 use anyhow::{Context, Result};
@@ -8,8 +10,11 @@ use capture::watchdog::{
 };
 use capture::{create_ring_buffer, mic};
 use clap::{ArgAction, Parser, Subcommand};
+use detect::DEFAULT_HAL_DEBOUNCE;
+use detect::rules::{BlacklistConfig, DEFAULT_END_GRACE_PERIOD, DetectorConfig};
 use mixer::{AudioMixerHandle, MixerConfig};
-use state::StateMachine;
+use preroll::DEFAULT_PREROLL_SECS;
+use state::{RecorderState, StateMachine};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +32,8 @@ const REBUILD_RETRY_INTERVAL: Duration = Duration::from_millis(1_500);
 const EMPIRICAL_NOMINAL_SNAP_REL: f64 = 0.001;
 #[cfg(target_os = "macos")]
 const EFFECTIVE_RATE_UPDATE_THRESHOLD_HZ: f64 = 0.5;
+#[cfg(target_os = "macos")]
+const HFP_NOMINAL_RATE_THRESHOLD_HZ: f64 = 24_000.0;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -43,12 +50,30 @@ struct Cli {
 enum Commands {
     /// List default and available input/output audio devices.
     Devices,
+    /// Inspect attributed CoreAudio processes, blacklist matches, and meeting detector scores (zero TCC).
+    Detect {
+        /// Continuously watch CoreAudio HAL process events until SIGINT/SIGTERM.
+        #[arg(long, default_value_t = false)]
+        watch: bool,
+        /// HAL callback storm debounce window in milliseconds (clamped to 50..=300 ms).
+        #[arg(long, default_value_t = DEFAULT_HAL_DEBOUNCE.as_millis() as u64)]
+        debounce_ms: u64,
+        /// Additional bundle IDs to exclude via entertainment blacklist (repeatable).
+        #[arg(long = "exclude-app")]
+        exclude_apps: Vec<String>,
+        /// Disable the built-in entertainment app blacklist.
+        #[arg(long, default_value_t = false)]
+        no_default_blacklist: bool,
+        /// Seconds of silence after meeting audio stops before emitting MeetingEnded.
+        #[arg(long, default_value_t = DEFAULT_END_GRACE_PERIOD.as_secs_f64())]
+        end_grace_secs: f64,
+    },
     /// Record dual-track stereo WAV (left = local mic, right = remote system audio).
     Record {
         /// Output WAV file path.
         #[arg(short, long)]
         output: PathBuf,
-        /// Optional recording duration in seconds (omit to record until SIGINT/SIGTERM).
+        /// Optional recording duration in seconds (omit to record until SIGINT/SIGTERM or meeting end).
         #[arg(short, long)]
         duration: Option<f64>,
         /// Target WAV output sample rate in Hz.
@@ -66,7 +91,29 @@ enum Commands {
         /// Watchdog debounce window in seconds before tearing down and rebuilding Tap.
         #[arg(long, default_value_t = DEFAULT_DEBOUNCE_DURATION.as_secs_f64())]
         debounce_secs: f64,
+        /// Additional bundle IDs to exclude from system capture (repeatable).
+        #[arg(long = "exclude-app")]
+        exclude_apps: Vec<String>,
+        /// Disable the built-in entertainment app blacklist.
+        #[arg(long, default_value_t = false)]
+        no_default_blacklist: bool,
+        /// Start in StandbyPreRoll mode, flushing in-memory pre-roll to WAV only when a meeting is detected.
+        #[arg(long, default_value_t = false)]
+        auto_detect: bool,
+        /// In-memory pre-roll ring duration in seconds for --auto-detect (capped at 4 MB).
+        #[arg(long, default_value_t = DEFAULT_PREROLL_SECS)]
+        preroll_secs: u32,
+        /// Seconds of silence after meeting audio stops before ending --auto-detect recording.
+        #[arg(long, default_value_t = DEFAULT_END_GRACE_PERIOD.as_secs_f64())]
+        end_grace_secs: f64,
     },
+}
+
+struct DetectOptions {
+    watch: bool,
+    debounce: Duration,
+    blacklist: BlacklistConfig,
+    detector_config: DetectorConfig,
 }
 
 struct RecordOptions {
@@ -75,12 +122,36 @@ struct RecordOptions {
     sample_rate: u32,
     drift_compensation: bool,
     watchdog_config: WatchdogConfig,
+    blacklist: BlacklistConfig,
+    auto_detect: bool,
+    preroll_secs: u32,
+    detector_config: DetectorConfig,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Devices => cmd_devices(),
+        Commands::Detect {
+            watch,
+            debounce_ms,
+            exclude_apps,
+            no_default_blacklist,
+            end_grace_secs,
+        } => {
+            let end_grace_period = validate_positive_duration("end_grace_secs", end_grace_secs)?;
+            let blacklist = BlacklistConfig::new(!no_default_blacklist, exclude_apps);
+            let detector_config = DetectorConfig {
+                end_grace_period,
+                ..DetectorConfig::default()
+            };
+            cmd_detect_platform(DetectOptions {
+                watch,
+                debounce: Duration::from_millis(debounce_ms),
+                blacklist,
+                detector_config,
+            })
+        }
         Commands::Record {
             output,
             duration,
@@ -89,13 +160,27 @@ fn main() -> Result<()> {
             stall_timeout_secs,
             zero_timeout_secs,
             debounce_secs,
+            exclude_apps,
+            no_default_blacklist,
+            auto_detect,
+            preroll_secs,
+            end_grace_secs,
         } => {
             let duration = validate_record_args(sample_rate, duration)?;
             let watchdog_config = WatchdogConfig {
-                stall_timeout: validate_positive_duration("stall_timeout_secs", stall_timeout_secs)?,
+                stall_timeout: validate_positive_duration(
+                    "stall_timeout_secs",
+                    stall_timeout_secs,
+                )?,
                 zero_timeout: validate_positive_duration("zero_timeout_secs", zero_timeout_secs)?,
                 debounce_duration: validate_positive_duration("debounce_secs", debounce_secs)?,
                 ..WatchdogConfig::default()
+            };
+            let end_grace_period = validate_positive_duration("end_grace_secs", end_grace_secs)?;
+            let blacklist = BlacklistConfig::new(!no_default_blacklist, exclude_apps);
+            let detector_config = DetectorConfig {
+                end_grace_period,
+                ..DetectorConfig::default()
             };
             cmd_record_platform(RecordOptions {
                 output,
@@ -103,6 +188,10 @@ fn main() -> Result<()> {
                 sample_rate,
                 drift_compensation,
                 watchdog_config,
+                blacklist,
+                auto_detect,
+                preroll_secs,
+                detector_config,
             })
         }
     }
@@ -160,6 +249,143 @@ fn cmd_devices() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
+fn cmd_detect_platform(_opts: DetectOptions) -> Result<()> {
+    anyhow::bail!("CoreAudio process detection currently supports macOS >= 14.4 only")
+}
+
+#[cfg(target_os = "macos")]
+fn default_output_is_hfp() -> bool {
+    capture::macos_tap::default_output_device_info()
+        .map(|info| info.sample_rate > 0.0 && info.sample_rate <= HFP_NOMINAL_RATE_THRESHOLD_HZ)
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn print_detection_snapshot(
+    snapshots: &[detect::AudioProcessSnapshot],
+    blacklist: &BlacklistConfig,
+    eval: &detect::rules::MeetingEvaluation,
+    bluetooth_hfp_active: bool,
+) {
+    let excluded = blacklist.excluded_audio_object_ids(snapshots);
+    println!("bluetooth_hfp_active: {bluetooth_hfp_active}");
+    println!("meeting_state: {}", eval.state);
+    println!("excluded_audio_object_ids: {:?}", excluded);
+    println!("processes ({}):", snapshots.len());
+    for snap in snapshots {
+        let blacklisted = blacklist.is_snapshot_blacklisted(snap);
+        let meeting_app = detect::rules::classify_snapshot(snap)
+            .map(|id| id.as_str())
+            .unwrap_or("-");
+        println!(
+            "  - obj={} pid={} bundle={} name={:?} src={} run={} in={} out={} self={} blacklisted={} meeting_app={}",
+            snap.audio_object_id,
+            snap.pid,
+            snap.attributed.bundle_id,
+            snap.attributed.app_name,
+            snap.attributed.attribution_source,
+            snap.is_running,
+            snap.is_running_input,
+            snap.is_running_output,
+            snap.is_self,
+            blacklisted,
+            meeting_app,
+        );
+    }
+    if !eval.candidates.is_empty() {
+        println!("meeting_scores:");
+        for cand in &eval.candidates {
+            println!(
+                "  - app={} bundle={} score={} out={} mic={} sustained_ms={} triggers={} pending_hold={}",
+                cand.app_id,
+                cand.bundle_id,
+                cand.score,
+                cand.has_output,
+                cand.has_mic,
+                cand.sustained_mic_ms,
+                cand.triggers,
+                cand.pending_hold,
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cmd_detect_platform(opts: DetectOptions) -> Result<()> {
+    use detect::macos_procs::{
+        MacosAudioProcessWatcher, MacosProcessInspector, enumerate_audio_processes,
+    };
+    use detect::rules::{MeetingDetector, MeetingEvent};
+
+    let support = capture::macos_tap::probe_tap_bundle_id_support();
+    println!("tap_bundle_ids_supported: {}", support.has_bundle_ids_selector);
+    println!(
+        "tap_process_restore_supported: {}",
+        support.has_process_restore_selector
+    );
+
+    let mut detector = MeetingDetector::new(opts.detector_config);
+    if !opts.watch {
+        let inspector = MacosProcessInspector::new();
+        let snapshots = enumerate_audio_processes(&inspector)?;
+        let hfp = default_output_is_hfp();
+        let eval = detector.evaluate(Instant::now(), &snapshots, hfp);
+        print_detection_snapshot(&snapshots, &opts.blacklist, &eval, hfp);
+        return Ok(());
+    }
+
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let stop_signal = Arc::clone(&stop_requested);
+    ctrlc::set_handler(move || {
+        stop_signal.store(true, Ordering::SeqCst);
+    })
+    .context("failed to register SIGINT/SIGTERM handler")?;
+
+    let mut watcher = MacosAudioProcessWatcher::start(opts.debounce)?;
+    let hfp = default_output_is_hfp();
+    let initial_eval = detector.evaluate(Instant::now(), watcher.latest_snapshots(), hfp);
+    print_detection_snapshot(watcher.latest_snapshots(), &opts.blacklist, &initial_eval, hfp);
+    let mut last_state = initial_eval.state;
+
+    while !stop_requested.load(Ordering::Acquire) {
+        let now = Instant::now();
+        let changed = watcher.poll_changes(now)?.is_some();
+        let hfp = default_output_is_hfp();
+        let eval = detector.evaluate(now, watcher.latest_snapshots(), hfp);
+        if let Some(ref ev) = eval.event {
+            match ev {
+                MeetingEvent::MeetingStarted {
+                    app_id,
+                    bundle_id,
+                    app_name,
+                    score,
+                } => {
+                    println!(
+                        "event: meeting_started app={app_id} bundle={bundle_id} name={app_name:?} score={score}"
+                    );
+                }
+                MeetingEvent::MeetingEnded {
+                    app_id,
+                    bundle_id,
+                    app_name,
+                } => {
+                    println!(
+                        "event: meeting_ended app={app_id} bundle={bundle_id} name={app_name:?}"
+                    );
+                }
+            }
+        }
+        if changed || eval.state != last_state {
+            print_detection_snapshot(watcher.latest_snapshots(), &opts.blacklist, &eval, hfp);
+            last_state = eval.state;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    Ok(())
+}
+
 fn validate_positive_duration(name: &str, secs: f64) -> Result<Duration> {
     if !secs.is_finite() || secs <= 0.0 {
         anyhow::bail!("{name} must be a positive finite number of seconds");
@@ -189,17 +415,17 @@ fn cmd_record_platform(_opts: RecordOptions) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn choose_effective_rate(nominal_hz: u32, empirical_hz: Option<f64>) -> f64 {
-    let nominal = f64::from(nominal_hz.max(1));
+fn choose_effective_rate(fallback_stream_hz: u32, empirical_hz: Option<f64>) -> f64 {
+    let fallback = f64::from(fallback_stream_hz.max(1));
     match empirical_hz {
         Some(emp) if emp.is_finite() && emp > 0.0 => {
-            if (emp - nominal).abs() / nominal <= EMPIRICAL_NOMINAL_SNAP_REL {
-                nominal
+            if (emp - fallback).abs() / fallback <= EMPIRICAL_NOMINAL_SNAP_REL {
+                fallback
             } else {
                 emp
             }
         }
-        _ => nominal,
+        _ => fallback,
     }
 }
 
@@ -217,6 +443,8 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
         EmpiricalSampleRateEstimator, MacosTapCapture, TapConfig, TapTelemetry,
     };
     use capture::watchdog::{TapWatchdog, WatchdogEvent, WatchdogSample};
+    use detect::macos_procs::MacosAudioProcessWatcher;
+    use detect::rules::{MeetingDetector, MeetingEvent};
 
     let stop_requested = Arc::new(AtomicBool::new(false));
     let stop_signal = Arc::clone(&stop_requested);
@@ -226,7 +454,15 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
     .context("failed to register SIGINT/SIGTERM handler")?;
 
     let mut state_machine = StateMachine::new();
-    state_machine.start_recording()?;
+    if opts.auto_detect {
+        state_machine.enter_standby()?;
+    } else {
+        state_machine.start_recording()?;
+    }
+
+    let mut process_watcher = MacosAudioProcessWatcher::start(DEFAULT_HAL_DEBOUNCE)
+        .context("failed to start CoreAudio process watcher")?;
+    let mut meeting_detector = MeetingDetector::new(opts.detector_config);
 
     let (mic_tx, mic_rx) = create_ring_buffer(RING_BUFFER_CAPACITY);
     let (sys_tx, sys_rx) = create_ring_buffer(RING_BUFFER_CAPACITY);
@@ -237,11 +473,18 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
         .context("failed to start local microphone capture")?;
     if stop_requested.load(Ordering::Acquire) {
         drop(mic_capture);
+        if state_machine.state() == RecorderState::StandbyPreRoll {
+            state_machine.exit_standby()?;
+        }
         return Ok(());
     }
 
-    let tap_config = TapConfig {
+    let initial_excluded = opts
+        .blacklist
+        .excluded_audio_object_ids(process_watcher.latest_snapshots());
+    let mut tap_config = TapConfig {
         drift_compensation: opts.drift_compensation,
+        excluded_audio_object_ids: initial_excluded,
     };
     let tap_metrics = Arc::new(TrackMetrics::new());
     let tap_telemetry = Arc::new(TapTelemetry::new());
@@ -250,7 +493,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
     let initial_tap = MacosTapCapture::start_with_shared(
         sys_tx,
         Arc::clone(&capture_armed),
-        tap_config,
+        &tap_config,
         Arc::clone(&tap_metrics),
         Arc::clone(&tap_telemetry),
         tap_generation,
@@ -261,46 +504,65 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
     if stop_requested.load(Ordering::Acquire) {
         drop(initial_tap);
         drop(mic_capture);
+        if state_machine.state() == RecorderState::StandbyPreRoll {
+            state_machine.exit_standby()?;
+        }
         return Ok(());
     }
 
     let mic_sample_rate = mic_capture.sample_rate;
-    let initial_sys_sample_rate = initial_tap.sample_rate;
-    let mut latest_nominal_rate_hz = initial_tap.sample_rate;
-    let mut effective_sys_rate_hz = f64::from(initial_tap.sample_rate);
+    let initial_nominal_rate_hz = initial_tap.sample_rate;
+    let initial_stream_rate_hz = initial_tap.stream_initial_sample_rate_hz();
+    let mut latest_nominal_rate_hz = initial_nominal_rate_hz;
+    let mut stream_fallback_rate_hz = initial_stream_rate_hz;
+    let mut effective_sys_rate_hz = f64::from(initial_stream_rate_hz);
     let mut active_tap_uid = initial_tap.tap_uid.clone();
+    let mut active_excluded_ids = initial_tap.excluded_audio_object_ids().to_vec();
     let mic_metrics = Arc::clone(&mic_capture.metrics);
 
-    let mixer_config = MixerConfig::new(opts.sample_rate, mic_sample_rate, initial_sys_sample_rate);
-    let mixer_handle = AudioMixerHandle::spawn(
-        opts.output.clone(),
-        mixer_config,
-        mic_rx,
-        sys_rx,
-        Arc::clone(&capture_armed),
-    )?;
+    let mixer_config = MixerConfig::new(opts.sample_rate, mic_sample_rate, initial_stream_rate_hz);
+    let mixer_handle = if opts.auto_detect {
+        AudioMixerHandle::spawn_standby(
+            opts.preroll_secs,
+            mixer_config,
+            mic_rx,
+            sys_rx,
+            Arc::clone(&capture_armed),
+        )?
+    } else {
+        AudioMixerHandle::spawn(
+            opts.output.clone(),
+            mixer_config,
+            mic_rx,
+            sys_rx,
+            Arc::clone(&capture_armed),
+        )?
+    };
 
     capture_armed.store(true, Ordering::Release);
     let started_at = Instant::now();
-    let deadline = opts
-        .duration
-        .map(|dur| {
-            started_at
-                .checked_add(dur)
-                .context("duration exceeds representable timer range")
-        })
-        .transpose()?;
+    let mut deadline = if opts.auto_detect {
+        None
+    } else {
+        opts.duration
+            .map(|dur| {
+                started_at
+                    .checked_add(dur)
+                    .context("duration exceeds representable timer range")
+            })
+            .transpose()?
+    };
 
-    let mut watchdog =
-        TapWatchdog::new(opts.watchdog_config, started_at, initial_sys_sample_rate);
+    let mut watchdog = TapWatchdog::new(opts.watchdog_config, started_at, initial_nominal_rate_hz);
     let mut rate_estimator = EmpiricalSampleRateEstimator::new();
     let mut last_nominal_poll = started_at;
     let mut tap_capture: Option<MacosTapCapture> = Some(initial_tap);
     let mut pending_rebuild: Option<PendingRebuild> = None;
 
     eprintln!(
-        "recording started: state={} output={} target_rate={}Hz mic={:?} ({}Hz, {}ch) tap_output_uid={:?} tap_uid={} ({}Hz, {}ch) drift_compensation={}",
+        "recorder started: state={} auto_detect={} output={} target_rate={}Hz mic={:?} ({}Hz, {}ch) tap_output_uid={:?} tap_uid={} (nominal={}Hz, stream_init={}Hz, {}ch) excluded_objs={:?} drift_compensation={}",
         state_machine.state(),
+        opts.auto_detect,
         opts.output.display(),
         opts.sample_rate,
         mic_capture.device_name,
@@ -311,8 +573,10 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
             .map(|t| t.output_device_uid.as_str())
             .unwrap_or("<none>"),
         active_tap_uid,
-        initial_sys_sample_rate,
+        initial_nominal_rate_hz,
+        initial_stream_rate_hz,
         tap_capture.as_ref().map(|t| t.channels).unwrap_or(0),
+        active_excluded_ids,
         opts.drift_compensation,
     );
 
@@ -324,16 +588,85 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
             break;
         }
 
+        if let Ok(Some(snapshots)) = process_watcher.poll_changes(now) {
+            let next_excluded = opts.blacklist.excluded_audio_object_ids(snapshots);
+            tap_config.excluded_audio_object_ids = next_excluded.clone();
+            if let Some(ref mut tap) = tap_capture {
+                match tap.update_excluded_processes(&next_excluded) {
+                    Ok(true) => {
+                        active_excluded_ids = tap.excluded_audio_object_ids().to_vec();
+                        eprintln!(
+                            "blacklist: hot-updated Tap excluded AudioObjectIDs -> {:?}",
+                            active_excluded_ids
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        eprintln!("blacklist: warning: failed to hot-update Tap exclusions: {err:#}");
+                    }
+                }
+            }
+        }
+
+        if opts.auto_detect {
+            let hfp_active = f64::from(latest_nominal_rate_hz) <= HFP_NOMINAL_RATE_THRESHOLD_HZ;
+            let eval = meeting_detector.evaluate(now, process_watcher.latest_snapshots(), hfp_active);
+            match eval.event {
+                Some(MeetingEvent::MeetingStarted {
+                    app_id,
+                    bundle_id,
+                    app_name,
+                    score,
+                }) => {
+                    if state_machine.state() == RecorderState::StandbyPreRoll {
+                        let flushed = mixer_handle.promote_to_recording(opts.output.clone())?;
+                        state_machine.promote_to_recording()?;
+                        deadline = opts
+                            .duration
+                            .map(|dur| {
+                                now.checked_add(dur)
+                                    .context("duration exceeds representable timer range")
+                            })
+                            .transpose()?;
+                        eprintln!(
+                            "detect: meeting started (app={app_id}, bundle={bundle_id}, name={app_name:?}, score={score}); promoted standby_preroll -> recording (flushed_preroll_frames={flushed})"
+                        );
+                    }
+                }
+                Some(MeetingEvent::MeetingEnded {
+                    app_id,
+                    bundle_id,
+                    app_name,
+                }) => {
+                    if matches!(
+                        state_machine.state(),
+                        RecorderState::Recording | RecorderState::RecoveringTap
+                    ) {
+                        eprintln!(
+                            "detect: meeting ended after grace period (app={app_id}, bundle={bundle_id}, name={app_name:?}); sealing recording"
+                        );
+                        break;
+                    }
+                }
+                None => {}
+            }
+        }
+
         if let Some(ref tap) = tap_capture {
             if let Some(ts_snap) = tap_telemetry.latest_timestamp() {
                 let _ = rate_estimator.observe(ts_snap);
                 let empirical = rate_estimator.current_rate_hz();
-                let candidate = choose_effective_rate(latest_nominal_rate_hz, empirical);
+                let candidate = choose_effective_rate(stream_fallback_rate_hz, empirical);
                 if (candidate - effective_sys_rate_hz).abs() >= EFFECTIVE_RATE_UPDATE_THRESHOLD_HZ {
                     let sample_offset = tap.stream_samples_pushed();
                     eprintln!(
-                        "rate-tracker: sys effective rate changed {:.2}Hz -> {:.2}Hz (nominal={}Hz, empirical={:?}, offset={})",
-                        effective_sys_rate_hz, candidate, latest_nominal_rate_hz, empirical, sample_offset
+                        "rate-tracker: sys effective rate changed {:.2}Hz -> {:.2}Hz (nominal={}Hz, stream_fallback={}Hz, empirical={:?}, offset={})",
+                        effective_sys_rate_hz,
+                        candidate,
+                        latest_nominal_rate_hz,
+                        stream_fallback_rate_hz,
+                        empirical,
+                        sample_offset
                     );
                     effective_sys_rate_hz = candidate;
                     mixer_handle.set_sys_input_rate_hz_at(sample_offset, effective_sys_rate_hz);
@@ -342,26 +675,34 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
 
             let mut polled_nominal = None;
             let prop_changed = tap.take_nominal_rate_changed();
-            if prop_changed || now.saturating_duration_since(last_nominal_poll) >= NOMINAL_RATE_POLL_INTERVAL
+            if prop_changed
+                || now.saturating_duration_since(last_nominal_poll) >= NOMINAL_RATE_POLL_INTERVAL
             {
                 last_nominal_poll = now;
                 polled_nominal = tap.current_nominal_sample_rate();
                 if let Some(rate) = polled_nominal {
                     let rounded = rate.round() as u32;
                     if rounded > 0 && rounded != latest_nominal_rate_hz {
+                        let prev_nominal = latest_nominal_rate_hz;
                         eprintln!(
                             "rate-tracker: nominal sample rate changed {}Hz -> {}Hz",
-                            latest_nominal_rate_hz, rounded
+                            prev_nominal, rounded
                         );
                         latest_nominal_rate_hz = rounded;
-                        let candidate =
-                            choose_effective_rate(latest_nominal_rate_hz, rate_estimator.current_rate_hz());
-                        if (candidate - effective_sys_rate_hz).abs()
-                            >= EFFECTIVE_RATE_UPDATE_THRESHOLD_HZ
-                        {
-                            let sample_offset = tap.stream_samples_pushed();
-                            effective_sys_rate_hz = candidate;
-                            mixer_handle.set_sys_input_rate_hz_at(sample_offset, effective_sys_rate_hz);
+                        if stream_fallback_rate_hz == prev_nominal {
+                            stream_fallback_rate_hz = rounded;
+                            let candidate = choose_effective_rate(
+                                stream_fallback_rate_hz,
+                                rate_estimator.current_rate_hz(),
+                            );
+                            if (candidate - effective_sys_rate_hz).abs()
+                                >= EFFECTIVE_RATE_UPDATE_THRESHOLD_HZ
+                            {
+                                let sample_offset = tap.stream_samples_pushed();
+                                effective_sys_rate_hz = candidate;
+                                mixer_handle
+                                    .set_sys_input_rate_hz_at(sample_offset, effective_sys_rate_hz);
+                            }
                         }
                     }
                 }
@@ -402,7 +743,9 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                         "watchdog: rebuilding Tap (reason={reason}, old_tap_uid={active_tap_uid}, state={})",
                         state_machine.state()
                     );
-                    state_machine.begin_tap_recovery()?;
+                    if state_machine.state() == RecorderState::Recording {
+                        state_machine.begin_tap_recovery()?;
+                    }
                     if let Some(old_tap) = tap_capture.take() {
                         let reclaimed = old_tap.stop_and_take_producer();
                         if reclaimed.is_none() {
@@ -421,7 +764,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                     match MacosTapCapture::start_with_shared(
                         new_tx,
                         Arc::clone(&capture_armed),
-                        tap_config,
+                        &tap_config,
                         Arc::clone(&tap_metrics),
                         Arc::clone(&tap_telemetry),
                         tap_generation,
@@ -430,8 +773,10 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                             rate_estimator.reset();
                             last_nominal_poll = Instant::now();
                             active_tap_uid = new_tap.tap_uid.clone();
+                            active_excluded_ids = new_tap.excluded_audio_object_ids().to_vec();
                             latest_nominal_rate_hz = new_tap.sample_rate;
-                            effective_sys_rate_hz = f64::from(new_tap.sample_rate);
+                            stream_fallback_rate_hz = new_tap.stream_initial_sample_rate_hz();
+                            effective_sys_rate_hz = f64::from(stream_fallback_rate_hz);
                             mixer_handle.switch_sys_stream(new_rx, effective_sys_rate_hz);
                             let snap_after = tap_metrics.snapshot();
                             let cooldown = watchdog.notify_rebuild_completed(
@@ -442,10 +787,13 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                                 snap_after.nonzero_samples,
                             );
                             tap_capture = Some(new_tap);
-                            state_machine.finish_tap_recovery()?;
+                            if state_machine.state() == RecorderState::RecoveringTap {
+                                state_machine.finish_tap_recovery()?;
+                            }
                             eprintln!(
-                                "watchdog: Tap rebuild succeeded (generation={tap_generation}, new_tap_uid={active_tap_uid}, nominal_rate={}Hz, rebuilds={}, cooldown_secs={})",
+                                "watchdog: Tap rebuild succeeded (generation={tap_generation}, new_tap_uid={active_tap_uid}, nominal_rate={}Hz, stream_init={}Hz, rebuilds={}, cooldown_secs={})",
                                 latest_nominal_rate_hz,
+                                stream_fallback_rate_hz,
                                 watchdog.total_rebuilds(),
                                 cooldown.map(|d| d.as_secs()).unwrap_or(0),
                             );
@@ -476,7 +824,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                 match MacosTapCapture::start_with_shared(
                     new_tx,
                     Arc::clone(&capture_armed),
-                    tap_config,
+                    &tap_config,
                     Arc::clone(&tap_metrics),
                     Arc::clone(&tap_telemetry),
                     tap_generation,
@@ -485,8 +833,10 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                         rate_estimator.reset();
                         last_nominal_poll = Instant::now();
                         active_tap_uid = new_tap.tap_uid.clone();
+                        active_excluded_ids = new_tap.excluded_audio_object_ids().to_vec();
                         latest_nominal_rate_hz = new_tap.sample_rate;
-                        effective_sys_rate_hz = f64::from(new_tap.sample_rate);
+                        stream_fallback_rate_hz = new_tap.stream_initial_sample_rate_hz();
+                        effective_sys_rate_hz = f64::from(stream_fallback_rate_hz);
                         mixer_handle.switch_sys_stream(new_rx, effective_sys_rate_hz);
                         let snap_after = tap_metrics.snapshot();
                         let cooldown = watchdog.notify_rebuild_completed(
@@ -497,10 +847,13 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                             snap_after.nonzero_samples,
                         );
                         tap_capture = Some(new_tap);
-                        state_machine.finish_tap_recovery()?;
+                        if state_machine.state() == RecorderState::RecoveringTap {
+                            state_machine.finish_tap_recovery()?;
+                        }
                         eprintln!(
-                            "watchdog: Tap rebuild retry succeeded (generation={tap_generation}, new_tap_uid={active_tap_uid}, nominal_rate={}Hz, rebuilds={}, cooldown_secs={})",
+                            "watchdog: Tap rebuild retry succeeded (generation={tap_generation}, new_tap_uid={active_tap_uid}, nominal_rate={}Hz, stream_init={}Hz, rebuilds={}, cooldown_secs={})",
                             latest_nominal_rate_hz,
+                            stream_fallback_rate_hz,
                             watchdog.total_rebuilds(),
                             cooldown.map(|d| d.as_secs()).unwrap_or(0),
                         );
@@ -528,14 +881,23 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
 
     capture_armed.store(false, Ordering::Release);
     let wall_secs = started_at.elapsed().as_secs_f64();
-    state_machine.begin_sealing()?;
+
+    let stopped_in_standby = state_machine.state() == RecorderState::StandbyPreRoll;
+    if !stopped_in_standby {
+        state_machine.begin_sealing()?;
+    }
 
     drop(tap_capture);
     drop(pending_rebuild);
     drop(mic_capture);
+    drop(process_watcher);
 
     let mixer_stats = mixer_handle.stop_and_join()?;
-    state_machine.finish_sealing()?;
+    if stopped_in_standby {
+        state_machine.exit_standby()?;
+    } else {
+        state_machine.finish_sealing()?;
+    }
 
     let mic_snap = mic_metrics.snapshot();
     let tap_snap = tap_metrics.snapshot();
@@ -544,12 +906,15 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
     let wav_duration_sec = mixer_stats.frames_written as f64 / f64::from(opts.sample_rate);
 
     println!("state: {}", state_machine.state());
+    println!("wav_created: {}", mixer_stats.wav_created);
     println!("output: {}", opts.output.display());
     println!("target_sample_rate_hz: {}", opts.sample_rate);
     println!("mic_sample_rate_hz: {mic_sample_rate}");
-    println!("sys_sample_rate_hz: {initial_sys_sample_rate}");
+    println!("sys_sample_rate_hz: {initial_nominal_rate_hz}");
+    println!("sys_stream_initial_sample_rate_hz: {initial_stream_rate_hz}");
     println!("sys_nominal_sample_rate_hz: {latest_nominal_rate_hz}");
     println!("sys_effective_sample_rate_hz: {effective_sys_rate_hz:.2}");
+    println!("excluded_audio_object_ids: {:?}", active_excluded_ids);
     println!("drift_compensation: {}", opts.drift_compensation);
     println!("tap_uid: {active_tap_uid}");
     println!("tap_rebuilds: {}", watchdog.total_rebuilds());
@@ -560,8 +925,18 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
     println!("wall_duration_sec: {wall_secs:.3}");
     println!("wav_duration_sec: {wav_duration_sec:.3}");
     println!("frames_written: {}", mixer_stats.frames_written);
-    println!("mic_zero_filled_frames: {}", mixer_stats.mic_zero_filled_frames);
-    println!("sys_zero_filled_frames: {}", mixer_stats.sys_zero_filled_frames);
+    println!(
+        "preroll_frames_flushed: {}",
+        mixer_stats.preroll_frames_flushed
+    );
+    println!(
+        "mic_zero_filled_frames: {}",
+        mixer_stats.mic_zero_filled_frames
+    );
+    println!(
+        "sys_zero_filled_frames: {}",
+        mixer_stats.sys_zero_filled_frames
+    );
     println!(
         "wall_clock_zero_filled_frames: {}",
         mixer_stats.wall_clock_zero_filled_frames
@@ -697,6 +1072,66 @@ mod tests {
     }
 
     #[test]
+    fn cli_parses_detect_and_record_blacklist_and_auto_detect_flags() {
+        let detect_cli = Cli::try_parse_from([
+            "heard-recorder",
+            "detect",
+            "--watch",
+            "--exclude-app",
+            "com.example.player",
+            "--no-default-blacklist",
+        ])
+        .expect("detect subcommand should parse");
+        match detect_cli.command {
+            Commands::Detect {
+                watch,
+                exclude_apps,
+                no_default_blacklist,
+                ..
+            } => {
+                assert!(watch);
+                assert_eq!(exclude_apps, vec!["com.example.player"]);
+                assert!(no_default_blacklist);
+            }
+            _ => panic!("expected Detect subcommand"),
+        }
+
+        let record_cli = Cli::try_parse_from([
+            "heard-recorder",
+            "record",
+            "-o",
+            "out.wav",
+            "--auto-detect",
+            "--preroll-secs",
+            "10",
+            "--exclude-app",
+            "com.spotify.client",
+            "--exclude-app",
+            "com.apple.Music",
+            "--no-default-blacklist",
+        ])
+        .expect("record auto-detect flags should parse");
+        match record_cli.command {
+            Commands::Record {
+                auto_detect,
+                preroll_secs,
+                exclude_apps,
+                no_default_blacklist,
+                ..
+            } => {
+                assert!(auto_detect);
+                assert_eq!(preroll_secs, 10);
+                assert_eq!(
+                    exclude_apps,
+                    vec!["com.spotify.client", "com.apple.Music"]
+                );
+                assert!(no_default_blacklist);
+            }
+            _ => panic!("expected Record subcommand"),
+        }
+    }
+
+    #[test]
     fn cli_parses_drift_compensation_default_and_explicit_booleans() {
         let default_cli = Cli::try_parse_from(["heard-recorder", "record", "-o", "out.wav"])
             .expect("default args should parse");
@@ -704,7 +1139,7 @@ mod tests {
             Commands::Record {
                 drift_compensation, ..
             } => assert!(!drift_compensation),
-            Commands::Devices => panic!("expected Record subcommand"),
+            _ => panic!("expected Record subcommand"),
         }
 
         let true_cli = Cli::try_parse_from([
@@ -720,7 +1155,7 @@ mod tests {
             Commands::Record {
                 drift_compensation, ..
             } => assert!(drift_compensation),
-            Commands::Devices => panic!("expected Record subcommand"),
+            _ => panic!("expected Record subcommand"),
         }
 
         let false_cli = Cli::try_parse_from([
@@ -736,7 +1171,7 @@ mod tests {
             Commands::Record {
                 drift_compensation, ..
             } => assert!(!drift_compensation),
-            Commands::Devices => panic!("expected Record subcommand"),
+            _ => panic!("expected Record subcommand"),
         }
     }
 
@@ -758,7 +1193,10 @@ mod tests {
             ns += 25_000_000;
             st += 600.0;
         }
-        assert_eq!(choose_effective_rate(48_000, est.current_rate_hz()).round() as u32, 24_000);
+        assert_eq!(
+            choose_effective_rate(48_000, est.current_rate_hz()).round() as u32,
+            24_000
+        );
 
         assert_eq!(
             est.observe(TimestampSnapshot {

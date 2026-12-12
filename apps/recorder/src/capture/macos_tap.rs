@@ -356,9 +356,32 @@ impl EmpiricalSampleRateEstimator {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct TapConfig {
     pub drift_compensation: bool,
+    pub excluded_audio_object_ids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TapBundleIdSupport {
+    pub has_bundle_ids_selector: bool,
+    pub has_process_restore_selector: bool,
+}
+
+pub fn probe_tap_bundle_id_support() -> TapBundleIdSupport {
+    use cidre::objc::Obj as _;
+    let desc = TapDesc::new();
+    // SAFETY: Static NUL-terminated selector names registered with the Objective-C runtime.
+    let (bundle_ids_sel, restore_sel) = unsafe {
+        (
+            cidre::objc::sel_reg_name(c"bundleIDs".as_ptr()),
+            cidre::objc::sel_reg_name(c"isProcessRestoreEnabled".as_ptr()),
+        )
+    };
+    TapBundleIdSupport {
+        has_bundle_ids_selector: desc.responds_to_sel(bundle_ids_sel),
+        has_process_restore_selector: desc.responds_to_sel(restore_sel),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -434,6 +457,16 @@ fn select_initial_nominal_rate(
         .or_else(|| valid_positive_rate(tap_format_rate))
 }
 
+fn select_stream_initial_rate(
+    agg_rate: Option<f64>,
+    tap_format_rate: Option<f64>,
+    output_rate: Option<f64>,
+) -> Option<f64> {
+    valid_positive_rate(agg_rate)
+        .or_else(|| valid_positive_rate(tap_format_rate))
+        .or_else(|| valid_positive_rate(output_rate))
+}
+
 fn select_runtime_nominal_rate(
     initial_rate_hz: u32,
     initial_agg_rate: Option<f64>,
@@ -496,7 +529,10 @@ pub struct MacosTapCapture {
     started: bool,
     ctx_ptr: *mut TapCallbackContext,
     tap_guard: Option<TapGuard>,
+    tap_uuid: cidre::arc::R<ns::Uuid>,
+    excluded_audio_object_ids: Vec<u32>,
     stream_samples_pushed: Arc<AtomicU64>,
+    stream_initial_sample_rate: u32,
     pub tap_uid: String,
     pub sample_rate: u32,
     pub channels: u16,
@@ -507,7 +543,7 @@ impl MacosTapCapture {
     pub fn start_with_shared(
         producer: SampleProducer,
         armed: Arc<AtomicBool>,
-        config: TapConfig,
+        config: &TapConfig,
         metrics: Arc<TrackMetrics>,
         telemetry: Arc<TapTelemetry>,
         generation: u64,
@@ -534,7 +570,9 @@ impl MacosTapCapture {
         };
         let output_device_uid = output_uid.to_string();
 
-        let excluded_processes = build_self_exclude_list();
+        let excluded_audio_object_ids =
+            merge_self_and_excluded_ids(&config.excluded_audio_object_ids, self_audio_object_id());
+        let excluded_processes = build_exclude_ns_array(&excluded_audio_object_ids);
         let mut tap_desc =
             TapDesc::with_stereo_global_tap_excluding_processes(&excluded_processes);
         debug_assert!(
@@ -631,6 +669,10 @@ impl MacosTapCapture {
             ));
         };
         let sample_rate = sample_rate_f64.round() as u32;
+        let stream_initial_sample_rate =
+            select_stream_initial_rate(agg_rate, Some(tap_asbd.sample_rate), output_rate)
+                .map(|sr| sr.round() as u32)
+                .unwrap_or(sample_rate);
 
         let encoding = match resolve_encoding(&tap_asbd) {
             Ok(enc) => enc,
@@ -729,7 +771,10 @@ impl MacosTapCapture {
             started: false,
             ctx_ptr,
             tap_guard: Some(tap_guard),
+            tap_uuid: fresh_uuid,
+            excluded_audio_object_ids,
             stream_samples_pushed,
+            stream_initial_sample_rate,
             tap_uid,
             sample_rate,
             channels,
@@ -750,6 +795,42 @@ impl MacosTapCapture {
 
     pub fn stream_samples_pushed(&self) -> u64 {
         self.stream_samples_pushed.load(Ordering::Acquire)
+    }
+
+    pub fn stream_initial_sample_rate_hz(&self) -> u32 {
+        self.stream_initial_sample_rate
+    }
+
+    pub fn excluded_audio_object_ids(&self) -> &[u32] {
+        &self.excluded_audio_object_ids
+    }
+
+    pub fn update_excluded_processes(&mut self, extra_ids: &[u32]) -> Result<bool> {
+        let next_ids = merge_self_and_excluded_ids(extra_ids, self_audio_object_id());
+        if next_ids == self.excluded_audio_object_ids {
+            return Ok(false);
+        }
+        let tap_guard = self
+            .tap_guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("cannot update excluded processes after Tap teardown"))?;
+
+        let excluded_processes = build_exclude_ns_array(&next_ids);
+        let mut tap_desc =
+            TapDesc::with_stereo_global_tap_excluding_processes(&excluded_processes);
+        debug_assert!(
+            tap_desc.is_exclusive(),
+            "hot-updated TapDesc must preserve isExclusive = true"
+        );
+        tap_desc.set_uuid(Some(&self.tap_uuid));
+        tap_desc.set_mute_behavior(TapMuteBehavior::Unmuted);
+        tap_desc.set_private(true);
+
+        tap_guard
+            .set_desc(tap_desc)
+            .map_err(|status| anyhow!("failed to hot-update kAudioTapPropertyDescription: {status:?}"))?;
+        self.excluded_audio_object_ids = next_ids;
+        Ok(true)
     }
 
     pub fn take_nominal_rate_changed(&self) -> bool {
@@ -888,15 +969,37 @@ fn remove_single_rate_listener(obj: Option<Obj>, registered: bool, flag_ptr: *mu
     }
 }
 
-fn build_self_exclude_list() -> cidre::arc::R<ns::Array<ns::Number>> {
+fn self_audio_object_id() -> Option<u32> {
     let pid = std::process::id() as i32;
     if let Ok(proc_obj) = Process::with_pid(pid)
         && proc_obj.0 != Obj::UNKNOWN
     {
-        let num = ns::Number::with_u32(proc_obj.0.0);
-        return ns::Array::from_slice(&[num.as_ref()]);
+        return Some(proc_obj.0.0);
     }
-    ns::Array::new()
+    None
+}
+
+fn merge_self_and_excluded_ids(extra_ids: &[u32], self_obj_id: Option<u32>) -> Vec<u32> {
+    let mut ids = Vec::with_capacity(extra_ids.len() + usize::from(self_obj_id.is_some()));
+    if let Some(self_id) = self_obj_id
+        && self_id != 0
+    {
+        ids.push(self_id);
+    }
+    ids.extend(extra_ids.iter().copied().filter(|&id| id != 0));
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn build_exclude_ns_array(ids: &[u32]) -> cidre::arc::R<ns::Array<ns::Number>> {
+    if ids.is_empty() {
+        return ns::Array::new();
+    }
+    let nums: Vec<cidre::arc::R<ns::Number>> =
+        ids.iter().map(|&id| ns::Number::with_u32(id)).collect();
+    let refs: Vec<&ns::Number> = nums.iter().map(AsRef::as_ref).collect();
+    ns::Array::from_slice(&refs)
 }
 
 fn resolve_encoding(asbd: &cat::AudioStreamBasicDesc) -> Result<TapSampleEncoding> {
@@ -1519,7 +1622,10 @@ mod tests {
             started: true,
             ctx_ptr,
             tap_guard: None,
+            tap_uuid: ns::Uuid::new(),
+            excluded_audio_object_ids: Vec::new(),
             stream_samples_pushed: Arc::new(AtomicU64::new(0)),
+            stream_initial_sample_rate: 48_000,
             tap_uid: "test-tap".to_owned(),
             sample_rate: 48_000,
             channels: 2,
@@ -1560,6 +1666,52 @@ mod tests {
             select_runtime_nominal_rate(48_000, Some(48_000.0), Some(48_000.0), Some(24_000.0)),
             Some(24_000.0)
         );
+    }
+
+    #[test]
+    fn airpods_hfp_separates_watchdog_24khz_nominal_from_48khz_initial_stream_rate() {
+        // Real AirPods 4 HFP behavior: output_device nominal is 24000 Hz while aggregate/tap delivers 48000 Hz.
+        let output_rate = Some(24_000.0);
+        let agg_rate = Some(48_000.0);
+        let tap_asbd_rate = Some(48_000.0);
+
+        let watchdog_initial =
+            select_initial_nominal_rate(output_rate, agg_rate, tap_asbd_rate).unwrap();
+        let stream_initial =
+            select_stream_initial_rate(agg_rate, tap_asbd_rate, output_rate).unwrap();
+
+        assert_eq!(watchdog_initial as u32, 24_000);
+        assert_eq!(stream_initial as u32, 48_000);
+
+        // Watchdog still sees 24k -> 48k transition when AirPods leave HFP back to A2DP.
+        assert_eq!(
+            select_runtime_nominal_rate(24_000, agg_rate, Some(24_000.0), agg_rate),
+            Some(24_000.0)
+        );
+        assert_eq!(
+            select_runtime_nominal_rate(24_000, agg_rate, Some(48_000.0), agg_rate),
+            Some(48_000.0)
+        );
+
+        // Fallback order for initial stream rate: agg -> tap_asbd -> output.
+        assert_eq!(
+            select_stream_initial_rate(None, Some(48_000.0), Some(24_000.0)),
+            Some(48_000.0)
+        );
+        assert_eq!(
+            select_stream_initial_rate(None, None, Some(24_000.0)),
+            Some(24_000.0)
+        );
+    }
+
+    #[test]
+    fn merge_self_and_excluded_ids_always_includes_self_and_deduplicates() {
+        assert_eq!(
+            merge_self_and_excluded_ids(&[42, 0, 17, 42, 9], Some(9)),
+            vec![9, 17, 42]
+        );
+        assert_eq!(merge_self_and_excluded_ids(&[], Some(11)), vec![11]);
+        assert_eq!(merge_self_and_excluded_ids(&[0, 5], None), vec![5]);
     }
 
     #[test]

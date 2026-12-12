@@ -4,6 +4,7 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecorderState {
     Idle,
+    StandbyPreRoll,
     Recording,
     RecoveringTap,
     Sealing,
@@ -13,6 +14,7 @@ impl fmt::Display for RecorderState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Idle => f.write_str("idle"),
+            Self::StandbyPreRoll => f.write_str("standby_preroll"),
             Self::Recording => f.write_str("recording"),
             Self::RecoveringTap => f.write_str("recovering_tap"),
             Self::Sealing => f.write_str("sealing"),
@@ -47,6 +49,18 @@ impl StateMachine {
 
     pub fn state(&self) -> RecorderState {
         self.state
+    }
+
+    pub fn enter_standby(&mut self) -> Result<(), TransitionError> {
+        self.transition(RecorderState::Idle, RecorderState::StandbyPreRoll)
+    }
+
+    pub fn exit_standby(&mut self) -> Result<(), TransitionError> {
+        self.transition(RecorderState::StandbyPreRoll, RecorderState::Idle)
+    }
+
+    pub fn promote_to_recording(&mut self) -> Result<(), TransitionError> {
+        self.transition(RecorderState::StandbyPreRoll, RecorderState::Recording)
     }
 
     pub fn start_recording(&mut self) -> Result<(), TransitionError> {
@@ -131,6 +145,58 @@ mod tests {
         sm.begin_sealing().unwrap();
         assert_eq!(sm.state(), RecorderState::Sealing);
 
+        sm.finish_sealing().unwrap();
+        assert_eq!(sm.state(), RecorderState::Idle);
+    }
+
+    #[test]
+    fn standby_preroll_transitions_support_cancel_and_promotion() {
+        let mut sm = StateMachine::new();
+        assert_eq!(sm.state(), RecorderState::Idle);
+
+        sm.enter_standby().unwrap();
+        assert_eq!(sm.state(), RecorderState::StandbyPreRoll);
+        assert_eq!(sm.state().to_string(), "standby_preroll");
+
+        assert_eq!(
+            sm.enter_standby(),
+            Err(TransitionError {
+                from: RecorderState::StandbyPreRoll,
+                to: RecorderState::StandbyPreRoll,
+            })
+        );
+        assert_eq!(
+            sm.start_recording(),
+            Err(TransitionError {
+                from: RecorderState::StandbyPreRoll,
+                to: RecorderState::Recording,
+            })
+        );
+        assert_eq!(
+            sm.begin_tap_recovery(),
+            Err(TransitionError {
+                from: RecorderState::StandbyPreRoll,
+                to: RecorderState::RecoveringTap,
+            })
+        );
+        assert_eq!(
+            sm.begin_sealing(),
+            Err(TransitionError {
+                from: RecorderState::StandbyPreRoll,
+                to: RecorderState::Sealing,
+            })
+        );
+
+        sm.exit_standby().unwrap();
+        assert_eq!(sm.state(), RecorderState::Idle);
+
+        sm.enter_standby().unwrap();
+        sm.promote_to_recording().unwrap();
+        assert_eq!(sm.state(), RecorderState::Recording);
+
+        sm.begin_tap_recovery().unwrap();
+        sm.finish_tap_recovery().unwrap();
+        sm.begin_sealing().unwrap();
         sm.finish_sealing().unwrap();
         assert_eq!(sm.state(), RecorderState::Idle);
     }

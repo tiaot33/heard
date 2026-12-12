@@ -1,5 +1,6 @@
 use crate::capture::SampleConsumer;
 use crate::capture::resampler::{MonoResampler, sanitize_sample};
+use crate::preroll::PreRollBuffer;
 use anyhow::{Context, Result};
 use hound::{SampleFormat, WavSpec, WavWriter};
 use ringbuf::traits::{Consumer, Observer};
@@ -49,6 +50,8 @@ impl MixerConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct MixerStats {
     pub frames_written: u64,
+    pub preroll_frames_flushed: u64,
+    pub wav_created: bool,
     pub mic_rms_db: f64,
     pub sys_rms_db: f64,
     pub mic_zero_filled_frames: u64,
@@ -264,6 +267,10 @@ enum MixerControlMsg {
         consumer: SampleConsumer,
         input_rate_hz: f64,
     },
+    PromoteToRecording {
+        output_path: PathBuf,
+        ack: SyncSender<Result<u64>>,
+    },
 }
 
 pub struct AudioMixerHandle {
@@ -281,6 +288,44 @@ impl AudioMixerHandle {
         capture_armed: Arc<AtomicBool>,
     ) -> Result<Self> {
         let writer = create_wav_writer(&output_path, config.target_sample_rate)?;
+        Self::spawn_with_sink(
+            MixerSink::Recording(writer),
+            config,
+            mic_rx,
+            sys_rx,
+            capture_armed,
+        )
+    }
+
+    pub fn spawn_standby(
+        preroll_secs: u32,
+        config: MixerConfig,
+        mic_rx: SampleConsumer,
+        sys_rx: SampleConsumer,
+        capture_armed: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let preroll = PreRollBuffer::for_duration(config.target_sample_rate, preroll_secs);
+        eprintln!(
+            "mixer: standby pre-roll initialized (capacity_frames={}, memory_bytes={})",
+            preroll.capacity_frames(),
+            preroll.memory_bytes(),
+        );
+        Self::spawn_with_sink(
+            MixerSink::Standby(preroll),
+            config,
+            mic_rx,
+            sys_rx,
+            capture_armed,
+        )
+    }
+
+    fn spawn_with_sink(
+        sink: MixerSink,
+        config: MixerConfig,
+        mic_rx: SampleConsumer,
+        sys_rx: SampleConsumer,
+        capture_armed: Arc<AtomicBool>,
+    ) -> Result<Self> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_thread = Arc::clone(&stop_flag);
         let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(CONTROL_CHANNEL_CAPACITY);
@@ -289,7 +334,7 @@ impl AudioMixerHandle {
             .name("heard-mixer-writer".to_owned())
             .spawn(move || {
                 run_mixer_loop(
-                    writer,
+                    sink,
                     config,
                     mic_rx,
                     sys_rx,
@@ -305,6 +350,19 @@ impl AudioMixerHandle {
             ctrl_tx,
             join_handle: Some(join_handle),
         })
+    }
+
+    pub fn promote_to_recording(&self, output_path: PathBuf) -> Result<u64> {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.ctrl_tx
+            .send(MixerControlMsg::PromoteToRecording {
+                output_path,
+                ack: ack_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("mixer control channel closed before promotion"))?;
+        ack_rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("mixer thread exited before acknowledging promotion"))?
     }
 
     pub fn set_sys_input_rate_hz_at(&self, sample_offset: u64, rate_hz: f64) {
@@ -373,11 +431,18 @@ fn create_wav_writer(path: &Path, sample_rate: u32) -> Result<WavWriter<BufWrite
         .with_context(|| format!("failed to create WAV file {}", path.display()))
 }
 
+enum MixerSink {
+    Standby(PreRollBuffer),
+    Recording(WavWriter<BufWriter<File>>),
+}
+
 struct MixerState {
-    writer: WavWriter<BufWriter<File>>,
+    sink: MixerSink,
     mic_pending: VecDeque<f32>,
     sys_pending: VecDeque<f32>,
+    timeline_frames: u64,
     frames_written: u64,
+    preroll_frames_flushed: u64,
     max_frames: u64,
     mic_sum_sq: f64,
     sys_sum_sq: f64,
@@ -386,12 +451,14 @@ struct MixerState {
 }
 
 impl MixerState {
-    fn new(writer: WavWriter<BufWriter<File>>, max_skew_frames: usize, max_frames: u64) -> Self {
+    fn new(sink: MixerSink, max_skew_frames: usize, max_frames: u64) -> Self {
         Self {
-            writer,
+            sink,
             mic_pending: VecDeque::with_capacity(max_skew_frames * 2),
             sys_pending: VecDeque::with_capacity(max_skew_frames * 2),
+            timeline_frames: 0,
             frames_written: 0,
+            preroll_frames_flushed: 0,
             max_frames,
             mic_sum_sq: 0.0,
             sys_sum_sq: 0.0,
@@ -400,57 +467,128 @@ impl MixerState {
         }
     }
 
-    fn emit_frames(&mut self, count: usize) -> Result<()> {
-        for _ in 0..count {
-            if self.frames_written >= self.max_frames {
+    fn promote_to_recording(
+        &mut self,
+        output_path: &Path,
+        target_sample_rate: u32,
+    ) -> Result<u64> {
+        let MixerSink::Standby(ref mut preroll) = self.sink else {
+            anyhow::bail!("mixer is already in recording mode");
+        };
+
+        let buffered_frames = preroll.frame_count();
+        let mut writer = create_wav_writer(output_path, target_sample_rate)?;
+        let mut flushed = 0u64;
+        let max_frames = self.max_frames;
+        let frames_written = &mut self.frames_written;
+        let mic_sum_sq = &mut self.mic_sum_sq;
+        let sys_sum_sq = &mut self.sys_sum_sq;
+
+        preroll.drain_into(|left_i16, right_i16| -> Result<()> {
+            if *frames_written >= max_frames {
                 anyhow::bail!("WAV 4 GiB RIFF size limit reached");
             }
+            writer
+                .write_sample(left_i16)
+                .context("failed to write pre-roll left (mic) sample")?;
+            writer
+                .write_sample(right_i16)
+                .context("failed to write pre-roll right (sys) sample")?;
+            let lf = f64::from(left_i16) / 32768.0;
+            let rf = f64::from(right_i16) / 32768.0;
+            *mic_sum_sq += lf * lf;
+            *sys_sum_sq += rf * rf;
+            *frames_written += 1;
+            flushed += 1;
+            Ok(())
+        })?;
+        debug_assert_eq!(flushed as usize, buffered_frames);
 
+        self.preroll_frames_flushed = flushed;
+        self.sink = MixerSink::Recording(writer);
+        Ok(flushed)
+    }
+
+    fn emit_frames(&mut self, count: usize) -> Result<()> {
+        for _ in 0..count {
             let left = match self.mic_pending.pop_front() {
                 Some(s) => s,
                 None => {
-                    self.mic_zero_filled_frames += 1;
+                    if matches!(self.sink, MixerSink::Recording(_)) {
+                        self.mic_zero_filled_frames += 1;
+                    }
                     0.0
                 }
             };
             let right = match self.sys_pending.pop_front() {
                 Some(s) => s,
                 None => {
-                    self.sys_zero_filled_frames += 1;
+                    if matches!(self.sink, MixerSink::Recording(_)) {
+                        self.sys_zero_filled_frames += 1;
+                    }
                     0.0
                 }
             };
 
             let left_clamped = sanitize_sample(left);
             let right_clamped = sanitize_sample(right);
-            self.mic_sum_sq += f64::from(left_clamped) * f64::from(left_clamped);
-            self.sys_sum_sq += f64::from(right_clamped) * f64::from(right_clamped);
+            let left_i16 = f32_to_i16(left_clamped);
+            let right_i16 = f32_to_i16(right_clamped);
 
-            self.writer
-                .write_sample(f32_to_i16(left_clamped))
-                .context("failed to write left (mic) sample")?;
-            self.writer
-                .write_sample(f32_to_i16(right_clamped))
-                .context("failed to write right (sys) sample")?;
-            self.frames_written += 1;
+            match &mut self.sink {
+                MixerSink::Standby(preroll) => {
+                    preroll.push_stereo_frame(left_i16, right_i16);
+                }
+                MixerSink::Recording(writer) => {
+                    if self.frames_written >= self.max_frames {
+                        anyhow::bail!("WAV 4 GiB RIFF size limit reached");
+                    }
+                    self.mic_sum_sq += f64::from(left_clamped) * f64::from(left_clamped);
+                    self.sys_sum_sq += f64::from(right_clamped) * f64::from(right_clamped);
+                    writer
+                        .write_sample(left_i16)
+                        .context("failed to write left (mic) sample")?;
+                    writer
+                        .write_sample(right_i16)
+                        .context("failed to write right (sys) sample")?;
+                    self.frames_written += 1;
+                }
+            }
+            self.timeline_frames += 1;
         }
         Ok(())
     }
 
     fn emit_silence(&mut self, count: usize) -> Result<()> {
-        for _ in 0..count {
-            if self.frames_written >= self.max_frames {
-                anyhow::bail!("WAV 4 GiB RIFF size limit reached");
+        match &mut self.sink {
+            MixerSink::Standby(preroll) => {
+                const ZERO_CHUNK_FRAMES: usize = 256;
+                const ZERO_CHUNK: [i16; ZERO_CHUNK_FRAMES * 2] = [0i16; ZERO_CHUNK_FRAMES * 2];
+                let mut remaining = count;
+                while remaining > 0 {
+                    let chunk = remaining.min(ZERO_CHUNK_FRAMES);
+                    preroll.push_interleaved(&ZERO_CHUNK[..chunk * 2]);
+                    remaining -= chunk;
+                }
+                self.timeline_frames += count as u64;
             }
-            self.mic_zero_filled_frames += 1;
-            self.sys_zero_filled_frames += 1;
-            self.writer
-                .write_sample(0i16)
-                .context("failed to write left (mic) silence sample")?;
-            self.writer
-                .write_sample(0i16)
-                .context("failed to write right (sys) silence sample")?;
-            self.frames_written += 1;
+            MixerSink::Recording(writer) => {
+                for _ in 0..count {
+                    if self.frames_written >= self.max_frames {
+                        anyhow::bail!("WAV 4 GiB RIFF size limit reached");
+                    }
+                    self.mic_zero_filled_frames += 1;
+                    self.sys_zero_filled_frames += 1;
+                    writer
+                        .write_sample(0i16)
+                        .context("failed to write left (mic) silence sample")?;
+                    writer
+                        .write_sample(0i16)
+                        .context("failed to write right (sys) silence sample")?;
+                    self.frames_written += 1;
+                    self.timeline_frames += 1;
+                }
+            }
         }
         Ok(())
     }
@@ -460,18 +598,44 @@ impl MixerState {
         wall_clock_zero_filled_frames: u64,
         wall_clock_reanchors: u64,
     ) -> Result<MixerStats> {
-        self.writer
-            .finalize()
-            .context("failed to finalize stereo WAV header")?;
-        Ok(MixerStats {
-            frames_written: self.frames_written,
-            mic_rms_db: compute_rms_db(self.mic_sum_sq, self.frames_written),
-            sys_rms_db: compute_rms_db(self.sys_sum_sq, self.frames_written),
-            mic_zero_filled_frames: self.mic_zero_filled_frames,
-            sys_zero_filled_frames: self.sys_zero_filled_frames,
-            wall_clock_zero_filled_frames,
-            wall_clock_reanchors,
-        })
+        match self.sink {
+            MixerSink::Recording(writer) => {
+                writer
+                    .finalize()
+                    .context("failed to finalize stereo WAV header")?;
+                Ok(MixerStats {
+                    frames_written: self.frames_written,
+                    preroll_frames_flushed: self.preroll_frames_flushed,
+                    wav_created: true,
+                    mic_rms_db: compute_rms_db(self.mic_sum_sq, self.frames_written),
+                    sys_rms_db: compute_rms_db(self.sys_sum_sq, self.frames_written),
+                    mic_zero_filled_frames: self.mic_zero_filled_frames,
+                    sys_zero_filled_frames: self.sys_zero_filled_frames,
+                    wall_clock_zero_filled_frames,
+                    wall_clock_reanchors,
+                })
+            }
+            MixerSink::Standby(mut preroll) => {
+                preroll.clear();
+                Ok(MixerStats {
+                    frames_written: 0,
+                    preroll_frames_flushed: 0,
+                    wav_created: false,
+                    mic_rms_db: f64::NEG_INFINITY,
+                    sys_rms_db: f64::NEG_INFINITY,
+                    mic_zero_filled_frames: 0,
+                    sys_zero_filled_frames: 0,
+                    wall_clock_zero_filled_frames: 0,
+                    wall_clock_reanchors,
+                })
+            }
+        }
+    }
+
+    fn finalize_best_effort(self) {
+        if let MixerSink::Recording(writer) = self.sink {
+            let _ = writer.finalize();
+        }
     }
 }
 
@@ -624,7 +788,7 @@ struct MixerLoopContext<'a> {
 }
 
 fn run_mixer_loop(
-    writer: WavWriter<BufWriter<File>>,
+    sink: MixerSink,
     config: MixerConfig,
     mic_rx: SampleConsumer,
     sys_rx: SampleConsumer,
@@ -639,11 +803,11 @@ fn run_mixer_loop(
         stop_flag,
         max_frames: MAX_RIFF_PCM_FRAMES,
     };
-    run_mixer_loop_with_context(writer, mic_rx, sys_rx, ctx)
+    run_mixer_loop_with_context(sink, mic_rx, sys_rx, ctx)
 }
 
 fn run_mixer_loop_with_context(
-    writer: WavWriter<BufWriter<File>>,
+    sink: MixerSink,
     mut mic_rx: SampleConsumer,
     sys_rx: SampleConsumer,
     ctx: MixerLoopContext<'_>,
@@ -657,7 +821,7 @@ fn run_mixer_loop_with_context(
         MonoResampler::new(f64::from(config.mic_sample_rate), f64::from(config.target_sample_rate))?;
     let mut sys = SysStreamState::new(sys_rx, config.sys_sample_rate, config.target_sample_rate)?;
     let mut mic_buf = [0.0f32; READ_CHUNK_LEN];
-    let mut state = MixerState::new(writer, config.max_skew_frames, max_frames);
+    let mut state = MixerState::new(sink, config.max_skew_frames, max_frames);
     let mut wall_clock = WallClockAligner::new(
         config.target_sample_rate,
         config.wall_clock_lag_threshold,
@@ -672,7 +836,7 @@ fn run_mixer_loop_with_context(
         loop {
             let is_armed = capture_armed.load(Ordering::Acquire);
             if !wall_clock.is_anchored() && is_armed {
-                wall_clock.anchor(Instant::now(), state.frames_written);
+                wall_clock.anchor(Instant::now(), state.timeline_frames);
             } else if wall_clock.is_anchored() && !is_armed && disarmed_at.is_none() {
                 disarmed_at = Some(Instant::now());
             }
@@ -787,12 +951,32 @@ fn run_mixer_loop_with_context(
                         sys_stalled = false;
                         enqueue_rate_updates(&mut pending_ctrl, &mut sys.pending_rate_changes);
                     }
+                    MixerControlMsg::PromoteToRecording { .. } => {
+                        let Some(MixerControlMsg::PromoteToRecording { output_path, ack }) =
+                            pending_ctrl.pop_front()
+                        else {
+                            break;
+                        };
+                        handled_stream_ctrl = true;
+                        let res =
+                            state.promote_to_recording(&output_path, config.target_sample_rate);
+                        match res {
+                            Ok(flushed) => {
+                                let _ = ack.send(Ok(flushed));
+                            }
+                            Err(err) => {
+                                let err_msg = format!("{err:#}");
+                                let _ = ack.send(Err(anyhow::anyhow!(err_msg)));
+                                return Err(err);
+                            }
+                        }
+                    }
                 }
             }
 
             if wall_clock.is_anchored() && disarmed_at.is_none() {
                 let now = Instant::now();
-                if wall_clock.would_pad(now, state.frames_written) {
+                if wall_clock.would_pad(now, state.timeline_frames) {
                     if mic_resampler.has_buffered_frames() {
                         mic_resampler.flush(&mut state.mic_pending);
                     }
@@ -851,6 +1035,20 @@ fn run_mixer_loop_with_context(
                                 rate_hz,
                             });
                         }
+                        Some(MixerControlMsg::PromoteToRecording { output_path, ack }) => {
+                            let res =
+                                state.promote_to_recording(&output_path, config.target_sample_rate);
+                            match res {
+                                Ok(flushed) => {
+                                    let _ = ack.send(Ok(flushed));
+                                }
+                                Err(err) => {
+                                    let err_msg = format!("{err:#}");
+                                    let _ = ack.send(Err(anyhow::anyhow!(err_msg)));
+                                    return Err(err);
+                                }
+                            }
+                        }
                         None => break,
                     }
                 }
@@ -879,7 +1077,7 @@ fn run_mixer_loop_with_context(
     match loop_result {
         Ok(()) => state.finalize(wall_clock.zero_filled_frames(), wall_clock.reanchor_count()),
         Err(err) => {
-            let _ = state.writer.finalize();
+            state.finalize_best_effort();
             Err(err)
         }
     }
@@ -890,7 +1088,7 @@ fn apply_wall_clock_resume(
     state: &mut MixerState,
     now: Instant,
 ) -> Result<()> {
-    match wall_clock.align_on_resume(now, state.frames_written) {
+    match wall_clock.align_on_resume(now, state.timeline_frames) {
         WallClockAction::Aligned => Ok(()),
         WallClockAction::PadSilence { frames, lag_ms } => {
             eprintln!(
@@ -917,9 +1115,9 @@ fn apply_wall_clock_action(
     is_final: bool,
 ) -> Result<()> {
     let action = if is_final {
-        wall_clock.evaluate_final(now, state.frames_written)
+        wall_clock.evaluate_final(now, state.timeline_frames)
     } else {
-        wall_clock.evaluate(now, state.frames_written)
+        wall_clock.evaluate(now, state.timeline_frames)
     };
     match action {
         WallClockAction::Aligned => Ok(()),
@@ -1287,7 +1485,7 @@ mod tests {
         let (_ctrl_tx, ctrl_rx) = mpsc::sync_channel(CONTROL_CHANNEL_CAPACITY);
         let stop_flag = AtomicBool::new(true);
         let err = run_mixer_loop_with_context(
-            writer,
+            MixerSink::Recording(writer),
             mic_rx,
             sys_rx,
             MixerLoopContext {
@@ -1378,7 +1576,7 @@ mod tests {
         let stop_flag = AtomicBool::new(true);
 
         let stats = run_mixer_loop_with_context(
-            writer,
+            MixerSink::Recording(writer),
             mic_rx,
             sys_rx,
             MixerLoopContext {
@@ -1585,5 +1783,95 @@ mod tests {
             skew_frames < 240,
             "expected ~0 inter-track skew after Tap stall, got {skew_frames} frames (left={left_impulse}, right={right_impulse})"
         );
+    }
+
+    #[test]
+    fn standby_preroll_seamless_splice_preserves_continuous_sine_wave() {
+        let path = temp_wav_path("preroll-seamless-splice");
+        let _ = std::fs::remove_file(&path);
+        let (mut mic_tx, mic_rx) = create_ring_buffer(65_536);
+        let (mut sys_tx, sys_rx) = create_ring_buffer(65_536);
+
+        let sr = 8_000u32;
+        let total_frames = 16_000usize;
+        let pre_frames = 12_000usize; // 1.5s into a 1.0s (8000-frame) ring -> wraps around!
+        let ring_frames = 8_000usize;
+        let left_full = sine_wave(440.0, sr, total_frames, 0.5);
+        let right_full = sine_wave(660.0, sr, total_frames, 0.4);
+
+        let armed = Arc::new(AtomicBool::new(true));
+        let mut cfg = MixerConfig::new(sr, sr, sr);
+        cfg.wall_clock_lag_threshold = Duration::from_secs(60);
+        let handle =
+            AudioMixerHandle::spawn_standby(1, cfg, mic_rx, sys_rx, Arc::clone(&armed)).unwrap();
+
+        assert_eq!(mic_tx.push_slice(&left_full[..pre_frames]), pre_frames);
+        assert_eq!(sys_tx.push_slice(&right_full[..pre_frames]), pre_frames);
+        thread::sleep(Duration::from_millis(40));
+
+        // Zero disk file creation while still in StandbyPreRoll.
+        assert!(!path.exists(), "WAV file must not exist during StandbyPreRoll");
+
+        let flushed = handle.promote_to_recording(path.clone()).unwrap();
+        assert_eq!(flushed, ring_frames as u64);
+
+        assert_eq!(
+            mic_tx.push_slice(&left_full[pre_frames..]),
+            total_frames - pre_frames
+        );
+        assert_eq!(
+            sys_tx.push_slice(&right_full[pre_frames..]),
+            total_frames - pre_frames
+        );
+
+        let stats = handle.stop_and_join().unwrap();
+        let (spec, left, right) = read_stereo_wav(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert!(stats.wav_created);
+        assert_eq!(stats.preroll_frames_flushed, ring_frames as u64);
+        let expected_len = ring_frames + (total_frames - pre_frames);
+        assert_eq!(spec.sample_rate, sr);
+        assert_eq!(stats.frames_written, expected_len as u64);
+        assert_eq!(left.len(), expected_len);
+        assert_eq!(right.len(), expected_len);
+
+        // Verify sample-exact continuity across the entire ring wrap + standby->recording splice boundary.
+        let expected_start = pre_frames - ring_frames;
+        for i in 0..expected_len {
+            let exp_l = f32_to_i16(left_full[expected_start + i]);
+            let exp_r = f32_to_i16(right_full[expected_start + i]);
+            assert_eq!(
+                left[i], exp_l,
+                "left mismatch at output frame {i} (seam at {ring_frames})"
+            );
+            assert_eq!(
+                right[i], exp_r,
+                "right mismatch at output frame {i} (seam at {ring_frames})"
+            );
+        }
+    }
+
+    #[test]
+    fn standby_stop_without_promotion_creates_no_wav_file() {
+        let path = temp_wav_path("standby-cancelled-no-wav");
+        let _ = std::fs::remove_file(&path);
+        let (mut mic_tx, mic_rx) = create_ring_buffer(16_384);
+        let (mut sys_tx, sys_rx) = create_ring_buffer(16_384);
+
+        let tone = sine_wave(440.0, 48_000, 4_800, 0.5);
+        assert_eq!(mic_tx.push_slice(&tone), 4_800);
+        assert_eq!(sys_tx.push_slice(&tone), 4_800);
+
+        let armed = Arc::new(AtomicBool::new(true));
+        let cfg = MixerConfig::new(48_000, 48_000, 48_000);
+        let handle = AudioMixerHandle::spawn_standby(10, cfg, mic_rx, sys_rx, armed).unwrap();
+        thread::sleep(Duration::from_millis(30));
+
+        let stats = handle.stop_and_join().unwrap();
+        assert!(!stats.wav_created);
+        assert_eq!(stats.frames_written, 0);
+        assert_eq!(stats.preroll_frames_flushed, 0);
+        assert!(!path.exists(), "stopping in StandbyPreRoll must not create any WAV file");
     }
 }
