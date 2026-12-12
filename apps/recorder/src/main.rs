@@ -7,14 +7,13 @@ use heard_recorder::chunker::{
     recover_incomplete_sessions,
 };
 use heard_recorder::cli::{
-    self, Cli, Commands, ControlRequest, ControlResponse, RecorderConfig, RecorderStatus,
-    ResolvedRuntimeArgs,
+    self, Cli, Commands, ControlRequest, ControlResponse, DaemonCliOverrides, DaemonRuntimeConfig,
+    RecorderConfig, RecorderStatus, ResolvedRuntimeArgs,
 };
 use heard_recorder::current_rss_mb;
 use heard_recorder::detect::DEFAULT_HAL_DEBOUNCE;
 use heard_recorder::detect::rules::{BlacklistConfig, DetectorConfig};
 use heard_recorder::detect;
-#[cfg(test)]
 use heard_recorder::meta;
 use heard_recorder::mixer::{self, AudioMixerHandle, MixerConfig};
 use heard_recorder::outbox::Outbox;
@@ -81,18 +80,13 @@ struct RecordOptions {
 
 struct DaemonOptions {
     data_dir: PathBuf,
-    chunk_secs: u32,
     sample_rate: u32,
     drift_compensation: bool,
     watchdog_config: WatchdogConfig,
     extra_exclude_apps: Vec<String>,
     no_default_blacklist: bool,
-    auto_detect: bool,
-    preroll_secs: u32,
     detector_config: DetectorConfig,
-    server_url: Option<String>,
-    auth_token: Option<String>,
-    retain_uploaded: bool,
+    runtime_cfg: DaemonRuntimeConfig,
 }
 
 fn format_sealed_session_output(
@@ -145,6 +139,10 @@ fn main() -> Result<()> {
     if matches!(cli.command, Commands::Devices) {
         return cmd_devices();
     }
+    if let Commands::Config { action } = cli.command {
+        let data_dir = cli.data_dir.unwrap_or_else(meta::default_data_dir);
+        return cli::cmd_config(&data_dir, action, cli.server_url, cli.auth_token, cli.json);
+    }
 
     let effective_data_dir = resolve_effective_data_dir_override(cli.data_dir, &cli.command);
     let runtime = ResolvedRuntimeArgs::from_cli(
@@ -155,7 +153,9 @@ fn main() -> Result<()> {
     )?;
 
     match cli.command {
-        Commands::Devices => unreachable!("handled before runtime config load"),
+        Commands::Devices | Commands::Config { .. } => {
+            unreachable!("handled before runtime config load")
+        }
         Commands::Detect {
             watch,
             debounce_ms,
@@ -271,11 +271,20 @@ fn main() -> Result<()> {
             preroll_secs,
             end_grace_secs,
             retain_uploaded,
+            audio_codec,
         } => {
             let _ = validate_record_args(sample_rate, None)?;
-            if chunk_secs == 0 {
-                anyhow::bail!("chunk_secs must be >= 1");
-            }
+            let runtime_cfg = DaemonRuntimeConfig::from_runtime(
+                &runtime,
+                DaemonCliOverrides {
+                    chunk_secs,
+                    auto_detect,
+                    preroll_secs,
+                    end_grace_secs,
+                    retain_uploaded,
+                    audio_codec,
+                },
+            )?;
             let watchdog_config = WatchdogConfig {
                 stall_timeout: validate_positive_duration(
                     "stall_timeout_secs",
@@ -285,7 +294,10 @@ fn main() -> Result<()> {
                 debounce_duration: validate_positive_duration("debounce_secs", debounce_secs)?,
                 ..WatchdogConfig::default()
             };
-            let end_grace_period = validate_positive_duration("end_grace_secs", end_grace_secs)?;
+            let end_grace_period = validate_positive_duration(
+                "end_grace_secs",
+                runtime_cfg.effective.end_grace_secs,
+            )?;
             let detector_config = DetectorConfig {
                 end_grace_period,
                 ..DetectorConfig::default()
@@ -293,18 +305,13 @@ fn main() -> Result<()> {
 
             cmd_daemon_platform(DaemonOptions {
                 data_dir: runtime.data_dir,
-                chunk_secs,
                 sample_rate,
                 drift_compensation,
                 watchdog_config,
                 extra_exclude_apps: exclude_apps,
                 no_default_blacklist,
-                auto_detect,
-                preroll_secs,
                 detector_config,
-                server_url: runtime.server_url,
-                auth_token: runtime.auth_token,
-                retain_uploaded: retain_uploaded || runtime.persisted_config.retain_uploaded,
+                runtime_cfg,
             })
         }
     }
@@ -1465,7 +1472,7 @@ impl ActiveDaemonCapture {
                 Arc::clone(&capture_armed),
             )?,
             None => AudioMixerHandle::spawn_standby(
-                opts.preroll_secs,
+                opts.runtime_cfg.effective.preroll_secs,
                 mixer_config,
                 mic_rx,
                 sys_rx,
@@ -1741,45 +1748,453 @@ impl ActiveDaemonCapture {
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_daemon_uploader_thread(
-    data_dir: PathBuf,
-    server_url: String,
-    auth_token: String,
-    retain_uploaded: bool,
-    stop_requested: Arc<AtomicBool>,
-) -> Result<(mpsc::SyncSender<()>, thread::JoinHandle<()>)> {
-    let mut cfg = UploaderConfig::new(server_url, auth_token);
-    cfg.retain_uploaded = retain_uploaded;
-    let uploader = Uploader::new(cfg)?;
-    let (tx, rx) = mpsc::sync_channel::<()>(8);
-
-    let handle = thread::Builder::new()
-        .name("heard-outbox-uploader".to_owned())
-        .spawn(move || {
-            let outbox = Outbox::new(data_dir);
-            while !stop_requested.load(Ordering::Acquire) {
-                if let Err(err) =
-                    uploader.flush_outbox_cancellable(&outbox, false, Some(&stop_requested))
-                {
-                    eprintln!("daemon: outbox uploader error: {err:#}");
-                }
-                if stop_requested.load(Ordering::Acquire) {
-                    break;
-                }
-                match rx.recv_timeout(DAEMON_UPLOAD_POLL_INTERVAL) {
-                    Ok(()) => {}
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-        })
-        .context("failed to spawn outbox uploader thread")?;
-
-    Ok((tx, handle))
+struct UploaderWorker {
+    wake_tx: Option<mpsc::SyncSender<()>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
 }
 
 #[cfg(target_os = "macos")]
-fn cmd_daemon_platform(opts: DaemonOptions) -> Result<()> {
+impl UploaderWorker {
+    fn spawn(
+        data_dir: PathBuf,
+        server_url: String,
+        auth_token: String,
+        retain_uploaded: bool,
+    ) -> Result<Self> {
+        let mut cfg = UploaderConfig::new(server_url, auth_token);
+        cfg.retain_uploaded = retain_uploaded;
+        let uploader = Uploader::new(cfg)?;
+        let (tx, rx) = mpsc::sync_channel::<()>(8);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::Builder::new()
+            .name("heard-outbox-uploader".to_owned())
+            .spawn(move || {
+                let outbox = Outbox::new(data_dir);
+                while !stop_bg.load(Ordering::Acquire) {
+                    if let Err(err) =
+                        uploader.flush_outbox_cancellable(&outbox, false, Some(&stop_bg))
+                    {
+                        eprintln!("daemon: outbox uploader error: {err:#}");
+                    }
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match rx.recv_timeout(DAEMON_UPLOAD_POLL_INTERVAL) {
+                        Ok(()) => {}
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .context("failed to spawn outbox uploader thread")?;
+
+        Ok(Self {
+            wake_tx: Some(tx),
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn trigger(&self) {
+        if let Some(ref tx) = self.wake_tx {
+            let _ = tx.try_send(());
+        }
+    }
+
+    fn stop_and_join(mut self) {
+        self.stop.store(true, Ordering::Release);
+        drop(self.wake_tx.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn maybe_start_standby_capture(
+    opts: &DaemonOptions,
+    blacklist: &BlacklistConfig,
+    snapshots: &[detect::AudioProcessSnapshot],
+    state_machine: &mut StateMachine,
+    active_capture: &mut Option<ActiveDaemonCapture>,
+) {
+    if !opts.runtime_cfg.effective.auto_detect
+        || opts.runtime_cfg.effective.preroll_secs == 0
+        || state_machine.state() != RecorderState::Idle
+        || active_capture.is_some()
+    {
+        return;
+    }
+    let excluded = blacklist.excluded_audio_object_ids(snapshots);
+    match ActiveDaemonCapture::start(opts, excluded, None, None, false) {
+        Ok(standby) => {
+            if let Err(err) = state_machine.enter_standby() {
+                eprintln!("daemon: warning: failed to enter standby state: {err:#}");
+                let _ = standby.stop_and_seal(state_machine);
+            } else {
+                *active_capture = Some(standby);
+            }
+        }
+        Err(err) => {
+            eprintln!(
+                "daemon: warning: failed to start standby pre-roll capture: {err:#}; continuing in idle state"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn rebuild_uploader_worker(
+    opts: &DaemonOptions,
+    uploader_bg: &mut Option<UploaderWorker>,
+) -> Result<()> {
+    if let Some(old) = uploader_bg.take() {
+        old.stop_and_join();
+    }
+    if let Some(ref url) = opts.runtime_cfg.effective.server_url {
+        let worker = UploaderWorker::spawn(
+            opts.data_dir.clone(),
+            url.clone(),
+            opts.runtime_cfg
+                .effective
+                .auth_token
+                .clone()
+                .unwrap_or_default(),
+            opts.runtime_cfg.effective.retain_uploaded,
+        )?;
+        *uploader_bg = Some(worker);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+struct DaemonControlState<'a> {
+    opts: &'a mut DaemonOptions,
+    outbox: &'a Outbox,
+    blacklist: &'a mut BlacklistConfig,
+    uploader_bg: &'a mut Option<UploaderWorker>,
+    process_watcher: &'a detect::macos_procs::MacosAudioProcessWatcher,
+    meeting_detector: &'a mut detect::rules::MeetingDetector,
+    detector_config_dirty: &'a mut bool,
+    state_machine: &'a mut StateMachine,
+    active_capture: &'a mut Option<ActiveDaemonCapture>,
+    stop_requested: &'a Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "macos")]
+fn handle_daemon_control_request(
+    req: ControlRequest,
+    ctx: &mut DaemonControlState<'_>,
+) -> ControlResponse {
+    use detect::rules::MeetingDetector;
+
+    match req {
+        ControlRequest::Status => {
+            let summary = ctx.outbox.summary().unwrap_or_default();
+            let (active_app, dur_sec) = match ctx.active_capture.as_ref() {
+                Some(cap)
+                    if matches!(
+                        ctx.state_machine.state(),
+                        RecorderState::Recording | RecorderState::RecoveringTap
+                    ) =>
+                {
+                    (cap.active_meeting_app.clone(), cap.recording_duration_sec())
+                }
+                _ => (None, 0.0),
+            };
+            ControlResponse {
+                ok: true,
+                error: None,
+                status: Some(RecorderStatus {
+                    state: ctx.state_machine.state().to_string(),
+                    active_meeting_app: active_app,
+                    recording_duration_sec: dur_sec,
+                    outbox_pending: summary.pending,
+                    outbox_failed: summary.failed_permanent,
+                    server_configured: ctx.opts.runtime_cfg.effective.server_url.is_some(),
+                }),
+                blacklist: None,
+                config: None,
+                session_client_id: None,
+                message: None,
+            }
+        }
+        ControlRequest::Start { title_hint, tags } => {
+            if matches!(
+                ctx.state_machine.state(),
+                RecorderState::Recording | RecorderState::RecoveringTap
+            ) {
+                return ControlResponse::err("recorder is already recording");
+            }
+            let mut chunk_cfg = ChunkedSessionConfig::new(
+                ctx.opts.data_dir.clone(),
+                "unknown",
+                ctx.opts.sample_rate,
+                ctx.opts.runtime_cfg.effective.chunk_secs,
+            );
+            chunk_cfg.title_hint = title_hint;
+            chunk_cfg.tags = tags;
+            let sid = chunk_cfg.session_client_id.clone();
+
+            if ctx.state_machine.state() == RecorderState::StandbyPreRoll
+                && let Some(ref mut cap) = *ctx.active_capture
+            {
+                match cap
+                    .mixer_handle
+                    .promote_to_chunked_cancellable(chunk_cfg, Arc::clone(ctx.stop_requested))
+                {
+                    Ok(Some(_flushed)) => {
+                        let _ = ctx.state_machine.promote_to_recording();
+                        cap.session_client_id = Some(sid.clone());
+                        cap.active_meeting_app = Some("manual".to_owned());
+                        cap.manual_recording = true;
+                        return ControlResponse {
+                            ok: true,
+                            error: None,
+                            status: None,
+                            blacklist: None,
+                            config: None,
+                            session_client_id: Some(sid),
+                            message: Some("promoted standby pre-roll to recording".to_owned()),
+                        };
+                    }
+                    Ok(None) => return ControlResponse::err("start cancelled during shutdown"),
+                    Err(err) => return ControlResponse::err(format!("failed to promote: {err:#}")),
+                }
+            }
+
+            let excluded = ctx
+                .blacklist
+                .excluded_audio_object_ids(ctx.process_watcher.latest_snapshots());
+            match ActiveDaemonCapture::start(
+                ctx.opts,
+                excluded,
+                Some(chunk_cfg),
+                Some("manual".to_owned()),
+                true,
+            ) {
+                Ok(cap) => {
+                    let _ = ctx.state_machine.start_recording();
+                    *ctx.active_capture = Some(cap);
+                    ControlResponse {
+                        ok: true,
+                        error: None,
+                        status: None,
+                        blacklist: None,
+                        config: None,
+                        session_client_id: Some(sid),
+                        message: Some("manual recording started".to_owned()),
+                    }
+                }
+                Err(err) => ControlResponse::err(format!("failed to start capture: {err:#}")),
+            }
+        }
+        ControlRequest::Stop => {
+            if !matches!(
+                ctx.state_machine.state(),
+                RecorderState::Recording | RecorderState::RecoveringTap
+            ) {
+                return ControlResponse::err("recorder is not currently recording");
+            }
+            let Some(cap) = ctx.active_capture.take() else {
+                return ControlResponse::err("no active capture handle");
+            };
+            let sid = cap.session_client_id.clone();
+            match cap.stop_and_seal(ctx.state_machine) {
+                Ok(stats) => {
+                    if *ctx.detector_config_dirty {
+                        *ctx.meeting_detector = MeetingDetector::new(ctx.opts.detector_config);
+                        *ctx.detector_config_dirty = false;
+                    }
+                    if let Some(ref worker) = *ctx.uploader_bg {
+                        worker.trigger();
+                    }
+                    maybe_start_standby_capture(
+                        ctx.opts,
+                        ctx.blacklist,
+                        ctx.process_watcher.latest_snapshots(),
+                        ctx.state_machine,
+                        ctx.active_capture,
+                    );
+                    let sealed_id = stats
+                        .sealed_session
+                        .as_ref()
+                        .map(|s| s.session_client_id.clone())
+                        .or(sid);
+                    ControlResponse {
+                        ok: true,
+                        error: None,
+                        status: None,
+                        blacklist: None,
+                        config: None,
+                        session_client_id: sealed_id,
+                        message: Some(format!(
+                            "sealed recording ({} frames)",
+                            stats.frames_written
+                        )),
+                    }
+                }
+                Err(err) => ControlResponse::err(format!("failed to seal recording: {err:#}")),
+            }
+        }
+        ControlRequest::BlacklistGet => ControlResponse {
+            ok: true,
+            error: None,
+            status: None,
+            blacklist: Some(
+                ctx.opts
+                    .runtime_cfg
+                    .persisted
+                    .blacklist_snapshot_with_overrides(
+                        &ctx.opts.extra_exclude_apps,
+                        ctx.opts.no_default_blacklist,
+                    ),
+            ),
+            config: None,
+            session_client_id: None,
+            message: None,
+        },
+        ControlRequest::BlacklistSet {
+            apps,
+            use_default_blacklist,
+        } => {
+            let mut disk_cfg = match RecorderConfig::load(&ctx.opts.data_dir) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    return ControlResponse::err(format!(
+                        "failed to reload config.json before blacklist update: {err:#}"
+                    ));
+                }
+            };
+            disk_cfg.custom_blacklist = apps;
+            if let Some(use_def) = use_default_blacklist {
+                disk_cfg.use_default_blacklist = use_def;
+            }
+            disk_cfg.normalize();
+            if let Err(err) = disk_cfg.save(&ctx.opts.data_dir) {
+                return ControlResponse::err(format!("failed to persist config.json: {err:#}"));
+            }
+            ctx.opts.runtime_cfg.sync_blacklist(&disk_cfg);
+            *ctx.blacklist = ctx.opts.runtime_cfg.persisted.to_blacklist_config(
+                &ctx.opts.extra_exclude_apps,
+                ctx.opts.no_default_blacklist,
+            );
+            if let Some(ref mut cap) = *ctx.active_capture {
+                let next_excluded = ctx
+                    .blacklist
+                    .excluded_audio_object_ids(ctx.process_watcher.latest_snapshots());
+                cap.set_desired_exclusions(next_excluded, Instant::now());
+            }
+            ControlResponse {
+                ok: true,
+                error: None,
+                status: None,
+                blacklist: Some(
+                    ctx.opts
+                        .runtime_cfg
+                        .persisted
+                        .blacklist_snapshot_with_overrides(
+                            &ctx.opts.extra_exclude_apps,
+                            ctx.opts.no_default_blacklist,
+                        ),
+                ),
+                config: None,
+                session_client_id: None,
+                message: Some("blacklist updated".to_owned()),
+            }
+        }
+        ControlRequest::ConfigGet => ControlResponse {
+            ok: true,
+            error: None,
+            status: None,
+            blacklist: None,
+            config: Some(ctx.opts.runtime_cfg.snapshot()),
+            session_client_id: None,
+            message: None,
+        },
+        ControlRequest::ConfigSet(patch) => {
+            let effects = match ctx
+                .opts
+                .runtime_cfg
+                .apply_live_patch(&ctx.opts.data_dir, &patch)
+            {
+                Ok(effects) => effects,
+                Err(err) => {
+                    return ControlResponse::err(format!("failed to update config: {err:#}"));
+                }
+            };
+
+            if effects.uploader_changed
+                && let Err(err) = rebuild_uploader_worker(ctx.opts, ctx.uploader_bg)
+            {
+                eprintln!("daemon: warning: failed to reload background uploader: {err:#}");
+            }
+
+            if effects.detector_changed {
+                ctx.opts.detector_config.end_grace_period =
+                    Duration::from_secs_f64(ctx.opts.runtime_cfg.effective.end_grace_secs);
+                let in_auto_recording = matches!(
+                    ctx.state_machine.state(),
+                    RecorderState::Recording | RecorderState::RecoveringTap
+                ) && ctx
+                    .active_capture
+                    .as_ref()
+                    .is_some_and(|cap| !cap.manual_recording);
+                if in_auto_recording {
+                    *ctx.detector_config_dirty = true;
+                } else {
+                    *ctx.meeting_detector = MeetingDetector::new(ctx.opts.detector_config);
+                    *ctx.detector_config_dirty = false;
+                }
+            }
+
+            if effects.standby_changed {
+                match ctx.state_machine.state() {
+                    RecorderState::StandbyPreRoll => {
+                        if let Some(cap) = ctx.active_capture.take() {
+                            let _ = cap.stop_and_seal(ctx.state_machine);
+                        }
+                        maybe_start_standby_capture(
+                            ctx.opts,
+                            ctx.blacklist,
+                            ctx.process_watcher.latest_snapshots(),
+                            ctx.state_machine,
+                            ctx.active_capture,
+                        );
+                    }
+                    RecorderState::Idle => {
+                        maybe_start_standby_capture(
+                            ctx.opts,
+                            ctx.blacklist,
+                            ctx.process_watcher.latest_snapshots(),
+                            ctx.state_machine,
+                            ctx.active_capture,
+                        );
+                    }
+                    RecorderState::Recording
+                    | RecorderState::RecoveringTap
+                    | RecorderState::Sealing => {}
+                }
+            }
+
+            ControlResponse {
+                ok: true,
+                error: None,
+                status: None,
+                blacklist: None,
+                config: Some(ctx.opts.runtime_cfg.snapshot()),
+                session_client_id: None,
+                message: Some("config updated".to_owned()),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cmd_daemon_platform(mut opts: DaemonOptions) -> Result<()> {
     use cli::ControlServer;
     use detect::macos_procs::MacosAudioProcessWatcher;
     use detect::rules::{MeetingDetector, MeetingEvent};
@@ -1796,53 +2211,43 @@ fn cmd_daemon_platform(opts: DaemonOptions) -> Result<()> {
 
     let control_server = ControlServer::bind(&opts.data_dir)?;
     let outbox = Outbox::new(opts.data_dir.clone());
-    let mut persisted_cfg = RecorderConfig::load(&opts.data_dir)?;
-    let mut blacklist =
-        persisted_cfg.to_blacklist_config(&opts.extra_exclude_apps, opts.no_default_blacklist);
+    let mut blacklist = opts
+        .runtime_cfg
+        .persisted
+        .to_blacklist_config(&opts.extra_exclude_apps, opts.no_default_blacklist);
 
-    let mut uploader_bg: Option<(mpsc::SyncSender<()>, thread::JoinHandle<()>)> =
-        if let Some(ref url) = opts.server_url {
-            Some(spawn_daemon_uploader_thread(
-                opts.data_dir.clone(),
-                url.clone(),
-                opts.auth_token.clone().unwrap_or_default(),
-                opts.retain_uploaded,
-                Arc::clone(&stop_requested),
-            )?)
-        } else {
-            None
-        };
-
-    let trigger_upload = |bg: &Option<(mpsc::SyncSender<()>, thread::JoinHandle<()>)>| {
-        if let Some((tx, _)) = bg {
-            let _ = tx.try_send(());
-        }
-    };
-    if !recovery.recovered.is_empty() {
-        trigger_upload(&uploader_bg);
+    let mut uploader_bg: Option<UploaderWorker> = None;
+    rebuild_uploader_worker(&opts, &mut uploader_bg)?;
+    if !recovery.recovered.is_empty()
+        && let Some(ref worker) = uploader_bg
+    {
+        worker.trigger();
     }
 
     let mut process_watcher = MacosAudioProcessWatcher::start(DEFAULT_HAL_DEBOUNCE)
         .context("failed to start CoreAudio process watcher")?;
     let mut meeting_detector = MeetingDetector::new(opts.detector_config);
+    let mut detector_config_dirty = false;
     let mut state_machine = StateMachine::new();
     let mut active_capture: Option<ActiveDaemonCapture> = None;
 
-    if opts.auto_detect && opts.preroll_secs > 0 {
-        let initial_excluded = blacklist.excluded_audio_object_ids(process_watcher.latest_snapshots());
-        let cap = ActiveDaemonCapture::start(&opts, initial_excluded, None, None, false)?;
-        state_machine.enter_standby()?;
-        active_capture = Some(cap);
-    }
+    maybe_start_standby_capture(
+        &opts,
+        &blacklist,
+        process_watcher.latest_snapshots(),
+        &mut state_machine,
+        &mut active_capture,
+    );
 
     eprintln!(
-        "daemon started: data_dir={} socket={} state={} auto_detect={} chunk_secs={} server_configured={}",
+        "daemon started: data_dir={} socket={} state={} auto_detect={} chunk_secs={} audio_codec={} server_configured={}",
         opts.data_dir.display(),
         control_server.socket_path().display(),
         state_machine.state(),
-        opts.auto_detect,
-        opts.chunk_secs,
-        opts.server_url.is_some(),
+        opts.runtime_cfg.effective.auto_detect,
+        opts.runtime_cfg.effective.chunk_secs,
+        opts.runtime_cfg.effective.audio_codec,
+        opts.runtime_cfg.effective.server_url.is_some(),
     );
 
     while !stop_requested.load(Ordering::Acquire) {
@@ -1861,203 +2266,25 @@ fn cmd_daemon_platform(opts: DaemonOptions) -> Result<()> {
             }
         }
 
-        control_server.poll_once(|req| match req {
-            ControlRequest::Status => {
-                let summary = outbox.summary().unwrap_or_default();
-                let (active_app, dur_sec) = match &active_capture {
-                    Some(cap)
-                        if matches!(
-                            state_machine.state(),
-                            RecorderState::Recording | RecorderState::RecoveringTap
-                        ) =>
-                    {
-                        (cap.active_meeting_app.clone(), cap.recording_duration_sec())
-                    }
-                    _ => (None, 0.0),
-                };
-                ControlResponse {
-                    ok: true,
-                    error: None,
-                    status: Some(RecorderStatus {
-                        state: state_machine.state().to_string(),
-                        active_meeting_app: active_app,
-                        recording_duration_sec: dur_sec,
-                        outbox_pending: summary.pending,
-                        outbox_failed: summary.failed_permanent,
-                        server_configured: opts.server_url.is_some(),
-                    }),
-                    blacklist: None,
-                    session_client_id: None,
-                    message: None,
-                }
-            }
-            ControlRequest::Start { title_hint, tags } => {
-                if matches!(
-                    state_machine.state(),
-                    RecorderState::Recording | RecorderState::RecoveringTap
-                ) {
-                    return ControlResponse::err("recorder is already recording");
-                }
-                let mut chunk_cfg = ChunkedSessionConfig::new(
-                    opts.data_dir.clone(),
-                    "unknown",
-                    opts.sample_rate,
-                    opts.chunk_secs,
-                );
-                chunk_cfg.title_hint = title_hint;
-                chunk_cfg.tags = tags;
-                let sid = chunk_cfg.session_client_id.clone();
-
-                if state_machine.state() == RecorderState::StandbyPreRoll
-                    && let Some(ref mut cap) = active_capture
-                {
-                    match cap
-                        .mixer_handle
-                        .promote_to_chunked_cancellable(chunk_cfg, Arc::clone(&stop_requested))
-                    {
-                        Ok(Some(_flushed)) => {
-                            let _ = state_machine.promote_to_recording();
-                            cap.session_client_id = Some(sid.clone());
-                            cap.active_meeting_app = Some("manual".to_owned());
-                            cap.manual_recording = true;
-                            return ControlResponse {
-                                ok: true,
-                                error: None,
-                                status: None,
-                                blacklist: None,
-                                session_client_id: Some(sid),
-                                message: Some("promoted standby pre-roll to recording".to_owned()),
-                            };
-                        }
-                        Ok(None) => return ControlResponse::err("start cancelled during shutdown"),
-                        Err(err) => return ControlResponse::err(format!("failed to promote: {err:#}")),
-                    }
-                }
-
-                let excluded =
-                    blacklist.excluded_audio_object_ids(process_watcher.latest_snapshots());
-                match ActiveDaemonCapture::start(
-                    &opts,
-                    excluded,
-                    Some(chunk_cfg),
-                    Some("manual".to_owned()),
-                    true,
-                ) {
-                    Ok(cap) => {
-                        let _ = state_machine.start_recording();
-                        active_capture = Some(cap);
-                        ControlResponse {
-                            ok: true,
-                            error: None,
-                            status: None,
-                            blacklist: None,
-                            session_client_id: Some(sid),
-                            message: Some("manual recording started".to_owned()),
-                        }
-                    }
-                    Err(err) => ControlResponse::err(format!("failed to start capture: {err:#}")),
-                }
-            }
-            ControlRequest::Stop => {
-                if !matches!(
-                    state_machine.state(),
-                    RecorderState::Recording | RecorderState::RecoveringTap
-                ) {
-                    return ControlResponse::err("recorder is not currently recording");
-                }
-                let Some(cap) = active_capture.take() else {
-                    return ControlResponse::err("no active capture handle");
-                };
-                let sid = cap.session_client_id.clone();
-                match cap.stop_and_seal(&mut state_machine) {
-                    Ok(stats) => {
-                        trigger_upload(&uploader_bg);
-                        if opts.auto_detect && opts.preroll_secs > 0 {
-                            let excluded = blacklist
-                                .excluded_audio_object_ids(process_watcher.latest_snapshots());
-                            if let Ok(standby) =
-                                ActiveDaemonCapture::start(&opts, excluded, None, None, false)
-                            {
-                                let _ = state_machine.enter_standby();
-                                active_capture = Some(standby);
-                            }
-                        }
-                        let sealed_id = stats
-                            .sealed_session
-                            .as_ref()
-                            .map(|s| s.session_client_id.clone())
-                            .or(sid);
-                        ControlResponse {
-                            ok: true,
-                            error: None,
-                            status: None,
-                            blacklist: None,
-                            session_client_id: sealed_id,
-                            message: Some(format!(
-                                "sealed recording ({} frames)",
-                                stats.frames_written
-                            )),
-                        }
-                    }
-                    Err(err) => ControlResponse::err(format!("failed to seal recording: {err:#}")),
-                }
-            }
-            ControlRequest::BlacklistGet => ControlResponse {
-                ok: true,
-                error: None,
-                status: None,
-                blacklist: Some(persisted_cfg.blacklist_snapshot_with_overrides(
-                    &opts.extra_exclude_apps,
-                    opts.no_default_blacklist,
-                )),
-                session_client_id: None,
-                message: None,
-            },
-            ControlRequest::BlacklistSet {
-                apps,
-                use_default_blacklist,
-            } => {
-                let mut disk_cfg = match RecorderConfig::load(&opts.data_dir) {
-                    Ok(cfg) => cfg,
-                    Err(err) => {
-                        return ControlResponse::err(format!(
-                            "failed to reload config.json before blacklist update: {err:#}"
-                        ));
-                    }
-                };
-                disk_cfg.custom_blacklist = apps;
-                if let Some(use_def) = use_default_blacklist {
-                    disk_cfg.use_default_blacklist = use_def;
-                }
-                disk_cfg.normalize();
-                if let Err(err) = disk_cfg.save(&opts.data_dir) {
-                    return ControlResponse::err(format!("failed to persist config.json: {err:#}"));
-                }
-                persisted_cfg = disk_cfg;
-                blacklist = persisted_cfg
-                    .to_blacklist_config(&opts.extra_exclude_apps, opts.no_default_blacklist);
-                if let Some(ref mut cap) = active_capture {
-                    let next_excluded =
-                        blacklist.excluded_audio_object_ids(process_watcher.latest_snapshots());
-                    cap.set_desired_exclusions(next_excluded, Instant::now());
-                }
-                ControlResponse {
-                    ok: true,
-                    error: None,
-                    status: None,
-                    blacklist: Some(persisted_cfg.blacklist_snapshot_with_overrides(
-                        &opts.extra_exclude_apps,
-                        opts.no_default_blacklist,
-                    )),
-                    session_client_id: None,
-                    message: Some("blacklist updated".to_owned()),
-                }
-            }
+        control_server.poll_once(|req| {
+            let mut ctx = DaemonControlState {
+                opts: &mut opts,
+                outbox: &outbox,
+                blacklist: &mut blacklist,
+                uploader_bg: &mut uploader_bg,
+                process_watcher: &process_watcher,
+                meeting_detector: &mut meeting_detector,
+                detector_config_dirty: &mut detector_config_dirty,
+                state_machine: &mut state_machine,
+                active_capture: &mut active_capture,
+                stop_requested: &stop_requested,
+            };
+            handle_daemon_control_request(req, &mut ctx)
         });
 
         let defer_standby_eval = state_machine.state() == RecorderState::StandbyPreRoll
             && process_watcher.has_pending_change();
-        if opts.auto_detect && !defer_standby_eval {
+        if opts.runtime_cfg.effective.auto_detect && !defer_standby_eval {
             let hfp_active = active_capture
                 .as_ref()
                 .map(|c| f64::from(c.latest_nominal_rate_hz) <= HFP_NOMINAL_RATE_THRESHOLD_HZ)
@@ -2070,7 +2297,7 @@ fn cmd_daemon_platform(opts: DaemonOptions) -> Result<()> {
                         opts.data_dir.clone(),
                         app_id.as_str(),
                         opts.sample_rate,
-                        opts.chunk_secs,
+                        opts.runtime_cfg.effective.chunk_secs,
                     );
                     let sid = chunk_cfg.session_client_id.clone();
                     if state_machine.state() == RecorderState::StandbyPreRoll
@@ -2128,18 +2355,20 @@ fn cmd_daemon_platform(opts: DaemonOptions) -> Result<()> {
                                     "daemon: auto-detect sealed meeting (app={app_id}, frames={})",
                                     stats.frames_written
                                 );
-                                trigger_upload(&uploader_bg);
-                                if opts.preroll_secs > 0 {
-                                    let excluded = blacklist.excluded_audio_object_ids(
-                                        process_watcher.latest_snapshots(),
-                                    );
-                                    if let Ok(standby) = ActiveDaemonCapture::start(
-                                        &opts, excluded, None, None, false,
-                                    ) {
-                                        let _ = state_machine.enter_standby();
-                                        active_capture = Some(standby);
-                                    }
+                                if detector_config_dirty {
+                                    meeting_detector = MeetingDetector::new(opts.detector_config);
+                                    detector_config_dirty = false;
                                 }
+                                if let Some(ref worker) = uploader_bg {
+                                    worker.trigger();
+                                }
+                                maybe_start_standby_capture(
+                                    &opts,
+                                    &blacklist,
+                                    process_watcher.latest_snapshots(),
+                                    &mut state_machine,
+                                    &mut active_capture,
+                                );
                             }
                             Err(err) => {
                                 eprintln!("daemon: failed to seal auto-detected meeting: {err:#}");
@@ -2167,29 +2396,48 @@ fn cmd_daemon_platform(opts: DaemonOptions) -> Result<()> {
                             false
                         }
                     };
-                    if sealed_for_upload {
-                        trigger_upload(&uploader_bg);
+                    if detector_config_dirty {
+                        meeting_detector = MeetingDetector::new(opts.detector_config);
+                        detector_config_dirty = false;
                     }
-                    if opts.auto_detect
-                        && opts.preroll_secs > 0
-                        && state_machine.state() == RecorderState::Idle
-                    {
-                        let excluded = blacklist
-                            .excluded_audio_object_ids(process_watcher.latest_snapshots());
-                        if let Ok(standby) =
-                            ActiveDaemonCapture::start(&opts, excluded, None, None, false)
-                        {
-                            let _ = state_machine.enter_standby();
-                            active_capture = Some(standby);
-                        }
+                    if sealed_for_upload && let Some(ref worker) = uploader_bg {
+                        worker.trigger();
                     }
+                    maybe_start_standby_capture(
+                        &opts,
+                        &blacklist,
+                        process_watcher.latest_snapshots(),
+                        &mut state_machine,
+                        &mut active_capture,
+                    );
                 }
             } else if let Err(err) = cap.tick(now, &mut state_machine, &stop_requested) {
                 eprintln!("daemon: capture tick warning: {err:#}");
             }
         }
 
-        thread::sleep(Duration::from_millis(25));
+        let tick_deadline = Instant::now() + Duration::from_millis(25);
+        while !stop_requested.load(Ordering::Acquire) {
+            let remaining = tick_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let _ = control_server.poll_wait(remaining, |req| {
+                let mut ctx = DaemonControlState {
+                    opts: &mut opts,
+                    outbox: &outbox,
+                    blacklist: &mut blacklist,
+                    uploader_bg: &mut uploader_bg,
+                    process_watcher: &process_watcher,
+                    meeting_detector: &mut meeting_detector,
+                    detector_config_dirty: &mut detector_config_dirty,
+                    state_machine: &mut state_machine,
+                    active_capture: &mut active_capture,
+                    stop_requested: &stop_requested,
+                };
+                handle_daemon_control_request(req, &mut ctx)
+            });
+        }
     }
 
     if let Some(cap) = active_capture.take() {
@@ -2209,9 +2457,8 @@ fn cmd_daemon_platform(opts: DaemonOptions) -> Result<()> {
     drop(process_watcher);
     drop(control_server);
 
-    if let Some((tx, handle)) = uploader_bg.take() {
-        drop(tx);
-        let _ = handle.join();
+    if let Some(worker) = uploader_bg.take() {
+        worker.stop_and_join();
     }
 
     eprintln!("daemon stopped cleanly");
@@ -2612,5 +2859,89 @@ mod tests {
                 .iter()
                 .any(|l| l == &format!("output: /tmp/data/outbox/{sid}/audio.wav"))
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rebuild_uploader_worker_starts_restarts_and_stops_promptly() {
+        use std::sync::atomic::AtomicU64;
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "heard-uploader-worker-test-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let runtime = ResolvedRuntimeArgs::from_cli(Some(dir.clone()), None, None, false).unwrap();
+        let runtime_cfg =
+            DaemonRuntimeConfig::from_runtime(&runtime, DaemonCliOverrides::default()).unwrap();
+        let mut opts = DaemonOptions {
+            data_dir: dir.clone(),
+            sample_rate: 48_000,
+            drift_compensation: false,
+            watchdog_config: WatchdogConfig::default(),
+            extra_exclude_apps: Vec::new(),
+            no_default_blacklist: false,
+            detector_config: DetectorConfig::default(),
+            runtime_cfg,
+        };
+
+        let mut worker: Option<UploaderWorker> = None;
+        rebuild_uploader_worker(&opts, &mut worker).unwrap();
+        assert!(worker.is_none());
+
+        opts.runtime_cfg
+            .apply_live_patch(
+                &dir,
+                &cli::ConfigPatch {
+                    server_url: Some("http://127.0.0.1:9".to_owned()),
+                    auth_token: Some("tok-1".to_owned()),
+                    ..cli::ConfigPatch::default()
+                },
+            )
+            .unwrap();
+        rebuild_uploader_worker(&opts, &mut worker).unwrap();
+        assert!(worker.is_some());
+
+        let t0 = Instant::now();
+        opts.runtime_cfg
+            .apply_live_patch(
+                &dir,
+                &cli::ConfigPatch {
+                    server_url: Some("http://127.0.0.1:10".to_owned()),
+                    retain_uploaded: Some(true),
+                    ..cli::ConfigPatch::default()
+                },
+            )
+            .unwrap();
+        rebuild_uploader_worker(&opts, &mut worker).unwrap();
+        assert!(worker.is_some());
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "restarting idle uploader worker must not wait for 5s poll interval (took {:?})",
+            t0.elapsed()
+        );
+
+        let t1 = Instant::now();
+        opts.runtime_cfg
+            .apply_live_patch(
+                &dir,
+                &cli::ConfigPatch {
+                    clear_server_url: true,
+                    ..cli::ConfigPatch::default()
+                },
+            )
+            .unwrap();
+        rebuild_uploader_worker(&opts, &mut worker).unwrap();
+        assert!(worker.is_none());
+        assert!(
+            t1.elapsed() < Duration::from_secs(1),
+            "stopping idle uploader worker must not wait for 5s poll interval (took {:?})",
+            t1.elapsed()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
