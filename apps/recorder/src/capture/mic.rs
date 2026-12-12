@@ -216,6 +216,9 @@ fn push_interleaved_to_ring<T: Copy, F: Fn(T) -> f32>(
     let mut pushed = 0usize;
     let mut dropped = 0usize;
     let mut nonzero = 0usize;
+    let mut peak = 0.0f32;
+    let mut sum_sq = 0.0f32;
+    let mut frame_count = 0usize;
 
     let inv_ch = 1.0 / (channels as f32);
     for frame in data.chunks_exact(channels) {
@@ -229,9 +232,16 @@ fn push_interleaved_to_ring<T: Copy, F: Fn(T) -> f32>(
             sum * inv_ch
         };
 
-        if mono.abs() > 1e-7 {
+        let abs_mono = if mono.is_finite() { mono.abs() } else { 0.0 };
+        if abs_mono > 1e-7 {
             nonzero += 1;
         }
+        if abs_mono > peak {
+            peak = abs_mono;
+        }
+        let clamped = abs_mono.min(1.0);
+        sum_sq += clamped * clamped;
+        frame_count += 1;
         scratch[scratch_len] = mono;
         scratch_len += 1;
 
@@ -249,8 +259,13 @@ fn push_interleaved_to_ring<T: Copy, F: Fn(T) -> f32>(
         dropped += scratch_len - written;
     }
 
+    let rms = if frame_count > 0 {
+        (sum_sq / (frame_count as f32)).sqrt()
+    } else {
+        0.0
+    };
     let elapsed_us = start.elapsed().as_micros() as u64;
-    metrics.record_callback(pushed, dropped, nonzero, elapsed_us);
+    metrics.record_callback_with_level(pushed, dropped, nonzero, peak, rms, elapsed_us);
 }
 
 #[cfg(test)]

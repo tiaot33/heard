@@ -1,21 +1,32 @@
 use crate::capture::{SampleProducer, TrackMetrics};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use cidre::{
     cat, cf,
     core_audio::{
-        AggregateDevice, Device, Obj, Process, System, TapDesc, TapGuard, TapMuteBehavior,
-        aggregate_device_keys as agg_keys, hardware::sub_tap_keys,
+        AggregateDevice, Device, Obj, Process, PropAddr, PropSelector, System, TapDesc, TapGuard,
+        TapMuteBehavior, aggregate_device_keys as agg_keys, hardware::sub_tap_keys,
+        hardware_err,
     },
     ns, os,
 };
 use ringbuf::traits::Producer;
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 const SCRATCH_LEN: usize = 512;
+const SEQLOCK_MAX_RETRIES: usize = 8;
+
+const EMPIRICAL_MIN_RATE_HZ: f64 = 7_500.0;
+const EMPIRICAL_MAX_RATE_HZ: f64 = 390_000.0;
+const EMPIRICAL_MIN_DELTA_SECS: f64 = 0.002;
+const EMPIRICAL_MAX_DELTA_SECS: f64 = 2.0;
+const EMPIRICAL_MIN_WINDOW_SECS: f64 = 0.25;
+const EMPIRICAL_JUMP_REL_THRESHOLD: f64 = 0.05;
+const EMPIRICAL_JUMP_CONFIRM_WINDOWS: u32 = 2;
+const EMPIRICAL_EMA_ALPHA: f64 = 0.25;
 
 #[repr(C)]
 struct AudioBufferListHeader {
@@ -55,6 +66,302 @@ unsafe extern "C-unwind" {
     fn AudioDeviceStop(device: Device, proc_id: Option<RawIoProcId>) -> os::Status;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MachTimebase {
+    pub numer: u32,
+    pub denom: u32,
+}
+
+impl MachTimebase {
+    /// Queries `mach_timebase_info` once and caches the conversion ratio.
+    pub fn cached() -> Self {
+        static TIMEBASE: OnceLock<MachTimebase> = OnceLock::new();
+        *TIMEBASE.get_or_init(|| {
+            #[repr(C)]
+            struct MachTimebaseInfo {
+                numer: u32,
+                denom: u32,
+            }
+            unsafe extern "C" {
+                fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+            }
+            let mut info = MachTimebaseInfo { numer: 1, denom: 1 };
+            let kr = unsafe { mach_timebase_info(&mut info) };
+            if kr == 0 && info.numer > 0 && info.denom > 0 {
+                MachTimebase {
+                    numer: info.numer,
+                    denom: info.denom,
+                }
+            } else {
+                MachTimebase { numer: 1, denom: 1 }
+            }
+        })
+    }
+
+    #[inline]
+    pub fn host_ticks_to_nanos(self, ticks: u64) -> u64 {
+        let denom = u128::from(self.denom.max(1));
+        let nanos = u128::from(ticks).saturating_mul(u128::from(self.numer)) / denom;
+        nanos.min(u128::from(u64::MAX)) as u64
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimestampSnapshot {
+    pub generation: u64,
+    pub sample_time: f64,
+    pub host_time: u64,
+    pub host_time_ns: u64,
+}
+
+/// Lock-free telemetry published from the CoreAudio IOProc via a wait-free seqlock.
+pub struct TapTelemetry {
+    ts_seq: AtomicU64,
+    ts_generation: AtomicU64,
+    ts_sample_time_bits: AtomicU64,
+    ts_host_time: AtomicU64,
+    ts_host_time_ns: AtomicU64,
+}
+
+impl Default for TapTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TapTelemetry {
+    pub fn new() -> Self {
+        Self {
+            ts_seq: AtomicU64::new(0),
+            ts_generation: AtomicU64::new(0),
+            ts_sample_time_bits: AtomicU64::new(0),
+            ts_host_time: AtomicU64::new(0),
+            ts_host_time_ns: AtomicU64::new(0),
+        }
+    }
+
+    /// Wait-free publish from the single serialized IOProc callback thread.
+    #[inline]
+    pub fn publish_timestamp(
+        &self,
+        generation: u64,
+        sample_time: f64,
+        host_time: u64,
+        host_time_ns: u64,
+    ) {
+        let seq = self.ts_seq.load(Ordering::Relaxed);
+        self.ts_seq.store(seq.wrapping_add(1), Ordering::Release);
+        self.ts_generation.store(generation, Ordering::Relaxed);
+        self.ts_sample_time_bits
+            .store(sample_time.to_bits(), Ordering::Relaxed);
+        self.ts_host_time.store(host_time, Ordering::Relaxed);
+        self.ts_host_time_ns.store(host_time_ns, Ordering::Relaxed);
+        self.ts_seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Lock-free snapshot read for non-realtime threads.
+    pub fn latest_timestamp(&self) -> Option<TimestampSnapshot> {
+        for _ in 0..SEQLOCK_MAX_RETRIES {
+            let seq1 = self.ts_seq.load(Ordering::Acquire);
+            if seq1 == 0 || (seq1 & 1) == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let generation = self.ts_generation.load(Ordering::Relaxed);
+            let sample_time = f64::from_bits(self.ts_sample_time_bits.load(Ordering::Relaxed));
+            let host_time = self.ts_host_time.load(Ordering::Relaxed);
+            let host_time_ns = self.ts_host_time_ns.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            let seq2 = self.ts_seq.load(Ordering::Relaxed);
+            if seq1 == seq2 {
+                return Some(TimestampSnapshot {
+                    generation,
+                    sample_time,
+                    host_time,
+                    host_time_ns,
+                });
+            }
+        }
+        None
+    }
+}
+
+/// Derives empirical Tap sample rate from CoreAudio `mSampleTime` / `mHostTime`
+/// deltas while rejecting invalid flags, non-monotonic jumps, sleep pauses,
+/// spikes, and cross-generation rebuild discontinuities.
+pub struct EmpiricalSampleRateEstimator {
+    generation: Option<u64>,
+    window_anchor: Option<TimestampSnapshot>,
+    last_seen: Option<TimestampSnapshot>,
+    smoothed_rate_hz: Option<f64>,
+    pending_jump_count: u32,
+    pending_jump_sum: f64,
+    rejected_discontinuities: u64,
+}
+
+impl Default for EmpiricalSampleRateEstimator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EmpiricalSampleRateEstimator {
+    pub fn new() -> Self {
+        Self {
+            generation: None,
+            window_anchor: None,
+            last_seen: None,
+            smoothed_rate_hz: None,
+            pending_jump_count: 0,
+            pending_jump_sum: 0.0,
+            rejected_discontinuities: 0,
+        }
+    }
+
+    pub fn current_rate_hz(&self) -> Option<f64> {
+        self.smoothed_rate_hz
+    }
+
+    pub fn rejected_discontinuities(&self) -> u64 {
+        self.rejected_discontinuities
+    }
+
+    pub fn reset(&mut self) {
+        self.generation = None;
+        self.window_anchor = None;
+        self.last_seen = None;
+        self.smoothed_rate_hz = None;
+        self.pending_jump_count = 0;
+        self.pending_jump_sum = 0.0;
+    }
+
+    pub fn observe(&mut self, snap: TimestampSnapshot) -> Option<f64> {
+        if !snap.sample_time.is_finite() || snap.host_time_ns == 0 {
+            self.rejected_discontinuities += 1;
+            return None;
+        }
+
+        if self.generation != Some(snap.generation) {
+            self.generation = Some(snap.generation);
+            self.window_anchor = Some(snap);
+            self.last_seen = Some(snap);
+            self.smoothed_rate_hz = None;
+            self.pending_jump_count = 0;
+            self.pending_jump_sum = 0.0;
+            return None;
+        }
+
+        if let Some(prev) = self.last_seen {
+            if snap.host_time_ns == prev.host_time_ns && snap.sample_time == prev.sample_time {
+                return self.smoothed_rate_hz;
+            }
+            if snap.host_time_ns <= prev.host_time_ns || snap.sample_time <= prev.sample_time {
+                self.rejected_discontinuities += 1;
+                self.reanchor(snap);
+                return None;
+            }
+
+            let step_secs = (snap.host_time_ns - prev.host_time_ns) as f64 / 1_000_000_000.0;
+            if step_secs > EMPIRICAL_MAX_DELTA_SECS {
+                self.rejected_discontinuities += 1;
+                self.reanchor(snap);
+                return None;
+            }
+            if step_secs >= EMPIRICAL_MIN_DELTA_SECS {
+                let step_rate = (snap.sample_time - prev.sample_time) / step_secs;
+                if !step_rate.is_finite()
+                    || !(EMPIRICAL_MIN_RATE_HZ..=EMPIRICAL_MAX_RATE_HZ).contains(&step_rate)
+                {
+                    self.rejected_discontinuities += 1;
+                    self.reanchor(snap);
+                    return None;
+                }
+            }
+        }
+
+        self.last_seen = Some(snap);
+        let anchor = *self.window_anchor.get_or_insert(snap);
+        if snap.host_time_ns <= anchor.host_time_ns || snap.sample_time <= anchor.sample_time {
+            self.rejected_discontinuities += 1;
+            self.reanchor(snap);
+            return None;
+        }
+
+        let win_secs = (snap.host_time_ns - anchor.host_time_ns) as f64 / 1_000_000_000.0;
+        if win_secs < EMPIRICAL_MIN_WINDOW_SECS {
+            return self.smoothed_rate_hz;
+        }
+        if win_secs > EMPIRICAL_MAX_DELTA_SECS {
+            self.rejected_discontinuities += 1;
+            self.reanchor(snap);
+            return None;
+        }
+
+        let window_rate = (snap.sample_time - anchor.sample_time) / win_secs;
+        self.window_anchor = Some(snap);
+
+        if !window_rate.is_finite()
+            || !(EMPIRICAL_MIN_RATE_HZ..=EMPIRICAL_MAX_RATE_HZ).contains(&window_rate)
+        {
+            self.rejected_discontinuities += 1;
+            return None;
+        }
+
+        match self.smoothed_rate_hz {
+            None => {
+                self.smoothed_rate_hz = Some(window_rate);
+                self.pending_jump_count = 0;
+                self.pending_jump_sum = 0.0;
+            }
+            Some(current) => {
+                let rel_diff = (window_rate - current).abs() / current;
+                if rel_diff <= EMPIRICAL_JUMP_REL_THRESHOLD {
+                    self.smoothed_rate_hz =
+                        Some(current + EMPIRICAL_EMA_ALPHA * (window_rate - current));
+                    self.pending_jump_count = 0;
+                    self.pending_jump_sum = 0.0;
+                } else {
+                    if self.pending_jump_count > 0 {
+                        let avg = self.pending_jump_sum / f64::from(self.pending_jump_count);
+                        if (window_rate - avg).abs() / avg <= EMPIRICAL_JUMP_REL_THRESHOLD {
+                            self.pending_jump_count += 1;
+                            self.pending_jump_sum += window_rate;
+                        } else {
+                            self.rejected_discontinuities += 1;
+                            self.pending_jump_count = 1;
+                            self.pending_jump_sum = window_rate;
+                        }
+                    } else {
+                        self.pending_jump_count = 1;
+                        self.pending_jump_sum = window_rate;
+                    }
+
+                    if self.pending_jump_count >= EMPIRICAL_JUMP_CONFIRM_WINDOWS {
+                        let snapped = self.pending_jump_sum / f64::from(self.pending_jump_count);
+                        self.smoothed_rate_hz = Some(snapped);
+                        self.pending_jump_count = 0;
+                        self.pending_jump_sum = 0.0;
+                    }
+                }
+            }
+        }
+
+        self.smoothed_rate_hz
+    }
+
+    fn reanchor(&mut self, snap: TimestampSnapshot) {
+        self.window_anchor = Some(snap);
+        self.last_seen = Some(snap);
+        self.pending_jump_count = 0;
+        self.pending_jump_sum = 0.0;
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TapConfig {
+    pub drift_compensation: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum TapSampleEncoding {
     Float32,
@@ -65,6 +372,9 @@ enum TapSampleEncoding {
 struct TapCallbackContext {
     producer: SampleProducer,
     metrics: Arc<TrackMetrics>,
+    telemetry: Arc<TapTelemetry>,
+    generation: u64,
+    timebase: MachTimebase,
     encoding: TapSampleEncoding,
     armed: Arc<AtomicBool>,
 }
@@ -97,25 +407,65 @@ pub fn default_input_device_info() -> Result<CoreAudioDeviceInfo> {
     Ok(CoreAudioDeviceInfo { uid, sample_rate })
 }
 
+extern "C-unwind" fn nominal_rate_prop_listener(
+    _obj_id: Obj,
+    _number_addresses: u32,
+    _addresses: *const PropAddr,
+    client_data: *mut AtomicBool,
+) -> os::Status {
+    if !client_data.is_null() {
+        // SAFETY: `client_data` remains valid until all CoreAudio property listeners
+        // using it are removed in `MacosTapCapture::teardown_inner`.
+        unsafe { (*client_data).store(true, Ordering::Release) };
+    }
+    os::Status::NO_ERR
+}
+
 pub struct MacosTapCapture {
     agg_device: Option<AggregateDevice>,
+    output_device_obj: Option<Obj>,
+    agg_listener_registered: bool,
+    output_listener_registered: bool,
+    rate_changed_ptr: *mut AtomicBool,
     proc_id: Option<RawIoProcId>,
     started: bool,
     ctx_ptr: *mut TapCallbackContext,
     tap_guard: Option<TapGuard>,
+    pub tap_uid: String,
     pub sample_rate: u32,
     pub channels: u16,
     pub output_device_uid: String,
-    pub metrics: Arc<TrackMetrics>,
 }
 
 impl MacosTapCapture {
-    pub fn start(producer: SampleProducer, armed: Arc<AtomicBool>) -> Result<Self> {
-        let output_device = System::default_output_device()
-            .map_err(|status| anyhow!("failed to get default CoreAudio output device: {status:?}"))?;
-        let output_uid = output_device
-            .uid()
-            .map_err(|status| anyhow!("failed to get default output device UID: {status:?}"))?;
+    pub fn start_with_shared(
+        producer: SampleProducer,
+        armed: Arc<AtomicBool>,
+        config: TapConfig,
+        metrics: Arc<TrackMetrics>,
+        telemetry: Arc<TapTelemetry>,
+        generation: u64,
+    ) -> std::result::Result<Self, (SampleProducer, anyhow::Error)> {
+        let timebase = MachTimebase::cached();
+
+        let output_device = match System::default_output_device() {
+            Ok(dev) => dev,
+            Err(status) => {
+                return Err((
+                    producer,
+                    anyhow!("failed to get default CoreAudio output device: {status:?}"),
+                ));
+            }
+        };
+        let output_uid = match output_device.uid() {
+            Ok(uid) => uid,
+            Err(status) => {
+                return Err((
+                    producer,
+                    anyhow!("failed to get default output device UID: {status:?}"),
+                ));
+            }
+        };
         let output_device_uid = output_uid.to_string();
 
         let excluded_processes = build_self_exclude_list();
@@ -125,29 +475,51 @@ impl MacosTapCapture {
             tap_desc.is_exclusive(),
             "stereoGlobalTapButExcludeProcesses must keep isExclusive = true"
         );
+        // Assign a fresh UUID on every Tap construction / rebuild.
+        let fresh_uuid = ns::Uuid::new();
+        tap_desc.set_uuid(Some(&fresh_uuid));
         tap_desc.set_mute_behavior(TapMuteBehavior::Unmuted);
         tap_desc.set_private(true);
 
-        let tap_guard = tap_desc
-            .create_process_tap()
-            .map_err(|status| anyhow!("AudioHardwareCreateProcessTap failed: {status:?}"))?;
-        let tap_uid = tap_guard
-            .uid()
-            .map_err(|status| anyhow!("failed to read tap UID: {status:?}"))?;
+        let tap_guard = match tap_desc.create_process_tap() {
+            Ok(guard) => guard,
+            Err(status) => {
+                return Err((
+                    producer,
+                    anyhow!("AudioHardwareCreateProcessTap failed: {status:?}"),
+                ));
+            }
+        };
+        let tap_uid_cf = match tap_guard.uid() {
+            Ok(uid) => uid,
+            Err(status) => {
+                return Err((producer, anyhow!("failed to read tap UID: {status:?}")));
+            }
+        };
+        let tap_uid = tap_uid_cf.to_string();
 
-        let tap_asbd = tap_guard
-            .asbd()
-            .map_err(|status| anyhow!("failed to read kAudioTapPropertyFormat: {status:?}"))?;
+        let tap_asbd = match tap_guard.asbd() {
+            Ok(asbd) => asbd,
+            Err(status) => {
+                return Err((
+                    producer,
+                    anyhow!("failed to read kAudioTapPropertyFormat: {status:?}"),
+                ));
+            }
+        };
+
+        let drift_cf = if config.drift_compensation {
+            cf::Boolean::value_true()
+        } else {
+            cf::Boolean::value_false()
+        };
 
         // Meetily topology: omit `sub_device_list` completely (only `main_sub_device`
         // + `tap_list`), and set `tap_auto_start = false` so the IOProc fires at a
         // steady cadence with zero frames during silence instead of stalling.
         let sub_tap_dict = cf::DictionaryOf::with_keys_values(
             &[sub_tap_keys::uid(), sub_tap_keys::drift_compensation()],
-            &[
-                tap_uid.as_type_ref(),
-                cf::Boolean::value_true().as_type_ref(),
-            ],
+            &[tap_uid_cf.as_type_ref(), drift_cf.as_type_ref()],
         );
         let tap_array = cf::ArrayOf::from_slice(&[sub_tap_dict.as_ref()]);
 
@@ -174,27 +546,63 @@ impl MacosTapCapture {
             ],
         );
 
-        let agg_device = AggregateDevice::with_desc(&agg_desc)
-            .map_err(|status| anyhow!("AudioHardwareCreateAggregateDevice failed: {status:?}"))?;
+        let agg_device = match AggregateDevice::with_desc(&agg_desc) {
+            Ok(dev) => dev,
+            Err(status) => {
+                return Err((
+                    producer,
+                    anyhow!("AudioHardwareCreateAggregateDevice failed: {status:?}"),
+                ));
+            }
+        };
 
         // Prefer the Aggregate Device's nominal sample rate rather than blindly
         // trusting `kAudioTapPropertyFormat`, which can misreport rates on Bluetooth HFP.
-        let sample_rate = agg_device
+        let sample_rate_f64 = agg_device
             .nominal_sample_rate()
             .ok()
-            .filter(|&sr| sr > 0.0)
-            .or_else(|| (tap_asbd.sample_rate > 0.0).then_some(tap_asbd.sample_rate))
-            .or_else(|| output_device.nominal_sample_rate().ok().filter(|&sr| sr > 0.0))
-            .context("unable to determine CoreAudio Tap sample rate")?
-            .round() as u32;
+            .filter(|&sr| sr.is_finite() && sr > 0.0)
+            .or_else(|| {
+                output_device
+                    .nominal_sample_rate()
+                    .ok()
+                    .filter(|&sr| sr.is_finite() && sr > 0.0)
+            })
+            .or_else(|| {
+                (tap_asbd.sample_rate.is_finite() && tap_asbd.sample_rate > 0.0)
+                    .then_some(tap_asbd.sample_rate)
+            });
+        let Some(sample_rate_f64) = sample_rate_f64 else {
+            return Err((
+                producer,
+                anyhow!("unable to determine CoreAudio Tap sample rate"),
+            ));
+        };
+        let sample_rate = sample_rate_f64.round() as u32;
 
-        let encoding = resolve_encoding(&tap_asbd)?;
+        let encoding = match resolve_encoding(&tap_asbd) {
+            Ok(enc) => enc,
+            Err(err) => return Err((producer, err)),
+        };
         let channels = tap_asbd.channels_per_frame.max(1) as u16;
 
-        let metrics = Arc::new(TrackMetrics::new());
+        let rate_changed_ptr = Box::into_raw(Box::new(AtomicBool::new(false)));
+        let nominal_addr = PropSelector::DEVICE_NOMINAL_SAMPLE_RATE.global_addr();
+        let agg_listener_registered = agg_device
+            .0
+            .add_prop_listener(&nominal_addr, nominal_rate_prop_listener, rate_changed_ptr)
+            .is_ok();
+        let output_listener_registered = output_device
+            .0
+            .add_prop_listener(&nominal_addr, nominal_rate_prop_listener, rate_changed_ptr)
+            .is_ok();
+
         let ctx = Box::new(TapCallbackContext {
             producer,
             metrics: Arc::clone(&metrics),
+            telemetry: Arc::clone(&telemetry),
+            generation,
+            timebase,
             encoding,
             armed,
         });
@@ -210,38 +618,115 @@ impl MacosTapCapture {
             )
         };
         if let Err(err) = create_status.result() {
-            unsafe { drop(Box::from_raw(ctx_ptr)) };
-            return Err(anyhow!("AudioDeviceCreateIOProcID failed: {err:?}"));
+            let ctx = unsafe { Box::from_raw(ctx_ptr) };
+            remove_rate_listeners(
+                Some(agg_device.0),
+                agg_listener_registered,
+                Some(output_device.0),
+                output_listener_registered,
+                rate_changed_ptr,
+            );
+            return Err((
+                ctx.producer,
+                anyhow!("AudioDeviceCreateIOProcID failed: {err:?}"),
+            ));
         }
-        let proc_id = proc_id.context("AudioDeviceCreateIOProcID returned null IOProcID")?;
+        let Some(proc_id) = proc_id else {
+            let ctx = unsafe { Box::from_raw(ctx_ptr) };
+            remove_rate_listeners(
+                Some(agg_device.0),
+                agg_listener_registered,
+                Some(output_device.0),
+                output_listener_registered,
+                rate_changed_ptr,
+            );
+            return Err((
+                ctx.producer,
+                anyhow!("AudioDeviceCreateIOProcID returned null IOProcID"),
+            ));
+        };
 
         let dev_obj = Device(agg_device.0);
         let mut guard = Self {
             agg_device: Some(agg_device),
+            output_device_obj: Some(output_device.0),
+            agg_listener_registered,
+            output_listener_registered,
+            rate_changed_ptr,
             proc_id: Some(proc_id),
             started: false,
             ctx_ptr,
             tap_guard: Some(tap_guard),
+            tap_uid,
             sample_rate,
             channels,
             output_device_uid,
-            metrics,
         };
 
         let start_status = unsafe { AudioDeviceStart(dev_obj, Some(proc_id)) };
         if let Err(err) = start_status.result() {
-            return Err(anyhow!(
-                "AudioDeviceStart failed on Tap aggregate device: {err:?}"
-            ));
+            let producer = guard.teardown_inner();
+            let err = anyhow!("AudioDeviceStart failed on Tap aggregate device: {err:?}");
+            return match producer {
+                Some(p) => Err((p, err)),
+                None => Err((
+                    crate::capture::create_ring_buffer(1).0,
+                    err.context("and failed to reclaim producer during teardown"),
+                )),
+            };
         }
         guard.started = true;
 
         Ok(guard)
     }
-}
 
-impl Drop for MacosTapCapture {
-    fn drop(&mut self) {
+    pub fn take_nominal_rate_changed(&self) -> bool {
+        if self.rate_changed_ptr.is_null() {
+            return false;
+        }
+        // SAFETY: `rate_changed_ptr` is owned by `self` and remains valid until teardown.
+        unsafe { (*self.rate_changed_ptr).swap(false, Ordering::AcqRel) }
+    }
+
+    pub fn current_nominal_sample_rate(&self) -> Option<f64> {
+        if let Some(agg) = self.agg_device.as_ref()
+            && let Ok(rate) = agg.nominal_sample_rate()
+            && rate.is_finite()
+            && rate > 0.0
+        {
+            return Some(rate);
+        }
+        if let Some(out_obj) = self.output_device_obj
+            && let Ok(rate) = Device(out_obj).nominal_sample_rate()
+            && rate.is_finite()
+            && rate > 0.0
+        {
+            return Some(rate);
+        }
+        None
+    }
+
+    /// Stops and destroys the AggregateDevice + Process Tap, reclaiming the
+    /// SPSC `SampleProducer` only when CoreAudio confirms IOProc teardown.
+    pub fn stop_and_take_producer(mut self) -> Option<SampleProducer> {
+        self.teardown_inner()
+    }
+
+    fn teardown_inner(&mut self) -> Option<SampleProducer> {
+        let agg_obj = self.agg_device.as_ref().map(|a| a.0);
+        if !self.rate_changed_ptr.is_null() {
+            remove_rate_listeners(
+                agg_obj,
+                self.agg_listener_registered,
+                self.output_device_obj,
+                self.output_listener_registered,
+                self.rate_changed_ptr,
+            );
+            self.agg_listener_registered = false;
+            self.output_listener_registered = false;
+            self.rate_changed_ptr = std::ptr::null_mut();
+        }
+
         let mut teardown_ok = self.proc_id.is_none();
         if let Some(agg) = self.agg_device.as_ref() {
             let dev_obj = Device(agg.0);
@@ -258,13 +743,68 @@ impl Drop for MacosTapCapture {
             }
         }
 
-        if teardown_ok && !self.ctx_ptr.is_null() {
-            unsafe { drop(Box::from_raw(self.ctx_ptr)) };
+        let reclaimed_producer = if teardown_ok && !self.ctx_ptr.is_null() {
+            let ctx = unsafe { Box::from_raw(self.ctx_ptr) };
             self.ctx_ptr = std::ptr::null_mut();
-        }
+            Some(ctx.producer)
+        } else {
+            None
+        };
 
         self.agg_device.take();
         self.tap_guard.take();
+        reclaimed_producer
+    }
+}
+
+impl Drop for MacosTapCapture {
+    fn drop(&mut self) {
+        let _ = self.teardown_inner();
+    }
+}
+
+fn is_listener_removed_safely(res: os::Result) -> bool {
+    match res {
+        Ok(()) => true,
+        Err(err) => err == hardware_err::BAD_OBJ || err == hardware_err::BAD_DEVICE,
+    }
+}
+
+fn remove_rate_listeners(
+    agg_obj: Option<Obj>,
+    agg_registered: bool,
+    output_obj: Option<Obj>,
+    output_registered: bool,
+    flag_ptr: *mut AtomicBool,
+) {
+    if flag_ptr.is_null() {
+        return;
+    }
+    let nominal_addr = PropSelector::DEVICE_NOMINAL_SAMPLE_RATE.global_addr();
+    let agg_ok = if agg_registered {
+        agg_obj.is_none_or(|obj| {
+            is_listener_removed_safely(obj.remove_prop_listener(
+                &nominal_addr,
+                nominal_rate_prop_listener,
+                flag_ptr,
+            ))
+        })
+    } else {
+        true
+    };
+    let out_ok = if output_registered {
+        output_obj.is_none_or(|obj| {
+            is_listener_removed_safely(obj.remove_prop_listener(
+                &nominal_addr,
+                nominal_rate_prop_listener,
+                flag_ptr,
+            ))
+        })
+    } else {
+        true
+    };
+    if agg_ok && out_ok {
+        unsafe { drop(Box::from_raw(flag_ptr)) };
     }
 }
 
@@ -310,14 +850,42 @@ fn resolve_encoding(asbd: &cat::AudioStreamBasicDesc) -> Result<TapSampleEncodin
     }
 }
 
+#[inline]
+fn validate_timestamp(ts: &cat::AudioTimeStamp) -> Option<(f64, u64)> {
+    let required = cat::AudioTimeStampFlags::SAMPLE_HOST_TIME_VALID.0;
+    if (ts.flags.0 & required) != required {
+        return None;
+    }
+    if !ts.sample_time.is_finite() || ts.host_time == 0 {
+        return None;
+    }
+    Some((ts.sample_time, ts.host_time))
+}
+
+#[inline]
+fn extract_valid_timestamp(
+    input_time: *const cat::AudioTimeStamp,
+    now: *const cat::AudioTimeStamp,
+) -> Option<(f64, u64)> {
+    if !input_time.is_null()
+        && let Some(valid) = validate_timestamp(unsafe { &*input_time })
+    {
+        return Some(valid);
+    }
+    if !now.is_null() {
+        return validate_timestamp(unsafe { &*now });
+    }
+    None
+}
+
 /// Hard real-time CoreAudio IOProc callback.
 ///
 /// Strictly forbids heap allocation, disk I/O, and blocking locks.
 extern "C" fn tap_io_proc(
     _device: Device,
-    _now: *const cat::AudioTimeStamp,
+    now: *const cat::AudioTimeStamp,
     input_data: *const AudioBufferListHeader,
-    _input_time: *const cat::AudioTimeStamp,
+    input_time: *const cat::AudioTimeStamp,
     _output_data: *mut AudioBufferListHeader,
     _output_time: *const cat::AudioTimeStamp,
     client_data: *mut c_void,
@@ -335,6 +903,13 @@ extern "C" fn tap_io_proc(
     }
 
     let start = Instant::now();
+
+    if let Some((sample_time, host_time)) = extract_valid_timestamp(input_time, now) {
+        let host_time_ns = ctx.timebase.host_ticks_to_nanos(host_time);
+        ctx.telemetry
+            .publish_timestamp(ctx.generation, sample_time, host_time, host_time_ns);
+    }
+
     let num_buffers = unsafe { (*input_data).number_buffers as usize };
     if num_buffers == 0 {
         ctx.metrics
@@ -557,6 +1132,148 @@ mod tests {
             reserved: 0,
         };
         assert!(resolve_encoding(&asbd).is_err());
+    }
+
+    #[test]
+    fn validate_timestamp_rejects_missing_flags_and_non_finite_values() {
+        let mut ts = cat::AudioTimeStamp::with_sample_and_host_time(1024.0, 50_000);
+        assert_eq!(validate_timestamp(&ts), Some((1024.0, 50_000)));
+
+        ts.flags = cat::AudioTimeStampFlags::SAMPLE_TIME_VALID;
+        assert_eq!(validate_timestamp(&ts), None);
+
+        ts.flags = cat::AudioTimeStampFlags::HOST_TIME_VALID;
+        assert_eq!(validate_timestamp(&ts), None);
+
+        ts.flags = cat::AudioTimeStampFlags::SAMPLE_HOST_TIME_VALID;
+        ts.sample_time = f64::NAN;
+        assert_eq!(validate_timestamp(&ts), None);
+
+        ts.sample_time = 2048.0;
+        ts.host_time = 0;
+        assert_eq!(validate_timestamp(&ts), None);
+    }
+
+    #[test]
+    fn telemetry_seqlock_publishes_and_reads_latest_timestamp() {
+        let telemetry = TapTelemetry::new();
+        assert_eq!(telemetry.latest_timestamp(), None);
+
+        let tb = MachTimebase { numer: 125, denom: 3 };
+        let host_ticks = 24_000_000u64;
+        let nanos = tb.host_ticks_to_nanos(host_ticks);
+        assert_eq!(nanos, 1_000_000_000);
+
+        telemetry.publish_timestamp(2, 48_000.0, host_ticks, nanos);
+        let snap = telemetry.latest_timestamp().unwrap();
+        assert_eq!(snap.generation, 2);
+        assert_eq!(snap.sample_time, 48_000.0);
+        assert_eq!(snap.host_time, host_ticks);
+        assert_eq!(snap.host_time_ns, 1_000_000_000);
+    }
+
+    #[test]
+    fn empirical_rate_estimator_tracks_24khz_44100hz_48khz_and_rejects_discontinuities() {
+        let mut est = EmpiricalSampleRateEstimator::new();
+        let mut host_ns = 1_000_000_000u64;
+        let mut sample_time = 0.0f64;
+
+        // Feed 0.6 s of 24 kHz audio (simulating AirPods HFP when format lied as 48 kHz)
+        for _ in 0..12 {
+            let rate = est.observe(TimestampSnapshot {
+                generation: 1,
+                sample_time,
+                host_time: host_ns,
+                host_time_ns: host_ns,
+            });
+            host_ns += 50_000_000; // 50 ms
+            sample_time += 1_200.0; // 24000 Hz * 0.05 s
+            if let Some(r) = rate {
+                assert!((r - 24_000.0).abs() < 25.0, "unexpected rate: {r}");
+            }
+        }
+        let measured = est.current_rate_hz().unwrap();
+        assert!((measured - 24_000.0).abs() < 10.0, "got {measured}");
+        assert_eq!(est.rejected_discontinuities(), 0);
+
+        // Duplicate poll read must be ignored without flagging a discontinuity
+        let dup = TimestampSnapshot {
+            generation: 1,
+            sample_time: sample_time - 1_200.0,
+            host_time: host_ns - 50_000_000,
+            host_time_ns: host_ns - 50_000_000,
+        };
+        assert_eq!(est.observe(dup), Some(measured));
+        assert_eq!(est.rejected_discontinuities(), 0);
+
+        // Non-monotonic backward sample_time jump -> rejected!
+        assert_eq!(
+            est.observe(TimestampSnapshot {
+                generation: 1,
+                sample_time: sample_time - 5_000.0,
+                host_time: host_ns,
+                host_time_ns: host_ns,
+            }),
+            None
+        );
+        assert_eq!(est.rejected_discontinuities(), 1);
+        assert!((est.current_rate_hz().unwrap() - 24_000.0).abs() < 10.0);
+
+        // Sleep jump (> 2 s host gap) -> rejected and re-anchored without corrupting rate!
+        host_ns += 8_000_000_000;
+        sample_time += 1_200.0;
+        assert_eq!(
+            est.observe(TimestampSnapshot {
+                generation: 1,
+                sample_time,
+                host_time: host_ns,
+                host_time_ns: host_ns,
+            }),
+            None
+        );
+        assert_eq!(est.rejected_discontinuities(), 2);
+        assert!((est.current_rate_hz().unwrap() - 24_000.0).abs() < 10.0);
+
+        // Bogus high-rate spike (1,000,000 Hz) -> rejected!
+        host_ns += 50_000_000;
+        sample_time += 50_000.0;
+        assert_eq!(
+            est.observe(TimestampSnapshot {
+                generation: 1,
+                sample_time,
+                host_time: host_ns,
+                host_time_ns: host_ns,
+            }),
+            None
+        );
+        assert_eq!(est.rejected_discontinuities(), 3);
+        assert!((est.current_rate_hz().unwrap() - 24_000.0).abs() < 10.0);
+
+        // Post-rebuild generation bump resets estimator cleanly and converges to 44.1 kHz
+        let mut gen2_ns = 20_000_000_000u64;
+        let mut gen2_sample = 0.0f64;
+        assert_eq!(
+            est.observe(TimestampSnapshot {
+                generation: 2,
+                sample_time: gen2_sample,
+                host_time: gen2_ns,
+                host_time_ns: gen2_ns,
+            }),
+            None
+        );
+        assert_eq!(est.current_rate_hz(), None);
+        for _ in 0..8 {
+            gen2_ns += 50_000_000;
+            gen2_sample += 2_205.0; // 44100 Hz * 0.05 s
+            est.observe(TimestampSnapshot {
+                generation: 2,
+                sample_time: gen2_sample,
+                host_time: gen2_ns,
+                host_time_ns: gen2_ns,
+            });
+        }
+        let gen2_rate = est.current_rate_hz().unwrap();
+        assert!((gen2_rate - 44_100.0).abs() < 10.0, "got {gen2_rate}");
     }
 
     #[test]

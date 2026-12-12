@@ -5,6 +5,7 @@ use thiserror::Error;
 pub enum RecorderState {
     Idle,
     Recording,
+    RecoveringTap,
     Sealing,
 }
 
@@ -13,6 +14,7 @@ impl fmt::Display for RecorderState {
         match self {
             Self::Idle => f.write_str("idle"),
             Self::Recording => f.write_str("recording"),
+            Self::RecoveringTap => f.write_str("recovering_tap"),
             Self::Sealing => f.write_str("sealing"),
         }
     }
@@ -51,8 +53,25 @@ impl StateMachine {
         self.transition(RecorderState::Idle, RecorderState::Recording)
     }
 
+    pub fn begin_tap_recovery(&mut self) -> Result<(), TransitionError> {
+        self.transition(RecorderState::Recording, RecorderState::RecoveringTap)
+    }
+
+    pub fn finish_tap_recovery(&mut self) -> Result<(), TransitionError> {
+        self.transition(RecorderState::RecoveringTap, RecorderState::Recording)
+    }
+
     pub fn begin_sealing(&mut self) -> Result<(), TransitionError> {
-        self.transition(RecorderState::Recording, RecorderState::Sealing)
+        match self.state {
+            RecorderState::Recording | RecorderState::RecoveringTap => {
+                self.state = RecorderState::Sealing;
+                Ok(())
+            }
+            from => Err(TransitionError {
+                from,
+                to: RecorderState::Sealing,
+            }),
+        }
     }
 
     pub fn finish_sealing(&mut self) -> Result<(), TransitionError> {
@@ -88,6 +107,12 @@ mod tests {
             sm.start_recording().unwrap();
             assert_eq!(sm.state(), RecorderState::Recording);
 
+            sm.begin_tap_recovery().unwrap();
+            assert_eq!(sm.state(), RecorderState::RecoveringTap);
+
+            sm.finish_tap_recovery().unwrap();
+            assert_eq!(sm.state(), RecorderState::Recording);
+
             sm.begin_sealing().unwrap();
             assert_eq!(sm.state(), RecorderState::Sealing);
 
@@ -97,9 +122,37 @@ mod tests {
     }
 
     #[test]
+    fn sealing_from_recovering_tap_succeeds_cleanly() {
+        let mut sm = StateMachine::new();
+        sm.start_recording().unwrap();
+        sm.begin_tap_recovery().unwrap();
+        assert_eq!(sm.state(), RecorderState::RecoveringTap);
+
+        sm.begin_sealing().unwrap();
+        assert_eq!(sm.state(), RecorderState::Sealing);
+
+        sm.finish_sealing().unwrap();
+        assert_eq!(sm.state(), RecorderState::Idle);
+    }
+
+    #[test]
     fn rejects_invalid_transitions_without_mutating_state() {
         let mut sm = StateMachine::new();
 
+        assert_eq!(
+            sm.begin_tap_recovery(),
+            Err(TransitionError {
+                from: RecorderState::Idle,
+                to: RecorderState::RecoveringTap,
+            })
+        );
+        assert_eq!(
+            sm.finish_tap_recovery(),
+            Err(TransitionError {
+                from: RecorderState::Idle,
+                to: RecorderState::Recording,
+            })
+        );
         assert_eq!(
             sm.begin_sealing(),
             Err(TransitionError {
@@ -125,6 +178,13 @@ mod tests {
             })
         );
         assert_eq!(
+            sm.finish_tap_recovery(),
+            Err(TransitionError {
+                from: RecorderState::Recording,
+                to: RecorderState::Recording,
+            })
+        );
+        assert_eq!(
             sm.finish_sealing(),
             Err(TransitionError {
                 from: RecorderState::Recording,
@@ -133,9 +193,47 @@ mod tests {
         );
         assert_eq!(sm.state(), RecorderState::Recording);
 
+        sm.begin_tap_recovery().unwrap();
+        assert_eq!(
+            sm.begin_tap_recovery(),
+            Err(TransitionError {
+                from: RecorderState::RecoveringTap,
+                to: RecorderState::RecoveringTap,
+            })
+        );
+        assert_eq!(
+            sm.start_recording(),
+            Err(TransitionError {
+                from: RecorderState::RecoveringTap,
+                to: RecorderState::Recording,
+            })
+        );
+        assert_eq!(
+            sm.finish_sealing(),
+            Err(TransitionError {
+                from: RecorderState::RecoveringTap,
+                to: RecorderState::Idle,
+            })
+        );
+        assert_eq!(sm.state(), RecorderState::RecoveringTap);
+
         sm.begin_sealing().unwrap();
         assert_eq!(
             sm.start_recording(),
+            Err(TransitionError {
+                from: RecorderState::Sealing,
+                to: RecorderState::Recording,
+            })
+        );
+        assert_eq!(
+            sm.begin_tap_recovery(),
+            Err(TransitionError {
+                from: RecorderState::Sealing,
+                to: RecorderState::RecoveringTap,
+            })
+        );
+        assert_eq!(
+            sm.finish_tap_recovery(),
             Err(TransitionError {
                 from: RecorderState::Sealing,
                 to: RecorderState::Recording,

@@ -17,6 +17,7 @@ ctrlc = { version = "3.5.4", features = ["termination"] }
 hound = "3.5.1"
 libc = "0.2"
 ringbuf = "0.6.0"
+rubato = { version = "5.1.1", default-features = false }
 thiserror = "2.0.21"
 
 [target.'cfg(target_os = "macos")'.dependencies]
