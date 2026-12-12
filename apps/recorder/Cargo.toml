@@ -5,6 +5,10 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Minimal dual-track meeting audio recorder for heard"
 
+[lib]
+name = "heard_recorder"
+path = "src/lib.rs"
+
 [[bin]]
 name = "heard-recorder"
 path = "src/main.rs"

@@ -1,37 +1,31 @@
-mod capture;
-mod chunker;
-mod cli;
-mod detect;
-mod meta;
-mod mixer;
-mod outbox;
-mod preroll;
-mod state;
-mod uploader;
-
 use anyhow::{Context, Result};
-use capture::watchdog::WatchdogConfig;
-use capture::{create_ring_buffer, mic};
-use chunker::{
-    ChunkedSessionConfig, DEFAULT_CHUNK_SECS, RiffCapacityLimitError, recover_incomplete_sessions,
-};
 use clap::Parser;
-use cli::{
-    Cli, Commands, ControlRequest, ControlResponse, RecorderConfig, RecorderStatus,
+use heard_recorder::capture::watchdog::WatchdogConfig;
+use heard_recorder::capture::{self, create_ring_buffer, mic};
+use heard_recorder::chunker::{
+    self, ChunkedSessionConfig, DEFAULT_CHUNK_SECS, RiffCapacityLimitError,
+    recover_incomplete_sessions,
+};
+use heard_recorder::cli::{
+    self, Cli, Commands, ControlRequest, ControlResponse, RecorderConfig, RecorderStatus,
     ResolvedRuntimeArgs,
 };
-use detect::DEFAULT_HAL_DEBOUNCE;
-use detect::rules::{BlacklistConfig, DetectorConfig};
-use mixer::{AudioMixerHandle, MixerConfig};
-use outbox::Outbox;
-use state::{RecorderState, StateMachine};
+use heard_recorder::current_rss_mb;
+use heard_recorder::detect::DEFAULT_HAL_DEBOUNCE;
+use heard_recorder::detect::rules::{BlacklistConfig, DetectorConfig};
+use heard_recorder::detect;
+#[cfg(test)]
+use heard_recorder::meta;
+use heard_recorder::mixer::{self, AudioMixerHandle, MixerConfig};
+use heard_recorder::outbox::Outbox;
+use heard_recorder::state::{RecorderState, StateMachine};
+use heard_recorder::uploader::{self, Uploader, UploaderConfig};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
-use uploader::{Uploader, UploaderConfig};
 
 const RING_BUFFER_CAPACITY: usize = 192_000;
 const MIN_SAMPLE_RATE_HZ: u32 = 8_000;
@@ -2230,71 +2224,6 @@ fn format_db(val: f64) -> String {
     } else {
         "-inf".to_owned()
     }
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn current_rss_mb() -> f64 {
-    #[repr(C)]
-    #[derive(Default)]
-    struct TimeValueT {
-        seconds: i32,
-        microseconds: i32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct MachTaskBasicInfo {
-        virtual_size: u64,
-        resident_size: u64,
-        resident_size_max: u64,
-        user_time: TimeValueT,
-        system_time: TimeValueT,
-        policy: i32,
-        suspend_count: i32,
-    }
-
-    const MACH_TASK_BASIC_INFO: u32 = 20;
-    const KERN_SUCCESS: i32 = 0;
-
-    unsafe extern "C" {
-        fn mach_task_self() -> u32;
-        fn task_info(
-            target_task: u32,
-            flavor: u32,
-            task_info_out: *mut libc::c_int,
-            task_info_out_cnt: *mut u32,
-        ) -> i32;
-    }
-
-    let mut info = MachTaskBasicInfo::default();
-    let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
-    // SAFETY: `info` and `count` are valid pointers matching `MACH_TASK_BASIC_INFO`.
-    let kr = unsafe {
-        task_info(
-            mach_task_self(),
-            MACH_TASK_BASIC_INFO,
-            (&mut info as *mut MachTaskBasicInfo).cast::<libc::c_int>(),
-            &mut count,
-        )
-    };
-    if kr == KERN_SUCCESS && info.resident_size > 0 {
-        return info.resident_size as f64 / (1024.0 * 1024.0);
-    }
-
-    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
-    // SAFETY: `usage` is valid uninitialized storage for `getrusage`.
-    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
-    if rc == 0 {
-        // SAFETY: `getrusage` returned 0 and initialized `usage`.
-        let usage = unsafe { usage.assume_init() };
-        return usage.ru_maxrss as f64 / (1024.0 * 1024.0);
-    }
-    0.0
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn current_rss_mb() -> f64 {
-    0.0
 }
 
 #[cfg(test)]
