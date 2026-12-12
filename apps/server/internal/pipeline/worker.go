@@ -37,7 +37,6 @@ type WorkerConfig struct {
 	Embedding    provider.EmbeddingProvider
 	LLM          provider.LLMProvider
 	Corrector    provider.TranscriptCorrector
-	LoadHotwords func(ctx context.Context) ([]string, error)
 	ASRLanguage  string
 	FFmpegBin    string
 	Workers      int
@@ -56,7 +55,6 @@ type Worker struct {
 	embedding    provider.EmbeddingProvider
 	llm          provider.LLMProvider
 	corrector    provider.TranscriptCorrector
-	loadHotwords func(ctx context.Context) ([]string, error)
 	asrLanguage  string
 	ffmpegBin    string
 	workers      int
@@ -113,7 +111,6 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		embedding:    cfg.Embedding,
 		llm:          cfg.LLM,
 		corrector:    cfg.Corrector,
-		loadHotwords: cfg.LoadHotwords,
 		asrLanguage:  cmp.Or(strings.TrimSpace(cfg.ASRLanguage), "zh"),
 		ffmpegBin:    cmp.Or(strings.TrimSpace(cfg.FFmpegBin), "ffmpeg"),
 		workers:      workers,
@@ -514,21 +511,15 @@ func (w *Worker) correctAssetTranscript(ctx context.Context, job db.Job, assetID
 		return w.store.SaveAssetCorrections(ctx, job.ID, job.LeaseToken, job.SessionID, assetID, nil, w.now())
 	}
 
-	var hotwords []string
-	if w.loadHotwords != nil {
-		hw, err := w.loadHotwords(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return db.SessionTranscriptSnapshot{}, context.Cause(ctx)
-			}
-			w.logger.Warn("load personal hotwords failed; continuing correction without hotwords",
-				"job_id", job.ID,
-				"session_id", job.SessionID,
-				"err", err,
-			)
-		} else {
-			hotwords = hw
+	hotwords, err := w.loadHotwordTerms(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return db.SessionTranscriptSnapshot{}, context.Cause(ctx)
 		}
+		w.logger.Warn("load personal hotwords failed; continuing correction without hotwords",
+			"job_id", job.ID,
+			"session_id", job.SessionID,
+		)
 	}
 
 	windows := BuildCorrectionWindows(assetSegments, DefaultCorrectionWindowSize, DefaultCorrectionContextSize)

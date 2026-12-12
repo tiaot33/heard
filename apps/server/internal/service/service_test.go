@@ -1,7 +1,6 @@
 package service
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	json "encoding/json/v2"
@@ -673,15 +672,16 @@ func TestLiveEndToEnd40SegmentsCorrectionSearchAndTranscript(t *testing.T) {
 		t.Fatalf("NewOpenAICompatLLM: %v", err)
 	}
 
+	if _, _, err := store.AddHotwords(ctx, []string{"飞书妙记", "Tauri", "SQLite", "Whisper", "Deepgram"}, time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("AddHotwords: %v", err)
+	}
+
 	worker, err := pipeline.NewWorker(pipeline.WorkerConfig{
 		Store:     store,
 		DataDir:   dataDir,
 		ASR:       asr,
 		LLM:       llm,
 		Corrector: llm,
-		LoadHotwords: func(context.Context) ([]string, error) {
-			return []string{"飞书妙记", "Tauri", "SQLite", "Whisper", "Deepgram"}, nil
-		},
 	})
 	if err != nil {
 		t.Fatalf("NewWorker: %v", err)

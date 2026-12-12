@@ -730,6 +730,9 @@ func TestWorkerCorrectionRetrySkipAndEffectiveDownstream(t *testing.T) {
 	rawLine1 := "桌面壳子准备采用太瑞框架实现。"
 
 	now := time.Date(2026, 12, 12, 11, 0, 0, 0, time.UTC)
+	if _, _, err := store.AddHotwords(ctx, []string{"飞书妙记", "Tauri"}, now); err != nil {
+		t.Fatalf("AddHotwords: %v", err)
+	}
 	worker, err := NewWorker(WorkerConfig{
 		Store:   store,
 		DataDir: dataDir,
@@ -750,9 +753,6 @@ func TestWorkerCorrectionRetrySkipAndEffectiveDownstream(t *testing.T) {
 				},
 			}, nil
 		}},
-		LoadHotwords: func(context.Context) ([]string, error) {
-			return []string{"飞书妙记", "Tauri"}, nil
-		},
 		LLM: fakeLLM{fn: func(_ context.Context, req provider.SummarizeRequest) (provider.SummarizeResult, error) {
 			if llmCalls.Add(1) == 1 {
 				return provider.SummarizeResult{}, &provider.APIError{Provider: "openai_compat_llm", StatusCode: http.StatusServiceUnavailable, Body: "temporary"}
@@ -779,7 +779,7 @@ func TestWorkerCorrectionRetrySkipAndEffectiveDownstream(t *testing.T) {
 	if asrCalls.Load() != 1 || correctCalls.Load() != 1 {
 		t.Fatalf("after attempt 1: asr=%d correct=%d, want (1, 1)", asrCalls.Load(), correctCalls.Load())
 	}
-	if len(gotHotwords) != 2 || gotHotwords[0] != "飞书妙记" || gotHotwords[1] != "Tauri" {
+	if len(gotHotwords) != 2 || gotHotwords[0] != "Tauri" || gotHotwords[1] != "飞书妙记" {
 		t.Fatalf("hotwords passed to corrector = %v", gotHotwords)
 	}
 	assetAfter1, err := store.GetAudioAsset(ctx, ing.AssetID)
