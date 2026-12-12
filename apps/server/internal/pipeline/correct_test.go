@@ -140,6 +140,62 @@ func TestApplySparseCorrectionsCumulativeRewriteGuard(t *testing.T) {
 	}
 }
 
+func TestApplySparseCorrectionsShortSegmentAndBlankToGuards(t *testing.T) {
+	window := []db.TranscriptSegment{
+		{Seq: 0, Text: "不同意"},
+		{Seq: 1, Text: "甲乙丙丁戊己庚辛壬癸子丑"},
+		{Seq: 2, Text: "太瑞框架"},
+		{Seq: 3, Text: "用威斯帕转写"},
+	}
+
+	edits := []provider.CorrectionEdit{
+		// Blank / whitespace To must be rejected (prevents polarity flip "不同意" -> "同意")
+		{Seq: 0, From: "不", To: ""},
+		{Seq: 0, From: "不", To: "   "},
+		// Full-segment replacement on short segment must be rejected
+		{Seq: 0, From: "不同意", To: "批准了额外的一百万元采购预算"},
+		// Excessive net growth on short segment must be rejected
+		{Seq: 0, From: "意", To: "同意批准额外一百万预算"},
+		// Legitimate short-segment hotword fixes must remain allowed
+		{Seq: 2, From: "太瑞", To: "Tauri"},
+		{Seq: 3, From: "威斯帕", To: "Whisper"},
+	}
+
+	// 12 distinct Chinese chars each expanded to 32 chars (12 -> 384) must all be rejected.
+	for _, r := range []rune(window[1].Text) {
+		edits = append(edits, provider.CorrectionEdit{
+			Seq:  1,
+			From: string(r),
+			To:   strings.Repeat("扩", 32),
+		})
+	}
+
+	applied, rejected := ApplySparseCorrections(window, edits)
+	if len(applied) != 2 || applied[2] != "Tauri框架" || applied[3] != "用Whisper转写" {
+		t.Fatalf("unexpected applied map: %+v", applied)
+	}
+	if _, ok := applied[0]; ok {
+		t.Fatalf("seq 0 should not be modified, got %q", applied[0])
+	}
+	if _, ok := applied[1]; ok {
+		t.Fatalf("seq 1 should not be modified, got %q", applied[1])
+	}
+	// 4 invalid edits on seq 0 + 12 invalid edits on seq 1 = 16 rejected.
+	if rejected != 16 {
+		t.Fatalf("rejected = %d, want 16", rejected)
+	}
+
+	// Cumulative >50% original rune replacement on <=12 rune segment must also be rejected.
+	var cumEdits []provider.CorrectionEdit
+	for _, r := range []rune(window[1].Text)[:7] {
+		cumEdits = append(cumEdits, provider.CorrectionEdit{Seq: 1, From: string(r), To: "替"})
+	}
+	appliedCum, rejectedCum := ApplySparseCorrections(window, cumEdits)
+	if len(appliedCum) != 0 || rejectedCum != 7 {
+		t.Fatalf("cumulative short-segment rewrite = (%+v, %d), want (empty, 7)", appliedCum, rejectedCum)
+	}
+}
+
 func buildPerfCorrectionFixture() ([]db.TranscriptSegment, [][]provider.CorrectionEdit, int) {
 	const totalSegments = 500
 	typoPairs := []struct {

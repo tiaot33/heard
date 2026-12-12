@@ -85,7 +85,14 @@ func (c Config) EffectiveCorrectionBaseURL() string {
 }
 
 func (c Config) EffectiveCorrectionAPIKey() string {
-	return cmp.Or(strings.TrimSpace(c.CorrectionAPIKey), strings.TrimSpace(c.LLMAPIKey))
+	if key := strings.TrimSpace(c.CorrectionAPIKey); key != "" {
+		return key
+	}
+	corrURL := strings.TrimSpace(c.CorrectionBaseURL)
+	if corrURL == "" || sameURLOrigin(corrURL, c.LLMBaseURL) {
+		return strings.TrimSpace(c.LLMAPIKey)
+	}
+	return ""
 }
 
 func (c Config) EffectiveCorrectionModel() string {
@@ -191,10 +198,57 @@ func validateHTTPURL(envName, raw string) error {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("%s must be a valid http(s) URL, got %q", envName, raw)
 	}
+	if strings.TrimSpace(u.Hostname()) == "" || strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("%s must contain a valid hostname, got %q", envName, raw)
+	}
+	if portStr := u.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("%s must have a valid port between 1 and 65535, got %q", envName, raw)
+		}
+	}
 	if u.Fragment != "" {
 		return fmt.Errorf("%s must not contain a URL fragment, got %q", envName, raw)
 	}
 	return nil
+}
+
+func sameURLOrigin(rawA, rawB string) bool {
+	schemeA, hostA, portA, okA := normalizedHTTPOrigin(rawA)
+	schemeB, hostB, portB, okB := normalizedHTTPOrigin(rawB)
+	return okA && okB && schemeA == schemeB && hostA == hostB && portA == portB
+}
+
+func normalizedHTTPOrigin(raw string) (scheme, host, port string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", "", false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", "", "", false
+	}
+	scheme = strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", "", "", false
+	}
+	host = strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || strings.HasSuffix(u.Host, ":") {
+		return "", "", "", false
+	}
+	port = u.Port()
+	if port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return "", "", "", false
+		}
+		port = strconv.Itoa(p)
+	} else if scheme == "https" {
+		port = "443"
+	} else {
+		port = "80"
+	}
+	return scheme, host, port, true
 }
 
 func Load(args []string, getenv func(string) string) (Config, error) {
@@ -310,8 +364,9 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	}
 
 	cfg.ASRProvider = strings.ToLower(strings.TrimSpace(cfg.ASRProvider))
+	effCorrAPIKey := cfg.EffectiveCorrectionAPIKey()
 	cfg.CorrectionBaseURL = cfg.EffectiveCorrectionBaseURL()
-	cfg.CorrectionAPIKey = cfg.EffectiveCorrectionAPIKey()
+	cfg.CorrectionAPIKey = effCorrAPIKey
 	cfg.CorrectionModel = cfg.EffectiveCorrectionModel()
 	if strings.TrimSpace(cfg.InboxDir) == "" {
 		cfg.InboxDir = filepath.Join(cfg.DataDir, "inbox")

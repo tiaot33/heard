@@ -17,6 +17,7 @@ const (
 	DefaultCorrectionConcurrency = 3
 	maxCorrectionEditRunes       = 32
 	minRewriteGuardRunes         = 12
+	maxShortSegmentNetGrowth     = 6
 )
 
 type CorrectionWindow struct {
@@ -60,6 +61,8 @@ type correctionSpan struct {
 	start        int
 	end          int
 	to           string
+	fromRunes    int
+	toRunes      int
 	changedRunes int
 }
 
@@ -80,7 +83,7 @@ func ApplySparseCorrections(window []db.TranscriptSegment, edits []provider.Corr
 			rejected++
 			continue
 		}
-		if edit.From == "" || edit.From == edit.To {
+		if strings.TrimSpace(edit.From) == "" || strings.TrimSpace(edit.To) == "" || edit.From == edit.To {
 			rejected++
 			continue
 		}
@@ -107,7 +110,7 @@ func ApplySparseCorrections(window []db.TranscriptSegment, edits []provider.Corr
 
 		changedRunes := max(fromRunes, toRunes)
 		segRunes := utf8.RuneCountInString(seg.Text)
-		if segRunes > minRewriteGuardRunes && changedRunes*2 > segRunes {
+		if exceedsRewriteLimit(segRunes, fromRunes, toRunes, changedRunes) {
 			rejected++
 			continue
 		}
@@ -116,6 +119,8 @@ func ApplySparseCorrections(window []db.TranscriptSegment, edits []provider.Corr
 			start:        first,
 			end:          first + len(edit.From),
 			to:           edit.To,
+			fromRunes:    fromRunes,
+			toRunes:      toRunes,
 			changedRunes: changedRunes,
 		})
 	}
@@ -154,15 +159,15 @@ func ApplySparseCorrections(window []db.TranscriptSegment, edits []provider.Corr
 
 		seg := segBySeq[seq]
 		segRunes := utf8.RuneCountInString(seg.Text)
-		if segRunes > minRewriteGuardRunes {
-			totalChanged := 0
-			for _, sp := range nonOverlapping {
-				totalChanged += sp.changedRunes
-			}
-			if totalChanged*2 > segRunes {
-				rejected += len(nonOverlapping)
-				continue
-			}
+		var totalFrom, totalTo, totalChanged int
+		for _, sp := range nonOverlapping {
+			totalFrom += sp.fromRunes
+			totalTo += sp.toRunes
+			totalChanged += sp.changedRunes
+		}
+		if exceedsRewriteLimit(segRunes, totalFrom, totalTo, totalChanged) {
+			rejected += len(nonOverlapping)
+			continue
 		}
 
 		var b strings.Builder
@@ -187,6 +192,22 @@ func ApplySparseCorrections(window []db.TranscriptSegment, edits []provider.Corr
 	}
 
 	return applied, rejected
+}
+
+func exceedsRewriteLimit(segRunes, fromRunes, toRunes, changedRunes int) bool {
+	if fromRunes >= segRunes {
+		return true
+	}
+	if segRunes > minRewriteGuardRunes {
+		return changedRunes*2 > segRunes
+	}
+	if fromRunes*2 > segRunes {
+		return true
+	}
+	if toRunes-fromRunes > maxShortSegmentNetGrowth {
+		return true
+	}
+	return toRunes > segRunes/2+maxShortSegmentNetGrowth
 }
 
 func hasControlOrNewline(s string) bool {

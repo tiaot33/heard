@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -169,6 +170,15 @@ func buildEndpointURL(baseRaw, suffix string) (*url.URL, error) {
 	u, err := url.Parse(trimmed)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("base URL must be a valid http(s) URL, got %q", baseRaw)
+	}
+	if strings.TrimSpace(u.Hostname()) == "" || strings.HasSuffix(u.Host, ":") {
+		return nil, fmt.Errorf("base URL must contain a valid hostname, got %q", baseRaw)
+	}
+	if portStr := u.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("base URL must have a valid port between 1 and 65535, got %q", baseRaw)
+		}
 	}
 	if u.Fragment != "" {
 		return nil, fmt.Errorf("base URL must not contain a URL fragment, got %q", baseRaw)

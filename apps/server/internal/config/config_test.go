@@ -350,3 +350,84 @@ func TestLoadCorrectionConfigInheritanceAndValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadCorrectionCrossOriginKeyIsolationAndURLValidation(t *testing.T) {
+	baseEnv := func(overrides map[string]string) func(string) string {
+		return func(k string) string {
+			if v, ok := overrides[k]; ok {
+				return v
+			}
+			if k == "HEARD_AUTH_TOKEN" {
+				return "secret"
+			}
+			return ""
+		}
+	}
+
+	// Same origin with explicit default port should still inherit LLM API key.
+	sameOrigin, err := Load(nil, baseEnv(map[string]string{
+		"HEARD_CORRECTION_ENABLED":   "true",
+		"HEARD_LLM_BASE_URL":         "https://llm.example.com/v1",
+		"HEARD_LLM_API_KEY":          "summary-secret",
+		"HEARD_LLM_MODEL":            "gpt-4o",
+		"HEARD_LLM_CORRECT_BASE_URL": "https://LLM.EXAMPLE.COM:443/v2",
+		"HEARD_LLM_CORRECT_MODEL":    "gpt-4o-mini",
+	}))
+	if err != nil {
+		t.Fatalf("same-origin correction config should pass: %v", err)
+	}
+	if sameOrigin.CorrectionAPIKey != "summary-secret" {
+		t.Fatalf("same-origin CorrectionAPIKey = %q, want summary-secret", sameOrigin.CorrectionAPIKey)
+	}
+
+	// Cross-origin URL overrides must NOT inherit HEARD_LLM_API_KEY.
+	for _, tc := range []struct {
+		name    string
+		corrURL string
+	}{
+		{name: "different port", corrURL: "https://llm.example.com:8443/v1"},
+		{name: "different host", corrURL: "https://other.example.com/v1"},
+		{name: "https downgrade to http", corrURL: "http://llm.example.com/v1"},
+	} {
+		t.Run("cross_origin_"+tc.name, func(t *testing.T) {
+			direct := Config{
+				CorrectionEnabled: true,
+				LLMBaseURL:        "https://llm.example.com/v1",
+				LLMAPIKey:         "summary-secret",
+				LLMModel:          "gpt-4o",
+				CorrectionBaseURL: tc.corrURL,
+			}
+			if got := direct.EffectiveCorrectionAPIKey(); got != "" {
+				t.Fatalf("EffectiveCorrectionAPIKey() = %q, want empty for %s", got, tc.name)
+			}
+			if _, err := Load(nil, baseEnv(map[string]string{
+				"HEARD_CORRECTION_ENABLED":   "true",
+				"HEARD_LLM_BASE_URL":         "https://llm.example.com/v1",
+				"HEARD_LLM_API_KEY":          "summary-secret",
+				"HEARD_LLM_MODEL":            "gpt-4o",
+				"HEARD_LLM_CORRECT_BASE_URL": tc.corrURL,
+			})); err == nil {
+				t.Fatalf("expected error when cross-origin correction URL omits HEARD_LLM_CORRECT_API_KEY (%s)", tc.name)
+			}
+		})
+	}
+
+	// Invalid hostnames and out-of-range ports must fail startup validation.
+	for _, badURL := range []string{
+		"https://:443/v1",
+		"https://example.test:99999/v1",
+		"https://example.test:0/v1",
+		"https://example.test:/v1",
+	} {
+		t.Run("bad_url_"+badURL, func(t *testing.T) {
+			if _, err := Load(nil, baseEnv(map[string]string{
+				"HEARD_CORRECTION_ENABLED":   "true",
+				"HEARD_LLM_CORRECT_BASE_URL": badURL,
+				"HEARD_LLM_CORRECT_API_KEY":  "corr-key",
+				"HEARD_LLM_CORRECT_MODEL":    "gpt-4o-mini",
+			})); err == nil {
+				t.Fatalf("expected validation error for invalid URL %q", badURL)
+			}
+		})
+	}
+}

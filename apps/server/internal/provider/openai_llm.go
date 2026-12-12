@@ -146,9 +146,31 @@ func (c *OpenAICompatLLM) CorrectTranscript(ctx context.Context, req CorrectTran
 		return CorrectTranscriptResult{}, errors.New("LLM correction JSON must contain an edits array")
 	}
 
-	var edits []CorrectionEdit
-	if err := json.Unmarshal(trimmedEdits, &edits); err != nil {
+	var rawEdits []jsontext.Value
+	if err := json.Unmarshal(trimmedEdits, &rawEdits); err != nil {
 		return CorrectTranscriptResult{}, fmt.Errorf("decode LLM correction edits: %w", err)
+	}
+	edits := make([]CorrectionEdit, 0, len(rawEdits))
+	for _, item := range rawEdits {
+		var parsed struct {
+			Seq  *int    `json:"seq"`
+			From *string `json:"from"`
+			To   *string `json:"to"`
+		}
+		if err := json.Unmarshal(item, &parsed); err != nil {
+			return CorrectTranscriptResult{}, fmt.Errorf("decode LLM correction edit item: %w", err)
+		}
+		if parsed.Seq == nil || *parsed.Seq < 0 || parsed.From == nil || parsed.To == nil {
+			continue
+		}
+		if strings.TrimSpace(*parsed.From) == "" || strings.TrimSpace(*parsed.To) == "" {
+			continue
+		}
+		edits = append(edits, CorrectionEdit{
+			Seq:  *parsed.Seq,
+			From: *parsed.From,
+			To:   *parsed.To,
+		})
 	}
 	return CorrectTranscriptResult{Edits: edits}, nil
 }

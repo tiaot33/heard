@@ -1118,3 +1118,65 @@ func TestOpenAICompatLLMCorrectTranscript(t *testing.T) {
 		t.Fatal("expected error when edits array is missing")
 	}
 }
+
+func TestOpenAICompatLLMCorrectTranscriptRejectsMissingNullBlankFields(t *testing.T) {
+	ctx := t.Context()
+
+	content := `{
+		"edits": [
+			{"seq": 0, "from": "不"},
+			{"seq": 0, "from": "不", "to": null},
+			{"seq": 0, "from": "不", "to": "   "},
+			{"from": "不", "to": "已"},
+			{"seq": null, "from": "不", "to": "已"},
+			{"seq": -1, "from": "不", "to": "已"},
+			{"seq": 0, "to": "同意"},
+			{"seq": 0, "from": "  ", "to": "同意"},
+			{"seq": 1, "from": "飞数妙计", "to": "飞书妙记"}
+		]
+	}`
+	respBytes, _ := json.Marshal(map[string]any{
+		"choices": []map[string]any{{"message": map[string]any{"content": content}}},
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(respBytes)
+	}))
+	defer srv.Close()
+
+	llm, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  "sk-test",
+		Model:   "gpt-4o-mini",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM: %v", err)
+	}
+
+	res, err := llm.CorrectTranscript(ctx, CorrectTranscriptRequest{
+		Window: []CorrectionLine{
+			{Seq: 0, Speaker: "[我]", Text: "不同意"},
+			{Seq: 1, Speaker: "spk_0", Text: "我们接入飞数妙计。"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CorrectTranscript: %v", err)
+	}
+	if len(res.Edits) != 1 || res.Edits[0] != (CorrectionEdit{Seq: 1, From: "飞数妙计", To: "飞书妙记"}) {
+		t.Fatalf("expected only valid seq=1 edit, got %+v", res.Edits)
+	}
+
+	for _, badURL := range []string{
+		"https://:443/v1",
+		"http://127.0.0.1:99999/v1",
+		"http://127.0.0.1:0/v1",
+		"https://example.test:/v1",
+	} {
+		if _, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+			BaseURL: badURL, APIKey: "k", Model: "m",
+		}); err == nil {
+			t.Fatalf("NewOpenAICompatLLM accepted invalid URL %q", badURL)
+		}
+	}
+}
