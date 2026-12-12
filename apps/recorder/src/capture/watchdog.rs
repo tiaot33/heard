@@ -10,6 +10,8 @@ pub const DEFAULT_MIC_ACTIVITY_GRACE: Duration = Duration::from_millis(500);
 pub const DEFAULT_ZERO_REBUILD_BASE_COOLDOWN: Duration = Duration::from_secs(10);
 pub const DEFAULT_ZERO_REBUILD_MAX_COOLDOWN: Duration = Duration::from_secs(60);
 pub const DEFAULT_MAX_CONSECUTIVE_ZERO_REBUILDS: u32 = 3;
+pub const DEFAULT_STALL_REBUILD_BASE_COOLDOWN: Duration = Duration::from_secs(5);
+pub const DEFAULT_STALL_REBUILD_MAX_COOLDOWN: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy)]
 pub struct WatchdogConfig {
@@ -22,6 +24,8 @@ pub struct WatchdogConfig {
     pub zero_rebuild_base_cooldown: Duration,
     pub zero_rebuild_max_cooldown: Duration,
     pub max_consecutive_zero_rebuilds: u32,
+    pub stall_rebuild_base_cooldown: Duration,
+    pub stall_rebuild_max_cooldown: Duration,
 }
 
 impl Default for WatchdogConfig {
@@ -36,6 +40,8 @@ impl Default for WatchdogConfig {
             zero_rebuild_base_cooldown: DEFAULT_ZERO_REBUILD_BASE_COOLDOWN,
             zero_rebuild_max_cooldown: DEFAULT_ZERO_REBUILD_MAX_COOLDOWN,
             max_consecutive_zero_rebuilds: DEFAULT_MAX_CONSECUTIVE_ZERO_REBUILDS,
+            stall_rebuild_base_cooldown: DEFAULT_STALL_REBUILD_BASE_COOLDOWN,
+            stall_rebuild_max_cooldown: DEFAULT_STALL_REBUILD_MAX_COOLDOWN,
         }
     }
 }
@@ -106,6 +112,8 @@ pub struct TapWatchdog {
     consecutive_zero_rebuilds: u32,
     zero_cooldown_until: Option<Instant>,
     zero_warning_emitted: bool,
+    consecutive_stall_rebuilds: u32,
+    stall_cooldown_until: Option<Instant>,
     total_rebuilds: u64,
 }
 
@@ -124,6 +132,8 @@ impl TapWatchdog {
             consecutive_zero_rebuilds: 0,
             zero_cooldown_until: None,
             zero_warning_emitted: false,
+            consecutive_stall_rebuilds: 0,
+            stall_cooldown_until: None,
             total_rebuilds: 0,
         }
     }
@@ -137,6 +147,11 @@ impl TapWatchdog {
         self.consecutive_zero_rebuilds
     }
 
+    #[cfg(test)]
+    pub fn consecutive_stall_rebuilds(&self) -> u32 {
+        self.consecutive_stall_rebuilds
+    }
+
     pub fn poll(&mut self, sample: WatchdogSample) -> Option<WatchdogEvent> {
         let callbacks_advanced = sample.tap_callbacks > self.last_tap_callbacks;
         let nonzero_advanced = sample.tap_nonzero_samples > self.last_tap_nonzero_samples;
@@ -144,6 +159,8 @@ impl TapWatchdog {
         if callbacks_advanced {
             self.last_tap_callbacks = sample.tap_callbacks;
             self.last_callback_at = sample.now;
+            self.consecutive_stall_rebuilds = 0;
+            self.stall_cooldown_until = None;
         }
 
         if nonzero_advanced {
@@ -191,25 +208,45 @@ impl TapWatchdog {
             }
         }
 
-        if let Some(pending) = self.pending_debounce {
+        if let Some(mut pending) = self.pending_debounce {
+            if let RebuildReason::NominalSampleRateChanged { old_hz, new_hz } = pending.reason
+                && let Some(rate_hz) = sample
+                    .nominal_rate_hz
+                    .filter(|r| r.is_finite() && *r > 0.0)
+            {
+                let rounded = rate_hz.round() as u32;
+                if rounded == old_hz {
+                    self.pending_debounce = None;
+                    self.pending_rate_change = None;
+                    return Some(WatchdogEvent::DebounceCancelled {
+                        reason: pending.reason,
+                    });
+                }
+                if rounded != new_hz {
+                    let updated_reason = RebuildReason::NominalSampleRateChanged {
+                        old_hz,
+                        new_hz: rounded,
+                    };
+                    pending.reason = updated_reason;
+                    pending.started_at = sample.now;
+                    self.pending_debounce = Some(pending);
+                    self.pending_rate_change = Some((old_hz, rounded));
+                    return Some(WatchdogEvent::DebounceStarted {
+                        reason: updated_reason,
+                    });
+                }
+            }
+
             let recovered = match pending.reason {
                 RebuildReason::CallbackStall => sample.tap_callbacks > pending.baseline_callbacks,
                 RebuildReason::AllZeroWithActiveMic => {
                     sample.tap_nonzero_samples > pending.baseline_nonzero
                 }
-                RebuildReason::NominalSampleRateChanged { old_hz, .. } => {
-                    sample
-                        .nominal_rate_hz
-                        .filter(|r| r.is_finite() && *r > 0.0)
-                        .is_some_and(|r| r.round() as u32 == old_hz)
-                }
+                RebuildReason::NominalSampleRateChanged { .. } => false,
             };
 
             if recovered {
                 self.pending_debounce = None;
-                if matches!(pending.reason, RebuildReason::NominalSampleRateChanged { .. }) {
-                    self.pending_rate_change = None;
-                }
                 return Some(WatchdogEvent::DebounceCancelled {
                     reason: pending.reason,
                 });
@@ -227,22 +264,22 @@ impl TapWatchdog {
             return None;
         }
 
-        // Priority 1: Nominal sample rate change (e.g. AirPods A2DP <-> HFP).
         if let Some((old_hz, new_hz)) = self.pending_rate_change {
             let reason = RebuildReason::NominalSampleRateChanged { old_hz, new_hz };
             self.start_debounce(reason, sample);
             return Some(WatchdogEvent::DebounceStarted { reason });
         }
 
-        // Priority 2: Complete callback stall (Tap stopped firing IOProc).
         if sample.now.saturating_duration_since(self.last_callback_at) >= self.config.stall_timeout
+            && !self
+                .stall_cooldown_until
+                .is_some_and(|until| sample.now < until)
         {
             let reason = RebuildReason::CallbackStall;
             self.start_debounce(reason, sample);
             return Some(WatchdogEvent::DebounceStarted { reason });
         }
 
-        // Priority 3: Callbacks arriving with all-zero audio while local mic is active.
         if let Some(since) = self.zero_active_mic_since
             && sample.now.saturating_duration_since(since) >= self.config.zero_timeout
         {
@@ -290,20 +327,29 @@ impl TapWatchdog {
             self.current_nominal_rate_hz = Some(new_nominal_rate_hz);
         }
 
-        if reason == RebuildReason::AllZeroWithActiveMic {
-            self.consecutive_zero_rebuilds = self.consecutive_zero_rebuilds.saturating_add(1);
-            let exp = self.consecutive_zero_rebuilds.saturating_sub(1).min(16);
-            let multiplier = 1u32.checked_shl(exp).unwrap_or(u32::MAX);
-            let cooldown = self
-                .config
-                .zero_rebuild_base_cooldown
-                .saturating_mul(multiplier)
-                .min(self.config.zero_rebuild_max_cooldown);
-            self.zero_cooldown_until = Some(now + cooldown);
-            return Some(cooldown);
+        match reason {
+            RebuildReason::CallbackStall => {
+                self.consecutive_stall_rebuilds = self.consecutive_stall_rebuilds.saturating_add(1);
+                let cooldown = bounded_exponential_cooldown(
+                    self.config.stall_rebuild_base_cooldown,
+                    self.config.stall_rebuild_max_cooldown,
+                    self.consecutive_stall_rebuilds,
+                );
+                self.stall_cooldown_until = Some(now + cooldown);
+                Some(cooldown)
+            }
+            RebuildReason::AllZeroWithActiveMic => {
+                self.consecutive_zero_rebuilds = self.consecutive_zero_rebuilds.saturating_add(1);
+                let cooldown = bounded_exponential_cooldown(
+                    self.config.zero_rebuild_base_cooldown,
+                    self.config.zero_rebuild_max_cooldown,
+                    self.consecutive_zero_rebuilds,
+                );
+                self.zero_cooldown_until = Some(now + cooldown);
+                Some(cooldown)
+            }
+            RebuildReason::NominalSampleRateChanged { .. } => None,
         }
-
-        None
     }
 
     fn start_debounce(&mut self, reason: RebuildReason, sample: WatchdogSample) {
@@ -314,6 +360,12 @@ impl TapWatchdog {
             baseline_nonzero: sample.tap_nonzero_samples,
         });
     }
+}
+
+fn bounded_exponential_cooldown(base: Duration, max: Duration, consecutive: u32) -> Duration {
+    let exp = consecutive.saturating_sub(1).min(16);
+    let multiplier = 1u32.checked_shl(exp).unwrap_or(u32::MAX);
+    base.saturating_mul(multiplier).min(max)
 }
 
 #[cfg(test)]
@@ -651,5 +703,108 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn second_nominal_rate_change_during_debounce_resets_timer_and_reason() {
+        let t0 = Instant::now();
+        let mut wd = TapWatchdog::new(WatchdogConfig::default(), t0, 48_000);
+
+        assert_eq!(
+            wd.poll(sample_at(t0, 5, 100, 0.0, Some(24_000.0))),
+            Some(WatchdogEvent::DebounceStarted {
+                reason: RebuildReason::NominalSampleRateChanged {
+                    old_hz: 48_000,
+                    new_hz: 24_000,
+                },
+            })
+        );
+
+        assert_eq!(
+            wd.poll(sample_at(
+                t0 + Duration::from_millis(1_475),
+                10,
+                200,
+                0.0,
+                Some(16_000.0),
+            )),
+            Some(WatchdogEvent::DebounceStarted {
+                reason: RebuildReason::NominalSampleRateChanged {
+                    old_hz: 48_000,
+                    new_hz: 16_000,
+                },
+            })
+        );
+
+        assert_eq!(
+            wd.poll(sample_at(
+                t0 + Duration::from_millis(1_500),
+                11,
+                210,
+                0.0,
+                Some(16_000.0),
+            )),
+            None
+        );
+        assert_eq!(
+            wd.poll(sample_at(
+                t0 + Duration::from_millis(2_950),
+                20,
+                300,
+                0.0,
+                Some(16_000.0),
+            )),
+            None
+        );
+        assert_eq!(
+            wd.poll(sample_at(
+                t0 + Duration::from_millis(2_975),
+                21,
+                310,
+                0.0,
+                Some(16_000.0),
+            )),
+            Some(WatchdogEvent::RebuildRequested {
+                reason: RebuildReason::NominalSampleRateChanged {
+                    old_hz: 48_000,
+                    new_hz: 16_000,
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn continuous_callback_stall_uses_bounded_exponential_backoff_and_resets_on_real_callback() {
+        let t0 = Instant::now();
+        let mut wd = TapWatchdog::new(WatchdogConfig::default(), t0, 48_000);
+        let mut rebuild_times_ms = Vec::new();
+        let mut cooldowns_secs = Vec::new();
+
+        for step in 1..=3_200 {
+            let now = t0 + Duration::from_millis(step * 25);
+            if let Some(WatchdogEvent::RebuildRequested {
+                reason: RebuildReason::CallbackStall,
+            }) = wd.poll(sample_at(now, 0, 0, 0.0, Some(48_000.0)))
+            {
+                rebuild_times_ms.push(step * 25);
+                let cd = wd
+                    .notify_rebuild_completed(now, RebuildReason::CallbackStall, 48_000, 0, 0)
+                    .expect("CallbackStall rebuild should return bounded backoff cooldown");
+                cooldowns_secs.push(cd.as_secs());
+            }
+        }
+
+        assert_eq!(rebuild_times_ms[0], 4_500);
+        assert_eq!(cooldowns_secs, vec![5, 10, 20, 30, 30]);
+        let rebuilds_in_60s = rebuild_times_ms.iter().filter(|&&ms| ms <= 60_000).count();
+        assert_eq!(rebuilds_in_60s, 4);
+        assert_eq!(wd.consecutive_stall_rebuilds(), 5);
+
+        let after_callback = t0 + Duration::from_secs(81);
+        assert_eq!(
+            wd.poll(sample_at(after_callback, 1, 0, 0.0, Some(48_000.0))),
+            None
+        );
+        assert_eq!(wd.consecutive_stall_rebuilds(), 0);
     }
 }

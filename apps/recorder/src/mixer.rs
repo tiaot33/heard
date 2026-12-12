@@ -2,18 +2,20 @@ use crate::capture::SampleConsumer;
 use crate::capture::resampler::{MonoResampler, sanitize_sample};
 use anyhow::{Context, Result};
 use hound::{SampleFormat, WavSpec, WavWriter};
-use ringbuf::traits::Consumer;
+use ringbuf::traits::{Consumer, Observer};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const READ_CHUNK_LEN: usize = 2048;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+const CONTROL_CHANNEL_CAPACITY: usize = 256;
 const DEFAULT_MAX_SKEW_MS: u32 = 100;
 const DEFAULT_WALL_CLOCK_LAG_THRESHOLD: Duration = Duration::from_millis(500);
 const DEFAULT_SLEEP_JUMP_THRESHOLD: Duration = Duration::from_secs(5);
@@ -69,6 +71,7 @@ pub struct WallClockAligner {
     anchor_time: Option<Instant>,
     anchor_frames: u64,
     last_tick: Option<Instant>,
+    in_silence_gap: bool,
     zero_filled_frames: u64,
     reanchor_count: u64,
 }
@@ -86,6 +89,7 @@ impl WallClockAligner {
             anchor_time: None,
             anchor_frames: 0,
             last_tick: None,
+            in_silence_gap: false,
             zero_filled_frames: 0,
             reanchor_count: 0,
         }
@@ -95,10 +99,15 @@ impl WallClockAligner {
         self.anchor_time.is_some()
     }
 
+    pub fn in_silence_gap(&self) -> bool {
+        self.in_silence_gap
+    }
+
     pub fn anchor(&mut self, now: Instant, frames_written: u64) {
         self.anchor_time = Some(now);
         self.anchor_frames = frames_written;
         self.last_tick = Some(now);
+        self.in_silence_gap = false;
     }
 
     pub fn zero_filled_frames(&self) -> u64 {
@@ -107,6 +116,28 @@ impl WallClockAligner {
 
     pub fn reanchor_count(&self) -> u64 {
         self.reanchor_count
+    }
+
+    pub fn would_pad(&self, now: Instant, frames_written: u64) -> bool {
+        let Some(anchor) = self.anchor_time else {
+            return false;
+        };
+        if let Some(prev_tick) = self.last_tick
+            && now.saturating_duration_since(prev_tick) > self.sleep_jump_threshold
+        {
+            return false;
+        }
+        let elapsed = now.saturating_duration_since(anchor);
+        let rate = f64::from(self.target_sample_rate);
+        let expected_total = self
+            .anchor_frames
+            .saturating_add((elapsed.as_secs_f64() * rate).round() as u64);
+        let lag_frames = expected_total.saturating_sub(frames_written);
+        let sleep_threshold_frames =
+            ((self.sleep_jump_threshold.as_secs_f64() * rate).round() as u64).max(1);
+        let lag_threshold_frames =
+            ((self.lag_threshold.as_secs_f64() * rate).round() as u64).max(1);
+        lag_frames > lag_threshold_frames && lag_frames <= sleep_threshold_frames
     }
 
     pub fn evaluate(&mut self, now: Instant, frames_written: u64) -> WallClockAction {
@@ -145,10 +176,50 @@ impl WallClockAligner {
             let frames = usize::try_from(lag_frames).unwrap_or(usize::MAX);
             let lag_ms = ((lag_frames as f64 / rate) * 1000.0).round() as u64;
             self.zero_filled_frames = self.zero_filled_frames.saturating_add(frames as u64);
+            self.in_silence_gap = true;
             return WallClockAction::PadSilence { frames, lag_ms };
         }
 
         WallClockAction::Aligned
+    }
+
+    pub fn align_on_resume(&mut self, now: Instant, frames_written: u64) -> WallClockAction {
+        self.in_silence_gap = false;
+        let Some(anchor) = self.anchor_time else {
+            return WallClockAction::Aligned;
+        };
+        if let Some(prev_tick) = self.last_tick {
+            let tick_gap = now.saturating_duration_since(prev_tick);
+            if tick_gap > self.sleep_jump_threshold {
+                self.reanchor_internal(now, frames_written);
+                return WallClockAction::Reanchored {
+                    gap_secs: tick_gap.as_secs_f64(),
+                };
+            }
+        }
+        self.last_tick = Some(now);
+
+        let elapsed = now.saturating_duration_since(anchor);
+        let rate = f64::from(self.target_sample_rate);
+        let expected_total = self
+            .anchor_frames
+            .saturating_add((elapsed.as_secs_f64() * rate).round() as u64);
+        let lag_frames = expected_total.saturating_sub(frames_written);
+
+        let sleep_threshold_frames =
+            ((self.sleep_jump_threshold.as_secs_f64() * rate).round() as u64).max(1);
+        if lag_frames > sleep_threshold_frames {
+            let gap_secs = lag_frames as f64 / rate;
+            self.reanchor_internal(now, frames_written);
+            return WallClockAction::Reanchored { gap_secs };
+        }
+        if lag_frames == 0 {
+            return WallClockAction::Aligned;
+        }
+        let frames = usize::try_from(lag_frames).unwrap_or(usize::MAX);
+        let lag_ms = ((lag_frames as f64 / rate) * 1000.0).round() as u64;
+        self.zero_filled_frames = self.zero_filled_frames.saturating_add(frames as u64);
+        WallClockAction::PadSilence { frames, lag_ms }
     }
 
     pub fn evaluate_final(&mut self, now: Instant, frames_written: u64) -> WallClockAction {
@@ -178,13 +249,26 @@ impl WallClockAligner {
         self.anchor_time = Some(now);
         self.anchor_frames = frames_written;
         self.last_tick = Some(now);
+        self.in_silence_gap = false;
         self.reanchor_count = self.reanchor_count.saturating_add(1);
     }
 }
 
+enum MixerControlMsg {
+    SetSysRateAt {
+        sample_offset: u64,
+        rate_hz: f64,
+    },
+    TapRecoveryStarted,
+    SwitchSysStream {
+        consumer: SampleConsumer,
+        input_rate_hz: f64,
+    },
+}
+
 pub struct AudioMixerHandle {
     stop_flag: Arc<AtomicBool>,
-    sys_input_rate_bits: Arc<AtomicU64>,
+    ctrl_tx: SyncSender<MixerControlMsg>,
     join_handle: Option<JoinHandle<Result<MixerStats>>>,
 }
 
@@ -199,8 +283,7 @@ impl AudioMixerHandle {
         let writer = create_wav_writer(&output_path, config.target_sample_rate)?;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_thread = Arc::clone(&stop_flag);
-        let sys_input_rate_bits = Arc::new(AtomicU64::new(f64::from(config.sys_sample_rate).to_bits()));
-        let sys_rate_thread = Arc::clone(&sys_input_rate_bits);
+        let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(CONTROL_CHANNEL_CAPACITY);
 
         let join_handle = thread::Builder::new()
             .name("heard-mixer-writer".to_owned())
@@ -211,7 +294,7 @@ impl AudioMixerHandle {
                     mic_rx,
                     sys_rx,
                     &capture_armed,
-                    &sys_rate_thread,
+                    ctrl_rx,
                     &stop_flag_thread,
                 )
             })
@@ -219,15 +302,30 @@ impl AudioMixerHandle {
 
         Ok(Self {
             stop_flag,
-            sys_input_rate_bits,
+            ctrl_tx,
             join_handle: Some(join_handle),
         })
     }
 
-    pub fn set_sys_input_rate_hz(&self, rate_hz: f64) {
+    pub fn set_sys_input_rate_hz_at(&self, sample_offset: u64, rate_hz: f64) {
         if rate_hz.is_finite() && rate_hz > 0.0 {
-            self.sys_input_rate_bits
-                .store(rate_hz.to_bits(), Ordering::Release);
+            let _ = self.ctrl_tx.send(MixerControlMsg::SetSysRateAt {
+                sample_offset,
+                rate_hz,
+            });
+        }
+    }
+
+    pub fn notify_tap_recovery_started(&self) {
+        let _ = self.ctrl_tx.send(MixerControlMsg::TapRecoveryStarted);
+    }
+
+    pub fn switch_sys_stream(&self, consumer: SampleConsumer, input_rate_hz: f64) {
+        if input_rate_hz.is_finite() && input_rate_hz > 0.0 {
+            let _ = self.ctrl_tx.send(MixerControlMsg::SwitchSysStream {
+                consumer,
+                input_rate_hz,
+            });
         }
     }
 
@@ -339,6 +437,24 @@ impl MixerState {
         Ok(())
     }
 
+    fn emit_silence(&mut self, count: usize) -> Result<()> {
+        for _ in 0..count {
+            if self.frames_written >= self.max_frames {
+                anyhow::bail!("WAV 4 GiB RIFF size limit reached");
+            }
+            self.mic_zero_filled_frames += 1;
+            self.sys_zero_filled_frames += 1;
+            self.writer
+                .write_sample(0i16)
+                .context("failed to write left (mic) silence sample")?;
+            self.writer
+                .write_sample(0i16)
+                .context("failed to write right (sys) silence sample")?;
+            self.frames_written += 1;
+        }
+        Ok(())
+    }
+
     fn finalize(
         self,
         wall_clock_zero_filled_frames: u64,
@@ -377,10 +493,132 @@ fn drain_consumer(
     read_any
 }
 
+fn apply_sys_rate(
+    sys_resampler: &mut MonoResampler,
+    rate_hz: f64,
+    sys_pending: &mut VecDeque<f32>,
+    target_sample_rate: u32,
+) {
+    if let Ok(changed) = sys_resampler.set_input_rate(rate_hz, sys_pending)
+        && changed
+    {
+        eprintln!(
+            "mixer: updated sys resampler input rate to {:.2}Hz -> {}Hz",
+            sys_resampler.input_rate(),
+            target_sample_rate,
+        );
+    }
+}
+
+fn enqueue_rate_updates(
+    pending_ctrl: &mut VecDeque<MixerControlMsg>,
+    pending_rate_changes: &mut VecDeque<(u64, f64)>,
+) {
+    while let Some(MixerControlMsg::SetSysRateAt { .. }) = pending_ctrl.front() {
+        let Some(MixerControlMsg::SetSysRateAt {
+            sample_offset,
+            rate_hz,
+        }) = pending_ctrl.pop_front()
+        else {
+            break;
+        };
+        while pending_rate_changes
+            .back()
+            .is_some_and(|&(existing_offset, _)| existing_offset >= sample_offset)
+        {
+            pending_rate_changes.pop_back();
+        }
+        pending_rate_changes.push_back((sample_offset, rate_hz));
+    }
+}
+
+struct SysStreamState {
+    rx: SampleConsumer,
+    resampler: MonoResampler,
+    buf: [f32; READ_CHUNK_LEN],
+    samples_consumed: u64,
+    pending_rate_changes: VecDeque<(u64, f64)>,
+    target_sample_rate: u32,
+}
+
+impl SysStreamState {
+    fn new(rx: SampleConsumer, initial_rate: u32, target_sample_rate: u32) -> Result<Self> {
+        Ok(Self {
+            rx,
+            resampler: MonoResampler::new(f64::from(initial_rate), f64::from(target_sample_rate))?,
+            buf: [0.0f32; READ_CHUNK_LEN],
+            samples_consumed: 0,
+            pending_rate_changes: VecDeque::new(),
+            target_sample_rate,
+        })
+    }
+
+    fn drain(&mut self, pending: &mut VecDeque<f32>, max_samples: Option<usize>) -> bool {
+        let mut read_any = false;
+        let mut remaining_budget = max_samples.unwrap_or(usize::MAX);
+        loop {
+            while let Some(&(offset, new_rate)) = self.pending_rate_changes.front() {
+                if self.samples_consumed >= offset {
+                    self.pending_rate_changes.pop_front();
+                    apply_sys_rate(
+                        &mut self.resampler,
+                        new_rate,
+                        pending,
+                        self.target_sample_rate,
+                    );
+                } else {
+                    break;
+                }
+            }
+
+            if remaining_budget == 0 {
+                break;
+            }
+
+            let boundary_cap = match self.pending_rate_changes.front() {
+                Some(&(offset, _)) => offset.saturating_sub(self.samples_consumed) as usize,
+                None => READ_CHUNK_LEN,
+            };
+            let to_read = READ_CHUNK_LEN.min(boundary_cap).min(remaining_budget);
+            if to_read == 0 {
+                continue;
+            }
+
+            let n = self.rx.pop_slice(&mut self.buf[..to_read]);
+            if n == 0 {
+                break;
+            }
+            read_any = true;
+            self.samples_consumed += n as u64;
+            remaining_budget = remaining_budget.saturating_sub(n);
+            self.resampler.push(&self.buf[..n], pending);
+        }
+        read_any
+    }
+
+    fn switch_stream(
+        &mut self,
+        new_consumer: SampleConsumer,
+        input_rate_hz: f64,
+        pending: &mut VecDeque<f32>,
+    ) {
+        self.pending_rate_changes.clear();
+        self.resampler.flush(pending);
+        self.rx = new_consumer;
+        self.samples_consumed = 0;
+        apply_sys_rate(
+            &mut self.resampler,
+            input_rate_hz,
+            pending,
+            self.target_sample_rate,
+        );
+    }
+}
+
 struct MixerLoopContext<'a> {
     config: MixerConfig,
     capture_armed: &'a AtomicBool,
-    sys_input_rate_bits: &'a AtomicU64,
+    ctrl_rx: Receiver<MixerControlMsg>,
     stop_flag: &'a AtomicBool,
     max_frames: u64,
 }
@@ -391,13 +629,13 @@ fn run_mixer_loop(
     mic_rx: SampleConsumer,
     sys_rx: SampleConsumer,
     capture_armed: &AtomicBool,
-    sys_input_rate_bits: &AtomicU64,
+    ctrl_rx: Receiver<MixerControlMsg>,
     stop_flag: &AtomicBool,
 ) -> Result<MixerStats> {
     let ctx = MixerLoopContext {
         config,
         capture_armed,
-        sys_input_rate_bits,
+        ctrl_rx,
         stop_flag,
         max_frames: MAX_RIFF_PCM_FRAMES,
     };
@@ -407,20 +645,18 @@ fn run_mixer_loop(
 fn run_mixer_loop_with_context(
     writer: WavWriter<BufWriter<File>>,
     mut mic_rx: SampleConsumer,
-    mut sys_rx: SampleConsumer,
+    sys_rx: SampleConsumer,
     ctx: MixerLoopContext<'_>,
 ) -> Result<MixerStats> {
     let config = ctx.config;
     let capture_armed = ctx.capture_armed;
-    let sys_input_rate_bits = ctx.sys_input_rate_bits;
+    let ctrl_rx = ctx.ctrl_rx;
     let stop_flag = ctx.stop_flag;
     let max_frames = ctx.max_frames;
     let mut mic_resampler =
         MonoResampler::new(f64::from(config.mic_sample_rate), f64::from(config.target_sample_rate))?;
-    let mut sys_resampler =
-        MonoResampler::new(f64::from(config.sys_sample_rate), f64::from(config.target_sample_rate))?;
+    let mut sys = SysStreamState::new(sys_rx, config.sys_sample_rate, config.target_sample_rate)?;
     let mut mic_buf = [0.0f32; READ_CHUNK_LEN];
-    let mut sys_buf = [0.0f32; READ_CHUNK_LEN];
     let mut state = MixerState::new(writer, config.max_skew_frames, max_frames);
     let mut wall_clock = WallClockAligner::new(
         config.target_sample_rate,
@@ -428,6 +664,9 @@ fn run_mixer_loop_with_context(
         config.sleep_jump_threshold,
     );
     let mut disarmed_at: Option<Instant> = None;
+    let mut pending_ctrl: VecDeque<MixerControlMsg> = VecDeque::new();
+    let mut mic_stalled = false;
+    let mut sys_stalled = false;
 
     let loop_result: Result<()> = (|| {
         loop {
@@ -438,16 +677,10 @@ fn run_mixer_loop_with_context(
                 disarmed_at = Some(Instant::now());
             }
 
-            let desired_sys_rate = f64::from_bits(sys_input_rate_bits.load(Ordering::Acquire));
-            if let Ok(changed) = sys_resampler.set_input_rate(desired_sys_rate, &mut state.sys_pending)
-                && changed
-            {
-                eprintln!(
-                    "mixer: updated sys resampler input rate to {:.2}Hz -> {}Hz",
-                    sys_resampler.input_rate(),
-                    config.target_sample_rate,
-                );
+            while let Ok(msg) = ctrl_rx.try_recv() {
+                pending_ctrl.push_back(msg);
             }
+            enqueue_rate_updates(&mut pending_ctrl, &mut sys.pending_rate_changes);
 
             let mic_read = drain_consumer(
                 &mut mic_rx,
@@ -455,45 +688,174 @@ fn run_mixer_loop_with_context(
                 &mut mic_resampler,
                 &mut state.mic_pending,
             );
-            let sys_read = drain_consumer(
-                &mut sys_rx,
-                &mut sys_buf,
-                &mut sys_resampler,
-                &mut state.sys_pending,
-            );
+            let sys_read = sys.drain(&mut state.sys_pending, None);
+
+            if (mic_read || sys_read) && wall_clock.in_silence_gap() && disarmed_at.is_none() {
+                apply_wall_clock_resume(&mut wall_clock, &mut state, Instant::now())?;
+            }
+            if mic_read {
+                mic_stalled = false;
+            }
+            if sys_read {
+                sys_stalled = false;
+            }
 
             let paired = state.mic_pending.len().min(state.sys_pending.len());
             if paired > 0 {
                 state.emit_frames(paired)?;
             }
 
-            if state.mic_pending.len() > config.max_skew_frames && state.sys_pending.is_empty() {
-                state.emit_frames(state.mic_pending.len() - config.max_skew_frames)?;
-            } else if state.sys_pending.len() > config.max_skew_frames
-                && state.mic_pending.is_empty()
-            {
-                state.emit_frames(state.sys_pending.len() - config.max_skew_frames)?;
+            if state.sys_pending.is_empty() && !state.mic_pending.is_empty() {
+                if state.mic_pending.len() > config.max_skew_frames {
+                    if sys.resampler.has_buffered_frames() {
+                        sys.resampler.flush(&mut state.sys_pending);
+                        let tail_paired = state.mic_pending.len().min(state.sys_pending.len());
+                        if tail_paired > 0 {
+                            state.emit_frames(tail_paired)?;
+                        }
+                    }
+                    if state.mic_pending.len() > config.max_skew_frames
+                        && state.sys_pending.is_empty()
+                    {
+                        sys_stalled = true;
+                    }
+                }
+                if sys_stalled && state.sys_pending.is_empty() && !state.mic_pending.is_empty() {
+                    state.emit_frames(state.mic_pending.len())?;
+                }
+            } else if state.mic_pending.is_empty() && !state.sys_pending.is_empty() {
+                if state.sys_pending.len() > config.max_skew_frames {
+                    if mic_resampler.has_buffered_frames() {
+                        mic_resampler.flush(&mut state.mic_pending);
+                        let tail_paired = state.mic_pending.len().min(state.sys_pending.len());
+                        if tail_paired > 0 {
+                            state.emit_frames(tail_paired)?;
+                        }
+                    }
+                    if state.sys_pending.len() > config.max_skew_frames
+                        && state.mic_pending.is_empty()
+                    {
+                        mic_stalled = true;
+                    }
+                }
+                if mic_stalled && state.mic_pending.is_empty() && !state.sys_pending.is_empty() {
+                    state.emit_frames(state.sys_pending.len())?;
+                }
+            }
+
+            let mut handled_stream_ctrl = false;
+            while let Some(front) = pending_ctrl.front() {
+                match front {
+                    MixerControlMsg::SetSysRateAt { .. } => {
+                        enqueue_rate_updates(&mut pending_ctrl, &mut sys.pending_rate_changes);
+                        break;
+                    }
+                    MixerControlMsg::TapRecoveryStarted => {
+                        pending_ctrl.pop_front();
+                        handled_stream_ctrl = true;
+                        let max_drain = sys.rx.occupied_len();
+                        let _ = sys.drain(&mut state.sys_pending, Some(max_drain));
+                        sys.pending_rate_changes.clear();
+                        sys.resampler.flush(&mut state.sys_pending);
+                        let tail_paired = state.mic_pending.len().min(state.sys_pending.len());
+                        if tail_paired > 0 {
+                            state.emit_frames(tail_paired)?;
+                        }
+                        if !state.mic_pending.is_empty() && state.sys_pending.is_empty() {
+                            state.emit_frames(state.mic_pending.len())?;
+                        }
+                        sys_stalled = true;
+                    }
+                    MixerControlMsg::SwitchSysStream { .. } => {
+                        let Some(MixerControlMsg::SwitchSysStream {
+                            consumer: new_consumer,
+                            input_rate_hz,
+                        }) = pending_ctrl.pop_front()
+                        else {
+                            break;
+                        };
+                        handled_stream_ctrl = true;
+                        let max_drain = sys.rx.occupied_len();
+                        let _ = sys.drain(&mut state.sys_pending, Some(max_drain));
+                        sys.pending_rate_changes.clear();
+                        sys.resampler.flush(&mut state.sys_pending);
+                        let rem = state.mic_pending.len().max(state.sys_pending.len());
+                        if rem > 0 {
+                            state.emit_frames(rem)?;
+                        }
+                        sys.switch_stream(new_consumer, input_rate_hz, &mut state.sys_pending);
+                        sys_stalled = false;
+                        enqueue_rate_updates(&mut pending_ctrl, &mut sys.pending_rate_changes);
+                    }
+                }
             }
 
             if wall_clock.is_anchored() && disarmed_at.is_none() {
-                apply_wall_clock_action(&mut wall_clock, &mut state, Instant::now(), false)?;
+                let now = Instant::now();
+                if wall_clock.would_pad(now, state.frames_written) {
+                    if mic_resampler.has_buffered_frames() {
+                        mic_resampler.flush(&mut state.mic_pending);
+                    }
+                    if sys.resampler.has_buffered_frames() {
+                        sys.resampler.flush(&mut state.sys_pending);
+                    }
+                    let rem = state.mic_pending.len().max(state.sys_pending.len());
+                    if rem > 0 {
+                        state.emit_frames(rem)?;
+                    }
+                }
+                apply_wall_clock_action(&mut wall_clock, &mut state, now, false)?;
             }
 
             if stop_flag.load(Ordering::Acquire) {
-                drain_consumer(
-                    &mut mic_rx,
-                    &mut mic_buf,
-                    &mut mic_resampler,
-                    &mut state.mic_pending,
-                );
-                drain_consumer(
-                    &mut sys_rx,
-                    &mut sys_buf,
-                    &mut sys_resampler,
-                    &mut state.sys_pending,
-                );
+                while let Ok(msg) = ctrl_rx.try_recv() {
+                    pending_ctrl.push_back(msg);
+                }
+                loop {
+                    enqueue_rate_updates(&mut pending_ctrl, &mut sys.pending_rate_changes);
+                    let final_mic_read = drain_consumer(
+                        &mut mic_rx,
+                        &mut mic_buf,
+                        &mut mic_resampler,
+                        &mut state.mic_pending,
+                    );
+                    let max_sys_drain = sys.rx.occupied_len();
+                    let final_sys_read = sys.drain(&mut state.sys_pending, Some(max_sys_drain));
+                    if (final_mic_read || final_sys_read) && wall_clock.in_silence_gap() {
+                        let resume_now = disarmed_at.unwrap_or_else(Instant::now);
+                        apply_wall_clock_resume(&mut wall_clock, &mut state, resume_now)?;
+                    }
+                    match pending_ctrl.pop_front() {
+                        Some(MixerControlMsg::SwitchSysStream {
+                            consumer: new_consumer,
+                            input_rate_hz,
+                        }) => {
+                            sys.pending_rate_changes.clear();
+                            sys.resampler.flush(&mut state.sys_pending);
+                            let rem = state.mic_pending.len().max(state.sys_pending.len());
+                            if rem > 0 {
+                                state.emit_frames(rem)?;
+                            }
+                            sys.switch_stream(new_consumer, input_rate_hz, &mut state.sys_pending);
+                        }
+                        Some(MixerControlMsg::TapRecoveryStarted) => {
+                            sys.pending_rate_changes.clear();
+                            sys.resampler.flush(&mut state.sys_pending);
+                        }
+                        Some(MixerControlMsg::SetSysRateAt {
+                            sample_offset,
+                            rate_hz,
+                        }) => {
+                            pending_ctrl.push_front(MixerControlMsg::SetSysRateAt {
+                                sample_offset,
+                                rate_hz,
+                            });
+                        }
+                        None => break,
+                    }
+                }
                 mic_resampler.flush(&mut state.mic_pending);
-                sys_resampler.flush(&mut state.sys_pending);
+                sys.resampler.flush(&mut state.sys_pending);
 
                 let remaining = state.mic_pending.len().max(state.sys_pending.len());
                 if remaining > 0 {
@@ -507,7 +869,7 @@ fn run_mixer_loop_with_context(
                 break;
             }
 
-            if !mic_read && !sys_read {
+            if !mic_read && !sys_read && !handled_stream_ctrl {
                 thread::sleep(POLL_INTERVAL);
             }
         }
@@ -519,6 +881,31 @@ fn run_mixer_loop_with_context(
         Err(err) => {
             let _ = state.writer.finalize();
             Err(err)
+        }
+    }
+}
+
+fn apply_wall_clock_resume(
+    wall_clock: &mut WallClockAligner,
+    state: &mut MixerState,
+    now: Instant,
+) -> Result<()> {
+    match wall_clock.align_on_resume(now, state.frames_written) {
+        WallClockAction::Aligned => Ok(()),
+        WallClockAction::PadSilence { frames, lag_ms } => {
+            eprintln!(
+                "mixer: wall-clock gap resumed after {}ms residual lag; zero-filling {} frames before resumed audio",
+                lag_ms, frames
+            );
+            state.emit_silence(frames)
+        }
+        WallClockAction::Reanchored { gap_secs } => {
+            eprintln!(
+                "mixer: wall-clock sleep/wake jump detected ({:.2}s); re-anchored wall clock without zero-fill (reanchors={})",
+                gap_secs,
+                wall_clock.reanchor_count()
+            );
+            Ok(())
         }
     }
 }
@@ -541,7 +928,7 @@ fn apply_wall_clock_action(
                 "mixer: wall-clock lag {}ms exceeded threshold; zero-filling {} frames",
                 lag_ms, frames
             );
-            state.emit_frames(frames)
+            state.emit_silence(frames)
         }
         WallClockAction::Reanchored { gap_secs } => {
             eprintln!(
@@ -585,6 +972,7 @@ mod tests {
     use hound::WavReader;
     use ringbuf::traits::Producer;
     use std::f32::consts::TAU;
+    use std::sync::atomic::AtomicU64;
 
     fn temp_wav_path(name: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -902,7 +1290,7 @@ mod tests {
         let cfg = MixerConfig::new(48_000, 48_000, 48_000);
         let writer = create_wav_writer(&path, cfg.target_sample_rate).unwrap();
         let armed = AtomicBool::new(true);
-        let sys_rate = AtomicU64::new(48_000.0_f64.to_bits());
+        let (_ctrl_tx, ctrl_rx) = mpsc::sync_channel(CONTROL_CHANNEL_CAPACITY);
         let stop_flag = AtomicBool::new(true);
         let err = run_mixer_loop_with_context(
             writer,
@@ -911,7 +1299,7 @@ mod tests {
             MixerLoopContext {
                 config: cfg,
                 capture_armed: &armed,
-                sys_input_rate_bits: &sys_rate,
+                ctrl_rx,
                 stop_flag: &stop_flag,
                 max_frames: 100,
             },
@@ -948,7 +1336,7 @@ mod tests {
         thread::sleep(Duration::from_millis(30));
 
         // Switch sys input rate to 24 kHz (AirPods HFP) for next 0.25 s
-        handle.set_sys_input_rate_hz(24_000.0);
+        handle.set_sys_input_rate_hz_at(12_000, 24_000.0);
         thread::sleep(Duration::from_millis(20));
 
         let mic_part2 = sine_wave(440.0, 48_000, 12_000, 0.4);
@@ -965,11 +1353,251 @@ mod tests {
             "expected ~24000 output frames for 0.5s mixed-rate stream, got {}",
             stats.frames_written
         );
-        // 660 Hz over 0.5 s = 330 cycles
         let crossings = count_rising_zero_crossings(&right);
         assert!(
             (320..=340).contains(&crossings),
             "expected ~330 cycles (660 Hz * 0.5s), got {crossings}"
+        );
+    }
+
+    #[test]
+    fn queued_rate_update_respects_sample_offset_before_mixer_drains() {
+        let path = temp_wav_path("queued-rate-boundary");
+        let (mut mic_tx, mic_rx) = create_ring_buffer(65_536);
+        let (mut sys_tx, sys_rx) = create_ring_buffer(65_536);
+
+        let mic_1s = sine_wave(440.0, 48_000, 48_000, 0.4);
+        let sys_first_half = sine_wave(660.0, 48_000, 24_000, 0.4);
+        let sys_second_half = sine_wave(660.0, 24_000, 12_000, 0.4);
+        assert_eq!(mic_tx.push_slice(&mic_1s), 48_000);
+        assert_eq!(sys_tx.push_slice(&sys_first_half), 24_000);
+        assert_eq!(sys_tx.push_slice(&sys_second_half), 12_000);
+
+        let cfg = MixerConfig::new(48_000, 48_000, 48_000);
+        let writer = create_wav_writer(&path, cfg.target_sample_rate).unwrap();
+        let armed = AtomicBool::new(true);
+        let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(CONTROL_CHANNEL_CAPACITY);
+        ctrl_tx
+            .send(MixerControlMsg::SetSysRateAt {
+                sample_offset: 24_000,
+                rate_hz: 24_000.0,
+            })
+            .unwrap();
+        let stop_flag = AtomicBool::new(true);
+
+        let stats = run_mixer_loop_with_context(
+            writer,
+            mic_rx,
+            sys_rx,
+            MixerLoopContext {
+                config: cfg,
+                capture_armed: &armed,
+                ctrl_rx,
+                stop_flag: &stop_flag,
+                max_frames: MAX_RIFF_PCM_FRAMES,
+            },
+        )
+        .unwrap();
+        let (_spec, _left, right) = read_stereo_wav(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert!(
+            (47_950..=48_050).contains(&stats.frames_written),
+            "expected ~48000 frames, got {}",
+            stats.frames_written
+        );
+        assert_eq!(stats.mic_zero_filled_frames, 0);
+        let first_half_hz = count_rising_zero_crossings(&right[..24_000]) * 2;
+        let second_half_hz = count_rising_zero_crossings(&right[24_000..]) * 2;
+        assert!(
+            (645..=675).contains(&first_half_hz),
+            "expected ~660 Hz in first half (not overtaken by 24k update), got {first_half_hz} Hz"
+        );
+        assert!(
+            (645..=675).contains(&second_half_hz),
+            "expected ~660 Hz in second half, got {second_half_hz} Hz"
+        );
+    }
+
+    #[test]
+    fn switch_sys_stream_drains_old_consumer_and_reads_new_full_capacity_consumer() {
+        let path = temp_wav_path("switch-sys-stream");
+        let (mut mic_tx, mic_rx) = create_ring_buffer(65_536);
+        let (mut sys_tx1, sys_rx1) = create_ring_buffer(65_536);
+        let (mut sys_tx2, sys_rx2) = create_ring_buffer(65_536);
+
+        let armed = Arc::new(AtomicBool::new(true));
+        let cfg = MixerConfig::new(48_000, 48_000, 48_000);
+        let handle = AudioMixerHandle::spawn(path.clone(), cfg, mic_rx, sys_rx1, armed).unwrap();
+
+        let mic_a = sine_wave(440.0, 48_000, 12_000, 0.4);
+        let sys_a = sine_wave(660.0, 48_000, 12_000, 0.4);
+        assert_eq!(mic_tx.push_slice(&mic_a), 12_000);
+        assert_eq!(sys_tx1.push_slice(&sys_a), 12_000);
+        thread::sleep(Duration::from_millis(25));
+
+        handle.notify_tap_recovery_started();
+        handle.switch_sys_stream(sys_rx2, 24_000.0);
+        thread::sleep(Duration::from_millis(25));
+
+        let mic_b = sine_wave(440.0, 48_000, 12_000, 0.4);
+        let sys_b = sine_wave(660.0, 24_000, 6_000, 0.4);
+        assert_eq!(mic_tx.push_slice(&mic_b), 12_000);
+        assert_eq!(sys_tx2.push_slice(&sys_b), 6_000);
+
+        let stats = handle.stop_and_join().unwrap();
+        let (_spec, _left, right) = read_stereo_wav(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert!(
+            (23_900..=24_100).contains(&stats.frames_written),
+            "expected ~24000 frames across stream switch, got {}",
+            stats.frames_written
+        );
+        let first_half_hz = count_rising_zero_crossings(&right[..12_000]) * 4;
+        let second_half_hz = count_rising_zero_crossings(&right[12_000..]) * 4;
+        assert!((640..=680).contains(&first_half_hz), "got {first_half_hz}");
+        assert!((640..=680).contains(&second_half_hz), "got {second_half_hz}");
+    }
+
+    #[test]
+    fn resampler_pre_gap_tail_flushes_immediately_instead_of_replaying_across_silence() {
+        // Case A: 100 ms of 24 kHz Tap followed by 1000 ms of mic-only.
+        let path_a = temp_wav_path("pre-gap-tail-tap-only");
+        let (mut mic_tx, mic_rx) = create_ring_buffer(65_536);
+        let (mut sys_tx, sys_rx) = create_ring_buffer(65_536);
+
+        assert_eq!(mic_tx.push_slice(&vec![0.3_f32; 52_800]), 52_800);
+        assert_eq!(sys_tx.push_slice(&vec![0.5_f32; 2_400]), 2_400);
+
+        let armed = Arc::new(AtomicBool::new(true));
+        let cfg = MixerConfig::new(48_000, 48_000, 24_000);
+        let handle =
+            AudioMixerHandle::spawn(path_a.clone(), cfg, mic_rx, sys_rx, Arc::clone(&armed))
+                .unwrap();
+        let stats = handle.stop_and_join().unwrap();
+        let (_spec, _left, right) = read_stereo_wav(&path_a);
+        let _ = std::fs::remove_file(&path_a);
+
+        assert_eq!(stats.mic_zero_filled_frames, 0);
+        let active_first_120ms = right[..5_760].iter().filter(|&&s| s.abs() > 1_000).count();
+        let active_beyond_500ms = right[24_000..].iter().filter(|&&s| s.abs() > 1_000).count();
+        assert!(active_first_120ms >= 4_600, "got {active_first_120ms}");
+        assert_eq!(active_beyond_500ms, 0, "tail leaked after silence");
+
+        // Case B: both tracks push 100 ms then pause past wall-clock lag threshold before stop.
+        let path_b = temp_wav_path("pre-gap-tail-dual-gap");
+        let (mut mic_tx, mic_rx) = create_ring_buffer(65_536);
+        let (mut sys_tx, sys_rx) = create_ring_buffer(65_536);
+        assert_eq!(mic_tx.push_slice(&vec![0.3_f32; 4_800]), 4_800);
+        assert_eq!(sys_tx.push_slice(&vec![0.5_f32; 2_400]), 2_400);
+
+        let mut cfg_b = MixerConfig::new(48_000, 48_000, 24_000);
+        cfg_b.wall_clock_lag_threshold = Duration::from_millis(150);
+        let handle = AudioMixerHandle::spawn(path_b.clone(), cfg_b, mic_rx, sys_rx, armed).unwrap();
+        thread::sleep(Duration::from_millis(320));
+        let _stats = handle.stop_and_join().unwrap();
+        let (_spec, _left, right) = read_stereo_wav(&path_b);
+        let _ = std::fs::remove_file(&path_b);
+
+        let active_beyond_150ms = right[7_200..].iter().filter(|&&s| s.abs() > 1_000).count();
+        assert_eq!(
+            active_beyond_150ms, 0,
+            "resampler tail replayed after wall-clock silence gap"
+        );
+    }
+
+    #[test]
+    fn dual_track_gap_silence_is_placed_before_resumed_audio() {
+        let path = temp_wav_path("dual-gap-resume-alignment");
+        let (mut mic_tx, mic_rx) = create_ring_buffer(65_536);
+        let (mut sys_tx, sys_rx) = create_ring_buffer(65_536);
+
+        let armed = Arc::new(AtomicBool::new(true));
+        let mut cfg = MixerConfig::new(48_000, 48_000, 48_000);
+        cfg.wall_clock_lag_threshold = Duration::from_millis(150);
+        let handle = AudioMixerHandle::spawn(path.clone(), cfg, mic_rx, sys_rx, armed).unwrap();
+
+        let started = Instant::now();
+        let pos = vec![0.4_f32; 2_400]; // 50 ms
+        assert_eq!(mic_tx.push_slice(&pos), 2_400);
+        assert_eq!(sys_tx.push_slice(&pos), 2_400);
+
+        // Pause ~320 ms: crosses 150 ms threshold once (~200 ms), leaving ~120 ms residual gap.
+        thread::sleep(Duration::from_millis(320));
+        let resumed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let neg = vec![-0.4_f32; 2_400]; // 50 ms
+        assert_eq!(mic_tx.push_slice(&neg), 2_400);
+        assert_eq!(sys_tx.push_slice(&neg), 2_400);
+        thread::sleep(Duration::from_millis(25));
+
+        let _stats = handle.stop_and_join().unwrap();
+        let (_spec, left, right) = read_stereo_wav(&path);
+        let _ = std::fs::remove_file(&path);
+
+        let first_neg_left = left
+            .iter()
+            .position(|&s| s < -5_000)
+            .expect("expected resumed negative audio on left");
+        let first_neg_right = right
+            .iter()
+            .position(|&s| s < -5_000)
+            .expect("expected resumed negative audio on right");
+        let neg_ms = (first_neg_left as f64) / 48.0;
+
+        assert_eq!(first_neg_left, first_neg_right);
+        assert!(
+            (neg_ms - resumed_ms).abs() < 45.0,
+            "resumed audio landed at {neg_ms:.1}ms instead of ~{resumed_ms:.1}ms"
+        );
+    }
+
+    #[test]
+    fn post_tap_stall_and_rebuild_maintains_zero_inter_track_desync() {
+        let path = temp_wav_path("post-stall-zero-desync");
+        let (mut mic_tx, mic_rx) = create_ring_buffer(65_536);
+        let (mut sys_tx, sys_rx) = create_ring_buffer(65_536);
+
+        let armed = Arc::new(AtomicBool::new(true));
+        let cfg = MixerConfig::new(48_000, 48_000, 48_000);
+        let handle = AudioMixerHandle::spawn(path.clone(), cfg, mic_rx, sys_rx, armed).unwrap();
+
+        // 200 ms both tracks active (9,600 frames).
+        let quiet = vec![0.02_f32; 9_600];
+        assert_eq!(mic_tx.push_slice(&quiet), 9_600);
+        assert_eq!(sys_tx.push_slice(&quiet), 9_600);
+        thread::sleep(Duration::from_millis(20));
+
+        // 300 ms Tap stall while mic keeps pushing (> 100 ms max_skew_frames).
+        for _ in 0..6 {
+            assert_eq!(mic_tx.push_slice(&vec![0.02_f32; 2_400]), 2_400);
+            thread::sleep(Duration::from_millis(12));
+        }
+
+        // Simultaneous post-recovery impulse on both tracks.
+        let mut post = vec![0.02_f32; 9_600];
+        for sample in &mut post[4_800..4_864] {
+            *sample = 0.9;
+        }
+        assert_eq!(mic_tx.push_slice(&post), 9_600);
+        assert_eq!(sys_tx.push_slice(&post), 9_600);
+
+        let _stats = handle.stop_and_join().unwrap();
+        let (_spec, left, right) = read_stereo_wav(&path);
+        let _ = std::fs::remove_file(&path);
+
+        let left_impulse = left
+            .iter()
+            .position(|&s| s > 20_000)
+            .expect("expected left impulse");
+        let right_impulse = right
+            .iter()
+            .position(|&s| s > 20_000)
+            .expect("expected right impulse");
+        let skew_frames = left_impulse.abs_diff(right_impulse);
+        assert!(
+            skew_frames < 240,
+            "expected ~0 inter-track skew after Tap stall, got {skew_frames} frames (left={left_impulse}, right={right_impulse})"
         );
     }
 }

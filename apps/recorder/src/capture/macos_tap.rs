@@ -23,9 +23,10 @@ const EMPIRICAL_MIN_RATE_HZ: f64 = 7_500.0;
 const EMPIRICAL_MAX_RATE_HZ: f64 = 390_000.0;
 const EMPIRICAL_MIN_DELTA_SECS: f64 = 0.002;
 const EMPIRICAL_MAX_DELTA_SECS: f64 = 2.0;
-const EMPIRICAL_MIN_WINDOW_SECS: f64 = 0.25;
+const EMPIRICAL_MIN_WINDOW_SECS: f64 = 0.20;
 const EMPIRICAL_JUMP_REL_THRESHOLD: f64 = 0.05;
 const EMPIRICAL_JUMP_CONFIRM_WINDOWS: u32 = 2;
+const EMPIRICAL_SPIKE_REANCHOR_COUNT: u32 = 2;
 const EMPIRICAL_EMA_ALPHA: f64 = 0.25;
 
 #[repr(C)]
@@ -86,6 +87,7 @@ impl MachTimebase {
                 fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
             }
             let mut info = MachTimebaseInfo { numer: 1, denom: 1 };
+            // SAFETY: `info` is a valid aligned pointer to `MachTimebaseInfo`.
             let kr = unsafe { mach_timebase_info(&mut info) };
             if kr == 0 && info.numer > 0 && info.denom > 0 {
                 MachTimebase {
@@ -186,9 +188,6 @@ impl TapTelemetry {
     }
 }
 
-/// Derives empirical Tap sample rate from CoreAudio `mSampleTime` / `mHostTime`
-/// deltas while rejecting invalid flags, non-monotonic jumps, sleep pauses,
-/// spikes, and cross-generation rebuild discontinuities.
 pub struct EmpiricalSampleRateEstimator {
     generation: Option<u64>,
     window_anchor: Option<TimestampSnapshot>,
@@ -196,6 +195,7 @@ pub struct EmpiricalSampleRateEstimator {
     smoothed_rate_hz: Option<f64>,
     pending_jump_count: u32,
     pending_jump_sum: f64,
+    consecutive_rate_spikes: u32,
     rejected_discontinuities: u64,
 }
 
@@ -214,6 +214,7 @@ impl EmpiricalSampleRateEstimator {
             smoothed_rate_hz: None,
             pending_jump_count: 0,
             pending_jump_sum: 0.0,
+            consecutive_rate_spikes: 0,
             rejected_discontinuities: 0,
         }
     }
@@ -233,6 +234,7 @@ impl EmpiricalSampleRateEstimator {
         self.smoothed_rate_hz = None;
         self.pending_jump_count = 0;
         self.pending_jump_sum = 0.0;
+        self.consecutive_rate_spikes = 0;
     }
 
     pub fn observe(&mut self, snap: TimestampSnapshot) -> Option<f64> {
@@ -248,6 +250,7 @@ impl EmpiricalSampleRateEstimator {
             self.smoothed_rate_hz = None;
             self.pending_jump_count = 0;
             self.pending_jump_sum = 0.0;
+            self.consecutive_rate_spikes = 0;
             return None;
         }
 
@@ -273,12 +276,16 @@ impl EmpiricalSampleRateEstimator {
                     || !(EMPIRICAL_MIN_RATE_HZ..=EMPIRICAL_MAX_RATE_HZ).contains(&step_rate)
                 {
                     self.rejected_discontinuities += 1;
-                    self.reanchor(snap);
+                    self.consecutive_rate_spikes += 1;
+                    if self.consecutive_rate_spikes >= EMPIRICAL_SPIKE_REANCHOR_COUNT {
+                        self.reanchor(snap);
+                    }
                     return None;
                 }
             }
         }
 
+        self.consecutive_rate_spikes = 0;
         self.last_seen = Some(snap);
         let anchor = *self.window_anchor.get_or_insert(snap);
         if snap.host_time_ns <= anchor.host_time_ns || snap.sample_time <= anchor.sample_time {
@@ -308,40 +315,35 @@ impl EmpiricalSampleRateEstimator {
         }
 
         match self.smoothed_rate_hz {
-            None => {
-                self.smoothed_rate_hz = Some(window_rate);
+            Some(current)
+                if (window_rate - current).abs() / current <= EMPIRICAL_JUMP_REL_THRESHOLD =>
+            {
+                self.smoothed_rate_hz =
+                    Some(current + EMPIRICAL_EMA_ALPHA * (window_rate - current));
                 self.pending_jump_count = 0;
                 self.pending_jump_sum = 0.0;
             }
-            Some(current) => {
-                let rel_diff = (window_rate - current).abs() / current;
-                if rel_diff <= EMPIRICAL_JUMP_REL_THRESHOLD {
-                    self.smoothed_rate_hz =
-                        Some(current + EMPIRICAL_EMA_ALPHA * (window_rate - current));
-                    self.pending_jump_count = 0;
-                    self.pending_jump_sum = 0.0;
-                } else {
-                    if self.pending_jump_count > 0 {
-                        let avg = self.pending_jump_sum / f64::from(self.pending_jump_count);
-                        if (window_rate - avg).abs() / avg <= EMPIRICAL_JUMP_REL_THRESHOLD {
-                            self.pending_jump_count += 1;
-                            self.pending_jump_sum += window_rate;
-                        } else {
-                            self.rejected_discontinuities += 1;
-                            self.pending_jump_count = 1;
-                            self.pending_jump_sum = window_rate;
-                        }
+            _ => {
+                if self.pending_jump_count > 0 {
+                    let avg = self.pending_jump_sum / f64::from(self.pending_jump_count);
+                    if (window_rate - avg).abs() / avg <= EMPIRICAL_JUMP_REL_THRESHOLD {
+                        self.pending_jump_count += 1;
+                        self.pending_jump_sum += window_rate;
                     } else {
+                        self.rejected_discontinuities += 1;
                         self.pending_jump_count = 1;
                         self.pending_jump_sum = window_rate;
                     }
+                } else {
+                    self.pending_jump_count = 1;
+                    self.pending_jump_sum = window_rate;
+                }
 
-                    if self.pending_jump_count >= EMPIRICAL_JUMP_CONFIRM_WINDOWS {
-                        let snapped = self.pending_jump_sum / f64::from(self.pending_jump_count);
-                        self.smoothed_rate_hz = Some(snapped);
-                        self.pending_jump_count = 0;
-                        self.pending_jump_sum = 0.0;
-                    }
+                if self.pending_jump_count >= EMPIRICAL_JUMP_CONFIRM_WINDOWS {
+                    let confirmed = self.pending_jump_sum / f64::from(self.pending_jump_count);
+                    self.smoothed_rate_hz = Some(confirmed);
+                    self.pending_jump_count = 0;
+                    self.pending_jump_sum = 0.0;
                 }
             }
         }
@@ -354,6 +356,7 @@ impl EmpiricalSampleRateEstimator {
         self.last_seen = Some(snap);
         self.pending_jump_count = 0;
         self.pending_jump_sum = 0.0;
+        self.consecutive_rate_spikes = 0;
     }
 }
 
@@ -372,6 +375,7 @@ enum TapSampleEncoding {
 struct TapCallbackContext {
     producer: SampleProducer,
     metrics: Arc<TrackMetrics>,
+    stream_samples_pushed: Arc<AtomicU64>,
     telemetry: Arc<TapTelemetry>,
     generation: u64,
     timebase: MachTimebase,
@@ -421,16 +425,83 @@ extern "C-unwind" fn nominal_rate_prop_listener(
     os::Status::NO_ERR
 }
 
+fn valid_positive_rate(rate: Option<f64>) -> Option<f64> {
+    rate.filter(|&sr| sr.is_finite() && sr > 0.0)
+}
+
+fn select_initial_nominal_rate(
+    output_rate: Option<f64>,
+    agg_rate: Option<f64>,
+    tap_format_rate: Option<f64>,
+) -> Option<f64> {
+    valid_positive_rate(output_rate)
+        .or_else(|| valid_positive_rate(agg_rate))
+        .or_else(|| valid_positive_rate(tap_format_rate))
+}
+
+fn select_runtime_nominal_rate(
+    initial_rate_hz: u32,
+    initial_agg_rate: Option<f64>,
+    output_rate: Option<f64>,
+    agg_rate: Option<f64>,
+) -> Option<f64> {
+    let initial = f64::from(initial_rate_hz);
+    match (
+        valid_positive_rate(output_rate),
+        valid_positive_rate(agg_rate),
+    ) {
+        (Some(out_r), Some(agg_r)) => {
+            if (out_r - initial).abs() >= 1.0 {
+                Some(out_r)
+            } else if initial_agg_rate.is_some_and(|ia| (agg_r - ia).abs() >= 1.0) {
+                Some(agg_r)
+            } else {
+                Some(out_r)
+            }
+        }
+        (Some(out_r), None) => Some(out_r),
+        (None, Some(agg_r)) => Some(agg_r),
+        (None, None) => None,
+    }
+}
+
+struct TeardownDecision {
+    io_proc_confirmed_destroyed: bool,
+    can_free_ctx: bool,
+}
+
+fn evaluate_teardown(
+    had_proc_id: bool,
+    stop_ok: bool,
+    destroy_ok: bool,
+) -> TeardownDecision {
+    if !had_proc_id {
+        return TeardownDecision {
+            io_proc_confirmed_destroyed: true,
+            can_free_ctx: true,
+        };
+    }
+    TeardownDecision {
+        io_proc_confirmed_destroyed: destroy_ok,
+        can_free_ctx: stop_ok && destroy_ok,
+    }
+}
+
 pub struct MacosTapCapture {
     agg_device: Option<AggregateDevice>,
     output_device_obj: Option<Obj>,
     agg_listener_registered: bool,
     output_listener_registered: bool,
-    rate_changed_ptr: *mut AtomicBool,
+    agg_rate_changed_ptr: *mut AtomicBool,
+    output_rate_changed_ptr: *mut AtomicBool,
+    initial_agg_rate: Option<f64>,
     proc_id: Option<RawIoProcId>,
+    io_proc_confirmed_destroyed: bool,
+    torn_down: bool,
     started: bool,
     ctx_ptr: *mut TapCallbackContext,
     tap_guard: Option<TapGuard>,
+    stream_samples_pushed: Arc<AtomicU64>,
     pub tap_uid: String,
     pub sample_rate: u32,
     pub channels: u16,
@@ -445,14 +516,14 @@ impl MacosTapCapture {
         metrics: Arc<TrackMetrics>,
         telemetry: Arc<TapTelemetry>,
         generation: u64,
-    ) -> std::result::Result<Self, (SampleProducer, anyhow::Error)> {
+    ) -> std::result::Result<Self, (Option<SampleProducer>, anyhow::Error)> {
         let timebase = MachTimebase::cached();
 
         let output_device = match System::default_output_device() {
             Ok(dev) => dev,
             Err(status) => {
                 return Err((
-                    producer,
+                    Some(producer),
                     anyhow!("failed to get default CoreAudio output device: {status:?}"),
                 ));
             }
@@ -461,7 +532,7 @@ impl MacosTapCapture {
             Ok(uid) => uid,
             Err(status) => {
                 return Err((
-                    producer,
+                    Some(producer),
                     anyhow!("failed to get default output device UID: {status:?}"),
                 ));
             }
@@ -475,7 +546,6 @@ impl MacosTapCapture {
             tap_desc.is_exclusive(),
             "stereoGlobalTapButExcludeProcesses must keep isExclusive = true"
         );
-        // Assign a fresh UUID on every Tap construction / rebuild.
         let fresh_uuid = ns::Uuid::new();
         tap_desc.set_uuid(Some(&fresh_uuid));
         tap_desc.set_mute_behavior(TapMuteBehavior::Unmuted);
@@ -485,7 +555,7 @@ impl MacosTapCapture {
             Ok(guard) => guard,
             Err(status) => {
                 return Err((
-                    producer,
+                    Some(producer),
                     anyhow!("AudioHardwareCreateProcessTap failed: {status:?}"),
                 ));
             }
@@ -493,7 +563,7 @@ impl MacosTapCapture {
         let tap_uid_cf = match tap_guard.uid() {
             Ok(uid) => uid,
             Err(status) => {
-                return Err((producer, anyhow!("failed to read tap UID: {status:?}")));
+                return Err((Some(producer), anyhow!("failed to read tap UID: {status:?}")));
             }
         };
         let tap_uid = tap_uid_cf.to_string();
@@ -502,7 +572,7 @@ impl MacosTapCapture {
             Ok(asbd) => asbd,
             Err(status) => {
                 return Err((
-                    producer,
+                    Some(producer),
                     anyhow!("failed to read kAudioTapPropertyFormat: {status:?}"),
                 ));
             }
@@ -514,9 +584,6 @@ impl MacosTapCapture {
             cf::Boolean::value_false()
         };
 
-        // Meetily topology: omit `sub_device_list` completely (only `main_sub_device`
-        // + `tap_list`), and set `tap_auto_start = false` so the IOProc fires at a
-        // steady cadence with zero frames during silence instead of stalling.
         let sub_tap_dict = cf::DictionaryOf::with_keys_values(
             &[sub_tap_keys::uid(), sub_tap_keys::drift_compensation()],
             &[tap_uid_cf.as_type_ref(), drift_cf.as_type_ref()],
@@ -550,31 +617,20 @@ impl MacosTapCapture {
             Ok(dev) => dev,
             Err(status) => {
                 return Err((
-                    producer,
+                    Some(producer),
                     anyhow!("AudioHardwareCreateAggregateDevice failed: {status:?}"),
                 ));
             }
         };
 
-        // Prefer the Aggregate Device's nominal sample rate rather than blindly
-        // trusting `kAudioTapPropertyFormat`, which can misreport rates on Bluetooth HFP.
-        let sample_rate_f64 = agg_device
-            .nominal_sample_rate()
-            .ok()
-            .filter(|&sr| sr.is_finite() && sr > 0.0)
-            .or_else(|| {
-                output_device
-                    .nominal_sample_rate()
-                    .ok()
-                    .filter(|&sr| sr.is_finite() && sr > 0.0)
-            })
-            .or_else(|| {
-                (tap_asbd.sample_rate.is_finite() && tap_asbd.sample_rate > 0.0)
-                    .then_some(tap_asbd.sample_rate)
-            });
-        let Some(sample_rate_f64) = sample_rate_f64 else {
+        let output_rate = output_device.nominal_sample_rate().ok();
+        let agg_rate = agg_device.nominal_sample_rate().ok();
+        let initial_agg_rate = valid_positive_rate(agg_rate);
+        let Some(sample_rate_f64) =
+            select_initial_nominal_rate(output_rate, agg_rate, Some(tap_asbd.sample_rate))
+        else {
             return Err((
-                producer,
+                Some(producer),
                 anyhow!("unable to determine CoreAudio Tap sample rate"),
             ));
         };
@@ -582,24 +638,31 @@ impl MacosTapCapture {
 
         let encoding = match resolve_encoding(&tap_asbd) {
             Ok(enc) => enc,
-            Err(err) => return Err((producer, err)),
+            Err(err) => return Err((Some(producer), err)),
         };
         let channels = tap_asbd.channels_per_frame.max(1) as u16;
 
-        let rate_changed_ptr = Box::into_raw(Box::new(AtomicBool::new(false)));
+        let agg_rate_changed_ptr = Box::into_raw(Box::new(AtomicBool::new(false)));
+        let output_rate_changed_ptr = Box::into_raw(Box::new(AtomicBool::new(false)));
         let nominal_addr = PropSelector::DEVICE_NOMINAL_SAMPLE_RATE.global_addr();
         let agg_listener_registered = agg_device
             .0
-            .add_prop_listener(&nominal_addr, nominal_rate_prop_listener, rate_changed_ptr)
+            .add_prop_listener(&nominal_addr, nominal_rate_prop_listener, agg_rate_changed_ptr)
             .is_ok();
         let output_listener_registered = output_device
             .0
-            .add_prop_listener(&nominal_addr, nominal_rate_prop_listener, rate_changed_ptr)
+            .add_prop_listener(
+                &nominal_addr,
+                nominal_rate_prop_listener,
+                output_rate_changed_ptr,
+            )
             .is_ok();
 
+        let stream_samples_pushed = Arc::new(AtomicU64::new(0));
         let ctx = Box::new(TapCallbackContext {
             producer,
             metrics: Arc::clone(&metrics),
+            stream_samples_pushed: Arc::clone(&stream_samples_pushed),
             telemetry: Arc::clone(&telemetry),
             generation,
             timebase,
@@ -609,6 +672,7 @@ impl MacosTapCapture {
         let ctx_ptr = Box::into_raw(ctx);
 
         let mut proc_id = None;
+        // SAFETY: `agg_device.0` is a live AggregateDevice and `ctx_ptr` stays valid until teardown confirms IOProc removal.
         let create_status = unsafe {
             AudioDeviceCreateIOProcID(
                 agg_device.0,
@@ -618,30 +682,38 @@ impl MacosTapCapture {
             )
         };
         if let Err(err) = create_status.result() {
+            // SAFETY: `AudioDeviceCreateIOProcID` failed, so CoreAudio never registered `ctx_ptr`.
             let ctx = unsafe { Box::from_raw(ctx_ptr) };
-            remove_rate_listeners(
+            remove_single_rate_listener(
                 Some(agg_device.0),
                 agg_listener_registered,
+                agg_rate_changed_ptr,
+            );
+            remove_single_rate_listener(
                 Some(output_device.0),
                 output_listener_registered,
-                rate_changed_ptr,
+                output_rate_changed_ptr,
             );
             return Err((
-                ctx.producer,
+                Some(ctx.producer),
                 anyhow!("AudioDeviceCreateIOProcID failed: {err:?}"),
             ));
         }
         let Some(proc_id) = proc_id else {
+            // SAFETY: CoreAudio returned null IOProcID, so `ctx_ptr` is not registered.
             let ctx = unsafe { Box::from_raw(ctx_ptr) };
-            remove_rate_listeners(
+            remove_single_rate_listener(
                 Some(agg_device.0),
                 agg_listener_registered,
+                agg_rate_changed_ptr,
+            );
+            remove_single_rate_listener(
                 Some(output_device.0),
                 output_listener_registered,
-                rate_changed_ptr,
+                output_rate_changed_ptr,
             );
             return Err((
-                ctx.producer,
+                Some(ctx.producer),
                 anyhow!("AudioDeviceCreateIOProcID returned null IOProcID"),
             ));
         };
@@ -652,98 +724,127 @@ impl MacosTapCapture {
             output_device_obj: Some(output_device.0),
             agg_listener_registered,
             output_listener_registered,
-            rate_changed_ptr,
+            agg_rate_changed_ptr,
+            output_rate_changed_ptr,
+            initial_agg_rate,
             proc_id: Some(proc_id),
+            io_proc_confirmed_destroyed: false,
+            torn_down: false,
             started: false,
             ctx_ptr,
             tap_guard: Some(tap_guard),
+            stream_samples_pushed,
             tap_uid,
             sample_rate,
             channels,
             output_device_uid,
         };
 
+        // SAFETY: `dev_obj` and `proc_id` are valid handles owned by `guard`.
         let start_status = unsafe { AudioDeviceStart(dev_obj, Some(proc_id)) };
         if let Err(err) = start_status.result() {
             let producer = guard.teardown_inner();
             let err = anyhow!("AudioDeviceStart failed on Tap aggregate device: {err:?}");
-            return match producer {
-                Some(p) => Err((p, err)),
-                None => Err((
-                    crate::capture::create_ring_buffer(1).0,
-                    err.context("and failed to reclaim producer during teardown"),
-                )),
-            };
+            return Err((producer, err));
         }
         guard.started = true;
 
         Ok(guard)
     }
 
+    pub fn stream_samples_pushed(&self) -> u64 {
+        self.stream_samples_pushed.load(Ordering::Acquire)
+    }
+
     pub fn take_nominal_rate_changed(&self) -> bool {
-        if self.rate_changed_ptr.is_null() {
-            return false;
-        }
-        // SAFETY: `rate_changed_ptr` is owned by `self` and remains valid until teardown.
-        unsafe { (*self.rate_changed_ptr).swap(false, Ordering::AcqRel) }
+        let agg_changed = if self.agg_rate_changed_ptr.is_null() {
+            false
+        } else {
+            // SAFETY: `agg_rate_changed_ptr` stays valid until teardown removes the listener.
+            unsafe { (*self.agg_rate_changed_ptr).swap(false, Ordering::AcqRel) }
+        };
+        let out_changed = if self.output_rate_changed_ptr.is_null() {
+            false
+        } else {
+            // SAFETY: `output_rate_changed_ptr` stays valid until teardown removes the listener.
+            unsafe { (*self.output_rate_changed_ptr).swap(false, Ordering::AcqRel) }
+        };
+        agg_changed || out_changed
     }
 
     pub fn current_nominal_sample_rate(&self) -> Option<f64> {
-        if let Some(agg) = self.agg_device.as_ref()
-            && let Ok(rate) = agg.nominal_sample_rate()
-            && rate.is_finite()
-            && rate > 0.0
-        {
-            return Some(rate);
-        }
-        if let Some(out_obj) = self.output_device_obj
-            && let Ok(rate) = Device(out_obj).nominal_sample_rate()
-            && rate.is_finite()
-            && rate > 0.0
-        {
-            return Some(rate);
-        }
-        None
+        let output_rate = self
+            .output_device_obj
+            .and_then(|obj| Device(obj).nominal_sample_rate().ok());
+        let agg_rate = self
+            .agg_device
+            .as_ref()
+            .and_then(|agg| agg.nominal_sample_rate().ok());
+        select_runtime_nominal_rate(
+            self.sample_rate,
+            self.initial_agg_rate,
+            output_rate,
+            agg_rate,
+        )
     }
 
-    /// Stops and destroys the AggregateDevice + Process Tap, reclaiming the
-    /// SPSC `SampleProducer` only when CoreAudio confirms IOProc teardown.
     pub fn stop_and_take_producer(mut self) -> Option<SampleProducer> {
         self.teardown_inner()
     }
 
     fn teardown_inner(&mut self) -> Option<SampleProducer> {
+        if self.torn_down {
+            return None;
+        }
+        self.torn_down = true;
+
         let agg_obj = self.agg_device.as_ref().map(|a| a.0);
-        if !self.rate_changed_ptr.is_null() {
-            remove_rate_listeners(
+        if !self.agg_rate_changed_ptr.is_null() {
+            remove_single_rate_listener(
                 agg_obj,
                 self.agg_listener_registered,
-                self.output_device_obj,
-                self.output_listener_registered,
-                self.rate_changed_ptr,
+                self.agg_rate_changed_ptr,
             );
             self.agg_listener_registered = false;
+            self.agg_rate_changed_ptr = std::ptr::null_mut();
+        }
+        if !self.output_rate_changed_ptr.is_null() {
+            remove_single_rate_listener(
+                self.output_device_obj,
+                self.output_listener_registered,
+                self.output_rate_changed_ptr,
+            );
             self.output_listener_registered = false;
-            self.rate_changed_ptr = std::ptr::null_mut();
+            self.output_rate_changed_ptr = std::ptr::null_mut();
         }
 
-        let mut teardown_ok = self.proc_id.is_none();
-        if let Some(agg) = self.agg_device.as_ref() {
-            let dev_obj = Device(agg.0);
-            if let Some(proc_id) = self.proc_id.take() {
+        let decision = match (self.proc_id, self.agg_device.as_ref()) {
+            (Some(proc_id), Some(agg)) => {
+                let dev_obj = Device(agg.0);
                 let stop_ok = if self.started {
                     self.started = false;
+                    // SAFETY: `dev_obj` and `proc_id` are valid CoreAudio handles owned by `self`.
                     let stop_status = unsafe { AudioDeviceStop(dev_obj, Some(proc_id)) };
                     stop_status == os::Status::NO_ERR
                 } else {
                     true
                 };
+                // SAFETY: `dev_obj` and `proc_id` are valid CoreAudio handles owned by `self`.
                 let destroy_status = unsafe { AudioDeviceDestroyIOProcID(dev_obj, proc_id) };
-                teardown_ok = stop_ok && destroy_status == os::Status::NO_ERR;
+                let destroy_ok = destroy_status == os::Status::NO_ERR;
+                if destroy_ok {
+                    self.proc_id = None;
+                }
+                evaluate_teardown(true, stop_ok, destroy_ok)
             }
-        }
+            (Some(_), None) => evaluate_teardown(true, false, false),
+            (None, _) => evaluate_teardown(false, true, true),
+        };
+        self.io_proc_confirmed_destroyed = decision.io_proc_confirmed_destroyed;
 
-        let reclaimed_producer = if teardown_ok && !self.ctx_ptr.is_null() {
+        let reclaimed_producer = if decision.can_free_ctx && !self.ctx_ptr.is_null() {
+            // SAFETY: CoreAudio confirmed stop (if started) and IOProc destruction, so `tap_io_proc`
+            // can no longer invoke with `self.ctx_ptr`.
             let ctx = unsafe { Box::from_raw(self.ctx_ptr) };
             self.ctx_ptr = std::ptr::null_mut();
             Some(ctx.producer)
@@ -770,20 +871,14 @@ fn is_listener_removed_safely(res: os::Result) -> bool {
     }
 }
 
-fn remove_rate_listeners(
-    agg_obj: Option<Obj>,
-    agg_registered: bool,
-    output_obj: Option<Obj>,
-    output_registered: bool,
-    flag_ptr: *mut AtomicBool,
-) {
+fn remove_single_rate_listener(obj: Option<Obj>, registered: bool, flag_ptr: *mut AtomicBool) {
     if flag_ptr.is_null() {
         return;
     }
-    let nominal_addr = PropSelector::DEVICE_NOMINAL_SAMPLE_RATE.global_addr();
-    let agg_ok = if agg_registered {
-        agg_obj.is_none_or(|obj| {
-            is_listener_removed_safely(obj.remove_prop_listener(
+    let removed = if registered {
+        let nominal_addr = PropSelector::DEVICE_NOMINAL_SAMPLE_RATE.global_addr();
+        obj.is_none_or(|o| {
+            is_listener_removed_safely(o.remove_prop_listener(
                 &nominal_addr,
                 nominal_rate_prop_listener,
                 flag_ptr,
@@ -792,18 +887,8 @@ fn remove_rate_listeners(
     } else {
         true
     };
-    let out_ok = if output_registered {
-        output_obj.is_none_or(|obj| {
-            is_listener_removed_safely(obj.remove_prop_listener(
-                &nominal_addr,
-                nominal_rate_prop_listener,
-                flag_ptr,
-            ))
-        })
-    } else {
-        true
-    };
-    if agg_ok && out_ok {
+    if removed {
+        // SAFETY: `flag_ptr` was allocated with `Box::into_raw` and its listener is unregistered.
         unsafe { drop(Box::from_raw(flag_ptr)) };
     }
 }
@@ -867,12 +952,14 @@ fn extract_valid_timestamp(
     input_time: *const cat::AudioTimeStamp,
     now: *const cat::AudioTimeStamp,
 ) -> Option<(f64, u64)> {
+    // SAFETY: CoreAudio passes valid or null `AudioTimeStamp` pointers for the duration of the IOProc.
     if !input_time.is_null()
         && let Some(valid) = validate_timestamp(unsafe { &*input_time })
     {
         return Some(valid);
     }
     if !now.is_null() {
+        // SAFETY: `now` is non-null and valid for the duration of the IOProc.
         return validate_timestamp(unsafe { &*now });
     }
     None
@@ -910,6 +997,7 @@ extern "C" fn tap_io_proc(
             .publish_timestamp(ctx.generation, sample_time, host_time, host_time_ns);
     }
 
+    // SAFETY: `input_data` is non-null and points to a valid CoreAudio `AudioBufferList`.
     let num_buffers = unsafe { (*input_data).number_buffers as usize };
     if num_buffers == 0 {
         ctx.metrics
@@ -917,6 +1005,7 @@ extern "C" fn tap_io_proc(
         return os::Status::NO_ERR;
     }
 
+    // SAFETY: `AudioBufferList` stores `num_buffers` contiguous `AudioBuf` entries at `buffers`.
     let bufs_ptr = unsafe { std::ptr::addr_of!((*input_data).buffers).cast::<cat::AudioBuf>() };
     let bufs = unsafe { std::slice::from_raw_parts(bufs_ptr, num_buffers) };
 
@@ -932,6 +1021,11 @@ extern "C" fn tap_io_proc(
     process_audio_buffers(bufs, ctx.encoding, &mut sink);
 
     sink.flush();
+
+    if sink.pushed > 0 {
+        ctx.stream_samples_pushed
+            .fetch_add(sink.pushed as u64, Ordering::Release);
+    }
 
     let elapsed_us = start.elapsed().as_micros() as u64;
     ctx.metrics
@@ -986,6 +1080,7 @@ fn push_interleaved_buffer(
     match encoding {
         TapSampleEncoding::Float32 => {
             let sample_count = (buf.data_bytes_size as usize) / std::mem::size_of::<f32>();
+            // SAFETY: CoreAudio provides a valid PCM buffer of `data_bytes_size` bytes for the IOProc.
             let samples =
                 unsafe { std::slice::from_raw_parts(buf.data.cast::<f32>(), sample_count) };
             for frame in samples.chunks_exact(channels) {
@@ -1003,6 +1098,7 @@ fn push_interleaved_buffer(
         }
         TapSampleEncoding::Int16 => {
             let sample_count = (buf.data_bytes_size as usize) / std::mem::size_of::<i16>();
+            // SAFETY: CoreAudio provides a valid PCM buffer of `data_bytes_size` bytes for the IOProc.
             let samples =
                 unsafe { std::slice::from_raw_parts(buf.data.cast::<i16>(), sample_count) };
             for frame in samples.chunks_exact(channels) {
@@ -1015,6 +1111,7 @@ fn push_interleaved_buffer(
         }
         TapSampleEncoding::Int32 => {
             let sample_count = (buf.data_bytes_size as usize) / std::mem::size_of::<i32>();
+            // SAFETY: CoreAudio provides a valid PCM buffer of `data_bytes_size` bytes for the IOProc.
             let samples =
                 unsafe { std::slice::from_raw_parts(buf.data.cast::<i32>(), sample_count) };
             for frame in samples.chunks_exact(channels) {
@@ -1090,6 +1187,7 @@ fn push_multi_buffers(
             let base = frame_idx * channels;
             for ch in 0..channels {
                 let sample_idx = base + ch;
+                // SAFETY: `frame_count` is bounded by every non-empty buffer's sample length.
                 let sample = match encoding {
                     TapSampleEncoding::Float32 => unsafe {
                         *buf.data.cast::<f32>().add(sample_idx)
@@ -1388,5 +1486,168 @@ mod tests {
         assert_eq!(n, 2);
         assert!((out[0] - 0.6).abs() < 1e-6);
         assert!((out[1] - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn teardown_decision_and_drop_never_free_ctx_when_ioproc_destroy_unconfirmed() {
+        assert!(!evaluate_teardown(true, false, false).can_free_ctx);
+        assert!(!evaluate_teardown(true, false, false).io_proc_confirmed_destroyed);
+        assert!(!evaluate_teardown(true, false, true).can_free_ctx);
+        assert!(evaluate_teardown(true, false, true).io_proc_confirmed_destroyed);
+        assert!(!evaluate_teardown(true, true, false).can_free_ctx);
+        assert!(!evaluate_teardown(true, true, false).io_proc_confirmed_destroyed);
+        assert!(evaluate_teardown(true, true, true).can_free_ctx);
+        assert!(evaluate_teardown(false, false, false).can_free_ctx);
+
+        let (producer, _consumer) = create_ring_buffer(16);
+        let metrics = Arc::new(TrackMetrics::new());
+        let telemetry = Arc::new(TapTelemetry::new());
+        let armed = Arc::new(AtomicBool::new(false));
+        let ctx_ptr = Box::into_raw(Box::new(TapCallbackContext {
+            producer,
+            metrics,
+            stream_samples_pushed: Arc::new(AtomicU64::new(0)),
+            telemetry,
+            generation: 1,
+            timebase: MachTimebase { numer: 1, denom: 1 },
+            encoding: TapSampleEncoding::Float32,
+            armed,
+        }));
+        let mut sentinel = 1usize;
+        let fake_proc_id = NonNull::new((&mut sentinel as *mut usize).cast::<c_void>());
+
+        let cap = MacosTapCapture {
+            agg_device: None,
+            output_device_obj: None,
+            agg_listener_registered: false,
+            output_listener_registered: false,
+            agg_rate_changed_ptr: std::ptr::null_mut(),
+            output_rate_changed_ptr: std::ptr::null_mut(),
+            initial_agg_rate: None,
+            proc_id: fake_proc_id,
+            io_proc_confirmed_destroyed: false,
+            torn_down: false,
+            started: true,
+            ctx_ptr,
+            tap_guard: None,
+            stream_samples_pushed: Arc::new(AtomicU64::new(0)),
+            tap_uid: "test-tap".to_owned(),
+            sample_rate: 48_000,
+            channels: 2,
+            output_device_uid: "test-out".to_owned(),
+        };
+
+        // Neither `stop_and_take_producer` nor the subsequent `Drop` may free `ctx_ptr`.
+        assert!(cap.stop_and_take_producer().is_none());
+
+        // SAFETY: `cap` intentionally retained `ctx_ptr` because IOProc destroy was unconfirmed;
+        // reclaim it here so the unit test leaves zero leaked allocations.
+        let reclaimed_ctx = unsafe { Box::from_raw(ctx_ptr) };
+        assert_eq!(reclaimed_ctx.generation, 1);
+    }
+
+    #[test]
+    fn nominal_sample_rate_selection_prefers_output_device_over_pinned_aggregate() {
+        assert_eq!(
+            select_initial_nominal_rate(Some(24_000.0), Some(48_000.0), Some(48_000.0)),
+            Some(24_000.0)
+        );
+        assert_eq!(
+            select_initial_nominal_rate(None, Some(48_000.0), Some(44_100.0)),
+            Some(48_000.0)
+        );
+
+        // Output switches 48k -> 24k while unbound aggregate stays pinned at 48k.
+        assert_eq!(
+            select_runtime_nominal_rate(48_000, Some(48_000.0), Some(24_000.0), Some(48_000.0)),
+            Some(24_000.0)
+        );
+        // Output bounces back 24k -> 48k.
+        assert_eq!(
+            select_runtime_nominal_rate(48_000, Some(48_000.0), Some(48_000.0), Some(48_000.0)),
+            Some(48_000.0)
+        );
+        // Started in HFP (24k) while aggregate stays 48k -> must stay 24k without false alarm.
+        assert_eq!(
+            select_runtime_nominal_rate(24_000, Some(48_000.0), Some(24_000.0), Some(48_000.0)),
+            Some(24_000.0)
+        );
+        // Aggregate rate diverges from its initial rate while output stays unchanged -> detected.
+        assert_eq!(
+            select_runtime_nominal_rate(48_000, Some(48_000.0), Some(48_000.0), Some(24_000.0)),
+            Some(24_000.0)
+        );
+    }
+
+    #[test]
+    fn empirical_rate_estimator_rejects_first_window_spike_and_preserves_last_seen() {
+        // Part 1: 48 kHz stream with a +6,000-frame spike at t=250 ms must never adopt 72 kHz.
+        let mut est = EmpiricalSampleRateEstimator::new();
+        let mut host_ns = 1_000_000_000u64;
+        let mut sample_time = 0.0f64;
+        for step in 0..=40 {
+            let _ = est.observe(TimestampSnapshot {
+                generation: 1,
+                sample_time,
+                host_time: host_ns,
+                host_time_ns: host_ns,
+            });
+            if let Some(rate) = est.current_rate_hz() {
+                assert!(
+                    (rate - 48_000.0).abs() < 500.0,
+                    "first-window spike polluted empirical rate to {rate} Hz at step {step}"
+                );
+            }
+            host_ns += 25_000_000;
+            sample_time += if step == 9 { 7_200.0 } else { 1_200.0 };
+        }
+        assert!(
+            (est.current_rate_hz().unwrap() - 48_000.0).abs() < 50.0,
+            "expected convergence to 48 kHz, got {:?}",
+            est.current_rate_hz()
+        );
+
+        // Part 2: transient out-of-bounds spike must NOT poison `last_seen` for next valid sample.
+        let mut est2 = EmpiricalSampleRateEstimator::new();
+        let mut ns = 2_000_000_000u64;
+        let mut st = 0.0f64;
+        for _ in 0..20 {
+            let _ = est2.observe(TimestampSnapshot {
+                generation: 1,
+                sample_time: st,
+                host_time: ns,
+                host_time_ns: ns,
+            });
+            ns += 25_000_000;
+            st += 600.0;
+        }
+        assert!((est2.current_rate_hz().unwrap() - 24_000.0).abs() < 10.0);
+        assert_eq!(est2.rejected_discontinuities(), 0);
+
+        // Inject single out-of-bounds spike (+50,000 frames in 25 ms = 2,000,000 Hz).
+        assert_eq!(
+            est2.observe(TimestampSnapshot {
+                generation: 1,
+                sample_time: st + 50_000.0,
+                host_time: ns,
+                host_time_ns: ns,
+            }),
+            None
+        );
+        assert_eq!(est2.rejected_discontinuities(), 1);
+        assert!((est2.current_rate_hz().unwrap() - 24_000.0).abs() < 10.0);
+
+        // Next legitimate callback must succeed without a false second rejection.
+        ns += 25_000_000;
+        st += 600.0;
+        let after = est2.observe(TimestampSnapshot {
+            generation: 1,
+            sample_time: st,
+            host_time: ns,
+            host_time_ns: ns,
+        });
+        assert!(after.is_some());
+        assert_eq!(est2.rejected_discontinuities(), 1);
+        assert!((est2.current_rate_hz().unwrap() - 24_000.0).abs() < 10.0);
     }
 }

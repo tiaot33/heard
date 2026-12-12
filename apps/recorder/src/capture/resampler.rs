@@ -11,10 +11,13 @@ pub const MAX_RESAMPLE_RATE_HZ: f64 = 384_000.0;
 
 const SINC_CHUNK_FRAMES: usize = 256;
 const SINC_LEN: usize = 128;
+const SINC_LEN_DECIMATE: usize = 256;
 const SINC_OVERSAMPLING_FACTOR: usize = 128;
+const MAX_STAGE_DECIMATION: f64 = 4.0;
 const MAX_RELATIVE_RATIO: f64 = 1.25;
 const IN_PLACE_RATIO_MIN: f64 = 0.90;
 const IN_PLACE_RATIO_MAX: f64 = 1.10;
+const IN_PLACE_DOWNSAMPLE_DRIFT_MAX: f64 = 1.01;
 const PASSTHROUGH_TOLERANCE_HZ: f64 = 0.5;
 const RATE_CHANGE_EPSILON_HZ: f64 = 0.05;
 const MAX_FLUSH_ZERO_PUMPS: usize = 64;
@@ -44,7 +47,12 @@ struct SincEngine {
 impl SincEngine {
     fn new(in_rate: f64, out_rate: f64) -> Result<Self> {
         let ratio = out_rate / in_rate;
-        let params = SincInterpolationParameters::new(SINC_LEN, WindowFunction::BlackmanHarris2)
+        let sinc_len = if ratio < 0.5 {
+            SINC_LEN_DECIMATE
+        } else {
+            SINC_LEN
+        };
+        let params = SincInterpolationParameters::new(sinc_len, WindowFunction::BlackmanHarris2)
             .oversampling_factor(SINC_OVERSAMPLING_FACTOR)
             .interpolation(SincInterpolationType::Cubic);
         let resampler = Async::<f32>::new_sinc(
@@ -77,7 +85,17 @@ impl SincEngine {
 
     fn can_adjust_in_place(&self, new_ratio: f64) -> bool {
         let rel = new_ratio / self.base_ratio;
-        (IN_PLACE_RATIO_MIN..=IN_PLACE_RATIO_MAX).contains(&rel)
+        if new_ratio >= 1.0 && self.base_ratio >= 1.0 {
+            (IN_PLACE_RATIO_MIN..=IN_PLACE_RATIO_MAX).contains(&rel)
+        } else if new_ratio >= self.base_ratio {
+            (1.0..=IN_PLACE_DOWNSAMPLE_DRIFT_MAX).contains(&rel)
+        } else {
+            false
+        }
+    }
+
+    fn has_buffered_frames(&self) -> bool {
+        self.input_frames_pushed > 0
     }
 
     fn set_ratio_in_place(&mut self, new_ratio: f64) -> Result<()> {
@@ -168,6 +186,13 @@ impl SincEngine {
 
     fn reset_segment(&mut self) {
         self.resampler.reset();
+        if (self.current_ratio - self.base_ratio).abs() > f64::EPSILON {
+            let _ = self.resampler.set_resample_ratio(self.current_ratio, false);
+        }
+        let needed_out = self.resampler.output_frames_max();
+        if self.output_buf.len() < needed_out {
+            self.output_buf.resize(needed_out, 0.0);
+        }
         self.input_buf.clear();
         self.startup_delay_remaining = self.resampler.output_delay();
         self.input_frames_pushed = 0;
@@ -233,14 +258,98 @@ impl SincEngine {
     }
 }
 
+struct CascadeSincEngine {
+    stages: Vec<SincEngine>,
+    stage_queues: Vec<VecDeque<f32>>,
+    scratch: Vec<f32>,
+}
+
+impl CascadeSincEngine {
+    fn new(in_rate: f64, out_rate: f64) -> Result<Self> {
+        let decimation = in_rate / out_rate;
+        let stage_count = (decimation.ln() / MAX_STAGE_DECIMATION.ln()).ceil().max(2.0) as usize;
+        let step = decimation.powf(1.0 / stage_count as f64);
+
+        let mut stages = Vec::with_capacity(stage_count);
+        let mut cur_in = in_rate;
+        for idx in 0..stage_count {
+            let cur_out = if idx + 1 == stage_count {
+                out_rate
+            } else {
+                cur_in / step
+            };
+            stages.push(SincEngine::new(cur_in, cur_out)?);
+            cur_in = cur_out;
+        }
+
+        let stage_queues = (0..stage_count.saturating_sub(1))
+            .map(|_| VecDeque::new())
+            .collect();
+
+        Ok(Self {
+            stages,
+            stage_queues,
+            scratch: Vec::new(),
+        })
+    }
+
+    fn has_buffered_frames(&self) -> bool {
+        self.stages.iter().any(SincEngine::has_buffered_frames)
+            || self.stage_queues.iter().any(|q| !q.is_empty())
+    }
+
+    fn push(&mut self, input: &[f32], out: &mut VecDeque<f32>) {
+        if input.is_empty() {
+            return;
+        }
+        let last_idx = self.stages.len() - 1;
+        self.stages[0].push(input, &mut self.stage_queues[0]);
+
+        for idx in 1..self.stages.len() {
+            let prev_queue = &mut self.stage_queues[idx - 1];
+            if prev_queue.is_empty() {
+                continue;
+            }
+            self.scratch.clear();
+            self.scratch.extend(prev_queue.drain(..));
+            if idx == last_idx {
+                self.stages[idx].push(&self.scratch, out);
+            } else {
+                self.stages[idx].push(&self.scratch, &mut self.stage_queues[idx]);
+            }
+        }
+    }
+
+    fn flush(&mut self, out: &mut VecDeque<f32>) {
+        let last_idx = self.stages.len() - 1;
+        self.stages[0].flush(&mut self.stage_queues[0]);
+
+        for idx in 1..self.stages.len() {
+            let prev_queue = &mut self.stage_queues[idx - 1];
+            self.scratch.clear();
+            self.scratch.extend(prev_queue.drain(..));
+            if idx == last_idx {
+                if !self.scratch.is_empty() {
+                    self.stages[idx].push(&self.scratch, out);
+                }
+                self.stages[idx].flush(out);
+            } else {
+                if !self.scratch.is_empty() {
+                    self.stages[idx].push(&self.scratch, &mut self.stage_queues[idx]);
+                }
+                self.stages[idx].flush(&mut self.stage_queues[idx]);
+            }
+        }
+        self.scratch.clear();
+    }
+}
+
 enum ResamplerMode {
     Passthrough,
     Sinc(Box<SincEngine>),
+    Cascade(Box<CascadeSincEngine>),
 }
 
-/// Application-level anti-aliased mono resampler backed by `rubato`.
-///
-/// Must run exclusively on the non-realtime mixer thread.
 pub struct MonoResampler {
     in_rate: f64,
     out_rate: f64,
@@ -261,6 +370,14 @@ impl MonoResampler {
 
     pub fn input_rate(&self) -> f64 {
         self.in_rate
+    }
+
+    pub fn has_buffered_frames(&self) -> bool {
+        match &self.mode {
+            ResamplerMode::Passthrough => false,
+            ResamplerMode::Sinc(engine) => engine.has_buffered_frames(),
+            ResamplerMode::Cascade(engine) => engine.has_buffered_frames(),
+        }
     }
 
     pub fn set_input_rate(&mut self, new_in_rate: f64, out: &mut VecDeque<f32>) -> Result<bool> {
@@ -300,12 +417,15 @@ impl MonoResampler {
                 out.extend(input.iter().copied().map(sanitize_sample));
             }
             ResamplerMode::Sinc(engine) => engine.push(input, out),
+            ResamplerMode::Cascade(engine) => engine.push(input, out),
         }
     }
 
     pub fn flush(&mut self, out: &mut VecDeque<f32>) {
-        if let ResamplerMode::Sinc(engine) = &mut self.mode {
-            engine.flush(out);
+        match &mut self.mode {
+            ResamplerMode::Passthrough => {}
+            ResamplerMode::Sinc(engine) => engine.flush(out),
+            ResamplerMode::Cascade(engine) => engine.flush(out),
         }
     }
 }
@@ -322,6 +442,10 @@ fn validate_rate(rate: f64, label: &str) -> Result<f64> {
 fn build_mode(in_rate: f64, out_rate: f64) -> Result<ResamplerMode> {
     if (in_rate - out_rate).abs() <= PASSTHROUGH_TOLERANCE_HZ {
         Ok(ResamplerMode::Passthrough)
+    } else if in_rate / out_rate > MAX_STAGE_DECIMATION {
+        Ok(ResamplerMode::Cascade(Box::new(CascadeSincEngine::new(
+            in_rate, out_rate,
+        )?)))
     } else {
         Ok(ResamplerMode::Sinc(Box::new(SincEngine::new(
             in_rate, out_rate,
@@ -460,5 +584,101 @@ mod tests {
         short.flush(&mut short_out);
         assert_eq!(short_out.len(), 8);
         assert!(short_out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    fn measure_tone_amplitude(samples: &[f32], freq_hz: f64, sample_rate: f64) -> f64 {
+        let n = samples.len();
+        if n == 0 {
+            return 0.0;
+        }
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        for (i, &s) in samples.iter().enumerate() {
+            let phase = std::f64::consts::TAU * freq_hz * (i as f64) / sample_rate;
+            re += f64::from(s) * phase.cos();
+            im -= f64::from(s) * phase.sin();
+        }
+        2.0 * (re * re + im * im).sqrt() / (n as f64)
+    }
+
+    #[test]
+    fn flush_preserves_in_place_adjusted_ratio() {
+        let mut resampler = MonoResampler::new(24_000.0, 48_000.0).unwrap();
+        let mut out = VecDeque::new();
+        assert!(resampler.set_input_rate(22_000.0, &mut out).unwrap());
+        resampler.flush(&mut out);
+        out.clear();
+
+        let input = sine_wave(440.0, 22_000.0, 22_000, 0.5);
+        for chunk in input.chunks(512) {
+            resampler.push(chunk, &mut out);
+        }
+        resampler.flush(&mut out);
+
+        assert_eq!(out.len(), 48_000);
+        let samples: Vec<f32> = out.into_iter().collect();
+        let measured_hz = count_rising_zero_crossings(&samples) as f32;
+        assert!(
+            (measured_hz - 440.0).abs() <= 3.0,
+            "expected ~440 Hz after flush at 22 kHz, measured {measured_hz} Hz"
+        );
+        let tail_max = samples[samples.len() - 3_800..]
+            .iter()
+            .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        assert!(
+            tail_max > 0.35,
+            "expected continuous tone through tail after flush, got max amp {tail_max}"
+        );
+    }
+
+    #[test]
+    fn dynamic_downsampling_rebuilds_anti_aliasing_filter() {
+        let mut switched = MonoResampler::new(44_100.0, 32_000.0).unwrap();
+        let mut fresh = MonoResampler::new(48_000.0, 32_000.0).unwrap();
+        let mut switched_out = VecDeque::new();
+        let mut fresh_out = VecDeque::new();
+
+        assert!(switched.set_input_rate(48_000.0, &mut switched_out).unwrap());
+        switched_out.clear();
+
+        let input = sine_wave(16_200.0, 48_000.0, 48_000, 0.5);
+        for chunk in input.chunks(512) {
+            switched.push(chunk, &mut switched_out);
+            fresh.push(chunk, &mut fresh_out);
+        }
+        switched.flush(&mut switched_out);
+        fresh.flush(&mut fresh_out);
+
+        let sw: Vec<f32> = switched_out.into_iter().collect();
+        let fr: Vec<f32> = fresh_out.into_iter().collect();
+        let sw_alias = measure_tone_amplitude(&sw[8_000..24_000], 15_800.0, 32_000.0);
+        let fr_alias = measure_tone_amplitude(&fr[8_000..24_000], 15_800.0, 32_000.0);
+        assert!(
+            sw_alias < 0.002 && (sw_alias - fr_alias).abs() < 1e-4,
+            "expected switched downsampler alias ({sw_alias}) to match fresh ({fr_alias})"
+        );
+    }
+
+    #[test]
+    fn large_decimation_384khz_to_8khz_suppresses_aliasing() {
+        let mut resampler = MonoResampler::new(384_000.0, 8_000.0).unwrap();
+        let mut out = VecDeque::new();
+        let input = sine_wave(6_000.0, 384_000.0, 384_000, 0.5);
+        for chunk in input.chunks(1024) {
+            resampler.push(chunk, &mut out);
+        }
+        resampler.flush(&mut out);
+
+        assert!(
+            (7_990..=8_010).contains(&out.len()),
+            "expected ~8000 frames for 1s 384k->8k, got {}",
+            out.len()
+        );
+        let samples: Vec<f32> = out.into_iter().collect();
+        let alias_amp = measure_tone_amplitude(&samples[2_000..6_000], 2_000.0, 8_000.0);
+        assert!(
+            alias_amp < 0.005,
+            "expected >40 dB stopband attenuation (<0.005 amp) for 6 kHz at 384k->8k, got {alias_amp}"
+        );
     }
 }

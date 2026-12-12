@@ -204,12 +204,19 @@ fn choose_effective_rate(nominal_hz: u32, empirical_hz: Option<f64>) -> f64 {
 }
 
 #[cfg(target_os = "macos")]
+struct PendingRebuild {
+    spare_ring: Option<(capture::SampleProducer, capture::SampleConsumer)>,
+    reason: capture::watchdog::RebuildReason,
+    retry_at: Instant,
+}
+
+#[cfg(target_os = "macos")]
 fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
     use capture::TrackMetrics;
     use capture::macos_tap::{
         EmpiricalSampleRateEstimator, MacosTapCapture, TapConfig, TapTelemetry,
     };
-    use capture::watchdog::{RebuildReason, TapWatchdog, WatchdogEvent, WatchdogSample};
+    use capture::watchdog::{TapWatchdog, WatchdogEvent, WatchdogSample};
 
     let stop_requested = Arc::new(AtomicBool::new(false));
     let stop_signal = Arc::clone(&stop_requested);
@@ -290,7 +297,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
     let mut rate_estimator = EmpiricalSampleRateEstimator::new();
     let mut last_nominal_poll = started_at;
     let mut tap_capture: Option<MacosTapCapture> = Some(initial_tap);
-    let mut pending_rebuild: Option<(capture::SampleProducer, RebuildReason, Instant)> = None;
+    let mut pending_rebuild: Option<PendingRebuild> = None;
 
     eprintln!(
         "recording started: state={} output={} target_rate={}Hz mic={:?} ({}Hz, {}ch) tap_output_uid={:?} tap_uid={} ({}Hz, {}ch) drift_compensation={}",
@@ -318,21 +325,22 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
             break;
         }
 
-        // Update empirical sample rate estimator from lock-free IOProc timestamps.
-        if let Some(ts_snap) = tap_telemetry.latest_timestamp() {
-            let empirical = rate_estimator.observe(ts_snap);
-            let candidate = choose_effective_rate(latest_nominal_rate_hz, empirical);
-            if (candidate - effective_sys_rate_hz).abs() >= EFFECTIVE_RATE_UPDATE_THRESHOLD_HZ {
-                eprintln!(
-                    "rate-tracker: sys effective rate changed {:.2}Hz -> {:.2}Hz (nominal={}Hz, empirical={:?})",
-                    effective_sys_rate_hz, candidate, latest_nominal_rate_hz, empirical
-                );
-                effective_sys_rate_hz = candidate;
-                mixer_handle.set_sys_input_rate_hz(effective_sys_rate_hz);
-            }
-        }
-
         if let Some(ref tap) = tap_capture {
+            if let Some(ts_snap) = tap_telemetry.latest_timestamp() {
+                let _ = rate_estimator.observe(ts_snap);
+                let empirical = rate_estimator.current_rate_hz();
+                let candidate = choose_effective_rate(latest_nominal_rate_hz, empirical);
+                if (candidate - effective_sys_rate_hz).abs() >= EFFECTIVE_RATE_UPDATE_THRESHOLD_HZ {
+                    let sample_offset = tap.stream_samples_pushed();
+                    eprintln!(
+                        "rate-tracker: sys effective rate changed {:.2}Hz -> {:.2}Hz (nominal={}Hz, empirical={:?}, offset={})",
+                        effective_sys_rate_hz, candidate, latest_nominal_rate_hz, empirical, sample_offset
+                    );
+                    effective_sys_rate_hz = candidate;
+                    mixer_handle.set_sys_input_rate_hz_at(sample_offset, effective_sys_rate_hz);
+                }
+            }
+
             let mut polled_nominal = None;
             let prop_changed = tap.take_nominal_rate_changed();
             if prop_changed || now.saturating_duration_since(last_nominal_poll) >= NOMINAL_RATE_POLL_INTERVAL
@@ -343,7 +351,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                     let rounded = rate.round() as u32;
                     if rounded > 0 && rounded != latest_nominal_rate_hz {
                         eprintln!(
-                            "rate-tracker: aggregate nominal sample rate changed {}Hz -> {}Hz",
+                            "rate-tracker: nominal sample rate changed {}Hz -> {}Hz",
                             latest_nominal_rate_hz, rounded
                         );
                         latest_nominal_rate_hz = rounded;
@@ -352,8 +360,9 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                         if (candidate - effective_sys_rate_hz).abs()
                             >= EFFECTIVE_RATE_UPDATE_THRESHOLD_HZ
                         {
+                            let sample_offset = tap.stream_samples_pushed();
                             effective_sys_rate_hz = candidate;
-                            mixer_handle.set_sys_input_rate_hz(effective_sys_rate_hz);
+                            mixer_handle.set_sys_input_rate_hz_at(sample_offset, effective_sys_rate_hz);
                         }
                     }
                 }
@@ -396,73 +405,77 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                     );
                     state_machine.begin_tap_recovery()?;
                     if let Some(old_tap) = tap_capture.take() {
-                        match old_tap.stop_and_take_producer() {
-                            Some(producer) => {
-                                if stop_requested.load(Ordering::Acquire) {
-                                    drop(producer);
-                                    break;
-                                }
-                                tap_generation += 1;
-                                match MacosTapCapture::start_with_shared(
-                                    producer,
-                                    Arc::clone(&capture_armed),
-                                    tap_config,
-                                    Arc::clone(&tap_metrics),
-                                    Arc::clone(&tap_telemetry),
-                                    tap_generation,
-                                ) {
-                                    Ok(new_tap) => {
-                                        rate_estimator.reset();
-                                        active_tap_uid = new_tap.tap_uid.clone();
-                                        latest_nominal_rate_hz = new_tap.sample_rate;
-                                        effective_sys_rate_hz = f64::from(new_tap.sample_rate);
-                                        mixer_handle.set_sys_input_rate_hz(effective_sys_rate_hz);
-                                        let snap_after = tap_metrics.snapshot();
-                                        let cooldown = watchdog.notify_rebuild_completed(
-                                            Instant::now(),
-                                            reason,
-                                            new_tap.sample_rate,
-                                            snap_after.callbacks,
-                                            snap_after.nonzero_samples,
-                                        );
-                                        tap_capture = Some(new_tap);
-                                        state_machine.finish_tap_recovery()?;
-                                        eprintln!(
-                                            "watchdog: Tap rebuild succeeded (generation={tap_generation}, new_tap_uid={active_tap_uid}, nominal_rate={}Hz, rebuilds={}, cooldown_secs={})",
-                                            latest_nominal_rate_hz,
-                                            watchdog.total_rebuilds(),
-                                            cooldown.map(|d| d.as_secs()).unwrap_or(0),
-                                        );
-                                    }
-                                    Err((returned_producer, err)) => {
-                                        eprintln!(
-                                            "watchdog: Tap rebuild attempt failed (generation={tap_generation}): {err:#}; retrying in {:.1}s while mic continues recording",
-                                            REBUILD_RETRY_INTERVAL.as_secs_f64()
-                                        );
-                                        pending_rebuild = Some((
-                                            returned_producer,
-                                            reason,
-                                            Instant::now() + REBUILD_RETRY_INTERVAL,
-                                        ));
-                                    }
-                                }
-                            }
-                            None => {
-                                eprintln!(
-                                    "watchdog: error: CoreAudio teardown failed to confirm IOProc removal; staying in {} while mic continues recording",
-                                    state_machine.state()
-                                );
-                            }
+                        let reclaimed = old_tap.stop_and_take_producer();
+                        if reclaimed.is_none() {
+                            eprintln!(
+                                "watchdog: warning: CoreAudio teardown failed to confirm clean stop+destroy; retaining old callback context to prevent UB and switching to fresh ring buffer"
+                            );
+                        }
+                        drop(reclaimed);
+                    }
+                    mixer_handle.notify_tap_recovery_started();
+                    if stop_requested.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let (new_tx, new_rx) = create_ring_buffer(RING_BUFFER_CAPACITY);
+                    tap_generation += 1;
+                    match MacosTapCapture::start_with_shared(
+                        new_tx,
+                        Arc::clone(&capture_armed),
+                        tap_config,
+                        Arc::clone(&tap_metrics),
+                        Arc::clone(&tap_telemetry),
+                        tap_generation,
+                    ) {
+                        Ok(new_tap) => {
+                            rate_estimator.reset();
+                            last_nominal_poll = Instant::now();
+                            active_tap_uid = new_tap.tap_uid.clone();
+                            latest_nominal_rate_hz = new_tap.sample_rate;
+                            effective_sys_rate_hz = f64::from(new_tap.sample_rate);
+                            mixer_handle.switch_sys_stream(new_rx, effective_sys_rate_hz);
+                            let snap_after = tap_metrics.snapshot();
+                            let cooldown = watchdog.notify_rebuild_completed(
+                                Instant::now(),
+                                reason,
+                                new_tap.sample_rate,
+                                snap_after.callbacks,
+                                snap_after.nonzero_samples,
+                            );
+                            tap_capture = Some(new_tap);
+                            state_machine.finish_tap_recovery()?;
+                            eprintln!(
+                                "watchdog: Tap rebuild succeeded (generation={tap_generation}, new_tap_uid={active_tap_uid}, nominal_rate={}Hz, rebuilds={}, cooldown_secs={})",
+                                latest_nominal_rate_hz,
+                                watchdog.total_rebuilds(),
+                                cooldown.map(|d| d.as_secs()).unwrap_or(0),
+                            );
+                        }
+                        Err((returned_producer, err)) => {
+                            let spare_ring = returned_producer.map(|tx| (tx, new_rx));
+                            eprintln!(
+                                "watchdog: Tap rebuild attempt failed (generation={tap_generation}): {err:#}; retrying in {:.1}s while mic continues recording",
+                                REBUILD_RETRY_INTERVAL.as_secs_f64()
+                            );
+                            pending_rebuild = Some(PendingRebuild {
+                                spare_ring,
+                                reason,
+                                retry_at: Instant::now() + REBUILD_RETRY_INTERVAL,
+                            });
                         }
                     }
                 }
                 None => {}
             }
-        } else if let Some((producer, reason, retry_at)) = pending_rebuild.take() {
-            if now >= retry_at {
+        } else if let Some(mut pending) = pending_rebuild.take() {
+            if now >= pending.retry_at {
+                let (new_tx, new_rx) = pending
+                    .spare_ring
+                    .take()
+                    .unwrap_or_else(|| create_ring_buffer(RING_BUFFER_CAPACITY));
                 tap_generation += 1;
                 match MacosTapCapture::start_with_shared(
-                    producer,
+                    new_tx,
                     Arc::clone(&capture_armed),
                     tap_config,
                     Arc::clone(&tap_metrics),
@@ -471,14 +484,15 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                 ) {
                     Ok(new_tap) => {
                         rate_estimator.reset();
+                        last_nominal_poll = Instant::now();
                         active_tap_uid = new_tap.tap_uid.clone();
                         latest_nominal_rate_hz = new_tap.sample_rate;
                         effective_sys_rate_hz = f64::from(new_tap.sample_rate);
-                        mixer_handle.set_sys_input_rate_hz(effective_sys_rate_hz);
+                        mixer_handle.switch_sys_stream(new_rx, effective_sys_rate_hz);
                         let snap_after = tap_metrics.snapshot();
                         let cooldown = watchdog.notify_rebuild_completed(
                             Instant::now(),
-                            reason,
+                            pending.reason,
                             new_tap.sample_rate,
                             snap_after.callbacks,
                             snap_after.nonzero_samples,
@@ -493,19 +507,20 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                         );
                     }
                     Err((returned_producer, err)) => {
+                        let spare_ring = returned_producer.map(|tx| (tx, new_rx));
                         eprintln!(
                             "watchdog: Tap rebuild retry failed (generation={tap_generation}): {err:#}; retrying in {:.1}s",
                             REBUILD_RETRY_INTERVAL.as_secs_f64()
                         );
-                        pending_rebuild = Some((
-                            returned_producer,
-                            reason,
-                            Instant::now() + REBUILD_RETRY_INTERVAL,
-                        ));
+                        pending_rebuild = Some(PendingRebuild {
+                            spare_ring,
+                            reason: pending.reason,
+                            retry_at: Instant::now() + REBUILD_RETRY_INTERVAL,
+                        });
                     }
                 }
             } else {
-                pending_rebuild = Some((producer, reason, retry_at));
+                pending_rebuild = Some(pending);
             }
         }
 
@@ -623,6 +638,7 @@ fn current_rss_mb() -> f64 {
 
     let mut info = MachTaskBasicInfo::default();
     let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
+    // SAFETY: `info` and `count` are valid pointers matching `MACH_TASK_BASIC_INFO`.
     let kr = unsafe {
         task_info(
             mach_task_self(),
@@ -635,10 +651,11 @@ fn current_rss_mb() -> f64 {
         return info.resident_size as f64 / (1024.0 * 1024.0);
     }
 
-    // Fallback to rusage max RSS (bytes on macOS).
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `usage` is valid uninitialized storage for `getrusage`.
     let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
     if rc == 0 {
+        // SAFETY: `getrusage` returned 0 and initialized `usage`.
         let usage = unsafe { usage.assume_init() };
         return usage.ru_maxrss as f64 / (1024.0 * 1024.0);
     }
@@ -722,5 +739,42 @@ mod tests {
             } => assert!(!drift_compensation),
             Commands::Devices => panic!("expected Record subcommand"),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rejected_discontinuity_keeps_empirical_rate_instead_of_lying_nominal() {
+        use capture::macos_tap::{EmpiricalSampleRateEstimator, TimestampSnapshot};
+
+        let mut est = EmpiricalSampleRateEstimator::new();
+        let mut ns = 1_000_000_000u64;
+        let mut st = 0.0f64;
+        for _ in 0..20 {
+            let _ = est.observe(TimestampSnapshot {
+                generation: 1,
+                sample_time: st,
+                host_time: ns,
+                host_time_ns: ns,
+            });
+            ns += 25_000_000;
+            st += 600.0;
+        }
+        assert_eq!(choose_effective_rate(48_000, est.current_rate_hz()).round() as u32, 24_000);
+
+        // `mSampleTime` resets to 0 -> `observe()` returns `None`, but `current_rate_hz()` holds 24 kHz.
+        assert_eq!(
+            est.observe(TimestampSnapshot {
+                generation: 1,
+                sample_time: 0.0,
+                host_time: ns,
+                host_time_ns: ns,
+            }),
+            None
+        );
+        assert_eq!(est.rejected_discontinuities(), 1);
+        assert_eq!(
+            choose_effective_rate(48_000, est.current_rate_hz()).round() as u32,
+            24_000
+        );
     }
 }
