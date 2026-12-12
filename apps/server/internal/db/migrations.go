@@ -3,7 +3,6 @@ package db
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"time"
 )
@@ -168,6 +167,7 @@ CREATE TABLE IF NOT EXISTS edit_drafts (
 CREATE INDEX IF NOT EXISTS idx_sessions_time ON sessions(started_at, ended_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_client_id ON sessions(session_client_id);
 CREATE INDEX IF NOT EXISTS idx_audio_assets_session_id ON audio_assets(session_id);
+CREATE INDEX IF NOT EXISTS idx_audio_assets_client_id ON audio_assets(session_client_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_status_lease ON jobs(status, lease_until);
 CREATE INDEX IF NOT EXISTS idx_jobs_asset_id ON jobs(asset_id);
 CREATE INDEX IF NOT EXISTS idx_transcript_segments_session_start ON transcript_segments(session_id, start_ms);
@@ -178,7 +178,25 @@ CREATE INDEX IF NOT EXISTS idx_edit_drafts_session_status ON edit_drafts(session
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {
-	if _, err := db.ExecContext(ctx, `
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire migration connection: %w", err)
+	}
+	defer conn.Close()
+
+	// Acquire a write lock up front so concurrent cold starts serialize
+	// schema_migrations reads and writes without racing on version inserts.
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("begin immediate migration tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	if _, err := conn.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
 			version INTEGER PRIMARY KEY,
 			name TEXT NOT NULL,
@@ -189,7 +207,7 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	}
 
 	applied := make(map[int]bool)
-	rows, err := db.QueryContext(ctx, `SELECT version FROM schema_migrations`)
+	rows, err := conn.QueryContext(ctx, `SELECT version FROM schema_migrations`)
 	if err != nil {
 		return fmt.Errorf("query applied migrations: %w", err)
 	}
@@ -213,20 +231,18 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 		if applied[m.version] {
 			continue
 		}
-		tx, err := db.BeginTx(ctx, nil)
-		if err != nil {
-			return fmt.Errorf("begin migration %d (%s): %w", m.version, m.name, err)
-		}
-		if _, err := tx.ExecContext(ctx, m.sql); err != nil {
-			return errors.Join(fmt.Errorf("exec migration %d (%s): %w", m.version, m.name, err), tx.Rollback())
+		if _, err := conn.ExecContext(ctx, m.sql); err != nil {
+			return fmt.Errorf("exec migration %d (%s): %w", m.version, m.name, err)
 		}
 		now := time.Now().UTC().Format(time.RFC3339)
-		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)`, m.version, m.name, now); err != nil {
-			return errors.Join(fmt.Errorf("record migration %d (%s): %w", m.version, m.name, err), tx.Rollback())
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit migration %d (%s): %w", m.version, m.name, err)
+		if _, err := conn.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)`, m.version, m.name, now); err != nil {
+			return fmt.Errorf("record migration %d (%s): %w", m.version, m.name, err)
 		}
 	}
+
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return fmt.Errorf("commit migrations: %w", err)
+	}
+	committed = true
 	return nil
 }

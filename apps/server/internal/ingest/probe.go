@@ -9,11 +9,11 @@ import (
 	"math"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 )
+
+const wavUnknownChunkSize uint32 = 0xFFFFFFFF
 
 type AudioProbe struct {
 	Channels     int
@@ -21,43 +21,59 @@ type AudioProbe struct {
 	DurationMs   int64
 }
 
+type wavProbeResult struct {
+	AudioProbe
+	// Incomplete is true when the WAV header declares a finite length larger than the file on disk.
+	Incomplete bool
+}
+
 // ProbeAudio inspects a local audio file for channel count, sample rate, and duration.
 // WAV files are parsed directly in pure Go; other formats fall back to ffprobe if installed.
 func ProbeAudio(ctx context.Context, path string) (AudioProbe, error) {
-	if strings.EqualFold(filepath.Ext(path), ".wav") {
-		if probe, err := probeWAV(path); err == nil {
-			return probe, nil
-		}
-	}
-	// Also try WAV header sniff regardless of temp extension (e.g. .tmp).
-	if probe, err := probeWAV(path); err == nil {
-		return probe, nil
+	if res, err := probeWAV(path); err == nil {
+		return res.AudioProbe, nil
 	}
 	return probeWithFFprobe(ctx, path)
 }
 
-func probeWAV(path string) (AudioProbe, error) {
+func probeWAV(path string) (wavProbeResult, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return AudioProbe{}, err
+		return wavProbeResult{}, err
 	}
 	defer f.Close()
+	return probeWAVFile(f)
+}
+
+func isIncompleteWAVFile(f *os.File) bool {
+	res, _ := probeWAVFile(f)
+	return res.Incomplete
+}
+
+func probeWAVFile(f *os.File) (wavProbeResult, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return wavProbeResult{}, err
+	}
+	fileSize := info.Size()
 
 	var header [12]byte
 	if _, err := io.ReadFull(f, header[:]); err != nil {
-		return AudioProbe{}, err
+		return wavProbeResult{}, err
 	}
 	if string(header[0:4]) != "RIFF" || string(header[8:12]) != "WAVE" {
-		return AudioProbe{}, errors.New("not a RIFF/WAVE file")
+		return wavProbeResult{}, errors.New("not a RIFF/WAVE file")
 	}
+	riffSize := binary.LittleEndian.Uint32(header[4:8])
 
 	var (
-		hasFmt       bool
-		hasData      bool
-		channels     int
-		sampleRateHz int
-		byteRate     uint32
-		dataSize     uint32
+		hasFmt             bool
+		hasData            bool
+		incomplete         bool
+		channels           int
+		sampleRateHz       int
+		byteRate           uint32
+		effectiveDataBytes int64
 	)
 
 	var chunkHdr [8]byte
@@ -66,7 +82,7 @@ func probeWAV(path string) (AudioProbe, error) {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				break
 			}
-			return AudioProbe{}, err
+			return wavProbeResult{}, err
 		}
 		chunkID := string(chunkHdr[0:4])
 		chunkSize := binary.LittleEndian.Uint32(chunkHdr[4:8])
@@ -74,11 +90,15 @@ func probeWAV(path string) (AudioProbe, error) {
 		switch chunkID {
 		case "fmt ":
 			if chunkSize < 16 {
-				return AudioProbe{}, errors.New("wav fmt chunk too short")
+				return wavProbeResult{}, errors.New("wav fmt chunk too short")
 			}
 			var fmtBuf [16]byte
 			if _, err := io.ReadFull(f, fmtBuf[:]); err != nil {
-				return AudioProbe{}, err
+				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+					incomplete = riffSize != wavUnknownChunkSize && int64(riffSize)+8 > fileSize
+					return wavProbeResult{Incomplete: incomplete}, err
+				}
+				return wavProbeResult{}, err
 			}
 			channels = int(binary.LittleEndian.Uint16(fmtBuf[2:4]))
 			sampleRateHz = int(binary.LittleEndian.Uint32(fmtBuf[4:8]))
@@ -91,13 +111,30 @@ func probeWAV(path string) (AudioProbe, error) {
 			}
 			if remaining > 0 {
 				if _, err := f.Seek(remaining, io.SeekCurrent); err != nil {
-					return AudioProbe{}, err
+					return wavProbeResult{}, err
 				}
 			}
 		case "data":
-			dataSize = chunkSize
+			dataOffset, err := f.Seek(0, io.SeekCurrent)
+			if err != nil {
+				return wavProbeResult{}, err
+			}
+			availableBytes := max(int64(0), fileSize-dataOffset)
 			hasData = true
-			if hasFmt {
+
+			switch {
+			case chunkSize == wavUnknownChunkSize:
+				// Unfinalized streaming or power-loss WAV: use actual bytes on disk.
+				effectiveDataBytes = availableBytes
+			case int64(chunkSize) > availableBytes:
+				// Header declares a finite data size larger than what is currently written.
+				effectiveDataBytes = availableBytes
+				incomplete = true
+			default:
+				effectiveDataBytes = int64(chunkSize)
+			}
+
+			if hasFmt || chunkSize == wavUnknownChunkSize {
 				goto done
 			}
 			skip := int64(chunkSize)
@@ -105,32 +142,41 @@ func probeWAV(path string) (AudioProbe, error) {
 				skip++
 			}
 			if _, err := f.Seek(skip, io.SeekCurrent); err != nil {
-				return AudioProbe{}, err
+				return wavProbeResult{}, err
 			}
 		default:
+			if chunkSize == wavUnknownChunkSize {
+				goto done
+			}
 			skip := int64(chunkSize)
 			if chunkSize%2 == 1 {
 				skip++
 			}
 			if _, err := f.Seek(skip, io.SeekCurrent); err != nil {
-				return AudioProbe{}, err
+				return wavProbeResult{}, err
 			}
 		}
 	}
 
 done:
+	if !hasData && riffSize != wavUnknownChunkSize && int64(riffSize)+8 > fileSize {
+		incomplete = true
+	}
 	if !hasFmt {
-		return AudioProbe{}, errors.New("wav missing fmt chunk")
+		return wavProbeResult{Incomplete: incomplete}, errors.New("wav missing fmt chunk")
 	}
 
 	var durationMs int64
 	if hasData && byteRate > 0 {
-		durationMs = int64(math.Round(float64(dataSize) * 1000.0 / float64(byteRate)))
+		durationMs = int64(math.Round(float64(effectiveDataBytes) * 1000.0 / float64(byteRate)))
 	}
-	return AudioProbe{
-		Channels:     channels,
-		SampleRateHz: sampleRateHz,
-		DurationMs:   durationMs,
+	return wavProbeResult{
+		AudioProbe: AudioProbe{
+			Channels:     channels,
+			SampleRateHz: sampleRateHz,
+			DurationMs:   durationMs,
+		},
+		Incomplete: incomplete,
 	}, nil
 }
 

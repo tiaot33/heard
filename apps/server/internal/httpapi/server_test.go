@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
@@ -229,5 +231,246 @@ func TestUploadRejectsBadMetaAndOversizedBody(t *testing.T) {
 	_ = resp2.Body.Close()
 	if resp2.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized upload status = %d, want 413", resp2.StatusCode)
+	}
+}
+
+func TestEmptyAuthTokenFailsClosed(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	for _, tok := range []string{"", "   "} {
+		h := NewHandler(svc, tok, 10<<20, logger)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/jobs/any-id", nil)
+		req.Header.Set("Authorization", "Bearer ")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("token %q with empty bearer -> status %d, want 401", tok, rec.Code)
+		}
+	}
+}
+
+func TestTruncatedMultipartRejectedWith400(t *testing.T) {
+	ts, token := setupTestServer(t, 10<<20)
+
+	audio := bytes.Repeat([]byte("abcd"), 128)
+	sum := sha256.Sum256(audio)
+	hash := hex.EncodeToString(sum[:])
+	metaJSON := `{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","codec":"wav","started_at":"2026-12-12T11:00:00Z","duration_ms":5000,"sha256":"` + hash + `"}`
+
+	const boundary = "testboundary123"
+	ct := "multipart/form-data; boundary=" + boundary
+	validPrefix := "--" + boundary + "\r\n" +
+		`Content-Disposition: form-data; name="meta"` + "\r\n\r\n" +
+		metaJSON + "\r\n" +
+		"--" + boundary + "\r\n" +
+		`Content-Disposition: form-data; name="audio"; filename="clip.wav"` + "\r\n" +
+		"Content-Type: application/octet-stream\r\n\r\n" +
+		string(audio)
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "no-final-dashes",
+			body: validPrefix + "\r\n--" + boundary + "\r\n",
+		},
+		{
+			name: "bad-headers",
+			body: validPrefix + "\r\n--" + boundary + "\r\nContent-Disposition: form-data; name=\"extra\"\r\nIncomplete-Header",
+		},
+		{
+			name: "extra-unclosed",
+			body: validPrefix + "\r\n--" + boundary + "\r\n" +
+				`Content-Disposition: form-data; name="extra"` + "\r\n\r\nunclosed trailing data",
+		},
+		{
+			name: "mid-audio",
+			body: "--" + boundary + "\r\n" +
+				`Content-Disposition: form-data; name="meta"` + "\r\n\r\n" +
+				metaJSON + "\r\n" +
+				"--" + boundary + "\r\n" +
+				`Content-Disposition: form-data; name="audio"; filename="clip.wav"` + "\r\n\r\n" +
+				string(audio[:64]),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ingest/upload", strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("Content-Type", ct)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("request %s failed: %v", tc.name, err)
+			}
+			raw, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("%s status = %d, want 400; body=%s", tc.name, resp.StatusCode, raw)
+			}
+		})
+	}
+}
+
+func TestOversizedMultipartEpilogueReturns413(t *testing.T) {
+	ts, token := setupTestServer(t, 1024)
+
+	audio := []byte("small-wav-bytes")
+	sum := sha256.Sum256(audio)
+	hash := hex.EncodeToString(sum[:])
+	metaJSON := `{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","codec":"wav","started_at":"2026-12-12T11:00:00Z","duration_ms":1000,"sha256":"` + hash + `"}`
+
+	bodyBuf, ct := makeMultipartUpload(t, metaJSON, "a.wav", audio, false)
+	bodyBuf.Write(bytes.Repeat([]byte("X"), 4096))
+
+	// With known Content-Length.
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ingest/upload", bytes.NewReader(bodyBuf.Bytes()))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", ct)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("epilogue with content-length failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("epilogue with content-length status = %d, want 413", resp.StatusCode)
+	}
+
+	// With chunked transfer encoding (ContentLength = -1).
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = pw.Write(bodyBuf.Bytes())
+		_ = pw.Close()
+	}()
+	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ingest/upload", pr)
+	req2.ContentLength = -1
+	req2.Header.Set("Authorization", "Bearer "+token)
+	req2.Header.Set("Content-Type", ct)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("chunked epilogue failed: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("chunked epilogue status = %d, want 413", resp2.StatusCode)
+	}
+}
+
+func TestStrictMetaAndSchemaNumbersOverHTTP(t *testing.T) {
+	ts, token := setupTestServer(t, 10<<20)
+
+	audio := []byte("fake-audio-payload")
+	sum := sha256.Sum256(audio)
+	hash := hex.EncodeToString(sum[:])
+
+	// JSON Schema Draft 2020-12 integral numbers (8000.0, 8e3) must succeed.
+	for i, sr := range []string{"8000", "8000.0", "8e3"} {
+		payload := append(bytes.Clone(audio), byte(i))
+		hSum := sha256.Sum256(payload)
+		metaJSON := `{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","codec":"wav","sample_rate_hz":` + sr + `,"started_at":"2026-12-12T11:00:00Z","duration_ms":1e3,"sha256":"` + hex.EncodeToString(hSum[:]) + `"}`
+		body, ct := makeMultipartUpload(t, metaJSON, "a.wav", payload, false)
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ingest/upload", body)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", ct)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("sample_rate_hz=%s request failed: %v", sr, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("sample_rate_hz=%s status = %d, want 201; body=%s", sr, resp.StatusCode, raw)
+		}
+	}
+
+	// Schema-invalid optional empties & bad RFC 3339 timestamps must return 400.
+	badMetas := []string{
+		`{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","codec":"","started_at":"2026-12-12T11:00:00Z","sha256":"` + hash + `"}`,
+		`{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","ended_at":"","started_at":"2026-12-12T11:00:00Z","sha256":"` + hash + `"}`,
+		`{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","started_at":"2026-12-12T1:00:00Z","sha256":"` + hash + `"}`,
+		`{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","started_at":"2026-12-12T10:00:00+24:00","sha256":"` + hash + `"}`,
+		`{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","started_at":"2026-12-12T10:00:00+01:60","sha256":"` + hash + `"}`,
+		`{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","started_at":"2026-12-12T10:00:00,123Z","sha256":"` + hash + `"}`,
+		`{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","sample_rate_hz":8000.5,"started_at":"2026-12-12T11:00:00Z","sha256":"` + hash + `"}`,
+	}
+	for idx, metaJSON := range badMetas {
+		body, ct := makeMultipartUpload(t, metaJSON, "a.wav", audio, false)
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ingest/upload", body)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", ct)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("bad meta %d failed: %v", idx, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("bad meta %d (%s) status = %d, want 400", idx, metaJSON, resp.StatusCode)
+		}
+	}
+}
+
+func TestSlowStreamingUploadReceivesResponseWithUnsetWriteTimeout(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	const token = "slow-test-token"
+	h := NewHandler(svc, token, 10<<20, logger)
+	ts := httptest.NewUnstartedServer(h)
+	ts.Config.ReadHeaderTimeout = 10 * time.Second
+	ts.Config.WriteTimeout = 0
+	ts.Start()
+	t.Cleanup(ts.Close)
+
+	audio := bytes.Repeat([]byte("slow-chunk"), 128)
+	sum := sha256.Sum256(audio)
+	metaJSON := `{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","codec":"wav","started_at":"2026-12-12T11:00:00Z","duration_ms":2000,"sha256":"` + hex.EncodeToString(sum[:]) + `"}`
+	fullBody, ct := makeMultipartUpload(t, metaJSON, "slow.wav", audio, false)
+	payload := fullBody.Bytes()
+
+	pr, pw := io.Pipe()
+	go func() {
+		half := len(payload) / 2
+		_, _ = pw.Write(payload[:half])
+		time.Sleep(150 * time.Millisecond)
+		_, _ = pw.Write(payload[half:])
+		_ = pw.Close()
+	}()
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ingest/upload", pr)
+	req.ContentLength = -1
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", ct)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("slow upload failed: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("slow upload status = %d, want 201; body=%s", resp.StatusCode, raw)
 	}
 }

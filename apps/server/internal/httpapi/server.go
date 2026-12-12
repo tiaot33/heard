@@ -1,19 +1,27 @@
 package httpapi
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"database/sql"
 	json "encoding/json/v2"
 	"errors"
 	"io"
 	"log/slog"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
 )
 
-const maxMetaPartBytes = 1 << 20 // 1 MiB
+const (
+	maxMetaPartBytes      = 1 << 20 // 1 MiB
+	responseWriteDeadline = 30 * time.Second
+)
 
 type Handler struct {
 	svc            *ingest.Service
@@ -21,6 +29,7 @@ type Handler struct {
 	maxUploadBytes int64
 	logger         *slog.Logger
 	mux            *http.ServeMux
+	inFlight       sync.WaitGroup
 }
 
 func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, logger *slog.Logger) *Handler {
@@ -41,11 +50,33 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.inFlight.Add(1)
+	defer h.inFlight.Done()
 	h.mux.ServeHTTP(w, r)
+}
+
+// Wait blocks until all in-flight HTTP requests finish cleanup or timeout elapses.
+func (h *Handler) Wait(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		h.inFlight.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
 }
 
 func (h *Handler) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Fail closed if the handler was constructed with an empty or blank token.
+		if len(bytes.TrimSpace(h.authToken)) == 0 {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
 		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if !ok || subtle.ConstantTimeCompare([]byte(token), h.authToken) != 1 {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
@@ -60,13 +91,21 @@ func (h *Handler) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, h.maxUploadBytes)
+	if h.maxUploadBytes > 0 {
+		if r.ContentLength > h.maxUploadBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, "upload exceeds maximum allowed size")
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, h.maxUploadBytes)
+	}
 
-	mr, err := r.MultipartReader()
-	if err != nil {
+	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
 		writeError(w, http.StatusBadRequest, "expected multipart/form-data request")
 		return
 	}
+	boundaryObs := newClosingBoundaryObserver(r.Body, params["boundary"])
+	mr := multipart.NewReader(boundaryObs, params["boundary"])
 
 	var (
 		meta    ingest.Meta
@@ -81,7 +120,14 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	for {
 		part, err := mr.NextPart()
-		if errors.Is(err, io.EOF) {
+		// Exact io.EOF check is intentional: mime/multipart wraps io.EOF on truncated
+		// headers, and returns raw io.EOF after a non-final boundary at EOF, so we
+		// also require boundaryObs to have observed a real closing "--boundary--" line.
+		if err == io.EOF {
+			if !boundaryObs.SawClosingBoundary() {
+				writeError(w, http.StatusBadRequest, "truncated multipart stream: missing closing boundary")
+				return
+			}
 			break
 		}
 		if err != nil {
@@ -135,6 +181,10 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 					writeError(w, http.StatusRequestEntityTooLarge, "upload exceeds maximum allowed size")
 					return
 				}
+				if _, isRead := errors.AsType[*ingest.StreamReadError](stageErr); isRead {
+					writeError(w, http.StatusBadRequest, "failed reading uploaded audio stream")
+					return
+				}
 				h.logger.Error("stage audio stream failed", "err", stageErr)
 				writeError(w, http.StatusInternalServerError, "failed storing uploaded audio")
 				return
@@ -142,9 +192,28 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 			staged = sf
 
 		default:
-			_, _ = io.Copy(io.Discard, part)
+			_, copyErr := io.Copy(io.Discard, part)
 			_ = part.Close()
+			if copyErr != nil {
+				if _, isMax := errors.AsType[*http.MaxBytesError](copyErr); isMax {
+					writeError(w, http.StatusRequestEntityTooLarge, "upload exceeds maximum allowed size")
+					return
+				}
+				writeError(w, http.StatusBadRequest, "failed reading multipart part")
+				return
+			}
 		}
+	}
+
+	// Drain any trailing epilogue after the closing boundary so MaxBytesReader
+	// enforces maxUploadBytes over the entire HTTP request body.
+	if _, drainErr := io.Copy(io.Discard, r.Body); drainErr != nil {
+		if _, isMax := errors.AsType[*http.MaxBytesError](drainErr); isMax {
+			writeError(w, http.StatusRequestEntityTooLarge, "upload exceeds maximum allowed size")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "failed reading request body")
+		return
 	}
 
 	if !hasMeta {
@@ -201,6 +270,8 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 		http.Error(w, `{"error":"encode response failed"}`, http.StatusInternalServerError)
 		return
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(responseWriteDeadline))
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
@@ -208,4 +279,87 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// closingBoundaryObserver wraps a multipart body reader and records whether a
+// valid RFC 2046 closing boundary line ("--<boundary>--") was observed. This
+// closes a stdlib mime/multipart quirk where EOF right after a non-final
+// "--<boundary>\r\n" line surfaces as bare io.EOF from NextPart.
+type closingBoundaryObserver struct {
+	r       io.Reader
+	closing []byte
+	line    []byte
+	lineCap int
+	tooLong bool
+	seen    bool
+}
+
+func newClosingBoundaryObserver(r io.Reader, boundary string) *closingBoundaryObserver {
+	closing := []byte("--" + boundary + "--")
+	return &closingBoundaryObserver{
+		r:       r,
+		closing: closing,
+		lineCap: len(closing) + 64,
+	}
+}
+
+func (o *closingBoundaryObserver) Read(p []byte) (int, error) {
+	n, err := o.r.Read(p)
+	if n > 0 && !o.seen {
+		o.feed(p[:n])
+	}
+	if err == io.EOF && !o.seen {
+		o.checkCurrentLine()
+	}
+	return n, err
+}
+
+func (o *closingBoundaryObserver) SawClosingBoundary() bool {
+	if !o.seen {
+		o.checkCurrentLine()
+	}
+	return o.seen
+}
+
+func (o *closingBoundaryObserver) feed(chunk []byte) {
+	for len(chunk) > 0 && !o.seen {
+		if idx := bytes.IndexByte(chunk, '\n'); idx >= 0 {
+			o.appendToLine(chunk[:idx])
+			o.checkCurrentLine()
+			o.line = o.line[:0]
+			o.tooLong = false
+			chunk = chunk[idx+1:]
+		} else {
+			o.appendToLine(chunk)
+			return
+		}
+	}
+}
+
+func (o *closingBoundaryObserver) appendToLine(b []byte) {
+	if o.tooLong {
+		return
+	}
+	if len(o.line)+len(b) > o.lineCap {
+		o.tooLong = true
+		return
+	}
+	o.line = append(o.line, b...)
+}
+
+func (o *closingBoundaryObserver) checkCurrentLine() {
+	if o.tooLong || len(o.line) < len(o.closing) {
+		return
+	}
+	line := bytes.TrimSuffix(o.line, []byte{'\r'})
+	rest, ok := bytes.CutPrefix(line, o.closing)
+	if !ok {
+		return
+	}
+	for _, c := range rest {
+		if c != ' ' && c != '\t' {
+			return
+		}
+	}
+	o.seen = true
 }

@@ -47,6 +47,15 @@ var codecToExtension = map[string]string{
 	"flac":     ".flac",
 }
 
+// StreamReadError wraps an error encountered while reading an incoming upload
+// stream, distinguishing client/network truncation from local storage errors.
+type StreamReadError struct {
+	Err error
+}
+
+func (e *StreamReadError) Error() string { return e.Err.Error() }
+func (e *StreamReadError) Unwrap() error { return e.Err }
+
 type Result struct {
 	JobID        string `json:"job_id"`
 	SessionID    string `json:"session_id"`
@@ -100,6 +109,7 @@ func NewService(store *db.Store, archiveDir string, logger *slog.Logger) (*Servi
 	if logger == nil {
 		logger = slog.Default()
 	}
+	sweepStaleTempUploads(tmpDir, logger)
 	return &Service{
 		store:      store,
 		archiveDir: absArchive,
@@ -107,6 +117,24 @@ func NewService(store *db.Store, archiveDir string, logger *slog.Logger) (*Servi
 		logger:     logger,
 		now:        func() time.Time { return time.Now().UTC() },
 	}, nil
+}
+
+func sweepStaleTempUploads(tmpDir string, logger *slog.Logger) {
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, "upload-") && strings.HasSuffix(name, ".tmp") {
+			if err := os.Remove(filepath.Join(tmpDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				logger.Warn("failed removing stale upload temp file", "file", name, "err", err)
+			}
+		}
+	}
 }
 
 // StageStream streams r directly to a temporary file in archive/.tmp while
@@ -129,10 +157,32 @@ func (s *Service) StageStream(r io.Reader, originalFilename string) (*StagedFile
 	}()
 
 	hasher := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmpFile, hasher), r)
-	if err != nil {
-		return nil, fmt.Errorf("stream audio payload: %w", err)
+	var (
+		total int64
+		buf   [32 * 1024]byte
+	)
+	for {
+		nr, readErr := r.Read(buf[:])
+		if nr > 0 {
+			chunk := buf[:nr]
+			nw, writeErr := tmpFile.Write(chunk)
+			if writeErr != nil {
+				return nil, fmt.Errorf("write temp upload file: %w", writeErr)
+			}
+			if nw != nr {
+				return nil, fmt.Errorf("write temp upload file: %w", io.ErrShortWrite)
+			}
+			_, _ = hasher.Write(chunk)
+			total += int64(nr)
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return nil, &StreamReadError{Err: fmt.Errorf("read audio stream: %w", readErr)}
+		}
 	}
+
 	if err := tmpFile.Close(); err != nil {
 		return nil, fmt.Errorf("close temp upload file: %w", err)
 	}
@@ -141,7 +191,7 @@ func (s *Service) StageStream(r io.Reader, originalFilename string) (*StagedFile
 	return &StagedFile{
 		TempPath:         tmpPath,
 		SHA256:           hex.EncodeToString(hasher.Sum(nil)),
-		ByteSize:         n,
+		ByteSize:         total,
 		OriginalFilename: sanitizeOriginalFilename(originalFilename),
 	}, nil
 }
@@ -182,16 +232,16 @@ func (s *Service) IngestStaged(ctx context.Context, meta Meta, staged *StagedFil
 		meta.Codec = codec
 	}
 
-	startTime, err := time.Parse(time.RFC3339Nano, meta.StartedAt)
+	startTime, err := parseStrictRFC3339(meta.StartedAt)
 	if err != nil {
 		return Result{}, validationErrorf("invalid started_at: %v", err)
 	}
 	startTime = startTime.UTC()
 
-	// Probe audio if duration or sample rate is omitted so timeline overlap merge works accurately.
+	// Probe audio if duration or sample rate is omitted (or duration_ms == 0) so overlap merge works accurately.
 	if (meta.EndedAt == "" && (meta.DurationMs == nil || *meta.DurationMs == 0)) || meta.SampleRateHz == nil {
 		if probe, probeErr := ProbeAudio(ctx, staged.TempPath); probeErr == nil {
-			if meta.DurationMs == nil && probe.DurationMs > 0 {
+			if meta.EndedAt == "" && (meta.DurationMs == nil || *meta.DurationMs == 0) && probe.DurationMs > 0 && probe.DurationMs <= maxDurationMs {
 				meta.DurationMs = new(probe.DurationMs)
 			}
 			if meta.SampleRateHz == nil && probe.SampleRateHz >= 8000 {
@@ -203,13 +253,19 @@ func (s *Service) IngestStaged(ctx context.Context, meta Meta, staged *StagedFil
 	var endTime time.Time
 	switch {
 	case meta.EndedAt != "":
-		parsed, err := time.Parse(time.RFC3339Nano, meta.EndedAt)
+		parsed, err := parseStrictRFC3339(meta.EndedAt)
 		if err != nil {
 			return Result{}, validationErrorf("invalid ended_at: %v", err)
 		}
 		endTime = parsed.UTC()
 	case meta.DurationMs != nil && *meta.DurationMs > 0:
+		if *meta.DurationMs > maxDurationMs {
+			return Result{}, validationErrorf("duration_ms exceeds maximum supported value %d", maxDurationMs)
+		}
 		endTime = startTime.Add(time.Duration(*meta.DurationMs) * time.Millisecond)
+		if !endTime.After(startTime) || endTime.Year() > 9999 {
+			return Result{}, validationErrorf("duration_ms overflows valid timestamp range")
+		}
 	default:
 		endTime = startTime
 	}
@@ -236,19 +292,12 @@ func (s *Service) IngestStaged(ctx context.Context, meta Meta, staged *StagedFil
 	)
 
 	err = s.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		if existing, ok, err := lookupExistingBySHA256(ctx, tx, meta.SHA256); err != nil {
+		if existing, ok, err := s.lookupAndHealExistingBySHA256(ctx, tx, meta.SHA256, staged); err != nil {
 			return err
 		} else if ok {
 			res = existing
 			return nil
 		}
-
-		moved, err := placeArchiveFile(staged.TempPath, finalDiskPath)
-		if err != nil {
-			return err
-		}
-		staged.consumed = true
-		placedNew = moved
 
 		nowStr := s.now().UTC().Format(time.RFC3339)
 		assetID := uuid.NewV7().String()
@@ -257,12 +306,12 @@ func (s *Service) IngestStaged(ctx context.Context, meta Meta, staged *StagedFil
 			isFinalInt = 1
 		}
 
-		matched, err := findMatchingSession(ctx, tx, meta.SessionClientID, startTime, endTime)
+		matchedSessions, clientSessionID, err := findMatchingSessions(ctx, tx, meta.SessionClientID, startTime, endTime)
 		if err != nil {
 			return err
 		}
 
-		if matched == nil {
+		if len(matchedSessions) == 0 {
 			sessionID := uuid.NewV7().String()
 			tagsJSON := marshalTags(meta.Tags)
 			if _, err := tx.ExecContext(ctx, `
@@ -303,6 +352,16 @@ func (s *Service) IngestStaged(ctx context.Context, meta Meta, staged *StagedFil
 				return err
 			}
 
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			moved, err := placeArchiveFile(staged.TempPath, finalDiskPath, meta.SHA256, staged.ByteSize)
+			if err != nil {
+				return err
+			}
+			staged.consumed = true
+			placedNew = moved
+
 			res = Result{
 				JobID:        jobID,
 				SessionID:    sessionID,
@@ -314,25 +373,32 @@ func (s *Service) IngestStaged(ctx context.Context, meta Meta, staged *StagedFil
 			return nil
 		}
 
-		// Attach to matched existing session with cross-device role precedence.
-		role, needNewJob, demoteNonDual, err := decideMergedRole(ctx, tx, matched, meta)
+		target, others, err := selectTargetSession(ctx, tx, matchedSessions, clientSessionID, startTime, endTime)
 		if err != nil {
 			return err
 		}
 
-		if demoteNonDual {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE audio_assets
-				SET role = 'backup'
-				WHERE session_id = ? AND role = 'primary' AND channel_layout != ?
-			`, matched.ID, layoutDualMeRemote); err != nil {
-				return fmt.Errorf("demote prior primary assets: %w", err)
+		for _, other := range others {
+			if err := absorbSession(ctx, tx, &target, other); err != nil {
+				return err
+			}
+		}
+
+		role, needNewJob, demoteNonDual, hasDualPrimary, err := decideMergedRole(ctx, tx, &target, meta, startTime, endTime)
+		if err != nil {
+			return err
+		}
+
+		sessionHasDual := hasDualPrimary || (meta.ChannelLayout == layoutDualMeRemote && role == rolePrimary)
+		if sessionHasDual {
+			if err := demoteNonDualAndPruneJobs(ctx, tx, target.ID); err != nil {
+				return err
 			}
 		}
 
 		if err := insertAudioAsset(ctx, tx, assetInsert{
 			id:               assetID,
-			sessionID:        matched.ID,
+			sessionID:        target.ID,
 			role:             role,
 			meta:             meta,
 			isFinalChunk:     isFinalInt,
@@ -348,23 +414,23 @@ func (s *Service) IngestStaged(ctx context.Context, meta Meta, staged *StagedFil
 			return err
 		}
 
-		mergedStart := matched.StartTime
+		mergedStart := target.StartTime
 		if startTime.Before(mergedStart) {
 			mergedStart = startTime
 		}
-		mergedEnd := matched.EndTime
+		mergedEnd := target.EndTime
 		if endTime.After(mergedEnd) {
 			mergedEnd = endTime
 		}
-		mergedDuration := max(matched.DurationMs, mergedEnd.Sub(mergedStart).Milliseconds())
+		mergedDuration := max(target.DurationMs, mergedEnd.Sub(mergedStart).Milliseconds())
 
-		primaryAssetID := matched.PrimaryAssetID
-		sourceType := matched.SourceType
-		sourceApp := matched.SourceApp
-		deviceName := matched.DeviceName
-		title := matched.Title
-		status := matched.Status
-		sessionClientID := matched.SessionClientID
+		primaryAssetID := target.PrimaryAssetID
+		sourceType := target.SourceType
+		sourceApp := target.SourceApp
+		deviceName := target.DeviceName
+		title := target.Title
+		status := target.Status
+		sessionClientID := target.SessionClientID
 
 		if title == "" && meta.TitleHint != "" {
 			title = meta.TitleHint
@@ -379,9 +445,10 @@ func (s *Service) IngestStaged(ctx context.Context, meta Meta, staged *StagedFil
 		} else {
 			sourceApp = cmp.Or(sourceApp, meta.SourceApp)
 			deviceName = cmp.Or(deviceName, meta.DeviceName)
+			sessionClientID = cmp.Or(sessionClientID, meta.SessionClientID)
 		}
 
-		mergedTags := mergeTagsJSON(matched.TagsJSON, meta.Tags)
+		mergedTags := mergeTagsJSON(target.TagsJSON, meta.Tags)
 
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE sessions
@@ -392,28 +459,38 @@ func (s *Service) IngestStaged(ctx context.Context, meta Meta, staged *StagedFil
 		`,
 			nullIfEmpty(sessionClientID), title, sourceType, sourceApp, deviceName,
 			formatTime(mergedStart), formatTime(mergedEnd), mergedDuration, primaryAssetID,
-			status, mergedTags, nowStr, matched.ID,
+			status, mergedTags, nowStr, target.ID,
 		); err != nil {
 			return fmt.Errorf("update merged session: %w", err)
 		}
 
 		var jobID, jobStatus string
 		if needNewJob {
-			jobID, err = insertJob(ctx, tx, matched.ID, assetID, nowStr)
+			jobID, err = insertJob(ctx, tx, target.ID, assetID, nowStr)
 			if err != nil {
 				return err
 			}
 			jobStatus = "queued"
 		} else {
-			jobID, jobStatus, err = lookupSessionPrimaryJob(ctx, tx, matched.ID, primaryAssetID)
+			jobID, jobStatus, err = lookupSessionPrimaryJob(ctx, tx, target.ID, primaryAssetID)
 			if err != nil {
 				return err
 			}
 		}
 
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		moved, err := placeArchiveFile(staged.TempPath, finalDiskPath, meta.SHA256, staged.ByteSize)
+		if err != nil {
+			return err
+		}
+		staged.consumed = true
+		placedNew = moved
+
 		res = Result{
 			JobID:        jobID,
-			SessionID:    matched.ID,
+			SessionID:    target.ID,
 			AssetID:      assetID,
 			Role:         role,
 			Deduplicated: false,
@@ -424,9 +501,10 @@ func (s *Service) IngestStaged(ctx context.Context, meta Meta, staged *StagedFil
 
 	if err != nil {
 		if placedNew {
-			_ = os.Remove(finalDiskPath)
+			// Serialize orphan removal under a fresh write tx so we never delete a
+			// file that a concurrent retry already adopted and committed.
+			s.cleanupOrphanArchive(storagePath, finalDiskPath)
 		}
-		// Handle cross-process UNIQUE(sha256) race gracefully by returning the existing asset.
 		if isUniqueSHA256Error(err) {
 			if existing, ok, lookupErr := s.lookupExistingReadOnly(ctx, meta.SHA256); lookupErr == nil && ok {
 				return existing, nil
@@ -436,6 +514,24 @@ func (s *Service) IngestStaged(ctx context.Context, meta Meta, staged *StagedFil
 	}
 
 	return res, nil
+}
+
+func (s *Service) cleanupOrphanArchive(storagePath, finalDiskPath string) {
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_ = s.store.WriteTx(cleanupCtx, func(tx *sql.Tx) error {
+		var referenced bool
+		if err := tx.QueryRowContext(cleanupCtx, `
+			SELECT EXISTS(SELECT 1 FROM audio_assets WHERE storage_path = ?)
+		`, storagePath).Scan(&referenced); err != nil {
+			return err
+		}
+		if !referenced {
+			_ = os.Remove(finalDiskPath)
+		}
+		return nil
+	})
 }
 
 func (s *Service) GetJob(ctx context.Context, jobID string) (db.Job, error) {
@@ -457,75 +553,117 @@ type sessionRecord struct {
 	TagsJSON        string
 }
 
-func findMatchingSession(ctx context.Context, tx *sql.Tx, clientID string, start, end time.Time) (*sessionRecord, error) {
+func findMatchingSessions(ctx context.Context, tx *sql.Tx, clientID string, start, end time.Time) ([]sessionRecord, string, error) {
+	matched := make(map[string]sessionRecord)
+	searchStart, searchEnd := start, end
+	var clientSessionID string
+
 	if clientID != "" {
 		rec, ok, err := querySessionByClientID(ctx, tx, clientID)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if ok {
-			return &rec, nil
+			matched[rec.ID] = rec
+			clientSessionID = rec.ID
+			if rec.StartTime.Before(searchStart) {
+				searchStart = rec.StartTime
+			}
+			if rec.EndTime.After(searchEnd) {
+				searchEnd = rec.EndTime
+			}
 		}
 	}
 
-	// Pre-filter candidate sessions with a +/-2m margin (covering sub-second
-	// lexicographical differences and point proximity), then apply exact
-	// Go time.Time overlap semantics.
-	minEnded := formatTime(start.Add(-2 * time.Minute))
-	maxStarted := formatTime(end.Add(2 * time.Minute))
+	// Expand transitively until no additional existing sessions overlap the merged span.
+	for {
+		expanded := false
+		minEnded := formatTime(searchStart.Add(-2 * time.Minute))
+		maxStarted := formatTime(searchEnd.Add(2 * time.Minute))
 
-	rows, err := tx.QueryContext(ctx, `
-		SELECT id, COALESCE(session_client_id, ''), title, source_type, source_app, device_name,
-		       started_at, ended_at, duration_ms, COALESCE(primary_asset_id, ''), status, tags_json
-		FROM sessions
-		WHERE started_at <= ? AND ended_at >= ?
-		ORDER BY started_at DESC
-	`, maxStarted, minEnded)
-	if err != nil {
-		return nil, fmt.Errorf("query candidate sessions: %w", err)
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, COALESCE(session_client_id, ''), title, source_type, source_app, device_name,
+			       started_at, ended_at, duration_ms, COALESCE(primary_asset_id, ''), status, tags_json
+			FROM sessions
+			WHERE started_at <= ? AND ended_at >= ?
+			ORDER BY started_at ASC, id ASC
+		`, maxStarted, minEnded)
+		if err != nil {
+			return nil, "", fmt.Errorf("query candidate sessions: %w", err)
+		}
+
+		for rows.Next() {
+			rec, ok, err := scanSessionRow(rows)
+			if err != nil {
+				_ = rows.Close()
+				return nil, "", err
+			}
+			if !ok {
+				continue
+			}
+			if _, exists := matched[rec.ID]; exists {
+				continue
+			}
+			if _, overlaps := intervalsOverlap(searchStart, searchEnd, rec.StartTime, rec.EndTime); !overlaps {
+				continue
+			}
+			matched[rec.ID] = rec
+			if rec.StartTime.Before(searchStart) {
+				searchStart = rec.StartTime
+				expanded = true
+			}
+			if rec.EndTime.After(searchEnd) {
+				searchEnd = rec.EndTime
+				expanded = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, "", fmt.Errorf("iterate candidate sessions: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, "", fmt.Errorf("close candidate sessions: %w", err)
+		}
+		if !expanded {
+			break
+		}
 	}
-	defer rows.Close()
 
+	result := make([]sessionRecord, 0, len(matched))
+	for _, rec := range matched {
+		result = append(result, rec)
+	}
+	slices.SortFunc(result, func(a, b sessionRecord) int {
+		if c := a.StartTime.Compare(b.StartTime); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return result, clientSessionID, nil
+}
+
+func scanSessionRow(scanner interface{ Scan(...any) error }) (sessionRecord, bool, error) {
 	var (
-		best        *sessionRecord
-		bestOverlap time.Duration = -1
+		rec            sessionRecord
+		started, ended string
 	)
-	for rows.Next() {
-		var (
-			rec            sessionRecord
-			started, ended string
-		)
-		if err := rows.Scan(
-			&rec.ID, &rec.SessionClientID, &rec.Title, &rec.SourceType, &rec.SourceApp, &rec.DeviceName,
-			&started, &ended, &rec.DurationMs, &rec.PrimaryAssetID, &rec.Status, &rec.TagsJSON,
-		); err != nil {
-			return nil, fmt.Errorf("scan candidate session: %w", err)
-		}
-		st, err := time.Parse(time.RFC3339Nano, started)
-		if err != nil {
-			continue
-		}
-		et, err := time.Parse(time.RFC3339Nano, ended)
-		if err != nil {
-			et = st.Add(time.Duration(rec.DurationMs) * time.Millisecond)
-		}
-		rec.StartTime = st.UTC()
-		rec.EndTime = et.UTC()
-
-		overlap, ok := intervalsOverlap(start, end, rec.StartTime, rec.EndTime)
-		if !ok {
-			continue
-		}
-		if best == nil || overlap > bestOverlap {
-			candidate := rec
-			best = &candidate
-			bestOverlap = overlap
-		}
+	if err := scanner.Scan(
+		&rec.ID, &rec.SessionClientID, &rec.Title, &rec.SourceType, &rec.SourceApp, &rec.DeviceName,
+		&started, &ended, &rec.DurationMs, &rec.PrimaryAssetID, &rec.Status, &rec.TagsJSON,
+	); err != nil {
+		return sessionRecord{}, false, fmt.Errorf("scan candidate session: %w", err)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate candidate sessions: %w", err)
+	st, err := time.Parse(time.RFC3339Nano, started)
+	if err != nil {
+		return sessionRecord{}, false, nil
 	}
-	return best, nil
+	et, err := time.Parse(time.RFC3339Nano, ended)
+	if err != nil {
+		et = st.Add(time.Duration(rec.DurationMs) * time.Millisecond)
+	}
+	rec.StartTime = st.UTC()
+	rec.EndTime = et.UTC()
+	return rec, true, nil
 }
 
 func querySessionByClientID(ctx context.Context, tx *sql.Tx, clientID string) (sessionRecord, bool, error) {
@@ -534,12 +672,17 @@ func querySessionByClientID(ctx context.Context, tx *sql.Tx, clientID string) (s
 		started, ended string
 	)
 	err := tx.QueryRowContext(ctx, `
-		SELECT id, COALESCE(session_client_id, ''), title, source_type, source_app, device_name,
-		       started_at, ended_at, duration_ms, COALESCE(primary_asset_id, ''), status, tags_json
-		FROM sessions
-		WHERE session_client_id = ?
+		SELECT s.id, COALESCE(s.session_client_id, ''), s.title, s.source_type, s.source_app, s.device_name,
+		       s.started_at, s.ended_at, s.duration_ms, COALESCE(s.primary_asset_id, ''), s.status, s.tags_json
+		FROM sessions s
+		WHERE s.session_client_id = ?
+		   OR EXISTS (
+		       SELECT 1 FROM audio_assets a
+		       WHERE a.session_id = s.id AND a.session_client_id = ?
+		   )
+		ORDER BY CASE WHEN s.session_client_id = ? THEN 0 ELSE 1 END, s.started_at ASC, s.id ASC
 		LIMIT 1
-	`, clientID).Scan(
+	`, clientID, clientID, clientID).Scan(
 		&rec.ID, &rec.SessionClientID, &rec.Title, &rec.SourceType, &rec.SourceApp, &rec.DeviceName,
 		&started, &ended, &rec.DurationMs, &rec.PrimaryAssetID, &rec.Status, &rec.TagsJSON,
 	)
@@ -560,6 +703,122 @@ func querySessionByClientID(ctx context.Context, tx *sql.Tx, clientID string) (s
 	rec.StartTime = st.UTC()
 	rec.EndTime = et.UTC()
 	return rec, true, nil
+}
+
+func selectTargetSession(ctx context.Context, tx *sql.Tx, sessions []sessionRecord, clientSessionID string, start, end time.Time) (sessionRecord, []sessionRecord, error) {
+	if len(sessions) == 1 {
+		return sessions[0], nil, nil
+	}
+
+	hasDual := make(map[string]bool, len(sessions))
+	for _, rec := range sessions {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM audio_assets
+				WHERE session_id = ? AND role = 'primary' AND channel_layout = ?
+			)
+		`, rec.ID, layoutDualMeRemote).Scan(&exists); err != nil {
+			return sessionRecord{}, nil, fmt.Errorf("check session dual primary: %w", err)
+		}
+		hasDual[rec.ID] = exists
+	}
+
+	bestIdx := 0
+	for i := 1; i < len(sessions); i++ {
+		if sessionPriorityLess(sessions[i], sessions[bestIdx], hasDual, clientSessionID, start, end) {
+			bestIdx = i
+		}
+	}
+
+	target := sessions[bestIdx]
+	others := make([]sessionRecord, 0, len(sessions)-1)
+	for i, rec := range sessions {
+		if i != bestIdx {
+			others = append(others, rec)
+		}
+	}
+	return target, others, nil
+}
+
+func sessionPriorityLess(a, b sessionRecord, hasDual map[string]bool, clientSessionID string, start, end time.Time) bool {
+	if hasDual[a.ID] != hasDual[b.ID] {
+		return hasDual[a.ID]
+	}
+	aClient := a.ID == clientSessionID
+	bClient := b.ID == clientSessionID
+	if aClient != bClient {
+		return aClient
+	}
+	aOverlap, _ := intervalsOverlap(start, end, a.StartTime, a.EndTime)
+	bOverlap, _ := intervalsOverlap(start, end, b.StartTime, b.EndTime)
+	if aOverlap != bOverlap {
+		return aOverlap > bOverlap
+	}
+	if c := a.StartTime.Compare(b.StartTime); c != 0 {
+		return c < 0
+	}
+	return a.ID < b.ID
+}
+
+func absorbSession(ctx context.Context, tx *sql.Tx, target *sessionRecord, other sessionRecord) error {
+	for _, stmt := range []string{
+		`UPDATE audio_assets SET session_id = ? WHERE session_id = ?`,
+		`UPDATE jobs SET session_id = ? WHERE session_id = ?`,
+		`UPDATE transcript_segments SET session_id = ? WHERE session_id = ?`,
+		`UPDATE semantic_chunks SET session_id = ? WHERE session_id = ?`,
+		`UPDATE edit_drafts SET session_id = ? WHERE session_id = ?`,
+		`UPDATE OR IGNORE session_speakers SET session_id = ? WHERE session_id = ?`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt, target.ID, other.ID); err != nil {
+			return fmt.Errorf("re-parent absorbed session %s: %w", other.ID, err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM session_speakers WHERE session_id = ?`, other.ID); err != nil {
+		return fmt.Errorf("cleanup absorbed session speakers %s: %w", other.ID, err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, other.ID); err != nil {
+		return fmt.Errorf("delete absorbed session %s: %w", other.ID, err)
+	}
+
+	if other.StartTime.Before(target.StartTime) {
+		target.StartTime = other.StartTime
+	}
+	if other.EndTime.After(target.EndTime) {
+		target.EndTime = other.EndTime
+	}
+	target.DurationMs = max(target.DurationMs, other.DurationMs, target.EndTime.Sub(target.StartTime).Milliseconds())
+	target.Title = cmp.Or(target.Title, other.Title)
+	target.SourceApp = cmp.Or(target.SourceApp, other.SourceApp)
+	target.DeviceName = cmp.Or(target.DeviceName, other.DeviceName)
+	target.SessionClientID = cmp.Or(target.SessionClientID, other.SessionClientID)
+
+	var otherTags []string
+	_ = json.Unmarshal([]byte(other.TagsJSON), &otherTags)
+	target.TagsJSON = mergeTagsJSON(target.TagsJSON, otherTags)
+	return nil
+}
+
+func demoteNonDualAndPruneJobs(ctx context.Context, tx *sql.Tx, sessionID string) error {
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE audio_assets
+		SET role = 'backup'
+		WHERE session_id = ? AND role = 'primary' AND channel_layout != ?
+	`, sessionID, layoutDualMeRemote); err != nil {
+		return fmt.Errorf("demote prior primary assets: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM jobs
+		WHERE session_id = ?
+		  AND status = 'queued'
+		  AND asset_id IN (
+		      SELECT id FROM audio_assets
+		      WHERE session_id = ? AND role = 'backup'
+		  )
+	`, sessionID, sessionID); err != nil {
+		return fmt.Errorf("delete queued jobs for demoted backup assets: %w", err)
+	}
+	return nil
 }
 
 func intervalsOverlap(aStart, aEnd, bStart, bEnd time.Time) (time.Duration, bool) {
@@ -602,33 +861,71 @@ func intervalsOverlap(aStart, aEnd, bStart, bEnd time.Time) (time.Duration, bool
 	}
 }
 
-func decideMergedRole(ctx context.Context, tx *sql.Tx, session *sessionRecord, meta Meta) (role string, needNewJob bool, demoteNonDual bool, err error) {
-	var hasDualPrimary bool
-	if err := tx.QueryRowContext(ctx, `
-		SELECT EXISTS(
-			SELECT 1 FROM audio_assets
-			WHERE session_id = ? AND role = 'primary' AND channel_layout = ?
-		)
-	`, session.ID, layoutDualMeRemote).Scan(&hasDualPrimary); err != nil {
-		return "", false, false, fmt.Errorf("check dual primary asset: %w", err)
+func decideMergedRole(ctx context.Context, tx *sql.Tx, session *sessionRecord, meta Meta, startTime, endTime time.Time) (role string, needNewJob bool, demoteNonDual bool, hasDualPrimary bool, err error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT COALESCE(session_client_id, ''), role, channel_layout, started_at, ended_at
+		FROM audio_assets
+		WHERE session_id = ?
+	`, session.ID)
+	if err != nil {
+		return "", false, false, false, fmt.Errorf("query session assets: %w", err)
+	}
+	defer rows.Close()
+
+	var (
+		hasNonDualPrimary   bool
+		sameClientSession   = meta.SessionClientID != "" && meta.SessionClientID == session.SessionClientID
+		overlapsDualPrimary bool
+	)
+	for rows.Next() {
+		var clientID, assetRole, layout, started, ended string
+		if err := rows.Scan(&clientID, &assetRole, &layout, &started, &ended); err != nil {
+			return "", false, false, false, fmt.Errorf("scan session asset: %w", err)
+		}
+		if meta.SessionClientID != "" && clientID == meta.SessionClientID {
+			sameClientSession = true
+		}
+		if assetRole != rolePrimary {
+			continue
+		}
+		if layout == layoutDualMeRemote {
+			hasDualPrimary = true
+			st, err1 := time.Parse(time.RFC3339Nano, started)
+			et, err2 := time.Parse(time.RFC3339Nano, ended)
+			if err1 == nil && err2 == nil {
+				if _, overlaps := intervalsOverlap(startTime, endTime, st.UTC(), et.UTC()); overlaps {
+					overlapsDualPrimary = true
+				}
+			}
+		} else {
+			hasNonDualPrimary = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", false, false, false, fmt.Errorf("iterate session assets: %w", err)
 	}
 
 	incomingDual := meta.ChannelLayout == layoutDualMeRemote
 
-	// Multi-chunk continuation for the same client session ID.
-	if meta.SessionClientID != "" && meta.SessionClientID == session.SessionClientID {
-		if incomingDual || !hasDualPrimary {
-			return rolePrimary, true, !hasDualPrimary && incomingDual, nil
+	if sameClientSession {
+		if incomingDual {
+			return rolePrimary, true, hasNonDualPrimary, hasDualPrimary, nil
 		}
-		return roleBackup, false, false, nil
+		if !hasDualPrimary {
+			return rolePrimary, true, false, hasDualPrimary, nil
+		}
+		return roleBackup, false, false, hasDualPrimary, nil
 	}
 
-	if incomingDual && !hasDualPrimary {
-		// Desktop dual arrived after external mono: promote dual to primary and demote mono to backup.
-		return rolePrimary, true, true, nil
+	if incomingDual {
+		// Disjoint desktop dual recordings under a long external recording each remain primary with their own job.
+		if !overlapsDualPrimary {
+			return rolePrimary, true, hasNonDualPrimary, hasDualPrimary, nil
+		}
+		return roleBackup, false, false, hasDualPrimary, nil
 	}
-	// Either desktop dual is already primary, or another non-dual recording overlaps an existing primary.
-	return roleBackup, false, false, nil
+
+	return roleBackup, false, false, hasDualPrimary, nil
 }
 
 type assetInsert struct {
@@ -680,17 +977,19 @@ func insertJob(ctx context.Context, tx *sql.Tx, sessionID, assetID, nowStr strin
 	return jobID, nil
 }
 
-func lookupExistingBySHA256(ctx context.Context, tx *sql.Tx, hash string) (Result, bool, error) {
+func (s *Service) lookupAndHealExistingBySHA256(ctx context.Context, tx *sql.Tx, hash string, staged *StagedFile) (Result, bool, error) {
 	var (
 		assetID, sessionID, role string
 		primaryAssetID           string
+		storagePath              string
+		expectedByteSize         int64
 	)
 	err := tx.QueryRowContext(ctx, `
-		SELECT a.id, a.session_id, a.role, COALESCE(s.primary_asset_id, '')
+		SELECT a.id, a.session_id, a.role, COALESCE(s.primary_asset_id, ''), a.storage_path, a.byte_size
 		FROM audio_assets a
 		JOIN sessions s ON s.id = a.session_id
 		WHERE a.sha256 = ?
-	`, hash).Scan(&assetID, &sessionID, &role, &primaryAssetID)
+	`, hash).Scan(&assetID, &sessionID, &role, &primaryAssetID, &storagePath, &expectedByteSize)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Result{}, false, nil
 	}
@@ -698,7 +997,24 @@ func lookupExistingBySHA256(ctx context.Context, tx *sql.Tx, hash string) (Resul
 		return Result{}, false, fmt.Errorf("lookup existing asset by sha256: %w", err)
 	}
 
-	jobID, status, err := lookupAssetOrSessionJob(ctx, tx, sessionID, assetID, primaryAssetID)
+	diskPath, err := s.diskPathForStoragePath(storagePath)
+	if err != nil {
+		return Result{}, false, err
+	}
+	if !isArchiveFileIntact(diskPath, hash, expectedByteSize) {
+		if staged == nil || staged.TempPath == "" || staged.consumed {
+			return Result{}, false, fmt.Errorf("archived audio missing or corrupt at %s", storagePath)
+		}
+		if err := os.MkdirAll(filepath.Dir(diskPath), 0o755); err != nil {
+			return Result{}, false, fmt.Errorf("create archive partition dir for heal: %w", err)
+		}
+		if err := os.Rename(staged.TempPath, diskPath); err != nil {
+			return Result{}, false, fmt.Errorf("heal missing archive file: %w", err)
+		}
+		staged.consumed = true
+	}
+
+	jobID, status, err := lookupJobForAsset(ctx, tx, sessionID, assetID, role, primaryAssetID)
 	if err != nil {
 		return Result{}, false, err
 	}
@@ -730,13 +1046,18 @@ func (s *Service) lookupExistingReadOnly(ctx context.Context, hash string) (Resu
 		return Result{}, false, err
 	}
 
+	preferredAssetID := assetID
+	if role == roleBackup && primaryAssetID != "" {
+		preferredAssetID = primaryAssetID
+	}
+
 	var jobID, status string
 	err = s.store.Reader().QueryRowContext(ctx, `
 		SELECT id, status FROM jobs
 		WHERE asset_id = ? OR asset_id = ?
 		ORDER BY CASE WHEN asset_id = ? THEN 0 ELSE 1 END, created_at DESC
 		LIMIT 1
-	`, assetID, primaryAssetID, assetID).Scan(&jobID, &status)
+	`, preferredAssetID, primaryAssetID, preferredAssetID).Scan(&jobID, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		status = "queued"
 	} else if err != nil {
@@ -752,7 +1073,10 @@ func (s *Service) lookupExistingReadOnly(ctx context.Context, hash string) (Resu
 	}, true, nil
 }
 
-func lookupAssetOrSessionJob(ctx context.Context, tx *sql.Tx, sessionID, assetID, primaryAssetID string) (string, string, error) {
+func lookupJobForAsset(ctx context.Context, tx *sql.Tx, sessionID, assetID, role, primaryAssetID string) (string, string, error) {
+	if role == roleBackup && primaryAssetID != "" {
+		return lookupSessionPrimaryJob(ctx, tx, sessionID, primaryAssetID)
+	}
 	var jobID, status string
 	err := tx.QueryRowContext(ctx, `
 		SELECT id, status FROM jobs
@@ -786,15 +1110,49 @@ func lookupSessionPrimaryJob(ctx context.Context, tx *sql.Tx, sessionID, primary
 	return jobID, status, nil
 }
 
-// placeArchiveFile moves src to dst atomically without overwriting an existing archive file.
-// It returns true if dst was newly created by this call.
-func placeArchiveFile(src, dst string) (bool, error) {
+func (s *Service) diskPathForStoragePath(storagePath string) (string, error) {
+	rel, ok := strings.CutPrefix(storagePath, "archive/")
+	if !ok {
+		rel = storagePath
+	}
+	clean := filepath.Clean(filepath.FromSlash(rel))
+	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("invalid archive storage path %q", storagePath)
+	}
+	return filepath.Join(s.archiveDir, clean), nil
+}
+
+func isArchiveFileIntact(diskPath, expectedSHA256 string, expectedSize int64) bool {
+	info, err := os.Stat(diskPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if expectedSize > 0 && info.Size() != expectedSize {
+		return false
+	}
+	gotHash, err := hashFileSHA256(diskPath)
+	if err != nil {
+		return false
+	}
+	return gotHash == expectedSHA256
+}
+
+// placeArchiveFile moves src to dst atomically. If an orphan file already exists at dst,
+// it is kept only when its size and SHA-256 match the expected payload; corrupt orphans are replaced.
+func placeArchiveFile(src, dst, expectedSHA256 string, expectedSize int64) (bool, error) {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return false, fmt.Errorf("create archive partition dir: %w", err)
 	}
 	if _, err := os.Stat(dst); err == nil {
-		_ = os.Remove(src)
-		return false, nil
+		if isArchiveFileIntact(dst, expectedSHA256, expectedSize) {
+			_ = os.Remove(src)
+			return false, nil
+		}
+		// Corrupt/truncated orphan on disk with no DB row: replace atomically.
+		if err := os.Rename(src, dst); err != nil {
+			return false, fmt.Errorf("replace corrupt orphan archive: %w", err)
+		}
+		return true, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, fmt.Errorf("stat archive destination: %w", err)
 	}
@@ -806,12 +1164,16 @@ func placeArchiveFile(src, dst string) (bool, error) {
 }
 
 func resolveSafeExtension(originalFilename, codec string) (string, string, error) {
+	if codec != "" {
+		mappedExt, ok := codecToExtension[codec]
+		if !ok {
+			return "", "", validationErrorf("unsupported codec %q", codec)
+		}
+		return mappedExt, codec, nil
+	}
 	ext := strings.ToLower(filepath.Ext(filepath.Base(originalFilename)))
 	if inferredCodec, ok := allowedExtensions[ext]; ok {
-		return ext, cmp.Or(codec, inferredCodec), nil
-	}
-	if mappedExt, ok := codecToExtension[codec]; ok {
-		return mappedExt, codec, nil
+		return ext, inferredCodec, nil
 	}
 	return "", "", validationErrorf("unsupported audio file extension %q and codec %q", ext, codec)
 }

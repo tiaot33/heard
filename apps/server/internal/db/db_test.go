@@ -233,3 +233,50 @@ func TestSQLiteWALConcurrentReadWriteStress(t *testing.T) {
 		t.Fatalf("sessions count = %d, want %d", total, writers*writesEach)
 	}
 }
+
+func TestConcurrentColdOpenMigrations(t *testing.T) {
+	ctx := t.Context()
+	const (
+		trials       = 20
+		simultaneous = 8
+	)
+
+	for trial := range trials {
+		dbPath := filepath.Join(t.TempDir(), fmt.Sprintf("cold-%d.db", trial))
+		start := make(chan struct{})
+		stores := make([]*Store, simultaneous)
+		errs := make([]error, simultaneous)
+
+		var wg sync.WaitGroup
+		for i := range simultaneous {
+			wg.Go(func() {
+				<-start
+				stores[i], errs[i] = Open(ctx, dbPath)
+			})
+		}
+		close(start)
+		wg.Wait()
+
+		for i, err := range errs {
+			if err != nil {
+				for _, s := range stores {
+					if s != nil {
+						_ = s.Close()
+					}
+				}
+				t.Fatalf("trial %d opener %d failed: %v", trial, i, err)
+			}
+		}
+
+		var migCount int
+		if err := stores[0].Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migCount); err != nil {
+			t.Fatalf("trial %d count schema_migrations: %v", trial, err)
+		}
+		for _, s := range stores {
+			_ = s.Close()
+		}
+		if migCount != len(migrations) {
+			t.Fatalf("trial %d schema_migrations count = %d, want %d", trial, migCount, len(migrations))
+		}
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -79,7 +80,6 @@ func buildDSN(absPath string, write bool) string {
 	q.Add("_pragma", "foreign_keys(ON)")
 	q.Add("_pragma", "busy_timeout(5000)")
 	if write {
-		q.Add("_pragma", "journal_mode(WAL)")
 		q.Add("_pragma", "synchronous(NORMAL)")
 		q.Set("_txlock", "immediate")
 	} else {
@@ -94,23 +94,45 @@ func buildDSN(absPath string, write bool) string {
 }
 
 func configureWriter(ctx context.Context, db *sql.DB) error {
-	var journalMode string
-	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&journalMode); err != nil {
-		return fmt.Errorf("enable WAL mode: %w", err)
-	}
-	if !strings.EqualFold(journalMode, "wal") {
-		return fmt.Errorf("expected WAL journal mode, got %q", journalMode)
-	}
 	for _, stmt := range []string{
-		"PRAGMA foreign_keys=ON",
 		"PRAGMA busy_timeout=5000",
+		"PRAGMA foreign_keys=ON",
 		"PRAGMA synchronous=NORMAL",
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("exec %s: %w", stmt, err)
 		}
 	}
-	return nil
+
+	// PRAGMA journal_mode=WAL can return SQLITE_BUSY immediately when multiple
+	// connections concurrently initialize a brand-new database file.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var journalMode string
+		err := db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&journalMode)
+		if err == nil {
+			if !strings.EqualFold(journalMode, "wal") {
+				return fmt.Errorf("expected WAL journal mode, got %q", journalMode)
+			}
+			return nil
+		}
+		if !isSQLiteBusy(err) || time.Now().After(deadline) {
+			return fmt.Errorf("enable WAL mode: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("enable WAL mode: %w", ctx.Err())
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
+}
+
+func isSQLiteBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "database is locked")
 }
 
 func (s *Store) Writer() *sql.DB { return s.writer }

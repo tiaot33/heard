@@ -78,8 +78,10 @@ func runServe(args []string) error {
 	server := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		WriteTimeout:      60 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		// Leave WriteTimeout unset so slow streaming uploads (>60s) are not cut off
+		// before the handler starts writing the response; writeJSON sets a per-response deadline.
+		WriteTimeout: 0,
+		IdleTimeout:  120 * time.Second,
 	}
 
 	var wg sync.WaitGroup
@@ -108,8 +110,10 @@ func runServe(args []string) error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if shutdownErr := server.Shutdown(shutdownCtx); shutdownErr != nil {
+			_ = server.Close()
 			runErr = fmt.Errorf("shutdown http server: %w", shutdownErr)
 		}
+		handler.Wait(2 * time.Second)
 		if serveErr := <-errCh; serveErr != nil && runErr == nil {
 			runErr = serveErr
 		}
