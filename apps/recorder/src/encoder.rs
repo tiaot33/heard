@@ -640,8 +640,6 @@ fn read_opus_frame_length(data: &[u8], pos: &mut usize) -> Result<usize> {
     Ok(usize::from(b0) + 4 * usize::from(b1))
 }
 
-/// Validates one RFC 6716 Opus stream packet (optionally self-delimited per Appendix B)
-/// and returns `(bytes_consumed, total_samples_48k)`.
 fn parse_opus_stream_packet(data: &[u8], self_delimited: bool) -> Result<(usize, u64)> {
     if data.is_empty() {
         bail!("empty Opus stream packet");
@@ -936,7 +934,6 @@ pub fn validate_ogg_opus_file(path: &Path) -> Result<()> {
         .with_context(|| format!("failed to open Ogg Opus file {}", path.display()))?;
     let mut reader = BufReader::new(file);
 
-    // Page 0: OpusHead (BOS, granule 0, sequence 0)
     let page0 = read_next_ogg_page(&mut reader)?
         .with_context(|| format!("Ogg Opus file {} is empty", path.display()))?;
     if page0.header_type != 0x02 || page0.granule != 0 || page0.sequence != 0 {
@@ -952,7 +949,6 @@ pub fn validate_ogg_opus_file(path: &Path) -> Result<()> {
     let head_pkt = extract_single_page_packet(&page0, "OpusHead", path)?;
     let (pre_skip, stream_count) = validate_opus_head_packet(&head_pkt, path)?;
 
-    // Page 1: OpusTags (may span continuation pages if very large, ends with granule 0)
     let mut expected_seq = 1u32;
     let mut tags_pkt = Vec::new();
     loop {
@@ -1020,7 +1016,6 @@ pub fn validate_ogg_opus_file(path: &Path) -> Result<()> {
     }
     validate_opus_tags_packet(&tags_pkt, path)?;
 
-    // Audio pages: Page 2 .. EOS
     let mut audio_packets = 0u64;
     let mut cumulative_granule = 0u64;
     let mut pending_packet = Vec::new();
@@ -1263,7 +1258,6 @@ mod tests {
         while let Some(pkt) = reader.read_packet().unwrap() {
             let (l_consumed, _) = parse_opus_stream_packet(&pkt.data, true).unwrap();
             let l_raw = &pkt.data[..l_consumed];
-            // Strip the Appendix B self-delimited length prefix on stream 0 for single-stream decode
             let mut rp = Repacketizer::new();
             let l_regular = strip_self_delimited_code0(l_raw);
             let _ = &mut rp;
@@ -1336,9 +1330,9 @@ mod tests {
         buf.extend_from_slice(&120u16.to_le_bytes());
         buf.extend_from_slice(&48_000u32.to_le_bytes());
         buf.extend_from_slice(&0i16.to_le_bytes());
-        buf.push(1); // mapping_family = 1
-        buf.push(2); // stream_count = 2
-        buf.push(0); // coupled_count = 0
+        buf.push(1);
+        buf.push(2);
+        buf.push(0);
         buf.extend_from_slice(&[0, 1]);
         buf
     }
@@ -1357,7 +1351,7 @@ mod tests {
     fn wideband_speech_like_signal_has_zero_crosstalk_and_passes_ffmpeg_channelsplit() {
         let dir = temp_dir("crosstalk");
         let sample_rate = 48_000u32;
-        let frames = (sample_rate as usize) * 3; // 3 seconds
+        let frames = (sample_rate as usize) * 3;
         let pcm = synthesize_wideband_speech_like_left_only(sample_rate, frames);
 
         let ogg_path = dir.join("audio.ogg");
@@ -1511,7 +1505,6 @@ mod tests {
         // Valid 20 ms 2-stream CELT packet: stream 0 (code 0, 20ms CELT, self-delimited 1 byte) + stream 1 (code 0, 20ms CELT, 1 byte)
         let valid_2stream_pkt: &[u8] = &[0xf8, 0x01, 0x00, 0xf8, 0x00];
 
-        // 1. Non-Ogg & empty
         let bad_wav = dir.join("not_ogg.ogg");
         fs::write(&bad_wav, b"RIFF0000WAVEfmt ").unwrap();
         assert!(validate_ogg_opus_file(&bad_wav).is_err());
@@ -1520,7 +1513,6 @@ mod tests {
         fs::write(&empty, b"").unwrap();
         assert!(validate_ogg_opus_file(&empty).is_err());
 
-        // 2. Truncated valid Ogg
         let pcm = synthesize_wideband_speech_like_left_only(48_000, 48_000);
         let mut enc =
             OggOpusStreamEncoder::new(Vec::new(), 48_000, DEFAULT_OPUS_BITRATE_BPS).unwrap();
@@ -1533,14 +1525,12 @@ mod tests {
         fs::write(&trunc, &trunc_bytes).unwrap();
         assert!(validate_ogg_opus_file(&trunc).is_err());
 
-        // 3. Trailing garbage bytes after EOS must fail
         let mut with_junk = valid_bytes;
         with_junk.extend_from_slice(b"JUNK_TRAILING_BYTES");
         let junk_path = dir.join("trailing_junk.ogg");
         fs::write(&junk_path, &with_junk).unwrap();
         assert!(validate_ogg_opus_file(&junk_path).is_err());
 
-        // 4. Truncated OpusTags (8 bytes) must fail
         let mut bad_tags = make_raw_ogg_page(0x02, 0, serial, 0, &[&head]);
         bad_tags.extend_from_slice(&make_raw_ogg_page(0x00, 0, serial, 1, &[b"OpusTags"]));
         bad_tags.extend_from_slice(&make_raw_ogg_page(0x04, 960, serial, 2, &[valid_2stream_pkt]));
@@ -1548,7 +1538,6 @@ mod tests {
         fs::write(&bad_tags_path, &bad_tags).unwrap();
         assert!(validate_ogg_opus_file(&bad_tags_path).is_err());
 
-        // 5. Invalid OpusHead channel mapping index must fail
         let mut bad_head = head.clone();
         bad_head[22] = 9;
         let mut bad_map = make_raw_ogg_page(0x02, 0, serial, 0, &[&bad_head]);
@@ -1558,7 +1547,6 @@ mod tests {
         fs::write(&bad_map_path, &bad_map).unwrap();
         assert!(validate_ogg_opus_file(&bad_map_path).is_err());
 
-        // 6. Cross-logical-stream serial mismatch must fail
         let mut cross_serial = make_raw_ogg_page(0x02, 0, serial, 0, &[&head]);
         cross_serial.extend_from_slice(&make_raw_ogg_page(0x00, 0, serial, 1, &[&tags]));
         cross_serial.extend_from_slice(&make_raw_ogg_page(
@@ -1572,7 +1560,6 @@ mod tests {
         fs::write(&cross_path, &cross_serial).unwrap();
         assert!(validate_ogg_opus_file(&cross_path).is_err());
 
-        // 7. 1-byte packet on a 2-stream header must fail
         let mut one_byte = make_raw_ogg_page(0x02, 0, serial, 0, &[&head]);
         one_byte.extend_from_slice(&make_raw_ogg_page(0x00, 0, serial, 1, &[&tags]));
         one_byte.extend_from_slice(&make_raw_ogg_page(0x04, 960, serial, 2, &[&[0xf8]]));
@@ -1580,7 +1567,6 @@ mod tests {
         fs::write(&one_byte_path, &one_byte).unwrap();
         assert!(validate_ogg_opus_file(&one_byte_path).is_err());
 
-        // 8. Non-EOS page with bogus granule=1 (mismatching 960 decoded samples) must fail
         let mut bad_granule = make_raw_ogg_page(0x02, 0, serial, 0, &[&head]);
         bad_granule.extend_from_slice(&make_raw_ogg_page(0x00, 0, serial, 1, &[&tags]));
         bad_granule.extend_from_slice(&make_raw_ogg_page(0x00, 1, serial, 2, &[valid_2stream_pkt]));
@@ -1595,7 +1581,6 @@ mod tests {
         fs::write(&bad_granule_path, &bad_granule).unwrap();
         assert!(validate_ogg_opus_file(&bad_granule_path).is_err());
 
-        // 9. Backwards granule on EOS page must fail
         let mut back_granule = make_raw_ogg_page(0x02, 0, serial, 0, &[&head]);
         back_granule.extend_from_slice(&make_raw_ogg_page(0x00, 0, serial, 1, &[&tags]));
         back_granule.extend_from_slice(&make_raw_ogg_page(
@@ -1616,7 +1601,6 @@ mod tests {
         fs::write(&back_path, &back_granule).unwrap();
         assert!(validate_ogg_opus_file(&back_path).is_err());
 
-        // 10. EOS granule <= pre_skip (zero playable samples) must fail
         let mut zero_play = make_raw_ogg_page(0x02, 0, serial, 0, &[&head]);
         zero_play.extend_from_slice(&make_raw_ogg_page(0x00, 0, serial, 1, &[&tags]));
         zero_play.extend_from_slice(&make_raw_ogg_page(0x04, 120, serial, 2, &[valid_2stream_pkt]));
@@ -1624,7 +1608,6 @@ mod tests {
         fs::write(&zero_play_path, &zero_play).unwrap();
         assert!(validate_ogg_opus_file(&zero_play_path).is_err());
 
-        // Sanity check: well-formed 2-stream synthetic Ogg Opus passes
         let mut good_synth = make_raw_ogg_page(0x02, 0, serial, 0, &[&head]);
         good_synth.extend_from_slice(&make_raw_ogg_page(0x00, 0, serial, 1, &[&tags]));
         good_synth.extend_from_slice(&make_raw_ogg_page(

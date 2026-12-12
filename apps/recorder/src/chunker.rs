@@ -1884,7 +1884,6 @@ mod tests {
             "expected Ogg Opus ({ogg_len} B) to be < 10% of raw WAV ({raw_wav_len} B)"
         );
 
-        // Verify AudioCodec::Wav fallback remains supported alongside OggOpus in the same data_dir
         let mut wav_cfg =
             ChunkedSessionConfig::new(data_dir.clone(), "feishu", sample_rate, chunk_secs);
         wav_cfg.audio_codec = AudioCodec::Wav;
@@ -1916,7 +1915,6 @@ mod tests {
         let sample_rate = 16_000u32;
         write_test_chunk(&stage_dir.join("chunk_000000.wav"), sample_rate, 16_000);
 
-        // Simulate SIGKILL mid-write on chunk_000001.wav (unfinalized header + trailing partial bytes)
         {
             let mut f = File::create(stage_dir.join("chunk_000001.wav")).unwrap();
             f.write_all(&encode_stereo_pcm16_wav_header(sample_rate, u32::MAX))
@@ -1964,7 +1962,6 @@ mod tests {
         assert_eq!(recovered.meta.sha256, expected_sha);
         validate_ogg_opus_file(&recovered.audio_path).unwrap();
 
-        // Now corrupt outbox audio.ogg while staging reappears and confirm quarantine + re-seal
         fs::create_dir_all(&stage_dir).unwrap();
         write_test_chunk(&stage_dir.join("chunk_000000.wav"), sample_rate, 16_000);
         persist_session_state(&stage_dir, &state).unwrap();
@@ -1983,7 +1980,6 @@ mod tests {
             compute_file_sha256(&report2.recovered[0].audio_path)
         );
 
-        // Dual sibling audio files (audio.ogg + stale audio.wav) must also quarantine & re-seal cleanly
         fs::create_dir_all(&stage_dir).unwrap();
         write_test_chunk(&stage_dir.join("chunk_000000.wav"), sample_rate, 16_000);
         persist_session_state(&stage_dir, &state).unwrap();
@@ -2007,10 +2003,8 @@ mod tests {
     fn recovery_upgrades_reconstructed_overflow_to_ogg_opus_and_preserves_explicit_wav_overflow() {
         let data_dir = temp_data_dir("wav-cap-overflow");
         let sample_rate = 16_000u32;
-        let frames = 2_000usize; // 8,000 PCM bytes (> small synthetic 1,024-byte cap)
+        let frames = 2_000usize;
 
-        // Case 1: Reconstructed state (missing session.json, fallback codec = Wav) exceeding WAV cap
-        // must upgrade to OggOpus and preserve 100% of frames without truncation.
         let sid_reconstructed = Uuid::new_v4().to_string();
         let stage_reconstructed = staging_root(&data_dir).join(&sid_reconstructed);
         fs::create_dir_all(&stage_reconstructed).unwrap();
@@ -2043,7 +2037,6 @@ mod tests {
         );
         validate_ogg_opus_file(&sealed.audio_path).unwrap();
 
-        // Case 2: Explicit Wav state exceeding WAV cap must return Err and NOT truncate/publish.
         let sid_explicit = Uuid::new_v4().to_string();
         let stage_explicit =
             seed_staging_session(&data_dir, &sid_explicit, sample_rate, frames, None);
@@ -2081,8 +2074,6 @@ mod tests {
         let sid = Uuid::new_v4().to_string();
         let stage_dir = seed_staging_session(&data_dir, &sid, 16_000, 1_600, None);
 
-        // Seed an existing (even corrupt) outbox dir for the same session and hold its
-        // external OutboxSessionLock as an active uploader would.
         let ob_root = outbox_root(&data_dir);
         let ob_dir = ob_root.join(&sid);
         fs::create_dir_all(&ob_dir).unwrap();
@@ -2119,14 +2110,12 @@ mod tests {
         let dir_sid = Uuid::new_v4().to_string();
         let victim_sid = Uuid::new_v4().to_string();
 
-        // Seed valid victim outbox entry that must not be touched by mismatched staging.
         let victim_stage = seed_staging_session(&data_dir, &victim_sid, 16_000, 1_600, None);
         let r0 = recover_incomplete_sessions(&data_dir).unwrap();
         assert_eq!(r0.recovered.len(), 1);
         assert!(!victim_stage.exists());
         let victim_sha = r0.recovered[0].meta.sha256.clone();
 
-        // Create staging/<dir_sid> whose session.json claims victim_sid.
         let spoof_stage = staging_root(&data_dir).join(&dir_sid);
         fs::create_dir_all(&spoof_stage).unwrap();
         write_test_chunk(&spoof_stage.join("chunk_000000.wav"), 16_000, 800);
@@ -2147,7 +2136,6 @@ mod tests {
         };
         persist_session_state(&spoof_stage, &spoof_state).unwrap();
 
-        // Also create a non-UUID staging directory.
         let non_uuid_stage = staging_root(&data_dir).join("not-a-uuid-dir");
         fs::create_dir_all(&non_uuid_stage).unwrap();
         write_test_chunk(&non_uuid_stage.join("chunk_000000.wav"), 16_000, 400);
@@ -2183,7 +2171,6 @@ mod tests {
         let staged = writer.finish_staging_for_seal().unwrap();
         assert_eq!(staged.session_client_id(), sid);
 
-        // Concurrent recovery must skip this session while StagedSessionForSeal owns StagingLock.
         let r_during = recover_incomplete_sessions(&data_dir).unwrap();
         assert_eq!(r_during.skipped_active, 1);
         assert!(r_during.recovered.is_empty());

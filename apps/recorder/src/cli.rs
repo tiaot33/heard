@@ -2928,7 +2928,6 @@ mod tests {
             assert!(bad.save(&data_dir).is_err(), "save must reject: {bad:?}");
         }
 
-        // Valid IPv6, HTTP, HTTPS, and boundary values pass.
         let valid = RecorderConfig {
             server_url: Some("http://[::1]:8080/base".to_owned()),
             auth_token: Some("super-secret".to_owned()),
@@ -2949,7 +2948,6 @@ mod tests {
             assert_eq!(mode, 0o600, "config.json must keep 0600 permissions");
         }
 
-        // Invalid persisted config on disk is rejected by load().
         fs::write(
             config_file_path(&data_dir),
             br#"{"chunk_secs": 0, "server_url": "http://127.0.0.1:8080"}"#,
@@ -2957,7 +2955,6 @@ mod tests {
         .unwrap();
         assert!(RecorderConfig::load(&data_dir).is_err());
 
-        // Transactional apply_patch leaves config untouched on conflict or invalid field.
         let mut cfg = valid.clone();
         assert!(
             cfg.apply_patch(&ConfigPatch {

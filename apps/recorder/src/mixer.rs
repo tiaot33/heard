@@ -2533,7 +2533,6 @@ mod tests {
         assert_eq!(wav_sink.max_frames(), MAX_RIFF_PCM_FRAMES);
         drop(wav_sink);
 
-        // Standby promotion into OggOpus must lift max_frames past any small WAV cap
         let (mut mic_tx, mic_rx) = create_ring_buffer(4_096);
         let (mut sys_tx, sys_rx) = create_ring_buffer(4_096);
         let tone = sine_wave(440.0, 48_000, 250, 0.5);
@@ -2560,7 +2559,7 @@ mod tests {
                     stop_flag: &stop_bg,
                     defer_seal: None,
                     frames_written_live: None,
-                    max_frames: 100, // Small WAV cap must be lifted upon promotion to OggOpus
+                    max_frames: 100,
                 },
             )
         });
@@ -2574,7 +2573,6 @@ mod tests {
             })
             .unwrap();
         let _flushed = ack_rx.recv().unwrap().unwrap();
-        // Push an additional 150 frames post-promotion so both pre-roll and live emit exceed 100
         let more = sine_wave(880.0, 48_000, 150, 0.5);
         assert_eq!(mic_tx.push_slice(&more), 150);
         assert_eq!(sys_tx.push_slice(&more), 150);

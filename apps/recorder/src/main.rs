@@ -1865,8 +1865,6 @@ impl SealingHandle {
         })
     }
 
-    /// Enqueues `staged` for background sealing. Returns `Ok(true)` if handed
-    /// off asynchronously, or `Ok(false)` if sealed inline as a fallback.
     fn enqueue(&self, staged: StagedSessionForSeal) -> Result<bool> {
         if let Some(ref tx) = self.tx {
             self.pending_count.fetch_add(1, Ordering::AcqRel);
@@ -3395,7 +3393,6 @@ mod tests {
         let sealer = SealingHandle::spawn(upload_tx).unwrap();
         assert_eq!(sealer.pending_count(), 0);
 
-        // Session 1: 48 kHz 5-second Ogg Opus session stopped via stop_and_join_deferred()
         let sr = 48_000u32;
         let frames = (sr as usize) * 5;
         let (mut mic_tx, mic_rx) = create_ring_buffer(frames + 4_096);
@@ -3433,7 +3430,6 @@ mod tests {
             stop_elapsed
         );
 
-        // Session 2: immediately start a new session while session 1 may still be sealing in background
         let mut cfg2 = ChunkedSessionConfig::new(dir.clone(), "feishu", sr, 60);
         cfg2.audio_codec = AudioCodec::OggOpus;
         let sid2 = cfg2.session_client_id.clone();

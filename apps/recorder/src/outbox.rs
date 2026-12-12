@@ -676,14 +676,11 @@ mod tests {
         )
         .unwrap();
 
-        // Missing audio (e.g. concurrent removal during upload completion): Ok(None), not error.
         assert!(outbox.reload_entry(&entry_dir).unwrap().is_none());
 
-        // Codec mismatch while wrong sibling audio exists on disk: still returns an error.
         fs::write(entry_dir.join("audio.wav"), b"RIFF0000WAVE").unwrap();
         assert!(outbox.reload_entry(&entry_dir).is_err());
 
-        // Removed directory altogether: Ok(None).
         fs::remove_dir_all(&entry_dir).unwrap();
         assert!(outbox.reload_entry(&entry_dir).unwrap().is_none());
 
@@ -728,7 +725,6 @@ mod tests {
         )
         .unwrap();
 
-        // Ambiguous dual audio in normal outbox: refused & both files preserved
         fs::write(entry_dir.join("audio.wav"), b"RIFF0000WAVE").unwrap();
         assert!(outbox.reload_entry(&entry_dir).is_err());
         assert!(OutboxSessionLock::try_acquire(&entry_dir).unwrap().is_none());
@@ -736,11 +732,9 @@ mod tests {
         assert!(entry_dir.join("audio.ogg").is_file());
         assert!(entry_dir.join("audio.wav").is_file());
 
-        // Remove stale wav -> now loadable
         fs::remove_file(entry_dir.join("audio.wav")).unwrap();
         let stale_entry = outbox.reload_entry(&entry_dir).unwrap().expect("loaded");
 
-        // Replace outbox/<sid> with a newer recording (different dir inode + audio + SHA-256)
         fs::remove_dir_all(&entry_dir).unwrap();
         fs::create_dir_all(&entry_dir).unwrap();
         let new_bytes = b"brand-new-recording-v2";
@@ -765,7 +759,6 @@ mod tests {
         )
         .unwrap();
 
-        // Stale upload receipt MUST NOT delete or overwrite the replacement recording!
         assert!(outbox.complete_upload(&stale_entry, false).unwrap().is_none());
         assert!(entry_dir.join("audio.ogg").is_file());
         assert_eq!(fs::read(entry_dir.join("audio.ogg")).unwrap(), new_bytes);
