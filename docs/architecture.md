@@ -1,6 +1,8 @@
 # heard 整体架构方案
 
-> **一句话定位**：**采集端（Rust）只管录音外传，处理中心（Go，纯接云端 API）只管转写/统计/存记忆，AI 接入层（MCP / CLI / SDK + Skill）只管对外开放能力**——三层彻底解耦，极简轻量化，一台 1C1G / 2C2G 低配云服务器即可常驻运行。
+> **一句话定位**：**采集端（Rust）只管录音外传，处理中心（Go，纯接云端 API）只管转写/统计/存记忆，AI 接入层（MCP / CLI + Skill + 极薄管理台）只管对外开放能力**——三层彻底解耦，极简轻量化，一台 1C1G / 2C2G 低配云服务器即可常驻运行。
+>
+> **当前落地进度**：一期已完成 macOS `apps/recorder`（含双轨内录、AirPods HFP 自愈、黑名单与会议感知、10 秒预录、60 秒切片、离线 `outbox` 与本机控录）与完整 `apps/server`（收件箱、云端转写/向量/纪要流水线、SQLite + 内存余弦混合检索、MCP/CLI、极薄 `embed.FS` 管理台与 VPS Docker 包）。Windows 端采集器、Opus 编码压缩与可选 `apps/local-infer` 留到二期。
 
 ---
 
@@ -47,9 +49,9 @@ flowchart LR
 1. **只干 4 件事**：
    * **戴耳机稳态双轨内录**：直接戴 AirPods、蓝牙耳机或有线耳机开会；物理分双轨（**左声道 = 自己麦克风，右声道 = 远端系统声音**）；默认**全局系统内录 + 黑名单排除**（屏蔽音乐、视频播放器等），不漏录任何会议。
    * **国产 + 海外会议感知**：自动检测腾讯会议、飞书、钉钉、企业微信、微信语音、Zoom、Teams、浏览器会议启停，配 **10 秒内存预录**防丢开场第一句话。
-   * **防断电暂存**：每 **60 秒切片落盘**（无损 WAV 或 48 kbps 立体声 Opus，避开 LGPL MP3 坑）。
-   * **断网续传上传**：录完（或每切片/散会封存后）自动走 HTTPS 调用 `POST /api/v1/ingest/upload`，附带 `meta.json`（契约见 [contracts/ingest-meta.schema.json](../contracts/ingest-meta.schema.json)）；断网先存本地队列，联网续传，校验成功后按策略清理缓存。
-2. **可选本地控制面**：暴露极简本机 CLI/MCP（`recorder_status` / `recorder_start` / `recorder_stop`），与历史记忆库解耦。
+   * **防断电暂存**：每 **60 秒切片落盘**（一期封存为无损 WAV；48 kbps 立体声 Opus 编码留二期，避开 LGPL MP3 坑）。
+   * **断网续传上传**：停录或异常崩溃重启恢复后本地封装为单文件，自动走 HTTPS 调用 `POST /api/v1/ingest/upload`，附带 `meta.json`（契约见 [contracts/ingest-meta.schema.json](../contracts/ingest-meta.schema.json)）；断网先存独立目录 `outbox/`，联网流式续传，校验成功后按策略清理缓存。
+2. **本机控制面**：一期已暴露本机 CLI 与 Unix Socket 控录（`status` / `start` / `stop` / `blacklist` / `outbox`），与历史记忆库解耦。
 
 ### ② 统一音频收件箱（`apps/server` Ingest 模块，Go）
 
@@ -75,7 +77,7 @@ flowchart TD
 
 #### 为什么一台 1C1G / 2C2G 便宜 VPS 就能轻松跑稳？
 * **零本地神经网络推理**：ASR、说话人分离、Embedding、LLM 全部外包给云端按量计费 API，Go 服务端几乎只做网络 I/O 和 JSON 编排（仅在云端 ASR 不支持立体声输入时，调系统 `ffmpeg` 做秒级左右声道拆分）。
-* **零独立向量数据库**：按个人重度使用（每天 3 小时、一年 1000 小时）估算，全年仅约 **3 万 ~ 5 万个语义块**。512 维向量（float32 或 int8 量化）仅占 **25~100 MB** 内存。Go 直接从 SQLite 加载（或按时间/来源 SQL 预过滤后）在内存做余弦相似度扫描，耗时 **5~15 ms**，完全不需要部署 PostgreSQL、Milvus、Qdrant 或 Redis。
+* **零独立向量数据库**：按个人重度使用（每天 3 小时、一年 1000 小时）估算，全年仅约 **3 万 ~ 5 万个语义块**。Go 直接从 SQLite 加载（先按时间/来源 SQL 预过滤，再做 int8 粗排 + float32 精确余弦重排）。实测 50,000 条 512 维 float32 向量基准集检索 p95 延迟 **5.58 ms**、峰值 RSS **85.05 MB**，服务空载 RSS **19.36 MB**，完全不需要部署 PostgreSQL、Milvus、Qdrant 或 Redis。
 * **统计指标结构化落表**：
   * **时间与来源统计**：按日/周/月汇总总录音时长、会议场次、各渠道占比（腾讯会议 / 飞书 / 钉钉 / 线下导入）。
   * **说话人统计**：每场会里本人发言时长与占比、对方发言时长、互动轮次。
@@ -96,7 +98,7 @@ flowchart TD
 
 | 模块 | 直接复用组件 | 自己写的核心部分 |
 |---|---|---|
-| **电脑内录器 (`apps/recorder`, Rust)** | `cidre` (MIT)、`wasapi-rs` (MIT)、`cpal` 2026-06+ (Apache-2.0)、`Opus` (BSD) | 双轨采集封装、进程黑名单、macOS 蓝牙断流 Watchdog & 采样率防护、Windows 通信流自动降级、国内会议进程检测 + 10 秒预录、60 秒切片与断网上传队列 |
+| **电脑内录器 (`apps/recorder`, Rust)** | `cidre` (MIT)、`cpal` (Apache-2.0)、`ringbuf` (MIT/Apache-2.0)、`rubato` (MIT)；二期计划 `wasapi-rs` (MIT)、`Opus` (BSD) | 双轨采集封装、进程黑名单、macOS 蓝牙断流 Watchdog & 采样率防护、三层进程归户、国内会议进程检测 + 10 秒预录、60 秒切片与断网上传队列；二期补 Windows 通信流自动降级 |
 | **服务端与接入层 (`apps/server`, Go)** | 纯 Go SQLite（`modernc.org/sqlite`，BSD/MIT，含 FTS5）、官方 Go MCP SDK（MIT）、系统 `ffmpeg`（仅 CLI 进程调用拆声道，不静态链接） | HTTP/目录收件箱与哈希幂等、跨设备时间轴合并、可插拔云端 ASR/LLM/Embedding Provider 接口、统计聚合、SQLite + 内存余弦混合检索、MCP/CLI/草稿审核流、极薄管理页 |
 | **可选本地推理端 (`apps/local-infer`, Python/ONNX)** | `sherpa-onnx` (Apache-2.0)、`ONNX Runtime` (MIT)、`Silero VAD` (MIT)、`3D-Speaker CAM++ / ERes2Net` (Apache-2.0) | 无状态音频推理节点（Pull 队列客户端、VAD 有效语音过滤、声纹向量提取与质量打分） |
 | **Agent Skill (`packages/skill`)** | Markdown 规范 | `SKILL.md` 工具使用守则与引用规范 |

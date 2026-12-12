@@ -1,13 +1,82 @@
 # apps/recorder（Rust 电脑极简双轨内录器）
 
-> 待初始化 Crate。核心定位：**只采集、切片、上传，不做转写/LLM/搜索。**
+核心定位：**只采集、切片、上传，不做转写、LLM、数据库或搜索。**
 
-## 核心职责
-1. **双轨黑名单采集**：左声道 = 本地麦克风（`[我]`），右声道 = 远端系统声音（黑名单排除音乐/视频软件）。
-2. **平台原生后端**：
-   * macOS ≥ 14.4：CoreAudio Process Tap（`cidre`），非沙盒 + Developer ID 公证，禁同进程 VPIO，配 AirPods 断流 Watchdog 与采样率防护。
-   * Windows：Process Loopback（`wasapi-rs`）为主 + `AudioCategory_Communications` 静默时自动降级设备级 Loopback；采麦用 `cpal` 2026-06+ 修复版，禁 `AUTOCONVERTPCM`。
-3. **会议感知与防丢**：检测国内外主流会议软件（腾讯会议/飞书/钉钉/企业微信/微信/Zoom/Teams/浏览器），带 10 秒内存预录与 60 秒切片落盘（WAV / 48 kbps 立体声 Opus）。
-4. **断网续传**：按 [contracts/ingest-meta.schema.json](../../contracts/ingest-meta.schema.json) 上传至 `apps/server` 的 `POST /api/v1/ingest/upload`（或本地同步目录）。
+- **当前状态**：macOS（≥ 14.4）一期功能已完成并实机验证（含 AirPods 4 HFP 切换）。Windows 采集端（`wasapi-rs`）与 Opus 编码压缩留到二期。
 
-动工前请先通读 [docs/research/desktop-meeting-audio-capture/report.md](../../docs/research/desktop-meeting-audio-capture/report.md) 与 [verify.md](../../docs/research/desktop-meeting-audio-capture/verify.md)。
+## 已实现能力（macOS）
+
+1. **物理双轨内录**：左声道 = 本地麦克风（`[我]`），右声道 = 系统远端声音（CoreAudio Process Tap，`cidre`，非沙盒、禁同进程 VPIO、停录销毁 Tap 熄灭菜单栏紫灯）。
+2. **AirPods / 蓝牙 HFP 自愈**：独立 SPSC 无锁环形缓冲、基于 `mSampleTime`/`mHostTime` 的采样率追踪、`rubato` 抗混叠重采样、单调墙钟补零防错位、1.5 秒防抖断流/全零 Watchdog（新 UUID 重建 Tap，期间本地麦不中断）。实机验证默认关闭 `kAudioSubTapDriftCompensationKey`。
+3. **三层进程归户、黑名单与会议感知**：默认全局系统内录 + 娱乐进程黑名单排除（屏蔽音乐/视频播放器），支持国内及海外会议软件（腾讯会议、飞书、钉钉、企业微信、微信语音、Zoom、Teams、FaceTime、浏览器）加权检测与 10 秒纯内存预录（≤ 4 MB）。
+4. **防断电切片与离线续传**：每 60 秒切片落盘（`fsync`），异常退出重启自动恢复封存为单文件 WAV 与符合 [contracts/ingest-meta.schema.json](../../contracts/ingest-meta.schema.json) 的 `meta.json`（含 SHA-256），按会话独立目录落入 `outbox/` 并流式上传至 `POST /api/v1/ingest/upload`。
+5. **本机控制面**：支持常驻 `daemon` 与 Unix Socket 控制（`status` / `start` / `stop` / `blacklist` / `outbox`）。
+
+## 环境与打包
+
+macOS 要求系统版本 ≥ 14.4，并已安装 Rust `stable` 工具链。因为系统音频捕获权限（`kTCCServiceAudioCapture`）需要带 `Info.plist` 的 `.app` 包才能触发授权弹窗，日常录制请使用打包脚本生成的 `HeardRecorder.app`：
+
+```bash
+./apps/recorder/scripts/bundle-macos-app.sh
+```
+
+默认使用 ad-hoc 签名（`CODESIGN_IDENTITY="-"`），产物输出到 `apps/recorder/target/macos/HeardRecorder.app`。对外分发或避免每次重新编译重弹权限时，可传入自己的签名身份：
+
+```bash
+CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./apps/recorder/scripts/bundle-macos-app.sh
+```
+
+## 常用命令
+
+以下示例用 `REC` 指代打包后的二进制路径：
+
+```bash
+REC=./apps/recorder/target/macos/HeardRecorder.app/Contents/MacOS/heard-recorder
+```
+
+1. **查看音频设备与检测活跃会议（不触发系统录音权限弹窗）**：
+
+```bash
+$REC devices
+$REC detect
+$REC detect --watch
+```
+
+2. **单次实录双轨 WAV（首次运行通过 `open` 启动 `.app` 以弹出系统权限授权）**：
+
+```bash
+open -W -n ./apps/recorder/target/macos/HeardRecorder.app \
+  --args record --output /tmp/heard-test.wav --duration 30
+```
+
+3. **开启自动会议感知 + 10 秒预录 + 60 秒防断电切片并上传到服务端**：
+
+```bash
+open -W -n ./apps/recorder/target/macos/HeardRecorder.app \
+  --args daemon \
+  --auto-detect \
+  --server-url http://127.0.0.1:8080 \
+  --auth-token replace-with-strong-secret
+```
+
+4. **本机控录、黑名单与离线队列管理**（向运行中的 `daemon` 发令或直接查看本地队列）：
+
+```bash
+$REC status --json
+$REC start --title-hint "产品周会" --tag 周会
+$REC stop
+$REC blacklist get
+$REC blacklist add com.netease.163music
+$REC outbox list
+$REC outbox flush --server-url http://127.0.0.1:8080 --auth-token replace-with-strong-secret
+```
+
+## 测试与开发
+
+```bash
+cd apps/recorder
+cargo test
+cargo clippy --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks
+```
+
+底层机制、蓝牙耳机深坑与 Windows 二期设计依据见 [docs/research/desktop-meeting-audio-capture/report.md](../../docs/research/desktop-meeting-audio-capture/report.md) 与 [verify.md](../../docs/research/desktop-meeting-audio-capture/verify.md)。

@@ -2,7 +2,7 @@
 
 `heard` 是一套**个人全场景语音记忆系统**：用极简电脑双轨内录器采集会议声音，经由统一音频收件箱汇聚到轻量 Go 服务端完成云端转写、说话人归类、统计分析与 AI 纪要，最终通过 MCP / CLI / SDK + `SKILL.md` 开放给个人 AI 使用。
 
-> **新会话交接必读**：本项目从 `/Users/dur/code/airpods-record` 的路线 B 方案独立拆出（不含硬件录音豆研发）。开始设计或写代码前，请先阅读 [docs/background-handoff.md](docs/background-handoff.md) 和 [docs/architecture.md](docs/architecture.md)。
+> **项目阶段与交接必读**：本项目从 `/Users/dur/code/airpods-record` 的路线 B 方案独立拆出（不含硬件录音豆研发）。**一期（macOS `apps/recorder` 与完整 Go `apps/server`）已全部落地**；Windows 端采集器、Opus 编码压缩与可选 `apps/local-infer` 留到二期。开始修改代码前，请先阅读 [docs/architecture.md](docs/architecture.md) 与 [docs/background-handoff.md](docs/background-handoff.md)。
 
 ---
 
@@ -24,10 +24,10 @@
 ## 2. 技术栈约定
 
 - **本地电脑采集端 (`apps/recorder`)**：**Rust**
-  - macOS 系统内录：`cidre`（MIT，CoreAudio Process Tap）
-  - Windows 进程内录：`wasapi-rs`（MIT）
-  - 本地麦克风：`cpal`（Apache-2.0，Windows 必须使用 2026-06+ 修复版）
-  - 音频切片压缩：`Opus`（BSD）或无损 WAV（避开 LGPL 的 MP3 编码器）
+  - macOS 系统内录：`cidre`（MIT，CoreAudio Process Tap），搭配 `ringbuf`（SPSC 无锁缓冲）与 `rubato`（MIT，动态抗混叠重采样）
+  - 本地麦克风：`cpal`（Apache-2.0，二期 Windows 端必须使用 2026-06+ 修复版）
+  - 二期 Windows 进程内录：`wasapi-rs`（MIT）
+  - 音频切片封装：一期无损 WAV（二期可选 `Opus`（BSD），避开 LGPL 的 MP3 编码器）
 - **服务端 & AI 接入层 (`apps/server`)**：**Go**
   - 单文件 SQLite（优先纯 Go `modernc.org/sqlite` 避免跨平台 CGO 负担，确认启用 FTS5）
   - 可选依赖系统 `ffmpeg` 用于立体声拆单声道/轻量转码

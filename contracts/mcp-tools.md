@@ -1,9 +1,9 @@
-# MCP 工具契约草案（`heard`）
+# MCP 工具契约（`heard`）
 
-所有工具均由 `apps/server`（Go）统一提供，同时支持：
-* **本机部署**：`stdio` MCP
-* **云服务器部署**：`Streamable HTTP` MCP（Bearer Token 鉴权）
-* **CLI 同名能力**：`heard <subcommand> --json` 复用同一套 Service 逻辑
+以下 8 个记忆与统计工具已由 `apps/server`（Go）统一实现，复用同一套 Service 逻辑并同时支持：
+* **本机部署**：`heard mcp stdio`（`stdio` MCP）
+* **云服务器部署**：`POST /mcp`（`Streamable HTTP` MCP，Bearer Token 鉴权）
+* **CLI 同名能力**：`heard <subcommand> --json`
 
 ---
 
@@ -22,7 +22,9 @@
 
 ---
 
-## 二、可选本机控录工具（`apps/recorder` 本地暴露，不混入云端中心）
+## 二、本机控录能力（`apps/recorder` 本地暴露，不混入云端中心）
+
+> **实现状态**：一期已通过 `heard-recorder` CLI + 本地 Unix Socket（`status`、`start`、`stop`、`blacklist get/set/add/remove`、`outbox list/flush`）提供同等控录能力；是否再封装为本机 MCP 工具留待二期按需决定。
 
 | 工具名 | 用途 | 关键输入参数 |
 |---|---|---|
