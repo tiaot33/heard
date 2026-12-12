@@ -96,7 +96,7 @@ func BuildSemanticChunks(sessionID string, segments []db.TranscriptSegment, minR
 	}
 
 	for _, seg := range segments {
-		text := strings.TrimSpace(seg.Text)
+		text := strings.TrimSpace(seg.EffectiveText())
 		if text == "" {
 			continue
 		}

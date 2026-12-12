@@ -706,3 +706,207 @@ func TestPerfHotwordsLoadAndFormat500Latency(t *testing.T) {
 		t.Fatalf("performance gate FAILED: p95 %v > 2ms", p95)
 	}
 }
+
+type fakeCorrector struct {
+	fn func(context.Context, provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error)
+}
+
+func (f fakeCorrector) CorrectTranscript(ctx context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+	return f.fn(ctx, req)
+}
+
+func TestWorkerCorrectionRetrySkipAndEffectiveDownstream(t *testing.T) {
+	ctx := t.Context()
+	store, dataDir, ing := setupPipelineTestEnv(t, "mono_mixed", "", nil)
+
+	var (
+		asrCalls        atomic.Int32
+		correctCalls    atomic.Int32
+		llmCalls        atomic.Int32
+		gotHotwords     []string
+		summarySawFixed bool
+	)
+	rawLine0 := "我们今天参考飞数妙计的交互方案。"
+	rawLine1 := "桌面壳子准备采用太瑞框架实现。"
+
+	now := time.Date(2026, 12, 12, 11, 0, 0, 0, time.UTC)
+	worker, err := NewWorker(WorkerConfig{
+		Store:   store,
+		DataDir: dataDir,
+		ASR: fakeASR{fn: func(context.Context, provider.ASRRequest) ([]provider.ASRSegment, error) {
+			asrCalls.Add(1)
+			return []provider.ASRSegment{
+				{StartMs: 0, EndMs: 4000, Speaker: "spk_0", Text: rawLine0, Confidence: 0.95},
+				{StartMs: 4500, EndMs: 9000, Speaker: "spk_1", Text: rawLine1, Confidence: 0.96},
+			}, nil
+		}},
+		Corrector: fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+			correctCalls.Add(1)
+			gotHotwords = append([]string(nil), req.Hotwords...)
+			return provider.CorrectTranscriptResult{
+				Edits: []provider.CorrectionEdit{
+					{Seq: 0, From: "飞数妙计", To: "飞书妙记"},
+					{Seq: 1, From: "太瑞", To: "Tauri"},
+				},
+			}, nil
+		}},
+		LoadHotwords: func(context.Context) ([]string, error) {
+			return []string{"飞书妙记", "Tauri"}, nil
+		},
+		LLM: fakeLLM{fn: func(_ context.Context, req provider.SummarizeRequest) (provider.SummarizeResult, error) {
+			if llmCalls.Add(1) == 1 {
+				return provider.SummarizeResult{}, &provider.APIError{Provider: "openai_compat_llm", StatusCode: http.StatusServiceUnavailable, Body: "temporary"}
+			}
+			for _, line := range req.Lines {
+				if strings.Contains(line.Text, "飞书妙记") {
+					summarySawFixed = true
+				}
+			}
+			return provider.SummarizeResult{Summary: "讨论了飞书妙记和 Tauri 的桌面端方案。"}, nil
+		}},
+		BaseBackoff: time.Second,
+		MaxBackoff:  5 * time.Second,
+		Now:         func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	processed, err := worker.ProcessNext(ctx)
+	if !processed || err == nil {
+		t.Fatalf("attempt 1 = (%v, %v), want retryable LLM failure", processed, err)
+	}
+	if asrCalls.Load() != 1 || correctCalls.Load() != 1 {
+		t.Fatalf("after attempt 1: asr=%d correct=%d, want (1, 1)", asrCalls.Load(), correctCalls.Load())
+	}
+	if len(gotHotwords) != 2 || gotHotwords[0] != "飞书妙记" || gotHotwords[1] != "Tauri" {
+		t.Fatalf("hotwords passed to corrector = %v", gotHotwords)
+	}
+	assetAfter1, err := store.GetAudioAsset(ctx, ing.AssetID)
+	if err != nil || !assetAfter1.ASRDone || !assetAfter1.CorrectionDone {
+		t.Fatalf("asset after attempt 1 = (%+v, %v), want asr_done=true correction_done=true", assetAfter1, err)
+	}
+
+	// Advance clock past backoff and retry: both ASR and correction must be skipped.
+	now = now.Add(2 * time.Second)
+	processed, err = worker.ProcessNext(ctx)
+	if !processed || err != nil {
+		t.Fatalf("attempt 2 = (%v, %v), want (true, nil)", processed, err)
+	}
+	if asrCalls.Load() != 1 || correctCalls.Load() != 1 || llmCalls.Load() != 2 {
+		t.Fatalf("after attempt 2: asr=%d correct=%d llm=%d, want (1, 1, 2)", asrCalls.Load(), correctCalls.Load(), llmCalls.Load())
+	}
+	if !summarySawFixed {
+		t.Fatal("expected summarize request to receive corrected effective text")
+	}
+
+	segs, err := store.ListTranscriptSegments(ctx, ing.SessionID)
+	if err != nil || len(segs) != 2 {
+		t.Fatalf("ListTranscriptSegments = (%d, %v)", len(segs), err)
+	}
+	if segs[0].Text != rawLine0 || segs[1].Text != rawLine1 {
+		t.Fatalf("raw transcript_segments.text mutated: %+v", segs)
+	}
+	if segs[0].CorrectedText != "我们今天参考飞书妙记的交互方案。" || segs[1].CorrectedText != "桌面壳子准备采用Tauri框架实现。" {
+		t.Fatalf("unexpected corrected_text: %+v", segs)
+	}
+
+	chunks, err := store.ListSemanticChunks(ctx, ing.SessionID)
+	if err != nil || len(chunks) == 0 {
+		t.Fatalf("ListSemanticChunks = (%d, %v)", len(chunks), err)
+	}
+	if !strings.Contains(chunks[0].Text, "飞书妙记") || !strings.Contains(chunks[0].Text, "Tauri") {
+		t.Fatalf("semantic chunk did not use effective corrected text: %q", chunks[0].Text)
+	}
+}
+
+func TestWorkerCorrectionGracefulWindowDegradationAndBoundedConcurrency(t *testing.T) {
+	ctx := t.Context()
+	store, dataDir, ing := setupPipelineTestEnv(t, "mono_mixed", "", nil)
+
+	const totalSegs = 160 // 4 windows of 40
+	asrSegs := make([]provider.ASRSegment, totalSegs)
+	for i := range totalSegs {
+		asrSegs[i] = provider.ASRSegment{
+			StartMs:    int64(i * 1000),
+			EndMs:      int64(i*1000 + 800),
+			Speaker:    "spk_0",
+			Text:       fmt.Sprintf("第%03d句讨论飞数妙计的同步方案。", i),
+			Confidence: 0.95,
+		}
+	}
+
+	var (
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+	)
+	worker, err := NewWorker(WorkerConfig{
+		Store:   store,
+		DataDir: dataDir,
+		ASR: fakeASR{fn: func(context.Context, provider.ASRRequest) ([]provider.ASRSegment, error) {
+			return asrSegs, nil
+		}},
+		Corrector: fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+
+			firstSeq := req.Window[0].Seq
+			if firstSeq == 40 {
+				return provider.CorrectTranscriptResult{}, errors.New("upstream 502 on window 1")
+			}
+			return provider.CorrectTranscriptResult{
+				Edits: []provider.CorrectionEdit{
+					{Seq: firstSeq, From: "飞数妙计", To: "飞书妙记"},
+				},
+			}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	processed, err := worker.ProcessNext(ctx)
+	if !processed || err != nil {
+		t.Fatalf("ProcessNext = (%v, %v), want (true, nil) with graceful degradation", processed, err)
+	}
+
+	if peak := maxInFlight.Load(); peak > DefaultCorrectionConcurrency {
+		t.Fatalf("correction concurrency exceeded bound: maxInFlight=%d > %d", peak, DefaultCorrectionConcurrency)
+	}
+	if peak := maxInFlight.Load(); peak < 2 {
+		t.Fatalf("expected concurrent window execution, got maxInFlight=%d", peak)
+	}
+
+	job, err := store.GetJob(ctx, ing.JobID)
+	if err != nil || job.Status != "done" || job.Stage != "done" {
+		t.Fatalf("unexpected job state: %+v err=%v", job, err)
+	}
+	asset, err := store.GetAudioAsset(ctx, ing.AssetID)
+	if err != nil || !asset.CorrectionDone {
+		t.Fatalf("expected correction_done=true after graceful degradation, got %+v err=%v", asset, err)
+	}
+
+	segs, err := store.ListTranscriptSegments(ctx, ing.SessionID)
+	if err != nil || len(segs) != totalSegs {
+		t.Fatalf("ListTranscriptSegments = (%d, %v)", len(segs), err)
+	}
+	for _, seq := range []int{0, 80, 120} {
+		if !strings.Contains(segs[seq].CorrectedText, "飞书妙记") {
+			t.Errorf("seq %d expected corrected text, got %+v", seq, segs[seq])
+		}
+		if !strings.Contains(segs[seq].Text, "飞数妙计") {
+			t.Errorf("seq %d raw text mutated: %+v", seq, segs[seq])
+		}
+	}
+	// Window 1 (seq 40..79) failed gracefully and must keep raw text without blocking completion.
+	if segs[40].CorrectedText != "" || !strings.Contains(segs[40].EffectiveText(), "飞数妙计") {
+		t.Fatalf("failed window seq 40 should stay uncorrected, got %+v", segs[40])
+	}
+}
