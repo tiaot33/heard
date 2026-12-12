@@ -1,0 +1,625 @@
+package cli
+
+import (
+	"cmp"
+	"context"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/tiaot33/heard/apps/server/internal/config"
+	"github.com/tiaot33/heard/apps/server/internal/db"
+	"github.com/tiaot33/heard/apps/server/internal/ingest"
+	"github.com/tiaot33/heard/apps/server/internal/mcp"
+	"github.com/tiaot33/heard/apps/server/internal/provider"
+	"github.com/tiaot33/heard/apps/server/internal/service"
+)
+
+const UsageText = "usage: heard <serve|mcp|search|sessions|overview|transcript|stats|ingest|job|propose-edit|drafts> [flags]"
+
+type IO struct {
+	Getenv func(string) string
+	Stdin  io.ReadCloser
+	Stdout io.Writer
+	Stderr io.Writer
+}
+
+type localFlags struct {
+	dataDir          string
+	embeddingBaseURL string
+	embeddingAPIKey  string
+	embeddingModel   string
+}
+
+func bindLocalFlags(fs *flag.FlagSet, getenv func(string) string, withEmbedding bool) *localFlags {
+	lf := &localFlags{
+		dataDir: cmp.Or(strings.TrimSpace(getenv("HEARD_DATA_DIR")), config.DefaultDataDir),
+	}
+	fs.StringVar(&lf.dataDir, "data-dir", lf.dataDir, "Data directory for SQLite DB and archives")
+	if withEmbedding {
+		lf.embeddingBaseURL = strings.TrimSpace(getenv("HEARD_EMBEDDING_BASE_URL"))
+		lf.embeddingAPIKey = strings.TrimSpace(getenv("HEARD_EMBEDDING_API_KEY"))
+		lf.embeddingModel = strings.TrimSpace(getenv("HEARD_EMBEDDING_MODEL"))
+		fs.StringVar(&lf.embeddingBaseURL, "embedding-base-url", lf.embeddingBaseURL, "Optional cloud embedding base URL")
+		fs.StringVar(&lf.embeddingAPIKey, "embedding-api-key", lf.embeddingAPIKey, "Optional cloud embedding API key")
+		fs.StringVar(&lf.embeddingModel, "embedding-model", lf.embeddingModel, "Optional cloud embedding model")
+	}
+	return lf
+}
+
+func openLocalService(ctx context.Context, lf *localFlags, needIngest bool) (*service.Service, func(), error) {
+	dataDir := strings.TrimSpace(lf.dataDir)
+	if dataDir == "" {
+		return nil, nil, errors.New("data-dir must not be empty")
+	}
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		return nil, nil, fmt.Errorf("open database: %w", err)
+	}
+	cleanup := func() {
+		_ = store.Close()
+	}
+
+	var ingestSvc *ingest.Service
+	if needIngest {
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		ingestSvc, err = ingest.NewService(store, filepath.Join(dataDir, "archive"), logger)
+		if err != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("init ingest service: %w", err)
+		}
+	}
+
+	var embedder provider.EmbeddingProvider
+	if lf.embeddingBaseURL != "" || lf.embeddingAPIKey != "" || lf.embeddingModel != "" {
+		embedder, err = provider.NewOpenAICompatEmbedding(provider.OpenAICompatEmbeddingConfig{
+			BaseURL: lf.embeddingBaseURL,
+			APIKey:  lf.embeddingAPIKey,
+			Model:   lf.embeddingModel,
+		})
+		if err != nil {
+			cleanup()
+			return nil, nil, fmt.Errorf("init embedding provider: %w", err)
+		}
+	}
+
+	svc, err := service.New(store, ingestSvc, embedder)
+	if err != nil {
+		cleanup()
+		return nil, nil, fmt.Errorf("init service: %w", err)
+	}
+	return svc, cleanup, nil
+}
+
+func Run(ctx context.Context, args []string, stdio IO) error {
+	if len(args) == 0 {
+		return errors.New(UsageText)
+	}
+	if stdio.Getenv == nil {
+		stdio.Getenv = os.Getenv
+	}
+	if stdio.Stdout == nil {
+		stdio.Stdout = os.Stdout
+	}
+	if stdio.Stderr == nil {
+		stdio.Stderr = os.Stderr
+	}
+
+	switch args[0] {
+	case "mcp":
+		return runMCP(ctx, args[1:], stdio)
+	case "search":
+		return runSearch(ctx, args[1:], stdio)
+	case "sessions":
+		return runSessions(ctx, args[1:], stdio)
+	case "overview":
+		return runOverview(ctx, args[1:], stdio)
+	case "transcript":
+		return runTranscript(ctx, args[1:], stdio)
+	case "stats":
+		return runStats(ctx, args[1:], stdio)
+	case "ingest":
+		return runIngest(ctx, args[1:], stdio)
+	case "job":
+		return runJob(ctx, args[1:], stdio)
+	case "propose-edit":
+		return runProposeEdit(ctx, args[1:], stdio)
+	case "drafts":
+		return runDrafts(ctx, args[1:], stdio)
+	default:
+		return fmt.Errorf("unknown subcommand %q (%s)", args[0], UsageText)
+	}
+}
+
+func runMCP(ctx context.Context, args []string, stdio IO) error {
+	if len(args) == 0 || args[0] != "stdio" {
+		return errors.New("usage: heard mcp stdio [--data-dir DIR]")
+	}
+	fs := flag.NewFlagSet("mcp stdio", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	lf := bindLocalFlags(fs, stdio.Getenv, true)
+	if err := parseFlagsNoPositionals(fs, args[1:]); err != nil {
+		return err
+	}
+
+	svc, cleanup, err := openLocalService(ctx, lf, true)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	if stdio.Stdin == nil || (stdio.Stdin == os.Stdin && stdio.Stdout == os.Stdout) {
+		return mcp.RunStdio(ctx, svc)
+	}
+	wc, ok := stdio.Stdout.(io.WriteCloser)
+	if !ok {
+		wc = nopWriteCloser{Writer: stdio.Stdout}
+	}
+	return mcp.RunIO(ctx, svc, stdio.Stdin, wc)
+}
+
+func runSearch(ctx context.Context, args []string, stdio IO) error {
+	fs := flag.NewFlagSet("search", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	lf := bindLocalFlags(fs, stdio.Getenv, true)
+
+	var (
+		in     service.SearchMemoriesInput
+		asJSON bool
+	)
+	fs.StringVar(&in.Query, "query", "", "Search query text")
+	fs.StringVar(&in.From, "from", "", "Optional RFC 3339 start timestamp")
+	fs.StringVar(&in.To, "to", "", "Optional RFC 3339 end timestamp")
+	fs.StringVar(&in.SourceType, "source-type", "", "Optional source type filter")
+	fs.StringVar(&in.SourceApp, "source-app", "", "Optional meeting app filter")
+	fs.StringVar(&in.Speaker, "speaker", "", "Optional speaker label or display name filter")
+	fs.IntVar(&in.Limit, "limit", 0, "Maximum results (default 10, max 100)")
+	fs.BoolVar(&asJSON, "json", false, "Output JSON")
+
+	if err := parseFlagsNoPositionals(fs, args); err != nil {
+		return err
+	}
+
+	svc, cleanup, err := openLocalService(ctx, lf, false)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	out, err := svc.SearchMemories(ctx, in)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return writeJSONOutput(stdio.Stdout, out)
+	}
+	for _, h := range out.Results {
+		fmt.Fprintf(stdio.Stdout, "%s | %s | %s | %s (%dms-%dms) [%.3f %s]\n  %s\n",
+			h.StartedAt, cmp.Or(h.Title, h.SessionID), cmp.Or(h.SourceApp, h.SourceType),
+			h.Speaker, h.StartMs, h.EndMs, h.Score, h.MatchType, h.Snippet)
+	}
+	return nil
+}
+
+func runSessions(ctx context.Context, args []string, stdio IO) error {
+	fs := flag.NewFlagSet("sessions", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	lf := bindLocalFlags(fs, stdio.Getenv, false)
+
+	var (
+		in     service.ListSessionsInput
+		asJSON bool
+	)
+	fs.StringVar(&in.From, "from", "", "Optional RFC 3339 start timestamp")
+	fs.StringVar(&in.To, "to", "", "Optional RFC 3339 end timestamp")
+	fs.StringVar(&in.SourceType, "source-type", "", "Optional source type filter")
+	fs.StringVar(&in.SourceApp, "source-app", "", "Optional meeting app filter")
+	fs.StringVar(&in.Tag, "tag", "", "Optional tag filter")
+	fs.IntVar(&in.Limit, "limit", 0, "Maximum sessions per page (default 20, max 100)")
+	fs.StringVar(&in.Cursor, "cursor", "", "Pagination cursor")
+	fs.BoolVar(&asJSON, "json", false, "Output JSON")
+
+	if err := parseFlagsNoPositionals(fs, args); err != nil {
+		return err
+	}
+
+	svc, cleanup, err := openLocalService(ctx, lf, false)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	out, err := svc.ListSessions(ctx, in)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return writeJSONOutput(stdio.Stdout, out)
+	}
+	for _, s := range out.Sessions {
+		fmt.Fprintf(stdio.Stdout, "%s\t%s\t%s\t%dms\t%s\n",
+			s.SessionID, s.StartedAt, cmp.Or(s.Title, "(untitled)"), s.DurationMs, s.Status)
+	}
+	if out.NextCursor != "" {
+		fmt.Fprintf(stdio.Stdout, "next_cursor: %s\n", out.NextCursor)
+	}
+	return nil
+}
+
+func runOverview(ctx context.Context, args []string, stdio IO) error {
+	fs := flag.NewFlagSet("overview", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	lf := bindLocalFlags(fs, stdio.Getenv, false)
+
+	var (
+		sessionID string
+		asJSON    bool
+	)
+	fs.StringVar(&sessionID, "session-id", "", "Session ID")
+	fs.BoolVar(&asJSON, "json", false, "Output JSON")
+
+	if err := parseFlagsNoPositionals(fs, args); err != nil {
+		return err
+	}
+
+	svc, cleanup, err := openLocalService(ctx, lf, false)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	out, err := svc.GetSessionOverview(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return writeJSONOutput(stdio.Stdout, out)
+	}
+	fmt.Fprintf(stdio.Stdout, "%s (%s)\nTime: %s -> %s (%dms)\nSummary: %s\nPages: %d | Pending Drafts: %d\n",
+		cmp.Or(out.Title, "(untitled)"), out.SessionID, out.StartedAt, out.EndedAt,
+		out.DurationMs, out.Summary, out.TranscriptTotalPages, out.PendingDraftsCount)
+	return nil
+}
+
+func runTranscript(ctx context.Context, args []string, stdio IO) error {
+	fs := flag.NewFlagSet("transcript", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	lf := bindLocalFlags(fs, stdio.Getenv, false)
+
+	var (
+		sessionID string
+		pageVal   int
+		fromMsVal int64
+		pageSize  int
+		asJSON    bool
+	)
+	fs.StringVar(&sessionID, "session-id", "", "Session ID")
+	fs.IntVar(&pageVal, "page", 0, "1-based page number")
+	fs.Int64Var(&fromMsVal, "from-ms", 0, "Start offset in milliseconds")
+	fs.IntVar(&pageSize, "page-size", 0, "Target runes per page (200..500, default 350)")
+	fs.BoolVar(&asJSON, "json", false, "Output JSON")
+
+	if err := parseFlagsNoPositionals(fs, args); err != nil {
+		return err
+	}
+
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	in := service.GetTranscriptPageInput{
+		SessionID: sessionID,
+		PageSize:  pageSize,
+	}
+	if setFlags["page"] {
+		in.Page = new(pageVal)
+	}
+	if setFlags["from-ms"] {
+		in.FromMs = new(fromMsVal)
+	}
+
+	svc, cleanup, err := openLocalService(ctx, lf, false)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	out, err := svc.GetTranscriptPage(ctx, in)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return writeJSONOutput(stdio.Stdout, out)
+	}
+	for _, e := range out.Entries {
+		fmt.Fprintf(stdio.Stdout, "[%dms-%dms] %s: %s\n", e.StartMs, e.EndMs, e.Speaker, e.Text)
+	}
+	return nil
+}
+
+func runStats(ctx context.Context, args []string, stdio IO) error {
+	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	lf := bindLocalFlags(fs, stdio.Getenv, false)
+
+	var (
+		in     service.GetVoiceStatsInput
+		asJSON bool
+	)
+	fs.StringVar(&in.Period, "period", "week", "Aggregation period: day, week, month, custom")
+	fs.StringVar(&in.From, "from", "", "Optional RFC 3339 start timestamp")
+	fs.StringVar(&in.To, "to", "", "Optional RFC 3339 end timestamp")
+	fs.BoolVar(&asJSON, "json", false, "Output JSON")
+
+	if err := parseFlagsNoPositionals(fs, args); err != nil {
+		return err
+	}
+
+	svc, cleanup, err := openLocalService(ctx, lf, false)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	out, err := svc.GetVoiceStats(ctx, in)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return writeJSONOutput(stdio.Stdout, out)
+	}
+	fmt.Fprintf(stdio.Stdout, "Period: %s (%s -> %s)\nSessions: %d | Duration: %dms | Self Ratio: %.2f | Turns: %d | Action Items: %d\n",
+		out.Period, out.From, out.To, out.SessionCount, out.TotalDurationMs, out.SelfTalkRatio, out.TotalTurns, out.ActionItemsTotal)
+	return nil
+}
+
+func runIngest(ctx context.Context, args []string, stdio IO) error {
+	fs := flag.NewFlagSet("ingest", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	lf := bindLocalFlags(fs, stdio.Getenv, false)
+
+	var (
+		filePath string
+		metaArg  string
+		asJSON   bool
+	)
+	fs.StringVar(&filePath, "file", "", "Path to local audio file")
+	fs.StringVar(&metaArg, "meta", "", "JSON string or @path/to/meta.json")
+	fs.BoolVar(&asJSON, "json", false, "Output JSON")
+
+	if err := parseFlagsNoPositionals(fs, args); err != nil {
+		return err
+	}
+
+	rawMeta, err := readInlineOrFileJSON(metaArg, "meta")
+	if err != nil {
+		return err
+	}
+
+	svc, cleanup, err := openLocalService(ctx, lf, true)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	out, err := svc.IngestAudioRawMeta(ctx, filePath, rawMeta)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return writeJSONOutput(stdio.Stdout, out)
+	}
+	fmt.Fprintf(stdio.Stdout, "job_id=%s session_id=%s asset_id=%s deduplicated=%v status=%s\n",
+		out.JobID, out.SessionID, out.AssetID, out.Deduplicated, out.Status)
+	return nil
+}
+
+func runJob(ctx context.Context, args []string, stdio IO) error {
+	fs := flag.NewFlagSet("job", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	lf := bindLocalFlags(fs, stdio.Getenv, false)
+
+	var (
+		jobID  string
+		asJSON bool
+	)
+	fs.StringVar(&jobID, "job-id", "", "Job ID")
+	fs.BoolVar(&asJSON, "json", false, "Output JSON")
+
+	if err := parseFlagsNoPositionals(fs, args); err != nil {
+		return err
+	}
+
+	svc, cleanup, err := openLocalService(ctx, lf, false)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	out, err := svc.GetJobStatus(ctx, jobID)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return writeJSONOutput(stdio.Stdout, out)
+	}
+	fmt.Fprintf(stdio.Stdout, "job_id=%s session_id=%s status=%s stage=%s\n",
+		out.JobID, out.SessionID, out.Status, out.Stage)
+	return nil
+}
+
+func runProposeEdit(ctx context.Context, args []string, stdio IO) error {
+	fs := flag.NewFlagSet("propose-edit", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	lf := bindLocalFlags(fs, stdio.Getenv, false)
+
+	var (
+		sessionID  string
+		editType   string
+		payloadArg string
+		reason     string
+		asJSON     bool
+	)
+	fs.StringVar(&sessionID, "session-id", "", "Session ID")
+	fs.StringVar(&editType, "edit-type", "", "Edit type: rename_speaker, update_summary, update_title, update_todos")
+	fs.StringVar(&payloadArg, "payload", "", "JSON payload string or @path/to/payload.json")
+	fs.StringVar(&reason, "reason", "", "Reason for proposed edit")
+	fs.BoolVar(&asJSON, "json", false, "Output JSON")
+
+	if err := parseFlagsNoPositionals(fs, args); err != nil {
+		return err
+	}
+
+	rawPayload, err := readInlineOrFileJSON(payloadArg, "payload")
+	if err != nil {
+		return err
+	}
+
+	svc, cleanup, err := openLocalService(ctx, lf, false)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	out, err := svc.ProposeEditRawPayload(ctx, sessionID, editType, rawPayload, reason)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return writeJSONOutput(stdio.Stdout, out)
+	}
+	fmt.Fprintf(stdio.Stdout, "draft_id=%s status=%s diff=%s\n", out.DraftID, out.Status, out.DiffPreview)
+	return nil
+}
+
+func runDrafts(ctx context.Context, args []string, stdio IO) error {
+	if len(args) == 0 {
+		return errors.New("usage: heard drafts <list|approve|reject> [flags]")
+	}
+	action := args[0]
+	fs := flag.NewFlagSet("drafts "+action, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	lf := bindLocalFlags(fs, stdio.Getenv, false)
+
+	var (
+		sessionID string
+		draftID   string
+		status    string
+		asJSON    bool
+	)
+	fs.StringVar(&sessionID, "session-id", "", "Optional session ID filter")
+	fs.StringVar(&draftID, "draft-id", "", "Draft ID")
+	fs.StringVar(&status, "status", "", "Optional status filter (pending_review, approved, rejected)")
+	fs.BoolVar(&asJSON, "json", false, "Output JSON")
+
+	if err := parseFlagsNoPositionals(fs, args[1:]); err != nil {
+		return err
+	}
+
+	svc, cleanup, err := openLocalService(ctx, lf, false)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	switch action {
+	case "list":
+		items, err := svc.ListDrafts(ctx, service.ListDraftsInput{
+			SessionID: sessionID,
+			Status:    status,
+		})
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return writeJSONOutput(stdio.Stdout, map[string]any{"drafts": items})
+		}
+		for _, d := range items {
+			fmt.Fprintf(stdio.Stdout, "%s\t%s\t%s\t%s\t%s\n",
+				d.DraftID, d.SessionID, d.EditType, d.Status, d.DiffPreview)
+		}
+		return nil
+
+	case "approve":
+		item, err := svc.ApproveDraft(ctx, draftID)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return writeJSONOutput(stdio.Stdout, item)
+		}
+		fmt.Fprintf(stdio.Stdout, "approved draft %s (%s)\n", item.DraftID, item.DiffPreview)
+		return nil
+
+	case "reject":
+		item, err := svc.RejectDraft(ctx, draftID)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return writeJSONOutput(stdio.Stdout, item)
+		}
+		fmt.Fprintf(stdio.Stdout, "rejected draft %s (%s)\n", item.DraftID, item.DiffPreview)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown drafts action %q (expected list, approve, or reject)", action)
+	}
+}
+
+func parseFlagsNoPositionals(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("parse flags: %w", err)
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	return nil
+}
+
+func readInlineOrFileJSON(arg, fieldName string) ([]byte, error) {
+	trimmed := strings.TrimSpace(arg)
+	if trimmed == "" {
+		return nil, fmt.Errorf("--%s is required", fieldName)
+	}
+	if path, ok := strings.CutPrefix(trimmed, "@"); ok {
+		b, err := os.ReadFile(strings.TrimSpace(path))
+		if err != nil {
+			return nil, fmt.Errorf("read --%s file: %w", fieldName, err)
+		}
+		return b, nil
+	}
+	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
+		if info, err := os.Stat(trimmed); err == nil && info.Mode().IsRegular() {
+			b, readErr := os.ReadFile(trimmed)
+			if readErr != nil {
+				return nil, fmt.Errorf("read --%s file: %w", fieldName, readErr)
+			}
+			return b, nil
+		}
+	}
+	return []byte(trimmed), nil
+}
+
+func writeJSONOutput(w io.Writer, v any) error {
+	b, err := json.Marshal(v, jsontext.WithIndent("  "))
+	if err != nil {
+		return fmt.Errorf("marshal json output: %w", err)
+	}
+	if _, err := w.Write(append(b, '\n')); err != nil {
+		return fmt.Errorf("write json output: %w", err)
+	}
+	return nil
+}
+
+type nopWriteCloser struct {
+	io.Writer
+}
+
+func (nopWriteCloser) Close() error { return nil }

@@ -1,0 +1,331 @@
+package search
+
+import (
+	"context"
+	"math"
+	"path/filepath"
+	"testing"
+
+	"github.com/tiaot33/heard/apps/server/internal/db"
+	"github.com/tiaot33/heard/apps/server/internal/pipeline"
+	"github.com/tiaot33/heard/apps/server/internal/provider"
+)
+
+type stubEmbedder struct {
+	fn func(ctx context.Context, texts []string) (provider.EmbeddingResult, error)
+}
+
+func (s stubEmbedder) Embed(ctx context.Context, texts []string) (provider.EmbeddingResult, error) {
+	return s.fn(ctx, texts)
+}
+
+func seedSearchDB(t *testing.T) *db.Store {
+	t.Helper()
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	w := store.Writer()
+	if _, err := w.ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES
+			('s1', 'Q4 报价评审会', 'desktop_macos', 'tencent_meeting', '2026-12-01T10:00:00Z', '2026-12-01T11:00:00Z', 3600000, 'done', '2026-12-01T11:00:00Z', '2026-12-01T11:00:00Z'),
+			('s2', '产品路线图对齐', 'desktop_windows', 'feishu', '2026-12-10T09:00:00Z', '2026-12-10T10:00:00Z', 3600000, 'done', '2026-12-10T10:00:00Z', '2026-12-10T10:00:00Z')
+	`); err != nil {
+		t.Fatalf("insert sessions: %v", err)
+	}
+
+	if _, err := w.ExecContext(ctx, `
+		INSERT INTO session_speakers (session_id, speaker_label, display_name, talk_duration_ms, turn_count, talk_ratio, updated_at)
+		VALUES
+			('s1', '[我]', '我', 1800000, 10, 0.5, '2026-12-01T11:00:00Z'),
+			('s1', 'spk_1', '张三', 1800000, 10, 0.5, '2026-12-01T11:00:00Z'),
+			('s2', '[我]', '我', 1200000, 5, 0.4, '2026-12-10T10:00:00Z'),
+			('s2', 'spk_1', '李四', 1800000, 8, 0.6, '2026-12-10T10:00:00Z')
+	`); err != nil {
+		t.Fatalf("insert session_speakers: %v", err)
+	}
+
+	if _, err := w.ExecContext(ctx, `
+		INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+		VALUES
+			('s1', 0, '[我]', 'left', 1000, 5000, '今天我们重点讨论年度采购报价方案，先确认硬件成本。', 0.95, '2026-12-01T11:00:00Z'),
+			('s1', 1, 'spk_1', 'right', 6000, 12000, '收到，我这边把最终报价压缩到了十二万以内，支持分期付款。', 0.94, '2026-12-01T11:00:00Z'),
+			('s1', 2, 'spk_1', 'right', 13000, 18000, '特殊字符测试：foo "bar" OR NOT:baz-qux* (ok) 100%_check。', 0.92, '2026-12-01T11:00:00Z'),
+			('s2', 0, '[我]', 'left', 2000, 7000, 'OK 下周上线单文件 SQLite 语义记忆检索模块。', 0.96, '2026-12-10T10:00:00Z'),
+			('s2', 1, 'spk_1', 'right', 8000, 15000, '我们在低配云主机上跑纯 Go 余弦相似度扫描非常稳。', 0.95, '2026-12-10T10:00:00Z')
+	`); err != nil {
+		t.Fatalf("insert transcript_segments: %v", err)
+	}
+
+	vecPricing := pipeline.EncodeFloat32Blob([]float32{1, 0, 0, 0})
+	vecBudget := pipeline.EncodeFloat32Blob([]float32{0.9, 0.4, 0, 0})
+	vecTech := pipeline.EncodeFloat32Blob([]float32{0, 0, 1, 0})
+
+	if _, err := w.ExecContext(ctx, `
+		INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, embedding_model, embedding_dim, embedding_blob, created_at)
+		VALUES
+			('c1', 's1', 0, 5500, 12500, '["spk_1"]', 'spk_1: 收到，我这边把最终报价压缩到了十二万以内，支持分期付款。', 'test-emb', 4, ?, '2026-12-01T11:00:00Z'),
+			('c2', 's1', 1, 20000, 26000, '["[我]","spk_1"]', '[我]: 合同商务条款和预算上限下周敲定。', 'test-emb', 4, ?, '2026-12-01T11:00:00Z'),
+			('c3', 's2', 0, 2000, 15000, '["[我]","spk_1"]', 'spk_1: 我们在低配云主机上跑纯 Go 余弦相似度扫描非常稳。', 'test-emb', 4, ?, '2026-12-10T10:00:00Z')
+	`, vecPricing, vecBudget, vecTech); err != nil {
+		t.Fatalf("insert semantic_chunks: %v", err)
+	}
+
+	return store
+}
+
+func TestSearchFTS5AndShortQueryLikeFallback(t *testing.T) {
+	ctx := t.Context()
+	store := seedSearchDB(t)
+	searcher := NewSearcher(store, nil)
+
+	// 3+ rune Chinese FTS5 trigram match
+	hits, err := searcher.Search(ctx, Query{Query: "报价方案"})
+	if err != nil {
+		t.Fatalf("Search 报价方案: %v", err)
+	}
+	if len(hits) != 1 || hits[0].SessionID != "s1" || hits[0].MatchType != "fts" || hits[0].Speaker != "我" || hits[0].SpeakerLabel != "[我]" {
+		t.Fatalf("unexpected FTS5 hits: %+v", hits)
+	}
+
+	// 2-rune Chinese LIKE fallback ("报价")
+	hits2, err := searcher.Search(ctx, Query{Query: "报价"})
+	if err != nil {
+		t.Fatalf("Search 报价: %v", err)
+	}
+	if len(hits2) != 2 {
+		t.Fatalf("expected 2 LIKE hits for 报价, got %d: %+v", len(hits2), hits2)
+	}
+
+	// 2-rune ASCII LIKE fallback ("OK" matches both s2 "OK" and s1 "(ok)" case-insensitively)
+	hitsOK, err := searcher.Search(ctx, Query{Query: "OK"})
+	if err != nil {
+		t.Fatalf("Search OK: %v", err)
+	}
+	if len(hitsOK) != 2 || hitsOK[0].SessionID != "s2" {
+		t.Fatalf("expected 2 LIKE hits for OK with s2 first, got %+v", hitsOK)
+	}
+
+	// FTS5 special characters must never fail with syntax errors
+	for _, tricky := range []string{
+		`foo "bar" OR NOT:baz-qux*`,
+		`100%_check`,
+		`"unterminated`,
+		`a-b:c (d) ^e +f`,
+		`OR NOT AND NEAR`,
+	} {
+		if _, err := searcher.Search(ctx, Query{Query: tricky}); err != nil {
+			t.Fatalf("tricky query %q returned error: %v", tricky, err)
+		}
+	}
+
+	// Verify literal match of LIKE wildcard chars % and _
+	wildHits, err := searcher.Search(ctx, Query{Query: `100%_check`})
+	if err != nil {
+		t.Fatalf("wildcard search: %v", err)
+	}
+	if len(wildHits) != 1 || wildHits[0].StartMs != 13000 {
+		t.Fatalf("expected 1 match for 100%%_check, got %+v", wildHits)
+	}
+}
+
+func TestHybridFusionAndSQLPreFilters(t *testing.T) {
+	ctx := t.Context()
+	store := seedSearchDB(t)
+
+	emb := stubEmbedder{
+		fn: func(_ context.Context, _ []string) (provider.EmbeddingResult, error) {
+			return provider.EmbeddingResult{
+				Model:   "test-emb",
+				Dim:     4,
+				Vectors: [][]float32{{1, 0, 0, 0}},
+			}, nil
+		},
+	}
+	searcher := NewSearcher(store, emb)
+
+	// Query "分期付款" hits segment (6000..12000) via FTS AND chunk c1 (5500..12500) via semantic -> hybrid top #1
+	// Chunk c2 (20000..26000) has cosine ~0.91 -> semantic #2
+	hits, err := searcher.Search(ctx, Query{Query: "分期付款"})
+	if err != nil {
+		t.Fatalf("hybrid Search: %v", err)
+	}
+	if len(hits) != 2 {
+		t.Fatalf("expected 2 fused hits, got %d: %+v", len(hits), hits)
+	}
+	if hits[0].MatchType != "hybrid" || hits[0].Speaker != "张三" || hits[0].SpeakerLabel != "spk_1" {
+		t.Fatalf("expected rank-1 hybrid hit by 张三, got %+v", hits[0])
+	}
+	if hits[1].MatchType != "semantic" || hits[1].StartMs != 20000 {
+		t.Fatalf("expected rank-2 semantic hit c2, got %+v", hits[1])
+	}
+	if hits[0].Score <= hits[1].Score {
+		t.Fatalf("expected hybrid score (%f) > semantic-only score (%f)", hits[0].Score, hits[1].Score)
+	}
+
+	// Speaker filter by confirmed display_name ("张三")
+	byName, err := searcher.Search(ctx, Query{Query: "报价", Speaker: "张三"})
+	if err != nil {
+		t.Fatalf("speaker display_name filter: %v", err)
+	}
+	if len(byName) == 0 {
+		t.Fatalf("expected hits for speaker 张三")
+	}
+	for _, h := range byName {
+		if h.Speaker != "张三" && h.SpeakerLabel != "spk_1" {
+			t.Fatalf("unexpected speaker in filtered hit: %+v", h)
+		}
+	}
+
+	// Self speaker filter works with both "我" and "[我]"
+	for _, selfQuery := range []string{"我", "[我]"} {
+		selfHits, err := searcher.Search(ctx, Query{Query: "报价", Speaker: selfQuery})
+		if err != nil {
+			t.Fatalf("self speaker filter %q: %v", selfQuery, err)
+		}
+		if len(selfHits) == 0 {
+			t.Fatalf("expected hits for self speaker %q", selfQuery)
+		}
+		for _, h := range selfHits {
+			if h.SpeakerLabel != "[我]" {
+				t.Fatalf("expected [我] for self query %q, got %+v", selfQuery, h)
+			}
+		}
+	}
+
+	// Time + source_type + source_app filters exclude s1 and keep s2
+	techEmb := stubEmbedder{
+		fn: func(_ context.Context, _ []string) (provider.EmbeddingResult, error) {
+			return provider.EmbeddingResult{
+				Model:   "test-emb",
+				Dim:     4,
+				Vectors: [][]float32{{0, 0, 1, 0}},
+			}, nil
+		},
+	}
+	searcher2 := NewSearcher(store, techEmb)
+	filtered, err := searcher2.Search(ctx, Query{
+		Query:      "余弦相似度",
+		From:       "2026-12-05T00:00:00Z",
+		To:         "2026-12-15T00:00:00Z",
+		SourceType: "desktop_windows",
+		SourceApp:  "feishu",
+		Speaker:    "李四",
+	})
+	if err != nil {
+		t.Fatalf("combined filter search: %v", err)
+	}
+	if len(filtered) != 1 || filtered[0].SessionID != "s2" || filtered[0].MatchType != "hybrid" {
+		t.Fatalf("unexpected combined filter result: %+v", filtered)
+	}
+}
+
+func TestCosineSimilarityNormalizedBlob(t *testing.T) {
+	qNorm, ok := normalizeFloat32([]float32{3, 4, 0, 0})
+	if !ok {
+		t.Fatal("normalizeFloat32 failed")
+	}
+	blob := pipeline.EncodeFloat32Blob([]float32{6, 8, 0, 0})
+	sim, ok := CosineSimilarityNormalizedBlob(qNorm, blob)
+	if !ok || math.Abs(sim-1.0) > 1e-6 {
+		t.Fatalf("CosineSimilarityNormalizedBlob = (%v, %v), want (~1.0, true)", sim, ok)
+	}
+}
+
+func TestVectorIndexRefreshesOnSpeakerRenameAndNewChunks(t *testing.T) {
+	ctx := t.Context()
+	store := seedSearchDB(t)
+	emb := stubEmbedder{
+		fn: func(_ context.Context, _ []string) (provider.EmbeddingResult, error) {
+			return provider.EmbeddingResult{
+				Model:   "test-emb",
+				Dim:     4,
+				Vectors: [][]float32{{0, 1, 0, 0}},
+			}, nil
+		},
+	}
+	searcher := NewSearcher(store, emb)
+
+	// Warm index first
+	if _, err := searcher.Search(ctx, Query{Query: "测试语义"}); err != nil {
+		t.Fatalf("initial search: %v", err)
+	}
+
+	// Rename speaker in DB and insert a new chunk aligned with (0,1,0,0)
+	if _, err := store.Writer().ExecContext(ctx, `
+		UPDATE session_speakers SET display_name = '王五', updated_at = '2026-12-12T12:00:00Z'
+		WHERE session_id = 's1' AND speaker_label = 'spk_1'
+	`); err != nil {
+		t.Fatalf("rename speaker: %v", err)
+	}
+	blob := pipeline.EncodeFloat32Blob([]float32{0, 1, 0, 0})
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, embedding_model, embedding_dim, embedding_blob, created_at)
+		VALUES ('c4', 's1', 2, 30000, 35000, '["spk_1"]', '王五补充的新议题', 'test-emb', 4, ?, '2026-12-12T12:00:00Z')
+	`, blob); err != nil {
+		t.Fatalf("insert new chunk: %v", err)
+	}
+
+	hits, err := searcher.Search(ctx, Query{Query: "完全不匹配的词组", Speaker: "王五"})
+	if err != nil {
+		t.Fatalf("post-update search: %v", err)
+	}
+	if len(hits) == 0 || hits[0].Speaker != "王五" || hits[0].StartMs != 30000 {
+		t.Fatalf("expected refreshed semantic hit for 王五 at 30000ms, got %+v", hits)
+	}
+}
+
+func TestConcurrentVectorSearchRace(t *testing.T) {
+	ctx := t.Context()
+	store := seedSearchDB(t)
+
+	// Insert enough chunks (>= 4096) to exercise the parallel worker scan under -race.
+	tx, err := store.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, embedding_model, embedding_dim, embedding_blob, created_at)
+		VALUES (?, 's1', ?, ?, ?, '["spk_1"]', '并行扫描测试切片', 'test-emb', 4, ?, '2026-12-01T11:00:00Z')
+	`)
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("prepare: %v", err)
+	}
+	blob := pipeline.EncodeFloat32Blob([]float32{0.5, 0.5, 0.5, 0.5})
+	for i := range 4200 {
+		if _, err := stmt.ExecContext(ctx, "race-c-"+string(rune('a'+i%26))+string(rune('0'+i/26)), i+10, int64(i*1000), int64(i*1000+500), blob); err != nil {
+			_ = stmt.Close()
+			_ = tx.Rollback()
+			t.Fatalf("insert race chunk %d: %v", i, err)
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	emb := stubEmbedder{
+		fn: func(_ context.Context, _ []string) (provider.EmbeddingResult, error) {
+			return provider.EmbeddingResult{Model: "test-emb", Dim: 4, Vectors: [][]float32{{1, 0, 0, 0}}}, nil
+		},
+	}
+	searcher := NewSearcher(store, emb)
+
+	errCh := make(chan error, 4)
+	for range 4 {
+		go func() {
+			_, sErr := searcher.Search(ctx, Query{Query: "报价", Limit: 5})
+			errCh <- sErr
+		}()
+	}
+	for range 4 {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent search failed: %v", err)
+		}
+	}
+}

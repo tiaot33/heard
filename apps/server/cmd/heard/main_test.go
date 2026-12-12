@@ -30,7 +30,7 @@ func TestBuildPipelineWorkerDisabledAndEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load disabled: %v", err)
 	}
-	w, err := buildPipelineWorker(disabledCfg, store, nil)
+	w, err := buildPipelineWorker(disabledCfg, store, nil, nil)
 	if err != nil || w != nil {
 		t.Fatalf("expected (nil, nil) when pipeline disabled, got (%v, %v)", w, err)
 	}
@@ -69,7 +69,7 @@ func TestBuildPipelineWorkerDisabledAndEnabled(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Load %s: %v", prov, err)
 		}
-		worker, err := buildPipelineWorker(cfg, store, nil)
+		worker, err := buildPipelineWorker(cfg, store, nil, nil)
 		if err != nil || worker == nil {
 			t.Fatalf("buildPipelineWorker(%s) = (%v, %v), want non-nil worker", prov, worker, err)
 		}

@@ -13,12 +13,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tiaot33/heard/apps/server/internal/cli"
 	"github.com/tiaot33/heard/apps/server/internal/config"
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/httpapi"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
 	"github.com/tiaot33/heard/apps/server/internal/pipeline"
 	"github.com/tiaot33/heard/apps/server/internal/provider"
+	"github.com/tiaot33/heard/apps/server/internal/service"
 )
 
 func main() {
@@ -30,14 +32,21 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: heard serve [flags]")
+		return errors.New(cli.UsageText)
 	}
-	switch args[0] {
-	case "serve":
+	if args[0] == "serve" {
 		return runServe(args[1:])
-	default:
-		return fmt.Errorf("unknown subcommand %q (expected: serve)", args[0])
 	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	return cli.Run(ctx, args, cli.IO{
+		Getenv: os.Getenv,
+		Stdin:  os.Stdin,
+		Stdout: os.Stdout,
+		Stderr: os.Stderr,
+	})
 }
 
 func runServe(args []string) error {
@@ -61,17 +70,27 @@ func runServe(args []string) error {
 		}
 	}()
 
-	svc, err := ingest.NewService(store, cfg.ArchiveDir(), logger)
+	ingestSvc, err := ingest.NewService(store, cfg.ArchiveDir(), logger)
 	if err != nil {
 		return fmt.Errorf("init ingest service: %w", err)
 	}
 
-	watcher, err := ingest.NewWatcher(cfg.InboxDir, cfg.InboxPollInterval, svc, logger)
+	watcher, err := ingest.NewWatcher(cfg.InboxDir, cfg.InboxPollInterval, ingestSvc, logger)
 	if err != nil {
 		return fmt.Errorf("init inbox watcher: %w", err)
 	}
 
-	pipelineWorker, err := buildPipelineWorker(cfg, store, logger)
+	emb, err := buildEmbeddingProvider(cfg)
+	if err != nil {
+		return fmt.Errorf("init embedding provider: %w", err)
+	}
+
+	appSvc, err := service.New(store, ingestSvc, emb)
+	if err != nil {
+		return fmt.Errorf("init app service: %w", err)
+	}
+
+	pipelineWorker, err := buildPipelineWorker(cfg, store, emb, logger)
 	if err != nil {
 		return fmt.Errorf("init pipeline worker: %w", err)
 	}
@@ -81,11 +100,11 @@ func runServe(args []string) error {
 		return fmt.Errorf("listen %s: %w", cfg.ListenAddr, err)
 	}
 
-	handler := httpapi.NewHandler(svc, cfg.AuthToken, cfg.MaxUploadBytes, logger)
+	handler := httpapi.NewHandler(ingestSvc, cfg.AuthToken, cfg.MaxUploadBytes, logger, httpapi.WithService(appSvc))
 	server := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		// Keep WriteTimeout 0 so slow streaming uploads are not cut off; writeJSON sets per-response deadlines.
+		// Keep WriteTimeout 0 so slow streaming uploads and SSE MCP streams are not cut off; writeJSON sets per-response deadlines.
 		WriteTimeout: 0,
 		IdleTimeout:  120 * time.Second,
 	}
@@ -143,7 +162,18 @@ func runServe(args []string) error {
 	return runErr
 }
 
-func buildPipelineWorker(cfg config.Config, store *db.Store, logger *slog.Logger) (*pipeline.Worker, error) {
+func buildEmbeddingProvider(cfg config.Config) (provider.EmbeddingProvider, error) {
+	if !cfg.EmbeddingEnabled() {
+		return nil, nil
+	}
+	return provider.NewOpenAICompatEmbedding(provider.OpenAICompatEmbeddingConfig{
+		BaseURL: cfg.EmbeddingBaseURL,
+		APIKey:  cfg.EmbeddingAPIKey,
+		Model:   cfg.EmbeddingModel,
+	})
+}
+
+func buildPipelineWorker(cfg config.Config, store *db.Store, emb provider.EmbeddingProvider, logger *slog.Logger) (*pipeline.Worker, error) {
 	if !cfg.PipelineEnabled() {
 		return nil, nil
 	}
@@ -174,13 +204,8 @@ func buildPipelineWorker(cfg config.Config, store *db.Store, logger *slog.Logger
 		return nil, err
 	}
 
-	var emb provider.EmbeddingProvider
-	if cfg.EmbeddingEnabled() {
-		emb, err = provider.NewOpenAICompatEmbedding(provider.OpenAICompatEmbeddingConfig{
-			BaseURL: cfg.EmbeddingBaseURL,
-			APIKey:  cfg.EmbeddingAPIKey,
-			Model:   cfg.EmbeddingModel,
-		})
+	if emb == nil && cfg.EmbeddingEnabled() {
+		emb, err = buildEmbeddingProvider(cfg)
 		if err != nil {
 			return nil, err
 		}

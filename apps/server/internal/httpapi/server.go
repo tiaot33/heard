@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
+	"github.com/tiaot33/heard/apps/server/internal/mcp"
+	"github.com/tiaot33/heard/apps/server/internal/service"
 )
 
 const (
@@ -23,8 +25,17 @@ const (
 	responseWriteDeadline = 30 * time.Second
 )
 
+type HandlerOption func(*Handler)
+
+func WithService(appSvc *service.Service) HandlerOption {
+	return func(h *Handler) {
+		h.appSvc = appSvc
+	}
+}
+
 type Handler struct {
 	svc            *ingest.Service
+	appSvc         *service.Service
 	authToken      []byte
 	maxUploadBytes int64
 	logger         *slog.Logger
@@ -32,7 +43,7 @@ type Handler struct {
 	inFlight       sync.WaitGroup
 }
 
-func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, logger *slog.Logger) *Handler {
+func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, logger *slog.Logger, opts ...HandlerOption) *Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -43,9 +54,21 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		logger:         logger,
 		mux:            http.NewServeMux(),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(h)
+		}
+	}
 	h.mux.HandleFunc("GET /healthz", h.handleHealthz)
 	h.mux.HandleFunc("POST /api/v1/ingest/upload", h.requireAuth(h.handleUpload))
 	h.mux.HandleFunc("GET /api/v1/jobs/{job_id}", h.requireAuth(h.handleGetJob))
+	if h.appSvc != nil {
+		mcpHandler := mcp.NewStreamableHTTPHandler(h.appSvc, logger)
+		h.mux.Handle("/mcp", h.requireAuth(mcpHandler.ServeHTTP))
+		h.mux.HandleFunc("GET /api/v1/drafts", h.requireAuth(h.handleListDrafts))
+		h.mux.HandleFunc("POST /api/v1/drafts/{draft_id}/approve", h.requireAuth(h.handleApproveDraft))
+		h.mux.HandleFunc("POST /api/v1/drafts/{draft_id}/reject", h.requireAuth(h.handleRejectDraft))
+	}
 	return h
 }
 
@@ -257,6 +280,56 @@ func (h *Handler) handleGetJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, job)
+}
+
+func (h *Handler) handleListDrafts(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	drafts, err := h.appSvc.ListDrafts(r.Context(), service.ListDraftsInput{
+		SessionID: q.Get("session_id"),
+		Status:    q.Get("status"),
+	})
+	if err != nil {
+		h.writeServiceError(w, "list drafts", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"drafts": drafts})
+}
+
+func (h *Handler) handleApproveDraft(w http.ResponseWriter, r *http.Request) {
+	draftID := r.PathValue("draft_id")
+	item, err := h.appSvc.ApproveDraft(r.Context(), draftID)
+	if err != nil {
+		h.writeServiceError(w, "approve draft", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
+}
+
+func (h *Handler) handleRejectDraft(w http.ResponseWriter, r *http.Request) {
+	draftID := r.PathValue("draft_id")
+	item, err := h.appSvc.RejectDraft(r.Context(), draftID)
+	if err != nil {
+		h.writeServiceError(w, "reject draft", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, item)
+}
+
+func (h *Handler) writeServiceError(w http.ResponseWriter, op string, err error) {
+	if valErr, ok := errors.AsType[*service.ValidationError](err); ok {
+		writeError(w, http.StatusBadRequest, valErr.Error())
+		return
+	}
+	if errors.Is(err, service.ErrNotFound) {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if errors.Is(err, service.ErrConflict) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	h.logger.Error(op+" failed", "err", err)
+	writeError(w, http.StatusInternalServerError, "internal server error")
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
