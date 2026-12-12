@@ -3,10 +3,13 @@ package pullsync
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"os/exec"
 	"regexp"
 	"strings"
 	"sync"
@@ -61,27 +64,41 @@ type SyncStats struct {
 }
 
 type RunnerConfig struct {
-	Store    *db.Store
-	Ingest   *ingest.Service
-	Logger   *slog.Logger
-	MaxPages int
-	Now      func() time.Time
+	Store       *db.Store
+	Ingest      *ingest.Service
+	Logger      *slog.Logger
+	MaxPages    int
+	Location    *time.Location
+	ItemTimeout time.Duration
+	Now         func() time.Time
 }
 
 type Runner struct {
-	store    *db.Store
-	ingest   *ingest.Service
-	logger   *slog.Logger
-	maxPages int
-	now      func() time.Time
+	store       *db.Store
+	ingest      *ingest.Service
+	logger      *slog.Logger
+	maxPages    int
+	location    *time.Location
+	itemTimeout time.Duration
+	now         func() time.Time
+
+	locksMu     sync.Mutex
+	sourceLocks map[string]*sync.Mutex
 }
 
 func NewRunner(cfg RunnerConfig) (*Runner, error) {
-	if cfg.Store == nil {
-		return nil, errors.New("pullsync store is required")
-	}
 	if cfg.Ingest == nil {
 		return nil, errors.New("pullsync ingest service is required")
+	}
+	store := cfg.Store
+	if store == nil {
+		store = cfg.Ingest.Store()
+	}
+	if store == nil {
+		return nil, errors.New("pullsync store is required")
+	}
+	if cfg.Ingest.Store() != nil && store != cfg.Ingest.Store() {
+		return nil, errors.New("pullsync store must match ingest service store")
 	}
 	logger := cfg.Logger
 	if logger == nil {
@@ -91,17 +108,37 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if maxPages <= 0 {
 		maxPages = defaultMaxPages
 	}
+	loc := cfg.Location
+	if loc == nil {
+		loc = time.Local
+	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	return &Runner{
-		store:    cfg.Store,
-		ingest:   cfg.Ingest,
-		logger:   logger,
-		maxPages: maxPages,
-		now:      nowFn,
+		store:       store,
+		ingest:      cfg.Ingest,
+		logger:      logger,
+		maxPages:    maxPages,
+		location:    loc,
+		itemTimeout: cfg.ItemTimeout,
+		now:         nowFn,
+		sourceLocks: make(map[string]*sync.Mutex),
 	}, nil
+}
+
+func (r *Runner) lockSource(sourceName string) func() {
+	r.locksMu.Lock()
+	mu, ok := r.sourceLocks[sourceName]
+	if !ok {
+		mu = &sync.Mutex{}
+		r.sourceLocks[sourceName] = mu
+	}
+	r.locksMu.Unlock()
+
+	mu.Lock()
+	return mu.Unlock
 }
 
 func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats, error) {
@@ -112,13 +149,23 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 	if sourceName == "" {
 		return SyncStats{}, errors.New("pullsync adapter name must not be empty")
 	}
+	safeSource := safeLogIdentifier(sourceName)
+
+	unlock := r.lockSource(sourceName)
+	defer unlock()
 
 	saved, _, err := r.store.GetPullSyncCursor(ctx, sourceName)
 	if err != nil {
-		return SyncStats{SourceName: sourceName}, fmt.Errorf("load cursor for %s: %w", sourceName, err)
+		sanitized := SanitizeError(err)
+		if ctx.Err() == nil {
+			r.recordError(ctx, sourceName, sanitized)
+		}
+		return SyncStats{SourceName: sourceName}, fmt.Errorf("load cursor for %s: %s", safeSource, sanitized)
 	}
 
 	cursor := saved.Cursor
+	version := saved.Version
+	seenCursors := map[string]struct{}{cursor: {}}
 	stats := SyncStats{
 		SourceName: sourceName,
 		Cursor:     cursor,
@@ -136,53 +183,76 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 			}
 			sanitized := SanitizeError(err)
 			r.recordError(ctx, sourceName, sanitized)
-			return stats, fmt.Errorf("poll %s: %s", sourceName, sanitized)
+			return stats, fmt.Errorf("poll %s: %s", safeSource, sanitized)
 		}
 
 		for _, item := range page.Items {
 			if err := ctx.Err(); err != nil {
 				return stats, err
 			}
-			extID := strings.TrimSpace(item.ExternalID)
-			if extID == "" {
+			if strings.TrimSpace(item.ExternalID) == "" {
 				sanitized := "adapter returned item with empty external_id"
 				r.recordError(ctx, sourceName, sanitized)
-				return stats, fmt.Errorf("sync %s: %s", sourceName, sanitized)
+				return stats, fmt.Errorf("sync %s: %s", safeSource, sanitized)
 			}
+			extID := item.ExternalID
+			safeID := safeLogIdentifier(extID)
 
-			seen, err := r.store.HasPullSyncItem(ctx, sourceName, extID)
+			existingItem, seen, err := r.store.GetPullSyncItem(ctx, sourceName, extID)
 			if err != nil {
 				sanitized := SanitizeError(err)
 				r.recordError(ctx, sourceName, sanitized)
-				return stats, fmt.Errorf("check dedup %s/%s: %s", sourceName, extID, sanitized)
+				return stats, fmt.Errorf("check dedup %s/%s: %s", safeSource, safeID, sanitized)
 			}
 			if seen {
-				stats.Skipped++
-				continue
+				intact, checkErr := r.ingest.IsAssetArchiveIntact(ctx, existingItem.AssetID)
+				if checkErr == nil && intact {
+					stats.Skipped++
+					continue
+				}
+				// Archive missing or asset vanished: fall through to download and heal/re-ingest.
 			}
 
-			if err := r.ingestItem(ctx, sourceName, extID, item); err != nil {
+			res, err := r.ingestItem(ctx, sourceName, extID, item)
+			if err != nil {
 				if ctx.Err() != nil {
 					return stats, ctx.Err()
 				}
 				sanitized := SanitizeError(err)
 				r.recordError(ctx, sourceName, sanitized)
-				return stats, fmt.Errorf("ingest %s/%s: %s", sourceName, extID, sanitized)
+				return stats, fmt.Errorf("ingest %s/%s: %s", safeSource, safeID, sanitized)
 			}
-			stats.Ingested++
+			if res.Deduplicated && seen {
+				stats.Skipped++
+			} else {
+				stats.Ingested++
+			}
 		}
 
 		nextCursor := cmp.Or(page.NextCursor, cursor)
-		if page.HasMore && nextCursor == cursor {
-			sanitized := "adapter returned has_more=true without advancing cursor"
-			r.recordError(ctx, sourceName, sanitized)
-			return stats, fmt.Errorf("sync %s: %s", sourceName, sanitized)
+		if page.HasMore {
+			if _, cycled := seenCursors[nextCursor]; cycled {
+				sanitized := "adapter returned cyclic or unchanged cursor with has_more=true"
+				r.recordError(ctx, sourceName, sanitized)
+				return stats, fmt.Errorf("sync %s: %s", safeSource, sanitized)
+			}
 		}
 
-		if err := r.store.SavePullSyncCursorSuccess(ctx, sourceName, nextCursor, r.now().UTC()); err != nil {
-			return stats, fmt.Errorf("save cursor for %s: %w", sourceName, err)
+		newVersion, err := r.store.CompareAndSwapPullSyncCursor(ctx, sourceName, version, nextCursor, r.now().UTC())
+		if err != nil {
+			if errors.Is(err, db.ErrPullSyncCursorConflict) {
+				return stats, fmt.Errorf("save cursor for %s: %w", safeSource, err)
+			}
+			if ctx.Err() != nil {
+				return stats, ctx.Err()
+			}
+			sanitized := SanitizeError(err)
+			r.recordError(ctx, sourceName, sanitized)
+			return stats, fmt.Errorf("save cursor for %s: %s", safeSource, sanitized)
 		}
 		cursor = nextCursor
+		version = newVersion
+		seenCursors[cursor] = struct{}{}
 		stats.Cursor = cursor
 		stats.Pages++
 
@@ -195,41 +265,83 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 }
 
 func (r *Runner) recordError(ctx context.Context, sourceName, sanitized string) {
-	r.logger.Warn("pullsync failed; preserving previous cursor", "source", sourceName, "err", sanitized)
+	r.logger.Warn("pullsync failed; preserving previous cursor", "source", safeLogIdentifier(sourceName), "err", sanitized)
 	if err := r.store.RecordPullSyncError(ctx, sourceName, sanitized, r.now().UTC()); err != nil {
-		r.logger.Error("failed recording pullsync error", "source", sourceName, "err", SanitizeError(err))
+		r.logger.Error("failed recording pullsync error", "source", safeLogIdentifier(sourceName), "err", SanitizeError(err))
 	}
 }
 
-func (r *Runner) ingestItem(ctx context.Context, sourceName, extID string, item PulledRecording) error {
+func (r *Runner) ingestItem(ctx context.Context, sourceName, extID string, item PulledRecording) (ingest.Result, error) {
 	if item.OpenAudio == nil {
-		return errors.New("item OpenAudio callback is nil")
+		return ingest.Result{}, errors.New("item OpenAudio callback is nil")
 	}
 
-	rc, err := item.OpenAudio(ctx)
-	if err != nil {
-		return fmt.Errorf("open audio stream: %w", err)
+	itemCtx := ctx
+	var cancelItem context.CancelFunc
+	if r.itemTimeout > 0 {
+		itemCtx, cancelItem = context.WithTimeout(ctx, r.itemTimeout)
+		defer cancelItem()
 	}
-	defer rc.Close()
+
+	rc, err := item.OpenAudio(itemCtx)
+	if err != nil {
+		return ingest.Result{}, fmt.Errorf("open audio stream: %w", err)
+	}
+
+	var (
+		closeOnce sync.Once
+		closeErr  error
+	)
+	closeStream := func() error {
+		closeOnce.Do(func() {
+			closeErr = rc.Close()
+		})
+		return closeErr
+	}
+	stopCancel := context.AfterFunc(itemCtx, func() {
+		_ = closeStream()
+	})
+	defer func() {
+		stopCancel()
+		_ = closeStream()
+	}()
 
 	origFilename := resolveOriginalFilename(extID, item)
 	staged, err := r.ingest.StageStream(rc, origFilename)
+	stopCancel()
+	streamCloseErr := closeStream()
 	if err != nil {
-		return fmt.Errorf("stage audio stream: %w", err)
+		if itemCtx.Err() != nil {
+			return ingest.Result{}, itemCtx.Err()
+		}
+		return ingest.Result{}, fmt.Errorf("stage audio stream: %w", err)
 	}
 	defer staged.Cleanup()
 
-	var probe ingest.AudioProbe
-	needProbe := item.ChannelLayout == "" || item.StartedAt.IsZero() || (item.EndedAt == nil && (item.DurationMs == nil || *item.DurationMs == 0))
-	if needProbe {
-		if p, probeErr := ingest.ProbeAudio(ctx, staged.TempPath); probeErr == nil {
-			probe = p
+	if streamCloseErr != nil {
+		return ingest.Result{}, fmt.Errorf("close audio stream: %w", streamCloseErr)
+	}
+
+	// Always probe staged audio to validate WAV completeness and derive missing metadata consistently.
+	probe, probeErr := ingest.ProbeAudio(itemCtx, staged.TempPath)
+	if probe.Incomplete {
+		return ingest.Result{}, errors.New("incomplete audio stream (truncated WAV container)")
+	}
+	if probeErr != nil && !errors.Is(probeErr, exec.ErrNotFound) && itemCtx.Err() == nil {
+		if retryProbe, retryErr := ingest.ProbeAudio(itemCtx, staged.TempPath); retryErr == nil {
+			probe = retryProbe
+			probeErr = nil
+		} else if retryProbe.Incomplete {
+			return ingest.Result{}, errors.New("incomplete audio stream (truncated WAV container)")
 		}
+	}
+	if probeErr == nil && probe.Incomplete {
+		return ingest.Result{}, errors.New("incomplete audio stream (truncated WAV container)")
 	}
 
 	channelLayout := strings.TrimSpace(item.ChannelLayout)
 	if channelLayout == "" {
-		if probe.Channels >= 2 {
+		if probeErr == nil && probe.Channels >= 2 {
 			channelLayout = "stereo_mixed"
 		} else {
 			channelLayout = "mono_mixed"
@@ -237,28 +349,43 @@ func (r *Runner) ingestItem(ctx context.Context, sourceName, extID string, item 
 	}
 
 	var sampleRatePtr *int
-	if probe.SampleRateHz >= 8000 {
+	if probeErr == nil && probe.SampleRateHz >= 8000 {
 		sampleRatePtr = new(probe.SampleRateHz)
 	}
 
 	var durationPtr *int64
 	if item.DurationMs != nil && *item.DurationMs > 0 {
 		durationPtr = new(*item.DurationMs)
-	} else if probe.DurationMs > 0 {
+	} else if probeErr == nil && probe.DurationMs > 0 {
 		durationPtr = new(probe.DurationMs)
 	}
 
-	startTime := item.StartedAt.UTC()
-	if item.StartedAt.IsZero() {
-		switch {
-		case probe.CreationTime != nil:
-			startTime = probe.CreationTime.UTC()
-		default:
-			if fnTS, ok := ingest.ParseRecordingTimestampFromFilename(origFilename, time.UTC); ok {
-				startTime = fnTS.UTC()
-			} else {
-				startTime = r.now().UTC()
-			}
+	var (
+		startTime        time.Time
+		timestampTrusted bool
+	)
+	switch {
+	case !item.StartedAt.IsZero():
+		startTime = item.StartedAt.UTC()
+		timestampTrusted = true
+	case item.EndedAt != nil && !item.EndedAt.IsZero():
+		endUTC := item.EndedAt.UTC()
+		if durationPtr != nil && *durationPtr > 0 && *durationPtr <= (1<<62)/int64(time.Millisecond) {
+			startTime = endUTC.Add(-time.Duration(*durationPtr) * time.Millisecond)
+		} else {
+			startTime = endUTC
+		}
+		timestampTrusted = true
+	case probeErr == nil && probe.CreationTime != nil:
+		startTime = probe.CreationTime.UTC()
+		timestampTrusted = true
+	default:
+		if fnTS, ok := ingest.ParseRecordingTimestampFromFilename(origFilename, r.location); ok {
+			startTime = fnTS.UTC()
+			timestampTrusted = true
+		} else {
+			startTime = r.now().UTC()
+			timestampTrusted = false
 		}
 	}
 
@@ -291,23 +418,16 @@ func (r *Runner) ingestItem(ctx context.Context, sourceName, extID string, item 
 		ExternalID:     extID,
 	}
 
-	res, err := r.ingest.IngestStaged(ctx, meta, staged)
+	res, err := r.ingest.IngestStagedWithOptions(itemCtx, meta, staged, ingest.IngestOptions{
+		DisableTimeOverlapMerge: !timestampTrusted,
+		PullSyncSource:          sourceName,
+		PullSyncExternalID:      extID,
+	})
 	if err != nil {
-		return fmt.Errorf("ingest staged audio: %w", err)
+		return ingest.Result{}, fmt.Errorf("ingest staged audio: %w", err)
 	}
 
-	if err := r.store.RecordPullSyncItem(ctx, db.PullSyncItem{
-		SourceName: sourceName,
-		ExternalID: extID,
-		AssetID:    res.AssetID,
-		SessionID:  res.SessionID,
-		SHA256:     staged.SHA256,
-		CreatedAt:  db.FormatTimestamp(r.now().UTC()),
-	}); err != nil {
-		return fmt.Errorf("record pullsync item: %w", err)
-	}
-
-	return nil
+	return res, nil
 }
 
 var codecExtensions = map[string]string{
@@ -342,6 +462,7 @@ type SchedulerConfig struct {
 type adapterBackoffState struct {
 	consecutiveFailures int
 	nextAttemptAt       time.Time
+	inFlight            bool
 }
 
 type Scheduler struct {
@@ -436,18 +557,19 @@ func (s *Scheduler) Tick(ctx context.Context) {
 		}
 		name := strings.TrimSpace(adapter.Name())
 		now := s.now().UTC()
-		if !s.canAttempt(name, now) {
+		if !s.tryStartAttempt(name, now) {
 			continue
 		}
 
 		stats, err := s.runner.SyncOnce(ctx, adapter)
 		if err != nil {
 			if ctx.Err() != nil {
+				s.finishAttemptCanceled(name)
 				return
 			}
 			backoff, failures := s.recordFailure(name, s.now().UTC())
 			s.logger.Warn("pullsync adapter backed off",
-				"source", name,
+				"source", safeLogIdentifier(name),
 				"consecutive_failures", failures,
 				"backoff", backoff.String(),
 				"err", SanitizeError(err),
@@ -457,7 +579,7 @@ func (s *Scheduler) Tick(ctx context.Context) {
 		s.recordSuccess(name)
 		if stats.Ingested > 0 {
 			s.logger.Info("pullsync completed",
-				"source", name,
+				"source", safeLogIdentifier(name),
 				"pages", stats.Pages,
 				"ingested", stats.Ingested,
 				"skipped", stats.Skipped,
@@ -484,20 +606,37 @@ func (s *Scheduler) ConsecutiveFailures(sourceName string) int {
 	return 0
 }
 
-func (s *Scheduler) canAttempt(name string, now time.Time) bool {
+func (s *Scheduler) tryStartAttempt(name string, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st, ok := s.states[name]
 	if !ok {
-		return true
+		st = &adapterBackoffState{}
+		s.states[name] = st
 	}
-	return st.nextAttemptAt.IsZero() || !now.Before(st.nextAttemptAt)
+	if st.inFlight {
+		return false
+	}
+	if !st.nextAttemptAt.IsZero() && now.Before(st.nextAttemptAt) {
+		return false
+	}
+	st.inFlight = true
+	return true
+}
+
+func (s *Scheduler) finishAttemptCanceled(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st, ok := s.states[name]; ok {
+		st.inFlight = false
+	}
 }
 
 func (s *Scheduler) recordSuccess(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if st, ok := s.states[name]; ok {
+		st.inFlight = false
 		st.consecutiveFailures = 0
 		st.nextAttemptAt = time.Time{}
 	}
@@ -511,6 +650,7 @@ func (s *Scheduler) recordFailure(name string, now time.Time) (time.Duration, in
 		st = &adapterBackoffState{}
 		s.states[name] = st
 	}
+	st.inFlight = false
 	st.consecutiveFailures++
 	backoff := computeBackoff(s.initialBackoff, s.maxBackoff, st.consecutiveFailures)
 	st.nextAttemptAt = now.Add(backoff)
@@ -532,12 +672,33 @@ func computeBackoff(initial, maxDur time.Duration, failures int) time.Duration {
 }
 
 var (
-	reAuthScheme  = regexp.MustCompile(`(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]+`)
-	reURLUserinfo = regexp.MustCompile(`(https?://)([^/\s@]+)@`)
-	reSecretKV    = regexp.MustCompile(`(?i)((?:access_token|refresh_token|id_token|api[_-]?key|client_secret|password|passwd|secret|token|auth|signature|sig|credential|cookie)"?\s*[:=]\s*"?)([^\s&"',;}\]]+)`)
-	reJWT         = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
-	reKeyPrefix   = regexp.MustCompile(`\b(?:sk|pk|ghp|gho|glpat|xoxb|xoxp)-[A-Za-z0-9_-]{8,}\b`)
+	reFullURL      = regexp.MustCompile(`(https?://)(?:[^/\s@]+@)?([^/\s"'<>?#]+)(?:/[^\s"'<>]*)?(?:\?[^\s"'<>]*)?(?:#[^\s"'<>]*)?`)
+	reHeaderSecret = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n]+`)
+	reAuthScheme   = regexp.MustCompile(`(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]+`)
+	reQuotedSecret = regexp.MustCompile(`(?i)("?(?:access_token|refresh_token|id_token|api[_-]?key|client_secret|password|passwd|secret|token|auth|signature|sig|credential|cookie|session|sid|code|key)"?\s*[:=]\s*)"[^"]*"`)
+	reSecretKV     = regexp.MustCompile(`(?i)((?:access_token|refresh_token|id_token|api[_-]?key|client_secret|password|passwd|secret|token|auth|signature|sig|credential|cookie|session|sid|code|key)\s*[:=]\s*)([^\s&"',;}\]]+)`)
+	reJWT          = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+	reKeyPrefix    = regexp.MustCompile(`\b(?:sk|pk|ghp|gho|glpat|xoxb|xoxp)-[A-Za-z0-9_-]{8,}\b`)
 )
+
+func safeLogIdentifier(raw string) string {
+	if len(raw) > 0 && len(raw) <= 48 && isSafeIdentifierToken(raw) {
+		return raw
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return "id#" + hex.EncodeToString(sum[:6])
+}
+
+func isSafeIdentifierToken(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
 
 func SanitizeError(err error) string {
 	if err == nil {
@@ -547,8 +708,10 @@ func SanitizeError(err error) string {
 }
 
 func SanitizeErrorMessage(msg string) string {
-	s := reURLUserinfo.ReplaceAllString(msg, `${1}[REDACTED]@`)
+	s := reHeaderSecret.ReplaceAllString(msg, `${1}: [REDACTED]`)
+	s = reFullURL.ReplaceAllString(s, `${1}${2}/[REDACTED_URL]`)
 	s = reAuthScheme.ReplaceAllString(s, `${1} [REDACTED]`)
+	s = reQuotedSecret.ReplaceAllString(s, `${1}"[REDACTED]"`)
 	s = reSecretKV.ReplaceAllString(s, `${1}[REDACTED]`)
 	s = reJWT.ReplaceAllString(s, `[REDACTED_JWT]`)
 	s = reKeyPrefix.ReplaceAllString(s, `[REDACTED_KEY]`)
