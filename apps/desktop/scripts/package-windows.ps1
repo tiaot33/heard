@@ -8,6 +8,28 @@ Param(
 
 $ErrorActionPreference = "Stop"
 
+if (-not $SkipBuild -and -not [string]::IsNullOrWhiteSpace($BinaryPath)) {
+    throw "Refusing -BinaryPath without -SkipBuild; release builds must package Cargo's fresh output"
+}
+
+switch ($Target) {
+    "x86_64-pc-windows-msvc" {
+        $ArchTag = "x64"
+        $ExpectedPeMachine = [uint16]0x8664
+    }
+    "x86_64-pc-windows-gnu" {
+        $ArchTag = "x64"
+        $ExpectedPeMachine = [uint16]0x8664
+    }
+    "aarch64-pc-windows-msvc" {
+        $ArchTag = "arm64"
+        $ExpectedPeMachine = [uint16]0xAA64
+    }
+    default {
+        throw "Unsupported Windows packaging target '$Target' (expected x86_64-pc-windows-msvc, x86_64-pc-windows-gnu, or aarch64-pc-windows-msvc)"
+    }
+}
+
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $DesktopDir = (Resolve-Path -LiteralPath (Join-Path $ScriptDir "..")).Path
 $ManifestPath = Join-Path $DesktopDir "Cargo.toml"
@@ -18,7 +40,7 @@ if ([string]::IsNullOrWhiteSpace($OutputDir)) {
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 $ResolvedOutputDir = (Resolve-Path -LiteralPath $OutputDir).Path
 
-$ReleaseExe = $BinaryPath
+$ReleaseExe = ""
 
 if (-not $SkipBuild) {
     Write-Host "Building heard-desktop (release, locked, target=$Target) for Windows..."
@@ -28,26 +50,26 @@ if (-not $SkipBuild) {
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }
-    if ([string]::IsNullOrWhiteSpace($ReleaseExe)) {
-        foreach ($line in $BuildOutput) {
-            if ($line -and $line.TrimStart().StartsWith("{")) {
-                try {
-                    $msg = $line | ConvertFrom-Json
-                    if (
-                        $msg.reason -eq "compiler-artifact" -and
-                        $msg.target.name -eq "heard-desktop" -and
-                        ($msg.target.kind -contains "bin") -and
-                        -not [string]::IsNullOrWhiteSpace($msg.executable)
-                    ) {
-                        $ReleaseExe = $msg.executable
-                    }
-                } catch {
-                    # Ignore non-JSON diagnostic lines.
+    foreach ($line in $BuildOutput) {
+        if ($line -and $line.TrimStart().StartsWith("{")) {
+            try {
+                $msg = $line | ConvertFrom-Json
+                if (
+                    $msg.reason -eq "compiler-artifact" -and
+                    $msg.target.name -eq "heard-desktop" -and
+                    ($msg.target.kind -contains "bin") -and
+                    -not [string]::IsNullOrWhiteSpace($msg.executable)
+                ) {
+                    $ReleaseExe = $msg.executable
                 }
+            } catch {
+                # Ignore non-JSON diagnostic lines.
             }
         }
     }
-} elseif ([string]::IsNullOrWhiteSpace($ReleaseExe)) {
+} elseif (-not [string]::IsNullOrWhiteSpace($BinaryPath)) {
+    $ReleaseExe = $BinaryPath
+} else {
     $MetaJson = & cargo metadata --no-deps --format-version 1 --manifest-path $ManifestPath | ConvertFrom-Json
     $ReleaseExe = Join-Path $MetaJson.target_directory (Join-Path $Target "release\heard-desktop.exe")
 }
@@ -56,7 +78,33 @@ if ([string]::IsNullOrWhiteSpace($ReleaseExe) -or -not (Test-Path -LiteralPath $
     throw "Release binary not found at $ReleaseExe"
 }
 
-$BundleName = "Heard-windows-x64"
+# Verify PE header matches target architecture and reject debug or test-harness binaries.
+$ExeBytes = [System.IO.File]::ReadAllBytes($ReleaseExe)
+if ($ExeBytes.Length -lt 64 -or $ExeBytes[0] -ne 0x4D -or $ExeBytes[1] -ne 0x5A) {
+    throw "Refusing non-PE binary: $ReleaseExe"
+}
+$PeOffset = [System.BitConverter]::ToInt32($ExeBytes, 60)
+if ($PeOffset -lt 0 -or ($PeOffset + 6) -gt $ExeBytes.Length) {
+    throw "Invalid PE header offset in binary: $ReleaseExe"
+}
+if ($ExeBytes[$PeOffset] -ne 0x50 -or $ExeBytes[$PeOffset + 1] -ne 0x45 -or $ExeBytes[$PeOffset + 2] -ne 0 -or $ExeBytes[$PeOffset + 3] -ne 0) {
+    throw "Missing PE signature in binary: $ReleaseExe"
+}
+$ActualMachine = [System.BitConverter]::ToUInt16($ExeBytes, $PeOffset + 4)
+if ($ActualMachine -ne $ExpectedPeMachine) {
+    throw ("Refusing PE binary with machine 0x{0:X4} (expected 0x{1:X4} for {2}): {3}" -f $ActualMachine, $ExpectedPeMachine, $Target, $ReleaseExe)
+}
+$ExeAscii = [System.Text.Encoding]::ASCII.GetString($ExeBytes)
+if ($ExeAscii.Contains("HEARD_DESKTOP_DEBUG_BUILD_DO_NOT_PACKAGE")) {
+    throw "Refusing to package a debug build: $ReleaseExe"
+}
+foreach ($Marker in @("harness-sock", "heard-desktop-harness", "HarnessTelemetry")) {
+    if ($ExeAscii.Contains($Marker)) {
+        throw "Refusing to package a binary containing test-harness marker '$Marker': $ReleaseExe"
+    }
+}
+
+$BundleName = "Heard-windows-$ArchTag"
 $BundleDir = Join-Path $ResolvedOutputDir $BundleName
 $ParentOfBundle = Split-Path -Parent $BundleDir
 if ($ParentOfBundle -ne $ResolvedOutputDir) {
@@ -70,15 +118,15 @@ try {
     Copy-Item -LiteralPath $ReleaseExe -Destination (Join-Path $StagingDir "heard-desktop.exe") -Force
 
     $ReadmeContent = @"
-Heard Desktop (Windows x64)
-===========================
+Heard Desktop (Windows $ArchTag)
+================================
 
 Requirements:
-- Windows 10 22H2+ or Windows 11 (x64)
+- Windows 10 22H2+ or Windows 11 ($ArchTag)
 
 Run:
 - Double-click heard-desktop.exe to launch in the system tray.
-- Right-click the tray icon to Start/Stop recording, toggle Auto-Detect, Flush Outbox, or open Settings.
+- Click the tray icon for live status and controls, or right-click for quick actions (Start/Stop recording, Auto-Detect, Flush Outbox, Settings, Quit).
 - CLI compatibility: heard-recorder.exe status/start/stop/config communicates with Heard Desktop over the per-user Named Pipe control endpoint.
 
 Audio Capture Notes:

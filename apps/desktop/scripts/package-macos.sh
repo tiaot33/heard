@@ -24,7 +24,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      echo "Usage: $0 [--output-dir <dir>] [--skip-build] [--binary <path>]"
+      echo "Usage: $0 [--output-dir <dir>] [--skip-build [--binary <path>]]"
       exit 0
       ;;
     *)
@@ -33,6 +33,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "$SKIP_BUILD" -eq 0 && -n "$BINARY_PATH" ]]; then
+  echo "Refusing --binary without --skip-build; release builds must package Cargo's fresh output" >&2
+  exit 1
+fi
 
 MANIFEST_PATH="$DESKTOP_DIR/Cargo.toml"
 UNSTRIPPED_BIN="$BINARY_PATH"
@@ -47,8 +52,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     --manifest-path "$MANIFEST_PATH" \
     --message-format=json-render-diagnostics >"$BUILD_JSON"
 
-  if [[ -z "$UNSTRIPPED_BIN" ]]; then
-    UNSTRIPPED_BIN="$(python3 - "$BUILD_JSON" <<'PY'
+  UNSTRIPPED_BIN="$(python3 - "$BUILD_JSON" <<'PY'
 import json, sys
 exe = ""
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
@@ -70,7 +74,6 @@ with open(sys.argv[1], "r", encoding="utf-8") as fh:
 print(exe)
 PY
 )"
-  fi
   rm -f "$BUILD_JSON"
   trap - EXIT
 elif [[ -z "$UNSTRIPPED_BIN" ]]; then
@@ -82,6 +85,43 @@ if [[ -z "$UNSTRIPPED_BIN" || ! -f "$UNSTRIPPED_BIN" ]]; then
   echo "Release binary not found at: ${UNSTRIPPED_BIN:-<empty>}" >&2
   exit 1
 fi
+
+# Validate the binary is a macOS Mach-O release binary free of debug/test-harness code.
+FILE_INFO="$(file -b "$UNSTRIPPED_BIN")"
+if [[ "$FILE_INFO" != *"Mach-O 64-bit executable"* ]]; then
+  echo "Refusing non-Mach-O binary ($FILE_INFO): $UNSTRIPPED_BIN" >&2
+  exit 1
+fi
+HOST_ARCH="$(uname -m)"
+if [[ "$FILE_INFO" != *"$HOST_ARCH"* && "$FILE_INFO" != *"universal binary"* ]]; then
+  echo "Refusing binary with mismatched architecture ($FILE_INFO, expected $HOST_ARCH): $UNSTRIPPED_BIN" >&2
+  exit 1
+fi
+python3 - "$UNSTRIPPED_BIN" <<'PY'
+import sys
+
+path = sys.argv[1]
+with open(path, "rb") as fh:
+    data = fh.read()
+
+if b"HEARD_DESKTOP_DEBUG_BUILD_DO_NOT_PACKAGE" in data:
+    sys.stderr.write(f"Refusing to package a debug build: {path}\n")
+    sys.exit(1)
+
+lower = data.lower()
+for marker in (
+    b"--harness-sock",
+    b"heard-desktop-harness",
+    b"harnesstelemetry",
+    b"open_quick_start",
+    b"close_settings",
+):
+    if marker in lower:
+        sys.stderr.write(
+            f"Refusing to package a binary containing test-harness marker {marker.decode()!r}: {path}\n"
+        )
+        sys.exit(1)
+PY
 
 mkdir -p "$OUTPUT_DIR"
 STAGING_DIR="$(mktemp -d "$OUTPUT_DIR/.Heard.app.staging.XXXXXX")"
