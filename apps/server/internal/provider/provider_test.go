@@ -354,3 +354,223 @@ func TestAPIErrorCaptureAndRetryability(t *testing.T) {
 		t.Fatalf("expected captured error body, got %q", apiErr.Body)
 	}
 }
+
+func TestASRRejectsHTTP200ErrorAndInvalidSchema(t *testing.T) {
+	ctx := t.Context()
+	audioPath := writeTempAudioFile(t, "sample.wav", []byte("RIFFwav"))
+
+	for _, body := range []string{
+		`{"error":{"message":"not available"}}`,
+		`{}`,
+		`null`,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+		}))
+
+		oai, err := NewOpenAICompatASR(OpenAICompatASRConfig{BaseURL: srv.URL + "/v1", APIKey: "k", Model: "whisper-1"})
+		if err != nil {
+			srv.Close()
+			t.Fatalf("NewOpenAICompatASR: %v", err)
+		}
+		if _, err := oai.Transcribe(ctx, ASRRequest{AudioPath: audioPath}); err == nil {
+			t.Errorf("OpenAICompatASR accepted invalid HTTP 200 payload %s", body)
+		}
+
+		dg, err := NewDeepgramASR(DeepgramASRConfig{BaseURL: srv.URL, APIKey: "k", Model: "nova-3"})
+		if err != nil {
+			srv.Close()
+			t.Fatalf("NewDeepgramASR: %v", err)
+		}
+		if _, err := dg.Transcribe(ctx, ASRRequest{AudioPath: audioPath}); err == nil {
+			t.Errorf("DeepgramASR accepted invalid HTTP 200 payload %s", body)
+		}
+		srv.Close()
+	}
+
+	// Valid silent audio payloads must still return 0 segments with nil error.
+	oaiSilent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = w.Write([]byte(`{"text":"","segments":[]}`))
+	}))
+	defer oaiSilent.Close()
+	oai, _ := NewOpenAICompatASR(OpenAICompatASRConfig{BaseURL: oaiSilent.URL + "/v1", APIKey: "k", Model: "whisper-1"})
+	if segs, err := oai.Transcribe(ctx, ASRRequest{AudioPath: audioPath}); err != nil || len(segs) != 0 {
+		t.Fatalf("valid silent OpenAI response = (%v, %v), want empty nil", segs, err)
+	}
+
+	dgSilent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = w.Write([]byte(`{"metadata":{"duration":1.0},"results":{"utterances":[]}}`))
+	}))
+	defer dgSilent.Close()
+	dg, _ := NewDeepgramASR(DeepgramASRConfig{BaseURL: dgSilent.URL, APIKey: "k", Model: "nova-3"})
+	if segs, err := dg.Transcribe(ctx, ASRRequest{AudioPath: audioPath}); err != nil || len(segs) != 0 {
+		t.Fatalf("valid silent Deepgram response = (%v, %v), want empty nil", segs, err)
+	}
+}
+
+func TestLLMRejectsEmptySummaryAndTruncatesOversizedSingleSegment(t *testing.T) {
+	ctx := t.Context()
+
+	for _, content := range []string{"null", "{}", `{"summary":"   "}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := json.Marshal(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": content}}},
+			})
+			_, _ = w.Write(b)
+		}))
+		llm, _ := NewOpenAICompatLLM(OpenAICompatLLMConfig{BaseURL: srv.URL + "/v1", APIKey: "k", Model: "gpt-4o-mini"})
+		_, err := llm.Summarize(ctx, SummarizeRequest{
+			Lines: []TranscriptLine{{Speaker: "spk_0", StartMs: 0, EndMs: 1000, Text: "有效内容"}},
+		})
+		srv.Close()
+		if err == nil {
+			t.Errorf("LLM accepted invalid content %q", content)
+		}
+	}
+
+	// Single segment > 100,000 runes must send real transcript prefix (not empty transcript).
+	var gotUserPrompt string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req openAIChatRequest
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &req)
+		if len(req.Messages) >= 2 {
+			gotUserPrompt = req.Messages[1].Content
+		}
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": `{"summary":"已总结长文"}`}}},
+		})
+		_, _ = w.Write(b)
+	}))
+	defer srv.Close()
+
+	llm, _ := NewOpenAICompatLLM(OpenAICompatLLMConfig{BaseURL: srv.URL + "/v1", APIKey: "k", Model: "gpt-4o-mini"})
+	hugeText := "开场重点结论：" + strings.Repeat("议", 100020)
+	res, err := llm.Summarize(ctx, SummarizeRequest{
+		Lines: []TranscriptLine{{Speaker: "spk_0", StartMs: 0, EndMs: 600000, Text: hugeText}},
+	})
+	if err != nil {
+		t.Fatalf("Summarize huge single segment: %v", err)
+	}
+	if res.Summary != "已总结长文" {
+		t.Fatalf("unexpected summary: %q", res.Summary)
+	}
+	if !strings.Contains(gotUserPrompt, "[00:00] spk_0: 开场重点结论：") {
+		t.Fatalf("expected LLM prompt to contain real transcript prefix, got len=%d", len(gotUserPrompt))
+	}
+	if !strings.Contains(gotUserPrompt, "已截断") {
+		t.Fatal("expected truncation marker in oversized prompt")
+	}
+}
+
+func TestEmbeddingStrictFieldsAndBatchModelConsistency(t *testing.T) {
+	ctx := t.Context()
+
+	for _, payload := range []string{
+		`{"model":"m","data":[{"embedding":[1,2]}]}`,
+		`{"model":"m","data":[{"index":null,"embedding":[1,2]}]}`,
+		`{"model":"m","data":[{"index":0,"embedding":[null,2]}]}`,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(payload))
+		}))
+		emb, _ := NewOpenAICompatEmbedding(OpenAICompatEmbeddingConfig{BaseURL: srv.URL + "/v1", APIKey: "k", Model: "m"})
+		_, err := emb.Embed(ctx, []string{"测试"})
+		srv.Close()
+		if err == nil {
+			t.Errorf("Embedding accepted invalid payload %s", payload)
+		}
+	}
+
+	// Conflicting model names across batches must return an error.
+	var batchNum atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := batchNum.Add(1)
+		model := "model-A"
+		if n == 2 {
+			model = "model-B"
+		}
+		_, _ = w.Write([]byte(`{"model":"` + model + `","data":[{"index":0,"embedding":[1,2]}]}`))
+	}))
+	defer srv.Close()
+
+	emb, _ := NewOpenAICompatEmbedding(OpenAICompatEmbeddingConfig{
+		BaseURL: srv.URL + "/v1", APIKey: "k", Model: "model-A", BatchSize: 1,
+	})
+	if _, err := emb.Embed(ctx, []string{"第一批", "第二批"}); err == nil {
+		t.Fatal("expected error on conflicting embedding model across batches")
+	}
+}
+
+func TestProvidersPreserveBaseURLQueryStrings(t *testing.T) {
+	ctx := t.Context()
+	audioPath := writeTempAudioFile(t, "q.wav", []byte("RIFFwav"))
+
+	seen := make(map[string]string)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		seen[r.URL.Path] = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/audio/transcriptions":
+			_, _ = w.Write([]byte(`{"text":"你好","segments":[{"start":0,"end":1,"text":"你好"}]}`))
+		case "/dg/v1/listen":
+			_, _ = w.Write([]byte(`{"results":{"utterances":[{"start":0,"end":1,"transcript":"你好","speaker":0}]}}`))
+		case "/openai/embeddings":
+			_, _ = w.Write([]byte(`{"model":"emb","data":[{"index":0,"embedding":[0.5,0.5]}]}`))
+		case "/openai/chat/completions":
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"summary\":\"摘要\"}"}}]}`))
+		default:
+			http.Error(w, "bad path "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	asr, err := NewOpenAICompatASR(OpenAICompatASRConfig{BaseURL: srv.URL + "/v1?version=2", APIKey: "k", Model: "w"})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatASR: %v", err)
+	}
+	if _, err := asr.Transcribe(ctx, ASRRequest{AudioPath: audioPath}); err != nil {
+		t.Fatalf("OpenAICompatASR query URL: %v", err)
+	}
+	if seen["/v1/audio/transcriptions"] != "version=2" {
+		t.Fatalf("OpenAI ASR query = %q, want version=2", seen["/v1/audio/transcriptions"])
+	}
+
+	dg, err := NewDeepgramASR(DeepgramASRConfig{BaseURL: srv.URL + "/dg?version=2", APIKey: "k", Model: "nova-3"})
+	if err != nil {
+		t.Fatalf("NewDeepgramASR: %v", err)
+	}
+	if _, err := dg.Transcribe(ctx, ASRRequest{AudioPath: audioPath}); err != nil {
+		t.Fatalf("DeepgramASR query URL: %v", err)
+	}
+	if !strings.Contains(seen["/dg/v1/listen"], "version=2") || !strings.Contains(seen["/dg/v1/listen"], "model=nova-3") {
+		t.Fatalf("Deepgram query = %q, want version=2 and model=nova-3", seen["/dg/v1/listen"])
+	}
+
+	emb, err := NewOpenAICompatEmbedding(OpenAICompatEmbeddingConfig{BaseURL: srv.URL + "/openai?api-version=2024-10-21", APIKey: "k", Model: "emb"})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatEmbedding: %v", err)
+	}
+	if _, err := emb.Embed(ctx, []string{"测试"}); err != nil {
+		t.Fatalf("OpenAICompatEmbedding query URL: %v", err)
+	}
+	if seen["/openai/embeddings"] != "api-version=2024-10-21" {
+		t.Fatalf("Embedding query = %q", seen["/openai/embeddings"])
+	}
+
+	llm, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{BaseURL: srv.URL + "/openai?api-version=2024-10-21", APIKey: "k", Model: "gpt"})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM: %v", err)
+	}
+	if _, err := llm.Summarize(ctx, SummarizeRequest{Lines: []TranscriptLine{{Speaker: "spk_0", Text: "你好"}}}); err != nil {
+		t.Fatalf("OpenAICompatLLM query URL: %v", err)
+	}
+	if seen["/openai/chat/completions"] != "api-version=2024-10-21" {
+		t.Fatalf("LLM query = %q", seen["/openai/chat/completions"])
+	}
+}

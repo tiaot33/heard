@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
+	"github.com/tiaot33/heard/apps/server/internal/ingest"
 	"github.com/tiaot33/heard/apps/server/internal/provider"
 	"github.com/tiaot33/heard/apps/server/internal/stats"
 )
@@ -23,6 +26,8 @@ const (
 	defaultBaseBackoff  = 5 * time.Second
 	defaultMaxBackoff   = 5 * time.Minute
 	maxLastErrorLen     = 1024
+	cleanupTimeout      = 5 * time.Second
+	maxFinalizeRetries  = 2
 )
 
 type WorkerConfig struct {
@@ -181,7 +186,7 @@ func (w *Worker) executeJob(ctx context.Context, job db.Job) error {
 			case <-hbCtx.Done():
 				return
 			case <-ticker.C:
-				if err := w.store.RenewJobLease(hbCtx, job.ID, job.Attempts, w.now(), w.leaseTTL); err != nil {
+				if err := w.store.RenewJobLease(hbCtx, job.ID, job.LeaseToken, w.now(), w.leaseTTL); err != nil {
 					if errors.Is(err, db.ErrLeaseLost) {
 						cancelJob(db.ErrLeaseLost)
 						return
@@ -206,10 +211,20 @@ func (w *Worker) executeJob(ctx context.Context, job db.Job) error {
 		return db.ErrLeaseLost
 	}
 
+	if errors.Is(err, db.ErrAssetSuperseded) {
+		dbCtx, dbCancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer dbCancel()
+		if settleErr := w.store.SettleSupersededJob(dbCtx, job.ID, job.LeaseToken, w.now()); settleErr != nil && !errors.Is(settleErr, db.ErrLeaseLost) {
+			w.logger.Warn("settle superseded job failed", "job_id", job.ID, "err", settleErr)
+		}
+		w.logger.Info("pipeline job superseded by primary asset; skipped commit", "job_id", job.ID, "asset_id", job.AssetID)
+		return nil
+	}
+
 	if ctx.Err() != nil {
-		relCtx, relCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 		defer relCancel()
-		if relErr := w.store.ReleaseJobOnShutdown(relCtx, job.ID, job.Attempts, w.now()); relErr != nil && !errors.Is(relErr, db.ErrLeaseLost) {
+		if relErr := w.store.ReleaseJobOnShutdown(relCtx, job.ID, job.LeaseToken, w.now()); relErr != nil && !errors.Is(relErr, db.ErrLeaseLost) {
 			w.logger.Warn("release job on shutdown failed", "job_id", job.ID, "err", relErr)
 		}
 		return ctx.Err()
@@ -220,7 +235,9 @@ func (w *Worker) executeJob(ctx context.Context, job db.Job) error {
 	if retryable && job.Attempts < job.MaxAttempts {
 		backoff := w.computeBackoff(job.Attempts)
 		now := w.now()
-		if rqErr := w.store.RequeueJob(ctx, job.ID, job.Attempts, now.Add(backoff), errMsg, now); rqErr != nil && !errors.Is(rqErr, db.ErrLeaseLost) {
+		dbCtx, dbCancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer dbCancel()
+		if rqErr := w.store.RequeueJob(dbCtx, job.ID, job.LeaseToken, now.Add(backoff), errMsg, now); rqErr != nil && !errors.Is(rqErr, db.ErrLeaseLost) {
 			return fmt.Errorf("requeue job %s after error (%w): %v", job.ID, err, rqErr)
 		}
 		w.logger.Warn("pipeline job failed; requeued with backoff",
@@ -233,7 +250,9 @@ func (w *Worker) executeJob(ctx context.Context, job db.Job) error {
 		return err
 	}
 
-	if failErr := w.store.FailJob(ctx, job.ID, job.Attempts, errMsg, w.now()); failErr != nil && !errors.Is(failErr, db.ErrLeaseLost) {
+	dbCtx, dbCancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer dbCancel()
+	if failErr := w.store.FailJob(dbCtx, job.ID, job.LeaseToken, errMsg, w.now()); failErr != nil && !errors.Is(failErr, db.ErrLeaseLost) {
 		return fmt.Errorf("mark job %s failed after error (%w): %v", job.ID, err, failErr)
 	}
 	w.logger.Error("pipeline job permanently failed",
@@ -250,154 +269,274 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 	if err != nil {
 		return permanentErrorf("load audio asset %s: %w", job.AssetID, err)
 	}
-	sess, err := w.store.GetSession(ctx, job.SessionID)
-	if err != nil {
-		return permanentErrorf("load session %s: %w", job.SessionID, err)
+	if asset.Role != "primary" || asset.SessionID != job.SessionID {
+		return db.ErrAssetSuperseded
 	}
 
-	audioPath, err := ResolveArchivedAudioPath(w.dataDir, asset.StoragePath)
-	if err != nil {
-		return err
-	}
-
-	if err := w.store.UpdateJobStage(ctx, job.ID, job.Attempts, "splitting", w.now()); err != nil {
-		return err
-	}
-
-	var (
-		leftPath  string
-		rightPath string
-		tmpDir    string
-	)
-	if asset.ChannelLayout == "dual_me_remote" {
-		tmpDir, err = os.MkdirTemp("", "heard-split-*")
-		if err != nil {
-			return fmt.Errorf("create split temp dir: %w", err)
-		}
-		defer os.RemoveAll(tmpDir)
-
-		leftPath, rightPath, err = SplitDualTrackWAV(ctx, w.ffmpegBin, audioPath, tmpDir)
+	var snap db.SessionTranscriptSnapshot
+	if asset.ASRDone {
+		// ASR already committed for this asset: preserve original transcript_segments immutably and resume downstream.
+		snap, err = w.store.LoadSessionTranscriptForFinalize(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, w.now())
 		if err != nil {
 			return err
 		}
-	}
-
-	if err := w.store.UpdateJobStage(ctx, job.ID, job.Attempts, "transcribing", w.now()); err != nil {
-		return err
-	}
-
-	nowStr := db.FormatTimestamp(w.now())
-	var segments []db.TranscriptSegment
-	if asset.ChannelLayout == "dual_me_remote" {
-		leftSegs, rightSegs, err := w.transcribeDualTracks(ctx, leftPath, rightPath)
-		if err != nil {
-			return err
-		}
-		segments = MergeDualTrackSegments(job.SessionID, leftSegs, rightSegs, nowStr)
 	} else {
-		rawSegs, err := w.asr.Transcribe(ctx, provider.ASRRequest{
-			AudioPath: audioPath,
-			Language:  w.asrLanguage,
-			Diarize:   true,
-		})
+		sess, err := w.store.GetSession(ctx, job.SessionID)
 		if err != nil {
-			return fmt.Errorf("transcribe mixed audio: %w", err)
+			return permanentErrorf("load session %s: %w", job.SessionID, err)
 		}
-		segments = NormalizeMixedSegments(job.SessionID, rawSegs, nowStr)
-	}
 
-	// Phase 1: commit immutable ASR transcript_segments before chunking, embedding, and LLM summarization.
-	if err := w.store.ReplaceTranscriptSegments(ctx, job.ID, job.Attempts, job.SessionID, segments); err != nil {
-		return err
-	}
-
-	if err := w.store.UpdateJobStage(ctx, job.ID, job.Attempts, "chunking", w.now()); err != nil {
-		return err
-	}
-
-	chunkNow := db.FormatTimestamp(w.now())
-	chunks := BuildSemanticChunks(job.SessionID, segments, DefaultMinChunkRunes, DefaultMaxChunkRunes, chunkNow)
-	audioDurMs := max(sess.DurationMs, asset.DurationMs)
-	sessStats, speakerStats := stats.Aggregate(audioDurMs, segments)
-	statsBytes, err := json.Marshal(sessStats)
-	if err != nil {
-		return fmt.Errorf("marshal session stats: %w", err)
-	}
-
-	if err := w.store.UpdateJobStage(ctx, job.ID, job.Attempts, "embedding", w.now()); err != nil {
-		return err
-	}
-
-	if w.embedding != nil && len(chunks) > 0 {
-		texts := make([]string, len(chunks))
-		for i, ch := range chunks {
-			texts[i] = ch.Text
-		}
-		embRes, err := w.embedding.Embed(ctx, texts)
+		audioPath, err := ResolveArchivedAudioPath(w.dataDir, asset.StoragePath)
 		if err != nil {
-			return fmt.Errorf("embed semantic chunks: %w", err)
+			return err
 		}
-		if len(embRes.Vectors) != len(chunks) {
-			return fmt.Errorf("embedding vector count %d does not match chunk count %d", len(embRes.Vectors), len(chunks))
-		}
-		for i := range chunks {
-			chunks[i].EmbeddingModel = embRes.Model
-			chunks[i].EmbeddingDim = embRes.Dim
-			chunks[i].EmbeddingBlob = EncodeFloat32Blob(embRes.Vectors[i])
-		}
-	}
 
-	if err := w.store.UpdateJobStage(ctx, job.ID, job.Attempts, "summarizing", w.now()); err != nil {
-		return err
-	}
-
-	summaryOut := SummaryOutput{
-		Summary:            sess.Summary,
-		KeyConclusionsJSON: cmp.Or(sess.KeyConclusionsJSON, "[]"),
-		ActionItemsJSON:    cmp.Or(sess.ActionItemsJSON, "[]"),
-		TagsJSON:           cmp.Or(sess.TagsJSON, "[]"),
-	}
-	if w.llm != nil && len(segments) > 0 {
-		sumReq := BuildSummarizeRequest(sess, segments, speakerStats)
-		sumRes, err := w.llm.Summarize(ctx, sumReq)
-		if err != nil {
-			return fmt.Errorf("summarize transcript: %w", err)
+		if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "splitting", w.now()); err != nil {
+			return err
 		}
-		summaryOut, err = BuildSummaryOutput(sess, speakerStats, sumRes, db.FormatTimestamp(w.now()))
+
+		useDualSplit := asset.ChannelLayout == "dual_me_remote"
+		if useDualSplit {
+			if probe, probeErr := ingest.ProbeAudio(ctx, audioPath); probeErr == nil && probe.Channels > 0 {
+				switch {
+				case probe.Channels == 1:
+					w.logger.Warn("dual_me_remote asset has 1 channel; falling back to single-track mixed transcription",
+						"asset_id", asset.ID,
+						"session_id", job.SessionID,
+					)
+					useDualSplit = false
+				case probe.Channels > 2:
+					return permanentErrorf("dual_me_remote asset %s has %d channels, expected 2", asset.ID, probe.Channels)
+				}
+			}
+		}
+
+		var (
+			leftPath  string
+			rightPath string
+			tmpDir    string
+		)
+		if useDualSplit {
+			tmpDir, err = os.MkdirTemp("", "heard-split-*")
+			if err != nil {
+				return fmt.Errorf("create split temp dir: %w", err)
+			}
+			defer os.RemoveAll(tmpDir)
+
+			leftPath, rightPath, err = SplitDualTrackWAV(ctx, w.ffmpegBin, audioPath, tmpDir)
+			if err != nil {
+				return err
+			}
+		}
+
+		if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "transcribing", w.now()); err != nil {
+			return err
+		}
+
+		nowStr := db.FormatTimestamp(w.now())
+		var assetSegments []db.TranscriptSegment
+		if useDualSplit {
+			leftSegs, rightSegs, err := w.transcribeDualTracks(ctx, leftPath, rightPath)
+			if err != nil {
+				return err
+			}
+			assetSegments = MergeDualTrackSegments(job.SessionID, leftSegs, rightSegs, nowStr)
+		} else {
+			rawSegs, err := w.asr.Transcribe(ctx, provider.ASRRequest{
+				AudioPath: audioPath,
+				Language:  w.asrLanguage,
+				Diarize:   true,
+			})
+			if err != nil {
+				return fmt.Errorf("transcribe mixed audio: %w", err)
+			}
+			assetSegments = NormalizeMixedSegments(job.SessionID, rawSegs, nowStr)
+		}
+
+		offsetMs := computeAssetOffsetMs(sess.StartedAt, asset.StartedAt)
+		for i := range assetSegments {
+			assetSegments[i].AssetID = asset.ID
+			assetSegments[i].StartMs += offsetMs
+			assetSegments[i].EndMs += offsetMs
+		}
+
+		snap, err = w.store.SaveAssetTranscript(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, assetSegments, w.now())
 		if err != nil {
 			return err
 		}
 	}
 
-	doneNow := w.now()
-	doneNowStr := db.FormatTimestamp(doneNow)
-	return w.store.CompletePipelineJob(ctx, db.PipelineCompletion{
-		JobID:              job.ID,
-		Attempts:           job.Attempts,
-		SessionID:          job.SessionID,
-		Chunks:             chunks,
-		Speakers:           stats.ToDBSessionSpeakers(job.SessionID, speakerStats, doneNowStr),
-		Drafts:             summaryOut.Drafts,
-		Summary:            summaryOut.Summary,
-		KeyConclusionsJSON: summaryOut.KeyConclusionsJSON,
-		ActionItemsJSON:    summaryOut.ActionItemsJSON,
-		TagsJSON:           summaryOut.TagsJSON,
-		StatsJSON:          string(statsBytes),
-		Now:                doneNow,
-	})
+	if !snap.AllPrimaryDone {
+		return w.store.CompleteAssetASROnly(ctx, job.ID, job.LeaseToken, job.SessionID, w.now())
+	}
+
+	for attempt := range maxFinalizeRetries {
+		sess := snap.Session
+		segments := snap.Segments
+
+		if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "chunking", w.now()); err != nil {
+			return err
+		}
+
+		chunkNow := db.FormatTimestamp(w.now())
+		chunks := BuildSemanticChunks(job.SessionID, segments, DefaultMinChunkRunes, DefaultMaxChunkRunes, chunkNow)
+		audioDurMs := max(sess.DurationMs, asset.DurationMs)
+		sessStats, speakerStats := stats.Aggregate(audioDurMs, segments)
+		statsBytes, err := json.Marshal(sessStats)
+		if err != nil {
+			return fmt.Errorf("marshal session stats: %w", err)
+		}
+
+		if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "embedding", w.now()); err != nil {
+			return err
+		}
+
+		if w.embedding != nil && len(chunks) > 0 {
+			texts := make([]string, len(chunks))
+			for i, ch := range chunks {
+				texts[i] = ch.Text
+			}
+			embRes, err := w.embedding.Embed(ctx, texts)
+			if err != nil {
+				return fmt.Errorf("embed semantic chunks: %w", err)
+			}
+			dim, err := validateEmbeddingResult(embRes, len(chunks))
+			if err != nil {
+				return err
+			}
+			for i := range chunks {
+				chunks[i].EmbeddingModel = embRes.Model
+				chunks[i].EmbeddingDim = dim
+				chunks[i].EmbeddingBlob = EncodeFloat32Blob(embRes.Vectors[i])
+			}
+		}
+
+		if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "summarizing", w.now()); err != nil {
+			return err
+		}
+
+		summaryOut := SummaryOutput{
+			Summary:            sess.Summary,
+			KeyConclusionsJSON: cmp.Or(sess.KeyConclusionsJSON, "[]"),
+			ActionItemsJSON:    cmp.Or(sess.ActionItemsJSON, "[]"),
+		}
+		replacePipelineDrafts := false
+		if w.llm != nil && len(segments) > 0 {
+			sumReq := BuildSummarizeRequest(sess, segments, speakerStats)
+			sumRes, err := w.llm.Summarize(ctx, sumReq)
+			if err != nil {
+				return fmt.Errorf("summarize transcript: %w", err)
+			}
+			summaryOut, err = BuildSummaryOutput(sess, speakerStats, sumRes, db.FormatTimestamp(w.now()))
+			if err != nil {
+				return err
+			}
+			replacePipelineDrafts = true
+		}
+
+		doneNow := w.now()
+		doneNowStr := db.FormatTimestamp(doneNow)
+		err = w.store.CompletePipelineJob(ctx, db.PipelineCompletion{
+			JobID:                 job.ID,
+			LeaseToken:            job.LeaseToken,
+			SessionID:             job.SessionID,
+			ExpectedSnapshotHash:  snap.SnapshotHash,
+			Chunks:                chunks,
+			Speakers:              stats.ToDBSessionSpeakers(job.SessionID, speakerStats, doneNowStr),
+			Drafts:                summaryOut.Drafts,
+			ReplacePipelineDrafts: replacePipelineDrafts,
+			Summary:               summaryOut.Summary,
+			KeyConclusionsJSON:    summaryOut.KeyConclusionsJSON,
+			ActionItemsJSON:       summaryOut.ActionItemsJSON,
+			NewTags:               summaryOut.NewTags,
+			StatsJSON:             string(statsBytes),
+			Now:                   doneNow,
+		})
+		if !errors.Is(err, db.ErrSessionSnapshotStale) {
+			return err
+		}
+
+		settled, settleErr := w.store.TrySettleStaleFinalizer(ctx, job.ID, job.LeaseToken, job.SessionID, w.now())
+		if settleErr != nil {
+			return settleErr
+		}
+		if settled {
+			return nil
+		}
+		if attempt+1 == maxFinalizeRetries {
+			return err
+		}
+
+		snap, err = w.store.LoadSessionTranscriptForFinalize(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, w.now())
+		if err != nil {
+			return err
+		}
+		if !snap.AllPrimaryDone {
+			return w.store.CompleteAssetASROnly(ctx, job.ID, job.LeaseToken, job.SessionID, w.now())
+		}
+	}
+	return nil
+}
+
+func computeAssetOffsetMs(sessionStartedAt, assetStartedAt string) int64 {
+	sessStart, err1 := time.Parse(time.RFC3339Nano, strings.TrimSpace(sessionStartedAt))
+	assetStart, err2 := time.Parse(time.RFC3339Nano, strings.TrimSpace(assetStartedAt))
+	if err1 != nil || err2 != nil {
+		return 0
+	}
+	return max(int64(0), assetStart.Sub(sessStart).Milliseconds())
+}
+
+func validateEmbeddingResult(res provider.EmbeddingResult, wantCount int) (int, error) {
+	if len(res.Vectors) != wantCount {
+		return 0, fmt.Errorf("embedding vector count %d does not match chunk count %d", len(res.Vectors), wantCount)
+	}
+	if wantCount == 0 {
+		return 0, nil
+	}
+	if res.Dim < 0 {
+		return 0, fmt.Errorf("invalid negative embedding dimension %d", res.Dim)
+	}
+	dim := res.Dim
+	if dim == 0 {
+		dim = len(res.Vectors[0])
+	}
+	if dim <= 0 {
+		return 0, errors.New("embedding vector dimension must be positive")
+	}
+	for i, vec := range res.Vectors {
+		if len(vec) != dim {
+			return 0, fmt.Errorf("embedding vector %d has length %d, want %d", i, len(vec), dim)
+		}
+		for j, v := range vec {
+			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+				return 0, fmt.Errorf("embedding vector %d[%d] contains non-finite value", i, j)
+			}
+		}
+	}
+	return dim, nil
 }
 
 func (w *Worker) transcribeDualTracks(ctx context.Context, leftPath, rightPath string) ([]provider.ASRSegment, []provider.ASRSegment, error) {
-	subCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	subCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 
 	var (
 		leftSegs  []provider.ASRSegment
 		rightSegs []provider.ASRSegment
 		leftErr   error
 		rightErr  error
+		firstErr  error
+		errOnce   sync.Once
 		wg        sync.WaitGroup
 	)
+	recordErr := func(track string, err error) {
+		wrapped := fmt.Errorf("transcribe %s track: %w", track, err)
+		errOnce.Do(func() {
+			firstErr = wrapped
+			cancel(wrapped)
+		})
+	}
 
 	wg.Go(func() {
 		leftSegs, leftErr = w.asr.Transcribe(subCtx, provider.ASRRequest{
@@ -406,7 +545,7 @@ func (w *Worker) transcribeDualTracks(ctx context.Context, leftPath, rightPath s
 			Diarize:   false,
 		})
 		if leftErr != nil {
-			cancel()
+			recordErr("left", leftErr)
 		}
 	})
 
@@ -417,16 +556,21 @@ func (w *Worker) transcribeDualTracks(ctx context.Context, leftPath, rightPath s
 			Diarize:   true,
 		})
 		if rightErr != nil {
-			cancel()
+			recordErr("right", rightErr)
 		}
 	})
 
 	wg.Wait()
-	if leftErr != nil {
-		return nil, nil, fmt.Errorf("transcribe left track: %w", leftErr)
-	}
-	if rightErr != nil {
-		return nil, nil, fmt.Errorf("transcribe right track: %w", rightErr)
+	if firstErr != nil {
+		if ctx.Err() == nil && errors.Is(firstErr, context.Canceled) {
+			if leftErr != nil && !errors.Is(leftErr, context.Canceled) {
+				return nil, nil, fmt.Errorf("transcribe left track: %w", leftErr)
+			}
+			if rightErr != nil && !errors.Is(rightErr, context.Canceled) {
+				return nil, nil, fmt.Errorf("transcribe right track: %w", rightErr)
+			}
+		}
+		return nil, nil, firstErr
 	}
 	return leftSegs, rightSegs, nil
 }
@@ -451,8 +595,13 @@ func isRetryableError(err error) bool {
 }
 
 func truncateError(msg string) string {
-	if len(msg) <= maxLastErrorLen {
-		return msg
+	valid := strings.ToValidUTF8(msg, "\uFFFD")
+	if len(valid) <= maxLastErrorLen {
+		return valid
 	}
-	return msg[:maxLastErrorLen]
+	cut := maxLastErrorLen
+	for cut > 0 && !utf8.RuneStart(valid[cut]) {
+		cut--
+	}
+	return valid[:cut]
 }

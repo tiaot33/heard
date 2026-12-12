@@ -1,13 +1,18 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"encoding/json/jsontext"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -111,7 +116,48 @@ func (e *APIError) IsRetryable() bool {
 
 func readErrorBody(r io.Reader) string {
 	raw, _ := io.ReadAll(io.LimitReader(r, maxErrorBodyBytes))
-	return strings.TrimSpace(string(raw))
+	raw = trimIncompleteTrailingUTF8(raw)
+	return strings.TrimSpace(strings.ToValidUTF8(string(raw), "\uFFFD"))
+}
+
+func trimIncompleteTrailingUTF8(b []byte) []byte {
+	for i := len(b) - 1; i >= 0 && len(b)-i <= utf8.UTFMax; i-- {
+		if utf8.RuneStart(b[i]) {
+			if !utf8.FullRune(b[i:]) {
+				return b[:i]
+			}
+			return b
+		}
+	}
+	return b
+}
+
+func buildEndpointURL(baseRaw, suffix string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(baseRaw)
+	if trimmed == "" {
+		return nil, errors.New("base URL is required")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("base URL must be a valid http(s) URL, got %q", baseRaw)
+	}
+	if u.Fragment != "" {
+		return nil, fmt.Errorf("base URL must not contain a URL fragment, got %q", baseRaw)
+	}
+	joined := u.Clone()
+	joined.Path = strings.TrimRight(joined.Path, "/") + "/" + strings.TrimLeft(suffix, "/")
+	joined.RawPath = ""
+	return joined, nil
+}
+
+func hasNonNullJSONValue(raw jsontext.Value) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte(`""`))
+}
+
+func isJSONObject(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) >= 2 && trimmed[0] == '{'
 }
 
 func readBoundedBody(r io.Reader) ([]byte, error) {

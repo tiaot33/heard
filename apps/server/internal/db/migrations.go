@@ -175,6 +175,17 @@ CREATE INDEX IF NOT EXISTS idx_semantic_chunks_session_id ON semantic_chunks(ses
 CREATE INDEX IF NOT EXISTS idx_edit_drafts_session_status ON edit_drafts(session_id, status);
 `,
 	},
+	{
+		version: 2,
+		name:    "pipeline_hardening_columns",
+		sql: `
+ALTER TABLE audio_assets ADD COLUMN asr_done INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE transcript_segments ADD COLUMN asset_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE jobs ADD COLUMN lease_token TEXT NOT NULL DEFAULT '';
+ALTER TABLE edit_drafts ADD COLUMN source TEXT NOT NULL DEFAULT 'external';
+CREATE INDEX IF NOT EXISTS idx_transcript_segments_session_asset ON transcript_segments(session_id, asset_id);
+`,
+	},
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {

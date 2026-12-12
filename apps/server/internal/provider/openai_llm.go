@@ -3,12 +3,14 @@ package provider
 import (
 	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -43,9 +45,9 @@ type OpenAICompatLLM struct {
 }
 
 func NewOpenAICompatLLM(cfg OpenAICompatLLMConfig) (*OpenAICompatLLM, error) {
-	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
-	if base == "" {
-		return nil, errors.New("openai_compat LLM base URL is required")
+	endpointURL, err := buildEndpointURL(cfg.BaseURL, "/chat/completions")
+	if err != nil {
+		return nil, fmt.Errorf("openai_compat LLM %w", err)
 	}
 	if strings.TrimSpace(cfg.APIKey) == "" {
 		return nil, errors.New("openai_compat LLM API key is required")
@@ -58,7 +60,7 @@ func NewOpenAICompatLLM(cfg OpenAICompatLLMConfig) (*OpenAICompatLLM, error) {
 		client = &http.Client{Timeout: defaultLLMTimeout}
 	}
 	return &OpenAICompatLLM{
-		endpoint: base + "/chat/completions",
+		endpoint: endpointURL.String(),
 		apiKey:   strings.TrimSpace(cfg.APIKey),
 		model:    strings.TrimSpace(cfg.Model),
 		client:   client,
@@ -82,6 +84,7 @@ type openAIChatMessage struct {
 }
 
 type openAIChatResponse struct {
+	Error   jsontext.Value `json:"error"`
 	Choices []struct {
 		Message struct {
 			Content string `json:"content"`
@@ -135,9 +138,16 @@ func (c *OpenAICompatLLM) Summarize(ctx context.Context, req SummarizeRequest) (
 		return SummarizeResult{}, fmt.Errorf("read LLM response: %w", err)
 	}
 
+	if !isJSONObject(body) {
+		return SummarizeResult{}, errors.New("decode LLM response: expected JSON object")
+	}
+
 	var parsed openAIChatResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return SummarizeResult{}, fmt.Errorf("decode LLM response: %w", err)
+	}
+	if hasNonNullJSONValue(parsed.Error) {
+		return SummarizeResult{}, fmt.Errorf("openai_compat LLM response error: %s", string(bytes.TrimSpace(parsed.Error)))
 	}
 	if len(parsed.Choices) == 0 {
 		return SummarizeResult{}, errors.New("LLM response contained no choices")
@@ -147,12 +157,19 @@ func (c *OpenAICompatLLM) Summarize(ctx context.Context, req SummarizeRequest) (
 	if rawJSON == "" {
 		return SummarizeResult{}, errors.New("LLM response content is empty")
 	}
+	if !isJSONObject([]byte(rawJSON)) {
+		return SummarizeResult{}, errors.New("LLM summary content must be a JSON object")
+	}
 
 	var result SummarizeResult
 	if err := json.Unmarshal([]byte(rawJSON), &result); err != nil {
 		return SummarizeResult{}, fmt.Errorf("decode LLM summary JSON: %w", err)
 	}
-	return sanitizeSummarizeResult(result), nil
+	sanitized := sanitizeSummarizeResult(result)
+	if sanitized.Summary == "" {
+		return SummarizeResult{}, errors.New("LLM response missing non-empty summary")
+	}
+	return sanitized, nil
 }
 
 func buildSummarizeUserPrompt(req SummarizeRequest) string {
@@ -182,8 +199,16 @@ func buildSummarizeUserPrompt(req SummarizeRequest) string {
 	for _, line := range req.Lines {
 		sec := line.StartMs / 1000
 		formatted := fmt.Sprintf("[%02d:%02d] %s: %s\n", sec/60, sec%60, line.Speaker, line.Text)
-		lineRunes := len([]rune(formatted))
+		lineRunes := utf8.RuneCountInString(formatted)
 		if totalRunes+lineRunes > maxPromptTranscriptRunes {
+			remain := maxPromptTranscriptRunes - totalRunes
+			if remain > 0 {
+				truncated := truncateRunes(formatted, remain)
+				b.WriteString(truncated)
+				if !strings.HasSuffix(truncated, "\n") {
+					b.WriteByte('\n')
+				}
+			}
 			b.WriteString("\n[... 后续逐字稿因长度限制已截断 ...]\n")
 			break
 		}
@@ -191,6 +216,20 @@ func buildSummarizeUserPrompt(req SummarizeRequest) string {
 		totalRunes += lineRunes
 	}
 	return b.String()
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
 }
 
 func stripCodeFences(s string) string {

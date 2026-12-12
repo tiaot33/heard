@@ -2,8 +2,10 @@ package provider
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -35,9 +37,9 @@ type OpenAICompatASR struct {
 }
 
 func NewOpenAICompatASR(cfg OpenAICompatASRConfig) (*OpenAICompatASR, error) {
-	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
-	if base == "" {
-		return nil, errors.New("openai_compat ASR base URL is required")
+	endpointURL, err := buildEndpointURL(cfg.BaseURL, "/audio/transcriptions")
+	if err != nil {
+		return nil, fmt.Errorf("openai_compat ASR %w", err)
 	}
 	if strings.TrimSpace(cfg.APIKey) == "" {
 		return nil, errors.New("openai_compat ASR API key is required")
@@ -50,7 +52,7 @@ func NewOpenAICompatASR(cfg OpenAICompatASRConfig) (*OpenAICompatASR, error) {
 		client = &http.Client{Timeout: defaultASRTimeout}
 	}
 	return &OpenAICompatASR{
-		endpoint:       base + "/audio/transcriptions",
+		endpoint:       endpointURL.String(),
 		apiKey:         strings.TrimSpace(cfg.APIKey),
 		model:          strings.TrimSpace(cfg.Model),
 		language:       strings.TrimSpace(cfg.Language),
@@ -60,9 +62,10 @@ func NewOpenAICompatASR(cfg OpenAICompatASRConfig) (*OpenAICompatASR, error) {
 }
 
 type openAIASRResponse struct {
-	Text     string            `json:"text"`
-	Duration float64           `json:"duration"`
-	Segments []openAIASRSegRaw `json:"segments"`
+	Error    jsontext.Value     `json:"error"`
+	Text     *string            `json:"text"`
+	Duration float64            `json:"duration"`
+	Segments *[]openAIASRSegRaw `json:"segments"`
 }
 
 type openAIASRSegRaw struct {
@@ -158,13 +161,30 @@ func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASR
 		return nil, fmt.Errorf("read openai_compat ASR response: %w", err)
 	}
 
+	if !isJSONObject(body) {
+		return nil, errors.New("decode openai_compat ASR response: expected JSON object")
+	}
+
 	var parsed openAIASRResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil, fmt.Errorf("decode openai_compat ASR response: %w", err)
 	}
+	if hasNonNullJSONValue(parsed.Error) {
+		return nil, fmt.Errorf("openai_compat ASR response error: %s", strings.TrimSpace(string(bytes.TrimSpace(parsed.Error))))
+	}
+	if parsed.Text == nil && parsed.Segments == nil {
+		return nil, errors.New("openai_compat ASR response missing required text or segments field")
+	}
 
-	if len(parsed.Segments) == 0 {
-		text := strings.TrimSpace(parsed.Text)
+	var rawSegs []openAIASRSegRaw
+	if parsed.Segments != nil {
+		rawSegs = *parsed.Segments
+	}
+	if len(rawSegs) == 0 {
+		var text string
+		if parsed.Text != nil {
+			text = strings.TrimSpace(*parsed.Text)
+		}
 		if text == "" {
 			return nil, nil
 		}
@@ -175,8 +195,8 @@ func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASR
 		}}, nil
 	}
 
-	segments := make([]ASRSegment, 0, len(parsed.Segments))
-	for _, raw := range parsed.Segments {
+	segments := make([]ASRSegment, 0, len(rawSegs))
+	for _, raw := range rawSegs {
 		text := strings.TrimSpace(raw.Text)
 		if text == "" {
 			continue

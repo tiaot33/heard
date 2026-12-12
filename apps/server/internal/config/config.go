@@ -21,6 +21,7 @@ const (
 	DefaultASRLanguage          = "zh"
 	DefaultPipelineWorkers      = 1
 	DefaultPipelineLeaseTTL     = 5 * time.Minute
+	MinPipelineLeaseTTL         = 10 * time.Millisecond
 	DefaultPipelinePollInterval = 2 * time.Second
 	DefaultFFmpegBin            = "ffmpeg"
 )
@@ -140,8 +141,8 @@ func (c Config) Validate() error {
 	if c.PipelineWorkers <= 0 {
 		errs = append(errs, errors.New("HEARD_PIPELINE_WORKERS must be positive"))
 	}
-	if c.PipelineLeaseTTL <= 0 {
-		errs = append(errs, errors.New("HEARD_PIPELINE_LEASE_TTL must be positive"))
+	if c.PipelineLeaseTTL < MinPipelineLeaseTTL {
+		errs = append(errs, fmt.Errorf("HEARD_PIPELINE_LEASE_TTL must be at least %s", MinPipelineLeaseTTL))
 	}
 	if c.PipelinePollInterval <= 0 {
 		errs = append(errs, errors.New("HEARD_PIPELINE_POLL_INTERVAL must be positive"))
@@ -161,6 +162,9 @@ func validateHTTPURL(envName, raw string) error {
 	u, err := url.Parse(trimmed)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("%s must be a valid http(s) URL, got %q", envName, raw)
+	}
+	if u.Fragment != "" {
+		return fmt.Errorf("%s must not contain a URL fragment, got %q", envName, raw)
 	}
 	return nil
 }

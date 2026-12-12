@@ -9,7 +9,11 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/tiaot33/heard/apps/server/internal/ingest"
 )
 
 const maxFFmpegStderrBytes = 8 << 10
@@ -38,29 +42,37 @@ func ResolveArchivedAudioPath(dataDir, storagePath string) (string, error) {
 	if strings.HasPrefix(storagePath, "/") || filepath.IsAbs(storagePath) {
 		return "", permanentErrorf("audio storage_path must be relative: %q", storagePath)
 	}
+	if slices.Contains(strings.Split(storagePath, "/"), "..") {
+		return "", permanentErrorf("audio storage_path must not contain '..': %q", storagePath)
+	}
 
 	cleanRel := path.Clean(storagePath)
-	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") || strings.HasPrefix(cleanRel, "/") {
-		return "", permanentErrorf("audio storage_path escapes data_dir: %q", storagePath)
+	subRel, ok := strings.CutPrefix(cleanRel, "archive/")
+	if !ok || subRel == "" || subRel == "." || subRel == ".." || strings.HasPrefix(subRel, "../") {
+		return "", permanentErrorf("audio storage_path must reside under archive/: %q", storagePath)
 	}
 
 	absDataDir, err := filepath.Abs(dataDir)
 	if err != nil {
 		return "", permanentErrorf("resolve data_dir: %w", err)
 	}
+	absArchiveDir := filepath.Join(absDataDir, "archive")
 
-	root, err := os.OpenRoot(absDataDir)
+	root, err := os.OpenRoot(absArchiveDir)
 	if err != nil {
-		return "", permanentErrorf("open data_dir root: %w", err)
+		return "", permanentErrorf("open archive root: %w", err)
 	}
 	defer root.Close()
 
-	info, err := root.Stat(cleanRel)
+	info, err := root.Lstat(subRel)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", permanentErrorf("archived audio not found at %q", cleanRel)
 		}
 		return "", permanentErrorf("stat archived audio %q: %w", cleanRel, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", permanentErrorf("archived audio %q must not be a symlink", cleanRel)
 	}
 	if !info.Mode().IsRegular() {
 		return "", permanentErrorf("archived audio %q is not a regular file", cleanRel)
@@ -69,10 +81,14 @@ func ResolveArchivedAudioPath(dataDir, storagePath string) (string, error) {
 		return "", permanentErrorf("archived audio %q is empty", cleanRel)
 	}
 
-	return filepath.Join(absDataDir, filepath.FromSlash(cleanRel)), nil
+	return filepath.Join(absArchiveDir, filepath.FromSlash(subRel)), nil
 }
 
 func SplitDualTrackWAV(ctx context.Context, ffmpegBin, inputPath, outDir string) (leftPath, rightPath string, err error) {
+	if probe, probeErr := ingest.ProbeAudio(ctx, inputPath); probeErr == nil && probe.Channels > 0 && probe.Channels != 2 {
+		return "", "", permanentErrorf("cannot split dual-track audio: input has %d channel(s), expected 2", probe.Channels)
+	}
+
 	if strings.TrimSpace(ffmpegBin) == "" {
 		ffmpegBin = "ffmpeg"
 	}
@@ -125,5 +141,14 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 func (b *limitedBuffer) String() string {
-	return b.buf.String()
+	raw := b.buf.Bytes()
+	for i := len(raw) - 1; i >= 0 && len(raw)-i <= utf8.UTFMax; i-- {
+		if utf8.RuneStart(raw[i]) {
+			if !utf8.FullRune(raw[i:]) {
+				raw = raw[:i]
+			}
+			break
+		}
+	}
+	return strings.ToValidUTF8(string(raw), "\uFFFD")
 }

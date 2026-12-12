@@ -37,22 +37,6 @@ func BuildSemanticChunks(sessionID string, segments []db.TranscriptSegment, minR
 		maxRunes = max(DefaultMaxChunkRunes, minRunes)
 	}
 
-	pieces := make([]chunkPiece, 0, len(segments))
-	for _, seg := range segments {
-		text := strings.TrimSpace(seg.Text)
-		if text == "" {
-			continue
-		}
-		speaker := seg.SpeakerLabel
-		if speaker == "" {
-			speaker = "spk_0"
-		}
-		pieces = append(pieces, splitSegmentToPieces(speaker, text, seg.StartMs, seg.EndMs, maxRunes)...)
-	}
-	if len(pieces) == 0 {
-		return nil
-	}
-
 	var (
 		chunks     []db.SemanticChunk
 		curPieces  []chunkPiece
@@ -101,92 +85,122 @@ func BuildSemanticChunks(sessionID string, segments []db.TranscriptSegment, minR
 		curRunes = 0
 	}
 
-	for _, p := range pieces {
+	appendPiece := func(p chunkPiece) {
 		if len(curPieces) == 0 {
 			curPieces = append(curPieces, p)
 			curRunes = p.runeLen
-			continue
+			return
 		}
-		if curRunes+1+p.runeLen <= maxRunes {
-			curPieces = append(curPieces, p)
-			curRunes += 1 + p.runeLen
-			continue
-		}
-		flush()
 		curPieces = append(curPieces, p)
-		curRunes = p.runeLen
+		curRunes += 1 + p.runeLen
+	}
+
+	for _, seg := range segments {
+		text := strings.TrimSpace(seg.Text)
+		if text == "" {
+			continue
+		}
+		speaker := seg.SpeakerLabel
+		if speaker == "" {
+			speaker = "spk_0"
+		}
+		prefix := speaker + ": "
+		prefixRunes := utf8.RuneCountInString(prefix)
+		runes := []rune(text)
+		totalContent := len(runes)
+		startMs := max(int64(0), seg.StartMs)
+		endMs := max(startMs, seg.EndMs)
+		spanMs := endMs - startMs
+
+		offset := 0
+		for offset < totalContent {
+			if offset > 0 {
+				for offset < totalContent && (runes[offset] == ' ' || runes[offset] == '\t' || runes[offset] == '\n') {
+					offset++
+				}
+				if offset >= totalContent {
+					break
+				}
+			}
+
+			remain := totalContent - offset
+			sep := 0
+			if len(curPieces) > 0 {
+				sep = 1
+			}
+
+			// Whole remaining segment fits in current chunk.
+			if curRunes+sep+prefixRunes+remain <= maxRunes {
+				partText := strings.TrimSpace(string(runes[offset:]))
+				if partText != "" {
+					partStart := startMs + (spanMs*int64(offset))/int64(totalContent)
+					f := prefix + partText
+					appendPiece(chunkPiece{
+						speaker:   speaker,
+						startMs:   partStart,
+						endMs:     max(partStart, endMs),
+						formatted: f,
+						runeLen:   utf8.RuneCountInString(f),
+					})
+				}
+				break
+			}
+
+			// Current chunk already meets minRunes: flush cleanly at the turn boundary.
+			if len(curPieces) > 0 && curRunes >= minRunes {
+				flush()
+				continue
+			}
+
+			availContent := maxRunes - curRunes - sep - prefixRunes
+			if availContent < 1 {
+				if len(curPieces) > 0 {
+					flush()
+					continue
+				}
+				availContent = 1
+			}
+
+			takeMax := min(remain, availContent)
+			minContent := max(1, min(takeMax, minRunes-curRunes-sep-prefixRunes))
+			take := chooseSplitLength(runes[offset:offset+takeMax], minContent)
+
+			partText := strings.TrimSpace(string(runes[offset : offset+take]))
+			if partText != "" {
+				partStart := startMs + (spanMs*int64(offset))/int64(totalContent)
+				partEnd := startMs + (spanMs*int64(offset+take))/int64(totalContent)
+				f := prefix + partText
+				appendPiece(chunkPiece{
+					speaker:   speaker,
+					startMs:   partStart,
+					endMs:     max(partStart, partEnd),
+					formatted: f,
+					runeLen:   utf8.RuneCountInString(f),
+				})
+				flush()
+			}
+			offset += take
+		}
 	}
 	flush()
 
 	return chunks
 }
 
-func splitSegmentToPieces(speaker, text string, startMs, endMs int64, maxRunes int) []chunkPiece {
-	prefix := speaker + ": "
-	formatted := prefix + text
-	totalRunes := utf8.RuneCountInString(formatted)
-	if totalRunes <= maxRunes {
-		return []chunkPiece{{
-			speaker:   speaker,
-			startMs:   startMs,
-			endMs:     max(startMs, endMs),
-			formatted: formatted,
-			runeLen:   totalRunes,
-		}}
-	}
-
-	prefixRunes := utf8.RuneCountInString(prefix)
-	maxContent := max(1, maxRunes-prefixRunes)
-	runes := []rune(text)
-	totalContent := len(runes)
-	spanMs := max(int64(0), endMs-startMs)
-
-	var out []chunkPiece
-	offset := 0
-	for offset < totalContent {
-		remain := totalContent - offset
-		take := remain
-		if remain > maxContent {
-			take = chooseSplitLength(runes[offset : offset+maxContent])
-		}
-		partRunes := runes[offset : offset+take]
-		partText := strings.TrimSpace(string(partRunes))
-		if partText != "" {
-			partStart := startMs + (spanMs*int64(offset))/int64(totalContent)
-			partEnd := startMs + (spanMs*int64(offset+take))/int64(totalContent)
-			f := prefix + partText
-			out = append(out, chunkPiece{
-				speaker:   speaker,
-				startMs:   partStart,
-				endMs:     max(partStart, partEnd),
-				formatted: f,
-				runeLen:   utf8.RuneCountInString(f),
-			})
-		}
-		offset += take
-		for offset < totalContent && (runes[offset] == ' ' || runes[offset] == '\t' || runes[offset] == '\n') {
-			offset++
-		}
-	}
-	return out
-}
-
-func chooseSplitLength(window []rune) int {
+func chooseSplitLength(window []rune, minLen int) int {
 	n := len(window)
-	minPref := n / 2
+	if n <= 1 {
+		return n
+	}
+	minIdx := max(0, min(n, minLen)-1)
 
-	for i := n - 1; i >= minPref; i-- {
+	for i := n - 1; i >= minIdx; i-- {
 		if isSentenceBoundary(window[i]) {
 			return i + 1
 		}
 	}
-	for i := n - 1; i >= minPref; i-- {
+	for i := n - 1; i >= minIdx; i-- {
 		if isClauseBoundary(window[i]) {
-			return i + 1
-		}
-	}
-	for i := minPref - 1; i >= 1; i-- {
-		if isSentenceBoundary(window[i]) {
 			return i + 1
 		}
 	}

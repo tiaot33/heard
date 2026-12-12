@@ -178,6 +178,25 @@ func TestLoadPipelineDefaultsAndFailClosedValidation(t *testing.T) {
 			name: "invalid workers",
 			env:  map[string]string{"HEARD_PIPELINE_WORKERS": "0"},
 		},
+		{
+			name: "sub-millisecond lease ttl",
+			env: map[string]string{
+				"HEARD_ASR_PROVIDER":       "openai_compat",
+				"HEARD_ASR_BASE_URL":       "https://api.example.com/v1",
+				"HEARD_ASR_API_KEY":        "k",
+				"HEARD_ASR_MODEL":          "m",
+				"HEARD_PIPELINE_LEASE_TTL": "500us",
+			},
+		},
+		{
+			name: "asr url with fragment",
+			env: map[string]string{
+				"HEARD_ASR_PROVIDER": "openai_compat",
+				"HEARD_ASR_BASE_URL": "https://api.example.com/v1#frag",
+				"HEARD_ASR_API_KEY":  "k",
+				"HEARD_ASR_MODEL":    "m",
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := Load(nil, baseEnv(tc.env)); err == nil {

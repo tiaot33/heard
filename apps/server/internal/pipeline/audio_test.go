@@ -111,8 +111,21 @@ func TestResolveArchivedAudioPathPreventsTraversal(t *testing.T) {
 	if err := os.WriteFile(outsideFile, []byte("secret"), 0o644); err != nil {
 		t.Fatalf("write outside: %v", err)
 	}
+	dbFile := filepath.Join(dataDir, "heard.db")
+	if err := os.WriteFile(dbFile, []byte("SQLite format 3"), 0o644); err != nil {
+		t.Fatalf("write dbFile: %v", err)
+	}
+	inboxFile := filepath.Join(dataDir, "inbox", "fixture.wav")
+	if err := os.MkdirAll(filepath.Dir(inboxFile), 0o755); err != nil {
+		t.Fatalf("mkdir inbox: %v", err)
+	}
+	if err := os.WriteFile(inboxFile, []byte("RIFFinbox"), 0o644); err != nil {
+		t.Fatalf("write inboxFile: %v", err)
+	}
 	escapeLink := filepath.Join(dataDir, "archive", "escape.wav")
 	_ = os.Symlink(outsideFile, escapeLink)
+	dbLink := filepath.Join(dataDir, "archive", "dblink.wav")
+	_ = os.Symlink(dbFile, dbLink)
 
 	got, err := ResolveArchivedAudioPath(dataDir, "archive/2026/12/sample.wav")
 	if err != nil {
@@ -126,6 +139,11 @@ func TestResolveArchivedAudioPathPreventsTraversal(t *testing.T) {
 		"",
 		"../secret.wav",
 		"archive/../../../secret.wav",
+		"archive/../heard.db",
+		"heard.db",
+		"inbox/fixture.wav",
+		"archive/dblink.wav",
+		"archive/",
 		"/etc/passwd",
 		`archive\2026\sample.wav`,
 		"archive/escape.wav",

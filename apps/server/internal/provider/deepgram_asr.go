@@ -1,8 +1,10 @@
 package provider
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -23,17 +25,17 @@ type DeepgramASRConfig struct {
 }
 
 type DeepgramASR struct {
-	baseURL  string
-	apiKey   string
-	model    string
-	language string
-	client   *http.Client
+	endpointURL *url.URL
+	apiKey      string
+	model       string
+	language    string
+	client      *http.Client
 }
 
 func NewDeepgramASR(cfg DeepgramASRConfig) (*DeepgramASR, error) {
-	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
-	if base == "" {
-		return nil, errors.New("deepgram ASR base URL is required")
+	endpointURL, err := buildEndpointURL(cfg.BaseURL, "/v1/listen")
+	if err != nil {
+		return nil, fmt.Errorf("deepgram ASR %w", err)
 	}
 	if strings.TrimSpace(cfg.APIKey) == "" {
 		return nil, errors.New("deepgram ASR API key is required")
@@ -46,33 +48,38 @@ func NewDeepgramASR(cfg DeepgramASRConfig) (*DeepgramASR, error) {
 		client = &http.Client{Timeout: defaultASRTimeout}
 	}
 	return &DeepgramASR{
-		baseURL:  base,
-		apiKey:   strings.TrimSpace(cfg.APIKey),
-		model:    strings.TrimSpace(cfg.Model),
-		language: strings.TrimSpace(cfg.Language),
-		client:   client,
+		endpointURL: endpointURL,
+		apiKey:      strings.TrimSpace(cfg.APIKey),
+		model:       strings.TrimSpace(cfg.Model),
+		language:    strings.TrimSpace(cfg.Language),
+		client:      client,
 	}, nil
 }
 
+type deepgramResults struct {
+	Utterances []struct {
+		Start      float64 `json:"start"`
+		End        float64 `json:"end"`
+		Confidence float64 `json:"confidence"`
+		Transcript string  `json:"transcript"`
+		Speaker    *int    `json:"speaker"`
+	} `json:"utterances"`
+	Channels []struct {
+		Alternatives []struct {
+			Transcript string  `json:"transcript"`
+			Confidence float64 `json:"confidence"`
+		} `json:"alternatives"`
+	} `json:"channels"`
+}
+
 type deepgramResponse struct {
+	ErrCode  jsontext.Value `json:"err_code"`
+	ErrMsg   jsontext.Value `json:"err_msg"`
+	Error    jsontext.Value `json:"error"`
 	Metadata struct {
 		Duration float64 `json:"duration"`
 	} `json:"metadata"`
-	Results struct {
-		Utterances []struct {
-			Start      float64 `json:"start"`
-			End        float64 `json:"end"`
-			Confidence float64 `json:"confidence"`
-			Transcript string  `json:"transcript"`
-			Speaker    *int    `json:"speaker"`
-		} `json:"utterances"`
-		Channels []struct {
-			Alternatives []struct {
-				Transcript string  `json:"transcript"`
-				Confidence float64 `json:"confidence"`
-			} `json:"alternatives"`
-		} `json:"channels"`
-	} `json:"results"`
+	Results *deepgramResults `json:"results"`
 }
 
 func (c *DeepgramASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegment, error) {
@@ -90,10 +97,7 @@ func (c *DeepgramASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegm
 		return nil, fmt.Errorf("stat audio file: %w", err)
 	}
 
-	endpoint, err := url.Parse(c.baseURL + "/v1/listen")
-	if err != nil {
-		return nil, fmt.Errorf("build deepgram URL: %w", err)
-	}
+	endpoint := c.endpointURL.Clone()
 	q := endpoint.Query()
 	q.Set("model", c.model)
 	q.Set("diarize", strconv.FormatBool(req.Diarize))
@@ -131,9 +135,25 @@ func (c *DeepgramASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegm
 		return nil, fmt.Errorf("read deepgram response: %w", err)
 	}
 
+	if !isJSONObject(body) {
+		return nil, errors.New("decode deepgram response: expected JSON object")
+	}
+
 	var parsed deepgramResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil, fmt.Errorf("decode deepgram response: %w", err)
+	}
+	if hasNonNullJSONValue(parsed.Error) || hasNonNullJSONValue(parsed.ErrCode) || hasNonNullJSONValue(parsed.ErrMsg) {
+		var parts []string
+		for _, raw := range []jsontext.Value{parsed.ErrCode, parsed.ErrMsg, parsed.Error} {
+			if hasNonNullJSONValue(raw) {
+				parts = append(parts, string(bytes.TrimSpace(raw)))
+			}
+		}
+		return nil, fmt.Errorf("deepgram ASR response error: %s", strings.Join(parts, ": "))
+	}
+	if parsed.Results == nil {
+		return nil, errors.New("deepgram ASR response missing required results field")
 	}
 
 	if len(parsed.Results.Utterances) > 0 {

@@ -437,6 +437,9 @@ func (s *Service) IngestStaged(ctx context.Context, meta Meta, staged *StagedFil
 			sourceApp = cmp.Or(sourceApp, meta.SourceApp)
 			deviceName = cmp.Or(deviceName, meta.DeviceName)
 			sessionClientID = cmp.Or(sessionClientID, meta.SessionClientID)
+			if needNewJob && (status == "done" || status == "failed") {
+				status = "queued"
+			}
 		}
 
 		mergedTags := mergeTagsJSON(target.TagsJSON, meta.Tags)

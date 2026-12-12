@@ -166,6 +166,7 @@ type Job struct {
 	Attempts    int    `json:"attempts"`
 	MaxAttempts int    `json:"max_attempts"`
 	LeaseUntil  string `json:"lease_until,omitempty"`
+	LeaseToken  string `json:"-"`
 	LastError   string `json:"last_error,omitempty"`
 	CreatedAt   string `json:"created_at"`
 	UpdatedAt   string `json:"updated_at"`
@@ -178,12 +179,12 @@ func (s *Store) GetJob(ctx context.Context, jobID string) (Job, error) {
 	)
 	err := s.reader.QueryRowContext(ctx, `
 		SELECT id, session_id, asset_id, job_type, status, stage,
-		       attempts, max_attempts, lease_until, last_error, created_at, updated_at
+		       attempts, max_attempts, lease_until, lease_token, last_error, created_at, updated_at
 		FROM jobs
 		WHERE id = ?
 	`, jobID).Scan(
 		&j.ID, &j.SessionID, &j.AssetID, &j.JobType, &j.Status, &j.Stage,
-		&j.Attempts, &j.MaxAttempts, &leaseUntil, &j.LastError, &j.CreatedAt, &j.UpdatedAt,
+		&j.Attempts, &j.MaxAttempts, &leaseUntil, &j.LeaseToken, &j.LastError, &j.CreatedAt, &j.UpdatedAt,
 	)
 	if err != nil {
 		return Job{}, err

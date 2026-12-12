@@ -31,6 +31,11 @@ type SpeakerStats struct {
 	TalkRatio      float64
 }
 
+type timeInterval struct {
+	startMs int64
+	endMs   int64
+}
+
 func Aggregate(audioDurationMs int64, segments []db.TranscriptSegment) (SessionStats, []SpeakerStats) {
 	maxEndMs := max(int64(0), audioDurationMs)
 	if len(segments) == 0 {
@@ -40,12 +45,10 @@ func Aggregate(audioDurationMs int64, segments []db.TranscriptSegment) (SessionS
 	}
 
 	bySpeaker := make(map[string]*SpeakerStats)
+	intervalsBySpeaker := make(map[string][]timeInterval)
 	var (
-		totalSpokenMs int64
-		selfTalkMs    int64
-		remoteTalkMs  int64
-		totalTurns    int
-		prevSpeaker   string
+		totalTurns  int
+		prevSpeaker string
 	)
 
 	for _, seg := range segments {
@@ -53,10 +56,11 @@ func Aggregate(audioDurationMs int64, segments []db.TranscriptSegment) (SessionS
 		if label == "" {
 			label = "spk_0"
 		}
-		if seg.EndMs > maxEndMs {
-			maxEndMs = seg.EndMs
+		startMs := max(int64(0), seg.StartMs)
+		endMs := max(startMs, seg.EndMs)
+		if endMs > maxEndMs {
+			maxEndMs = endMs
 		}
-		durMs := max(int64(0), seg.EndMs-seg.StartMs)
 
 		sp, ok := bySpeaker[label]
 		if !ok {
@@ -71,13 +75,27 @@ func Aggregate(audioDurationMs int64, segments []db.TranscriptSegment) (SessionS
 			bySpeaker[label] = sp
 		}
 
-		sp.TalkDurationMs += durMs
+		if endMs > startMs {
+			intervalsBySpeaker[label] = append(intervalsBySpeaker[label], timeInterval{
+				startMs: startMs,
+				endMs:   endMs,
+			})
+		}
 		if label != prevSpeaker {
 			sp.TurnCount++
 			totalTurns++
 			prevSpeaker = label
 		}
+	}
 
+	var (
+		totalSpokenMs int64
+		selfTalkMs    int64
+		remoteTalkMs  int64
+	)
+	for label, sp := range bySpeaker {
+		durMs := unionDurationMs(intervalsBySpeaker[label])
+		sp.TalkDurationMs = durMs
 		totalSpokenMs += durMs
 		if label == SelfSpeakerLabel {
 			selfTalkMs += durMs
@@ -122,6 +140,33 @@ func Aggregate(audioDurationMs int64, segments []db.TranscriptSegment) (SessionS
 		TurnCount:            totalTurns,
 		SegmentCount:         len(segments),
 	}, speakers
+}
+
+func unionDurationMs(intervals []timeInterval) int64 {
+	if len(intervals) == 0 {
+		return 0
+	}
+	slices.SortFunc(intervals, func(a, b timeInterval) int {
+		if c := cmp.Compare(a.startMs, b.startMs); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.endMs, b.endMs)
+	})
+
+	var total int64
+	curStart := intervals[0].startMs
+	curEnd := intervals[0].endMs
+	for _, iv := range intervals[1:] {
+		if iv.startMs <= curEnd {
+			curEnd = max(curEnd, iv.endMs)
+			continue
+		}
+		total += curEnd - curStart
+		curStart = iv.startMs
+		curEnd = iv.endMs
+	}
+	total += curEnd - curStart
+	return total
 }
 
 func ToDBSessionSpeakers(sessionID string, speakers []SpeakerStats, updatedAt string) []db.SessionSpeaker {

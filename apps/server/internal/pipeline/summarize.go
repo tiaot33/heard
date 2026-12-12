@@ -20,6 +20,7 @@ type SummaryOutput struct {
 	KeyConclusionsJSON string
 	ActionItemsJSON    string
 	TagsJSON           string
+	NewTags            []string
 	Drafts             []db.EditDraft
 }
 
@@ -125,6 +126,7 @@ func BuildSummaryOutput(sess db.Session, speakers []stats.SpeakerStats, res prov
 			DiffPreview: fmt.Sprintf("%s -> %s", label, name),
 			Reason:      cmp.Or(strings.TrimSpace(h.Reason), "LLM contextual speaker name inference"),
 			Status:      "pending_review",
+			Source:      "pipeline",
 			CreatedAt:   nowStr,
 		})
 	}
@@ -148,6 +150,7 @@ func BuildSummaryOutput(sess db.Session, speakers []stats.SpeakerStats, res prov
 			DiffPreview: fmt.Sprintf("%s -> %s", oldTitle, titleSug),
 			Reason:      "LLM suggested title from meeting transcript",
 			Status:      "pending_review",
+			Source:      "pipeline",
 			CreatedAt:   nowStr,
 		})
 	}
@@ -157,6 +160,7 @@ func BuildSummaryOutput(sess db.Session, speakers []stats.SpeakerStats, res prov
 		KeyConclusionsJSON: string(conclusionsBytes),
 		ActionItemsJSON:    string(actionBytes),
 		TagsJSON:           mergedTagsJSON,
+		NewTags:            slices.Clone(res.Tags),
 		Drafts:             drafts,
 	}, nil
 }

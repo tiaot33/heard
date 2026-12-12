@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -32,9 +33,9 @@ type OpenAICompatEmbedding struct {
 }
 
 func NewOpenAICompatEmbedding(cfg OpenAICompatEmbeddingConfig) (*OpenAICompatEmbedding, error) {
-	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
-	if base == "" {
-		return nil, errors.New("openai_compat embedding base URL is required")
+	endpointURL, err := buildEndpointURL(cfg.BaseURL, "/embeddings")
+	if err != nil {
+		return nil, fmt.Errorf("openai_compat embedding %w", err)
 	}
 	if strings.TrimSpace(cfg.APIKey) == "" {
 		return nil, errors.New("openai_compat embedding API key is required")
@@ -51,7 +52,7 @@ func NewOpenAICompatEmbedding(cfg OpenAICompatEmbeddingConfig) (*OpenAICompatEmb
 		client = &http.Client{Timeout: defaultEmbeddingTimeout}
 	}
 	return &OpenAICompatEmbedding{
-		endpoint:  base + "/embeddings",
+		endpoint:  endpointURL.String(),
 		apiKey:    strings.TrimSpace(cfg.APIKey),
 		model:     strings.TrimSpace(cfg.Model),
 		batchSize: batchSize,
@@ -64,12 +65,15 @@ type openAIEmbeddingRequest struct {
 	Input []string `json:"input"`
 }
 
+type openAIEmbeddingItem struct {
+	Index     *int       `json:"index"`
+	Embedding []*float64 `json:"embedding"`
+}
+
 type openAIEmbeddingResponse struct {
-	Model string `json:"model"`
-	Data  []struct {
-		Index     int       `json:"index"`
-		Embedding []float32 `json:"embedding"`
-	} `json:"data"`
+	Error jsontext.Value        `json:"error"`
+	Model string                `json:"model"`
+	Data  []openAIEmbeddingItem `json:"data"`
 }
 
 func (c *OpenAICompatEmbedding) Embed(ctx context.Context, texts []string) (EmbeddingResult, error) {
@@ -91,8 +95,12 @@ func (c *OpenAICompatEmbedding) Embed(ctx context.Context, texts []string) (Embe
 		if err != nil {
 			return EmbeddingResult{}, err
 		}
-		if actualName == "" && batchModel != "" {
-			actualName = batchModel
+		if batchModel != "" {
+			if actualName == "" {
+				actualName = batchModel
+			} else if batchModel != actualName {
+				return EmbeddingResult{}, fmt.Errorf("inconsistent embedding model across batches: got %q, want %q", batchModel, actualName)
+			}
 		}
 		for i, vec := range batchVecs {
 			if len(vec) == 0 {
@@ -154,27 +162,52 @@ func (c *OpenAICompatEmbedding) embedBatch(ctx context.Context, batch []string) 
 		return "", nil, fmt.Errorf("read embedding response: %w", err)
 	}
 
+	if !isJSONObject(body) {
+		return "", nil, errors.New("decode embedding response: expected JSON object")
+	}
+
 	var parsed openAIEmbeddingResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return "", nil, fmt.Errorf("decode embedding response: %w", err)
+	}
+	if hasNonNullJSONValue(parsed.Error) {
+		return "", nil, fmt.Errorf("openai_compat embedding response error: %s", string(bytes.TrimSpace(parsed.Error)))
 	}
 	if len(parsed.Data) != len(batch) {
 		return "", nil, fmt.Errorf("embedding response count mismatch: got %d, want %d", len(parsed.Data), len(batch))
 	}
 
-	slices.SortFunc(parsed.Data, func(a, b struct {
-		Index     int       `json:"index"`
-		Embedding []float32 `json:"embedding"`
-	}) int {
-		return cmp.Compare(a.Index, b.Index)
+	for i, item := range parsed.Data {
+		if item.Index == nil {
+			return "", nil, fmt.Errorf("embedding item at position %d missing required index", i)
+		}
+	}
+
+	slices.SortFunc(parsed.Data, func(a, b openAIEmbeddingItem) int {
+		return cmp.Compare(*a.Index, *b.Index)
 	})
 
 	vecs := make([][]float32, len(batch))
 	for i, item := range parsed.Data {
-		if item.Index != i {
-			return "", nil, fmt.Errorf("invalid embedding index %d at sorted position %d", item.Index, i)
+		if *item.Index != i {
+			return "", nil, fmt.Errorf("invalid embedding index %d at sorted position %d", *item.Index, i)
 		}
-		vecs[i] = item.Embedding
+		if len(item.Embedding) == 0 {
+			return "", nil, fmt.Errorf("embedding vector at index %d is empty", i)
+		}
+		vec := make([]float32, len(item.Embedding))
+		for j, elem := range item.Embedding {
+			if elem == nil {
+				return "", nil, fmt.Errorf("null embedding value at index %d[%d]", i, j)
+			}
+			v64 := *elem
+			v32 := float32(v64)
+			if math.IsNaN(v64) || math.IsInf(v64, 0) || math.IsNaN(float64(v32)) || math.IsInf(float64(v32), 0) {
+				return "", nil, fmt.Errorf("non-finite embedding value at index %d[%d]", i, j)
+			}
+			vec[j] = v32
+		}
+		vecs[i] = vec
 	}
 	return strings.TrimSpace(parsed.Model), vecs, nil
 }

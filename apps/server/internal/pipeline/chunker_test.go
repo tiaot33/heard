@@ -119,3 +119,43 @@ func TestFloat32BlobRoundtrip(t *testing.T) {
 		t.Fatal("expected error for non-multiple-of-4 blob")
 	}
 }
+
+func TestBuildSemanticChunksEnforcesMinRunesOnNonFinalChunks(t *testing.T) {
+	// Case A: short 10-rune turn followed by 494-rune turn (combined > 500).
+	caseASegs := []db.TranscriptSegment{
+		{Seq: 0, SpeakerLabel: "[我]", StartMs: 0, EndMs: 1000, Text: "嗯，好的。"},
+		{Seq: 1, SpeakerLabel: "spk_0", StartMs: 1000, EndMs: 20000, Text: strings.Repeat("测", 487)},
+	}
+	chunksA := BuildSemanticChunks("sess-a", caseASegs, DefaultMinChunkRunes, DefaultMaxChunkRunes, "2026-12-12T10:00:00Z")
+	if len(chunksA) < 2 {
+		t.Fatalf("Case A expected >= 2 chunks, got %d", len(chunksA))
+	}
+	for i := range len(chunksA) - 1 {
+		rc := utf8.RuneCountInString(chunksA[i].Text)
+		if rc < DefaultMinChunkRunes || rc > DefaultMaxChunkRunes {
+			t.Fatalf("Case A non-final chunk[%d] rune count = %d, want [%d, %d]", i, rc, DefaultMinChunkRunes, DefaultMaxChunkRunes)
+		}
+	}
+
+	// Case B: 800-rune single segment with early period at rune index 1.
+	textB := "好。" + strings.Repeat("中", 797) + "尾"
+	chunksB := BuildSemanticChunks("sess-b", []db.TranscriptSegment{{
+		Seq:          0,
+		SpeakerLabel: "spk_0",
+		StartMs:      0,
+		EndMs:        30000,
+		Text:         textB,
+	}}, DefaultMinChunkRunes, DefaultMaxChunkRunes, "2026-12-12T10:00:00Z")
+	if len(chunksB) != 2 {
+		t.Fatalf("Case B expected 2 chunks, got %d", len(chunksB))
+	}
+	for i, ch := range chunksB {
+		rc := utf8.RuneCountInString(ch.Text)
+		if rc < DefaultMinChunkRunes || rc > DefaultMaxChunkRunes {
+			t.Fatalf("Case B chunk[%d] rune count = %d, want [%d, %d]", i, rc, DefaultMinChunkRunes, DefaultMaxChunkRunes)
+		}
+	}
+	if !strings.HasSuffix(chunksB[len(chunksB)-1].Text, "尾") {
+		t.Fatalf("Case B tail rune lost: %q", chunksB[len(chunksB)-1].Text)
+	}
+}

@@ -61,3 +61,31 @@ func TestAggregateEmptySegments(t *testing.T) {
 		t.Fatalf("expected 0 speakers, got %d", len(speakers))
 	}
 }
+
+func TestAggregateMergesOverlappingIntervalsPerSpeaker(t *testing.T) {
+	segments := []db.TranscriptSegment{
+		{Seq: 0, SpeakerLabel: "[我]", Channel: "left", StartMs: 0, EndMs: 800, Text: "第一段"},
+		{Seq: 1, SpeakerLabel: "[我]", Channel: "left", StartMs: 200, EndMs: 1000, Text: "重叠第二段"},
+		{Seq: 2, SpeakerLabel: "spk_0", Channel: "right", StartMs: 500, EndMs: 1000, Text: "远端发言"},
+	}
+
+	sessStats, speakers := Aggregate(1000, segments)
+	if sessStats.TotalAudioDurationMs != 1000 {
+		t.Fatalf("TotalAudioDurationMs = %d, want 1000", sessStats.TotalAudioDurationMs)
+	}
+	if sessStats.SelfTalkMs != 1000 {
+		t.Fatalf("SelfTalkMs = %d, want 1000 (union of 0..800 and 200..1000)", sessStats.SelfTalkMs)
+	}
+	if sessStats.RemoteTalkMs != 500 {
+		t.Fatalf("RemoteTalkMs = %d, want 500", sessStats.RemoteTalkMs)
+	}
+	if sessStats.TotalSpokenMs != 1500 {
+		t.Fatalf("TotalSpokenMs = %d, want 1500", sessStats.TotalSpokenMs)
+	}
+	if math.Abs(sessStats.SelfTalkRatio-(1000.0/1500.0)) > 1e-6 {
+		t.Fatalf("SelfTalkRatio = %v, want %v", sessStats.SelfTalkRatio, 1000.0/1500.0)
+	}
+	if len(speakers) != 2 || speakers[0].TalkDurationMs != 1000 || speakers[1].TalkDurationMs != 500 {
+		t.Fatalf("unexpected speakers: %+v", speakers)
+	}
+}
