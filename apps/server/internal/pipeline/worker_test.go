@@ -197,7 +197,6 @@ func TestWorkerEndToEndDualTrackAndTranscriptImmutability(t *testing.T) {
 	llm := &hookLLM{
 		inner: rawLLM,
 		beforeSum: func() {
-			// transcript_segments is already persisted before summarization starts.
 			hashBeforeSummary = hashTranscriptSegments(t, store, ing.SessionID)
 		},
 	}
@@ -218,7 +217,6 @@ func TestWorkerEndToEndDualTrackAndTranscriptImmutability(t *testing.T) {
 		t.Fatalf("ProcessNext = (%v, %v), want (true, nil)", processed, err)
 	}
 
-	// Verify job completed.
 	job, err := store.GetJob(ctx, ing.JobID)
 	if err != nil {
 		t.Fatalf("GetJob: %v", err)
@@ -227,7 +225,6 @@ func TestWorkerEndToEndDualTrackAndTranscriptImmutability(t *testing.T) {
 		t.Fatalf("unexpected completed job: %+v", job)
 	}
 
-	// HARD INVARIANT: transcript_segments SHA-256 identical before & after summarization + drafts.
 	if hashBeforeSummary == "" {
 		t.Fatal("beforeSum hook was not invoked")
 	}
@@ -236,7 +233,6 @@ func TestWorkerEndToEndDualTrackAndTranscriptImmutability(t *testing.T) {
 		t.Fatalf("transcript_segments mutated during summarization! before=%s after=%s", hashBeforeSummary, hashAfterSummary)
 	}
 
-	// Verify merged transcript segments + FTS5 index.
 	segs, err := store.ListTranscriptSegments(ctx, ing.SessionID)
 	if err != nil {
 		t.Fatalf("ListTranscriptSegments: %v", err)
@@ -253,7 +249,6 @@ func TestWorkerEndToEndDualTrackAndTranscriptImmutability(t *testing.T) {
 		t.Fatalf("FTS5 query failed: hits=%d err=%v", ftsHits, err)
 	}
 
-	// Verify semantic chunks and float32 BLOB roundtrip.
 	chunks, err := store.ListSemanticChunks(ctx, ing.SessionID)
 	if err != nil || len(chunks) == 0 {
 		t.Fatalf("ListSemanticChunks = (%d, %v), want >= 1", len(chunks), err)
@@ -268,7 +263,6 @@ func TestWorkerEndToEndDualTrackAndTranscriptImmutability(t *testing.T) {
 		}
 	}
 
-	// Verify session summary, preserved title_hint, merged tags, and stats_json.
 	sess, err := store.GetSession(ctx, ing.SessionID)
 	if err != nil {
 		t.Fatalf("GetSession: %v", err)
@@ -294,7 +288,6 @@ func TestWorkerEndToEndDualTrackAndTranscriptImmutability(t *testing.T) {
 	if err := json.Unmarshal([]byte(sess.StatsJSON), &gotStats); err != nil {
 		t.Fatalf("unmarshal stats_json: %v", err)
 	}
-	// Self: 4s + 4s = 8000ms; Remote: 5s + 5s = 10000ms; Total spoken: 18000ms.
 	if gotStats.SelfTalkMs != 8000 || gotStats.RemoteTalkMs != 10000 || gotStats.TotalSpokenMs != 18000 || gotStats.TurnCount != 4 || gotStats.SpeakerCount != 3 {
 		t.Fatalf("unexpected session stats: %+v", gotStats)
 	}
@@ -302,7 +295,6 @@ func TestWorkerEndToEndDualTrackAndTranscriptImmutability(t *testing.T) {
 		t.Errorf("SelfTalkRatio = %v, want %v", gotStats.SelfTalkRatio, 8000.0/18000.0)
 	}
 
-	// Verify session_speakers ([我] has display_name="我", spk_0 stays "" pending review).
 	speakers, err := store.ListSessionSpeakers(ctx, ing.SessionID)
 	if err != nil || len(speakers) != 3 {
 		t.Fatalf("ListSessionSpeakers = (%d, %v), want 3", len(speakers), err)
@@ -316,7 +308,6 @@ func TestWorkerEndToEndDualTrackAndTranscriptImmutability(t *testing.T) {
 		}
 	}
 
-	// Verify edit_drafts (1 rename_speaker for spk_0 + 1 update_title; low-confidence spk_1 and [我] skipped).
 	drafts, err := store.ListEditDrafts(ctx, ing.SessionID)
 	if err != nil {
 		t.Fatalf("ListEditDrafts: %v", err)
@@ -331,7 +322,6 @@ func TestWorkerEndToEndDualTrackAndTranscriptImmutability(t *testing.T) {
 		t.Fatalf("unexpected title draft: %+v", drafts[1])
 	}
 
-	// Idempotent re-run check: requeue same job and run again; verify ZERO duplicates!
 	if _, err := store.Writer().ExecContext(ctx, `UPDATE jobs SET status = 'queued', stage = 'ingested', attempts = 0 WHERE id = ?`, ing.JobID); err != nil {
 		t.Fatalf("reset job for idempotent rerun: %v", err)
 	}
@@ -361,7 +351,6 @@ func TestWorkerCrashRecoveryBackoffAndMaxAttemptsFailure(t *testing.T) {
 	ctx := t.Context()
 	store, dataDir, ing := setupPipelineTestEnv(t, "mono_mixed", "", nil)
 
-	// Simulate a crashed previous worker with expired lease + stale partial rows.
 	past := db.FormatTimestamp(time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC))
 	if _, err := store.Writer().ExecContext(ctx, `
 		UPDATE jobs SET status = 'processing', stage = 'transcribing', attempts = 1, max_attempts = 3, lease_until = ? WHERE id = ?
@@ -398,10 +387,8 @@ func TestWorkerCrashRecoveryBackoffAndMaxAttemptsFailure(t *testing.T) {
 		ASR: fakeASR{fn: func(ctx context.Context, req provider.ASRRequest) ([]provider.ASRSegment, error) {
 			n := calls.Add(1)
 			if n == 1 {
-				// Attempt 2 fails with retryable 503.
 				return nil, &provider.APIError{Provider: "test_asr", StatusCode: http.StatusServiceUnavailable, Body: "upstream busy"}
 			}
-			// Attempt 3 succeeds!
 			return []provider.ASRSegment{
 				{StartMs: 0, EndMs: 3000, Speaker: "A", Text: "崩溃恢复后的完整逐字稿。", Confidence: 0.96},
 			}, nil
@@ -411,7 +398,6 @@ func TestWorkerCrashRecoveryBackoffAndMaxAttemptsFailure(t *testing.T) {
 		t.Fatalf("NewWorker: %v", err)
 	}
 
-	// Attempt 2: reclaims expired lease, hits 503, requeues with exponential backoff (attempt 2 -> 20s).
 	processed, err := worker.ProcessNext(ctx)
 	if !processed || err == nil {
 		t.Fatalf("expected attempt 2 retryable failure, got processed=%v err=%v", processed, err)
@@ -421,13 +407,11 @@ func TestWorkerCrashRecoveryBackoffAndMaxAttemptsFailure(t *testing.T) {
 		t.Fatalf("unexpected job after retryable failure: %+v", job)
 	}
 
-	// 5 seconds later: still inside backoff window -> not claimed.
 	advance(5 * time.Second)
 	if processed, err := worker.ProcessNext(ctx); err != nil || processed {
 		t.Fatalf("expected backoff delay to hold job, got processed=%v err=%v", processed, err)
 	}
 
-	// Advance past 20s backoff -> attempt 3 runs and succeeds cleanly without stale duplicate segments!
 	advance(20 * time.Second)
 	if processed, err := worker.ProcessNext(ctx); err != nil || !processed {
 		t.Fatalf("expected attempt 3 to succeed, got processed=%v err=%v", processed, err)
@@ -437,7 +421,6 @@ func TestWorkerCrashRecoveryBackoffAndMaxAttemptsFailure(t *testing.T) {
 		t.Fatalf("stale segments not cleanly replaced: %+v", segs)
 	}
 
-	// Now test max_attempts exhaustion -> permanent failed status on job + session.
 	store2, dataDir2, ing2 := setupPipelineTestEnv(t, "mono_mixed", "", nil)
 	if _, err := store2.Writer().ExecContext(ctx, `UPDATE jobs SET max_attempts = 2 WHERE id = ?`, ing2.JobID); err != nil {
 		t.Fatalf("set max_attempts=2: %v", err)
@@ -456,13 +439,11 @@ func TestWorkerCrashRecoveryBackoffAndMaxAttemptsFailure(t *testing.T) {
 		t.Fatalf("NewWorker 2: %v", err)
 	}
 
-	// Attempt 1 -> requeued.
 	_, _ = worker2.ProcessNext(ctx)
 	j1, _ := store2.GetJob(ctx, ing2.JobID)
 	if j1.Status != "queued" || j1.Attempts != 1 {
 		t.Fatalf("after attempt 1: %+v", j1)
 	}
-	// Advance past 5s backoff -> attempt 2 exhausts max_attempts=2 -> failed!
 	t2 = t2.Add(6 * time.Second)
 	_, _ = worker2.ProcessNext(ctx)
 	j2, _ := store2.GetJob(ctx, ing2.JobID)
@@ -500,10 +481,8 @@ func TestWorkerLeaseHeartbeatPreventsTheft(t *testing.T) {
 	})
 
 	<-asrStarted
-	// Wait longer than LeaseTTL (180ms) so heartbeat MUST renew lease.
 	time.Sleep(320 * time.Millisecond)
 
-	// A competing claim must NOT steal the job while heartbeat is renewing it.
 	if _, stolen, err := store.ClaimNextJob(ctx, time.Now().UTC(), 180*time.Millisecond); err != nil || stolen {
 		t.Fatalf("job lease was not renewed by heartbeat (stolen=%v err=%v)", stolen, err)
 	}

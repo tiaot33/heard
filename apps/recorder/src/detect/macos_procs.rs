@@ -266,7 +266,6 @@ pub fn attribute_process(
 ) -> AttributedApp {
     let exe_path = inspector.pid_path(pid);
 
-    // Layer 1: Outermost valid .app bundle along proc_pidpath(pid).
     if let Some(ref path) = exe_path
         && let Some((_app_path, info)) = find_outermost_app_bundle(path, inspector)
     {
@@ -279,7 +278,6 @@ pub fn attribute_process(
         };
     }
 
-    // Layer 2: System XPC responsibility (excluding terminal shells running CLI audio tools).
     if let Some(resp_pid) = inspector.responsible_pid(pid)
         && resp_pid > 1
         && resp_pid != pid
@@ -295,7 +293,6 @@ pub fn attribute_process(
         };
     }
 
-    // Layer 3: Parent process chain walk (bounded to 12 hops, cycle & PID <= 1 guarded).
     let mut visited = [0i32; MAX_PARENT_HOPS + 1];
     visited[0] = pid;
     let mut current_pid = pid;
@@ -323,7 +320,6 @@ pub fn attribute_process(
         }
     }
 
-    // Layer 3b: CoreAudio kAudioProcessPropertyBundleID fallback.
     if let Some(raw) = raw_bundle_id.map(str::trim).filter(|s| !s.is_empty()) {
         let normalized = normalize_helper_bundle_id(raw);
         let app_name = exe_path
@@ -339,7 +335,6 @@ pub fn attribute_process(
         };
     }
 
-    // Layer 3c: Process executable basename fallback.
     let proc_name = exe_path
         .as_deref()
         .and_then(exe_basename)
@@ -844,7 +839,6 @@ mod tests {
     #[test]
     fn layer2_xpc_responsibility_recovers_safari_webkit_and_excludes_terminals() {
         let mut mock = MockInspector::default();
-        // Safari WKWebView GPU XPC service spawned by launchd (PPID=1)
         mock.paths.insert(
             601,
             "/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU".to_owned(),
@@ -867,7 +861,6 @@ mod tests {
         assert_eq!(safari.bundle_id, "com.apple.Safari");
         assert_eq!(safari.attribution_source, AttributionSource::ResponsibilityXpc);
 
-        // afplay launched inside Terminal/iTerm2/Warp must NOT be misattributed to the terminal app.
         mock.paths.insert(701, "/usr/bin/afplay".to_owned());
         mock.responsible.insert(701, 700);
         mock.parents.insert(701, 700);
@@ -911,7 +904,6 @@ mod tests {
         assert_eq!(resolved.bundle_id, "us.zoom.xos");
         assert_eq!(resolved.attribution_source, AttributionSource::ParentProcessChain);
 
-        // Cycle in parent PIDs must terminate cleanly without infinite loop.
         mock.paths.insert(901, "/tmp/cyclic-worker".to_owned());
         mock.parents.insert(901, 902);
         mock.parents.insert(902, 901);
@@ -919,7 +911,6 @@ mod tests {
         assert_eq!(cyclic.bundle_id, "com.example.worker");
         assert_eq!(cyclic.attribution_source, AttributionSource::CoreAudioBundleId);
 
-        // Chain deeper than MAX_PARENT_HOPS stops at 12 hops.
         mock.paths.insert(1000, "/tmp/deep-child".to_owned());
         for p in 1000..1015 {
             mock.parents.insert(p, p + 1);
@@ -976,7 +967,6 @@ mod tests {
     <key>CFBundleIdentifier</key><string>com.electron.lark</string>
     <key>CFBundleDisplayName</key><string>Feishu</string>
 </dict></plist>"#;
-        // Place Info.plist directly in app root to also exercise flat Info.plist fallback.
         std::fs::write(real_app.join("Info.plist"), xml).unwrap();
 
         let exe_path = exe_dir.join("Feishu");
@@ -1030,7 +1020,6 @@ mod tests {
     #[test]
     fn app_named_parent_without_info_plist_skips_to_real_bundle_and_helper_fallback_normalizes() {
         let mut mock = MockInspector::default();
-        // /Volumes/Lark.app has NO Info.plist; real app bundle is /Volumes/Lark.app/Lark.app.
         mock.paths.insert(
             3001,
             "/Volumes/Lark.app/Lark.app/Contents/Frameworks/Lark Helper.app/Contents/MacOS/Lark Helper"
@@ -1059,7 +1048,6 @@ mod tests {
             AttributionSource::OutermostAppBundle
         );
 
-        // Layer 3b fallback when proc_pidpath fails must normalize .helper / .renderer suffixes.
         let lark_helper = attribute_process(3002, 202, Some("com.electron.lark.helper"), &mock);
         assert_eq!(lark_helper.bundle_id, "com.electron.lark");
         assert_eq!(
@@ -1082,7 +1070,6 @@ mod tests {
         let initial: HashSet<u32> = [21, 22].into_iter().collect();
         assert!(tracker.sync(&initial, |_| true, |_| true));
 
-        // Object 21 departs, but CoreAudio fails to unregister its listener.
         let after_depart: HashSet<u32> = [22].into_iter().collect();
         let mut remove_attempts = Vec::new();
         let sync_ok = tracker.sync(
@@ -1096,7 +1083,6 @@ mod tests {
         assert!(!sync_ok);
         assert_eq!(remove_attempts, vec![21]);
 
-        // Teardown must still attempt removal of 21 and refuse freeing signal_ptr if still unconfirmed.
         let mut teardown_attempts = Vec::new();
         let all_removed = tracker.teardown(|id| {
             teardown_attempts.push(id);
@@ -1106,7 +1092,6 @@ mod tests {
         assert!(teardown_attempts.contains(&21));
         assert!(teardown_attempts.contains(&22));
 
-        // When retry succeeds on subsequent sync, teardown confirms clean removal.
         let mut tracker2 = RunningListenerTracker::new();
         assert!(tracker2.sync(&initial, |_| true, |_| true));
         assert!(!tracker2.sync(&after_depart, |_| true, |_| false));
@@ -1142,7 +1127,6 @@ mod tests {
         }];
         poll.prime_initial(&active_zoom);
 
-        // Zoom stops and notifies HAL listener.
         poll.note_signals(false, true, t0);
         assert!(poll.has_pending_change());
         assert!(poll
@@ -1150,7 +1134,6 @@ mod tests {
             .unwrap()
             .is_none());
 
-        // First read after debounce fails transiently -> dirty flag MUST stay armed.
         let err = poll.poll(
             t0 + Duration::from_millis(150),
             || true,
@@ -1159,7 +1142,6 @@ mod tests {
         assert!(err.is_err());
         assert!(poll.has_pending_change());
 
-        // Next debounce window retries and succeeds with stopped Zoom snapshot.
         let retried = poll
             .poll(
                 t0 + Duration::from_millis(300),
@@ -1200,13 +1182,11 @@ mod tests {
             is_self: false,
         }];
 
-        // Before 500 ms fallback interval, no poll runs.
         assert!(poll
             .poll(t0 + Duration::from_millis(400), || true, || Ok::<_, &str>(spotify.clone()))
             .unwrap()
             .is_none());
 
-        // At 500 ms, fallback poll syncs listeners and detects newly launched Spotify.
         let mut synced = false;
         let res = poll
             .poll(

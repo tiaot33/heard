@@ -103,7 +103,6 @@ func TestMultiChunkSessionSerialAndConcurrentConsistency(t *testing.T) {
 	}
 	ctx := t.Context()
 
-	// Part 1: Serial execution of two 60-second chunks sharing session_client_id.
 	dataDir := t.TempDir()
 	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
 	if err != nil {
@@ -171,7 +170,6 @@ func TestMultiChunkSessionSerialAndConcurrentConsistency(t *testing.T) {
 		t.Fatalf("NewWorker: %v", err)
 	}
 
-	// Process chunk 0: session must NOT be marked done while chunk 1 is still queued.
 	if ok, err := worker.ProcessNext(ctx); err != nil || !ok {
 		t.Fatalf("ProcessNext(chunk0) = (%v, %v)", ok, err)
 	}
@@ -181,7 +179,6 @@ func TestMultiChunkSessionSerialAndConcurrentConsistency(t *testing.T) {
 		t.Fatalf("session marked done while chunk 1 still queued: sess=%+v job1=%+v", sessMid, job1Mid)
 	}
 
-	// Process chunk 1: both chunks preserved with session-relative offsets & full stats/summary.
 	if ok, err := worker.ProcessNext(ctx); err != nil || !ok {
 		t.Fatalf("ProcessNext(chunk1) = (%v, %v)", ok, err)
 	}
@@ -203,7 +200,6 @@ func TestMultiChunkSessionSerialAndConcurrentConsistency(t *testing.T) {
 		t.Fatalf("unexpected multi-chunk stats: %+v", st)
 	}
 
-	// Part 2: Concurrent chunk 1 arrives and finishes while chunk 0 is paused inside LLM.
 	dataDir2 := t.TempDir()
 	store2, err := db.Open(ctx, filepath.Join(dataDir2, "heard.db"))
 	if err != nil {
@@ -262,7 +258,6 @@ func TestMultiChunkSessionSerialAndConcurrentConsistency(t *testing.T) {
 	})
 
 	<-llm0Entered
-	// While chunk 0 is paused in LLM, chunk 1 arrives and completes cleanly!
 	cc1 := ingestWAVChunk(t, svc2, wav1, ingest.Meta{
 		SourceType:      "desktop_macos",
 		ChannelLayout:   "dual_me_remote",
@@ -422,7 +417,6 @@ func TestLLMRetrySkipsASRAndPreservesImmutableTranscriptSegments(t *testing.T) {
 		}},
 	})
 
-	// Attempt 1: ASR succeeds, LLM fails with 503.
 	if processed, err := worker.ProcessNext(ctx); !processed || err == nil {
 		t.Fatalf("attempt 1 = (%v, %v), want retryable error", processed, err)
 	}
@@ -435,7 +429,6 @@ func TestLLMRetrySkipsASRAndPreservesImmutableTranscriptSegments(t *testing.T) {
 	now = now.Add(6 * time.Second)
 	mu.Unlock()
 
-	// Attempt 2: must NOT re-call ASR; original segment ID and text remain immutable.
 	if processed, err := worker.ProcessNext(ctx); !processed || err != nil {
 		t.Fatalf("attempt 2 = (%v, %v), want success", processed, err)
 	}
@@ -473,7 +466,6 @@ func TestMonoFileMislabeledAsDualFallsBackToSingleMixedASR(t *testing.T) {
 		DurationMs:    new(int64(1500)),
 	})
 
-	// Direct SplitDualTrackWAV must reject 1-channel input with PermanentError.
 	if _, _, err := SplitDualTrackWAV(ctx, "ffmpeg", monoWAV, t.TempDir()); err == nil {
 		t.Fatal("expected SplitDualTrackWAV to reject mono WAV")
 	}
@@ -574,7 +566,6 @@ func TestShutdownDuringRequeueStillRequeuesCleanly(t *testing.T) {
 		BaseBackoff: 5 * time.Second,
 		Now: func() time.Time {
 			if afterASR.CompareAndSwap(true, false) {
-				// Cancel parent context right between ctx.Err() check and RequeueJob.
 				cancel()
 			}
 			return t0
@@ -590,7 +581,6 @@ func TestShutdownDuringRequeueStillRequeuesCleanly(t *testing.T) {
 	if job.Status != "queued" {
 		t.Fatalf("expected job cleanly requeued despite mid-requeue cancel, got %+v", job)
 	}
-	// Must be claimable after backoff elapses.
 	reclaimed, ok, err := store.ClaimNextJob(t.Context(), t0.Add(10*time.Second), 5*time.Minute)
 	if err != nil || !ok || reclaimed.ID != ing.JobID {
 		t.Fatalf("expected job claimable after 10s, got (%+v, %v, %v)", reclaimed, ok, err)
@@ -615,7 +605,6 @@ func TestWorkerLeaseExpiryWithoutContenderAbortsCommit(t *testing.T) {
 		LeaseTTL: 5 * time.Minute,
 		Now:      clock,
 		ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
-			// Advance clock past lease expiry with NO competing worker claiming the job.
 			mu.Lock()
 			now = now.Add(6 * time.Minute)
 			mu.Unlock()
@@ -637,7 +626,6 @@ func TestConcurrentTagMergeAndExternalEditDraftPreservation(t *testing.T) {
 	ctx := t.Context()
 	store, dataDir, ing := setupPipelineTestEnv(t, "mono_mixed", "原题", []string{"one"})
 
-	// Pre-seed an external pending_review edit_draft (default source='external').
 	if _, err := store.Writer().ExecContext(ctx, `
 		INSERT INTO edit_drafts (id, session_id, edit_type, payload_json, diff_preview, reason, status, created_at)
 		VALUES ('ext-draft-1', ?, 'update_title', '{"title":"人工建议标题"}', '原题 -> 人工建议标题', 'external agent', 'pending_review', '2026-12-12T10:00:00Z')
@@ -645,7 +633,6 @@ func TestConcurrentTagMergeAndExternalEditDraftPreservation(t *testing.T) {
 		t.Fatalf("seed external draft: %v", err)
 	}
 
-	// Run 1: LLM disabled; another upload merges tag "two" into sessions.tags_json during ASR.
 	workerNoLLM, _ := NewWorker(WorkerConfig{
 		Store:   store,
 		DataDir: dataDir,
@@ -667,7 +654,6 @@ func TestConcurrentTagMergeAndExternalEditDraftPreservation(t *testing.T) {
 		t.Fatalf("external draft deleted with LLM off: %+v", drafts)
 	}
 
-	// Run 2: Requeue job with LLM enabled; external draft must STILL survive alongside new pipeline draft, and LLM tag "three" merges cleanly.
 	_, _ = store.Writer().ExecContext(ctx, `UPDATE jobs SET status = 'queued', stage = 'ingested', attempts = 0 WHERE id = ?`, ing.JobID)
 	workerWithLLM, _ := NewWorker(WorkerConfig{
 		Store:   store,

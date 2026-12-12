@@ -183,7 +183,6 @@ mod tests {
         let mut refreshes = 0u64;
         let mut changed_notifications = 0u64;
 
-        // Simulate 1000 rapid HAL callbacks across 1.0 second (1 callback/ms).
         for ms in 0..1_000u64 {
             let now = t0 + Duration::from_millis(ms);
             debouncer.note_event(now);
@@ -205,11 +204,9 @@ mod tests {
         assert_eq!(changed_notifications, 1);
         assert_eq!(suppressed, refreshes - 1);
 
-        // Flush the trailing event from the end of the storm (ms=901..999).
         assert!(debouncer.should_refresh(t0 + Duration::from_millis(1_060)));
         assert!(!debouncer.accept_snapshot(&unchanged));
 
-        // State change after storm must propagate after the debounce window elapses.
         let changed = vec![sample_snapshot(42, false, false)];
         let t_after = t0 + Duration::from_millis(1_200);
         debouncer.note_event(t_after);

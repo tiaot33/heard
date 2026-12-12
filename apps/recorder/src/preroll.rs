@@ -257,9 +257,7 @@ mod tests {
     #[test]
     fn zero_fill_flags_track_only_retained_frames_across_wrap_around() {
         let mut buf = PreRollBuffer::with_capacity_frames(4).unwrap();
-        // Frame 0 (will be evicted on wrap-around): mic zero-filled.
         buf.push_stereo_frame_with_flags(0, 10, true, false);
-        // Frames 1..=4 (retained):
         buf.push_stereo_frame_with_flags(1, 0, false, true);
         buf.push_stereo_frame_with_flags(2, 20, false, false);
         buf.push_silence_frames(2);

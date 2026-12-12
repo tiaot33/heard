@@ -129,7 +129,6 @@ func BuildSemanticChunks(sessionID string, segments []db.TranscriptSegment, minR
 				sep = 1
 			}
 
-			// Whole remaining segment fits in current chunk.
 			if curRunes+sep+prefixRunes+remain <= maxRunes {
 				partText := strings.TrimSpace(string(runes[offset:]))
 				if partText != "" {
@@ -146,7 +145,6 @@ func BuildSemanticChunks(sessionID string, segments []db.TranscriptSegment, minR
 				break
 			}
 
-			// Current chunk already meets minRunes: flush cleanly at the turn boundary.
 			if len(curPieces) > 0 && curRunes >= minRunes {
 				flush()
 				continue

@@ -1021,8 +1021,6 @@ fn run_mixer_loop_with_context(
                             continue;
                         }
 
-                        // Drain and flush any standby tail frames through PreRollBuffer so
-                        // resampler / pending queues cannot bypass the pre-roll frame cap.
                         let max_mic_drain = mic_rx.occupied_len();
                         let _ = drain_consumer_bounded(
                             &mut mic_rx,
@@ -1871,7 +1869,7 @@ mod tests {
 
         let sr = 8_000u32;
         let total_frames = 16_000usize;
-        let pre_frames = 12_000usize; // 1.5s into a 1.0s (8000-frame) ring -> wraps around!
+        let pre_frames = 12_000usize;
         let ring_frames = 8_000usize;
         let left_full = sine_wave(440.0, sr, total_frames, 0.5);
         let right_full = sine_wave(660.0, sr, total_frames, 0.4);
@@ -1886,7 +1884,6 @@ mod tests {
         assert_eq!(sys_tx.push_slice(&right_full[..pre_frames]), pre_frames);
         thread::sleep(Duration::from_millis(40));
 
-        // Zero disk file creation while still in StandbyPreRoll.
         assert!(!path.exists(), "WAV file must not exist during StandbyPreRoll");
 
         let flushed = handle.promote_to_recording(path.clone()).unwrap();
@@ -1913,7 +1910,6 @@ mod tests {
         assert_eq!(left.len(), expected_len);
         assert_eq!(right.len(), expected_len);
 
-        // Verify sample-exact continuity across the entire ring wrap + standby->recording splice boundary.
         let expected_start = pre_frames - ring_frames;
         for i in 0..expected_len {
             let exp_l = f32_to_i16(left_full[expected_start + i]);
@@ -1984,7 +1980,6 @@ mod tests {
         assert_eq!(stats.frames_written, 0);
         assert!(!path.exists());
 
-        // Also verify mixer-thread-side cancellation when PromoteToRecording arrives after stop_flag is set.
         let path2 = temp_wav_path("cancelled-promotion-in-mixer-loop");
         let _ = std::fs::remove_file(&path2);
         let (_mic_tx2, mic_rx2) = create_ring_buffer(4_096);
@@ -2025,7 +2020,6 @@ mod tests {
             let (mut mic_tx, mic_rx) = create_ring_buffer(131_072);
             let (mut sys_tx, sys_rx) = create_ring_buffer(131_072);
 
-            // Feed 1.5s of 24k mic and 48k sys in 40ms chunks so mic_resampler retains tail frames.
             let mic_chunk = sine_wave(440.0, 24_000, 960, 0.5);
             let sys_chunk = sine_wave(660.0, 48_000, 1_920, 0.5);
             let armed = Arc::new(AtomicBool::new(true));
@@ -2073,28 +2067,24 @@ mod tests {
             Duration::from_secs(5),
         );
         aligner.anchor(t0, 0);
-        // Simulate a standby stall that added wall-clock zero fills.
         assert!(matches!(
             aligner.evaluate(t0 + Duration::from_millis(600), 0),
             WallClockAction::PadSilence { .. }
         ));
         assert!(aligner.zero_filled_frames() > 0);
 
-        // Promotion resets zero_filled_frames and re-anchors to current timeline_frames.
         let t_promote = t0 + Duration::from_secs(3);
         aligner.reset_for_recording(t_promote, 24_000);
         assert_eq!(aligner.zero_filled_frames(), 0);
         assert_eq!(aligner.reanchor_count(), 0);
         assert!(!aligner.in_silence_gap());
 
-        // Sub-500ms shutdown lag after promotion must NOT inject trailing silence.
         assert_eq!(
             aligner.evaluate_final(t_promote + Duration::from_millis(180), 24_000),
             WallClockAction::Aligned
         );
         assert_eq!(aligner.zero_filled_frames(), 0);
 
-        // End-to-end standby stall -> wrap eviction -> promote -> clean stop with 150ms shutdown lag.
         let path = temp_wav_path("evicted-standby-stall-wallclock");
         let _ = std::fs::remove_file(&path);
         let (mut mic_tx, mic_rx) = create_ring_buffer(65_536);
@@ -2106,10 +2096,8 @@ mod tests {
         cfg.wall_clock_lag_threshold = Duration::from_millis(120);
         let handle = AudioMixerHandle::spawn_standby(1, cfg, mic_rx, sys_rx, armed).unwrap();
 
-        // Trigger a >120ms standby stall so WallClockAligner zero-fills during standby.
         thread::sleep(Duration::from_millis(180));
 
-        // Now push 1.5s of clean dual-track audio to wrap and completely evict the standby stall.
         let clean = sine_wave(440.0, sr, 12_000, 0.4);
         assert_eq!(mic_tx.push_slice(&clean), 12_000);
         assert_eq!(sys_tx.push_slice(&clean), 12_000);
@@ -2117,7 +2105,6 @@ mod tests {
 
         let flushed = handle.promote_to_recording(path.clone()).unwrap();
         assert_eq!(flushed, 8_000);
-        // Sleep <120ms threshold before stopping (must NOT trigger trailing silence injection).
         thread::sleep(Duration::from_millis(60));
         let stats = handle.stop_and_join().unwrap();
         let _ = std::fs::remove_file(&path);
@@ -2142,7 +2129,6 @@ mod tests {
         cfg.wall_clock_lag_threshold = Duration::from_secs(60);
         let handle = AudioMixerHandle::spawn_standby(1, cfg, mic_rx, sys_rx, armed).unwrap();
 
-        // Push 1.5s of mic-only audio into a 1.0s (8,000-frame) pre-roll ring; sys track is absent.
         let mic_tone = sine_wave(440.0, sr, 12_000, 0.5);
         assert_eq!(mic_tx.push_slice(&mic_tone), 12_000);
         thread::sleep(Duration::from_millis(50));

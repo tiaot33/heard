@@ -140,7 +140,6 @@ type PipelineCompletion struct {
 	KeyConclusionsJSON    string
 	ActionItemsJSON       string
 	NewTags               []string
-	TagsJSON              string
 	StatsJSON             string
 	Now                   time.Time
 }
@@ -179,7 +178,6 @@ func (s *Store) ClaimNextJob(ctx context.Context, now time.Time, leaseTTL time.D
 			return err
 		}
 
-		// Pre-filter with a 1-second margin in SQLite, then apply exact nanosecond comparison in Go.
 		rows, err := tx.QueryContext(ctx, `
 			SELECT j.id, j.session_id, j.asset_id, j.job_type, j.status, j.stage,
 			       j.attempts, j.max_attempts, j.lease_until, j.last_error, j.created_at, j.updated_at,
@@ -719,8 +717,6 @@ func (s *Store) SaveAssetTranscript(ctx context.Context, jobID, leaseToken, sess
 			return ErrAssetSuperseded
 		}
 
-		// Delete only this asset's prior rows, legacy/crashed orphan rows (asset_id=''),
-		// and segments belonging to demoted backup assets; preserve all other active primary chunks.
 		if _, err := tx.ExecContext(ctx, `
 			DELETE FROM transcript_segments
 			WHERE session_id = ?
@@ -794,7 +790,6 @@ func (s *Store) LoadSessionTranscriptForFinalize(ctx context.Context, jobID, lea
 			return ErrAssetSuperseded
 		}
 
-		// Clean only segments from demoted backup assets if any remain; never modify primary assets' committed rows.
 		res, err := tx.ExecContext(ctx, `
 			DELETE FROM transcript_segments
 			WHERE session_id = ?
@@ -992,10 +987,6 @@ func (s *Store) CompleteAssetASROnly(ctx context.Context, jobID, leaseToken, ses
 	})
 }
 
-// TrySettleStaleFinalizer settles a job whose session snapshot became stale when another
-// primary chunk job is either pending/active or has already finalized the newer snapshot.
-// It returns settled=false if all primary chunks are done and no other job is finalizing,
-// signaling the caller to reload the fresh snapshot and finalize.
 func (s *Store) TrySettleStaleFinalizer(ctx context.Context, jobID, leaseToken, sessionID string, now time.Time) (bool, error) {
 	nowUTC := now.UTC()
 	nowStr := FormatTimestamp(nowUTC)
@@ -1228,7 +1219,6 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 				return fmt.Errorf("close reviewed drafts: %w", err)
 			}
 
-			// Replace only pipeline-generated pending drafts; preserve external/user/MCP drafts.
 			if _, err := tx.ExecContext(ctx, `
 				DELETE FROM edit_drafts
 				WHERE session_id = ?
@@ -1281,16 +1271,11 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 			}
 		}
 
-		// Merge newly produced tags into the current DB tags_json inside WriteTx so tags added during ASR are never overwritten.
 		var currentTagsJSON string
 		if err := tx.QueryRowContext(ctx, `SELECT tags_json FROM sessions WHERE id = ?`, p.SessionID).Scan(&currentTagsJSON); err != nil {
 			return fmt.Errorf("query current session tags: %w", err)
 		}
-		incomingTags := p.NewTags
-		if incomingTags == nil && strings.TrimSpace(p.TagsJSON) != "" {
-			_ = json.Unmarshal([]byte(p.TagsJSON), &incomingTags)
-		}
-		mergedTagsJSON := mergeTagArraysJSON(currentTagsJSON, incomingTags)
+		mergedTagsJSON := mergeTagArraysJSON(currentTagsJSON, p.NewTags)
 
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE sessions

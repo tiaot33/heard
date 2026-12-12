@@ -25,7 +25,6 @@ func TestPerf30MinDualTrackPipeline(t *testing.T) {
 	}
 	ctx := t.Context()
 
-	// Synthesize a real 30-minute (1800s) dual-track 16kHz stereo PCM WAV once and reuse across 3 trials.
 	srcDir := t.TempDir()
 	wavPath := filepath.Join(srcDir, "meeting-30min-dual.wav")
 	genCmd := exec.CommandContext(ctx, "ffmpeg",
@@ -55,7 +54,6 @@ func TestPerf30MinDualTrackPipeline(t *testing.T) {
 	_ = fHash.Close()
 	wavSHA := hex.EncodeToString(h.Sum(nil))
 
-	// Pre-build realistic 30-minute Chinese ASR payloads (~180 segments per track, ~360 total).
 	type segJSON struct {
 		Start      float64 `json:"start"`
 		End        float64 `json:"end"`
@@ -84,7 +82,6 @@ func TestPerf30MinDualTrackPipeline(t *testing.T) {
 	leftResp, _ := json.Marshal(map[string]any{"segments": leftSegs})
 	rightResp, _ := json.Marshal(map[string]any{"segments": rightSegs})
 
-	// Pre-build a 512-dim float32 embedding vector for realistic SQLite BLOB persistence sizing.
 	vec512 := make([]float32, 512)
 	for i := range vec512 {
 		vec512[i] = float32(i%17) * 0.01
@@ -104,12 +101,10 @@ func TestPerf30MinDualTrackPipeline(t *testing.T) {
 		},
 	})
 
-	// Local zero-latency mock cloud server.
 	mockCloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/v1/audio/transcriptions":
-			// Drain streaming multipart body efficiently without buffering 57MB in RAM.
 			mr, err := r.MultipartReader()
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
@@ -190,7 +185,6 @@ func TestPerf30MinDualTrackPipeline(t *testing.T) {
 			t.Fatalf("trial %d db.Open: %v", trial+1, err)
 		}
 
-		// Place archive file directly (hardlink/copy into dataDir/archive/...) and seed session/asset/job.
 		archiveRel := fmt.Sprintf("archive/2026/12/%s.wav", wavSHA)
 		archiveAbs := filepath.Join(dataDir, filepath.FromSlash(archiveRel))
 		if err := os.MkdirAll(filepath.Dir(archiveAbs), 0o755); err != nil {
@@ -198,7 +192,6 @@ func TestPerf30MinDualTrackPipeline(t *testing.T) {
 			t.Fatalf("mkdir archive: %v", err)
 		}
 		if err := os.Link(wavPath, archiveAbs); err != nil {
-			// Fallback copy if cross-device.
 			srcF, openErr := os.Open(wavPath)
 			if openErr != nil {
 				_ = store.Close()

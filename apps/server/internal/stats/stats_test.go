@@ -18,10 +18,6 @@ func TestAggregateDualTrackStats(t *testing.T) {
 
 	sessStats, speakers := Aggregate(25000, segments)
 
-	// Self: 4000 + 2000 + 4000 = 10000ms (2 turns)
-	// spk_0: 6000ms (1 turn)
-	// spk_1: 4000ms (1 turn)
-	// Total spoken: 20000ms, total turns: 4
 	if sessStats.TotalAudioDurationMs != 25000 {
 		t.Errorf("TotalAudioDurationMs = %d, want 25000", sessStats.TotalAudioDurationMs)
 	}

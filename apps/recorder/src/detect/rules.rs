@@ -923,7 +923,6 @@ mod tests {
         let t0 = Instant::now();
         let mut detector = MeetingDetector::default();
 
-        // Watching YouTube/Bilibili: active output only -> score 30 < 65, no trigger.
         let video_only = vec![make_snap(
             50,
             "com.google.Chrome",
@@ -937,7 +936,6 @@ mod tests {
         assert_eq!(eval.event, None);
         assert_eq!(eval.candidates[0].score, 35);
 
-        // Two separate Chrome helper processes: one for mic, one for output -> grouped together!
         let duplex = vec![
             make_snap(50, "com.google.Chrome", "Google Chrome", false, true, false),
             make_snap(51, "com.google.Chrome", "Google Chrome", true, false, false),
@@ -972,7 +970,6 @@ mod tests {
         let t0 = Instant::now();
         let mut detector = MeetingDetector::default();
 
-        // Watching WeChat video channel (output only) -> no trigger.
         let video = vec![make_snap(
             60,
             "com.tencent.xinWeChat",
@@ -985,7 +982,6 @@ mod tests {
         assert_eq!(eval.state, MeetingDetectionState::Idle);
         assert_eq!(eval.event, None);
 
-        // Short 3s voice message / brief duplex activity (< 5s) -> no trigger.
         let duplex = vec![make_snap(
             60,
             "com.tencent.xinWeChat",
@@ -997,7 +993,6 @@ mod tests {
         assert_eq!(detector.evaluate(t0 + Duration::from_secs(1), &duplex, false).event, None);
         assert_eq!(detector.evaluate(t0 + Duration::from_secs(4), &duplex, false).event, None);
 
-        // Stop at 4.5s -> resets hold timer cleanly.
         let idle = vec![make_snap(
             60,
             "com.tencent.xinWeChat",
@@ -1011,7 +1006,6 @@ mod tests {
             MeetingDetectionState::Idle
         );
 
-        // Real WeChat call sustained >= 5s -> triggers cleanly!
         let call_start = t0 + Duration::from_secs(10);
         assert_eq!(detector.evaluate(call_start, &duplex, false).event, None);
         assert_eq!(
@@ -1037,7 +1031,6 @@ mod tests {
         let t0 = Instant::now();
         let mut detector = MeetingDetector::default();
 
-        // Own recorder process using mic + tap must never trigger meeting start.
         let self_only = vec![make_snap(
             1,
             "com.tencent.meeting",
@@ -1050,7 +1043,6 @@ mod tests {
         assert_eq!(eval.state, MeetingDetectionState::Idle);
         assert_eq!(eval.event, None);
 
-        // Start real Tencent Meeting alongside self.
         let active = vec![
             self_only[0].clone(),
             make_snap(2, "com.tencent.meeting", "TencentMeeting", true, true, false),
@@ -1063,7 +1055,6 @@ mod tests {
             })
         ));
 
-        // Meeting stops audio while self is still recording -> enters grace period.
         let ended_snaps = vec![
             self_only[0].clone(),
             make_snap(2, "com.tencent.meeting", "TencentMeeting", false, false, false),
@@ -1076,7 +1067,6 @@ mod tests {
             MeetingDetectionState::EndingGrace { .. }
         ));
 
-        // Still inside 15s grace at +14s.
         assert_eq!(
             detector
                 .evaluate(grace_start + Duration::from_secs(14), &ended_snaps, false)
@@ -1084,7 +1074,6 @@ mod tests {
             None
         );
 
-        // At +15s grace expires -> MeetingEnded!
         let eval_done =
             detector.evaluate(grace_start + Duration::from_secs(15), &ended_snaps, false);
         assert_eq!(eval_done.state, MeetingDetectionState::Idle);
@@ -1150,7 +1139,6 @@ mod tests {
         let t0 = Instant::now();
         let mut detector = MeetingDetector::default();
 
-        // callservicesd (mic) + avconferenced (output) must merge into one FaceTime candidate.
         let facetime_snaps = vec![
             make_snap(
                 10,
@@ -1177,7 +1165,6 @@ mod tests {
         assert_eq!(eval.candidates[0].score, 95);
         assert!(eval.candidates[0].triggers);
 
-        // Zoom us.zoom.xos + us.zoom.CptHost must merge into one Zoom candidate.
         let mut zoom_detector = MeetingDetector::default();
         let zoom_snaps = vec![
             make_snap(20, "us.zoom.CptHost", "CptHost", false, true, false),
@@ -1191,7 +1178,6 @@ mod tests {
         assert!(zoom_eval.candidates[0].has_output);
         assert_eq!(zoom_eval.candidates[0].score, 95);
 
-        // Chrome output + Safari mic are distinct browsers and must not merge into a duplex call.
         let mut browser_detector = MeetingDetector::default();
         let mixed_browsers = vec![
             make_snap(30, "com.google.Chrome", "Google Chrome", false, true, false),
@@ -1225,7 +1211,6 @@ mod tests {
             false,
         )];
 
-        // Continuously hold mic for 5s with a 500ms output pause from 3.5s to 4.0s.
         for step in 0..=200u64 {
             let ms = step * 25;
             let now = t0 + Duration::from_millis(ms);
@@ -1268,7 +1253,6 @@ mod tests {
             })
         ));
 
-        // Zoom stops at t=10s -> enters 15s EndingGrace.
         let grace_start = t0 + Duration::from_secs(10);
         assert!(matches!(
             detector.evaluate(grace_start, &zoom_idle, false).state,
@@ -1278,7 +1262,6 @@ mod tests {
             }
         ));
 
-        // At t=22s..24.5s (inside grace), a 2.5s WeChat blip and 1s Chrome blip occur (< hold thresholds).
         let zoom_idle_plus_wechat_blip = vec![
             make_snap(10, "us.zoom.xos", "zoom.us", false, false, false),
             make_snap(60, "com.tencent.xinWeChat", "WeChat", true, true, false),
@@ -1304,7 +1287,6 @@ mod tests {
             );
         }
 
-        // At t=25s (15s after Zoom stopped), MeetingEnded must fire on schedule.
         let ended = detector.evaluate(t0 + Duration::from_secs(25), &zoom_idle, false);
         assert_eq!(ended.state, MeetingDetectionState::Idle);
         assert_eq!(

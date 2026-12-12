@@ -58,12 +58,10 @@ func TestClaimLeaseExpiryBackoffAndFencing(t *testing.T) {
 		t.Fatalf("unexpected claimed job: %+v", job)
 	}
 
-	// Still leased at t0+1m -> not claimable.
 	if _, ok, err := store.ClaimNextJob(ctx, t0.Add(time.Minute), 5*time.Minute); err != nil || ok {
 		t.Fatalf("expected no claimable job while lease active, got ok=%v err=%v", ok, err)
 	}
 
-	// Lease expired at t0+6m -> reclaimed cleanly as attempt 2!
 	job2, ok, err := store.ClaimNextJob(ctx, t0.Add(6*time.Minute), 5*time.Minute)
 	if err != nil || !ok {
 		t.Fatalf("ClaimNextJob(expired) = (%+v, %v, %v), want reclaimed", job2, ok, err)
@@ -72,7 +70,6 @@ func TestClaimLeaseExpiryBackoffAndFencing(t *testing.T) {
 		t.Fatalf("reclaimed attempts = %d, want 2", job2.Attempts)
 	}
 
-	// Stale worker (attempt 1 lease token) must be fenced out.
 	if err := store.RenewJobLease(ctx, jobID, job.LeaseToken, t0.Add(6*time.Minute), 5*time.Minute); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("expected ErrLeaseLost for stale lease token, got %v", err)
 	}
@@ -80,22 +77,18 @@ func TestClaimLeaseExpiryBackoffAndFencing(t *testing.T) {
 		t.Fatalf("expected ErrLeaseLost on stage update for stale lease token, got %v", err)
 	}
 
-	// Requeue with backoff delay of 30s.
 	retryAt := t0.Add(6*time.Minute + 30*time.Second)
 	if err := store.RequeueJob(ctx, jobID, job2.LeaseToken, retryAt, "temporary 503", t0.Add(6*time.Minute)); err != nil {
 		t.Fatalf("RequeueJob: %v", err)
 	}
-	// Before retryAt -> not claimable.
 	if _, ok, err := store.ClaimNextJob(ctx, t0.Add(6*time.Minute+10*time.Second), 5*time.Minute); err != nil || ok {
 		t.Fatalf("expected backoff to prevent claim before retryAt, got ok=%v err=%v", ok, err)
 	}
-	// At retryAt -> claimable as attempt 3.
 	job3, ok, err := store.ClaimNextJob(ctx, retryAt, 5*time.Minute)
 	if err != nil || !ok || job3.Attempts != 3 {
 		t.Fatalf("ClaimNextJob(retryAt) = (%+v, %v, %v), want attempt 3", job3, ok, err)
 	}
 
-	// If attempt 3 lease expires at max_attempts=3, next ClaimNextJob dead-letters it.
 	if _, ok, err := store.ClaimNextJob(ctx, retryAt.Add(6*time.Minute), 5*time.Minute); err != nil || ok {
 		t.Fatalf("expected exhausted expired job to be dead-lettered, got ok=%v err=%v", ok, err)
 	}
@@ -119,7 +112,6 @@ func TestLeaseFencingWithoutContenderABAAndSubMillisecondPrecision(t *testing.T)
 	sessID, assetID, jobID := seedTestJob(t, store, 3)
 	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
 
-	// Sub-millisecond TTL must not truncate to 0 and allow same-timestamp reclaim.
 	jSub, ok, err := store.ClaimNextJob(ctx, t0, 500*time.Microsecond)
 	if err != nil || !ok {
 		t.Fatalf("ClaimNextJob(500us) = (%+v, %v, %v)", jSub, ok, err)
@@ -128,7 +120,6 @@ func TestLeaseFencingWithoutContenderABAAndSubMillisecondPrecision(t *testing.T)
 		t.Fatalf("same-timestamp reclaim must fail for 500us TTL, got ok=%v err=%v", ok2, err)
 	}
 
-	// Lease expiry without any competing worker must fail fenced writes with ErrLeaseLost.
 	expiredAt := t0.Add(time.Millisecond)
 	if err := store.RenewJobLease(ctx, jobID, jSub.LeaseToken, expiredAt, time.Minute); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("RenewJobLease after expiry = %v, want ErrLeaseLost", err)
@@ -145,9 +136,7 @@ func TestLeaseFencingWithoutContenderABAAndSubMillisecondPrecision(t *testing.T)
 		t.Fatalf("CompletePipelineJob after expiry = %v, want ErrLeaseLost", err)
 	}
 
-	// Lease ABA after ReleaseJobOnShutdown: attempts resets back to same number, but LeaseToken differs.
 	sess2, _, job2ID := seedTestJob(t, store, 3)
-	// First reclaim expired job1 so queue picks job2 cleanly after settling job1.
 	_, _, _ = store.ClaimNextJob(ctx, expiredAt, time.Minute)
 	_ = store.FailJob(ctx, jobID, func() string { j, _ := store.GetJob(ctx, jobID); return j.LeaseToken }(), "done", expiredAt)
 

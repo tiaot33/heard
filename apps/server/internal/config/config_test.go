@@ -124,7 +124,6 @@ func TestLoadPipelineDefaultsAndFailClosedValidation(t *testing.T) {
 		t.Fatal("expected pipeline disabled when HEARD_ASR_PROVIDER=disabled")
 	}
 
-	// Enabled ASR without key/model/base_url must fail closed.
 	for _, tc := range []struct {
 		name string
 		env  map[string]string

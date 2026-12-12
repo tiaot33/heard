@@ -11,7 +11,6 @@ import (
 
 func TestBuildSemanticChunksBoundsAndUTF8Safety(t *testing.T) {
 	sentence := "我们计划在低配单核云服务器上部署纯云端语音记忆服务端，并通过单文件数据库和内存余弦检索实现毫秒级语义查询。"
-	// ~52 runes per segment; 16 segments -> ~900+ runes total.
 	var segs []db.TranscriptSegment
 	for i := range 16 {
 		spk := "[我]"
@@ -26,7 +25,6 @@ func TestBuildSemanticChunksBoundsAndUTF8Safety(t *testing.T) {
 			Text:         sentence,
 		})
 	}
-	// Add a short trailing turn that must never be dropped.
 	segs = append(segs, db.TranscriptSegment{
 		Seq:          16,
 		SpeakerLabel: "spk_1",
@@ -51,7 +49,6 @@ func TestBuildSemanticChunksBoundsAndUTF8Safety(t *testing.T) {
 		if rc > DefaultMaxChunkRunes {
 			t.Errorf("chunk[%d] rune count %d exceeds max %d", i, rc, DefaultMaxChunkRunes)
 		}
-		// Non-final chunks should stay within [minRunes, maxRunes] for normal segment lengths.
 		if i < len(chunks)-1 && rc < DefaultMinChunkRunes {
 			t.Errorf("non-final chunk[%d] rune count %d < min %d", i, rc, DefaultMinChunkRunes)
 		}
@@ -67,9 +64,8 @@ func TestBuildSemanticChunksBoundsAndUTF8Safety(t *testing.T) {
 }
 
 func TestBuildSemanticChunksSplitsOversizedSingleSegment(t *testing.T) {
-	// Single Chinese segment > 1200 runes with sentence punctuation.
 	unit := "今天我们重点复盘了双轨音频采集在蓝牙耳机切通话模式下的断流恢复策略以及采样率漂移防护细节。"
-	bigText := strings.Repeat(unit, 28) // ~1288 runes
+	bigText := strings.Repeat(unit, 28)
 
 	chunks := BuildSemanticChunks("sess-big", []db.TranscriptSegment{{
 		Seq:          0,
@@ -121,7 +117,6 @@ func TestFloat32BlobRoundtrip(t *testing.T) {
 }
 
 func TestBuildSemanticChunksEnforcesMinRunesOnNonFinalChunks(t *testing.T) {
-	// Case A: short 10-rune turn followed by 494-rune turn (combined > 500).
 	caseASegs := []db.TranscriptSegment{
 		{Seq: 0, SpeakerLabel: "[我]", StartMs: 0, EndMs: 1000, Text: "嗯，好的。"},
 		{Seq: 1, SpeakerLabel: "spk_0", StartMs: 1000, EndMs: 20000, Text: strings.Repeat("测", 487)},
@@ -137,7 +132,6 @@ func TestBuildSemanticChunksEnforcesMinRunesOnNonFinalChunks(t *testing.T) {
 		}
 	}
 
-	// Case B: 800-rune single segment with early period at rune index 1.
 	textB := "好。" + strings.Repeat("中", 797) + "尾"
 	chunksB := BuildSemanticChunks("sess-b", []db.TranscriptSegment{{
 		Seq:          0,

@@ -275,7 +275,6 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 
 	var snap db.SessionTranscriptSnapshot
 	if asset.ASRDone {
-		// ASR already committed for this asset: preserve original transcript_segments immutably and resume downstream.
 		snap, err = w.store.LoadSessionTranscriptForFinalize(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, w.now())
 		if err != nil {
 			return err

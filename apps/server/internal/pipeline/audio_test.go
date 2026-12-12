@@ -23,13 +23,12 @@ func synthesizeStereoToneWAV(t *testing.T, dstPath string, sampleRate int, durat
 	dataSize := numSamples * channels * (bitsPerSample / 8)
 	buf := bytes.NewBuffer(make([]byte, 0, 44+dataSize))
 
-	// RIFF/WAVE header
 	buf.WriteString("RIFF")
 	_ = binary.Write(buf, binary.LittleEndian, uint32(36+dataSize))
 	buf.WriteString("WAVE")
 	buf.WriteString("fmt ")
 	_ = binary.Write(buf, binary.LittleEndian, uint32(16))
-	_ = binary.Write(buf, binary.LittleEndian, uint16(1)) // PCM
+	_ = binary.Write(buf, binary.LittleEndian, uint16(1))
 	_ = binary.Write(buf, binary.LittleEndian, uint16(channels))
 	_ = binary.Write(buf, binary.LittleEndian, uint32(sampleRate))
 	_ = binary.Write(buf, binary.LittleEndian, uint32(sampleRate*channels*(bitsPerSample/8)))
@@ -58,7 +57,6 @@ func TestSplitDualTrackWAVRealFFmpeg(t *testing.T) {
 	ctx := t.Context()
 	tmpDir := t.TempDir()
 	stereoPath := filepath.Join(tmpDir, "dual.wav")
-	// Left = 440Hz tone, Right = silence (0Hz) so we can verify channel separation cleanly.
 	synthesizeStereoToneWAV(t, stereoPath, 48000, 1.5, 440, 0)
 
 	outDir := filepath.Join(tmpDir, "split")
@@ -172,7 +170,6 @@ func TestMergeDualTrackSegmentsChronologicalAndNonColliding(t *testing.T) {
 		t.Fatalf("len(merged) = %d, want 5", len(merged))
 	}
 
-	// Verify dense seq, non-negative clamped timestamps, chronological order, and non-colliding remote labels.
 	for i, seg := range merged {
 		if seg.Seq != i {
 			t.Errorf("seg[%d].Seq = %d, want %d", i, seg.Seq, i)
@@ -188,7 +185,6 @@ func TestMergeDualTrackSegmentsChronologicalAndNonColliding(t *testing.T) {
 		}
 	}
 
-	// Tie at (5000, 7000): "left" sorts before "right".
 	if merged[3].Channel != ChannelLeft || merged[4].Channel != ChannelRight {
 		t.Fatalf("expected left before right on exact timestamp tie: [3]=%+v [4]=%+v", merged[3], merged[4])
 	}

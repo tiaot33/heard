@@ -97,7 +97,6 @@ func TestOpenAICompatASRVerboseAndDiarizedFixtures(t *testing.T) {
 		t.Fatalf("unexpected seg[1]: %+v", segs[1])
 	}
 
-	// Verify diarized_json selection when model supports diarization.
 	diarizeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseMultipartForm(1 << 20)
 		if r.FormValue("response_format") != "diarized_json" {
@@ -208,7 +207,6 @@ func TestOpenAICompatEmbeddingBatchSortingAndValidation(t *testing.T) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		// Return items out-of-order to verify index sorting.
 		type item struct {
 			Index     int       `json:"index"`
 			Embedding []float32 `json:"embedding"`
@@ -268,7 +266,6 @@ func TestOpenAICompatLLMStructuredChineseJSONFixture(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		// Simulate provider wrapping JSON in markdown fences to test resilient parsing.
 		content := "```json\n" + `{
 			"title_suggestion": "Q3 服务端语音流水线评审",
 			"summary": "会议明确了服务端采用纯云端 API 与单文件 SQLite 方案，并在低配 VPS 上控制并发。",
@@ -390,7 +387,6 @@ func TestASRRejectsHTTP200ErrorAndInvalidSchema(t *testing.T) {
 		srv.Close()
 	}
 
-	// Valid silent audio payloads must still return 0 segments with nil error.
 	oaiSilent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		_, _ = w.Write([]byte(`{"text":"","segments":[]}`))
@@ -432,7 +428,6 @@ func TestLLMRejectsEmptySummaryAndTruncatesOversizedSingleSegment(t *testing.T) 
 		}
 	}
 
-	// Single segment > 100,000 runes must send real transcript prefix (not empty transcript).
 	var gotUserPrompt string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req openAIChatRequest
@@ -486,7 +481,6 @@ func TestEmbeddingStrictFieldsAndBatchModelConsistency(t *testing.T) {
 		}
 	}
 
-	// Conflicting model names across batches must return an error.
 	var batchNum atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := batchNum.Add(1)

@@ -626,7 +626,6 @@ impl MacosTapCapture {
 
         let agg_uid = cf::Uuid::new().to_cf_string();
         let agg_name = cf::str!(c"heard-recorder-tap");
-        // CoreAudio Meetily topology: is_stacked=false, tap_auto_start=false (started explicitly via AudioDeviceStart).
         let agg_desc = cf::DictionaryOf::with_keys_values(
             &[
                 agg_keys::name(),
@@ -1686,7 +1685,6 @@ mod tests {
 
     #[test]
     fn airpods_hfp_separates_watchdog_24khz_nominal_from_48khz_initial_stream_rate() {
-        // Real AirPods 4 HFP behavior: output_device nominal is 24000 Hz while aggregate/tap delivers 48000 Hz.
         let output_rate = Some(24_000.0);
         let agg_rate = Some(48_000.0);
         let tap_asbd_rate = Some(48_000.0);
@@ -1699,7 +1697,6 @@ mod tests {
         assert_eq!(watchdog_initial as u32, 24_000);
         assert_eq!(stream_initial as u32, 48_000);
 
-        // Watchdog still sees 24k -> 48k transition when AirPods leave HFP back to A2DP.
         assert_eq!(
             select_runtime_nominal_rate(24_000, agg_rate, Some(24_000.0), agg_rate),
             Some(24_000.0)
@@ -1709,7 +1706,6 @@ mod tests {
             Some(48_000.0)
         );
 
-        // Fallback order for initial stream rate: agg -> tap_asbd -> output.
         assert_eq!(
             select_stream_initial_rate(None, Some(48_000.0), Some(24_000.0)),
             Some(48_000.0)

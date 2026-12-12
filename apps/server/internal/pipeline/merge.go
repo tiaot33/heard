@@ -112,8 +112,6 @@ func NormalizeMixedSegments(sessionID string, segs []provider.ASRSegment, create
 	return out
 }
 
-// normalizeSpeakerLabels maps remote/mixed provider labels to canonical "spk_N"
-// labels that never collide with "[我]".
 func normalizeSpeakerLabels(segs []provider.ASRSegment) []string {
 	used := make(map[string]bool)
 	for _, seg := range segs {

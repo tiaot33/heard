@@ -19,7 +19,6 @@ type SummaryOutput struct {
 	Summary            string
 	KeyConclusionsJSON string
 	ActionItemsJSON    string
-	TagsJSON           string
 	NewTags            []string
 	Drafts             []db.EditDraft
 }
@@ -74,8 +73,6 @@ func BuildSummaryOutput(sess db.Session, speakers []stats.SpeakerStats, res prov
 	if err != nil {
 		return SummaryOutput{}, fmt.Errorf("marshal action items: %w", err)
 	}
-
-	mergedTagsJSON := mergeSessionTagsJSON(sess.TagsJSON, res.Tags)
 
 	knownSpeakers := make(map[string]bool, len(speakers))
 	for _, sp := range speakers {
@@ -159,29 +156,7 @@ func BuildSummaryOutput(sess db.Session, speakers []stats.SpeakerStats, res prov
 		Summary:            strings.TrimSpace(res.Summary),
 		KeyConclusionsJSON: string(conclusionsBytes),
 		ActionItemsJSON:    string(actionBytes),
-		TagsJSON:           mergedTagsJSON,
 		NewTags:            slices.Clone(res.Tags),
 		Drafts:             drafts,
 	}, nil
-}
-
-func mergeSessionTagsJSON(existingJSON string, incoming []string) string {
-	var merged []string
-	if strings.TrimSpace(existingJSON) != "" {
-		_ = json.Unmarshal([]byte(existingJSON), &merged)
-	}
-	for _, tag := range incoming {
-		trimmed := strings.TrimSpace(tag)
-		if trimmed != "" && !slices.Contains(merged, trimmed) {
-			merged = append(merged, trimmed)
-		}
-	}
-	if len(merged) == 0 {
-		return "[]"
-	}
-	b, err := json.Marshal(merged)
-	if err != nil {
-		return "[]"
-	}
-	return string(b)
 }

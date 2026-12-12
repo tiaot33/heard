@@ -1361,19 +1361,15 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn airpods_output_48k_to_24k_drop_keeps_stream_fallback_anchored_to_aggregate_48k() {
-        // AirPods 4 starts at 48k A2DP (output=48k, agg=48k), then switches to HFP (output=24k, agg=48k)
-        // before EmpiricalSampleRateEstimator locks. Stream fallback must stay 48k.
         let mut stream_fallback = 48_000u32;
         stream_fallback = update_stream_fallback_rate(stream_fallback, Some(48_000));
         assert_eq!(stream_fallback, 48_000);
         assert_eq!(choose_effective_rate(stream_fallback, None).round() as u32, 48_000);
 
-        // If aggregate/tap itself actually moves to 24k, stream fallback follows it.
         stream_fallback = update_stream_fallback_rate(stream_fallback, Some(24_000));
         assert_eq!(stream_fallback, 24_000);
         assert_eq!(choose_effective_rate(stream_fallback, None).round() as u32, 24_000);
 
-        // Missing or zero probe retains previous stream fallback cleanly.
         assert_eq!(update_stream_fallback_rate(48_000, None), 48_000);
         assert_eq!(update_stream_fallback_rate(48_000, Some(0)), 48_000);
     }
@@ -1385,24 +1381,20 @@ mod tests {
         let mut sync = ExclusionSyncState::new_applied(vec![99]);
         assert!(!sync.should_attempt(t0));
 
-        // Spotify (21) arrives -> immediate attempt scheduled.
         sync.set_desired(vec![21, 99], t0);
         assert!(sync.should_attempt(t0));
         assert_eq!(sync.desired(), &[21, 99]);
 
-        // First hot-update attempt fails -> retries after 500 ms backoff.
         let d1 = sync.mark_failed(t0);
         assert_eq!(d1, Duration::from_millis(500));
         assert!(!sync.should_attempt(t0 + Duration::from_millis(499)));
         assert!(sync.should_attempt(t0 + Duration::from_millis(500)));
 
-        // Second failure backs off to 1000 ms.
         let d2 = sync.mark_failed(t0 + Duration::from_millis(500));
         assert_eq!(d2, Duration::from_secs(1));
         assert!(!sync.should_attempt(t0 + Duration::from_millis(1_499)));
         assert!(sync.should_attempt(t0 + Duration::from_millis(1_500)));
 
-        // Succeeds on retry -> stops retrying.
         sync.mark_applied();
         assert!(!sync.should_attempt(t0 + Duration::from_secs(10)));
     }
