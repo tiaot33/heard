@@ -1,3 +1,8 @@
+use crate::cli::{AudioCodec, RecorderConfig};
+use crate::encoder::{
+    CODEC_OGG_OPUS, DEFAULT_OPUS_BITRATE_BPS, HashingWriter, OggOpusStreamEncoder, audio_file_name,
+    audio_file_name_for_meta_codec, validate_ogg_opus_file,
+};
 use crate::meta::{
     IngestMeta, SealedSessionMetaParams, format_rfc3339_utc, hex_encode_lower, now_utc,
     parse_strict_rfc3339, sync_dir, write_atomic_file,
@@ -40,7 +45,6 @@ const SESSION_STATE_FILE: &str = "session.json";
 const LOCK_FILE_NAME: &str = ".lock";
 const STAGING_DIR_NAME: &str = "staging";
 const OUTBOX_DIR_NAME: &str = "outbox";
-const AUDIO_FILE_NAME: &str = "audio.wav";
 const META_FILE_NAME: &str = "meta.json";
 const UPLOAD_STATE_FILE_NAME: &str = "upload_state.json";
 
@@ -124,6 +128,7 @@ pub struct ChunkedSessionConfig {
     pub source_app: String,
     pub sample_rate_hz: u32,
     pub chunk_secs: u32,
+    pub audio_codec: AudioCodec,
     pub title_hint: Option<String>,
     pub tags: Vec<String>,
     pub started_at_override: Option<OffsetDateTime>,
@@ -142,6 +147,7 @@ impl ChunkedSessionConfig {
             source_app: source_app.into(),
             sample_rate_hz,
             chunk_secs: chunk_secs.max(1),
+            audio_codec: AudioCodec::Wav,
             title_hint: None,
             tags: Vec::new(),
             started_at_override: None,
@@ -155,6 +161,8 @@ pub struct StagingSessionState {
     pub source_app: String,
     pub sample_rate_hz: u32,
     pub chunk_secs: u32,
+    #[serde(default)]
+    pub audio_codec: AudioCodec,
     pub started_at: String,
     pub last_updated_at: String,
     pub finalized_chunks: Vec<String>,
@@ -247,6 +255,7 @@ impl ChunkedSessionWriter {
             source_app: cfg.source_app,
             sample_rate_hz: cfg.sample_rate_hz,
             chunk_secs,
+            audio_codec: cfg.audio_codec,
             started_at: started,
             last_updated_at: updated,
             finalized_chunks: Vec::new(),
@@ -273,7 +282,7 @@ impl ChunkedSessionWriter {
     }
 
     pub fn write_frame(&mut self, left: i16, right: i16) -> Result<()> {
-        if self.total_frames >= MAX_RIFF_PCM_FRAMES {
+        if self.state.audio_codec == AudioCodec::Wav && self.total_frames >= MAX_RIFF_PCM_FRAMES {
             return Err(anyhow::Error::new(RiffCapacityLimitError));
         }
         if self.active_chunk_frames >= self.frames_per_chunk {
@@ -577,29 +586,13 @@ fn compute_file_sha256_streaming(path: &Path) -> Result<String> {
     Ok(hex_encode_lower(&hasher.finalize()))
 }
 
-fn verify_valid_outbox_session(outbox_dir: &Path, expected_session_id: &str) -> Result<IngestMeta> {
-    let audio_path = outbox_dir.join(AUDIO_FILE_NAME);
+fn verify_valid_outbox_session(
+    outbox_dir: &Path,
+    expected_session_id: &str,
+) -> Result<(IngestMeta, PathBuf)> {
     let meta_path = outbox_dir.join(META_FILE_NAME);
-    if !audio_path.is_file() {
-        bail!("existing outbox session missing {}", AUDIO_FILE_NAME);
-    }
     if !meta_path.is_file() {
         bail!("existing outbox session missing {}", META_FILE_NAME);
-    }
-    let audio_len = fs::metadata(&audio_path)
-        .with_context(|| format!("failed to stat {}", audio_path.display()))?
-        .len();
-    if audio_len <= WAV_HEADER_LEN as u64 {
-        bail!(
-            "existing outbox audio {} is empty or truncated ({audio_len} bytes)",
-            audio_path.display()
-        );
-    }
-    if inspect_wav_chunk(&audio_path)?.is_none() {
-        bail!(
-            "existing outbox audio {} is not a valid non-empty stereo 16-bit WAV",
-            audio_path.display()
-        );
     }
     let meta_bytes = fs::read(&meta_path)
         .with_context(|| format!("failed to read {}", meta_path.display()))?;
@@ -613,6 +606,41 @@ fn verify_valid_outbox_session(outbox_dir: &Path, expected_session_id: &str) -> 
             expected_session_id
         );
     }
+
+    let audio_file_name = audio_file_name_for_meta_codec(meta.codec.as_deref());
+    let audio_path = outbox_dir.join(audio_file_name);
+    if !audio_path.is_file() {
+        bail!("existing outbox session missing {}", audio_file_name);
+    }
+    let audio_len = fs::metadata(&audio_path)
+        .with_context(|| format!("failed to stat {}", audio_path.display()))?
+        .len();
+
+    if matches!(meta.codec.as_deref(), Some(CODEC_OGG_OPUS) | Some("opus")) {
+        if audio_len == 0 {
+            bail!("existing outbox audio {} is empty", audio_path.display());
+        }
+        validate_ogg_opus_file(&audio_path).with_context(|| {
+            format!(
+                "existing outbox audio {} is not a valid stereo Ogg Opus file",
+                audio_path.display()
+            )
+        })?;
+    } else {
+        if audio_len <= WAV_HEADER_LEN as u64 {
+            bail!(
+                "existing outbox audio {} is empty or truncated ({audio_len} bytes)",
+                audio_path.display()
+            );
+        }
+        if inspect_wav_chunk(&audio_path)?.is_none() {
+            bail!(
+                "existing outbox audio {} is not a valid non-empty stereo 16-bit WAV",
+                audio_path.display()
+            );
+        }
+    }
+
     let actual_sha = compute_file_sha256_streaming(&audio_path)?;
     if actual_sha != meta.sha256 {
         bail!(
@@ -621,7 +649,7 @@ fn verify_valid_outbox_session(outbox_dir: &Path, expected_session_id: &str) -> 
             actual_sha
         );
     }
-    Ok(meta)
+    Ok((meta, audio_path))
 }
 
 fn quarantine_corrupt_outbox_dir(
@@ -774,12 +802,15 @@ fn seal_staging_dir_locked(
     let mut spans = Vec::new();
     let mut total_data_bytes = 0u64;
     for mut span in raw_spans {
-        let remaining_cap = MAX_RIFF_PCM_BYTES.saturating_sub(total_data_bytes);
-        if remaining_cap < STEREO_I16_FRAME_BYTES {
-            break;
-        }
-        if span.data_bytes > remaining_cap {
-            span.data_bytes = (remaining_cap / STEREO_I16_FRAME_BYTES) * STEREO_I16_FRAME_BYTES;
+        if state.audio_codec == AudioCodec::Wav {
+            let remaining_cap = MAX_RIFF_PCM_BYTES.saturating_sub(total_data_bytes);
+            if remaining_cap < STEREO_I16_FRAME_BYTES {
+                break;
+            }
+            if span.data_bytes > remaining_cap {
+                span.data_bytes =
+                    (remaining_cap / STEREO_I16_FRAME_BYTES) * STEREO_I16_FRAME_BYTES;
+            }
         }
         if span.data_bytes == 0 {
             continue;
@@ -799,11 +830,11 @@ fn seal_staging_dir_locked(
     let final_outbox_dir = outbox_dir_root.join(&state.session_client_id);
     if final_outbox_dir.exists() {
         match verify_valid_outbox_session(&final_outbox_dir, &state.session_client_id) {
-            Ok(meta) => {
+            Ok((meta, audio_path)) => {
                 let frames_written = total_data_bytes / STEREO_I16_FRAME_BYTES;
                 return Ok(Some(SealedSession {
                     session_client_id: state.session_client_id.clone(),
-                    audio_path: final_outbox_dir.join(AUDIO_FILE_NAME),
+                    audio_path,
                     meta_path: final_outbox_dir.join(META_FILE_NAME),
                     outbox_dir: final_outbox_dir,
                     meta,
@@ -835,56 +866,18 @@ fn seal_staging_dir_locked(
     fs::create_dir_all(&tmp_dir)
         .with_context(|| format!("failed to create temp outbox dir {}", tmp_dir.display()))?;
 
+    let out_audio_file_name = audio_file_name(state.audio_codec);
     let publish_res = (|| -> Result<SealedSession> {
-        let tmp_audio_path = tmp_dir.join(AUDIO_FILE_NAME);
-        let audio_file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_audio_path)
-            .with_context(|| format!("failed to create sealed WAV {}", tmp_audio_path.display()))?;
-        let mut out_writer = BufWriter::with_capacity(STREAM_COPY_BUF_BYTES, audio_file);
-
-        let total_data_u32 = u32::try_from(total_data_bytes)
-            .context("sealed WAV data bytes exceed 32-bit RIFF limit")?;
-        let header = encode_stereo_pcm16_wav_header(sample_rate_hz, total_data_u32);
-
-        let mut hasher = Sha256::new();
-        hasher.update(header);
-        out_writer
-            .write_all(&header)
-            .context("failed to write sealed WAV header")?;
-
-        let mut copy_buf = vec![0u8; STREAM_COPY_BUF_BYTES];
-        for span in &spans {
-            let mut src = File::open(&span.path)
-                .with_context(|| format!("failed to reopen chunk {}", span.path.display()))?;
-            src.seek(SeekFrom::Start(span.data_offset))?;
-            let mut remaining = span.data_bytes;
-            while remaining > 0 {
-                let to_read = (remaining as usize).min(copy_buf.len());
-                let n = src.read(&mut copy_buf[..to_read])?;
-                if n == 0 {
-                    bail!(
-                        "unexpected EOF while streaming chunk {} ({} bytes remaining)",
-                        span.path.display(),
-                        remaining
-                    );
-                }
-                hasher.update(&copy_buf[..n]);
-                out_writer.write_all(&copy_buf[..n])?;
-                remaining -= n as u64;
+        let tmp_audio_path = tmp_dir.join(out_audio_file_name);
+        let sha256 = match state.audio_codec {
+            AudioCodec::Wav => {
+                stream_seal_wav(&tmp_audio_path, sample_rate_hz, total_data_bytes, &spans)?
             }
-        }
+            AudioCodec::OggOpus => {
+                stream_seal_ogg_opus(&tmp_audio_path, sample_rate_hz, &spans)?
+            }
+        };
 
-        out_writer.flush().context("failed to flush sealed WAV")?;
-        let audio_file = out_writer
-            .into_inner()
-            .map_err(|err| anyhow::anyhow!("failed to unwrap sealed WAV writer: {}", err.error()))?;
-        audio_file
-            .sync_all()
-            .context("failed to fsync sealed WAV")?;
-
-        let sha256 = hex_encode_lower(&hasher.finalize());
         let total_frames = total_data_bytes / STEREO_I16_FRAME_BYTES;
         let duration_ms = ((u128::from(total_frames) * 1_000) / u128::from(sample_rate_hz)) as u64;
 
@@ -900,6 +893,7 @@ fn seal_staging_dir_locked(
             session_client_id: state.session_client_id.clone(),
             source_app: state.source_app.clone(),
             sample_rate_hz,
+            codec: state.audio_codec,
             started_at: started_dt,
             ended_at: final_ended,
             duration_ms,
@@ -930,7 +924,7 @@ fn seal_staging_dir_locked(
 
         Ok(SealedSession {
             session_client_id: state.session_client_id.clone(),
-            audio_path: final_outbox_dir.join(AUDIO_FILE_NAME),
+            audio_path: final_outbox_dir.join(out_audio_file_name),
             meta_path: final_outbox_dir.join(META_FILE_NAME),
             outbox_dir: final_outbox_dir,
             meta,
@@ -944,6 +938,114 @@ fn seal_staging_dir_locked(
     }
 
     publish_res.map(Some)
+}
+
+fn stream_seal_wav(
+    tmp_audio_path: &Path,
+    sample_rate_hz: u32,
+    total_data_bytes: u64,
+    spans: &[WavChunkSpan],
+) -> Result<String> {
+    let audio_file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(tmp_audio_path)
+        .with_context(|| format!("failed to create sealed WAV {}", tmp_audio_path.display()))?;
+    let mut out_writer = BufWriter::with_capacity(STREAM_COPY_BUF_BYTES, audio_file);
+
+    let total_data_u32 = u32::try_from(total_data_bytes)
+        .context("sealed WAV data bytes exceed 32-bit RIFF limit")?;
+    let header = encode_stereo_pcm16_wav_header(sample_rate_hz, total_data_u32);
+
+    let mut hasher = Sha256::new();
+    hasher.update(header);
+    out_writer
+        .write_all(&header)
+        .context("failed to write sealed WAV header")?;
+
+    let mut copy_buf = vec![0u8; STREAM_COPY_BUF_BYTES];
+    for span in spans {
+        let mut src = File::open(&span.path)
+            .with_context(|| format!("failed to reopen chunk {}", span.path.display()))?;
+        src.seek(SeekFrom::Start(span.data_offset))?;
+        let mut remaining = span.data_bytes;
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(copy_buf.len());
+            let n = src.read(&mut copy_buf[..to_read])?;
+            if n == 0 {
+                bail!(
+                    "unexpected EOF while streaming chunk {} ({} bytes remaining)",
+                    span.path.display(),
+                    remaining
+                );
+            }
+            hasher.update(&copy_buf[..n]);
+            out_writer.write_all(&copy_buf[..n])?;
+            remaining -= n as u64;
+        }
+    }
+
+    out_writer.flush().context("failed to flush sealed WAV")?;
+    let audio_file = out_writer
+        .into_inner()
+        .map_err(|err| anyhow::anyhow!("failed to unwrap sealed WAV writer: {}", err.error()))?;
+    audio_file
+        .sync_all()
+        .context("failed to fsync sealed WAV")?;
+    Ok(hex_encode_lower(&hasher.finalize()))
+}
+
+fn stream_seal_ogg_opus(
+    tmp_audio_path: &Path,
+    sample_rate_hz: u32,
+    spans: &[WavChunkSpan],
+) -> Result<String> {
+    let audio_file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(tmp_audio_path)
+        .with_context(|| {
+            format!(
+                "failed to create sealed Ogg Opus {}",
+                tmp_audio_path.display()
+            )
+        })?;
+    let buffered = BufWriter::with_capacity(STREAM_COPY_BUF_BYTES, audio_file);
+    let hashing = HashingWriter::new(buffered);
+    let mut encoder = OggOpusStreamEncoder::new(hashing, sample_rate_hz, DEFAULT_OPUS_BITRATE_BPS)?;
+
+    let mut copy_buf = vec![0u8; STREAM_COPY_BUF_BYTES];
+    for span in spans {
+        let mut src = File::open(&span.path)
+            .with_context(|| format!("failed to reopen chunk {}", span.path.display()))?;
+        src.seek(SeekFrom::Start(span.data_offset))?;
+        let mut remaining = span.data_bytes;
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(copy_buf.len());
+            let n = src.read(&mut copy_buf[..to_read])?;
+            if n == 0 {
+                bail!(
+                    "unexpected EOF while streaming chunk {} ({} bytes remaining)",
+                    span.path.display(),
+                    remaining
+                );
+            }
+            encoder.write_pcm16_le_bytes(&copy_buf[..n])?;
+            remaining -= n as u64;
+        }
+    }
+
+    let (hashing, _stats) = encoder.finish()?;
+    let (buffered, sha256) = hashing
+        .into_inner_and_sha256()
+        .context("failed to flush sealed Ogg Opus writer")?;
+    let audio_file = buffered.into_inner().map_err(|err| {
+        anyhow::anyhow!("failed to unwrap sealed Ogg Opus writer: {}", err.error())
+    })?;
+    audio_file
+        .sync_all()
+        .context("failed to fsync sealed Ogg Opus")?;
+    Ok(sha256)
 }
 
 fn write_file_and_sync(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -1010,7 +1112,7 @@ fn recover_single_staging_session(
         }
     }
 
-    let state = load_or_reconstruct_staging_state(session_dir, dir_name)?;
+    let state = load_or_reconstruct_staging_state(data_dir, session_dir, dir_name)?;
     let ended_at = parse_strict_rfc3339(&state.last_updated_at).unwrap_or_else(|_| now_utc());
 
     match seal_staging_dir_locked(data_dir, session_dir, &state, ended_at)? {
@@ -1113,6 +1215,7 @@ pub fn recover_incomplete_sessions(data_dir: &Path) -> Result<RecoveryReport> {
 }
 
 fn load_or_reconstruct_staging_state(
+    data_dir: &Path,
     session_dir: &Path,
     dir_name: &str,
 ) -> Result<StagingSessionState> {
@@ -1173,11 +1276,16 @@ fn load_or_reconstruct_staging_state(
         );
     }
 
+    let fallback_codec = RecorderConfig::load(data_dir)
+        .map(|cfg| cfg.audio_codec)
+        .unwrap_or_default();
+
     Ok(StagingSessionState {
         session_client_id,
         source_app: "unknown".to_owned(),
         sample_rate_hz: effective_rate,
         chunk_secs: DEFAULT_CHUNK_SECS,
+        audio_codec: fallback_codec,
         started_at: started_str,
         last_updated_at: ended_str,
         finalized_chunks: Vec::new(),
@@ -1373,6 +1481,7 @@ mod tests {
             source_app: "tencent_meeting".to_owned(),
             sample_rate_hz: sample_rate,
             chunk_secs: 60,
+            audio_codec: AudioCodec::Wav,
             started_at: now_str.clone(),
             last_updated_at: now_str,
             finalized_chunks: vec!["chunk_000000.wav".to_owned(), "chunk_000001.wav".to_owned()],
@@ -1442,6 +1551,7 @@ mod tests {
             source_app: "zoom".to_owned(),
             sample_rate_hz: state_rate_override.unwrap_or(sample_rate),
             chunk_secs: 60,
+            audio_codec: AudioCodec::Wav,
             started_at: now_str.clone(),
             last_updated_at: now_str,
             finalized_chunks: vec!["chunk_000000.wav".to_owned()],
@@ -1625,6 +1735,149 @@ mod tests {
         assert!(
             started <= before_recovery - time::Duration::seconds(9),
             "started_at ({started}) should be backdated by ~10s before ended_at ({ended})"
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn ogg_opus_sealing_and_wav_fallback_produce_valid_audio_meta_and_sha256() {
+        let data_dir = temp_data_dir("ogg-and-wav-fallback");
+        let sample_rate = 48_000u32;
+        let chunk_secs = 1u32;
+        let total_frames = (sample_rate as usize) * 2 + 500;
+
+        let mut opus_cfg =
+            ChunkedSessionConfig::new(data_dir.clone(), "zoom", sample_rate, chunk_secs);
+        opus_cfg.audio_codec = AudioCodec::OggOpus;
+        opus_cfg.title_hint = Some("Opus Multi-Chunk".to_owned());
+        opus_cfg.tags = vec!["opus".to_owned()];
+
+        let mut writer = ChunkedSessionWriter::create(opus_cfg).unwrap();
+        for i in 0..total_frames {
+            let t = i as f64 / f64::from(sample_rate);
+            let l = ((TAU * 440.0 * t).sin() * 18_000.0).round() as i16;
+            writer.write_frame(l, 0).unwrap();
+        }
+        assert_eq!(list_sorted_chunk_files(writer.staging_dir()).unwrap().len(), 3);
+
+        let sealed_ogg = writer.finish_and_seal().unwrap().expect("should seal ogg");
+        assert_eq!(
+            sealed_ogg.audio_path.file_name().and_then(|n| n.to_str()),
+            Some("audio.ogg")
+        );
+        assert_eq!(sealed_ogg.meta.codec.as_deref(), Some("ogg_opus"));
+        assert_eq!(sealed_ogg.chunks_merged, 3);
+        assert_eq!(sealed_ogg.frames_written, total_frames as u64);
+        assert_eq!(
+            sealed_ogg.meta.sha256,
+            compute_file_sha256(&sealed_ogg.audio_path)
+        );
+        validate_ogg_opus_file(&sealed_ogg.audio_path).unwrap();
+        let ogg_len = fs::metadata(&sealed_ogg.audio_path).unwrap().len();
+        let raw_wav_len = 44 + (total_frames as u64) * 4;
+        assert!(
+            ogg_len * 10 < raw_wav_len,
+            "expected Ogg Opus ({ogg_len} B) to be < 10% of raw WAV ({raw_wav_len} B)"
+        );
+
+        // Verify AudioCodec::Wav fallback remains supported alongside OggOpus in the same data_dir
+        let mut wav_cfg =
+            ChunkedSessionConfig::new(data_dir.clone(), "feishu", sample_rate, chunk_secs);
+        wav_cfg.audio_codec = AudioCodec::Wav;
+        let mut wav_writer = ChunkedSessionWriter::create(wav_cfg).unwrap();
+        for i in 0..4_800i16 {
+            wav_writer.write_frame(i, -i).unwrap();
+        }
+        let sealed_wav = wav_writer.finish_and_seal().unwrap().expect("should seal wav");
+        assert_eq!(
+            sealed_wav.audio_path.file_name().and_then(|n| n.to_str()),
+            Some("audio.wav")
+        );
+        assert_eq!(sealed_wav.meta.codec.as_deref(), Some("wav"));
+        assert_eq!(
+            sealed_wav.meta.sha256,
+            compute_file_sha256(&sealed_wav.audio_path)
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn simulated_sigkill_crash_recovery_seals_into_ogg_opus_and_quarantines_corrupt_ogg() {
+        let data_dir = temp_data_dir("sigkill-ogg-recovery");
+        let sid = Uuid::new_v4().to_string();
+        let stage_dir = staging_root(&data_dir).join(&sid);
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        let sample_rate = 16_000u32;
+        write_test_chunk(&stage_dir.join("chunk_000000.wav"), sample_rate, 16_000);
+
+        // Simulate SIGKILL mid-write on chunk_000001.wav (unfinalized header + trailing partial bytes)
+        {
+            let mut f = File::create(stage_dir.join("chunk_000001.wav")).unwrap();
+            f.write_all(&encode_stereo_pcm16_wav_header(sample_rate, u32::MAX))
+                .unwrap();
+            for i in 0..8_000i16 {
+                f.write_all(&i.to_le_bytes()).unwrap();
+                f.write_all(&0i16.to_le_bytes()).unwrap();
+            }
+            f.write_all(&[0xDE, 0xAD, 0xBE]).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let now_str = format_rfc3339_utc(now_utc()).unwrap();
+        let state = StagingSessionState {
+            session_client_id: sid.clone(),
+            source_app: "tencent_meeting".to_owned(),
+            sample_rate_hz: sample_rate,
+            chunk_secs: 60,
+            audio_codec: AudioCodec::OggOpus,
+            started_at: now_str.clone(),
+            last_updated_at: now_str,
+            finalized_chunks: vec!["chunk_000000.wav".to_owned()],
+            active_chunk: Some("chunk_000001.wav".to_owned()),
+            total_finalized_frames: 16_000,
+            title_hint: Some("SIGKILL Ogg Recovery".to_owned()),
+            tags: vec!["crash".to_owned()],
+        };
+        persist_session_state(&stage_dir, &state).unwrap();
+
+        let report = recover_incomplete_sessions(&data_dir).unwrap();
+        assert!(report.errors.is_empty());
+        assert_eq!(report.recovered.len(), 1);
+        assert!(!stage_dir.exists());
+
+        let recovered = &report.recovered[0];
+        assert_eq!(recovered.session_client_id, sid);
+        assert_eq!(recovered.chunks_merged, 2);
+        assert_eq!(recovered.frames_written, 24_000);
+        assert_eq!(recovered.meta.codec.as_deref(), Some("ogg_opus"));
+        assert_eq!(
+            recovered.audio_path.file_name().and_then(|n| n.to_str()),
+            Some("audio.ogg")
+        );
+        let expected_sha = compute_file_sha256(&recovered.audio_path);
+        assert_eq!(recovered.meta.sha256, expected_sha);
+        validate_ogg_opus_file(&recovered.audio_path).unwrap();
+
+        // Now corrupt outbox audio.ogg while staging reappears and confirm quarantine + re-seal
+        fs::create_dir_all(&stage_dir).unwrap();
+        write_test_chunk(&stage_dir.join("chunk_000000.wav"), sample_rate, 16_000);
+        persist_session_state(&stage_dir, &state).unwrap();
+
+        let mut bad_bytes = fs::read(&recovered.audio_path).unwrap();
+        bad_bytes.truncate(bad_bytes.len() / 2);
+        fs::write(&recovered.audio_path, &bad_bytes).unwrap();
+
+        let report2 = recover_incomplete_sessions(&data_dir).unwrap();
+        assert!(report2.errors.is_empty());
+        assert_eq!(report2.quarantined_corrupt_outbox, 1);
+        assert_eq!(report2.recovered.len(), 1);
+        validate_ogg_opus_file(&report2.recovered[0].audio_path).unwrap();
+        assert_eq!(
+            report2.recovered[0].meta.sha256,
+            compute_file_sha256(&report2.recovered[0].audio_path)
         );
 
         let _ = fs::remove_dir_all(&data_dir);

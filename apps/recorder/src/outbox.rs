@@ -1,4 +1,5 @@
 use crate::chunker::outbox_root;
+use crate::encoder::{AUDIO_FILE_OGG, AUDIO_FILE_WAV, audio_file_name_for_meta_codec};
 use crate::meta::{
     IngestMeta, format_rfc3339_utc, hex_encode_lower, now_utc, parse_strict_rfc3339, sync_dir,
     write_atomic_file,
@@ -13,11 +14,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use time::OffsetDateTime;
 
-const AUDIO_FILE_NAME: &str = "audio.wav";
 const META_FILE_NAME: &str = "meta.json";
 const UPLOAD_STATE_FILE_NAME: &str = "upload_state.json";
 const UPLOAD_LOCK_FILE_NAME: &str = ".upload.lock";
 const UPLOADED_DIR_NAME: &str = "uploaded";
+
+fn has_any_outbox_audio(dir: &Path) -> bool {
+    dir.join(AUDIO_FILE_OGG).is_file() || dir.join(AUDIO_FILE_WAV).is_file()
+}
 
 pub struct OutboxSessionLock {
     _file: File,
@@ -81,7 +85,7 @@ impl OutboxSessionLock {
             }
         }
 
-        if !entry_dir.join(AUDIO_FILE_NAME).is_file() || !entry_dir.join(META_FILE_NAME).is_file() {
+        if !has_any_outbox_audio(entry_dir) || !entry_dir.join(META_FILE_NAME).is_file() {
             return Ok(None);
         }
 
@@ -297,21 +301,12 @@ impl Outbox {
     }
 
     fn load_entry_from_dir(&self, dir: &Path, fallback_name: &str) -> Result<Option<OutboxEntry>> {
-        let audio_path = dir.join(AUDIO_FILE_NAME);
         let meta_path = dir.join(META_FILE_NAME);
         let state_path = dir.join(UPLOAD_STATE_FILE_NAME);
-        if !audio_path.is_file() || !meta_path.is_file() {
+        if !meta_path.is_file() || !has_any_outbox_audio(dir) {
             return Ok(None);
         }
 
-        let audio_size_bytes = match fs::metadata(&audio_path) {
-            Ok(m) => m.len(),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("failed to stat {}", audio_path.display()));
-            }
-        };
         let meta_bytes = match fs::read(&meta_path) {
             Ok(b) => b,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -322,6 +317,25 @@ impl Outbox {
         };
         let meta = IngestMeta::from_json_strict(&meta_bytes)
             .with_context(|| format!("invalid meta.json in {}", dir.display()))?;
+
+        let audio_file_name = audio_file_name_for_meta_codec(meta.codec.as_deref());
+        let audio_path = dir.join(audio_file_name);
+        let audio_size_bytes = match fs::metadata(&audio_path) {
+            Ok(m) if m.is_file() => m.len(),
+            Ok(_) => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                anyhow::bail!(
+                    "outbox session {} meta.json declares codec {:?} but {} is missing",
+                    dir.display(),
+                    meta.codec,
+                    audio_file_name
+                );
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to stat {}", audio_path.display()));
+            }
+        };
 
         let state = match fs::read(&state_path) {
             Ok(bytes) => {
@@ -408,8 +422,14 @@ impl Outbox {
                 .to_owned();
             let primary_dest = uploaded_dir.join(&folder_name);
 
+            let audio_file_name = entry
+                .audio_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(AUDIO_FILE_WAV);
+
             let final_dest = if primary_dest.exists() {
-                if uploaded_copy_matches_sha(&primary_dest, &entry.meta.sha256) {
+                if uploaded_copy_matches_sha(&primary_dest, audio_file_name, &entry.meta.sha256) {
                     remove_dir_if_exists(&entry.dir)?;
                     sync_dir(&self.root());
                     return Ok(Some(primary_dest));
@@ -448,8 +468,8 @@ impl Outbox {
     }
 }
 
-fn uploaded_copy_matches_sha(dir: &Path, expected_sha256: &str) -> bool {
-    let audio_path = dir.join(AUDIO_FILE_NAME);
+fn uploaded_copy_matches_sha(dir: &Path, audio_file_name: &str, expected_sha256: &str) -> bool {
+    let audio_path = dir.join(audio_file_name);
     let Ok(mut f) = File::open(&audio_path) else {
         return false;
     };

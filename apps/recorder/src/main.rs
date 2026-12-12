@@ -7,8 +7,8 @@ use heard_recorder::chunker::{
     recover_incomplete_sessions,
 };
 use heard_recorder::cli::{
-    self, Cli, Commands, ConfigDirLock, ControlRequest, ControlResponse, DaemonCliOverrides,
-    DaemonRuntimeConfig, RecorderConfig, RecorderStatus, ResolvedRuntimeArgs,
+    self, AudioCodec, Cli, Commands, ConfigDirLock, ControlRequest, ControlResponse,
+    DaemonCliOverrides, DaemonRuntimeConfig, RecorderConfig, RecorderStatus, ResolvedRuntimeArgs,
 };
 use heard_recorder::current_rss_mb;
 use heard_recorder::detect::DEFAULT_HAL_DEBOUNCE;
@@ -58,6 +58,7 @@ enum RecordMode {
     Chunked {
         data_dir: PathBuf,
         chunk_secs: u32,
+        audio_codec: AudioCodec,
         title_hint: Option<String>,
         tags: Vec<String>,
         server_url: Option<String>,
@@ -108,9 +109,14 @@ fn format_sealed_session_output(
 ) -> Vec<String> {
     let upload_dest = post_flush_report
         .and_then(|r| r.uploaded_destinations.get(&sealed.session_client_id));
+    let audio_file_name = sealed
+        .audio_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("audio.wav");
     let mut lines = match upload_dest {
         Some(Some(uploaded_dir)) => vec![
-            format!("output: {}", uploaded_dir.join("audio.wav").display()),
+            format!("output: {}", uploaded_dir.join(audio_file_name).display()),
             format!("meta_path: {}", uploaded_dir.join("meta.json").display()),
             format!("uploaded_dir: {}", uploaded_dir.display()),
             "upload_disposition: retained".to_owned(),
@@ -287,6 +293,7 @@ fn main() -> Result<()> {
                     RecordMode::Chunked {
                         data_dir: runtime.data_dir,
                         chunk_secs: secs,
+                        audio_codec: runtime.persisted_config.audio_codec,
                         title_hint,
                         tags,
                         server_url: runtime.server_url,
@@ -771,6 +778,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
             RecordMode::Chunked {
                 data_dir,
                 chunk_secs,
+                audio_codec,
                 title_hint,
                 tags,
                 ..
@@ -781,6 +789,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                     opts.sample_rate,
                     *chunk_secs,
                 );
+                cfg.audio_codec = *audio_codec;
                 cfg.title_hint = title_hint.clone();
                 cfg.tags = tags.clone();
                 AudioMixerHandle::spawn_chunked(
@@ -934,6 +943,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                             RecordMode::Chunked {
                                 data_dir,
                                 chunk_secs,
+                                audio_codec,
                                 title_hint,
                                 tags,
                                 ..
@@ -944,6 +954,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                                     opts.sample_rate,
                                     *chunk_secs,
                                 );
+                                cfg.audio_codec = *audio_codec;
                                 cfg.title_hint = title_hint.clone();
                                 cfg.tags = tags.clone();
                                 mixer_handle.promote_to_chunked_cancellable(
@@ -2004,6 +2015,7 @@ fn handle_daemon_control_request(
                 ctx.opts.sample_rate,
                 ctx.opts.runtime_cfg.effective.chunk_secs,
             );
+            chunk_cfg.audio_codec = ctx.opts.runtime_cfg.effective.audio_codec;
             chunk_cfg.title_hint = title_hint;
             chunk_cfg.tags = tags;
             let sid = chunk_cfg.session_client_id.clone();
@@ -2479,12 +2491,13 @@ fn cmd_daemon_platform(startup: DaemonStartupArgs) -> Result<()> {
                 Some(MeetingEvent::MeetingStarted { app_id, .. })
                     if opts.runtime_cfg.effective.auto_detect =>
                 {
-                    let chunk_cfg = ChunkedSessionConfig::new(
+                    let mut chunk_cfg = ChunkedSessionConfig::new(
                         opts.data_dir.clone(),
                         app_id.as_str(),
                         opts.sample_rate,
                         opts.runtime_cfg.effective.chunk_secs,
                     );
+                    chunk_cfg.audio_codec = opts.runtime_cfg.effective.audio_codec;
                     let sid = chunk_cfg.session_client_id.clone();
                     if state_machine.state() == RecorderState::StandbyPreRoll
                         && let Some(ref mut cap) = active_capture
@@ -2997,6 +3010,7 @@ mod tests {
             session_client_id: sid.clone(),
             source_app: "zoom".to_owned(),
             sample_rate_hz: 48_000,
+            codec: AudioCodec::Wav,
             started_at: now - time::Duration::seconds(5),
             ended_at: now,
             duration_ms: 5_000,
@@ -3045,6 +3059,15 @@ mod tests {
             pending_lines
                 .iter()
                 .any(|l| l == &format!("output: /tmp/data/outbox/{sid}/audio.wav"))
+        );
+
+        let mut sealed_ogg = sealed;
+        sealed_ogg.audio_path = PathBuf::from(format!("/tmp/data/outbox/{sid}/audio.ogg"));
+        let retained_ogg_lines = format_sealed_session_output(&sealed_ogg, Some(&flush_retained));
+        assert!(
+            retained_ogg_lines
+                .iter()
+                .any(|l| l == &format!("output: /tmp/data/uploaded/{sid}/audio.ogg"))
         );
     }
 

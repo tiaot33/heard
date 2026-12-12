@@ -1,3 +1,4 @@
+use crate::cli::AudioCodec;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -10,6 +11,7 @@ use time::format_description::well_known::Rfc3339;
 pub const SCHEMA_VERSION: &str = "1.0";
 pub const CHANNEL_LAYOUT_DUAL_ME_REMOTE: &str = "dual_me_remote";
 pub const CODEC_WAV: &str = "wav";
+pub const CODEC_OGG_OPUS: &str = "ogg_opus";
 
 const VALID_SOURCE_TYPES: &[&str] = &[
     "desktop_macos",
@@ -60,6 +62,7 @@ pub struct SealedSessionMetaParams {
     pub session_client_id: String,
     pub source_app: String,
     pub sample_rate_hz: u32,
+    pub codec: AudioCodec,
     pub started_at: OffsetDateTime,
     pub ended_at: OffsetDateTime,
     pub duration_ms: u64,
@@ -104,7 +107,7 @@ impl IngestMeta {
             device_name: (!device_name.is_empty()).then_some(device_name),
             channel_layout: CHANNEL_LAYOUT_DUAL_ME_REMOTE.to_owned(),
             sample_rate_hz: Some(params.sample_rate_hz),
-            codec: Some(CODEC_WAV.to_owned()),
+            codec: Some(params.codec.as_str().to_owned()),
             started_at: format_rfc3339_utc(params.started_at)?,
             ended_at: Some(format_rfc3339_utc(ended_at)?),
             duration_ms: Some(params.duration_ms),
@@ -503,6 +506,7 @@ mod tests {
             session_client_id: "550e8400-e29b-41d4-a716-446655440000".to_owned(),
             source_app: "zoom".to_owned(),
             sample_rate_hz: 48_000,
+            codec: AudioCodec::Wav,
             started_at: start,
             ended_at: end,
             duration_ms: 180_000,
@@ -539,6 +543,7 @@ mod tests {
             session_client_id: "550e8400-e29b-41d4-a716-446655440001".to_owned(),
             source_app: "feishu".to_owned(),
             sample_rate_hz: 48_000,
+            codec: AudioCodec::OggOpus,
             started_at: start,
             ended_at: end,
             duration_ms: 60_000,
@@ -594,6 +599,7 @@ mod tests {
             session_client_id: "550e8400-e29b-41d4-a716-446655440099".to_owned(),
             source_app: "zoom".to_owned(),
             sample_rate_hz: 48_000,
+            codec: AudioCodec::Wav,
             started_at: start,
             ended_at: end,
             duration_ms: 60_000,
