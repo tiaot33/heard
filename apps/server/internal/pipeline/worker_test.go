@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -528,5 +529,176 @@ func TestWorkerPermanentErrorOnMissingArchiveFile(t *testing.T) {
 	job, _ := store.GetJob(ctx, ing.JobID)
 	if job.Status != "failed" || job.Attempts != 1 {
 		t.Fatalf("expected immediate permanent failure on attempt 1, got %+v", job)
+	}
+}
+
+func TestWorkerForwardsHotwordsDualAndSingleTrack(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("single_track_empty_hotwords", func(t *testing.T) {
+		store, dataDir, _ := setupPipelineTestEnv(t, "mono_mixed", "", nil)
+		var captured [][]string
+		worker, err := NewWorker(WorkerConfig{
+			Store:   store,
+			DataDir: dataDir,
+			ASR: fakeASR{fn: func(_ context.Context, req provider.ASRRequest) ([]provider.ASRSegment, error) {
+				captured = append(captured, slices.Clone(req.Hotwords))
+				return []provider.ASRSegment{{StartMs: 0, EndMs: 1000, Speaker: "spk_0", Text: "你好"}}, nil
+			}},
+		})
+		if err != nil {
+			t.Fatalf("NewWorker: %v", err)
+		}
+		if processed, err := worker.ProcessNext(ctx); err != nil || !processed {
+			t.Fatalf("ProcessNext = (%v, %v)", processed, err)
+		}
+		if len(captured) != 1 || len(captured[0]) != 0 {
+			t.Fatalf("expected 1 ASR call with empty hotwords, got %v", captured)
+		}
+	})
+
+	t.Run("single_track_with_hotwords", func(t *testing.T) {
+		store, dataDir, _ := setupPipelineTestEnv(t, "mono_mixed", "", nil)
+		want := []string{"OceanBase", "TiDB", "飞书文档"}
+		if _, err := store.AddHotwords(ctx, want, time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)); err != nil {
+			t.Fatalf("AddHotwords: %v", err)
+		}
+		var captured [][]string
+		worker, err := NewWorker(WorkerConfig{
+			Store:   store,
+			DataDir: dataDir,
+			ASR: fakeASR{fn: func(_ context.Context, req provider.ASRRequest) ([]provider.ASRSegment, error) {
+				captured = append(captured, slices.Clone(req.Hotwords))
+				return []provider.ASRSegment{{StartMs: 0, EndMs: 1000, Speaker: "spk_0", Text: "讨论 TiDB"}}, nil
+			}},
+		})
+		if err != nil {
+			t.Fatalf("NewWorker: %v", err)
+		}
+		if processed, err := worker.ProcessNext(ctx); err != nil || !processed {
+			t.Fatalf("ProcessNext = (%v, %v)", processed, err)
+		}
+		if len(captured) != 1 || !slices.Equal(captured[0], want) {
+			t.Fatalf("single-track hotwords = %v, want [%v]", captured, want)
+		}
+	})
+
+	t.Run("dual_track_with_hotwords", func(t *testing.T) {
+		if _, err := exec.LookPath("ffmpeg"); err != nil {
+			t.Skip("ffmpeg not found in PATH")
+		}
+		store, dataDir, _ := setupPipelineTestEnv(t, "dual_me_remote", "", nil)
+		want := []string{"Anker", "OceanBase", "TiDB"}
+		if _, err := store.AddHotwords(ctx, want, time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)); err != nil {
+			t.Fatalf("AddHotwords: %v", err)
+		}
+
+		var (
+			mu       sync.Mutex
+			captured = make(map[string][]string)
+		)
+		worker, err := NewWorker(WorkerConfig{
+			Store:   store,
+			DataDir: dataDir,
+			ASR: fakeASR{fn: func(_ context.Context, req provider.ASRRequest) ([]provider.ASRSegment, error) {
+				mu.Lock()
+				captured[filepath.Base(req.AudioPath)] = slices.Clone(req.Hotwords)
+				mu.Unlock()
+				return []provider.ASRSegment{{StartMs: 0, EndMs: 1000, Text: "讨论 TiDB"}}, nil
+			}},
+		})
+		if err != nil {
+			t.Fatalf("NewWorker: %v", err)
+		}
+		if processed, err := worker.ProcessNext(ctx); err != nil || !processed {
+			t.Fatalf("ProcessNext = (%v, %v)", processed, err)
+		}
+		if !slices.Equal(captured["left.wav"], want) {
+			t.Fatalf("left.wav hotwords = %v, want %v", captured["left.wav"], want)
+		}
+		if !slices.Equal(captured["right.wav"], want) {
+			t.Fatalf("right.wav hotwords = %v, want %v", captured["right.wav"], want)
+		}
+	})
+}
+
+func BenchmarkLoadHotwordsAndFormatPrompt500(b *testing.B) {
+	ctx := b.Context()
+	store, err := db.Open(ctx, filepath.Join(b.TempDir(), "bench-hw.db"))
+	if err != nil {
+		b.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	terms := make([]string, db.MaxHotwordsCount)
+	for i := range db.MaxHotwordsCount {
+		terms[i] = fmt.Sprintf("专有名词Term%03d", i)
+	}
+	if _, err := store.AddHotwords(ctx, terms, time.Now().UTC()); err != nil {
+		b.Fatalf("AddHotwords: %v", err)
+	}
+
+	var sink string
+	for b.Loop() {
+		items, err := store.ListHotwords(ctx)
+		if err != nil {
+			b.Fatalf("ListHotwords: %v", err)
+		}
+		raw := make([]string, len(items))
+		for i, hw := range items {
+			raw[i] = hw.Term
+		}
+		sink = provider.FormatOpenAIHotwordPrompt("", raw)
+	}
+	if sink == "" {
+		b.Fatal("expected non-empty formatted prompt")
+	}
+}
+
+func TestPerfHotwordsLoadAndFormat500Latency(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "perf-hw.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	terms := make([]string, db.MaxHotwordsCount)
+	for i := range db.MaxHotwordsCount {
+		terms[i] = fmt.Sprintf("专有名词Term%03d", i)
+	}
+	if _, err := store.AddHotwords(ctx, terms, time.Now().UTC()); err != nil {
+		t.Fatalf("AddHotwords: %v", err)
+	}
+
+	const iterations = 200
+	samples := make([]time.Duration, 0, iterations)
+	for range iterations {
+		start := time.Now()
+		items, err := store.ListHotwords(ctx)
+		if err != nil {
+			t.Fatalf("ListHotwords: %v", err)
+		}
+		raw := make([]string, len(items))
+		for i, hw := range items {
+			raw[i] = hw.Term
+		}
+		prompt := provider.FormatOpenAIHotwordPrompt("", raw)
+		elapsed := time.Since(start)
+		if len(items) != db.MaxHotwordsCount || prompt == "" {
+			t.Fatalf("unexpected output: count=%d promptLen=%d", len(items), len(prompt))
+		}
+		samples = append(samples, elapsed)
+	}
+
+	slices.Sort(samples)
+	p50 := samples[len(samples)*50/100]
+	p95 := samples[len(samples)*95/100]
+	p99 := samples[len(samples)*99/100]
+	maxDur := samples[len(samples)-1]
+	t.Logf("500-hotword ListHotwords+FormatOpenAIHotwordPrompt (%d runs): p50=%v p95=%v p99=%v max=%v (gate p95 <= 2ms, baseline 0ms)",
+		iterations, p50, p95, p99, maxDur)
+	if p95 > 2*time.Millisecond {
+		t.Fatalf("performance gate FAILED: p95 %v > 2ms", p95)
 	}
 }

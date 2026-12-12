@@ -332,10 +332,15 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 			return err
 		}
 
+		hotwords, err := w.loadHotwordTerms(ctx)
+		if err != nil {
+			return fmt.Errorf("load hotwords: %w", err)
+		}
+
 		nowStr := db.FormatTimestamp(w.now())
 		var assetSegments []db.TranscriptSegment
 		if useDualSplit {
-			leftSegs, rightSegs, err := w.transcribeDualTracks(ctx, leftPath, rightPath)
+			leftSegs, rightSegs, err := w.transcribeDualTracks(ctx, leftPath, rightPath, hotwords)
 			if err != nil {
 				return err
 			}
@@ -345,6 +350,7 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 				AudioPath: audioPath,
 				Language:  w.asrLanguage,
 				Diarize:   true,
+				Hotwords:  hotwords,
 			})
 			if err != nil {
 				return fmt.Errorf("transcribe mixed audio: %w", err)
@@ -514,7 +520,22 @@ func validateEmbeddingResult(res provider.EmbeddingResult, wantCount int) (int, 
 	return dim, nil
 }
 
-func (w *Worker) transcribeDualTracks(ctx context.Context, leftPath, rightPath string) ([]provider.ASRSegment, []provider.ASRSegment, error) {
+func (w *Worker) loadHotwordTerms(ctx context.Context) ([]string, error) {
+	items, err := w.store.ListHotwords(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return nil, nil
+	}
+	terms := make([]string, len(items))
+	for i, hw := range items {
+		terms[i] = hw.Term
+	}
+	return terms, nil
+}
+
+func (w *Worker) transcribeDualTracks(ctx context.Context, leftPath, rightPath string, hotwords []string) ([]provider.ASRSegment, []provider.ASRSegment, error) {
 	subCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
@@ -540,6 +561,7 @@ func (w *Worker) transcribeDualTracks(ctx context.Context, leftPath, rightPath s
 			AudioPath: leftPath,
 			Language:  w.asrLanguage,
 			Diarize:   false,
+			Hotwords:  hotwords,
 		})
 		if leftErr != nil {
 			recordErr("left", leftErr)
@@ -551,6 +573,7 @@ func (w *Worker) transcribeDualTracks(ctx context.Context, leftPath, rightPath s
 			AudioPath: rightPath,
 			Language:  w.asrLanguage,
 			Diarize:   true,
+			Hotwords:  hotwords,
 		})
 		if rightErr != nil {
 			recordErr("right", rightErr)

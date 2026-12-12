@@ -28,6 +28,7 @@ type ASRRequest struct {
 	Language  string
 	Diarize   bool
 	Prompt    string
+	Hotwords  []string
 }
 
 type ASRSegment struct {

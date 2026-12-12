@@ -16,7 +16,61 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
+
+const maxOpenAIHotwordPromptRunes = 800
+
+func FormatOpenAIHotwordPrompt(basePrompt string, hotwords []string) string {
+	base := strings.TrimSpace(basePrompt)
+	terms := make([]string, 0, len(hotwords))
+	seen := make(map[string]struct{}, len(hotwords))
+	for _, raw := range hotwords {
+		term := strings.TrimSpace(raw)
+		if term == "" {
+			continue
+		}
+		if _, ok := seen[term]; ok {
+			continue
+		}
+		seen[term] = struct{}{}
+		terms = append(terms, term)
+	}
+	if len(terms) == 0 {
+		return base
+	}
+
+	var b strings.Builder
+	usedRunes := 0
+	if base != "" {
+		baseRunes := utf8.RuneCountInString(base)
+		if baseRunes >= maxOpenAIHotwordPromptRunes {
+			return base
+		}
+		b.WriteString(base)
+		usedRunes = baseRunes
+	}
+	for _, term := range terms {
+		sep := ""
+		sepRunes := 0
+		if usedRunes > 0 {
+			sep = ", "
+			sepRunes = 2
+		}
+		termRunes := utf8.RuneCountInString(term)
+		if usedRunes+sepRunes+termRunes > maxOpenAIHotwordPromptRunes {
+			if usedRunes == 0 {
+				runes := []rune(term)
+				b.WriteString(string(runes[:maxOpenAIHotwordPromptRunes]))
+			}
+			break
+		}
+		b.WriteString(sep)
+		b.WriteString(term)
+		usedRunes += sepRunes + termRunes
+	}
+	return b.String()
+}
 
 type OpenAICompatASRConfig struct {
 	BaseURL        string
@@ -96,6 +150,7 @@ func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASR
 		}
 	}
 	lang := cmp.Or(strings.TrimSpace(req.Language), c.language)
+	prompt := FormatOpenAIHotwordPrompt(req.Prompt, req.Hotwords)
 
 	pr, pw := io.Pipe()
 	bw := bufio.NewWriterSize(pw, 256*1024)
@@ -121,8 +176,8 @@ func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASR
 					return err
 				}
 			}
-			if strings.TrimSpace(req.Prompt) != "" {
-				if err := mw.WriteField("prompt", req.Prompt); err != nil {
+			if prompt != "" {
+				if err := mw.WriteField("prompt", prompt); err != nil {
 					return err
 				}
 			}

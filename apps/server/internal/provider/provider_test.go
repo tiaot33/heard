@@ -3,14 +3,18 @@ package provider
 import (
 	json "encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 )
 
 func writeTempAudioFile(t *testing.T, name string, data []byte) string {
@@ -566,5 +570,167 @@ func TestProvidersPreserveBaseURLQueryStrings(t *testing.T) {
 	}
 	if seen["/openai/chat/completions"] != "api-version=2024-10-21" {
 		t.Fatalf("LLM query = %q", seen["/openai/chat/completions"])
+	}
+}
+
+func TestFormatOpenAIHotwordPrompt(t *testing.T) {
+	if got := FormatOpenAIHotwordPrompt("", nil); got != "" {
+		t.Fatalf("empty base + nil hotwords = %q, want empty", got)
+	}
+	if got := FormatOpenAIHotwordPrompt("   ", []string{"", "  "}); got != "" {
+		t.Fatalf("whitespace base + blank hotwords = %q, want empty", got)
+	}
+	if got := FormatOpenAIHotwordPrompt("产品架构评审", nil); got != "产品架构评审" {
+		t.Fatalf("base only = %q, want 产品架构评审", got)
+	}
+	if got := FormatOpenAIHotwordPrompt("", []string{" TiDB ", "OceanBase", "TiDB", "飞书文档"}); got != "TiDB, OceanBase, 飞书文档" {
+		t.Fatalf("hotwords only = %q", got)
+	}
+	if got := FormatOpenAIHotwordPrompt("数据库架构", []string{"TiDB", "OceanBase"}); got != "数据库架构, TiDB, OceanBase" {
+		t.Fatalf("base + hotwords = %q", got)
+	}
+
+	many := make([]string, 200)
+	for i := range many {
+		many[i] = fmt.Sprintf("专有名词%03d", i)
+	}
+	capped := FormatOpenAIHotwordPrompt("背景提示", many)
+	if !strings.HasPrefix(capped, "背景提示, 专有名词000") {
+		t.Fatalf("capped prompt did not preserve basePrompt: %q", capped)
+	}
+	if rc := utf8.RuneCountInString(capped); rc > maxOpenAIHotwordPromptRunes {
+		t.Fatalf("capped prompt runes = %d, want <= %d", rc, maxOpenAIHotwordPromptRunes)
+	}
+	if strings.HasSuffix(capped, ",") || strings.HasSuffix(capped, ", ") {
+		t.Fatalf("capped prompt ended with dangling separator: %q", capped)
+	}
+}
+
+func TestOpenAICompatASRHotwordsAndEmptyZeroChange(t *testing.T) {
+	ctx := t.Context()
+	audioPath := writeTempAudioFile(t, "hotwords.wav", []byte("RIFFwav"))
+
+	var (
+		hasPrompt bool
+		gotPrompt string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		vals, ok := r.MultipartForm.Value["prompt"]
+		hasPrompt = ok
+		if len(vals) > 0 {
+			gotPrompt = vals[0]
+		} else {
+			gotPrompt = ""
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"text":"ok","segments":[{"start":0,"end":1,"text":"ok"}]}`))
+	}))
+	defer srv.Close()
+
+	asr, err := NewOpenAICompatASR(OpenAICompatASRConfig{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  "sk-hw",
+		Model:   "whisper-1",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatASR: %v", err)
+	}
+
+	if _, err := asr.Transcribe(ctx, ASRRequest{AudioPath: audioPath}); err != nil {
+		t.Fatalf("Transcribe empty hotwords: %v", err)
+	}
+	if hasPrompt {
+		t.Fatalf("expected prompt field omitted when both Prompt and Hotwords are empty, got %q", gotPrompt)
+	}
+
+	if _, err := asr.Transcribe(ctx, ASRRequest{
+		AudioPath: audioPath,
+		Hotwords:  []string{"TiDB", "OceanBase", "飞书文档"},
+	}); err != nil {
+		t.Fatalf("Transcribe with hotwords: %v", err)
+	}
+	if !hasPrompt || gotPrompt != "TiDB, OceanBase, 飞书文档" {
+		t.Fatalf("prompt = (%v, %q), want (true, %q)", hasPrompt, gotPrompt, "TiDB, OceanBase, 飞书文档")
+	}
+
+	if _, err := asr.Transcribe(ctx, ASRRequest{
+		AudioPath: audioPath,
+		Prompt:    "数据库周会",
+		Hotwords:  []string{"TiDB", "OceanBase"},
+	}); err != nil {
+		t.Fatalf("Transcribe with prompt + hotwords: %v", err)
+	}
+	if !hasPrompt || gotPrompt != "数据库周会, TiDB, OceanBase" {
+		t.Fatalf("prompt with base = (%v, %q), want (true, %q)", hasPrompt, gotPrompt, "数据库周会, TiDB, OceanBase")
+	}
+}
+
+func TestDeepgramASRKeytermsAndEmptyZeroChange(t *testing.T) {
+	ctx := t.Context()
+	audioPath := writeTempAudioFile(t, "dg-hw.wav", []byte("RIFFwav"))
+
+	var (
+		gotRawQuery string
+		gotQuery    url.Values
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		gotRawQuery = r.URL.RawQuery
+		gotQuery = r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"metadata":{"duration":1.0},"results":{"utterances":[{"start":0,"end":1,"transcript":"ok","speaker":0}]}}`))
+	}))
+	defer srv.Close()
+
+	dg, err := NewDeepgramASR(DeepgramASRConfig{
+		BaseURL:  srv.URL,
+		APIKey:   "dg-hw",
+		Model:    "nova-3",
+		Language: "zh",
+	})
+	if err != nil {
+		t.Fatalf("NewDeepgramASR: %v", err)
+	}
+
+	if _, err := dg.Transcribe(ctx, ASRRequest{AudioPath: audioPath, Diarize: true}); err != nil {
+		t.Fatalf("Transcribe empty hotwords: %v", err)
+	}
+	wantBaseline := "diarize=true&language=zh&model=nova-3&smart_format=true&utterances=true"
+	if gotRawQuery != wantBaseline {
+		t.Fatalf("empty hotwords query = %q, want byte-identical %q", gotRawQuery, wantBaseline)
+	}
+
+	if _, err := dg.Transcribe(ctx, ASRRequest{
+		AudioPath: audioPath,
+		Diarize:   true,
+		Hotwords:  []string{" TiDB ", "", "OceanBase", "TiDB", "飞书文档"},
+	}); err != nil {
+		t.Fatalf("Transcribe with hotwords: %v", err)
+	}
+	wantKeyterms := []string{"TiDB", "OceanBase", "飞书文档"}
+	if !slices.Equal(gotQuery["keyterm"], wantKeyterms) {
+		t.Fatalf("keyterms = %v, want %v", gotQuery["keyterm"], wantKeyterms)
+	}
+
+	many := make([]string, 130)
+	for i := range many {
+		many[i] = fmt.Sprintf("Term%03d", i)
+	}
+	if _, err := dg.Transcribe(ctx, ASRRequest{
+		AudioPath: audioPath,
+		Diarize:   false,
+		Hotwords:  many,
+	}); err != nil {
+		t.Fatalf("Transcribe with >100 hotwords: %v", err)
+	}
+	if len(gotQuery["keyterm"]) != maxDeepgramKeyterms {
+		t.Fatalf("len(keyterm) = %d, want cap %d", len(gotQuery["keyterm"]), maxDeepgramKeyterms)
+	}
+	if gotQuery["keyterm"][0] != "Term000" || gotQuery["keyterm"][99] != "Term099" {
+		t.Fatalf("unexpected capped keyterm bounds: first=%q last=%q", gotQuery["keyterm"][0], gotQuery["keyterm"][99])
 	}
 }

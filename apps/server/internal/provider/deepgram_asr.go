@@ -16,6 +16,28 @@ import (
 	"strings"
 )
 
+const maxDeepgramKeyterms = 100
+
+func AppendDeepgramKeyterms(q url.Values, hotwords []string) {
+	added := 0
+	seen := make(map[string]struct{}, min(len(hotwords), maxDeepgramKeyterms))
+	for _, raw := range hotwords {
+		if added >= maxDeepgramKeyterms {
+			break
+		}
+		term := strings.TrimSpace(raw)
+		if term == "" {
+			continue
+		}
+		if _, ok := seen[term]; ok {
+			continue
+		}
+		seen[term] = struct{}{}
+		q.Add("keyterm", term)
+		added++
+	}
+}
+
 type DeepgramASRConfig struct {
 	BaseURL    string
 	APIKey     string
@@ -106,6 +128,7 @@ func (c *DeepgramASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegm
 	if lang := cmp.Or(strings.TrimSpace(req.Language), c.language); lang != "" {
 		q.Set("language", lang)
 	}
+	AppendDeepgramKeyterms(q, req.Hotwords)
 	endpoint.RawQuery = q.Encode()
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), f)
