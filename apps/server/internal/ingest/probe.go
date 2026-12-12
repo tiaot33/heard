@@ -275,11 +275,6 @@ func extractTagCaseInsensitive(tags map[string]string, want string) string {
 	return ""
 }
 
-// parseContainerCreationTime strictly parses container creation_time tags.
-// It accepts RFC 3339 / ISO-8601 date-time with explicit Z, UTC/GMT, or strict
-// numeric offsets (00:00..23:59), or timezone-less date-time (assumed UTC per
-// QuickTime/MP4 container convention). Ambiguous abbreviations (e.g. PST, XYZ)
-// and out-of-range offsets (e.g. +24:00, +08:60) are rejected.
 func parseContainerCreationTime(raw string) (time.Time, bool) {
 	s := strings.TrimSpace(raw)
 	if len(s) < 19 {

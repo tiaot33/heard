@@ -1135,7 +1135,6 @@ func (s *Service) lookupAndHealExistingPullSyncItem(ctx context.Context, tx *sql
 		return Result{}, false, fmt.Errorf("lookup existing pull sync item for %q: %w", sourceName, err)
 	}
 
-	// Keep pull_sync_items.session_id synchronized with the asset's current session.
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE pull_sync_items
 		SET session_id = ?

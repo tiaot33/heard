@@ -218,7 +218,6 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 					stats.Skipped++
 					continue
 				}
-				// Archive missing or asset vanished: fall through to download and heal/re-ingest.
 			}
 
 			res, err := r.ingestItem(ctx, sourceName, extID, item)
@@ -343,7 +342,6 @@ func (r *Runner) ingestItem(ctx context.Context, sourceName, extID string, item 
 
 	isWAV := strings.EqualFold(strings.TrimSpace(item.Codec), "wav") || strings.EqualFold(filepath.Ext(origFilename), ".wav")
 
-	// Always probe staged audio to validate container completeness and derive missing metadata consistently.
 	probe, probeErr := ingest.ProbeAudio(itemCtx, staged.TempPath)
 	if probe.Incomplete {
 		return ingest.Result{}, errors.New("incomplete audio stream (truncated WAV container)")

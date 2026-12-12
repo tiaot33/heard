@@ -168,7 +168,6 @@ func (s *Store) RecordPullSyncError(ctx context.Context, sourceName, errMsg stri
 	}
 	ts := FormatTimestamp(at)
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		// Intentionally preserves existing cursor, last_synced_at, and version on conflict.
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO pull_sync_cursors (source_name, cursor, last_synced_at, last_error, version, updated_at)
 			VALUES (?, '', '', ?, 0, ?)

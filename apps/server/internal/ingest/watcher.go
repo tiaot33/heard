@@ -531,8 +531,6 @@ func validateRealDirPath(root *os.Root, relDir string) (os.FileInfo, error) {
 }
 
 func (w *Watcher) movePairToDir(root *os.Root, subdir string, srcDirInfo os.FileInfo, claimedAudio, claimedSidecar, origAudioBase string, scStyle sidecarStyle, targetSubdir string) {
-	// Validate top-level targetSubdir (.processed or .failed) is a real directory, not an internal symlink.
-	// Never restore an already-ingested or permanently rejected file back into the source inbox on invalid destination.
 	destInfo, err := validateRealDirPath(root, targetSubdir)
 	if err != nil {
 		w.logger.Error("inbox destination root dir invalid; leaving file in .processing", "dir", targetSubdir, "err", err)
@@ -632,7 +630,6 @@ func (w *Watcher) restorePair(root *os.Root, subdir, claimedAudio, claimedSideca
 	if subdir != "" {
 		info, err := root.Lstat(subdir)
 		if errors.Is(err, os.ErrNotExist) {
-			// Recreate transiently removed source subdir safely (never overwrites symlinks).
 			if mkErr := root.Mkdir(subdir, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
 				w.logger.Error("recreate vanished inbox subdir failed during restore", "subdir", subdir, "err", mkErr)
 				return
@@ -657,7 +654,6 @@ func (w *Watcher) restorePair(root *os.Root, subdir, claimedAudio, claimedSideca
 		return
 	}
 
-	// Restore sidecar first, then audio under a shared collision-free stem so pairs never split across a new file.
 	for range 8 {
 		dstAudio, dstSidecar := planPairDestinations(root, subdir, origAudioBase, scStyle)
 		if dstSidecar == "" {
@@ -782,7 +778,6 @@ func buildAutoMetaFromStaged(ctx context.Context, staged *StagedFile, originalNa
 		return Meta{}, true, nil
 	}
 	if probeErr != nil && !errors.Is(probeErr, exec.ErrNotFound) && ctx.Err() == nil {
-		// One bounded retry on transient probe failure so all auto-meta fields stay mutually consistent.
 		if retryProbe, retryErr := ProbeAudio(ctx, staged.TempPath); retryErr == nil {
 			probe = retryProbe
 			probeErr = nil
