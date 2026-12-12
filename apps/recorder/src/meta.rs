@@ -400,6 +400,10 @@ pub fn default_data_dir() -> PathBuf {
 }
 
 pub fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_file_with_mode(path, bytes, None)
+}
+
+pub fn write_atomic_file_with_mode(path: &Path, bytes: &[u8], unix_mode: Option<u32>) -> Result<()> {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     let parent = path
@@ -417,11 +421,31 @@ pub fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp_path = parent.join(format!(".tmp-{file_name}-{}-{seq}", std::process::id()));
 
     let write_res = (|| -> Result<()> {
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        #[cfg(not(unix))]
+        let _ = unix_mode;
+
+        let mut f = opts
             .open(&tmp_path)
             .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(mode))
+                .with_context(|| {
+                    format!(
+                        "failed to set mode {:o} on temp file {}",
+                        mode,
+                        tmp_path.display()
+                    )
+                })?;
+        }
         f.write_all(bytes)
             .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
         f.sync_all()
@@ -594,5 +618,23 @@ mod tests {
         bad_layout.channel_layout = "mono_mixed".to_owned();
         assert!(bad_layout.validate().is_ok());
         assert!(bad_layout.validate_desktop_outbox_invariants().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_file_with_mode_creates_0600_file_atomically() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("heard-meta-mode-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("secret.json");
+
+        write_atomic_file_with_mode(&target, b"{\"token\":\"secret\"}", Some(0o600)).unwrap();
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read(&target).unwrap(), b"{\"token\":\"secret\"}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
