@@ -18,10 +18,9 @@ import (
 )
 
 const (
-	// maxInboxFilenameBytes leaves headroom below POSIX NAME_MAX (255) for paired sidecars.
-	maxInboxFilenameBytes = 240
-	sidecarExtSuffix      = ".meta.json"
-	maxSidecarReadBytes   = 1 << 20 // 1 MiB
+	posixNameMax        = 255
+	sidecarExtSuffix    = ".meta.json"
+	maxSidecarReadBytes = 1 << 20
 )
 
 var ignoredTempSuffixes = []string{
@@ -97,7 +96,6 @@ func NewWatcher(inboxDir string, pollInterval time.Duration, svc *Service, logge
 	}, nil
 }
 
-// Run polls inboxDir until ctx is canceled.
 func (w *Watcher) Run(ctx context.Context) {
 	ticker := time.NewTicker(w.pollInterval)
 	defer ticker.Stop()
@@ -113,8 +111,6 @@ func (w *Watcher) Run(ctx context.Context) {
 	}
 }
 
-// PollOnce scans inboxDir once, recording newly observed regular files and ingesting
-// files whose size and mtime have stabilized across two consecutive checks.
 func (w *Watcher) PollOnce(ctx context.Context) {
 	root, err := os.OpenRoot(w.inboxDir)
 	if err != nil {
@@ -146,7 +142,6 @@ func (w *Watcher) PollOnce(ctx context.Context) {
 		if err != nil {
 			continue
 		}
-		// Reject symlinks, FIFOs, devices, sockets, and directories.
 		if !info.Mode().IsRegular() {
 			w.logger.Warn("ignoring non-regular inbox entry", "file", name, "mode", info.Mode().String())
 			continue
@@ -187,7 +182,6 @@ func (w *Watcher) PollOnce(ctx context.Context) {
 			continue
 		}
 
-		// Wait if a non-streaming WAV declares a finite data length larger than the file on disk.
 		if isIncompleteRootWAV(root, name) {
 			continue
 		}
@@ -228,7 +222,6 @@ func (w *Watcher) resolveSidecar(root *os.Root, audioName string, stemCounts map
 		return "", sidecarNone, nil, true
 	}
 
-	// If multiple audio files share this stem, only bind <stem>.meta.json to the matching sibling.
 	if stemCounts[stem] > 1 {
 		if !sidecarMatchesAudio(root, audioName, stemSidecar) {
 			return "", sidecarNone, nil, false
@@ -255,8 +248,6 @@ func sidecarMatchesAudio(root *os.Root, audioName, sidecarName string) bool {
 }
 
 func (w *Watcher) processFile(ctx context.Context, root *os.Root, audioName, sidecarName string, scStyle sidecarStyle) {
-	// Claim the file into .processing/ before reading so a concurrent same-path
-	// replacement in inboxDir cannot be confused with or moved instead of this file.
 	claimID := uuid.NewV7().String()
 	ext := filepath.Ext(audioName)
 	claimedAudio := path.Join(".processing", claimID+ext)
@@ -349,9 +340,6 @@ func (w *Watcher) processFile(ctx context.Context, root *os.Root, audioName, sid
 	w.movePairToDir(root, claimedAudio, claimedSidecar, audioName, sidecarName, scStyle, ".processed")
 }
 
-// movePairToDir moves claimed audio and its optional sidecar into targetSubdir under a single
-// collision-safe, length-bounded base stem so findSidecarMeta can always pair them.
-// The audio file is moved first; if that fails, the sidecar is never separated from it.
 func (w *Watcher) movePairToDir(root *os.Root, claimedAudio, claimedSidecar, origAudioName, origSidecarName string, scStyle sidecarStyle, targetSubdir string) {
 	dstAudio, dstSidecar := planPairDestinations(root, targetSubdir, origAudioName, scStyle)
 	if err := root.Rename(claimedAudio, dstAudio); err != nil {
@@ -370,8 +358,7 @@ func planPairDestinations(root *os.Root, targetSubdir, origAudioName string, scS
 	ext := filepath.Ext(origAudioName)
 	stem := strings.TrimSuffix(origAudioName, ext)
 
-	// Try the exact original name first if it fits length limits and neither target exists.
-	maxStemPlain := maxInboxFilenameBytes - len(ext) - len(sidecarExtSuffix)
+	maxStemPlain := posixNameMax - len(ext) - len(sidecarExtSuffix)
 	if len(stem) <= maxStemPlain {
 		candAudio := path.Join(targetSubdir, origAudioName)
 		candSidecar := buildSidecarTarget(targetSubdir, stem, ext, scStyle)
@@ -380,12 +367,10 @@ func planPairDestinations(root *os.Root, targetSubdir, origAudioName string, scS
 		}
 	}
 
-	// Collision or overly long stem: allocate a shared short unique suffix so both files
-	// stay within OS filename length limits and remain discoverable by findSidecarMeta.
 	for range 8 {
 		id := uuid.NewV7().String()
 		suffix := "-" + id[len(id)-8:]
-		maxStem := max(1, maxInboxFilenameBytes-len(suffix)-len(ext)-len(sidecarExtSuffix))
+		maxStem := max(1, posixNameMax-len(suffix)-len(ext)-len(sidecarExtSuffix))
 		baseStem := truncateUTF8(stem, maxStem) + suffix
 		candAudio := path.Join(targetSubdir, baseStem+ext)
 		candSidecar := buildSidecarTarget(targetSubdir, baseStem, ext, scStyle)
@@ -422,20 +407,16 @@ func restorePair(root *os.Root, claimedAudio, claimedSidecar, origAudioName, ori
 	}
 }
 
-// restoreIfAbsent returns a claimed file to its original inbox path without overwriting
-// any newer file that may have arrived at that path in the meantime.
 func restoreIfAbsent(root *os.Root, claimedRel, origName string) {
 	if err := root.Link(claimedRel, origName); err == nil {
 		_ = root.Remove(claimedRel)
 		return
 	}
-	// If origName now exists (replacement file arrived), keep claimed file out of its way
-	// under a unique name in inbox so it will still be retried.
 	ext := filepath.Ext(origName)
 	stem := strings.TrimSuffix(origName, ext)
 	id := uuid.NewV7().String()
 	suffix := "-" + id[len(id)-8:]
-	maxStem := max(1, maxInboxFilenameBytes-len(suffix)-len(ext)-len(sidecarExtSuffix))
+	maxStem := max(1, posixNameMax-len(suffix)-len(ext)-len(sidecarExtSuffix))
 	fallback := truncateUTF8(stem, maxStem) + suffix + ext
 	if err := root.Link(claimedRel, fallback); err == nil {
 		_ = root.Remove(claimedRel)
@@ -520,22 +501,6 @@ func shouldIgnoreInboxFile(name string) bool {
 	return !supported
 }
 
-func findSidecarMeta(audioPath string) string {
-	// Prefer <audiofile>.meta.json, then fall back to <stem>.meta.json; regular files only.
-	direct := audioPath + sidecarExtSuffix
-	if info, err := os.Lstat(direct); err == nil && info.Mode().IsRegular() {
-		return direct
-	}
-	ext := filepath.Ext(audioPath)
-	if ext != "" {
-		stemSidecar := strings.TrimSuffix(audioPath, ext) + sidecarExtSuffix
-		if info, err := os.Lstat(stemSidecar); err == nil && info.Mode().IsRegular() {
-			return stemSidecar
-		}
-	}
-	return ""
-}
-
 func buildAutoMeta(ctx context.Context, audioPath, originalName string, info os.FileInfo) (Meta, error) {
 	if info.Size() <= 0 {
 		return Meta{}, validationErrorf("inbox audio file is empty")
@@ -568,7 +533,6 @@ func buildAutoMeta(ctx context.Context, audioPath, originalName string, info os.
 		}
 	}
 
-	// Preserve sub-second precision; when duration is known, file ModTime marks recording end.
 	endTime := info.ModTime().UTC()
 	startTime := endTime
 	var endedAt string

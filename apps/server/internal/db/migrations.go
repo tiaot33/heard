@@ -184,8 +184,6 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	}
 	defer conn.Close()
 
-	// Acquire a write lock up front so concurrent cold starts serialize
-	// schema_migrations reads and writes without racing on version inserts.
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return fmt.Errorf("begin immediate migration tx: %w", err)
 	}

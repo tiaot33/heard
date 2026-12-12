@@ -47,8 +47,6 @@ var codecToExtension = map[string]string{
 	"flac":     ".flac",
 }
 
-// StreamReadError wraps an error encountered while reading an incoming upload
-// stream, distinguishing client/network truncation from local storage errors.
 type StreamReadError struct {
 	Err error
 }
@@ -65,8 +63,6 @@ type Result struct {
 	Status       string `json:"status"`
 }
 
-// StagedFile represents an incoming audio payload streamed to a temporary file
-// under archive/.tmp while computing its SHA-256 hash.
 type StagedFile struct {
 	TempPath         string
 	SHA256           string
@@ -137,8 +133,6 @@ func sweepStaleTempUploads(tmpDir string, logger *slog.Logger) {
 	}
 }
 
-// StageStream streams r directly to a temporary file in archive/.tmp while
-// hashing it with SHA-256 (avoiding loading the full audio payload into RAM).
 func (s *Service) StageStream(r io.Reader, originalFilename string) (*StagedFile, error) {
 	if err := os.MkdirAll(s.tmpDir, 0o755); err != nil {
 		return nil, fmt.Errorf("ensure archive tmp dir: %w", err)
@@ -196,8 +190,6 @@ func (s *Service) StageStream(r io.Reader, originalFilename string) (*StagedFile
 	}, nil
 }
 
-// IngestStream validates meta, streams audio to temp storage, verifies SHA-256,
-// archives atomically, deduplicates, and merges overlapping cross-device sessions.
 func (s *Service) IngestStream(ctx context.Context, meta Meta, originalFilename string, r io.Reader) (Result, error) {
 	if err := meta.Validate(); err != nil {
 		return Result{}, err
@@ -238,7 +230,6 @@ func (s *Service) IngestStaged(ctx context.Context, meta Meta, staged *StagedFil
 	}
 	startTime = startTime.UTC()
 
-	// Probe audio if duration or sample rate is omitted (or duration_ms == 0) so overlap merge works accurately.
 	if (meta.EndedAt == "" && (meta.DurationMs == nil || *meta.DurationMs == 0)) || meta.SampleRateHz == nil {
 		if probe, probeErr := ProbeAudio(ctx, staged.TempPath); probeErr == nil {
 			if meta.EndedAt == "" && (meta.DurationMs == nil || *meta.DurationMs == 0) && probe.DurationMs > 0 && probe.DurationMs <= maxDurationMs {
@@ -501,8 +492,6 @@ func (s *Service) IngestStaged(ctx context.Context, meta Meta, staged *StagedFil
 
 	if err != nil {
 		if placedNew {
-			// Serialize orphan removal under a fresh write tx so we never delete a
-			// file that a concurrent retry already adopted and committed.
 			s.cleanupOrphanArchive(storagePath, finalDiskPath)
 		}
 		if isUniqueSHA256Error(err) {
@@ -575,7 +564,6 @@ func findMatchingSessions(ctx context.Context, tx *sql.Tx, clientID string, star
 		}
 	}
 
-	// Expand transitively until no additional existing sessions overlap the merged span.
 	for {
 		expanded := false
 		minEnded := formatTime(searchStart.Add(-2 * time.Minute))
@@ -918,7 +906,6 @@ func decideMergedRole(ctx context.Context, tx *sql.Tx, session *sessionRecord, m
 	}
 
 	if incomingDual {
-		// Disjoint desktop dual recordings under a long external recording each remain primary with their own job.
 		if !overlapsDualPrimary {
 			return rolePrimary, true, hasNonDualPrimary, hasDualPrimary, nil
 		}
@@ -1137,8 +1124,6 @@ func isArchiveFileIntact(diskPath, expectedSHA256 string, expectedSize int64) bo
 	return gotHash == expectedSHA256
 }
 
-// placeArchiveFile moves src to dst atomically. If an orphan file already exists at dst,
-// it is kept only when its size and SHA-256 match the expected payload; corrupt orphans are replaced.
 func placeArchiveFile(src, dst, expectedSHA256 string, expectedSize int64) (bool, error) {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return false, fmt.Errorf("create archive partition dir: %w", err)
@@ -1148,7 +1133,6 @@ func placeArchiveFile(src, dst, expectedSHA256 string, expectedSize int64) (bool
 			_ = os.Remove(src)
 			return false, nil
 		}
-		// Corrupt/truncated orphan on disk with no DB row: replace atomically.
 		if err := os.Rename(src, dst); err != nil {
 			return false, fmt.Errorf("replace corrupt orphan archive: %w", err)
 		}

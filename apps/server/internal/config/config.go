@@ -16,7 +16,7 @@ const (
 	DefaultListenAddr        = "127.0.0.1:8080"
 	DefaultDataDir           = "./data"
 	DefaultInboxPollInterval = 2 * time.Second
-	DefaultMaxUploadBytes    = int64(256 << 20) // 256 MiB
+	DefaultMaxUploadBytes    = int64(256 << 20)
 )
 
 type Config struct {
@@ -59,8 +59,6 @@ func (c Config) Validate() error {
 	return errors.Join(errs...)
 }
 
-// Load parses configuration from environment variables (via getenv) and CLI
-// flag overrides, returning a validated Config.
 func Load(args []string, getenv func(string) string) (Config, error) {
 	cfg := Config{
 		ListenAddr:        cmp.Or(strings.TrimSpace(getenv("HEARD_LISTEN_ADDR")), DefaultListenAddr),

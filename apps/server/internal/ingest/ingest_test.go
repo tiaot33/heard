@@ -36,7 +36,7 @@ func makeTestWAV(channels uint16, sampleRate uint32, durationMs int, seed byte) 
 	buf.WriteString("WAVE")
 	buf.WriteString("fmt ")
 	_ = binary.Write(buf, binary.LittleEndian, uint32(16))
-	_ = binary.Write(buf, binary.LittleEndian, uint16(1)) // PCM
+	_ = binary.Write(buf, binary.LittleEndian, uint16(1))
 	_ = binary.Write(buf, binary.LittleEndian, channels)
 	_ = binary.Write(buf, binary.LittleEndian, sampleRate)
 	_ = binary.Write(buf, binary.LittleEndian, byteRate)
@@ -219,7 +219,6 @@ func TestIngestSequentialAndConcurrentDeduplication(t *testing.T) {
 		SHA256:        hash,
 	}
 
-	// Launch 10 concurrent uploads of the identical payload.
 	const n = 10
 	results := make([]Result, n)
 	errs := make([]error, n)
@@ -255,7 +254,6 @@ func TestIngestSequentialAndConcurrentDeduplication(t *testing.T) {
 		t.Fatalf("created=%d dedup=%d, want created=1 dedup=%d", createdCount, dedupCount, n-1)
 	}
 
-	// Sequential duplicate check.
 	seqRes, err := svc.IngestStream(ctx, meta, "meeting.wav", bytes.NewReader(wav))
 	if err != nil {
 		t.Fatalf("sequential duplicate failed: %v", err)
@@ -264,7 +262,6 @@ func TestIngestSequentialAndConcurrentDeduplication(t *testing.T) {
 		t.Fatalf("expected deduplicated result matching %s, got %+v", firstAsset, seqRes)
 	}
 
-	// Verify only 1 session, 1 asset, 1 job exist and archived file is intact at expected path.
 	for _, tbl := range []string{"sessions", "audio_assets", "jobs"} {
 		var cnt int
 		if err := store.Reader().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+tbl).Scan(&cnt); err != nil {
@@ -347,7 +344,6 @@ func TestCrossDeviceOverlapMerge_DualThenMono(t *testing.T) {
 		t.Fatalf("primary_asset_id = %s, want dual asset %s", primaryAssetID, dualRes.AssetID)
 	}
 
-	// No duplicate primary job should have been created.
 	var jobCount int
 	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE session_id = ?`, dualRes.SessionID).Scan(&jobCount); err != nil {
 		t.Fatalf("count jobs: %v", err)
@@ -406,7 +402,6 @@ func TestCrossDeviceOverlapMerge_MonoThenDual(t *testing.T) {
 		t.Fatalf("expected fresh job for newly promoted dual primary, got dualJob=%q monoJob=%q", dualRes.JobID, monoRes.JobID)
 	}
 
-	// Verify previous mono asset was demoted to backup and session primary_asset_id updated.
 	var monoRole, dualRole, primaryAssetID string
 	if err := store.Reader().QueryRowContext(ctx, `SELECT role FROM audio_assets WHERE id = ?`, monoRes.AssetID).Scan(&monoRole); err != nil {
 		t.Fatalf("query mono role: %v", err)
@@ -433,7 +428,6 @@ func TestInboxWatcher_AutoMetaSidecarIgnoreAndFailed(t *testing.T) {
 		t.Fatalf("NewWatcher: %v", err)
 	}
 
-	// 1. Auto-meta WAV drop + ignored temp .part file + dotfile.
 	autoWAV := makeTestWAV(1, 16000, 3000, 0x51)
 	autoPath := filepath.Join(inboxDir, "voice-memo.wav")
 	if err := os.WriteFile(autoPath, autoWAV, 0o644); err != nil {
@@ -448,7 +442,6 @@ func TestInboxWatcher_AutoMetaSidecarIgnoreAndFailed(t *testing.T) {
 		t.Fatalf("write dotfile: %v", err)
 	}
 
-	// 2. Sidecar meta WAV drop.
 	sidecarWAV := makeTestWAV(2, 48000, 2000, 0x52)
 	sidecarAudioPath := filepath.Join(inboxDir, "meeting.wav")
 	sidecarMetaPath := filepath.Join(inboxDir, "meeting.meta.json")
@@ -469,7 +462,6 @@ func TestInboxWatcher_AutoMetaSidecarIgnoreAndFailed(t *testing.T) {
 		t.Fatalf("write sidecar meta: %v", err)
 	}
 
-	// 3. Invalid sidecar drop -> should move to .failed/.
 	badWAV := makeTestWAV(1, 16000, 1000, 0x53)
 	badAudioPath := filepath.Join(inboxDir, "bad.wav")
 	badMetaPath := filepath.Join(inboxDir, "bad.wav.meta.json")
@@ -480,7 +472,6 @@ func TestInboxWatcher_AutoMetaSidecarIgnoreAndFailed(t *testing.T) {
 		t.Fatalf("write bad meta: %v", err)
 	}
 
-	// Poll 1: records snapshots, nothing ingested yet (stability guard).
 	watcher.PollOnce(ctx)
 	var assetCount int
 	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM audio_assets`).Scan(&assetCount); err != nil {
@@ -490,7 +481,6 @@ func TestInboxWatcher_AutoMetaSidecarIgnoreAndFailed(t *testing.T) {
 		t.Fatalf("expected 0 assets after first poll (settle guard), got %d", assetCount)
 	}
 
-	// Poll 2: size & mtime unchanged -> valid files ingested & moved to .processed, invalid to .failed.
 	watcher.PollOnce(ctx)
 
 	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM audio_assets`).Scan(&assetCount); err != nil {
@@ -500,7 +490,6 @@ func TestInboxWatcher_AutoMetaSidecarIgnoreAndFailed(t *testing.T) {
 		t.Fatalf("expected 2 ingested assets after poll 2, got %d", assetCount)
 	}
 
-	// Verify auto-meta inferred fields (manual_import, mono_mixed, sample_rate_hz=16000, duration_ms=3000).
 	var srcType, layout string
 	var sr int
 	var dur int64
@@ -514,7 +503,6 @@ func TestInboxWatcher_AutoMetaSidecarIgnoreAndFailed(t *testing.T) {
 		t.Fatalf("unexpected auto-meta values: source=%q layout=%q sr=%d dur=%d", srcType, layout, sr, dur)
 	}
 
-	// Verify .processed/ and .failed/ moves and ignored files untouched.
 	for _, mustExist := range []string{
 		filepath.Join(inboxDir, ".processed", "voice-memo.wav"),
 		filepath.Join(inboxDir, ".processed", "meeting.wav"),

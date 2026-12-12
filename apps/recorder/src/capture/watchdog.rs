@@ -394,19 +394,16 @@ mod tests {
         let t0 = Instant::now();
         let mut wd = TapWatchdog::new(WatchdogConfig::default(), t0, 48_000);
 
-        // Healthy callback at 1.0 s
         assert_eq!(
             wd.poll(sample_at(t0 + Duration::from_secs(1), 10, 500, 0.0, Some(48_000.0))),
             None
         );
 
-        // Still stalled at 3.9 s (2.9 s since last callback -> under 3.0 s threshold)
         assert_eq!(
             wd.poll(sample_at(t0 + Duration::from_millis(3_900), 10, 500, 0.0, Some(48_000.0))),
             None
         );
 
-        // At 4.0 s (3.0 s since last callback) -> starts 1.5 s debounce
         assert_eq!(
             wd.poll(sample_at(t0 + Duration::from_secs(4), 10, 500, 0.0, Some(48_000.0))),
             Some(WatchdogEvent::DebounceStarted {
@@ -414,13 +411,11 @@ mod tests {
             })
         );
 
-        // At 5.4 s (1.4 s into debounce) -> still waiting
         assert_eq!(
             wd.poll(sample_at(t0 + Duration::from_millis(5_400), 10, 500, 0.0, Some(48_000.0))),
             None
         );
 
-        // At 5.5 s (1.5 s into debounce) -> requests rebuild
         assert_eq!(
             wd.poll(sample_at(t0 + Duration::from_millis(5_500), 10, 500, 0.0, Some(48_000.0))),
             Some(WatchdogEvent::RebuildRequested {
@@ -441,7 +436,6 @@ mod tests {
             })
         );
 
-        // Callbacks resume 0.8 s into the 1.5 s debounce -> cancel rebuild!
         assert_eq!(
             wd.poll(sample_at(t0 + Duration::from_millis(3_800), 1, 0, 0.0, Some(48_000.0))),
             Some(WatchdogEvent::DebounceCancelled {
@@ -449,7 +443,6 @@ mod tests {
             })
         );
 
-        // Subsequent polls remain healthy
         assert_eq!(
             wd.poll(sample_at(t0 + Duration::from_secs(5), 5, 100, 0.0, Some(48_000.0))),
             None
@@ -461,7 +454,6 @@ mod tests {
         let t0 = Instant::now();
         let mut wd = TapWatchdog::new(WatchdogConfig::default(), t0, 48_000);
 
-        // Silent mic + all-zero Tap for 5 s must NOT trigger rebuild
         for sec in 1..=5 {
             assert_eq!(
                 wd.poll(sample_at(
@@ -475,13 +467,11 @@ mod tests {
             );
         }
 
-        // Now local mic becomes active while Tap keeps delivering all-zero callbacks
         let active_start = t0 + Duration::from_secs(6);
         assert_eq!(
             wd.poll(sample_at(active_start, 70, 0, 0.08, Some(48_000.0))),
             None
         );
-        // Keep mic active through 2.9 s (with a short 300ms pause inside 500ms grace)
         assert_eq!(
             wd.poll(sample_at(
                 active_start + Duration::from_secs(1),
@@ -523,7 +513,6 @@ mod tests {
             None
         );
 
-        // At +3.0 s -> starts 1.5 s debounce
         assert_eq!(
             wd.poll(sample_at(
                 active_start + Duration::from_secs(3),
@@ -537,7 +526,6 @@ mod tests {
             })
         );
 
-        // Non-zero system audio resumes at +4.0 s (1.0 s into debounce) -> cancels rebuild!
         assert_eq!(
             wd.poll(sample_at(
                 active_start + Duration::from_secs(4),
@@ -575,7 +563,6 @@ mod tests {
         ];
 
         for (idx, expected_cd) in expected_cooldowns.into_iter().enumerate() {
-            // Advance 3.0 s of all-zero callbacks with active mic
             for _ in 0..4 {
                 callbacks += 10;
                 let ev = wd.poll(sample_at(now, callbacks, 0, 0.1, Some(48_000.0)));
@@ -591,7 +578,6 @@ mod tests {
                 now += Duration::from_secs(1);
             }
 
-            // Wait 1.5 s debounce
             now += Duration::from_millis(1_500);
             callbacks += 10;
             assert_eq!(
@@ -613,7 +599,6 @@ mod tests {
             assert_eq!(cd, expected_cd);
             assert_eq!(wd.consecutive_zero_rebuilds(), (idx + 1) as u32);
 
-            // During cooldown (e.g., +4 s), even after > zero_timeout, must NOT trigger rebuild
             if idx < 2 {
                 now += Duration::from_secs(1);
                 callbacks += 10;
@@ -622,13 +607,10 @@ mod tests {
                 callbacks += 10;
                 assert_eq!(wd.poll(sample_at(now, callbacks, 0, 0.1, Some(48_000.0))), None);
 
-                // Jump past cooldown
                 now += expected_cd;
             }
         }
 
-        // After 3rd consecutive zero-only rebuild, once zero_timeout elapses again,
-        // watchdog emits warning once and suppresses further zero-only rebuilds.
         now += Duration::from_secs(1);
         callbacks += 10;
         assert_eq!(wd.poll(sample_at(now, callbacks, 0, 0.1, Some(48_000.0))), None);
@@ -641,7 +623,6 @@ mod tests {
             })
         );
 
-        // Further zero-only polls must NOT thrash or re-emit warning
         for _ in 0..5 {
             now += Duration::from_secs(5);
             callbacks += 10;
@@ -649,7 +630,6 @@ mod tests {
         }
         assert_eq!(wd.total_rebuilds(), 3);
 
-        // Once non-zero system audio appears, consecutive counter resets cleanly
         now += Duration::from_secs(1);
         callbacks += 10;
         assert_eq!(wd.poll(sample_at(now, callbacks, 128, 0.1, Some(48_000.0))), None);
@@ -661,7 +641,6 @@ mod tests {
         let t0 = Instant::now();
         let mut wd = TapWatchdog::new(WatchdogConfig::default(), t0, 48_000);
 
-        // Bluetooth switches 48k -> 24k
         assert_eq!(
             wd.poll(sample_at(t0 + Duration::from_millis(200), 5, 100, 0.0, Some(24_000.0))),
             Some(WatchdogEvent::DebounceStarted {
@@ -672,7 +651,6 @@ mod tests {
             })
         );
 
-        // Bounces back to 48k within 1.5 s -> cancelled!
         assert_eq!(
             wd.poll(sample_at(t0 + Duration::from_millis(900), 10, 200, 0.0, Some(48_000.0))),
             Some(WatchdogEvent::DebounceCancelled {
@@ -683,7 +661,6 @@ mod tests {
             })
         );
 
-        // Sustained switch to 24k -> fires after 1.5 s
         let t1 = t0 + Duration::from_secs(2);
         assert_eq!(
             wd.poll(sample_at(t1, 15, 300, 0.0, Some(24_000.0))),

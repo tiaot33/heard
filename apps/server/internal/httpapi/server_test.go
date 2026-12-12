@@ -80,7 +80,6 @@ func makeMultipartUpload(t *testing.T, metaJSON string, filename string, audio [
 func TestHealthzAndAuthEnforcement(t *testing.T) {
 	ts, token := setupTestServer(t, 10<<20)
 
-	// /healthz does not require auth.
 	resp, err := http.Get(ts.URL + "/healthz")
 	if err != nil {
 		t.Fatalf("GET /healthz: %v", err)
@@ -90,7 +89,6 @@ func TestHealthzAndAuthEnforcement(t *testing.T) {
 		t.Fatalf("healthz status = %d, want 200", resp.StatusCode)
 	}
 
-	// Missing & invalid tokens must be rejected with 401.
 	for _, authHeader := range []string{"", "Basic abc", "Bearer wrong-token", "Bearer " + token + "x"} {
 		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/jobs/nonexistent", nil)
 		if authHeader != "" {
@@ -106,7 +104,6 @@ func TestHealthzAndAuthEnforcement(t *testing.T) {
 		}
 	}
 
-	// Valid auth on unknown job -> 404.
 	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/jobs/does-not-exist", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	r, err := http.DefaultClient.Do(req)
@@ -128,7 +125,6 @@ func TestUploadDedupPartOrderAndJobLookup(t *testing.T) {
 
 	metaJSON := `{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","codec":"wav","started_at":"2026-12-12T11:00:00Z","duration_ms":5000,"sha256":"` + hash + `"}`
 
-	// First upload (meta before audio) -> 201 Created.
 	body, ct := makeMultipartUpload(t, metaJSON, "meeting.wav", audio, false)
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ingest/upload", body)
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -151,7 +147,6 @@ func TestUploadDedupPartOrderAndJobLookup(t *testing.T) {
 		t.Fatalf("unexpected upload 1 result: %+v", res1)
 	}
 
-	// Second upload (audio before meta, same sha256) -> 200 OK deduplicated: true.
 	body2, ct2 := makeMultipartUpload(t, metaJSON, "meeting.wav", audio, true)
 	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ingest/upload", body2)
 	req2.Header.Set("Authorization", "Bearer "+token)
@@ -174,7 +169,6 @@ func TestUploadDedupPartOrderAndJobLookup(t *testing.T) {
 		t.Fatalf("unexpected upload 2 result: %+v", res2)
 	}
 
-	// GET /api/v1/jobs/{job_id} returns the queued job.
 	jobReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/jobs/"+res1.JobID, nil)
 	jobReq.Header.Set("Authorization", "Bearer "+token)
 	jobResp, err := http.DefaultClient.Do(jobReq)
@@ -199,7 +193,6 @@ func TestUploadDedupPartOrderAndJobLookup(t *testing.T) {
 func TestUploadRejectsBadMetaAndOversizedBody(t *testing.T) {
 	ts, token := setupTestServer(t, 4096)
 
-	// Bad meta (unknown field) -> 400.
 	audio := []byte("small-audio")
 	sum := sha256.Sum256(audio)
 	badMeta := `{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","started_at":"2026-12-12T11:00:00Z","sha256":"` + hex.EncodeToString(sum[:]) + `","bogus":1}`
@@ -216,7 +209,6 @@ func TestUploadRejectsBadMetaAndOversizedBody(t *testing.T) {
 		t.Fatalf("bad meta status = %d, want 400", resp.StatusCode)
 	}
 
-	// Oversized audio -> 413.
 	bigAudio := bytes.Repeat([]byte("A"), 8192)
 	bigSum := sha256.Sum256(bigAudio)
 	goodMeta := `{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","codec":"wav","started_at":"2026-12-12T11:00:00Z","sha256":"` + hex.EncodeToString(bigSum[:]) + `"}`
@@ -336,7 +328,6 @@ func TestOversizedMultipartEpilogueReturns413(t *testing.T) {
 	bodyBuf, ct := makeMultipartUpload(t, metaJSON, "a.wav", audio, false)
 	bodyBuf.Write(bytes.Repeat([]byte("X"), 4096))
 
-	// With known Content-Length.
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ingest/upload", bytes.NewReader(bodyBuf.Bytes()))
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", ct)
@@ -349,7 +340,6 @@ func TestOversizedMultipartEpilogueReturns413(t *testing.T) {
 		t.Fatalf("epilogue with content-length status = %d, want 413", resp.StatusCode)
 	}
 
-	// With chunked transfer encoding (ContentLength = -1).
 	pr, pw := io.Pipe()
 	go func() {
 		_, _ = pw.Write(bodyBuf.Bytes())
@@ -376,7 +366,6 @@ func TestStrictMetaAndSchemaNumbersOverHTTP(t *testing.T) {
 	sum := sha256.Sum256(audio)
 	hash := hex.EncodeToString(sum[:])
 
-	// JSON Schema Draft 2020-12 integral numbers (8000.0, 8e3) must succeed.
 	for i, sr := range []string{"8000", "8000.0", "8e3"} {
 		payload := append(bytes.Clone(audio), byte(i))
 		hSum := sha256.Sum256(payload)
@@ -396,7 +385,6 @@ func TestStrictMetaAndSchemaNumbersOverHTTP(t *testing.T) {
 		}
 	}
 
-	// Schema-invalid optional empties & bad RFC 3339 timestamps must return 400.
 	badMetas := []string{
 		`{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","codec":"","started_at":"2026-12-12T11:00:00Z","sha256":"` + hash + `"}`,
 		`{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","ended_at":"","started_at":"2026-12-12T11:00:00Z","sha256":"` + hash + `"}`,

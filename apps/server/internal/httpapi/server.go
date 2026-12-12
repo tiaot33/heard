@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	maxMetaPartBytes      = 1 << 20 // 1 MiB
+	maxMetaPartBytes      = 1 << 20
 	responseWriteDeadline = 30 * time.Second
 )
 
@@ -55,7 +55,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mux.ServeHTTP(w, r)
 }
 
-// Wait blocks until all in-flight HTTP requests finish cleanup or timeout elapses.
 func (h *Handler) Wait(timeout time.Duration) {
 	done := make(chan struct{})
 	go func() {
@@ -72,7 +71,6 @@ func (h *Handler) Wait(timeout time.Duration) {
 
 func (h *Handler) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Fail closed if the handler was constructed with an empty or blank token.
 		if len(bytes.TrimSpace(h.authToken)) == 0 {
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
@@ -120,9 +118,7 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	for {
 		part, err := mr.NextPart()
-		// Exact io.EOF check is intentional: mime/multipart wraps io.EOF on truncated
-		// headers, and returns raw io.EOF after a non-final boundary at EOF, so we
-		// also require boundaryObs to have observed a real closing "--boundary--" line.
+		// mime/multipart wraps io.EOF on truncated headers and returns raw io.EOF after non-final boundaries, so require closing "--boundary--".
 		if err == io.EOF {
 			if !boundaryObs.SawClosingBoundary() {
 				writeError(w, http.StatusBadRequest, "truncated multipart stream: missing closing boundary")
@@ -205,8 +201,7 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Drain any trailing epilogue after the closing boundary so MaxBytesReader
-	// enforces maxUploadBytes over the entire HTTP request body.
+	// Drain multipart epilogue so MaxBytesReader enforces maxUploadBytes over the full body.
 	if _, drainErr := io.Copy(io.Discard, r.Body); drainErr != nil {
 		if _, isMax := errors.AsType[*http.MaxBytesError](drainErr); isMax {
 			writeError(w, http.StatusRequestEntityTooLarge, "upload exceeds maximum allowed size")
@@ -281,10 +276,7 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-// closingBoundaryObserver wraps a multipart body reader and records whether a
-// valid RFC 2046 closing boundary line ("--<boundary>--") was observed. This
-// closes a stdlib mime/multipart quirk where EOF right after a non-final
-// "--<boundary>\r\n" line surfaces as bare io.EOF from NextPart.
+// Tracks RFC 2046 "--<boundary>--" because stdlib mime/multipart returns raw io.EOF if EOF follows a non-final boundary.
 type closingBoundaryObserver struct {
 	r       io.Reader
 	closing []byte

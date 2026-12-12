@@ -104,8 +104,7 @@ func configureWriter(ctx context.Context, db *sql.DB) error {
 		}
 	}
 
-	// PRAGMA journal_mode=WAL can return SQLITE_BUSY immediately when multiple
-	// connections concurrently initialize a brand-new database file.
+	// PRAGMA journal_mode=WAL can return SQLITE_BUSY on concurrent cold DB init.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		var journalMode string
@@ -143,7 +142,6 @@ func (s *Store) Close() error {
 	return errors.Join(s.reader.Close(), s.writer.Close())
 }
 
-// WriteTx runs fn inside an immediate write transaction on the serialized writer pool.
 func (s *Store) WriteTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {

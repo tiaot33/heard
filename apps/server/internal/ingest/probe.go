@@ -23,12 +23,9 @@ type AudioProbe struct {
 
 type wavProbeResult struct {
 	AudioProbe
-	// Incomplete is true when the WAV header declares a finite length larger than the file on disk.
 	Incomplete bool
 }
 
-// ProbeAudio inspects a local audio file for channel count, sample rate, and duration.
-// WAV files are parsed directly in pure Go; other formats fall back to ffprobe if installed.
 func ProbeAudio(ctx context.Context, path string) (AudioProbe, error) {
 	if res, err := probeWAV(path); err == nil {
 		return res.AudioProbe, nil
@@ -124,10 +121,8 @@ func probeWAVFile(f *os.File) (wavProbeResult, error) {
 
 			switch {
 			case chunkSize == wavUnknownChunkSize:
-				// Unfinalized streaming or power-loss WAV: use actual bytes on disk.
 				effectiveDataBytes = availableBytes
 			case int64(chunkSize) > availableBytes:
-				// Header declares a finite data size larger than what is currently written.
 				effectiveDataBytes = availableBytes
 				incomplete = true
 			default:

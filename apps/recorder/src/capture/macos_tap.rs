@@ -74,7 +74,6 @@ pub struct MachTimebase {
 }
 
 impl MachTimebase {
-    /// Queries `mach_timebase_info` once and caches the conversion ratio.
     pub fn cached() -> Self {
         static TIMEBASE: OnceLock<MachTimebase> = OnceLock::new();
         *TIMEBASE.get_or_init(|| {
@@ -116,7 +115,6 @@ pub struct TimestampSnapshot {
     pub host_time_ns: u64,
 }
 
-/// Lock-free telemetry published from the CoreAudio IOProc via a wait-free seqlock.
 pub struct TapTelemetry {
     ts_seq: AtomicU64,
     ts_generation: AtomicU64,
@@ -142,9 +140,8 @@ impl TapTelemetry {
         }
     }
 
-    /// Wait-free publish from the single serialized IOProc callback thread.
     #[inline]
-    pub fn publish_timestamp(
+    fn publish_timestamp(
         &self,
         generation: u64,
         sample_time: f64,
@@ -161,7 +158,6 @@ impl TapTelemetry {
         self.ts_seq.store(seq.wrapping_add(2), Ordering::Release);
     }
 
-    /// Lock-free snapshot read for non-realtime threads.
     pub fn latest_timestamp(&self) -> Option<TimestampSnapshot> {
         for _ in 0..SEQLOCK_MAX_RETRIES {
             let seq1 = self.ts_seq.load(Ordering::Acquire);
@@ -418,8 +414,7 @@ extern "C-unwind" fn nominal_rate_prop_listener(
     client_data: *mut AtomicBool,
 ) -> os::Status {
     if !client_data.is_null() {
-        // SAFETY: `client_data` remains valid until all CoreAudio property listeners
-        // using it are removed in `MacosTapCapture::teardown_inner`.
+        // SAFETY: `client_data` stays valid until `teardown_inner` removes the CoreAudio listener.
         unsafe { (*client_data).store(true, Ordering::Release) };
     }
     os::Status::NO_ERR
@@ -592,6 +587,7 @@ impl MacosTapCapture {
 
         let agg_uid = cf::Uuid::new().to_cf_string();
         let agg_name = cf::str!(c"heard-recorder-tap");
+        // CoreAudio Meetily topology: is_stacked=false, tap_auto_start=false (started explicitly via AudioDeviceStart).
         let agg_desc = cf::DictionaryOf::with_keys_values(
             &[
                 agg_keys::name(),
@@ -672,7 +668,7 @@ impl MacosTapCapture {
         let ctx_ptr = Box::into_raw(ctx);
 
         let mut proc_id = None;
-        // SAFETY: `agg_device.0` is a live AggregateDevice and `ctx_ptr` stays valid until teardown confirms IOProc removal.
+        // SAFETY: `agg_device.0` is live and `ctx_ptr` stays valid until teardown confirms IOProc removal.
         let create_status = unsafe {
             AudioDeviceCreateIOProcID(
                 agg_device.0,
@@ -843,8 +839,7 @@ impl MacosTapCapture {
         self.io_proc_confirmed_destroyed = decision.io_proc_confirmed_destroyed;
 
         let reclaimed_producer = if decision.can_free_ctx && !self.ctx_ptr.is_null() {
-            // SAFETY: CoreAudio confirmed stop (if started) and IOProc destruction, so `tap_io_proc`
-            // can no longer invoke with `self.ctx_ptr`.
+            // SAFETY: CoreAudio confirmed stop and IOProc destruction, so `tap_io_proc` cannot use `self.ctx_ptr`.
             let ctx = unsafe { Box::from_raw(self.ctx_ptr) };
             self.ctx_ptr = std::ptr::null_mut();
             Some(ctx.producer)
@@ -888,7 +883,7 @@ fn remove_single_rate_listener(obj: Option<Obj>, registered: bool, flag_ptr: *mu
         true
     };
     if removed {
-        // SAFETY: `flag_ptr` was allocated with `Box::into_raw` and its listener is unregistered.
+        // SAFETY: `flag_ptr` came from `Box::into_raw` and its CoreAudio listener is unregistered.
         unsafe { drop(Box::from_raw(flag_ptr)) };
     }
 }
@@ -952,22 +947,21 @@ fn extract_valid_timestamp(
     input_time: *const cat::AudioTimeStamp,
     now: *const cat::AudioTimeStamp,
 ) -> Option<(f64, u64)> {
-    // SAFETY: CoreAudio passes valid or null `AudioTimeStamp` pointers for the duration of the IOProc.
-    if !input_time.is_null()
-        && let Some(valid) = validate_timestamp(unsafe { &*input_time })
-    {
-        return Some(valid);
+    if !input_time.is_null() {
+        // SAFETY: CoreAudio passes valid or null `AudioTimeStamp` pointers for the IOProc duration.
+        let ts = unsafe { &*input_time };
+        if let Some(valid) = validate_timestamp(ts) {
+            return Some(valid);
+        }
     }
     if !now.is_null() {
-        // SAFETY: `now` is non-null and valid for the duration of the IOProc.
+        // SAFETY: `now` is non-null and valid for the IOProc duration.
         return validate_timestamp(unsafe { &*now });
     }
     None
 }
 
-/// Hard real-time CoreAudio IOProc callback.
-///
-/// Strictly forbids heap allocation, disk I/O, and blocking locks.
+// CoreAudio real-time IOProc: no heap allocation, disk I/O, or blocking locks.
 extern "C" fn tap_io_proc(
     _device: Device,
     now: *const cat::AudioTimeStamp,
@@ -1006,8 +1000,10 @@ extern "C" fn tap_io_proc(
     }
 
     // SAFETY: `AudioBufferList` stores `num_buffers` contiguous `AudioBuf` entries at `buffers`.
-    let bufs_ptr = unsafe { std::ptr::addr_of!((*input_data).buffers).cast::<cat::AudioBuf>() };
-    let bufs = unsafe { std::slice::from_raw_parts(bufs_ptr, num_buffers) };
+    let bufs = unsafe {
+        let bufs_ptr = std::ptr::addr_of!((*input_data).buffers).cast::<cat::AudioBuf>();
+        std::slice::from_raw_parts(bufs_ptr, num_buffers)
+    };
 
     let mut sink = ScratchSink {
         scratch: [0.0f32; SCRATCH_LEN],
@@ -1188,17 +1184,16 @@ fn push_multi_buffers(
             for ch in 0..channels {
                 let sample_idx = base + ch;
                 // SAFETY: `frame_count` is bounded by every non-empty buffer's sample length.
-                let sample = match encoding {
-                    TapSampleEncoding::Float32 => unsafe {
-                        *buf.data.cast::<f32>().add(sample_idx)
-                    },
-                    TapSampleEncoding::Int16 => {
-                        let s = unsafe { *buf.data.cast::<i16>().add(sample_idx) };
-                        f32::from(s) / 32768.0
-                    }
-                    TapSampleEncoding::Int32 => {
-                        let s = unsafe { *buf.data.cast::<i32>().add(sample_idx) };
-                        (s as f64 / 2_147_483_648.0) as f32
+                let sample = unsafe {
+                    match encoding {
+                        TapSampleEncoding::Float32 => *buf.data.cast::<f32>().add(sample_idx),
+                        TapSampleEncoding::Int16 => {
+                            f32::from(*buf.data.cast::<i16>().add(sample_idx)) / 32768.0
+                        }
+                        TapSampleEncoding::Int32 => {
+                            (*buf.data.cast::<i32>().add(sample_idx) as f64 / 2_147_483_648.0)
+                                as f32
+                        }
                     }
                 };
                 sum += sample;
@@ -1276,7 +1271,6 @@ mod tests {
         let mut host_ns = 1_000_000_000u64;
         let mut sample_time = 0.0f64;
 
-        // Feed 0.6 s of 24 kHz audio (simulating AirPods HFP when format lied as 48 kHz)
         for _ in 0..12 {
             let rate = est.observe(TimestampSnapshot {
                 generation: 1,
@@ -1284,8 +1278,8 @@ mod tests {
                 host_time: host_ns,
                 host_time_ns: host_ns,
             });
-            host_ns += 50_000_000; // 50 ms
-            sample_time += 1_200.0; // 24000 Hz * 0.05 s
+            host_ns += 50_000_000;
+            sample_time += 1_200.0;
             if let Some(r) = rate {
                 assert!((r - 24_000.0).abs() < 25.0, "unexpected rate: {r}");
             }
@@ -1294,7 +1288,6 @@ mod tests {
         assert!((measured - 24_000.0).abs() < 10.0, "got {measured}");
         assert_eq!(est.rejected_discontinuities(), 0);
 
-        // Duplicate poll read must be ignored without flagging a discontinuity
         let dup = TimestampSnapshot {
             generation: 1,
             sample_time: sample_time - 1_200.0,
@@ -1304,7 +1297,6 @@ mod tests {
         assert_eq!(est.observe(dup), Some(measured));
         assert_eq!(est.rejected_discontinuities(), 0);
 
-        // Non-monotonic backward sample_time jump -> rejected!
         assert_eq!(
             est.observe(TimestampSnapshot {
                 generation: 1,
@@ -1317,7 +1309,6 @@ mod tests {
         assert_eq!(est.rejected_discontinuities(), 1);
         assert!((est.current_rate_hz().unwrap() - 24_000.0).abs() < 10.0);
 
-        // Sleep jump (> 2 s host gap) -> rejected and re-anchored without corrupting rate!
         host_ns += 8_000_000_000;
         sample_time += 1_200.0;
         assert_eq!(
@@ -1332,7 +1323,6 @@ mod tests {
         assert_eq!(est.rejected_discontinuities(), 2);
         assert!((est.current_rate_hz().unwrap() - 24_000.0).abs() < 10.0);
 
-        // Bogus high-rate spike (1,000,000 Hz) -> rejected!
         host_ns += 50_000_000;
         sample_time += 50_000.0;
         assert_eq!(
@@ -1347,7 +1337,6 @@ mod tests {
         assert_eq!(est.rejected_discontinuities(), 3);
         assert!((est.current_rate_hz().unwrap() - 24_000.0).abs() < 10.0);
 
-        // Post-rebuild generation bump resets estimator cleanly and converges to 44.1 kHz
         let mut gen2_ns = 20_000_000_000u64;
         let mut gen2_sample = 0.0f64;
         assert_eq!(
@@ -1362,7 +1351,7 @@ mod tests {
         assert_eq!(est.current_rate_hz(), None);
         for _ in 0..8 {
             gen2_ns += 50_000_000;
-            gen2_sample += 2_205.0; // 44100 Hz * 0.05 s
+            gen2_sample += 2_205.0;
             est.observe(TimestampSnapshot {
                 generation: 2,
                 sample_time: gen2_sample,
@@ -1537,11 +1526,9 @@ mod tests {
             output_device_uid: "test-out".to_owned(),
         };
 
-        // Neither `stop_and_take_producer` nor the subsequent `Drop` may free `ctx_ptr`.
         assert!(cap.stop_and_take_producer().is_none());
 
-        // SAFETY: `cap` intentionally retained `ctx_ptr` because IOProc destroy was unconfirmed;
-        // reclaim it here so the unit test leaves zero leaked allocations.
+        // SAFETY: `cap` retained `ctx_ptr` on unconfirmed IOProc destroy; reclaim it in this test.
         let reclaimed_ctx = unsafe { Box::from_raw(ctx_ptr) };
         assert_eq!(reclaimed_ctx.generation, 1);
     }
@@ -1557,22 +1544,18 @@ mod tests {
             Some(48_000.0)
         );
 
-        // Output switches 48k -> 24k while unbound aggregate stays pinned at 48k.
         assert_eq!(
             select_runtime_nominal_rate(48_000, Some(48_000.0), Some(24_000.0), Some(48_000.0)),
             Some(24_000.0)
         );
-        // Output bounces back 24k -> 48k.
         assert_eq!(
             select_runtime_nominal_rate(48_000, Some(48_000.0), Some(48_000.0), Some(48_000.0)),
             Some(48_000.0)
         );
-        // Started in HFP (24k) while aggregate stays 48k -> must stay 24k without false alarm.
         assert_eq!(
             select_runtime_nominal_rate(24_000, Some(48_000.0), Some(24_000.0), Some(48_000.0)),
             Some(24_000.0)
         );
-        // Aggregate rate diverges from its initial rate while output stays unchanged -> detected.
         assert_eq!(
             select_runtime_nominal_rate(48_000, Some(48_000.0), Some(48_000.0), Some(24_000.0)),
             Some(24_000.0)
@@ -1581,7 +1564,6 @@ mod tests {
 
     #[test]
     fn empirical_rate_estimator_rejects_first_window_spike_and_preserves_last_seen() {
-        // Part 1: 48 kHz stream with a +6,000-frame spike at t=250 ms must never adopt 72 kHz.
         let mut est = EmpiricalSampleRateEstimator::new();
         let mut host_ns = 1_000_000_000u64;
         let mut sample_time = 0.0f64;
@@ -1607,7 +1589,6 @@ mod tests {
             est.current_rate_hz()
         );
 
-        // Part 2: transient out-of-bounds spike must NOT poison `last_seen` for next valid sample.
         let mut est2 = EmpiricalSampleRateEstimator::new();
         let mut ns = 2_000_000_000u64;
         let mut st = 0.0f64;
@@ -1624,7 +1605,6 @@ mod tests {
         assert!((est2.current_rate_hz().unwrap() - 24_000.0).abs() < 10.0);
         assert_eq!(est2.rejected_discontinuities(), 0);
 
-        // Inject single out-of-bounds spike (+50,000 frames in 25 ms = 2,000,000 Hz).
         assert_eq!(
             est2.observe(TimestampSnapshot {
                 generation: 1,
@@ -1637,7 +1617,6 @@ mod tests {
         assert_eq!(est2.rejected_discontinuities(), 1);
         assert!((est2.current_rate_hz().unwrap() - 24_000.0).abs() < 10.0);
 
-        // Next legitimate callback must succeed without a false second rejection.
         ns += 25_000_000;
         st += 600.0;
         let after = est2.observe(TimestampSnapshot {

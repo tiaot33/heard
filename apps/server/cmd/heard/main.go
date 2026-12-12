@@ -78,8 +78,7 @@ func runServe(args []string) error {
 	server := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		// Leave WriteTimeout unset so slow streaming uploads (>60s) are not cut off
-		// before the handler starts writing the response; writeJSON sets a per-response deadline.
+		// Keep WriteTimeout 0 so slow streaming uploads are not cut off; writeJSON sets per-response deadlines.
 		WriteTimeout: 0,
 		IdleTimeout:  120 * time.Second,
 	}

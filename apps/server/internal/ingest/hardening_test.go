@@ -18,15 +18,28 @@ import (
 	"time"
 )
 
+func findSidecarMeta(audioPath string) string {
+	direct := audioPath + sidecarExtSuffix
+	if info, err := os.Lstat(direct); err == nil && info.Mode().IsRegular() {
+		return direct
+	}
+	ext := filepath.Ext(audioPath)
+	if ext != "" {
+		stemSidecar := strings.TrimSuffix(audioPath, ext) + sidecarExtSuffix
+		if info, err := os.Lstat(stemSidecar); err == nil && info.Mode().IsRegular() {
+			return stemSidecar
+		}
+	}
+	return ""
+}
+
 func makeUnfinalizedWAV(channels uint16, sampleRate uint32, durationMs int, seed byte) []byte {
 	wav := makeTestWAV(channels, sampleRate, durationMs, seed)
-	// Simulate streaming / power-loss WAV with 0xFFFFFFFF in RIFF and data chunk sizes.
 	binary.LittleEndian.PutUint32(wav[4:8], 0xFFFFFFFF)
 	binary.LittleEndian.PutUint32(wav[40:44], 0xFFFFFFFF)
 	return wav
 }
 
-// Finding 1: Canceled request must not delete a concurrent retry's committed archive file.
 func TestCanceledIngestDoesNotDeleteRetryArchive(t *testing.T) {
 	ctx := t.Context()
 	store, svc, dataDir := newTestEnv(t)
@@ -64,7 +77,6 @@ func TestCanceledIngestDoesNotDeleteRetryArchive(t *testing.T) {
 	<-enteredNow
 	cancelA()
 
-	// Retry B runs while A is paused and canceled; B must commit cleanly.
 	resB, err := svc.IngestStream(ctx, meta, "meeting.wav", bytes.NewReader(wav))
 	if err != nil {
 		t.Fatalf("retry B failed: %v", err)
@@ -87,7 +99,6 @@ func TestCanceledIngestDoesNotDeleteRetryArchive(t *testing.T) {
 		t.Fatalf("archive contents corrupted")
 	}
 
-	// Third upload C should deduplicate and still leave archive intact.
 	resC, err := svc.IngestStream(ctx, meta, "meeting.wav", bytes.NewReader(wav))
 	if err != nil {
 		t.Fatalf("retry C failed: %v", err)
@@ -104,12 +115,10 @@ func TestCanceledIngestDoesNotDeleteRetryArchive(t *testing.T) {
 	}
 }
 
-// Finding 2: Dedup heals missing/corrupt archive file; corrupt orphan on disk is replaced.
 func TestDedupHealsMissingArchiveAndReplacesCorruptOrphan(t *testing.T) {
 	ctx := t.Context()
 	_, svc, dataDir := newTestEnv(t)
 
-	// Sub-case 1: Missing archive file healed on deduplicated re-upload.
 	wav1 := makeTestWAV(1, 8000, 1000, 0x62)
 	hash1 := sha256Hex(wav1)
 	meta1 := Meta{
@@ -143,7 +152,6 @@ func TestDedupHealsMissingArchiveAndReplacesCorruptOrphan(t *testing.T) {
 		t.Fatalf("healed archive content mismatch")
 	}
 
-	// Sub-case 2: Pre-existing truncated 44-byte orphan on disk is atomically replaced.
 	wav2 := makeTestWAV(1, 8000, 1000, 0x63)
 	hash2 := sha256Hex(wav2)
 	archive2 := filepath.Join(dataDir, "archive", "2026", "12", hash2+".wav")
@@ -174,7 +182,6 @@ func TestDedupHealsMissingArchiveAndReplacesCorruptOrphan(t *testing.T) {
 	}
 }
 
-// Finding 3: NewService sweeps stale upload-*.tmp files on startup.
 func TestNewServiceSweepsStaleUploadTemps(t *testing.T) {
 	store, _, dataDir := newTestEnv(t)
 	archiveDir := filepath.Join(dataDir, "archive")
@@ -193,7 +200,6 @@ func TestNewServiceSweepsStaleUploadTemps(t *testing.T) {
 	}
 }
 
-// Finding 4: Explicit meta.Codec determines archived extension even if filename disagrees.
 func TestCodecPrecedenceOverFilenameExtension(t *testing.T) {
 	ctx := t.Context()
 	store, svc, _ := newTestEnv(t)
@@ -222,7 +228,6 @@ func TestCodecPrecedenceOverFilenameExtension(t *testing.T) {
 	}
 }
 
-// Finding 5: MonoThenDual removes queued backup job and resolves backup dedup to active dual job.
 func TestMonoThenDualPrunesDemotedBackupJob(t *testing.T) {
 	ctx := t.Context()
 	store, svc, _ := newTestEnv(t)
@@ -272,7 +277,6 @@ func TestMonoThenDualPrunesDemotedBackupJob(t *testing.T) {
 		t.Fatalf("queuedTotal=%d queuedBackup=%d, want 1 and 0", queuedTotal, queuedBackup)
 	}
 
-	// Re-uploading the demoted mono backup must resolve to the active dual primary job.
 	repeatRes, err := svc.IngestStream(ctx, monoMeta, "memo.wav", bytes.NewReader(monoWAV))
 	if err != nil {
 		t.Fatalf("repeat mono failed: %v", err)
@@ -282,7 +286,6 @@ func TestMonoThenDualPrunesDemotedBackupJob(t *testing.T) {
 	}
 }
 
-// Finding 6: Two disjoint desktop dual recordings under one long external recording both stay primary with distinct jobs.
 func TestTwoDisjointDesktopDualsUnderOneExternalRecording(t *testing.T) {
 	ctx := t.Context()
 	store, svc, _ := newTestEnv(t)
@@ -348,7 +351,6 @@ func TestTwoDisjointDesktopDualsUnderOneExternalRecording(t *testing.T) {
 	}
 }
 
-// Finding 7: Multi-chunk session_client_id lookup via audio_assets & bridging merge across sessions.
 func TestMultiChunkClientIDAndBridgingMerge(t *testing.T) {
 	ctx := t.Context()
 
@@ -447,12 +449,10 @@ func TestMultiChunkClientIDAndBridgingMerge(t *testing.T) {
 	})
 }
 
-// Finding 8: Unfinalized 0xFFFFFFFF WAV header clamps data size to actual bytes on disk.
 func TestProbeUnfinalizedWAVClampsToActualLength(t *testing.T) {
 	ctx := t.Context()
 	store, svc, dataDir := newTestEnv(t)
 
-	// 0.5s 48kHz stereo 16-bit PCM = 96,000 audio bytes + 44 header bytes = 96,044 bytes.
 	wav := makeUnfinalizedWAV(2, 48000, 500, 0xb1)
 	wavPath := filepath.Join(dataDir, "stream.wav")
 	if err := os.WriteFile(wavPath, wav, 0o644); err != nil {
@@ -467,7 +467,6 @@ func TestProbeUnfinalizedWAVClampsToActualLength(t *testing.T) {
 		t.Fatalf("unexpected probe: %+v, want 500ms 2ch 48000Hz", probe)
 	}
 
-	// Ensure next-day recording does not falsely merge.
 	if _, err := svc.IngestStream(ctx, Meta{
 		SchemaVersion: SchemaVersion, SourceType: "desktop_macos", ChannelLayout: "dual_me_remote", Codec: "wav",
 		StartedAt: "2026-12-12T09:00:00Z", SHA256: sha256Hex(wav),
@@ -489,7 +488,6 @@ func TestProbeUnfinalizedWAVClampsToActualLength(t *testing.T) {
 	}
 }
 
-// Findings 9, 10, 11, 12, 13: Inbox watcher security, completeness, claiming, pairing, and timestamps.
 func TestWatcherBlocksSymlinksAndFIFOs(t *testing.T) {
 	ctx := t.Context()
 	store, svc, dataDir := newTestEnv(t)
@@ -501,7 +499,6 @@ func TestWatcherBlocksSymlinksAndFIFOs(t *testing.T) {
 		t.Fatalf("NewWatcher: %v", err)
 	}
 
-	// 1. Symlink pointing outside inboxDir must be ignored.
 	outsideFile := filepath.Join(t.TempDir(), "secret.wav")
 	if err := os.WriteFile(outsideFile, makeTestWAV(1, 8000, 1000, 0xc1), 0o644); err != nil {
 		t.Fatalf("write outside fixture: %v", err)
@@ -510,7 +507,6 @@ func TestWatcherBlocksSymlinksAndFIFOs(t *testing.T) {
 		t.Fatalf("symlink: %v", err)
 	}
 
-	// 2. Audio with FIFO sidecar must not hang and must allow subsequent regular audio.
 	fifoAudio := filepath.Join(inboxDir, "a-fifo.wav")
 	if err := os.WriteFile(fifoAudio, makeTestWAV(1, 8000, 1000, 0xc2), 0o644); err != nil {
 		t.Fatalf("write fifo audio: %v", err)
@@ -520,7 +516,6 @@ func TestWatcherBlocksSymlinksAndFIFOs(t *testing.T) {
 		t.Fatalf("mkfifo: %v", err)
 	}
 
-	// 3. Regular audio file after the FIFO entry must still be ingested.
 	normalWAV := makeTestWAV(1, 8000, 1000, 0xc3)
 	if err := os.WriteFile(filepath.Join(inboxDir, "z-normal.wav"), normalWAV, 0o644); err != nil {
 		t.Fatalf("write normal wav: %v", err)
@@ -552,7 +547,7 @@ func TestWatcherWaitsForPausedWAVWriter(t *testing.T) {
 		t.Fatalf("NewWatcher: %v", err)
 	}
 
-	fullWAV := makeTestWAV(1, 8000, 1000, 0xd1) // 16,044 bytes
+	fullWAV := makeTestWAV(1, 8000, 1000, 0xd1)
 	wavPath := filepath.Join(inboxDir, "paused.wav")
 	f, err := os.Create(wavPath)
 	if err != nil {
@@ -563,7 +558,6 @@ func TestWatcherWaitsForPausedWAVWriter(t *testing.T) {
 		t.Fatalf("write prefix: %v", err)
 	}
 
-	// Poll 4 times while writer is paused: must NOT ingest partial WAV.
 	for range 4 {
 		watcher.PollOnce(ctx)
 	}
@@ -573,7 +567,6 @@ func TestWatcherWaitsForPausedWAVWriter(t *testing.T) {
 		t.Fatalf("partial WAV was ingested prematurely: assets=%d", assets)
 	}
 
-	// Complete writing the remaining bytes.
 	if _, err := f.Write(fullWAV[844:]); err != nil {
 		t.Fatalf("write remainder: %v", err)
 	}
@@ -612,7 +605,6 @@ func TestWatcherSamePathReplacementRacePreservesSecondFile(t *testing.T) {
 
 	watcher.PollOnce(ctx)
 
-	// Hold SQLite write lock so watcher claims A and pauses waiting for WriteTx.
 	tx, err := store.Writer().BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatalf("begin lock tx: %v", err)
@@ -622,7 +614,6 @@ func TestWatcherSamePathReplacementRacePreservesSecondFile(t *testing.T) {
 		watcher.PollOnce(ctx)
 	})
 
-	// Wait until watcher has claimed sync.wav into .processing/, then rename B onto sync.wav.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(targetPath); errors.Is(err, os.ErrNotExist) {
@@ -640,7 +631,6 @@ func TestWatcherSamePathReplacementRacePreservesSecondFile(t *testing.T) {
 	_ = tx.Rollback()
 	pollWG.Wait()
 
-	// Next polls must discover and ingest B as well.
 	watcher.PollOnce(ctx)
 	watcher.PollOnce(ctx)
 
@@ -663,7 +653,6 @@ func TestWatcherPairedMovesLongNamesRepeatNamesAndNoSidecarTheft(t *testing.T) {
 		t.Fatalf("NewWatcher: %v", err)
 	}
 
-	// 1. Long 240-char filename with wrong SHA sidecar + existing collision in .failed/.
 	longStem := strings.Repeat("a", 236)
 	longName := longStem + ".wav"
 	if err := os.WriteFile(filepath.Join(inboxDir, ".failed", longName), []byte{}, 0o644); err != nil {
@@ -694,7 +683,6 @@ func TestWatcherPairedMovesLongNamesRepeatNamesAndNoSidecarTheft(t *testing.T) {
 		t.Fatalf("expected long-named WAV moved out of inbox, err=%v", err)
 	}
 
-	// 2. Repeated drops of identical filename + sidecar remain discoverable in .processed/.
 	for i, seed := range []byte{0xf2, 0xf3} {
 		wav := makeTestWAV(1, 8000, 1000, seed)
 		sc, _ := json.Marshal(Meta{
@@ -728,7 +716,6 @@ func TestWatcherPairedMovesLongNamesRepeatNamesAndNoSidecarTheft(t *testing.T) {
 		t.Fatalf("repeatWAVs=%d discoverable=%d, want 2 and 2", repeatWAVs, discoverable)
 	}
 
-	// 3. Sibling sync.flac must not steal sync.meta.json belonging to sync.wav.
 	syncWAV := makeTestWAV(2, 16000, 1000, 0xf4)
 	syncFLAC := []byte("fLaC-sibling-audio-bytes")
 	syncMeta, _ := json.Marshal(Meta{
@@ -825,14 +812,12 @@ func TestWatcherAutoMetaTimestampsModTimeAsEndAndSubsecondPrecision(t *testing.T
 	})
 }
 
-// Findings 14, 15, 16, 17: Strict meta validation, overflow guard, duration_ms==0 probe, schema integers.
 func TestStrictMetaValidationOverflowAndZeroDurationProbe(t *testing.T) {
 	ctx := t.Context()
 	store, svc, _ := newTestEnv(t)
 
 	validHash := sha256Hex([]byte("x"))
 
-	// Reject explicit empty codec/ended_at, non-RFC3339 timestamps, overflow duration_ms, fractional ints.
 	invalidCases := []string{
 		`{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","codec":"","started_at":"2026-12-12T10:00:00Z","sha256":"` + validHash + `"}`,
 		`{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","ended_at":"","started_at":"2026-12-12T10:00:00Z","sha256":"` + validHash + `"}`,
@@ -849,7 +834,6 @@ func TestStrictMetaValidationOverflowAndZeroDurationProbe(t *testing.T) {
 		}
 	}
 
-	// Accept JSON Schema integral numbers (8000.0, 8e3, 0.0, 1e3).
 	validNumJSON := `{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","chunk_index":0.0,"sample_rate_hz":8e3,"duration_ms":1.5e3,"started_at":"2026-12-12T10:00:00Z","sha256":"` + validHash + `"}`
 	m, err := ParseAndValidateMeta([]byte(validNumJSON))
 	if err != nil {
@@ -859,7 +843,6 @@ func TestStrictMetaValidationOverflowAndZeroDurationProbe(t *testing.T) {
 		t.Fatalf("unexpected decoded ints: sr=%d dur=%d chunk=%d", m.EffectiveSampleRateHz(), m.EffectiveDurationMs(), m.EffectiveChunkIndex())
 	}
 
-	// duration_ms == 0 with omitted ended_at must populate probed duration and merge overlapping desktop recording.
 	phoneWAV := makeTestWAV(1, 8000, 60000, 0x25)
 	if _, err := svc.IngestStream(ctx, Meta{
 		SchemaVersion: SchemaVersion, SourceType: "phone_memo", ChannelLayout: "mono_mixed", Codec: "wav",

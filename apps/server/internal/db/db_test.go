@@ -20,7 +20,6 @@ func TestOpenMigrationsIdempotentAndSchemaComplete(t *testing.T) {
 		t.Fatalf("Open failed: %v", err)
 	}
 
-	// Verify WAL mode and pragmas.
 	var journalMode string
 	if err := store.Writer().QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journalMode); err != nil {
 		t.Fatalf("query journal_mode: %v", err)
@@ -37,7 +36,6 @@ func TestOpenMigrationsIdempotentAndSchemaComplete(t *testing.T) {
 		t.Fatalf("foreign_keys = %d, want 1", fk)
 	}
 
-	// Re-running Migrate and reopening must be idempotent.
 	if err := Migrate(ctx, store.Writer()); err != nil {
 		t.Fatalf("second Migrate failed: %v", err)
 	}
@@ -59,7 +57,6 @@ func TestOpenMigrationsIdempotentAndSchemaComplete(t *testing.T) {
 		t.Fatalf("schema_migrations count = %d, want %d", migCount, len(migrations))
 	}
 
-	// Verify all 8 core tables + FTS5 virtual table exist.
 	requiredTables := []string{
 		"sessions",
 		"audio_assets",
@@ -132,7 +129,6 @@ func TestFTS5ChineseSearchAndTriggerSync(t *testing.T) {
 		}
 	}
 
-	// Verify CJK trigram search matches Chinese substrings.
 	for _, query := range []string{"架构评审", "腾讯云语音", "声纹识别", "SQLite"} {
 		var matchedSession, matchedText string
 		err := store.Reader().QueryRowContext(ctx, `
@@ -148,7 +144,6 @@ func TestFTS5ChineseSearchAndTriggerSync(t *testing.T) {
 		}
 	}
 
-	// Verify UPDATE trigger updates FTS5 index.
 	if _, err := store.Writer().ExecContext(ctx, `
 		UPDATE transcript_segments SET text = '改用飞书会议纪要导出功能。' WHERE session_id = ? AND seq = 0
 	`, sessID); err != nil {

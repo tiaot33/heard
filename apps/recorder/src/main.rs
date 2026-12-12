@@ -232,8 +232,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
     let (sys_tx, sys_rx) = create_ring_buffer(RING_BUFFER_CAPACITY);
     let capture_armed = Arc::new(AtomicBool::new(false));
 
-    // Start local mic FIRST so Bluetooth headphones settle into HFP before
-    // creating the CoreAudio Process Tap and our PID is registered in coreaudiod.
+    // Start mic first so Bluetooth HFP settles and our PID registers in coreaudiod before creating the Tap.
     let mic_capture = mic::MicCapture::start(mic_tx, Arc::clone(&capture_armed))
         .context("failed to start local microphone capture")?;
     if stop_requested.load(Ordering::Acquire) {
@@ -368,14 +367,14 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                 }
             }
 
-            let (mic_peak, mic_rms) = mic_metrics.take_activity_levels();
+            let mic_levels = mic_metrics.take_activity_levels();
             let tap_snap = tap_metrics.snapshot();
             let event = watchdog.poll(WatchdogSample {
                 now,
                 tap_callbacks: tap_snap.callbacks,
                 tap_nonzero_samples: tap_snap.nonzero_samples,
-                mic_peak,
-                mic_rms,
+                mic_peak: mic_levels.peak,
+                mic_rms: mic_levels.rms,
                 nominal_rate_hz: polled_nominal,
             });
 
@@ -761,7 +760,6 @@ mod tests {
         }
         assert_eq!(choose_effective_rate(48_000, est.current_rate_hz()).round() as u32, 24_000);
 
-        // `mSampleTime` resets to 0 -> `observe()` returns `None`, but `current_rate_hz()` holds 24 kHz.
         assert_eq!(
             est.observe(TimestampSnapshot {
                 generation: 1,

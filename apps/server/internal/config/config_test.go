@@ -49,7 +49,6 @@ func TestLoadEnvAndFlagPrecedence(t *testing.T) {
 		t.Errorf("MaxUploadBytes = %d, want 1048576", cfg.MaxUploadBytes)
 	}
 
-	// CLI flags override env.
 	cfg2, err := Load([]string{
 		"--listen", "127.0.0.1:7777",
 		"--inbox-dir", "/tmp/custom-inbox",

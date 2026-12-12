@@ -15,9 +15,9 @@ import (
 )
 
 const (
-	SchemaVersion = "1.0"
-	// maxDurationMs is the largest millisecond count representable as time.Duration without int64 overflow.
-	maxDurationMs = math.MaxInt64 / int64(time.Millisecond)
+	SchemaVersion         = "1.0"
+	maxDurationMs         = math.MaxInt64 / int64(time.Millisecond)
+	maxInt64DecimalDigits = 19
 )
 
 var (
@@ -44,7 +44,6 @@ var (
 	}
 )
 
-// ValidationError signals client/input errors (HTTP 400 or inbox .failed/).
 type ValidationError struct {
 	Msg string
 }
@@ -57,7 +56,6 @@ func validationErrorf(format string, args ...any) error {
 	return &ValidationError{Msg: fmt.Sprintf(format, args...)}
 }
 
-// Meta mirrors contracts/ingest-meta.schema.json.
 type Meta struct {
 	SchemaVersion   string   `json:"schema_version"`
 	SessionClientID string   `json:"session_client_id,omitempty"`
@@ -99,9 +97,7 @@ type rawMeta struct {
 	Tags            []string     `json:"tags,omitempty"`
 }
 
-// schemaInt and schemaInt64 implement JSON Schema Draft 2020-12 integer parsing,
-// accepting mathematically integral JSON numbers (e.g. 8000, 8000.0, 8e3) while
-// rejecting fractional numbers, non-number tokens, and overflow.
+// JSON Schema Draft 2020-12 integers accept integral floats/exponents (e.g. 8000.0, 8e3).
 type schemaInt int
 type schemaInt64 int64
 
@@ -163,13 +159,11 @@ func parseSchemaInt64(raw string) (int64, error) {
 	intPart, fracPart, _ := strings.Cut(mantissa, ".")
 	digits := intPart + fracPart
 
-	// Check for zero before computing scale so huge exponents on 0 (e.g. 0e999) succeed.
 	digits = strings.TrimLeft(digits, "0")
 	if digits == "" {
 		return 0, nil
 	}
 
-	// Guard against int64 underflow on exp - len(fracPart).
 	fracLen := int64(len(fracPart))
 	if exp < math.MinInt64+fracLen {
 		return 0, fmt.Errorf("JSON number %q is not an integer", raw)
@@ -187,8 +181,7 @@ func parseSchemaInt64(raw string) (int64, error) {
 	if scale < 0 {
 		return 0, fmt.Errorf("JSON number %q is not an integer", raw)
 	}
-	// int64 has at most 19 decimal digits.
-	if scale > 19 || int64(len(digits))+scale > 19 {
+	if scale > maxInt64DecimalDigits || int64(len(digits))+scale > maxInt64DecimalDigits {
 		return 0, fmt.Errorf("JSON integer %q out of range", raw)
 	}
 
@@ -245,8 +238,6 @@ func (m Meta) EffectiveDurationMs() int64 {
 	return *m.DurationMs
 }
 
-// ParseAndValidateMeta strictly decodes and validates meta JSON against
-// contracts/ingest-meta.schema.json (including additionalProperties: false and no nulls).
 func ParseAndValidateMeta(raw []byte) (Meta, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -299,8 +290,6 @@ func ParseAndValidateMeta(raw []byte) (Meta, error) {
 	return m, nil
 }
 
-// rejectNonObjectOrNulls ensures the payload is a single JSON object containing
-// no JSON null values (since none of the schema properties permit null).
 func rejectNonObjectOrNulls(raw []byte) error {
 	dec := jsontext.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.ReadToken()
@@ -389,9 +378,7 @@ func (m Meta) Validate() error {
 	return nil
 }
 
-// parseStrictRFC3339 enforces RFC 3339 section 5.6 date-time syntax strictly,
-// rejecting non-RFC forms that Go's time.Parse accepts (e.g. comma decimals,
-// out-of-range timezone offsets like +24:00 or +01:60, or single-digit fields).
+// Strict RFC 3339 check because Go's time.Parse accepts comma decimals and out-of-range offsets (go.dev/issue/54580).
 func parseStrictRFC3339(s string) (time.Time, error) {
 	if len(s) < 20 {
 		return time.Time{}, errors.New("timestamp too short")

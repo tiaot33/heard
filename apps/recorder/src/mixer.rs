@@ -1174,13 +1174,11 @@ mod tests {
         aligner.anchor(t0, 0);
         assert!(aligner.is_anchored());
 
-        // 400 ms elapsed, 0 frames written -> under 500 ms threshold, no pad yet
         assert_eq!(
             aligner.evaluate(t0 + Duration::from_millis(400), 0),
             WallClockAction::Aligned
         );
 
-        // 600 ms elapsed, 0 frames written -> exceeds 500 ms threshold -> pads 28,800 frames
         let action = aligner.evaluate(t0 + Duration::from_millis(600), 0);
         match action {
             WallClockAction::PadSilence { frames, lag_ms } => {
@@ -1192,13 +1190,11 @@ mod tests {
         assert_eq!(aligner.zero_filled_frames(), 28_800);
         assert_eq!(aligner.reanchor_count(), 0);
 
-        // After writing those 28,800 frames, aligned again at 650 ms with 31,200 frames
         assert_eq!(
             aligner.evaluate(t0 + Duration::from_millis(650), 31_200),
             WallClockAction::Aligned
         );
 
-        // System sleeps for 12 seconds -> must re-anchor instead of dumping zeros!
         let wake_t = t0 + Duration::from_secs(13);
         let wake_action = aligner.evaluate(wake_t, 31_200);
         match wake_action {
@@ -1210,7 +1206,6 @@ mod tests {
         assert_eq!(aligner.reanchor_count(), 1);
         assert_eq!(aligner.zero_filled_frames(), 28_800);
 
-        // After re-anchor, another 700 ms lag pads only 700 ms (33,600 frames), not 13 s!
         let post_wake = aligner.evaluate(wake_t + Duration::from_millis(700), 31_200);
         match post_wake {
             WallClockAction::PadSilence { frames, lag_ms } => {
@@ -1234,7 +1229,6 @@ mod tests {
             AudioMixerHandle::spawn(path.clone(), cfg, mic_rx, sys_rx, Arc::clone(&armed))
                 .unwrap();
 
-        // While disarmed, wall clock must not anchor or emit silence.
         thread::sleep(Duration::from_millis(120));
         armed.store(true, Ordering::Release);
         let started = Instant::now();
@@ -1328,14 +1322,12 @@ mod tests {
         let cfg = MixerConfig::new(48_000, 48_000, 48_000);
         let handle = AudioMixerHandle::spawn(path.clone(), cfg, mic_rx, sys_rx, armed).unwrap();
 
-        // First 0.25 s at 48 kHz
         let mic_part1 = sine_wave(440.0, 48_000, 12_000, 0.4);
         let sys_part1 = sine_wave(660.0, 48_000, 12_000, 0.4);
         assert_eq!(mic_tx.push_slice(&mic_part1), 12_000);
         assert_eq!(sys_tx.push_slice(&sys_part1), 12_000);
         thread::sleep(Duration::from_millis(30));
 
-        // Switch sys input rate to 24 kHz (AirPods HFP) for next 0.25 s
         handle.set_sys_input_rate_hz_at(12_000, 24_000.0);
         thread::sleep(Duration::from_millis(20));
 
@@ -1462,7 +1454,6 @@ mod tests {
 
     #[test]
     fn resampler_pre_gap_tail_flushes_immediately_instead_of_replaying_across_silence() {
-        // Case A: 100 ms of 24 kHz Tap followed by 1000 ms of mic-only.
         let path_a = temp_wav_path("pre-gap-tail-tap-only");
         let (mut mic_tx, mic_rx) = create_ring_buffer(65_536);
         let (mut sys_tx, sys_rx) = create_ring_buffer(65_536);
@@ -1485,7 +1476,6 @@ mod tests {
         assert!(active_first_120ms >= 4_600, "got {active_first_120ms}");
         assert_eq!(active_beyond_500ms, 0, "tail leaked after silence");
 
-        // Case B: both tracks push 100 ms then pause past wall-clock lag threshold before stop.
         let path_b = temp_wav_path("pre-gap-tail-dual-gap");
         let (mut mic_tx, mic_rx) = create_ring_buffer(65_536);
         let (mut sys_tx, sys_rx) = create_ring_buffer(65_536);
@@ -1519,14 +1509,13 @@ mod tests {
         let handle = AudioMixerHandle::spawn(path.clone(), cfg, mic_rx, sys_rx, armed).unwrap();
 
         let started = Instant::now();
-        let pos = vec![0.4_f32; 2_400]; // 50 ms
+        let pos = vec![0.4_f32; 2_400];
         assert_eq!(mic_tx.push_slice(&pos), 2_400);
         assert_eq!(sys_tx.push_slice(&pos), 2_400);
 
-        // Pause ~320 ms: crosses 150 ms threshold once (~200 ms), leaving ~120 ms residual gap.
         thread::sleep(Duration::from_millis(320));
         let resumed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let neg = vec![-0.4_f32; 2_400]; // 50 ms
+        let neg = vec![-0.4_f32; 2_400];
         assert_eq!(mic_tx.push_slice(&neg), 2_400);
         assert_eq!(sys_tx.push_slice(&neg), 2_400);
         thread::sleep(Duration::from_millis(25));
@@ -1562,19 +1551,16 @@ mod tests {
         let cfg = MixerConfig::new(48_000, 48_000, 48_000);
         let handle = AudioMixerHandle::spawn(path.clone(), cfg, mic_rx, sys_rx, armed).unwrap();
 
-        // 200 ms both tracks active (9,600 frames).
         let quiet = vec![0.02_f32; 9_600];
         assert_eq!(mic_tx.push_slice(&quiet), 9_600);
         assert_eq!(sys_tx.push_slice(&quiet), 9_600);
         thread::sleep(Duration::from_millis(20));
 
-        // 300 ms Tap stall while mic keeps pushing (> 100 ms max_skew_frames).
         for _ in 0..6 {
             assert_eq!(mic_tx.push_slice(&vec![0.02_f32; 2_400]), 2_400);
             thread::sleep(Duration::from_millis(12));
         }
 
-        // Simultaneous post-recovery impulse on both tracks.
         let mut post = vec![0.02_f32; 9_600];
         for sample in &mut post[4_800..4_864] {
             *sample = 0.9;

@@ -121,28 +121,50 @@ pub struct TrackMetricsSnapshot {
     pub latency: LatencySnapshot,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActivityLevels {
+    pub peak: f32,
+    pub rms: f32,
+}
+
+struct AtomicUnitLevel(AtomicU32);
+
+impl AtomicUnitLevel {
+    fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    #[inline]
+    fn record_max(&self, val: f32) {
+        let clamped = if val.is_finite() && val > 0.0 {
+            val.min(1.0)
+        } else {
+            0.0
+        };
+        let bits = clamped.to_bits();
+        if bits > 0 {
+            self.0.fetch_max(bits, Ordering::Relaxed);
+        }
+    }
+
+    fn take(&self) -> f32 {
+        f32::from_bits(self.0.swap(0, Ordering::AcqRel))
+    }
+}
+
 pub struct TrackMetrics {
     callbacks: AtomicU64,
     samples_pushed: AtomicU64,
     samples_dropped: AtomicU64,
     nonzero_samples: AtomicU64,
-    peak_since_poll_bits: AtomicU32,
-    rms_since_poll_bits: AtomicU32,
+    peak_since_poll: AtomicUnitLevel,
+    rms_since_poll: AtomicUnitLevel,
     latency: CallbackLatencyStats,
 }
 
 impl Default for TrackMetrics {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[inline]
-fn sanitize_level(val: f32) -> f32 {
-    if val.is_finite() && val > 0.0 {
-        val.min(1.0)
-    } else {
-        0.0
     }
 }
 
@@ -153,8 +175,8 @@ impl TrackMetrics {
             samples_pushed: AtomicU64::new(0),
             samples_dropped: AtomicU64::new(0),
             nonzero_samples: AtomicU64::new(0),
-            peak_since_poll_bits: AtomicU32::new(0),
-            rms_since_poll_bits: AtomicU32::new(0),
+            peak_since_poll: AtomicUnitLevel::new(),
+            rms_since_poll: AtomicUnitLevel::new(),
             latency: CallbackLatencyStats::new(),
         }
     }
@@ -187,25 +209,16 @@ impl TrackMetrics {
             self.nonzero_samples
                 .fetch_add(nonzero as u64, Ordering::Relaxed);
         }
-        // Non-negative finite f32 bit patterns preserve total order as u32.
-        let peak_bits = sanitize_level(peak).to_bits();
-        if peak_bits > 0 {
-            self.peak_since_poll_bits
-                .fetch_max(peak_bits, Ordering::Relaxed);
-        }
-        let rms_bits = sanitize_level(rms).to_bits();
-        if rms_bits > 0 {
-            self.rms_since_poll_bits
-                .fetch_max(rms_bits, Ordering::Relaxed);
-        }
+        self.peak_since_poll.record_max(peak);
+        self.rms_since_poll.record_max(rms);
         self.latency.record_us(elapsed_us);
     }
 
-    /// Returns `(max_peak, max_rms)` observed since the previous call and resets both.
-    pub fn take_activity_levels(&self) -> (f32, f32) {
-        let peak = f32::from_bits(self.peak_since_poll_bits.swap(0, Ordering::AcqRel));
-        let rms = f32::from_bits(self.rms_since_poll_bits.swap(0, Ordering::AcqRel));
-        (peak, rms)
+    pub fn take_activity_levels(&self) -> ActivityLevels {
+        ActivityLevels {
+            peak: self.peak_since_poll.take(),
+            rms: self.rms_since_poll.take(),
+        }
     }
 
     pub fn snapshot(&self) -> TrackMetricsSnapshot {
@@ -270,9 +283,15 @@ mod tests {
         metrics.record_callback_with_level(128, 0, 128, 0.25, 0.10, 12);
         metrics.record_callback_with_level(128, 0, 0, f32::NAN, -0.5, 8);
 
-        let (peak, rms) = metrics.take_activity_levels();
-        assert!((peak - 0.25).abs() < 1e-6);
-        assert!((rms - 0.10).abs() < 1e-6);
-        assert_eq!(metrics.take_activity_levels(), (0.0, 0.0));
+        let levels = metrics.take_activity_levels();
+        assert!((levels.peak - 0.25).abs() < 1e-6);
+        assert!((levels.rms - 0.10).abs() < 1e-6);
+        assert_eq!(
+            metrics.take_activity_levels(),
+            ActivityLevels {
+                peak: 0.0,
+                rms: 0.0
+            }
+        );
     }
 }

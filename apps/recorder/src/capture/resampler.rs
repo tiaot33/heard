@@ -504,28 +504,22 @@ mod tests {
         let mut resampler = MonoResampler::new(48_000.0, 48_000.0).unwrap();
         let mut out = VecDeque::new();
 
-        // 0.5 s at 48 kHz (passthrough)
         resampler.push(&sine_wave(440.0, 48_000.0, 24_000, 0.5), &mut out);
         assert_eq!(out.len(), 24_000);
 
-        // Switch to 24 kHz (AirPods HFP) for 0.5 s -> should add ~24,000 output frames
         assert!(resampler.set_input_rate(24_000.0, &mut out).unwrap());
         resampler.push(&sine_wave(440.0, 24_000.0, 12_000, 0.5), &mut out);
 
-        // Small empirical drift adjustment around 24 kHz (in-place ratio ramp)
         assert!(resampler.set_input_rate(24_240.0, &mut out).unwrap());
         resampler.push(&sine_wave(440.0, 24_240.0, 12_120, 0.5), &mut out);
 
-        // Switch to 16 kHz for 0.5 s -> should flush previous and add ~24,000 output frames
         assert!(resampler.set_input_rate(16_000.0, &mut out).unwrap());
         resampler.push(&sine_wave(440.0, 16_000.0, 8_000, 0.5), &mut out);
 
-        // Switch back to 48 kHz passthrough for 0.5 s
         assert!(resampler.set_input_rate(48_000.0, &mut out).unwrap());
         resampler.push(&sine_wave(440.0, 48_000.0, 24_000, 0.5), &mut out);
         resampler.flush(&mut out);
 
-        // Total duration = 2.5 s -> 120,000 frames at 48 kHz
         let total = out.len();
         assert!(
             (119_500..=120_500).contains(&total),
@@ -534,7 +528,6 @@ mod tests {
 
         let samples: Vec<f32> = out.into_iter().collect();
         assert!(samples.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
-        // 440 Hz over 2.5 s = 1100 cycles (no 2x chipmunk speedup)
         let crossings = count_rising_zero_crossings(&samples);
         assert!(
             (1_080..=1_120).contains(&crossings),
@@ -558,7 +551,6 @@ mod tests {
 
         assert_eq!(out.len(), 9_600);
         assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
-        // Verify ignoring invalid dynamic rate updates never panics or alters rate
         assert!(!resampler.set_input_rate(f64::NAN, &mut out).unwrap());
         assert!(!resampler.set_input_rate(-100.0, &mut out).unwrap());
         assert!(!resampler.set_input_rate(1_000_000.0, &mut out).unwrap());
