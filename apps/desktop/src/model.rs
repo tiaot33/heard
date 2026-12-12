@@ -1,6 +1,6 @@
 use heard_recorder::cli::{
     AudioCodec, BlacklistDelta, ConfigPatch, MAX_BLACKLIST_ENTRY_BYTES, MAX_CHUNK_SECS,
-    RecorderConfig, SettingsSaveDelta,
+    RecorderConfig, SettingsSaveDelta, credential_fingerprint,
 };
 use heard_recorder::detect::rules::{
     DEFAULT_ENTERTAINMENT_BLACKLIST, normalize_process_identifier,
@@ -30,11 +30,12 @@ impl fmt::Debug for TokenEditAction {
 }
 
 /// Snapshot of the persisted `config.json` state that a `SettingsDraft` was loaded from.
-/// Used to build minimal `SettingsSaveDelta` patches and detect concurrent credential edits (P1-01).
+/// Used to build minimal `SettingsSaveDelta` patches and detect concurrent credential edits.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsBaseline {
     pub disk_server_url: Option<String>,
     pub disk_auth_token_configured: bool,
+    pub disk_credential_fingerprint: String,
     pub retain_uploaded: bool,
     pub auto_detect: bool,
     pub audio_codec: AudioCodec,
@@ -50,12 +51,14 @@ impl SettingsBaseline {
     pub fn from_config(cfg: &RecorderConfig) -> Self {
         let mut normalized = cfg.clone();
         normalized.normalize();
+        let disk_credential_fingerprint = credential_fingerprint(&normalized);
         Self {
             disk_server_url: normalized.server_url.clone(),
             disk_auth_token_configured: normalized
                 .auth_token
                 .as_deref()
                 .is_some_and(|t| !t.trim().is_empty()),
+            disk_credential_fingerprint,
             retain_uploaded: normalized.retain_uploaded,
             auto_detect: normalized.auto_detect,
             audio_codec: normalized.audio_codec,
@@ -222,8 +225,7 @@ impl SettingsDraft {
     }
 
     /// Computes a minimal validated `SettingsSaveDelta` against `baseline` so untouched fields
-    /// (including credentials revoked/changed externally via CLI or startup CLI/env overrides)
-    /// are never clobbered or resurrected (P1-01, P1-02, P2-06, P2-21, P3-26).
+    /// (including externally modified credentials or startup CLI/env overrides) are never clobbered.
     pub fn build_save_delta(
         &self,
         baseline: &SettingsBaseline,
@@ -248,7 +250,6 @@ impl SettingsDraft {
             .parse::<f64>()
             .map_err(|_| "End grace seconds must be a positive number".to_owned())?;
 
-        // Only emit URL changes when the user actually changed the Server URL field (P2-06).
         let url_trimmed = self.server_url.trim();
         let new_url = if url_trimmed.is_empty() {
             None
@@ -260,13 +261,10 @@ impl SettingsDraft {
         } else if let Some(u) = new_url {
             (Some(u), false)
         } else {
-            // Only explicitly clear URL if it was previously configured on disk.
             (None, baseline.disk_server_url.is_some())
         };
 
         let (auth_token, clear_auth_token) = if clear_server_url {
-            // Clearing a previously configured server_url automatically clears its token;
-            // reject if the user simultaneously typed a brand new token while clearing the URL.
             match self.token_action() {
                 TokenEditAction::SetNew(_) => {
                     return Err(
@@ -284,6 +282,9 @@ impl SettingsDraft {
             }
         };
 
+        let grace_changed = self.end_grace_secs.trim() != format_grace_secs(baseline.end_grace_secs)
+            && end_grace_secs.to_bits() != baseline.end_grace_secs.to_bits();
+
         let patch = ConfigPatch {
             server_url,
             clear_server_url,
@@ -293,15 +294,12 @@ impl SettingsDraft {
                 .then_some(self.retain_uploaded),
             auto_detect: (self.auto_detect != baseline.auto_detect).then_some(self.auto_detect),
             preroll_secs: (preroll_secs != baseline.preroll_secs).then_some(preroll_secs),
-            end_grace_secs: ((end_grace_secs - baseline.end_grace_secs).abs() > 1e-9)
-                .then_some(end_grace_secs),
+            end_grace_secs: grace_changed.then_some(end_grace_secs),
             chunk_secs: (chunk_secs != baseline.chunk_secs).then_some(chunk_secs),
             audio_codec: (self.audio_codec != baseline.audio_codec).then_some(self.audio_codec),
         };
         patch.validate().map_err(|e| e.to_string())?;
 
-        // Validate current parsed values even when unchanged if baseline was out-of-range,
-        // and enforce the URL-change + reused-token guard immediately inline in the UI.
         let mut preview = RecorderConfig {
             server_url: baseline.disk_server_url.clone(),
             auth_token: baseline
@@ -349,8 +347,7 @@ impl SettingsDraft {
                 removed_apps,
                 use_default_blacklist,
             },
-            expected_disk_server_url: Some(baseline.disk_server_url.clone()),
-            expected_disk_auth_token_configured: Some(baseline.disk_auth_token_configured),
+            expected_credential_fingerprint: Some(baseline.disk_credential_fingerprint.clone()),
         })
     }
 
@@ -370,11 +367,244 @@ impl SettingsDraft {
     }
 }
 
+/// Lossless display formatting for `end_grace_secs`: integers omit `.0`, while non-integers
+/// preserve full `f64` round-trip precision so untouched fields never appear dirty or drift.
 fn format_grace_secs(val: f64) -> String {
-    if (val.fract()).abs() < 1e-6 {
+    if val.fract() == 0.0 {
         format!("{val:.0}")
     } else {
         format!("{val}")
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FieldRevisions {
+    pub server_url: u64,
+    pub auth_token: u64,
+    pub retain_uploaded: u64,
+    pub auto_detect: u64,
+    pub audio_codec: u64,
+    pub preroll_secs: u64,
+    pub end_grace_secs: u64,
+    pub chunk_secs: u64,
+    pub use_default_blacklist: u64,
+    pub custom_blacklist: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingSave {
+    seq: u64,
+    submitted_revs: FieldRevisions,
+    post_submit_bl_added: BTreeSet<String>,
+    post_submit_bl_removed: BTreeSet<String>,
+}
+
+/// Manages the Settings baseline, editable draft, per-field revision counters, and in-flight
+/// save receipts so out-of-order saves never resurrect consumed credentials or clobber CLI edits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingsFormState {
+    pub baseline: SettingsBaseline,
+    pub draft: SettingsDraft,
+    revs: FieldRevisions,
+    pending_saves: Vec<PendingSave>,
+    next_save_seq: u64,
+    applied_save_seq: u64,
+}
+
+impl SettingsFormState {
+    pub fn from_load_result(res: anyhow::Result<RecorderConfig>) -> Self {
+        let (baseline, draft) = SettingsBaseline::from_load_result(res);
+        Self {
+            baseline,
+            draft,
+            revs: FieldRevisions::default(),
+            pending_saves: Vec::new(),
+            next_save_seq: 0,
+            applied_save_seq: 0,
+        }
+    }
+
+    pub fn reload_from_disk(&mut self, res: anyhow::Result<RecorderConfig>) {
+        let (baseline, draft) = SettingsBaseline::from_load_result(res);
+        self.baseline = baseline;
+        self.draft = draft;
+        self.pending_saves.clear();
+        self.applied_save_seq = self.next_save_seq;
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.draft.is_dirty(&self.baseline)
+    }
+
+    pub fn sync_auto_detect(&mut self, enabled: bool) {
+        self.baseline.auto_detect = enabled;
+        self.draft.auto_detect = enabled;
+    }
+
+    pub fn edit_server_url(&mut self, next: String) {
+        self.draft.server_url = next;
+        self.revs.server_url = self.revs.server_url.wrapping_add(1);
+    }
+
+    pub fn edit_auth_token_input(&mut self, next: String) {
+        let has_token = !next.trim().is_empty();
+        self.draft.auth_token_input = next;
+        if has_token {
+            self.draft.clear_auth_token = false;
+        }
+        self.revs.auth_token = self.revs.auth_token.wrapping_add(1);
+    }
+
+    pub fn toggle_clear_auth_token(&mut self) {
+        self.draft.clear_auth_token = !self.draft.clear_auth_token;
+        self.revs.auth_token = self.revs.auth_token.wrapping_add(1);
+    }
+
+    pub fn clear_ephemeral_token_edits(&mut self) {
+        self.draft.auth_token_input.clear();
+        self.draft.clear_auth_token = false;
+    }
+
+    pub fn edit_retain_uploaded(&mut self, next: bool) {
+        self.draft.retain_uploaded = next;
+        self.revs.retain_uploaded = self.revs.retain_uploaded.wrapping_add(1);
+    }
+
+    pub fn edit_auto_detect(&mut self, next: bool) {
+        self.draft.auto_detect = next;
+        self.revs.auto_detect = self.revs.auto_detect.wrapping_add(1);
+    }
+
+    pub fn edit_audio_codec(&mut self, next: AudioCodec) {
+        self.draft.audio_codec = next;
+        self.revs.audio_codec = self.revs.audio_codec.wrapping_add(1);
+    }
+
+    pub fn edit_preroll_secs(&mut self, next: String) {
+        self.draft.preroll_secs = next;
+        self.revs.preroll_secs = self.revs.preroll_secs.wrapping_add(1);
+    }
+
+    pub fn edit_end_grace_secs(&mut self, next: String) {
+        self.draft.end_grace_secs = next;
+        self.revs.end_grace_secs = self.revs.end_grace_secs.wrapping_add(1);
+    }
+
+    pub fn edit_chunk_secs(&mut self, next: String) {
+        self.draft.chunk_secs = next;
+        self.revs.chunk_secs = self.revs.chunk_secs.wrapping_add(1);
+    }
+
+    pub fn edit_use_default_blacklist(&mut self, next: bool) {
+        self.draft.use_default_blacklist = next;
+        self.revs.use_default_blacklist = self.revs.use_default_blacklist.wrapping_add(1);
+    }
+
+    pub fn edit_blacklist_input(&mut self, next: String) {
+        self.draft.blacklist_input = next;
+    }
+
+    pub fn add_blacklist_entry(&mut self) -> Result<Option<String>, String> {
+        let added = self.draft.add_blacklist_entry()?;
+        if let Some(ref app) = added {
+            self.revs.custom_blacklist = self.revs.custom_blacklist.wrapping_add(1);
+            for pending in &mut self.pending_saves {
+                pending.post_submit_bl_removed.remove(app);
+                pending.post_submit_bl_added.insert(app.clone());
+            }
+        }
+        Ok(added)
+    }
+
+    pub fn remove_blacklist_entry(&mut self, app: &str) -> bool {
+        let removed = self.draft.remove_blacklist_entry(app);
+        if removed {
+            let norm = normalize_process_identifier(app);
+            self.revs.custom_blacklist = self.revs.custom_blacklist.wrapping_add(1);
+            for pending in &mut self.pending_saves {
+                pending.post_submit_bl_added.remove(&norm);
+                pending.post_submit_bl_removed.insert(norm.clone());
+            }
+        }
+        removed
+    }
+
+    pub fn begin_save(&mut self) -> Result<(u64, SettingsSaveDelta), String> {
+        let delta = self.draft.build_save_delta(&self.baseline)?;
+        self.next_save_seq = self.next_save_seq.wrapping_add(1);
+        let seq = self.next_save_seq;
+        self.pending_saves.push(PendingSave {
+            seq,
+            submitted_revs: self.revs.clone(),
+            post_submit_bl_added: BTreeSet::new(),
+            post_submit_bl_removed: BTreeSet::new(),
+        });
+        Ok((seq, delta))
+    }
+
+    pub fn discard_failed_save(&mut self, seq: u64) {
+        self.pending_saves.retain(|p| p.seq != seq);
+    }
+
+    /// Reconciles an asynchronous save receipt against fresh disk state:
+    /// - Stale receipts (`seq <= applied_save_seq`) are ignored.
+    /// - Consumed fields (including submitted token edits) reset to the latest disk state.
+    /// - Only fields genuinely edited *after* `seq` was submitted are replayed onto the fresh draft.
+    pub fn apply_save_done(&mut self, seq: u64, disk_res: anyhow::Result<RecorderConfig>) {
+        if seq <= self.applied_save_seq {
+            return;
+        }
+        let Some(pos) = self.pending_saves.iter().position(|p| p.seq == seq) else {
+            return;
+        };
+        let pending = self.pending_saves[pos].clone();
+        self.pending_saves.retain(|p| p.seq > seq);
+        self.applied_save_seq = seq;
+
+        let (new_baseline, mut merged_draft) = SettingsBaseline::from_load_result(disk_res);
+
+        if self.revs.server_url != pending.submitted_revs.server_url {
+            merged_draft.server_url = self.draft.server_url.clone();
+        }
+        if self.revs.auth_token != pending.submitted_revs.auth_token {
+            merged_draft.auth_token_input = self.draft.auth_token_input.clone();
+            merged_draft.clear_auth_token = self.draft.clear_auth_token;
+        }
+        if self.revs.retain_uploaded != pending.submitted_revs.retain_uploaded {
+            merged_draft.retain_uploaded = self.draft.retain_uploaded;
+        }
+        if self.revs.auto_detect != pending.submitted_revs.auto_detect {
+            merged_draft.auto_detect = self.draft.auto_detect;
+        }
+        if self.revs.audio_codec != pending.submitted_revs.audio_codec {
+            merged_draft.audio_codec = self.draft.audio_codec;
+        }
+        if self.revs.preroll_secs != pending.submitted_revs.preroll_secs {
+            merged_draft.preroll_secs = self.draft.preroll_secs.clone();
+        }
+        if self.revs.end_grace_secs != pending.submitted_revs.end_grace_secs {
+            merged_draft.end_grace_secs = self.draft.end_grace_secs.clone();
+        }
+        if self.revs.chunk_secs != pending.submitted_revs.chunk_secs {
+            merged_draft.chunk_secs = self.draft.chunk_secs.clone();
+        }
+        if self.revs.use_default_blacklist != pending.submitted_revs.use_default_blacklist {
+            merged_draft.use_default_blacklist = self.draft.use_default_blacklist;
+        }
+        if !pending.post_submit_bl_added.is_empty() || !pending.post_submit_bl_removed.is_empty() {
+            let mut set: BTreeSet<String> = merged_draft.custom_blacklist.into_iter().collect();
+            for app in &pending.post_submit_bl_removed {
+                set.remove(app);
+            }
+            for app in &pending.post_submit_bl_added {
+                set.insert(app.clone());
+            }
+            merged_draft.custom_blacklist = set.into_iter().collect();
+        }
+        merged_draft.blacklist_input = self.draft.blacklist_input.clone();
+
+        self.baseline = new_baseline;
+        self.draft = merged_draft;
     }
 }
 
@@ -414,10 +644,8 @@ pub enum StatusTone {
     Warning,
 }
 
-/// Structural memoization key for `set_tray(...)` (P1-03).
-/// On Windows, `elapsed_whole_secs` is always `None` so Win32 `HMENU` IDs and callbacks
-/// are NEVER churned while recording (preventing dropped Stop/Quit clicks in open popup menus).
-/// On macOS, `elapsed_whole_secs` changes at most once per second while recording.
+/// Structural deduplication key for macOS `set_tray(...)` updates.
+/// Used inside `computed(...)` so unchanged ticks never trigger reactive `effect` cleanup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayRenderKey {
     pub state: String,
@@ -529,7 +757,6 @@ impl TrayPresentation {
         let elapsed = format_elapsed_mmss(status.recording_duration_sec);
         let top_alert = primary_alert(&status.alerts);
 
-        // Keep critical alerts visually surfaced even during active recording (P2-12).
         let title_runs = if is_recording {
             if is_windows {
                 if top_alert.is_some() {
@@ -565,25 +792,15 @@ impl TrayPresentation {
             vec![("heard".to_owned(), None)]
         };
 
-        // On Windows, omit ticking MM:SS from tray menu/tooltip so Win32 HMENU stays stable (P1-03).
         let status_menu_label = if is_recording {
             let rec_prefix = if state == "recovering_tap" {
                 "Recovering"
             } else {
                 "REC"
             };
-            if is_windows {
-                match status.active_meeting_app.as_deref() {
-                    Some(app) if !app.is_empty() => format!("Status: ● {rec_prefix} · {app}"),
-                    _ => format!("Status: ● {rec_prefix}"),
-                }
-            } else {
-                match status.active_meeting_app.as_deref() {
-                    Some(app) if !app.is_empty() => {
-                        format!("Status: ● {rec_prefix} {elapsed} · {app}")
-                    }
-                    _ => format!("Status: ● {rec_prefix} {elapsed}"),
-                }
+            match status.active_meeting_app.as_deref() {
+                Some(app) if !app.is_empty() => format!("Status: ● {rec_prefix} {elapsed} · {app}"),
+                _ => format!("Status: ● {rec_prefix} {elapsed}"),
             }
         } else if is_standby {
             "Status: Standby (Auto-Detect)".to_owned()
@@ -619,7 +836,6 @@ impl TrayPresentation {
         }
         let tooltip = tooltip_parts.join(" | ");
 
-        // Settings header badge always shows live elapsed MM:SS on all OSes (inside Settings UI).
         let (badge_text, badge_tone) = if is_recording {
             let label = match status.active_meeting_app.as_deref() {
                 Some(app) if !app.is_empty() => format!("● REC {elapsed} · {app}"),
@@ -720,8 +936,103 @@ mod tests {
     }
 
     #[test]
+    fn late_save_done_receipt_consumes_submitted_token_and_preserves_cli_revocation() {
+        let initial = RecorderConfig {
+            server_url: Some("http://127.0.0.1:19001".to_owned()),
+            auth_token: Some("old-tok".to_owned()),
+            preroll_secs: 10,
+            ..RecorderConfig::default()
+        };
+        let mut form = SettingsFormState::from_load_result(Ok(initial));
+
+        // User submits a new token.
+        form.edit_auth_token_input("submitted-tok".to_owned());
+        let (seq1, delta1) = form.begin_save().unwrap();
+        assert_eq!(delta1.patch.auth_token.as_deref(), Some("submitted-tok"));
+
+        // Before save_done(seq1) arrives, user edits preroll_secs while CLI revokes token on disk.
+        form.edit_preroll_secs("12".to_owned());
+        let cli_revoked_disk = RecorderConfig {
+            server_url: Some("http://127.0.0.1:19001".to_owned()),
+            auth_token: None,
+            preroll_secs: 10,
+            ..RecorderConfig::default()
+        };
+        form.apply_save_done(seq1, Ok(cli_revoked_disk));
+
+        // Post-submit edit (preroll_secs=12) survives, but submitted token was consumed!
+        assert_eq!(form.draft.preroll_secs, "12");
+        assert!(form.draft.auth_token_input.is_empty());
+        assert!(!form.draft.auth_token_configured);
+
+        // Next save only sends preroll_secs=12 and NEVER resurrects submitted-tok.
+        let (_seq2, delta2) = form.begin_save().unwrap();
+        assert_eq!(delta2.patch.preroll_secs, Some(12));
+        assert_eq!(delta2.patch.auth_token, None);
+        assert!(!delta2.patch.clear_auth_token);
+    }
+
+    #[test]
+    fn late_save_done_receipt_refreshes_cli_edits_without_clobbering_them_on_second_save() {
+        let initial = RecorderConfig {
+            server_url: Some("http://127.0.0.1:19001".to_owned()),
+            auth_token: Some("tok-1".to_owned()),
+            retain_uploaded: false,
+            chunk_secs: 60,
+            ..RecorderConfig::default()
+        };
+        let mut form = SettingsFormState::from_load_result(Ok(initial));
+
+        // First save changes only chunk_secs=70.
+        form.edit_chunk_secs("70".to_owned());
+        let (seq1, _delta1) = form.begin_save().unwrap();
+
+        // While save is in flight, CLI clears URL/token, enables retain_uploaded, adds private app,
+        // and user edits preroll_secs=15.
+        form.edit_preroll_secs("15".to_owned());
+        let disk_after_cli = RecorderConfig {
+            server_url: None,
+            auth_token: None,
+            retain_uploaded: true,
+            chunk_secs: 70,
+            custom_blacklist: vec!["com.example.private".to_owned()],
+            ..RecorderConfig::default()
+        };
+        form.apply_save_done(seq1, Ok(disk_after_cli));
+
+        // Second save only touches preroll_secs=15; URL stays cleared, retain_uploaded stays true,
+        // and CLI's private blacklist entry is preserved.
+        let (_seq2, delta2) = form.begin_save().unwrap();
+        assert_eq!(delta2.patch.preroll_secs, Some(15));
+        assert_eq!(delta2.patch.server_url, None);
+        assert!(!delta2.patch.clear_server_url);
+        assert_eq!(delta2.patch.retain_uploaded, None);
+        assert!(delta2.blacklist.is_empty());
+    }
+
+    #[test]
+    fn fractional_end_grace_secs_roundtrips_without_spurious_dirty_or_patch() {
+        let persisted = RecorderConfig {
+            end_grace_secs: 15.0000005,
+            chunk_secs: 60,
+            ..RecorderConfig::default()
+        };
+        let baseline = SettingsBaseline::from_config(&persisted);
+        let mut draft = SettingsDraft::from_config(&persisted);
+        assert_eq!(draft.end_grace_secs, "15.0000005");
+        assert!(!draft.is_dirty(&baseline));
+
+        draft.chunk_secs = "75".to_owned();
+        let delta = draft.build_save_delta(&baseline).unwrap();
+        assert_eq!(delta.patch.chunk_secs, Some(75));
+        assert_eq!(
+            delta.patch.end_grace_secs, None,
+            "untouched fractional end_grace_secs must not emit a rounded patch"
+        );
+    }
+
+    #[test]
     fn empty_server_url_when_already_unset_preserves_untouched_token_and_allows_new_token() {
-        // P2-06: server_url is unset on disk, auth_token already configured (or user enters new token).
         let persisted = RecorderConfig {
             server_url: None,
             auth_token: Some("pre-existing-token".to_owned()),
@@ -729,7 +1040,6 @@ mod tests {
         };
         let baseline = SettingsBaseline::from_config(&persisted);
 
-        // Editing unrelated field while server_url stays empty must NOT emit clear_server_url!
         let mut draft = SettingsDraft::from_config(&persisted);
         draft.retain_uploaded = true;
         let delta = draft.build_save_delta(&baseline).unwrap();
@@ -737,7 +1047,6 @@ mod tests {
         assert!(!delta.patch.clear_auth_token);
         assert_eq!(delta.patch.auth_token, None);
 
-        // Entering a new token while server_url is unset must NOT be silently dropped!
         let mut token_only = SettingsDraft::from_config(&RecorderConfig::default());
         let empty_base = SettingsBaseline::from_config(&RecorderConfig::default());
         token_only.auth_token_input = "new-staged-token".to_owned();
@@ -822,7 +1131,6 @@ mod tests {
         bad_chunk_zero.chunk_secs = "0".to_owned();
         assert!(bad_chunk_zero.build_save_delta(&baseline).is_err());
 
-        // P2-21: WAV 4 GiB header limit rejects huge chunk_secs (e.g. 86400s).
         let mut bad_chunk_huge = SettingsDraft::from_config(&persisted);
         bad_chunk_huge.chunk_secs = "86400".to_owned();
         assert!(bad_chunk_huge.build_save_delta(&baseline).is_err());
@@ -831,7 +1139,6 @@ mod tests {
         bad_grace.end_grace_secs = "-5".to_owned();
         assert!(bad_grace.build_save_delta(&baseline).is_err());
 
-        // P3-26: Oversized blacklist entry rejected inline.
         let mut bad_bl = SettingsDraft::from_config(&persisted);
         bad_bl.blacklist_input = "a".repeat(MAX_BLACKLIST_ENTRY_BYTES + 1);
         assert!(bad_bl.add_blacklist_entry().is_err());
@@ -875,33 +1182,6 @@ mod tests {
     }
 
     #[test]
-    fn windows_tray_key_and_presentation_stay_stable_across_recording_timer_ticks() {
-        // P1-03 regression test: recording ticks must NOT rebuild Win32 tray HMENU!
-        let mut status = sample_status();
-        status.state = "recording".to_owned();
-        status.active_meeting_app = Some("zoom.exe".to_owned());
-        status.recording_duration_sec = 1.25;
-
-        let key_t1 = TrayRenderKey::from_state(&status, false, None, true);
-        let pres_t1 = TrayPresentation::from_status_for_os(&status, true, None);
-
-        status.recording_duration_sec = 75.75;
-        let key_t2 = TrayRenderKey::from_state(&status, false, None, true);
-        let pres_t2 = TrayPresentation::from_status_for_os(&status, true, None);
-
-        assert_eq!(
-            key_t1, key_t2,
-            "Windows TrayRenderKey must stay identical across recording timer ticks"
-        );
-        assert_eq!(pres_t1.status_menu_label, "Status: ● REC · zoom.exe");
-        assert_eq!(pres_t1.status_menu_label, pres_t2.status_menu_label);
-        assert_eq!(pres_t1.tooltip, pres_t2.tooltip);
-        // Inside Settings UI, badge still reflects live elapsed seconds.
-        assert_eq!(pres_t1.badge_text, "● REC 00:01 · zoom.exe");
-        assert_eq!(pres_t2.badge_text, "● REC 01:15 · zoom.exe");
-    }
-
-    #[test]
     fn macos_tray_key_updates_at_whole_second_granularity_not_250ms_subticks() {
         let mut status = sample_status();
         status.state = "recording".to_owned();
@@ -930,7 +1210,6 @@ mod tests {
             silent_secs: Some(6),
         });
 
-        // P2-12 + P2-14
         let pres = TrayPresentation::from_status_for_os(
             &status,
             false,
@@ -1073,35 +1352,34 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let runtime = RecorderRuntime::spawn(RuntimeStartupArgs::new(dir.clone())).unwrap();
-        let (baseline, mut draft) = SettingsBaseline::from_load_result(RecorderConfig::load(&dir));
-        draft.server_url = "http://127.0.0.1:19876".to_owned();
-        draft.auth_token_input = "desktop-secret-token".to_owned();
-        draft.audio_codec = AudioCodec::OggOpus;
-        draft.retain_uploaded = true;
-        draft.chunk_secs = "45".to_owned();
-        draft.blacklist_input = "com.spotify.client".to_owned();
-        draft.add_blacklist_entry().unwrap();
+        let mut form = SettingsFormState::from_load_result(RecorderConfig::load(&dir));
+        form.edit_server_url("http://127.0.0.1:19876".to_owned());
+        form.edit_auth_token_input("desktop-secret-token".to_owned());
+        form.edit_audio_codec(AudioCodec::OggOpus);
+        form.edit_retain_uploaded(true);
+        form.edit_chunk_secs("45".to_owned());
+        form.edit_blacklist_input("com.spotify.client".to_owned());
+        form.add_blacklist_entry().unwrap();
 
-        let delta = draft.build_save_delta(&baseline).unwrap();
+        let (seq1, delta) = form.begin_save().unwrap();
         let saved_snap = runtime.apply_settings_delta(delta).unwrap();
+        form.apply_save_done(seq1, RecorderConfig::load(&dir));
         assert_eq!(saved_snap.audio_codec, AudioCodec::OggOpus);
         assert!(saved_snap.auth_token_configured);
         assert!(saved_snap.retain_uploaded);
         assert_eq!(saved_snap.chunk_secs, 45);
         assert_eq!(saved_snap.custom_blacklist, vec!["com.spotify.client"]);
 
-        // Reopen draft from disk: token stays configured and untouched save preserves it.
-        let (baseline2, mut reopened) =
-            SettingsBaseline::from_load_result(RecorderConfig::load(&dir));
-        assert!(reopened.auth_token_configured);
-        assert_eq!(reopened.server_url, "http://127.0.0.1:19876");
-        assert_eq!(reopened.audio_codec, AudioCodec::OggOpus);
-        assert!(reopened.retain_uploaded);
-        assert_eq!(reopened.chunk_secs, "45");
-        assert_eq!(reopened.custom_blacklist, vec!["com.spotify.client"]);
+        let mut reopened = SettingsFormState::from_load_result(RecorderConfig::load(&dir));
+        assert!(reopened.draft.auth_token_configured);
+        assert_eq!(reopened.draft.server_url, "http://127.0.0.1:19876");
+        assert_eq!(reopened.draft.audio_codec, AudioCodec::OggOpus);
+        assert!(reopened.draft.retain_uploaded);
+        assert_eq!(reopened.draft.chunk_secs, "45");
+        assert_eq!(reopened.draft.custom_blacklist, vec!["com.spotify.client"]);
 
-        reopened.chunk_secs = "60".to_owned();
-        let delta2 = reopened.build_save_delta(&baseline2).unwrap();
+        reopened.edit_chunk_secs("60".to_owned());
+        let (_seq2, delta2) = reopened.begin_save().unwrap();
         runtime.apply_settings_delta(delta2).unwrap();
         let disk_after = RecorderConfig::load(&dir).unwrap();
         assert_eq!(

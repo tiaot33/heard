@@ -4,7 +4,7 @@ use nsh_engine::{HostChannel, JsonValue};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,15 +35,36 @@ impl Default for HarnessTelemetry {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SocketIdentity {
+    dev: u64,
+    ino: u64,
+}
+
 pub struct HarnessGuard {
     sock_path: PathBuf,
+    identity: SocketIdentity,
     stop: Arc<AtomicBool>,
+    join_handle: Option<thread::JoinHandle<()>>,
+}
+
+fn remove_owned_socket(sock_path: &Path, identity: SocketIdentity) {
+    if let Ok(meta) = fs::symlink_metadata(sock_path)
+        && meta.file_type().is_socket()
+        && meta.dev() == identity.dev
+        && meta.ino() == identity.ino
+    {
+        let _ = fs::remove_file(sock_path);
+    }
 }
 
 impl Drop for HarnessGuard {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let _ = fs::remove_file(&self.sock_path);
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+        remove_owned_socket(&self.sock_path, self.identity);
     }
 }
 
@@ -77,14 +98,18 @@ fn verify_peer_same_uid(stream: &UnixStream) -> bool {
     }
 }
 
-fn prepare_private_socket_path(sock_path: &Path) -> Result<(), String> {
-    if let Some(parent) = sock_path.parent() {
+fn prepare_socket_path(sock_path: &Path) -> Result<(), String> {
+    if let Some(parent) = sock_path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        // Only apply 0700 mode when creating a brand-new parent directory; never mutate
+        // permissions of an existing directory owned by the caller or system (e.g. /tmp).
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
         builder
             .create(parent)
             .map_err(|e| format!("failed to create harness socket dir: {e}"))?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
 
     match fs::symlink_metadata(sock_path) {
@@ -131,7 +156,7 @@ pub fn spawn_harness_socket(
     runtime: RecorderRuntimeHandle,
     telemetry: Arc<HarnessTelemetry>,
 ) -> Option<HarnessGuard> {
-    if let Err(err) = prepare_private_socket_path(&sock_path) {
+    if let Err(err) = prepare_socket_path(&sock_path) {
         eprintln!("heard-desktop: {err}");
         return None;
     }
@@ -147,13 +172,19 @@ pub fn spawn_harness_socket(
         }
     };
     let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+    let identity = match fs::symlink_metadata(&sock_path) {
+        Ok(meta) => SocketIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
+        Err(_) => return None,
+    };
     let _ = listener.set_nonblocking(true);
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
-    let sock_for_cleanup = sock_path.clone();
 
-    let _ = thread::Builder::new()
+    let join_handle = thread::Builder::new()
         .name("heard-desktop-harness".to_owned())
         .spawn(move || {
             while !stop_bg.load(Ordering::Acquire) {
@@ -244,10 +275,15 @@ pub fn spawn_harness_socket(
                     Err(_) => break,
                 }
             }
-            let _ = fs::remove_file(&sock_for_cleanup);
-        });
+        })
+        .ok();
 
-    Some(HarnessGuard { sock_path, stop })
+    Some(HarnessGuard {
+        sock_path,
+        identity,
+        stop,
+        join_handle,
+    })
 }
 
 #[cfg(test)]
@@ -255,16 +291,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn harness_refuses_to_overwrite_existing_regular_file() {
+    fn harness_preserves_existing_parent_dir_mode_and_refuses_non_socket_delete() {
         let dir = std::env::temp_dir().join(format!("hd-harn-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
         let regular = dir.join("not-a-socket.txt");
         fs::write(&regular, "keep-me").unwrap();
-
-        let err = prepare_private_socket_path(&regular).unwrap_err();
+        let err = prepare_socket_path(&regular).unwrap_err();
         assert!(err.contains("refusing to overwrite non-socket"));
         assert_eq!(fs::read_to_string(&regular).unwrap(), "keep-me");
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "existing parent dir permissions must not be changed"
+        );
+
+        // Bind a real socket, replace it with a regular file, and confirm cleanup skips it.
+        let sock = dir.join("test.sock");
+        prepare_socket_path(&sock).unwrap();
+        let listener = UnixListener::bind(&sock).unwrap();
+        let meta = fs::symlink_metadata(&sock).unwrap();
+        let identity = SocketIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        drop(listener);
+        fs::remove_file(&sock).unwrap();
+        fs::write(&sock, "replaced-regular-file").unwrap();
+
+        remove_owned_socket(&sock, identity);
+        assert_eq!(
+            fs::read_to_string(&sock).unwrap(),
+            "replaced-regular-file",
+            "cleanup must not delete a non-socket file that replaced the socket"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
