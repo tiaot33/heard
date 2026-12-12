@@ -1,6 +1,6 @@
 # 桌面端托盘与配置界面架构决策记录（ADR）
 
-> **状态**：待操作者审批（Issue #8，Review-gated，审批通过后解锁 Issue #9）
+> **状态**：已批准 **方案 D（`longbridge/nsh` 0.9.0 纯 Rust，`default-features = false`）**（Issue #8 完成，已解锁 Issue #9）
 > **日期**：2026-12-13
 > **基线提交**：`a3412c2`（`main` 分支）
 > **一次性原型位置**：`/tmp/heard-gui-proto/`（未合入仓库，含全部 4 套原型源码、`.app` 包、实机截图与原始基准 JSON）
@@ -153,16 +153,10 @@
 
 ---
 
-## 8. 需操作者拍板的最终确认项
+## 8. 最终拍板结论
 
-请在启动 Issue #9 前从以下三条路线中拍板其一：
+操作者于 2026-12-13 正式批准 **路线 1：方案 D（`longbridge/nsh` 0.9.0 纯 Rust，`default-features = false`）** 作为 Issue #9 的桌面端生产壳方案：
 
-1. **路线 1（原生桌面窗首选，推荐）：方案 D（`longbridge/nsh` 0.9.0 纯 Rust，`default-features = false`）**
-   - 获得：独立原生窗口、20 ms 冷开、110.69 MB 全系统总 RSS（0 辅助进程）、菜单栏原生彩色 `● REC`、100% 纯宽松许可证（零 `MPL-2.0`）。
-   - 接受：13 至 14.5M 包体、锁定 pre-1.0 依赖版本，并在 Issue #9 合入前补跑一次 Windows 实机冒烟验证（含中文输入、托盘与安装包）。
-2. **路线 2（极简零风险首选）：方案 C+（`tao` + `tray-icon` + `muda` + 按需 `127.0.0.1` 一次性令牌浏览器设置页）**
-   - 获得：58.62 MB 最低 RSS（16 MB 物理内存）、~3.5M 最小包体、100% 纯宽松许可证、macOS/Windows 成熟底层 crate 零框架演进风险。
-   - 接受：点击“设置”会在默认浏览器打开本地页面，而非独立桌面窗口。
-3. **路线 3（成熟打包工具链兜底）：方案 A（Tauri 2 内嵌 + `destroy-on-close` + 纯 HTML 配置页）**
-   - 获得：最成熟的跨平台打包（DMG + NSIS/MSI）与独立设置窗口。
-   - 接受：放行 5 个 `MPL-2.0` 传递依赖（含 1 个运行期 `option-ext`），并按“应用自身进程 RSS <= 120 MB”验收门禁（接受 macOS 保留 ~40 至 46 MB WebKit XPC 辅助进程）。
+- 选定单进程内嵌 `heard_recorder` 架构，严格遵守 100% 宽松许可证（零 GPL / LGPL / MPL-2.0 / QuickJS），全系统总空载 RSS 110.69 MB（0 辅助进程）、20 ms 冷启、单一 macOS TCC 身份。
+- 已知约束写入 Issue #9 验收项：锁死 `nsh` pre-1.0 精确版本，并在 Windows 实机环境补跑冒烟验证（中文输入、托盘状态与打包）。
+- 待 Issue #3（Opus 压缩）与 Issue #4（Windows 采集器）合入 `main` 后，基于统一 `apps/recorder` 主线抽离 `RecorderRuntime` 并启动 Issue #9，避免对 `apps/recorder/src/main.rs` 产生三路冲突。
