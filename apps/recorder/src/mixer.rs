@@ -3,6 +3,7 @@ use crate::capture::resampler::{MonoResampler, sanitize_sample};
 use crate::chunker::{
     ChunkedSessionConfig, ChunkedSessionWriter, RiffCapacityLimitError, SealedSession,
 };
+use crate::cli::AudioCodec;
 use crate::meta::now_utc;
 use crate::preroll::PreRollBuffer;
 use anyhow::{Context, Result};
@@ -379,13 +380,14 @@ impl AudioMixerHandle {
         let join_handle = thread::Builder::new()
             .name("heard-mixer-writer".to_owned())
             .spawn(move || {
+                let max_frames = sink.max_frames();
                 let ctx = MixerLoopContext {
                     config,
                     capture_armed: &capture_armed,
                     ctrl_rx,
                     stop_flag: &stop_flag_thread,
                     frames_written_live: Some(&frames_written_thread),
-                    max_frames: MAX_RIFF_PCM_FRAMES,
+                    max_frames,
                 };
                 run_mixer_loop_with_context(sink, mic_rx, sys_rx, ctx)
             })
@@ -540,6 +542,16 @@ impl RecordingSink {
         }
     }
 
+    fn max_frames(&self) -> u64 {
+        match self {
+            Self::SingleFile(_) => MAX_RIFF_PCM_FRAMES,
+            Self::Chunked(chunker) => match chunker.audio_codec() {
+                AudioCodec::Wav => MAX_RIFF_PCM_FRAMES,
+                AudioCodec::OggOpus => u64::MAX,
+            },
+        }
+    }
+
     fn write_stereo_frame(&mut self, left_i16: i16, right_i16: i16) -> Result<()> {
         match self {
             Self::SingleFile(writer) => {
@@ -559,6 +571,15 @@ impl RecordingSink {
 enum MixerSink {
     Standby(PreRollBuffer),
     Recording(RecordingSink),
+}
+
+impl MixerSink {
+    fn max_frames(&self) -> u64 {
+        match self {
+            Self::Standby(_) => MAX_RIFF_PCM_FRAMES,
+            Self::Recording(sink) => sink.max_frames(),
+        }
+    }
 }
 
 struct MixerState<'a> {
@@ -626,6 +647,12 @@ impl<'a> MixerState<'a> {
             cfg.started_at_override = Some(backdated);
         }
         let mut writer = RecordingSink::from_target(target, target_sample_rate)?;
+        let writer_max_frames = writer.max_frames();
+        if writer_max_frames == u64::MAX {
+            self.max_frames = u64::MAX;
+        } else {
+            self.max_frames = self.max_frames.min(writer_max_frames);
+        }
         let mut flushed = 0u64;
         let max_frames = self.max_frames;
         let frames_written = &mut self.frames_written;
@@ -2434,6 +2461,86 @@ mod tests {
         assert_eq!(spec.channels, 2);
         assert_eq!(left.len(), 100);
         assert_eq!(right.len(), 100);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn ogg_opus_chunked_recording_and_standby_promotion_are_not_capped_at_wav_riff_limit() {
+        let data_dir = temp_wav_path("ogg-opus-no-riff-cap").with_extension("dir");
+        let _ = std::fs::remove_dir_all(&data_dir);
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let mut ogg_cfg = ChunkedSessionConfig::new(data_dir.clone(), "zoom", 48_000, 60);
+        ogg_cfg.audio_codec = AudioCodec::OggOpus;
+        let ogg_writer = ChunkedSessionWriter::create(ogg_cfg.clone()).unwrap();
+        let ogg_sink = MixerSink::Recording(RecordingSink::Chunked(Box::new(ogg_writer)));
+        assert_eq!(ogg_sink.max_frames(), u64::MAX);
+        drop(ogg_sink);
+        let _ = std::fs::remove_dir_all(&data_dir);
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let wav_cfg = ChunkedSessionConfig::new(data_dir.clone(), "zoom", 48_000, 60);
+        let wav_writer = ChunkedSessionWriter::create(wav_cfg).unwrap();
+        let wav_sink = MixerSink::Recording(RecordingSink::Chunked(Box::new(wav_writer)));
+        assert_eq!(wav_sink.max_frames(), MAX_RIFF_PCM_FRAMES);
+        drop(wav_sink);
+
+        // Standby promotion into OggOpus must lift max_frames past any small WAV cap
+        let (mut mic_tx, mic_rx) = create_ring_buffer(4_096);
+        let (mut sys_tx, sys_rx) = create_ring_buffer(4_096);
+        let tone = sine_wave(440.0, 48_000, 250, 0.5);
+        assert_eq!(mic_tx.push_slice(&tone), 250);
+        assert_eq!(sys_tx.push_slice(&tone), 250);
+
+        let armed = Arc::new(AtomicBool::new(true));
+        let armed_bg = Arc::clone(&armed);
+        let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(CONTROL_CHANNEL_CAPACITY);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_flag);
+        let mut promote_cfg = ChunkedSessionConfig::new(data_dir.clone(), "feishu", 48_000, 60);
+        promote_cfg.audio_codec = AudioCodec::OggOpus;
+
+        let handle = thread::spawn(move || {
+            run_mixer_loop_with_context(
+                MixerSink::Standby(PreRollBuffer::for_duration(48_000, 1)),
+                mic_rx,
+                sys_rx,
+                MixerLoopContext {
+                    config: MixerConfig::new(48_000, 48_000, 48_000),
+                    capture_armed: &armed_bg,
+                    ctrl_rx,
+                    stop_flag: &stop_bg,
+                    frames_written_live: None,
+                    max_frames: 100, // Small WAV cap must be lifted upon promotion to OggOpus
+                },
+            )
+        });
+
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        ctrl_tx
+            .send(MixerControlMsg::PromoteToRecording {
+                target: RecordingTarget::Chunked(promote_cfg),
+                cancel_flag: None,
+                ack: ack_tx,
+            })
+            .unwrap();
+        let _flushed = ack_rx.recv().unwrap().unwrap();
+        // Push an additional 150 frames post-promotion so both pre-roll and live emit exceed 100
+        let more = sine_wave(880.0, 48_000, 150, 0.5);
+        assert_eq!(mic_tx.push_slice(&more), 150);
+        assert_eq!(sys_tx.push_slice(&more), 150);
+        thread::sleep(Duration::from_millis(50));
+        stop_flag.store(true, Ordering::Release);
+
+        let stats = handle.join().unwrap().unwrap();
+        assert!(
+            stats.frames_written >= 400,
+            "expected >= 400 frames without hitting WAV max_frames=100, got {}",
+            stats.frames_written
+        );
+        let sealed = stats.sealed_session.expect("sealed ogg");
+        assert_eq!(sealed.meta.codec.as_deref(), Some("ogg_opus"));
+        assert!(sealed.audio_path.ends_with("audio.ogg"));
 
         let _ = std::fs::remove_dir_all(&data_dir);
     }

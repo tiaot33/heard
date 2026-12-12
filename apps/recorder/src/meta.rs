@@ -204,6 +204,14 @@ impl IngestMeta {
                 self.channel_layout
             );
         }
+        if !matches!(self.codec.as_deref(), Some(CODEC_WAV | CODEC_OGG_OPUS)) {
+            bail!(
+                "desktop outbox metadata must have codec {:?} or {:?}, got {:?}",
+                CODEC_WAV,
+                CODEC_OGG_OPUS,
+                self.codec
+            );
+        }
         Ok(())
     }
 
@@ -620,10 +628,20 @@ mod tests {
         assert!(bad_final.validate().is_ok());
         assert!(bad_final.validate_desktop_outbox_invariants().is_err());
 
-        let mut bad_layout = base;
+        let mut bad_layout = base.clone();
         bad_layout.channel_layout = "mono_mixed".to_owned();
         assert!(bad_layout.validate().is_ok());
         assert!(bad_layout.validate_desktop_outbox_invariants().is_err());
+
+        let mut bad_codec_mp3 = base.clone();
+        bad_codec_mp3.codec = Some("mp3".to_owned());
+        assert!(bad_codec_mp3.validate().is_ok());
+        assert!(bad_codec_mp3.validate_desktop_outbox_invariants().is_err());
+
+        let mut missing_codec = base;
+        missing_codec.codec = None;
+        assert!(missing_codec.validate().is_ok());
+        assert!(missing_codec.validate_desktop_outbox_invariants().is_err());
     }
 
     #[cfg(unix)]

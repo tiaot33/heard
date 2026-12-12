@@ -1406,6 +1406,9 @@ pub enum Commands {
         /// Retain uploaded sessions under <data_dir>/uploaded instead of deleting after upload.
         #[arg(long, default_value_t = false)]
         retain_uploaded: bool,
+        /// Output audio codec for chunked outbox sessions (falls back to persisted config).
+        #[arg(long, value_enum)]
+        audio_codec: Option<AudioCodec>,
     },
     /// Query recorder status from running daemon or offline outbox state on disk.
     Status,

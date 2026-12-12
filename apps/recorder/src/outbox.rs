@@ -324,6 +324,9 @@ impl Outbox {
             Ok(m) if m.is_file() => m.len(),
             Ok(_) => return Ok(None),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if !dir.is_dir() || !meta_path.is_file() || !has_any_outbox_audio(dir) {
+                    return Ok(None);
+                }
                 anyhow::bail!(
                     "outbox session {} meta.json declares codec {:?} but {} is missing",
                     dir.display(),
@@ -538,5 +541,52 @@ mod tests {
         state.record_permanent_failure("400 bad request");
         assert_eq!(state.status, UploadStatus::FailedPermanent);
         assert!(!state.is_due(t0 + time::Duration::hours(24)));
+    }
+
+    #[test]
+    fn load_entry_distinguishes_concurrent_disappearance_from_codec_mismatch() {
+        use crate::cli::AudioCodec;
+        use crate::meta::SealedSessionMetaParams;
+
+        let dir = std::env::temp_dir().join(format!("heard-outbox-race-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let outbox = Outbox::new(dir.clone());
+
+        let sid = "550e8400-e29b-41d4-a716-446655440901".to_owned();
+        let entry_dir = outbox.root().join(&sid);
+        fs::create_dir_all(&entry_dir).unwrap();
+
+        let now = now_utc();
+        let meta = IngestMeta::for_sealed_desktop_session(SealedSessionMetaParams {
+            session_client_id: sid.clone(),
+            source_app: "zoom".to_owned(),
+            sample_rate_hz: 48_000,
+            codec: AudioCodec::OggOpus,
+            started_at: now - time::Duration::seconds(5),
+            ended_at: now,
+            duration_ms: 5_000,
+            sha256: "a".repeat(64),
+            title_hint: None,
+            tags: Vec::new(),
+        })
+        .unwrap();
+        fs::write(
+            entry_dir.join("meta.json"),
+            meta.to_validated_json_bytes().unwrap(),
+        )
+        .unwrap();
+
+        // Missing audio (e.g. concurrent removal during upload completion): Ok(None), not error.
+        assert!(outbox.reload_entry(&entry_dir).unwrap().is_none());
+
+        // Codec mismatch while wrong sibling audio exists on disk: still returns an error.
+        fs::write(entry_dir.join("audio.wav"), b"RIFF0000WAVE").unwrap();
+        assert!(outbox.reload_entry(&entry_dir).is_err());
+
+        // Removed directory altogether: Ok(None).
+        fs::remove_dir_all(&entry_dir).unwrap();
+        assert!(outbox.reload_entry(&entry_dir).unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

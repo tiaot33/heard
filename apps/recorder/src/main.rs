@@ -139,6 +139,25 @@ fn format_sealed_session_output(
     lines
 }
 
+fn validate_single_file_record_output(
+    path: &std::path::Path,
+    audio_codec: Option<AudioCodec>,
+) -> Result<()> {
+    if audio_codec == Some(AudioCodec::OggOpus) {
+        anyhow::bail!(
+            "cannot combine -o/--output (single-file WAV mode) with --audio-codec ogg_opus; omit -o to record Ogg Opus in chunked outbox mode"
+        );
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && !ext.eq_ignore_ascii_case("wav")
+    {
+        anyhow::bail!(
+            "-o/--output writes WAV only (got extension '.{ext}'); use a .wav path or omit -o with --audio-codec ogg_opus for chunked Ogg Opus recording"
+        );
+    }
+    Ok(())
+}
+
 fn resolve_effective_data_dir_override(
     global_data_dir: Option<PathBuf>,
     command: &Commands,
@@ -258,11 +277,15 @@ fn main() -> Result<()> {
             title_hint,
             tags,
             retain_uploaded,
+            audio_codec,
         } => {
             if output.is_some() && (chunk_secs.is_some() || outbox_dir.is_some()) {
                 anyhow::bail!(
                     "cannot combine -o/--output (single-file mode) with --chunk-secs or --outbox-dir (chunked outbox mode)"
                 );
+            }
+            if let Some(ref path) = output {
+                validate_single_file_record_output(path, audio_codec)?;
             }
             let duration = validate_record_args(sample_rate, duration)?;
             let watchdog_config = WatchdogConfig {
@@ -293,7 +316,7 @@ fn main() -> Result<()> {
                     RecordMode::Chunked {
                         data_dir: runtime.data_dir,
                         chunk_secs: secs,
-                        audio_codec: runtime.persisted_config.audio_codec,
+                        audio_codec: audio_codec.unwrap_or(runtime.persisted_config.audio_codec),
                         title_hint,
                         tags,
                         server_url: runtime.server_url,
@@ -2807,6 +2830,42 @@ mod tests {
             } => assert!(!drift_compensation),
             _ => panic!("expected Record subcommand"),
         }
+    }
+
+    #[test]
+    fn record_audio_codec_flag_parses_and_rejects_non_wav_single_file_outputs() {
+        let opus_cli = Cli::try_parse_from([
+            "heard-recorder",
+            "record",
+            "--audio-codec",
+            "ogg_opus",
+        ])
+        .expect("record --audio-codec ogg_opus should parse");
+        match opus_cli.command {
+            Commands::Record { audio_codec, .. } => {
+                assert_eq!(audio_codec, Some(AudioCodec::OggOpus));
+            }
+            _ => panic!("expected Record subcommand"),
+        }
+
+        assert!(validate_single_file_record_output(std::path::Path::new("out.wav"), None).is_ok());
+        assert!(
+            validate_single_file_record_output(
+                std::path::Path::new("out.wav"),
+                Some(AudioCodec::Wav)
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_single_file_record_output(std::path::Path::new("meeting.ogg"), None).is_err()
+        );
+        assert!(
+            validate_single_file_record_output(
+                std::path::Path::new("out.wav"),
+                Some(AudioCodec::OggOpus)
+            )
+            .is_err()
+        );
     }
 
     #[cfg(target_os = "macos")]

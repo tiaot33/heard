@@ -446,6 +446,12 @@ impl<W: Write> OggOpusStreamEncoder<W> {
     }
 
     pub fn finish(mut self) -> Result<(W, OggOpusFinishStats)> {
+        if self.leftover_byte_len != 0 {
+            bail!(
+                "truncated stereo PCM16 byte stream ({} trailing unaligned byte(s))",
+                self.leftover_byte_len
+            );
+        }
         if let Some(ref mut resampler) = self.resampler {
             self.resampled_scratch.clear();
             resampler.flush(&mut self.resampled_scratch);
@@ -533,7 +539,8 @@ impl<W: Write> OggOpusStreamEncoder<W> {
 }
 
 /// Validates that `path` is a structurally sound, CRC-verified stereo Ogg Opus file
-/// containing valid `OpusHead`, `OpusTags`, and at least one non-empty audio packet.
+/// conforming to RFC 7845 (`OpusHead`, `OpusTags`, valid channel mapping, and at least
+/// one non-empty audio packet with an EOS granule yielding playable audio past `pre_skip`).
 pub fn validate_ogg_opus_file(path: &Path) -> Result<()> {
     let file = File::open(path)
         .with_context(|| format!("failed to open Ogg Opus file {}", path.display()))?;
@@ -543,11 +550,21 @@ pub fn validate_ogg_opus_file(path: &Path) -> Result<()> {
         .read_packet()
         .with_context(|| format!("corrupt Ogg stream in {}", path.display()))?
         .context("Ogg Opus file missing OpusHead packet")?;
+    if !head.first_in_stream() || !head.last_in_page() || head.absgp_page() != 0 {
+        bail!(
+            "OpusHead in {} must occupy its own BOS page with granule 0",
+            path.display()
+        );
+    }
     if head.data.len() < 19 || &head.data[..8] != b"OpusHead" {
-        bail!("first Ogg packet in {} is not a valid OpusHead", path.display());
+        bail!(
+            "first Ogg packet in {} is not a valid OpusHead",
+            path.display()
+        );
     }
     let version = head.data[8];
     let channels = head.data[9];
+    let pre_skip = u16::from_le_bytes([head.data[10], head.data[11]]);
     let mapping_family = head.data[18];
     if version != 1 || channels != OPUS_CHANNEL_COUNT as u8 {
         bail!(
@@ -555,45 +572,127 @@ pub fn validate_ogg_opus_file(path: &Path) -> Result<()> {
             path.display()
         );
     }
-    if mapping_family != 0 && head.data.len() < 21 + usize::from(channels) {
-        bail!(
-            "truncated OpusHead channel mapping table in {}",
-            path.display()
-        );
+    if mapping_family == 0 {
+        if head.data.len() != 19 {
+            bail!(
+                "OpusHead mapping_family=0 in {} must be 19 bytes (got {})",
+                path.display(),
+                head.data.len()
+            );
+        }
+    } else {
+        let expected_len = 21 + usize::from(channels);
+        if head.data.len() != expected_len {
+            bail!(
+                "invalid OpusHead channel mapping table length in {} (got {}, expected {})",
+                path.display(),
+                head.data.len(),
+                expected_len
+            );
+        }
+        let stream_count = head.data[19];
+        let coupled_count = head.data[20];
+        let decoded_channels = u16::from(stream_count) + u16::from(coupled_count);
+        if stream_count == 0 || coupled_count > stream_count || decoded_channels > 255 {
+            bail!(
+                "invalid OpusHead stream/coupled counts in {} (streams={stream_count}, coupled={coupled_count})",
+                path.display()
+            );
+        }
+        for &m in &head.data[21..expected_len] {
+            if u16::from(m) >= decoded_channels && m != 255 {
+                bail!(
+                    "invalid OpusHead channel mapping index {m} in {} (decoded_channels={decoded_channels})",
+                    path.display()
+                );
+            }
+        }
     }
 
     let tags = reader
         .read_packet()
         .with_context(|| format!("corrupt Ogg stream reading OpusTags in {}", path.display()))?
         .context("Ogg Opus file missing OpusTags packet")?;
-    if tags.data.len() < 8 || &tags.data[..8] != b"OpusTags" {
+    if !tags.last_in_page() || tags.absgp_page() != 0 {
+        bail!(
+            "OpusTags in {} must end on its own header page with granule 0",
+            path.display()
+        );
+    }
+    if tags.data.len() < 16 || &tags.data[..8] != b"OpusTags" {
         bail!(
             "second Ogg packet in {} is not a valid OpusTags",
             path.display()
         );
     }
+    let vendor_len = u32::from_le_bytes([tags.data[8], tags.data[9], tags.data[10], tags.data[11]])
+        as usize;
+    let Some(count_off) = 12usize.checked_add(vendor_len) else {
+        bail!("OpusTags vendor length overflow in {}", path.display());
+    };
+    let Some(mut cursor) = count_off.checked_add(4) else {
+        bail!("OpusTags header length overflow in {}", path.display());
+    };
+    if cursor > tags.data.len() {
+        bail!("truncated OpusTags packet in {}", path.display());
+    }
+    let comment_count = u32::from_le_bytes([
+        tags.data[count_off],
+        tags.data[count_off + 1],
+        tags.data[count_off + 2],
+        tags.data[count_off + 3],
+    ]);
+    for _ in 0..comment_count {
+        if cursor.saturating_add(4) > tags.data.len() {
+            bail!("truncated OpusTags comment length in {}", path.display());
+        }
+        let comment_len = u32::from_le_bytes([
+            tags.data[cursor],
+            tags.data[cursor + 1],
+            tags.data[cursor + 2],
+            tags.data[cursor + 3],
+        ]) as usize;
+        cursor = cursor
+            .checked_add(4)
+            .and_then(|c| c.checked_add(comment_len))
+            .filter(|&end| end <= tags.data.len())
+            .with_context(|| format!("truncated OpusTags comment payload in {}", path.display()))?;
+    }
 
     let mut audio_packets = 0u64;
-    let mut saw_eos = false;
+    let mut eos_granule: Option<u64> = None;
     while let Some(pkt) = reader
         .read_packet()
         .with_context(|| format!("corrupt Ogg Opus audio page in {}", path.display()))?
     {
+        if eos_granule.is_some() {
+            bail!(
+                "unexpected trailing Ogg packet after end-of-stream page in {}",
+                path.display()
+            );
+        }
         if pkt.data.is_empty() {
             bail!("empty Opus audio packet in {}", path.display());
         }
         audio_packets += 1;
         if pkt.last_in_stream() {
-            saw_eos = true;
+            eos_granule = Some(pkt.absgp_page());
         }
     }
     if audio_packets == 0 {
         bail!("Ogg Opus file {} contains no audio packets", path.display());
     }
-    if !saw_eos {
+    let Some(final_granule) = eos_granule else {
         bail!(
             "Ogg Opus file {} is truncated (missing end-of-stream page)",
             path.display()
+        );
+    };
+    if final_granule == u64::MAX || final_granule <= u64::from(pre_skip) {
+        bail!(
+            "Ogg Opus file {} has invalid EOS granule {} (pre_skip={pre_skip})",
+            path.display(),
+            final_granule
         );
     }
     Ok(())
@@ -869,6 +968,84 @@ mod tests {
         fs::write(&trunc, &bytes).unwrap();
         assert!(validate_ogg_opus_file(&trunc).is_err());
 
+        // Truncated OpusTags (8 bytes, missing vendor_len + comment_count) must fail
+        let bad_tags_path = dir.join("bad_tags.ogg");
+        {
+            let mut pw = PacketWriter::new(File::create(&bad_tags_path).unwrap());
+            pw.write_packet(
+                build_opus_head_packet(48_000, 312),
+                OGG_STREAM_SERIAL,
+                PacketWriteEndInfo::EndPage,
+                0,
+            )
+            .unwrap();
+            pw.write_packet(
+                b"OpusTags".to_vec(),
+                OGG_STREAM_SERIAL,
+                PacketWriteEndInfo::EndPage,
+                0,
+            )
+            .unwrap();
+            pw.write_packet(vec![0xfc, 0x00], OGG_STREAM_SERIAL, PacketWriteEndInfo::EndStream, 1272)
+                .unwrap();
+        }
+        assert!(validate_ogg_opus_file(&bad_tags_path).is_err());
+
+        // Invalid OpusHead channel mapping index must fail
+        let bad_map_path = dir.join("bad_map.ogg");
+        {
+            let mut head = build_opus_head_packet(48_000, 312);
+            head[22] = 9; // out of range for streams=2, coupled=0
+            let mut pw = PacketWriter::new(File::create(&bad_map_path).unwrap());
+            pw.write_packet(head, OGG_STREAM_SERIAL, PacketWriteEndInfo::EndPage, 0)
+                .unwrap();
+            pw.write_packet(
+                build_opus_tags_packet("heard-recorder"),
+                OGG_STREAM_SERIAL,
+                PacketWriteEndInfo::EndPage,
+                0,
+            )
+            .unwrap();
+            pw.write_packet(vec![0xfc, 0x00], OGG_STREAM_SERIAL, PacketWriteEndInfo::EndStream, 1272)
+                .unwrap();
+        }
+        assert!(validate_ogg_opus_file(&bad_map_path).is_err());
+
+        // EOS granule <= pre_skip (zero playable samples) must fail
+        let zero_playable_path = dir.join("zero_playable.ogg");
+        {
+            let mut pw = PacketWriter::new(File::create(&zero_playable_path).unwrap());
+            pw.write_packet(
+                build_opus_head_packet(48_000, 312),
+                OGG_STREAM_SERIAL,
+                PacketWriteEndInfo::EndPage,
+                0,
+            )
+            .unwrap();
+            pw.write_packet(
+                build_opus_tags_packet("heard-recorder"),
+                OGG_STREAM_SERIAL,
+                PacketWriteEndInfo::EndPage,
+                0,
+            )
+            .unwrap();
+            pw.write_packet(vec![0xfc, 0x00], OGG_STREAM_SERIAL, PacketWriteEndInfo::EndStream, 312)
+                .unwrap();
+        }
+        assert!(validate_ogg_opus_file(&zero_playable_path).is_err());
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_rejects_trailing_unaligned_pcm_bytes() {
+        let mut enc =
+            OggOpusStreamEncoder::new(Vec::new(), 48_000, DEFAULT_OPUS_BITRATE_BPS).unwrap();
+        enc.write_pcm16_le_bytes(&[0u8; 4003]).unwrap();
+        let err = enc.finish().unwrap_err();
+        assert!(
+            err.to_string().contains("3 trailing unaligned"),
+            "unexpected error: {err:#}"
+        );
     }
 }

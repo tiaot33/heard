@@ -1,7 +1,7 @@
 use crate::cli::{AudioCodec, RecorderConfig};
 use crate::encoder::{
-    CODEC_OGG_OPUS, DEFAULT_OPUS_BITRATE_BPS, HashingWriter, OggOpusStreamEncoder, audio_file_name,
-    audio_file_name_for_meta_codec, validate_ogg_opus_file,
+    AUDIO_FILE_OGG, AUDIO_FILE_WAV, CODEC_OGG_OPUS, DEFAULT_OPUS_BITRATE_BPS, HashingWriter,
+    OggOpusStreamEncoder, audio_file_name, audio_file_name_for_meta_codec, validate_ogg_opus_file,
 };
 use crate::meta::{
     IngestMeta, SealedSessionMetaParams, format_rfc3339_utc, hex_encode_lower, now_utc,
@@ -387,6 +387,10 @@ impl ChunkedSessionWriter {
         }
     }
 
+    pub fn audio_codec(&self) -> AudioCodec {
+        self.state.audio_codec
+    }
+
     #[cfg(test)]
     pub fn staging_dir(&self) -> &Path {
         &self.staging_dir
@@ -608,6 +612,18 @@ fn verify_valid_outbox_session(
     }
 
     let audio_file_name = audio_file_name_for_meta_codec(meta.codec.as_deref());
+    let opposite_audio_file = if audio_file_name == AUDIO_FILE_OGG {
+        AUDIO_FILE_WAV
+    } else {
+        AUDIO_FILE_OGG
+    };
+    if outbox_dir.join(opposite_audio_file).exists() {
+        bail!(
+            "existing outbox session {} contains unexpected sibling audio file {}",
+            outbox_dir.display(),
+            opposite_audio_file
+        );
+    }
     let audio_path = outbox_dir.join(audio_file_name);
     if !audio_path.is_file() {
         bail!("existing outbox session missing {}", audio_file_name);
@@ -1879,6 +1895,23 @@ mod tests {
             report2.recovered[0].meta.sha256,
             compute_file_sha256(&report2.recovered[0].audio_path)
         );
+
+        // Dual sibling audio files (audio.ogg + stale audio.wav) must also quarantine & re-seal cleanly
+        fs::create_dir_all(&stage_dir).unwrap();
+        write_test_chunk(&stage_dir.join("chunk_000000.wav"), sample_rate, 16_000);
+        persist_session_state(&stage_dir, &state).unwrap();
+        fs::write(
+            outbox_root(&data_dir).join(&sid).join("audio.wav"),
+            encode_stereo_pcm16_wav_header(sample_rate, 0),
+        )
+        .unwrap();
+
+        let report3 = recover_incomplete_sessions(&data_dir).unwrap();
+        assert!(report3.errors.is_empty());
+        assert_eq!(report3.quarantined_corrupt_outbox, 1);
+        assert_eq!(report3.recovered.len(), 1);
+        assert!(outbox_root(&data_dir).join(&sid).join("audio.ogg").is_file());
+        assert!(!outbox_root(&data_dir).join(&sid).join("audio.wav").exists());
 
         let _ = fs::remove_dir_all(&data_dir);
     }
