@@ -2816,14 +2816,28 @@ mod windows_platform {
         Chunked(ChunkedSessionConfig),
     }
 
+    const STREAM_REBUILD_RETRY_INTERVAL: Duration = Duration::from_millis(1_500);
+
+    struct LoopbackRebuildSpec<'a> {
+        mode: WindowsLoopbackMode,
+        target_endpoint: Option<String>,
+        excluded_pid: u32,
+        reason: &'a str,
+    }
+
     struct ActiveWindowsCapture {
-        mic_capture: WindowsMicCapture,
+        mic_capture: Option<WindowsMicCapture>,
         loopback_capture: Option<WindowsLoopbackCapture>,
         mixer_handle: AudioMixerHandle,
         capture_armed: Arc<AtomicBool>,
         loopback_metrics: Arc<TrackMetrics>,
         mic_metrics: Arc<TrackMetrics>,
         fallback_machine: WindowsLoopbackFallbackMachine,
+        applied_excluded_pid: u32,
+        applied_mic_endpoint_id: Option<String>,
+        applied_render_endpoint_id: Option<String>,
+        next_loopback_retry_at: Option<Instant>,
+        next_mic_retry_at: Option<Instant>,
         session_client_id: Option<String>,
         active_meeting_app: Option<String>,
         manual_recording: bool,
@@ -2843,11 +2857,14 @@ mod windows_platform {
             let (mic_tx, mic_rx) = create_ring_buffer(RING_BUFFER_CAPACITY);
             let (sys_tx, sys_rx) = create_ring_buffer(RING_BUFFER_CAPACITY);
             let capture_armed = Arc::new(AtomicBool::new(false));
+            let mic_metrics = Arc::new(TrackMetrics::new());
 
-            let mic_capture = WindowsMicCapture::start(
+            let preferred_mic_endpoint = summary.active_meeting_capture_device_id.clone();
+            let mic_capture = WindowsMicCapture::start_with_shared(
                 mic_tx,
                 Arc::clone(&capture_armed),
-                summary.active_meeting_capture_device_id.clone(),
+                preferred_mic_endpoint.clone(),
+                Arc::clone(&mic_metrics),
             )
             .context("failed to start Windows raw WASAPI microphone capture")?;
 
@@ -2862,10 +2879,11 @@ mod windows_platform {
                 blacklist,
                 std::process::id(),
             );
+            let preferred_render_endpoint = summary.active_meeting_render_device_id.clone();
 
             let primary_cfg = WindowsLoopbackConfig {
                 mode: preferred_mode,
-                target_endpoint_id: summary.active_meeting_render_device_id.clone(),
+                target_endpoint_id: preferred_render_endpoint.clone(),
                 target_process_id: Some(excluded_pid),
                 include_process_tree: false,
             };
@@ -2887,7 +2905,7 @@ mod windows_platform {
                         .context("Process Loopback failed without returning sample producer")?;
                     let device_cfg = WindowsLoopbackConfig {
                         mode: WindowsLoopbackMode::DeviceLoopback,
-                        target_endpoint_id: summary.active_meeting_render_device_id.clone(),
+                        target_endpoint_id: preferred_render_endpoint.clone(),
                         target_process_id: None,
                         include_process_tree: false,
                     };
@@ -2908,7 +2926,7 @@ mod windows_platform {
             let actual_mode = loopback_capture.mode;
             let mic_rate = mic_capture.sample_rate;
             let sys_rate = loopback_capture.sample_rate;
-            let mic_metrics = Arc::clone(&mic_capture.metrics);
+            let applied_excluded_pid = loopback_capture.excluded_target_pid;
 
             let mixer_config = MixerConfig::new(target_sample_rate, mic_rate, sys_rate);
             let session_client_id = match &mixer_start {
@@ -2942,13 +2960,18 @@ mod windows_platform {
             capture_armed.store(true, Ordering::Release);
 
             Ok(Self {
-                mic_capture,
+                mic_capture: Some(mic_capture),
                 loopback_capture: Some(loopback_capture),
                 mixer_handle,
                 capture_armed,
                 loopback_metrics,
                 mic_metrics,
                 fallback_machine: WindowsLoopbackFallbackMachine::new(fallback_cfg, actual_mode),
+                applied_excluded_pid,
+                applied_mic_endpoint_id: preferred_mic_endpoint,
+                applied_render_endpoint_id: preferred_render_endpoint,
+                next_loopback_retry_at: None,
+                next_mic_retry_at: None,
                 session_client_id,
                 active_meeting_app,
                 manual_recording,
@@ -2960,25 +2983,260 @@ mod windows_platform {
             self.mixer_handle.frames_written() as f64 / f64::from(self.target_sample_rate.max(1))
         }
 
+        fn rebuild_mic_stream(
+            &mut self,
+            now: Instant,
+            target_endpoint: Option<String>,
+            reason: &str,
+        ) {
+            drop(self.mic_capture.take());
+            let (new_tx, new_rx) = create_ring_buffer(RING_BUFFER_CAPACITY);
+            match WindowsMicCapture::start_with_shared(
+                new_tx,
+                Arc::clone(&self.capture_armed),
+                target_endpoint.clone(),
+                Arc::clone(&self.mic_metrics),
+            ) {
+                Ok(new_mic) => {
+                    let rate = f64::from(new_mic.sample_rate);
+                    self.mixer_handle.switch_mic_stream(new_rx, rate);
+                    eprintln!(
+                        "wasapi: mic stream active on {:?} ({}Hz, {}ch, reason={reason})",
+                        new_mic.device_name, new_mic.sample_rate, new_mic.channels
+                    );
+                    self.applied_mic_endpoint_id = target_endpoint;
+                    self.next_mic_retry_at = None;
+                    self.mic_capture = Some(new_mic);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "wasapi: warning: mic rebuild failed (reason={reason}): {err:#}; retrying in {:.1}s",
+                        STREAM_REBUILD_RETRY_INTERVAL.as_secs_f64()
+                    );
+                    self.next_mic_retry_at = Some(now + STREAM_REBUILD_RETRY_INTERVAL);
+                }
+            }
+        }
+
+        fn rebuild_loopback_stream(
+            &mut self,
+            now: Instant,
+            spec: LoopbackRebuildSpec<'_>,
+            state_machine: &mut StateMachine,
+            stop_requested: &Arc<AtomicBool>,
+        ) -> Result<bool> {
+            let LoopbackRebuildSpec {
+                mode,
+                target_endpoint,
+                excluded_pid,
+                reason,
+            } = spec;
+            if state_machine.state() == RecorderState::Recording {
+                state_machine.begin_tap_recovery()?;
+            }
+            if let Some(old) = self.loopback_capture.take() {
+                let _ = old.stop_and_take_producer();
+            }
+            self.mixer_handle.notify_tap_recovery_started();
+            if stop_requested.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+
+            let (new_tx, new_rx) = create_ring_buffer(RING_BUFFER_CAPACITY);
+            let cfg = WindowsLoopbackConfig {
+                mode,
+                target_endpoint_id: target_endpoint.clone(),
+                target_process_id: Some(excluded_pid),
+                include_process_tree: false,
+            };
+            match WindowsLoopbackCapture::start_with_shared(
+                new_tx,
+                Arc::clone(&self.capture_armed),
+                &cfg,
+                Arc::clone(&self.loopback_metrics),
+            ) {
+                Ok(new_cap) => {
+                    let new_rate = f64::from(new_cap.sample_rate);
+                    self.mixer_handle.switch_sys_stream(new_rx, new_rate);
+                    self.applied_excluded_pid = new_cap.excluded_target_pid;
+                    self.applied_render_endpoint_id = target_endpoint;
+                    self.next_loopback_retry_at = None;
+                    eprintln!(
+                        "wasapi: loopback ({mode}) active on {:?} ({}Hz, {}ch, excluded_target_pid={}, reason={reason})",
+                        new_cap.endpoint_name,
+                        new_cap.sample_rate,
+                        new_cap.channels,
+                        new_cap.excluded_target_pid
+                    );
+                    self.loopback_capture = Some(new_cap);
+                    if state_machine.state() == RecorderState::RecoveringTap {
+                        state_machine.finish_tap_recovery()?;
+                    }
+                    Ok(true)
+                }
+                Err((_prod, err)) => {
+                    eprintln!(
+                        "wasapi: warning: loopback ({mode}) rebuild failed (reason={reason}): {err:#}; retrying in {:.1}s",
+                        STREAM_REBUILD_RETRY_INTERVAL.as_secs_f64()
+                    );
+                    self.next_loopback_retry_at = Some(now + STREAM_REBUILD_RETRY_INTERVAL);
+                    Ok(false)
+                }
+            }
+        }
+
+        fn on_promote_to_recording(
+            &mut self,
+            now: Instant,
+            summary: &WindowsAudioSessionSummary,
+            blacklist: &BlacklistConfig,
+            state_machine: &mut StateMachine,
+            stop_requested: &Arc<AtomicBool>,
+        ) -> Result<()> {
+            self.fallback_machine.reset_for_recording();
+            self.sync_streams(now, summary, blacklist, state_machine, stop_requested)
+        }
+
+        fn sync_streams(
+            &mut self,
+            now: Instant,
+            summary: &WindowsAudioSessionSummary,
+            blacklist: &BlacklistConfig,
+            state_machine: &mut StateMachine,
+            stop_requested: &Arc<AtomicBool>,
+        ) -> Result<()> {
+            // 1. Recover invalidated microphone or follow active meeting capture device (Auto-Follow-Mic).
+            let mic_invalidated = self
+                .mic_capture
+                .as_ref()
+                .is_some_and(WindowsMicCapture::is_invalidated);
+            let mic_missing_and_due = self.mic_capture.is_none()
+                && self.next_mic_retry_at.is_none_or(|t| now >= t);
+            let mic_endpoint_changed = summary.active_meeting_capture_device_id.is_some()
+                && summary.active_meeting_capture_device_id != self.applied_mic_endpoint_id;
+            if mic_invalidated {
+                self.rebuild_mic_stream(
+                    now,
+                    summary.active_meeting_capture_device_id.clone(),
+                    "device_invalidated",
+                );
+            } else if mic_missing_and_due {
+                self.rebuild_mic_stream(
+                    now,
+                    summary.active_meeting_capture_device_id.clone(),
+                    "retry",
+                );
+            } else if mic_endpoint_changed {
+                self.rebuild_mic_stream(
+                    now,
+                    summary.active_meeting_capture_device_id.clone(),
+                    "auto_follow_mic",
+                );
+            }
+
+            // 2. Recover invalidated loopback or hot-update excluded PID / render endpoint.
+            let desired_excluded_pid = select_process_loopback_excluded_pid(
+                &summary.snapshots,
+                blacklist,
+                std::process::id(),
+            );
+            let current_mode = self.fallback_machine.mode();
+            let lb_invalidated = self
+                .loopback_capture
+                .as_ref()
+                .is_some_and(WindowsLoopbackCapture::is_invalidated);
+            let lb_missing_and_due = self.loopback_capture.is_none()
+                && self.next_loopback_retry_at.is_none_or(|t| now >= t);
+
+            if lb_invalidated {
+                let _ = self.rebuild_loopback_stream(
+                    now,
+                    LoopbackRebuildSpec {
+                        mode: current_mode,
+                        target_endpoint: summary.active_meeting_render_device_id.clone(),
+                        excluded_pid: desired_excluded_pid,
+                        reason: "device_invalidated",
+                    },
+                    state_machine,
+                    stop_requested,
+                )?;
+            } else if lb_missing_and_due {
+                let _ = self.rebuild_loopback_stream(
+                    now,
+                    LoopbackRebuildSpec {
+                        mode: current_mode,
+                        target_endpoint: summary.active_meeting_render_device_id.clone(),
+                        excluded_pid: desired_excluded_pid,
+                        reason: "retry",
+                    },
+                    state_machine,
+                    stop_requested,
+                )?;
+            } else if current_mode == WindowsLoopbackMode::ProcessLoopback
+                && desired_excluded_pid != self.applied_excluded_pid
+            {
+                let _ = self.rebuild_loopback_stream(
+                    now,
+                    LoopbackRebuildSpec {
+                        mode: WindowsLoopbackMode::ProcessLoopback,
+                        target_endpoint: summary.active_meeting_render_device_id.clone(),
+                        excluded_pid: desired_excluded_pid,
+                        reason: "blacklist_excluded_pid_changed",
+                    },
+                    state_machine,
+                    stop_requested,
+                )?;
+            } else if current_mode == WindowsLoopbackMode::DeviceLoopback
+                && summary.active_meeting_render_device_id.is_some()
+                && summary.active_meeting_render_device_id != self.applied_render_endpoint_id
+            {
+                let _ = self.rebuild_loopback_stream(
+                    now,
+                    LoopbackRebuildSpec {
+                        mode: WindowsLoopbackMode::DeviceLoopback,
+                        target_endpoint: summary.active_meeting_render_device_id.clone(),
+                        excluded_pid: desired_excluded_pid,
+                        reason: "meeting_render_endpoint_changed",
+                    },
+                    state_machine,
+                    stop_requested,
+                )?;
+            }
+
+            Ok(())
+        }
+
         fn tick(
             &mut self,
             now: Instant,
             summary: &WindowsAudioSessionSummary,
+            blacklist: &BlacklistConfig,
             state_machine: &mut StateMachine,
             stop_requested: &Arc<AtomicBool>,
         ) -> Result<()> {
+            self.sync_streams(now, summary, blacklist, state_machine, stop_requested)?;
+
+            // Never evaluate Process->Device fallback or extreme-conflict alerts during idle StandbyPreRoll.
+            if state_machine.state() == RecorderState::StandbyPreRoll {
+                let _ = self.mic_metrics.take_activity_levels();
+                let _ = self.loopback_metrics.take_activity_levels();
+                return Ok(());
+            }
+
             let mic_levels = self.mic_metrics.take_activity_levels();
             let sys_levels = self.loopback_metrics.take_activity_levels();
-            let sys_snap = self.loopback_metrics.snapshot();
+            let blacklisted_output_active = summary.snapshots.iter().any(|snap| {
+                !snap.is_self && snap.is_running_output && blacklist.is_snapshot_blacklisted(snap)
+            });
 
             let decision = self.fallback_machine.observe(FallbackObservation {
                 now,
                 loopback_rms: sys_levels.rms,
-                loopback_nonzero_samples: sys_snap.nonzero_samples,
                 mic_peak: mic_levels.peak,
                 mic_rms: mic_levels.rms,
                 meeting_render_session_active: summary.active_meeting_render_session,
                 communications_app_active: summary.communications_app_active,
+                blacklisted_output_active,
                 render_endpoint_peak: summary.render_endpoint_peak,
             });
 
@@ -2989,53 +3247,22 @@ mod windows_platform {
                         "wasapi: switching loopback ProcessLoopback -> DeviceLoopback (reason={reason}, endpoint={:?})",
                         summary.active_meeting_render_device_id
                     );
-                    if state_machine.state() == RecorderState::Recording {
-                        state_machine.begin_tap_recovery()?;
-                    }
-                    if let Some(old) = self.loopback_capture.take() {
-                        let _ = old.stop_and_take_producer();
-                    }
-                    self.mixer_handle.notify_tap_recovery_started();
-                    if stop_requested.load(Ordering::Acquire) {
-                        return Ok(());
-                    }
-
-                    let (new_tx, new_rx) = create_ring_buffer(RING_BUFFER_CAPACITY);
-                    let dev_cfg = WindowsLoopbackConfig {
-                        mode: WindowsLoopbackMode::DeviceLoopback,
-                        target_endpoint_id: summary.active_meeting_render_device_id.clone(),
-                        target_process_id: None,
-                        include_process_tree: false,
-                    };
-                    match WindowsLoopbackCapture::start_with_shared(
-                        new_tx,
-                        Arc::clone(&self.capture_armed),
-                        &dev_cfg,
-                        Arc::clone(&self.loopback_metrics),
-                    ) {
-                        Ok(new_cap) => {
-                            let new_rate = f64::from(new_cap.sample_rate);
-                            self.mixer_handle.switch_sys_stream(new_rx, new_rate);
-                            let after_snap = self.loopback_metrics.snapshot();
-                            self.fallback_machine.notify_mode_switched(
-                                WindowsLoopbackMode::DeviceLoopback,
-                                after_snap.nonzero_samples,
-                            );
-                            eprintln!(
-                                "wasapi: Device Loopback active on {:?} ({}Hz, {}ch)",
-                                new_cap.endpoint_name, new_cap.sample_rate, new_cap.channels
-                            );
-                            self.loopback_capture = Some(new_cap);
-                            if state_machine.state() == RecorderState::RecoveringTap {
-                                state_machine.finish_tap_recovery()?;
-                            }
-                        }
-                        Err((_prod, err)) => {
-                            self.fallback_machine.notify_switch_failed();
-                            eprintln!(
-                                "wasapi: warning: Device Loopback fallback failed: {err:#}"
-                            );
-                        }
+                    let switched = self.rebuild_loopback_stream(
+                        now,
+                        LoopbackRebuildSpec {
+                            mode: WindowsLoopbackMode::DeviceLoopback,
+                            target_endpoint: summary.active_meeting_render_device_id.clone(),
+                            excluded_pid: self.applied_excluded_pid,
+                            reason: "fallback_to_device_loopback",
+                        },
+                        state_machine,
+                        stop_requested,
+                    )?;
+                    if switched {
+                        self.fallback_machine
+                            .notify_mode_switched(WindowsLoopbackMode::DeviceLoopback);
+                    } else {
+                        self.fallback_machine.notify_switch_failed();
                     }
                 }
                 FallbackDecision::ExtremeConflictAlert { silent_duration } => {
@@ -3159,25 +3386,33 @@ mod windows_platform {
         };
 
         let initial_mode = active.fallback_machine.mode();
-        let mic_sample_rate = active.mic_capture.sample_rate;
+        let mic_sample_rate = active
+            .mic_capture
+            .as_ref()
+            .map(|m| m.sample_rate)
+            .unwrap_or(48_000);
         let initial_sys_rate = active
             .loopback_capture
             .as_ref()
             .map(|c| c.sample_rate)
             .unwrap_or(48_000);
 
-        let initial_excluded_pids = opts
+        let initial_blacklisted_pids = opts
             .blacklist
             .excluded_pids(process_watcher.latest_snapshots());
         eprintln!(
-            "recorder started (windows): state={} auto_detect={} output={} target_rate={}Hz mic={:?} ({}Hz, {}ch) loopback_mode={} endpoint={:?} ({}Hz) excluded_pids={:?}",
+            "recorder started (windows): state={} auto_detect={} output={} target_rate={}Hz mic={:?} ({}Hz, {}ch) loopback_mode={} endpoint={:?} ({}Hz) excluded_target_pid={} blacklisted_pids={:?}",
             state_machine.state(),
             opts.auto_detect,
             output_label,
             opts.sample_rate,
-            active.mic_capture.device_name,
+            active
+                .mic_capture
+                .as_ref()
+                .map(|m| m.device_name.as_str())
+                .unwrap_or("<none>"),
             mic_sample_rate,
-            active.mic_capture.channels,
+            active.mic_capture.as_ref().map(|m| m.channels).unwrap_or(0),
             initial_mode,
             active
                 .loopback_capture
@@ -3185,7 +3420,8 @@ mod windows_platform {
                 .map(|c| c.endpoint_name.as_str())
                 .unwrap_or("<none>"),
             initial_sys_rate,
-            initial_excluded_pids,
+            active.applied_excluded_pid,
+            initial_blacklisted_pids,
         );
 
         while !stop_requested.load(Ordering::Acquire) && !active.mixer_handle.is_finished() {
@@ -3246,6 +3482,13 @@ mod windows_platform {
                             if let Some(flushed) = promoted {
                                 state_machine.promote_to_recording()?;
                                 active.active_meeting_app = Some(app_id.as_str().to_owned());
+                                active.on_promote_to_recording(
+                                    now,
+                                    &summary,
+                                    &opts.blacklist,
+                                    &mut state_machine,
+                                    &stop_requested,
+                                )?;
                                 eprintln!(
                                     "auto-detect: promoted standby -> recording (app={app_id}, preroll_frames={flushed})"
                                 );
@@ -3271,7 +3514,13 @@ mod windows_platform {
                 }
             }
 
-            if let Err(err) = active.tick(now, &summary, &mut state_machine, &stop_requested) {
+            if let Err(err) = active.tick(
+                now,
+                &summary,
+                &opts.blacklist,
+                &mut state_machine,
+                &stop_requested,
+            ) {
                 eprintln!("wasapi: warning: loopback fallback tick error: {err:#}");
             }
 
@@ -3472,6 +3721,13 @@ mod windows_platform {
                             cap.session_client_id = Some(sid.clone());
                             cap.active_meeting_app = Some("manual".to_owned());
                             cap.manual_recording = true;
+                            let _ = cap.on_promote_to_recording(
+                                Instant::now(),
+                                ctx.process_watcher.latest_summary(),
+                                ctx.blacklist,
+                                ctx.state_machine,
+                                ctx.stop_requested,
+                            );
                             return ControlResponse {
                                 ok: true,
                                 error: None,
@@ -3890,6 +4146,13 @@ mod windows_platform {
                                 cap.session_client_id = Some(sid.clone());
                                 cap.active_meeting_app = Some(app_id.as_str().to_owned());
                                 cap.manual_recording = false;
+                                let _ = cap.on_promote_to_recording(
+                                    now,
+                                    &summary,
+                                    &blacklist,
+                                    &mut state_machine,
+                                    &stop_requested,
+                                );
                                 eprintln!(
                                     "daemon: auto-detect promoted standby -> recording (app={app_id}, session={sid}, preroll_frames={flushed})"
                                 );
@@ -3990,9 +4253,13 @@ mod windows_platform {
                             &mut active_capture,
                         );
                     }
-                } else if let Err(err) =
-                    cap.tick(now, &summary, &mut state_machine, &stop_requested)
-                {
+                } else if let Err(err) = cap.tick(
+                    now,
+                    &summary,
+                    &blacklist,
+                    &mut state_machine,
+                    &stop_requested,
+                ) {
                     eprintln!("daemon: Windows capture tick warning: {err:#}");
                 }
             }

@@ -4,9 +4,8 @@ use crate::capture::windows_fallback::{
 use crate::capture::{SampleProducer, TrackMetrics};
 use crate::detect::windows_procs::ensure_com_initialized;
 use anyhow::{Context, Result, bail};
-use ringbuf::traits::Producer;
+use ringbuf::traits::{Observer, Producer};
 use std::mem::{ManuallyDrop, size_of};
-use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -37,14 +36,75 @@ const EVENT_WAIT_TIMEOUT_MS: u32 = 50;
 const SILENT_KEEPALIVE_WAIT_MS: u32 = 50;
 const SCRATCH_MONO_LEN: usize = 512;
 
+/// Heap-pinned `AUDIOCLIENT_ACTIVATION_PARAMS` + `PROPVARIANT` kept alive by the COM activation
+/// callback (`AgileActivationHandler`) so that even if our 4-second timeout returns early,
+/// `mmdevapi.dll`'s async worker never reads dangling stack memory.
+struct PinnedActivationBlob {
+    _params: Pin<Box<AUDIOCLIENT_ACTIVATION_PARAMS>>,
+    prop: ManuallyDrop<PROPVARIANT>,
+}
+
+// SAFETY: `PinnedActivationBlob` is immutable after construction; `_params` is heap-pinned and
+// `prop` is a read-only `VT_BLOB` descriptor referencing `_params` with no thread affinity.
+unsafe impl Send for PinnedActivationBlob {}
+// SAFETY: Read-only after construction; safe to share across threads until final `Arc` drop.
+unsafe impl Sync for PinnedActivationBlob {}
+
+impl PinnedActivationBlob {
+    fn new(target_pid: u32, include_tree: bool) -> Arc<Self> {
+        let mut params = Box::pin(AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: target_pid,
+                    ProcessLoopbackMode: if include_tree {
+                        PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+                    } else {
+                        PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+                    },
+                },
+            },
+        });
+        let blob_ptr = std::ptr::from_mut(params.as_mut().get_mut()).cast();
+        let raw_prop = PROPVARIANT {
+            Anonymous: PROPVARIANT_0 {
+                Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                    vt: VT_BLOB,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: PROPVARIANT_0_0_0 {
+                        blob: windows::Win32::System::Com::BLOB {
+                            cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                            pBlobData: blob_ptr,
+                        },
+                    },
+                }),
+            },
+        };
+        Arc::new(Self {
+            _params: params,
+            prop: ManuallyDrop::new(raw_prop),
+        })
+    }
+
+    fn prop_ptr(&self) -> *const PROPVARIANT {
+        std::ptr::from_ref(&*self.prop)
+    }
+}
+
 #[implement(IActivateAudioInterfaceCompletionHandler)]
 struct AgileActivationHandler {
     state: Arc<(Mutex<bool>, Condvar)>,
+    _activation_blob: Arc<PinnedActivationBlob>,
 }
 
 impl AgileActivationHandler {
-    fn new(state: Arc<(Mutex<bool>, Condvar)>) -> Self {
-        Self { state }
+    fn new(state: Arc<(Mutex<bool>, Condvar)>, blob: Arc<PinnedActivationBlob>) -> Self {
+        Self {
+            state,
+            _activation_blob: blob,
+        }
     }
 }
 
@@ -63,59 +123,29 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for AgileActivationHandler_Im
 }
 
 /// Activates a WASAPI Process Loopback `IAudioClient` via `ActivateAudioInterfaceAsync`
-/// with a bounded timeout (4s) and immediately releases `IActivateAudioInterfaceAsyncOperation`
-/// once the `IAudioClient` is extracted (preventing re-activation failures on the same PID).
+/// with a bounded timeout (4s), heap-pinned activation parameters owned by the COM handler,
+/// and immediate release of `IActivateAudioInterfaceAsyncOperation` once `IAudioClient` is read.
 fn activate_process_loopback_iaudioclient(
     target_pid: u32,
     include_tree: bool,
     timeout: Duration,
 ) -> Result<IAudioClient> {
-    let mut activation_params = AUDIOCLIENT_ACTIVATION_PARAMS {
-        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
-            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-                TargetProcessId: target_pid,
-                ProcessLoopbackMode: if include_tree {
-                    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
-                } else {
-                    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
-                },
-            },
-        },
-    };
-    let pinned_params = Pin::new(&mut activation_params);
-
-    let raw_prop = PROPVARIANT {
-        Anonymous: PROPVARIANT_0 {
-            Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
-                vt: VT_BLOB,
-                wReserved1: 0,
-                wReserved2: 0,
-                wReserved3: 0,
-                Anonymous: PROPVARIANT_0_0_0 {
-                    blob: windows::Win32::System::Com::BLOB {
-                        cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-                        pBlobData: std::ptr::from_mut(pinned_params.get_mut()).cast(),
-                    },
-                },
-            }),
-        },
-    };
-    let activation_prop = ManuallyDrop::new(raw_prop);
-    let pinned_prop = Pin::new(activation_prop.deref());
+    let blob = PinnedActivationBlob::new(target_pid, include_tree);
+    let prop_ptr = blob.prop_ptr();
 
     let state = Arc::new((Mutex::new(false), Condvar::new()));
-    // Note: `windows-core` `#[implement(...)]` automatically implements `IAgileObject`.
+    // Note: `windows-core` `#[implement(...)]` automatically implements `IAgileObject`, and
+    // storing `Arc<PinnedActivationBlob>` on the handler keeps `prop_ptr` valid until COM finishes.
     let callback: IActivateAudioInterfaceCompletionHandler =
-        AgileActivationHandler::new(Arc::clone(&state)).into();
+        AgileActivationHandler::new(Arc::clone(&state), Arc::clone(&blob)).into();
 
-    // SAFETY: `pinned_prop` points to a valid `VT_BLOB` `PROPVARIANT` whose backing
-    // `AUDIOCLIENT_ACTIVATION_PARAMS` stays pinned on the stack until this function returns.
+    // SAFETY: `prop_ptr` points to a heap-pinned `VT_BLOB` `PROPVARIANT` owned by both `blob` and
+    // the COM `callback`, remaining valid even if we time out and return before `mmdevapi.dll` finishes.
     let operation = unsafe {
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
-            Some(std::ptr::from_ref(pinned_prop.get_ref())),
+            Some(prop_ptr),
             &callback,
         )
     }
@@ -279,8 +309,10 @@ fn push_wasapi_packet_to_ring(
     let mut pushed = 0usize;
     let mut dropped = 0usize;
 
-    if pad_silence_frames > 0 {
-        let (p, d) = push_zero_frames(pad_silence_frames, producer);
+    // Never allow pre-packet silence padding to consume space needed for the real audio packet.
+    let bounded_pad = pad_silence_frames.min(producer.vacant_len().saturating_sub(frames));
+    if bounded_pad > 0 {
+        let (p, d) = push_zero_frames(bounded_pad, producer);
         pushed += p;
         dropped += d;
     }
@@ -488,19 +520,21 @@ impl SilentRenderKeepalive {
                             if stop_bg.load(Ordering::Acquire) {
                                 break;
                             }
-                            if let Ok(avail) = client.get_available_space_in_frames()
-                                && avail > 0
-                            {
-                                let needed = (avail as usize).saturating_mul(bytes_per_frame);
-                                if zeros.len() < needed {
-                                    zeros.resize(needed, 0);
+                            match client.get_available_space_in_frames() {
+                                Ok(avail) if avail > 0 => {
+                                    let needed = (avail as usize).saturating_mul(bytes_per_frame);
+                                    if zeros.len() < needed {
+                                        zeros.resize(needed, 0);
+                                    }
+                                    if render_client
+                                        .write_to_device(&zeros[..needed], Some(silent_flags))
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
                                 }
-                                if render_client
-                                    .write_to_device(&zeros[..needed], Some(silent_flags))
-                                    .is_err()
-                                {
-                                    break;
-                                }
+                                Ok(_) => {}
+                                Err(_) => break,
                             }
                         }
                         let _ = client.stop_stream();
@@ -569,7 +603,9 @@ pub struct WindowsLoopbackCapture {
     pub channels: u16,
     pub endpoint_name: String,
     pub endpoint_id: String,
+    pub excluded_target_pid: u32,
     pub metrics: Arc<TrackMetrics>,
+    invalidated: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     handle: Option<JoinHandle<SampleProducer>>,
 }
@@ -588,9 +624,12 @@ impl WindowsLoopbackCapture {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
+        let invalidated = Arc::new(AtomicBool::new(false));
+        let invalidated_bg = Arc::clone(&invalidated);
         let metrics_bg = Arc::clone(&metrics);
-        let (ready_tx, ready_rx) =
-            mpsc::sync_channel::<std::result::Result<LoopbackInitSuccess, (SampleProducer, anyhow::Error)>>(1);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<
+            std::result::Result<LoopbackInitSuccess, (SampleProducer, anyhow::Error)>,
+        >(1);
 
         let spawn_res = thread::Builder::new()
             .name(format!("heard-win-{mode}"))
@@ -601,7 +640,6 @@ impl WindowsLoopbackCapture {
                     Ok(bundle) => bundle,
                     Err(err) => {
                         let _ = ready_tx.send(Err((producer, err)));
-                        // Return a dummy never-used producer only if channel dropped; otherwise caller got it.
                         let (dummy_tx, _) = crate::capture::create_ring_buffer(1);
                         return dummy_tx;
                     }
@@ -614,7 +652,7 @@ impl WindowsLoopbackCapture {
                 // to match actual `GetNextPacketSize()` packets.
                 let mut scratch_bytes: Vec<u8> = Vec::with_capacity(pcm_fmt.bytes_per_frame * 2048);
 
-                while !stop_bg.load(Ordering::Acquire) {
+                'capture: while !stop_bg.load(Ordering::Acquire) {
                     let _ = h_event.wait_for_event(EVENT_WAIT_TIMEOUT_MS);
                     if stop_bg.load(Ordering::Acquire) {
                         break;
@@ -623,14 +661,21 @@ impl WindowsLoopbackCapture {
                     loop {
                         let next_frames = match capture_client.get_next_packet_size() {
                             Ok(Some(n)) => n,
-                            Ok(None) | Err(_) => 0,
+                            Ok(None) => 0,
+                            Err(err) => {
+                                eprintln!(
+                                    "wasapi: loopback ({mode}) GetNextPacketSize failed ({err}); marking invalidated for rebuild"
+                                );
+                                invalidated_bg.store(true, Ordering::Release);
+                                break 'capture;
+                            }
                         };
                         if next_frames == 0 {
                             break;
                         }
 
-                        let needed_bytes = (next_frames as usize)
-                            .saturating_mul(pcm_fmt.bytes_per_frame);
+                        let needed_bytes =
+                            (next_frames as usize).saturating_mul(pcm_fmt.bytes_per_frame);
                         if scratch_bytes.len() < needed_bytes {
                             scratch_bytes.resize(needed_bytes, 0);
                         }
@@ -640,12 +685,16 @@ impl WindowsLoopbackCapture {
                                 if frames_read == 0 {
                                     break;
                                 }
-                                let pad_frames =
-                                    match aligner.align_packet(buf_info.timestamp, frames_read) {
-                                        QpcAlignAction::PadSilence { frames, .. } => frames,
-                                        QpcAlignAction::Aligned
-                                        | QpcAlignAction::Reanchored { .. } => 0,
-                                    };
+                                let pad_frames = match aligner.align_packet_checked(
+                                    buf_info.timestamp,
+                                    frames_read,
+                                    buf_info.flags.timestamp_error,
+                                ) {
+                                    QpcAlignAction::PadSilence { frames, .. } => frames,
+                                    QpcAlignAction::Aligned | QpcAlignAction::Reanchored { .. } => {
+                                        0
+                                    }
+                                };
                                 push_wasapi_packet_to_ring(
                                     WasapiPacketView {
                                         raw_bytes: &scratch_bytes[..needed_bytes],
@@ -659,7 +708,13 @@ impl WindowsLoopbackCapture {
                                     &armed,
                                 );
                             }
-                            Err(_) => break,
+                            Err(err) => {
+                                eprintln!(
+                                    "wasapi: loopback ({mode}) read_from_device failed ({err}); marking invalidated for rebuild"
+                                );
+                                invalidated_bg.store(true, Ordering::Release);
+                                break 'capture;
+                            }
                         }
                     }
                 }
@@ -686,7 +741,9 @@ impl WindowsLoopbackCapture {
                 channels: info.channels,
                 endpoint_name: info.endpoint_name,
                 endpoint_id: info.endpoint_id,
+                excluded_target_pid: target_pid,
                 metrics,
+                invalidated,
                 stop_flag,
                 handle: Some(handle),
             }),
@@ -704,6 +761,10 @@ impl WindowsLoopbackCapture {
                 ))
             }
         }
+    }
+
+    pub fn is_invalidated(&self) -> bool {
+        self.invalidated.load(Ordering::Acquire)
     }
 
     pub fn stop_and_take_producer(mut self) -> Option<SampleProducer> {
@@ -875,6 +936,7 @@ pub struct WindowsMicCapture {
     pub sample_rate: u32,
     pub channels: u16,
     pub metrics: Arc<TrackMetrics>,
+    invalidated: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -885,10 +947,25 @@ impl WindowsMicCapture {
         armed: Arc<AtomicBool>,
         preferred_endpoint_id: Option<String>,
     ) -> Result<Self> {
-        let metrics = Arc::new(TrackMetrics::new());
+        Self::start_with_shared(
+            producer,
+            armed,
+            preferred_endpoint_id,
+            Arc::new(TrackMetrics::new()),
+        )
+    }
+
+    pub fn start_with_shared(
+        producer: SampleProducer,
+        armed: Arc<AtomicBool>,
+        preferred_endpoint_id: Option<String>,
+        metrics: Arc<TrackMetrics>,
+    ) -> Result<Self> {
         let metrics_bg = Arc::clone(&metrics);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
+        let invalidated = Arc::new(AtomicBool::new(false));
+        let invalidated_bg = Arc::clone(&invalidated);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<MicInitSuccess>>(1);
 
         let handle = thread::Builder::new()
@@ -897,16 +974,46 @@ impl WindowsMicCapture {
                 let mut producer = producer;
                 let init = (|| -> Result<(AudioClient, wasapi::Handle, wasapi::AudioCaptureClient, NativePcmFormat, MicInitSuccess)> {
                     ensure_com_initialized()?;
-                    let enumerator = DeviceEnumerator::new()
-                        .context("failed to create WASAPI DeviceEnumerator for microphone")?;
-                    let (device, dev_id, dev_name) = open_device_by_id_or_default(
-                        &enumerator,
-                        Direction::Capture,
-                        preferred_endpoint_id.as_deref(),
-                    )?;
-                    let mut client = device
-                        .get_iaudioclient()
-                        .with_context(|| format!("failed to get IAudioClient for mic {dev_name:?}"))?;
+                    // When no specific meeting capture endpoint is requested, prefer Windows
+                    // automatic stream routing (`new_default_device_client`) so default device
+                    // switches keep capturing seamlessly; fall back to `DeviceEnumerator` if needed.
+                    let (mut client, dev_id, dev_name) = match preferred_endpoint_id.as_deref() {
+                        None => match AudioClient::new_default_device_client(Direction::Capture) {
+                            Ok(auto_client) => (
+                                auto_client,
+                                String::new(),
+                                "<default-auto-routed-mic>".to_owned(),
+                            ),
+                            Err(_) => {
+                                let enumerator = DeviceEnumerator::new().context(
+                                    "failed to create WASAPI DeviceEnumerator for microphone",
+                                )?;
+                                let (device, dev_id, dev_name) = open_device_by_id_or_default(
+                                    &enumerator,
+                                    Direction::Capture,
+                                    None,
+                                )?;
+                                let client = device.get_iaudioclient().with_context(|| {
+                                    format!("failed to get IAudioClient for mic {dev_name:?}")
+                                })?;
+                                (client, dev_id, dev_name)
+                            }
+                        },
+                        Some(id) => {
+                            let enumerator = DeviceEnumerator::new().context(
+                                "failed to create WASAPI DeviceEnumerator for microphone",
+                            )?;
+                            let (device, dev_id, dev_name) = open_device_by_id_or_default(
+                                &enumerator,
+                                Direction::Capture,
+                                Some(id),
+                            )?;
+                            let client = device.get_iaudioclient().with_context(|| {
+                                format!("failed to get IAudioClient for mic {dev_name:?}")
+                            })?;
+                            (client, dev_id, dev_name)
+                        }
+                    };
                     let mix_format = client
                         .get_mixformat()
                         .with_context(|| format!("get_mixformat failed for mic {dev_name:?}"))?;
@@ -964,7 +1071,7 @@ impl WindowsMicCapture {
 
                 let mut scratch_bytes: Vec<u8> = Vec::with_capacity(pcm_fmt.bytes_per_frame * 2048);
 
-                while !stop_bg.load(Ordering::Acquire) {
+                'mic: while !stop_bg.load(Ordering::Acquire) {
                     let _ = h_event.wait_for_event(EVENT_WAIT_TIMEOUT_MS);
                     if stop_bg.load(Ordering::Acquire) {
                         break;
@@ -973,13 +1080,20 @@ impl WindowsMicCapture {
                     loop {
                         let next_frames = match capture_client.get_next_packet_size() {
                             Ok(Some(n)) => n,
-                            Ok(None) | Err(_) => 0,
+                            Ok(None) => 0,
+                            Err(err) => {
+                                eprintln!(
+                                    "wasapi: mic GetNextPacketSize failed ({err}); marking invalidated for rebuild"
+                                );
+                                invalidated_bg.store(true, Ordering::Release);
+                                break 'mic;
+                            }
                         };
                         if next_frames == 0 {
                             break;
                         }
-                        let needed_bytes = (next_frames as usize)
-                            .saturating_mul(pcm_fmt.bytes_per_frame);
+                        let needed_bytes =
+                            (next_frames as usize).saturating_mul(pcm_fmt.bytes_per_frame);
                         if scratch_bytes.len() < needed_bytes {
                             scratch_bytes.resize(needed_bytes, 0);
                         }
@@ -1001,7 +1115,13 @@ impl WindowsMicCapture {
                                     &armed,
                                 );
                             }
-                            Err(_) => break,
+                            Err(err) => {
+                                eprintln!(
+                                    "wasapi: mic read_from_device failed ({err}); marking invalidated for rebuild"
+                                );
+                                invalidated_bg.store(true, Ordering::Release);
+                                break 'mic;
+                            }
                         }
                     }
                 }
@@ -1017,6 +1137,7 @@ impl WindowsMicCapture {
                 sample_rate: info.sample_rate,
                 channels: info.channels,
                 metrics,
+                invalidated,
                 stop_flag,
                 handle: Some(handle),
             }),
@@ -1029,6 +1150,10 @@ impl WindowsMicCapture {
                 bail!("Windows microphone thread terminated before signaling readiness")
             }
         }
+    }
+
+    pub fn is_invalidated(&self) -> bool {
+        self.invalidated.load(Ordering::Acquire)
     }
 }
 

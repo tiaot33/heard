@@ -292,6 +292,10 @@ enum MixerControlMsg {
         consumer: SampleConsumer,
         input_rate_hz: f64,
     },
+    SwitchMicStream {
+        consumer: SampleConsumer,
+        input_rate_hz: f64,
+    },
     PromoteToRecording {
         target: RecordingTarget,
         cancel_flag: Option<Arc<AtomicBool>>,
@@ -472,6 +476,15 @@ impl AudioMixerHandle {
     pub fn switch_sys_stream(&self, consumer: SampleConsumer, input_rate_hz: f64) {
         if input_rate_hz.is_finite() && input_rate_hz > 0.0 {
             let _ = self.ctrl_tx.send(MixerControlMsg::SwitchSysStream {
+                consumer,
+                input_rate_hz,
+            });
+        }
+    }
+
+    pub fn switch_mic_stream(&self, consumer: SampleConsumer, input_rate_hz: f64) {
+        if input_rate_hz.is_finite() && input_rate_hz > 0.0 {
+            let _ = self.ctrl_tx.send(MixerControlMsg::SwitchMicStream {
                 consumer,
                 input_rate_hz,
             });
@@ -1120,6 +1133,37 @@ fn run_mixer_loop_with_context(
                         sys_stalled = false;
                         enqueue_rate_updates(&mut pending_ctrl, &mut sys.pending_rate_changes);
                     }
+                    MixerControlMsg::SwitchMicStream { .. } => {
+                        let Some(MixerControlMsg::SwitchMicStream {
+                            consumer: new_consumer,
+                            input_rate_hz,
+                        }) = pending_ctrl.pop_front()
+                        else {
+                            break;
+                        };
+                        handled_stream_ctrl = true;
+                        let max_drain = mic_rx.occupied_len();
+                        let _ = drain_consumer_bounded(
+                            &mut mic_rx,
+                            &mut mic_buf,
+                            &mut mic_resampler,
+                            &mut state.mic_pending,
+                            Some(max_drain),
+                        );
+                        mic_resampler.flush(&mut state.mic_pending);
+                        let rem = state.mic_pending.len().max(state.sys_pending.len());
+                        if rem > 0 {
+                            state.emit_frames(rem)?;
+                        }
+                        mic_rx = new_consumer;
+                        apply_sys_rate(
+                            &mut mic_resampler,
+                            input_rate_hz,
+                            &mut state.mic_pending,
+                            config.target_sample_rate,
+                        );
+                        mic_stalled = false;
+                    }
                     MixerControlMsg::PromoteToRecording { .. } => {
                         let Some(MixerControlMsg::PromoteToRecording {
                             target,
@@ -1226,6 +1270,23 @@ fn run_mixer_loop_with_context(
                                 state.emit_frames(rem)?;
                             }
                             sys.switch_stream(new_consumer, input_rate_hz, &mut state.sys_pending);
+                        }
+                        Some(MixerControlMsg::SwitchMicStream {
+                            consumer: new_consumer,
+                            input_rate_hz,
+                        }) => {
+                            mic_resampler.flush(&mut state.mic_pending);
+                            let rem = state.mic_pending.len().max(state.sys_pending.len());
+                            if rem > 0 {
+                                state.emit_frames(rem)?;
+                            }
+                            mic_rx = new_consumer;
+                            apply_sys_rate(
+                                &mut mic_resampler,
+                                input_rate_hz,
+                                &mut state.mic_pending,
+                                config.target_sample_rate,
+                            );
                         }
                         Some(MixerControlMsg::TapRecoveryStarted) => {
                             sys.pending_rate_changes.clear();
@@ -1845,6 +1906,46 @@ mod tests {
         let second_half_hz = count_rising_zero_crossings(&right[12_000..]) * 4;
         assert!((640..=680).contains(&first_half_hz), "got {first_half_hz}");
         assert!((640..=680).contains(&second_half_hz), "got {second_half_hz}");
+    }
+
+    #[test]
+    fn switch_mic_stream_drains_old_consumer_and_resamples_new_mic_rate() {
+        let path = temp_wav_path("switch-mic-stream");
+        let (mut mic_tx1, mic_rx1) = create_ring_buffer(65_536);
+        let (mut mic_tx2, mic_rx2) = create_ring_buffer(65_536);
+        let (mut sys_tx, sys_rx) = create_ring_buffer(65_536);
+
+        let armed = Arc::new(AtomicBool::new(true));
+        let cfg = MixerConfig::new(48_000, 48_000, 48_000);
+        let handle = AudioMixerHandle::spawn(path.clone(), cfg, mic_rx1, sys_rx, armed).unwrap();
+
+        let mic_a = sine_wave(440.0, 48_000, 12_000, 0.4);
+        let sys_a = sine_wave(660.0, 48_000, 12_000, 0.4);
+        assert_eq!(mic_tx1.push_slice(&mic_a), 12_000);
+        assert_eq!(sys_tx.push_slice(&sys_a), 12_000);
+        thread::sleep(Duration::from_millis(25));
+
+        handle.switch_mic_stream(mic_rx2, 16_000.0);
+        thread::sleep(Duration::from_millis(25));
+
+        let mic_b = sine_wave(440.0, 16_000, 4_000, 0.4);
+        let sys_b = sine_wave(660.0, 48_000, 12_000, 0.4);
+        assert_eq!(mic_tx2.push_slice(&mic_b), 4_000);
+        assert_eq!(sys_tx.push_slice(&sys_b), 12_000);
+
+        let stats = handle.stop_and_join().unwrap();
+        let (_spec, left, _right) = read_stereo_wav(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert!(
+            (23_900..=24_100).contains(&stats.frames_written),
+            "expected ~24000 frames across mic switch, got {}",
+            stats.frames_written
+        );
+        let first_half_hz = count_rising_zero_crossings(&left[..12_000]) * 4;
+        let second_half_hz = count_rising_zero_crossings(&left[12_000..]) * 4;
+        assert!((420..=460).contains(&first_half_hz), "got {first_half_hz}");
+        assert!((420..=460).contains(&second_half_hz), "got {second_half_hz}");
     }
 
     #[test]
