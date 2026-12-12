@@ -2,11 +2,14 @@ package ingest
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -343,5 +346,105 @@ func TestWatcherCreationTimePriorityOverFilenameAndMtimeAndDualTrackMerge(t *tes
 	}
 	if deskRole != "primary" {
 		t.Fatalf("desktop role = %q, want primary", deskRole)
+	}
+}
+
+func readProcessRSSMB(t *testing.T) float64 {
+	t.Helper()
+	out, err := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(os.Getpid())).Output()
+	if err != nil {
+		t.Fatalf("read process RSS: %v", err)
+	}
+	kb, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil {
+		t.Fatalf("parse process RSS %q: %v", string(out), err)
+	}
+	return float64(kb) / 1024.0
+}
+
+func TestPerfInbox20FilesPollOnce(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping 20-file inbox perf test in short mode")
+	}
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe not found in PATH")
+	}
+
+	ctx := t.Context()
+	store, svc, dataDir := newTestEnv(t)
+	inboxDir := filepath.Join(dataDir, "inbox")
+	plaudDir := filepath.Join(inboxDir, "plaud")
+	ankerDir := filepath.Join(inboxDir, "anker")
+	for _, d := range []string{plaudDir, ankerDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	watcher, err := NewWatcher(inboxDir, 50*time.Millisecond, svc, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("NewWatcher: %v", err)
+	}
+	watcher.location = time.UTC
+
+	// Generate 20 distinct audio files: 10 M4As with creation_time (ffprobe path) and 10 WAVs (fast WAV path).
+	const totalFiles = 20
+	baseTS := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	for i := range totalFiles {
+		ts := baseTS.Add(time.Duration(i*5) * time.Minute)
+		if i < 10 {
+			m4aPath := filepath.Join(plaudDir, fmt.Sprintf("plaud_%02d.m4a", i))
+			cmd := exec.CommandContext(ctx, "ffmpeg",
+				"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+				"-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=%d:sample_rate=16000:duration=1", 400+i*20),
+				"-c:a", "aac",
+				"-metadata", "creation_time="+ts.Format(time.RFC3339),
+				m4aPath,
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("ffmpeg m4a %d: %v (%s)", i, err, string(out))
+			}
+		} else {
+			wav := makeTestWAV(1, 16000, 1000, byte(0x80+i))
+			dir := inboxDir
+			if i%2 == 0 {
+				dir = ankerDir
+			}
+			wavPath := filepath.Join(dir, fmt.Sprintf("REC_%s_%02d.wav", ts.Format("20060102_150405"), i))
+			if err := os.WriteFile(wavPath, wav, 0o644); err != nil {
+				t.Fatalf("write wav %d: %v", i, err)
+			}
+		}
+	}
+
+	// First poll records initial snapshots; second poll probes and ingests all 20 files.
+	watcher.PollOnce(ctx)
+
+	start := time.Now()
+	watcher.PollOnce(ctx)
+	elapsed := time.Since(start)
+	peakRSSMB := readProcessRSSMB(t)
+
+	var assetCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM audio_assets`).Scan(&assetCount); err != nil {
+		t.Fatalf("count ingested assets: %v", err)
+	}
+	if assetCount != totalFiles {
+		t.Fatalf("ingested assets = %d, want %d", assetCount, totalFiles)
+	}
+
+	perFile := elapsed / totalFiles
+	t.Logf("inbox 20-file PollOnce: total=%v per_file=%v rss=%.2fMB (race=%v)", elapsed, perFile, peakRSSMB, raceDetectorEnabled)
+
+	if !raceDetectorEnabled {
+		if perFile > 5*time.Second {
+			t.Fatalf("per-file probe+ingest latency %v exceeded 5s gate", perFile)
+		}
+		if peakRSSMB > 120.0 {
+			t.Fatalf("peak RSS %.2f MB exceeded 120 MB gate", peakRSSMB)
+		}
 	}
 }
