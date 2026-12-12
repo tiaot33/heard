@@ -73,6 +73,14 @@ func TestMigrationV6UpgradeFromV5PreservesExistingRows(t *testing.T) {
 		t.Fatalf("upgraded audio_asset external cols = (%q, %q), want empty defaults", extSource, extID)
 	}
 
+	var tsTrusted int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT timestamp_trusted FROM sessions WHERE id = 's-v5'`).Scan(&tsTrusted); err != nil {
+		t.Fatalf("query upgraded session timestamp_trusted: %v", err)
+	}
+	if tsTrusted != 1 {
+		t.Fatalf("upgraded session timestamp_trusted = %d, want 1", tsTrusted)
+	}
+
 	for _, tbl := range []string{"pull_sync_cursors", "pull_sync_items"} {
 		var name string
 		if err := store.Reader().QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&name); err != nil {
@@ -221,5 +229,21 @@ func TestPullSyncCursorsAndItemsStore(t *testing.T) {
 	finalCur, _, err := store.GetPullSyncCursor(ctx, "cas-src")
 	if err != nil || finalCur.Cursor != "c2" || finalCur.Version != 2 {
 		t.Fatalf("final cas-src cursor = (%+v, %v), want cursor=c2 version=2", finalCur, err)
+	}
+
+	// Version-guarded error recording must not clobber a newer cursor version.
+	if err := store.RecordPullSyncErrorIfVersion(ctx, "cas-src", 1, "stale error", t3); err != nil {
+		t.Fatalf("RecordPullSyncErrorIfVersion(stale): %v", err)
+	}
+	afterStaleErr, _, _ := store.GetPullSyncCursor(ctx, "cas-src")
+	if afterStaleErr.LastError != "" || afterStaleErr.Cursor != "c2" {
+		t.Fatalf("stale RecordPullSyncErrorIfVersion clobbered newer row: %+v", afterStaleErr)
+	}
+	if err := store.RecordPullSyncErrorIfVersion(ctx, "cas-src", 2, "current error", t3); err != nil {
+		t.Fatalf("RecordPullSyncErrorIfVersion(current): %v", err)
+	}
+	afterCurErr, _, _ := store.GetPullSyncCursor(ctx, "cas-src")
+	if afterCurErr.LastError != "current error" || afterCurErr.Cursor != "c2" {
+		t.Fatalf("current RecordPullSyncErrorIfVersion = %+v, want last_error='current error'", afterCurErr)
 	}
 }

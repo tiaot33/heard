@@ -183,6 +183,43 @@ func (s *Store) RecordPullSyncError(ctx context.Context, sourceName, errMsg stri
 	})
 }
 
+func (s *Store) RecordPullSyncErrorIfVersion(ctx context.Context, sourceName string, expectedVersion int64, errMsg string, at time.Time) error {
+	sourceName = strings.TrimSpace(sourceName)
+	if sourceName == "" {
+		return &ValidationError{Msg: "source_name must not be empty"}
+	}
+	if expectedVersion < 0 {
+		return &ValidationError{Msg: "expectedVersion must be >= 0"}
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	ts := FormatTimestamp(at)
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		if expectedVersion == 0 {
+			_, err = tx.ExecContext(ctx, `
+				INSERT INTO pull_sync_cursors (source_name, cursor, last_synced_at, last_error, version, updated_at)
+				VALUES (?, '', '', ?, 0, ?)
+				ON CONFLICT(source_name) DO UPDATE SET
+					last_error = excluded.last_error,
+					updated_at = excluded.updated_at
+				WHERE pull_sync_cursors.version = 0
+			`, sourceName, errMsg, ts)
+		} else {
+			_, err = tx.ExecContext(ctx, `
+				UPDATE pull_sync_cursors
+				SET last_error = ?, updated_at = ?
+				WHERE source_name = ? AND version = ?
+			`, errMsg, ts, sourceName, expectedVersion)
+		}
+		if err != nil {
+			return fmt.Errorf("record pull sync error %q: %w", sourceName, err)
+		}
+		return nil
+	})
+}
+
 func (s *Store) HasPullSyncItem(ctx context.Context, sourceName, externalID string) (bool, error) {
 	sourceName = strings.TrimSpace(sourceName)
 	if sourceName == "" || strings.TrimSpace(externalID) == "" {
@@ -196,7 +233,7 @@ func (s *Store) HasPullSyncItem(ctx context.Context, sourceName, externalID stri
 		)
 	`, sourceName, externalID).Scan(&exists)
 	if err != nil {
-		return false, fmt.Errorf("check pull sync item (%q, %q): %w", sourceName, externalID, err)
+		return false, fmt.Errorf("check pull sync item for %q: %w", sourceName, err)
 	}
 	return exists, nil
 }
@@ -218,7 +255,7 @@ func (s *Store) GetPullSyncItem(ctx context.Context, sourceName, externalID stri
 		return PullSyncItem{}, false, nil
 	}
 	if err != nil {
-		return PullSyncItem{}, false, fmt.Errorf("get pull sync item (%q, %q): %w", sourceName, externalID, err)
+		return PullSyncItem{}, false, fmt.Errorf("get pull sync item for %q: %w", sourceName, err)
 	}
 	return item, true, nil
 }
@@ -239,7 +276,7 @@ func (s *Store) RecordPullSyncItem(ctx context.Context, item PullSyncItem) error
 			ON CONFLICT(source_name, external_id) DO NOTHING
 		`, item.SourceName, item.ExternalID, item.AssetID, item.SessionID, item.SHA256, createdAt)
 		if err != nil {
-			return fmt.Errorf("record pull sync item (%q, %q): %w", item.SourceName, item.ExternalID, err)
+			return fmt.Errorf("record pull sync item for %q: %w", item.SourceName, err)
 		}
 		return nil
 	})

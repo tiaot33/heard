@@ -416,17 +416,21 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 		if len(matchedSessions) == 0 {
 			sessionID := uuid.NewV7().String()
 			tagsJSON := marshalTags(meta.Tags)
+			tsTrustedInt := 1
+			if opts.DisableTimeOverlapMerge {
+				tsTrustedInt = 0
+			}
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO sessions (
 					id, session_client_id, title, source_type, source_app, device_name,
 					started_at, ended_at, duration_ms, primary_asset_id, status,
-					tags_json, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)
+					tags_json, timestamp_trusted, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)
 			`,
 				sessionID, nullIfEmpty(meta.SessionClientID), meta.TitleHint,
 				meta.SourceType, meta.SourceApp, meta.DeviceName,
 				formatTime(startTime), formatTime(endTime), durationMs,
-				assetID, tagsJSON, nowStr, nowStr,
+				assetID, tagsJSON, tsTrustedInt, nowStr, nowStr,
 			); err != nil {
 				return fmt.Errorf("insert session: %w", err)
 			}
@@ -699,7 +703,8 @@ func findMatchingSessions(ctx context.Context, tx *sql.Tx, clientID string, star
 			SELECT id, COALESCE(session_client_id, ''), title, source_type, source_app, device_name,
 			       started_at, ended_at, duration_ms, COALESCE(primary_asset_id, ''), status, tags_json
 			FROM sessions
-			WHERE started_at <= ? AND ended_at >= ?
+			WHERE timestamp_trusted = 1
+			  AND started_at <= ? AND ended_at >= ?
 			ORDER BY started_at ASC, id ASC
 		`, maxStarted, minEnded)
 		if err != nil {
@@ -1103,7 +1108,7 @@ func upsertPullSyncItemTx(ctx context.Context, tx *sql.Tx, sourceName, externalI
 		   OR NOT EXISTS (SELECT 1 FROM audio_assets WHERE id = pull_sync_items.asset_id)
 	`, sourceName, externalID, assetID, sessionID, hash, createdAt)
 	if err != nil {
-		return fmt.Errorf("upsert pull_sync_items (%q, %q): %w", sourceName, externalID, err)
+		return fmt.Errorf("upsert pull_sync_items for %q: %w", sourceName, err)
 	}
 	return nil
 }
@@ -1127,7 +1132,7 @@ func (s *Service) lookupAndHealExistingPullSyncItem(ctx context.Context, tx *sql
 		return Result{}, false, nil
 	}
 	if err != nil {
-		return Result{}, false, fmt.Errorf("lookup existing pull sync item (%q, %q): %w", sourceName, externalID, err)
+		return Result{}, false, fmt.Errorf("lookup existing pull sync item for %q: %w", sourceName, err)
 	}
 
 	// Keep pull_sync_items.session_id synchronized with the asset's current session.

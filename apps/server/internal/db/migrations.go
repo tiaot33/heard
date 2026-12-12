@@ -321,6 +321,7 @@ CREATE TABLE IF NOT EXISTS pull_sync_items (
 
 ALTER TABLE audio_assets ADD COLUMN external_source TEXT NOT NULL DEFAULT '';
 ALTER TABLE audio_assets ADD COLUMN external_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN timestamp_trusted INTEGER NOT NULL DEFAULT 1;
 CREATE INDEX IF NOT EXISTS idx_audio_assets_external ON audio_assets(external_source, external_id);
 `,
 	},
