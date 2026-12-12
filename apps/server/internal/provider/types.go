@@ -97,6 +97,33 @@ type LLMProvider interface {
 	Summarize(ctx context.Context, req SummarizeRequest) (SummarizeResult, error)
 }
 
+type CorrectionLine struct {
+	Seq     int    `json:"seq"`
+	Speaker string `json:"speaker"`
+	Text    string `json:"text"`
+}
+
+type CorrectTranscriptRequest struct {
+	Hotwords      []string
+	ContextBefore []CorrectionLine
+	Window        []CorrectionLine
+	ContextAfter  []CorrectionLine
+}
+
+type CorrectionEdit struct {
+	Seq  int    `json:"seq"`
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+type CorrectTranscriptResult struct {
+	Edits []CorrectionEdit `json:"edits"`
+}
+
+type TranscriptCorrector interface {
+	CorrectTranscript(ctx context.Context, req CorrectTranscriptRequest) (CorrectTranscriptResult, error)
+}
+
 type APIError struct {
 	Provider   string
 	StatusCode int

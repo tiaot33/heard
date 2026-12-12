@@ -1031,3 +1031,90 @@ func TestDeepgramTransportErrorRedactsHotwordsQuery(t *testing.T) {
 		}
 	})
 }
+
+func TestOpenAICompatLLMCorrectTranscript(t *testing.T) {
+	ctx := t.Context()
+
+	var (
+		gotReq   openAIChatRequest
+		respBody string
+		status   = http.StatusOK
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &gotReq)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(respBody))
+	}))
+	defer srv.Close()
+
+	llm, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  "sk-correct",
+		Model:   "gpt-4o-mini",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM: %v", err)
+	}
+
+	var _ TranscriptCorrector = llm
+
+	emptyRes, err := llm.CorrectTranscript(ctx, CorrectTranscriptRequest{})
+	if err != nil || len(emptyRes.Edits) != 0 {
+		t.Fatalf("empty window = (%+v, %v), want empty nil", emptyRes, err)
+	}
+
+	content := "```json\n" + `{"edits":[{"seq":3,"from":"飞数妙计","to":"飞书妙记"},{"seq":4,"from":"太瑞","to":"Tauri"}]}` + "\n```"
+	b, _ := json.Marshal(map[string]any{
+		"choices": []map[string]any{{"message": map[string]any{"content": content}}},
+	})
+	respBody = string(b)
+
+	res, err := llm.CorrectTranscript(ctx, CorrectTranscriptRequest{
+		Hotwords:      []string{"飞书妙记", "Tauri"},
+		ContextBefore: []CorrectionLine{{Seq: 2, Speaker: "[我]", Text: "下面对齐桌面端工具链。"}},
+		Window: []CorrectionLine{
+			{Seq: 3, Speaker: "spk_0", Text: "我们参考了飞数妙计的导出体验。"},
+			{Seq: 4, Speaker: "[我]", Text: "前端壳子这次确定用太瑞。"},
+		},
+		ContextAfter: []CorrectionLine{{Seq: 5, Speaker: "spk_0", Text: "好，那就这么定了。"}},
+	})
+	if err != nil {
+		t.Fatalf("CorrectTranscript: %v", err)
+	}
+	if gotReq.ResponseFormat.Type != "json_object" || gotReq.Temperature != 0 {
+		t.Fatalf("unexpected chat request options: %+v", gotReq)
+	}
+	if len(gotReq.Messages) != 2 || !strings.Contains(gotReq.Messages[1].Content, "飞书妙记") || !strings.Contains(gotReq.Messages[1].Content, "[seq=3]") {
+		t.Fatalf("unexpected correction prompt messages: %+v", gotReq.Messages)
+	}
+	if len(res.Edits) != 2 || res.Edits[0] != (CorrectionEdit{Seq: 3, From: "飞数妙计", To: "飞书妙记"}) || res.Edits[1] != (CorrectionEdit{Seq: 4, From: "太瑞", To: "Tauri"}) {
+		t.Fatalf("unexpected edits: %+v", res.Edits)
+	}
+
+	bEmpty, _ := json.Marshal(map[string]any{
+		"choices": []map[string]any{{"message": map[string]any{"content": `{"edits":[]}`}}},
+	})
+	respBody = string(bEmpty)
+	noEdits, err := llm.CorrectTranscript(ctx, CorrectTranscriptRequest{
+		Window: []CorrectionLine{{Seq: 1, Speaker: "[我]", Text: "这句话没有错别字。"}},
+	})
+	if err != nil || len(noEdits.Edits) != 0 {
+		t.Fatalf("no-op edits = (%+v, %v), want empty nil", noEdits, err)
+	}
+
+	bMissing, _ := json.Marshal(map[string]any{
+		"choices": []map[string]any{{"message": map[string]any{"content": `{"summary":"wrong schema"}`}}},
+	})
+	respBody = string(bMissing)
+	if _, err := llm.CorrectTranscript(ctx, CorrectTranscriptRequest{
+		Window: []CorrectionLine{{Seq: 1, Speaker: "[我]", Text: "测试"}},
+	}); err == nil {
+		t.Fatal("expected error when edits array is missing")
+	}
+}

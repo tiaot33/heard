@@ -45,6 +45,10 @@ type Config struct {
 	LLMBaseURL           string
 	LLMAPIKey            string
 	LLMModel             string
+	CorrectionEnabled    bool
+	CorrectionBaseURL    string
+	CorrectionAPIKey     string
+	CorrectionModel      string
 	PipelineWorkers      int
 	PipelineLeaseTTL     time.Duration
 	PipelinePollInterval time.Duration
@@ -74,6 +78,18 @@ func (c Config) LLMEnabled() bool {
 	return strings.TrimSpace(c.LLMBaseURL) != "" ||
 		strings.TrimSpace(c.LLMAPIKey) != "" ||
 		strings.TrimSpace(c.LLMModel) != ""
+}
+
+func (c Config) EffectiveCorrectionBaseURL() string {
+	return cmp.Or(strings.TrimSpace(c.CorrectionBaseURL), strings.TrimSpace(c.LLMBaseURL))
+}
+
+func (c Config) EffectiveCorrectionAPIKey() string {
+	return cmp.Or(strings.TrimSpace(c.CorrectionAPIKey), strings.TrimSpace(c.LLMAPIKey))
+}
+
+func (c Config) EffectiveCorrectionModel() string {
+	return cmp.Or(strings.TrimSpace(c.CorrectionModel), strings.TrimSpace(c.LLMModel))
 }
 
 func (c Config) Validate() error {
@@ -138,6 +154,18 @@ func (c Config) Validate() error {
 		}
 	}
 
+	if c.CorrectionEnabled {
+		if err := validateHTTPURL("HEARD_LLM_CORRECT_BASE_URL", c.EffectiveCorrectionBaseURL()); err != nil {
+			errs = append(errs, err)
+		}
+		if c.EffectiveCorrectionAPIKey() == "" {
+			errs = append(errs, errors.New("HEARD_LLM_CORRECT_API_KEY (or HEARD_LLM_API_KEY) is required when HEARD_CORRECTION_ENABLED is true"))
+		}
+		if c.EffectiveCorrectionModel() == "" {
+			errs = append(errs, errors.New("HEARD_LLM_CORRECT_MODEL (or HEARD_LLM_MODEL) is required when HEARD_CORRECTION_ENABLED is true"))
+		}
+	}
+
 	if c.PipelineWorkers <= 0 {
 		errs = append(errs, errors.New("HEARD_PIPELINE_WORKERS must be positive"))
 	}
@@ -187,6 +215,9 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		LLMBaseURL:           strings.TrimSpace(getenv("HEARD_LLM_BASE_URL")),
 		LLMAPIKey:            strings.TrimSpace(getenv("HEARD_LLM_API_KEY")),
 		LLMModel:             strings.TrimSpace(getenv("HEARD_LLM_MODEL")),
+		CorrectionBaseURL:    strings.TrimSpace(getenv("HEARD_LLM_CORRECT_BASE_URL")),
+		CorrectionAPIKey:     strings.TrimSpace(getenv("HEARD_LLM_CORRECT_API_KEY")),
+		CorrectionModel:      strings.TrimSpace(getenv("HEARD_LLM_CORRECT_MODEL")),
 		PipelineWorkers:      DefaultPipelineWorkers,
 		PipelineLeaseTTL:     DefaultPipelineLeaseTTL,
 		PipelinePollInterval: DefaultPipelinePollInterval,
@@ -225,6 +256,14 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		cfg.PipelineLeaseTTL = d
 	}
 
+	if raw := strings.TrimSpace(getenv("HEARD_CORRECTION_ENABLED")); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid HEARD_CORRECTION_ENABLED %q: %w", raw, err)
+		}
+		cfg.CorrectionEnabled = b
+	}
+
 	if raw := strings.TrimSpace(getenv("HEARD_PIPELINE_POLL_INTERVAL")); raw != "" {
 		d, err := time.ParseDuration(raw)
 		if err != nil {
@@ -254,6 +293,10 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	fs.StringVar(&cfg.LLMBaseURL, "llm-base-url", cfg.LLMBaseURL, "Cloud LLM base URL")
 	fs.StringVar(&cfg.LLMAPIKey, "llm-api-key", cfg.LLMAPIKey, "Cloud LLM API key")
 	fs.StringVar(&cfg.LLMModel, "llm-model", cfg.LLMModel, "Cloud LLM model")
+	fs.BoolVar(&cfg.CorrectionEnabled, "correction-enabled", cfg.CorrectionEnabled, "Enable optional LLM sparse transcript typo correction")
+	fs.StringVar(&cfg.CorrectionBaseURL, "llm-correct-base-url", cfg.CorrectionBaseURL, "Cloud LLM base URL for transcript correction")
+	fs.StringVar(&cfg.CorrectionAPIKey, "llm-correct-api-key", cfg.CorrectionAPIKey, "Cloud LLM API key for transcript correction")
+	fs.StringVar(&cfg.CorrectionModel, "llm-correct-model", cfg.CorrectionModel, "Cloud LLM model for transcript correction")
 	fs.IntVar(&cfg.PipelineWorkers, "pipeline-workers", cfg.PipelineWorkers, "Number of concurrent pipeline workers")
 	fs.DurationVar(&cfg.PipelineLeaseTTL, "pipeline-lease-ttl", cfg.PipelineLeaseTTL, "Lease TTL for claimed pipeline jobs")
 	fs.DurationVar(&cfg.PipelinePollInterval, "pipeline-poll-interval", cfg.PipelinePollInterval, "Pipeline job polling interval")
@@ -267,6 +310,9 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	}
 
 	cfg.ASRProvider = strings.ToLower(strings.TrimSpace(cfg.ASRProvider))
+	cfg.CorrectionBaseURL = cfg.EffectiveCorrectionBaseURL()
+	cfg.CorrectionAPIKey = cfg.EffectiveCorrectionAPIKey()
+	cfg.CorrectionModel = cfg.EffectiveCorrectionModel()
 	if strings.TrimSpace(cfg.InboxDir) == "" {
 		cfg.InboxDir = filepath.Join(cfg.DataDir, "inbox")
 	}

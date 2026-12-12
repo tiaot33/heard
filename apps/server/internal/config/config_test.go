@@ -235,3 +235,118 @@ func TestLoadPipelineDefaultsAndFailClosedValidation(t *testing.T) {
 		t.Fatalf("unexpected loaded pipeline config: %+v", fullCfg)
 	}
 }
+
+func TestLoadCorrectionConfigInheritanceAndValidation(t *testing.T) {
+	baseEnv := func(overrides map[string]string) func(string) string {
+		return func(k string) string {
+			if v, ok := overrides[k]; ok {
+				return v
+			}
+			if k == "HEARD_AUTH_TOKEN" {
+				return "secret"
+			}
+			return ""
+		}
+	}
+
+	defCfg, err := Load(nil, baseEnv(nil))
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if defCfg.CorrectionEnabled {
+		t.Fatal("expected CorrectionEnabled default false")
+	}
+
+	inherited, err := Load(nil, baseEnv(map[string]string{
+		"HEARD_CORRECTION_ENABLED": "true",
+		"HEARD_LLM_BASE_URL":       "https://llm.example.com/v1",
+		"HEARD_LLM_API_KEY":        "llm-key",
+		"HEARD_LLM_MODEL":          "gpt-4o-mini",
+	}))
+	if err != nil {
+		t.Fatalf("Load inherited correction config: %v", err)
+	}
+	if !inherited.CorrectionEnabled ||
+		inherited.CorrectionBaseURL != "https://llm.example.com/v1" ||
+		inherited.CorrectionAPIKey != "llm-key" ||
+		inherited.CorrectionModel != "gpt-4o-mini" {
+		t.Fatalf("unexpected inherited correction config: %+v", inherited)
+	}
+
+	overridden, err := Load([]string{"--correction-enabled"}, baseEnv(map[string]string{
+		"HEARD_LLM_BASE_URL":          "https://llm.example.com/v1",
+		"HEARD_LLM_API_KEY":           "llm-key",
+		"HEARD_LLM_MODEL":             "gpt-4o",
+		"HEARD_LLM_CORRECT_BASE_URL":  "https://fast.example.com/v1",
+		"HEARD_LLM_CORRECT_API_KEY":   "fast-key",
+		"HEARD_LLM_CORRECT_MODEL":     "gpt-4o-mini",
+	}))
+	if err != nil {
+		t.Fatalf("Load overridden correction config: %v", err)
+	}
+	if !overridden.CorrectionEnabled ||
+		overridden.CorrectionBaseURL != "https://fast.example.com/v1" ||
+		overridden.CorrectionAPIKey != "fast-key" ||
+		overridden.CorrectionModel != "gpt-4o-mini" {
+		t.Fatalf("unexpected overridden correction config: %+v", overridden)
+	}
+
+	standalone, err := Load(nil, baseEnv(map[string]string{
+		"HEARD_CORRECTION_ENABLED":   "1",
+		"HEARD_LLM_CORRECT_BASE_URL": "https://fast.example.com/v1",
+		"HEARD_LLM_CORRECT_API_KEY":  "fast-key",
+		"HEARD_LLM_CORRECT_MODEL":    "gpt-4o-mini",
+	}))
+	if err != nil {
+		t.Fatalf("Load standalone correction config: %v", err)
+	}
+	if !standalone.CorrectionEnabled || standalone.LLMEnabled() {
+		t.Fatalf("expected standalone correction without summary LLM: %+v", standalone)
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		env  map[string]string
+	}{
+		{
+			name: "invalid bool env",
+			env:  map[string]string{"HEARD_CORRECTION_ENABLED": "maybe"},
+		},
+		{
+			name: "enabled without any llm config",
+			env:  map[string]string{"HEARD_CORRECTION_ENABLED": "true"},
+		},
+		{
+			name: "enabled missing api key",
+			args: []string{"--correction-enabled"},
+			env: map[string]string{
+				"HEARD_LLM_CORRECT_BASE_URL": "https://fast.example.com/v1",
+				"HEARD_LLM_CORRECT_MODEL":    "gpt-4o-mini",
+			},
+		},
+		{
+			name: "enabled missing model",
+			env: map[string]string{
+				"HEARD_CORRECTION_ENABLED":   "true",
+				"HEARD_LLM_CORRECT_BASE_URL": "https://fast.example.com/v1",
+				"HEARD_LLM_CORRECT_API_KEY":  "k",
+			},
+		},
+		{
+			name: "enabled invalid base url",
+			env: map[string]string{
+				"HEARD_CORRECTION_ENABLED":   "true",
+				"HEARD_LLM_CORRECT_BASE_URL": "ftp://invalid",
+				"HEARD_LLM_CORRECT_API_KEY":  "k",
+				"HEARD_LLM_CORRECT_MODEL":    "m",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Load(tc.args, baseEnv(tc.env)); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}

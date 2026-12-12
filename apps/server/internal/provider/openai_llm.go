@@ -28,6 +28,18 @@ const (
 1. 绝不编造逐字稿中未出现的事实、人名或截止时间。
 2. speaker_hints 只推断非 "[我]" 的远端说话人（如 spk_0、spk_1）；只有在对话称呼或自我介绍中能明确对应时才给出，confidence 取值 0~1，无法确定则不要输出。
 3. 严禁修改原话含义。`
+	correctSystemPrompt = `你是一个极度克制的中文与中英混排语音转写错别字校正助手。请严格基于提供的窗口逐字稿，输出一个合法的 JSON 对象（不要输出任何额外说明或 Markdown 代码块），字段结构如下：
+{
+  "edits": [
+    {"seq": 12, "from": "原文中的错别字词组", "to": "修正后的词组"}
+  ]
+}
+规则：
+1. 只输出确定的局部错别字、同音错词、专有名词或热词替换（from -> to）。
+2. 如果当前窗口没有需要纠正的错误，必须返回 {"edits": []}。
+3. 仅允许针对“待校正窗口”中的 seq 输出修改；前文与后文上下文仅供理解语义，严禁修改。
+4. from 必须是对应 seq 原文中精确连续出现的短词组（不要输出整句），to 为对应的修正词组。
+5. 严禁润色口语风格、改写句式、合并或拆分句子，严禁编造事实。`
 )
 
 type OpenAICompatLLMConfig struct {
@@ -97,68 +109,9 @@ func (c *OpenAICompatLLM) Summarize(ctx context.Context, req SummarizeRequest) (
 		return SummarizeResult{}, nil
 	}
 
-	payload, err := json.Marshal(openAIChatRequest{
-		Model:       c.model,
-		Temperature: 0.2,
-		ResponseFormat: openAIResponseFmt{
-			Type: "json_object",
-		},
-		Messages: []openAIChatMessage{
-			{Role: "system", Content: summarizeSystemPrompt},
-			{Role: "user", Content: buildSummarizeUserPrompt(req)},
-		},
-	})
+	rawJSON, err := c.chatCompletionJSON(ctx, summarizeSystemPrompt, buildSummarizeUserPrompt(req), 0.2)
 	if err != nil {
-		return SummarizeResult{}, fmt.Errorf("marshal LLM request: %w", err)
-	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return SummarizeResult{}, fmt.Errorf("build LLM request: %w", err)
-	}
-	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.client.Do(httpReq)
-	if err != nil {
-		return SummarizeResult{}, fmt.Errorf("openai_compat LLM request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return SummarizeResult{}, &APIError{
-			Provider:   "openai_compat_llm",
-			StatusCode: resp.StatusCode,
-			Body:       readErrorBody(resp.Body),
-		}
-	}
-
-	body, err := readBoundedBody(resp.Body)
-	if err != nil {
-		return SummarizeResult{}, fmt.Errorf("read LLM response: %w", err)
-	}
-
-	if !isJSONObject(body) {
-		return SummarizeResult{}, errors.New("decode LLM response: expected JSON object")
-	}
-
-	var parsed openAIChatResponse
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return SummarizeResult{}, fmt.Errorf("decode LLM response: %w", err)
-	}
-	if hasNonNullJSONValue(parsed.Error) {
-		return SummarizeResult{}, fmt.Errorf("openai_compat LLM response error: %s", string(bytes.TrimSpace(parsed.Error)))
-	}
-	if len(parsed.Choices) == 0 {
-		return SummarizeResult{}, errors.New("LLM response contained no choices")
-	}
-
-	rawJSON := stripCodeFences(parsed.Choices[0].Message.Content)
-	if rawJSON == "" {
-		return SummarizeResult{}, errors.New("LLM response content is empty")
-	}
-	if !isJSONObject([]byte(rawJSON)) {
-		return SummarizeResult{}, errors.New("LLM summary content must be a JSON object")
+		return SummarizeResult{}, err
 	}
 
 	var result SummarizeResult
@@ -170,6 +123,136 @@ func (c *OpenAICompatLLM) Summarize(ctx context.Context, req SummarizeRequest) (
 		return SummarizeResult{}, errors.New("LLM response missing non-empty summary")
 	}
 	return sanitized, nil
+}
+
+func (c *OpenAICompatLLM) CorrectTranscript(ctx context.Context, req CorrectTranscriptRequest) (CorrectTranscriptResult, error) {
+	if len(req.Window) == 0 {
+		return CorrectTranscriptResult{}, nil
+	}
+
+	rawJSON, err := c.chatCompletionJSON(ctx, correctSystemPrompt, buildCorrectUserPrompt(req), 0)
+	if err != nil {
+		return CorrectTranscriptResult{}, err
+	}
+
+	var envelope struct {
+		Edits jsontext.Value `json:"edits"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &envelope); err != nil {
+		return CorrectTranscriptResult{}, fmt.Errorf("decode LLM correction JSON: %w", err)
+	}
+	trimmedEdits := bytes.TrimSpace(envelope.Edits)
+	if len(trimmedEdits) == 0 || trimmedEdits[0] != '[' {
+		return CorrectTranscriptResult{}, errors.New("LLM correction JSON must contain an edits array")
+	}
+
+	var edits []CorrectionEdit
+	if err := json.Unmarshal(trimmedEdits, &edits); err != nil {
+		return CorrectTranscriptResult{}, fmt.Errorf("decode LLM correction edits: %w", err)
+	}
+	return CorrectTranscriptResult{Edits: edits}, nil
+}
+
+func (c *OpenAICompatLLM) chatCompletionJSON(ctx context.Context, systemPrompt, userPrompt string, temperature float64) (string, error) {
+	payload, err := json.Marshal(openAIChatRequest{
+		Model:       c.model,
+		Temperature: temperature,
+		ResponseFormat: openAIResponseFmt{
+			Type: "json_object",
+		},
+		Messages: []openAIChatMessage{
+			{Role: "system", Content: systemPrompt},
+			{Role: "user", Content: userPrompt},
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("marshal LLM request: %w", err)
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return "", fmt.Errorf("build LLM request: %w", err)
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.client.Do(httpReq)
+	if err != nil {
+		return "", fmt.Errorf("openai_compat LLM request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", &APIError{
+			Provider:   "openai_compat_llm",
+			StatusCode: resp.StatusCode,
+			Body:       readErrorBody(resp.Body),
+		}
+	}
+
+	body, err := readBoundedBody(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("read LLM response: %w", err)
+	}
+
+	if !isJSONObject(body) {
+		return "", errors.New("decode LLM response: expected JSON object")
+	}
+
+	var parsed openAIChatResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return "", fmt.Errorf("decode LLM response: %w", err)
+	}
+	if hasNonNullJSONValue(parsed.Error) {
+		return "", fmt.Errorf("openai_compat LLM response error: %s", string(bytes.TrimSpace(parsed.Error)))
+	}
+	if len(parsed.Choices) == 0 {
+		return "", errors.New("LLM response contained no choices")
+	}
+
+	rawJSON := stripCodeFences(parsed.Choices[0].Message.Content)
+	if rawJSON == "" {
+		return "", errors.New("LLM response content is empty")
+	}
+	if !isJSONObject([]byte(rawJSON)) {
+		return "", errors.New("LLM response content must be a JSON object")
+	}
+	return rawJSON, nil
+}
+
+func buildCorrectUserPrompt(req CorrectTranscriptRequest) string {
+	var b strings.Builder
+	var hotwords []string
+	for _, hw := range req.Hotwords {
+		if trimmed := strings.TrimSpace(hw); trimmed != "" {
+			hotwords = append(hotwords, trimmed)
+		}
+	}
+	if len(hotwords) > 0 {
+		b.WriteString("个人热词词表（优先参考拼写）：\n")
+		for _, hw := range hotwords {
+			fmt.Fprintf(&b, "- %s\n", hw)
+		}
+		b.WriteByte('\n')
+	}
+	if len(req.ContextBefore) > 0 {
+		b.WriteString("前文上下文（仅供理解，禁止修改）：\n")
+		for _, line := range req.ContextBefore {
+			fmt.Fprintf(&b, "[seq=%d] %s: %s\n", line.Seq, line.Speaker, line.Text)
+		}
+		b.WriteByte('\n')
+	}
+	b.WriteString("待校正窗口（仅可针对以下 seq 输出 edits）：\n")
+	for _, line := range req.Window {
+		fmt.Fprintf(&b, "[seq=%d] %s: %s\n", line.Seq, line.Speaker, line.Text)
+	}
+	if len(req.ContextAfter) > 0 {
+		b.WriteString("\n后文上下文（仅供理解，禁止修改）：\n")
+		for _, line := range req.ContextAfter {
+			fmt.Fprintf(&b, "[seq=%d] %s: %s\n", line.Seq, line.Speaker, line.Text)
+		}
+	}
+	return b.String()
 }
 
 func buildSummarizeUserPrompt(req SummarizeRequest) string {
