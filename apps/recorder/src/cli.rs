@@ -7,9 +7,10 @@ use crate::outbox::Outbox;
 use crate::preroll::DEFAULT_PREROLL_SECS;
 use crate::uploader::{FlushReport, Uploader, UploaderConfig};
 use anyhow::{Context, Result, bail};
-use clap::{ArgAction, Parser, Subcommand};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -33,11 +34,89 @@ const MAX_CONCURRENT_IPC_CLIENTS: usize = 32;
 #[cfg(unix)]
 const IPC_QUEUE_CAPACITY: usize = 64;
 
+pub const MAX_PREROLL_SECS: u32 = 60;
+pub const DEFAULT_END_GRACE_SECS: f64 = DEFAULT_END_GRACE_PERIOD.as_secs_f64();
+
 fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn default_preroll_secs() -> u32 {
+    DEFAULT_PREROLL_SECS
+}
+
+fn default_end_grace_secs() -> f64 {
+    DEFAULT_END_GRACE_SECS
+}
+
+fn default_chunk_secs() -> u32 {
+    DEFAULT_CHUNK_SECS
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+#[value(rename_all = "snake_case")]
+pub enum AudioCodec {
+    #[default]
+    Wav,
+    OggOpus,
+}
+
+impl AudioCodec {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wav => "wav",
+            Self::OggOpus => "ogg_opus",
+        }
+    }
+}
+
+impl fmt::Display for AudioCodec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub fn validate_server_url(raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("server_url must start with http:// or https:// (got {raw:?})")
+        })?;
+    if trimmed.chars().any(char::is_whitespace) {
+        bail!("server_url must not contain whitespace (got {raw:?})");
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(after_open) = host_port.strip_prefix('[') {
+        after_open.split_once(']').map(|(h, _)| h).unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        bail!("server_url must include a non-empty host (got {raw:?})");
+    }
+    Ok(())
+}
+
+fn validate_end_grace_secs(secs: f64) -> Result<Duration> {
+    if !secs.is_finite() || secs <= 0.0 {
+        bail!("end_grace_secs must be a positive finite number of seconds");
+    }
+    let dur = Duration::try_from_secs_f64(secs).context("end_grace_secs is out of range")?;
+    if Instant::now().checked_add(dur).is_none() {
+        bail!("end_grace_secs exceeds representable timer range");
+    }
+    Ok(dur)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecorderConfig {
     #[serde(default = "default_true")]
     pub use_default_blacklist: bool,
@@ -49,6 +128,16 @@ pub struct RecorderConfig {
     pub auth_token: Option<String>,
     #[serde(default)]
     pub retain_uploaded: bool,
+    #[serde(default)]
+    pub auto_detect: bool,
+    #[serde(default = "default_preroll_secs")]
+    pub preroll_secs: u32,
+    #[serde(default = "default_end_grace_secs")]
+    pub end_grace_secs: f64,
+    #[serde(default = "default_chunk_secs")]
+    pub chunk_secs: u32,
+    #[serde(default)]
+    pub audio_codec: AudioCodec,
 }
 
 impl Default for RecorderConfig {
@@ -59,7 +148,195 @@ impl Default for RecorderConfig {
             server_url: None,
             auth_token: None,
             retain_uploaded: false,
+            auto_detect: false,
+            preroll_secs: DEFAULT_PREROLL_SECS,
+            end_grace_secs: DEFAULT_END_GRACE_SECS,
+            chunk_secs: DEFAULT_CHUNK_SECS,
+            audio_codec: AudioCodec::Wav,
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfigSnapshot {
+    pub use_default_blacklist: bool,
+    pub custom_blacklist: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+    pub auth_token_configured: bool,
+    pub retain_uploaded: bool,
+    pub auto_detect: bool,
+    pub preroll_secs: u32,
+    pub end_grace_secs: f64,
+    pub chunk_secs: u32,
+    pub audio_codec: AudioCodec,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ConfigPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_server_url: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_auth_token: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_uploaded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_detect: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preroll_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_grace_secs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_codec: Option<AudioCodec>,
+}
+
+impl ConfigPatch {
+    pub fn is_empty(&self) -> bool {
+        self.server_url.is_none()
+            && !self.clear_server_url
+            && self.auth_token.is_none()
+            && !self.clear_auth_token
+            && self.retain_uploaded.is_none()
+            && self.auto_detect.is_none()
+            && self.preroll_secs.is_none()
+            && self.end_grace_secs.is_none()
+            && self.chunk_secs.is_none()
+            && self.audio_codec.is_none()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.server_url.is_some() && self.clear_server_url {
+            bail!("cannot combine --server-url with --clear-server-url");
+        }
+        if self.auth_token.is_some() && self.clear_auth_token {
+            bail!("cannot combine --auth-token with --clear-auth-token");
+        }
+        if let Some(ref url) = self.server_url {
+            validate_server_url(url)?;
+        }
+        if let Some(ref token) = self.auth_token
+            && token.trim().is_empty()
+        {
+            bail!("auth_token must not be empty; use --clear-auth-token to clear");
+        }
+        if let Some(chunk_secs) = self.chunk_secs
+            && chunk_secs == 0
+        {
+            bail!("chunk_secs must be >= 1");
+        }
+        if let Some(preroll_secs) = self.preroll_secs
+            && preroll_secs > MAX_PREROLL_SECS
+        {
+            bail!("preroll_secs must be <= {MAX_PREROLL_SECS} (got {preroll_secs})");
+        }
+        if let Some(end_grace_secs) = self.end_grace_secs {
+            let _ = validate_end_grace_secs(end_grace_secs)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DaemonCliOverrides {
+    pub chunk_secs: Option<u32>,
+    pub auto_detect: Option<bool>,
+    pub preroll_secs: Option<u32>,
+    pub end_grace_secs: Option<f64>,
+    pub retain_uploaded: Option<bool>,
+    pub audio_codec: Option<AudioCodec>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConfigReloadEffects {
+    pub uploader_changed: bool,
+    pub detector_changed: bool,
+    pub standby_changed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DaemonRuntimeConfig {
+    pub persisted: RecorderConfig,
+    pub effective: RecorderConfig,
+}
+
+impl DaemonRuntimeConfig {
+    pub fn from_runtime(
+        runtime: &ResolvedRuntimeArgs,
+        overrides: DaemonCliOverrides,
+    ) -> Result<Self> {
+        let mut effective = runtime.persisted_config.clone();
+        effective.server_url = runtime.server_url.clone();
+        effective.auth_token = runtime.auth_token.clone();
+        if let Some(chunk_secs) = overrides.chunk_secs {
+            effective.chunk_secs = chunk_secs;
+        }
+        if let Some(auto_detect) = overrides.auto_detect {
+            effective.auto_detect = auto_detect;
+        }
+        if let Some(preroll_secs) = overrides.preroll_secs {
+            effective.preroll_secs = preroll_secs;
+        }
+        if let Some(end_grace_secs) = overrides.end_grace_secs {
+            effective.end_grace_secs = end_grace_secs;
+        }
+        if let Some(retain_uploaded) = overrides.retain_uploaded {
+            effective.retain_uploaded = retain_uploaded;
+        }
+        if let Some(audio_codec) = overrides.audio_codec {
+            effective.audio_codec = audio_codec;
+        }
+        effective.normalize();
+        effective.validate()?;
+        Ok(Self {
+            persisted: runtime.persisted_config.clone(),
+            effective,
+        })
+    }
+
+    pub fn snapshot(&self) -> ConfigSnapshot {
+        self.effective.snapshot()
+    }
+
+    pub fn sync_blacklist(&mut self, updated: &RecorderConfig) {
+        self.persisted.use_default_blacklist = updated.use_default_blacklist;
+        self.persisted.custom_blacklist = updated.custom_blacklist.clone();
+        self.effective.use_default_blacklist = updated.use_default_blacklist;
+        self.effective.custom_blacklist = updated.custom_blacklist.clone();
+    }
+
+    pub fn apply_live_patch(
+        &mut self,
+        data_dir: &Path,
+        patch: &ConfigPatch,
+    ) -> Result<ConfigReloadEffects> {
+        let mut disk_cfg = RecorderConfig::load(data_dir)?;
+        disk_cfg.apply_patch(patch)?;
+
+        let mut next_effective = self.effective.clone();
+        next_effective.apply_patch(patch)?;
+        next_effective.use_default_blacklist = disk_cfg.use_default_blacklist;
+        next_effective.custom_blacklist = disk_cfg.custom_blacklist.clone();
+
+        disk_cfg.save(data_dir)?;
+
+        let effects = ConfigReloadEffects {
+            uploader_changed: self.effective.server_url != next_effective.server_url
+                || self.effective.auth_token != next_effective.auth_token
+                || self.effective.retain_uploaded != next_effective.retain_uploaded,
+            detector_changed: self.effective.end_grace_secs.to_bits()
+                != next_effective.end_grace_secs.to_bits(),
+            standby_changed: self.effective.auto_detect != next_effective.auto_detect
+                || self.effective.preroll_secs != next_effective.preroll_secs,
+        };
+        self.persisted = disk_cfg;
+        self.effective = next_effective;
+        Ok(effects)
     }
 }
 
@@ -76,12 +353,15 @@ impl RecorderConfig {
         let mut cfg: Self = serde_json::from_slice(&bytes)
             .with_context(|| format!("failed to parse {}", path.display()))?;
         cfg.normalize();
+        cfg.validate()
+            .with_context(|| format!("invalid configuration in {}", path.display()))?;
         Ok(cfg)
     }
 
     pub fn save(&self, data_dir: &Path) -> Result<()> {
         let mut normalized = self.clone();
         normalized.normalize();
+        normalized.validate()?;
         let bytes = serde_json::to_vec_pretty(&normalized)
             .context("failed to serialize recorder config")?;
         let path = config_file_path(data_dir);
@@ -89,6 +369,23 @@ impl RecorderConfig {
         #[cfg(unix)]
         {
             let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.chunk_secs == 0 {
+            bail!("chunk_secs must be >= 1");
+        }
+        if self.preroll_secs > MAX_PREROLL_SECS {
+            bail!(
+                "preroll_secs must be <= {MAX_PREROLL_SECS} (got {})",
+                self.preroll_secs
+            );
+        }
+        let _ = validate_end_grace_secs(self.end_grace_secs)?;
+        if let Some(ref url) = self.server_url {
+            validate_server_url(url)?;
         }
         Ok(())
     }
@@ -101,15 +398,76 @@ impl RecorderConfig {
             .filter(|id| !id.is_empty())
             .collect();
         self.custom_blacklist = cleaned.into_iter().collect();
-        if let Some(ref url) = self.server_url
-            && url.trim().is_empty()
-        {
-            self.server_url = None;
+        if let Some(ref url) = self.server_url {
+            let trimmed = url.trim();
+            if trimmed.is_empty() {
+                self.server_url = None;
+            } else if trimmed.len() != url.len() {
+                self.server_url = Some(trimmed.to_owned());
+            }
         }
-        if let Some(ref token) = self.auth_token
-            && token.trim().is_empty()
-        {
-            self.auth_token = None;
+        if let Some(ref token) = self.auth_token {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                self.auth_token = None;
+            } else if trimmed.len() != token.len() {
+                self.auth_token = Some(trimmed.to_owned());
+            }
+        }
+    }
+
+    pub fn apply_patch(&mut self, patch: &ConfigPatch) -> Result<()> {
+        patch.validate()?;
+        let mut candidate = self.clone();
+        if patch.clear_server_url {
+            candidate.server_url = None;
+        } else if let Some(ref url) = patch.server_url {
+            candidate.server_url = Some(url.trim().to_owned());
+        }
+        if patch.clear_auth_token {
+            candidate.auth_token = None;
+        } else if let Some(ref token) = patch.auth_token {
+            candidate.auth_token = Some(token.trim().to_owned());
+        }
+        if let Some(retain_uploaded) = patch.retain_uploaded {
+            candidate.retain_uploaded = retain_uploaded;
+        }
+        if let Some(auto_detect) = patch.auto_detect {
+            candidate.auto_detect = auto_detect;
+        }
+        if let Some(preroll_secs) = patch.preroll_secs {
+            candidate.preroll_secs = preroll_secs;
+        }
+        if let Some(end_grace_secs) = patch.end_grace_secs {
+            candidate.end_grace_secs = end_grace_secs;
+        }
+        if let Some(chunk_secs) = patch.chunk_secs {
+            candidate.chunk_secs = chunk_secs;
+        }
+        if let Some(audio_codec) = patch.audio_codec {
+            candidate.audio_codec = audio_codec;
+        }
+        candidate.normalize();
+        candidate.validate()?;
+        *self = candidate;
+        Ok(())
+    }
+
+    pub fn snapshot(&self) -> ConfigSnapshot {
+        ConfigSnapshot {
+            use_default_blacklist: self.use_default_blacklist,
+            custom_blacklist: self.custom_blacklist.clone(),
+            server_url: self.server_url.clone(),
+            auth_token_configured: self
+                .auth_token
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty()),
+            retain_uploaded: self.retain_uploaded,
+            auto_detect: self.auto_detect,
+            preroll_secs: self.preroll_secs,
+            end_grace_secs: self.end_grace_secs,
+            chunk_secs: self.chunk_secs,
+            audio_codec: self.audio_codec,
         }
     }
 
@@ -1909,6 +2267,254 @@ mod tests {
 
         done.store(true, Ordering::Release);
         server_thread.join().unwrap();
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn legacy_five_field_config_json_migrates_with_backward_compatible_defaults() {
+        let data_dir = temp_data_dir("legacy-5-field");
+        let legacy_json = br#"{
+            "use_default_blacklist": false,
+            "custom_blacklist": ["com.Example.Music"],
+            "server_url": "https://heard.example.com",
+            "auth_token": "legacy-secret-token",
+            "retain_uploaded": true
+        }"#;
+        fs::write(config_file_path(&data_dir), legacy_json).unwrap();
+
+        let loaded = RecorderConfig::load(&data_dir).unwrap();
+        assert!(!loaded.use_default_blacklist);
+        assert_eq!(loaded.custom_blacklist, vec!["com.example.music"]);
+        assert_eq!(
+            loaded.server_url.as_deref(),
+            Some("https://heard.example.com")
+        );
+        assert_eq!(loaded.auth_token.as_deref(), Some("legacy-secret-token"));
+        assert!(loaded.retain_uploaded);
+        assert!(!loaded.auto_detect);
+        assert_eq!(loaded.preroll_secs, DEFAULT_PREROLL_SECS);
+        assert_eq!(loaded.end_grace_secs, DEFAULT_END_GRACE_SECS);
+        assert_eq!(loaded.chunk_secs, DEFAULT_CHUNK_SECS);
+        assert_eq!(loaded.audio_codec, AudioCodec::Wav);
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn config_validation_rejects_invalid_bounds_and_server_urls_on_load_save_and_patch() {
+        let data_dir = temp_data_dir("invalid-config");
+
+        let invalid_cases: Vec<RecorderConfig> = vec![
+            RecorderConfig {
+                chunk_secs: 0,
+                ..RecorderConfig::default()
+            },
+            RecorderConfig {
+                preroll_secs: MAX_PREROLL_SECS + 1,
+                ..RecorderConfig::default()
+            },
+            RecorderConfig {
+                end_grace_secs: 0.0,
+                ..RecorderConfig::default()
+            },
+            RecorderConfig {
+                end_grace_secs: -5.0,
+                ..RecorderConfig::default()
+            },
+            RecorderConfig {
+                end_grace_secs: f64::NAN,
+                ..RecorderConfig::default()
+            },
+            RecorderConfig {
+                end_grace_secs: f64::INFINITY,
+                ..RecorderConfig::default()
+            },
+            RecorderConfig {
+                server_url: Some("ftp://heard.example.com".to_owned()),
+                ..RecorderConfig::default()
+            },
+            RecorderConfig {
+                server_url: Some("http://".to_owned()),
+                ..RecorderConfig::default()
+            },
+            RecorderConfig {
+                server_url: Some("https:///only-path".to_owned()),
+                ..RecorderConfig::default()
+            },
+            RecorderConfig {
+                server_url: Some("http://:8080".to_owned()),
+                ..RecorderConfig::default()
+            },
+            RecorderConfig {
+                server_url: Some("http://bad host:8080".to_owned()),
+                ..RecorderConfig::default()
+            },
+        ];
+
+        for bad in invalid_cases {
+            assert!(bad.validate().is_err(), "expected invalid config: {bad:?}");
+            assert!(bad.save(&data_dir).is_err(), "save must reject: {bad:?}");
+        }
+
+        // Valid IPv6, HTTP, HTTPS, and boundary values pass.
+        let valid = RecorderConfig {
+            server_url: Some("http://[::1]:8080/base".to_owned()),
+            auth_token: Some("super-secret".to_owned()),
+            preroll_secs: MAX_PREROLL_SECS,
+            chunk_secs: 1,
+            end_grace_secs: 0.5,
+            audio_codec: AudioCodec::OggOpus,
+            ..RecorderConfig::default()
+        };
+        valid.save(&data_dir).unwrap();
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(config_file_path(&data_dir))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "config.json must keep 0600 permissions");
+        }
+
+        // Invalid persisted config on disk is rejected by load().
+        fs::write(
+            config_file_path(&data_dir),
+            br#"{"chunk_secs": 0, "server_url": "http://127.0.0.1:8080"}"#,
+        )
+        .unwrap();
+        assert!(RecorderConfig::load(&data_dir).is_err());
+
+        // Transactional apply_patch leaves config untouched on conflict or invalid field.
+        let mut cfg = valid.clone();
+        assert!(
+            cfg.apply_patch(&ConfigPatch {
+                server_url: Some("https://new.example.com".to_owned()),
+                clear_server_url: true,
+                ..ConfigPatch::default()
+            })
+            .is_err()
+        );
+        assert!(
+            cfg.apply_patch(&ConfigPatch {
+                auth_token: Some("tok".to_owned()),
+                clear_auth_token: true,
+                ..ConfigPatch::default()
+            })
+            .is_err()
+        );
+        assert!(
+            cfg.apply_patch(&ConfigPatch {
+                chunk_secs: Some(30),
+                preroll_secs: Some(61),
+                ..ConfigPatch::default()
+            })
+            .is_err()
+        );
+        assert_eq!(cfg, valid);
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn config_snapshot_redacts_auth_token_and_serializes_snake_case_codec() {
+        let cfg = RecorderConfig {
+            server_url: Some("https://heard.example.com".to_owned()),
+            auth_token: Some("top-secret-bearer-token-xyz".to_owned()),
+            audio_codec: AudioCodec::OggOpus,
+            auto_detect: true,
+            preroll_secs: 12,
+            end_grace_secs: 20.5,
+            chunk_secs: 45,
+            ..RecorderConfig::default()
+        };
+
+        let snap = cfg.snapshot();
+        assert!(snap.auth_token_configured);
+        assert_eq!(snap.audio_codec, AudioCodec::OggOpus);
+        let serialized = serde_json::to_string(&snap).unwrap();
+        assert!(
+            !serialized.contains("top-secret-bearer-token-xyz"),
+            "ConfigSnapshot JSON must never leak raw auth_token"
+        );
+        assert!(serialized.contains("\"auth_token_configured\":true"));
+        assert!(serialized.contains("\"audio_codec\":\"ogg_opus\""));
+
+        let no_token = RecorderConfig::default().snapshot();
+        assert!(!no_token.auth_token_configured);
+    }
+
+    #[test]
+    fn daemon_runtime_config_falls_back_to_persisted_and_tracks_hot_reload_effects() {
+        let data_dir = temp_data_dir("daemon-runtime-cfg");
+        let initial = RecorderConfig {
+            server_url: Some("http://127.0.0.1:8080".to_owned()),
+            auth_token: Some("tok-1".to_owned()),
+            retain_uploaded: true,
+            auto_detect: true,
+            preroll_secs: 15,
+            end_grace_secs: 25.0,
+            chunk_secs: 90,
+            audio_codec: AudioCodec::OggOpus,
+            ..RecorderConfig::default()
+        };
+        initial.save(&data_dir).unwrap();
+
+        let runtime =
+            ResolvedRuntimeArgs::from_cli(Some(data_dir.clone()), None, None, false).unwrap();
+
+        // Omitted CLI flags fall back to persisted config.
+        let cfg_default =
+            DaemonRuntimeConfig::from_runtime(&runtime, DaemonCliOverrides::default()).unwrap();
+        assert_eq!(cfg_default.effective, initial);
+
+        // Explicit CLI flags override persisted config.
+        let mut cfg_overridden = DaemonRuntimeConfig::from_runtime(
+            &runtime,
+            DaemonCliOverrides {
+                chunk_secs: Some(30),
+                auto_detect: Some(false),
+                preroll_secs: Some(5),
+                end_grace_secs: Some(8.0),
+                retain_uploaded: Some(false),
+                audio_codec: Some(AudioCodec::Wav),
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg_overridden.effective.chunk_secs, 30);
+        assert!(!cfg_overridden.effective.auto_detect);
+        assert_eq!(cfg_overridden.effective.preroll_secs, 5);
+        assert_eq!(cfg_overridden.effective.end_grace_secs, 8.0);
+        assert!(!cfg_overridden.effective.retain_uploaded);
+        assert_eq!(cfg_overridden.effective.audio_codec, AudioCodec::Wav);
+
+        // Live patch updates disk and live state and reports exact reload effects.
+        let effects = cfg_overridden
+            .apply_live_patch(
+                &data_dir,
+                &ConfigPatch {
+                    clear_server_url: true,
+                    auto_detect: Some(true),
+                    end_grace_secs: Some(12.0),
+                    ..ConfigPatch::default()
+                },
+            )
+            .unwrap();
+        assert!(effects.uploader_changed);
+        assert!(effects.detector_changed);
+        assert!(effects.standby_changed);
+        assert_eq!(cfg_overridden.effective.server_url, None);
+        assert!(cfg_overridden.effective.auto_detect);
+        assert_eq!(cfg_overridden.effective.end_grace_secs, 12.0);
+        // Unpatched CLI override remains intact in live runtime.
+        assert_eq!(cfg_overridden.effective.chunk_secs, 30);
+
+        let reloaded_disk = RecorderConfig::load(&data_dir).unwrap();
+        assert_eq!(reloaded_disk.server_url, None);
+        assert!(reloaded_disk.auto_detect);
+        assert_eq!(reloaded_disk.end_grace_secs, 12.0);
+        assert_eq!(reloaded_disk.chunk_secs, 90);
+
         let _ = fs::remove_dir_all(&data_dir);
     }
 }
