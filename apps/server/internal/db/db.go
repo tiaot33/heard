@@ -1,0 +1,175 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	_ "modernc.org/sqlite"
+)
+
+type Store struct {
+	writer *sql.DB
+	reader *sql.DB
+	path   string
+}
+
+func Open(ctx context.Context, path string) (*Store, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("database path must not be empty")
+	}
+
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve db path: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+		return nil, fmt.Errorf("create db directory: %w", err)
+	}
+
+	writerDSN := buildDSN(absPath, true)
+	writer, err := sql.Open("sqlite", writerDSN)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite writer: %w", err)
+	}
+	writer.SetMaxOpenConns(1)
+	writer.SetMaxIdleConns(1)
+
+	if err := configureWriter(ctx, writer); err != nil {
+		_ = writer.Close()
+		return nil, err
+	}
+
+	if err := Migrate(ctx, writer); err != nil {
+		_ = writer.Close()
+		return nil, fmt.Errorf("apply migrations: %w", err)
+	}
+
+	readerDSN := buildDSN(absPath, false)
+	reader, err := sql.Open("sqlite", readerDSN)
+	if err != nil {
+		_ = writer.Close()
+		return nil, fmt.Errorf("open sqlite reader: %w", err)
+	}
+	maxReaders := max(4, runtime.NumCPU())
+	reader.SetMaxOpenConns(maxReaders)
+	reader.SetMaxIdleConns(maxReaders)
+
+	if err := reader.PingContext(ctx); err != nil {
+		_ = reader.Close()
+		_ = writer.Close()
+		return nil, fmt.Errorf("ping sqlite reader: %w", err)
+	}
+
+	return &Store{
+		writer: writer,
+		reader: reader,
+		path:   absPath,
+	}, nil
+}
+
+func buildDSN(absPath string, write bool) string {
+	q := url.Values{}
+	q.Add("_pragma", "foreign_keys(ON)")
+	q.Add("_pragma", "busy_timeout(5000)")
+	if write {
+		q.Add("_pragma", "journal_mode(WAL)")
+		q.Add("_pragma", "synchronous(NORMAL)")
+		q.Set("_txlock", "immediate")
+	} else {
+		q.Add("_pragma", "query_only(ON)")
+	}
+	u := url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(absPath),
+		RawQuery: q.Encode(),
+	}
+	return u.String()
+}
+
+func configureWriter(ctx context.Context, db *sql.DB) error {
+	var journalMode string
+	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&journalMode); err != nil {
+		return fmt.Errorf("enable WAL mode: %w", err)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		return fmt.Errorf("expected WAL journal mode, got %q", journalMode)
+	}
+	for _, stmt := range []string{
+		"PRAGMA foreign_keys=ON",
+		"PRAGMA busy_timeout=5000",
+		"PRAGMA synchronous=NORMAL",
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("exec %s: %w", stmt, err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) Writer() *sql.DB { return s.writer }
+func (s *Store) Reader() *sql.DB { return s.reader }
+func (s *Store) Path() string    { return s.path }
+
+func (s *Store) Close() error {
+	return errors.Join(s.reader.Close(), s.writer.Close())
+}
+
+// WriteTx runs fn inside an immediate write transaction on the serialized writer pool.
+func (s *Store) WriteTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin write tx: %w", err)
+	}
+	if err := fn(tx); err != nil {
+		return errors.Join(err, tx.Rollback())
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit write tx: %w", err)
+	}
+	return nil
+}
+
+type Job struct {
+	ID          string `json:"id"`
+	SessionID   string `json:"session_id"`
+	AssetID     string `json:"asset_id"`
+	JobType     string `json:"job_type"`
+	Status      string `json:"status"`
+	Stage       string `json:"stage"`
+	Attempts    int    `json:"attempts"`
+	MaxAttempts int    `json:"max_attempts"`
+	LeaseUntil  string `json:"lease_until,omitempty"`
+	LastError   string `json:"last_error,omitempty"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+func (s *Store) GetJob(ctx context.Context, jobID string) (Job, error) {
+	var (
+		j          Job
+		leaseUntil sql.NullString
+	)
+	err := s.reader.QueryRowContext(ctx, `
+		SELECT id, session_id, asset_id, job_type, status, stage,
+		       attempts, max_attempts, lease_until, last_error, created_at, updated_at
+		FROM jobs
+		WHERE id = ?
+	`, jobID).Scan(
+		&j.ID, &j.SessionID, &j.AssetID, &j.JobType, &j.Status, &j.Stage,
+		&j.Attempts, &j.MaxAttempts, &leaseUntil, &j.LastError, &j.CreatedAt, &j.UpdatedAt,
+	)
+	if err != nil {
+		return Job{}, err
+	}
+	if leaseUntil.Valid {
+		j.LeaseUntil = leaseUntil.String
+	}
+	return j, nil
+}
