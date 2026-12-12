@@ -7,8 +7,8 @@ use heard_recorder::chunker::{
     recover_incomplete_sessions,
 };
 use heard_recorder::cli::{
-    self, Cli, Commands, ControlRequest, ControlResponse, DaemonCliOverrides, DaemonRuntimeConfig,
-    RecorderConfig, RecorderStatus, ResolvedRuntimeArgs,
+    self, Cli, Commands, ConfigDirLock, ControlRequest, ControlResponse, DaemonCliOverrides,
+    DaemonRuntimeConfig, RecorderConfig, RecorderStatus, ResolvedRuntimeArgs,
 };
 use heard_recorder::current_rss_mb;
 use heard_recorder::detect::DEFAULT_HAL_DEBOUNCE;
@@ -21,7 +21,7 @@ use heard_recorder::state::{RecorderState, StateMachine};
 use heard_recorder::uploader::{self, Uploader, UploaderConfig};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -78,6 +78,19 @@ struct RecordOptions {
     detector_config: DetectorConfig,
 }
 
+struct DaemonStartupArgs {
+    data_dir: PathBuf,
+    server_url: Option<String>,
+    auth_token: Option<String>,
+    sample_rate: u32,
+    drift_compensation: bool,
+    watchdog_config: WatchdogConfig,
+    extra_exclude_apps: Vec<String>,
+    no_default_blacklist: bool,
+    overrides: DaemonCliOverrides,
+}
+
+#[cfg(target_os = "macos")]
 struct DaemonOptions {
     data_dir: PathBuf,
     sample_rate: u32,
@@ -143,6 +156,49 @@ fn main() -> Result<()> {
         let data_dir = cli.data_dir.unwrap_or_else(meta::default_data_dir);
         return cli::cmd_config(&data_dir, action, cli.server_url, cli.auth_token, cli.json);
     }
+    if let Commands::Daemon {
+        chunk_secs,
+        sample_rate,
+        drift_compensation,
+        stall_timeout_secs,
+        zero_timeout_secs,
+        debounce_secs,
+        exclude_apps,
+        no_default_blacklist,
+        auto_detect,
+        preroll_secs,
+        end_grace_secs,
+        retain_uploaded,
+        audio_codec,
+    } = cli.command
+    {
+        let _ = validate_record_args(sample_rate, None)?;
+        let watchdog_config = WatchdogConfig {
+            stall_timeout: validate_positive_duration("stall_timeout_secs", stall_timeout_secs)?,
+            zero_timeout: validate_positive_duration("zero_timeout_secs", zero_timeout_secs)?,
+            debounce_duration: validate_positive_duration("debounce_secs", debounce_secs)?,
+            ..WatchdogConfig::default()
+        };
+        let data_dir = cli.data_dir.unwrap_or_else(meta::default_data_dir);
+        return cmd_daemon_platform(DaemonStartupArgs {
+            data_dir,
+            server_url: cli.server_url,
+            auth_token: cli.auth_token,
+            sample_rate,
+            drift_compensation,
+            watchdog_config,
+            extra_exclude_apps: exclude_apps,
+            no_default_blacklist,
+            overrides: DaemonCliOverrides {
+                chunk_secs,
+                auto_detect,
+                preroll_secs,
+                end_grace_secs,
+                retain_uploaded,
+                audio_codec,
+            },
+        });
+    }
 
     let effective_data_dir = resolve_effective_data_dir_override(cli.data_dir, &cli.command);
     let runtime = ResolvedRuntimeArgs::from_cli(
@@ -153,7 +209,7 @@ fn main() -> Result<()> {
     )?;
 
     match cli.command {
-        Commands::Devices | Commands::Config { .. } => {
+        Commands::Devices | Commands::Config { .. } | Commands::Daemon { .. } => {
             unreachable!("handled before runtime config load")
         }
         Commands::Detect {
@@ -258,62 +314,6 @@ fn main() -> Result<()> {
         Commands::Stop => cli::cmd_stop(&runtime),
         Commands::Blacklist { action } => cli::cmd_blacklist(&runtime, action),
         Commands::Outbox { action } => cli::cmd_outbox(&runtime, action),
-        Commands::Daemon {
-            chunk_secs,
-            sample_rate,
-            drift_compensation,
-            stall_timeout_secs,
-            zero_timeout_secs,
-            debounce_secs,
-            exclude_apps,
-            no_default_blacklist,
-            auto_detect,
-            preroll_secs,
-            end_grace_secs,
-            retain_uploaded,
-            audio_codec,
-        } => {
-            let _ = validate_record_args(sample_rate, None)?;
-            let runtime_cfg = DaemonRuntimeConfig::from_runtime(
-                &runtime,
-                DaemonCliOverrides {
-                    chunk_secs,
-                    auto_detect,
-                    preroll_secs,
-                    end_grace_secs,
-                    retain_uploaded,
-                    audio_codec,
-                },
-            )?;
-            let watchdog_config = WatchdogConfig {
-                stall_timeout: validate_positive_duration(
-                    "stall_timeout_secs",
-                    stall_timeout_secs,
-                )?,
-                zero_timeout: validate_positive_duration("zero_timeout_secs", zero_timeout_secs)?,
-                debounce_duration: validate_positive_duration("debounce_secs", debounce_secs)?,
-                ..WatchdogConfig::default()
-            };
-            let end_grace_period = validate_positive_duration(
-                "end_grace_secs",
-                runtime_cfg.effective.end_grace_secs,
-            )?;
-            let detector_config = DetectorConfig {
-                end_grace_period,
-                ..DetectorConfig::default()
-            };
-
-            cmd_daemon_platform(DaemonOptions {
-                data_dir: runtime.data_dir,
-                sample_rate,
-                drift_compensation,
-                watchdog_config,
-                extra_exclude_apps: exclude_apps,
-                no_default_blacklist,
-                detector_config,
-                runtime_cfg,
-            })
-        }
     }
 }
 
@@ -375,7 +375,7 @@ fn cmd_detect_platform(_opts: DetectOptions) -> Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn cmd_daemon_platform(_opts: DaemonOptions) -> Result<()> {
+fn cmd_daemon_platform(_startup: DaemonStartupArgs) -> Result<()> {
     anyhow::bail!("daemon capture currently supports macOS >= 14.4 only")
 }
 
@@ -1748,42 +1748,98 @@ impl ActiveDaemonCapture {
 }
 
 #[cfg(target_os = "macos")]
-struct UploaderWorker {
-    wake_tx: Option<mpsc::SyncSender<()>>,
-    stop: Arc<AtomicBool>,
+enum UploaderCommand {
+    Reconfigure {
+        uploader: Option<Uploader>,
+        generation: u64,
+    },
+    Trigger,
+    Shutdown,
+}
+
+#[cfg(target_os = "macos")]
+struct UploaderHandle {
+    tx: mpsc::Sender<UploaderCommand>,
+    generation: Arc<AtomicU64>,
+    reconfig_abort: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    active: bool,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 #[cfg(target_os = "macos")]
-impl UploaderWorker {
-    fn spawn(
-        data_dir: PathBuf,
-        server_url: String,
-        auth_token: String,
-        retain_uploaded: bool,
-    ) -> Result<Self> {
-        let mut cfg = UploaderConfig::new(server_url, auth_token);
-        cfg.retain_uploaded = retain_uploaded;
-        let uploader = Uploader::new(cfg)?;
-        let (tx, rx) = mpsc::sync_channel::<()>(8);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
+impl UploaderHandle {
+    fn spawn(data_dir: PathBuf, initial_uploader: Option<Uploader>) -> Result<Self> {
+        let active = initial_uploader.is_some();
+        let (tx, rx) = mpsc::channel::<UploaderCommand>();
+        let generation = Arc::new(AtomicU64::new(0));
+        let reconfig_abort = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let generation_bg = Arc::clone(&generation);
+        let reconfig_abort_bg = Arc::clone(&reconfig_abort);
+        let shutdown_bg = Arc::clone(&shutdown);
 
         let handle = thread::Builder::new()
             .name("heard-outbox-uploader".to_owned())
             .spawn(move || {
                 let outbox = Outbox::new(data_dir);
-                while !stop_bg.load(Ordering::Acquire) {
-                    if let Err(err) =
-                        uploader.flush_outbox_cancellable(&outbox, false, Some(&stop_bg))
+                let mut current_uploader = initial_uploader;
+                let mut current_gen = 0u64;
+
+                while !shutdown_bg.load(Ordering::Acquire) {
+                    loop {
+                        match rx.try_recv() {
+                            Ok(UploaderCommand::Reconfigure {
+                                uploader,
+                                generation,
+                            }) => {
+                                current_uploader = uploader;
+                                current_gen = generation;
+                            }
+                            Ok(UploaderCommand::Trigger) => {}
+                            Ok(UploaderCommand::Shutdown) => return,
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => return,
+                        }
+                    }
+
+                    if current_gen == generation_bg.load(Ordering::Acquire) {
+                        reconfig_abort_bg.store(false, Ordering::Release);
+                    }
+
+                    if let Some(ref uploader) = current_uploader
+                        && let Err(err) = uploader.flush_outbox_cancellable(
+                            &outbox,
+                            false,
+                            Some(&reconfig_abort_bg),
+                        )
                     {
                         eprintln!("daemon: outbox uploader error: {err:#}");
                     }
-                    if stop_bg.load(Ordering::Acquire) {
+
+                    if shutdown_bg.load(Ordering::Acquire) {
                         break;
                     }
-                    match rx.recv_timeout(DAEMON_UPLOAD_POLL_INTERVAL) {
-                        Ok(()) => {}
+                    if current_gen != generation_bg.load(Ordering::Acquire) {
+                        continue;
+                    }
+
+                    let wait_res = if current_uploader.is_some() {
+                        rx.recv_timeout(DAEMON_UPLOAD_POLL_INTERVAL)
+                    } else {
+                        rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                    };
+                    match wait_res {
+                        Ok(UploaderCommand::Reconfigure {
+                            uploader,
+                            generation,
+                        }) => {
+                            current_uploader = uploader;
+                            current_gen = generation;
+                        }
+                        Ok(UploaderCommand::Trigger) => {}
+                        Ok(UploaderCommand::Shutdown) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
@@ -1792,25 +1848,69 @@ impl UploaderWorker {
             .context("failed to spawn outbox uploader thread")?;
 
         Ok(Self {
-            wake_tx: Some(tx),
-            stop,
+            tx,
+            generation,
+            reconfig_abort,
+            shutdown,
+            active,
             handle: Some(handle),
         })
     }
 
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
     fn trigger(&self) {
-        if let Some(ref tx) = self.wake_tx {
-            let _ = tx.try_send(());
+        if self.active {
+            let _ = self.tx.send(UploaderCommand::Trigger);
         }
     }
 
-    fn stop_and_join(mut self) {
-        self.stop.store(true, Ordering::Release);
-        drop(self.wake_tx.take());
+    fn reconfigure(&mut self, uploader: Option<Uploader>) -> Result<()> {
+        let next_active = uploader.is_some();
+        let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.reconfig_abort.store(true, Ordering::Release);
+        self.tx
+            .send(UploaderCommand::Reconfigure {
+                uploader,
+                generation: next_gen,
+            })
+            .map_err(|_| anyhow::anyhow!("background uploader thread is not running"))?;
+        self.active = next_active;
+        Ok(())
+    }
+
+    fn shutdown_and_join(mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.reconfig_abort.store(true, Ordering::Release);
+        let _ = self.tx.send(UploaderCommand::Shutdown);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn build_uploader_for_config(cfg: &RecorderConfig) -> Result<Option<Uploader>> {
+    let Some(ref url) = cfg.server_url else {
+        return Ok(None);
+    };
+    let mut up_cfg = UploaderConfig::new(url.clone(), cfg.auth_token.clone().unwrap_or_default());
+    up_cfg.retain_uploaded = cfg.retain_uploaded;
+    Ok(Some(Uploader::new(up_cfg)?))
+}
+
+#[cfg(target_os = "macos")]
+fn should_evaluate_meeting_detector(
+    auto_detect: bool,
+    state: RecorderState,
+    active_is_auto_recording: bool,
+    defer_standby_eval: bool,
+) -> bool {
+    let finishing_active_auto = active_is_auto_recording
+        && matches!(state, RecorderState::Recording | RecorderState::RecoveringTap);
+    (auto_detect || finishing_active_auto) && !defer_standby_eval
 }
 
 #[cfg(target_os = "macos")]
@@ -1820,53 +1920,21 @@ fn maybe_start_standby_capture(
     snapshots: &[detect::AudioProcessSnapshot],
     state_machine: &mut StateMachine,
     active_capture: &mut Option<ActiveDaemonCapture>,
-) {
+) -> Result<()> {
     if !opts.runtime_cfg.effective.auto_detect
         || opts.runtime_cfg.effective.preroll_secs == 0
         || state_machine.state() != RecorderState::Idle
         || active_capture.is_some()
     {
-        return;
+        return Ok(());
     }
     let excluded = blacklist.excluded_audio_object_ids(snapshots);
-    match ActiveDaemonCapture::start(opts, excluded, None, None, false) {
-        Ok(standby) => {
-            if let Err(err) = state_machine.enter_standby() {
-                eprintln!("daemon: warning: failed to enter standby state: {err:#}");
-                let _ = standby.stop_and_seal(state_machine);
-            } else {
-                *active_capture = Some(standby);
-            }
-        }
-        Err(err) => {
-            eprintln!(
-                "daemon: warning: failed to start standby pre-roll capture: {err:#}; continuing in idle state"
-            );
-        }
+    let standby = ActiveDaemonCapture::start(opts, excluded, None, None, false)?;
+    if let Err(err) = state_machine.enter_standby() {
+        let _ = standby.stop_and_seal(state_machine);
+        return Err(err.into());
     }
-}
-
-#[cfg(target_os = "macos")]
-fn rebuild_uploader_worker(
-    opts: &DaemonOptions,
-    uploader_bg: &mut Option<UploaderWorker>,
-) -> Result<()> {
-    if let Some(old) = uploader_bg.take() {
-        old.stop_and_join();
-    }
-    if let Some(ref url) = opts.runtime_cfg.effective.server_url {
-        let worker = UploaderWorker::spawn(
-            opts.data_dir.clone(),
-            url.clone(),
-            opts.runtime_cfg
-                .effective
-                .auth_token
-                .clone()
-                .unwrap_or_default(),
-            opts.runtime_cfg.effective.retain_uploaded,
-        )?;
-        *uploader_bg = Some(worker);
-    }
+    *active_capture = Some(standby);
     Ok(())
 }
 
@@ -1875,10 +1943,9 @@ struct DaemonControlState<'a> {
     opts: &'a mut DaemonOptions,
     outbox: &'a Outbox,
     blacklist: &'a mut BlacklistConfig,
-    uploader_bg: &'a mut Option<UploaderWorker>,
+    uploader: &'a mut UploaderHandle,
     process_watcher: &'a detect::macos_procs::MacosAudioProcessWatcher,
     meeting_detector: &'a mut detect::rules::MeetingDetector,
-    detector_config_dirty: &'a mut bool,
     state_machine: &'a mut StateMachine,
     active_capture: &'a mut Option<ActiveDaemonCapture>,
     stop_requested: &'a Arc<AtomicBool>,
@@ -1889,7 +1956,9 @@ fn handle_daemon_control_request(
     req: ControlRequest,
     ctx: &mut DaemonControlState<'_>,
 ) -> ControlResponse {
-    use detect::rules::MeetingDetector;
+    if ctx.stop_requested.load(Ordering::Acquire) && cli::is_mutating_control_request(&req) {
+        return ControlResponse::err("daemon is shutting down");
+    }
 
     match req {
         ControlRequest::Status => {
@@ -2005,20 +2074,21 @@ fn handle_daemon_control_request(
             let sid = cap.session_client_id.clone();
             match cap.stop_and_seal(ctx.state_machine) {
                 Ok(stats) => {
-                    if *ctx.detector_config_dirty {
-                        *ctx.meeting_detector = MeetingDetector::new(ctx.opts.detector_config);
-                        *ctx.detector_config_dirty = false;
+                    if !ctx.opts.runtime_cfg.effective.auto_detect {
+                        ctx.meeting_detector.reset();
                     }
-                    if let Some(ref worker) = *ctx.uploader_bg {
-                        worker.trigger();
-                    }
-                    maybe_start_standby_capture(
+                    ctx.uploader.trigger();
+                    if let Err(err) = maybe_start_standby_capture(
                         ctx.opts,
                         ctx.blacklist,
                         ctx.process_watcher.latest_snapshots(),
                         ctx.state_machine,
                         ctx.active_capture,
-                    );
+                    ) {
+                        eprintln!(
+                            "daemon: warning: failed to re-enter standby pre-roll after stop: {err:#}"
+                        );
+                    }
                     let sealed_id = stats
                         .sealed_session
                         .as_ref()
@@ -2111,68 +2181,147 @@ fn handle_daemon_control_request(
             error: None,
             status: None,
             blacklist: None,
-            config: Some(ctx.opts.runtime_cfg.snapshot()),
+            config: Some(ctx.opts.runtime_cfg.snapshot_with_blacklist_overrides(
+                &ctx.opts.extra_exclude_apps,
+                ctx.opts.no_default_blacklist,
+            )),
             session_client_id: None,
             message: None,
         },
         ControlRequest::ConfigSet(patch) => {
-            let effects = match ctx
-                .opts
-                .runtime_cfg
-                .apply_live_patch(&ctx.opts.data_dir, &patch)
-            {
-                Ok(effects) => effects,
+            let prepared = match ctx.opts.runtime_cfg.prepare_live_patch(
+                &ctx.opts.data_dir,
+                &patch,
+                &ctx.opts.extra_exclude_apps,
+                ctx.opts.no_default_blacklist,
+            ) {
+                Ok(prepared) => prepared,
                 Err(err) => {
                     return ControlResponse::err(format!("failed to update config: {err:#}"));
                 }
             };
 
-            if effects.uploader_changed
-                && let Err(err) = rebuild_uploader_worker(ctx.opts, ctx.uploader_bg)
+            let should_reconfigure_uploader = prepared.effects.uploader_changed
+                || (!ctx.uploader.is_active() && prepared.next_effective.server_url.is_some());
+            let next_uploader = if should_reconfigure_uploader {
+                match build_uploader_for_config(&prepared.next_effective) {
+                    Ok(up) => Some(up),
+                    Err(err) => {
+                        return ControlResponse::err(format!(
+                            "failed to initialize uploader for updated config: {err:#}"
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+
+            let effects = match ctx
+                .opts
+                .runtime_cfg
+                .commit_live_patch(&ctx.opts.data_dir, prepared)
             {
-                eprintln!("daemon: warning: failed to reload background uploader: {err:#}");
+                Ok(effects) => effects,
+                Err(err) => {
+                    return ControlResponse::err(format!("failed to persist config.json: {err:#}"));
+                }
+            };
+
+            if let Some(up) = next_uploader
+                && let Err(err) = ctx.uploader.reconfigure(up)
+            {
+                return ControlResponse::err(format!(
+                    "config saved, but failed to reconfigure background uploader: {err:#}"
+                ));
             }
 
-            if effects.detector_changed {
-                ctx.opts.detector_config.end_grace_period =
-                    Duration::from_secs_f64(ctx.opts.runtime_cfg.effective.end_grace_secs);
-                let in_auto_recording = matches!(
-                    ctx.state_machine.state(),
-                    RecorderState::Recording | RecorderState::RecoveringTap
-                ) && ctx
-                    .active_capture
-                    .as_ref()
-                    .is_some_and(|cap| !cap.manual_recording);
-                if in_auto_recording {
-                    *ctx.detector_config_dirty = true;
-                } else {
-                    *ctx.meeting_detector = MeetingDetector::new(ctx.opts.detector_config);
-                    *ctx.detector_config_dirty = false;
+            if effects.blacklist_changed {
+                *ctx.blacklist = ctx.opts.runtime_cfg.persisted.to_blacklist_config(
+                    &ctx.opts.extra_exclude_apps,
+                    ctx.opts.no_default_blacklist,
+                );
+                if let Some(ref mut cap) = *ctx.active_capture {
+                    let next_excluded = ctx
+                        .blacklist
+                        .excluded_audio_object_ids(ctx.process_watcher.latest_snapshots());
+                    cap.set_desired_exclusions(next_excluded, Instant::now());
                 }
             }
 
-            if effects.standby_changed {
+            if effects.detector_changed {
+                let dur = Duration::from_secs_f64(ctx.opts.runtime_cfg.effective.end_grace_secs);
+                ctx.opts.detector_config.end_grace_period = dur;
+                ctx.meeting_detector.set_end_grace_period(dur);
+            }
+
+            let in_auto_recording = matches!(
+                ctx.state_machine.state(),
+                RecorderState::Recording | RecorderState::RecoveringTap
+            ) && ctx
+                .active_capture
+                .as_ref()
+                .is_some_and(|cap| !cap.manual_recording);
+            if !ctx.opts.runtime_cfg.effective.auto_detect && !in_auto_recording {
+                ctx.meeting_detector.reset();
+            }
+
+            let needs_standby_sync = effects.standby_changed
+                || (ctx.opts.runtime_cfg.effective.auto_detect
+                    && ctx.opts.runtime_cfg.effective.preroll_secs > 0
+                    && ctx.state_machine.state() == RecorderState::Idle
+                    && ctx.active_capture.is_none());
+
+            let snapshot = ctx.opts.runtime_cfg.snapshot_with_blacklist_overrides(
+                &ctx.opts.extra_exclude_apps,
+                ctx.opts.no_default_blacklist,
+            );
+
+            if needs_standby_sync {
                 match ctx.state_machine.state() {
                     RecorderState::StandbyPreRoll => {
                         if let Some(cap) = ctx.active_capture.take() {
                             let _ = cap.stop_and_seal(ctx.state_machine);
                         }
-                        maybe_start_standby_capture(
+                        if let Err(err) = maybe_start_standby_capture(
                             ctx.opts,
                             ctx.blacklist,
                             ctx.process_watcher.latest_snapshots(),
                             ctx.state_machine,
                             ctx.active_capture,
-                        );
+                        ) {
+                            return ControlResponse {
+                                ok: false,
+                                error: Some(format!(
+                                    "config saved, but failed to restart standby pre-roll capture: {err:#}"
+                                )),
+                                status: None,
+                                blacklist: None,
+                                config: Some(snapshot),
+                                session_client_id: None,
+                                message: None,
+                            };
+                        }
                     }
                     RecorderState::Idle => {
-                        maybe_start_standby_capture(
+                        if let Err(err) = maybe_start_standby_capture(
                             ctx.opts,
                             ctx.blacklist,
                             ctx.process_watcher.latest_snapshots(),
                             ctx.state_machine,
                             ctx.active_capture,
-                        );
+                        ) {
+                            return ControlResponse {
+                                ok: false,
+                                error: Some(format!(
+                                    "config saved, but failed to start standby pre-roll capture: {err:#}"
+                                )),
+                                status: None,
+                                blacklist: None,
+                                config: Some(snapshot),
+                                session_client_id: None,
+                                message: None,
+                            };
+                        }
                     }
                     RecorderState::Recording
                     | RecorderState::RecoveringTap
@@ -2185,7 +2334,7 @@ fn handle_daemon_control_request(
                 error: None,
                 status: None,
                 blacklist: None,
-                config: Some(ctx.opts.runtime_cfg.snapshot()),
+                config: Some(snapshot),
                 session_client_id: None,
                 message: Some("config updated".to_owned()),
             }
@@ -2194,12 +2343,12 @@ fn handle_daemon_control_request(
 }
 
 #[cfg(target_os = "macos")]
-fn cmd_daemon_platform(mut opts: DaemonOptions) -> Result<()> {
+fn cmd_daemon_platform(startup: DaemonStartupArgs) -> Result<()> {
     use cli::ControlServer;
     use detect::macos_procs::MacosAudioProcessWatcher;
     use detect::rules::{MeetingDetector, MeetingEvent};
 
-    let recovery = recover_incomplete_sessions(&opts.data_dir)?;
+    let recovery = recover_incomplete_sessions(&startup.data_dir)?;
     log_recovery_report(&recovery);
 
     let stop_requested = Arc::new(AtomicBool::new(false));
@@ -2209,35 +2358,63 @@ fn cmd_daemon_platform(mut opts: DaemonOptions) -> Result<()> {
     })
     .context("failed to register SIGINT/SIGTERM handler")?;
 
-    let control_server = ControlServer::bind(&opts.data_dir)?;
+    let control_server = ControlServer::bind(&startup.data_dir)?;
+    let runtime_cfg = {
+        let _lock = ConfigDirLock::acquire(&startup.data_dir)?;
+        let runtime = ResolvedRuntimeArgs::from_cli(
+            Some(startup.data_dir.clone()),
+            startup.server_url,
+            startup.auth_token,
+            false,
+        )?;
+        DaemonRuntimeConfig::from_runtime(&runtime, startup.overrides)?
+    };
+    let end_grace_period =
+        validate_positive_duration("end_grace_secs", runtime_cfg.effective.end_grace_secs)?;
+    let detector_config = DetectorConfig {
+        end_grace_period,
+        ..DetectorConfig::default()
+    };
+    let mut opts = DaemonOptions {
+        data_dir: startup.data_dir,
+        sample_rate: startup.sample_rate,
+        drift_compensation: startup.drift_compensation,
+        watchdog_config: startup.watchdog_config,
+        extra_exclude_apps: startup.extra_exclude_apps,
+        no_default_blacklist: startup.no_default_blacklist,
+        detector_config,
+        runtime_cfg,
+    };
+
     let outbox = Outbox::new(opts.data_dir.clone());
     let mut blacklist = opts
         .runtime_cfg
         .persisted
         .to_blacklist_config(&opts.extra_exclude_apps, opts.no_default_blacklist);
 
-    let mut uploader_bg: Option<UploaderWorker> = None;
-    rebuild_uploader_worker(&opts, &mut uploader_bg)?;
-    if !recovery.recovered.is_empty()
-        && let Some(ref worker) = uploader_bg
-    {
-        worker.trigger();
+    let initial_uploader = build_uploader_for_config(&opts.runtime_cfg.effective)?;
+    let mut uploader = UploaderHandle::spawn(opts.data_dir.clone(), initial_uploader)?;
+    if !recovery.recovered.is_empty() {
+        uploader.trigger();
     }
 
     let mut process_watcher = MacosAudioProcessWatcher::start(DEFAULT_HAL_DEBOUNCE)
         .context("failed to start CoreAudio process watcher")?;
     let mut meeting_detector = MeetingDetector::new(opts.detector_config);
-    let mut detector_config_dirty = false;
     let mut state_machine = StateMachine::new();
     let mut active_capture: Option<ActiveDaemonCapture> = None;
 
-    maybe_start_standby_capture(
+    if let Err(err) = maybe_start_standby_capture(
         &opts,
         &blacklist,
         process_watcher.latest_snapshots(),
         &mut state_machine,
         &mut active_capture,
-    );
+    ) {
+        eprintln!(
+            "daemon: warning: failed to start standby pre-roll capture: {err:#}; continuing in idle state"
+        );
+    }
 
     eprintln!(
         "daemon started: data_dir={} socket={} state={} auto_detect={} chunk_secs={} audio_codec={} server_configured={}",
@@ -2271,10 +2448,9 @@ fn cmd_daemon_platform(mut opts: DaemonOptions) -> Result<()> {
                 opts: &mut opts,
                 outbox: &outbox,
                 blacklist: &mut blacklist,
-                uploader_bg: &mut uploader_bg,
+                uploader: &mut uploader,
                 process_watcher: &process_watcher,
                 meeting_detector: &mut meeting_detector,
-                detector_config_dirty: &mut detector_config_dirty,
                 state_machine: &mut state_machine,
                 active_capture: &mut active_capture,
                 stop_requested: &stop_requested,
@@ -2284,7 +2460,15 @@ fn cmd_daemon_platform(mut opts: DaemonOptions) -> Result<()> {
 
         let defer_standby_eval = state_machine.state() == RecorderState::StandbyPreRoll
             && process_watcher.has_pending_change();
-        if opts.runtime_cfg.effective.auto_detect && !defer_standby_eval {
+        let active_is_auto_recording = active_capture
+            .as_ref()
+            .is_some_and(|cap| !cap.manual_recording);
+        if should_evaluate_meeting_detector(
+            opts.runtime_cfg.effective.auto_detect,
+            state_machine.state(),
+            active_is_auto_recording,
+            defer_standby_eval,
+        ) {
             let hfp_active = active_capture
                 .as_ref()
                 .map(|c| f64::from(c.latest_nominal_rate_hz) <= HFP_NOMINAL_RATE_THRESHOLD_HZ)
@@ -2292,7 +2476,9 @@ fn cmd_daemon_platform(mut opts: DaemonOptions) -> Result<()> {
             let eval =
                 meeting_detector.evaluate(now, process_watcher.latest_snapshots(), hfp_active);
             match eval.event {
-                Some(MeetingEvent::MeetingStarted { app_id, .. }) => {
+                Some(MeetingEvent::MeetingStarted { app_id, .. })
+                    if opts.runtime_cfg.effective.auto_detect =>
+                {
                     let chunk_cfg = ChunkedSessionConfig::new(
                         opts.data_dir.clone(),
                         app_id.as_str(),
@@ -2340,6 +2526,7 @@ fn cmd_daemon_platform(mut opts: DaemonOptions) -> Result<()> {
                         }
                     }
                 }
+                Some(MeetingEvent::MeetingStarted { .. }) => {}
                 Some(MeetingEvent::MeetingEnded { app_id, .. }) => {
                     let should_auto_stop = active_capture
                         .as_ref()
@@ -2355,20 +2542,21 @@ fn cmd_daemon_platform(mut opts: DaemonOptions) -> Result<()> {
                                     "daemon: auto-detect sealed meeting (app={app_id}, frames={})",
                                     stats.frames_written
                                 );
-                                if detector_config_dirty {
-                                    meeting_detector = MeetingDetector::new(opts.detector_config);
-                                    detector_config_dirty = false;
+                                if !opts.runtime_cfg.effective.auto_detect {
+                                    meeting_detector.reset();
                                 }
-                                if let Some(ref worker) = uploader_bg {
-                                    worker.trigger();
-                                }
-                                maybe_start_standby_capture(
+                                uploader.trigger();
+                                if let Err(err) = maybe_start_standby_capture(
                                     &opts,
                                     &blacklist,
                                     process_watcher.latest_snapshots(),
                                     &mut state_machine,
                                     &mut active_capture,
-                                );
+                                ) {
+                                    eprintln!(
+                                        "daemon: warning: failed to re-enter standby pre-roll: {err:#}"
+                                    );
+                                }
                             }
                             Err(err) => {
                                 eprintln!("daemon: failed to seal auto-detected meeting: {err:#}");
@@ -2396,20 +2584,23 @@ fn cmd_daemon_platform(mut opts: DaemonOptions) -> Result<()> {
                             false
                         }
                     };
-                    if detector_config_dirty {
-                        meeting_detector = MeetingDetector::new(opts.detector_config);
-                        detector_config_dirty = false;
+                    if !opts.runtime_cfg.effective.auto_detect {
+                        meeting_detector.reset();
                     }
-                    if sealed_for_upload && let Some(ref worker) = uploader_bg {
-                        worker.trigger();
+                    if sealed_for_upload {
+                        uploader.trigger();
                     }
-                    maybe_start_standby_capture(
+                    if let Err(err) = maybe_start_standby_capture(
                         &opts,
                         &blacklist,
                         process_watcher.latest_snapshots(),
                         &mut state_machine,
                         &mut active_capture,
-                    );
+                    ) {
+                        eprintln!(
+                            "daemon: warning: failed to re-enter standby pre-roll after mixer exit: {err:#}"
+                        );
+                    }
                 }
             } else if let Err(err) = cap.tick(now, &mut state_machine, &stop_requested) {
                 eprintln!("daemon: capture tick warning: {err:#}");
@@ -2422,15 +2613,14 @@ fn cmd_daemon_platform(mut opts: DaemonOptions) -> Result<()> {
             if remaining.is_zero() {
                 break;
             }
-            let _ = control_server.poll_wait(remaining, |req| {
+            let _ = control_server.poll_wait_cancellable(remaining, &stop_requested, |req| {
                 let mut ctx = DaemonControlState {
                     opts: &mut opts,
                     outbox: &outbox,
                     blacklist: &mut blacklist,
-                    uploader_bg: &mut uploader_bg,
+                    uploader: &mut uploader,
                     process_watcher: &process_watcher,
                     meeting_detector: &mut meeting_detector,
-                    detector_config_dirty: &mut detector_config_dirty,
                     state_machine: &mut state_machine,
                     active_capture: &mut active_capture,
                     stop_requested: &stop_requested,
@@ -2456,10 +2646,7 @@ fn cmd_daemon_platform(mut opts: DaemonOptions) -> Result<()> {
 
     drop(process_watcher);
     drop(control_server);
-
-    if let Some(worker) = uploader_bg.take() {
-        worker.stop_and_join();
-    }
+    uploader.shutdown_and_join();
 
     eprintln!("daemon stopped cleanly");
     Ok(())
@@ -2863,85 +3050,107 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn rebuild_uploader_worker_starts_restarts_and_stops_promptly() {
-        use std::sync::atomic::AtomicU64;
+    fn uploader_handle_reconfigure_is_non_blocking_under_stalled_http_server() {
+        use heard_recorder::chunker::ChunkedSessionWriter;
+        use std::net::TcpListener;
 
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "heard-uploader-worker-test-{}-{id}",
+            "heard-uploader-nonblock-test-{}-{id}",
             std::process::id()
         ));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let runtime = ResolvedRuntimeArgs::from_cli(Some(dir.clone()), None, None, false).unwrap();
-        let runtime_cfg =
-            DaemonRuntimeConfig::from_runtime(&runtime, DaemonCliOverrides::default()).unwrap();
-        let mut opts = DaemonOptions {
-            data_dir: dir.clone(),
-            sample_rate: 48_000,
-            drift_compensation: false,
-            watchdog_config: WatchdogConfig::default(),
-            extra_exclude_apps: Vec::new(),
-            no_default_blacklist: false,
-            detector_config: DetectorConfig::default(),
-            runtime_cfg,
-        };
+        let cfg = ChunkedSessionConfig::new(dir.clone(), "zoom", 8_000, 60);
+        let mut writer = ChunkedSessionWriter::create(cfg).unwrap();
+        writer.write_frame(100, -100).unwrap();
+        writer.finish_and_seal().unwrap();
 
-        let mut worker: Option<UploaderWorker> = None;
-        rebuild_uploader_worker(&opts, &mut worker).unwrap();
-        assert!(worker.is_none());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let release_server = Arc::new(AtomicBool::new(false));
+        let accepted_bg = Arc::clone(&accepted);
+        let release_bg = Arc::clone(&release_server);
 
-        opts.runtime_cfg
-            .apply_live_patch(
-                &dir,
-                &cli::ConfigPatch {
-                    server_url: Some("http://127.0.0.1:9".to_owned()),
-                    auth_token: Some("tok-1".to_owned()),
-                    ..cli::ConfigPatch::default()
-                },
-            )
-            .unwrap();
-        rebuild_uploader_worker(&opts, &mut worker).unwrap();
-        assert!(worker.is_some());
+        let mock_server = thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                accepted_bg.store(true, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !release_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let mut stalled_cfg = UploaderConfig::new(format!("http://{addr}"), "tok-stalled");
+        stalled_cfg.connect_timeout = Duration::from_secs(2);
+        stalled_cfg.request_timeout = Duration::from_secs(2);
+        stalled_cfg.await_100_timeout = Duration::from_millis(50);
+        let stalled_uploader = Uploader::new(stalled_cfg).unwrap();
+
+        let mut handle = UploaderHandle::spawn(dir.clone(), Some(stalled_uploader)).unwrap();
+        assert!(handle.is_active());
+
+        let wait_accept = Instant::now() + Duration::from_secs(3);
+        while !accepted.load(Ordering::Acquire) && Instant::now() < wait_accept {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            accepted.load(Ordering::Acquire),
+            "mock server must accept upload connection to verify stalled reconfigure"
+        );
 
         let t0 = Instant::now();
-        opts.runtime_cfg
-            .apply_live_patch(
-                &dir,
-                &cli::ConfigPatch {
-                    server_url: Some("http://127.0.0.1:10".to_owned()),
-                    retain_uploaded: Some(true),
-                    ..cli::ConfigPatch::default()
-                },
-            )
-            .unwrap();
-        rebuild_uploader_worker(&opts, &mut worker).unwrap();
-        assert!(worker.is_some());
+        handle.reconfigure(None).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(!handle.is_active());
         assert!(
-            t0.elapsed() < Duration::from_secs(1),
-            "restarting idle uploader worker must not wait for 5s poll interval (took {:?})",
-            t0.elapsed()
+            elapsed < Duration::from_millis(100),
+            "reconfigure must be non-blocking even while HTTP upload is stalled (took {:?})",
+            elapsed
         );
 
-        let t1 = Instant::now();
-        opts.runtime_cfg
-            .apply_live_patch(
-                &dir,
-                &cli::ConfigPatch {
-                    clear_server_url: true,
-                    ..cli::ConfigPatch::default()
-                },
-            )
-            .unwrap();
-        rebuild_uploader_worker(&opts, &mut worker).unwrap();
-        assert!(worker.is_none());
-        assert!(
-            t1.elapsed() < Duration::from_secs(1),
-            "stopping idle uploader worker must not wait for 5s poll interval (took {:?})",
-            t1.elapsed()
-        );
-
+        release_server.store(true, Ordering::Release);
+        let _ = mock_server.join();
+        handle.shutdown_and_join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn auto_detect_disabled_mid_recording_still_evaluates_meeting_ended() {
+        assert!(should_evaluate_meeting_detector(
+            false,
+            RecorderState::Recording,
+            true,
+            false
+        ));
+        assert!(should_evaluate_meeting_detector(
+            false,
+            RecorderState::RecoveringTap,
+            true,
+            false
+        ));
+        assert!(!should_evaluate_meeting_detector(
+            false,
+            RecorderState::Recording,
+            false,
+            false
+        ));
+        assert!(!should_evaluate_meeting_detector(
+            false,
+            RecorderState::Idle,
+            false,
+            false
+        ));
+        assert!(!should_evaluate_meeting_detector(
+            true,
+            RecorderState::StandbyPreRoll,
+            false,
+            true
+        ));
     }
 }

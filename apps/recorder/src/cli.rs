@@ -2,7 +2,7 @@ use crate::chunker::{DEFAULT_CHUNK_SECS, recover_incomplete_sessions};
 use crate::detect::rules::{
     BlacklistConfig, DEFAULT_END_GRACE_PERIOD, DEFAULT_ENTERTAINMENT_BLACKLIST, normalize_bundle_id,
 };
-use crate::meta::{default_data_dir, write_atomic_file};
+use crate::meta::{default_data_dir, write_atomic_file_with_mode};
 use crate::outbox::Outbox;
 use crate::preroll::DEFAULT_PREROLL_SECS;
 use crate::uploader::{FlushReport, Uploader, UploaderConfig};
@@ -26,9 +26,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 
 const CONFIG_FILE_NAME: &str = "config.json";
+const CONFIG_LOCK_FILE_NAME: &str = ".config.lock";
 const CONTROL_SOCKET_NAME: &str = "control.sock";
 pub const MAX_IPC_MESSAGE_BYTES: usize = 1024 * 1024;
+pub const MAX_SERVER_URL_BYTES: usize = 2048;
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const OFFLINE_IPC_RETRY_ATTEMPTS: usize = 3;
 #[cfg(unix)]
 const MAX_CONCURRENT_IPC_CLIENTS: usize = 32;
 #[cfg(unix)]
@@ -81,26 +84,89 @@ impl fmt::Display for AudioCodec {
     }
 }
 
+fn parse_url_port(port_str: &str) -> Result<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("server_url port must be a valid integer between 1 and 65535");
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| anyhow::anyhow!("server_url port must be between 1 and 65535"))?;
+    if port == 0 {
+        bail!("server_url port must be between 1 and 65535");
+    }
+    Ok(port)
+}
+
 pub fn validate_server_url(raw: &str) -> Result<()> {
     let trimmed = raw.trim();
-    let rest = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .ok_or_else(|| {
-            anyhow::anyhow!("server_url must start with http:// or https:// (got {raw:?})")
-        })?;
-    if trimmed.chars().any(char::is_whitespace) {
-        bail!("server_url must not contain whitespace (got {raw:?})");
+    if trimmed.is_empty() {
+        bail!("server_url must start with http:// or https://");
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or("");
-    let host = if let Some(after_open) = host_port.strip_prefix('[') {
-        after_open.split_once(']').map(|(h, _)| h).unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
+    if trimmed.len() > MAX_SERVER_URL_BYTES {
+        bail!("server_url exceeds maximum allowed length of {MAX_SERVER_URL_BYTES} bytes");
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        bail!("server_url must not contain whitespace or control characters");
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        bail!("server_url must start with http:// or https://");
     };
-    if host.is_empty() {
-        bail!("server_url must include a non-empty host (got {raw:?})");
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        bail!("server_url must start with http:// or https://");
+    }
+    if rest.contains('?') {
+        bail!("server_url must not contain a query string");
+    }
+    if rest.contains('#') {
+        bail!("server_url must not contain a URL fragment");
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        bail!("server_url must include a non-empty host");
+    }
+    if authority.contains('@') {
+        bail!("server_url must not contain embedded credentials");
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_host, after_close)) = after_open.split_once(']') else {
+            bail!("server_url has an unterminated IPv6 host bracket");
+        };
+        if ipv6_host.is_empty()
+            || !ipv6_host
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            bail!("server_url contains an invalid IPv6 host");
+        }
+        if !after_close.is_empty() {
+            let Some(port_str) = after_close.strip_prefix(':') else {
+                bail!("server_url has unexpected characters after IPv6 host");
+            };
+            let _ = parse_url_port(port_str)?;
+        }
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            bail!("server_url contains unexpected brackets in host");
+        }
+        match authority.split_once(':') {
+            Some((host, port_str)) => {
+                if host.is_empty() {
+                    bail!("server_url must include a non-empty host");
+                }
+                if port_str.contains(':') {
+                    bail!("server_url contains an invalid host:port authority");
+                }
+                let _ = parse_url_port(port_str)?;
+            }
+            None => {
+                if authority.is_empty() {
+                    bail!("server_url must include a non-empty host");
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -116,7 +182,7 @@ fn validate_end_grace_secs(secs: f64) -> Result<Duration> {
     Ok(dur)
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecorderConfig {
     #[serde(default = "default_true")]
     pub use_default_blacklist: bool,
@@ -138,6 +204,23 @@ pub struct RecorderConfig {
     pub chunk_secs: u32,
     #[serde(default)]
     pub audio_codec: AudioCodec,
+}
+
+impl fmt::Debug for RecorderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecorderConfig")
+            .field("use_default_blacklist", &self.use_default_blacklist)
+            .field("custom_blacklist", &self.custom_blacklist)
+            .field("server_url", &self.server_url)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "[REDACTED]"))
+            .field("retain_uploaded", &self.retain_uploaded)
+            .field("auto_detect", &self.auto_detect)
+            .field("preroll_secs", &self.preroll_secs)
+            .field("end_grace_secs", &self.end_grace_secs)
+            .field("chunk_secs", &self.chunk_secs)
+            .field("audio_codec", &self.audio_codec)
+            .finish()
+    }
 }
 
 impl Default for RecorderConfig {
@@ -172,7 +255,7 @@ pub struct ConfigSnapshot {
     pub audio_codec: AudioCodec,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConfigPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_url: Option<String>,
@@ -196,6 +279,23 @@ pub struct ConfigPatch {
     pub audio_codec: Option<AudioCodec>,
 }
 
+impl fmt::Debug for ConfigPatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfigPatch")
+            .field("server_url", &self.server_url)
+            .field("clear_server_url", &self.clear_server_url)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "[REDACTED]"))
+            .field("clear_auth_token", &self.clear_auth_token)
+            .field("retain_uploaded", &self.retain_uploaded)
+            .field("auto_detect", &self.auto_detect)
+            .field("preroll_secs", &self.preroll_secs)
+            .field("end_grace_secs", &self.end_grace_secs)
+            .field("chunk_secs", &self.chunk_secs)
+            .field("audio_codec", &self.audio_codec)
+            .finish()
+    }
+}
+
 impl ConfigPatch {
     pub fn is_empty(&self) -> bool {
         self.server_url.is_none()
@@ -216,6 +316,9 @@ impl ConfigPatch {
         }
         if self.auth_token.is_some() && self.clear_auth_token {
             bail!("cannot combine --auth-token with --clear-auth-token");
+        }
+        if self.clear_server_url && self.auth_token.is_some() {
+            bail!("cannot set --auth-token while clearing server_url");
         }
         if let Some(ref url) = self.server_url {
             validate_server_url(url)?;
@@ -242,6 +345,52 @@ impl ConfigPatch {
     }
 }
 
+pub struct ConfigDirLock {
+    _file: fs::File,
+}
+
+impl ConfigDirLock {
+    pub fn acquire(data_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(data_dir)
+            .with_context(|| format!("failed to create data dir {}", data_dir.display()))?;
+        #[cfg(unix)]
+        let _ = fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700));
+
+        let lock_path = data_dir.join(CONFIG_LOCK_FILE_NAME);
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(&lock_path)
+            .with_context(|| format!("failed to open config lock {}", lock_path.display()))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            loop {
+                // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err).with_context(|| {
+                    format!("failed to acquire exclusive lock on {}", lock_path.display())
+                });
+            }
+        }
+
+        Ok(Self { _file: file })
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DaemonCliOverrides {
     pub chunk_secs: Option<u32>,
@@ -257,6 +406,14 @@ pub struct ConfigReloadEffects {
     pub uploader_changed: bool,
     pub detector_changed: bool,
     pub standby_changed: bool,
+    pub blacklist_changed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedConfigReload {
+    pub disk_cfg: RecorderConfig,
+    pub next_effective: RecorderConfig,
+    pub effects: ConfigReloadEffects,
 }
 
 #[derive(Debug, Clone)]
@@ -303,6 +460,15 @@ impl DaemonRuntimeConfig {
         self.effective.snapshot()
     }
 
+    pub fn snapshot_with_blacklist_overrides(
+        &self,
+        extra_apps: &[String],
+        no_default_blacklist: bool,
+    ) -> ConfigSnapshot {
+        self.effective
+            .snapshot_with_blacklist_overrides(extra_apps, no_default_blacklist)
+    }
+
     pub fn sync_blacklist(&mut self, updated: &RecorderConfig) {
         self.persisted.use_default_blacklist = updated.use_default_blacklist;
         self.persisted.custom_blacklist = updated.custom_blacklist.clone();
@@ -310,20 +476,43 @@ impl DaemonRuntimeConfig {
         self.effective.custom_blacklist = updated.custom_blacklist.clone();
     }
 
-    pub fn apply_live_patch(
-        &mut self,
+    pub fn prepare_live_patch(
+        &self,
         data_dir: &Path,
         patch: &ConfigPatch,
-    ) -> Result<ConfigReloadEffects> {
-        let mut disk_cfg = RecorderConfig::load(data_dir)?;
+        extra_exclude_apps: &[String],
+        no_default_blacklist: bool,
+    ) -> Result<PreparedConfigReload> {
+        patch.validate()?;
+        let mut disk_cfg = RecorderConfig::load_unvalidated(data_dir)?;
+
+        if patch.auth_token.is_some() && patch.server_url.is_none() && !patch.clear_server_url {
+            let disk_key = disk_cfg.server_url.as_deref().map(normalized_server_url_key);
+            let live_key = self
+                .effective
+                .server_url
+                .as_deref()
+                .map(normalized_server_url_key);
+            if disk_key != live_key {
+                bail!(
+                    "refusing to apply token-only update while daemon runtime server_url differs from persisted config.json server_url; pass --server-url explicitly"
+                );
+            }
+        }
+
         disk_cfg.apply_patch(patch)?;
 
         let mut next_effective = self.effective.clone();
         next_effective.apply_patch(patch)?;
+        let blacklist_changed = self.effective.use_default_blacklist
+            != disk_cfg.use_default_blacklist
+            || self.effective.custom_blacklist != disk_cfg.custom_blacklist;
         next_effective.use_default_blacklist = disk_cfg.use_default_blacklist;
         next_effective.custom_blacklist = disk_cfg.custom_blacklist.clone();
 
-        disk_cfg.save(data_dir)?;
+        let response_snapshot = next_effective
+            .snapshot_with_blacklist_overrides(extra_exclude_apps, no_default_blacklist);
+        validate_config_ipc_bounds(&response_snapshot)?;
 
         let effects = ConfigReloadEffects {
             uploader_changed: self.effective.server_url != next_effective.server_url
@@ -333,15 +522,39 @@ impl DaemonRuntimeConfig {
                 != next_effective.end_grace_secs.to_bits(),
             standby_changed: self.effective.auto_detect != next_effective.auto_detect
                 || self.effective.preroll_secs != next_effective.preroll_secs,
+            blacklist_changed,
         };
-        self.persisted = disk_cfg;
-        self.effective = next_effective;
-        Ok(effects)
+
+        Ok(PreparedConfigReload {
+            disk_cfg,
+            next_effective,
+            effects,
+        })
+    }
+
+    pub fn commit_live_patch(
+        &mut self,
+        data_dir: &Path,
+        prepared: PreparedConfigReload,
+    ) -> Result<ConfigReloadEffects> {
+        prepared.disk_cfg.save(data_dir)?;
+        self.persisted = prepared.disk_cfg;
+        self.effective = prepared.next_effective;
+        Ok(prepared.effects)
+    }
+
+    pub fn apply_live_patch(
+        &mut self,
+        data_dir: &Path,
+        patch: &ConfigPatch,
+    ) -> Result<ConfigReloadEffects> {
+        let prepared = self.prepare_live_patch(data_dir, patch, &[], false)?;
+        self.commit_live_patch(data_dir, prepared)
     }
 }
 
 impl RecorderConfig {
-    pub fn load(data_dir: &Path) -> Result<Self> {
+    pub fn load_unvalidated(data_dir: &Path) -> Result<Self> {
         let path = config_file_path(data_dir);
         let bytes = match fs::read(&path) {
             Ok(b) => b,
@@ -353,6 +566,12 @@ impl RecorderConfig {
         let mut cfg: Self = serde_json::from_slice(&bytes)
             .with_context(|| format!("failed to parse {}", path.display()))?;
         cfg.normalize();
+        Ok(cfg)
+    }
+
+    pub fn load(data_dir: &Path) -> Result<Self> {
+        let path = config_file_path(data_dir);
+        let cfg = Self::load_unvalidated(data_dir)?;
         cfg.validate()
             .with_context(|| format!("invalid configuration in {}", path.display()))?;
         Ok(cfg)
@@ -365,11 +584,7 @@ impl RecorderConfig {
         let bytes = serde_json::to_vec_pretty(&normalized)
             .context("failed to serialize recorder config")?;
         let path = config_file_path(data_dir);
-        write_atomic_file(&path, &bytes)?;
-        #[cfg(unix)]
-        {
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        }
+        write_atomic_file_with_mode(&path, &bytes, Some(0o600))?;
         Ok(())
     }
 
@@ -418,9 +633,28 @@ impl RecorderConfig {
 
     pub fn apply_patch(&mut self, patch: &ConfigPatch) -> Result<()> {
         patch.validate()?;
+        let has_existing_token = self
+            .auth_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+        if let Some(ref new_url) = patch.server_url
+            && has_existing_token
+            && patch.auth_token.is_none()
+            && !patch.clear_auth_token
+        {
+            let existing_key = self.server_url.as_deref().map(normalized_server_url_key);
+            let new_key = Some(normalized_server_url_key(new_url));
+            if existing_key != new_key {
+                bail!(
+                    "refusing to reuse existing auth_token for a different server_url; pass --auth-token or --clear-auth-token explicitly"
+                );
+            }
+        }
+
         let mut candidate = self.clone();
         if patch.clear_server_url {
             candidate.server_url = None;
+            candidate.auth_token = None;
         } else if let Some(ref url) = patch.server_url {
             candidate.server_url = Some(url.trim().to_owned());
         }
@@ -454,9 +688,24 @@ impl RecorderConfig {
     }
 
     pub fn snapshot(&self) -> ConfigSnapshot {
+        self.snapshot_with_blacklist_overrides(&[], false)
+    }
+
+    pub fn snapshot_with_blacklist_overrides(
+        &self,
+        extra_apps: &[String],
+        no_default_blacklist: bool,
+    ) -> ConfigSnapshot {
+        let mut custom: BTreeSet<String> = self.custom_blacklist.iter().cloned().collect();
+        for app in extra_apps {
+            let norm = normalize_bundle_id(app);
+            if !norm.is_empty() {
+                custom.insert(norm);
+            }
+        }
         ConfigSnapshot {
-            use_default_blacklist: self.use_default_blacklist,
-            custom_blacklist: self.custom_blacklist.clone(),
+            use_default_blacklist: self.use_default_blacklist && !no_default_blacklist,
+            custom_blacklist: custom.into_iter().collect(),
             server_url: self.server_url.clone(),
             auth_token_configured: self
                 .auth_token
@@ -564,6 +813,15 @@ pub enum ControlRequest {
     },
     ConfigGet,
     ConfigSet(ConfigPatch),
+}
+
+pub fn is_mutating_control_request(req: &ControlRequest) -> bool {
+    matches!(
+        req,
+        ControlRequest::Start { .. }
+            | ControlRequest::ConfigSet(_)
+            | ControlRequest::BlacklistSet { .. }
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -772,6 +1030,52 @@ impl ControlServer {
                         continue;
                     }
                     let response = handler(next.request);
+                    let _ = next.resp_tx.send(response);
+                    handled = true;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {}
+        }
+        handled
+    }
+
+    pub fn poll_wait_cancellable<F>(
+        &self,
+        timeout: Duration,
+        stop_requested: &AtomicBool,
+        mut handler: F,
+    ) -> bool
+    where
+        F: FnMut(ControlRequest) -> ControlResponse,
+    {
+        if stop_requested.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut handled = false;
+        match self.req_rx.recv_timeout(timeout) {
+            Ok(pending) => {
+                if !pending.is_expired_or_disconnected() {
+                    let response = if stop_requested.load(Ordering::Acquire)
+                        && is_mutating_control_request(&pending.request)
+                    {
+                        ControlResponse::err("daemon is shutting down")
+                    } else {
+                        handler(pending.request)
+                    };
+                    let _ = pending.resp_tx.send(response);
+                    handled = true;
+                }
+                while let Ok(next) = self.req_rx.try_recv() {
+                    if next.is_expired_or_disconnected() {
+                        continue;
+                    }
+                    let response = if stop_requested.load(Ordering::Acquire)
+                        && is_mutating_control_request(&next.request)
+                    {
+                        ControlResponse::err("daemon is shutting down")
+                    } else {
+                        handler(next.request)
+                    };
                     let _ = next.resp_tx.send(response);
                     handled = true;
                 }
@@ -1252,13 +1556,25 @@ pub enum OutboxAction {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResolvedRuntimeArgs {
     pub data_dir: PathBuf,
     pub server_url: Option<String>,
     pub auth_token: Option<String>,
     pub persisted_config: RecorderConfig,
     pub json: bool,
+}
+
+impl fmt::Debug for ResolvedRuntimeArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedRuntimeArgs")
+            .field("data_dir", &self.data_dir)
+            .field("server_url", &self.server_url)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "[REDACTED]"))
+            .field("persisted_config", &self.persisted_config)
+            .field("json", &self.json)
+            .finish()
+    }
 }
 
 fn normalized_server_url_key(raw: &str) -> String {
@@ -1286,15 +1602,30 @@ impl ResolvedRuntimeArgs {
         auth_token: Option<String>,
         json: bool,
     ) -> Result<Self> {
+        Self::from_cli_with_env(data_dir, server_url, auth_token, json, |k| {
+            std::env::var(k).ok()
+        })
+    }
+
+    pub fn from_cli_with_env<F>(
+        data_dir: Option<PathBuf>,
+        server_url: Option<String>,
+        auth_token: Option<String>,
+        json: bool,
+        env_lookup: F,
+    ) -> Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let data_dir = data_dir.unwrap_or_else(default_data_dir);
         let persisted = RecorderConfig::load(&data_dir)?;
 
         let explicit_server_url = server_url
-            .or_else(|| std::env::var("HEARD_SERVER_URL").ok())
+            .or_else(|| env_lookup("HEARD_SERVER_URL"))
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
         let explicit_auth_token = auth_token
-            .or_else(|| std::env::var("HEARD_AUTH_TOKEN").ok())
+            .or_else(|| env_lookup("HEARD_AUTH_TOKEN"))
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
@@ -1430,6 +1761,40 @@ pub fn cmd_stop(runtime: &ResolvedRuntimeArgs) -> Result<()> {
     Ok(())
 }
 
+fn is_control_server_listening(data_dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let socket_path = control_socket_path(data_dir);
+        socket_path.exists() && UnixStream::connect(&socket_path).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = data_dir;
+        false
+    }
+}
+
+pub fn validate_config_ipc_bounds(snapshot: &ConfigSnapshot) -> Result<()> {
+    let snapshot_resp = ControlResponse {
+        ok: true,
+        error: None,
+        status: None,
+        blacklist: None,
+        config: Some(snapshot.clone()),
+        session_client_id: None,
+        message: Some("config updated".to_owned()),
+    };
+    let resp_bytes = serde_json::to_vec(&snapshot_resp)
+        .context("failed to serialize config snapshot size check")?;
+    if resp_bytes.len() >= MAX_IPC_MESSAGE_BYTES {
+        bail!(
+            "config IPC response size ({} bytes) exceeds maximum allowed size ({MAX_IPC_MESSAGE_BYTES} bytes); configuration unchanged",
+            resp_bytes.len() + 1
+        );
+    }
+    Ok(())
+}
+
 fn validate_blacklist_ipc_bounds(cfg: &RecorderConfig, req: &ControlRequest) -> Result<()> {
     let req_bytes = serde_json::to_vec(req).context("failed to serialize blacklist IPC request")?;
     if req_bytes.len() >= MAX_IPC_MESSAGE_BYTES {
@@ -1456,6 +1821,45 @@ fn validate_blacklist_ipc_bounds(cfg: &RecorderConfig, req: &ControlRequest) -> 
         );
     }
     Ok(())
+}
+
+fn apply_blacklist_mutation_locked<F>(
+    data_dir: &Path,
+    mut build_mutation: F,
+) -> Result<BlacklistSnapshot>
+where
+    F: FnMut(&mut RecorderConfig) -> Result<ControlRequest>,
+{
+    for _ in 0..OFFLINE_IPC_RETRY_ATTEMPTS {
+        let mut cfg = RecorderConfig::load(data_dir)?;
+        let req = build_mutation(&mut cfg)?;
+        validate_blacklist_ipc_bounds(&cfg, &req)?;
+
+        if let Some(resp) = try_send_control_request(data_dir, &req)? {
+            if !resp.ok {
+                bail!(
+                    "{}",
+                    resp.error
+                        .unwrap_or_else(|| "daemon blacklist update failed".to_owned())
+                );
+            }
+            if let Some(snapshot) = resp.blacklist {
+                return Ok(snapshot);
+            }
+        }
+
+        let lock = ConfigDirLock::acquire(data_dir)?;
+        if is_control_server_listening(data_dir) {
+            drop(lock);
+            continue;
+        }
+        let mut latest = RecorderConfig::load(data_dir)?;
+        let latest_req = build_mutation(&mut latest)?;
+        validate_blacklist_ipc_bounds(&latest, &latest_req)?;
+        latest.save(data_dir)?;
+        return Ok(latest.blacklist_snapshot());
+    }
+    bail!("failed to update blacklist: daemon state changed concurrently; retry")
 }
 
 pub fn apply_blacklist_action(
@@ -1487,94 +1891,47 @@ pub fn apply_blacklist_action(
             if no_default_blacklist && use_default_blacklist {
                 bail!("cannot pass both --no-default-blacklist and --use-default-blacklist");
             }
-            let mut cfg = RecorderConfig::load(data_dir)?;
-            cfg.custom_blacklist = apps;
-            let use_defaults_opt = if no_default_blacklist {
-                cfg.use_default_blacklist = false;
-                Some(false)
-            } else if use_default_blacklist {
-                cfg.use_default_blacklist = true;
-                Some(true)
-            } else {
-                None
-            };
-            cfg.normalize();
-            let req = ControlRequest::BlacklistSet {
-                apps: cfg.custom_blacklist.clone(),
-                use_default_blacklist: use_defaults_opt,
-            };
-            validate_blacklist_ipc_bounds(&cfg, &req)?;
-
-            if let Some(resp) = try_send_control_request(data_dir, &req)? {
-                if !resp.ok {
-                    bail!(
-                        "{}",
-                        resp.error
-                            .unwrap_or_else(|| "daemon blacklist set failed".to_owned())
-                    );
-                }
-                if let Some(snapshot) = resp.blacklist {
-                    return Ok(snapshot);
-                }
-            }
-            cfg.save(data_dir)?;
-            Ok(cfg.blacklist_snapshot())
+            apply_blacklist_mutation_locked(data_dir, |cfg| {
+                cfg.custom_blacklist = apps.clone();
+                let use_defaults_opt = if no_default_blacklist {
+                    cfg.use_default_blacklist = false;
+                    Some(false)
+                } else if use_default_blacklist {
+                    cfg.use_default_blacklist = true;
+                    Some(true)
+                } else {
+                    None
+                };
+                cfg.normalize();
+                Ok(ControlRequest::BlacklistSet {
+                    apps: cfg.custom_blacklist.clone(),
+                    use_default_blacklist: use_defaults_opt,
+                })
+            })
         }
-        BlacklistAction::Add { apps } => {
-            let mut cfg = RecorderConfig::load(data_dir)?;
-            cfg.custom_blacklist.extend(apps);
+        BlacklistAction::Add { apps } => apply_blacklist_mutation_locked(data_dir, |cfg| {
+            cfg.custom_blacklist.extend(apps.iter().cloned());
             cfg.normalize();
-            let req = ControlRequest::BlacklistSet {
+            Ok(ControlRequest::BlacklistSet {
                 apps: cfg.custom_blacklist.clone(),
                 use_default_blacklist: None,
-            };
-            validate_blacklist_ipc_bounds(&cfg, &req)?;
-
-            if let Some(resp) = try_send_control_request(data_dir, &req)? {
-                if !resp.ok {
-                    bail!(
-                        "{}",
-                        resp.error
-                            .unwrap_or_else(|| "daemon blacklist add failed".to_owned())
-                    );
-                }
-                if let Some(snapshot) = resp.blacklist {
-                    return Ok(snapshot);
-                }
-            }
-            cfg.save(data_dir)?;
-            Ok(cfg.blacklist_snapshot())
-        }
+            })
+        }),
         BlacklistAction::Remove { apps } => {
             let remove_set: BTreeSet<String> = apps
                 .into_iter()
                 .map(|a| normalize_bundle_id(&a))
                 .filter(|a| !a.is_empty())
                 .collect();
-            let mut cfg = RecorderConfig::load(data_dir)?;
-            cfg.custom_blacklist
-                .retain(|existing| !remove_set.contains(&normalize_bundle_id(existing)));
-            cfg.normalize();
-            let req = ControlRequest::BlacklistSet {
-                apps: cfg.custom_blacklist.clone(),
-                use_default_blacklist: None,
-            };
-            validate_blacklist_ipc_bounds(&cfg, &req)?;
-
-            if let Some(resp) = try_send_control_request(data_dir, &req)? {
-                if !resp.ok {
-                    bail!(
-                        "{}",
-                        resp.error
-                            .unwrap_or_else(|| "daemon blacklist remove failed".to_owned())
-                    );
-                }
-                if let Some(snapshot) = resp.blacklist {
-                    return Ok(snapshot);
-                }
-            }
-            cfg.save(data_dir)?;
-            Ok(cfg.blacklist_snapshot())
+            apply_blacklist_mutation_locked(data_dir, |cfg| {
+                cfg.custom_blacklist
+                    .retain(|existing| !remove_set.contains(&normalize_bundle_id(existing)));
+                cfg.normalize();
+                Ok(ControlRequest::BlacklistSet {
+                    apps: cfg.custom_blacklist.clone(),
+                    use_default_blacklist: None,
+                })
+            })
         }
     }
 }
@@ -1617,22 +1974,33 @@ pub fn apply_config_get(data_dir: &Path) -> Result<ConfigSnapshot> {
 pub fn apply_config_set(data_dir: &Path, patch: ConfigPatch) -> Result<ConfigSnapshot> {
     patch.validate()?;
     let req = ControlRequest::ConfigSet(patch.clone());
-    if let Some(resp) = try_send_control_request(data_dir, &req)? {
-        if !resp.ok {
-            bail!(
-                "{}",
-                resp.error
-                    .unwrap_or_else(|| "daemon config set failed".to_owned())
-            );
+    for _ in 0..OFFLINE_IPC_RETRY_ATTEMPTS {
+        if let Some(resp) = try_send_control_request(data_dir, &req)? {
+            if !resp.ok {
+                bail!(
+                    "{}",
+                    resp.error
+                        .unwrap_or_else(|| "daemon config set failed".to_owned())
+                );
+            }
+            if let Some(snapshot) = resp.config {
+                return Ok(snapshot);
+            }
         }
-        if let Some(snapshot) = resp.config {
-            return Ok(snapshot);
+
+        let lock = ConfigDirLock::acquire(data_dir)?;
+        if is_control_server_listening(data_dir) {
+            drop(lock);
+            continue;
         }
+        let mut cfg = RecorderConfig::load_unvalidated(data_dir)?;
+        cfg.apply_patch(&patch)?;
+        let snapshot = cfg.snapshot();
+        validate_config_ipc_bounds(&snapshot)?;
+        cfg.save(data_dir)?;
+        return Ok(snapshot);
     }
-    let mut cfg = RecorderConfig::load(data_dir)?;
-    cfg.apply_patch(&patch)?;
-    cfg.save(data_dir)?;
-    Ok(cfg.snapshot())
+    bail!("failed to update config: daemon state changed concurrently; retry")
 }
 
 pub fn cmd_config(
@@ -2661,15 +3029,19 @@ mod tests {
         };
         initial.save(&data_dir).unwrap();
 
-        let runtime =
-            ResolvedRuntimeArgs::from_cli(Some(data_dir.clone()), None, None, false).unwrap();
+        let runtime = ResolvedRuntimeArgs::from_cli_with_env(
+            Some(data_dir.clone()),
+            None,
+            None,
+            false,
+            |_| None,
+        )
+        .unwrap();
 
-        // Omitted CLI flags fall back to persisted config.
         let cfg_default =
             DaemonRuntimeConfig::from_runtime(&runtime, DaemonCliOverrides::default()).unwrap();
         assert_eq!(cfg_default.effective, initial);
 
-        // Explicit CLI flags override persisted config.
         let mut cfg_overridden = DaemonRuntimeConfig::from_runtime(
             &runtime,
             DaemonCliOverrides {
@@ -2689,7 +3061,6 @@ mod tests {
         assert!(!cfg_overridden.effective.retain_uploaded);
         assert_eq!(cfg_overridden.effective.audio_codec, AudioCodec::Wav);
 
-        // Live patch updates disk and live state and reports exact reload effects.
         let effects = cfg_overridden
             .apply_live_patch(
                 &data_dir,
@@ -2705,13 +3076,14 @@ mod tests {
         assert!(effects.detector_changed);
         assert!(effects.standby_changed);
         assert_eq!(cfg_overridden.effective.server_url, None);
+        assert_eq!(cfg_overridden.effective.auth_token, None);
         assert!(cfg_overridden.effective.auto_detect);
         assert_eq!(cfg_overridden.effective.end_grace_secs, 12.0);
-        // Unpatched CLI override remains intact in live runtime.
         assert_eq!(cfg_overridden.effective.chunk_secs, 30);
 
         let reloaded_disk = RecorderConfig::load(&data_dir).unwrap();
         assert_eq!(reloaded_disk.server_url, None);
+        assert_eq!(reloaded_disk.auth_token, None);
         assert!(reloaded_disk.auto_detect);
         assert_eq!(reloaded_disk.end_grace_secs, 12.0);
         assert_eq!(reloaded_disk.chunk_secs, 90);
@@ -2949,8 +3321,14 @@ mod tests {
         let dir_bg = data_dir.clone();
 
         let server_thread = thread::spawn(move || {
-            let runtime =
-                ResolvedRuntimeArgs::from_cli(Some(dir_bg.clone()), None, None, false).unwrap();
+            let runtime = ResolvedRuntimeArgs::from_cli_with_env(
+                Some(dir_bg.clone()),
+                None,
+                None,
+                false,
+                |_| None,
+            )
+            .unwrap();
             let mut runtime_cfg =
                 DaemonRuntimeConfig::from_runtime(&runtime, DaemonCliOverrides::default()).unwrap();
             let mut reload_count = 0usize;
@@ -3081,6 +3459,312 @@ mod tests {
         );
         assert_eq!(persisted.audio_codec, AudioCodec::OggOpus);
 
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn cross_origin_auth_token_safety_rejects_reuse_and_clears_with_server_url() {
+        let data_dir = temp_data_dir("cross-origin-config-set");
+        let mut cfg = RecorderConfig {
+            server_url: Some("http://127.0.0.1:8080".to_owned()),
+            auth_token: Some("secret-token-a".to_owned()),
+            ..RecorderConfig::default()
+        };
+        cfg.save(&data_dir).unwrap();
+
+        assert!(
+            cfg.apply_patch(&ConfigPatch {
+                server_url: Some("http://127.0.0.1:9090".to_owned()),
+                ..ConfigPatch::default()
+            })
+            .is_err(),
+            "changing server_url without updating or clearing auth_token must fail"
+        );
+        assert_eq!(cfg.server_url.as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(cfg.auth_token.as_deref(), Some("secret-token-a"));
+
+        cfg.apply_patch(&ConfigPatch {
+            server_url: Some("HTTP://127.0.0.1:8080/".to_owned()),
+            ..ConfigPatch::default()
+        })
+        .unwrap();
+        assert_eq!(cfg.auth_token.as_deref(), Some("secret-token-a"));
+
+        assert!(
+            cfg.apply_patch(&ConfigPatch {
+                clear_server_url: true,
+                auth_token: Some("orphan-token".to_owned()),
+                ..ConfigPatch::default()
+            })
+            .is_err(),
+            "cannot set auth_token while clearing server_url"
+        );
+
+        cfg.apply_patch(&ConfigPatch {
+            clear_server_url: true,
+            ..ConfigPatch::default()
+        })
+        .unwrap();
+        assert_eq!(cfg.server_url, None);
+        assert_eq!(
+            cfg.auth_token, None,
+            "clearing server_url must also clear auth_token"
+        );
+
+        cfg.apply_patch(&ConfigPatch {
+            server_url: Some("https://server-b.example.com".to_owned()),
+            ..ConfigPatch::default()
+        })
+        .unwrap();
+        assert_eq!(cfg.auth_token, None);
+
+        RecorderConfig {
+            server_url: Some("http://disk-server.example.com:8080".to_owned()),
+            auth_token: Some("disk-tok".to_owned()),
+            ..RecorderConfig::default()
+        }
+        .save(&data_dir)
+        .unwrap();
+
+        let runtime_overridden = ResolvedRuntimeArgs::from_cli_with_env(
+            Some(data_dir.clone()),
+            Some("http://live-override.example.com:9090".to_owned()),
+            Some("live-tok".to_owned()),
+            false,
+            |_| None,
+        )
+        .unwrap();
+        let mut live_cfg =
+            DaemonRuntimeConfig::from_runtime(&runtime_overridden, DaemonCliOverrides::default())
+                .unwrap();
+
+        let err = live_cfg
+            .apply_live_patch(
+                &data_dir,
+                &ConfigPatch {
+                    auth_token: Some("leaked-tok".to_owned()),
+                    ..ConfigPatch::default()
+                },
+            )
+            .expect_err("token-only update across divergent disk vs live server_url must fail");
+        assert!(err.to_string().contains("token-only update"));
+
+        live_cfg
+            .apply_live_patch(
+                &data_dir,
+                &ConfigPatch {
+                    server_url: Some("https://unified.example.com".to_owned()),
+                    auth_token: Some("unified-tok".to_owned()),
+                    ..ConfigPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            live_cfg.effective.server_url.as_deref(),
+            Some("https://unified.example.com")
+        );
+        assert_eq!(live_cfg.effective.auth_token.as_deref(), Some("unified-tok"));
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn url_validation_handles_case_insensitive_scheme_and_rejects_unsafe_components() {
+        for valid in [
+            "http://127.0.0.1:8080",
+            "HTTP://EXAMPLE.COM:8080/base",
+            "HTTPS://[::1]:8443/api",
+            "Https://heard.example.com",
+        ] {
+            validate_server_url(valid).unwrap_or_else(|e| panic!("expected valid {valid}: {e}"));
+        }
+
+        let long_url = format!("https://example.com/{}", "a".repeat(MAX_SERVER_URL_BYTES));
+        for bad in [
+            "http://user:superpass@example.com:8080",
+            "https://example.com/ingest?api_key=secret123",
+            "https://example.com/ingest#fragsecret",
+            "http://example.com:0",
+            "http://example.com:70000",
+            "http://example.com:notaport",
+            "http://[::1]:99999",
+            "http://[bad",
+            "http://foo]bar",
+            "ftp://example.com",
+            "http://example.com\nX-Injected: 1",
+            long_url.as_str(),
+        ] {
+            let err = validate_server_url(bad).expect_err(&format!("expected invalid URL: {bad}"));
+            let msg = err.to_string();
+            assert!(!msg.contains("superpass"), "error must not echo raw URL: {msg}");
+            assert!(!msg.contains("secret123"), "error must not echo raw URL: {msg}");
+            assert!(!msg.contains("fragsecret"), "error must not echo raw URL: {msg}");
+        }
+    }
+
+    #[test]
+    fn offline_config_set_repairs_broken_config_and_serializes_concurrent_writers() {
+        let data_dir = temp_data_dir("repair-and-lock");
+        fs::write(
+            config_file_path(&data_dir),
+            br#"{"chunk_secs": 0, "server_url": "ftp://broken.invalid", "preroll_secs": 10}"#,
+        )
+        .unwrap();
+        assert!(RecorderConfig::load(&data_dir).is_err());
+
+        let repaired = apply_config_set(
+            &data_dir,
+            ConfigPatch {
+                chunk_secs: Some(60),
+                clear_server_url: true,
+                ..ConfigPatch::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(repaired.chunk_secs, 60);
+        assert_eq!(repaired.server_url, None);
+        assert!(RecorderConfig::load(&data_dir).is_ok());
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let dir = data_dir.clone();
+                thread::spawn(move || {
+                    apply_blacklist_action(
+                        &dir,
+                        BlacklistAction::Add {
+                            apps: vec![format!("com.concurrent.app{i}")],
+                        },
+                    )
+                    .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_cfg = RecorderConfig::load(&data_dir).unwrap();
+        assert_eq!(final_cfg.custom_blacklist.len(), 8);
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn debug_impls_redact_auth_token_and_snapshot_reflects_blacklist_overrides_and_ipc_bounds() {
+        let secret = "ultra-secret-bearer-token-42";
+        let cfg = RecorderConfig {
+            server_url: Some("https://heard.example.com".to_owned()),
+            auth_token: Some(secret.to_owned()),
+            use_default_blacklist: true,
+            custom_blacklist: vec!["com.disk.app".to_owned()],
+            ..RecorderConfig::default()
+        };
+        let patch = ConfigPatch {
+            auth_token: Some(secret.to_owned()),
+            ..ConfigPatch::default()
+        };
+        let runtime = ResolvedRuntimeArgs {
+            data_dir: PathBuf::from("/tmp/heard-debug"),
+            server_url: cfg.server_url.clone(),
+            auth_token: cfg.auth_token.clone(),
+            persisted_config: cfg.clone(),
+            json: false,
+        };
+
+        for dbg in [format!("{cfg:?}"), format!("{patch:?}"), format!("{runtime:?}")] {
+            assert!(!dbg.contains(secret), "Debug leaked auth_token: {dbg}");
+            assert!(dbg.contains("[REDACTED]"), "Debug missing redaction marker: {dbg}");
+        }
+
+        let snap = cfg.snapshot_with_blacklist_overrides(&["com.cli.extra".to_owned()], true);
+        assert!(!snap.use_default_blacklist);
+        assert_eq!(
+            snap.custom_blacklist,
+            vec!["com.cli.extra".to_owned(), "com.disk.app".to_owned()]
+        );
+
+        let huge_cfg = RecorderConfig {
+            custom_blacklist: (0..25_000)
+                .map(|i| format!("com.example.oversized.bundle.identifier{i:06}"))
+                .collect(),
+            ..RecorderConfig::default()
+        };
+        assert!(
+            validate_config_ipc_bounds(&huge_cfg.snapshot()).is_err(),
+            "oversized ConfigSnapshot response must be rejected before committing"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn poll_wait_cancellable_rejects_mutating_requests_during_shutdown() {
+        let data_dir = temp_data_dir("shutdown-reject");
+        let server = ControlServer::bind(&data_dir).unwrap();
+        let sock_path = server.socket_path().to_path_buf();
+
+        let mut status_client = UnixStream::connect(&sock_path).unwrap();
+        status_client.write_all(b"{\"cmd\":\"status\"}\n").unwrap();
+        status_client.flush().unwrap();
+        thread::sleep(Duration::from_millis(30));
+
+        let mut mutating_client = UnixStream::connect(&sock_path).unwrap();
+        let payload = serde_json::to_vec(&ControlRequest::ConfigSet(ConfigPatch {
+            chunk_secs: Some(30),
+            ..ConfigPatch::default()
+        }))
+        .unwrap();
+        mutating_client.write_all(&payload).unwrap();
+        mutating_client.write_all(b"\n").unwrap();
+        mutating_client.flush().unwrap();
+        thread::sleep(Duration::from_millis(30));
+
+        let stop = AtomicBool::new(false);
+        let mut config_set_handler_called = false;
+
+        let handled = server.poll_wait_cancellable(Duration::from_millis(50), &stop, |req| {
+            stop.store(true, Ordering::Release);
+            match req {
+                ControlRequest::ConfigSet(_) => {
+                    config_set_handler_called = true;
+                    ControlResponse::err("unexpected")
+                }
+                _ => ControlResponse {
+                    ok: true,
+                    error: None,
+                    status: Some(RecorderStatus {
+                        state: "idle".to_owned(),
+                        active_meeting_app: None,
+                        recording_duration_sec: 0.0,
+                        outbox_pending: 0,
+                        outbox_failed: 0,
+                        server_configured: false,
+                    }),
+                    blacklist: None,
+                    config: None,
+                    session_client_id: None,
+                    message: None,
+                },
+            }
+        });
+        assert!(handled);
+        assert!(
+            !config_set_handler_called,
+            "queued ConfigSet must be rejected once stop_requested becomes true"
+        );
+
+        let mut_line = read_ipc_line_bounded(&mutating_client, MAX_IPC_MESSAGE_BYTES).unwrap();
+        let mut_resp: ControlResponse = serde_json::from_str(mut_line.trim()).unwrap();
+        assert!(!mut_resp.ok);
+        assert_eq!(mut_resp.error.as_deref(), Some("daemon is shutting down"));
+
+        let mut start_handler_ran = false;
+        let stop_true = AtomicBool::new(true);
+        assert!(!server.poll_wait_cancellable(Duration::from_millis(10), &stop_true, |_| {
+            start_handler_ran = true;
+            ControlResponse::err("must not run")
+        }));
+        assert!(!start_handler_ran);
+
+        drop(server);
         let _ = fs::remove_dir_all(&data_dir);
     }
 }
