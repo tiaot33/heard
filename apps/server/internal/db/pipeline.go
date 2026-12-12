@@ -1,6 +1,7 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -108,16 +109,17 @@ type SessionSpeaker struct {
 }
 
 type EditDraft struct {
-	ID          string
-	SessionID   string
-	EditType    string
-	PayloadJSON string
-	DiffPreview string
-	Reason      string
-	Status      string
-	Source      string
-	CreatedAt   string
-	ReviewedAt  string
+	ID           string
+	SessionID    string
+	EditType     string
+	PayloadJSON  string
+	DiffPreview  string
+	Reason       string
+	Status       string
+	Source       string
+	BaseSnapshot string
+	CreatedAt    string
+	ReviewedAt   string
 }
 
 type SessionTranscriptSnapshot struct {
@@ -136,6 +138,8 @@ type PipelineCompletion struct {
 	Speakers              []SessionSpeaker
 	Drafts                []EditDraft
 	ReplacePipelineDrafts bool
+	UpdateSummary         bool
+	DurationMs            int64
 	Summary               string
 	KeyConclusionsJSON    string
 	ActionItemsJSON       string
@@ -1232,8 +1236,8 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 			if len(p.Drafts) > 0 {
 				stmt, err := tx.PrepareContext(ctx, `
 					INSERT INTO edit_drafts (
-						id, session_id, edit_type, payload_json, diff_preview, reason, status, source, created_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+						id, session_id, edit_type, payload_json, diff_preview, reason, status, source, base_snapshot, created_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 				`)
 				if err != nil {
 					return fmt.Errorf("prepare edit draft insert: %w", err)
@@ -1263,7 +1267,7 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 						source = "pipeline"
 					}
 					if _, err := stmt.ExecContext(ctx,
-						d.ID, p.SessionID, d.EditType, d.PayloadJSON, d.DiffPreview, d.Reason, status, source, d.CreatedAt,
+						d.ID, p.SessionID, d.EditType, d.PayloadJSON, d.DiffPreview, d.Reason, status, source, d.BaseSnapshot, d.CreatedAt,
 					); err != nil {
 						return fmt.Errorf("insert edit draft %s: %w", d.ID, err)
 					}
@@ -1271,15 +1275,52 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 			}
 		}
 
-		var currentTagsJSON string
-		if err := tx.QueryRowContext(ctx, `SELECT tags_json FROM sessions WHERE id = ?`, p.SessionID).Scan(&currentTagsJSON); err != nil {
-			return fmt.Errorf("query current session tags: %w", err)
+		var (
+			curStartedAt          string
+			curEndedAt            string
+			curDurationMs         int64
+			curSummary            string
+			curKeyConclusionsJSON string
+			curActionItemsJSON    string
+			currentTagsJSON       string
+		)
+		if err := tx.QueryRowContext(ctx, `
+			SELECT started_at, ended_at, duration_ms, summary, key_conclusions_json, action_items_json, tags_json
+			FROM sessions
+			WHERE id = ?
+		`, p.SessionID).Scan(
+			&curStartedAt, &curEndedAt, &curDurationMs,
+			&curSummary, &curKeyConclusionsJSON, &curActionItemsJSON, &currentTagsJSON,
+		); err != nil {
+			return fmt.Errorf("query current session state: %w", err)
 		}
 		mergedTagsJSON := mergeTagArraysJSON(currentTagsJSON, p.NewTags)
 
+		summary := curSummary
+		keyConclusionsJSON := cmp.Or(curKeyConclusionsJSON, "[]")
+		actionItemsJSON := cmp.Or(curActionItemsJSON, "[]")
+		if p.UpdateSummary {
+			summary = p.Summary
+			keyConclusionsJSON = cmp.Or(p.KeyConclusionsJSON, "[]")
+			actionItemsJSON = cmp.Or(p.ActionItemsJSON, "[]")
+		}
+
+		durationMs := curDurationMs
+		endedAt := curEndedAt
+		if durationMs <= 0 && p.DurationMs > 0 {
+			durationMs = p.DurationMs
+			if st, ok := parseTimestamp(curStartedAt); ok {
+				if et, etOK := parseTimestamp(curEndedAt); !etOK || !et.After(st) {
+					endedAt = FormatTimestamp(st.Add(time.Duration(durationMs) * time.Millisecond))
+				}
+			}
+		}
+
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE sessions
-			SET summary = ?,
+			SET ended_at = ?,
+			    duration_ms = ?,
+			    summary = ?,
 			    key_conclusions_json = ?,
 			    action_items_json = ?,
 			    tags_json = ?,
@@ -1288,7 +1329,7 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 			    updated_at = ?
 			WHERE id = ?
 		`,
-			p.Summary, p.KeyConclusionsJSON, p.ActionItemsJSON, mergedTagsJSON, p.StatsJSON,
+			endedAt, durationMs, summary, keyConclusionsJSON, actionItemsJSON, mergedTagsJSON, p.StatsJSON,
 			nowStr, p.SessionID,
 		); err != nil {
 			return fmt.Errorf("update completed session: %w", err)
@@ -1315,9 +1356,16 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 }
 
 func mergeTagArraysJSON(existingJSON string, incoming []string) string {
-	var merged []string
+	var rawExisting []string
 	if strings.TrimSpace(existingJSON) != "" {
-		_ = json.Unmarshal([]byte(existingJSON), &merged)
+		_ = json.Unmarshal([]byte(existingJSON), &rawExisting)
+	}
+	merged := make([]string, 0, len(rawExisting)+len(incoming))
+	for _, tag := range rawExisting {
+		trimmed := strings.TrimSpace(tag)
+		if trimmed != "" && !slices.Contains(merged, trimmed) {
+			merged = append(merged, trimmed)
+		}
 	}
 	for _, tag := range incoming {
 		trimmed := strings.TrimSpace(tag)
@@ -1423,7 +1471,7 @@ func (s *Store) ListSessionSpeakers(ctx context.Context, sessionID string) ([]Se
 
 func (s *Store) ListEditDrafts(ctx context.Context, sessionID string) ([]EditDraft, error) {
 	rows, err := s.reader.QueryContext(ctx, `
-		SELECT id, session_id, edit_type, payload_json, diff_preview, reason, status, source, created_at, reviewed_at
+		SELECT id, session_id, edit_type, payload_json, diff_preview, reason, status, source, base_snapshot, created_at, reviewed_at
 		FROM edit_drafts
 		WHERE session_id = ?
 		ORDER BY created_at ASC, id ASC
@@ -1441,7 +1489,7 @@ func (s *Store) ListEditDrafts(ctx context.Context, sessionID string) ([]EditDra
 		)
 		if err := rows.Scan(
 			&d.ID, &d.SessionID, &d.EditType, &d.PayloadJSON, &d.DiffPreview,
-			&d.Reason, &d.Status, &d.Source, &d.CreatedAt, &reviewedAt,
+			&d.Reason, &d.Status, &d.Source, &d.BaseSnapshot, &d.CreatedAt, &reviewedAt,
 		); err != nil {
 			return nil, err
 		}

@@ -15,6 +15,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"uuid"
@@ -27,6 +28,7 @@ const (
 	roleBackup          = "backup"
 	layoutDualMeRemote  = "dual_me_remote"
 	pointProximityRange = 30 * time.Second
+	staleTempFileAge    = time.Hour
 )
 
 var allowedExtensions = map[string]string{
@@ -105,7 +107,6 @@ func NewService(store *db.Store, archiveDir string, logger *slog.Logger) (*Servi
 	if logger == nil {
 		logger = slog.Default()
 	}
-	sweepStaleTempUploads(tmpDir, logger)
 	return &Service{
 		store:      store,
 		archiveDir: absArchive,
@@ -115,29 +116,58 @@ func NewService(store *db.Store, archiveDir string, logger *slog.Logger) (*Servi
 	}, nil
 }
 
-func sweepStaleTempUploads(tmpDir string, logger *slog.Logger) {
-	entries, err := os.ReadDir(tmpDir)
+// SweepStaleTempFiles removes orphaned staged upload temp files owned by dead processes
+// (or legacy unnamed temp files older than staleTempFileAge). Call explicitly from long-lived
+// server startup rather than short-lived CLI invocations so concurrent uploads are never deleted.
+func (s *Service) SweepStaleTempFiles() {
+	entries, err := os.ReadDir(s.tmpDir)
 	if err != nil {
 		return
 	}
+	now := s.now()
+	selfPID := os.Getpid()
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
 		name := entry.Name()
-		if strings.HasPrefix(name, "upload-") && strings.HasSuffix(name, ".tmp") {
-			if err := os.Remove(filepath.Join(tmpDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				logger.Warn("failed removing stale upload temp file", "file", name, "err", err)
+		if !strings.HasPrefix(name, "upload-") || !strings.HasSuffix(name, ".tmp") {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			continue
+		}
+		if !shouldSweepTempUpload(name, info.ModTime(), now, selfPID) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(s.tmpDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.logger.Warn("failed removing stale upload temp file", "file", name, "err", err)
+		}
+	}
+}
+
+func shouldSweepTempUpload(name string, modTime, now time.Time, selfPID int) bool {
+	if rest, ok := strings.CutPrefix(name, "upload-pid"); ok {
+		pidStr, _, hasDash := strings.Cut(rest, "-")
+		if hasDash {
+			if pid, err := strconv.Atoi(pidStr); err == nil && pid > 0 {
+				if pid == selfPID {
+					return false
+				}
+				return !isProcessAlive(pid)
 			}
 		}
 	}
+	return now.Sub(modTime) >= staleTempFileAge
 }
 
 func (s *Service) StageStream(r io.Reader, originalFilename string) (*StagedFile, error) {
 	if err := os.MkdirAll(s.tmpDir, 0o755); err != nil {
 		return nil, fmt.Errorf("ensure archive tmp dir: %w", err)
 	}
-	tmpFile, err := os.CreateTemp(s.tmpDir, "upload-*.tmp")
+	pattern := fmt.Sprintf("upload-pid%d-*.tmp", os.Getpid())
+	tmpFile, err := os.CreateTemp(s.tmpDir, pattern)
 	if err != nil {
 		return nil, fmt.Errorf("create temp upload file: %w", err)
 	}
@@ -1184,11 +1214,26 @@ func nullIfEmpty(s string) any {
 	return s
 }
 
-func marshalTags(tags []string) string {
+func normalizeTags(tags []string) []string {
 	if len(tags) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		trimmed := strings.TrimSpace(tag)
+		if trimmed != "" && !slices.Contains(out, trimmed) {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func marshalTags(tags []string) string {
+	normalized := normalizeTags(tags)
+	if len(normalized) == 0 {
 		return "[]"
 	}
-	b, err := json.Marshal(tags)
+	b, err := json.Marshal(normalized)
 	if err != nil {
 		return "[]"
 	}
@@ -1196,17 +1241,14 @@ func marshalTags(tags []string) string {
 }
 
 func mergeTagsJSON(existingJSON string, incoming []string) string {
-	if len(incoming) == 0 {
-		return cmp.Or(existingJSON, "[]")
+	var existing []string
+	if strings.TrimSpace(existingJSON) != "" {
+		_ = json.Unmarshal([]byte(existingJSON), &existing)
 	}
-	var merged []string
-	_ = json.Unmarshal([]byte(existingJSON), &merged)
-	for _, tag := range incoming {
-		if tag != "" && !slices.Contains(merged, tag) {
-			merged = append(merged, tag)
-		}
-	}
-	return marshalTags(merged)
+	combined := make([]string, 0, len(existing)+len(incoming))
+	combined = append(combined, existing...)
+	combined = append(combined, incoming...)
+	return marshalTags(combined)
 }
 
 func isUniqueSHA256Error(err error) bool {

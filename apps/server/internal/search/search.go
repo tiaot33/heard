@@ -117,7 +117,7 @@ func (s *Searcher) Search(ctx context.Context, q Query) ([]Hit, error) {
 			return nil, err
 		}
 		if hasVecs {
-			semHits, err = s.searchSemantic(ctx, trimmedQuery, filter, candLimit)
+			semHits, err = s.searchSemantic(ctx, trimmedQuery, filter, limit, candLimit)
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
@@ -258,7 +258,7 @@ func (s *Searcher) searchLexical(ctx context.Context, rawQuery string, f compile
 	return hits, nil
 }
 
-func (s *Searcher) searchSemantic(ctx context.Context, rawQuery string, f compiledFilter, limit int) ([]Hit, error) {
+func (s *Searcher) searchSemantic(ctx context.Context, rawQuery string, f compiledFilter, userLimit, candLimit int) ([]Hit, error) {
 	embRes, err := s.embedder.Embed(ctx, []string{rawQuery})
 	if err != nil {
 		return nil, err
@@ -271,63 +271,105 @@ func (s *Searcher) searchSemantic(ctx context.Context, rawQuery string, f compil
 		return nil, nil
 	}
 
-	hasVecs, err := s.vectors.ensureFresh(ctx, s.store, len(qNorm))
+	wantModel := strings.TrimSpace(embRes.Model)
+	wantDim := len(qNorm)
+	snap, err := s.vectors.ensureFresh(ctx, s.store, wantModel, wantDim)
 	if err != nil {
 		return nil, err
 	}
-	if !hasVecs {
+	if snap == nil || !snap.hasAnyVectors {
 		return nil, nil
 	}
 
-	rerankK := max(limit*2, 48)
-	cands := s.vectors.search(qNorm, f, rerankK)
+	rerankK := max(userLimit*32, 256)
+	cands := snap.search(qNorm, f, rerankK)
 	if len(cands) == 0 {
 		return nil, nil
 	}
 
-	details, err := s.loadAndExactScoreChunks(ctx, qNorm, cands)
+	details, err := s.loadAndExactScoreChunks(ctx, qNorm, wantModel, wantDim, cands)
 	if err != nil {
 		return nil, err
 	}
 
-	hits := make([]Hit, 0, len(cands))
+	type pendingHit struct {
+		hit    Hit
+		cs     cachedSession
+		labels []string
+	}
+	pending := make([]pendingHit, 0, len(cands))
 	for _, c := range cands {
-		cs, ok := s.vectors.sessionSnapshot(c.sessionIdx)
-		if !ok {
-			continue
-		}
-		det, ok := details[c.rowID]
+		det, ok := details[c.chunkID]
 		if !ok || det.score <= 0 {
 			continue
 		}
-		hits = append(hits, Hit{
-			SessionID:    cs.id,
-			Title:        cs.title,
-			StartedAt:    cs.startedAt,
-			SourceType:   cs.sourceType,
-			SourceApp:    cs.sourceApp,
-			StartMs:      c.startMs,
-			EndMs:        c.endMs,
-			Speaker:      resolveSpeakerDisplay(&cs, c.speakerLabel),
-			SpeakerLabel: c.speakerLabel,
-			Snippet:      det.text,
-			Score:        det.score,
-			MatchType:    "semantic",
+		// Reject stale in-flight candidates if the chunk moved sessions or changed speakers.
+		if det.sessionID != c.session.id {
+			continue
+		}
+		if f.speaker != "" && !chunkMatchesSpeaker(&c.session, det.speakerLabels, f.speaker) {
+			continue
+		}
+		lbl := pickChunkSpeakerLabel(&c.session, det.speakerLabels, f.speaker)
+		pending = append(pending, pendingHit{
+			hit: Hit{
+				SessionID:    c.session.id,
+				Title:        c.session.title,
+				StartedAt:    c.session.startedAt,
+				SourceType:   c.session.sourceType,
+				SourceApp:    c.session.sourceApp,
+				StartMs:      det.startMs,
+				EndMs:        det.endMs,
+				Speaker:      resolveSpeakerDisplay(&c.session, lbl),
+				SpeakerLabel: lbl,
+				Snippet:      det.text,
+				Score:        det.score,
+				MatchType:    "semantic",
+			},
+			cs:     c.session,
+			labels: det.speakerLabels,
 		})
 	}
-	sortHitsByExactScore(hits)
-	if len(hits) > limit {
-		hits = hits[:limit]
+
+	slices.SortFunc(pending, func(a, b pendingHit) int {
+		if c := cmp.Compare(b.hit.Score, a.hit.Score); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.hit.SessionID, b.hit.SessionID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.hit.StartMs, b.hit.StartMs)
+	})
+	if len(pending) > candLimit {
+		pending = pending[:candLimit]
 	}
+
+	hits := make([]Hit, len(pending))
+	for i, p := range pending {
+		h := p.hit
+		if f.speaker != "" && len(p.labels) > 1 {
+			narrowed, err := s.narrowMultiSpeakerHit(ctx, h, &p.cs, p.labels, f.speaker)
+			if err != nil {
+				return nil, err
+			}
+			h = narrowed
+		}
+		hits[i] = h
+	}
+	sortHitsByExactScore(hits)
 	return hits, nil
 }
 
 type scoredChunkDetail struct {
-	text  string
-	score float64
+	sessionID     string
+	startMs       int64
+	endMs         int64
+	speakerLabels []string
+	text          string
+	score         float64
 }
 
-func (s *Searcher) loadAndExactScoreChunks(ctx context.Context, qNorm []float32, cands []vectorCandidate) (map[int64]scoredChunkDetail, error) {
+func (s *Searcher) loadAndExactScoreChunks(ctx context.Context, qNorm []float32, wantModel string, wantDim int, cands []vectorCandidate) (map[string]scoredChunkDetail, error) {
 	if len(cands) == 0 {
 		return nil, nil
 	}
@@ -335,38 +377,160 @@ func (s *Searcher) loadAndExactScoreChunks(ctx context.Context, qNorm []float32,
 	args := make([]any, len(cands))
 	for i, c := range cands {
 		placeholders[i] = "?"
-		args[i] = c.rowID
+		args[i] = c.chunkID
 	}
-	query := "SELECT rowid, text, embedding_blob FROM semantic_chunks WHERE rowid IN (" + strings.Join(placeholders, ",") + ")"
+	query := `
+		SELECT id, session_id, start_ms, end_ms, speaker_labels_json, text, embedding_model, embedding_dim, embedding_blob
+		FROM semantic_chunks
+		WHERE id IN (` + strings.Join(placeholders, ",") + `)`
 	rows, err := s.store.Reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("load matched chunk details: %w", err)
 	}
 	defer rows.Close()
 
-	details := make(map[int64]scoredChunkDetail, len(cands))
+	details := make(map[string]scoredChunkDetail, len(cands))
 	for rows.Next() {
 		var (
-			rowID int64
-			text  string
-			blob  []byte
+			chunkID      string
+			sessionID    string
+			startMs      int64
+			endMs        int64
+			speakersJSON string
+			text         string
+			model        string
+			dim          int
+			blob         []byte
 		)
-		if err := rows.Scan(&rowID, &text, &blob); err != nil {
+		if err := rows.Scan(&chunkID, &sessionID, &startMs, &endMs, &speakersJSON, &text, &model, &dim, &blob); err != nil {
 			return nil, fmt.Errorf("scan matched chunk detail: %w", err)
+		}
+		if dim != wantDim {
+			continue
+		}
+		if wantModel != "" && model != "" && model != wantModel {
+			continue
 		}
 		exactScore, ok := CosineSimilarityNormalizedBlob(qNorm, blob)
 		if !ok {
 			continue
 		}
-		details[rowID] = scoredChunkDetail{
-			text:  text,
-			score: exactScore,
+		details[chunkID] = scoredChunkDetail{
+			sessionID:     sessionID,
+			startMs:       startMs,
+			endMs:         endMs,
+			speakerLabels: parseSpeakerLabelsJSON(speakersJSON),
+			text:          text,
+			score:         exactScore,
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate matched chunk details: %w", err)
 	}
 	return details, nil
+}
+
+func (s *Searcher) narrowMultiSpeakerHit(ctx context.Context, h Hit, cs *cachedSession, chunkLabels []string, wantSpeaker string) (Hit, error) {
+	matchedLabels := matchingChunkSpeakerLabels(cs, chunkLabels, wantSpeaker)
+	if len(matchedLabels) == 0 {
+		return h, nil
+	}
+
+	placeholders := make([]string, len(matchedLabels))
+	args := make([]any, 0, len(matchedLabels)+3)
+	args = append(args, h.SessionID, h.EndMs, h.StartMs)
+	for i, lbl := range matchedLabels {
+		placeholders[i] = "?"
+		args = append(args, lbl)
+	}
+
+	query := `
+		SELECT speaker_label, start_ms, end_ms, text
+		FROM transcript_segments
+		WHERE session_id = ?
+		  AND start_ms <= ?
+		  AND end_ms >= ?
+		  AND speaker_label IN (` + strings.Join(placeholders, ",") + `)
+		ORDER BY seq ASC, id ASC
+	`
+	rows, err := s.store.Reader().QueryContext(ctx, query, args...)
+	if err != nil {
+		return h, fmt.Errorf("narrow multi-speaker semantic hit: %w", err)
+	}
+	defer rows.Close()
+
+	var (
+		firstSeg  = true
+		minStart  int64
+		maxEnd    int64
+		firstLbl  string
+		segTexts  []string
+	)
+	for rows.Next() {
+		var (
+			lbl        string
+			sMs, eMs   int64
+			segText    string
+		)
+		if err := rows.Scan(&lbl, &sMs, &eMs, &segText); err != nil {
+			return h, fmt.Errorf("scan narrowed segment: %w", err)
+		}
+		if !rangesOverlap(h.StartMs, h.EndMs, sMs, eMs) {
+			continue
+		}
+		if firstSeg {
+			minStart = sMs
+			maxEnd = eMs
+			firstLbl = lbl
+			firstSeg = false
+		} else {
+			if sMs < minStart {
+				minStart = sMs
+			}
+			if eMs > maxEnd {
+				maxEnd = eMs
+			}
+		}
+		if t := strings.TrimSpace(segText); t != "" {
+			segTexts = append(segTexts, t)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return h, fmt.Errorf("iterate narrowed segments: %w", err)
+	}
+
+	if !firstSeg && len(segTexts) > 0 {
+		h.StartMs = minStart
+		h.EndMs = maxEnd
+		h.SpeakerLabel = firstLbl
+		h.Speaker = resolveSpeakerDisplay(cs, firstLbl)
+		h.Snippet = strings.Join(segTexts, "\n")
+		return h, nil
+	}
+
+	// Fallback when no transcript_segments rows exist (e.g. standalone chunk fixtures):
+	// keep only lines attributed to the matching speaker(s).
+	var prefixes []string
+	for _, lbl := range matchedLabels {
+		prefixes = append(prefixes, lbl+":")
+		if dn := resolveSpeakerDisplay(cs, lbl); dn != "" && dn != lbl {
+			prefixes = append(prefixes, dn+":")
+		}
+	}
+	var keptLines []string
+	for line := range strings.SplitSeq(h.Snippet, "\n") {
+		trimmed := strings.TrimSpace(line)
+		for _, pfx := range prefixes {
+			if strings.HasPrefix(trimmed, pfx) {
+				keptLines = append(keptLines, trimmed)
+				break
+			}
+		}
+	}
+	if len(keptLines) > 0 {
+		h.Snippet = strings.Join(keptLines, "\n")
+	}
+	return h, nil
 }
 
 func appendSessionAndSpeakerWhere(sqlBuf *strings.Builder, args *[]any, f compiledFilter) {
@@ -387,10 +551,14 @@ func appendSessionAndSpeakerWhere(sqlBuf *strings.Builder, args *[]any, f compil
 		*args = append(*args, f.sourceApp)
 	}
 	if f.speaker != "" {
-		if f.speaker == stats.SelfSpeakerLabel || f.speaker == stats.SelfDisplayName {
-			sqlBuf.WriteString(` AND (ts.speaker_label = ? OR ss.display_name IN (?, ?))`)
-			*args = append(*args, stats.SelfSpeakerLabel, stats.SelfDisplayName, stats.SelfSpeakerLabel)
-		} else {
+		switch f.speaker {
+		case stats.SelfSpeakerLabel:
+			sqlBuf.WriteString(` AND ts.speaker_label = ?`)
+			*args = append(*args, stats.SelfSpeakerLabel)
+		case stats.SelfDisplayName:
+			sqlBuf.WriteString(` AND (ts.speaker_label = ? OR EXISTS(SELECT 1 FROM speakers spk WHERE spk.id = ss.speaker_id AND spk.is_self = 1))`)
+			*args = append(*args, stats.SelfSpeakerLabel)
+		default:
 			sqlBuf.WriteString(` AND (ts.speaker_label = ? OR ss.display_name = ?)`)
 			*args = append(*args, f.speaker, f.speaker)
 		}
@@ -420,7 +588,6 @@ func fuseHits(ftsHits, semHits []Hit, limit int) []Hit {
 
 	for rank, sh := range semHits {
 		semContribution := rrfScale / (rrfK + float64(rank+1))
-		// Incorporate a tiny tie-breaker from cosine similarity so equal-rank semantic hits preserve similarity order.
 		if sh.Score > 0 {
 			semContribution += sh.Score * 1e-4
 		}
@@ -472,5 +639,14 @@ func rangesOverlap(aStart, aEnd, bStart, bEnd int64) bool {
 	if bEnd < bStart {
 		bEnd = bStart
 	}
-	return aStart <= bEnd && bStart <= aEnd
+	if aStart == aEnd && bStart == bEnd {
+		return aStart == bStart
+	}
+	if aStart == aEnd {
+		return aStart >= bStart && aStart < bEnd
+	}
+	if bStart == bEnd {
+		return bStart >= aStart && bStart < aEnd
+	}
+	return aStart < bEnd && bStart < aEnd
 }

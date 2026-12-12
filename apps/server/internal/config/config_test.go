@@ -115,6 +115,10 @@ func TestLoadPipelineDefaultsAndFailClosedValidation(t *testing.T) {
 	if cfg.PipelineWorkers != DefaultPipelineWorkers || cfg.PipelineLeaseTTL != DefaultPipelineLeaseTTL || cfg.PipelinePollInterval != DefaultPipelinePollInterval || cfg.ASRLanguage != DefaultASRLanguage || cfg.FFmpegBin != DefaultFFmpegBin {
 		t.Fatalf("unexpected pipeline defaults: %+v", cfg)
 	}
+	const thirtyMin48kStereoWAV = int64(30 * 60 * 48000 * 2 * 2)
+	if cfg.MaxUploadBytes != DefaultMaxUploadBytes || DefaultMaxUploadBytes != 512<<20 || cfg.MaxUploadBytes <= thirtyMin48kStereoWAV {
+		t.Fatalf("MaxUploadBytes = %d, want %d (> 30-min 48kHz stereo WAV %d)", cfg.MaxUploadBytes, int64(512<<20), thirtyMin48kStereoWAV)
+	}
 
 	cfgDisabled, err := Load(nil, baseEnv(map[string]string{"HEARD_ASR_PROVIDER": "disabled"}))
 	if err != nil {

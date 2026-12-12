@@ -414,12 +414,8 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 			return err
 		}
 
-		summaryOut := SummaryOutput{
-			Summary:            sess.Summary,
-			KeyConclusionsJSON: cmp.Or(sess.KeyConclusionsJSON, "[]"),
-			ActionItemsJSON:    cmp.Or(sess.ActionItemsJSON, "[]"),
-		}
-		replacePipelineDrafts := false
+		var summaryOut SummaryOutput
+		updateSummary := false
 		if w.llm != nil && len(segments) > 0 {
 			sumReq := BuildSummarizeRequest(sess, segments, speakerStats)
 			sumRes, err := w.llm.Summarize(ctx, sumReq)
@@ -430,7 +426,7 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 			if err != nil {
 				return err
 			}
-			replacePipelineDrafts = true
+			updateSummary = true
 		}
 
 		doneNow := w.now()
@@ -443,7 +439,9 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 			Chunks:                chunks,
 			Speakers:              stats.ToDBSessionSpeakers(job.SessionID, speakerStats, doneNowStr),
 			Drafts:                summaryOut.Drafts,
-			ReplacePipelineDrafts: replacePipelineDrafts,
+			ReplacePipelineDrafts: updateSummary,
+			UpdateSummary:         updateSummary,
+			DurationMs:            sessStats.TotalAudioDurationMs,
 			Summary:               summaryOut.Summary,
 			KeyConclusionsJSON:    summaryOut.KeyConclusionsJSON,
 			ActionItemsJSON:       summaryOut.ActionItemsJSON,

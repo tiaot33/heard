@@ -115,16 +115,23 @@ func BuildSummaryOutput(sess db.Session, speakers []stats.SpeakerStats, res prov
 		if err != nil {
 			return SummaryOutput{}, fmt.Errorf("marshal rename_speaker draft payload: %w", err)
 		}
+		baseBytes, err := json.Marshal(struct {
+			DisplayName string `json:"display_name"`
+		}{DisplayName: ""})
+		if err != nil {
+			return SummaryOutput{}, fmt.Errorf("marshal rename_speaker base snapshot: %w", err)
+		}
 		drafts = append(drafts, db.EditDraft{
-			ID:          uuid.NewV7().String(),
-			SessionID:   sess.ID,
-			EditType:    "rename_speaker",
-			PayloadJSON: string(payloadBytes),
-			DiffPreview: fmt.Sprintf("%s -> %s", label, name),
-			Reason:      cmp.Or(strings.TrimSpace(h.Reason), "LLM contextual speaker name inference"),
-			Status:      "pending_review",
-			Source:      "pipeline",
-			CreatedAt:   nowStr,
+			ID:           uuid.NewV7().String(),
+			SessionID:    sess.ID,
+			EditType:     "rename_speaker",
+			PayloadJSON:  string(payloadBytes),
+			DiffPreview:  fmt.Sprintf("%s -> %s", label, name),
+			Reason:       cmp.Or(strings.TrimSpace(h.Reason), "LLM contextual speaker name inference"),
+			Status:       "pending_review",
+			Source:       "pipeline",
+			BaseSnapshot: string(baseBytes),
+			CreatedAt:    nowStr,
 		})
 	}
 
@@ -139,16 +146,23 @@ func BuildSummaryOutput(sess db.Session, speakers []stats.SpeakerStats, res prov
 		if oldTitle == "" {
 			oldTitle = "(untitled)"
 		}
+		baseBytes, err := json.Marshal(struct {
+			Title string `json:"title"`
+		}{Title: sess.Title})
+		if err != nil {
+			return SummaryOutput{}, fmt.Errorf("marshal update_title base snapshot: %w", err)
+		}
 		drafts = append(drafts, db.EditDraft{
-			ID:          uuid.NewV7().String(),
-			SessionID:   sess.ID,
-			EditType:    "update_title",
-			PayloadJSON: string(payloadBytes),
-			DiffPreview: fmt.Sprintf("%s -> %s", oldTitle, titleSug),
-			Reason:      "LLM suggested title from meeting transcript",
-			Status:      "pending_review",
-			Source:      "pipeline",
-			CreatedAt:   nowStr,
+			ID:           uuid.NewV7().String(),
+			SessionID:    sess.ID,
+			EditType:     "update_title",
+			PayloadJSON:  string(payloadBytes),
+			DiffPreview:  fmt.Sprintf("%s -> %s", oldTitle, titleSug),
+			Reason:       "LLM suggested title from meeting transcript",
+			Status:       "pending_review",
+			Source:       "pipeline",
+			BaseSnapshot: string(baseBytes),
+			CreatedAt:    nowStr,
 		})
 	}
 

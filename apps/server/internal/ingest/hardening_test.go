@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	json "encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -182,21 +183,51 @@ func TestDedupHealsMissingArchiveAndReplacesCorruptOrphan(t *testing.T) {
 	}
 }
 
-func TestNewServiceSweepsStaleUploadTemps(t *testing.T) {
+func TestSweepStaleTempFilesRespectsLiveProcesses(t *testing.T) {
 	store, _, dataDir := newTestEnv(t)
 	archiveDir := filepath.Join(dataDir, "archive")
 	tmpDir := filepath.Join(archiveDir, ".tmp")
-	stalePath := filepath.Join(tmpDir, "upload-stale123.tmp")
-	if err := os.WriteFile(stalePath, []byte("partial"), 0o644); err != nil {
-		t.Fatalf("write stale temp: %v", err)
+
+	liveSelfPath := filepath.Join(tmpDir, fmt.Sprintf("upload-pid%d-live.tmp", os.Getpid()))
+	deadPIDPath := filepath.Join(tmpDir, "upload-pid99999999-dead.tmp")
+	oldLegacyPath := filepath.Join(tmpDir, "upload-stale123.tmp")
+	freshLegacyPath := filepath.Join(tmpDir, "upload-fresh123.tmp")
+
+	for _, p := range []string{liveSelfPath, deadPIDPath, oldLegacyPath, freshLegacyPath} {
+		if err := os.WriteFile(p, []byte("partial"), 0o644); err != nil {
+			t.Fatalf("write temp %s: %v", p, err)
+		}
+	}
+	oldTime := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(oldLegacyPath, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes old legacy temp: %v", err)
 	}
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	if _, err := NewService(store, archiveDir, logger); err != nil {
+	// NewService alone must NOT sweep temp files (protects concurrent CLI invocations).
+	svc, err := NewService(store, archiveDir, logger)
+	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
-	if _, err := os.Stat(stalePath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected stale upload temp to be swept, stat err = %v", err)
+	for _, p := range []string{liveSelfPath, deadPIDPath, oldLegacyPath, freshLegacyPath} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("NewService unexpectedly removed %s: %v", filepath.Base(p), err)
+		}
+	}
+
+	// Explicit SweepStaleTempFiles removes dead-PID and aged legacy files, keeping live & fresh files.
+	svc.SweepStaleTempFiles()
+	if _, err := os.Stat(deadPIDPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected dead-PID temp to be swept, stat err = %v", err)
+	}
+	if _, err := os.Stat(oldLegacyPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected aged legacy temp to be swept, stat err = %v", err)
+	}
+	if _, err := os.Stat(liveSelfPath); err != nil {
+		t.Fatalf("expected live-PID temp to survive sweep, stat err = %v", err)
+	}
+	if _, err := os.Stat(freshLegacyPath); err != nil {
+		t.Fatalf("expected fresh legacy temp to survive sweep, stat err = %v", err)
 	}
 }
 

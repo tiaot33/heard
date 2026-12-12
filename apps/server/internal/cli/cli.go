@@ -374,8 +374,8 @@ func runStats(ctx context.Context, args []string, stdio IO) error {
 	if asJSON {
 		return writeJSONOutput(stdio.Stdout, out)
 	}
-	fmt.Fprintf(stdio.Stdout, "Period: %s (%s -> %s)\nSessions: %d | Duration: %dms | Self Ratio: %.2f | Turns: %d | Action Items: %d\n",
-		out.Period, out.From, out.To, out.SessionCount, out.TotalDurationMs, out.SelfTalkRatio, out.TotalTurns, out.ActionItemsTotal)
+	fmt.Fprintf(stdio.Stdout, "Period: %s (%s -> %s)\nSessions: %d | Duration: %dms | Self Ratio: %.2f | Turns: %d | Action Items: %d (%d completed)\n",
+		out.Period, out.From, out.To, out.SessionCount, out.TotalDurationMs, out.SelfTalkRatio, out.TotalTurns, out.ActionItemsTotal, out.ActionItemsCompleted)
 	return nil
 }
 
@@ -547,7 +547,7 @@ func runDrafts(ctx context.Context, args []string, stdio IO) error {
 		return nil
 
 	case "approve":
-		item, err := svc.ApproveDraft(ctx, draftID)
+		item, err := svc.ApproveDraftForSession(ctx, draftID, sessionID)
 		if err != nil {
 			return err
 		}
@@ -558,7 +558,7 @@ func runDrafts(ctx context.Context, args []string, stdio IO) error {
 		return nil
 
 	case "reject":
-		item, err := svc.RejectDraft(ctx, draftID)
+		item, err := svc.RejectDraftForSession(ctx, draftID, sessionID)
 		if err != nil {
 			return err
 		}

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	json "encoding/json/v2"
@@ -9,12 +10,14 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/tiaot33/heard/apps/server/internal/cli"
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
 	"github.com/tiaot33/heard/apps/server/internal/service"
@@ -238,5 +241,213 @@ func TestStreamableHTTPMCPBearerAuthAnd5StepFlowPlusDraftAPI(t *testing.T) {
 	callJSON("get_transcript_page", map[string]any{"session_id": ovOut.SessionID, "page": 1}, &pageAfter)
 	if pageAfter.Entries[1].Speaker != "张三" || pageAfter.Entries[1].SpeakerLabel != "spk_1" {
 		t.Fatalf("expected projected speaker 张三 after approval, got %+v", pageAfter.Entries[1])
+	}
+}
+
+func TestStreamableHTTPMCPAllowsReverseProxiedHostHeader(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ingestSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+	appSvc, err := service.New(store, ingestSvc, nil)
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	const token = "proxy-secret-token"
+	handler := NewHandler(ingestSvc, token, 10<<20, logger, WithService(appSvc))
+	ts := httptest.NewServer(handler)
+	t.Cleanup(ts.Close)
+
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"proxy-test","version":"1.0"}}}`
+
+	// 1. Authenticated request with reverse-proxied Host header must return 200 OK (not 403 Forbidden).
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", strings.NewReader(initBody))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Host = "heard.example.com"
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /mcp behind reverse proxy: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("reverse-proxied authenticated POST /mcp status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+
+	// 2. Unauthenticated request with reverse-proxied Host header must still return 401 Unauthorized.
+	unauthReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", strings.NewReader(initBody))
+	if err != nil {
+		t.Fatalf("NewRequest unauth: %v", err)
+	}
+	unauthReq.Host = "heard.example.com"
+	unauthReq.Header.Set("Content-Type", "application/json")
+	unauthResp, err := http.DefaultClient.Do(unauthReq)
+	if err != nil {
+		t.Fatalf("unauth POST /mcp: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth reverse-proxied POST /mcp status = %d, want 401", unauthResp.StatusCode)
+	}
+}
+
+func TestDraftHTTPApproveRejectBodyValidationAndLimits(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('s-body', 'Body Test', 'desktop_macos', 'zoom', '2026-12-12T09:00:00Z', '2026-12-12T10:00:00Z', 3600000, 'done', '2026-12-12T10:00:00Z', '2026-12-12T10:00:00Z')
+	`); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ingestSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+	appSvc, err := service.New(store, ingestSvc, nil)
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	draft, err := appSvc.ProposeEditRawPayload(ctx, "s-body", "update_title", []byte(`{"title":"新标题"}`), "测试校验")
+	if err != nil {
+		t.Fatalf("ProposeEdit: %v", err)
+	}
+
+	const token = "draft-body-token"
+	handler := NewHandler(ingestSvc, token, 10<<20, logger, WithService(appSvc))
+	ts := httptest.NewServer(handler)
+	t.Cleanup(ts.Close)
+
+	client := &http.Client{Transport: bearerRoundTripper{token: token}}
+
+	badCases := []struct {
+		name       string
+		action     string
+		body       string
+		wantStatus int
+	}{
+		{name: "unknown_field", action: "approve", body: `{"unexpected":true}`, wantStatus: http.StatusBadRequest},
+		{name: "malformed_json", action: "reject", body: `{not json`, wantStatus: http.StatusBadRequest},
+		{name: "null_body", action: "approve", body: `null`, wantStatus: http.StatusBadRequest},
+		{name: "array_body", action: "reject", body: `[]`, wantStatus: http.StatusBadRequest},
+		{name: "oversized_2MiB", action: "approve", body: `{"k":"` + strings.Repeat("x", 2<<20) + `"}`, wantStatus: http.StatusRequestEntityTooLarge},
+	}
+
+	for _, tc := range badCases {
+		resp, err := client.Post(ts.URL+"/api/v1/drafts/"+draft.DraftID+"/"+tc.action, "application/json", strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatalf("%s POST failed: %v", tc.name, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.wantStatus {
+			t.Fatalf("%s status = %d, want %d", tc.name, resp.StatusCode, tc.wantStatus)
+		}
+	}
+
+	// Empty JSON object {} must succeed and approve the still-pending draft.
+	okResp, err := client.Post(ts.URL+"/api/v1/drafts/"+draft.DraftID+"/approve", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("valid {} POST failed: %v", err)
+	}
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("valid {} approve status = %d, want 200", okResp.StatusCode)
+	}
+}
+
+func TestConcurrentCLIIngestDoesNotDeleteInFlightServerUpload(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	serverIngest, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+
+	// 1. Server stages an in-flight upload into archive/.tmp/.
+	serverPayload := []byte("RIFF-in-flight-server-upload-payload")
+	serverHash := sha256.Sum256(serverPayload)
+	staged, err := serverIngest.StageStream(bytes.NewReader(serverPayload), "server.wav")
+	if err != nil {
+		t.Fatalf("StageStream: %v", err)
+	}
+	t.Cleanup(staged.Cleanup)
+
+	// 2. Concurrent local `heard ingest --json` CLI runs against the SAME dataDir.
+	cliAudioPath := filepath.Join(dataDir, "cli-other.wav")
+	cliPayload := []byte("RIFF-cli-concurrent-ingest-payload")
+	if err := os.WriteFile(cliAudioPath, cliPayload, 0o600); err != nil {
+		t.Fatalf("write cli audio: %v", err)
+	}
+	cliHash := sha256.Sum256(cliPayload)
+	cliMeta := `{"schema_version":"1.0","source_type":"manual_import","channel_layout":"mono_mixed","codec":"wav","started_at":"2026-12-12T08:00:00Z","duration_ms":2000,"sha256":"` + hex.EncodeToString(cliHash[:]) + `"}`
+
+	var stdout, stderr bytes.Buffer
+	err = cli.Run(ctx, []string{"ingest", "--file", cliAudioPath, "--meta", cliMeta, "--json"}, cli.IO{
+		Getenv: func(k string) string {
+			if k == "HEARD_DATA_DIR" {
+				return dataDir
+			}
+			return ""
+		},
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err != nil {
+		t.Fatalf("concurrent CLI ingest failed: %v (stderr=%s)", err, stderr.String())
+	}
+
+	// 3. Server's staged temp file MUST still exist and finish IngestStaged cleanly!
+	if _, err := os.Stat(staged.TempPath); err != nil {
+		t.Fatalf("CLI ingest deleted server's in-flight staged file %s: %v", staged.TempPath, err)
+	}
+	res, err := serverIngest.IngestStaged(ctx, ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "desktop_macos",
+		ChannelLayout: "dual_me_remote",
+		Codec:         "wav",
+		StartedAt:     "2026-12-12T11:00:00Z",
+		DurationMs:    new(int64(4000)),
+		SHA256:        hex.EncodeToString(serverHash[:]),
+	}, staged)
+	if err != nil {
+		t.Fatalf("server IngestStaged failed after concurrent CLI ingest: %v", err)
+	}
+	if res.JobID == "" || res.Status != "queued" {
+		t.Fatalf("unexpected server ingest result: %+v", res)
 	}
 }

@@ -21,8 +21,9 @@ import (
 )
 
 const (
-	maxMetaPartBytes      = 1 << 20
-	responseWriteDeadline = 30 * time.Second
+	maxMetaPartBytes        = 1 << 20
+	maxDraftActionBodyBytes = 64 << 10
+	responseWriteDeadline   = 30 * time.Second
 )
 
 type HandlerOption func(*Handler)
@@ -296,6 +297,9 @@ func (h *Handler) handleListDrafts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleApproveDraft(w http.ResponseWriter, r *http.Request) {
+	if !validateEmptyDraftActionBody(w, r) {
+		return
+	}
 	draftID := r.PathValue("draft_id")
 	item, err := h.appSvc.ApproveDraft(r.Context(), draftID)
 	if err != nil {
@@ -306,6 +310,9 @@ func (h *Handler) handleApproveDraft(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleRejectDraft(w http.ResponseWriter, r *http.Request) {
+	if !validateEmptyDraftActionBody(w, r) {
+		return
+	}
 	draftID := r.PathValue("draft_id")
 	item, err := h.appSvc.RejectDraft(r.Context(), draftID)
 	if err != nil {
@@ -313,6 +320,40 @@ func (h *Handler) handleRejectDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, item)
+}
+
+func validateEmptyDraftActionBody(w http.ResponseWriter, r *http.Request) bool {
+	if r.Body == nil {
+		return true
+	}
+	if r.ContentLength > maxDraftActionBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+		return false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxDraftActionBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		if _, isMax := errors.AsType[*http.MaxBytesError](err); isMax {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+			return false
+		}
+		writeError(w, http.StatusBadRequest, "failed reading request body")
+		return false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return true
+	}
+	if trimmed[0] != '{' {
+		writeError(w, http.StatusBadRequest, "request body must be empty or an empty JSON object")
+		return false
+	}
+	var empty struct{}
+	if err := json.Unmarshal(trimmed, &empty, json.RejectUnknownMembers(true)); err != nil {
+		writeError(w, http.StatusBadRequest, "request body must be empty or an empty JSON object")
+		return false
+	}
+	return true
 }
 
 func (h *Handler) writeServiceError(w http.ResponseWriter, op string, err error) {

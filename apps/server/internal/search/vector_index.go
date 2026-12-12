@@ -18,13 +18,16 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/stats"
 )
 
-type dbFingerprint struct {
-	chunkCount   int64
-	chunkMaxID   int64
-	sessionCount int64
-	sessionMaxUp string
-	speakerCount int64
-	speakerMaxUp string
+const maxCachedSlabs = 4
+
+type indexVersion struct {
+	chunkVersion int64
+	metaVersion  int64
+}
+
+type slabKey struct {
+	model string
+	dim   int
 }
 
 type cachedSession struct {
@@ -37,25 +40,50 @@ type cachedSession struct {
 	sourceType   string
 	sourceApp    string
 	displayNames map[string]string
+	selfLabels   map[string]bool
 }
 
-type vectorIndex struct {
-	mu          sync.RWMutex
-	fingerprint dbFingerprint
-	loaded      bool
+func (cs *cachedSession) isSelfLabel(label string) bool {
+	if label == stats.SelfSpeakerLabel {
+		return true
+	}
+	return cs != nil && cs.selfLabels != nil && cs.selfLabels[label]
+}
 
-	dim           int
+// indexSnapshot is an immutable point-in-time view of sessions and quantized chunk vectors
+// for a specific (embedding_model, embedding_dim) key. Once published it is never mutated.
+type indexSnapshot struct {
+	version indexVersion
+	key     slabKey
+
 	chunkCount    int
 	vecsQ         []int8    // flat symmetric-quantized unit vectors: chunkCount * dim (4x smaller than float32)
 	vecScales     []float32 // per-vector dequantization scale: maxAbs / 127
-	chunkRowIDs   []int64
+	chunkIDBuf    string    // concatenated semantic_chunks.id bytes to avoid per-chunk string headers
+	chunkIDOffs   []uint32  // len = chunkCount + 1
 	chunkSessIdx  []uint32
 	chunkStartMs  []int64
 	chunkEndMs    []int64
 	chunkSpeakers [][]string
+
 	sessions      []cachedSession
 	sessionByID   map[string]uint32
 	hasAnyVectors bool
+}
+
+func (s *indexSnapshot) chunkID(slot int) string {
+	return s.chunkIDBuf[s.chunkIDOffs[slot]:s.chunkIDOffs[slot+1]]
+}
+
+type vectorIndex struct {
+	mu sync.RWMutex
+
+	anyVecsKnown   bool
+	anyVecsVersion int64
+	anyVecs        bool
+
+	slabs     map[slabKey]*indexSnapshot
+	slabOrder []slabKey
 }
 
 type scoredChunk struct {
@@ -64,119 +92,199 @@ type scoredChunk struct {
 }
 
 type vectorCandidate struct {
-	rowID        int64
-	sessionIdx   uint32
+	chunkID      string
+	session      cachedSession
 	startMs      int64
 	endMs        int64
 	speakerLabel string
 	score        float64
 }
 
-func (idx *vectorIndex) readFingerprint(ctx context.Context, r *sql.DB) (dbFingerprint, error) {
-	var fp dbFingerprint
-	err := r.QueryRowContext(ctx, `
-		SELECT
-			(SELECT COUNT(*) FROM semantic_chunks),
-			(SELECT COALESCE(MAX(rowid), 0) FROM semantic_chunks),
-			(SELECT COUNT(*) FROM sessions),
-			(SELECT COALESCE(MAX(updated_at), '') FROM sessions),
-			(SELECT COUNT(*) FROM session_speakers),
-			(SELECT COALESCE(MAX(updated_at), '') FROM session_speakers)
-	`).Scan(
-		&fp.chunkCount, &fp.chunkMaxID,
-		&fp.sessionCount, &fp.sessionMaxUp,
-		&fp.speakerCount, &fp.speakerMaxUp,
-	)
+type queryRower interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func readIndexVersion(ctx context.Context, q queryRower) (indexVersion, error) {
+	var ver indexVersion
+	err := q.QueryRowContext(ctx, `
+		SELECT chunk_version, meta_version
+		FROM search_index_state
+		WHERE id = 1
+	`).Scan(&ver.chunkVersion, &ver.metaVersion)
 	if err != nil {
-		return dbFingerprint{}, fmt.Errorf("read vector index fingerprint: %w", err)
+		return indexVersion{}, fmt.Errorf("read search index state: %w", err)
 	}
-	return fp, nil
+	return ver, nil
 }
 
 func (idx *vectorIndex) hasEmbeddedChunks(ctx context.Context, store *db.Store) (bool, error) {
-	fp, err := idx.readFingerprint(ctx, store.Reader())
+	ver, err := readIndexVersion(ctx, store.Reader())
 	if err != nil {
 		return false, err
 	}
-	if fp.chunkCount == 0 {
-		return false, nil
-	}
+
 	idx.mu.RLock()
-	if idx.loaded && idx.fingerprint == fp {
-		has := idx.hasAnyVectors
+	if idx.anyVecsKnown && idx.anyVecsVersion == ver.chunkVersion {
+		has := idx.anyVecs
 		idx.mu.RUnlock()
 		return has, nil
 	}
 	idx.mu.RUnlock()
 
+	tx, err := store.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return false, fmt.Errorf("begin read tx for embedded chunks check: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	snapVer, err := readIndexVersion(ctx, tx)
+	if err != nil {
+		return false, err
+	}
 	var exists bool
-	err = store.Reader().QueryRowContext(ctx, `
+	if err := tx.QueryRowContext(ctx, `
 		SELECT EXISTS(
 			SELECT 1 FROM semantic_chunks
 			WHERE embedding_blob IS NOT NULL AND embedding_dim > 0
 			LIMIT 1
 		)
-	`).Scan(&exists)
-	if err != nil {
+	`).Scan(&exists); err != nil {
 		return false, fmt.Errorf("check embedded chunks: %w", err)
 	}
+
+	idx.mu.Lock()
+	if !idx.anyVecsKnown || snapVer.chunkVersion >= idx.anyVecsVersion {
+		idx.anyVecsKnown = true
+		idx.anyVecsVersion = snapVer.chunkVersion
+		idx.anyVecs = exists
+	}
+	idx.mu.Unlock()
+
 	return exists, nil
 }
 
-func (idx *vectorIndex) ensureFresh(ctx context.Context, store *db.Store, wantDim int) (bool, error) {
+func (idx *vectorIndex) ensureFresh(ctx context.Context, store *db.Store, wantModel string, wantDim int) (*indexSnapshot, error) {
 	if wantDim <= 0 {
-		return false, nil
+		return nil, nil
 	}
-	fp, err := idx.readFingerprint(ctx, store.Reader())
+	key := slabKey{model: wantModel, dim: wantDim}
+
+	ver, err := readIndexVersion(ctx, store.Reader())
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 
 	idx.mu.RLock()
-	if idx.loaded && idx.fingerprint == fp && idx.dim == wantDim {
-		has := idx.hasAnyVectors
+	if snap := idx.slabs[key]; snap != nil && snap.version == ver {
 		idx.mu.RUnlock()
-		return has, nil
+		return snap, nil
 	}
 	idx.mu.RUnlock()
 
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
-	if idx.loaded && idx.fingerprint == fp && idx.dim == wantDim {
-		return idx.hasAnyVectors, nil
+	// Re-check under write lock in case another goroutine just refreshed this slab.
+	if snap := idx.slabs[key]; snap != nil && snap.version == ver {
+		return snap, nil
 	}
 
-	needChunks := !idx.loaded || idx.dim != wantDim || idx.fingerprint.chunkCount != fp.chunkCount || idx.fingerprint.chunkMaxID != fp.chunkMaxID
-	needSessions := !idx.loaded ||
-		idx.fingerprint.sessionCount != fp.sessionCount ||
-		idx.fingerprint.sessionMaxUp != fp.sessionMaxUp ||
-		idx.fingerprint.speakerCount != fp.speakerCount ||
-		idx.fingerprint.speakerMaxUp != fp.speakerMaxUp ||
-		needChunks
+	tx, err := store.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("begin read tx for vector index refresh: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
 
-	if needSessions {
-		sessions, sessionByID, err := loadSessionMeta(ctx, store.Reader())
-		if err != nil {
-			return false, err
+	snapVer, err := readIndexVersion(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+
+	prev := idx.slabs[key]
+	if prev != nil && prev.version == snapVer {
+		return prev, nil
+	}
+
+	sessions, sessionByID, err := loadSessionMeta(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+
+	// If semantic_chunks did not change, remap chunkSessIdx into a new immutable snapshot
+	// without re-reading or copying the quantized vector slab.
+	if prev != nil && prev.version.chunkVersion == snapVer.chunkVersion {
+		if remapped, ok := remapChunkSessions(prev, sessions, sessionByID); ok {
+			next := &indexSnapshot{
+				version:       snapVer,
+				key:           key,
+				chunkCount:    prev.chunkCount,
+				vecsQ:         prev.vecsQ,
+				vecScales:     prev.vecScales,
+				chunkIDBuf:    prev.chunkIDBuf,
+				chunkIDOffs:   prev.chunkIDOffs,
+				chunkSessIdx:  remapped,
+				chunkStartMs:  prev.chunkStartMs,
+				chunkEndMs:    prev.chunkEndMs,
+				chunkSpeakers: prev.chunkSpeakers,
+				sessions:      sessions,
+				sessionByID:   sessionByID,
+				hasAnyVectors: prev.hasAnyVectors,
+			}
+			idx.putSlabLocked(key, next)
+			return next, nil
 		}
-		idx.sessions = sessions
-		idx.sessionByID = sessionByID
 	}
 
-	if needChunks {
-		if err := idx.reloadChunksLocked(ctx, store.Reader(), fp.chunkCount, wantDim); err != nil {
-			return false, err
-		}
+	next, err := loadChunkSnapshot(ctx, tx, snapVer, key, sessions, sessionByID)
+	if err != nil {
+		return nil, err
 	}
-
-	idx.fingerprint = fp
-	idx.loaded = true
-	return idx.hasAnyVectors, nil
+	idx.putSlabLocked(key, next)
+	return next, nil
 }
 
-func loadSessionMeta(ctx context.Context, r *sql.DB) ([]cachedSession, map[string]uint32, error) {
-	rows, err := r.QueryContext(ctx, `
+func (idx *vectorIndex) putSlabLocked(key slabKey, snap *indexSnapshot) {
+	if idx.slabs == nil {
+		idx.slabs = make(map[slabKey]*indexSnapshot)
+	}
+	if _, exists := idx.slabs[key]; !exists {
+		if len(idx.slabOrder) >= maxCachedSlabs {
+			evictKey := idx.slabOrder[0]
+			idx.slabOrder = idx.slabOrder[1:]
+			delete(idx.slabs, evictKey)
+		}
+		idx.slabOrder = append(idx.slabOrder, key)
+	} else {
+		if pos := slices.Index(idx.slabOrder, key); pos >= 0 {
+			idx.slabOrder = append(idx.slabOrder[:pos], idx.slabOrder[pos+1:]...)
+			idx.slabOrder = append(idx.slabOrder, key)
+		}
+	}
+	idx.slabs[key] = snap
+}
+
+func remapChunkSessions(prev *indexSnapshot, newSessions []cachedSession, newByID map[string]uint32) ([]uint32, bool) {
+	if prev.chunkCount == 0 {
+		return nil, true
+	}
+	remapped := make([]uint32, prev.chunkCount)
+	for i := range prev.chunkCount {
+		oldSIdx := int(prev.chunkSessIdx[i])
+		if oldSIdx < 0 || oldSIdx >= len(prev.sessions) {
+			return nil, false
+		}
+		newSIdx, ok := newByID[prev.sessions[oldSIdx].id]
+		if !ok {
+			return nil, false
+		}
+		remapped[i] = newSIdx
+	}
+	return remapped, true
+}
+
+func loadSessionMeta(ctx context.Context, q queryRower) ([]cachedSession, map[string]uint32, error) {
+	rows, err := q.QueryContext(ctx, `
 		SELECT id, title, started_at, ended_at, source_type, source_app
 		FROM sessions
 		ORDER BY id ASC
@@ -208,9 +316,10 @@ func loadSessionMeta(ctx context.Context, r *sql.DB) ([]cachedSession, map[strin
 		return nil, nil, fmt.Errorf("iterate session meta: %w", err)
 	}
 
-	spRows, err := r.QueryContext(ctx, `
-		SELECT session_id, speaker_label, display_name
-		FROM session_speakers
+	spRows, err := q.QueryContext(ctx, `
+		SELECT ss.session_id, ss.speaker_label, ss.display_name, COALESCE(spk.is_self, 0)
+		FROM session_speakers ss
+		LEFT JOIN speakers spk ON spk.id = ss.speaker_id
 	`)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load session speakers for vector index: %w", err)
@@ -218,20 +327,29 @@ func loadSessionMeta(ctx context.Context, r *sql.DB) ([]cachedSession, map[strin
 	defer spRows.Close()
 
 	for spRows.Next() {
-		var sessID, label, displayName string
-		if err := spRows.Scan(&sessID, &label, &displayName); err != nil {
+		var (
+			sessID, label, displayName string
+			isSelf                     int
+		)
+		if err := spRows.Scan(&sessID, &label, &displayName, &isSelf); err != nil {
 			return nil, nil, fmt.Errorf("scan session speaker meta: %w", err)
 		}
 		sIdx, ok := byID[sessID]
 		if !ok {
 			continue
 		}
+		cs := &sessions[sIdx]
 		if displayName != "" {
-			cs := &sessions[sIdx]
 			if cs.displayNames == nil {
 				cs.displayNames = make(map[string]string)
 			}
 			cs.displayNames[label] = displayName
+		}
+		if label == stats.SelfSpeakerLabel || isSelf != 0 {
+			if cs.selfLabels == nil {
+				cs.selfLabels = make(map[string]bool)
+			}
+			cs.selfLabels[label] = true
 		}
 	}
 	if err := spRows.Err(); err != nil {
@@ -241,31 +359,53 @@ func loadSessionMeta(ctx context.Context, r *sql.DB) ([]cachedSession, map[strin
 	return sessions, byID, nil
 }
 
-func (idx *vectorIndex) reloadChunksLocked(ctx context.Context, r *sql.DB, estimatedCount int64, wantDim int) error {
-	if estimatedCount == 0 || wantDim <= 0 {
-		idx.dim = wantDim
-		idx.chunkCount = 0
-		idx.vecsQ = nil
-		idx.vecScales = nil
-		idx.chunkRowIDs = nil
-		idx.chunkSessIdx = nil
-		idx.chunkStartMs = nil
-		idx.chunkEndMs = nil
-		idx.chunkSpeakers = nil
-		idx.hasAnyVectors = false
-		return nil
-	}
-
-	neededElems := int(estimatedCount) * wantDim
-	if cap(idx.vecsQ) >= neededElems {
-		idx.vecsQ = idx.vecsQ[:0]
+func loadChunkSnapshot(
+	ctx context.Context,
+	q queryRower,
+	ver indexVersion,
+	key slabKey,
+	sessions []cachedSession,
+	sessionByID map[string]uint32,
+) (*indexSnapshot, error) {
+	var (
+		estimatedCount int64
+		countErr       error
+	)
+	if key.model != "" {
+		countErr = q.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM semantic_chunks
+			WHERE embedding_blob IS NOT NULL
+			  AND embedding_dim = ?
+			  AND (embedding_model = ? OR embedding_model = '')
+		`, key.dim, key.model).Scan(&estimatedCount)
 	} else {
-		idx.vecsQ = nil
-		idx.vecsQ = make([]int8, 0, neededElems)
+		countErr = q.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM semantic_chunks
+			WHERE embedding_blob IS NOT NULL AND embedding_dim = ?
+		`, key.dim).Scan(&estimatedCount)
+	}
+	if countErr != nil {
+		return nil, fmt.Errorf("count matching semantic chunks: %w", countErr)
 	}
 
+	if estimatedCount == 0 || key.dim <= 0 {
+		return &indexSnapshot{
+			version:       ver,
+			key:           key,
+			sessions:      sessions,
+			sessionByID:   sessionByID,
+			hasAnyVectors: false,
+		}, nil
+	}
+
+	vecsQ := make([]int8, 0, int(estimatedCount)*key.dim)
 	scales := make([]float32, 0, estimatedCount)
-	rowIDs := make([]int64, 0, estimatedCount)
+	var idBuf strings.Builder
+	idBuf.Grow(int(estimatedCount) * 16)
+	idOffs := make([]uint32, 1, estimatedCount+1)
+	idOffs[0] = 0
 	sessIdxs := make([]uint32, 0, estimatedCount)
 	startMs := make([]int64, 0, estimatedCount)
 	endMs := make([]int64, 0, estimatedCount)
@@ -273,32 +413,47 @@ func (idx *vectorIndex) reloadChunksLocked(ctx context.Context, r *sql.DB, estim
 
 	speakerIntern := make(map[string][]string, 64)
 
-	rows, err := r.QueryContext(ctx, `
-		SELECT rowid, session_id, start_ms, end_ms, speaker_labels_json, embedding_blob
-		FROM semantic_chunks
-		WHERE embedding_blob IS NOT NULL AND embedding_dim = ?
-		ORDER BY rowid ASC
-	`, wantDim)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if key.model != "" {
+		rows, err = q.QueryContext(ctx, `
+			SELECT id, session_id, start_ms, end_ms, speaker_labels_json, embedding_blob
+			FROM semantic_chunks
+			WHERE embedding_blob IS NOT NULL
+			  AND embedding_dim = ?
+			  AND (embedding_model = ? OR embedding_model = '')
+			ORDER BY rowid ASC
+		`, key.dim, key.model)
+	} else {
+		rows, err = q.QueryContext(ctx, `
+			SELECT id, session_id, start_ms, end_ms, speaker_labels_json, embedding_blob
+			FROM semantic_chunks
+			WHERE embedding_blob IS NOT NULL AND embedding_dim = ?
+			ORDER BY rowid ASC
+		`, key.dim)
+	}
 	if err != nil {
-		return fmt.Errorf("load semantic chunk vectors: %w", err)
+		return nil, fmt.Errorf("load semantic chunk vectors: %w", err)
 	}
 	defer rows.Close()
 
-	vecF32 := make([]float32, wantDim)
-	vecQ := make([]int8, wantDim)
+	vecF32 := make([]float32, key.dim)
+	vecQ := make([]int8, key.dim)
 	for rows.Next() {
 		var (
-			rowID        int64
+			chunkID      string
 			sessID       string
 			sMs          int64
 			eMs          int64
 			speakersJSON string
 			blob         sql.RawBytes
 		)
-		if err := rows.Scan(&rowID, &sessID, &sMs, &eMs, &speakersJSON, &blob); err != nil {
-			return fmt.Errorf("scan semantic chunk vector: %w", err)
+		if err := rows.Scan(&chunkID, &sessID, &sMs, &eMs, &speakersJSON, &blob); err != nil {
+			return nil, fmt.Errorf("scan semantic chunk vector: %w", err)
 		}
-		sIdx, ok := idx.sessionByID[sessID]
+		sIdx, ok := sessionByID[sessID]
 		if !ok {
 			continue
 		}
@@ -306,9 +461,10 @@ func (idx *vectorIndex) reloadChunksLocked(ctx context.Context, r *sql.DB, estim
 		if !ok {
 			continue
 		}
-		idx.vecsQ = append(idx.vecsQ, vecQ...)
+		vecsQ = append(vecsQ, vecQ...)
 		scales = append(scales, scale)
-		rowIDs = append(rowIDs, rowID)
+		idBuf.WriteString(chunkID)
+		idOffs = append(idOffs, uint32(idBuf.Len()))
 		sessIdxs = append(sessIdxs, sIdx)
 		startMs = append(startMs, sMs)
 		endMs = append(endMs, eMs)
@@ -321,34 +477,37 @@ func (idx *vectorIndex) reloadChunksLocked(ctx context.Context, r *sql.DB, estim
 		speakers = append(speakers, labels)
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("iterate semantic chunk vectors: %w", err)
+		return nil, fmt.Errorf("iterate semantic chunk vectors: %w", err)
 	}
 
-	idx.dim = wantDim
-	idx.chunkCount = len(rowIDs)
-	idx.vecScales = scales
-	idx.chunkRowIDs = rowIDs
-	idx.chunkSessIdx = sessIdxs
-	idx.chunkStartMs = startMs
-	idx.chunkEndMs = endMs
-	idx.chunkSpeakers = speakers
-	idx.hasAnyVectors = idx.chunkCount > 0
-	return nil
+	return &indexSnapshot{
+		version:       ver,
+		key:           key,
+		chunkCount:    len(scales),
+		vecsQ:         vecsQ,
+		vecScales:     scales,
+		chunkIDBuf:    idBuf.String(),
+		chunkIDOffs:   idOffs,
+		chunkSessIdx:  sessIdxs,
+		chunkStartMs:  startMs,
+		chunkEndMs:    endMs,
+		chunkSpeakers: speakers,
+		sessions:      sessions,
+		sessionByID:   sessionByID,
+		hasAnyVectors: len(scales) > 0,
+	}, nil
 }
 
-func (idx *vectorIndex) search(qNorm []float32, f compiledFilter, topK int) []vectorCandidate {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-
-	if !idx.hasAnyVectors || idx.chunkCount == 0 || len(qNorm) != idx.dim {
+func (snap *indexSnapshot) search(qNorm []float32, f compiledFilter, topK int) []vectorCandidate {
+	if snap == nil || !snap.hasAnyVectors || snap.chunkCount == 0 || len(qNorm) != snap.key.dim {
 		return nil
 	}
 
-	sessionCount := len(idx.sessions)
+	sessionCount := len(snap.sessions)
 	sessionAllowed := make([]bool, sessionCount)
 	anySessionAllowed := false
 	for i := range sessionCount {
-		cs := &idx.sessions[i]
+		cs := &snap.sessions[i]
 		if f.hasFrom && cs.endUnix < f.fromUnix {
 			continue
 		}
@@ -373,8 +532,8 @@ func (idx *vectorIndex) search(qNorm []float32, f compiledFilter, topK int) []ve
 		return nil
 	}
 
-	n := idx.chunkCount
-	dim := idx.dim
+	n := snap.chunkCount
+	dim := snap.key.dim
 	workers := min(max(1, runtime.GOMAXPROCS(0)), 4)
 	if n < 4096 {
 		workers = 1
@@ -384,19 +543,19 @@ func (idx *vectorIndex) search(qNorm []float32, f compiledFilter, topK int) []ve
 		best := make([]scoredChunk, 0, topK+1)
 		minScore := float32(0)
 		for i := lo; i < hi; i++ {
-			sIdx := idx.chunkSessIdx[i]
-			if !sessionAllowed[sIdx] {
+			sIdx := int(snap.chunkSessIdx[i])
+			if sIdx < 0 || sIdx >= sessionCount || !sessionAllowed[sIdx] {
 				continue
 			}
-			if f.speaker != "" && !chunkMatchesSpeaker(&idx.sessions[sIdx], idx.chunkSpeakers[i], f.speaker) {
+			if f.speaker != "" && !chunkMatchesSpeaker(&snap.sessions[sIdx], snap.chunkSpeakers[i], f.speaker) {
 				continue
 			}
 			base := i * dim
-			dot := dotInt8(qQ, idx.vecsQ[base:base+dim])
+			dot := dotInt8(qQ, snap.vecsQ[base:base+dim])
 			if dot <= 0 {
 				continue
 			}
-			sim := float32(dot) * qScale * idx.vecScales[i]
+			sim := float32(dot) * qScale * snap.vecScales[i]
 			if len(best) == topK && sim <= minScore {
 				continue
 			}
@@ -433,30 +592,25 @@ func (idx *vectorIndex) search(qNorm []float32, f compiledFilter, topK int) []ve
 		}
 	}
 
-	out := make([]vectorCandidate, len(merged))
-	for i, sc := range merged {
+	out := make([]vectorCandidate, 0, len(merged))
+	for _, sc := range merged {
 		slot := sc.slotIdx
-		sIdx := idx.chunkSessIdx[slot]
-		lbl := pickChunkSpeakerLabel(&idx.sessions[sIdx], idx.chunkSpeakers[slot], f.speaker)
-		out[i] = vectorCandidate{
-			rowID:        idx.chunkRowIDs[slot],
-			sessionIdx:   sIdx,
-			startMs:      idx.chunkStartMs[slot],
-			endMs:        idx.chunkEndMs[slot],
+		sIdx := int(snap.chunkSessIdx[slot])
+		if sIdx < 0 || sIdx >= sessionCount {
+			continue
+		}
+		cs := snap.sessions[sIdx]
+		lbl := pickChunkSpeakerLabel(&cs, snap.chunkSpeakers[slot], f.speaker)
+		out = append(out, vectorCandidate{
+			chunkID:      snap.chunkID(slot),
+			session:      cs,
+			startMs:      snap.chunkStartMs[slot],
+			endMs:        snap.chunkEndMs[slot],
 			speakerLabel: lbl,
 			score:        float64(sc.score),
-		}
+		})
 	}
 	return out
-}
-
-func (idx *vectorIndex) sessionSnapshot(sessionIdx uint32) (cachedSession, bool) {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-	if int(sessionIdx) >= len(idx.sessions) {
-		return cachedSession{}, false
-	}
-	return idx.sessions[sessionIdx], true
 }
 
 func insertTopK(best []scoredChunk, item scoredChunk, k int) []scoredChunk {
@@ -475,22 +629,42 @@ func insertTopK(best []scoredChunk, item scoredChunk, k int) []scoredChunk {
 	return best
 }
 
+func speakerLabelMatchesQuery(cs *cachedSession, lbl, want string) bool {
+	if want == "" {
+		return true
+	}
+	if want == stats.SelfSpeakerLabel {
+		return lbl == stats.SelfSpeakerLabel
+	}
+	if want == stats.SelfDisplayName {
+		return cs.isSelfLabel(lbl)
+	}
+	if lbl == want {
+		return true
+	}
+	if cs != nil && cs.displayNames != nil && cs.displayNames[lbl] == want {
+		return true
+	}
+	return false
+}
+
 func chunkMatchesSpeaker(cs *cachedSession, labels []string, want string) bool {
-	isSelfQuery := want == stats.SelfSpeakerLabel || want == stats.SelfDisplayName
 	for _, lbl := range labels {
-		if lbl == want {
+		if speakerLabelMatchesQuery(cs, lbl, want) {
 			return true
-		}
-		if isSelfQuery && lbl == stats.SelfSpeakerLabel {
-			return true
-		}
-		if cs.displayNames != nil {
-			if dn := cs.displayNames[lbl]; dn == want || (isSelfQuery && (dn == stats.SelfDisplayName || dn == stats.SelfSpeakerLabel)) {
-				return true
-			}
 		}
 	}
 	return false
+}
+
+func matchingChunkSpeakerLabels(cs *cachedSession, labels []string, want string) []string {
+	var matched []string
+	for _, lbl := range labels {
+		if speakerLabelMatchesQuery(cs, lbl, want) && !slices.Contains(matched, lbl) {
+			matched = append(matched, lbl)
+		}
+	}
+	return matched
 }
 
 func pickChunkSpeakerLabel(cs *cachedSession, labels []string, want string) string {
@@ -498,15 +672,9 @@ func pickChunkSpeakerLabel(cs *cachedSession, labels []string, want string) stri
 		return ""
 	}
 	if want != "" {
-		isSelfQuery := want == stats.SelfSpeakerLabel || want == stats.SelfDisplayName
 		for _, lbl := range labels {
-			if lbl == want || (isSelfQuery && lbl == stats.SelfSpeakerLabel) {
+			if speakerLabelMatchesQuery(cs, lbl, want) {
 				return lbl
-			}
-			if cs.displayNames != nil {
-				if dn := cs.displayNames[lbl]; dn == want || (isSelfQuery && (dn == stats.SelfDisplayName || dn == stats.SelfSpeakerLabel)) {
-					return lbl
-				}
 			}
 		}
 	}
@@ -542,6 +710,10 @@ func parseRFC3339Unix(raw string) (float64, bool) {
 	return float64(t.UTC().UnixNano()) / 1e9, true
 }
 
+func isFinite64(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
 func decodeNormalizeQuantizeFloat32Blob(blob []byte, f32Buf []float32, qBuf []int8) (float32, bool) {
 	dim := len(f32Buf)
 	if dim == 0 || len(blob) != dim*4 || len(qBuf) != dim {
@@ -550,19 +722,34 @@ func decodeNormalizeQuantizeFloat32Blob(blob []byte, f32Buf []float32, qBuf []in
 	var sumSq float64
 	for i := range dim {
 		v := math.Float32frombits(binary.LittleEndian.Uint32(blob[i*4 : i*4+4]))
-		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+		v64 := float64(v)
+		if !isFinite64(v64) {
 			return 0, false
 		}
 		f32Buf[i] = v
-		sumSq += float64(v) * float64(v)
+		sumSq += v64 * v64
 	}
-	if sumSq <= 0 {
+	if sumSq <= 0 || !isFinite64(sumSq) {
 		return 0, false
 	}
-	invNorm := float32(1.0 / math.Sqrt(sumSq))
+	norm := math.Sqrt(sumSq)
+	if norm <= 0 || !isFinite64(norm) {
+		return 0, false
+	}
+	invNorm := 1.0 / norm
+	if !isFinite64(invNorm) {
+		return 0, false
+	}
 	var maxAbs float32
 	for i := range dim {
-		u := f32Buf[i] * invNorm
+		u64 := float64(f32Buf[i]) * invNorm
+		if !isFinite64(u64) {
+			return 0, false
+		}
+		u := float32(u64)
+		if !isFinite64(float64(u)) {
+			return 0, false
+		}
 		f32Buf[i] = u
 		a := u
 		if a < 0 {
@@ -572,11 +759,14 @@ func decodeNormalizeQuantizeFloat32Blob(blob []byte, f32Buf []float32, qBuf []in
 			maxAbs = a
 		}
 	}
-	if maxAbs <= 0 {
+	if maxAbs <= 0 || !isFinite64(float64(maxAbs)) {
 		return 0, false
 	}
 	scale := maxAbs / 127.0
 	invScale := 127.0 / maxAbs
+	if !isFinite64(float64(scale)) || !isFinite64(float64(invScale)) {
+		return 0, false
+	}
 	for i := range dim {
 		q := int32(math.Round(float64(f32Buf[i] * invScale)))
 		if q > 127 {
@@ -592,6 +782,9 @@ func decodeNormalizeQuantizeFloat32Blob(blob []byte, f32Buf []float32, qBuf []in
 func quantizeUnitFloat32(unitVec []float32) ([]int8, float32) {
 	var maxAbs float32
 	for _, v := range unitVec {
+		if !isFinite64(float64(v)) {
+			return nil, 0
+		}
 		a := v
 		if a < 0 {
 			a = -a
@@ -600,11 +793,14 @@ func quantizeUnitFloat32(unitVec []float32) ([]int8, float32) {
 			maxAbs = a
 		}
 	}
-	if maxAbs <= 0 {
+	if maxAbs <= 0 || !isFinite64(float64(maxAbs)) {
 		return nil, 0
 	}
 	scale := maxAbs / 127.0
 	invScale := 127.0 / maxAbs
+	if !isFinite64(float64(scale)) || !isFinite64(float64(invScale)) {
+		return nil, 0
+	}
 	out := make([]int8, len(unitVec))
 	for i, v := range unitVec {
 		q := int32(math.Round(float64(v * invScale)))
@@ -624,18 +820,34 @@ func normalizeFloat32(vec []float32) ([]float32, bool) {
 	}
 	var sumSq float64
 	for _, v := range vec {
-		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+		v64 := float64(v)
+		if !isFinite64(v64) {
 			return nil, false
 		}
-		sumSq += float64(v) * float64(v)
+		sumSq += v64 * v64
 	}
-	if sumSq <= 0 {
+	if sumSq <= 0 || !isFinite64(sumSq) {
 		return nil, false
 	}
-	invNorm := float32(1.0 / math.Sqrt(sumSq))
+	norm := math.Sqrt(sumSq)
+	if norm <= 0 || !isFinite64(norm) {
+		return nil, false
+	}
+	invNorm := 1.0 / norm
+	if !isFinite64(invNorm) {
+		return nil, false
+	}
 	out := make([]float32, len(vec))
 	for i, v := range vec {
-		out[i] = v * invNorm
+		u64 := float64(v) * invNorm
+		if !isFinite64(u64) {
+			return nil, false
+		}
+		u := float32(u64)
+		if !isFinite64(float64(u)) {
+			return nil, false
+		}
+		out[i] = u
 	}
 	return out, true
 }
@@ -650,16 +862,24 @@ func CosineSimilarityNormalizedBlob(queryNorm []float32, blob []byte) (float64, 
 	var dot, normSq float64
 	for i := range dim {
 		v := float64(math.Float32frombits(binary.LittleEndian.Uint32(blob[i*4 : i*4+4])))
-		if math.IsNaN(v) || math.IsInf(v, 0) {
+		if !isFinite64(v) {
 			return 0, false
 		}
 		dot += float64(queryNorm[i]) * v
 		normSq += v * v
 	}
-	if normSq <= 0 {
+	if normSq <= 0 || !isFinite64(normSq) {
 		return 0, false
 	}
-	return dot / math.Sqrt(normSq), true
+	norm := math.Sqrt(normSq)
+	if norm <= 0 || !isFinite64(norm) {
+		return 0, false
+	}
+	sim := dot / norm
+	if !isFinite64(sim) {
+		return 0, false
+	}
+	return sim, true
 }
 
 func dotInt8(a, b []int8) int32 {

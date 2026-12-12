@@ -17,7 +17,7 @@ const (
 	DefaultListenAddr           = "127.0.0.1:8080"
 	DefaultDataDir              = "./data"
 	DefaultInboxPollInterval    = 2 * time.Second
-	DefaultMaxUploadBytes       = int64(256 << 20)
+	DefaultMaxUploadBytes       = int64(512 << 20)
 	DefaultASRLanguage          = "zh"
 	DefaultPipelineWorkers      = 1
 	DefaultPipelineLeaseTTL     = 5 * time.Minute

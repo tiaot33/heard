@@ -142,7 +142,7 @@ func TestTranscriptPaginationUTF8BoundariesAndFromMs(t *testing.T) {
 	}
 
 	seg120 := strings.Repeat("中文语音测试", 20) // 120 runes
-	giant600 := strings.Repeat("超长段落测试", 100) // 600 runes (> max 500, must never split mid-segment)
+	giant600 := strings.Repeat("超长段落测试", 100) // 600 runes (> max 500, split cleanly at UTF-8 boundaries)
 
 	stmt, err := store.Writer().PrepareContext(ctx, `
 		INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
@@ -170,19 +170,19 @@ func TestTranscriptPaginationUTF8BoundariesAndFromMs(t *testing.T) {
 		}
 	}
 
-	// page_size=50 clamps up to 200; seg0 (120) + seg1 (120) = 240 > 200 -> 1 seg per page
+	// page_size=50 clamps up to 200; giant600 splits into 3x200 -> total 6 pages
 	p1, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{SessionID: "s-page", PageSize: 50})
 	if err != nil {
 		t.Fatalf("GetTranscriptPage clamped min: %v", err)
 	}
-	if p1.Page != 1 || p1.TotalPages != 4 || !p1.HasMore || p1.NextPage == nil || *p1.NextPage != 2 || p1.NextFromMs == nil || *p1.NextFromMs != 5000 {
+	if p1.Page != 1 || p1.TotalPages != 6 || !p1.HasMore || p1.NextPage == nil || *p1.NextPage != 2 || p1.NextFromMs == nil || *p1.NextFromMs != 5000 {
 		t.Fatalf("unexpected clamped-min page1: %+v", p1)
 	}
 	if len(p1.Entries) != 1 || p1.Entries[0].Text != seg120 {
 		t.Fatalf("expected full unsplit seg0, got %+v", p1.Entries)
 	}
 
-	// page_size=9999 clamps down to 500; page1=[seg0,seg1](240), page2=[giant600](600), page3=[seg3](120)
+	// page_size=9999 clamps down to 500; giant600 splits into 500+100 -> page1=[seg0,seg1](240), page2=[giant500](500), page3=[giant100,seg3](220)
 	pMax, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{SessionID: "s-page", PageSize: 9999})
 	if err != nil {
 		t.Fatalf("GetTranscriptPage clamped max: %v", err)
@@ -194,13 +194,20 @@ func TestTranscriptPaginationUTF8BoundariesAndFromMs(t *testing.T) {
 		t.Fatalf("expected speaker display_name projection, got %+v", pMax.Entries[1])
 	}
 
-	// Jump via from_ms into the giant segment (page 2)
+	// Jump via from_ms into the giant segment (page 2), verifying strict <= 500 rune budget and valid UTF-8
 	pJump, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{SessionID: "s-page", FromMs: new(int64(15000)), PageSize: 500})
 	if err != nil {
 		t.Fatalf("GetTranscriptPage from_ms: %v", err)
 	}
-	if pJump.Page != 2 || len(pJump.Entries) != 1 || pJump.Entries[0].Text != giant600 || !utf8.ValidString(pJump.Entries[0].Text) {
+	if pJump.Page != 2 || len(pJump.Entries) != 1 || utf8.RuneCountInString(pJump.Entries[0].Text) != 500 || !utf8.ValidString(pJump.Entries[0].Text) {
 		t.Fatalf("unexpected from_ms jump page: %+v", pJump)
+	}
+	p3, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{SessionID: "s-page", Page: new(3), PageSize: 500})
+	if err != nil {
+		t.Fatalf("GetTranscriptPage page 3: %v", err)
+	}
+	if len(p3.Entries) != 2 || pJump.Entries[0].Text+p3.Entries[0].Text != giant600 {
+		t.Fatalf("split giant segment did not reconstruct identically")
 	}
 }
 

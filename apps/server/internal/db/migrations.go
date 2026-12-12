@@ -186,6 +186,60 @@ ALTER TABLE edit_drafts ADD COLUMN source TEXT NOT NULL DEFAULT 'external';
 CREATE INDEX IF NOT EXISTS idx_transcript_segments_session_asset ON transcript_segments(session_id, asset_id);
 `,
 	},
+	{
+		version: 3,
+		name:    "search_index_state_and_draft_base_snapshot",
+		sql: `
+ALTER TABLE edit_drafts ADD COLUMN base_snapshot TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS search_index_state (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	chunk_version INTEGER NOT NULL DEFAULT 1,
+	meta_version INTEGER NOT NULL DEFAULT 1
+);
+INSERT OR IGNORE INTO search_index_state (id, chunk_version, meta_version) VALUES (1, 1, 1);
+
+CREATE TRIGGER IF NOT EXISTS search_idx_chunks_ai AFTER INSERT ON semantic_chunks BEGIN
+	UPDATE search_index_state SET chunk_version = chunk_version + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS search_idx_chunks_au AFTER UPDATE ON semantic_chunks BEGIN
+	UPDATE search_index_state SET chunk_version = chunk_version + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS search_idx_chunks_ad AFTER DELETE ON semantic_chunks BEGIN
+	UPDATE search_index_state SET chunk_version = chunk_version + 1 WHERE id = 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS search_idx_sessions_ai AFTER INSERT ON sessions BEGIN
+	UPDATE search_index_state SET meta_version = meta_version + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS search_idx_sessions_au AFTER UPDATE ON sessions BEGIN
+	UPDATE search_index_state SET meta_version = meta_version + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS search_idx_sessions_ad AFTER DELETE ON sessions BEGIN
+	UPDATE search_index_state SET meta_version = meta_version + 1 WHERE id = 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS search_idx_session_speakers_ai AFTER INSERT ON session_speakers BEGIN
+	UPDATE search_index_state SET meta_version = meta_version + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS search_idx_session_speakers_au AFTER UPDATE ON session_speakers BEGIN
+	UPDATE search_index_state SET meta_version = meta_version + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS search_idx_session_speakers_ad AFTER DELETE ON session_speakers BEGIN
+	UPDATE search_index_state SET meta_version = meta_version + 1 WHERE id = 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS search_idx_speakers_ai AFTER INSERT ON speakers BEGIN
+	UPDATE search_index_state SET meta_version = meta_version + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS search_idx_speakers_au AFTER UPDATE ON speakers BEGIN
+	UPDATE search_index_state SET meta_version = meta_version + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS search_idx_speakers_ad AFTER DELETE ON speakers BEGIN
+	UPDATE search_index_state SET meta_version = meta_version + 1 WHERE id = 1;
+END;
+`,
+	},
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {

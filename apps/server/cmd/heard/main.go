@@ -74,6 +74,7 @@ func runServe(args []string) error {
 	if err != nil {
 		return fmt.Errorf("init ingest service: %w", err)
 	}
+	ingestSvc.SweepStaleTempFiles()
 
 	watcher, err := ingest.NewWatcher(cfg.InboxDir, cfg.InboxPollInterval, ingestSvc, logger)
 	if err != nil {

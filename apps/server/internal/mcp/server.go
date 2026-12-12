@@ -123,8 +123,9 @@ func NewStreamableHTTPHandler(svc *service.Service, logger *slog.Logger) http.Ha
 	return sdkmcp.NewStreamableHTTPHandler(
 		func(_ *http.Request) *sdkmcp.Server { return srv },
 		&sdkmcp.StreamableHTTPOptions{
-			Logger:         logger,
-			SessionTimeout: 30 * time.Minute,
+			Logger:                     logger,
+			SessionTimeout:             30 * time.Minute,
+			DisableLocalhostProtection: true,
 		},
 	)
 }

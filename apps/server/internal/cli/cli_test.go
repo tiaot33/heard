@@ -217,3 +217,70 @@ func TestCLIMCPStdioWorksWithoutAuthToken(t *testing.T) {
 		t.Fatal("heard mcp stdio did not exit")
 	}
 }
+
+func TestCLIDraftsSessionIDVerificationAndRequiredReason(t *testing.T) {
+	dataDir := seedCLIDataDir(t)
+	env := func(k string) string {
+		if k == "HEARD_DATA_DIR" {
+			return dataDir
+		}
+		return ""
+	}
+
+	// 1. propose-edit without --reason must fail.
+	var stdout, stderr bytes.Buffer
+	err := Run(t.Context(), []string{
+		"propose-edit",
+		"--session-id", "sess-cli-1",
+		"--edit-type", "update_title",
+		"--payload", `{"title":"无理由标题"}`,
+		"--json",
+	}, IO{Getenv: env, Stdout: &stdout, Stderr: &stderr})
+	if err == nil {
+		t.Fatal("expected error when --reason is omitted on propose-edit")
+	}
+
+	// 2. Create a valid draft on sess-cli-1.
+	prop := runCLIJSON[service.ProposeEditOutput](t, dataDir,
+		"propose-edit",
+		"--session-id", "sess-cli-1",
+		"--edit-type", "update_title",
+		"--payload", `{"title":"新标题"}`,
+		"--reason", "补充会议主题",
+		"--json",
+	)
+
+	// 3. Approving or rejecting with a mismatched --session-id must fail without mutating the draft.
+	for _, action := range []string{"approve", "reject"} {
+		stdout.Reset()
+		stderr.Reset()
+		err = Run(t.Context(), []string{
+			"drafts", action,
+			"--draft-id", prop.DraftID,
+			"--session-id", "unrelated-session",
+			"--json",
+		}, IO{Getenv: env, Stdout: &stdout, Stderr: &stderr})
+		if err == nil {
+			t.Fatalf("expected error on drafts %s with mismatched --session-id", action)
+		}
+	}
+
+	// Verify draft is still pending_review.
+	listed := runCLIJSON[struct {
+		Drafts []service.EditDraftItem `json:"drafts"`
+	}](t, dataDir, "drafts", "list", "--session-id", "sess-cli-1", "--status", "pending_review", "--json")
+	if len(listed.Drafts) != 1 || listed.Drafts[0].DraftID != prop.DraftID {
+		t.Fatalf("expected draft to remain pending_review after mismatched session-id attempts, got %+v", listed.Drafts)
+	}
+
+	// 4. Approving with matching --session-id succeeds.
+	approved := runCLIJSON[service.EditDraftItem](t, dataDir,
+		"drafts", "approve",
+		"--draft-id", prop.DraftID,
+		"--session-id", "sess-cli-1",
+		"--json",
+	)
+	if approved.Status != "approved" {
+		t.Fatalf("expected approved status with matching --session-id, got %+v", approved)
+	}
+}

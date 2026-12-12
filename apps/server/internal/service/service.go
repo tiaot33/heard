@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -225,7 +226,7 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 		args = append(args, app)
 	}
 	if tag := strings.TrimSpace(in.Tag); tag != "" {
-		sqlBuf.WriteString(` AND EXISTS(SELECT 1 FROM json_each(tags_json) WHERE value = ?)`)
+		sqlBuf.WriteString(` AND EXISTS(SELECT 1 FROM json_each(tags_json) WHERE type = 'text' AND trim(value, ' ' || char(9) || char(10) || char(13)) = ?)`)
 		args = append(args, tag)
 	}
 	if rawCur := strings.TrimSpace(in.Cursor); rawCur != "" {
@@ -260,7 +261,7 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 		); err != nil {
 			return ListSessionsOutput{}, fmt.Errorf("scan session summary: %w", err)
 		}
-		item.Tags = parseStringSliceJSON(tagsJSON)
+		item.Tags = parseNormalizedTagsJSON(tagsJSON)
 		item.SummaryPreview = truncateRunes(strings.TrimSpace(summary), summaryPreviewMaxRunes)
 		sessions = append(sessions, item)
 	}
@@ -346,7 +347,7 @@ func (s *Service) GetSessionOverview(ctx context.Context, sessionID string) (Ses
 	if err != nil {
 		return SessionOverview{}, fmt.Errorf("list session segments: %w", err)
 	}
-	pages := paginateSegments(segs, DefaultTranscriptPageRunes)
+	_, pages := paginateSegments(segs, DefaultTranscriptPageRunes)
 
 	var pendingCount int
 	if err := s.store.Reader().QueryRowContext(ctx, `
@@ -372,7 +373,7 @@ func (s *Service) GetSessionOverview(ctx context.Context, sessionID string) (Ses
 		Summary:              sess.Summary,
 		KeyConclusions:       parseStringSliceJSON(sess.KeyConclusionsJSON),
 		ActionItems:          parseActionItemsJSON(sess.ActionItemsJSON),
-		Tags:                 parseStringSliceJSON(sess.TagsJSON),
+		Tags:                 parseNormalizedTagsJSON(sess.TagsJSON),
 		Speakers:             speakers,
 		Stats:                sessStats,
 		TranscriptTotalPages: len(pages),
@@ -405,25 +406,95 @@ type TranscriptPageOutput struct {
 	NextFromMs *int64            `json:"next_from_ms,omitempty"`
 }
 
+type transcriptSlice struct {
+	speakerLabel string
+	startMs      int64
+	endMs        int64
+	text         string
+}
+
 type segmentPage struct {
 	startIdx int
 	endIdx   int // exclusive
 }
 
-func paginateSegments(segs []db.TranscriptSegment, pageSize int) []segmentPage {
+func splitOversizedSegments(segs []db.TranscriptSegment, pageSize int) []transcriptSlice {
 	if len(segs) == 0 {
 		return nil
 	}
 	pageSize = clampTranscriptPageSize(pageSize)
+	out := make([]transcriptSlice, 0, len(segs))
+	for _, seg := range segs {
+		if utf8.RuneCountInString(seg.Text) <= pageSize {
+			out = append(out, transcriptSlice{
+				speakerLabel: seg.SpeakerLabel,
+				startMs:      seg.StartMs,
+				endMs:        seg.EndMs,
+				text:         seg.Text,
+			})
+			continue
+		}
+		for _, part := range splitTextByRunes(seg.Text, pageSize) {
+			out = append(out, transcriptSlice{
+				speakerLabel: seg.SpeakerLabel,
+				startMs:      seg.StartMs,
+				endMs:        seg.EndMs,
+				text:         part,
+			})
+		}
+	}
+	return out
+}
+
+func splitTextByRunes(text string, maxRunes int) []string {
+	runes := []rune(text)
+	if len(runes) <= maxRunes || maxRunes <= 0 {
+		return []string{text}
+	}
+	var parts []string
+	for len(runes) > maxRunes {
+		cut := findSentenceOrRuneBreak(runes, maxRunes)
+		parts = append(parts, string(runes[:cut]))
+		runes = runes[cut:]
+	}
+	if len(runes) > 0 {
+		parts = append(parts, string(runes))
+	}
+	return parts
+}
+
+func findSentenceOrRuneBreak(runes []rune, maxRunes int) int {
+	minBreak := maxRunes / 2
+	for i := maxRunes; i > minBreak; i-- {
+		switch runes[i-1] {
+		case '。', '！', '？', '.', '!', '?', '\n', '；', ';':
+			return i
+		}
+	}
+	for i := maxRunes; i > minBreak; i-- {
+		switch runes[i-1] {
+		case '，', ',', '、', ' ', '\t':
+			return i
+		}
+	}
+	return maxRunes
+}
+
+func paginateSegments(segs []db.TranscriptSegment, pageSize int) ([]transcriptSlice, []segmentPage) {
+	if len(segs) == 0 {
+		return nil, nil
+	}
+	pageSize = clampTranscriptPageSize(pageSize)
+	slicesOut := splitOversizedSegments(segs, pageSize)
 
 	var pages []segmentPage
 	i := 0
-	for i < len(segs) {
+	for i < len(slicesOut) {
 		start := i
-		runes := utf8.RuneCountInString(segs[i].Text)
+		runes := utf8.RuneCountInString(slicesOut[i].text)
 		i++
-		for i < len(segs) {
-			nextRunes := utf8.RuneCountInString(segs[i].Text)
+		for i < len(slicesOut) {
+			nextRunes := utf8.RuneCountInString(slicesOut[i].text)
 			if runes+nextRunes > pageSize {
 				break
 			}
@@ -432,7 +503,78 @@ func paginateSegments(segs []db.TranscriptSegment, pageSize int) []segmentPage {
 		}
 		pages = append(pages, segmentPage{startIdx: start, endIdx: i})
 	}
-	return pages
+	return slicesOut, pages
+}
+
+func resolvePageForFromMs(pages []segmentPage, slices []transcriptSlice, targetMs int64) int {
+	segIdx := -1
+	for idx, sl := range slices {
+		if sl.startMs == targetMs {
+			segIdx = idx
+			break
+		}
+	}
+	if segIdx < 0 {
+		for idx, sl := range slices {
+			if sl.startMs >= targetMs || sl.endMs > targetMs {
+				segIdx = idx
+				break
+			}
+		}
+	}
+	if segIdx < 0 {
+		return -1
+	}
+	for pIdx, pg := range pages {
+		if segIdx >= pg.startIdx && segIdx < pg.endIdx {
+			return pIdx
+		}
+	}
+	return -1
+}
+
+func computeNextFromMs(pages []segmentPage, slices []transcriptSlice, targetPageIdx int, currentFromMs *int64) *int64 {
+	nextPageIdx := targetPageIdx + 1
+	if nextPageIdx >= len(pages) {
+		return nil
+	}
+	curPg := pages[targetPageIdx]
+	nextPg := pages[nextPageIdx]
+
+	curMaxStart := slices[curPg.startIdx].startMs
+	curMaxEnd := slices[curPg.startIdx].endMs
+	for _, sl := range slices[curPg.startIdx:curPg.endIdx] {
+		if sl.startMs > curMaxStart {
+			curMaxStart = sl.startMs
+		}
+		if sl.endMs > curMaxEnd {
+			curMaxEnd = sl.endMs
+		}
+	}
+	nextFirstStart := slices[nextPg.startIdx].startMs
+
+	candidates := []int64{
+		nextFirstStart,
+		curMaxEnd,
+		curMaxStart + 1,
+		max(curMaxEnd, nextFirstStart) + 1,
+	}
+	if currentFromMs != nil {
+		candidates = append(candidates, *currentFromMs+1)
+	}
+
+	for _, cand := range candidates {
+		if cand < 0 {
+			continue
+		}
+		if currentFromMs != nil && cand <= *currentFromMs {
+			continue
+		}
+		if resolvePageForFromMs(pages, slices, cand) == nextPageIdx {
+			return new(cand)
+		}
+	}
+	return nil
 }
 
 func clampTranscriptPageSize(size int) int {
@@ -486,7 +628,7 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 		}
 	}
 
-	pages := paginateSegments(segs, in.PageSize)
+	slicesOut, pages := paginateSegments(segs, in.PageSize)
 	totalPages := len(pages)
 	if totalPages == 0 {
 		p := 1
@@ -504,15 +646,8 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 
 	targetPageIdx := 0
 	if in.FromMs != nil {
-		targetMs := *in.FromMs
-		segIdx := -1
-		for idx, seg := range segs {
-			if seg.EndMs >= targetMs || seg.StartMs >= targetMs {
-				segIdx = idx
-				break
-			}
-		}
-		if segIdx < 0 {
+		pIdx := resolvePageForFromMs(pages, slicesOut, *in.FromMs)
+		if pIdx < 0 {
 			return TranscriptPageOutput{
 				SessionID:  sessionID,
 				Entries:    []TranscriptEntry{},
@@ -521,12 +656,7 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 				HasMore:    false,
 			}, nil
 		}
-		for pIdx, pg := range pages {
-			if segIdx >= pg.startIdx && segIdx < pg.endIdx {
-				targetPageIdx = pIdx
-				break
-			}
-		}
+		targetPageIdx = pIdx
 	} else if in.Page != nil {
 		targetPageIdx = *in.Page - 1
 		if targetPageIdx >= totalPages {
@@ -542,13 +672,13 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 
 	pg := pages[targetPageIdx]
 	entries := make([]TranscriptEntry, 0, pg.endIdx-pg.startIdx)
-	for _, seg := range segs[pg.startIdx:pg.endIdx] {
+	for _, sl := range slicesOut[pg.startIdx:pg.endIdx] {
 		entries = append(entries, TranscriptEntry{
-			Speaker:      cmp.Or(displayNames[seg.SpeakerLabel], seg.SpeakerLabel),
-			SpeakerLabel: seg.SpeakerLabel,
-			StartMs:      seg.StartMs,
-			EndMs:        seg.EndMs,
-			Text:         seg.Text,
+			Speaker:      cmp.Or(displayNames[sl.speakerLabel], sl.speakerLabel),
+			SpeakerLabel: sl.speakerLabel,
+			StartMs:      sl.startMs,
+			EndMs:        sl.endMs,
+			Text:         sl.text,
 		})
 	}
 
@@ -562,9 +692,8 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 	}
 	if out.HasMore {
 		nextPage := pageNum + 1
-		nextStartMs := segs[pages[targetPageIdx+1].startIdx].StartMs
 		out.NextPage = new(nextPage)
-		out.NextFromMs = new(nextStartMs)
+		out.NextFromMs = computeNextFromMs(pages, slicesOut, targetPageIdx, in.FromMs)
 	}
 	return out, nil
 }
@@ -587,19 +716,20 @@ type TagCount struct {
 }
 
 type VoiceStatsOutput struct {
-	Period             string                     `json:"period"`
-	From               string                     `json:"from"`
-	To                 string                     `json:"to"`
-	TotalDurationMs    int64                      `json:"total_duration_ms"`
-	SessionCount       int                        `json:"session_count"`
-	BySourceType       map[string]SourceBreakdown `json:"by_source_type"`
-	BySourceApp        map[string]SourceBreakdown `json:"by_source_app"`
-	SelfTalkDurationMs int64                      `json:"self_talk_duration_ms"`
-	SelfTalkRatio      float64                    `json:"self_talk_ratio"`
-	RemoteTalkDuration int64                      `json:"remote_talk_duration_ms"`
-	TotalTurns         int                        `json:"total_turns"`
-	TopTags            []TagCount                 `json:"top_tags"`
-	ActionItemsTotal   int                        `json:"action_items_total"`
+	Period               string                     `json:"period"`
+	From                 string                     `json:"from"`
+	To                   string                     `json:"to"`
+	TotalDurationMs      int64                      `json:"total_duration_ms"`
+	SessionCount         int                        `json:"session_count"`
+	BySourceType         map[string]SourceBreakdown `json:"by_source_type"`
+	BySourceApp          map[string]SourceBreakdown `json:"by_source_app"`
+	SelfTalkDurationMs   int64                      `json:"self_talk_duration_ms"`
+	SelfTalkRatio        float64                    `json:"self_talk_ratio"`
+	RemoteTalkDuration   int64                      `json:"remote_talk_duration_ms"`
+	TotalTurns           int                        `json:"total_turns"`
+	TopTags              []TagCount                 `json:"top_tags"`
+	ActionItemsTotal     int                        `json:"action_items_total"`
+	ActionItemsCompleted int                        `json:"action_items_completed"`
 }
 
 func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (VoiceStatsOutput, error) {
@@ -659,8 +789,8 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 		return VoiceStatsOutput{}, validationErrorf("from must be <= to")
 	}
 
-	fromISO := fromTime.UTC().Format(time.RFC3339)
-	toISO := toTime.UTC().Format(time.RFC3339)
+	fromISO := fromTime.UTC().Format(time.RFC3339Nano)
+	toISO := toTime.UTC().Format(time.RFC3339Nano)
 
 	rows, err := s.store.Reader().QueryContext(ctx, `
 		SELECT id, source_type, source_app, duration_ms, action_items_json, tags_json
@@ -674,9 +804,10 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 	defer rows.Close()
 
 	var (
-		sessionIDs       []string
-		totalDurationMs  int64
-		actionItemsTotal int
+		sessionIDs           []string
+		totalDurationMs      int64
+		actionItemsTotal     int
+		actionItemsCompleted int
 	)
 	bySourceType := make(map[string]SourceBreakdown)
 	bySourceApp := make(map[string]SourceBreakdown)
@@ -706,11 +837,15 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 		sa.DurationMs += max(int64(0), durMs)
 		bySourceApp[appKey] = sa
 
-		actionItemsTotal += len(parseActionItemsJSON(actionsJSON))
-		for _, tag := range parseStringSliceJSON(tagsJSON) {
-			if t := strings.TrimSpace(tag); t != "" {
-				tagCounts[t]++
+		items := parseActionItemsJSON(actionsJSON)
+		actionItemsTotal += len(items)
+		for _, item := range items {
+			if item.Completed {
+				actionItemsCompleted++
 			}
+		}
+		for _, tag := range parseNormalizedTagsJSON(tagsJSON) {
+			tagCounts[tag]++
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -793,19 +928,20 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 	}
 
 	return VoiceStatsOutput{
-		Period:             period,
-		From:               fromISO,
-		To:                 toISO,
-		TotalDurationMs:    totalDurationMs,
-		SessionCount:       len(sessionIDs),
-		BySourceType:       bySourceType,
-		BySourceApp:        bySourceApp,
-		SelfTalkDurationMs: selfTalkMs,
-		SelfTalkRatio:      selfRatio,
-		RemoteTalkDuration: remoteTalkMs,
-		TotalTurns:         totalTurns,
-		TopTags:            topTags,
-		ActionItemsTotal:   actionItemsTotal,
+		Period:               period,
+		From:                 fromISO,
+		To:                   toISO,
+		TotalDurationMs:      totalDurationMs,
+		SessionCount:         len(sessionIDs),
+		BySourceType:         bySourceType,
+		BySourceApp:          bySourceApp,
+		SelfTalkDurationMs:   selfTalkMs,
+		SelfTalkRatio:        selfRatio,
+		RemoteTalkDuration:   remoteTalkMs,
+		TotalTurns:           totalTurns,
+		TopTags:              topTags,
+		ActionItemsTotal:     actionItemsTotal,
+		ActionItemsCompleted: actionItemsCompleted,
 	}, nil
 }
 
@@ -938,11 +1074,28 @@ type updateTitlePayload struct {
 }
 
 type updateSummaryPayload struct {
-	Summary        string   `json:"summary"`
-	KeyConclusions []string `json:"key_conclusions,omitempty"`
+	Summary        string    `json:"summary"`
+	KeyConclusions *[]string `json:"key_conclusions,omitzero"`
 }
 
 type updateTodosPayload struct {
+	ActionItems []provider.ActionItem `json:"action_items"`
+}
+
+type renameSpeakerBase struct {
+	DisplayName string `json:"display_name"`
+}
+
+type updateTitleBase struct {
+	Title string `json:"title"`
+}
+
+type updateSummaryBase struct {
+	Summary        string    `json:"summary"`
+	KeyConclusions *[]string `json:"key_conclusions,omitzero"`
+}
+
+type updateTodosBase struct {
 	ActionItems []provider.ActionItem `json:"action_items"`
 }
 
@@ -982,6 +1135,9 @@ func (s *Service) ProposeEditRawPayload(ctx context.Context, sessionID, editType
 	}
 	editType = strings.TrimSpace(editType)
 	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return ProposeEditOutput{}, validationErrorf("reason is required")
+	}
 
 	sess, err := s.store.GetSession(ctx, sessionID)
 	if err != nil {
@@ -993,14 +1149,25 @@ func (s *Service) ProposeEditRawPayload(ctx context.Context, sessionID, editType
 
 	var (
 		canonicalPayload []byte
+		baseSnapshot     []byte
 		diffPreview      string
 	)
 
 	switch editType {
 	case "rename_speaker":
-		var p renameSpeakerPayload
-		if err := json.Unmarshal(rawPayload, &p, json.RejectUnknownMembers(true)); err != nil {
+		var raw struct {
+			SpeakerLabel jsontext.Value `json:"speaker_label"`
+			DisplayName  jsontext.Value `json:"display_name"`
+		}
+		if err := json.Unmarshal(rawPayload, &raw, json.RejectUnknownMembers(true)); err != nil {
 			return ProposeEditOutput{}, validationErrorf("invalid rename_speaker payload: %v", err)
+		}
+		var p renameSpeakerPayload
+		if err := unmarshalRequiredString(raw.SpeakerLabel, "speaker_label", &p.SpeakerLabel); err != nil {
+			return ProposeEditOutput{}, err
+		}
+		if err := unmarshalRequiredString(raw.DisplayName, "display_name", &p.DisplayName); err != nil {
+			return ProposeEditOutput{}, err
 		}
 		p.SpeakerLabel = strings.TrimSpace(p.SpeakerLabel)
 		p.DisplayName = strings.TrimSpace(p.DisplayName)
@@ -1027,11 +1194,21 @@ func (s *Service) ProposeEditRawPayload(ctx context.Context, sessionID, editType
 		if err != nil {
 			return ProposeEditOutput{}, fmt.Errorf("marshal rename_speaker payload: %w", err)
 		}
+		baseSnapshot, err = json.Marshal(renameSpeakerBase{DisplayName: currentDisplay})
+		if err != nil {
+			return ProposeEditOutput{}, fmt.Errorf("marshal rename_speaker base snapshot: %w", err)
+		}
 
 	case "update_title":
-		var p updateTitlePayload
-		if err := json.Unmarshal(rawPayload, &p, json.RejectUnknownMembers(true)); err != nil {
+		var raw struct {
+			Title jsontext.Value `json:"title"`
+		}
+		if err := json.Unmarshal(rawPayload, &raw, json.RejectUnknownMembers(true)); err != nil {
 			return ProposeEditOutput{}, validationErrorf("invalid update_title payload: %v", err)
+		}
+		var p updateTitlePayload
+		if err := unmarshalRequiredString(raw.Title, "title", &p.Title); err != nil {
+			return ProposeEditOutput{}, err
 		}
 		p.Title = strings.TrimSpace(p.Title)
 		if p.Title == "" {
@@ -1043,20 +1220,56 @@ func (s *Service) ProposeEditRawPayload(ctx context.Context, sessionID, editType
 		if err != nil {
 			return ProposeEditOutput{}, fmt.Errorf("marshal update_title payload: %w", err)
 		}
+		baseSnapshot, err = json.Marshal(updateTitleBase{Title: sess.Title})
+		if err != nil {
+			return ProposeEditOutput{}, fmt.Errorf("marshal update_title base snapshot: %w", err)
+		}
 
 	case "update_summary":
-		var p updateSummaryPayload
-		if err := json.Unmarshal(rawPayload, &p, json.RejectUnknownMembers(true)); err != nil {
+		var raw struct {
+			Summary        jsontext.Value `json:"summary"`
+			KeyConclusions jsontext.Value `json:"key_conclusions"`
+		}
+		if err := json.Unmarshal(rawPayload, &raw, json.RejectUnknownMembers(true)); err != nil {
 			return ProposeEditOutput{}, validationErrorf("invalid update_summary payload: %v", err)
+		}
+		var p updateSummaryPayload
+		if err := unmarshalRequiredString(raw.Summary, "summary", &p.Summary); err != nil {
+			return ProposeEditOutput{}, err
 		}
 		p.Summary = strings.TrimSpace(p.Summary)
 		if p.Summary == "" {
 			return ProposeEditOutput{}, validationErrorf("update_summary requires non-empty summary")
 		}
+		if len(raw.KeyConclusions) > 0 {
+			if raw.KeyConclusions.Kind() != '[' {
+				return ProposeEditOutput{}, validationErrorf("key_conclusions must be an array of strings")
+			}
+			var rawElems []jsontext.Value
+			if err := json.Unmarshal(raw.KeyConclusions, &rawElems); err != nil {
+				return ProposeEditOutput{}, validationErrorf("invalid key_conclusions array: %v", err)
+			}
+			kc := make([]string, len(rawElems))
+			for i, elem := range rawElems {
+				if elem.Kind() != '"' {
+					return ProposeEditOutput{}, validationErrorf("key_conclusions[%d] must be a string", i)
+				}
+				var item string
+				if err := json.Unmarshal(elem, &item); err != nil {
+					return ProposeEditOutput{}, validationErrorf("invalid key_conclusions[%d]: %v", i, err)
+				}
+				kc[i] = strings.TrimSpace(item)
+			}
+			p.KeyConclusions = &kc
+		}
+
 		oldSummary := cmp.Or(truncateRunes(strings.TrimSpace(sess.Summary), 80), "(empty)")
 		newSummary := truncateRunes(p.Summary, 80)
+		baseObj := updateSummaryBase{Summary: sess.Summary}
 		if p.KeyConclusions != nil {
-			diffPreview = fmt.Sprintf("summary: %s -> %s (key_conclusions: %d)", oldSummary, newSummary, len(p.KeyConclusions))
+			diffPreview = fmt.Sprintf("summary: %s -> %s (key_conclusions: %d)", oldSummary, newSummary, len(*p.KeyConclusions))
+			oldKC := parseStringSliceJSON(sess.KeyConclusionsJSON)
+			baseObj.KeyConclusions = &oldKC
 		} else {
 			diffPreview = fmt.Sprintf("summary: %s -> %s", oldSummary, newSummary)
 		}
@@ -1064,16 +1277,33 @@ func (s *Service) ProposeEditRawPayload(ctx context.Context, sessionID, editType
 		if err != nil {
 			return ProposeEditOutput{}, fmt.Errorf("marshal update_summary payload: %w", err)
 		}
+		baseSnapshot, err = json.Marshal(baseObj)
+		if err != nil {
+			return ProposeEditOutput{}, fmt.Errorf("marshal update_summary base snapshot: %w", err)
+		}
 
 	case "update_todos":
-		var p updateTodosPayload
-		if err := json.Unmarshal(rawPayload, &p, json.RejectUnknownMembers(true)); err != nil {
+		var raw struct {
+			ActionItems jsontext.Value `json:"action_items"`
+		}
+		if err := json.Unmarshal(rawPayload, &raw, json.RejectUnknownMembers(true)); err != nil {
 			return ProposeEditOutput{}, validationErrorf("invalid update_todos payload: %v", err)
 		}
-		if p.ActionItems == nil {
+		if len(raw.ActionItems) == 0 || raw.ActionItems.Kind() != '[' {
 			return ProposeEditOutput{}, validationErrorf("update_todos requires action_items array")
 		}
-		for i := range p.ActionItems {
+		var rawElems []jsontext.Value
+		if err := json.Unmarshal(raw.ActionItems, &rawElems); err != nil {
+			return ProposeEditOutput{}, validationErrorf("invalid update_todos payload: %v", err)
+		}
+		p := updateTodosPayload{ActionItems: make([]provider.ActionItem, len(rawElems))}
+		for i, elem := range rawElems {
+			if elem.Kind() != '{' {
+				return ProposeEditOutput{}, validationErrorf("action_items[%d] must be an object", i)
+			}
+			if err := json.Unmarshal(elem, &p.ActionItems[i], json.RejectUnknownMembers(true)); err != nil {
+				return ProposeEditOutput{}, validationErrorf("invalid update_todos payload: %v", err)
+			}
 			p.ActionItems[i].Task = strings.TrimSpace(p.ActionItems[i].Task)
 			p.ActionItems[i].Owner = strings.TrimSpace(p.ActionItems[i].Owner)
 			p.ActionItems[i].Deadline = strings.TrimSpace(p.ActionItems[i].Deadline)
@@ -1087,6 +1317,10 @@ func (s *Service) ProposeEditRawPayload(ctx context.Context, sessionID, editType
 		if err != nil {
 			return ProposeEditOutput{}, fmt.Errorf("marshal update_todos payload: %w", err)
 		}
+		baseSnapshot, err = json.Marshal(updateTodosBase{ActionItems: oldItems})
+		if err != nil {
+			return ProposeEditOutput{}, fmt.Errorf("marshal update_todos base snapshot: %w", err)
+		}
 
 	default:
 		return ProposeEditOutput{}, validationErrorf("invalid edit_type %q (expected rename_speaker, update_summary, update_title, or update_todos)", editType)
@@ -1098,9 +1332,9 @@ func (s *Service) ProposeEditRawPayload(ctx context.Context, sessionID, editType
 	if err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO edit_drafts (
-				id, session_id, edit_type, payload_json, diff_preview, reason, status, source, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, 'pending_review', 'external', ?)
-		`, draftID, sessionID, editType, string(canonicalPayload), diffPreview, reason, nowStr)
+				id, session_id, edit_type, payload_json, diff_preview, reason, status, source, base_snapshot, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, 'pending_review', 'external', ?, ?)
+		`, draftID, sessionID, editType, string(canonicalPayload), diffPreview, reason, string(baseSnapshot), nowStr)
 		if err != nil {
 			return fmt.Errorf("insert edit draft: %w", err)
 		}
@@ -1171,7 +1405,12 @@ func (s *Service) ListDrafts(ctx context.Context, in ListDraftsInput) ([]EditDra
 }
 
 func (s *Service) ApproveDraft(ctx context.Context, draftID string) (EditDraftItem, error) {
+	return s.ApproveDraftForSession(ctx, draftID, "")
+}
+
+func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedSessionID string) (EditDraftItem, error) {
 	draftID = strings.TrimSpace(draftID)
+	expectedSessionID = strings.TrimSpace(expectedSessionID)
 	if draftID == "" {
 		return EditDraftItem{}, validationErrorf("draft_id is required")
 	}
@@ -1180,9 +1419,13 @@ func (s *Service) ApproveDraft(ctx context.Context, draftID string) (EditDraftIt
 	var approved EditDraftItem
 
 	err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		d, err := loadDraftTx(ctx, tx, draftID)
+		loaded, err := loadDraftTx(ctx, tx, draftID)
 		if err != nil {
 			return err
+		}
+		d := loaded.item
+		if expectedSessionID != "" && d.SessionID != expectedSessionID {
+			return fmt.Errorf("draft %q belongs to session %q, not %q: %w", draftID, d.SessionID, expectedSessionID, ErrConflict)
 		}
 		if d.Status != "pending_review" {
 			return fmt.Errorf("draft %q is already %s: %w", draftID, d.Status, ErrConflict)
@@ -1201,21 +1444,43 @@ func (s *Service) ApproveDraft(ctx context.Context, draftID string) (EditDraftIt
 				return validationErrorf("invalid rename_speaker draft payload")
 			}
 
+			inSessionSpeakers, inSegments, currentDisplay, err := lookupSessionSpeakerTx(ctx, tx, d.SessionID, p.SpeakerLabel)
+			if err != nil {
+				return err
+			}
+			if !inSessionSpeakers && !inSegments {
+				return fmt.Errorf("speaker_label %q no longer exists in session %q: %w", p.SpeakerLabel, d.SessionID, ErrConflict)
+			}
+			if loaded.baseSnapshot != "" {
+				var base renameSpeakerBase
+				if err := json.Unmarshal([]byte(loaded.baseSnapshot), &base); err == nil {
+					if currentDisplay != base.DisplayName {
+						return fmt.Errorf("speaker %q in session %q changed since draft %q was proposed: %w", p.SpeakerLabel, d.SessionID, draftID, ErrConflict)
+					}
+				}
+			}
+
 			speakerID, err := upsertSpeakerTx(ctx, tx, p.DisplayName, nowStr)
 			if err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO session_speakers (
-					session_id, speaker_label, speaker_id, display_name,
-					talk_duration_ms, turn_count, talk_ratio, updated_at
-				) VALUES (?, ?, ?, ?, 0, 0, 0, ?)
-				ON CONFLICT(session_id, speaker_label) DO UPDATE SET
-					speaker_id = excluded.speaker_id,
-					display_name = excluded.display_name,
-					updated_at = excluded.updated_at
-			`, d.SessionID, p.SpeakerLabel, speakerID, p.DisplayName, nowStr); err != nil {
-				return fmt.Errorf("apply rename_speaker draft: %w", err)
+			if inSessionSpeakers {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE session_speakers
+					SET speaker_id = ?, display_name = ?, updated_at = ?
+					WHERE session_id = ? AND speaker_label = ?
+				`, speakerID, p.DisplayName, nowStr, d.SessionID, p.SpeakerLabel); err != nil {
+					return fmt.Errorf("apply rename_speaker draft: %w", err)
+				}
+			} else {
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO session_speakers (
+						session_id, speaker_label, speaker_id, display_name,
+						talk_duration_ms, turn_count, talk_ratio, updated_at
+					) VALUES (?, ?, ?, ?, 0, 0, 0, ?)
+				`, d.SessionID, p.SpeakerLabel, speakerID, p.DisplayName, nowStr); err != nil {
+					return fmt.Errorf("apply rename_speaker draft: %w", err)
+				}
 			}
 
 		case "update_title":
@@ -1225,6 +1490,21 @@ func (s *Service) ApproveDraft(ctx context.Context, draftID string) (EditDraftIt
 			}
 			if strings.TrimSpace(p.Title) == "" {
 				return validationErrorf("invalid update_title draft payload")
+			}
+			if loaded.baseSnapshot != "" {
+				var curTitle string
+				if err := tx.QueryRowContext(ctx, `SELECT title FROM sessions WHERE id = ?`, d.SessionID).Scan(&curTitle); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						return fmt.Errorf("session %q: %w", d.SessionID, ErrNotFound)
+					}
+					return fmt.Errorf("load session title for stale check: %w", err)
+				}
+				var base updateTitleBase
+				if err := json.Unmarshal([]byte(loaded.baseSnapshot), &base); err == nil {
+					if curTitle != base.Title {
+						return fmt.Errorf("session %q title changed since draft %q was proposed: %w", d.SessionID, draftID, ErrConflict)
+					}
+				}
 			}
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?
@@ -1240,8 +1520,30 @@ func (s *Service) ApproveDraft(ctx context.Context, draftID string) (EditDraftIt
 			if strings.TrimSpace(p.Summary) == "" {
 				return validationErrorf("invalid update_summary draft payload")
 			}
+			if loaded.baseSnapshot != "" {
+				var curSummary, curKCJSON string
+				if err := tx.QueryRowContext(ctx, `SELECT summary, key_conclusions_json FROM sessions WHERE id = ?`, d.SessionID).Scan(&curSummary, &curKCJSON); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						return fmt.Errorf("session %q: %w", d.SessionID, ErrNotFound)
+					}
+					return fmt.Errorf("load session summary for stale check: %w", err)
+				}
+				var base updateSummaryBase
+				if err := json.Unmarshal([]byte(loaded.baseSnapshot), &base); err == nil {
+					if curSummary != base.Summary {
+						return fmt.Errorf("session %q summary changed since draft %q was proposed: %w", d.SessionID, draftID, ErrConflict)
+					}
+					if base.KeyConclusions != nil && !slices.Equal(parseStringSliceJSON(curKCJSON), *base.KeyConclusions) {
+						return fmt.Errorf("session %q key_conclusions changed since draft %q was proposed: %w", d.SessionID, draftID, ErrConflict)
+					}
+				}
+			}
 			if p.KeyConclusions != nil {
-				kcBytes, err := json.Marshal(p.KeyConclusions)
+				kc := *p.KeyConclusions
+				if kc == nil {
+					kc = []string{}
+				}
+				kcBytes, err := json.Marshal(kc)
 				if err != nil {
 					return fmt.Errorf("marshal key_conclusions: %w", err)
 				}
@@ -1265,6 +1567,21 @@ func (s *Service) ApproveDraft(ctx context.Context, draftID string) (EditDraftIt
 			}
 			if p.ActionItems == nil {
 				return validationErrorf("invalid update_todos draft payload")
+			}
+			if loaded.baseSnapshot != "" {
+				var curItemsJSON string
+				if err := tx.QueryRowContext(ctx, `SELECT action_items_json FROM sessions WHERE id = ?`, d.SessionID).Scan(&curItemsJSON); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						return fmt.Errorf("session %q: %w", d.SessionID, ErrNotFound)
+					}
+					return fmt.Errorf("load session action_items for stale check: %w", err)
+				}
+				var base updateTodosBase
+				if err := json.Unmarshal([]byte(loaded.baseSnapshot), &base); err == nil {
+					if !slices.Equal(parseActionItemsJSON(curItemsJSON), base.ActionItems) {
+						return fmt.Errorf("session %q action_items changed since draft %q was proposed: %w", d.SessionID, draftID, ErrConflict)
+					}
+				}
 			}
 			itemsBytes, err := json.Marshal(p.ActionItems)
 			if err != nil {
@@ -1298,7 +1615,12 @@ func (s *Service) ApproveDraft(ctx context.Context, draftID string) (EditDraftIt
 }
 
 func (s *Service) RejectDraft(ctx context.Context, draftID string) (EditDraftItem, error) {
+	return s.RejectDraftForSession(ctx, draftID, "")
+}
+
+func (s *Service) RejectDraftForSession(ctx context.Context, draftID, expectedSessionID string) (EditDraftItem, error) {
 	draftID = strings.TrimSpace(draftID)
+	expectedSessionID = strings.TrimSpace(expectedSessionID)
 	if draftID == "" {
 		return EditDraftItem{}, validationErrorf("draft_id is required")
 	}
@@ -1307,9 +1629,13 @@ func (s *Service) RejectDraft(ctx context.Context, draftID string) (EditDraftIte
 	var rejected EditDraftItem
 
 	err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		d, err := loadDraftTx(ctx, tx, draftID)
+		loaded, err := loadDraftTx(ctx, tx, draftID)
 		if err != nil {
 			return err
+		}
+		d := loaded.item
+		if expectedSessionID != "" && d.SessionID != expectedSessionID {
+			return fmt.Errorf("draft %q belongs to session %q, not %q: %w", draftID, d.SessionID, expectedSessionID, ErrConflict)
 		}
 		if d.Status != "pending_review" {
 			return fmt.Errorf("draft %q is already %s: %w", draftID, d.Status, ErrConflict)
@@ -1330,29 +1656,66 @@ func (s *Service) RejectDraft(ctx context.Context, draftID string) (EditDraftIte
 	return rejected, nil
 }
 
-func loadDraftTx(ctx context.Context, tx *sql.Tx, draftID string) (EditDraftItem, error) {
+type loadedDraft struct {
+	item         EditDraftItem
+	baseSnapshot string
+}
+
+func loadDraftTx(ctx context.Context, tx *sql.Tx, draftID string) (loadedDraft, error) {
 	var (
-		d          EditDraftItem
+		out        loadedDraft
 		reviewedAt sql.NullString
 	)
 	err := tx.QueryRowContext(ctx, `
-		SELECT id, session_id, edit_type, payload_json, diff_preview, reason, status, source, created_at, reviewed_at
+		SELECT id, session_id, edit_type, payload_json, diff_preview, reason, status, source, base_snapshot, created_at, reviewed_at
 		FROM edit_drafts
 		WHERE id = ?
 	`, draftID).Scan(
-		&d.DraftID, &d.SessionID, &d.EditType, &d.PayloadJSON, &d.DiffPreview,
-		&d.Reason, &d.Status, &d.Source, &d.CreatedAt, &reviewedAt,
+		&out.item.DraftID, &out.item.SessionID, &out.item.EditType, &out.item.PayloadJSON, &out.item.DiffPreview,
+		&out.item.Reason, &out.item.Status, &out.item.Source, &out.baseSnapshot, &out.item.CreatedAt, &reviewedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
-		return EditDraftItem{}, fmt.Errorf("draft %q: %w", draftID, ErrNotFound)
+		return loadedDraft{}, fmt.Errorf("draft %q: %w", draftID, ErrNotFound)
 	}
 	if err != nil {
-		return EditDraftItem{}, fmt.Errorf("load draft %q: %w", draftID, err)
+		return loadedDraft{}, fmt.Errorf("load draft %q: %w", draftID, err)
 	}
 	if reviewedAt.Valid {
-		d.ReviewedAt = reviewedAt.String
+		out.item.ReviewedAt = reviewedAt.String
 	}
-	return d, nil
+	return out, nil
+}
+
+func lookupSessionSpeakerTx(ctx context.Context, tx *sql.Tx, sessionID, speakerLabel string) (inSessionSpeakers, inSegments bool, displayName string, err error) {
+	err = tx.QueryRowContext(ctx, `
+		SELECT display_name FROM session_speakers WHERE session_id = ? AND speaker_label = ?
+	`, sessionID, speakerLabel).Scan(&displayName)
+	if err == nil {
+		return true, true, displayName, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, false, "", fmt.Errorf("lookup session speaker: %w", err)
+	}
+	err = tx.QueryRowContext(ctx, `
+		SELECT EXISTS(SELECT 1 FROM transcript_segments WHERE session_id = ? AND speaker_label = ?)
+	`, sessionID, speakerLabel).Scan(&inSegments)
+	if err != nil {
+		return false, false, "", fmt.Errorf("lookup transcript speaker: %w", err)
+	}
+	return false, inSegments, "", nil
+}
+
+func unmarshalRequiredString(raw jsontext.Value, field string, dst *string) error {
+	if len(raw) == 0 {
+		return validationErrorf("%s is required", field)
+	}
+	if raw.Kind() != '"' {
+		return validationErrorf("%s must be a string", field)
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return validationErrorf("invalid %s: %v", field, err)
+	}
+	return nil
 }
 
 func upsertSpeakerTx(ctx context.Context, tx *sql.Tx, displayName, nowStr string) (string, error) {
@@ -1409,6 +1772,21 @@ func parseTimestampArg(name, raw string) (time.Time, error) {
 	return t.UTC(), nil
 }
 
+func parseNormalizedTagsJSON(raw string) []string {
+	tags := parseStringSliceJSON(raw)
+	if len(tags) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		t := strings.TrimSpace(tag)
+		if t != "" && !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 func parseStringSliceJSON(raw string) []string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed == "[]" {
@@ -1444,25 +1822,72 @@ func truncateRunes(s string, maxRunes int) string {
 func formatTodosDiffPreview(oldItems, newItems []provider.ActionItem) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "action_items: %d -> %d", len(oldItems), len(newItems))
+	if len(newItems) == 0 {
+		if len(oldItems) > 0 {
+			b.WriteString(" (cleared)")
+		}
+		return b.String()
+	}
+
+	b.WriteString(" [")
 	for i, item := range newItems {
 		if i >= 3 {
 			fmt.Fprintf(&b, "; +%d more", len(newItems)-i)
 			break
 		}
-		if i == 0 {
-			b.WriteString(" [")
-		} else {
+		if i > 0 {
 			b.WriteString("; ")
 		}
-		b.WriteString(item.Task)
-		if item.Owner != "" {
-			b.WriteString(" (@")
-			b.WriteString(item.Owner)
-			b.WriteByte(')')
-		}
-		if i == len(newItems)-1 || i == 2 {
-			b.WriteByte(']')
+		if i < len(oldItems) {
+			b.WriteString(formatActionItemDiff(oldItems[i], item))
+		} else {
+			b.WriteString(formatActionItemSummary(item))
 		}
 	}
+	b.WriteByte(']')
 	return b.String()
+}
+
+func formatActionItemSummary(item provider.ActionItem) string {
+	var meta []string
+	if item.Owner != "" {
+		meta = append(meta, "@"+item.Owner)
+	}
+	if item.Deadline != "" {
+		meta = append(meta, "due: "+item.Deadline)
+	}
+	if item.Completed {
+		meta = append(meta, "completed")
+	}
+	if len(meta) == 0 {
+		return item.Task
+	}
+	return fmt.Sprintf("%s (%s)", item.Task, strings.Join(meta, ", "))
+}
+
+func formatActionItemDiff(oldItem, newItem provider.ActionItem) string {
+	taskPart := newItem.Task
+	if oldItem.Task != "" && oldItem.Task != newItem.Task {
+		taskPart = oldItem.Task + " -> " + newItem.Task
+	}
+	var meta []string
+	if oldItem.Owner != newItem.Owner {
+		meta = append(meta, fmt.Sprintf("owner: %s -> %s", cmp.Or(oldItem.Owner, "(none)"), cmp.Or(newItem.Owner, "(none)")))
+	} else if newItem.Owner != "" {
+		meta = append(meta, "@"+newItem.Owner)
+	}
+	if oldItem.Deadline != newItem.Deadline {
+		meta = append(meta, fmt.Sprintf("due: %s -> %s", cmp.Or(oldItem.Deadline, "(none)"), cmp.Or(newItem.Deadline, "(none)")))
+	} else if newItem.Deadline != "" {
+		meta = append(meta, "due: "+newItem.Deadline)
+	}
+	if oldItem.Completed != newItem.Completed {
+		meta = append(meta, fmt.Sprintf("completed: %t -> %t", oldItem.Completed, newItem.Completed))
+	} else if newItem.Completed {
+		meta = append(meta, "completed")
+	}
+	if len(meta) == 0 {
+		return taskPart
+	}
+	return fmt.Sprintf("%s (%s)", taskPart, strings.Join(meta, ", "))
 }

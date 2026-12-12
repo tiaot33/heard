@@ -70,9 +70,10 @@ type SummarizeRequest struct {
 }
 
 type ActionItem struct {
-	Task     string `json:"task"`
-	Owner    string `json:"owner,omitempty"`
-	Deadline string `json:"deadline,omitempty"`
+	Task      string `json:"task"`
+	Owner     string `json:"owner,omitempty"`
+	Deadline  string `json:"deadline,omitempty"`
+	Completed bool   `json:"completed,omitzero"`
 }
 
 type SpeakerHint struct {
