@@ -967,13 +967,13 @@ func insertAudioAsset(ctx context.Context, tx *sql.Tx, a assetInsert) error {
 			id, session_id, session_client_id, chunk_index, is_final_chunk, role,
 			source_type, source_app, device_name, channel_layout, sample_rate_hz, codec,
 			started_at, ended_at, duration_ms, sha256, byte_size, storage_path,
-			original_filename, meta_json, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			original_filename, meta_json, external_source, external_id, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		a.id, a.sessionID, nullIfEmpty(a.meta.SessionClientID), a.meta.EffectiveChunkIndex(), a.isFinalChunk, a.role,
 		a.meta.SourceType, a.meta.SourceApp, a.meta.DeviceName, a.meta.ChannelLayout, a.meta.EffectiveSampleRateHz(), a.meta.Codec,
 		formatTime(a.startTime), formatTime(a.endTime), a.durationMs, a.meta.SHA256, a.byteSize, a.storagePath,
-		a.originalFilename, a.metaJSON, a.createdAt,
+		a.originalFilename, a.metaJSON, a.meta.ExternalSource, a.meta.ExternalID, a.createdAt,
 	)
 	if err != nil {
 		return fmt.Errorf("insert audio asset: %w", err)

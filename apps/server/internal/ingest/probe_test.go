@@ -1,0 +1,347 @@
+package ingest
+
+import (
+	"bytes"
+	"io"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestParseContainerCreationTime(t *testing.T) {
+	cases := []struct {
+		name   string
+		raw    string
+		wantOK bool
+		want   time.Time
+	}{
+		{
+			name:   "rfc3339_microseconds_utc",
+			raw:    "2026-12-12T06:30:15.123456Z",
+			wantOK: true,
+			want:   time.Date(2026, 12, 12, 6, 30, 15, 123456000, time.UTC),
+		},
+		{
+			name:   "rfc3339_offset",
+			raw:    "2026-12-12T14:30:00+08:00",
+			wantOK: true,
+			want:   time.Date(2026, 12, 12, 6, 30, 0, 0, time.UTC),
+		},
+		{
+			name:   "iso_compact_offset",
+			raw:    "2026-12-12T14:30:00+0800",
+			wantOK: true,
+			want:   time.Date(2026, 12, 12, 6, 30, 0, 0, time.UTC),
+		},
+		{
+			name:   "space_separated_no_tz_assumes_utc",
+			raw:    "2026-12-12 06:30:00",
+			wantOK: true,
+			want:   time.Date(2026, 12, 12, 6, 30, 0, 0, time.UTC),
+		},
+		{
+			name:   "space_separated_utc_label",
+			raw:    "2026-12-12 06:30:00 UTC",
+			wantOK: true,
+			want:   time.Date(2026, 12, 12, 6, 30, 0, 0, time.UTC),
+		},
+		{
+			name:   "quicktime_zero_epoch_rejected",
+			raw:    "1904-01-01T00:00:00.000000Z",
+			wantOK: false,
+		},
+		{
+			name:   "unix_zero_epoch_rejected",
+			raw:    "1970-01-01T00:00:00Z",
+			wantOK: false,
+		},
+		{
+			name:   "far_future_rejected",
+			raw:    "2200-01-01T00:00:00Z",
+			wantOK: false,
+		},
+		{
+			name:   "garbage_rejected",
+			raw:    "not-a-timestamp",
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseContainerCreationTime(tc.raw)
+			if ok != tc.wantOK {
+				t.Fatalf("parseContainerCreationTime(%q) ok = %v, want %v (got=%v)", tc.raw, ok, tc.wantOK, got)
+			}
+			if tc.wantOK && !got.Equal(tc.want) {
+				t.Fatalf("parseContainerCreationTime(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseRecordingTimestampFromFilename(t *testing.T) {
+	shanghai := time.FixedZone("CST", 8*3600)
+
+	cases := []struct {
+		name   string
+		file   string
+		loc    *time.Location
+		wantOK bool
+		want   time.Time
+	}{
+		{
+			name:   "plaud_underscore_dashes",
+			file:   "Plaud_2026-12-12_09-30-45.m4a",
+			loc:    time.UTC,
+			wantOK: true,
+			want:   time.Date(2026, 12, 12, 9, 30, 45, 0, time.UTC),
+		},
+		{
+			name:   "anker_compact_underscore",
+			file:   "REC_20261212_093045.wav",
+			loc:    shanghai,
+			wantOK: true,
+			want:   time.Date(2026, 12, 12, 1, 30, 45, 0, time.UTC),
+		},
+		{
+			name:   "macos_space_dots_with_ext",
+			file:   "2026-12-12 09.30.45.m4a",
+			loc:    time.UTC,
+			wantOK: true,
+			want:   time.Date(2026, 12, 12, 9, 30, 45, 0, time.UTC),
+		},
+		{
+			name:   "macos_space_dots_without_ext",
+			file:   "2026-12-12 09.30.45",
+			loc:    time.UTC,
+			wantOK: true,
+			want:   time.Date(2026, 12, 12, 9, 30, 45, 0, time.UTC),
+		},
+		{
+			name:   "iso_utc_z_overrides_loc",
+			file:   "2026-12-12T09-30-45Z.m4a",
+			loc:    shanghai,
+			wantOK: true,
+			want:   time.Date(2026, 12, 12, 9, 30, 45, 0, time.UTC),
+		},
+		{
+			name:   "iso_explicit_offset_overrides_loc",
+			file:   "2026-12-12T17-30-45+0800_sync.mp3",
+			loc:    time.UTC,
+			wantOK: true,
+			want:   time.Date(2026, 12, 12, 9, 30, 45, 0, time.UTC),
+		},
+		{
+			name:   "suffix_zoom_does_not_force_utc",
+			file:   "2026-12-12T17-30-45Zoom.m4a",
+			loc:    shanghai,
+			wantOK: true,
+			want:   time.Date(2026, 12, 12, 9, 30, 45, 0, time.UTC),
+		},
+		{
+			name:   "two_digit_dash_suffix_not_timezone",
+			file:   "2026-12-12_17-30-45-01.wav",
+			loc:    shanghai,
+			wantOK: true,
+			want:   time.Date(2026, 12, 12, 9, 30, 45, 0, time.UTC),
+		},
+		{
+			name:   "compact_14_digits",
+			file:   "REC20261212093045_note.mp3",
+			loc:    time.UTC,
+			wantOK: true,
+			want:   time.Date(2026, 12, 12, 9, 30, 45, 0, time.UTC),
+		},
+		{
+			name:   "nil_loc_defaults_utc",
+			file:   "2026-12-12_09-30-45.wav",
+			loc:    nil,
+			wantOK: true,
+			want:   time.Date(2026, 12, 12, 9, 30, 45, 0, time.UTC),
+		},
+		{
+			name:   "absurd_year_1999_rejected",
+			file:   "1999-12-31_23-59-59.wav",
+			loc:    time.UTC,
+			wantOK: false,
+		},
+		{
+			name:   "absurd_year_2150_rejected",
+			file:   "2150-01-01_00-00-00.wav",
+			loc:    time.UTC,
+			wantOK: false,
+		},
+		{
+			name:   "invalid_calendar_date_feb30_rejected",
+			file:   "2026-02-30_10-00-00.wav",
+			loc:    time.UTC,
+			wantOK: false,
+		},
+		{
+			name:   "long_numeric_id_rejected",
+			file:   "1202612120930459.m4a",
+			loc:    time.UTC,
+			wantOK: false,
+		},
+		{
+			name:   "no_timestamp_rejected",
+			file:   "weekly_standup.m4a",
+			loc:    time.UTC,
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ParseRecordingTimestampFromFilename(tc.file, tc.loc)
+			if ok != tc.wantOK {
+				t.Fatalf("ParseRecordingTimestampFromFilename(%q) ok = %v, want %v (got=%v)", tc.file, ok, tc.wantOK, got)
+			}
+			if tc.wantOK && !got.Equal(tc.want) {
+				t.Fatalf("ParseRecordingTimestampFromFilename(%q) = %v, want %v", tc.file, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestProbeAudioExtractsM4ACreationTime(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe not found in PATH")
+	}
+
+	ctx := t.Context()
+	wantTS := time.Date(2026, 12, 12, 5, 15, 30, 0, time.UTC)
+	m4aPath := filepath.Join(t.TempDir(), "plaud_export.m4a")
+
+	cmd := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+		"-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
+		"-t", "2",
+		"-c:a", "aac",
+		"-metadata", "creation_time="+wantTS.Format(time.RFC3339),
+		m4aPath,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg generate m4a: %v (%s)", err, string(out))
+	}
+
+	probe, err := ProbeAudio(ctx, m4aPath)
+	if err != nil {
+		t.Fatalf("ProbeAudio(m4a): %v", err)
+	}
+	if probe.Channels != 1 || probe.SampleRateHz != 16000 || probe.DurationMs < 1500 {
+		t.Fatalf("unexpected probe geometry: %+v", probe)
+	}
+	if probe.CreationTime == nil {
+		t.Fatalf("expected non-nil CreationTime from m4a metadata")
+	}
+	if !probe.CreationTime.Equal(wantTS) {
+		t.Fatalf("CreationTime = %v, want %v", *probe.CreationTime, wantTS)
+	}
+}
+
+func TestWatcherCreationTimePriorityOverFilenameAndMtimeAndDualTrackMerge(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe not found in PATH")
+	}
+
+	ctx := t.Context()
+	store, svc, dataDir := newTestEnv(t)
+	inboxDir := filepath.Join(dataDir, "inbox")
+	plaudDir := filepath.Join(inboxDir, "plaud")
+	if err := os.MkdirAll(plaudDir, 0o755); err != nil {
+		t.Fatalf("mkdir plaud: %v", err)
+	}
+	watcher, err := NewWatcher(inboxDir, 50*time.Millisecond, svc, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("NewWatcher: %v", err)
+	}
+	watcher.location = time.UTC
+
+	// creation_time is 2 hours in the past; filename has a different timestamp; mtime is "now".
+	creationTS := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Hour)
+	m4aName := "Plaud_2026-12-12_23-59-59.m4a"
+	m4aPath := filepath.Join(plaudDir, m4aName)
+	cmd := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+		"-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
+		"-t", "5",
+		"-c:a", "aac",
+		"-metadata", "creation_time="+creationTS.Format(time.RFC3339),
+		m4aPath,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg generate plaud m4a: %v (%s)", err, string(out))
+	}
+	m4aBytes, err := os.ReadFile(m4aPath)
+	if err != nil {
+		t.Fatalf("read plaud m4a: %v", err)
+	}
+
+	// Drop Plaud M4A first via watcher.
+	watcher.PollOnce(ctx)
+	watcher.PollOnce(ctx)
+
+	// Simultaneously ingest desktop dual_me_remote WAV covering the exact same recording window.
+	deskWAV := makeTestWAV(2, 16000, 5000, 0x51)
+	deskRes, err := svc.IngestStream(ctx, Meta{
+		SchemaVersion: SchemaVersion,
+		SourceType:    "desktop_macos",
+		SourceApp:     "tencent_meeting",
+		DeviceName:    "macbook",
+		ChannelLayout: "dual_me_remote",
+		Codec:         "wav",
+		StartedAt:     creationTS.Format(time.RFC3339),
+		EndedAt:       creationTS.Add(5 * time.Second).Format(time.RFC3339),
+		DurationMs:    new(int64(5000)),
+		SHA256:        sha256Hex(deskWAV),
+	}, "desktop.wav", bytes.NewReader(deskWAV))
+	if err != nil {
+		t.Fatalf("ingest desktop wav: %v", err)
+	}
+
+	var sessionCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&sessionCount); err != nil {
+		t.Fatalf("count sessions: %v", err)
+	}
+	if sessionCount != 1 {
+		t.Fatalf("sessionCount = %d, want 1 (Plaud M4A and desktop WAV should merge)", sessionCount)
+	}
+
+	var plaudRole, plaudSrc, plaudDev, plaudLayout, plaudStarted, plaudSession string
+	if err := store.Reader().QueryRowContext(ctx, `
+		SELECT session_id, role, source_type, device_name, channel_layout, started_at
+		FROM audio_assets
+		WHERE sha256 = ?
+	`, sha256Hex(m4aBytes)).Scan(&plaudSession, &plaudRole, &plaudSrc, &plaudDev, &plaudLayout, &plaudStarted); err != nil {
+		t.Fatalf("query plaud asset: %v", err)
+	}
+	if plaudSession != deskRes.SessionID {
+		t.Fatalf("plaud session_id = %q, want %q", plaudSession, deskRes.SessionID)
+	}
+	if plaudRole != "backup" || plaudSrc != "offline_bean" || plaudDev != "plaud" || plaudLayout != "mono_mixed" {
+		t.Fatalf("unexpected plaud asset: role=%q src=%q dev=%q layout=%q", plaudRole, plaudSrc, plaudDev, plaudLayout)
+	}
+	gotStart, err := time.Parse(time.RFC3339Nano, plaudStarted)
+	if err != nil || !gotStart.Equal(creationTS) {
+		t.Fatalf("plaud started_at = %q, want %s (creation_time, not filename or mtime)", plaudStarted, creationTS.Format(time.RFC3339))
+	}
+
+	var deskRole string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT role FROM audio_assets WHERE id = ?`, deskRes.AssetID).Scan(&deskRole); err != nil {
+		t.Fatalf("query desktop asset: %v", err)
+	}
+	if deskRole != "primary" {
+		t.Fatalf("desktop role = %q, want primary", deskRole)
+	}
+}

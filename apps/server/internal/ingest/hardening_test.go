@@ -895,3 +895,173 @@ func TestStrictMetaValidationOverflowAndZeroDurationProbe(t *testing.T) {
 		t.Fatalf("sessions=%d storedMs=%d, want 1 and 60000", sessions, storedMs)
 	}
 }
+
+func TestWatcherSubdirAutoTaggingTimestampPriorityAndSymlinkRejection(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("plaud_and_anker_subdirs_auto_tag_and_filename_timestamp", func(t *testing.T) {
+		store, svc, dataDir := newTestEnv(t)
+		inboxDir := filepath.Join(dataDir, "inbox")
+		watcher, err := NewWatcher(inboxDir, 50*time.Millisecond, svc, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatalf("NewWatcher: %v", err)
+		}
+		watcher.location = time.UTC
+
+		plaudDir := filepath.Join(inboxDir, "plaud")
+		ankerDir := filepath.Join(inboxDir, "anker")
+		if err := os.MkdirAll(plaudDir, 0o755); err != nil {
+			t.Fatalf("mkdir plaud: %v", err)
+		}
+		if err := os.MkdirAll(ankerDir, 0o755); err != nil {
+			t.Fatalf("mkdir anker: %v", err)
+		}
+
+		// Stereo WAV in plaud subdir must be stereo_mixed (never dual_me_remote).
+		plaudWAV := makeTestWAV(2, 16000, 3000, 0x31)
+		plaudPath := filepath.Join(plaudDir, "Plaud_2026-12-12_08-15-00.wav")
+		if err := os.WriteFile(plaudPath, plaudWAV, 0o644); err != nil {
+			t.Fatalf("write plaud wav: %v", err)
+		}
+
+		// Mono WAV in anker subdir with compact filename timestamp.
+		ankerWAV := makeTestWAV(1, 16000, 4000, 0x32)
+		ankerPath := filepath.Join(ankerDir, "REC_20261212_103000.wav")
+		if err := os.WriteFile(ankerPath, ankerWAV, 0o644); err != nil {
+			t.Fatalf("write anker wav: %v", err)
+		}
+
+		// Root inbox file remains manual_import with empty device_name.
+		rootWAV := makeTestWAV(1, 8000, 2000, 0x33)
+		rootPath := filepath.Join(inboxDir, "manual_clip.wav")
+		if err := os.WriteFile(rootPath, rootWAV, 0o644); err != nil {
+			t.Fatalf("write root wav: %v", err)
+		}
+
+		watcher.PollOnce(ctx)
+		watcher.PollOnce(ctx)
+
+		type gotAsset struct {
+			sourceType string
+			deviceName string
+			layout     string
+			startedAt  string
+		}
+		fetch := func(hash string) gotAsset {
+			t.Helper()
+			var g gotAsset
+			if err := store.Reader().QueryRowContext(ctx, `
+				SELECT source_type, device_name, channel_layout, started_at
+				FROM audio_assets
+				WHERE sha256 = ?
+			`, hash).Scan(&g.sourceType, &g.deviceName, &g.layout, &g.startedAt); err != nil {
+				t.Fatalf("query asset %s: %v", hash, err)
+			}
+			return g
+		}
+
+		pGot := fetch(sha256Hex(plaudWAV))
+		if pGot.sourceType != "offline_bean" || pGot.deviceName != "plaud" || pGot.layout != "stereo_mixed" {
+			t.Fatalf("unexpected plaud asset: %+v", pGot)
+		}
+		if pTS, err := time.Parse(time.RFC3339Nano, pGot.startedAt); err != nil || !pTS.Equal(time.Date(2026, 12, 12, 8, 15, 0, 0, time.UTC)) {
+			t.Fatalf("plaud started_at = %q, want 2026-12-12T08:15:00Z", pGot.startedAt)
+		}
+
+		aGot := fetch(sha256Hex(ankerWAV))
+		if aGot.sourceType != "offline_bean" || aGot.deviceName != "anker_work" || aGot.layout != "mono_mixed" {
+			t.Fatalf("unexpected anker asset: %+v", aGot)
+		}
+		if aTS, err := time.Parse(time.RFC3339Nano, aGot.startedAt); err != nil || !aTS.Equal(time.Date(2026, 12, 12, 10, 30, 0, 0, time.UTC)) {
+			t.Fatalf("anker started_at = %q, want 2026-12-12T10:30:00Z", aGot.startedAt)
+		}
+
+		rGot := fetch(sha256Hex(rootWAV))
+		if rGot.sourceType != "manual_import" || rGot.deviceName != "" || rGot.layout != "mono_mixed" {
+			t.Fatalf("unexpected root asset: %+v", rGot)
+		}
+
+		if _, err := os.Stat(filepath.Join(inboxDir, ".processed", "plaud", "Plaud_2026-12-12_08-15-00.wav")); err != nil {
+			t.Fatalf("expected processed plaud file under .processed/plaud: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(inboxDir, ".processed", "anker", "REC_20261212_103000.wav")); err != nil {
+			t.Fatalf("expected processed anker file under .processed/anker: %v", err)
+		}
+	})
+
+	t.Run("rejects_symlinked_subdir_and_symlinked_file_inside_subdir", func(t *testing.T) {
+		store, svc, dataDir := newTestEnv(t)
+		inboxDir := filepath.Join(dataDir, "inbox")
+		watcher, err := NewWatcher(inboxDir, 50*time.Millisecond, svc, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatalf("NewWatcher: %v", err)
+		}
+
+		outsideDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outsideDir, "secret.wav"), makeTestWAV(1, 8000, 1000, 0x41), 0o644); err != nil {
+			t.Fatalf("write outside wav: %v", err)
+		}
+		// Symlinked plaud subdir pointing outside inbox must be refused.
+		if err := os.Symlink(outsideDir, filepath.Join(inboxDir, "plaud")); err != nil {
+			t.Fatalf("symlink plaud subdir: %v", err)
+		}
+
+		// Real anker subdir containing a symlinked file must refuse the symlinked file only.
+		ankerDir := filepath.Join(inboxDir, "anker")
+		if err := os.MkdirAll(ankerDir, 0o755); err != nil {
+			t.Fatalf("mkdir anker: %v", err)
+		}
+		if err := os.Symlink(filepath.Join(outsideDir, "secret.wav"), filepath.Join(ankerDir, "leak.wav")); err != nil {
+			t.Fatalf("symlink inside anker: %v", err)
+		}
+		goodWAV := makeTestWAV(1, 8000, 1000, 0x42)
+		if err := os.WriteFile(filepath.Join(ankerDir, "good.wav"), goodWAV, 0o644); err != nil {
+			t.Fatalf("write good anker wav: %v", err)
+		}
+
+		watcher.PollOnce(ctx)
+		watcher.PollOnce(ctx)
+
+		var count int
+		var gotSHA string
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM audio_assets`).Scan(&count); err != nil {
+			t.Fatalf("count assets: %v", err)
+		}
+		if count != 1 {
+			t.Fatalf("assets = %d, want 1 (only anker/good.wav)", count)
+		}
+		_ = store.Reader().QueryRowContext(ctx, `SELECT sha256 FROM audio_assets LIMIT 1`).Scan(&gotSHA)
+		if gotSHA != sha256Hex(goodWAV) {
+			t.Fatalf("ingested wrong asset: %s", gotSHA)
+		}
+
+		// Replace plaud with an internal relative symlink pointing to .processed/anker:
+		// os.Root follows internal symlinks unless Lstat blocks them, so verify it is ignored.
+		_ = os.Remove(filepath.Join(inboxDir, "plaud"))
+		if err := os.Symlink(filepath.Join(".processed", "anker"), filepath.Join(inboxDir, "plaud")); err != nil {
+			t.Fatalf("internal symlink plaud: %v", err)
+		}
+		watcher.PollOnce(ctx)
+		watcher.PollOnce(ctx)
+		if _, err := os.Stat(filepath.Join(inboxDir, ".processed", "anker", "good.wav")); err != nil {
+			t.Fatalf("internal symlink was followed and moved .processed/anker/good.wav: %v", err)
+		}
+	})
+
+	t.Run("external_source_and_external_id_optional_validation", func(t *testing.T) {
+		hash := sha256Hex([]byte("external-id-check"))
+		validJSON := `{"schema_version":"1.0","source_type":"offline_bean","channel_layout":"mono_mixed","started_at":"2026-12-12T08:00:00Z","sha256":"` + hash + `","external_source":"plaud","external_id":"rec-42"}`
+		m, err := ParseAndValidateMeta([]byte(validJSON))
+		if err != nil {
+			t.Fatalf("expected valid external_source/external_id meta to pass: %v", err)
+		}
+		if m.ExternalSource != "plaud" || m.ExternalID != "rec-42" {
+			t.Fatalf("unexpected external fields: %+v", m)
+		}
+
+		invalidJSON := `{"schema_version":"1.0","source_type":"offline_bean","channel_layout":"mono_mixed","started_at":"2026-12-12T08:00:00Z","sha256":"` + hash + `","external_id":"rec-42"}`
+		if _, err := ParseAndValidateMeta([]byte(invalidJSON)); err == nil {
+			t.Fatalf("expected error when external_id is set without external_source")
+		}
+	})
+}

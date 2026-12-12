@@ -73,6 +73,8 @@ type Meta struct {
 	SHA256          string   `json:"sha256"`
 	TitleHint       string   `json:"title_hint,omitempty"`
 	Tags            []string `json:"tags,omitempty"`
+	ExternalSource  string   `json:"external_source,omitempty"`
+	ExternalID      string   `json:"external_id,omitempty"`
 
 	codecPresent   bool
 	endedAtPresent bool
@@ -95,6 +97,8 @@ type rawMeta struct {
 	SHA256          string       `json:"sha256"`
 	TitleHint       string       `json:"title_hint,omitempty"`
 	Tags            []string     `json:"tags,omitempty"`
+	ExternalSource  string       `json:"external_source,omitempty"`
+	ExternalID      string       `json:"external_id,omitempty"`
 }
 
 // JSON Schema Draft 2020-12 integers accept integral floats/exponents (e.g. 8000.0, 8e3).
@@ -265,6 +269,8 @@ func ParseAndValidateMeta(raw []byte) (Meta, error) {
 		SHA256:          rm.SHA256,
 		TitleHint:       rm.TitleHint,
 		Tags:            rm.Tags,
+		ExternalSource:  rm.ExternalSource,
+		ExternalID:      rm.ExternalID,
 		codecPresent:    rm.Codec != nil,
 		endedAtPresent:  rm.EndedAt != nil,
 	}
@@ -373,6 +379,9 @@ func (m Meta) Validate() error {
 
 	if !isValidSHA256Hex(m.SHA256) {
 		return validationErrorf("sha256 must be 64 lowercase hex characters")
+	}
+	if m.ExternalID != "" && strings.TrimSpace(m.ExternalSource) == "" {
+		return validationErrorf("external_source is required when external_id is set")
 	}
 
 	return nil
