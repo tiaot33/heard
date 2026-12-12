@@ -3,159 +3,166 @@
 > **状态**：待操作者审批（Issue #8，Review-gated，审批通过后解锁 Issue #9）
 > **日期**：2026-12-13
 > **基线提交**：`a3412c2`（`main` 分支）
-> **一次性原型位置**：`/tmp/heard-gui-proto/`（未合入仓库，可随时重跑复现）
+> **一次性原型位置**：`/tmp/heard-gui-proto/`（未合入仓库，含全部 4 套原型源码、`.app` 包、实机截图与原始基准 JSON）
 
-## 1. 结论与推荐方案
+## 1. 结论与决策建议
 
-推荐采用 **方案 A（Tauri 2 单进程内嵌 `heard_recorder` 库）**，并强制采用 **关闭即销毁窗口（`destroy-on-close`）** 策略与 **零前端框架（纯原生 HTML/CSS/JS）** 配置页。
+本次在 macOS (`arm64`, `rustc 1.100.1`) 上构建并实测了 4 套桌面壳原型，全面对比 `main` 纯命令行 daemon 基线：
 
-核心依据来自本机 macOS 实测（5 轮交替采样，每次静置 30 秒，0 错误）：
+- **方案 A**：Tauri 2 单进程内嵌 `heard_recorder`（对比 `destroy-on-close` 与 `hide-on-close`）
+- **方案 B**：Tauri 2 薄壳 + 独立 `heard-recorder daemon`（经 `control.sock` IPC）
+- **方案 C / C+**：纯 Rust 轻量托盘（`tao` + `tray-icon` + `muda`）内嵌 `heard_recorder`，零进程内 WebView（方案 C+ 配套按需 `127.0.0.1` 一次性令牌本地浏览器配置页）
+- **方案 D**：`longbridge/nsh` 0.9.0（Native Shell 纯 Rust 模式，`default-features = false`，零 QuickJS、零 WebView）内嵌 `heard_recorder`
 
-1. **内存与门禁**：方案 A 进程空载 RSS 中位数为 **106.94 MB**（范围 106.89 至 107.66 MB，`vmmap` 实际私有物理内存 **30.30 MB**），低于 120 MB 单进程门禁；方案 B（壳 + 独立 daemon）双进程合计空载 RSS 中位数已达 **118.80 MB**（范围 118.31 至 119.06 MB），一旦进入 10 秒预录或录音态必然突破 120 MB。
-2. **窗口策略**：关闭配置页时销毁 `WebviewWindow` 会立刻释放 `com.apple.WebKit.WebContent` 进程，比隐藏窗口常驻（`hide-on-close`）少占 **26.95 MB** 残留 WebKit 进程内存（系统总 RSS 少 **27.17 MB**），代价仅是再次打开配置页耗时 **453 ms**（vs 隐藏唤醒 1.47 ms）。对低频配置页而言，销毁窗口明显更划算。
-3. **macOS 权限与签名**：方案 A 只有单一 `.app` 包、单一 `CFBundleIdentifier`、单一 Developer ID 签名公证与单一 TCC 责任主体，避免双进程下 `launchd` 脱离父进程导致麦克风和 CoreAudio Process Tap 权限归属错乱。
-4. **Windows 适配与工程量**：方案 A 直接进程内调用采集库，不要求在 Windows 上补齐并加固 Named Pipe IPC（当前 `apps/recorder/src/cli.rs` 中 `ControlServer` 仅实现 `#[cfg(unix)]`），也不存在 UI 与 daemon 版本错配或孤儿进程清理问题。
-5. **边界不变**：桌面壳只做托盘状态、启停控录、基础配置、黑名单、离线 `outbox` 状态和权限引导，绝不引入转写、LLM、数据库或搜索逻辑；同进程继续暴露本机 `control.sock`，保持现有 CLI 与 MCP 控录能力兼容。
+**淘汰结论**：直接淘汰 **方案 B（薄壳 + IPC）** 与 **方案 A 的 `hide-on-close` 策略**。方案 B 双进程空载即达 **118.80 MB** RSS（加残留 WebKit XPC 达 **164.12 MB**），安装包最大（11M），且在 macOS 引入 TCC 双主体权限撕裂、在 Windows 强迫补齐 Named Pipe IPC；`hide-on-close` 多占 27 MB 系统内存只换低频设置页热唤醒，收益不对等。
 
-### 两项必须由操作者拍板的实测代价
+**在剩余 3 套单进程内嵌方案中的选型建议**：
 
-实测暴露了两个在纯理论评估里容易忽略的事实，需在启动 Issue #9 前确认：
+1. **若坚持“应用内独立原生设置窗口”为必需体验，推荐方案 D（`longbridge/nsh` 纯 Rust）**。它在本次同轮交替实测中同时解决了方案 A 的两个硬伤：
+   - **全系统总空载 RSS 为 110.69 MB**（范围 107.69 至 113.44 MB，`vmmap` 私有物理内存 **28.70 MB**，**0 个辅助进程**），即使按最严格的“含所有系统辅助进程”口径也稳过 120 MB 门禁（同期同轮方案 A 为 109.45 MB 应用 + 39.55 MB WebKit XPC = **149.41 MB**，且第 4 轮出现 1 次 `WebContent` 未及时退出的毛刺飙至 195.30 MB）。
+   - **配置窗冷启动仅 20.23 ms**（比 Tauri 2 的 366.77 ms 快 18 倍），菜单栏原生支持彩色状态文字（如 `● REC`）。
+   - **许可证 100% 严格合规**：macOS（278 crate）与 Windows（262 crate）传递依赖 **零 GPL、零 LGPL、零 MPL-2.0、零 QuickJS**。
+   - **必须接受的代价**：`longbridge/nsh` 是 2026-10 刚发布到 crates.io 的 `0.9.0` 早期框架（需锁死版本防破坏性升级），包体较大（13M `.app` / 11.1 MB strip 后二进制），且其 Windows 后端虽已在源码与 CI 核实，但尚未在真机 Windows 上实测。
+2. **若可接受“点托盘设置后在系统默认浏览器打开本地配置页”，最简稳健之选是方案 C+（`tao` + `tray-icon` + `muda` + 临时 `127.0.0.1` 令牌页）**。
+   - 内存减半（**58.62 MB** RSS，**16.00 MB** 物理占用，0 个辅助进程），体积最小（原型 1.8M `.app` / 完整链接预估 ~3.5M），许可证 **100% 纯宽松**（macOS 163 crate / Windows 140 crate，零 `MPL-2.0`），底层 crate 与 Tauri 同源、在 macOS 和 Windows 上均高度成熟，无 0.x UI 框架演进风险。
+   - 代价是配置页寄宿在浏览器标签页中（非独立桌面窗），需自行实现回环令牌与 CSRF 校验，以及打包脚本。
+3. **仅当优先看重“现成跨平台安装包打包工具链（DMG + NSIS/MSI）”且接受 `MPL-2.0` 与 WebKit 辅助进程开销时，保留方案 A（Tauri 2 内嵌 + `destroy-on-close`）** 作为兜底。
 
-1. **macOS `WKWebView` 残留辅助进程**：调用 `window.destroy()` 后，`com.apple.WebKit.WebContent` 会退出，但 macOS 会把 `com.apple.WebKit.GPU` 与 `com.apple.WebKit.Networking` 两个系统 XPC 进程保留到宿主退出，合计多占 **45.83 MB**（中位数）RSS。若 120 MB 门禁严格按“主进程 + 系统 WebKit XPC 辅助进程总和”计算，则任何同进程内嵌 `WKWebView` 的方案在打开过一次配置页后都会达到 ~153 MB，此时应改选 **方案 C（纯原生托盘 `tao` + `tray-icon` + `muda`，56.22 MB RSS，0 个 WebKit 进程）**。
-2. **Tauri 2 传递依赖含 5 个 `MPL-2.0` crate**：全依赖树零 GPL、零 LGPL，但 Tauri 2 在 macOS 和 Windows 目标下引入了 4 个仅构建期生效的 `MPL-2.0` 过程宏依赖（`cssparser`、`cssparser-macros`、`dtoa-short`、`selectors`）和 1 个极小运行期依赖（`option-ext 0.2.0`，来自 `dirs`）。`MPL-2.0` 属于文件级弱 Copyleft，不修改其源码时无传染性且商用安全，但超出 `AGENTS.md` 当前列明的 MIT / Apache-2.0 / BSD 范围，需明确是否放行。
+所有方案均严守 `AGENTS.md` 边界：桌面壳仅做托盘状态、启停控录、基础配置、黑名单、离线 `outbox` 状态与权限探针，绝不塞入转写、LLM、数据库或搜索，且继续同进程暴露 `control.sock` 兼容 CLI 与 MCP。
 
 ---
 
-## 2. 候选架构对比
+## 2. 候选架构全景对比
 
-本次原型实际构建并打包了 3 套独立可执行 `.app` 包，在同一套交替压测脚本中对比 `main` 纯命令行 daemon 基线：
-
-- **基线（Baseline）**：`apps/recorder` 当前 `heard-recorder daemon`（`auto_detect=false`，无 GUI）。
-- **方案 A（`HeardEmbeddedProto.app`）**：Tauri 2 单二进制，通过 Cargo 路径依赖直接链接 `heard_recorder` 库；启动时不创建窗口（`LSUIElement=true` + `ActivationPolicy::Accessory`），仅常驻菜单栏图标；点击配置项时懒加载 `WebviewWindow`，支持运行时切换 `destroy-on-close` 与 `hide-on-close`。
-- **方案 B（`HeardIpcProto.app`）**：轻量 Tauri 2 前端壳，不链接音频采集依赖，通过 `<data_dir>/control.sock` 换行 JSON 协议与独立 `heard-recorder daemon` 子进程通信；`.app` 包内同捆 `heard-recorder` 可执行文件以保证分发口径一致。
-- **方案 C（`HeardNativeTrayProto.app`）**：非 Tauri 纯 Rust 托盘（`tao 0.38` + `tray-icon 0.28` + `muda 0.22`），同进程内嵌 `heard_recorder`，进程内完全不链接 `WKWebView`。配置界面需改为打开本机临时回环网页，或拉起独立短生命周期配置窗进程并在关闭时退出。
-
-| 维度 | 基线（CLI daemon） | 方案 A（Tauri 2 内嵌，销毁窗口） | 方案 A（Tauri 2 内嵌，隐藏窗口） | 方案 B（Tauri 2 薄壳 + IPC） | 方案 C（纯原生托盘，无 WebView） |
+| 维度 | 基线（CLI daemon） | 方案 A（Tauri 2 内嵌，销毁窗） | 方案 B（Tauri 2 薄壳 + IPC） | 方案 C+（纯原生托盘 + 临时本地网页） | 方案 D（`longbridge/nsh` 纯 Rust） |
 | --- | --- | --- | --- | --- | --- |
-| 进程模型 | 1 个 CLI 后台进程 | 1 个 `.app` 进程 | 1 个 `.app` 进程 | UI 进程 + daemon 进程 | 1 个 `.app` 进程 |
-| 应用进程空载 RSS（30s，中位数） | 13.05 MB | **106.94 MB** | 107.31 MB | 118.80 MB（壳 105.75 + daemon 13.06） | **56.22 MB** |
-| 系统残留 WebKit XPC RSS（30s） | 0 MB（0 进程） | 45.83 MB（2 进程） | 72.78 MB（3 进程） | 45.52 MB（2 进程） | **0 MB（0 进程）** |
-| 系统总 RSS（应用 + WebKit XPC） | 13.05 MB | 152.86 MB | 180.03 MB | 164.12 MB | **56.22 MB** |
-| 实际物理占用（`vmmap` Footprint） | 4.19 MB | 30.30 MB | 31.00 MB | 33.85 MB | **15.70 MB** |
-| 打开配置页前空载 RSS | 13.05 MB | 81.77 MB（Footprint 18.5 MB） | 81.89 MB | 93.31 MB | 56.22 MB |
-| 配置页冷启动耗时（中位数） | 不适用 | 453.21 ms | 356.54 ms（热唤醒 1.47 ms） | 477.09 ms | 依赖浏览器或子进程 |
-| `.app` 包体积（`du -sh`，未 strip） | 3.7M 单二进制 | 8.0M（完整链接预估 ~9.5M） | 8.0M | 11M（11,544 KB） | 1.8M（完整链接预估 ~3.5M） |
-| 剥离符号后二进制体积（`strip -x`） | 3.0M | 6.4M（完整链接预估 ~7.5M） | 6.4M | 9.1M（6.1M 壳 + 3.0M daemon） | 1.5M |
-| macOS TCC 与签名身份 | 终端或 launchd 继承，易错乱 | **单一 `.app` 身份** | 单一 `.app` 身份 | 双二进制，责任归属复杂 | **单一 `.app` 身份** |
-| Windows IPC 改造成本 | 无 GUI | **零（进程内调用）** | 零 | 高（需新增 Named Pipe + 权限 DACL + 进程托管） | 零（进程内调用） |
-| UI 崩溃与录音隔离 | 无 UI | 同进程（配置页极薄，几乎零复杂逻辑） | 同进程 | 进程隔离（但若父进程托盘拉起子进程仍受限于退出策略） | 同进程（或浏览器隔离） |
-| 许可证状态（macOS + Windows） | 全宽松 | 零 GPL/LGPL；含 5 个 `MPL-2.0`（仅 1 个运行期） | 同左 | 同左 | **100% 宽松（零 `MPL-2.0`）** |
+| 进程模型 | 1 个 CLI 后台进程 | 1 个 `.app` 进程 | UI 进程 + daemon 进程 | 1 个 `.app` 进程 | 1 个 `.app` 进程 |
+| 应用进程空载 RSS（30s，中位数） | 13.05 MB | 109.45 MB（初轮 106.94 MB） | 118.80 MB（壳 105.75 + daemon 13.06） | **58.62 MB**（初轮 56.22 MB） | 110.69 MB |
+| 残留辅助进程 RSS（30s） | 0 MB | 39.55 MB（2 个 WebKit XPC；偶发 3 个 80 MB） | 45.52 MB（2 个 WebKit XPC） | **0 MB** | **0 MB** |
+| 全系统总空载 RSS（含辅助进程） | 13.05 MB | 149.41 MB（范围 148.77..195.30） | 164.12 MB | **58.62 MB** | **110.69 MB**（范围 107.69..113.44） |
+| 实际物理内存 Footprint（`vmmap`） | 4.19 MB | 30.70 MB | 33.85 MB | **16.00 MB** | 28.70 MB |
+| 未开过设置窗前空载 RSS | 13.05 MB | 82.08 MB（Footprint 18.5 MB） | 93.31 MB | **58.62 MB** | 88.56 MB（Footprint 18.9 MB） |
+| 设置窗冷启动耗时（中位数） | 不适用 | 366.77 ms（初轮 453.21 ms） | 477.09 ms | 依赖默认浏览器 | **20.23 ms**（范围 16.75..24.32） |
+| `.app` 体积（未 strip / strip 后二进制） | 3.7M / 3.0M | 8.0M / 6.4M（完整链接约 9.5M / 7.5M） | 11M / 9.1M（双二进制） | **1.8M / 1.5M**（完整链接约 3.5M / 2.8M） | 13M / 11.1M（完整链接约 14.5M / 12.2M） |
+| 设置界面形态 | 无 | 独立桌面窗（WKWebView / WebView2 + 纯 HTML） | 同左 | 按需拉起 `127.0.0.1` 临时页，默认浏览器打开 | 独立原生窗口（macOS AppKit / Windows Win32+D2D） |
+| macOS TCC 与签名身份 | 终端/launchd 易错乱 | 单一 `.app` 身份 | 双二进制，TCC 归属撕裂 | 单一 `.app` 身份 | 单一 `.app` 身份 |
+| 许可证（macOS + Windows 目标） | 100% 宽松 | 零 GPL/LGPL；含 5 个 `MPL-2.0`（1 个运行期） | 同方案 A | **100% 宽松（零 `MPL-2.0`）** | **100% 宽松（零 `MPL-2.0`、零 QuickJS）** |
+| Windows 生态成熟度与风险 | 仅 CLI | 高（Tauri 2 + WebView2 + NSIS/MSI 成熟） | 中高（需补 Named Pipe + DACL + 托管） | 高（`tao` + `tray-icon` + `muda` 成熟） | 中（源码完备且有 CI，但 0.9.0 早期且未在本机实测 Windows） |
 
 ---
 
 ## 3. 实测方法、原始数据与瓶颈拆解
 
-### 测试环境与方法
+### 测试环境与两批交替基准说明
 
-- **测试机器**：Apple Silicon (`arm64`)，10 核 CPU，macOS 27.0.1（Build `26A434`），`rustc 1.100.1`。
-- **负载说明**：基准启动前 `uptime` 负载为 `12.70 9.78 7.37`（存在宿主常驻后台负载）。为消除时间漂移和系统缓存偏置，压测脚本 `/tmp/heard-gui-proto/run_perf_bench.py` 在 5 轮中轮转执行顺序，每轮严格串行运行全部 5 个变体，每次静置满 **30 秒**，并在每次运行结束前验证 `ping` 存活、窗口状态与配置加载成功（全 25 次运行错误数 `errors = 0`）。
-- **公平口径**：所有变体使用同一份 `auto_detect = false` 配置文件，保证处于一致的 `idle` 状态；配置页渲染后主动回调 Rust `report_window_ready` 命令，避免“空窗口或脚本未执行导致假快”。
+- **宿主机**：Apple Silicon (`arm64`)，10 核 CPU，macOS 27.0.1（Build `26A434`），`rustc 1.100.1`。
+- **统一口径**：所有原型均以 `lto = "thin"`、`codegen-units = 1` release 编译，打包为带真实 `Info.plist`（含 `LSUIElement=true`、`NSMicrophoneUsageDescription`、`NSAudioCaptureUsageDescription`）与 ad-hoc 签名的 `.app` 包；同一份 `auto_detect = false` 配置文件确保 `idle` 态一致。每次运行均静置满 **30 秒**，并在结束前通过本机 harness socket 校验进程存活与窗口状态。
+- **两批 5 轮交替基准**：
+  - **批次 1（`/tmp/heard-gui-proto/logs/perf_bench_5rounds.json`）**：轮转 `baseline`、`A_destroy`、`A_hide`、`B_destroy`、`C_native`（5 轮，共 25 次，0 错误；启动前 `uptime` 负载 `12.70 9.78 7.37`）。
+  - **批次 2（`/tmp/heard-gui-proto/logs/perf_bench_nsh_5rounds.json`）**：同机同窗口期轮转 `A_destroy`、`C_native`、`D_nsh`（5 轮，共 15 次；启动前 `uptime` 负载 `13.38 15.09 10.75`），用于无漂移直面对比 A / C / D。
 - **复现命令**：
-  - 编译与打包：`cargo build --manifest-path /tmp/heard-gui-proto/Cargo.toml --release && /tmp/heard-gui-proto/package_apps.sh`
-  - 5 轮交替性能基准：`python3 /tmp/heard-gui-proto/run_perf_bench.py`
-  - 实机窗口截图与交互验证：`python3 /tmp/heard-gui-proto/capture_live_screenshots.py`
+  - 构建并打包 A/B/C：`cargo build --manifest-path /tmp/heard-gui-proto/Cargo.toml --release && /tmp/heard-gui-proto/package_apps.sh`
+  - 构建并打包 D：`cargo build --manifest-path /tmp/heard-gui-proto/proto-nsh/Cargo.toml --release && /tmp/heard-gui-proto/package_nsh.sh`
+  - 跑批次 1 基准：`python3 /tmp/heard-gui-proto/run_perf_bench.py`
+  - 跑批次 2 基准（A vs C vs D）：`python3 /tmp/heard-gui-proto/run_perf_bench_v2.py`
 
-### 5 轮交替实测汇总（中位数与 min..max 范围，n=5）
+### 批次 2 同轮直面对比（A vs C vs D，5 轮交替，30s 静置，中位数与 min..max）
 
-完整逐轮原始数据归档在 `/tmp/heard-gui-proto/logs/perf_bench_5rounds.json`。
+| 变体 | 打开前 RSS | 30s 空载应用 RSS | 残留辅助进程 RSS | 全系统总 RSS | `vmmap` Footprint | 冷开延迟 (ms) | 错误数 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `A_destroy` | 82.08 MB (81.67..82.17) | 109.45 MB (103.66..115.27) | 39.55 MB (39.14..80.03; 2 至 3 进程) | 149.41 MB (148.77..195.30) | 30.70 MB (30.40..33.70) | 366.77 (307.10..652.39) | 1（第 4 轮窗口销毁未及时释放 `WebContent`） |
+| `C_native` | 58.62 MB (55.86..58.86) | **58.62 MB** (55.86..58.86) | **0.00 MB** (0 进程) | **58.62 MB** (55.86..58.86) | **16.00 MB** (15.50..16.30) | 不适用 | 0 |
+| `D_nsh` | 88.56 MB (88.25..88.61) | 110.69 MB (107.69..113.44) | **0.00 MB** (0 进程) | **110.69 MB** (107.69..113.44) | 28.70 MB (28.00..30.00) | **20.23** (16.75..24.32) | 0 |
 
-| 变体 | 应用进程 RSS (`ps -o rss=`) | 残留 WebKit XPC RSS | 系统总 RSS | 物理内存 Footprint (`vmmap`) | 冷开延迟 (ms) | DOM Ready (ms) | 额外指标 | 错误数 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `baseline` | 13.05 MB (13.00..13.11) | 0.00 MB | 13.05 MB | 4.19 MB (4.16..4.27) | - | - | `heard-recorder status` 正常 | 0 |
-| `A_destroy` | **106.94 MB** (106.89..107.66) | 45.83 MB (39.22..45.97) | 152.86 MB (146.88..153.17) | 30.30 MB (30.30..30.80) | 453.21 (361.56..477.36) | 131 (130..135) | 打开前 RSS 81.77 MB | 0 |
-| `A_hide` | 107.31 MB (106.69..107.48) | 72.78 MB (72.47..82.53) | 180.03 MB (179.78..189.22) | 31.00 MB (30.90..31.20) | 356.54 (328.02..456.23) | 133 (132..134) | 热唤醒 1.47 ms (1.33..1.52) | 0 |
-| `B_destroy` | 118.80 MB (118.31..119.06) | 45.52 MB (44.88..46.36) | 164.12 MB (163.47..165.16) | 33.85 MB (33.80..34.35) | 477.09 (466.37..494.97) | 136 (135..155) | 3 次 IPC 合计 RTT 0.43 ms (0.41..0.66) | 0 |
-| `C_native` | **56.22 MB** (55.98..56.28) | 0.00 MB | 56.22 MB | 15.70 MB (15.70..15.80) | - | - | 全程零 WebKit 进程 | 0 |
+### 批次 1 补充基线与淘汰项数据（5 轮交替，30s 静置，0 错误）
 
-### 关键数字的瓶颈解释
+| 变体 | 应用进程空载 RSS | 残留 WebKit XPC RSS | 全系统总 RSS | `vmmap` Footprint | 冷开 / 额外指标 |
+| --- | --- | --- | --- | --- | --- |
+| `baseline` (`heard-recorder daemon`) | 13.05 MB (13.00..13.11) | 0.00 MB | 13.05 MB | 4.19 MB (4.16..4.27) | CLI `status` 正常 |
+| `A_destroy`（批次 1） | 106.94 MB (106.89..107.66) | 45.83 MB (39.22..45.97; 2 进程) | 152.86 MB (146.88..153.17) | 30.30 MB (30.30..30.80) | 冷开 453.21 ms (DOM 131 ms) |
+| `A_hide`（批次 1） | 107.31 MB (106.69..107.48) | 72.78 MB (72.47..82.53; 3 进程) | 180.03 MB (179.78..189.22) | 31.00 MB (30.90..31.20) | 热唤醒 1.47 ms (1.33..1.52) |
+| `B_destroy`（批次 1） | 118.80 MB (118.31..119.06; 壳 105.75 + daemon 13.06) | 45.52 MB (44.88..46.36; 2 进程) | 164.12 MB (163.47..165.16) | 33.85 MB (33.80..34.35) | 冷开 477.09 ms，3 次 IPC 合计 RTT 0.43 ms |
+| `C_native`（批次 1） | 56.22 MB (55.98..56.28) | 0.00 MB | 56.22 MB | 15.70 MB (15.70..15.80) | 0 个 WebKit 进程 |
 
-1. **为什么纯原生托盘 (`C_native`) 就有 56.22 MB `ps -o rss=`，比命令行 daemon (13.05 MB) 多 43 MB？**
-   通过 `vmmap -summary` 拆解确认：`C_native` 的实际私有物理内存（Physical footprint）只有 **15.70 MB**（相比 daemon 的 4.19 MB 仅增加 11.5 MB）。多出的 ~40 MB RSS 来自 macOS `AppKit`、`CoreGraphics` 与 `HIToolbox` 动态库共享缓存（dyld shared cache）的只读页映射，多个 AppKit 应用在内核中共享同一份物理页，`ps -o rss=` 会把它们计入每个进程的驻留集。
-2. **为什么 Tauri 2 在打开窗口前是 81.77 MB，打开再销毁后变成 106.94 MB 且不再回落？**
-   打开窗口前，`HeardEmbeddedProto` 的 Physical footprint 仅 **18.5 MB**（比 `C_native` 多 2.8 MB 私有内存，其余 ~23 MB 为链接 `WebKit.framework` 引入的只读共享页）。首次构造 `WKWebView` 后，WebKit 在宿主进程内初始化 `WebKit Malloc` 内存池与框架状态，Physical footprint 升至 **30.30 MB**，`ps -o rss=` 升至 **106.94 MB**，且 WebKit 不会在销毁窗口后把这些框架全局缓存归还给操作系统。同时，macOS 会在 `launchd` 下拉起 3 个 XPC 进程：销毁窗口会立刻终止 `com.apple.WebKit.WebContent`（约 32 至 36 MB），但 `com.apple.WebKit.GPU`（约 27 至 31 MB）和 `com.apple.WebKit.Networking`（约 13 至 17 MB）由系统进程池保活，直到主应用退出才全部归零（实测主进程退出后 1 秒内 3 个辅助进程全部消失）。
-3. **为什么方案 B 的 `control.sock` 很快（0.43 ms），整体依然落后？**
-   IPC 本身完全不是延迟瓶颈（单次 `status` 往返中位数 0.42 ms，冷开延迟差异 477 ms vs 453 ms 基本在噪声范围内）。方案 B 落后的根本原因是进程翻倍带来的固定开销：独立 daemon 额外增加 **13.06 MB** RSS、**3.55 MB** 私有物理内存，以及 **3.0 MB**（strip 后）重复打包的 Rust 标准库与依赖体积。
-4. **体积口径说明**：
-   原型 workspace 启用了 `lto = "thin"` 与 `codegen-units = 1`，且原型进程未实例化 `MacosTapCapture`、`MicCapture`、`AudioMixerHandle` 与 `Uploader`，LTO 裁掉了这些未引用符号。`apps/recorder` 默认 release 编译的单二进制为 **3.7 MB**（strip 后 **3.0 MB**）；在 Issue #9 完整接入采集与上传链路后，方案 A 的 `.app` 包预计在 **9.0 至 9.5 MB**（strip 后约 **7.5 MB**），仍小于方案 B 的 **11.3 MB**（strip 后 **9.1 MB**）。
+### 瓶颈与数字解释
+
+1. **为什么 `D_nsh` 未开窗口前是 88.56 MB、关闭窗口后是 110.69 MB，比 `C_native`（58.62 MB）高？**
+   `vmmap -summary` 显示：`C_native` 实际私有物理内存为 **16.00 MB**，其余 ~42 MB 是 `AppKit` / `CoreGraphics` / `HIToolbox` 的 dyld 共享缓存只读页；`D_nsh` 未开窗前 Footprint 为 **18.90 MB**（多 ~2.9 MB 私有内存，其余 ~27 MB 为链接 `CoreText` / `QuartzCore` / `ImageIO` / `Accessibility` 的系统只读共享页）。首次打开并关闭原生 `NSWindow` 后，AppKit 窗口后端与 CoreText 字形缓存留在进程内，Footprint 升至 **28.70 MB**，RSS 稳定在 **110.69 MB**，但**完全不拉起任何外部 XPC 进程**。
+2. **为什么方案 A (`Tauri 2`) 主进程与方案 D 接近（109.45 MB vs 110.69 MB），全系统总 RSS 却高出近 39 MB？**
+   macOS 上首次构造 `WKWebView` 会由 `launchd` 拉起 `WebContent`、`GPU`、`Networking` 三个系统 XPC 进程。调用 `window.destroy()` 正常情况下会终止 `WebContent`（约 32 至 36 MB），但 `GPU`（约 27 MB）与 `Networking`（约 13 至 17 MB）仍保活到宿主退出。在批次 2 第 4 轮压测中，`A_destroy` 还出现了 1 次关闭后 `WebContent` 未及时退出的情况，使单次系统总 RSS 飙至 **195.30 MB**。
+3. **为什么方案 D 的 `.app` 包体积（13M / 11.1M stripped）大于方案 A（8.0M / 6.4M stripped）？**
+   Tauri 2 把布局、文字排版、表单控件与无障碍树外包给系统自带的 `WKWebView` / `WebView2`，Rust 二进制只含壳与桥接层；`longbridge/nsh` 则在 Rust 二进制内自带完整布局引擎（`taffy`）、响应式图、文本/字体/无障碍桥接与原生控件集合（`nsh-core` + `nsh-base` + `nsh-platform-macos`）。此外，原型 A/C/D 均未实例化 `MacosTapCapture` / `MicCapture` / `AudioMixerHandle` / `Uploader`，LTO 裁掉了这些符号；Issue #9 完整接入录音与上传后，预计单二进制各增加约 1.0 至 1.5 MB。
 
 ---
 
 ## 4. 实机 Live 验证记录（macOS）
 
-已对 `HeardEmbeddedProto.app`（方案 A）和 `HeardIpcProto.app`（方案 B）执行完整 macOS 实机验证，全部通过：
-
-1. **托盘无 Dock 常驻与弹窗生命周期**：
-   - 两个 `.app` 均配置 `LSUIElement = true` 与 `ActivationPolicy::Accessory`，启动后不在 Dock 出现，仅保留菜单栏托盘。
-   - 触发打开设置页后，懒加载创建 760x560 原生窗口，通过 Tauri `invoke` 读取真实 `config.json`、`outbox` 统计与黑名单并完成 DOM 渲染（实机截图归档于 `/tmp/heard-gui-proto/screenshots/variant-a-settings.png` 与 `/tmp/heard-gui-proto/screenshots/variant-b-settings.png`，已人工核验文字、表单项、徽章和状态值渲染完整）。
-   - 关闭窗口后 `window_open` 立即变为 `false`，`RunEvent::ExitRequested` 拦截退出信号，静置 30 秒后 `ping` 与 `control.sock` 控录仍正常响应。
-2. **模拟与真实 TCC 权限状态检查**：
-   - 在 `HeardEmbeddedProto.app` 内执行被动权限探针（不弹出阻塞系统授权框），实测返回：
-     - `microphone_status`: `Authorized`（调用 `AVCaptureDevice authorizationStatusForMediaType:"soun"`）
-     - `tap_api_supported`: `true`（调用 `heard_recorder::capture::macos_tap::probe_tap_bundle_id_support()`）
-     - `bundle_id`: `app.heard.recorder.proto.embedded`
-     - `signing_status`: `adhoc-signed`
-     - `usage_descriptions_present`: `true`（`Info.plist` 含 `NSMicrophoneUsageDescription` 与 `NSAudioCaptureUsageDescription`）
-     - `audio_process_count`: `38`（实时枚举 CoreAudio 音频进程）
-   - 在 `HeardIpcProto.app` 内确认真实 `control.sock` 联调：写入 `auto_detect = true` 后，后台 `heard-recorder daemon` 实际进入 `standby_preroll`，UI 经 Unix Socket 0.27 ms 内拉回实时状态。
+1. **方案 D（`HeardNshProto.app`）实机验证**：
+   - **构建验证**：在 macOS `arm64` + `rustc 1.100.1` 下零补丁直接编译通过，release 增量构建 ~43 秒，产出单二进制 13,983,096 字节（strip 后 11,592,536 字节）。
+   - **托盘与录音态切换**：以 `ActivationPolicy::Accessory` + `LSUIElement=true` 启动，初始窗口数为 0；切换录音态后，macOS 菜单栏实时显示红点 `● REC` 状态项（无障碍树识别为 `AXMenuBarItem "● REC"`），已截屏核验（`/tmp/heard-gui-proto/screenshots/variant-d-nsh-menubar.png`）。
+   - **原生设置窗与真实保存**：点击打开原生 AppKit 设置窗（740x720，冷开 19.04 ms），渲染全部 `RecorderConfig` 字段（`server_url`、隐藏输入 `auth_token`、`auto_detect`、`retain_uploaded`、`preroll_secs`、`end_grace_secs`、`chunk_secs`、`audio_codec`、`use_default_blacklist`、`custom_blacklist`）以及 `outbox` 和 TCC 面板，已截屏核验（`/tmp/heard-gui-proto/screenshots/variant-d-nsh-settings.png`）。通过 macOS Accessibility 实际点击 `ogg_opus` 按钮与 `Save Settings` 按钮后，磁盘 `config.json` 成功落盘 `audio_codec: "ogg_opus"`；关闭设置窗后 `window_open=false` 且托盘保持活跃。
+   - **单一 TCC 身份探针**：在 `HeardNshProto.app` 内被动探针返回 `microphone_status: "Authorized"`、`tap_api_supported: true`、`bundle_id: "app.heard.recorder.proto.nsh"`、`signing_status: "adhoc-signed"`、`usage_descriptions_present: true`、`audio_process_count: 38`。
+2. **方案 A 与方案 B 实机验证**：
+   - `HeardEmbeddedProto.app` 与 `HeardIpcProto.app` 均完成懒开窗、DOM 渲染校验、截图核验（`/tmp/heard-gui-proto/screenshots/variant-a-settings.png`、`/tmp/heard-gui-proto/screenshots/variant-b-settings.png`）、TCC 探针与关闭后 30 秒托盘保活验证。
 
 ---
 
-## 5. macOS TCC 与 Windows 托盘工程影响分析
+## 5. `longbridge/nsh` 跨平台（Windows）成熟度与方案 C+ 评估
 
-### macOS（≥ 14.4）
+### `longbridge/nsh` 事实边界：实测 vs 源码核查 vs 待证项
 
-- **方案 A**：非沙盒直发 + Developer ID 签名与公证（Notarization），`Info.plist` 声明 `NSMicrophoneUsageDescription`、`NSAudioCaptureUsageDescription` 与 `LSUIElement = true`。首次录音触发系统授权时，TCC 数据库直接绑定到 `heard.app` 的 `CFBundleIdentifier` 与签名要求（Designated Requirement），后续版本升级只要保持同一 Developer ID 与 Bundle ID，用户无需反复重授权限。
-- **方案 B**：存在经典的 macOS TCC 责任主体撕裂。
-  - 若由 `launchd`（`SMAppService` / `LaunchAgent`）独立托管 `heard-recorder daemon`，其 `responsible_ppid = 1`，TCC 不会把权限归到 `heard.app`，裸 Mach-O 命令行二进制缺少 `Info.plist` 描述字段时甚至会触发麦克风静默失败或系统终止进程，必须额外打成嵌套辅助 `.app` 并独立签名。
-  - 若改为由 UI `.app` 直接 `spawn` 子进程以借用父进程 TCC 身份，则 UI 退出或崩溃时子进程失去托管与权限一致性，方案 B 原本主张的“UI 与录音彻底解耦”反而失效。
-- **CoreAudio 红线核对**：方案 A 仅在配置页使用 `WKWebView`，不启用任何浏览器媒体采集或 Apple VPIO，不触碰 `AGENTS.md` 中的 CoreAudio Process Tap 红线；音频回调仍在独立的 Rust 实时线程与无锁 `ringbuf` 中运行，不被主线程 UI 事件循环阻塞。
+| 类别 | 明确状态 | 具体证据 |
+| --- | --- | --- |
+| **macOS 运行与性能** | **已在本机实测验证** | `rustc 1.100.1` 编译通过；原生托盘、`● REC` 菜单栏文字、原生设置窗冷开 20.23 ms、真实点击保存 `config.json`、单 `.app` TCC 身份、5 轮 30s 空载 110.69 MB（0 辅助进程）。 |
+| **Windows 后端源码与依赖图** | **已做源码与 CI 核查** | `crates/nsh-platform-windows/src/` 含完整原生 Win32 + Direct2D + DirectWrite 实现（`tray.rs` 594 行、`login_item.rs` 550 行、`text_input.rs` 5,972 行、`richedit.rs` 2,523 行、`app_window.rs` 3,424 行、`window.rs` 3,812 行、`app.rs` 1,210 行、`access.rs` 1,410 行）。`tray.rs` 已实现 `Shell_NotifyIconW`（`NOTIFYICON_VERSION_4`）、Explorer 重启重建（`TaskbarCreated`）、每显示器 DPI 图标缩放、深浅色任务栏着墨与单元测试；`app.rs` 实现了无可见窗口时的 `release_process_memory()`（`HeapCompact` + 清空 Working Set）。仓库配置了 `windows-latest` CI（`.github/workflows/windows.yml`、`package.yml`，注：编译 `windows` crate 绑定需 `RUST_MIN_STACK=268435456`）；`cargo metadata --filter-platform x86_64-pc-windows-msvc` 解析 262 个 crate 全部通过且零 GPL/LGPL/MPL-2.0。 |
+| **Windows 真机运行与打包** | **尚未实测（待证）** | 本机为 macOS，未在真机 Windows 10/11 编译或运行 `proto-nsh`。Windows 下托盘常驻内存、中文 IME 输入稳定性、高 DPI 表单渲染、与 `wasapi-rs` Process Loopback 同进程共存以及 MSIX/非商店直装包分发（`nsh package --target windows` 默认输出 MSIX 与 `.zip`，不像 Tauri 原生输出 NSIS/MSI 安装器）均需在 Windows 实机补验。 |
+| **项目成熟度与维护风险** | **源码与 crates.io 核查** | `nsh-core` 首次发布于 **2026-10-17**，当前版本 `0.9.0`（累计 146k 下载，`nsh-platform-macos` 39.8k，`nsh-platform-windows` 31.0k），要求 Rust `1.97+` 与 `edition = "2024"`。处于 pre-1.0 快速迭代期，采用它必须在 `Cargo.lock` 锁版本并把 UI 层收敛在极薄的单一 crate 内。 |
 
-### Windows（10 / 11）
+### 方案 C+（纯 Rust 托盘 + 按需 `127.0.0.1` 临时浏览器配置页）设计评估
 
-- **方案 A**：Tauri 2 复用系统预装的 WebView2 Runtime，安装包不内置 Chromium，预计 NSIS / MSI 安装包仅约 6 至 9 MB。托盘通过 `tray-icon` 调用原生 `Shell_NotifyIconW`，支持左键/右键菜单与状态提示；Windows 下关闭销毁 `WebviewWindow` 时，WebView2 子进程会彻底退出，不存在 macOS 上 `WebKit.GPU` / `WebKit.Networking` 常驻现象。进程内直接驱动二期 `wasapi-rs` Process Loopback 与 `cpal` 麦克风采集，无需跨进程传递状态或实现 Windows Named Pipe。
-- **方案 B**：必须把 `apps/recorder/src/cli.rs` 的 Unix Socket 控制面重写为跨平台抽象（Windows Named Pipe + 当前用户安全描述符 DACL 防止同机低权限进程注入），额外处理安装升级时的后台进程锁文件占用（Windows 无法覆盖运行中的 `.exe`）与双可执行文件的代码签名信任。
+方案 C+ 直接复用已实测的 `tao 0.38` + `tray-icon 0.28` + `muda 0.22` + 同进程 `heard_recorder`（实测 58.62 MB RSS / 16.00 MB Footprint / 1.8M 原型包 / 100% 宽松许可证），把低频配置界面改为按需短生命周期本地网页：
 
----
-
-## 6. 依赖许可证审计
-
-使用 `cargo metadata --format-version 1 --filter-platform <target>` 对 macOS (`aarch64-apple-darwin`) 与 Windows (`x86_64-pc-windows-msvc`) 双目标做了全传递依赖审计：
-
-| 候选目标 | macOS crate 总数 | Windows crate 总数 | GPL / LGPL 传染性依赖 | `MPL-2.0` 依赖明细 |
-| --- | --- | --- | --- | --- |
-| 现有 `heard-recorder` | 180（全平台图） | 同左 | **0**（`r-efi` 为 `MIT OR Apache-2.0 OR LGPL-2.1-or-later`，按 MIT/Apache-2.0 使用） | 0 |
-| 方案 A (`proto-tauri-embedded`) | 302 | 297 | **0** | 5 个：`cssparser 0.38.0`、`cssparser-macros 0.7.1`、`dtoa-short 0.3.5`、`selectors 0.41.0`（均仅限构建期 proc-macro），`option-ext 0.2.0`（运行期，来自 `dirs-sys`） |
-| 方案 B (`proto-tauri-ipc`) | 244 | 251 | **0** | 同方案 A（5 个） |
-| 方案 C (`proto-native-tray`) | 163 | 140 | **0** | **0**（全栈纯 MIT / Apache-2.0 / BSD / Zlib / Unicode-3.0） |
-
-核心直接依赖许可证核对：`tauri 2.13`（MIT OR Apache-2.0）、`wry 0.58`（MIT OR Apache-2.0）、`tao 0.38`（Apache-2.0）、`tray-icon 0.28`（MIT OR Apache-2.0）、`muda 0.22`（MIT OR Apache-2.0）。所有前端静态资源为自写纯 HTML/CSS/JS，零 npm 第三方运行时依赖。
+1. 用户点击托盘 **Settings...** 时，进程内用标准库 `std::net::TcpListener` 绑定 `127.0.0.1:0`（零额外 Web 框架依赖），生成 256-bit 随机一次性会话令牌，唤起系统默认浏览器打开 `http://127.0.0.1:<port>/?token=<hex>`。
+2. 表单提交强制校验 `Host` 仅限回环地址 + 令牌匹配 + `POST` 同源头，防止局域网或恶意网页跨站篡改 `server_url` / `auth_token`；保存后或无操作 10 分钟自动关闭监听套接字。
+3. **优势**：内存与包体双项最低、零 WebView、零 pre-1.0 UI 框架依赖风险、macOS 与 Windows 行为几乎一致且与 `apps/server` 极薄 Web 管理台风格统一。
+4. **不足**：设置页打开在浏览器标签中而非独立桌面窗口；macOS 打包（`.app` / DMG / 公证）与 Windows 安装包（NSIS / WiX）需自行维护脚本。
 
 ---
 
-## 7. Issue #9 生产落地前需注意的代码结构改动
+## 6. 依赖许可证全量审计
 
-若方案 A 获批，Issue #9 实施前需在 `apps/recorder` 做一次小范围解耦：
+使用 `cargo metadata --format-version 1 --filter-platform <target>` 对 macOS (`aarch64-apple-darwin`) 与 Windows (`x86_64-pc-windows-msvc`) 双目标完成全传递依赖审计：
 
-1. 当前 `ActiveDaemonCapture`、`UploaderHandle` 与 `cmd_daemon_platform` 主循环位于 `apps/recorder/src/main.rs`，尚未暴露给库调用方。需将其抽离为 `heard_recorder::runtime::RecorderRuntime`（或 `DaemonHandle`），提供无阻塞的 `start` / `stop` / `status` / `reload_config` / `shutdown` 句柄。
-2. 保留 `apps/recorder` 纯命令行二进制（供服务器或无桌面环境使用），桌面壳放在独立 crate（例如 `apps/recorder-desktop` 或 workspace 子包）中引用 `heard_recorder` 库，不污染无头 CLI 的依赖树与 3.7 MB 体积。
-3. 桌面壳内嵌运行 `RecorderRuntime` 时继续绑定 `control.sock`，确保现有 `heard-recorder status / start / stop` CLI 命令无缝复用。
+| 候选方案 | macOS crate 数 | Windows crate 数 | GPL / LGPL | `MPL-2.0` 明细 | QuickJS / WebView / wgpu |
+| --- | --- | --- | --- | --- | --- |
+| 现有 `heard-recorder` | 180（全图） | 同左 | **0**（`r-efi` 按 MIT/Apache-2.0 使用） | 0 | 无 |
+| 方案 A (`proto-tauri-embedded`) | 302 | 297 | **0** | 5 个（4 个构建期 proc-macro：`cssparser`、`cssparser-macros`、`dtoa-short`、`selectors`；1 个运行期：`option-ext 0.2.0`） | 系统 WKWebView / WebView2 |
+| 方案 B (`proto-tauri-ipc`) | 244 | 251 | **0** | 同方案 A（5 个） | 系统 WKWebView / WebView2 |
+| 方案 C / C+ (`proto-native-tray`) | 163 | 140 | **0** | **0**（100% MIT / Apache-2.0 / BSD / Zlib / Unicode-3.0） | 无 |
+| 方案 D (`proto-nsh`, `default-features = false`) | 278 | 262 | **0** | **0**（100% MIT / Apache-2.0 / BSD / Zlib / Unicode-3.0） | **无**（已验证无 `quickjs`、`nsh-js`、`webkit`、`webview`、`wgpu`、`naga`） |
 
 ---
 
-## 8. 需操作者确认的拍板问题
+## 7. Issue #9 生产落地前置改动（适用方案 A / C+ / D）
 
-请在启动 Issue #9 前确认以下 3 个问题：
+无论最终选定方案 A、C+ 或 D，Issue #9 正式编码前都需在 `apps/recorder` 做一次轻量解耦：
 
-1. **最终架构方向**：是否批准 **方案 A（Tauri 2 单进程内嵌 `heard_recorder` + `destroy-on-close` 懒加载纯 HTML 配置页）**？如果希望彻底消除 macOS 上 ~45.8 MB 的 WebKit XPC 残留进程，是否改为 **方案 C（纯原生托盘 + 临时本地浏览器/独立配置子进程）**？
-2. **120 MB 内存门禁口径**：是否确认门禁按“应用自身进程 `ps -o rss=`（方案 A 实测 106.94 MB，私有物理内存 30.30 MB）”验收，接受 macOS 系统级 `WebKit.GPU` / `WebKit.Networking` XPC 缓存？
-3. **`MPL-2.0` 传递依赖放行**：是否允许 Tauri 2 携带的 4 个构建期 `MPL-2.0` crate 与 1 个运行期 `option-ext 0.2.0`（`MPL-2.0`，未修改源码，无 GPL/LGPL 传染性）？若坚持运行期零 `MPL-2.0`，需改选方案 C。
+1. 将当前位于 `apps/recorder/src/main.rs` 中的 `ActiveDaemonCapture`、`UploaderHandle` 与 `cmd_daemon_platform` 抽离为 `heard_recorder::runtime::RecorderRuntime`，暴露非阻塞 `start` / `stop` / `status` / `reload_config` / `shutdown` 句柄。
+2. 保留 `apps/recorder` 纯命令行二进制（3.7M，供无桌面环境使用）；桌面端壳放在独立 workspace 子包（如 `apps/recorder-desktop`）中依赖 `heard_recorder` 库，不污染无头 CLI 的依赖树。
+3. 桌面壳内嵌 `RecorderRuntime` 时继续绑定 `control.sock`，保持现有 `heard-recorder status / start / stop` 与 MCP 控录无缝兼容。
+
+---
+
+## 8. 需操作者拍板的最终确认项
+
+请在启动 Issue #9 前从以下三条路线中拍板其一：
+
+1. **路线 1（原生桌面窗首选，推荐）：方案 D（`longbridge/nsh` 0.9.0 纯 Rust，`default-features = false`）**
+   - 获得：独立原生窗口、20 ms 冷开、110.69 MB 全系统总 RSS（0 辅助进程）、菜单栏原生彩色 `● REC`、100% 纯宽松许可证（零 `MPL-2.0`）。
+   - 接受：13 至 14.5M 包体、锁定 pre-1.0 依赖版本，并在 Issue #9 合入前补跑一次 Windows 实机冒烟验证（含中文输入、托盘与安装包）。
+2. **路线 2（极简零风险首选）：方案 C+（`tao` + `tray-icon` + `muda` + 按需 `127.0.0.1` 一次性令牌浏览器设置页）**
+   - 获得：58.62 MB 最低 RSS（16 MB 物理内存）、~3.5M 最小包体、100% 纯宽松许可证、macOS/Windows 成熟底层 crate 零框架演进风险。
+   - 接受：点击“设置”会在默认浏览器打开本地页面，而非独立桌面窗口。
+3. **路线 3（成熟打包工具链兜底）：方案 A（Tauri 2 内嵌 + `destroy-on-close` + 纯 HTML 配置页）**
+   - 获得：最成熟的跨平台打包（DMG + NSIS/MSI）与独立设置窗口。
+   - 接受：放行 5 个 `MPL-2.0` 传递依赖（含 1 个运行期 `option-ext`），并按“应用自身进程 RSS <= 120 MB”验收门禁（接受 macOS 保留 ~40 至 46 MB WebKit XPC 辅助进程）。
