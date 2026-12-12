@@ -7,7 +7,7 @@ use crate::meta::{
     IngestMeta, SealedSessionMetaParams, format_rfc3339_utc, hex_encode_lower, now_utc,
     parse_strict_rfc3339, sync_dir, write_atomic_file,
 };
-use crate::outbox::UploadState;
+use crate::outbox::{OutboxSessionLock, UploadState};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -81,6 +81,7 @@ pub fn encode_stereo_pcm16_wav_header(sample_rate_hz: u32, data_bytes: u32) -> [
     hdr
 }
 
+#[derive(Debug)]
 pub struct StagingLock {
     _file: File,
 }
@@ -185,6 +186,53 @@ pub struct SealedSession {
     pub chunks_merged: usize,
 }
 
+/// A finalized staging session whose active chunk WAV and `session.json` have
+/// already been flushed to disk, ready to be compressed and atomically
+/// published into `outbox/` on a background thread while keeping `StagingLock`
+/// held so concurrent crash recovery skips it.
+#[derive(Debug)]
+pub struct StagedSessionForSeal {
+    data_dir: PathBuf,
+    staging_dir: PathBuf,
+    _lock: StagingLock,
+    state: StagingSessionState,
+    ended_at: OffsetDateTime,
+}
+
+impl StagedSessionForSeal {
+    pub fn session_client_id(&self) -> &str {
+        &self.state.session_client_id
+    }
+
+    pub fn audio_codec(&self) -> AudioCodec {
+        self.state.audio_codec
+    }
+
+    pub fn seal(self) -> Result<Option<SealedSession>> {
+        let outbox_dir_root = outbox_root(&self.data_dir);
+        let Some(_outbox_lock) =
+            OutboxSessionLock::try_acquire_session(&outbox_dir_root, &self.state.session_client_id)?
+        else {
+            bail!(
+                "outbox session {} is currently locked; preserving staging dir",
+                self.state.session_client_id
+            );
+        };
+
+        let sealed = seal_staging_dir_locked_with_wav_cap(
+            &self.data_dir,
+            &self.staging_dir,
+            &self.state,
+            self.ended_at,
+            MAX_RIFF_PCM_BYTES,
+            false,
+        )?;
+
+        remove_staging_dir_safely(&self.staging_dir);
+        Ok(sealed)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct RecoveryReport {
     pub recovered: Vec<SealedSession>,
@@ -212,6 +260,12 @@ pub struct ChunkedSessionWriter {
 
 impl ChunkedSessionWriter {
     pub fn create(cfg: ChunkedSessionConfig) -> Result<Self> {
+        if Uuid::parse_str(&cfg.session_client_id).is_err() {
+            bail!(
+                "session_client_id must be a valid UUID (got {:?})",
+                cfg.session_client_id
+            );
+        }
         if cfg.sample_rate_hz < 8_000 {
             bail!(
                 "sample_rate_hz must be >= 8000 for chunked recording (got {})",
@@ -343,7 +397,12 @@ impl ChunkedSessionWriter {
         Ok(())
     }
 
-    pub fn finish_and_seal(mut self) -> Result<Option<SealedSession>> {
+    /// Finalizes the active WAV chunk and `session.json` in a few milliseconds
+    /// without running final WAV merge or Ogg Opus compression yet.
+    ///
+    /// The returned [`StagedSessionForSeal`] retains the exclusive
+    /// [`StagingLock`] until [`StagedSessionForSeal::seal`] finishes.
+    pub fn finish_staging_for_seal(mut self) -> Result<StagedSessionForSeal> {
         let current_name = chunk_file_name(self.active_chunk_index);
         if let Some(writer) = self.active_writer.take() {
             if self.active_chunk_frames > 0 {
@@ -359,19 +418,22 @@ impl ChunkedSessionWriter {
             }
         }
 
+        let ended_at = now_utc();
         self.state.active_chunk = None;
-        self.state.last_updated_at = format_rfc3339_utc(now_utc())?;
+        self.state.last_updated_at = format_rfc3339_utc(ended_at)?;
         persist_session_state(&self.staging_dir, &self.state)?;
 
-        let sealed = seal_staging_dir_locked(
-            &self.data_dir,
-            &self.staging_dir,
-            &self.state,
-            now_utc(),
-        )?;
+        Ok(StagedSessionForSeal {
+            data_dir: self.data_dir,
+            staging_dir: self.staging_dir,
+            _lock: self._lock,
+            state: self.state,
+            ended_at,
+        })
+    }
 
-        remove_staging_dir_safely(&self.staging_dir);
-        Ok(sealed)
+    pub fn finish_and_seal(self) -> Result<Option<SealedSession>> {
+        self.finish_staging_for_seal()?.seal()
     }
 
     pub fn finalize_best_effort(mut self) {
@@ -776,27 +838,33 @@ fn cleanup_orphaned_tmp_outbox_dirs(data_dir: &Path) -> usize {
     removed
 }
 
-fn seal_staging_dir_locked(
+fn seal_staging_dir_locked_with_wav_cap(
     data_dir: &Path,
     staging_dir: &Path,
     state: &StagingSessionState,
     ended_at: OffsetDateTime,
+    max_wav_pcm_bytes: u64,
+    allow_overflow_upgrade_to_opus: bool,
 ) -> Result<Option<SealedSession>> {
     static SEAL_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     let chunk_paths = list_sorted_chunk_files(staging_dir)?;
-    let mut raw_spans = Vec::new();
+    let mut spans = Vec::new();
+    let mut total_data_bytes = 0u64;
     for path in chunk_paths {
         if let Some(span) = inspect_wav_chunk(&path)? {
-            raw_spans.push(span);
+            total_data_bytes = total_data_bytes
+                .checked_add(span.data_bytes)
+                .context("total staged PCM byte count overflow")?;
+            spans.push(span);
         }
     }
 
-    if raw_spans.is_empty() {
+    if total_data_bytes == 0 || spans.is_empty() {
         return Ok(None);
     }
 
-    let distinct_rates: BTreeSet<u32> = raw_spans.iter().map(|s| s.sample_rate_hz).collect();
+    let distinct_rates: BTreeSet<u32> = spans.iter().map(|s| s.sample_rate_hz).collect();
     if distinct_rates.len() > 1 {
         bail!(
             "conflicting WAV chunk sample rates in staging session {}: {:?}; preserving staging dir",
@@ -807,7 +875,7 @@ fn seal_staging_dir_locked(
     let sample_rate_hz = *distinct_rates
         .iter()
         .next()
-        .expect("non-empty raw_spans has a sample rate");
+        .expect("non-empty spans has a sample rate");
     if state.sample_rate_hz != sample_rate_hz {
         eprintln!(
             "recovery: warning: staging session {} session.json sample_rate_hz={} disagreed with WAV chunk headers ({}Hz); using WAV header rate",
@@ -815,28 +883,22 @@ fn seal_staging_dir_locked(
         );
     }
 
-    let mut spans = Vec::new();
-    let mut total_data_bytes = 0u64;
-    for mut span in raw_spans {
-        if state.audio_codec == AudioCodec::Wav {
-            let remaining_cap = MAX_RIFF_PCM_BYTES.saturating_sub(total_data_bytes);
-            if remaining_cap < STEREO_I16_FRAME_BYTES {
-                break;
-            }
-            if span.data_bytes > remaining_cap {
-                span.data_bytes =
-                    (remaining_cap / STEREO_I16_FRAME_BYTES) * STEREO_I16_FRAME_BYTES;
-            }
+    let mut effective_codec = state.audio_codec;
+    if effective_codec == AudioCodec::Wav && total_data_bytes > max_wav_pcm_bytes {
+        if allow_overflow_upgrade_to_opus {
+            eprintln!(
+                "recovery: warning: reconstructed staging session {} has {} PCM bytes (> {} byte WAV RIFF cap); upgrading recovery codec to ogg_opus to avoid truncation",
+                state.session_client_id, total_data_bytes, max_wav_pcm_bytes
+            );
+            effective_codec = AudioCodec::OggOpus;
+        } else {
+            bail!(
+                "staging session {} has {} PCM bytes exceeding WAV RIFF cap ({} bytes); refusing to truncate and preserving staging dir",
+                state.session_client_id,
+                total_data_bytes,
+                max_wav_pcm_bytes
+            );
         }
-        if span.data_bytes == 0 {
-            continue;
-        }
-        total_data_bytes += span.data_bytes;
-        spans.push(span);
-    }
-
-    if total_data_bytes == 0 || spans.is_empty() {
-        return Ok(None);
     }
 
     let outbox_dir_root = outbox_root(data_dir);
@@ -882,10 +944,10 @@ fn seal_staging_dir_locked(
     fs::create_dir_all(&tmp_dir)
         .with_context(|| format!("failed to create temp outbox dir {}", tmp_dir.display()))?;
 
-    let out_audio_file_name = audio_file_name(state.audio_codec);
+    let out_audio_file_name = audio_file_name(effective_codec);
     let publish_res = (|| -> Result<SealedSession> {
         let tmp_audio_path = tmp_dir.join(out_audio_file_name);
-        let sha256 = match state.audio_codec {
+        let sha256 = match effective_codec {
             AudioCodec::Wav => {
                 stream_seal_wav(&tmp_audio_path, sample_rate_hz, total_data_bytes, &spans)?
             }
@@ -909,7 +971,7 @@ fn seal_staging_dir_locked(
             session_client_id: state.session_client_id.clone(),
             source_app: state.source_app.clone(),
             sample_rate_hz,
-            codec: state.audio_codec,
+            codec: effective_codec,
             started_at: started_dt,
             ended_at: final_ended,
             duration_ms,
@@ -1100,11 +1162,23 @@ fn recover_single_staging_session(
     session_dir: &Path,
     dir_name: &str,
 ) -> Result<SingleRecoveryOutcome> {
+    if Uuid::parse_str(dir_name).is_err() {
+        bail!(
+            "staging directory {:?} is not a valid UUID session_client_id; preserving",
+            dir_name
+        );
+    }
+
     let Some(_lock) = StagingLock::try_acquire(session_dir)? else {
         return Ok(SingleRecoveryOutcome::SkippedActive);
     };
 
     let outbox_dir_root = outbox_root(data_dir);
+    let Some(_outbox_lock) = OutboxSessionLock::try_acquire_session(&outbox_dir_root, dir_name)?
+    else {
+        return Ok(SingleRecoveryOutcome::SkippedActive);
+    };
+
     let cleaned_tmps = cleanup_tmp_outbox_dirs_for_session(&outbox_dir_root, dir_name);
 
     let mut quarantined = 0usize;
@@ -1128,10 +1202,17 @@ fn recover_single_staging_session(
         }
     }
 
-    let state = load_or_reconstruct_staging_state(data_dir, session_dir, dir_name)?;
+    let (state, reconstructed) = load_or_reconstruct_staging_state(data_dir, session_dir, dir_name)?;
     let ended_at = parse_strict_rfc3339(&state.last_updated_at).unwrap_or_else(|_| now_utc());
 
-    match seal_staging_dir_locked(data_dir, session_dir, &state, ended_at)? {
+    match seal_staging_dir_locked_with_wav_cap(
+        data_dir,
+        session_dir,
+        &state,
+        ended_at,
+        MAX_RIFF_PCM_BYTES,
+        reconstructed,
+    )? {
         Some(sealed) => {
             remove_staging_dir_safely(session_dir);
             Ok(SingleRecoveryOutcome::Recovered {
@@ -1234,12 +1315,19 @@ fn load_or_reconstruct_staging_state(
     data_dir: &Path,
     session_dir: &Path,
     dir_name: &str,
-) -> Result<StagingSessionState> {
+) -> Result<(StagingSessionState, bool)> {
     let state_path = session_dir.join(SESSION_STATE_FILE);
     if let Ok(bytes) = fs::read(&state_path)
         && let Ok(parsed) = serde_json::from_slice::<StagingSessionState>(&bytes)
     {
-        return Ok(parsed);
+        if parsed.session_client_id != dir_name {
+            bail!(
+                "staging session.json session_client_id {:?} does not match staging directory {:?}; preserving",
+                parsed.session_client_id,
+                dir_name
+            );
+        }
+        return Ok((parsed, false));
     }
 
     let chunks = list_sorted_chunk_files(session_dir)?;
@@ -1280,11 +1368,7 @@ fn load_or_reconstruct_staging_state(
 
     let started_str = format_rfc3339_utc(started_dt)?;
     let ended_str = format_rfc3339_utc(ended_dt)?;
-    let session_client_id = if Uuid::parse_str(dir_name).is_ok() {
-        dir_name.to_owned()
-    } else {
-        Uuid::new_v4().to_string()
-    };
+    let session_client_id = dir_name.to_owned();
 
     if total_frames > 0 {
         eprintln!(
@@ -1296,20 +1380,23 @@ fn load_or_reconstruct_staging_state(
         .map(|cfg| cfg.audio_codec)
         .unwrap_or_default();
 
-    Ok(StagingSessionState {
-        session_client_id,
-        source_app: "unknown".to_owned(),
-        sample_rate_hz: effective_rate,
-        chunk_secs: DEFAULT_CHUNK_SECS,
-        audio_codec: fallback_codec,
-        started_at: started_str,
-        last_updated_at: ended_str,
-        finalized_chunks: Vec::new(),
-        active_chunk: None,
-        total_finalized_frames: 0,
-        title_hint: None,
-        tags: Vec::new(),
-    })
+    Ok((
+        StagingSessionState {
+            session_client_id,
+            source_app: "unknown".to_owned(),
+            sample_rate_hz: effective_rate,
+            chunk_secs: DEFAULT_CHUNK_SECS,
+            audio_codec: fallback_codec,
+            started_at: started_str,
+            last_updated_at: ended_str,
+            finalized_chunks: Vec::new(),
+            active_chunk: None,
+            total_finalized_frames: 0,
+            title_hint: None,
+            tags: Vec::new(),
+        },
+        true,
+    ))
 }
 
 #[cfg(test)]
@@ -1912,6 +1999,200 @@ mod tests {
         assert_eq!(report3.recovered.len(), 1);
         assert!(outbox_root(&data_dir).join(&sid).join("audio.ogg").is_file());
         assert!(!outbox_root(&data_dir).join(&sid).join("audio.wav").exists());
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn recovery_upgrades_reconstructed_overflow_to_ogg_opus_and_preserves_explicit_wav_overflow() {
+        let data_dir = temp_data_dir("wav-cap-overflow");
+        let sample_rate = 16_000u32;
+        let frames = 2_000usize; // 8,000 PCM bytes (> small synthetic 1,024-byte cap)
+
+        // Case 1: Reconstructed state (missing session.json, fallback codec = Wav) exceeding WAV cap
+        // must upgrade to OggOpus and preserve 100% of frames without truncation.
+        let sid_reconstructed = Uuid::new_v4().to_string();
+        let stage_reconstructed = staging_root(&data_dir).join(&sid_reconstructed);
+        fs::create_dir_all(&stage_reconstructed).unwrap();
+        write_test_chunk(
+            &stage_reconstructed.join("chunk_000000.wav"),
+            sample_rate,
+            frames,
+        );
+        let (reconstructed_state, was_reconstructed) =
+            load_or_reconstruct_staging_state(&data_dir, &stage_reconstructed, &sid_reconstructed)
+                .unwrap();
+        assert!(was_reconstructed);
+        assert_eq!(reconstructed_state.audio_codec, AudioCodec::Wav);
+
+        let sealed = seal_staging_dir_locked_with_wav_cap(
+            &data_dir,
+            &stage_reconstructed,
+            &reconstructed_state,
+            now_utc(),
+            1_024,
+            true,
+        )
+        .unwrap()
+        .expect("reconstructed overflow should upgrade to Ogg Opus");
+        assert_eq!(sealed.meta.codec.as_deref(), Some("ogg_opus"));
+        assert_eq!(sealed.frames_written, frames as u64);
+        assert_eq!(
+            sealed.audio_path.file_name().and_then(|n| n.to_str()),
+            Some("audio.ogg")
+        );
+        validate_ogg_opus_file(&sealed.audio_path).unwrap();
+
+        // Case 2: Explicit Wav state exceeding WAV cap must return Err and NOT truncate/publish.
+        let sid_explicit = Uuid::new_v4().to_string();
+        let stage_explicit =
+            seed_staging_session(&data_dir, &sid_explicit, sample_rate, frames, None);
+        let (explicit_state, was_reconstructed_2) =
+            load_or_reconstruct_staging_state(&data_dir, &stage_explicit, &sid_explicit).unwrap();
+        assert!(!was_reconstructed_2);
+        let err = seal_staging_dir_locked_with_wav_cap(
+            &data_dir,
+            &stage_explicit,
+            &explicit_state,
+            now_utc(),
+            1_024,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("exceeding WAV RIFF cap"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            stage_explicit.exists(),
+            "explicit WAV overflow must preserve staging dir"
+        );
+        assert!(
+            !outbox_root(&data_dir).join(&sid_explicit).exists(),
+            "explicit WAV overflow must not publish truncated outbox"
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn recovery_skips_session_when_outbox_upload_lock_is_held() {
+        let data_dir = temp_data_dir("outbox-lock-race");
+        let sid = Uuid::new_v4().to_string();
+        let stage_dir = seed_staging_session(&data_dir, &sid, 16_000, 1_600, None);
+
+        // Seed an existing (even corrupt) outbox dir for the same session and hold its
+        // external OutboxSessionLock as an active uploader would.
+        let ob_root = outbox_root(&data_dir);
+        let ob_dir = ob_root.join(&sid);
+        fs::create_dir_all(&ob_dir).unwrap();
+        fs::write(ob_dir.join("audio.wav"), b"corrupt-in-flight").unwrap();
+        fs::write(ob_dir.join("meta.json"), b"{}").unwrap();
+
+        let upload_lock = OutboxSessionLock::try_acquire(&ob_dir)
+            .unwrap()
+            .expect("uploader lock must acquire");
+
+        let report = recover_incomplete_sessions(&data_dir).unwrap();
+        assert_eq!(report.skipped_active, 1);
+        assert_eq!(report.quarantined_corrupt_outbox, 0);
+        assert!(report.recovered.is_empty());
+        assert!(stage_dir.exists(), "staging must wait while upload lock is held");
+        assert!(
+            ob_dir.join("audio.wav").is_file(),
+            "in-flight outbox dir must not be quarantined while locked by uploader"
+        );
+
+        drop(upload_lock);
+
+        let report2 = recover_incomplete_sessions(&data_dir).unwrap();
+        assert_eq!(report2.quarantined_corrupt_outbox, 1);
+        assert_eq!(report2.recovered.len(), 1);
+        assert!(!stage_dir.exists());
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn recovery_rejects_mismatched_session_json_id_and_non_uuid_dir_preserving_staging() {
+        let data_dir = temp_data_dir("mismatched-sid");
+        let dir_sid = Uuid::new_v4().to_string();
+        let victim_sid = Uuid::new_v4().to_string();
+
+        // Seed valid victim outbox entry that must not be touched by mismatched staging.
+        let victim_stage = seed_staging_session(&data_dir, &victim_sid, 16_000, 1_600, None);
+        let r0 = recover_incomplete_sessions(&data_dir).unwrap();
+        assert_eq!(r0.recovered.len(), 1);
+        assert!(!victim_stage.exists());
+        let victim_sha = r0.recovered[0].meta.sha256.clone();
+
+        // Create staging/<dir_sid> whose session.json claims victim_sid.
+        let spoof_stage = staging_root(&data_dir).join(&dir_sid);
+        fs::create_dir_all(&spoof_stage).unwrap();
+        write_test_chunk(&spoof_stage.join("chunk_000000.wav"), 16_000, 800);
+        let now_str = format_rfc3339_utc(now_utc()).unwrap();
+        let spoof_state = StagingSessionState {
+            session_client_id: victim_sid.clone(),
+            source_app: "zoom".to_owned(),
+            sample_rate_hz: 16_000,
+            chunk_secs: 60,
+            audio_codec: AudioCodec::OggOpus,
+            started_at: now_str.clone(),
+            last_updated_at: now_str,
+            finalized_chunks: vec!["chunk_000000.wav".to_owned()],
+            active_chunk: None,
+            total_finalized_frames: 800,
+            title_hint: None,
+            tags: vec![],
+        };
+        persist_session_state(&spoof_stage, &spoof_state).unwrap();
+
+        // Also create a non-UUID staging directory.
+        let non_uuid_stage = staging_root(&data_dir).join("not-a-uuid-dir");
+        fs::create_dir_all(&non_uuid_stage).unwrap();
+        write_test_chunk(&non_uuid_stage.join("chunk_000000.wav"), 16_000, 400);
+
+        let report = recover_incomplete_sessions(&data_dir).unwrap();
+        assert_eq!(report.recovered.len(), 0);
+        assert_eq!(report.errors.len(), 2);
+        assert!(spoof_stage.exists(), "mismatched staging dir must be preserved");
+        assert!(
+            non_uuid_stage.exists(),
+            "non-UUID staging dir must be preserved"
+        );
+        assert_eq!(
+            compute_file_sha256(&outbox_root(&data_dir).join(&victim_sid).join("audio.wav")),
+            victim_sha,
+            "victim outbox entry must remain untouched"
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn deferred_staging_finalize_holds_lock_against_recovery_until_background_seal_completes() {
+        let data_dir = temp_data_dir("deferred-seal");
+        let mut cfg = ChunkedSessionConfig::new(data_dir.clone(), "zoom", 16_000, 60);
+        cfg.audio_codec = AudioCodec::OggOpus;
+        let sid = cfg.session_client_id.clone();
+
+        let mut writer = ChunkedSessionWriter::create(cfg).unwrap();
+        for i in 0..8_000i16 {
+            writer.write_frame(i, -i).unwrap();
+        }
+        let staged = writer.finish_staging_for_seal().unwrap();
+        assert_eq!(staged.session_client_id(), sid);
+
+        // Concurrent recovery must skip this session while StagedSessionForSeal owns StagingLock.
+        let r_during = recover_incomplete_sessions(&data_dir).unwrap();
+        assert_eq!(r_during.skipped_active, 1);
+        assert!(r_during.recovered.is_empty());
+
+        let sealed = staged.seal().unwrap().expect("background seal must succeed");
+        assert_eq!(sealed.session_client_id, sid);
+        assert_eq!(sealed.meta.codec.as_deref(), Some("ogg_opus"));
+        assert!(!staging_root(&data_dir).join(&sid).exists());
+        validate_ogg_opus_file(&sealed.audio_path).unwrap();
 
         let _ = fs::remove_dir_all(&data_dir);
     }

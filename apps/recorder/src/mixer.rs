@@ -2,6 +2,7 @@ use crate::capture::SampleConsumer;
 use crate::capture::resampler::{MonoResampler, sanitize_sample};
 use crate::chunker::{
     ChunkedSessionConfig, ChunkedSessionWriter, RiffCapacityLimitError, SealedSession,
+    StagedSessionForSeal,
 };
 use crate::cli::AudioCodec;
 use crate::meta::now_utc;
@@ -52,7 +53,7 @@ impl MixerConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct MixerStats {
     pub frames_written: u64,
     pub preroll_frames_flushed: u64,
@@ -64,6 +65,7 @@ pub struct MixerStats {
     pub wall_clock_zero_filled_frames: u64,
     pub wall_clock_reanchors: u64,
     pub sealed_session: Option<SealedSession>,
+    pub pending_seal: Option<StagedSessionForSeal>,
 }
 
 #[derive(Debug, Clone)]
@@ -302,6 +304,7 @@ enum MixerControlMsg {
 
 pub struct AudioMixerHandle {
     stop_flag: Arc<AtomicBool>,
+    defer_seal: Arc<AtomicBool>,
     frames_written_live: Arc<AtomicU64>,
     ctrl_tx: SyncSender<MixerControlMsg>,
     join_handle: Option<JoinHandle<Result<MixerStats>>>,
@@ -373,6 +376,8 @@ impl AudioMixerHandle {
     ) -> Result<Self> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_thread = Arc::clone(&stop_flag);
+        let defer_seal = Arc::new(AtomicBool::new(false));
+        let defer_seal_thread = Arc::clone(&defer_seal);
         let frames_written_live = Arc::new(AtomicU64::new(0));
         let frames_written_thread = Arc::clone(&frames_written_live);
         let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(CONTROL_CHANNEL_CAPACITY);
@@ -386,6 +391,7 @@ impl AudioMixerHandle {
                     capture_armed: &capture_armed,
                     ctrl_rx,
                     stop_flag: &stop_flag_thread,
+                    defer_seal: Some(&defer_seal_thread),
                     frames_written_live: Some(&frames_written_thread),
                     max_frames,
                 };
@@ -395,6 +401,7 @@ impl AudioMixerHandle {
 
         Ok(Self {
             stop_flag,
+            defer_seal,
             frames_written_live,
             ctrl_tx,
             join_handle: Some(join_handle),
@@ -495,6 +502,15 @@ impl AudioMixerHandle {
         handle
             .join()
             .map_err(|_| anyhow::anyhow!("AudioMixerWriter thread panicked"))?
+    }
+
+    /// Stops the mixer thread and finalizes only the active staging chunk WAV
+    /// and `session.json`, returning [`MixerStats::pending_seal`] so heavy
+    /// WAV merge or Ogg Opus compression can run on a background thread without
+    /// blocking the daemon control loop or standby pre-roll restart.
+    pub fn stop_and_join_deferred(self) -> Result<MixerStats> {
+        self.defer_seal.store(true, Ordering::Release);
+        self.stop_and_join()
     }
 }
 
@@ -759,6 +775,7 @@ impl<'a> MixerState<'a> {
         self,
         wall_clock_zero_filled_frames: u64,
         wall_clock_reanchors: u64,
+        defer_seal: bool,
     ) -> Result<MixerStats> {
         match self.sink {
             MixerSink::Recording(RecordingSink::SingleFile(writer)) => {
@@ -776,25 +793,46 @@ impl<'a> MixerState<'a> {
                     wall_clock_zero_filled_frames,
                     wall_clock_reanchors,
                     sealed_session: None,
+                    pending_seal: None,
                 })
             }
             MixerSink::Recording(RecordingSink::Chunked(chunker)) => {
-                let sealed = chunker
-                    .finish_and_seal()
-                    .context("failed to seal chunked recording session")?;
-                let wav_created = sealed.is_some();
-                Ok(MixerStats {
-                    frames_written: self.frames_written,
-                    preroll_frames_flushed: self.preroll_frames_flushed,
-                    wav_created,
-                    mic_rms_db: compute_rms_db(self.mic_sum_sq, self.frames_written),
-                    sys_rms_db: compute_rms_db(self.sys_sum_sq, self.frames_written),
-                    mic_zero_filled_frames: self.mic_zero_filled_frames,
-                    sys_zero_filled_frames: self.sys_zero_filled_frames,
-                    wall_clock_zero_filled_frames,
-                    wall_clock_reanchors,
-                    sealed_session: sealed,
-                })
+                if defer_seal {
+                    let staged = chunker
+                        .finish_staging_for_seal()
+                        .context("failed to finalize staged chunked session")?;
+                    Ok(MixerStats {
+                        frames_written: self.frames_written,
+                        preroll_frames_flushed: self.preroll_frames_flushed,
+                        wav_created: self.frames_written > 0,
+                        mic_rms_db: compute_rms_db(self.mic_sum_sq, self.frames_written),
+                        sys_rms_db: compute_rms_db(self.sys_sum_sq, self.frames_written),
+                        mic_zero_filled_frames: self.mic_zero_filled_frames,
+                        sys_zero_filled_frames: self.sys_zero_filled_frames,
+                        wall_clock_zero_filled_frames,
+                        wall_clock_reanchors,
+                        sealed_session: None,
+                        pending_seal: Some(staged),
+                    })
+                } else {
+                    let sealed = chunker
+                        .finish_and_seal()
+                        .context("failed to seal chunked recording session")?;
+                    let wav_created = sealed.is_some();
+                    Ok(MixerStats {
+                        frames_written: self.frames_written,
+                        preroll_frames_flushed: self.preroll_frames_flushed,
+                        wav_created,
+                        mic_rms_db: compute_rms_db(self.mic_sum_sq, self.frames_written),
+                        sys_rms_db: compute_rms_db(self.sys_sum_sq, self.frames_written),
+                        mic_zero_filled_frames: self.mic_zero_filled_frames,
+                        sys_zero_filled_frames: self.sys_zero_filled_frames,
+                        wall_clock_zero_filled_frames,
+                        wall_clock_reanchors,
+                        sealed_session: sealed,
+                        pending_seal: None,
+                    })
+                }
             }
             MixerSink::Standby(mut preroll) => {
                 preroll.clear();
@@ -809,6 +847,7 @@ impl<'a> MixerState<'a> {
                     wall_clock_zero_filled_frames: 0,
                     wall_clock_reanchors,
                     sealed_session: None,
+                    pending_seal: None,
                 })
             }
         }
@@ -993,6 +1032,7 @@ struct MixerLoopContext<'a> {
     capture_armed: &'a AtomicBool,
     ctrl_rx: Receiver<MixerControlMsg>,
     stop_flag: &'a AtomicBool,
+    defer_seal: Option<&'a AtomicBool>,
     frames_written_live: Option<&'a AtomicU64>,
     max_frames: u64,
 }
@@ -1296,7 +1336,11 @@ fn run_mixer_loop_with_context(
     })();
 
     match loop_result {
-        Ok(()) => state.finalize(wall_clock.zero_filled_frames(), wall_clock.reanchor_count()),
+        Ok(()) => state.finalize(
+            wall_clock.zero_filled_frames(),
+            wall_clock.reanchor_count(),
+            ctx.defer_seal.is_some_and(|f| f.load(Ordering::Acquire)),
+        ),
         Err(err) => {
             let seal_chunked = err.downcast_ref::<RiffCapacityLimitError>().is_some();
             state.finalize_best_effort(seal_chunked);
@@ -1715,6 +1759,7 @@ mod tests {
                 capture_armed: &armed,
                 ctrl_rx,
                 stop_flag: &stop_flag,
+                defer_seal: None,
                 frames_written_live: None,
                 max_frames: 100,
             },
@@ -1807,6 +1852,7 @@ mod tests {
                 capture_armed: &armed,
                 ctrl_rx,
                 stop_flag: &stop_flag,
+                defer_seal: None,
                 frames_written_live: None,
                 max_frames: MAX_RIFF_PCM_FRAMES,
             },
@@ -2152,6 +2198,7 @@ mod tests {
                 capture_armed: &armed,
                 ctrl_rx,
                 stop_flag: &stop_flag,
+                defer_seal: None,
                 frames_written_live: None,
                 max_frames: MAX_RIFF_PCM_FRAMES,
             },
@@ -2442,6 +2489,7 @@ mod tests {
                 capture_armed: &armed,
                 ctrl_rx,
                 stop_flag: &stop_flag,
+                defer_seal: None,
                 frames_written_live: None,
                 max_frames: 100,
             },
@@ -2510,6 +2558,7 @@ mod tests {
                     capture_armed: &armed_bg,
                     ctrl_rx,
                     stop_flag: &stop_bg,
+                    defer_seal: None,
                     frames_written_live: None,
                     max_frames: 100, // Small WAV cap must be lifted upon promotion to OggOpus
                 },

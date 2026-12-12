@@ -4,14 +4,14 @@
 
 - **当前状态**：macOS（≥ 14.4）一期纯命令行与后台 `daemon` 能力已完成并实机验证（含 AirPods 4 HFP 切换）。以下能力留到二期规划：
   - 桌面端（macOS / Windows）状态栏/系统托盘、快捷控录与简易配置页（覆盖服务地址/Token、自动检测与预录开关、黑名单、`outbox` 队列及平台权限/告警提示；具体跨平台壳方案如 Tauri 待定，不破坏“只采不转写”边界）。
-  - Windows 采集端（`wasapi-rs` 进程内录与自动降级）与 Opus 编码压缩。
+  - Windows 采集端（`wasapi-rs` 进程内录与自动降级）。
 
 ## 已实现能力（macOS）
 
 1. **物理双轨内录**：左声道 = 本地麦克风（`[我]`），右声道 = 系统远端声音（CoreAudio Process Tap，`cidre`，非沙盒、禁同进程 VPIO、停录销毁 Tap 熄灭菜单栏紫灯）。
 2. **AirPods / 蓝牙 HFP 自愈**：独立 SPSC 无锁环形缓冲、基于 `mSampleTime`/`mHostTime` 的采样率追踪、`rubato` 抗混叠重采样、单调墙钟补零防错位、1.5 秒防抖断流/全零 Watchdog（新 UUID 重建 Tap，期间本地麦不中断）。实机验证默认关闭 `kAudioSubTapDriftCompensationKey`。
 3. **三层进程归户、黑名单与会议感知**：默认全局系统内录 + 娱乐进程黑名单排除（屏蔽音乐/视频播放器），支持国内及海外会议软件（腾讯会议、飞书、钉钉、企业微信、微信语音、Zoom、Teams、FaceTime、浏览器）加权检测与 10 秒纯内存预录（≤ 4 MB）。
-4. **防断电切片与离线续传**：每 60 秒切片落盘（`fsync`），异常退出重启自动恢复封存为单文件 WAV 与符合 [contracts/ingest-meta.schema.json](../../contracts/ingest-meta.schema.json) 的 `meta.json`（含 SHA-256），按会话独立目录落入 `outbox/` 并流式上传至 `POST /api/v1/ingest/upload`。
+4. **防断电切片、Ogg Opus 压缩与离线续传**：每 60 秒以无损 PCM16 WAV 切片落盘（`fsync`），停录与异常重启自动封存为无损 WAV 或 BSD 许可 48 kbps 独立双轨 Ogg Opus（`--audio-codec ogg_opus`，左右声道零串扰）及符合 [contracts/ingest-meta.schema.json](../../contracts/ingest-meta.schema.json) 的 `meta.json`（含 SHA-256），按会话独立目录落入 `outbox/` 并流式上传至 `POST /api/v1/ingest/upload`。
 5. **本机控制面**：支持常驻 `daemon` 与 Unix Socket 控制（`status` / `start` / `stop` / `blacklist` / `outbox`）。
 
 ## 环境与打包
