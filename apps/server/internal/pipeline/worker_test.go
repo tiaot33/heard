@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -908,5 +911,341 @@ func TestWorkerCorrectionGracefulWindowDegradationAndBoundedConcurrency(t *testi
 	// Window 1 (seq 40..79) failed gracefully and must keep raw text without blocking completion.
 	if segs[40].CorrectedText != "" || !strings.Contains(segs[40].EffectiveText(), "飞数妙计") {
 		t.Fatalf("failed window seq 40 should stay uncorrected, got %+v", segs[40])
+	}
+}
+
+func TestWorkerMultiAssetWaitsForConcurrentCorrectionBeforeFinalize(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	svc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), nil)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+
+	ingestChunk := func(name string, tone float64, idx int, isFinal bool, startedAt string) ingest.Result {
+		t.Helper()
+		wavPath := filepath.Join(t.TempDir(), name)
+		synthesizeStereoToneWAV(t, wavPath, 16000, 0.5, tone, tone*2)
+		raw, _ := os.ReadFile(wavPath)
+		sum := sha256.Sum256(raw)
+		f, _ := os.Open(wavPath)
+		defer f.Close()
+		res, err := svc.IngestStream(ctx, ingest.Meta{
+			SchemaVersion:   ingest.SchemaVersion,
+			SessionClientID: "multi-correct-sess",
+			ChunkIndex:      new(idx),
+			IsFinalChunk:    new(isFinal),
+			SourceType:      "desktop_macos",
+			SourceApp:       "feishu",
+			ChannelLayout:   "mono_mixed",
+			Codec:           "wav",
+			StartedAt:       startedAt,
+			DurationMs:      new(int64(30000)),
+			SHA256:          hex.EncodeToString(sum[:]),
+		}, name, f)
+		if err != nil {
+			t.Fatalf("IngestStream %s: %v", name, err)
+		}
+		return res
+	}
+
+	chunkA := ingestChunk("chunk0.wav", 440, 0, false, "2026-12-12T10:00:00Z")
+	chunkB := ingestChunk("chunk1.wav", 660, 1, true, "2026-12-12T10:00:30Z")
+	if chunkA.SessionID != chunkB.SessionID {
+		t.Fatalf("expected same session, got %s vs %s", chunkA.SessionID, chunkB.SessionID)
+	}
+
+	aInCorrect := make(chan struct{})
+	releaseA := make(chan struct{})
+	var (
+		asrCount   atomic.Int32
+		sumCalls   atomic.Int32
+		sumSawTypo atomic.Bool
+		sumSawFix  atomic.Bool
+	)
+
+	worker, err := NewWorker(WorkerConfig{
+		Store:   store,
+		DataDir: dataDir,
+		ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
+			if asrCount.Add(1) == 1 {
+				return []provider.ASRSegment{{StartMs: 0, EndMs: 5000, Speaker: "[我]", Text: "前段使用飞数妙计导出会议记录。"}}, nil
+			}
+			return []provider.ASRSegment{{StartMs: 0, EndMs: 5000, Speaker: "spk_0", Text: "后段确认架构无误。"}}, nil
+		}},
+		Corrector: fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+			if len(req.Window) > 0 && strings.Contains(req.Window[0].Text, "飞数妙计") {
+				close(aInCorrect)
+				<-releaseA
+				return provider.CorrectTranscriptResult{
+					Edits: []provider.CorrectionEdit{{Seq: req.Window[0].Seq, From: "飞数妙计", To: "飞书妙记"}},
+				}, nil
+			}
+			return provider.CorrectTranscriptResult{}, nil
+		}},
+		LLM: fakeLLM{fn: func(_ context.Context, req provider.SummarizeRequest) (provider.SummarizeResult, error) {
+			sumCalls.Add(1)
+			for _, line := range req.Lines {
+				if strings.Contains(line.Text, "飞数妙计") {
+					sumSawTypo.Store(true)
+				}
+				if strings.Contains(line.Text, "飞书妙记") {
+					sumSawFix.Store(true)
+				}
+			}
+			return provider.SummarizeResult{Summary: "确认使用飞书妙记导出。"}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	var errA error
+	wg.Go(func() {
+		_, errA = worker.ProcessNext(ctx)
+	})
+	<-aInCorrect
+
+	// Run chunk B while chunk A is still inside correcting (asr_done=1, correction_done=0).
+	if processed, err := worker.ProcessNext(ctx); !processed || err != nil {
+		t.Fatalf("chunk B ProcessNext = (%v, %v)", processed, err)
+	}
+
+	sessMid, err := store.GetSession(ctx, chunkA.SessionID)
+	if err != nil {
+		t.Fatalf("GetSession mid: %v", err)
+	}
+	if sessMid.Status == "done" {
+		t.Fatalf("session finalized prematurely while chunk A was still correcting! status=%s", sessMid.Status)
+	}
+	if sumCalls.Load() != 0 {
+		t.Fatalf("summarize should not run before chunk A finishes correcting, calls=%d", sumCalls.Load())
+	}
+
+	close(releaseA)
+	wg.Wait()
+	if errA != nil {
+		t.Fatalf("chunk A failed: %v", errA)
+	}
+
+	sessFinal, err := store.GetSession(ctx, chunkA.SessionID)
+	if err != nil || sessFinal.Status != "done" {
+		t.Fatalf("final session = (%+v, %v), want status=done", sessFinal, err)
+	}
+	if sumCalls.Load() != 1 || sumSawTypo.Load() || !sumSawFix.Load() {
+		t.Fatalf("unexpected summarize behavior: calls=%d sawTypo=%v sawFix=%v", sumCalls.Load(), sumSawTypo.Load(), sumSawFix.Load())
+	}
+	chunks, err := store.ListSemanticChunks(ctx, chunkA.SessionID)
+	if err != nil || len(chunks) == 0 || !strings.Contains(chunks[0].Text, "飞书妙记") || strings.Contains(chunks[0].Text, "飞数妙计") {
+		t.Fatalf("unexpected semantic chunks after multi-asset correction: %+v err=%v", chunks, err)
+	}
+
+	// Historical asset with asr_done=1, correction_done=0, and job.status='done' must not block new asset finalization.
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE audio_assets SET correction_done = 0 WHERE id = ?`, chunkA.AssetID); err != nil {
+		t.Fatalf("simulate historical correction_done=0: %v", err)
+	}
+	chunkC := ingestChunk("chunk2.wav", 880, 2, true, "2026-12-12T10:01:00Z")
+	if processed, err := worker.ProcessNext(ctx); !processed || err != nil {
+		t.Fatalf("chunk C ProcessNext with historical uncorrected sibling = (%v, %v)", processed, err)
+	}
+	jobC, err := store.GetJob(ctx, chunkC.JobID)
+	if err != nil || jobC.Status != "done" {
+		t.Fatalf("chunk C job = (%+v, %v), want done", jobC, err)
+	}
+	sessAfterC, err := store.GetSession(ctx, chunkA.SessionID)
+	if err != nil || sessAfterC.Status != "done" || sumCalls.Load() != 2 {
+		t.Fatalf("expected historical sibling not to block finalization: sess=%+v sumCalls=%d err=%v", sessAfterC, sumCalls.Load(), err)
+	}
+}
+
+func TestWorkerCorrectionSurvivesSessionMerge(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	svc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), nil)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+
+	ingestOne := func(name string, tone float64, startedAt string, durMs int64) ingest.Result {
+		t.Helper()
+		wavPath := filepath.Join(t.TempDir(), name)
+		synthesizeStereoToneWAV(t, wavPath, 16000, 0.5, tone, tone*2)
+		raw, _ := os.ReadFile(wavPath)
+		sum := sha256.Sum256(raw)
+		f, _ := os.Open(wavPath)
+		defer f.Close()
+		res, err := svc.IngestStream(ctx, ingest.Meta{
+			SchemaVersion: ingest.SchemaVersion,
+			SourceType:    "desktop_macos",
+			SourceApp:     "feishu",
+			ChannelLayout: "mono_mixed",
+			Codec:         "wav",
+			StartedAt:     startedAt,
+			DurationMs:    new(durMs),
+			SHA256:        hex.EncodeToString(sum[:]),
+		}, name, f)
+		if err != nil {
+			t.Fatalf("IngestStream %s: %v", name, err)
+		}
+		return res
+	}
+
+	s1 := ingestOne("s1.wav", 440, "2026-12-12T10:00:00Z", 60000)
+	s2 := ingestOne("s2.wav", 660, "2026-12-12T10:02:00Z", 60000)
+	if s1.SessionID == s2.SessionID {
+		t.Fatal("expected s1 and s2 to start as distinct sessions")
+	}
+
+	s2InCorrect := make(chan struct{})
+	releaseS2 := make(chan struct{})
+	var asrCalls atomic.Int32
+
+	worker, err := NewWorker(WorkerConfig{
+		Store:   store,
+		DataDir: dataDir,
+		ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
+			if asrCalls.Add(1) == 1 {
+				return []provider.ASRSegment{{StartMs: 0, EndMs: 5000, Speaker: "[我]", Text: "第一段会议内容。"}}, nil
+			}
+			return []provider.ASRSegment{{StartMs: 0, EndMs: 5000, Speaker: "spk_0", Text: "第二段提到飞数妙计同步。"}}, nil
+		}},
+		Corrector: fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+			if len(req.Window) > 0 && strings.Contains(req.Window[0].Text, "飞数妙计") {
+				close(s2InCorrect)
+				<-releaseS2
+				return provider.CorrectTranscriptResult{
+					Edits: []provider.CorrectionEdit{{Seq: req.Window[0].Seq, From: "飞数妙计", To: "飞书妙记"}},
+				}, nil
+			}
+			return provider.CorrectTranscriptResult{}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	// Finish s1 completely first.
+	if processed, err := worker.ProcessNext(ctx); !processed || err != nil {
+		t.Fatalf("s1 ProcessNext = (%v, %v)", processed, err)
+	}
+
+	// Start s2 and pause inside correcting.
+	var wg sync.WaitGroup
+	var errS2 error
+	wg.Go(func() {
+		_, errS2 = worker.ProcessNext(ctx)
+	})
+	<-s2InCorrect
+
+	// Bridge s1 and s2 via an overlapping recording so ingest merges s2 into s1.
+	bridge := ingestOne("bridge.wav", 880, "2026-12-12T10:00:10Z", 120000)
+	if bridge.SessionID != s1.SessionID {
+		t.Fatalf("expected bridge to merge into s1 (%s), got %s", s1.SessionID, bridge.SessionID)
+	}
+
+	close(releaseS2)
+	wg.Wait()
+	if errS2 != nil {
+		t.Fatalf("s2 worker failed after merge: %v", errS2)
+	}
+
+	asset2, err := store.GetAudioAsset(ctx, s2.AssetID)
+	if err != nil {
+		t.Fatalf("GetAudioAsset s2: %v", err)
+	}
+	if asset2.SessionID != s1.SessionID || asset2.Role != "primary" || !asset2.CorrectionDone {
+		t.Fatalf("merged primary asset2 unexpected state: %+v", asset2)
+	}
+	job2, err := store.GetJob(ctx, s2.JobID)
+	if err != nil {
+		t.Fatalf("GetJob s2: %v", err)
+	}
+	if job2.Status != "done" || job2.Stage != "done" {
+		t.Fatalf("merged job2 should complete as done (not superseded): %+v", job2)
+	}
+	chunks, err := store.ListSemanticChunks(ctx, s1.SessionID)
+	if err != nil || len(chunks) == 0 {
+		t.Fatalf("merged session semantic chunks = (%d, %v)", len(chunks), err)
+	}
+	var allChunkText strings.Builder
+	for _, ch := range chunks {
+		allChunkText.WriteString(ch.Text)
+		allChunkText.WriteByte('\n')
+	}
+	if !strings.Contains(allChunkText.String(), "第一段会议内容") || !strings.Contains(allChunkText.String(), "飞书妙记") {
+		t.Fatalf("merged session chunks missing corrected s2 content: %q", allChunkText.String())
+	}
+}
+
+func TestWorkerCorrectionDegradedLogRedactsSecretsAndBodies(t *testing.T) {
+	ctx := t.Context()
+	store, dataDir, _ := setupPipelineTestEnv(t, "mono_mixed", "", nil)
+
+	asrSegs := make([]provider.ASRSegment, 45) // 2 windows
+	for i := range asrSegs {
+		asrSegs[i] = provider.ASRSegment{
+			StartMs: int64(i * 1000),
+			EndMs:   int64(i*1000 + 800),
+			Speaker: "spk_0",
+			Text:    fmt.Sprintf("第%02d句敏感测试内容。", i),
+		}
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	worker, err := NewWorker(WorkerConfig{
+		Store:   store,
+		DataDir: dataDir,
+		Logger:  logger,
+		ASR: fakeASR{fn: func(context.Context, provider.ASRRequest) ([]provider.ASRSegment, error) {
+			return asrSegs, nil
+		}},
+		Corrector: fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+			if req.Window[0].Seq == 0 {
+				return provider.CorrectTranscriptResult{}, &provider.APIError{
+					Provider:   "openai_compat_llm",
+					StatusCode: http.StatusBadRequest,
+					Body:       "request excerpt: 不同意, token=synthetic-secret-marker",
+				}
+			}
+			return provider.CorrectTranscriptResult{}, &url.Error{
+				Op:  "Post",
+				URL: "https://api.example.com/v1/chat/completions?api_key=leak-token-123",
+				Err: errors.New("connection refused"),
+			}
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	if processed, err := worker.ProcessNext(ctx); !processed || err != nil {
+		t.Fatalf("ProcessNext = (%v, %v), want graceful degradation", processed, err)
+	}
+
+	logs := logBuf.String()
+	for _, secret := range []string{"synthetic-secret-marker", "不同意", "leak-token-123", "request excerpt"} {
+		if strings.Contains(logs, secret) {
+			t.Fatalf("degraded correction warning leaked sensitive content %q in logs:\n%s", secret, logs)
+		}
+	}
+	for _, want := range []string{`"status_code":400`, `"error_category":"api_error"`, `"error_category":"network_error"`, `"failed_windows":2`, `"total_windows":2`} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected allowlisted field %s in logs:\n%s", want, logs)
+		}
 	}
 }

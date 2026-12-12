@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -277,11 +279,13 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 	}
 
 	var snap db.SessionTranscriptSnapshot
+	requireCorrection := w.corrector != nil
 	if asset.ASRDone {
-		snap, err = w.store.LoadSessionTranscriptForFinalize(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, w.now())
+		snap, err = w.store.LoadSessionTranscriptForFinalize(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, requireCorrection, w.now())
 		if err != nil {
 			return err
 		}
+		job.SessionID = snap.Session.ID
 	} else {
 		sess, err := w.store.GetSession(ctx, job.SessionID)
 		if err != nil {
@@ -372,6 +376,7 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 		if err != nil {
 			return err
 		}
+		job.SessionID = snap.Session.ID
 		asset.CorrectionDone = false
 	}
 
@@ -380,6 +385,7 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 		if err != nil {
 			return err
 		}
+		job.SessionID = snap.Session.ID
 		asset.CorrectionDone = true
 	}
 
@@ -458,6 +464,7 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 			Speakers:              stats.ToDBSessionSpeakers(job.SessionID, speakerStats, doneNowStr),
 			Drafts:                summaryOut.Drafts,
 			ReplacePipelineDrafts: updateSummary,
+			RequireCorrection:     requireCorrection,
 			UpdateSummary:         updateSummary,
 			DurationMs:            sessStats.TotalAudioDurationMs,
 			Summary:               summaryOut.Summary,
@@ -471,7 +478,7 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 			return err
 		}
 
-		settled, settleErr := w.store.TrySettleStaleFinalizer(ctx, job.ID, job.LeaseToken, job.SessionID, w.now())
+		settled, settleErr := w.store.TrySettleStaleFinalizer(ctx, job.ID, job.LeaseToken, job.SessionID, requireCorrection, w.now())
 		if settleErr != nil {
 			return settleErr
 		}
@@ -482,10 +489,11 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 			return err
 		}
 
-		snap, err = w.store.LoadSessionTranscriptForFinalize(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, w.now())
+		snap, err = w.store.LoadSessionTranscriptForFinalize(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, requireCorrection, w.now())
 		if err != nil {
 			return err
 		}
+		job.SessionID = snap.Session.ID
 		if !snap.AllPrimaryDone {
 			return w.store.CompleteAssetASROnly(ctx, job.ID, job.LeaseToken, job.SessionID, w.now())
 		}
@@ -525,7 +533,10 @@ func (w *Worker) correctAssetTranscript(ctx context.Context, job db.Job, assetID
 	windows := BuildCorrectionWindows(assetSegments, DefaultCorrectionWindowSize, DefaultCorrectionContextSize)
 	windowResults := make([]map[int]string, len(windows))
 	sem := make(chan struct{}, DefaultCorrectionConcurrency)
-	var wg sync.WaitGroup
+	var (
+		wg            sync.WaitGroup
+		failedWindows atomic.Int32
+	)
 
 windowLoop:
 	for idx, win := range windows {
@@ -554,12 +565,16 @@ windowLoop:
 				if ctx.Err() != nil {
 					return
 				}
+				failedWindows.Add(1)
+				provName, statusCode, errCategory := classifyCorrectionWindowError(err)
 				w.logger.Warn("transcript correction window failed; degrading gracefully",
 					"job_id", job.ID,
 					"session_id", job.SessionID,
 					"asset_id", assetID,
 					"window_index", idx,
-					"err", err,
+					"provider", provName,
+					"status_code", statusCode,
+					"error_category", errCategory,
 				)
 				return
 			}
@@ -582,6 +597,15 @@ windowLoop:
 	if ctx.Err() != nil {
 		return db.SessionTranscriptSnapshot{}, context.Cause(ctx)
 	}
+	if failed := failedWindows.Load(); failed > 0 {
+		w.logger.Warn("transcript correction completed with degraded windows",
+			"job_id", job.ID,
+			"session_id", job.SessionID,
+			"asset_id", assetID,
+			"failed_windows", failed,
+			"total_windows", len(windows),
+		)
+	}
 
 	updatesByID := make(map[int64]string)
 	for _, applied := range windowResults {
@@ -593,6 +617,22 @@ windowLoop:
 	}
 
 	return w.store.SaveAssetCorrections(ctx, job.ID, job.LeaseToken, job.SessionID, assetID, updatesByID, w.now())
+}
+
+func classifyCorrectionWindowError(err error) (string, int, string) {
+	if apiErr, ok := errors.AsType[*provider.APIError](err); ok {
+		return cmp.Or(apiErr.Provider, "openai_compat_llm"), apiErr.StatusCode, "api_error"
+	}
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		if urlErr.Timeout() {
+			return "openai_compat_llm", 0, "network_timeout"
+		}
+		return "openai_compat_llm", 0, "network_error"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "openai_compat_llm", 0, "timeout"
+	}
+	return "openai_compat_llm", 0, "invalid_response"
 }
 
 func computeAssetOffsetMs(sessionStartedAt, assetStartedAt string) int64 {

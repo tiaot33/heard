@@ -145,6 +145,7 @@ type PipelineCompletion struct {
 	Speakers              []SessionSpeaker
 	Drafts                []EditDraft
 	ReplacePipelineDrafts bool
+	RequireCorrection     bool
 	UpdateSummary         bool
 	DurationMs            int64
 	Summary               string
@@ -427,14 +428,20 @@ func assertPrimaryAsset(owned ownedJob) error {
 	return nil
 }
 
+func txNow(nowUTC, enteredAt time.Time) time.Time {
+	return nowUTC.Add(time.Since(enteredAt))
+}
+
 func (s *Store) RenewJobLease(ctx context.Context, jobID, leaseToken string, now time.Time, leaseTTL time.Duration) error {
+	enteredAt := time.Now()
 	nowUTC := now.UTC()
-	nowStr := FormatTimestamp(nowUTC)
-	leaseUntilStr := FormatTimestamp(nowUTC.Add(leaseTTL))
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		if _, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, nowUTC); err != nil {
+		curNow := txNow(nowUTC, enteredAt)
+		if _, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, curNow); err != nil {
 			return err
 		}
+		nowStr := FormatTimestamp(curNow)
+		leaseUntilStr := FormatTimestamp(curNow.Add(leaseTTL))
 		res, err := tx.ExecContext(ctx, `
 			UPDATE jobs
 			SET lease_until = ?, updated_at = ?
@@ -451,16 +458,18 @@ func (s *Store) RenewJobLease(ctx context.Context, jobID, leaseToken string, now
 }
 
 func (s *Store) UpdateJobStage(ctx context.Context, jobID, leaseToken, stage string, now time.Time) error {
+	enteredAt := time.Now()
 	nowUTC := now.UTC()
-	nowStr := FormatTimestamp(nowUTC)
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		owned, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, nowUTC)
+		curNow := txNow(nowUTC, enteredAt)
+		owned, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, curNow)
 		if err != nil {
 			return err
 		}
 		if err := assertPrimaryAsset(owned); err != nil {
 			return err
 		}
+		nowStr := FormatTimestamp(curNow)
 		res, err := tx.ExecContext(ctx, `
 			UPDATE jobs
 			SET stage = ?, updated_at = ?
@@ -762,19 +771,21 @@ func scanSession(row *sql.Row) (Session, error) {
 }
 
 func (s *Store) SaveAssetTranscript(ctx context.Context, jobID, leaseToken, sessionID, assetID string, segments []TranscriptSegment, now time.Time) (SessionTranscriptSnapshot, error) {
+	enteredAt := time.Now()
 	nowUTC := now.UTC()
 	var snap SessionTranscriptSnapshot
 	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
-		owned, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, nowUTC)
+		owned, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, txNow(nowUTC, enteredAt))
 		if err != nil {
 			return err
 		}
 		if err := assertPrimaryAsset(owned); err != nil {
 			return err
 		}
-		if owned.sessionID != sessionID || owned.assetID != assetID {
+		if owned.assetID != assetID {
 			return ErrAssetSuperseded
 		}
+		activeSessionID := owned.sessionID
 
 		if _, err := tx.ExecContext(ctx, `
 			DELETE FROM transcript_segments
@@ -786,7 +797,7 @@ func (s *Store) SaveAssetTranscript(ctx context.Context, jobID, leaseToken, sess
 			          SELECT id FROM audio_assets WHERE session_id = ? AND role = 'primary'
 			      )
 			  )
-		`, sessionID, assetID, sessionID); err != nil {
+		`, activeSessionID, assetID, activeSessionID); err != nil {
 			return fmt.Errorf("delete prior asset transcript segments: %w", err)
 		}
 
@@ -803,7 +814,7 @@ func (s *Store) SaveAssetTranscript(ctx context.Context, jobID, leaseToken, sess
 
 			for _, seg := range segments {
 				if _, err := stmt.ExecContext(ctx,
-					sessionID, assetID, seg.Seq, seg.SpeakerLabel, seg.Channel,
+					activeSessionID, assetID, seg.Seq, seg.SpeakerLabel, seg.Channel,
 					seg.StartMs, seg.EndMs, seg.Text, seg.Confidence, seg.CreatedAt,
 				); err != nil {
 					return fmt.Errorf("insert transcript segment %d: %w", seg.Seq, err)
@@ -817,11 +828,15 @@ func (s *Store) SaveAssetTranscript(ctx context.Context, jobID, leaseToken, sess
 			return fmt.Errorf("mark asset asr_done: %w", err)
 		}
 
-		if err := reindexTranscriptSegmentsTx(ctx, tx, sessionID); err != nil {
+		if err := reindexTranscriptSegmentsTx(ctx, tx, activeSessionID); err != nil {
 			return err
 		}
 
-		loaded, err := buildSessionTranscriptSnapshotTx(ctx, tx, sessionID)
+		if _, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, txNow(nowUTC, enteredAt)); err != nil {
+			return err
+		}
+
+		loaded, err := buildSessionTranscriptSnapshotTx(ctx, tx, activeSessionID, false)
 		if err != nil {
 			return err
 		}
@@ -835,19 +850,21 @@ func (s *Store) SaveAssetTranscript(ctx context.Context, jobID, leaseToken, sess
 }
 
 func (s *Store) SaveAssetCorrections(ctx context.Context, jobID, leaseToken, sessionID, assetID string, corrections map[int64]string, now time.Time) (SessionTranscriptSnapshot, error) {
+	enteredAt := time.Now()
 	nowUTC := now.UTC()
 	var snap SessionTranscriptSnapshot
 	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
-		owned, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, nowUTC)
+		owned, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, txNow(nowUTC, enteredAt))
 		if err != nil {
 			return err
 		}
 		if err := assertPrimaryAsset(owned); err != nil {
 			return err
 		}
-		if owned.sessionID != sessionID || owned.assetID != assetID {
+		if owned.assetID != assetID {
 			return ErrAssetSuperseded
 		}
+		activeSessionID := owned.sessionID
 
 		if len(corrections) > 0 {
 			stmt, err := tx.PrepareContext(ctx, `
@@ -861,8 +878,12 @@ func (s *Store) SaveAssetCorrections(ctx context.Context, jobID, leaseToken, ses
 			defer stmt.Close()
 
 			for _, segID := range slices.Sorted(maps.Keys(corrections)) {
-				if _, err := stmt.ExecContext(ctx, corrections[segID], segID, sessionID, assetID); err != nil {
+				res, err := stmt.ExecContext(ctx, corrections[segID], segID, activeSessionID, assetID)
+				if err != nil {
 					return fmt.Errorf("update transcript segment %d corrected_text: %w", segID, err)
+				}
+				if n, _ := res.RowsAffected(); n != 1 {
+					return fmt.Errorf("update transcript segment %d corrected_text: affected %d rows, want 1", segID, n)
 				}
 			}
 		}
@@ -873,7 +894,17 @@ func (s *Store) SaveAssetCorrections(ctx context.Context, jobID, leaseToken, ses
 			return fmt.Errorf("mark asset correction_done: %w", err)
 		}
 
-		loaded, err := buildSessionTranscriptSnapshotTx(ctx, tx, sessionID)
+		if activeSessionID != sessionID {
+			if err := reindexTranscriptSegmentsTx(ctx, tx, activeSessionID); err != nil {
+				return err
+			}
+		}
+
+		if _, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, txNow(nowUTC, enteredAt)); err != nil {
+			return err
+		}
+
+		loaded, err := buildSessionTranscriptSnapshotTx(ctx, tx, activeSessionID, true)
 		if err != nil {
 			return err
 		}
@@ -886,20 +917,22 @@ func (s *Store) SaveAssetCorrections(ctx context.Context, jobID, leaseToken, ses
 	return snap, nil
 }
 
-func (s *Store) LoadSessionTranscriptForFinalize(ctx context.Context, jobID, leaseToken, sessionID, assetID string, now time.Time) (SessionTranscriptSnapshot, error) {
+func (s *Store) LoadSessionTranscriptForFinalize(ctx context.Context, jobID, leaseToken, sessionID, assetID string, requireCorrection bool, now time.Time) (SessionTranscriptSnapshot, error) {
+	enteredAt := time.Now()
 	nowUTC := now.UTC()
 	var snap SessionTranscriptSnapshot
 	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
-		owned, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, nowUTC)
+		owned, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, txNow(nowUTC, enteredAt))
 		if err != nil {
 			return err
 		}
 		if err := assertPrimaryAsset(owned); err != nil {
 			return err
 		}
-		if owned.sessionID != sessionID || owned.assetID != assetID {
+		if owned.assetID != assetID {
 			return ErrAssetSuperseded
 		}
+		activeSessionID := owned.sessionID
 
 		res, err := tx.ExecContext(ctx, `
 			DELETE FROM transcript_segments
@@ -908,17 +941,17 @@ func (s *Store) LoadSessionTranscriptForFinalize(ctx context.Context, jobID, lea
 			  AND asset_id NOT IN (
 			      SELECT id FROM audio_assets WHERE session_id = ? AND role = 'primary'
 			  )
-		`, sessionID, sessionID)
+		`, activeSessionID, activeSessionID)
 		if err != nil {
 			return fmt.Errorf("prune demoted asset segments: %w", err)
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			if err := reindexTranscriptSegmentsTx(ctx, tx, sessionID); err != nil {
+		if n, _ := res.RowsAffected(); n > 0 || activeSessionID != sessionID {
+			if err := reindexTranscriptSegmentsTx(ctx, tx, activeSessionID); err != nil {
 				return err
 			}
 		}
 
-		loaded, err := buildSessionTranscriptSnapshotTx(ctx, tx, sessionID)
+		loaded, err := buildSessionTranscriptSnapshotTx(ctx, tx, activeSessionID, requireCorrection)
 		if err != nil {
 			return err
 		}
@@ -973,12 +1006,12 @@ func reindexTranscriptSegmentsTx(ctx context.Context, tx *sql.Tx, sessionID stri
 	return nil
 }
 
-func buildSessionTranscriptSnapshotTx(ctx context.Context, tx *sql.Tx, sessionID string) (SessionTranscriptSnapshot, error) {
+func buildSessionTranscriptSnapshotTx(ctx context.Context, tx *sql.Tx, sessionID string, requireCorrection bool) (SessionTranscriptSnapshot, error) {
 	sess, err := getSessionTx(ctx, tx, sessionID)
 	if err != nil {
 		return SessionTranscriptSnapshot{}, fmt.Errorf("load session %s: %w", sessionID, err)
 	}
-	allDone, segs, hash, err := computeSessionSnapshotTx(ctx, tx, sessionID)
+	allDone, segs, hash, err := computeSessionSnapshotTx(ctx, tx, sessionID, requireCorrection)
 	if err != nil {
 		return SessionTranscriptSnapshot{}, err
 	}
@@ -990,14 +1023,21 @@ func buildSessionTranscriptSnapshotTx(ctx context.Context, tx *sql.Tx, sessionID
 	}, nil
 }
 
-func computeSessionSnapshotTx(ctx context.Context, tx *sql.Tx, sessionID string) (bool, []TranscriptSegment, string, error) {
+func computeSessionSnapshotTx(ctx context.Context, tx *sql.Tx, sessionID string, requireCorrection bool) (bool, []TranscriptSegment, string, error) {
 	h := sha256.New()
 
 	aRows, err := tx.QueryContext(ctx, `
-		SELECT id, asr_done
-		FROM audio_assets
-		WHERE session_id = ? AND role = 'primary'
-		ORDER BY chunk_index ASC, started_at ASC, id ASC
+		SELECT a.id, a.asr_done, a.correction_done,
+		       EXISTS(
+		           SELECT 1 FROM jobs j
+		           WHERE j.asset_id = a.id
+		             AND j.session_id = a.session_id
+		             AND j.job_type = 'transcribe'
+		             AND j.status IN ('queued', 'processing')
+		       )
+		FROM audio_assets a
+		WHERE a.session_id = ? AND a.role = 'primary'
+		ORDER BY a.chunk_index ASC, a.started_at ASC, a.id ASC
 	`, sessionID)
 	if err != nil {
 		return false, nil, "", fmt.Errorf("query primary assets for snapshot: %w", err)
@@ -1006,10 +1046,12 @@ func computeSessionSnapshotTx(ctx context.Context, tx *sql.Tx, sessionID string)
 	allDone := true
 	for aRows.Next() {
 		var (
-			id      string
-			asrDone int
+			id             string
+			asrDone        int
+			correctionDone int
+			hasActiveJob   bool
 		)
-		if err := aRows.Scan(&id, &asrDone); err != nil {
+		if err := aRows.Scan(&id, &asrDone, &correctionDone, &hasActiveJob); err != nil {
 			_ = aRows.Close()
 			return false, nil, "", fmt.Errorf("scan primary asset for snapshot: %w", err)
 		}
@@ -1017,7 +1059,10 @@ func computeSessionSnapshotTx(ctx context.Context, tx *sql.Tx, sessionID string)
 		if asrDone == 0 {
 			allDone = false
 		}
-		fmt.Fprintf(h, "asset|%s|%d\n", id, asrDone)
+		if requireCorrection && correctionDone == 0 && hasActiveJob {
+			allDone = false
+		}
+		fmt.Fprintf(h, "asset|%s|%d|%d\n", id, asrDone, correctionDone)
 	}
 	if err := aRows.Err(); err != nil {
 		_ = aRows.Close()
@@ -1065,19 +1110,19 @@ func computeSessionSnapshotTx(ctx context.Context, tx *sql.Tx, sessionID string)
 }
 
 func (s *Store) CompleteAssetASROnly(ctx context.Context, jobID, leaseToken, sessionID string, now time.Time) error {
+	enteredAt := time.Now()
 	nowUTC := now.UTC()
-	nowStr := FormatTimestamp(nowUTC)
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		owned, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, nowUTC)
+		curNow := txNow(nowUTC, enteredAt)
+		owned, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, curNow)
 		if err != nil {
 			return err
 		}
 		if err := assertPrimaryAsset(owned); err != nil {
 			return err
 		}
-		if owned.sessionID != sessionID {
-			return ErrAssetSuperseded
-		}
+		activeSessionID := owned.sessionID
+		nowStr := FormatTimestamp(curNow)
 		res, err := tx.ExecContext(ctx, `
 			UPDATE jobs
 			SET status = 'done',
@@ -1094,16 +1139,17 @@ func (s *Store) CompleteAssetASROnly(ctx context.Context, jobID, leaseToken, ses
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrLeaseLost
 		}
-		return syncPendingSessionStatusTx(ctx, tx, sessionID, jobID, nowStr)
+		return syncPendingSessionStatusTx(ctx, tx, activeSessionID, jobID, nowStr)
 	})
 }
 
-func (s *Store) TrySettleStaleFinalizer(ctx context.Context, jobID, leaseToken, sessionID string, now time.Time) (bool, error) {
+func (s *Store) TrySettleStaleFinalizer(ctx context.Context, jobID, leaseToken, sessionID string, requireCorrection bool, now time.Time) (bool, error) {
+	enteredAt := time.Now()
 	nowUTC := now.UTC()
-	nowStr := FormatTimestamp(nowUTC)
 	var settled bool
 	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
-		owned, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, nowUTC)
+		curNow := txNow(nowUTC, enteredAt)
+		owned, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, curNow)
 		if err != nil {
 			return err
 		}
@@ -1111,17 +1157,32 @@ func (s *Store) TrySettleStaleFinalizer(ctx context.Context, jobID, leaseToken, 
 			return err
 		}
 		if owned.sessionID != sessionID {
-			return ErrAssetSuperseded
+			return nil
 		}
 
-		var hasPendingASR bool
+		reqCorrInt := 0
+		if requireCorrection {
+			reqCorrInt = 1
+		}
+		var hasPendingPrimary bool
 		if err := tx.QueryRowContext(ctx, `
 			SELECT EXISTS(
-				SELECT 1 FROM audio_assets
-				WHERE session_id = ? AND role = 'primary' AND asr_done = 0
+				SELECT 1 FROM audio_assets a
+				WHERE a.session_id = ?
+				  AND a.role = 'primary'
+				  AND (
+				      a.asr_done = 0
+				      OR (? = 1 AND a.correction_done = 0 AND EXISTS(
+				          SELECT 1 FROM jobs j
+				          WHERE j.asset_id = a.id
+				            AND j.session_id = a.session_id
+				            AND j.job_type = 'transcribe'
+				            AND j.status IN ('queued', 'processing')
+				      ))
+				  )
 			)
-		`, sessionID).Scan(&hasPendingASR); err != nil {
-			return fmt.Errorf("check pending primary ASR: %w", err)
+		`, sessionID, reqCorrInt).Scan(&hasPendingPrimary); err != nil {
+			return fmt.Errorf("check pending primary assets: %w", err)
 		}
 
 		var hasOtherActiveJob bool
@@ -1145,10 +1206,11 @@ func (s *Store) TrySettleStaleFinalizer(ctx context.Context, jobID, leaseToken, 
 			return fmt.Errorf("query session status: %w", err)
 		}
 
-		if !hasPendingASR && !hasOtherActiveJob && sessStatus != "done" {
+		if !hasPendingPrimary && !hasOtherActiveJob && sessStatus != "done" {
 			return nil
 		}
 
+		nowStr := FormatTimestamp(curNow)
 		res, err := tx.ExecContext(ctx, `
 			UPDATE jobs
 			SET status = 'done',
@@ -1165,7 +1227,7 @@ func (s *Store) TrySettleStaleFinalizer(ctx context.Context, jobID, leaseToken, 
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrLeaseLost
 		}
-		if hasPendingASR {
+		if hasPendingPrimary {
 			if err := syncPendingSessionStatusTx(ctx, tx, sessionID, jobID, nowStr); err != nil {
 				return err
 			}
@@ -1177,10 +1239,11 @@ func (s *Store) TrySettleStaleFinalizer(ctx context.Context, jobID, leaseToken, 
 }
 
 func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) error {
+	enteredAt := time.Now()
 	nowUTC := p.Now.UTC()
-	nowStr := FormatTimestamp(nowUTC)
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		owned, err := assertJobOwnedTx(ctx, tx, p.JobID, p.LeaseToken, nowUTC)
+		curNow := txNow(nowUTC, enteredAt)
+		owned, err := assertJobOwnedTx(ctx, tx, p.JobID, p.LeaseToken, curNow)
 		if err != nil {
 			return err
 		}
@@ -1188,11 +1251,12 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 			return err
 		}
 		if owned.sessionID != p.SessionID {
-			return ErrAssetSuperseded
+			return ErrSessionSnapshotStale
 		}
+		nowStr := FormatTimestamp(curNow)
 
 		if p.ExpectedSnapshotHash != "" {
-			allDone, _, currentHash, err := computeSessionSnapshotTx(ctx, tx, p.SessionID)
+			allDone, _, currentHash, err := computeSessionSnapshotTx(ctx, tx, p.SessionID, p.RequireCorrection)
 			if err != nil {
 				return err
 			}
@@ -1442,6 +1506,9 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 			return fmt.Errorf("update completed session: %w", err)
 		}
 
+		if _, err := assertJobOwnedTx(ctx, tx, p.JobID, p.LeaseToken, txNow(nowUTC, enteredAt)); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, `
 			UPDATE jobs
 			SET status = 'done',
