@@ -2199,7 +2199,7 @@ pub enum Commands {
         #[arg(long, default_value_t = DEFAULT_END_GRACE_PERIOD.as_secs_f64())]
         end_grace_secs: f64,
     },
-    /// Record dual-track stereo WAV (single-file via -o/--output or crash-safe 60s chunks into outbox).
+    /// Record dual-track stereo audio (single-file WAV via -o/--output or crash-safe 60s chunks sealed as WAV/Ogg Opus into outbox).
     Record {
         /// Output WAV file path (omit to record crash-safe 60s chunks into <data_dir>/outbox).
         #[arg(short, long, conflicts_with_all = ["chunk_secs", "outbox_dir"])]
@@ -2207,7 +2207,7 @@ pub enum Commands {
         /// Optional recording duration in seconds (omit to record until SIGINT/SIGTERM or meeting end).
         #[arg(short, long)]
         duration: Option<f64>,
-        /// Target WAV output sample rate in Hz.
+        /// Target output sample rate in Hz.
         #[arg(long, default_value_t = 48_000)]
         sample_rate: u32,
         /// Enable or disable CoreAudio kAudioSubTapDriftCompensationKey (default: false).
@@ -2228,7 +2228,7 @@ pub enum Commands {
         /// Disable the built-in entertainment app blacklist.
         #[arg(long, default_value_t = false)]
         no_default_blacklist: bool,
-        /// Start in StandbyPreRoll mode, flushing in-memory pre-roll to WAV only when a meeting is detected.
+        /// Start in StandbyPreRoll mode, flushing in-memory pre-roll to disk only when a meeting is detected.
         #[arg(long, default_value_t = false)]
         auto_detect: bool,
         /// In-memory pre-roll ring duration in seconds for --auto-detect (capped at 4 MB).
@@ -2252,6 +2252,9 @@ pub enum Commands {
         /// Retain uploaded sessions under <data_dir>/uploaded instead of deleting after upload.
         #[arg(long, default_value_t = false)]
         retain_uploaded: bool,
+        /// Output audio codec for chunked outbox sessions (falls back to persisted config).
+        #[arg(long, value_enum)]
+        audio_codec: Option<AudioCodec>,
     },
     /// Query recorder status from running daemon or offline outbox state on disk.
     Status,
@@ -2286,7 +2289,7 @@ pub enum Commands {
         /// Chunk rotation duration in seconds (falls back to persisted config, default: 60).
         #[arg(long)]
         chunk_secs: Option<u32>,
-        /// Target WAV output sample rate in Hz.
+        /// Target output sample rate in Hz.
         #[arg(long, default_value_t = 48_000)]
         sample_rate: u32,
         /// Enable or disable CoreAudio kAudioSubTapDriftCompensationKey (default: false).
@@ -3778,7 +3781,6 @@ mod tests {
             assert!(bad.save(&data_dir).is_err(), "save must reject: {bad:?}");
         }
 
-        // Valid IPv6, HTTP, HTTPS, and boundary values pass.
         let valid = RecorderConfig {
             server_url: Some("http://[::1]:8080/base".to_owned()),
             auth_token: Some("super-secret".to_owned()),
@@ -3799,7 +3801,6 @@ mod tests {
             assert_eq!(mode, 0o600, "config.json must keep 0600 permissions");
         }
 
-        // Invalid persisted config on disk is rejected by load().
         fs::write(
             config_file_path(&data_dir),
             br#"{"chunk_secs": 0, "server_url": "http://127.0.0.1:8080"}"#,
@@ -3807,7 +3808,6 @@ mod tests {
         .unwrap();
         assert!(RecorderConfig::load(&data_dir).is_err());
 
-        // Transactional apply_patch leaves config untouched on conflict or invalid field.
         let mut cfg = valid.clone();
         assert!(
             cfg.apply_patch(&ConfigPatch {

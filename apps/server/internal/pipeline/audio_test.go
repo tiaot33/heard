@@ -94,6 +94,108 @@ func TestSplitDualTrackWAVRealFFmpeg(t *testing.T) {
 	}
 }
 
+func TestSplitDualTrackOggOpusRealFFmpeg(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	wavPath := filepath.Join(tmpDir, "dual.wav")
+	oggPath := filepath.Join(tmpDir, "dual.ogg")
+	synthesizeStereoToneWAV(t, wavPath, 48000, 1.5, 440, 0)
+
+	encCmd := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+		"-i", wavPath,
+		"-c:a", "libopus", "-b:a", "48k", "-application", "audio", "-mapping_family", "255",
+		oggPath,
+	)
+	if out, err := encCmd.CombinedOutput(); err != nil {
+		t.Skipf("ffmpeg libopus encoder unavailable: %v (%s)", err, bytes.TrimSpace(out))
+	}
+
+	// Patch OpusHead mapping_family from 255 to 1 (Vorbis stereo layout with
+	// streams=2, coupled=0, mapping=[0,1]) and recompute Ogg page 0 CRC-32 so
+	// this test matches apps/recorder's exact uncoupled dual-mono Ogg Opus header.
+	oggBytes, err := os.ReadFile(oggPath)
+	if err != nil {
+		t.Fatalf("read generated ogg: %v", err)
+	}
+	if len(oggBytes) < 51 || string(oggBytes[0:4]) != "OggS" || oggBytes[26] != 1 || oggBytes[27] != 23 || string(oggBytes[28:36]) != "OpusHead" {
+		t.Fatalf("unexpected Ogg OpusHead page structure (len=%d)", len(oggBytes))
+	}
+	if oggBytes[28+19] != 2 || oggBytes[28+20] != 0 || oggBytes[28+21] != 0 || oggBytes[28+22] != 1 {
+		t.Fatalf("expected uncoupled dual-mono mapping (streams=2, coupled=0, map=[0,1]), got streams=%d coupled=%d map=[%d,%d]",
+			oggBytes[28+19], oggBytes[28+20], oggBytes[28+21], oggBytes[28+22])
+	}
+	oggBytes[28+18] = 1
+	clear(oggBytes[22:26])
+	var crc uint32
+	for _, b := range oggBytes[:51] {
+		crc ^= uint32(b) << 24
+		for range 8 {
+			if crc&0x8000_0000 != 0 {
+				crc = (crc << 1) ^ 0x04c1_1db7
+			} else {
+				crc <<= 1
+			}
+		}
+	}
+	binary.LittleEndian.PutUint32(oggBytes[22:26], crc)
+	if err := os.WriteFile(oggPath, oggBytes, 0o644); err != nil {
+		t.Fatalf("write mapping_family=1 ogg: %v", err)
+	}
+
+	probe, err := ingest.ProbeAudio(ctx, oggPath)
+	if err != nil {
+		t.Fatalf("ProbeAudio ogg: %v", err)
+	}
+	if probe.Channels != 2 {
+		t.Fatalf("ogg probe channels = %d, want 2", probe.Channels)
+	}
+
+	outDir := filepath.Join(tmpDir, "split-ogg")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatalf("mkdir outDir: %v", err)
+	}
+	leftPath, rightPath, err := SplitDualTrackWAV(ctx, "ffmpeg", oggPath, outDir)
+	if err != nil {
+		t.Fatalf("SplitDualTrackWAV(ogg): %v", err)
+	}
+
+	rms := func(path string) float64 {
+		raw, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Fatalf("read %s: %v", path, readErr)
+		}
+		dataIdx := bytes.Index(raw, []byte("data"))
+		if dataIdx < 0 || dataIdx+8 > len(raw) {
+			t.Fatalf("wav %s missing data chunk", path)
+		}
+		dataLen := int(binary.LittleEndian.Uint32(raw[dataIdx+4 : dataIdx+8]))
+		pcm := raw[dataIdx+8 : min(dataIdx+8+dataLen, len(raw))]
+		n := len(pcm) / 2
+		var sumSq float64
+		for i := range n {
+			s := int16(binary.LittleEndian.Uint16(pcm[i*2 : i*2+2]))
+			sumSq += float64(s) * float64(s)
+		}
+		return math.Sqrt(sumSq / float64(max(n, 1)))
+	}
+
+	leftRMS := rms(leftPath)
+	rightRMS := rms(rightPath)
+	if leftRMS < 4000 {
+		t.Fatalf("expected strong left channel tone, got RMS %.2f", leftRMS)
+	}
+	if rightRMS > 0 {
+		crosstalkDB := 20 * math.Log10(rightRMS/leftRMS)
+		if crosstalkDB > -50.0 {
+			t.Fatalf("expected Ogg Opus crosstalk <= -50 dB, got %.2f dB (L=%.2f, R=%.2f)", crosstalkDB, leftRMS, rightRMS)
+		}
+	}
+}
+
 func TestResolveArchivedAudioPathPreventsTraversal(t *testing.T) {
 	rootDir := t.TempDir()
 	dataDir := filepath.Join(rootDir, "data")

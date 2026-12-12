@@ -1572,6 +1572,28 @@
     });
     audioEl.addEventListener("error", async () => {
       const currentSrc = audioEl.getAttribute("src") || "";
+      const selectedAsset = state.selectedAudioAssets.find((a) => a.asset_id === state.selectedAssetId);
+      const assetCodec = String(selectedAsset?.codec || "").toLowerCase();
+      const assetName = String(selectedAsset?.original_filename || "").toLowerCase();
+      const isOggOpus =
+        assetCodec === "ogg_opus" ||
+        assetCodec === "ogg" ||
+        assetCodec === "opus" ||
+        assetName.endsWith(".ogg") ||
+        assetName.endsWith(".opus");
+      if (
+        audioEl.error &&
+        audioEl.error.code === 4 &&
+        isOggOpus &&
+        typeof audioEl.canPlayType === "function" &&
+        audioEl.canPlayType('audio/ogg; codecs="opus"') === ""
+      ) {
+        const assetInfo = $("detail-asset-info");
+        if (assetInfo && !assetInfo.textContent.includes("不支持 Ogg Opus")) {
+          assetInfo.textContent = `${assetInfo.textContent} · 当前浏览器不支持 Ogg Opus 播放（请升级至 Safari 18.4+ 或改用 Chrome / Firefox）`;
+        }
+        return;
+      }
       if (!state.token || !currentSrc || state.audioRefreshing || state.audioRetriedSrc === currentSrc) {
         return;
       }

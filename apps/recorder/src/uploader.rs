@@ -1,3 +1,4 @@
+use crate::encoder::audio_upload_part_metadata;
 use crate::meta::now_utc;
 use crate::outbox::{Outbox, OutboxEntry, OutboxSessionLock, UploadStatus};
 use anyhow::{Context, Result, bail};
@@ -111,6 +112,7 @@ impl MultipartUploadReader {
             .len();
 
         let boundary = format!("heard-boundary-{}", Uuid::new_v4().simple());
+        let (upload_filename, audio_content_type) = audio_upload_part_metadata(audio_path);
 
         let mut prefix = Vec::with_capacity(meta_json_bytes.len() + 256);
         prefix.extend_from_slice(b"--");
@@ -123,9 +125,12 @@ impl MultipartUploadReader {
         prefix.extend_from_slice(boundary.as_bytes());
         prefix.extend_from_slice(b"\r\n");
         prefix.extend_from_slice(
-            b"Content-Disposition: form-data; name=\"audio\"; filename=\"audio.wav\"\r\n",
+            format!(
+                "Content-Disposition: form-data; name=\"audio\"; filename=\"{upload_filename}\"\r\n"
+            )
+            .as_bytes(),
         );
-        prefix.extend_from_slice(b"Content-Type: audio/wav\r\n\r\n");
+        prefix.extend_from_slice(format!("Content-Type: {audio_content_type}\r\n\r\n").as_bytes());
 
         let mut suffix = Vec::with_capacity(boundary.len() + 16);
         suffix.extend_from_slice(b"\r\n--");
@@ -470,6 +475,7 @@ impl Uploader {
 mod tests {
     use super::*;
     use crate::chunker::{ChunkedSessionConfig, ChunkedSessionWriter, encode_stereo_pcm16_wav_header};
+    use crate::cli::AudioCodec;
     use crate::meta::{IngestMeta, SealedSessionMetaParams, hex_encode_lower};
     use crate::outbox::{UploadState, UploadStatus};
     use sha2::{Digest, Sha256};
@@ -498,6 +504,7 @@ mod tests {
     struct ReceivedUpload {
         auth_header: Option<String>,
         meta_json: Vec<u8>,
+        audio_part_headers: String,
         audio_sha256: String,
         audio_bytes: u64,
     }
@@ -576,6 +583,9 @@ mod tests {
         let meta_hdr_end = find_subslice(&prefix_buf, b"\r\n\r\n").expect("meta header end") + 4;
         let mid_pos = find_subslice(&prefix_buf, mid_delim.as_bytes()).expect("mid boundary");
         let meta_json = prefix_buf[meta_hdr_end..mid_pos].to_vec();
+        let audio_part_headers =
+            String::from_utf8_lossy(&prefix_buf[mid_pos + mid_delim.len()..audio_start_idx - 4])
+                .into_owned();
 
         let suffix_len = end_delim.len();
         let mut hasher = Sha256::new();
@@ -607,6 +617,7 @@ mod tests {
         Ok(ReceivedUpload {
             auth_header,
             meta_json,
+            audio_part_headers,
             audio_sha256: hex_encode_lower(&hasher.finalize()),
             audio_bytes,
         })
@@ -819,6 +830,7 @@ mod tests {
             session_client_id: session_id.clone(),
             source_app: "zoom".to_owned(),
             sample_rate_hz: sample_rate,
+            codec: AudioCodec::Wav,
             started_at: started,
             ended_at: ended,
             duration_ms: duration_secs * 1_000,
@@ -1059,6 +1071,7 @@ mod tests {
             session_client_id: sid.clone(),
             source_app: "zoom".to_owned(),
             sample_rate_hz: sample_rate,
+            codec: AudioCodec::Wav,
             started_at: now - time::Duration::seconds(20),
             ended_at: now,
             duration_ms: 20_000,
@@ -1251,6 +1264,81 @@ mod tests {
         assert_eq!(received.lock().unwrap().len(), 1);
         assert!(!outbox.root().join(&good_sid).exists());
         assert!(bad_audio.is_file());
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn outbox_uploads_ogg_opus_with_audio_ogg_headers_sha256_and_retain_uploaded() {
+        let data_dir = temp_dir("ogg-opus-upload");
+        let outbox = Outbox::new(data_dir.clone());
+
+        let mut cfg = ChunkedSessionConfig::new(data_dir.clone(), "feishu", 48_000, 60);
+        cfg.audio_codec = AudioCodec::OggOpus;
+        let sid = cfg.session_client_id.clone();
+        let mut writer = ChunkedSessionWriter::create(cfg).unwrap();
+        for i in 0..24_000i16 {
+            writer.write_frame(i.wrapping_mul(3), 0).unwrap();
+        }
+        let sealed = writer.finish_and_seal().unwrap().expect("sealed ogg");
+        assert_eq!(
+            sealed.audio_path.file_name().and_then(|n| n.to_str()),
+            Some("audio.ogg")
+        );
+        let expected_sha = sealed.meta.sha256.clone();
+        let expected_size = fs::metadata(&sealed.audio_path).unwrap().len();
+
+        let listed = outbox.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].audio_path, sealed.audio_path);
+        assert_eq!(listed[0].meta.codec.as_deref(), Some("ogg_opus"));
+        assert_eq!(listed[0].audio_size_bytes, expected_size);
+
+        let (server_url, received, server_handle) = spawn_mock_server(vec![MockServerResponse {
+            status_line: "201 Created",
+            body: r#"{"session_id":"srv-ogg-1","job_id":"job-ogg-1","deduplicated":false,"status":"queued"}"#.to_owned(),
+        }]);
+
+        let mut upload_cfg = UploaderConfig::new(server_url, "ogg-token");
+        upload_cfg.retain_uploaded = true;
+        let uploader = Uploader::new(upload_cfg).unwrap();
+
+        let report = uploader.flush_outbox(&outbox, true).unwrap();
+        server_handle.join().unwrap();
+
+        assert_eq!(report.uploaded, 1);
+        assert_eq!(report.remaining_pending, 0);
+        assert!(outbox.list().unwrap().is_empty());
+
+        let retained_dir = report
+            .uploaded_destinations
+            .get(&sid)
+            .and_then(|p| p.as_ref())
+            .expect("retained ogg dir");
+        assert!(retained_dir.join("audio.ogg").is_file());
+        assert!(retained_dir.join("meta.json").is_file());
+
+        let captured = received.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].audio_bytes, expected_size);
+        assert_eq!(captured[0].audio_sha256, expected_sha);
+        assert!(
+            captured[0]
+                .audio_part_headers
+                .contains("filename=\"audio.ogg\""),
+            "expected filename=\"audio.ogg\" in headers: {}",
+            captured[0].audio_part_headers
+        );
+        assert!(
+            captured[0]
+                .audio_part_headers
+                .contains("Content-Type: audio/ogg"),
+            "expected Content-Type: audio/ogg in headers: {}",
+            captured[0].audio_part_headers
+        );
+        let parsed_meta = IngestMeta::from_json_strict(&captured[0].meta_json).unwrap();
+        assert_eq!(parsed_meta.codec.as_deref(), Some("ogg_opus"));
+        assert_eq!(parsed_meta.sha256, expected_sha);
 
         let _ = fs::remove_dir_all(&data_dir);
     }

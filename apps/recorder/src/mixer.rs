@@ -2,7 +2,9 @@ use crate::capture::SampleConsumer;
 use crate::capture::resampler::{MonoResampler, sanitize_sample};
 use crate::chunker::{
     ChunkedSessionConfig, ChunkedSessionWriter, RiffCapacityLimitError, SealedSession,
+    StagedSessionForSeal,
 };
+use crate::cli::AudioCodec;
 use crate::meta::now_utc;
 use crate::preroll::PreRollBuffer;
 use anyhow::{Context, Result};
@@ -51,7 +53,7 @@ impl MixerConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct MixerStats {
     pub frames_written: u64,
     pub preroll_frames_flushed: u64,
@@ -63,6 +65,7 @@ pub struct MixerStats {
     pub wall_clock_zero_filled_frames: u64,
     pub wall_clock_reanchors: u64,
     pub sealed_session: Option<SealedSession>,
+    pub pending_seal: Option<StagedSessionForSeal>,
 }
 
 #[derive(Debug, Clone)]
@@ -305,6 +308,7 @@ enum MixerControlMsg {
 
 pub struct AudioMixerHandle {
     stop_flag: Arc<AtomicBool>,
+    defer_seal: Arc<AtomicBool>,
     frames_written_live: Arc<AtomicU64>,
     ctrl_tx: SyncSender<MixerControlMsg>,
     join_handle: Option<JoinHandle<Result<MixerStats>>>,
@@ -376,6 +380,8 @@ impl AudioMixerHandle {
     ) -> Result<Self> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_thread = Arc::clone(&stop_flag);
+        let defer_seal = Arc::new(AtomicBool::new(false));
+        let defer_seal_thread = Arc::clone(&defer_seal);
         let frames_written_live = Arc::new(AtomicU64::new(0));
         let frames_written_thread = Arc::clone(&frames_written_live);
         let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(CONTROL_CHANNEL_CAPACITY);
@@ -383,13 +389,15 @@ impl AudioMixerHandle {
         let join_handle = thread::Builder::new()
             .name("heard-mixer-writer".to_owned())
             .spawn(move || {
+                let max_frames = sink.max_frames();
                 let ctx = MixerLoopContext {
                     config,
                     capture_armed: &capture_armed,
                     ctrl_rx,
                     stop_flag: &stop_flag_thread,
+                    defer_seal: Some(&defer_seal_thread),
                     frames_written_live: Some(&frames_written_thread),
-                    max_frames: MAX_RIFF_PCM_FRAMES,
+                    max_frames,
                 };
                 run_mixer_loop_with_context(sink, mic_rx, sys_rx, ctx)
             })
@@ -397,6 +405,7 @@ impl AudioMixerHandle {
 
         Ok(Self {
             stop_flag,
+            defer_seal,
             frames_written_live,
             ctrl_tx,
             join_handle: Some(join_handle),
@@ -507,6 +516,15 @@ impl AudioMixerHandle {
             .join()
             .map_err(|_| anyhow::anyhow!("AudioMixerWriter thread panicked"))?
     }
+
+    /// Stops the mixer thread and finalizes only the active staging chunk WAV
+    /// and `session.json`, returning [`MixerStats::pending_seal`] so heavy
+    /// WAV merge or Ogg Opus compression can run on a background thread without
+    /// blocking the daemon control loop or standby pre-roll restart.
+    pub fn stop_and_join_deferred(self) -> Result<MixerStats> {
+        self.defer_seal.store(true, Ordering::Release);
+        self.stop_and_join()
+    }
 }
 
 impl Drop for AudioMixerHandle {
@@ -553,6 +571,16 @@ impl RecordingSink {
         }
     }
 
+    fn max_frames(&self) -> u64 {
+        match self {
+            Self::SingleFile(_) => MAX_RIFF_PCM_FRAMES,
+            Self::Chunked(chunker) => match chunker.audio_codec() {
+                AudioCodec::Wav => MAX_RIFF_PCM_FRAMES,
+                AudioCodec::OggOpus => u64::MAX,
+            },
+        }
+    }
+
     fn write_stereo_frame(&mut self, left_i16: i16, right_i16: i16) -> Result<()> {
         match self {
             Self::SingleFile(writer) => {
@@ -572,6 +600,15 @@ impl RecordingSink {
 enum MixerSink {
     Standby(PreRollBuffer),
     Recording(RecordingSink),
+}
+
+impl MixerSink {
+    fn max_frames(&self) -> u64 {
+        match self {
+            Self::Standby(_) => MAX_RIFF_PCM_FRAMES,
+            Self::Recording(sink) => sink.max_frames(),
+        }
+    }
 }
 
 struct MixerState<'a> {
@@ -639,6 +676,12 @@ impl<'a> MixerState<'a> {
             cfg.started_at_override = Some(backdated);
         }
         let mut writer = RecordingSink::from_target(target, target_sample_rate)?;
+        let writer_max_frames = writer.max_frames();
+        if writer_max_frames == u64::MAX {
+            self.max_frames = u64::MAX;
+        } else {
+            self.max_frames = self.max_frames.min(writer_max_frames);
+        }
         let mut flushed = 0u64;
         let max_frames = self.max_frames;
         let frames_written = &mut self.frames_written;
@@ -745,6 +788,7 @@ impl<'a> MixerState<'a> {
         self,
         wall_clock_zero_filled_frames: u64,
         wall_clock_reanchors: u64,
+        defer_seal: bool,
     ) -> Result<MixerStats> {
         match self.sink {
             MixerSink::Recording(RecordingSink::SingleFile(writer)) => {
@@ -762,25 +806,46 @@ impl<'a> MixerState<'a> {
                     wall_clock_zero_filled_frames,
                     wall_clock_reanchors,
                     sealed_session: None,
+                    pending_seal: None,
                 })
             }
             MixerSink::Recording(RecordingSink::Chunked(chunker)) => {
-                let sealed = chunker
-                    .finish_and_seal()
-                    .context("failed to seal chunked recording session")?;
-                let wav_created = sealed.is_some();
-                Ok(MixerStats {
-                    frames_written: self.frames_written,
-                    preroll_frames_flushed: self.preroll_frames_flushed,
-                    wav_created,
-                    mic_rms_db: compute_rms_db(self.mic_sum_sq, self.frames_written),
-                    sys_rms_db: compute_rms_db(self.sys_sum_sq, self.frames_written),
-                    mic_zero_filled_frames: self.mic_zero_filled_frames,
-                    sys_zero_filled_frames: self.sys_zero_filled_frames,
-                    wall_clock_zero_filled_frames,
-                    wall_clock_reanchors,
-                    sealed_session: sealed,
-                })
+                if defer_seal {
+                    let staged = chunker
+                        .finish_staging_for_seal()
+                        .context("failed to finalize staged chunked session")?;
+                    Ok(MixerStats {
+                        frames_written: self.frames_written,
+                        preroll_frames_flushed: self.preroll_frames_flushed,
+                        wav_created: self.frames_written > 0,
+                        mic_rms_db: compute_rms_db(self.mic_sum_sq, self.frames_written),
+                        sys_rms_db: compute_rms_db(self.sys_sum_sq, self.frames_written),
+                        mic_zero_filled_frames: self.mic_zero_filled_frames,
+                        sys_zero_filled_frames: self.sys_zero_filled_frames,
+                        wall_clock_zero_filled_frames,
+                        wall_clock_reanchors,
+                        sealed_session: None,
+                        pending_seal: Some(staged),
+                    })
+                } else {
+                    let sealed = chunker
+                        .finish_and_seal()
+                        .context("failed to seal chunked recording session")?;
+                    let wav_created = sealed.is_some();
+                    Ok(MixerStats {
+                        frames_written: self.frames_written,
+                        preroll_frames_flushed: self.preroll_frames_flushed,
+                        wav_created,
+                        mic_rms_db: compute_rms_db(self.mic_sum_sq, self.frames_written),
+                        sys_rms_db: compute_rms_db(self.sys_sum_sq, self.frames_written),
+                        mic_zero_filled_frames: self.mic_zero_filled_frames,
+                        sys_zero_filled_frames: self.sys_zero_filled_frames,
+                        wall_clock_zero_filled_frames,
+                        wall_clock_reanchors,
+                        sealed_session: sealed,
+                        pending_seal: None,
+                    })
+                }
             }
             MixerSink::Standby(mut preroll) => {
                 preroll.clear();
@@ -795,6 +860,7 @@ impl<'a> MixerState<'a> {
                     wall_clock_zero_filled_frames: 0,
                     wall_clock_reanchors,
                     sealed_session: None,
+                    pending_seal: None,
                 })
             }
         }
@@ -979,6 +1045,7 @@ struct MixerLoopContext<'a> {
     capture_armed: &'a AtomicBool,
     ctrl_rx: Receiver<MixerControlMsg>,
     stop_flag: &'a AtomicBool,
+    defer_seal: Option<&'a AtomicBool>,
     frames_written_live: Option<&'a AtomicU64>,
     max_frames: u64,
 }
@@ -1330,7 +1397,11 @@ fn run_mixer_loop_with_context(
     })();
 
     match loop_result {
-        Ok(()) => state.finalize(wall_clock.zero_filled_frames(), wall_clock.reanchor_count()),
+        Ok(()) => state.finalize(
+            wall_clock.zero_filled_frames(),
+            wall_clock.reanchor_count(),
+            ctx.defer_seal.is_some_and(|f| f.load(Ordering::Acquire)),
+        ),
         Err(err) => {
             let seal_chunked = err.downcast_ref::<RiffCapacityLimitError>().is_some();
             state.finalize_best_effort(seal_chunked);
@@ -1749,6 +1820,7 @@ mod tests {
                 capture_armed: &armed,
                 ctrl_rx,
                 stop_flag: &stop_flag,
+                defer_seal: None,
                 frames_written_live: None,
                 max_frames: 100,
             },
@@ -1841,6 +1913,7 @@ mod tests {
                 capture_armed: &armed,
                 ctrl_rx,
                 stop_flag: &stop_flag,
+                defer_seal: None,
                 frames_written_live: None,
                 max_frames: MAX_RIFF_PCM_FRAMES,
             },
@@ -2226,6 +2299,7 @@ mod tests {
                 capture_armed: &armed,
                 ctrl_rx,
                 stop_flag: &stop_flag,
+                defer_seal: None,
                 frames_written_live: None,
                 max_frames: MAX_RIFF_PCM_FRAMES,
             },
@@ -2516,6 +2590,7 @@ mod tests {
                 capture_armed: &armed,
                 ctrl_rx,
                 stop_flag: &stop_flag,
+                defer_seal: None,
                 frames_written_live: None,
                 max_frames: 100,
             },
@@ -2535,6 +2610,85 @@ mod tests {
         assert_eq!(spec.channels, 2);
         assert_eq!(left.len(), 100);
         assert_eq!(right.len(), 100);
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn ogg_opus_chunked_recording_and_standby_promotion_are_not_capped_at_wav_riff_limit() {
+        let data_dir = temp_wav_path("ogg-opus-no-riff-cap").with_extension("dir");
+        let _ = std::fs::remove_dir_all(&data_dir);
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let mut ogg_cfg = ChunkedSessionConfig::new(data_dir.clone(), "zoom", 48_000, 60);
+        ogg_cfg.audio_codec = AudioCodec::OggOpus;
+        let ogg_writer = ChunkedSessionWriter::create(ogg_cfg.clone()).unwrap();
+        let ogg_sink = MixerSink::Recording(RecordingSink::Chunked(Box::new(ogg_writer)));
+        assert_eq!(ogg_sink.max_frames(), u64::MAX);
+        drop(ogg_sink);
+        let _ = std::fs::remove_dir_all(&data_dir);
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let wav_cfg = ChunkedSessionConfig::new(data_dir.clone(), "zoom", 48_000, 60);
+        let wav_writer = ChunkedSessionWriter::create(wav_cfg).unwrap();
+        let wav_sink = MixerSink::Recording(RecordingSink::Chunked(Box::new(wav_writer)));
+        assert_eq!(wav_sink.max_frames(), MAX_RIFF_PCM_FRAMES);
+        drop(wav_sink);
+
+        let (mut mic_tx, mic_rx) = create_ring_buffer(4_096);
+        let (mut sys_tx, sys_rx) = create_ring_buffer(4_096);
+        let tone = sine_wave(440.0, 48_000, 250, 0.5);
+        assert_eq!(mic_tx.push_slice(&tone), 250);
+        assert_eq!(sys_tx.push_slice(&tone), 250);
+
+        let armed = Arc::new(AtomicBool::new(true));
+        let armed_bg = Arc::clone(&armed);
+        let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(CONTROL_CHANNEL_CAPACITY);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_flag);
+        let mut promote_cfg = ChunkedSessionConfig::new(data_dir.clone(), "feishu", 48_000, 60);
+        promote_cfg.audio_codec = AudioCodec::OggOpus;
+
+        let handle = thread::spawn(move || {
+            run_mixer_loop_with_context(
+                MixerSink::Standby(PreRollBuffer::for_duration(48_000, 1)),
+                mic_rx,
+                sys_rx,
+                MixerLoopContext {
+                    config: MixerConfig::new(48_000, 48_000, 48_000),
+                    capture_armed: &armed_bg,
+                    ctrl_rx,
+                    stop_flag: &stop_bg,
+                    defer_seal: None,
+                    frames_written_live: None,
+                    max_frames: 100,
+                },
+            )
+        });
+
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        ctrl_tx
+            .send(MixerControlMsg::PromoteToRecording {
+                target: RecordingTarget::Chunked(promote_cfg),
+                cancel_flag: None,
+                ack: ack_tx,
+            })
+            .unwrap();
+        let _flushed = ack_rx.recv().unwrap().unwrap();
+        let more = sine_wave(880.0, 48_000, 150, 0.5);
+        assert_eq!(mic_tx.push_slice(&more), 150);
+        assert_eq!(sys_tx.push_slice(&more), 150);
+        thread::sleep(Duration::from_millis(50));
+        stop_flag.store(true, Ordering::Release);
+
+        let stats = handle.join().unwrap().unwrap();
+        assert!(
+            stats.frames_written >= 400,
+            "expected >= 400 frames without hitting WAV max_frames=100, got {}",
+            stats.frames_written
+        );
+        let sealed = stats.sealed_session.expect("sealed ogg");
+        assert_eq!(sealed.meta.codec.as_deref(), Some("ogg_opus"));
+        assert!(sealed.audio_path.ends_with("audio.ogg"));
 
         let _ = std::fs::remove_dir_all(&data_dir);
     }

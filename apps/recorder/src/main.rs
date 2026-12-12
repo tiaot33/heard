@@ -7,10 +7,10 @@ use heard_recorder::capture::{self, create_ring_buffer};
 use heard_recorder::chunker::{self, DEFAULT_CHUNK_SECS};
 #[cfg(target_os = "macos")]
 use heard_recorder::chunker::{
-    ChunkedSessionConfig, RiffCapacityLimitError, recover_incomplete_sessions,
+    ChunkedSessionConfig, RiffCapacityLimitError, StagedSessionForSeal, recover_incomplete_sessions,
 };
 use heard_recorder::cli::{
-    self, Cli, Commands, DaemonCliOverrides, DaemonRuntimeConfig, RecorderConfig,
+    self, AudioCodec, Cli, Commands, DaemonCliOverrides, DaemonRuntimeConfig, RecorderConfig,
     ResolvedRuntimeArgs,
 };
 #[cfg(target_os = "macos")]
@@ -32,6 +32,8 @@ use heard_recorder::uploader::{self, Uploader, UploaderConfig};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -68,6 +70,7 @@ enum RecordMode {
     Chunked {
         data_dir: PathBuf,
         chunk_secs: u32,
+        audio_codec: AudioCodec,
         title_hint: Option<String>,
         tags: Vec<String>,
         server_url: Option<String>,
@@ -120,9 +123,14 @@ fn format_sealed_session_output(
 ) -> Vec<String> {
     let upload_dest = post_flush_report
         .and_then(|r| r.uploaded_destinations.get(&sealed.session_client_id));
+    let audio_file_name = sealed
+        .audio_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("audio.wav");
     let mut lines = match upload_dest {
         Some(Some(uploaded_dir)) => vec![
-            format!("output: {}", uploaded_dir.join("audio.wav").display()),
+            format!("output: {}", uploaded_dir.join(audio_file_name).display()),
             format!("meta_path: {}", uploaded_dir.join("meta.json").display()),
             format!("uploaded_dir: {}", uploaded_dir.display()),
             "upload_disposition: retained".to_owned(),
@@ -143,6 +151,25 @@ fn format_sealed_session_output(
     lines.push(format!("chunks_merged: {}", sealed.chunks_merged));
     lines.push(format!("sealed_frames: {}", sealed.frames_written));
     lines
+}
+
+fn validate_single_file_record_output(
+    path: &std::path::Path,
+    audio_codec: Option<AudioCodec>,
+) -> Result<()> {
+    if audio_codec == Some(AudioCodec::OggOpus) {
+        anyhow::bail!(
+            "cannot combine -o/--output (single-file WAV mode) with --audio-codec ogg_opus; omit -o to record Ogg Opus in chunked outbox mode"
+        );
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && !ext.eq_ignore_ascii_case("wav")
+    {
+        anyhow::bail!(
+            "-o/--output writes WAV only (got extension '.{ext}'); use a .wav path or omit -o with --audio-codec ogg_opus for chunked Ogg Opus recording"
+        );
+    }
+    Ok(())
 }
 
 fn resolve_effective_data_dir_override(
@@ -264,11 +291,15 @@ fn main() -> Result<()> {
             title_hint,
             tags,
             retain_uploaded,
+            audio_codec,
         } => {
             if output.is_some() && (chunk_secs.is_some() || outbox_dir.is_some()) {
                 anyhow::bail!(
                     "cannot combine -o/--output (single-file mode) with --chunk-secs or --outbox-dir (chunked outbox mode)"
                 );
+            }
+            if let Some(ref path) = output {
+                validate_single_file_record_output(path, audio_codec)?;
             }
             let duration = validate_record_args(sample_rate, duration)?;
             let watchdog_config = WatchdogConfig {
@@ -299,6 +330,7 @@ fn main() -> Result<()> {
                     RecordMode::Chunked {
                         data_dir: runtime.data_dir,
                         chunk_secs: secs,
+                        audio_codec: audio_codec.unwrap_or(runtime.persisted_config.audio_codec),
                         title_hint,
                         tags,
                         server_url: runtime.server_url,
@@ -783,6 +815,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
             RecordMode::Chunked {
                 data_dir,
                 chunk_secs,
+                audio_codec,
                 title_hint,
                 tags,
                 ..
@@ -793,6 +826,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                     opts.sample_rate,
                     *chunk_secs,
                 );
+                cfg.audio_codec = *audio_codec;
                 cfg.title_hint = title_hint.clone();
                 cfg.tags = tags.clone();
                 AudioMixerHandle::spawn_chunked(
@@ -946,6 +980,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                             RecordMode::Chunked {
                                 data_dir,
                                 chunk_secs,
+                                audio_codec,
                                 title_hint,
                                 tags,
                                 ..
@@ -956,6 +991,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                                     opts.sample_rate,
                                     *chunk_secs,
                                 );
+                                cfg.audio_codec = *audio_codec;
                                 cfg.title_hint = title_hint.clone();
                                 cfg.tags = tags.clone();
                                 mixer_handle.promote_to_chunked_cancellable(
@@ -1757,6 +1793,124 @@ impl ActiveDaemonCapture {
         }
         stats_res
     }
+
+    fn stop_and_queue_seal(
+        self,
+        state_machine: &mut StateMachine,
+        sealer: &SealingHandle,
+    ) -> Result<(mixer::MixerStats, bool)> {
+        self.capture_armed.store(false, Ordering::Release);
+        let was_standby = state_machine.state() == RecorderState::StandbyPreRoll;
+        if !was_standby {
+            state_machine.begin_sealing()?;
+        }
+
+        // Destroy Tap & mic before finalizing staging so the menu bar purple indicator turns off immediately.
+        drop(self.tap_capture);
+        drop(self.pending_rebuild);
+        drop(self.mic_capture);
+
+        let stats_res = self.mixer_handle.stop_and_join_deferred();
+        if was_standby {
+            let _ = state_machine.exit_standby();
+        } else {
+            let _ = state_machine.finish_sealing();
+        }
+        let mut stats = stats_res?;
+        let mut enqueued_background = false;
+        if let Some(staged) = stats.pending_seal.take() {
+            enqueued_background = sealer.enqueue(staged)?;
+        }
+        Ok((stats, enqueued_background))
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct SealingHandle {
+    tx: Option<mpsc::Sender<StagedSessionForSeal>>,
+    pending_count: Arc<AtomicUsize>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "macos")]
+impl SealingHandle {
+    fn spawn(uploader_tx: mpsc::Sender<UploaderCommand>) -> Result<Self> {
+        let (tx, rx) = mpsc::channel::<StagedSessionForSeal>();
+        let pending_count = Arc::new(AtomicUsize::new(0));
+        let pending_bg = Arc::clone(&pending_count);
+
+        let handle = thread::Builder::new()
+            .name("heard-sealer".to_owned())
+            .spawn(move || {
+                while let Ok(staged) = rx.recv() {
+                    let sid = staged.session_client_id().to_owned();
+                    let codec = staged.audio_codec();
+                    match staged.seal() {
+                        Ok(Some(sealed)) => {
+                            eprintln!(
+                                "daemon: background sealed session_client_id={} codec={} frames={} path={}",
+                                sealed.session_client_id,
+                                codec,
+                                sealed.frames_written,
+                                sealed.audio_path.display()
+                            );
+                            let _ = uploader_tx.send(UploaderCommand::Trigger);
+                        }
+                        Ok(None) => {
+                            eprintln!(
+                                "daemon: background seal discarded empty session_client_id={sid}"
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "daemon: warning: background seal failed for session_client_id={sid} (staging preserved): {err:#}"
+                            );
+                        }
+                    }
+                    pending_bg.fetch_sub(1, Ordering::AcqRel);
+                }
+            })
+            .context("failed to spawn background sealing thread")?;
+
+        Ok(Self {
+            tx: Some(tx),
+            pending_count,
+            handle: Some(handle),
+        })
+    }
+
+    fn enqueue(&self, staged: StagedSessionForSeal) -> Result<bool> {
+        if let Some(ref tx) = self.tx {
+            self.pending_count.fetch_add(1, Ordering::AcqRel);
+            match tx.send(staged) {
+                Ok(()) => return Ok(true),
+                Err(send_err) => {
+                    self.pending_count.fetch_sub(1, Ordering::AcqRel);
+                    let fallback = send_err.0;
+                    eprintln!(
+                        "daemon: warning: background sealer channel closed; sealing session {} inline",
+                        fallback.session_client_id()
+                    );
+                    let _ = fallback.seal()?;
+                    return Ok(false);
+                }
+            }
+        }
+        let _ = staged.seal()?;
+        Ok(false)
+    }
+
+    #[cfg(test)]
+    fn pending_count(&self) -> usize {
+        self.pending_count.load(Ordering::Acquire)
+    }
+
+    fn shutdown_and_join(mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1879,6 +2033,11 @@ impl UploaderHandle {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn trigger_sender(&self) -> mpsc::Sender<UploaderCommand> {
+        self.tx.clone()
+    }
+
     fn reconfigure(&mut self, uploader: Option<Uploader>) -> Result<()> {
         let next_active = uploader.is_some();
         let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1956,6 +2115,7 @@ struct DaemonControlState<'a> {
     outbox: &'a Outbox,
     blacklist: &'a mut BlacklistConfig,
     uploader: &'a mut UploaderHandle,
+    sealer: &'a SealingHandle,
     process_watcher: &'a detect::macos_procs::MacosAudioProcessWatcher,
     meeting_detector: &'a mut detect::rules::MeetingDetector,
     state_machine: &'a mut StateMachine,
@@ -2016,6 +2176,7 @@ fn handle_daemon_control_request(
                 ctx.opts.sample_rate,
                 ctx.opts.runtime_cfg.effective.chunk_secs,
             );
+            chunk_cfg.audio_codec = ctx.opts.runtime_cfg.effective.audio_codec;
             chunk_cfg.title_hint = title_hint;
             chunk_cfg.tags = tags;
             let sid = chunk_cfg.session_client_id.clone();
@@ -2084,12 +2245,14 @@ fn handle_daemon_control_request(
                 return ControlResponse::err("no active capture handle");
             };
             let sid = cap.session_client_id.clone();
-            match cap.stop_and_seal(ctx.state_machine) {
-                Ok(stats) => {
+            match cap.stop_and_queue_seal(ctx.state_machine, ctx.sealer) {
+                Ok((stats, enqueued_background)) => {
                     if !ctx.opts.runtime_cfg.effective.auto_detect {
                         ctx.meeting_detector.reset();
                     }
-                    ctx.uploader.trigger();
+                    if !enqueued_background {
+                        ctx.uploader.trigger();
+                    }
                     if let Err(err) = maybe_start_standby_capture(
                         ctx.opts,
                         ctx.blacklist,
@@ -2106,6 +2269,14 @@ fn handle_daemon_control_request(
                         .as_ref()
                         .map(|s| s.session_client_id.clone())
                         .or(sid);
+                    let message = if enqueued_background {
+                        format!(
+                            "sealing recording in background ({} frames)",
+                            stats.frames_written
+                        )
+                    } else {
+                        format!("sealed recording ({} frames)", stats.frames_written)
+                    };
                     ControlResponse {
                         ok: true,
                         error: None,
@@ -2113,10 +2284,7 @@ fn handle_daemon_control_request(
                         blacklist: None,
                         config: None,
                         session_client_id: sealed_id,
-                        message: Some(format!(
-                            "sealed recording ({} frames)",
-                            stats.frames_written
-                        )),
+                        message: Some(message),
                     }
                 }
                 Err(err) => ControlResponse::err(format!("failed to seal recording: {err:#}")),
@@ -2406,6 +2574,7 @@ fn cmd_daemon_platform(startup: DaemonStartupArgs) -> Result<()> {
 
     let initial_uploader = build_uploader_for_config(&opts.runtime_cfg.effective)?;
     let mut uploader = UploaderHandle::spawn(opts.data_dir.clone(), initial_uploader)?;
+    let sealer = SealingHandle::spawn(uploader.trigger_sender())?;
     if !recovery.recovered.is_empty() {
         uploader.trigger();
     }
@@ -2461,6 +2630,7 @@ fn cmd_daemon_platform(startup: DaemonStartupArgs) -> Result<()> {
                 outbox: &outbox,
                 blacklist: &mut blacklist,
                 uploader: &mut uploader,
+                sealer: &sealer,
                 process_watcher: &process_watcher,
                 meeting_detector: &mut meeting_detector,
                 state_machine: &mut state_machine,
@@ -2491,12 +2661,13 @@ fn cmd_daemon_platform(startup: DaemonStartupArgs) -> Result<()> {
                 Some(MeetingEvent::MeetingStarted { app_id, .. })
                     if opts.runtime_cfg.effective.auto_detect =>
                 {
-                    let chunk_cfg = ChunkedSessionConfig::new(
+                    let mut chunk_cfg = ChunkedSessionConfig::new(
                         opts.data_dir.clone(),
                         app_id.as_str(),
                         opts.sample_rate,
                         opts.runtime_cfg.effective.chunk_secs,
                     );
+                    chunk_cfg.audio_codec = opts.runtime_cfg.effective.audio_codec;
                     let sid = chunk_cfg.session_client_id.clone();
                     if state_machine.state() == RecorderState::StandbyPreRoll
                         && let Some(ref mut cap) = active_capture
@@ -2548,16 +2719,23 @@ fn cmd_daemon_platform(startup: DaemonStartupArgs) -> Result<()> {
                             RecorderState::Recording | RecorderState::RecoveringTap
                         );
                     if should_auto_stop && let Some(cap) = active_capture.take() {
-                        match cap.stop_and_seal(&mut state_machine) {
-                            Ok(stats) => {
+                        match cap.stop_and_queue_seal(&mut state_machine, &sealer) {
+                            Ok((stats, enqueued_background)) => {
                                 eprintln!(
-                                    "daemon: auto-detect sealed meeting (app={app_id}, frames={})",
+                                    "daemon: auto-detect {} meeting (app={app_id}, frames={})",
+                                    if enqueued_background {
+                                        "queued background seal for"
+                                    } else {
+                                        "sealed"
+                                    },
                                     stats.frames_written
                                 );
                                 if !opts.runtime_cfg.effective.auto_detect {
                                     meeting_detector.reset();
                                 }
-                                uploader.trigger();
+                                if !enqueued_background {
+                                    uploader.trigger();
+                                }
                                 if let Err(err) = maybe_start_standby_capture(
                                     &opts,
                                     &blacklist,
@@ -2583,19 +2761,20 @@ fn cmd_daemon_platform(startup: DaemonStartupArgs) -> Result<()> {
         if let Some(ref mut cap) = active_capture {
             if cap.mixer_handle.is_finished() {
                 if let Some(finished_cap) = active_capture.take() {
-                    let sealed_for_upload = match finished_cap.stop_and_seal(&mut state_machine) {
-                        Ok(_) => true,
-                        Err(err) if err.downcast_ref::<RiffCapacityLimitError>().is_some() => {
-                            eprintln!(
-                                "daemon: recording reached 4 GiB RIFF limit and was sealed to outbox"
-                            );
-                            true
-                        }
-                        Err(err) => {
-                            eprintln!("daemon: mixer exited unexpectedly: {err:#}");
-                            false
-                        }
-                    };
+                    let sealed_for_upload =
+                        match finished_cap.stop_and_queue_seal(&mut state_machine, &sealer) {
+                            Ok((_, enqueued_background)) => !enqueued_background,
+                            Err(err) if err.downcast_ref::<RiffCapacityLimitError>().is_some() => {
+                                eprintln!(
+                                    "daemon: recording reached 4 GiB RIFF limit and was sealed to outbox"
+                                );
+                                true
+                            }
+                            Err(err) => {
+                                eprintln!("daemon: mixer exited unexpectedly: {err:#}");
+                                false
+                            }
+                        };
                     if !opts.runtime_cfg.effective.auto_detect {
                         meeting_detector.reset();
                     }
@@ -2631,6 +2810,7 @@ fn cmd_daemon_platform(startup: DaemonStartupArgs) -> Result<()> {
                     outbox: &outbox,
                     blacklist: &mut blacklist,
                     uploader: &mut uploader,
+                    sealer: &sealer,
                     process_watcher: &process_watcher,
                     meeting_detector: &mut meeting_detector,
                     state_machine: &mut state_machine,
@@ -2643,10 +2823,10 @@ fn cmd_daemon_platform(startup: DaemonStartupArgs) -> Result<()> {
     }
 
     if let Some(cap) = active_capture.take() {
-        match cap.stop_and_seal(&mut state_machine) {
-            Ok(stats) => {
+        match cap.stop_and_queue_seal(&mut state_machine, &sealer) {
+            Ok((stats, _)) => {
                 eprintln!(
-                    "daemon: shutdown sealed active session (frames={})",
+                    "daemon: shutdown finalized active session (frames={})",
                     stats.frames_written
                 );
             }
@@ -2658,6 +2838,7 @@ fn cmd_daemon_platform(startup: DaemonStartupArgs) -> Result<()> {
 
     drop(process_watcher);
     drop(control_server);
+    sealer.shutdown_and_join();
     uploader.shutdown_and_join();
 
     eprintln!("daemon stopped cleanly");
@@ -3327,6 +3508,7 @@ mod windows_platform {
                 RecordMode::Chunked {
                     data_dir,
                     chunk_secs,
+                    audio_codec,
                     title_hint,
                     tags,
                     ..
@@ -3337,6 +3519,7 @@ mod windows_platform {
                         opts.sample_rate,
                         *chunk_secs,
                     );
+                    cfg.audio_codec = *audio_codec;
                     cfg.title_hint = title_hint.clone();
                     cfg.tags = tags.clone();
                     WindowsMixerStart::Chunked(cfg)
@@ -3457,6 +3640,7 @@ mod windows_platform {
                                 RecordMode::Chunked {
                                     data_dir,
                                     chunk_secs,
+                                    audio_codec,
                                     title_hint,
                                     tags,
                                     ..
@@ -3467,6 +3651,7 @@ mod windows_platform {
                                         opts.sample_rate,
                                         *chunk_secs,
                                     );
+                                    cfg.audio_codec = *audio_codec;
                                     cfg.title_hint = title_hint.clone();
                                     cfg.tags = tags.clone();
                                     active.mixer_handle.promote_to_chunked_cancellable(
@@ -3701,6 +3886,7 @@ mod windows_platform {
                     ctx.opts.sample_rate,
                     ctx.opts.runtime_cfg.effective.chunk_secs,
                 );
+                chunk_cfg.audio_codec = ctx.opts.runtime_cfg.effective.audio_codec;
                 chunk_cfg.title_hint = title_hint;
                 chunk_cfg.tags = tags;
                 let sid = chunk_cfg.session_client_id.clone();
@@ -4124,12 +4310,13 @@ mod windows_platform {
                     Some(MeetingEvent::MeetingStarted { app_id, .. })
                         if opts.runtime_cfg.effective.auto_detect =>
                     {
-                        let chunk_cfg = ChunkedSessionConfig::new(
+                        let mut chunk_cfg = ChunkedSessionConfig::new(
                             opts.data_dir.clone(),
                             app_id.as_str(),
                             opts.sample_rate,
                             opts.runtime_cfg.effective.chunk_secs,
                         );
+                        chunk_cfg.audio_codec = opts.runtime_cfg.effective.audio_codec;
                         let sid = chunk_cfg.session_client_id.clone();
                         if state_machine.state() == RecorderState::StandbyPreRoll
                             && let Some(ref mut cap) = active_capture
@@ -4465,6 +4652,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn record_audio_codec_flag_parses_and_rejects_non_wav_single_file_outputs() {
+        let opus_cli = Cli::try_parse_from([
+            "heard-recorder",
+            "record",
+            "--audio-codec",
+            "ogg_opus",
+        ])
+        .expect("record --audio-codec ogg_opus should parse");
+        match opus_cli.command {
+            Commands::Record { audio_codec, .. } => {
+                assert_eq!(audio_codec, Some(AudioCodec::OggOpus));
+            }
+            _ => panic!("expected Record subcommand"),
+        }
+
+        assert!(validate_single_file_record_output(std::path::Path::new("out.wav"), None).is_ok());
+        assert!(
+            validate_single_file_record_output(
+                std::path::Path::new("out.wav"),
+                Some(AudioCodec::Wav)
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_single_file_record_output(std::path::Path::new("meeting.ogg"), None).is_err()
+        );
+        assert!(
+            validate_single_file_record_output(
+                std::path::Path::new("out.wav"),
+                Some(AudioCodec::OggOpus)
+            )
+            .is_err()
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn rejected_discontinuity_keeps_empirical_rate_instead_of_lying_nominal() {
@@ -4666,6 +4889,7 @@ mod tests {
             session_client_id: sid.clone(),
             source_app: "zoom".to_owned(),
             sample_rate_hz: 48_000,
+            codec: AudioCodec::Wav,
             started_at: now - time::Duration::seconds(5),
             ended_at: now,
             duration_ms: 5_000,
@@ -4714,6 +4938,15 @@ mod tests {
             pending_lines
                 .iter()
                 .any(|l| l == &format!("output: /tmp/data/outbox/{sid}/audio.wav"))
+        );
+
+        let mut sealed_ogg = sealed;
+        sealed_ogg.audio_path = PathBuf::from(format!("/tmp/data/outbox/{sid}/audio.ogg"));
+        let retained_ogg_lines = format_sealed_session_output(&sealed_ogg, Some(&flush_retained));
+        assert!(
+            retained_ogg_lines
+                .iter()
+                .any(|l| l == &format!("output: /tmp/data/uploaded/{sid}/audio.ogg"))
         );
     }
 
@@ -4821,5 +5054,91 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn background_sealer_unblocks_stop_and_immediate_start_and_triggers_upload() {
+        use ringbuf::traits::Producer;
+
+        let dir = std::env::temp_dir().join(format!(
+            "heard-main-bg-sealer-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (upload_tx, upload_rx) = mpsc::channel::<UploaderCommand>();
+        let sealer = SealingHandle::spawn(upload_tx).unwrap();
+        assert_eq!(sealer.pending_count(), 0);
+
+        let sr = 48_000u32;
+        let frames = (sr as usize) * 5;
+        let (mut mic_tx, mic_rx) = create_ring_buffer(frames + 4_096);
+        let (mut sys_tx, sys_rx) = create_ring_buffer(frames + 4_096);
+        let left: Vec<f32> = (0..frames).map(|i| ((i as f32) * 0.05).sin() * 0.4).collect();
+        let right = vec![0.0f32; frames];
+        assert_eq!(mic_tx.push_slice(&left), frames);
+        assert_eq!(sys_tx.push_slice(&right), frames);
+
+        let mut cfg1 = ChunkedSessionConfig::new(dir.clone(), "zoom", sr, 60);
+        cfg1.audio_codec = AudioCodec::OggOpus;
+        let sid1 = cfg1.session_client_id.clone();
+
+        let armed1 = Arc::new(AtomicBool::new(true));
+        let mut mixer_cfg = MixerConfig::new(sr, sr, sr);
+        mixer_cfg.wall_clock_lag_threshold = Duration::from_secs(60);
+        let handle1 =
+            AudioMixerHandle::spawn_chunked(cfg1, mixer_cfg, mic_rx, sys_rx, armed1).unwrap();
+        let wait_drain = Instant::now() + Duration::from_secs(3);
+        while handle1.frames_written() < frames as u64 && Instant::now() < wait_drain {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let t_stop = Instant::now();
+        let mut stats1 = handle1.stop_and_join_deferred().unwrap();
+        let staged1 = stats1
+            .pending_seal
+            .take()
+            .expect("deferred stop must return StagedSessionForSeal");
+        assert!(sealer.enqueue(staged1).unwrap());
+        let stop_elapsed = t_stop.elapsed();
+        assert!(
+            stop_elapsed < Duration::from_millis(500),
+            "deferred stop + enqueue must return quickly without blocking on Opus encode (took {:?})",
+            stop_elapsed
+        );
+
+        let mut cfg2 = ChunkedSessionConfig::new(dir.clone(), "feishu", sr, 60);
+        cfg2.audio_codec = AudioCodec::OggOpus;
+        let sid2 = cfg2.session_client_id.clone();
+        let mut w2 = chunker::ChunkedSessionWriter::create(cfg2).unwrap();
+        for i in 0..4_800i16 {
+            w2.write_frame(i, 0).unwrap();
+        }
+        let staged2 = w2.finish_staging_for_seal().unwrap();
+        assert!(sealer.enqueue(staged2).unwrap());
+
+        sealer.shutdown_and_join();
+
+        let mut triggers = 0usize;
+        while let Ok(cmd) = upload_rx.try_recv() {
+            if matches!(cmd, UploaderCommand::Trigger) {
+                triggers += 1;
+            }
+        }
+        assert_eq!(triggers, 2, "each background-sealed session must trigger uploader");
+
+        let outbox = Outbox::new(dir.clone());
+        let entries = outbox.list().unwrap();
+        assert_eq!(entries.len(), 2);
+        let sids: Vec<&str> = entries.iter().map(|e| e.session_client_id.as_str()).collect();
+        assert!(sids.contains(&sid1.as_str()));
+        assert!(sids.contains(&sid2.as_str()));
+        for entry in &entries {
+            assert_eq!(entry.meta.codec.as_deref(), Some("ogg_opus"));
+            heard_recorder::encoder::validate_ogg_opus_file(&entry.audio_path).unwrap();
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

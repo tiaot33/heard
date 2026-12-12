@@ -2,6 +2,7 @@ pub mod capture;
 pub mod chunker;
 pub mod cli;
 pub mod detect;
+pub mod encoder;
 pub mod meta;
 pub mod mixer;
 pub mod outbox;
