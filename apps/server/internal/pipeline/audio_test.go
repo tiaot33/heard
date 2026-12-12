@@ -114,6 +114,38 @@ func TestSplitDualTrackOggOpusRealFFmpeg(t *testing.T) {
 		t.Skipf("ffmpeg libopus encoder unavailable: %v (%s)", err, bytes.TrimSpace(out))
 	}
 
+	// Patch OpusHead mapping_family from 255 to 1 (Vorbis stereo layout with
+	// streams=2, coupled=0, mapping=[0,1]) and recompute Ogg page 0 CRC-32 so
+	// this test matches apps/recorder's exact uncoupled dual-mono Ogg Opus header.
+	oggBytes, err := os.ReadFile(oggPath)
+	if err != nil {
+		t.Fatalf("read generated ogg: %v", err)
+	}
+	if len(oggBytes) < 51 || string(oggBytes[0:4]) != "OggS" || oggBytes[26] != 1 || oggBytes[27] != 23 || string(oggBytes[28:36]) != "OpusHead" {
+		t.Fatalf("unexpected Ogg OpusHead page structure (len=%d)", len(oggBytes))
+	}
+	if oggBytes[28+19] != 2 || oggBytes[28+20] != 0 || oggBytes[28+21] != 0 || oggBytes[28+22] != 1 {
+		t.Fatalf("expected uncoupled dual-mono mapping (streams=2, coupled=0, map=[0,1]), got streams=%d coupled=%d map=[%d,%d]",
+			oggBytes[28+19], oggBytes[28+20], oggBytes[28+21], oggBytes[28+22])
+	}
+	oggBytes[28+18] = 1
+	clear(oggBytes[22:26])
+	var crc uint32
+	for _, b := range oggBytes[:51] {
+		crc ^= uint32(b) << 24
+		for range 8 {
+			if crc&0x8000_0000 != 0 {
+				crc = (crc << 1) ^ 0x04c1_1db7
+			} else {
+				crc <<= 1
+			}
+		}
+	}
+	binary.LittleEndian.PutUint32(oggBytes[22:26], crc)
+	if err := os.WriteFile(oggPath, oggBytes, 0o644); err != nil {
+		t.Fatalf("write mapping_family=1 ogg: %v", err)
+	}
+
 	probe, err := ingest.ProbeAudio(ctx, oggPath)
 	if err != nil {
 		t.Fatalf("ProbeAudio ogg: %v", err)
