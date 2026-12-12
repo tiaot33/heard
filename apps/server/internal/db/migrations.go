@@ -296,6 +296,33 @@ END;
 INSERT INTO transcript_segments_fts(transcript_segments_fts) VALUES('rebuild');
 `,
 	},
+	{
+		version: 6,
+		name:    "pull_sync_state_and_external_source",
+		sql: `
+CREATE TABLE IF NOT EXISTS pull_sync_cursors (
+	source_name TEXT PRIMARY KEY,
+	cursor TEXT NOT NULL DEFAULT '',
+	last_synced_at TEXT NOT NULL DEFAULT '',
+	last_error TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pull_sync_items (
+	source_name TEXT NOT NULL,
+	external_id TEXT NOT NULL,
+	asset_id TEXT NOT NULL DEFAULT '',
+	session_id TEXT NOT NULL DEFAULT '',
+	sha256 TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	PRIMARY KEY (source_name, external_id)
+);
+
+ALTER TABLE audio_assets ADD COLUMN external_source TEXT NOT NULL DEFAULT '';
+ALTER TABLE audio_assets ADD COLUMN external_id TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_audio_assets_external ON audio_assets(external_source, external_id);
+`,
+	},
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {
