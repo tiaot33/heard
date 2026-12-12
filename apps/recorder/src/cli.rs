@@ -588,6 +588,55 @@ impl DaemonRuntimeConfig {
         let prepared = self.prepare_live_patch(data_dir, patch, &[], false)?;
         self.commit_live_patch(data_dir, prepared)
     }
+
+    pub fn prepare_disk_reload(
+        &self,
+        data_dir: &Path,
+        extra_exclude_apps: &[String],
+        no_default_blacklist: bool,
+    ) -> Result<PreparedConfigReload> {
+        let disk_cfg = RecorderConfig::load(data_dir)?;
+        self.prepare_full_replacement(disk_cfg, extra_exclude_apps, no_default_blacklist)
+    }
+
+    pub fn prepare_full_replacement(
+        &self,
+        mut next_cfg: RecorderConfig,
+        extra_exclude_apps: &[String],
+        no_default_blacklist: bool,
+    ) -> Result<PreparedConfigReload> {
+        next_cfg.normalize();
+        next_cfg.validate()?;
+
+        let response_snapshot =
+            next_cfg.snapshot_with_blacklist_overrides(extra_exclude_apps, no_default_blacklist);
+        validate_config_ipc_bounds(&response_snapshot)?;
+
+        let effects = ConfigReloadEffects {
+            uploader_changed: self.effective.server_url != next_cfg.server_url
+                || self.effective.auth_token != next_cfg.auth_token
+                || self.effective.retain_uploaded != next_cfg.retain_uploaded,
+            detector_changed: self.effective.end_grace_secs.to_bits()
+                != next_cfg.end_grace_secs.to_bits(),
+            standby_changed: self.effective.auto_detect != next_cfg.auto_detect
+                || self.effective.preroll_secs != next_cfg.preroll_secs,
+            blacklist_changed: self.effective.use_default_blacklist
+                != next_cfg.use_default_blacklist
+                || self.effective.custom_blacklist != next_cfg.custom_blacklist,
+        };
+
+        Ok(PreparedConfigReload {
+            disk_cfg: next_cfg.clone(),
+            next_effective: next_cfg,
+            effects,
+        })
+    }
+
+    pub fn apply_prepared_in_memory(&mut self, prepared: PreparedConfigReload) -> ConfigReloadEffects {
+        self.persisted = prepared.disk_cfg;
+        self.effective = prepared.next_effective;
+        prepared.effects
+    }
 }
 
 impl RecorderConfig {
@@ -836,7 +885,7 @@ pub fn control_pipe_name(data_dir: &Path) -> String {
     format!(r"\\.\pipe\heard-recorder-{short_hex}")
 }
 
-fn control_endpoint_display(data_dir: &Path) -> String {
+pub fn control_endpoint_display(data_dir: &Path) -> String {
     #[cfg(windows)]
     {
         control_pipe_name(data_dir)
