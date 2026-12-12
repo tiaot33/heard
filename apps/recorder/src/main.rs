@@ -1,23 +1,33 @@
 use anyhow::{Context, Result};
 use clap::Parser;
+use heard_recorder::capture::mic;
 use heard_recorder::capture::watchdog::WatchdogConfig;
-use heard_recorder::capture::{self, create_ring_buffer, mic};
+#[cfg(target_os = "macos")]
+use heard_recorder::capture::{self, create_ring_buffer};
+use heard_recorder::chunker::{self, DEFAULT_CHUNK_SECS};
+#[cfg(target_os = "macos")]
 use heard_recorder::chunker::{
-    self, ChunkedSessionConfig, DEFAULT_CHUNK_SECS, RiffCapacityLimitError,
-    recover_incomplete_sessions,
+    ChunkedSessionConfig, RiffCapacityLimitError, recover_incomplete_sessions,
 };
 use heard_recorder::cli::{
-    self, Cli, Commands, ConfigDirLock, ControlRequest, ControlResponse, DaemonCliOverrides,
-    DaemonRuntimeConfig, RecorderConfig, RecorderStatus, ResolvedRuntimeArgs,
+    self, Cli, Commands, DaemonCliOverrides, DaemonRuntimeConfig, RecorderConfig,
+    ResolvedRuntimeArgs,
 };
+#[cfg(target_os = "macos")]
+use heard_recorder::cli::{ConfigDirLock, ControlRequest, ControlResponse, RecorderStatus};
+#[cfg(target_os = "macos")]
 use heard_recorder::current_rss_mb;
+use heard_recorder::detect;
+#[cfg(target_os = "macos")]
 use heard_recorder::detect::DEFAULT_HAL_DEBOUNCE;
 use heard_recorder::detect::rules::{BlacklistConfig, DetectorConfig};
-use heard_recorder::detect;
 use heard_recorder::meta;
+#[cfg(target_os = "macos")]
 use heard_recorder::mixer::{self, AudioMixerHandle, MixerConfig};
 use heard_recorder::outbox::Outbox;
-use heard_recorder::state::{RecorderState, StateMachine};
+use heard_recorder::state::RecorderState;
+#[cfg(target_os = "macos")]
+use heard_recorder::state::StateMachine;
 use heard_recorder::uploader::{self, Uploader, UploaderConfig};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -43,7 +53,7 @@ const HFP_NOMINAL_RATE_THRESHOLD_HZ: f64 = 24_000.0;
 const EXCLUSION_RETRY_BASE: Duration = Duration::from_millis(500);
 #[cfg(target_os = "macos")]
 const EXCLUSION_RETRY_MAX: Duration = Duration::from_secs(4);
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 const DAEMON_UPLOAD_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 struct DetectOptions {
@@ -70,6 +80,7 @@ struct RecordOptions {
     mode: RecordMode,
     duration: Option<Duration>,
     sample_rate: u32,
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     drift_compensation: bool,
     watchdog_config: WatchdogConfig,
     blacklist: BlacklistConfig,
@@ -90,10 +101,11 @@ struct DaemonStartupArgs {
     overrides: DaemonCliOverrides,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 struct DaemonOptions {
     data_dir: PathBuf,
     sample_rate: u32,
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     drift_compensation: bool,
     watchdog_config: WatchdogConfig,
     extra_exclude_apps: Vec<String>,
@@ -369,14 +381,14 @@ fn cmd_devices() -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn cmd_detect_platform(_opts: DetectOptions) -> Result<()> {
-    anyhow::bail!("CoreAudio process detection currently supports macOS >= 14.4 only")
+    anyhow::bail!("process detection currently supports macOS >= 14.4 and Windows 10 22H2+ / 11 only")
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn cmd_daemon_platform(_startup: DaemonStartupArgs) -> Result<()> {
-    anyhow::bail!("daemon capture currently supports macOS >= 14.4 only")
+    anyhow::bail!("daemon capture currently supports macOS >= 14.4 and Windows 10 22H2+ / 11 only")
 }
 
 #[cfg(target_os = "macos")]
@@ -386,7 +398,7 @@ fn default_output_is_hfp() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn format_detection_snapshot(
     snapshots: &[detect::AudioProcessSnapshot],
     blacklist: &BlacklistConfig,
@@ -548,9 +560,9 @@ fn validate_record_args(sample_rate: u32, duration: Option<f64>) -> Result<Optio
         .transpose()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn cmd_record_platform(_opts: RecordOptions) -> Result<()> {
-    anyhow::bail!("dual-track capture currently supports macOS >= 14.4 only")
+    anyhow::bail!("dual-track capture currently supports macOS >= 14.4 and Windows 10 22H2+ / 11 only")
 }
 
 #[cfg(target_os = "macos")]
@@ -637,7 +649,7 @@ struct PendingRebuild {
     retry_at: Instant,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn log_recovery_report(report: &chunker::RecoveryReport) {
     if !report.recovered.is_empty()
         || report.discarded_empty > 0
@@ -1747,7 +1759,7 @@ impl ActiveDaemonCapture {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 enum UploaderCommand {
     Reconfigure {
         uploader: Option<Uploader>,
@@ -1757,7 +1769,7 @@ enum UploaderCommand {
     Shutdown,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 struct UploaderHandle {
     tx: mpsc::Sender<UploaderCommand>,
     generation: Arc<AtomicU64>,
@@ -1767,7 +1779,7 @@ struct UploaderHandle {
     handle: Option<thread::JoinHandle<()>>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 impl UploaderHandle {
     fn spawn(data_dir: PathBuf, initial_uploader: Option<Uploader>) -> Result<Self> {
         let active = initial_uploader.is_some();
@@ -1891,7 +1903,7 @@ impl UploaderHandle {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn build_uploader_for_config(cfg: &RecorderConfig) -> Result<Option<Uploader>> {
     let Some(ref url) = cfg.server_url else {
         return Ok(None);
@@ -1901,7 +1913,7 @@ fn build_uploader_for_config(cfg: &RecorderConfig) -> Result<Option<Uploader>> {
     Ok(Some(Uploader::new(up_cfg)?))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn should_evaluate_meeting_detector(
     auto_detect: bool,
     state: RecorderState,
@@ -2650,6 +2662,1663 @@ fn cmd_daemon_platform(startup: DaemonStartupArgs) -> Result<()> {
 
     eprintln!("daemon stopped cleanly");
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+mod windows_platform {
+    use super::{
+        DaemonOptions, DaemonStartupArgs, DetectOptions, RecordMode, RecordOptions,
+        RING_BUFFER_CAPACITY, UploaderHandle, build_uploader_for_config, format_db,
+        format_detection_snapshot, format_sealed_session_output, log_recovery_report,
+        should_evaluate_meeting_detector, validate_positive_duration,
+    };
+    use anyhow::{Context, Result};
+    use heard_recorder::capture::windows_fallback::{
+        EXTREME_CONFLICT_WARNING_GUIDANCE, FallbackConfig, FallbackDecision, FallbackObservation,
+        WindowsLoopbackFallbackMachine, WindowsLoopbackMode, select_process_loopback_excluded_pid,
+    };
+    use heard_recorder::capture::windows_wasapi::{
+        WindowsLoopbackCapture, WindowsLoopbackConfig, WindowsMicCapture,
+    };
+    use heard_recorder::capture::{TrackMetrics, create_ring_buffer};
+    use heard_recorder::chunker::{
+        ChunkedSessionConfig, RiffCapacityLimitError, recover_incomplete_sessions,
+    };
+    use heard_recorder::cli::{
+        self, ConfigDirLock, ControlRequest, ControlResponse, ControlServer, DaemonRuntimeConfig,
+        RecorderConfig, RecorderStatus, ResolvedRuntimeArgs,
+    };
+    use heard_recorder::current_rss_mb;
+    use heard_recorder::detect::DEFAULT_HAL_DEBOUNCE;
+    use heard_recorder::detect::rules::{BlacklistConfig, DetectorConfig, MeetingDetector, MeetingEvent};
+    use heard_recorder::detect::windows_procs::{
+        WindowsAudioProcessWatcher, WindowsAudioSessionSummary, enumerate_windows_audio_sessions,
+    };
+    use heard_recorder::mixer::{self, AudioMixerHandle, MixerConfig};
+    use heard_recorder::outbox::Outbox;
+    use heard_recorder::state::{RecorderState, StateMachine};
+    use heard_recorder::uploader::{self, Uploader, UploaderConfig};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    pub(super) fn cmd_detect_platform(opts: DetectOptions) -> Result<()> {
+        let mut detector = MeetingDetector::new(opts.detector_config);
+        if !opts.watch {
+            let summary = enumerate_windows_audio_sessions()?;
+            let eval = detector.evaluate(
+                Instant::now(),
+                &summary.snapshots,
+                summary.bluetooth_hfp_active,
+            );
+            println!(
+                "windows_communications_app_active: {}",
+                summary.communications_app_active
+            );
+            println!(
+                "windows_recommended_loopback_mode: {}",
+                if summary.communications_app_active {
+                    WindowsLoopbackMode::DeviceLoopback
+                } else {
+                    WindowsLoopbackMode::ProcessLoopback
+                }
+            );
+            println!(
+                "windows_render_endpoint_peak: {:.4}",
+                summary.render_endpoint_peak
+            );
+            print!(
+                "{}",
+                format_detection_snapshot(
+                    &summary.snapshots,
+                    &opts.blacklist,
+                    &eval,
+                    summary.bluetooth_hfp_active,
+                )
+            );
+            return Ok(());
+        }
+
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let stop_signal = Arc::clone(&stop_requested);
+        ctrlc::set_handler(move || {
+            stop_signal.store(true, Ordering::SeqCst);
+        })
+        .context("failed to register Ctrl-C/termination handler")?;
+
+        let mut watcher = WindowsAudioProcessWatcher::start(opts.debounce)?;
+        let initial = watcher.latest_summary().clone();
+        let initial_eval = detector.evaluate(
+            Instant::now(),
+            &initial.snapshots,
+            initial.bluetooth_hfp_active,
+        );
+        let mut last_rendered = format_detection_snapshot(
+            &initial.snapshots,
+            &opts.blacklist,
+            &initial_eval,
+            initial.bluetooth_hfp_active,
+        );
+        print!("{last_rendered}");
+
+        while !stop_requested.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if let Err(err) = watcher.poll_changes(now) {
+                eprintln!("detect: warning: failed to refresh Windows audio sessions: {err:#}");
+            }
+            let summary = watcher.latest_summary();
+            let eval = detector.evaluate(now, &summary.snapshots, summary.bluetooth_hfp_active);
+            if let Some(ref ev) = eval.event {
+                match ev {
+                    MeetingEvent::MeetingStarted {
+                        app_id,
+                        bundle_id,
+                        app_name,
+                        score,
+                    } => {
+                        println!(
+                            "event: meeting_started app={app_id} bundle={bundle_id} name={app_name:?} score={score}"
+                        );
+                    }
+                    MeetingEvent::MeetingEnded {
+                        app_id,
+                        bundle_id,
+                        app_name,
+                    } => {
+                        println!(
+                            "event: meeting_ended app={app_id} bundle={bundle_id} name={app_name:?}"
+                        );
+                    }
+                }
+            }
+            let rendered = format_detection_snapshot(
+                &summary.snapshots,
+                &opts.blacklist,
+                &eval,
+                summary.bluetooth_hfp_active,
+            );
+            if rendered != last_rendered {
+                print!("{rendered}");
+                last_rendered = rendered;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        Ok(())
+    }
+
+    enum WindowsMixerStart {
+        Standby { preroll_secs: u32 },
+        SingleFile(PathBuf),
+        Chunked(ChunkedSessionConfig),
+    }
+
+    const STREAM_REBUILD_RETRY_INTERVAL: Duration = Duration::from_millis(1_500);
+
+    struct LoopbackRebuildSpec<'a> {
+        mode: WindowsLoopbackMode,
+        target_endpoint: Option<String>,
+        excluded_pid: u32,
+        reason: &'a str,
+    }
+
+    struct ActiveWindowsCapture {
+        mic_capture: Option<WindowsMicCapture>,
+        loopback_capture: Option<WindowsLoopbackCapture>,
+        mixer_handle: AudioMixerHandle,
+        capture_armed: Arc<AtomicBool>,
+        loopback_metrics: Arc<TrackMetrics>,
+        mic_metrics: Arc<TrackMetrics>,
+        fallback_machine: WindowsLoopbackFallbackMachine,
+        applied_excluded_pid: u32,
+        applied_mic_endpoint_id: Option<String>,
+        applied_render_endpoint_id: Option<String>,
+        next_loopback_retry_at: Option<Instant>,
+        next_mic_retry_at: Option<Instant>,
+        session_client_id: Option<String>,
+        active_meeting_app: Option<String>,
+        manual_recording: bool,
+        target_sample_rate: u32,
+    }
+
+    impl ActiveWindowsCapture {
+        fn start(
+            target_sample_rate: u32,
+            mixer_start: WindowsMixerStart,
+            summary: &WindowsAudioSessionSummary,
+            blacklist: &BlacklistConfig,
+            fallback_cfg: FallbackConfig,
+            active_meeting_app: Option<String>,
+            manual_recording: bool,
+        ) -> Result<Self> {
+            let (mic_tx, mic_rx) = create_ring_buffer(RING_BUFFER_CAPACITY);
+            let (sys_tx, sys_rx) = create_ring_buffer(RING_BUFFER_CAPACITY);
+            let capture_armed = Arc::new(AtomicBool::new(false));
+            let mic_metrics = Arc::new(TrackMetrics::new());
+
+            let preferred_mic_endpoint = summary.active_meeting_capture_device_id.clone();
+            let mic_capture = WindowsMicCapture::start_with_shared(
+                mic_tx,
+                Arc::clone(&capture_armed),
+                preferred_mic_endpoint.clone(),
+                Arc::clone(&mic_metrics),
+            )
+            .context("failed to start Windows raw WASAPI microphone capture")?;
+
+            let loopback_metrics = Arc::new(TrackMetrics::new());
+            let preferred_mode = if summary.communications_app_active {
+                WindowsLoopbackMode::DeviceLoopback
+            } else {
+                WindowsLoopbackMode::ProcessLoopback
+            };
+            let excluded_pid = select_process_loopback_excluded_pid(
+                &summary.snapshots,
+                blacklist,
+                std::process::id(),
+            );
+            let preferred_render_endpoint = summary.active_meeting_render_device_id.clone();
+
+            let primary_cfg = WindowsLoopbackConfig {
+                mode: preferred_mode,
+                target_endpoint_id: preferred_render_endpoint.clone(),
+                target_process_id: Some(excluded_pid),
+                include_process_tree: false,
+            };
+
+            let loopback_capture = match WindowsLoopbackCapture::start_with_shared(
+                sys_tx,
+                Arc::clone(&capture_armed),
+                &primary_cfg,
+                Arc::clone(&loopback_metrics),
+            ) {
+                Ok(cap) => cap,
+                Err((returned_producer, err))
+                    if preferred_mode == WindowsLoopbackMode::ProcessLoopback =>
+                {
+                    eprintln!(
+                        "wasapi: warning: Process Loopback failed ({err:#}); falling back to Device Loopback"
+                    );
+                    let fallback_tx = returned_producer
+                        .context("Process Loopback failed without returning sample producer")?;
+                    let device_cfg = WindowsLoopbackConfig {
+                        mode: WindowsLoopbackMode::DeviceLoopback,
+                        target_endpoint_id: preferred_render_endpoint.clone(),
+                        target_process_id: None,
+                        include_process_tree: false,
+                    };
+                    WindowsLoopbackCapture::start_with_shared(
+                        fallback_tx,
+                        Arc::clone(&capture_armed),
+                        &device_cfg,
+                        Arc::clone(&loopback_metrics),
+                    )
+                    .map_err(|(_prod, e)| e)
+                    .context("failed to start Windows Device Loopback fallback")?
+                }
+                Err((_prod, err)) => {
+                    return Err(err).context("failed to start Windows WASAPI loopback capture");
+                }
+            };
+
+            let actual_mode = loopback_capture.mode;
+            let mic_rate = mic_capture.sample_rate;
+            let sys_rate = loopback_capture.sample_rate;
+            let applied_excluded_pid = loopback_capture.excluded_target_pid;
+
+            let mixer_config = MixerConfig::new(target_sample_rate, mic_rate, sys_rate);
+            let session_client_id = match &mixer_start {
+                WindowsMixerStart::Chunked(cfg) => Some(cfg.session_client_id.clone()),
+                _ => None,
+            };
+            let mixer_handle = match mixer_start {
+                WindowsMixerStart::Standby { preroll_secs } => AudioMixerHandle::spawn_standby(
+                    preroll_secs,
+                    mixer_config,
+                    mic_rx,
+                    sys_rx,
+                    Arc::clone(&capture_armed),
+                )?,
+                WindowsMixerStart::SingleFile(path) => AudioMixerHandle::spawn(
+                    path,
+                    mixer_config,
+                    mic_rx,
+                    sys_rx,
+                    Arc::clone(&capture_armed),
+                )?,
+                WindowsMixerStart::Chunked(cfg) => AudioMixerHandle::spawn_chunked(
+                    cfg,
+                    mixer_config,
+                    mic_rx,
+                    sys_rx,
+                    Arc::clone(&capture_armed),
+                )?,
+            };
+
+            capture_armed.store(true, Ordering::Release);
+
+            Ok(Self {
+                mic_capture: Some(mic_capture),
+                loopback_capture: Some(loopback_capture),
+                mixer_handle,
+                capture_armed,
+                loopback_metrics,
+                mic_metrics,
+                fallback_machine: WindowsLoopbackFallbackMachine::new(fallback_cfg, actual_mode),
+                applied_excluded_pid,
+                applied_mic_endpoint_id: preferred_mic_endpoint,
+                applied_render_endpoint_id: preferred_render_endpoint,
+                next_loopback_retry_at: None,
+                next_mic_retry_at: None,
+                session_client_id,
+                active_meeting_app,
+                manual_recording,
+                target_sample_rate,
+            })
+        }
+
+        fn recording_duration_sec(&self) -> f64 {
+            self.mixer_handle.frames_written() as f64 / f64::from(self.target_sample_rate.max(1))
+        }
+
+        fn rebuild_mic_stream(
+            &mut self,
+            now: Instant,
+            target_endpoint: Option<String>,
+            reason: &str,
+        ) {
+            drop(self.mic_capture.take());
+            let (new_tx, new_rx) = create_ring_buffer(RING_BUFFER_CAPACITY);
+            match WindowsMicCapture::start_with_shared(
+                new_tx,
+                Arc::clone(&self.capture_armed),
+                target_endpoint.clone(),
+                Arc::clone(&self.mic_metrics),
+            ) {
+                Ok(new_mic) => {
+                    let rate = f64::from(new_mic.sample_rate);
+                    self.mixer_handle.switch_mic_stream(new_rx, rate);
+                    eprintln!(
+                        "wasapi: mic stream active on {:?} ({}Hz, {}ch, reason={reason})",
+                        new_mic.device_name, new_mic.sample_rate, new_mic.channels
+                    );
+                    self.applied_mic_endpoint_id = target_endpoint;
+                    self.next_mic_retry_at = None;
+                    self.mic_capture = Some(new_mic);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "wasapi: warning: mic rebuild failed (reason={reason}): {err:#}; retrying in {:.1}s",
+                        STREAM_REBUILD_RETRY_INTERVAL.as_secs_f64()
+                    );
+                    self.next_mic_retry_at = Some(now + STREAM_REBUILD_RETRY_INTERVAL);
+                }
+            }
+        }
+
+        fn rebuild_loopback_stream(
+            &mut self,
+            now: Instant,
+            spec: LoopbackRebuildSpec<'_>,
+            state_machine: &mut StateMachine,
+            stop_requested: &Arc<AtomicBool>,
+        ) -> Result<bool> {
+            let LoopbackRebuildSpec {
+                mode,
+                target_endpoint,
+                excluded_pid,
+                reason,
+            } = spec;
+            if state_machine.state() == RecorderState::Recording {
+                state_machine.begin_tap_recovery()?;
+            }
+            if let Some(old) = self.loopback_capture.take() {
+                let _ = old.stop_and_take_producer();
+            }
+            self.mixer_handle.notify_tap_recovery_started();
+            if stop_requested.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+
+            let (new_tx, new_rx) = create_ring_buffer(RING_BUFFER_CAPACITY);
+            let cfg = WindowsLoopbackConfig {
+                mode,
+                target_endpoint_id: target_endpoint.clone(),
+                target_process_id: Some(excluded_pid),
+                include_process_tree: false,
+            };
+            match WindowsLoopbackCapture::start_with_shared(
+                new_tx,
+                Arc::clone(&self.capture_armed),
+                &cfg,
+                Arc::clone(&self.loopback_metrics),
+            ) {
+                Ok(new_cap) => {
+                    let new_rate = f64::from(new_cap.sample_rate);
+                    self.mixer_handle.switch_sys_stream(new_rx, new_rate);
+                    self.applied_excluded_pid = new_cap.excluded_target_pid;
+                    self.applied_render_endpoint_id = target_endpoint;
+                    self.next_loopback_retry_at = None;
+                    eprintln!(
+                        "wasapi: loopback ({mode}) active on {:?} ({}Hz, {}ch, excluded_target_pid={}, reason={reason})",
+                        new_cap.endpoint_name,
+                        new_cap.sample_rate,
+                        new_cap.channels,
+                        new_cap.excluded_target_pid
+                    );
+                    self.loopback_capture = Some(new_cap);
+                    if state_machine.state() == RecorderState::RecoveringTap {
+                        state_machine.finish_tap_recovery()?;
+                    }
+                    Ok(true)
+                }
+                Err((_prod, err)) => {
+                    eprintln!(
+                        "wasapi: warning: loopback ({mode}) rebuild failed (reason={reason}): {err:#}; retrying in {:.1}s",
+                        STREAM_REBUILD_RETRY_INTERVAL.as_secs_f64()
+                    );
+                    self.next_loopback_retry_at = Some(now + STREAM_REBUILD_RETRY_INTERVAL);
+                    Ok(false)
+                }
+            }
+        }
+
+        fn on_promote_to_recording(
+            &mut self,
+            now: Instant,
+            summary: &WindowsAudioSessionSummary,
+            blacklist: &BlacklistConfig,
+            state_machine: &mut StateMachine,
+            stop_requested: &Arc<AtomicBool>,
+        ) -> Result<()> {
+            self.fallback_machine.reset_for_recording();
+            self.sync_streams(now, summary, blacklist, state_machine, stop_requested)
+        }
+
+        fn sync_streams(
+            &mut self,
+            now: Instant,
+            summary: &WindowsAudioSessionSummary,
+            blacklist: &BlacklistConfig,
+            state_machine: &mut StateMachine,
+            stop_requested: &Arc<AtomicBool>,
+        ) -> Result<()> {
+            let mic_invalidated = self
+                .mic_capture
+                .as_ref()
+                .is_some_and(WindowsMicCapture::is_invalidated);
+            let mic_missing_and_due = self.mic_capture.is_none()
+                && self.next_mic_retry_at.is_none_or(|t| now >= t);
+            let mic_endpoint_changed = summary.active_meeting_capture_device_id.is_some()
+                && summary.active_meeting_capture_device_id != self.applied_mic_endpoint_id;
+            if mic_invalidated {
+                self.rebuild_mic_stream(
+                    now,
+                    summary.active_meeting_capture_device_id.clone(),
+                    "device_invalidated",
+                );
+            } else if mic_missing_and_due {
+                self.rebuild_mic_stream(
+                    now,
+                    summary.active_meeting_capture_device_id.clone(),
+                    "retry",
+                );
+            } else if mic_endpoint_changed {
+                self.rebuild_mic_stream(
+                    now,
+                    summary.active_meeting_capture_device_id.clone(),
+                    "auto_follow_mic",
+                );
+            }
+
+            let desired_excluded_pid = select_process_loopback_excluded_pid(
+                &summary.snapshots,
+                blacklist,
+                std::process::id(),
+            );
+            let current_mode = self.fallback_machine.mode();
+            let lb_invalidated = self
+                .loopback_capture
+                .as_ref()
+                .is_some_and(WindowsLoopbackCapture::is_invalidated);
+            let lb_missing_and_due = self.loopback_capture.is_none()
+                && self.next_loopback_retry_at.is_none_or(|t| now >= t);
+
+            if lb_invalidated {
+                let _ = self.rebuild_loopback_stream(
+                    now,
+                    LoopbackRebuildSpec {
+                        mode: current_mode,
+                        target_endpoint: summary.active_meeting_render_device_id.clone(),
+                        excluded_pid: desired_excluded_pid,
+                        reason: "device_invalidated",
+                    },
+                    state_machine,
+                    stop_requested,
+                )?;
+            } else if lb_missing_and_due {
+                let _ = self.rebuild_loopback_stream(
+                    now,
+                    LoopbackRebuildSpec {
+                        mode: current_mode,
+                        target_endpoint: summary.active_meeting_render_device_id.clone(),
+                        excluded_pid: desired_excluded_pid,
+                        reason: "retry",
+                    },
+                    state_machine,
+                    stop_requested,
+                )?;
+            } else if current_mode == WindowsLoopbackMode::ProcessLoopback
+                && desired_excluded_pid != self.applied_excluded_pid
+            {
+                let _ = self.rebuild_loopback_stream(
+                    now,
+                    LoopbackRebuildSpec {
+                        mode: WindowsLoopbackMode::ProcessLoopback,
+                        target_endpoint: summary.active_meeting_render_device_id.clone(),
+                        excluded_pid: desired_excluded_pid,
+                        reason: "blacklist_excluded_pid_changed",
+                    },
+                    state_machine,
+                    stop_requested,
+                )?;
+            } else if current_mode == WindowsLoopbackMode::DeviceLoopback
+                && summary.active_meeting_render_device_id.is_some()
+                && summary.active_meeting_render_device_id != self.applied_render_endpoint_id
+            {
+                let _ = self.rebuild_loopback_stream(
+                    now,
+                    LoopbackRebuildSpec {
+                        mode: WindowsLoopbackMode::DeviceLoopback,
+                        target_endpoint: summary.active_meeting_render_device_id.clone(),
+                        excluded_pid: desired_excluded_pid,
+                        reason: "meeting_render_endpoint_changed",
+                    },
+                    state_machine,
+                    stop_requested,
+                )?;
+            }
+
+            Ok(())
+        }
+
+        fn tick(
+            &mut self,
+            now: Instant,
+            summary: &WindowsAudioSessionSummary,
+            blacklist: &BlacklistConfig,
+            state_machine: &mut StateMachine,
+            stop_requested: &Arc<AtomicBool>,
+        ) -> Result<()> {
+            self.sync_streams(now, summary, blacklist, state_machine, stop_requested)?;
+
+            if state_machine.state() == RecorderState::StandbyPreRoll {
+                let _ = self.mic_metrics.take_activity_levels();
+                let _ = self.loopback_metrics.take_activity_levels();
+                return Ok(());
+            }
+
+            let mic_levels = self.mic_metrics.take_activity_levels();
+            let sys_levels = self.loopback_metrics.take_activity_levels();
+            let blacklisted_output_active = summary.snapshots.iter().any(|snap| {
+                !snap.is_self && snap.is_running_output && blacklist.is_snapshot_blacklisted(snap)
+            });
+
+            let decision = self.fallback_machine.observe(FallbackObservation {
+                now,
+                loopback_rms: sys_levels.rms,
+                mic_peak: mic_levels.peak,
+                mic_rms: mic_levels.rms,
+                meeting_render_session_active: summary.active_meeting_render_session,
+                communications_app_active: summary.communications_app_active,
+                blacklisted_output_active,
+                render_endpoint_peak: summary.render_endpoint_peak,
+            });
+
+            match decision {
+                FallbackDecision::Stay => {}
+                FallbackDecision::SwitchToDeviceLoopback { reason } => {
+                    eprintln!(
+                        "wasapi: switching loopback ProcessLoopback -> DeviceLoopback (reason={reason}, endpoint={:?})",
+                        summary.active_meeting_render_device_id
+                    );
+                    let switched = self.rebuild_loopback_stream(
+                        now,
+                        LoopbackRebuildSpec {
+                            mode: WindowsLoopbackMode::DeviceLoopback,
+                            target_endpoint: summary.active_meeting_render_device_id.clone(),
+                            excluded_pid: self.applied_excluded_pid,
+                            reason: "fallback_to_device_loopback",
+                        },
+                        state_machine,
+                        stop_requested,
+                    )?;
+                    if switched {
+                        self.fallback_machine
+                            .notify_mode_switched(WindowsLoopbackMode::DeviceLoopback);
+                    } else {
+                        self.fallback_machine.notify_switch_failed();
+                    }
+                }
+                FallbackDecision::ExtremeConflictAlert { silent_duration } => {
+                    eprintln!(
+                        "warning: windows_extreme_loopback_conflict silent_secs={:.1} mode={} guidance={}",
+                        silent_duration.as_secs_f64(),
+                        self.fallback_machine.mode(),
+                        EXTREME_CONFLICT_WARNING_GUIDANCE,
+                    );
+                }
+            }
+
+            Ok(())
+        }
+
+        fn stop_and_seal(self, state_machine: &mut StateMachine) -> Result<mixer::MixerStats> {
+            self.capture_armed.store(false, Ordering::Release);
+            let was_standby = state_machine.state() == RecorderState::StandbyPreRoll;
+            if !was_standby {
+                state_machine.begin_sealing()?;
+            }
+            drop(self.loopback_capture);
+            drop(self.mic_capture);
+
+            let stats_res = self.mixer_handle.stop_and_join();
+            if was_standby {
+                let _ = state_machine.exit_standby();
+            } else {
+                let _ = state_machine.finish_sealing();
+            }
+            stats_res
+        }
+    }
+
+    pub(super) fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
+        if let RecordMode::Chunked { ref data_dir, .. } = opts.mode {
+            let recovery = recover_incomplete_sessions(data_dir)?;
+            log_recovery_report(&recovery);
+        }
+
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let stop_signal = Arc::clone(&stop_requested);
+        ctrlc::set_handler(move || {
+            stop_signal.store(true, Ordering::SeqCst);
+        })
+        .context("failed to register Ctrl-C/termination handler")?;
+
+        let mut state_machine = StateMachine::new();
+        if opts.auto_detect {
+            state_machine.enter_standby()?;
+        } else {
+            state_machine.start_recording()?;
+        }
+
+        let mut process_watcher = WindowsAudioProcessWatcher::start(DEFAULT_HAL_DEBOUNCE)
+            .context("failed to start Windows IAudioSessionManager2 process watcher")?;
+        let mut meeting_detector = MeetingDetector::new(opts.detector_config);
+
+        let mixer_start = if opts.auto_detect {
+            WindowsMixerStart::Standby {
+                preroll_secs: opts.preroll_secs,
+            }
+        } else {
+            match &opts.mode {
+                RecordMode::SingleFile(path) => WindowsMixerStart::SingleFile(path.clone()),
+                RecordMode::Chunked {
+                    data_dir,
+                    chunk_secs,
+                    title_hint,
+                    tags,
+                    ..
+                } => {
+                    let mut cfg = ChunkedSessionConfig::new(
+                        data_dir.clone(),
+                        "unknown",
+                        opts.sample_rate,
+                        *chunk_secs,
+                    );
+                    cfg.title_hint = title_hint.clone();
+                    cfg.tags = tags.clone();
+                    WindowsMixerStart::Chunked(cfg)
+                }
+            }
+        };
+
+        let fallback_cfg = FallbackConfig {
+            process_silence_threshold: opts.watchdog_config.zero_timeout,
+            ..FallbackConfig::default()
+        };
+
+        let mut active = ActiveWindowsCapture::start(
+            opts.sample_rate,
+            mixer_start,
+            process_watcher.latest_summary(),
+            &opts.blacklist,
+            fallback_cfg,
+            None,
+            !opts.auto_detect,
+        )?;
+
+        let started_at = Instant::now();
+        let mut deadline = if opts.auto_detect {
+            None
+        } else {
+            opts.duration
+                .map(|dur| {
+                    started_at
+                        .checked_add(dur)
+                        .context("duration exceeds representable timer range")
+                })
+                .transpose()?
+        };
+
+        let output_label = match &opts.mode {
+            RecordMode::SingleFile(p) => p.display().to_string(),
+            RecordMode::Chunked {
+                data_dir,
+                chunk_secs,
+                ..
+            } => format!("chunked({}s -> {})", chunk_secs, data_dir.display()),
+        };
+
+        let initial_mode = active.fallback_machine.mode();
+        let mic_sample_rate = active
+            .mic_capture
+            .as_ref()
+            .map(|m| m.sample_rate)
+            .unwrap_or(48_000);
+        let initial_sys_rate = active
+            .loopback_capture
+            .as_ref()
+            .map(|c| c.sample_rate)
+            .unwrap_or(48_000);
+
+        let initial_blacklisted_pids = opts
+            .blacklist
+            .excluded_pids(process_watcher.latest_snapshots());
+        eprintln!(
+            "recorder started (windows): state={} auto_detect={} output={} target_rate={}Hz mic={:?} ({}Hz, {}ch) loopback_mode={} endpoint={:?} ({}Hz) excluded_target_pid={} blacklisted_pids={:?}",
+            state_machine.state(),
+            opts.auto_detect,
+            output_label,
+            opts.sample_rate,
+            active
+                .mic_capture
+                .as_ref()
+                .map(|m| m.device_name.as_str())
+                .unwrap_or("<none>"),
+            mic_sample_rate,
+            active.mic_capture.as_ref().map(|m| m.channels).unwrap_or(0),
+            initial_mode,
+            active
+                .loopback_capture
+                .as_ref()
+                .map(|c| c.endpoint_name.as_str())
+                .unwrap_or("<none>"),
+            initial_sys_rate,
+            active.applied_excluded_pid,
+            initial_blacklisted_pids,
+        );
+
+        while !stop_requested.load(Ordering::Acquire) && !active.mixer_handle.is_finished() {
+            let now = Instant::now();
+            if let Some(limit) = deadline
+                && now >= limit
+            {
+                break;
+            }
+
+            if let Err(err) = process_watcher.poll_changes(now) {
+                eprintln!("detect: warning: failed to refresh Windows audio sessions: {err:#}");
+            }
+            if stop_requested.load(Ordering::Acquire) {
+                break;
+            }
+
+            let summary = process_watcher.latest_summary().clone();
+            let defer_standby_eval = state_machine.state() == RecorderState::StandbyPreRoll
+                && process_watcher.has_pending_change();
+            if opts.auto_detect && !defer_standby_eval {
+                let eval = meeting_detector.evaluate(
+                    now,
+                    &summary.snapshots,
+                    summary.bluetooth_hfp_active,
+                );
+                match eval.event {
+                    Some(MeetingEvent::MeetingStarted { app_id, .. }) => {
+                        if state_machine.state() == RecorderState::StandbyPreRoll {
+                            let promoted = match &opts.mode {
+                                RecordMode::SingleFile(path) => active
+                                    .mixer_handle
+                                    .promote_to_recording_cancellable(
+                                        path.clone(),
+                                        Arc::clone(&stop_requested),
+                                    )?,
+                                RecordMode::Chunked {
+                                    data_dir,
+                                    chunk_secs,
+                                    title_hint,
+                                    tags,
+                                    ..
+                                } => {
+                                    let mut cfg = ChunkedSessionConfig::new(
+                                        data_dir.clone(),
+                                        app_id.as_str(),
+                                        opts.sample_rate,
+                                        *chunk_secs,
+                                    );
+                                    cfg.title_hint = title_hint.clone();
+                                    cfg.tags = tags.clone();
+                                    active.mixer_handle.promote_to_chunked_cancellable(
+                                        cfg,
+                                        Arc::clone(&stop_requested),
+                                    )?
+                                }
+                            };
+                            if let Some(flushed) = promoted {
+                                state_machine.promote_to_recording()?;
+                                active.active_meeting_app = Some(app_id.as_str().to_owned());
+                                active.on_promote_to_recording(
+                                    now,
+                                    &summary,
+                                    &opts.blacklist,
+                                    &mut state_machine,
+                                    &stop_requested,
+                                )?;
+                                eprintln!(
+                                    "auto-detect: promoted standby -> recording (app={app_id}, preroll_frames={flushed})"
+                                );
+                                if let Some(dur) = opts.duration {
+                                    deadline = Some(
+                                        now.checked_add(dur)
+                                            .context("duration exceeds representable timer range")?,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Some(MeetingEvent::MeetingEnded { app_id, .. }) => {
+                        if matches!(
+                            state_machine.state(),
+                            RecorderState::Recording | RecorderState::RecoveringTap
+                        ) {
+                            eprintln!("auto-detect: meeting ended (app={app_id}); sealing");
+                            break;
+                        }
+                    }
+                    None => {}
+                }
+            }
+
+            if let Err(err) = active.tick(
+                now,
+                &summary,
+                &opts.blacklist,
+                &mut state_machine,
+                &stop_requested,
+            ) {
+                eprintln!("wasapi: warning: loopback fallback tick error: {err:#}");
+            }
+
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let wall_secs = started_at.elapsed().as_secs_f64();
+        let final_mode = active.fallback_machine.mode();
+        let fallback_count = active.fallback_machine.fallback_count();
+        let conflict_count = active.fallback_machine.extreme_conflict_count();
+        let mic_metrics = Arc::clone(&active.mic_metrics);
+        let loopback_metrics = Arc::clone(&active.loopback_metrics);
+
+        drop(process_watcher);
+        let mixer_stats = active.stop_and_seal(&mut state_machine)?;
+
+        let mut post_flush_report: Option<uploader::FlushReport> = None;
+        if let RecordMode::Chunked {
+            ref data_dir,
+            server_url: Some(ref server_url),
+            ref auth_token,
+            retain_uploaded,
+            ..
+        } = opts.mode
+        {
+            let mut up_cfg =
+                UploaderConfig::new(server_url.clone(), auth_token.clone().unwrap_or_default());
+            up_cfg.retain_uploaded = retain_uploaded;
+            if let Ok(uploader) = Uploader::new(up_cfg) {
+                let outbox = Outbox::new(data_dir.clone());
+                match uploader.flush_outbox(&outbox, false) {
+                    Ok(flush) => {
+                        println!("outbox_uploaded: {}", flush.uploaded);
+                        println!("outbox_remaining_pending: {}", flush.remaining_pending);
+                        post_flush_report = Some(flush);
+                    }
+                    Err(err) => {
+                        eprintln!("uploader: warning: post-record outbox flush failed: {err:#}");
+                    }
+                }
+            }
+        }
+
+        let mic_snap = mic_metrics.snapshot();
+        let sys_snap = loopback_metrics.snapshot();
+        let rss_mb = current_rss_mb();
+        let wav_duration_sec = mixer_stats.frames_written as f64 / f64::from(opts.sample_rate);
+
+        println!("state: {}", state_machine.state());
+        println!("wav_created: {}", mixer_stats.wav_created);
+        if let Some(ref sealed) = mixer_stats.sealed_session {
+            for line in format_sealed_session_output(sealed, post_flush_report.as_ref()) {
+                println!("{line}");
+            }
+        } else {
+            println!("output: {output_label}");
+        }
+        println!("target_sample_rate_hz: {}", opts.sample_rate);
+        println!("mic_sample_rate_hz: {mic_sample_rate}");
+        println!("sys_sample_rate_hz: {initial_sys_rate}");
+        println!("windows_loopback_mode: {final_mode}");
+        println!("windows_fallback_count: {fallback_count}");
+        println!("windows_extreme_conflict_count: {conflict_count}");
+        println!("wall_duration_sec: {wall_secs:.3}");
+        println!("wav_duration_sec: {wav_duration_sec:.3}");
+        println!("frames_written: {}", mixer_stats.frames_written);
+        println!(
+            "preroll_frames_flushed: {}",
+            mixer_stats.preroll_frames_flushed
+        );
+        println!("mic_rms_db: {}", format_db(mixer_stats.mic_rms_db));
+        println!("sys_rms_db: {}", format_db(mixer_stats.sys_rms_db));
+        println!("mic_callbacks: {}", mic_snap.callbacks);
+        println!("mic_dropped: {}", mic_snap.samples_dropped);
+        println!("mic_nonzero_samples: {}", mic_snap.nonzero_samples);
+        println!("loopback_callbacks: {}", sys_snap.callbacks);
+        println!("sys_dropped: {}", sys_snap.samples_dropped);
+        println!("sys_nonzero_samples: {}", sys_snap.nonzero_samples);
+        println!("rss_mb: {rss_mb:.2}");
+
+        Ok(())
+    }
+
+    fn maybe_start_standby_capture(
+        opts: &DaemonOptions,
+        blacklist: &BlacklistConfig,
+        summary: &WindowsAudioSessionSummary,
+        state_machine: &mut StateMachine,
+        active_capture: &mut Option<ActiveWindowsCapture>,
+    ) -> Result<()> {
+        if !opts.runtime_cfg.effective.auto_detect
+            || opts.runtime_cfg.effective.preroll_secs == 0
+            || state_machine.state() != RecorderState::Idle
+            || active_capture.is_some()
+        {
+            return Ok(());
+        }
+        let fallback_cfg = FallbackConfig {
+            process_silence_threshold: opts.watchdog_config.zero_timeout,
+            ..FallbackConfig::default()
+        };
+        let standby = ActiveWindowsCapture::start(
+            opts.sample_rate,
+            WindowsMixerStart::Standby {
+                preroll_secs: opts.runtime_cfg.effective.preroll_secs,
+            },
+            summary,
+            blacklist,
+            fallback_cfg,
+            None,
+            false,
+        )?;
+        if let Err(err) = state_machine.enter_standby() {
+            let _ = standby.stop_and_seal(state_machine);
+            return Err(err.into());
+        }
+        *active_capture = Some(standby);
+        Ok(())
+    }
+
+    struct WindowsDaemonControlState<'a> {
+        opts: &'a mut DaemonOptions,
+        outbox: &'a Outbox,
+        blacklist: &'a mut BlacklistConfig,
+        uploader: &'a mut UploaderHandle,
+        process_watcher: &'a WindowsAudioProcessWatcher,
+        meeting_detector: &'a mut MeetingDetector,
+        state_machine: &'a mut StateMachine,
+        active_capture: &'a mut Option<ActiveWindowsCapture>,
+        stop_requested: &'a Arc<AtomicBool>,
+    }
+
+    fn handle_windows_daemon_control_request(
+        req: ControlRequest,
+        ctx: &mut WindowsDaemonControlState<'_>,
+    ) -> ControlResponse {
+        if ctx.stop_requested.load(Ordering::Acquire) && cli::is_mutating_control_request(&req) {
+            return ControlResponse::err("daemon is shutting down");
+        }
+
+        match req {
+            ControlRequest::Status => {
+                let summary = ctx.outbox.summary().unwrap_or_default();
+                let (active_app, dur_sec) = match ctx.active_capture.as_ref() {
+                    Some(cap)
+                        if matches!(
+                            ctx.state_machine.state(),
+                            RecorderState::Recording | RecorderState::RecoveringTap
+                        ) =>
+                    {
+                        (cap.active_meeting_app.clone(), cap.recording_duration_sec())
+                    }
+                    _ => (None, 0.0),
+                };
+                ControlResponse {
+                    ok: true,
+                    error: None,
+                    status: Some(RecorderStatus {
+                        state: ctx.state_machine.state().to_string(),
+                        active_meeting_app: active_app,
+                        recording_duration_sec: dur_sec,
+                        outbox_pending: summary.pending,
+                        outbox_failed: summary.failed_permanent,
+                        server_configured: ctx.opts.runtime_cfg.effective.server_url.is_some(),
+                    }),
+                    blacklist: None,
+                    config: None,
+                    session_client_id: None,
+                    message: None,
+                }
+            }
+            ControlRequest::Start { title_hint, tags } => {
+                if matches!(
+                    ctx.state_machine.state(),
+                    RecorderState::Recording | RecorderState::RecoveringTap
+                ) {
+                    return ControlResponse::err("recorder is already recording");
+                }
+                let mut chunk_cfg = ChunkedSessionConfig::new(
+                    ctx.opts.data_dir.clone(),
+                    "unknown",
+                    ctx.opts.sample_rate,
+                    ctx.opts.runtime_cfg.effective.chunk_secs,
+                );
+                chunk_cfg.title_hint = title_hint;
+                chunk_cfg.tags = tags;
+                let sid = chunk_cfg.session_client_id.clone();
+
+                if ctx.state_machine.state() == RecorderState::StandbyPreRoll
+                    && let Some(ref mut cap) = *ctx.active_capture
+                {
+                    match cap
+                        .mixer_handle
+                        .promote_to_chunked_cancellable(chunk_cfg, Arc::clone(ctx.stop_requested))
+                    {
+                        Ok(Some(_flushed)) => {
+                            let _ = ctx.state_machine.promote_to_recording();
+                            cap.session_client_id = Some(sid.clone());
+                            cap.active_meeting_app = Some("manual".to_owned());
+                            cap.manual_recording = true;
+                            let _ = cap.on_promote_to_recording(
+                                Instant::now(),
+                                ctx.process_watcher.latest_summary(),
+                                ctx.blacklist,
+                                ctx.state_machine,
+                                ctx.stop_requested,
+                            );
+                            return ControlResponse {
+                                ok: true,
+                                error: None,
+                                status: None,
+                                blacklist: None,
+                                config: None,
+                                session_client_id: Some(sid),
+                                message: Some("promoted standby pre-roll to recording".to_owned()),
+                            };
+                        }
+                        Ok(None) => return ControlResponse::err("start cancelled during shutdown"),
+                        Err(err) => {
+                            return ControlResponse::err(format!("failed to promote: {err:#}"));
+                        }
+                    }
+                }
+
+                let fallback_cfg = FallbackConfig {
+                    process_silence_threshold: ctx.opts.watchdog_config.zero_timeout,
+                    ..FallbackConfig::default()
+                };
+                match ActiveWindowsCapture::start(
+                    ctx.opts.sample_rate,
+                    WindowsMixerStart::Chunked(chunk_cfg),
+                    ctx.process_watcher.latest_summary(),
+                    ctx.blacklist,
+                    fallback_cfg,
+                    Some("manual".to_owned()),
+                    true,
+                ) {
+                    Ok(cap) => {
+                        let _ = ctx.state_machine.start_recording();
+                        *ctx.active_capture = Some(cap);
+                        ControlResponse {
+                            ok: true,
+                            error: None,
+                            status: None,
+                            blacklist: None,
+                            config: None,
+                            session_client_id: Some(sid),
+                            message: Some("manual recording started".to_owned()),
+                        }
+                    }
+                    Err(err) => ControlResponse::err(format!("failed to start capture: {err:#}")),
+                }
+            }
+            ControlRequest::Stop => {
+                if !matches!(
+                    ctx.state_machine.state(),
+                    RecorderState::Recording | RecorderState::RecoveringTap
+                ) {
+                    return ControlResponse::err("recorder is not currently recording");
+                }
+                let Some(cap) = ctx.active_capture.take() else {
+                    return ControlResponse::err("no active capture handle");
+                };
+                let sid = cap.session_client_id.clone();
+                match cap.stop_and_seal(ctx.state_machine) {
+                    Ok(stats) => {
+                        if !ctx.opts.runtime_cfg.effective.auto_detect {
+                            ctx.meeting_detector.reset();
+                        }
+                        ctx.uploader.trigger();
+                        let _ = maybe_start_standby_capture(
+                            ctx.opts,
+                            ctx.blacklist,
+                            ctx.process_watcher.latest_summary(),
+                            ctx.state_machine,
+                            ctx.active_capture,
+                        );
+                        let sealed_id = stats
+                            .sealed_session
+                            .as_ref()
+                            .map(|s| s.session_client_id.clone())
+                            .or(sid);
+                        ControlResponse {
+                            ok: true,
+                            error: None,
+                            status: None,
+                            blacklist: None,
+                            config: None,
+                            session_client_id: sealed_id,
+                            message: Some(format!(
+                                "sealed recording ({} frames)",
+                                stats.frames_written
+                            )),
+                        }
+                    }
+                    Err(err) => ControlResponse::err(format!("failed to seal recording: {err:#}")),
+                }
+            }
+            ControlRequest::BlacklistGet => ControlResponse {
+                ok: true,
+                error: None,
+                status: None,
+                blacklist: Some(
+                    ctx.opts
+                        .runtime_cfg
+                        .persisted
+                        .blacklist_snapshot_with_overrides(
+                            &ctx.opts.extra_exclude_apps,
+                            ctx.opts.no_default_blacklist,
+                        ),
+                ),
+                config: None,
+                session_client_id: None,
+                message: None,
+            },
+            ControlRequest::BlacklistSet {
+                apps,
+                use_default_blacklist,
+            } => {
+                let mut disk_cfg = match RecorderConfig::load(&ctx.opts.data_dir) {
+                    Ok(cfg) => cfg,
+                    Err(err) => {
+                        return ControlResponse::err(format!(
+                            "failed to reload config.json before blacklist update: {err:#}"
+                        ));
+                    }
+                };
+                disk_cfg.custom_blacklist = apps;
+                if let Some(use_def) = use_default_blacklist {
+                    disk_cfg.use_default_blacklist = use_def;
+                }
+                disk_cfg.normalize();
+                if let Err(err) = disk_cfg.save(&ctx.opts.data_dir) {
+                    return ControlResponse::err(format!("failed to persist config.json: {err:#}"));
+                }
+                ctx.opts.runtime_cfg.sync_blacklist(&disk_cfg);
+                *ctx.blacklist = ctx.opts.runtime_cfg.persisted.to_blacklist_config(
+                    &ctx.opts.extra_exclude_apps,
+                    ctx.opts.no_default_blacklist,
+                );
+                ControlResponse {
+                    ok: true,
+                    error: None,
+                    status: None,
+                    blacklist: Some(
+                        ctx.opts
+                            .runtime_cfg
+                            .persisted
+                            .blacklist_snapshot_with_overrides(
+                                &ctx.opts.extra_exclude_apps,
+                                ctx.opts.no_default_blacklist,
+                            ),
+                    ),
+                    config: None,
+                    session_client_id: None,
+                    message: Some("blacklist updated".to_owned()),
+                }
+            }
+            ControlRequest::ConfigGet => ControlResponse {
+                ok: true,
+                error: None,
+                status: None,
+                blacklist: None,
+                config: Some(ctx.opts.runtime_cfg.snapshot_with_blacklist_overrides(
+                    &ctx.opts.extra_exclude_apps,
+                    ctx.opts.no_default_blacklist,
+                )),
+                session_client_id: None,
+                message: None,
+            },
+            ControlRequest::ConfigSet(patch) => {
+                let prepared = match ctx.opts.runtime_cfg.prepare_live_patch(
+                    &ctx.opts.data_dir,
+                    &patch,
+                    &ctx.opts.extra_exclude_apps,
+                    ctx.opts.no_default_blacklist,
+                ) {
+                    Ok(prepared) => prepared,
+                    Err(err) => {
+                        return ControlResponse::err(format!("failed to update config: {err:#}"));
+                    }
+                };
+
+                let should_reconfigure_uploader = prepared.effects.uploader_changed
+                    || (!ctx.uploader.is_active() && prepared.next_effective.server_url.is_some());
+                let next_uploader = if should_reconfigure_uploader {
+                    match build_uploader_for_config(&prepared.next_effective) {
+                        Ok(up) => Some(up),
+                        Err(err) => {
+                            return ControlResponse::err(format!(
+                                "failed to initialize uploader for updated config: {err:#}"
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let effects = match ctx
+                    .opts
+                    .runtime_cfg
+                    .commit_live_patch(&ctx.opts.data_dir, prepared)
+                {
+                    Ok(effects) => effects,
+                    Err(err) => {
+                        return ControlResponse::err(format!(
+                            "failed to persist config.json: {err:#}"
+                        ));
+                    }
+                };
+
+                if let Some(up) = next_uploader
+                    && let Err(err) = ctx.uploader.reconfigure(up)
+                {
+                    return ControlResponse::err(format!(
+                        "config saved, but failed to reconfigure background uploader: {err:#}"
+                    ));
+                }
+
+                if effects.blacklist_changed {
+                    *ctx.blacklist = ctx.opts.runtime_cfg.persisted.to_blacklist_config(
+                        &ctx.opts.extra_exclude_apps,
+                        ctx.opts.no_default_blacklist,
+                    );
+                }
+
+                if effects.detector_changed {
+                    let dur =
+                        Duration::from_secs_f64(ctx.opts.runtime_cfg.effective.end_grace_secs);
+                    ctx.opts.detector_config.end_grace_period = dur;
+                    ctx.meeting_detector.set_end_grace_period(dur);
+                }
+
+                let snapshot = ctx.opts.runtime_cfg.snapshot_with_blacklist_overrides(
+                    &ctx.opts.extra_exclude_apps,
+                    ctx.opts.no_default_blacklist,
+                );
+
+                let needs_standby_sync = effects.standby_changed
+                    || (ctx.opts.runtime_cfg.effective.auto_detect
+                        && ctx.opts.runtime_cfg.effective.preroll_secs > 0
+                        && ctx.state_machine.state() == RecorderState::Idle
+                        && ctx.active_capture.is_none());
+                if needs_standby_sync {
+                    match ctx.state_machine.state() {
+                        RecorderState::StandbyPreRoll => {
+                            if let Some(cap) = ctx.active_capture.take() {
+                                let _ = cap.stop_and_seal(ctx.state_machine);
+                            }
+                            let _ = maybe_start_standby_capture(
+                                ctx.opts,
+                                ctx.blacklist,
+                                ctx.process_watcher.latest_summary(),
+                                ctx.state_machine,
+                                ctx.active_capture,
+                            );
+                        }
+                        RecorderState::Idle => {
+                            let _ = maybe_start_standby_capture(
+                                ctx.opts,
+                                ctx.blacklist,
+                                ctx.process_watcher.latest_summary(),
+                                ctx.state_machine,
+                                ctx.active_capture,
+                            );
+                        }
+                        RecorderState::Recording
+                        | RecorderState::RecoveringTap
+                        | RecorderState::Sealing => {}
+                    }
+                }
+
+                ControlResponse {
+                    ok: true,
+                    error: None,
+                    status: None,
+                    blacklist: None,
+                    config: Some(snapshot),
+                    session_client_id: None,
+                    message: Some("config updated".to_owned()),
+                }
+            }
+        }
+    }
+
+    pub(super) fn cmd_daemon_platform(startup: DaemonStartupArgs) -> Result<()> {
+        let recovery = recover_incomplete_sessions(&startup.data_dir)?;
+        log_recovery_report(&recovery);
+
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let stop_signal = Arc::clone(&stop_requested);
+        ctrlc::set_handler(move || {
+            stop_signal.store(true, Ordering::SeqCst);
+        })
+        .context("failed to register Ctrl-C/termination handler")?;
+
+        let control_server = ControlServer::bind(&startup.data_dir)?;
+        let runtime_cfg = {
+            let _lock = ConfigDirLock::acquire(&startup.data_dir)?;
+            let runtime = ResolvedRuntimeArgs::from_cli(
+                Some(startup.data_dir.clone()),
+                startup.server_url,
+                startup.auth_token,
+                false,
+            )?;
+            DaemonRuntimeConfig::from_runtime(&runtime, startup.overrides)?
+        };
+        let end_grace_period =
+            validate_positive_duration("end_grace_secs", runtime_cfg.effective.end_grace_secs)?;
+        let detector_config = DetectorConfig {
+            end_grace_period,
+            ..DetectorConfig::default()
+        };
+        let mut opts = DaemonOptions {
+            data_dir: startup.data_dir,
+            sample_rate: startup.sample_rate,
+            drift_compensation: startup.drift_compensation,
+            watchdog_config: startup.watchdog_config,
+            extra_exclude_apps: startup.extra_exclude_apps,
+            no_default_blacklist: startup.no_default_blacklist,
+            detector_config,
+            runtime_cfg,
+        };
+
+        let outbox = Outbox::new(opts.data_dir.clone());
+        let mut blacklist = opts
+            .runtime_cfg
+            .persisted
+            .to_blacklist_config(&opts.extra_exclude_apps, opts.no_default_blacklist);
+
+        let initial_uploader = build_uploader_for_config(&opts.runtime_cfg.effective)?;
+        let mut uploader = UploaderHandle::spawn(opts.data_dir.clone(), initial_uploader)?;
+        if !recovery.recovered.is_empty() {
+            uploader.trigger();
+        }
+
+        let mut process_watcher = WindowsAudioProcessWatcher::start(DEFAULT_HAL_DEBOUNCE)
+            .context("failed to start Windows IAudioSessionManager2 process watcher")?;
+        let mut meeting_detector = MeetingDetector::new(opts.detector_config);
+        let mut state_machine = StateMachine::new();
+        let mut active_capture: Option<ActiveWindowsCapture> = None;
+
+        if let Err(err) = maybe_start_standby_capture(
+            &opts,
+            &blacklist,
+            process_watcher.latest_summary(),
+            &mut state_machine,
+            &mut active_capture,
+        ) {
+            eprintln!(
+                "daemon: warning: failed to start standby pre-roll capture: {err:#}; continuing in idle state"
+            );
+        }
+
+        eprintln!(
+            "daemon started (windows): data_dir={} pipe={} state={} auto_detect={} chunk_secs={} audio_codec={} server_configured={}",
+            opts.data_dir.display(),
+            control_server.socket_path().display(),
+            state_machine.state(),
+            opts.runtime_cfg.effective.auto_detect,
+            opts.runtime_cfg.effective.chunk_secs,
+            opts.runtime_cfg.effective.audio_codec,
+            opts.runtime_cfg.effective.server_url.is_some(),
+        );
+
+        while !stop_requested.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if let Err(err) = process_watcher.poll_changes(now) {
+                eprintln!("daemon: warning: failed to refresh Windows audio sessions: {err:#}");
+            }
+
+            control_server.poll_once(|req| {
+                let mut ctx = WindowsDaemonControlState {
+                    opts: &mut opts,
+                    outbox: &outbox,
+                    blacklist: &mut blacklist,
+                    uploader: &mut uploader,
+                    process_watcher: &process_watcher,
+                    meeting_detector: &mut meeting_detector,
+                    state_machine: &mut state_machine,
+                    active_capture: &mut active_capture,
+                    stop_requested: &stop_requested,
+                };
+                handle_windows_daemon_control_request(req, &mut ctx)
+            });
+
+            let summary = process_watcher.latest_summary().clone();
+            let defer_standby_eval = state_machine.state() == RecorderState::StandbyPreRoll
+                && process_watcher.has_pending_change();
+            let active_is_auto_recording = active_capture
+                .as_ref()
+                .is_some_and(|cap| !cap.manual_recording);
+            if should_evaluate_meeting_detector(
+                opts.runtime_cfg.effective.auto_detect,
+                state_machine.state(),
+                active_is_auto_recording,
+                defer_standby_eval,
+            ) {
+                let eval = meeting_detector.evaluate(
+                    now,
+                    &summary.snapshots,
+                    summary.bluetooth_hfp_active,
+                );
+                match eval.event {
+                    Some(MeetingEvent::MeetingStarted { app_id, .. })
+                        if opts.runtime_cfg.effective.auto_detect =>
+                    {
+                        let chunk_cfg = ChunkedSessionConfig::new(
+                            opts.data_dir.clone(),
+                            app_id.as_str(),
+                            opts.sample_rate,
+                            opts.runtime_cfg.effective.chunk_secs,
+                        );
+                        let sid = chunk_cfg.session_client_id.clone();
+                        if state_machine.state() == RecorderState::StandbyPreRoll
+                            && let Some(ref mut cap) = active_capture
+                        {
+                            if let Ok(Some(flushed)) = cap
+                                .mixer_handle
+                                .promote_to_chunked_cancellable(chunk_cfg, Arc::clone(&stop_requested))
+                            {
+                                let _ = state_machine.promote_to_recording();
+                                cap.session_client_id = Some(sid.clone());
+                                cap.active_meeting_app = Some(app_id.as_str().to_owned());
+                                cap.manual_recording = false;
+                                let _ = cap.on_promote_to_recording(
+                                    now,
+                                    &summary,
+                                    &blacklist,
+                                    &mut state_machine,
+                                    &stop_requested,
+                                );
+                                eprintln!(
+                                    "daemon: auto-detect promoted standby -> recording (app={app_id}, session={sid}, preroll_frames={flushed})"
+                                );
+                            }
+                        } else if state_machine.state() == RecorderState::Idle {
+                            let fallback_cfg = FallbackConfig {
+                                process_silence_threshold: opts.watchdog_config.zero_timeout,
+                                ..FallbackConfig::default()
+                            };
+                            match ActiveWindowsCapture::start(
+                                opts.sample_rate,
+                                WindowsMixerStart::Chunked(chunk_cfg),
+                                &summary,
+                                &blacklist,
+                                fallback_cfg,
+                                Some(app_id.as_str().to_owned()),
+                                false,
+                            ) {
+                                Ok(cap) => {
+                                    let _ = state_machine.start_recording();
+                                    active_capture = Some(cap);
+                                    eprintln!(
+                                        "daemon: auto-detect started recording (app={app_id}, session={sid})"
+                                    );
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "daemon: failed to start auto-detected recording: {err:#}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Some(MeetingEvent::MeetingStarted { .. }) => {}
+                    Some(MeetingEvent::MeetingEnded { app_id, .. }) => {
+                        let should_auto_stop = active_capture
+                            .as_ref()
+                            .is_some_and(|cap| !cap.manual_recording)
+                            && matches!(
+                                state_machine.state(),
+                                RecorderState::Recording | RecorderState::RecoveringTap
+                            );
+                        if should_auto_stop && let Some(cap) = active_capture.take() {
+                            match cap.stop_and_seal(&mut state_machine) {
+                                Ok(stats) => {
+                                    eprintln!(
+                                        "daemon: auto-detect sealed meeting (app={app_id}, frames={})",
+                                        stats.frames_written
+                                    );
+                                    if !opts.runtime_cfg.effective.auto_detect {
+                                        meeting_detector.reset();
+                                    }
+                                    uploader.trigger();
+                                    let _ = maybe_start_standby_capture(
+                                        &opts,
+                                        &blacklist,
+                                        &summary,
+                                        &mut state_machine,
+                                        &mut active_capture,
+                                    );
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "daemon: failed to seal auto-detected meeting: {err:#}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+
+            if let Some(ref mut cap) = active_capture {
+                if cap.mixer_handle.is_finished() {
+                    if let Some(finished_cap) = active_capture.take() {
+                        let sealed = match finished_cap.stop_and_seal(&mut state_machine) {
+                            Ok(_) => true,
+                            Err(err) if err.downcast_ref::<RiffCapacityLimitError>().is_some() => {
+                                eprintln!(
+                                    "daemon: recording reached 4 GiB RIFF limit and was sealed to outbox"
+                                );
+                                true
+                            }
+                            Err(err) => {
+                                eprintln!("daemon: mixer exited unexpectedly: {err:#}");
+                                false
+                            }
+                        };
+                        if sealed {
+                            uploader.trigger();
+                        }
+                        let _ = maybe_start_standby_capture(
+                            &opts,
+                            &blacklist,
+                            &summary,
+                            &mut state_machine,
+                            &mut active_capture,
+                        );
+                    }
+                } else if let Err(err) = cap.tick(
+                    now,
+                    &summary,
+                    &blacklist,
+                    &mut state_machine,
+                    &stop_requested,
+                ) {
+                    eprintln!("daemon: Windows capture tick warning: {err:#}");
+                }
+            }
+
+            let tick_deadline = Instant::now() + Duration::from_millis(25);
+            while !stop_requested.load(Ordering::Acquire) {
+                let remaining = tick_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let _ = control_server.poll_wait_cancellable(remaining, &stop_requested, |req| {
+                    let mut ctx = WindowsDaemonControlState {
+                        opts: &mut opts,
+                        outbox: &outbox,
+                        blacklist: &mut blacklist,
+                        uploader: &mut uploader,
+                        process_watcher: &process_watcher,
+                        meeting_detector: &mut meeting_detector,
+                        state_machine: &mut state_machine,
+                        active_capture: &mut active_capture,
+                        stop_requested: &stop_requested,
+                    };
+                    handle_windows_daemon_control_request(req, &mut ctx)
+                });
+            }
+        }
+
+        if let Some(cap) = active_capture.take() {
+            match cap.stop_and_seal(&mut state_machine) {
+                Ok(stats) => {
+                    eprintln!(
+                        "daemon: shutdown sealed active session (frames={})",
+                        stats.frames_written
+                    );
+                }
+                Err(err) => {
+                    eprintln!("daemon: warning: shutdown seal failed: {err:#}");
+                }
+            }
+        }
+
+        drop(process_watcher);
+        drop(control_server);
+        uploader.shutdown_and_join();
+
+        eprintln!("daemon stopped cleanly");
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn cmd_detect_platform(opts: DetectOptions) -> Result<()> {
+    windows_platform::cmd_detect_platform(opts)
+}
+
+#[cfg(target_os = "windows")]
+fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
+    windows_platform::cmd_record_platform(opts)
+}
+
+#[cfg(target_os = "windows")]
+fn cmd_daemon_platform(startup: DaemonStartupArgs) -> Result<()> {
+    windows_platform::cmd_daemon_platform(startup)
 }
 
 fn format_db(val: f64) -> String {

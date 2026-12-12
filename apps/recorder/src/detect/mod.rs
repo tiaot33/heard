@@ -1,5 +1,7 @@
 pub mod macos_procs;
 pub mod rules;
+#[cfg(target_os = "windows")]
+pub mod windows_procs;
 
 use std::fmt;
 use std::time::{Duration, Instant};

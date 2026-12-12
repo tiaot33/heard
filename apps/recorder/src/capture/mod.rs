@@ -3,6 +3,9 @@ pub mod macos_tap;
 pub mod mic;
 pub mod resampler;
 pub mod watchdog;
+pub mod windows_fallback;
+#[cfg(target_os = "windows")]
+pub mod windows_wasapi;
 
 use ringbuf::{HeapCons, HeapProd, HeapRb, traits::Split};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};

@@ -32,6 +32,24 @@ pub const DEFAULT_ENTERTAINMENT_BLACKLIST: &[&str] = &[
     "com.audirvana.audirvana-origin",
     "com.audirvana.audirvana",
     "com.tidal.desktop",
+    "spotify.exe",
+    "qqmusic.exe",
+    "cloudmusic.exe",
+    "kugou.exe",
+    "kwmusic.exe",
+    "vlc.exe",
+    "potplayermini64.exe",
+    "potplayermini.exe",
+    "mpc-hc64.exe",
+    "mpc-be64.exe",
+    "bilibili.exe",
+    "applemusic.exe",
+    "itunes.exe",
+    "foobar2000.exe",
+    "musicbee.exe",
+    "tidal.exe",
+    "microsoft.media.player.exe",
+    "wmplayer.exe",
 ];
 
 #[derive(Debug, Clone)]
@@ -54,7 +72,7 @@ impl BlacklistConfig {
             }
         }
         for id in extra_bundle_ids {
-            let norm = normalize_bundle_id(&id);
+            let norm = normalize_process_identifier(&id);
             if !norm.is_empty() {
                 bundle_ids.insert(norm);
             }
@@ -63,7 +81,7 @@ impl BlacklistConfig {
     }
 
     pub fn is_blacklisted(&self, bundle_id: &str) -> bool {
-        let norm = normalize_bundle_id(bundle_id);
+        let norm = normalize_process_identifier(bundle_id);
         if norm.is_empty() {
             return false;
         }
@@ -80,15 +98,12 @@ impl BlacklistConfig {
     }
 
     pub fn is_snapshot_blacklisted(&self, snap: &AudioProcessSnapshot) -> bool {
-        if self.is_blacklisted(&snap.attributed.bundle_id) {
-            return true;
-        }
-        if let Some(ref raw) = snap.raw_bundle_id
-            && self.is_blacklisted(raw)
-        {
-            return true;
-        }
-        false
+        self.is_blacklisted(&snap.attributed.bundle_id)
+            || snap
+                .raw_bundle_id
+                .as_deref()
+                .is_some_and(|raw| self.is_blacklisted(raw))
+            || self.is_blacklisted(&snap.attributed.app_name)
     }
 
     pub fn excluded_audio_object_ids(&self, snapshots: &[AudioProcessSnapshot]) -> Vec<u32> {
@@ -100,6 +115,17 @@ impl BlacklistConfig {
         ids.sort_unstable();
         ids.dedup();
         ids
+    }
+
+    pub fn excluded_pids(&self, snapshots: &[AudioProcessSnapshot]) -> Vec<u32> {
+        let mut pids: Vec<u32> = snapshots
+            .iter()
+            .filter(|snap| snap.pid > 0 && (snap.is_self || self.is_snapshot_blacklisted(snap)))
+            .map(|snap| snap.pid as u32)
+            .collect();
+        pids.sort_unstable();
+        pids.dedup();
+        pids
     }
 }
 
@@ -169,10 +195,122 @@ const BROWSER_BASE_BUNDLE_IDS: &[&str] = &[
     "com.apple.safari",
     "com.brave.browser",
     "org.mozilla.firefox",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "arc.exe",
+    "vivaldi.exe",
+    "opera.exe",
 ];
 
 pub fn normalize_bundle_id(bundle_id: &str) -> String {
     bundle_id.trim().to_ascii_lowercase()
+}
+
+pub fn normalize_process_identifier(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let base = if trimmed.contains('\\') || trimmed.contains('/') {
+        trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim()
+    } else {
+        trimmed
+    };
+    base.to_ascii_lowercase()
+}
+
+const WINDOWS_GENERIC_WEBVIEW_HOSTS: &[&str] = &["msedgewebview2.exe", "webviewhost.exe"];
+
+const WINDOWS_SHELL_BOUNDARIES: &[&str] = &[
+    "explorer.exe",
+    "svchost.exe",
+    "services.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "conhost.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "runtimebroker.exe",
+    "sihost.exe",
+];
+
+pub fn is_generic_windows_webview_host(exe_name: &str) -> bool {
+    let norm = normalize_process_identifier(exe_name);
+    WINDOWS_GENERIC_WEBVIEW_HOSTS.contains(&norm.as_str())
+}
+
+pub fn is_windows_shell_boundary(exe_name: &str) -> bool {
+    let norm = normalize_process_identifier(exe_name);
+    WINDOWS_SHELL_BOUNDARIES.contains(&norm.as_str())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsProcNode {
+    pub parent_pid: u32,
+    pub exe_name: String,
+    pub creation_time: Option<u64>,
+}
+
+/// Resolves the attributed root `(pid, exe_name, AttributionSource)` for a Windows audio process.
+///
+/// - Normally climbs parent links ONLY while parent has the same case-insensitive executable name
+///   (same-image-name capping so we never climb into `explorer.exe`).
+/// - For generic embedded WebView hosts (`msedgewebview2.exe`, `webviewhost.exe`), allows climbing
+///   into a non-shell host parent (e.g. `ms-teams.exe` or `DingTalk.exe`) and then continues
+///   same-image-name capping on that host.
+/// - Guards against PID reuse by refusing to climb if `parent.creation_time > child.creation_time`.
+pub fn resolve_windows_parent_attribution(
+    pid: u32,
+    exe_name: &str,
+    table: &HashMap<u32, WindowsProcNode>,
+) -> (u32, String, AttributionSource) {
+    const MAX_HOPS: usize = 12;
+
+    let mut current_pid = pid;
+    let mut current_exe = exe_name.to_owned();
+    let mut current_created = table.get(&pid).and_then(|n| n.creation_time);
+    let mut climbed = false;
+
+    for _ in 0..MAX_HOPS {
+        let Some(entry) = table.get(&current_pid) else {
+            break;
+        };
+        let parent_pid = entry.parent_pid;
+        if parent_pid == 0 || parent_pid == current_pid {
+            break;
+        }
+        let Some(parent_entry) = table.get(&parent_pid) else {
+            break;
+        };
+        if let (Some(child_ct), Some(parent_ct)) = (current_created, parent_entry.creation_time)
+            && parent_ct > child_ct
+        {
+            break;
+        }
+
+        let same_image = parent_entry.exe_name.eq_ignore_ascii_case(&current_exe);
+        let webview_to_host = is_generic_windows_webview_host(&current_exe)
+            && !is_windows_shell_boundary(&parent_entry.exe_name)
+            && !parent_entry.exe_name.is_empty();
+
+        if !same_image && !webview_to_host {
+            break;
+        }
+
+        current_pid = parent_pid;
+        current_exe = parent_entry.exe_name.clone();
+        if let Some(parent_ct) = parent_entry.creation_time {
+            current_created = Some(parent_ct);
+        }
+        climbed = true;
+    }
+
+    let source = if climbed {
+        AttributionSource::ParentProcessChain
+    } else {
+        AttributionSource::ProcessNameFallback
+    };
+    (current_pid, current_exe, source)
 }
 
 pub fn strip_helper_suffixes(bundle_id: &str) -> &str {
@@ -225,7 +363,7 @@ fn matches_any_base(norm: &str, stripped: &str, bases: &[&str]) -> bool {
 }
 
 pub fn classify_meeting_app(bundle_id: &str) -> Option<MeetingAppId> {
-    let norm = normalize_bundle_id(bundle_id);
+    let norm = normalize_process_identifier(bundle_id);
     if norm.is_empty() {
         return None;
     }
@@ -238,6 +376,9 @@ pub fn classify_meeting_app(bundle_id: &str) -> Option<MeetingAppId> {
             "com.tencent.meeting",
             "com.tencent.tencentmeeting",
             "com.tencent.wemeet",
+            "wemeetapp.exe",
+            "voovmeetingapp.exe",
+            "wemeetservice.exe",
         ],
     ) {
         return Some(MeetingAppId::TencentMeeting);
@@ -250,6 +391,8 @@ pub fn classify_meeting_app(bundle_id: &str) -> Option<MeetingAppId> {
             "com.electron.lark",
             "com.bytedance.macos.feishu",
             "com.larksuite.larkapp",
+            "feishu.exe",
+            "lark.exe",
         ],
     ) {
         return Some(MeetingAppId::Feishu);
@@ -262,16 +405,30 @@ pub fn classify_meeting_app(bundle_id: &str) -> Option<MeetingAppId> {
             "com.alibaba.dingtalkmac",
             "com.alibaba.dingtalk-helper",
             "com.dingtalk.mac",
+            "dingtalk.exe",
         ],
     ) {
         return Some(MeetingAppId::DingTalk);
     }
 
-    if matches_any_base(&norm, stripped, &["com.tencent.weworkmac"]) {
+    if matches_any_base(
+        &norm,
+        stripped,
+        &["com.tencent.weworkmac", "wxwork.exe", "wxworkweb.exe"],
+    ) {
         return Some(MeetingAppId::WeCom);
     }
 
-    if matches_any_base(&norm, stripped, &["com.tencent.xinwechat"]) {
+    if matches_any_base(
+        &norm,
+        stripped,
+        &[
+            "com.tencent.xinwechat",
+            "wechat.exe",
+            "weixin.exe",
+            "wechatappex.exe",
+        ],
+    ) {
         return Some(MeetingAppId::WeChat);
     }
 
@@ -284,6 +441,10 @@ pub fn classify_meeting_app(bundle_id: &str) -> Option<MeetingAppId> {
             "us.zoom.zoomphone",
             "us.zoom.aomhost",
             "us.zoom.caphost",
+            "zoom.exe",
+            "cpthost.exe",
+            "zoomhybridconf.exe",
+            "zoomwebviewhost.exe",
         ],
     ) {
         return Some(MeetingAppId::Zoom);
@@ -292,12 +453,19 @@ pub fn classify_meeting_app(bundle_id: &str) -> Option<MeetingAppId> {
     if matches_any_base(
         &norm,
         stripped,
-        &["com.microsoft.teams2", "com.microsoft.teams"],
-    ) {
+        &[
+            "com.microsoft.teams2",
+            "com.microsoft.teams",
+            "ms-teams.exe",
+            "ms-teams_modulehost.exe",
+            "teams.exe",
+        ],
+    ) || norm.starts_with("msteams_")
+    {
         return Some(MeetingAppId::Teams);
     }
 
-    if matches_any_base(&norm, stripped, &["com.tinyspeck.slackmacgap"]) {
+    if matches_any_base(&norm, stripped, &["com.tinyspeck.slackmacgap", "slack.exe"]) {
         return Some(MeetingAppId::Slack);
     }
 
@@ -332,7 +500,7 @@ fn canonical_browser_family(snap: &AudioProcessSnapshot) -> String {
     .into_iter()
     .flatten()
     {
-        let norm = normalize_bundle_id(candidate);
+        let norm = normalize_process_identifier(candidate);
         let stripped = strip_helper_suffixes(&norm);
         for &base in BROWSER_BASE_BUNDLE_IDS {
             if matches_bundle_or_child(&norm, base) || matches_bundle_or_child(stripped, base) {
@@ -340,7 +508,7 @@ fn canonical_browser_family(snap: &AudioProcessSnapshot) -> String {
             }
         }
     }
-    let norm = normalize_bundle_id(&snap.attributed.bundle_id);
+    let norm = normalize_process_identifier(&snap.attributed.bundle_id);
     strip_helper_suffixes(&norm).to_owned()
 }
 
@@ -495,7 +663,7 @@ fn representative_rank(app_id: MeetingAppId, snap: &AudioProcessSnapshot) -> (u8
         AttributionSource::CoreAudioBundleId => 3,
         AttributionSource::ProcessNameFallback => 4,
     };
-    let norm = normalize_bundle_id(&snap.attributed.bundle_id);
+    let norm = normalize_process_identifier(&snap.attributed.bundle_id);
     let primary_rank = match app_id {
         MeetingAppId::FaceTime => match norm.as_str() {
             "com.apple.facetime" => 0,
@@ -503,21 +671,54 @@ fn representative_rank(app_id: MeetingAppId, snap: &AudioProcessSnapshot) -> (u8
             _ => 2,
         },
         MeetingAppId::Zoom => {
-            if norm == "us.zoom.xos" {
+            if norm == "us.zoom.xos" || norm == "zoom.exe" {
                 0
             } else {
                 1
             }
         }
         MeetingAppId::TencentMeeting => {
-            if norm == "com.tencent.meeting" || norm == "com.tencent.tencentmeeting" {
+            if matches!(
+                norm.as_str(),
+                "com.tencent.meeting"
+                    | "com.tencent.tencentmeeting"
+                    | "wemeetapp.exe"
+                    | "voovmeetingapp.exe"
+            ) {
                 0
             } else {
                 1
             }
         }
         MeetingAppId::DingTalk => {
-            if norm == "com.alibaba.dingtalkmac" {
+            if norm == "com.alibaba.dingtalkmac" || norm == "dingtalk.exe" {
+                0
+            } else {
+                1
+            }
+        }
+        MeetingAppId::Teams => {
+            if matches!(
+                norm.as_str(),
+                "com.microsoft.teams2" | "com.microsoft.teams" | "ms-teams.exe" | "teams.exe"
+            ) {
+                0
+            } else {
+                1
+            }
+        }
+        MeetingAppId::WeCom => {
+            if norm == "com.tencent.weworkmac" || norm == "wxwork.exe" {
+                0
+            } else {
+                1
+            }
+        }
+        MeetingAppId::WeChat => {
+            if matches!(
+                norm.as_str(),
+                "com.tencent.xinwechat" | "wechat.exe" | "weixin.exe"
+            ) {
                 0
             } else {
                 1
@@ -1340,5 +1541,213 @@ mod tests {
             matches!(started_after_reset.event, Some(MeetingEvent::MeetingStarted { .. })),
             "reset must clear stale active_meeting so re-enabling auto_detect emits MeetingStarted"
         );
+    }
+
+    #[test]
+    fn windows_meeting_executables_classify_and_trigger_accurately() {
+        let t0 = Instant::now();
+        for (exe, expected_app) in [
+            ("wemeetapp.exe", MeetingAppId::TencentMeeting),
+            ("VooVMeetingApp.exe", MeetingAppId::TencentMeeting),
+            (
+                r"C:\Program Files (x86)\Tencent\WeMeet\wemeetapp.exe",
+                MeetingAppId::TencentMeeting,
+            ),
+            ("Feishu.exe", MeetingAppId::Feishu),
+            ("Lark.exe", MeetingAppId::Feishu),
+            ("DingTalk.exe", MeetingAppId::DingTalk),
+            ("WXWork.exe", MeetingAppId::WeCom),
+            ("Zoom.exe", MeetingAppId::Zoom),
+            ("CptHost.exe", MeetingAppId::Zoom),
+            ("ms-teams.exe", MeetingAppId::Teams),
+            ("ms-teams_modulehost.exe", MeetingAppId::Teams),
+            ("MSTeams_8wekyb3d8bbwe", MeetingAppId::Teams),
+            ("Slack.exe", MeetingAppId::Slack),
+        ] {
+            assert_eq!(classify_meeting_app(exe), Some(expected_app), "exe={exe}");
+            let mut detector = MeetingDetector::default();
+            let snaps = vec![make_snap(10, exe, exe, true, false, false)];
+            let eval = detector.evaluate(t0, &snaps, false);
+            assert_eq!(eval.candidates[0].score, 65, "exe={exe}");
+            assert!(
+                matches!(
+                    eval.event,
+                    Some(MeetingEvent::MeetingStarted { app_id, .. }) if app_id == expected_app
+                ),
+                "expected MeetingStarted for {exe}"
+            );
+        }
+
+        for wechat_exe in ["WeChat.exe", "Weixin.exe"] {
+            assert_eq!(classify_meeting_app(wechat_exe), Some(MeetingAppId::WeChat));
+            let mut detector = MeetingDetector::default();
+            let duplex = vec![make_snap(20, wechat_exe, "WeChat", true, true, false)];
+            assert_eq!(detector.evaluate(t0, &duplex, false).event, None);
+            assert_eq!(
+                detector
+                    .evaluate(t0 + Duration::from_secs(4), &duplex, false)
+                    .event,
+                None
+            );
+            assert!(matches!(
+                detector
+                    .evaluate(t0 + Duration::from_secs(5), &duplex, false)
+                    .event,
+                Some(MeetingEvent::MeetingStarted {
+                    app_id: MeetingAppId::WeChat,
+                    ..
+                })
+            ));
+        }
+
+        for browser_exe in ["chrome.exe", "msedge.exe", "firefox.exe"] {
+            assert_eq!(classify_meeting_app(browser_exe), Some(MeetingAppId::Browser));
+        }
+        let mut browser_detector = MeetingDetector::default();
+        let mixed_win_browsers = vec![
+            make_snap(30, "chrome.exe", "Chrome", false, true, false),
+            make_snap(31, "msedge.exe", "Edge", true, false, false),
+        ];
+        assert_eq!(
+            browser_detector
+                .evaluate(t0, &mixed_win_browsers, false)
+                .state,
+            MeetingDetectionState::Idle
+        );
+
+        let chrome_duplex = vec![make_snap(30, "chrome.exe", "Chrome", true, true, false)];
+        assert_eq!(
+            browser_detector
+                .evaluate(t0 + Duration::from_secs(1), &chrome_duplex, false)
+                .event,
+            None
+        );
+        assert!(matches!(
+            browser_detector
+                .evaluate(t0 + Duration::from_secs(4), &chrome_duplex, false)
+                .event,
+            Some(MeetingEvent::MeetingStarted {
+                app_id: MeetingAppId::Browser,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn windows_entertainment_blacklist_and_excluded_pids_work() {
+        let blacklist = BlacklistConfig::default();
+        for exe in [
+            "Spotify.exe",
+            "QQMusic.exe",
+            "cloudmusic.exe",
+            "vlc.exe",
+            "PotPlayerMini64.exe",
+            "bilibili.exe",
+            r"C:\Program Files\VideoLAN\VLC\vlc.exe",
+        ] {
+            assert!(blacklist.is_blacklisted(exe), "expected blacklisted: {exe}");
+        }
+        for meeting_exe in ["ms-teams.exe", "Feishu.exe", "wemeetapp.exe", "Zoom.exe"] {
+            assert!(
+                !blacklist.is_blacklisted(meeting_exe),
+                "meeting exe must not be blacklisted: {meeting_exe}"
+            );
+        }
+
+        let snaps = vec![
+            make_snap(1, "heard-recorder.exe", "heard-recorder", true, false, true),
+            make_snap(2, "Spotify.exe", "Spotify", false, true, false),
+            make_snap(3, "Feishu.exe", "Feishu", true, true, false),
+            make_snap(4, "cloudmusic.exe", "NetEase Music", false, true, false),
+        ];
+        assert_eq!(blacklist.excluded_pids(&snaps), vec![2001, 2002, 2004]);
+
+        let custom = BlacklistConfig::new(
+            false,
+            [r"C:\Program Files\MyMedia\CustomPlayer.exe".to_owned()],
+        );
+        assert!(custom.is_blacklisted("CustomPlayer.exe"));
+        assert!(custom.is_blacklisted("customplayer.exe"));
+        assert!(custom.is_blacklisted(r"C:\Program Files\MyMedia\CustomPlayer.exe"));
+        assert!(!custom.is_blacklisted("other.exe"));
+    }
+
+    #[test]
+    fn windows_parent_attribution_climbs_webview2_to_host_but_stops_at_shell_and_pid_reuse() {
+        let mut table = HashMap::new();
+        table.insert(
+            100,
+            WindowsProcNode {
+                parent_pid: 1,
+                exe_name: "explorer.exe".to_owned(),
+                creation_time: Some(10),
+            },
+        );
+        table.insert(
+            200,
+            WindowsProcNode {
+                parent_pid: 100,
+                exe_name: "ms-teams.exe".to_owned(),
+                creation_time: Some(20),
+            },
+        );
+        table.insert(
+            201,
+            WindowsProcNode {
+                parent_pid: 200,
+                exe_name: "ms-teams.exe".to_owned(),
+                creation_time: Some(21),
+            },
+        );
+        table.insert(
+            202,
+            WindowsProcNode {
+                parent_pid: 201,
+                exe_name: "msedgewebview2.exe".to_owned(),
+                creation_time: Some(22),
+            },
+        );
+        table.insert(
+            300,
+            WindowsProcNode {
+                parent_pid: 100,
+                exe_name: "msedgewebview2.exe".to_owned(),
+                creation_time: Some(30),
+            },
+        );
+        table.insert(
+            400,
+            WindowsProcNode {
+                parent_pid: 100,
+                exe_name: "DingTalk.exe".to_owned(),
+                creation_time: Some(999),
+            },
+        );
+        table.insert(
+            401,
+            WindowsProcNode {
+                parent_pid: 400,
+                exe_name: "msedgewebview2.exe".to_owned(),
+                creation_time: Some(50),
+            },
+        );
+
+        let (root_pid, root_exe, src) =
+            resolve_windows_parent_attribution(202, "msedgewebview2.exe", &table);
+        assert_eq!(root_pid, 200);
+        assert_eq!(root_exe, "ms-teams.exe");
+        assert_eq!(src, AttributionSource::ParentProcessChain);
+
+        let (root_pid, root_exe, src) =
+            resolve_windows_parent_attribution(300, "msedgewebview2.exe", &table);
+        assert_eq!(root_pid, 300);
+        assert_eq!(root_exe, "msedgewebview2.exe");
+        assert_eq!(src, AttributionSource::ProcessNameFallback);
+
+        let (root_pid, root_exe, src) =
+            resolve_windows_parent_attribution(401, "msedgewebview2.exe", &table);
+        assert_eq!(root_pid, 401);
+        assert_eq!(root_exe, "msedgewebview2.exe");
+        assert_eq!(src, AttributionSource::ProcessNameFallback);
     }
 }
