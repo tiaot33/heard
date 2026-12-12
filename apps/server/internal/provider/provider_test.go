@@ -1,0 +1,356 @@
+package provider
+
+import (
+	json "encoding/json/v2"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func writeTempAudioFile(t *testing.T, name string, data []byte) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(p, data, 0o644); err != nil {
+		t.Fatalf("write temp audio: %v", err)
+	}
+	return p
+}
+
+func TestOpenAICompatASRVerboseAndDiarizedFixtures(t *testing.T) {
+	ctx := t.Context()
+	audioPath := writeTempAudioFile(t, "meeting.wav", []byte("RIFFfakewavpayload"))
+
+	var (
+		gotAuth    string
+		gotModel   string
+		gotFormat  string
+		gotLang    string
+		gotContent string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/transcriptions" {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		gotAuth = r.Header.Get("Authorization")
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		gotModel = r.FormValue("model")
+		gotFormat = r.FormValue("response_format")
+		gotLang = r.FormValue("language")
+		f, _, err := r.FormFile("file")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		defer f.Close()
+		raw, _ := io.ReadAll(f)
+		gotContent = string(raw)
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"text": "今天我们先过一下三季度架构评审。好的，我来同步一下服务端进度。",
+			"segments": [
+				{"id": 0, "start": 0.15, "end": 3.40, "text": "今天我们先过一下三季度架构评审。", "speaker": "SPEAKER_00", "avg_logprob": -0.12},
+				{"id": 1, "start": 3.50, "end": 4.00, "text": "   "},
+				{"id": 2, "start": 4.25, "end": 8.10, "text": "好的，我来同步一下服务端进度。", "speaker": "SPEAKER_01", "confidence": 0.94}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	asr, err := NewOpenAICompatASR(OpenAICompatASRConfig{
+		BaseURL:  srv.URL + "/v1",
+		APIKey:   "sk-test-123",
+		Model:    "whisper-1",
+		Language: "zh",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatASR: %v", err)
+	}
+
+	segs, err := asr.Transcribe(ctx, ASRRequest{AudioPath: audioPath, Diarize: true})
+	if err != nil {
+		t.Fatalf("Transcribe: %v", err)
+	}
+	if gotAuth != "Bearer sk-test-123" || gotModel != "whisper-1" || gotFormat != "verbose_json" || gotLang != "zh" {
+		t.Fatalf("unexpected request fields: auth=%q model=%q format=%q lang=%q", gotAuth, gotModel, gotFormat, gotLang)
+	}
+	if gotContent != "RIFFfakewavpayload" {
+		t.Fatalf("uploaded payload = %q", gotContent)
+	}
+	if len(segs) != 2 {
+		t.Fatalf("len(segs) = %d, want 2", len(segs))
+	}
+	if segs[0].StartMs != 150 || segs[0].EndMs != 3400 || segs[0].Speaker != "SPEAKER_00" || segs[0].Confidence <= 0.8 {
+		t.Fatalf("unexpected seg[0]: %+v", segs[0])
+	}
+	if segs[1].StartMs != 4250 || segs[1].EndMs != 8100 || segs[1].Speaker != "SPEAKER_01" || segs[1].Confidence != 0.94 {
+		t.Fatalf("unexpected seg[1]: %+v", segs[1])
+	}
+
+	// Verify diarized_json selection when model supports diarization.
+	diarizeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseMultipartForm(1 << 20)
+		if r.FormValue("response_format") != "diarized_json" {
+			http.Error(w, "expected diarized_json", http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"segments": [
+				{"id": "seg_a", "start": 1.0, "end": 2.5, "text": "张总下午好。", "speaker": "A"}
+			]
+		}`))
+	}))
+	defer diarizeSrv.Close()
+
+	diarizeASR, err := NewOpenAICompatASR(OpenAICompatASRConfig{
+		BaseURL: diarizeSrv.URL,
+		APIKey:  "sk-diarize",
+		Model:   "gpt-4o-transcribe-diarize",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatASR diarize: %v", err)
+	}
+	dSegs, err := diarizeASR.Transcribe(ctx, ASRRequest{AudioPath: audioPath, Diarize: true})
+	if err != nil {
+		t.Fatalf("diarize Transcribe: %v", err)
+	}
+	if len(dSegs) != 1 || dSegs[0].Speaker != "A" || dSegs[0].Text != "张总下午好。" {
+		t.Fatalf("unexpected diarize segments: %+v", dSegs)
+	}
+}
+
+func TestDeepgramASRChineseUtterancesFixture(t *testing.T) {
+	ctx := t.Context()
+	audioPath := writeTempAudioFile(t, "remote.wav", []byte("RIFFdeepgramwav"))
+
+	var gotQuery string
+	var gotAuth string
+	var gotCT string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/listen" {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		gotQuery = r.URL.RawQuery
+		gotAuth = r.Header.Get("Authorization")
+		gotCT = r.Header.Get("Content-Type")
+		_, _ = io.ReadAll(r.Body)
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"metadata": {"duration": 12.5},
+			"results": {
+				"utterances": [
+					{"start": 0.42, "end": 4.18, "confidence": 0.97, "transcript": "李明，你那边 SQLite 性能压测结果怎么样？", "speaker": 0},
+					{"start": 4.50, "end": 9.25, "confidence": 0.95, "transcript": "单文件 WAL 模式下三十分钟录音处理不到一秒。", "speaker": 1}
+				]
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	dg, err := NewDeepgramASR(DeepgramASRConfig{
+		BaseURL:  srv.URL,
+		APIKey:   "dg-secret",
+		Model:    "nova-3",
+		Language: "zh",
+	})
+	if err != nil {
+		t.Fatalf("NewDeepgramASR: %v", err)
+	}
+
+	segs, err := dg.Transcribe(ctx, ASRRequest{AudioPath: audioPath, Diarize: true})
+	if err != nil {
+		t.Fatalf("Transcribe: %v", err)
+	}
+	if gotAuth != "Token dg-secret" || gotCT != "audio/wav" {
+		t.Fatalf("unexpected headers: auth=%q ct=%q", gotAuth, gotCT)
+	}
+	for _, want := range []string{"diarize=true", "utterances=true", "smart_format=true", "language=zh", "model=nova-3"} {
+		if !strings.Contains(gotQuery, want) {
+			t.Errorf("query %q missing %q", gotQuery, want)
+		}
+	}
+	if len(segs) != 2 {
+		t.Fatalf("len(segs) = %d, want 2", len(segs))
+	}
+	if segs[0].Speaker != "spk_0" || segs[0].StartMs != 420 || segs[0].EndMs != 4180 {
+		t.Fatalf("unexpected seg[0]: %+v", segs[0])
+	}
+	if segs[1].Speaker != "spk_1" || segs[1].StartMs != 4500 || segs[1].EndMs != 9250 {
+		t.Fatalf("unexpected seg[1]: %+v", segs[1])
+	}
+}
+
+func TestOpenAICompatEmbeddingBatchSortingAndValidation(t *testing.T) {
+	ctx := t.Context()
+	var calls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/embeddings" {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		calls.Add(1)
+		var req openAIEmbeddingRequest
+		raw, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(raw, &req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		// Return items out-of-order to verify index sorting.
+		type item struct {
+			Index     int       `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		}
+		data := make([]item, len(req.Input))
+		for i := range req.Input {
+			rev := len(req.Input) - 1 - i
+			data[i] = item{
+				Index:     rev,
+				Embedding: []float32{float32(len([]rune(req.Input[rev]))), 0.25, -0.5, 1.0},
+			}
+		}
+		respBytes, _ := json.Marshal(map[string]any{
+			"model": req.Model,
+			"data":  data,
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(respBytes)
+	}))
+	defer srv.Close()
+
+	emb, err := NewOpenAICompatEmbedding(OpenAICompatEmbeddingConfig{
+		BaseURL:   srv.URL + "/v1",
+		APIKey:    "sk-emb",
+		Model:     "text-embedding-3-small",
+		BatchSize: 2,
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatEmbedding: %v", err)
+	}
+
+	inputs := []string{"甲", "乙丙", "丁戊己", "庚辛壬癸", "子丑寅卯辰"}
+	res, err := emb.Embed(ctx, inputs)
+	if err != nil {
+		t.Fatalf("Embed: %v", err)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("batch HTTP calls = %d, want 3", calls.Load())
+	}
+	if res.Dim != 4 || len(res.Vectors) != len(inputs) {
+		t.Fatalf("unexpected embedding result: dim=%d count=%d", res.Dim, len(res.Vectors))
+	}
+	for i, text := range inputs {
+		wantFirst := float32(len([]rune(text)))
+		if res.Vectors[i][0] != wantFirst {
+			t.Errorf("vector[%d][0] = %v, want %v (misaligned index sort)", i, res.Vectors[i][0], wantFirst)
+		}
+	}
+}
+
+func TestOpenAICompatLLMStructuredChineseJSONFixture(t *testing.T) {
+	ctx := t.Context()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// Simulate provider wrapping JSON in markdown fences to test resilient parsing.
+		content := "```json\n" + `{
+			"title_suggestion": "Q3 服务端语音流水线评审",
+			"summary": "会议明确了服务端采用纯云端 API 与单文件 SQLite 方案，并在低配 VPS 上控制并发。",
+			"key_conclusions": ["采用单文件 SQLite WAL 模式", "双轨录音先拆声道再送云端转写"],
+			"action_items": [
+				{"task": "完成 30 分钟双轨音频压测", "owner": "张三", "deadline": "本周五"}
+			],
+			"tags": ["架构评审", "SQLite", "架构评审"],
+			"speaker_hints": [
+				{"speaker_label": "spk_0", "display_name": "张三", "confidence": 0.92, "reason": "我方称呼 spk_0 为张总且对方自我介绍为张三"},
+				{"speaker_label": "[我]", "display_name": "本人", "confidence": 0.99, "reason": "should be filtered"}
+			]
+		}` + "\n```"
+		respBytes, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"content": content}},
+			},
+		})
+		_, _ = w.Write(respBytes)
+	}))
+	defer srv.Close()
+
+	llm, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  "sk-llm",
+		Model:   "gpt-4o-mini",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM: %v", err)
+	}
+
+	res, err := llm.Summarize(ctx, SummarizeRequest{
+		SourceType: "desktop_macos",
+		SourceApp:  "tencent_meeting",
+		DurationMs: 120000,
+		Speakers:   []string{"[我]", "spk_0"},
+		Lines: []TranscriptLine{
+			{Speaker: "[我]", StartMs: 0, EndMs: 2500, Text: "张总您好，我们开始今天的服务端流水线评审。"},
+			{Speaker: "spk_0", StartMs: 2600, EndMs: 6000, Text: "大家好，我是张三，建议用单文件 SQLite。"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Summarize: %v", err)
+	}
+	if res.TitleSuggestion != "Q3 服务端语音流水线评审" {
+		t.Errorf("TitleSuggestion = %q", res.TitleSuggestion)
+	}
+	if len(res.KeyConclusions) != 2 || len(res.ActionItems) != 1 || res.ActionItems[0].Owner != "张三" {
+		t.Fatalf("unexpected conclusions/actions: %+v", res)
+	}
+	if len(res.Tags) != 2 {
+		t.Fatalf("expected deduplicated tags, got %v", res.Tags)
+	}
+	if len(res.SpeakerHints) != 1 || res.SpeakerHints[0].SpeakerLabel != "spk_0" || res.SpeakerHints[0].DisplayName != "张三" {
+		t.Fatalf("expected [我] filtered and spk_0 preserved, got %+v", res.SpeakerHints)
+	}
+}
+
+func TestAPIErrorCaptureAndRetryability(t *testing.T) {
+	ctx := t.Context()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":"rate limit exceeded"}`, http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	emb, err := NewOpenAICompatEmbedding(OpenAICompatEmbeddingConfig{
+		BaseURL: srv.URL,
+		APIKey:  "sk-test",
+		Model:   "emb-1",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatEmbedding: %v", err)
+	}
+	_, err = emb.Embed(ctx, []string{"测试"})
+	apiErr, ok := errors.AsType[*APIError](err)
+	if !ok {
+		t.Fatalf("expected *APIError, got %T (%v)", err, err)
+	}
+	if apiErr.StatusCode != http.StatusTooManyRequests || !apiErr.IsRetryable() {
+		t.Fatalf("unexpected apiErr: %+v", apiErr)
+	}
+	if !strings.Contains(apiErr.Body, "rate limit exceeded") {
+		t.Fatalf("expected captured error body, got %q", apiErr.Body)
+	}
+}

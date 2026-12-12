@@ -1,0 +1,192 @@
+package provider
+
+import (
+	"cmp"
+	"context"
+	json "encoding/json/v2"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+type DeepgramASRConfig struct {
+	BaseURL    string
+	APIKey     string
+	Model      string
+	Language   string
+	HTTPClient *http.Client
+}
+
+type DeepgramASR struct {
+	baseURL  string
+	apiKey   string
+	model    string
+	language string
+	client   *http.Client
+}
+
+func NewDeepgramASR(cfg DeepgramASRConfig) (*DeepgramASR, error) {
+	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if base == "" {
+		return nil, errors.New("deepgram ASR base URL is required")
+	}
+	if strings.TrimSpace(cfg.APIKey) == "" {
+		return nil, errors.New("deepgram ASR API key is required")
+	}
+	if strings.TrimSpace(cfg.Model) == "" {
+		return nil, errors.New("deepgram ASR model is required")
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: defaultASRTimeout}
+	}
+	return &DeepgramASR{
+		baseURL:  base,
+		apiKey:   strings.TrimSpace(cfg.APIKey),
+		model:    strings.TrimSpace(cfg.Model),
+		language: strings.TrimSpace(cfg.Language),
+		client:   client,
+	}, nil
+}
+
+type deepgramResponse struct {
+	Metadata struct {
+		Duration float64 `json:"duration"`
+	} `json:"metadata"`
+	Results struct {
+		Utterances []struct {
+			Start      float64 `json:"start"`
+			End        float64 `json:"end"`
+			Confidence float64 `json:"confidence"`
+			Transcript string  `json:"transcript"`
+			Speaker    *int    `json:"speaker"`
+		} `json:"utterances"`
+		Channels []struct {
+			Alternatives []struct {
+				Transcript string  `json:"transcript"`
+				Confidence float64 `json:"confidence"`
+			} `json:"alternatives"`
+		} `json:"channels"`
+	} `json:"results"`
+}
+
+func (c *DeepgramASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegment, error) {
+	if strings.TrimSpace(req.AudioPath) == "" {
+		return nil, errors.New("audio path is required")
+	}
+	f, err := os.Open(req.AudioPath)
+	if err != nil {
+		return nil, fmt.Errorf("open audio file: %w", err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat audio file: %w", err)
+	}
+
+	endpoint, err := url.Parse(c.baseURL + "/v1/listen")
+	if err != nil {
+		return nil, fmt.Errorf("build deepgram URL: %w", err)
+	}
+	q := endpoint.Query()
+	q.Set("model", c.model)
+	q.Set("diarize", strconv.FormatBool(req.Diarize))
+	q.Set("utterances", "true")
+	q.Set("smart_format", "true")
+	if lang := cmp.Or(strings.TrimSpace(req.Language), c.language); lang != "" {
+		q.Set("language", lang)
+	}
+	endpoint.RawQuery = q.Encode()
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), f)
+	if err != nil {
+		return nil, fmt.Errorf("build deepgram request: %w", err)
+	}
+	httpReq.ContentLength = info.Size()
+	httpReq.Header.Set("Authorization", "Token "+c.apiKey)
+	httpReq.Header.Set("Content-Type", contentTypeForAudio(req.AudioPath))
+
+	resp, err := c.client.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("deepgram ASR request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &APIError{
+			Provider:   "deepgram_asr",
+			StatusCode: resp.StatusCode,
+			Body:       readErrorBody(resp.Body),
+		}
+	}
+
+	body, err := readBoundedBody(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read deepgram response: %w", err)
+	}
+
+	var parsed deepgramResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("decode deepgram response: %w", err)
+	}
+
+	if len(parsed.Results.Utterances) > 0 {
+		segments := make([]ASRSegment, 0, len(parsed.Results.Utterances))
+		for _, u := range parsed.Results.Utterances {
+			text := strings.TrimSpace(u.Transcript)
+			if text == "" {
+				continue
+			}
+			startMs := secondsToMs(u.Start)
+			endMs := max(startMs, secondsToMs(u.End))
+			var spk string
+			if u.Speaker != nil && *u.Speaker >= 0 {
+				spk = fmt.Sprintf("spk_%d", *u.Speaker)
+			}
+			segments = append(segments, ASRSegment{
+				StartMs:    startMs,
+				EndMs:      endMs,
+				Speaker:    spk,
+				Text:       text,
+				Confidence: clampConfidence(u.Confidence),
+			})
+		}
+		return segments, nil
+	}
+
+	if len(parsed.Results.Channels) > 0 && len(parsed.Results.Channels[0].Alternatives) > 0 {
+		alt := parsed.Results.Channels[0].Alternatives[0]
+		if text := strings.TrimSpace(alt.Transcript); text != "" {
+			return []ASRSegment{{
+				StartMs:    0,
+				EndMs:      secondsToMs(parsed.Metadata.Duration),
+				Text:       text,
+				Confidence: clampConfidence(alt.Confidence),
+			}}, nil
+		}
+	}
+	return nil, nil
+}
+
+func contentTypeForAudio(audioPath string) string {
+	switch strings.ToLower(filepath.Ext(audioPath)) {
+	case ".wav":
+		return "audio/wav"
+	case ".mp3":
+		return "audio/mpeg"
+	case ".m4a":
+		return "audio/mp4"
+	case ".ogg", ".opus":
+		return "audio/ogg"
+	case ".flac":
+		return "audio/flac"
+	default:
+		return "application/octet-stream"
+	}
+}

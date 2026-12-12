@@ -1,0 +1,143 @@
+package provider
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"strings"
+	"time"
+)
+
+const (
+	defaultASRTimeout       = 5 * time.Minute
+	defaultEmbeddingTimeout = 90 * time.Second
+	defaultLLMTimeout       = 3 * time.Minute
+	maxResponseBodyBytes    = 32 << 20
+	maxErrorBodyBytes       = 4 << 10
+)
+
+type ASRRequest struct {
+	AudioPath string
+	Language  string
+	Diarize   bool
+	Prompt    string
+}
+
+type ASRSegment struct {
+	StartMs    int64   `json:"start_ms"`
+	EndMs      int64   `json:"end_ms"`
+	Speaker    string  `json:"speaker,omitempty"`
+	Text       string  `json:"text"`
+	Confidence float64 `json:"confidence,omitzero"`
+}
+
+type ASRProvider interface {
+	Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegment, error)
+}
+
+type EmbeddingResult struct {
+	Model   string
+	Dim     int
+	Vectors [][]float32
+}
+
+type EmbeddingProvider interface {
+	Embed(ctx context.Context, texts []string) (EmbeddingResult, error)
+}
+
+type TranscriptLine struct {
+	Speaker string `json:"speaker"`
+	StartMs int64  `json:"start_ms"`
+	EndMs   int64  `json:"end_ms"`
+	Text    string `json:"text"`
+}
+
+type SummarizeRequest struct {
+	ExistingTitle string
+	SourceType    string
+	SourceApp     string
+	DurationMs    int64
+	ExistingTags  []string
+	Speakers      []string
+	Lines         []TranscriptLine
+}
+
+type ActionItem struct {
+	Task     string `json:"task"`
+	Owner    string `json:"owner,omitempty"`
+	Deadline string `json:"deadline,omitempty"`
+}
+
+type SpeakerHint struct {
+	SpeakerLabel string  `json:"speaker_label"`
+	DisplayName  string  `json:"display_name"`
+	Confidence   float64 `json:"confidence,omitzero"`
+	Reason       string  `json:"reason,omitempty"`
+}
+
+type SummarizeResult struct {
+	TitleSuggestion string        `json:"title_suggestion,omitempty"`
+	Summary         string        `json:"summary"`
+	KeyConclusions  []string      `json:"key_conclusions"`
+	ActionItems     []ActionItem  `json:"action_items"`
+	Tags            []string      `json:"tags"`
+	SpeakerHints    []SpeakerHint `json:"speaker_hints"`
+}
+
+type LLMProvider interface {
+	Summarize(ctx context.Context, req SummarizeRequest) (SummarizeResult, error)
+}
+
+type APIError struct {
+	Provider   string
+	StatusCode int
+	Body       string
+}
+
+func (e *APIError) Error() string {
+	if e.Body == "" {
+		return fmt.Sprintf("%s API error: status %d", e.Provider, e.StatusCode)
+	}
+	return fmt.Sprintf("%s API error: status %d: %s", e.Provider, e.StatusCode, e.Body)
+}
+
+func (e *APIError) IsRetryable() bool {
+	return e.StatusCode == http.StatusRequestTimeout ||
+		e.StatusCode == http.StatusTooManyRequests ||
+		e.StatusCode >= 500
+}
+
+func readErrorBody(r io.Reader) string {
+	raw, _ := io.ReadAll(io.LimitReader(r, maxErrorBodyBytes))
+	return strings.TrimSpace(string(raw))
+}
+
+func readBoundedBody(r io.Reader) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, maxResponseBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxResponseBodyBytes {
+		return nil, fmt.Errorf("response body exceeds %d byte limit", maxResponseBodyBytes)
+	}
+	return raw, nil
+}
+
+func secondsToMs(sec float64) int64 {
+	if math.IsNaN(sec) || math.IsInf(sec, 0) || sec <= 0 {
+		return 0
+	}
+	return int64(math.Round(sec * 1000))
+}
+
+func clampConfidence(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}

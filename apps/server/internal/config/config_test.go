@@ -91,3 +91,125 @@ func TestLoadRejectsInvalidEnv(t *testing.T) {
 		t.Fatal("expected error for negative max upload bytes")
 	}
 }
+
+func TestLoadPipelineDefaultsAndFailClosedValidation(t *testing.T) {
+	baseEnv := func(overrides map[string]string) func(string) string {
+		return func(k string) string {
+			if v, ok := overrides[k]; ok {
+				return v
+			}
+			if k == "HEARD_AUTH_TOKEN" {
+				return "secret"
+			}
+			return ""
+		}
+	}
+
+	cfg, err := Load(nil, baseEnv(nil))
+	if err != nil {
+		t.Fatalf("Load default config failed: %v", err)
+	}
+	if cfg.PipelineEnabled() {
+		t.Fatal("expected pipeline disabled by default")
+	}
+	if cfg.PipelineWorkers != DefaultPipelineWorkers || cfg.PipelineLeaseTTL != DefaultPipelineLeaseTTL || cfg.PipelinePollInterval != DefaultPipelinePollInterval || cfg.ASRLanguage != DefaultASRLanguage || cfg.FFmpegBin != DefaultFFmpegBin {
+		t.Fatalf("unexpected pipeline defaults: %+v", cfg)
+	}
+
+	cfgDisabled, err := Load(nil, baseEnv(map[string]string{"HEARD_ASR_PROVIDER": "disabled"}))
+	if err != nil {
+		t.Fatalf("Load disabled provider failed: %v", err)
+	}
+	if cfgDisabled.PipelineEnabled() {
+		t.Fatal("expected pipeline disabled when HEARD_ASR_PROVIDER=disabled")
+	}
+
+	// Enabled ASR without key/model/base_url must fail closed.
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+	}{
+		{
+			name: "missing all asr fields",
+			env:  map[string]string{"HEARD_ASR_PROVIDER": "openai_compat"},
+		},
+		{
+			name: "missing asr api key",
+			env: map[string]string{
+				"HEARD_ASR_PROVIDER": "openai_compat",
+				"HEARD_ASR_BASE_URL": "https://api.example.com/v1",
+				"HEARD_ASR_MODEL":    "whisper-1",
+			},
+		},
+		{
+			name: "missing asr model",
+			env: map[string]string{
+				"HEARD_ASR_PROVIDER": "deepgram",
+				"HEARD_ASR_BASE_URL": "https://api.deepgram.com",
+				"HEARD_ASR_API_KEY":  "dg-key",
+			},
+		},
+		{
+			name: "invalid asr url",
+			env: map[string]string{
+				"HEARD_ASR_PROVIDER": "openai_compat",
+				"HEARD_ASR_BASE_URL": "not-a-url",
+				"HEARD_ASR_API_KEY":  "k",
+				"HEARD_ASR_MODEL":    "m",
+			},
+		},
+		{
+			name: "unsupported provider",
+			env:  map[string]string{"HEARD_ASR_PROVIDER": "local_pytorch"},
+		},
+		{
+			name: "partial embedding config",
+			env: map[string]string{
+				"HEARD_EMBEDDING_BASE_URL": "https://api.example.com/v1",
+			},
+		},
+		{
+			name: "partial llm config",
+			env: map[string]string{
+				"HEARD_LLM_MODEL": "gpt-4o-mini",
+			},
+		},
+		{
+			name: "invalid workers",
+			env:  map[string]string{"HEARD_PIPELINE_WORKERS": "0"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Load(nil, baseEnv(tc.env)); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+
+	fullCfg, err := Load(nil, baseEnv(map[string]string{
+		"HEARD_ASR_PROVIDER":           "OPENAI_COMPAT",
+		"HEARD_ASR_BASE_URL":           "https://asr.example.com/v1",
+		"HEARD_ASR_API_KEY":            "asr-key",
+		"HEARD_ASR_MODEL":              "whisper-1",
+		"HEARD_ASR_LANGUAGE":           "zh",
+		"HEARD_EMBEDDING_BASE_URL":     "https://emb.example.com/v1",
+		"HEARD_EMBEDDING_API_KEY":      "emb-key",
+		"HEARD_EMBEDDING_MODEL":        "text-embedding-3-small",
+		"HEARD_LLM_BASE_URL":           "https://llm.example.com/v1",
+		"HEARD_LLM_API_KEY":            "llm-key",
+		"HEARD_LLM_MODEL":              "gpt-4o-mini",
+		"HEARD_PIPELINE_WORKERS":       "2",
+		"HEARD_PIPELINE_LEASE_TTL":     "3m",
+		"HEARD_PIPELINE_POLL_INTERVAL": "1s",
+		"HEARD_FFMPEG_BIN":             "/usr/bin/ffmpeg",
+	}))
+	if err != nil {
+		t.Fatalf("Load full pipeline config failed: %v", err)
+	}
+	if !fullCfg.PipelineEnabled() || !fullCfg.EmbeddingEnabled() || !fullCfg.LLMEnabled() {
+		t.Fatalf("expected all pipeline flags enabled: %+v", fullCfg)
+	}
+	if fullCfg.ASRProvider != "openai_compat" || fullCfg.PipelineWorkers != 2 || fullCfg.PipelineLeaseTTL != 3*time.Minute || fullCfg.FFmpegBin != "/usr/bin/ffmpeg" {
+		t.Fatalf("unexpected loaded pipeline config: %+v", fullCfg)
+	}
+}

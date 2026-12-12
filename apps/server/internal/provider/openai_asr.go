@@ -1,0 +1,202 @@
+package provider
+
+import (
+	"bufio"
+	"cmp"
+	"context"
+	json "encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"mime/multipart"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+type OpenAICompatASRConfig struct {
+	BaseURL        string
+	APIKey         string
+	Model          string
+	Language       string
+	ResponseFormat string
+	HTTPClient     *http.Client
+}
+
+type OpenAICompatASR struct {
+	endpoint       string
+	apiKey         string
+	model          string
+	language       string
+	responseFormat string
+	client         *http.Client
+}
+
+func NewOpenAICompatASR(cfg OpenAICompatASRConfig) (*OpenAICompatASR, error) {
+	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if base == "" {
+		return nil, errors.New("openai_compat ASR base URL is required")
+	}
+	if strings.TrimSpace(cfg.APIKey) == "" {
+		return nil, errors.New("openai_compat ASR API key is required")
+	}
+	if strings.TrimSpace(cfg.Model) == "" {
+		return nil, errors.New("openai_compat ASR model is required")
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: defaultASRTimeout}
+	}
+	return &OpenAICompatASR{
+		endpoint:       base + "/audio/transcriptions",
+		apiKey:         strings.TrimSpace(cfg.APIKey),
+		model:          strings.TrimSpace(cfg.Model),
+		language:       strings.TrimSpace(cfg.Language),
+		responseFormat: strings.TrimSpace(cfg.ResponseFormat),
+		client:         client,
+	}, nil
+}
+
+type openAIASRResponse struct {
+	Text     string            `json:"text"`
+	Duration float64           `json:"duration"`
+	Segments []openAIASRSegRaw `json:"segments"`
+}
+
+type openAIASRSegRaw struct {
+	Start      float64  `json:"start"`
+	End        float64  `json:"end"`
+	Text       string   `json:"text"`
+	Speaker    string   `json:"speaker"`
+	AvgLogprob *float64 `json:"avg_logprob"`
+	Confidence *float64 `json:"confidence"`
+}
+
+func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegment, error) {
+	if strings.TrimSpace(req.AudioPath) == "" {
+		return nil, errors.New("audio path is required")
+	}
+	audioFile, err := os.Open(req.AudioPath)
+	if err != nil {
+		return nil, fmt.Errorf("open audio file: %w", err)
+	}
+	defer audioFile.Close()
+
+	respFormat := c.responseFormat
+	if respFormat == "" {
+		if req.Diarize && strings.Contains(strings.ToLower(c.model), "diarize") {
+			respFormat = "diarized_json"
+		} else {
+			respFormat = "verbose_json"
+		}
+	}
+	lang := cmp.Or(strings.TrimSpace(req.Language), c.language)
+
+	pr, pw := io.Pipe()
+	bw := bufio.NewWriterSize(pw, 256*1024)
+	mw := multipart.NewWriter(bw)
+
+	go func() {
+		writeErr := func() error {
+			part, err := mw.CreateFormFile("file", filepath.Base(req.AudioPath))
+			if err != nil {
+				return err
+			}
+			if _, err := io.Copy(part, audioFile); err != nil {
+				return err
+			}
+			if err := mw.WriteField("model", c.model); err != nil {
+				return err
+			}
+			if err := mw.WriteField("response_format", respFormat); err != nil {
+				return err
+			}
+			if lang != "" {
+				if err := mw.WriteField("language", lang); err != nil {
+					return err
+				}
+			}
+			if strings.TrimSpace(req.Prompt) != "" {
+				if err := mw.WriteField("prompt", req.Prompt); err != nil {
+					return err
+				}
+			}
+			if err := mw.Close(); err != nil {
+				return err
+			}
+			return bw.Flush()
+		}()
+		_ = pw.CloseWithError(writeErr)
+	}()
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, pr)
+	if err != nil {
+		_ = pr.Close()
+		return nil, fmt.Errorf("build openai_compat ASR request: %w", err)
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	httpReq.Header.Set("Content-Type", mw.FormDataContentType())
+
+	resp, err := c.client.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("openai_compat ASR request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &APIError{
+			Provider:   "openai_compat_asr",
+			StatusCode: resp.StatusCode,
+			Body:       readErrorBody(resp.Body),
+		}
+	}
+
+	body, err := readBoundedBody(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read openai_compat ASR response: %w", err)
+	}
+
+	var parsed openAIASRResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, fmt.Errorf("decode openai_compat ASR response: %w", err)
+	}
+
+	if len(parsed.Segments) == 0 {
+		text := strings.TrimSpace(parsed.Text)
+		if text == "" {
+			return nil, nil
+		}
+		return []ASRSegment{{
+			StartMs: 0,
+			EndMs:   secondsToMs(parsed.Duration),
+			Text:    text,
+		}}, nil
+	}
+
+	segments := make([]ASRSegment, 0, len(parsed.Segments))
+	for _, raw := range parsed.Segments {
+		text := strings.TrimSpace(raw.Text)
+		if text == "" {
+			continue
+		}
+		startMs := secondsToMs(raw.Start)
+		endMs := max(startMs, secondsToMs(raw.End))
+		var conf float64
+		switch {
+		case raw.Confidence != nil:
+			conf = clampConfidence(*raw.Confidence)
+		case raw.AvgLogprob != nil:
+			conf = clampConfidence(math.Exp(*raw.AvgLogprob))
+		}
+		segments = append(segments, ASRSegment{
+			StartMs:    startMs,
+			EndMs:      endMs,
+			Speaker:    strings.TrimSpace(raw.Speaker),
+			Text:       text,
+			Confidence: conf,
+		})
+	}
+	return segments, nil
+}

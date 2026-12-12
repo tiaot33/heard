@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -13,10 +14,15 @@ import (
 )
 
 const (
-	DefaultListenAddr        = "127.0.0.1:8080"
-	DefaultDataDir           = "./data"
-	DefaultInboxPollInterval = 2 * time.Second
-	DefaultMaxUploadBytes    = int64(256 << 20)
+	DefaultListenAddr           = "127.0.0.1:8080"
+	DefaultDataDir              = "./data"
+	DefaultInboxPollInterval    = 2 * time.Second
+	DefaultMaxUploadBytes       = int64(256 << 20)
+	DefaultASRLanguage          = "zh"
+	DefaultPipelineWorkers      = 1
+	DefaultPipelineLeaseTTL     = 5 * time.Minute
+	DefaultPipelinePollInterval = 2 * time.Second
+	DefaultFFmpegBin            = "ffmpeg"
 )
 
 type Config struct {
@@ -26,6 +32,22 @@ type Config struct {
 	InboxPollInterval time.Duration
 	AuthToken         string
 	MaxUploadBytes    int64
+
+	ASRProvider          string
+	ASRBaseURL           string
+	ASRAPIKey            string
+	ASRModel             string
+	ASRLanguage          string
+	EmbeddingBaseURL     string
+	EmbeddingAPIKey      string
+	EmbeddingModel       string
+	LLMBaseURL           string
+	LLMAPIKey            string
+	LLMModel             string
+	PipelineWorkers      int
+	PipelineLeaseTTL     time.Duration
+	PipelinePollInterval time.Duration
+	FFmpegBin            string
 }
 
 func (c Config) DBPath() string {
@@ -34,6 +56,23 @@ func (c Config) DBPath() string {
 
 func (c Config) ArchiveDir() string {
 	return filepath.Join(c.DataDir, "archive")
+}
+
+func (c Config) PipelineEnabled() bool {
+	p := strings.ToLower(strings.TrimSpace(c.ASRProvider))
+	return p != "" && p != "disabled"
+}
+
+func (c Config) EmbeddingEnabled() bool {
+	return strings.TrimSpace(c.EmbeddingBaseURL) != "" ||
+		strings.TrimSpace(c.EmbeddingAPIKey) != "" ||
+		strings.TrimSpace(c.EmbeddingModel) != ""
+}
+
+func (c Config) LLMEnabled() bool {
+	return strings.TrimSpace(c.LLMBaseURL) != "" ||
+		strings.TrimSpace(c.LLMAPIKey) != "" ||
+		strings.TrimSpace(c.LLMModel) != ""
 }
 
 func (c Config) Validate() error {
@@ -56,16 +95,98 @@ func (c Config) Validate() error {
 	if c.MaxUploadBytes <= 0 {
 		errs = append(errs, errors.New("max upload bytes must be positive"))
 	}
+
+	asrProvider := strings.ToLower(strings.TrimSpace(c.ASRProvider))
+	switch asrProvider {
+	case "", "disabled":
+	case "openai_compat", "deepgram":
+		if err := validateHTTPURL("HEARD_ASR_BASE_URL", c.ASRBaseURL); err != nil {
+			errs = append(errs, err)
+		}
+		if strings.TrimSpace(c.ASRAPIKey) == "" {
+			errs = append(errs, errors.New("HEARD_ASR_API_KEY is required when HEARD_ASR_PROVIDER is enabled"))
+		}
+		if strings.TrimSpace(c.ASRModel) == "" {
+			errs = append(errs, errors.New("HEARD_ASR_MODEL is required when HEARD_ASR_PROVIDER is enabled"))
+		}
+	default:
+		errs = append(errs, fmt.Errorf("unsupported HEARD_ASR_PROVIDER %q (expected disabled, openai_compat, or deepgram)", c.ASRProvider))
+	}
+
+	if c.EmbeddingEnabled() {
+		if err := validateHTTPURL("HEARD_EMBEDDING_BASE_URL", c.EmbeddingBaseURL); err != nil {
+			errs = append(errs, err)
+		}
+		if strings.TrimSpace(c.EmbeddingAPIKey) == "" {
+			errs = append(errs, errors.New("HEARD_EMBEDDING_API_KEY is required when embedding provider is configured"))
+		}
+		if strings.TrimSpace(c.EmbeddingModel) == "" {
+			errs = append(errs, errors.New("HEARD_EMBEDDING_MODEL is required when embedding provider is configured"))
+		}
+	}
+
+	if c.LLMEnabled() {
+		if err := validateHTTPURL("HEARD_LLM_BASE_URL", c.LLMBaseURL); err != nil {
+			errs = append(errs, err)
+		}
+		if strings.TrimSpace(c.LLMAPIKey) == "" {
+			errs = append(errs, errors.New("HEARD_LLM_API_KEY is required when LLM provider is configured"))
+		}
+		if strings.TrimSpace(c.LLMModel) == "" {
+			errs = append(errs, errors.New("HEARD_LLM_MODEL is required when LLM provider is configured"))
+		}
+	}
+
+	if c.PipelineWorkers <= 0 {
+		errs = append(errs, errors.New("HEARD_PIPELINE_WORKERS must be positive"))
+	}
+	if c.PipelineLeaseTTL <= 0 {
+		errs = append(errs, errors.New("HEARD_PIPELINE_LEASE_TTL must be positive"))
+	}
+	if c.PipelinePollInterval <= 0 {
+		errs = append(errs, errors.New("HEARD_PIPELINE_POLL_INTERVAL must be positive"))
+	}
+	if strings.TrimSpace(c.FFmpegBin) == "" {
+		errs = append(errs, errors.New("HEARD_FFMPEG_BIN must not be empty"))
+	}
+
 	return errors.Join(errs...)
+}
+
+func validateHTTPURL(envName, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("%s is required", envName)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("%s must be a valid http(s) URL, got %q", envName, raw)
+	}
+	return nil
 }
 
 func Load(args []string, getenv func(string) string) (Config, error) {
 	cfg := Config{
-		ListenAddr:        cmp.Or(strings.TrimSpace(getenv("HEARD_LISTEN_ADDR")), DefaultListenAddr),
-		DataDir:           cmp.Or(strings.TrimSpace(getenv("HEARD_DATA_DIR")), DefaultDataDir),
-		InboxPollInterval: DefaultInboxPollInterval,
-		AuthToken:         strings.TrimSpace(getenv("HEARD_AUTH_TOKEN")),
-		MaxUploadBytes:    DefaultMaxUploadBytes,
+		ListenAddr:           cmp.Or(strings.TrimSpace(getenv("HEARD_LISTEN_ADDR")), DefaultListenAddr),
+		DataDir:              cmp.Or(strings.TrimSpace(getenv("HEARD_DATA_DIR")), DefaultDataDir),
+		InboxPollInterval:    DefaultInboxPollInterval,
+		AuthToken:            strings.TrimSpace(getenv("HEARD_AUTH_TOKEN")),
+		MaxUploadBytes:       DefaultMaxUploadBytes,
+		ASRProvider:          strings.ToLower(strings.TrimSpace(getenv("HEARD_ASR_PROVIDER"))),
+		ASRBaseURL:           strings.TrimSpace(getenv("HEARD_ASR_BASE_URL")),
+		ASRAPIKey:            strings.TrimSpace(getenv("HEARD_ASR_API_KEY")),
+		ASRModel:             strings.TrimSpace(getenv("HEARD_ASR_MODEL")),
+		ASRLanguage:          cmp.Or(strings.TrimSpace(getenv("HEARD_ASR_LANGUAGE")), DefaultASRLanguage),
+		EmbeddingBaseURL:     strings.TrimSpace(getenv("HEARD_EMBEDDING_BASE_URL")),
+		EmbeddingAPIKey:      strings.TrimSpace(getenv("HEARD_EMBEDDING_API_KEY")),
+		EmbeddingModel:       strings.TrimSpace(getenv("HEARD_EMBEDDING_MODEL")),
+		LLMBaseURL:           strings.TrimSpace(getenv("HEARD_LLM_BASE_URL")),
+		LLMAPIKey:            strings.TrimSpace(getenv("HEARD_LLM_API_KEY")),
+		LLMModel:             strings.TrimSpace(getenv("HEARD_LLM_MODEL")),
+		PipelineWorkers:      DefaultPipelineWorkers,
+		PipelineLeaseTTL:     DefaultPipelineLeaseTTL,
+		PipelinePollInterval: DefaultPipelinePollInterval,
+		FFmpegBin:            cmp.Or(strings.TrimSpace(getenv("HEARD_FFMPEG_BIN")), DefaultFFmpegBin),
 	}
 
 	if raw := strings.TrimSpace(getenv("HEARD_INBOX_POLL_INTERVAL")); raw != "" {
@@ -84,6 +205,30 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		cfg.MaxUploadBytes = n
 	}
 
+	if raw := strings.TrimSpace(getenv("HEARD_PIPELINE_WORKERS")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid HEARD_PIPELINE_WORKERS %q: %w", raw, err)
+		}
+		cfg.PipelineWorkers = n
+	}
+
+	if raw := strings.TrimSpace(getenv("HEARD_PIPELINE_LEASE_TTL")); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid HEARD_PIPELINE_LEASE_TTL %q: %w", raw, err)
+		}
+		cfg.PipelineLeaseTTL = d
+	}
+
+	if raw := strings.TrimSpace(getenv("HEARD_PIPELINE_POLL_INTERVAL")); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid HEARD_PIPELINE_POLL_INTERVAL %q: %w", raw, err)
+		}
+		cfg.PipelinePollInterval = d
+	}
+
 	envInboxDir := strings.TrimSpace(getenv("HEARD_INBOX_DIR"))
 
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
@@ -94,6 +239,21 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	fs.DurationVar(&cfg.InboxPollInterval, "inbox-poll-interval", cfg.InboxPollInterval, "Inbox polling interval")
 	fs.StringVar(&cfg.AuthToken, "auth-token", cfg.AuthToken, "Bearer token required for API requests")
 	fs.Int64Var(&cfg.MaxUploadBytes, "max-upload-bytes", cfg.MaxUploadBytes, "Maximum allowed HTTP upload size in bytes")
+	fs.StringVar(&cfg.ASRProvider, "asr-provider", cfg.ASRProvider, "Cloud ASR provider (disabled, openai_compat, deepgram)")
+	fs.StringVar(&cfg.ASRBaseURL, "asr-base-url", cfg.ASRBaseURL, "Cloud ASR base URL")
+	fs.StringVar(&cfg.ASRAPIKey, "asr-api-key", cfg.ASRAPIKey, "Cloud ASR API key")
+	fs.StringVar(&cfg.ASRModel, "asr-model", cfg.ASRModel, "Cloud ASR model")
+	fs.StringVar(&cfg.ASRLanguage, "asr-language", cfg.ASRLanguage, "Cloud ASR language code")
+	fs.StringVar(&cfg.EmbeddingBaseURL, "embedding-base-url", cfg.EmbeddingBaseURL, "Cloud embedding base URL")
+	fs.StringVar(&cfg.EmbeddingAPIKey, "embedding-api-key", cfg.EmbeddingAPIKey, "Cloud embedding API key")
+	fs.StringVar(&cfg.EmbeddingModel, "embedding-model", cfg.EmbeddingModel, "Cloud embedding model")
+	fs.StringVar(&cfg.LLMBaseURL, "llm-base-url", cfg.LLMBaseURL, "Cloud LLM base URL")
+	fs.StringVar(&cfg.LLMAPIKey, "llm-api-key", cfg.LLMAPIKey, "Cloud LLM API key")
+	fs.StringVar(&cfg.LLMModel, "llm-model", cfg.LLMModel, "Cloud LLM model")
+	fs.IntVar(&cfg.PipelineWorkers, "pipeline-workers", cfg.PipelineWorkers, "Number of concurrent pipeline workers")
+	fs.DurationVar(&cfg.PipelineLeaseTTL, "pipeline-lease-ttl", cfg.PipelineLeaseTTL, "Lease TTL for claimed pipeline jobs")
+	fs.DurationVar(&cfg.PipelinePollInterval, "pipeline-poll-interval", cfg.PipelinePollInterval, "Pipeline job polling interval")
+	fs.StringVar(&cfg.FFmpegBin, "ffmpeg-bin", cfg.FFmpegBin, "Path to ffmpeg binary")
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, fmt.Errorf("parse flags: %w", err)
@@ -102,6 +262,7 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		return Config{}, fmt.Errorf("unexpected positional arguments: %v", fs.Args())
 	}
 
+	cfg.ASRProvider = strings.ToLower(strings.TrimSpace(cfg.ASRProvider))
 	if strings.TrimSpace(cfg.InboxDir) == "" {
 		cfg.InboxDir = filepath.Join(cfg.DataDir, "inbox")
 	}

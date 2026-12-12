@@ -17,6 +17,8 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/httpapi"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
+	"github.com/tiaot33/heard/apps/server/internal/pipeline"
+	"github.com/tiaot33/heard/apps/server/internal/provider"
 )
 
 func main() {
@@ -69,6 +71,11 @@ func runServe(args []string) error {
 		return fmt.Errorf("init inbox watcher: %w", err)
 	}
 
+	pipelineWorker, err := buildPipelineWorker(cfg, store, logger)
+	if err != nil {
+		return fmt.Errorf("init pipeline worker: %w", err)
+	}
+
 	listener, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.ListenAddr, err)
@@ -87,6 +94,17 @@ func runServe(args []string) error {
 	wg.Go(func() {
 		watcher.Run(ctx)
 	})
+	if pipelineWorker != nil {
+		logger.Info("cloud pipeline worker enabled",
+			"asr_provider", cfg.ASRProvider,
+			"workers", cfg.PipelineWorkers,
+			"embedding_enabled", cfg.EmbeddingEnabled(),
+			"llm_enabled", cfg.LLMEnabled(),
+		)
+		wg.Go(func() {
+			pipelineWorker.Run(ctx)
+		})
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -123,4 +141,74 @@ func runServe(args []string) error {
 
 	wg.Wait()
 	return runErr
+}
+
+func buildPipelineWorker(cfg config.Config, store *db.Store, logger *slog.Logger) (*pipeline.Worker, error) {
+	if !cfg.PipelineEnabled() {
+		return nil, nil
+	}
+
+	var (
+		asr provider.ASRProvider
+		err error
+	)
+	switch cfg.ASRProvider {
+	case "openai_compat":
+		asr, err = provider.NewOpenAICompatASR(provider.OpenAICompatASRConfig{
+			BaseURL:  cfg.ASRBaseURL,
+			APIKey:   cfg.ASRAPIKey,
+			Model:    cfg.ASRModel,
+			Language: cfg.ASRLanguage,
+		})
+	case "deepgram":
+		asr, err = provider.NewDeepgramASR(provider.DeepgramASRConfig{
+			BaseURL:  cfg.ASRBaseURL,
+			APIKey:   cfg.ASRAPIKey,
+			Model:    cfg.ASRModel,
+			Language: cfg.ASRLanguage,
+		})
+	default:
+		return nil, fmt.Errorf("unsupported ASR provider %q", cfg.ASRProvider)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var emb provider.EmbeddingProvider
+	if cfg.EmbeddingEnabled() {
+		emb, err = provider.NewOpenAICompatEmbedding(provider.OpenAICompatEmbeddingConfig{
+			BaseURL: cfg.EmbeddingBaseURL,
+			APIKey:  cfg.EmbeddingAPIKey,
+			Model:   cfg.EmbeddingModel,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var llm provider.LLMProvider
+	if cfg.LLMEnabled() {
+		llm, err = provider.NewOpenAICompatLLM(provider.OpenAICompatLLMConfig{
+			BaseURL: cfg.LLMBaseURL,
+			APIKey:  cfg.LLMAPIKey,
+			Model:   cfg.LLMModel,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return pipeline.NewWorker(pipeline.WorkerConfig{
+		Store:        store,
+		DataDir:      cfg.DataDir,
+		ASR:          asr,
+		Embedding:    emb,
+		LLM:          llm,
+		ASRLanguage:  cfg.ASRLanguage,
+		FFmpegBin:    cfg.FFmpegBin,
+		Workers:      cfg.PipelineWorkers,
+		LeaseTTL:     cfg.PipelineLeaseTTL,
+		PollInterval: cfg.PipelinePollInterval,
+		Logger:       logger,
+	})
 }
