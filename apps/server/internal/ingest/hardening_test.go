@@ -204,7 +204,6 @@ func TestSweepStaleTempFilesRespectsLiveProcesses(t *testing.T) {
 	}
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	// NewService alone must NOT sweep temp files (protects concurrent CLI invocations).
 	svc, err := NewService(store, archiveDir, logger)
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -215,7 +214,6 @@ func TestSweepStaleTempFilesRespectsLiveProcesses(t *testing.T) {
 		}
 	}
 
-	// Explicit SweepStaleTempFiles removes dead-PID and aged legacy files, keeping live & fresh files.
 	svc.SweepStaleTempFiles()
 	if _, err := os.Stat(deadPIDPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected dead-PID temp to be swept, stat err = %v", err)
@@ -718,7 +716,7 @@ func TestWatcherPairedMovesLongNamesRepeatNamesAndNoSidecarTheft(t *testing.T) {
 		wav := makeTestWAV(1, 8000, 1000, seed)
 		sc, _ := json.Marshal(Meta{
 			SchemaVersion: SchemaVersion, SourceType: "desktop_macos", ChannelLayout: "dual_me_remote", Codec: "wav",
-			StartedAt: time.Date(2026, 12, 12, 16, i, 0, 0, time.UTC).Format(time.RFC3339),
+			StartedAt:  time.Date(2026, 12, 12, 16, i, 0, 0, time.UTC).Format(time.RFC3339),
 			DurationMs: new(int64(1000)), SHA256: sha256Hex(wav),
 		})
 		if err := os.WriteFile(filepath.Join(inboxDir, "repeat.wav"), wav, 0o644); err != nil {

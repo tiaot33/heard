@@ -116,9 +116,6 @@ func NewService(store *db.Store, archiveDir string, logger *slog.Logger) (*Servi
 	}, nil
 }
 
-// SweepStaleTempFiles removes orphaned staged upload temp files owned by dead processes
-// (or legacy unnamed temp files older than staleTempFileAge). Call explicitly from long-lived
-// server startup rather than short-lived CLI invocations so concurrent uploads are never deleted.
 func (s *Service) SweepStaleTempFiles() {
 	entries, err := os.ReadDir(s.tmpDir)
 	if err != nil {

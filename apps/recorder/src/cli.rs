@@ -1321,7 +1321,6 @@ mod tests {
     fn offline_status_reports_stopped_and_real_disk_outbox_counts() {
         let data_dir = temp_data_dir("offline-status");
 
-        // Seed 2 sessions into outbox, mark 1 permanent failure.
         let cfg1 = ChunkedSessionConfig::new(data_dir.clone(), "zoom", 8_000, 60);
         let mut w1 = ChunkedSessionWriter::create(cfg1).unwrap();
         w1.write_frame(10, -10).unwrap();
@@ -1362,7 +1361,6 @@ mod tests {
         let data_dir = temp_data_dir("ipc-socket");
         let sock_path = control_socket_path(&data_dir);
 
-        // Leave a stale file at control.sock to verify stale cleanup on bind.
         fs::write(&sock_path, b"stale").unwrap();
 
         let server = ControlServer::bind(&data_dir).unwrap();
@@ -1626,13 +1624,11 @@ mod tests {
         };
         cfg.save(&data_dir).unwrap();
 
-        // No override -> uses persisted server A and token A.
         let r_default =
             ResolvedRuntimeArgs::from_cli(Some(data_dir.clone()), None, None, false).unwrap();
         assert_eq!(r_default.server_url.as_deref(), Some("http://127.0.0.1:8080"));
         assert_eq!(r_default.auth_token.as_deref(), Some("secret-token-A"));
 
-        // Same origin with trailing slash -> safe to reuse token A.
         let r_same = ResolvedRuntimeArgs::from_cli(
             Some(data_dir.clone()),
             Some("http://127.0.0.1:8080/".to_owned()),
@@ -1642,7 +1638,6 @@ mod tests {
         .unwrap();
         assert_eq!(r_same.auth_token.as_deref(), Some("secret-token-A"));
 
-        // Different server B without explicit --auth-token -> MUST error clearly (never leak A's token!).
         let err = ResolvedRuntimeArgs::from_cli(
             Some(data_dir.clone()),
             Some("http://127.0.0.1:9090".to_owned()),
@@ -1655,7 +1650,6 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // Different server B WITH explicit --auth-token -> succeeds with B's token.
         let r_b = ResolvedRuntimeArgs::from_cli(
             Some(data_dir.clone()),
             Some("http://127.0.0.1:9090".to_owned()),
@@ -1693,7 +1687,6 @@ mod tests {
             ])
             .is_err()
         );
-        // Single-file alone and chunked alone remain valid.
         assert!(Cli::try_parse_from(["heard-recorder", "record", "-o", "out.wav"]).is_ok());
         assert!(
             Cli::try_parse_from([
@@ -1718,7 +1711,7 @@ mod tests {
 
         let snap = cfg.blacklist_snapshot_with_overrides(
             &["com.cli.extra".to_owned()],
-            true, // --no-default-blacklist
+            true,
         );
         assert!(!snap.use_default_blacklist);
         assert!(snap.effective_apps.contains(&"com.custom.one".to_owned()));
@@ -1762,11 +1755,9 @@ mod tests {
             }
         });
 
-        // Two idle clients connect and send nothing at all.
         let _idle1 = UnixStream::connect(&sock_path).unwrap();
         let _idle2 = UnixStream::connect(&sock_path).unwrap();
 
-        // Third client must receive immediate Status response well under 1s!
         let t0 = Instant::now();
         let resp = send_control_request(&data_dir, &ControlRequest::Status).unwrap();
         assert_eq!(resp.status.unwrap().state, "idle");
@@ -1779,7 +1770,6 @@ mod tests {
         done.store(true, Ordering::Release);
         server_thread.join().unwrap();
 
-        // Now test that a disconnected Start request queued before poll_once is NEVER executed!
         let server2 = ControlServer::bind(&data_dir).unwrap();
         let sock_path2 = server2.socket_path().to_path_buf();
         {
@@ -1793,8 +1783,6 @@ mod tests {
             client.write_all(&payload).unwrap();
             client.write_all(b"\n").unwrap();
             client.flush().unwrap();
-            // Give the server's client thread a moment to read & enqueue the request,
-            // then abruptly close the client socket (simulating client timeout/exit).
             thread::sleep(Duration::from_millis(40));
             drop(client);
         }
@@ -1820,7 +1808,6 @@ mod tests {
     #[test]
     fn large_blacklist_roundtrips_over_ipc_and_oversized_rejects_without_desyncing_disk() {
         let data_dir = temp_data_dir("big-bl");
-        // Pre-populate upload fields on disk to also verify daemon BlacklistSet preserves them!
         let initial_disk = RecorderConfig {
             server_url: Some("https://heard.example.com".to_owned()),
             auth_token: Some("keep-me".to_owned()),
@@ -1873,7 +1860,6 @@ mod tests {
             }
         });
 
-        // 1. 1500 bundle IDs (> 64 KiB response!) must succeed over 1 MiB IPC cleanly!
         let apps_1500: Vec<String> = (0..1500)
             .map(|i| format!("com.example.entertainment.app{i:04}"))
             .collect();
@@ -1891,7 +1877,6 @@ mod tests {
         let snap_get = apply_blacklist_action(&data_dir, BlacklistAction::Get).unwrap();
         assert_eq!(snap_get.custom_apps.len(), 1500);
 
-        // Verify upload fields in config.json were preserved!
         let disk_after_1500 = RecorderConfig::load(&data_dir).unwrap();
         assert_eq!(
             disk_after_1500.server_url.as_deref(),
@@ -1900,7 +1885,6 @@ mod tests {
         assert_eq!(disk_after_1500.auth_token.as_deref(), Some("keep-me"));
         assert!(disk_after_1500.retain_uploaded);
 
-        // 2. Intentionally oversized (> 1 MiB) list must fail BEFORE touching disk or live daemon!
         let huge_apps: Vec<String> = (0..25_000)
             .map(|i| format!("com.example.very.long.bundle.identifier.entry{i:06}"))
             .collect();
@@ -1918,7 +1902,6 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // Disk and live daemon remain 100% in sync at 1500 entries!
         let disk_after_huge = RecorderConfig::load(&data_dir).unwrap();
         assert_eq!(disk_after_huge.custom_blacklist.len(), 1500);
         let live_after_huge = apply_blacklist_action(&data_dir, BlacklistAction::Get).unwrap();

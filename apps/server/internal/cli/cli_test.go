@@ -60,7 +60,6 @@ func seedCLIDataDir(t *testing.T) string {
 func runCLIJSON[T any](t *testing.T, dataDir string, args ...string) T {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
-	// Intentionally pass an env func with NO HEARD_AUTH_TOKEN to prove local CLI commands never require it.
 	env := func(k string) string {
 		if k == "HEARD_DATA_DIR" {
 			return dataDir
@@ -80,37 +79,31 @@ func runCLIJSON[T any](t *testing.T, dataDir string, args ...string) T {
 func TestCLISubcommandsEndToEndJSONWithoutAuthToken(t *testing.T) {
 	dataDir := seedCLIDataDir(t)
 
-	// 1. stats
 	statsOut := runCLIJSON[service.VoiceStatsOutput](t, dataDir, "stats", "--period", "week", "--json")
 	if statsOut.SessionCount != 1 || statsOut.TotalDurationMs != 3600000 {
 		t.Fatalf("unexpected stats output: %+v", statsOut)
 	}
 
-	// 2. sessions
 	sessOut := runCLIJSON[service.ListSessionsOutput](t, dataDir, "sessions", "--tag", "报价", "--json")
 	if len(sessOut.Sessions) != 1 || sessOut.Sessions[0].SessionID != "sess-cli-1" {
 		t.Fatalf("unexpected sessions output: %+v", sessOut)
 	}
 
-	// 3. search (2-rune Chinese LIKE fallback)
 	searchOut := runCLIJSON[service.SearchMemoriesOutput](t, dataDir, "search", "--query", "报价", "--limit", "5", "--json")
 	if searchOut.Total != 2 {
 		t.Fatalf("unexpected search output: %+v", searchOut)
 	}
 
-	// 4. overview
 	ovOut := runCLIJSON[service.SessionOverview](t, dataDir, "overview", "--session-id", "sess-cli-1", "--json")
 	if ovOut.Title != "产品周会" || ovOut.TranscriptTotalPages != 1 {
 		t.Fatalf("unexpected overview output: %+v", ovOut)
 	}
 
-	// 5. transcript (with --from-ms=0 and --page-size=250)
 	trOut := runCLIJSON[service.TranscriptPageOutput](t, dataDir, "transcript", "--session-id", "sess-cli-1", "--from-ms", "0", "--page-size", "250", "--json")
 	if len(trOut.Entries) != 2 || trOut.Entries[1].SpeakerLabel != "spk_1" {
 		t.Fatalf("unexpected transcript output: %+v", trOut)
 	}
 
-	// 6. propose-edit -> drafts list -> drafts approve -> verify projected transcript
 	propOut := runCLIJSON[service.ProposeEditOutput](t, dataDir,
 		"propose-edit",
 		"--session-id", "sess-cli-1",
@@ -143,7 +136,6 @@ func TestCLISubcommandsEndToEndJSONWithoutAuthToken(t *testing.T) {
 		t.Fatalf("expected speaker 王敏 after approve, got %+v", trAfter.Entries[1])
 	}
 
-	// 7. propose-edit title -> drafts reject
 	titleProp := runCLIJSON[service.ProposeEditOutput](t, dataDir,
 		"propose-edit",
 		"--session-id", "sess-cli-1",
@@ -157,7 +149,6 @@ func TestCLISubcommandsEndToEndJSONWithoutAuthToken(t *testing.T) {
 		t.Fatalf("unexpected reject output: %+v", rejected)
 	}
 
-	// 8. ingest -> job
 	audioPath := filepath.Join(dataDir, "cli-test.wav")
 	audioBytes := []byte("RIFF-cli-test-audio-payload")
 	if err := os.WriteFile(audioPath, audioBytes, 0o600); err != nil {
@@ -227,7 +218,6 @@ func TestCLIDraftsSessionIDVerificationAndRequiredReason(t *testing.T) {
 		return ""
 	}
 
-	// 1. propose-edit without --reason must fail.
 	var stdout, stderr bytes.Buffer
 	err := Run(t.Context(), []string{
 		"propose-edit",
@@ -240,7 +230,6 @@ func TestCLIDraftsSessionIDVerificationAndRequiredReason(t *testing.T) {
 		t.Fatal("expected error when --reason is omitted on propose-edit")
 	}
 
-	// 2. Create a valid draft on sess-cli-1.
 	prop := runCLIJSON[service.ProposeEditOutput](t, dataDir,
 		"propose-edit",
 		"--session-id", "sess-cli-1",
@@ -250,7 +239,6 @@ func TestCLIDraftsSessionIDVerificationAndRequiredReason(t *testing.T) {
 		"--json",
 	)
 
-	// 3. Approving or rejecting with a mismatched --session-id must fail without mutating the draft.
 	for _, action := range []string{"approve", "reject"} {
 		stdout.Reset()
 		stderr.Reset()
@@ -265,7 +253,6 @@ func TestCLIDraftsSessionIDVerificationAndRequiredReason(t *testing.T) {
 		}
 	}
 
-	// Verify draft is still pending_review.
 	listed := runCLIJSON[struct {
 		Drafts []service.EditDraftItem `json:"drafts"`
 	}](t, dataDir, "drafts", "list", "--session-id", "sess-cli-1", "--status", "pending_review", "--json")
@@ -273,7 +260,6 @@ func TestCLIDraftsSessionIDVerificationAndRequiredReason(t *testing.T) {
 		t.Fatalf("expected draft to remain pending_review after mismatched session-id attempts, got %+v", listed.Drafts)
 	}
 
-	// 4. Approving with matching --session-id succeeds.
 	approved := runCLIJSON[service.EditDraftItem](t, dataDir,
 		"drafts", "approve",
 		"--draft-id", prop.DraftID,

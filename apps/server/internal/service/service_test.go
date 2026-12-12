@@ -58,10 +58,10 @@ func hashTranscriptSegmentsTable(t *testing.T, store *db.Store) string {
 	h := sha256.New()
 	for rows.Next() {
 		var (
-			id, startMs, endMs                                       int64
-			seq                                                      int
-			conf                                                     float64
-			sessID, assetID, speakerLabel, channel, text, createdAt  string
+			id, startMs, endMs                                      int64
+			seq                                                     int
+			conf                                                    float64
+			sessID, assetID, speakerLabel, channel, text, createdAt string
 		)
 		if err := rows.Scan(&id, &sessID, &assetID, &seq, &speakerLabel, &channel, &startMs, &endMs, &text, &conf, &createdAt); err != nil {
 			t.Fatalf("scan transcript_segments row: %v", err)
@@ -79,7 +79,7 @@ func TestListSessionsCursorPaginationAndFilters(t *testing.T) {
 	ctx := t.Context()
 	svc, store, _ := setupServiceTest(t)
 
-	longSummary := strings.Repeat("会议纪要核心摘要内容", 25) // 250 runes
+	longSummary := strings.Repeat("会议纪要核心摘要内容", 25)
 	if _, err := store.Writer().ExecContext(ctx, `
 		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, summary, tags_json, created_at, updated_at)
 		VALUES
@@ -141,8 +141,8 @@ func TestTranscriptPaginationUTF8BoundariesAndFromMs(t *testing.T) {
 		t.Fatalf("insert speaker: %v", err)
 	}
 
-	seg120 := strings.Repeat("中文语音测试", 20) // 120 runes
-	giant600 := strings.Repeat("超长段落测试", 100) // 600 runes (> max 500, split cleanly at UTF-8 boundaries)
+	seg120 := strings.Repeat("中文语音测试", 20)
+	giant600 := strings.Repeat("超长段落测试", 100)
 
 	stmt, err := store.Writer().PrepareContext(ctx, `
 		INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
@@ -159,8 +159,8 @@ func TestTranscriptPaginationUTF8BoundariesAndFromMs(t *testing.T) {
 		endMs   int64
 		text    string
 	}{
-		{"[我]", 0, 5000, seg120},       // 120 runes
-		{"spk_1", 5000, 10000, seg120}, // 120 runes (page 1 with page_size=200 only holds 1 seg = 120; with page_size=250 holds 2 = 240)
+		{"[我]", 0, 5000, seg120},
+		{"spk_1", 5000, 10000, seg120},
 		{"spk_1", 10000, 20000, giant600},
 		{"[我]", 20000, 25000, seg120},
 	}
@@ -170,7 +170,6 @@ func TestTranscriptPaginationUTF8BoundariesAndFromMs(t *testing.T) {
 		}
 	}
 
-	// page_size=50 clamps up to 200; giant600 splits into 3x200 -> total 6 pages
 	p1, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{SessionID: "s-page", PageSize: 50})
 	if err != nil {
 		t.Fatalf("GetTranscriptPage clamped min: %v", err)
@@ -182,7 +181,6 @@ func TestTranscriptPaginationUTF8BoundariesAndFromMs(t *testing.T) {
 		t.Fatalf("expected full unsplit seg0, got %+v", p1.Entries)
 	}
 
-	// page_size=9999 clamps down to 500; giant600 splits into 500+100 -> page1=[seg0,seg1](240), page2=[giant500](500), page3=[giant100,seg3](220)
 	pMax, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{SessionID: "s-page", PageSize: 9999})
 	if err != nil {
 		t.Fatalf("GetTranscriptPage clamped max: %v", err)
@@ -194,7 +192,6 @@ func TestTranscriptPaginationUTF8BoundariesAndFromMs(t *testing.T) {
 		t.Fatalf("expected speaker display_name projection, got %+v", pMax.Entries[1])
 	}
 
-	// Jump via from_ms into the giant segment (page 2), verifying strict <= 500 rune budget and valid UTF-8
 	pJump, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{SessionID: "s-page", FromMs: new(int64(15000)), PageSize: 500})
 	if err != nil {
 		t.Fatalf("GetTranscriptPage from_ms: %v", err)
@@ -282,7 +279,6 @@ func TestProposeApproveRejectDraftKeepsTranscriptImmutable(t *testing.T) {
 
 	beforeHash := hashTranscriptSegmentsTable(t, store)
 
-	// Reject renaming self "[我]"
 	if _, err := svc.ProposeEdit(ctx, ProposeEditInput{
 		SessionID: "s-edit",
 		EditType:  "rename_speaker",
@@ -292,7 +288,6 @@ func TestProposeApproveRejectDraftKeepsTranscriptImmutable(t *testing.T) {
 		t.Fatal("expected error when renaming [我]")
 	}
 
-	// Propose rename_speaker for spk_1 -> 张三
 	renameDraft, err := svc.ProposeEdit(ctx, ProposeEditInput{
 		SessionID: "s-edit",
 		EditType:  "rename_speaker",
@@ -306,7 +301,6 @@ func TestProposeApproveRejectDraftKeepsTranscriptImmutable(t *testing.T) {
 		t.Fatalf("unexpected rename draft: %+v", renameDraft)
 	}
 
-	// Propose update_title (will reject)
 	titleDraft, err := svc.ProposeEdit(ctx, ProposeEditInput{
 		SessionID: "s-edit",
 		EditType:  "update_title",
@@ -317,7 +311,6 @@ func TestProposeApproveRejectDraftKeepsTranscriptImmutable(t *testing.T) {
 		t.Fatalf("ProposeEdit update_title: %v", err)
 	}
 
-	// Propose update_summary and update_todos (will approve)
 	summaryDraft, err := svc.ProposeEdit(ctx, ProposeEditInput{
 		SessionID: "s-edit",
 		EditType:  "update_summary",
@@ -349,7 +342,6 @@ func TestProposeApproveRejectDraftKeepsTranscriptImmutable(t *testing.T) {
 		t.Fatalf("pending_drafts_count = %d, want 4", ovBefore.PendingDraftsCount)
 	}
 
-	// Approve rename_speaker, summary, todos; reject title
 	if approved, err := svc.ApproveDraft(ctx, renameDraft.DraftID); err != nil || approved.Status != "approved" {
 		t.Fatalf("ApproveDraft rename: (%+v, %v)", approved, err)
 	}
@@ -366,13 +358,11 @@ func TestProposeApproveRejectDraftKeepsTranscriptImmutable(t *testing.T) {
 		t.Fatalf("ApproveDraft todos: %v", err)
 	}
 
-	// CRITICAL INVARIANT: transcript_segments table SHA-256 hash MUST be 100% identical!
 	afterHash := hashTranscriptSegmentsTable(t, store)
 	if beforeHash != afterHash {
 		t.Fatalf("transcript_segments was mutated! before=%s after=%s", beforeHash, afterHash)
 	}
 
-	// Projected transcript page MUST show speaker="张三" while speaker_label remains "spk_1"
 	page, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{SessionID: "s-edit"})
 	if err != nil {
 		t.Fatalf("GetTranscriptPage after approve: %v", err)
@@ -410,7 +400,6 @@ func TestIngestAudioAndJobStatus(t *testing.T) {
 		"sha256":         hex.EncodeToString(sum[:]),
 	}
 
-	// Reject directory path
 	if _, err := svc.IngestAudio(ctx, IngestAudioInput{FilePath: dataDir, Meta: meta}); err == nil {
 		t.Fatal("expected error when ingesting a directory")
 	}

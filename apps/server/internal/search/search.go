@@ -23,6 +23,8 @@ const (
 	rrfScale     = (rrfK + 1.0) / 2.0
 )
 
+var errEmbedderUnavailable = errors.New("embedding query failed")
+
 type ValidationError struct {
 	Msg string
 }
@@ -122,7 +124,9 @@ func (s *Searcher) Search(ctx context.Context, q Query) ([]Hit, error) {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				// Degrade gracefully to lexical results if the cloud embedding provider fails transiently.
+				if !errors.Is(err, errEmbedderUnavailable) {
+					return nil, err
+				}
 				semHits = nil
 			}
 		}
@@ -261,7 +265,7 @@ func (s *Searcher) searchLexical(ctx context.Context, rawQuery string, f compile
 func (s *Searcher) searchSemantic(ctx context.Context, rawQuery string, f compiledFilter, userLimit, candLimit int) ([]Hit, error) {
 	embRes, err := s.embedder.Embed(ctx, []string{rawQuery})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errEmbedderUnavailable, err)
 	}
 	if len(embRes.Vectors) == 0 || len(embRes.Vectors[0]) == 0 {
 		return nil, nil
@@ -303,7 +307,6 @@ func (s *Searcher) searchSemantic(ctx context.Context, rawQuery string, f compil
 		if !ok || det.score <= 0 {
 			continue
 		}
-		// Reject stale in-flight candidates if the chunk moved sessions or changed speakers.
 		if det.sessionID != c.session.id {
 			continue
 		}
@@ -460,17 +463,17 @@ func (s *Searcher) narrowMultiSpeakerHit(ctx context.Context, h Hit, cs *cachedS
 	defer rows.Close()
 
 	var (
-		firstSeg  = true
-		minStart  int64
-		maxEnd    int64
-		firstLbl  string
-		segTexts  []string
+		firstSeg = true
+		minStart int64
+		maxEnd   int64
+		firstLbl string
+		segTexts []string
 	)
 	for rows.Next() {
 		var (
-			lbl        string
-			sMs, eMs   int64
-			segText    string
+			lbl      string
+			sMs, eMs int64
+			segText  string
 		)
 		if err := rows.Scan(&lbl, &sMs, &eMs, &segText); err != nil {
 			return h, fmt.Errorf("scan narrowed segment: %w", err)
@@ -508,8 +511,11 @@ func (s *Searcher) narrowMultiSpeakerHit(ctx context.Context, h Hit, cs *cachedS
 		return h, nil
 	}
 
-	// Fallback when no transcript_segments rows exist (e.g. standalone chunk fixtures):
-	// keep only lines attributed to the matching speaker(s).
+	h.Snippet = filterChunkLinesBySpeaker(h.Snippet, cs, matchedLabels)
+	return h, nil
+}
+
+func filterChunkLinesBySpeaker(snippet string, cs *cachedSession, matchedLabels []string) string {
 	var prefixes []string
 	for _, lbl := range matchedLabels {
 		prefixes = append(prefixes, lbl+":")
@@ -518,7 +524,7 @@ func (s *Searcher) narrowMultiSpeakerHit(ctx context.Context, h Hit, cs *cachedS
 		}
 	}
 	var keptLines []string
-	for line := range strings.SplitSeq(h.Snippet, "\n") {
+	for line := range strings.SplitSeq(snippet, "\n") {
 		trimmed := strings.TrimSpace(line)
 		for _, pfx := range prefixes {
 			if strings.HasPrefix(trimmed, pfx) {
@@ -528,9 +534,9 @@ func (s *Searcher) narrowMultiSpeakerHit(ctx context.Context, h Hit, cs *cachedS
 		}
 	}
 	if len(keptLines) > 0 {
-		h.Snippet = strings.Join(keptLines, "\n")
+		return strings.Join(keptLines, "\n")
 	}
-	return h, nil
+	return snippet
 }
 
 func appendSessionAndSpeakerWhere(sqlBuf *strings.Builder, args *[]any, f compiledFilter) {

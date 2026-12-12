@@ -2280,7 +2280,7 @@ mod tests {
 
         let sr = 8_000u32;
         let chunk_secs = 1u32;
-        let total_frames = (sr as usize) * 4 + 321; // 4+ seconds -> 5 chunks (4 rotations)
+        let total_frames = (sr as usize) * 4 + 321;
         let mic_tone = sine_wave(440.0, sr, total_frames, 0.5);
         let sys_tone = sine_wave(880.0, sr, total_frames, 0.4);
 
@@ -2339,11 +2339,9 @@ mod tests {
         let mut cfg = MixerConfig::new(sr, sr, sr);
         cfg.wall_clock_lag_threshold = Duration::from_secs(60);
 
-        // Standby with 2s pre-roll capacity (16,000 frames at 8 kHz).
         let handle =
             AudioMixerHandle::spawn_standby(2, cfg, mic_rx, sys_rx, Arc::clone(&armed)).unwrap();
 
-        // Feed 2.0 seconds of audio into standby pre-roll.
         let preroll_tone = sine_wave(440.0, sr, 16_000, 0.5);
         assert_eq!(mic_tx.push_slice(&preroll_tone), 16_000);
         assert_eq!(sys_tx.push_slice(&preroll_tone), 16_000);
@@ -2357,7 +2355,6 @@ mod tests {
             .expect("promoted");
         assert_eq!(flushed, 16_000);
 
-        // Feed 0.5 seconds (4,000 frames) of post-promotion live audio.
         let live_tone = sine_wave(880.0, sr, 4_000, 0.5);
         assert_eq!(mic_tx.push_slice(&live_tone), 4_000);
         assert_eq!(sys_tx.push_slice(&live_tone), 4_000);
@@ -2372,13 +2369,11 @@ mod tests {
         let started = parse_strict_rfc3339(&sealed.meta.started_at).unwrap();
         let ended = parse_strict_rfc3339(sealed.meta.ended_at.as_deref().unwrap()).unwrap();
 
-        // started_at must be backdated ~2.0s before promote_time!
         let backdate_ms = (promote_time - started).whole_milliseconds();
         assert!(
             (1_500..=2_500).contains(&backdate_ms),
             "expected started_at backdated by ~2000ms before promote_time, got {backdate_ms}ms (started={started}, promote={promote_time})"
         );
-        // ended_at must NOT be stamped in the future past stop_done_time!
         assert!(
             ended <= stop_done_time + time::Duration::milliseconds(250),
             "ended_at ({ended}) must not be in the future past stop_done_time ({stop_done_time})"
@@ -2427,7 +2422,6 @@ mod tests {
         .expect_err("expected RIFF capacity limit error");
         assert!(err.downcast_ref::<RiffCapacityLimitError>().is_some());
 
-        // Session must be sealed into outbox/ and cleaned from staging/ (never stranded!).
         assert!(
             !staging_root(&data_dir).join(&sid).exists(),
             "staging dir must not remain stranded after RIFF limit seal"

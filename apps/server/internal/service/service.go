@@ -415,7 +415,7 @@ type transcriptSlice struct {
 
 type segmentPage struct {
 	startIdx int
-	endIdx   int // exclusive
+	endIdx   int
 }
 
 func splitOversizedSegments(segs []db.TranscriptSegment, pageSize int) []transcriptSlice {
@@ -1431,7 +1431,6 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 			return fmt.Errorf("draft %q is already %s: %w", draftID, d.Status, ErrConflict)
 		}
 
-		// Apply strictly scoped metadata mutations; transcript_segments is NEVER written here.
 		switch d.EditType {
 		case "rename_speaker":
 			var p renameSpeakerPayload

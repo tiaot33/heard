@@ -2652,7 +2652,6 @@ mod tests {
             chunks_merged: 1,
         };
 
-        // Case 1: retained in uploaded/<id>/
         let mut flush_retained = uploader::FlushReport::default();
         flush_retained.uploaded_destinations.insert(
             sid.clone(),
@@ -2671,7 +2670,6 @@ mod tests {
         );
         assert!(retained_lines.iter().any(|l| l == "upload_disposition: retained"));
 
-        // Case 2: uploaded and cleaned up
         let mut flush_cleaned = uploader::FlushReport::default();
         flush_cleaned.uploaded_destinations.insert(sid.clone(), None);
         let cleaned_lines = format_sealed_session_output(&sealed, Some(&flush_cleaned));
@@ -2679,7 +2677,6 @@ mod tests {
         assert!(cleaned_lines.iter().any(|l| l == "meta_path: cleaned_up"));
         assert!(cleaned_lines.iter().any(|l| l == "upload_disposition: cleaned_up"));
 
-        // Case 3: still in outbox
         let pending_lines = format_sealed_session_output(&sealed, None);
         assert!(
             pending_lines

@@ -58,7 +58,6 @@ func TestVectorIndexSessionMergeDeleteAndLowerIDInsert(t *testing.T) {
 			t.Fatalf("before merge expected s2, got %+v", before)
 		}
 
-		// Simulate ingest.absorbSession: reparent chunks from s2 -> s1 and delete s2.
 		if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, `UPDATE semantic_chunks SET session_id = 's1' WHERE session_id = 's2'`); err != nil {
 				return err
@@ -111,7 +110,6 @@ func TestVectorIndexSessionMergeDeleteAndLowerIDInsert(t *testing.T) {
 			t.Fatalf("warm Search = (%+v, %v), want sess-b", hits, err)
 		}
 
-		// Insert an empty session whose ID sorts BEFORE sess-b (chunkCount/chunkVersion unchanged!).
 		if _, err := w.ExecContext(ctx, `
 			INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, created_at, updated_at)
 			VALUES ('sess-a', 'Session A (Queued)', 'phone_memo', 'wechat', '2026-12-12T10:00:00Z', '2026-12-12T10:10:00Z', 600000, 'queued', '2026-12-12T10:10:00Z', '2026-12-12T10:10:00Z')
@@ -127,7 +125,6 @@ func TestVectorIndexSessionMergeDeleteAndLowerIDInsert(t *testing.T) {
 			t.Fatalf("wrong session attribution after lower-ID insert: %+v", hits)
 		}
 
-		// Now delete empty sess-a so sessions shrinks from 2 -> 1 while chunkSessIdx was 1.
 		if _, err := w.ExecContext(ctx, `DELETE FROM sessions WHERE id = 'sess-a'`); err != nil {
 			t.Fatalf("delete sess-a: %v", err)
 		}
@@ -213,12 +210,10 @@ func TestVectorIndexChunkReplacementRowidReuseAndSameSecondEdit(t *testing.T) {
 	}
 	searcher := NewSearcher(store, emb)
 
-	// Warm index (no chunks align with (0,0,0,1)).
 	if hits, err := searcher.Search(ctx, Query{Query: "无词法匹配词"}); err != nil || len(hits) != 0 {
 		t.Fatalf("initial search = (%+v, %v), want empty", hits, err)
 	}
 
-	// 1. Replace last chunk 'c3' with same count (reusing rowid=3 in SQLite!).
 	vecNew := pipeline.EncodeFloat32Blob([]float32{0, 0, 0, 1})
 	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM semantic_chunks WHERE session_id = 's2'`); err != nil {
@@ -241,7 +236,6 @@ func TestVectorIndexChunkReplacementRowidReuseAndSameSecondEdit(t *testing.T) {
 		t.Fatalf("expected replaced chunk at 40000ms, got %+v", hits)
 	}
 
-	// 2. Same-second RFC3339 ('Z') -> RFC3339Nano ('.500000000Z') session title update.
 	if _, err := store.Writer().ExecContext(ctx, `
 		UPDATE sessions SET title = '同秒更新后的标题', updated_at = '2026-12-10T10:00:00.500000000Z'
 		WHERE id = 's2'
@@ -257,7 +251,6 @@ func TestVectorIndexChunkReplacementRowidReuseAndSameSecondEdit(t *testing.T) {
 		t.Fatalf("expected refreshed title on same-second nano timestamp, got %+v", hits2)
 	}
 
-	// 3. In-place UPDATE of semantic_chunks embedding_blob.
 	vecOther := pipeline.EncodeFloat32Blob([]float32{0, 1, 0, 0})
 	if _, err := store.Writer().ExecContext(ctx, `
 		UPDATE semantic_chunks SET embedding_blob = ? WHERE id = 'c3-replaced'
@@ -284,7 +277,6 @@ func TestVectorIndexConcurrentRefreshNoCrossChunkAttribution(t *testing.T) {
 	}
 	searcher := NewSearcher(store, emb)
 
-	// Warm index first.
 	if _, err := searcher.Search(ctx, Query{Query: "无词法", Speaker: "李四"}); err != nil {
 		t.Fatalf("warm Search: %v", err)
 	}
@@ -293,7 +285,6 @@ func TestVectorIndexConcurrentRefreshNoCrossChunkAttribution(t *testing.T) {
 	errCh := make(chan error, 8)
 	var wg sync.WaitGroup
 
-	// Writer repeatedly deletes/replaces s2's chunk switching between spk_1 and [我].
 	wg.Go(func() {
 		vec := pipeline.EncodeFloat32Blob([]float32{0, 0, 1, 0})
 		for i := range 40 {
@@ -355,7 +346,6 @@ func TestVectorIndexMultiModelAndMultiDimSeparation(t *testing.T) {
 	ctx := t.Context()
 	store := seedSearchDB(t)
 
-	// Insert a competing embedding model with the SAME dimension (4) and higher cosine to (1,0,0,0).
 	vecOther := pipeline.EncodeFloat32Blob([]float32{1, 0, 0, 0})
 	if _, err := store.Writer().ExecContext(ctx, `
 		INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, embedding_model, embedding_dim, embedding_blob, created_at)
@@ -379,7 +369,6 @@ func TestVectorIndexMultiModelAndMultiDimSeparation(t *testing.T) {
 	}
 	searcher := NewSearcher(store, emb)
 
-	// 1. Model separation: querying test-emb must NEVER return other-emb chunks.
 	hits, err := searcher.Search(ctx, Query{Query: "无词法"})
 	if err != nil {
 		t.Fatalf("search test-emb: %v", err)
@@ -393,7 +382,6 @@ func TestVectorIndexMultiModelAndMultiDimSeparation(t *testing.T) {
 		}
 	}
 
-	// 2. Unmatched dim=2 query must NOT poison subsequent dim=4 queries on the same Searcher!
 	wantVec = []float32{1, 0}
 	hitsDim2, err := searcher.Search(ctx, Query{Query: "无词法"})
 	if err != nil {
@@ -461,7 +449,6 @@ func TestSubnormalFloat32VectorsAndQuantizedShortlistRecall(t *testing.T) {
 			t.Fatalf("seed session: %v", err)
 		}
 
-		// Craft query and 100 near-identical decoy vectors (~0.996 cosine) plus 1 exact 1.0 vector.
 		queryVec := []float32{0.80, 0.59, 0.10, 0.02}
 		decoyVec := []float32{0.85, 0.52, 0.08, 0.00}
 		decoyBlob := pipeline.EncodeFloat32Blob(decoyVec)
@@ -542,7 +529,6 @@ func TestTouchingAdjacentBoundariesNotDroppedOrFalselyFused(t *testing.T) {
 	}
 	searcher := NewSearcher(store, emb)
 
-	// 1. Both adjacent semantic chunks [5000,15000] and [15000,30000] must be kept.
 	semOnly, err := searcher.Search(ctx, Query{Query: "无词法命中"})
 	if err != nil {
 		t.Fatalf("semantic-only Search: %v", err)
@@ -551,7 +537,6 @@ func TestTouchingAdjacentBoundariesNotDroppedOrFalselyFused(t *testing.T) {
 		t.Fatalf("expected 2 adjacent semantic hits, got %d: %+v", len(semOnly), semOnly)
 	}
 
-	// 2. Touching FTS [0,5000] and semantic [5000,15000] must NOT be falsely fused into hybrid.
 	both, err := searcher.Search(ctx, Query{Query: "连接正常"})
 	if err != nil {
 		t.Fatalf("hybrid boundary Search: %v", err)
@@ -570,14 +555,12 @@ func TestSpeakerFilterSelfAliasAndMultiSpeakerChunkNarrowing(t *testing.T) {
 	ctx := t.Context()
 	store := seedSearchDB(t)
 
-	// Rename remote spk_1 in s2 to display_name="我" (is_self=0).
 	if _, err := store.Writer().ExecContext(ctx, `
 		UPDATE session_speakers SET display_name = '我' WHERE session_id = 's2' AND speaker_label = 'spk_1'
 	`); err != nil {
 		t.Fatalf("rename remote speaker to 我: %v", err)
 	}
 
-	// Insert a multi-speaker chunk in s1 spanning both [我] (1000..5000) and spk_1/张三 (6000..12000).
 	vecMulti := pipeline.EncodeFloat32Blob([]float32{0, 0, 0, 1})
 	if _, err := store.Writer().ExecContext(ctx, `
 		INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, embedding_model, embedding_dim, embedding_blob, created_at)
@@ -590,7 +573,6 @@ func TestSpeakerFilterSelfAliasAndMultiSpeakerChunkNarrowing(t *testing.T) {
 		t.Fatalf("insert multi-speaker chunk: %v", err)
 	}
 
-	// 1. Filtering by "[我]" or "我" must NEVER match remote spk_1 renamed "我" (lexical or semantic).
 	embS2 := stubEmbedder{
 		fn: func(_ context.Context, _ []string) (provider.EmbeddingResult, error) {
 			return provider.EmbeddingResult{Model: "test-emb", Dim: 4, Vectors: [][]float32{{0, 0, 1, 0}}}, nil
@@ -609,7 +591,6 @@ func TestSpeakerFilterSelfAliasAndMultiSpeakerChunkNarrowing(t *testing.T) {
 		}
 	}
 
-	// 2. Filtering multi-speaker chunk by Speaker="张三" must narrow StartMs/EndMs and Snippet to 张三 only.
 	embMulti := stubEmbedder{
 		fn: func(_ context.Context, _ []string) (provider.EmbeddingResult, error) {
 			return provider.EmbeddingResult{Model: "test-emb", Dim: 4, Vectors: [][]float32{{0, 0, 0, 1}}}, nil

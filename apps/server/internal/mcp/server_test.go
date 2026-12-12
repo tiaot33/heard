@@ -149,7 +149,6 @@ func runAll8ToolsFlow(t *testing.T, session *sdkmcp.ClientSession, audioPath str
 		t.Fatalf("registered tools = %v, want %v", names, wantNames)
 	}
 
-	// Step 1: get_voice_stats
 	statsRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
 		Name:      "get_voice_stats",
 		Arguments: map[string]any{"period": "week"},
@@ -162,7 +161,6 @@ func runAll8ToolsFlow(t *testing.T, session *sdkmcp.ClientSession, audioPath str
 		t.Fatalf("unexpected voice stats: %+v", statsOut)
 	}
 
-	// Step 2: search_memories
 	searchRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
 		Name:      "search_memories",
 		Arguments: map[string]any{"query": "报价方案", "limit": 5},
@@ -176,7 +174,6 @@ func runAll8ToolsFlow(t *testing.T, session *sdkmcp.ClientSession, audioPath str
 	}
 	sessionID := searchOut.Results[0].SessionID
 
-	// Step 3: get_session_overview
 	ovRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
 		Name:      "get_session_overview",
 		Arguments: map[string]any{"session_id": sessionID},
@@ -189,7 +186,6 @@ func runAll8ToolsFlow(t *testing.T, session *sdkmcp.ClientSession, audioPath str
 		t.Fatalf("unexpected overview: %+v", ovOut)
 	}
 
-	// Step 4: get_transcript_page
 	pageRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
 		Name:      "get_transcript_page",
 		Arguments: map[string]any{"session_id": sessionID, "page": 1, "page_size": 300},
@@ -202,7 +198,6 @@ func runAll8ToolsFlow(t *testing.T, session *sdkmcp.ClientSession, audioPath str
 		t.Fatalf("unexpected transcript page: %+v", pageOut)
 	}
 
-	// Step 5: propose_edit
 	editRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
 		Name: "propose_edit",
 		Arguments: map[string]any{
@@ -220,7 +215,6 @@ func runAll8ToolsFlow(t *testing.T, session *sdkmcp.ClientSession, audioPath str
 		t.Fatalf("unexpected propose_edit output: %+v", editOut)
 	}
 
-	// Also verify list_sessions, ingest_audio, get_job_status
 	listRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
 		Name:      "list_sessions",
 		Arguments: map[string]any{"limit": 10},

@@ -57,7 +57,6 @@ func TestPerf50kVectorsCosineSearch(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
-	// Seed 200 sessions and 50,000 512-dim float32 semantic chunks in SQLite.
 	rng := rand.New(rand.NewPCG(42, 99))
 	blobBuf := make([]byte, dim*4)
 	targetVec := make([]float32, dim)
@@ -146,7 +145,6 @@ func TestPerf50kVectorsCosineSearch(t *testing.T) {
 	}
 	searcher := NewSearcher(store, emb)
 
-	// Warmup load of the read-through vector index from SQLite.
 	warmStart := time.Now()
 	warmHits, err := searcher.Search(ctx, Query{Query: "语义检索压测", Limit: 10})
 	if err != nil {
@@ -162,7 +160,6 @@ func TestPerf50kVectorsCosineSearch(t *testing.T) {
 	peakRSSMB := readProcessRSSMB(t)
 
 	for i := range numQueries {
-		// Slightly vary query vector on non-zero queries while keeping deterministic cosine scan work.
 		qStart := time.Now()
 		hits, err := searcher.Search(ctx, Query{Query: "语义检索压测", Limit: 10})
 		elapsed := time.Since(qStart)

@@ -83,7 +83,6 @@ func TestSearchFTS5AndShortQueryLikeFallback(t *testing.T) {
 	store := seedSearchDB(t)
 	searcher := NewSearcher(store, nil)
 
-	// 3+ rune Chinese FTS5 trigram match
 	hits, err := searcher.Search(ctx, Query{Query: "报价方案"})
 	if err != nil {
 		t.Fatalf("Search 报价方案: %v", err)
@@ -92,7 +91,6 @@ func TestSearchFTS5AndShortQueryLikeFallback(t *testing.T) {
 		t.Fatalf("unexpected FTS5 hits: %+v", hits)
 	}
 
-	// 2-rune Chinese LIKE fallback ("报价")
 	hits2, err := searcher.Search(ctx, Query{Query: "报价"})
 	if err != nil {
 		t.Fatalf("Search 报价: %v", err)
@@ -101,7 +99,6 @@ func TestSearchFTS5AndShortQueryLikeFallback(t *testing.T) {
 		t.Fatalf("expected 2 LIKE hits for 报价, got %d: %+v", len(hits2), hits2)
 	}
 
-	// 2-rune ASCII LIKE fallback ("OK" matches both s2 "OK" and s1 "(ok)" case-insensitively)
 	hitsOK, err := searcher.Search(ctx, Query{Query: "OK"})
 	if err != nil {
 		t.Fatalf("Search OK: %v", err)
@@ -110,7 +107,6 @@ func TestSearchFTS5AndShortQueryLikeFallback(t *testing.T) {
 		t.Fatalf("expected 2 LIKE hits for OK with s2 first, got %+v", hitsOK)
 	}
 
-	// FTS5 special characters must never fail with syntax errors
 	for _, tricky := range []string{
 		`foo "bar" OR NOT:baz-qux*`,
 		`100%_check`,
@@ -123,7 +119,6 @@ func TestSearchFTS5AndShortQueryLikeFallback(t *testing.T) {
 		}
 	}
 
-	// Verify literal match of LIKE wildcard chars % and _
 	wildHits, err := searcher.Search(ctx, Query{Query: `100%_check`})
 	if err != nil {
 		t.Fatalf("wildcard search: %v", err)
@@ -148,8 +143,6 @@ func TestHybridFusionAndSQLPreFilters(t *testing.T) {
 	}
 	searcher := NewSearcher(store, emb)
 
-	// Query "分期付款" hits segment (6000..12000) via FTS AND chunk c1 (5500..12500) via semantic -> hybrid top #1
-	// Chunk c2 (20000..26000) has cosine ~0.91 -> semantic #2
 	hits, err := searcher.Search(ctx, Query{Query: "分期付款"})
 	if err != nil {
 		t.Fatalf("hybrid Search: %v", err)
@@ -167,7 +160,6 @@ func TestHybridFusionAndSQLPreFilters(t *testing.T) {
 		t.Fatalf("expected hybrid score (%f) > semantic-only score (%f)", hits[0].Score, hits[1].Score)
 	}
 
-	// Speaker filter by confirmed display_name ("张三")
 	byName, err := searcher.Search(ctx, Query{Query: "报价", Speaker: "张三"})
 	if err != nil {
 		t.Fatalf("speaker display_name filter: %v", err)
@@ -181,7 +173,6 @@ func TestHybridFusionAndSQLPreFilters(t *testing.T) {
 		}
 	}
 
-	// Self speaker filter works with both "我" and "[我]"
 	for _, selfQuery := range []string{"我", "[我]"} {
 		selfHits, err := searcher.Search(ctx, Query{Query: "报价", Speaker: selfQuery})
 		if err != nil {
@@ -197,7 +188,6 @@ func TestHybridFusionAndSQLPreFilters(t *testing.T) {
 		}
 	}
 
-	// Time + source_type + source_app filters exclude s1 and keep s2
 	techEmb := stubEmbedder{
 		fn: func(_ context.Context, _ []string) (provider.EmbeddingResult, error) {
 			return provider.EmbeddingResult{
@@ -250,12 +240,10 @@ func TestVectorIndexRefreshesOnSpeakerRenameAndNewChunks(t *testing.T) {
 	}
 	searcher := NewSearcher(store, emb)
 
-	// Warm index first
 	if _, err := searcher.Search(ctx, Query{Query: "测试语义"}); err != nil {
 		t.Fatalf("initial search: %v", err)
 	}
 
-	// Rename speaker in DB and insert a new chunk aligned with (0,1,0,0)
 	if _, err := store.Writer().ExecContext(ctx, `
 		UPDATE session_speakers SET display_name = '王五', updated_at = '2026-12-12T12:00:00Z'
 		WHERE session_id = 's1' AND speaker_label = 'spk_1'
@@ -283,7 +271,6 @@ func TestConcurrentVectorSearchRace(t *testing.T) {
 	ctx := t.Context()
 	store := seedSearchDB(t)
 
-	// Insert enough chunks (>= 4096) to exercise the parallel worker scan under -race.
 	tx, err := store.Writer().BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatalf("begin tx: %v", err)

@@ -44,7 +44,7 @@ func TestGetTranscriptPageFromMsMonotonicAndTerminates(t *testing.T) {
 				t.Fatalf("seed session: %v", err)
 			}
 
-			txt := strings.Repeat("测试对话段落", 30) // 180 runes -> 2 segs = 360 > 200 -> 2 pages
+			txt := strings.Repeat("测试对话段落", 30)
 			if _, err := store.Writer().ExecContext(ctx, `
 				INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
 				VALUES
@@ -83,7 +83,6 @@ func TestGetTranscriptPageFromMsMonotonicAndTerminates(t *testing.T) {
 				}
 			}
 
-			// NextPage must always reach page 2.
 			p2ByPage, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{
 				SessionID: "s-pg",
 				Page:      p1.NextPage,
@@ -107,9 +106,8 @@ func TestGetTranscriptPageSplits3000RuneSegmentAndMatchesOverview(t *testing.T) 
 		t.Fatalf("seed session: %v", err)
 	}
 
-	// 3000-rune segment composed of 300 sentences of 10 runes each.
-	sentence := "这是十个字的句子。" // 9 runes
-	longText := strings.Repeat(sentence+"！", 300) // 3000 runes
+	sentence := "这是十个字的句子。"
+	longText := strings.Repeat(sentence+"！", 300)
 	if _, err := store.Writer().ExecContext(ctx, `
 		INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
 		VALUES ('s-long', 0, '[我]', 'left', 1000, 90000, ?, 0.98, '2026-12-12T08:30:00Z')
@@ -117,7 +115,6 @@ func TestGetTranscriptPageSplits3000RuneSegmentAndMatchesOverview(t *testing.T) 
 		t.Fatalf("seed 3000-rune segment: %v", err)
 	}
 
-	// 1. With page_size=500, every page must be <= 500 runes and reconstruct exact text.
 	var rebuilt strings.Builder
 	pageNum := 1
 	for {
@@ -155,7 +152,6 @@ func TestGetTranscriptPageSplits3000RuneSegmentAndMatchesOverview(t *testing.T) 
 		t.Fatalf("rebuilt text mismatch: got %d runes, want %d runes", utf8.RuneCountInString(rebuilt.String()), utf8.RuneCountInString(longText))
 	}
 
-	// 2. GetSessionOverview.TranscriptTotalPages must match default GetTranscriptPage TotalPages.
 	ov, err := svc.GetSessionOverview(ctx, "s-long")
 	if err != nil {
 		t.Fatalf("GetSessionOverview: %v", err)
@@ -186,7 +182,6 @@ func TestVoiceStatsPrecisionTagsAndCompletedTodos(t *testing.T) {
 		t.Fatalf("seed session: %v", err)
 	}
 
-	// 1. Sub-second precision preserved in From/To so replay matches identically.
 	st1, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{
 		Period: "custom",
 		From:   "2026-12-12T08:00:00.250Z",
@@ -210,12 +205,10 @@ func TestVoiceStatsPrecisionTagsAndCompletedTodos(t *testing.T) {
 		t.Fatalf("replaying output From=%s To=%s gave count=%d, want %d", st1.From, st1.To, stReplay.SessionCount, st1.SessionCount)
 	}
 
-	// 2. Action items completed count reported alongside total.
 	if st1.ActionItemsTotal != 2 || st1.ActionItemsCompleted != 1 {
 		t.Fatalf("expected action_items_total=2 action_items_completed=1, got %+v", st1)
 	}
 
-	// 3. Duplicate/whitespace tags count once in TopTags AND match ListSessions(Tag: "预算").
 	budgetCount := 0
 	for _, tc := range st1.TopTags {
 		if tc.Tag == "预算" {
@@ -247,12 +240,10 @@ func TestDraftUpdateSummaryClearConclusionsNullRejectionAndTodoDiff(t *testing.T
 		t.Fatalf("seed session: %v", err)
 	}
 
-	// 1. Empty reason must be rejected.
 	if _, err := svc.ProposeEditRawPayload(ctx, "s-draft", "update_title", []byte(`{"title":"新标题"}`), "   "); err == nil {
 		t.Fatal("expected ValidationError for empty reason")
 	}
 
-	// 2. Null key_conclusions and null element inside key_conclusions must be rejected.
 	for _, bad := range []string{
 		`{"summary":"更新","key_conclusions":null}`,
 		`{"summary":"更新","key_conclusions":[null]}`,
@@ -263,7 +254,6 @@ func TestDraftUpdateSummaryClearConclusionsNullRejectionAndTodoDiff(t *testing.T
 		}
 	}
 
-	// 3. Explicit empty key_conclusions: [] must actually clear key_conclusions_json on ApproveDraft.
 	clearDraft, err := svc.ProposeEditRawPayload(ctx, "s-draft", "update_summary", []byte(`{"summary":"清空结论后的摘要","key_conclusions":[]}`), "清空错误结论")
 	if err != nil {
 		t.Fatalf("ProposeEdit clear key_conclusions: %v", err)
@@ -282,7 +272,6 @@ func TestDraftUpdateSummaryClearConclusionsNullRejectionAndTodoDiff(t *testing.T
 		t.Fatalf("expected cleared key_conclusions, got summary=%q key_conclusions=%v", ov.Summary, ov.KeyConclusions)
 	}
 
-	// 4. update_todos diff_preview must show owner, deadline, and completed changes.
 	todoDraft, err := svc.ProposeEditRawPayload(ctx, "s-draft", "update_todos", []byte(`{
 		"action_items":[{"task":"提交","owner":"张三","deadline":"周六","completed":true}]
 	}`), "更新截止时间并标记完成")
@@ -386,7 +375,6 @@ func TestDraftStaleConflictAndVanishedSpeakerGhostRejection(t *testing.T) {
 			t.Fatalf("ProposeEdit rename_speaker: %v", err)
 		}
 
-		// Simulate primary asset swap / re-transcription removing spk_2.
 		if _, err := store.Writer().ExecContext(ctx, `DELETE FROM session_speakers WHERE session_id = 's-ghost' AND speaker_label = 'spk_2'`); err != nil {
 			t.Fatalf("delete spk_2: %v", err)
 		}
@@ -419,7 +407,6 @@ func TestNoLLMPipelinePreservesHumanApprovedSummaryAndBackfillsDuration(t *testi
 	ctx := t.Context()
 	svc, store, dataDir := setupServiceTest(t)
 
-	// Write a dummy non-WAV audio file (probe cannot determine duration, and no duration_ms/ended_at hint).
 	audioPath := filepath.Join(dataDir, "no-hint.mp3")
 	audioBytes := []byte("fake-mp3-audio-payload-without-duration-hint")
 	if err := os.WriteFile(audioPath, audioBytes, 0o600); err != nil {
@@ -441,7 +428,6 @@ func TestNoLLMPipelinePreservesHumanApprovedSummaryAndBackfillsDuration(t *testi
 		t.Fatalf("IngestAudio: %v", err)
 	}
 
-	// Human approves a summary & key_conclusions draft BEFORE no-LLM pipeline runs.
 	sumDraft, err := svc.ProposeEditRawPayload(ctx, ingestOut.SessionID, "update_summary", []byte(`{
 		"summary": "人工确认的会议摘要",
 		"key_conclusions": ["核心结论A"]
@@ -453,7 +439,6 @@ func TestNoLLMPipelinePreservesHumanApprovedSummaryAndBackfillsDuration(t *testi
 		t.Fatalf("ApproveDraft summary: %v", err)
 	}
 
-	// Run pipeline worker with LLM == nil.
 	worker, err := pipeline.NewWorker(pipeline.WorkerConfig{
 		Store:   store,
 		DataDir: dataDir,
@@ -472,7 +457,6 @@ func TestNoLLMPipelinePreservesHumanApprovedSummaryAndBackfillsDuration(t *testi
 		t.Fatalf("ProcessNext = (%v, %v), want (true, nil)", processed, err)
 	}
 
-	// 1. Human-approved summary and key_conclusions must be preserved!
 	ov, err := svc.GetSessionOverview(ctx, ingestOut.SessionID)
 	if err != nil {
 		t.Fatalf("GetSessionOverview: %v", err)
@@ -481,7 +465,6 @@ func TestNoLLMPipelinePreservesHumanApprovedSummaryAndBackfillsDuration(t *testi
 		t.Fatalf("no-LLM pipeline clobbered approved summary/conclusions: %+v", ov)
 	}
 
-	// 2. Duration backfilled from transcribed segments (900ms) across list_sessions, overview, and voice_stats!
 	listOut, err := svc.ListSessions(ctx, ListSessionsInput{})
 	if err != nil {
 		t.Fatalf("ListSessions: %v", err)

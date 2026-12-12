@@ -266,7 +266,6 @@ impl ChunkedSessionWriter {
             active_writer: Some(first_writer),
             active_chunk_frames: 0,
             frames_per_chunk,
-            // Flush to OS page cache roughly once per second of audio so SIGKILL preserves recent PCM.
             flush_interval_frames: u64::from(cfg.sample_rate_hz),
             frames_since_flush: 0,
             total_frames: 0,
@@ -530,7 +529,6 @@ fn inspect_wav_chunk(path: &Path) -> Result<Option<WavChunkSpan>> {
         u64::from(header_data_size)
     };
 
-    // Align down to whole 4-byte stereo 16-bit PCM frames to discard partial tail bytes after crash.
     let aligned_bytes = (raw_valid_bytes / STEREO_I16_FRAME_BYTES) * STEREO_I16_FRAME_BYTES;
     if aligned_bytes == 0 {
         return Ok(None);
@@ -1226,7 +1224,6 @@ mod tests {
     #[test]
     fn sixty_second_chunk_rotation_preserves_continuous_multi_minute_sine_with_zero_sample_loss() {
         let data_dir = temp_data_dir("zero-gap-60s");
-        // Use 8 kHz with real 60-second chunks (480,000 frames/chunk) across 3 rotations (185 seconds = 1,480,000 frames).
         let sample_rate = 8_000u32;
         let chunk_secs = 60u32;
         let total_frames = (sample_rate as usize) * 185;
@@ -1250,7 +1247,6 @@ mod tests {
             writer.write_frame(l, r).unwrap();
         }
 
-        // Verify 4 chunk files exist in staging (0, 1, 2 finalized + 3 active) before seal.
         let staged_chunks = list_sorted_chunk_files(writer.staging_dir()).unwrap();
         assert_eq!(staged_chunks.len(), 4);
 
@@ -1277,7 +1273,6 @@ mod tests {
         let samples: Vec<i16> = reader.samples::<i16>().map(|s| s.unwrap()).collect();
         assert_eq!(samples.len(), total_frames * 2);
 
-        // Verify bit-for-bit exactness across every single frame, especially at all 3 chunk boundaries!
         for i in 0..total_frames {
             assert_eq!(
                 samples[i * 2],
@@ -1304,7 +1299,6 @@ mod tests {
         let sample_rate = 16_000u32;
         let mut expected_frames: Vec<(i16, i16)> = Vec::new();
 
-        // Chunk 0: cleanly finalized (1000 frames).
         {
             let mut w = create_chunk_wav(&stage_dir.join("chunk_000000.wav"), sample_rate).unwrap();
             for i in 0..1_000i16 {
@@ -1317,7 +1311,6 @@ mod tests {
             finalize_chunk_wav(w, sample_rate, 1_000).unwrap();
         }
 
-        // Chunk 1: cleanly finalized (1000 frames).
         {
             let mut w = create_chunk_wav(&stage_dir.join("chunk_000001.wav"), sample_rate).unwrap();
             for i in 1_000..2_000i16 {
@@ -1330,7 +1323,6 @@ mod tests {
             finalize_chunk_wav(w, sample_rate, 1_000).unwrap();
         }
 
-        // Chunk 2: simulated SIGKILL with 0xFFFFFFFF RIFF/data header + 500 full frames + 3 trailing partial bytes.
         {
             let mut f = File::create(stage_dir.join("chunk_000002.wav")).unwrap();
             let unfinalized_hdr = encode_stereo_pcm16_wav_header(sample_rate, u32::MAX);
@@ -1342,12 +1334,10 @@ mod tests {
                 f.write_all(&l.to_le_bytes()).unwrap();
                 f.write_all(&r.to_le_bytes()).unwrap();
             }
-            // Write 3 partial trailing bytes that must be aligned down & discarded.
             f.write_all(&[0xAA, 0xBB, 0xCC]).unwrap();
             f.sync_all().unwrap();
         }
 
-        // Chunk 3: simulated SIGKILL with 0-sized unfinalized data header + 250 full frames + 1 trailing byte.
         {
             let mut f = File::create(stage_dir.join("chunk_000003.wav")).unwrap();
             let zero_hdr = encode_stereo_pcm16_wav_header(sample_rate, 0);
@@ -1363,7 +1353,6 @@ mod tests {
             f.sync_all().unwrap();
         }
 
-        // Also create an empty crashed session (0 valid frames) that must be removed cleanly.
         let empty_id = Uuid::new_v4().to_string();
         let empty_dir = staging_root(&data_dir).join(&empty_id);
         fs::create_dir_all(&empty_dir).unwrap();
@@ -1373,13 +1362,11 @@ mod tests {
         )
         .unwrap();
 
-        // Also create a live locked session that MUST be skipped!
         let live_cfg = ChunkedSessionConfig::new(data_dir.clone(), "feishu", sample_rate, 60);
         let live_id = live_cfg.session_client_id.clone();
         let mut live_writer = ChunkedSessionWriter::create(live_cfg).unwrap();
         live_writer.write_frame(42, -42).unwrap();
 
-        // Write session.json for the crashed session.
         let now_str = format_rfc3339_utc(now_utc()).unwrap();
         let state = StagingSessionState {
             session_client_id: session_id.clone(),
@@ -1480,13 +1467,11 @@ mod tests {
             let data_dir = temp_data_dir(&format!("dup-{case}"));
             let sid = Uuid::new_v4().to_string();
 
-            // First create a valid sealed outbox copy to compute the exact valid audio + meta.
             let stage_dir = seed_staging_session(&data_dir, &sid, 16_000, 1_600, None);
             let initial_report = recover_incomplete_sessions(&data_dir).unwrap();
             assert_eq!(initial_report.recovered.len(), 1);
             let expected_sha = initial_report.recovered[0].meta.sha256.clone();
 
-            // Recreate identical intact staging alongside the outbox dir, then corrupt outbox per case.
             let _ = seed_staging_session(&data_dir, &sid, 16_000, 1_600, None);
             let ob_dir = outbox_root(&data_dir).join(&sid);
             match case {
@@ -1538,14 +1523,12 @@ mod tests {
         let sid = Uuid::new_v4().to_string();
         let _stage = seed_staging_session(&data_dir, &sid, 16_000, 800, None);
 
-        // Simulate an interrupted SIGKILL seal leaving outbox/.tmp-<sid>-999999-0/audio.wav.
         let ob_root = outbox_root(&data_dir);
         fs::create_dir_all(&ob_root).unwrap();
         let stale_tmp = ob_root.join(format!(".tmp-{sid}-999999-0"));
         fs::create_dir_all(&stale_tmp).unwrap();
         fs::write(stale_tmp.join("audio.wav"), vec![0u8; 4096]).unwrap();
 
-        // Also simulate an orphan .tmp- for a dead PID whose staging dir is already gone.
         let dead_sid = Uuid::new_v4().to_string();
         let dead_tmp = ob_root.join(format!(".tmp-{dead_sid}-999999-0"));
         fs::create_dir_all(&dead_tmp).unwrap();
@@ -1576,7 +1559,6 @@ mod tests {
 
         let report = recover_incomplete_sessions(&data_dir).unwrap();
 
-        // Restore permissions before cleanup/assertions.
         fs::set_permissions(&bad_chunk, fs::Permissions::from_mode(0o644)).unwrap();
 
         assert_eq!(report.recovered.len(), 1);
@@ -1592,10 +1574,8 @@ mod tests {
     fn recovery_infers_rate_when_session_json_rate_is_stale_and_preserves_conflicting_chunks() {
         let data_dir = temp_data_dir("stale-rate");
         let stale_sid = Uuid::new_v4().to_string();
-        // WAV chunk is 48 kHz, but session.json says 44.1 kHz.
         let stale_stage = seed_staging_session(&data_dir, &stale_sid, 48_000, 4_800, Some(44_100));
 
-        // Second session has conflicting WAV chunk rates (48 kHz + 16 kHz) -> must preserve staging!
         let conflict_sid = Uuid::new_v4().to_string();
         let conflict_stage = seed_staging_session(&data_dir, &conflict_sid, 48_000, 1_000, None);
         write_test_chunk(&conflict_stage.join("chunk_000001.wav"), 16_000, 1_000);
@@ -1624,7 +1604,6 @@ mod tests {
         let stage_dir = staging_root(&data_dir).join(&sid);
         fs::create_dir_all(&stage_dir).unwrap();
 
-        // 10 seconds of audio at 8 kHz (80,000 frames), no session.json!
         let chunk_path = stage_dir.join("chunk_000000.wav");
         write_test_chunk(&chunk_path, 8_000, 80_000);
 

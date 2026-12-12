@@ -50,17 +50,15 @@ func (cs *cachedSession) isSelfLabel(label string) bool {
 	return cs != nil && cs.selfLabels != nil && cs.selfLabels[label]
 }
 
-// indexSnapshot is an immutable point-in-time view of sessions and quantized chunk vectors
-// for a specific (embedding_model, embedding_dim) key. Once published it is never mutated.
 type indexSnapshot struct {
 	version indexVersion
 	key     slabKey
 
 	chunkCount    int
-	vecsQ         []int8    // flat symmetric-quantized unit vectors: chunkCount * dim (4x smaller than float32)
-	vecScales     []float32 // per-vector dequantization scale: maxAbs / 127
-	chunkIDBuf    string    // concatenated semantic_chunks.id bytes to avoid per-chunk string headers
-	chunkIDOffs   []uint32  // len = chunkCount + 1
+	vecsQ         []int8
+	vecScales     []float32
+	chunkIDBuf    string
+	chunkIDOffs   []uint32
 	chunkSessIdx  []uint32
 	chunkStartMs  []int64
 	chunkEndMs    []int64
@@ -185,7 +183,6 @@ func (idx *vectorIndex) ensureFresh(ctx context.Context, store *db.Store, wantMo
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
-	// Re-check under write lock in case another goroutine just refreshed this slab.
 	if snap := idx.slabs[key]; snap != nil && snap.version == ver {
 		return snap, nil
 	}
@@ -211,8 +208,6 @@ func (idx *vectorIndex) ensureFresh(ctx context.Context, store *db.Store, wantMo
 		return nil, err
 	}
 
-	// If semantic_chunks did not change, remap chunkSessIdx into a new immutable snapshot
-	// without re-reading or copying the quantized vector slab.
 	if prev != nil && prev.version.chunkVersion == snapVer.chunkVersion {
 		if remapped, ok := remapChunkSessions(prev, sessions, sessionByID); ok {
 			next := &indexSnapshot{
@@ -852,8 +847,6 @@ func normalizeFloat32(vec []float32) ([]float32, bool) {
 	return out, true
 }
 
-// CosineSimilarityNormalizedBlob computes exact cosine similarity between a pre-normalized
-// query vector and a raw little-endian float32 BLOB without allocating per-row slices.
 func CosineSimilarityNormalizedBlob(queryNorm []float32, blob []byte) (float64, bool) {
 	dim := len(queryNorm)
 	if dim == 0 || len(blob) != dim*4 {

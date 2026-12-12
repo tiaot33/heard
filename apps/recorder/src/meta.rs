@@ -222,7 +222,6 @@ impl IngestMeta {
     pub fn to_validated_json_bytes(&self) -> Result<Vec<u8>> {
         self.validate()?;
         let bytes = serde_json::to_vec_pretty(self).context("failed to serialize meta JSON")?;
-        // Round-trip verify no null values or unknown fields slipped through.
         let _ = Self::from_json_strict(&bytes)?;
         Ok(bytes)
     }
@@ -267,7 +266,6 @@ pub fn now_utc() -> OffsetDateTime {
 
 pub fn format_rfc3339_utc(dt: OffsetDateTime) -> Result<String> {
     let utc = dt.to_offset(time::UtcOffset::UTC);
-    // Truncate to whole seconds or milliseconds for clean, universally accepted RFC 3339 UTC.
     let truncated = utc
         .replace_nanosecond((utc.nanosecond() / 1_000_000) * 1_000_000)
         .context("failed to truncate timestamp precision")?;
@@ -526,46 +524,38 @@ mod tests {
         })
         .unwrap();
 
-        // Unknown field rejected.
         let mut obj: serde_json::Map<String, serde_json::Value> =
             serde_json::from_slice(&base.to_validated_json_bytes().unwrap()).unwrap();
         obj.insert("extra_field".to_owned(), serde_json::json!(123));
         let with_unknown = serde_json::to_vec(&obj).unwrap();
         assert!(IngestMeta::from_json_strict(&with_unknown).is_err());
 
-        // Null value rejected.
         let mut obj_null: serde_json::Map<String, serde_json::Value> =
             serde_json::from_slice(&base.to_validated_json_bytes().unwrap()).unwrap();
         obj_null.insert("title_hint".to_owned(), serde_json::Value::Null);
         let with_null = serde_json::to_vec(&obj_null).unwrap();
         assert!(IngestMeta::from_json_strict(&with_null).is_err());
 
-        // Uppercase SHA-256 rejected.
         let mut bad_sha = base.clone();
         bad_sha.sha256 = "A".repeat(64);
         assert!(bad_sha.validate().is_err());
 
-        // Short SHA-256 rejected.
         let mut short_sha = base.clone();
         short_sha.sha256 = "a".repeat(63);
         assert!(short_sha.validate().is_err());
 
-        // ended_at < started_at rejected.
         let mut bad_order = base.clone();
         bad_order.ended_at = Some("2026-12-12T09:59:59Z".to_owned());
         assert!(bad_order.validate().is_err());
 
-        // Missing timezone rejected.
         let mut bad_tz = base.clone();
         bad_tz.started_at = "2026-12-12T10:00:00".to_owned();
         assert!(bad_tz.validate().is_err());
 
-        // Low sample rate rejected.
         let mut bad_rate = base.clone();
         bad_rate.sample_rate_hz = Some(4_000);
         assert!(bad_rate.validate().is_err());
 
-        // Wrong schema_version rejected.
         let mut bad_ver = base;
         bad_ver.schema_version = "2.0".to_owned();
         assert!(bad_ver.validate().is_err());

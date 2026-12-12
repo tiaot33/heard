@@ -113,7 +113,6 @@ func TestStreamableHTTPMCPBearerAuthAnd5StepFlowPlusDraftAPI(t *testing.T) {
 	ts := httptest.NewServer(handler)
 	t.Cleanup(ts.Close)
 
-	// 1. Unauthenticated /mcp and /api/v1/drafts MUST return 401
 	unauthMCP, err := http.Post(ts.URL+"/mcp", "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
 	if err != nil {
 		t.Fatalf("unauth POST /mcp: %v", err)
@@ -132,7 +131,6 @@ func TestStreamableHTTPMCPBearerAuthAnd5StepFlowPlusDraftAPI(t *testing.T) {
 		t.Fatalf("unauth GET /api/v1/drafts status = %d, want 401", unauthDrafts.StatusCode)
 	}
 
-	// 2. Authenticated Streamable HTTP MCP client runs 5-step flow
 	httpClient := &http.Client{
 		Transport: bearerRoundTripper{token: token},
 	}
@@ -196,7 +194,6 @@ func TestStreamableHTTPMCPBearerAuthAnd5StepFlowPlusDraftAPI(t *testing.T) {
 		t.Fatalf("unexpected propose_edit output: %+v", editOut)
 	}
 
-	// 3. Review draft via HTTP API (/api/v1/drafts -> approve -> conflict on 2nd approve)
 	listResp, err := httpClient.Get(ts.URL + "/api/v1/drafts?session_id=sess-http-1&status=pending_review")
 	if err != nil {
 		t.Fatalf("GET /api/v1/drafts: %v", err)
@@ -223,7 +220,6 @@ func TestStreamableHTTPMCPBearerAuthAnd5StepFlowPlusDraftAPI(t *testing.T) {
 		t.Fatalf("approve status = %d, want 200; body=%s", approveResp.StatusCode, approveRaw)
 	}
 
-	// Second approve returns 409 Conflict
 	approveAgain, err := httpClient.Post(ts.URL+"/api/v1/drafts/"+editOut.DraftID+"/approve", "application/json", nil)
 	if err != nil {
 		t.Fatalf("POST second approve: %v", err)
@@ -233,7 +229,6 @@ func TestStreamableHTTPMCPBearerAuthAnd5StepFlowPlusDraftAPI(t *testing.T) {
 		t.Fatalf("second approve status = %d, want 409", approveAgain.StatusCode)
 	}
 
-	// Verify transcript_segments untouched AND projected get_transcript_page now shows 张三
 	if afterHash := hashSegments(); beforeHash != afterHash {
 		t.Fatalf("transcript_segments mutated after HTTP draft approval")
 	}
@@ -271,7 +266,6 @@ func TestStreamableHTTPMCPAllowsReverseProxiedHostHeader(t *testing.T) {
 
 	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"proxy-test","version":"1.0"}}}`
 
-	// 1. Authenticated request with reverse-proxied Host header must return 200 OK (not 403 Forbidden).
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", strings.NewReader(initBody))
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
@@ -291,7 +285,6 @@ func TestStreamableHTTPMCPAllowsReverseProxiedHostHeader(t *testing.T) {
 		t.Fatalf("reverse-proxied authenticated POST /mcp status = %d, want 200; body=%s", resp.StatusCode, body)
 	}
 
-	// 2. Unauthenticated request with reverse-proxied Host header must still return 401 Unauthorized.
 	unauthReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", strings.NewReader(initBody))
 	if err != nil {
 		t.Fatalf("NewRequest unauth: %v", err)
@@ -371,7 +364,6 @@ func TestDraftHTTPApproveRejectBodyValidationAndLimits(t *testing.T) {
 		}
 	}
 
-	// Empty JSON object {} must succeed and approve the still-pending draft.
 	okResp, err := client.Post(ts.URL+"/api/v1/drafts/"+draft.DraftID+"/approve", "application/json", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatalf("valid {} POST failed: %v", err)
@@ -398,7 +390,6 @@ func TestConcurrentCLIIngestDoesNotDeleteInFlightServerUpload(t *testing.T) {
 		t.Fatalf("ingest.NewService: %v", err)
 	}
 
-	// 1. Server stages an in-flight upload into archive/.tmp/.
 	serverPayload := []byte("RIFF-in-flight-server-upload-payload")
 	serverHash := sha256.Sum256(serverPayload)
 	staged, err := serverIngest.StageStream(bytes.NewReader(serverPayload), "server.wav")
@@ -407,7 +398,6 @@ func TestConcurrentCLIIngestDoesNotDeleteInFlightServerUpload(t *testing.T) {
 	}
 	t.Cleanup(staged.Cleanup)
 
-	// 2. Concurrent local `heard ingest --json` CLI runs against the SAME dataDir.
 	cliAudioPath := filepath.Join(dataDir, "cli-other.wav")
 	cliPayload := []byte("RIFF-cli-concurrent-ingest-payload")
 	if err := os.WriteFile(cliAudioPath, cliPayload, 0o600); err != nil {
@@ -431,7 +421,6 @@ func TestConcurrentCLIIngestDoesNotDeleteInFlightServerUpload(t *testing.T) {
 		t.Fatalf("concurrent CLI ingest failed: %v (stderr=%s)", err, stderr.String())
 	}
 
-	// 3. Server's staged temp file MUST still exist and finish IngestStaged cleanly!
 	if _, err := os.Stat(staged.TempPath); err != nil {
 		t.Fatalf("CLI ingest deleted server's in-flight staged file %s: %v", staged.TempPath, err)
 	}

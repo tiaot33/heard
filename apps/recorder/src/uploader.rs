@@ -554,7 +554,6 @@ mod tests {
 
         let mut limited = reader.take(content_length);
 
-        // Read first boundary + meta part headers + meta payload + audio part headers (small prefix).
         let first_delim = format!("--{boundary}\r\n");
         let mid_delim = format!("\r\n--{boundary}\r\n");
         let end_delim = format!("\r\n--{boundary}--\r\n");
@@ -578,8 +577,6 @@ mod tests {
         let mid_pos = find_subslice(&prefix_buf, mid_delim.as_bytes()).expect("mid boundary");
         let meta_json = prefix_buf[meta_hdr_end..mid_pos].to_vec();
 
-        // Stream the audio part directly into SHA-256 without buffering the file in RAM!
-        // Keep a tiny rolling tail window of `end_delim.len()` bytes so we exclude the closing boundary.
         let suffix_len = end_delim.len();
         let mut hasher = Sha256::new();
         let mut audio_bytes = 0u64;
@@ -671,7 +668,6 @@ mod tests {
         let outbox = Outbox::new(data_dir.clone());
         let sid = seed_small_outbox_session(&data_dir, "zoom");
 
-        // 1. Offline / refused port queues with backoff and preserves outbox entry.
         let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let dead_url = format!("http://{}", closed_listener.local_addr().unwrap());
         drop(closed_listener);
@@ -693,11 +689,9 @@ mod tests {
         assert!(entry.state.next_retry_at.is_some());
         let expected_sha = entry.meta.sha256.clone();
 
-        // Backoff is respected when ignore_backoff = false.
         let report_skipped = offline_uploader.flush_outbox(&outbox, false).unwrap();
         assert_eq!(report_skipped.attempted, 0);
 
-        // 2. Mock server returns 503 -> 401 -> 201 Created, then second session gets 200 OK deduplicated.
         let (server_url, received, server_handle) = spawn_mock_server(vec![
             MockServerResponse {
                 status_line: "503 Service Unavailable",
@@ -725,12 +719,10 @@ mod tests {
         cfg.base_backoff = Duration::from_secs(5);
         let uploader = Uploader::new(cfg).unwrap();
 
-        // 503 -> retryable
         let r503 = uploader.flush_outbox(&outbox, true).unwrap();
         assert_eq!(r503.retryable_failed, 1);
         assert_eq!(r503.remaining_pending, 1);
 
-        // 401 -> retryable with clear auth message (not permanent!)
         let r401 = uploader.flush_outbox(&outbox, true).unwrap();
         assert_eq!(r401.retryable_failed, 1);
         let e401 = outbox.list().unwrap().pop().unwrap();
@@ -743,21 +735,18 @@ mod tests {
                 .contains("authentication error")
         );
 
-        // 201 -> success and outbox cleaned up!
         let r201 = uploader.flush_outbox(&outbox, true).unwrap();
         assert_eq!(r201.uploaded, 1);
         assert_eq!(r201.deduplicated, 0);
         assert_eq!(r201.remaining_pending, 0);
         assert!(outbox.list().unwrap().is_empty());
 
-        // Seed second session -> 200 OK deduplicated cleans up outbox cleanly!
         let _sid2 = seed_small_outbox_session(&data_dir, "feishu");
         let r200 = uploader.flush_outbox(&outbox, true).unwrap();
         assert_eq!(r200.uploaded, 1);
         assert_eq!(r200.deduplicated, 1);
         assert!(outbox.list().unwrap().is_empty());
 
-        // Seed third session -> 422 marks failed_permanent without spinning!
         let _sid3 = seed_small_outbox_session(&data_dir, "teams");
         let r422 = uploader.flush_outbox(&outbox, true).unwrap();
         assert_eq!(r422.permanent_failed, 1);
@@ -765,7 +754,6 @@ mod tests {
         let summary = outbox.summary().unwrap();
         assert_eq!(summary.failed_permanent, 1);
         assert_eq!(summary.pending, 0);
-        // Subsequent flush skips failed_permanent without sending HTTP request.
         let r_after = uploader.flush_outbox(&outbox, true).unwrap();
         assert_eq!(r_after.attempted, 0);
 
@@ -792,11 +780,10 @@ mod tests {
         let entry_dir = outbox.root().join(&session_id);
         fs::create_dir_all(&entry_dir).unwrap();
 
-        // Synthesize a full 30-minute 48 kHz stereo 16-bit WAV (~345.6 MB) using a fixed 64 KiB buffer.
         let sample_rate = 48_000u32;
         let duration_secs = 30u64 * 60;
-        let total_frames = u64::from(sample_rate) * duration_secs; // 86,400,000 frames
-        let data_bytes = total_frames * 4; // 345,600,000 bytes (~329.6 MiB)
+        let total_frames = u64::from(sample_rate) * duration_secs;
+        let data_bytes = total_frames * 4;
         let audio_path = entry_dir.join("audio.wav");
 
         let mut hasher = Sha256::new();
@@ -806,7 +793,6 @@ mod tests {
             hasher.update(header);
             f.write_all(&header).unwrap();
 
-            // Deterministic 64 KiB pattern buffer (constant RAM).
             let mut pattern = vec![0u8; 64 * 1024];
             for (idx, chunk) in pattern.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let l = ((idx % 1024) as i16).wrapping_mul(17);
@@ -889,7 +875,6 @@ mod tests {
         let outbox = Outbox::new(data_dir.clone());
         let sid = seed_small_outbox_session(&data_dir, "zoom");
 
-        // Server delays response briefly while a second concurrent flusher tries to upload the same session.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let request_count = Arc::new(AtomicUsize::new(0));
@@ -924,7 +909,6 @@ mod tests {
         let outbox1 = outbox.clone();
         let t1 = thread::spawn(move || uploader1.flush_outbox(&outbox1, true));
 
-        // Wait until flusher 1 is actively holding the lock mid-upload, then launch flusher 2.
         server_started_tx.wait();
         let r2 = uploader2.flush_outbox(&outbox, true).unwrap();
         let r1 = t1.join().unwrap().unwrap();
@@ -995,7 +979,6 @@ mod tests {
         let data_dir = temp_dir("415-and-desktop-meta");
         let outbox = Outbox::new(data_dir.clone());
 
-        // 1. HTTP 415 -> failed_permanent, audio kept, no further retries.
         let sid_415 = seed_small_outbox_session(&data_dir, "zoom");
         let (server_url, received, server_handle) = spawn_mock_server(vec![MockServerResponse {
             status_line: "415 Unsupported Media Type",
@@ -1006,14 +989,11 @@ mod tests {
         assert_eq!(r1.permanent_failed, 1);
         assert_eq!(r1.remaining_pending, 0);
         assert!(outbox.root().join(&sid_415).join("audio.wav").is_file());
-        // Manual retry does not resend failed_permanent.
         let r2 = uploader.flush_outbox(&outbox, true).unwrap();
         assert_eq!(r2.attempted, 0);
         server_handle.join().unwrap();
         assert_eq!(received.lock().unwrap().len(), 1);
 
-        // 2. Corrupted desktop outbox invariants (chunk_index=3, is_final_chunk=false, mono_mixed)
-        // must be marked failed_permanent locally WITHOUT touching HTTP or deleting audio.
         for (idx, field, val) in [
             (1, "chunk_index", serde_json::json!(3)),
             (2, "is_final_chunk", serde_json::json!(false)),
@@ -1054,7 +1034,6 @@ mod tests {
         let entry_dir = outbox.root().join(&sid);
         fs::create_dir_all(&entry_dir).unwrap();
 
-        // Create a 4 MiB valid WAV so naive body writes without Expect: 100-continue would hit EPIPE.
         let sample_rate = 48_000u32;
         let data_bytes = 4 * 1024 * 1024u32;
         let audio_path = entry_dir.join("audio.wav");
@@ -1095,7 +1074,6 @@ mod tests {
         )
         .unwrap();
 
-        // Server rejects strictly on headers (never reads body!) with 401 then 413, just like Go apps/server.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server_handle = thread::spawn(move || {
@@ -1127,7 +1105,6 @@ mod tests {
         let uploader =
             Uploader::new(UploaderConfig::new(format!("http://{addr}"), "wrong-token")).unwrap();
 
-        // First: early 401 -> retryable auth error (NOT Broken pipe!).
         let r401 = uploader.flush_outbox(&outbox, true).unwrap();
         assert_eq!(r401.retryable_failed, 1);
         let e401 = outbox.list().unwrap().pop().unwrap();
@@ -1138,7 +1115,6 @@ mod tests {
             "expected HTTP 401 auth error, got: {err401}"
         );
 
-        // Second: early 413 -> permanent error (NOT Broken pipe!).
         let r413 = uploader.flush_outbox(&outbox, true).unwrap();
         assert_eq!(r413.permanent_failed, 1);
         let e413 = outbox.list().unwrap().pop().unwrap();
@@ -1160,7 +1136,6 @@ mod tests {
         let outbox = Outbox::new(data_dir.clone());
         let _sid = seed_small_outbox_session(&data_dir, "teams");
 
-        // Server reads headers (ignoring Expect: 100-continue), reads body directly, responds 201.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server_handle = thread::spawn(move || {
@@ -1221,7 +1196,6 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let _upload = parse_streaming_multipart_request(&mut stream).unwrap();
             requests_bg.fetch_add(1, Ordering::SeqCst);
-            // Simulate SIGTERM arriving while upload #1 is in flight.
             stop_bg.store(true, Ordering::Release);
             let body = r#"{"session_id":"s1","job_id":"j1","deduplicated":false,"status":"queued"}"#;
             let resp = format!(
@@ -1270,7 +1244,6 @@ mod tests {
         let report = uploader.flush_outbox(&outbox, true).unwrap();
         server_handle.join().unwrap();
 
-        // Restore permissions before assertions & cleanup.
         fs::set_permissions(&bad_audio, fs::Permissions::from_mode(0o644)).unwrap();
 
         assert_eq!(report.uploaded, 1);
