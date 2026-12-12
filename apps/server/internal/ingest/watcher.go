@@ -10,10 +10,12 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 	"uuid"
@@ -71,6 +73,7 @@ type Watcher struct {
 	svc           *Service
 	logger        *slog.Logger
 	location      *time.Location
+	pollMu        sync.Mutex
 	seen          map[string]fileSnapshot
 }
 
@@ -112,6 +115,15 @@ func NewWatcher(inboxDir string, pollInterval time.Duration, svc *Service, logge
 	}, nil
 }
 
+func (w *Watcher) SetLocation(loc *time.Location) {
+	w.pollMu.Lock()
+	defer w.pollMu.Unlock()
+	if loc == nil {
+		loc = time.Local
+	}
+	w.location = loc
+}
+
 func (w *Watcher) Run(ctx context.Context) {
 	ticker := time.NewTicker(w.pollInterval)
 	defer ticker.Stop()
@@ -128,6 +140,9 @@ func (w *Watcher) Run(ctx context.Context) {
 }
 
 func (w *Watcher) PollOnce(ctx context.Context) {
+	w.pollMu.Lock()
+	defer w.pollMu.Unlock()
+
 	root, err := os.OpenRoot(w.inboxDir)
 	if err != nil {
 		w.logger.Error("open inbox root failed", "dir", w.inboxDir, "err", err)
@@ -152,6 +167,7 @@ func (w *Watcher) PollOnce(ctx context.Context) {
 
 func (w *Watcher) scanProfile(ctx context.Context, root *os.Root, profile inboxSourceProfile, present map[string]struct{}) {
 	scanRoot := root
+	var srcDirInfo os.FileInfo
 	if profile.subdir != "" {
 		subInfo, err := root.Lstat(profile.subdir)
 		if err != nil {
@@ -171,6 +187,11 @@ func (w *Watcher) scanProfile(ctx context.Context, root *os.Root, profile inboxS
 		}
 		defer subRoot.Close()
 		scanRoot = subRoot
+		srcDirInfo = subInfo
+	} else {
+		if rootInfo, err := root.Lstat("."); err == nil {
+			srcDirInfo = rootInfo
+		}
 	}
 
 	entries, err := readRootDirEntries(scanRoot)
@@ -239,7 +260,7 @@ func (w *Watcher) scanProfile(ctx context.Context, root *os.Root, profile inboxS
 			continue
 		}
 
-		w.processFile(ctx, root, profile, name, sidecarName, scStyle)
+		w.processFile(ctx, root, profile, srcDirInfo, name, info, sidecarName, scInfo, scStyle)
 		delete(w.seen, relKey)
 	}
 }
@@ -321,11 +342,29 @@ func sidecarMatchesAudio(root *os.Root, audioName, sidecarName string) bool {
 	return meta.Codec != "" && extCodec != "" && meta.Codec == extCodec
 }
 
-func (w *Watcher) processFile(ctx context.Context, root *os.Root, profile inboxSourceProfile, audioBaseName, sidecarBaseName string, scStyle sidecarStyle) {
+func (w *Watcher) processFile(
+	ctx context.Context,
+	root *os.Root,
+	profile inboxSourceProfile,
+	srcDirInfo os.FileInfo,
+	audioBaseName string,
+	expectedAudioInfo os.FileInfo,
+	sidecarBaseName string,
+	expectedSidecarInfo os.FileInfo,
+	scStyle sidecarStyle,
+) {
+	if _, err := validateRealDirPath(root, ".processing"); err != nil {
+		w.logger.Error("inbox .processing directory invalid", "err", err)
+		return
+	}
 	if profile.subdir != "" {
 		subInfo, err := root.Lstat(profile.subdir)
 		if err != nil || !isRealDirectory(subInfo) {
 			w.logger.Warn("inbox source subdir changed or became non-directory; skipping", "subdir", profile.subdir)
+			return
+		}
+		if srcDirInfo != nil && !os.SameFile(srcDirInfo, subInfo) {
+			w.logger.Warn("inbox source subdir was rotated since scan; deferring to next poll", "subdir", profile.subdir)
 			return
 		}
 	}
@@ -349,7 +388,12 @@ func (w *Watcher) processFile(ctx context.Context, root *os.Root, profile inboxS
 	claimedInfo, err := root.Lstat(claimedAudio)
 	if err != nil || !claimedInfo.Mode().IsRegular() {
 		w.logger.Warn("claimed inbox audio is not a regular file; restoring", "file", relAudio)
-		restoreIfAbsent(root, claimedAudio, relAudio)
+		w.restorePair(root, profile.subdir, claimedAudio, "", audioBaseName, sidecarNone)
+		return
+	}
+	if !matchesExpectedFile(expectedAudioInfo, claimedInfo) || isIncompleteRootWAV(root, claimedAudio) {
+		w.logger.Warn("claimed inbox audio changed or incomplete; restoring", "file", relAudio)
+		w.restorePair(root, profile.subdir, claimedAudio, "", audioBaseName, sidecarNone)
 		return
 	}
 
@@ -357,64 +401,85 @@ func (w *Watcher) processFile(ctx context.Context, root *os.Root, profile inboxS
 	if relSidecar != "" {
 		claimedSidecar = path.Join(".processing", claimID+sidecarExtSuffix)
 		if err := root.Rename(relSidecar, claimedSidecar); err != nil {
-			restoreIfAbsent(root, claimedAudio, relAudio)
+			w.restorePair(root, profile.subdir, claimedAudio, "", audioBaseName, sidecarNone)
 			return
 		}
 		scInfo, err := root.Lstat(claimedSidecar)
-		if err != nil || !scInfo.Mode().IsRegular() {
-			w.logger.Warn("claimed inbox sidecar is not a regular file; restoring", "sidecar", relSidecar)
-			restoreIfAbsent(root, claimedAudio, relAudio)
-			restoreIfAbsent(root, claimedSidecar, relSidecar)
+		if err != nil || !scInfo.Mode().IsRegular() || !matchesExpectedFile(expectedSidecarInfo, scInfo) {
+			w.logger.Warn("claimed inbox sidecar changed or is not a regular file; restoring", "sidecar", relSidecar)
+			w.restorePair(root, profile.subdir, claimedAudio, claimedSidecar, audioBaseName, scStyle)
 			return
 		}
-	}
-
-	var meta Meta
-	if claimedSidecar != "" {
-		raw, readErr := readRegularRootFile(root, claimedSidecar, maxSidecarReadBytes+1)
-		if readErr != nil {
-			w.logger.Warn("failed reading claimed sidecar meta", "file", relAudio, "sidecar", relSidecar, "err", readErr)
-			restorePair(root, claimedAudio, claimedSidecar, relAudio, relSidecar)
-			return
-		}
-		if int64(len(raw)) > maxSidecarReadBytes {
-			err = validationErrorf("sidecar meta exceeds 1 MiB limit")
-		} else {
-			meta, err = ParseAndValidateMeta(raw)
-		}
-	} else {
-		claimedDiskPath := filepath.Join(w.inboxDir, filepath.FromSlash(claimedAudio))
-		meta, err = buildAutoMeta(ctx, claimedDiskPath, audioBaseName, claimedInfo, profile, w.location)
-	}
-
-	if err != nil {
-		if _, isVal := errors.AsType[*ValidationError](err); isVal {
-			w.logger.Warn("inbox file failed validation; moving to .failed", "file", relAudio, "err", err)
-			w.movePairToDir(root, profile.subdir, claimedAudio, claimedSidecar, audioBaseName, relAudio, relSidecar, scStyle, ".failed")
-			return
-		}
-		w.logger.Error("inbox file meta preparation failed", "file", relAudio, "err", err)
-		restorePair(root, claimedAudio, claimedSidecar, relAudio, relSidecar)
-		return
 	}
 
 	f, err := root.Open(claimedAudio)
 	if err != nil {
 		w.logger.Error("open claimed inbox audio failed", "file", relAudio, "err", err)
-		restorePair(root, claimedAudio, claimedSidecar, relAudio, relSidecar)
+		w.restorePair(root, profile.subdir, claimedAudio, claimedSidecar, audioBaseName, scStyle)
 		return
 	}
-	res, ingestErr := w.svc.IngestStream(ctx, meta, audioBaseName, f)
+	fi, statErr := f.Stat()
+	if statErr != nil || !fi.Mode().IsRegular() || !os.SameFile(claimedInfo, fi) {
+		_ = f.Close()
+		w.logger.Warn("opened claimed inbox audio identity mismatch; restoring", "file", relAudio)
+		w.restorePair(root, profile.subdir, claimedAudio, claimedSidecar, audioBaseName, scStyle)
+		return
+	}
+	staged, stageErr := w.svc.StageStream(f, audioBaseName)
 	_ = f.Close()
+	if stageErr != nil {
+		w.logger.Error("stage claimed inbox audio failed", "file", relAudio, "err", stageErr)
+		w.restorePair(root, profile.subdir, claimedAudio, claimedSidecar, audioBaseName, scStyle)
+		return
+	}
+	defer staged.Cleanup()
 
+	var (
+		meta    Meta
+		metaErr error
+	)
+	if claimedSidecar != "" {
+		raw, readErr := readRegularRootFile(root, claimedSidecar, maxSidecarReadBytes+1)
+		if readErr != nil {
+			w.logger.Warn("failed reading claimed sidecar meta", "file", relAudio, "sidecar", relSidecar, "err", readErr)
+			w.restorePair(root, profile.subdir, claimedAudio, claimedSidecar, audioBaseName, scStyle)
+			return
+		}
+		if int64(len(raw)) > maxSidecarReadBytes {
+			metaErr = validationErrorf("sidecar meta exceeds 1 MiB limit")
+		} else {
+			meta, metaErr = ParseAndValidateMeta(raw)
+		}
+	} else {
+		var incompleteWAV bool
+		meta, incompleteWAV, metaErr = buildAutoMetaFromStaged(ctx, staged, audioBaseName, claimedInfo, profile, w.location)
+		if incompleteWAV {
+			w.logger.Warn("staged inbox WAV is incomplete; restoring for retry", "file", relAudio)
+			w.restorePair(root, profile.subdir, claimedAudio, claimedSidecar, audioBaseName, scStyle)
+			return
+		}
+	}
+
+	if metaErr != nil {
+		if _, isVal := errors.AsType[*ValidationError](metaErr); isVal {
+			w.logger.Warn("inbox file failed validation; moving to .failed", "file", relAudio, "err", metaErr)
+			w.movePairToDir(root, profile.subdir, srcDirInfo, claimedAudio, claimedSidecar, audioBaseName, scStyle, ".failed")
+			return
+		}
+		w.logger.Error("inbox file meta preparation failed", "file", relAudio, "err", metaErr)
+		w.restorePair(root, profile.subdir, claimedAudio, claimedSidecar, audioBaseName, scStyle)
+		return
+	}
+
+	res, ingestErr := w.svc.IngestStaged(ctx, meta, staged)
 	if ingestErr != nil {
 		if _, isVal := errors.AsType[*ValidationError](ingestErr); isVal {
 			w.logger.Warn("inbox file rejected during ingest; moving to .failed", "file", relAudio, "err", ingestErr)
-			w.movePairToDir(root, profile.subdir, claimedAudio, claimedSidecar, audioBaseName, relAudio, relSidecar, scStyle, ".failed")
+			w.movePairToDir(root, profile.subdir, srcDirInfo, claimedAudio, claimedSidecar, audioBaseName, scStyle, ".failed")
 			return
 		}
 		w.logger.Error("inbox file ingest failed (will retry)", "file", relAudio, "err", ingestErr)
-		restorePair(root, claimedAudio, claimedSidecar, relAudio, relSidecar)
+		w.restorePair(root, profile.subdir, claimedAudio, claimedSidecar, audioBaseName, scStyle)
 		return
 	}
 
@@ -427,36 +492,87 @@ func (w *Watcher) processFile(ctx context.Context, root *os.Root, profile inboxS
 		"role", res.Role,
 		"deduplicated", res.Deduplicated,
 	)
-	w.movePairToDir(root, profile.subdir, claimedAudio, claimedSidecar, audioBaseName, relAudio, relSidecar, scStyle, ".processed")
+	w.movePairToDir(root, profile.subdir, srcDirInfo, claimedAudio, claimedSidecar, audioBaseName, scStyle, ".processed")
 }
 
-func (w *Watcher) movePairToDir(root *os.Root, subdir, claimedAudio, claimedSidecar, origAudioBase, origAudioRel, origSidecarRel string, scStyle sidecarStyle, targetSubdir string) {
+func matchesExpectedFile(expected, actual os.FileInfo) bool {
+	if expected == nil || actual == nil {
+		return true
+	}
+	return os.SameFile(expected, actual) &&
+		actual.Size() == expected.Size() &&
+		actual.ModTime().Equal(expected.ModTime())
+}
+
+func validateRealDirPath(root *os.Root, relDir string) (os.FileInfo, error) {
+	parts := strings.Split(path.Clean(relDir), "/")
+	var (
+		cur  string
+		info os.FileInfo
+	)
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = joinSubdir(cur, part)
+		fi, err := root.Lstat(cur)
+		if err != nil {
+			return nil, err
+		}
+		if !isRealDirectory(fi) {
+			return nil, fmt.Errorf("%s is not a real directory (mode=%s)", cur, fi.Mode())
+		}
+		info = fi
+	}
+	if info == nil {
+		return root.Lstat(".")
+	}
+	return info, nil
+}
+
+func (w *Watcher) movePairToDir(root *os.Root, subdir string, srcDirInfo os.FileInfo, claimedAudio, claimedSidecar, origAudioBase string, scStyle sidecarStyle, targetSubdir string) {
+	// Validate top-level targetSubdir (.processed or .failed) is a real directory, not an internal symlink.
+	// Never restore an already-ingested or permanently rejected file back into the source inbox on invalid destination.
+	destInfo, err := validateRealDirPath(root, targetSubdir)
+	if err != nil {
+		w.logger.Error("inbox destination root dir invalid; leaving file in .processing", "dir", targetSubdir, "err", err)
+		return
+	}
+
 	destDir := targetSubdir
 	if subdir != "" {
 		destDir = path.Join(targetSubdir, subdir)
-		if info, err := root.Lstat(destDir); err == nil {
+		if info, statErr := root.Lstat(destDir); statErr == nil {
 			if !isRealDirectory(info) {
-				w.logger.Error("inbox destination subdir is not a directory", "dir", destDir)
-				restorePair(root, claimedAudio, claimedSidecar, origAudioRel, origSidecarRel)
+				w.logger.Error("inbox destination subdir is not a directory; leaving file in .processing", "dir", destDir)
 				return
 			}
-		} else if errors.Is(err, os.ErrNotExist) {
+			destInfo = info
+		} else if errors.Is(statErr, os.ErrNotExist) {
 			if mkErr := root.Mkdir(destDir, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-				w.logger.Error("create inbox destination subdir failed", "dir", destDir, "err", mkErr)
-				restorePair(root, claimedAudio, claimedSidecar, origAudioRel, origSidecarRel)
+				w.logger.Error("create inbox destination subdir failed; leaving file in .processing", "dir", destDir, "err", mkErr)
 				return
 			}
+			info, verifyErr := validateRealDirPath(root, destDir)
+			if verifyErr != nil {
+				w.logger.Error("verify created inbox destination subdir failed; leaving file in .processing", "dir", destDir, "err", verifyErr)
+				return
+			}
+			destInfo = info
 		} else {
-			w.logger.Error("stat inbox destination subdir failed", "dir", destDir, "err", err)
-			restorePair(root, claimedAudio, claimedSidecar, origAudioRel, origSidecarRel)
+			w.logger.Error("stat inbox destination subdir failed; leaving file in .processing", "dir", destDir, "err", statErr)
 			return
 		}
+	}
+
+	if srcDirInfo != nil && destInfo != nil && os.SameFile(srcDirInfo, destInfo) {
+		w.logger.Error("refusing to move inbox file back into source directory", "src_subdir", subdir, "dst", destDir)
+		return
 	}
 
 	dstAudio, dstSidecar := planPairDestinations(root, destDir, origAudioBase, scStyle)
 	if err := root.Rename(claimedAudio, dstAudio); err != nil {
 		w.logger.Error("failed moving inbox audio", "src", claimedAudio, "dst", dstAudio, "err", err)
-		restorePair(root, claimedAudio, claimedSidecar, origAudioRel, origSidecarRel)
 		return
 	}
 	if claimedSidecar != "" && dstSidecar != "" {
@@ -512,35 +628,53 @@ func rootExists(root *os.Root, name string) bool {
 	return err == nil
 }
 
-func restorePair(root *os.Root, claimedAudio, claimedSidecar, origAudioName, origSidecarName string) {
-	restoreIfAbsent(root, claimedAudio, origAudioName)
-	if claimedSidecar != "" && origSidecarName != "" {
-		restoreIfAbsent(root, claimedSidecar, origSidecarName)
-	}
-}
-
-func restoreIfAbsent(root *os.Root, claimedRel, origRel string) {
-	dir, base := path.Split(origRel)
-	dir = strings.TrimSuffix(dir, "/")
-	if dir != "" {
-		info, err := root.Lstat(dir)
+func (w *Watcher) restorePair(root *os.Root, subdir, claimedAudio, claimedSidecar, origAudioBase string, scStyle sidecarStyle) {
+	if subdir != "" {
+		info, err := root.Lstat(subdir)
+		if errors.Is(err, os.ErrNotExist) {
+			// Recreate transiently removed source subdir safely (never overwrites symlinks).
+			if mkErr := root.Mkdir(subdir, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+				w.logger.Error("recreate vanished inbox subdir failed during restore", "subdir", subdir, "err", mkErr)
+				return
+			}
+			info, err = root.Lstat(subdir)
+		}
 		if err != nil || !isRealDirectory(info) {
+			w.logger.Error("cannot restore into non-directory inbox subdir", "subdir", subdir, "err", err)
 			return
 		}
 	}
-	if err := root.Link(claimedRel, origRel); err == nil {
-		_ = root.Remove(claimedRel)
+
+	if claimedSidecar == "" || scStyle == sidecarNone {
+		for range 8 {
+			dstAudio, _ := planPairDestinations(root, subdir, origAudioBase, sidecarNone)
+			if err := root.Link(claimedAudio, dstAudio); err == nil {
+				_ = root.Remove(claimedAudio)
+				return
+			}
+		}
+		w.logger.Error("failed restoring claimed inbox audio", "subdir", subdir, "file", origAudioBase)
 		return
 	}
-	ext := filepath.Ext(base)
-	stem := strings.TrimSuffix(base, ext)
-	id := uuid.NewV7().String()
-	suffix := "-" + id[len(id)-8:]
-	maxStem := max(1, posixNameMax-len(suffix)-len(ext)-len(sidecarExtSuffix))
-	fallback := joinSubdir(dir, truncateUTF8(stem, maxStem)+suffix+ext)
-	if err := root.Link(claimedRel, fallback); err == nil {
-		_ = root.Remove(claimedRel)
+
+	// Restore sidecar first, then audio under a shared collision-free stem so pairs never split across a new file.
+	for range 8 {
+		dstAudio, dstSidecar := planPairDestinations(root, subdir, origAudioBase, scStyle)
+		if dstSidecar == "" {
+			break
+		}
+		if err := root.Link(claimedSidecar, dstSidecar); err != nil {
+			continue
+		}
+		if err := root.Link(claimedAudio, dstAudio); err != nil {
+			_ = root.Remove(dstSidecar)
+			continue
+		}
+		_ = root.Remove(claimedAudio)
+		_ = root.Remove(claimedSidecar)
+		return
 	}
+	w.logger.Error("failed restoring claimed inbox pair", "subdir", subdir, "file", origAudioBase)
 }
 
 func truncateUTF8(s string, maxBytes int) string {
@@ -621,20 +755,15 @@ func shouldIgnoreInboxFile(name string) bool {
 	return !supported
 }
 
-func buildAutoMeta(ctx context.Context, audioPath, originalName string, info os.FileInfo, profile inboxSourceProfile, loc *time.Location) (Meta, error) {
-	if info.Size() <= 0 {
-		return Meta{}, validationErrorf("inbox audio file is empty")
-	}
-
-	hash, err := hashFileSHA256(audioPath)
-	if err != nil {
-		return Meta{}, err
+func buildAutoMetaFromStaged(ctx context.Context, staged *StagedFile, originalName string, info os.FileInfo, profile inboxSourceProfile, loc *time.Location) (Meta, bool, error) {
+	if staged.ByteSize <= 0 {
+		return Meta{}, false, validationErrorf("inbox audio file is empty")
 	}
 
 	ext := strings.ToLower(filepath.Ext(originalName))
 	codec, ok := allowedExtensions[ext]
 	if !ok {
-		return Meta{}, validationErrorf("unsupported audio extension %q", ext)
+		return Meta{}, false, validationErrorf("unsupported audio extension %q", ext)
 	}
 
 	channelLayout := "mono_mixed"
@@ -644,7 +773,23 @@ func buildAutoMeta(ctx context.Context, audioPath, originalName string, info os.
 		creationTime  *time.Time
 	)
 
-	if probe, err := ProbeAudio(ctx, audioPath); err == nil {
+	probe, probeErr := ProbeAudio(ctx, staged.TempPath)
+	if probe.Incomplete {
+		return Meta{}, true, nil
+	}
+	if probeErr != nil && !errors.Is(probeErr, exec.ErrNotFound) && ctx.Err() == nil {
+		// One bounded retry on transient probe failure so all auto-meta fields stay mutually consistent.
+		if retryProbe, retryErr := ProbeAudio(ctx, staged.TempPath); retryErr == nil {
+			probe = retryProbe
+			probeErr = nil
+		} else if retryProbe.Incomplete {
+			return Meta{}, true, nil
+		}
+	}
+	if probeErr == nil {
+		if probe.Incomplete {
+			return Meta{}, true, nil
+		}
 		if probe.Channels >= 2 {
 			channelLayout = "stereo_mixed"
 		}
@@ -702,8 +847,8 @@ func buildAutoMeta(ctx context.Context, audioPath, originalName string, info os.
 		StartedAt:     startTime.Format(time.RFC3339Nano),
 		EndedAt:       endedAt,
 		DurationMs:    durationPtr,
-		SHA256:        hash,
-	}, nil
+		SHA256:        staged.SHA256,
+	}, false, nil
 }
 
 func hashFileSHA256(path string) (string, error) {

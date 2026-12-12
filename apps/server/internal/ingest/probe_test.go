@@ -495,10 +495,40 @@ func TestPerfInbox20FilesPollOnce(t *testing.T) {
 	// First poll records initial snapshots; second poll probes and ingests all 20 files.
 	watcher.PollOnce(ctx)
 
+	// Measure per-file direct probe bound on a representative M4A and track peak RSS during PollOnce.
+	probeStart := time.Now()
+	if _, err := ProbeAudio(ctx, filepath.Join(plaudDir, "plaud_00.m4a")); err != nil {
+		t.Fatalf("direct probe sample: %v", err)
+	}
+	sampleProbeDur := time.Since(probeStart)
+
+	var peakRSSMB float64
+	rssDone := make(chan struct{})
+	rssStop := make(chan struct{})
+	go func() {
+		defer close(rssDone)
+		ticker := time.NewTicker(15 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if cur := readProcessRSSMB(t); cur > peakRSSMB {
+				peakRSSMB = cur
+			}
+			select {
+			case <-rssStop:
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+
 	start := time.Now()
 	watcher.PollOnce(ctx)
 	elapsed := time.Since(start)
-	peakRSSMB := readProcessRSSMB(t)
+	close(rssStop)
+	<-rssDone
+	if finalRSS := readProcessRSSMB(t); finalRSS > peakRSSMB {
+		peakRSSMB = finalRSS
+	}
 
 	var assetCount int
 	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM audio_assets`).Scan(&assetCount); err != nil {
@@ -509,9 +539,12 @@ func TestPerfInbox20FilesPollOnce(t *testing.T) {
 	}
 
 	perFile := elapsed / totalFiles
-	t.Logf("inbox 20-file PollOnce: total=%v per_file=%v rss=%.2fMB (race=%v)", elapsed, perFile, peakRSSMB, raceDetectorEnabled)
+	t.Logf("inbox 20-file PollOnce: total=%v per_file=%v sample_probe=%v peak_rss=%.2fMB (race=%v)", elapsed, perFile, sampleProbeDur, peakRSSMB, raceDetectorEnabled)
 
 	if !raceDetectorEnabled {
+		if sampleProbeDur > 5*time.Second {
+			t.Fatalf("single-file probe latency %v exceeded 5s gate", sampleProbeDur)
+		}
 		if perFile > 5*time.Second {
 			t.Fatalf("per-file probe+ingest latency %v exceeded 5s gate", perFile)
 		}

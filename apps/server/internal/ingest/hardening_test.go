@@ -1063,5 +1063,193 @@ func TestWatcherSubdirAutoTaggingTimestampPriorityAndSymlinkRejection(t *testing
 		if _, err := ParseAndValidateMeta([]byte(invalidJSON)); err == nil {
 			t.Fatalf("expected error when external_id is set without external_source")
 		}
+		whitespaceSourceJSON := `{"schema_version":"1.0","source_type":"offline_bean","channel_layout":"mono_mixed","started_at":"2026-12-12T08:00:00Z","sha256":"` + hash + `","external_source":"   ","external_id":"rec-42"}`
+		if _, err := ParseAndValidateMeta([]byte(whitespaceSourceJSON)); err == nil {
+			t.Fatalf("expected error when external_source is whitespace-only with external_id")
+		}
 	})
+
+	t.Run("subdir_rotation_mid_poll_does_not_ingest_truncated_replacement", func(t *testing.T) {
+		store, svc, dataDir := newTestEnv(t)
+		inboxDir := filepath.Join(dataDir, "inbox")
+		plaudDir := filepath.Join(inboxDir, "plaud")
+		if err := os.MkdirAll(plaudDir, 0o755); err != nil {
+			t.Fatalf("mkdir plaud: %v", err)
+		}
+		wavA := makeTestWAV(1, 8000, 1000, 0x51)
+		wavB := makeTestWAV(1, 8000, 1000, 0x52)
+		if err := os.WriteFile(filepath.Join(plaudDir, "a.wav"), wavA, 0o644); err != nil {
+			t.Fatalf("write a.wav: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(plaudDir, "b.wav"), wavB, 0o644); err != nil {
+			t.Fatalf("write b.wav: %v", err)
+		}
+
+		var rotated atomic.Bool
+		rotateHandler := slog.NewTextHandler(io.Discard, nil)
+		logger := slog.New(&callbackLogHandler{
+			inner: rotateHandler,
+			onRecord: func(msg string) {
+				if msg == "ingested inbox audio" && rotated.CompareAndSwap(false, true) {
+					oldPlaud := filepath.Join(dataDir, "plaud-old")
+					_ = os.Rename(plaudDir, oldPlaud)
+					_ = os.MkdirAll(plaudDir, 0o755)
+					_ = os.WriteFile(filepath.Join(plaudDir, "b.wav"), wavB[:844], 0o644)
+				}
+			},
+		})
+		watcher, err := NewWatcher(inboxDir, 50*time.Millisecond, svc, logger)
+		if err != nil {
+			t.Fatalf("NewWatcher: %v", err)
+		}
+
+		watcher.PollOnce(ctx)
+		watcher.PollOnce(ctx)
+
+		var count int
+		_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM audio_assets`).Scan(&count)
+		if count != 1 {
+			t.Fatalf("assets = %d, want 1 (truncated replacement b.wav must not be ingested)", count)
+		}
+	})
+
+	t.Run("internal_processed_symlink_to_dot_does_not_loop_back", func(t *testing.T) {
+		store, svc, dataDir := newTestEnv(t)
+		inboxDir := filepath.Join(dataDir, "inbox")
+		plaudDir := filepath.Join(inboxDir, "plaud")
+		if err := os.MkdirAll(plaudDir, 0o755); err != nil {
+			t.Fatalf("mkdir plaud: %v", err)
+		}
+		watcher, err := NewWatcher(inboxDir, 50*time.Millisecond, svc, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatalf("NewWatcher: %v", err)
+		}
+
+		// Replace .processed with internal symlink pointing to "." (so .processed/plaud aliases plaud).
+		_ = os.RemoveAll(filepath.Join(inboxDir, ".processed"))
+		if err := os.Symlink(".", filepath.Join(inboxDir, ".processed")); err != nil {
+			t.Fatalf("symlink .processed -> .: %v", err)
+		}
+
+		wav := makeTestWAV(1, 8000, 1000, 0x53)
+		if err := os.WriteFile(filepath.Join(plaudDir, "loop.wav"), wav, 0o644); err != nil {
+			t.Fatalf("write loop.wav: %v", err)
+		}
+
+		watcher.PollOnce(ctx)
+		watcher.PollOnce(ctx)
+
+		var count int
+		_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM audio_assets`).Scan(&count)
+		if count != 1 {
+			t.Fatalf("assets = %d, want 1", count)
+		}
+		// Must not loop back into plaud/loop.wav via symlinked .processed.
+		if _, err := os.Stat(filepath.Join(plaudDir, "loop.wav")); err == nil {
+			t.Fatalf("loop.wav looped back into inbox/plaud via symlinked .processed")
+		}
+	})
+
+	t.Run("restore_pair_keeps_old_sidecar_paired_and_recreates_vanished_subdir", func(t *testing.T) {
+		_, svc, dataDir := newTestEnv(t)
+		inboxDir := filepath.Join(dataDir, "inbox")
+		plaudDir := filepath.Join(inboxDir, "plaud")
+		if err := os.MkdirAll(plaudDir, 0o755); err != nil {
+			t.Fatalf("mkdir plaud: %v", err)
+		}
+		watcher, err := NewWatcher(inboxDir, 50*time.Millisecond, svc, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatalf("NewWatcher: %v", err)
+		}
+		root, err := os.OpenRoot(inboxDir)
+		if err != nil {
+			t.Fatalf("OpenRoot: %v", err)
+		}
+		defer root.Close()
+
+		// Simulate claimed pair in .processing while a brand-new a.wav arrived in plaud/.
+		oldWAV := makeTestWAV(1, 8000, 1000, 0x54)
+		newWAV := makeTestWAV(1, 8000, 1000, 0x55)
+		oldMeta := []byte(`{"schema_version":"1.0","source_type":"offline_bean","channel_layout":"mono_mixed","started_at":"2026-12-12T08:00:00Z","sha256":"` + sha256Hex(oldWAV) + `"}`)
+		_ = os.WriteFile(filepath.Join(inboxDir, ".processing", "claim1.wav"), oldWAV, 0o644)
+		_ = os.WriteFile(filepath.Join(inboxDir, ".processing", "claim1.meta.json"), oldMeta, 0o644)
+		_ = os.WriteFile(filepath.Join(plaudDir, "a.wav"), newWAV, 0o644)
+
+		watcher.restorePair(root, "plaud", ".processing/claim1.wav", ".processing/claim1.meta.json", "a.wav", sidecarDirect)
+
+		// Old sidecar MUST NOT be named a.wav.meta.json (which would hijack new a.wav).
+		if _, err := os.Stat(filepath.Join(plaudDir, "a.wav.meta.json")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("old sidecar collided with new a.wav as a.wav.meta.json")
+		}
+		// Restored old audio and sidecar must exist together under a shared suffixed stem.
+		entries, _ := os.ReadDir(plaudDir)
+		var restoredAudio string
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "a-") && strings.HasSuffix(e.Name(), ".wav") {
+				restoredAudio = e.Name()
+			}
+		}
+		if restoredAudio == "" {
+			t.Fatalf("expected restored suffixed audio in plaud/, got %v", entries)
+		}
+		if _, err := os.Stat(filepath.Join(plaudDir, restoredAudio+".meta.json")); err != nil {
+			t.Fatalf("expected paired restored sidecar %s.meta.json: %v", restoredAudio, err)
+		}
+
+		// Transiently removed subdir should be safely recreated on restore (not stranded in .processing).
+		_ = os.RemoveAll(plaudDir)
+		_ = os.WriteFile(filepath.Join(inboxDir, ".processing", "claim2.wav"), oldWAV, 0o644)
+		watcher.restorePair(root, "plaud", ".processing/claim2.wav", "", "retry.wav", sidecarNone)
+		if _, err := os.Stat(filepath.Join(plaudDir, "retry.wav")); err != nil {
+			t.Fatalf("expected retry.wav restored into recreated plaud/: %v", err)
+		}
+	})
+
+	t.Run("concurrent_poll_once_is_race_free", func(t *testing.T) {
+		store, svc, dataDir := newTestEnv(t)
+		inboxDir := filepath.Join(dataDir, "inbox")
+		watcher, err := NewWatcher(inboxDir, 50*time.Millisecond, svc, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatalf("NewWatcher: %v", err)
+		}
+		for i := range 4 {
+			wav := makeTestWAV(1, 8000, 1000, byte(0x60+i))
+			_ = os.WriteFile(filepath.Join(inboxDir, fmt.Sprintf("c%d.wav", i)), wav, 0o644)
+		}
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				for range 3 {
+					watcher.PollOnce(ctx)
+				}
+			})
+		}
+		wg.Wait()
+		var count int
+		_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM audio_assets`).Scan(&count)
+		if count != 4 {
+			t.Fatalf("concurrent PollOnce ingested %d assets, want 4", count)
+		}
+	})
+}
+
+type callbackLogHandler struct {
+	inner    slog.Handler
+	onRecord func(msg string)
+}
+
+func (h *callbackLogHandler) Enabled(ctx context.Context, lvl slog.Level) bool {
+	return h.inner.Enabled(ctx, lvl)
+}
+func (h *callbackLogHandler) Handle(ctx context.Context, r slog.Record) error {
+	if h.onRecord != nil {
+		h.onRecord(r.Message)
+	}
+	return h.inner.Handle(ctx, r)
+}
+func (h *callbackLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &callbackLogHandler{inner: h.inner.WithAttrs(attrs), onRecord: h.onRecord}
+}
+func (h *callbackLogHandler) WithGroup(name string) slog.Handler {
+	return &callbackLogHandler{inner: h.inner.WithGroup(name), onRecord: h.onRecord}
 }

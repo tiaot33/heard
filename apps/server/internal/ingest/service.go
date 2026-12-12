@@ -65,6 +65,12 @@ type Result struct {
 	Status       string `json:"status"`
 }
 
+type IngestOptions struct {
+	DisableTimeOverlapMerge bool
+	PullSyncSource          string
+	PullSyncExternalID      string
+}
+
 type StagedFile struct {
 	TempPath         string
 	SHA256           string
@@ -229,7 +235,48 @@ func (s *Service) IngestStream(ctx context.Context, meta Meta, originalFilename 
 	return s.IngestStaged(ctx, meta, staged)
 }
 
+func (s *Service) Store() *db.Store {
+	return s.store
+}
+
+func (s *Service) IsAssetArchiveIntact(ctx context.Context, assetID string) (bool, error) {
+	if strings.TrimSpace(assetID) == "" {
+		return false, nil
+	}
+	var (
+		storagePath      string
+		expectedByteSize int64
+	)
+	err := s.store.Reader().QueryRowContext(ctx, `
+		SELECT storage_path, byte_size
+		FROM audio_assets
+		WHERE id = ?
+	`, assetID).Scan(&storagePath, &expectedByteSize)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("lookup asset archive %q: %w", assetID, err)
+	}
+	diskPath, err := s.diskPathForStoragePath(storagePath)
+	if err != nil {
+		return false, nil
+	}
+	info, err := os.Stat(diskPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return false, nil
+	}
+	if expectedByteSize > 0 && info.Size() != expectedByteSize {
+		return false, nil
+	}
+	return true, nil
+}
+
 func (s *Service) IngestStaged(ctx context.Context, meta Meta, staged *StagedFile) (Result, error) {
+	return s.IngestStagedWithOptions(ctx, meta, staged, IngestOptions{})
+}
+
+func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged *StagedFile, opts IngestOptions) (Result, error) {
 	if err := meta.Validate(); err != nil {
 		return Result{}, err
 	}
@@ -309,24 +356,61 @@ func (s *Service) IngestStaged(ctx context.Context, meta Meta, staged *StagedFil
 		placedNew bool
 	)
 
+	trackPullSync := strings.TrimSpace(opts.PullSyncSource) != "" && strings.TrimSpace(opts.PullSyncExternalID) != ""
+	pullSyncSource := strings.TrimSpace(opts.PullSyncSource)
+	pullSyncExternalID := opts.PullSyncExternalID
+
 	err = s.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		nowStr := s.now().UTC().Format(time.RFC3339)
+
+		if trackPullSync {
+			if existing, ok, err := s.lookupAndHealExistingPullSyncItem(ctx, tx, pullSyncSource, pullSyncExternalID, staged); err != nil {
+				return err
+			} else if ok {
+				res = existing
+				return nil
+			}
+		}
+
 		if existing, ok, err := s.lookupAndHealExistingBySHA256(ctx, tx, meta.SHA256, staged); err != nil {
 			return err
 		} else if ok {
+			if trackPullSync {
+				if err := upsertPullSyncItemTx(ctx, tx, pullSyncSource, pullSyncExternalID, existing.AssetID, existing.SessionID, meta.SHA256, nowStr); err != nil {
+					return err
+				}
+			}
 			res = existing
 			return nil
 		}
 
-		nowStr := s.now().UTC().Format(time.RFC3339)
 		assetID := uuid.NewV7().String()
 		isFinalInt := 0
 		if meta.EffectiveIsFinalChunk() {
 			isFinalInt = 1
 		}
 
-		matchedSessions, clientSessionID, err := findMatchingSessions(ctx, tx, meta.SessionClientID, startTime, endTime)
-		if err != nil {
-			return err
+		var (
+			matchedSessions []sessionRecord
+			clientSessionID string
+		)
+		if opts.DisableTimeOverlapMerge {
+			if meta.SessionClientID != "" {
+				rec, ok, qErr := querySessionByClientID(ctx, tx, meta.SessionClientID)
+				if qErr != nil {
+					return qErr
+				}
+				if ok {
+					matchedSessions = []sessionRecord{rec}
+					clientSessionID = rec.ID
+				}
+			}
+		} else {
+			var matchErr error
+			matchedSessions, clientSessionID, matchErr = findMatchingSessions(ctx, tx, meta.SessionClientID, startTime, endTime)
+			if matchErr != nil {
+				return matchErr
+			}
 		}
 
 		if len(matchedSessions) == 0 {
@@ -368,6 +452,12 @@ func (s *Service) IngestStaged(ctx context.Context, meta Meta, staged *StagedFil
 			jobID, err := insertJob(ctx, tx, sessionID, assetID, nowStr)
 			if err != nil {
 				return err
+			}
+
+			if trackPullSync {
+				if err := upsertPullSyncItemTx(ctx, tx, pullSyncSource, pullSyncExternalID, assetID, sessionID, meta.SHA256, nowStr); err != nil {
+					return err
+				}
 			}
 
 			if err := ctx.Err(); err != nil {
@@ -495,6 +585,12 @@ func (s *Service) IngestStaged(ctx context.Context, meta Meta, staged *StagedFil
 		} else {
 			jobID, jobStatus, err = lookupSessionPrimaryJob(ctx, tx, target.ID, primaryAssetID)
 			if err != nil {
+				return err
+			}
+		}
+
+		if trackPullSync {
+			if err := upsertPullSyncItemTx(ctx, tx, pullSyncSource, pullSyncExternalID, assetID, target.ID, meta.SHA256, nowStr); err != nil {
 				return err
 			}
 		}
@@ -786,6 +882,7 @@ func absorbSession(ctx context.Context, tx *sql.Tx, target *sessionRecord, other
 		`UPDATE transcript_segments SET session_id = ? WHERE session_id = ?`,
 		`UPDATE semantic_chunks SET session_id = ? WHERE session_id = ?`,
 		`UPDATE edit_drafts SET session_id = ? WHERE session_id = ?`,
+		`UPDATE pull_sync_items SET session_id = ? WHERE session_id = ?`,
 		`UPDATE OR IGNORE session_speakers SET session_id = ? WHERE session_id = ?`,
 	} {
 		if _, err := tx.ExecContext(ctx, stmt, target.ID, other.ID); err != nil {
@@ -992,6 +1089,86 @@ func insertJob(ctx context.Context, tx *sql.Tx, sessionID, assetID, nowStr strin
 		return "", fmt.Errorf("insert job: %w", err)
 	}
 	return jobID, nil
+}
+
+func upsertPullSyncItemTx(ctx context.Context, tx *sql.Tx, sourceName, externalID, assetID, sessionID, hash, createdAt string) error {
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO pull_sync_items (source_name, external_id, asset_id, session_id, sha256, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(source_name, external_id) DO UPDATE SET
+			asset_id = excluded.asset_id,
+			session_id = excluded.session_id,
+			sha256 = excluded.sha256
+		WHERE pull_sync_items.asset_id = ''
+		   OR NOT EXISTS (SELECT 1 FROM audio_assets WHERE id = pull_sync_items.asset_id)
+	`, sourceName, externalID, assetID, sessionID, hash, createdAt)
+	if err != nil {
+		return fmt.Errorf("upsert pull_sync_items (%q, %q): %w", sourceName, externalID, err)
+	}
+	return nil
+}
+
+func (s *Service) lookupAndHealExistingPullSyncItem(ctx context.Context, tx *sql.Tx, sourceName, externalID string, staged *StagedFile) (Result, bool, error) {
+	var (
+		assetID, sessionID, role string
+		primaryAssetID           string
+		storagePath              string
+		expectedSHA256           string
+		expectedByteSize         int64
+	)
+	err := tx.QueryRowContext(ctx, `
+		SELECT a.id, a.session_id, a.role, COALESCE(s.primary_asset_id, ''), a.storage_path, a.sha256, a.byte_size
+		FROM pull_sync_items p
+		JOIN audio_assets a ON a.id = p.asset_id
+		JOIN sessions s ON s.id = a.session_id
+		WHERE p.source_name = ? AND p.external_id = ?
+	`, sourceName, externalID).Scan(&assetID, &sessionID, &role, &primaryAssetID, &storagePath, &expectedSHA256, &expectedByteSize)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Result{}, false, nil
+	}
+	if err != nil {
+		return Result{}, false, fmt.Errorf("lookup existing pull sync item (%q, %q): %w", sourceName, externalID, err)
+	}
+
+	// Keep pull_sync_items.session_id synchronized with the asset's current session.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE pull_sync_items
+		SET session_id = ?
+		WHERE source_name = ? AND external_id = ? AND session_id != ?
+	`, sessionID, sourceName, externalID, sessionID); err != nil {
+		return Result{}, false, fmt.Errorf("sync pull_sync_items session_id: %w", err)
+	}
+
+	diskPath, err := s.diskPathForStoragePath(storagePath)
+	if err != nil {
+		return Result{}, false, err
+	}
+	if !isArchiveFileIntact(diskPath, expectedSHA256, expectedByteSize) {
+		if staged != nil && staged.TempPath != "" && !staged.consumed && staged.SHA256 == expectedSHA256 {
+			if err := os.MkdirAll(filepath.Dir(diskPath), 0o755); err != nil {
+				return Result{}, false, fmt.Errorf("create archive partition dir for heal: %w", err)
+			}
+			if err := os.Rename(staged.TempPath, diskPath); err != nil {
+				return Result{}, false, fmt.Errorf("heal missing pullsync archive file: %w", err)
+			}
+			staged.consumed = true
+		} else {
+			return Result{}, false, fmt.Errorf("archived audio missing or corrupt at %s", storagePath)
+		}
+	}
+
+	jobID, status, err := lookupJobForAsset(ctx, tx, sessionID, assetID, role, primaryAssetID)
+	if err != nil {
+		return Result{}, false, err
+	}
+	return Result{
+		JobID:        jobID,
+		SessionID:    sessionID,
+		AssetID:      assetID,
+		Role:         role,
+		Deduplicated: true,
+		Status:       status,
+	}, true, nil
 }
 
 func (s *Service) lookupAndHealExistingBySHA256(ctx context.Context, tx *sql.Tx, hash string, staged *StagedFile) (Result, bool, error) {
