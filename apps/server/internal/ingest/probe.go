@@ -27,6 +27,7 @@ type AudioProbe struct {
 	SampleRateHz int
 	DurationMs   int64
 	CreationTime *time.Time
+	Incomplete   bool
 }
 
 type wavProbeResult struct {
@@ -35,8 +36,13 @@ type wavProbeResult struct {
 }
 
 func ProbeAudio(ctx context.Context, path string) (AudioProbe, error) {
-	if res, err := probeWAV(path); err == nil {
+	res, err := probeWAV(path)
+	if err == nil {
+		res.AudioProbe.Incomplete = res.Incomplete
 		return res.AudioProbe, nil
+	}
+	if res.Incomplete {
+		return AudioProbe{Incomplete: true}, err
 	}
 	return probeWithFFprobe(ctx, path)
 }
@@ -264,51 +270,120 @@ func extractTagCaseInsensitive(tags map[string]string, want string) string {
 	return ""
 }
 
-var containerCreationTimeLayouts = []struct {
-	layout    string
-	assumeUTC bool
-}{
-	{time.RFC3339Nano, false},
-	{time.RFC3339, false},
-	{"2006-01-02T15:04:05.999999999-0700", false},
-	{"2006-01-02T15:04:05-0700", false},
-	{"2006-01-02 15:04:05.999999999Z07:00", false},
-	{"2006-01-02 15:04:05Z07:00", false},
-	{"2006-01-02 15:04:05.999999999-0700", false},
-	{"2006-01-02 15:04:05-0700", false},
-	{"2006-01-02 15:04:05.999999999 MST", false},
-	{"2006-01-02 15:04:05 MST", false},
-	{"2006-01-02T15:04:05.999999999", true},
-	{"2006-01-02T15:04:05", true},
-	{"2006-01-02 15:04:05.999999999", true},
-	{"2006-01-02 15:04:05", true},
-}
-
+// parseContainerCreationTime strictly parses container creation_time tags.
+// It accepts RFC 3339 / ISO-8601 date-time with explicit Z, UTC/GMT, or strict
+// numeric offsets (00:00..23:59), or timezone-less date-time (assumed UTC per
+// QuickTime/MP4 container convention). Ambiguous abbreviations (e.g. PST, XYZ)
+// and out-of-range offsets (e.g. +24:00, +08:60) are rejected.
 func parseContainerCreationTime(raw string) (time.Time, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	s := strings.TrimSpace(raw)
+	if len(s) < 19 {
 		return time.Time{}, false
 	}
-	for _, spec := range containerCreationTimeLayouts {
-		var (
-			t   time.Time
-			err error
-		)
-		if spec.assumeUTC {
-			t, err = time.ParseInLocation(spec.layout, raw, time.UTC)
-		} else {
-			t, err = time.Parse(spec.layout, raw)
-		}
-		if err != nil {
-			continue
-		}
-		utc := t.UTC()
-		if !isPlausibleRecordingYear(utc.Year()) {
+	if !isDigits(s[0:4]) || s[4] != '-' ||
+		!isDigits(s[5:7]) || s[7] != '-' ||
+		!isDigits(s[8:10]) ||
+		(s[10] != 'T' && s[10] != 't' && s[10] != ' ') ||
+		!isDigits(s[11:13]) || s[13] != ':' ||
+		!isDigits(s[14:16]) || s[16] != ':' ||
+		!isDigits(s[17:19]) {
+		return time.Time{}, false
+	}
+
+	year, _ := strconv.Atoi(s[0:4])
+	month := twoDigits(s[5], s[6])
+	day := twoDigits(s[8], s[9])
+	hour := twoDigits(s[11], s[12])
+	minute := twoDigits(s[14], s[15])
+	second := twoDigits(s[17], s[18])
+	if !isPlausibleRecordingYear(year) || month < 1 || month > 12 || day < 1 || day > 31 ||
+		hour > 23 || minute > 59 || second > 59 {
+		return time.Time{}, false
+	}
+
+	rest := s[19:]
+	var nsec int
+	if len(rest) > 0 && rest[0] == '.' {
+		frac, nextRest, ok := parseFractionalSeconds(rest)
+		if !ok {
 			return time.Time{}, false
 		}
-		return utc, true
+		nsec = frac
+		rest = nextRest
 	}
-	return time.Time{}, false
+
+	loc, ok := parseStrictContainerTimezone(rest)
+	if !ok {
+		return time.Time{}, false
+	}
+
+	t := time.Date(year, time.Month(month), day, hour, minute, second, nsec, loc)
+	if t.Year() != year || int(t.Month()) != month || t.Day() != day ||
+		t.Hour() != hour || t.Minute() != minute || t.Second() != second {
+		return time.Time{}, false
+	}
+	return t.UTC(), true
+}
+
+func parseFractionalSeconds(rest string) (int, string, bool) {
+	if len(rest) < 2 || rest[0] != '.' || !isASCIIDigit(rest[1]) {
+		return 0, rest, false
+	}
+	pos := 1
+	for pos < len(rest) && isASCIIDigit(rest[pos]) {
+		pos++
+	}
+	digits := rest[1:pos]
+	if len(digits) > 9 {
+		digits = digits[:9]
+	}
+	nsec := 0
+	for i := range len(digits) {
+		nsec = nsec*10 + int(digits[i]-'0')
+	}
+	for range 9 - len(digits) {
+		nsec *= 10
+	}
+	return nsec, rest[pos:], true
+}
+
+func parseStrictContainerTimezone(rest string) (*time.Location, bool) {
+	trimmed := strings.TrimSpace(rest)
+	if trimmed == "" {
+		return time.UTC, true
+	}
+	if strings.EqualFold(trimmed, "Z") || strings.EqualFold(trimmed, "UTC") || strings.EqualFold(trimmed, "GMT") {
+		return time.UTC, true
+	}
+	if trimmed[0] == '+' || trimmed[0] == '-' {
+		sign := 1
+		if trimmed[0] == '-' {
+			sign = -1
+		}
+		switch len(trimmed) {
+		case 6:
+			if !isDigits(trimmed[1:3]) || trimmed[3] != ':' || !isDigits(trimmed[4:6]) {
+				return nil, false
+			}
+			hh := twoDigits(trimmed[1], trimmed[2])
+			mm := twoDigits(trimmed[4], trimmed[5])
+			if hh > 23 || mm > 59 {
+				return nil, false
+			}
+			return time.FixedZone("", sign*(hh*3600+mm*60)), true
+		case 5:
+			if !isDigits(trimmed[1:5]) {
+				return nil, false
+			}
+			hh := twoDigits(trimmed[1], trimmed[2])
+			mm := twoDigits(trimmed[3], trimmed[4])
+			if hh > 23 || mm > 59 {
+				return nil, false
+			}
+			return time.FixedZone("", sign*(hh*3600+mm*60)), true
+		}
+	}
+	return nil, false
 }
 
 var (
@@ -382,9 +457,23 @@ func matchFilenameTimestamp(stem string, re *regexp.Regexp, defaultLoc *time.Loc
 			continue
 		}
 
-		useLoc := parseFilenameTimezoneSuffix(stem[end:], defaultLoc)
-		t := time.Date(year, time.Month(month), day, hour, minute, second, 0, useLoc)
-		if t.Year() != year || int(t.Month()) != month || t.Day() != day {
+		rest := stem[end:]
+		var nsec int
+		if len(rest) >= 2 && rest[0] == '.' && isASCIIDigit(rest[1]) {
+			frac, nextRest, ok := parseFractionalSeconds(rest)
+			if ok {
+				nsec = frac
+				rest = nextRest
+			}
+		}
+
+		useLoc, tzOK := parseFilenameTimezoneSuffix(rest, defaultLoc)
+		if !tzOK {
+			continue
+		}
+		t := time.Date(year, time.Month(month), day, hour, minute, second, nsec, useLoc)
+		if t.Year() != year || int(t.Month()) != month || t.Day() != day ||
+			t.Hour() != hour || t.Minute() != minute || t.Second() != second {
 			continue
 		}
 		return t.UTC(), true
@@ -392,15 +481,15 @@ func matchFilenameTimestamp(stem string, re *regexp.Regexp, defaultLoc *time.Loc
 	return time.Time{}, false
 }
 
-func parseFilenameTimezoneSuffix(rest string, defaultLoc *time.Location) *time.Location {
+func parseFilenameTimezoneSuffix(rest string, defaultLoc *time.Location) (*time.Location, bool) {
 	if len(rest) == 0 {
-		return defaultLoc
+		return defaultLoc, true
 	}
 	if rest[0] == 'Z' || rest[0] == 'z' {
 		if len(rest) == 1 || (!isASCIILetter(rest[1]) && !isASCIIDigit(rest[1])) {
-			return time.UTC
+			return time.UTC, true
 		}
-		return defaultLoc
+		return defaultLoc, true
 	}
 	if rest[0] == '+' || rest[0] == '-' {
 		sign := 1
@@ -412,21 +501,23 @@ func parseFilenameTimezoneSuffix(rest string, defaultLoc *time.Location) *time.L
 			(len(rest) == 6 || !isASCIIDigit(rest[6])) {
 			hh := twoDigits(rest[1], rest[2])
 			mm := twoDigits(rest[4], rest[5])
-			if hh <= 23 && mm <= 59 {
-				return time.FixedZone("", sign*(hh*3600+mm*60))
+			if hh > 23 || mm > 59 {
+				return nil, false
 			}
+			return time.FixedZone("", sign*(hh*3600+mm*60)), true
 		}
 		if len(rest) >= 5 && isASCIIDigit(rest[1]) && isASCIIDigit(rest[2]) &&
 			isASCIIDigit(rest[3]) && isASCIIDigit(rest[4]) &&
 			(len(rest) == 5 || !isASCIIDigit(rest[5])) {
 			hh := twoDigits(rest[1], rest[2])
 			mm := twoDigits(rest[3], rest[4])
-			if hh <= 23 && mm <= 59 {
-				return time.FixedZone("", sign*(hh*3600+mm*60))
+			if hh > 23 || mm > 59 {
+				return nil, false
 			}
+			return time.FixedZone("", sign*(hh*3600+mm*60)), true
 		}
 	}
-	return defaultLoc
+	return defaultLoc, true
 }
 
 func isPlausibleRecordingYear(year int) bool {

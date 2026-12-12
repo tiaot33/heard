@@ -52,6 +52,37 @@ func TestParseContainerCreationTime(t *testing.T) {
 			want:   time.Date(2026, 12, 12, 6, 30, 0, 0, time.UTC),
 		},
 		{
+			name:   "space_separated_gmt_label",
+			raw:    "2026-12-12 06:30:00 GMT",
+			wantOK: true,
+			want:   time.Date(2026, 12, 12, 6, 30, 0, 0, time.UTC),
+		},
+		{
+			name:   "ambiguous_pst_rejected",
+			raw:    "2026-12-12 10:00:00 PST",
+			wantOK: false,
+		},
+		{
+			name:   "unknown_tz_abbr_rejected",
+			raw:    "2026-12-12 10:00:00 XYZ",
+			wantOK: false,
+		},
+		{
+			name:   "offset_hour_24_rejected",
+			raw:    "2026-12-12T10:00:00+24:00",
+			wantOK: false,
+		},
+		{
+			name:   "offset_min_60_rejected",
+			raw:    "2026-12-12T10:00:00+08:60",
+			wantOK: false,
+		},
+		{
+			name:   "comma_fractional_rejected",
+			raw:    "2026-12-12T10:00:00,125Z",
+			wantOK: false,
+		},
+		{
 			name:   "quicktime_zero_epoch_rejected",
 			raw:    "1904-01-01T00:00:00.000000Z",
 			wantOK: false,
@@ -196,6 +227,47 @@ func TestParseRecordingTimestampFromFilename(t *testing.T) {
 			loc:    time.UTC,
 			wantOK: false,
 		},
+		{
+			name:   "fractional_seconds_with_z",
+			file:   "2026-12-12T10-00-00.125Z.m4a",
+			loc:    shanghai,
+			wantOK: true,
+			want:   time.Date(2026, 12, 12, 10, 0, 0, 125_000_000, time.UTC),
+		},
+		{
+			name:   "fractional_seconds_with_offset",
+			file:   "2026-12-12T10-00-00.125+08:00.m4a",
+			loc:    time.UTC,
+			wantOK: true,
+			want:   time.Date(2026, 12, 12, 2, 0, 0, 125_000_000, time.UTC),
+		},
+		{
+			name:   "invalid_offset_25_rejected",
+			file:   "2026-12-12T10-00-00+25:00.m4a",
+			loc:    time.UTC,
+			wantOK: false,
+		},
+		{
+			name:   "invalid_offset_min60_rejected",
+			file:   "2026-12-12T10-00-00+08:60.m4a",
+			loc:    time.UTC,
+			wantOK: false,
+		},
+	}
+
+	if nyLoc, err := time.LoadLocation("America/New_York"); err == nil {
+		cases = append(cases, struct {
+			name   string
+			file   string
+			loc    *time.Location
+			wantOK bool
+			want   time.Time
+		}{
+			name:   "dst_spring_forward_nonexistent_rejected",
+			file:   "2026-03-08_02-30-00.wav",
+			loc:    nyLoc,
+			wantOK: false,
+		})
 	}
 
 	for _, tc := range cases {
