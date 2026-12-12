@@ -180,6 +180,30 @@ impl IngestMeta {
         Ok(())
     }
 
+    pub fn validate_desktop_outbox_invariants(&self) -> Result<()> {
+        self.validate()?;
+        if self.chunk_index != Some(0) {
+            bail!(
+                "desktop outbox metadata must have chunk_index=0, got {:?}",
+                self.chunk_index
+            );
+        }
+        if self.is_final_chunk != Some(true) {
+            bail!(
+                "desktop outbox metadata must have is_final_chunk=true, got {:?}",
+                self.is_final_chunk
+            );
+        }
+        if self.channel_layout != CHANNEL_LAYOUT_DUAL_ME_REMOTE {
+            bail!(
+                "desktop outbox metadata must have channel_layout={:?}, got {:?}",
+                CHANNEL_LAYOUT_DUAL_ME_REMOTE,
+                self.channel_layout
+            );
+        }
+        Ok(())
+    }
+
     pub fn from_json_strict(bytes: &[u8]) -> Result<Self> {
         let value: serde_json::Value =
             serde_json::from_slice(bytes).context("invalid meta JSON")?;
@@ -545,5 +569,40 @@ mod tests {
         let mut bad_ver = base;
         bad_ver.schema_version = "2.0".to_owned();
         assert!(bad_ver.validate().is_err());
+    }
+
+    #[test]
+    fn desktop_outbox_invariants_require_chunk0_final_and_dual_me_remote() {
+        let start = parse_strict_rfc3339("2026-12-12T10:00:00Z").unwrap();
+        let end = parse_strict_rfc3339("2026-12-12T10:01:00Z").unwrap();
+
+        let base = IngestMeta::for_sealed_desktop_session(SealedSessionMetaParams {
+            session_client_id: "550e8400-e29b-41d4-a716-446655440099".to_owned(),
+            source_app: "zoom".to_owned(),
+            sample_rate_hz: 48_000,
+            started_at: start,
+            ended_at: end,
+            duration_ms: 60_000,
+            sha256: valid_sha(),
+            title_hint: None,
+            tags: Vec::new(),
+        })
+        .unwrap();
+        assert!(base.validate_desktop_outbox_invariants().is_ok());
+
+        let mut bad_chunk = base.clone();
+        bad_chunk.chunk_index = Some(3);
+        assert!(bad_chunk.validate().is_ok());
+        assert!(bad_chunk.validate_desktop_outbox_invariants().is_err());
+
+        let mut bad_final = base.clone();
+        bad_final.is_final_chunk = Some(false);
+        assert!(bad_final.validate().is_ok());
+        assert!(bad_final.validate_desktop_outbox_invariants().is_err());
+
+        let mut bad_layout = base;
+        bad_layout.channel_layout = "mono_mixed".to_owned();
+        assert!(bad_layout.validate().is_ok());
+        assert!(bad_layout.validate_desktop_outbox_invariants().is_err());
     }
 }

@@ -6,12 +6,25 @@ use crate::outbox::UploadState;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy)]
+pub struct RiffCapacityLimitError;
+
+impl fmt::Display for RiffCapacityLimitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WAV 4 GiB RIFF size limit reached")
+    }
+}
+
+impl std::error::Error for RiffCapacityLimitError {}
 
 pub const DEFAULT_CHUNK_SECS: u32 = 60;
 pub const WAV_HEADER_LEN: usize = 44;
@@ -113,6 +126,7 @@ pub struct ChunkedSessionConfig {
     pub chunk_secs: u32,
     pub title_hint: Option<String>,
     pub tags: Vec<String>,
+    pub started_at_override: Option<OffsetDateTime>,
 }
 
 impl ChunkedSessionConfig {
@@ -130,6 +144,7 @@ impl ChunkedSessionConfig {
             chunk_secs: chunk_secs.max(1),
             title_hint: None,
             tags: Vec::new(),
+            started_at_override: None,
         }
     }
 }
@@ -168,6 +183,9 @@ pub struct RecoveryReport {
     pub discarded_empty: usize,
     pub skipped_active: usize,
     pub cleaned_duplicates: usize,
+    pub quarantined_corrupt_outbox: usize,
+    pub cleaned_orphan_tmps: usize,
+    pub errors: Vec<String>,
 }
 
 pub struct ChunkedSessionWriter {
@@ -205,7 +223,10 @@ impl ChunkedSessionWriter {
         let lock = StagingLock::try_acquire(&staging_dir)?
             .with_context(|| format!("staging session {} is already locked", cfg.session_client_id))?;
 
-        let started = format_rfc3339_utc(now_utc())?;
+        let now = now_utc();
+        let started_dt = cfg.started_at_override.unwrap_or(now);
+        let started = format_rfc3339_utc(started_dt)?;
+        let updated = format_rfc3339_utc(now)?;
         let title_hint = cfg
             .title_hint
             .map(|s| s.trim().to_owned())
@@ -226,8 +247,8 @@ impl ChunkedSessionWriter {
             source_app: cfg.source_app,
             sample_rate_hz: cfg.sample_rate_hz,
             chunk_secs,
-            started_at: started.clone(),
-            last_updated_at: started,
+            started_at: started,
+            last_updated_at: updated,
             finalized_chunks: Vec::new(),
             active_chunk: Some(first_chunk_name),
             total_finalized_frames: 0,
@@ -254,7 +275,7 @@ impl ChunkedSessionWriter {
 
     pub fn write_frame(&mut self, left: i16, right: i16) -> Result<()> {
         if self.total_frames >= MAX_RIFF_PCM_FRAMES {
-            bail!("WAV 4 GiB RIFF size limit reached");
+            return Err(anyhow::Error::new(RiffCapacityLimitError));
         }
         if self.active_chunk_frames >= self.frames_per_chunk {
             self.rotate_chunk()?;
@@ -541,6 +562,178 @@ fn list_sorted_chunk_files(staging_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(indexed.into_iter().map(|(_, p)| p).collect())
 }
 
+fn compute_file_sha256_streaming(path: &Path) -> Result<String> {
+    let mut f =
+        File::open(path).with_context(|| format!("failed to open {} for SHA-256", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; STREAM_COPY_BUF_BYTES];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .with_context(|| format!("failed to read {} for SHA-256", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_encode_lower(&hasher.finalize()))
+}
+
+fn verify_valid_outbox_session(outbox_dir: &Path, expected_session_id: &str) -> Result<IngestMeta> {
+    let audio_path = outbox_dir.join(AUDIO_FILE_NAME);
+    let meta_path = outbox_dir.join(META_FILE_NAME);
+    if !audio_path.is_file() {
+        bail!("existing outbox session missing {}", AUDIO_FILE_NAME);
+    }
+    if !meta_path.is_file() {
+        bail!("existing outbox session missing {}", META_FILE_NAME);
+    }
+    let audio_len = fs::metadata(&audio_path)
+        .with_context(|| format!("failed to stat {}", audio_path.display()))?
+        .len();
+    if audio_len <= WAV_HEADER_LEN as u64 {
+        bail!(
+            "existing outbox audio {} is empty or truncated ({audio_len} bytes)",
+            audio_path.display()
+        );
+    }
+    if inspect_wav_chunk(&audio_path)?.is_none() {
+        bail!(
+            "existing outbox audio {} is not a valid non-empty stereo 16-bit WAV",
+            audio_path.display()
+        );
+    }
+    let meta_bytes = fs::read(&meta_path)
+        .with_context(|| format!("failed to read {}", meta_path.display()))?;
+    let meta = IngestMeta::from_json_strict(&meta_bytes)
+        .with_context(|| format!("invalid meta.json in {}", outbox_dir.display()))?;
+    meta.validate_desktop_outbox_invariants()?;
+    if meta.session_client_id.as_deref() != Some(expected_session_id) {
+        bail!(
+            "outbox meta session_client_id {:?} does not match expected {:?}",
+            meta.session_client_id,
+            expected_session_id
+        );
+    }
+    let actual_sha = compute_file_sha256_streaming(&audio_path)?;
+    if actual_sha != meta.sha256 {
+        bail!(
+            "outbox audio SHA-256 mismatch (expected {}, got {})",
+            meta.sha256,
+            actual_sha
+        );
+    }
+    Ok(meta)
+}
+
+fn quarantine_corrupt_outbox_dir(
+    outbox_dir_root: &Path,
+    bad_dir: &Path,
+    session_id: &str,
+) -> Result<PathBuf> {
+    static QUARANTINE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = QUARANTINE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts_ms = now_utc().unix_timestamp_nanos() / 1_000_000;
+    let mut quarantine_dir =
+        outbox_dir_root.join(format!(".corrupt-{session_id}-{ts_ms}-{seq}"));
+    let mut attempt = 0u32;
+    while quarantine_dir.exists() {
+        attempt += 1;
+        quarantine_dir =
+            outbox_dir_root.join(format!(".corrupt-{session_id}-{ts_ms}-{seq}-{attempt}"));
+    }
+    fs::rename(bad_dir, &quarantine_dir).with_context(|| {
+        format!(
+            "failed to quarantine corrupt outbox dir {} -> {}",
+            bad_dir.display(),
+            quarantine_dir.display()
+        )
+    })?;
+    sync_dir(outbox_dir_root);
+    Ok(quarantine_dir)
+}
+
+fn cleanup_tmp_outbox_dirs_for_session(outbox_dir_root: &Path, session_id: &str) -> usize {
+    let Ok(entries) = fs::read_dir(outbox_dir_root) else {
+        return 0;
+    };
+    let prefix = format!(".tmp-{session_id}-");
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with(&prefix) && fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        sync_dir(outbox_dir_root);
+    }
+    removed
+}
+
+fn parse_tmp_outbox_dir_name(name: &str) -> Option<(String, u32)> {
+    let rest = name.strip_prefix(".tmp-")?;
+    let (before_seq, _seq_str) = rest.rsplit_once('-')?;
+    let (session_id, pid_str) = before_seq.rsplit_once('-')?;
+    if session_id.is_empty() {
+        return None;
+    }
+    let pid = pid_str.parse::<u32>().ok()?;
+    Some((session_id.to_owned(), pid))
+}
+
+#[cfg(unix)]
+fn is_process_alive(pid: u32) -> bool {
+    let Ok(pid_t) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid_t <= 0 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` checks process existence without sending a signal.
+    let rc = unsafe { libc::kill(pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn is_process_alive(pid: u32) -> bool {
+    pid == std::process::id()
+}
+
+fn cleanup_orphaned_tmp_outbox_dirs(data_dir: &Path) -> usize {
+    let outbox_dir_root = outbox_root(data_dir);
+    let Ok(entries) = fs::read_dir(&outbox_dir_root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some((session_id, pid)) = parse_tmp_outbox_dir_name(&name) else {
+            continue;
+        };
+        let stage_dir = staging_root(data_dir).join(&session_id);
+        let can_remove = if stage_dir.exists() {
+            matches!(StagingLock::try_acquire(&stage_dir), Ok(Some(_)))
+        } else {
+            pid != std::process::id() && !is_process_alive(pid)
+        };
+        if can_remove && fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        sync_dir(&outbox_dir_root);
+    }
+    removed
+}
+
 fn seal_staging_dir_locked(
     data_dir: &Path,
     staging_dir: &Path,
@@ -550,20 +743,39 @@ fn seal_staging_dir_locked(
     static SEAL_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     let chunk_paths = list_sorted_chunk_files(staging_dir)?;
-    let mut spans = Vec::new();
-    let mut sample_rate_hz = state.sample_rate_hz;
-    let mut total_data_bytes = 0u64;
-
+    let mut raw_spans = Vec::new();
     for path in chunk_paths {
-        let Some(mut span) = inspect_wav_chunk(&path)? else {
-            continue;
-        };
-        if sample_rate_hz < 8_000 {
-            sample_rate_hz = span.sample_rate_hz;
+        if let Some(span) = inspect_wav_chunk(&path)? {
+            raw_spans.push(span);
         }
-        if span.sample_rate_hz != sample_rate_hz {
-            continue;
-        }
+    }
+
+    if raw_spans.is_empty() {
+        return Ok(None);
+    }
+
+    let distinct_rates: BTreeSet<u32> = raw_spans.iter().map(|s| s.sample_rate_hz).collect();
+    if distinct_rates.len() > 1 {
+        bail!(
+            "conflicting WAV chunk sample rates in staging session {}: {:?}; preserving staging dir",
+            state.session_client_id,
+            distinct_rates
+        );
+    }
+    let sample_rate_hz = *distinct_rates
+        .iter()
+        .next()
+        .expect("non-empty raw_spans has a sample rate");
+    if state.sample_rate_hz != sample_rate_hz {
+        eprintln!(
+            "recovery: warning: staging session {} session.json sample_rate_hz={} disagreed with WAV chunk headers ({}Hz); using WAV header rate",
+            state.session_client_id, state.sample_rate_hz, sample_rate_hz
+        );
+    }
+
+    let mut spans = Vec::new();
+    let mut total_data_bytes = 0u64;
+    for mut span in raw_spans {
         let remaining_cap = MAX_RIFF_PCM_BYTES.saturating_sub(total_data_bytes);
         if remaining_cap < STEREO_I16_FRAME_BYTES {
             break;
@@ -588,20 +800,32 @@ fn seal_staging_dir_locked(
 
     let final_outbox_dir = outbox_dir_root.join(&state.session_client_id);
     if final_outbox_dir.exists() {
-        // Idempotent guard if a previous seal already published atomically.
-        let existing_meta_bytes = fs::read(final_outbox_dir.join(META_FILE_NAME))
-            .context("existing outbox session missing meta.json")?;
-        let meta = IngestMeta::from_json_strict(&existing_meta_bytes)?;
-        let frames_written = total_data_bytes / STEREO_I16_FRAME_BYTES;
-        return Ok(Some(SealedSession {
-            session_client_id: state.session_client_id.clone(),
-            audio_path: final_outbox_dir.join(AUDIO_FILE_NAME),
-            meta_path: final_outbox_dir.join(META_FILE_NAME),
-            outbox_dir: final_outbox_dir,
-            meta,
-            frames_written,
-            chunks_merged: spans.len(),
-        }));
+        match verify_valid_outbox_session(&final_outbox_dir, &state.session_client_id) {
+            Ok(meta) => {
+                let frames_written = total_data_bytes / STEREO_I16_FRAME_BYTES;
+                return Ok(Some(SealedSession {
+                    session_client_id: state.session_client_id.clone(),
+                    audio_path: final_outbox_dir.join(AUDIO_FILE_NAME),
+                    meta_path: final_outbox_dir.join(META_FILE_NAME),
+                    outbox_dir: final_outbox_dir,
+                    meta,
+                    frames_written,
+                    chunks_merged: spans.len(),
+                }));
+            }
+            Err(err) => {
+                let quarantined = quarantine_corrupt_outbox_dir(
+                    &outbox_dir_root,
+                    &final_outbox_dir,
+                    &state.session_client_id,
+                )?;
+                eprintln!(
+                    "recovery: warning: quarantined invalid outbox dir {} -> {} ({err:#}); re-sealing from staging",
+                    final_outbox_dir.display(),
+                    quarantined.display()
+                );
+            }
+        }
     }
 
     let seq = SEAL_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -741,61 +965,152 @@ fn remove_staging_dir_safely(staging_dir: &Path) {
     let _ = fs::remove_dir_all(staging_dir);
 }
 
+enum SingleRecoveryOutcome {
+    SkippedActive,
+    CleanedDuplicate { cleaned_tmps: usize },
+    Recovered {
+        sealed: Box<SealedSession>,
+        quarantined: usize,
+        cleaned_tmps: usize,
+    },
+    DiscardedEmpty {
+        quarantined: usize,
+        cleaned_tmps: usize,
+    },
+}
+
+fn recover_single_staging_session(
+    data_dir: &Path,
+    session_dir: &Path,
+    dir_name: &str,
+) -> Result<SingleRecoveryOutcome> {
+    let Some(_lock) = StagingLock::try_acquire(session_dir)? else {
+        return Ok(SingleRecoveryOutcome::SkippedActive);
+    };
+
+    let outbox_dir_root = outbox_root(data_dir);
+    let cleaned_tmps = cleanup_tmp_outbox_dirs_for_session(&outbox_dir_root, dir_name);
+
+    let mut quarantined = 0usize;
+    let existing_outbox = outbox_dir_root.join(dir_name);
+    if existing_outbox.exists() {
+        match verify_valid_outbox_session(&existing_outbox, dir_name) {
+            Ok(_) => {
+                remove_staging_dir_safely(session_dir);
+                return Ok(SingleRecoveryOutcome::CleanedDuplicate { cleaned_tmps });
+            }
+            Err(err) => {
+                let q_path =
+                    quarantine_corrupt_outbox_dir(&outbox_dir_root, &existing_outbox, dir_name)?;
+                quarantined += 1;
+                eprintln!(
+                    "recovery: warning: quarantined invalid outbox dir {} -> {} ({err:#}); re-sealing from staging",
+                    existing_outbox.display(),
+                    q_path.display()
+                );
+            }
+        }
+    }
+
+    let state = load_or_reconstruct_staging_state(session_dir, dir_name)?;
+    let ended_at = parse_strict_rfc3339(&state.last_updated_at).unwrap_or_else(|_| now_utc());
+
+    match seal_staging_dir_locked(data_dir, session_dir, &state, ended_at)? {
+        Some(sealed) => {
+            remove_staging_dir_safely(session_dir);
+            Ok(SingleRecoveryOutcome::Recovered {
+                sealed: Box::new(sealed),
+                quarantined,
+                cleaned_tmps,
+            })
+        }
+        None => {
+            remove_staging_dir_safely(session_dir);
+            Ok(SingleRecoveryOutcome::DiscardedEmpty {
+                quarantined,
+                cleaned_tmps,
+            })
+        }
+    }
+}
+
 pub fn recover_incomplete_sessions(data_dir: &Path) -> Result<RecoveryReport> {
     let mut report = RecoveryReport::default();
     let root = staging_root(data_dir);
-    if !root.exists() {
-        return Ok(report);
-    }
 
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(&root)
-        .with_context(|| format!("failed to read staging root {}", root.display()))?
-    {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            entries.push(entry.path());
-        }
-    }
-    entries.sort();
-
-    for session_dir in entries {
-        let Some(dir_name) = session_dir.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if dir_name.starts_with('.') {
-            continue;
-        }
-
-        let Some(_lock) = StagingLock::try_acquire(&session_dir)? else {
-            report.skipped_active += 1;
-            continue;
-        };
-
-        let existing_outbox = outbox_root(data_dir).join(dir_name);
-        if existing_outbox.join(AUDIO_FILE_NAME).is_file()
-            && existing_outbox.join(META_FILE_NAME).is_file()
+    if root.exists() {
+        let mut entries = Vec::new();
+        for entry_res in fs::read_dir(&root)
+            .with_context(|| format!("failed to read staging root {}", root.display()))?
         {
-            remove_staging_dir_safely(&session_dir);
-            report.cleaned_duplicates += 1;
-            continue;
-        }
-
-        let state = load_or_reconstruct_staging_state(&session_dir, dir_name)?;
-        let ended_at = parse_strict_rfc3339(&state.last_updated_at).unwrap_or_else(|_| now_utc());
-
-        match seal_staging_dir_locked(data_dir, &session_dir, &state, ended_at)? {
-            Some(sealed) => {
-                remove_staging_dir_safely(&session_dir);
-                report.recovered.push(sealed);
+            match entry_res {
+                Ok(entry) => match entry.file_type() {
+                    Ok(ft) if ft.is_dir() => entries.push(entry.path()),
+                    Ok(_) => {}
+                    Err(err) => {
+                        let msg = format!(
+                            "failed to stat staging entry {}: {err}",
+                            entry.path().display()
+                        );
+                        eprintln!("recovery: warning: {msg}");
+                        report.errors.push(msg);
+                    }
+                },
+                Err(err) => {
+                    let msg = format!("failed to read staging directory entry: {err}");
+                    eprintln!("recovery: warning: {msg}");
+                    report.errors.push(msg);
+                }
             }
-            None => {
-                remove_staging_dir_safely(&session_dir);
-                report.discarded_empty += 1;
+        }
+        entries.sort();
+
+        for session_dir in entries {
+            let Some(dir_name) = session_dir.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if dir_name.starts_with('.') {
+                continue;
+            }
+
+            match recover_single_staging_session(data_dir, &session_dir, dir_name) {
+                Ok(SingleRecoveryOutcome::SkippedActive) => {
+                    report.skipped_active += 1;
+                }
+                Ok(SingleRecoveryOutcome::CleanedDuplicate { cleaned_tmps }) => {
+                    report.cleaned_duplicates += 1;
+                    report.cleaned_orphan_tmps += cleaned_tmps;
+                }
+                Ok(SingleRecoveryOutcome::Recovered {
+                    sealed,
+                    quarantined,
+                    cleaned_tmps,
+                }) => {
+                    report.recovered.push(*sealed);
+                    report.quarantined_corrupt_outbox += quarantined;
+                    report.cleaned_orphan_tmps += cleaned_tmps;
+                }
+                Ok(SingleRecoveryOutcome::DiscardedEmpty {
+                    quarantined,
+                    cleaned_tmps,
+                }) => {
+                    report.discarded_empty += 1;
+                    report.quarantined_corrupt_outbox += quarantined;
+                    report.cleaned_orphan_tmps += cleaned_tmps;
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "failed to recover staging session {} (preserving staging dir): {err:#}",
+                        session_dir.display()
+                    );
+                    eprintln!("recovery: warning: {msg}");
+                    report.errors.push(msg);
+                }
             }
         }
     }
 
+    report.cleaned_orphan_tmps += cleanup_orphaned_tmp_outbox_dirs(data_dir);
     Ok(report)
 }
 
@@ -810,30 +1125,63 @@ fn load_or_reconstruct_staging_state(
         return Ok(parsed);
     }
 
-    // Reconstruct minimal metadata from chunks on disk if session.json was never written or corrupted.
-    let mut sample_rate_hz = 48_000u32;
     let chunks = list_sorted_chunk_files(session_dir)?;
+    let mut sample_rate_hz: Option<u32> = None;
+    let mut total_data_bytes = 0u64;
+    let mut latest_mtime: Option<OffsetDateTime> = None;
+
     for chunk in &chunks {
-        if let Ok(Some(span)) = inspect_wav_chunk(chunk) {
-            sample_rate_hz = span.sample_rate_hz;
-            break;
+        if let Some(span) = inspect_wav_chunk(chunk)? {
+            if sample_rate_hz.is_none() {
+                sample_rate_hz = Some(span.sample_rate_hz);
+            }
+            if sample_rate_hz == Some(span.sample_rate_hz) {
+                total_data_bytes = total_data_bytes.saturating_add(span.data_bytes);
+            }
+            if let Ok(meta) = fs::metadata(chunk)
+                && let Ok(modified) = meta.modified()
+            {
+                let dt = OffsetDateTime::from(modified);
+                latest_mtime = Some(match latest_mtime {
+                    Some(prev) if prev >= dt => prev,
+                    _ => dt,
+                });
+            }
         }
     }
 
-    let now_str = format_rfc3339_utc(now_utc())?;
+    let effective_rate = sample_rate_hz.unwrap_or(48_000);
+    let total_frames = total_data_bytes / STEREO_I16_FRAME_BYTES;
+    let duration_ms = ((u128::from(total_frames) * 1_000) / u128::from(effective_rate)) as u64;
+
+    let now = now_utc();
+    let ended_dt = match latest_mtime {
+        Some(mtime) if mtime <= now => mtime,
+        _ => now,
+    };
+    let started_dt = ended_dt - time::Duration::milliseconds(duration_ms as i64);
+
+    let started_str = format_rfc3339_utc(started_dt)?;
+    let ended_str = format_rfc3339_utc(ended_dt)?;
     let session_client_id = if Uuid::parse_str(dir_name).is_ok() {
         dir_name.to_owned()
     } else {
         Uuid::new_v4().to_string()
     };
 
+    if total_frames > 0 {
+        eprintln!(
+            "recovery: warning: reconstructed missing/corrupt session.json for {session_client_id} from chunk mtime (started_at={started_str}, ended_at={ended_str}, duration_ms={duration_ms})"
+        );
+    }
+
     Ok(StagingSessionState {
         session_client_id,
         source_app: "unknown".to_owned(),
-        sample_rate_hz,
+        sample_rate_hz: effective_rate,
         chunk_secs: DEFAULT_CHUNK_SECS,
-        started_at: now_str.clone(),
-        last_updated_at: now_str,
+        started_at: started_str,
+        last_updated_at: ended_str,
         finalized_chunks: Vec::new(),
         active_chunk: None,
         total_finalized_frames: 0,
@@ -1077,6 +1425,229 @@ mod tests {
         }
 
         drop(live_writer);
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    fn write_test_chunk(path: &Path, sample_rate: u32, frames: usize) {
+        let mut w = create_chunk_wav(path, sample_rate).unwrap();
+        for i in 0..frames {
+            let l = (i % 10_000) as i16;
+            let r = -l;
+            w.write_all(&l.to_le_bytes()).unwrap();
+            w.write_all(&r.to_le_bytes()).unwrap();
+        }
+        finalize_chunk_wav(w, sample_rate, frames as u64).unwrap();
+    }
+
+    fn seed_staging_session(
+        data_dir: &Path,
+        session_id: &str,
+        sample_rate: u32,
+        frames: usize,
+        state_rate_override: Option<u32>,
+    ) -> PathBuf {
+        let stage_dir = staging_root(data_dir).join(session_id);
+        fs::create_dir_all(&stage_dir).unwrap();
+        write_test_chunk(&stage_dir.join("chunk_000000.wav"), sample_rate, frames);
+        let now_str = format_rfc3339_utc(now_utc()).unwrap();
+        let state = StagingSessionState {
+            session_client_id: session_id.to_owned(),
+            source_app: "zoom".to_owned(),
+            sample_rate_hz: state_rate_override.unwrap_or(sample_rate),
+            chunk_secs: 60,
+            started_at: now_str.clone(),
+            last_updated_at: now_str,
+            finalized_chunks: vec!["chunk_000000.wav".to_owned()],
+            active_chunk: None,
+            total_finalized_frames: frames as u64,
+            title_hint: Some("Intact".to_owned()),
+            tags: vec![],
+        };
+        persist_session_state(&stage_dir, &state).unwrap();
+        stage_dir
+    }
+
+    #[test]
+    fn recovery_quarantines_partial_zero_corrupt_or_hash_mismatched_outbox_and_reseals_from_staging() {
+        for case in [
+            "missing_audio",
+            "zero_audio",
+            "hash_mismatch",
+            "missing_meta",
+            "corrupt_meta",
+            "valid_pair",
+        ] {
+            let data_dir = temp_data_dir(&format!("dup-{case}"));
+            let sid = Uuid::new_v4().to_string();
+
+            // First create a valid sealed outbox copy to compute the exact valid audio + meta.
+            let stage_dir = seed_staging_session(&data_dir, &sid, 16_000, 1_600, None);
+            let initial_report = recover_incomplete_sessions(&data_dir).unwrap();
+            assert_eq!(initial_report.recovered.len(), 1);
+            let expected_sha = initial_report.recovered[0].meta.sha256.clone();
+
+            // Recreate identical intact staging alongside the outbox dir, then corrupt outbox per case.
+            let _ = seed_staging_session(&data_dir, &sid, 16_000, 1_600, None);
+            let ob_dir = outbox_root(&data_dir).join(&sid);
+            match case {
+                "missing_audio" => fs::remove_file(ob_dir.join("audio.wav")).unwrap(),
+                "zero_audio" => fs::write(ob_dir.join("audio.wav"), b"").unwrap(),
+                "hash_mismatch" => {
+                    let mut bytes = fs::read(ob_dir.join("audio.wav")).unwrap();
+                    let last = bytes.len() - 1;
+                    bytes[last] ^= 0xFF;
+                    fs::write(ob_dir.join("audio.wav"), bytes).unwrap();
+                }
+                "missing_meta" => fs::remove_file(ob_dir.join("meta.json")).unwrap(),
+                "corrupt_meta" => fs::write(ob_dir.join("meta.json"), b"{bad json").unwrap(),
+                "valid_pair" => {}
+                _ => unreachable!(),
+            }
+
+            let report = recover_incomplete_sessions(&data_dir).unwrap();
+            assert!(report.errors.is_empty(), "case {case} unexpected errors: {:?}", report.errors);
+            assert!(!stage_dir.exists(), "case {case} should clean staging after seal/verify");
+            assert!(
+                ob_dir.join("audio.wav").is_file(),
+                "case {case} must end with valid outbox audio.wav"
+            );
+            assert_eq!(
+                compute_file_sha256(&ob_dir.join("audio.wav")),
+                expected_sha,
+                "case {case} must preserve intact original audio SHA-256"
+            );
+            let parsed_meta =
+                IngestMeta::from_json_strict(&fs::read(ob_dir.join("meta.json")).unwrap()).unwrap();
+            assert_eq!(parsed_meta.sha256, expected_sha);
+
+            if case == "valid_pair" {
+                assert_eq!(report.cleaned_duplicates, 1);
+                assert_eq!(report.quarantined_corrupt_outbox, 0);
+            } else {
+                assert_eq!(report.recovered.len(), 1, "case {case} must re-seal from staging");
+                assert_eq!(report.quarantined_corrupt_outbox, 1, "case {case} must quarantine bad outbox");
+            }
+
+            let _ = fs::remove_dir_all(&data_dir);
+        }
+    }
+
+    #[test]
+    fn recovery_cleans_up_orphaned_tmp_outbox_dirs_from_interrupted_seal() {
+        let data_dir = temp_data_dir("orphan-tmp");
+        let sid = Uuid::new_v4().to_string();
+        let _stage = seed_staging_session(&data_dir, &sid, 16_000, 800, None);
+
+        // Simulate an interrupted SIGKILL seal leaving outbox/.tmp-<sid>-999999-0/audio.wav.
+        let ob_root = outbox_root(&data_dir);
+        fs::create_dir_all(&ob_root).unwrap();
+        let stale_tmp = ob_root.join(format!(".tmp-{sid}-999999-0"));
+        fs::create_dir_all(&stale_tmp).unwrap();
+        fs::write(stale_tmp.join("audio.wav"), vec![0u8; 4096]).unwrap();
+
+        // Also simulate an orphan .tmp- for a dead PID whose staging dir is already gone.
+        let dead_sid = Uuid::new_v4().to_string();
+        let dead_tmp = ob_root.join(format!(".tmp-{dead_sid}-999999-0"));
+        fs::create_dir_all(&dead_tmp).unwrap();
+        fs::write(dead_tmp.join("audio.wav"), vec![0u8; 2048]).unwrap();
+
+        let report = recover_incomplete_sessions(&data_dir).unwrap();
+        assert_eq!(report.recovered.len(), 1);
+        assert!(!stale_tmp.exists(), "interrupted seal .tmp dir must be removed");
+        assert!(!dead_tmp.exists(), "dead-pid orphan .tmp dir must be removed");
+        assert!(report.cleaned_orphan_tmps >= 2);
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_isolates_unreadable_chunk_and_still_recovers_healthy_sessions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data_dir = temp_data_dir("unreadable-chunk");
+        let bad_sid = Uuid::new_v4().to_string();
+        let good_sid = Uuid::new_v4().to_string();
+        let bad_stage = seed_staging_session(&data_dir, &bad_sid, 16_000, 800, None);
+        let good_stage = seed_staging_session(&data_dir, &good_sid, 16_000, 800, None);
+
+        let bad_chunk = bad_stage.join("chunk_000000.wav");
+        fs::set_permissions(&bad_chunk, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let report = recover_incomplete_sessions(&data_dir).unwrap();
+
+        // Restore permissions before cleanup/assertions.
+        fs::set_permissions(&bad_chunk, fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert_eq!(report.recovered.len(), 1);
+        assert_eq!(report.recovered[0].session_client_id, good_sid);
+        assert_eq!(report.errors.len(), 1);
+        assert!(bad_stage.exists(), "unreadable staging dir must be preserved untouched");
+        assert!(!good_stage.exists(), "healthy staging dir must be recovered and cleaned");
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn recovery_infers_rate_when_session_json_rate_is_stale_and_preserves_conflicting_chunks() {
+        let data_dir = temp_data_dir("stale-rate");
+        let stale_sid = Uuid::new_v4().to_string();
+        // WAV chunk is 48 kHz, but session.json says 44.1 kHz.
+        let stale_stage = seed_staging_session(&data_dir, &stale_sid, 48_000, 4_800, Some(44_100));
+
+        // Second session has conflicting WAV chunk rates (48 kHz + 16 kHz) -> must preserve staging!
+        let conflict_sid = Uuid::new_v4().to_string();
+        let conflict_stage = seed_staging_session(&data_dir, &conflict_sid, 48_000, 1_000, None);
+        write_test_chunk(&conflict_stage.join("chunk_000001.wav"), 16_000, 1_000);
+
+        let report = recover_incomplete_sessions(&data_dir).unwrap();
+        assert_eq!(report.recovered.len(), 1);
+        assert_eq!(report.recovered[0].session_client_id, stale_sid);
+        assert_eq!(report.recovered[0].meta.sample_rate_hz, Some(48_000));
+        assert_eq!(report.recovered[0].frames_written, 4_800);
+        assert!(!stale_stage.exists());
+
+        assert_eq!(report.errors.len(), 1);
+        assert!(
+            conflict_stage.exists(),
+            "conflicting WAV chunk rates must preserve staging instead of deleting as empty"
+        );
+        assert_eq!(report.discarded_empty, 0);
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn recovery_without_session_json_backdates_timestamps_from_chunk_mtime_not_future() {
+        let data_dir = temp_data_dir("missing-session-json");
+        let sid = Uuid::new_v4().to_string();
+        let stage_dir = staging_root(&data_dir).join(&sid);
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        // 10 seconds of audio at 8 kHz (80,000 frames), no session.json!
+        let chunk_path = stage_dir.join("chunk_000000.wav");
+        write_test_chunk(&chunk_path, 8_000, 80_000);
+
+        let before_recovery = now_utc();
+        let report = recover_incomplete_sessions(&data_dir).unwrap();
+        let after_recovery = now_utc();
+        assert_eq!(report.recovered.len(), 1);
+
+        let meta = &report.recovered[0].meta;
+        assert_eq!(meta.duration_ms, Some(10_000));
+        let started = parse_strict_rfc3339(&meta.started_at).unwrap();
+        let ended = parse_strict_rfc3339(meta.ended_at.as_deref().unwrap()).unwrap();
+        assert!(
+            ended <= after_recovery + time::Duration::seconds(1),
+            "recovered ended_at ({ended}) must not extend into the future past now ({after_recovery})"
+        );
+        let span_ms = (ended - started).whole_milliseconds();
+        assert_eq!(span_ms, 10_000);
+        assert!(
+            started <= before_recovery - time::Duration::seconds(9),
+            "started_at ({started}) should be backdated by ~10s before ended_at ({ended})"
+        );
+
         let _ = fs::remove_dir_all(&data_dir);
     }
 }

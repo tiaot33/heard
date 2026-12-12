@@ -11,9 +11,13 @@ use clap::{ArgAction, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -22,8 +26,12 @@ use std::os::unix::net::{UnixListener, UnixStream};
 
 const CONFIG_FILE_NAME: &str = "config.json";
 const CONTROL_SOCKET_NAME: &str = "control.sock";
-const MAX_IPC_LINE_BYTES: u64 = 64 * 1024;
+pub const MAX_IPC_MESSAGE_BYTES: usize = 1024 * 1024;
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(unix)]
+const MAX_CONCURRENT_IPC_CLIENTS: usize = 32;
+#[cfg(unix)]
+const IPC_QUEUE_CAPACITY: usize = 64;
 
 fn default_true() -> bool {
     true
@@ -58,11 +66,13 @@ impl Default for RecorderConfig {
 impl RecorderConfig {
     pub fn load(data_dir: &Path) -> Result<Self> {
         let path = config_file_path(data_dir);
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let bytes =
-            fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to read {}", path.display()));
+            }
+        };
         let mut cfg: Self = serde_json::from_slice(&bytes)
             .with_context(|| format!("failed to parse {}", path.display()))?;
         cfg.normalize();
@@ -118,17 +128,32 @@ impl RecorderConfig {
     }
 
     pub fn blacklist_snapshot(&self) -> BlacklistSnapshot {
+        self.blacklist_snapshot_with_overrides(&[], false)
+    }
+
+    pub fn blacklist_snapshot_with_overrides(
+        &self,
+        extra_apps: &[String],
+        no_default_blacklist: bool,
+    ) -> BlacklistSnapshot {
         let default_apps: Vec<String> = DEFAULT_ENTERTAINMENT_BLACKLIST
             .iter()
             .map(|s| (*s).to_owned())
             .collect();
+        let effective_use_defaults = self.use_default_blacklist && !no_default_blacklist;
         let mut effective: BTreeSet<String> = BTreeSet::new();
-        if self.use_default_blacklist {
+        if effective_use_defaults {
             effective.extend(default_apps.iter().cloned());
         }
         effective.extend(self.custom_blacklist.iter().cloned());
+        for app in extra_apps {
+            let norm = normalize_bundle_id(app);
+            if !norm.is_empty() {
+                effective.insert(norm);
+            }
+        }
         BlacklistSnapshot {
-            use_default_blacklist: self.use_default_blacklist,
+            use_default_blacklist: effective_use_defaults,
             custom_apps: self.custom_blacklist.clone(),
             default_apps,
             effective_apps: effective.into_iter().collect(),
@@ -210,9 +235,44 @@ impl ControlResponse {
 }
 
 #[cfg(unix)]
+struct PendingControlRequest {
+    request: ControlRequest,
+    resp_tx: mpsc::SyncSender<ControlResponse>,
+    deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+    peer_stream: Option<UnixStream>,
+}
+
+#[cfg(unix)]
+impl PendingControlRequest {
+    fn is_expired_or_disconnected(&self) -> bool {
+        if self.cancelled.load(Ordering::Acquire) || Instant::now() >= self.deadline {
+            return true;
+        }
+        self.peer_stream
+            .as_ref()
+            .is_some_and(is_unix_peer_disconnected)
+    }
+}
+
+#[cfg(unix)]
+struct ActiveClientGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+#[cfg(unix)]
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(unix)]
 pub struct ControlServer {
     socket_path: PathBuf,
-    listener: UnixListener,
+    req_rx: mpsc::Receiver<PendingControlRequest>,
+    shutdown: Arc<AtomicBool>,
+    accept_handle: Option<JoinHandle<()>>,
 }
 
 #[cfg(unix)]
@@ -253,9 +313,69 @@ impl ControlServer {
             .set_nonblocking(true)
             .context("failed to set control socket non-blocking")?;
 
+        let (req_tx, req_rx) = mpsc::sync_channel::<PendingControlRequest>(IPC_QUEUE_CAPACITY);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let active_clients = Arc::new(AtomicUsize::new(0));
+
+        let accept_handle = thread::Builder::new()
+            .name("heard-ipc-accept".to_owned())
+            .spawn(move || {
+                use std::os::unix::io::AsRawFd;
+
+                while !shutdown_bg.load(Ordering::Acquire) {
+                    let mut pfd = libc::pollfd {
+                        fd: listener.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `pfd` points to a single valid `libc::pollfd` holding `listener`'s open fd.
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+                    if rc <= 0 {
+                        continue;
+                    }
+                    loop {
+                        match listener.accept() {
+                            Ok((stream, _addr)) => {
+                                let prev = active_clients.fetch_add(1, Ordering::AcqRel);
+                                if prev >= MAX_CONCURRENT_IPC_CLIENTS {
+                                    active_clients.fetch_sub(1, Ordering::AcqRel);
+                                    write_ipc_response_best_effort(
+                                        stream,
+                                        &ControlResponse::err("too many concurrent IPC clients"),
+                                    );
+                                    continue;
+                                }
+                                let guard = ActiveClientGuard {
+                                    counter: Arc::clone(&active_clients),
+                                };
+                                let tx = req_tx.clone();
+                                let spawn_res = thread::Builder::new()
+                                    .name("heard-ipc-client".to_owned())
+                                    .spawn(move || {
+                                        let _guard = guard;
+                                        serve_ipc_client_thread(stream, tx);
+                                    });
+                                if let Err(err) = spawn_res {
+                                    eprintln!("ipc: warning: failed to spawn client thread: {err}");
+                                }
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(err) => {
+                                eprintln!("ipc: warning: accept error on control socket: {err}");
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+            .context("failed to spawn IPC accept thread")?;
+
         Ok(Self {
             socket_path,
-            listener,
+            req_rx,
+            shutdown,
+            accept_handle: Some(accept_handle),
         })
     }
 
@@ -263,17 +383,12 @@ impl ControlServer {
     where
         F: FnMut(ControlRequest) -> ControlResponse,
     {
-        loop {
-            match self.listener.accept() {
-                Ok((stream, _addr)) => {
-                    handle_ipc_client(stream, &mut handler);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(err) => {
-                    eprintln!("ipc: warning: accept error on control socket: {err}");
-                    break;
-                }
+        while let Ok(pending) = self.req_rx.try_recv() {
+            if pending.is_expired_or_disconnected() {
+                continue;
             }
+            let response = handler(pending.request);
+            let _ = pending.resp_tx.send(response);
         }
     }
 
@@ -285,41 +400,122 @@ impl ControlServer {
 #[cfg(unix)]
 impl Drop for ControlServer {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.accept_handle.take() {
+            let _ = handle.join();
+        }
         let _ = fs::remove_file(&self.socket_path);
     }
 }
 
 #[cfg(unix)]
-fn handle_ipc_client<F>(mut stream: UnixStream, handler: &mut F)
-where
-    F: FnMut(ControlRequest) -> ControlResponse,
-{
+fn is_unix_peer_disconnected(stream: &UnixStream) -> bool {
+    use std::os::unix::io::AsRawFd;
+
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLHUP | libc::POLLERR,
+        revents: 0,
+    };
+    // SAFETY: `pfd` points to a single valid `libc::pollfd` holding `stream`'s open socket fd.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if rc <= 0 {
+        return false;
+    }
+    (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+}
+
+#[cfg(unix)]
+fn write_ipc_response_best_effort(mut stream: UnixStream, response: &ControlResponse) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
+    let mut bytes = match serde_json::to_vec(response) {
+        Ok(b) if b.len() < MAX_IPC_MESSAGE_BYTES => b,
+        Ok(_) => serde_json::to_vec(&ControlResponse::err(format!(
+            "IPC response exceeded maximum allowed size ({MAX_IPC_MESSAGE_BYTES} bytes)"
+        )))
+        .unwrap_or_default(),
+        Err(_) => return,
+    };
+    if bytes.is_empty() {
+        return;
+    }
+    bytes.push(b'\n');
+    let _ = stream.write_all(&bytes);
+    let _ = stream.flush();
+}
+
+#[cfg(unix)]
+fn serve_ipc_client_thread(stream: UnixStream, req_tx: mpsc::SyncSender<PendingControlRequest>) {
+    let deadline = Instant::now() + IPC_IO_TIMEOUT;
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
 
-    let response = match read_ipc_request(&stream) {
-        Ok(req) => handler(req),
-        Err(err) => ControlResponse::err(format!("invalid IPC request: {err:#}")),
+    let request = match read_ipc_request(&stream) {
+        Ok(req) => req,
+        Err(err) => {
+            write_ipc_response_best_effort(
+                stream,
+                &ControlResponse::err(format!("invalid IPC request: {err:#}")),
+            );
+            return;
+        }
     };
 
-    if let Ok(mut bytes) = serde_json::to_vec(&response) {
-        bytes.push(b'\n');
-        let _ = stream.write_all(&bytes);
-        let _ = stream.flush();
+    if Instant::now() >= deadline || is_unix_peer_disconnected(&stream) {
+        return;
+    }
+
+    let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let pending = PendingControlRequest {
+        request,
+        resp_tx,
+        deadline,
+        cancelled: Arc::clone(&cancelled),
+        peer_stream: stream.try_clone().ok(),
+    };
+
+    if req_tx.try_send(pending).is_err() {
+        write_ipc_response_best_effort(
+            stream,
+            &ControlResponse::err("daemon IPC queue is busy; retry shortly"),
+        );
+        return;
+    }
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match resp_rx.recv_timeout(remaining) {
+        Ok(resp) => {
+            write_ipc_response_best_effort(stream, &resp);
+        }
+        Err(_) => {
+            cancelled.store(true, Ordering::Release);
+        }
     }
 }
 
 #[cfg(unix)]
-fn read_ipc_request(stream: &UnixStream) -> Result<ControlRequest> {
-    let mut reader = BufReader::new(stream.take(MAX_IPC_LINE_BYTES));
+fn read_ipc_line_bounded(stream: &UnixStream, max_bytes: usize) -> Result<String> {
+    let mut reader = BufReader::new(stream.take((max_bytes as u64) + 1));
     let mut line = String::new();
     let n = reader
         .read_line(&mut line)
-        .context("failed to read request line")?;
+        .context("failed to read IPC line")?;
     if n == 0 {
-        bail!("empty request");
+        bail!("empty IPC message");
     }
+    if line.len() > max_bytes || (line.len() == max_bytes && !line.ends_with('\n')) {
+        bail!("IPC message exceeded maximum allowed size ({max_bytes} bytes)");
+    }
+    Ok(line)
+}
+
+#[cfg(unix)]
+fn read_ipc_request(stream: &UnixStream) -> Result<ControlRequest> {
+    let line = read_ipc_line_bounded(stream, MAX_IPC_MESSAGE_BYTES)
+        .context("failed to read request line")?;
     serde_json::from_str(line.trim()).context("failed to parse JSON request")
 }
 
@@ -328,6 +524,15 @@ pub fn try_send_control_request(
     data_dir: &Path,
     req: &ControlRequest,
 ) -> Result<Option<ControlResponse>> {
+    let mut payload = serde_json::to_vec(req).context("failed to serialize IPC request")?;
+    payload.push(b'\n');
+    if payload.len() > MAX_IPC_MESSAGE_BYTES {
+        bail!(
+            "IPC request size ({} bytes) exceeds maximum allowed size ({MAX_IPC_MESSAGE_BYTES} bytes)",
+            payload.len()
+        );
+    }
+
     let socket_path = control_socket_path(data_dir);
     if !socket_path.exists() {
         return Ok(None);
@@ -337,7 +542,7 @@ pub fn try_send_control_request(
         Err(err)
             if matches!(
                 err.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ) =>
         {
             return Ok(None);
@@ -355,21 +560,27 @@ pub fn try_send_control_request(
     stream.set_read_timeout(Some(IPC_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IPC_IO_TIMEOUT))?;
 
-    let mut payload = serde_json::to_vec(req).context("failed to serialize IPC request")?;
-    payload.push(b'\n');
     stream
         .write_all(&payload)
         .context("failed to write IPC request")?;
     stream.flush()?;
 
-    let mut reader = BufReader::new(stream.take(MAX_IPC_LINE_BYTES));
-    let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .context("failed to read IPC response")?;
-    if n == 0 {
-        bail!("daemon closed control socket without sending a response");
-    }
+    let line = match read_ipc_line_bounded(&stream, MAX_IPC_MESSAGE_BYTES) {
+        Ok(line) => line,
+        Err(err) => {
+            if let Some(io_err) = err.chain().find_map(|e| e.downcast_ref::<io::Error>())
+                && matches!(
+                    io_err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                )
+            {
+                return Err(err).context(
+                    "failed to read IPC response (timed out; run 'heard-recorder status' to verify daemon state)",
+                );
+            }
+            return Err(err).context("failed to read IPC response");
+        }
+    };
     let resp: ControlResponse =
         serde_json::from_str(line.trim()).context("failed to parse daemon IPC response")?;
     Ok(Some(resp))
@@ -452,7 +663,7 @@ pub enum Commands {
     /// Record dual-track stereo WAV (single-file via -o/--output or crash-safe 60s chunks into outbox).
     Record {
         /// Output WAV file path (omit to record crash-safe 60s chunks into <data_dir>/outbox).
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with_all = ["chunk_secs", "outbox_dir"])]
         output: Option<PathBuf>,
         /// Optional recording duration in seconds (omit to record until SIGINT/SIGTERM or meeting end).
         #[arg(short, long)]
@@ -616,7 +827,26 @@ pub struct ResolvedRuntimeArgs {
     pub data_dir: PathBuf,
     pub server_url: Option<String>,
     pub auth_token: Option<String>,
+    pub persisted_config: RecorderConfig,
     pub json: bool,
+}
+
+fn normalized_server_url_key(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        format!(
+            "{}://{}{}",
+            scheme.to_ascii_lowercase(),
+            authority.to_ascii_lowercase(),
+            path
+        )
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 impl ResolvedRuntimeArgs {
@@ -627,23 +857,58 @@ impl ResolvedRuntimeArgs {
         json: bool,
     ) -> Result<Self> {
         let data_dir = data_dir.unwrap_or_else(default_data_dir);
-        let persisted = RecorderConfig::load(&data_dir).unwrap_or_default();
+        let persisted = RecorderConfig::load(&data_dir)?;
 
-        let server_url = server_url
+        let explicit_server_url = server_url
             .or_else(|| std::env::var("HEARD_SERVER_URL").ok())
-            .or(persisted.server_url)
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        let auth_token = auth_token
+        let explicit_auth_token = auth_token
             .or_else(|| std::env::var("HEARD_AUTH_TOKEN").ok())
-            .or(persisted.auth_token)
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+
+        let persisted_server_url = persisted
+            .server_url
+            .clone()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let persisted_auth_token = persisted
+            .auth_token
+            .clone()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let resolved_server_url = explicit_server_url
+            .clone()
+            .or_else(|| persisted_server_url.clone());
+
+        let resolved_auth_token = match (explicit_auth_token, persisted_auth_token) {
+            (Some(tok), _) => Some(tok),
+            (None, None) => None,
+            (None, Some(pers_tok)) => match (&explicit_server_url, &persisted_server_url) {
+                (None, _) => Some(pers_tok),
+                (Some(exp_url), Some(pers_url))
+                    if normalized_server_url_key(exp_url)
+                        == normalized_server_url_key(pers_url) =>
+                {
+                    Some(pers_tok)
+                }
+                (Some(exp_url), other_pers_url) => {
+                    bail!(
+                        "refusing to reuse persisted auth_token bound to {:?} for overridden server_url {:?}; pass --auth-token or HEARD_AUTH_TOKEN explicitly",
+                        other_pers_url,
+                        exp_url
+                    );
+                }
+            },
+        };
 
         Ok(Self {
             data_dir,
-            server_url,
-            auth_token,
+            server_url: resolved_server_url,
+            auth_token: resolved_auth_token,
+            persisted_config: persisted,
             json,
         })
     }
@@ -735,17 +1000,50 @@ pub fn cmd_stop(runtime: &ResolvedRuntimeArgs) -> Result<()> {
     Ok(())
 }
 
+fn validate_blacklist_ipc_bounds(cfg: &RecorderConfig, req: &ControlRequest) -> Result<()> {
+    let req_bytes = serde_json::to_vec(req).context("failed to serialize blacklist IPC request")?;
+    if req_bytes.len() >= MAX_IPC_MESSAGE_BYTES {
+        bail!(
+            "blacklist IPC request size ({} bytes) exceeds maximum allowed size ({MAX_IPC_MESSAGE_BYTES} bytes); configuration unchanged",
+            req_bytes.len() + 1
+        );
+    }
+    let snapshot_resp = ControlResponse {
+        ok: true,
+        error: None,
+        status: None,
+        blacklist: Some(cfg.blacklist_snapshot()),
+        session_client_id: None,
+        message: Some("blacklist updated".to_owned()),
+    };
+    let resp_bytes = serde_json::to_vec(&snapshot_resp)
+        .context("failed to serialize blacklist snapshot size check")?;
+    if resp_bytes.len() >= MAX_IPC_MESSAGE_BYTES {
+        bail!(
+            "blacklist IPC response size ({} bytes) exceeds maximum allowed size ({MAX_IPC_MESSAGE_BYTES} bytes); configuration unchanged",
+            resp_bytes.len() + 1
+        );
+    }
+    Ok(())
+}
+
 pub fn apply_blacklist_action(
     data_dir: &Path,
     action: BlacklistAction,
 ) -> Result<BlacklistSnapshot> {
     match action {
         BlacklistAction::Get => {
-            if let Some(resp) = try_send_control_request(data_dir, &ControlRequest::BlacklistGet)?
-                && resp.ok
-                && let Some(snapshot) = resp.blacklist
-            {
-                return Ok(snapshot);
+            if let Some(resp) = try_send_control_request(data_dir, &ControlRequest::BlacklistGet)? {
+                if !resp.ok {
+                    bail!(
+                        "{}",
+                        resp.error
+                            .unwrap_or_else(|| "daemon blacklist get failed".to_owned())
+                    );
+                }
+                if let Some(snapshot) = resp.blacklist {
+                    return Ok(snapshot);
+                }
             }
             let cfg = RecorderConfig::load(data_dir)?;
             Ok(cfg.blacklist_snapshot())
@@ -770,38 +1068,50 @@ pub fn apply_blacklist_action(
                 None
             };
             cfg.normalize();
-            cfg.save(data_dir)?;
+            let req = ControlRequest::BlacklistSet {
+                apps: cfg.custom_blacklist.clone(),
+                use_default_blacklist: use_defaults_opt,
+            };
+            validate_blacklist_ipc_bounds(&cfg, &req)?;
 
-            if let Some(resp) = try_send_control_request(
-                data_dir,
-                &ControlRequest::BlacklistSet {
-                    apps: cfg.custom_blacklist.clone(),
-                    use_default_blacklist: use_defaults_opt,
-                },
-            )? && resp.ok
-                && let Some(snapshot) = resp.blacklist
-            {
-                return Ok(snapshot);
+            if let Some(resp) = try_send_control_request(data_dir, &req)? {
+                if !resp.ok {
+                    bail!(
+                        "{}",
+                        resp.error
+                            .unwrap_or_else(|| "daemon blacklist set failed".to_owned())
+                    );
+                }
+                if let Some(snapshot) = resp.blacklist {
+                    return Ok(snapshot);
+                }
             }
+            cfg.save(data_dir)?;
             Ok(cfg.blacklist_snapshot())
         }
         BlacklistAction::Add { apps } => {
             let mut cfg = RecorderConfig::load(data_dir)?;
             cfg.custom_blacklist.extend(apps);
             cfg.normalize();
-            cfg.save(data_dir)?;
+            let req = ControlRequest::BlacklistSet {
+                apps: cfg.custom_blacklist.clone(),
+                use_default_blacklist: None,
+            };
+            validate_blacklist_ipc_bounds(&cfg, &req)?;
 
-            if let Some(resp) = try_send_control_request(
-                data_dir,
-                &ControlRequest::BlacklistSet {
-                    apps: cfg.custom_blacklist.clone(),
-                    use_default_blacklist: None,
-                },
-            )? && resp.ok
-                && let Some(snapshot) = resp.blacklist
-            {
-                return Ok(snapshot);
+            if let Some(resp) = try_send_control_request(data_dir, &req)? {
+                if !resp.ok {
+                    bail!(
+                        "{}",
+                        resp.error
+                            .unwrap_or_else(|| "daemon blacklist add failed".to_owned())
+                    );
+                }
+                if let Some(snapshot) = resp.blacklist {
+                    return Ok(snapshot);
+                }
             }
+            cfg.save(data_dir)?;
             Ok(cfg.blacklist_snapshot())
         }
         BlacklistAction::Remove { apps } => {
@@ -814,19 +1124,25 @@ pub fn apply_blacklist_action(
             cfg.custom_blacklist
                 .retain(|existing| !remove_set.contains(&normalize_bundle_id(existing)));
             cfg.normalize();
-            cfg.save(data_dir)?;
+            let req = ControlRequest::BlacklistSet {
+                apps: cfg.custom_blacklist.clone(),
+                use_default_blacklist: None,
+            };
+            validate_blacklist_ipc_bounds(&cfg, &req)?;
 
-            if let Some(resp) = try_send_control_request(
-                data_dir,
-                &ControlRequest::BlacklistSet {
-                    apps: cfg.custom_blacklist.clone(),
-                    use_default_blacklist: None,
-                },
-            )? && resp.ok
-                && let Some(snapshot) = resp.blacklist
-            {
-                return Ok(snapshot);
+            if let Some(resp) = try_send_control_request(data_dir, &req)? {
+                if !resp.ok {
+                    bail!(
+                        "{}",
+                        resp.error
+                            .unwrap_or_else(|| "daemon blacklist remove failed".to_owned())
+                    );
+                }
+                if let Some(snapshot) = resp.blacklist {
+                    return Ok(snapshot);
+                }
             }
+            cfg.save(data_dir)?;
             Ok(cfg.blacklist_snapshot())
         }
     }
@@ -898,11 +1214,10 @@ pub fn cmd_outbox(runtime: &ResolvedRuntimeArgs, action: OutboxAction) -> Result
                 )
             })?;
             let auth_token = runtime.auth_token.clone().unwrap_or_default();
-            let persisted = RecorderConfig::load(&runtime.data_dir).unwrap_or_default();
 
             let recovery = recover_incomplete_sessions(&runtime.data_dir)?;
             let mut cfg = UploaderConfig::new(server_url, auth_token);
-            cfg.retain_uploaded = retain_uploaded || persisted.retain_uploaded;
+            cfg.retain_uploaded = retain_uploaded || runtime.persisted_config.retain_uploaded;
             let uploader = Uploader::new(cfg)?;
             let flush = uploader.flush_outbox(&outbox, !respect_backoff)?;
 
@@ -1028,6 +1343,7 @@ mod tests {
             data_dir: data_dir.clone(),
             server_url: Some("http://127.0.0.1:8080".to_owned()),
             auth_token: None,
+            persisted_config: RecorderConfig::default(),
             json: true,
         };
         let status = resolve_status(&runtime).unwrap();
@@ -1278,5 +1594,338 @@ mod tests {
             }
             _ => panic!("expected Daemon"),
         }
+    }
+
+    #[test]
+    fn corrupted_config_json_returns_parse_error_instead_of_falling_back_to_defaults() {
+        let data_dir = temp_data_dir("corrupt-config");
+        fs::write(
+            config_file_path(&data_dir),
+            br#"{"retain_uploaded": true, "custom_blacklist": ["com.music"],}"#,
+        )
+        .unwrap();
+
+        let err = RecorderConfig::load(&data_dir).expect_err("malformed JSON must error");
+        assert!(err.to_string().contains("failed to parse"));
+
+        let runtime_err = ResolvedRuntimeArgs::from_cli(Some(data_dir.clone()), None, None, false)
+            .expect_err("ResolvedRuntimeArgs must not swallow malformed config.json");
+        assert!(runtime_err.to_string().contains("failed to parse"));
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn overriding_server_url_does_not_leak_persisted_auth_token_to_different_origin() {
+        let data_dir = temp_data_dir("cross-origin-token");
+        let cfg = RecorderConfig {
+            server_url: Some("http://127.0.0.1:8080".to_owned()),
+            auth_token: Some("secret-token-A".to_owned()),
+            retain_uploaded: true,
+            ..RecorderConfig::default()
+        };
+        cfg.save(&data_dir).unwrap();
+
+        // No override -> uses persisted server A and token A.
+        let r_default =
+            ResolvedRuntimeArgs::from_cli(Some(data_dir.clone()), None, None, false).unwrap();
+        assert_eq!(r_default.server_url.as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(r_default.auth_token.as_deref(), Some("secret-token-A"));
+
+        // Same origin with trailing slash -> safe to reuse token A.
+        let r_same = ResolvedRuntimeArgs::from_cli(
+            Some(data_dir.clone()),
+            Some("http://127.0.0.1:8080/".to_owned()),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(r_same.auth_token.as_deref(), Some("secret-token-A"));
+
+        // Different server B without explicit --auth-token -> MUST error clearly (never leak A's token!).
+        let err = ResolvedRuntimeArgs::from_cli(
+            Some(data_dir.clone()),
+            Some("http://127.0.0.1:9090".to_owned()),
+            None,
+            false,
+        )
+        .expect_err("cross-origin server override without explicit token must fail");
+        assert!(
+            err.to_string().contains("refusing to reuse persisted auth_token"),
+            "unexpected error: {err}"
+        );
+
+        // Different server B WITH explicit --auth-token -> succeeds with B's token.
+        let r_b = ResolvedRuntimeArgs::from_cli(
+            Some(data_dir.clone()),
+            Some("http://127.0.0.1:9090".to_owned()),
+            Some("secret-token-B".to_owned()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(r_b.server_url.as_deref(), Some("http://127.0.0.1:9090"));
+        assert_eq!(r_b.auth_token.as_deref(), Some("secret-token-B"));
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn record_rejects_conflicting_output_with_chunk_secs_or_outbox_dir() {
+        assert!(
+            Cli::try_parse_from([
+                "heard-recorder",
+                "record",
+                "-o",
+                "out.wav",
+                "--chunk-secs",
+                "60",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "heard-recorder",
+                "record",
+                "-o",
+                "out.wav",
+                "--outbox-dir",
+                "/tmp/alt",
+            ])
+            .is_err()
+        );
+        // Single-file alone and chunked alone remain valid.
+        assert!(Cli::try_parse_from(["heard-recorder", "record", "-o", "out.wav"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "heard-recorder",
+                "record",
+                "--chunk-secs",
+                "60",
+                "--outbox-dir",
+                "/tmp/alt",
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn blacklist_snapshot_with_overrides_incorporates_daemon_cli_flags() {
+        let cfg = RecorderConfig {
+            use_default_blacklist: true,
+            custom_blacklist: vec!["com.custom.one".to_owned()],
+            ..RecorderConfig::default()
+        };
+
+        let snap = cfg.blacklist_snapshot_with_overrides(
+            &["com.cli.extra".to_owned()],
+            true, // --no-default-blacklist
+        );
+        assert!(!snap.use_default_blacklist);
+        assert!(snap.effective_apps.contains(&"com.custom.one".to_owned()));
+        assert!(snap.effective_apps.contains(&"com.cli.extra".to_owned()));
+        assert!(
+            !snap.effective_apps.contains(&"com.apple.music".to_owned()),
+            "default entertainment app must be excluded when --no-default-blacklist is active"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_slow_clients_do_not_block_ipc_and_disconnected_start_is_dropped() {
+        let data_dir = temp_data_dir("nonblocking-ipc");
+        let server = ControlServer::bind(&data_dir).unwrap();
+        let sock_path = server.socket_path().to_path_buf();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let server_thread = thread::spawn(move || {
+            while !done_bg.load(Ordering::Acquire) {
+                server.poll_once(|req| match req {
+                    ControlRequest::Status => ControlResponse {
+                        ok: true,
+                        error: None,
+                        status: Some(RecorderStatus {
+                            state: "idle".to_owned(),
+                            active_meeting_app: None,
+                            recording_duration_sec: 0.0,
+                            outbox_pending: 0,
+                            outbox_failed: 0,
+                            server_configured: false,
+                        }),
+                        blacklist: None,
+                        session_client_id: None,
+                        message: None,
+                    },
+                    _ => ControlResponse::err("unexpected"),
+                });
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        // Two idle clients connect and send nothing at all.
+        let _idle1 = UnixStream::connect(&sock_path).unwrap();
+        let _idle2 = UnixStream::connect(&sock_path).unwrap();
+
+        // Third client must receive immediate Status response well under 1s!
+        let t0 = Instant::now();
+        let resp = send_control_request(&data_dir, &ControlRequest::Status).unwrap();
+        assert_eq!(resp.status.unwrap().state, "idle");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "slow idle clients must not block Status IPC (took {:?})",
+            t0.elapsed()
+        );
+
+        done.store(true, Ordering::Release);
+        server_thread.join().unwrap();
+
+        // Now test that a disconnected Start request queued before poll_once is NEVER executed!
+        let server2 = ControlServer::bind(&data_dir).unwrap();
+        let sock_path2 = server2.socket_path().to_path_buf();
+        {
+            let mut client = UnixStream::connect(&sock_path2).unwrap();
+            let payload =
+                serde_json::to_vec(&ControlRequest::Start {
+                    title_hint: Some("ghost".to_owned()),
+                    tags: vec![],
+                })
+                .unwrap();
+            client.write_all(&payload).unwrap();
+            client.write_all(b"\n").unwrap();
+            client.flush().unwrap();
+            // Give the server's client thread a moment to read & enqueue the request,
+            // then abruptly close the client socket (simulating client timeout/exit).
+            thread::sleep(Duration::from_millis(40));
+            drop(client);
+        }
+        thread::sleep(Duration::from_millis(40));
+
+        let mut executed_starts = 0usize;
+        server2.poll_once(|req| {
+            if matches!(req, ControlRequest::Start { .. }) {
+                executed_starts += 1;
+            }
+            ControlResponse::err("should not run")
+        });
+        assert_eq!(
+            executed_starts, 0,
+            "disconnected/timed-out Start request must be dropped without executing side effects"
+        );
+
+        drop(server2);
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_blacklist_roundtrips_over_ipc_and_oversized_rejects_without_desyncing_disk() {
+        let data_dir = temp_data_dir("big-bl");
+        // Pre-populate upload fields on disk to also verify daemon BlacklistSet preserves them!
+        let initial_disk = RecorderConfig {
+            server_url: Some("https://heard.example.com".to_owned()),
+            auth_token: Some("keep-me".to_owned()),
+            retain_uploaded: true,
+            ..RecorderConfig::default()
+        };
+        initial_disk.save(&data_dir).unwrap();
+
+        let server = ControlServer::bind(&data_dir).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let dir_bg = data_dir.clone();
+
+        let server_thread = thread::spawn(move || {
+            let mut live_cfg = RecorderConfig::default();
+            while !done_bg.load(Ordering::Acquire) {
+                server.poll_once(|req| match req {
+                    ControlRequest::BlacklistGet => ControlResponse {
+                        ok: true,
+                        error: None,
+                        status: None,
+                        blacklist: Some(live_cfg.blacklist_snapshot()),
+                        session_client_id: None,
+                        message: None,
+                    },
+                    ControlRequest::BlacklistSet {
+                        apps,
+                        use_default_blacklist,
+                    } => {
+                        let mut disk = RecorderConfig::load(&dir_bg).unwrap();
+                        disk.custom_blacklist = apps;
+                        if let Some(use_def) = use_default_blacklist {
+                            disk.use_default_blacklist = use_def;
+                        }
+                        disk.normalize();
+                        disk.save(&dir_bg).unwrap();
+                        live_cfg = disk;
+                        ControlResponse {
+                            ok: true,
+                            error: None,
+                            status: None,
+                            blacklist: Some(live_cfg.blacklist_snapshot()),
+                            session_client_id: None,
+                            message: Some("updated".to_owned()),
+                        }
+                    }
+                    _ => ControlResponse::err("unexpected"),
+                });
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        // 1. 1500 bundle IDs (> 64 KiB response!) must succeed over 1 MiB IPC cleanly!
+        let apps_1500: Vec<String> = (0..1500)
+            .map(|i| format!("com.example.entertainment.app{i:04}"))
+            .collect();
+        let snap = apply_blacklist_action(
+            &data_dir,
+            BlacklistAction::Set {
+                apps: apps_1500.clone(),
+                no_default_blacklist: false,
+                use_default_blacklist: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(snap.custom_apps.len(), 1500);
+
+        let snap_get = apply_blacklist_action(&data_dir, BlacklistAction::Get).unwrap();
+        assert_eq!(snap_get.custom_apps.len(), 1500);
+
+        // Verify upload fields in config.json were preserved!
+        let disk_after_1500 = RecorderConfig::load(&data_dir).unwrap();
+        assert_eq!(
+            disk_after_1500.server_url.as_deref(),
+            Some("https://heard.example.com")
+        );
+        assert_eq!(disk_after_1500.auth_token.as_deref(), Some("keep-me"));
+        assert!(disk_after_1500.retain_uploaded);
+
+        // 2. Intentionally oversized (> 1 MiB) list must fail BEFORE touching disk or live daemon!
+        let huge_apps: Vec<String> = (0..25_000)
+            .map(|i| format!("com.example.very.long.bundle.identifier.entry{i:06}"))
+            .collect();
+        let err = apply_blacklist_action(
+            &data_dir,
+            BlacklistAction::Set {
+                apps: huge_apps,
+                no_default_blacklist: false,
+                use_default_blacklist: false,
+            },
+        )
+        .expect_err("oversized blacklist must be rejected before writing disk");
+        assert!(
+            err.to_string().contains("exceeds maximum allowed size"),
+            "unexpected error: {err}"
+        );
+
+        // Disk and live daemon remain 100% in sync at 1500 entries!
+        let disk_after_huge = RecorderConfig::load(&data_dir).unwrap();
+        assert_eq!(disk_after_huge.custom_blacklist.len(), 1500);
+        let live_after_huge = apply_blacklist_action(&data_dir, BlacklistAction::Get).unwrap();
+        assert_eq!(live_after_huge.custom_apps.len(), 1500);
+
+        done.store(true, Ordering::Release);
+        server_thread.join().unwrap();
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

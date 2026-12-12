@@ -1,6 +1,9 @@
 use crate::capture::SampleConsumer;
 use crate::capture::resampler::{MonoResampler, sanitize_sample};
-use crate::chunker::{ChunkedSessionConfig, ChunkedSessionWriter, SealedSession};
+use crate::chunker::{
+    ChunkedSessionConfig, ChunkedSessionWriter, RiffCapacityLimitError, SealedSession,
+};
+use crate::meta::now_utc;
 use crate::preroll::PreRollBuffer;
 use anyhow::{Context, Result};
 use hound::{SampleFormat, WavSpec, WavWriter};
@@ -604,7 +607,7 @@ impl<'a> MixerState<'a> {
 
     fn promote_to_recording(
         &mut self,
-        target: RecordingTarget,
+        mut target: RecordingTarget,
         target_sample_rate: u32,
     ) -> Result<u64> {
         let MixerSink::Standby(ref mut preroll) = self.sink else {
@@ -612,6 +615,16 @@ impl<'a> MixerState<'a> {
         };
 
         let buffered_frames = preroll.frame_count();
+        if let RecordingTarget::Chunked(ref mut cfg) = target
+            && cfg.started_at_override.is_none()
+            && buffered_frames > 0
+            && target_sample_rate > 0
+        {
+            let preroll_nanos =
+                ((buffered_frames as u128) * 1_000_000_000u128) / u128::from(target_sample_rate);
+            let backdated = now_utc() - time::Duration::nanoseconds(preroll_nanos as i64);
+            cfg.started_at_override = Some(backdated);
+        }
         let mut writer = RecordingSink::from_target(target, target_sample_rate)?;
         let mut flushed = 0u64;
         let max_frames = self.max_frames;
@@ -623,7 +636,7 @@ impl<'a> MixerState<'a> {
 
         preroll.drain_into_with_flags(|left_i16, right_i16, mic_zero, sys_zero| -> Result<()> {
             if *frames_written >= max_frames {
-                anyhow::bail!("WAV 4 GiB RIFF size limit reached");
+                return Err(anyhow::Error::new(RiffCapacityLimitError));
             }
             writer
                 .write_stereo_frame(left_i16, right_i16)
@@ -672,7 +685,7 @@ impl<'a> MixerState<'a> {
                 }
                 MixerSink::Recording(writer) => {
                     if self.frames_written >= self.max_frames {
-                        anyhow::bail!("WAV 4 GiB RIFF size limit reached");
+                        return Err(anyhow::Error::new(RiffCapacityLimitError));
                     }
                     if mic_zero {
                         self.mic_zero_filled_frames += 1;
@@ -701,7 +714,7 @@ impl<'a> MixerState<'a> {
             MixerSink::Recording(writer) => {
                 for _ in 0..count {
                     if self.frames_written >= self.max_frames {
-                        anyhow::bail!("WAV 4 GiB RIFF size limit reached");
+                        return Err(anyhow::Error::new(RiffCapacityLimitError));
                     }
                     self.mic_zero_filled_frames += 1;
                     self.sys_zero_filled_frames += 1;
@@ -774,13 +787,21 @@ impl<'a> MixerState<'a> {
         }
     }
 
-    fn finalize_best_effort(self) {
+    fn finalize_best_effort(self, seal_chunked: bool) {
         match self.sink {
             MixerSink::Recording(RecordingSink::SingleFile(writer)) => {
                 let _ = writer.finalize();
             }
             MixerSink::Recording(RecordingSink::Chunked(chunker)) => {
-                chunker.finalize_best_effort();
+                if seal_chunked {
+                    if let Err(err) = chunker.finish_and_seal() {
+                        eprintln!(
+                            "mixer: warning: failed to seal chunked session at RIFF capacity limit: {err:#}"
+                        );
+                    }
+                } else {
+                    chunker.finalize_best_effort();
+                }
             }
             MixerSink::Standby(_) => {}
         }
@@ -1250,7 +1271,8 @@ fn run_mixer_loop_with_context(
     match loop_result {
         Ok(()) => state.finalize(wall_clock.zero_filled_frames(), wall_clock.reanchor_count()),
         Err(err) => {
-            state.finalize_best_effort();
+            let seal_chunked = err.downcast_ref::<RiffCapacityLimitError>().is_some();
+            state.finalize_best_effort(seal_chunked);
             Err(err)
         }
     }
@@ -2297,6 +2319,127 @@ mod tests {
             assert_eq!(left[i], f32_to_i16(mic_tone[i]), "left mismatch at {i}");
             assert_eq!(right[i], f32_to_i16(sys_tone[i]), "right mismatch at {i}");
         }
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn standby_preroll_promotion_to_chunked_backdates_started_at_and_never_stamps_future_ended_at() {
+        use crate::meta::parse_strict_rfc3339;
+
+        let data_dir = temp_wav_path("preroll-backdate").with_extension("dir");
+        let _ = std::fs::remove_dir_all(&data_dir);
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let sr = 8_000u32;
+        let (mut mic_tx, mic_rx) = create_ring_buffer(65_536);
+        let (mut sys_tx, sys_rx) = create_ring_buffer(65_536);
+        let armed = Arc::new(AtomicBool::new(true));
+
+        let mut cfg = MixerConfig::new(sr, sr, sr);
+        cfg.wall_clock_lag_threshold = Duration::from_secs(60);
+
+        // Standby with 2s pre-roll capacity (16,000 frames at 8 kHz).
+        let handle =
+            AudioMixerHandle::spawn_standby(2, cfg, mic_rx, sys_rx, Arc::clone(&armed)).unwrap();
+
+        // Feed 2.0 seconds of audio into standby pre-roll.
+        let preroll_tone = sine_wave(440.0, sr, 16_000, 0.5);
+        assert_eq!(mic_tx.push_slice(&preroll_tone), 16_000);
+        assert_eq!(sys_tx.push_slice(&preroll_tone), 16_000);
+        thread::sleep(Duration::from_millis(60));
+
+        let promote_time = now_utc();
+        let session_cfg = ChunkedSessionConfig::new(data_dir.clone(), "zoom", sr, 60);
+        let flushed = handle
+            .promote_to_chunked_cancellable(session_cfg, Arc::new(AtomicBool::new(false)))
+            .unwrap()
+            .expect("promoted");
+        assert_eq!(flushed, 16_000);
+
+        // Feed 0.5 seconds (4,000 frames) of post-promotion live audio.
+        let live_tone = sine_wave(880.0, sr, 4_000, 0.5);
+        assert_eq!(mic_tx.push_slice(&live_tone), 4_000);
+        assert_eq!(sys_tx.push_slice(&live_tone), 4_000);
+        thread::sleep(Duration::from_millis(550));
+
+        let stats = handle.stop_and_join().unwrap();
+        let stop_done_time = now_utc();
+        let sealed = stats.sealed_session.expect("expected sealed session");
+        assert_eq!(sealed.frames_written, 20_000);
+        assert_eq!(sealed.meta.duration_ms, Some(2_500));
+
+        let started = parse_strict_rfc3339(&sealed.meta.started_at).unwrap();
+        let ended = parse_strict_rfc3339(sealed.meta.ended_at.as_deref().unwrap()).unwrap();
+
+        // started_at must be backdated ~2.0s before promote_time!
+        let backdate_ms = (promote_time - started).whole_milliseconds();
+        assert!(
+            (1_500..=2_500).contains(&backdate_ms),
+            "expected started_at backdated by ~2000ms before promote_time, got {backdate_ms}ms (started={started}, promote={promote_time})"
+        );
+        // ended_at must NOT be stamped in the future past stop_done_time!
+        assert!(
+            ended <= stop_done_time + time::Duration::milliseconds(250),
+            "ended_at ({ended}) must not be in the future past stop_done_time ({stop_done_time})"
+        );
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn chunked_riff_capacity_guard_seals_session_into_outbox_instead_of_stranding_staging() {
+        use crate::chunker::staging_root;
+        use crate::outbox::Outbox;
+
+        let data_dir = temp_wav_path("chunked-riff-limit").with_extension("dir");
+        let _ = std::fs::remove_dir_all(&data_dir);
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let (mut mic_tx, mic_rx) = create_ring_buffer(4_096);
+        let (mut sys_tx, sys_rx) = create_ring_buffer(4_096);
+
+        let tone = sine_wave(440.0, 48_000, 250, 0.5);
+        assert_eq!(mic_tx.push_slice(&tone), 250);
+        assert_eq!(sys_tx.push_slice(&tone), 250);
+
+        let cfg = MixerConfig::new(48_000, 48_000, 48_000);
+        let session_cfg = ChunkedSessionConfig::new(data_dir.clone(), "zoom", 48_000, 60);
+        let sid = session_cfg.session_client_id.clone();
+        let writer = ChunkedSessionWriter::create(session_cfg).unwrap();
+
+        let armed = AtomicBool::new(true);
+        let (_ctrl_tx, ctrl_rx) = mpsc::sync_channel(CONTROL_CHANNEL_CAPACITY);
+        let stop_flag = AtomicBool::new(true);
+        let err = run_mixer_loop_with_context(
+            MixerSink::Recording(RecordingSink::Chunked(Box::new(writer))),
+            mic_rx,
+            sys_rx,
+            MixerLoopContext {
+                config: cfg,
+                capture_armed: &armed,
+                ctrl_rx,
+                stop_flag: &stop_flag,
+                frames_written_live: None,
+                max_frames: 100,
+            },
+        )
+        .expect_err("expected RIFF capacity limit error");
+        assert!(err.downcast_ref::<RiffCapacityLimitError>().is_some());
+
+        // Session must be sealed into outbox/ and cleaned from staging/ (never stranded!).
+        assert!(
+            !staging_root(&data_dir).join(&sid).exists(),
+            "staging dir must not remain stranded after RIFF limit seal"
+        );
+        let outbox = Outbox::new(data_dir.clone());
+        let entries = outbox.list().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].session_client_id, sid);
+        let (spec, left, right) = read_stereo_wav(&entries[0].audio_path);
+        assert_eq!(spec.channels, 2);
+        assert_eq!(left.len(), 100);
+        assert_eq!(right.len(), 100);
 
         let _ = std::fs::remove_dir_all(&data_dir);
     }

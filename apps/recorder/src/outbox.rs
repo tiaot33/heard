@@ -1,18 +1,93 @@
 use crate::chunker::outbox_root;
 use crate::meta::{
-    IngestMeta, format_rfc3339_utc, parse_strict_rfc3339, sync_dir, write_atomic_file,
+    IngestMeta, format_rfc3339_utc, hex_encode_lower, now_utc, parse_strict_rfc3339, sync_dir,
+    write_atomic_file,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::fs;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use time::OffsetDateTime;
 
 const AUDIO_FILE_NAME: &str = "audio.wav";
 const META_FILE_NAME: &str = "meta.json";
 const UPLOAD_STATE_FILE_NAME: &str = "upload_state.json";
+const UPLOAD_LOCK_FILE_NAME: &str = ".upload.lock";
 const UPLOADED_DIR_NAME: &str = "uploaded";
+
+pub struct OutboxSessionLock {
+    _file: File,
+}
+
+impl OutboxSessionLock {
+    pub fn try_acquire(entry_dir: &Path) -> Result<Option<Self>> {
+        let lock_path = entry_dir.join(UPLOAD_LOCK_FILE_NAME);
+        let file = match OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to open lock file {}", lock_path.display()));
+            }
+        };
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::io::AsRawFd;
+
+            // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                    || err.raw_os_error() == Some(libc::EAGAIN)
+                {
+                    return Ok(None);
+                }
+                return Err(err).with_context(|| {
+                    format!("failed to acquire flock on {}", lock_path.display())
+                });
+            }
+
+            // Confirm the lock file still points to the same inode in `entry_dir`
+            // (protects against racing a concurrent rename/removal that unlinked our fd).
+            let fd_meta = match file.metadata() {
+                Ok(m) => m,
+                Err(_) => return Ok(None),
+            };
+            let path_meta = match fs::metadata(&lock_path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("failed to verify lock file {}", lock_path.display())
+                    });
+                }
+            };
+            if fd_meta.dev() != path_meta.dev() || fd_meta.ino() != path_meta.ino() {
+                return Ok(None);
+            }
+        }
+
+        if !entry_dir.join(AUDIO_FILE_NAME).is_file() || !entry_dir.join(META_FILE_NAME).is_file() {
+            return Ok(None);
+        }
+
+        Ok(Some(Self { _file: file }))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -159,11 +234,30 @@ impl Outbox {
         }
 
         let mut entries = Vec::new();
-        for dir_entry in
+        for dir_entry_res in
             fs::read_dir(&root).with_context(|| format!("failed to read {}", root.display()))?
         {
-            let dir_entry = dir_entry?;
-            if !dir_entry.file_type()?.is_dir() {
+            let dir_entry = match dir_entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    eprintln!(
+                        "outbox: warning: failed to read directory entry in {}: {err}",
+                        root.display()
+                    );
+                    continue;
+                }
+            };
+            let is_dir = match dir_entry.file_type() {
+                Ok(ft) => ft.is_dir(),
+                Err(err) => {
+                    eprintln!(
+                        "outbox: warning: failed to stat {}: {err}",
+                        dir_entry.path().display()
+                    );
+                    continue;
+                }
+            };
+            if !is_dir {
                 continue;
             }
             let Some(name) = dir_entry.file_name().to_str().map(str::to_owned) else {
@@ -174,46 +268,16 @@ impl Outbox {
             }
 
             let dir = dir_entry.path();
-            let audio_path = dir.join(AUDIO_FILE_NAME);
-            let meta_path = dir.join(META_FILE_NAME);
-            let state_path = dir.join(UPLOAD_STATE_FILE_NAME);
-            if !audio_path.is_file() || !meta_path.is_file() {
-                continue;
-            }
-
-            let audio_size_bytes = fs::metadata(&audio_path)?.len();
-            let meta_bytes = fs::read(&meta_path)
-                .with_context(|| format!("failed to read {}", meta_path.display()))?;
-            let meta = match IngestMeta::from_json_strict(&meta_bytes) {
-                Ok(m) => m,
+            match self.load_entry_from_dir(&dir, &name) {
+                Ok(Some(entry)) => entries.push(entry),
+                Ok(None) => {}
                 Err(err) => {
                     eprintln!(
-                        "outbox: warning: skipping invalid meta.json in {}: {err:#}",
+                        "outbox: warning: skipping unreadable/corrupt outbox session {}: {err:#}",
                         dir.display()
                     );
-                    continue;
                 }
-            };
-
-            let state = match fs::read(&state_path) {
-                Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| UploadState::new_pending()),
-                Err(_) => UploadState::new_pending(),
-            };
-
-            let session_client_id = meta
-                .session_client_id
-                .clone()
-                .unwrap_or_else(|| name.clone());
-
-            entries.push(OutboxEntry {
-                session_client_id,
-                dir,
-                audio_path,
-                state_path,
-                meta,
-                state,
-                audio_size_bytes,
-            });
+            }
         }
 
         entries.sort_by(|a, b| {
@@ -223,6 +287,63 @@ impl Outbox {
                 .then_with(|| a.session_client_id.cmp(&b.session_client_id))
         });
         Ok(entries)
+    }
+
+    pub fn reload_entry(&self, dir: &Path) -> Result<Option<OutboxEntry>> {
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+            return Ok(None);
+        };
+        self.load_entry_from_dir(dir, name)
+    }
+
+    fn load_entry_from_dir(&self, dir: &Path, fallback_name: &str) -> Result<Option<OutboxEntry>> {
+        let audio_path = dir.join(AUDIO_FILE_NAME);
+        let meta_path = dir.join(META_FILE_NAME);
+        let state_path = dir.join(UPLOAD_STATE_FILE_NAME);
+        if !audio_path.is_file() || !meta_path.is_file() {
+            return Ok(None);
+        }
+
+        let audio_size_bytes = match fs::metadata(&audio_path) {
+            Ok(m) => m.len(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to stat {}", audio_path.display()));
+            }
+        };
+        let meta_bytes = match fs::read(&meta_path) {
+            Ok(b) => b,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to read {}", meta_path.display()));
+            }
+        };
+        let meta = IngestMeta::from_json_strict(&meta_bytes)
+            .with_context(|| format!("invalid meta.json in {}", dir.display()))?;
+
+        let state = match fs::read(&state_path) {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).unwrap_or_else(|_| UploadState::new_pending())
+            }
+            Err(_) => UploadState::new_pending(),
+        };
+
+        let session_client_id = meta
+            .session_client_id
+            .clone()
+            .unwrap_or_else(|| fallback_name.to_owned());
+
+        Ok(Some(OutboxEntry {
+            session_client_id,
+            dir: dir.to_path_buf(),
+            audio_path,
+            state_path,
+            meta,
+            state,
+            audio_size_bytes,
+        }))
     }
 
     pub fn summary(&self) -> Result<OutboxSummary> {
@@ -252,13 +373,29 @@ impl Outbox {
     }
 
     pub fn save_state(&self, entry: &OutboxEntry, state: &UploadState) -> Result<()> {
+        if !entry.dir.is_dir()
+            || !entry.audio_path.is_file()
+            || !entry.dir.join(META_FILE_NAME).is_file()
+        {
+            return Ok(());
+        }
         let bytes =
             serde_json::to_vec_pretty(state).context("failed to serialize upload_state.json")?;
         write_atomic_file(&entry.state_path, &bytes)
     }
 
-    pub fn complete_upload(&self, entry: &OutboxEntry, retain_uploaded: bool) -> Result<()> {
+    pub fn complete_upload(
+        &self,
+        entry: &OutboxEntry,
+        retain_uploaded: bool,
+    ) -> Result<Option<PathBuf>> {
+        if !entry.dir.is_dir() || !entry.audio_path.is_file() {
+            return Ok(None);
+        }
+
         if retain_uploaded {
+            static RETAIN_SUFFIX_SEQ: AtomicU64 = AtomicU64::new(0);
+
             let uploaded_dir = self.uploaded_root();
             fs::create_dir_all(&uploaded_dir).with_context(|| {
                 format!("failed to create uploaded dir {}", uploaded_dir.display())
@@ -266,37 +403,76 @@ impl Outbox {
             let folder_name = entry
                 .dir
                 .file_name()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(&entry.session_client_id));
-            let dest = uploaded_dir.join(folder_name);
-            if dest.exists() {
-                fs::remove_dir_all(&dest).with_context(|| {
-                    format!("failed to clear previous uploaded dir {}", dest.display())
-                })?;
-            }
-            fs::rename(&entry.dir, &dest).with_context(|| {
+                .and_then(|n| n.to_str())
+                .unwrap_or(&entry.session_client_id)
+                .to_owned();
+            let primary_dest = uploaded_dir.join(&folder_name);
+
+            let final_dest = if primary_dest.exists() {
+                if uploaded_copy_matches_sha(&primary_dest, &entry.meta.sha256) {
+                    remove_dir_if_exists(&entry.dir)?;
+                    sync_dir(&self.root());
+                    return Ok(Some(primary_dest));
+                }
+                let seq = RETAIN_SUFFIX_SEQ.fetch_add(1, Ordering::Relaxed);
+                let ts_ms = now_utc().unix_timestamp_nanos() / 1_000_000;
+                let mut candidate = uploaded_dir.join(format!("{folder_name}-{ts_ms}-{seq}"));
+                let mut attempt = 0u32;
+                while candidate.exists() {
+                    attempt += 1;
+                    candidate =
+                        uploaded_dir.join(format!("{folder_name}-{ts_ms}-{seq}-{attempt}"));
+                }
+                candidate
+            } else {
+                primary_dest
+            };
+
+            fs::rename(&entry.dir, &final_dest).with_context(|| {
                 format!(
                     "failed to move uploaded session {} -> {}",
                     entry.dir.display(),
-                    dest.display()
+                    final_dest.display()
                 )
             })?;
+            let _ = fs::remove_file(final_dest.join(UPLOAD_LOCK_FILE_NAME));
+            sync_dir(&final_dest);
             sync_dir(&uploaded_dir);
             sync_dir(&self.root());
+            Ok(Some(final_dest))
         } else {
             remove_dir_if_exists(&entry.dir)?;
             sync_dir(&self.root());
+            Ok(None)
         }
-        Ok(())
     }
 }
 
-fn remove_dir_if_exists(path: &Path) -> Result<()> {
-    if path.exists() {
-        fs::remove_dir_all(path)
-            .with_context(|| format!("failed to remove outbox directory {}", path.display()))?;
+fn uploaded_copy_matches_sha(dir: &Path, expected_sha256: &str) -> bool {
+    let audio_path = dir.join(AUDIO_FILE_NAME);
+    let Ok(mut f) = File::open(&audio_path) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
     }
-    Ok(())
+    hex_encode_lower(&hasher.finalize()) == expected_sha256
+}
+
+fn remove_dir_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => {
+            Err(err).with_context(|| format!("failed to remove outbox directory {}", path.display()))
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,16 +1,19 @@
 use crate::meta::now_utc;
-use crate::outbox::{Outbox, OutboxEntry};
+use crate::outbox::{Outbox, OutboxEntry, OutboxSessionLock, UploadStatus};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use uuid::Uuid;
 
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+pub const DEFAULT_AWAIT_100_TIMEOUT: Duration = Duration::from_millis(500);
 pub const DEFAULT_BASE_BACKOFF: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(300);
 const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
@@ -22,6 +25,7 @@ pub struct UploaderConfig {
     pub retain_uploaded: bool,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
+    pub await_100_timeout: Duration,
     pub base_backoff: Duration,
     pub max_backoff: Duration,
 }
@@ -34,6 +38,7 @@ impl UploaderConfig {
             retain_uploaded: false,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            await_100_timeout: DEFAULT_AWAIT_100_TIMEOUT,
             base_backoff: DEFAULT_BASE_BACKOFF,
             max_backoff: DEFAULT_MAX_BACKOFF,
         }
@@ -51,7 +56,6 @@ impl UploaderConfig {
 pub struct UploadSuccessResponse {
     pub session_id: String,
     pub job_id: String,
-    #[serde(default)]
     pub deduplicated: bool,
     #[serde(default)]
     pub status: String,
@@ -65,7 +69,7 @@ pub enum UploadAttemptOutcome {
         message: String,
     },
     PermanentError {
-        http_status: u16,
+        http_status: Option<u16>,
         message: String,
     },
 }
@@ -78,6 +82,8 @@ pub struct FlushReport {
     pub retryable_failed: usize,
     pub permanent_failed: usize,
     pub remaining_pending: usize,
+    #[serde(skip)]
+    pub uploaded_destinations: BTreeMap<String, Option<PathBuf>>,
 }
 
 enum MultipartStage {
@@ -219,17 +225,41 @@ impl Uploader {
             .http_status_as_error(false)
             .timeout_connect(Some(config.connect_timeout))
             .timeout_global(Some(config.request_timeout))
+            .timeout_await_100(Some(config.await_100_timeout))
             .build();
         let agent = ureq::Agent::new_with_config(agent_cfg);
         Ok(Self { config, agent })
     }
 
     pub fn upload_entry(&self, entry: &OutboxEntry) -> Result<UploadAttemptOutcome> {
-        let meta_bytes = entry
-            .meta
-            .to_validated_json_bytes()
-            .context("outbox entry failed metadata schema validation before upload")?;
-        let reader = MultipartUploadReader::new(&meta_bytes, &entry.audio_path)?;
+        if let Err(err) = entry.meta.validate_desktop_outbox_invariants() {
+            return Ok(UploadAttemptOutcome::PermanentError {
+                http_status: None,
+                message: format!(
+                    "local outbox metadata failed desktop single-file dual-track validation: {err:#}"
+                ),
+            });
+        }
+        let meta_bytes = match entry.meta.to_validated_json_bytes() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return Ok(UploadAttemptOutcome::PermanentError {
+                    http_status: None,
+                    message: format!(
+                        "outbox entry failed metadata schema validation before upload: {err:#}"
+                    ),
+                });
+            }
+        };
+        let reader = match MultipartUploadReader::new(&meta_bytes, &entry.audio_path) {
+            Ok(r) => r,
+            Err(err) => {
+                return Ok(UploadAttemptOutcome::RetryableError {
+                    http_status: None,
+                    message: format!("local audio read error: {err:#}"),
+                });
+            }
+        };
         let content_type = reader.content_type();
         let content_length = reader.content_length().to_string();
         let url = self.config.upload_endpoint();
@@ -238,7 +268,8 @@ impl Uploader {
             .agent
             .post(&url)
             .header("Content-Type", &content_type)
-            .header("Content-Length", &content_length);
+            .header("Content-Length", &content_length)
+            .header("Expect", "100-continue");
         if !self.config.auth_token.is_empty() {
             req = req.header("Authorization", &format!("Bearer {}", self.config.auth_token));
         }
@@ -261,28 +292,43 @@ impl Uploader {
 
         match status {
             200 | 201 => match serde_json::from_slice::<UploadSuccessResponse>(&body_bytes) {
-                Ok(parsed)
-                    if !parsed.session_id.trim().is_empty()
-                        && !parsed.job_id.trim().is_empty() =>
-                {
+                Ok(parsed) => {
+                    if parsed.session_id.trim().is_empty() || parsed.job_id.trim().is_empty() {
+                        return Ok(UploadAttemptOutcome::RetryableError {
+                            http_status: Some(status),
+                            message: format!(
+                                "server returned HTTP {status} without required session_id/job_id: {body_text}"
+                            ),
+                        });
+                    }
+                    let expected_dedup = status == 200;
+                    if parsed.deduplicated != expected_dedup {
+                        return Ok(UploadAttemptOutcome::RetryableError {
+                            http_status: Some(status),
+                            message: format!(
+                                "server returned contradictory HTTP {status} response (expected deduplicated={expected_dedup}, got {}): {body_text}",
+                                parsed.deduplicated
+                            ),
+                        });
+                    }
                     Ok(UploadAttemptOutcome::Uploaded(parsed))
                 }
-                Ok(_) => Ok(UploadAttemptOutcome::RetryableError {
-                    http_status: Some(status),
-                    message: format!(
-                        "server returned HTTP {status} without required session_id/job_id: {body_text}"
-                    ),
-                }),
                 Err(err) => Ok(UploadAttemptOutcome::RetryableError {
                     http_status: Some(status),
                     message: format!(
-                        "server returned HTTP {status} with unparseable JSON ({err}): {body_text}"
+                        "server returned HTTP {status} with invalid/incomplete JSON ({err}): {body_text}"
                     ),
                 }),
             },
-            400 | 413 | 422 => Ok(UploadAttemptOutcome::PermanentError {
-                http_status: status,
-                message: format!("HTTP {status}: {body_text}"),
+            400 | 413 | 415 | 422 => Ok(UploadAttemptOutcome::PermanentError {
+                http_status: Some(status),
+                message: if status == 413 {
+                    format!(
+                        "HTTP 413 Payload Too Large (exceeds server upload limit; raise server --max-upload-bytes or use shorter recordings): {body_text}"
+                    )
+                } else {
+                    format!("HTTP {status}: {body_text}")
+                },
             }),
             401 | 403 => Ok(UploadAttemptOutcome::RetryableError {
                 http_status: Some(status),
@@ -302,14 +348,62 @@ impl Uploader {
     }
 
     pub fn flush_outbox(&self, outbox: &Outbox, ignore_backoff: bool) -> Result<FlushReport> {
+        self.flush_outbox_cancellable(outbox, ignore_backoff, None)
+    }
+
+    pub fn flush_outbox_cancellable(
+        &self,
+        outbox: &Outbox,
+        ignore_backoff: bool,
+        stop_flag: Option<&AtomicBool>,
+    ) -> Result<FlushReport> {
         let due = outbox.due_entries(now_utc(), ignore_backoff)?;
         let mut report = FlushReport::default();
 
-        for entry in due {
+        for candidate in due {
+            if stop_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                break;
+            }
+
+            let _session_lock = match OutboxSessionLock::try_acquire(&candidate.dir) {
+                Ok(Some(lock)) => lock,
+                Ok(None) => continue,
+                Err(err) => {
+                    eprintln!(
+                        "uploader: warning: failed to lock outbox session {}: {err:#}",
+                        candidate.dir.display()
+                    );
+                    report.retryable_failed += 1;
+                    continue;
+                }
+            };
+
+            let entry = match outbox.reload_entry(&candidate.dir) {
+                Ok(Some(reloaded)) => reloaded,
+                Ok(None) => continue,
+                Err(err) => {
+                    eprintln!(
+                        "uploader: warning: failed to reload outbox session {}: {err:#}",
+                        candidate.dir.display()
+                    );
+                    report.retryable_failed += 1;
+                    continue;
+                }
+            };
+
+            if entry.state.status != UploadStatus::Pending
+                || (!ignore_backoff && !entry.state.is_due(now_utc()))
+            {
+                continue;
+            }
+
             report.attempted += 1;
             match self.upload_entry(&entry)? {
                 UploadAttemptOutcome::Uploaded(resp) => {
-                    outbox.complete_upload(&entry, self.config.retain_uploaded)?;
+                    let final_dir = outbox.complete_upload(&entry, self.config.retain_uploaded)?;
+                    report
+                        .uploaded_destinations
+                        .insert(entry.session_client_id.clone(), final_dir);
                     report.uploaded += 1;
                     if resp.deduplicated {
                         report.deduplicated += 1;
@@ -330,7 +424,12 @@ impl Uploader {
                         self.config.base_backoff,
                         self.config.max_backoff,
                     )?;
-                    outbox.save_state(&entry, &next_state)?;
+                    if let Err(err) = outbox.save_state(&entry, &next_state) {
+                        eprintln!(
+                            "uploader: warning: failed to persist retry state for {}: {err:#}",
+                            entry.session_client_id
+                        );
+                    }
                     report.retryable_failed += 1;
                     eprintln!(
                         "uploader: retryable failure for {} (status={:?}, attempt={}, retry_in={}s): {}",
@@ -347,11 +446,16 @@ impl Uploader {
                 } => {
                     let mut next_state = entry.state.clone();
                     next_state.record_permanent_failure(message.clone());
-                    outbox.save_state(&entry, &next_state)?;
+                    if let Err(err) = outbox.save_state(&entry, &next_state) {
+                        eprintln!(
+                            "uploader: warning: failed to persist permanent failure state for {}: {err:#}",
+                            entry.session_client_id
+                        );
+                    }
                     report.permanent_failed += 1;
                     eprintln!(
-                        "uploader: permanent failure for {} (status={http_status}): {}",
-                        entry.session_client_id, message
+                        "uploader: permanent failure for {} (status={:?}): {}",
+                        entry.session_client_id, http_status, message
                     );
                 }
             }
@@ -416,6 +520,7 @@ mod tests {
         let mut content_length: u64 = 0;
         let mut auth_header: Option<String> = None;
         let mut boundary = String::new();
+        let mut expect_100 = false;
 
         loop {
             let mut line = String::new();
@@ -430,6 +535,7 @@ mod tests {
                 match lower.as_str() {
                     "content-length" => content_length = val.parse()?,
                     "authorization" => auth_header = Some(val.to_owned()),
+                    "expect" if val.eq_ignore_ascii_case("100-continue") => expect_100 = true,
                     "content-type" => {
                         if let Some((_, b)) = val.split_once("boundary=") {
                             boundary = b.trim_matches('"').to_owned();
@@ -441,6 +547,10 @@ mod tests {
         }
         assert!(!boundary.is_empty(), "missing multipart boundary");
         assert!(content_length > 0, "expected Content-Length header");
+        if expect_100 {
+            stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+            stream.flush()?;
+        }
 
         let mut limited = reader.take(content_length);
 
@@ -769,6 +879,405 @@ mod tests {
             rss_mb < 100.0,
             "expected peak RSS < 100 MB during 345 MB streaming upload, got {rss_mb:.2} MB"
         );
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn concurrent_outbox_flush_with_retain_uploaded_serializes_and_preserves_retained_copy() {
+        let data_dir = temp_dir("concurrent-retain");
+        let outbox = Outbox::new(data_dir.clone());
+        let sid = seed_small_outbox_session(&data_dir, "zoom");
+
+        // Server delays response briefly while a second concurrent flusher tries to upload the same session.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let request_count_bg = Arc::clone(&request_count);
+        let server_started_tx = Arc::new(std::sync::Barrier::new(2));
+        let server_started_bg = Arc::clone(&server_started_tx);
+
+        let server_handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _upload = parse_streaming_multipart_request(&mut stream).unwrap();
+            request_count_bg.fetch_add(1, Ordering::SeqCst);
+            server_started_bg.wait();
+            thread::sleep(Duration::from_millis(120));
+            let body = r#"{"session_id":"srv-conc","job_id":"job-conc","deduplicated":false,"status":"queued"}"#;
+            let resp = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let server_url = format!("http://{addr}");
+        let mut cfg1 = UploaderConfig::new(server_url.clone(), "tok");
+        cfg1.retain_uploaded = true;
+        let uploader1 = Uploader::new(cfg1).unwrap();
+
+        let mut cfg2 = UploaderConfig::new(server_url, "tok");
+        cfg2.retain_uploaded = true;
+        let uploader2 = Uploader::new(cfg2).unwrap();
+
+        let outbox1 = outbox.clone();
+        let t1 = thread::spawn(move || uploader1.flush_outbox(&outbox1, true));
+
+        // Wait until flusher 1 is actively holding the lock mid-upload, then launch flusher 2.
+        server_started_tx.wait();
+        let r2 = uploader2.flush_outbox(&outbox, true).unwrap();
+        let r1 = t1.join().unwrap().unwrap();
+        server_handle.join().unwrap();
+
+        assert_eq!(request_count.load(Ordering::SeqCst), 1);
+        assert_eq!(r1.uploaded, 1);
+        assert_eq!(r2.attempted, 0);
+        assert!(outbox.list().unwrap().is_empty());
+        assert!(
+            !outbox.root().join(&sid).exists(),
+            "no ghost directory should remain in outbox/"
+        );
+        let retained_dir = r1
+            .uploaded_destinations
+            .get(&sid)
+            .and_then(|d| d.as_ref())
+            .expect("retained destination recorded");
+        assert!(retained_dir.join("audio.wav").is_file());
+        assert!(retained_dir.join("meta.json").is_file());
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn contradictory_http_200_201_responses_preserve_local_wav() {
+        let data_dir = temp_dir("strict-200-201");
+        let outbox = Outbox::new(data_dir.clone());
+        let sid = seed_small_outbox_session(&data_dir, "feishu");
+
+        let (server_url, _received, server_handle) = spawn_mock_server(vec![
+            MockServerResponse {
+                status_line: "200 OK",
+                body: r#"{"session_id":"s1","job_id":"j1","deduplicated":false,"status":"queued"}"#.to_owned(),
+            },
+            MockServerResponse {
+                status_line: "200 OK",
+                body: r#"{"session_id":"s1","job_id":"j1"}"#.to_owned(),
+            },
+            MockServerResponse {
+                status_line: "201 Created",
+                body: r#"{"session_id":"s1","job_id":"j1","deduplicated":true,"status":"queued"}"#.to_owned(),
+            },
+            MockServerResponse {
+                status_line: "201 Created",
+                body: r#"{"session_id":"s1","job_id":"j1"}"#.to_owned(),
+            },
+        ]);
+
+        let uploader = Uploader::new(UploaderConfig::new(server_url, "tok")).unwrap();
+        for _ in 0..4 {
+            let report = uploader.flush_outbox(&outbox, true).unwrap();
+            assert_eq!(report.attempted, 1);
+            assert_eq!(report.uploaded, 0);
+            assert_eq!(report.retryable_failed, 1);
+            assert!(
+                outbox.root().join(&sid).join("audio.wav").is_file(),
+                "local WAV must be preserved on contradictory/incomplete 200/201 JSON"
+            );
+        }
+        server_handle.join().unwrap();
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn http_415_is_permanent_failure_and_desktop_meta_invariants_reject_without_deleting_audio() {
+        let data_dir = temp_dir("415-and-desktop-meta");
+        let outbox = Outbox::new(data_dir.clone());
+
+        // 1. HTTP 415 -> failed_permanent, audio kept, no further retries.
+        let sid_415 = seed_small_outbox_session(&data_dir, "zoom");
+        let (server_url, received, server_handle) = spawn_mock_server(vec![MockServerResponse {
+            status_line: "415 Unsupported Media Type",
+            body: r#"{"error":"unsupported media type"}"#.to_owned(),
+        }]);
+        let uploader = Uploader::new(UploaderConfig::new(server_url.clone(), "tok")).unwrap();
+        let r1 = uploader.flush_outbox(&outbox, true).unwrap();
+        assert_eq!(r1.permanent_failed, 1);
+        assert_eq!(r1.remaining_pending, 0);
+        assert!(outbox.root().join(&sid_415).join("audio.wav").is_file());
+        // Manual retry does not resend failed_permanent.
+        let r2 = uploader.flush_outbox(&outbox, true).unwrap();
+        assert_eq!(r2.attempted, 0);
+        server_handle.join().unwrap();
+        assert_eq!(received.lock().unwrap().len(), 1);
+
+        // 2. Corrupted desktop outbox invariants (chunk_index=3, is_final_chunk=false, mono_mixed)
+        // must be marked failed_permanent locally WITHOUT touching HTTP or deleting audio.
+        for (idx, field, val) in [
+            (1, "chunk_index", serde_json::json!(3)),
+            (2, "is_final_chunk", serde_json::json!(false)),
+            (3, "channel_layout", serde_json::json!("mono_mixed")),
+        ] {
+            let sid = seed_small_outbox_session(&data_dir, &format!("app-{idx}"));
+            let meta_path = outbox.root().join(&sid).join("meta.json");
+            let mut obj: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+            obj.insert(field.to_owned(), val);
+            fs::write(&meta_path, serde_json::to_vec_pretty(&obj).unwrap()).unwrap();
+
+            let report = uploader.flush_outbox(&outbox, true).unwrap();
+            assert_eq!(report.attempted, 1);
+            assert_eq!(report.permanent_failed, 1);
+            assert_eq!(report.uploaded, 0);
+            assert!(
+                outbox.root().join(&sid).join("audio.wav").is_file(),
+                "audio must stay intact when desktop invariant fails for {field}"
+            );
+            let entry = outbox
+                .list()
+                .unwrap()
+                .into_iter()
+                .find(|e| e.session_client_id == sid)
+                .unwrap();
+            assert_eq!(entry.state.status, UploadStatus::FailedPermanent);
+        }
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn early_http_413_and_401_rejections_on_large_upload_classify_accurately_instead_of_broken_pipe() {
+        let data_dir = temp_dir("early-413-401");
+        let outbox = Outbox::new(data_dir.clone());
+        let sid = Uuid::new_v4().to_string();
+        let entry_dir = outbox.root().join(&sid);
+        fs::create_dir_all(&entry_dir).unwrap();
+
+        // Create a 4 MiB valid WAV so naive body writes without Expect: 100-continue would hit EPIPE.
+        let sample_rate = 48_000u32;
+        let data_bytes = 4 * 1024 * 1024u32;
+        let audio_path = entry_dir.join("audio.wav");
+        let mut hasher = Sha256::new();
+        {
+            let mut f = File::create(&audio_path).unwrap();
+            let hdr = encode_stereo_pcm16_wav_header(sample_rate, data_bytes);
+            hasher.update(hdr);
+            f.write_all(&hdr).unwrap();
+            let block = vec![0x11u8; 64 * 1024];
+            let mut rem = data_bytes as usize;
+            while rem > 0 {
+                let n = rem.min(block.len());
+                hasher.update(&block[..n]);
+                f.write_all(&block[..n]).unwrap();
+                rem -= n;
+            }
+            f.sync_all().unwrap();
+        }
+        let sha = hex_encode_lower(&hasher.finalize());
+        let now = now_utc();
+        let meta = IngestMeta::for_sealed_desktop_session(SealedSessionMetaParams {
+            session_client_id: sid.clone(),
+            source_app: "zoom".to_owned(),
+            sample_rate_hz: sample_rate,
+            started_at: now - time::Duration::seconds(20),
+            ended_at: now,
+            duration_ms: 20_000,
+            sha256: sha,
+            title_hint: None,
+            tags: Vec::new(),
+        })
+        .unwrap();
+        fs::write(entry_dir.join("meta.json"), meta.to_validated_json_bytes().unwrap()).unwrap();
+        fs::write(
+            entry_dir.join("upload_state.json"),
+            serde_json::to_vec_pretty(&UploadState::new_pending()).unwrap(),
+        )
+        .unwrap();
+
+        // Server rejects strictly on headers (never reads body!) with 401 then 413, just like Go apps/server.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = thread::spawn(move || {
+            for (status, body) in [
+                ("401 Unauthorized", r#"{"error":"unauthorized"}"#),
+                (
+                    "413 Request Entity Too Large",
+                    r#"{"error":"upload exceeds maximum allowed size"}"#,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let uploader =
+            Uploader::new(UploaderConfig::new(format!("http://{addr}"), "wrong-token")).unwrap();
+
+        // First: early 401 -> retryable auth error (NOT Broken pipe!).
+        let r401 = uploader.flush_outbox(&outbox, true).unwrap();
+        assert_eq!(r401.retryable_failed, 1);
+        let e401 = outbox.list().unwrap().pop().unwrap();
+        assert_eq!(e401.state.status, UploadStatus::Pending);
+        let err401 = e401.state.last_error.unwrap_or_default();
+        assert!(
+            err401.contains("authentication error (HTTP 401)"),
+            "expected HTTP 401 auth error, got: {err401}"
+        );
+
+        // Second: early 413 -> permanent error (NOT Broken pipe!).
+        let r413 = uploader.flush_outbox(&outbox, true).unwrap();
+        assert_eq!(r413.permanent_failed, 1);
+        let e413 = outbox.list().unwrap().pop().unwrap();
+        assert_eq!(e413.state.status, UploadStatus::FailedPermanent);
+        let err413 = e413.state.last_error.unwrap_or_default();
+        assert!(
+            err413.contains("HTTP 413"),
+            "expected HTTP 413 permanent error, got: {err413}"
+        );
+        assert!(audio_path.is_file());
+
+        server_handle.join().unwrap();
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn server_ignoring_expect_100_continue_still_succeeds_after_timeout() {
+        let data_dir = temp_dir("no-100-continue");
+        let outbox = Outbox::new(data_dir.clone());
+        let _sid = seed_small_outbox_session(&data_dir, "teams");
+
+        // Server reads headers (ignoring Expect: 100-continue), reads body directly, responds 201.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_len = 0u64;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap();
+                }
+            }
+            let mut limited = reader.take(content_len);
+            let mut sink = Vec::new();
+            limited.read_to_end(&mut sink).unwrap();
+            let body = r#"{"session_id":"s-no100","job_id":"j-no100","deduplicated":false,"status":"queued"}"#;
+            let resp = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let mut cfg = UploaderConfig::new(format!("http://{addr}"), "tok");
+        cfg.await_100_timeout = Duration::from_millis(50);
+        let uploader = Uploader::new(cfg).unwrap();
+        let report = uploader.flush_outbox(&outbox, true).unwrap();
+        assert_eq!(report.uploaded, 1);
+        assert!(outbox.list().unwrap().is_empty());
+
+        server_handle.join().unwrap();
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn flush_outbox_cancellable_stops_before_next_session_on_sigterm() {
+        let data_dir = temp_dir("sigterm-stop-next");
+        let outbox = Outbox::new(data_dir.clone());
+        let _s1 = seed_small_outbox_session(&data_dir, "zoom");
+        let _s2 = seed_small_outbox_session(&data_dir, "feishu");
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_flag);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let requests_bg = Arc::clone(&requests);
+
+        let server_handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _upload = parse_streaming_multipart_request(&mut stream).unwrap();
+            requests_bg.fetch_add(1, Ordering::SeqCst);
+            // Simulate SIGTERM arriving while upload #1 is in flight.
+            stop_bg.store(true, Ordering::Release);
+            let body = r#"{"session_id":"s1","job_id":"j1","deduplicated":false,"status":"queued"}"#;
+            let resp = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let uploader = Uploader::new(UploaderConfig::new(format!("http://{addr}"), "tok")).unwrap();
+        let report = uploader
+            .flush_outbox_cancellable(&outbox, true, Some(&stop_flag))
+            .unwrap();
+        server_handle.join().unwrap();
+
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(report.attempted, 1);
+        assert_eq!(report.uploaded, 1);
+        assert_eq!(report.remaining_pending, 1);
+        assert_eq!(outbox.list().unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_outbox_audio_is_isolated_and_healthy_sessions_still_upload() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data_dir = temp_dir("unreadable-outbox");
+        let outbox = Outbox::new(data_dir.clone());
+        let bad_sid = seed_small_outbox_session(&data_dir, "zoom");
+        thread::sleep(Duration::from_millis(10));
+        let good_sid = seed_small_outbox_session(&data_dir, "feishu");
+
+        let bad_audio = outbox.root().join(&bad_sid).join("audio.wav");
+        fs::set_permissions(&bad_audio, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let (server_url, received, server_handle) = spawn_mock_server(vec![MockServerResponse {
+            status_line: "201 Created",
+            body: r#"{"session_id":"s-good","job_id":"j-good","deduplicated":false,"status":"queued"}"#.to_owned(),
+        }]);
+
+        let uploader = Uploader::new(UploaderConfig::new(server_url, "tok")).unwrap();
+        let report = uploader.flush_outbox(&outbox, true).unwrap();
+        server_handle.join().unwrap();
+
+        // Restore permissions before assertions & cleanup.
+        fs::set_permissions(&bad_audio, fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert_eq!(report.uploaded, 1);
+        assert_eq!(report.retryable_failed, 1);
+        assert_eq!(received.lock().unwrap().len(), 1);
+        assert!(!outbox.root().join(&good_sid).exists());
+        assert!(bad_audio.is_file());
 
         let _ = fs::remove_dir_all(&data_dir);
     }

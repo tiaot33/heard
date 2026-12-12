@@ -12,7 +12,9 @@ mod uploader;
 use anyhow::{Context, Result};
 use capture::watchdog::WatchdogConfig;
 use capture::{create_ring_buffer, mic};
-use chunker::{ChunkedSessionConfig, DEFAULT_CHUNK_SECS, recover_incomplete_sessions};
+use chunker::{
+    ChunkedSessionConfig, DEFAULT_CHUNK_SECS, RiffCapacityLimitError, recover_incomplete_sessions,
+};
 use clap::Parser;
 use cli::{
     Cli, Commands, ControlRequest, ControlResponse, RecorderConfig, RecorderStatus,
@@ -99,13 +101,67 @@ struct DaemonOptions {
     retain_uploaded: bool,
 }
 
+fn format_sealed_session_output(
+    sealed: &chunker::SealedSession,
+    post_flush_report: Option<&uploader::FlushReport>,
+) -> Vec<String> {
+    let upload_dest = post_flush_report
+        .and_then(|r| r.uploaded_destinations.get(&sealed.session_client_id));
+    let mut lines = match upload_dest {
+        Some(Some(uploaded_dir)) => vec![
+            format!("output: {}", uploaded_dir.join("audio.wav").display()),
+            format!("meta_path: {}", uploaded_dir.join("meta.json").display()),
+            format!("uploaded_dir: {}", uploaded_dir.display()),
+            "upload_disposition: retained".to_owned(),
+        ],
+        Some(None) => vec![
+            "output: cleaned_up".to_owned(),
+            "meta_path: cleaned_up".to_owned(),
+            "upload_disposition: cleaned_up".to_owned(),
+        ],
+        None => vec![
+            format!("output: {}", sealed.audio_path.display()),
+            format!("meta_path: {}", sealed.meta_path.display()),
+            format!("outbox_dir: {}", sealed.outbox_dir.display()),
+        ],
+    };
+    lines.push(format!("session_client_id: {}", sealed.session_client_id));
+    lines.push(format!("sha256: {}", sealed.meta.sha256));
+    lines.push(format!("chunks_merged: {}", sealed.chunks_merged));
+    lines.push(format!("sealed_frames: {}", sealed.frames_written));
+    lines
+}
+
+fn resolve_effective_data_dir_override(
+    global_data_dir: Option<PathBuf>,
+    command: &Commands,
+) -> Option<PathBuf> {
+    if let Commands::Record {
+        outbox_dir: Some(dir),
+        ..
+    } = command
+    {
+        return Some(dir.clone());
+    }
+    global_data_dir
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let runtime =
-        ResolvedRuntimeArgs::from_cli(cli.data_dir, cli.server_url, cli.auth_token, cli.json)?;
+    if matches!(cli.command, Commands::Devices) {
+        return cmd_devices();
+    }
+
+    let effective_data_dir = resolve_effective_data_dir_override(cli.data_dir, &cli.command);
+    let runtime = ResolvedRuntimeArgs::from_cli(
+        effective_data_dir,
+        cli.server_url,
+        cli.auth_token,
+        cli.json,
+    )?;
 
     match cli.command {
-        Commands::Devices => cmd_devices(),
+        Commands::Devices => unreachable!("handled before runtime config load"),
         Commands::Detect {
             watch,
             debounce_ms,
@@ -114,8 +170,9 @@ fn main() -> Result<()> {
             end_grace_secs,
         } => {
             let end_grace_period = validate_positive_duration("end_grace_secs", end_grace_secs)?;
-            let persisted = RecorderConfig::load(&runtime.data_dir).unwrap_or_default();
-            let blacklist = persisted.to_blacklist_config(&exclude_apps, no_default_blacklist);
+            let blacklist = runtime
+                .persisted_config
+                .to_blacklist_config(&exclude_apps, no_default_blacklist);
             let detector_config = DetectorConfig {
                 end_grace_period,
                 ..DetectorConfig::default()
@@ -146,6 +203,11 @@ fn main() -> Result<()> {
             tags,
             retain_uploaded,
         } => {
+            if output.is_some() && (chunk_secs.is_some() || outbox_dir.is_some()) {
+                anyhow::bail!(
+                    "cannot combine -o/--output (single-file mode) with --chunk-secs or --outbox-dir (chunked outbox mode)"
+                );
+            }
             let duration = validate_record_args(sample_rate, duration)?;
             let watchdog_config = WatchdogConfig {
                 stall_timeout: validate_positive_duration(
@@ -157,31 +219,30 @@ fn main() -> Result<()> {
                 ..WatchdogConfig::default()
             };
             let end_grace_period = validate_positive_duration("end_grace_secs", end_grace_secs)?;
-            let effective_data_dir = outbox_dir.clone().unwrap_or_else(|| runtime.data_dir.clone());
-            let persisted = RecorderConfig::load(&effective_data_dir).unwrap_or_default();
-            let blacklist = persisted.to_blacklist_config(&exclude_apps, no_default_blacklist);
+            let blacklist = runtime
+                .persisted_config
+                .to_blacklist_config(&exclude_apps, no_default_blacklist);
             let detector_config = DetectorConfig {
                 end_grace_period,
                 ..DetectorConfig::default()
             };
 
             let mode = match output {
-                Some(path) if chunk_secs.is_none() && outbox_dir.is_none() => {
-                    RecordMode::SingleFile(path)
-                }
-                _ => {
+                Some(path) => RecordMode::SingleFile(path),
+                None => {
                     let secs = chunk_secs.unwrap_or(DEFAULT_CHUNK_SECS);
                     if secs == 0 {
                         anyhow::bail!("chunk_secs must be >= 1");
                     }
                     RecordMode::Chunked {
-                        data_dir: effective_data_dir,
+                        data_dir: runtime.data_dir,
                         chunk_secs: secs,
                         title_hint,
                         tags,
                         server_url: runtime.server_url,
                         auth_token: runtime.auth_token,
-                        retain_uploaded: retain_uploaded || persisted.retain_uploaded,
+                        retain_uploaded: retain_uploaded
+                            || runtime.persisted_config.retain_uploaded,
                     }
                 }
             };
@@ -231,7 +292,6 @@ fn main() -> Result<()> {
                 ..WatchdogConfig::default()
             };
             let end_grace_period = validate_positive_duration("end_grace_secs", end_grace_secs)?;
-            let persisted = RecorderConfig::load(&runtime.data_dir).unwrap_or_default();
             let detector_config = DetectorConfig {
                 end_grace_period,
                 ..DetectorConfig::default()
@@ -250,7 +310,7 @@ fn main() -> Result<()> {
                 detector_config,
                 server_url: runtime.server_url,
                 auth_token: runtime.auth_token,
-                retain_uploaded: retain_uploaded || persisted.retain_uploaded,
+                retain_uploaded: retain_uploaded || runtime.persisted_config.retain_uploaded,
             })
         }
     }
@@ -581,13 +641,19 @@ fn log_recovery_report(report: &chunker::RecoveryReport) {
     if !report.recovered.is_empty()
         || report.discarded_empty > 0
         || report.cleaned_duplicates > 0
+        || report.quarantined_corrupt_outbox > 0
+        || report.cleaned_orphan_tmps > 0
+        || !report.errors.is_empty()
     {
         eprintln!(
-            "recovery: recovered={} discarded_empty={} skipped_active={} cleaned_duplicates={}",
+            "recovery: recovered={} discarded_empty={} skipped_active={} cleaned_duplicates={} quarantined_corrupt_outbox={} cleaned_orphan_tmps={} errors={}",
             report.recovered.len(),
             report.discarded_empty,
             report.skipped_active,
-            report.cleaned_duplicates
+            report.cleaned_duplicates,
+            report.quarantined_corrupt_outbox,
+            report.cleaned_orphan_tmps,
+            report.errors.len()
         );
     }
 }
@@ -1175,13 +1241,44 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
     drop(mic_capture);
     drop(process_watcher);
 
-    let mixer_stats = mixer_handle.stop_and_join()?;
+    let mixer_stats = match mixer_handle.stop_and_join() {
+        Ok(stats) => stats,
+        Err(err) => {
+            if stopped_in_standby {
+                let _ = state_machine.exit_standby();
+            } else {
+                let _ = state_machine.finish_sealing();
+            }
+            if err.downcast_ref::<RiffCapacityLimitError>().is_some()
+                && let RecordMode::Chunked {
+                    ref data_dir,
+                    server_url: Some(ref server_url),
+                    ref auth_token,
+                    retain_uploaded,
+                    ..
+                } = opts.mode
+            {
+                eprintln!(
+                    "recorder: WAV 4 GiB RIFF size limit reached; accumulated chunks were sealed to outbox"
+                );
+                let mut up_cfg =
+                    UploaderConfig::new(server_url.clone(), auth_token.clone().unwrap_or_default());
+                up_cfg.retain_uploaded = retain_uploaded;
+                if let Ok(uploader) = Uploader::new(up_cfg) {
+                    let outbox = Outbox::new(data_dir.clone());
+                    let _ = uploader.flush_outbox(&outbox, false);
+                }
+            }
+            return Err(err);
+        }
+    };
     if stopped_in_standby {
         state_machine.exit_standby()?;
     } else {
         state_machine.finish_sealing()?;
     }
 
+    let mut post_flush_report: Option<uploader::FlushReport> = None;
     if let RecordMode::Chunked {
         ref data_dir,
         server_url: Some(ref server_url),
@@ -1199,6 +1296,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                     Ok(flush) => {
                         println!("outbox_uploaded: {}", flush.uploaded);
                         println!("outbox_remaining_pending: {}", flush.remaining_pending);
+                        post_flush_report = Some(flush);
                     }
                     Err(err) => {
                         eprintln!("uploader: warning: post-record outbox flush failed: {err:#}");
@@ -1220,13 +1318,9 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
     println!("state: {}", state_machine.state());
     println!("wav_created: {}", mixer_stats.wav_created);
     if let Some(ref sealed) = mixer_stats.sealed_session {
-        println!("output: {}", sealed.audio_path.display());
-        println!("meta_path: {}", sealed.meta_path.display());
-        println!("session_client_id: {}", sealed.session_client_id);
-        println!("outbox_dir: {}", sealed.outbox_dir.display());
-        println!("sha256: {}", sealed.meta.sha256);
-        println!("chunks_merged: {}", sealed.chunks_merged);
-        println!("sealed_frames: {}", sealed.frames_written);
+        for line in format_sealed_session_output(sealed, post_flush_report.as_ref()) {
+            println!("{line}");
+        }
     } else {
         println!("output: {output_label}");
     }
@@ -1670,8 +1764,13 @@ fn spawn_daemon_uploader_thread(
         .spawn(move || {
             let outbox = Outbox::new(data_dir);
             while !stop_requested.load(Ordering::Acquire) {
-                if let Err(err) = uploader.flush_outbox(&outbox, false) {
+                if let Err(err) =
+                    uploader.flush_outbox_cancellable(&outbox, false, Some(&stop_requested))
+                {
                     eprintln!("daemon: outbox uploader error: {err:#}");
+                }
+                if stop_requested.load(Ordering::Acquire) {
+                    break;
                 }
                 match rx.recv_timeout(DAEMON_UPLOAD_POLL_INTERVAL) {
                     Ok(()) => {}
@@ -1703,7 +1802,7 @@ fn cmd_daemon_platform(opts: DaemonOptions) -> Result<()> {
 
     let control_server = ControlServer::bind(&opts.data_dir)?;
     let outbox = Outbox::new(opts.data_dir.clone());
-    let mut persisted_cfg = RecorderConfig::load(&opts.data_dir).unwrap_or_default();
+    let mut persisted_cfg = RecorderConfig::load(&opts.data_dir)?;
     let mut blacklist =
         persisted_cfg.to_blacklist_config(&opts.extra_exclude_apps, opts.no_default_blacklist);
 
@@ -1913,7 +2012,10 @@ fn cmd_daemon_platform(opts: DaemonOptions) -> Result<()> {
                 ok: true,
                 error: None,
                 status: None,
-                blacklist: Some(persisted_cfg.blacklist_snapshot()),
+                blacklist: Some(persisted_cfg.blacklist_snapshot_with_overrides(
+                    &opts.extra_exclude_apps,
+                    opts.no_default_blacklist,
+                )),
                 session_client_id: None,
                 message: None,
             },
@@ -1921,14 +2023,23 @@ fn cmd_daemon_platform(opts: DaemonOptions) -> Result<()> {
                 apps,
                 use_default_blacklist,
             } => {
-                persisted_cfg.custom_blacklist = apps;
+                let mut disk_cfg = match RecorderConfig::load(&opts.data_dir) {
+                    Ok(cfg) => cfg,
+                    Err(err) => {
+                        return ControlResponse::err(format!(
+                            "failed to reload config.json before blacklist update: {err:#}"
+                        ));
+                    }
+                };
+                disk_cfg.custom_blacklist = apps;
                 if let Some(use_def) = use_default_blacklist {
-                    persisted_cfg.use_default_blacklist = use_def;
+                    disk_cfg.use_default_blacklist = use_def;
                 }
-                persisted_cfg.normalize();
-                if let Err(err) = persisted_cfg.save(&opts.data_dir) {
+                disk_cfg.normalize();
+                if let Err(err) = disk_cfg.save(&opts.data_dir) {
                     return ControlResponse::err(format!("failed to persist config.json: {err:#}"));
                 }
+                persisted_cfg = disk_cfg;
                 blacklist = persisted_cfg
                     .to_blacklist_config(&opts.extra_exclude_apps, opts.no_default_blacklist);
                 if let Some(ref mut cap) = active_capture {
@@ -1940,7 +2051,10 @@ fn cmd_daemon_platform(opts: DaemonOptions) -> Result<()> {
                     ok: true,
                     error: None,
                     status: None,
-                    blacklist: Some(persisted_cfg.blacklist_snapshot()),
+                    blacklist: Some(persisted_cfg.blacklist_snapshot_with_overrides(
+                        &opts.extra_exclude_apps,
+                        opts.no_default_blacklist,
+                    )),
                     session_client_id: None,
                     message: Some("blacklist updated".to_owned()),
                 }
@@ -2046,10 +2160,34 @@ fn cmd_daemon_platform(opts: DaemonOptions) -> Result<()> {
         if let Some(ref mut cap) = active_capture {
             if cap.mixer_handle.is_finished() {
                 if let Some(finished_cap) = active_capture.take() {
-                    if let Err(err) = finished_cap.stop_and_seal(&mut state_machine) {
-                        eprintln!("daemon: mixer exited unexpectedly: {err:#}");
-                    } else {
+                    let sealed_for_upload = match finished_cap.stop_and_seal(&mut state_machine) {
+                        Ok(_) => true,
+                        Err(err) if err.downcast_ref::<RiffCapacityLimitError>().is_some() => {
+                            eprintln!(
+                                "daemon: recording reached 4 GiB RIFF limit and was sealed to outbox"
+                            );
+                            true
+                        }
+                        Err(err) => {
+                            eprintln!("daemon: mixer exited unexpectedly: {err:#}");
+                            false
+                        }
+                    };
+                    if sealed_for_upload {
                         trigger_upload(&uploader_bg);
+                    }
+                    if opts.auto_detect
+                        && opts.preroll_secs > 0
+                        && state_machine.state() == RecorderState::Idle
+                    {
+                        let excluded = blacklist
+                            .excluded_audio_object_ids(process_watcher.latest_snapshots());
+                        if let Ok(standby) =
+                            ActiveDaemonCapture::start(&opts, excluded, None, None, false)
+                        {
+                            let _ = state_machine.enter_standby();
+                            active_capture = Some(standby);
+                        }
                     }
                 }
             } else if let Err(err) = cap.tick(now, &mut state_machine, &stop_requested) {
@@ -2427,5 +2565,126 @@ mod tests {
             "grace ticks rounding to the same 0.1s display must produce identical blocks"
         );
         assert_ne!(block_110, block_160);
+    }
+
+    #[test]
+    fn record_outbox_dir_resolves_server_token_and_config_from_target_dir_b() {
+        use std::sync::atomic::AtomicU64;
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "heard-main-outbox-dir-test-{}-{id}",
+            std::process::id()
+        ));
+        let dir_a = root.join("dir_a");
+        let dir_b = root.join("dir_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        RecorderConfig {
+            server_url: Some("http://127.0.0.1:8001".to_owned()),
+            auth_token: Some("tok-A".to_owned()),
+            retain_uploaded: false,
+            ..RecorderConfig::default()
+        }
+        .save(&dir_a)
+        .unwrap();
+
+        RecorderConfig {
+            server_url: Some("http://127.0.0.1:8002".to_owned()),
+            auth_token: Some("tok-B".to_owned()),
+            retain_uploaded: true,
+            ..RecorderConfig::default()
+        }
+        .save(&dir_b)
+        .unwrap();
+
+        let cli = Cli::try_parse_from([
+            "heard-recorder",
+            "--data-dir",
+            dir_a.to_str().unwrap(),
+            "record",
+            "--outbox-dir",
+            dir_b.to_str().unwrap(),
+        ])
+        .unwrap();
+
+        let effective = resolve_effective_data_dir_override(cli.data_dir, &cli.command);
+        let runtime =
+            ResolvedRuntimeArgs::from_cli(effective, cli.server_url, cli.auth_token, cli.json)
+                .unwrap();
+
+        assert_eq!(runtime.data_dir, dir_b);
+        assert_eq!(
+            runtime.server_url.as_deref(),
+            Some("http://127.0.0.1:8002")
+        );
+        assert_eq!(runtime.auth_token.as_deref(), Some("tok-B"));
+        assert!(runtime.persisted_config.retain_uploaded);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_sealed_session_output_reports_retained_path_or_cleaned_up_after_upload() {
+        let now = meta::now_utc();
+        let sid = "550e8400-e29b-41d4-a716-446655440123".to_owned();
+        let meta = meta::IngestMeta::for_sealed_desktop_session(meta::SealedSessionMetaParams {
+            session_client_id: sid.clone(),
+            source_app: "zoom".to_owned(),
+            sample_rate_hz: 48_000,
+            started_at: now - time::Duration::seconds(5),
+            ended_at: now,
+            duration_ms: 5_000,
+            sha256: "b".repeat(64),
+            title_hint: None,
+            tags: Vec::new(),
+        })
+        .unwrap();
+        let sealed = chunker::SealedSession {
+            session_client_id: sid.clone(),
+            outbox_dir: PathBuf::from(format!("/tmp/data/outbox/{sid}")),
+            audio_path: PathBuf::from(format!("/tmp/data/outbox/{sid}/audio.wav")),
+            meta_path: PathBuf::from(format!("/tmp/data/outbox/{sid}/meta.json")),
+            meta,
+            frames_written: 240_000,
+            chunks_merged: 1,
+        };
+
+        // Case 1: retained in uploaded/<id>/
+        let mut flush_retained = uploader::FlushReport::default();
+        flush_retained.uploaded_destinations.insert(
+            sid.clone(),
+            Some(PathBuf::from(format!("/tmp/data/uploaded/{sid}"))),
+        );
+        let retained_lines = format_sealed_session_output(&sealed, Some(&flush_retained));
+        assert!(
+            retained_lines
+                .iter()
+                .any(|l| l == &format!("output: /tmp/data/uploaded/{sid}/audio.wav"))
+        );
+        assert!(
+            retained_lines
+                .iter()
+                .any(|l| l == &format!("meta_path: /tmp/data/uploaded/{sid}/meta.json"))
+        );
+        assert!(retained_lines.iter().any(|l| l == "upload_disposition: retained"));
+
+        // Case 2: uploaded and cleaned up
+        let mut flush_cleaned = uploader::FlushReport::default();
+        flush_cleaned.uploaded_destinations.insert(sid.clone(), None);
+        let cleaned_lines = format_sealed_session_output(&sealed, Some(&flush_cleaned));
+        assert!(cleaned_lines.iter().any(|l| l == "output: cleaned_up"));
+        assert!(cleaned_lines.iter().any(|l| l == "meta_path: cleaned_up"));
+        assert!(cleaned_lines.iter().any(|l| l == "upload_disposition: cleaned_up"));
+
+        // Case 3: still in outbox
+        let pending_lines = format_sealed_session_output(&sealed, None);
+        assert!(
+            pending_lines
+                .iter()
+                .any(|l| l == &format!("output: /tmp/data/outbox/{sid}/audio.wav"))
+        );
     }
 }
