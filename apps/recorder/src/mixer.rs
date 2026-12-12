@@ -113,6 +113,20 @@ impl WallClockAligner {
         self.in_silence_gap = false;
     }
 
+    pub fn reset_for_recording(&mut self, now: Instant, timeline_frames: u64) {
+        self.zero_filled_frames = 0;
+        self.reanchor_count = 0;
+        self.in_silence_gap = false;
+        if self.anchor_time.is_some() {
+            self.anchor_time = Some(now);
+            self.anchor_frames = timeline_frames;
+            self.last_tick = Some(now);
+        } else {
+            self.anchor_frames = timeline_frames;
+            self.last_tick = None;
+        }
+    }
+
     pub fn zero_filled_frames(&self) -> u64 {
         self.zero_filled_frames
     }
@@ -269,7 +283,8 @@ enum MixerControlMsg {
     },
     PromoteToRecording {
         output_path: PathBuf,
-        ack: SyncSender<Result<u64>>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        ack: SyncSender<Result<Option<u64>>>,
     },
 }
 
@@ -352,17 +367,41 @@ impl AudioMixerHandle {
         })
     }
 
-    pub fn promote_to_recording(&self, output_path: PathBuf) -> Result<u64> {
+    pub fn promote_to_recording_cancellable(
+        &self,
+        output_path: PathBuf,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<Option<u64>> {
+        if cancel_flag.load(Ordering::Acquire) || self.stop_flag.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         self.ctrl_tx
             .send(MixerControlMsg::PromoteToRecording {
                 output_path,
+                cancel_flag: Some(cancel_flag),
                 ack: ack_tx,
             })
             .map_err(|_| anyhow::anyhow!("mixer control channel closed before promotion"))?;
         ack_rx
             .recv()
             .map_err(|_| anyhow::anyhow!("mixer thread exited before acknowledging promotion"))?
+    }
+
+    #[cfg(test)]
+    pub fn promote_to_recording(&self, output_path: PathBuf) -> Result<u64> {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.ctrl_tx
+            .send(MixerControlMsg::PromoteToRecording {
+                output_path,
+                cancel_flag: None,
+                ack: ack_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("mixer control channel closed before promotion"))?;
+        let res = ack_rx
+            .recv()
+            .map_err(|_| anyhow::anyhow!("mixer thread exited before acknowledging promotion"))??;
+        res.ok_or_else(|| anyhow::anyhow!("promotion was cancelled before WAV creation"))
     }
 
     pub fn set_sys_input_rate_hz_at(&self, sample_offset: u64, rate_hz: f64) {
@@ -483,8 +522,10 @@ impl MixerState {
         let frames_written = &mut self.frames_written;
         let mic_sum_sq = &mut self.mic_sum_sq;
         let sys_sum_sq = &mut self.sys_sum_sq;
+        let mic_zero_filled_frames = &mut self.mic_zero_filled_frames;
+        let sys_zero_filled_frames = &mut self.sys_zero_filled_frames;
 
-        preroll.drain_into(|left_i16, right_i16| -> Result<()> {
+        preroll.drain_into_with_flags(|left_i16, right_i16, mic_zero, sys_zero| -> Result<()> {
             if *frames_written >= max_frames {
                 anyhow::bail!("WAV 4 GiB RIFF size limit reached");
             }
@@ -498,6 +539,12 @@ impl MixerState {
             let rf = f64::from(right_i16) / 32768.0;
             *mic_sum_sq += lf * lf;
             *sys_sum_sq += rf * rf;
+            if mic_zero {
+                *mic_zero_filled_frames += 1;
+            }
+            if sys_zero {
+                *sys_zero_filled_frames += 1;
+            }
             *frames_written += 1;
             flushed += 1;
             Ok(())
@@ -511,23 +558,13 @@ impl MixerState {
 
     fn emit_frames(&mut self, count: usize) -> Result<()> {
         for _ in 0..count {
-            let left = match self.mic_pending.pop_front() {
-                Some(s) => s,
-                None => {
-                    if matches!(self.sink, MixerSink::Recording(_)) {
-                        self.mic_zero_filled_frames += 1;
-                    }
-                    0.0
-                }
+            let (left, mic_zero) = match self.mic_pending.pop_front() {
+                Some(s) => (s, false),
+                None => (0.0, true),
             };
-            let right = match self.sys_pending.pop_front() {
-                Some(s) => s,
-                None => {
-                    if matches!(self.sink, MixerSink::Recording(_)) {
-                        self.sys_zero_filled_frames += 1;
-                    }
-                    0.0
-                }
+            let (right, sys_zero) = match self.sys_pending.pop_front() {
+                Some(s) => (s, false),
+                None => (0.0, true),
             };
 
             let left_clamped = sanitize_sample(left);
@@ -537,11 +574,17 @@ impl MixerState {
 
             match &mut self.sink {
                 MixerSink::Standby(preroll) => {
-                    preroll.push_stereo_frame(left_i16, right_i16);
+                    preroll.push_stereo_frame_with_flags(left_i16, right_i16, mic_zero, sys_zero);
                 }
                 MixerSink::Recording(writer) => {
                     if self.frames_written >= self.max_frames {
                         anyhow::bail!("WAV 4 GiB RIFF size limit reached");
+                    }
+                    if mic_zero {
+                        self.mic_zero_filled_frames += 1;
+                    }
+                    if sys_zero {
+                        self.sys_zero_filled_frames += 1;
                     }
                     self.mic_sum_sq += f64::from(left_clamped) * f64::from(left_clamped);
                     self.sys_sum_sq += f64::from(right_clamped) * f64::from(right_clamped);
@@ -562,14 +605,7 @@ impl MixerState {
     fn emit_silence(&mut self, count: usize) -> Result<()> {
         match &mut self.sink {
             MixerSink::Standby(preroll) => {
-                const ZERO_CHUNK_FRAMES: usize = 256;
-                const ZERO_CHUNK: [i16; ZERO_CHUNK_FRAMES * 2] = [0i16; ZERO_CHUNK_FRAMES * 2];
-                let mut remaining = count;
-                while remaining > 0 {
-                    let chunk = remaining.min(ZERO_CHUNK_FRAMES);
-                    preroll.push_interleaved(&ZERO_CHUNK[..chunk * 2]);
-                    remaining -= chunk;
-                }
+                preroll.push_silence_frames(count);
                 self.timeline_frames += count as u64;
             }
             MixerSink::Recording(writer) => {
@@ -639,22 +675,35 @@ impl MixerState {
     }
 }
 
+fn drain_consumer_bounded(
+    rx: &mut SampleConsumer,
+    buf: &mut [f32; READ_CHUNK_LEN],
+    resampler: &mut MonoResampler,
+    pending: &mut VecDeque<f32>,
+    max_samples: Option<usize>,
+) -> bool {
+    let mut read_any = false;
+    let mut remaining = max_samples.unwrap_or(usize::MAX);
+    while remaining > 0 {
+        let to_read = READ_CHUNK_LEN.min(remaining);
+        let n = rx.pop_slice(&mut buf[..to_read]);
+        if n == 0 {
+            break;
+        }
+        read_any = true;
+        remaining = remaining.saturating_sub(n);
+        resampler.push(&buf[..n], pending);
+    }
+    read_any
+}
+
 fn drain_consumer(
     rx: &mut SampleConsumer,
     buf: &mut [f32; READ_CHUNK_LEN],
     resampler: &mut MonoResampler,
     pending: &mut VecDeque<f32>,
 ) -> bool {
-    let mut read_any = false;
-    loop {
-        let n = rx.pop_slice(buf);
-        if n == 0 {
-            break;
-        }
-        read_any = true;
-        resampler.push(&buf[..n], pending);
-    }
-    read_any
+    drain_consumer_bounded(rx, buf, resampler, pending, None)
 }
 
 fn apply_sys_rate(
@@ -952,17 +1001,56 @@ fn run_mixer_loop_with_context(
                         enqueue_rate_updates(&mut pending_ctrl, &mut sys.pending_rate_changes);
                     }
                     MixerControlMsg::PromoteToRecording { .. } => {
-                        let Some(MixerControlMsg::PromoteToRecording { output_path, ack }) =
-                            pending_ctrl.pop_front()
+                        let Some(MixerControlMsg::PromoteToRecording {
+                            output_path,
+                            cancel_flag,
+                            ack,
+                        }) = pending_ctrl.pop_front()
                         else {
                             break;
                         };
                         handled_stream_ctrl = true;
+                        let is_cancelled = || {
+                            stop_flag.load(Ordering::Acquire)
+                                || cancel_flag
+                                    .as_ref()
+                                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                        };
+                        if is_cancelled() {
+                            let _ = ack.send(Ok(None));
+                            continue;
+                        }
+
+                        // Drain and flush any standby tail frames through PreRollBuffer so
+                        // resampler / pending queues cannot bypass the pre-roll frame cap.
+                        let max_mic_drain = mic_rx.occupied_len();
+                        let _ = drain_consumer_bounded(
+                            &mut mic_rx,
+                            &mut mic_buf,
+                            &mut mic_resampler,
+                            &mut state.mic_pending,
+                            Some(max_mic_drain),
+                        );
+                        let max_sys_drain = sys.rx.occupied_len();
+                        let _ = sys.drain(&mut state.sys_pending, Some(max_sys_drain));
+                        mic_resampler.flush(&mut state.mic_pending);
+                        sys.resampler.flush(&mut state.sys_pending);
+                        let standby_rem = state.mic_pending.len().max(state.sys_pending.len());
+                        if standby_rem > 0 {
+                            state.emit_frames(standby_rem)?;
+                        }
+
+                        if is_cancelled() {
+                            let _ = ack.send(Ok(None));
+                            continue;
+                        }
+
                         let res =
                             state.promote_to_recording(&output_path, config.target_sample_rate);
                         match res {
                             Ok(flushed) => {
-                                let _ = ack.send(Ok(flushed));
+                                wall_clock.reset_for_recording(Instant::now(), state.timeline_frames);
+                                let _ = ack.send(Ok(Some(flushed)));
                             }
                             Err(err) => {
                                 let err_msg = format!("{err:#}");
@@ -1035,19 +1123,8 @@ fn run_mixer_loop_with_context(
                                 rate_hz,
                             });
                         }
-                        Some(MixerControlMsg::PromoteToRecording { output_path, ack }) => {
-                            let res =
-                                state.promote_to_recording(&output_path, config.target_sample_rate);
-                            match res {
-                                Ok(flushed) => {
-                                    let _ = ack.send(Ok(flushed));
-                                }
-                                Err(err) => {
-                                    let err_msg = format!("{err:#}");
-                                    let _ = ack.send(Err(anyhow::anyhow!(err_msg)));
-                                    return Err(err);
-                                }
-                            }
+                        Some(MixerControlMsg::PromoteToRecording { ack, .. }) => {
+                            let _ = ack.send(Ok(None));
                         }
                         None => break,
                     }
@@ -1873,5 +1950,213 @@ mod tests {
         assert_eq!(stats.frames_written, 0);
         assert_eq!(stats.preroll_frames_flushed, 0);
         assert!(!path.exists(), "stopping in StandbyPreRoll must not create any WAV file");
+    }
+
+    #[test]
+    fn cancelled_promotion_creates_zero_wav_file() {
+        let path = temp_wav_path("cancelled-promotion-no-wav");
+        let _ = std::fs::remove_file(&path);
+        let (mut mic_tx, mic_rx) = create_ring_buffer(16_384);
+        let (mut sys_tx, sys_rx) = create_ring_buffer(16_384);
+
+        let tone = sine_wave(440.0, 48_000, 4_800, 0.5);
+        assert_eq!(mic_tx.push_slice(&tone), 4_800);
+        assert_eq!(sys_tx.push_slice(&tone), 4_800);
+
+        let armed = Arc::new(AtomicBool::new(true));
+        let cfg = MixerConfig::new(48_000, 48_000, 48_000);
+        let handle =
+            AudioMixerHandle::spawn_standby(10, cfg, mic_rx, sys_rx, Arc::clone(&armed)).unwrap();
+        thread::sleep(Duration::from_millis(30));
+
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let promoted = handle
+            .promote_to_recording_cancellable(path.clone(), Arc::clone(&cancel_flag))
+            .unwrap();
+        assert_eq!(promoted, None);
+        assert!(
+            !path.exists(),
+            "cancelled promotion must not create any WAV file"
+        );
+
+        let stats = handle.stop_and_join().unwrap();
+        assert!(!stats.wav_created);
+        assert_eq!(stats.frames_written, 0);
+        assert!(!path.exists());
+
+        // Also verify mixer-thread-side cancellation when PromoteToRecording arrives after stop_flag is set.
+        let path2 = temp_wav_path("cancelled-promotion-in-mixer-loop");
+        let _ = std::fs::remove_file(&path2);
+        let (_mic_tx2, mic_rx2) = create_ring_buffer(4_096);
+        let (_sys_tx2, sys_rx2) = create_ring_buffer(4_096);
+        let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(CONTROL_CHANNEL_CAPACITY);
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        ctrl_tx
+            .send(MixerControlMsg::PromoteToRecording {
+                output_path: path2.clone(),
+                cancel_flag: Some(Arc::new(AtomicBool::new(true))),
+                ack: ack_tx,
+            })
+            .unwrap();
+        let stop_flag = AtomicBool::new(true);
+        let stats2 = run_mixer_loop_with_context(
+            MixerSink::Standby(PreRollBuffer::for_duration(48_000, 1)),
+            mic_rx2,
+            sys_rx2,
+            MixerLoopContext {
+                config: cfg,
+                capture_armed: &armed,
+                ctrl_rx,
+                stop_flag: &stop_flag,
+                max_frames: MAX_RIFF_PCM_FRAMES,
+            },
+        )
+        .unwrap();
+        assert_eq!(ack_rx.recv().unwrap().unwrap(), None);
+        assert!(!stats2.wav_created);
+        assert!(!path2.exists());
+    }
+
+    #[test]
+    fn standby_promotion_caps_24k_mic_48k_sys_resampler_tail_at_zero_and_ring_capacity() {
+        for (preroll_secs, expected_frames) in [(0u32, 0u64), (1u32, 48_000u64)] {
+            let path = temp_wav_path(&format!("preroll-tail-cap-{preroll_secs}s"));
+            let _ = std::fs::remove_file(&path);
+            let (mut mic_tx, mic_rx) = create_ring_buffer(131_072);
+            let (mut sys_tx, sys_rx) = create_ring_buffer(131_072);
+
+            // Feed 1.5s of 24k mic and 48k sys in 40ms chunks so mic_resampler retains tail frames.
+            let mic_chunk = sine_wave(440.0, 24_000, 960, 0.5);
+            let sys_chunk = sine_wave(660.0, 48_000, 1_920, 0.5);
+            let armed = Arc::new(AtomicBool::new(true));
+            let mut cfg = MixerConfig::new(48_000, 24_000, 48_000);
+            cfg.wall_clock_lag_threshold = Duration::from_secs(60);
+            let handle = AudioMixerHandle::spawn_standby(
+                preroll_secs,
+                cfg,
+                mic_rx,
+                sys_rx,
+                Arc::clone(&armed),
+            )
+            .unwrap();
+
+            for _ in 0..38 {
+                assert_eq!(mic_tx.push_slice(&mic_chunk), mic_chunk.len());
+                assert_eq!(sys_tx.push_slice(&sys_chunk), sys_chunk.len());
+            }
+            thread::sleep(Duration::from_millis(60));
+
+            let flushed = handle.promote_to_recording(path.clone()).unwrap();
+            let stats = handle.stop_and_join().unwrap();
+            let (_spec, left, right) = read_stereo_wav(&path);
+            let _ = std::fs::remove_file(&path);
+
+            assert_eq!(
+                flushed, expected_frames,
+                "preroll_secs={preroll_secs}: flushed mismatch"
+            );
+            assert_eq!(
+                stats.frames_written, expected_frames,
+                "preroll_secs={preroll_secs}: standby resampler tail bypassed PreRollBuffer cap"
+            );
+            assert_eq!(left.len() as u64, expected_frames);
+            assert_eq!(right.len() as u64, expected_frames);
+        }
+    }
+
+    #[test]
+    fn wall_clock_aligner_resets_on_standby_promotion_preventing_evicted_stall_trailing_silence() {
+        let t0 = Instant::now();
+        let mut aligner = WallClockAligner::new(
+            8_000,
+            Duration::from_millis(500),
+            Duration::from_secs(5),
+        );
+        aligner.anchor(t0, 0);
+        // Simulate a standby stall that added wall-clock zero fills.
+        assert!(matches!(
+            aligner.evaluate(t0 + Duration::from_millis(600), 0),
+            WallClockAction::PadSilence { .. }
+        ));
+        assert!(aligner.zero_filled_frames() > 0);
+
+        // Promotion resets zero_filled_frames and re-anchors to current timeline_frames.
+        let t_promote = t0 + Duration::from_secs(3);
+        aligner.reset_for_recording(t_promote, 24_000);
+        assert_eq!(aligner.zero_filled_frames(), 0);
+        assert_eq!(aligner.reanchor_count(), 0);
+        assert!(!aligner.in_silence_gap());
+
+        // Sub-500ms shutdown lag after promotion must NOT inject trailing silence.
+        assert_eq!(
+            aligner.evaluate_final(t_promote + Duration::from_millis(180), 24_000),
+            WallClockAction::Aligned
+        );
+        assert_eq!(aligner.zero_filled_frames(), 0);
+
+        // End-to-end standby stall -> wrap eviction -> promote -> clean stop with 150ms shutdown lag.
+        let path = temp_wav_path("evicted-standby-stall-wallclock");
+        let _ = std::fs::remove_file(&path);
+        let (mut mic_tx, mic_rx) = create_ring_buffer(65_536);
+        let (mut sys_tx, sys_rx) = create_ring_buffer(65_536);
+
+        let sr = 8_000u32;
+        let armed = Arc::new(AtomicBool::new(true));
+        let mut cfg = MixerConfig::new(sr, sr, sr);
+        cfg.wall_clock_lag_threshold = Duration::from_millis(120);
+        let handle = AudioMixerHandle::spawn_standby(1, cfg, mic_rx, sys_rx, armed).unwrap();
+
+        // Trigger a >120ms standby stall so WallClockAligner zero-fills during standby.
+        thread::sleep(Duration::from_millis(180));
+
+        // Now push 1.5s of clean dual-track audio to wrap and completely evict the standby stall.
+        let clean = sine_wave(440.0, sr, 12_000, 0.4);
+        assert_eq!(mic_tx.push_slice(&clean), 12_000);
+        assert_eq!(sys_tx.push_slice(&clean), 12_000);
+        thread::sleep(Duration::from_millis(40));
+
+        let flushed = handle.promote_to_recording(path.clone()).unwrap();
+        assert_eq!(flushed, 8_000);
+        // Sleep <120ms threshold before stopping (must NOT trigger trailing silence injection).
+        thread::sleep(Duration::from_millis(60));
+        let stats = handle.stop_and_join().unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(stats.frames_written, 8_000);
+        assert_eq!(stats.wall_clock_zero_filled_frames, 0);
+        assert_eq!(stats.mic_zero_filled_frames, 0);
+        assert_eq!(stats.sys_zero_filled_frames, 0);
+    }
+
+    #[test]
+    fn preroll_zero_filled_frames_counted_accurately_on_promotion() {
+        let path = temp_wav_path("preroll-zero-fill-stats");
+        let _ = std::fs::remove_file(&path);
+        let (mut mic_tx, mic_rx) = create_ring_buffer(65_536);
+        let (_sys_tx, sys_rx) = create_ring_buffer(65_536);
+
+        let sr = 8_000u32;
+        let armed = Arc::new(AtomicBool::new(true));
+        let mut cfg = MixerConfig::new(sr, sr, sr);
+        cfg.max_skew_frames = 512;
+        cfg.wall_clock_lag_threshold = Duration::from_secs(60);
+        let handle = AudioMixerHandle::spawn_standby(1, cfg, mic_rx, sys_rx, armed).unwrap();
+
+        // Push 1.5s of mic-only audio into a 1.0s (8,000-frame) pre-roll ring; sys track is absent.
+        let mic_tone = sine_wave(440.0, sr, 12_000, 0.5);
+        assert_eq!(mic_tx.push_slice(&mic_tone), 12_000);
+        thread::sleep(Duration::from_millis(50));
+
+        let flushed = handle.promote_to_recording(path.clone()).unwrap();
+        let stats = handle.stop_and_join().unwrap();
+        let (_spec, left, right) = read_stereo_wav(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(flushed, 8_000);
+        assert_eq!(stats.frames_written, 8_000);
+        assert_eq!(stats.mic_zero_filled_frames, 0);
+        assert_eq!(stats.sys_zero_filled_frames, 8_000);
+        assert!(left.iter().any(|&s| s.abs() > 8_000));
+        assert!(right.iter().all(|&s| s == 0));
     }
 }

@@ -1,7 +1,12 @@
-use crate::detect::{AttributedApp, AttributionSource};
+use crate::detect::rules::strip_helper_suffixes;
+use crate::detect::{AttributedApp, AttributionSource, AudioProcessSnapshot, HalEventDebouncer};
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const MAX_PARENT_HOPS: usize = 12;
+const FALLBACK_LIST_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 const TERMINAL_SHELL_BUNDLE_IDS: &[&str] = &[
     "com.apple.terminal",
@@ -36,17 +41,38 @@ pub fn is_terminal_shell_bundle(bundle_id: &str) -> bool {
     TERMINAL_SHELL_BUNDLE_IDS.contains(&norm.as_str())
 }
 
-pub fn find_outermost_app_bundle(exe_path: &str) -> Option<PathBuf> {
+fn is_app_bundle_component(name: &OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".app")
+}
+
+pub fn app_bundle_candidates(exe_path: &str) -> Vec<PathBuf> {
     let path = Path::new(exe_path);
     let mut accumulated = PathBuf::new();
+    let mut candidates = Vec::new();
     for component in path.components() {
         accumulated.push(component.as_os_str());
         if let Component::Normal(name) = component
-            && let Some(name_str) = name.to_str()
-            && name_str.len() > 4
-            && name_str[name_str.len() - 4..].eq_ignore_ascii_case(".app")
+            && is_app_bundle_component(name)
         {
-            return Some(accumulated);
+            candidates.push(accumulated.clone());
+        }
+    }
+    candidates
+}
+
+pub fn find_outermost_app_bundle(
+    exe_path: &str,
+    inspector: &dyn ProcessInspector,
+) -> Option<(PathBuf, BundleInfo)> {
+    for app_path in app_bundle_candidates(exe_path) {
+        if let Some(mut info) = inspector.read_app_bundle_info(&app_path)
+            && !info.bundle_id.trim().is_empty()
+        {
+            if info.app_name.trim().is_empty() {
+                info.app_name = app_name_from_bundle_path(&app_path);
+            }
+            return Some((app_path, info));
         }
     }
     None
@@ -71,13 +97,7 @@ fn exe_basename(exe_path: &str) -> Option<String> {
 
 fn bundle_info_for_pid(pid: i32, inspector: &dyn ProcessInspector) -> Option<BundleInfo> {
     let exe_path = inspector.pid_path(pid)?;
-    let app_path = find_outermost_app_bundle(&exe_path)?;
-    if let Some(info) = inspector.read_app_bundle_info(&app_path)
-        && !info.bundle_id.trim().is_empty()
-    {
-        return Some(info);
-    }
-    None
+    find_outermost_app_bundle(&exe_path, inspector).map(|(_, info)| info)
 }
 
 fn normalize_helper_bundle_id(raw_bundle_id: &str) -> &str {
@@ -85,7 +105,157 @@ fn normalize_helper_bundle_id(raw_bundle_id: &str) -> &str {
     if trimmed.eq_ignore_ascii_case("com.alibaba.DingTalk-Helper") {
         return "com.alibaba.DingTalkMac";
     }
-    trimmed
+    strip_helper_suffixes(trimmed)
+}
+
+struct RunningListenerTracker {
+    tracked_objects: HashSet<u32>,
+}
+
+impl RunningListenerTracker {
+    fn new() -> Self {
+        Self {
+            tracked_objects: HashSet::new(),
+        }
+    }
+
+    fn sync<FAdd, FRem>(
+        &mut self,
+        current_objs: &HashSet<u32>,
+        mut add_listener: FAdd,
+        mut remove_listener: FRem,
+    ) -> bool
+    where
+        FAdd: FnMut(u32) -> bool,
+        FRem: FnMut(u32) -> bool,
+    {
+        let stale: Vec<u32> = self
+            .tracked_objects
+            .difference(current_objs)
+            .copied()
+            .collect();
+        let mut all_stale_removed = true;
+        for obj_id in stale {
+            if remove_listener(obj_id) {
+                self.tracked_objects.remove(&obj_id);
+            } else {
+                all_stale_removed = false;
+            }
+        }
+
+        for &obj_id in current_objs {
+            if !self.tracked_objects.contains(&obj_id) && add_listener(obj_id) {
+                self.tracked_objects.insert(obj_id);
+            }
+        }
+        all_stale_removed
+    }
+
+    fn teardown<FRem>(&mut self, mut remove_listener: FRem) -> bool
+    where
+        FRem: FnMut(u32) -> bool,
+    {
+        let mut all_removed = true;
+        for obj_id in self.tracked_objects.drain() {
+            all_removed &= remove_listener(obj_id);
+        }
+        all_removed
+    }
+}
+
+struct WatcherPollState {
+    debouncer: HalEventDebouncer,
+    list_dirty_pending: bool,
+    fallback_poll_interval: Option<Duration>,
+    next_fallback_poll: Option<Instant>,
+}
+
+impl WatcherPollState {
+    fn new(debounce: Duration, fallback_poll_interval: Option<Duration>, now: Instant) -> Self {
+        Self {
+            debouncer: HalEventDebouncer::new(debounce),
+            list_dirty_pending: false,
+            fallback_poll_interval,
+            next_fallback_poll: fallback_poll_interval.map(|interval| now + interval),
+        }
+    }
+
+    fn note_signals(&mut self, list_fired: bool, running_fired: bool, now: Instant) {
+        if list_fired {
+            self.list_dirty_pending = true;
+        }
+        if list_fired || running_fired {
+            self.debouncer.note_event(now);
+        }
+    }
+
+    fn has_pending_change(&self) -> bool {
+        self.debouncer.has_pending_change()
+    }
+
+    fn prime_initial(&mut self, initial: &[AudioProcessSnapshot]) {
+        self.debouncer.accept_snapshot(initial);
+    }
+
+    fn refresh_now<E>(
+        &mut self,
+        now: Instant,
+        mut sync_listeners: impl FnMut() -> bool,
+        mut enumerate: impl FnMut() -> std::result::Result<Vec<AudioProcessSnapshot>, E>,
+    ) -> std::result::Result<(Vec<AudioProcessSnapshot>, bool), E> {
+        let sync_ok = sync_listeners();
+        self.list_dirty_pending = !sync_ok;
+        match enumerate() {
+            Ok(fresh) => {
+                self.debouncer.clear_pending();
+                if let Some(interval) = self.fallback_poll_interval {
+                    self.next_fallback_poll = Some(now + interval);
+                }
+                let changed = self.debouncer.accept_snapshot(&fresh);
+                Ok((fresh, changed))
+            }
+            Err(err) => {
+                self.debouncer.defer_retry(now);
+                Err(err)
+            }
+        }
+    }
+
+    fn poll<E>(
+        &mut self,
+        now: Instant,
+        mut sync_listeners: impl FnMut() -> bool,
+        mut enumerate: impl FnMut() -> std::result::Result<Vec<AudioProcessSnapshot>, E>,
+    ) -> std::result::Result<Option<(Vec<AudioProcessSnapshot>, bool)>, E> {
+        let fallback_due = self
+            .next_fallback_poll
+            .is_some_and(|next_at| now >= next_at);
+        let debounced_due = self.debouncer.should_refresh(now);
+        if !debounced_due && !fallback_due {
+            return Ok(None);
+        }
+        if fallback_due {
+            self.next_fallback_poll = self.fallback_poll_interval.map(|interval| now + interval);
+            self.list_dirty_pending = true;
+        }
+        if self.list_dirty_pending && sync_listeners() {
+            self.list_dirty_pending = false;
+        }
+
+        match enumerate() {
+            Ok(fresh) => {
+                if fallback_due {
+                    self.debouncer.clear_pending();
+                }
+                let changed = self.debouncer.accept_snapshot(&fresh);
+                Ok(Some((fresh, changed)))
+            }
+            Err(err) => {
+                self.debouncer.defer_retry(now);
+                Err(err)
+            }
+        }
+    }
 }
 
 pub fn attribute_process(
@@ -96,19 +266,13 @@ pub fn attribute_process(
 ) -> AttributedApp {
     let exe_path = inspector.pid_path(pid);
 
-    // Layer 1: Outermost .app bundle along proc_pidpath(pid).
+    // Layer 1: Outermost valid .app bundle along proc_pidpath(pid).
     if let Some(ref path) = exe_path
-        && let Some(app_path) = find_outermost_app_bundle(path)
-        && let Some(info) = inspector.read_app_bundle_info(&app_path)
-        && !info.bundle_id.trim().is_empty()
+        && let Some((_app_path, info)) = find_outermost_app_bundle(path, inspector)
     {
         return AttributedApp {
             bundle_id: info.bundle_id,
-            app_name: if info.app_name.is_empty() {
-                app_name_from_bundle_path(&app_path)
-            } else {
-                info.app_name
-            },
+            app_name: info.app_name,
             pid,
             audio_object_id,
             attribution_source: AttributionSource::OutermostAppBundle,
@@ -192,7 +356,7 @@ pub fn attribute_process(
 #[cfg(target_os = "macos")]
 mod macos_impl {
     use super::*;
-    use crate::detect::{AudioProcessSnapshot, HalEventDebouncer};
+    use crate::detect::AudioProcessSnapshot;
     use anyhow::{Result, anyhow};
     use cidre::{
         cf,
@@ -296,10 +460,16 @@ mod macos_impl {
             if let Some(cached) = self.plist_cache.borrow().get(app_bundle_path) {
                 return cached.clone();
             }
-            let plist_path = app_bundle_path.join("Contents/Info.plist");
-            let parsed = std::fs::read(&plist_path)
-                .ok()
-                .and_then(|bytes| parse_info_plist_bytes(&bytes, app_bundle_path));
+            let parsed = [
+                app_bundle_path.join("Contents/Info.plist"),
+                app_bundle_path.join("Info.plist"),
+            ]
+            .into_iter()
+            .find_map(|plist_path| {
+                std::fs::read(&plist_path)
+                    .ok()
+                    .and_then(|bytes| parse_info_plist_bytes(&bytes, app_bundle_path))
+            });
             self.plist_cache
                 .borrow_mut()
                 .insert(app_bundle_path.to_path_buf(), parsed.clone());
@@ -434,9 +604,8 @@ mod macos_impl {
     pub struct MacosAudioProcessWatcher {
         signal_ptr: *mut HalWatcherSignal,
         list_listener_registered: bool,
-        tracked_objects: HashSet<u32>,
-        list_dirty_pending: bool,
-        debouncer: HalEventDebouncer,
+        listener_tracker: RunningListenerTracker,
+        poll_state: WatcherPollState,
         inspector: MacosProcessInspector,
         latest_snapshots: Vec<AudioProcessSnapshot>,
     }
@@ -449,23 +618,37 @@ mod macos_impl {
             }));
 
             let list_addr = PropSelector::HW_PROCESS_OBJ_LIST.global_addr();
-            let list_listener_registered = System::OBJ
-                .add_prop_listener(&list_addr, process_list_prop_listener, signal_ptr)
-                .is_ok();
+            let list_listener_registered = match System::OBJ.add_prop_listener(
+                &list_addr,
+                process_list_prop_listener,
+                signal_ptr,
+            ) {
+                Ok(()) => true,
+                Err(status) => {
+                    eprintln!(
+                        "detect: warning: failed to register CoreAudio process list listener ({status:?}); enabling {}ms fallback polling",
+                        FALLBACK_LIST_POLL_INTERVAL.as_millis()
+                    );
+                    false
+                }
+            };
 
+            let fallback_interval = (!list_listener_registered).then_some(FALLBACK_LIST_POLL_INTERVAL);
+            let now = Instant::now();
             let mut watcher = Self {
                 signal_ptr,
                 list_listener_registered,
-                tracked_objects: HashSet::new(),
-                list_dirty_pending: false,
-                debouncer: HalEventDebouncer::new(debounce),
+                listener_tracker: RunningListenerTracker::new(),
+                poll_state: WatcherPollState::new(debounce, fallback_interval, now),
                 inspector: MacosProcessInspector::new(),
                 latest_snapshots: Vec::new(),
             };
 
-            watcher.sync_process_running_listeners();
+            if !sync_process_running_listeners(watcher.signal_ptr, &mut watcher.listener_tracker) {
+                watcher.poll_state.list_dirty_pending = true;
+            }
             let initial = enumerate_audio_processes(&watcher.inspector)?;
-            watcher.debouncer.accept_snapshot(&initial);
+            watcher.poll_state.prime_initial(&initial);
             watcher.latest_snapshots = initial;
             Ok(watcher)
         }
@@ -474,7 +657,56 @@ mod macos_impl {
             &self.latest_snapshots
         }
 
+        pub fn has_pending_change(&self) -> bool {
+            if self.poll_state.has_pending_change() {
+                return true;
+            }
+            if !self.signal_ptr.is_null() {
+                // SAFETY: `self.signal_ptr` stays valid for the lifetime of `self`.
+                let signal = unsafe { &*self.signal_ptr };
+                if signal.process_list_changed.load(Ordering::Acquire)
+                    || signal.process_running_changed.load(Ordering::Acquire)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+
+        pub fn refresh_now(&mut self, now: Instant) -> Result<bool> {
+            self.drain_signal_flags(now);
+            let signal_ptr = self.signal_ptr;
+            let tracker = &mut self.listener_tracker;
+            let inspector = &self.inspector;
+            let (fresh, changed) = self.poll_state.refresh_now(
+                now,
+                || sync_process_running_listeners(signal_ptr, tracker),
+                || enumerate_audio_processes(inspector),
+            )?;
+            self.latest_snapshots = fresh;
+            Ok(changed)
+        }
+
         pub fn poll_changes(&mut self, now: Instant) -> Result<Option<&[AudioProcessSnapshot]>> {
+            self.drain_signal_flags(now);
+            let signal_ptr = self.signal_ptr;
+            let tracker = &mut self.listener_tracker;
+            let inspector = &self.inspector;
+            let result = self.poll_state.poll(
+                now,
+                || sync_process_running_listeners(signal_ptr, tracker),
+                || enumerate_audio_processes(inspector),
+            )?;
+            if let Some((fresh, changed)) = result {
+                self.latest_snapshots = fresh;
+                if changed {
+                    return Ok(Some(&self.latest_snapshots));
+                }
+            }
+            Ok(None)
+        }
+
+        fn drain_signal_flags(&mut self, now: Instant) {
             if !self.signal_ptr.is_null() {
                 // SAFETY: `self.signal_ptr` stays valid for the lifetime of `self`.
                 let signal = unsafe { &*self.signal_ptr };
@@ -482,69 +714,36 @@ mod macos_impl {
                 let running_fired = signal
                     .process_running_changed
                     .swap(false, Ordering::AcqRel);
-                if list_fired {
-                    self.list_dirty_pending = true;
-                }
-                if list_fired || running_fired {
-                    self.debouncer.note_event(now);
-                }
-            }
-
-            if !self.debouncer.should_refresh(now) {
-                return Ok(None);
-            }
-
-            if self.list_dirty_pending {
-                self.list_dirty_pending = false;
-                self.sync_process_running_listeners();
-            }
-
-            let fresh = enumerate_audio_processes(&self.inspector)?;
-            if self.debouncer.accept_snapshot(&fresh) {
-                self.latest_snapshots = fresh;
-                Ok(Some(&self.latest_snapshots))
-            } else {
-                Ok(None)
+                self.poll_state.note_signals(list_fired, running_fired, now);
             }
         }
+    }
 
-        fn sync_process_running_listeners(&mut self) {
-            let Ok(processes) = System::processes() else {
-                return;
-            };
-            let current_objs: HashSet<u32> = processes.into_iter().map(|p| p.0.0).collect();
-            let running_addr = PropSelector::PROCESS_IS_RUNNING.global_addr();
-
-            // Unregister listeners from departed process objects.
-            let stale: Vec<u32> = self
-                .tracked_objects
-                .difference(&current_objs)
-                .copied()
-                .collect();
-            for obj_id in stale {
-                let _ = Obj(obj_id).remove_prop_listener(
+    fn sync_process_running_listeners(
+        signal_ptr: *mut HalWatcherSignal,
+        tracker: &mut RunningListenerTracker,
+    ) -> bool {
+        let Ok(processes) = System::processes() else {
+            return false;
+        };
+        let current_objs: HashSet<u32> = processes.into_iter().map(|p| p.0.0).collect();
+        let running_addr = PropSelector::PROCESS_IS_RUNNING.global_addr();
+        tracker.sync(
+            &current_objs,
+            |obj_id| {
+                Obj(obj_id)
+                    .add_prop_listener(&running_addr, process_running_prop_listener, signal_ptr)
+                    .is_ok()
+            },
+            |obj_id| {
+                let res = Obj(obj_id).remove_prop_listener(
                     &running_addr,
                     process_running_prop_listener,
-                    self.signal_ptr,
+                    signal_ptr,
                 );
-                self.tracked_objects.remove(&obj_id);
-            }
-
-            // Register macOS 26/27 compatible PROCESS_IS_RUNNING listener on new process objects.
-            for obj_id in current_objs {
-                if !self.tracked_objects.contains(&obj_id)
-                    && Obj(obj_id)
-                        .add_prop_listener(
-                            &running_addr,
-                            process_running_prop_listener,
-                            self.signal_ptr,
-                        )
-                        .is_ok()
-                {
-                    self.tracked_objects.insert(obj_id);
-                }
-            }
-        }
+                is_listener_removed_safely(res)
+            },
+        )
     }
 
     impl Drop for MacosAudioProcessWatcher {
@@ -565,14 +764,15 @@ mod macos_impl {
             }
 
             let running_addr = PropSelector::PROCESS_IS_RUNNING.global_addr();
-            for obj_id in self.tracked_objects.drain() {
+            let signal_ptr = self.signal_ptr;
+            all_removed &= self.listener_tracker.teardown(|obj_id| {
                 let res = Obj(obj_id).remove_prop_listener(
                     &running_addr,
                     process_running_prop_listener,
-                    self.signal_ptr,
+                    signal_ptr,
                 );
-                all_removed &= is_listener_removed_safely(res);
-            }
+                is_listener_removed_safely(res)
+            });
 
             if all_removed {
                 // SAFETY: Every CoreAudio listener referencing `self.signal_ptr` has been removed.
@@ -757,5 +957,270 @@ mod tests {
             .expect("XML plist should parse");
         assert_eq!(info.bundle_id, "com.alibaba.DingTalkMac");
         assert_eq!(info.app_name, "DingTalk");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_inspector_skips_fake_app_dir_and_reads_chinese_and_flat_info_plist() {
+        let base = std::env::temp_dir().join(format!(
+            "heard-recorder-plist-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let fake_outer = base.join("工具").join("Outer.app");
+        let real_app = fake_outer.join("飞书.app");
+        let exe_dir = real_app.join("Contents/MacOS");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>com.electron.lark</string>
+    <key>CFBundleDisplayName</key><string>Feishu</string>
+</dict></plist>"#;
+        // Place Info.plist directly in app root to also exercise flat Info.plist fallback.
+        std::fs::write(real_app.join("Info.plist"), xml).unwrap();
+
+        let exe_path = exe_dir.join("Feishu");
+        let inspector = MacosProcessInspector::new();
+        let (found_path, info) =
+            find_outermost_app_bundle(exe_path.to_str().unwrap(), &inspector)
+                .expect("should skip fake Outer.app and find inner 飞书.app");
+        assert_eq!(found_path, real_app);
+        assert_eq!(info.bundle_id, "com.electron.lark");
+        assert_eq!(info.app_name, "Feishu");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn chinese_and_non_ascii_parent_directories_never_panic_and_resolve_app_bundle() {
+        let mut mock = MockInspector::default();
+        mock.paths.insert(
+            2001,
+            "/Users/张三/工具/飞书.app/Contents/MacOS/Feishu".to_owned(),
+        );
+        mock.bundles.insert(
+            PathBuf::from("/Users/张三/工具/飞书.app"),
+            BundleInfo {
+                bundle_id: "com.electron.lark".to_owned(),
+                app_name: "Feishu".to_owned(),
+            },
+        );
+
+        let feishu = attribute_process(2001, 101, None, &mock);
+        assert_eq!(feishu.bundle_id, "com.electron.lark");
+        assert_eq!(feishu.app_name, "Feishu");
+        assert_eq!(
+            feishu.attribution_source,
+            AttributionSource::OutermostAppBundle
+        );
+
+        mock.paths
+            .insert(2002, "/tmp/会议测试/音频助手".to_owned());
+        assert!(find_outermost_app_bundle("/tmp/会议测试/音频助手", &mock).is_none());
+        let helper = attribute_process(2002, 102, None, &mock);
+        assert_eq!(helper.bundle_id, "音频助手");
+        assert_eq!(
+            helper.attribution_source,
+            AttributionSource::ProcessNameFallback
+        );
+
+        assert!(app_bundle_candidates("/.app/bin").is_empty());
+    }
+
+    #[test]
+    fn app_named_parent_without_info_plist_skips_to_real_bundle_and_helper_fallback_normalizes() {
+        let mut mock = MockInspector::default();
+        // /Volumes/Lark.app has NO Info.plist; real app bundle is /Volumes/Lark.app/Lark.app.
+        mock.paths.insert(
+            3001,
+            "/Volumes/Lark.app/Lark.app/Contents/Frameworks/Lark Helper.app/Contents/MacOS/Lark Helper"
+                .to_owned(),
+        );
+        mock.bundles.insert(
+            PathBuf::from("/Volumes/Lark.app/Lark.app"),
+            BundleInfo {
+                bundle_id: "com.electron.lark".to_owned(),
+                app_name: "Lark".to_owned(),
+            },
+        );
+        mock.bundles.insert(
+            PathBuf::from("/Volumes/Lark.app/Lark.app/Contents/Frameworks/Lark Helper.app"),
+            BundleInfo {
+                bundle_id: "com.electron.lark.helper".to_owned(),
+                app_name: "Lark Helper".to_owned(),
+            },
+        );
+
+        let attr = attribute_process(3001, 201, Some("com.electron.lark.helper"), &mock);
+        assert_eq!(attr.bundle_id, "com.electron.lark");
+        assert_eq!(attr.app_name, "Lark");
+        assert_eq!(
+            attr.attribution_source,
+            AttributionSource::OutermostAppBundle
+        );
+
+        // Layer 3b fallback when proc_pidpath fails must normalize .helper / .renderer suffixes.
+        let lark_helper = attribute_process(3002, 202, Some("com.electron.lark.helper"), &mock);
+        assert_eq!(lark_helper.bundle_id, "com.electron.lark");
+        assert_eq!(
+            lark_helper.attribution_source,
+            AttributionSource::CoreAudioBundleId
+        );
+
+        let slack_renderer =
+            attribute_process(3003, 203, Some("com.tinyspeck.slackmacgap.Helper.Renderer"), &mock);
+        assert_eq!(slack_renderer.bundle_id, "com.tinyspeck.slackmacgap");
+
+        let netease_helper =
+            attribute_process(3004, 204, Some("com.netease.163music.helper"), &mock);
+        assert_eq!(netease_helper.bundle_id, "com.netease.163music");
+    }
+
+    #[test]
+    fn listener_tracker_retains_failed_removal_until_confirmed_removed() {
+        let mut tracker = RunningListenerTracker::new();
+        let initial: HashSet<u32> = [21, 22].into_iter().collect();
+        assert!(tracker.sync(&initial, |_| true, |_| true));
+
+        // Object 21 departs, but CoreAudio fails to unregister its listener.
+        let after_depart: HashSet<u32> = [22].into_iter().collect();
+        let mut remove_attempts = Vec::new();
+        let sync_ok = tracker.sync(
+            &after_depart,
+            |_| true,
+            |id| {
+                remove_attempts.push(id);
+                false
+            },
+        );
+        assert!(!sync_ok);
+        assert_eq!(remove_attempts, vec![21]);
+
+        // Teardown must still attempt removal of 21 and refuse freeing signal_ptr if still unconfirmed.
+        let mut teardown_attempts = Vec::new();
+        let all_removed = tracker.teardown(|id| {
+            teardown_attempts.push(id);
+            id != 21
+        });
+        assert!(!all_removed);
+        assert!(teardown_attempts.contains(&21));
+        assert!(teardown_attempts.contains(&22));
+
+        // When retry succeeds on subsequent sync, teardown confirms clean removal.
+        let mut tracker2 = RunningListenerTracker::new();
+        assert!(tracker2.sync(&initial, |_| true, |_| true));
+        assert!(!tracker2.sync(&after_depart, |_| true, |_| false));
+        assert!(tracker2.sync(&after_depart, |_| true, |_| true));
+        assert!(tracker2.teardown(|_| true));
+    }
+
+    #[test]
+    fn watcher_poll_state_preserves_dirty_flag_on_transient_error_and_retries() {
+        let t0 = Instant::now();
+        let mut poll = WatcherPollState::new(Duration::from_millis(150), None, t0);
+        let active_zoom = vec![AudioProcessSnapshot {
+            audio_object_id: 10,
+            pid: 500,
+            raw_bundle_id: Some("us.zoom.xos".to_owned()),
+            attributed: AttributedApp {
+                bundle_id: "us.zoom.xos".to_owned(),
+                app_name: "zoom.us".to_owned(),
+                pid: 500,
+                audio_object_id: 10,
+                attribution_source: AttributionSource::OutermostAppBundle,
+            },
+            is_running: true,
+            is_running_input: true,
+            is_running_output: true,
+            is_self: false,
+        }];
+        let stopped_zoom = vec![AudioProcessSnapshot {
+            is_running: false,
+            is_running_input: false,
+            is_running_output: false,
+            ..active_zoom[0].clone()
+        }];
+        poll.prime_initial(&active_zoom);
+
+        // Zoom stops and notifies HAL listener.
+        poll.note_signals(false, true, t0);
+        assert!(poll.has_pending_change());
+        assert!(poll
+            .poll(t0 + Duration::from_millis(100), || true, || Ok::<_, &str>(stopped_zoom.clone()))
+            .unwrap()
+            .is_none());
+
+        // First read after debounce fails transiently -> dirty flag MUST stay armed.
+        let err = poll.poll(
+            t0 + Duration::from_millis(150),
+            || true,
+            || Err::<Vec<AudioProcessSnapshot>, _>("transient HAL error"),
+        );
+        assert!(err.is_err());
+        assert!(poll.has_pending_change());
+
+        // Next debounce window retries and succeeds with stopped Zoom snapshot.
+        let retried = poll
+            .poll(
+                t0 + Duration::from_millis(300),
+                || true,
+                || Ok::<_, &str>(stopped_zoom.clone()),
+            )
+            .unwrap();
+        let (snaps, changed) = retried.expect("retry should refresh");
+        assert!(changed);
+        assert!(!snaps[0].is_running);
+        assert!(!poll.has_pending_change());
+    }
+
+    #[test]
+    fn watcher_poll_state_uses_fallback_periodic_poll_when_list_listener_unavailable() {
+        let t0 = Instant::now();
+        let mut poll = WatcherPollState::new(
+            Duration::from_millis(150),
+            Some(FALLBACK_LIST_POLL_INTERVAL),
+            t0,
+        );
+        poll.prime_initial(&[]);
+
+        let spotify = vec![AudioProcessSnapshot {
+            audio_object_id: 21,
+            pid: 600,
+            raw_bundle_id: Some("com.spotify.client".to_owned()),
+            attributed: AttributedApp {
+                bundle_id: "com.spotify.client".to_owned(),
+                app_name: "Spotify".to_owned(),
+                pid: 600,
+                audio_object_id: 21,
+                attribution_source: AttributionSource::OutermostAppBundle,
+            },
+            is_running: true,
+            is_running_input: false,
+            is_running_output: true,
+            is_self: false,
+        }];
+
+        // Before 500 ms fallback interval, no poll runs.
+        assert!(poll
+            .poll(t0 + Duration::from_millis(400), || true, || Ok::<_, &str>(spotify.clone()))
+            .unwrap()
+            .is_none());
+
+        // At 500 ms, fallback poll syncs listeners and detects newly launched Spotify.
+        let mut synced = false;
+        let res = poll
+            .poll(
+                t0 + FALLBACK_LIST_POLL_INTERVAL,
+                || {
+                    synced = true;
+                    true
+                },
+                || Ok::<_, &str>(spotify.clone()),
+            )
+            .unwrap();
+        assert!(synced);
+        let (snaps, changed) = res.expect("fallback poll should discover new process");
+        assert!(changed);
+        assert_eq!(snaps[0].audio_object_id, 21);
     }
 }

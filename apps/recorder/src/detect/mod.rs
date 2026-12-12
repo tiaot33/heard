@@ -50,7 +50,20 @@ pub struct AudioProcessSnapshot {
     pub is_self: bool,
 }
 
-type SnapshotDigest = Vec<(u32, i32, bool, bool, bool)>;
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct SnapshotDigestEntry {
+    audio_object_id: u32,
+    pid: i32,
+    is_running: bool,
+    is_running_input: bool,
+    is_running_output: bool,
+    is_self: bool,
+    raw_bundle_id: Option<String>,
+    attributed_bundle_id: String,
+    attributed_app_name: String,
+}
+
+type SnapshotDigest = Vec<SnapshotDigestEntry>;
 
 pub struct HalEventDebouncer {
     debounce: Duration,
@@ -78,6 +91,18 @@ impl HalEventDebouncer {
         self.pending_since.get_or_insert(now);
     }
 
+    pub fn has_pending_change(&self) -> bool {
+        self.pending_since.is_some()
+    }
+
+    pub fn defer_retry(&mut self, now: Instant) {
+        self.pending_since = Some(now);
+    }
+
+    pub fn clear_pending(&mut self) {
+        self.pending_since = None;
+    }
+
     pub fn should_refresh(&mut self, now: Instant) -> bool {
         let Some(since) = self.pending_since else {
             return false;
@@ -94,14 +119,16 @@ impl HalEventDebouncer {
     pub fn accept_snapshot(&mut self, snapshots: &[AudioProcessSnapshot]) -> bool {
         let mut digest: SnapshotDigest = snapshots
             .iter()
-            .map(|s| {
-                (
-                    s.audio_object_id,
-                    s.pid,
-                    s.is_running,
-                    s.is_running_input,
-                    s.is_running_output,
-                )
+            .map(|s| SnapshotDigestEntry {
+                audio_object_id: s.audio_object_id,
+                pid: s.pid,
+                is_running: s.is_running,
+                is_running_input: s.is_running_input,
+                is_running_output: s.is_running_output,
+                is_self: s.is_self,
+                raw_bundle_id: s.raw_bundle_id.clone(),
+                attributed_bundle_id: s.attributed.bundle_id.clone(),
+                attributed_app_name: s.attributed.app_name.clone(),
             })
             .collect();
         digest.sort_unstable();
@@ -203,5 +230,44 @@ mod tests {
         slow.note_event(t0);
         assert!(!slow.should_refresh(t0 + Duration::from_millis(299)));
         assert!(slow.should_refresh(t0 + Duration::from_millis(300)));
+    }
+
+    #[test]
+    fn debouncer_accepts_late_resolved_bundle_id_app_name_and_self_flag() {
+        let mut debouncer = HalEventDebouncer::new(Duration::from_millis(150));
+
+        let unresolved = vec![AudioProcessSnapshot {
+            audio_object_id: 21,
+            pid: 1021,
+            raw_bundle_id: None,
+            attributed: AttributedApp {
+                bundle_id: "pid-1021".to_owned(),
+                app_name: "pid-1021".to_owned(),
+                pid: 1021,
+                audio_object_id: 21,
+                attribution_source: AttributionSource::ProcessNameFallback,
+            },
+            is_running: true,
+            is_running_input: false,
+            is_running_output: true,
+            is_self: false,
+        }];
+        assert!(debouncer.accept_snapshot(&unresolved));
+        assert!(!debouncer.accept_snapshot(&unresolved));
+
+        let mut resolved = unresolved.clone();
+        resolved[0].raw_bundle_id = Some("com.spotify.client".to_owned());
+        resolved[0].attributed.bundle_id = "com.spotify.client".to_owned();
+        resolved[0].attributed.app_name = "Spotify".to_owned();
+        resolved[0].attributed.attribution_source = AttributionSource::CoreAudioBundleId;
+        assert!(
+            debouncer.accept_snapshot(&resolved),
+            "late-resolved bundle ID must not be suppressed by snapshot dedup"
+        );
+        assert!(!debouncer.accept_snapshot(&resolved));
+
+        let mut self_flipped = resolved.clone();
+        self_flipped[0].is_self = true;
+        assert!(debouncer.accept_snapshot(&self_flipped));
     }
 }

@@ -1,4 +1,4 @@
-use crate::detect::AudioProcessSnapshot;
+use crate::detect::{AudioProcessSnapshot, AttributionSource};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -64,7 +64,19 @@ impl BlacklistConfig {
 
     pub fn is_blacklisted(&self, bundle_id: &str) -> bool {
         let norm = normalize_bundle_id(bundle_id);
-        self.bundle_ids.contains(&norm)
+        if norm.is_empty() {
+            return false;
+        }
+        if self.bundle_ids.contains(&norm) {
+            return true;
+        }
+        let stripped = strip_helper_suffixes(&norm);
+        if stripped != norm && self.bundle_ids.contains(stripped) {
+            return true;
+        }
+        self.bundle_ids
+            .iter()
+            .any(|entry| matches_bundle_or_child(&norm, entry))
     }
 
     pub fn is_snapshot_blacklisted(&self, snap: &AudioProcessSnapshot) -> bool {
@@ -91,7 +103,7 @@ impl BlacklistConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MeetingAppId {
     TencentMeeting,
     Feishu,
@@ -150,8 +162,66 @@ pub enum MeetingAppCategory {
     Browser,
 }
 
+const BROWSER_BASE_BUNDLE_IDS: &[&str] = &[
+    "com.google.chrome",
+    "com.microsoft.edgemac",
+    "company.thebrowser.browser",
+    "com.apple.safari",
+    "com.brave.browser",
+    "org.mozilla.firefox",
+];
+
 pub fn normalize_bundle_id(bundle_id: &str) -> String {
     bundle_id.trim().to_ascii_lowercase()
+}
+
+pub fn strip_helper_suffixes(bundle_id: &str) -> &str {
+    const SUFFIXES: &[&str] = &[
+        ".renderer",
+        ".gpu",
+        ".plugin",
+        ".alerts",
+        ".audio",
+        ".utility",
+        ".network",
+        ".extension",
+        ".helper",
+        "-helper",
+    ];
+    let mut current = bundle_id.trim();
+    loop {
+        let mut stripped = false;
+        for &suffix in SUFFIXES {
+            if current.len() > suffix.len()
+                && current.as_bytes()[current.len() - suffix.len()..]
+                    .eq_ignore_ascii_case(suffix.as_bytes())
+            {
+                let candidate = &current[..current.len() - suffix.len()];
+                if candidate.contains('.') {
+                    current = candidate;
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    current
+}
+
+fn matches_bundle_or_child(norm: &str, base: &str) -> bool {
+    norm == base
+        || norm
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+fn matches_any_base(norm: &str, stripped: &str, bases: &[&str]) -> bool {
+    bases
+        .iter()
+        .any(|&base| matches_bundle_or_child(norm, base) || matches_bundle_or_child(stripped, base))
 }
 
 pub fn classify_meeting_app(bundle_id: &str) -> Option<MeetingAppId> {
@@ -159,77 +229,119 @@ pub fn classify_meeting_app(bundle_id: &str) -> Option<MeetingAppId> {
     if norm.is_empty() {
         return None;
     }
+    let stripped = strip_helper_suffixes(&norm);
 
-    if norm == "com.tencent.meeting"
-        || norm == "com.tencent.tencentmeeting"
-        || norm == "com.tencent.wemeet"
-        || norm.starts_with("com.tencent.wemeet.")
-    {
+    if matches_any_base(
+        &norm,
+        stripped,
+        &[
+            "com.tencent.meeting",
+            "com.tencent.tencentmeeting",
+            "com.tencent.wemeet",
+        ],
+    ) {
         return Some(MeetingAppId::TencentMeeting);
     }
 
-    if matches!(
-        norm.as_str(),
-        "com.electron.lark" | "com.bytedance.macos.feishu" | "com.larksuite.larkapp"
+    if matches_any_base(
+        &norm,
+        stripped,
+        &[
+            "com.electron.lark",
+            "com.bytedance.macos.feishu",
+            "com.larksuite.larkapp",
+        ],
     ) {
         return Some(MeetingAppId::Feishu);
     }
 
-    if matches!(
-        norm.as_str(),
-        "com.alibaba.dingtalkmac" | "com.alibaba.dingtalk-helper" | "com.dingtalk.mac"
+    if matches_any_base(
+        &norm,
+        stripped,
+        &[
+            "com.alibaba.dingtalkmac",
+            "com.alibaba.dingtalk-helper",
+            "com.dingtalk.mac",
+        ],
     ) {
         return Some(MeetingAppId::DingTalk);
     }
 
-    if norm == "com.tencent.weworkmac" {
+    if matches_any_base(&norm, stripped, &["com.tencent.weworkmac"]) {
         return Some(MeetingAppId::WeCom);
     }
 
-    if norm == "com.tencent.xinwechat" {
+    if matches_any_base(&norm, stripped, &["com.tencent.xinwechat"]) {
         return Some(MeetingAppId::WeChat);
     }
 
-    if matches!(
-        norm.as_str(),
-        "us.zoom.xos" | "us.zoom.cpthost" | "us.zoom.zoomphone"
+    if matches_any_base(
+        &norm,
+        stripped,
+        &[
+            "us.zoom.xos",
+            "us.zoom.cpthost",
+            "us.zoom.zoomphone",
+            "us.zoom.aomhost",
+            "us.zoom.caphost",
+        ],
     ) {
         return Some(MeetingAppId::Zoom);
     }
 
-    if matches!(norm.as_str(), "com.microsoft.teams2" | "com.microsoft.teams") {
+    if matches_any_base(
+        &norm,
+        stripped,
+        &["com.microsoft.teams2", "com.microsoft.teams"],
+    ) {
         return Some(MeetingAppId::Teams);
     }
 
-    if norm == "com.tinyspeck.slackmacgap" {
+    if matches_any_base(&norm, stripped, &["com.tinyspeck.slackmacgap"]) {
         return Some(MeetingAppId::Slack);
     }
 
-    if matches!(
-        norm.as_str(),
-        "com.apple.facetime"
-            | "callservicesd"
-            | "avconferenced"
-            | "com.apple.callservicesd"
-            | "com.apple.avconferenced"
-            | "com.apple.telephonyutilities"
+    if matches_any_base(
+        &norm,
+        stripped,
+        &[
+            "com.apple.facetime",
+            "callservicesd",
+            "avconferenced",
+            "com.apple.callservicesd",
+            "com.apple.avconferenced",
+            "com.apple.telephonyutilities",
+        ],
     ) {
         return Some(MeetingAppId::FaceTime);
     }
 
-    if matches!(
-        norm.as_str(),
-        "com.google.chrome"
-            | "com.microsoft.edgemac"
-            | "company.thebrowser.browser"
-            | "com.apple.safari"
-            | "com.brave.browser"
-            | "org.mozilla.firefox"
-    ) {
+    if matches_any_base(&norm, stripped, BROWSER_BASE_BUNDLE_IDS) {
         return Some(MeetingAppId::Browser);
     }
 
     None
+}
+
+fn canonical_browser_family(snap: &AudioProcessSnapshot) -> String {
+    for candidate in [
+        Some(snap.attributed.bundle_id.as_str()),
+        snap.raw_bundle_id.as_deref(),
+        Some(snap.attributed.app_name.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let norm = normalize_bundle_id(candidate);
+        let stripped = strip_helper_suffixes(&norm);
+        for &base in BROWSER_BASE_BUNDLE_IDS {
+            if matches_bundle_or_child(&norm, base) || matches_bundle_or_child(stripped, base) {
+                return base.to_owned();
+            }
+        }
+    }
+    let norm = normalize_bundle_id(&snap.attributed.bundle_id);
+    strip_helper_suffixes(&norm).to_owned()
 }
 
 pub fn classify_snapshot(snap: &AudioProcessSnapshot) -> Option<MeetingAppId> {
@@ -344,8 +456,15 @@ pub struct MeetingEvaluation {
     pub candidates: Vec<AppScoreBreakdown>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum GroupKey {
+    App(MeetingAppId),
+    Browser(String),
+}
+
 #[derive(Debug, Clone)]
 struct ActiveMeeting {
+    group_key: GroupKey,
     app_id: MeetingAppId,
     bundle_id: String,
     app_name: String,
@@ -357,13 +476,66 @@ struct GroupedApp {
     app_id: MeetingAppId,
     bundle_id: String,
     app_name: String,
+    rep_rank: (u8, u8, u8),
     has_output: bool,
     has_mic: bool,
 }
 
+struct EvaluatedCandidate {
+    group_key: GroupKey,
+    breakdown: AppScoreBreakdown,
+    keeps_same_app_alive: bool,
+}
+
+fn representative_rank(app_id: MeetingAppId, snap: &AudioProcessSnapshot) -> (u8, u8, u8) {
+    let source_rank = match snap.attributed.attribution_source {
+        AttributionSource::OutermostAppBundle => 0,
+        AttributionSource::ResponsibilityXpc => 1,
+        AttributionSource::ParentProcessChain => 2,
+        AttributionSource::CoreAudioBundleId => 3,
+        AttributionSource::ProcessNameFallback => 4,
+    };
+    let norm = normalize_bundle_id(&snap.attributed.bundle_id);
+    let primary_rank = match app_id {
+        MeetingAppId::FaceTime => match norm.as_str() {
+            "com.apple.facetime" => 0,
+            "com.apple.telephonyutilities" | "callservicesd" | "com.apple.callservicesd" => 1,
+            _ => 2,
+        },
+        MeetingAppId::Zoom => {
+            if norm == "us.zoom.xos" {
+                0
+            } else {
+                1
+            }
+        }
+        MeetingAppId::TencentMeeting => {
+            if norm == "com.tencent.meeting" || norm == "com.tencent.tencentmeeting" {
+                0
+            } else {
+                1
+            }
+        }
+        MeetingAppId::DingTalk => {
+            if norm == "com.alibaba.dingtalkmac" {
+                0
+            } else {
+                1
+            }
+        }
+        _ => 0,
+    };
+    let active_rank = if snap.is_running_input || snap.is_running_output {
+        0
+    } else {
+        1
+    };
+    (primary_rank, source_rank, active_rank)
+}
+
 pub struct MeetingDetector {
     config: DetectorConfig,
-    sustained_since: HashMap<String, Instant>,
+    sustained_since: HashMap<GroupKey, Instant>,
     active_meeting: Option<ActiveMeeting>,
 }
 
@@ -388,7 +560,7 @@ impl MeetingDetector {
         snapshots: &[AudioProcessSnapshot],
         bluetooth_hfp_active: bool,
     ) -> MeetingEvaluation {
-        let mut grouped: BTreeMap<String, GroupedApp> = BTreeMap::new();
+        let mut grouped: BTreeMap<GroupKey, GroupedApp> = BTreeMap::new();
         for snap in snapshots {
             if snap.is_self {
                 continue;
@@ -396,40 +568,49 @@ impl MeetingDetector {
             let Some(app_id) = classify_snapshot(snap) else {
                 continue;
             };
-            let key = normalize_bundle_id(&snap.attributed.bundle_id);
+            let key = match app_id {
+                MeetingAppId::Browser => GroupKey::Browser(canonical_browser_family(snap)),
+                other => GroupKey::App(other),
+            };
+            let rank = representative_rank(app_id, snap);
             let entry = grouped.entry(key).or_insert_with(|| GroupedApp {
                 app_id,
                 bundle_id: snap.attributed.bundle_id.clone(),
                 app_name: snap.attributed.app_name.clone(),
+                rep_rank: rank,
                 has_output: false,
                 has_mic: false,
             });
+            if rank < entry.rep_rank {
+                entry.bundle_id = snap.attributed.bundle_id.clone();
+                entry.app_name = snap.attributed.app_name.clone();
+                entry.rep_rank = rank;
+            }
             entry.has_output |= snap.is_running_output;
             entry.has_mic |= snap.is_running_input;
         }
 
         self.sustained_since.retain(|k, _| grouped.contains_key(k));
 
-        let mut candidates = Vec::with_capacity(grouped.len());
-        let mut any_meeting_audio_active = false;
+        let mut evaluated = Vec::with_capacity(grouped.len());
 
         for (key, group) in grouped {
             let category = group.app_id.category();
             let hold_condition = match category {
                 MeetingAppCategory::Dedicated => group.has_mic,
-                MeetingAppCategory::HybridWeChat => group.has_mic && group.has_output,
+                MeetingAppCategory::HybridWeChat => group.has_mic,
                 MeetingAppCategory::Browser => group.has_mic && group.has_output,
             };
 
             let held_for = if hold_condition {
-                let since = *self.sustained_since.entry(key).or_insert(now);
+                let since = *self.sustained_since.entry(key.clone()).or_insert(now);
                 now.saturating_duration_since(since)
             } else {
                 self.sustained_since.remove(&key);
                 Duration::ZERO
             };
 
-            let (score, triggers, pending_hold, keeps_meeting_alive) = match category {
+            let (score, triggers, pending_hold, keeps_same_app_alive) = match category {
                 MeetingAppCategory::Dedicated => {
                     let mut s = SCORE_DEDICATED_APP;
                     if group.has_output {
@@ -456,8 +637,8 @@ impl MeetingDetector {
                         s += SCORE_CALL_HFP_SIGNAL;
                     }
                     let duplex = group.has_mic && group.has_output;
-                    let hold_met = duplex && held_for >= self.config.wechat_mic_hold;
-                    let triggers = hold_met && s >= self.config.trigger_threshold;
+                    let hold_met = group.has_mic && held_for >= self.config.wechat_mic_hold;
+                    let triggers = duplex && hold_met && s >= self.config.trigger_threshold;
                     let pending = duplex && !hold_met && s >= self.config.trigger_threshold;
                     (s, triggers, pending, duplex)
                 }
@@ -483,77 +664,96 @@ impl MeetingDetector {
                 }
             };
 
-            if keeps_meeting_alive {
-                any_meeting_audio_active = true;
-            }
-
-            candidates.push(AppScoreBreakdown {
-                app_id: group.app_id,
-                bundle_id: group.bundle_id,
-                app_name: group.app_name,
-                score,
-                has_output: group.has_output,
-                has_mic: group.has_mic,
-                sustained_mic_ms: held_for.as_millis() as u64,
-                triggers,
-                pending_hold,
+            evaluated.push(EvaluatedCandidate {
+                group_key: key,
+                breakdown: AppScoreBreakdown {
+                    app_id: group.app_id,
+                    bundle_id: group.bundle_id,
+                    app_name: group.app_name,
+                    score,
+                    has_output: group.has_output,
+                    has_mic: group.has_mic,
+                    sustained_mic_ms: held_for.as_millis() as u64,
+                    triggers,
+                    pending_hold,
+                },
+                keeps_same_app_alive,
             });
         }
 
-        candidates.sort_by(|a, b| {
-            b.triggers
-                .cmp(&a.triggers)
-                .then_with(|| b.score.cmp(&a.score))
-                .then_with(|| a.bundle_id.cmp(&b.bundle_id))
+        evaluated.sort_by(|a, b| {
+            b.breakdown
+                .triggers
+                .cmp(&a.breakdown.triggers)
+                .then_with(|| b.breakdown.score.cmp(&a.breakdown.score))
+                .then_with(|| a.breakdown.bundle_id.cmp(&b.breakdown.bundle_id))
         });
 
-        let best_trigger = candidates.iter().find(|c| c.triggers);
-        let best_pending = candidates.iter().find(|c| c.pending_hold);
+        let best_trigger = evaluated.iter().find(|c| c.breakdown.triggers);
+        let best_pending = evaluated.iter().find(|c| c.breakdown.pending_hold);
 
         let mut event = None;
         let state = match self.active_meeting.as_mut() {
             None => {
                 if let Some(winner) = best_trigger {
                     self.active_meeting = Some(ActiveMeeting {
-                        app_id: winner.app_id,
-                        bundle_id: winner.bundle_id.clone(),
-                        app_name: winner.app_name.clone(),
-                        last_score: winner.score,
+                        group_key: winner.group_key.clone(),
+                        app_id: winner.breakdown.app_id,
+                        bundle_id: winner.breakdown.bundle_id.clone(),
+                        app_name: winner.breakdown.app_name.clone(),
+                        last_score: winner.breakdown.score,
                         silent_since: None,
                     });
                     event = Some(MeetingEvent::MeetingStarted {
-                        app_id: winner.app_id,
-                        bundle_id: winner.bundle_id.clone(),
-                        app_name: winner.app_name.clone(),
-                        score: winner.score,
+                        app_id: winner.breakdown.app_id,
+                        bundle_id: winner.breakdown.bundle_id.clone(),
+                        app_name: winner.breakdown.app_name.clone(),
+                        score: winner.breakdown.score,
                     });
                     MeetingDetectionState::InMeeting {
-                        app_id: winner.app_id,
-                        bundle_id: winner.bundle_id.clone(),
-                        app_name: winner.app_name.clone(),
-                        score: winner.score,
+                        app_id: winner.breakdown.app_id,
+                        bundle_id: winner.breakdown.bundle_id.clone(),
+                        app_name: winner.breakdown.app_name.clone(),
+                        score: winner.breakdown.score,
                     }
                 } else if let Some(pending) = best_pending {
                     MeetingDetectionState::PendingHold {
-                        app_id: pending.app_id,
-                        bundle_id: pending.bundle_id.clone(),
-                        app_name: pending.app_name.clone(),
-                        score: pending.score,
-                        held_for: Duration::from_millis(pending.sustained_mic_ms),
+                        app_id: pending.breakdown.app_id,
+                        bundle_id: pending.breakdown.bundle_id.clone(),
+                        app_name: pending.breakdown.app_name.clone(),
+                        score: pending.breakdown.score,
+                        held_for: Duration::from_millis(pending.breakdown.sustained_mic_ms),
                     }
                 } else {
                     MeetingDetectionState::Idle
                 }
             }
             Some(active) => {
-                if any_meeting_audio_active {
+                let same_app_active = evaluated
+                    .iter()
+                    .find(|e| e.group_key == active.group_key && e.keeps_same_app_alive);
+                let active_still_triggering = same_app_active.is_some_and(|e| e.breakdown.triggers);
+
+                if let Some(same) = same_app_active
+                    && (active_still_triggering || best_trigger.is_none())
+                {
                     active.silent_since = None;
-                    if let Some(winner) = best_trigger {
-                        active.app_id = winner.app_id;
-                        active.bundle_id = winner.bundle_id.clone();
-                        active.app_name = winner.app_name.clone();
-                        active.last_score = winner.score;
+                    active.bundle_id = same.breakdown.bundle_id.clone();
+                    active.app_name = same.breakdown.app_name.clone();
+                    active.last_score = same.breakdown.score;
+                    MeetingDetectionState::InMeeting {
+                        app_id: active.app_id,
+                        bundle_id: active.bundle_id.clone(),
+                        app_name: active.app_name.clone(),
+                        score: active.last_score,
                     }
+                } else if let Some(winner) = best_trigger {
+                    active.silent_since = None;
+                    active.group_key = winner.group_key.clone();
+                    active.app_id = winner.breakdown.app_id;
+                    active.bundle_id = winner.breakdown.bundle_id.clone();
+                    active.app_name = winner.breakdown.app_name.clone();
+                    active.last_score = winner.breakdown.score;
                     MeetingDetectionState::InMeeting {
                         app_id: active.app_id,
                         bundle_id: active.bundle_id.clone(),
@@ -583,6 +783,7 @@ impl MeetingDetector {
             }
         };
 
+        let candidates = evaluated.into_iter().map(|e| e.breakdown).collect();
         MeetingEvaluation {
             state,
             event,
@@ -893,6 +1094,225 @@ mod tests {
                 app_id: MeetingAppId::TencentMeeting,
                 bundle_id: "com.tencent.meeting".to_owned(),
                 app_name: "TencentMeeting".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn helper_bundle_ids_classify_for_meeting_rules_and_entertainment_blacklist() {
+        let blacklist = BlacklistConfig::default();
+        assert!(blacklist.is_blacklisted("com.netease.163music.helper"));
+        assert!(blacklist.is_blacklisted("com.spotify.client.helper"));
+        assert!(blacklist.is_blacklisted("com.spotify.client.Helper.Renderer"));
+        assert!(blacklist.is_blacklisted("com.tencent.QQMusicMac.helper"));
+        assert!(!blacklist.is_blacklisted("com.apple.MusicKit"));
+        assert!(!blacklist.is_blacklisted("com.electron.lark.helper"));
+
+        let netease_snap = make_snap(
+            66,
+            "com.netease.163music.helper",
+            "NeteaseHelper",
+            false,
+            true,
+            false,
+        );
+        assert!(blacklist.is_snapshot_blacklisted(&netease_snap));
+        assert_eq!(blacklist.excluded_audio_object_ids(&[netease_snap]), vec![66]);
+
+        assert_eq!(
+            classify_meeting_app("com.electron.lark.helper"),
+            Some(MeetingAppId::Feishu)
+        );
+        assert_eq!(
+            classify_meeting_app("com.tinyspeck.slackmacgap.helper.renderer"),
+            Some(MeetingAppId::Slack)
+        );
+        assert_eq!(
+            classify_meeting_app("com.google.Chrome.helper"),
+            Some(MeetingAppId::Browser)
+        );
+        assert_eq!(
+            classify_meeting_app("com.tencent.xinWeChat.WeChatHelper"),
+            Some(MeetingAppId::WeChat)
+        );
+        assert_eq!(
+            classify_meeting_app("com.apple.TelephonyUtilities"),
+            Some(MeetingAppId::FaceTime)
+        );
+        assert_eq!(
+            classify_meeting_app("avconferenced"),
+            Some(MeetingAppId::FaceTime)
+        );
+    }
+
+    #[test]
+    fn multi_daemon_apps_group_by_meeting_app_id_without_cross_contaminating_browsers() {
+        let t0 = Instant::now();
+        let mut detector = MeetingDetector::default();
+
+        // callservicesd (mic) + avconferenced (output) must merge into one FaceTime candidate.
+        let facetime_snaps = vec![
+            make_snap(
+                10,
+                "com.apple.TelephonyUtilities",
+                "callservicesd",
+                true,
+                false,
+                false,
+            ),
+            make_snap(
+                11,
+                "com.apple.avconferenced",
+                "avconferenced",
+                false,
+                true,
+                false,
+            ),
+        ];
+        let eval = detector.evaluate(t0, &facetime_snaps, false);
+        assert_eq!(eval.candidates.len(), 1);
+        assert_eq!(eval.candidates[0].app_id, MeetingAppId::FaceTime);
+        assert!(eval.candidates[0].has_mic);
+        assert!(eval.candidates[0].has_output);
+        assert_eq!(eval.candidates[0].score, 95);
+        assert!(eval.candidates[0].triggers);
+
+        // Zoom us.zoom.xos + us.zoom.CptHost must merge into one Zoom candidate.
+        let mut zoom_detector = MeetingDetector::default();
+        let zoom_snaps = vec![
+            make_snap(20, "us.zoom.CptHost", "CptHost", false, true, false),
+            make_snap(21, "us.zoom.xos", "zoom.us", true, false, false),
+        ];
+        let zoom_eval = zoom_detector.evaluate(t0, &zoom_snaps, false);
+        assert_eq!(zoom_eval.candidates.len(), 1);
+        assert_eq!(zoom_eval.candidates[0].app_id, MeetingAppId::Zoom);
+        assert_eq!(zoom_eval.candidates[0].bundle_id, "us.zoom.xos");
+        assert!(zoom_eval.candidates[0].has_mic);
+        assert!(zoom_eval.candidates[0].has_output);
+        assert_eq!(zoom_eval.candidates[0].score, 95);
+
+        // Chrome output + Safari mic are distinct browsers and must not merge into a duplex call.
+        let mut browser_detector = MeetingDetector::default();
+        let mixed_browsers = vec![
+            make_snap(30, "com.google.Chrome", "Google Chrome", false, true, false),
+            make_snap(31, "com.apple.Safari", "Safari", true, false, false),
+        ];
+        let b_eval = browser_detector.evaluate(t0, &mixed_browsers, false);
+        assert_eq!(b_eval.candidates.len(), 2);
+        assert_eq!(b_eval.state, MeetingDetectionState::Idle);
+        assert_eq!(b_eval.event, None);
+    }
+
+    #[test]
+    fn wechat_mic_hold_accumulates_across_brief_output_pause() {
+        let t0 = Instant::now();
+        let mut detector = MeetingDetector::default();
+
+        let duplex = vec![make_snap(
+            60,
+            "com.tencent.xinWeChat",
+            "WeChat",
+            true,
+            true,
+            false,
+        )];
+        let mic_only = vec![make_snap(
+            60,
+            "com.tencent.xinWeChat",
+            "WeChat",
+            true,
+            false,
+            false,
+        )];
+
+        // Continuously hold mic for 5s with a 500ms output pause from 3.5s to 4.0s.
+        for step in 0..=200u64 {
+            let ms = step * 25;
+            let now = t0 + Duration::from_millis(ms);
+            let snaps = if (3_500..4_000).contains(&ms) {
+                &mic_only
+            } else {
+                &duplex
+            };
+            let eval = detector.evaluate(now, snaps, false);
+            if ms < 5_000 {
+                assert_eq!(eval.event, None, "unexpected early trigger at {ms}ms");
+            } else {
+                assert_eq!(
+                    eval.event,
+                    Some(MeetingEvent::MeetingStarted {
+                        app_id: MeetingAppId::WeChat,
+                        bundle_id: "com.tencent.xinWeChat".to_owned(),
+                        app_name: "WeChat".to_owned(),
+                        score: 95,
+                    }),
+                    "expected WeChat trigger at 5000ms despite brief output pause"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unconfirmed_short_wechat_or_browser_blip_does_not_cancel_ending_grace() {
+        let t0 = Instant::now();
+        let mut detector = MeetingDetector::default();
+
+        let zoom_active = vec![make_snap(10, "us.zoom.xos", "zoom.us", true, true, false)];
+        let zoom_idle = vec![make_snap(10, "us.zoom.xos", "zoom.us", false, false, false)];
+
+        assert!(matches!(
+            detector.evaluate(t0, &zoom_active, false).event,
+            Some(MeetingEvent::MeetingStarted {
+                app_id: MeetingAppId::Zoom,
+                ..
+            })
+        ));
+
+        // Zoom stops at t=10s -> enters 15s EndingGrace.
+        let grace_start = t0 + Duration::from_secs(10);
+        assert!(matches!(
+            detector.evaluate(grace_start, &zoom_idle, false).state,
+            MeetingDetectionState::EndingGrace {
+                app_id: MeetingAppId::Zoom,
+                ..
+            }
+        ));
+
+        // At t=22s..24.5s (inside grace), a 2.5s WeChat blip and 1s Chrome blip occur (< hold thresholds).
+        let zoom_idle_plus_wechat_blip = vec![
+            make_snap(10, "us.zoom.xos", "zoom.us", false, false, false),
+            make_snap(60, "com.tencent.xinWeChat", "WeChat", true, true, false),
+            make_snap(70, "com.google.Chrome", "Google Chrome", true, true, false),
+        ];
+        for sec in [22, 23, 24] {
+            let eval = detector.evaluate(
+                t0 + Duration::from_secs(sec),
+                &zoom_idle_plus_wechat_blip,
+                false,
+            );
+            assert_eq!(eval.event, None);
+            assert!(
+                matches!(
+                    eval.state,
+                    MeetingDetectionState::EndingGrace {
+                        app_id: MeetingAppId::Zoom,
+                        ..
+                    }
+                ),
+                "unconfirmed blip at t={sec}s must not cancel Zoom EndingGrace: {:?}",
+                eval.state
+            );
+        }
+
+        // At t=25s (15s after Zoom stopped), MeetingEnded must fire on schedule.
+        let ended = detector.evaluate(t0 + Duration::from_secs(25), &zoom_idle, false);
+        assert_eq!(ended.state, MeetingDetectionState::Idle);
+        assert_eq!(
+            ended.event,
+            Some(MeetingEvent::MeetingEnded {
+                app_id: MeetingAppId::Zoom,
+                bundle_id: "us.zoom.xos".to_owned(),
+                app_name: "zoom.us".to_owned(),
             })
         );
     }

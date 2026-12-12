@@ -523,6 +523,7 @@ pub struct MacosTapCapture {
     agg_rate_changed_ptr: *mut AtomicBool,
     output_rate_changed_ptr: *mut AtomicBool,
     initial_agg_rate: Option<f64>,
+    tap_format_sample_rate: Option<f64>,
     proc_id: Option<RawIoProcId>,
     io_proc_confirmed_destroyed: bool,
     torn_down: bool,
@@ -660,8 +661,9 @@ impl MacosTapCapture {
         let output_rate = output_device.nominal_sample_rate().ok();
         let agg_rate = agg_device.nominal_sample_rate().ok();
         let initial_agg_rate = valid_positive_rate(agg_rate);
+        let tap_format_sample_rate = valid_positive_rate(Some(tap_asbd.sample_rate));
         let Some(sample_rate_f64) =
-            select_initial_nominal_rate(output_rate, agg_rate, Some(tap_asbd.sample_rate))
+            select_initial_nominal_rate(output_rate, agg_rate, tap_format_sample_rate)
         else {
             return Err((
                 Some(producer),
@@ -670,7 +672,7 @@ impl MacosTapCapture {
         };
         let sample_rate = sample_rate_f64.round() as u32;
         let stream_initial_sample_rate =
-            select_stream_initial_rate(agg_rate, Some(tap_asbd.sample_rate), output_rate)
+            select_stream_initial_rate(agg_rate, tap_format_sample_rate, output_rate)
                 .map(|sr| sr.round() as u32)
                 .unwrap_or(sample_rate);
 
@@ -765,6 +767,7 @@ impl MacosTapCapture {
             agg_rate_changed_ptr,
             output_rate_changed_ptr,
             initial_agg_rate,
+            tap_format_sample_rate,
             proc_id: Some(proc_id),
             io_proc_confirmed_destroyed: false,
             torn_down: false,
@@ -863,6 +866,18 @@ impl MacosTapCapture {
             output_rate,
             agg_rate,
         )
+    }
+
+    pub fn current_stream_sample_rate_hz(&self) -> Option<u32> {
+        let agg_rate = self
+            .agg_device
+            .as_ref()
+            .and_then(|agg| agg.nominal_sample_rate().ok());
+        let output_rate = self
+            .output_device_obj
+            .and_then(|obj| Device(obj).nominal_sample_rate().ok());
+        select_stream_initial_rate(agg_rate, self.tap_format_sample_rate, output_rate)
+            .map(|sr| sr.round() as u32)
     }
 
     pub fn stop_and_take_producer(mut self) -> Option<SampleProducer> {
@@ -1616,6 +1631,7 @@ mod tests {
             agg_rate_changed_ptr: std::ptr::null_mut(),
             output_rate_changed_ptr: std::ptr::null_mut(),
             initial_agg_rate: None,
+            tap_format_sample_rate: Some(48_000.0),
             proc_id: fake_proc_id,
             io_proc_confirmed_destroyed: false,
             torn_down: false,

@@ -34,6 +34,10 @@ const EMPIRICAL_NOMINAL_SNAP_REL: f64 = 0.001;
 const EFFECTIVE_RATE_UPDATE_THRESHOLD_HZ: f64 = 0.5;
 #[cfg(target_os = "macos")]
 const HFP_NOMINAL_RATE_THRESHOLD_HZ: f64 = 24_000.0;
+#[cfg(target_os = "macos")]
+const EXCLUSION_RETRY_BASE: Duration = Duration::from_millis(500);
+#[cfg(target_os = "macos")]
+const EXCLUSION_RETRY_MAX: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -262,23 +266,27 @@ fn default_output_is_hfp() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn print_detection_snapshot(
+fn format_detection_snapshot(
     snapshots: &[detect::AudioProcessSnapshot],
     blacklist: &BlacklistConfig,
     eval: &detect::rules::MeetingEvaluation,
     bluetooth_hfp_active: bool,
-) {
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
     let excluded = blacklist.excluded_audio_object_ids(snapshots);
-    println!("bluetooth_hfp_active: {bluetooth_hfp_active}");
-    println!("meeting_state: {}", eval.state);
-    println!("excluded_audio_object_ids: {:?}", excluded);
-    println!("processes ({}):", snapshots.len());
+    let _ = writeln!(out, "bluetooth_hfp_active: {bluetooth_hfp_active}");
+    let _ = writeln!(out, "meeting_state: {}", eval.state);
+    let _ = writeln!(out, "excluded_audio_object_ids: {:?}", excluded);
+    let _ = writeln!(out, "processes ({}):", snapshots.len());
     for snap in snapshots {
         let blacklisted = blacklist.is_snapshot_blacklisted(snap);
         let meeting_app = detect::rules::classify_snapshot(snap)
             .map(|id| id.as_str())
             .unwrap_or("-");
-        println!(
+        let _ = writeln!(
+            out,
             "  - obj={} pid={} bundle={} name={:?} src={} run={} in={} out={} self={} blacklisted={} meeting_app={}",
             snap.audio_object_id,
             snap.pid,
@@ -294,9 +302,10 @@ fn print_detection_snapshot(
         );
     }
     if !eval.candidates.is_empty() {
-        println!("meeting_scores:");
+        let _ = writeln!(out, "meeting_scores:");
         for cand in &eval.candidates {
-            println!(
+            let _ = writeln!(
+                out,
                 "  - app={} bundle={} score={} out={} mic={} sustained_ms={} triggers={} pending_hold={}",
                 cand.app_id,
                 cand.bundle_id,
@@ -309,6 +318,7 @@ fn print_detection_snapshot(
             );
         }
     }
+    out
 }
 
 #[cfg(target_os = "macos")]
@@ -331,7 +341,10 @@ fn cmd_detect_platform(opts: DetectOptions) -> Result<()> {
         let snapshots = enumerate_audio_processes(&inspector)?;
         let hfp = default_output_is_hfp();
         let eval = detector.evaluate(Instant::now(), &snapshots, hfp);
-        print_detection_snapshot(&snapshots, &opts.blacklist, &eval, hfp);
+        print!(
+            "{}",
+            format_detection_snapshot(&snapshots, &opts.blacklist, &eval, hfp)
+        );
         return Ok(());
     }
 
@@ -345,12 +358,15 @@ fn cmd_detect_platform(opts: DetectOptions) -> Result<()> {
     let mut watcher = MacosAudioProcessWatcher::start(opts.debounce)?;
     let hfp = default_output_is_hfp();
     let initial_eval = detector.evaluate(Instant::now(), watcher.latest_snapshots(), hfp);
-    print_detection_snapshot(watcher.latest_snapshots(), &opts.blacklist, &initial_eval, hfp);
-    let mut last_state = initial_eval.state;
+    let mut last_rendered =
+        format_detection_snapshot(watcher.latest_snapshots(), &opts.blacklist, &initial_eval, hfp);
+    print!("{last_rendered}");
 
     while !stop_requested.load(Ordering::Acquire) {
         let now = Instant::now();
-        let changed = watcher.poll_changes(now)?.is_some();
+        if let Err(err) = watcher.poll_changes(now) {
+            eprintln!("detect: warning: failed to refresh audio processes: {err:#}");
+        }
         let hfp = default_output_is_hfp();
         let eval = detector.evaluate(now, watcher.latest_snapshots(), hfp);
         if let Some(ref ev) = eval.event {
@@ -376,9 +392,11 @@ fn cmd_detect_platform(opts: DetectOptions) -> Result<()> {
                 }
             }
         }
-        if changed || eval.state != last_state {
-            print_detection_snapshot(watcher.latest_snapshots(), &opts.blacklist, &eval, hfp);
-            last_state = eval.state;
+        let rendered =
+            format_detection_snapshot(watcher.latest_snapshots(), &opts.blacklist, &eval, hfp);
+        if rendered != last_rendered {
+            print!("{rendered}");
+            last_rendered = rendered;
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -426,6 +444,68 @@ fn choose_effective_rate(fallback_stream_hz: u32, empirical_hz: Option<f64>) -> 
             }
         }
         _ => fallback,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn update_stream_fallback_rate(current_fallback_hz: u32, tap_stream_rate_hz: Option<u32>) -> u32 {
+    match tap_stream_rate_hz {
+        Some(rate) if rate > 0 => rate,
+        _ => current_fallback_hz,
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct ExclusionSyncState {
+    desired: Vec<u32>,
+    applied: Vec<u32>,
+    next_retry_at: Option<Instant>,
+    consecutive_failures: u32,
+}
+
+#[cfg(target_os = "macos")]
+impl ExclusionSyncState {
+    fn new_applied(initial: Vec<u32>) -> Self {
+        Self {
+            applied: initial.clone(),
+            desired: initial,
+            next_retry_at: None,
+            consecutive_failures: 0,
+        }
+    }
+
+    fn desired(&self) -> &[u32] {
+        &self.desired
+    }
+
+    fn set_desired(&mut self, next: Vec<u32>, now: Instant) {
+        if next != self.desired {
+            self.desired = next;
+            self.consecutive_failures = 0;
+            if self.desired != self.applied {
+                self.next_retry_at = Some(now);
+            } else {
+                self.next_retry_at = None;
+            }
+        }
+    }
+
+    fn should_attempt(&self, now: Instant) -> bool {
+        self.desired != self.applied && self.next_retry_at.is_none_or(|t| now >= t)
+    }
+
+    fn mark_applied(&mut self) {
+        self.applied = self.desired.clone();
+        self.consecutive_failures = 0;
+        self.next_retry_at = None;
+    }
+
+    fn mark_failed(&mut self, now: Instant) -> Duration {
+        let shift = self.consecutive_failures.min(3);
+        let delay = (EXCLUSION_RETRY_BASE.saturating_mul(1u32 << shift)).min(EXCLUSION_RETRY_MAX);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.next_retry_at = Some(now + delay);
+        delay
     }
 }
 
@@ -518,6 +598,8 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
     let mut effective_sys_rate_hz = f64::from(initial_stream_rate_hz);
     let mut active_tap_uid = initial_tap.tap_uid.clone();
     let mut active_excluded_ids = initial_tap.excluded_audio_object_ids().to_vec();
+    let mut exclusion_sync =
+        ExclusionSyncState::new_applied(tap_config.excluded_audio_object_ids.clone());
     let mic_metrics = Arc::clone(&mic_capture.metrics);
 
     let mixer_config = MixerConfig::new(opts.sample_rate, mic_sample_rate, initial_stream_rate_hz);
@@ -541,6 +623,22 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
 
     capture_armed.store(true, Ordering::Release);
     let started_at = Instant::now();
+    if !stop_requested.load(Ordering::Acquire) {
+        match process_watcher.refresh_now(started_at) {
+            Ok(_) => {
+                let refreshed_excluded = opts
+                    .blacklist
+                    .excluded_audio_object_ids(process_watcher.latest_snapshots());
+                tap_config.excluded_audio_object_ids = refreshed_excluded.clone();
+                exclusion_sync.set_desired(refreshed_excluded, started_at);
+            }
+            Err(err) => {
+                eprintln!(
+                    "detect: warning: failed to refresh audio processes after capture start: {err:#}"
+                );
+            }
+        }
+    }
     let mut deadline = if opts.auto_detect {
         None
     } else {
@@ -588,29 +686,52 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
             break;
         }
 
-        if let Ok(Some(snapshots)) = process_watcher.poll_changes(now) {
-            let next_excluded = opts.blacklist.excluded_audio_object_ids(snapshots);
-            tap_config.excluded_audio_object_ids = next_excluded.clone();
-            if let Some(ref mut tap) = tap_capture {
-                match tap.update_excluded_processes(&next_excluded) {
-                    Ok(true) => {
-                        active_excluded_ids = tap.excluded_audio_object_ids().to_vec();
+        match process_watcher.poll_changes(now) {
+            Ok(Some(snapshots)) => {
+                let next_excluded = opts.blacklist.excluded_audio_object_ids(snapshots);
+                tap_config.excluded_audio_object_ids = next_excluded.clone();
+                exclusion_sync.set_desired(next_excluded, now);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("detect: warning: failed to refresh audio processes: {err:#}");
+            }
+        }
+
+        if stop_requested.load(Ordering::Acquire) {
+            break;
+        }
+
+        if exclusion_sync.should_attempt(now)
+            && let Some(ref mut tap) = tap_capture
+        {
+            match tap.update_excluded_processes(exclusion_sync.desired()) {
+                Ok(changed) => {
+                    exclusion_sync.mark_applied();
+                    active_excluded_ids = tap.excluded_audio_object_ids().to_vec();
+                    if changed {
                         eprintln!(
                             "blacklist: hot-updated Tap excluded AudioObjectIDs -> {:?}",
                             active_excluded_ids
                         );
                     }
-                    Ok(false) => {}
-                    Err(err) => {
-                        eprintln!("blacklist: warning: failed to hot-update Tap exclusions: {err:#}");
-                    }
+                }
+                Err(err) => {
+                    let retry_in = exclusion_sync.mark_failed(now);
+                    eprintln!(
+                        "blacklist: warning: failed to hot-update Tap exclusions: {err:#}; retrying in {:.1}s",
+                        retry_in.as_secs_f64()
+                    );
                 }
             }
         }
 
-        if opts.auto_detect {
+        let defer_standby_eval = state_machine.state() == RecorderState::StandbyPreRoll
+            && process_watcher.has_pending_change();
+        if opts.auto_detect && !defer_standby_eval {
             let hfp_active = f64::from(latest_nominal_rate_hz) <= HFP_NOMINAL_RATE_THRESHOLD_HZ;
-            let eval = meeting_detector.evaluate(now, process_watcher.latest_snapshots(), hfp_active);
+            let eval =
+                meeting_detector.evaluate(now, process_watcher.latest_snapshots(), hfp_active);
             match eval.event {
                 Some(MeetingEvent::MeetingStarted {
                     app_id,
@@ -619,18 +740,30 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                     score,
                 }) => {
                     if state_machine.state() == RecorderState::StandbyPreRoll {
-                        let flushed = mixer_handle.promote_to_recording(opts.output.clone())?;
-                        state_machine.promote_to_recording()?;
-                        deadline = opts
-                            .duration
-                            .map(|dur| {
-                                now.checked_add(dur)
-                                    .context("duration exceeds representable timer range")
-                            })
-                            .transpose()?;
-                        eprintln!(
-                            "detect: meeting started (app={app_id}, bundle={bundle_id}, name={app_name:?}, score={score}); promoted standby_preroll -> recording (flushed_preroll_frames={flushed})"
-                        );
+                        if stop_requested.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match mixer_handle.promote_to_recording_cancellable(
+                            opts.output.clone(),
+                            Arc::clone(&stop_requested),
+                        )? {
+                            Some(flushed) => {
+                                state_machine.promote_to_recording()?;
+                                deadline = opts
+                                    .duration
+                                    .map(|dur| {
+                                        now.checked_add(dur)
+                                            .context("duration exceeds representable timer range")
+                                    })
+                                    .transpose()?;
+                                eprintln!(
+                                    "detect: meeting started (app={app_id}, bundle={bundle_id}, name={app_name:?}, score={score}); promoted standby_preroll -> recording (flushed_preroll_frames={flushed})"
+                                );
+                            }
+                            None => {
+                                break;
+                            }
+                        }
                     }
                 }
                 Some(MeetingEvent::MeetingEnded {
@@ -683,27 +816,34 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                 if let Some(rate) = polled_nominal {
                     let rounded = rate.round() as u32;
                     if rounded > 0 && rounded != latest_nominal_rate_hz {
-                        let prev_nominal = latest_nominal_rate_hz;
                         eprintln!(
                             "rate-tracker: nominal sample rate changed {}Hz -> {}Hz",
-                            prev_nominal, rounded
+                            latest_nominal_rate_hz, rounded
                         );
                         latest_nominal_rate_hz = rounded;
-                        if stream_fallback_rate_hz == prev_nominal {
-                            stream_fallback_rate_hz = rounded;
-                            let candidate = choose_effective_rate(
-                                stream_fallback_rate_hz,
-                                rate_estimator.current_rate_hz(),
-                            );
-                            if (candidate - effective_sys_rate_hz).abs()
-                                >= EFFECTIVE_RATE_UPDATE_THRESHOLD_HZ
-                            {
-                                let sample_offset = tap.stream_samples_pushed();
-                                effective_sys_rate_hz = candidate;
-                                mixer_handle
-                                    .set_sys_input_rate_hz_at(sample_offset, effective_sys_rate_hz);
-                            }
-                        }
+                    }
+                }
+                let next_stream_fallback = update_stream_fallback_rate(
+                    stream_fallback_rate_hz,
+                    tap.current_stream_sample_rate_hz(),
+                );
+                if next_stream_fallback != stream_fallback_rate_hz {
+                    eprintln!(
+                        "rate-tracker: stream fallback sample rate changed {}Hz -> {}Hz (nominal={}Hz)",
+                        stream_fallback_rate_hz, next_stream_fallback, latest_nominal_rate_hz
+                    );
+                    stream_fallback_rate_hz = next_stream_fallback;
+                    let candidate = choose_effective_rate(
+                        stream_fallback_rate_hz,
+                        rate_estimator.current_rate_hz(),
+                    );
+                    if (candidate - effective_sys_rate_hz).abs()
+                        >= EFFECTIVE_RATE_UPDATE_THRESHOLD_HZ
+                    {
+                        let sample_offset = tap.stream_samples_pushed();
+                        effective_sys_rate_hz = candidate;
+                        mixer_handle
+                            .set_sys_input_rate_hz_at(sample_offset, effective_sys_rate_hz);
                     }
                 }
             }
@@ -761,6 +901,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                     }
                     let (new_tx, new_rx) = create_ring_buffer(RING_BUFFER_CAPACITY);
                     tap_generation += 1;
+                    tap_config.excluded_audio_object_ids = exclusion_sync.desired().to_vec();
                     match MacosTapCapture::start_with_shared(
                         new_tx,
                         Arc::clone(&capture_armed),
@@ -773,6 +914,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                             rate_estimator.reset();
                             last_nominal_poll = Instant::now();
                             active_tap_uid = new_tap.tap_uid.clone();
+                            exclusion_sync.mark_applied();
                             active_excluded_ids = new_tap.excluded_audio_object_ids().to_vec();
                             latest_nominal_rate_hz = new_tap.sample_rate;
                             stream_fallback_rate_hz = new_tap.stream_initial_sample_rate_hz();
@@ -821,6 +963,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                     .take()
                     .unwrap_or_else(|| create_ring_buffer(RING_BUFFER_CAPACITY));
                 tap_generation += 1;
+                tap_config.excluded_audio_object_ids = exclusion_sync.desired().to_vec();
                 match MacosTapCapture::start_with_shared(
                     new_tx,
                     Arc::clone(&capture_armed),
@@ -833,6 +976,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                         rate_estimator.reset();
                         last_nominal_poll = Instant::now();
                         active_tap_uid = new_tap.tap_uid.clone();
+                        exclusion_sync.mark_applied();
                         active_excluded_ids = new_tap.excluded_audio_object_ids().to_vec();
                         latest_nominal_rate_hz = new_tap.sample_rate;
                         stream_fallback_rate_hz = new_tap.stream_initial_sample_rate_hz();
@@ -1212,5 +1356,102 @@ mod tests {
             choose_effective_rate(48_000, est.current_rate_hz()).round() as u32,
             24_000
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn airpods_output_48k_to_24k_drop_keeps_stream_fallback_anchored_to_aggregate_48k() {
+        // AirPods 4 starts at 48k A2DP (output=48k, agg=48k), then switches to HFP (output=24k, agg=48k)
+        // before EmpiricalSampleRateEstimator locks. Stream fallback must stay 48k.
+        let mut stream_fallback = 48_000u32;
+        stream_fallback = update_stream_fallback_rate(stream_fallback, Some(48_000));
+        assert_eq!(stream_fallback, 48_000);
+        assert_eq!(choose_effective_rate(stream_fallback, None).round() as u32, 48_000);
+
+        // If aggregate/tap itself actually moves to 24k, stream fallback follows it.
+        stream_fallback = update_stream_fallback_rate(stream_fallback, Some(24_000));
+        assert_eq!(stream_fallback, 24_000);
+        assert_eq!(choose_effective_rate(stream_fallback, None).round() as u32, 24_000);
+
+        // Missing or zero probe retains previous stream fallback cleanly.
+        assert_eq!(update_stream_fallback_rate(48_000, None), 48_000);
+        assert_eq!(update_stream_fallback_rate(48_000, Some(0)), 48_000);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exclusion_sync_retries_on_failure_with_backoff_until_applied() {
+        let t0 = Instant::now();
+        let mut sync = ExclusionSyncState::new_applied(vec![99]);
+        assert!(!sync.should_attempt(t0));
+
+        // Spotify (21) arrives -> immediate attempt scheduled.
+        sync.set_desired(vec![21, 99], t0);
+        assert!(sync.should_attempt(t0));
+        assert_eq!(sync.desired(), &[21, 99]);
+
+        // First hot-update attempt fails -> retries after 500 ms backoff.
+        let d1 = sync.mark_failed(t0);
+        assert_eq!(d1, Duration::from_millis(500));
+        assert!(!sync.should_attempt(t0 + Duration::from_millis(499)));
+        assert!(sync.should_attempt(t0 + Duration::from_millis(500)));
+
+        // Second failure backs off to 1000 ms.
+        let d2 = sync.mark_failed(t0 + Duration::from_millis(500));
+        assert_eq!(d2, Duration::from_secs(1));
+        assert!(!sync.should_attempt(t0 + Duration::from_millis(1_499)));
+        assert!(sync.should_attempt(t0 + Duration::from_millis(1_500)));
+
+        // Succeeds on retry -> stops retrying.
+        sync.mark_applied();
+        assert!(!sync.should_attempt(t0 + Duration::from_secs(10)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn detect_watch_formatted_output_deduplicates_identical_grace_ticks() {
+        use detect::rules::{MeetingAppId, MeetingDetectionState, MeetingEvaluation};
+
+        let blacklist = BlacklistConfig::default();
+        let eval_60ms = MeetingEvaluation {
+            state: MeetingDetectionState::EndingGrace {
+                app_id: MeetingAppId::Zoom,
+                bundle_id: "us.zoom.xos".to_owned(),
+                app_name: "zoom.us".to_owned(),
+                silent_for: Duration::from_millis(60),
+            },
+            event: None,
+            candidates: Vec::new(),
+        };
+        let eval_110ms = MeetingEvaluation {
+            state: MeetingDetectionState::EndingGrace {
+                app_id: MeetingAppId::Zoom,
+                bundle_id: "us.zoom.xos".to_owned(),
+                app_name: "zoom.us".to_owned(),
+                silent_for: Duration::from_millis(110),
+            },
+            event: None,
+            candidates: Vec::new(),
+        };
+        let eval_160ms = MeetingEvaluation {
+            state: MeetingDetectionState::EndingGrace {
+                app_id: MeetingAppId::Zoom,
+                bundle_id: "us.zoom.xos".to_owned(),
+                app_name: "zoom.us".to_owned(),
+                silent_for: Duration::from_millis(160),
+            },
+            event: None,
+            candidates: Vec::new(),
+        };
+
+        let block_60 = format_detection_snapshot(&[], &blacklist, &eval_60ms, false);
+        let block_110 = format_detection_snapshot(&[], &blacklist, &eval_110ms, false);
+        let block_160 = format_detection_snapshot(&[], &blacklist, &eval_160ms, false);
+
+        assert_eq!(
+            block_60, block_110,
+            "grace ticks rounding to the same 0.1s display must produce identical blocks"
+        );
+        assert_ne!(block_110, block_160);
     }
 }
