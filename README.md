@@ -9,7 +9,11 @@
 | `apps/recorder`（macOS） | Rust 双轨内录、AirPods HFP 自愈、进程黑名单与会议感知、10 秒预录、60 秒防断电切片、离线 `outbox` 续传与本机控录 | **一期已完成** |
 | `apps/server` | Go 单二进制、纯 Go SQLite（WAL + FTS5 + 内存余弦检索）、云端转写/向量/纪要流水线、MCP（stdio + Streamable HTTP）、CLI、极薄 `embed.FS` Web 管理台、VPS Docker 包 | **一期已完成** |
 | `packages/skill` | 供外部 AI Agent 加载的记忆查询与草稿规范 (`SKILL.md`) | **一期已完成** |
+| `apps/recorder`（桌面 GUI） | macOS / Windows 双端状态栏/托盘与简易配置页（服务地址/鉴权、自动检测、黑名单、`outbox` 队列与平台权限/告警提示；桌面壳方案如 Tauri 待定） | 二期规划 |
 | `apps/recorder`（Windows） | `wasapi-rs` 进程内录与自动降级、Opus 编码 | 二期规划 |
+| `apps/server`（硬件收件箱集成） | 可插拔 Pull 拉取源：集成安克录音豆（经 `lark-cli` 拉取飞书妙记录音）与 Plaud（经官方 `@plaud-ai/cli` / MCP V2 增量拉取 + `inbox/` 兜底） | 二期规划 |
+| `apps/server`（错字治理） | 个人热词表（ASR `prompt` / `keyterm` 引导）+ LLM 稀疏词级 Patch 校对（双层存储，保留原始逐字稿不可变） | 二期规划 |
+| `apps/server`（隐私与加密） | 归档音频/数据库静态加密方案评估与纯本地 OpenAI 兼容推理闭环指引（暂缓；注：服务端调云端 ASR/检索时无法做零知识 E2EE） | 远期 / 暂缓 |
 | `apps/local-infer` | 可选本地无状态 ONNX 声纹推理节点 | 二期规划 |
 
 ## 快速开始

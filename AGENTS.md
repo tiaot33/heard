@@ -2,7 +2,7 @@
 
 `heard` 是一套**个人全场景语音记忆系统**：用极简电脑双轨内录器采集会议声音，经由统一音频收件箱汇聚到轻量 Go 服务端完成云端转写、说话人归类、统计分析与 AI 纪要，最终通过 MCP / CLI / SDK + `SKILL.md` 开放给个人 AI 使用。
 
-> **项目阶段与交接必读**：本项目从 `/Users/dur/code/airpods-record` 的路线 B 方案独立拆出（不含硬件录音豆研发）。**一期（macOS `apps/recorder` 与完整 Go `apps/server`）已全部落地**；Windows 端采集器、Opus 编码压缩与可选 `apps/local-infer` 留到二期。开始修改代码前，请先阅读 [docs/architecture.md](docs/architecture.md) 与 [docs/background-handoff.md](docs/background-handoff.md)。
+> **项目阶段与交接必读**：本项目从 `/Users/dur/code/airpods-record` 的路线 B 方案独立拆出（不含硬件录音豆研发）。**一期（macOS `apps/recorder` 与完整 Go `apps/server`）已全部落地**；桌面端（macOS / Windows）状态栏/托盘与简易配置界面（跨平台壳方案待定）、Windows 端采集器、Opus 编码压缩、服务端收件箱集成安克录音豆与 Plaud，以及可选 `apps/local-infer` 留到二期（服务端隐私与静态加密增强暂缓）。开始修改代码前，请先阅读 [docs/architecture.md](docs/architecture.md) 与 [docs/background-handoff.md](docs/background-handoff.md)。
 
 ---
 

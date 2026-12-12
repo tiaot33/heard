@@ -2,7 +2,7 @@
 
 > **一句话定位**：**采集端（Rust）只管录音外传，处理中心（Go，纯接云端 API）只管转写/统计/存记忆，AI 接入层（MCP / CLI + Skill + 极薄管理台）只管对外开放能力**——三层彻底解耦，极简轻量化，一台 1C1G / 2C2G 低配云服务器即可常驻运行。
 >
-> **当前落地进度**：一期已完成 macOS `apps/recorder`（含双轨内录、AirPods HFP 自愈、黑名单与会议感知、10 秒预录、60 秒切片、离线 `outbox` 与本机控录）与完整 `apps/server`（收件箱、云端转写/向量/纪要流水线、SQLite + 内存余弦混合检索、MCP/CLI、极薄 `embed.FS` 管理台与 VPS Docker 包）。Windows 端采集器、Opus 编码压缩与可选 `apps/local-infer` 留到二期。
+> **当前落地进度**：一期已完成 macOS `apps/recorder`（含双轨内录、AirPods HFP 自愈、黑名单与会议感知、10 秒预录、60 秒切片、离线 `outbox` 与本机控录）与完整 `apps/server`（收件箱、云端转写/向量/纪要流水线、SQLite + 内存余弦混合检索、MCP/CLI、极薄 `embed.FS` 管理台与 VPS Docker 包）。二期规划包括：桌面端（macOS / Windows）状态栏/托盘与简易配置界面（跨平台桌面壳方案待定，不锁死具体框架）、Windows 端采集器、Opus 编码压缩、服务端收件箱集成安克录音豆与 Plaud，以及可选 `apps/local-infer` 本地声纹推理节点（服务端隐私与静态加密增强暂缓）。
 
 ---
 
