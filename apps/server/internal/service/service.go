@@ -381,6 +381,95 @@ func (s *Service) GetSessionOverview(ctx context.Context, sessionID string) (Ses
 	}, nil
 }
 
+type SessionAudioAsset struct {
+	AssetID          string `json:"asset_id"`
+	ChunkIndex       int    `json:"chunk_index"`
+	Role             string `json:"role"`
+	SourceType       string `json:"source_type"`
+	ChannelLayout    string `json:"channel_layout"`
+	Codec            string `json:"codec"`
+	SampleRateHz     int    `json:"sample_rate_hz"`
+	DurationMs       int64  `json:"duration_ms"`
+	ByteSize         int64  `json:"byte_size"`
+	OriginalFilename string `json:"original_filename"`
+	StartedAt        string `json:"started_at"`
+	EndedAt          string `json:"ended_at"`
+}
+
+func (s *Service) ListSessionAudioAssets(ctx context.Context, sessionID string) ([]SessionAudioAsset, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, validationErrorf("session_id is required")
+	}
+	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("session %q: %w", sessionID, ErrNotFound)
+		}
+		return nil, fmt.Errorf("get session: %w", err)
+	}
+
+	assets, err := s.store.ListSessionAudioAssets(ctx, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("list session audio assets: %w", err)
+	}
+	out := make([]SessionAudioAsset, len(assets))
+	for i, a := range assets {
+		out[i] = SessionAudioAsset{
+			AssetID:          a.ID,
+			ChunkIndex:       a.ChunkIndex,
+			Role:             a.Role,
+			SourceType:       a.SourceType,
+			ChannelLayout:    a.ChannelLayout,
+			Codec:            a.Codec,
+			SampleRateHz:     a.SampleRateHz,
+			DurationMs:       a.DurationMs,
+			ByteSize:         a.ByteSize,
+			OriginalFilename: a.OriginalFilename,
+			StartedAt:        a.StartedAt,
+			EndedAt:          a.EndedAt,
+		}
+	}
+	return out, nil
+}
+
+func (s *Service) ResolveSessionAudioAsset(ctx context.Context, sessionID, assetID string) (db.AudioAsset, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return db.AudioAsset{}, validationErrorf("session_id is required")
+	}
+	assetID = strings.TrimSpace(assetID)
+
+	if assetID != "" {
+		asset, err := s.store.GetAudioAsset(ctx, assetID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return db.AudioAsset{}, fmt.Errorf("audio asset %q: %w", assetID, ErrNotFound)
+			}
+			return db.AudioAsset{}, fmt.Errorf("get audio asset: %w", err)
+		}
+		if asset.SessionID != sessionID {
+			return db.AudioAsset{}, fmt.Errorf("audio asset %q for session %q: %w", assetID, sessionID, ErrNotFound)
+		}
+		return asset, nil
+	}
+
+	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return db.AudioAsset{}, fmt.Errorf("session %q: %w", sessionID, ErrNotFound)
+		}
+		return db.AudioAsset{}, fmt.Errorf("get session: %w", err)
+	}
+
+	assets, err := s.store.ListSessionAudioAssets(ctx, sessionID)
+	if err != nil {
+		return db.AudioAsset{}, fmt.Errorf("list session audio assets: %w", err)
+	}
+	if len(assets) == 0 {
+		return db.AudioAsset{}, fmt.Errorf("audio assets for session %q: %w", sessionID, ErrNotFound)
+	}
+	return assets[0], nil
+}
+
 type GetTranscriptPageInput struct {
 	SessionID string `json:"session_id" jsonschema:"Target session ID"`
 	Page      *int   `json:"page,omitempty" jsonschema:"1-based page number (defaults to 1 when from_ms is omitted)"`

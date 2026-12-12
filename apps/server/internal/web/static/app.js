@@ -1,0 +1,1686 @@
+(() => {
+  "use strict";
+
+  const TOKEN_STORAGE_KEY = "heard_bearer_token";
+  const AUDIO_SESSION_ID_KEY = "heard_audio_session_id";
+  const SUBTLE_SHA256_MAX_BYTES = 64 * 1024 * 1024;
+  const SHA256_CHUNK_BYTES = 1024 * 1024;
+
+  const SOURCE_TYPE_LABELS = {
+    desktop_macos: "macOS 电脑",
+    desktop_windows: "Windows 电脑",
+    offline_bean: "离线录音豆",
+    phone_memo: "手机备忘录",
+    phone_call: "手机通话",
+    manual_import: "手动导入",
+  };
+
+  const CHANNEL_LAYOUT_LABELS = {
+    dual_me_remote: "双轨 (左我/右远端)",
+    mono_mixed: "单声道混合",
+    stereo_mixed: "立体声混合",
+  };
+
+  const STATUS_LABELS = {
+    queued: "排队中",
+    processing: "处理中",
+    done: "已完成",
+    failed: "失败",
+  };
+
+  const DRAFT_TYPE_LABELS = {
+    rename_speaker: "重命名说话人",
+    update_summary: "更新纪要",
+    update_title: "更新标题",
+    update_todos: "更新待办",
+    add_tags: "添加标签",
+    toggle_action_item: "切换待办状态",
+  };
+
+  const DRAFT_STATUS_LABELS = {
+    pending_review: "待审",
+    approved: "已批准",
+    rejected: "已拒绝",
+  };
+
+  const EXT_TO_CODEC = {
+    ".wav": "wav",
+    ".m4a": "m4a",
+    ".mp3": "mp3",
+    ".opus": "opus",
+    ".ogg": "ogg_opus",
+    ".flac": "flac",
+  };
+
+  const state = {
+    token: "",
+    audioSessionId: "",
+    activeTab: "stats",
+    granularity: "week",
+    sessions: [],
+    sessionsNextCursor: "",
+    sessionsHasMore: false,
+    sessionsLoadingMore: false,
+    selectedSessionId: "",
+    selectedSessionDetail: null,
+    selectedAudioAssets: [],
+    selectedAssetId: "",
+    pendingSeek: null,
+    audioRetriedSrc: "",
+    audioRefreshing: false,
+    transcriptPage: 1,
+    transcriptTotalPages: 0,
+    draftStatus: "pending_review",
+    selectedFile: null,
+    uploading: false,
+    uploadGen: 0,
+    activeUploadXHR: null,
+    activeProbeCancel: null,
+    statsReqSeq: 0,
+    sessionsReqSeq: 0,
+    detailReqSeq: 0,
+    transcriptReqSeq: 0,
+    draftsReqSeq: 0,
+    pendingCountReqSeq: 0,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function showAlert(msg, kind = "error") {
+    const box = $("global-alert");
+    if (!msg) {
+      box.classList.add("hidden");
+      box.textContent = "";
+      return;
+    }
+    box.textContent = msg;
+    box.className = `alert ${kind === "success" ? "alert-success" : "alert-error"}`;
+  }
+
+  function formatDuration(ms) {
+    const totalSec = Math.max(0, Math.round((ms || 0) / 1000));
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    if (h > 0) return `${h} 小时 ${m} 分`;
+    if (m > 0) return `${m} 分 ${s} 秒`;
+    return `${s} 秒`;
+  }
+
+  function formatTimestampMs(ms) {
+    const totalSec = Math.max(0, Math.floor((ms || 0) / 1000));
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+  }
+
+  function formatDateTime(iso) {
+    if (!iso) return "—";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function formatBytes(n) {
+    if (!Number.isFinite(n) || n < 0) return "0 B";
+    const units = ["B", "KB", "MB", "GB"];
+    let val = n;
+    let idx = 0;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx++;
+    }
+    return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+  }
+
+  function formatPercent(ratio) {
+    const v = Number.isFinite(ratio) ? ratio * 100 : 0;
+    return `${v.toFixed(1)}%`;
+  }
+
+  function statusBadgeClass(status) {
+    if (status === "done" || status === "approved") return "badge badge-ok";
+    if (status === "failed" || status === "rejected") return "badge badge-err";
+    if (status === "processing" || status === "pending_review") return "badge badge-warn";
+    return "badge badge-muted";
+  }
+
+  async function apiFetch(path, options = {}) {
+    const headers = new Headers(options.headers || {});
+    if (state.token) {
+      headers.set("Authorization", `Bearer ${state.token}`);
+    }
+    const resp = await fetch(path, {
+      ...options,
+      headers,
+      credentials: "same-origin",
+    });
+    const text = await resp.text();
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
+    }
+    if (!resp.ok) {
+      const msg = (data && data.error) || `请求失败 (${resp.status})`;
+      const err = new Error(msg);
+      err.status = resp.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function setConnectedUI(connected) {
+    const badge = $("conn-badge");
+    const tokenInput = $("token-input");
+    const connectBtn = $("connect-btn");
+    const disconnectBtn = $("disconnect-btn");
+    const emptyAuth = $("empty-auth-state");
+    const workspace = $("workspace");
+
+    if (connected) {
+      badge.textContent = "已连接";
+      badge.className = "badge badge-ok";
+      tokenInput.value = "";
+      tokenInput.classList.add("hidden");
+      connectBtn.classList.add("hidden");
+      disconnectBtn.classList.remove("hidden");
+      emptyAuth.classList.add("hidden");
+      workspace.classList.remove("hidden");
+    } else {
+      badge.textContent = "未连接";
+      badge.className = "badge badge-muted";
+      tokenInput.classList.remove("hidden");
+      connectBtn.classList.remove("hidden");
+      disconnectBtn.classList.add("hidden");
+      emptyAuth.classList.remove("hidden");
+      workspace.classList.add("hidden");
+      updatePendingBadge(0);
+    }
+  }
+
+  function updatePendingBadge(count) {
+    const badge = $("drafts-badge");
+    const kpi = $("kpi-pending-drafts");
+    kpi.textContent = String(count);
+    if (count > 0) {
+      badge.textContent = String(count);
+      badge.classList.remove("hidden");
+    } else {
+      badge.textContent = "0";
+      badge.classList.add("hidden");
+    }
+  }
+
+  async function connectWithToken(token) {
+    const trimmed = (token || "").trim();
+    if (!trimmed) {
+      showAlert("请输入 Bearer Token。");
+      return;
+    }
+    showAlert("");
+    const prevToken = state.token;
+    state.token = trimmed;
+    try {
+      await apiFetch(`/api/v1/stats?granularity=${encodeURIComponent(state.granularity)}`);
+      const audioRes = await apiFetch("/api/v1/web/audio-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      state.audioSessionId = (audioRes && audioRes.session_id) || "";
+      sessionStorage.setItem(TOKEN_STORAGE_KEY, state.token);
+      if (state.audioSessionId) {
+        sessionStorage.setItem(AUDIO_SESSION_ID_KEY, state.audioSessionId);
+      }
+      setConnectedUI(true);
+      await Promise.all([refreshPendingCount(), loadActiveTab()]);
+    } catch (err) {
+      state.token = prevToken;
+      if (!prevToken) {
+        sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+        sessionStorage.removeItem(AUDIO_SESSION_ID_KEY);
+        setConnectedUI(false);
+      }
+      showAlert(`连接失败：${err.message}`);
+    }
+  }
+
+  async function disconnect() {
+    showAlert("");
+    cancelActiveUpload();
+    state.statsReqSeq += 1;
+    state.sessionsReqSeq += 1;
+    state.detailReqSeq += 1;
+    state.transcriptReqSeq += 1;
+    state.draftsReqSeq += 1;
+    state.pendingCountReqSeq += 1;
+
+    const sid = state.audioSessionId || sessionStorage.getItem(AUDIO_SESSION_ID_KEY) || "";
+    const qs = sid ? `?session_id=${encodeURIComponent(sid)}` : "";
+    try {
+      await apiFetch(`/api/v1/web/audio-session${qs}`, { method: "DELETE" });
+    } catch {
+    }
+    state.token = "";
+    state.audioSessionId = "";
+    state.sessions = [];
+    state.sessionsNextCursor = "";
+    state.sessionsHasMore = false;
+    state.sessionsLoadingMore = false;
+    state.selectedSessionId = "";
+    state.selectedSessionDetail = null;
+    state.selectedAudioAssets = [];
+    state.selectedAssetId = "";
+    state.pendingSeek = null;
+    state.audioRetriedSrc = "";
+    state.audioRefreshing = false;
+    sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    sessionStorage.removeItem(AUDIO_SESSION_ID_KEY);
+    const audio = $("detail-audio");
+    audio.pause();
+    audio.removeAttribute("src");
+    audio.load();
+    $("session-detail-content").classList.add("hidden");
+    $("session-detail-empty").classList.remove("hidden");
+    setConnectedUI(false);
+  }
+
+  function switchTab(tabName, { load = true } = {}) {
+    state.activeTab = tabName;
+    document.querySelectorAll(".tab").forEach((btn) => {
+      const active = btn.dataset.tab === tabName;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    document.querySelectorAll(".panel").forEach((panel) => {
+      panel.classList.toggle("hidden", panel.dataset.panel !== tabName);
+    });
+    if (load && state.token) {
+      loadActiveTab();
+    }
+  }
+
+  async function loadActiveTab() {
+    if (!state.token) return;
+    if (state.activeTab === "stats") {
+      await loadStats();
+    } else if (state.activeTab === "sessions") {
+      await loadSessions(false);
+    } else if (state.activeTab === "drafts") {
+      await loadDrafts();
+    }
+  }
+
+  async function refreshPendingCount() {
+    if (!state.token) return 0;
+    const seq = ++state.pendingCountReqSeq;
+    try {
+      const data = await apiFetch("/api/v1/drafts?status=pending_review");
+      if (seq !== state.pendingCountReqSeq || !state.token) return 0;
+      const count = Array.isArray(data && data.drafts) ? data.drafts.length : 0;
+      updatePendingBadge(count);
+      return count;
+    } catch {
+      return 0;
+    }
+  }
+
+  async function loadStats() {
+    if (!state.token) return;
+    showAlert("");
+    const seq = ++state.statsReqSeq;
+    try {
+      const [stats, draftsData] = await Promise.all([
+        apiFetch(`/api/v1/stats?granularity=${encodeURIComponent(state.granularity)}`),
+        apiFetch("/api/v1/drafts?status=pending_review"),
+      ]);
+      if (seq !== state.statsReqSeq || !state.token) return;
+
+      $("kpi-duration").textContent = formatDuration(stats.total_duration_ms);
+      $("kpi-range").textContent = `${formatDateTime(stats.from)} ~ ${formatDateTime(stats.to)}`;
+      $("kpi-sessions").textContent = String(stats.session_count || 0);
+      $("kpi-turns").textContent = `总轮次：${stats.total_turns || 0}`;
+      $("kpi-self-ratio").textContent = formatPercent(stats.self_talk_ratio);
+      $("kpi-talk-split").textContent = `我 ${formatDuration(stats.self_talk_duration_ms)} / 远端 ${formatDuration(stats.remote_talk_duration_ms)}`;
+
+      const pendingCount = Array.isArray(draftsData && draftsData.drafts) ? draftsData.drafts.length : 0;
+      state.pendingCountReqSeq += 1;
+      updatePendingBadge(pendingCount);
+
+      renderBreakdown($("stats-source-type"), stats.by_source_type || {}, (k) => SOURCE_TYPE_LABELS[k] || k);
+      renderBreakdown($("stats-source-app"), stats.by_source_app || {}, (k) => k || "unknown");
+      renderTopTags($("stats-top-tags"), stats.top_tags || []);
+
+      const totalTodos = stats.action_items_total || 0;
+      const doneTodos = stats.action_items_completed || 0;
+      $("stats-action-summary").textContent = `已完成 ${doneTodos} / ${totalTodos}`;
+      await loadRecentActionItems(stats.from, stats.to, seq);
+    } catch (err) {
+      if (seq !== state.statsReqSeq || !state.token) return;
+      showAlert(`加载统计失败：${err.message}`);
+    }
+  }
+
+  function renderBreakdown(container, mapObj, labelFn) {
+    container.replaceChildren();
+    const entries = Object.entries(mapObj).sort((a, b) => (b[1].duration_ms || 0) - (a[1].duration_ms || 0));
+    if (entries.length === 0) {
+      container.appendChild(el("div", "muted", "暂无数据"));
+      return;
+    }
+    for (const [key, item] of entries) {
+      const wrap = el("div", "bar-item");
+      const head = el("div", "bar-item-head");
+      head.appendChild(el("span", "", labelFn(key)));
+      head.appendChild(el("span", "muted", `${item.session_count || 0} 场 · ${formatDuration(item.duration_ms)} (${formatPercent(item.ratio)})`));
+      const track = el("div", "bar-track");
+      const fill = el("div", "bar-fill");
+      const pct = Math.max(0, Math.min(100, (item.ratio || 0) * 100));
+      fill.style.width = `${pct.toFixed(1)}%`;
+      track.appendChild(fill);
+      wrap.appendChild(head);
+      wrap.appendChild(track);
+      container.appendChild(wrap);
+    }
+  }
+
+  function renderTopTags(container, tags) {
+    container.replaceChildren();
+    if (!Array.isArray(tags) || tags.length === 0) {
+      container.appendChild(el("span", "muted", "暂无标签"));
+      return;
+    }
+    for (const item of tags) {
+      const btn = el("button", "tag-pill", `#${item.tag} (${item.count})`);
+      btn.type = "button";
+      btn.addEventListener("click", () => {
+        $("filter-tag").value = item.tag;
+        switchTab("sessions");
+      });
+      container.appendChild(btn);
+    }
+  }
+
+  async function loadRecentActionItems(fromISO, toISO, statsSeq) {
+    const container = $("stats-action-items");
+    const params = new URLSearchParams();
+    params.set("limit", "5");
+    if (fromISO) params.set("from", fromISO);
+    if (toISO) params.set("to", toISO);
+
+    const recentList = await apiFetch(`/api/v1/sessions?${params.toString()}`).catch(() => null);
+    if (statsSeq !== state.statsReqSeq || !state.token) return;
+    const recentSessions = (recentList && Array.isArray(recentList.sessions) ? recentList.sessions : []);
+
+    if (!recentSessions.length) {
+      container.replaceChildren();
+      container.appendChild(el("div", "muted", "当前周期暂无行动项"));
+      return;
+    }
+    const details = await Promise.all(
+      recentSessions.slice(0, 5).map((s) => apiFetch(`/api/v1/sessions/${encodeURIComponent(s.session_id)}`).catch(() => null))
+    );
+    if (statsSeq !== state.statsReqSeq || !state.token) return;
+
+    container.replaceChildren();
+    const items = [];
+    for (const d of details) {
+      if (!d || !Array.isArray(d.action_items)) continue;
+      for (const a of d.action_items) {
+        items.push({ sessionId: d.session_id, title: d.title || d.session_id, item: a });
+      }
+    }
+    if (items.length === 0) {
+      container.appendChild(el("div", "muted", "当前周期会话暂无行动项"));
+      return;
+    }
+    for (const entry of items.slice(0, 8)) {
+      const row = el("div", "action-row");
+      const left = el("div");
+      const prefix = entry.item.completed ? "[已完成] " : "[待办] ";
+      left.appendChild(el("div", "", prefix + (entry.item.task || "")));
+      const metaParts = [];
+      if (entry.item.owner) metaParts.push(`负责人: ${entry.item.owner}`);
+      if (entry.item.deadline) metaParts.push(`截止: ${entry.item.deadline}`);
+      if (metaParts.length) {
+        left.appendChild(el("div", "muted", metaParts.join(" · ")));
+      }
+      const link = el("button", "link-btn", entry.title);
+      link.type = "button";
+      link.addEventListener("click", () => jumpToSession(entry.sessionId));
+      row.appendChild(left);
+      row.appendChild(link);
+      container.appendChild(row);
+    }
+  }
+
+  async function loadSessions(append = false) {
+    if (!state.token) return;
+    if (append) {
+      if (state.sessionsLoadingMore || !state.sessionsHasMore || !state.sessionsNextCursor) return;
+      state.sessionsLoadingMore = true;
+      $("sessions-load-more").disabled = true;
+    }
+    showAlert("");
+    const seq = ++state.sessionsReqSeq;
+    const params = new URLSearchParams();
+    params.set("limit", "20");
+    const st = $("filter-source-type").value.trim();
+    const app = $("filter-source-app").value.trim();
+    const tag = $("filter-tag").value.trim();
+    if (st) params.set("source_type", st);
+    if (app) params.set("source_app", app);
+    if (tag) params.set("tag", tag);
+    if (append && state.sessionsNextCursor) {
+      params.set("cursor", state.sessionsNextCursor);
+    }
+
+    try {
+      const data = await apiFetch(`/api/v1/sessions?${params.toString()}`);
+      if (seq !== state.sessionsReqSeq || !state.token) return;
+      const incoming = Array.isArray(data && data.sessions) ? data.sessions : [];
+      state.sessions = append ? state.sessions.concat(incoming) : incoming;
+      state.sessionsNextCursor = (data && data.next_cursor) || "";
+      state.sessionsHasMore = Boolean(data && data.has_more);
+      renderSessionList();
+    } catch (err) {
+      if (seq !== state.sessionsReqSeq || !state.token) return;
+      showAlert(`加载会话列表失败：${err.message}`);
+    } finally {
+      if (append) {
+        state.sessionsLoadingMore = false;
+        $("sessions-load-more").disabled = false;
+      }
+    }
+  }
+
+  function renderSessionList() {
+    const container = $("sessions-list");
+    container.replaceChildren();
+    const kw = $("filter-search").value.trim().toLowerCase();
+    const filtered = kw
+      ? state.sessions.filter((s) => {
+          const hay = `${s.title || ""} ${s.summary_preview || ""} ${(s.tags || []).join(" ")} ${s.session_id || ""}`.toLowerCase();
+          return hay.includes(kw);
+        })
+      : state.sessions;
+
+    if (filtered.length === 0) {
+      container.appendChild(el("div", "card muted-box", "没有匹配的会话"));
+    } else {
+      for (const s of filtered) {
+        const card = el("button", `session-item${s.session_id === state.selectedSessionId ? " active" : ""}`);
+        card.type = "button";
+
+        const head = el("div", "session-item-head");
+        head.appendChild(el("span", "session-item-title", s.title || s.session_id));
+        head.appendChild(el("span", statusBadgeClass(s.status), STATUS_LABELS[s.status] || s.status));
+        card.appendChild(head);
+
+        const srcLabel = SOURCE_TYPE_LABELS[s.source_type] || s.source_type || "未知";
+        const appPart = s.source_app ? ` · ${s.source_app}` : "";
+        card.appendChild(el("div", "session-item-meta", `${formatDateTime(s.started_at)} · ${formatDuration(s.duration_ms)} · ${srcLabel}${appPart}`));
+
+        if (s.summary_preview) {
+          card.appendChild(el("div", "session-item-preview", s.summary_preview));
+        }
+
+        if (Array.isArray(s.tags) && s.tags.length > 0) {
+          const tagsRow = el("div", "tag-cloud");
+          for (const t of s.tags) {
+            tagsRow.appendChild(el("span", "tag-pill tag-static", `#${t}`));
+          }
+          card.appendChild(tagsRow);
+        }
+
+        card.addEventListener("click", () => selectSession(s.session_id));
+        container.appendChild(card);
+      }
+    }
+
+    $("sessions-load-more").classList.toggle("hidden", !state.sessionsHasMore);
+  }
+
+  async function jumpToSession(sessionId) {
+    switchTab("sessions", { load: false });
+    if (state.sessions.length === 0) {
+      await loadSessions(false);
+    }
+    await selectSession(sessionId);
+  }
+
+  async function selectSession(sessionId) {
+    if (!state.token) return;
+    state.selectedSessionId = sessionId;
+    renderSessionList();
+    showAlert("");
+    const seq = ++state.detailReqSeq;
+    state.transcriptReqSeq += 1;
+    try {
+      const detail = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
+      if (seq !== state.detailReqSeq || !state.token) return;
+      state.selectedSessionDetail = detail;
+      renderSessionDetail(detail);
+      await loadTranscriptPage(sessionId, 1);
+    } catch (err) {
+      if (seq !== state.detailReqSeq || !state.token) return;
+      showAlert(`加载会话详情失败：${err.message}`);
+    }
+  }
+
+  function buildAudioAssetTimeline(detail) {
+    const rawAssets = Array.isArray(detail && detail.audio_assets) ? detail.audio_assets : [];
+    const sessionStartMs = Date.parse(detail && detail.started_at);
+    const hasSessionStart = Number.isFinite(sessionStartMs);
+    let cumulativePrimaryMs = 0;
+    let cumulativeBackupMs = 0;
+    let primaryOrdinal = 0;
+    let backupOrdinal = 0;
+
+    return rawAssets.map((a) => {
+      const isPrimary = a.role === "primary";
+      const durationMs = Number.isFinite(a.duration_ms) && a.duration_ms > 0 ? a.duration_ms : 0;
+      const assetStartMs = Date.parse(a.started_at);
+      let offsetMs;
+      if (hasSessionStart && Number.isFinite(assetStartMs)) {
+        offsetMs = Math.max(0, assetStartMs - sessionStartMs);
+      } else {
+        offsetMs = isPrimary ? cumulativePrimaryMs : cumulativeBackupMs;
+      }
+      if (isPrimary) {
+        primaryOrdinal += 1;
+        cumulativePrimaryMs = offsetMs + durationMs;
+      } else {
+        backupOrdinal += 1;
+        cumulativeBackupMs = offsetMs + durationMs;
+      }
+      return {
+        ...a,
+        isPrimary,
+        offsetMs,
+        durationMs,
+        ordinal: isPrimary ? primaryOrdinal : backupOrdinal,
+      };
+    });
+  }
+
+  function formatAssetRangeText(asset) {
+    if (asset.durationMs > 0) {
+      return `${formatTimestampMs(asset.offsetMs)}–${formatTimestampMs(asset.offsetMs + asset.durationMs)}`;
+    }
+    return `${formatTimestampMs(asset.offsetMs)}+`;
+  }
+
+  function formatAudioAssetOptionLabel(asset, primaryCount, backupCount) {
+    let prefix;
+    if (asset.isPrimary) {
+      prefix = primaryCount > 1
+        ? `[主轨 #${asset.ordinal} ${formatAssetRangeText(asset)}]`
+        : "[主轨]";
+    } else {
+      prefix = backupCount > 1
+        ? `[备轨 #${asset.ordinal} ${formatAssetRangeText(asset)}]`
+        : "[备轨]";
+    }
+    return `${prefix} ${asset.original_filename || asset.asset_id} (${asset.codec || "audio"})`;
+  }
+
+  function renderSessionDetail(detail) {
+    $("session-detail-empty").classList.add("hidden");
+    $("session-detail-content").classList.remove("hidden");
+
+    $("detail-title").textContent = detail.title || detail.session_id;
+    const statusEl = $("detail-status");
+    statusEl.textContent = STATUS_LABELS[detail.status] || detail.status;
+    statusEl.className = statusBadgeClass(detail.status);
+
+    const metaRow = $("detail-meta");
+    metaRow.replaceChildren();
+    const metaItems = [
+      `ID: ${detail.session_id}`,
+      `时间: ${formatDateTime(detail.started_at)}`,
+      `时长: ${formatDuration(detail.duration_ms)}`,
+      `来源: ${SOURCE_TYPE_LABELS[detail.source_type] || detail.source_type || "—"}`,
+    ];
+    if (detail.source_app) metaItems.push(`应用: ${detail.source_app}`);
+    if (detail.pending_drafts_count > 0) metaItems.push(`待审草稿: ${detail.pending_drafts_count}`);
+    for (const m of metaItems) {
+      metaRow.appendChild(el("span", "", m));
+    }
+
+    const tagsEl = $("detail-tags");
+    tagsEl.replaceChildren();
+    for (const t of detail.tags || []) {
+      tagsEl.appendChild(el("span", "tag-pill tag-static", `#${t}`));
+    }
+
+    const assets = buildAudioAssetTimeline(detail);
+    state.selectedAudioAssets = assets;
+    const primaryCount = assets.filter((a) => a.isPrimary).length;
+    const backupCount = assets.length - primaryCount;
+    const audioEl = $("detail-audio");
+    const audioEmpty = $("detail-audio-empty");
+    const assetSelect = $("detail-asset-select");
+    const assetInfo = $("detail-asset-info");
+
+    assetSelect.replaceChildren();
+    if (assets.length === 0) {
+      state.selectedAssetId = "";
+      state.pendingSeek = null;
+      state.audioRetriedSrc = "";
+      audioEl.classList.add("hidden");
+      audioEl.removeAttribute("src");
+      audioEl.load();
+      assetSelect.classList.add("hidden");
+      assetInfo.textContent = "";
+      audioEmpty.classList.remove("hidden");
+    } else {
+      audioEmpty.classList.add("hidden");
+      audioEl.classList.remove("hidden");
+      if (assets.length > 1) {
+        assetSelect.classList.remove("hidden");
+        assets.forEach((a) => {
+          const opt = el("option", "", formatAudioAssetOptionLabel(a, primaryCount, backupCount));
+          opt.value = a.asset_id;
+          assetSelect.appendChild(opt);
+        });
+      } else {
+        assetSelect.classList.add("hidden");
+      }
+      bindAudioAsset(detail.session_id, assets[0]);
+    }
+
+    $("detail-summary").textContent = detail.summary || "暂无 AI 纪要";
+
+    const conclusionsEl = $("detail-conclusions");
+    conclusionsEl.replaceChildren();
+    const conclusions = Array.isArray(detail.key_conclusions) ? detail.key_conclusions : [];
+    if (conclusions.length === 0) {
+      conclusionsEl.appendChild(el("li", "muted", "暂无关键结论"));
+    } else {
+      for (const c of conclusions) {
+        conclusionsEl.appendChild(el("li", "", c));
+      }
+    }
+
+    const actionsEl = $("detail-actions");
+    actionsEl.replaceChildren();
+    const actions = Array.isArray(detail.action_items) ? detail.action_items : [];
+    if (actions.length === 0) {
+      actionsEl.appendChild(el("li", "muted", "暂无待办事项"));
+    } else {
+      for (const a of actions) {
+        const parts = [a.completed ? "[已完成]" : "[待办]", a.task || ""];
+        if (a.owner) parts.push(`(${a.owner})`);
+        if (a.deadline) parts.push(`截止 ${a.deadline}`);
+        actionsEl.appendChild(el("li", "", parts.join(" ")));
+      }
+    }
+
+    const speakersEl = $("detail-speakers");
+    speakersEl.replaceChildren();
+    const speakers = Array.isArray(detail.speakers) ? detail.speakers : [];
+    if (speakers.length === 0) {
+      speakersEl.appendChild(el("div", "muted", "暂无说话人统计"));
+    } else {
+      for (const sp of speakers) {
+        const wrap = el("div", "bar-item");
+        const head = el("div", "bar-item-head");
+        const nameText = sp.display_name && sp.display_name !== sp.speaker_label
+          ? `${sp.display_name} (${sp.speaker_label})`
+          : (sp.display_name || sp.speaker_label);
+        head.appendChild(el("span", "", nameText));
+        head.appendChild(el("span", "muted", `${formatDuration(sp.talk_duration_ms)} · ${sp.turn_count || 0} 轮 (${formatPercent(sp.talk_ratio)})`));
+        const track = el("div", "bar-track");
+        const fill = el("div", "bar-fill");
+        fill.style.width = `${Math.max(0, Math.min(100, (sp.talk_ratio || 0) * 100)).toFixed(1)}%`;
+        track.appendChild(fill);
+        wrap.appendChild(head);
+        wrap.appendChild(track);
+        speakersEl.appendChild(wrap);
+      }
+    }
+  }
+
+  function bindAudioAsset(sessionId, asset, options = {}) {
+    if (!options.keepPendingSeek) {
+      state.pendingSeek = null;
+    }
+    state.selectedAssetId = asset.asset_id;
+    state.audioRetriedSrc = "";
+    const audioEl = $("detail-audio");
+    const assetSelect = $("detail-asset-select");
+    if (assetSelect && assetSelect.value !== asset.asset_id) {
+      assetSelect.value = asset.asset_id;
+    }
+    const assetInfo = $("detail-asset-info");
+    const primaryCount = state.selectedAudioAssets.filter((a) => a.isPrimary).length;
+    const roleLabel = asset.isPrimary
+      ? (primaryCount > 1 ? `主轨 #${asset.ordinal} (${formatAssetRangeText(asset)})` : "主轨")
+      : "备轨";
+    const layoutText = CHANNEL_LAYOUT_LABELS[asset.channel_layout] || asset.channel_layout || "";
+    const parts = [
+      roleLabel,
+      layoutText,
+      asset.codec ? asset.codec.toUpperCase() : "",
+      formatBytes(asset.byte_size),
+    ].filter(Boolean);
+    assetInfo.textContent = parts.join(" · ");
+    audioEl.src = `/api/v1/sessions/${encodeURIComponent(sessionId)}/audio?asset_id=${encodeURIComponent(asset.asset_id)}`;
+    audioEl.load();
+  }
+
+  async function loadTranscriptPage(sessionId, page) {
+    if (!state.token) return;
+    const seq = ++state.transcriptReqSeq;
+    const listEl = $("detail-transcript");
+    listEl.replaceChildren();
+    listEl.appendChild(el("div", "muted", "加载逐字稿中..."));
+    try {
+      const data = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}/transcript?page=${page}`);
+      if (seq !== state.transcriptReqSeq || !state.token || state.selectedSessionId !== sessionId) return;
+      state.transcriptPage = data.page || 1;
+      state.transcriptTotalPages = data.total_pages || 0;
+
+      $("transcript-page-info").textContent = state.transcriptTotalPages > 0
+        ? `第 ${state.transcriptPage} / ${state.transcriptTotalPages} 页`
+        : "共 0 页";
+      $("transcript-prev").disabled = state.transcriptPage <= 1;
+      $("transcript-next").disabled = !data.has_more;
+
+      listEl.replaceChildren();
+      const entries = Array.isArray(data.entries) ? data.entries : [];
+      if (entries.length === 0) {
+        listEl.appendChild(el("div", "muted", "暂无逐字稿内容"));
+        return;
+      }
+
+      for (const entry of entries) {
+        const row = el("div", "transcript-row");
+        const tsBtn = el("button", "ts-btn", formatTimestampMs(entry.start_ms));
+        tsBtn.type = "button";
+        tsBtn.title = "点击跳转原声播放";
+        tsBtn.addEventListener("click", () => seekAudioToMs(entry.start_ms));
+
+        const body = el("div");
+        const spLine = el("div", "transcript-speaker");
+        spLine.appendChild(document.createTextNode(entry.speaker || entry.speaker_label || "未知"));
+        if (entry.speaker_label && entry.speaker && entry.speaker !== entry.speaker_label) {
+          spLine.appendChild(el("span", "transcript-speaker-label", `(${entry.speaker_label})`));
+        }
+        body.appendChild(spLine);
+        body.appendChild(el("div", "transcript-text", entry.text || ""));
+
+        row.appendChild(tsBtn);
+        row.appendChild(body);
+        listEl.appendChild(row);
+      }
+    } catch (err) {
+      if (seq !== state.transcriptReqSeq || !state.token || state.selectedSessionId !== sessionId) return;
+      listEl.replaceChildren();
+      listEl.appendChild(el("div", "draft-error", `加载逐字稿失败：${err.message}`));
+    }
+  }
+
+  function findAudioAssetForSessionMs(sessionMs) {
+    const primaries = state.selectedAudioAssets.filter((a) => a.isPrimary);
+    const candidates = primaries.length > 0 ? primaries : state.selectedAudioAssets;
+    if (candidates.length === 0) return null;
+    const ms = Math.max(0, Number(sessionMs) || 0);
+    for (const chunk of candidates) {
+      if (chunk.durationMs > 0 && ms >= chunk.offsetMs && ms < chunk.offsetMs + chunk.durationMs) {
+        return chunk;
+      }
+    }
+    for (let i = candidates.length - 1; i >= 0; i--) {
+      if (candidates[i].offsetMs <= ms) {
+        return candidates[i];
+      }
+    }
+    return candidates[0];
+  }
+
+  function applyAudioSeekNow(audioEl, sec, autoplay) {
+    try {
+      audioEl.currentTime = Math.max(0, sec);
+      if (autoplay) {
+        const p = audioEl.play();
+        if (p && typeof p.catch === "function") {
+          p.catch(() => {});
+        }
+      }
+    } catch {
+    }
+  }
+
+  function seekAudioToMs(sessionMs) {
+    const detail = state.selectedSessionDetail;
+    const audioEl = $("detail-audio");
+    if (!detail || !audioEl || audioEl.classList.contains("hidden")) return;
+    const targetChunk = findAudioAssetForSessionMs(sessionMs);
+    if (!targetChunk) return;
+
+    const ms = Math.max(0, Number(sessionMs) || 0);
+    const relSec = Math.max(0, (ms - targetChunk.offsetMs) / 1000);
+    const needSwitch = state.selectedAssetId !== targetChunk.asset_id || !audioEl.getAttribute("src");
+    if (needSwitch) {
+      state.pendingSeek = { assetId: targetChunk.asset_id, sec: relSec, autoplay: true };
+      bindAudioAsset(detail.session_id, targetChunk, { keepPendingSeek: true });
+      return;
+    }
+
+    if (audioEl.readyState >= 1) {
+      state.pendingSeek = null;
+      applyAudioSeekNow(audioEl, relSec, true);
+    } else {
+      state.pendingSeek = { assetId: targetChunk.asset_id, sec: relSec, autoplay: true };
+      if (audioEl.networkState !== HTMLMediaElement.NETWORK_LOADING) {
+        audioEl.load();
+      }
+    }
+  }
+
+  async function loadDrafts() {
+    if (!state.token) return;
+    showAlert("");
+    const seq = ++state.draftsReqSeq;
+    const statusFilter = state.draftStatus;
+    const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : "";
+    try {
+      const data = await apiFetch(`/api/v1/drafts${qs}`);
+      if (seq !== state.draftsReqSeq || !state.token) return;
+      const drafts = Array.isArray(data && data.drafts) ? data.drafts : [];
+      if (statusFilter === "pending_review") {
+        state.pendingCountReqSeq += 1;
+        updatePendingBadge(drafts.length);
+      } else {
+        refreshPendingCount();
+      }
+      renderDrafts(drafts);
+    } catch (err) {
+      if (seq !== state.draftsReqSeq || !state.token) return;
+      showAlert(`加载草稿失败：${err.message}`);
+    }
+  }
+
+  function formatDraftPayload(draft) {
+    const raw = draft && draft.payload !== undefined ? draft.payload : (draft && draft.payload_json);
+    if (raw === undefined || raw === null || raw === "") {
+      return "";
+    }
+    if (typeof raw === "string") {
+      try {
+        return JSON.stringify(JSON.parse(raw), null, 2);
+      } catch {
+        return raw;
+      }
+    }
+    try {
+      return JSON.stringify(raw, null, 2);
+    } catch {
+      return String(raw);
+    }
+  }
+
+  function renderDrafts(drafts) {
+    const container = $("drafts-list");
+    container.replaceChildren();
+    if (drafts.length === 0) {
+      container.appendChild(el("div", "card muted-box", "当前筛选条件下没有草稿。"));
+      return;
+    }
+
+    for (const d of drafts) {
+      const card = el("div", "card draft-card");
+
+      const head = el("div", "draft-head");
+      const left = el("div", "toolbar");
+      left.appendChild(el("span", "badge", DRAFT_TYPE_LABELS[d.edit_type] || d.edit_type));
+      left.appendChild(el("span", statusBadgeClass(d.status), DRAFT_STATUS_LABELS[d.status] || d.status));
+      left.appendChild(el("span", "muted", `来源: ${d.source || "external"}`));
+      head.appendChild(left);
+
+      const sessionLink = el("button", "link-btn", `会话: ${d.session_id}`);
+      sessionLink.type = "button";
+      sessionLink.addEventListener("click", () => jumpToSession(d.session_id));
+      head.appendChild(sessionLink);
+      card.appendChild(head);
+
+      const metaParts = [`草稿 ID: ${d.draft_id}`, `创建: ${formatDateTime(d.created_at)}`];
+      if (d.reviewed_at) metaParts.push(`审阅: ${formatDateTime(d.reviewed_at)}`);
+      card.appendChild(el("div", "muted", metaParts.join(" · ")));
+
+      if (d.reason) {
+        card.appendChild(el("div", "", `理由：${d.reason}`));
+      }
+
+      if (d.diff_preview) {
+        card.appendChild(el("div", "draft-section-label", "变更预览"));
+        card.appendChild(el("pre", "draft-diff", d.diff_preview));
+      }
+
+      const formattedPayload = formatDraftPayload(d);
+      if (formattedPayload) {
+        card.appendChild(el("div", "draft-section-label", "完整变更内容 (Payload)"));
+        card.appendChild(el("pre", "draft-payload", formattedPayload));
+      } else if (!d.diff_preview) {
+        card.appendChild(el("pre", "draft-diff", "(无变更预览)"));
+      }
+
+      if (d.status === "pending_review") {
+        const actions = el("div", "draft-actions");
+        const errSlot = el("span", "draft-error");
+        const approveBtn = el("button", "btn btn-success btn-sm", "批准 (Approve)");
+        approveBtn.type = "button";
+        const rejectBtn = el("button", "btn btn-danger btn-sm", "拒绝 (Reject)");
+        rejectBtn.type = "button";
+
+        const handleDecision = async (action) => {
+          approveBtn.disabled = true;
+          rejectBtn.disabled = true;
+          errSlot.textContent = "";
+          try {
+            await apiFetch(`/api/v1/drafts/${encodeURIComponent(d.draft_id)}/${action}`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: "{}",
+            });
+            const refreshTasks = [loadDrafts(), refreshPendingCount()];
+            if (action === "approve") {
+              refreshTasks.push(loadSessions(false));
+              if (state.selectedSessionId === d.session_id) {
+                refreshTasks.push(selectSession(d.session_id));
+              }
+            }
+            await Promise.all(refreshTasks);
+          } catch (err) {
+            errSlot.textContent = `操作失败：${err.message}`;
+            approveBtn.disabled = false;
+            rejectBtn.disabled = false;
+          }
+        };
+
+        approveBtn.addEventListener("click", () => handleDecision("approve"));
+        rejectBtn.addEventListener("click", () => handleDecision("reject"));
+
+        actions.appendChild(approveBtn);
+        actions.appendChild(rejectBtn);
+        actions.appendChild(errSlot);
+        card.appendChild(actions);
+      }
+
+      container.appendChild(card);
+    }
+  }
+
+  function getFileExtension(name) {
+    const idx = (name || "").lastIndexOf(".");
+    return idx >= 0 ? name.slice(idx).toLowerCase() : "";
+  }
+
+  function setSelectedFile(file) {
+    state.selectedFile = file || null;
+    const info = $("selected-file-info");
+    const submitBtn = $("upload-submit-btn");
+    if (!file) {
+      info.textContent = "";
+      info.classList.add("hidden");
+      submitBtn.disabled = true;
+      return;
+    }
+    info.textContent = `${file.name} (${formatBytes(file.size)})`;
+    info.classList.remove("hidden");
+    submitBtn.disabled = state.uploading;
+  }
+
+  // Pure-JS incremental SHA-256 (FIPS 180-4) for plain-HTTP LAN & large files.
+  const SHA256_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+
+  class IncrementalSHA256 {
+    constructor() {
+      this.h = new Uint32Array([
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+      ]);
+      this.w = new Uint32Array(64);
+      this.buf = new Uint8Array(64);
+      this.bufLen = 0;
+      this.totalBytes = 0;
+    }
+
+    compress(block, offset) {
+      const w = this.w;
+      for (let i = 0; i < 16; i++) {
+        const j = offset + i * 4;
+        w[i] = ((block[j] << 24) | (block[j + 1] << 16) | (block[j + 2] << 8) | block[j + 3]) >>> 0;
+      }
+      for (let i = 16; i < 64; i++) {
+        const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+        const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      }
+      let [a, b, c, d, e, f, g, h] = this.h;
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        const ch = (e & f) ^ (~e & g);
+        const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const temp2 = (S0 + maj) >>> 0;
+
+        h = g;
+        g = f;
+        f = e;
+        e = (d + temp1) >>> 0;
+        d = c;
+        c = b;
+        b = a;
+        a = (temp1 + temp2) >>> 0;
+      }
+      this.h[0] = (this.h[0] + a) >>> 0;
+      this.h[1] = (this.h[1] + b) >>> 0;
+      this.h[2] = (this.h[2] + c) >>> 0;
+      this.h[3] = (this.h[3] + d) >>> 0;
+      this.h[4] = (this.h[4] + e) >>> 0;
+      this.h[5] = (this.h[5] + f) >>> 0;
+      this.h[6] = (this.h[6] + g) >>> 0;
+      this.h[7] = (this.h[7] + h) >>> 0;
+    }
+
+    update(bytes) {
+      let pos = 0;
+      const len = bytes.length;
+      this.totalBytes += len;
+
+      if (this.bufLen > 0) {
+        const take = Math.min(64 - this.bufLen, len);
+        this.buf.set(bytes.subarray(0, take), this.bufLen);
+        this.bufLen += take;
+        pos += take;
+        if (this.bufLen === 64) {
+          this.compress(this.buf, 0);
+          this.bufLen = 0;
+        }
+      }
+      while (pos + 64 <= len) {
+        this.compress(bytes, pos);
+        pos += 64;
+      }
+      if (pos < len) {
+        this.buf.set(bytes.subarray(pos), 0);
+        this.bufLen = len - pos;
+      }
+    }
+
+    digestHex() {
+      const bitLenHigh = Math.floor(this.totalBytes / 0x20000000) >>> 0;
+      const bitLenLow = (this.totalBytes * 8) >>> 0;
+
+      const padLen = this.bufLen < 56 ? 56 - this.bufLen : 120 - this.bufLen;
+      const pad = new Uint8Array(padLen + 8);
+      pad[0] = 0x80;
+      const view = new DataView(pad.buffer);
+      view.setUint32(padLen, bitLenHigh, false);
+      view.setUint32(padLen + 4, bitLenLow, false);
+      this.update(pad);
+
+      let out = "";
+      for (let i = 0; i < 8; i++) {
+        out += this.h[i].toString(16).padStart(8, "0");
+      }
+      return out;
+    }
+  }
+
+  function bytesToHex(buf) {
+    const arr = new Uint8Array(buf);
+    let out = "";
+    for (let i = 0; i < arr.length; i++) {
+      out += arr[i].toString(16).padStart(2, "0");
+    }
+    return out;
+  }
+
+  function makeAbortError(msg = "上传已取消") {
+    const err = new Error(msg);
+    err.aborted = true;
+    return err;
+  }
+
+  function cancelActiveUpload() {
+    state.uploadGen += 1;
+    if (state.activeProbeCancel) {
+      const cancelProbe = state.activeProbeCancel;
+      state.activeProbeCancel = null;
+      cancelProbe();
+    }
+    if (state.activeUploadXHR) {
+      const xhr = state.activeUploadXHR;
+      state.activeUploadXHR = null;
+      try {
+        xhr.abort();
+      } catch {
+      }
+    }
+  }
+
+  function setUploadFormDisabled(disabled) {
+    for (const id of [
+      "upload-title",
+      "upload-source-type",
+      "upload-channel-layout",
+      "upload-tags",
+      "upload-started-at",
+      "file-input",
+    ]) {
+      const node = $(id);
+      if (node) node.disabled = disabled;
+    }
+    const dropzone = $("dropzone");
+    if (dropzone) dropzone.classList.toggle("disabled", disabled);
+  }
+
+  function probeAudioDurationMs(file, timeoutMs = 3000) {
+    return new Promise((resolve) => {
+      if (!file || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+        resolve(null);
+        return;
+      }
+      const objUrl = URL.createObjectURL(file);
+      const probe = document.createElement("audio");
+      probe.preload = "metadata";
+      let settled = false;
+      let timer = null;
+
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        if (state.activeProbeCancel === cancelFn) {
+          state.activeProbeCancel = null;
+        }
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        probe.onloadedmetadata = null;
+        probe.onerror = null;
+        try {
+          probe.removeAttribute("src");
+          probe.load();
+        } catch {
+        }
+        URL.revokeObjectURL(objUrl);
+        resolve(val);
+      };
+
+      const cancelFn = () => finish(null);
+      state.activeProbeCancel = cancelFn;
+
+      probe.onloadedmetadata = () => {
+        if (Number.isFinite(probe.duration) && probe.duration > 0) {
+          finish(Math.round(probe.duration * 1000));
+        } else {
+          finish(null);
+        }
+      };
+      probe.onerror = () => finish(null);
+      timer = setTimeout(() => finish(null), timeoutMs);
+      probe.src = objUrl;
+    });
+  }
+
+  async function computeFileSHA256(file, onProgress, isCancelled = () => false) {
+    if (isCancelled()) {
+      throw makeAbortError();
+    }
+    if (window.crypto && window.crypto.subtle && file.size <= SUBTLE_SHA256_MAX_BYTES) {
+      onProgress(0.2, "正在计算 SHA-256 校验和...");
+      const buf = await file.arrayBuffer();
+      if (isCancelled()) {
+        throw makeAbortError();
+      }
+      const digest = await window.crypto.subtle.digest("SHA-256", buf);
+      if (isCancelled()) {
+        throw makeAbortError();
+      }
+      onProgress(1, "SHA-256 计算完成");
+      return bytesToHex(digest);
+    }
+
+    const hasher = new IncrementalSHA256();
+    let offset = 0;
+    while (offset < file.size) {
+      if (isCancelled()) {
+        throw makeAbortError();
+      }
+      const end = Math.min(file.size, offset + SHA256_CHUNK_BYTES);
+      const chunkBuf = await file.slice(offset, end).arrayBuffer();
+      if (isCancelled()) {
+        throw makeAbortError();
+      }
+      hasher.update(new Uint8Array(chunkBuf));
+      offset = end;
+      onProgress(file.size > 0 ? offset / file.size : 1, `正在计算 SHA-256 (${Math.round((offset / Math.max(1, file.size)) * 100)}%)...`);
+    }
+    return hasher.digestHex();
+  }
+
+  function setUploadProgress(visible, percent, label) {
+    const wrap = $("upload-progress-wrap");
+    wrap.classList.toggle("hidden", !visible);
+    if (!visible) return;
+    $("upload-progress-label").textContent = label || "";
+    $("upload-progress-bar").style.width = `${Math.max(0, Math.min(100, percent))}%`;
+  }
+
+  function uploadMultipartWithProgress(formData, onProgress, isCancelled = () => false) {
+    return new Promise((resolve, reject) => {
+      if (isCancelled()) {
+        reject(makeAbortError());
+        return;
+      }
+      const xhr = new XMLHttpRequest();
+      let settled = false;
+      const cleanup = () => {
+        if (state.activeUploadXHR === xhr) {
+          state.activeUploadXHR = null;
+        }
+      };
+      const doneResolve = (val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(val);
+      };
+      const doneReject = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      state.activeUploadXHR = xhr;
+      xhr.open("POST", "/api/v1/ingest/upload", true);
+      xhr.setRequestHeader("Authorization", `Bearer ${state.token}`);
+      xhr.upload.addEventListener("progress", (evt) => {
+        if (evt.lengthComputable && evt.total > 0) {
+          onProgress(evt.loaded / evt.total);
+        }
+      });
+      xhr.addEventListener("load", () => {
+        let data = null;
+        try {
+          data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+        } catch {
+          data = null;
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          doneResolve(data);
+        } else {
+          doneReject(new Error((data && data.error) || `上传失败 (${xhr.status})`));
+        }
+      });
+      xhr.addEventListener("error", () => doneReject(new Error("网络错误，上传中断")));
+      xhr.addEventListener("abort", () => doneReject(makeAbortError()));
+      xhr.addEventListener("timeout", () => doneReject(new Error("上传超时，请重试")));
+      xhr.send(formData);
+    });
+  }
+
+  async function handleUploadSubmit(evt) {
+    evt.preventDefault();
+    if (!state.selectedFile || state.uploading) return;
+
+    const snapshot = {
+      file: state.selectedFile,
+      titleHint: $("upload-title").value.trim(),
+      sourceType: $("upload-source-type").value || "manual_import",
+      channelLayout: $("upload-channel-layout").value || "mono_mixed",
+      tags: $("upload-tags").value
+        .split(/[,，]/)
+        .map((t) => t.trim())
+        .filter(Boolean),
+      startedAtInput: $("upload-started-at").value.trim(),
+    };
+
+    const ext = getFileExtension(snapshot.file.name);
+    const codec = EXT_TO_CODEC[ext];
+    if (!codec) {
+      showAlert(`不支持的文件格式 (${ext || "无扩展名"})，请选择 WAV / M4A / MP3 / OPUS / OGG / FLAC。`);
+      return;
+    }
+
+    let explicitStartedDate = null;
+    if (snapshot.startedAtInput) {
+      const parsed = new Date(snapshot.startedAtInput);
+      if (Number.isNaN(parsed.getTime())) {
+        showAlert("开始时间格式无效，请重新选择。");
+        return;
+      }
+      explicitStartedDate = parsed;
+    }
+
+    showAlert("");
+    const resultEl = $("upload-result");
+    resultEl.classList.add("hidden");
+    resultEl.replaceChildren();
+
+    state.uploading = true;
+    const myGen = ++state.uploadGen;
+    const isCancelled = () => myGen !== state.uploadGen || !state.token;
+    $("upload-submit-btn").disabled = true;
+    setUploadFormDisabled(true);
+
+    try {
+      setUploadProgress(true, 5, "正在读取音频时长元数据...");
+      const probedDurationMs = await probeAudioDurationMs(snapshot.file, 3000);
+      if (isCancelled()) {
+        throw makeAbortError();
+      }
+
+      const sha256Hex = await computeFileSHA256(snapshot.file, (ratio, msg) => {
+        if (!isCancelled()) {
+          setUploadProgress(true, 5 + ratio * 40, msg);
+        }
+      }, isCancelled);
+
+      if (isCancelled()) {
+        throw makeAbortError();
+      }
+
+      const meta = {
+        schema_version: "1.0",
+        source_type: snapshot.sourceType,
+        channel_layout: snapshot.channelLayout,
+        codec,
+        started_at: "",
+        sha256: sha256Hex,
+      };
+
+      if (explicitStartedDate) {
+        meta.started_at = explicitStartedDate.toISOString();
+        if (probedDurationMs && probedDurationMs > 0) {
+          meta.duration_ms = probedDurationMs;
+          meta.ended_at = new Date(explicitStartedDate.getTime() + probedDurationMs).toISOString();
+        }
+      } else {
+        const refMs = Number.isFinite(snapshot.file.lastModified) && snapshot.file.lastModified > 0
+          ? snapshot.file.lastModified
+          : Date.now();
+        if (probedDurationMs && probedDurationMs > 0) {
+          const endedDate = new Date(refMs);
+          const startedDate = new Date(endedDate.getTime() - probedDurationMs);
+          meta.started_at = startedDate.toISOString();
+          meta.ended_at = endedDate.toISOString();
+          meta.duration_ms = probedDurationMs;
+        } else {
+          meta.started_at = new Date(refMs).toISOString();
+        }
+      }
+
+      if (snapshot.titleHint) {
+        meta.title_hint = snapshot.titleHint;
+      }
+      if (snapshot.tags.length > 0) {
+        meta.tags = snapshot.tags;
+      }
+
+      const fd = new FormData();
+      fd.append("meta", JSON.stringify(meta));
+      fd.append("audio", snapshot.file, snapshot.file.name);
+
+      setUploadProgress(true, 50, "正在上传音频到收件箱...");
+      const res = await uploadMultipartWithProgress(fd, (ratio) => {
+        if (!isCancelled()) {
+          setUploadProgress(true, 50 + ratio * 50, `正在上传 (${Math.round(ratio * 100)}%)...`);
+        }
+      }, isCancelled);
+
+      if (isCancelled()) {
+        return;
+      }
+
+      const jobStatus = (res && (res.job_status || res.status)) || "";
+      let progressMsg = "上传完成";
+      let headingMsg = "上传成功，已入库：";
+      if (res && res.deduplicated) {
+        progressMsg = "已命中去重（文件此前已入库）";
+        headingMsg = "文件已存在（SHA-256 幂等去重）：";
+      } else if (res && res.role === "backup") {
+        progressMsg = "上传成功，已作为备轨并入现有会话";
+        headingMsg = "上传成功，已作为备轨并入现有会话（未重复创建转写任务）：";
+      } else if (res && res.job_id) {
+        progressMsg = "上传成功，已进入处理队列";
+        headingMsg = "上传成功，已入库并排队处理：";
+      }
+      setUploadProgress(true, 100, progressMsg);
+
+      resultEl.replaceChildren();
+      resultEl.appendChild(el("div", "", headingMsg));
+      const infoList = el("div", "meta-row");
+      const sessBtn = el("button", "link-btn", `会话 ID: ${res.session_id}`);
+      sessBtn.type = "button";
+      sessBtn.addEventListener("click", () => jumpToSession(res.session_id));
+      infoList.appendChild(sessBtn);
+      infoList.appendChild(el("span", "", `角色: ${res.role === "backup" ? "备轨 (backup)" : "主轨 (primary)"}`));
+      infoList.appendChild(el("span", "", `任务 ID: ${res.job_id || "无"}`));
+      infoList.appendChild(el("span", "", `状态: ${STATUS_LABELS[jobStatus] || jobStatus || (res.role === "backup" ? "已归档" : "—")}`));
+      resultEl.appendChild(infoList);
+      resultEl.classList.remove("hidden");
+
+      const refreshTasks = [loadSessions(false), loadStats()];
+      if (res && res.session_id && res.session_id === state.selectedSessionId) {
+        refreshTasks.push(selectSession(res.session_id));
+      }
+      await Promise.all(refreshTasks);
+    } catch (err) {
+      setUploadProgress(false, 0, "");
+      if (!err || !err.aborted) {
+        showAlert(`上传失败：${err ? err.message : "未知错误"}`);
+      }
+    } finally {
+      state.uploading = false;
+      setUploadFormDisabled(false);
+      $("upload-submit-btn").disabled = !state.selectedFile;
+    }
+  }
+
+  function bindEvents() {
+    $("auth-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      connectWithToken($("token-input").value);
+    });
+    $("disconnect-btn").addEventListener("click", disconnect);
+
+    document.querySelectorAll(".tab").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
+
+    document.querySelectorAll("[data-granularity]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.granularity = btn.dataset.granularity;
+        document.querySelectorAll("[data-granularity]").forEach((b) => {
+          b.classList.toggle("active", b === btn);
+        });
+        loadStats();
+      });
+    });
+    $("stats-refresh-btn").addEventListener("click", loadStats);
+    $("kpi-drafts-card").addEventListener("click", () => switchTab("drafts"));
+
+    $("sessions-filter-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      loadSessions(false);
+    });
+    $("filter-search").addEventListener("input", renderSessionList);
+    $("filter-reset-btn").addEventListener("click", () => {
+      $("filter-search").value = "";
+      $("filter-source-type").value = "";
+      $("filter-source-app").value = "";
+      $("filter-tag").value = "";
+      loadSessions(false);
+    });
+    $("sessions-load-more").addEventListener("click", () => loadSessions(true));
+
+    $("detail-asset-select").addEventListener("change", (e) => {
+      const detail = state.selectedSessionDetail;
+      if (!detail) return;
+      const found = state.selectedAudioAssets.find((a) => a.asset_id === e.target.value);
+      if (found) bindAudioAsset(detail.session_id, found);
+    });
+
+    const audioEl = $("detail-audio");
+    audioEl.addEventListener("loadedmetadata", () => {
+      state.audioRetriedSrc = "";
+      const pending = state.pendingSeek;
+      if (!pending || pending.assetId !== state.selectedAssetId) return;
+      state.pendingSeek = null;
+      applyAudioSeekNow(audioEl, pending.sec, pending.autoplay);
+    });
+    audioEl.addEventListener("ended", () => {
+      if (!state.selectedSessionId || !state.selectedAssetId) return;
+      const primaries = state.selectedAudioAssets.filter((a) => a.isPrimary);
+      const idx = primaries.findIndex((a) => a.asset_id === state.selectedAssetId);
+      if (idx >= 0 && idx + 1 < primaries.length) {
+        const nextChunk = primaries[idx + 1];
+        state.pendingSeek = { assetId: nextChunk.asset_id, sec: 0, autoplay: true };
+        bindAudioAsset(state.selectedSessionId, nextChunk, { keepPendingSeek: true });
+      }
+    });
+    audioEl.addEventListener("error", async () => {
+      const currentSrc = audioEl.getAttribute("src") || "";
+      if (!state.token || !currentSrc || state.audioRefreshing || state.audioRetriedSrc === currentSrc) {
+        return;
+      }
+      const resumeSec = Number.isFinite(audioEl.currentTime) ? audioEl.currentTime : 0;
+      const wasPlaying = !audioEl.paused;
+      const assetId = state.selectedAssetId;
+      state.audioRetriedSrc = currentSrc;
+      state.audioRefreshing = true;
+      try {
+        const audioRes = await apiFetch("/api/v1/web/audio-session", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        if (!state.token || audioEl.getAttribute("src") !== currentSrc) {
+          return;
+        }
+        if (audioRes && audioRes.session_id) {
+          state.audioSessionId = audioRes.session_id;
+          sessionStorage.setItem(AUDIO_SESSION_ID_KEY, state.audioSessionId);
+        }
+        if (!state.pendingSeek || state.pendingSeek.assetId !== assetId) {
+          state.pendingSeek = { assetId, sec: resumeSec, autoplay: wasPlaying };
+        }
+        audioEl.src = currentSrc;
+        audioEl.load();
+      } catch {
+      } finally {
+        state.audioRefreshing = false;
+      }
+    });
+
+    $("transcript-prev").addEventListener("click", () => {
+      if (state.selectedSessionId && state.transcriptPage > 1) {
+        loadTranscriptPage(state.selectedSessionId, state.transcriptPage - 1);
+      }
+    });
+    $("transcript-next").addEventListener("click", () => {
+      if (state.selectedSessionId && state.transcriptPage < state.transcriptTotalPages) {
+        loadTranscriptPage(state.selectedSessionId, state.transcriptPage + 1);
+      }
+    });
+
+    document.querySelectorAll("[data-draft-status]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.draftStatus = btn.dataset.draftStatus;
+        document.querySelectorAll("[data-draft-status]").forEach((b) => {
+          b.classList.toggle("active", b === btn);
+        });
+        loadDrafts();
+      });
+    });
+    $("drafts-refresh-btn").addEventListener("click", loadDrafts);
+
+    const dropzone = $("dropzone");
+    const fileInput = $("file-input");
+    dropzone.addEventListener("click", () => {
+      if (!state.uploading) fileInput.click();
+    });
+    dropzone.addEventListener("keydown", (e) => {
+      if ((e.key === "Enter" || e.key === " ") && !state.uploading) {
+        e.preventDefault();
+        fileInput.click();
+      }
+    });
+    dropzone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      if (!state.uploading) dropzone.classList.add("dragover");
+    });
+    dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+    dropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropzone.classList.remove("dragover");
+      if (state.uploading) return;
+      const files = e.dataTransfer && e.dataTransfer.files;
+      if (files && files.length > 0) setSelectedFile(files[0]);
+    });
+    fileInput.addEventListener("change", () => {
+      if (state.uploading) return;
+      if (fileInput.files && fileInput.files.length > 0) {
+        setSelectedFile(fileInput.files[0]);
+      }
+    });
+
+    $("upload-form").addEventListener("submit", handleUploadSubmit);
+    $("upload-clear-btn").addEventListener("click", () => {
+      cancelActiveUpload();
+      $("upload-form").reset();
+      fileInput.value = "";
+      setSelectedFile(null);
+      setUploadProgress(false, 0, "");
+      $("upload-result").classList.add("hidden");
+      showAlert("");
+    });
+  }
+
+  function init() {
+    bindEvents();
+    const saved = sessionStorage.getItem(TOKEN_STORAGE_KEY);
+    if (saved) {
+      connectWithToken(saved);
+    } else {
+      setConnectedUI(false);
+    }
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();

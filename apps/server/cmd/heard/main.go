@@ -21,6 +21,7 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/pipeline"
 	"github.com/tiaot33/heard/apps/server/internal/provider"
 	"github.com/tiaot33/heard/apps/server/internal/service"
+	"github.com/tiaot33/heard/apps/server/internal/web"
 )
 
 func main() {
@@ -96,12 +97,29 @@ func runServe(args []string) error {
 		return fmt.Errorf("init pipeline worker: %w", err)
 	}
 
+	webHandler, err := web.New(web.Config{
+		Service:    appSvc,
+		ArchiveDir: cfg.ArchiveDir(),
+		AuthToken:  cfg.AuthToken,
+		Logger:     logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init web UI handler: %w", err)
+	}
+
 	listener, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.ListenAddr, err)
 	}
 
-	handler := httpapi.NewHandler(ingestSvc, cfg.AuthToken, cfg.MaxUploadBytes, logger, httpapi.WithService(appSvc))
+	handler := httpapi.NewHandler(
+		ingestSvc,
+		cfg.AuthToken,
+		cfg.MaxUploadBytes,
+		logger,
+		httpapi.WithService(appSvc),
+		httpapi.WithWebHandler(webHandler),
+	)
 	server := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,

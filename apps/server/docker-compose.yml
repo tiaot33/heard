@@ -1,0 +1,38 @@
+services:
+  heard:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: heard-server:local
+    restart: unless-stopped
+    mem_limit: 512m
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./data:/data
+    environment:
+      - HEARD_AUTH_TOKEN=${HEARD_AUTH_TOKEN:?HEARD_AUTH_TOKEN is required}
+      - HEARD_LISTEN_ADDR=0.0.0.0:8080
+      - HEARD_DATA_DIR=/data
+      # Optional inbox / upload tuning:
+      # - HEARD_INBOX_DIR=/data/inbox
+      # - HEARD_INBOX_POLL_INTERVAL=2s
+      # - HEARD_MAX_UPLOAD_BYTES=536870912
+      # Optional cloud ASR (set HEARD_ASR_PROVIDER to openai_compat or deepgram to enable pipeline; API_KEY must be non-empty when enabled):
+      # - HEARD_ASR_PROVIDER=openai_compat
+      # - HEARD_ASR_BASE_URL=https://api.openai.com/v1
+      # - HEARD_ASR_API_KEY=your-asr-api-key
+      # - HEARD_ASR_MODEL=whisper-1
+      # - HEARD_ASR_LANGUAGE=zh
+      # Optional cloud Embedding (for semantic vector search; API_KEY must be non-empty when enabled):
+      # - HEARD_EMBEDDING_BASE_URL=https://api.openai.com/v1
+      # - HEARD_EMBEDDING_API_KEY=your-embedding-api-key
+      # - HEARD_EMBEDDING_MODEL=text-embedding-3-small
+      # Optional cloud LLM (for summaries, action items, speaker name drafts; API_KEY must be non-empty when enabled):
+      # - HEARD_LLM_BASE_URL=https://api.openai.com/v1
+      # - HEARD_LLM_API_KEY=your-llm-api-key
+      # - HEARD_LLM_MODEL=gpt-4o-mini
+      # Optional pipeline worker tuning:
+      # - HEARD_PIPELINE_WORKERS=1
+      # - HEARD_PIPELINE_LEASE_TTL=5m
+      # - HEARD_PIPELINE_POLL_INTERVAL=2s

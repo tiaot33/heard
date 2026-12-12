@@ -1,0 +1,653 @@
+package web
+
+import (
+	"bytes"
+	"cmp"
+	"crypto/subtle"
+	"embed"
+	json "encoding/json/v2"
+	"errors"
+	"io"
+	"io/fs"
+	"log/slog"
+	"mime"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/tiaot33/heard/apps/server/internal/service"
+)
+
+//go:embed static/*
+var staticEmbedFS embed.FS
+
+const (
+	uiContentSecurityPolicy = "default-src 'self'; media-src 'self' blob:; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"
+	maxActionBodyBytes      = 64 << 10
+	responseWriteDeadline   = 30 * time.Second
+)
+
+var errInvalidStoragePath = errors.New("invalid audio storage path")
+
+type Config struct {
+	Service       *service.Service
+	ArchiveDir    string
+	AuthToken     string
+	Logger        *slog.Logger
+	AudioSessions *AudioSessionStore
+}
+
+type Handler struct {
+	appSvc        *service.Service
+	archiveDir    string
+	authToken     []byte
+	logger        *slog.Logger
+	audioSessions *AudioSessionStore
+	staticRoot    fs.FS
+	mux           *http.ServeMux
+}
+
+func New(cfg Config) (*Handler, error) {
+	if cfg.Service == nil {
+		return nil, errors.New("service is required")
+	}
+	if strings.TrimSpace(cfg.ArchiveDir) == "" {
+		return nil, errors.New("archive directory is required")
+	}
+	absArchive, err := filepath.Abs(cfg.ArchiveDir)
+	if err != nil {
+		return nil, err
+	}
+	staticRoot, err := fs.Sub(staticEmbedFS, "static")
+	if err != nil {
+		return nil, err
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	audioSessions := cfg.AudioSessions
+	if audioSessions == nil {
+		audioSessions = NewAudioSessionStore(defaultAudioSessionMaxEntries, defaultAudioSessionTTL)
+	}
+
+	h := &Handler{
+		appSvc:        cfg.Service,
+		archiveDir:    absArchive,
+		authToken:     []byte(cfg.AuthToken),
+		logger:        logger,
+		audioSessions: audioSessions,
+		staticRoot:    staticRoot,
+		mux:           http.NewServeMux(),
+	}
+	h.RegisterRoutes(h.mux)
+	return h, nil
+}
+
+func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /{$}", h.handleIndex)
+	mux.HandleFunc("GET /assets/{file...}", h.handleAsset)
+
+	mux.HandleFunc("POST /api/v1/web/audio-session", h.requireBearer(h.handleCreateAudioSession))
+	mux.HandleFunc("DELETE /api/v1/web/audio-session", h.handleDeleteAudioSession)
+
+	mux.HandleFunc("GET /api/v1/stats", h.requireBearer(h.handleGetStats))
+	mux.HandleFunc("GET /api/v1/sessions", h.requireBearer(h.handleListSessions))
+	mux.HandleFunc("GET /api/v1/sessions/{session_id}", h.requireBearer(h.handleGetSessionDetail))
+	mux.HandleFunc("GET /api/v1/sessions/{session_id}/transcript", h.requireBearer(h.handleGetTranscript))
+
+	// Method "GET" matches both GET and HEAD in Go's http.ServeMux.
+	mux.HandleFunc("GET /api/v1/sessions/{session_id}/audio", h.requireAudioAuth(h.handleStreamAudio))
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.mux.ServeHTTP(w, r)
+}
+
+func (h *Handler) hasValidBearer(r *http.Request) bool {
+	if len(bytes.TrimSpace(h.authToken)) == 0 {
+		return false
+	}
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(token), h.authToken) == 1
+}
+
+func (h *Handler) hasValidAudioCookie(r *http.Request) bool {
+	c, err := r.Cookie(AudioSessionCookieName)
+	if err != nil || c.Value == "" {
+		return false
+	}
+	return h.audioSessions.Validate(c.Value)
+}
+
+func (h *Handler) requireBearer(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !h.hasValidBearer(r) {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (h *Handler) requireAudioAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !h.hasValidBearer(r) && !h.hasValidAudioCookie(r) {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func setUISecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", uiContentSecurityPolicy)
+}
+
+func (h *Handler) handleIndex(w http.ResponseWriter, r *http.Request) {
+	h.serveEmbeddedFile(w, r, "index.html", "text/html; charset=utf-8")
+}
+
+func (h *Handler) handleAsset(w http.ResponseWriter, r *http.Request) {
+	raw := strings.TrimSpace(r.PathValue("file"))
+	if raw == "" || strings.ContainsAny(raw, "\\\x00") {
+		http.NotFound(w, r)
+		return
+	}
+	cleaned := path.Clean("/" + raw)
+	name := strings.TrimPrefix(cleaned, "/")
+	if name == "" || name == "." || name == "index.html" || strings.Contains(name, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	ct := assetContentType(name)
+	h.serveEmbeddedFile(w, r, name, ct)
+}
+
+func (h *Handler) serveEmbeddedFile(w http.ResponseWriter, r *http.Request, name, contentType string) {
+	data, err := fs.ReadFile(h.staticRoot, name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(responseWriteDeadline))
+	setUISecurityHeaders(w)
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-cache")
+	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
+}
+
+func assetContentType(name string) string {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".js":
+		return "text/javascript; charset=utf-8"
+	case ".html":
+		return "text/html; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	default:
+		if ct := mime.TypeByExtension(path.Ext(name)); ct != "" {
+			return ct
+		}
+		return "application/octet-stream"
+	}
+}
+
+func parseStrictQuery(w http.ResponseWriter, r *http.Request) (url.Values, bool) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid query string")
+		return nil, false
+	}
+	return q, true
+}
+
+func (h *Handler) handleCreateAudioSession(w http.ResponseWriter, r *http.Request) {
+	if !validateEmptyActionBody(w, r) {
+		return
+	}
+	if c, err := r.Cookie(AudioSessionCookieName); err == nil && c.Value != "" {
+		h.audioSessions.RevokeToken(c.Value)
+	}
+	token, sessionID, ttl, err := h.audioSessions.Mint()
+	if err != nil {
+		h.logger.Error("mint audio session failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	setAudioSessionCookie(w, r, token, ttl)
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                 true,
+		"session_id":         sessionID,
+		"expires_in_seconds": int(ttl.Seconds()),
+	})
+}
+
+func (h *Handler) handleDeleteAudioSession(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseStrictQuery(w, r)
+	if !ok {
+		return
+	}
+	if c, err := r.Cookie(AudioSessionCookieName); err == nil && c.Value != "" {
+		h.audioSessions.RevokeToken(c.Value)
+	} else if h.hasValidBearer(r) {
+		if sid := strings.TrimSpace(q.Get("session_id")); sid != "" {
+			h.audioSessions.RevokeByID(sid)
+		} else if strings.EqualFold(strings.TrimSpace(q.Get("all")), "true") {
+			h.audioSessions.RevokeAll()
+		}
+	}
+	clearAudioSessionCookie(w, r)
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (h *Handler) handleGetStats(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseStrictQuery(w, r)
+	if !ok {
+		return
+	}
+	granularity := cmp.Or(strings.TrimSpace(q.Get("granularity")), strings.TrimSpace(q.Get("period")), "week")
+	out, err := h.appSvc.GetVoiceStats(r.Context(), service.GetVoiceStatsInput{
+		Period: granularity,
+		From:   q.Get("from"),
+		To:     q.Get("to"),
+	})
+	if err != nil {
+		h.writeServiceError(w, "get voice stats", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	q, ok := parseStrictQuery(w, r)
+	if !ok {
+		return
+	}
+	var limit int
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n < 1 {
+			writeError(w, http.StatusBadRequest, "limit must be a positive integer")
+			return
+		}
+		limit = n
+	}
+	out, err := h.appSvc.ListSessions(r.Context(), service.ListSessionsInput{
+		From:       q.Get("from"),
+		To:         q.Get("to"),
+		SourceType: q.Get("source_type"),
+		SourceApp:  q.Get("source_app"),
+		Tag:        q.Get("tag"),
+		Limit:      limit,
+		Cursor:     q.Get("cursor"),
+	})
+	if err != nil {
+		h.writeServiceError(w, "list sessions", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+type SessionDetailResponse struct {
+	service.SessionOverview
+	AudioAssets []service.SessionAudioAsset `json:"audio_assets"`
+}
+
+func (h *Handler) handleGetSessionDetail(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("session_id")
+	overview, err := h.appSvc.GetSessionOverview(r.Context(), sessionID)
+	if err != nil {
+		h.writeServiceError(w, "get session overview", err)
+		return
+	}
+	assets, err := h.appSvc.ListSessionAudioAssets(r.Context(), sessionID)
+	if err != nil {
+		h.writeServiceError(w, "list session audio assets", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, SessionDetailResponse{
+		SessionOverview: overview,
+		AudioAssets:     assets,
+	})
+}
+
+func (h *Handler) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("session_id")
+	q, ok := parseStrictQuery(w, r)
+	if !ok {
+		return
+	}
+
+	var (
+		page     *int
+		fromMs   *int64
+		pageSize int
+	)
+	if raw := strings.TrimSpace(q.Get("page")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "page must be an integer")
+			return
+		}
+		page = new(v)
+	}
+	if raw := strings.TrimSpace(q.Get("from_ms")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "from_ms must be an integer")
+			return
+		}
+		fromMs = new(v)
+	}
+	if raw := strings.TrimSpace(q.Get("page_size")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 {
+			writeError(w, http.StatusBadRequest, "page_size must be a positive integer")
+			return
+		}
+		pageSize = v
+	}
+
+	out, err := h.appSvc.GetTranscriptPage(r.Context(), service.GetTranscriptPageInput{
+		SessionID: sessionID,
+		Page:      page,
+		FromMs:    fromMs,
+		PageSize:  pageSize,
+	})
+	if err != nil {
+		h.writeServiceError(w, "get transcript page", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleStreamAudio(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("session_id")
+	q, ok := parseStrictQuery(w, r)
+	if !ok {
+		return
+	}
+	assetID := strings.TrimSpace(q.Get("asset_id"))
+
+	asset, err := h.appSvc.ResolveSessionAudioAsset(r.Context(), sessionID, assetID)
+	if err != nil {
+		h.writeServiceError(w, "resolve session audio asset", err)
+		return
+	}
+
+	f, info, subRel, err := openConfinedArchiveFile(h.archiveDir, asset.StoragePath)
+	if err != nil {
+		if errors.Is(err, errInvalidStoragePath) {
+			writeError(w, http.StatusForbidden, "invalid audio storage path")
+			return
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusNotFound, "audio file not found")
+			return
+		}
+		h.logger.Error("open audio asset failed", "session_id", sessionID, "asset_id", asset.ID, "err", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	defer f.Close()
+
+	filename := sanitizeAudioFilename(asset.OriginalFilename, subRel)
+
+	w.Header().Set("Content-Type", audioContentType(asset.Codec, filename))
+	if disp := mime.FormatMediaType("inline", map[string]string{"filename": filename}); disp != "" {
+		w.Header().Set("Content-Disposition", disp)
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	rw := newRollingDeadlineResponseWriter(w, responseWriteDeadline)
+	http.ServeContent(rw, r, filename, info.ModTime(), f)
+}
+
+type rollingDeadlineResponseWriter struct {
+	w        http.ResponseWriter
+	rc       *http.ResponseController
+	deadline time.Duration
+}
+
+func newRollingDeadlineResponseWriter(w http.ResponseWriter, d time.Duration) *rollingDeadlineResponseWriter {
+	return &rollingDeadlineResponseWriter{
+		w:        w,
+		rc:       http.NewResponseController(w),
+		deadline: d,
+	}
+}
+
+func (rw *rollingDeadlineResponseWriter) Header() http.Header {
+	return rw.w.Header()
+}
+
+func (rw *rollingDeadlineResponseWriter) WriteHeader(statusCode int) {
+	_ = rw.rc.SetWriteDeadline(time.Now().Add(rw.deadline))
+	rw.w.WriteHeader(statusCode)
+}
+
+func (rw *rollingDeadlineResponseWriter) Write(p []byte) (int, error) {
+	_ = rw.rc.SetWriteDeadline(time.Now().Add(rw.deadline))
+	return rw.w.Write(p)
+}
+
+func (rw *rollingDeadlineResponseWriter) Unwrap() http.ResponseWriter {
+	return rw.w
+}
+
+func sanitizeAudioFilename(originalFilename, subRel string) string {
+	clean := func(raw string) string {
+		normalized := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+		normalized = strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return -1
+			}
+			return r
+		}, normalized)
+		base := strings.TrimSpace(path.Base(normalized))
+		if base == "" || base == "." || base == "/" {
+			return ""
+		}
+		return base
+	}
+	return cmp.Or(clean(originalFilename), clean(subRel), "audio")
+}
+
+func openConfinedArchiveFile(archiveDir, storagePath string) (*os.File, os.FileInfo, string, error) {
+	subRel, err := validateArchiveSubPath(storagePath)
+	if err != nil {
+		return nil, nil, "", err
+	}
+
+	root, err := os.OpenRoot(archiveDir)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	defer root.Close()
+
+	var (
+		prefix   string
+		leafInfo os.FileInfo
+	)
+	for seg := range strings.SplitSeq(subRel, "/") {
+		if prefix == "" {
+			prefix = seg
+		} else {
+			prefix = prefix + "/" + seg
+		}
+		linfo, err := root.Lstat(prefix)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, nil, "", os.ErrNotExist
+			}
+			return nil, nil, "", errInvalidStoragePath
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return nil, nil, "", errInvalidStoragePath
+		}
+		leafInfo = linfo
+	}
+
+	if leafInfo == nil || !leafInfo.Mode().IsRegular() {
+		return nil, nil, "", errInvalidStoragePath
+	}
+
+	f, err := root.Open(subRel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, "", os.ErrNotExist
+		}
+		return nil, nil, "", errInvalidStoragePath
+	}
+
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, "", err
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(leafInfo, info) {
+		_ = f.Close()
+		return nil, nil, "", errInvalidStoragePath
+	}
+	if info.Size() <= 0 {
+		_ = f.Close()
+		return nil, nil, "", os.ErrNotExist
+	}
+	return f, info, subRel, nil
+}
+
+func validateArchiveSubPath(storagePath string) (string, error) {
+	if storagePath == "" || strings.ContainsAny(storagePath, "\\\x00") {
+		return "", errInvalidStoragePath
+	}
+	if strings.HasPrefix(storagePath, "/") || filepath.IsAbs(storagePath) {
+		return "", errInvalidStoragePath
+	}
+	subRel, ok := strings.CutPrefix(storagePath, "archive/")
+	if !ok || subRel == "" {
+		return "", errInvalidStoragePath
+	}
+	for seg := range strings.SplitSeq(subRel, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", errInvalidStoragePath
+		}
+	}
+	if path.Clean(subRel) != subRel {
+		return "", errInvalidStoragePath
+	}
+	return subRel, nil
+}
+
+func audioContentType(codec, filename string) string {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "wav":
+		return "audio/wav"
+	case "m4a":
+		return "audio/mp4"
+	case "mp3":
+		return "audio/mpeg"
+	case "ogg_opus", "ogg", "opus":
+		return "audio/ogg"
+	case "flac":
+		return "audio/flac"
+	}
+	switch strings.ToLower(path.Ext(strings.TrimSpace(filename))) {
+	case ".wav":
+		return "audio/wav"
+	case ".m4a", ".mp4":
+		return "audio/mp4"
+	case ".mp3":
+		return "audio/mpeg"
+	case ".ogg", ".opus":
+		return "audio/ogg"
+	case ".flac":
+		return "audio/flac"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+func validateEmptyActionBody(w http.ResponseWriter, r *http.Request) bool {
+	if r.Body == nil {
+		return true
+	}
+	if r.ContentLength > maxActionBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+		return false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxActionBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		if _, isMax := errors.AsType[*http.MaxBytesError](err); isMax {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+			return false
+		}
+		writeError(w, http.StatusBadRequest, "failed reading request body")
+		return false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return true
+	}
+	if trimmed[0] != '{' {
+		writeError(w, http.StatusBadRequest, "request body must be empty or an empty JSON object")
+		return false
+	}
+	var empty struct{}
+	if err := json.Unmarshal(trimmed, &empty, json.RejectUnknownMembers(true)); err != nil {
+		writeError(w, http.StatusBadRequest, "request body must be empty or an empty JSON object")
+		return false
+	}
+	return true
+}
+
+func (h *Handler) writeServiceError(w http.ResponseWriter, op string, err error) {
+	if valErr, ok := errors.AsType[*service.ValidationError](err); ok {
+		writeError(w, http.StatusBadRequest, valErr.Error())
+		return
+	}
+	if errors.Is(err, service.ErrNotFound) {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if errors.Is(err, service.ErrConflict) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	h.logger.Error(op+" failed", "err", err)
+	writeError(w, http.StatusInternalServerError, "internal server error")
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		http.Error(w, `{"error":"encode response failed"}`, http.StatusInternalServerError)
+		return
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(responseWriteDeadline))
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}

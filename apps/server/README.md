@@ -1,18 +1,56 @@
 # apps/server（Go 统一处理服务端 & AI 接入层）
 
-> 待初始化 Go Module。核心定位：**单体静态二进制 + 纯云端 API + 单文件 SQLite，低配 VPS（1C1G / 2C2G）常驻。**
+单体静态二进制 + 纯云端 API + 单文件 SQLite（WAL + FTS5 + 向量 BLOB），面向个人低配 VPS（1C1G / 2C2G）常驻部署。
 
-## 核心模块规划
-1. **收件箱 (`ingest`)**：
-   * `POST /api/v1/ingest/upload`（Bearer Token 鉴权 + SHA-256 哈希幂等去重 + `meta.json` 校验）
-   * 本地/同步目录监听（`inbox/` 自动收件，兼容外部录音豆与手机备忘录）
-2. **云端处理流水线 (`pipeline`)**：
-   * 跨设备时间轴重合去重合并（电脑双轨为主轨、外部单轨为备份轨）
-   * 左右声道拆分（可调系统 `ffmpeg`）→ 云端中文 ASR（带说话人分离）→ 按 300~500 字切块调云端 Embedding → 统计聚合 → 云端 LLM 生成纪要与说话人姓名待审草稿
-3. **存储与混合检索 (`store`)**：
-   * 单文件 SQLite（WAL + FTS5 中文全文检索 + 向量 BLOB）
-   * Go 进程内内存余弦相似度检索（按时间/来源 SQL 预过滤）
-4. **开放接入与极薄管理台 (`mcp` / `cli` / `web`)**：
-   * MCP Server（本机 stdio + 云端 Streamable HTTP），工具契约见 [contracts/mcp-tools.md](../../contracts/mcp-tools.md)
-   * `heard` CLI（`--json`）
-   * `embed.FS` 极薄 Web 页面（统计看板、音频回听、草稿确认、手动导入）
+## 核心能力
+
+1. **统一收件箱 (`ingest`)**：`POST /api/v1/ingest/upload`（Bearer Token 鉴权 + SHA-256 幂等去重 + `ingest-meta.schema.json` 严格校验）与 `inbox/` 目录监听。
+2. **云端处理流水线 (`pipeline`)**：跨设备时间轴合并（双轨为主轨、单轨为备份轨）、`ffmpeg` 左右声道拆分、云端中文 ASR、语义切块与 Embedding、说话人统计与 LLM 纪要/待审草稿生成。
+3. **存储与混合检索 (`db` / `search` / `service`)**：纯 Go SQLite（`modernc.org/sqlite`，零 CGO）+ FTS5 中文全文检索 + 进程内余弦语义检索。
+4. **开放接入与极薄 Web 管理台 (`mcp` / `cli` / `web`)**：
+   - MCP Server（`heard mcp stdio` 与 `POST /mcp` Streamable HTTP），工具契约见 [contracts/mcp-tools.md](../../contracts/mcp-tools.md)
+   - `heard` CLI（支持 `--json`）
+   - 内嵌 `embed.FS` 极薄 Web UI（`GET /`，纯离线零外部 CDN）：统计看板、会话与原声回听（HTTP Range 拖拽定位）、草稿审阅（批准/拒绝）、拖拽手动上传音频。
+
+## 本地运行
+
+```bash
+cd apps/server
+export HEARD_AUTH_TOKEN="replace-with-strong-secret"
+go run ./cmd/heard serve --listen 127.0.0.1:8080 --data-dir ./data
+```
+
+启动后浏览器打开 `http://127.0.0.1:8080/`，在顶部输入 `HEARD_AUTH_TOKEN` 即可使用管理台。
+
+常用 CLI 命令：
+
+```bash
+HEARD_DATA_DIR=./data go run ./cmd/heard stats --period week --json
+HEARD_DATA_DIR=./data go run ./cmd/heard search --query "报价方案" --json
+HEARD_DATA_DIR=./data go run ./cmd/heard drafts list --status pending_review --json
+HEARD_DATA_DIR=./data go run ./cmd/heard mcp stdio
+```
+
+## 交叉编译（CGO_ENABLED=0 静态单二进制）
+
+```bash
+make build              # 本机架构 -> bin/heard
+make build-linux-amd64  # Linux x86_64 -> bin/heard-linux-amd64
+make build-linux-arm64  # Linux ARM64 -> bin/heard-linux-arm64
+make build-darwin-arm64 # macOS Apple Silicon -> bin/heard-darwin-arm64
+make vet
+make test
+```
+
+## 低配 VPS Docker 部署
+
+`Dockerfile` 采用多阶段静态编译（运行时仅包含静态二进制 + `ffmpeg` + 非 root 用户 `heard`），`docker-compose.yml` 默认绑定 `127.0.0.1:8080`、限制内存 `512M` 并挂载 `./data:/data`：
+
+```bash
+cd apps/server
+mkdir -p data && sudo chown -R 10001:10001 data
+export HEARD_AUTH_TOKEN="replace-with-strong-secret"
+docker compose up -d --build
+```
+
+建议在 VPS 上使用 Caddy / Nginx 反代到 `127.0.0.1:8080` 并启用 HTTPS（反代透传 `X-Forwarded-Proto: https` 后，原声播放 Cookie 会自动附带 `Secure` 标志）。需要开启云端转写/向量/纪要流水线时，取消 `docker-compose.yml` 中对应 `HEARD_ASR_*`、`HEARD_EMBEDDING_*`、`HEARD_LLM_*` 环境变量注释即可。

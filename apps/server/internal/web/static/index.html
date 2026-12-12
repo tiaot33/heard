@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>heard — 个人语音记忆管理台</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">◉</span>
+        <span class="brand-name">heard</span>
+        <span class="brand-sub">个人语音记忆</span>
+      </div>
+      <form id="auth-form" class="auth-bar" autocomplete="off">
+        <span id="conn-badge" class="badge badge-muted">未连接</span>
+        <input
+          id="token-input"
+          class="input input-token"
+          type="password"
+          placeholder="输入 Bearer Token"
+          autocomplete="off"
+          spellcheck="false"
+          aria-label="Bearer Token"
+        >
+        <button id="connect-btn" class="btn btn-primary" type="submit">连接</button>
+        <button id="disconnect-btn" class="btn btn-ghost hidden" type="button">断开</button>
+      </form>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="主导航">
+    <div class="tabs-inner">
+      <button class="tab active" role="tab" aria-selected="true" data-tab="stats" type="button">
+        统计看板
+      </button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="sessions" type="button">
+        会话与原声
+      </button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="drafts" type="button">
+        草稿审阅
+        <span id="drafts-badge" class="tab-badge hidden">0</span>
+      </button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="upload" type="button">
+        手动上传
+      </button>
+    </div>
+  </nav>
+
+  <main class="container">
+    <div id="global-alert" class="alert hidden" role="alert"></div>
+
+    <section id="empty-auth-state" class="card empty-auth">
+      <h1>连接到 heard 服务端</h1>
+      <p>在顶部输入 <code>HEARD_AUTH_TOKEN</code> 建立会话。Token 仅保存在当前浏览器标签页的 <code>sessionStorage</code> 中，不会出现在 URL 中。</p>
+    </section>
+
+    <div id="workspace" class="hidden">
+      <section id="panel-stats" class="panel" data-panel="stats">
+        <div class="panel-header">
+          <h2>统计看板</h2>
+          <div class="toolbar">
+            <div class="segmented" role="group" aria-label="统计周期">
+              <button class="seg-btn" data-granularity="day" type="button">近 24 小时</button>
+              <button class="seg-btn active" data-granularity="week" type="button">近 7 天</button>
+              <button class="seg-btn" data-granularity="month" type="button">近 30 天</button>
+            </div>
+            <button id="stats-refresh-btn" class="btn btn-ghost" type="button">刷新</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="card kpi-card">
+            <div class="kpi-label">总录音时长</div>
+            <div id="kpi-duration" class="kpi-value">—</div>
+            <div id="kpi-range" class="kpi-sub"></div>
+          </div>
+          <div class="card kpi-card">
+            <div class="kpi-label">会话数</div>
+            <div id="kpi-sessions" class="kpi-value">—</div>
+            <div id="kpi-turns" class="kpi-sub"></div>
+          </div>
+          <div class="card kpi-card">
+            <div class="kpi-label">我的发言占比</div>
+            <div id="kpi-self-ratio" class="kpi-value">—</div>
+            <div id="kpi-talk-split" class="kpi-sub"></div>
+          </div>
+          <button id="kpi-drafts-card" class="card kpi-card kpi-clickable" type="button">
+            <div class="kpi-label">待审草稿</div>
+            <div id="kpi-pending-drafts" class="kpi-value">—</div>
+            <div class="kpi-sub">点击前往审阅 →</div>
+          </button>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>来源类型分布</h3>
+            <div id="stats-source-type" class="bar-list"></div>
+          </div>
+          <div class="card">
+            <h3>会议应用分布</h3>
+            <div id="stats-source-app" class="bar-list"></div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>高频标签</h3>
+            <div id="stats-top-tags" class="tag-cloud"></div>
+          </div>
+          <div class="card">
+            <div class="card-head-row">
+              <h3>近期行动项</h3>
+              <span id="stats-action-summary" class="muted"></span>
+            </div>
+            <div id="stats-action-items" class="action-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="panel-sessions" class="panel hidden" data-panel="sessions">
+        <div class="panel-header">
+          <h2>会话与原声</h2>
+          <form id="sessions-filter-form" class="toolbar filter-bar">
+            <input id="filter-search" class="input" type="search" placeholder="筛选已加载标题/摘要" aria-label="筛选标题或摘要">
+            <select id="filter-source-type" class="input" aria-label="来源类型">
+              <option value="">全部来源</option>
+              <option value="desktop_macos">macOS 电脑</option>
+              <option value="desktop_windows">Windows 电脑</option>
+              <option value="offline_bean">离线录音豆</option>
+              <option value="phone_memo">手机备忘录</option>
+              <option value="phone_call">手机通话</option>
+              <option value="manual_import">手动导入</option>
+            </select>
+            <input id="filter-source-app" class="input input-sm" type="text" placeholder="应用 (如 feishu)" aria-label="应用">
+            <input id="filter-tag" class="input input-sm" type="text" placeholder="标签" aria-label="标签">
+            <button class="btn btn-primary" type="submit">查询</button>
+            <button id="filter-reset-btn" class="btn btn-ghost" type="button">重置</button>
+          </form>
+        </div>
+
+        <div class="sessions-layout">
+          <div class="sessions-list-col">
+            <div id="sessions-list" class="session-list"></div>
+            <div class="list-footer">
+              <button id="sessions-load-more" class="btn btn-ghost hidden" type="button">加载更多</button>
+            </div>
+          </div>
+
+          <div id="session-detail-col" class="session-detail-col">
+            <div id="session-detail-empty" class="card muted-box">
+              选择左侧一条会话查看纪要、说话人分布、逐字稿与原声回听。
+            </div>
+            <div id="session-detail-content" class="hidden">
+              <div class="card detail-card">
+                <div class="detail-head">
+                  <div>
+                    <h3 id="detail-title"></h3>
+                    <div id="detail-meta" class="meta-row"></div>
+                  </div>
+                  <span id="detail-status" class="badge"></span>
+                </div>
+                <div id="detail-tags" class="tag-cloud"></div>
+
+                <div class="audio-box">
+                  <div class="audio-box-head">
+                    <strong>原声回听</strong>
+                    <select id="detail-asset-select" class="input input-sm hidden" aria-label="选择音轨"></select>
+                    <span id="detail-asset-info" class="muted"></span>
+                  </div>
+                  <audio id="detail-audio" controls preload="metadata"></audio>
+                  <div id="detail-audio-empty" class="muted hidden">该会话暂无可播放的原声文件。</div>
+                </div>
+
+                <div class="detail-section">
+                  <h4>AI 纪要</h4>
+                  <p id="detail-summary" class="prose"></p>
+                </div>
+
+                <div class="detail-section">
+                  <h4>关键结论</h4>
+                  <ul id="detail-conclusions" class="bullet-list"></ul>
+                </div>
+
+                <div class="detail-section">
+                  <h4>待办事项</h4>
+                  <ul id="detail-actions" class="todo-list"></ul>
+                </div>
+
+                <div class="detail-section">
+                  <h4>说话人分布</h4>
+                  <div id="detail-speakers" class="bar-list"></div>
+                </div>
+              </div>
+
+              <div class="card detail-card">
+                <div class="card-head-row">
+                  <h4>逐字稿（点击时间戳跳转原声）</h4>
+                  <div class="pager">
+                    <button id="transcript-prev" class="btn btn-ghost btn-sm" type="button">上一页</button>
+                    <span id="transcript-page-info" class="muted"></span>
+                    <button id="transcript-next" class="btn btn-ghost btn-sm" type="button">下一页</button>
+                  </div>
+                </div>
+                <div id="detail-transcript" class="transcript-list"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="panel-drafts" class="panel hidden" data-panel="drafts">
+        <div class="panel-header">
+          <h2>草稿审阅</h2>
+          <div class="toolbar">
+            <div class="segmented" role="group" aria-label="草稿状态">
+              <button class="seg-btn active" data-draft-status="pending_review" type="button">待审</button>
+              <button class="seg-btn" data-draft-status="approved" type="button">已批准</button>
+              <button class="seg-btn" data-draft-status="rejected" type="button">已拒绝</button>
+              <button class="seg-btn" data-draft-status="" type="button">全部</button>
+            </div>
+            <button id="drafts-refresh-btn" class="btn btn-ghost" type="button">刷新</button>
+          </div>
+        </div>
+        <div id="drafts-list" class="draft-list"></div>
+      </section>
+
+      <section id="panel-upload" class="panel hidden" data-panel="upload">
+        <div class="panel-header">
+          <h2>手动上传音频</h2>
+        </div>
+
+        <form id="upload-form" class="card upload-card">
+          <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="拖拽音频文件到此处或点击选择">
+            <input id="file-input" class="file-input-hidden" type="file" accept=".wav,.m4a,.mp3,.opus,.ogg,.flac,audio/*">
+            <div class="dropzone-title">拖拽音频文件到此处，或点击选择文件</div>
+            <div class="dropzone-sub">支持 WAV / M4A / MP3 / OPUS / OGG / FLAC，上传前自动在浏览器内计算 SHA-256 用于幂等去重</div>
+            <div id="selected-file-info" class="selected-file hidden"></div>
+          </div>
+
+          <div class="form-grid">
+            <label class="field">
+              <span>标题提示（可选）</span>
+              <input id="upload-title" class="input" type="text" placeholder="例如：产品周会 / 客户沟通">
+            </label>
+            <label class="field">
+              <span>来源类型</span>
+              <select id="upload-source-type" class="input">
+                <option value="manual_import" selected>手动导入 (manual_import)</option>
+                <option value="phone_memo">手机备忘录 (phone_memo)</option>
+                <option value="offline_bean">离线录音豆 (offline_bean)</option>
+                <option value="phone_call">手机通话 (phone_call)</option>
+                <option value="desktop_macos">macOS 电脑 (desktop_macos)</option>
+                <option value="desktop_windows">Windows 电脑 (desktop_windows)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>声道布局</span>
+              <select id="upload-channel-layout" class="input">
+                <option value="mono_mixed" selected>单声道混合 (mono_mixed)</option>
+                <option value="stereo_mixed">立体声混合 (stereo_mixed)</option>
+                <option value="dual_me_remote">双轨左我右远端 (dual_me_remote)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>标签（逗号分隔，可选）</span>
+              <input id="upload-tags" class="input" type="text" placeholder="例如：周会, 需求评审">
+            </label>
+            <label class="field">
+              <span>开始时间（可选，留空按文件修改时间推算）</span>
+              <input id="upload-started-at" class="input" type="datetime-local">
+            </label>
+          </div>
+
+          <div id="upload-progress-wrap" class="progress-wrap hidden">
+            <div id="upload-progress-label" class="muted"></div>
+            <div class="progress-track">
+              <div id="upload-progress-bar" class="progress-bar"></div>
+            </div>
+          </div>
+
+          <div class="upload-actions">
+            <button id="upload-submit-btn" class="btn btn-primary" type="submit" disabled>开始上传</button>
+            <button id="upload-clear-btn" class="btn btn-ghost" type="button">清空</button>
+          </div>
+
+          <div id="upload-result" class="upload-result hidden"></div>
+        </form>
+      </section>
+    </div>
+  </main>
+
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>

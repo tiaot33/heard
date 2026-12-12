@@ -18,6 +18,7 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
 	"github.com/tiaot33/heard/apps/server/internal/mcp"
 	"github.com/tiaot33/heard/apps/server/internal/service"
+	"github.com/tiaot33/heard/apps/server/internal/web"
 )
 
 const (
@@ -34,9 +35,23 @@ func WithService(appSvc *service.Service) HandlerOption {
 	}
 }
 
+func WithWebUI(archiveDir string) HandlerOption {
+	return func(h *Handler) {
+		h.webArchiveDir = strings.TrimSpace(archiveDir)
+	}
+}
+
+func WithWebHandler(webHandler *web.Handler) HandlerOption {
+	return func(h *Handler) {
+		h.webHandler = webHandler
+	}
+}
+
 type Handler struct {
 	svc            *ingest.Service
 	appSvc         *service.Service
+	webArchiveDir  string
+	webHandler     *web.Handler
 	authToken      []byte
 	maxUploadBytes int64
 	logger         *slog.Logger
@@ -69,6 +84,25 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		h.mux.HandleFunc("GET /api/v1/drafts", h.requireAuth(h.handleListDrafts))
 		h.mux.HandleFunc("POST /api/v1/drafts/{draft_id}/approve", h.requireAuth(h.handleApproveDraft))
 		h.mux.HandleFunc("POST /api/v1/drafts/{draft_id}/reject", h.requireAuth(h.handleRejectDraft))
+	}
+	if h.webHandler != nil {
+		h.webHandler.RegisterRoutes(h.mux)
+	} else if h.webArchiveDir != "" {
+		if h.appSvc == nil {
+			logger.Warn("WithWebUI configured without WithService; web UI routes disabled")
+		} else {
+			webHandler, err := web.New(web.Config{
+				Service:    h.appSvc,
+				ArchiveDir: h.webArchiveDir,
+				AuthToken:  authToken,
+				Logger:     logger,
+			})
+			if err != nil {
+				logger.Error("init web UI handler failed", "err", err)
+			} else {
+				webHandler.RegisterRoutes(h.mux)
+			}
+		}
 	}
 	return h
 }

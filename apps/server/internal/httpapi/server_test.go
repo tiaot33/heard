@@ -17,6 +17,8 @@ import (
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
+	"github.com/tiaot33/heard/apps/server/internal/service"
+	"github.com/tiaot33/heard/apps/server/internal/web"
 )
 
 func setupTestServer(t *testing.T, maxUploadBytes int64) (*httptest.Server, string) {
@@ -460,5 +462,57 @@ func TestSlowStreamingUploadReceivesResponseWithUnsetWriteTimeout(t *testing.T) 
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("slow upload status = %d, want 201; body=%s", resp.StatusCode, raw)
+	}
+}
+
+func TestWithWebHandlerAndWithWebUIWarning(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	archiveDir := filepath.Join(dataDir, "archive")
+
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	ingestSvc, err := ingest.NewService(store, archiveDir, logger)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+
+	hNoSvc := NewHandler(ingestSvc, "tok", 10<<20, logger, WithWebUI(archiveDir))
+	rec := httptest.NewRecorder()
+	hNoSvc.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET / without service status = %d, want 404", rec.Code)
+	}
+	if !strings.Contains(logBuf.String(), "WithWebUI configured without WithService") {
+		t.Fatalf("expected warning log when WithWebUI used without WithService, got %q", logBuf.String())
+	}
+
+	appSvc, err := service.New(store, ingestSvc, nil)
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+	webHandler, err := web.New(web.Config{
+		Service:    appSvc,
+		ArchiveDir: archiveDir,
+		AuthToken:  "tok",
+		Logger:     logger,
+	})
+	if err != nil {
+		t.Fatalf("web.New: %v", err)
+	}
+	hWithWeb := NewHandler(ingestSvc, "tok", 10<<20, logger, WithService(appSvc), WithWebHandler(webHandler))
+	rec2 := httptest.NewRecorder()
+	hWithWeb.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("GET / with WithWebHandler status = %d, want 200", rec2.Code)
+	}
+	if !strings.Contains(rec2.Body.String(), "heard") {
+		t.Fatalf("expected web index HTML body")
 	}
 }

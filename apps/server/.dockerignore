@@ -1,0 +1,13 @@
+.git
+.gitignore
+.DS_Store
+data/
+dist/
+bin/
+heard
+heard-*
+*.db
+*.db-wal
+*.db-shm
+*.tmp
+*.log

@@ -660,6 +660,50 @@ func (s *Store) GetAudioAsset(ctx context.Context, assetID string) (AudioAsset, 
 	return a, nil
 }
 
+func (s *Store) ListSessionAudioAssets(ctx context.Context, sessionID string) ([]AudioAsset, error) {
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT id, session_id, session_client_id, chunk_index, is_final_chunk, role, asr_done,
+		       source_type, source_app, device_name, channel_layout, sample_rate_hz, codec,
+		       started_at, ended_at, duration_ms, sha256, byte_size, storage_path,
+		       original_filename, meta_json, created_at
+		FROM audio_assets
+		WHERE session_id = ?
+		ORDER BY CASE WHEN role = 'primary' THEN 0 ELSE 1 END, chunk_index ASC, unixepoch(started_at, 'subsec') ASC, created_at ASC, id ASC
+	`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("list session audio assets: %w", err)
+	}
+	defer rows.Close()
+
+	assets := []AudioAsset{}
+	for rows.Next() {
+		var (
+			a          AudioAsset
+			clientID   sql.NullString
+			isFinalInt int
+			asrDoneInt int
+		)
+		if err := rows.Scan(
+			&a.ID, &a.SessionID, &clientID, &a.ChunkIndex, &isFinalInt, &a.Role, &asrDoneInt,
+			&a.SourceType, &a.SourceApp, &a.DeviceName, &a.ChannelLayout, &a.SampleRateHz, &a.Codec,
+			&a.StartedAt, &a.EndedAt, &a.DurationMs, &a.SHA256, &a.ByteSize, &a.StoragePath,
+			&a.OriginalFilename, &a.MetaJSON, &a.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan session audio asset: %w", err)
+		}
+		if clientID.Valid {
+			a.SessionClientID = clientID.String
+		}
+		a.IsFinalChunk = isFinalInt != 0
+		a.ASRDone = asrDoneInt != 0
+		assets = append(assets, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate session audio assets: %w", err)
+	}
+	return assets, nil
+}
+
 func (s *Store) GetSession(ctx context.Context, sessionID string) (Session, error) {
 	return scanSession(s.reader.QueryRowContext(ctx, `
 		SELECT id, session_client_id, title, source_type, source_app, device_name,
