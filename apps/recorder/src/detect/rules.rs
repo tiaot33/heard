@@ -554,6 +554,15 @@ impl MeetingDetector {
         }
     }
 
+    pub fn set_end_grace_period(&mut self, end_grace_period: Duration) {
+        self.config.end_grace_period = end_grace_period;
+    }
+
+    pub fn reset(&mut self) {
+        self.sustained_since.clear();
+        self.active_meeting = None;
+    }
+
     pub fn evaluate(
         &mut self,
         now: Instant,
@@ -1296,6 +1305,40 @@ mod tests {
                 bundle_id: "us.zoom.xos".to_owned(),
                 app_name: "zoom.us".to_owned(),
             })
+        );
+    }
+
+    #[test]
+    fn set_end_grace_period_preserves_active_meeting_and_reset_clears_stale_state() {
+        let mut detector = MeetingDetector::default();
+        let t0 = Instant::now();
+        let zoom_active = vec![make_snap(10, "us.zoom.xos", "zoom.us", true, true, false)];
+        let zoom_idle = vec![make_snap(10, "us.zoom.xos", "zoom.us", false, false, false)];
+
+        let started = detector.evaluate(t0, &zoom_active, false);
+        assert!(matches!(started.event, Some(MeetingEvent::MeetingStarted { .. })));
+
+        detector.set_end_grace_period(Duration::from_secs(3));
+        let continued = detector.evaluate(t0 + Duration::from_secs(1), &zoom_active, false);
+        assert_eq!(
+            continued.event, None,
+            "hot-updating end_grace_period must preserve active meeting and not re-emit MeetingStarted"
+        );
+
+        let grace = detector.evaluate(t0 + Duration::from_secs(2), &zoom_idle, false);
+        assert!(matches!(grace.state, MeetingDetectionState::EndingGrace { .. }));
+
+        let ended = detector.evaluate(t0 + Duration::from_secs(5), &zoom_idle, false);
+        assert!(matches!(ended.event, Some(MeetingEvent::MeetingEnded { .. })));
+
+        let started2 = detector.evaluate(t0 + Duration::from_secs(6), &zoom_active, false);
+        assert!(matches!(started2.event, Some(MeetingEvent::MeetingStarted { .. })));
+        detector.reset();
+        let started_after_reset =
+            detector.evaluate(t0 + Duration::from_secs(7), &zoom_active, false);
+        assert!(
+            matches!(started_after_reset.event, Some(MeetingEvent::MeetingStarted { .. })),
+            "reset must clear stale active_meeting so re-enabling auto_detect emits MeetingStarted"
         );
     }
 }
