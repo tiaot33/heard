@@ -2,22 +2,32 @@ use crate::chunker::{DEFAULT_CHUNK_SECS, recover_incomplete_sessions};
 use crate::detect::rules::{
     BlacklistConfig, DEFAULT_END_GRACE_PERIOD, DEFAULT_ENTERTAINMENT_BLACKLIST, normalize_bundle_id,
 };
-use crate::meta::{default_data_dir, write_atomic_file_with_mode};
+use crate::meta::{default_data_dir, hex_encode_lower, write_atomic_file_with_mode};
 use crate::outbox::Outbox;
 use crate::preroll::DEFAULT_PREROLL_SECS;
 use crate::uploader::{FlushReport, Uploader, UploaderConfig};
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
+#[cfg(unix)]
 use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(not(unix))]
+use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(any(unix, windows))]
 use std::sync::Arc;
+#[cfg(any(unix, windows))]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(any(unix, windows))]
 use std::sync::mpsc;
-use std::thread::{self, JoinHandle};
+#[cfg(unix)]
+use std::thread;
+#[cfg(any(unix, windows))]
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -30,11 +40,12 @@ const CONFIG_LOCK_FILE_NAME: &str = ".config.lock";
 const CONTROL_SOCKET_NAME: &str = "control.sock";
 pub const MAX_IPC_MESSAGE_BYTES: usize = 1024 * 1024;
 pub const MAX_SERVER_URL_BYTES: usize = 2048;
+#[cfg(any(unix, windows))]
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const OFFLINE_IPC_RETRY_ATTEMPTS: usize = 3;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const MAX_CONCURRENT_IPC_CLIENTS: usize = 32;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const IPC_QUEUE_CAPACITY: usize = 64;
 
 pub const MAX_PREROLL_SECS: u32 = 60;
@@ -385,6 +396,31 @@ impl ConfigDirLock {
                     format!("failed to acquire exclusive lock on {}", lock_path.display())
                 });
             }
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
+            use windows::Win32::System::IO::OVERLAPPED;
+
+            let mut overlapped = OVERLAPPED::default();
+            // SAFETY: `file.as_raw_handle()` is a valid open Win32 file handle owned by `file`,
+            // and `overlapped` is zero-initialized on the stack for a synchronous blocking lock.
+            unsafe {
+                LockFileEx(
+                    HANDLE(file.as_raw_handle()),
+                    LOCKFILE_EXCLUSIVE_LOCK,
+                    Some(0),
+                    1,
+                    0,
+                    &mut overlapped,
+                )
+            }
+            .with_context(|| {
+                format!("failed to acquire exclusive lock on {}", lock_path.display())
+            })?;
         }
 
         Ok(Self { _file: file })
@@ -776,6 +812,40 @@ pub fn control_socket_path(data_dir: &Path) -> PathBuf {
     data_dir.join(CONTROL_SOCKET_NAME)
 }
 
+/// Derives a deterministic, per-data-dir Windows Named Pipe path (`\\.\pipe\heard-recorder-<hash>`).
+/// Hashing the normalized path avoids Win32 pipe character/length limits while isolating instances.
+pub fn control_pipe_name(data_dir: &Path) -> String {
+    let resolved = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let trimmed = raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&raw)
+        .trim()
+        .trim_end_matches(['\\', '/']);
+    let mut normalized = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        if ch == '/' {
+            normalized.push('\\');
+        } else {
+            normalized.push(ch.to_ascii_lowercase());
+        }
+    }
+    let digest = Sha256::digest(normalized.as_bytes());
+    let short_hex = hex_encode_lower(&digest[..16]);
+    format!(r"\\.\pipe\heard-recorder-{short_hex}")
+}
+
+fn control_endpoint_display(data_dir: &Path) -> String {
+    #[cfg(windows)]
+    {
+        control_pipe_name(data_dir)
+    }
+    #[cfg(not(windows))]
+    {
+        control_socket_path(data_dir).display().to_string()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlacklistSnapshot {
     pub use_default_blacklist: bool,
@@ -855,40 +925,48 @@ impl ControlResponse {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct PendingControlRequest {
     request: ControlRequest,
     resp_tx: mpsc::SyncSender<ControlResponse>,
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
+    #[cfg(unix)]
     peer_stream: Option<UnixStream>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl PendingControlRequest {
     fn is_expired_or_disconnected(&self) -> bool {
-        if self.cancelled.load(Ordering::Acquire) || Instant::now() >= self.deadline {
-            return true;
+        let expired = self.cancelled.load(Ordering::Acquire) || Instant::now() >= self.deadline;
+        #[cfg(unix)]
+        {
+            expired
+                || self
+                    .peer_stream
+                    .as_ref()
+                    .is_some_and(is_unix_peer_disconnected)
         }
-        self.peer_stream
-            .as_ref()
-            .is_some_and(is_unix_peer_disconnected)
+        #[cfg(not(unix))]
+        {
+            expired
+        }
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct ActiveClientGuard {
     counter: Arc<AtomicUsize>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for ActiveClientGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub struct ControlServer {
     socket_path: PathBuf,
     req_rx: mpsc::Receiver<PendingControlRequest>,
@@ -999,7 +1077,10 @@ impl ControlServer {
             accept_handle: Some(accept_handle),
         })
     }
+}
 
+#[cfg(any(unix, windows))]
+impl ControlServer {
     pub fn poll_once<F>(&self, mut handler: F)
     where
         F: FnMut(ControlRequest) -> ControlResponse,
@@ -1279,7 +1360,570 @@ pub fn try_send_control_request(
     Ok(Some(resp))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod windows_pipe_ipc {
+    use super::{
+        ActiveClientGuard, ControlRequest, ControlResponse, ControlServer, IPC_IO_TIMEOUT,
+        IPC_QUEUE_CAPACITY, MAX_CONCURRENT_IPC_CLIENTS, MAX_IPC_MESSAGE_BYTES,
+        PendingControlRequest, control_pipe_name,
+    };
+    use anyhow::{Context, Result, bail};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Instant;
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
+        ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+        ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE,
+        FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    };
+    use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        WaitNamedPipeW,
+    };
+    use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+    use windows_core::PCWSTR;
+
+    const PIPE_BUFFER_BYTES: u32 = 65_536;
+    const ACCEPT_POLL_MS: u32 = 50;
+
+    struct OwnedWinHandle(HANDLE);
+
+    // SAFETY: Win32 kernel handles (`HANDLE`) returned by `CreateNamedPipeW`, `CreateFileW`, and
+    // `CreateEventW` are process-wide kernel object handles safe to transfer across threads.
+    unsafe impl Send for OwnedWinHandle {}
+
+    impl OwnedWinHandle {
+        fn new(handle: HANDLE) -> Option<Self> {
+            if handle.is_invalid() || handle == INVALID_HANDLE_VALUE {
+                None
+            } else {
+                Some(Self(handle))
+            }
+        }
+
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedWinHandle {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an exclusively owned valid Win32 handle.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    struct ServerPipeHandle {
+        handle: OwnedWinHandle,
+        connected: bool,
+    }
+
+    impl ServerPipeHandle {
+        fn raw(&self) -> HANDLE {
+            self.handle.raw()
+        }
+    }
+
+    impl Drop for ServerPipeHandle {
+        fn drop(&mut self) {
+            if self.connected {
+                // SAFETY: `self.handle` is an open server-side named pipe handle.
+                let _ = unsafe { DisconnectNamedPipe(self.handle.raw()) };
+            }
+        }
+    }
+
+    fn encode_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn create_manual_reset_event() -> Result<OwnedWinHandle> {
+        // SAFETY: `CreateEventW` with manual-reset=true, initial=false, unnamed creates a valid event.
+        let handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+            .context("CreateEventW failed for named pipe overlapped I/O")?;
+        OwnedWinHandle::new(handle)
+            .context("CreateEventW returned invalid handle for named pipe I/O")
+    }
+
+    fn create_pipe_instance(pipe_wide: &[u16], first_instance: bool) -> windows_core::Result<OwnedWinHandle> {
+        let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+        if first_instance {
+            open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+        }
+        let pipe_mode =
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+        // SAFETY: `pipe_wide` is NUL-terminated UTF-16 and all flags are valid `CreateNamedPipeW` args.
+        let raw = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(pipe_wide.as_ptr()),
+                open_mode,
+                pipe_mode,
+                PIPE_UNLIMITED_INSTANCES,
+                PIPE_BUFFER_BYTES,
+                PIPE_BUFFER_BYTES,
+                IPC_IO_TIMEOUT.as_millis() as u32,
+                None,
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(windows_core::Error::from_thread());
+        }
+        OwnedWinHandle::new(raw).ok_or_else(windows_core::Error::from_thread)
+    }
+
+    fn wait_overlapped_result(
+        handle: HANDLE,
+        overlapped: &mut OVERLAPPED,
+        event: HANDLE,
+        deadline: Instant,
+    ) -> Result<u32> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            // SAFETY: Canceling pending I/O on a valid open handle before `overlapped` drops.
+            let _ = unsafe { CancelIoEx(handle, Some(overlapped)) };
+            let mut transferred = 0u32;
+            // SAFETY: Wait until kernel releases `overlapped` reference before returning.
+            let _ = unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, true) };
+            bail!("named pipe I/O timed out");
+        }
+        let wait_ms = remaining.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+        // SAFETY: `event` is a valid Win32 event handle.
+        let wait = unsafe { WaitForSingleObject(event, wait_ms) };
+        if wait != WAIT_OBJECT_0 {
+            // SAFETY: Cancel pending overlapped I/O so kernel will not write to dropped stack memory.
+            let _ = unsafe { CancelIoEx(handle, Some(overlapped)) };
+            let mut transferred = 0u32;
+            // SAFETY: Synchronize cancellation completion before stack `overlapped` is dropped.
+            let _ = unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, true) };
+            if wait == WAIT_TIMEOUT {
+                bail!("named pipe I/O timed out");
+            }
+            bail!("WaitForSingleObject failed on named pipe I/O (code={})", wait.0);
+        }
+
+        let mut transferred = 0u32;
+        // SAFETY: `overlapped` is signaled complete and `transferred` is a valid stack slot.
+        unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, false) }
+            .context("GetOverlappedResult failed on named pipe I/O")?;
+        Ok(transferred)
+    }
+
+    fn read_pipe_line_bounded(handle: HANDLE, max_bytes: usize, deadline: Instant) -> Result<String> {
+        let event = create_manual_reset_event()?;
+        let mut line_bytes = Vec::with_capacity(256);
+        let mut chunk = [0u8; 4096];
+
+        loop {
+            let mut overlapped = OVERLAPPED {
+                hEvent: event.raw(),
+                ..Default::default()
+            };
+            let mut read_now = 0u32;
+            // SAFETY: `handle` is an open overlapped pipe handle, `chunk` is writable, and
+            // `overlapped` stays alive until synchronous completion or `wait_overlapped_result`.
+            let res = unsafe {
+                ReadFile(
+                    handle,
+                    Some(&mut chunk[..]),
+                    Some(&mut read_now),
+                    Some(&mut overlapped),
+                )
+            };
+            let bytes_read = match res {
+                Ok(()) => read_now as usize,
+                Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
+                    wait_overlapped_result(handle, &mut overlapped, event.raw(), deadline)? as usize
+                }
+                Err(err) if err.code() == ERROR_MORE_DATA.to_hresult() => read_now as usize,
+                Err(err)
+                    if err.code() == ERROR_BROKEN_PIPE.to_hresult()
+                        || err.code() == ERROR_NO_DATA.to_hresult() =>
+                {
+                    break;
+                }
+                Err(err) => return Err(err).context("ReadFile failed on named pipe"),
+            };
+
+            if bytes_read == 0 {
+                break;
+            }
+
+            let slice = &chunk[..bytes_read];
+            if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+                let take = nl_pos + 1;
+                if line_bytes.len() + take > max_bytes {
+                    bail!("IPC message exceeded maximum allowed size ({max_bytes} bytes)");
+                }
+                line_bytes.extend_from_slice(&slice[..take]);
+                break;
+            }
+
+            if line_bytes.len() + bytes_read >= max_bytes {
+                bail!("IPC message exceeded maximum allowed size ({max_bytes} bytes)");
+            }
+            line_bytes.extend_from_slice(slice);
+        }
+
+        if line_bytes.is_empty() {
+            bail!("empty IPC message");
+        }
+        String::from_utf8(line_bytes).context("IPC message was not valid UTF-8")
+    }
+
+    fn write_pipe_all_bounded(handle: HANDLE, data: &[u8], deadline: Instant) -> Result<()> {
+        let event = create_manual_reset_event()?;
+        let mut offset = 0usize;
+
+        while offset < data.len() {
+            let mut overlapped = OVERLAPPED {
+                hEvent: event.raw(),
+                ..Default::default()
+            };
+            let mut written_now = 0u32;
+            // SAFETY: `handle` is an open overlapped pipe handle and `data[offset..]` stays valid
+            // until synchronous completion or `wait_overlapped_result` finishes.
+            let res = unsafe {
+                WriteFile(
+                    handle,
+                    Some(&data[offset..]),
+                    Some(&mut written_now),
+                    Some(&mut overlapped),
+                )
+            };
+            let n = match res {
+                Ok(()) => written_now as usize,
+                Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
+                    wait_overlapped_result(handle, &mut overlapped, event.raw(), deadline)? as usize
+                }
+                Err(err) => return Err(err).context("WriteFile failed on named pipe"),
+            };
+            if n == 0 {
+                bail!("named pipe WriteFile wrote 0 bytes");
+            }
+            offset += n;
+        }
+
+        // SAFETY: Flushing an open pipe handle ensures the peer receives the full response.
+        let _ = unsafe { FlushFileBuffers(handle) };
+        Ok(())
+    }
+
+    fn write_pipe_response_best_effort(handle: HANDLE, response: &ControlResponse) {
+        let mut bytes = match serde_json::to_vec(response) {
+            Ok(b) if b.len() < MAX_IPC_MESSAGE_BYTES => b,
+            Ok(_) => serde_json::to_vec(&ControlResponse::err(format!(
+                "IPC response exceeded maximum allowed size ({MAX_IPC_MESSAGE_BYTES} bytes)"
+            )))
+            .unwrap_or_default(),
+            Err(_) => return,
+        };
+        if bytes.is_empty() {
+            return;
+        }
+        bytes.push(b'\n');
+        let _ = write_pipe_all_bounded(handle, &bytes, Instant::now() + IPC_IO_TIMEOUT);
+    }
+
+    fn serve_pipe_client_thread(
+        pipe: ServerPipeHandle,
+        req_tx: mpsc::SyncSender<PendingControlRequest>,
+    ) {
+        let deadline = Instant::now() + IPC_IO_TIMEOUT;
+        let line = match read_pipe_line_bounded(pipe.raw(), MAX_IPC_MESSAGE_BYTES, deadline) {
+            Ok(line) => line,
+            Err(err) => {
+                write_pipe_response_best_effort(
+                    pipe.raw(),
+                    &ControlResponse::err(format!("invalid IPC request: {err:#}")),
+                );
+                return;
+            }
+        };
+
+        let request: ControlRequest = match serde_json::from_str(line.trim()) {
+            Ok(req) => req,
+            Err(err) => {
+                write_pipe_response_best_effort(
+                    pipe.raw(),
+                    &ControlResponse::err(format!("invalid IPC request JSON: {err}")),
+                );
+                return;
+            }
+        };
+
+        if Instant::now() >= deadline {
+            return;
+        }
+
+        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let pending = PendingControlRequest {
+            request,
+            resp_tx,
+            deadline,
+            cancelled: Arc::clone(&cancelled),
+        };
+
+        if req_tx.try_send(pending).is_err() {
+            write_pipe_response_best_effort(
+                pipe.raw(),
+                &ControlResponse::err("daemon IPC queue is busy; retry shortly"),
+            );
+            return;
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match resp_rx.recv_timeout(remaining) {
+            Ok(resp) => write_pipe_response_best_effort(pipe.raw(), &resp),
+            Err(_) => cancelled.store(true, Ordering::Release),
+        }
+    }
+
+    impl ControlServer {
+        pub fn bind(data_dir: &Path) -> Result<Self> {
+            fs::create_dir_all(data_dir)
+                .with_context(|| format!("failed to create data dir {}", data_dir.display()))?;
+
+            let pipe_name = control_pipe_name(data_dir);
+            let pipe_wide = encode_wide_nul(&pipe_name);
+            let initial_pipe = match create_pipe_instance(&pipe_wide, true) {
+                Ok(h) => h,
+                Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                    bail!("another heard-recorder daemon is already listening on {pipe_name}");
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("failed to create control named pipe {pipe_name}"));
+                }
+            };
+
+            let (req_tx, req_rx) = mpsc::sync_channel::<PendingControlRequest>(IPC_QUEUE_CAPACITY);
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let shutdown_bg = Arc::clone(&shutdown);
+            let active_clients = Arc::new(AtomicUsize::new(0));
+
+            let accept_handle = thread::Builder::new()
+                .name("heard-ipc-accept".to_owned())
+                .spawn(move || {
+                    let Ok(connect_event) = create_manual_reset_event() else {
+                        return;
+                    };
+                    let mut current_pipe = Some(initial_pipe);
+
+                    while !shutdown_bg.load(Ordering::Acquire) {
+                        let pipe = match current_pipe.take() {
+                            Some(p) => p,
+                            None => match create_pipe_instance(&pipe_wide, false) {
+                                Ok(p) => p,
+                                Err(err) => {
+                                    eprintln!("ipc: warning: CreateNamedPipeW failed: {err}");
+                                    thread::sleep(std::time::Duration::from_millis(ACCEPT_POLL_MS as u64));
+                                    continue;
+                                }
+                            },
+                        };
+
+                        // SAFETY: `connect_event` is our owned manual-reset event; resetting
+                        // before `ConnectNamedPipe` guarantees no stale signal from prior client.
+                        let _ = unsafe { ResetEvent(connect_event.raw()) };
+                        let mut overlapped = OVERLAPPED {
+                            hEvent: connect_event.raw(),
+                            ..Default::default()
+                        };
+                        // SAFETY: `pipe.raw()` is an open overlapped pipe handle and `overlapped`
+                        // remains live until `ConnectNamedPipe` finishes or is canceled below.
+                        let connected = match unsafe { ConnectNamedPipe(pipe.raw(), Some(&mut overlapped)) } {
+                            Ok(()) => true,
+                            Err(err) if err.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
+                            Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
+                                let mut got_client = false;
+                                while !shutdown_bg.load(Ordering::Acquire) {
+                                    // SAFETY: `connect_event.raw()` is a valid event handle.
+                                    let wait = unsafe {
+                                        WaitForSingleObject(connect_event.raw(), ACCEPT_POLL_MS)
+                                    };
+                                    if wait == WAIT_OBJECT_0 {
+                                        let mut dummy = 0u32;
+                                        // SAFETY: Overlapped connect event signaled complete.
+                                        got_client = unsafe {
+                                            GetOverlappedResult(
+                                                pipe.raw(),
+                                                &overlapped,
+                                                &mut dummy,
+                                                false,
+                                            )
+                                        }
+                                        .is_ok();
+                                        break;
+                                    }
+                                }
+                                if !got_client {
+                                    // SAFETY: Cancel pending connect before dropping `overlapped`.
+                                    let _ = unsafe { CancelIoEx(pipe.raw(), Some(&overlapped)) };
+                                    let mut dummy = 0u32;
+                                    // SAFETY: Synchronize cancel completion before stack unwind.
+                                    let _ = unsafe {
+                                        GetOverlappedResult(pipe.raw(), &overlapped, &mut dummy, true)
+                                    };
+                                }
+                                got_client
+                            }
+                            Err(err) => {
+                                eprintln!("ipc: warning: ConnectNamedPipe error: {err}");
+                                false
+                            }
+                        };
+
+                        if !connected {
+                            continue;
+                        }
+
+                        let server_pipe = ServerPipeHandle {
+                            handle: pipe,
+                            connected: true,
+                        };
+                        let prev = active_clients.fetch_add(1, Ordering::AcqRel);
+                        if prev >= MAX_CONCURRENT_IPC_CLIENTS {
+                            active_clients.fetch_sub(1, Ordering::AcqRel);
+                            write_pipe_response_best_effort(
+                                server_pipe.raw(),
+                                &ControlResponse::err("too many concurrent IPC clients"),
+                            );
+                            continue;
+                        }
+
+                        let guard = ActiveClientGuard {
+                            counter: Arc::clone(&active_clients),
+                        };
+                        let tx = req_tx.clone();
+                        let spawn_res = thread::Builder::new()
+                            .name("heard-ipc-client".to_owned())
+                            .spawn(move || {
+                                let _guard = guard;
+                                serve_pipe_client_thread(server_pipe, tx);
+                            });
+                        if let Err(err) = spawn_res {
+                            eprintln!("ipc: warning: failed to spawn pipe client thread: {err}");
+                        }
+                    }
+                })
+                .context("failed to spawn Windows named pipe accept thread")?;
+
+            Ok(Self {
+                socket_path: PathBuf::from(pipe_name),
+                req_rx,
+                shutdown,
+                accept_handle: Some(accept_handle),
+            })
+        }
+    }
+
+    impl Drop for ControlServer {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Release);
+            if let Some(handle) = self.accept_handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    pub fn try_send_control_request(
+        data_dir: &Path,
+        req: &ControlRequest,
+    ) -> Result<Option<ControlResponse>> {
+        let mut payload = serde_json::to_vec(req).context("failed to serialize IPC request")?;
+        payload.push(b'\n');
+        if payload.len() > MAX_IPC_MESSAGE_BYTES {
+            bail!(
+                "IPC request size ({} bytes) exceeds maximum allowed size ({MAX_IPC_MESSAGE_BYTES} bytes)",
+                payload.len()
+            );
+        }
+
+        let pipe_name = control_pipe_name(data_dir);
+        let pipe_wide = encode_wide_nul(&pipe_name);
+        let deadline = Instant::now() + IPC_IO_TIMEOUT;
+
+        let handle = loop {
+            // SAFETY: `pipe_wide` is NUL-terminated UTF-16 and all flags are valid `CreateFileW` args.
+            match unsafe {
+                CreateFileW(
+                    PCWSTR(pipe_wide.as_ptr()),
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    None,
+                )
+            } {
+                Ok(raw) => {
+                    break OwnedWinHandle::new(raw)
+                        .with_context(|| format!("CreateFileW returned invalid handle for {pipe_name}"))?;
+                }
+                Err(err) if err.code() == ERROR_FILE_NOT_FOUND.to_hresult() => {
+                    return Ok(None);
+                }
+                Err(err) if err.code() == ERROR_PIPE_BUSY.to_hresult() => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        bail!(
+                            "timed out waiting for busy daemon control pipe {pipe_name}"
+                        );
+                    }
+                    let wait_ms = remaining.as_millis().min(250) as u32;
+                    // SAFETY: `pipe_wide` is NUL-terminated UTF-16.
+                    let _ = unsafe { WaitNamedPipeW(PCWSTR(pipe_wide.as_ptr()), wait_ms) };
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("failed to connect to daemon control pipe {pipe_name}")
+                    });
+                }
+            }
+        };
+
+        write_pipe_all_bounded(handle.raw(), &payload, deadline)
+            .context("failed to write IPC request to named pipe")?;
+        let line = read_pipe_line_bounded(handle.raw(), MAX_IPC_MESSAGE_BYTES, deadline)
+            .context("failed to read IPC response from named pipe")?;
+        let resp: ControlResponse =
+            serde_json::from_str(line.trim()).context("failed to parse daemon IPC response")?;
+        Ok(Some(resp))
+    }
+
+    pub fn is_control_server_listening(data_dir: &Path) -> bool {
+        let pipe_name = control_pipe_name(data_dir);
+        let pipe_wide = encode_wide_nul(&pipe_name);
+        // SAFETY: `pipe_wide` is a NUL-terminated UTF-16 pipe name; `WaitNamedPipeW` probes
+        // existence without consuming a server pipe instance.
+        if unsafe { WaitNamedPipeW(PCWSTR(pipe_wide.as_ptr()), 50) }.as_bool() {
+            return true;
+        }
+        windows_core::Error::from_thread().code() == ERROR_SEM_TIMEOUT.to_hresult()
+    }
+}
+
+#[cfg(windows)]
+pub fn try_send_control_request(
+    data_dir: &Path,
+    req: &ControlRequest,
+) -> Result<Option<ControlResponse>> {
+    windows_pipe_ipc::try_send_control_request(data_dir, req)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn try_send_control_request(
     _data_dir: &Path,
     _req: &ControlRequest,
@@ -1290,8 +1934,8 @@ pub fn try_send_control_request(
 pub fn send_control_request(data_dir: &Path, req: &ControlRequest) -> Result<ControlResponse> {
     let Some(resp) = try_send_control_request(data_dir, req)? else {
         bail!(
-            "heard-recorder daemon is not running (no active socket at {})",
-            control_socket_path(data_dir).display()
+            "heard-recorder daemon is not running (no active control endpoint at {})",
+            control_endpoint_display(data_dir)
         );
     };
     if !resp.ok {
@@ -1767,7 +2411,11 @@ fn is_control_server_listening(data_dir: &Path) -> bool {
         let socket_path = control_socket_path(data_dir);
         socket_path.exists() && UnixStream::connect(&socket_path).is_ok()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_pipe_ipc::is_control_server_listening(data_dir)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = data_dir;
         false
@@ -3766,5 +4414,19 @@ mod tests {
 
         drop(server);
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn windows_control_pipe_name_is_deterministic_normalized_and_isolated() {
+        let pipe_a = control_pipe_name(Path::new(r"C:\Users\Alice\AppData\Roaming\heard"));
+        let pipe_a_alt = control_pipe_name(Path::new(r"c:/users/alice/appdata/roaming/heard/"));
+        let pipe_a_ext = control_pipe_name(Path::new(r"\\?\C:\Users\Alice\AppData\Roaming\heard\"));
+        let pipe_b = control_pipe_name(Path::new(r"C:\Users\Bob\AppData\Roaming\heard"));
+
+        assert!(pipe_a.starts_with(r"\\.\pipe\heard-recorder-"));
+        assert_eq!(pipe_a.len(), r"\\.\pipe\heard-recorder-".len() + 32);
+        assert_eq!(pipe_a, pipe_a_alt);
+        assert_eq!(pipe_a, pipe_a_ext);
+        assert_ne!(pipe_a, pipe_b);
     }
 }
