@@ -1,21 +1,92 @@
-use heard_recorder::cli::{AudioCodec, ConfigPatch, RecorderConfig};
+use heard_recorder::cli::{
+    AudioCodec, BlacklistDelta, ConfigPatch, MAX_BLACKLIST_ENTRY_BYTES, MAX_CHUNK_SECS,
+    RecorderConfig, SettingsSaveDelta,
+};
 use heard_recorder::detect::rules::{
     DEFAULT_ENTERTAINMENT_BLACKLIST, normalize_process_identifier,
 };
 use heard_recorder::runtime::{PlatformAlert, PlatformAlertKind, RuntimeStatusSnapshot};
 use std::collections::BTreeSet;
+use std::fmt;
 
 pub const TRAY_RED_HEX: u32 = 0xdc4437;
 pub const TRAY_AMBER_HEX: u32 = 0xd97706;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum TokenEditAction {
     KeepExisting,
     SetNew(String),
     ClearExplicitly,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Debug for TokenEditAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::KeepExisting => f.write_str("KeepExisting"),
+            Self::SetNew(_) => f.write_str("SetNew(<redacted>)"),
+            Self::ClearExplicitly => f.write_str("ClearExplicitly"),
+        }
+    }
+}
+
+/// Snapshot of the persisted `config.json` state that a `SettingsDraft` was loaded from.
+/// Used to build minimal `SettingsSaveDelta` patches and detect concurrent credential edits (P1-01).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingsBaseline {
+    pub disk_server_url: Option<String>,
+    pub disk_auth_token_configured: bool,
+    pub retain_uploaded: bool,
+    pub auto_detect: bool,
+    pub audio_codec: AudioCodec,
+    pub preroll_secs: u32,
+    pub end_grace_secs: f64,
+    pub chunk_secs: u32,
+    pub use_default_blacklist: bool,
+    pub custom_blacklist: Vec<String>,
+    pub load_error: Option<String>,
+}
+
+impl SettingsBaseline {
+    pub fn from_config(cfg: &RecorderConfig) -> Self {
+        let mut normalized = cfg.clone();
+        normalized.normalize();
+        Self {
+            disk_server_url: normalized.server_url.clone(),
+            disk_auth_token_configured: normalized
+                .auth_token
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty()),
+            retain_uploaded: normalized.retain_uploaded,
+            auto_detect: normalized.auto_detect,
+            audio_codec: normalized.audio_codec,
+            preroll_secs: normalized.preroll_secs,
+            end_grace_secs: normalized.end_grace_secs,
+            chunk_secs: normalized.chunk_secs,
+            use_default_blacklist: normalized.use_default_blacklist,
+            custom_blacklist: normalized.custom_blacklist,
+            load_error: None,
+        }
+    }
+
+    pub fn from_load_result(res: anyhow::Result<RecorderConfig>) -> (Self, SettingsDraft) {
+        match res {
+            Ok(cfg) => {
+                let baseline = Self::from_config(&cfg);
+                let draft = SettingsDraft::from_config(&cfg);
+                (baseline, draft)
+            }
+            Err(err) => {
+                let fallback = RecorderConfig::default();
+                let mut baseline = Self::from_config(&fallback);
+                baseline.load_error = Some(format!("{err:#}"));
+                let draft = SettingsDraft::from_config(&fallback);
+                (baseline, draft)
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct SettingsDraft {
     pub server_url: String,
     pub auth_token_input: String,
@@ -30,6 +101,33 @@ pub struct SettingsDraft {
     pub use_default_blacklist: bool,
     pub custom_blacklist: Vec<String>,
     pub blacklist_input: String,
+}
+
+impl fmt::Debug for SettingsDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SettingsDraft")
+            .field("server_url", &self.server_url)
+            .field(
+                "auth_token_input",
+                &if self.auth_token_input.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("auth_token_configured", &self.auth_token_configured)
+            .field("clear_auth_token", &self.clear_auth_token)
+            .field("retain_uploaded", &self.retain_uploaded)
+            .field("auto_detect", &self.auto_detect)
+            .field("audio_codec", &self.audio_codec)
+            .field("preroll_secs", &self.preroll_secs)
+            .field("end_grace_secs", &self.end_grace_secs)
+            .field("chunk_secs", &self.chunk_secs)
+            .field("use_default_blacklist", &self.use_default_blacklist)
+            .field("custom_blacklist", &self.custom_blacklist)
+            .field("blacklist_input", &self.blacklist_input)
+            .finish()
+    }
 }
 
 impl SettingsDraft {
@@ -67,11 +165,22 @@ impl SettingsDraft {
         }
     }
 
-    pub fn token_status_label(&self) -> &'static str {
-        match self.token_action() {
-            TokenEditAction::SetNew(_) => "Auth Token (new token)",
-            TokenEditAction::ClearExplicitly => "Auth Token (clearing on save)",
-            TokenEditAction::KeepExisting => {
+    pub fn token_status_label(&self, override_active: bool) -> &'static str {
+        match (self.token_action(), override_active) {
+            (TokenEditAction::SetNew(_), true) => "Auth Token (new token · CLI override active)",
+            (TokenEditAction::SetNew(_), false) => "Auth Token (new token)",
+            (TokenEditAction::ClearExplicitly, true) => {
+                "Auth Token (clearing on save · CLI override active)"
+            }
+            (TokenEditAction::ClearExplicitly, false) => "Auth Token (clearing on save)",
+            (TokenEditAction::KeepExisting, true) => {
+                if self.auth_token_configured {
+                    "Auth Token (configured · CLI override active)"
+                } else {
+                    "Auth Token (unset on disk · CLI override active)"
+                }
+            }
+            (TokenEditAction::KeepExisting, false) => {
                 if self.auth_token_configured {
                     "Auth Token (configured)"
                 } else {
@@ -90,6 +199,11 @@ impl SettingsDraft {
         if norm.is_empty() {
             return Err("Enter an app bundle ID or process name (e.g. com.spotify.client)".into());
         }
+        if norm.len() > MAX_BLACKLIST_ENTRY_BYTES {
+            return Err(format!(
+                "Blacklist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+            ));
+        }
         let mut set: BTreeSet<String> = self.custom_blacklist.iter().cloned().collect();
         let inserted = set.insert(norm.clone());
         self.custom_blacklist = set.into_iter().collect();
@@ -107,32 +221,61 @@ impl SettingsDraft {
         self.custom_blacklist.len() != before
     }
 
-    pub fn build_validated_config(&self, persisted: &RecorderConfig) -> Result<RecorderConfig, String> {
+    /// Computes a minimal validated `SettingsSaveDelta` against `baseline` so untouched fields
+    /// (including credentials revoked/changed externally via CLI or startup CLI/env overrides)
+    /// are never clobbered or resurrected (P1-01, P1-02, P2-06, P2-21, P3-26).
+    pub fn build_save_delta(
+        &self,
+        baseline: &SettingsBaseline,
+    ) -> Result<SettingsSaveDelta, String> {
+        if let Some(ref err) = baseline.load_error {
+            return Err(format!(
+                "Cannot save because config.json failed to load ({err}). Fix or click Reload first."
+            ));
+        }
+
         let preroll_secs = self
             .preroll_secs
             .trim()
             .parse::<u32>()
             .map_err(|_| "Pre-roll seconds must be a non-negative integer (0..=60)".to_owned())?;
-        let chunk_secs = self
-            .chunk_secs
-            .trim()
-            .parse::<u32>()
-            .map_err(|_| "Chunk seconds must be an integer >= 1".to_owned())?;
+        let chunk_secs = self.chunk_secs.trim().parse::<u32>().map_err(|_| {
+            format!("Chunk seconds must be an integer between 1 and {MAX_CHUNK_SECS}")
+        })?;
         let end_grace_secs = self
             .end_grace_secs
             .trim()
             .parse::<f64>()
             .map_err(|_| "End grace seconds must be a positive number".to_owned())?;
 
+        // Only emit URL changes when the user actually changed the Server URL field (P2-06).
         let url_trimmed = self.server_url.trim();
-        let (server_url, clear_server_url) = if url_trimmed.is_empty() {
-            (None, true)
+        let new_url = if url_trimmed.is_empty() {
+            None
         } else {
-            (Some(url_trimmed.to_owned()), false)
+            Some(url_trimmed.to_owned())
+        };
+        let (server_url, clear_server_url) = if new_url == baseline.disk_server_url {
+            (None, false)
+        } else if let Some(u) = new_url {
+            (Some(u), false)
+        } else {
+            // Only explicitly clear URL if it was previously configured on disk.
+            (None, baseline.disk_server_url.is_some())
         };
 
         let (auth_token, clear_auth_token) = if clear_server_url {
-            (None, false)
+            // Clearing a previously configured server_url automatically clears its token;
+            // reject if the user simultaneously typed a brand new token while clearing the URL.
+            match self.token_action() {
+                TokenEditAction::SetNew(_) => {
+                    return Err(
+                        "Cannot set a new auth token while clearing server_url; enter a Server URL or leave Auth Token blank"
+                            .to_owned(),
+                    );
+                }
+                TokenEditAction::KeepExisting | TokenEditAction::ClearExplicitly => (None, false),
+            }
         } else {
             match self.token_action() {
                 TokenEditAction::KeepExisting => (None, false),
@@ -146,35 +289,82 @@ impl SettingsDraft {
             clear_server_url,
             auth_token,
             clear_auth_token,
-            retain_uploaded: Some(self.retain_uploaded),
-            auto_detect: Some(self.auto_detect),
-            preroll_secs: Some(preroll_secs),
-            end_grace_secs: Some(end_grace_secs),
-            chunk_secs: Some(chunk_secs),
-            audio_codec: Some(self.audio_codec),
+            retain_uploaded: (self.retain_uploaded != baseline.retain_uploaded)
+                .then_some(self.retain_uploaded),
+            auto_detect: (self.auto_detect != baseline.auto_detect).then_some(self.auto_detect),
+            preroll_secs: (preroll_secs != baseline.preroll_secs).then_some(preroll_secs),
+            end_grace_secs: ((end_grace_secs - baseline.end_grace_secs).abs() > 1e-9)
+                .then_some(end_grace_secs),
+            chunk_secs: (chunk_secs != baseline.chunk_secs).then_some(chunk_secs),
+            audio_codec: (self.audio_codec != baseline.audio_codec).then_some(self.audio_codec),
         };
         patch.validate().map_err(|e| e.to_string())?;
 
-        let mut candidate = persisted.clone();
-        candidate.apply_patch(&patch).map_err(|e| e.to_string())?;
-        candidate.use_default_blacklist = self.use_default_blacklist;
-        candidate.custom_blacklist = self.custom_blacklist.clone();
-        candidate.normalize();
-        candidate.validate().map_err(|e| e.to_string())?;
-        Ok(candidate)
+        // Validate current parsed values even when unchanged if baseline was out-of-range,
+        // and enforce the URL-change + reused-token guard immediately inline in the UI.
+        let mut preview = RecorderConfig {
+            server_url: baseline.disk_server_url.clone(),
+            auth_token: baseline
+                .disk_auth_token_configured
+                .then(|| "configured-placeholder".to_owned()),
+            retain_uploaded: baseline.retain_uploaded,
+            auto_detect: baseline.auto_detect,
+            preroll_secs: baseline.preroll_secs,
+            end_grace_secs: baseline.end_grace_secs,
+            chunk_secs: baseline.chunk_secs,
+            audio_codec: baseline.audio_codec,
+            use_default_blacklist: baseline.use_default_blacklist,
+            custom_blacklist: baseline.custom_blacklist.clone(),
+        };
+        preview.apply_patch(&patch).map_err(|e| e.to_string())?;
+
+        let base_set: BTreeSet<String> = baseline.custom_blacklist.iter().cloned().collect();
+        let next_set: BTreeSet<String> = self
+            .custom_blacklist
+            .iter()
+            .map(|s| normalize_process_identifier(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        for app in &next_set {
+            if app.len() > MAX_BLACKLIST_ENTRY_BYTES {
+                return Err(format!(
+                    "Blacklist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+                ));
+            }
+        }
+        let added_apps: Vec<String> = next_set.difference(&base_set).cloned().collect();
+        let removed_apps: Vec<String> = base_set.difference(&next_set).cloned().collect();
+        let use_default_blacklist = (self.use_default_blacklist != baseline.use_default_blacklist)
+            .then_some(self.use_default_blacklist);
+
+        preview.use_default_blacklist = self.use_default_blacklist;
+        preview.custom_blacklist = next_set.into_iter().collect();
+        preview.normalize();
+        preview.validate().map_err(|e| e.to_string())?;
+
+        Ok(SettingsSaveDelta {
+            patch,
+            blacklist: BlacklistDelta {
+                added_apps,
+                removed_apps,
+                use_default_blacklist,
+            },
+            expected_disk_server_url: Some(baseline.disk_server_url.clone()),
+            expected_disk_auth_token_configured: Some(baseline.disk_auth_token_configured),
+        })
     }
 
-    pub fn is_dirty(&self, persisted: &RecorderConfig) -> bool {
-        let baseline = Self::from_config(persisted);
-        self.server_url.trim() != baseline.server_url.trim()
+    pub fn is_dirty(&self, baseline: &SettingsBaseline) -> bool {
+        let base_url = baseline.disk_server_url.as_deref().unwrap_or("");
+        self.server_url.trim() != base_url.trim()
             || !self.auth_token_input.trim().is_empty()
             || self.clear_auth_token
             || self.retain_uploaded != baseline.retain_uploaded
             || self.auto_detect != baseline.auto_detect
             || self.audio_codec != baseline.audio_codec
-            || self.preroll_secs.trim() != baseline.preroll_secs
-            || self.end_grace_secs.trim() != baseline.end_grace_secs
-            || self.chunk_secs.trim() != baseline.chunk_secs
+            || self.preroll_secs.trim() != baseline.preroll_secs.to_string()
+            || self.end_grace_secs.trim() != format_grace_secs(baseline.end_grace_secs)
+            || self.chunk_secs.trim() != baseline.chunk_secs.to_string()
             || self.use_default_blacklist != baseline.use_default_blacklist
             || self.custom_blacklist != baseline.custom_blacklist
     }
@@ -224,6 +414,59 @@ pub enum StatusTone {
     Warning,
 }
 
+/// Structural memoization key for `set_tray(...)` (P1-03).
+/// On Windows, `elapsed_whole_secs` is always `None` so Win32 `HMENU` IDs and callbacks
+/// are NEVER churned while recording (preventing dropped Stop/Quit clicks in open popup menus).
+/// On macOS, `elapsed_whole_secs` changes at most once per second while recording.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayRenderKey {
+    pub state: String,
+    pub active_meeting_app: Option<String>,
+    pub elapsed_whole_secs: Option<u64>,
+    pub outbox_pending: usize,
+    pub outbox_failed: usize,
+    pub background_sealing_count: usize,
+    pub auto_detect: bool,
+    pub settings_open: bool,
+    pub primary_alert_title: Option<String>,
+    pub tray_error: Option<String>,
+}
+
+impl TrayRenderKey {
+    pub fn from_state(
+        status: &RuntimeStatusSnapshot,
+        settings_open: bool,
+        tray_error: Option<&str>,
+        is_windows: bool,
+    ) -> Self {
+        let is_recording = matches!(status.state.as_str(), "recording" | "recovering_tap");
+        let elapsed_whole_secs = if is_recording && !is_windows {
+            let secs = if status.recording_duration_sec.is_finite()
+                && status.recording_duration_sec > 0.0
+            {
+                status.recording_duration_sec.floor() as u64
+            } else {
+                0
+            };
+            Some(secs)
+        } else {
+            None
+        };
+        Self {
+            state: status.state.clone(),
+            active_meeting_app: status.active_meeting_app.clone(),
+            elapsed_whole_secs,
+            outbox_pending: status.outbox_pending,
+            outbox_failed: status.outbox_failed,
+            background_sealing_count: status.background_sealing_count,
+            auto_detect: status.auto_detect,
+            settings_open,
+            primary_alert_title: primary_alert(&status.alerts).map(|a| a.title.clone()),
+            tray_error: tray_error.map(truncate_tray_error),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayPresentation {
     pub is_recording: bool,
@@ -234,6 +477,7 @@ pub struct TrayPresentation {
     pub status_menu_label: String,
     pub outbox_menu_label: String,
     pub alert_menu_label: Option<String>,
+    pub error_menu_label: Option<String>,
     pub badge_text: String,
     pub badge_tone: StatusTone,
 }
@@ -249,6 +493,18 @@ pub fn format_elapsed_mmss(secs: f64) -> String {
     format!("{mins:02}:{rem:02}")
 }
 
+pub fn truncate_tray_error(msg: &str) -> String {
+    let one_line = msg.lines().next().unwrap_or(msg).trim();
+    const MAX_CHARS: usize = 84;
+    if one_line.chars().count() <= MAX_CHARS {
+        one_line.to_owned()
+    } else {
+        let mut out: String = one_line.chars().take(MAX_CHARS - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
 pub fn primary_alert(alerts: &[PlatformAlert]) -> Option<&PlatformAlert> {
     alerts
         .iter()
@@ -258,6 +514,14 @@ pub fn primary_alert(alerts: &[PlatformAlert]) -> Option<&PlatformAlert> {
 
 impl TrayPresentation {
     pub fn from_status(status: &RuntimeStatusSnapshot) -> Self {
+        Self::from_status_for_os(status, cfg!(target_os = "windows"), None)
+    }
+
+    pub fn from_status_for_os(
+        status: &RuntimeStatusSnapshot,
+        is_windows: bool,
+        tray_error: Option<&str>,
+    ) -> Self {
         let state = status.state.as_str();
         let is_recording = matches!(state, "recording" | "recovering_tap");
         let is_standby = state == "standby_preroll";
@@ -265,11 +529,29 @@ impl TrayPresentation {
         let elapsed = format_elapsed_mmss(status.recording_duration_sec);
         let top_alert = primary_alert(&status.alerts);
 
+        // Keep critical alerts visually surfaced even during active recording (P2-12).
         let title_runs = if is_recording {
-            vec![
-                ("● ".to_owned(), Some(TRAY_RED_HEX)),
-                (format!("REC {elapsed}"), None),
-            ]
+            if is_windows {
+                if top_alert.is_some() {
+                    vec![
+                        ("⚠ ".to_owned(), Some(TRAY_AMBER_HEX)),
+                        ("REC".to_owned(), Some(TRAY_RED_HEX)),
+                    ]
+                } else {
+                    vec![("● REC".to_owned(), Some(TRAY_RED_HEX))]
+                }
+            } else if top_alert.is_some() {
+                vec![
+                    ("⚠ ".to_owned(), Some(TRAY_AMBER_HEX)),
+                    ("● ".to_owned(), Some(TRAY_RED_HEX)),
+                    (format!("REC {elapsed}"), None),
+                ]
+            } else {
+                vec![
+                    ("● ".to_owned(), Some(TRAY_RED_HEX)),
+                    (format!("REC {elapsed}"), None),
+                ]
+            }
         } else if is_sealing {
             vec![("heard · Sealing".to_owned(), None)]
         } else if top_alert.is_some() {
@@ -283,15 +565,25 @@ impl TrayPresentation {
             vec![("heard".to_owned(), None)]
         };
 
+        // On Windows, omit ticking MM:SS from tray menu/tooltip so Win32 HMENU stays stable (P1-03).
         let status_menu_label = if is_recording {
             let rec_prefix = if state == "recovering_tap" {
                 "Recovering"
             } else {
                 "REC"
             };
-            match status.active_meeting_app.as_deref() {
-                Some(app) if !app.is_empty() => format!("Status: ● {rec_prefix} {elapsed} · {app}"),
-                _ => format!("Status: ● {rec_prefix} {elapsed}"),
+            if is_windows {
+                match status.active_meeting_app.as_deref() {
+                    Some(app) if !app.is_empty() => format!("Status: ● {rec_prefix} · {app}"),
+                    _ => format!("Status: ● {rec_prefix}"),
+                }
+            } else {
+                match status.active_meeting_app.as_deref() {
+                    Some(app) if !app.is_empty() => {
+                        format!("Status: ● {rec_prefix} {elapsed} · {app}")
+                    }
+                    _ => format!("Status: ● {rec_prefix} {elapsed}"),
+                }
             }
         } else if is_standby {
             "Status: Standby (Auto-Detect)".to_owned()
@@ -314,20 +606,30 @@ impl TrayPresentation {
         };
 
         let alert_menu_label = top_alert.map(|a| format!("⚠ {}", a.title));
+        let error_menu_label =
+            tray_error.map(|e| format!("⚠ Last Error: {}", truncate_tray_error(e)));
 
-        let mut tooltip_parts = vec![format!("heard — {}", status_menu_label.trim_start_matches("Status: "))];
+        let mut tooltip_parts = vec![format!(
+            "heard — {}",
+            status_menu_label.trim_start_matches("Status: ")
+        )];
         tooltip_parts.push(outbox_menu_label.clone());
         if let Some(alert) = top_alert {
             tooltip_parts.push(format!("Warning: {}", alert.title));
         }
         let tooltip = tooltip_parts.join(" | ");
 
+        // Settings header badge always shows live elapsed MM:SS on all OSes (inside Settings UI).
         let (badge_text, badge_tone) = if is_recording {
             let label = match status.active_meeting_app.as_deref() {
                 Some(app) if !app.is_empty() => format!("● REC {elapsed} · {app}"),
                 _ => format!("● REC {elapsed}"),
             };
-            (label, StatusTone::Recording)
+            if top_alert.is_some() {
+                (format!("⚠ {label}"), StatusTone::Warning)
+            } else {
+                (label, StatusTone::Recording)
+            }
         } else if top_alert.is_some() {
             ("⚠ Attention Needed".to_owned(), StatusTone::Warning)
         } else if is_standby {
@@ -347,6 +649,7 @@ impl TrayPresentation {
             status_menu_label,
             outbox_menu_label,
             alert_menu_label,
+            error_menu_label,
             badge_text,
             badge_tone,
         }
@@ -366,7 +669,27 @@ mod tests {
     }
 
     #[test]
-    fn settings_draft_preserves_existing_token_when_untouched() {
+    fn settings_draft_debug_and_token_action_debug_redact_secrets() {
+        let mut draft = SettingsDraft::from_config(&RecorderConfig::default());
+        draft.auth_token_input = "super-secret-desktop-tok-999".to_owned();
+        let dbg_draft = format!("{draft:?}");
+        assert!(
+            !dbg_draft.contains("super-secret-desktop-tok-999"),
+            "SettingsDraft Debug leaked token: {dbg_draft}"
+        );
+        assert!(dbg_draft.contains("<redacted>"));
+
+        let action = draft.token_action();
+        let dbg_action = format!("{action:?}");
+        assert!(
+            !dbg_action.contains("super-secret-desktop-tok-999"),
+            "TokenEditAction Debug leaked token: {dbg_action}"
+        );
+        assert!(dbg_action.contains("<redacted>"));
+    }
+
+    #[test]
+    fn settings_draft_builds_minimal_delta_preserving_untouched_credentials() {
         let persisted = RecorderConfig {
             server_url: Some("https://heard.example.com".to_owned()),
             auth_token: Some("secret-token-123".to_owned()),
@@ -376,19 +699,62 @@ mod tests {
             ..RecorderConfig::default()
         };
 
+        let baseline = SettingsBaseline::from_config(&persisted);
         let mut draft = SettingsDraft::from_config(&persisted);
         assert!(draft.auth_token_configured);
         assert_eq!(draft.token_action(), TokenEditAction::KeepExisting);
-        assert!(!draft.is_dirty(&persisted));
+        assert!(!draft.is_dirty(&baseline));
 
         draft.audio_codec = AudioCodec::OggOpus;
         draft.retain_uploaded = true;
-        assert!(draft.is_dirty(&persisted));
+        assert!(draft.is_dirty(&baseline));
 
-        let built = draft.build_validated_config(&persisted).unwrap();
-        assert_eq!(built.auth_token.as_deref(), Some("secret-token-123"));
-        assert_eq!(built.audio_codec, AudioCodec::OggOpus);
-        assert!(built.retain_uploaded);
+        let delta = draft.build_save_delta(&baseline).unwrap();
+        assert_eq!(delta.patch.server_url, None);
+        assert!(!delta.patch.clear_server_url);
+        assert_eq!(delta.patch.auth_token, None);
+        assert!(!delta.patch.clear_auth_token);
+        assert_eq!(delta.patch.audio_codec, Some(AudioCodec::OggOpus));
+        assert_eq!(delta.patch.retain_uploaded, Some(true));
+        assert_eq!(delta.patch.chunk_secs, None);
+    }
+
+    #[test]
+    fn empty_server_url_when_already_unset_preserves_untouched_token_and_allows_new_token() {
+        // P2-06: server_url is unset on disk, auth_token already configured (or user enters new token).
+        let persisted = RecorderConfig {
+            server_url: None,
+            auth_token: Some("pre-existing-token".to_owned()),
+            ..RecorderConfig::default()
+        };
+        let baseline = SettingsBaseline::from_config(&persisted);
+
+        // Editing unrelated field while server_url stays empty must NOT emit clear_server_url!
+        let mut draft = SettingsDraft::from_config(&persisted);
+        draft.retain_uploaded = true;
+        let delta = draft.build_save_delta(&baseline).unwrap();
+        assert!(!delta.patch.clear_server_url);
+        assert!(!delta.patch.clear_auth_token);
+        assert_eq!(delta.patch.auth_token, None);
+
+        // Entering a new token while server_url is unset must NOT be silently dropped!
+        let mut token_only = SettingsDraft::from_config(&RecorderConfig::default());
+        let empty_base = SettingsBaseline::from_config(&RecorderConfig::default());
+        token_only.auth_token_input = "new-staged-token".to_owned();
+        let tok_delta = token_only.build_save_delta(&empty_base).unwrap();
+        assert!(!tok_delta.patch.clear_server_url);
+        assert_eq!(
+            tok_delta.patch.auth_token.as_deref(),
+            Some("new-staged-token")
+        );
+    }
+
+    #[test]
+    fn load_error_baseline_refuses_save_so_corrupt_config_is_not_overwritten() {
+        let (baseline, draft) =
+            SettingsBaseline::from_load_result(Err(anyhow::anyhow!("invalid JSON at line 2")));
+        let err = draft.build_save_delta(&baseline).unwrap_err();
+        assert!(err.contains("failed to load"), "unexpected error: {err}");
     }
 
     #[test]
@@ -398,6 +764,7 @@ mod tests {
             auth_token: Some("old-token".to_owned()),
             ..RecorderConfig::default()
         };
+        let baseline = SettingsBaseline::from_config(&persisted);
 
         let mut replace_draft = SettingsDraft::from_config(&persisted);
         replace_draft.auth_token_input = "  new-token-456  ".to_owned();
@@ -405,14 +772,15 @@ mod tests {
             replace_draft.token_action(),
             TokenEditAction::SetNew("new-token-456".to_owned())
         );
-        let replaced = replace_draft.build_validated_config(&persisted).unwrap();
-        assert_eq!(replaced.auth_token.as_deref(), Some("new-token-456"));
+        let replaced = replace_draft.build_save_delta(&baseline).unwrap();
+        assert_eq!(replaced.patch.auth_token.as_deref(), Some("new-token-456"));
 
         let mut clear_draft = SettingsDraft::from_config(&persisted);
         clear_draft.clear_auth_token = true;
         assert_eq!(clear_draft.token_action(), TokenEditAction::ClearExplicitly);
-        let cleared = clear_draft.build_validated_config(&persisted).unwrap();
-        assert_eq!(cleared.auth_token, None);
+        let cleared = clear_draft.build_save_delta(&baseline).unwrap();
+        assert!(cleared.patch.clear_auth_token);
+        assert_eq!(cleared.patch.auth_token, None);
     }
 
     #[test]
@@ -422,36 +790,51 @@ mod tests {
             auth_token: Some("old-secret".to_owned()),
             ..RecorderConfig::default()
         };
+        let baseline = SettingsBaseline::from_config(&persisted);
 
         let mut draft = SettingsDraft::from_config(&persisted);
         draft.server_url = "https://new.example.com".to_owned();
-        assert!(draft.build_validated_config(&persisted).is_err());
+        assert!(draft.build_save_delta(&baseline).is_err());
 
         draft.clear_auth_token = true;
-        let ok = draft.build_validated_config(&persisted).unwrap();
-        assert_eq!(ok.server_url.as_deref(), Some("https://new.example.com"));
-        assert_eq!(ok.auth_token, None);
+        let ok = draft.build_save_delta(&baseline).unwrap();
+        assert_eq!(
+            ok.patch.server_url.as_deref(),
+            Some("https://new.example.com")
+        );
+        assert!(ok.patch.clear_auth_token);
     }
 
     #[test]
-    fn settings_draft_validates_numeric_and_url_bounds() {
+    fn settings_draft_validates_numeric_url_chunk_upper_bound_and_blacklist_length() {
         let persisted = RecorderConfig::default();
+        let baseline = SettingsBaseline::from_config(&persisted);
 
         let mut bad_url = SettingsDraft::from_config(&persisted);
         bad_url.server_url = "ftp://invalid.host".to_owned();
-        assert!(bad_url.build_validated_config(&persisted).is_err());
+        assert!(bad_url.build_save_delta(&baseline).is_err());
 
         let mut bad_preroll = SettingsDraft::from_config(&persisted);
         bad_preroll.preroll_secs = "999".to_owned();
-        assert!(bad_preroll.build_validated_config(&persisted).is_err());
+        assert!(bad_preroll.build_save_delta(&baseline).is_err());
 
-        let mut bad_chunk = SettingsDraft::from_config(&persisted);
-        bad_chunk.chunk_secs = "0".to_owned();
-        assert!(bad_chunk.build_validated_config(&persisted).is_err());
+        let mut bad_chunk_zero = SettingsDraft::from_config(&persisted);
+        bad_chunk_zero.chunk_secs = "0".to_owned();
+        assert!(bad_chunk_zero.build_save_delta(&baseline).is_err());
+
+        // P2-21: WAV 4 GiB header limit rejects huge chunk_secs (e.g. 86400s).
+        let mut bad_chunk_huge = SettingsDraft::from_config(&persisted);
+        bad_chunk_huge.chunk_secs = "86400".to_owned();
+        assert!(bad_chunk_huge.build_save_delta(&baseline).is_err());
 
         let mut bad_grace = SettingsDraft::from_config(&persisted);
         bad_grace.end_grace_secs = "-5".to_owned();
-        assert!(bad_grace.build_validated_config(&persisted).is_err());
+        assert!(bad_grace.build_save_delta(&baseline).is_err());
+
+        // P3-26: Oversized blacklist entry rejected inline.
+        let mut bad_bl = SettingsDraft::from_config(&persisted);
+        bad_bl.blacklist_input = "a".repeat(MAX_BLACKLIST_ENTRY_BYTES + 1);
+        assert!(bad_bl.add_blacklist_entry().is_err());
     }
 
     #[test]
@@ -492,9 +875,84 @@ mod tests {
     }
 
     #[test]
+    fn windows_tray_key_and_presentation_stay_stable_across_recording_timer_ticks() {
+        // P1-03 regression test: recording ticks must NOT rebuild Win32 tray HMENU!
+        let mut status = sample_status();
+        status.state = "recording".to_owned();
+        status.active_meeting_app = Some("zoom.exe".to_owned());
+        status.recording_duration_sec = 1.25;
+
+        let key_t1 = TrayRenderKey::from_state(&status, false, None, true);
+        let pres_t1 = TrayPresentation::from_status_for_os(&status, true, None);
+
+        status.recording_duration_sec = 75.75;
+        let key_t2 = TrayRenderKey::from_state(&status, false, None, true);
+        let pres_t2 = TrayPresentation::from_status_for_os(&status, true, None);
+
+        assert_eq!(
+            key_t1, key_t2,
+            "Windows TrayRenderKey must stay identical across recording timer ticks"
+        );
+        assert_eq!(pres_t1.status_menu_label, "Status: ● REC · zoom.exe");
+        assert_eq!(pres_t1.status_menu_label, pres_t2.status_menu_label);
+        assert_eq!(pres_t1.tooltip, pres_t2.tooltip);
+        // Inside Settings UI, badge still reflects live elapsed seconds.
+        assert_eq!(pres_t1.badge_text, "● REC 00:01 · zoom.exe");
+        assert_eq!(pres_t2.badge_text, "● REC 01:15 · zoom.exe");
+    }
+
+    #[test]
+    fn macos_tray_key_updates_at_whole_second_granularity_not_250ms_subticks() {
+        let mut status = sample_status();
+        status.state = "recording".to_owned();
+        status.recording_duration_sec = 10.10;
+        let k1 = TrayRenderKey::from_state(&status, false, None, false);
+
+        status.recording_duration_sec = 10.85;
+        let k2 = TrayRenderKey::from_state(&status, false, None, false);
+        assert_eq!(k1, k2, "sub-second ticks should not trigger set_tray");
+
+        status.recording_duration_sec = 11.05;
+        let k3 = TrayRenderKey::from_state(&status, false, None, false);
+        assert_ne!(k1, k3, "whole-second tick updates macOS menu bar timer");
+    }
+
+    #[test]
+    fn tray_presentation_keeps_critical_alert_visible_while_recording_and_surfaces_tray_errors() {
+        let mut status = sample_status();
+        status.state = "recording".to_owned();
+        status.active_meeting_app = Some("teams".to_owned());
+        status.recording_duration_sec = 42.0;
+        status.alerts.push(PlatformAlert {
+            kind: PlatformAlertKind::WindowsExtremeLoopbackConflict,
+            title: "Windows Audio Loopback Conflict".to_owned(),
+            message: "Switch to web meeting client".to_owned(),
+            silent_secs: Some(6),
+        });
+
+        // P2-12 + P2-14
+        let pres = TrayPresentation::from_status_for_os(
+            &status,
+            false,
+            Some("Start failed: mic busy\nstack detail"),
+        );
+        assert_eq!(pres.badge_tone, StatusTone::Warning);
+        assert!(pres.badge_text.starts_with("⚠ ● REC 00:42"));
+        assert_eq!(
+            pres.alert_menu_label.as_deref(),
+            Some("⚠ Windows Audio Loopback Conflict")
+        );
+        assert_eq!(
+            pres.error_menu_label.as_deref(),
+            Some("⚠ Last Error: Start failed: mic busy")
+        );
+        assert!(pres.title_runs.iter().any(|(t, _)| t.contains('⚠')));
+    }
+
+    #[test]
     fn tray_presentation_formats_idle_standby_recording_and_windows_conflict_alert() {
         let mut status = sample_status();
-        let idle = TrayPresentation::from_status(&status);
+        let idle = TrayPresentation::from_status_for_os(&status, false, None);
         assert!(!idle.is_recording);
         assert_eq!(idle.title_runs, vec![("heard".to_owned(), None)]);
         assert_eq!(idle.status_menu_label, "Status: Idle");
@@ -502,7 +960,7 @@ mod tests {
         assert_eq!(idle.alert_menu_label, None);
 
         status.state = "standby_preroll".to_owned();
-        let standby = TrayPresentation::from_status(&status);
+        let standby = TrayPresentation::from_status_for_os(&status, false, None);
         assert!(standby.is_standby);
         assert_eq!(
             standby.title_runs,
@@ -515,7 +973,7 @@ mod tests {
         status.recording_duration_sec = 75.9;
         status.outbox_pending = 2;
         status.outbox_failed = 1;
-        let rec = TrayPresentation::from_status(&status);
+        let rec = TrayPresentation::from_status_for_os(&status, false, None);
         assert!(rec.is_recording);
         assert_eq!(
             rec.title_runs,
@@ -534,7 +992,7 @@ mod tests {
             message: "Switch to web meeting client".to_owned(),
             silent_secs: Some(6),
         });
-        let alerted = TrayPresentation::from_status(&status);
+        let alerted = TrayPresentation::from_status_for_os(&status, false, None);
         assert_eq!(
             alerted.alert_menu_label.as_deref(),
             Some("⚠ Windows Audio Loopback Conflict")
@@ -560,17 +1018,18 @@ mod tests {
     }
 
     #[test]
-    fn settings_draft_clearing_server_url_clears_existing_token() {
+    fn settings_draft_clearing_configured_server_url_emits_clear_server_url() {
         let persisted = RecorderConfig {
             server_url: Some("https://heard.example.com".to_owned()),
             auth_token: Some("tok-existing".to_owned()),
             ..RecorderConfig::default()
         };
+        let baseline = SettingsBaseline::from_config(&persisted);
         let mut draft = SettingsDraft::from_config(&persisted);
         draft.server_url = "   ".to_owned();
-        let next = draft.build_validated_config(&persisted).unwrap();
-        assert_eq!(next.server_url, None);
-        assert_eq!(next.auth_token, None);
+        let delta = draft.build_save_delta(&baseline).unwrap();
+        assert!(delta.patch.clear_server_url);
+        assert_eq!(delta.patch.server_url, None);
     }
 
     #[test]
@@ -579,7 +1038,7 @@ mod tests {
         status.state = "recovering_tap".to_owned();
         status.active_meeting_app = Some("feishu".to_owned());
         status.recording_duration_sec = 42.0;
-        let recovering = TrayPresentation::from_status(&status);
+        let recovering = TrayPresentation::from_status_for_os(&status, false, None);
         assert!(recovering.is_recording);
         assert_eq!(
             recovering.status_menu_label,
@@ -589,7 +1048,7 @@ mod tests {
         status.state = "sealing".to_owned();
         status.background_sealing_count = 1;
         status.outbox_pending = 3;
-        let sealing = TrayPresentation::from_status(&status);
+        let sealing = TrayPresentation::from_status_for_os(&status, false, None);
         assert!(sealing.is_sealing);
         assert_eq!(
             sealing.title_runs,
@@ -609,16 +1068,12 @@ mod tests {
 
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "heard-desktop-runtime-roundtrip-{}-{id}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("hd-rt-{}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
         let runtime = RecorderRuntime::spawn(RuntimeStartupArgs::new(dir.clone())).unwrap();
-        let persisted = RecorderConfig::load(&dir).unwrap();
-        let mut draft = SettingsDraft::from_config(&persisted);
+        let (baseline, mut draft) = SettingsBaseline::from_load_result(RecorderConfig::load(&dir));
         draft.server_url = "http://127.0.0.1:19876".to_owned();
         draft.auth_token_input = "desktop-secret-token".to_owned();
         draft.audio_codec = AudioCodec::OggOpus;
@@ -627,8 +1082,8 @@ mod tests {
         draft.blacklist_input = "com.spotify.client".to_owned();
         draft.add_blacklist_entry().unwrap();
 
-        let validated = draft.build_validated_config(&persisted).unwrap();
-        let saved_snap = runtime.save_and_reload_config(validated).unwrap();
+        let delta = draft.build_save_delta(&baseline).unwrap();
+        let saved_snap = runtime.apply_settings_delta(delta).unwrap();
         assert_eq!(saved_snap.audio_codec, AudioCodec::OggOpus);
         assert!(saved_snap.auth_token_configured);
         assert!(saved_snap.retain_uploaded);
@@ -636,8 +1091,8 @@ mod tests {
         assert_eq!(saved_snap.custom_blacklist, vec!["com.spotify.client"]);
 
         // Reopen draft from disk: token stays configured and untouched save preserves it.
-        let reloaded_disk = RecorderConfig::load(&dir).unwrap();
-        let mut reopened = SettingsDraft::from_config(&reloaded_disk);
+        let (baseline2, mut reopened) =
+            SettingsBaseline::from_load_result(RecorderConfig::load(&dir));
         assert!(reopened.auth_token_configured);
         assert_eq!(reopened.server_url, "http://127.0.0.1:19876");
         assert_eq!(reopened.audio_codec, AudioCodec::OggOpus);
@@ -646,12 +1101,14 @@ mod tests {
         assert_eq!(reopened.custom_blacklist, vec!["com.spotify.client"]);
 
         reopened.chunk_secs = "60".to_owned();
-        let second_cfg = reopened.build_validated_config(&reloaded_disk).unwrap();
+        let delta2 = reopened.build_save_delta(&baseline2).unwrap();
+        runtime.apply_settings_delta(delta2).unwrap();
+        let disk_after = RecorderConfig::load(&dir).unwrap();
         assert_eq!(
-            second_cfg.auth_token.as_deref(),
+            disk_after.auth_token.as_deref(),
             Some("desktop-secret-token")
         );
-        runtime.save_and_reload_config(second_cfg).unwrap();
+        assert_eq!(disk_after.chunk_secs, 60);
 
         let live_status = runtime.status_snapshot();
         assert!(live_status.server_configured);

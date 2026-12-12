@@ -1,34 +1,40 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use heard_desktop::model::{
-    QuickStartDraft, SettingsDraft, StatusTone, TrayPresentation, primary_alert,
+    QuickStartDraft, SettingsBaseline, SettingsDraft, StatusTone, TrayPresentation, TrayRenderKey,
+    primary_alert,
 };
 use heard_desktop::platform::{SystemSettingsPane, open_directory, open_system_settings};
 use heard_recorder::cli::{AudioCodec, RecorderConfig};
 use heard_recorder::current_rss_mb;
 use heard_recorder::meta::default_data_dir;
 use heard_recorder::runtime::{
-    RecorderRuntime, RecorderRuntimeHandle, RuntimeStartupArgs, RuntimeStatusSnapshot,
+    PlatformAlertKind, RecorderRuntime, RecorderRuntimeHandle, RuntimeStartupArgs,
+    RuntimeStatusSnapshot, install_termination_handler,
 };
 use nsh_base::{button, switch, theme};
 use nsh_core::color::rgb;
-use nsh_core::desktop::TrayTitleRun;
+use nsh_core::desktop::{TrayTitleRun, WindowAttributes};
 use nsh_core::element::desktop::{
-    MenuItem, Window, quit as nsh_quit, set_tray, tray, window as app_window,
+    MenuItem, Window, current_window, on_quit_request, on_reopen, quit as nsh_quit, set_tray, tray,
+    window as app_window,
 };
-use nsh_core::element::{Input, on_host_event};
+use nsh_core::element::{Input, on_host_event, show_notification};
 use nsh_core::geometry::{px, size};
+use nsh_core::notifications::Notification;
 use nsh_core::prelude::*;
 use nsh_engine::{HostChannel, JsonValue};
+use std::cell::RefCell;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
-#[cfg(unix)]
-use heard_desktop::harness::{HarnessTelemetry, spawn_harness_socket};
+#[cfg(all(unix, debug_assertions, feature = "test-harness"))]
+use heard_desktop::harness::{HarnessGuard, HarnessTelemetry, spawn_harness_socket};
 #[cfg(target_os = "macos")]
 use nsh_platform_macos as platform;
 #[cfg(target_os = "windows")]
@@ -43,7 +49,7 @@ struct AppGlobals {
     host: HostChannel,
     open_settings_on_launch: bool,
     shutting_down: AtomicBool,
-    #[cfg(unix)]
+    #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
     telemetry: Arc<HarnessTelemetry>,
 }
 
@@ -67,9 +73,15 @@ fn trigger_clean_quit(g: &Arc<AppGlobals>) {
         });
 }
 
-fn emit_feedback(host: &HostChannel, is_error: bool, message: impl Into<String>) {
+fn emit_feedback(
+    host: &HostChannel,
+    is_error: bool,
+    from_tray: bool,
+    message: impl Into<String>,
+) {
     let payload = serde_json::json!({
         "is_error": is_error,
+        "from_tray": from_tray,
         "message": message.into(),
     });
     if let Ok(json_val) = serde_json::from_value::<JsonValue>(payload) {
@@ -77,11 +89,37 @@ fn emit_feedback(host: &HostChannel, is_error: bool, message: impl Into<String>)
     }
 }
 
-fn emit_config_reloaded(host: &HostChannel) {
-    let _ = host.send(
-        "desktop_cmd",
-        JsonValue::String("refresh_draft_from_disk".to_owned()),
-    );
+fn emit_save_done(host: &HostChannel, submitted_revision: u64) {
+    let payload = serde_json::json!({ "submitted_revision": submitted_revision });
+    if let Ok(json_val) = serde_json::from_value::<JsonValue>(payload) {
+        let _ = host.send("save_done", json_val);
+    }
+}
+
+fn emit_sync_auto_detect(host: &HostChannel, enabled: bool) {
+    let payload = serde_json::json!({ "auto_detect": enabled });
+    if let Ok(json_val) = serde_json::from_value::<JsonValue>(payload) {
+        let _ = host.send("sync_auto_detect", json_val);
+    }
+}
+
+fn hide_on_close_attrs() -> WindowAttributes {
+    let mut attrs = WindowAttributes::default();
+    attrs.close_on_press = Some(false);
+    attrs
+}
+
+fn emit_clear_quick_draft(host: &HostChannel, target: &'static str) {
+    let _ = host.send("clear_quick_draft", JsonValue::String(target.to_owned()));
+}
+
+fn update_draft(
+    draft_sig: Signal<SettingsDraft>,
+    draft_revision: Signal<u64>,
+    f: impl FnOnce(&mut SettingsDraft),
+) {
+    draft_sig.update(f);
+    draft_revision.update(|r| *r = r.wrapping_add(1));
 }
 
 fn styled_input(
@@ -165,33 +203,86 @@ fn secondary_button(
 pub fn HeardDesktopApp() -> impl IntoElement {
     let g = Arc::clone(globals());
     let initial_status = g.runtime.status_snapshot();
-    let initial_cfg = RecorderConfig::load(&g.data_dir).unwrap_or_default();
+    let (initial_baseline, initial_draft) =
+        SettingsBaseline::from_load_result(RecorderConfig::load(&g.data_dir));
 
     let status_sig = signal(initial_status);
-    let settings_open = signal(g.open_settings_on_launch);
-    let quick_start_open = signal(false);
+    // Lazy single-instance window reuse (P2-09):
+    // `*_mounted` starts false (0 NSWindows before first open) and stays true once created;
+    // `*_visible` drives show()/focus() vs hide() on the single reused native window.
+    let settings_mounted = signal(g.open_settings_on_launch);
+    let settings_visible = signal(g.open_settings_on_launch);
+    let settings_focus_tick = signal(0u64);
+    let quick_mounted = signal(false);
+    let quick_visible = signal(false);
+    let quick_focus_tick = signal(0u64);
     let advanced_open = signal(false);
 
-    // Editable settings form signals
-    let persisted_cfg_sig = signal(initial_cfg.clone());
-    let draft_sig = signal(SettingsDraft::from_config(&initial_cfg));
-    let quick_draft_sig = signal(QuickStartDraft::default());
+    // Editable settings form signals + revision counter for safe async save (P1-01, P2-07).
+    let baseline_sig = signal(initial_baseline);
+    let draft_sig = signal(initial_draft);
+    let draft_revision = signal(0u64);
+
+    // Separate drafts for Quick-Start dialog vs Settings quick-recording bar (P2-08).
+    let quick_dialog_draft_sig = signal(QuickStartDraft::default());
+    let settings_quick_draft_sig = signal(QuickStartDraft::default());
+
     let feedback_msg = signal("Ready".to_owned());
     let feedback_is_error = signal(false);
+    let last_tray_error = signal(None::<String>);
 
-    #[cfg(unix)]
+    let open_or_focus_settings = {
+        let g_open = Arc::clone(&g);
+        move |force_reload: bool| {
+            let currently_visible = settings_visible.get_untracked();
+            let currently_dirty = draft_sig
+                .get_untracked()
+                .is_dirty(&baseline_sig.get_untracked());
+            if force_reload || (!currently_visible && !currently_dirty) {
+                let (base, draft) =
+                    SettingsBaseline::from_load_result(RecorderConfig::load(&g_open.data_dir));
+                baseline_sig.set(base);
+                draft_sig.set(draft);
+                draft_revision.update(|r| *r = r.wrapping_add(1));
+            }
+            status_sig.set(g_open.runtime.status_snapshot());
+            // Do NOT overwrite an unread error message with "Ready" (P2-14).
+            if !feedback_is_error.get_untracked() {
+                feedback_msg.set("Ready".to_owned());
+            }
+            settings_mounted.set(true);
+            settings_visible.set(true);
+            settings_focus_tick.update(|n| *n = n.wrapping_add(1));
+        }
+    };
+
+    // Intercept OS quit requests (macOS Cmd+Q, Windows WM_QUERYENDSESSION) for clean teardown (P2-17).
+    {
+        let g_qr = Arc::clone(&g);
+        on_quit_request(move || {
+            trigger_clean_quit(&g_qr);
+        });
+    }
+    {
+        let open_reopen = open_or_focus_settings.clone();
+        on_reopen(move || {
+            open_reopen(false);
+        });
+    }
+
+    #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
     {
         let tel_win = Arc::clone(&g.telemetry);
         effect(move || {
             tel_win
                 .window_open
-                .store(settings_open.get(), Ordering::Release);
+                .store(settings_visible.get(), Ordering::Release);
         });
         let tel_qs = Arc::clone(&g.telemetry);
         effect(move || {
             tel_qs
                 .quick_start_open
-                .store(quick_start_open.get(), Ordering::Release);
+                .store(quick_visible.get(), Ordering::Release);
         });
     }
 
@@ -204,97 +295,131 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         }
     });
 
-    // Receive async action feedback messages from background worker threads.
+    // Fire a native OS notification once when a critical platform alert appears (P2-12).
+    {
+        let last_notified_alert: Rc<RefCell<Option<PlatformAlertKind>>> = Rc::new(RefCell::new(None));
+        effect(move || {
+            let status = status_sig.get();
+            let current = primary_alert(&status.alerts).cloned();
+            let mut prev = last_notified_alert.borrow_mut();
+            match current {
+                Some(alert) => {
+                    if prev.as_ref() != Some(&alert.kind) {
+                        *prev = Some(alert.kind);
+                        drop(show_notification(Notification::new(
+                            "heard-platform-alert",
+                            alert.title,
+                            alert.message,
+                        )));
+                    }
+                }
+                None => {
+                    *prev = None;
+                }
+            }
+        });
+    }
+
+    // Receive async action feedback messages from background worker threads (P2-14).
     on_host_event("ui_feedback", move |val| {
         if let Ok(json_val) = serde_json::to_value(val) {
             let is_err = json_val
                 .get("is_error")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let from_tray = json_val
+                .get("from_tray")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             if let Some(msg) = json_val.get("message").and_then(|v| v.as_str()) {
                 feedback_is_error.set(is_err);
                 feedback_msg.set(msg.to_owned());
+                if is_err && from_tray {
+                    last_tray_error.set(Some(msg.to_owned()));
+                    drop(show_notification(Notification::new(
+                        "heard-tray-error",
+                        "Heard Recorder Error",
+                        msg,
+                    )));
+                } else if !is_err && from_tray {
+                    last_tray_error.set(None);
+                }
             }
         }
     });
 
-    // Receive control commands (from harness socket or clean-quit completion).
+    // Targeted sync when tray Auto-Detect toggles — never wipes unrelated unsaved edits (P2-07).
+    on_host_event("sync_auto_detect", move |val| {
+        if let Ok(json_val) = serde_json::to_value(val)
+            && let Some(enabled) = json_val.get("auto_detect").and_then(|v| v.as_bool())
+        {
+            baseline_sig.update(|b| b.auto_detect = enabled);
+            draft_sig.update(|d| d.auto_detect = enabled);
+        }
+    });
+
+    // Safe post-save reload: only reset draft if user hasn't typed newer edits in flight (P2-07).
+    {
+        let g_sd = Arc::clone(&g);
+        on_host_event("save_done", move |val| {
+            let submitted_rev = serde_json::to_value(val)
+                .ok()
+                .and_then(|v| v.get("submitted_revision").and_then(|r| r.as_u64()));
+            let (new_base, new_draft) =
+                SettingsBaseline::from_load_result(RecorderConfig::load(&g_sd.data_dir));
+            baseline_sig.set(new_base);
+            if submitted_rev == Some(draft_revision.get_untracked()) {
+                draft_sig.set(new_draft);
+            }
+        });
+    }
+
+    // Clear only the quick-start draft whose start succeeded (P2-08).
+    on_host_event("clear_quick_draft", move |val| {
+        if let Some(target) = val.as_str() {
+            match target {
+                "dialog" => quick_dialog_draft_sig.set(QuickStartDraft::default()),
+                "settings" => settings_quick_draft_sig.set(QuickStartDraft::default()),
+                _ => {}
+            }
+        }
+    });
+
+    // Receive internal desktop control commands (clean-quit completion + debug harness when enabled).
     {
         let g_cmd = Arc::clone(&g);
+        #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
+        let open_for_cmd = open_or_focus_settings.clone();
         on_host_event("desktop_cmd", move |val| {
             if let Some(cmd) = val.as_str() {
                 match cmd {
-                    "open_settings" => {
-                        let cfg = RecorderConfig::load(&g_cmd.data_dir).unwrap_or_default();
-                        persisted_cfg_sig.set(cfg.clone());
-                        draft_sig.set(SettingsDraft::from_config(&cfg));
-                        status_sig.set(g_cmd.runtime.status_snapshot());
-                        feedback_is_error.set(false);
-                        feedback_msg.set("Ready".to_owned());
-                        settings_open.set(true);
-                    }
-                    "close_settings" => {
-                        settings_open.set(false);
-                    }
-                    "open_quick_start" => {
-                        quick_draft_sig.set(QuickStartDraft::default());
-                        quick_start_open.set(true);
-                    }
-                    "close_quick_start" => {
-                        quick_start_open.set(false);
-                    }
-                    "toggle_advanced" => {
-                        advanced_open.set(!advanced_open.get());
-                    }
-                    "ui_save_codec_opus" => {
-                        draft_sig.update(|d| {
-                            d.audio_codec = AudioCodec::OggOpus;
-                        });
-                        let persisted = persisted_cfg_sig.get();
-                        let current_draft = draft_sig.get();
-                        match current_draft.build_validated_config(&persisted) {
-                            Ok(validated) => {
-                                let runtime = g_cmd.runtime.clone();
-                                let host = g_cmd.host.clone();
-                                let _ = thread::spawn(move || {
-                                    match runtime.save_and_reload_config(validated) {
-                                        Ok(snap) => {
-                                            emit_config_reloaded(&host);
-                                            emit_feedback(
-                                                &host,
-                                                false,
-                                                format!(
-                                                    "Saved & reloaded (codec={}, auto_detect={})",
-                                                    snap.audio_codec, snap.auto_detect
-                                                ),
-                                            );
-                                        }
-                                        Err(err) => {
-                                            emit_feedback(
-                                                &host,
-                                                true,
-                                                format!("Save failed: {err:#}"),
-                                            );
-                                        }
-                                    }
-                                });
-                            }
-                            Err(err_msg) => {
-                                feedback_is_error.set(true);
-                                feedback_msg.set(err_msg);
-                            }
-                        }
-                    }
-                    "refresh_draft_from_disk" => {
-                        let cfg = RecorderConfig::load(&g_cmd.data_dir).unwrap_or_default();
-                        persisted_cfg_sig.set(cfg.clone());
-                        draft_sig.set(SettingsDraft::from_config(&cfg));
-                    }
                     "quit" => {
                         trigger_clean_quit(&g_cmd);
                     }
                     "final_quit" => {
                         nsh_quit();
+                    }
+                    #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
+                    "open_settings" => {
+                        open_for_cmd(false);
+                    }
+                    #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
+                    "close_settings" => {
+                        settings_visible.set(false);
+                    }
+                    #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
+                    "open_quick_start" => {
+                        quick_mounted.set(true);
+                        quick_visible.set(true);
+                        quick_focus_tick.update(|n| *n = n.wrapping_add(1));
+                    }
+                    #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
+                    "close_quick_start" => {
+                        quick_visible.set(false);
+                    }
+                    #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
+                    "toggle_advanced" => {
+                        advanced_open.set(!advanced_open.get());
                     }
                     _ => {}
                 }
@@ -302,13 +427,25 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         });
     }
 
-    // Reactive Menu Bar / System Tray.
+    // Reactive Menu Bar / System Tray with structural memoization (P1-03).
     {
         let g_tray = Arc::clone(&g);
+        let open_for_tray = open_or_focus_settings.clone();
+        let last_tray_key: Rc<RefCell<Option<TrayRenderKey>>> = Rc::new(RefCell::new(None));
+        let is_windows = cfg!(target_os = "windows");
+
         effect(move || {
             let status = status_sig.get();
-            let pres = TrayPresentation::from_status(&status);
-            let is_open = settings_open.get();
+            let is_open = settings_visible.get();
+            let tray_err = last_tray_error.get();
+            let key = TrayRenderKey::from_state(&status, is_open, tray_err.as_deref(), is_windows);
+            if last_tray_key.borrow().as_ref() == Some(&key) {
+                return;
+            }
+            *last_tray_key.borrow_mut() = Some(key);
+
+            let pres =
+                TrayPresentation::from_status_for_os(&status, is_windows, tray_err.as_deref());
             let is_rec = pres.is_recording;
             let auto_detect_on = status.auto_detect;
 
@@ -330,13 +467,18 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             ];
 
             if let Some(alert_label) = pres.alert_menu_label.clone() {
-                let g_alert = Arc::clone(&g_tray);
+                let open_alert = open_for_tray.clone();
                 items.push(
                     MenuItem::new(format!("{alert_label} — Open Details")).on_select(move || {
-                        let cfg = RecorderConfig::load(&g_alert.data_dir).unwrap_or_default();
-                        persisted_cfg_sig.set(cfg.clone());
-                        draft_sig.set(SettingsDraft::from_config(&cfg));
-                        settings_open.set(true);
+                        open_alert(false);
+                    }),
+                );
+            }
+
+            if let Some(err_label) = pres.error_menu_label.clone() {
+                items.push(
+                    MenuItem::new(format!("{err_label} — Dismiss")).on_select(move || {
+                        last_tray_error.set(None);
                     }),
                 );
             }
@@ -359,22 +501,42 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             if is_rec {
                                 match runtime.stop() {
                                     Ok(Some(sid)) => {
-                                        emit_feedback(&host, false, format!("Stopped session {sid}"));
+                                        emit_feedback(
+                                            &host,
+                                            false,
+                                            true,
+                                            format!("Stopped session {sid}"),
+                                        );
                                     }
                                     Ok(None) => {
-                                        emit_feedback(&host, false, "Recording stopped");
+                                        emit_feedback(&host, false, true, "Recording stopped");
                                     }
                                     Err(err) => {
-                                        emit_feedback(&host, true, format!("Stop failed: {err:#}"));
+                                        emit_feedback(
+                                            &host,
+                                            true,
+                                            true,
+                                            format!("Stop failed: {err:#}"),
+                                        );
                                     }
                                 }
                             } else {
                                 match runtime.start(None, Vec::new()) {
                                     Ok(sid) => {
-                                        emit_feedback(&host, false, format!("Recording started ({sid})"));
+                                        emit_feedback(
+                                            &host,
+                                            false,
+                                            true,
+                                            format!("Recording started ({sid})"),
+                                        );
                                     }
                                     Err(err) => {
-                                        emit_feedback(&host, true, format!("Start failed: {err:#}"));
+                                        emit_feedback(
+                                            &host,
+                                            true,
+                                            true,
+                                            format!("Start failed: {err:#}"),
+                                        );
                                     }
                                 }
                             }
@@ -385,14 +547,15 @@ pub fn HeardDesktopApp() -> impl IntoElement {
 
             if !is_rec {
                 items.push(MenuItem::new("Start with Title / Tags...").on_select(move || {
-                    quick_draft_sig.set(QuickStartDraft::default());
-                    quick_start_open.set(true);
+                    quick_mounted.set(true);
+                    quick_visible.set(true);
+                    quick_focus_tick.update(|n| *n = n.wrapping_add(1));
                 }));
             }
 
             items.push(MenuItem::separator());
 
-            // Direct Auto-Detect Toggle (persists & hot-reloads)
+            // Direct Auto-Detect Toggle (persists & hot-reloads without wiping Settings draft)
             {
                 let g_ad = Arc::clone(&g_tray);
                 items.push(
@@ -404,10 +567,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             let host = g_ad.host.clone();
                             let _ = thread::spawn(move || match runtime.set_auto_detect(next) {
                                 Ok(_) => {
-                                    emit_config_reloaded(&host);
+                                    emit_sync_auto_detect(&host, next);
                                     emit_feedback(
                                         &host,
                                         false,
+                                        true,
                                         if next {
                                             "Auto-detect enabled"
                                         } else {
@@ -418,6 +582,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 Err(err) => {
                                     emit_feedback(
                                         &host,
+                                        true,
                                         true,
                                         format!("Failed to toggle auto-detect: {err:#}"),
                                     );
@@ -434,8 +599,8 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     let runtime = g_flush.runtime.clone();
                     let host = g_flush.host.clone();
                     let _ = thread::spawn(move || match runtime.flush_outbox() {
-                        Ok(()) => emit_feedback(&host, false, "Outbox flush triggered"),
-                        Err(err) => emit_feedback(&host, true, format!("{err:#}")),
+                        Ok(()) => emit_feedback(&host, false, true, "Outbox flush triggered"),
+                        Err(err) => emit_feedback(&host, true, true, format!("{err:#}")),
                     });
                 }));
             }
@@ -444,24 +609,18 @@ pub fn HeardDesktopApp() -> impl IntoElement {
 
             // Settings window toggle
             {
-                let g_set = Arc::clone(&g_tray);
+                let open_set = open_for_tray.clone();
                 items.push(
                     MenuItem::new(if is_open {
-                        "Close Settings"
+                        "Hide Settings"
                     } else {
                         "Settings..."
                     })
                     .on_select(move || {
-                        if settings_open.get() {
-                            settings_open.set(false);
+                        if settings_visible.get_untracked() {
+                            settings_visible.set(false);
                         } else {
-                            let cfg = RecorderConfig::load(&g_set.data_dir).unwrap_or_default();
-                            persisted_cfg_sig.set(cfg.clone());
-                            draft_sig.set(SettingsDraft::from_config(&cfg));
-                            status_sig.set(g_set.runtime.status_snapshot());
-                            feedback_is_error.set(false);
-                            feedback_msg.set("Ready".to_owned());
-                            settings_open.set(true);
+                            open_set(false);
                         }
                     }),
                 );
@@ -483,19 +642,38 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             );
         });
     }
-    cleanup(|| set_tray(None));
 
-    // Quick-Start Manual Recording Window (lightweight dialog for title_hint & tags).
+    // Ensure tray icon is cleared and runtime is cleanly shut down if UI engine drops (P2-17).
+    {
+        let g_cleanup = Arc::clone(&g);
+        cleanup(move || {
+            set_tray(None);
+            g_cleanup.runtime.shutdown_and_join();
+        });
+    }
+
+    // Quick-Start Manual Recording Window (reused single instance, dedicated draft — P2-08, P2-09).
     let g_qs = Arc::clone(&g);
     let quick_start_window: Window = app_window()
         .id("quick-start")
         .title("Start Manual Recording")
         .default_size(size(px(420.0), px(250.0)))
-        .open(quick_start_open)
-        .on_open_change(move |ev| {
-            quick_start_open.set(ev.open);
+        .attributes(hide_on_close_attrs())
+        .open(quick_mounted)
+        .on_close_press(move |_| {
+            quick_visible.set(false);
         })
         .content(move || {
+            let win = current_window();
+            effect(move || {
+                let _ = quick_focus_tick.get();
+                if quick_visible.get() {
+                    win.focus();
+                } else {
+                    win.hide();
+                }
+            });
+
             let g_go = Arc::clone(&g_qs);
             view()
                 .flex_1()
@@ -522,9 +700,10 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 .text_color(move || theme().foreground),
                         )
                         .child(styled_input(
-                            move || quick_draft_sig.get().title_hint,
+                            move || quick_dialog_draft_sig.get().title_hint,
                             move |next| {
-                                quick_draft_sig.update(|d| d.title_hint = next.to_owned());
+                                quick_dialog_draft_sig
+                                    .update(|d| d.title_hint = next.to_owned());
                             },
                             "e.g. Weekly Product Sync",
                             false,
@@ -539,9 +718,10 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 .text_color(move || theme().foreground),
                         )
                         .child(styled_input(
-                            move || quick_draft_sig.get().tags_input,
+                            move || quick_dialog_draft_sig.get().tags_input,
                             move |next| {
-                                quick_draft_sig.update(|d| d.tags_input = next.to_owned());
+                                quick_dialog_draft_sig
+                                    .update(|d| d.tags_input = next.to_owned());
                             },
                             "e.g. product, roadmap, q4",
                             false,
@@ -554,25 +734,31 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         .gap(px(8.0))
                         .pt(px(6.0))
                         .child(secondary_button("Cancel", move || {
-                            quick_start_open.set(false);
+                            quick_dialog_draft_sig.set(QuickStartDraft::default());
+                            quick_visible.set(false);
                         }))
                         .child(
                             button()
                                 .on_press(move || {
                                     let (title_hint, tags) =
-                                        quick_draft_sig.get().into_start_args();
-                                    quick_start_open.set(false);
+                                        quick_dialog_draft_sig.get().into_start_args();
+                                    quick_visible.set(false);
                                     let runtime = g_go.runtime.clone();
                                     let host = g_go.host.clone();
                                     let _ = thread::spawn(move || {
                                         match runtime.start(title_hint, tags) {
-                                            Ok(sid) => emit_feedback(
-                                                &host,
-                                                false,
-                                                format!("Recording started ({sid})"),
-                                            ),
+                                            Ok(sid) => {
+                                                emit_clear_quick_draft(&host, "dialog");
+                                                emit_feedback(
+                                                    &host,
+                                                    false,
+                                                    true,
+                                                    format!("Recording started ({sid})"),
+                                                );
+                                            }
                                             Err(err) => emit_feedback(
                                                 &host,
+                                                true,
                                                 true,
                                                 format!("Start failed: {err:#}"),
                                             ),
@@ -593,42 +779,57 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 )
         });
 
-    // Native Settings Window.
+    // Native Settings Window (reused single instance — P2-09).
     let g_win = Arc::clone(&g);
+    let open_reload_btn = open_or_focus_settings.clone();
     let settings_window: Window = app_window()
         .id("settings")
         .title("Heard — Recorder Settings")
         .default_size(size(px(760.0), px(780.0)))
-        .open(settings_open)
-        .on_open_change(move |ev| {
-            settings_open.set(ev.open);
+        .attributes(hide_on_close_attrs())
+        .open(settings_mounted)
+        .on_close_press(move |_| {
+            settings_visible.set(false);
         })
         .content(move || {
-            #[cfg(unix)]
-            {
-                let tel = Arc::clone(&g_win.telemetry);
-                spawn(async move {
-                    next_frame().await;
-                    if let Some(t0) = tel
-                        .open_started_at
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
+            let win = current_window();
+            #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
+            let tel_vis = Arc::clone(&g_win.telemetry);
+            effect(move || {
+                let _ = settings_focus_tick.get();
+                if settings_visible.get() {
+                    win.focus();
+                    #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
                     {
-                        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                        *tel.last_open_latency_ms
+                        let tel = Arc::clone(&tel_vis);
+                        if let Some(t0) = tel
+                            .open_started_at
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(elapsed_ms);
-                        let n = tel.ready_count.fetch_add(1, Ordering::AcqRel) + 1;
-                        eprintln!(
-                            "heard-desktop: settings_window_ready open_ms={:.2} ready_count={}",
-                            elapsed_ms, n
-                        );
-                    } else {
-                        tel.ready_count.fetch_add(1, Ordering::AcqRel);
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                        {
+                            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            *tel.last_open_latency_ms
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(elapsed_ms);
+                            let n = tel.ready_count.fetch_add(1, Ordering::AcqRel) + 1;
+                            eprintln!(
+                                "heard-desktop: settings_window_ready open_ms={:.2} ready_count={}",
+                                elapsed_ms, n
+                            );
+                        } else {
+                            tel.ready_count.fetch_add(1, Ordering::AcqRel);
+                        }
                     }
-                });
-            }
+                } else {
+                    win.hide();
+                    // Clear sensitive token input when hiding window so secrets don't linger.
+                    draft_sig.update(|d| {
+                        d.auth_token_input.clear();
+                        d.clear_auth_token = false;
+                    });
+                }
+            });
 
             let g_save = Arc::clone(&g_win);
             let g_rec_btn = Arc::clone(&g_win);
@@ -636,12 +837,15 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             let g_tcc_btn = Arc::clone(&g_win);
             let g_dismiss = Arc::clone(&g_win);
             let g_dir_btn = Arc::clone(&g_win);
+            let reload_on_err = open_reload_btn.clone();
+            let revert_reload = open_reload_btn.clone();
 
             let do_save = move || {
-                let persisted = persisted_cfg_sig.get();
+                let baseline = baseline_sig.get();
                 let current_draft = draft_sig.get();
-                let validated = match current_draft.build_validated_config(&persisted) {
-                    Ok(cfg) => cfg,
+                let submitted_rev = draft_revision.get_untracked();
+                let delta = match current_draft.build_save_delta(&baseline) {
+                    Ok(d) => d,
                     Err(err_msg) => {
                         feedback_is_error.set(true);
                         feedback_msg.set(err_msg);
@@ -653,11 +857,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 let host = g_save.host.clone();
                 feedback_is_error.set(false);
                 feedback_msg.set("Saving settings...".to_owned());
-                let _ = thread::spawn(move || match runtime.save_and_reload_config(validated) {
+                let _ = thread::spawn(move || match runtime.apply_settings_delta(delta) {
                     Ok(snap) => {
-                        emit_config_reloaded(&host);
+                        emit_save_done(&host, submitted_rev);
                         emit_feedback(
                             &host,
+                            false,
                             false,
                             format!(
                                 "Saved & reloaded (codec={}, auto_detect={})",
@@ -666,7 +871,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         );
                     }
                     Err(err) => {
-                        emit_feedback(&host, true, format!("Save failed: {err:#}"));
+                        emit_feedback(&host, true, false, format!("Save failed: {err:#}"));
                     }
                 });
             };
@@ -726,6 +931,45 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                     .text_color(move || theme().foreground),
                                 ),
                         )
+                        // Config load error banner (prevents overwriting unreadable config.json)
+                        .child(when(
+                            move || baseline_sig.get().load_error.is_some(),
+                            move || {
+                                let reload_btn = reload_on_err.clone();
+                                view()
+                                    .p(px(12.0))
+                                    .gap(px(6.0))
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(move || theme().destructive)
+                                    .bg(move || theme().card)
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                text("⚠ Configuration failed to load — saving is disabled")
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(move || theme().destructive),
+                                            )
+                                            .child(secondary_button("Reload", move || {
+                                                reload_btn(true);
+                                            })),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            baseline_sig
+                                                .get()
+                                                .load_error
+                                                .unwrap_or_default()
+                                        })
+                                        .text_size(px(11.5))
+                                        .text_color(move || theme().foreground),
+                                    )
+                            },
+                        ))
                         // Platform alert banner (Windows extreme-conflict alert / macOS warnings)
                         .child(when(
                             move || !status_sig.get().alerts.is_empty(),
@@ -768,7 +1012,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                     )
                             },
                         ))
-                        // Quick Recording bar (optional title_hint & tags + one-click Start/Stop)
+                        // Quick Recording bar (dedicated draft — P2-08)
                         .child(
                             card()
                                 .child(section_title("QUICK MANUAL RECORDING"))
@@ -779,10 +1023,13 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         .gap(px(8.0))
                                         .child(
                                             view().flex_1().child(styled_input(
-                                                move || quick_draft_sig.get().title_hint,
+                                                move || {
+                                                    settings_quick_draft_sig.get().title_hint
+                                                },
                                                 move |next| {
-                                                    quick_draft_sig
-                                                        .update(|d| d.title_hint = next.to_owned());
+                                                    settings_quick_draft_sig.update(|d| {
+                                                        d.title_hint = next.to_owned()
+                                                    });
                                                 },
                                                 "Optional meeting title hint",
                                                 false,
@@ -790,10 +1037,13 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         )
                                         .child(
                                             view().flex_1().child(styled_input(
-                                                move || quick_draft_sig.get().tags_input,
+                                                move || {
+                                                    settings_quick_draft_sig.get().tags_input
+                                                },
                                                 move |next| {
-                                                    quick_draft_sig
-                                                        .update(|d| d.tags_input = next.to_owned());
+                                                    settings_quick_draft_sig.update(|d| {
+                                                        d.tags_input = next.to_owned()
+                                                    });
                                                 },
                                                 "Tags (comma-separated)",
                                                 false,
@@ -809,12 +1059,15 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                     let runtime = g_rec_btn.runtime.clone();
                                                     let host = g_rec_btn.host.clone();
                                                     let (title_hint, tags) =
-                                                        quick_draft_sig.get().into_start_args();
+                                                        settings_quick_draft_sig
+                                                            .get()
+                                                            .into_start_args();
                                                     let _ = thread::spawn(move || {
                                                         if is_rec {
                                                             match runtime.stop() {
                                                                 Ok(Some(sid)) => emit_feedback(
                                                                     &host,
+                                                                    false,
                                                                     false,
                                                                     format!(
                                                                         "Stopped & queued seal ({sid})"
@@ -823,27 +1076,38 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 Ok(None) => emit_feedback(
                                                                     &host,
                                                                     false,
+                                                                    false,
                                                                     "Recording stopped",
                                                                 ),
                                                                 Err(err) => emit_feedback(
                                                                     &host,
                                                                     true,
+                                                                    false,
                                                                     format!("Stop failed: {err:#}"),
                                                                 ),
                                                             }
                                                         } else {
                                                             match runtime.start(title_hint, tags) {
-                                                                Ok(sid) => emit_feedback(
-                                                                    &host,
-                                                                    false,
-                                                                    format!(
-                                                                        "Recording started ({sid})"
-                                                                    ),
-                                                                ),
+                                                                Ok(sid) => {
+                                                                    emit_clear_quick_draft(
+                                                                        &host, "settings",
+                                                                    );
+                                                                    emit_feedback(
+                                                                        &host,
+                                                                        false,
+                                                                        false,
+                                                                        format!(
+                                                                            "Recording started ({sid})"
+                                                                        ),
+                                                                    );
+                                                                }
                                                                 Err(err) => emit_feedback(
                                                                     &host,
                                                                     true,
-                                                                    format!("Start failed: {err:#}"),
+                                                                    false,
+                                                                    format!(
+                                                                        "Start failed: {err:#}"
+                                                                    ),
                                                                 ),
                                                             }
                                                         }
@@ -893,14 +1157,20 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         .flex_1()
                                         .child(section_title("SERVER & UPLOAD"))
                                         .child(
-                                            text("Server URL")
-                                                .text_size(px(12.0))
-                                                .text_color(move || theme().foreground),
+                                            text(move || {
+                                                if status_sig.get().server_url_override_active {
+                                                    "Server URL (CLI/env override active)"
+                                                } else {
+                                                    "Server URL"
+                                                }
+                                            })
+                                            .text_size(px(12.0))
+                                            .text_color(move || theme().foreground),
                                         )
                                         .child(styled_input(
                                             move || draft_sig.get().server_url,
                                             move |next| {
-                                                draft_sig.update(|d| d.server_url = next.to_owned());
+                                                update_draft(draft_sig, draft_revision, |d| d.server_url = next.to_owned());
                                             },
                                             "https://heard.example.com",
                                             false,
@@ -912,7 +1182,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .items_center()
                                                 .child(
                                                     text(move || {
-                                                        draft_sig.get().token_status_label()
+                                                        draft_sig.get().token_status_label(
+                                                            status_sig
+                                                                .get()
+                                                                .auth_token_override_active,
+                                                        )
                                                     })
                                                     .text_size(px(12.0))
                                                     .text_color(move || theme().foreground),
@@ -926,7 +1200,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                     move || {
                                                         button()
                                                             .on_press(move || {
-                                                                draft_sig.update(|d| {
+                                                                update_draft(draft_sig, draft_revision, |d| {
                                                                     d.clear_auth_token =
                                                                         !d.clear_auth_token;
                                                                 });
@@ -971,7 +1245,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         .child(styled_input(
                                             move || draft_sig.get().auth_token_input,
                                             move |next| {
-                                                draft_sig.update(|d| {
+                                                update_draft(draft_sig, draft_revision, |d| {
                                                     d.auth_token_input = next.to_owned();
                                                     if !next.trim().is_empty() {
                                                         d.clear_auth_token = false;
@@ -985,7 +1259,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             switch()
                                                 .checked(move || draft_sig.get().retain_uploaded)
                                                 .on_change(move |&v: &bool| {
-                                                    draft_sig.update(|d| d.retain_uploaded = v);
+                                                    update_draft(draft_sig, draft_revision, |d| d.retain_uploaded = v);
                                                 })
                                                 .flex_row()
                                                 .items_center()
@@ -1035,11 +1309,13 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             Ok(()) => emit_feedback(
                                                                 &host,
                                                                 false,
+                                                                false,
                                                                 "Outbox flush triggered",
                                                             ),
                                                             Err(err) => emit_feedback(
                                                                 &host,
                                                                 true,
+                                                                false,
                                                                 format!("{err:#}"),
                                                             ),
                                                         }
@@ -1062,7 +1338,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             switch()
                                                 .checked(move || draft_sig.get().auto_detect)
                                                 .on_change(move |&v: &bool| {
-                                                    draft_sig.update(|d| d.auto_detect = v);
+                                                    update_draft(draft_sig, draft_revision, |d| d.auto_detect = v);
                                                 })
                                                 .flex_row()
                                                 .items_center()
@@ -1090,7 +1366,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .child(
                                                     button()
                                                         .on_press(move || {
-                                                            draft_sig.update(|d| {
+                                                            update_draft(draft_sig, draft_revision, |d| {
                                                                 d.audio_codec = AudioCodec::OggOpus
                                                             });
                                                         })
@@ -1119,7 +1395,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .child(
                                                     button()
                                                         .on_press(move || {
-                                                            draft_sig.update(|d| {
+                                                            update_draft(draft_sig, draft_revision, |d| {
                                                                 d.audio_codec = AudioCodec::Wav
                                                             });
                                                         })
@@ -1164,7 +1440,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         .child(styled_input(
                                                             move || draft_sig.get().preroll_secs,
                                                             move |next| {
-                                                                draft_sig.update(|d| {
+                                                                update_draft(draft_sig, draft_revision, |d| {
                                                                     d.preroll_secs =
                                                                         next.to_owned()
                                                                 });
@@ -1187,7 +1463,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         .child(styled_input(
                                                             move || draft_sig.get().chunk_secs,
                                                             move |next| {
-                                                                draft_sig.update(|d| {
+                                                                update_draft(draft_sig, draft_revision, |d| {
                                                                     d.chunk_secs = next.to_owned()
                                                                 });
                                                             },
@@ -1209,7 +1485,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         .child(styled_input(
                                                             move || draft_sig.get().end_grace_secs,
                                                             move |next| {
-                                                                draft_sig.update(|d| {
+                                                                update_draft(draft_sig, draft_revision, |d| {
                                                                     d.end_grace_secs =
                                                                         next.to_owned()
                                                                 });
@@ -1231,8 +1507,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                     draft_sig.get().use_default_blacklist
                                                 })
                                                 .on_change(move |&v: &bool| {
-                                                    draft_sig
-                                                        .update(|d| d.use_default_blacklist = v);
+                                                    update_draft(draft_sig, draft_revision, |d| d.use_default_blacklist = v);
                                                 })
                                                 .flex_row()
                                                 .items_center()
@@ -1248,6 +1523,14 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                     .text_color(move || theme().foreground),
                                                 ),
                                         )
+                                        .child(when(
+                                            move || status_sig.get().macos_tcc.is_none(),
+                                            || {
+                                                text("Windows Process Loopback excludes one active blacklisted process tree at a time; Device Loopback fallback captures the full output mix.")
+                                                    .text_size(px(10.5))
+                                                    .text_color(move || theme().muted_foreground)
+                                            },
+                                        ))
                                         .child(
                                             view()
                                                 .flex_row()
@@ -1268,6 +1551,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                     match draft.add_blacklist_entry() {
                                                         Ok(Some(added)) => {
                                                             draft_sig.set(draft);
+                                                            draft_revision.update(|r| {
+                                                                *r = r.wrapping_add(1)
+                                                            });
                                                             feedback_is_error.set(false);
                                                             feedback_msg.set(format!(
                                                                 "Added '{added}' (click Save to persist)"
@@ -1329,7 +1615,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             .child(
                                                                 button()
                                                                     .on_press(move || {
-                                                                        draft_sig.update(|d| {
+                                                                        update_draft(draft_sig, draft_revision, |d| {
                                                                             d.remove_blacklist_entry(
                                                                                 &app_for_remove,
                                                                             );
@@ -1351,7 +1637,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         ),
                                 ),
                         )
-                        // Platform Permissions card
+                        // Platform Permissions card (P2-11, P2-13, P3-28)
                         .child(
                             card()
                                 .child(
@@ -1394,12 +1680,22 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             let runtime = g_t.runtime.clone();
                                                             let host = g_t.host.clone();
                                                             let _ = thread::spawn(move || {
-                                                                let _ = runtime.refresh_tcc();
-                                                                emit_feedback(
-                                                                    &host,
-                                                                    false,
-                                                                    "macOS TCC readiness refreshed",
-                                                                );
+                                                                match runtime.refresh_tcc() {
+                                                                    Ok(_) => emit_feedback(
+                                                                        &host,
+                                                                        false,
+                                                                        false,
+                                                                        "macOS TCC readiness refreshed",
+                                                                    ),
+                                                                    Err(err) => emit_feedback(
+                                                                        &host,
+                                                                        true,
+                                                                        false,
+                                                                        format!(
+                                                                            "TCC refresh failed: {err:#}"
+                                                                        ),
+                                                                    ),
+                                                                }
                                                             });
                                                         })
                                                     },
@@ -1418,14 +1714,19 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                     .map(|t| t.microphone_status)
                                                     .unwrap_or_else(|| "Unknown".to_owned())
                                             }))
-                                            .child(kv_row("System Audio Tap API", move || {
+                                            .child(kv_row("CoreAudio Process Tap", move || {
                                                 status_sig
                                                     .get()
                                                     .macos_tcc
                                                     .map(|t| {
                                                         if t.tap_api_supported {
-                                                            "macOS 14.4+ CoreAudio Process Tap ready"
-                                                                .to_owned()
+                                                            if t.tap_bundle_id_filter_supported {
+                                                                "macOS 14.4+ ready (native bundle filter)"
+                                                                    .to_owned()
+                                                            } else {
+                                                                "macOS 14.4+ ready (PID exclusion)"
+                                                                    .to_owned()
+                                                            }
                                                         } else {
                                                             "Unavailable (requires macOS 14.4+)"
                                                                 .to_owned()
@@ -1433,6 +1734,21 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                     })
                                                     .unwrap_or_else(|| "Unknown".to_owned())
                                             }))
+                                            .child(kv_row("System Audio TCC", || {
+                                                "Prompted on first capture (no passive API)"
+                                                    .to_owned()
+                                            }))
+                                            .child(
+                                                text(move || {
+                                                    status_sig
+                                                        .get()
+                                                        .macos_tcc
+                                                        .map(|t| t.system_audio_permission_note)
+                                                        .unwrap_or_default()
+                                                })
+                                                .text_size(px(10.5))
+                                                .text_color(move || theme().muted_foreground),
+                                            )
                                             .child(kv_row("App Bundle Identity", move || {
                                                 status_sig
                                                     .get()
@@ -1467,6 +1783,19 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             .child(kv_row("Capture Engine", || {
                                                 "Windows WASAPI (Process Loopback + Auto Device Fallback)"
                                                     .to_owned()
+                                            }))
+                                            .child(kv_row("Active Loopback Mode", move || {
+                                                status_sig
+                                                    .get()
+                                                    .windows_loopback_mode
+                                                    .unwrap_or_else(|| "idle".to_owned())
+                                            }))
+                                            .child(kv_row("Excluded Process PID", move || {
+                                                status_sig
+                                                    .get()
+                                                    .windows_excluded_pid
+                                                    .map(|p| p.to_string())
+                                                    .unwrap_or_else(|| "—".to_owned())
                                             }))
                                             .child(kv_row("Active Audio Sessions", move || {
                                                 format!(
@@ -1551,7 +1880,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 )
                                             }))
                                             .child(kv_row("Process RSS", || {
-                                                format!("{:.2} MB", current_rss_mb())
+                                                let rss = current_rss_mb();
+                                                if rss > 0.0 {
+                                                    format!("{rss:.2} MB")
+                                                } else {
+                                                    "Unavailable".to_owned()
+                                                }
                                             }))
                                             .child(
                                                 view()
@@ -1605,10 +1939,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         .flex_row()
                         .gap(px(8.0))
                         .child(secondary_button("Revert", move || {
-                            let cfg = persisted_cfg_sig.get();
-                            draft_sig.set(SettingsDraft::from_config(&cfg));
+                            revert_reload(true);
                             feedback_is_error.set(false);
-                            feedback_msg.set("Reverted unsaved changes".to_owned());
+                            feedback_msg.set("Reloaded settings from disk".to_owned());
                         }))
                         .child(
                             button()
@@ -1677,17 +2010,19 @@ fn main() -> std::process::ExitCode {
         }
     }));
 
-    #[cfg(unix)]
+    #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
     let telemetry = Arc::new(HarnessTelemetry::default());
-    #[cfg(unix)]
-    if let Some(sock_path) = parse_arg(&args, "--harness-sock").map(PathBuf::from) {
-        spawn_harness_socket(
-            sock_path,
-            host.clone(),
-            runtime.clone(),
-            Arc::clone(&telemetry),
-        );
-    }
+    #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
+    let _harness_guard: Option<HarnessGuard> = parse_arg(&args, "--harness-sock")
+        .map(PathBuf::from)
+        .and_then(|sock_path| {
+            spawn_harness_socket(
+                sock_path,
+                host.clone(),
+                runtime.clone(),
+                Arc::clone(&telemetry),
+            )
+        });
 
     let open_settings_on_launch = has_flag(&args, "--open-settings");
     let globals_arc = Arc::new(AppGlobals {
@@ -1696,10 +2031,20 @@ fn main() -> std::process::ExitCode {
         host: host.clone(),
         open_settings_on_launch,
         shutting_down: AtomicBool::new(false),
-        #[cfg(unix)]
+        #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
         telemetry,
     });
     let _ = GLOBALS.set(Arc::clone(&globals_arc));
+
+    // Handle SIGTERM / SIGINT cleanly so recording & CoreAudio tap tear down gracefully (P2-17).
+    {
+        let g_sig = Arc::clone(&globals_arc);
+        if let Err(err) = install_termination_handler(move || {
+            trigger_clean_quit(&g_sig);
+        }) {
+            eprintln!("heard-desktop: warning: could not install signal handler: {err:#}");
+        }
+    }
 
     eprintln!(
         "heard-desktop: starting pid={} data_dir={} rss_mb={:.2}",
@@ -1726,7 +2071,7 @@ fn main() -> std::process::ExitCode {
         },
     );
 
-    // Belt-and-suspenders teardown on macOS if app exits via Cmd+Q or OS termination.
+    // Belt-and-suspenders teardown if app exits via Cmd+Q, WM_ENDSESSION, or OS termination.
     runtime.shutdown_and_join();
     exit_code
 }

@@ -1,3 +1,4 @@
+#[cfg(all(unix, debug_assertions, feature = "test-harness"))]
 pub mod harness;
 pub mod model;
 pub mod platform;
