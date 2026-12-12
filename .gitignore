@@ -19,6 +19,8 @@ coverage.txt
 
 # Rust
 /apps/recorder/target/
+/apps/desktop/target/
+/apps/desktop/dist/
 
 # Local runtime data & audio
 *.db
