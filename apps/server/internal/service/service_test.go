@@ -770,3 +770,113 @@ func TestLiveEndToEnd40SegmentsCorrectionSearchAndTranscript(t *testing.T) {
 		t.Fatalf("SQLite segment count = %d, want 40", count)
 	}
 }
+
+func TestGetTranscriptPageAlignedRawTextForOversizedSegment(t *testing.T) {
+	ctx := t.Context()
+	svc, store, _ := setupServiceTest(t)
+
+	// Case A: 10,000-rune segment with only the last 4 runes corrected.
+	prefix := strings.Repeat("这是一段用于长文本对齐分页验证的标准中文会议记录内容。", 384) // 384 * 26 = 9984 runes
+	rawLong := prefix + "末尾记录飞数妙计功能验证完成。"                                   // 9984 + 15 = 9999 runes
+	corrLong := prefix + "末尾记录飞书妙记功能验证完成。"
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('s-long', '长段对齐测试', 'desktop_macos', 'feishu', '2026-12-12T09:00:00Z', '2026-12-12T10:00:00Z', 3600000, 'done', '2026-12-12T10:00:00Z', '2026-12-12T10:00:00Z')
+	`); err != nil {
+		t.Fatalf("insert s-long: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, created_at)
+		VALUES ('s-long', 0, '[我]', 'left', 0, 3600000, ?, ?, 0.95, '2026-12-12T09:01:00Z')
+	`, rawLong, corrLong); err != nil {
+		t.Fatalf("insert long segment: %v", err)
+	}
+
+	page1, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{
+		SessionID: "s-long",
+		Page:      new(1),
+		PageSize:  200,
+	})
+	if err != nil {
+		t.Fatalf("GetTranscriptPage(1): %v", err)
+	}
+	if len(page1.Entries) != 1 || page1.Entries[0].RawText != "" {
+		t.Fatalf("unmodified page 1 must omit raw_text, got len=%d rawRunes=%d", len(page1.Entries), utf8.RuneCountInString(page1.Entries[0].RawText))
+	}
+
+	lastPage, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{
+		SessionID: "s-long",
+		Page:      new(page1.TotalPages),
+		PageSize:  200,
+	})
+	if err != nil {
+		t.Fatalf("GetTranscriptPage(last): %v", err)
+	}
+	if len(lastPage.Entries) != 1 {
+		t.Fatalf("last page entries = %d, want 1", len(lastPage.Entries))
+	}
+	lastEntry := lastPage.Entries[0]
+	if !strings.Contains(lastEntry.Text, "飞书妙记") || !strings.Contains(lastEntry.RawText, "飞数妙计") {
+		t.Fatalf("last page missing aligned diff: text=%q raw=%q", lastEntry.Text, lastEntry.RawText)
+	}
+	if rawRunes := utf8.RuneCountInString(lastEntry.RawText); rawRunes > 220 {
+		t.Fatalf("last page raw_text too large: %d runes (want bounded near pageSize=200)", rawRunes)
+	}
+
+	// Case B: Length-changing edits ("太瑞" -> "Tauri", "威斯帕" -> "Whisper") in different pages.
+	partA := strings.Repeat("甲组讨论前端框架。", 25) // 225 runes
+	partB := strings.Repeat("乙组讨论数据库。", 50)  // 400 runes
+	partC := strings.Repeat("丙组讨论语音转写。", 25) // 225 runes
+	rawVar := "开头提到太瑞客户端。" + partA + partB + partC + "最后接入威斯帕模型。"
+	corrVar := "开头提到Tauri客户端。" + partA + partB + partC + "最后接入Whisper模型。"
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('s-var', '变长对齐测试', 'desktop_macos', 'feishu', '2026-12-12T10:00:00Z', '2026-12-12T10:20:00Z', 1200000, 'done', '2026-12-12T10:20:00Z', '2026-12-12T10:20:00Z')
+	`); err != nil {
+		t.Fatalf("insert s-var: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, created_at)
+		VALUES ('s-var', 0, '[我]', 'left', 0, 1200000, ?, ?, 0.95, '2026-12-12T10:01:00Z')
+	`, rawVar, corrVar); err != nil {
+		t.Fatalf("insert var segment: %v", err)
+	}
+
+	var sawTauriDiff, sawWhisperDiff bool
+	unmodifiedMiddlePages := 0
+	for p := 1; ; p++ {
+		pg, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{
+			SessionID: "s-var",
+			Page:      new(p),
+			PageSize:  200,
+		})
+		if err != nil {
+			t.Fatalf("GetTranscriptPage(s-var, %d): %v", p, err)
+		}
+		for _, e := range pg.Entries {
+			if strings.Contains(e.Text, "Tauri") {
+				if !strings.Contains(e.RawText, "太瑞") || utf8.RuneCountInString(e.RawText) > 220 {
+					t.Fatalf("Tauri page bad raw_text: %q", e.RawText)
+				}
+				sawTauriDiff = true
+			} else if strings.Contains(e.Text, "Whisper") {
+				if !strings.Contains(e.RawText, "威斯帕") || utf8.RuneCountInString(e.RawText) > 220 {
+					t.Fatalf("Whisper page bad raw_text: %q", e.RawText)
+				}
+				sawWhisperDiff = true
+			} else if e.RawText == "" {
+				unmodifiedMiddlePages++
+			} else {
+				t.Fatalf("unmodified page %d unexpectedly emitted raw_text: %q", p, e.RawText)
+			}
+		}
+		if !pg.HasMore {
+			break
+		}
+	}
+	if !sawTauriDiff || !sawWhisperDiff || unmodifiedMiddlePages == 0 {
+		t.Fatalf("aligned pagination summary unexpected: tauri=%v whisper=%v unmodified=%d", sawTauriDiff, sawWhisperDiff, unmodifiedMiddlePages)
+	}
+}

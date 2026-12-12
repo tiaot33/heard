@@ -531,10 +531,15 @@ func splitOversizedSegments(segs []db.TranscriptSegment, pageSize int) []transcr
 			})
 			continue
 		}
-		for i, part := range splitTextByRunes(effective, pageSize) {
+		parts := splitTextByRunes(effective, pageSize)
+		var alignedRaw []string
+		if rawText != "" {
+			alignedRaw = splitAlignedRawParts(rawText, parts, pageSize)
+		}
+		for i, part := range parts {
 			partRaw := ""
-			if i == 0 {
-				partRaw = rawText
+			if i < len(alignedRaw) {
+				partRaw = alignedRaw[i]
 			}
 			out = append(out, transcriptSlice{
 				speakerLabel: seg.SpeakerLabel,
@@ -546,6 +551,115 @@ func splitOversizedSegments(segs []db.TranscriptSegment, pageSize int) []transcr
 		}
 	}
 	return out
+}
+
+func splitAlignedRawParts(rawText string, effParts []string, pageSize int) []string {
+	k := len(effParts)
+	if k == 0 {
+		return nil
+	}
+	rawRunes := []rune(rawText)
+	effOffsets := make([]int, k+1)
+	totalEff := 0
+	for i, part := range effParts {
+		totalEff += utf8.RuneCountInString(part)
+		effOffsets[i+1] = totalEff
+	}
+	effRunes := make([]rune, 0, totalEff)
+	for _, part := range effParts {
+		effRunes = append(effRunes, []rune(part)...)
+	}
+
+	rawOffsets := make([]int, k+1)
+	rawOffsets[k] = len(rawRunes)
+	radius := max(64, pageSize)
+	for i := 1; i < k; i++ {
+		minR := rawOffsets[i-1]
+		expectedR := min(len(rawRunes), max(minR, minR+(effOffsets[i]-effOffsets[i-1])))
+		rawOffsets[i] = findAlignedRawBoundary(rawRunes, effRunes, effOffsets[i-1], effOffsets[i], minR, expectedR, radius)
+	}
+
+	out := make([]string, k)
+	for i := range k {
+		rawPart := string(rawRunes[rawOffsets[i]:rawOffsets[i+1]])
+		if rawPart != effParts[i] {
+			out[i] = rawPart
+		}
+	}
+	return out
+}
+
+func findAlignedRawBoundary(rawRunes, effRunes []rune, prevEff, curEff, minR, expectedR, radius int) int {
+	const (
+		anchorLen = 16
+		minAnchor = 4
+	)
+	searchRight := func(effPos, shift int) (int, bool) {
+		aLen := min(anchorLen, len(effRunes)-effPos)
+		if aLen < minAnchor {
+			return 0, false
+		}
+		anchor := effRunes[effPos : effPos+aLen]
+		target := expectedR + shift
+		lo := max(minR, target-radius)
+		hi := min(len(rawRunes)-aLen, target+radius)
+		if lo > hi {
+			return 0, false
+		}
+		for d := 0; d <= radius; d++ {
+			for _, sign := range []int{-1, 1} {
+				if d == 0 && sign == 1 {
+					continue
+				}
+				pos := target + sign*d
+				if pos < lo || pos > hi {
+					continue
+				}
+				if slices.Equal(rawRunes[pos:pos+aLen], anchor) {
+					return min(len(rawRunes), max(minR, pos-shift)), true
+				}
+			}
+		}
+		return 0, false
+	}
+
+	if pos, ok := searchRight(curEff, 0); ok {
+		return pos
+	}
+
+	leftLen := min(anchorLen, curEff-prevEff)
+	if leftLen >= minAnchor {
+		anchor := effRunes[curEff-leftLen : curEff]
+		lo := max(minR+leftLen, expectedR-radius)
+		hi := min(len(rawRunes), expectedR+radius)
+		for d := 0; d <= radius; d++ {
+			for _, sign := range []int{-1, 1} {
+				if d == 0 && sign == 1 {
+					continue
+				}
+				endPos := expectedR + sign*d
+				if endPos < lo || endPos > hi {
+					continue
+				}
+				if slices.Equal(rawRunes[endPos-leftLen:endPos], anchor) {
+					return endPos
+				}
+			}
+		}
+	}
+
+	for _, shift := range []int{4, 8, 12, 16} {
+		if curEff+shift < len(effRunes) {
+			if pos, ok := searchRight(curEff+shift, shift); ok {
+				return pos
+			}
+		}
+	}
+
+	if len(effRunes) == 0 {
+		return minR
+	}
+	return min(len(rawRunes), max(minR, (curEff*len(rawRunes))/len(effRunes)))
 }
 
 func splitTextByRunes(text string, maxRunes int) []string {
