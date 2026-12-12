@@ -24,6 +24,7 @@ import (
 const (
 	maxMetaPartBytes        = 1 << 20
 	maxDraftActionBodyBytes = 64 << 10
+	maxHotwordsBodyBytes    = 128 << 10
 	responseWriteDeadline   = 30 * time.Second
 )
 
@@ -84,6 +85,9 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		h.mux.HandleFunc("GET /api/v1/drafts", h.requireAuth(h.handleListDrafts))
 		h.mux.HandleFunc("POST /api/v1/drafts/{draft_id}/approve", h.requireAuth(h.handleApproveDraft))
 		h.mux.HandleFunc("POST /api/v1/drafts/{draft_id}/reject", h.requireAuth(h.handleRejectDraft))
+		h.mux.HandleFunc("GET /api/v1/hotwords", h.requireAuth(h.handleListHotwords))
+		h.mux.HandleFunc("POST /api/v1/hotwords", h.requireAuth(h.handleAddHotwords))
+		h.mux.HandleFunc("DELETE /api/v1/hotwords", h.requireAuth(h.handleDeleteHotwords))
 	}
 	if h.webHandler != nil {
 		h.webHandler.RegisterRoutes(h.mux)
@@ -354,6 +358,75 @@ func (h *Handler) handleRejectDraft(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, item)
+}
+
+func (h *Handler) handleListHotwords(w http.ResponseWriter, r *http.Request) {
+	items, err := h.appSvc.ListHotwords(r.Context())
+	if err != nil {
+		h.writeServiceError(w, "list hotwords", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"hotwords": items})
+}
+
+func (h *Handler) handleAddHotwords(w http.ResponseWriter, r *http.Request) {
+	terms, ok := decodeHotwordsTermsBody(w, r)
+	if !ok {
+		return
+	}
+	out, err := h.appSvc.AddHotwords(r.Context(), terms)
+	if err != nil {
+		h.writeServiceError(w, "add hotwords", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleDeleteHotwords(w http.ResponseWriter, r *http.Request) {
+	terms, ok := decodeHotwordsTermsBody(w, r)
+	if !ok {
+		return
+	}
+	out, err := h.appSvc.DeleteHotwords(r.Context(), terms)
+	if err != nil {
+		h.writeServiceError(w, "delete hotwords", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func decodeHotwordsTermsBody(w http.ResponseWriter, r *http.Request) ([]string, bool) {
+	if r.Body == nil {
+		writeError(w, http.StatusBadRequest, "request body must be a JSON object with a terms array")
+		return nil, false
+	}
+	if r.ContentLength > maxHotwordsBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+		return nil, false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxHotwordsBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		if _, isMax := errors.AsType[*http.MaxBytesError](err); isMax {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+			return nil, false
+		}
+		writeError(w, http.StatusBadRequest, "failed reading request body")
+		return nil, false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		writeError(w, http.StatusBadRequest, "request body must be a JSON object with a terms array")
+		return nil, false
+	}
+	var payload struct {
+		Terms []string `json:"terms"`
+	}
+	if err := json.Unmarshal(trimmed, &payload, json.RejectUnknownMembers(true)); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid hotwords request body")
+		return nil, false
+	}
+	return payload.Terms, true
 }
 
 func validateEmptyDraftActionBody(w http.ResponseWriter, r *http.Request) bool {

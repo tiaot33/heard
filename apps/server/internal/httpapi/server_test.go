@@ -516,3 +516,111 @@ func TestWithWebHandlerAndWithWebUIWarning(t *testing.T) {
 		t.Fatalf("expected web index HTML body")
 	}
 }
+
+func TestHotwordsHTTPAPIAuthAndCRUD(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ingestSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+	appSvc, err := service.New(store, ingestSvc, nil)
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	const token = "hotwords-api-token"
+	h := NewHandler(ingestSvc, token, 10<<20, logger, WithService(appSvc))
+
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, "/api/v1/hotwords", strings.NewReader(`{"terms":["TiDB"]}`))
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s /api/v1/hotwords without token = %d, want 401", method, rec.Code)
+		}
+	}
+
+	doReq := func(method, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, "/api/v1/hotwords", r)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := doReq(http.MethodGet, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET empty hotwords = %d: %s", rec.Code, rec.Body.String())
+	}
+	var listResp struct {
+		Hotwords []service.HotwordItem `json:"hotwords"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal GET empty: %v", err)
+	}
+	if len(listResp.Hotwords) != 0 {
+		t.Fatalf("expected 0 hotwords initially, got %+v", listResp.Hotwords)
+	}
+
+	rec = doReq(http.MethodPost, `{"terms":["TiDB","OceanBase","TiDB"]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST hotwords = %d: %s", rec.Code, rec.Body.String())
+	}
+	var addResp service.AddHotwordsOutput
+	if err := json.Unmarshal(rec.Body.Bytes(), &addResp); err != nil {
+		t.Fatalf("unmarshal POST: %v", err)
+	}
+	if addResp.Added != 2 || addResp.Total != 2 {
+		t.Fatalf("unexpected POST response: %+v", addResp)
+	}
+
+	rec = doReq(http.MethodGet, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET after POST = %d: %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal GET after POST: %v", err)
+	}
+	if len(listResp.Hotwords) != 2 {
+		t.Fatalf("expected 2 hotwords, got %+v", listResp.Hotwords)
+	}
+
+	rec = doReq(http.MethodDelete, `{"terms":["TiDB","Missing"]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DELETE hotwords = %d: %s", rec.Code, rec.Body.String())
+	}
+	var delResp service.DeleteHotwordsOutput
+	if err := json.Unmarshal(rec.Body.Bytes(), &delResp); err != nil {
+		t.Fatalf("unmarshal DELETE: %v", err)
+	}
+	if delResp.Deleted != 1 || delResp.Total != 1 || len(delResp.Hotwords) != 1 || delResp.Hotwords[0].Term != "OceanBase" {
+		t.Fatalf("unexpected DELETE response: %+v", delResp)
+	}
+
+	for _, badBody := range []string{
+		``,
+		`[]`,
+		`{"terms":["TiDB"],"extra":1}`,
+		`{"terms":[]}`,
+		`{"terms":["bad\nterm"]}`,
+		`{"terms":["` + strings.Repeat("a", 65) + `"]}`,
+	} {
+		rec = doReq(http.MethodPost, badBody)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST bad body %q = %d, want 400 (body=%s)", badBody, rec.Code, rec.Body.String())
+		}
+	}
+}

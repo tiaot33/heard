@@ -1979,3 +1979,84 @@ func formatActionItemDiff(oldItem, newItem provider.ActionItem) string {
 	}
 	return fmt.Sprintf("%s (%s)", taskPart, strings.Join(meta, ", "))
 }
+
+type HotwordItem struct {
+	Term      string `json:"term"`
+	CreatedAt string `json:"created_at"`
+}
+
+type AddHotwordsOutput struct {
+	Added    int           `json:"added"`
+	Total    int           `json:"total"`
+	Hotwords []HotwordItem `json:"hotwords"`
+}
+
+type DeleteHotwordsOutput struct {
+	Deleted  int           `json:"deleted"`
+	Total    int           `json:"total"`
+	Hotwords []HotwordItem `json:"hotwords"`
+}
+
+func (s *Service) ListHotwords(ctx context.Context) ([]HotwordItem, error) {
+	rows, err := s.store.ListHotwords(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list hotwords: %w", err)
+	}
+	out := make([]HotwordItem, len(rows))
+	for i, hw := range rows {
+		out[i] = HotwordItem{
+			Term:      hw.Term,
+			CreatedAt: hw.CreatedAt,
+		}
+	}
+	return out, nil
+}
+
+func (s *Service) AddHotwords(ctx context.Context, terms []string) (AddHotwordsOutput, error) {
+	if len(terms) == 0 {
+		return AddHotwordsOutput{}, validationErrorf("at least one hotword term is required")
+	}
+	added, err := s.store.AddHotwords(ctx, terms, s.now())
+	if err != nil {
+		if valErr, ok := errors.AsType[*db.ValidationError](err); ok {
+			return AddHotwordsOutput{}, &ValidationError{Msg: valErr.Msg}
+		}
+		return AddHotwordsOutput{}, fmt.Errorf("add hotwords: %w", err)
+	}
+	items, err := s.ListHotwords(ctx)
+	if err != nil {
+		return AddHotwordsOutput{}, err
+	}
+	return AddHotwordsOutput{
+		Added:    added,
+		Total:    len(items),
+		Hotwords: items,
+	}, nil
+}
+
+func (s *Service) DeleteHotwords(ctx context.Context, terms []string) (DeleteHotwordsOutput, error) {
+	if len(terms) == 0 {
+		return DeleteHotwordsOutput{}, validationErrorf("at least one hotword term is required")
+	}
+	cleaned := make([]string, 0, len(terms))
+	for _, raw := range terms {
+		term := strings.TrimSpace(raw)
+		if term == "" {
+			return DeleteHotwordsOutput{}, validationErrorf("hotword term must not be empty")
+		}
+		cleaned = append(cleaned, term)
+	}
+	deleted, err := s.store.DeleteHotwords(ctx, cleaned)
+	if err != nil {
+		return DeleteHotwordsOutput{}, fmt.Errorf("delete hotwords: %w", err)
+	}
+	items, err := s.ListHotwords(ctx)
+	if err != nil {
+		return DeleteHotwordsOutput{}, err
+	}
+	return DeleteHotwordsOutput{
+		Deleted:  deleted,
+		Total:    len(items),
+		Hotwords: items,
+	}, nil
+}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -268,5 +269,68 @@ func TestCLIDraftsSessionIDVerificationAndRequiredReason(t *testing.T) {
 	)
 	if approved.Status != "approved" {
 		t.Fatalf("expected approved status with matching --session-id, got %+v", approved)
+	}
+}
+
+func TestCLIHotwordsSubcommands(t *testing.T) {
+	if !strings.Contains(UsageText, "hotwords") {
+		t.Fatalf("UsageText %q missing hotwords", UsageText)
+	}
+
+	dataDir := t.TempDir()
+	addOut := runCLIJSON[service.AddHotwordsOutput](t, dataDir,
+		"hotwords", "add", "--data-dir", dataDir, "--json", "TiDB", "OceanBase", "飞书文档",
+	)
+	if addOut.Added != 3 || addOut.Total != 3 {
+		t.Fatalf("unexpected add output: %+v", addOut)
+	}
+
+	addAfter := runCLIJSON[service.AddHotwordsOutput](t, dataDir,
+		"hotwords", "add", "Anker", "TiDB", "--data-dir", dataDir, "--json",
+	)
+	if addAfter.Added != 1 || addAfter.Total != 4 {
+		t.Fatalf("unexpected second add (flags after terms): %+v", addAfter)
+	}
+
+	listed := runCLIJSON[struct {
+		Hotwords []service.HotwordItem `json:"hotwords"`
+	}](t, dataDir, "hotwords", "list", "--data-dir", dataDir, "--json")
+	if len(listed.Hotwords) != 4 {
+		t.Fatalf("listed hotwords count = %d, want 4 (%+v)", len(listed.Hotwords), listed.Hotwords)
+	}
+
+	remOut := runCLIJSON[service.DeleteHotwordsOutput](t, dataDir,
+		"hotwords", "remove", "--data-dir", dataDir, "--json", "OceanBase", "NonExistent",
+	)
+	if remOut.Deleted != 1 || remOut.Total != 3 {
+		t.Fatalf("unexpected remove output: %+v", remOut)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if err := Run(t.Context(), []string{"hotwords", "list", "--data-dir", dataDir}, IO{
+		Getenv: func(string) string { return "" },
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}); err != nil {
+		t.Fatalf("plain text hotwords list failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "TiDB\t") || strings.Contains(stdout.String(), "OceanBase\t") {
+		t.Fatalf("unexpected plain text list output: %q", stdout.String())
+	}
+
+	if err := Run(t.Context(), []string{"hotwords", "unknown"}, IO{
+		Getenv: func(string) string { return "" },
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	}); err == nil {
+		t.Fatal("expected error for unknown hotwords action")
+	}
+
+	if err := Run(t.Context(), []string{"hotwords", "add", "--data-dir", dataDir}, IO{
+		Getenv: func(string) string { return "" },
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	}); err == nil {
+		t.Fatal("expected error when hotwords add has no terms")
 	}
 }

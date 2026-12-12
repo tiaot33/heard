@@ -22,7 +22,7 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/service"
 )
 
-const UsageText = "usage: heard <serve|mcp|search|sessions|overview|transcript|stats|ingest|job|propose-edit|drafts> [flags]"
+const UsageText = "usage: heard <serve|mcp|search|sessions|overview|transcript|stats|ingest|job|propose-edit|drafts|hotwords> [flags]"
 
 type IO struct {
 	Getenv func(string) string
@@ -133,6 +133,8 @@ func Run(ctx context.Context, args []string, stdio IO) error {
 		return runProposeEdit(ctx, args[1:], stdio)
 	case "drafts":
 		return runDrafts(ctx, args[1:], stdio)
+	case "hotwords":
+		return runHotwords(ctx, args[1:], stdio)
 	default:
 		return fmt.Errorf("unknown subcommand %q (%s)", args[0], UsageText)
 	}
@@ -571,6 +573,116 @@ func runDrafts(ctx context.Context, args []string, stdio IO) error {
 	default:
 		return fmt.Errorf("unknown drafts action %q (expected list, approve, or reject)", action)
 	}
+}
+
+func runHotwords(ctx context.Context, args []string, stdio IO) error {
+	if len(args) == 0 {
+		return errors.New("usage: heard hotwords <list|add|remove> [flags] [terms...]")
+	}
+	action := args[0]
+	fs := flag.NewFlagSet("hotwords "+action, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	lf := bindLocalFlags(fs, stdio.Getenv, false)
+
+	var asJSON bool
+	fs.BoolVar(&asJSON, "json", false, "Output JSON")
+
+	var (
+		terms []string
+		err   error
+	)
+	switch action {
+	case "list":
+		if err = parseFlagsNoPositionals(fs, args[1:]); err != nil {
+			return err
+		}
+	case "add", "remove":
+		terms, err = parseHotwordsArgs(fs, args[1:])
+		if err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("unknown hotwords action %q (expected list, add, or remove)", action)
+	}
+
+	svc, cleanup, err := openLocalService(ctx, lf, false)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	switch action {
+	case "list":
+		items, err := svc.ListHotwords(ctx)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return writeJSONOutput(stdio.Stdout, map[string]any{"hotwords": items})
+		}
+		for _, hw := range items {
+			fmt.Fprintf(stdio.Stdout, "%s\t%s\n", hw.Term, hw.CreatedAt)
+		}
+		return nil
+
+	case "add":
+		out, err := svc.AddHotwords(ctx, terms)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return writeJSONOutput(stdio.Stdout, out)
+		}
+		fmt.Fprintf(stdio.Stdout, "added=%d total=%d\n", out.Added, out.Total)
+		return nil
+
+	case "remove":
+		out, err := svc.DeleteHotwords(ctx, terms)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return writeJSONOutput(stdio.Stdout, out)
+		}
+		fmt.Fprintf(stdio.Stdout, "deleted=%d total=%d\n", out.Deleted, out.Total)
+		return nil
+	}
+	return nil
+}
+
+func parseHotwordsArgs(fs *flag.FlagSet, args []string) ([]string, error) {
+	var (
+		flagArgs []string
+		terms    []string
+	)
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			terms = append(terms, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			flagArgs = append(flagArgs, arg)
+			name := strings.TrimLeft(arg, "-")
+			if !strings.Contains(name, "=") {
+				if f := fs.Lookup(name); f != nil {
+					type boolFlagger interface{ IsBoolFlag() bool }
+					if bf, ok := f.Value.(boolFlagger); !ok || !bf.IsBoolFlag() {
+						if i+1 < len(args) {
+							i++
+							flagArgs = append(flagArgs, args[i])
+						}
+					}
+				}
+			}
+			continue
+		}
+		terms = append(terms, arg)
+	}
+	if err := fs.Parse(flagArgs); err != nil {
+		return nil, fmt.Errorf("parse flags: %w", err)
+	}
+	return terms, nil
 }
 
 func parseFlagsNoPositionals(fs *flag.FlagSet, args []string) error {

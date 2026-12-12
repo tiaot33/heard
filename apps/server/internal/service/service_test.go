@@ -428,3 +428,56 @@ func TestIngestAudioAndJobStatus(t *testing.T) {
 		t.Fatalf("unexpected GetJobStatus result: %+v", job)
 	}
 }
+
+func TestServiceHotwordsCRUDAndValidation(t *testing.T) {
+	ctx := t.Context()
+	svc, _, _ := setupServiceTest(t)
+
+	initial, err := svc.ListHotwords(ctx)
+	if err != nil {
+		t.Fatalf("ListHotwords empty: %v", err)
+	}
+	if len(initial) != 0 {
+		t.Fatalf("expected empty hotwords list, got %+v", initial)
+	}
+
+	if _, err := svc.AddHotwords(ctx, nil); err == nil {
+		t.Fatal("expected ValidationError for empty AddHotwords")
+	} else if _, ok := errors.AsType[*ValidationError](err); !ok {
+		t.Fatalf("expected *ValidationError, got %T (%v)", err, err)
+	}
+
+	if _, err := svc.AddHotwords(ctx, []string{"bad\nterm"}); err == nil {
+		t.Fatal("expected ValidationError for control char hotword")
+	} else if _, ok := errors.AsType[*ValidationError](err); !ok {
+		t.Fatalf("expected *ValidationError, got %T (%v)", err, err)
+	}
+
+	added, err := svc.AddHotwords(ctx, []string{" TiDB ", "OceanBase", "TiDB"})
+	if err != nil {
+		t.Fatalf("AddHotwords: %v", err)
+	}
+	if added.Added != 2 || added.Total != 2 || len(added.Hotwords) != 2 {
+		t.Fatalf("unexpected AddHotwords output: %+v", added)
+	}
+
+	if _, err := svc.DeleteHotwords(ctx, nil); err == nil {
+		t.Fatal("expected ValidationError for empty DeleteHotwords")
+	} else if _, ok := errors.AsType[*ValidationError](err); !ok {
+		t.Fatalf("expected *ValidationError, got %T (%v)", err, err)
+	}
+
+	if _, err := svc.DeleteHotwords(ctx, []string{"  "}); err == nil {
+		t.Fatal("expected ValidationError for blank delete term")
+	} else if _, ok := errors.AsType[*ValidationError](err); !ok {
+		t.Fatalf("expected *ValidationError, got %T (%v)", err, err)
+	}
+
+	del, err := svc.DeleteHotwords(ctx, []string{"TiDB", "UnknownTerm"})
+	if err != nil {
+		t.Fatalf("DeleteHotwords: %v", err)
+	}
+	if del.Deleted != 1 || del.Total != 1 || len(del.Hotwords) != 1 || del.Hotwords[0].Term != "OceanBase" {
+		t.Fatalf("unexpected DeleteHotwords output: %+v", del)
+	}
+}
