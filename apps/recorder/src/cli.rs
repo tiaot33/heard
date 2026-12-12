@@ -1,6 +1,7 @@
 use crate::chunker::{DEFAULT_CHUNK_SECS, recover_incomplete_sessions};
 use crate::detect::rules::{
-    BlacklistConfig, DEFAULT_END_GRACE_PERIOD, DEFAULT_ENTERTAINMENT_BLACKLIST, normalize_bundle_id,
+    BlacklistConfig, DEFAULT_END_GRACE_PERIOD, DEFAULT_ENTERTAINMENT_BLACKLIST,
+    normalize_process_identifier,
 };
 use crate::meta::{default_data_dir, hex_encode_lower, write_atomic_file_with_mode};
 use crate::outbox::Outbox;
@@ -645,7 +646,7 @@ impl RecorderConfig {
         let cleaned: BTreeSet<String> = self
             .custom_blacklist
             .iter()
-            .map(|id| normalize_bundle_id(id))
+            .map(|id| normalize_process_identifier(id))
             .filter(|id| !id.is_empty())
             .collect();
         self.custom_blacklist = cleaned.into_iter().collect();
@@ -734,7 +735,7 @@ impl RecorderConfig {
     ) -> ConfigSnapshot {
         let mut custom: BTreeSet<String> = self.custom_blacklist.iter().cloned().collect();
         for app in extra_apps {
-            let norm = normalize_bundle_id(app);
+            let norm = normalize_process_identifier(app);
             if !norm.is_empty() {
                 custom.insert(norm);
             }
@@ -790,7 +791,7 @@ impl RecorderConfig {
         }
         effective.extend(self.custom_blacklist.iter().cloned());
         for app in extra_apps {
-            let norm = normalize_bundle_id(app);
+            let norm = normalize_process_identifier(app);
             if !norm.is_empty() {
                 effective.insert(norm);
             }
@@ -1369,21 +1370,32 @@ mod windows_pipe_ipc {
     };
     use anyhow::{Context, Result, bail};
     use std::fs;
+    use std::mem::size_of;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::thread;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
-        ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-        ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-        WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_NO_DATA,
+        ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SEM_TIMEOUT, ERROR_SUCCESS, GENERIC_READ,
+        GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
+    };
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
+    };
+    use windows::Win32::Security::{
+        EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE,
-        FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+        OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+        WriteFile,
     };
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::Pipes::{
@@ -1391,11 +1403,14 @@ mod windows_pipe_ipc {
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
         WaitNamedPipeW,
     };
-    use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
-    use windows_core::PCWSTR;
+    use windows::Win32::System::Threading::{
+        CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, WaitForSingleObject,
+    };
+    use windows_core::{PCWSTR, PWSTR};
 
     const PIPE_BUFFER_BYTES: u32 = 65_536;
     const ACCEPT_POLL_MS: u32 = 50;
+    const MAX_DRAIN_WAIT: Duration = Duration::from_millis(500);
 
     struct OwnedWinHandle(HANDLE);
 
@@ -1422,6 +1437,136 @@ mod windows_pipe_ipc {
             // SAFETY: `self.0` is an exclusively owned valid Win32 handle.
             let _ = unsafe { CloseHandle(self.0) };
         }
+    }
+
+    struct OwnedLocalMem(*mut core::ffi::c_void);
+
+    impl Drop for OwnedLocalMem {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by a Win32 API that requires `LocalFree`.
+                let _ = unsafe { LocalFree(Some(HLOCAL(self.0))) };
+            }
+        }
+    }
+
+    struct CurrentUserTokenInfo {
+        buffer: Vec<u8>,
+    }
+
+    impl CurrentUserTokenInfo {
+        fn query() -> Result<Self> {
+            let mut raw_token = HANDLE::default();
+            // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle and
+            // `OpenProcessToken` opens a read-only `TOKEN_QUERY` handle into `raw_token`.
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) }
+                .context("OpenProcessToken(TOKEN_QUERY) failed")?;
+            let token = OwnedWinHandle::new(raw_token)
+                .context("OpenProcessToken returned invalid handle")?;
+
+            let mut needed = 0u32;
+            // SAFETY: First call with `None` buffer queries required byte length for `TokenUser`.
+            let first = unsafe { GetTokenInformation(token.raw(), TokenUser, None, 0, &mut needed) };
+            if let Err(err) = first
+                && err.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult()
+            {
+                return Err(err).context("GetTokenInformation(TokenUser) size query failed");
+            }
+            if needed < size_of::<TOKEN_USER>() as u32 {
+                bail!("GetTokenInformation(TokenUser) returned invalid length {needed}");
+            }
+
+            let mut buffer = vec![0u8; needed as usize];
+            // SAFETY: `buffer` has `needed` writable bytes for `TOKEN_USER` + backing SID bytes.
+            unsafe {
+                GetTokenInformation(
+                    token.raw(),
+                    TokenUser,
+                    Some(buffer.as_mut_ptr().cast()),
+                    needed,
+                    &mut needed,
+                )
+            }
+            .context("GetTokenInformation(TokenUser) failed")?;
+            Ok(Self { buffer })
+        }
+
+        fn sid(&self) -> PSID {
+            // SAFETY: `buffer` was populated by `GetTokenInformation(TokenUser)` and is at least
+            // `size_of::<TOKEN_USER>()` bytes long.
+            let token_user = unsafe { &*(self.buffer.as_ptr().cast::<TOKEN_USER>()) };
+            token_user.User.Sid
+        }
+
+        fn sid_string(&self) -> Result<String> {
+            let mut raw_str = PWSTR::null();
+            // SAFETY: `self.sid()` is a valid SID owned by `self.buffer`; `ConvertSidToStringSidW`
+            // allocates a UTF-16 string with `LocalAlloc` that we wrap in `OwnedLocalMem`.
+            unsafe { ConvertSidToStringSidW(self.sid(), &mut raw_str) }
+                .context("ConvertSidToStringSidW failed")?;
+            let _guard = OwnedLocalMem(raw_str.0.cast());
+            // SAFETY: `raw_str` is a valid NUL-terminated UTF-16 string from `ConvertSidToStringSidW`.
+            unsafe { raw_str.to_string() }.context("failed to decode current user SID string")
+        }
+    }
+
+    /// Builds a protected DACL granting `GENERIC_ALL` exclusively to the current user SID and `SYSTEM`.
+    fn build_owner_only_pipe_sd() -> Result<OwnedLocalMem> {
+        let user_sid = CurrentUserTokenInfo::query()?.sid_string()?;
+        let sddl = format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)");
+        let sddl_wide = encode_wide_nul(&sddl);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `sddl_wide` is NUL-terminated UTF-16 SDDL; returned descriptor is `LocalAlloc`'d.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl_wide.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+        }
+        .context("ConvertStringSecurityDescriptorToSecurityDescriptorW failed for pipe DACL")?;
+        Ok(OwnedLocalMem(sd.0))
+    }
+
+    /// Verifies that an opened named pipe handle is owned by the current process user SID
+    /// before sending any sensitive IPC payload (e.g. `auth_token`).
+    fn verify_pipe_owned_by_current_user(handle: HANDLE) -> Result<()> {
+        let current_user = CurrentUserTokenInfo::query()?;
+        let mut owner_sid = PSID::default();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `handle` is an open kernel object handle; `GetSecurityInfo` writes the owner
+        // SID pointer referencing the `LocalAlloc`'d security descriptor `sd`.
+        let status = unsafe {
+            GetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner_sid),
+                None,
+                None,
+                None,
+                Some(&mut sd),
+            )
+        };
+        let _sd_guard = OwnedLocalMem(sd.0);
+        if status != ERROR_SUCCESS {
+            bail!(
+                "GetSecurityInfo failed while verifying daemon pipe owner (error={})",
+                status.0
+            );
+        }
+        if owner_sid.is_invalid() {
+            bail!("daemon control pipe returned an invalid owner SID");
+        }
+        // SAFETY: Both `owner_sid` (backed by `_sd_guard`) and `current_user.sid()` are valid SIDs.
+        let is_owner = unsafe { EqualSid(owner_sid, current_user.sid()) }.is_ok();
+        if !is_owner {
+            bail!(
+                "refusing to connect to daemon control pipe owned by a different Windows user"
+            );
+        }
+        Ok(())
     }
 
     struct ServerPipeHandle {
@@ -1456,14 +1601,24 @@ mod windows_pipe_ipc {
             .context("CreateEventW returned invalid handle for named pipe I/O")
     }
 
-    fn create_pipe_instance(pipe_wide: &[u16], first_instance: bool) -> windows_core::Result<OwnedWinHandle> {
+    fn create_pipe_instance(
+        pipe_wide: &[u16],
+        first_instance: bool,
+    ) -> Result<OwnedWinHandle> {
+        let sd = build_owner_only_pipe_sd()?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
         let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
         if first_instance {
             open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
         }
         let pipe_mode =
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-        // SAFETY: `pipe_wide` is NUL-terminated UTF-16 and all flags are valid `CreateNamedPipeW` args.
+        // SAFETY: `pipe_wide` is NUL-terminated UTF-16 and `sa` points to the valid owner-only
+        // `SECURITY_DESCRIPTOR` kept alive by `sd` for the duration of `CreateNamedPipeW`.
         let raw = unsafe {
             CreateNamedPipeW(
                 PCWSTR(pipe_wide.as_ptr()),
@@ -1473,13 +1628,13 @@ mod windows_pipe_ipc {
                 PIPE_BUFFER_BYTES,
                 PIPE_BUFFER_BYTES,
                 IPC_IO_TIMEOUT.as_millis() as u32,
-                None,
+                Some(&sa),
             )
         };
         if raw == INVALID_HANDLE_VALUE {
-            return Err(windows_core::Error::from_thread());
+            return Err(windows_core::Error::from_thread().into());
         }
-        OwnedWinHandle::new(raw).ok_or_else(windows_core::Error::from_thread)
+        OwnedWinHandle::new(raw).ok_or_else(|| windows_core::Error::from_thread().into())
     }
 
     fn wait_overlapped_result(
@@ -1525,6 +1680,8 @@ mod windows_pipe_ipc {
         let mut chunk = [0u8; 4096];
 
         loop {
+            // SAFETY: Resetting our owned manual-reset event before each overlapped `ReadFile`.
+            let _ = unsafe { ResetEvent(event.raw()) };
             let mut overlapped = OVERLAPPED {
                 hEvent: event.raw(),
                 ..Default::default()
@@ -1586,6 +1743,8 @@ mod windows_pipe_ipc {
         let mut offset = 0usize;
 
         while offset < data.len() {
+            // SAFETY: Resetting our owned manual-reset event before each overlapped `WriteFile`.
+            let _ = unsafe { ResetEvent(event.raw()) };
             let mut overlapped = OVERLAPPED {
                 hEvent: event.raw(),
                 ..Default::default()
@@ -1614,12 +1773,50 @@ mod windows_pipe_ipc {
             offset += n;
         }
 
-        // SAFETY: Flushing an open pipe handle ensures the peer receives the full response.
-        let _ = unsafe { FlushFileBuffers(handle) };
+        // Note: We intentionally do NOT call `FlushFileBuffers(handle)` because on Win32 Named
+        // Pipes it ignores `FILE_FLAG_OVERLAPPED` and blocks indefinitely if a peer never reads.
         Ok(())
     }
 
-    fn write_pipe_response_best_effort(handle: HANDLE, response: &ControlResponse) {
+    /// Bounded overlapped wait for the client to finish reading the response and close its handle,
+    /// so `DisconnectNamedPipe` in `ServerPipeHandle::drop` does not discard in-flight response
+    /// bytes while still guaranteeing we never block past `deadline`.
+    fn wait_pipe_client_eof_bounded(handle: HANDLE, deadline: Instant) {
+        let drain_deadline = deadline.min(Instant::now() + MAX_DRAIN_WAIT);
+        if Instant::now() >= drain_deadline {
+            return;
+        }
+        let Ok(event) = create_manual_reset_event() else {
+            return;
+        };
+        let mut byte = [0u8; 1];
+        let mut overlapped = OVERLAPPED {
+            hEvent: event.raw(),
+            ..Default::default()
+        };
+        let mut read_now = 0u32;
+        // SAFETY: `handle` is an open overlapped pipe handle and `byte` / `overlapped` remain live
+        // until synchronous completion or `wait_overlapped_result` cancels and synchronizes I/O.
+        let res = unsafe {
+            ReadFile(
+                handle,
+                Some(&mut byte[..]),
+                Some(&mut read_now),
+                Some(&mut overlapped),
+            )
+        };
+        if let Err(err) = res
+            && err.code() == ERROR_IO_PENDING.to_hresult()
+        {
+            let _ = wait_overlapped_result(handle, &mut overlapped, event.raw(), drain_deadline);
+        }
+    }
+
+    fn write_pipe_response_best_effort(
+        handle: HANDLE,
+        response: &ControlResponse,
+        deadline: Instant,
+    ) {
         let mut bytes = match serde_json::to_vec(response) {
             Ok(b) if b.len() < MAX_IPC_MESSAGE_BYTES => b,
             Ok(_) => serde_json::to_vec(&ControlResponse::err(format!(
@@ -1632,7 +1829,9 @@ mod windows_pipe_ipc {
             return;
         }
         bytes.push(b'\n');
-        let _ = write_pipe_all_bounded(handle, &bytes, Instant::now() + IPC_IO_TIMEOUT);
+        if write_pipe_all_bounded(handle, &bytes, deadline).is_ok() {
+            wait_pipe_client_eof_bounded(handle, deadline);
+        }
     }
 
     fn serve_pipe_client_thread(
@@ -1646,6 +1845,7 @@ mod windows_pipe_ipc {
                 write_pipe_response_best_effort(
                     pipe.raw(),
                     &ControlResponse::err(format!("invalid IPC request: {err:#}")),
+                    deadline,
                 );
                 return;
             }
@@ -1657,6 +1857,7 @@ mod windows_pipe_ipc {
                 write_pipe_response_best_effort(
                     pipe.raw(),
                     &ControlResponse::err(format!("invalid IPC request JSON: {err}")),
+                    deadline,
                 );
                 return;
             }
@@ -1679,13 +1880,14 @@ mod windows_pipe_ipc {
             write_pipe_response_best_effort(
                 pipe.raw(),
                 &ControlResponse::err("daemon IPC queue is busy; retry shortly"),
+                deadline,
             );
             return;
         }
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         match resp_rx.recv_timeout(remaining) {
-            Ok(resp) => write_pipe_response_best_effort(pipe.raw(), &resp),
+            Ok(resp) => write_pipe_response_best_effort(pipe.raw(), &resp, deadline),
             Err(_) => cancelled.store(true, Ordering::Release),
         }
     }
@@ -1699,10 +1901,12 @@ mod windows_pipe_ipc {
             let pipe_wide = encode_wide_nul(&pipe_name);
             let initial_pipe = match create_pipe_instance(&pipe_wide, true) {
                 Ok(h) => h,
-                Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => {
-                    bail!("another heard-recorder daemon is already listening on {pipe_name}");
-                }
                 Err(err) => {
+                    if let Some(win_err) = err.downcast_ref::<windows_core::Error>()
+                        && win_err.code() == ERROR_ACCESS_DENIED.to_hresult()
+                    {
+                        bail!("another heard-recorder daemon is already listening on {pipe_name}");
+                    }
                     return Err(err)
                         .with_context(|| format!("failed to create control named pipe {pipe_name}"));
                 }
@@ -1727,8 +1931,8 @@ mod windows_pipe_ipc {
                             None => match create_pipe_instance(&pipe_wide, false) {
                                 Ok(p) => p,
                                 Err(err) => {
-                                    eprintln!("ipc: warning: CreateNamedPipeW failed: {err}");
-                                    thread::sleep(std::time::Duration::from_millis(ACCEPT_POLL_MS as u64));
+                                    eprintln!("ipc: warning: CreateNamedPipeW failed: {err:#}");
+                                    thread::sleep(Duration::from_millis(ACCEPT_POLL_MS as u64));
                                     continue;
                                 }
                             },
@@ -1795,11 +1999,10 @@ mod windows_pipe_ipc {
                         };
                         let prev = active_clients.fetch_add(1, Ordering::AcqRel);
                         if prev >= MAX_CONCURRENT_IPC_CLIENTS {
+                            // Never block the accept thread writing to a potentially stalled client;
+                            // dropping `server_pipe` disconnects immediately so shutdown stays responsive.
                             active_clients.fetch_sub(1, Ordering::AcqRel);
-                            write_pipe_response_best_effort(
-                                server_pipe.raw(),
-                                &ControlResponse::err("too many concurrent IPC clients"),
-                            );
+                            drop(server_pipe);
                             continue;
                         }
 
@@ -1856,7 +2059,8 @@ mod windows_pipe_ipc {
         let deadline = Instant::now() + IPC_IO_TIMEOUT;
 
         let handle = loop {
-            // SAFETY: `pipe_wide` is NUL-terminated UTF-16 and all flags are valid `CreateFileW` args.
+            // SAFETY: `pipe_wide` is NUL-terminated UTF-16. `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS`
+            // prevents a squatting server from impersonating the client's security token.
             match unsafe {
                 CreateFileW(
                     PCWSTR(pipe_wide.as_ptr()),
@@ -1864,7 +2068,7 @@ mod windows_pipe_ipc {
                     FILE_SHARE_NONE,
                     None,
                     OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
                     None,
                 )
             } {
@@ -1893,6 +2097,10 @@ mod windows_pipe_ipc {
                 }
             }
         };
+
+        // Verify the pipe server belongs to the current Windows user before transmitting any
+        // credentials (such as `auth_token`) or control commands.
+        verify_pipe_owned_by_current_user(handle.raw())?;
 
         write_pipe_all_bounded(handle.raw(), &payload, deadline)
             .context("failed to write IPC request to named pipe")?;
@@ -2568,12 +2776,12 @@ pub fn apply_blacklist_action(
         BlacklistAction::Remove { apps } => {
             let remove_set: BTreeSet<String> = apps
                 .into_iter()
-                .map(|a| normalize_bundle_id(&a))
+                .map(|a| normalize_process_identifier(&a))
                 .filter(|a| !a.is_empty())
                 .collect();
             apply_blacklist_mutation_locked(data_dir, |cfg| {
                 cfg.custom_blacklist
-                    .retain(|existing| !remove_set.contains(&normalize_bundle_id(existing)));
+                    .retain(|existing| !remove_set.contains(&normalize_process_identifier(existing)));
                 cfg.normalize();
                 Ok(ControlRequest::BlacklistSet {
                     apps: cfg.custom_blacklist.clone(),
@@ -4431,5 +4639,33 @@ mod tests {
         assert_eq!(pipe_a, pipe_a_alt);
         assert_eq!(pipe_a, pipe_a_ext);
         assert_ne!(pipe_a, pipe_b);
+    }
+
+    #[test]
+    fn custom_windows_full_path_blacklist_normalizes_and_removes_consistently() {
+        let data_dir = temp_data_dir("win-path-blacklist");
+        let snap = apply_blacklist_action(
+            &data_dir,
+            BlacklistAction::Add {
+                apps: vec![r"C:\Program Files\MyApp\MusicPlayer.exe".to_owned()],
+            },
+        )
+        .unwrap();
+        assert_eq!(snap.custom_apps, vec!["musicplayer.exe".to_owned()]);
+
+        let cfg = RecorderConfig::load(&data_dir).unwrap();
+        let bl = cfg.to_blacklist_config(&[], false);
+        assert!(bl.is_blacklisted("MusicPlayer.exe"));
+        assert!(bl.is_blacklisted(r"C:\Program Files\MyApp\MusicPlayer.exe"));
+
+        let removed = apply_blacklist_action(
+            &data_dir,
+            BlacklistAction::Remove {
+                apps: vec![r"D:\Other\MusicPlayer.exe".to_owned()],
+            },
+        )
+        .unwrap();
+        assert!(removed.custom_apps.is_empty());
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }
