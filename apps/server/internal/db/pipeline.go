@@ -9,6 +9,7 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -31,6 +32,7 @@ type AudioAsset struct {
 	IsFinalChunk     bool
 	Role             string
 	ASRDone          bool
+	CorrectionDone   bool
 	SourceType       string
 	SourceApp        string
 	DeviceName       string
@@ -78,9 +80,14 @@ type TranscriptSegment struct {
 	Channel      string
 	StartMs      int64
 	EndMs        int64
-	Text         string
-	Confidence   float64
-	CreatedAt    string
+	Text          string
+	CorrectedText string
+	Confidence    float64
+	CreatedAt     string
+}
+
+func (s TranscriptSegment) EffectiveText() string {
+	return cmp.Or(s.CorrectedText, s.Text)
 }
 
 type SemanticChunk struct {
@@ -631,20 +638,21 @@ func syncPendingSessionStatusTx(ctx context.Context, tx *sql.Tx, sessionID, excl
 
 func (s *Store) GetAudioAsset(ctx context.Context, assetID string) (AudioAsset, error) {
 	var (
-		a          AudioAsset
-		clientID   sql.NullString
-		isFinalInt int
-		asrDoneInt int
+		a                 AudioAsset
+		clientID          sql.NullString
+		isFinalInt        int
+		asrDoneInt        int
+		correctionDoneInt int
 	)
 	err := s.reader.QueryRowContext(ctx, `
-		SELECT id, session_id, session_client_id, chunk_index, is_final_chunk, role, asr_done,
+		SELECT id, session_id, session_client_id, chunk_index, is_final_chunk, role, asr_done, correction_done,
 		       source_type, source_app, device_name, channel_layout, sample_rate_hz, codec,
 		       started_at, ended_at, duration_ms, sha256, byte_size, storage_path,
 		       original_filename, meta_json, created_at
 		FROM audio_assets
 		WHERE id = ?
 	`, assetID).Scan(
-		&a.ID, &a.SessionID, &clientID, &a.ChunkIndex, &isFinalInt, &a.Role, &asrDoneInt,
+		&a.ID, &a.SessionID, &clientID, &a.ChunkIndex, &isFinalInt, &a.Role, &asrDoneInt, &correctionDoneInt,
 		&a.SourceType, &a.SourceApp, &a.DeviceName, &a.ChannelLayout, &a.SampleRateHz, &a.Codec,
 		&a.StartedAt, &a.EndedAt, &a.DurationMs, &a.SHA256, &a.ByteSize, &a.StoragePath,
 		&a.OriginalFilename, &a.MetaJSON, &a.CreatedAt,
@@ -657,12 +665,13 @@ func (s *Store) GetAudioAsset(ctx context.Context, assetID string) (AudioAsset, 
 	}
 	a.IsFinalChunk = isFinalInt != 0
 	a.ASRDone = asrDoneInt != 0
+	a.CorrectionDone = correctionDoneInt != 0
 	return a, nil
 }
 
 func (s *Store) ListSessionAudioAssets(ctx context.Context, sessionID string) ([]AudioAsset, error) {
 	rows, err := s.reader.QueryContext(ctx, `
-		SELECT id, session_id, session_client_id, chunk_index, is_final_chunk, role, asr_done,
+		SELECT id, session_id, session_client_id, chunk_index, is_final_chunk, role, asr_done, correction_done,
 		       source_type, source_app, device_name, channel_layout, sample_rate_hz, codec,
 		       started_at, ended_at, duration_ms, sha256, byte_size, storage_path,
 		       original_filename, meta_json, created_at
@@ -678,13 +687,14 @@ func (s *Store) ListSessionAudioAssets(ctx context.Context, sessionID string) ([
 	assets := []AudioAsset{}
 	for rows.Next() {
 		var (
-			a          AudioAsset
-			clientID   sql.NullString
-			isFinalInt int
-			asrDoneInt int
+			a                 AudioAsset
+			clientID          sql.NullString
+			isFinalInt        int
+			asrDoneInt        int
+			correctionDoneInt int
 		)
 		if err := rows.Scan(
-			&a.ID, &a.SessionID, &clientID, &a.ChunkIndex, &isFinalInt, &a.Role, &asrDoneInt,
+			&a.ID, &a.SessionID, &clientID, &a.ChunkIndex, &isFinalInt, &a.Role, &asrDoneInt, &correctionDoneInt,
 			&a.SourceType, &a.SourceApp, &a.DeviceName, &a.ChannelLayout, &a.SampleRateHz, &a.Codec,
 			&a.StartedAt, &a.EndedAt, &a.DurationMs, &a.SHA256, &a.ByteSize, &a.StoragePath,
 			&a.OriginalFilename, &a.MetaJSON, &a.CreatedAt,
@@ -696,6 +706,7 @@ func (s *Store) ListSessionAudioAssets(ctx context.Context, sessionID string) ([
 		}
 		a.IsFinalChunk = isFinalInt != 0
 		a.ASRDone = asrDoneInt != 0
+		a.CorrectionDone = correctionDoneInt != 0
 		assets = append(assets, a)
 	}
 	if err := rows.Err(); err != nil {
@@ -801,13 +812,65 @@ func (s *Store) SaveAssetTranscript(ctx context.Context, jobID, leaseToken, sess
 		}
 
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE audio_assets SET asr_done = 1 WHERE id = ?
+			UPDATE audio_assets SET asr_done = 1, correction_done = 0 WHERE id = ?
 		`, assetID); err != nil {
 			return fmt.Errorf("mark asset asr_done: %w", err)
 		}
 
 		if err := reindexTranscriptSegmentsTx(ctx, tx, sessionID); err != nil {
 			return err
+		}
+
+		loaded, err := buildSessionTranscriptSnapshotTx(ctx, tx, sessionID)
+		if err != nil {
+			return err
+		}
+		snap = loaded
+		return nil
+	})
+	if err != nil {
+		return SessionTranscriptSnapshot{}, err
+	}
+	return snap, nil
+}
+
+func (s *Store) SaveAssetCorrections(ctx context.Context, jobID, leaseToken, sessionID, assetID string, corrections map[int64]string, now time.Time) (SessionTranscriptSnapshot, error) {
+	nowUTC := now.UTC()
+	var snap SessionTranscriptSnapshot
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		owned, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, nowUTC)
+		if err != nil {
+			return err
+		}
+		if err := assertPrimaryAsset(owned); err != nil {
+			return err
+		}
+		if owned.sessionID != sessionID || owned.assetID != assetID {
+			return ErrAssetSuperseded
+		}
+
+		if len(corrections) > 0 {
+			stmt, err := tx.PrepareContext(ctx, `
+				UPDATE transcript_segments
+				SET corrected_text = ?
+				WHERE id = ? AND session_id = ? AND asset_id = ?
+			`)
+			if err != nil {
+				return fmt.Errorf("prepare transcript correction update: %w", err)
+			}
+			defer stmt.Close()
+
+			for _, segID := range slices.Sorted(maps.Keys(corrections)) {
+				if _, err := stmt.ExecContext(ctx, corrections[segID], segID, sessionID, assetID); err != nil {
+					return fmt.Errorf("update transcript segment %d corrected_text: %w", segID, err)
+				}
+			}
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE audio_assets SET correction_done = 1 WHERE id = ?
+		`, assetID); err != nil {
+			return fmt.Errorf("mark asset correction_done: %w", err)
 		}
 
 		loaded, err := buildSessionTranscriptSnapshotTx(ctx, tx, sessionID)
@@ -968,7 +1031,7 @@ func computeSessionSnapshotTx(ctx context.Context, tx *sql.Tx, sessionID string)
 	}
 
 	sRows, err := tx.QueryContext(ctx, `
-		SELECT id, session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at
+		SELECT id, session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, created_at
 		FROM transcript_segments
 		WHERE session_id = ?
 		ORDER BY seq ASC, id ASC
@@ -981,13 +1044,13 @@ func computeSessionSnapshotTx(ctx context.Context, tx *sql.Tx, sessionID string)
 		var seg TranscriptSegment
 		if err := sRows.Scan(
 			&seg.ID, &seg.SessionID, &seg.AssetID, &seg.Seq, &seg.SpeakerLabel, &seg.Channel,
-			&seg.StartMs, &seg.EndMs, &seg.Text, &seg.Confidence, &seg.CreatedAt,
+			&seg.StartMs, &seg.EndMs, &seg.Text, &seg.CorrectedText, &seg.Confidence, &seg.CreatedAt,
 		); err != nil {
 			_ = sRows.Close()
 			return false, nil, "", fmt.Errorf("scan segment for snapshot: %w", err)
 		}
-		fmt.Fprintf(h, "seg|%d|%s|%d|%s|%s|%d|%d|%s\n",
-			seg.ID, seg.AssetID, seg.Seq, seg.SpeakerLabel, seg.Channel, seg.StartMs, seg.EndMs, seg.Text)
+		fmt.Fprintf(h, "seg|%d|%s|%d|%s|%s|%d|%d|%s|%s\n",
+			seg.ID, seg.AssetID, seg.Seq, seg.SpeakerLabel, seg.Channel, seg.StartMs, seg.EndMs, seg.Text, seg.CorrectedText)
 		segs = append(segs, seg)
 	}
 	if err := sRows.Err(); err != nil {
@@ -1429,7 +1492,7 @@ func mergeTagArraysJSON(existingJSON string, incoming []string) string {
 
 func (s *Store) ListTranscriptSegments(ctx context.Context, sessionID string) ([]TranscriptSegment, error) {
 	rows, err := s.reader.QueryContext(ctx, `
-		SELECT id, session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at
+		SELECT id, session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, created_at
 		FROM transcript_segments
 		WHERE session_id = ?
 		ORDER BY seq ASC, id ASC
@@ -1444,7 +1507,7 @@ func (s *Store) ListTranscriptSegments(ctx context.Context, sessionID string) ([
 		var seg TranscriptSegment
 		if err := rows.Scan(
 			&seg.ID, &seg.SessionID, &seg.AssetID, &seg.Seq, &seg.SpeakerLabel, &seg.Channel,
-			&seg.StartMs, &seg.EndMs, &seg.Text, &seg.Confidence, &seg.CreatedAt,
+			&seg.StartMs, &seg.EndMs, &seg.Text, &seg.CorrectedText, &seg.Confidence, &seg.CreatedAt,
 		); err != nil {
 			return nil, err
 		}

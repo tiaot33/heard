@@ -163,3 +163,119 @@ func TestLeaseFencingWithoutContenderABAAndSubMillisecondPrecision(t *testing.T)
 		t.Fatalf("fresh token UpdateJobStage failed: %v", err)
 	}
 }
+
+func TestMigrationV5CorrectionTwoLayerAndFTS5Sync(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "v5.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	var v5Count int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 5`).Scan(&v5Count); err != nil || v5Count != 1 {
+		t.Fatalf("schema_migrations v5 count = %d, err = %v", v5Count, err)
+	}
+
+	sessID, assetID, jobID := seedTestJob(t, store, 3)
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	job, ok, err := store.ClaimNextJob(ctx, t0, 5*time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("ClaimNextJob = (%+v, %v, %v)", job, ok, err)
+	}
+
+	rawSeg0 := "今天演示飞数妙计和太瑞的接入方案。"
+	rawSeg1 := "这部分音频转写完全准确无需修正。"
+	snap1, err := store.SaveAssetTranscript(ctx, jobID, job.LeaseToken, sessID, assetID, []TranscriptSegment{
+		{Seq: 0, SpeakerLabel: "[我]", Channel: "left", StartMs: 0, EndMs: 4000, Text: rawSeg0, Confidence: 0.95, CreatedAt: FormatTimestamp(t0)},
+		{Seq: 1, SpeakerLabel: "spk_0", Channel: "right", StartMs: 4500, EndMs: 8000, Text: rawSeg1, Confidence: 0.96, CreatedAt: FormatTimestamp(t0)},
+	}, t0.Add(time.Second))
+	if err != nil {
+		t.Fatalf("SaveAssetTranscript: %v", err)
+	}
+	if len(snap1.Segments) != 2 {
+		t.Fatalf("len(snap1.Segments) = %d, want 2", len(snap1.Segments))
+	}
+
+	assetBefore, err := store.GetAudioAsset(ctx, assetID)
+	if err != nil {
+		t.Fatalf("GetAudioAsset: %v", err)
+	}
+	if !assetBefore.ASRDone || assetBefore.CorrectionDone {
+		t.Fatalf("unexpected asset flags before correction: asr_done=%v correction_done=%v", assetBefore.ASRDone, assetBefore.CorrectionDone)
+	}
+
+	countFTS := func(q string) int {
+		t.Helper()
+		var n int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_segments_fts WHERE transcript_segments_fts MATCH ?`, q).Scan(&n); err != nil {
+			t.Fatalf("FTS match %q: %v", q, err)
+		}
+		return n
+	}
+	if got := countFTS(`"飞数妙计"`); got != 1 {
+		t.Fatalf("raw FTS match 飞数妙计 = %d, want 1", got)
+	}
+	if got := countFTS(`"飞书妙记"`); got != 0 {
+		t.Fatalf("raw FTS match 飞书妙记 = %d, want 0", got)
+	}
+
+	if _, err := store.SaveAssetCorrections(ctx, jobID, "wrong-token", sessID, assetID, map[int64]string{
+		snap1.Segments[0].ID: "今天演示飞书妙记和Tauri的接入方案。",
+	}, t0.Add(2*time.Second)); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("SaveAssetCorrections with bad token = %v, want ErrLeaseLost", err)
+	}
+
+	correctedSeg0 := "今天演示飞书妙记和Tauri的接入方案。"
+	snap2, err := store.SaveAssetCorrections(ctx, jobID, job.LeaseToken, sessID, assetID, map[int64]string{
+		snap1.Segments[0].ID: correctedSeg0,
+	}, t0.Add(2*time.Second))
+	if err != nil {
+		t.Fatalf("SaveAssetCorrections: %v", err)
+	}
+	if snap2.SnapshotHash == snap1.SnapshotHash {
+		t.Fatal("expected SnapshotHash to change after applying corrections")
+	}
+
+	assetAfter, err := store.GetAudioAsset(ctx, assetID)
+	if err != nil {
+		t.Fatalf("GetAudioAsset after correction: %v", err)
+	}
+	if !assetAfter.CorrectionDone {
+		t.Fatal("expected audio_assets.correction_done = 1")
+	}
+
+	segs, err := store.ListTranscriptSegments(ctx, sessID)
+	if err != nil {
+		t.Fatalf("ListTranscriptSegments: %v", err)
+	}
+	if segs[0].Text != rawSeg0 {
+		t.Fatalf("raw text mutated: got %q, want %q", segs[0].Text, rawSeg0)
+	}
+	if segs[0].CorrectedText != correctedSeg0 || segs[0].EffectiveText() != correctedSeg0 {
+		t.Fatalf("seg0 corrected/effective mismatch: %+v", segs[0])
+	}
+	if segs[1].Text != rawSeg1 || segs[1].CorrectedText != "" || segs[1].EffectiveText() != rawSeg1 {
+		t.Fatalf("seg1 unexpected state: %+v", segs[1])
+	}
+
+	if got := countFTS(`"飞书妙记"`); got != 1 {
+		t.Fatalf("corrected FTS match 飞书妙记 = %d, want 1", got)
+	}
+	if got := countFTS(`"Tauri"`); got != 1 {
+		t.Fatalf("corrected FTS match Tauri = %d, want 1", got)
+	}
+	if got := countFTS(`"飞数妙计"`); got != 0 {
+		t.Fatalf("stale FTS match 飞数妙计 = %d, want 0", got)
+	}
+
+	if _, err := store.Writer().ExecContext(ctx, `DELETE FROM transcript_segments WHERE id = ?`, segs[0].ID); err != nil {
+		t.Fatalf("delete corrected segment: %v", err)
+	}
+	if got := countFTS(`"飞书妙记"`); got != 0 {
+		t.Fatalf("deleted segment still matched in FTS: %d", got)
+	}
+	if got := countFTS(`"完全准确"`); got != 1 {
+		t.Fatalf("surviving segment FTS match = %d, want 1", got)
+	}
+}
