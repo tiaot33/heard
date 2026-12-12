@@ -560,7 +560,7 @@ func TestWorkerForwardsHotwordsDualAndSingleTrack(t *testing.T) {
 	t.Run("single_track_with_hotwords", func(t *testing.T) {
 		store, dataDir, _ := setupPipelineTestEnv(t, "mono_mixed", "", nil)
 		want := []string{"OceanBase", "TiDB", "飞书文档"}
-		if _, err := store.AddHotwords(ctx, want, time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)); err != nil {
+		if _, _, err := store.AddHotwords(ctx, want, time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)); err != nil {
 			t.Fatalf("AddHotwords: %v", err)
 		}
 		var captured [][]string
@@ -589,7 +589,7 @@ func TestWorkerForwardsHotwordsDualAndSingleTrack(t *testing.T) {
 		}
 		store, dataDir, _ := setupPipelineTestEnv(t, "dual_me_remote", "", nil)
 		want := []string{"Anker", "OceanBase", "TiDB"}
-		if _, err := store.AddHotwords(ctx, want, time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)); err != nil {
+		if _, _, err := store.AddHotwords(ctx, want, time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)); err != nil {
 			t.Fatalf("AddHotwords: %v", err)
 		}
 
@@ -634,7 +634,7 @@ func BenchmarkLoadHotwordsAndFormatPrompt500(b *testing.B) {
 	for i := range db.MaxHotwordsCount {
 		terms[i] = fmt.Sprintf("专有名词Term%03d", i)
 	}
-	if _, err := store.AddHotwords(ctx, terms, time.Now().UTC()); err != nil {
+	if _, _, err := store.AddHotwords(ctx, terms, time.Now().UTC()); err != nil {
 		b.Fatalf("AddHotwords: %v", err)
 	}
 
@@ -667,7 +667,7 @@ func TestPerfHotwordsLoadAndFormat500Latency(t *testing.T) {
 	for i := range db.MaxHotwordsCount {
 		terms[i] = fmt.Sprintf("专有名词Term%03d", i)
 	}
-	if _, err := store.AddHotwords(ctx, terms, time.Now().UTC()); err != nil {
+	if _, _, err := store.AddHotwords(ctx, terms, time.Now().UTC()); err != nil {
 		t.Fatalf("AddHotwords: %v", err)
 	}
 
@@ -698,6 +698,10 @@ func TestPerfHotwordsLoadAndFormat500Latency(t *testing.T) {
 	maxDur := samples[len(samples)-1]
 	t.Logf("500-hotword ListHotwords+FormatOpenAIHotwordPrompt (%d runs): p50=%v p95=%v p99=%v max=%v (gate p95 <= 2ms, baseline 0ms)",
 		iterations, p50, p95, p99, maxDur)
+	if raceDetectorEnabled {
+		t.Logf("skipping 2ms wall-clock assertion under -race (p95=%v)", p95)
+		return
+	}
 	if p95 > 2*time.Millisecond {
 		t.Fatalf("performance gate FAILED: p95 %v > 2ms", p95)
 	}

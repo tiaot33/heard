@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	json "encoding/json/v2"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -333,4 +334,27 @@ func TestCLIHotwordsSubcommands(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected error when hotwords add has no terms")
 	}
+
+	failW := errWriter{err: errors.New("broken pipe")}
+	for _, args := range [][]string{
+		{"hotwords", "list", "--data-dir", dataDir},
+		{"hotwords", "add", "--data-dir", dataDir, "PipeTerm"},
+		{"hotwords", "remove", "--data-dir", dataDir, "PipeTerm"},
+	} {
+		if err := Run(t.Context(), args, IO{
+			Getenv: func(string) string { return "" },
+			Stdout: failW,
+			Stderr: io.Discard,
+		}); err == nil {
+			t.Fatalf("expected stdout write error for %v", args)
+		}
+	}
+}
+
+type errWriter struct {
+	err error
+}
+
+func (w errWriter) Write([]byte) (int, error) {
+	return 0, w.err
 }

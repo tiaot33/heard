@@ -622,5 +622,9 @@ func TestHotwordsHTTPAPIAuthAndCRUD(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("POST bad body %q = %d, want 400 (body=%s)", badBody, rec.Code, rec.Body.String())
 		}
+		rec = doReq(http.MethodDelete, badBody)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("DELETE bad body %q = %d, want 400 (body=%s)", badBody, rec.Code, rec.Body.String())
+		}
 	}
 }

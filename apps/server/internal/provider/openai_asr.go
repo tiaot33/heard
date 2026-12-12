@@ -19,10 +19,49 @@ import (
 	"unicode/utf8"
 )
 
-const maxOpenAIHotwordPromptRunes = 800
+const (
+	maxOpenAIHotwordPromptRunes = 800
+	maxWhisperPromptTokens      = 224
+)
 
-func FormatOpenAIHotwordPrompt(basePrompt string, hotwords []string) string {
-	base := strings.TrimSpace(basePrompt)
+func openAIModelSupportsPrompt(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	return lower != "gpt-4o-transcribe-diarize" && !strings.HasPrefix(lower, "gpt-4o-transcribe-diarize-")
+}
+
+func isWhisperModel(model string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "whisper")
+}
+
+func estimateWhisperTokens(s string) int {
+	tokens := 0
+	asciiRun := 0
+	flushASCII := func() {
+		if asciiRun > 0 {
+			tokens += (asciiRun + 1) / 2
+			asciiRun = 0
+		}
+	}
+	for _, r := range s {
+		if r < utf8.RuneSelf {
+			if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == ',' {
+				flushASCII()
+				if r == ',' {
+					tokens++
+				}
+			} else {
+				asciiRun++
+			}
+			continue
+		}
+		flushASCII()
+		tokens += utf8.RuneLen(r)
+	}
+	flushASCII()
+	return tokens
+}
+
+func dedupeTrimmedHotwords(hotwords []string) []string {
 	terms := make([]string, 0, len(hotwords))
 	seen := make(map[string]struct{}, len(hotwords))
 	for _, raw := range hotwords {
@@ -36,40 +75,88 @@ func FormatOpenAIHotwordPrompt(basePrompt string, hotwords []string) string {
 		seen[term] = struct{}{}
 		terms = append(terms, term)
 	}
+	return terms
+}
+
+func FormatOpenAIHotwordPrompt(basePrompt string, hotwords []string) string {
+	return formatOpenAIHotwordPromptBounded(basePrompt, hotwords, maxOpenAIHotwordPromptRunes, 0)
+}
+
+func FormatOpenAIHotwordPromptForModel(model, basePrompt string, hotwords []string) string {
+	if !openAIModelSupportsPrompt(model) {
+		return ""
+	}
+	if isWhisperModel(model) {
+		return formatOpenAIHotwordPromptBounded(basePrompt, hotwords, maxOpenAIHotwordPromptRunes, maxWhisperPromptTokens)
+	}
+	return formatOpenAIHotwordPromptBounded(basePrompt, hotwords, maxOpenAIHotwordPromptRunes, 0)
+}
+
+func formatOpenAIHotwordPromptBounded(basePrompt string, hotwords []string, maxRunes, maxTokens int) string {
+	base := strings.TrimSpace(basePrompt)
+	terms := dedupeTrimmedHotwords(hotwords)
 	if len(terms) == 0 {
 		return base
 	}
 
 	var b strings.Builder
 	usedRunes := 0
+	usedTokens := 0
 	if base != "" {
 		baseRunes := utf8.RuneCountInString(base)
-		if baseRunes >= maxOpenAIHotwordPromptRunes {
+		baseTokens := 0
+		if maxTokens > 0 {
+			baseTokens = estimateWhisperTokens(base)
+		}
+		if baseRunes >= maxRunes || (maxTokens > 0 && baseTokens >= maxTokens) {
 			return base
 		}
 		b.WriteString(base)
 		usedRunes = baseRunes
+		usedTokens = baseTokens
 	}
 	for _, term := range terms {
 		sep := ""
 		sepRunes := 0
+		sepTokens := 0
 		if usedRunes > 0 {
 			sep = ", "
 			sepRunes = 2
+			if maxTokens > 0 {
+				sepTokens = 1
+			}
 		}
 		termRunes := utf8.RuneCountInString(term)
-		if usedRunes+sepRunes+termRunes > maxOpenAIHotwordPromptRunes {
+		termTokens := 0
+		if maxTokens > 0 {
+			termTokens = estimateWhisperTokens(term)
+		}
+		if usedRunes+sepRunes+termRunes > maxRunes || (maxTokens > 0 && usedTokens+sepTokens+termTokens > maxTokens) {
 			if usedRunes == 0 {
-				runes := []rune(term)
-				b.WriteString(string(runes[:maxOpenAIHotwordPromptRunes]))
+				b.WriteString(truncateTermToBudget(term, maxRunes, maxTokens))
 			}
 			break
 		}
 		b.WriteString(sep)
 		b.WriteString(term)
 		usedRunes += sepRunes + termRunes
+		usedTokens += sepTokens + termTokens
 	}
 	return b.String()
+}
+
+func truncateTermToBudget(term string, maxRunes, maxTokens int) string {
+	runes := []rune(term)
+	if len(runes) > maxRunes {
+		runes = runes[:maxRunes]
+	}
+	if maxTokens <= 0 {
+		return string(runes)
+	}
+	for len(runes) > 0 && estimateWhisperTokens(string(runes)) > maxTokens {
+		runes = runes[:len(runes)-1]
+	}
+	return string(runes)
 }
 
 type OpenAICompatASRConfig struct {
@@ -150,7 +237,7 @@ func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASR
 		}
 	}
 	lang := cmp.Or(strings.TrimSpace(req.Language), c.language)
-	prompt := FormatOpenAIHotwordPrompt(req.Prompt, req.Hotwords)
+	prompt := FormatOpenAIHotwordPromptForModel(c.model, req.Prompt, req.Hotwords)
 
 	pr, pw := io.Pipe()
 	bw := bufio.NewWriterSize(pw, 256*1024)

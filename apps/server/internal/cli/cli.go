@@ -621,7 +621,9 @@ func runHotwords(ctx context.Context, args []string, stdio IO) error {
 			return writeJSONOutput(stdio.Stdout, map[string]any{"hotwords": items})
 		}
 		for _, hw := range items {
-			fmt.Fprintf(stdio.Stdout, "%s\t%s\n", hw.Term, hw.CreatedAt)
+			if _, err := fmt.Fprintf(stdio.Stdout, "%s\t%s\n", hw.Term, hw.CreatedAt); err != nil {
+				return fmt.Errorf("write hotwords output: %w", err)
+			}
 		}
 		return nil
 
@@ -633,7 +635,9 @@ func runHotwords(ctx context.Context, args []string, stdio IO) error {
 		if asJSON {
 			return writeJSONOutput(stdio.Stdout, out)
 		}
-		fmt.Fprintf(stdio.Stdout, "added=%d total=%d\n", out.Added, out.Total)
+		if _, err := fmt.Fprintf(stdio.Stdout, "added=%d total=%d\n", out.Added, out.Total); err != nil {
+			return fmt.Errorf("write hotwords output: %w", err)
+		}
 		return nil
 
 	case "remove":
@@ -644,7 +648,9 @@ func runHotwords(ctx context.Context, args []string, stdio IO) error {
 		if asJSON {
 			return writeJSONOutput(stdio.Stdout, out)
 		}
-		fmt.Fprintf(stdio.Stdout, "deleted=%d total=%d\n", out.Deleted, out.Total)
+		if _, err := fmt.Fprintf(stdio.Stdout, "deleted=%d total=%d\n", out.Deleted, out.Total); err != nil {
+			return fmt.Errorf("write hotwords output: %w", err)
+		}
 		return nil
 	}
 	return nil

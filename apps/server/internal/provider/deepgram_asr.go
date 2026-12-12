@@ -14,15 +14,85 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
-const maxDeepgramKeyterms = 100
+const (
+	maxDeepgramHotwordTerms  = 100
+	maxDeepgramKeytermTokens = 450
+)
+
+func deepgramHotwordParam(model string) string {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	if lower == "nova-3" || strings.HasPrefix(lower, "nova-3-") ||
+		lower == "flux" || strings.HasPrefix(lower, "flux-") {
+		return "keyterm"
+	}
+	if lower == "nova-2" || strings.HasPrefix(lower, "nova-2-") ||
+		lower == "nova" || lower == "nova-1" || strings.HasPrefix(lower, "nova-1-") ||
+		lower == "enhanced" || strings.HasPrefix(lower, "enhanced-") ||
+		lower == "base" || strings.HasPrefix(lower, "base-") {
+		return "keywords"
+	}
+	if rest, ok := strings.CutPrefix(lower, "nova-"); ok && len(rest) > 0 && (rest[0] < '0' || rest[0] > '9') {
+		return "keywords"
+	}
+	return ""
+}
+
+func estimateDeepgramKeytermTokens(term string) int {
+	tokens := 0
+	asciiRun := 0
+	flushASCII := func() {
+		if asciiRun > 0 {
+			tokens += (asciiRun + 3) / 4
+			asciiRun = 0
+		}
+	}
+	for _, r := range term {
+		if r < utf8.RuneSelf {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+				asciiRun++
+			} else {
+				flushASCII()
+			}
+			continue
+		}
+		flushASCII()
+		tokens += 2
+	}
+	flushASCII()
+	return max(1, tokens)
+}
 
 func AppendDeepgramKeyterms(q url.Values, hotwords []string) {
-	added := 0
-	seen := make(map[string]struct{}, min(len(hotwords), maxDeepgramKeyterms))
+	AppendDeepgramHotwords(q, "nova-3", hotwords)
+}
+
+func AppendDeepgramHotwords(q url.Values, model string, hotwords []string) {
+	param := deepgramHotwordParam(model)
+	if param == "" || len(hotwords) == 0 {
+		return
+	}
+
+	existing := q[param]
+	seen := make(map[string]struct{}, len(existing)+min(len(hotwords), maxDeepgramHotwordTerms))
+	usedTerms := 0
+	usedTokens := 0
+	for _, raw := range existing {
+		term := strings.TrimSpace(raw)
+		if term == "" {
+			continue
+		}
+		seen[term] = struct{}{}
+		usedTerms++
+		if param == "keyterm" {
+			usedTokens += estimateDeepgramKeytermTokens(term)
+		}
+	}
+
 	for _, raw := range hotwords {
-		if added >= maxDeepgramKeyterms {
+		if usedTerms >= maxDeepgramHotwordTerms {
 			break
 		}
 		term := strings.TrimSpace(raw)
@@ -32,10 +102,39 @@ func AppendDeepgramKeyterms(q url.Values, hotwords []string) {
 		if _, ok := seen[term]; ok {
 			continue
 		}
+		if param == "keyterm" {
+			termTokens := estimateDeepgramKeytermTokens(term)
+			if usedTokens+termTokens > maxDeepgramKeytermTokens {
+				break
+			}
+			usedTokens += termTokens
+		}
 		seen[term] = struct{}{}
-		q.Add("keyterm", term)
-		added++
+		q.Add(param, term)
+		usedTerms++
 	}
+}
+
+func redactTransportError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		sanitizedURL := urlErr.URL
+		if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil {
+			parsed.RawQuery = ""
+			parsed.ForceQuery = false
+			sanitizedURL = parsed.String()
+		} else if idx := strings.IndexByte(sanitizedURL, '?'); idx >= 0 {
+			sanitizedURL = sanitizedURL[:idx]
+		}
+		return &url.Error{
+			Op:  urlErr.Op,
+			URL: sanitizedURL,
+			Err: redactTransportError(urlErr.Err),
+		}
+	}
+	return err
 }
 
 type DeepgramASRConfig struct {
@@ -128,12 +227,12 @@ func (c *DeepgramASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegm
 	if lang := cmp.Or(strings.TrimSpace(req.Language), c.language); lang != "" {
 		q.Set("language", lang)
 	}
-	AppendDeepgramKeyterms(q, req.Hotwords)
+	AppendDeepgramHotwords(q, c.model, req.Hotwords)
 	endpoint.RawQuery = q.Encode()
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), f)
 	if err != nil {
-		return nil, fmt.Errorf("build deepgram request: %w", err)
+		return nil, fmt.Errorf("build deepgram request: %w", redactTransportError(err))
 	}
 	httpReq.ContentLength = info.Size()
 	httpReq.Header.Set("Authorization", "Token "+c.apiKey)
@@ -141,7 +240,7 @@ func (c *DeepgramASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegm
 
 	resp, err := c.client.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("deepgram ASR request failed: %w", err)
+		return nil, fmt.Errorf("deepgram ASR request failed: %w", redactTransportError(err))
 	}
 	defer resp.Body.Close()
 

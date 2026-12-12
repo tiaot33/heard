@@ -31,36 +31,42 @@ func TestHotwordsCRUDDeduplicationOrderingAndIdempotency(t *testing.T) {
 	}
 
 	t1 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
-	added, err := store.AddHotwords(ctx, []string{"  OceanBase ", "TiDB", "TiDB", "飞书文档"}, t1)
+	added, items, err := store.AddHotwords(ctx, []string{"  OceanBase ", "TiDB", "TiDB", "飞书文档"}, t1)
 	if err != nil {
 		t.Fatalf("AddHotwords batch 1: %v", err)
 	}
-	if added != 3 {
-		t.Fatalf("added = %d, want 3", added)
+	if added != 3 || len(items) != 3 {
+		t.Fatalf("added=%d len(items)=%d, want 3, 3", added, len(items))
 	}
 
 	t2 := t1.Add(time.Second)
-	added, err = store.AddHotwords(ctx, []string{"TiDB", "Deepgram", "Anker"}, t2)
+	added, items, err = store.AddHotwords(ctx, []string{"TiDB", "Deepgram", "Anker"}, t2)
 	if err != nil {
 		t.Fatalf("AddHotwords batch 2: %v", err)
 	}
-	if added != 2 {
-		t.Fatalf("added = %d, want 2 (TiDB already exists)", added)
+	if added != 2 || len(items) != 5 {
+		t.Fatalf("added=%d len(items)=%d, want 2, 5", added, len(items))
 	}
 
-	added, err = store.AddHotwords(ctx, []string{"TiDB", "Anker"}, t2.Add(time.Second))
+	added, items, err = store.AddHotwords(ctx, []string{"TiDB", "Anker"}, t2.Add(time.Second))
 	if err != nil {
 		t.Fatalf("AddHotwords idempotent retry: %v", err)
 	}
-	if added != 0 {
-		t.Fatalf("idempotent retry added = %d, want 0", added)
+	if added != 0 || len(items) != 5 {
+		t.Fatalf("idempotent retry added=%d len(items)=%d, want 0, 5", added, len(items))
+	}
+
+	wantTerms := []string{"OceanBase", "TiDB", "飞书文档", "Anker", "Deepgram"}
+	for i, want := range wantTerms {
+		if items[i].Term != want {
+			t.Errorf("items[%d].Term = %q, want %q", i, items[i].Term, want)
+		}
 	}
 
 	got, err = store.ListHotwords(ctx)
 	if err != nil {
 		t.Fatalf("ListHotwords: %v", err)
 	}
-	wantTerms := []string{"OceanBase", "TiDB", "飞书文档", "Anker", "Deepgram"}
 	if len(got) != len(wantTerms) {
 		t.Fatalf("len(hotwords) = %d, want %d (%+v)", len(got), len(wantTerms), got)
 	}
@@ -70,20 +76,20 @@ func TestHotwordsCRUDDeduplicationOrderingAndIdempotency(t *testing.T) {
 		}
 	}
 
-	deleted, err := store.DeleteHotwords(ctx, []string{"  TiDB  ", "TiDB", "NonExistent"})
+	deleted, items, err := store.DeleteHotwords(ctx, []string{"  TiDB  ", "TiDB", "NonExistent"})
 	if err != nil {
 		t.Fatalf("DeleteHotwords: %v", err)
 	}
-	if deleted != 1 {
-		t.Fatalf("deleted = %d, want 1", deleted)
+	if deleted != 1 || len(items) != 4 {
+		t.Fatalf("deleted=%d len(items)=%d, want 1, 4", deleted, len(items))
 	}
 
-	deleted, err = store.DeleteHotwords(ctx, []string{"TiDB"})
+	deleted, items, err = store.DeleteHotwords(ctx, []string{"TiDB"})
 	if err != nil {
 		t.Fatalf("DeleteHotwords idempotent retry: %v", err)
 	}
-	if deleted != 0 {
-		t.Fatalf("second delete = %d, want 0", deleted)
+	if deleted != 0 || len(items) != 4 {
+		t.Fatalf("second delete=%d len(items)=%d, want 0, 4", deleted, len(items))
 	}
 
 	got, err = store.ListHotwords(ctx)
@@ -119,9 +125,16 @@ func TestHotwordsValidationAndLimits(t *testing.T) {
 		{"exceeds_64_runes_cjk", []string{strings.Repeat("字", MaxHotwordRunes+1)}},
 	}
 	for _, tc := range invalidCases {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := store.AddHotwords(ctx, tc.terms, now); err == nil {
-				t.Fatalf("expected validation error for %s", tc.name)
+		t.Run("add_"+tc.name, func(t *testing.T) {
+			if _, _, err := store.AddHotwords(ctx, tc.terms, now); err == nil {
+				t.Fatalf("expected validation error for AddHotwords %s", tc.name)
+			} else if _, ok := errors.AsType[*ValidationError](err); !ok {
+				t.Fatalf("expected *ValidationError, got %T (%v)", err, err)
+			}
+		})
+		t.Run("delete_"+tc.name, func(t *testing.T) {
+			if _, _, err := store.DeleteHotwords(ctx, tc.terms); err == nil {
+				t.Fatalf("expected validation error for DeleteHotwords %s", tc.name)
 			} else if _, ok := errors.AsType[*ValidationError](err); !ok {
 				t.Fatalf("expected *ValidationError, got %T (%v)", err, err)
 			}
@@ -129,23 +142,23 @@ func TestHotwordsValidationAndLimits(t *testing.T) {
 	}
 
 	exact64 := strings.Repeat("热", MaxHotwordRunes)
-	if added, err := store.AddHotwords(ctx, []string{exact64}, now); err != nil || added != 1 {
-		t.Fatalf("exact 64-rune term failed: added=%d err=%v", added, err)
+	if added, items, err := store.AddHotwords(ctx, []string{exact64}, now); err != nil || added != 1 || len(items) != 1 {
+		t.Fatalf("exact 64-rune term failed: added=%d len=%d err=%v", added, len(items), err)
 	}
 
 	batch := make([]string, 0, MaxHotwordsCount-1)
 	for i := range MaxHotwordsCount - 1 {
 		batch = append(batch, fmt.Sprintf("热词-%03d", i))
 	}
-	if added, err := store.AddHotwords(ctx, batch, now.Add(time.Second)); err != nil || added != MaxHotwordsCount-1 {
-		t.Fatalf("fill to 500 failed: added=%d err=%v", added, err)
+	if added, items, err := store.AddHotwords(ctx, batch, now.Add(time.Second)); err != nil || added != MaxHotwordsCount-1 || len(items) != MaxHotwordsCount {
+		t.Fatalf("fill to 500 failed: added=%d len=%d err=%v", added, len(items), err)
 	}
 
-	if added, err := store.AddHotwords(ctx, []string{exact64, "热词-000"}, now.Add(2*time.Second)); err != nil || added != 0 {
-		t.Fatalf("re-adding existing terms at capacity failed: added=%d err=%v", added, err)
+	if added, items, err := store.AddHotwords(ctx, []string{exact64, "热词-000"}, now.Add(2*time.Second)); err != nil || added != 0 || len(items) != MaxHotwordsCount {
+		t.Fatalf("re-adding existing terms at capacity failed: added=%d len=%d err=%v", added, len(items), err)
 	}
 
-	if _, err := store.AddHotwords(ctx, []string{"overflow-501"}, now.Add(3*time.Second)); err == nil {
+	if _, _, err := store.AddHotwords(ctx, []string{"overflow-501"}, now.Add(3*time.Second)); err == nil {
 		t.Fatal("expected error when exceeding 500 hotwords")
 	} else if _, ok := errors.AsType[*ValidationError](err); !ok {
 		t.Fatalf("expected *ValidationError on 501st hotword, got %T (%v)", err, err)
@@ -172,7 +185,7 @@ func BenchmarkListHotwords500(b *testing.B) {
 	for i := range MaxHotwordsCount {
 		terms[i] = fmt.Sprintf("专有名词Term%03d", i)
 	}
-	if _, err := store.AddHotwords(ctx, terms, time.Now().UTC()); err != nil {
+	if _, _, err := store.AddHotwords(ctx, terms, time.Now().UTC()); err != nil {
 		b.Fatalf("seed 500 hotwords: %v", err)
 	}
 

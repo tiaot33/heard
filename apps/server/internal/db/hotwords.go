@@ -28,8 +28,12 @@ type Hotword struct {
 	CreatedAt string `json:"created_at"`
 }
 
-func (s *Store) ListHotwords(ctx context.Context) ([]Hotword, error) {
-	rows, err := s.reader.QueryContext(ctx, `
+type hotwordQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func listHotwordsQuery(ctx context.Context, q hotwordQuerier) ([]Hotword, error) {
+	rows, err := q.QueryContext(ctx, `
 		SELECT term, created_at
 		FROM hotwords
 		ORDER BY created_at ASC, term ASC
@@ -53,20 +57,31 @@ func (s *Store) ListHotwords(ctx context.Context) ([]Hotword, error) {
 	return out, nil
 }
 
-func (s *Store) AddHotwords(ctx context.Context, terms []string, now time.Time) (int, error) {
+func (s *Store) ListHotwords(ctx context.Context) ([]Hotword, error) {
+	return listHotwordsQuery(ctx, s.reader)
+}
+
+func (s *Store) AddHotwords(ctx context.Context, terms []string, now time.Time) (int, []Hotword, error) {
 	if len(terms) == 0 {
-		return 0, nil
+		items, err := s.ListHotwords(ctx)
+		if err != nil {
+			return 0, nil, err
+		}
+		return 0, items, nil
 	}
 	cleaned, err := normalizeAndValidateHotwords(terms)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 	ts := FormatTimestamp(now)
 
-	var added int
+	var (
+		added int
+		items []Hotword
+	)
 	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
 		stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO hotwords (term, created_at) VALUES (?, ?)`)
 		if err != nil {
@@ -86,46 +101,41 @@ func (s *Store) AddHotwords(ctx context.Context, terms []string, now time.Time) 
 			added += int(n)
 		}
 
-		var total int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM hotwords`).Scan(&total); err != nil {
-			return fmt.Errorf("count hotwords: %w", err)
+		items, err = listHotwordsQuery(ctx, tx)
+		if err != nil {
+			return err
 		}
-		if total > MaxHotwordsCount {
+		if len(items) > MaxHotwordsCount {
 			return &ValidationError{
-				Msg: fmt.Sprintf("hotwords limit exceeded: max %d hotwords allowed (got %d)", MaxHotwordsCount, total),
+				Msg: fmt.Sprintf("hotwords limit exceeded: max %d hotwords allowed (got %d)", MaxHotwordsCount, len(items)),
 			}
 		}
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	return added, nil
+	return added, items, nil
 }
 
-func (s *Store) DeleteHotwords(ctx context.Context, terms []string) (int, error) {
+func (s *Store) DeleteHotwords(ctx context.Context, terms []string) (int, []Hotword, error) {
 	if len(terms) == 0 {
-		return 0, nil
-	}
-	seen := make(map[string]struct{}, len(terms))
-	cleaned := make([]string, 0, len(terms))
-	for _, raw := range terms {
-		term := strings.TrimSpace(raw)
-		if term == "" {
-			continue
+		items, err := s.ListHotwords(ctx)
+		if err != nil {
+			return 0, nil, err
 		}
-		if _, ok := seen[term]; ok {
-			continue
-		}
-		seen[term] = struct{}{}
-		cleaned = append(cleaned, term)
+		return 0, items, nil
 	}
-	if len(cleaned) == 0 {
-		return 0, nil
+	cleaned, err := normalizeAndValidateHotwords(terms)
+	if err != nil {
+		return 0, nil, err
 	}
 
-	var deleted int
-	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+	var (
+		deleted int
+		items   []Hotword
+	)
+	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
 		stmt, err := tx.PrepareContext(ctx, `DELETE FROM hotwords WHERE term = ?`)
 		if err != nil {
 			return fmt.Errorf("prepare delete hotword: %w", err)
@@ -143,12 +153,17 @@ func (s *Store) DeleteHotwords(ctx context.Context, terms []string) (int, error)
 			}
 			deleted += int(n)
 		}
+
+		items, err = listHotwordsQuery(ctx, tx)
+		if err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	return deleted, nil
+	return deleted, items, nil
 }
 
 func normalizeAndValidateHotwords(terms []string) ([]string, error) {

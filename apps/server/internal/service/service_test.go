@@ -473,6 +473,18 @@ func TestServiceHotwordsCRUDAndValidation(t *testing.T) {
 		t.Fatalf("expected *ValidationError, got %T (%v)", err, err)
 	}
 
+	if _, err := svc.DeleteHotwords(ctx, []string{"bad\nterm"}); err == nil {
+		t.Fatal("expected ValidationError for control char delete term")
+	} else if _, ok := errors.AsType[*ValidationError](err); !ok {
+		t.Fatalf("expected *ValidationError, got %T (%v)", err, err)
+	}
+
+	if _, err := svc.DeleteHotwords(ctx, []string{strings.Repeat("a", db.MaxHotwordRunes+1)}); err == nil {
+		t.Fatal("expected ValidationError for overlong delete term")
+	} else if _, ok := errors.AsType[*ValidationError](err); !ok {
+		t.Fatalf("expected *ValidationError, got %T (%v)", err, err)
+	}
+
 	del, err := svc.DeleteHotwords(ctx, []string{"TiDB", "UnknownTerm"})
 	if err != nil {
 		t.Fatalf("DeleteHotwords: %v", err)

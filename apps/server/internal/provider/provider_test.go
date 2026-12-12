@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"context"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -727,10 +729,305 @@ func TestDeepgramASRKeytermsAndEmptyZeroChange(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Transcribe with >100 hotwords: %v", err)
 	}
-	if len(gotQuery["keyterm"]) != maxDeepgramKeyterms {
-		t.Fatalf("len(keyterm) = %d, want cap %d", len(gotQuery["keyterm"]), maxDeepgramKeyterms)
+	if len(gotQuery["keyterm"]) != maxDeepgramHotwordTerms {
+		t.Fatalf("len(keyterm) = %d, want cap %d", len(gotQuery["keyterm"]), maxDeepgramHotwordTerms)
 	}
 	if gotQuery["keyterm"][0] != "Term000" || gotQuery["keyterm"][99] != "Term099" {
 		t.Fatalf("unexpected capped keyterm bounds: first=%q last=%q", gotQuery["keyterm"][0], gotQuery["keyterm"][99])
 	}
+}
+
+func TestOpenAIModelPromptGuardAndWhisperTokenBudget(t *testing.T) {
+	ctx := t.Context()
+	audioPath := writeTempAudioFile(t, "model-prompt.wav", []byte("RIFFwav"))
+
+	var (
+		hasPrompt bool
+		gotPrompt string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		vals, ok := r.MultipartForm.Value["prompt"]
+		hasPrompt = ok
+		if len(vals) > 0 {
+			gotPrompt = vals[0]
+		} else {
+			gotPrompt = ""
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"text":"ok","segments":[{"start":0,"end":1,"text":"ok"}]}`))
+	}))
+	defer srv.Close()
+
+	for _, diarizeModel := range []string{
+		"gpt-4o-transcribe-diarize",
+		"GPT-4O-TRANSCRIBE-DIARIZE",
+		"gpt-4o-transcribe-diarize-2025-10-15",
+	} {
+		asr, err := NewOpenAICompatASR(OpenAICompatASRConfig{
+			BaseURL: srv.URL + "/v1", APIKey: "k", Model: diarizeModel,
+		})
+		if err != nil {
+			t.Fatalf("NewOpenAICompatASR(%s): %v", diarizeModel, err)
+		}
+		if _, err := asr.Transcribe(ctx, ASRRequest{
+			AudioPath: audioPath,
+			Diarize:   true,
+			Prompt:    "会议背景",
+			Hotwords:  []string{"OceanBase", "TiDB"},
+		}); err != nil {
+			t.Fatalf("Transcribe(%s): %v", diarizeModel, err)
+		}
+		if hasPrompt {
+			t.Fatalf("model %s must omit prompt, got %q", diarizeModel, gotPrompt)
+		}
+	}
+
+	for _, tc := range []struct {
+		model   string
+		diarize bool
+	}{
+		{"whisper-1", true},
+		{"whisper-1", false},
+		{"gpt-4o-transcribe", true},
+		{"gpt-4o-mini-transcribe", false},
+	} {
+		asr, err := NewOpenAICompatASR(OpenAICompatASRConfig{
+			BaseURL: srv.URL + "/v1", APIKey: "k", Model: tc.model,
+		})
+		if err != nil {
+			t.Fatalf("NewOpenAICompatASR(%s): %v", tc.model, err)
+		}
+		if _, err := asr.Transcribe(ctx, ASRRequest{
+			AudioPath: audioPath,
+			Diarize:   tc.diarize,
+			Hotwords:  []string{"OceanBase", "TiDB"},
+		}); err != nil {
+			t.Fatalf("Transcribe(%s, diarize=%v): %v", tc.model, tc.diarize, err)
+		}
+		if !hasPrompt || gotPrompt != "OceanBase, TiDB" {
+			t.Fatalf("model %s diarize=%v: prompt=(%v, %q), want (true, %q)", tc.model, tc.diarize, hasPrompt, gotPrompt, "OceanBase, TiDB")
+		}
+	}
+
+	cjk240 := make([]string, 240)
+	for i := range cjk240 {
+		cjk240[i] = fmt.Sprintf("专有名词%03d", i)
+	}
+	whisperASR, err := NewOpenAICompatASR(OpenAICompatASRConfig{
+		BaseURL: srv.URL + "/v1", APIKey: "k", Model: "whisper-1",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatASR whisper-1: %v", err)
+	}
+	if _, err := whisperASR.Transcribe(ctx, ASRRequest{
+		AudioPath: audioPath,
+		Prompt:    "架构评审",
+		Hotwords:  cjk240,
+	}); err != nil {
+		t.Fatalf("Transcribe whisper-1 240 CJK: %v", err)
+	}
+	if !hasPrompt || !strings.HasPrefix(gotPrompt, "架构评审, 专有名词000") {
+		t.Fatalf("whisper-1 240 CJK prompt lost basePrompt or early priority term: %q", gotPrompt)
+	}
+	if est := estimateWhisperTokens(gotPrompt); est > maxWhisperPromptTokens {
+		t.Fatalf("whisper-1 prompt estimated tokens = %d, want <= %d (prompt=%q)", est, maxWhisperPromptTokens, gotPrompt)
+	}
+	if strings.Contains(gotPrompt, "专有名词239") {
+		t.Fatalf("whisper-1 prompt should have stopped before 240th CJK term: %q", gotPrompt)
+	}
+
+	gptPrompt := FormatOpenAIHotwordPromptForModel("gpt-4o-transcribe", "架构评审", cjk240)
+	if utf8.RuneCountInString(gptPrompt) <= utf8.RuneCountInString(gotPrompt) {
+		t.Fatalf("expected non-Whisper gpt-4o-transcribe to allow larger 800-rune prompt than whisper-1 (%d <= %d)",
+			utf8.RuneCountInString(gptPrompt), utf8.RuneCountInString(gotPrompt))
+	}
+	if rc := utf8.RuneCountInString(gptPrompt); rc > maxOpenAIHotwordPromptRunes {
+		t.Fatalf("gpt-4o-transcribe prompt runes = %d, want <= %d", rc, maxOpenAIHotwordPromptRunes)
+	}
+}
+
+func TestDeepgramModelRoutingTokenBudgetAndBaseURLPreservation(t *testing.T) {
+	ctx := t.Context()
+	audioPath := writeTempAudioFile(t, "dg-routing.wav", []byte("RIFFwav"))
+
+	var gotQuery url.Values
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		gotQuery = r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"metadata":{"duration":1.0},"results":{"utterances":[{"start":0,"end":1,"transcript":"ok","speaker":0}]}}`))
+	}))
+	defer srv.Close()
+
+	longCJK := make([]string, 60)
+	for i := range longCJK {
+		longCJK[i] = fmt.Sprintf("超级无敌长的专有名词测试词条%02d", i)
+	}
+	dgNova3, err := NewDeepgramASR(DeepgramASRConfig{
+		BaseURL: srv.URL + "?version=2&keyterm=ExistingTerm",
+		APIKey:  "k",
+		Model:   "nova-3-general",
+	})
+	if err != nil {
+		t.Fatalf("NewDeepgramASR nova-3: %v", err)
+	}
+	if _, err := dgNova3.Transcribe(ctx, ASRRequest{
+		AudioPath: audioPath,
+		Hotwords:  append([]string{"ExistingTerm"}, longCJK...),
+	}); err != nil {
+		t.Fatalf("Transcribe nova-3: %v", err)
+	}
+	if gotQuery.Get("version") != "2" {
+		t.Fatalf("expected BaseURL version=2 preserved, got %v", gotQuery)
+	}
+	if len(gotQuery["keywords"]) != 0 {
+		t.Fatalf("nova-3 should not send keywords, got %v", gotQuery["keywords"])
+	}
+	keyterms := gotQuery["keyterm"]
+	if len(keyterms) == 0 || keyterms[0] != "ExistingTerm" {
+		t.Fatalf("expected ExistingTerm preserved first without duplicate, got %v", keyterms)
+	}
+	if slices.Contains(keyterms[1:], "ExistingTerm") {
+		t.Fatalf("ExistingTerm was duplicated in keyterms: %v", keyterms)
+	}
+	totalTokens := 0
+	for _, kt := range keyterms {
+		totalTokens += estimateDeepgramKeytermTokens(kt)
+	}
+	if totalTokens > maxDeepgramKeytermTokens {
+		t.Fatalf("nova-3 keyterm estimated tokens = %d, want <= %d (count=%d)", totalTokens, maxDeepgramKeytermTokens, len(keyterms))
+	}
+	if len(keyterms) >= len(longCJK) {
+		t.Fatalf("expected token budget to cap long CJK keyterms below %d, got %d", len(longCJK), len(keyterms))
+	}
+
+	dgNova2, err := NewDeepgramASR(DeepgramASRConfig{
+		BaseURL: srv.URL + "?version=2",
+		APIKey:  "k",
+		Model:   "nova-2-meeting",
+	})
+	if err != nil {
+		t.Fatalf("NewDeepgramASR nova-2: %v", err)
+	}
+	manyASCII := make([]string, 120)
+	for i := range manyASCII {
+		manyASCII[i] = fmt.Sprintf("Word%03d", i)
+	}
+	if _, err := dgNova2.Transcribe(ctx, ASRRequest{AudioPath: audioPath, Hotwords: manyASCII}); err != nil {
+		t.Fatalf("Transcribe nova-2: %v", err)
+	}
+	if len(gotQuery["keyterm"]) != 0 {
+		t.Fatalf("nova-2 should not send keyterm, got %v", gotQuery["keyterm"])
+	}
+	if len(gotQuery["keywords"]) != maxDeepgramHotwordTerms {
+		t.Fatalf("nova-2 keywords count = %d, want %d", len(gotQuery["keywords"]), maxDeepgramHotwordTerms)
+	}
+	if gotQuery.Get("version") != "2" {
+		t.Fatalf("nova-2 lost BaseURL query param version=2: %v", gotQuery)
+	}
+
+	for _, unknownModel := range []string{"custom-asr-v1", "nova-4", "whisper-large"} {
+		dgUnknown, err := NewDeepgramASR(DeepgramASRConfig{
+			BaseURL: srv.URL + "?version=2",
+			APIKey:  "k",
+			Model:   unknownModel,
+		})
+		if err != nil {
+			t.Fatalf("NewDeepgramASR(%s): %v", unknownModel, err)
+		}
+		if _, err := dgUnknown.Transcribe(ctx, ASRRequest{
+			AudioPath: audioPath,
+			Hotwords:  []string{"OceanBase", "TiDB"},
+		}); err != nil {
+			t.Fatalf("Transcribe(%s): %v", unknownModel, err)
+		}
+		if len(gotQuery["keyterm"]) != 0 || len(gotQuery["keywords"]) != 0 {
+			t.Fatalf("unknown model %s should omit hotword query params, got %v", unknownModel, gotQuery)
+		}
+		if gotQuery.Get("version") != "2" {
+			t.Fatalf("unknown model %s lost BaseURL param: %v", unknownModel, gotQuery)
+		}
+	}
+}
+
+func TestDeepgramTransportErrorRedactsHotwordsQuery(t *testing.T) {
+	audioPath := writeTempAudioFile(t, "dg-err.wav", []byte("RIFFwav"))
+	secretASCII := "TopSecretProjectXYZ"
+	secretCJK := "绝密代号凤凰"
+	secretCJKEncoded := url.QueryEscape(secretCJK)
+
+	t.Run("canceled_context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		dg, err := NewDeepgramASR(DeepgramASRConfig{
+			BaseURL: "http://127.0.0.1:1",
+			APIKey:  "k",
+			Model:   "nova-3",
+		})
+		if err != nil {
+			t.Fatalf("NewDeepgramASR: %v", err)
+		}
+		_, err = dg.Transcribe(ctx, ASRRequest{
+			AudioPath: audioPath,
+			Hotwords:  []string{secretASCII, secretCJK},
+		})
+		if err == nil {
+			t.Fatal("expected error for canceled context")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected errors.Is(err, context.Canceled), got %v", err)
+		}
+		msg := err.Error()
+		for _, leaked := range []string{secretASCII, secretCJK, secretCJKEncoded, "keyterm="} {
+			if strings.Contains(msg, leaked) {
+				t.Fatalf("transport error leaked %q in %q", leaked, msg)
+			}
+		}
+	})
+
+	t.Run("timeout_preserves_url_error_timeout", func(t *testing.T) {
+		block := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-block:
+			case <-r.Context().Done():
+			}
+		}))
+		defer func() {
+			close(block)
+			srv.Close()
+		}()
+
+		dg, err := NewDeepgramASR(DeepgramASRConfig{
+			BaseURL:    srv.URL,
+			APIKey:     "k",
+			Model:      "nova-3",
+			HTTPClient: &http.Client{Timeout: 40 * time.Millisecond},
+		})
+		if err != nil {
+			t.Fatalf("NewDeepgramASR: %v", err)
+		}
+		_, err = dg.Transcribe(t.Context(), ASRRequest{
+			AudioPath: audioPath,
+			Hotwords:  []string{secretASCII, secretCJK},
+		})
+		if err == nil {
+			t.Fatal("expected timeout error")
+		}
+		urlErr, ok := errors.AsType[*url.Error](err)
+		if !ok || !urlErr.Timeout() {
+			t.Fatalf("expected *url.Error with Timeout()=true, got %T (%v)", err, err)
+		}
+		msg := err.Error()
+		for _, leaked := range []string{secretASCII, secretCJK, secretCJKEncoded, "keyterm="} {
+			if strings.Contains(msg, leaked) {
+				t.Fatalf("timeout error leaked %q in %q", leaked, msg)
+			}
+		}
+	})
 }
