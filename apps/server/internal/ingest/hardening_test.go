@@ -1231,6 +1231,49 @@ func TestWatcherSubdirAutoTaggingTimestampPriorityAndSymlinkRejection(t *testing
 			t.Fatalf("concurrent PollOnce ingested %d assets, want 4", count)
 		}
 	})
+
+	t.Run("watcher_defers_10_byte_truncated_wav_header_until_complete", func(t *testing.T) {
+		store, svc, dataDir := newTestEnv(t)
+		inboxDir := filepath.Join(dataDir, "inbox")
+		plaudDir := filepath.Join(inboxDir, "plaud")
+		if err := os.MkdirAll(plaudDir, 0o755); err != nil {
+			t.Fatalf("mkdir plaud: %v", err)
+		}
+		watcher, err := NewWatcher(inboxDir, 50*time.Millisecond, svc, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatalf("NewWatcher: %v", err)
+		}
+
+		fullWAV := makeTestWAV(1, 8000, 1000, 0x77)
+		partialPath := filepath.Join(plaudDir, "partial10.wav")
+		if err := os.WriteFile(partialPath, fullWAV[:10], 0o644); err != nil {
+			t.Fatalf("write 10-byte partial wav: %v", err)
+		}
+
+		for range 4 {
+			watcher.PollOnce(ctx)
+		}
+		var count int
+		_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM audio_assets`).Scan(&count)
+		if count != 0 {
+			t.Fatalf("10-byte truncated WAV was ingested prematurely: assets=%d", count)
+		}
+
+		// Finish writing full WAV -> watcher ingests complete file.
+		if err := os.WriteFile(partialPath, fullWAV, 0o644); err != nil {
+			t.Fatalf("write complete wav: %v", err)
+		}
+		watcher.PollOnce(ctx)
+		watcher.PollOnce(ctx)
+
+		var byteSize int64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT byte_size FROM audio_assets`).Scan(&byteSize); err != nil {
+			t.Fatalf("query completed wav: %v", err)
+		}
+		if byteSize != int64(len(fullWAV)) {
+			t.Fatalf("byte_size = %d, want %d", byteSize, len(fullWAV))
+		}
+	})
 }
 
 type callbackLogHandler struct {

@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1122,5 +1123,360 @@ func TestRunnerAtomicRollbackSharedLocationAndCursorErrorLogging(t *testing.T) {
 	cur, ok, err := store.GetPullSyncCursor(ctx, "curfail")
 	if err != nil || !ok || cur.Cursor != "A" || cur.LastError == "" {
 		t.Fatalf("curfail cursor = (%+v, %v, %v), want cursor=A with non-empty last_error", cur, ok, err)
+	}
+}
+
+func TestUntimestampedSessionsNeverReverseMergedByTimestampedOrDesktopAudio(t *testing.T) {
+	ctx := t.Context()
+	store, ingestSvc := newTestEnv(t)
+	frozenNow := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	runner, err := NewRunner(RunnerConfig{
+		Store:  store,
+		Ingest: ingestSvc,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:    func() time.Time { return frozenNow },
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	wav1 := makeTestWAV(1, 8000, 2000, 0xe1)
+	wav2 := makeTestWAV(1, 8000, 2000, 0xe2)
+	wavReal := makeTestWAV(1, 8000, 2000, 0xe3)
+
+	// Scenario 1: Pull two untimestamped memos + one real timestamped recording at frozenNow.
+	adapter := &fakeAdapter{
+		name: "plaud",
+		pollFn: func(_ context.Context, _ string) (PollResult, error) {
+			return PollResult{
+				Items: []PulledRecording{
+					{
+						ExternalID: "notime-1", Codec: "wav", OriginalFilename: "memo1.wav",
+						OpenAudio: func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(wav1)), nil },
+					},
+					{
+						ExternalID: "notime-2", Codec: "wav", OriginalFilename: "memo2.wav",
+						OpenAudio: func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(wav2)), nil },
+					},
+					{
+						ExternalID: "real-now-3", Codec: "wav", OriginalFilename: "real3.wav", StartedAt: frozenNow,
+						OpenAudio: func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(wavReal)), nil },
+					},
+				},
+				NextCursor: "c1",
+			}, nil
+		},
+	}
+	stats, err := runner.SyncOnce(ctx, adapter)
+	if err != nil || stats.Ingested != 3 {
+		t.Fatalf("SyncOnce = (%+v, %v), want Ingested=3", stats, err)
+	}
+
+	// Scenario 2: Desktop dual_me_remote meeting overlapping frozenNow (09:58..10:03) uploads afterward.
+	// It MUST merge with real-now-3 (trusted timestamp), NOT absorb or prune jobs of notime-1 / notime-2!
+	deskWAV := makeTestWAV(2, 16000, 5000, 0xe4)
+	if _, err := ingestSvc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "desktop_macos",
+		SourceApp:     "tencent_meeting",
+		DeviceName:    "macbook",
+		ChannelLayout: "dual_me_remote",
+		Codec:         "wav",
+		StartedAt:     frozenNow.Add(-2 * time.Minute).Format(time.RFC3339),
+		EndedAt:       frozenNow.Add(3 * time.Minute).Format(time.RFC3339),
+		DurationMs:    new(int64(300_000)),
+		SHA256:        sha256HexBytes(deskWAV),
+	}, "desk.wav", bytes.NewReader(deskWAV)); err != nil {
+		t.Fatalf("ingest desktop wav: %v", err)
+	}
+
+	// Expect 3 sessions total: notime-1 (primary, 1 job), notime-2 (primary, 1 job), and desktop+real-now-3 (desktop primary 1 job, real-now-3 backup).
+	var sessions, jobs int
+	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&sessions)
+	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs`).Scan(&jobs)
+	if sessions != 3 || jobs != 3 {
+		t.Fatalf("sessions=%d jobs=%d, want 3 and 3", sessions, jobs)
+	}
+	for _, extID := range []string{"notime-1", "notime-2"} {
+		var role string
+		var jobCount int
+		if err := store.Reader().QueryRowContext(ctx, `
+			SELECT a.role, (SELECT COUNT(*) FROM jobs j WHERE j.asset_id = a.id)
+			FROM audio_assets a
+			WHERE a.external_id = ?
+		`, extID).Scan(&role, &jobCount); err != nil {
+			t.Fatalf("query %s: %v", extID, err)
+		}
+		if role != "primary" || jobCount != 1 {
+			t.Fatalf("%s role=%q jobs=%d, want primary and 1 job (must not be reverse-absorbed)", extID, role, jobCount)
+		}
+	}
+}
+
+func TestRunnerRejects10ByteWAVTruncatedM4AAndExpectedMismatch(t *testing.T) {
+	ctx := t.Context()
+	store, ingestSvc := newTestEnv(t)
+	runner, err := NewRunner(RunnerConfig{
+		Store:  store,
+		Ingest: ingestSvc,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	// 1. 10-byte truncated WAV header must fail without advancing cursor; complete retry succeeds.
+	fullWAV := makeTestWAV(1, 8000, 1000, 0xf1)
+	startTS := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
+	if _, err := runner.SyncOnce(ctx, &fakeAdapter{
+		name: "plaud",
+		pollFn: func(_ context.Context, _ string) (PollResult, error) {
+			return PollResult{
+				Items: []PulledRecording{{
+					ExternalID: "wav-10b", Codec: "wav", OriginalFilename: "wav-10b.wav", StartedAt: startTS,
+					OpenAudio: func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(fullWAV[:10])), nil },
+				}},
+				NextCursor: "c1",
+			}, nil
+		},
+	}); err == nil {
+		t.Fatalf("expected 10-byte WAV header to fail")
+	}
+	if seen, _ := store.HasPullSyncItem(ctx, "plaud", "wav-10b"); seen {
+		t.Fatalf("10-byte WAV must not write pull_sync_items")
+	}
+
+	// 2. ExpectedBytes & ExpectedSHA256 mismatch must fail before ingest; matching values succeed.
+	wrongSize := int64(len(fullWAV) + 100)
+	if _, err := runner.SyncOnce(ctx, &fakeAdapter{
+		name: "plaud",
+		pollFn: func(_ context.Context, _ string) (PollResult, error) {
+			return PollResult{
+				Items: []PulledRecording{{
+					ExternalID: "wav-10b", Codec: "wav", OriginalFilename: "wav-10b.wav", StartedAt: startTS,
+					ExpectedBytes: &wrongSize,
+					OpenAudio:     func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(fullWAV)), nil },
+				}},
+				NextCursor: "c1",
+			}, nil
+		},
+	}); err == nil {
+		t.Fatalf("expected ExpectedBytes mismatch to fail")
+	}
+	if _, err := runner.SyncOnce(ctx, &fakeAdapter{
+		name: "plaud",
+		pollFn: func(_ context.Context, _ string) (PollResult, error) {
+			return PollResult{
+				Items: []PulledRecording{{
+					ExternalID: "wav-10b", Codec: "wav", OriginalFilename: "wav-10b.wav", StartedAt: startTS,
+					ExpectedSHA256: "0000000000000000000000000000000000000000000000000000000000000000",
+					OpenAudio:      func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(fullWAV)), nil },
+				}},
+				NextCursor: "c1",
+			}, nil
+		},
+	}); err == nil {
+		t.Fatalf("expected ExpectedSHA256 mismatch to fail")
+	}
+
+	exactSize := int64(len(fullWAV))
+	stats, err := runner.SyncOnce(ctx, &fakeAdapter{
+		name: "plaud",
+		pollFn: func(_ context.Context, _ string) (PollResult, error) {
+			return PollResult{
+				Items: []PulledRecording{{
+					ExternalID: "wav-10b", Codec: "wav", OriginalFilename: "wav-10b.wav", StartedAt: startTS,
+					ExpectedBytes:  &exactSize,
+					ExpectedSHA256: sha256HexBytes(fullWAV),
+					OpenAudio:      func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(fullWAV)), nil },
+				}},
+				NextCursor: "c2",
+			}, nil
+		},
+	})
+	if err != nil || stats.Ingested != 1 || stats.Cursor != "c2" {
+		t.Fatalf("complete WAV retry = (%+v, %v), want Ingested=1 Cursor=c2", stats, err)
+	}
+
+	// 3. Truncated M4A (missing moov atom) must fail when ffprobe is present; complete M4A retry succeeds.
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		return
+	}
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		return
+	}
+	m4aPath := filepath.Join(t.TempDir(), "plaud.m4a")
+	cmd := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=2",
+		"-c:a", "aac",
+		"-metadata", "creation_time=2026-12-12T09:00:00Z",
+		m4aPath,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg generate m4a: %v (%s)", err, string(out))
+	}
+	m4aBytes, err := os.ReadFile(m4aPath)
+	if err != nil {
+		t.Fatalf("read m4a: %v", err)
+	}
+
+	if _, err := runner.SyncOnce(ctx, &fakeAdapter{
+		name: "plaud",
+		pollFn: func(_ context.Context, _ string) (PollResult, error) {
+			return PollResult{
+				Items: []PulledRecording{{
+					ExternalID: "m4a-trunc", Codec: "m4a", OriginalFilename: "plaud.m4a",
+					OpenAudio: func(context.Context) (io.ReadCloser, error) {
+						return io.NopCloser(bytes.NewReader(m4aBytes[:len(m4aBytes)/3])), nil
+					},
+				}},
+				NextCursor: "c3",
+			}, nil
+		},
+	}); err == nil {
+		t.Fatalf("expected truncated M4A to fail")
+	}
+	if seen, _ := store.HasPullSyncItem(ctx, "plaud", "m4a-trunc"); seen {
+		t.Fatalf("truncated M4A must not write pull_sync_items")
+	}
+
+	m4aStats, err := runner.SyncOnce(ctx, &fakeAdapter{
+		name: "plaud",
+		pollFn: func(_ context.Context, _ string) (PollResult, error) {
+			return PollResult{
+				Items: []PulledRecording{{
+					ExternalID: "m4a-trunc", Codec: "m4a", OriginalFilename: "plaud.m4a",
+					OpenAudio: func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(m4aBytes)), nil },
+				}},
+				NextCursor: "c4",
+			}, nil
+		},
+	})
+	if err != nil || m4aStats.Ingested != 1 || m4aStats.Cursor != "c4" {
+		t.Fatalf("complete M4A retry = (%+v, %v), want Ingested=1 Cursor=c4", m4aStats, err)
+	}
+}
+
+func TestSanitizationEscapedJSONSingleQuotesNonHTTPURLsDBErrorsAndIdempotency(t *testing.T) {
+	ctx := t.Context()
+	store, ingestSvc := newTestEnv(t)
+
+	var logBuf bytes.Buffer
+	runner, err := NewRunner(RunnerConfig{
+		Store:  store,
+		Ingest: ingestSvc,
+		Logger: slog.New(slog.NewTextHandler(&logBuf, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	// 1. %q-escaped JSON secrets, single-quoted spaced secrets, and wss:// URL with userinfo+path+ticket.
+	escapedResp := `{"access_token":"TOK_ESCAPED_SECRET","client_secret":"escaped value two"}`
+	_, syncErr1 := runner.SyncOnce(ctx, &fakeAdapter{
+		name: "plaud",
+		pollFn: func(_ context.Context, _ string) (PollResult, error) {
+			return PollResult{}, errors.New(
+				"oauth refresh 401: " + `"` + strings.ReplaceAll(escapedResp, `"`, `\"`) + `"` +
+					" | 'password': 'single value two'" +
+					" | wss://user:WSS_SECRET_PASS@live.vendor.test/private/ROOM_PATH?ticket=WSS_TICKET",
+			)
+		},
+	})
+	if syncErr1 == nil {
+		t.Fatalf("expected error from adapter")
+	}
+	cur1, _, _ := store.GetPullSyncCursor(ctx, "plaud")
+	combined1 := syncErr1.Error() + "\n" + cur1.LastError + "\n" + logBuf.String()
+	for _, secret := range []string{"TOK_ESCAPED_SECRET", "escaped value two", "single value two", "WSS_SECRET_PASS", "ROOM_PATH", "WSS_TICKET"} {
+		if strings.Contains(combined1, secret) {
+			t.Fatalf("secret %q leaked in output:\n%s", secret, combined1)
+		}
+	}
+
+	// 2. Relative sensitive ExternalID in DB error & empty OriginalFilename must not leak.
+	if _, err := store.Writer().ExecContext(ctx, `
+		CREATE TRIGGER fail_sensitive_ext BEFORE INSERT ON pull_sync_items
+		WHEN NEW.source_name = 'dbsecret'
+		BEGIN SELECT RAISE(ABORT, 'trigger failed for item'); END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	wav := makeTestWAV(1, 8000, 1000, 0xf2)
+	relExtID := "files/PRIVATE_CAPABILITY_PATH?download_ticket=TEMP_DL_TICKET"
+	_, syncErr2 := runner.SyncOnce(ctx, &fakeAdapter{
+		name: "dbsecret",
+		pollFn: func(_ context.Context, _ string) (PollResult, error) {
+			return PollResult{
+				Items: []PulledRecording{{
+					ExternalID: relExtID,
+					Codec:      "wav",
+					StartedAt:  time.Date(2026, 12, 12, 18, 0, 0, 0, time.UTC),
+					OpenAudio:  func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(wav)), nil },
+				}},
+				NextCursor: "c1",
+			}, nil
+		},
+	})
+	if syncErr2 == nil {
+		t.Fatalf("expected dbsecret trigger error")
+	}
+	cur2, _, _ := store.GetPullSyncCursor(ctx, "dbsecret")
+	combined2 := syncErr2.Error() + "\n" + cur2.LastError + "\n" + logBuf.String()
+	for _, secret := range []string{"PRIVATE_CAPABILITY_PATH", "TEMP_DL_TICKET"} {
+		if strings.Contains(combined2, secret) {
+			t.Fatalf("relative external_id secret %q leaked:\n%s", secret, combined2)
+		}
+	}
+
+	// 3. Double sanitization must be idempotent (no extra trailing ']').
+	once := SanitizeErrorMessage("key=secret_val token=tok_val")
+	twice := SanitizeErrorMessage(once)
+	if twice != once || strings.Contains(twice, "]]") {
+		t.Fatalf("double sanitization not idempotent: once=%q twice=%q", once, twice)
+	}
+
+	// 4. Slow concurrent failure must not clobber last_error after fast runner advanced version (P3-3).
+	runnerFast, _ := NewRunner(RunnerConfig{Store: store, Ingest: ingestSvc, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var slowErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, slowErr = runner.SyncOnce(ctx, &fakeAdapter{
+			name: "verguard",
+			pollFn: func(_ context.Context, _ string) (PollResult, error) {
+				return PollResult{
+					Items: []PulledRecording{{
+						ExternalID: "v-1", Codec: "wav", OriginalFilename: "v1.wav",
+						StartedAt: time.Date(2026, 12, 12, 19, 0, 0, 0, time.UTC),
+						OpenAudio: func(context.Context) (io.ReadCloser, error) {
+							close(entered)
+							<-release
+							return nil, errors.New("stale upstream timeout")
+						},
+					}},
+					NextCursor: "c1",
+				}, nil
+			},
+		})
+	})
+	<-entered
+	if _, err := runnerFast.SyncOnce(ctx, &fakeAdapter{
+		name:   "verguard",
+		pollFn: func(_ context.Context, _ string) (PollResult, error) { return PollResult{NextCursor: "c2"}, nil },
+	}); err != nil {
+		t.Fatalf("fast runner failed: %v", err)
+	}
+	close(release)
+	wg.Wait()
+	if slowErr == nil {
+		t.Fatalf("expected slow runner to fail")
+	}
+	vgCur, _, _ := store.GetPullSyncCursor(ctx, "verguard")
+	if vgCur.Cursor != "c2" || vgCur.LastError != "" {
+		t.Fatalf("stale slow failure clobbered verguard cursor/last_error: %+v", vgCur)
 	}
 }

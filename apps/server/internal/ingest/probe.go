@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	json "encoding/json/v2"
@@ -69,7 +70,11 @@ func probeWAVFile(f *os.File) (wavProbeResult, error) {
 	fileSize := info.Size()
 
 	var header [12]byte
-	if _, err := io.ReadFull(f, header[:]); err != nil {
+	n, err := io.ReadFull(f, header[:])
+	if err != nil {
+		if (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) && n > 0 && isWAVHeaderPrefix(header[:n]) {
+			return wavProbeResult{Incomplete: true}, err
+		}
 		return wavProbeResult{}, err
 	}
 	if string(header[0:4]) != "RIFF" || string(header[8:12]) != "WAVE" {
@@ -526,6 +531,23 @@ func isPlausibleRecordingYear(year int) bool {
 
 func isASCIIDigit(b byte) bool {
 	return b >= '0' && b <= '9'
+}
+
+func isWAVHeaderPrefix(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	riffLen := min(len(b), 4)
+	if !bytes.Equal(b[:riffLen], []byte("RIFF")[:riffLen]) {
+		return false
+	}
+	if len(b) > 8 {
+		waveLen := min(len(b)-8, 4)
+		if !bytes.Equal(b[8:8+waveLen], []byte("WAVE")[:waveLen]) {
+			return false
+		}
+	}
+	return true
 }
 
 func isASCIILetter(b byte) bool {

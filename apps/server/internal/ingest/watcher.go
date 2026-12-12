@@ -698,7 +698,11 @@ func isIncompleteRootWAV(root *os.Root, name string) bool {
 	if err != nil || !fi.Mode().IsRegular() {
 		return false
 	}
-	return isIncompleteWAVFile(f)
+	res, probeErr := probeWAVFile(f)
+	if res.Incomplete {
+		return true
+	}
+	return strings.EqualFold(filepath.Ext(name), ".wav") && probeErr != nil && fi.Size() > 0 && fi.Size() < 44
 }
 
 func readRegularRootFile(root *os.Root, name string, maxBytes int64) ([]byte, error) {
@@ -774,7 +778,7 @@ func buildAutoMetaFromStaged(ctx context.Context, staged *StagedFile, originalNa
 	)
 
 	probe, probeErr := ProbeAudio(ctx, staged.TempPath)
-	if probe.Incomplete {
+	if probe.Incomplete || (codec == "wav" && probeErr != nil) {
 		return Meta{}, true, nil
 	}
 	if probeErr != nil && !errors.Is(probeErr, exec.ErrNotFound) && ctx.Err() == nil {

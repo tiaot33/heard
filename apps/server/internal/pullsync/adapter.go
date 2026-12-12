@@ -10,7 +10,9 @@ import (
 	"io"
 	"log/slog"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,6 +41,8 @@ type PulledRecording struct {
 	StartedAt        time.Time
 	EndedAt          *time.Time
 	DurationMs       *int64
+	ExpectedBytes    *int64
+	ExpectedSHA256   string
 	TitleHint        string
 	Tags             []string
 	OpenAudio        func(ctx context.Context) (io.ReadCloser, error)
@@ -156,10 +160,11 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 
 	saved, _, err := r.store.GetPullSyncCursor(ctx, sourceName)
 	if err != nil {
-		sanitized := SanitizeError(err)
-		if ctx.Err() == nil {
-			r.recordError(ctx, sourceName, sanitized)
+		if ctx.Err() != nil {
+			return SyncStats{SourceName: sourceName}, ctx.Err()
 		}
+		sanitized := sanitizeErrorWithSecrets(err, sourceName)
+		r.recordError(ctx, sourceName, 0, sanitized)
 		return SyncStats{SourceName: sourceName}, fmt.Errorf("load cursor for %s: %s", safeSource, sanitized)
 	}
 
@@ -181,8 +186,8 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 			if ctx.Err() != nil {
 				return stats, ctx.Err()
 			}
-			sanitized := SanitizeError(err)
-			r.recordError(ctx, sourceName, sanitized)
+			sanitized := sanitizeErrorWithSecrets(err, sourceName)
+			r.recordError(ctx, sourceName, version, sanitized)
 			return stats, fmt.Errorf("poll %s: %s", safeSource, sanitized)
 		}
 
@@ -192,7 +197,7 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 			}
 			if strings.TrimSpace(item.ExternalID) == "" {
 				sanitized := "adapter returned item with empty external_id"
-				r.recordError(ctx, sourceName, sanitized)
+				r.recordError(ctx, sourceName, version, sanitized)
 				return stats, fmt.Errorf("sync %s: %s", safeSource, sanitized)
 			}
 			extID := item.ExternalID
@@ -200,8 +205,11 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 
 			existingItem, seen, err := r.store.GetPullSyncItem(ctx, sourceName, extID)
 			if err != nil {
-				sanitized := SanitizeError(err)
-				r.recordError(ctx, sourceName, sanitized)
+				if ctx.Err() != nil {
+					return stats, ctx.Err()
+				}
+				sanitized := sanitizeErrorWithSecrets(err, sourceName, extID)
+				r.recordError(ctx, sourceName, version, sanitized)
 				return stats, fmt.Errorf("check dedup %s/%s: %s", safeSource, safeID, sanitized)
 			}
 			if seen {
@@ -218,8 +226,8 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 				if ctx.Err() != nil {
 					return stats, ctx.Err()
 				}
-				sanitized := SanitizeError(err)
-				r.recordError(ctx, sourceName, sanitized)
+				sanitized := sanitizeErrorWithSecrets(err, sourceName, extID)
+				r.recordError(ctx, sourceName, version, sanitized)
 				return stats, fmt.Errorf("ingest %s/%s: %s", safeSource, safeID, sanitized)
 			}
 			if res.Deduplicated && seen {
@@ -233,7 +241,7 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 		if page.HasMore {
 			if _, cycled := seenCursors[nextCursor]; cycled {
 				sanitized := "adapter returned cyclic or unchanged cursor with has_more=true"
-				r.recordError(ctx, sourceName, sanitized)
+				r.recordError(ctx, sourceName, version, sanitized)
 				return stats, fmt.Errorf("sync %s: %s", safeSource, sanitized)
 			}
 		}
@@ -246,8 +254,8 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 			if ctx.Err() != nil {
 				return stats, ctx.Err()
 			}
-			sanitized := SanitizeError(err)
-			r.recordError(ctx, sourceName, sanitized)
+			sanitized := sanitizeErrorWithSecrets(err, sourceName)
+			r.recordError(ctx, sourceName, version, sanitized)
 			return stats, fmt.Errorf("save cursor for %s: %s", safeSource, sanitized)
 		}
 		cursor = nextCursor
@@ -264,10 +272,10 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 	return stats, nil
 }
 
-func (r *Runner) recordError(ctx context.Context, sourceName, sanitized string) {
+func (r *Runner) recordError(ctx context.Context, sourceName string, expectedVersion int64, sanitized string) {
 	r.logger.Warn("pullsync failed; preserving previous cursor", "source", safeLogIdentifier(sourceName), "err", sanitized)
-	if err := r.store.RecordPullSyncError(ctx, sourceName, sanitized, r.now().UTC()); err != nil {
-		r.logger.Error("failed recording pullsync error", "source", safeLogIdentifier(sourceName), "err", SanitizeError(err))
+	if err := r.store.RecordPullSyncErrorIfVersion(ctx, sourceName, expectedVersion, sanitized, r.now().UTC()); err != nil {
+		r.logger.Error("failed recording pullsync error", "source", safeLogIdentifier(sourceName), "err", sanitizeErrorWithSecrets(err, sourceName))
 	}
 }
 
@@ -322,7 +330,20 @@ func (r *Runner) ingestItem(ctx context.Context, sourceName, extID string, item 
 		return ingest.Result{}, fmt.Errorf("close audio stream: %w", streamCloseErr)
 	}
 
-	// Always probe staged audio to validate WAV completeness and derive missing metadata consistently.
+	if item.ExpectedBytes != nil {
+		if *item.ExpectedBytes <= 0 || staged.ByteSize != *item.ExpectedBytes {
+			return ingest.Result{}, fmt.Errorf("audio size mismatch: expected %d bytes, got %d", *item.ExpectedBytes, staged.ByteSize)
+		}
+	}
+	if expectedHash := strings.ToLower(strings.TrimSpace(item.ExpectedSHA256)); expectedHash != "" {
+		if staged.SHA256 != expectedHash {
+			return ingest.Result{}, errors.New("audio sha256 mismatch with source metadata")
+		}
+	}
+
+	isWAV := strings.EqualFold(strings.TrimSpace(item.Codec), "wav") || strings.EqualFold(filepath.Ext(origFilename), ".wav")
+
+	// Always probe staged audio to validate container completeness and derive missing metadata consistently.
 	probe, probeErr := ingest.ProbeAudio(itemCtx, staged.TempPath)
 	if probe.Incomplete {
 		return ingest.Result{}, errors.New("incomplete audio stream (truncated WAV container)")
@@ -331,12 +352,21 @@ func (r *Runner) ingestItem(ctx context.Context, sourceName, extID string, item 
 		if retryProbe, retryErr := ingest.ProbeAudio(itemCtx, staged.TempPath); retryErr == nil {
 			probe = retryProbe
 			probeErr = nil
-		} else if retryProbe.Incomplete {
-			return ingest.Result{}, errors.New("incomplete audio stream (truncated WAV container)")
+		} else {
+			if retryProbe.Incomplete {
+				return ingest.Result{}, errors.New("incomplete audio stream (truncated WAV container)")
+			}
+			probeErr = retryErr
 		}
 	}
 	if probeErr == nil && probe.Incomplete {
 		return ingest.Result{}, errors.New("incomplete audio stream (truncated WAV container)")
+	}
+	if isWAV && probeErr != nil {
+		return ingest.Result{}, errors.New("incomplete or invalid WAV container")
+	}
+	if !isWAV && probeErr != nil && !errors.Is(probeErr, exec.ErrNotFound) {
+		return ingest.Result{}, errors.New("incomplete or unreadable audio container")
 	}
 
 	channelLayout := strings.TrimSpace(item.ChannelLayout)
@@ -443,10 +473,11 @@ func resolveOriginalFilename(extID string, item PulledRecording) string {
 	if name := strings.TrimSpace(item.OriginalFilename); name != "" {
 		return name
 	}
+	safeBase := safeLogIdentifier(extID)
 	if ext, ok := codecExtensions[strings.TrimSpace(item.Codec)]; ok {
-		return extID + ext
+		return safeBase + ext
 	}
-	return extID
+	return safeBase
 }
 
 type SchedulerConfig struct {
@@ -671,12 +702,16 @@ func computeBackoff(initial, maxDur time.Duration, failures int) time.Duration {
 	return min(d, maxDur)
 }
 
+const secretKeyPattern = `access_token|refresh_token|id_token|api[_-]?key|client_secret|password|passwd|secret|token|auth|signature|sig|credential|cookie|session|sid|code|key|download_ticket|ticket`
+
 var (
-	reFullURL      = regexp.MustCompile(`(https?://)(?:[^/\s@]+@)?([^/\s"'<>?#]+)(?:/[^\s"'<>]*)?(?:\?[^\s"'<>]*)?(?:#[^\s"'<>]*)?`)
+	reFullURL      = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^/\s@"'<>\\]+@)?([^/\s"'<>?#\\]+)(?:/[^\s"'<>\\]*)?(?:\?[^\s"'<>\\]*)?(?:#[^\s"'<>\\]*)?`)
 	reHeaderSecret = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n]+`)
-	reAuthScheme   = regexp.MustCompile(`(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]+`)
-	reQuotedSecret = regexp.MustCompile(`(?i)("?(?:access_token|refresh_token|id_token|api[_-]?key|client_secret|password|passwd|secret|token|auth|signature|sig|credential|cookie|session|sid|code|key)"?\s*[:=]\s*)"[^"]*"`)
-	reSecretKV     = regexp.MustCompile(`(?i)((?:access_token|refresh_token|id_token|api[_-]?key|client_secret|password|passwd|secret|token|auth|signature|sig|credential|cookie|session|sid|code|key)\s*[:=]\s*)([^\s&"',;}\]]+)`)
+	reAuthScheme   = regexp.MustCompile(`(?i)\b(bearer|basic|token)\s+(?:\[REDACTED[^\]]*\]|[A-Za-z0-9._~+/=-]+)`)
+	reEscapedQuote = regexp.MustCompile(`(?i)(\\?"?(?:` + secretKeyPattern + `)\\?"?\s*[:=]\s*\\")(?:[^"\\]|\\[^"])*(\\")`)
+	reDoubleQuoted = regexp.MustCompile(`(?i)("?(?:` + secretKeyPattern + `)"?\s*[:=]\s*")[^"]*(")`)
+	reSingleQuoted = regexp.MustCompile(`(?i)('?(?:` + secretKeyPattern + `)'?\s*[:=]\s*')[^']*(')`)
+	reSecretKV     = regexp.MustCompile(`(?i)((?:` + secretKeyPattern + `)\s*[:=]\s*)([^\s&"',;}\]]+)`)
 	reJWT          = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
 	reKeyPrefix    = regexp.MustCompile(`\b(?:sk|pk|ghp|gho|glpat|xoxb|xoxp)-[A-Za-z0-9_-]{8,}\b`)
 )
@@ -700,6 +735,27 @@ func isSafeIdentifierToken(s string) bool {
 	return true
 }
 
+func sanitizeErrorWithSecrets(err error, identifiers ...string) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	for _, raw := range identifiers {
+		if raw == "" || isSafeIdentifierToken(raw) {
+			continue
+		}
+		repl := safeLogIdentifier(raw)
+		msg = strings.ReplaceAll(msg, raw, repl)
+		if q := strconv.Quote(raw); len(q) >= 2 {
+			escaped := q[1 : len(q)-1]
+			if escaped != raw {
+				msg = strings.ReplaceAll(msg, escaped, repl)
+			}
+		}
+	}
+	return SanitizeErrorMessage(msg)
+}
+
 func SanitizeError(err error) string {
 	if err == nil {
 		return ""
@@ -711,8 +767,19 @@ func SanitizeErrorMessage(msg string) string {
 	s := reHeaderSecret.ReplaceAllString(msg, `${1}: [REDACTED]`)
 	s = reFullURL.ReplaceAllString(s, `${1}${2}/[REDACTED_URL]`)
 	s = reAuthScheme.ReplaceAllString(s, `${1} [REDACTED]`)
-	s = reQuotedSecret.ReplaceAllString(s, `${1}"[REDACTED]"`)
-	s = reSecretKV.ReplaceAllString(s, `${1}[REDACTED]`)
+	s = reEscapedQuote.ReplaceAllString(s, `${1}[REDACTED]${2}`)
+	s = reDoubleQuoted.ReplaceAllString(s, `${1}[REDACTED]${2}`)
+	s = reSingleQuoted.ReplaceAllString(s, `${1}[REDACTED]${2}`)
+	s = reSecretKV.ReplaceAllStringFunc(s, func(match string) string {
+		sub := reSecretKV.FindStringSubmatch(match)
+		if len(sub) != 3 {
+			return match
+		}
+		if strings.HasPrefix(sub[2], "[REDACTED") {
+			return match
+		}
+		return sub[1] + "[REDACTED]"
+	})
 	s = reJWT.ReplaceAllString(s, `[REDACTED_JWT]`)
 	s = reKeyPrefix.ReplaceAllString(s, `[REDACTED_KEY]`)
 
