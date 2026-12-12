@@ -1,16 +1,17 @@
 use crate::capture::watchdog::WatchdogConfig;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-use crate::chunker;
+use crate::chunker::{self, StagedSessionForSeal};
 #[cfg(target_os = "macos")]
-use crate::chunker::recover_incomplete_sessions;
+use crate::chunker::{ChunkedSessionConfig, RiffCapacityLimitError, recover_incomplete_sessions};
 #[cfg(target_os = "macos")]
 use crate::cli::{
     self, ConfigDirLock, ConfigPatch, ConfigReloadEffects, ControlRequest, ControlResponse,
     PreparedConfigReload, RecorderStatus, ResolvedRuntimeArgs,
+    validate_blacklist_snapshot_ipc_bounds,
 };
 use crate::cli::{
     AudioCodec, ConfigSnapshot, DaemonCliOverrides, DaemonRuntimeConfig, RecorderConfig,
-    control_endpoint_display,
+    SettingsSaveDelta, control_endpoint_display,
 };
 #[cfg(target_os = "macos")]
 use crate::detect::rules::BlacklistConfig;
@@ -21,24 +22,21 @@ use crate::state::RecorderState;
 use crate::uploader::{Uploader, UploaderConfig};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
 use crate::capture::{self, TrackMetrics, create_ring_buffer, mic};
 #[cfg(target_os = "macos")]
-use crate::chunker::{ChunkedSessionConfig, RiffCapacityLimitError, StagedSessionForSeal};
-#[cfg(target_os = "macos")]
 use crate::detect::DEFAULT_HAL_DEBOUNCE;
 #[cfg(target_os = "macos")]
 use crate::mixer::{self, AudioMixerHandle, MixerConfig};
 #[cfg(target_os = "macos")]
 use crate::state::StateMachine;
-#[cfg(target_os = "macos")]
-use std::sync::atomic::AtomicUsize;
 
 pub const RING_BUFFER_CAPACITY: usize = 192_000;
 #[cfg(target_os = "macos")]
@@ -65,6 +63,8 @@ const SNAPSHOT_RECORDING_REFRESH_INTERVAL: Duration = Duration::from_millis(250)
 const SNAPSHOT_IDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const INTERNAL_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const UPLOADER_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 pub type StatusListener = Arc<dyn Fn(&RuntimeStatusSnapshot) + Send + Sync>;
 
@@ -89,7 +89,11 @@ pub struct PlatformAlert {
 pub struct MacosTccReadiness {
     pub microphone_status: String,
     pub microphone_authorized: bool,
+    /// True when base CoreAudio Process Tap (`CATapDescription`, macOS 14.4+) is available.
     pub tap_api_supported: bool,
+    /// True when optional bundle-ID Process Tap selector (`bundleIDs`, macOS 26.0+) is available.
+    pub tap_bundle_id_filter_supported: bool,
+    pub system_audio_permission_note: String,
     pub bundle_id: String,
     pub signing_status: String,
     pub usage_descriptions_present: bool,
@@ -105,6 +109,8 @@ pub struct RuntimeStatusSnapshot {
     pub outbox_pending: usize,
     pub outbox_failed: usize,
     pub server_configured: bool,
+    pub server_url_override_active: bool,
+    pub auth_token_override_active: bool,
     pub auto_detect: bool,
     pub audio_codec: AudioCodec,
     pub data_dir: PathBuf,
@@ -118,6 +124,10 @@ pub struct RuntimeStatusSnapshot {
     pub watchdog_stall_timeout_secs: f64,
     pub watchdog_zero_timeout_secs: f64,
     pub watchdog_debounce_secs: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_loopback_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_excluded_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alerts: Vec<PlatformAlert>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -132,7 +142,9 @@ impl RuntimeStatusSnapshot {
             recording_duration_sec: 0.0,
             outbox_pending: 0,
             outbox_failed: 0,
-            server_configured: cfg.server_url.is_some(),
+            server_configured: cfg.server_url.is_some() || startup.server_url.is_some(),
+            server_url_override_active: startup.server_url.is_some(),
+            auth_token_override_active: startup.auth_token.is_some(),
             auto_detect: cfg.auto_detect,
             audio_codec: cfg.audio_codec,
             data_dir: startup.data_dir.clone(),
@@ -145,13 +157,15 @@ impl RuntimeStatusSnapshot {
             watchdog_stall_timeout_secs: startup.watchdog_config.stall_timeout.as_secs_f64(),
             watchdog_zero_timeout_secs: startup.watchdog_config.zero_timeout.as_secs_f64(),
             watchdog_debounce_secs: startup.watchdog_config.debounce_duration.as_secs_f64(),
+            windows_loopback_mode: None,
+            windows_excluded_pid: None,
             alerts: Vec::new(),
             macos_tcc: None,
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RuntimeStartupArgs {
     pub data_dir: PathBuf,
     pub server_url: Option<String>,
@@ -163,6 +177,23 @@ pub struct RuntimeStartupArgs {
     pub no_default_blacklist: bool,
     pub overrides: DaemonCliOverrides,
     pub install_signal_handler: bool,
+}
+
+impl fmt::Debug for RuntimeStartupArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuntimeStartupArgs")
+            .field("data_dir", &self.data_dir)
+            .field("server_url", &self.server_url)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "[REDACTED]"))
+            .field("sample_rate", &self.sample_rate)
+            .field("drift_compensation", &self.drift_compensation)
+            .field("watchdog_config", &self.watchdog_config)
+            .field("extra_exclude_apps", &self.extra_exclude_apps)
+            .field("no_default_blacklist", &self.no_default_blacklist)
+            .field("overrides", &self.overrides)
+            .field("install_signal_handler", &self.install_signal_handler)
+            .finish()
+    }
 }
 
 impl RuntimeStartupArgs {
@@ -196,34 +227,135 @@ struct DaemonOptions {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+struct CommandMeta {
+    deadline: Instant,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl CommandMeta {
+    fn new(timeout: Duration) -> (Self, Arc<AtomicBool>) {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                deadline: Instant::now() + timeout,
+                cancelled: Arc::clone(&cancelled),
+            },
+            cancelled,
+        )
+    }
+
+    fn is_expired_or_cancelled(&self, stop_requested: &AtomicBool) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+            || stop_requested.load(Ordering::Acquire)
+            || Instant::now() >= self.deadline
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 enum RuntimeCommand {
     Start {
         title_hint: Option<String>,
         tags: Vec<String>,
+        meta: CommandMeta,
         reply: mpsc::SyncSender<Result<String>>,
     },
     Stop {
+        meta: CommandMeta,
         reply: mpsc::SyncSender<Result<Option<String>>>,
     },
     ReloadConfig {
+        meta: CommandMeta,
         reply: mpsc::SyncSender<Result<ConfigSnapshot>>,
     },
-    SaveAndReloadConfig {
-        config: RecorderConfig,
+    ApplySettingsDelta {
+        delta: SettingsSaveDelta,
+        meta: CommandMeta,
         reply: mpsc::SyncSender<Result<ConfigSnapshot>>,
     },
     SetAutoDetect {
         enabled: bool,
+        meta: CommandMeta,
         reply: mpsc::SyncSender<Result<ConfigSnapshot>>,
     },
     FlushOutbox {
+        ignore_backoff: bool,
+        meta: CommandMeta,
         reply: mpsc::SyncSender<Result<()>>,
     },
     RefreshTcc {
+        meta: CommandMeta,
         reply: mpsc::SyncSender<Option<MacosTccReadiness>>,
     },
     DismissAlerts,
     Shutdown,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShutdownPhase {
+    Running,
+    Joining,
+    Finished,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+struct ShutdownSync {
+    phase: Mutex<ShutdownPhase>,
+    cvar: Condvar,
+    join_handle: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+impl ShutdownSync {
+    fn new() -> Self {
+        Self {
+            phase: Mutex::new(ShutdownPhase::Running),
+            cvar: Condvar::new(),
+            join_handle: Mutex::new(None),
+        }
+    }
+
+    fn set_handle(&self, handle: thread::JoinHandle<()>) {
+        *self.join_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+
+    fn mark_finished(&self) {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        *phase = ShutdownPhase::Finished;
+        self.cvar.notify_all();
+    }
+
+    fn join_all(&self) {
+        let should_join = {
+            let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+            match *phase {
+                ShutdownPhase::Finished => return,
+                ShutdownPhase::Joining => {
+                    while *phase != ShutdownPhase::Finished {
+                        phase = self.cvar.wait(phase).unwrap_or_else(|e| e.into_inner());
+                    }
+                    return;
+                }
+                ShutdownPhase::Running => {
+                    *phase = ShutdownPhase::Joining;
+                    true
+                }
+            }
+        };
+
+        if should_join {
+            let handle = self
+                .join_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(h) = handle {
+                let _ = h.join();
+            }
+            self.mark_finished();
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -232,7 +364,7 @@ struct RuntimeShared {
     listeners: Mutex<Vec<StatusListener>>,
     stop_requested: Arc<AtomicBool>,
     running: AtomicBool,
-    join_handle: Mutex<Option<thread::JoinHandle<()>>>,
+    shutdown_sync: ShutdownSync,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -285,77 +417,121 @@ impl RecorderRuntimeHandle {
             .push(listener);
     }
 
+    fn wait_reply<T>(
+        rx: mpsc::Receiver<Result<T>>,
+        cancelled: Arc<AtomicBool>,
+        timeout: Duration,
+        op_name: &str,
+    ) -> Result<T> {
+        match rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                cancelled.store(true, Ordering::Release);
+                bail!("timed out waiting for recorder runtime {op_name}")
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                cancelled.store(true, Ordering::Release);
+                bail!("recorder runtime stopped before completing {op_name}")
+            }
+        }
+    }
+
     pub fn start(&self, title_hint: Option<String>, tags: Vec<String>) -> Result<String> {
         let (reply, rx) = mpsc::sync_channel(1);
+        let (meta, cancelled) = CommandMeta::new(INTERNAL_CMD_TIMEOUT);
         self.cmd_tx
             .send(RuntimeCommand::Start {
                 title_hint,
                 tags,
+                meta,
                 reply,
             })
             .map_err(|_| anyhow::anyhow!("recorder runtime is not running"))?;
-        rx.recv_timeout(INTERNAL_CMD_TIMEOUT)
-            .context("timed out waiting for recorder runtime start")?
+        Self::wait_reply(rx, cancelled, INTERNAL_CMD_TIMEOUT, "start")
     }
 
     pub fn stop(&self) -> Result<Option<String>> {
         let (reply, rx) = mpsc::sync_channel(1);
+        let (meta, cancelled) = CommandMeta::new(INTERNAL_CMD_TIMEOUT);
         self.cmd_tx
-            .send(RuntimeCommand::Stop { reply })
+            .send(RuntimeCommand::Stop { meta, reply })
             .map_err(|_| anyhow::anyhow!("recorder runtime is not running"))?;
-        rx.recv_timeout(INTERNAL_CMD_TIMEOUT)
-            .context("timed out waiting for recorder runtime stop")?
+        Self::wait_reply(rx, cancelled, INTERNAL_CMD_TIMEOUT, "stop")
     }
 
     pub fn reload_config(&self) -> Result<ConfigSnapshot> {
         let (reply, rx) = mpsc::sync_channel(1);
+        let (meta, cancelled) = CommandMeta::new(INTERNAL_CMD_TIMEOUT);
         self.cmd_tx
-            .send(RuntimeCommand::ReloadConfig { reply })
+            .send(RuntimeCommand::ReloadConfig { meta, reply })
             .map_err(|_| anyhow::anyhow!("recorder runtime is not running"))?;
-        rx.recv_timeout(INTERNAL_CMD_TIMEOUT)
-            .context("timed out waiting for recorder runtime reload_config")?
+        Self::wait_reply(rx, cancelled, INTERNAL_CMD_TIMEOUT, "reload_config")
     }
 
-    pub fn save_and_reload_config(&self, config: RecorderConfig) -> Result<ConfigSnapshot> {
+    pub fn apply_settings_delta(&self, delta: SettingsSaveDelta) -> Result<ConfigSnapshot> {
+        self.apply_settings_delta_with_timeout(delta, INTERNAL_CMD_TIMEOUT)
+    }
+
+    pub fn apply_settings_delta_with_timeout(
+        &self,
+        delta: SettingsSaveDelta,
+        timeout: Duration,
+    ) -> Result<ConfigSnapshot> {
         let (reply, rx) = mpsc::sync_channel(1);
+        let (meta, cancelled) = CommandMeta::new(timeout);
         self.cmd_tx
-            .send(RuntimeCommand::SaveAndReloadConfig { config, reply })
+            .send(RuntimeCommand::ApplySettingsDelta { delta, meta, reply })
             .map_err(|_| anyhow::anyhow!("recorder runtime is not running"))?;
-        rx.recv_timeout(INTERNAL_CMD_TIMEOUT)
-            .context("timed out waiting for recorder runtime save_and_reload_config")?
+        Self::wait_reply(rx, cancelled, timeout, "apply_settings_delta")
     }
 
     pub fn set_auto_detect(&self, enabled: bool) -> Result<ConfigSnapshot> {
         let (reply, rx) = mpsc::sync_channel(1);
+        let (meta, cancelled) = CommandMeta::new(INTERNAL_CMD_TIMEOUT);
         self.cmd_tx
-            .send(RuntimeCommand::SetAutoDetect { enabled, reply })
+            .send(RuntimeCommand::SetAutoDetect {
+                enabled,
+                meta,
+                reply,
+            })
             .map_err(|_| anyhow::anyhow!("recorder runtime is not running"))?;
-        rx.recv_timeout(INTERNAL_CMD_TIMEOUT)
-            .context("timed out waiting for recorder runtime set_auto_detect")?
+        Self::wait_reply(rx, cancelled, INTERNAL_CMD_TIMEOUT, "set_auto_detect")
     }
 
     pub fn flush_outbox(&self) -> Result<()> {
-        let (reply, rx) = mpsc::sync_channel(1);
-        self.cmd_tx
-            .send(RuntimeCommand::FlushOutbox { reply })
-            .map_err(|_| anyhow::anyhow!("recorder runtime is not running"))?;
-        rx.recv_timeout(INTERNAL_CMD_TIMEOUT)
-            .context("timed out waiting for recorder runtime flush_outbox")?
+        self.flush_outbox_with_options(true)
     }
 
-    pub fn refresh_tcc(&self) -> Option<MacosTccReadiness> {
+    pub fn flush_outbox_with_options(&self, ignore_backoff: bool) -> Result<()> {
         let (reply, rx) = mpsc::sync_channel(1);
-        if self
-            .cmd_tx
-            .send(RuntimeCommand::RefreshTcc { reply })
-            .is_err()
-        {
-            return self.status_snapshot().macos_tcc;
+        let (meta, cancelled) = CommandMeta::new(INTERNAL_CMD_TIMEOUT);
+        self.cmd_tx
+            .send(RuntimeCommand::FlushOutbox {
+                ignore_backoff,
+                meta,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("recorder runtime is not running"))?;
+        Self::wait_reply(rx, cancelled, INTERNAL_CMD_TIMEOUT, "flush_outbox")
+    }
+
+    pub fn refresh_tcc(&self) -> Result<Option<MacosTccReadiness>> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        let (meta, cancelled) = CommandMeta::new(INTERNAL_CMD_TIMEOUT);
+        self.cmd_tx
+            .send(RuntimeCommand::RefreshTcc { meta, reply })
+            .map_err(|_| anyhow::anyhow!("recorder runtime is not running"))?;
+        match rx.recv_timeout(INTERNAL_CMD_TIMEOUT) {
+            Ok(tcc) => Ok(tcc),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                cancelled.store(true, Ordering::Release);
+                bail!("timed out refreshing macOS TCC readiness")
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                cancelled.store(true, Ordering::Release);
+                bail!("recorder runtime is offline")
+            }
         }
-        rx.recv_timeout(INTERNAL_CMD_TIMEOUT)
-            .ok()
-            .flatten()
-            .or_else(|| self.status_snapshot().macos_tcc)
     }
 
     pub fn dismiss_alerts(&self) {
@@ -369,15 +545,7 @@ impl RecorderRuntimeHandle {
 
     pub fn shutdown_and_join(&self) {
         self.shutdown();
-        let handle = self
-            .shared
-            .join_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(handle) = handle {
-            let _ = handle.join();
-        }
+        self.shared.shutdown_sync.join_all();
     }
 }
 
@@ -432,7 +600,7 @@ impl RecorderRuntime {
             listeners: Mutex::new(Vec::new()),
             stop_requested: Arc::clone(&stop_requested),
             running: AtomicBool::new(true),
-            join_handle: Mutex::new(None),
+            shutdown_sync: ShutdownSync::new(),
         });
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<RuntimeCommand>();
@@ -459,6 +627,7 @@ impl RecorderRuntime {
                     Some(ready_tx),
                 );
                 shared_bg.running.store(false, Ordering::Release);
+                shared_bg.shutdown_sync.mark_finished();
                 if let Err(err) = res {
                     eprintln!("runtime: background loop exited with error: {err:#}");
                 }
@@ -467,21 +636,32 @@ impl RecorderRuntime {
 
         match ready_rx.recv() {
             Ok(Ok(())) => {
-                *shared.join_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(join_handle);
+                shared.shutdown_sync.set_handle(join_handle);
                 Ok(RecorderRuntimeHandle { cmd_tx, shared })
             }
             Ok(Err(err)) => {
                 shared.running.store(false, Ordering::Release);
+                shared.shutdown_sync.mark_finished();
                 let _ = join_handle.join();
                 Err(err)
             }
             Err(_) => {
                 shared.running.store(false, Ordering::Release);
+                shared.shutdown_sync.mark_finished();
                 let _ = join_handle.join();
                 bail!("recorder runtime thread exited before completing initialization")
             }
         }
     }
+}
+
+/// Installs an OS termination signal handler (SIGINT / SIGTERM on Unix, console
+/// close / Ctrl+C on Windows) that invokes `on_signal` when a termination signal arrives.
+pub fn install_termination_handler<F>(on_signal: F) -> Result<()>
+where
+    F: FnMut() + Send + 'static,
+{
+    ctrlc::set_handler(on_signal).context("failed to install OS termination signal handler")
 }
 
 pub fn validate_positive_duration(name: &str, secs: f64) -> Result<Duration> {
@@ -515,6 +695,27 @@ pub fn log_recovery_report(report: &chunker::RecoveryReport) {
             report.cleaned_orphan_tmps,
             report.errors.len()
         );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_base_tap_api_available() -> bool {
+    use std::ffi::{c_char, c_void};
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+    }
+
+    const RTLD_LAZY: i32 = 0x1;
+    // SAFETY: Passive read-only Objective-C runtime class lookup for `CATapDescription`
+    // (introduced in macOS 14.4 CoreAudio). Uses static NUL-terminated `c""` literals.
+    unsafe {
+        let _ = dlopen(
+            c"/System/Library/Frameworks/CoreAudio.framework/CoreAudio".as_ptr(),
+            RTLD_LAZY,
+        );
+        !objc_getClass(c"CATapDescription".as_ptr()).is_null()
     }
 }
 
@@ -572,11 +773,20 @@ pub fn probe_macos_tcc_readiness(audio_process_count: usize) -> Option<MacosTccR
         })
         .unwrap_or_else(|| "unknown".to_owned());
 
+    let base_tap_supported = probe_base_tap_api_available();
     let tap = capture::macos_tap::probe_tap_bundle_id_support();
+    let permission_note = if base_tap_supported {
+        "macOS does not expose a passive System Audio TCC status API; grant permission in System Settings if remote audio is silent".to_owned()
+    } else {
+        "CoreAudio Process Tap requires macOS 14.4 or newer".to_owned()
+    };
+
     Some(MacosTccReadiness {
         microphone_status,
         microphone_authorized,
-        tap_api_supported: tap.has_bundle_ids_selector,
+        tap_api_supported: base_tap_supported,
+        tap_bundle_id_filter_supported: tap.has_bundle_ids_selector,
+        system_audio_permission_note: permission_note,
         bundle_id,
         signing_status,
         usage_descriptions_present,
@@ -646,6 +856,20 @@ fn upsert_alert(alerts: &mut Vec<PlatformAlert>, alert: PlatformAlert) {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn clear_alert(alerts: &mut Vec<PlatformAlert>, kind: PlatformAlertKind) {
     alerts.retain(|a| a.kind != kind);
+}
+
+#[cfg(target_os = "macos")]
+fn should_clear_macos_zero_alert(
+    alert_baseline_nonzero: &mut Option<u64>,
+    current_nonzero_samples: u64,
+) -> bool {
+    if let Some(baseline) = *alert_baseline_nonzero
+        && current_nonzero_samples > baseline
+    {
+        *alert_baseline_nonzero = None;
+        return true;
+    }
+    false
 }
 
 #[cfg(target_os = "macos")]
@@ -748,7 +972,9 @@ pub(crate) enum UploaderCommand {
         uploader: Option<Uploader>,
         generation: u64,
     },
-    Trigger,
+    Trigger {
+        ignore_backoff: bool,
+    },
     Shutdown,
 }
 
@@ -758,6 +984,7 @@ pub(crate) struct UploaderHandle {
     generation: Arc<AtomicU64>,
     reconfig_abort: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     active: bool,
     handle: Option<thread::JoinHandle<()>>,
 }
@@ -770,10 +997,12 @@ impl UploaderHandle {
         let generation = Arc::new(AtomicU64::new(0));
         let reconfig_abort = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
 
         let generation_bg = Arc::clone(&generation);
         let reconfig_abort_bg = Arc::clone(&reconfig_abort);
         let shutdown_bg = Arc::clone(&shutdown);
+        let done_bg = Arc::clone(&done);
 
         let handle = thread::Builder::new()
             .name("heard-outbox-uploader".to_owned())
@@ -781,6 +1010,7 @@ impl UploaderHandle {
                 let outbox = Outbox::new(data_dir);
                 let mut current_uploader = initial_uploader;
                 let mut current_gen = 0u64;
+                let mut next_ignore_backoff = false;
 
                 while !shutdown_bg.load(Ordering::Acquire) {
                     loop {
@@ -792,10 +1022,22 @@ impl UploaderHandle {
                                 current_uploader = uploader;
                                 current_gen = generation;
                             }
-                            Ok(UploaderCommand::Trigger) => {}
-                            Ok(UploaderCommand::Shutdown) => return,
+                            Ok(UploaderCommand::Trigger { ignore_backoff }) => {
+                                next_ignore_backoff |= ignore_backoff;
+                            }
+                            Ok(UploaderCommand::Shutdown) => {
+                                let (lock, cvar) = &*done_bg;
+                                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                                cvar.notify_all();
+                                return;
+                            }
                             Err(mpsc::TryRecvError::Empty) => break,
-                            Err(mpsc::TryRecvError::Disconnected) => return,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                let (lock, cvar) = &*done_bg;
+                                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                                cvar.notify_all();
+                                return;
+                            }
                         }
                     }
 
@@ -803,10 +1045,11 @@ impl UploaderHandle {
                         reconfig_abort_bg.store(false, Ordering::Release);
                     }
 
+                    let ignore_backoff = std::mem::take(&mut next_ignore_backoff);
                     if let Some(ref uploader) = current_uploader
                         && let Err(err) = uploader.flush_outbox_cancellable(
                             &outbox,
-                            false,
+                            ignore_backoff,
                             Some(&reconfig_abort_bg),
                         )
                     {
@@ -833,12 +1076,18 @@ impl UploaderHandle {
                             current_uploader = uploader;
                             current_gen = generation;
                         }
-                        Ok(UploaderCommand::Trigger) => {}
+                        Ok(UploaderCommand::Trigger { ignore_backoff }) => {
+                            next_ignore_backoff |= ignore_backoff;
+                        }
                         Ok(UploaderCommand::Shutdown) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
+
+                let (lock, cvar) = &*done_bg;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cvar.notify_all();
             })
             .context("failed to spawn outbox uploader thread")?;
 
@@ -847,6 +1096,7 @@ impl UploaderHandle {
             generation,
             reconfig_abort,
             shutdown,
+            done,
             active,
             handle: Some(handle),
         })
@@ -857,12 +1107,15 @@ impl UploaderHandle {
     }
 
     pub(crate) fn trigger(&self) {
+        self.trigger_with_options(false);
+    }
+
+    pub(crate) fn trigger_with_options(&self, ignore_backoff: bool) {
         if self.active {
-            let _ = self.tx.send(UploaderCommand::Trigger);
+            let _ = self.tx.send(UploaderCommand::Trigger { ignore_backoff });
         }
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn trigger_sender(&self) -> mpsc::Sender<UploaderCommand> {
         self.tx.clone()
     }
@@ -881,12 +1134,45 @@ impl UploaderHandle {
         Ok(())
     }
 
-    pub(crate) fn shutdown_and_join(mut self) {
+    #[cfg(test)]
+    pub(crate) fn shutdown_and_join(self) {
+        self.shutdown_and_join_bounded(Duration::from_secs(10));
+    }
+
+    pub(crate) fn shutdown_and_join_bounded(mut self, max_wait: Duration) {
         self.shutdown.store(true, Ordering::Release);
         self.reconfig_abort.store(true, Ordering::Release);
         let _ = self.tx.send(UploaderCommand::Shutdown);
-        if let Some(handle) = self.handle.take() {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+
+        let (lock, cvar) = &*self.done;
+        let deadline = Instant::now() + max_wait;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*finished {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (guard, timeout_res) = cvar
+                .wait_timeout(finished, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            finished = guard;
+            if timeout_res.timed_out() {
+                break;
+            }
+        }
+        let is_done = *finished;
+        drop(finished);
+
+        if is_done {
             let _ = handle.join();
+        } else {
+            eprintln!(
+                "daemon: uploader still finishing an in-flight HTTP request after {:.1}s shutdown grace; detaching safely (pending outbox entries remain on disk)",
+                max_wait.as_secs_f64()
+            );
         }
     }
 }
@@ -913,14 +1199,14 @@ pub(crate) fn should_evaluate_meeting_detector(
     (auto_detect || finishing_active_auto) && !defer_standby_eval
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) struct SealingHandle {
     tx: Option<mpsc::Sender<StagedSessionForSeal>>,
     pending_count: Arc<AtomicUsize>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 impl SealingHandle {
     pub(crate) fn spawn(uploader_tx: mpsc::Sender<UploaderCommand>) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<StagedSessionForSeal>();
@@ -942,7 +1228,9 @@ impl SealingHandle {
                                 sealed.frames_written,
                                 sealed.audio_path.display()
                             );
-                            let _ = uploader_tx.send(UploaderCommand::Trigger);
+                            let _ = uploader_tx.send(UploaderCommand::Trigger {
+                                ignore_backoff: false,
+                            });
                         }
                         Ok(None) => {
                             eprintln!(
@@ -1020,6 +1308,7 @@ struct ActiveDaemonCapture {
     watchdog: capture::watchdog::TapWatchdog,
     rate_estimator: capture::macos_tap::EmpiricalSampleRateEstimator,
     last_nominal_poll: Instant,
+    zero_alert_baseline_nonzero: Option<u64>,
     session_client_id: Option<String>,
     active_meeting_app: Option<String>,
     manual_recording: bool,
@@ -1116,6 +1405,7 @@ impl ActiveDaemonCapture {
             watchdog: TapWatchdog::new(opts.watchdog_config, now, initial_nominal_rate_hz),
             rate_estimator: EmpiricalSampleRateEstimator::new(),
             last_nominal_poll: now,
+            zero_alert_baseline_nonzero: None,
             session_client_id,
             active_meeting_app,
             manual_recording,
@@ -1217,7 +1507,10 @@ impl ActiveDaemonCapture {
 
             let mic_levels = self.mic_metrics.take_activity_levels();
             let tap_snap = self.tap_metrics.snapshot();
-            if tap_snap.nonzero_samples > 0 {
+            if should_clear_macos_zero_alert(
+                &mut self.zero_alert_baseline_nonzero,
+                tap_snap.nonzero_samples,
+            ) {
                 clear_alert(alerts, PlatformAlertKind::MacosTapAllZeroWarning);
             }
             let event = self.watchdog.poll(WatchdogSample {
@@ -1237,6 +1530,7 @@ impl ActiveDaemonCapture {
                         "System audio remained silent across {consecutive_zero_rebuilds} Tap rebuilds while your mic was active. Verify macOS System Audio Recording permission or check remote call audio."
                     );
                     eprintln!("daemon: watchdog warning: {msg}");
+                    self.zero_alert_baseline_nonzero = Some(tap_snap.nonzero_samples);
                     upsert_alert(
                         alerts,
                         PlatformAlert {
@@ -1463,7 +1757,14 @@ fn apply_macos_prepared_reload(
     ctx: &mut MacosDaemonControlState<'_>,
     prepared: PreparedConfigReload,
     persist_to_disk: bool,
+    meta: Option<&CommandMeta>,
 ) -> Result<ConfigSnapshot> {
+    if let Some(m) = meta
+        && m.is_expired_or_cancelled(ctx.stop_requested)
+    {
+        bail!("config update cancelled or expired before commit");
+    }
+
     let should_reconfigure_uploader = prepared.effects.uploader_changed
         || (!ctx.uploader.is_active() && prepared.next_effective.server_url.is_some());
     let next_uploader = if should_reconfigure_uploader {
@@ -1633,6 +1934,7 @@ fn handle_macos_control_request(
                         cap.session_client_id = Some(sid.clone());
                         cap.active_meeting_app = Some("manual".to_owned());
                         cap.manual_recording = true;
+                        cap.zero_alert_baseline_nonzero = None;
                         clear_alert(ctx.alerts, PlatformAlertKind::CaptureWarning);
                         clear_alert(ctx.alerts, PlatformAlertKind::MacosTapAllZeroWarning);
                         return ControlResponse {
@@ -1646,7 +1948,18 @@ fn handle_macos_control_request(
                         };
                     }
                     Ok(None) => return ControlResponse::err("start cancelled during shutdown"),
-                    Err(err) => return ControlResponse::err(format!("failed to promote: {err:#}")),
+                    Err(err) => {
+                        upsert_alert(
+                            ctx.alerts,
+                            PlatformAlert {
+                                kind: PlatformAlertKind::CaptureWarning,
+                                title: "Recording Start Failed".to_owned(),
+                                message: format!("{err:#}"),
+                                silent_secs: None,
+                            },
+                        );
+                        return ControlResponse::err(format!("failed to promote: {err:#}"));
+                    }
                 }
             }
 
@@ -1766,7 +2079,13 @@ fn handle_macos_control_request(
             apps,
             use_default_blacklist,
         } => {
-            let _lock = match ConfigDirLock::acquire(&ctx.opts.data_dir) {
+            let lock_deadline = Instant::now() + Duration::from_secs(5);
+            let _lock = match ConfigDirLock::acquire_cancellable(
+                &ctx.opts.data_dir,
+                lock_deadline,
+                ctx.stop_requested,
+                None,
+            ) {
                 Ok(l) => l,
                 Err(err) => {
                     return ControlResponse::err(format!("failed to lock config dir: {err:#}"));
@@ -1785,6 +2104,16 @@ fn handle_macos_control_request(
                 disk_cfg.use_default_blacklist = use_def;
             }
             disk_cfg.normalize();
+            if let Err(err) = disk_cfg.validate() {
+                return ControlResponse::err(format!("invalid blacklist config: {err:#}"));
+            }
+            let snap = disk_cfg.blacklist_snapshot_with_overrides(
+                &ctx.opts.extra_exclude_apps,
+                ctx.opts.no_default_blacklist,
+            );
+            if let Err(err) = validate_blacklist_snapshot_ipc_bounds(&snap) {
+                return ControlResponse::err(format!("{err:#}"));
+            }
             if let Err(err) = disk_cfg.save(&ctx.opts.data_dir) {
                 return ControlResponse::err(format!("failed to persist config.json: {err:#}"));
             }
@@ -1803,15 +2132,7 @@ fn handle_macos_control_request(
                 ok: true,
                 error: None,
                 status: None,
-                blacklist: Some(
-                    ctx.opts
-                        .runtime_cfg
-                        .persisted
-                        .blacklist_snapshot_with_overrides(
-                            &ctx.opts.extra_exclude_apps,
-                            ctx.opts.no_default_blacklist,
-                        ),
-                ),
+                blacklist: Some(snap),
                 config: None,
                 session_client_id: None,
                 message: Some("blacklist updated".to_owned()),
@@ -1830,7 +2151,13 @@ fn handle_macos_control_request(
             message: None,
         },
         ControlRequest::ConfigSet(patch) => {
-            let _lock = match ConfigDirLock::acquire(&ctx.opts.data_dir) {
+            let lock_deadline = Instant::now() + Duration::from_secs(5);
+            let _lock = match ConfigDirLock::acquire_cancellable(
+                &ctx.opts.data_dir,
+                lock_deadline,
+                ctx.stop_requested,
+                None,
+            ) {
                 Ok(l) => l,
                 Err(err) => {
                     return ControlResponse::err(format!("failed to lock config dir: {err:#}"));
@@ -1847,7 +2174,7 @@ fn handle_macos_control_request(
                     return ControlResponse::err(format!("failed to update config: {err:#}"));
                 }
             };
-            match apply_macos_prepared_reload(ctx, prepared, true) {
+            match apply_macos_prepared_reload(ctx, prepared, true, None) {
                 Ok(snapshot) => ControlResponse {
                     ok: true,
                     error: None,
@@ -1879,12 +2206,192 @@ fn handle_macos_control_request(
 
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
+fn dispatch_macos_runtime_command(
+    cmd: RuntimeCommand,
+    ctx: &mut MacosDaemonControlState<'_>,
+    cached_outbox: &mut crate::outbox::OutboxSummary,
+    last_outbox_refresh: &mut Instant,
+    cached_tcc: &mut Option<MacosTccReadiness>,
+) -> bool {
+    match cmd {
+        RuntimeCommand::Start {
+            title_hint,
+            tags,
+            meta,
+            reply,
+        } => {
+            if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                let _ = reply.send(Err(anyhow::anyhow!("start request expired or cancelled")));
+                return false;
+            }
+            let resp =
+                handle_macos_control_request(ControlRequest::Start { title_hint, tags }, ctx);
+            let res = if resp.ok {
+                Ok(resp.session_client_id.unwrap_or_default())
+            } else {
+                Err(anyhow::anyhow!(
+                    resp.error.unwrap_or_else(|| "start failed".to_owned())
+                ))
+            };
+            let _ = reply.send(res);
+            false
+        }
+        RuntimeCommand::Stop { meta, reply } => {
+            if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                let _ = reply.send(Err(anyhow::anyhow!("stop request expired or cancelled")));
+                return false;
+            }
+            let resp = handle_macos_control_request(ControlRequest::Stop, ctx);
+            *cached_outbox = ctx.outbox.summary().unwrap_or_default();
+            *last_outbox_refresh = Instant::now();
+            let res = if resp.ok {
+                Ok(resp.session_client_id)
+            } else {
+                Err(anyhow::anyhow!(
+                    resp.error.unwrap_or_else(|| "stop failed".to_owned())
+                ))
+            };
+            let _ = reply.send(res);
+            false
+        }
+        RuntimeCommand::ReloadConfig { meta, reply } => {
+            if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                let _ = reply.send(Err(anyhow::anyhow!("reload_config expired or cancelled")));
+                return false;
+            }
+            let res = (|| {
+                let _lock = ConfigDirLock::acquire_cancellable(
+                    &ctx.opts.data_dir,
+                    meta.deadline,
+                    ctx.stop_requested,
+                    Some(&meta.cancelled),
+                )?;
+                if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                    bail!("reload_config expired or cancelled while waiting for lock");
+                }
+                let prepared = ctx.opts.runtime_cfg.prepare_disk_reload(
+                    &ctx.opts.data_dir,
+                    &ctx.opts.extra_exclude_apps,
+                    ctx.opts.no_default_blacklist,
+                )?;
+                apply_macos_prepared_reload(ctx, prepared, false, Some(&meta))
+            })();
+            let _ = reply.send(res);
+            false
+        }
+        RuntimeCommand::ApplySettingsDelta { delta, meta, reply } => {
+            if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                let _ = reply.send(Err(anyhow::anyhow!(
+                    "settings update expired or cancelled"
+                )));
+                return false;
+            }
+            let res = (|| {
+                let _lock = ConfigDirLock::acquire_cancellable(
+                    &ctx.opts.data_dir,
+                    meta.deadline,
+                    ctx.stop_requested,
+                    Some(&meta.cancelled),
+                )?;
+                if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                    bail!("settings update expired or cancelled while waiting for lock");
+                }
+                let prepared = ctx.opts.runtime_cfg.prepare_settings_delta(
+                    &ctx.opts.data_dir,
+                    &delta,
+                    &ctx.opts.extra_exclude_apps,
+                    ctx.opts.no_default_blacklist,
+                )?;
+                apply_macos_prepared_reload(ctx, prepared, true, Some(&meta))
+            })();
+            let _ = reply.send(res);
+            false
+        }
+        RuntimeCommand::SetAutoDetect {
+            enabled,
+            meta,
+            reply,
+        } => {
+            if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                let _ = reply.send(Err(anyhow::anyhow!(
+                    "set_auto_detect expired or cancelled"
+                )));
+                return false;
+            }
+            let res = (|| {
+                let _lock = ConfigDirLock::acquire_cancellable(
+                    &ctx.opts.data_dir,
+                    meta.deadline,
+                    ctx.stop_requested,
+                    Some(&meta.cancelled),
+                )?;
+                if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                    bail!("set_auto_detect expired or cancelled while waiting for lock");
+                }
+                let patch = ConfigPatch {
+                    auto_detect: Some(enabled),
+                    ..ConfigPatch::default()
+                };
+                let prepared = ctx.opts.runtime_cfg.prepare_live_patch(
+                    &ctx.opts.data_dir,
+                    &patch,
+                    &ctx.opts.extra_exclude_apps,
+                    ctx.opts.no_default_blacklist,
+                )?;
+                apply_macos_prepared_reload(ctx, prepared, true, Some(&meta))
+            })();
+            let _ = reply.send(res);
+            false
+        }
+        RuntimeCommand::FlushOutbox {
+            ignore_backoff,
+            meta,
+            reply,
+        } => {
+            if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                let _ = reply.send(Err(anyhow::anyhow!("flush_outbox expired or cancelled")));
+                return false;
+            }
+            let res = if ctx.uploader.is_active() {
+                ctx.uploader.trigger_with_options(ignore_backoff);
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!(
+                    "server_url is not configured; configure a server before flushing outbox"
+                ))
+            };
+            *cached_outbox = ctx.outbox.summary().unwrap_or_default();
+            *last_outbox_refresh = Instant::now();
+            let _ = reply.send(res);
+            false
+        }
+        RuntimeCommand::RefreshTcc { meta, reply } => {
+            if !meta.is_expired_or_cancelled(ctx.stop_requested) {
+                *cached_tcc =
+                    probe_macos_tcc_readiness(ctx.process_watcher.latest_snapshots().len());
+                let _ = reply.send(cached_tcc.clone());
+            }
+            false
+        }
+        RuntimeCommand::DismissAlerts => {
+            ctx.alerts.clear();
+            false
+        }
+        RuntimeCommand::Shutdown => {
+            ctx.stop_requested.store(true, Ordering::SeqCst);
+            true
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 fn build_macos_status_snapshot(
     opts: &DaemonOptions,
     state_machine: &StateMachine,
     active_capture: &Option<ActiveDaemonCapture>,
     outbox_summary: &crate::outbox::OutboxSummary,
-    sealer: &SealingHandle,
+    sealer_pending: usize,
     audio_process_count: usize,
     ipc_endpoint: &str,
     ipc_listening: bool,
@@ -1917,18 +2424,22 @@ fn build_macos_status_snapshot(
         outbox_pending: outbox_summary.pending,
         outbox_failed: outbox_summary.failed_permanent,
         server_configured: opts.runtime_cfg.effective.server_url.is_some(),
+        server_url_override_active: opts.runtime_cfg.server_url_override_active,
+        auth_token_override_active: opts.runtime_cfg.auth_token_override_active,
         auto_detect: opts.runtime_cfg.effective.auto_detect,
         audio_codec: opts.runtime_cfg.effective.audio_codec,
         data_dir: opts.data_dir.clone(),
         ipc_endpoint: ipc_endpoint.to_owned(),
         ipc_listening,
         active_session_id,
-        background_sealing_count: sealer.pending_count(),
+        background_sealing_count: sealer_pending,
         audio_process_count,
         drift_compensation: opts.drift_compensation,
         watchdog_stall_timeout_secs: opts.watchdog_config.stall_timeout.as_secs_f64(),
         watchdog_zero_timeout_secs: opts.watchdog_config.zero_timeout.as_secs_f64(),
         watchdog_debounce_secs: opts.watchdog_config.debounce_duration.as_secs_f64(),
+        windows_loopback_mode: None,
+        windows_excluded_pid: None,
         alerts: alerts.to_vec(),
         macos_tcc: tcc,
     }
@@ -1942,9 +2453,9 @@ fn run_macos_daemon_loop(
     shared: Option<Arc<RuntimeShared>>,
     ready_tx: Option<mpsc::SyncSender<Result<()>>>,
 ) -> Result<()> {
-    use cli::ControlServer;
     use crate::detect::macos_procs::MacosAudioProcessWatcher;
     use crate::detect::rules::{MeetingDetector, MeetingEvent};
+    use cli::ControlServer;
 
     let mut ready_tx = ready_tx;
     let init_res: Result<_> = (|| {
@@ -2054,7 +2565,11 @@ fn run_macos_daemon_loop(
         );
     }
 
-    let mut cached_outbox = outbox.summary().unwrap_or_default();
+    let mut cached_outbox = if shared.is_some() {
+        outbox.summary().unwrap_or_default()
+    } else {
+        Default::default()
+    };
     let mut last_outbox_refresh = Instant::now();
     let mut last_snapshot_publish = Instant::now();
     let mut last_sealing_count = sealer.pending_count();
@@ -2070,7 +2585,7 @@ fn run_macos_daemon_loop(
             &state_machine,
             &active_capture,
             &cached_outbox,
-            &sealer,
+            sealer.pending_count(),
             process_watcher.latest_snapshots().len(),
             &ipc_endpoint,
             true,
@@ -2111,179 +2626,29 @@ fn run_macos_daemon_loop(
             }
         }
 
-        // Drain internal handle commands first for crisp UI responsiveness.
         while let Ok(cmd) = cmd_rx.try_recv() {
             force_publish = true;
-            match cmd {
-                RuntimeCommand::Start {
-                    title_hint,
-                    tags,
-                    reply,
-                } => {
-                    let mut ctx = MacosDaemonControlState {
-                        opts: &mut opts,
-                        outbox: &outbox,
-                        blacklist: &mut blacklist,
-                        uploader: &mut uploader,
-                        sealer: &sealer,
-                        process_watcher: &process_watcher,
-                        meeting_detector: &mut meeting_detector,
-                        state_machine: &mut state_machine,
-                        active_capture: &mut active_capture,
-                        stop_requested: &stop_requested,
-                        alerts: &mut alerts,
-                    };
-                    let resp = handle_macos_control_request(
-                        ControlRequest::Start { title_hint, tags },
-                        &mut ctx,
-                    );
-                    let res = if resp.ok {
-                        Ok(resp.session_client_id.unwrap_or_default())
-                    } else {
-                        Err(anyhow::anyhow!(
-                            resp.error.unwrap_or_else(|| "start failed".to_owned())
-                        ))
-                    };
-                    let _ = reply.send(res);
-                }
-                RuntimeCommand::Stop { reply } => {
-                    let mut ctx = MacosDaemonControlState {
-                        opts: &mut opts,
-                        outbox: &outbox,
-                        blacklist: &mut blacklist,
-                        uploader: &mut uploader,
-                        sealer: &sealer,
-                        process_watcher: &process_watcher,
-                        meeting_detector: &mut meeting_detector,
-                        state_machine: &mut state_machine,
-                        active_capture: &mut active_capture,
-                        stop_requested: &stop_requested,
-                        alerts: &mut alerts,
-                    };
-                    let resp = handle_macos_control_request(ControlRequest::Stop, &mut ctx);
-                    cached_outbox = outbox.summary().unwrap_or_default();
-                    last_outbox_refresh = Instant::now();
-                    let res = if resp.ok {
-                        Ok(resp.session_client_id)
-                    } else {
-                        Err(anyhow::anyhow!(
-                            resp.error.unwrap_or_else(|| "stop failed".to_owned())
-                        ))
-                    };
-                    let _ = reply.send(res);
-                }
-                RuntimeCommand::ReloadConfig { reply } => {
-                    let res = (|| {
-                        let _lock = ConfigDirLock::acquire(&opts.data_dir)?;
-                        let prepared = opts.runtime_cfg.prepare_disk_reload(
-                            &opts.data_dir,
-                            &opts.extra_exclude_apps,
-                            opts.no_default_blacklist,
-                        )?;
-                        let mut ctx = MacosDaemonControlState {
-                            opts: &mut opts,
-                            outbox: &outbox,
-                            blacklist: &mut blacklist,
-                            uploader: &mut uploader,
-                            sealer: &sealer,
-                            process_watcher: &process_watcher,
-                            meeting_detector: &mut meeting_detector,
-                            state_machine: &mut state_machine,
-                            active_capture: &mut active_capture,
-                            stop_requested: &stop_requested,
-                            alerts: &mut alerts,
-                        };
-                        apply_macos_prepared_reload(&mut ctx, prepared, false)
-                    })();
-                    let _ = reply.send(res);
-                }
-                RuntimeCommand::SaveAndReloadConfig { config, reply } => {
-                    let res = (|| {
-                        let _lock = ConfigDirLock::acquire(&opts.data_dir)?;
-                        let prepared = opts.runtime_cfg.prepare_full_replacement(
-                            config,
-                            &opts.extra_exclude_apps,
-                            opts.no_default_blacklist,
-                        )?;
-                        let mut ctx = MacosDaemonControlState {
-                            opts: &mut opts,
-                            outbox: &outbox,
-                            blacklist: &mut blacklist,
-                            uploader: &mut uploader,
-                            sealer: &sealer,
-                            process_watcher: &process_watcher,
-                            meeting_detector: &mut meeting_detector,
-                            state_machine: &mut state_machine,
-                            active_capture: &mut active_capture,
-                            stop_requested: &stop_requested,
-                            alerts: &mut alerts,
-                        };
-                        apply_macos_prepared_reload(&mut ctx, prepared, true)
-                    })();
-                    let _ = reply.send(res);
-                }
-                RuntimeCommand::SetAutoDetect { enabled, reply } => {
-                    let mut ctx = MacosDaemonControlState {
-                        opts: &mut opts,
-                        outbox: &outbox,
-                        blacklist: &mut blacklist,
-                        uploader: &mut uploader,
-                        sealer: &sealer,
-                        process_watcher: &process_watcher,
-                        meeting_detector: &mut meeting_detector,
-                        state_machine: &mut state_machine,
-                        active_capture: &mut active_capture,
-                        stop_requested: &stop_requested,
-                        alerts: &mut alerts,
-                    };
-                    let patch = ConfigPatch {
-                        auto_detect: Some(enabled),
-                        ..ConfigPatch::default()
-                    };
-                    let resp = handle_macos_control_request(
-                        ControlRequest::ConfigSet(patch),
-                        &mut ctx,
-                    );
-                    let res = if resp.ok {
-                        Ok(resp.config.unwrap_or_else(|| {
-                            opts.runtime_cfg.snapshot_with_blacklist_overrides(
-                                &opts.extra_exclude_apps,
-                                opts.no_default_blacklist,
-                            )
-                        }))
-                    } else {
-                        Err(anyhow::anyhow!(
-                            resp.error
-                                .unwrap_or_else(|| "set_auto_detect failed".to_owned())
-                        ))
-                    };
-                    let _ = reply.send(res);
-                }
-                RuntimeCommand::FlushOutbox { reply } => {
-                    let res = if uploader.is_active() {
-                        uploader.trigger();
-                        Ok(())
-                    } else {
-                        Err(anyhow::anyhow!(
-                            "server_url is not configured; configure a server before flushing outbox"
-                        ))
-                    };
-                    cached_outbox = outbox.summary().unwrap_or_default();
-                    last_outbox_refresh = Instant::now();
-                    let _ = reply.send(res);
-                }
-                RuntimeCommand::RefreshTcc { reply } => {
-                    cached_tcc =
-                        probe_macos_tcc_readiness(process_watcher.latest_snapshots().len());
-                    let _ = reply.send(cached_tcc.clone());
-                }
-                RuntimeCommand::DismissAlerts => {
-                    alerts.clear();
-                }
-                RuntimeCommand::Shutdown => {
-                    stop_requested.store(true, Ordering::SeqCst);
-                    break;
-                }
+            let mut ctx = MacosDaemonControlState {
+                opts: &mut opts,
+                outbox: &outbox,
+                blacklist: &mut blacklist,
+                uploader: &mut uploader,
+                sealer: &sealer,
+                process_watcher: &process_watcher,
+                meeting_detector: &mut meeting_detector,
+                state_machine: &mut state_machine,
+                active_capture: &mut active_capture,
+                stop_requested: &stop_requested,
+                alerts: &mut alerts,
+            };
+            if dispatch_macos_runtime_command(
+                cmd,
+                &mut ctx,
+                &mut cached_outbox,
+                &mut last_outbox_refresh,
+                &mut cached_tcc,
+            ) {
+                break;
             }
         }
 
@@ -2341,19 +2706,38 @@ fn run_macos_daemon_loop(
                     if state_machine.state() == RecorderState::StandbyPreRoll
                         && let Some(ref mut cap) = active_capture
                     {
-                        if let Ok(Some(flushed)) = cap
+                        match cap
                             .mixer_handle
                             .promote_to_chunked_cancellable(chunk_cfg, Arc::clone(&stop_requested))
                         {
-                            let _ = state_machine.promote_to_recording();
-                            cap.session_client_id = Some(sid.clone());
-                            cap.active_meeting_app = Some(app_id.as_str().to_owned());
-                            cap.manual_recording = false;
-                            clear_alert(&mut alerts, PlatformAlertKind::CaptureWarning);
-                            force_publish = true;
-                            eprintln!(
-                                "daemon: auto-detect promoted standby -> recording (app={app_id}, session={sid}, preroll_frames={flushed})"
-                            );
+                            Ok(Some(flushed)) => {
+                                let _ = state_machine.promote_to_recording();
+                                cap.session_client_id = Some(sid.clone());
+                                cap.active_meeting_app = Some(app_id.as_str().to_owned());
+                                cap.manual_recording = false;
+                                cap.zero_alert_baseline_nonzero = None;
+                                clear_alert(&mut alerts, PlatformAlertKind::CaptureWarning);
+                                force_publish = true;
+                                eprintln!(
+                                    "daemon: auto-detect promoted standby -> recording (app={app_id}, session={sid}, preroll_frames={flushed})"
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                eprintln!(
+                                    "daemon: failed to promote standby pre-roll for {app_id}: {err:#}"
+                                );
+                                upsert_alert(
+                                    &mut alerts,
+                                    PlatformAlert {
+                                        kind: PlatformAlertKind::CaptureWarning,
+                                        title: "Auto-Record Promotion Failed".to_owned(),
+                                        message: format!("{err:#}"),
+                                        silent_secs: None,
+                                    },
+                                );
+                                force_publish = true;
+                            }
                         }
                     } else if state_machine.state() == RecorderState::Idle {
                         let excluded =
@@ -2430,8 +2814,10 @@ fn run_macos_daemon_loop(
                                         "daemon: warning: failed to re-enter standby pre-roll: {err:#}"
                                     );
                                 }
-                                cached_outbox = outbox.summary().unwrap_or_default();
-                                last_outbox_refresh = Instant::now();
+                                if shared.is_some() {
+                                    cached_outbox = outbox.summary().unwrap_or_default();
+                                    last_outbox_refresh = Instant::now();
+                                }
                                 force_publish = true;
                             }
                             Err(err) => {
@@ -2478,33 +2864,37 @@ fn run_macos_daemon_loop(
                             "daemon: warning: failed to re-enter standby pre-roll after mixer exit: {err:#}"
                         );
                     }
-                    cached_outbox = outbox.summary().unwrap_or_default();
-                    last_outbox_refresh = Instant::now();
+                    if shared.is_some() {
+                        cached_outbox = outbox.summary().unwrap_or_default();
+                        last_outbox_refresh = Instant::now();
+                    }
                     force_publish = true;
                 }
             } else {
-                let prev_alerts = alerts.len();
+                let prev_alerts = alerts.clone();
                 if let Err(err) = cap.tick(now, &mut state_machine, &stop_requested, &mut alerts) {
                     eprintln!("daemon: capture tick warning: {err:#}");
                 }
-                if alerts.len() != prev_alerts {
+                if alerts != prev_alerts {
                     force_publish = true;
                 }
             }
         }
 
-        let sealing_now = sealer.pending_count();
-        if sealing_now != last_sealing_count {
-            last_sealing_count = sealing_now;
-            cached_outbox = outbox.summary().unwrap_or_default();
-            last_outbox_refresh = now;
-            force_publish = true;
-        } else if now.saturating_duration_since(last_outbox_refresh) >= OUTBOX_REFRESH_INTERVAL {
-            cached_outbox = outbox.summary().unwrap_or_default();
-            last_outbox_refresh = now;
-        }
-
+        // Only refresh UI outbox summary periodically when a desktop consumer is attached (P2-22).
         if let Some(ref sh) = shared {
+            let sealing_now = sealer.pending_count();
+            if sealing_now != last_sealing_count {
+                last_sealing_count = sealing_now;
+                cached_outbox = outbox.summary().unwrap_or_default();
+                last_outbox_refresh = now;
+                force_publish = true;
+            } else if now.saturating_duration_since(last_outbox_refresh) >= OUTBOX_REFRESH_INTERVAL
+            {
+                cached_outbox = outbox.summary().unwrap_or_default();
+                last_outbox_refresh = now;
+            }
+
             let refresh_interval = if matches!(
                 state_machine.state(),
                 RecorderState::Recording | RecorderState::RecoveringTap
@@ -2521,7 +2911,7 @@ fn run_macos_daemon_loop(
                     &state_machine,
                     &active_capture,
                     &cached_outbox,
-                    &sealer,
+                    sealing_now,
                     process_watcher.latest_snapshots().len(),
                     &ipc_endpoint,
                     true,
@@ -2555,199 +2945,45 @@ fn run_macos_daemon_loop(
                 };
                 handle_macos_control_request(req, &mut ctx)
             });
-            // Wake early if the desktop UI queued an internal command.
             if let Ok(cmd) = cmd_rx.try_recv() {
-                match cmd {
-                    RuntimeCommand::Shutdown => {
-                        stop_requested.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                    other => {
-                        // Service the command immediately right here.
-                        match other {
-                            RuntimeCommand::Start {
-                                title_hint,
-                                tags,
-                                reply,
-                            } => {
-                                let mut ctx = MacosDaemonControlState {
-                                    opts: &mut opts,
-                                    outbox: &outbox,
-                                    blacklist: &mut blacklist,
-                                    uploader: &mut uploader,
-                                    sealer: &sealer,
-                                    process_watcher: &process_watcher,
-                                    meeting_detector: &mut meeting_detector,
-                                    state_machine: &mut state_machine,
-                                    active_capture: &mut active_capture,
-                                    stop_requested: &stop_requested,
-                                    alerts: &mut alerts,
-                                };
-                                let resp = handle_macos_control_request(
-                                    ControlRequest::Start { title_hint, tags },
-                                    &mut ctx,
-                                );
-                                let res = if resp.ok {
-                                    Ok(resp.session_client_id.unwrap_or_default())
-                                } else {
-                                    Err(anyhow::anyhow!(
-                                        resp.error.unwrap_or_else(|| "start failed".to_owned())
-                                    ))
-                                };
-                                let _ = reply.send(res);
-                            }
-                            RuntimeCommand::Stop { reply } => {
-                                let mut ctx = MacosDaemonControlState {
-                                    opts: &mut opts,
-                                    outbox: &outbox,
-                                    blacklist: &mut blacklist,
-                                    uploader: &mut uploader,
-                                    sealer: &sealer,
-                                    process_watcher: &process_watcher,
-                                    meeting_detector: &mut meeting_detector,
-                                    state_machine: &mut state_machine,
-                                    active_capture: &mut active_capture,
-                                    stop_requested: &stop_requested,
-                                    alerts: &mut alerts,
-                                };
-                                let resp =
-                                    handle_macos_control_request(ControlRequest::Stop, &mut ctx);
-                                cached_outbox = outbox.summary().unwrap_or_default();
-                                let res = if resp.ok {
-                                    Ok(resp.session_client_id)
-                                } else {
-                                    Err(anyhow::anyhow!(
-                                        resp.error.unwrap_or_else(|| "stop failed".to_owned())
-                                    ))
-                                };
-                                let _ = reply.send(res);
-                            }
-                            RuntimeCommand::ReloadConfig { reply } => {
-                                let res = (|| {
-                                    let _lock = ConfigDirLock::acquire(&opts.data_dir)?;
-                                    let prepared = opts.runtime_cfg.prepare_disk_reload(
-                                        &opts.data_dir,
-                                        &opts.extra_exclude_apps,
-                                        opts.no_default_blacklist,
-                                    )?;
-                                    let mut ctx = MacosDaemonControlState {
-                                        opts: &mut opts,
-                                        outbox: &outbox,
-                                        blacklist: &mut blacklist,
-                                        uploader: &mut uploader,
-                                        sealer: &sealer,
-                                        process_watcher: &process_watcher,
-                                        meeting_detector: &mut meeting_detector,
-                                        state_machine: &mut state_machine,
-                                        active_capture: &mut active_capture,
-                                        stop_requested: &stop_requested,
-                                        alerts: &mut alerts,
-                                    };
-                                    apply_macos_prepared_reload(&mut ctx, prepared, false)
-                                })();
-                                let _ = reply.send(res);
-                            }
-                            RuntimeCommand::SaveAndReloadConfig { config, reply } => {
-                                let res = (|| {
-                                    let _lock = ConfigDirLock::acquire(&opts.data_dir)?;
-                                    let prepared = opts.runtime_cfg.prepare_full_replacement(
-                                        config,
-                                        &opts.extra_exclude_apps,
-                                        opts.no_default_blacklist,
-                                    )?;
-                                    let mut ctx = MacosDaemonControlState {
-                                        opts: &mut opts,
-                                        outbox: &outbox,
-                                        blacklist: &mut blacklist,
-                                        uploader: &mut uploader,
-                                        sealer: &sealer,
-                                        process_watcher: &process_watcher,
-                                        meeting_detector: &mut meeting_detector,
-                                        state_machine: &mut state_machine,
-                                        active_capture: &mut active_capture,
-                                        stop_requested: &stop_requested,
-                                        alerts: &mut alerts,
-                                    };
-                                    apply_macos_prepared_reload(&mut ctx, prepared, true)
-                                })();
-                                let _ = reply.send(res);
-                            }
-                            RuntimeCommand::SetAutoDetect { enabled, reply } => {
-                                let mut ctx = MacosDaemonControlState {
-                                    opts: &mut opts,
-                                    outbox: &outbox,
-                                    blacklist: &mut blacklist,
-                                    uploader: &mut uploader,
-                                    sealer: &sealer,
-                                    process_watcher: &process_watcher,
-                                    meeting_detector: &mut meeting_detector,
-                                    state_machine: &mut state_machine,
-                                    active_capture: &mut active_capture,
-                                    stop_requested: &stop_requested,
-                                    alerts: &mut alerts,
-                                };
-                                let patch = ConfigPatch {
-                                    auto_detect: Some(enabled),
-                                    ..ConfigPatch::default()
-                                };
-                                let resp = handle_macos_control_request(
-                                    ControlRequest::ConfigSet(patch),
-                                    &mut ctx,
-                                );
-                                let res = if resp.ok {
-                                    Ok(resp.config.unwrap_or_else(|| {
-                                        opts.runtime_cfg.snapshot_with_blacklist_overrides(
-                                            &opts.extra_exclude_apps,
-                                            opts.no_default_blacklist,
-                                        )
-                                    }))
-                                } else {
-                                    Err(anyhow::anyhow!(resp.error.unwrap_or_else(|| {
-                                        "set_auto_detect failed".to_owned()
-                                    })))
-                                };
-                                let _ = reply.send(res);
-                            }
-                            RuntimeCommand::FlushOutbox { reply } => {
-                                let res = if uploader.is_active() {
-                                    uploader.trigger();
-                                    Ok(())
-                                } else {
-                                    Err(anyhow::anyhow!(
-                                        "server_url is not configured; configure a server before flushing outbox"
-                                    ))
-                                };
-                                cached_outbox = outbox.summary().unwrap_or_default();
-                                let _ = reply.send(res);
-                            }
-                            RuntimeCommand::RefreshTcc { reply } => {
-                                cached_tcc = probe_macos_tcc_readiness(
-                                    process_watcher.latest_snapshots().len(),
-                                );
-                                let _ = reply.send(cached_tcc.clone());
-                            }
-                            RuntimeCommand::DismissAlerts => {
-                                alerts.clear();
-                            }
-                            RuntimeCommand::Shutdown => unreachable!(),
-                        }
-                        if let Some(ref sh) = shared {
-                            sh.publish(build_macos_status_snapshot(
-                                &opts,
-                                &state_machine,
-                                &active_capture,
-                                &cached_outbox,
-                                &sealer,
-                                process_watcher.latest_snapshots().len(),
-                                &ipc_endpoint,
-                                true,
-                                &alerts,
-                                &cached_tcc,
-                            ));
-                        }
-                        break;
-                    }
+                let mut ctx = MacosDaemonControlState {
+                    opts: &mut opts,
+                    outbox: &outbox,
+                    blacklist: &mut blacklist,
+                    uploader: &mut uploader,
+                    sealer: &sealer,
+                    process_watcher: &process_watcher,
+                    meeting_detector: &mut meeting_detector,
+                    state_machine: &mut state_machine,
+                    active_capture: &mut active_capture,
+                    stop_requested: &stop_requested,
+                    alerts: &mut alerts,
+                };
+                let should_break = dispatch_macos_runtime_command(
+                    cmd,
+                    &mut ctx,
+                    &mut cached_outbox,
+                    &mut last_outbox_refresh,
+                    &mut cached_tcc,
+                );
+                if let Some(ref sh) = shared {
+                    sh.publish(build_macos_status_snapshot(
+                        &opts,
+                        &state_machine,
+                        &active_capture,
+                        &cached_outbox,
+                        sealer.pending_count(),
+                        process_watcher.latest_snapshots().len(),
+                        &ipc_endpoint,
+                        true,
+                        &alerts,
+                        &cached_tcc,
+                    ));
                 }
+                if should_break {
+                    break;
+                }
+                break;
             }
         }
     }
@@ -2769,28 +3005,21 @@ fn run_macos_daemon_loop(
     drop(process_watcher);
     drop(control_server);
     sealer.shutdown_and_join();
-    uploader.shutdown_and_join();
+    uploader.shutdown_and_join_bounded(UPLOADER_SHUTDOWN_GRACE);
 
     if let Some(ref sh) = shared {
-        let mut final_snap = build_macos_status_snapshot(
+        sh.publish(build_macos_status_snapshot(
             &opts,
             &state_machine,
             &active_capture,
             &outbox.summary().unwrap_or_default(),
-            // Sealer already joined, so 0 pending.
-            &SealingHandle {
-                tx: None,
-                pending_count: Arc::new(AtomicUsize::new(0)),
-                handle: None,
-            },
+            0,
             0,
             &ipc_endpoint,
             false,
             &alerts,
             &cached_tcc,
-        );
-        final_snap.ipc_listening = false;
-        sh.publish(final_snap);
+        ));
     }
 
     eprintln!("daemon stopped cleanly");
@@ -2800,12 +3029,12 @@ fn run_macos_daemon_loop(
 #[cfg(target_os = "windows")]
 pub mod windows_runtime {
     use super::{
-        DaemonOptions, OUTBOX_REFRESH_INTERVAL, PlatformAlert, PlatformAlertKind,
+        CommandMeta, DaemonOptions, OUTBOX_REFRESH_INTERVAL, PlatformAlert, PlatformAlertKind,
         RING_BUFFER_CAPACITY, RuntimeCommand, RuntimeShared, RuntimeStartupArgs,
         RuntimeStatusSnapshot, SNAPSHOT_IDLE_REFRESH_INTERVAL,
-        SNAPSHOT_RECORDING_REFRESH_INTERVAL, UploaderHandle, build_uploader_for_config,
-        clear_alert, log_recovery_report, should_evaluate_meeting_detector, upsert_alert,
-        validate_positive_duration,
+        SNAPSHOT_RECORDING_REFRESH_INTERVAL, SealingHandle, UPLOADER_SHUTDOWN_GRACE,
+        UploaderHandle, build_uploader_for_config, clear_alert, log_recovery_report,
+        should_evaluate_meeting_detector, upsert_alert, validate_positive_duration,
     };
     use crate::capture::windows_fallback::{
         EXTREME_CONFLICT_WARNING_GUIDANCE, FallbackConfig, FallbackDecision, FallbackObservation,
@@ -2821,7 +3050,7 @@ pub mod windows_runtime {
     use crate::cli::{
         self, ConfigDirLock, ConfigPatch, ConfigReloadEffects, ConfigSnapshot, ControlRequest,
         ControlResponse, ControlServer, DaemonRuntimeConfig, PreparedConfigReload, RecorderConfig,
-        RecorderStatus, ResolvedRuntimeArgs,
+        RecorderStatus, ResolvedRuntimeArgs, validate_blacklist_snapshot_ipc_bounds,
     };
     use crate::detect::DEFAULT_HAL_DEBOUNCE;
     use crate::detect::rules::{BlacklistConfig, DetectorConfig, MeetingDetector, MeetingEvent};
@@ -2829,7 +3058,7 @@ pub mod windows_runtime {
     use crate::mixer::{self, AudioMixerHandle, MixerConfig};
     use crate::outbox::Outbox;
     use crate::state::{RecorderState, StateMachine};
-    use anyhow::{Context, Result};
+    use anyhow::{Context, Result, bail};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
@@ -3252,12 +3481,6 @@ pub mod windows_runtime {
                 !snap.is_self && snap.is_running_output && blacklist.is_snapshot_blacklisted(snap)
             });
 
-            if sys_levels.rms > crate::capture::windows_fallback::DEFAULT_SILENCE_RMS_THRESHOLD
-                && let Some(ref alert_list) = alerts
-            {
-                let _ = alert_list;
-            }
-
             let decision = self.fallback_machine.observe(FallbackObservation {
                 now,
                 loopback_rms: sys_levels.rms,
@@ -3345,6 +3568,33 @@ pub mod windows_runtime {
             }
             stats_res
         }
+
+        pub(super) fn stop_and_queue_seal(
+            self,
+            state_machine: &mut StateMachine,
+            sealer: &SealingHandle,
+        ) -> Result<(mixer::MixerStats, bool)> {
+            self.capture_armed.store(false, Ordering::Release);
+            let was_standby = state_machine.state() == RecorderState::StandbyPreRoll;
+            if !was_standby {
+                state_machine.begin_sealing()?;
+            }
+            drop(self.loopback_capture);
+            drop(self.mic_capture);
+
+            let stats_res = self.mixer_handle.stop_and_join_deferred();
+            if was_standby {
+                let _ = state_machine.exit_standby();
+            } else {
+                let _ = state_machine.finish_sealing();
+            }
+            let mut stats = stats_res?;
+            let mut enqueued_background = false;
+            if let Some(staged) = stats.pending_seal.take() {
+                enqueued_background = sealer.enqueue(staged)?;
+            }
+            Ok((stats, enqueued_background))
+        }
     }
 
     fn maybe_start_standby_capture(
@@ -3389,6 +3639,7 @@ pub mod windows_runtime {
         outbox: &'a Outbox,
         blacklist: &'a mut BlacklistConfig,
         uploader: &'a mut UploaderHandle,
+        sealer: &'a SealingHandle,
         process_watcher: &'a WindowsAudioProcessWatcher,
         meeting_detector: &'a mut MeetingDetector,
         state_machine: &'a mut StateMachine,
@@ -3401,7 +3652,14 @@ pub mod windows_runtime {
         ctx: &mut WindowsDaemonControlState<'_>,
         prepared: PreparedConfigReload,
         persist_to_disk: bool,
+        meta: Option<&CommandMeta>,
     ) -> Result<ConfigSnapshot> {
+        if let Some(m) = meta
+            && m.is_expired_or_cancelled(ctx.stop_requested)
+        {
+            bail!("config update cancelled or expired before commit");
+        }
+
         let should_reconfigure_uploader = prepared.effects.uploader_changed
             || (!ctx.uploader.is_active() && prepared.next_effective.server_url.is_some());
         let next_uploader = if should_reconfigure_uploader {
@@ -3441,6 +3699,19 @@ pub mod windows_runtime {
             ctx.meeting_detector.set_end_grace_period(dur);
         }
 
+        // Mirror macOS detector reset semantics (P2-20): clear sustained timer when auto-detect is disabled
+        // unless an active auto-detected recording is currently finishing.
+        let in_auto_recording = matches!(
+            ctx.state_machine.state(),
+            RecorderState::Recording | RecorderState::RecoveringTap
+        ) && ctx
+            .active_capture
+            .as_ref()
+            .is_some_and(|cap| !cap.manual_recording);
+        if !ctx.opts.runtime_cfg.effective.auto_detect && !in_auto_recording {
+            ctx.meeting_detector.reset();
+        }
+
         let snapshot = ctx.opts.runtime_cfg.snapshot_with_blacklist_overrides(
             &ctx.opts.extra_exclude_apps,
             ctx.opts.no_default_blacklist,
@@ -3457,22 +3728,24 @@ pub mod windows_runtime {
                     if let Some(cap) = ctx.active_capture.take() {
                         let _ = cap.stop_and_seal(ctx.state_machine);
                     }
-                    let _ = maybe_start_standby_capture(
+                    maybe_start_standby_capture(
                         ctx.opts,
                         ctx.blacklist,
                         ctx.process_watcher.latest_summary(),
                         ctx.state_machine,
                         ctx.active_capture,
-                    );
+                    )
+                    .context("config saved, but failed to restart standby pre-roll capture")?;
                 }
                 RecorderState::Idle => {
-                    let _ = maybe_start_standby_capture(
+                    maybe_start_standby_capture(
                         ctx.opts,
                         ctx.blacklist,
                         ctx.process_watcher.latest_summary(),
                         ctx.state_machine,
                         ctx.active_capture,
-                    );
+                    )
+                    .context("config saved, but failed to start standby pre-roll capture")?;
                 }
                 RecorderState::Recording
                 | RecorderState::RecoveringTap
@@ -3576,6 +3849,15 @@ pub mod windows_runtime {
                         }
                         Ok(None) => return ControlResponse::err("start cancelled during shutdown"),
                         Err(err) => {
+                            upsert_alert(
+                                ctx.alerts,
+                                PlatformAlert {
+                                    kind: PlatformAlertKind::CaptureWarning,
+                                    title: "Recording Start Failed".to_owned(),
+                                    message: format!("{err:#}"),
+                                    silent_secs: None,
+                                },
+                            );
                             return ControlResponse::err(format!("failed to promote: {err:#}"));
                         }
                     }
@@ -3637,24 +3919,38 @@ pub mod windows_runtime {
                     return ControlResponse::err("no active capture handle");
                 };
                 let sid = cap.session_client_id.clone();
-                match cap.stop_and_seal(ctx.state_machine) {
-                    Ok(stats) => {
+                match cap.stop_and_queue_seal(ctx.state_machine, ctx.sealer) {
+                    Ok((stats, enqueued_background)) => {
                         if !ctx.opts.runtime_cfg.effective.auto_detect {
                             ctx.meeting_detector.reset();
                         }
-                        ctx.uploader.trigger();
-                        let _ = maybe_start_standby_capture(
+                        if !enqueued_background {
+                            ctx.uploader.trigger();
+                        }
+                        if let Err(err) = maybe_start_standby_capture(
                             ctx.opts,
                             ctx.blacklist,
                             ctx.process_watcher.latest_summary(),
                             ctx.state_machine,
                             ctx.active_capture,
-                        );
+                        ) {
+                            eprintln!(
+                                "daemon: warning: failed to re-enter standby pre-roll after stop: {err:#}"
+                            );
+                        }
                         let sealed_id = stats
                             .sealed_session
                             .as_ref()
                             .map(|s| s.session_client_id.clone())
                             .or(sid);
+                        let message = if enqueued_background {
+                            format!(
+                                "sealing recording in background ({} frames)",
+                                stats.frames_written
+                            )
+                        } else {
+                            format!("sealed recording ({} frames)", stats.frames_written)
+                        };
                         ControlResponse {
                             ok: true,
                             error: None,
@@ -3662,10 +3958,7 @@ pub mod windows_runtime {
                             blacklist: None,
                             config: None,
                             session_client_id: sealed_id,
-                            message: Some(format!(
-                                "sealed recording ({} frames)",
-                                stats.frames_written
-                            )),
+                            message: Some(message),
                         }
                     }
                     Err(err) => ControlResponse::err(format!("failed to seal recording: {err:#}")),
@@ -3692,7 +3985,13 @@ pub mod windows_runtime {
                 apps,
                 use_default_blacklist,
             } => {
-                let _lock = match ConfigDirLock::acquire(&ctx.opts.data_dir) {
+                let lock_deadline = Instant::now() + Duration::from_secs(5);
+                let _lock = match ConfigDirLock::acquire_cancellable(
+                    &ctx.opts.data_dir,
+                    lock_deadline,
+                    ctx.stop_requested,
+                    None,
+                ) {
                     Ok(l) => l,
                     Err(err) => {
                         return ControlResponse::err(format!("failed to lock config dir: {err:#}"));
@@ -3711,6 +4010,16 @@ pub mod windows_runtime {
                     disk_cfg.use_default_blacklist = use_def;
                 }
                 disk_cfg.normalize();
+                if let Err(err) = disk_cfg.validate() {
+                    return ControlResponse::err(format!("invalid blacklist config: {err:#}"));
+                }
+                let snap = disk_cfg.blacklist_snapshot_with_overrides(
+                    &ctx.opts.extra_exclude_apps,
+                    ctx.opts.no_default_blacklist,
+                );
+                if let Err(err) = validate_blacklist_snapshot_ipc_bounds(&snap) {
+                    return ControlResponse::err(format!("{err:#}"));
+                }
                 if let Err(err) = disk_cfg.save(&ctx.opts.data_dir) {
                     return ControlResponse::err(format!("failed to persist config.json: {err:#}"));
                 }
@@ -3723,15 +4032,7 @@ pub mod windows_runtime {
                     ok: true,
                     error: None,
                     status: None,
-                    blacklist: Some(
-                        ctx.opts
-                            .runtime_cfg
-                            .persisted
-                            .blacklist_snapshot_with_overrides(
-                                &ctx.opts.extra_exclude_apps,
-                                ctx.opts.no_default_blacklist,
-                            ),
-                    ),
+                    blacklist: Some(snap),
                     config: None,
                     session_client_id: None,
                     message: Some("blacklist updated".to_owned()),
@@ -3750,7 +4051,13 @@ pub mod windows_runtime {
                 message: None,
             },
             ControlRequest::ConfigSet(patch) => {
-                let _lock = match ConfigDirLock::acquire(&ctx.opts.data_dir) {
+                let lock_deadline = Instant::now() + Duration::from_secs(5);
+                let _lock = match ConfigDirLock::acquire_cancellable(
+                    &ctx.opts.data_dir,
+                    lock_deadline,
+                    ctx.stop_requested,
+                    None,
+                ) {
                     Ok(l) => l,
                     Err(err) => {
                         return ControlResponse::err(format!("failed to lock config dir: {err:#}"));
@@ -3767,7 +4074,7 @@ pub mod windows_runtime {
                         return ControlResponse::err(format!("failed to update config: {err:#}"));
                     }
                 };
-                match apply_windows_prepared_reload(ctx, prepared, true) {
+                match apply_windows_prepared_reload(ctx, prepared, true, None) {
                     Ok(snapshot) => ControlResponse {
                         ok: true,
                         error: None,
@@ -3783,32 +4090,220 @@ pub mod windows_runtime {
         }
     }
 
+    fn dispatch_windows_runtime_command(
+        cmd: RuntimeCommand,
+        ctx: &mut WindowsDaemonControlState<'_>,
+        cached_outbox: &mut crate::outbox::OutboxSummary,
+        last_outbox_refresh: &mut Instant,
+    ) -> bool {
+        match cmd {
+            RuntimeCommand::Start {
+                title_hint,
+                tags,
+                meta,
+                reply,
+            } => {
+                if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                    let _ = reply.send(Err(anyhow::anyhow!("start request expired or cancelled")));
+                    return false;
+                }
+                let resp = handle_windows_daemon_control_request(
+                    ControlRequest::Start { title_hint, tags },
+                    ctx,
+                );
+                let res = if resp.ok {
+                    Ok(resp.session_client_id.unwrap_or_default())
+                } else {
+                    Err(anyhow::anyhow!(
+                        resp.error.unwrap_or_else(|| "start failed".to_owned())
+                    ))
+                };
+                let _ = reply.send(res);
+                false
+            }
+            RuntimeCommand::Stop { meta, reply } => {
+                if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                    let _ = reply.send(Err(anyhow::anyhow!("stop request expired or cancelled")));
+                    return false;
+                }
+                let resp = handle_windows_daemon_control_request(ControlRequest::Stop, ctx);
+                *cached_outbox = ctx.outbox.summary().unwrap_or_default();
+                *last_outbox_refresh = Instant::now();
+                let res = if resp.ok {
+                    Ok(resp.session_client_id)
+                } else {
+                    Err(anyhow::anyhow!(
+                        resp.error.unwrap_or_else(|| "stop failed".to_owned())
+                    ))
+                };
+                let _ = reply.send(res);
+                false
+            }
+            RuntimeCommand::ReloadConfig { meta, reply } => {
+                if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                    let _ = reply.send(Err(anyhow::anyhow!("reload_config expired or cancelled")));
+                    return false;
+                }
+                let res = (|| {
+                    let _lock = ConfigDirLock::acquire_cancellable(
+                        &ctx.opts.data_dir,
+                        meta.deadline,
+                        ctx.stop_requested,
+                        Some(&meta.cancelled),
+                    )?;
+                    if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                        bail!("reload_config expired or cancelled while waiting for lock");
+                    }
+                    let prepared = ctx.opts.runtime_cfg.prepare_disk_reload(
+                        &ctx.opts.data_dir,
+                        &ctx.opts.extra_exclude_apps,
+                        ctx.opts.no_default_blacklist,
+                    )?;
+                    apply_windows_prepared_reload(ctx, prepared, false, Some(&meta))
+                })();
+                let _ = reply.send(res);
+                false
+            }
+            RuntimeCommand::ApplySettingsDelta { delta, meta, reply } => {
+                if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                    let _ = reply.send(Err(anyhow::anyhow!(
+                        "settings update expired or cancelled"
+                    )));
+                    return false;
+                }
+                let res = (|| {
+                    let _lock = ConfigDirLock::acquire_cancellable(
+                        &ctx.opts.data_dir,
+                        meta.deadline,
+                        ctx.stop_requested,
+                        Some(&meta.cancelled),
+                    )?;
+                    if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                        bail!("settings update expired or cancelled while waiting for lock");
+                    }
+                    let prepared = ctx.opts.runtime_cfg.prepare_settings_delta(
+                        &ctx.opts.data_dir,
+                        &delta,
+                        &ctx.opts.extra_exclude_apps,
+                        ctx.opts.no_default_blacklist,
+                    )?;
+                    apply_windows_prepared_reload(ctx, prepared, true, Some(&meta))
+                })();
+                let _ = reply.send(res);
+                false
+            }
+            RuntimeCommand::SetAutoDetect {
+                enabled,
+                meta,
+                reply,
+            } => {
+                if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                    let _ = reply.send(Err(anyhow::anyhow!(
+                        "set_auto_detect expired or cancelled"
+                    )));
+                    return false;
+                }
+                let res = (|| {
+                    let _lock = ConfigDirLock::acquire_cancellable(
+                        &ctx.opts.data_dir,
+                        meta.deadline,
+                        ctx.stop_requested,
+                        Some(&meta.cancelled),
+                    )?;
+                    if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                        bail!("set_auto_detect expired or cancelled while waiting for lock");
+                    }
+                    let patch = ConfigPatch {
+                        auto_detect: Some(enabled),
+                        ..ConfigPatch::default()
+                    };
+                    let prepared = ctx.opts.runtime_cfg.prepare_live_patch(
+                        &ctx.opts.data_dir,
+                        &patch,
+                        &ctx.opts.extra_exclude_apps,
+                        ctx.opts.no_default_blacklist,
+                    )?;
+                    apply_windows_prepared_reload(ctx, prepared, true, Some(&meta))
+                })();
+                let _ = reply.send(res);
+                false
+            }
+            RuntimeCommand::FlushOutbox {
+                ignore_backoff,
+                meta,
+                reply,
+            } => {
+                if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                    let _ = reply.send(Err(anyhow::anyhow!("flush_outbox expired or cancelled")));
+                    return false;
+                }
+                let res = if ctx.uploader.is_active() {
+                    ctx.uploader.trigger_with_options(ignore_backoff);
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!(
+                        "server_url is not configured; configure a server before flushing outbox"
+                    ))
+                };
+                *cached_outbox = ctx.outbox.summary().unwrap_or_default();
+                *last_outbox_refresh = Instant::now();
+                let _ = reply.send(res);
+                false
+            }
+            RuntimeCommand::RefreshTcc { meta, reply } => {
+                if !meta.is_expired_or_cancelled(ctx.stop_requested) {
+                    let _ = reply.send(None);
+                }
+                false
+            }
+            RuntimeCommand::DismissAlerts => {
+                ctx.alerts.clear();
+                false
+            }
+            RuntimeCommand::Shutdown => {
+                ctx.stop_requested.store(true, Ordering::SeqCst);
+                true
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_windows_status_snapshot(
         opts: &DaemonOptions,
         state_machine: &StateMachine,
         active_capture: &Option<ActiveWindowsCapture>,
         outbox_summary: &crate::outbox::OutboxSummary,
+        sealer_pending: usize,
         audio_process_count: usize,
         ipc_endpoint: &str,
         ipc_listening: bool,
         alerts: &[PlatformAlert],
     ) -> RuntimeStatusSnapshot {
-        let (active_app, dur_sec, active_session_id) = match active_capture.as_ref() {
-            Some(cap)
-                if matches!(
-                    state_machine.state(),
-                    RecorderState::Recording | RecorderState::RecoveringTap
-                ) =>
-            {
-                (
-                    cap.active_meeting_app.clone(),
-                    cap.recording_duration_sec(),
-                    cap.session_client_id.clone(),
-                )
-            }
-            _ => (None, 0.0, None),
-        };
+        let (active_app, dur_sec, active_session_id, loopback_mode, excluded_pid) =
+            match active_capture.as_ref() {
+                Some(cap)
+                    if matches!(
+                        state_machine.state(),
+                        RecorderState::Recording | RecorderState::RecoveringTap
+                    ) =>
+                {
+                    (
+                        cap.active_meeting_app.clone(),
+                        cap.recording_duration_sec(),
+                        cap.session_client_id.clone(),
+                        Some(cap.fallback_machine.mode().to_string()),
+                        Some(cap.applied_excluded_pid),
+                    )
+                }
+                Some(cap) => (
+                    None,
+                    0.0,
+                    None,
+                    Some(cap.fallback_machine.mode().to_string()),
+                    Some(cap.applied_excluded_pid),
+                ),
+                None => (None, 0.0, None, None, None),
+            };
         RuntimeStatusSnapshot {
             state: state_machine.state().to_string(),
             active_meeting_app: active_app,
@@ -3816,18 +4311,22 @@ pub mod windows_runtime {
             outbox_pending: outbox_summary.pending,
             outbox_failed: outbox_summary.failed_permanent,
             server_configured: opts.runtime_cfg.effective.server_url.is_some(),
+            server_url_override_active: opts.runtime_cfg.server_url_override_active,
+            auth_token_override_active: opts.runtime_cfg.auth_token_override_active,
             auto_detect: opts.runtime_cfg.effective.auto_detect,
             audio_codec: opts.runtime_cfg.effective.audio_codec,
             data_dir: opts.data_dir.clone(),
             ipc_endpoint: ipc_endpoint.to_owned(),
             ipc_listening,
             active_session_id,
-            background_sealing_count: 0,
+            background_sealing_count: sealer_pending,
             audio_process_count,
             drift_compensation: opts.drift_compensation,
             watchdog_stall_timeout_secs: opts.watchdog_config.stall_timeout.as_secs_f64(),
             watchdog_zero_timeout_secs: opts.watchdog_config.zero_timeout.as_secs_f64(),
             watchdog_debounce_secs: opts.watchdog_config.debounce_duration.as_secs_f64(),
+            windows_loopback_mode: loopback_mode,
+            windows_excluded_pid: excluded_pid,
             alerts: alerts.to_vec(),
             macos_tcc: None,
         }
@@ -3881,6 +4380,7 @@ pub mod windows_runtime {
 
             let initial_uploader = build_uploader_for_config(&opts.runtime_cfg.effective)?;
             let uploader = UploaderHandle::spawn(opts.data_dir.clone(), initial_uploader)?;
+            let sealer = SealingHandle::spawn(uploader.trigger_sender())?;
             if !recovery.recovered.is_empty() {
                 uploader.trigger();
             }
@@ -3895,6 +4395,7 @@ pub mod windows_runtime {
                 outbox,
                 blacklist,
                 uploader,
+                sealer,
                 process_watcher,
                 meeting_detector,
                 state_machine,
@@ -3907,6 +4408,7 @@ pub mod windows_runtime {
             outbox,
             mut blacklist,
             mut uploader,
+            sealer,
             mut process_watcher,
             mut meeting_detector,
             mut state_machine,
@@ -3945,9 +4447,14 @@ pub mod windows_runtime {
             );
         }
 
-        let mut cached_outbox = outbox.summary().unwrap_or_default();
+        let mut cached_outbox = if shared.is_some() {
+            outbox.summary().unwrap_or_default()
+        } else {
+            Default::default()
+        };
         let mut last_outbox_refresh = Instant::now();
         let mut last_snapshot_publish = Instant::now();
+        let mut last_sealing_count = sealer.pending_count();
 
         if let Some(ref sh) = shared {
             sh.publish(build_windows_status_snapshot(
@@ -3955,6 +4462,7 @@ pub mod windows_runtime {
                 &state_machine,
                 &active_capture,
                 &cached_outbox,
+                sealer.pending_count(),
                 process_watcher.latest_snapshots().len(),
                 &ipc_endpoint,
                 true,
@@ -3985,170 +4493,26 @@ pub mod windows_runtime {
 
             while let Ok(cmd) = cmd_rx.try_recv() {
                 force_publish = true;
-                match cmd {
-                    RuntimeCommand::Start {
-                        title_hint,
-                        tags,
-                        reply,
-                    } => {
-                        let mut ctx = WindowsDaemonControlState {
-                            opts: &mut opts,
-                            outbox: &outbox,
-                            blacklist: &mut blacklist,
-                            uploader: &mut uploader,
-                            process_watcher: &process_watcher,
-                            meeting_detector: &mut meeting_detector,
-                            state_machine: &mut state_machine,
-                            active_capture: &mut active_capture,
-                            stop_requested: &stop_requested,
-                            alerts: &mut alerts,
-                        };
-                        let resp = handle_windows_daemon_control_request(
-                            ControlRequest::Start { title_hint, tags },
-                            &mut ctx,
-                        );
-                        let res = if resp.ok {
-                            Ok(resp.session_client_id.unwrap_or_default())
-                        } else {
-                            Err(anyhow::anyhow!(
-                                resp.error.unwrap_or_else(|| "start failed".to_owned())
-                            ))
-                        };
-                        let _ = reply.send(res);
-                    }
-                    RuntimeCommand::Stop { reply } => {
-                        let mut ctx = WindowsDaemonControlState {
-                            opts: &mut opts,
-                            outbox: &outbox,
-                            blacklist: &mut blacklist,
-                            uploader: &mut uploader,
-                            process_watcher: &process_watcher,
-                            meeting_detector: &mut meeting_detector,
-                            state_machine: &mut state_machine,
-                            active_capture: &mut active_capture,
-                            stop_requested: &stop_requested,
-                            alerts: &mut alerts,
-                        };
-                        let resp =
-                            handle_windows_daemon_control_request(ControlRequest::Stop, &mut ctx);
-                        cached_outbox = outbox.summary().unwrap_or_default();
-                        last_outbox_refresh = Instant::now();
-                        let res = if resp.ok {
-                            Ok(resp.session_client_id)
-                        } else {
-                            Err(anyhow::anyhow!(
-                                resp.error.unwrap_or_else(|| "stop failed".to_owned())
-                            ))
-                        };
-                        let _ = reply.send(res);
-                    }
-                    RuntimeCommand::ReloadConfig { reply } => {
-                        let res = (|| {
-                            let _lock = ConfigDirLock::acquire(&opts.data_dir)?;
-                            let prepared = opts.runtime_cfg.prepare_disk_reload(
-                                &opts.data_dir,
-                                &opts.extra_exclude_apps,
-                                opts.no_default_blacklist,
-                            )?;
-                            let mut ctx = WindowsDaemonControlState {
-                                opts: &mut opts,
-                                outbox: &outbox,
-                                blacklist: &mut blacklist,
-                                uploader: &mut uploader,
-                                process_watcher: &process_watcher,
-                                meeting_detector: &mut meeting_detector,
-                                state_machine: &mut state_machine,
-                                active_capture: &mut active_capture,
-                                stop_requested: &stop_requested,
-                                alerts: &mut alerts,
-                            };
-                            apply_windows_prepared_reload(&mut ctx, prepared, false)
-                        })();
-                        let _ = reply.send(res);
-                    }
-                    RuntimeCommand::SaveAndReloadConfig { config, reply } => {
-                        let res = (|| {
-                            let _lock = ConfigDirLock::acquire(&opts.data_dir)?;
-                            let prepared = opts.runtime_cfg.prepare_full_replacement(
-                                config,
-                                &opts.extra_exclude_apps,
-                                opts.no_default_blacklist,
-                            )?;
-                            let mut ctx = WindowsDaemonControlState {
-                                opts: &mut opts,
-                                outbox: &outbox,
-                                blacklist: &mut blacklist,
-                                uploader: &mut uploader,
-                                process_watcher: &process_watcher,
-                                meeting_detector: &mut meeting_detector,
-                                state_machine: &mut state_machine,
-                                active_capture: &mut active_capture,
-                                stop_requested: &stop_requested,
-                                alerts: &mut alerts,
-                            };
-                            apply_windows_prepared_reload(&mut ctx, prepared, true)
-                        })();
-                        let _ = reply.send(res);
-                    }
-                    RuntimeCommand::SetAutoDetect { enabled, reply } => {
-                        let mut ctx = WindowsDaemonControlState {
-                            opts: &mut opts,
-                            outbox: &outbox,
-                            blacklist: &mut blacklist,
-                            uploader: &mut uploader,
-                            process_watcher: &process_watcher,
-                            meeting_detector: &mut meeting_detector,
-                            state_machine: &mut state_machine,
-                            active_capture: &mut active_capture,
-                            stop_requested: &stop_requested,
-                            alerts: &mut alerts,
-                        };
-                        let patch = ConfigPatch {
-                            auto_detect: Some(enabled),
-                            ..ConfigPatch::default()
-                        };
-                        let resp = handle_windows_daemon_control_request(
-                            ControlRequest::ConfigSet(patch),
-                            &mut ctx,
-                        );
-                        let res = if resp.ok {
-                            Ok(resp.config.unwrap_or_else(|| {
-                                opts.runtime_cfg.snapshot_with_blacklist_overrides(
-                                    &opts.extra_exclude_apps,
-                                    opts.no_default_blacklist,
-                                )
-                            }))
-                        } else {
-                            Err(anyhow::anyhow!(
-                                resp.error
-                                    .unwrap_or_else(|| "set_auto_detect failed".to_owned())
-                            ))
-                        };
-                        let _ = reply.send(res);
-                    }
-                    RuntimeCommand::FlushOutbox { reply } => {
-                        let res = if uploader.is_active() {
-                            uploader.trigger();
-                            Ok(())
-                        } else {
-                            Err(anyhow::anyhow!(
-                                "server_url is not configured; configure a server before flushing outbox"
-                            ))
-                        };
-                        cached_outbox = outbox.summary().unwrap_or_default();
-                        last_outbox_refresh = Instant::now();
-                        let _ = reply.send(res);
-                    }
-                    RuntimeCommand::RefreshTcc { reply } => {
-                        let _ = reply.send(None);
-                    }
-                    RuntimeCommand::DismissAlerts => {
-                        alerts.clear();
-                    }
-                    RuntimeCommand::Shutdown => {
-                        stop_requested.store(true, Ordering::SeqCst);
-                        break;
-                    }
+                let mut ctx = WindowsDaemonControlState {
+                    opts: &mut opts,
+                    outbox: &outbox,
+                    blacklist: &mut blacklist,
+                    uploader: &mut uploader,
+                    sealer: &sealer,
+                    process_watcher: &process_watcher,
+                    meeting_detector: &mut meeting_detector,
+                    state_machine: &mut state_machine,
+                    active_capture: &mut active_capture,
+                    stop_requested: &stop_requested,
+                    alerts: &mut alerts,
+                };
+                if dispatch_windows_runtime_command(
+                    cmd,
+                    &mut ctx,
+                    &mut cached_outbox,
+                    &mut last_outbox_refresh,
+                ) {
+                    break;
                 }
             }
 
@@ -4163,6 +4527,7 @@ pub mod windows_runtime {
                     outbox: &outbox,
                     blacklist: &mut blacklist,
                     uploader: &mut uploader,
+                    sealer: &sealer,
                     process_watcher: &process_watcher,
                     meeting_detector: &mut meeting_detector,
                     state_machine: &mut state_machine,
@@ -4205,30 +4570,48 @@ pub mod windows_runtime {
                         if state_machine.state() == RecorderState::StandbyPreRoll
                             && let Some(ref mut cap) = active_capture
                         {
-                            if let Ok(Some(flushed)) = cap
+                            match cap
                                 .mixer_handle
                                 .promote_to_chunked_cancellable(chunk_cfg, Arc::clone(&stop_requested))
                             {
-                                let _ = state_machine.promote_to_recording();
-                                cap.session_client_id = Some(sid.clone());
-                                cap.active_meeting_app = Some(app_id.as_str().to_owned());
-                                cap.manual_recording = false;
-                                clear_alert(&mut alerts, PlatformAlertKind::CaptureWarning);
-                                clear_alert(
-                                    &mut alerts,
-                                    PlatformAlertKind::WindowsExtremeLoopbackConflict,
-                                );
-                                let _ = cap.on_promote_to_recording(
-                                    now,
-                                    &summary,
-                                    &blacklist,
-                                    &mut state_machine,
-                                    &stop_requested,
-                                );
-                                force_publish = true;
-                                eprintln!(
-                                    "daemon: auto-detect promoted standby -> recording (app={app_id}, session={sid}, preroll_frames={flushed})"
-                                );
+                                Ok(Some(flushed)) => {
+                                    let _ = state_machine.promote_to_recording();
+                                    cap.session_client_id = Some(sid.clone());
+                                    cap.active_meeting_app = Some(app_id.as_str().to_owned());
+                                    cap.manual_recording = false;
+                                    clear_alert(&mut alerts, PlatformAlertKind::CaptureWarning);
+                                    clear_alert(
+                                        &mut alerts,
+                                        PlatformAlertKind::WindowsExtremeLoopbackConflict,
+                                    );
+                                    let _ = cap.on_promote_to_recording(
+                                        now,
+                                        &summary,
+                                        &blacklist,
+                                        &mut state_machine,
+                                        &stop_requested,
+                                    );
+                                    force_publish = true;
+                                    eprintln!(
+                                        "daemon: auto-detect promoted standby -> recording (app={app_id}, session={sid}, preroll_frames={flushed})"
+                                    );
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    eprintln!(
+                                        "daemon: failed to promote standby pre-roll for {app_id}: {err:#}"
+                                    );
+                                    upsert_alert(
+                                        &mut alerts,
+                                        PlatformAlert {
+                                            kind: PlatformAlertKind::CaptureWarning,
+                                            title: "Auto-Record Promotion Failed".to_owned(),
+                                            message: format!("{err:#}"),
+                                            silent_secs: None,
+                                        },
+                                    );
+                                    force_publish = true;
+                                }
                             }
                         } else if state_machine.state() == RecorderState::Idle {
                             let fallback_cfg = FallbackConfig {
@@ -4285,25 +4668,38 @@ pub mod windows_runtime {
                                 RecorderState::Recording | RecorderState::RecoveringTap
                             );
                         if should_auto_stop && let Some(cap) = active_capture.take() {
-                            match cap.stop_and_seal(&mut state_machine) {
-                                Ok(stats) => {
+                            match cap.stop_and_queue_seal(&mut state_machine, &sealer) {
+                                Ok((stats, enqueued_background)) => {
                                     eprintln!(
-                                        "daemon: auto-detect sealed meeting (app={app_id}, frames={})",
+                                        "daemon: auto-detect {} meeting (app={app_id}, frames={})",
+                                        if enqueued_background {
+                                            "queued background seal for"
+                                        } else {
+                                            "sealed"
+                                        },
                                         stats.frames_written
                                     );
                                     if !opts.runtime_cfg.effective.auto_detect {
                                         meeting_detector.reset();
                                     }
-                                    uploader.trigger();
-                                    let _ = maybe_start_standby_capture(
+                                    if !enqueued_background {
+                                        uploader.trigger();
+                                    }
+                                    if let Err(err) = maybe_start_standby_capture(
                                         &opts,
                                         &blacklist,
                                         &summary,
                                         &mut state_machine,
                                         &mut active_capture,
-                                    );
-                                    cached_outbox = outbox.summary().unwrap_or_default();
-                                    last_outbox_refresh = Instant::now();
+                                    ) {
+                                        eprintln!(
+                                            "daemon: warning: failed to re-enter standby pre-roll: {err:#}"
+                                        );
+                                    }
+                                    if shared.is_some() {
+                                        cached_outbox = outbox.summary().unwrap_or_default();
+                                        last_outbox_refresh = Instant::now();
+                                    }
                                     force_publish = true;
                                 }
                                 Err(err) => {
@@ -4321,20 +4717,24 @@ pub mod windows_runtime {
             if let Some(ref mut cap) = active_capture {
                 if cap.mixer_handle.is_finished() {
                     if let Some(finished_cap) = active_capture.take() {
-                        let sealed = match finished_cap.stop_and_seal(&mut state_machine) {
-                            Ok(_) => true,
-                            Err(err) if err.downcast_ref::<RiffCapacityLimitError>().is_some() => {
-                                eprintln!(
-                                    "daemon: recording reached 4 GiB RIFF limit and was sealed to outbox"
-                                );
-                                true
-                            }
-                            Err(err) => {
-                                eprintln!("daemon: mixer exited unexpectedly: {err:#}");
-                                false
-                            }
-                        };
-                        if sealed {
+                        let sealed_for_upload =
+                            match finished_cap.stop_and_queue_seal(&mut state_machine, &sealer) {
+                                Ok((_, enqueued_background)) => !enqueued_background,
+                                Err(err) if err.downcast_ref::<RiffCapacityLimitError>().is_some() => {
+                                    eprintln!(
+                                        "daemon: recording reached 4 GiB RIFF limit and was sealed to outbox"
+                                    );
+                                    true
+                                }
+                                Err(err) => {
+                                    eprintln!("daemon: mixer exited unexpectedly: {err:#}");
+                                    false
+                                }
+                            };
+                        if !opts.runtime_cfg.effective.auto_detect {
+                            meeting_detector.reset();
+                        }
+                        if sealed_for_upload {
                             uploader.trigger();
                         }
                         let _ = maybe_start_standby_capture(
@@ -4344,8 +4744,10 @@ pub mod windows_runtime {
                             &mut state_machine,
                             &mut active_capture,
                         );
-                        cached_outbox = outbox.summary().unwrap_or_default();
-                        last_outbox_refresh = Instant::now();
+                        if shared.is_some() {
+                            cached_outbox = outbox.summary().unwrap_or_default();
+                            last_outbox_refresh = Instant::now();
+                        }
                         force_publish = true;
                     }
                 } else {
@@ -4366,12 +4768,21 @@ pub mod windows_runtime {
                 }
             }
 
-            if now.saturating_duration_since(last_outbox_refresh) >= OUTBOX_REFRESH_INTERVAL {
-                cached_outbox = outbox.summary().unwrap_or_default();
-                last_outbox_refresh = now;
-            }
-
+            // Only refresh UI outbox summary periodically when a desktop consumer is attached (P2-22).
             if let Some(ref sh) = shared {
+                let sealing_now = sealer.pending_count();
+                if sealing_now != last_sealing_count {
+                    last_sealing_count = sealing_now;
+                    cached_outbox = outbox.summary().unwrap_or_default();
+                    last_outbox_refresh = now;
+                    force_publish = true;
+                } else if now.saturating_duration_since(last_outbox_refresh)
+                    >= OUTBOX_REFRESH_INTERVAL
+                {
+                    cached_outbox = outbox.summary().unwrap_or_default();
+                    last_outbox_refresh = now;
+                }
+
                 let refresh_interval = if matches!(
                     state_machine.state(),
                     RecorderState::Recording | RecorderState::RecoveringTap
@@ -4388,6 +4799,7 @@ pub mod windows_runtime {
                         &state_machine,
                         &active_capture,
                         &cached_outbox,
+                        sealing_now,
                         process_watcher.latest_snapshots().len(),
                         &ipc_endpoint,
                         true,
@@ -4410,6 +4822,7 @@ pub mod windows_runtime {
                         outbox: &outbox,
                         blacklist: &mut blacklist,
                         uploader: &mut uploader,
+                        sealer: &sealer,
                         process_watcher: &process_watcher,
                         meeting_detector: &mut meeting_detector,
                         state_machine: &mut state_machine,
@@ -4419,14 +4832,52 @@ pub mod windows_runtime {
                     };
                     handle_windows_daemon_control_request(req, &mut ctx)
                 });
+                if let Ok(cmd) = cmd_rx.try_recv() {
+                    let mut ctx = WindowsDaemonControlState {
+                        opts: &mut opts,
+                        outbox: &outbox,
+                        blacklist: &mut blacklist,
+                        uploader: &mut uploader,
+                        sealer: &sealer,
+                        process_watcher: &process_watcher,
+                        meeting_detector: &mut meeting_detector,
+                        state_machine: &mut state_machine,
+                        active_capture: &mut active_capture,
+                        stop_requested: &stop_requested,
+                        alerts: &mut alerts,
+                    };
+                    let should_break = dispatch_windows_runtime_command(
+                        cmd,
+                        &mut ctx,
+                        &mut cached_outbox,
+                        &mut last_outbox_refresh,
+                    );
+                    if let Some(ref sh) = shared {
+                        sh.publish(build_windows_status_snapshot(
+                            &opts,
+                            &state_machine,
+                            &active_capture,
+                            &cached_outbox,
+                            sealer.pending_count(),
+                            process_watcher.latest_snapshots().len(),
+                            &ipc_endpoint,
+                            true,
+                            &alerts,
+                        ));
+                    }
+                    if should_break {
+                        break;
+                    }
+                    break;
+                }
             }
         }
 
         if let Some(cap) = active_capture.take() {
-            match cap.stop_and_seal(&mut state_machine) {
-                Ok(stats) => {
+            match cap.stop_and_queue_seal(&mut state_machine, &sealer) {
+                Ok((stats, _)) => {
                     eprintln!(
-                        "daemon: shutdown sealed active session (frames={})",
+                        "daemon: shutdown finalized active session (frames={})",
                         stats.frames_written
                     );
                 }
@@ -4438,7 +4889,8 @@ pub mod windows_runtime {
 
         drop(process_watcher);
         drop(control_server);
-        uploader.shutdown_and_join();
+        sealer.shutdown_and_join();
+        uploader.shutdown_and_join_bounded(UPLOADER_SHUTDOWN_GRACE);
 
         if let Some(ref sh) = shared {
             sh.publish(build_windows_status_snapshot(
@@ -4446,6 +4898,7 @@ pub mod windows_runtime {
                 &state_machine,
                 &active_capture,
                 &outbox.summary().unwrap_or_default(),
+                0,
                 0,
                 &ipc_endpoint,
                 false,
@@ -4460,8 +4913,32 @@ pub mod windows_runtime {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "macos")]
     use super::*;
+
+    #[test]
+    fn runtime_startup_args_debug_redacts_auth_token() {
+        let mut args = RuntimeStartupArgs::new(PathBuf::from("/tmp/heard-debug-test"));
+        args.auth_token = Some("very-secret-startup-token".to_owned());
+        let formatted = format!("{args:?}");
+        assert!(!formatted.contains("very-secret-startup-token"));
+        assert!(formatted.contains("[REDACTED]"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_zero_alert_only_clears_when_new_nonzero_samples_arrive() {
+        let mut baseline = Some(100u64);
+        assert!(
+            !should_clear_macos_zero_alert(&mut baseline, 100),
+            "historical nonzero_samples == baseline must not clear active silence alert"
+        );
+        assert_eq!(baseline, Some(100));
+        assert!(
+            should_clear_macos_zero_alert(&mut baseline, 101),
+            "newly arriving nonzero samples must clear alert"
+        );
+        assert_eq!(baseline, None);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -4725,7 +5202,7 @@ mod tests {
 
         let mut triggers = 0usize;
         while let Ok(cmd) = upload_rx.try_recv() {
-            if matches!(cmd, UploaderCommand::Trigger) {
+            if matches!(cmd, UploaderCommand::Trigger { .. }) {
                 triggers += 1;
             }
         }
@@ -4747,76 +5224,256 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn recorder_runtime_handle_lifecycle_ipc_and_config_reload() {
+    fn recorder_runtime_handle_delta_preserves_cli_revocation_and_startup_overrides() {
+        use crate::cli::BlacklistDelta;
+
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "heard-runtime-lifecycle-test-{}-{id}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("hr-p1d-{}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let initial_cfg = RecorderConfig {
+        RecorderConfig {
+            server_url: Some("http://127.0.0.1:19001".to_owned()),
+            auth_token: Some("disk-token-old".to_owned()),
+            retain_uploaded: false,
             auto_detect: false,
             audio_codec: AudioCodec::Wav,
             ..RecorderConfig::default()
+        }
+        .save(&dir)
+        .unwrap();
+
+        // Start runtime with startup override server_url (port 19008) & token (P1-02).
+        let mut startup = RuntimeStartupArgs::new(dir.clone());
+        startup.server_url = Some("http://127.0.0.1:19008".to_owned());
+        startup.auth_token = Some("override-token".to_owned());
+        let handle = RecorderRuntime::spawn(startup).unwrap();
+
+        let snap0 = handle.status_snapshot();
+        assert!(snap0.server_url_override_active);
+        assert!(snap0.auth_token_override_active);
+
+        // Unrelated field edit via SettingsSaveDelta MUST preserve startup server_url override!
+        let unrelated_delta = SettingsSaveDelta {
+            patch: ConfigPatch {
+                chunk_secs: Some(71),
+                ..ConfigPatch::default()
+            },
+            blacklist: BlacklistDelta::default(),
+            expected_disk_server_url: Some(Some("http://127.0.0.1:19001".to_owned())),
+            expected_disk_auth_token_configured: Some(true),
         };
-        initial_cfg.save(&dir).unwrap();
+        let after_unrelated = handle.apply_settings_delta(unrelated_delta).unwrap();
+        assert_eq!(after_unrelated.chunk_secs, 71);
+        assert_eq!(
+            after_unrelated.server_url.as_deref(),
+            Some("http://127.0.0.1:19008"),
+            "startup server_url override must stay active after editing chunk_secs"
+        );
+        let disk_after_unrelated = RecorderConfig::load(&dir).unwrap();
+        assert_eq!(
+            disk_after_unrelated.server_url.as_deref(),
+            Some("http://127.0.0.1:19001"),
+            "startup override must NOT be written back to config.json"
+        );
+        assert_eq!(
+            disk_after_unrelated.auth_token.as_deref(),
+            Some("disk-token-old")
+        );
 
-        let handle = RecorderRuntime::spawn(RuntimeStartupArgs::new(dir.clone())).unwrap();
-        assert!(handle.is_running());
+        // Concurrent CLI clears server_url + token, enables retain_uploaded, adds private app (P1-01).
+        let cli_clear = cli::try_send_control_request(
+            &dir,
+            &ControlRequest::ConfigSet(ConfigPatch {
+                clear_server_url: true,
+                retain_uploaded: Some(true),
+                ..ConfigPatch::default()
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cli_clear.ok);
+        let cli_bl = cli::try_send_control_request(
+            &dir,
+            &ControlRequest::BlacklistSet {
+                apps: vec!["com.example.private".to_owned()],
+                use_default_blacklist: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cli_bl.ok);
 
-        let snap = handle.status_snapshot();
-        assert_eq!(snap.state, "idle");
-        assert!(!snap.auto_detect);
-        assert_eq!(snap.audio_codec, AudioCodec::Wav);
-        assert!(snap.ipc_listening);
-        assert!(snap.macos_tcc.is_some());
-
-        // Verify CLI IPC compatibility over control.sock while embedded.
-        let ipc_resp = cli::try_send_control_request(&dir, &ControlRequest::Status)
-            .unwrap()
-            .expect("control.sock must respond while RecorderRuntime is running");
-        assert!(ipc_resp.ok);
-        assert_eq!(ipc_resp.status.unwrap().state, "idle");
-
-        // Flush outbox without server_url returns descriptive error.
-        assert!(handle.flush_outbox().is_err());
-
-        // Save and hot-reload config (setting server_url + ogg_opus).
-        let updated_cfg = RecorderConfig {
-            server_url: Some("http://127.0.0.1:18999".to_owned()),
-            auth_token: Some("tok-live-test".to_owned()),
-            retain_uploaded: true,
-            auto_detect: false,
-            audio_codec: AudioCodec::OggOpus,
-            custom_blacklist: vec!["com.spotify.client".to_owned()],
-            ..RecorderConfig::default()
+        // Stale settings form only changes audio_codec -> MUST NOT resurrect cleared URL/token or drop blacklist!
+        let stale_codec_delta = SettingsSaveDelta {
+            patch: ConfigPatch {
+                audio_codec: Some(AudioCodec::OggOpus),
+                ..ConfigPatch::default()
+            },
+            blacklist: BlacklistDelta::default(),
+            expected_disk_server_url: Some(Some("http://127.0.0.1:19001".to_owned())),
+            expected_disk_auth_token_configured: Some(true),
         };
-        let cfg_snap = handle.save_and_reload_config(updated_cfg).unwrap();
-        assert_eq!(cfg_snap.audio_codec, AudioCodec::OggOpus);
-        assert!(cfg_snap.auth_token_configured);
-        assert!(cfg_snap.retain_uploaded);
+        let after_stale = handle.apply_settings_delta(stale_codec_delta).unwrap();
+        assert_eq!(after_stale.audio_codec, AudioCodec::OggOpus);
+        assert_eq!(after_stale.server_url, None);
+        assert!(!after_stale.auth_token_configured);
+        assert!(after_stale.retain_uploaded);
+        assert_eq!(after_stale.custom_blacklist, vec!["com.example.private"]);
 
-        let snap_after = handle.status_snapshot();
-        assert!(snap_after.server_configured);
-        assert_eq!(snap_after.audio_codec, AudioCodec::OggOpus);
+        let disk_final = RecorderConfig::load(&dir).unwrap();
+        assert_eq!(disk_final.server_url, None);
+        assert_eq!(disk_final.auth_token, None);
+        assert!(disk_final.retain_uploaded);
+        assert_eq!(disk_final.custom_blacklist, vec!["com.example.private"]);
 
-        // Flush outbox now succeeds (non-blocking trigger).
-        handle.flush_outbox().unwrap();
-
-        // Reload from external disk edit.
-        let mut disk_edit = RecorderConfig::load(&dir).unwrap();
-        disk_edit.chunk_secs = 90;
-        disk_edit.save(&dir).unwrap();
-        let reloaded = handle.reload_config().unwrap();
-        assert_eq!(reloaded.chunk_secs, 90);
+        // Stale form attempting to touch credentials after external change MUST be rejected.
+        let stale_cred_delta = SettingsSaveDelta {
+            patch: ConfigPatch {
+                server_url: Some("http://127.0.0.1:19002".to_owned()),
+                ..ConfigPatch::default()
+            },
+            blacklist: BlacklistDelta::default(),
+            expected_disk_server_url: Some(Some("http://127.0.0.1:19001".to_owned())),
+            expected_disk_auth_token_configured: Some(true),
+        };
+        assert!(
+            handle.apply_settings_delta(stale_cred_delta).is_err(),
+            "stale credential edit must be rejected on conflict"
+        );
 
         handle.shutdown_and_join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn timed_out_delta_never_commits_after_lock_release_and_concurrent_shutdown_waits() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hr-p2t-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        RecorderConfig {
+            chunk_secs: 60,
+            ..RecorderConfig::default()
+        }
+        .save(&dir)
+        .unwrap();
+
+        let handle = RecorderRuntime::spawn(RuntimeStartupArgs::new(dir.clone())).unwrap();
+
+        // Hold external ConfigDirLock so apply_settings_delta times out (P2-15).
+        let ext_lock = ConfigDirLock::acquire(&dir).unwrap();
+        let delta = SettingsSaveDelta {
+            patch: ConfigPatch {
+                chunk_secs: Some(75),
+                ..ConfigPatch::default()
+            },
+            ..SettingsSaveDelta::default()
+        };
+        let err = handle
+            .apply_settings_delta_with_timeout(delta, Duration::from_millis(120))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err:#}"
+        );
+
+        // Release lock and confirm timed-out delta did NOT commit after timeout.
+        drop(ext_lock);
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            RecorderConfig::load(&dir).unwrap().chunk_secs,
+            60,
+            "timed-out settings delta must never commit after lock release"
+        );
+
+        // Concurrent shutdown_and_join: BOTH callers must wait until runtime is fully stopped (P2-16).
+        let h1 = handle.clone();
+        let h2 = handle.clone();
+        let t1 = thread::spawn(move || {
+            h1.shutdown_and_join();
+            assert!(!h1.is_running());
+        });
+        let t2 = thread::spawn(move || {
+            h2.shutdown_and_join();
+            assert!(!h2.is_running());
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
         assert!(!handle.is_running());
         assert!(!cli::control_socket_path(&dir).exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn manual_flush_outbox_ignores_backoff_immediately() {
+        use crate::chunker::ChunkedSessionWriter;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hr-mf-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = ChunkedSessionConfig::new(dir.clone(), "zoom", 8_000, 60);
+        let mut writer = ChunkedSessionWriter::create(cfg).unwrap();
+        writer.write_frame(100, -100).unwrap();
+        writer.finish_and_seal().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hit_count = Arc::new(AtomicUsize::new(0));
+        let hit_bg = Arc::clone(&hit_count);
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    hit_bg.fetch_add(1, Ordering::AcqRel);
+                    let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        RecorderConfig {
+            server_url: Some(format!("http://{addr}")),
+            auth_token: Some("tok-test".to_owned()),
+            ..RecorderConfig::default()
+        }
+        .save(&dir)
+        .unwrap();
+
+        let handle = RecorderRuntime::spawn(RuntimeStartupArgs::new(dir.clone())).unwrap();
+        let wait1 = Instant::now() + Duration::from_secs(3);
+        while hit_count.load(Ordering::Acquire) < 1 && Instant::now() < wait1 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(hit_count.load(Ordering::Acquire), 1);
+
+        // Entry is now in 5s backoff; manual flush_outbox() must retry immediately (P3-27).
+        handle.flush_outbox().unwrap();
+        let wait2 = Instant::now() + Duration::from_secs(3);
+        while hit_count.load(Ordering::Acquire) < 2 && Instant::now() < wait2 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            hit_count.load(Ordering::Acquire),
+            2,
+            "manual flush_outbox must retry backed-off entries immediately"
+        );
+
+        handle.shutdown_and_join();
+        let _ = server.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

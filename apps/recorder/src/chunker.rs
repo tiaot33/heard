@@ -32,10 +32,16 @@ impl fmt::Display for RiffCapacityLimitError {
 impl std::error::Error for RiffCapacityLimitError {}
 
 pub const DEFAULT_CHUNK_SECS: u32 = 60;
+pub const DEFAULT_SAMPLE_RATE_HZ: u32 = 48_000;
 pub const WAV_HEADER_LEN: usize = 44;
 pub const STEREO_I16_FRAME_BYTES: u64 = 4;
 pub const MAX_RIFF_PCM_BYTES: u64 = (u32::MAX as u64 - 36) & !3;
 pub const MAX_RIFF_PCM_FRAMES: u64 = MAX_RIFF_PCM_BYTES / STEREO_I16_FRAME_BYTES;
+
+pub fn max_chunk_secs_for_sample_rate(sample_rate_hz: u32) -> u32 {
+    let rate = u64::from(sample_rate_hz.max(1));
+    (MAX_RIFF_PCM_FRAMES / rate).min(u64::from(u32::MAX)) as u32
+}
 
 const STREAM_COPY_BUF_BYTES: usize = 64 * 1024;
 const CHUNK_WRITER_BUF_BYTES: usize = 32 * 1024;

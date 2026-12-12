@@ -4,6 +4,7 @@ use crate::outbox::{Outbox, OutboxEntry, OutboxSessionLock, UploadStatus};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -18,8 +19,66 @@ pub const DEFAULT_AWAIT_100_TIMEOUT: Duration = Duration::from_millis(500);
 pub const DEFAULT_BASE_BACKOFF: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(300);
 const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+const MAX_SERVER_ID_BYTES: usize = 128;
 
-#[derive(Debug, Clone)]
+fn validate_server_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SERVER_ID_BYTES {
+        bail!("invalid server identifier length");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        bail!("server identifier contains disallowed characters");
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Redacts credential-like fragments (e.g. legacy `Bearer <token>` or `Authorization:` values)
+/// when displaying persisted `last_error` strings.
+pub fn redact_sensitive_error_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let next_bearer = lower.find("bearer ");
+        let next_auth = lower.find("authorization:");
+        let match_pos = match (next_bearer, next_auth) {
+            (Some(a), Some(b)) => Some((a.min(b), a <= b)),
+            (Some(a), None) => Some((a, true)),
+            (None, Some(b)) => Some((b, false)),
+            (None, None) => None,
+        };
+        let Some((pos, is_bearer)) = match_pos else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        if is_bearer {
+            out.push_str("Bearer [REDACTED]");
+            let after_prefix = &rest[pos + "bearer ".len()..];
+            let skip_ws = after_prefix
+                .find(|c: char| !c.is_whitespace())
+                .unwrap_or(after_prefix.len());
+            let after_ws = &after_prefix[skip_ws..];
+            let token_end = after_ws
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | '}' | ';'))
+                .unwrap_or(after_ws.len());
+            rest = &after_ws[token_end..];
+        } else {
+            out.push_str("Authorization: [REDACTED]");
+            let after_prefix = &rest[pos + "authorization:".len()..];
+            let line_end = after_prefix
+                .find(['\n', '\r', '}', '"', ')'])
+                .unwrap_or(after_prefix.len());
+            rest = &after_prefix[line_end..];
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
 pub struct UploaderConfig {
     pub server_url: String,
     pub auth_token: String,
@@ -29,6 +88,28 @@ pub struct UploaderConfig {
     pub await_100_timeout: Duration,
     pub base_backoff: Duration,
     pub max_backoff: Duration,
+}
+
+impl fmt::Debug for UploaderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UploaderConfig")
+            .field("server_url", &self.server_url)
+            .field(
+                "auth_token",
+                &if self.auth_token.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("retain_uploaded", &self.retain_uploaded)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("request_timeout", &self.request_timeout)
+            .field("await_100_timeout", &self.await_100_timeout)
+            .field("base_backoff", &self.base_backoff)
+            .field("max_backoff", &self.max_backoff)
+            .finish()
+    }
 }
 
 impl UploaderConfig {
@@ -293,61 +374,72 @@ impl Uploader {
         let mut body_bytes = Vec::new();
         let mut body_reader = response.into_body().into_reader().take(MAX_ERROR_BODY_BYTES as u64);
         let _ = body_reader.read_to_end(&mut body_bytes);
-        let body_text = String::from_utf8_lossy(&body_bytes).trim().to_owned();
 
         match status {
             200 | 201 => match serde_json::from_slice::<UploadSuccessResponse>(&body_bytes) {
-                Ok(parsed) => {
-                    if parsed.session_id.trim().is_empty() || parsed.job_id.trim().is_empty() {
+                Ok(mut parsed) => {
+                    let (Ok(session_id), Ok(job_id)) = (
+                        validate_server_id(&parsed.session_id),
+                        validate_server_id(&parsed.job_id),
+                    ) else {
                         return Ok(UploadAttemptOutcome::RetryableError {
                             http_status: Some(status),
                             message: format!(
-                                "server returned HTTP {status} without required session_id/job_id: {body_text}"
+                                "server returned HTTP {status} with missing or invalid session_id/job_id (response body omitted)"
                             ),
                         });
-                    }
+                    };
                     let expected_dedup = status == 200;
                     if parsed.deduplicated != expected_dedup {
                         return Ok(UploadAttemptOutcome::RetryableError {
                             http_status: Some(status),
                             message: format!(
-                                "server returned contradictory HTTP {status} response (expected deduplicated={expected_dedup}, got {}): {body_text}",
+                                "server returned contradictory HTTP {status} response (expected deduplicated={expected_dedup}, got {})",
                                 parsed.deduplicated
                             ),
                         });
                     }
+                    parsed.session_id = session_id;
+                    parsed.job_id = job_id;
                     Ok(UploadAttemptOutcome::Uploaded(parsed))
                 }
-                Err(err) => Ok(UploadAttemptOutcome::RetryableError {
+                Err(_) => Ok(UploadAttemptOutcome::RetryableError {
                     http_status: Some(status),
                     message: format!(
-                        "server returned HTTP {status} with invalid/incomplete JSON ({err}): {body_text}"
+                        "server returned HTTP {status} with invalid or incomplete JSON (response body omitted)"
                     ),
                 }),
             },
             400 | 413 | 415 | 422 => Ok(UploadAttemptOutcome::PermanentError {
                 http_status: Some(status),
-                message: if status == 413 {
-                    format!(
-                        "HTTP 413 Payload Too Large (exceeds server upload limit; raise server --max-upload-bytes or use shorter recordings): {body_text}"
-                    )
-                } else {
-                    format!("HTTP {status}: {body_text}")
+                message: match status {
+                    413 => "HTTP 413 Payload Too Large (exceeds server upload limit; raise server --max-upload-bytes or use shorter recordings)".to_owned(),
+                    415 => "HTTP 415 Unsupported Media Type (server rejected audio codec/content type)".to_owned(),
+                    400 => "HTTP 400 Bad Request (server rejected upload payload)".to_owned(),
+                    _ => "HTTP 422 Unprocessable Entity (server rejected upload metadata)".to_owned(),
                 },
             }),
             401 | 403 => Ok(UploadAttemptOutcome::RetryableError {
                 http_status: Some(status),
                 message: format!(
-                    "authentication error (HTTP {status}): verify --auth-token; audio preserved in outbox ({body_text})"
+                    "authentication error (HTTP {status}): verify --auth-token; audio preserved in outbox"
                 ),
             }),
-            408 | 429 | 500..=599 => Ok(UploadAttemptOutcome::RetryableError {
+            408 => Ok(UploadAttemptOutcome::RetryableError {
                 http_status: Some(status),
-                message: format!("HTTP {status}: {body_text}"),
+                message: "HTTP 408 Request Timeout (retryable)".to_owned(),
+            }),
+            429 => Ok(UploadAttemptOutcome::RetryableError {
+                http_status: Some(status),
+                message: "HTTP 429 Too Many Requests (retryable)".to_owned(),
+            }),
+            500..=599 => Ok(UploadAttemptOutcome::RetryableError {
+                http_status: Some(status),
+                message: format!("HTTP {status} server error (retryable)"),
             }),
             other => Ok(UploadAttemptOutcome::RetryableError {
                 http_status: Some(other),
-                message: format!("unexpected HTTP {other}: {body_text}"),
+                message: format!("unexpected HTTP {other} response (retryable)"),
             }),
         }
     }
@@ -1340,6 +1432,74 @@ mod tests {
         assert_eq!(parsed_meta.codec.as_deref(), Some("ogg_opus"));
         assert_eq!(parsed_meta.sha256, expected_sha);
 
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn uploader_never_leaks_echoed_token_into_error_state_or_debug() {
+        let data_dir = temp_dir("echo-token-redaction");
+        let outbox = Outbox::new(data_dir.clone());
+        let sid = seed_small_outbox_session(&data_dir, "zoom");
+
+        let secret = "super-secret-bearer-token-987654";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let auth_line = req_str
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .unwrap_or("Authorization: missing");
+                let body = format!("{{\"error\":\"rejected\",\"echo\":\"{auth_line}\"}}");
+                let resp = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let mut cfg = UploaderConfig::new(format!("http://{addr}"), secret);
+        cfg.await_100_timeout = Duration::from_millis(50);
+        let debug_str = format!("{cfg:?}");
+        assert!(
+            !debug_str.contains(secret),
+            "UploaderConfig Debug must redact auth_token: {debug_str}"
+        );
+        assert!(debug_str.contains("[REDACTED]"));
+
+        let uploader = Uploader::new(cfg).unwrap();
+        let report = uploader.flush_outbox(&outbox, true).unwrap();
+        assert_eq!(report.retryable_failed, 1);
+
+        let entry = outbox.list().unwrap().pop().unwrap();
+        let err_msg = entry.state.last_error.unwrap_or_default();
+        assert!(err_msg.contains("authentication error (HTTP 401)"));
+        assert!(
+            !err_msg.contains(secret),
+            "echoed token must never appear in last_error: {err_msg}"
+        );
+
+        let raw_state =
+            fs::read_to_string(data_dir.join("outbox").join(&sid).join("upload_state.json"))
+                .unwrap();
+        assert!(
+            !raw_state.contains(secret),
+            "echoed token must never be persisted to upload_state.json: {raw_state}"
+        );
+
+        let legacy = format!("HTTP 401: Authorization: Bearer {secret}");
+        let redacted = redact_sensitive_error_text(&legacy);
+        assert!(!redacted.contains(secret));
+        assert!(redacted.contains("[REDACTED]"));
+
+        server.join().unwrap();
         let _ = fs::remove_dir_all(&data_dir);
     }
 }

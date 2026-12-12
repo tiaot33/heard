@@ -1,4 +1,7 @@
-use crate::chunker::{DEFAULT_CHUNK_SECS, recover_incomplete_sessions};
+use crate::chunker::{
+    DEFAULT_CHUNK_SECS, DEFAULT_SAMPLE_RATE_HZ, max_chunk_secs_for_sample_rate,
+    recover_incomplete_sessions,
+};
 use crate::detect::rules::{
     BlacklistConfig, DEFAULT_END_GRACE_PERIOD, DEFAULT_ENTERTAINMENT_BLACKLIST,
     normalize_process_identifier,
@@ -6,7 +9,7 @@ use crate::detect::rules::{
 use crate::meta::{default_data_dir, hex_encode_lower, write_atomic_file_with_mode};
 use crate::outbox::Outbox;
 use crate::preroll::DEFAULT_PREROLL_SECS;
-use crate::uploader::{FlushReport, Uploader, UploaderConfig};
+use crate::uploader::{FlushReport, Uploader, UploaderConfig, redact_sensitive_error_text};
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -41,6 +44,8 @@ const CONFIG_LOCK_FILE_NAME: &str = ".config.lock";
 const CONTROL_SOCKET_NAME: &str = "control.sock";
 pub const MAX_IPC_MESSAGE_BYTES: usize = 1024 * 1024;
 pub const MAX_SERVER_URL_BYTES: usize = 2048;
+pub const MAX_BLACKLIST_ENTRY_BYTES: usize = 256;
+pub const MAX_CHUNK_SECS: u32 = 22_369;
 #[cfg(any(unix, windows))]
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const OFFLINE_IPC_RETRY_ATTEMPTS: usize = 3;
@@ -340,10 +345,13 @@ impl ConfigPatch {
         {
             bail!("auth_token must not be empty; use --clear-auth-token to clear");
         }
-        if let Some(chunk_secs) = self.chunk_secs
-            && chunk_secs == 0
-        {
-            bail!("chunk_secs must be >= 1");
+        if let Some(chunk_secs) = self.chunk_secs {
+            let max_secs = max_chunk_secs_for_sample_rate(DEFAULT_SAMPLE_RATE_HZ);
+            if chunk_secs == 0 || chunk_secs > max_secs {
+                bail!(
+                    "chunk_secs must be between 1 and {max_secs} seconds for 48 kHz RIFF WAV limit (got {chunk_secs})"
+                );
+            }
         }
         if let Some(preroll_secs) = self.preroll_secs
             && preroll_secs > MAX_PREROLL_SECS
@@ -363,6 +371,24 @@ pub struct ConfigDirLock {
 
 impl ConfigDirLock {
     pub fn acquire(data_dir: &Path) -> Result<Self> {
+        Self::acquire_internal(data_dir, None, None, None)
+    }
+
+    pub fn acquire_cancellable(
+        data_dir: &Path,
+        deadline: Instant,
+        stop_requested: &AtomicBool,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Self> {
+        Self::acquire_internal(data_dir, Some(deadline), Some(stop_requested), cancelled)
+    }
+
+    fn acquire_internal(
+        data_dir: &Path,
+        deadline: Option<Instant>,
+        stop_requested: Option<&AtomicBool>,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Self> {
         fs::create_dir_all(data_dir)
             .with_context(|| format!("failed to create data dir {}", data_dir.display()))?;
         #[cfg(unix)]
@@ -383,14 +409,33 @@ impl ConfigDirLock {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
+            let nonblocking = deadline.is_some() || stop_requested.is_some() || cancelled.is_some();
+            let flags = if nonblocking {
+                libc::LOCK_EX | libc::LOCK_NB
+            } else {
+                libc::LOCK_EX
+            };
             loop {
+                if stop_requested.is_some_and(|s| s.load(Ordering::Acquire)) {
+                    bail!("aborted config lock acquisition during shutdown");
+                }
+                if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    bail!("config lock acquisition cancelled");
+                }
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    bail!("timed out waiting for exclusive config lock");
+                }
                 // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
-                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+                let rc = unsafe { libc::flock(file.as_raw_fd(), flags) };
                 if rc == 0 {
                     break;
                 }
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if nonblocking && err.kind() == io::ErrorKind::WouldBlock {
+                    thread::sleep(Duration::from_millis(10));
                     continue;
                 }
                 return Err(err).with_context(|| {
@@ -402,26 +447,56 @@ impl ConfigDirLock {
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
-            use windows::Win32::Foundation::HANDLE;
-            use windows::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
+            use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
+            use windows::Win32::Storage::FileSystem::{
+                LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+            };
             use windows::Win32::System::IO::OVERLAPPED;
 
-            let mut overlapped = OVERLAPPED::default();
-            // SAFETY: `file.as_raw_handle()` is a valid open Win32 file handle owned by `file`,
-            // and `overlapped` is zero-initialized on the stack for a synchronous blocking lock.
-            unsafe {
-                LockFileEx(
-                    HANDLE(file.as_raw_handle()),
-                    LOCKFILE_EXCLUSIVE_LOCK,
-                    Some(0),
-                    1,
-                    0,
-                    &mut overlapped,
-                )
+            let nonblocking = deadline.is_some() || stop_requested.is_some() || cancelled.is_some();
+            let flags = if nonblocking {
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY
+            } else {
+                LOCKFILE_EXCLUSIVE_LOCK
+            };
+            loop {
+                if stop_requested.is_some_and(|s| s.load(Ordering::Acquire)) {
+                    bail!("aborted config lock acquisition during shutdown");
+                }
+                if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    bail!("config lock acquisition cancelled");
+                }
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    bail!("timed out waiting for exclusive config lock");
+                }
+                let mut overlapped = OVERLAPPED::default();
+                // SAFETY: `file.as_raw_handle()` is a valid open Win32 file handle owned by `file`,
+                // and `overlapped` is zero-initialized on the stack.
+                let res = unsafe {
+                    LockFileEx(
+                        HANDLE(file.as_raw_handle()),
+                        flags,
+                        Some(0),
+                        1,
+                        0,
+                        &mut overlapped,
+                    )
+                };
+                match res {
+                    Ok(()) => break,
+                    Err(err)
+                        if nonblocking && err.code() == ERROR_LOCK_VIOLATION.to_hresult() =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("failed to acquire exclusive lock on {}", lock_path.display())
+                        });
+                    }
+                }
             }
-            .with_context(|| {
-                format!("failed to acquire exclusive lock on {}", lock_path.display())
-            })?;
         }
 
         Ok(Self { _file: file })
@@ -446,17 +521,78 @@ pub struct ConfigReloadEffects {
     pub blacklist_changed: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlacklistDelta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_default_blacklist: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_apps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_apps: Vec<String>,
+}
+
+impl BlacklistDelta {
+    pub fn is_empty(&self) -> bool {
+        self.use_default_blacklist.is_none()
+            && self.added_apps.is_empty()
+            && self.removed_apps.is_empty()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SettingsSaveDelta {
+    pub patch: ConfigPatch,
+    pub blacklist: BlacklistDelta,
+    /// Expected disk `server_url` observed when the form was loaded (checked when URL/token changes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_disk_server_url: Option<Option<String>>,
+    /// Expected disk `auth_token_configured` observed when the form was loaded (checked when URL/token changes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_disk_auth_token_configured: Option<bool>,
+}
+
+impl fmt::Debug for SettingsSaveDelta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SettingsSaveDelta")
+            .field("patch", &self.patch)
+            .field("blacklist", &self.blacklist)
+            .field("expected_disk_server_url", &self.expected_disk_server_url)
+            .field(
+                "expected_disk_auth_token_configured",
+                &self.expected_disk_auth_token_configured,
+            )
+            .finish()
+    }
+}
+
+impl SettingsSaveDelta {
+    pub fn is_empty(&self) -> bool {
+        self.patch.is_empty() && self.blacklist.is_empty()
+    }
+
+    pub fn touches_credentials(&self) -> bool {
+        self.patch.server_url.is_some()
+            || self.patch.clear_server_url
+            || self.patch.auth_token.is_some()
+            || self.patch.clear_auth_token
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PreparedConfigReload {
     pub disk_cfg: RecorderConfig,
     pub next_effective: RecorderConfig,
     pub effects: ConfigReloadEffects,
+    pub next_server_url_override: bool,
+    pub next_auth_token_override: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct DaemonRuntimeConfig {
     pub persisted: RecorderConfig,
     pub effective: RecorderConfig,
+    pub server_url_override_active: bool,
+    pub auth_token_override_active: bool,
 }
 
 impl DaemonRuntimeConfig {
@@ -487,9 +623,15 @@ impl DaemonRuntimeConfig {
         }
         effective.normalize();
         effective.validate()?;
+        let server_url_override_active =
+            effective.server_url != runtime.persisted_config.server_url;
+        let auth_token_override_active =
+            effective.auth_token != runtime.persisted_config.auth_token;
         Ok(Self {
             persisted: runtime.persisted_config.clone(),
             effective,
+            server_url_override_active,
+            auth_token_override_active,
         })
     }
 
@@ -562,10 +704,155 @@ impl DaemonRuntimeConfig {
             blacklist_changed,
         };
 
+        let next_server_url_override = if patch.server_url.is_some() || patch.clear_server_url {
+            false
+        } else {
+            self.server_url_override_active
+        };
+        let next_auth_token_override =
+            if patch.auth_token.is_some() || patch.clear_auth_token || patch.clear_server_url {
+                false
+            } else {
+                self.auth_token_override_active
+            };
+
         Ok(PreparedConfigReload {
             disk_cfg,
             next_effective,
             effects,
+            next_server_url_override,
+            next_auth_token_override,
+        })
+    }
+
+    pub fn prepare_settings_delta(
+        &self,
+        data_dir: &Path,
+        delta: &SettingsSaveDelta,
+        extra_exclude_apps: &[String],
+        no_default_blacklist: bool,
+    ) -> Result<PreparedConfigReload> {
+        delta.patch.validate()?;
+        for app in &delta.blacklist.added_apps {
+            let norm = normalize_process_identifier(app);
+            if norm.len() > MAX_BLACKLIST_ENTRY_BYTES {
+                bail!(
+                    "blacklist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+                );
+            }
+        }
+
+        let mut disk_cfg = RecorderConfig::load_unvalidated(data_dir)?;
+
+        if delta.touches_credentials() {
+            if let Some(ref expected_url) = delta.expected_disk_server_url {
+                let current_key = disk_cfg.server_url.as_deref().map(normalized_server_url_key);
+                let expected_key = expected_url.as_deref().map(normalized_server_url_key);
+                if current_key != expected_key {
+                    bail!(
+                        "server_url was modified externally since settings were opened; reload settings before saving credential changes"
+                    );
+                }
+            }
+            if let Some(expected_tok) = delta.expected_disk_auth_token_configured {
+                let current_tok = disk_cfg
+                    .auth_token
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty());
+                if current_tok != expected_tok {
+                    bail!(
+                        "auth_token was modified or cleared externally since settings were opened; reload settings before saving credential changes"
+                    );
+                }
+            }
+        }
+
+        if delta.patch.auth_token.is_some()
+            && delta.patch.server_url.is_none()
+            && !delta.patch.clear_server_url
+        {
+            let disk_key = disk_cfg.server_url.as_deref().map(normalized_server_url_key);
+            let live_key = self
+                .effective
+                .server_url
+                .as_deref()
+                .map(normalized_server_url_key);
+            if disk_key != live_key {
+                bail!(
+                    "refusing to apply token-only update while runtime server_url override differs from persisted config.json server_url; update server_url explicitly"
+                );
+            }
+        }
+
+        disk_cfg.apply_patch(&delta.patch)?;
+
+        if let Some(use_def) = delta.blacklist.use_default_blacklist {
+            disk_cfg.use_default_blacklist = use_def;
+        }
+        if !delta.blacklist.added_apps.is_empty() || !delta.blacklist.removed_apps.is_empty() {
+            let mut set: BTreeSet<String> = disk_cfg.custom_blacklist.iter().cloned().collect();
+            for app in &delta.blacklist.removed_apps {
+                let norm = normalize_process_identifier(app);
+                set.remove(&norm);
+            }
+            for app in &delta.blacklist.added_apps {
+                let norm = normalize_process_identifier(app);
+                if !norm.is_empty() {
+                    set.insert(norm);
+                }
+            }
+            disk_cfg.custom_blacklist = set.into_iter().collect();
+        }
+        disk_cfg.normalize();
+        disk_cfg.validate()?;
+
+        let mut next_effective = self.effective.clone();
+        next_effective.apply_patch(&delta.patch)?;
+        let blacklist_changed = self.effective.use_default_blacklist
+            != disk_cfg.use_default_blacklist
+            || self.effective.custom_blacklist != disk_cfg.custom_blacklist;
+        next_effective.use_default_blacklist = disk_cfg.use_default_blacklist;
+        next_effective.custom_blacklist = disk_cfg.custom_blacklist.clone();
+
+        let response_snapshot = next_effective
+            .snapshot_with_blacklist_overrides(extra_exclude_apps, no_default_blacklist);
+        validate_config_ipc_bounds(&response_snapshot)?;
+        let blacklist_snapshot =
+            disk_cfg.blacklist_snapshot_with_overrides(extra_exclude_apps, no_default_blacklist);
+        validate_blacklist_snapshot_ipc_bounds(&blacklist_snapshot)?;
+
+        let effects = ConfigReloadEffects {
+            uploader_changed: self.effective.server_url != next_effective.server_url
+                || self.effective.auth_token != next_effective.auth_token
+                || self.effective.retain_uploaded != next_effective.retain_uploaded,
+            detector_changed: self.effective.end_grace_secs.to_bits()
+                != next_effective.end_grace_secs.to_bits(),
+            standby_changed: self.effective.auto_detect != next_effective.auto_detect
+                || self.effective.preroll_secs != next_effective.preroll_secs,
+            blacklist_changed,
+        };
+
+        let next_server_url_override =
+            if delta.patch.server_url.is_some() || delta.patch.clear_server_url {
+                false
+            } else {
+                self.server_url_override_active
+            };
+        let next_auth_token_override = if delta.patch.auth_token.is_some()
+            || delta.patch.clear_auth_token
+            || delta.patch.clear_server_url
+        {
+            false
+        } else {
+            self.auth_token_override_active
+        };
+
+        Ok(PreparedConfigReload {
+            disk_cfg,
+            next_effective,
+            effects,
+            next_server_url_override,
+            next_auth_token_override,
         })
     }
 
@@ -577,6 +864,8 @@ impl DaemonRuntimeConfig {
         prepared.disk_cfg.save(data_dir)?;
         self.persisted = prepared.disk_cfg;
         self.effective = prepared.next_effective;
+        self.server_url_override_active = prepared.next_server_url_override;
+        self.auth_token_override_active = prepared.next_auth_token_override;
         Ok(prepared.effects)
     }
 
@@ -596,45 +885,50 @@ impl DaemonRuntimeConfig {
         no_default_blacklist: bool,
     ) -> Result<PreparedConfigReload> {
         let disk_cfg = RecorderConfig::load(data_dir)?;
-        self.prepare_full_replacement(disk_cfg, extra_exclude_apps, no_default_blacklist)
-    }
+        let mut next_effective = disk_cfg.clone();
+        if self.server_url_override_active {
+            next_effective.server_url = self.effective.server_url.clone();
+        }
+        if self.auth_token_override_active {
+            next_effective.auth_token = self.effective.auth_token.clone();
+        }
+        next_effective.normalize();
+        next_effective.validate()?;
 
-    pub fn prepare_full_replacement(
-        &self,
-        mut next_cfg: RecorderConfig,
-        extra_exclude_apps: &[String],
-        no_default_blacklist: bool,
-    ) -> Result<PreparedConfigReload> {
-        next_cfg.normalize();
-        next_cfg.validate()?;
-
-        let response_snapshot =
-            next_cfg.snapshot_with_blacklist_overrides(extra_exclude_apps, no_default_blacklist);
+        let response_snapshot = next_effective
+            .snapshot_with_blacklist_overrides(extra_exclude_apps, no_default_blacklist);
         validate_config_ipc_bounds(&response_snapshot)?;
+        let blacklist_snapshot =
+            disk_cfg.blacklist_snapshot_with_overrides(extra_exclude_apps, no_default_blacklist);
+        validate_blacklist_snapshot_ipc_bounds(&blacklist_snapshot)?;
 
         let effects = ConfigReloadEffects {
-            uploader_changed: self.effective.server_url != next_cfg.server_url
-                || self.effective.auth_token != next_cfg.auth_token
-                || self.effective.retain_uploaded != next_cfg.retain_uploaded,
+            uploader_changed: self.effective.server_url != next_effective.server_url
+                || self.effective.auth_token != next_effective.auth_token
+                || self.effective.retain_uploaded != next_effective.retain_uploaded,
             detector_changed: self.effective.end_grace_secs.to_bits()
-                != next_cfg.end_grace_secs.to_bits(),
-            standby_changed: self.effective.auto_detect != next_cfg.auto_detect
-                || self.effective.preroll_secs != next_cfg.preroll_secs,
+                != next_effective.end_grace_secs.to_bits(),
+            standby_changed: self.effective.auto_detect != next_effective.auto_detect
+                || self.effective.preroll_secs != next_effective.preroll_secs,
             blacklist_changed: self.effective.use_default_blacklist
-                != next_cfg.use_default_blacklist
-                || self.effective.custom_blacklist != next_cfg.custom_blacklist,
+                != next_effective.use_default_blacklist
+                || self.effective.custom_blacklist != next_effective.custom_blacklist,
         };
 
         Ok(PreparedConfigReload {
-            disk_cfg: next_cfg.clone(),
-            next_effective: next_cfg,
+            disk_cfg,
+            next_effective,
             effects,
+            next_server_url_override: self.server_url_override_active,
+            next_auth_token_override: self.auth_token_override_active,
         })
     }
 
     pub fn apply_prepared_in_memory(&mut self, prepared: PreparedConfigReload) -> ConfigReloadEffects {
         self.persisted = prepared.disk_cfg;
         self.effective = prepared.next_effective;
+        self.server_url_override_active = prepared.next_server_url_override;
+        self.auth_token_override_active = prepared.next_auth_token_override;
         prepared.effects
     }
 }
@@ -675,8 +969,12 @@ impl RecorderConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.chunk_secs == 0 {
-            bail!("chunk_secs must be >= 1");
+        let max_secs = max_chunk_secs_for_sample_rate(DEFAULT_SAMPLE_RATE_HZ);
+        if self.chunk_secs == 0 || self.chunk_secs > max_secs {
+            bail!(
+                "chunk_secs must be between 1 and {max_secs} seconds for 48 kHz RIFF WAV limit (got {})",
+                self.chunk_secs
+            );
         }
         if self.preroll_secs > MAX_PREROLL_SECS {
             bail!(
@@ -687,6 +985,13 @@ impl RecorderConfig {
         let _ = validate_end_grace_secs(self.end_grace_secs)?;
         if let Some(ref url) = self.server_url {
             validate_server_url(url)?;
+        }
+        for app in &self.custom_blacklist {
+            if app.len() > MAX_BLACKLIST_ENTRY_BYTES {
+                bail!(
+                    "custom_blacklist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+                );
+            }
         }
         Ok(())
     }
@@ -2697,19 +3002,12 @@ pub fn validate_config_ipc_bounds(snapshot: &ConfigSnapshot) -> Result<()> {
     Ok(())
 }
 
-fn validate_blacklist_ipc_bounds(cfg: &RecorderConfig, req: &ControlRequest) -> Result<()> {
-    let req_bytes = serde_json::to_vec(req).context("failed to serialize blacklist IPC request")?;
-    if req_bytes.len() >= MAX_IPC_MESSAGE_BYTES {
-        bail!(
-            "blacklist IPC request size ({} bytes) exceeds maximum allowed size ({MAX_IPC_MESSAGE_BYTES} bytes); configuration unchanged",
-            req_bytes.len() + 1
-        );
-    }
+pub fn validate_blacklist_snapshot_ipc_bounds(snapshot: &BlacklistSnapshot) -> Result<()> {
     let snapshot_resp = ControlResponse {
         ok: true,
         error: None,
         status: None,
-        blacklist: Some(cfg.blacklist_snapshot()),
+        blacklist: Some(snapshot.clone()),
         config: None,
         session_client_id: None,
         message: Some("blacklist updated".to_owned()),
@@ -2723,6 +3021,17 @@ fn validate_blacklist_ipc_bounds(cfg: &RecorderConfig, req: &ControlRequest) -> 
         );
     }
     Ok(())
+}
+
+fn validate_blacklist_ipc_bounds(cfg: &RecorderConfig, req: &ControlRequest) -> Result<()> {
+    let req_bytes = serde_json::to_vec(req).context("failed to serialize blacklist IPC request")?;
+    if req_bytes.len() >= MAX_IPC_MESSAGE_BYTES {
+        bail!(
+            "blacklist IPC request size ({} bytes) exceeds maximum allowed size ({MAX_IPC_MESSAGE_BYTES} bytes); configuration unchanged",
+            req_bytes.len() + 1
+        );
+    }
+    validate_blacklist_snapshot_ipc_bounds(&cfg.blacklist_snapshot())
 }
 
 fn apply_blacklist_mutation_locked<F>(
@@ -2974,7 +3283,17 @@ pub fn cmd_outbox(runtime: &ResolvedRuntimeArgs, action: OutboxAction) -> Result
     match action {
         OutboxAction::List => {
             let entries = outbox.list()?;
-            let infos: Vec<_> = entries.iter().map(|e| e.info()).collect();
+            let infos: Vec<_> = entries
+                .iter()
+                .map(|e| {
+                    let mut info = e.info();
+                    info.last_error = info
+                        .last_error
+                        .as_deref()
+                        .map(redact_sensitive_error_text);
+                    info
+                })
+                .collect();
             if runtime.json {
                 println!("{}", serde_json::to_string_pretty(&infos)?);
             } else if infos.is_empty() {
