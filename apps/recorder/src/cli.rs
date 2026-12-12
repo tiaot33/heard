@@ -2790,8 +2790,11 @@ pub fn cmd_outbox(runtime: &ResolvedRuntimeArgs, action: OutboxAction) -> Result
 mod tests {
     use super::*;
     use crate::chunker::{ChunkedSessionConfig, ChunkedSessionWriter};
+    #[cfg(unix)]
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    #[cfg(unix)]
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
 
     fn temp_data_dir(label: &str) -> PathBuf {

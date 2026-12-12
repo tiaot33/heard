@@ -1,3 +1,5 @@
+use crate::detect::AudioProcessSnapshot;
+use crate::detect::rules::BlacklistConfig;
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -55,6 +57,33 @@ pub fn requires_device_loopback(process_identifier: &str) -> bool {
             base.len() >= prefix.len()
                 && base.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
         })
+}
+
+/// Selects the target PID passed to `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`.
+///
+/// WASAPI Process Loopback accepts a single `TargetProcessId` per stream. Because `heard-recorder`
+/// renders no audio during Process Loopback, if a blacklisted entertainment process (e.g.
+/// `Spotify.exe`, `QQMusic.exe`) is actively rendering output, we exclude that process tree's root
+/// PID; otherwise we exclude `self_pid`.
+pub fn select_process_loopback_excluded_pid(
+    snapshots: &[AudioProcessSnapshot],
+    blacklist: &BlacklistConfig,
+    self_pid: u32,
+) -> u32 {
+    snapshots
+        .iter()
+        .find(|snap| !snap.is_self && snap.is_running_output && blacklist.is_snapshot_blacklisted(snap))
+        .and_then(|snap| {
+            let root = snap.attributed.pid;
+            if root > 0 {
+                Some(root as u32)
+            } else if snap.pid > 0 {
+                Some(snap.pid as u32)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(self_pid)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -881,5 +910,52 @@ mod tests {
 
         assert_eq!(aligner.emitted_frames_since_anchor(), 48_000_000);
         assert_eq!(sm.fallback_count(), 0);
+    }
+
+    #[test]
+    fn select_process_loopback_excluded_pid_prefers_active_blacklisted_root_else_self() {
+        use crate::detect::{AttributedApp, AttributionSource};
+
+        let blacklist = BlacklistConfig::default();
+        let make_win_snap = |pid: i32, root_pid: i32, exe: &str, out: bool, is_self: bool| {
+            AudioProcessSnapshot {
+                audio_object_id: pid as u32,
+                pid,
+                raw_bundle_id: Some(exe.to_ascii_lowercase()),
+                attributed: AttributedApp {
+                    bundle_id: exe.to_ascii_lowercase(),
+                    app_name: exe.to_owned(),
+                    pid: root_pid,
+                    audio_object_id: root_pid as u32,
+                    attribution_source: AttributionSource::ParentProcessChain,
+                },
+                is_running: out,
+                is_running_input: false,
+                is_running_output: out,
+                is_self,
+            }
+        };
+
+        // No blacklisted app rendering -> exclude self PID.
+        let meeting_only = vec![
+            make_win_snap(100, 100, "heard-recorder.exe", false, true),
+            make_win_snap(200, 200, "Feishu.exe", true, false),
+            make_win_snap(301, 300, "Spotify.exe", false, false),
+        ];
+        assert_eq!(
+            select_process_loopback_excluded_pid(&meeting_only, &blacklist, 100),
+            100
+        );
+
+        // Active blacklisted entertainment app rendering -> exclude its root process tree PID.
+        let with_spotify = vec![
+            make_win_snap(100, 100, "heard-recorder.exe", false, true),
+            make_win_snap(200, 200, "Feishu.exe", true, false),
+            make_win_snap(301, 300, "Spotify.exe", true, false),
+        ];
+        assert_eq!(
+            select_process_loopback_excluded_pid(&with_spotify, &blacklist, 100),
+            300
+        );
     }
 }
