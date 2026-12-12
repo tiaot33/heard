@@ -240,6 +240,16 @@ CREATE TRIGGER IF NOT EXISTS search_idx_speakers_ad AFTER DELETE ON speakers BEG
 END;
 `,
 	},
+	{
+		version: 4,
+		name:    "personal_hotwords",
+		sql: `
+CREATE TABLE IF NOT EXISTS hotwords (
+	term TEXT PRIMARY KEY,
+	created_at TEXT NOT NULL
+);
+`,
+	},
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {
