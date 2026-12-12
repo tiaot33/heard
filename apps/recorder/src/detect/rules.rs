@@ -74,7 +74,7 @@ impl BlacklistConfig {
             }
         }
         for id in extra_bundle_ids {
-            let norm = normalize_bundle_id(&id);
+            let norm = normalize_process_identifier(&id);
             if !norm.is_empty() {
                 bundle_ids.insert(norm);
             }
@@ -211,7 +211,7 @@ pub fn normalize_bundle_id(bundle_id: &str) -> String {
     bundle_id.trim().to_ascii_lowercase()
 }
 
-fn normalize_process_identifier(raw: &str) -> String {
+pub fn normalize_process_identifier(raw: &str) -> String {
     let trimmed = raw.trim();
     let base = if trimmed.contains('\\') || trimmed.contains('/') {
         trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim()
@@ -219,6 +219,101 @@ fn normalize_process_identifier(raw: &str) -> String {
         trimmed
     };
     base.to_ascii_lowercase()
+}
+
+const WINDOWS_GENERIC_WEBVIEW_HOSTS: &[&str] = &["msedgewebview2.exe", "webviewhost.exe"];
+
+const WINDOWS_SHELL_BOUNDARIES: &[&str] = &[
+    "explorer.exe",
+    "svchost.exe",
+    "services.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "conhost.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "runtimebroker.exe",
+    "sihost.exe",
+];
+
+pub fn is_generic_windows_webview_host(exe_name: &str) -> bool {
+    let norm = normalize_process_identifier(exe_name);
+    WINDOWS_GENERIC_WEBVIEW_HOSTS.contains(&norm.as_str())
+}
+
+pub fn is_windows_shell_boundary(exe_name: &str) -> bool {
+    let norm = normalize_process_identifier(exe_name);
+    WINDOWS_SHELL_BOUNDARIES.contains(&norm.as_str())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsProcNode {
+    pub parent_pid: u32,
+    pub exe_name: String,
+    pub creation_time: Option<u64>,
+}
+
+/// Resolves the attributed root `(pid, exe_name, AttributionSource)` for a Windows audio process.
+///
+/// - Normally climbs parent links ONLY while parent has the same case-insensitive executable name
+///   (same-image-name capping so we never climb into `explorer.exe`).
+/// - For generic embedded WebView hosts (`msedgewebview2.exe`, `webviewhost.exe`), allows climbing
+///   into a non-shell host parent (e.g. `ms-teams.exe` or `DingTalk.exe`) and then continues
+///   same-image-name capping on that host.
+/// - Guards against PID reuse by refusing to climb if `parent.creation_time > child.creation_time`.
+pub fn resolve_windows_parent_attribution(
+    pid: u32,
+    exe_name: &str,
+    table: &HashMap<u32, WindowsProcNode>,
+) -> (u32, String, AttributionSource) {
+    const MAX_HOPS: usize = 12;
+
+    let mut current_pid = pid;
+    let mut current_exe = exe_name.to_owned();
+    let mut current_created = table.get(&pid).and_then(|n| n.creation_time);
+    let mut climbed = false;
+
+    for _ in 0..MAX_HOPS {
+        let Some(entry) = table.get(&current_pid) else {
+            break;
+        };
+        let parent_pid = entry.parent_pid;
+        if parent_pid == 0 || parent_pid == current_pid {
+            break;
+        }
+        let Some(parent_entry) = table.get(&parent_pid) else {
+            break;
+        };
+        if let (Some(child_ct), Some(parent_ct)) = (current_created, parent_entry.creation_time)
+            && parent_ct > child_ct
+        {
+            break;
+        }
+
+        let same_image = parent_entry.exe_name.eq_ignore_ascii_case(&current_exe);
+        let webview_to_host = is_generic_windows_webview_host(&current_exe)
+            && !is_windows_shell_boundary(&parent_entry.exe_name)
+            && !parent_entry.exe_name.is_empty();
+
+        if !same_image && !webview_to_host {
+            break;
+        }
+
+        current_pid = parent_pid;
+        current_exe = parent_entry.exe_name.clone();
+        if let Some(parent_ct) = parent_entry.creation_time {
+            current_created = Some(parent_ct);
+        }
+        climbed = true;
+    }
+
+    let source = if climbed {
+        AttributionSource::ParentProcessChain
+    } else {
+        AttributionSource::ProcessNameFallback
+    };
+    (current_pid, current_exe, source)
 }
 
 pub fn strip_helper_suffixes(bundle_id: &str) -> &str {
@@ -1571,5 +1666,99 @@ mod tests {
             make_snap(4, "cloudmusic.exe", "NetEase Music", false, true, false),
         ];
         assert_eq!(blacklist.excluded_pids(&snaps), vec![2001, 2002, 2004]);
+
+        // Regression #10: Custom Windows full-path entries normalize to basename on storage
+        // so both bare exe names and full paths match identically.
+        let custom = BlacklistConfig::new(
+            false,
+            [r"C:\Program Files\MyMedia\CustomPlayer.exe".to_owned()],
+        );
+        assert!(custom.is_blacklisted("CustomPlayer.exe"));
+        assert!(custom.is_blacklisted("customplayer.exe"));
+        assert!(custom.is_blacklisted(r"C:\Program Files\MyMedia\CustomPlayer.exe"));
+        assert!(!custom.is_blacklisted("other.exe"));
+    }
+
+    #[test]
+    fn windows_parent_attribution_climbs_webview2_to_host_but_stops_at_shell_and_pid_reuse() {
+        let mut table = HashMap::new();
+        table.insert(
+            100,
+            WindowsProcNode {
+                parent_pid: 1,
+                exe_name: "explorer.exe".to_owned(),
+                creation_time: Some(10),
+            },
+        );
+        table.insert(
+            200,
+            WindowsProcNode {
+                parent_pid: 100,
+                exe_name: "ms-teams.exe".to_owned(),
+                creation_time: Some(20),
+            },
+        );
+        table.insert(
+            201,
+            WindowsProcNode {
+                parent_pid: 200,
+                exe_name: "ms-teams.exe".to_owned(),
+                creation_time: Some(21),
+            },
+        );
+        table.insert(
+            202,
+            WindowsProcNode {
+                parent_pid: 201,
+                exe_name: "msedgewebview2.exe".to_owned(),
+                creation_time: Some(22),
+            },
+        );
+        table.insert(
+            300,
+            WindowsProcNode {
+                parent_pid: 100,
+                exe_name: "msedgewebview2.exe".to_owned(),
+                creation_time: Some(30),
+            },
+        );
+        // PID reuse case: parent creation_time (999) > child creation_time (50)
+        table.insert(
+            400,
+            WindowsProcNode {
+                parent_pid: 100,
+                exe_name: "DingTalk.exe".to_owned(),
+                creation_time: Some(999),
+            },
+        );
+        table.insert(
+            401,
+            WindowsProcNode {
+                parent_pid: 400,
+                exe_name: "msedgewebview2.exe".to_owned(),
+                creation_time: Some(50),
+            },
+        );
+
+        // WebView2 child of New Teams climbs to root ms-teams.exe (PID 200), stopping before explorer.exe.
+        let (root_pid, root_exe, src) =
+            resolve_windows_parent_attribution(202, "msedgewebview2.exe", &table);
+        assert_eq!(root_pid, 200);
+        assert_eq!(root_exe, "ms-teams.exe");
+        assert_eq!(src, AttributionSource::ParentProcessChain);
+
+        // WebView2 directly under explorer.exe must NOT climb into explorer.exe.
+        let (root_pid, root_exe, src) =
+            resolve_windows_parent_attribution(300, "msedgewebview2.exe", &table);
+        assert_eq!(root_pid, 300);
+        assert_eq!(root_exe, "msedgewebview2.exe");
+        assert_eq!(src, AttributionSource::ProcessNameFallback);
+
+        // PID reuse must stop climbing.
+        let (root_pid, root_exe, src) =
+            resolve_windows_parent_attribution(401, "msedgewebview2.exe", &table);
+        assert_eq!(root_pid, 401);
+        assert_eq!(root_exe, "msedgewebview2.exe");
+        assert_eq!(src, AttributionSource::ProcessNameFallback);
     }
 }

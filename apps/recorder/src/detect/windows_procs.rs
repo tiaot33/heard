@@ -1,21 +1,29 @@
 use crate::capture::windows_fallback::{extract_process_basename, requires_device_loopback};
-use crate::detect::rules::classify_snapshot;
-use crate::detect::{AttributedApp, AttributionSource, AudioProcessSnapshot, HalEventDebouncer};
+use crate::detect::rules::{
+    WindowsProcNode, classify_snapshot, resolve_windows_parent_attribution,
+};
+use crate::detect::{AttributedApp, AudioProcessSnapshot, HalEventDebouncer};
 use anyhow::{Context, Result};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+    RPC_E_CHANGED_MODE, S_OK,
+};
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
     AudioSessionStateActive, DEVICE_STATE_ACTIVE, EDataFlow, IAudioClient, IAudioSessionControl2,
     IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture,
     eCommunications, eRender,
 };
+use windows::Win32::Storage::Packaging::Appx::GetPackageFamilyName;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize, STGM_READ,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -26,7 +34,6 @@ use windows::Win32::System::Threading::{
 };
 use windows_core::{Interface, PWSTR};
 
-const MAX_PARENT_CHAIN_HOPS: usize = 12;
 const HFP_SAMPLE_RATE_THRESHOLD_HZ: u32 = 24_000;
 const WATCHER_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -53,15 +60,48 @@ impl Drop for OwnedHandle {
     }
 }
 
-pub fn ensure_com_initialized() -> Result<()> {
-    // SAFETY: `CoInitializeEx` with `None` reserved pointer and `COINIT_MULTITHREADED` is valid
-    // on any thread; `S_FALSE` and `RPC_E_CHANGED_MODE` both mean COM is already active here.
-    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    if hr.is_ok() || hr == RPC_E_CHANGED_MODE {
-        Ok(())
-    } else {
-        Err(windows_core::Error::from(hr)).context("CoInitializeEx(COINIT_MULTITHREADED) failed")
+struct ComThreadGuard {
+    should_uninitialize: bool,
+}
+
+impl Drop for ComThreadGuard {
+    fn drop(&mut self) {
+        if self.should_uninitialize {
+            // SAFETY: Balances the single `S_OK`/`S_FALSE` `CoInitializeEx` call made on this thread.
+            unsafe { CoUninitialize() };
+        }
     }
+}
+
+thread_local! {
+    static COM_THREAD_GUARD: RefCell<Option<ComThreadGuard>> = const { RefCell::new(None) };
+}
+
+/// Initializes COM MTA once per thread and balances it with `CoUninitialize` on thread exit.
+pub fn ensure_com_initialized() -> Result<()> {
+    COM_THREAD_GUARD.with(|slot| {
+        if slot.borrow().is_some() {
+            return Ok(());
+        }
+        // SAFETY: `CoInitializeEx(None, COINIT_MULTITHREADED)` is valid on any thread.
+        // We only call `CoUninitialize` in `Drop` if `hr.is_ok()` (`S_OK` or `S_FALSE`),
+        // never on `RPC_E_CHANGED_MODE`.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() {
+            *slot.borrow_mut() = Some(ComThreadGuard {
+                should_uninitialize: true,
+            });
+            Ok(())
+        } else if hr == RPC_E_CHANGED_MODE {
+            *slot.borrow_mut() = Some(ComThreadGuard {
+                should_uninitialize: false,
+            });
+            Ok(())
+        } else {
+            Err(windows_core::Error::from(hr))
+                .context("CoInitializeEx(COINIT_MULTITHREADED) failed")
+        }
+    })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -83,12 +123,7 @@ struct RawPidSessionActivity {
     active_capture_device_id: Option<String>,
 }
 
-struct ProcessTableEntry {
-    parent_pid: u32,
-    exe_name: String,
-}
-
-fn snapshot_process_table() -> HashMap<u32, ProcessTableEntry> {
+fn snapshot_process_table() -> HashMap<u32, WindowsProcNode> {
     let mut table = HashMap::new();
     // SAFETY: `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` takes no pointers and returns
     // a new snapshot handle owned by us.
@@ -118,9 +153,10 @@ fn snapshot_process_table() -> HashMap<u32, ProcessTableEntry> {
         let exe_name = String::from_utf16_lossy(&entry.szExeFile[..exe_len]);
         table.insert(
             entry.th32ProcessID,
-            ProcessTableEntry {
+            WindowsProcNode {
                 parent_pid: entry.th32ParentProcessID,
                 exe_name,
+                creation_time: None,
             },
         );
         // SAFETY: `snap.raw()` is valid and `entry` has `dwSize` set.
@@ -132,96 +168,118 @@ fn snapshot_process_table() -> HashMap<u32, ProcessTableEntry> {
     table
 }
 
-fn query_process_image_basename(pid: u32) -> Option<String> {
-    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` is read-only and returns
-    // a handle we wrap in `OwnedHandle`.
-    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let handle = OwnedHandle::new(raw)?;
-
-    let mut buf = [0u16; 512];
-    let mut len = buf.len() as u32;
-    // SAFETY: `buf` is a writable UTF-16 buffer of length `len`; `QueryFullProcessImageNameW`
-    // writes at most `len` code units and updates `len` to the written count.
-    unsafe {
-        QueryFullProcessImageNameW(
-            handle.raw(),
-            PROCESS_NAME_FORMAT(0),
-            PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-    }
-    .ok()?;
-
-    let path = String::from_utf16_lossy(&buf[..len as usize]);
-    let base = extract_process_basename(&path);
-    (!base.is_empty()).then(|| base.to_owned())
+struct ProcessMetadata {
+    exe_basename: Option<String>,
+    package_family_name: Option<String>,
+    creation_time: Option<u64>,
 }
 
-fn query_process_creation_time(pid: u32) -> Option<u64> {
+fn query_process_metadata(pid: u32) -> ProcessMetadata {
     // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` is read-only.
-    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let handle = OwnedHandle::new(raw)?;
+    let Ok(raw) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return ProcessMetadata {
+            exe_basename: None,
+            package_family_name: None,
+            creation_time: None,
+        };
+    };
+    let Some(handle) = OwnedHandle::new(raw) else {
+        return ProcessMetadata {
+            exe_basename: None,
+            package_family_name: None,
+            creation_time: None,
+        };
+    };
 
-    let mut creation = FILETIME::default();
-    let mut exit = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    // SAFETY: All four `FILETIME` pointers point to valid stack variables.
-    unsafe {
-        GetProcessTimes(
-            handle.raw(),
-            &mut creation,
-            &mut exit,
-            &mut kernel,
-            &mut user,
-        )
+    let exe_basename = {
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        // SAFETY: `buf` is a writable UTF-16 buffer of length `len`.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(
+                handle.raw(),
+                PROCESS_NAME_FORMAT(0),
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+        }
+        .is_ok();
+        if ok {
+            let path = String::from_utf16_lossy(&buf[..len as usize]);
+            let base = extract_process_basename(&path);
+            (!base.is_empty()).then(|| base.to_owned())
+        } else {
+            None
+        }
+    };
+
+    let package_family_name = query_package_family_name(handle.raw());
+
+    let creation_time = {
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: All four `FILETIME` pointers point to valid stack variables.
+        let ok = unsafe {
+            GetProcessTimes(
+                handle.raw(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        }
+        .is_ok();
+        ok.then(|| (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+    };
+
+    ProcessMetadata {
+        exe_basename,
+        package_family_name,
+        creation_time,
     }
-    .ok()?;
-    Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
 }
 
-fn resolve_same_image_root_pid(
-    pid: u32,
-    exe_name: &str,
-    table: &HashMap<u32, ProcessTableEntry>,
-) -> (u32, AttributionSource) {
-    let mut current_pid = pid;
-    let mut current_created = query_process_creation_time(pid);
-    let mut climbed = false;
-
-    for _ in 0..MAX_PARENT_CHAIN_HOPS {
-        let Some(entry) = table.get(&current_pid) else {
-            break;
-        };
-        let parent_pid = entry.parent_pid;
-        if parent_pid == 0 || parent_pid == current_pid {
-            break;
-        }
-        let Some(parent_entry) = table.get(&parent_pid) else {
-            break;
-        };
-        if !parent_entry.exe_name.eq_ignore_ascii_case(exe_name) {
-            break;
-        }
-        // Guard against PID reuse: parent must not be newer than child.
-        if let (Some(child_ct), Some(parent_ct)) =
-            (current_created, query_process_creation_time(parent_pid))
-        {
-            if parent_ct > child_ct {
-                break;
-            }
-            current_created = Some(parent_ct);
-        }
-        current_pid = parent_pid;
-        climbed = true;
+fn query_package_family_name(process_handle: HANDLE) -> Option<String> {
+    let mut len = 0u32;
+    // SAFETY: Passing `None` buffer with `len = 0` queries the required UTF-16 buffer length.
+    let first = unsafe { GetPackageFamilyName(process_handle, &mut len, None) };
+    if first != ERROR_INSUFFICIENT_BUFFER || len == 0 || len > 512 {
+        return None;
     }
-
-    let source = if climbed {
-        AttributionSource::ParentProcessChain
-    } else {
-        AttributionSource::ProcessNameFallback
+    let mut buf = vec![0u16; len as usize];
+    // SAFETY: `buf` has at least `len` writable `u16` elements matching the queried size.
+    let second = unsafe {
+        GetPackageFamilyName(process_handle, &mut len, Some(PWSTR(buf.as_mut_ptr())))
     };
-    (current_pid, source)
+    if second != ERROR_SUCCESS {
+        return None;
+    }
+    let nul_pos = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let name = String::from_utf16_lossy(&buf[..nul_pos]);
+    (!name.is_empty()).then_some(name)
+}
+
+fn populate_chain_creation_times(pid: u32, table: &mut HashMap<u32, WindowsProcNode>) {
+    let mut cur = pid;
+    for _ in 0..14 {
+        let Some(entry) = table.get(&cur) else {
+            break;
+        };
+        let parent = entry.parent_pid;
+        let needs_time = entry.creation_time.is_none();
+        if needs_time {
+            let meta = query_process_metadata(cur);
+            if let Some(node) = table.get_mut(&cur) {
+                node.creation_time = meta.creation_time;
+            }
+        }
+        if parent == 0 || parent == cur {
+            break;
+        }
+        cur = parent;
+    }
 }
 
 fn read_device_id(device: &IMMDevice) -> Option<String> {
@@ -248,12 +306,55 @@ fn read_device_friendly_name(device: &IMMDevice) -> Option<String> {
     name
 }
 
+fn device_has_active_app_session(device: &IMMDevice) -> bool {
+    // SAFETY: Activating `IAudioSessionManager2` on a valid `IMMDevice` is read-only.
+    let Ok(manager) = (unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }) else {
+        return false;
+    };
+    // SAFETY: `GetSessionEnumerator` returns a snapshot enumerator for this endpoint.
+    let Ok(session_enum) = (unsafe { manager.GetSessionEnumerator() }) else {
+        return false;
+    };
+    // SAFETY: `GetCount` is a read-only query on `IAudioSessionEnumerator`.
+    let Ok(count) = (unsafe { session_enum.GetCount() }) else {
+        return false;
+    };
+    for idx in 0..count {
+        // SAFETY: `idx < count`.
+        let Ok(control) = (unsafe { session_enum.GetSession(idx) }) else {
+            continue;
+        };
+        let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
+            continue;
+        };
+        // SAFETY: `IsSystemSoundsSession` returns `S_OK` (0) for system sounds, `S_FALSE` (1) otherwise.
+        if unsafe { control2.IsSystemSoundsSession() } == S_OK {
+            continue;
+        }
+        // SAFETY: `GetProcessId` is a read-only COM query on `IAudioSessionControl2`.
+        if unsafe { control2.GetProcessId() }.unwrap_or(0) == 0 {
+            continue;
+        }
+        // SAFETY: `GetState` is a read-only COM query on `IAudioSessionControl2`.
+        if unsafe { control2.GetState() }.ok() == Some(AudioSessionStateActive) {
+            return true;
+        }
+    }
+    false
+}
+
 fn detect_bluetooth_hfp_active(enumerator: &IMMDeviceEnumerator) -> bool {
     // SAFETY: `GetDefaultAudioEndpoint` is a standard read-only MMDevice query.
     let Ok(comm_device) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eCommunications) })
     else {
         return false;
     };
+
+    // Require an actually active audio session on the communications endpoint so idle paired
+    // Windows 10 Bluetooth headsets ("Hands-Free AG Audio") do not permanently report HFP active.
+    if !device_has_active_app_session(&comm_device) {
+        return false;
+    }
 
     if let Some(name) = read_device_friendly_name(&comm_device) {
         let lower = name.to_ascii_lowercase();
@@ -303,7 +404,8 @@ fn scan_endpoints_for_flow(
 
         if flow == eRender {
             // SAFETY: Activating `IAudioMeterInformation` on a real render endpoint is read-only.
-            if let Ok(meter) = unsafe { device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None) } {
+            if let Ok(meter) = unsafe { device.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None) }
+            {
                 // SAFETY: `GetPeakValue` is a read-only COM query on a valid `IAudioMeterInformation`.
                 if let Ok(peak) = unsafe { meter.GetPeakValue() }
                     && peak.is_finite()
@@ -338,8 +440,11 @@ fn scan_endpoints_for_flow(
             };
 
             // Skip system sounds pseudo-session (PID 0).
-            // SAFETY: `IsSystemSoundsSession` is a read-only COM query returning `S_OK` or `S_FALSE`.
-            if unsafe { control2.IsSystemSoundsSession() }.is_ok() {
+            // CRITICAL: `IsSystemSoundsSession()` returns `S_OK` (0) if it IS system sounds and
+            // `S_FALSE` (1) for normal application sessions. Both `S_OK` and `S_FALSE` have
+            // `HRESULT::is_ok() == true`, so we MUST compare exact equality against `S_OK`.
+            // SAFETY: `IsSystemSoundsSession` is a read-only COM query.
+            if unsafe { control2.IsSystemSoundsSession() } == S_OK {
                 continue;
             }
 
@@ -390,7 +495,7 @@ pub fn enumerate_windows_audio_sessions() -> Result<WindowsAudioSessionSummary> 
     scan_endpoints_for_flow(&enumerator, eCapture, &mut activity, &mut max_render_peak);
 
     let bluetooth_hfp_active = detect_bluetooth_hfp_active(&enumerator);
-    let proc_table = snapshot_process_table();
+    let mut proc_table = snapshot_process_table();
     let self_pid = std::process::id();
 
     let mut snapshots = Vec::with_capacity(activity.len());
@@ -400,22 +505,38 @@ pub fn enumerate_windows_audio_sessions() -> Result<WindowsAudioSessionSummary> 
     let mut active_meeting_capture_device_id: Option<String> = None;
 
     for (pid, act) in activity {
-        let exe_display = query_process_image_basename(pid)
+        populate_chain_creation_times(pid, &mut proc_table);
+        let child_meta = query_process_metadata(pid);
+        let child_exe = child_meta
+            .exe_basename
             .or_else(|| proc_table.get(&pid).map(|e| e.exe_name.clone()))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("pid-{pid}"));
-        let exe_lower = exe_display.to_ascii_lowercase();
-        let (root_pid, attribution_source) =
-            resolve_same_image_root_pid(pid, &exe_display, &proc_table);
+
+        let (root_pid, root_exe, attribution_source) =
+            resolve_windows_parent_attribution(pid, &child_exe, &proc_table);
+        let root_meta = if root_pid == pid {
+            child_meta.package_family_name
+        } else {
+            query_process_metadata(root_pid)
+                .package_family_name
+                .or(child_meta.package_family_name)
+        };
+
+        let root_exe_lower = root_exe.to_ascii_lowercase();
+        let attributed_bundle = root_meta
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| root_exe_lower.clone());
         let is_self = pid == self_pid || root_pid == self_pid;
 
         let snap = AudioProcessSnapshot {
             audio_object_id: pid,
             pid: pid as i32,
-            raw_bundle_id: Some(exe_lower.clone()),
+            raw_bundle_id: Some(root_exe_lower),
             attributed: AttributedApp {
-                bundle_id: exe_lower,
-                app_name: exe_display,
+                bundle_id: attributed_bundle,
+                app_name: root_exe,
                 pid: root_pid as i32,
                 audio_object_id: root_pid,
                 attribution_source,
@@ -427,7 +548,11 @@ pub fn enumerate_windows_audio_sessions() -> Result<WindowsAudioSessionSummary> 
         };
 
         if !snap.is_self && snap.is_running {
-            let is_comm = requires_device_loopback(&snap.attributed.bundle_id);
+            let is_comm = requires_device_loopback(&snap.attributed.bundle_id)
+                || snap
+                    .raw_bundle_id
+                    .as_deref()
+                    .is_some_and(requires_device_loopback);
             if is_comm {
                 communications_app_active = true;
                 if let Some(ref dev_id) = act.active_render_device_id {
