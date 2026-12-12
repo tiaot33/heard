@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -190,5 +191,35 @@ func TestPullSyncCursorsAndItemsStore(t *testing.T) {
 	existsOtherSource, err := store.HasPullSyncItem(ctx, "anker", "ext-1")
 	if err != nil || existsOtherSource {
 		t.Fatalf("other source HasPullSyncItem = (%v, %v), want (false, nil)", existsOtherSource, err)
+	}
+
+	// Raw external_id must not be trimmed ("a" != " a").
+	if err := store.RecordPullSyncItem(ctx, PullSyncItem{
+		SourceName: "plaud", ExternalID: "a", AssetID: "asset-a", SessionID: "sess-a", CreatedAt: FormatTimestamp(t1),
+	}); err != nil {
+		t.Fatalf("RecordPullSyncItem(a): %v", err)
+	}
+	if hasSpaced, err := store.HasPullSyncItem(ctx, "plaud", " a"); err != nil || hasSpaced {
+		t.Fatalf("HasPullSyncItem(' a') = (%v, %v), want (false, nil)", hasSpaced, err)
+	}
+
+	// CAS cursor advancement rejects stale version and succeeds after initial error row (version 0).
+	if err := store.RecordPullSyncError(ctx, "cas-src", "init err", t1); err != nil {
+		t.Fatalf("RecordPullSyncError(cas-src): %v", err)
+	}
+	v1, err := store.CompareAndSwapPullSyncCursor(ctx, "cas-src", 0, "c1", t1)
+	if err != nil || v1 != 1 {
+		t.Fatalf("CAS 0->1 = (%d, %v), want (1, nil)", v1, err)
+	}
+	v2, err := store.CompareAndSwapPullSyncCursor(ctx, "cas-src", 1, "c2", t2)
+	if err != nil || v2 != 2 {
+		t.Fatalf("CAS 1->2 = (%d, %v), want (2, nil)", v2, err)
+	}
+	if _, err := store.CompareAndSwapPullSyncCursor(ctx, "cas-src", 1, "c1-stale", t3); !errors.Is(err, ErrPullSyncCursorConflict) {
+		t.Fatalf("stale CAS err = %v, want ErrPullSyncCursorConflict", err)
+	}
+	finalCur, _, err := store.GetPullSyncCursor(ctx, "cas-src")
+	if err != nil || finalCur.Cursor != "c2" || finalCur.Version != 2 {
+		t.Fatalf("final cas-src cursor = (%+v, %v), want cursor=c2 version=2", finalCur, err)
 	}
 }

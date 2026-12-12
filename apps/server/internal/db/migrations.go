@@ -305,6 +305,7 @@ CREATE TABLE IF NOT EXISTS pull_sync_cursors (
 	cursor TEXT NOT NULL DEFAULT '',
 	last_synced_at TEXT NOT NULL DEFAULT '',
 	last_error TEXT NOT NULL DEFAULT '',
+	version INTEGER NOT NULL DEFAULT 0,
 	updated_at TEXT NOT NULL
 );
 
