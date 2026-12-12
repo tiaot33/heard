@@ -15,7 +15,6 @@ pub const DEFAULT_BROWSER_MIC_HOLD: Duration = Duration::from_secs(3);
 pub const DEFAULT_END_GRACE_PERIOD: Duration = Duration::from_secs(15);
 
 pub const DEFAULT_ENTERTAINMENT_BLACKLIST: &[&str] = &[
-    // macOS bundle IDs
     "com.apple.music",
     "com.spotify.client",
     "com.tencent.qqmusicmac",
@@ -33,7 +32,6 @@ pub const DEFAULT_ENTERTAINMENT_BLACKLIST: &[&str] = &[
     "com.audirvana.audirvana-origin",
     "com.audirvana.audirvana",
     "com.tidal.desktop",
-    // Windows executables
     "spotify.exe",
     "qqmusic.exe",
     "cloudmusic.exe",
@@ -197,7 +195,6 @@ const BROWSER_BASE_BUNDLE_IDS: &[&str] = &[
     "com.apple.safari",
     "com.brave.browser",
     "org.mozilla.firefox",
-    // Windows browser executables
     "chrome.exe",
     "msedge.exe",
     "firefox.exe",
@@ -1581,7 +1578,6 @@ mod tests {
             );
         }
 
-        // WeChat / Weixin on Windows requires 5-second sustained mic + output hold.
         for wechat_exe in ["WeChat.exe", "Weixin.exe"] {
             assert_eq!(classify_meeting_app(wechat_exe), Some(MeetingAppId::WeChat));
             let mut detector = MeetingDetector::default();
@@ -1604,7 +1600,6 @@ mod tests {
             ));
         }
 
-        // Windows browsers require duplex mic + output sustained >= 3s and stay isolated per browser.
         for browser_exe in ["chrome.exe", "msedge.exe", "firefox.exe"] {
             assert_eq!(classify_meeting_app(browser_exe), Some(MeetingAppId::Browser));
         }
@@ -1667,8 +1662,6 @@ mod tests {
         ];
         assert_eq!(blacklist.excluded_pids(&snaps), vec![2001, 2002, 2004]);
 
-        // Regression #10: Custom Windows full-path entries normalize to basename on storage
-        // so both bare exe names and full paths match identically.
         let custom = BlacklistConfig::new(
             false,
             [r"C:\Program Files\MyMedia\CustomPlayer.exe".to_owned()],
@@ -1722,7 +1715,6 @@ mod tests {
                 creation_time: Some(30),
             },
         );
-        // PID reuse case: parent creation_time (999) > child creation_time (50)
         table.insert(
             400,
             WindowsProcNode {
@@ -1740,21 +1732,18 @@ mod tests {
             },
         );
 
-        // WebView2 child of New Teams climbs to root ms-teams.exe (PID 200), stopping before explorer.exe.
         let (root_pid, root_exe, src) =
             resolve_windows_parent_attribution(202, "msedgewebview2.exe", &table);
         assert_eq!(root_pid, 200);
         assert_eq!(root_exe, "ms-teams.exe");
         assert_eq!(src, AttributionSource::ParentProcessChain);
 
-        // WebView2 directly under explorer.exe must NOT climb into explorer.exe.
         let (root_pid, root_exe, src) =
             resolve_windows_parent_attribution(300, "msedgewebview2.exe", &table);
         assert_eq!(root_pid, 300);
         assert_eq!(root_exe, "msedgewebview2.exe");
         assert_eq!(src, AttributionSource::ProcessNameFallback);
 
-        // PID reuse must stop climbing.
         let (root_pid, root_exe, src) =
             resolve_windows_parent_attribution(401, "msedgewebview2.exe", &table);
         assert_eq!(root_pid, 401);

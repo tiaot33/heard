@@ -122,9 +122,6 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for AgileActivationHandler_Im
     }
 }
 
-/// Activates a WASAPI Process Loopback `IAudioClient` via `ActivateAudioInterfaceAsync`
-/// with a bounded timeout (4s), heap-pinned activation parameters owned by the COM handler,
-/// and immediate release of `IActivateAudioInterfaceAsyncOperation` once `IAudioClient` is read.
 fn activate_process_loopback_iaudioclient(
     target_pid: u32,
     include_tree: bool,
@@ -134,8 +131,6 @@ fn activate_process_loopback_iaudioclient(
     let prop_ptr = blob.prop_ptr();
 
     let state = Arc::new((Mutex::new(false), Condvar::new()));
-    // Note: `windows-core` `#[implement(...)]` automatically implements `IAgileObject`, and
-    // storing `Arc<PinnedActivationBlob>` on the handler keeps `prop_ptr` valid until COM finishes.
     let callback: IActivateAudioInterfaceCompletionHandler =
         AgileActivationHandler::new(Arc::clone(&state), Arc::clone(&blob)).into();
 
@@ -205,7 +200,6 @@ struct NativePcmFormat {
     sample_rate: u32,
     channels: u16,
     bits_per_sample: u16,
-    valid_bits_per_sample: u16,
     sample_type: SampleType,
     bytes_per_frame: usize,
 }
@@ -217,7 +211,6 @@ impl NativePcmFormat {
             .context("unsupported WASAPI wave subformat")?;
         let channels = wf.get_nchannels();
         let bits_per_sample = wf.get_bitspersample();
-        let valid_bits_per_sample = wf.get_validbitspersample();
         let bytes_per_frame = wf.get_blockalign() as usize;
         if channels == 0 || bytes_per_frame == 0 {
             bail!("invalid WASAPI wave format: channels={channels}, blockalign={bytes_per_frame}");
@@ -226,7 +219,6 @@ impl NativePcmFormat {
             sample_rate: wf.get_samplespersec(),
             channels,
             bits_per_sample,
-            valid_bits_per_sample,
             sample_type,
             bytes_per_frame,
         })
@@ -255,7 +247,6 @@ impl NativePcmFormat {
             }
             (SampleType::Int, 32) if bytes.len() >= 4 => {
                 let raw = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                let _ = self.valid_bits_per_sample;
                 (raw as f64 / 2_147_483_648.0) as f32
             }
             _ => 0.0,
@@ -309,7 +300,6 @@ fn push_wasapi_packet_to_ring(
     let mut pushed = 0usize;
     let mut dropped = 0usize;
 
-    // Never allow pre-packet silence padding to consume space needed for the real audio packet.
     let bounded_pad = pad_silence_frames.min(producer.vacant_len().saturating_sub(frames));
     if bounded_pad > 0 {
         let (p, d) = push_zero_frames(bounded_pad, producer);
@@ -648,8 +638,6 @@ impl WindowsLoopbackCapture {
                 let _ = ready_tx.send(Ok(info));
 
                 let mut aligner = QpcTimelineAligner::new(pcm_fmt.sample_rate);
-                // Dynamic packet scratch buffer: never sized from `GetBufferSize()`, grows only
-                // to match actual `GetNextPacketSize()` packets.
                 let mut scratch_bytes: Vec<u8> = Vec::with_capacity(pcm_fmt.bytes_per_frame * 2048);
 
                 'capture: while !stop_bg.load(Ordering::Acquire) {
@@ -974,9 +962,6 @@ impl WindowsMicCapture {
                 let mut producer = producer;
                 let init = (|| -> Result<(AudioClient, wasapi::Handle, wasapi::AudioCaptureClient, NativePcmFormat, MicInitSuccess)> {
                     ensure_com_initialized()?;
-                    // When no specific meeting capture endpoint is requested, prefer Windows
-                    // automatic stream routing (`new_default_device_client`) so default device
-                    // switches keep capturing seamlessly; fall back to `DeviceEnumerator` if needed.
                     let (mut client, dev_id, dev_name) = match preferred_endpoint_id.as_deref() {
                         None => match AudioClient::new_default_device_client(Direction::Capture) {
                             Ok(auto_client) => (

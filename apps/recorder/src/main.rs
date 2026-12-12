@@ -107,7 +107,6 @@ struct DaemonOptions {
     sample_rate: u32,
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     drift_compensation: bool,
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
     watchdog_config: WatchdogConfig,
     extra_exclude_apps: Vec<String>,
     no_default_blacklist: bool,
@@ -3105,7 +3104,6 @@ mod windows_platform {
             state_machine: &mut StateMachine,
             stop_requested: &Arc<AtomicBool>,
         ) -> Result<()> {
-            // 1. Recover invalidated microphone or follow active meeting capture device (Auto-Follow-Mic).
             let mic_invalidated = self
                 .mic_capture
                 .as_ref()
@@ -3134,7 +3132,6 @@ mod windows_platform {
                 );
             }
 
-            // 2. Recover invalidated loopback or hot-update excluded PID / render endpoint.
             let desired_excluded_pid = select_process_loopback_excluded_pid(
                 &summary.snapshots,
                 blacklist,
@@ -3216,7 +3213,6 @@ mod windows_platform {
         ) -> Result<()> {
             self.sync_streams(now, summary, blacklist, state_machine, stop_requested)?;
 
-            // Never evaluate Process->Device fallback or extreme-conflict alerts during idle StandbyPreRoll.
             if state_machine.state() == RecorderState::StandbyPreRoll {
                 let _ = self.mic_metrics.take_activity_levels();
                 let _ = self.loopback_metrics.take_activity_levels();

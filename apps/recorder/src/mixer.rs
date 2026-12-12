@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 const READ_CHUNK_LEN: usize = 2048;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const CONTROL_CHANNEL_CAPACITY: usize = 256;
-const DEFAULT_MAX_SKEW_MS: u32 = 100;
+pub(crate) const DEFAULT_MAX_SKEW_MS: u32 = 100;
 const DEFAULT_WALL_CLOCK_LAG_THRESHOLD: Duration = Duration::from_millis(500);
 const DEFAULT_SLEEP_JUMP_THRESHOLD: Duration = Duration::from_secs(5);
 const MAX_RIFF_PCM_FRAMES: u64 = (u32::MAX as u64 - 36) / 4;

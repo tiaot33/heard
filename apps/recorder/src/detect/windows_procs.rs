@@ -439,7 +439,6 @@ fn scan_endpoints_for_flow(
                 continue;
             };
 
-            // Skip system sounds pseudo-session (PID 0).
             // CRITICAL: `IsSystemSoundsSession()` returns `S_OK` (0) if it IS system sounds and
             // `S_FALSE` (1) for normal application sessions. Both `S_OK` and `S_FALSE` have
             // `HRESULT::is_ok() == true`, so we MUST compare exact equality against `S_OK`.

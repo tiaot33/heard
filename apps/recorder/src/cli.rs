@@ -1529,8 +1529,6 @@ mod windows_pipe_ipc {
         Ok(OwnedLocalMem(sd.0))
     }
 
-    /// Verifies that an opened named pipe handle is owned by the current process user SID
-    /// before sending any sensitive IPC payload (e.g. `auth_token`).
     fn verify_pipe_owned_by_current_user(handle: HANDLE) -> Result<()> {
         let current_user = CurrentUserTokenInfo::query()?;
         let mut owner_sid = PSID::default();
@@ -1999,8 +1997,6 @@ mod windows_pipe_ipc {
                         };
                         let prev = active_clients.fetch_add(1, Ordering::AcqRel);
                         if prev >= MAX_CONCURRENT_IPC_CLIENTS {
-                            // Never block the accept thread writing to a potentially stalled client;
-                            // dropping `server_pipe` disconnects immediately so shutdown stays responsive.
                             active_clients.fetch_sub(1, Ordering::AcqRel);
                             drop(server_pipe);
                             continue;
@@ -2098,8 +2094,6 @@ mod windows_pipe_ipc {
             }
         };
 
-        // Verify the pipe server belongs to the current Windows user before transmitting any
-        // credentials (such as `auth_token`) or control commands.
         verify_pipe_owned_by_current_user(handle.raw())?;
 
         write_pipe_all_bounded(handle.raw(), &payload, deadline)

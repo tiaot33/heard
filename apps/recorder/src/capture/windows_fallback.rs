@@ -8,17 +8,15 @@ pub const HNS_PER_MILLIS: u64 = 10_000;
 
 pub const DEFAULT_PROCESS_SILENCE_THRESHOLD: Duration = Duration::from_secs(3);
 pub const DEFAULT_EXTREME_CONFLICT_THRESHOLD: Duration = Duration::from_secs(5);
-pub const DEFAULT_SILENCE_RMS_THRESHOLD: f32 = 0.001; // -60 dBFS
+pub const DEFAULT_SILENCE_RMS_THRESHOLD: f32 = 0.001;
 pub const DEFAULT_MIC_ACTIVE_PEAK: f32 = 0.01;
 pub const DEFAULT_MIC_ACTIVE_RMS: f32 = 0.003;
 pub const DEFAULT_MIC_ACTIVITY_GRACE: Duration = Duration::from_millis(500);
 pub const DEFAULT_RENDER_ENDPOINT_PEAK_THRESHOLD: f32 = 0.01;
 
 pub const DEFAULT_QPC_JITTER_TOLERANCE_MS: u32 = 20;
-/// Strictly below `AudioMixer`'s `DEFAULT_MAX_SKEW_MS` (100 ms) so sub-skew packet jitter is
-/// absorbed locally while >100 ms single-track stalls and >500 ms wall-clock gaps remain owned
-/// exclusively by `AudioMixer` (preventing double zero-padding and ring buffer overflows).
 pub const DEFAULT_QPC_MAX_PAD_GAP_MS: u32 = 80;
+const _: () = assert!(DEFAULT_QPC_MAX_PAD_GAP_MS < crate::mixer::DEFAULT_MAX_SKEW_MS);
 
 pub const EXTREME_CONFLICT_WARNING_GUIDANCE: &str = "Both Windows Process Loopback and Device Loopback produced silence while a meeting/microphone was active (likely AudioCategory_Communications stream combined with Bluetooth HFP Bypass). Switch to the web meeting client (Chrome/Edge) or use a wired/USB headset to capture remote audio.";
 
@@ -240,8 +238,6 @@ impl WindowsLoopbackFallbackMachine {
             obs.now.saturating_duration_since(at) <= self.config.mic_activity_grace
         });
 
-        // Suppress global render endpoint peak when a blacklisted entertainment process is rendering,
-        // so excluded background music (e.g. Spotify) cannot falsely trigger a Device Loopback downgrade.
         let endpoint_meter_active = !obs.blacklisted_output_active
             && obs.render_endpoint_peak.is_finite()
             && obs.render_endpoint_peak >= self.config.render_endpoint_peak_threshold;
@@ -266,15 +262,11 @@ impl WindowsLoopbackFallbackMachine {
                     return FallbackDecision::Stay;
                 }
 
-                // Once Process Loopback has delivered real audible remote speech in this session,
-                // normal conversational pauses or local monologues must never downgrade it.
                 if self.proven_audible_in_process_mode {
                     self.process_silent_since = None;
                     return FallbackDecision::Stay;
                 }
 
-                // Only remote-output signals (never local mic monologue alone) indicate that
-                // Process Loopback should be hearing audio.
                 let remote_activity_expected =
                     obs.meeting_render_session_active || endpoint_meter_active;
                 if !remote_activity_expected {
@@ -627,7 +619,6 @@ mod tests {
             WindowsLoopbackMode::ProcessLoopback,
         );
 
-        // Idle silence without active meeting render session must not trigger fallback.
         for sec in 0..10 {
             assert_eq!(
                 sm.observe(obs_at(t0 + Duration::from_secs(sec), 0.0, 0.0005, false, false)),
@@ -635,8 +626,6 @@ mod tests {
             );
         }
 
-        // Active meeting render session (even with render_endpoint_peak == 0.0 due to Win11 BT HFP)
-        // + Process Loopback silence (< -60 dBFS) for 3 seconds triggers Device Loopback fallback.
         let active_start = t0 + Duration::from_secs(11);
         assert_eq!(
             sm.observe(obs_at(active_start, 0.0001, 0.0, true, false)),
@@ -674,7 +663,6 @@ mod tests {
             WindowsLoopbackMode::ProcessLoopback,
         );
 
-        // Regression #3a: 10s local user monologue without remote activity must NOT downgrade.
         for sec in 0..10 {
             assert_eq!(
                 sm.observe(obs_at(t0 + Duration::from_secs(sec), 0.0, 0.25, false, false)),
@@ -682,8 +670,6 @@ mod tests {
             );
         }
 
-        // Regression #3b: Blacklisted entertainment app (Spotify) raising global endpoint peak
-        // while Process Loopback correctly excludes it must NOT trigger a downgrade.
         for sec in 11..20 {
             let obs = FallbackObservation {
                 now: t0 + Duration::from_secs(sec),
@@ -698,8 +684,6 @@ mod tests {
             assert_eq!(sm.observe(obs), FallbackDecision::Stay);
         }
 
-        // Regression #3c: Once Process Loopback delivers real audible audio (>= -60 dBFS),
-        // it is proven non-Communications; subsequent 10s conversational pauses must NOT downgrade.
         let t_audio = t0 + Duration::from_secs(21);
         assert_eq!(
             sm.observe(obs_at(t_audio, 0.04, 0.0, true, false)),
@@ -715,8 +699,6 @@ mod tests {
         }
         assert_eq!(sm.mode(), WindowsLoopbackMode::ProcessLoopback);
 
-        // Even after proven audible (e.g. Teams ringtone on AudioCategory_Other), explicit
-        // static AudioCategory_Communications app hit still switches immediately.
         assert_eq!(
             sm.observe(obs_at(t0 + Duration::from_secs(36), 0.0, 0.0, true, true)),
             FallbackDecision::SwitchToDeviceLoopback {
@@ -842,8 +824,6 @@ mod tests {
         let t0 = 1_000_000_000u64;
 
         assert_eq!(aligner.align_packet(t0, 480), QpcAlignAction::Aligned);
-        // Sub-skew 50ms dropout (packet arrives at t0 + 60ms = 600_000 HNS):
-        // Lag = 50ms = 2,400 frames @ 48 kHz (strictly < AudioMixer's 100ms skew threshold).
         assert_eq!(
             aligner.align_packet(t0 + 600_000, 480),
             QpcAlignAction::PadSilence {
@@ -854,14 +834,11 @@ mod tests {
         assert_eq!(aligner.total_padded_frames(), 2_400);
         assert_eq!(aligner.emitted_frames_since_anchor(), 480 + 2_400 + 480);
 
-        // Following packet 10ms later is immediately aligned again.
         assert_eq!(
             aligner.align_packet(t0 + 700_000, 480),
             QpcAlignAction::Aligned
         );
 
-        // > 80ms gap (e.g. 250ms stall already zero-filled in real time by AudioMixer) MUST
-        // re-anchor instead of padding a duplicate burst into the ring buffer.
         assert_eq!(
             aligner.align_packet(t0 + 3_200_000, 480),
             QpcAlignAction::Reanchored {
@@ -875,7 +852,6 @@ mod tests {
     fn qpc_aligner_handles_timestamp_error_zero_non_monotonic_and_u64_wrap() {
         let mut aligner = QpcTimelineAligner::new(48_000);
 
-        // AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR re-anchors without bogus padding even if qpc jumps.
         assert_eq!(
             aligner.align_packet_checked(1_000_000_000, 480, false),
             QpcAlignAction::Aligned
@@ -888,7 +864,6 @@ mod tests {
         );
         assert_eq!(aligner.total_padded_frames(), 0);
 
-        // Invalid zero QPC timestamp re-anchors cleanly.
         assert_eq!(
             aligner.align_packet(0, 480),
             QpcAlignAction::Reanchored {
@@ -896,14 +871,12 @@ mod tests {
             }
         );
 
-        // Anchor near u64::MAX and verify seamless wrap-around past 0.
         let near_max = u64::MAX - 50_000;
         assert_eq!(aligner.align_packet(near_max, 480), QpcAlignAction::Aligned);
         let wrapped = near_max.wrapping_add(100_000);
         assert!(wrapped < 100_000);
         assert_eq!(aligner.align_packet(wrapped, 480), QpcAlignAction::Aligned);
 
-        // 50ms gap across wrap pads exact 2,400 frames.
         let wrapped_gap = wrapped.wrapping_add(600_000);
         assert_eq!(
             aligner.align_packet(wrapped_gap, 480),
@@ -913,7 +886,6 @@ mod tests {
             }
         );
 
-        // Backward (non-monotonic) QPC timestamp re-anchors without panicking.
         let backward = wrapped_gap.wrapping_sub(500_000);
         assert_eq!(
             aligner.align_packet(backward, 480),
@@ -922,7 +894,6 @@ mod tests {
             }
         );
 
-        // Sleep jump re-anchors instead of padding.
         let after_sleep = backward.wrapping_add(80_000_000);
         assert_eq!(
             aligner.align_packet(after_sleep, 480),
