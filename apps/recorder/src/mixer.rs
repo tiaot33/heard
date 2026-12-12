@@ -1,5 +1,6 @@
 use crate::capture::SampleConsumer;
 use crate::capture::resampler::{MonoResampler, sanitize_sample};
+use crate::chunker::{ChunkedSessionConfig, ChunkedSessionWriter, SealedSession};
 use crate::preroll::PreRollBuffer;
 use anyhow::{Context, Result};
 use hound::{SampleFormat, WavSpec, WavWriter};
@@ -9,7 +10,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -47,7 +48,7 @@ impl MixerConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct MixerStats {
     pub frames_written: u64,
     pub preroll_frames_flushed: u64,
@@ -58,6 +59,13 @@ pub struct MixerStats {
     pub sys_zero_filled_frames: u64,
     pub wall_clock_zero_filled_frames: u64,
     pub wall_clock_reanchors: u64,
+    pub sealed_session: Option<SealedSession>,
+}
+
+#[derive(Debug, Clone)]
+pub enum RecordingTarget {
+    SingleFile(PathBuf),
+    Chunked(ChunkedSessionConfig),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -282,7 +290,7 @@ enum MixerControlMsg {
         input_rate_hz: f64,
     },
     PromoteToRecording {
-        output_path: PathBuf,
+        target: RecordingTarget,
         cancel_flag: Option<Arc<AtomicBool>>,
         ack: SyncSender<Result<Option<u64>>>,
     },
@@ -290,6 +298,7 @@ enum MixerControlMsg {
 
 pub struct AudioMixerHandle {
     stop_flag: Arc<AtomicBool>,
+    frames_written_live: Arc<AtomicU64>,
     ctrl_tx: SyncSender<MixerControlMsg>,
     join_handle: Option<JoinHandle<Result<MixerStats>>>,
 }
@@ -304,7 +313,24 @@ impl AudioMixerHandle {
     ) -> Result<Self> {
         let writer = create_wav_writer(&output_path, config.target_sample_rate)?;
         Self::spawn_with_sink(
-            MixerSink::Recording(writer),
+            MixerSink::Recording(RecordingSink::SingleFile(writer)),
+            config,
+            mic_rx,
+            sys_rx,
+            capture_armed,
+        )
+    }
+
+    pub fn spawn_chunked(
+        session_config: ChunkedSessionConfig,
+        config: MixerConfig,
+        mic_rx: SampleConsumer,
+        sys_rx: SampleConsumer,
+        capture_armed: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let writer = ChunkedSessionWriter::create(session_config)?;
+        Self::spawn_with_sink(
+            MixerSink::Recording(RecordingSink::Chunked(Box::new(writer))),
             config,
             mic_rx,
             sys_rx,
@@ -343,33 +369,40 @@ impl AudioMixerHandle {
     ) -> Result<Self> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_thread = Arc::clone(&stop_flag);
+        let frames_written_live = Arc::new(AtomicU64::new(0));
+        let frames_written_thread = Arc::clone(&frames_written_live);
         let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(CONTROL_CHANNEL_CAPACITY);
 
         let join_handle = thread::Builder::new()
             .name("heard-mixer-writer".to_owned())
             .spawn(move || {
-                run_mixer_loop(
-                    sink,
+                let ctx = MixerLoopContext {
                     config,
-                    mic_rx,
-                    sys_rx,
-                    &capture_armed,
+                    capture_armed: &capture_armed,
                     ctrl_rx,
-                    &stop_flag_thread,
-                )
+                    stop_flag: &stop_flag_thread,
+                    frames_written_live: Some(&frames_written_thread),
+                    max_frames: MAX_RIFF_PCM_FRAMES,
+                };
+                run_mixer_loop_with_context(sink, mic_rx, sys_rx, ctx)
             })
             .context("failed to spawn AudioMixerWriter thread")?;
 
         Ok(Self {
             stop_flag,
+            frames_written_live,
             ctrl_tx,
             join_handle: Some(join_handle),
         })
     }
 
-    pub fn promote_to_recording_cancellable(
+    pub fn frames_written(&self) -> u64 {
+        self.frames_written_live.load(Ordering::Relaxed)
+    }
+
+    pub fn promote_to_target_cancellable(
         &self,
-        output_path: PathBuf,
+        target: RecordingTarget,
         cancel_flag: Arc<AtomicBool>,
     ) -> Result<Option<u64>> {
         if cancel_flag.load(Ordering::Acquire) || self.stop_flag.load(Ordering::Acquire) {
@@ -378,7 +411,7 @@ impl AudioMixerHandle {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         self.ctrl_tx
             .send(MixerControlMsg::PromoteToRecording {
-                output_path,
+                target,
                 cancel_flag: Some(cancel_flag),
                 ack: ack_tx,
             })
@@ -388,12 +421,28 @@ impl AudioMixerHandle {
             .map_err(|_| anyhow::anyhow!("mixer thread exited before acknowledging promotion"))?
     }
 
+    pub fn promote_to_recording_cancellable(
+        &self,
+        output_path: PathBuf,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<Option<u64>> {
+        self.promote_to_target_cancellable(RecordingTarget::SingleFile(output_path), cancel_flag)
+    }
+
+    pub fn promote_to_chunked_cancellable(
+        &self,
+        session_config: ChunkedSessionConfig,
+        cancel_flag: Arc<AtomicBool>,
+    ) -> Result<Option<u64>> {
+        self.promote_to_target_cancellable(RecordingTarget::Chunked(session_config), cancel_flag)
+    }
+
     #[cfg(test)]
     pub fn promote_to_recording(&self, output_path: PathBuf) -> Result<u64> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         self.ctrl_tx
             .send(MixerControlMsg::PromoteToRecording {
-                output_path,
+                target: RecordingTarget::SingleFile(output_path),
                 cancel_flag: None,
                 ack: ack_tx,
             })
@@ -470,17 +519,52 @@ fn create_wav_writer(path: &Path, sample_rate: u32) -> Result<WavWriter<BufWrite
         .with_context(|| format!("failed to create WAV file {}", path.display()))
 }
 
-enum MixerSink {
-    Standby(PreRollBuffer),
-    Recording(WavWriter<BufWriter<File>>),
+enum RecordingSink {
+    SingleFile(WavWriter<BufWriter<File>>),
+    Chunked(Box<ChunkedSessionWriter>),
 }
 
-struct MixerState {
+impl RecordingSink {
+    fn from_target(target: RecordingTarget, sample_rate: u32) -> Result<Self> {
+        match target {
+            RecordingTarget::SingleFile(path) => {
+                Ok(Self::SingleFile(create_wav_writer(&path, sample_rate)?))
+            }
+            RecordingTarget::Chunked(mut cfg) => {
+                cfg.sample_rate_hz = sample_rate;
+                Ok(Self::Chunked(Box::new(ChunkedSessionWriter::create(cfg)?)))
+            }
+        }
+    }
+
+    fn write_stereo_frame(&mut self, left_i16: i16, right_i16: i16) -> Result<()> {
+        match self {
+            Self::SingleFile(writer) => {
+                writer
+                    .write_sample(left_i16)
+                    .context("failed to write left (mic) sample")?;
+                writer
+                    .write_sample(right_i16)
+                    .context("failed to write right (sys) sample")?;
+                Ok(())
+            }
+            Self::Chunked(chunker) => chunker.write_frame(left_i16, right_i16),
+        }
+    }
+}
+
+enum MixerSink {
+    Standby(PreRollBuffer),
+    Recording(RecordingSink),
+}
+
+struct MixerState<'a> {
     sink: MixerSink,
     mic_pending: VecDeque<f32>,
     sys_pending: VecDeque<f32>,
     timeline_frames: u64,
     frames_written: u64,
+    frames_written_live: Option<&'a AtomicU64>,
     preroll_frames_flushed: u64,
     max_frames: u64,
     mic_sum_sq: f64,
@@ -489,14 +573,20 @@ struct MixerState {
     sys_zero_filled_frames: u64,
 }
 
-impl MixerState {
-    fn new(sink: MixerSink, max_skew_frames: usize, max_frames: u64) -> Self {
+impl<'a> MixerState<'a> {
+    fn new(
+        sink: MixerSink,
+        max_skew_frames: usize,
+        max_frames: u64,
+        frames_written_live: Option<&'a AtomicU64>,
+    ) -> Self {
         Self {
             sink,
             mic_pending: VecDeque::with_capacity(max_skew_frames * 2),
             sys_pending: VecDeque::with_capacity(max_skew_frames * 2),
             timeline_frames: 0,
             frames_written: 0,
+            frames_written_live,
             preroll_frames_flushed: 0,
             max_frames,
             mic_sum_sq: 0.0,
@@ -506,9 +596,15 @@ impl MixerState {
         }
     }
 
+    fn publish_live_frames(&self) {
+        if let Some(counter) = self.frames_written_live {
+            counter.store(self.frames_written, Ordering::Relaxed);
+        }
+    }
+
     fn promote_to_recording(
         &mut self,
-        output_path: &Path,
+        target: RecordingTarget,
         target_sample_rate: u32,
     ) -> Result<u64> {
         let MixerSink::Standby(ref mut preroll) = self.sink else {
@@ -516,7 +612,7 @@ impl MixerState {
         };
 
         let buffered_frames = preroll.frame_count();
-        let mut writer = create_wav_writer(output_path, target_sample_rate)?;
+        let mut writer = RecordingSink::from_target(target, target_sample_rate)?;
         let mut flushed = 0u64;
         let max_frames = self.max_frames;
         let frames_written = &mut self.frames_written;
@@ -530,11 +626,8 @@ impl MixerState {
                 anyhow::bail!("WAV 4 GiB RIFF size limit reached");
             }
             writer
-                .write_sample(left_i16)
-                .context("failed to write pre-roll left (mic) sample")?;
-            writer
-                .write_sample(right_i16)
-                .context("failed to write pre-roll right (sys) sample")?;
+                .write_stereo_frame(left_i16, right_i16)
+                .context("failed to write pre-roll stereo frame")?;
             let lf = f64::from(left_i16) / 32768.0;
             let rf = f64::from(right_i16) / 32768.0;
             *mic_sum_sq += lf * lf;
@@ -553,6 +646,7 @@ impl MixerState {
 
         self.preroll_frames_flushed = flushed;
         self.sink = MixerSink::Recording(writer);
+        self.publish_live_frames();
         Ok(flushed)
     }
 
@@ -588,17 +682,13 @@ impl MixerState {
                     }
                     self.mic_sum_sq += f64::from(left_clamped) * f64::from(left_clamped);
                     self.sys_sum_sq += f64::from(right_clamped) * f64::from(right_clamped);
-                    writer
-                        .write_sample(left_i16)
-                        .context("failed to write left (mic) sample")?;
-                    writer
-                        .write_sample(right_i16)
-                        .context("failed to write right (sys) sample")?;
+                    writer.write_stereo_frame(left_i16, right_i16)?;
                     self.frames_written += 1;
                 }
             }
             self.timeline_frames += 1;
         }
+        self.publish_live_frames();
         Ok(())
     }
 
@@ -615,17 +705,13 @@ impl MixerState {
                     }
                     self.mic_zero_filled_frames += 1;
                     self.sys_zero_filled_frames += 1;
-                    writer
-                        .write_sample(0i16)
-                        .context("failed to write left (mic) silence sample")?;
-                    writer
-                        .write_sample(0i16)
-                        .context("failed to write right (sys) silence sample")?;
+                    writer.write_stereo_frame(0i16, 0i16)?;
                     self.frames_written += 1;
                     self.timeline_frames += 1;
                 }
             }
         }
+        self.publish_live_frames();
         Ok(())
     }
 
@@ -635,7 +721,7 @@ impl MixerState {
         wall_clock_reanchors: u64,
     ) -> Result<MixerStats> {
         match self.sink {
-            MixerSink::Recording(writer) => {
+            MixerSink::Recording(RecordingSink::SingleFile(writer)) => {
                 writer
                     .finalize()
                     .context("failed to finalize stereo WAV header")?;
@@ -649,6 +735,25 @@ impl MixerState {
                     sys_zero_filled_frames: self.sys_zero_filled_frames,
                     wall_clock_zero_filled_frames,
                     wall_clock_reanchors,
+                    sealed_session: None,
+                })
+            }
+            MixerSink::Recording(RecordingSink::Chunked(chunker)) => {
+                let sealed = chunker
+                    .finish_and_seal()
+                    .context("failed to seal chunked recording session")?;
+                let wav_created = sealed.is_some();
+                Ok(MixerStats {
+                    frames_written: self.frames_written,
+                    preroll_frames_flushed: self.preroll_frames_flushed,
+                    wav_created,
+                    mic_rms_db: compute_rms_db(self.mic_sum_sq, self.frames_written),
+                    sys_rms_db: compute_rms_db(self.sys_sum_sq, self.frames_written),
+                    mic_zero_filled_frames: self.mic_zero_filled_frames,
+                    sys_zero_filled_frames: self.sys_zero_filled_frames,
+                    wall_clock_zero_filled_frames,
+                    wall_clock_reanchors,
+                    sealed_session: sealed,
                 })
             }
             MixerSink::Standby(mut preroll) => {
@@ -663,14 +768,21 @@ impl MixerState {
                     sys_zero_filled_frames: 0,
                     wall_clock_zero_filled_frames: 0,
                     wall_clock_reanchors,
+                    sealed_session: None,
                 })
             }
         }
     }
 
     fn finalize_best_effort(self) {
-        if let MixerSink::Recording(writer) = self.sink {
-            let _ = writer.finalize();
+        match self.sink {
+            MixerSink::Recording(RecordingSink::SingleFile(writer)) => {
+                let _ = writer.finalize();
+            }
+            MixerSink::Recording(RecordingSink::Chunked(chunker)) => {
+                chunker.finalize_best_effort();
+            }
+            MixerSink::Standby(_) => {}
         }
     }
 }
@@ -833,26 +945,8 @@ struct MixerLoopContext<'a> {
     capture_armed: &'a AtomicBool,
     ctrl_rx: Receiver<MixerControlMsg>,
     stop_flag: &'a AtomicBool,
+    frames_written_live: Option<&'a AtomicU64>,
     max_frames: u64,
-}
-
-fn run_mixer_loop(
-    sink: MixerSink,
-    config: MixerConfig,
-    mic_rx: SampleConsumer,
-    sys_rx: SampleConsumer,
-    capture_armed: &AtomicBool,
-    ctrl_rx: Receiver<MixerControlMsg>,
-    stop_flag: &AtomicBool,
-) -> Result<MixerStats> {
-    let ctx = MixerLoopContext {
-        config,
-        capture_armed,
-        ctrl_rx,
-        stop_flag,
-        max_frames: MAX_RIFF_PCM_FRAMES,
-    };
-    run_mixer_loop_with_context(sink, mic_rx, sys_rx, ctx)
 }
 
 fn run_mixer_loop_with_context(
@@ -870,7 +964,12 @@ fn run_mixer_loop_with_context(
         MonoResampler::new(f64::from(config.mic_sample_rate), f64::from(config.target_sample_rate))?;
     let mut sys = SysStreamState::new(sys_rx, config.sys_sample_rate, config.target_sample_rate)?;
     let mut mic_buf = [0.0f32; READ_CHUNK_LEN];
-    let mut state = MixerState::new(sink, config.max_skew_frames, max_frames);
+    let mut state = MixerState::new(
+        sink,
+        config.max_skew_frames,
+        max_frames,
+        ctx.frames_written_live,
+    );
     let mut wall_clock = WallClockAligner::new(
         config.target_sample_rate,
         config.wall_clock_lag_threshold,
@@ -1002,7 +1101,7 @@ fn run_mixer_loop_with_context(
                     }
                     MixerControlMsg::PromoteToRecording { .. } => {
                         let Some(MixerControlMsg::PromoteToRecording {
-                            output_path,
+                            target,
                             cancel_flag,
                             ack,
                         }) = pending_ctrl.pop_front()
@@ -1043,8 +1142,7 @@ fn run_mixer_loop_with_context(
                             continue;
                         }
 
-                        let res =
-                            state.promote_to_recording(&output_path, config.target_sample_rate);
+                        let res = state.promote_to_recording(target, config.target_sample_rate);
                         match res {
                             Ok(flushed) => {
                                 wall_clock.reset_for_recording(Instant::now(), state.timeline_frames);
@@ -1560,7 +1658,7 @@ mod tests {
         let (_ctrl_tx, ctrl_rx) = mpsc::sync_channel(CONTROL_CHANNEL_CAPACITY);
         let stop_flag = AtomicBool::new(true);
         let err = run_mixer_loop_with_context(
-            MixerSink::Recording(writer),
+            MixerSink::Recording(RecordingSink::SingleFile(writer)),
             mic_rx,
             sys_rx,
             MixerLoopContext {
@@ -1568,6 +1666,7 @@ mod tests {
                 capture_armed: &armed,
                 ctrl_rx,
                 stop_flag: &stop_flag,
+                frames_written_live: None,
                 max_frames: 100,
             },
         )
@@ -1651,7 +1750,7 @@ mod tests {
         let stop_flag = AtomicBool::new(true);
 
         let stats = run_mixer_loop_with_context(
-            MixerSink::Recording(writer),
+            MixerSink::Recording(RecordingSink::SingleFile(writer)),
             mic_rx,
             sys_rx,
             MixerLoopContext {
@@ -1659,6 +1758,7 @@ mod tests {
                 capture_armed: &armed,
                 ctrl_rx,
                 stop_flag: &stop_flag,
+                frames_written_live: None,
                 max_frames: MAX_RIFF_PCM_FRAMES,
             },
         )
@@ -1988,7 +2088,7 @@ mod tests {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         ctrl_tx
             .send(MixerControlMsg::PromoteToRecording {
-                output_path: path2.clone(),
+                target: RecordingTarget::SingleFile(path2.clone()),
                 cancel_flag: Some(Arc::new(AtomicBool::new(true))),
                 ack: ack_tx,
             })
@@ -2003,6 +2103,7 @@ mod tests {
                 capture_armed: &armed,
                 ctrl_rx,
                 stop_flag: &stop_flag,
+                frames_written_live: None,
                 max_frames: MAX_RIFF_PCM_FRAMES,
             },
         )
@@ -2144,5 +2245,59 @@ mod tests {
         assert_eq!(stats.sys_zero_filled_frames, 8_000);
         assert!(left.iter().any(|&s| s.abs() > 8_000));
         assert!(right.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn chunked_mixer_rotates_multi_minute_sine_with_zero_boundary_discontinuity() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "heard-mixer-chunked-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let sr = 8_000u32;
+        let chunk_secs = 1u32;
+        let total_frames = (sr as usize) * 4 + 321; // 4+ seconds -> 5 chunks (4 rotations)
+        let mic_tone = sine_wave(440.0, sr, total_frames, 0.5);
+        let sys_tone = sine_wave(880.0, sr, total_frames, 0.4);
+
+        let (mut mic_tx, mic_rx) = create_ring_buffer(65_536);
+        let (mut sys_tx, sys_rx) = create_ring_buffer(65_536);
+        let armed = Arc::new(AtomicBool::new(true));
+        let mut cfg = MixerConfig::new(sr, sr, sr);
+        cfg.wall_clock_lag_threshold = Duration::from_secs(60);
+
+        let session_cfg = ChunkedSessionConfig::new(data_dir.clone(), "feishu", sr, chunk_secs);
+        let handle =
+            AudioMixerHandle::spawn_chunked(session_cfg, cfg, mic_rx, sys_rx, armed).unwrap();
+
+        let mut offset = 0usize;
+        while offset < total_frames {
+            let end = (offset + 1_024).min(total_frames);
+            while mic_tx.push_slice(&mic_tone[offset..end]) < (end - offset) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            while sys_tx.push_slice(&sys_tone[offset..end]) < (end - offset) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            offset = end;
+        }
+
+        let stats = handle.stop_and_join().unwrap();
+        let sealed = stats.sealed_session.expect("expected sealed session");
+        assert_eq!(stats.frames_written, total_frames as u64);
+        assert_eq!(sealed.frames_written, total_frames as u64);
+        assert_eq!(sealed.chunks_merged, 5);
+
+        let (_spec, left, right) = read_stereo_wav(&sealed.audio_path);
+        assert_eq!(left.len(), total_frames);
+        assert_eq!(right.len(), total_frames);
+        for i in 0..total_frames {
+            assert_eq!(left[i], f32_to_i16(mic_tone[i]), "left mismatch at {i}");
+            assert_eq!(right[i], f32_to_i16(sys_tone[i]), "right mismatch at {i}");
+        }
+
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

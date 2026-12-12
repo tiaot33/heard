@@ -1,25 +1,35 @@
 mod capture;
+mod chunker;
+mod cli;
 mod detect;
+mod meta;
 mod mixer;
+mod outbox;
 mod preroll;
 mod state;
+mod uploader;
 
 use anyhow::{Context, Result};
-use capture::watchdog::{
-    DEFAULT_DEBOUNCE_DURATION, DEFAULT_STALL_TIMEOUT, DEFAULT_ZERO_TIMEOUT, WatchdogConfig,
-};
+use capture::watchdog::WatchdogConfig;
 use capture::{create_ring_buffer, mic};
-use clap::{ArgAction, Parser, Subcommand};
+use chunker::{ChunkedSessionConfig, DEFAULT_CHUNK_SECS, recover_incomplete_sessions};
+use clap::Parser;
+use cli::{
+    Cli, Commands, ControlRequest, ControlResponse, RecorderConfig, RecorderStatus,
+    ResolvedRuntimeArgs,
+};
 use detect::DEFAULT_HAL_DEBOUNCE;
-use detect::rules::{BlacklistConfig, DEFAULT_END_GRACE_PERIOD, DetectorConfig};
+use detect::rules::{BlacklistConfig, DetectorConfig};
 use mixer::{AudioMixerHandle, MixerConfig};
-use preroll::DEFAULT_PREROLL_SECS;
+use outbox::Outbox;
 use state::{RecorderState, StateMachine};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+use uploader::{Uploader, UploaderConfig};
 
 const RING_BUFFER_CAPACITY: usize = 192_000;
 const MIN_SAMPLE_RATE_HZ: u32 = 8_000;
@@ -38,80 +48,8 @@ const HFP_NOMINAL_RATE_THRESHOLD_HZ: f64 = 24_000.0;
 const EXCLUSION_RETRY_BASE: Duration = Duration::from_millis(500);
 #[cfg(target_os = "macos")]
 const EXCLUSION_RETRY_MAX: Duration = Duration::from_secs(4);
-
-#[derive(Debug, Parser)]
-#[command(
-    name = "heard-recorder",
-    version,
-    about = "Minimal dual-track desktop meeting audio recorder for heard"
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Commands,
-}
-
-#[derive(Debug, Subcommand)]
-enum Commands {
-    /// List default and available input/output audio devices.
-    Devices,
-    /// Inspect attributed CoreAudio processes, blacklist matches, and meeting detector scores (zero TCC).
-    Detect {
-        /// Continuously watch CoreAudio HAL process events until SIGINT/SIGTERM.
-        #[arg(long, default_value_t = false)]
-        watch: bool,
-        /// HAL callback storm debounce window in milliseconds (clamped to 50..=300 ms).
-        #[arg(long, default_value_t = DEFAULT_HAL_DEBOUNCE.as_millis() as u64)]
-        debounce_ms: u64,
-        /// Additional bundle IDs to exclude via entertainment blacklist (repeatable).
-        #[arg(long = "exclude-app")]
-        exclude_apps: Vec<String>,
-        /// Disable the built-in entertainment app blacklist.
-        #[arg(long, default_value_t = false)]
-        no_default_blacklist: bool,
-        /// Seconds of silence after meeting audio stops before emitting MeetingEnded.
-        #[arg(long, default_value_t = DEFAULT_END_GRACE_PERIOD.as_secs_f64())]
-        end_grace_secs: f64,
-    },
-    /// Record dual-track stereo WAV (left = local mic, right = remote system audio).
-    Record {
-        /// Output WAV file path.
-        #[arg(short, long)]
-        output: PathBuf,
-        /// Optional recording duration in seconds (omit to record until SIGINT/SIGTERM or meeting end).
-        #[arg(short, long)]
-        duration: Option<f64>,
-        /// Target WAV output sample rate in Hz.
-        #[arg(long, default_value_t = 48_000)]
-        sample_rate: u32,
-        /// Enable or disable CoreAudio kAudioSubTapDriftCompensationKey (default: false).
-        #[arg(long, default_value_t = false, action = ArgAction::Set)]
-        drift_compensation: bool,
-        /// Seconds without Tap callbacks before triggering Watchdog debounce.
-        #[arg(long, default_value_t = DEFAULT_STALL_TIMEOUT.as_secs_f64())]
-        stall_timeout_secs: f64,
-        /// Seconds of all-zero Tap audio while mic is active before triggering Watchdog debounce.
-        #[arg(long, default_value_t = DEFAULT_ZERO_TIMEOUT.as_secs_f64())]
-        zero_timeout_secs: f64,
-        /// Watchdog debounce window in seconds before tearing down and rebuilding Tap.
-        #[arg(long, default_value_t = DEFAULT_DEBOUNCE_DURATION.as_secs_f64())]
-        debounce_secs: f64,
-        /// Additional bundle IDs to exclude from system capture (repeatable).
-        #[arg(long = "exclude-app")]
-        exclude_apps: Vec<String>,
-        /// Disable the built-in entertainment app blacklist.
-        #[arg(long, default_value_t = false)]
-        no_default_blacklist: bool,
-        /// Start in StandbyPreRoll mode, flushing in-memory pre-roll to WAV only when a meeting is detected.
-        #[arg(long, default_value_t = false)]
-        auto_detect: bool,
-        /// In-memory pre-roll ring duration in seconds for --auto-detect (capped at 4 MB).
-        #[arg(long, default_value_t = DEFAULT_PREROLL_SECS)]
-        preroll_secs: u32,
-        /// Seconds of silence after meeting audio stops before ending --auto-detect recording.
-        #[arg(long, default_value_t = DEFAULT_END_GRACE_PERIOD.as_secs_f64())]
-        end_grace_secs: f64,
-    },
-}
+#[cfg(target_os = "macos")]
+const DAEMON_UPLOAD_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 struct DetectOptions {
     watch: bool,
@@ -120,8 +58,21 @@ struct DetectOptions {
     detector_config: DetectorConfig,
 }
 
+enum RecordMode {
+    SingleFile(PathBuf),
+    Chunked {
+        data_dir: PathBuf,
+        chunk_secs: u32,
+        title_hint: Option<String>,
+        tags: Vec<String>,
+        server_url: Option<String>,
+        auth_token: Option<String>,
+        retain_uploaded: bool,
+    },
+}
+
 struct RecordOptions {
-    output: PathBuf,
+    mode: RecordMode,
     duration: Option<Duration>,
     sample_rate: u32,
     drift_compensation: bool,
@@ -132,8 +83,27 @@ struct RecordOptions {
     detector_config: DetectorConfig,
 }
 
+struct DaemonOptions {
+    data_dir: PathBuf,
+    chunk_secs: u32,
+    sample_rate: u32,
+    drift_compensation: bool,
+    watchdog_config: WatchdogConfig,
+    extra_exclude_apps: Vec<String>,
+    no_default_blacklist: bool,
+    auto_detect: bool,
+    preroll_secs: u32,
+    detector_config: DetectorConfig,
+    server_url: Option<String>,
+    auth_token: Option<String>,
+    retain_uploaded: bool,
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let runtime =
+        ResolvedRuntimeArgs::from_cli(cli.data_dir, cli.server_url, cli.auth_token, cli.json)?;
+
     match cli.command {
         Commands::Devices => cmd_devices(),
         Commands::Detect {
@@ -144,7 +114,8 @@ fn main() -> Result<()> {
             end_grace_secs,
         } => {
             let end_grace_period = validate_positive_duration("end_grace_secs", end_grace_secs)?;
-            let blacklist = BlacklistConfig::new(!no_default_blacklist, exclude_apps);
+            let persisted = RecorderConfig::load(&runtime.data_dir).unwrap_or_default();
+            let blacklist = persisted.to_blacklist_config(&exclude_apps, no_default_blacklist);
             let detector_config = DetectorConfig {
                 end_grace_period,
                 ..DetectorConfig::default()
@@ -169,6 +140,11 @@ fn main() -> Result<()> {
             auto_detect,
             preroll_secs,
             end_grace_secs,
+            chunk_secs,
+            outbox_dir,
+            title_hint,
+            tags,
+            retain_uploaded,
         } => {
             let duration = validate_record_args(sample_rate, duration)?;
             let watchdog_config = WatchdogConfig {
@@ -181,13 +157,37 @@ fn main() -> Result<()> {
                 ..WatchdogConfig::default()
             };
             let end_grace_period = validate_positive_duration("end_grace_secs", end_grace_secs)?;
-            let blacklist = BlacklistConfig::new(!no_default_blacklist, exclude_apps);
+            let effective_data_dir = outbox_dir.clone().unwrap_or_else(|| runtime.data_dir.clone());
+            let persisted = RecorderConfig::load(&effective_data_dir).unwrap_or_default();
+            let blacklist = persisted.to_blacklist_config(&exclude_apps, no_default_blacklist);
             let detector_config = DetectorConfig {
                 end_grace_period,
                 ..DetectorConfig::default()
             };
+
+            let mode = match output {
+                Some(path) if chunk_secs.is_none() && outbox_dir.is_none() => {
+                    RecordMode::SingleFile(path)
+                }
+                _ => {
+                    let secs = chunk_secs.unwrap_or(DEFAULT_CHUNK_SECS);
+                    if secs == 0 {
+                        anyhow::bail!("chunk_secs must be >= 1");
+                    }
+                    RecordMode::Chunked {
+                        data_dir: effective_data_dir,
+                        chunk_secs: secs,
+                        title_hint,
+                        tags,
+                        server_url: runtime.server_url,
+                        auth_token: runtime.auth_token,
+                        retain_uploaded: retain_uploaded || persisted.retain_uploaded,
+                    }
+                }
+            };
+
             cmd_record_platform(RecordOptions {
-                output,
+                mode,
                 duration,
                 sample_rate,
                 drift_compensation,
@@ -196,6 +196,61 @@ fn main() -> Result<()> {
                 auto_detect,
                 preroll_secs,
                 detector_config,
+            })
+        }
+        Commands::Status => cli::cmd_status(&runtime),
+        Commands::Start { title_hint, tags } => cli::cmd_start(&runtime, title_hint, tags),
+        Commands::Stop => cli::cmd_stop(&runtime),
+        Commands::Blacklist { action } => cli::cmd_blacklist(&runtime, action),
+        Commands::Outbox { action } => cli::cmd_outbox(&runtime, action),
+        Commands::Daemon {
+            chunk_secs,
+            sample_rate,
+            drift_compensation,
+            stall_timeout_secs,
+            zero_timeout_secs,
+            debounce_secs,
+            exclude_apps,
+            no_default_blacklist,
+            auto_detect,
+            preroll_secs,
+            end_grace_secs,
+            retain_uploaded,
+        } => {
+            let _ = validate_record_args(sample_rate, None)?;
+            if chunk_secs == 0 {
+                anyhow::bail!("chunk_secs must be >= 1");
+            }
+            let watchdog_config = WatchdogConfig {
+                stall_timeout: validate_positive_duration(
+                    "stall_timeout_secs",
+                    stall_timeout_secs,
+                )?,
+                zero_timeout: validate_positive_duration("zero_timeout_secs", zero_timeout_secs)?,
+                debounce_duration: validate_positive_duration("debounce_secs", debounce_secs)?,
+                ..WatchdogConfig::default()
+            };
+            let end_grace_period = validate_positive_duration("end_grace_secs", end_grace_secs)?;
+            let persisted = RecorderConfig::load(&runtime.data_dir).unwrap_or_default();
+            let detector_config = DetectorConfig {
+                end_grace_period,
+                ..DetectorConfig::default()
+            };
+
+            cmd_daemon_platform(DaemonOptions {
+                data_dir: runtime.data_dir,
+                chunk_secs,
+                sample_rate,
+                drift_compensation,
+                watchdog_config,
+                extra_exclude_apps: exclude_apps,
+                no_default_blacklist,
+                auto_detect,
+                preroll_secs,
+                detector_config,
+                server_url: runtime.server_url,
+                auth_token: runtime.auth_token,
+                retain_uploaded: retain_uploaded || persisted.retain_uploaded,
             })
         }
     }
@@ -256,6 +311,11 @@ fn cmd_devices() -> Result<()> {
 #[cfg(not(target_os = "macos"))]
 fn cmd_detect_platform(_opts: DetectOptions) -> Result<()> {
     anyhow::bail!("CoreAudio process detection currently supports macOS >= 14.4 only")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cmd_daemon_platform(_opts: DaemonOptions) -> Result<()> {
+    anyhow::bail!("daemon capture currently supports macOS >= 14.4 only")
 }
 
 #[cfg(target_os = "macos")]
@@ -517,6 +577,22 @@ struct PendingRebuild {
 }
 
 #[cfg(target_os = "macos")]
+fn log_recovery_report(report: &chunker::RecoveryReport) {
+    if !report.recovered.is_empty()
+        || report.discarded_empty > 0
+        || report.cleaned_duplicates > 0
+    {
+        eprintln!(
+            "recovery: recovered={} discarded_empty={} skipped_active={} cleaned_duplicates={}",
+            report.recovered.len(),
+            report.discarded_empty,
+            report.skipped_active,
+            report.cleaned_duplicates
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
     use capture::TrackMetrics;
     use capture::macos_tap::{
@@ -525,6 +601,11 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
     use capture::watchdog::{TapWatchdog, WatchdogEvent, WatchdogSample};
     use detect::macos_procs::MacosAudioProcessWatcher;
     use detect::rules::{MeetingDetector, MeetingEvent};
+
+    if let RecordMode::Chunked { ref data_dir, .. } = opts.mode {
+        let recovery = recover_incomplete_sessions(data_dir)?;
+        log_recovery_report(&recovery);
+    }
 
     let stop_requested = Arc::new(AtomicBool::new(false));
     let stop_signal = Arc::clone(&stop_requested);
@@ -612,13 +693,38 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
             Arc::clone(&capture_armed),
         )?
     } else {
-        AudioMixerHandle::spawn(
-            opts.output.clone(),
-            mixer_config,
-            mic_rx,
-            sys_rx,
-            Arc::clone(&capture_armed),
-        )?
+        match &opts.mode {
+            RecordMode::SingleFile(path) => AudioMixerHandle::spawn(
+                path.clone(),
+                mixer_config,
+                mic_rx,
+                sys_rx,
+                Arc::clone(&capture_armed),
+            )?,
+            RecordMode::Chunked {
+                data_dir,
+                chunk_secs,
+                title_hint,
+                tags,
+                ..
+            } => {
+                let mut cfg = ChunkedSessionConfig::new(
+                    data_dir.clone(),
+                    "unknown",
+                    opts.sample_rate,
+                    *chunk_secs,
+                );
+                cfg.title_hint = title_hint.clone();
+                cfg.tags = tags.clone();
+                AudioMixerHandle::spawn_chunked(
+                    cfg,
+                    mixer_config,
+                    mic_rx,
+                    sys_rx,
+                    Arc::clone(&capture_armed),
+                )?
+            }
+        }
     };
 
     capture_armed.store(true, Ordering::Release);
@@ -657,11 +763,20 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
     let mut tap_capture: Option<MacosTapCapture> = Some(initial_tap);
     let mut pending_rebuild: Option<PendingRebuild> = None;
 
+    let output_label = match &opts.mode {
+        RecordMode::SingleFile(p) => p.display().to_string(),
+        RecordMode::Chunked {
+            data_dir,
+            chunk_secs,
+            ..
+        } => format!("chunked({}s -> {})", chunk_secs, data_dir.display()),
+    };
+
     eprintln!(
         "recorder started: state={} auto_detect={} output={} target_rate={}Hz mic={:?} ({}Hz, {}ch) tap_output_uid={:?} tap_uid={} (nominal={}Hz, stream_init={}Hz, {}ch) excluded_objs={:?} drift_compensation={}",
         state_machine.state(),
         opts.auto_detect,
-        opts.output.display(),
+        output_label,
         opts.sample_rate,
         mic_capture.device_name,
         mic_sample_rate,
@@ -743,10 +858,34 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                         if stop_requested.load(Ordering::Acquire) {
                             break;
                         }
-                        match mixer_handle.promote_to_recording_cancellable(
-                            opts.output.clone(),
-                            Arc::clone(&stop_requested),
-                        )? {
+                        let promoted = match &opts.mode {
+                            RecordMode::SingleFile(path) => mixer_handle
+                                .promote_to_recording_cancellable(
+                                    path.clone(),
+                                    Arc::clone(&stop_requested),
+                                )?,
+                            RecordMode::Chunked {
+                                data_dir,
+                                chunk_secs,
+                                title_hint,
+                                tags,
+                                ..
+                            } => {
+                                let mut cfg = ChunkedSessionConfig::new(
+                                    data_dir.clone(),
+                                    app_id.as_str(),
+                                    opts.sample_rate,
+                                    *chunk_secs,
+                                );
+                                cfg.title_hint = title_hint.clone();
+                                cfg.tags = tags.clone();
+                                mixer_handle.promote_to_chunked_cancellable(
+                                    cfg,
+                                    Arc::clone(&stop_requested),
+                                )?
+                            }
+                        };
+                        match promoted {
                             Some(flushed) => {
                                 state_machine.promote_to_recording()?;
                                 deadline = opts
@@ -1043,6 +1182,35 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
         state_machine.finish_sealing()?;
     }
 
+    if let RecordMode::Chunked {
+        ref data_dir,
+        server_url: Some(ref server_url),
+        ref auth_token,
+        retain_uploaded,
+        ..
+    } = opts.mode
+    {
+        let mut up_cfg = UploaderConfig::new(server_url.clone(), auth_token.clone().unwrap_or_default());
+        up_cfg.retain_uploaded = retain_uploaded;
+        match Uploader::new(up_cfg) {
+            Ok(uploader) => {
+                let outbox = Outbox::new(data_dir.clone());
+                match uploader.flush_outbox(&outbox, false) {
+                    Ok(flush) => {
+                        println!("outbox_uploaded: {}", flush.uploaded);
+                        println!("outbox_remaining_pending: {}", flush.remaining_pending);
+                    }
+                    Err(err) => {
+                        eprintln!("uploader: warning: post-record outbox flush failed: {err:#}");
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("uploader: warning: invalid uploader config: {err:#}");
+            }
+        }
+    }
+
     let mic_snap = mic_metrics.snapshot();
     let tap_snap = tap_metrics.snapshot();
     let rss_mb = current_rss_mb();
@@ -1051,7 +1219,17 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
 
     println!("state: {}", state_machine.state());
     println!("wav_created: {}", mixer_stats.wav_created);
-    println!("output: {}", opts.output.display());
+    if let Some(ref sealed) = mixer_stats.sealed_session {
+        println!("output: {}", sealed.audio_path.display());
+        println!("meta_path: {}", sealed.meta_path.display());
+        println!("session_client_id: {}", sealed.session_client_id);
+        println!("outbox_dir: {}", sealed.outbox_dir.display());
+        println!("sha256: {}", sealed.meta.sha256);
+        println!("chunks_merged: {}", sealed.chunks_merged);
+        println!("sealed_frames: {}", sealed.frames_written);
+    } else {
+        println!("output: {output_label}");
+    }
     println!("target_sample_rate_hz: {}", opts.sample_rate);
     println!("mic_sample_rate_hz: {mic_sample_rate}");
     println!("sys_sample_rate_hz: {initial_nominal_rate_hz}");
@@ -1112,6 +1290,802 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+struct ActiveDaemonCapture {
+    mic_capture: mic::MicCapture,
+    tap_capture: Option<capture::macos_tap::MacosTapCapture>,
+    pending_rebuild: Option<PendingRebuild>,
+    mixer_handle: AudioMixerHandle,
+    capture_armed: Arc<AtomicBool>,
+    tap_config: capture::macos_tap::TapConfig,
+    tap_metrics: Arc<capture::TrackMetrics>,
+    tap_telemetry: Arc<capture::macos_tap::TapTelemetry>,
+    mic_metrics: Arc<capture::TrackMetrics>,
+    tap_generation: u64,
+    active_tap_uid: String,
+    latest_nominal_rate_hz: u32,
+    stream_fallback_rate_hz: u32,
+    effective_sys_rate_hz: f64,
+    exclusion_sync: ExclusionSyncState,
+    watchdog: capture::watchdog::TapWatchdog,
+    rate_estimator: capture::macos_tap::EmpiricalSampleRateEstimator,
+    last_nominal_poll: Instant,
+    session_client_id: Option<String>,
+    active_meeting_app: Option<String>,
+    manual_recording: bool,
+    target_sample_rate: u32,
+}
+
+#[cfg(target_os = "macos")]
+impl ActiveDaemonCapture {
+    fn start(
+        opts: &DaemonOptions,
+        initial_excluded: Vec<u32>,
+        chunk_cfg: Option<ChunkedSessionConfig>,
+        active_meeting_app: Option<String>,
+        manual_recording: bool,
+    ) -> Result<Self> {
+        use capture::TrackMetrics;
+        use capture::macos_tap::{
+            EmpiricalSampleRateEstimator, MacosTapCapture, TapConfig, TapTelemetry,
+        };
+        use capture::watchdog::TapWatchdog;
+
+        let (mic_tx, mic_rx) = create_ring_buffer(RING_BUFFER_CAPACITY);
+        let (sys_tx, sys_rx) = create_ring_buffer(RING_BUFFER_CAPACITY);
+        let capture_armed = Arc::new(AtomicBool::new(false));
+
+        let mic_capture = mic::MicCapture::start(mic_tx, Arc::clone(&capture_armed))
+            .context("failed to start local microphone capture")?;
+
+        let tap_config = TapConfig {
+            drift_compensation: opts.drift_compensation,
+            excluded_audio_object_ids: initial_excluded,
+        };
+        let tap_metrics = Arc::new(TrackMetrics::new());
+        let tap_telemetry = Arc::new(TapTelemetry::new());
+        let tap_generation = 1u64;
+
+        let initial_tap = MacosTapCapture::start_with_shared(
+            sys_tx,
+            Arc::clone(&capture_armed),
+            &tap_config,
+            Arc::clone(&tap_metrics),
+            Arc::clone(&tap_telemetry),
+            tap_generation,
+        )
+        .map_err(|(_producer, err)| err)
+        .context("failed to start macOS CoreAudio Process Tap")?;
+
+        let mic_sample_rate = mic_capture.sample_rate;
+        let initial_nominal_rate_hz = initial_tap.sample_rate;
+        let initial_stream_rate_hz = initial_tap.stream_initial_sample_rate_hz();
+        let active_tap_uid = initial_tap.tap_uid.clone();
+        let exclusion_sync =
+            ExclusionSyncState::new_applied(tap_config.excluded_audio_object_ids.clone());
+        let mic_metrics = Arc::clone(&mic_capture.metrics);
+
+        let mixer_config =
+            MixerConfig::new(opts.sample_rate, mic_sample_rate, initial_stream_rate_hz);
+        let session_client_id = chunk_cfg.as_ref().map(|c| c.session_client_id.clone());
+        let mixer_handle = match chunk_cfg {
+            Some(cfg) => AudioMixerHandle::spawn_chunked(
+                cfg,
+                mixer_config,
+                mic_rx,
+                sys_rx,
+                Arc::clone(&capture_armed),
+            )?,
+            None => AudioMixerHandle::spawn_standby(
+                opts.preroll_secs,
+                mixer_config,
+                mic_rx,
+                sys_rx,
+                Arc::clone(&capture_armed),
+            )?,
+        };
+
+        capture_armed.store(true, Ordering::Release);
+        let now = Instant::now();
+
+        Ok(Self {
+            mic_capture,
+            tap_capture: Some(initial_tap),
+            pending_rebuild: None,
+            mixer_handle,
+            capture_armed,
+            tap_config,
+            tap_metrics,
+            tap_telemetry,
+            mic_metrics,
+            tap_generation,
+            active_tap_uid,
+            latest_nominal_rate_hz: initial_nominal_rate_hz,
+            stream_fallback_rate_hz: initial_stream_rate_hz,
+            effective_sys_rate_hz: f64::from(initial_stream_rate_hz),
+            exclusion_sync,
+            watchdog: TapWatchdog::new(opts.watchdog_config, now, initial_nominal_rate_hz),
+            rate_estimator: EmpiricalSampleRateEstimator::new(),
+            last_nominal_poll: now,
+            session_client_id,
+            active_meeting_app,
+            manual_recording,
+            target_sample_rate: opts.sample_rate,
+        })
+    }
+
+    fn recording_duration_sec(&self) -> f64 {
+        self.mixer_handle.frames_written() as f64 / f64::from(self.target_sample_rate.max(1))
+    }
+
+    fn set_desired_exclusions(&mut self, next: Vec<u32>, now: Instant) {
+        self.tap_config.excluded_audio_object_ids = next.clone();
+        self.exclusion_sync.set_desired(next, now);
+    }
+
+    fn tick(
+        &mut self,
+        now: Instant,
+        state_machine: &mut StateMachine,
+        stop_requested: &Arc<AtomicBool>,
+    ) -> Result<()> {
+        use capture::macos_tap::MacosTapCapture;
+        use capture::watchdog::{WatchdogEvent, WatchdogSample};
+
+        if self.exclusion_sync.should_attempt(now)
+            && let Some(ref mut tap) = self.tap_capture
+        {
+            match tap.update_excluded_processes(self.exclusion_sync.desired()) {
+                Ok(changed) => {
+                    self.exclusion_sync.mark_applied();
+                    if changed {
+                        eprintln!(
+                            "daemon: hot-updated Tap excluded AudioObjectIDs -> {:?}",
+                            tap.excluded_audio_object_ids()
+                        );
+                    }
+                }
+                Err(err) => {
+                    let retry_in = self.exclusion_sync.mark_failed(now);
+                    eprintln!(
+                        "daemon: warning: failed to hot-update Tap exclusions: {err:#}; retrying in {:.1}s",
+                        retry_in.as_secs_f64()
+                    );
+                }
+            }
+        }
+
+        if let Some(ref tap) = self.tap_capture {
+            if let Some(ts_snap) = self.tap_telemetry.latest_timestamp() {
+                let _ = self.rate_estimator.observe(ts_snap);
+                let empirical = self.rate_estimator.current_rate_hz();
+                let candidate = choose_effective_rate(self.stream_fallback_rate_hz, empirical);
+                if (candidate - self.effective_sys_rate_hz).abs()
+                    >= EFFECTIVE_RATE_UPDATE_THRESHOLD_HZ
+                {
+                    let sample_offset = tap.stream_samples_pushed();
+                    self.effective_sys_rate_hz = candidate;
+                    self.mixer_handle
+                        .set_sys_input_rate_hz_at(sample_offset, self.effective_sys_rate_hz);
+                }
+            }
+
+            let mut polled_nominal = None;
+            let prop_changed = tap.take_nominal_rate_changed();
+            if prop_changed
+                || now.saturating_duration_since(self.last_nominal_poll)
+                    >= NOMINAL_RATE_POLL_INTERVAL
+            {
+                self.last_nominal_poll = now;
+                polled_nominal = tap.current_nominal_sample_rate();
+                if let Some(rate) = polled_nominal {
+                    let rounded = rate.round() as u32;
+                    if rounded > 0 && rounded != self.latest_nominal_rate_hz {
+                        self.latest_nominal_rate_hz = rounded;
+                    }
+                }
+                let next_stream_fallback = update_stream_fallback_rate(
+                    self.stream_fallback_rate_hz,
+                    tap.current_stream_sample_rate_hz(),
+                );
+                if next_stream_fallback != self.stream_fallback_rate_hz {
+                    self.stream_fallback_rate_hz = next_stream_fallback;
+                    let candidate = choose_effective_rate(
+                        self.stream_fallback_rate_hz,
+                        self.rate_estimator.current_rate_hz(),
+                    );
+                    if (candidate - self.effective_sys_rate_hz).abs()
+                        >= EFFECTIVE_RATE_UPDATE_THRESHOLD_HZ
+                    {
+                        let sample_offset = tap.stream_samples_pushed();
+                        self.effective_sys_rate_hz = candidate;
+                        self.mixer_handle
+                            .set_sys_input_rate_hz_at(sample_offset, self.effective_sys_rate_hz);
+                    }
+                }
+            }
+
+            let mic_levels = self.mic_metrics.take_activity_levels();
+            let tap_snap = self.tap_metrics.snapshot();
+            let event = self.watchdog.poll(WatchdogSample {
+                now,
+                tap_callbacks: tap_snap.callbacks,
+                tap_nonzero_samples: tap_snap.nonzero_samples,
+                mic_peak: mic_levels.peak,
+                mic_rms: mic_levels.rms,
+                nominal_rate_hz: polled_nominal,
+            });
+
+            if let Some(WatchdogEvent::RebuildRequested { reason }) = event {
+                eprintln!(
+                    "daemon: watchdog rebuilding Tap (reason={reason}, old_tap_uid={})",
+                    self.active_tap_uid
+                );
+                if state_machine.state() == RecorderState::Recording {
+                    state_machine.begin_tap_recovery()?;
+                }
+                if let Some(old_tap) = self.tap_capture.take() {
+                    let _ = old_tap.stop_and_take_producer();
+                }
+                self.mixer_handle.notify_tap_recovery_started();
+                if stop_requested.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let (new_tx, new_rx) = create_ring_buffer(RING_BUFFER_CAPACITY);
+                self.tap_generation += 1;
+                self.tap_config.excluded_audio_object_ids = self.exclusion_sync.desired().to_vec();
+                match MacosTapCapture::start_with_shared(
+                    new_tx,
+                    Arc::clone(&self.capture_armed),
+                    &self.tap_config,
+                    Arc::clone(&self.tap_metrics),
+                    Arc::clone(&self.tap_telemetry),
+                    self.tap_generation,
+                ) {
+                    Ok(new_tap) => {
+                        self.rate_estimator.reset();
+                        self.last_nominal_poll = Instant::now();
+                        self.active_tap_uid = new_tap.tap_uid.clone();
+                        self.exclusion_sync.mark_applied();
+                        self.latest_nominal_rate_hz = new_tap.sample_rate;
+                        self.stream_fallback_rate_hz = new_tap.stream_initial_sample_rate_hz();
+                        self.effective_sys_rate_hz = f64::from(self.stream_fallback_rate_hz);
+                        self.mixer_handle
+                            .switch_sys_stream(new_rx, self.effective_sys_rate_hz);
+                        let snap_after = self.tap_metrics.snapshot();
+                        let _ = self.watchdog.notify_rebuild_completed(
+                            Instant::now(),
+                            reason,
+                            new_tap.sample_rate,
+                            snap_after.callbacks,
+                            snap_after.nonzero_samples,
+                        );
+                        self.tap_capture = Some(new_tap);
+                        if state_machine.state() == RecorderState::RecoveringTap {
+                            state_machine.finish_tap_recovery()?;
+                        }
+                    }
+                    Err((returned_producer, err)) => {
+                        eprintln!("daemon: Tap rebuild failed: {err:#}; scheduling retry");
+                        self.pending_rebuild = Some(PendingRebuild {
+                            spare_ring: returned_producer.map(|tx| (tx, new_rx)),
+                            reason,
+                            retry_at: Instant::now() + REBUILD_RETRY_INTERVAL,
+                        });
+                    }
+                }
+            }
+        } else if let Some(mut pending) = self.pending_rebuild.take() {
+            if now >= pending.retry_at {
+                let (new_tx, new_rx) = pending
+                    .spare_ring
+                    .take()
+                    .unwrap_or_else(|| create_ring_buffer(RING_BUFFER_CAPACITY));
+                self.tap_generation += 1;
+                self.tap_config.excluded_audio_object_ids = self.exclusion_sync.desired().to_vec();
+                match MacosTapCapture::start_with_shared(
+                    new_tx,
+                    Arc::clone(&self.capture_armed),
+                    &self.tap_config,
+                    Arc::clone(&self.tap_metrics),
+                    Arc::clone(&self.tap_telemetry),
+                    self.tap_generation,
+                ) {
+                    Ok(new_tap) => {
+                        self.rate_estimator.reset();
+                        self.last_nominal_poll = Instant::now();
+                        self.active_tap_uid = new_tap.tap_uid.clone();
+                        self.exclusion_sync.mark_applied();
+                        self.latest_nominal_rate_hz = new_tap.sample_rate;
+                        self.stream_fallback_rate_hz = new_tap.stream_initial_sample_rate_hz();
+                        self.effective_sys_rate_hz = f64::from(self.stream_fallback_rate_hz);
+                        self.mixer_handle
+                            .switch_sys_stream(new_rx, self.effective_sys_rate_hz);
+                        let snap_after = self.tap_metrics.snapshot();
+                        let _ = self.watchdog.notify_rebuild_completed(
+                            Instant::now(),
+                            pending.reason,
+                            new_tap.sample_rate,
+                            snap_after.callbacks,
+                            snap_after.nonzero_samples,
+                        );
+                        self.tap_capture = Some(new_tap);
+                        if state_machine.state() == RecorderState::RecoveringTap {
+                            state_machine.finish_tap_recovery()?;
+                        }
+                    }
+                    Err((returned_producer, err)) => {
+                        eprintln!("daemon: Tap rebuild retry failed: {err:#}");
+                        self.pending_rebuild = Some(PendingRebuild {
+                            spare_ring: returned_producer.map(|tx| (tx, new_rx)),
+                            reason: pending.reason,
+                            retry_at: Instant::now() + REBUILD_RETRY_INTERVAL,
+                        });
+                    }
+                }
+            } else {
+                self.pending_rebuild = Some(pending);
+            }
+        }
+        Ok(())
+    }
+
+    fn stop_and_seal(self, state_machine: &mut StateMachine) -> Result<mixer::MixerStats> {
+        self.capture_armed.store(false, Ordering::Release);
+        let was_standby = state_machine.state() == RecorderState::StandbyPreRoll;
+        if !was_standby {
+            state_machine.begin_sealing()?;
+        }
+
+        // Destroy Tap & mic before sealing so the menu bar purple indicator turns off immediately.
+        drop(self.tap_capture);
+        drop(self.pending_rebuild);
+        drop(self.mic_capture);
+
+        let stats_res = self.mixer_handle.stop_and_join();
+        if was_standby {
+            let _ = state_machine.exit_standby();
+        } else {
+            let _ = state_machine.finish_sealing();
+        }
+        stats_res
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_daemon_uploader_thread(
+    data_dir: PathBuf,
+    server_url: String,
+    auth_token: String,
+    retain_uploaded: bool,
+    stop_requested: Arc<AtomicBool>,
+) -> Result<(mpsc::SyncSender<()>, thread::JoinHandle<()>)> {
+    let mut cfg = UploaderConfig::new(server_url, auth_token);
+    cfg.retain_uploaded = retain_uploaded;
+    let uploader = Uploader::new(cfg)?;
+    let (tx, rx) = mpsc::sync_channel::<()>(8);
+
+    let handle = thread::Builder::new()
+        .name("heard-outbox-uploader".to_owned())
+        .spawn(move || {
+            let outbox = Outbox::new(data_dir);
+            while !stop_requested.load(Ordering::Acquire) {
+                if let Err(err) = uploader.flush_outbox(&outbox, false) {
+                    eprintln!("daemon: outbox uploader error: {err:#}");
+                }
+                match rx.recv_timeout(DAEMON_UPLOAD_POLL_INTERVAL) {
+                    Ok(()) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+        .context("failed to spawn outbox uploader thread")?;
+
+    Ok((tx, handle))
+}
+
+#[cfg(target_os = "macos")]
+fn cmd_daemon_platform(opts: DaemonOptions) -> Result<()> {
+    use cli::ControlServer;
+    use detect::macos_procs::MacosAudioProcessWatcher;
+    use detect::rules::{MeetingDetector, MeetingEvent};
+
+    let recovery = recover_incomplete_sessions(&opts.data_dir)?;
+    log_recovery_report(&recovery);
+
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let stop_signal = Arc::clone(&stop_requested);
+    ctrlc::set_handler(move || {
+        stop_signal.store(true, Ordering::SeqCst);
+    })
+    .context("failed to register SIGINT/SIGTERM handler")?;
+
+    let control_server = ControlServer::bind(&opts.data_dir)?;
+    let outbox = Outbox::new(opts.data_dir.clone());
+    let mut persisted_cfg = RecorderConfig::load(&opts.data_dir).unwrap_or_default();
+    let mut blacklist =
+        persisted_cfg.to_blacklist_config(&opts.extra_exclude_apps, opts.no_default_blacklist);
+
+    let mut uploader_bg: Option<(mpsc::SyncSender<()>, thread::JoinHandle<()>)> =
+        if let Some(ref url) = opts.server_url {
+            Some(spawn_daemon_uploader_thread(
+                opts.data_dir.clone(),
+                url.clone(),
+                opts.auth_token.clone().unwrap_or_default(),
+                opts.retain_uploaded,
+                Arc::clone(&stop_requested),
+            )?)
+        } else {
+            None
+        };
+
+    let trigger_upload = |bg: &Option<(mpsc::SyncSender<()>, thread::JoinHandle<()>)>| {
+        if let Some((tx, _)) = bg {
+            let _ = tx.try_send(());
+        }
+    };
+    if !recovery.recovered.is_empty() {
+        trigger_upload(&uploader_bg);
+    }
+
+    let mut process_watcher = MacosAudioProcessWatcher::start(DEFAULT_HAL_DEBOUNCE)
+        .context("failed to start CoreAudio process watcher")?;
+    let mut meeting_detector = MeetingDetector::new(opts.detector_config);
+    let mut state_machine = StateMachine::new();
+    let mut active_capture: Option<ActiveDaemonCapture> = None;
+
+    if opts.auto_detect && opts.preroll_secs > 0 {
+        let initial_excluded = blacklist.excluded_audio_object_ids(process_watcher.latest_snapshots());
+        let cap = ActiveDaemonCapture::start(&opts, initial_excluded, None, None, false)?;
+        state_machine.enter_standby()?;
+        active_capture = Some(cap);
+    }
+
+    eprintln!(
+        "daemon started: data_dir={} socket={} state={} auto_detect={} chunk_secs={} server_configured={}",
+        opts.data_dir.display(),
+        control_server.socket_path().display(),
+        state_machine.state(),
+        opts.auto_detect,
+        opts.chunk_secs,
+        opts.server_url.is_some(),
+    );
+
+    while !stop_requested.load(Ordering::Acquire) {
+        let now = Instant::now();
+
+        match process_watcher.poll_changes(now) {
+            Ok(Some(snapshots)) => {
+                if let Some(ref mut cap) = active_capture {
+                    let next_excluded = blacklist.excluded_audio_object_ids(snapshots);
+                    cap.set_desired_exclusions(next_excluded, now);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("daemon: warning: failed to refresh audio processes: {err:#}");
+            }
+        }
+
+        control_server.poll_once(|req| match req {
+            ControlRequest::Status => {
+                let summary = outbox.summary().unwrap_or_default();
+                let (active_app, dur_sec) = match &active_capture {
+                    Some(cap)
+                        if matches!(
+                            state_machine.state(),
+                            RecorderState::Recording | RecorderState::RecoveringTap
+                        ) =>
+                    {
+                        (cap.active_meeting_app.clone(), cap.recording_duration_sec())
+                    }
+                    _ => (None, 0.0),
+                };
+                ControlResponse {
+                    ok: true,
+                    error: None,
+                    status: Some(RecorderStatus {
+                        state: state_machine.state().to_string(),
+                        active_meeting_app: active_app,
+                        recording_duration_sec: dur_sec,
+                        outbox_pending: summary.pending,
+                        outbox_failed: summary.failed_permanent,
+                        server_configured: opts.server_url.is_some(),
+                    }),
+                    blacklist: None,
+                    session_client_id: None,
+                    message: None,
+                }
+            }
+            ControlRequest::Start { title_hint, tags } => {
+                if matches!(
+                    state_machine.state(),
+                    RecorderState::Recording | RecorderState::RecoveringTap
+                ) {
+                    return ControlResponse::err("recorder is already recording");
+                }
+                let mut chunk_cfg = ChunkedSessionConfig::new(
+                    opts.data_dir.clone(),
+                    "unknown",
+                    opts.sample_rate,
+                    opts.chunk_secs,
+                );
+                chunk_cfg.title_hint = title_hint;
+                chunk_cfg.tags = tags;
+                let sid = chunk_cfg.session_client_id.clone();
+
+                if state_machine.state() == RecorderState::StandbyPreRoll
+                    && let Some(ref mut cap) = active_capture
+                {
+                    match cap
+                        .mixer_handle
+                        .promote_to_chunked_cancellable(chunk_cfg, Arc::clone(&stop_requested))
+                    {
+                        Ok(Some(_flushed)) => {
+                            let _ = state_machine.promote_to_recording();
+                            cap.session_client_id = Some(sid.clone());
+                            cap.active_meeting_app = Some("manual".to_owned());
+                            cap.manual_recording = true;
+                            return ControlResponse {
+                                ok: true,
+                                error: None,
+                                status: None,
+                                blacklist: None,
+                                session_client_id: Some(sid),
+                                message: Some("promoted standby pre-roll to recording".to_owned()),
+                            };
+                        }
+                        Ok(None) => return ControlResponse::err("start cancelled during shutdown"),
+                        Err(err) => return ControlResponse::err(format!("failed to promote: {err:#}")),
+                    }
+                }
+
+                let excluded =
+                    blacklist.excluded_audio_object_ids(process_watcher.latest_snapshots());
+                match ActiveDaemonCapture::start(
+                    &opts,
+                    excluded,
+                    Some(chunk_cfg),
+                    Some("manual".to_owned()),
+                    true,
+                ) {
+                    Ok(cap) => {
+                        let _ = state_machine.start_recording();
+                        active_capture = Some(cap);
+                        ControlResponse {
+                            ok: true,
+                            error: None,
+                            status: None,
+                            blacklist: None,
+                            session_client_id: Some(sid),
+                            message: Some("manual recording started".to_owned()),
+                        }
+                    }
+                    Err(err) => ControlResponse::err(format!("failed to start capture: {err:#}")),
+                }
+            }
+            ControlRequest::Stop => {
+                if !matches!(
+                    state_machine.state(),
+                    RecorderState::Recording | RecorderState::RecoveringTap
+                ) {
+                    return ControlResponse::err("recorder is not currently recording");
+                }
+                let Some(cap) = active_capture.take() else {
+                    return ControlResponse::err("no active capture handle");
+                };
+                let sid = cap.session_client_id.clone();
+                match cap.stop_and_seal(&mut state_machine) {
+                    Ok(stats) => {
+                        trigger_upload(&uploader_bg);
+                        if opts.auto_detect && opts.preroll_secs > 0 {
+                            let excluded = blacklist
+                                .excluded_audio_object_ids(process_watcher.latest_snapshots());
+                            if let Ok(standby) =
+                                ActiveDaemonCapture::start(&opts, excluded, None, None, false)
+                            {
+                                let _ = state_machine.enter_standby();
+                                active_capture = Some(standby);
+                            }
+                        }
+                        let sealed_id = stats
+                            .sealed_session
+                            .as_ref()
+                            .map(|s| s.session_client_id.clone())
+                            .or(sid);
+                        ControlResponse {
+                            ok: true,
+                            error: None,
+                            status: None,
+                            blacklist: None,
+                            session_client_id: sealed_id,
+                            message: Some(format!(
+                                "sealed recording ({} frames)",
+                                stats.frames_written
+                            )),
+                        }
+                    }
+                    Err(err) => ControlResponse::err(format!("failed to seal recording: {err:#}")),
+                }
+            }
+            ControlRequest::BlacklistGet => ControlResponse {
+                ok: true,
+                error: None,
+                status: None,
+                blacklist: Some(persisted_cfg.blacklist_snapshot()),
+                session_client_id: None,
+                message: None,
+            },
+            ControlRequest::BlacklistSet {
+                apps,
+                use_default_blacklist,
+            } => {
+                persisted_cfg.custom_blacklist = apps;
+                if let Some(use_def) = use_default_blacklist {
+                    persisted_cfg.use_default_blacklist = use_def;
+                }
+                persisted_cfg.normalize();
+                if let Err(err) = persisted_cfg.save(&opts.data_dir) {
+                    return ControlResponse::err(format!("failed to persist config.json: {err:#}"));
+                }
+                blacklist = persisted_cfg
+                    .to_blacklist_config(&opts.extra_exclude_apps, opts.no_default_blacklist);
+                if let Some(ref mut cap) = active_capture {
+                    let next_excluded =
+                        blacklist.excluded_audio_object_ids(process_watcher.latest_snapshots());
+                    cap.set_desired_exclusions(next_excluded, Instant::now());
+                }
+                ControlResponse {
+                    ok: true,
+                    error: None,
+                    status: None,
+                    blacklist: Some(persisted_cfg.blacklist_snapshot()),
+                    session_client_id: None,
+                    message: Some("blacklist updated".to_owned()),
+                }
+            }
+        });
+
+        let defer_standby_eval = state_machine.state() == RecorderState::StandbyPreRoll
+            && process_watcher.has_pending_change();
+        if opts.auto_detect && !defer_standby_eval {
+            let hfp_active = active_capture
+                .as_ref()
+                .map(|c| f64::from(c.latest_nominal_rate_hz) <= HFP_NOMINAL_RATE_THRESHOLD_HZ)
+                .unwrap_or_else(default_output_is_hfp);
+            let eval =
+                meeting_detector.evaluate(now, process_watcher.latest_snapshots(), hfp_active);
+            match eval.event {
+                Some(MeetingEvent::MeetingStarted { app_id, .. }) => {
+                    let chunk_cfg = ChunkedSessionConfig::new(
+                        opts.data_dir.clone(),
+                        app_id.as_str(),
+                        opts.sample_rate,
+                        opts.chunk_secs,
+                    );
+                    let sid = chunk_cfg.session_client_id.clone();
+                    if state_machine.state() == RecorderState::StandbyPreRoll
+                        && let Some(ref mut cap) = active_capture
+                    {
+                        if let Ok(Some(flushed)) = cap
+                            .mixer_handle
+                            .promote_to_chunked_cancellable(chunk_cfg, Arc::clone(&stop_requested))
+                        {
+                            let _ = state_machine.promote_to_recording();
+                            cap.session_client_id = Some(sid.clone());
+                            cap.active_meeting_app = Some(app_id.as_str().to_owned());
+                            cap.manual_recording = false;
+                            eprintln!(
+                                "daemon: auto-detect promoted standby -> recording (app={app_id}, session={sid}, preroll_frames={flushed})"
+                            );
+                        }
+                    } else if state_machine.state() == RecorderState::Idle {
+                        let excluded =
+                            blacklist.excluded_audio_object_ids(process_watcher.latest_snapshots());
+                        match ActiveDaemonCapture::start(
+                            &opts,
+                            excluded,
+                            Some(chunk_cfg),
+                            Some(app_id.as_str().to_owned()),
+                            false,
+                        ) {
+                            Ok(cap) => {
+                                let _ = state_machine.start_recording();
+                                active_capture = Some(cap);
+                                eprintln!(
+                                    "daemon: auto-detect started recording (app={app_id}, session={sid})"
+                                );
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "daemon: failed to start auto-detected recording: {err:#}"
+                                );
+                            }
+                        }
+                    }
+                }
+                Some(MeetingEvent::MeetingEnded { app_id, .. }) => {
+                    let should_auto_stop = active_capture
+                        .as_ref()
+                        .is_some_and(|cap| !cap.manual_recording)
+                        && matches!(
+                            state_machine.state(),
+                            RecorderState::Recording | RecorderState::RecoveringTap
+                        );
+                    if should_auto_stop && let Some(cap) = active_capture.take() {
+                        match cap.stop_and_seal(&mut state_machine) {
+                            Ok(stats) => {
+                                eprintln!(
+                                    "daemon: auto-detect sealed meeting (app={app_id}, frames={})",
+                                    stats.frames_written
+                                );
+                                trigger_upload(&uploader_bg);
+                                if opts.preroll_secs > 0 {
+                                    let excluded = blacklist.excluded_audio_object_ids(
+                                        process_watcher.latest_snapshots(),
+                                    );
+                                    if let Ok(standby) = ActiveDaemonCapture::start(
+                                        &opts, excluded, None, None, false,
+                                    ) {
+                                        let _ = state_machine.enter_standby();
+                                        active_capture = Some(standby);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("daemon: failed to seal auto-detected meeting: {err:#}");
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+
+        if let Some(ref mut cap) = active_capture {
+            if cap.mixer_handle.is_finished() {
+                if let Some(finished_cap) = active_capture.take() {
+                    if let Err(err) = finished_cap.stop_and_seal(&mut state_machine) {
+                        eprintln!("daemon: mixer exited unexpectedly: {err:#}");
+                    } else {
+                        trigger_upload(&uploader_bg);
+                    }
+                }
+            } else if let Err(err) = cap.tick(now, &mut state_machine, &stop_requested) {
+                eprintln!("daemon: capture tick warning: {err:#}");
+            }
+        }
+
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    if let Some(cap) = active_capture.take() {
+        match cap.stop_and_seal(&mut state_machine) {
+            Ok(stats) => {
+                eprintln!(
+                    "daemon: shutdown sealed active session (frames={})",
+                    stats.frames_written
+                );
+            }
+            Err(err) => {
+                eprintln!("daemon: warning: shutdown seal failed: {err:#}");
+            }
+        }
+    }
+
+    drop(process_watcher);
+    drop(control_server);
+
+    if let Some((tx, handle)) = uploader_bg.take() {
+        drop(tx);
+        let _ = handle.join();
+    }
+
+    eprintln!("daemon stopped cleanly");
+    Ok(())
+}
+
 fn format_db(val: f64) -> String {
     if val.is_finite() {
         format!("{val:.2}")
@@ -1121,7 +2095,7 @@ fn format_db(val: f64) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn current_rss_mb() -> f64 {
+pub(crate) fn current_rss_mb() -> f64 {
     #[repr(C)]
     #[derive(Default)]
     struct TimeValueT {
@@ -1181,7 +2155,7 @@ fn current_rss_mb() -> f64 {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn current_rss_mb() -> f64 {
+pub(crate) fn current_rss_mb() -> f64 {
     0.0
 }
 
@@ -1257,12 +2231,14 @@ mod tests {
         .expect("record auto-detect flags should parse");
         match record_cli.command {
             Commands::Record {
+                output,
                 auto_detect,
                 preroll_secs,
                 exclude_apps,
                 no_default_blacklist,
                 ..
             } => {
+                assert_eq!(output, Some(PathBuf::from("out.wav")));
                 assert!(auto_detect);
                 assert_eq!(preroll_secs, 10);
                 assert_eq!(
@@ -1364,11 +2340,17 @@ mod tests {
         let mut stream_fallback = 48_000u32;
         stream_fallback = update_stream_fallback_rate(stream_fallback, Some(48_000));
         assert_eq!(stream_fallback, 48_000);
-        assert_eq!(choose_effective_rate(stream_fallback, None).round() as u32, 48_000);
+        assert_eq!(
+            choose_effective_rate(stream_fallback, None).round() as u32,
+            48_000
+        );
 
         stream_fallback = update_stream_fallback_rate(stream_fallback, Some(24_000));
         assert_eq!(stream_fallback, 24_000);
-        assert_eq!(choose_effective_rate(stream_fallback, None).round() as u32, 24_000);
+        assert_eq!(
+            choose_effective_rate(stream_fallback, None).round() as u32,
+            24_000
+        );
 
         assert_eq!(update_stream_fallback_rate(48_000, None), 48_000);
         assert_eq!(update_stream_fallback_rate(48_000, Some(0)), 48_000);
