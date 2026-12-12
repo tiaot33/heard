@@ -45,6 +45,10 @@ type Config struct {
 	LLMBaseURL           string
 	LLMAPIKey            string
 	LLMModel             string
+	CorrectionEnabled    bool
+	CorrectionBaseURL    string
+	CorrectionAPIKey     string
+	CorrectionModel      string
 	PipelineWorkers      int
 	PipelineLeaseTTL     time.Duration
 	PipelinePollInterval time.Duration
@@ -74,6 +78,25 @@ func (c Config) LLMEnabled() bool {
 	return strings.TrimSpace(c.LLMBaseURL) != "" ||
 		strings.TrimSpace(c.LLMAPIKey) != "" ||
 		strings.TrimSpace(c.LLMModel) != ""
+}
+
+func (c Config) EffectiveCorrectionBaseURL() string {
+	return cmp.Or(strings.TrimSpace(c.CorrectionBaseURL), strings.TrimSpace(c.LLMBaseURL))
+}
+
+func (c Config) EffectiveCorrectionAPIKey() string {
+	if key := strings.TrimSpace(c.CorrectionAPIKey); key != "" {
+		return key
+	}
+	corrURL := strings.TrimSpace(c.CorrectionBaseURL)
+	if corrURL == "" || sameURLOrigin(corrURL, c.LLMBaseURL) {
+		return strings.TrimSpace(c.LLMAPIKey)
+	}
+	return ""
+}
+
+func (c Config) EffectiveCorrectionModel() string {
+	return cmp.Or(strings.TrimSpace(c.CorrectionModel), strings.TrimSpace(c.LLMModel))
 }
 
 func (c Config) Validate() error {
@@ -138,6 +161,18 @@ func (c Config) Validate() error {
 		}
 	}
 
+	if c.CorrectionEnabled {
+		if err := validateHTTPURL("HEARD_LLM_CORRECT_BASE_URL", c.EffectiveCorrectionBaseURL()); err != nil {
+			errs = append(errs, err)
+		}
+		if c.EffectiveCorrectionAPIKey() == "" {
+			errs = append(errs, errors.New("HEARD_LLM_CORRECT_API_KEY (or HEARD_LLM_API_KEY) is required when HEARD_CORRECTION_ENABLED is true"))
+		}
+		if c.EffectiveCorrectionModel() == "" {
+			errs = append(errs, errors.New("HEARD_LLM_CORRECT_MODEL (or HEARD_LLM_MODEL) is required when HEARD_CORRECTION_ENABLED is true"))
+		}
+	}
+
 	if c.PipelineWorkers <= 0 {
 		errs = append(errs, errors.New("HEARD_PIPELINE_WORKERS must be positive"))
 	}
@@ -163,10 +198,57 @@ func validateHTTPURL(envName, raw string) error {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("%s must be a valid http(s) URL, got %q", envName, raw)
 	}
+	if strings.TrimSpace(u.Hostname()) == "" || strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("%s must contain a valid hostname, got %q", envName, raw)
+	}
+	if portStr := u.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("%s must have a valid port between 1 and 65535, got %q", envName, raw)
+		}
+	}
 	if u.Fragment != "" {
 		return fmt.Errorf("%s must not contain a URL fragment, got %q", envName, raw)
 	}
 	return nil
+}
+
+func sameURLOrigin(rawA, rawB string) bool {
+	schemeA, hostA, portA, okA := normalizedHTTPOrigin(rawA)
+	schemeB, hostB, portB, okB := normalizedHTTPOrigin(rawB)
+	return okA && okB && schemeA == schemeB && hostA == hostB && portA == portB
+}
+
+func normalizedHTTPOrigin(raw string) (scheme, host, port string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", "", false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", "", "", false
+	}
+	scheme = strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", "", "", false
+	}
+	host = strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || strings.HasSuffix(u.Host, ":") {
+		return "", "", "", false
+	}
+	port = u.Port()
+	if port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return "", "", "", false
+		}
+		port = strconv.Itoa(p)
+	} else if scheme == "https" {
+		port = "443"
+	} else {
+		port = "80"
+	}
+	return scheme, host, port, true
 }
 
 func Load(args []string, getenv func(string) string) (Config, error) {
@@ -187,6 +269,9 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		LLMBaseURL:           strings.TrimSpace(getenv("HEARD_LLM_BASE_URL")),
 		LLMAPIKey:            strings.TrimSpace(getenv("HEARD_LLM_API_KEY")),
 		LLMModel:             strings.TrimSpace(getenv("HEARD_LLM_MODEL")),
+		CorrectionBaseURL:    strings.TrimSpace(getenv("HEARD_LLM_CORRECT_BASE_URL")),
+		CorrectionAPIKey:     strings.TrimSpace(getenv("HEARD_LLM_CORRECT_API_KEY")),
+		CorrectionModel:      strings.TrimSpace(getenv("HEARD_LLM_CORRECT_MODEL")),
 		PipelineWorkers:      DefaultPipelineWorkers,
 		PipelineLeaseTTL:     DefaultPipelineLeaseTTL,
 		PipelinePollInterval: DefaultPipelinePollInterval,
@@ -225,6 +310,14 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		cfg.PipelineLeaseTTL = d
 	}
 
+	if raw := strings.TrimSpace(getenv("HEARD_CORRECTION_ENABLED")); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid HEARD_CORRECTION_ENABLED %q: %w", raw, err)
+		}
+		cfg.CorrectionEnabled = b
+	}
+
 	if raw := strings.TrimSpace(getenv("HEARD_PIPELINE_POLL_INTERVAL")); raw != "" {
 		d, err := time.ParseDuration(raw)
 		if err != nil {
@@ -254,6 +347,10 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	fs.StringVar(&cfg.LLMBaseURL, "llm-base-url", cfg.LLMBaseURL, "Cloud LLM base URL")
 	fs.StringVar(&cfg.LLMAPIKey, "llm-api-key", cfg.LLMAPIKey, "Cloud LLM API key")
 	fs.StringVar(&cfg.LLMModel, "llm-model", cfg.LLMModel, "Cloud LLM model")
+	fs.BoolVar(&cfg.CorrectionEnabled, "correction-enabled", cfg.CorrectionEnabled, "Enable optional LLM sparse transcript typo correction")
+	fs.StringVar(&cfg.CorrectionBaseURL, "llm-correct-base-url", cfg.CorrectionBaseURL, "Cloud LLM base URL for transcript correction")
+	fs.StringVar(&cfg.CorrectionAPIKey, "llm-correct-api-key", cfg.CorrectionAPIKey, "Cloud LLM API key for transcript correction")
+	fs.StringVar(&cfg.CorrectionModel, "llm-correct-model", cfg.CorrectionModel, "Cloud LLM model for transcript correction")
 	fs.IntVar(&cfg.PipelineWorkers, "pipeline-workers", cfg.PipelineWorkers, "Number of concurrent pipeline workers")
 	fs.DurationVar(&cfg.PipelineLeaseTTL, "pipeline-lease-ttl", cfg.PipelineLeaseTTL, "Lease TTL for claimed pipeline jobs")
 	fs.DurationVar(&cfg.PipelinePollInterval, "pipeline-poll-interval", cfg.PipelinePollInterval, "Pipeline job polling interval")
@@ -267,6 +364,10 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	}
 
 	cfg.ASRProvider = strings.ToLower(strings.TrimSpace(cfg.ASRProvider))
+	effCorrAPIKey := cfg.EffectiveCorrectionAPIKey()
+	cfg.CorrectionBaseURL = cfg.EffectiveCorrectionBaseURL()
+	cfg.CorrectionAPIKey = effCorrAPIKey
+	cfg.CorrectionModel = cfg.EffectiveCorrectionModel()
 	if strings.TrimSpace(cfg.InboxDir) == "" {
 		cfg.InboxDir = filepath.Join(cfg.DataDir, "inbox")
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
@@ -314,5 +315,55 @@ func TestConcurrentVectorSearchRace(t *testing.T) {
 		if err := <-errCh; err != nil {
 			t.Fatalf("concurrent search failed: %v", err)
 		}
+	}
+}
+
+func TestLexicalSearchUsesEffectiveCorrectedText(t *testing.T) {
+	ctx := t.Context()
+	store := seedSearchDB(t)
+
+	rawText := "今天评估飞数妙计与太瑞客户端。"
+	correctedText := "今天评估飞书妙记与Tauri客户端。"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+		VALUES ('s1', 99, '[我]', 'left', 90000, 95000, ?, 0.95, '2026-12-01T10:30:00Z')
+	`, rawText); err != nil {
+		t.Fatalf("insert raw segment: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		UPDATE transcript_segments SET corrected_text = ? WHERE session_id = 's1' AND seq = 99
+	`, correctedText); err != nil {
+		t.Fatalf("update corrected_text: %v", err)
+	}
+
+	searcher := NewSearcher(store, nil)
+
+	for _, q := range []string{"飞书妙记", "Tauri", "飞书"} {
+		hits, err := searcher.Search(ctx, Query{Query: q, Limit: 5})
+		if err != nil {
+			t.Fatalf("Search(%q): %v", q, err)
+		}
+		if len(hits) != 1 {
+			t.Fatalf("Search(%q) returned %d hits, want 1: %+v", q, len(hits), hits)
+		}
+		if hits[0].Snippet != correctedText {
+			t.Fatalf("Search(%q) snippet = %q, want %q", q, hits[0].Snippet, correctedText)
+		}
+	}
+
+	staleHits, err := searcher.Search(ctx, Query{Query: "飞数妙计", Limit: 5})
+	if err != nil {
+		t.Fatalf("Search(stale): %v", err)
+	}
+	if len(staleHits) != 0 {
+		t.Fatalf("expected 0 hits for replaced raw typo, got %+v", staleHits)
+	}
+
+	var storedRaw string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT text FROM transcript_segments WHERE session_id = 's1' AND seq = 99`).Scan(&storedRaw); err != nil {
+		t.Fatalf("select raw text: %v", err)
+	}
+	if storedRaw != rawText || !strings.Contains(storedRaw, "飞数妙计") {
+		t.Fatalf("raw text column mutated: got %q, want %q", storedRaw, rawText)
 	}
 }

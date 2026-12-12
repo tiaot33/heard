@@ -250,6 +250,52 @@ CREATE TABLE IF NOT EXISTS hotwords (
 );
 `,
 	},
+	{
+		version: 5,
+		name:    "transcript_correction_two_layer",
+		sql: `
+ALTER TABLE transcript_segments ADD COLUMN corrected_text TEXT NOT NULL DEFAULT '';
+ALTER TABLE audio_assets ADD COLUMN correction_done INTEGER NOT NULL DEFAULT 0;
+
+DROP TRIGGER IF EXISTS transcript_segments_ai;
+DROP TRIGGER IF EXISTS transcript_segments_ad;
+DROP TRIGGER IF EXISTS transcript_segments_au;
+DROP TABLE IF EXISTS transcript_segments_fts;
+DROP VIEW IF EXISTS transcript_segments_fts_source;
+
+CREATE VIEW transcript_segments_fts_source AS
+SELECT id, COALESCE(NULLIF(corrected_text, ''), text) AS text, session_id, speaker_label
+FROM transcript_segments;
+
+CREATE VIRTUAL TABLE transcript_segments_fts USING fts5(
+	text,
+	session_id UNINDEXED,
+	speaker_label UNINDEXED,
+	content='transcript_segments_fts_source',
+	content_rowid='id',
+	tokenize='trigram'
+);
+
+CREATE TRIGGER transcript_segments_ai AFTER INSERT ON transcript_segments BEGIN
+	INSERT INTO transcript_segments_fts(rowid, text, session_id, speaker_label)
+	VALUES (new.id, COALESCE(NULLIF(new.corrected_text, ''), new.text), new.session_id, new.speaker_label);
+END;
+
+CREATE TRIGGER transcript_segments_ad AFTER DELETE ON transcript_segments BEGIN
+	INSERT INTO transcript_segments_fts(transcript_segments_fts, rowid, text, session_id, speaker_label)
+	VALUES ('delete', old.id, COALESCE(NULLIF(old.corrected_text, ''), old.text), old.session_id, old.speaker_label);
+END;
+
+CREATE TRIGGER transcript_segments_au AFTER UPDATE ON transcript_segments BEGIN
+	INSERT INTO transcript_segments_fts(transcript_segments_fts, rowid, text, session_id, speaker_label)
+	VALUES ('delete', old.id, COALESCE(NULLIF(old.corrected_text, ''), old.text), old.session_id, old.speaker_label);
+	INSERT INTO transcript_segments_fts(rowid, text, session_id, speaker_label)
+	VALUES (new.id, COALESCE(NULLIF(new.corrected_text, ''), new.text), new.session_id, new.speaker_label);
+END;
+
+INSERT INTO transcript_segments_fts(transcript_segments_fts) VALUES('rebuild');
+`,
+	},
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {

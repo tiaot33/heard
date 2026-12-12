@@ -198,7 +198,8 @@ func (s *Searcher) searchLexical(ctx context.Context, rawQuery string, f compile
 		sqlBuf.WriteString(`
 			SELECT
 				ts.session_id, s.title, s.started_at, s.source_type, s.source_app,
-				ts.start_ms, ts.end_ms, ts.speaker_label, COALESCE(ss.display_name, ''), ts.text
+				ts.start_ms, ts.end_ms, ts.speaker_label, COALESCE(ss.display_name, ''),
+				COALESCE(NULLIF(ts.corrected_text, ''), ts.text)
 			FROM transcript_segments_fts
 			JOIN transcript_segments ts ON ts.id = transcript_segments_fts.rowid
 			JOIN sessions s ON s.id = ts.session_id
@@ -211,7 +212,8 @@ func (s *Searcher) searchLexical(ctx context.Context, rawQuery string, f compile
 		sqlBuf.WriteString(`
 			SELECT
 				ts.session_id, s.title, s.started_at, s.source_type, s.source_app,
-				ts.start_ms, ts.end_ms, ts.speaker_label, COALESCE(ss.display_name, ''), ts.text
+				ts.start_ms, ts.end_ms, ts.speaker_label, COALESCE(ss.display_name, ''),
+				COALESCE(NULLIF(ts.corrected_text, ''), ts.text)
 			FROM transcript_segments ts
 			JOIN sessions s ON s.id = ts.session_id
 			LEFT JOIN session_speakers ss
@@ -221,7 +223,7 @@ func (s *Searcher) searchLexical(ctx context.Context, rawQuery string, f compile
 	}
 
 	for _, tok := range likeTokens {
-		sqlBuf.WriteString(` AND ts.text LIKE ? ESCAPE '\'`)
+		sqlBuf.WriteString(` AND COALESCE(NULLIF(ts.corrected_text, ''), ts.text) LIKE ? ESCAPE '\'`)
 		args = append(args, "%"+escapeLikePattern(tok)+"%")
 	}
 
@@ -448,7 +450,7 @@ func (s *Searcher) narrowMultiSpeakerHit(ctx context.Context, h Hit, cs *cachedS
 	}
 
 	query := `
-		SELECT speaker_label, start_ms, end_ms, text
+		SELECT speaker_label, start_ms, end_ms, COALESCE(NULLIF(corrected_text, ''), text)
 		FROM transcript_segments
 		WHERE session_id = ?
 		  AND start_ms <= ?

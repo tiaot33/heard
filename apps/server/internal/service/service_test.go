@@ -3,10 +3,13 @@ package service
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +19,8 @@ import (
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
+	"github.com/tiaot33/heard/apps/server/internal/pipeline"
+	"github.com/tiaot33/heard/apps/server/internal/provider"
 )
 
 func setupServiceTest(t *testing.T) (*Service, *db.Store, string) {
@@ -491,5 +496,387 @@ func TestServiceHotwordsCRUDAndValidation(t *testing.T) {
 	}
 	if del.Deleted != 1 || del.Total != 1 || len(del.Hotwords) != 1 || del.Hotwords[0].Term != "OceanBase" {
 		t.Fatalf("unexpected DeleteHotwords output: %+v", del)
+	}
+}
+
+func TestGetTranscriptPagePreservesRawTextWhenCorrected(t *testing.T) {
+	ctx := t.Context()
+	svc, store, _ := setupServiceTest(t)
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('s-corr', '错字校正测试', 'desktop_macos', 'feishu', '2026-12-12T09:00:00Z', '2026-12-12T09:10:00Z', 600000, 'done', '2026-12-12T09:10:00Z', '2026-12-12T09:10:00Z')
+	`); err != nil {
+		t.Fatalf("insert session: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, created_at)
+		VALUES
+			('s-corr', 0, '[我]', 'left', 0, 3000, '我们参考了飞数妙计的导出体验。', '我们参考了飞书妙记的导出体验。', 0.95, '2026-12-12T09:01:00Z'),
+			('s-corr', 1, 'spk_0', 'right', 3500, 7000, '这段原话没有任何错别字。', '', 0.97, '2026-12-12T09:01:05Z'),
+			('s-corr', 2, 'spk_0', 'right', 7500, 10000, '相同文本不应展示 raw_text。', '相同文本不应展示 raw_text。', 0.96, '2026-12-12T09:01:10Z')
+	`); err != nil {
+		t.Fatalf("insert segments: %v", err)
+	}
+
+	page, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{SessionID: "s-corr"})
+	if err != nil {
+		t.Fatalf("GetTranscriptPage: %v", err)
+	}
+	if len(page.Entries) != 3 {
+		t.Fatalf("len(entries) = %d, want 3", len(page.Entries))
+	}
+	if page.Entries[0].Text != "我们参考了飞书妙记的导出体验。" || page.Entries[0].RawText != "我们参考了飞数妙计的导出体验。" {
+		t.Fatalf("entry[0] = %+v", page.Entries[0])
+	}
+	if page.Entries[1].Text != "这段原话没有任何错别字。" || page.Entries[1].RawText != "" {
+		t.Fatalf("entry[1] = %+v", page.Entries[1])
+	}
+	if page.Entries[2].Text != "相同文本不应展示 raw_text。" || page.Entries[2].RawText != "" {
+		t.Fatalf("entry[2] = %+v", page.Entries[2])
+	}
+
+	rawJSON, err := json.Marshal(page)
+	if err != nil {
+		t.Fatalf("marshal TranscriptPageOutput: %v", err)
+	}
+	var decoded struct {
+		Entries []map[string]any `json:"entries"`
+	}
+	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+		t.Fatalf("unmarshal TranscriptPageOutput: %v", err)
+	}
+	if _, hasRaw := decoded.Entries[0]["raw_text"]; !hasRaw {
+		t.Fatalf("expected raw_text in JSON for corrected entry[0]: %s", string(rawJSON))
+	}
+	if _, hasRaw := decoded.Entries[1]["raw_text"]; hasRaw {
+		t.Fatalf("expected raw_text omitted in JSON for uncorrected entry[1]: %s", string(rawJSON))
+	}
+	if _, hasRaw := decoded.Entries[2]["raw_text"]; hasRaw {
+		t.Fatalf("expected raw_text omitted in JSON for identical entry[2]: %s", string(rawJSON))
+	}
+}
+
+func TestLiveEndToEnd40SegmentsCorrectionSearchAndTranscript(t *testing.T) {
+	ctx := t.Context()
+	svc, store, dataDir := setupServiceTest(t)
+
+	typos := map[int]struct {
+		wrong string
+		right string
+	}{
+		3:  {wrong: "飞数妙计", right: "飞书妙记"},
+		11: {wrong: "太瑞", right: "Tauri"},
+		19: {wrong: "思快莱特", right: "SQLite"},
+		27: {wrong: "威斯帕", right: "Whisper"},
+		35: {wrong: "迪普格拉姆", right: "Deepgram"},
+	}
+
+	type asrSegJSON struct {
+		Start      float64 `json:"start"`
+		End        float64 `json:"end"`
+		Speaker    string  `json:"speaker"`
+		Text       string  `json:"text"`
+		Confidence float64 `json:"confidence"`
+	}
+	asrSegs := make([]asrSegJSON, 40)
+	expectedRaw := make([]string, 40)
+	expectedEdits := make([]provider.CorrectionEdit, 0, len(typos))
+	for i := range 40 {
+		var text string
+		if pair, ok := typos[i]; ok {
+			text = fmt.Sprintf("第%02d段讨论：%s在本季度语音记忆项目中的接入细节。", i, pair.wrong)
+			expectedEdits = append(expectedEdits, provider.CorrectionEdit{
+				Seq:  i,
+				From: pair.wrong,
+				To:   pair.right,
+			})
+		} else {
+			text = fmt.Sprintf("第%02d段讨论：确认单文件存储与极简部署策略保持不变。", i)
+		}
+		expectedRaw[i] = text
+		asrSegs[i] = asrSegJSON{
+			Start:      float64(i * 5),
+			End:        float64(i*5 + 4),
+			Speaker:    fmt.Sprintf("SPEAKER_%02d", i%2),
+			Text:       text,
+			Confidence: 0.95,
+		}
+	}
+
+	asrRespBytes, _ := json.Marshal(map[string]any{"segments": asrSegs})
+	patchContentBytes, _ := json.Marshal(provider.CorrectTranscriptResult{Edits: expectedEdits})
+	correctRespBytes, _ := json.Marshal(map[string]any{
+		"choices": []map[string]any{
+			{"message": map[string]any{"content": string(patchContentBytes)}},
+		},
+	})
+	sumRespBytes, _ := json.Marshal(map[string]any{
+		"choices": []map[string]any{
+			{"message": map[string]any{"content": `{"summary":"确认飞书妙记、Tauri、SQLite、Whisper 与 Deepgram 接入细节。","key_conclusions":["保留原始逐字稿不可变"],"action_items":[],"tags":["技术评审"],"speaker_hints":[]}`}},
+		},
+	})
+
+	mockCloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/audio/transcriptions":
+			_, _ = io.Copy(io.Discard, r.Body)
+			_, _ = w.Write(asrRespBytes)
+		case "/v1/chat/completions":
+			raw, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(raw), "待校正窗口") {
+				_, _ = w.Write(correctRespBytes)
+				return
+			}
+			_, _ = w.Write(sumRespBytes)
+		default:
+			http.Error(w, "not found", http.StatusNotFound)
+		}
+	}))
+	defer mockCloud.Close()
+
+	audioPath := filepath.Join(t.TempDir(), "live-40seg.wav")
+	audioBytes := []byte("RIFF-live-e2e-40-segments-audio-fixture")
+	if err := os.WriteFile(audioPath, audioBytes, 0o600); err != nil {
+		t.Fatalf("write wav: %v", err)
+	}
+	sum := sha256.Sum256(audioBytes)
+	ing, err := svc.IngestAudio(ctx, IngestAudioInput{
+		FilePath: audioPath,
+		Meta: map[string]any{
+			"schema_version": "1.0",
+			"source_type":    "manual_import",
+			"source_app":     "feishu",
+			"channel_layout": "mono_mixed",
+			"codec":          "wav",
+			"started_at":     "2026-12-12T10:00:00Z",
+			"duration_ms":    200000,
+			"sha256":         hex.EncodeToString(sum[:]),
+		},
+	})
+	if err != nil {
+		t.Fatalf("IngestAudio: %v", err)
+	}
+
+	asr, err := provider.NewOpenAICompatASR(provider.OpenAICompatASRConfig{
+		BaseURL: mockCloud.URL + "/v1", APIKey: "k", Model: "whisper-1", Language: "zh",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatASR: %v", err)
+	}
+	llm, err := provider.NewOpenAICompatLLM(provider.OpenAICompatLLMConfig{
+		BaseURL: mockCloud.URL + "/v1", APIKey: "k", Model: "gpt-4o-mini",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM: %v", err)
+	}
+
+	if _, _, err := store.AddHotwords(ctx, []string{"飞书妙记", "Tauri", "SQLite", "Whisper", "Deepgram"}, time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("AddHotwords: %v", err)
+	}
+
+	worker, err := pipeline.NewWorker(pipeline.WorkerConfig{
+		Store:     store,
+		DataDir:   dataDir,
+		ASR:       asr,
+		LLM:       llm,
+		Corrector: llm,
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	processed, err := worker.ProcessNext(ctx)
+	if !processed || err != nil {
+		t.Fatalf("ProcessNext = (%v, %v), want (true, nil)", processed, err)
+	}
+
+	// 1. Verify search matches all 5 corrected terms and rejects the 5 replaced typos.
+	for _, pair := range typos {
+		hits, err := svc.SearchMemories(ctx, SearchMemoriesInput{Query: pair.right, Limit: 10})
+		if err != nil {
+			t.Fatalf("SearchMemories(%q): %v", pair.right, err)
+		}
+		if hits.Total != 1 || !strings.Contains(hits.Results[0].Snippet, pair.right) {
+			t.Fatalf("SearchMemories(%q) = %+v, want 1 hit containing %q", pair.right, hits, pair.right)
+		}
+		stale, err := svc.SearchMemories(ctx, SearchMemoriesInput{Query: pair.wrong, Limit: 10})
+		if err != nil {
+			t.Fatalf("SearchMemories(%q): %v", pair.wrong, err)
+		}
+		if stale.Total != 0 {
+			t.Fatalf("SearchMemories(stale %q) = %+v, want 0 hits", pair.wrong, stale)
+		}
+	}
+
+	// 2. Collect all transcript pages and verify corrected text + preserved raw_text.
+	var allEntries []TranscriptEntry
+	for pageNum := 1; ; pageNum++ {
+		p, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{
+			SessionID: ing.SessionID,
+			Page:      new(pageNum),
+			PageSize:  MaxTranscriptPageRunes,
+		})
+		if err != nil {
+			t.Fatalf("GetTranscriptPage(page=%d): %v", pageNum, err)
+		}
+		allEntries = append(allEntries, p.Entries...)
+		if !p.HasMore {
+			break
+		}
+	}
+	if len(allEntries) != 40 {
+		t.Fatalf("total transcript entries = %d, want 40", len(allEntries))
+	}
+	for i, entry := range allEntries {
+		if pair, ok := typos[i]; ok {
+			wantCorrected := strings.Replace(expectedRaw[i], pair.wrong, pair.right, 1)
+			if entry.Text != wantCorrected || entry.RawText != expectedRaw[i] {
+				t.Fatalf("entry[%d] = {Text:%q, RawText:%q}, want {Text:%q, RawText:%q}",
+					i, entry.Text, entry.RawText, wantCorrected, expectedRaw[i])
+			}
+		} else {
+			if entry.Text != expectedRaw[i] || entry.RawText != "" {
+				t.Fatalf("uncorrected entry[%d] = {Text:%q, RawText:%q}, want {Text:%q, RawText:\"\"}",
+					i, entry.Text, entry.RawText, expectedRaw[i])
+			}
+		}
+	}
+
+	// 3. Verify SQLite transcript_segments.text is byte-identical to ASR output.
+	rows, err := store.Reader().QueryContext(ctx, `
+		SELECT seq, text FROM transcript_segments WHERE session_id = ? ORDER BY seq ASC
+	`, ing.SessionID)
+	if err != nil {
+		t.Fatalf("query transcript_segments.text: %v", err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var (
+			seq     int
+			rawText string
+		)
+		if err := rows.Scan(&seq, &rawText); err != nil {
+			t.Fatalf("scan raw text: %v", err)
+		}
+		if seq != count || rawText != expectedRaw[seq] {
+			t.Fatalf("SQLite transcript_segments.text[seq=%d] = %q, want byte-identical %q", seq, rawText, expectedRaw[seq])
+		}
+		count++
+	}
+	if count != 40 {
+		t.Fatalf("SQLite segment count = %d, want 40", count)
+	}
+}
+
+func TestGetTranscriptPageAlignedRawTextForOversizedSegment(t *testing.T) {
+	ctx := t.Context()
+	svc, store, _ := setupServiceTest(t)
+
+	// Case A: 10,000-rune segment with only the last 4 runes corrected.
+	prefix := strings.Repeat("这是一段用于长文本对齐分页验证的标准中文会议记录内容。", 384) // 384 * 26 = 9984 runes
+	rawLong := prefix + "末尾记录飞数妙计功能验证完成。"                                   // 9984 + 15 = 9999 runes
+	corrLong := prefix + "末尾记录飞书妙记功能验证完成。"
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('s-long', '长段对齐测试', 'desktop_macos', 'feishu', '2026-12-12T09:00:00Z', '2026-12-12T10:00:00Z', 3600000, 'done', '2026-12-12T10:00:00Z', '2026-12-12T10:00:00Z')
+	`); err != nil {
+		t.Fatalf("insert s-long: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, created_at)
+		VALUES ('s-long', 0, '[我]', 'left', 0, 3600000, ?, ?, 0.95, '2026-12-12T09:01:00Z')
+	`, rawLong, corrLong); err != nil {
+		t.Fatalf("insert long segment: %v", err)
+	}
+
+	page1, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{
+		SessionID: "s-long",
+		Page:      new(1),
+		PageSize:  200,
+	})
+	if err != nil {
+		t.Fatalf("GetTranscriptPage(1): %v", err)
+	}
+	if len(page1.Entries) != 1 || page1.Entries[0].RawText != "" {
+		t.Fatalf("unmodified page 1 must omit raw_text, got len=%d rawRunes=%d", len(page1.Entries), utf8.RuneCountInString(page1.Entries[0].RawText))
+	}
+
+	lastPage, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{
+		SessionID: "s-long",
+		Page:      new(page1.TotalPages),
+		PageSize:  200,
+	})
+	if err != nil {
+		t.Fatalf("GetTranscriptPage(last): %v", err)
+	}
+	if len(lastPage.Entries) != 1 {
+		t.Fatalf("last page entries = %d, want 1", len(lastPage.Entries))
+	}
+	lastEntry := lastPage.Entries[0]
+	if !strings.Contains(lastEntry.Text, "飞书妙记") || !strings.Contains(lastEntry.RawText, "飞数妙计") {
+		t.Fatalf("last page missing aligned diff: text=%q raw=%q", lastEntry.Text, lastEntry.RawText)
+	}
+	if rawRunes := utf8.RuneCountInString(lastEntry.RawText); rawRunes > 220 {
+		t.Fatalf("last page raw_text too large: %d runes (want bounded near pageSize=200)", rawRunes)
+	}
+
+	// Case B: Length-changing edits ("太瑞" -> "Tauri", "威斯帕" -> "Whisper") in different pages.
+	partA := strings.Repeat("甲组讨论前端框架。", 25) // 225 runes
+	partB := strings.Repeat("乙组讨论数据库。", 50)  // 400 runes
+	partC := strings.Repeat("丙组讨论语音转写。", 25) // 225 runes
+	rawVar := "开头提到太瑞客户端。" + partA + partB + partC + "最后接入威斯帕模型。"
+	corrVar := "开头提到Tauri客户端。" + partA + partB + partC + "最后接入Whisper模型。"
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('s-var', '变长对齐测试', 'desktop_macos', 'feishu', '2026-12-12T10:00:00Z', '2026-12-12T10:20:00Z', 1200000, 'done', '2026-12-12T10:20:00Z', '2026-12-12T10:20:00Z')
+	`); err != nil {
+		t.Fatalf("insert s-var: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, created_at)
+		VALUES ('s-var', 0, '[我]', 'left', 0, 1200000, ?, ?, 0.95, '2026-12-12T10:01:00Z')
+	`, rawVar, corrVar); err != nil {
+		t.Fatalf("insert var segment: %v", err)
+	}
+
+	var sawTauriDiff, sawWhisperDiff bool
+	unmodifiedMiddlePages := 0
+	for p := 1; ; p++ {
+		pg, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{
+			SessionID: "s-var",
+			Page:      new(p),
+			PageSize:  200,
+		})
+		if err != nil {
+			t.Fatalf("GetTranscriptPage(s-var, %d): %v", p, err)
+		}
+		for _, e := range pg.Entries {
+			if strings.Contains(e.Text, "Tauri") {
+				if !strings.Contains(e.RawText, "太瑞") || utf8.RuneCountInString(e.RawText) > 220 {
+					t.Fatalf("Tauri page bad raw_text: %q", e.RawText)
+				}
+				sawTauriDiff = true
+			} else if strings.Contains(e.Text, "Whisper") {
+				if !strings.Contains(e.RawText, "威斯帕") || utf8.RuneCountInString(e.RawText) > 220 {
+					t.Fatalf("Whisper page bad raw_text: %q", e.RawText)
+				}
+				sawWhisperDiff = true
+			} else if e.RawText == "" {
+				unmodifiedMiddlePages++
+			} else {
+				t.Fatalf("unmodified page %d unexpectedly emitted raw_text: %q", p, e.RawText)
+			}
+		}
+		if !pg.HasMore {
+			break
+		}
+	}
+	if !sawTauriDiff || !sawWhisperDiff || unmodifiedMiddlePages == 0 {
+		t.Fatalf("aligned pagination summary unexpected: tauri=%v whisper=%v unmodified=%d", sawTauriDiff, sawWhisperDiff, unmodifiedMiddlePages)
 	}
 }

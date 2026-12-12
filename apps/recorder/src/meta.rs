@@ -1,7 +1,10 @@
 use crate::cli::AudioCodec;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::fs::{self, File, OpenOptions};
+#[cfg(not(unix))]
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -382,6 +385,27 @@ pub fn current_hostname() -> String {
     }
 }
 
+pub fn resolve_windows_data_dir(
+    appdata: Option<&str>,
+    local_appdata: Option<&str>,
+    userprofile: Option<&str>,
+    temp_dir: &Path,
+) -> PathBuf {
+    if let Some(dir) = appdata.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir).join("heard-recorder");
+    }
+    if let Some(dir) = local_appdata.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(dir).join("heard-recorder");
+    }
+    if let Some(profile) = userprofile.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(profile)
+            .join("AppData")
+            .join("Roaming")
+            .join("heard-recorder");
+    }
+    temp_dir.join("heard-recorder")
+}
+
 pub fn default_data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("HEARD_RECORDER_DATA_DIR")
         && !dir.trim().is_empty()
@@ -399,15 +423,30 @@ pub fn default_data_dir() -> PathBuf {
                 .join("heard-recorder");
         }
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
+    #[cfg(target_os = "windows")]
     {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("heard-recorder");
+        let appdata = std::env::var("APPDATA").ok();
+        let local_appdata = std::env::var("LOCALAPPDATA").ok();
+        let userprofile = std::env::var("USERPROFILE").ok();
+        resolve_windows_data_dir(
+            appdata.as_deref(),
+            local_appdata.as_deref(),
+            userprofile.as_deref(),
+            &std::env::temp_dir(),
+        )
     }
-    std::env::temp_dir().join("heard-recorder")
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("heard-recorder");
+        }
+        std::env::temp_dir().join("heard-recorder")
+    }
 }
 
 pub fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -660,5 +699,39 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"{\"token\":\"secret\"}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_default_data_dir_prefers_appdata_then_local_then_userprofile_over_temp() {
+        let tmp = Path::new(r"C:\Temp");
+        assert_eq!(
+            resolve_windows_data_dir(
+                Some(r"C:\Users\Alice\AppData\Roaming"),
+                Some(r"C:\Users\Alice\AppData\Local"),
+                Some(r"C:\Users\Alice"),
+                tmp,
+            ),
+            PathBuf::from(r"C:\Users\Alice\AppData\Roaming").join("heard-recorder")
+        );
+        assert_eq!(
+            resolve_windows_data_dir(
+                Some("   "),
+                Some(r"C:\Users\Alice\AppData\Local"),
+                Some(r"C:\Users\Alice"),
+                tmp,
+            ),
+            PathBuf::from(r"C:\Users\Alice\AppData\Local").join("heard-recorder")
+        );
+        assert_eq!(
+            resolve_windows_data_dir(None, Some(""), Some(r"C:\Users\Alice"), tmp),
+            PathBuf::from(r"C:\Users\Alice")
+                .join("AppData")
+                .join("Roaming")
+                .join("heard-recorder")
+        );
+        assert_eq!(
+            resolve_windows_data_dir(None, None, None, tmp),
+            tmp.join("heard-recorder")
+        );
     }
 }

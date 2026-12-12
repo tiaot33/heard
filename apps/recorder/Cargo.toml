@@ -19,7 +19,6 @@ clap = { version = "4.6.10", features = ["derive"] }
 cpal = "0.18.2"
 ctrlc = { version = "3.5.4", features = ["termination"] }
 hound = "3.5.1"
-libc = "0.2"
 opus-pure = "0.2.6"
 ringbuf = "0.6.0"
 rubato = { version = "5.1.1", default-features = false }
@@ -31,5 +30,33 @@ time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
 ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 cidre = { version = "0.30.1", default-features = false, features = ["core_audio", "macos_14_4"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wasapi = "0.28.0"
+windows-core = "0.62.2"
+windows = { version = "0.62.2", features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }

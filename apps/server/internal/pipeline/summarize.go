@@ -40,7 +40,7 @@ func BuildSummarizeRequest(sess db.Session, segments []db.TranscriptSegment, spe
 			Speaker: seg.SpeakerLabel,
 			StartMs: seg.StartMs,
 			EndMs:   seg.EndMs,
-			Text:    seg.Text,
+			Text:    seg.EffectiveText(),
 		}
 	}
 
