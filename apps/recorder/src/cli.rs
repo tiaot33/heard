@@ -114,6 +114,15 @@ fn parse_url_port(port_str: &str) -> Result<u16> {
     Ok(port)
 }
 
+pub fn normalize_server_url(raw: &str) -> Result<String> {
+    if raw.chars().any(char::is_control) {
+        bail!("server_url must not contain whitespace or control characters");
+    }
+    let trimmed = raw.trim();
+    validate_server_url(trimmed)?;
+    Ok(normalized_server_url_key(trimmed))
+}
+
 pub fn validate_server_url(raw: &str) -> Result<()> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2857,7 +2866,7 @@ impl fmt::Debug for ResolvedRuntimeArgs {
     }
 }
 
-fn normalized_server_url_key(raw: &str) -> String {
+pub(crate) fn normalized_server_url_key(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if let Some((scheme, rest)) = trimmed.split_once("://") {
         let (authority, path) = match rest.find('/') {
