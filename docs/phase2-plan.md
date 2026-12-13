@@ -1,6 +1,6 @@
 # 二阶段开发流程与分 Issue 交付计划
 
-> **当前执行进度（截至 2026-12-13，`main` `906d248`）**：**Wave 0 ~ Wave 3 全部 8 个开发 Issue 已合入 `main`**（#7、#10、#8、#3、#4、#11、#12、#9，父 Issue #2 与 #6 已关闭），`apps/server`、`apps/recorder`、`apps/desktop` 单元测试全绿。当前仅剩 **Wave 4 的 #13（安克 `lark-cli`）与 #14（Plaud V2）**（待真实外部账号样本与实测后开工，父 Issue #5 保持打开），以及 **#4 / #9 的 Windows 真机 Live & Perf 实测补齐**。
+> **当前执行进度（截至 2026-12-13，`main` `b642a67`）**：**Wave 0 ~ Wave 4 全部 10 个开发 Issue 均已合入 `main`**（#7、#10、#8、#3、#4、#11、#12、#9、#13、#14，父 Issue #2、#5、#6 均已关闭），`apps/server`、`apps/recorder`、`apps/desktop` 单元测试全绿。当前仅剩外部硬件实测补跑项：**#4 / #9 的 Windows 真机 Live & Perf 实测**，以及 **#14 在已绑定硬件的 Plaud 账号下的 Live 联调**。
 
 本文档把二期 5 个主题 Issue（#2、#3、#4、#5、#6）拆解为 10 个一一对应单 PR 的 GitHub Issue（沿用单 PR 粒度的 #3、#4，新增共用底座 #7，并在父 Issue #2、#6、#5 下挂载子 Issue #8 到 #14）。本文档只规划交付顺序、文件边界与验收门禁，不包含业务代码实现，也不附加排期。
 
@@ -49,7 +49,7 @@
 | Wave 1 | #7、#10 | 同时打通 recorder 公共底座与 server migration v4 | **已完成**（已合入 `main`） |
 | Wave 2 | #8、#3、#4、#11 | 最大并发度（4 路并行），原型提前评审且同步推进 migration v5 | **已完成**（PR #15/#16/#18 及 #11 合入 `main`；#4 待 Windows 真机实测） |
 | Wave 3 | #9、#12 | 落地双端桌面界面，并打通 migration v6 与统一 Pull 底座 | **已完成**（PR #17/#19 合入 `main`；#9 待 Windows 真机实测） |
-| Wave 4 | #13、#14 | 双硬件拉取适配器并行收尾 | **待开工**（缺 `lark-cli` / Plaud 真实环境与样本） |
+| Wave 4 | #13、#14 | 双硬件拉取适配器并行收尾 | **已完成**（PR #20 / PR #21 合入 `main`，父 Issue #5 已关闭；#14 待已绑设备 Plaud 账号补跑 Live） |
 
 ```mermaid
 flowchart LR
@@ -188,32 +188,32 @@ flowchart LR
 
 ---
 
-### #13：安克 AI 录音豆 `lark-cli` 拉取适配器（父 Issue #5，Wave 4，Review-gated）
+### #13：安克 AI 录音豆 `lark-cli` 拉取适配器（父 Issue #5，Wave 4，Review-gated，已完成 PR #20）
 
-- [ ] **Depends on**：#12，以及开工前在真实飞书环境确认 `lark-cli` 妙记列表/下载命令与安克来源过滤字段。
-- [ ] **Files**：`apps/server/internal/pullsync/anker_lark.go`（新增）、`apps/server/internal/config/config.go`、`apps/server/cmd/heard/main.go`。
-- [ ] **One change**：实现安克录音豆 Pull Source Adapter，通过外部命令调用已授权的 `lark-cli` 增量拉取安克妙记元数据与原始音频流，按 `minute_token` + SHA-256 双重去重送入统一收件箱。
-- [ ] **Visible result**：安克录音豆同步到飞书妙记的新录音按周期自动进入 `heard` 收件箱并完成转写与检索，重复轮询零重复入库。
-- [ ] **Unit**：`cd apps/server && go test ./... -count=1` 全绿；用 fake `lark-cli` 可执行脚本单测覆盖增量拉取、非安克妙记过滤、命令超时退出、部分失败时不误推游标。
-- [ ] **Live**（需已登录真实 `lark-cli` 环境）：对真实安克录音豆产生的飞书妙记执行两次同步，验证首次成功入箱并生成 `offline_bean` 会话（`started_at` 准确），第二次同步 0 新增且不触发重复转写。
-- [ ] **Perf**：指标为增量空轮询（无新妙记）耗时与单条 30 分钟音频拉取入箱峰值 RSS；探针为连续 5 次空轮询计时并采样 RSS；对照 `main` 空载 RSS（~20 MB）；失败红线为空轮询超过 10 秒或单条大文件拉取峰值 RSS 超过 150 MB。
-- [ ] **Review gate**：开工前需操作者提供一次真实 `lark-cli` 妙记 JSON 样本以锁定安克过滤规则。
+- [x] **Depends on**：#12，以及开工前在真实飞书环境确认 `lark-cli` 妙记列表/下载命令与安克来源过滤字段（实测已授权 `lark-cli v1.0.101` 锁定 `cover == ""` + 音频流 + `<10位Unix秒>_<UUID>.<ext>` 规则与真实起始时间）。
+- [x] **Files**：`apps/server/internal/pullsync/anker_lark.go`、`anker_lark_unix.go`、`anker_lark_other.go`、`anker_lark_test.go`、`apps/server/internal/config/config.go`、`apps/server/cmd/heard/main.go`。
+- [x] **One change**：实现安克录音豆 Pull Source Adapter，通过外部命令调用已授权的 `lark-cli` 获取元数据与签名直链，配合纯 Go `net/http` 流式 `HEAD`/`GET`、RFC 3533 Ogg 帧完整性校验与进程组超时清理增量入箱，按 `minute_token` + SHA-256 双重去重。
+- [x] **Visible result**：安克录音豆同步到飞书妙记的新录音按周期自动进入 `heard` 收件箱并还原真实录制时间 `started_at`，重复轮询零重复入库。
+- [x] **Unit**：`cd apps/server && CGO_ENABLED=0 go test ./... -count=1`（14/14 包）、`go test -race`、`go vet` 与 macOS/Windows 零 CGO 构建全绿；通过双模型只读 `/interrogate`（Codex + Gemini 4 Carbon）11 项发现全部修复并补齐回归单测。
+- [x] **Live**：对本机真实已授权 `lark-cli` 跑通连续两次同步：Sync #1 入箱 2 条真实安克录音（`obcnrtxba28b7263t1q4iy83` `started_at=2026-12-12T12:59:08Z`、`11,623,433` 字节 `ogg_opus`；`obcnsfnry72r466yeh825oog` `30,944,761` 字节），Sync #2 `ingested=0` 且维持 2 条会话/资产/任务无重复转写。
+- [x] **Perf**：连续 5 次真实空轮询 `783ms` 到 `920ms`（均值 `830ms`，红线 `< 10s`）；30 分钟 48 kHz 立体声 WAV（`329.6 MiB`）流式拉取峰值 RSS `19.2 MiB`（红线 `< 150 MB`）。
+- [x] **Review gate**：已由操作者确认过滤规则与起始时间并批准合入 `main`（PR #20）。
 
 ---
 
-### #14：Plaud 官方 `@plaud-ai/cli` / MCP V2 拉取适配器（父 Issue #5，Wave 4，Review-gated）
+### #14：Plaud 官方 `@plaud-ai/cli` / MCP V2 拉取适配器（父 Issue #5，Wave 4，Review-gated，已完成 PR #21；待已绑硬件账号补跑 Live）
 
-- [ ] **Depends on**：#12（可与 #13 并行），以及开工前实测国行 `plaud.cn` 兼容性与确认部署形态（主进程外调 CLI 还是独立同步命令 / sidecar，以保持主 Go Docker 镜像零 Node.js 依赖）。
-- [ ] **Files**：`apps/server/internal/pullsync/plaud.go`（新增）或独立同步子命令/sidecar 目录、`apps/server/internal/config/config.go`、`apps/server/cmd/heard/main.go`。
-- [ ] **One change**：实现 Plaud V2 Pull Source Adapter，基于 `changes` 游标增量拉取新录音元数据与原始音频（单文件上限 512 MiB，即时下载 24 小时临时链接落盘），支持无头环境 OAuth 2.0 令牌安全托管（`0600`）与刷新；严禁引入 AGPL 社区逆向库。
-- [ ] **Visible result**：开启 PCS 的 Plaud 账号新录音自动增量进入 `heard` 统一收件箱，零 Cloudflare WAF 拦截、不消耗 Plaud Credits。
-- [ ] **Unit**：`cd apps/server && go test ./... -count=1` 全绿；用 mock V2 `changes` / `recordings get` 输出单测覆盖游标增量、临时链接过期重试、超大文件（>512 MiB）边界保护与 OAuth 令牌失效告警。
-- [ ] **Live**（需真实 Plaud 账号完成一次浏览器 OAuth 授权）：连续两次运行同步，验证新录音自动下载并进入 `apps/server` 归档，第二次运行游标无重复拉取；如涉及国行账号需明确记录实测结果。
-- [ ] **Perf**：指标为增量空轮询耗时、单条音频流式转存峰值 RSS，以及主 `apps/server` Docker 镜像体积增量；探针为 `docker images` 与实测拉取时 `ps -o rss=`（对照 `main` Docker 镜像体积基线）；失败红线为主 Go Docker 镜像因引入 Node.js 膨胀超过 10 MB（即 Node 运行时必须解耦在 sidecar 或宿主机）或拉取峰值 RSS 超过 150 MB。
-- [ ] **Review gate**：开工前需操作者确认目标 Plaud 区域（国际版 vs 国行实测结果）与部署形态（独立同步工具 vs sidecar）。
+- [x] **Depends on**：#12（与 #13 并行），已在临时目录拆包实证 `@plaud-ai/cli@0.3.19` 与 `@plaud-ai/mcp@0.3.18` V2 线协议并采用纯 Go `net/http` 实现（零 Node.js 运行时与零 `posthog-node` 遥测）。
+- [x] **Files**：`apps/server/internal/pullsync/plaud.go`、`plaud_flock_unix.go`、`plaud_flock_other.go`、`plaud_test.go`、`apps/server/internal/config/config.go`、`apps/server/cmd/heard/main.go`、`apps/server/internal/cli/cli.go`。
+- [x] **One change**：实现纯 Go Plaud V2 Pull Source Adapter 与 `heard plaud import-token|status|sync` 命令，覆盖 Plaud 4.0 Identity OAuth2 与 Legacy Portal 链路、`get_changes` 游标与 `INVALID_CURSOR` 恢复、`501 UNSUPPORTED` 回退 `list_recordings`、24 小时临时链接防降级/防 SSRF 流式下载（512 MiB 上限）与 `0600` + `flock` 并发安全令牌刷新。
+- [x] **Visible result**：开启 PCS 的 Plaud 账号完成一次桌面 `npx @plaud-ai/cli@latest login` 并 `heard plaud import-token` 后即可纯 Go 定时增量入箱，零 Cloudflare WAF 拦截、零 Node.js 镜像膨胀。
+- [x] **Unit**：`cd apps/server && CGO_ENABLED=0 go test ./... -count=1`（14/14 包）、`go test -race`、`go vet` 与跨平台零 CGO 构建全绿；通过双模型只读 `/interrogate`（Codex + Gemini 4 Carbon）全部 13 组根因修复并补齐回归单测。
+- [ ] **Live**（待已绑定 Plaud 硬件的账号补跑）：实测注册国际版 `plaud.ai` 空账号登录需先绑定硬件设备；待有激活账号后执行 `npx @plaud-ai/cli@latest login` -> `heard plaud import-token` -> 连续两次 `heard plaud sync` 验证真接口入箱与幂等。
+- [x] **Perf**：64 MiB WAV 流式拉取耗时 `73.3ms`、`HeapInuse = 1.86 MB`（红线 `< 150 MB`），连续 5 次空轮询均值 `263.6µs`，主 Go 镜像因零 Node.js 依赖增量为 `0 MB`。
+- [x] **Review gate**：已由操作者批准合入 `main`（PR #21，父 Issue #5 已关闭）。
 
 ---
 
 ## 5. 剩余推进入口
 
-Wave 0 ~ Wave 3 已全部收口至 `main`（`906d248`）。后续推进 Wave 4 时，先补齐 #13（`lark-cli` 妙记 JSON 样本）或 #14（Plaud 区域账号实测与部署形态确认）的前置条件即可并行启动；Windows 真机就绪后可补跑 #4 与 #9 的 Live / Perf 验收项。
+Wave 0 ~ Wave 4 全部 10 个开发 Issue 已收口至 `main`（`b642a67`），三个父 Issue（#2、#5、#6）均已关闭。后续仅需在外部硬件条件就绪时补跑：Windows 真机补测 #4 与 #9 的 Live / Perf，以及绑定 Plaud 硬件账号后补跑 #14 的 Live 联调。

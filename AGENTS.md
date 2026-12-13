@@ -2,7 +2,7 @@
 
 `heard` 是一套**个人全场景语音记忆系统**：用极简电脑双轨内录器采集会议声音，经由统一音频收件箱汇聚到轻量 Go 服务端完成云端转写、说话人归类、统计分析与 AI 纪要，最终通过 MCP / CLI / SDK + `SKILL.md` 开放给个人 AI 使用。
 
-> **项目阶段与交接必读**：本项目从 `/Users/dur/code/airpods-record` 的路线 B 方案独立拆出（不含硬件录音豆研发）。**一期与二期核心功能均已落地**：含双端 `apps/recorder`（macOS CoreAudio Process Tap + Windows WASAPI Process Loopback/自动降级 + 无损 WAV / BSD Ogg Opus 编码 + `config.json` 持久化热更新）、纯 Rust 原生桌面托盘与设置端 `apps/desktop`（`longbridge/nsh` 0.9.0，单进程内嵌 `heard_recorder`），以及完整 Go `apps/server`（收件箱、个人热词表 ASR 透传、LLM 稀疏词级 Patch 错字校对、`pullsync` 拉取底座与 `inbox/plaud` / `inbox/anker` 时间提取）。当前剩余二期收尾项为安克录音豆（#13）与 Plaud（#14）拉取适配器、Windows 真机实测验证，以及可选 `apps/local-infer`（服务端隐私与静态加密增强暂缓）。开始修改代码前，请先阅读 [docs/architecture.md](docs/architecture.md)、[docs/background-handoff.md](docs/background-handoff.md) 与 [docs/desktop-gui-adr.md](docs/desktop-gui-adr.md)。
+> **项目阶段与交接必读**：本项目从 `/Users/dur/code/airpods-record` 的路线 B 方案独立拆出（不含硬件录音豆研发）。**一期与二期全部 10 个核心开发 Issue 均已落地合入 `main`**：含双端 `apps/recorder`（macOS CoreAudio Process Tap + Windows WASAPI Process Loopback/自动降级 + 无损 WAV / BSD Ogg Opus 编码 + `config.json` 持久化热更新）、纯 Rust 原生桌面托盘与设置端 `apps/desktop`（`longbridge/nsh` 0.9.0，单进程内嵌 `heard_recorder`），以及完整 Go `apps/server`（收件箱、个人热词表 ASR 透传、LLM 稀疏词级 Patch 错字校对、`pullsync` 拉取底座、`inbox/plaud` 与 `inbox/anker` 时间提取、安克录音豆 `lark-cli` 适配器与纯 Go Plaud V2 适配器及 CLI 令牌托管）。当前剩余外部硬件实测项为 Windows 真机实测（#4/#9）与已绑设备的 Plaud 真账号 Live 联调（#14），以及可选 `apps/local-infer`（服务端隐私与静态加密增强暂缓）。开始修改代码前，请先阅读 [docs/architecture.md](docs/architecture.md)、[docs/background-handoff.md](docs/background-handoff.md) 与 [docs/desktop-gui-adr.md](docs/desktop-gui-adr.md)。
 
 ---
 

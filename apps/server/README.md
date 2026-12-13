@@ -7,7 +7,7 @@
 1. **统一收件箱与可插拔拉取底座 (`ingest` / `pullsync`)**：
    - `POST /api/v1/ingest/upload`（Bearer Token 鉴权 + SHA-256 幂等去重 + `ingest-meta.schema.json` 严格校验）
    - `inbox/` 目录监听：支持 `inbox/plaud/`、`inbox/anker/` 子目录自动标为 `offline_bean`，并优先从音频容器 `creation_time` 与文件名提取真实录制时间 `started_at`
-   - 可插拔 `internal/pullsync` 调度与 `pull_sync_cursors` 游标底座（migration v6，支持外部 ID + SHA-256 双重去重；安克 #13 与 Plaud #14 具体适配器待接入）
+   - 可插拔 `internal/pullsync` 调度与 `pull_sync_cursors` 游标底座（migration v6，支持外部 ID + SHA-256 双重去重），已内置 **安克录音豆 `AnkerLarkAdapter`**（`HEARD_ANKER_LARK_ENABLED=true`，调用本地已授权 `lark-cli` + 纯 Go 流式下载与 RFC 3533 Ogg 完整性校验）与 **Plaud V2 纯 Go `PlaudAdapter`**（`HEARD_PLAUD_ENABLED=true`，支持 `get_changes` 游标、`501` 回退 `list_recordings`、`0600` 令牌安全托管与 `heard plaud import-token|status|sync`）
 2. **云端处理流水线与错字治理 (`pipeline`)**：
    - 跨设备时间轴合并（双轨为主轨、单轨为备份轨）、`ffmpeg` 左右声道拆分（兼容 WAV 与双轨 Ogg Opus）
    - **个人热词表 ASR 引导**：维护人名/专有名词热词（CLI / `GET|POST|DELETE /api/v1/hotwords`），自动透传 OpenAI `prompt` 与 Deepgram `keyterm`
@@ -37,6 +37,9 @@ HEARD_DATA_DIR=./data go run ./cmd/heard search --query "报价方案" --json
 HEARD_DATA_DIR=./data go run ./cmd/heard drafts list --status pending_review --json
 HEARD_DATA_DIR=./data go run ./cmd/heard hotwords add "张伟" "Deepgram" "CoreAudio"
 HEARD_DATA_DIR=./data go run ./cmd/heard hotwords list --json
+HEARD_DATA_DIR=./data go run ./cmd/heard plaud status --json
+HEARD_DATA_DIR=./data go run ./cmd/heard plaud import-token
+HEARD_DATA_DIR=./data go run ./cmd/heard plaud sync --json
 HEARD_DATA_DIR=./data go run ./cmd/heard mcp stdio
 ```
 

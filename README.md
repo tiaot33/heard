@@ -10,7 +10,7 @@
 | `apps/desktop`（macOS / Windows） | 基于 `longbridge/nsh` 0.9.0 纯 Rust 单进程菜单栏/系统托盘与原生配置页（内嵌 `heard_recorder`，零 WebView、全宽松许可证），含 macOS `.app` 与 Windows 便携包打包脚本 | **已完成**（macOS 已验收；Windows 待真机实测） |
 | `apps/server`（核心 + 错字治理 + Pull 底座） | Go 单二进制、纯 Go SQLite（migration v6，WAL + FTS5 + 内存余弦检索）、云端转写/向量/纪要流水线、个人热词表 ASR 引导 + LLM 稀疏词级 Patch 错字校对（双层存储）、可插拔 `pullsync` 底座与 `inbox/plaud` / `inbox/anker` 容器时间提取、MCP（stdio + Streamable HTTP）、CLI、极薄 `embed.FS` Web 管理台、VPS Docker 包 | **已完成** |
 | `packages/skill` | 供外部 AI Agent 加载的记忆查询与草稿规范 (`SKILL.md`) | **已完成** |
-| `apps/server`（硬件拉取适配器） | 安克录音豆（经 `lark-cli` 拉取飞书妙记，#13）与 Plaud（经官方 `@plaud-ai/cli` / MCP V2 增量拉取，#14）；底层 `pullsync` 与 `inbox/` 兜底已就绪 | 二期收尾中（待外部账号样本与实测） |
+| `apps/server`（硬件拉取适配器） | 安克录音豆（经 `lark-cli` 拉取飞书妙记，#13 / PR #20）与 Plaud V2 纯 Go 拉取适配器及 `heard plaud` CLI 令牌托管（#14 / PR #21），零 Node.js 运行时依赖 | **已完成**（安克已过真实 `lark-cli` Live 与 Perf；Plaud 待已绑硬件账号补跑 Live） |
 | `apps/local-infer` | 可选本地无状态 ONNX 声纹推理节点 | 二期可选（暂未实现） |
 | `apps/server`（隐私与加密） | 归档音频/数据库静态加密方案评估与纯本地 OpenAI 兼容推理闭环指引（注：服务端调云端 ASR/检索时无法做零知识 E2EE） | 远期 / 暂缓 |
 
