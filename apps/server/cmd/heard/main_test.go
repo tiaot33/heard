@@ -1,11 +1,14 @@
 package main
 
 import (
+	"io"
+	"log/slog"
 	"path/filepath"
 	"testing"
 
 	"github.com/tiaot33/heard/apps/server/internal/config"
 	"github.com/tiaot33/heard/apps/server/internal/db"
+	"github.com/tiaot33/heard/apps/server/internal/ingest"
 )
 
 func TestBuildPipelineWorkerDisabledAndEnabled(t *testing.T) {
@@ -73,5 +76,65 @@ func TestBuildPipelineWorkerDisabledAndEnabled(t *testing.T) {
 		if err != nil || worker == nil {
 			t.Fatalf("buildPipelineWorker(%s) = (%v, %v), want non-nil worker", prov, worker, err)
 		}
+	}
+}
+
+func TestBuildPullSyncSchedulerDisabledAndEnabled(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ingestSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+
+	disabledCfg, err := config.Load(nil, func(k string) string {
+		switch k {
+		case "HEARD_AUTH_TOKEN":
+			return "tok"
+		case "HEARD_DATA_DIR":
+			return dataDir
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("Load disabled: %v", err)
+	}
+	sched, err := buildPullSyncScheduler(disabledCfg, store, ingestSvc, logger)
+	if err != nil || sched != nil {
+		t.Fatalf("expected (nil, nil) when pullsync disabled, got (%v, %v)", sched, err)
+	}
+
+	enabledCfg, err := config.Load(nil, func(k string) string {
+		switch k {
+		case "HEARD_AUTH_TOKEN":
+			return "tok"
+		case "HEARD_DATA_DIR":
+			return dataDir
+		case "HEARD_ANKER_LARK_ENABLED":
+			return "true"
+		case "HEARD_ANKER_LARK_BIN":
+			return "/usr/local/bin/lark-cli"
+		case "HEARD_ANKER_LARK_FILTER_MODE":
+			return "anker"
+		case "HEARD_ANKER_LARK_POLL_INTERVAL":
+			return "2m"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("Load enabled: %v", err)
+	}
+	sched, err = buildPullSyncScheduler(enabledCfg, store, ingestSvc, logger)
+	if err != nil || sched == nil {
+		t.Fatalf("buildPullSyncScheduler(enabled) = (%v, %v), want non-nil scheduler", sched, err)
 	}
 }

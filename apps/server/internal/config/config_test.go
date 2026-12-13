@@ -274,12 +274,12 @@ func TestLoadCorrectionConfigInheritanceAndValidation(t *testing.T) {
 	}
 
 	overridden, err := Load([]string{"--correction-enabled"}, baseEnv(map[string]string{
-		"HEARD_LLM_BASE_URL":          "https://llm.example.com/v1",
-		"HEARD_LLM_API_KEY":           "llm-key",
-		"HEARD_LLM_MODEL":             "gpt-4o",
-		"HEARD_LLM_CORRECT_BASE_URL":  "https://fast.example.com/v1",
-		"HEARD_LLM_CORRECT_API_KEY":   "fast-key",
-		"HEARD_LLM_CORRECT_MODEL":     "gpt-4o-mini",
+		"HEARD_LLM_BASE_URL":         "https://llm.example.com/v1",
+		"HEARD_LLM_API_KEY":          "llm-key",
+		"HEARD_LLM_MODEL":            "gpt-4o",
+		"HEARD_LLM_CORRECT_BASE_URL": "https://fast.example.com/v1",
+		"HEARD_LLM_CORRECT_API_KEY":  "fast-key",
+		"HEARD_LLM_CORRECT_MODEL":    "gpt-4o-mini",
 	}))
 	if err != nil {
 		t.Fatalf("Load overridden correction config: %v", err)
@@ -427,6 +427,110 @@ func TestLoadCorrectionCrossOriginKeyIsolationAndURLValidation(t *testing.T) {
 				"HEARD_LLM_CORRECT_MODEL":    "gpt-4o-mini",
 			})); err == nil {
 				t.Fatalf("expected validation error for invalid URL %q", badURL)
+			}
+		})
+	}
+}
+
+func TestLoadAnkerLarkConfigDefaultsPrecedenceAndValidation(t *testing.T) {
+	baseEnv := func(overrides map[string]string) func(string) string {
+		return func(k string) string {
+			if v, ok := overrides[k]; ok {
+				return v
+			}
+			if k == "HEARD_AUTH_TOKEN" {
+				return "secret"
+			}
+			return ""
+		}
+	}
+
+	defCfg, err := Load(nil, baseEnv(nil))
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if defCfg.AnkerLarkEnabled ||
+		defCfg.AnkerLarkBin != DefaultAnkerLarkBin ||
+		defCfg.AnkerLarkProfile != "" ||
+		defCfg.AnkerLarkOwnerIDs != DefaultAnkerLarkOwnerIDs ||
+		defCfg.AnkerLarkFilterMode != DefaultAnkerLarkFilterMode ||
+		defCfg.AnkerLarkPollInterval != DefaultAnkerLarkPollInterval ||
+		defCfg.AnkerLarkCommandTimeout != DefaultAnkerLarkCommandTimeout ||
+		defCfg.AnkerLarkMaxFileBytes != DefaultAnkerLarkMaxFileBytes {
+		t.Fatalf("unexpected default AnkerLark config: %+v", defCfg)
+	}
+
+	envCfg, err := Load(nil, baseEnv(map[string]string{
+		"HEARD_ANKER_LARK_ENABLED":         "true",
+		"HEARD_ANKER_LARK_BIN":             "/opt/bin/lark-cli",
+		"HEARD_ANKER_LARK_PROFILE":         "personal",
+		"HEARD_ANKER_LARK_OWNER_IDS":       "ou_1,ou_2",
+		"HEARD_ANKER_LARK_FILTER_MODE":     "AUDIO_ONLY",
+		"HEARD_ANKER_LARK_POLL_INTERVAL":   "2m",
+		"HEARD_ANKER_LARK_COMMAND_TIMEOUT": "45s",
+		"HEARD_ANKER_LARK_MAX_FILE_BYTES":  "104857600",
+	}))
+	if err != nil {
+		t.Fatalf("Load AnkerLark from env: %v", err)
+	}
+	if !envCfg.AnkerLarkEnabled ||
+		envCfg.AnkerLarkBin != "/opt/bin/lark-cli" ||
+		envCfg.AnkerLarkProfile != "personal" ||
+		envCfg.AnkerLarkOwnerIDs != "ou_1,ou_2" ||
+		envCfg.AnkerLarkFilterMode != "audio_only" ||
+		envCfg.AnkerLarkPollInterval != 2*time.Minute ||
+		envCfg.AnkerLarkCommandTimeout != 45*time.Second ||
+		envCfg.AnkerLarkMaxFileBytes != 104857600 {
+		t.Fatalf("unexpected env AnkerLark config: %+v", envCfg)
+	}
+
+	flagCfg, err := Load([]string{
+		"--anker-lark-enabled=false",
+		"--anker-lark-bin", "/usr/local/bin/lark-cli",
+		"--anker-lark-profile", "work",
+		"--anker-lark-owner-ids", "me",
+		"--anker-lark-filter-mode", "all",
+		"--anker-lark-poll-interval", "10m",
+		"--anker-lark-command-timeout", "15s",
+		"--anker-lark-max-file-bytes", "67108864",
+	}, baseEnv(map[string]string{
+		"HEARD_ANKER_LARK_ENABLED": "true",
+		"HEARD_ANKER_LARK_BIN":     "/opt/bin/lark-cli",
+	}))
+	if err != nil {
+		t.Fatalf("Load AnkerLark flags: %v", err)
+	}
+	if flagCfg.AnkerLarkEnabled ||
+		flagCfg.AnkerLarkBin != "/usr/local/bin/lark-cli" ||
+		flagCfg.AnkerLarkProfile != "work" ||
+		flagCfg.AnkerLarkOwnerIDs != "me" ||
+		flagCfg.AnkerLarkFilterMode != "all" ||
+		flagCfg.AnkerLarkPollInterval != 10*time.Minute ||
+		flagCfg.AnkerLarkCommandTimeout != 15*time.Second ||
+		flagCfg.AnkerLarkMaxFileBytes != 67108864 {
+		t.Fatalf("flags did not override env: %+v", flagCfg)
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		env  map[string]string
+	}{
+		{name: "invalid enabled bool", env: map[string]string{"HEARD_ANKER_LARK_ENABLED": "nope"}},
+		{name: "invalid filter mode", env: map[string]string{"HEARD_ANKER_LARK_FILTER_MODE": "video"}},
+		{name: "invalid poll interval syntax", env: map[string]string{"HEARD_ANKER_LARK_POLL_INTERVAL": "bad"}},
+		{name: "zero poll interval", env: map[string]string{"HEARD_ANKER_LARK_POLL_INTERVAL": "0s"}},
+		{name: "negative command timeout", env: map[string]string{"HEARD_ANKER_LARK_COMMAND_TIMEOUT": "-5s"}},
+		{name: "invalid command timeout syntax", env: map[string]string{"HEARD_ANKER_LARK_COMMAND_TIMEOUT": "nope"}},
+		{name: "invalid max file bytes syntax", env: map[string]string{"HEARD_ANKER_LARK_MAX_FILE_BYTES": "big"}},
+		{name: "zero max file bytes", env: map[string]string{"HEARD_ANKER_LARK_MAX_FILE_BYTES": "0"}},
+		{name: "oversized max file bytes", env: map[string]string{"HEARD_ANKER_LARK_MAX_FILE_BYTES": "536870913"}},
+		{name: "empty bin flag", args: []string{"--anker-lark-bin", "   "}},
+		{name: "empty owner ids flag", args: []string{"--anker-lark-owner-ids", "   "}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Load(tc.args, baseEnv(tc.env)); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
 			}
 		})
 	}
