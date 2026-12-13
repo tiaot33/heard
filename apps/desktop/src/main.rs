@@ -1,17 +1,19 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+use heard_desktop::i18n::{DesktopPrefs, LanguagePreference, Locale};
 use heard_desktop::model::{
     AppRuleMembership, ConnectionTestState, ConnectionTestTone, DEFAULT_END_GRACE_PLACEHOLDER,
     DEFAULT_WHITELIST_HOLD_PLACEHOLDER, ProbeContext, QuickStartDraft, SettingsDraft,
     SettingsFormState, StatusTone, TokenEditAction, TrayPresentation,
     active_audio_app_rule_membership, app_rule_membership, effective_server_url_for_ui,
     filter_active_audio_apps, filter_builtin_blacklist_entries, filter_builtin_meeting_apps,
-    filter_installed_apps, format_active_audio_row_title, primary_alert, truncate_display_text,
-    validated_web_console_url_for_settings, validated_web_console_url_for_status,
+    filter_installed_apps, format_active_audio_row_title, localized_alert_display, primary_alert,
+    truncate_display_text, validated_web_console_url_for_settings,
+    validated_web_console_url_for_status,
 };
 use heard_desktop::platform::{
-    InstalledApp, SystemSettingsPane, discover_installed_apps, open_directory, open_http_url,
-    open_system_settings,
+    InstalledApp, SystemSettingsPane, detect_system_locale, discover_installed_apps,
+    open_directory, open_http_url, open_system_settings,
 };
 use heard_desktop::tray::{TrayActions, mount_tray};
 use heard_recorder::cli::{AudioCodec, RecorderConfig};
@@ -164,12 +166,12 @@ const INSTALLED_APPS_RENDER_CAP: usize = 40;
 fn styled_input(
     value_fn: impl Fn() -> String + 'static,
     on_change_fn: impl Fn(&str) + 'static,
-    placeholder: &'static str,
+    placeholder_fn: impl Fn() -> &'static str + 'static,
     masked: bool,
 ) -> Input {
     nsh_core::element::input()
         .value(value_fn)
-        .placeholder(placeholder)
+        .placeholder(move || placeholder_fn().to_owned())
         .masked(masked)
         .on_change(on_change_fn)
         .h(px(32.0))
@@ -182,7 +184,10 @@ fn styled_input(
         .rounded(px(6.0))
 }
 
-fn kv_row(label: &'static str, value: impl Fn() -> String + 'static) -> nsh_core::element::View {
+fn kv_row(
+    label: impl Fn() -> &'static str + 'static,
+    value: impl Fn() -> String + 'static,
+) -> nsh_core::element::View {
     view()
         .flex_row()
         .justify_between()
@@ -202,7 +207,7 @@ fn kv_row(label: &'static str, value: impl Fn() -> String + 'static) -> nsh_core
         )
 }
 
-fn section_title(label: &'static str) -> nsh_core::element::Text {
+fn section_title(label: impl Fn() -> &'static str + 'static) -> nsh_core::element::Text {
     text(label)
         .text_size(px(11.0))
         .font_weight(FontWeight::SEMIBOLD)
@@ -220,7 +225,7 @@ fn card() -> nsh_core::element::View {
 }
 
 fn secondary_button(
-    label: &'static str,
+    label: impl Fn() -> &'static str + 'static,
     on_press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
     button()
@@ -250,6 +255,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     let g = Arc::clone(globals());
     let initial_status = g.runtime.status_snapshot();
     let initial_form = SettingsFormState::from_load_result(RecorderConfig::load(&g.data_dir));
+    let initial_prefs = DesktopPrefs::load_or_default(&g.data_dir);
+    let language_pref_sig = signal(initial_prefs.language);
+    let locale_sig = signal(initial_prefs.language.resolve(detect_system_locale()));
 
     let status_sig = signal(initial_status);
     // Single lazy-mounted native window reused for both Settings and Quick-Start. Using one
@@ -280,15 +288,46 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     let quick_dialog_draft_sig = signal(QuickStartDraft::default());
     let settings_quick_draft_sig = signal(QuickStartDraft::default());
 
-    let feedback_msg = signal("Ready".to_owned());
+    let feedback_msg = signal(None::<String>);
     let feedback_is_error = signal(false);
     let feedback_from_conn_test = signal(false);
     let last_tray_error = signal(None::<String>);
 
-    let set_feedback = move |is_err: bool, from_conn_test: bool, msg: String| {
+    let set_feedback = move |is_err: bool, from_conn_test: bool, msg: Option<String>| {
         feedback_from_conn_test.set(from_conn_test);
         feedback_is_error.set(is_err);
         feedback_msg.set(msg);
+    };
+
+    let apply_language_pref = {
+        let data_dir = g.data_dir.clone();
+        move |next_pref: LanguagePreference| {
+            language_pref_sig.set(next_pref);
+            let next_locale = match next_pref {
+                LanguagePreference::Auto => detect_system_locale(),
+                other => other.resolve(Locale::En),
+            };
+            locale_sig.set(next_locale);
+            let prefs = DesktopPrefs {
+                language: next_pref,
+            };
+            match prefs.save(&data_dir) {
+                Ok(()) => {
+                    set_feedback(
+                        false,
+                        false,
+                        Some(next_locale.fmt_language_switched(next_pref)),
+                    );
+                }
+                Err(err) => {
+                    set_feedback(
+                        true,
+                        false,
+                        Some(next_locale.fmt_language_save_failed(&format!("{err:#}"))),
+                    );
+                }
+            }
+        }
     };
 
     let invalidate_conn_test = move || {
@@ -296,7 +335,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             st.invalidate();
         });
         if feedback_from_conn_test.get_untracked() {
-            set_feedback(false, false, "Ready".to_owned());
+            set_feedback(false, false, None);
         }
     };
 
@@ -307,7 +346,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             invalidated = st.reconcile_context(&ctx);
         });
         if invalidated && feedback_from_conn_test.get_untracked() {
-            set_feedback(false, false, "Ready".to_owned());
+            set_feedback(false, false, None);
         }
     };
 
@@ -359,7 +398,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 reconcile_conn_test_context();
             }
             if !feedback_is_error.get_untracked() {
-                set_feedback(false, false, "Ready".to_owned());
+                set_feedback(false, false, None);
             }
             window_mounted.set(true);
             window_mode.set(ActiveWindowMode::Settings);
@@ -418,11 +457,13 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             match current {
                 Some(alert) => {
                     if prev.as_ref() != Some(&alert.kind) {
-                        *prev = Some(alert.kind);
+                        *prev = Some(alert.kind.clone());
+                        let (title, message) =
+                            localized_alert_display(&alert, locale_sig.get_untracked());
                         drop(show_notification(Notification::new(
                             "heard-platform-alert",
-                            alert.title,
-                            alert.message,
+                            title,
+                            message,
                         )));
                     }
                 }
@@ -444,12 +485,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if let Some(msg) = json_val.get("message").and_then(|v| v.as_str()) {
-                set_feedback(is_err, false, msg.to_owned());
+                set_feedback(is_err, false, Some(msg.to_owned()));
                 if is_err && from_tray {
                     last_tray_error.set(Some(msg.to_owned()));
                     drop(show_notification(Notification::new(
                         "heard-tray-error",
-                        "Heard Recorder Error",
+                        locale_sig.get_untracked().t().notification_tray_error_title,
                         msg,
                     )));
                 } else if !is_err && from_tray {
@@ -518,15 +559,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         {
             let current_ctx =
                 ProbeContext::from_state(&form_sig.get_untracked(), &status_sig.get_untracked());
+            let locale = locale_sig.get_untracked();
             let mut finished = None;
             conn_test_sig.update(|st| {
-                finished = st.finish(seq, &current_ctx, &report);
+                finished = st.finish(seq, &current_ctx, &report, locale);
             });
             if let Some(display) = finished {
                 set_feedback(
                     display.tone == ConnectionTestTone::Error,
                     true,
-                    display.message,
+                    Some(display.message),
                 );
             }
         }
@@ -587,10 +629,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             status_sig,
             settings_visible,
             last_tray_error,
+            locale_sig,
             Rc::new(TrayActions {
                 on_toggle_recording: Box::new(move |is_rec| {
                     let runtime = g_rec.runtime.clone();
                     let host = g_rec.host.clone();
+                    let locale = locale_sig.get_untracked();
                     let _ = thread::spawn(move || {
                         if is_rec {
                             match runtime.stop() {
@@ -599,18 +643,23 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         &host,
                                         false,
                                         true,
-                                        format!("Stopped session {sid}"),
+                                        locale.fmt_stopped_session(&sid),
                                     );
                                 }
                                 Ok(None) => {
-                                    emit_feedback(&host, false, true, "Recording stopped");
+                                    emit_feedback(
+                                        &host,
+                                        false,
+                                        true,
+                                        locale.t().feedback_recording_stopped,
+                                    );
                                 }
                                 Err(err) => {
                                     emit_feedback(
                                         &host,
                                         true,
                                         true,
-                                        format!("Stop failed: {err:#}"),
+                                        locale.fmt_stop_failed(&format!("{err:#}")),
                                     );
                                 }
                             }
@@ -621,7 +670,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         &host,
                                         false,
                                         true,
-                                        format!("Recording started ({sid})"),
+                                        locale.fmt_recording_started(&sid),
                                     );
                                 }
                                 Err(err) => {
@@ -629,7 +678,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         &host,
                                         true,
                                         true,
-                                        format!("Start failed: {err:#}"),
+                                        locale.fmt_start_failed(&format!("{err:#}")),
                                     );
                                 }
                             }
@@ -642,6 +691,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 on_toggle_auto_detect: Box::new(move |next| {
                     let runtime = g_ad.runtime.clone();
                     let host = g_ad.host.clone();
+                    let locale = locale_sig.get_untracked();
                     let _ = thread::spawn(move || match runtime.set_auto_detect(next) {
                         Ok(_) => {
                             emit_sync_auto_detect(&host, next);
@@ -650,9 +700,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 false,
                                 true,
                                 if next {
-                                    "Auto-detect enabled"
+                                    locale.t().feedback_auto_detect_enabled
                                 } else {
-                                    "Auto-detect disabled"
+                                    locale.t().feedback_auto_detect_disabled
                                 },
                             );
                         }
@@ -661,7 +711,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 &host,
                                 true,
                                 true,
-                                format!("Failed to toggle auto-detect: {err:#}"),
+                                locale.fmt_toggle_auto_detect_failed(&format!("{err:#}")),
                             );
                         }
                     });
@@ -669,14 +719,21 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 on_flush_outbox: Box::new(move || {
                     let runtime = g_flush.runtime.clone();
                     let host = g_flush.host.clone();
+                    let locale = locale_sig.get_untracked();
                     let _ = thread::spawn(move || match runtime.flush_outbox() {
-                        Ok(()) => emit_feedback(&host, false, true, "Outbox flush triggered"),
+                        Ok(()) => emit_feedback(
+                            &host,
+                            false,
+                            true,
+                            locale.t().feedback_outbox_flush_triggered,
+                        ),
                         Err(err) => emit_feedback(&host, true, true, format!("{err:#}")),
                     });
                 }),
                 on_open_web_console: Box::new({
                     let host_web = g.host.clone();
                     move || {
+                        let locale = locale_sig.get_untracked();
                         let status = status_sig.get_untracked();
                         let Some(normalized_url) = validated_web_console_url_for_status(&status)
                         else {
@@ -684,17 +741,22 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 &host_web,
                                 true,
                                 true,
-                                "Configure a valid HTTP(S) Server URL before opening Web Console",
+                                locale.t().feedback_configure_valid_url_before_console,
                             );
                             return;
                         };
                         match open_http_url(&normalized_url) {
-                            Ok(()) => emit_feedback(&host_web, false, true, "Opened Web Console"),
+                            Ok(()) => emit_feedback(
+                                &host_web,
+                                false,
+                                true,
+                                locale.t().feedback_opened_web_console,
+                            ),
                             Err(err) => emit_feedback(
                                 &host_web,
                                 true,
                                 true,
-                                format!("Open Web Console failed: {err}"),
+                                locale.fmt_open_web_console_failed(&err),
                             ),
                         }
                     }
@@ -730,12 +792,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     let g_win = Arc::clone(&g);
     let open_reload_btn = open_or_focus_settings.clone();
     let scan_apps_win = trigger_installed_apps_scan.clone();
+    let apply_lang_win = apply_language_pref.clone();
     let heard_window: Window = app_window()
         .id("settings")
-        .title(move || match window_mode.get() {
-            ActiveWindowMode::QuickStart => "Start Manual Recording".to_owned(),
-            ActiveWindowMode::Settings | ActiveWindowMode::Hidden => {
-                "Heard — Recorder Settings".to_owned()
+        .title(move || {
+            let t = locale_sig.get().t();
+            match window_mode.get() {
+                ActiveWindowMode::QuickStart => t.window_title_quick_start.to_owned(),
+                ActiveWindowMode::Settings | ActiveWindowMode::Hidden => {
+                    t.window_title_settings.to_owned()
+                }
             }
         })
         .default_size(size(px(820.0), px(820.0)))
@@ -791,6 +857,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             let g_settings = Arc::clone(&g_win);
             let open_reload_settings = open_reload_btn.clone();
             let scan_apps_settings = scan_apps_win.clone();
+            let apply_lang_settings = apply_lang_win.clone();
 
             view()
                 .flex_1()
@@ -804,13 +871,13 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             .gap(px(12.0))
                             .bg(move || theme().background)
                             .child(
-                                text("Start Manual Recording")
+                                text(move || locale_sig.get().t().quick_start_heading)
                                     .text_size(px(16.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(move || theme().foreground),
                             )
                             .child(
-                                text("Optional title hint and tags are stored in meta.json for this session.")
+                                text(move || locale_sig.get().t().quick_start_desc)
                                     .text_size(px(12.0))
                                     .text_color(move || theme().muted_foreground),
                             )
@@ -818,7 +885,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 view()
                                     .gap(px(4.0))
                                     .child(
-                                        text("Meeting Title (optional)")
+                                        text(move || locale_sig.get().t().meeting_title_optional)
                                             .text_size(px(12.0))
                                             .text_color(move || theme().foreground),
                                     )
@@ -828,7 +895,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             quick_dialog_draft_sig
                                                 .update(|d| d.title_hint = next.to_owned());
                                         },
-                                        "e.g. Weekly Product Sync",
+                                        move || locale_sig.get().t().meeting_title_placeholder,
                                         false,
                                     )),
                             )
@@ -836,7 +903,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 view()
                                     .gap(px(4.0))
                                     .child(
-                                        text("Tags (comma-separated, optional)")
+                                        text(move || locale_sig.get().t().tags_optional)
                                             .text_size(px(12.0))
                                             .text_color(move || theme().foreground),
                                     )
@@ -846,7 +913,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             quick_dialog_draft_sig
                                                 .update(|d| d.tags_input = next.to_owned());
                                         },
-                                        "e.g. product, roadmap, q4",
+                                        move || locale_sig.get().t().tags_placeholder,
                                         false,
                                     )),
                             )
@@ -856,10 +923,14 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                     .justify_end()
                                     .gap(px(8.0))
                                     .pt(px(8.0))
-                                    .child(secondary_button("Cancel", move || {
-                                        quick_dialog_draft_sig.set(QuickStartDraft::default());
-                                        window_mode.set(ActiveWindowMode::Hidden);
-                                    }))
+                                    .child(secondary_button(
+                                        move || locale_sig.get().t().cancel,
+                                        move || {
+                                            quick_dialog_draft_sig
+                                                .set(QuickStartDraft::default());
+                                            window_mode.set(ActiveWindowMode::Hidden);
+                                        },
+                                    ))
                                     .child(
                                         button()
                                             .on_press(move || {
@@ -869,6 +940,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 window_mode.set(ActiveWindowMode::Hidden);
                                                 let runtime = g_go.runtime.clone();
                                                 let host = g_go.host.clone();
+                                                let locale = locale_sig.get_untracked();
                                                 let _ = thread::spawn(move || {
                                                     match runtime.start(title_hint, tags) {
                                                         Ok(sid) => {
@@ -877,14 +949,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 &host,
                                                                 false,
                                                                 true,
-                                                                format!("Recording started ({sid})"),
+                                                                locale.fmt_recording_started(&sid),
                                                             );
                                                         }
                                                         Err(err) => emit_feedback(
                                                             &host,
                                                             true,
                                                             true,
-                                                            format!("Start failed: {err:#}"),
+                                                            locale.fmt_start_failed(&format!(
+                                                                "{err:#}"
+                                                            )),
                                                         ),
                                                     }
                                                 });
@@ -894,10 +968,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             .rounded(px(6.0))
                                             .bg(move || theme().primary)
                                             .child(
-                                                text("Start Recording")
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(move || theme().primary_foreground),
+                                                text(move || {
+                                                    locale_sig.get().t().tray_start_recording
+                                                })
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || theme().primary_foreground),
                                             ),
                                     ),
                             )
@@ -916,16 +992,20 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         let reload_on_err = open_reload_settings.clone();
                         let revert_reload = open_reload_settings.clone();
                         let refresh_apps_btn = scan_apps_settings.clone();
+                        let apply_lang_auto = apply_lang_settings.clone();
+                        let apply_lang_zh = apply_lang_settings.clone();
+                        let apply_lang_en = apply_lang_settings.clone();
 
                         let do_save = move || {
+                            let locale = locale_sig.get_untracked();
                             let mut begin_res = Err(String::new());
                             form_sig.update(|f| {
-                                begin_res = f.begin_save();
+                                begin_res = f.begin_save(locale);
                             });
                             let (save_seq, delta) = match begin_res {
                                 Ok(pair) => pair,
                                 Err(err_msg) => {
-                                    set_feedback(true, false, err_msg);
+                                    set_feedback(true, false, Some(err_msg));
                                     return;
                                 }
                             };
@@ -935,7 +1015,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             }
                             let runtime = g_save.runtime.clone();
                             let host = g_save.host.clone();
-                            set_feedback(false, false, "Saving settings...".to_owned());
+                            set_feedback(
+                                false,
+                                false,
+                                Some(locale.t().feedback_saving_settings.to_owned()),
+                            );
                             let _ = thread::spawn(move || {
                                 match runtime.apply_settings_delta(delta) {
                                     Ok(snap) => {
@@ -944,9 +1028,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             &host,
                                             false,
                                             false,
-                                            format!(
-                                                "Saved & reloaded (codec={}, auto_detect={})",
-                                                snap.audio_codec, snap.auto_detect
+                                            locale.fmt_saved_and_reloaded(
+                                                snap.audio_codec,
+                                                snap.auto_detect,
                                             ),
                                         );
                                     }
@@ -956,7 +1040,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             &host,
                                             true,
                                             false,
-                                            format!("Save failed: {err:#}"),
+                                            locale.fmt_save_failed(&format!("{err:#}")),
                                         );
                                     }
                                 }
@@ -982,28 +1066,35 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                     view()
                                         .gap(px(2.0))
                                         .child(
-                                            text("Heard Recorder Settings")
+                                            text(move || locale_sig.get().t().settings_heading)
                                                 .text_size(px(16.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(move || theme().foreground),
                                         )
                                         .child(
-                                            text("Dual-track meeting capture & outbox upload — native Rust shell")
+                                            text(move || locale_sig.get().t().settings_subtitle)
                                                 .text_size(px(11.0))
                                                 .text_color(move || theme().muted_foreground),
                                         ),
                                 )
                                 .child(
                                     text(move || {
-                                        TrayPresentation::from_status(&status_sig.get()).badge_text
+                                        TrayPresentation::from_status(
+                                            &status_sig.get(),
+                                            locale_sig.get(),
+                                        )
+                                        .badge_text
                                     })
                                     .px(px(10.0))
                                     .py(px(3.5))
                                     .rounded(px(999.0))
                                     .border_1()
                                     .border_color(move || {
-                                        match TrayPresentation::from_status(&status_sig.get())
-                                            .badge_tone
+                                        match TrayPresentation::from_status(
+                                            &status_sig.get(),
+                                            locale_sig.get(),
+                                        )
+                                        .badge_tone
                                         {
                                             StatusTone::Recording => theme().destructive,
                                             StatusTone::Warning => rgb(0xd97706).into(),
@@ -1015,6 +1106,111 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(move || theme().foreground),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .justify_between()
+                                .items_center()
+                                .px(px(12.0))
+                                .py(px(7.0))
+                                .bg(move || theme().card)
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .rounded(px(10.0))
+                                .child(
+                                    text(move || locale_sig.get().t().language_label)
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().foreground),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            button()
+                                                .on_press(move || {
+                                                    apply_lang_auto(LanguagePreference::Auto);
+                                                })
+                                                .px(px(10.0))
+                                                .py(px(3.5))
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(move || {
+                                                    if language_pref_sig.get()
+                                                        == LanguagePreference::Auto
+                                                    {
+                                                        theme().primary
+                                                    } else {
+                                                        theme().border
+                                                    }
+                                                })
+                                                .bg(move || theme().background)
+                                                .child(
+                                                    text(move || {
+                                                        locale_sig.get().t().language_auto
+                                                    })
+                                                    .text_size(px(11.5))
+                                                    .text_color(move || theme().foreground),
+                                                ),
+                                        )
+                                        .child(
+                                            button()
+                                                .on_press(move || {
+                                                    apply_lang_zh(LanguagePreference::ZhCn);
+                                                })
+                                                .px(px(10.0))
+                                                .py(px(3.5))
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(move || {
+                                                    if language_pref_sig.get()
+                                                        == LanguagePreference::ZhCn
+                                                    {
+                                                        theme().primary
+                                                    } else {
+                                                        theme().border
+                                                    }
+                                                })
+                                                .bg(move || theme().background)
+                                                .child(
+                                                    text(move || {
+                                                        locale_sig.get().t().language_zh_cn
+                                                    })
+                                                    .text_size(px(11.5))
+                                                    .text_color(move || theme().foreground),
+                                                ),
+                                        )
+                                        .child(
+                                            button()
+                                                .on_press(move || {
+                                                    apply_lang_en(LanguagePreference::En);
+                                                })
+                                                .px(px(10.0))
+                                                .py(px(3.5))
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(move || {
+                                                    if language_pref_sig.get()
+                                                        == LanguagePreference::En
+                                                    {
+                                                        theme().primary
+                                                    } else {
+                                                        theme().border
+                                                    }
+                                                })
+                                                .bg(move || theme().background)
+                                                .child(
+                                                    text(move || {
+                                                        locale_sig.get().t().language_en
+                                                    })
+                                                    .text_size(px(11.5))
+                                                    .text_color(move || theme().foreground),
+                                                ),
+                                        ),
                                 ),
                         )
                         .child(when(
@@ -1034,14 +1230,19 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             .justify_between()
                                             .items_center()
                                             .child(
-                                                text("⚠ Configuration failed to load — saving is disabled")
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(move || theme().destructive),
+                                                text(move || {
+                                                    locale_sig.get().t().config_load_error_banner
+                                                })
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(move || theme().destructive),
                                             )
-                                            .child(secondary_button("Reload", move || {
-                                                reload_btn(true);
-                                            })),
+                                            .child(secondary_button(
+                                                move || locale_sig.get().t().reload,
+                                                move || {
+                                                    reload_btn(true);
+                                                },
+                                            )),
                                     )
                                     .child(
                                         text(move || {
@@ -1074,22 +1275,32 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             .items_center()
                                             .child(
                                                 text(move || {
+                                                    let locale = locale_sig.get();
                                                     primary_alert(&status_sig.get().alerts)
-                                                        .map(|a| format!("⚠ {}", a.title))
+                                                        .map(|a| {
+                                                            format!(
+                                                                "⚠ {}",
+                                                                localized_alert_display(a, locale).0
+                                                            )
+                                                        })
                                                         .unwrap_or_default()
                                                 })
                                                 .text_size(px(12.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(move || rgb(0xd97706)),
                                             )
-                                            .child(secondary_button("Dismiss", move || {
-                                                g_d.runtime.dismiss_alerts();
-                                            })),
+                                            .child(secondary_button(
+                                                move || locale_sig.get().t().dismiss,
+                                                move || {
+                                                    g_d.runtime.dismiss_alerts();
+                                                },
+                                            )),
                                     )
                                     .child(
                                         text(move || {
+                                            let locale = locale_sig.get();
                                             primary_alert(&status_sig.get().alerts)
-                                                .map(|a| a.message.clone())
+                                                .map(|a| localized_alert_display(a, locale).1)
                                                 .unwrap_or_default()
                                         })
                                         .text_size(px(11.5))
@@ -1099,7 +1310,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         ))
                         .child(
                             card()
-                                .child(section_title("QUICK MANUAL RECORDING"))
+                                .child(section_title(move || {
+                                    locale_sig.get().t().section_quick_manual_recording
+                                }))
                                 .child(
                                     view()
                                         .flex_row()
@@ -1115,7 +1328,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         d.title_hint = next.to_owned()
                                                     });
                                                 },
-                                                "Optional meeting title hint",
+                                                move || locale_sig.get().t().quick_title_placeholder,
                                                 false,
                                             )),
                                         )
@@ -1129,15 +1342,17 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         d.tags_input = next.to_owned()
                                                     });
                                                 },
-                                                "Tags (comma-separated)",
+                                                move || locale_sig.get().t().quick_tags_placeholder,
                                                 false,
                                             )),
                                         )
                                         .child(
                                             button()
                                                 .on_press(move || {
+                                                    let locale = locale_sig.get_untracked();
                                                     let is_rec = TrayPresentation::from_status(
                                                         &status_sig.get(),
+                                                        locale,
                                                     )
                                                     .is_recording;
                                                     let runtime = g_rec_btn.runtime.clone();
@@ -1153,21 +1368,26 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                     &host,
                                                                     false,
                                                                     false,
-                                                                    format!(
-                                                                        "Stopped & queued seal ({sid})"
-                                                                    ),
+                                                                    locale
+                                                                        .fmt_stopped_and_queued_seal(
+                                                                            &sid,
+                                                                        ),
                                                                 ),
                                                                 Ok(None) => emit_feedback(
                                                                     &host,
                                                                     false,
                                                                     false,
-                                                                    "Recording stopped",
+                                                                    locale
+                                                                        .t()
+                                                                        .feedback_recording_stopped,
                                                                 ),
                                                                 Err(err) => emit_feedback(
                                                                     &host,
                                                                     true,
                                                                     false,
-                                                                    format!("Stop failed: {err:#}"),
+                                                                    locale.fmt_stop_failed(
+                                                                        &format!("{err:#}"),
+                                                                    ),
                                                                 ),
                                                             }
                                                         } else {
@@ -1180,17 +1400,18 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                         &host,
                                                                         false,
                                                                         false,
-                                                                        format!(
-                                                                            "Recording started ({sid})"
-                                                                        ),
+                                                                        locale
+                                                                            .fmt_recording_started(
+                                                                                &sid,
+                                                                            ),
                                                                     );
                                                                 }
                                                                 Err(err) => emit_feedback(
                                                                     &host,
                                                                     true,
                                                                     false,
-                                                                    format!(
-                                                                        "Start failed: {err:#}"
+                                                                    locale.fmt_start_failed(
+                                                                        &format!("{err:#}"),
                                                                     ),
                                                                 ),
                                                             }
@@ -1203,6 +1424,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .bg(move || {
                                                     if TrayPresentation::from_status(
                                                         &status_sig.get(),
+                                                        locale_sig.get(),
                                                     )
                                                     .is_recording
                                                     {
@@ -1213,14 +1435,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 })
                                                 .child(
                                                     text(move || {
+                                                        let locale = locale_sig.get();
                                                         if TrayPresentation::from_status(
                                                             &status_sig.get(),
+                                                            locale,
                                                         )
                                                         .is_recording
                                                         {
-                                                            "Stop Recording"
+                                                            locale.t().tray_stop_recording
                                                         } else {
-                                                            "Start Recording"
+                                                            locale.t().tray_start_recording
                                                         }
                                                     })
                                                     .text_size(px(12.0))
@@ -1237,13 +1461,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 .child(
                                     card()
                                         .flex_1()
-                                        .child(section_title("SERVER & UPLOAD"))
+                                        .child(section_title(move || {
+                                            locale_sig.get().t().section_server_upload
+                                        }))
                                         .child(
                                             text(move || {
+                                                let t = locale_sig.get().t();
                                                 if status_sig.get().server_url_override_active {
-                                                    "Server URL (CLI/env override active)"
+                                                    t.server_url_cli_override
                                                 } else {
-                                                    "Server URL"
+                                                    t.server_url
                                                 }
                                             })
                                             .text_size(px(12.0))
@@ -1256,7 +1483,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                     .update(|f| f.edit_server_url(next.to_owned()));
                                                 invalidate_conn_test();
                                             },
-                                            "https://heard.example.com",
+                                            || "https://heard.example.com",
                                             false,
                                         ))
                                         .child(
@@ -1270,6 +1497,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             status_sig
                                                                 .get()
                                                                 .auth_token_override_active,
+                                                            locale_sig.get(),
                                                         )
                                                     })
                                                     .text_size(px(12.0))
@@ -1306,14 +1534,15 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             })
                                                             .child(
                                                                 text(move || {
+                                                                    let t = locale_sig.get().t();
                                                                     if form_sig
                                                                         .get()
                                                                         .draft
                                                                         .clear_auth_token
                                                                     {
-                                                                        "Undo Clear"
+                                                                        t.undo_clear
                                                                     } else {
-                                                                        "Clear Token"
+                                                                        t.clear_token
                                                                     }
                                                                 })
                                                                 .text_size(px(11.0))
@@ -1340,7 +1569,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 });
                                                 invalidate_conn_test();
                                             },
-                                            "Enter new token (leave blank to preserve)",
+                                            move || locale_sig.get().t().auth_token_placeholder,
                                             true,
                                         ))
                                         .child(
@@ -1357,18 +1586,20 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .track_class("w-9 rounded-full bg-muted p-0.5 checked:bg-primary")
                                                 .thumb_class("size-4 rounded-full bg-background checked:translate-x-4")
                                                 .child(
-                                                    text("Retain local audio after upload")
-                                                        .text_size(px(12.0))
-                                                        .text_color(move || theme().foreground),
+                                                    text(move || {
+                                                        locale_sig.get().t().retain_uploaded
+                                                    })
+                                                    .text_size(px(12.0))
+                                                    .text_color(move || theme().foreground),
                                                 ),
                                         )
                                         .child(when(
-                                            move || conn_test_sig.get().display.is_some(),
+                                            move || conn_test_sig.get().has_display(),
                                             move || {
                                                 text(move || {
                                                     conn_test_sig
                                                         .get()
-                                                        .display
+                                                        .display_for(locale_sig.get())
                                                         .map(|d| d.message)
                                                         .unwrap_or_default()
                                                 })
@@ -1376,7 +1607,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .text_color(move || {
                                                     match conn_test_sig
                                                         .get()
-                                                        .display
+                                                        .display_for(locale_sig.get())
                                                         .map(|d| d.tone)
                                                     {
                                                         Some(ConnectionTestTone::Success) => {
@@ -1405,6 +1636,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             conn_test_sig.get().is_testing()
                                                         })
                                                         .on_press(move || {
+                                                            let locale = locale_sig.get_untracked();
                                                             let form = form_sig.get_untracked();
                                                             let status = status_sig.get_untracked();
                                                             let Some(raw_url) =
@@ -1415,8 +1647,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 set_feedback(
                                                                     true,
                                                                     true,
-                                                                    "Enter a Server URL before testing connection"
-                                                                        .to_owned(),
+                                                                    Some(
+                                                                        locale
+                                                                            .t()
+                                                                            .feedback_enter_server_url_before_test
+                                                                            .to_owned(),
+                                                                    ),
                                                                 );
                                                                 return;
                                                             };
@@ -1434,7 +1670,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             set_feedback(
                                                                 false,
                                                                 true,
-                                                                "Testing connection...".to_owned(),
+                                                                Some(
+                                                                    locale
+                                                                        .t()
+                                                                        .testing_connection
+                                                                        .to_owned(),
+                                                                ),
                                                             );
                                                             let token_action =
                                                                 form.draft.token_action();
@@ -1475,11 +1716,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         .bg(move || theme().background)
                                                         .child(
                                                             text(move || {
+                                                                let t = locale_sig.get().t();
                                                                 if conn_test_sig.get().is_testing()
                                                                 {
-                                                                    "Testing..."
+                                                                    t.testing_short
                                                                 } else {
-                                                                    "Test Connection"
+                                                                    t.test_connection
                                                                 }
                                                             })
                                                             .text_size(px(12.0))
@@ -1503,7 +1745,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             .is_none()
                                                         })
                                                         .on_press(move || {
-                                                            let draft = form_sig.get_untracked().draft;
+                                                            let locale = locale_sig.get_untracked();
+                                                            let draft =
+                                                                form_sig.get_untracked().draft;
                                                             let status = status_sig.get_untracked();
                                                             let Some(normalized_url) =
                                                                 validated_web_console_url_for_settings(
@@ -1513,8 +1757,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 set_feedback(
                                                                     true,
                                                                     false,
-                                                                    "Enter a valid HTTP(S) Server URL before opening Web Console"
-                                                                        .to_owned(),
+                                                                    Some(
+                                                                        locale
+                                                                            .t()
+                                                                            .feedback_enter_valid_url_before_console
+                                                                            .to_owned(),
+                                                                    ),
                                                                 );
                                                                 return;
                                                             };
@@ -1523,16 +1771,23 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                     set_feedback(
                                                                         false,
                                                                         false,
-                                                                        "Opened Web Console"
-                                                                            .to_owned(),
+                                                                        Some(
+                                                                            locale
+                                                                                .t()
+                                                                                .feedback_opened_web_console
+                                                                                .to_owned(),
+                                                                        ),
                                                                     );
                                                                 }
                                                                 Err(err) => {
                                                                     set_feedback(
                                                                         true,
                                                                         false,
-                                                                        format!(
-                                                                            "Open Web Console failed: {err}"
+                                                                        Some(
+                                                                            locale
+                                                                                .fmt_open_web_console_failed(
+                                                                                    &err,
+                                                                                ),
                                                                         ),
                                                                     );
                                                                 }
@@ -1545,20 +1800,22 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         .border_color(move || theme().border)
                                                         .bg(move || theme().background)
                                                         .child(
-                                                            text("Open Web Console")
-                                                                .text_size(px(12.0))
-                                                                .text_color(move || {
-                                                                    if validated_web_console_url_for_settings(
-                                                                        &form_sig.get().draft,
-                                                                        &status_sig.get(),
-                                                                    )
-                                                                    .is_none()
-                                                                    {
-                                                                        theme().muted_foreground
-                                                                    } else {
-                                                                        theme().foreground
-                                                                    }
-                                                                }),
+                                                            text(move || {
+                                                                locale_sig.get().t().open_web_console
+                                                            })
+                                                            .text_size(px(12.0))
+                                                            .text_color(move || {
+                                                                if validated_web_console_url_for_settings(
+                                                                    &form_sig.get().draft,
+                                                                    &status_sig.get(),
+                                                                )
+                                                                .is_none()
+                                                                {
+                                                                    theme().muted_foreground
+                                                                } else {
+                                                                    theme().foreground
+                                                                }
+                                                            }),
                                                         ),
                                                 ),
                                         ),
@@ -1566,56 +1823,81 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 .child(
                                     card()
                                         .flex_1()
-                                        .child(section_title("OUTBOX & RUNTIME"))
-                                        .child(kv_row("Recorder state", move || {
-                                            status_sig.get().state
+                                        .child(section_title(move || {
+                                            locale_sig.get().t().section_outbox_runtime
                                         }))
-                                        .child(kv_row("Active app", move || {
-                                            status_sig
-                                                .get()
-                                                .active_meeting_app
-                                                .unwrap_or_else(|| "—".to_owned())
-                                        }))
-                                        .child(kv_row("Outbox pending", move || {
-                                            status_sig.get().outbox_pending.to_string()
-                                        }))
-                                        .child(kv_row("Outbox failed", move || {
-                                            status_sig.get().outbox_failed.to_string()
-                                        }))
-                                        .child(kv_row("Background sealing", move || {
-                                            status_sig.get().background_sealing_count.to_string()
-                                        }))
+                                        .child(kv_row(
+                                            move || locale_sig.get().t().kv_recorder_state,
+                                            move || {
+                                                locale_sig
+                                                    .get()
+                                                    .fmt_recorder_state(&status_sig.get().state)
+                                            },
+                                        ))
+                                        .child(kv_row(
+                                            move || locale_sig.get().t().kv_active_app,
+                                            move || {
+                                                let locale = locale_sig.get();
+                                                status_sig
+                                                    .get()
+                                                    .active_meeting_app
+                                                    .map(|app| locale.fmt_active_meeting_app(&app))
+                                                    .unwrap_or_else(|| "—".to_owned())
+                                            },
+                                        ))
+                                        .child(kv_row(
+                                            move || locale_sig.get().t().kv_outbox_pending,
+                                            move || status_sig.get().outbox_pending.to_string(),
+                                        ))
+                                        .child(kv_row(
+                                            move || locale_sig.get().t().kv_outbox_failed,
+                                            move || status_sig.get().outbox_failed.to_string(),
+                                        ))
+                                        .child(kv_row(
+                                            move || locale_sig.get().t().kv_background_sealing,
+                                            move || {
+                                                status_sig.get().background_sealing_count.to_string()
+                                            },
+                                        ))
                                         .child(
                                             view()
                                                 .flex_row()
                                                 .justify_end()
                                                 .pt(px(4.0))
-                                                .child(secondary_button("Flush Outbox", move || {
-                                                    let runtime = g_flush_btn.runtime.clone();
-                                                    let host = g_flush_btn.host.clone();
-                                                    let _ = thread::spawn(move || {
-                                                        match runtime.flush_outbox() {
-                                                            Ok(()) => emit_feedback(
-                                                                &host,
-                                                                false,
-                                                                false,
-                                                                "Outbox flush triggered",
-                                                            ),
-                                                            Err(err) => emit_feedback(
-                                                                &host,
-                                                                true,
-                                                                false,
-                                                                format!("{err:#}"),
-                                                            ),
-                                                        }
-                                                    });
-                                                })),
+                                                .child(secondary_button(
+                                                    move || locale_sig.get().t().flush_outbox,
+                                                    move || {
+                                                        let runtime = g_flush_btn.runtime.clone();
+                                                        let host = g_flush_btn.host.clone();
+                                                        let locale = locale_sig.get_untracked();
+                                                        let _ = thread::spawn(move || {
+                                                            match runtime.flush_outbox() {
+                                                                Ok(()) => emit_feedback(
+                                                                    &host,
+                                                                    false,
+                                                                    false,
+                                                                    locale
+                                                                        .t()
+                                                                        .feedback_outbox_flush_triggered,
+                                                                ),
+                                                                Err(err) => emit_feedback(
+                                                                    &host,
+                                                                    true,
+                                                                    false,
+                                                                    format!("{err:#}"),
+                                                                ),
+                                                            }
+                                                        });
+                                                    },
+                                                )),
                                         ),
                                 ),
                         )
                         .child(
                             card()
-                                .child(section_title("RECORDING & AUTO-DETECT"))
+                                .child(section_title(move || {
+                                    locale_sig.get().t().section_recording_auto_detect
+                                }))
                                 .child(
                                     view()
                                         .flex_row()
@@ -1634,9 +1916,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .track_class("w-9 rounded-full bg-muted p-0.5 checked:bg-primary")
                                                 .thumb_class("size-4 rounded-full bg-background checked:translate-x-4")
                                                 .child(
-                                                    text("Auto-detect meetings")
-                                                        .text_size(px(12.0))
-                                                        .text_color(move || theme().foreground),
+                                                    text(move || {
+                                                        locale_sig.get().t().auto_detect_meetings
+                                                    })
+                                                    .text_size(px(12.0))
+                                                    .text_color(move || theme().foreground),
                                                 ),
                                         )
                                         .child(
@@ -1645,7 +1929,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .items_center()
                                                 .gap(px(8.0))
                                                 .child(
-                                                    text("Audio Codec")
+                                                    text(move || locale_sig.get().t().audio_codec)
                                                         .text_size(px(12.0))
                                                         .text_color(move || {
                                                             theme().muted_foreground
@@ -1675,7 +1959,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         })
                                                         .bg(move || theme().background)
                                                         .child(
-                                                            text("ogg_opus")
+                                                            text("Ogg Opus")
                                                                 .text_size(px(12.0))
                                                                 .text_color(move || {
                                                                     theme().foreground
@@ -1704,7 +1988,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         })
                                                         .bg(move || theme().background)
                                                         .child(
-                                                            text("wav")
+                                                            text("WAV")
                                                                 .text_size(px(12.0))
                                                                 .text_color(move || {
                                                                     theme().foreground
@@ -1722,7 +2006,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .flex_1()
                                                 .gap(px(4.0))
                                                 .child(
-                                                    text("Pre-roll (s)")
+                                                    text(move || locale_sig.get().t().preroll_secs)
                                                         .text_size(px(11.0))
                                                         .text_color(move || {
                                                             theme().muted_foreground
@@ -1735,7 +2019,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             f.edit_preroll_secs(next.to_owned())
                                                         });
                                                     },
-                                                    "10",
+                                                    || "10",
                                                     false,
                                                 )),
                                         )
@@ -1744,7 +2028,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .flex_1()
                                                 .gap(px(4.0))
                                                 .child(
-                                                    text("Chunk (s)")
+                                                    text(move || locale_sig.get().t().chunk_secs)
                                                         .text_size(px(11.0))
                                                         .text_color(move || {
                                                             theme().muted_foreground
@@ -1757,7 +2041,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             f.edit_chunk_secs(next.to_owned())
                                                         });
                                                     },
-                                                    "60",
+                                                    || "60",
                                                     false,
                                                 )),
                                         )
@@ -1766,11 +2050,13 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .flex_1()
                                                 .gap(px(4.0))
                                                 .child(
-                                                    text("End Grace (s)")
-                                                        .text_size(px(11.0))
-                                                        .text_color(move || {
-                                                            theme().muted_foreground
-                                                        }),
+                                                    text(move || {
+                                                        locale_sig.get().t().end_grace_secs
+                                                    })
+                                                    .text_size(px(11.0))
+                                                    .text_color(move || {
+                                                        theme().muted_foreground
+                                                    }),
                                                 )
                                                 .child(styled_input(
                                                     move || form_sig.get().draft.end_grace_secs,
@@ -1779,7 +2065,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             f.edit_end_grace_secs(next.to_owned())
                                                         });
                                                     },
-                                                    DEFAULT_END_GRACE_PLACEHOLDER,
+                                                    || DEFAULT_END_GRACE_PLACEHOLDER,
                                                     false,
                                                 )),
                                         )
@@ -1788,11 +2074,13 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .flex_1()
                                                 .gap(px(4.0))
                                                 .child(
-                                                    text("Whitelist Hold (s)")
-                                                        .text_size(px(11.0))
-                                                        .text_color(move || {
-                                                            theme().muted_foreground
-                                                        }),
+                                                    text(move || {
+                                                        locale_sig.get().t().whitelist_hold_secs
+                                                    })
+                                                    .text_size(px(11.0))
+                                                    .text_color(move || {
+                                                        theme().muted_foreground
+                                                    }),
                                                 )
                                                 .child(styled_input(
                                                     move || {
@@ -1808,7 +2096,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             )
                                                         });
                                                     },
-                                                    DEFAULT_WHITELIST_HOLD_PLACEHOLDER,
+                                                    || DEFAULT_WHITELIST_HOLD_PLACEHOLDER,
                                                     false,
                                                 )),
                                         ),
@@ -1822,9 +2110,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         .justify_between()
                                         .items_center()
                                         .gap(px(8.0))
-                                        .child(section_title(
-                                            "APP PICKER · ACTIVE AUDIO & INSTALLED APPS",
-                                        ))
+                                        .child(section_title(move || {
+                                            locale_sig.get().t().section_app_picker
+                                        }))
                                         .child(
                                             view()
                                                 .flex_row()
@@ -1852,12 +2140,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         .bg(move || theme().background)
                                                         .child(
                                                             text(move || {
-                                                                format!(
-                                                                    "Active Audio ({})",
+                                                                locale_sig.get().fmt_active_audio_tab(
                                                                     status_sig
                                                                         .get()
                                                                         .active_audio_apps
-                                                                        .len()
+                                                                        .len(),
                                                                 )
                                                             })
                                                             .text_size(px(11.5))
@@ -1886,14 +2173,17 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         .bg(move || theme().background)
                                                         .child(
                                                             text(move || {
+                                                                let locale = locale_sig.get();
                                                                 if installed_apps_loading.get() {
-                                                                    "Installed Apps (…)".to_owned()
+                                                                    locale
+                                                                        .t()
+                                                                        .installed_apps_loading
+                                                                        .to_owned()
                                                                 } else {
-                                                                    format!(
-                                                                        "Installed Apps ({})",
+                                                                    locale.fmt_installed_apps_tab(
                                                                         installed_apps_sig
                                                                             .get()
-                                                                            .len()
+                                                                            .len(),
                                                                     )
                                                                 }
                                                             })
@@ -1901,18 +2191,26 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             .text_color(move || theme().foreground),
                                                         ),
                                                 )
-                                                .child(secondary_button("Refresh", {
-                                                    let scan = refresh_apps_btn.clone();
-                                                    move || {
-                                                        scan();
-                                                        set_feedback(
-                                                            false,
-                                                            false,
-                                                            "Refreshing installed apps..."
-                                                                .to_owned(),
-                                                        );
-                                                    }
-                                                })),
+                                                .child(secondary_button(
+                                                    move || locale_sig.get().t().refresh,
+                                                    {
+                                                        let scan = refresh_apps_btn.clone();
+                                                        move || {
+                                                            scan();
+                                                            set_feedback(
+                                                                false,
+                                                                false,
+                                                                Some(
+                                                                    locale_sig
+                                                                        .get_untracked()
+                                                                        .t()
+                                                                        .feedback_refreshing_installed_apps
+                                                                        .to_owned(),
+                                                                ),
+                                                            );
+                                                        }
+                                                    },
+                                                )),
                                         ),
                                 )
                                 .child(styled_input(
@@ -1920,7 +2218,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                     move |next| {
                                         picker_search.set(next.to_owned());
                                     },
-                                    "Search active or installed apps by name, bundle ID, or .exe...",
+                                    move || locale_sig.get().t().picker_search_placeholder,
                                     false,
                                 ))
                                 .child(when(
@@ -1936,12 +2234,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                     )
                                                     .is_empty()
                                                 },
-                                                || {
-                                                    text("No matching active audio apps right now. Play audio / join a call, or switch to Installed Apps.")
-                                                        .text_size(px(11.5))
-                                                        .text_color(move || {
-                                                            theme().muted_foreground
-                                                        })
+                                                move || {
+                                                    text(move || {
+                                                        locale_sig.get().t().no_active_audio_apps
+                                                    })
+                                                    .text_size(px(11.5))
+                                                    .text_color(move || theme().muted_foreground)
                                                 },
                                             ))
                                             .child(each(
@@ -1974,6 +2272,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                     text(move || {
                                                                         format_active_audio_row_title(
                                                                             &app_sig.get(),
+                                                                            locale_sig.get(),
                                                                         )
                                                                     })
                                                                     .text_size(px(12.0))
@@ -1999,8 +2298,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                             );
                                                                         format!(
                                                                             "{id_short} · {}",
-                                                                            membership
-                                                                                .badge_label()
+                                                                            membership.badge_label(
+                                                                                locale_sig.get()
+                                                                            )
                                                                         )
                                                                     })
                                                                     .text_size(px(10.5))
@@ -2018,17 +2318,20 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                         .on_press(move || {
                                                                             let snap = app_sig
                                                                                 .get_untracked();
+                                                                            let locale = locale_sig
+                                                                                .get_untracked();
                                                                             let mut res =
                                                                                 Ok(String::new());
                                                                             form_sig.update(|f| {
                                                                                 res = f.pick_add_to_meeting_whitelist_with_candidates(
                                                                                     &snap.identifier,
                                                                                     &snap.match_identifiers,
+                                                                                    locale,
                                                                                 );
                                                                             });
                                                                             match res {
-                                                                                Ok(msg) => set_feedback(false, false, msg),
-                                                                                Err(err) => set_feedback(true, false, err),
+                                                                                Ok(msg) => set_feedback(false, false, Some(msg)),
+                                                                                Err(err) => set_feedback(true, false, Some(err)),
                                                                             }
                                                                         })
                                                                         .px(px(8.0))
@@ -2051,15 +2354,18 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                         })
                                                                         .child(
                                                                             text(move || {
+                                                                                let t = locale_sig
+                                                                                    .get()
+                                                                                    .t();
                                                                                 if active_audio_app_rule_membership(
                                                                                     &app_sig.get(),
                                                                                     &form_sig.get().draft,
                                                                                 )
                                                                                 .is_meeting()
                                                                                 {
-                                                                                    "Meeting ✓"
+                                                                                    t.btn_meeting_checked
                                                                                 } else {
-                                                                                    "+ Meeting"
+                                                                                    t.btn_add_meeting
                                                                                 }
                                                                             })
                                                                             .text_size(px(11.0))
@@ -2074,14 +2380,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                             let id_excl = app_sig
                                                                                 .get_untracked()
                                                                                 .identifier;
+                                                                            let locale = locale_sig
+                                                                                .get_untracked();
                                                                             let mut res =
                                                                                 Ok(String::new());
                                                                             form_sig.update(|f| {
-                                                                                res = f.pick_add_to_exclusion_blacklist(&id_excl);
+                                                                                res = f.pick_add_to_exclusion_blacklist(&id_excl, locale);
                                                                             });
                                                                             match res {
-                                                                                Ok(msg) => set_feedback(false, false, msg),
-                                                                                Err(err) => set_feedback(true, false, err),
+                                                                                Ok(msg) => set_feedback(false, false, Some(msg)),
+                                                                                Err(err) => set_feedback(true, false, Some(err)),
                                                                             }
                                                                         })
                                                                         .px(px(8.0))
@@ -2104,15 +2412,18 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                         })
                                                                         .child(
                                                                             text(move || {
+                                                                                let t = locale_sig
+                                                                                    .get()
+                                                                                    .t();
                                                                                 if active_audio_app_rule_membership(
                                                                                     &app_sig.get(),
                                                                                     &form_sig.get().draft,
                                                                                 )
                                                                                 .is_excluded()
                                                                                 {
-                                                                                    "Excluded ✓"
+                                                                                    t.btn_excluded_checked
                                                                                 } else {
-                                                                                    "+ Exclude"
+                                                                                    t.btn_add_exclude
                                                                                 }
                                                                             })
                                                                             .text_size(px(11.0))
@@ -2136,12 +2447,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                     installed_apps_loading.get()
                                                         && installed_apps_sig.get().is_empty()
                                                 },
-                                                || {
-                                                    text("Scanning installed applications...")
-                                                        .text_size(px(11.5))
-                                                        .text_color(move || {
-                                                            theme().muted_foreground
-                                                        })
+                                                move || {
+                                                    text(move || {
+                                                        locale_sig.get().t().scanning_installed_apps
+                                                    })
+                                                    .text_size(px(11.5))
+                                                    .text_color(move || theme().muted_foreground)
                                                 },
                                             ))
                                             .child(when(
@@ -2154,12 +2465,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         )
                                                         .is_empty()
                                                 },
-                                                || {
-                                                    text("No matching installed apps found. You can also enter a bundle ID or .exe manually below.")
-                                                        .text_size(px(11.5))
-                                                        .text_color(move || {
-                                                            theme().muted_foreground
-                                                        })
+                                                move || {
+                                                    text(move || {
+                                                        locale_sig.get().t().no_installed_apps
+                                                    })
+                                                    .text_size(px(11.5))
+                                                    .text_color(move || theme().muted_foreground)
                                                 },
                                             ))
                                             .child(each(
@@ -2226,7 +2537,10 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                             format!(
                                                                                 "{id_short} · {}",
                                                                                 membership
-                                                                                    .badge_label()
+                                                                                    .badge_label(
+                                                                                        locale_sig
+                                                                                            .get()
+                                                                                    )
                                                                             )
                                                                         }
                                                                     })
@@ -2243,14 +2557,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 .child(
                                                                     button()
                                                                         .on_press(move || {
+                                                                            let locale = locale_sig
+                                                                                .get_untracked();
                                                                             let mut res =
                                                                                 Ok(String::new());
                                                                             form_sig.update(|f| {
-                                                                                res = f.pick_add_to_meeting_whitelist(&id_meet);
+                                                                                res = f.pick_add_to_meeting_whitelist(&id_meet, locale);
                                                                             });
                                                                             match res {
-                                                                                Ok(msg) => set_feedback(false, false, msg),
-                                                                                Err(err) => set_feedback(true, false, err),
+                                                                                Ok(msg) => set_feedback(false, false, Some(msg)),
+                                                                                Err(err) => set_feedback(true, false, Some(err)),
                                                                             }
                                                                         })
                                                                         .px(px(8.0))
@@ -2273,15 +2589,18 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                         })
                                                                         .child(
                                                                             text(move || {
+                                                                                let t = locale_sig
+                                                                                    .get()
+                                                                                    .t();
                                                                                 if app_rule_membership(
                                                                                     &app_sig.get().identifier,
                                                                                     &form_sig.get().draft,
                                                                                 )
                                                                                 .is_meeting()
                                                                                 {
-                                                                                    "Meeting ✓"
+                                                                                    t.btn_meeting_checked
                                                                                 } else {
-                                                                                    "+ Meeting"
+                                                                                    t.btn_add_meeting
                                                                                 }
                                                                             })
                                                                             .text_size(px(11.0))
@@ -2293,14 +2612,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 .child(
                                                                     button()
                                                                         .on_press(move || {
+                                                                            let locale = locale_sig
+                                                                                .get_untracked();
                                                                             let mut res =
                                                                                 Ok(String::new());
                                                                             form_sig.update(|f| {
-                                                                                res = f.pick_add_to_exclusion_blacklist(&id_excl);
+                                                                                res = f.pick_add_to_exclusion_blacklist(&id_excl, locale);
                                                                             });
                                                                             match res {
-                                                                                Ok(msg) => set_feedback(false, false, msg),
-                                                                                Err(err) => set_feedback(true, false, err),
+                                                                                Ok(msg) => set_feedback(false, false, Some(msg)),
+                                                                                Err(err) => set_feedback(true, false, Some(err)),
                                                                             }
                                                                         })
                                                                         .px(px(8.0))
@@ -2323,15 +2644,18 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                         })
                                                                         .child(
                                                                             text(move || {
+                                                                                let t = locale_sig
+                                                                                    .get()
+                                                                                    .t();
                                                                                 if app_rule_membership(
                                                                                     &app_sig.get().identifier,
                                                                                     &form_sig.get().draft,
                                                                                 )
                                                                                 .is_excluded()
                                                                                 {
-                                                                                    "Excluded ✓"
+                                                                                    t.btn_excluded_checked
                                                                                 } else {
-                                                                                    "+ Exclude"
+                                                                                    t.btn_add_exclude
                                                                                 }
                                                                             })
                                                                             .text_size(px(11.0))
@@ -2351,9 +2675,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 },
                                                 move || {
                                                     text(move || {
-                                                        format!(
-                                                            "Showing first {INSTALLED_APPS_RENDER_CAP} of {} installed apps — type in Search above to filter.",
-                                                            installed_apps_sig.get().len()
+                                                        locale_sig.get().fmt_installed_apps_cap_hint(
+                                                            INSTALLED_APPS_RENDER_CAP,
+                                                            installed_apps_sig.get().len(),
                                                         )
                                                     })
                                                     .text_size(px(10.5))
@@ -2370,7 +2694,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 .child(
                                     card()
                                         .flex_1()
-                                        .child(section_title("MEETING WHITELIST"))
+                                        .child(section_title(move || {
+                                            locale_sig.get().t().section_meeting_whitelist
+                                        }))
                                         .child(
                                             switch()
                                                 .checked(move || {
@@ -2389,10 +2715,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .child(
                                                     text(move || {
                                                         let d = form_sig.get().draft;
-                                                        format!(
-                                                            "Built-in meeting apps ({}/{} active)",
+                                                        locale_sig.get().fmt_builtin_meeting_switch(
                                                             d.active_builtin_meeting_count(),
-                                                            SettingsDraft::builtin_meeting_count()
+                                                            SettingsDraft::builtin_meeting_count(),
                                                         )
                                                     })
                                                     .text_size(px(12.0))
@@ -2422,21 +2747,24 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         } else {
                                                             "▸"
                                                         };
-                                                        format!(
-                                                            "{arrow} Inspect built-in meeting apps ({}/{})",
-                                                            d.active_builtin_meeting_count(),
-                                                            SettingsDraft::builtin_meeting_count()
-                                                        )
+                                                        locale_sig
+                                                            .get()
+                                                            .fmt_inspect_builtin_meeting(
+                                                                arrow,
+                                                                d.active_builtin_meeting_count(),
+                                                                SettingsDraft::builtin_meeting_count(),
+                                                            )
                                                     })
                                                     .text_size(px(11.5))
                                                     .text_color(move || theme().foreground),
                                                 )
                                                 .child(
                                                     text(move || {
+                                                        let t = locale_sig.get().t();
                                                         if builtin_meeting_open.get() {
-                                                            "Hide"
+                                                            t.hide
                                                         } else {
-                                                            "Show"
+                                                            t.show
                                                         }
                                                     })
                                                     .text_size(px(11.0))
@@ -2454,7 +2782,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             builtin_meeting_search
                                                                 .set(next.to_owned());
                                                         },
-                                                        "Filter built-in meeting apps...",
+                                                        move || {
+                                                            locale_sig
+                                                                .get()
+                                                                .t()
+                                                                .filter_builtin_meeting_placeholder
+                                                        },
                                                         false,
                                                     ))
                                                     .child(each(
@@ -2523,14 +2856,19 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                             form_sig.update(|f| {
                                                                                 now_on = f.toggle_builtin_meeting_app(&key_toggle);
                                                                             });
+                                                                            let t = locale_sig
+                                                                                .get_untracked()
+                                                                                .t();
                                                                             set_feedback(
                                                                                 false,
                                                                                 false,
-                                                                                if now_on {
-                                                                                    "Enabled built-in meeting app (click Save to persist)".to_owned()
+                                                                                Some(if now_on {
+                                                                                    t.feedback_enabled_builtin_meeting
+                                                                                        .to_owned()
                                                                                 } else {
-                                                                                    "Disabled built-in meeting app (click Save to persist)".to_owned()
-                                                                                },
+                                                                                    t.feedback_disabled_builtin_meeting
+                                                                                        .to_owned()
+                                                                                }),
                                                                             );
                                                                         })
                                                                         .px(px(7.0))
@@ -2552,13 +2890,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                         })
                                                                         .child(
                                                                             text(move || {
+                                                                                let t = locale_sig
+                                                                                    .get()
+                                                                                    .t();
                                                                                 let d = form_sig.get().draft;
                                                                                 if !d.use_builtin_meeting_apps {
-                                                                                    "Group Off"
+                                                                                    t.rule_group_off
                                                                                 } else if d.is_builtin_meeting_enabled(&key_state_txt) {
-                                                                                    "Enabled"
+                                                                                    t.rule_enabled
                                                                                 } else {
-                                                                                    "Disabled"
+                                                                                    t.rule_disabled
                                                                                 }
                                                                             })
                                                                             .text_size(px(10.5))
@@ -2572,9 +2913,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             },
                                         ))
                                         .child(
-                                            text("Exclusion blacklist takes precedence over meeting detection.")
-                                                .text_size(px(10.5))
-                                                .text_color(move || theme().muted_foreground),
+                                            text(move || {
+                                                locale_sig.get().t().exclusion_precedence_note
+                                            })
+                                            .text_size(px(10.5))
+                                            .text_color(move || theme().muted_foreground),
                                         )
                                         .child(
                                             view()
@@ -2588,37 +2931,57 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             f.edit_whitelist_input(next.to_owned())
                                                         });
                                                     },
-                                                    "Bundle ID or exe (e.g. com.example.meet)",
+                                                    move || {
+                                                        locale_sig
+                                                            .get()
+                                                            .t()
+                                                            .whitelist_input_placeholder
+                                                    },
                                                     false,
                                                 )))
-                                                .child(secondary_button("Add", move || {
-                                                    let mut add_res = Ok(None);
-                                                    form_sig.update(|f| {
-                                                        add_res = f.add_whitelist_entry();
-                                                    });
-                                                    match add_res {
-                                                        Ok(Some(added)) => {
-                                                            set_feedback(
-                                                                false,
-                                                                false,
-                                                                format!(
-                                                                    "Added '{added}' to meeting whitelist (click Save to persist)"
-                                                                ),
-                                                            );
+                                                .child(secondary_button(
+                                                    move || locale_sig.get().t().add,
+                                                    move || {
+                                                        let locale = locale_sig.get_untracked();
+                                                        let mut add_res = Ok(None);
+                                                        form_sig.update(|f| {
+                                                            add_res = f.add_whitelist_entry(locale);
+                                                        });
+                                                        match add_res {
+                                                            Ok(Some(added)) => {
+                                                                set_feedback(
+                                                                    false,
+                                                                    false,
+                                                                    Some(
+                                                                        locale
+                                                                            .fmt_added_to_whitelist(
+                                                                                &added,
+                                                                            ),
+                                                                    ),
+                                                                );
+                                                            }
+                                                            Ok(None) => {
+                                                                set_feedback(
+                                                                    false,
+                                                                    false,
+                                                                    Some(
+                                                                        locale
+                                                                            .t()
+                                                                            .feedback_already_in_custom_whitelist
+                                                                            .to_owned(),
+                                                                    ),
+                                                                );
+                                                            }
+                                                            Err(err_msg) => {
+                                                                set_feedback(
+                                                                    true,
+                                                                    false,
+                                                                    Some(err_msg),
+                                                                );
+                                                            }
                                                         }
-                                                        Ok(None) => {
-                                                            set_feedback(
-                                                                false,
-                                                                false,
-                                                                "App is already in custom meeting whitelist"
-                                                                    .to_owned(),
-                                                            );
-                                                        }
-                                                        Err(err_msg) => {
-                                                            set_feedback(true, false, err_msg);
-                                                        }
-                                                    }
-                                                })),
+                                                    },
+                                                )),
                                         )
                                         .child(
                                             view()
@@ -2631,12 +2994,17 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             .meeting_whitelist
                                                             .is_empty()
                                                     },
-                                                    || {
-                                                        text("No custom meeting apps.")
-                                                            .text_size(px(11.5))
-                                                            .text_color(move || {
-                                                                theme().muted_foreground
-                                                            })
+                                                    move || {
+                                                        text(move || {
+                                                            locale_sig
+                                                                .get()
+                                                                .t()
+                                                                .no_custom_meeting_apps
+                                                        })
+                                                        .text_size(px(11.5))
+                                                        .text_color(move || {
+                                                            theme().muted_foreground
+                                                        })
                                                     },
                                                 ))
                                                 .child(each(
@@ -2679,11 +3047,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                     .py(px(2.0))
                                                                     .rounded(px(4.0))
                                                                     .child(
-                                                                        text("Remove")
-                                                                            .text_size(px(11.0))
-                                                                            .text_color(move || {
-                                                                                theme().destructive
-                                                                            }),
+                                                                        text(move || {
+                                                                            locale_sig
+                                                                                .get()
+                                                                                .t()
+                                                                                .remove
+                                                                        })
+                                                                        .text_size(px(11.0))
+                                                                        .text_color(move || {
+                                                                            theme().destructive
+                                                                        }),
                                                                     ),
                                                             )
                                                     },
@@ -2693,7 +3066,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 .child(
                                     card()
                                         .flex_1()
-                                        .child(section_title("EXCLUSION BLACKLIST"))
+                                        .child(section_title(move || {
+                                            locale_sig.get().t().section_exclusion_blacklist
+                                        }))
                                         .child(
                                             switch()
                                                 .checked(move || {
@@ -2712,11 +3087,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .child(
                                                     text(move || {
                                                         let d = form_sig.get().draft;
-                                                        format!(
-                                                            "Exclude default media apps ({}/{} active)",
-                                                            d.active_builtin_blacklist_count(),
-                                                            SettingsDraft::default_blacklist_count()
-                                                        )
+                                                        locale_sig
+                                                            .get()
+                                                            .fmt_builtin_blacklist_switch(
+                                                                d.active_builtin_blacklist_count(),
+                                                                SettingsDraft::default_blacklist_count(),
+                                                            )
                                                     })
                                                     .text_size(px(12.0))
                                                     .text_color(move || theme().foreground),
@@ -2746,21 +3122,24 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         } else {
                                                             "▸"
                                                         };
-                                                        format!(
-                                                            "{arrow} Inspect built-in media apps ({}/{})",
-                                                            d.active_builtin_blacklist_count(),
-                                                            SettingsDraft::default_blacklist_count()
-                                                        )
+                                                        locale_sig
+                                                            .get()
+                                                            .fmt_inspect_builtin_blacklist(
+                                                                arrow,
+                                                                d.active_builtin_blacklist_count(),
+                                                                SettingsDraft::default_blacklist_count(),
+                                                            )
                                                     })
                                                     .text_size(px(11.5))
                                                     .text_color(move || theme().foreground),
                                                 )
                                                 .child(
                                                     text(move || {
+                                                        let t = locale_sig.get().t();
                                                         if builtin_blacklist_open.get() {
-                                                            "Hide"
+                                                            t.hide
                                                         } else {
-                                                            "Show"
+                                                            t.show
                                                         }
                                                     })
                                                     .text_size(px(11.0))
@@ -2778,7 +3157,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             builtin_blacklist_search
                                                                 .set(next.to_owned());
                                                         },
-                                                        "Filter built-in media apps (name, id, macos/windows)...",
+                                                        move || {
+                                                            locale_sig
+                                                                .get()
+                                                                .t()
+                                                                .filter_builtin_blacklist_placeholder
+                                                        },
                                                         false,
                                                     ))
                                                     .child(each(
@@ -2847,14 +3231,19 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                             form_sig.update(|f| {
                                                                                 now_on = f.toggle_builtin_blacklist_app(&id_toggle);
                                                                             });
+                                                                            let t = locale_sig
+                                                                                .get_untracked()
+                                                                                .t();
                                                                             set_feedback(
                                                                                 false,
                                                                                 false,
-                                                                                if now_on {
-                                                                                    "Re-enabled built-in exclusion (click Save to persist)".to_owned()
+                                                                                Some(if now_on {
+                                                                                    t.feedback_enabled_builtin_exclusion
+                                                                                        .to_owned()
                                                                                 } else {
-                                                                                    "Disabled built-in exclusion (click Save to persist)".to_owned()
-                                                                                },
+                                                                                    t.feedback_disabled_builtin_exclusion
+                                                                                        .to_owned()
+                                                                                }),
                                                                             );
                                                                         })
                                                                         .px(px(7.0))
@@ -2876,13 +3265,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                         })
                                                                         .child(
                                                                             text(move || {
+                                                                                let t = locale_sig
+                                                                                    .get()
+                                                                                    .t();
                                                                                 let d = form_sig.get().draft;
                                                                                 if !d.use_default_blacklist {
-                                                                                    "Group Off"
+                                                                                    t.rule_group_off
                                                                                 } else if d.is_builtin_blacklist_enabled(&id_state_txt) {
-                                                                                    "Excluded"
+                                                                                    t.rule_excluded
                                                                                 } else {
-                                                                                    "Allowed"
+                                                                                    t.rule_allowed
                                                                                 }
                                                                             })
                                                                             .text_size(px(10.5))
@@ -2897,10 +3289,15 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         ))
                                         .child(when(
                                             move || status_sig.get().macos_tcc.is_none(),
-                                            || {
-                                                text("Windows Process Loopback excludes one active blacklisted process tree at a time; Device Loopback fallback captures the full output mix.")
-                                                    .text_size(px(10.5))
-                                                    .text_color(move || theme().muted_foreground)
+                                            move || {
+                                                text(move || {
+                                                    locale_sig
+                                                        .get()
+                                                        .t()
+                                                        .windows_loopback_exclusion_note
+                                                })
+                                                .text_size(px(10.5))
+                                                .text_color(move || theme().muted_foreground)
                                             },
                                         ))
                                         .child(
@@ -2915,37 +3312,57 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             f.edit_blacklist_input(next.to_owned())
                                                         });
                                                     },
-                                                    "Bundle ID or exe (e.g. com.spotify.client)",
+                                                    move || {
+                                                        locale_sig
+                                                            .get()
+                                                            .t()
+                                                            .blacklist_input_placeholder
+                                                    },
                                                     false,
                                                 )))
-                                                .child(secondary_button("Add", move || {
-                                                    let mut add_res = Ok(None);
-                                                    form_sig.update(|f| {
-                                                        add_res = f.add_blacklist_entry();
-                                                    });
-                                                    match add_res {
-                                                        Ok(Some(added)) => {
-                                                            set_feedback(
-                                                                false,
-                                                                false,
-                                                                format!(
-                                                                    "Added '{added}' to exclusion blacklist (click Save to persist)"
-                                                                ),
-                                                            );
+                                                .child(secondary_button(
+                                                    move || locale_sig.get().t().add,
+                                                    move || {
+                                                        let locale = locale_sig.get_untracked();
+                                                        let mut add_res = Ok(None);
+                                                        form_sig.update(|f| {
+                                                            add_res = f.add_blacklist_entry(locale);
+                                                        });
+                                                        match add_res {
+                                                            Ok(Some(added)) => {
+                                                                set_feedback(
+                                                                    false,
+                                                                    false,
+                                                                    Some(
+                                                                        locale
+                                                                            .fmt_added_to_blacklist(
+                                                                                &added,
+                                                                            ),
+                                                                    ),
+                                                                );
+                                                            }
+                                                            Ok(None) => {
+                                                                set_feedback(
+                                                                    false,
+                                                                    false,
+                                                                    Some(
+                                                                        locale
+                                                                            .t()
+                                                                            .feedback_already_in_custom_blacklist
+                                                                            .to_owned(),
+                                                                    ),
+                                                                );
+                                                            }
+                                                            Err(err_msg) => {
+                                                                set_feedback(
+                                                                    true,
+                                                                    false,
+                                                                    Some(err_msg),
+                                                                );
+                                                            }
                                                         }
-                                                        Ok(None) => {
-                                                            set_feedback(
-                                                                false,
-                                                                false,
-                                                                "App is already in custom blacklist"
-                                                                    .to_owned(),
-                                                            );
-                                                        }
-                                                        Err(err_msg) => {
-                                                            set_feedback(true, false, err_msg);
-                                                        }
-                                                    }
-                                                })),
+                                                    },
+                                                )),
                                         )
                                         .child(
                                             view()
@@ -2958,12 +3375,17 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             .custom_blacklist
                                                             .is_empty()
                                                     },
-                                                    || {
-                                                        text("No custom excluded apps.")
-                                                            .text_size(px(11.5))
-                                                            .text_color(move || {
-                                                                theme().muted_foreground
-                                                            })
+                                                    move || {
+                                                        text(move || {
+                                                            locale_sig
+                                                                .get()
+                                                                .t()
+                                                                .no_custom_excluded_apps
+                                                        })
+                                                        .text_size(px(11.5))
+                                                        .text_color(move || {
+                                                            theme().muted_foreground
+                                                        })
                                                     },
                                                 ))
                                                 .child(each(
@@ -3004,11 +3426,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                     .py(px(2.0))
                                                                     .rounded(px(4.0))
                                                                     .child(
-                                                                        text("Remove")
-                                                                            .text_size(px(11.0))
-                                                                            .text_color(move || {
-                                                                                theme().destructive
-                                                                            }),
+                                                                        text(move || {
+                                                                            locale_sig
+                                                                                .get()
+                                                                                .t()
+                                                                                .remove
+                                                                        })
+                                                                        .text_size(px(11.0))
+                                                                        .text_color(move || {
+                                                                            theme().destructive
+                                                                        }),
                                                                     ),
                                                             )
                                                     },
@@ -3023,13 +3450,15 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         .flex_row()
                                         .justify_between()
                                         .items_center()
-                                        .child(section_title("PERMISSIONS & PLATFORM READINESS"))
+                                        .child(section_title(move || {
+                                            locale_sig.get().t().section_permissions_readiness
+                                        }))
                                         .child(
                                             view()
                                                 .flex_row()
                                                 .gap(px(6.0))
                                                 .child(secondary_button(
-                                                    "Microphone Privacy",
+                                                    move || locale_sig.get().t().btn_mic_privacy,
                                                     move || {
                                                         if let Err(err) = open_system_settings(
                                                             SystemSettingsPane::Microphone,
@@ -3037,13 +3466,15 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             set_feedback(
                                                                 true,
                                                                 false,
-                                                                format!("{err:#}"),
+                                                                Some(format!("{err:#}")),
                                                             );
                                                         }
                                                     },
                                                 ))
                                                 .child(secondary_button(
-                                                    "System Audio Privacy",
+                                                    move || {
+                                                        locale_sig.get().t().btn_sys_audio_privacy
+                                                    },
                                                     move || {
                                                         if let Err(err) = open_system_settings(
                                                             SystemSettingsPane::SystemAudioRecording,
@@ -3051,7 +3482,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             set_feedback(
                                                                 true,
                                                                 false,
-                                                                format!("{err:#}"),
+                                                                Some(format!("{err:#}")),
                                                             );
                                                         }
                                                     },
@@ -3060,28 +3491,40 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                     move || status_sig.get().macos_tcc.is_some(),
                                                     move || {
                                                         let g_t = Arc::clone(&g_tcc_btn);
-                                                        secondary_button("Re-check", move || {
-                                                            let runtime = g_t.runtime.clone();
-                                                            let host = g_t.host.clone();
-                                                            let _ = thread::spawn(move || {
-                                                                match runtime.refresh_tcc() {
-                                                                    Ok(_) => emit_feedback(
-                                                                        &host,
-                                                                        false,
-                                                                        false,
-                                                                        "macOS TCC readiness refreshed",
-                                                                    ),
-                                                                    Err(err) => emit_feedback(
-                                                                        &host,
-                                                                        true,
-                                                                        false,
-                                                                        format!(
-                                                                            "TCC refresh failed: {err:#}"
+                                                        secondary_button(
+                                                            move || {
+                                                                locale_sig.get().t().btn_recheck
+                                                            },
+                                                            move || {
+                                                                let runtime = g_t.runtime.clone();
+                                                                let host = g_t.host.clone();
+                                                                let locale =
+                                                                    locale_sig.get_untracked();
+                                                                let _ = thread::spawn(move || {
+                                                                    match runtime.refresh_tcc() {
+                                                                        Ok(_) => emit_feedback(
+                                                                            &host,
+                                                                            false,
+                                                                            false,
+                                                                            locale
+                                                                                .t()
+                                                                                .feedback_tcc_refreshed,
                                                                         ),
-                                                                    ),
-                                                                }
-                                                            });
-                                                        })
+                                                                        Err(err) => emit_feedback(
+                                                                            &host,
+                                                                            true,
+                                                                            false,
+                                                                            locale
+                                                                                .fmt_tcc_refresh_failed(
+                                                                                    &format!(
+                                                                                        "{err:#}"
+                                                                                    ),
+                                                                                ),
+                                                                        ),
+                                                                    }
+                                                                });
+                                                            },
+                                                        )
                                                     },
                                                 )),
                                         ),
@@ -3091,72 +3534,107 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                     move || {
                                         view()
                                             .gap(px(2.0))
-                                            .child(kv_row("Microphone TCC", move || {
-                                                status_sig
-                                                    .get()
-                                                    .macos_tcc
-                                                    .map(|t| t.microphone_status)
-                                                    .unwrap_or_else(|| "Unknown".to_owned())
-                                            }))
-                                            .child(kv_row("CoreAudio Process Tap", move || {
-                                                status_sig
-                                                    .get()
-                                                    .macos_tcc
-                                                    .map(|t| {
-                                                        if t.tap_api_supported {
-                                                            if t.tap_bundle_id_filter_supported {
-                                                                "macOS 14.4+ ready (native bundle filter)"
-                                                                    .to_owned()
-                                                            } else {
-                                                                "macOS 14.4+ ready (PID exclusion)"
-                                                                    .to_owned()
-                                                            }
-                                                        } else {
-                                                            "Unavailable (requires macOS 14.4+)"
-                                                                .to_owned()
-                                                        }
-                                                    })
-                                                    .unwrap_or_else(|| "Unknown".to_owned())
-                                            }))
-                                            .child(kv_row("System Audio TCC", || {
-                                                "Prompted on first capture (no passive API)"
-                                                    .to_owned()
-                                            }))
-                                            .child(
-                                                text(move || {
+                                            .child(kv_row(
+                                                move || locale_sig.get().t().kv_mic_tcc,
+                                                move || {
+                                                    let locale = locale_sig.get();
                                                     status_sig
                                                         .get()
                                                         .macos_tcc
-                                                        .map(|t| t.system_audio_permission_note)
+                                                        .map(|t| {
+                                                            locale.fmt_macos_mic_status(
+                                                                &t.microphone_status,
+                                                            )
+                                                        })
+                                                        .unwrap_or_else(|| {
+                                                            locale.t().unknown.to_owned()
+                                                        })
+                                                },
+                                            ))
+                                            .child(kv_row(
+                                                move || locale_sig.get().t().kv_process_tap,
+                                                move || {
+                                                    let t = locale_sig.get().t();
+                                                    status_sig
+                                                        .get()
+                                                        .macos_tcc
+                                                        .map(|m| {
+                                                            if m.tap_api_supported {
+                                                                if m.tap_bundle_id_filter_supported {
+                                                                    t.tap_ready_bundle_filter
+                                                                        .to_owned()
+                                                                } else {
+                                                                    t.tap_ready_pid_exclusion
+                                                                        .to_owned()
+                                                                }
+                                                            } else {
+                                                                t.tap_unavailable.to_owned()
+                                                            }
+                                                        })
+                                                        .unwrap_or_else(|| t.unknown.to_owned())
+                                                },
+                                            ))
+                                            .child(kv_row(
+                                                move || locale_sig.get().t().kv_sys_audio_tcc,
+                                                move || {
+                                                    locale_sig
+                                                        .get()
+                                                        .t()
+                                                        .sys_audio_tcc_prompted
+                                                        .to_owned()
+                                                },
+                                            ))
+                                            .child(
+                                                text(move || {
+                                                    let t = locale_sig.get().t();
+                                                    status_sig
+                                                        .get()
+                                                        .macos_tcc
+                                                        .map(|m| {
+                                                            if m.tap_api_supported {
+                                                                t.sys_audio_note_supported
+                                                                    .to_owned()
+                                                            } else {
+                                                                t.sys_audio_note_unsupported
+                                                                    .to_owned()
+                                                            }
+                                                        })
                                                         .unwrap_or_default()
                                                 })
                                                 .text_size(px(10.5))
                                                 .text_color(move || theme().muted_foreground),
                                             )
-                                            .child(kv_row("App Bundle Identity", move || {
-                                                status_sig
-                                                    .get()
-                                                    .macos_tcc
-                                                    .map(|t| {
-                                                        format!(
-                                                            "{} ({}, usage keys: {})",
-                                                            t.bundle_id,
-                                                            t.signing_status,
-                                                            if t.usage_descriptions_present {
-                                                                "present"
-                                                            } else {
-                                                                "missing"
-                                                            }
-                                                        )
-                                                    })
-                                                    .unwrap_or_else(|| "Unknown".to_owned())
-                                            }))
-                                            .child(kv_row("Active Audio Processes", move || {
-                                                format!(
-                                                    "{} detected",
-                                                    status_sig.get().audio_process_count
-                                                )
-                                            }))
+                                            .child(kv_row(
+                                                move || {
+                                                    locale_sig.get().t().kv_app_bundle_identity
+                                                },
+                                                move || {
+                                                    let locale = locale_sig.get();
+                                                    status_sig
+                                                        .get()
+                                                        .macos_tcc
+                                                        .map(|t| {
+                                                            locale.fmt_bundle_identity(
+                                                                &t.bundle_id,
+                                                                &t.signing_status,
+                                                                t.usage_descriptions_present,
+                                                            )
+                                                        })
+                                                        .unwrap_or_else(|| {
+                                                            locale.t().unknown.to_owned()
+                                                        })
+                                                },
+                                            ))
+                                            .child(kv_row(
+                                                move || {
+                                                    locale_sig.get().t().kv_active_audio_processes
+                                                },
+                                                move || {
+                                                    locale_sig.get().fmt_detected_count(
+                                                        status_sig.get().audio_process_count,
+                                                    )
+                                                },
+                                            ))
                                     },
                                 ))
                                 .child(when(
@@ -3164,36 +3642,57 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                     move || {
                                         view()
                                             .gap(px(2.0))
-                                            .child(kv_row("Capture Engine", || {
-                                                "Windows WASAPI (Process Loopback + Auto Device Fallback)"
-                                                    .to_owned()
-                                            }))
-                                            .child(kv_row("Active Loopback Mode", move || {
-                                                status_sig
-                                                    .get()
-                                                    .windows_loopback_mode
-                                                    .unwrap_or_else(|| "idle".to_owned())
-                                            }))
-                                            .child(kv_row("Excluded Process PID", move || {
-                                                let s = status_sig.get();
-                                                match (
-                                                    s.windows_loopback_mode.as_deref(),
-                                                    s.windows_excluded_pid,
-                                                ) {
-                                                    (_, Some(pid)) => pid.to_string(),
-                                                    (Some("device_loopback"), None) => {
-                                                        "None (Device Loopback captures full mix)"
-                                                            .to_owned()
+                                            .child(kv_row(
+                                                move || locale_sig.get().t().kv_capture_engine,
+                                                move || {
+                                                    locale_sig
+                                                        .get()
+                                                        .t()
+                                                        .windows_capture_engine_value
+                                                        .to_owned()
+                                                },
+                                            ))
+                                            .child(kv_row(
+                                                move || locale_sig.get().t().kv_active_loopback_mode,
+                                                move || {
+                                                    locale_sig.get().fmt_windows_loopback_mode(
+                                                        status_sig
+                                                            .get()
+                                                            .windows_loopback_mode
+                                                            .as_deref(),
+                                                    )
+                                                },
+                                            ))
+                                            .child(kv_row(
+                                                move || locale_sig.get().t().kv_excluded_pid,
+                                                move || {
+                                                    let s = status_sig.get();
+                                                    match (
+                                                        s.windows_loopback_mode.as_deref(),
+                                                        s.windows_excluded_pid,
+                                                    ) {
+                                                        (_, Some(pid)) => pid.to_string(),
+                                                        (Some("device_loopback"), None) => {
+                                                            locale_sig
+                                                                .get()
+                                                                .t()
+                                                                .windows_excluded_pid_device_fallback
+                                                                .to_owned()
+                                                        }
+                                                        _ => "—".to_owned(),
                                                     }
-                                                    _ => "—".to_owned(),
-                                                }
-                                            }))
-                                            .child(kv_row("Active Audio Sessions", move || {
-                                                format!(
-                                                    "{} detected",
-                                                    status_sig.get().audio_process_count
-                                                )
-                                            }))
+                                                },
+                                            ))
+                                            .child(kv_row(
+                                                move || {
+                                                    locale_sig.get().t().kv_active_audio_sessions
+                                                },
+                                                move || {
+                                                    locale_sig.get().fmt_detected_count(
+                                                        status_sig.get().audio_process_count,
+                                                    )
+                                                },
+                                            ))
                                     },
                                 )),
                         )
@@ -3209,11 +3708,18 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         .items_center()
                                         .child(
                                             text(move || {
-                                                if advanced_open.get() {
-                                                    "▾ ADVANCED & DIAGNOSTICS"
+                                                let arrow = if advanced_open.get() {
+                                                    "▾"
                                                 } else {
-                                                    "▸ ADVANCED & DIAGNOSTICS"
-                                                }
+                                                    "▸"
+                                                };
+                                                format!(
+                                                    "{arrow} {}",
+                                                    locale_sig
+                                                        .get()
+                                                        .t()
+                                                        .section_advanced_diagnostics
+                                                )
                                             })
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -3221,10 +3727,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         )
                                         .child(
                                             text(move || {
+                                                let t = locale_sig.get().t();
                                                 if advanced_open.get() {
-                                                    "Hide"
+                                                    t.hide
                                                 } else {
-                                                    "Show"
+                                                    t.show
                                                 }
                                             })
                                             .text_size(px(11.0))
@@ -3238,52 +3745,77 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         view()
                                             .gap(px(3.0))
                                             .pt(px(4.0))
-                                            .child(kv_row("Data Directory", move || {
-                                                status_sig.get().data_dir.display().to_string()
-                                            }))
-                                            .child(kv_row("IPC Endpoint", move || {
-                                                let s = status_sig.get();
-                                                format!(
-                                                    "{} ({})",
-                                                    s.ipc_endpoint,
-                                                    if s.ipc_listening {
-                                                        "listening"
+                                            .child(kv_row(
+                                                move || locale_sig.get().t().kv_data_directory,
+                                                move || {
+                                                    status_sig
+                                                        .get()
+                                                        .data_dir
+                                                        .display()
+                                                        .to_string()
+                                                },
+                                            ))
+                                            .child(kv_row(
+                                                move || locale_sig.get().t().kv_ipc_endpoint,
+                                                move || {
+                                                    let s = status_sig.get();
+                                                    locale_sig.get().fmt_ipc_endpoint(
+                                                        &s.ipc_endpoint,
+                                                        s.ipc_listening,
+                                                    )
+                                                },
+                                            ))
+                                            .child(kv_row(
+                                                move || {
+                                                    locale_sig.get().t().kv_drift_compensation
+                                                },
+                                                move || {
+                                                    let t = locale_sig.get().t();
+                                                    if status_sig.get().drift_compensation {
+                                                        t.drift_enabled.to_owned()
                                                     } else {
-                                                        "stopped"
+                                                        t.drift_disabled_default.to_owned()
                                                     }
-                                                )
-                                            }))
-                                            .child(kv_row("Drift Compensation", move || {
-                                                if status_sig.get().drift_compensation {
-                                                    "enabled".to_owned()
-                                                } else {
-                                                    "disabled (default)".to_owned()
-                                                }
-                                            }))
-                                            .child(kv_row("Watchdog Timeouts", move || {
-                                                let s = status_sig.get();
-                                                format!(
-                                                    "stall {:.1}s · zero {:.1}s · debounce {:.1}s",
-                                                    s.watchdog_stall_timeout_secs,
-                                                    s.watchdog_zero_timeout_secs,
-                                                    s.watchdog_debounce_secs
-                                                )
-                                            }))
-                                            .child(kv_row("Process RSS", || {
-                                                let rss = current_rss_mb();
-                                                if rss > 0.0 {
-                                                    format!("{rss:.2} MB")
-                                                } else {
-                                                    "Unavailable".to_owned()
-                                                }
-                                            }))
+                                                },
+                                            ))
+                                            .child(kv_row(
+                                                move || locale_sig.get().t().kv_watchdog_timeouts,
+                                                move || {
+                                                    let s = status_sig.get();
+                                                    locale_sig.get().fmt_watchdog_timeouts(
+                                                        s.watchdog_stall_timeout_secs,
+                                                        s.watchdog_zero_timeout_secs,
+                                                        s.watchdog_debounce_secs,
+                                                    )
+                                                },
+                                            ))
+                                            .child(kv_row(
+                                                move || locale_sig.get().t().kv_process_rss,
+                                                move || {
+                                                    let rss = current_rss_mb();
+                                                    if rss > 0.0 {
+                                                        format!("{rss:.2} MB")
+                                                    } else {
+                                                        locale_sig
+                                                            .get()
+                                                            .t()
+                                                            .unavailable
+                                                            .to_owned()
+                                                    }
+                                                },
+                                            ))
                                             .child(
                                                 view()
                                                     .flex_row()
                                                     .justify_end()
                                                     .pt(px(4.0))
                                                     .child(secondary_button(
-                                                        "Open Data Folder",
+                                                        move || {
+                                                            locale_sig
+                                                                .get()
+                                                                .t()
+                                                                .btn_open_data_folder
+                                                        },
                                                         move || {
                                                             if let Err(err) =
                                                                 open_directory(&g_d.data_dir)
@@ -3291,7 +3823,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 set_feedback(
                                                                     true,
                                                                     false,
-                                                                    format!("{err:#}"),
+                                                                    Some(format!("{err:#}")),
                                                                 );
                                                             }
                                                         },
@@ -3315,30 +3847,49 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 .border_color(move || theme().border)
                 .child(
                     view().flex_1().child(
-                        text(move || feedback_msg.get())
-                            .text_size(px(12.0))
-                            .text_color(move || {
-                                if feedback_is_error.get() {
-                                    theme().destructive
-                                } else {
-                                    theme().muted_foreground
-                                }
-                            }),
+                        text(move || {
+                            let locale = locale_sig.get();
+                            if feedback_from_conn_test.get()
+                                && let Some(d) = conn_test_sig.get().display_for(locale)
+                            {
+                                return d.message;
+                            }
+                            feedback_msg
+                                .get()
+                                .unwrap_or_else(|| locale.t().feedback_ready.to_owned())
+                        })
+                        .text_size(px(12.0))
+                        .text_color(move || {
+                            if feedback_is_error.get() {
+                                theme().destructive
+                            } else {
+                                theme().muted_foreground
+                            }
+                        }),
                     ),
                 )
                 .child(
                     view()
                         .flex_row()
                         .gap(px(8.0))
-                        .child(secondary_button("Revert", move || {
-                            revert_reload(true);
-                            invalidate_conn_test();
-                            set_feedback(
-                                false,
-                                false,
-                                "Reloaded settings from disk".to_owned(),
-                            );
-                        }))
+                        .child(secondary_button(
+                            move || locale_sig.get().t().btn_revert,
+                            move || {
+                                revert_reload(true);
+                                invalidate_conn_test();
+                                set_feedback(
+                                    false,
+                                    false,
+                                    Some(
+                                        locale_sig
+                                            .get_untracked()
+                                            .t()
+                                            .feedback_reloaded_from_disk
+                                            .to_owned(),
+                                    ),
+                                );
+                            },
+                        ))
                         .child(
                             button()
                                 .on_press(do_save)
@@ -3347,7 +3898,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 .rounded(px(6.0))
                                 .bg(move || theme().primary)
                                 .child(
-                                    text("Save Settings")
+                                    text(move || locale_sig.get().t().btn_save_settings)
                                         .text_size(px(12.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(move || theme().primary_foreground),
