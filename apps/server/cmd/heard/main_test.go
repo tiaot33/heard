@@ -28,7 +28,7 @@ func TestRunHelpVersionAndUnknownSubcommand(t *testing.T) {
 			t.Fatalf("run(%v) returned error: %v", args, err)
 		}
 		text := out.String()
-		if !strings.Contains(text, "heard [flags]") || !strings.Contains(text, "heard serve [flags]") || !strings.Contains(text, "-listen") {
+		if !strings.Contains(text, "heard [flags]") || !strings.Contains(text, "heard serve [flags]") || !strings.Contains(text, "-listen") || !strings.Contains(text, "-correction-max-window-tokens") {
 			t.Fatalf("run(%v) unexpected help output:\n%s", args, text)
 		}
 	}
@@ -129,6 +129,10 @@ func TestBuildPipelineWorkerDisabledAndEnabled(t *testing.T) {
 				return "llm-key"
 			case "HEARD_LLM_MODEL":
 				return "gpt-4o-mini"
+			case "HEARD_CORRECTION_ENABLED":
+				return "true"
+			case "HEARD_CORRECTION_MAX_WINDOW_TOKENS":
+				return "48000"
 			default:
 				return ""
 			}

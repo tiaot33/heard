@@ -14,26 +14,27 @@ import (
 )
 
 const (
-	DefaultListenAddr              = "127.0.0.1:8080"
-	DefaultDataDir                 = "./data"
-	DefaultInboxPollInterval       = 2 * time.Second
-	DefaultMaxUploadBytes          = int64(512 << 20)
-	DefaultASRLanguage             = "zh"
-	DefaultPipelineWorkers         = 1
-	DefaultPipelineLeaseTTL        = 5 * time.Minute
-	MinPipelineLeaseTTL            = 10 * time.Millisecond
-	DefaultPipelinePollInterval    = 2 * time.Second
-	DefaultFFmpegBin               = "ffmpeg"
-	DefaultPlaudAPIBaseURL         = "https://platform.plaud.ai/developer/api"
-	DefaultPlaudPollInterval       = 5 * time.Minute
-	DefaultPlaudMaxFileBytes       = int64(512 << 20)
-	DefaultAnkerLarkBin            = "lark-cli"
-	DefaultAnkerLarkOwnerIDs       = "me"
-	DefaultAnkerLarkFilterMode     = "anker"
-	DefaultAnkerLarkPollInterval   = 5 * time.Minute
-	DefaultAnkerLarkCommandTimeout = 30 * time.Second
-	DefaultAnkerLarkMaxFileBytes   = int64(512 << 20)
-	MaxAnkerLarkFileBytes          = int64(512 << 20)
+	DefaultListenAddr                = "127.0.0.1:8080"
+	DefaultDataDir                   = "./data"
+	DefaultInboxPollInterval         = 2 * time.Second
+	DefaultMaxUploadBytes            = int64(512 << 20)
+	DefaultASRLanguage               = "zh"
+	DefaultPipelineWorkers           = 1
+	DefaultPipelineLeaseTTL          = 5 * time.Minute
+	MinPipelineLeaseTTL              = 10 * time.Millisecond
+	DefaultPipelinePollInterval      = 2 * time.Second
+	DefaultFFmpegBin                 = "ffmpeg"
+	DefaultCorrectionMaxWindowTokens = 32000
+	DefaultPlaudAPIBaseURL           = "https://platform.plaud.ai/developer/api"
+	DefaultPlaudPollInterval         = 5 * time.Minute
+	DefaultPlaudMaxFileBytes         = int64(512 << 20)
+	DefaultAnkerLarkBin              = "lark-cli"
+	DefaultAnkerLarkOwnerIDs         = "me"
+	DefaultAnkerLarkFilterMode       = "anker"
+	DefaultAnkerLarkPollInterval     = 5 * time.Minute
+	DefaultAnkerLarkCommandTimeout   = 30 * time.Second
+	DefaultAnkerLarkMaxFileBytes     = int64(512 << 20)
+	MaxAnkerLarkFileBytes            = int64(512 << 20)
 )
 
 type Config struct {
@@ -44,25 +45,26 @@ type Config struct {
 	AuthToken         string
 	MaxUploadBytes    int64
 
-	ASRProvider          string
-	ASRBaseURL           string
-	ASRAPIKey            string
-	ASRModel             string
-	ASRLanguage          string
-	EmbeddingBaseURL     string
-	EmbeddingAPIKey      string
-	EmbeddingModel       string
-	LLMBaseURL           string
-	LLMAPIKey            string
-	LLMModel             string
-	CorrectionEnabled    bool
-	CorrectionBaseURL    string
-	CorrectionAPIKey     string
-	CorrectionModel      string
-	PipelineWorkers      int
-	PipelineLeaseTTL     time.Duration
-	PipelinePollInterval time.Duration
-	FFmpegBin            string
+	ASRProvider               string
+	ASRBaseURL                string
+	ASRAPIKey                 string
+	ASRModel                  string
+	ASRLanguage               string
+	EmbeddingBaseURL          string
+	EmbeddingAPIKey           string
+	EmbeddingModel            string
+	LLMBaseURL                string
+	LLMAPIKey                 string
+	LLMModel                  string
+	CorrectionEnabled         bool
+	CorrectionBaseURL         string
+	CorrectionAPIKey          string
+	CorrectionModel           string
+	CorrectionMaxWindowTokens int
+	PipelineWorkers           int
+	PipelineLeaseTTL          time.Duration
+	PipelinePollInterval      time.Duration
+	FFmpegBin                 string
 
 	PlaudEnabled            bool
 	PlaudAPIBaseURL         string
@@ -202,6 +204,10 @@ func (c Config) Validate() error {
 		if c.EffectiveCorrectionModel() == "" {
 			errs = append(errs, errors.New("HEARD_LLM_CORRECT_MODEL (or HEARD_LLM_MODEL) is required when HEARD_CORRECTION_ENABLED is true"))
 		}
+	}
+
+	if c.CorrectionMaxWindowTokens <= 0 {
+		errs = append(errs, errors.New("HEARD_CORRECTION_MAX_WINDOW_TOKENS must be positive"))
 	}
 
 	if c.PipelineWorkers <= 0 {
@@ -360,42 +366,43 @@ func normalizedHTTPOrigin(raw string) (scheme, host, port string, ok bool) {
 
 func Load(args []string, getenv func(string) string) (Config, error) {
 	cfg := Config{
-		ListenAddr:              cmp.Or(strings.TrimSpace(getenv("HEARD_LISTEN_ADDR")), DefaultListenAddr),
-		DataDir:                 cmp.Or(strings.TrimSpace(getenv("HEARD_DATA_DIR")), DefaultDataDir),
-		InboxPollInterval:       DefaultInboxPollInterval,
-		AuthToken:               strings.TrimSpace(getenv("HEARD_AUTH_TOKEN")),
-		MaxUploadBytes:          DefaultMaxUploadBytes,
-		ASRProvider:             strings.ToLower(strings.TrimSpace(getenv("HEARD_ASR_PROVIDER"))),
-		ASRBaseURL:              strings.TrimSpace(getenv("HEARD_ASR_BASE_URL")),
-		ASRAPIKey:               strings.TrimSpace(getenv("HEARD_ASR_API_KEY")),
-		ASRModel:                strings.TrimSpace(getenv("HEARD_ASR_MODEL")),
-		ASRLanguage:             cmp.Or(strings.TrimSpace(getenv("HEARD_ASR_LANGUAGE")), DefaultASRLanguage),
-		EmbeddingBaseURL:        strings.TrimSpace(getenv("HEARD_EMBEDDING_BASE_URL")),
-		EmbeddingAPIKey:         strings.TrimSpace(getenv("HEARD_EMBEDDING_API_KEY")),
-		EmbeddingModel:          strings.TrimSpace(getenv("HEARD_EMBEDDING_MODEL")),
-		LLMBaseURL:              strings.TrimSpace(getenv("HEARD_LLM_BASE_URL")),
-		LLMAPIKey:               strings.TrimSpace(getenv("HEARD_LLM_API_KEY")),
-		LLMModel:                strings.TrimSpace(getenv("HEARD_LLM_MODEL")),
-		CorrectionBaseURL:       strings.TrimSpace(getenv("HEARD_LLM_CORRECT_BASE_URL")),
-		CorrectionAPIKey:        strings.TrimSpace(getenv("HEARD_LLM_CORRECT_API_KEY")),
-		CorrectionModel:         strings.TrimSpace(getenv("HEARD_LLM_CORRECT_MODEL")),
-		PipelineWorkers:         DefaultPipelineWorkers,
-		PipelineLeaseTTL:        DefaultPipelineLeaseTTL,
-		PipelinePollInterval:    DefaultPipelinePollInterval,
-		FFmpegBin:               cmp.Or(strings.TrimSpace(getenv("HEARD_FFMPEG_BIN")), DefaultFFmpegBin),
-		PlaudAPIBaseURL:         cmp.Or(strings.TrimSpace(getenv("HEARD_PLAUD_API_BASE")), DefaultPlaudAPIBaseURL),
-		PlaudReadAPIBaseURL:     strings.TrimSpace(getenv("HEARD_PLAUD_READ_API_BASE")),
-		PlaudRefreshURL:         strings.TrimSpace(getenv("HEARD_PLAUD_REFRESH_URL")),
-		PlaudClientID:           strings.TrimSpace(getenv("HEARD_PLAUD_CLIENT_ID")),
-		PlaudPollInterval:       DefaultPlaudPollInterval,
-		PlaudMaxFileBytes:       DefaultPlaudMaxFileBytes,
-		AnkerLarkBin:            cmp.Or(strings.TrimSpace(getenv("HEARD_ANKER_LARK_BIN")), DefaultAnkerLarkBin),
-		AnkerLarkProfile:        strings.TrimSpace(getenv("HEARD_ANKER_LARK_PROFILE")),
-		AnkerLarkOwnerIDs:       cmp.Or(strings.TrimSpace(getenv("HEARD_ANKER_LARK_OWNER_IDS")), DefaultAnkerLarkOwnerIDs),
-		AnkerLarkFilterMode:     cmp.Or(strings.ToLower(strings.TrimSpace(getenv("HEARD_ANKER_LARK_FILTER_MODE"))), DefaultAnkerLarkFilterMode),
-		AnkerLarkPollInterval:   DefaultAnkerLarkPollInterval,
-		AnkerLarkCommandTimeout: DefaultAnkerLarkCommandTimeout,
-		AnkerLarkMaxFileBytes:   DefaultAnkerLarkMaxFileBytes,
+		ListenAddr:                cmp.Or(strings.TrimSpace(getenv("HEARD_LISTEN_ADDR")), DefaultListenAddr),
+		DataDir:                   cmp.Or(strings.TrimSpace(getenv("HEARD_DATA_DIR")), DefaultDataDir),
+		InboxPollInterval:         DefaultInboxPollInterval,
+		AuthToken:                 strings.TrimSpace(getenv("HEARD_AUTH_TOKEN")),
+		MaxUploadBytes:            DefaultMaxUploadBytes,
+		ASRProvider:               strings.ToLower(strings.TrimSpace(getenv("HEARD_ASR_PROVIDER"))),
+		ASRBaseURL:                strings.TrimSpace(getenv("HEARD_ASR_BASE_URL")),
+		ASRAPIKey:                 strings.TrimSpace(getenv("HEARD_ASR_API_KEY")),
+		ASRModel:                  strings.TrimSpace(getenv("HEARD_ASR_MODEL")),
+		ASRLanguage:               cmp.Or(strings.TrimSpace(getenv("HEARD_ASR_LANGUAGE")), DefaultASRLanguage),
+		EmbeddingBaseURL:          strings.TrimSpace(getenv("HEARD_EMBEDDING_BASE_URL")),
+		EmbeddingAPIKey:           strings.TrimSpace(getenv("HEARD_EMBEDDING_API_KEY")),
+		EmbeddingModel:            strings.TrimSpace(getenv("HEARD_EMBEDDING_MODEL")),
+		LLMBaseURL:                strings.TrimSpace(getenv("HEARD_LLM_BASE_URL")),
+		LLMAPIKey:                 strings.TrimSpace(getenv("HEARD_LLM_API_KEY")),
+		LLMModel:                  strings.TrimSpace(getenv("HEARD_LLM_MODEL")),
+		CorrectionBaseURL:         strings.TrimSpace(getenv("HEARD_LLM_CORRECT_BASE_URL")),
+		CorrectionAPIKey:          strings.TrimSpace(getenv("HEARD_LLM_CORRECT_API_KEY")),
+		CorrectionModel:           strings.TrimSpace(getenv("HEARD_LLM_CORRECT_MODEL")),
+		CorrectionMaxWindowTokens: DefaultCorrectionMaxWindowTokens,
+		PipelineWorkers:           DefaultPipelineWorkers,
+		PipelineLeaseTTL:          DefaultPipelineLeaseTTL,
+		PipelinePollInterval:      DefaultPipelinePollInterval,
+		FFmpegBin:                 cmp.Or(strings.TrimSpace(getenv("HEARD_FFMPEG_BIN")), DefaultFFmpegBin),
+		PlaudAPIBaseURL:           cmp.Or(strings.TrimSpace(getenv("HEARD_PLAUD_API_BASE")), DefaultPlaudAPIBaseURL),
+		PlaudReadAPIBaseURL:       strings.TrimSpace(getenv("HEARD_PLAUD_READ_API_BASE")),
+		PlaudRefreshURL:           strings.TrimSpace(getenv("HEARD_PLAUD_REFRESH_URL")),
+		PlaudClientID:             strings.TrimSpace(getenv("HEARD_PLAUD_CLIENT_ID")),
+		PlaudPollInterval:         DefaultPlaudPollInterval,
+		PlaudMaxFileBytes:         DefaultPlaudMaxFileBytes,
+		AnkerLarkBin:              cmp.Or(strings.TrimSpace(getenv("HEARD_ANKER_LARK_BIN")), DefaultAnkerLarkBin),
+		AnkerLarkProfile:          strings.TrimSpace(getenv("HEARD_ANKER_LARK_PROFILE")),
+		AnkerLarkOwnerIDs:         cmp.Or(strings.TrimSpace(getenv("HEARD_ANKER_LARK_OWNER_IDS")), DefaultAnkerLarkOwnerIDs),
+		AnkerLarkFilterMode:       cmp.Or(strings.ToLower(strings.TrimSpace(getenv("HEARD_ANKER_LARK_FILTER_MODE"))), DefaultAnkerLarkFilterMode),
+		AnkerLarkPollInterval:     DefaultAnkerLarkPollInterval,
+		AnkerLarkCommandTimeout:   DefaultAnkerLarkCommandTimeout,
+		AnkerLarkMaxFileBytes:     DefaultAnkerLarkMaxFileBytes,
 	}
 
 	if raw := strings.TrimSpace(getenv("HEARD_INBOX_POLL_INTERVAL")); raw != "" {
@@ -436,6 +443,14 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 			return Config{}, fmt.Errorf("invalid HEARD_CORRECTION_ENABLED %q: %w", raw, err)
 		}
 		cfg.CorrectionEnabled = b
+	}
+
+	if raw := strings.TrimSpace(getenv("HEARD_CORRECTION_MAX_WINDOW_TOKENS")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid HEARD_CORRECTION_MAX_WINDOW_TOKENS %q: %w", raw, err)
+		}
+		cfg.CorrectionMaxWindowTokens = n
 	}
 
 	if raw := strings.TrimSpace(getenv("HEARD_PIPELINE_POLL_INTERVAL")); raw != "" {
@@ -540,24 +555,25 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 
 func WriteFlagDefaults(w io.Writer) {
 	cfg := Config{
-		ListenAddr:              DefaultListenAddr,
-		DataDir:                 DefaultDataDir,
-		InboxPollInterval:       DefaultInboxPollInterval,
-		MaxUploadBytes:          DefaultMaxUploadBytes,
-		ASRLanguage:             DefaultASRLanguage,
-		PipelineWorkers:         DefaultPipelineWorkers,
-		PipelineLeaseTTL:        DefaultPipelineLeaseTTL,
-		PipelinePollInterval:    DefaultPipelinePollInterval,
-		FFmpegBin:               DefaultFFmpegBin,
-		PlaudAPIBaseURL:         DefaultPlaudAPIBaseURL,
-		PlaudPollInterval:       DefaultPlaudPollInterval,
-		PlaudMaxFileBytes:       DefaultPlaudMaxFileBytes,
-		AnkerLarkBin:            DefaultAnkerLarkBin,
-		AnkerLarkOwnerIDs:       DefaultAnkerLarkOwnerIDs,
-		AnkerLarkFilterMode:     DefaultAnkerLarkFilterMode,
-		AnkerLarkPollInterval:   DefaultAnkerLarkPollInterval,
-		AnkerLarkCommandTimeout: DefaultAnkerLarkCommandTimeout,
-		AnkerLarkMaxFileBytes:   DefaultAnkerLarkMaxFileBytes,
+		ListenAddr:                DefaultListenAddr,
+		DataDir:                   DefaultDataDir,
+		InboxPollInterval:         DefaultInboxPollInterval,
+		MaxUploadBytes:            DefaultMaxUploadBytes,
+		ASRLanguage:               DefaultASRLanguage,
+		CorrectionMaxWindowTokens: DefaultCorrectionMaxWindowTokens,
+		PipelineWorkers:           DefaultPipelineWorkers,
+		PipelineLeaseTTL:          DefaultPipelineLeaseTTL,
+		PipelinePollInterval:      DefaultPipelinePollInterval,
+		FFmpegBin:                 DefaultFFmpegBin,
+		PlaudAPIBaseURL:           DefaultPlaudAPIBaseURL,
+		PlaudPollInterval:         DefaultPlaudPollInterval,
+		PlaudMaxFileBytes:         DefaultPlaudMaxFileBytes,
+		AnkerLarkBin:              DefaultAnkerLarkBin,
+		AnkerLarkOwnerIDs:         DefaultAnkerLarkOwnerIDs,
+		AnkerLarkFilterMode:       DefaultAnkerLarkFilterMode,
+		AnkerLarkPollInterval:     DefaultAnkerLarkPollInterval,
+		AnkerLarkCommandTimeout:   DefaultAnkerLarkCommandTimeout,
+		AnkerLarkMaxFileBytes:     DefaultAnkerLarkMaxFileBytes,
 	}
 	fs := flag.NewFlagSet("heard", flag.ContinueOnError)
 	fs.SetOutput(w)
@@ -587,6 +603,7 @@ func bindFlags(fs *flag.FlagSet, cfg *Config, defaultInboxDir, defaultPlaudToken
 	fs.StringVar(&cfg.CorrectionBaseURL, "llm-correct-base-url", cfg.CorrectionBaseURL, "Cloud LLM base URL for transcript correction")
 	fs.StringVar(&cfg.CorrectionAPIKey, "llm-correct-api-key", cfg.CorrectionAPIKey, "Cloud LLM API key for transcript correction")
 	fs.StringVar(&cfg.CorrectionModel, "llm-correct-model", cfg.CorrectionModel, "Cloud LLM model for transcript correction")
+	fs.IntVar(&cfg.CorrectionMaxWindowTokens, "correction-max-window-tokens", cfg.CorrectionMaxWindowTokens, "Maximum estimated prompt tokens per LLM transcript correction window")
 	fs.IntVar(&cfg.PipelineWorkers, "pipeline-workers", cfg.PipelineWorkers, "Number of concurrent pipeline workers")
 	fs.DurationVar(&cfg.PipelineLeaseTTL, "pipeline-lease-ttl", cfg.PipelineLeaseTTL, "Lease TTL for claimed pipeline jobs")
 	fs.DurationVar(&cfg.PipelinePollInterval, "pipeline-poll-interval", cfg.PipelinePollInterval, "Pipeline job polling interval")

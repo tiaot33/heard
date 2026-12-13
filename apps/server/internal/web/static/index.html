@@ -198,10 +198,13 @@
               <div class="card detail-card">
                 <div class="card-head-row">
                   <h4>逐字稿（点击时间戳跳转原声）</h4>
-                  <div class="pager">
-                    <button id="transcript-prev" class="btn btn-ghost btn-sm" type="button">上一页</button>
-                    <span id="transcript-page-info" class="muted"></span>
-                    <button id="transcript-next" class="btn btn-ghost btn-sm" type="button">下一页</button>
+                  <div class="toolbar">
+                    <button id="transcript-diff-toggle" class="btn btn-ghost btn-sm hidden" type="button" aria-pressed="false">显示校对原文</button>
+                    <div class="pager">
+                      <button id="transcript-prev" class="btn btn-ghost btn-sm" type="button">上一页</button>
+                      <span id="transcript-page-info" class="muted"></span>
+                      <button id="transcript-next" class="btn btn-ghost btn-sm" type="button">下一页</button>
+                    </div>
                   </div>
                 </div>
                 <div id="detail-transcript" class="transcript-list"></div>

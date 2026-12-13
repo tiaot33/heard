@@ -70,6 +70,9 @@
     audioRefreshing: false,
     transcriptPage: 1,
     transcriptTotalPages: 0,
+    transcriptEntries: [],
+    showAllCorrectionDiffs: false,
+    transcriptDiffOverrides: {},
     draftStatus: "pending_review",
     selectedFile: null,
     uploading: false,
@@ -288,6 +291,10 @@
     state.pendingSeek = null;
     state.audioRetriedSrc = "";
     state.audioRefreshing = false;
+    state.transcriptEntries = [];
+    state.showAllCorrectionDiffs = false;
+    state.transcriptDiffOverrides = {};
+    updateTranscriptDiffToggle();
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     sessionStorage.removeItem(AUDIO_SESSION_ID_KEY);
     const audio = $("detail-audio");
@@ -566,6 +573,10 @@
   async function selectSession(sessionId) {
     if (!state.token) return;
     state.selectedSessionId = sessionId;
+    state.transcriptEntries = [];
+    state.showAllCorrectionDiffs = false;
+    state.transcriptDiffOverrides = {};
+    updateTranscriptDiffToggle();
     renderSessionList();
     showAlert("");
     const seq = ++state.detailReqSeq;
@@ -784,6 +795,199 @@
     audioEl.load();
   }
 
+  function computeInlineDiffOps(rawText, correctedText) {
+    const a = Array.from(String(rawText || ""));
+    const b = Array.from(String(correctedText || ""));
+    let prefix = 0;
+    const minLen = Math.min(a.length, b.length);
+    while (prefix < minLen && a[prefix] === b[prefix]) {
+      prefix += 1;
+    }
+    let suffix = 0;
+    while (
+      suffix < minLen - prefix &&
+      a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+    ) {
+      suffix += 1;
+    }
+
+    const ops = [];
+    const pushOp = (type, chars) => {
+      if (!chars || chars.length === 0) return;
+      const text = typeof chars === "string" ? chars : chars.join("");
+      if (!text) return;
+      if (ops.length > 0 && ops[ops.length - 1].type === type) {
+        ops[ops.length - 1].text += text;
+      } else {
+        ops.push({ type, text });
+      }
+    };
+
+    if (prefix > 0) {
+      pushOp("equal", a.slice(0, prefix));
+    }
+
+    const midA = a.slice(prefix, a.length - suffix);
+    const midB = b.slice(prefix, b.length - suffix);
+    if (midA.length === 0) {
+      pushOp("ins", midB);
+    } else if (midB.length === 0) {
+      pushOp("del", midA);
+    } else if (midA.length * midB.length > 250000) {
+      pushOp("del", midA);
+      pushOp("ins", midB);
+    } else {
+      const m = midA.length;
+      const n = midB.length;
+      const dp = new Int32Array((m + 1) * (n + 1));
+      const stride = n + 1;
+      for (let i = m - 1; i >= 0; i--) {
+        const rowOff = i * stride;
+        const nextRowOff = (i + 1) * stride;
+        for (let j = n - 1; j >= 0; j--) {
+          if (midA[i] === midB[j]) {
+            dp[rowOff + j] = dp[nextRowOff + j + 1] + 1;
+          } else {
+            const down = dp[nextRowOff + j];
+            const right = dp[rowOff + j + 1];
+            dp[rowOff + j] = down >= right ? down : right;
+          }
+        }
+      }
+      let i = 0;
+      let j = 0;
+      while (i < m && j < n) {
+        if (midA[i] === midB[j]) {
+          pushOp("equal", midA[i]);
+          i += 1;
+          j += 1;
+        } else if (dp[(i + 1) * stride + j] >= dp[i * stride + j + 1]) {
+          pushOp("del", midA[i]);
+          i += 1;
+        } else {
+          pushOp("ins", midB[j]);
+          j += 1;
+        }
+      }
+      while (i < m) {
+        pushOp("del", midA[i]);
+        i += 1;
+      }
+      while (j < n) {
+        pushOp("ins", midB[j]);
+        j += 1;
+      }
+    }
+
+    if (suffix > 0) {
+      pushOp("equal", a.slice(a.length - suffix));
+    }
+    return ops;
+  }
+
+  function renderTranscriptDiffBox(rawText, correctedText) {
+    const ops = computeInlineDiffOps(rawText, correctedText);
+    const box = el("div", "transcript-diff-box");
+
+    const rawRow = el("div", "transcript-diff-line");
+    rawRow.appendChild(el("span", "transcript-diff-label", "原文"));
+    const rawContent = el("span", "transcript-diff-content");
+    for (const op of ops) {
+      if (op.type === "equal") {
+        rawContent.appendChild(document.createTextNode(op.text));
+      } else if (op.type === "del") {
+        rawContent.appendChild(el("del", "diff-del", op.text));
+      }
+    }
+    rawRow.appendChild(rawContent);
+
+    const corrRow = el("div", "transcript-diff-line");
+    corrRow.appendChild(el("span", "transcript-diff-label", "校对"));
+    const corrContent = el("span", "transcript-diff-content");
+    for (const op of ops) {
+      if (op.type === "equal") {
+        corrContent.appendChild(document.createTextNode(op.text));
+      } else if (op.type === "ins") {
+        corrContent.appendChild(el("ins", "diff-ins", op.text));
+      }
+    }
+    corrRow.appendChild(corrContent);
+
+    box.appendChild(rawRow);
+    box.appendChild(corrRow);
+    return box;
+  }
+
+  function hasCorrectionDiff(entry) {
+    return Boolean(entry && entry.raw_text && entry.raw_text !== entry.text);
+  }
+
+  function updateTranscriptDiffToggle() {
+    const btn = $("transcript-diff-toggle");
+    if (!btn) return;
+    const hasCorrected = state.transcriptEntries.some(hasCorrectionDiff);
+    btn.classList.toggle("hidden", !hasCorrected && !state.showAllCorrectionDiffs);
+    btn.textContent = state.showAllCorrectionDiffs ? "隐藏校对原文" : "显示校对原文";
+    btn.setAttribute("aria-pressed", state.showAllCorrectionDiffs ? "true" : "false");
+    btn.classList.toggle("btn-toggle-active", state.showAllCorrectionDiffs);
+  }
+
+  function renderTranscriptEntries() {
+    const listEl = $("detail-transcript");
+    listEl.replaceChildren();
+    updateTranscriptDiffToggle();
+    const entries = state.transcriptEntries;
+    if (entries.length === 0) {
+      listEl.appendChild(el("div", "muted", "暂无逐字稿内容"));
+      return;
+    }
+
+    entries.forEach((entry, idx) => {
+      const row = el("div", "transcript-row");
+      const tsBtn = el("button", "ts-btn", formatTimestampMs(entry.start_ms));
+      tsBtn.type = "button";
+      tsBtn.title = "点击跳转原声播放";
+      tsBtn.addEventListener("click", () => seekAudioToMs(entry.start_ms));
+
+      const body = el("div");
+      const spLine = el("div", "transcript-speaker");
+      spLine.appendChild(document.createTextNode(entry.speaker || entry.speaker_label || "未知"));
+      if (entry.speaker_label && entry.speaker && entry.speaker !== entry.speaker_label) {
+        spLine.appendChild(el("span", "transcript-speaker-label", `(${entry.speaker_label})`));
+      }
+
+      const corrected = hasCorrectionDiff(entry);
+      const entryKey = `${state.transcriptPage}:${idx}`;
+      const isExpanded = corrected && (
+        Object.prototype.hasOwnProperty.call(state.transcriptDiffOverrides, entryKey)
+          ? Boolean(state.transcriptDiffOverrides[entryKey])
+          : state.showAllCorrectionDiffs
+      );
+
+      if (corrected) {
+        const diffBadge = el("button", `badge badge-corrected${isExpanded ? " active" : ""}`, "已校对");
+        diffBadge.type = "button";
+        diffBadge.title = isExpanded ? "收起校对原文对比" : "查看校对原文对比";
+        diffBadge.setAttribute("aria-expanded", isExpanded ? "true" : "false");
+        diffBadge.addEventListener("click", () => {
+          state.transcriptDiffOverrides[entryKey] = !isExpanded;
+          renderTranscriptEntries();
+        });
+        spLine.appendChild(diffBadge);
+      }
+
+      body.appendChild(spLine);
+      body.appendChild(el("div", "transcript-text", entry.text || ""));
+      if (isExpanded) {
+        body.appendChild(renderTranscriptDiffBox(entry.raw_text, entry.text || ""));
+      }
+
+      row.appendChild(tsBtn);
+      row.appendChild(body);
+      listEl.appendChild(row);
+    });
+  }
+
   async function loadTranscriptPage(sessionId, page) {
     if (!state.token) return;
     const seq = ++state.transcriptReqSeq;
@@ -795,6 +999,7 @@
       if (seq !== state.transcriptReqSeq || !state.token || state.selectedSessionId !== sessionId) return;
       state.transcriptPage = data.page || 1;
       state.transcriptTotalPages = data.total_pages || 0;
+      state.transcriptEntries = Array.isArray(data.entries) ? data.entries : [];
 
       $("transcript-page-info").textContent = state.transcriptTotalPages > 0
         ? `第 ${state.transcriptPage} / ${state.transcriptTotalPages} 页`
@@ -802,35 +1007,11 @@
       $("transcript-prev").disabled = state.transcriptPage <= 1;
       $("transcript-next").disabled = !data.has_more;
 
-      listEl.replaceChildren();
-      const entries = Array.isArray(data.entries) ? data.entries : [];
-      if (entries.length === 0) {
-        listEl.appendChild(el("div", "muted", "暂无逐字稿内容"));
-        return;
-      }
-
-      for (const entry of entries) {
-        const row = el("div", "transcript-row");
-        const tsBtn = el("button", "ts-btn", formatTimestampMs(entry.start_ms));
-        tsBtn.type = "button";
-        tsBtn.title = "点击跳转原声播放";
-        tsBtn.addEventListener("click", () => seekAudioToMs(entry.start_ms));
-
-        const body = el("div");
-        const spLine = el("div", "transcript-speaker");
-        spLine.appendChild(document.createTextNode(entry.speaker || entry.speaker_label || "未知"));
-        if (entry.speaker_label && entry.speaker && entry.speaker !== entry.speaker_label) {
-          spLine.appendChild(el("span", "transcript-speaker-label", `(${entry.speaker_label})`));
-        }
-        body.appendChild(spLine);
-        body.appendChild(el("div", "transcript-text", entry.text || ""));
-
-        row.appendChild(tsBtn);
-        row.appendChild(body);
-        listEl.appendChild(row);
-      }
+      renderTranscriptEntries();
     } catch (err) {
       if (seq !== state.transcriptReqSeq || !state.token || state.selectedSessionId !== sessionId) return;
+      state.transcriptEntries = [];
+      updateTranscriptDiffToggle();
       listEl.replaceChildren();
       listEl.appendChild(el("div", "draft-error", `加载逐字稿失败：${err.message}`));
     }
@@ -1626,6 +1807,11 @@
       }
     });
 
+    $("transcript-diff-toggle").addEventListener("click", () => {
+      state.showAllCorrectionDiffs = !state.showAllCorrectionDiffs;
+      state.transcriptDiffOverrides = {};
+      renderTranscriptEntries();
+    });
     $("transcript-prev").addEventListener("click", () => {
       if (state.selectedSessionId && state.transcriptPage > 1) {
         loadTranscriptPage(state.selectedSessionId, state.transcriptPage - 1);

@@ -256,6 +256,9 @@ func TestLoadCorrectionConfigInheritanceAndValidation(t *testing.T) {
 	if defCfg.CorrectionEnabled {
 		t.Fatal("expected CorrectionEnabled default false")
 	}
+	if defCfg.CorrectionMaxWindowTokens != DefaultCorrectionMaxWindowTokens {
+		t.Fatalf("CorrectionMaxWindowTokens = %d, want %d", defCfg.CorrectionMaxWindowTokens, DefaultCorrectionMaxWindowTokens)
+	}
 
 	inherited, err := Load(nil, baseEnv(map[string]string{
 		"HEARD_CORRECTION_ENABLED": "true",
@@ -273,13 +276,14 @@ func TestLoadCorrectionConfigInheritanceAndValidation(t *testing.T) {
 		t.Fatalf("unexpected inherited correction config: %+v", inherited)
 	}
 
-	overridden, err := Load([]string{"--correction-enabled"}, baseEnv(map[string]string{
-		"HEARD_LLM_BASE_URL":         "https://llm.example.com/v1",
-		"HEARD_LLM_API_KEY":          "llm-key",
-		"HEARD_LLM_MODEL":            "gpt-4o",
-		"HEARD_LLM_CORRECT_BASE_URL": "https://fast.example.com/v1",
-		"HEARD_LLM_CORRECT_API_KEY":  "fast-key",
-		"HEARD_LLM_CORRECT_MODEL":    "gpt-4o-mini",
+	overridden, err := Load([]string{"--correction-enabled", "--correction-max-window-tokens", "64000"}, baseEnv(map[string]string{
+		"HEARD_LLM_BASE_URL":                 "https://llm.example.com/v1",
+		"HEARD_LLM_API_KEY":                  "llm-key",
+		"HEARD_LLM_MODEL":                    "gpt-4o",
+		"HEARD_LLM_CORRECT_BASE_URL":         "https://fast.example.com/v1",
+		"HEARD_LLM_CORRECT_API_KEY":          "fast-key",
+		"HEARD_LLM_CORRECT_MODEL":            "gpt-4o-mini",
+		"HEARD_CORRECTION_MAX_WINDOW_TOKENS": "16000",
 	}))
 	if err != nil {
 		t.Fatalf("Load overridden correction config: %v", err)
@@ -287,8 +291,19 @@ func TestLoadCorrectionConfigInheritanceAndValidation(t *testing.T) {
 	if !overridden.CorrectionEnabled ||
 		overridden.CorrectionBaseURL != "https://fast.example.com/v1" ||
 		overridden.CorrectionAPIKey != "fast-key" ||
-		overridden.CorrectionModel != "gpt-4o-mini" {
+		overridden.CorrectionModel != "gpt-4o-mini" ||
+		overridden.CorrectionMaxWindowTokens != 64000 {
 		t.Fatalf("unexpected overridden correction config: %+v", overridden)
+	}
+
+	envWindow, err := Load(nil, baseEnv(map[string]string{
+		"HEARD_CORRECTION_MAX_WINDOW_TOKENS": "48000",
+	}))
+	if err != nil {
+		t.Fatalf("Load env window tokens: %v", err)
+	}
+	if envWindow.CorrectionMaxWindowTokens != 48000 {
+		t.Fatalf("env CorrectionMaxWindowTokens = %d, want 48000", envWindow.CorrectionMaxWindowTokens)
 	}
 
 	standalone, err := Load(nil, baseEnv(map[string]string{
@@ -312,6 +327,18 @@ func TestLoadCorrectionConfigInheritanceAndValidation(t *testing.T) {
 		{
 			name: "invalid bool env",
 			env:  map[string]string{"HEARD_CORRECTION_ENABLED": "maybe"},
+		},
+		{
+			name: "invalid window tokens env",
+			env:  map[string]string{"HEARD_CORRECTION_MAX_WINDOW_TOKENS": "not-an-int"},
+		},
+		{
+			name: "zero window tokens env",
+			env:  map[string]string{"HEARD_CORRECTION_MAX_WINDOW_TOKENS": "0"},
+		},
+		{
+			name: "negative window tokens flag",
+			args: []string{"--correction-max-window-tokens", "-100"},
 		},
 		{
 			name: "enabled without any llm config",

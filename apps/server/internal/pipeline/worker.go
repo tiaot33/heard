@@ -12,7 +12,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -33,39 +32,41 @@ const (
 )
 
 type WorkerConfig struct {
-	Store        *db.Store
-	DataDir      string
-	ASR          provider.ASRProvider
-	Embedding    provider.EmbeddingProvider
-	LLM          provider.LLMProvider
-	Corrector    provider.TranscriptCorrector
-	ASRLanguage  string
-	FFmpegBin    string
-	Workers      int
-	LeaseTTL     time.Duration
-	PollInterval time.Duration
-	BaseBackoff  time.Duration
-	MaxBackoff   time.Duration
-	Logger       *slog.Logger
-	Now          func() time.Time
+	Store                     *db.Store
+	DataDir                   string
+	ASR                       provider.ASRProvider
+	Embedding                 provider.EmbeddingProvider
+	LLM                       provider.LLMProvider
+	Corrector                 provider.TranscriptCorrector
+	CorrectionMaxWindowTokens int
+	ASRLanguage               string
+	FFmpegBin                 string
+	Workers                   int
+	LeaseTTL                  time.Duration
+	PollInterval              time.Duration
+	BaseBackoff               time.Duration
+	MaxBackoff                time.Duration
+	Logger                    *slog.Logger
+	Now                       func() time.Time
 }
 
 type Worker struct {
-	store        *db.Store
-	dataDir      string
-	asr          provider.ASRProvider
-	embedding    provider.EmbeddingProvider
-	llm          provider.LLMProvider
-	corrector    provider.TranscriptCorrector
-	asrLanguage  string
-	ffmpegBin    string
-	workers      int
-	leaseTTL     time.Duration
-	pollInterval time.Duration
-	baseBackoff  time.Duration
-	maxBackoff   time.Duration
-	logger       *slog.Logger
-	now          func() time.Time
+	store                     *db.Store
+	dataDir                   string
+	asr                       provider.ASRProvider
+	embedding                 provider.EmbeddingProvider
+	llm                       provider.LLMProvider
+	corrector                 provider.TranscriptCorrector
+	correctionMaxWindowTokens int
+	asrLanguage               string
+	ffmpegBin                 string
+	workers                   int
+	leaseTTL                  time.Duration
+	pollInterval              time.Duration
+	baseBackoff               time.Duration
+	maxBackoff                time.Duration
+	logger                    *slog.Logger
+	now                       func() time.Time
 }
 
 func NewWorker(cfg WorkerConfig) (*Worker, error) {
@@ -106,22 +107,27 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
+	corrMaxWindowTokens := cfg.CorrectionMaxWindowTokens
+	if corrMaxWindowTokens <= 0 {
+		corrMaxWindowTokens = DefaultCorrectionMaxWindowTokens
+	}
 	return &Worker{
-		store:        cfg.Store,
-		dataDir:      cfg.DataDir,
-		asr:          cfg.ASR,
-		embedding:    cfg.Embedding,
-		llm:          cfg.LLM,
-		corrector:    cfg.Corrector,
-		asrLanguage:  cmp.Or(strings.TrimSpace(cfg.ASRLanguage), "zh"),
-		ffmpegBin:    cmp.Or(strings.TrimSpace(cfg.FFmpegBin), "ffmpeg"),
-		workers:      workers,
-		leaseTTL:     leaseTTL,
-		pollInterval: pollInterval,
-		baseBackoff:  baseBackoff,
-		maxBackoff:   maxBackoff,
-		logger:       logger,
-		now:          nowFn,
+		store:                     cfg.Store,
+		dataDir:                   cfg.DataDir,
+		asr:                       cfg.ASR,
+		embedding:                 cfg.Embedding,
+		llm:                       cfg.LLM,
+		corrector:                 cfg.Corrector,
+		correctionMaxWindowTokens: corrMaxWindowTokens,
+		asrLanguage:               cmp.Or(strings.TrimSpace(cfg.ASRLanguage), "zh"),
+		ffmpegBin:                 cmp.Or(strings.TrimSpace(cfg.FFmpegBin), "ffmpeg"),
+		workers:                   workers,
+		leaseTTL:                  leaseTTL,
+		pollInterval:              pollInterval,
+		baseBackoff:               baseBackoff,
+		maxBackoff:                maxBackoff,
+		logger:                    logger,
+		now:                       nowFn,
 	}, nil
 }
 
@@ -530,93 +536,121 @@ func (w *Worker) correctAssetTranscript(ctx context.Context, job db.Job, assetID
 		)
 	}
 
-	windows := BuildCorrectionWindows(assetSegments, DefaultCorrectionWindowSize, DefaultCorrectionContextSize)
-	windowResults := make([]map[int]string, len(windows))
-	sem := make(chan struct{}, DefaultCorrectionConcurrency)
+	var tags []string
+	if snap.Session.TagsJSON != "" {
+		_ = json.Unmarshal([]byte(snap.Session.TagsJSON), &tags)
+	}
+	speakers := collectDistinctSpeakers(snap.Segments)
+	segTenths := computeSegmentTokenTenths(assetSegments)
+
 	var (
-		wg            sync.WaitGroup
-		failedWindows atomic.Int32
+		glossary      []provider.GlossaryEntry
+		glossarySeen  = make(map[string]struct{})
+		updatesByID   = make(map[int64]string)
+		failedWindows int
+		totalWindows  int
 	)
 
-windowLoop:
-	for idx, win := range windows {
+	for start := 0; start < len(assetSegments); {
 		if ctx.Err() != nil {
-			break
+			return db.SessionTranscriptSnapshot{}, context.Cause(ctx)
 		}
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			break windowLoop
+
+		metaReq := provider.CorrectTranscriptRequest{
+			SessionTitle:    snap.Session.Title,
+			SourceType:      snap.Session.SourceType,
+			SourceApp:       snap.Session.SourceApp,
+			Tags:            tags,
+			Speakers:        speakers,
+			Hotwords:        hotwords,
+			SessionGlossary: capSessionGlossary(glossary, w.correctionMaxWindowTokens),
 		}
-		if ctx.Err() != nil {
-			<-sem
-			break
-		}
-		wg.Go(func() {
-			defer func() { <-sem }()
-			req := provider.CorrectTranscriptRequest{
-				Hotwords:      hotwords,
-				ContextBefore: toCorrectionLines(win.ContextBefore),
-				Window:        toCorrectionLines(win.Segments),
-				ContextAfter:  toCorrectionLines(win.ContextAfter),
+		win, nextStart := nextCorrectionWindow(assetSegments, segTenths, start, CorrectionWindowOptions{
+			MaxWindowTokens: w.correctionMaxWindowTokens,
+			ContextTokens:   DefaultCorrectionContextTokens,
+			PromptOverhead:  metaReq,
+		})
+
+		req := metaReq
+		req.ContextBefore = toCorrectionLines(win.ContextBefore)
+		req.Window = toCorrectionLines(win.Segments)
+		req.ContextAfter = toCorrectionLines(win.ContextAfter)
+
+		res, err := w.corrector.CorrectTranscript(ctx, req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return db.SessionTranscriptSnapshot{}, context.Cause(ctx)
 			}
-			res, err := w.corrector.CorrectTranscript(ctx, req)
-			if err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				failedWindows.Add(1)
-				provName, statusCode, errCategory := classifyCorrectionWindowError(err)
-				w.logger.Warn("transcript correction window failed; degrading gracefully",
-					"job_id", job.ID,
-					"session_id", job.SessionID,
-					"asset_id", assetID,
-					"window_index", idx,
-					"provider", provName,
-					"status_code", statusCode,
-					"error_category", errCategory,
-				)
-				return
-			}
-			applied, rejected := ApplySparseCorrections(win.Segments, res.Edits)
+			failedWindows++
+			provName, statusCode, errCategory := classifyCorrectionWindowError(err)
+			w.logger.Warn("transcript correction window failed; degrading gracefully",
+				"job_id", job.ID,
+				"session_id", job.SessionID,
+				"asset_id", assetID,
+				"window_index", totalWindows,
+				"provider", provName,
+				"status_code", statusCode,
+				"error_category", errCategory,
+			)
+		} else {
+			applied, confirmed, rejected := applySparseCorrectionsWithGlossary(win.Segments, res.Edits)
 			if rejected > 0 {
 				w.logger.Warn("rejected unsafe transcript correction edits",
 					"job_id", job.ID,
 					"session_id", job.SessionID,
 					"asset_id", assetID,
-					"window_index", idx,
+					"window_index", totalWindows,
 					"applied", len(applied),
 					"rejected", rejected,
 				)
 			}
-			windowResults[idx] = applied
-		})
+			for seq, corrected := range applied {
+				if segID, ok := idBySeq[seq]; ok {
+					updatesByID[segID] = corrected
+				}
+			}
+			for _, entry := range confirmed {
+				if _, exists := glossarySeen[entry.From]; !exists && len(glossary) < maxSessionGlossaryEntries {
+					glossarySeen[entry.From] = struct{}{}
+					glossary = append(glossary, entry)
+				}
+			}
+		}
+
+		start = nextStart
+		totalWindows++
 	}
-	wg.Wait()
 
 	if ctx.Err() != nil {
 		return db.SessionTranscriptSnapshot{}, context.Cause(ctx)
 	}
-	if failed := failedWindows.Load(); failed > 0 {
+	if failedWindows > 0 {
 		w.logger.Warn("transcript correction completed with degraded windows",
 			"job_id", job.ID,
 			"session_id", job.SessionID,
 			"asset_id", assetID,
-			"failed_windows", failed,
-			"total_windows", len(windows),
+			"failed_windows", failedWindows,
+			"total_windows", totalWindows,
 		)
 	}
 
-	updatesByID := make(map[int64]string)
-	for _, applied := range windowResults {
-		for seq, corrected := range applied {
-			if segID, ok := idBySeq[seq]; ok {
-				updatesByID[segID] = corrected
-			}
+	return w.store.SaveAssetCorrections(ctx, job.ID, job.LeaseToken, job.SessionID, assetID, updatesByID, w.now())
+}
+
+func collectDistinctSpeakers(segments []db.TranscriptSegment) []string {
+	var speakers []string
+	seen := make(map[string]struct{})
+	for _, seg := range segments {
+		label := strings.TrimSpace(seg.SpeakerLabel)
+		if label == "" {
+			continue
+		}
+		if _, ok := seen[label]; !ok {
+			seen[label] = struct{}{}
+			speakers = append(speakers, label)
 		}
 	}
-
-	return w.store.SaveAssetCorrections(ctx, job.ID, job.LeaseToken, job.SessionID, assetID, updatesByID, w.now())
+	return speakers
 }
 
 func classifyCorrectionWindowError(err error) (string, int, string) {

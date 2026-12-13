@@ -1076,7 +1076,15 @@ func TestOpenAICompatLLMCorrectTranscript(t *testing.T) {
 	respBody = string(b)
 
 	res, err := llm.CorrectTranscript(ctx, CorrectTranscriptRequest{
-		Hotwords:      []string{"飞书妙记", "Tauri"},
+		SessionTitle: "桌面端架构评审",
+		SourceType:   "desktop_macos",
+		SourceApp:    "feishu",
+		Tags:         []string{"架构", "桌面端"},
+		Speakers:     []string{"[我]", "spk_0"},
+		Hotwords:     []string{"飞书妙记", "Tauri"},
+		SessionGlossary: []GlossaryEntry{
+			{From: "思快莱特", To: "SQLite"},
+		},
 		ContextBefore: []CorrectionLine{{Seq: 2, Speaker: "[我]", Text: "下面对齐桌面端工具链。"}},
 		Window: []CorrectionLine{
 			{Seq: 3, Speaker: "spk_0", Text: "我们参考了飞数妙计的导出体验。"},
@@ -1090,8 +1098,42 @@ func TestOpenAICompatLLMCorrectTranscript(t *testing.T) {
 	if gotReq.ResponseFormat.Type != "json_object" || gotReq.Temperature != 0 {
 		t.Fatalf("unexpected chat request options: %+v", gotReq)
 	}
-	if len(gotReq.Messages) != 2 || !strings.Contains(gotReq.Messages[1].Content, "飞书妙记") || !strings.Contains(gotReq.Messages[1].Content, "[seq=3]") {
-		t.Fatalf("unexpected correction prompt messages: %+v", gotReq.Messages)
+	if len(gotReq.Messages) != 2 {
+		t.Fatalf("unexpected message count: %+v", gotReq.Messages)
+	}
+	sysPrompt := gotReq.Messages[0].Content
+	if !strings.Contains(sysPrompt, "2~6 字") {
+		t.Fatalf("system prompt missing 2~6 char phrase guidance:\n%s", sysPrompt)
+	}
+	userPrompt := gotReq.Messages[1].Content
+	wantOrder := []string{
+		"会议元信息：",
+		"- 会议标题: 桌面端架构评审",
+		"- 来源类型: desktop_macos",
+		"- 会议软件: feishu",
+		"- 说话人标签: [我], spk_0",
+		"- 会议标签: 架构, 桌面端",
+		"个人热词词表（优先参考拼写）：",
+		"- 飞书妙记",
+		"本场前序已确认术语（保持全场拼写一致）：",
+		"- 思快莱特 -> SQLite",
+		"前文上下文（仅供理解，禁止修改）：",
+		"[seq=2] [我]: 下面对齐桌面端工具链。",
+		"待校正窗口（仅可针对以下 seq 输出 edits）：",
+		"[seq=3] spk_0: 我们参考了飞数妙计的导出体验。",
+		"后文上下文（仅供理解，禁止修改）：",
+		"[seq=5] spk_0: 好，那就这么定了。",
+	}
+	lastIdx := -1
+	for _, needle := range wantOrder {
+		idx := strings.Index(userPrompt, needle)
+		if idx < 0 {
+			t.Fatalf("correction prompt missing %q:\n%s", needle, userPrompt)
+		}
+		if idx <= lastIdx {
+			t.Fatalf("correction prompt section %q appeared out of order (idx=%d <= prev=%d):\n%s", needle, idx, lastIdx, userPrompt)
+		}
+		lastIdx = idx
 	}
 	if len(res.Edits) != 2 || res.Edits[0] != (CorrectionEdit{Seq: 3, From: "飞数妙计", To: "飞书妙记"}) || res.Edits[1] != (CorrectionEdit{Seq: 4, From: "太瑞", To: "Tauri"}) {
 		t.Fatalf("unexpected edits: %+v", res.Edits)

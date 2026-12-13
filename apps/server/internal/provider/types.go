@@ -104,11 +104,22 @@ type CorrectionLine struct {
 	Text    string `json:"text"`
 }
 
+type GlossaryEntry struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
 type CorrectTranscriptRequest struct {
-	Hotwords      []string
-	ContextBefore []CorrectionLine
-	Window        []CorrectionLine
-	ContextAfter  []CorrectionLine
+	SessionTitle    string
+	SourceType      string
+	SourceApp       string
+	Tags            []string
+	Speakers        []string
+	Hotwords        []string
+	SessionGlossary []GlossaryEntry
+	ContextBefore   []CorrectionLine
+	Window          []CorrectionLine
+	ContextAfter    []CorrectionLine
 }
 
 type CorrectionEdit struct {
