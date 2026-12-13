@@ -24,7 +24,7 @@
 
 ## 二、本机控录能力（`apps/recorder` 本地暴露，不混入云端中心）
 
-> **实现状态**：一期已通过 `heard-recorder` CLI + 本地 Unix Socket（`status`、`start`、`stop`、`blacklist get/set/add/remove`、`outbox list/flush`）提供同等控录能力；是否再封装为本机 MCP 工具留待二期按需决定。
+> **实现状态**：已通过 `heard-recorder` CLI + 本机控制面（macOS Unix Socket / Windows Named Pipe，支持 `status`、`start`、`stop`、`config get/set`、`blacklist get/set/add/remove`、`outbox list/flush`）提供同等控录能力，且 [apps/desktop](../apps/desktop/README.md) 单进程内嵌运行时同样暴露该控制面；是否再封装为本机 MCP 工具按需决定。
 
 | 工具名 | 用途 | 关键输入参数 |
 |---|---|---|

@@ -6,15 +6,13 @@
 
 | 模块 | 范围 | 状态 |
 |---|---|---|
-| `apps/recorder`（macOS） | Rust 双轨内录、AirPods HFP 自愈、进程黑名单与会议感知、10 秒预录、60 秒防断电切片、离线 `outbox` 续传与本机控录 | **一期已完成** |
-| `apps/server` | Go 单二进制、纯 Go SQLite（WAL + FTS5 + 内存余弦检索）、云端转写/向量/纪要流水线、MCP（stdio + Streamable HTTP）、CLI、极薄 `embed.FS` Web 管理台、VPS Docker 包 | **一期已完成** |
-| `packages/skill` | 供外部 AI Agent 加载的记忆查询与草稿规范 (`SKILL.md`) | **一期已完成** |
-| `apps/recorder`（桌面 GUI） | macOS / Windows 双端状态栏/托盘与简易配置页（服务地址/鉴权、自动检测、黑名单、`outbox` 队列与平台权限/告警提示；桌面壳方案如 Tauri 待定） | 二期规划 |
-| `apps/recorder`（Windows） | `wasapi-rs` 进程内录与自动降级、Opus 编码 | 二期规划 |
-| `apps/server`（硬件收件箱集成） | 可插拔 Pull 拉取源：集成安克录音豆（经 `lark-cli` 拉取飞书妙记录音）与 Plaud（经官方 `@plaud-ai/cli` / MCP V2 增量拉取 + `inbox/` 兜底） | 二期规划 |
-| `apps/server`（错字治理） | 个人热词表（ASR `prompt` / `keyterm` 引导）+ LLM 稀疏词级 Patch 校对（双层存储，保留原始逐字稿不可变） | 二期规划 |
-| `apps/server`（隐私与加密） | 归档音频/数据库静态加密方案评估与纯本地 OpenAI 兼容推理闭环指引（暂缓；注：服务端调云端 ASR/检索时无法做零知识 E2EE） | 远期 / 暂缓 |
-| `apps/local-infer` | 可选本地无状态 ONNX 声纹推理节点 | 二期规划 |
+| `apps/recorder`（macOS / Windows） | Rust 双轨内录（macOS CoreAudio Process Tap + Windows WASAPI Process Loopback/自动降级）、AirPods HFP 自愈、黑名单与会议感知、10 秒预录、60 秒防断电切片、无损 WAV / BSD Ogg Opus 压缩、离线 `outbox`、`config.json` 持久化热更新与本机控录（Unix Socket / Named Pipe） | **已完成**（macOS 已实机验证；Windows 待真机实测） |
+| `apps/desktop`（macOS / Windows） | 基于 `longbridge/nsh` 0.9.0 纯 Rust 单进程菜单栏/系统托盘与原生配置页（内嵌 `heard_recorder`，零 WebView、全宽松许可证），含 macOS `.app` 与 Windows 便携包打包脚本 | **已完成**（macOS 已验收；Windows 待真机实测） |
+| `apps/server`（核心 + 错字治理 + Pull 底座） | Go 单二进制、纯 Go SQLite（migration v6，WAL + FTS5 + 内存余弦检索）、云端转写/向量/纪要流水线、个人热词表 ASR 引导 + LLM 稀疏词级 Patch 错字校对（双层存储）、可插拔 `pullsync` 底座与 `inbox/plaud` / `inbox/anker` 容器时间提取、MCP（stdio + Streamable HTTP）、CLI、极薄 `embed.FS` Web 管理台、VPS Docker 包 | **已完成** |
+| `packages/skill` | 供外部 AI Agent 加载的记忆查询与草稿规范 (`SKILL.md`) | **已完成** |
+| `apps/server`（硬件拉取适配器） | 安克录音豆（经 `lark-cli` 拉取飞书妙记，#13）与 Plaud（经官方 `@plaud-ai/cli` / MCP V2 增量拉取，#14）；底层 `pullsync` 与 `inbox/` 兜底已就绪 | 二期收尾中（待外部账号样本与实测） |
+| `apps/local-infer` | 可选本地无状态 ONNX 声纹推理节点 | 二期可选（暂未实现） |
+| `apps/server`（隐私与加密） | 归档音频/数据库静态加密方案评估与纯本地 OpenAI 兼容推理闭环指引（注：服务端调云端 ASR/检索时无法做零知识 E2EE） | 远期 / 暂缓 |
 
 ## 快速开始
 
@@ -30,16 +28,28 @@ go run ./cmd/heard serve --listen 127.0.0.1:8080 --data-dir ./data
 
 浏览器打开 `http://127.0.0.1:8080/`，在顶部填入 `HEARD_AUTH_TOKEN` 即可查看统计看板、回听原声、审阅草稿或拖拽上传音频。更多 CLI、MCP 与低配 VPS Docker 部署步骤见 [apps/server/README.md](apps/server/README.md)。
 
-### 2. 打包并运行 macOS 双轨内录器
+### 2. 打包并运行桌面托盘端（推荐，macOS / Windows）
 
-需要 macOS ≥ 14.4 与 Rust `stable` 工具链。
+桌面端单进程内嵌 `apps/recorder`，提供菜单栏/系统托盘状态、一键启停录制、原生设置页与 `outbox` 管理，同时保持与 `heard-recorder` CLI 控制面完全兼容：
+
+```bash
+# macOS（≥ 14.4，生成 Heard.app）
+./apps/desktop/scripts/package-macos.sh --output-dir /tmp/heard-dist
+open /tmp/heard-dist/Heard.app
+```
+
+Windows 便携包打包（`package-windows.ps1`）与开发说明见 [apps/desktop/README.md](apps/desktop/README.md)。
+
+### 3. 纯命令行运行双轨内录器（`apps/recorder`）
+
+需要 macOS ≥ 14.4（或 Windows 10 22H2+ / 11）与 Rust `stable` 工具链：
 
 ```bash
 ./apps/recorder/scripts/bundle-macos-app.sh
 ./apps/recorder/target/macos/HeardRecorder.app/Contents/MacOS/heard-recorder devices
 ```
 
-首次录制需通过 `open -W -n apps/recorder/target/macos/HeardRecorder.app --args ...` 触发 macOS 系统音频与麦克风授权，详细用法见 [apps/recorder/README.md](apps/recorder/README.md)。
+首次录制需通过 `open -W -n apps/recorder/target/macos/HeardRecorder.app --args ...` 触发 macOS 系统音频与麦克风授权，详细用法（含 `config get/set`、Opus 压缩与 Windows 说明）见 [apps/recorder/README.md](apps/recorder/README.md)。
 
 ## 项目结构
 
@@ -47,9 +57,10 @@ go run ./cmd/heard serve --listen 127.0.0.1:8080 --data-dir ./data
 heard/
 ├── AGENTS.md                 # 架构红线、技术约束与协作规范
 ├── apps/
-│   ├── recorder/             # Rust：电脑极简双轨内录器（只采不转写）
-│   ├── server/               # Go：收件箱、云端流水线、SQLite 记忆库、MCP/CLI 与极薄 Web 页
-│   └── local-infer/          # 二期可选：本地无状态 ONNX 推理端
+│   ├── desktop/              # Rust：macOS / Windows 原生菜单栏/托盘与设置界面（nsh 0.9.0）
+│   ├── recorder/             # Rust：电脑极简双轨内录器（只采不转写，CLI + 可复用库）
+│   ├── server/               # Go：收件箱、云端流水线、错字治理、Pull 底座、SQLite 记忆库、MCP/CLI 与极薄 Web 页
+│   └── local-infer/          # 二期可选：本地无状态 ONNX 推理端（暂未实现）
 ├── contracts/
 │   ├── ingest-meta.schema.json
 │   └── mcp-tools.md
@@ -58,14 +69,19 @@ heard/
 └── docs/
     ├── architecture.md              # 系统整体架构与低配 VPS 设计说明
     ├── background-handoff.md        # 项目背景与已拍板决策归档
+    ├── desktop-gui-adr.md           # 桌面壳原型实测对比与 nsh 架构决策记录
+    ├── phase2-plan.md               # 二期分 Issue 交付计划与进度
     ├── local-infer-architecture.md  # 二期本地推理端架构与云端声纹评估
     └── research/                    # macOS/Windows 系统内录一手调研档案
 ```
 
 ## 文档导航
 
-- 服务端运行、CLI、MCP 与 VPS Docker 部署：[apps/server/README.md](apps/server/README.md)
-- macOS 内录器打包、权限、会议感知与 `outbox` 用法：[apps/recorder/README.md](apps/recorder/README.md)
+- 服务端运行、错字治理、CLI、MCP 与 VPS Docker 部署：[apps/server/README.md](apps/server/README.md)
+- 桌面托盘与设置端打包与开发：[apps/desktop/README.md](apps/desktop/README.md)
+- 内录器打包、权限、Opus 压缩、配置热更新与 `outbox` 用法：[apps/recorder/README.md](apps/recorder/README.md)
 - 整体架构与性能依据：[docs/architecture.md](docs/architecture.md)
+- 桌面端选型实测与 ADR：[docs/desktop-gui-adr.md](docs/desktop-gui-adr.md)
+- 二期交付计划与当前进度：[docs/phase2-plan.md](docs/phase2-plan.md)
 - 接口与工具契约：[contracts/ingest-meta.schema.json](contracts/ingest-meta.schema.json)、[contracts/mcp-tools.md](contracts/mcp-tools.md)
 - 电脑内录底层避坑实证：[docs/research/desktop-meeting-audio-capture/report.md](docs/research/desktop-meeting-audio-capture/report.md)

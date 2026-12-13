@@ -2,15 +2,15 @@
 
 `heard` 是一套**个人全场景语音记忆系统**：用极简电脑双轨内录器采集会议声音，经由统一音频收件箱汇聚到轻量 Go 服务端完成云端转写、说话人归类、统计分析与 AI 纪要，最终通过 MCP / CLI / SDK + `SKILL.md` 开放给个人 AI 使用。
 
-> **项目阶段与交接必读**：本项目从 `/Users/dur/code/airpods-record` 的路线 B 方案独立拆出（不含硬件录音豆研发）。**一期（macOS `apps/recorder` 与完整 Go `apps/server`）已全部落地**；桌面端（macOS / Windows）状态栏/托盘与简易配置界面（跨平台壳方案待定）、Windows 端采集器、Opus 编码压缩、服务端收件箱集成安克录音豆与 Plaud，以及可选 `apps/local-infer` 留到二期（服务端隐私与静态加密增强暂缓）。开始修改代码前，请先阅读 [docs/architecture.md](docs/architecture.md) 与 [docs/background-handoff.md](docs/background-handoff.md)。
+> **项目阶段与交接必读**：本项目从 `/Users/dur/code/airpods-record` 的路线 B 方案独立拆出（不含硬件录音豆研发）。**一期与二期核心功能均已落地**：含双端 `apps/recorder`（macOS CoreAudio Process Tap + Windows WASAPI Process Loopback/自动降级 + 无损 WAV / BSD Ogg Opus 编码 + `config.json` 持久化热更新）、纯 Rust 原生桌面托盘与设置端 `apps/desktop`（`longbridge/nsh` 0.9.0，单进程内嵌 `heard_recorder`），以及完整 Go `apps/server`（收件箱、个人热词表 ASR 透传、LLM 稀疏词级 Patch 错字校对、`pullsync` 拉取底座与 `inbox/plaud` / `inbox/anker` 时间提取）。当前剩余二期收尾项为安克录音豆（#13）与 Plaud（#14）拉取适配器、Windows 真机实测验证，以及可选 `apps/local-infer`（服务端隐私与静态加密增强暂缓）。开始修改代码前，请先阅读 [docs/architecture.md](docs/architecture.md)、[docs/background-handoff.md](docs/background-handoff.md) 与 [docs/desktop-gui-adr.md](docs/desktop-gui-adr.md)。
 
 ---
 
 ## 1. 核心架构原则与模块边界（不可破坏）
 
 1. **采集端与处理端彻底解耦**：
-   - `apps/recorder`（Rust）只做**电脑双轨录音 + 断电切片暂存 + 上传到收件箱**，严禁把转写、LLM、数据库或搜索引擎塞进电脑录音软件。
-   - `apps/recorder` 与 `apps/server` 之间只通过标准契约（`POST /api/v1/ingest/upload` 或本地监控目录 + `contracts/ingest-meta.schema.json`）通信，绝不直接读写服务端数据库。
+   - `apps/recorder`（Rust）与单进程内嵌它的 `apps/desktop`（Rust）只做**电脑双轨录音 + 断电切片暂存 + 上传到收件箱 + 托盘/基础配置交互**，严禁把转写、LLM、数据库或搜索引擎塞进电脑录音软件或桌面壳。
+   - `apps/recorder` / `apps/desktop` 与 `apps/server` 之间只通过标准契约（`POST /api/v1/ingest/upload` 或本地监控目录 + `contracts/ingest-meta.schema.json`）通信，绝不直接读写服务端数据库。
    - 保持收件箱协议通用：后续任何外部录音豆导出文件、iPhone 语音备忘录、快捷指令上传或自研硬件都走同一个入口。
 2. **服务端纯接云端 API，面向低配 VPS（1C1G / 2C2G）极简部署**：
    - `apps/server`（Go）编译为单一静态二进制，内置 HTTP 收件箱、目录监听、异步处理流水线、MCP Server（stdio + Streamable HTTP）、CLI 与极薄 Web 管理页（`embed.FS`）。
@@ -25,9 +25,11 @@
 
 - **本地电脑采集端 (`apps/recorder`)**：**Rust**
   - macOS 系统内录：`cidre`（MIT，CoreAudio Process Tap），搭配 `ringbuf`（SPSC 无锁缓冲）与 `rubato`（MIT，动态抗混叠重采样）
-  - 本地麦克风：`cpal`（Apache-2.0，二期 Windows 端必须使用 2026-06+ 修复版）
-  - 二期 Windows 进程内录：`wasapi-rs`（MIT）
-  - 音频切片封装：一期无损 WAV（二期可选 `Opus`（BSD），避开 LGPL 的 MP3 编码器）
+  - 本地麦克风：`cpal`（Apache-2.0，Windows 端须保持 2026-06+ 无 `AUTOCONVERTPCM` 修复版本）
+  - Windows 进程内录：`wasapi`（MIT，`wasapi-rs`）+ `windows` / `windows-core`（MIT/Apache-2.0）
+  - 音频切片封装：60 秒 PCM16 WAV 防断电切片，封存默认无损 WAV，可选 `opus-pure`（BSD-3-Clause）48 kbps 独立双轨 Ogg Opus（避开 LGPL 的 MP3 编码器）
+- **桌面托盘与设置壳 (`apps/desktop`)**：**Rust**
+  - 基于 `longbridge/nsh` 0.9.0 纯 Rust 模式（`default-features = false`，零 QuickJS、零 WebView，精确锁版本 `=0.9.0`），单进程内嵌 `heard_recorder::runtime::RecorderRuntime`（详见 [docs/desktop-gui-adr.md](docs/desktop-gui-adr.md)），反向不污染无头 `apps/recorder` 依赖图
 - **服务端 & AI 接入层 (`apps/server`)**：**Go**
   - 单文件 SQLite（优先纯 Go `modernc.org/sqlite` 避免跨平台 CGO 负担，确认启用 FTS5）
   - 可选依赖系统 `ffmpeg` 用于立体声拆单声道/轻量转码
@@ -61,11 +63,14 @@
 - `AGENTS.md`：本文件，架构红线与协作规范。
 - `docs/background-handoff.md`：从前期调研与讨论带入的完整背景交接、已拍板决策与待确认项。
 - `docs/architecture.md`：整体四层架构、数据流、云端处理流水线与低配 VPS 性能论证。
+- `docs/desktop-gui-adr.md`：桌面端托盘与配置界面 4 方案实测对比及 `longbridge/nsh` 架构决策记录（ADR）。
+- `docs/phase2-plan.md`：二期分 Issue 交付计划、验收门禁与当前执行进度。
 - `docs/local-infer-architecture.md`：可选本地算力推理端（`apps/local-infer`）架构设计与云端声纹 API 评估。
 - `docs/research/desktop-meeting-audio-capture/`：macOS/Windows 电脑会议内录深度调研报告、独立核查（`verify.md`）与四个一手专题笔记（`notes/`）。
 - `contracts/`：前后端与 AI 工具契约（`ingest-meta.schema.json`、`mcp-tools.md`）。
-- `apps/recorder/`：Rust 电脑极简双轨内录器。
-- `apps/server/`：Go 统一收件箱、云端转写/纪要流水线、SQLite 记忆与统计库、MCP/CLI 与极薄 Web 管理台。
+- `apps/recorder/`：Rust 电脑极简双轨内录器（无头 CLI / `daemon` 与可复用核心库 `heard_recorder`）。
+- `apps/desktop/`：Rust 跨平台（macOS / Windows）原生菜单栏/托盘与配置界面（基于 `nsh` 0.9.0 内嵌 `heard_recorder`）。
+- `apps/server/`：Go 统一收件箱、云端转写/校对/纪要流水线、Pull 同步底座、SQLite 记忆与统计库、MCP/CLI 与极薄 Web 管理台。
 - `apps/local-infer/`：可选本地算力推理端（无状态 ONNX 推理，首期承载跨场声纹特征提取）。
 - `packages/skill/`：供外部 AI Agent 加载的 `SKILL.md`。
 

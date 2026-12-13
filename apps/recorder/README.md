@@ -2,17 +2,18 @@
 
 核心定位：**只采集、切片、上传，不做转写、LLM、数据库或搜索。**
 
-- **当前状态**：macOS（≥ 14.4）一期纯命令行与后台 `daemon` 能力已完成并实机验证（含 AirPods 4 HFP 切换）。以下能力留到二期规划：
-  - 桌面端（macOS / Windows）状态栏/系统托盘、快捷控录与简易配置页（覆盖服务地址/Token、自动检测与预录开关、黑名单、`outbox` 队列及平台权限/告警提示；具体跨平台壳方案如 Tauri 待定，不破坏“只采不转写”边界）。
-  - Windows 采集端（`wasapi-rs` 进程内录与自动降级）。
+- **当前状态**：
+  - **macOS（≥ 14.4）**：纯命令行、`daemon`、Opus 编码与 `config.json` 持久化热更新已完成并实机验证（含 AirPods 4 HFP 切换）。
+  - **Windows（10 22H2+ / 11）**：WASAPI Process Loopback 主采集、`AudioCategory_Communications` 静音自动降级、5 秒极端冲突告警、`IAudioSessionManager2` 会议感知与 Named Pipe 控制面已实现并通过单测与交叉编译检查，**尚待 Windows 真机实测**。
+  - **桌面托盘与设置界面**：已独立落地在 [apps/desktop](../desktop/README.md)（基于 `longbridge/nsh` 0.9.0 纯 Rust 单进程内嵌 `heard_recorder` 库，不破坏无头 CLI 的“只采不转写”边界与依赖图）。
 
-## 已实现能力（macOS）
+## 已实现能力
 
-1. **物理双轨内录**：左声道 = 本地麦克风（`[我]`），右声道 = 系统远端声音（CoreAudio Process Tap，`cidre`，非沙盒、禁同进程 VPIO、停录销毁 Tap 熄灭菜单栏紫灯）。
+1. **物理双轨内录（macOS + Windows）**：左声道 = 本地麦克风（`[我]`），右声道 = 系统远端声音。macOS 走 CoreAudio Process Tap（`cidre`，非沙盒、禁同进程 VPIO、停录销毁 Tap 熄灭紫灯）；Windows 走 `wasapi` Process Loopback 主采 + `AudioCategory_Communications` 静音自动降级设备级 Loopback（严禁本地麦 `AUTOCONVERTPCM`，`pu64QPCPosition` 时钟对齐）。
 2. **AirPods / 蓝牙 HFP 自愈**：独立 SPSC 无锁环形缓冲、基于 `mSampleTime`/`mHostTime` 的采样率追踪、`rubato` 抗混叠重采样、单调墙钟补零防错位、1.5 秒防抖断流/全零 Watchdog（新 UUID 重建 Tap，期间本地麦不中断）。实机验证默认关闭 `kAudioSubTapDriftCompensationKey`。
 3. **三层进程归户、黑名单与会议感知**：默认全局系统内录 + 娱乐进程黑名单排除（屏蔽音乐/视频播放器），支持国内及海外会议软件（腾讯会议、飞书、钉钉、企业微信、微信语音、Zoom、Teams、FaceTime、浏览器）加权检测与 10 秒纯内存预录（≤ 4 MB）。
-4. **防断电切片、Ogg Opus 压缩与离线续传**：每 60 秒以无损 PCM16 WAV 切片落盘（`fsync`），停录与异常重启自动封存为无损 WAV 或 BSD 许可 48 kbps 独立双轨 Ogg Opus（`--audio-codec ogg_opus`，左右声道零串扰）及符合 [contracts/ingest-meta.schema.json](../../contracts/ingest-meta.schema.json) 的 `meta.json`（含 SHA-256），按会话独立目录落入 `outbox/` 并流式上传至 `POST /api/v1/ingest/upload`。
-5. **本机控制面**：支持常驻 `daemon` 与 Unix Socket 控制（`status` / `start` / `stop` / `blacklist` / `outbox`）。
+4. **防断电切片、Ogg Opus 压缩与离线续传**：每 60 秒以无损 PCM16 WAV 切片落盘（`fsync`），停录与异常重启后台异步封存为无损 WAV（默认）或纯 BSD-3-Clause `opus-pure` 48 kbps 独立双轨 Ogg Opus（`--audio-codec ogg_opus`，左右声道零串扰）及符合 [contracts/ingest-meta.schema.json](../../contracts/ingest-meta.schema.json) 的 `meta.json`（含 SHA-256），按会话独立目录落入 `outbox/` 并流式上传至 `POST /api/v1/ingest/upload`。
+5. **持久化配置与本机控制面**：支持 `config.json`（`0600`）持久化与运行期热更新，通过 Unix Socket（macOS）/ Named Pipe（Windows）暴露 `status` / `start` / `stop` / `config get|set` / `blacklist` / `outbox`，并抽离为可复用 `heard_recorder` 库供 [apps/desktop](../desktop/README.md) 单进程内嵌。
 
 ## 环境与打包
 
@@ -61,9 +62,12 @@ open -W -n ./apps/recorder/target/macos/HeardRecorder.app \
   --auth-token replace-with-strong-secret
 ```
 
-4. **本机控录、黑名单与离线队列管理**（向运行中的 `daemon` 发令或直接查看本地队列）：
+4. **持久化配置热更新、本机控录、黑名单与离线队列管理**（写入 `config.json` 并热更新运行中的 `daemon`）：
 
 ```bash
+$REC config get
+$REC config set --server-url http://127.0.0.1:8080 --auth-token replace-with-strong-secret \
+  --auto-detect true --audio-codec ogg_opus
 $REC status --json
 $REC start --title-hint "产品周会" --tag 周会
 $REC stop
@@ -79,6 +83,9 @@ $REC outbox flush --server-url http://127.0.0.1:8080 --auth-token replace-with-s
 cd apps/recorder
 cargo test
 cargo clippy --all-targets -- -D warnings -W clippy::undocumented_unsafe_blocks
+
+# Windows 交叉编译类型检查（在 macOS/Linux 上）
+cargo check --target x86_64-pc-windows-gnu --all-targets
 ```
 
-底层机制、蓝牙耳机深坑与 Windows 二期设计依据见 [docs/research/desktop-meeting-audio-capture/report.md](../../docs/research/desktop-meeting-audio-capture/report.md) 与 [verify.md](../../docs/research/desktop-meeting-audio-capture/verify.md)。
+底层机制、蓝牙耳机深坑与 Windows 采集设计依据见 [docs/research/desktop-meeting-audio-capture/report.md](../../docs/research/desktop-meeting-audio-capture/report.md) 与 [verify.md](../../docs/research/desktop-meeting-audio-capture/verify.md)。

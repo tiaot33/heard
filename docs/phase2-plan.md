@@ -1,5 +1,7 @@
 # 二阶段开发流程与分 Issue 交付计划
 
+> **当前执行进度（截至 2026-12-13，`main` `906d248`）**：**Wave 0 ~ Wave 3 全部 8 个开发 Issue 已合入 `main`**（#7、#10、#8、#3、#4、#11、#12、#9，父 Issue #2 与 #6 已关闭），`apps/server`、`apps/recorder`、`apps/desktop` 单元测试全绿。当前仅剩 **Wave 4 的 #13（安克 `lark-cli`）与 #14（Plaud V2）**（待真实外部账号样本与实测后开工，父 Issue #5 保持打开），以及 **#4 / #9 的 Windows 真机 Live & Perf 实测补齐**。
+
 本文档把二期 5 个主题 Issue（#2、#3、#4、#5、#6）拆解为 10 个一一对应单 PR 的 GitHub Issue（沿用单 PR 粒度的 #3、#4，新增共用底座 #7，并在父 Issue #2、#6、#5 下挂载子 Issue #8 到 #14）。本文档只规划交付顺序、文件边界与验收门禁，不包含业务代码实现，也不附加排期。
 
 ## 1. 当前基线与未验证边界
@@ -41,13 +43,13 @@
 - 父 Issue #6（错字治理）：子 Issue #10（个人热词表与 ASR 透传）、#11（LLM 稀疏词级 Patch 校对）。
 - 父 Issue #5（安克与 Plaud 集成）：子 Issue #12（统一 Pull 底座与 `inbox/` 增强）、#13（安克 `lark-cli` 适配器）、#14（Plaud V2 适配器）。
 
-| 波次 | 并行执行的 Issue | 关键路径作用 |
-|---|---|---|
-| Wave 0 | 文档收口提交（不建 Issue） | 提交 5 个规划文档清理 `main` 工作区，立刻解锁双轨 |
-| Wave 1 | #7、#10 | 同时打通 recorder 公共底座与 server migration v4 |
-| Wave 2 | #8、#3、#4、#11 | 最大并发度（4 路并行），原型提前评审且同步推进 migration v5 |
-| Wave 3 | #9、#12 | 落地双端桌面界面，并打通 migration v6 与统一 Pull 底座 |
-| Wave 4 | #13、#14 | 双硬件拉取适配器并行收尾 |
+| 波次 | 并行执行的 Issue | 关键路径作用 | 当前状态 |
+|---|---|---|---|
+| Wave 0 | 文档收口提交（不建 Issue） | 提交 5 个规划文档清理 `main` 工作区，立刻解锁双轨 | **已完成**（`90f1b5c`） |
+| Wave 1 | #7、#10 | 同时打通 recorder 公共底座与 server migration v4 | **已完成**（已合入 `main`） |
+| Wave 2 | #8、#3、#4、#11 | 最大并发度（4 路并行），原型提前评审且同步推进 migration v5 | **已完成**（PR #15/#16/#18 及 #11 合入 `main`；#4 待 Windows 真机实测） |
+| Wave 3 | #9、#12 | 落地双端桌面界面，并打通 migration v6 与统一 Pull 底座 | **已完成**（PR #17/#19 合入 `main`；#9 待 Windows 真机实测） |
+| Wave 4 | #13、#14 | 双硬件拉取适配器并行收尾 | **待开工**（缺 `lark-cli` / Plaud 真实环境与样本） |
 
 ```mermaid
 flowchart LR
@@ -76,113 +78,113 @@ flowchart LR
 
 ## 4. 各 Issue 交付清单与验收门禁
 
-### Wave 0：规划文档收口提交（不建 Issue）
+### Wave 0：规划文档收口提交（不建 Issue，已完成 `90f1b5c`）
 
-- [ ] **Depends on**：无（直接基于 `main`）。
-- [ ] **Files**：`AGENTS.md`、`README.md`、`apps/recorder/README.md`、`docs/architecture.md`、`docs/phase2-plan.md`。
-- [ ] **One change**：将已对齐的二期规划说明与本交付计划提交到 `main`，保持后续代码分支工作区干净。
-- [ ] **Visible result**：`git status` 干净，全仓文档对二期范围与 Issue #2 到 #14 的口径一致。
-- [ ] **Unit**：核对所有文档内相对路径与 Markdown 链接有效，无断链。
-- [ ] **Live**：执行 `git status -s` 为空且 `git diff --check` 返回 0 退出码。
-- [ ] **Perf**：纯文档提交无运行时指标；检查 `git diff --stat` 仅包含预期 5 个 Markdown 文件。
-
----
-
-### #7：抽取 `apps/recorder` 库边界与配置持久化底座（#2 / #3 / #4 共用，Wave 1）
-
-- [ ] **Depends on**：Wave 0 文档收口提交。
-- [ ] **Files**：`apps/recorder/Cargo.toml`、`apps/recorder/src/lib.rs`（新增）、`apps/recorder/src/main.rs`、`apps/recorder/src/cli.rs`、`apps/recorder/src/meta.rs`。
-- [ ] **One change**：把采集核心模块通过 `lib.rs` 暴露为库；把 `auto_detect`、`preroll_secs`、`end_grace_secs`、`chunk_secs`、`audio_codec` 纳入 `RecorderConfig`（`config.json` `0600` 权限持久化）；新增 `ControlRequest` 配置查询与热更新 IPC 以及 `heard-recorder config get/set` 子命令。
-- [ ] **Visible result**：CLI 与未来桌面 UI 都能通过同一套 `RecorderConfig` 和 `control.sock` 读写连接信息与录制参数，不再把常用选项锁死在 `daemon` 启动参数里。
-- [ ] **Unit**：`cd apps/recorder && cargo test` 全绿；新增单测覆盖旧版 5 字段 `config.json` 向后兼容反序列化、非法参数拒绝、以及 IPC 配置读写。
-- [ ] **Live**：启动 `heard-recorder daemon`，用 `heard-recorder config set --auto-detect true --server-url http://127.0.0.1:8080` 更新配置后，验证 `heard-recorder status --json` 反映新状态且重启 daemon 后配置保持一致。
-- [ ] **Perf**：指标为 IPC `config_get` 往返延迟 p95 与 `daemon` 空载 RSS；探针为循环调用 100 次 `status` / `config get` 并用 `ps -o rss=` 采样；先在 `main` 测出 `status` IPC 延迟与空载 RSS 基线；失败红线为 p95 延迟超过 20 ms 或空载 RSS 较基线增长超过 5 MB。
+- [x] **Depends on**：无（直接基于 `main`）。
+- [x] **Files**：`AGENTS.md`、`README.md`、`apps/recorder/README.md`、`docs/architecture.md`、`docs/phase2-plan.md`。
+- [x] **One change**：将已对齐的二期规划说明与本交付计划提交到 `main`，保持后续代码分支工作区干净。
+- [x] **Visible result**：`git status` 干净，全仓文档对二期范围与 Issue #2 到 #14 的口径一致。
+- [x] **Unit**：核对所有文档内相对路径与 Markdown 链接有效，无断链。
+- [x] **Live**：执行 `git status -s` 为空且 `git diff --check` 返回 0 退出码。
+- [x] **Perf**：纯文档提交无运行时指标；检查 `git diff --stat` 仅包含预期 5 个 Markdown 文件。
 
 ---
 
-### #10：个人热词表存储与 ASR 源头透传（父 Issue #6，Wave 1）
+### #7：抽取 `apps/recorder` 库边界与配置持久化底座（#2 / #3 / #4 共用，Wave 1，已完成 `a3412c2`）
 
-- [ ] **Depends on**：Wave 0 文档收口提交（从 `main` 独立拉出，与 #7 并行）。
-- [ ] **Files**：`apps/server/internal/db/migrations.go`（migration v4）、`apps/server/internal/db/hotwords.go`（新增）、`apps/server/internal/provider/types.go`、`apps/server/internal/provider/openai_asr.go`、`apps/server/internal/provider/deepgram_asr.go`、`apps/server/internal/pipeline/worker.go`、`apps/server/internal/service/service.go`、`apps/server/internal/cli/cli.go`、`apps/server/internal/httpapi/server.go`。
-- [ ] **One change**：新增 SQLite migration v4 持久化个人热词表并提供 CLI / HTTP 增删查入口；在 `pipeline.Worker` 调云端 ASR 时自动拼装热词透传给 OpenAI `prompt` 和 Deepgram `keyterm`。
-- [ ] **Visible result**：维护好人名和专有名词热词后，后续转写请求自动携带词典引导，零额外 LLM 成本减少源头专有名词转错。
-- [ ] **Unit**：`cd apps/server && go test ./... -count=1` 全绿；单测覆盖热词去重、长度上限裁剪、OpenAI multipart `prompt` 字段编码、Deepgram query `keyterm` 编码以及未配热词时零变更。
-- [ ] **Live**：启动 `heard serve`，通过 CLI 添加 5 个专有名词热词，上传一段测试音频到指向本地 mock ASR 服务的流水线，验证实际收到的 HTTP 请求中精确包含这些热词且重启后热词不丢失。
-- [ ] **Perf**：指标为单次任务启动前读取热词表附加延迟；探针为表内写入 500 条热词后跑 `go test -bench` 测加载与格式化耗时（对照 `main` 0 ms 基线）；失败红线为 p95 延迟超过 2 ms。
-
----
-
-### #8：双端桌面壳原型对比与架构定案（父 Issue #2，Wave 2，Review-gated）
-
-- [ ] **Depends on**：#7。
-- [ ] **Files**：仅写入临时 scratch 原型目录与设计决策文档 `docs/desktop-gui-adr.md`（新增），不改正式生产源码。
-- [ ] **One change**：按 `playbooks/prototype.md` 在隔离目录构建一次性可运行原型，对比 Tauri 2 同进程内嵌 `heard-recorder` 库与独立前端走本机 IPC 两种形态（以及窗口常驻 vs 按需销毁策略），输出带实测数据的架构决策文档。
-- [ ] **Visible result**：操作者可基于真实包体、空载内存、菜单栏响应和 macOS TCC 权限行为数据拍板桌面壳与进程形态，不靠猜测定方案。
-- [ ] **Unit**：无正式代码单测；核对原型依赖许可证清单全部属于 MIT / Apache-2.0 / BSD。
-- [ ] **Live**：在 macOS 本机运行原型 `.app` 包，完成菜单栏弹窗打开与关闭、配置页渲染、触发一次模拟 TCC 权限检查，并附截图与终端日志交操作者审阅。
-- [ ] **Perf**：指标为关闭配置窗口仅保留菜单栏托盘时的空载 RSS 与 `.app` 包体积；探针为在 macOS 启动原型后静置 30 秒执行 `ps -o rss=` 与 `du -sh`（对照 trunk 纯命令 `heard-recorder daemon` 空载 RSS 基线）；失败红线为托盘常驻空载 RSS 超过 120 MB 或无法给出实测数据。
-- [ ] **Review gate**：本 Issue 必须经操作者明确批准架构方案后，才启动 #9。
+- [x] **Depends on**：Wave 0 文档收口提交。
+- [x] **Files**：`apps/recorder/Cargo.toml`、`apps/recorder/src/lib.rs`（新增）、`apps/recorder/src/main.rs`、`apps/recorder/src/cli.rs`、`apps/recorder/src/meta.rs`。
+- [x] **One change**：把采集核心模块通过 `lib.rs` 暴露为库；把 `auto_detect`、`preroll_secs`、`end_grace_secs`、`chunk_secs`、`audio_codec` 纳入 `RecorderConfig`（`config.json` `0600` 权限持久化）；新增 `ControlRequest` 配置查询与热更新 IPC 以及 `heard-recorder config get/set` 子命令。
+- [x] **Visible result**：CLI 与未来桌面 UI 都能通过同一套 `RecorderConfig` 和 `control.sock` 读写连接信息与录制参数，不再把常用选项锁死在 `daemon` 启动参数里。
+- [x] **Unit**：`cd apps/recorder && cargo test` 全绿；新增单测覆盖旧版 5 字段 `config.json` 向后兼容反序列化、非法参数拒绝、以及 IPC 配置读写。
+- [x] **Live**：启动 `heard-recorder daemon`，用 `heard-recorder config set --auto-detect true --server-url http://127.0.0.1:8080` 更新配置后，验证 `heard-recorder status --json` 反映新状态且重启 daemon 后配置保持一致。
+- [x] **Perf**：指标为 IPC `config_get` 往返延迟 p95 与 `daemon` 空载 RSS；探针为循环调用 100 次 `status` / `config get` 并用 `ps -o rss=` 采样；先在 `main` 测出 `status` IPC 延迟与空载 RSS 基线；失败红线为 p95 延迟超过 20 ms 或空载 RSS 较基线增长超过 5 MB。
 
 ---
 
-### #3：双轨音频 Opus 编码压缩（Wave 2）
+### #10：个人热词表存储与 ASR 源头透传（父 Issue #6，Wave 1，已完成）
 
-- [ ] **Depends on**：#7。
-- [ ] **Files**：`apps/recorder/Cargo.toml`、`apps/recorder/Cargo.lock`、`apps/recorder/src/encoder.rs`（新增，BSD 许可 Opus + Ogg 封装）、`apps/recorder/src/chunker.rs`、`apps/recorder/src/outbox.rs`、`apps/recorder/src/uploader.rs`、`apps/recorder/src/meta.rs`；服务端仅在实测需要时补充测试文件 `apps/server/internal/pipeline/audio_test.go` 与 `apps/server/internal/ingest/ingest_test.go`。
-- [ ] **One change**：增加 48 kbps 立体声 Ogg Opus 编码路径（默认或由 `audio_codec` 配置切换，保留无损 WAV 回退），在封存进 `outbox/` 时流式编码生成 `audio.ogg` 与匹配 `contracts/ingest-meta.schema.json` 的 `meta.json`（`codec: "ogg_opus"`），保持 60 秒防断电切片与崩溃恢复语义不变。
-- [ ] **Visible result**：1 小时双轨会议从约 690 MB 压至约 20 MB 上传至 `apps/server`，服务端可正常拆双轨转写并在 Web 管理台播放。
-- [ ] **Unit**：`cd apps/recorder && cargo test` 与 `cd apps/server && go test ./... -count=1` 全绿；新增单测验证模拟 SIGKILL 崩溃恢复后仍能正确封存 `.ogg`、SHA-256 一致，且宽带双轨人声样本拆轨后对侧串音低于目标隔离阈值。
-- [ ] **Live**：用真实双轨人声夹具跑完 `heard-recorder` 切片封存、流式上传到本机 `apps/server`、`ffmpeg` 拆出 `left.wav`/`right.wav`、以及在真实浏览器打开 Web 管理台 `<audio>` 播放与拖拽 Range 定位；通过谓词为拆轨后左右声道人声不串道、HTTP 206 播放正常、转写产出 `[我]` 与 `spk_0` 两条轨道。
-- [ ] **Perf**：指标为 10 分钟双轨音频的封装产物字节数、封存转码耗时与峰值 RSS；探针为对同一段 10 分钟 48 kHz 立体声 WAV 跑 WAV 封存（trunk 基线约 115 MB）与 Ogg Opus 封存；失败红线为产物体积大于基线的 6%（超过 7 MB）、封存实时倍率慢于 5x（耗时超 120 秒）或峰值 RSS 超过 100 MB。
-
----
-
-### #4：Windows 双轨内录与通信流自动降级（Wave 2）
-
-- [ ] **Depends on**：#7（可与 #3、#8、#11 并行）。
-- [ ] **Files**：`apps/recorder/Cargo.toml`、`apps/recorder/src/capture/mod.rs`、`apps/recorder/src/capture/windows_wasapi.rs`（新增）、`apps/recorder/src/detect/mod.rs`、`apps/recorder/src/detect/windows_procs.rs`（新增）、`apps/recorder/src/cli.rs`（补 Windows Named Pipe 控制面）、`apps/recorder/src/main.rs`。
-- [ ] **One change**：基于 `wasapi-rs` 实现 WASAPI Process Loopback 主采集与 `AudioCategory_Communications` 静音自动降级设备级 Loopback、5 秒极端冲突告警、严禁 `AUTOCONVERTPCM` 的本地麦采集、`pu64QPCPosition` 时钟对齐、`IAudioSessionManager2` 会议进程感知及 Windows 控制面。
-- [ ] **Visible result**：Windows 10 22H2 / Windows 11 上免驱、免管理员、零弹窗产出与 macOS 相同契约的 `desktop_windows` 双轨录音并上传到 `apps/server`。
-- [ ] **Unit**：`cargo test`（Windows 目标）与 macOS `cargo test` 全绿；用 mock 会话与静音序列单测覆盖降级状态机、5 秒极端冲突告警、Named Pipe 控录与 `pu64QPCPosition` 对齐。
-- [ ] **Live**（需 Windows 真机或虚拟机）：在 Win10 22H2 / Win11 戴蓝牙耳机运行一次普通会议（验证 Process Loopback 正常录到双方人声）与一次 New Teams 桌面端通话（验证触发自动降级录到对方人声，无 `-82 dB` 麦衰减），并上传本机或远端 `apps/server` 拆轨成功。
-- [ ] **Perf**（需 Windows 真机）：指标为 30 分钟连续录制的音频回调丢帧数、双轨时间漂移（ms）与进程 RSS；探针为 30 分钟连续双轨测试并分析首尾同步偏移；先在 macOS 记录同规格 0 丢帧参考线，Windows 失败红线为回调丢帧大于 0、30 分钟漂移超过 50 ms 或 RSS 超过 100 MB。
+- [x] **Depends on**：Wave 0 文档收口提交（从 `main` 独立拉出，与 #7 并行）。
+- [x] **Files**：`apps/server/internal/db/migrations.go`（migration v4）、`apps/server/internal/db/hotwords.go`（新增）、`apps/server/internal/provider/types.go`、`apps/server/internal/provider/openai_asr.go`、`apps/server/internal/provider/deepgram_asr.go`、`apps/server/internal/pipeline/worker.go`、`apps/server/internal/service/service.go`、`apps/server/internal/cli/cli.go`、`apps/server/internal/httpapi/server.go`。
+- [x] **One change**：新增 SQLite migration v4 持久化个人热词表并提供 CLI / HTTP 增删查入口；在 `pipeline.Worker` 调云端 ASR 时自动拼装热词透传给 OpenAI `prompt` 和 Deepgram `keyterm`。
+- [x] **Visible result**：维护好人名和专有名词热词后，后续转写请求自动携带词典引导，零额外 LLM 成本减少源头专有名词转错。
+- [x] **Unit**：`cd apps/server && go test ./... -count=1` 全绿；单测覆盖热词去重、长度上限裁剪、OpenAI multipart `prompt` 字段编码、Deepgram query `keyterm` 编码以及未配热词时零变更。
+- [x] **Live**：启动 `heard serve`，通过 CLI 添加 5 个专有名词热词，上传一段测试音频到指向本地 mock ASR 服务的流水线，验证实际收到的 HTTP 请求中精确包含这些热词且重启后热词不丢失。
+- [x] **Perf**：指标为单次任务启动前读取热词表附加延迟；探针为表内写入 500 条热词后跑 `go test -bench` 测加载与格式化耗时（对照 `main` 0 ms 基线）；失败红线为 p95 延迟超过 2 ms。
 
 ---
 
-### #11：LLM 稀疏词级 Patch 错字校对与双层存储（父 Issue #6，Wave 2）
+### #8：双端桌面壳原型对比与架构定案（父 Issue #2，Wave 2，Review-gated，已完成 PR #15）
 
-- [ ] **Depends on**：#10（顺序占 migration v5）。
-- [ ] **Files**：`apps/server/internal/db/migrations.go`（migration v5：`transcript_segments.corrected_text`、`audio_assets.correction_done` 及更新 FTS5 触发器）、`apps/server/internal/db/pipeline.go`、`apps/server/internal/config/config.go`、`apps/server/internal/provider/types.go`、`apps/server/internal/provider/openai_llm.go`、`apps/server/internal/pipeline/correct.go`（新增纯函数补丁校验与应用）、`apps/server/internal/pipeline/worker.go`、`apps/server/internal/service/service.go`。
-- [ ] **One change**：在 `transcribing` 与 `chunking` 之间增加可开关的 `correcting` 阶段，按 30 到 50 句窗口并发调用轻量 LLM 只返回稀疏词级替换 `{"edits": [{"seq", "from", "to"}]}`；程序严格校验 `from` 精确匹配原句后写入 `corrected_text`（永不修改原始 `text`），并让 FTS5、语义切块与纪要总结消费有效校对稿；保留断点 `correction_done` 防重试重复扣费。
-- [ ] **Visible result**：错字在搜索、切块和纪要中被修正，原话与时间戳保持完好，且没出错的句子不消耗输出 Token。
-- [ ] **Unit**：`cd apps/server && go test ./... -count=1` 全绿；纯函数单测覆盖合法词级替换、多处替换、幻觉 `from` 不匹配自动丢弃、整句大改拒收、FTS5 搜索命中校对后新词、以及 `correction_done=1` 重试跳过校对。
-- [ ] **Live**：用含 5 处典型同音错字的模拟 40 句逐字稿跑通端到端流水线（本地 mock LLM 返回稀疏 Patch），验证 `heard search` 能搜到纠正后的专有名词、`get_transcript_page` 返回校对稿且数据库原始 `text` 一字未改。
-- [ ] **Perf**：指标为 500 句（约 1 小时会议规模）纯函数补丁应用耗时与稀疏模式相对全文重写的输出 Token 比例；探针为对 500 句含 40 处错字的夹具执行基准测试（对照 `main` 流水线 `chunking` 耗时基线）；失败红线为本地补丁校验应用超过 10 ms、或 40 处错字的 Patch JSON 字符数超过原逐字稿字符数的 15%。
-
----
-
-### #9：双端状态栏 / 托盘与简易配置界面实现（父 Issue #2，Wave 3，Review-gated）
-
-- [ ] **Depends on**：#7、#8（操作者批准后）。
-- [ ] **Files**：新建桌面壳目录（路径由 #8 ADR 确定，如 `apps/desktop/`）及打包脚本；不向桌面端引入转写、LLM、数据库或搜索逻辑。
-- [ ] **One change**：落地 macOS 菜单栏与 Windows 系统托盘入口、录制状态与活跃会议展示、一键手动启停（含可选 `title_hint` / `tags`）、`outbox` 队列查看与手动 flush、简易配置页（服务地址、Token、保留副本、自动检测、预录、切片、黑名单与折叠高级项）以及 macOS 权限引导 / Windows 告警承接。
-- [ ] **Visible result**：用户在 macOS 菜单栏点击即可完成服务配置、开关自动检测、启停录制与查看上传队列，不再依赖终端命令。
-- [ ] **Unit**：前端/壳层构建命令、类型检查与 Rust 绑定单测全绿；`cd apps/recorder && cargo test` 无回归。
-- [ ] **Live**：在 macOS 运行打包后的应用，走完完整真实链路。先打开配置页保存 `server_url` 与 `auth_token`，再重启应用确认配置回显，接着点击手动开始录制 10 秒并点击停止，观察 `outbox` 计数归零且本机 `apps/server` 收到会话，最后确认空闲后系统菜单栏紫灯熄灭。
-- [ ] **Perf**：指标为关闭配置窗后的常驻 RSS、菜单栏点击打开耗时与安装包体积；探针为静置 60 秒后用 `ps -o rss=` 采样并记录配置页冷开耗时，对照 #8 原型基线；失败红线为常驻 RSS 超过 #8 约定上限或超过基线 20%，或打开配置页耗时超过 500 ms。
-- [ ] **Review gate**：涉及直接面向用户的桌面交互，合入 `main` 前必须由操作者亲自验收界面与交互。
+- [x] **Depends on**：#7。
+- [x] **Files**：仅写入临时 scratch 原型目录与设计决策文档 `docs/desktop-gui-adr.md`（新增），不改正式生产源码。
+- [x] **One change**：按 `playbooks/prototype.md` 在隔离目录构建一次性可运行原型，对比 Tauri 2 同进程内嵌 `heard-recorder` 库与独立前端走本机 IPC 两种形态（以及窗口常驻 vs 按需销毁策略），输出带实测数据的架构决策文档（最终额外纳入并批准方案 D：`longbridge/nsh` 0.9.0 纯 Rust）。
+- [x] **Visible result**：操作者可基于真实包体、空载内存、菜单栏响应和 macOS TCC 权限行为数据拍板桌面壳与进程形态，不靠猜测定方案。
+- [x] **Unit**：无正式代码单测；核对原型依赖许可证清单全部属于 MIT / Apache-2.0 / BSD。
+- [x] **Live**：在 macOS 本机运行原型 `.app` 包，完成菜单栏弹窗打开与关闭、配置页渲染、触发一次模拟 TCC 权限检查，并附截图与终端日志交操作者审阅。
+- [x] **Perf**：指标为关闭配置窗口仅保留菜单栏托盘时的空载 RSS 与 `.app` 包体积；探针为在 macOS 启动原型后静置 30 秒执行 `ps -o rss=` 与 `du -sh`（对照 trunk 纯命令 `heard-recorder daemon` 空载 RSS 基线）；失败红线为托盘常驻空载 RSS 超过 120 MB 或无法给出实测数据。
+- [x] **Review gate**：操作者已批准方案 D（`longbridge/nsh` 0.9.0 纯 Rust），解锁 #9。
 
 ---
 
-### #12：统一 Pull 源底座与 `inbox/` 容器时间提取（父 Issue #5，Wave 3）
+### #3：双轨音频 Opus 编码压缩（Wave 2，已完成 PR #18）
 
-- [ ] **Depends on**：#11（顺序占 migration v6）。
-- [ ] **Files**：`apps/server/internal/db/migrations.go`（migration v6：`pull_sync_cursors`、`audio_assets` 的外部源标识列）、`apps/server/internal/db/pullsync.go`（新增）、`apps/server/internal/pullsync/adapter.go`（新增可插拔 Pull Source 接口与调度器）、`apps/server/internal/ingest/probe.go`（提取容器 `creation_time`）、`apps/server/internal/ingest/watcher.go`（子目录来源识别与文件名时间戳解析）、`contracts/ingest-meta.schema.json`（如需向后兼容扩展外部源字段）。
-- [ ] **One change**：定义可插拔 Pull Source Adapter 契约与游标持久化；增强 `inbox/` 监听支持按 `inbox/plaud/`、`inbox/anker/` 自动打标 `offline_bean` 并优先按文件名与容器 `creation_time` 还原真实录制时间 `started_at`。
-- [ ] **Visible result**：后续安克与 Plaud 适配器共享同一套增量游标、退避重试与双重幂等底座；直接把录音豆导出的 MP3 / M4A 扔进 `inbox/plaud/` 也能按真实录音时间与电脑双轨准确合并。
-- [ ] **Unit**：`cd apps/server && go test ./... -count=1` 全绿；单测覆盖游标推进与失败不丢游标、`creation_time` 提取、文件名时间戳正则解析、以及同时间段录音豆自动降为电脑双轨 `backup`。
-- [ ] **Live**：用 `ffmpeg` 生成带真实 `creation_time` 的 M4A 放入 `inbox/plaud/`，同时上传同时间段电脑双轨 WAV，验证系统合并为单个 `session`、电脑双轨为 `primary`、M4A 为 `backup` 且 `started_at` 与 `creation_time` 一致（而非文件落盘 `mtime`）。
-- [ ] **Perf**：指标为 `inbox/` 100 个文件轮询与 `ffprobe` 元数据提取的 CPU / RSS 开销；探针为批量放入 20 个音频测 `Watcher.PollOnce` 耗时与内存（对照 `main` `Watcher` 轮询基线）；失败红线为单个音频元数据探针超时超过 5 秒或进程峰值 RSS 超过 120 MB。
+- [x] **Depends on**：#7。
+- [x] **Files**：`apps/recorder/Cargo.toml`、`apps/recorder/Cargo.lock`、`apps/recorder/src/encoder.rs`（新增，纯 BSD-3-Clause `opus-pure` + Ogg 封装）、`apps/recorder/src/chunker.rs`、`apps/recorder/src/outbox.rs`、`apps/recorder/src/uploader.rs`、`apps/recorder/src/meta.rs`；服务端补充 `apps/server/internal/pipeline/audio_test.go` 与 `apps/server/internal/ingest/ingest_test.go`。
+- [x] **One change**：增加 48 kbps 立体声 Ogg Opus 编码路径（默认保留无损 WAV，可通过 `audio_codec` 切换为 `ogg_opus`），在封存进 `outbox/` 时后台异步流式编码生成 `audio.ogg` 与匹配 `contracts/ingest-meta.schema.json` 的 `meta.json`（`codec: "ogg_opus"`），保持 60 秒防断电切片与崩溃恢复语义不变。
+- [x] **Visible result**：1 小时双轨会议从约 690 MB 压至约 20 MB 上传至 `apps/server`，服务端可正常拆双轨转写并在 Web 管理台播放。
+- [x] **Unit**：`cd apps/recorder && cargo test` 与 `cd apps/server && go test ./... -count=1` 全绿；新增单测验证模拟 SIGKILL 崩溃恢复后仍能正确封存 `.ogg`、SHA-256 一致，且宽带双轨人声样本拆轨后对侧串音低于目标隔离阈值。
+- [x] **Live**：用真实双轨人声夹具跑完 `heard-recorder` 切片封存、流式上传到本机 `apps/server`、`ffmpeg` 拆出 `left.wav`/`right.wav`、以及在真实浏览器打开 Web 管理台 `<audio>` 播放与拖拽 Range 定位；通过谓词为拆轨后左右声道人声不串道、HTTP 206 播放正常、转写产出 `[我]` 与 `spk_0` 两条轨道。
+- [x] **Perf**：指标为 10 分钟双轨音频的封装产物字节数、封存转码耗时与峰值 RSS；探针为对同一段 10 分钟 48 kHz 立体声 WAV 跑 WAV 封存（trunk 基线约 115 MB）与 Ogg Opus 封存；失败红线为产物体积大于基线的 6%（超过 7 MB）、封存实时倍率慢于 5x（耗时超 120 秒）或峰值 RSS 超过 100 MB。
+
+---
+
+### #4：Windows 双轨内录与通信流自动降级（Wave 2，已完成 PR #16；待 Windows 真机实测）
+
+- [x] **Depends on**：#7（可与 #3、#8、#11 并行）。
+- [x] **Files**：`apps/recorder/Cargo.toml`、`apps/recorder/src/capture/mod.rs`、`apps/recorder/src/capture/windows_wasapi.rs`（新增）、`apps/recorder/src/capture/windows_fallback.rs`（新增）、`apps/recorder/src/detect/mod.rs`、`apps/recorder/src/detect/windows_procs.rs`（新增）、`apps/recorder/src/cli.rs`（补 Windows Named Pipe 控制面）、`apps/recorder/src/main.rs`。
+- [x] **One change**：基于 `wasapi` 实现 WASAPI Process Loopback 主采集与 `AudioCategory_Communications` 静音自动降级设备级 Loopback、5 秒极端冲突告警、严禁 `AUTOCONVERTPCM` 的本地麦采集、`pu64QPCPosition` 时钟对齐、`IAudioSessionManager2` 会议进程感知及 Windows 控制面。
+- [x] **Visible result**：Windows 10 22H2 / Windows 11 上免驱、免管理员、零弹窗产出与 macOS 相同契约的 `desktop_windows` 双轨录音并上传到 `apps/server`。
+- [x] **Unit**：Windows 交叉编译检查与 macOS `cargo test` 全绿；单测已覆盖降级状态机、5 秒极端冲突告警、Named Pipe 控录逻辑与 `pu64QPCPosition` 对齐。
+- [ ] **Live**（需 Windows 真机或虚拟机，待实机补齐）：在 Win10 22H2 / Win11 戴蓝牙耳机运行一次普通会议（验证 Process Loopback 正常录到双方人声）与一次 New Teams 桌面端通话（验证触发自动降级录到对方人声，无 `-82 dB` 麦衰减），并上传本机或远端 `apps/server` 拆轨成功。
+- [ ] **Perf**（需 Windows 真机，待实机补齐）：指标为 30 分钟连续录制的音频回调丢帧数、双轨时间漂移（ms）与进程 RSS；探针为 30 分钟连续双轨测试并分析首尾同步偏移；先在 macOS 记录同规格 0 丢帧参考线，Windows 失败红线为回调丢帧大于 0、30 分钟漂移超过 50 ms 或 RSS 超过 100 MB。
+
+---
+
+### #11：LLM 稀疏词级 Patch 错字校对与双层存储（父 Issue #6，Wave 2，已完成）
+
+- [x] **Depends on**：#10（顺序占 migration v5）。
+- [x] **Files**：`apps/server/internal/db/migrations.go`（migration v5：`transcript_segments.corrected_text`、`audio_assets.correction_done` 及更新 FTS5 触发器）、`apps/server/internal/db/pipeline.go`、`apps/server/internal/config/config.go`、`apps/server/internal/provider/types.go`、`apps/server/internal/provider/openai_llm.go`、`apps/server/internal/pipeline/correct.go`（新增纯函数补丁校验与应用）、`apps/server/internal/pipeline/worker.go`、`apps/server/internal/service/service.go`。
+- [x] **One change**：在 `transcribing` 与 `chunking` 之间增加可开关的 `correcting` 阶段，按 30 到 50 句窗口并发调用轻量 LLM 只返回稀疏词级替换 `{"edits": [{"seq", "from", "to"}]}`；程序严格校验 `from` 精确匹配原句后写入 `corrected_text`（永不修改原始 `text`），并让 FTS5、语义切块与纪要总结消费有效校对稿；保留断点 `correction_done` 防重试重复扣费。
+- [x] **Visible result**：错字在搜索、切块和纪要中被修正，原话与时间戳保持完好，且没出错的句子不消耗输出 Token。
+- [x] **Unit**：`cd apps/server && go test ./... -count=1` 全绿；纯函数单测覆盖合法词级替换、多处替换、幻觉 `from` 不匹配自动丢弃、整句大改拒收、FTS5 搜索命中校对后新词、以及 `correction_done=1` 重试跳过校对。
+- [x] **Live**：用含 5 处典型同音错字的模拟 40 句逐字稿跑通端到端流水线（本地 mock LLM 返回稀疏 Patch），验证 `heard search` 能搜到纠正后的专有名词、`get_transcript_page` 返回校对稿且数据库原始 `text` 一字未改。
+- [x] **Perf**：指标为 500 句（约 1 小时会议规模）纯函数补丁应用耗时与稀疏模式相对全文重写的输出 Token 比例；探针为对 500 句含 40 处错字的夹具执行基准测试（对照 `main` 流水线 `chunking` 耗时基线）；失败红线为本地补丁校验应用超过 10 ms、或 40 处错字的 Patch JSON 字符数超过原逐字稿字符数的 15%。
+
+---
+
+### #9：双端状态栏 / 托盘与简易配置界面实现（父 Issue #2，Wave 3，Review-gated，已完成 PR #19；Windows 真机待实测）
+
+- [x] **Depends on**：#7、#8（操作者批准后）。
+- [x] **Files**：新建桌面壳目录 `apps/desktop/` 及 macOS / Windows 打包脚本；同步在 `apps/recorder` 抽取可复用 `RecorderRuntime` / `RecorderRuntimeHandle`，不向桌面端引入转写、LLM、数据库或搜索逻辑。
+- [x] **One change**：落地 macOS 菜单栏与 Windows 系统托盘入口、录制状态与活跃会议展示、一键手动启停（含可选 `title_hint` / `tags`）、`outbox` 队列查看与手动 flush、简易配置页（服务地址、Token、保留副本、自动检测、预录、切片、黑名单与折叠高级项）以及 macOS 权限引导 / Windows 告警承接。
+- [x] **Visible result**：用户在 macOS 菜单栏点击即可完成服务配置、开关自动检测、启停录制与查看上传队列，不再依赖终端命令。
+- [x] **Unit**：`cd apps/desktop && cargo clippy / cargo test`、Windows 交叉编译检查与 `cd apps/recorder && cargo test` 全部通过。
+- [x] **Live**：macOS 打包 `Heard.app` 已走完配置保存回显、手动启停录制、上传入库与紫灯熄灭验收（Windows 便携包真机运行待实机补测）。
+- [x] **Perf**：macOS 常驻 RSS、配置页冷开耗时与安装包体积已对照 #8 基线验收通过。
+- [x] **Review gate**：已由操作者验收并合入 `main`（PR #19，父 Issue #2 已关闭）。
+
+---
+
+### #12：统一 Pull 源底座与 `inbox/` 容器时间提取（父 Issue #5，Wave 3，已完成 PR #17）
+
+- [x] **Depends on**：#11（顺序占 migration v6）。
+- [x] **Files**：`apps/server/internal/db/migrations.go`（migration v6：`pull_sync_cursors`、`audio_assets` 的外部源标识列）、`apps/server/internal/db/pullsync.go`（新增）、`apps/server/internal/pullsync/adapter.go`（新增可插拔 Pull Source 接口与调度器）、`apps/server/internal/ingest/probe.go`（提取容器 `creation_time`）、`apps/server/internal/ingest/watcher.go`（子目录来源识别与文件名时间戳解析）、`contracts/ingest-meta.schema.json`（向后兼容扩展外部源字段）。
+- [x] **One change**：定义可插拔 Pull Source Adapter 契约与游标持久化；增强 `inbox/` 监听支持按 `inbox/plaud/`、`inbox/anker/` 自动打标 `offline_bean` 并优先按文件名与容器 `creation_time` 还原真实录制时间 `started_at`。
+- [x] **Visible result**：后续安克与 Plaud 适配器共享同一套增量游标、退避重试与双重幂等底座；直接把录音豆导出的 MP3 / M4A 扔进 `inbox/plaud/` 也能按真实录音时间与电脑双轨准确合并。
+- [x] **Unit**：`cd apps/server && go test ./... -count=1` 全绿；单测覆盖游标推进与失败不丢游标、`creation_time` 提取、文件名时间戳正则解析、以及同时间段录音豆自动降为电脑双轨 `backup`。
+- [x] **Live**：用 `ffmpeg` 生成带真实 `creation_time` 的 M4A 放入 `inbox/plaud/`，同时上传同时间段电脑双轨 WAV，验证系统合并为单个 `session`、电脑双轨为 `primary`、M4A 为 `backup` 且 `started_at` 与 `creation_time` 一致（而非文件落盘 `mtime`）。
+- [x] **Perf**：指标为 `inbox/` 100 个文件轮询与 `ffprobe` 元数据提取的 CPU / RSS 开销；探针为批量放入 20 个音频测 `Watcher.PollOnce` 耗时与内存（对照 `main` `Watcher` 轮询基线）；失败红线为单个音频元数据探针超时超过 5 秒或进程峰值 RSS 超过 120 MB。
 
 ---
 
@@ -212,6 +214,6 @@ flowchart LR
 
 ---
 
-## 5. 执行启动条件
+## 5. 剩余推进入口
 
-执行顺序已按最快 5 波次锁定，启动后立即从 Wave 0 文档收口推进到 Wave 1（并行 #7 与 #10），仅在 Review-gated 节点停下等你验收。等你下令“开工”即开始执行。
+Wave 0 ~ Wave 3 已全部收口至 `main`（`906d248`）。后续推进 Wave 4 时，先补齐 #13（`lark-cli` 妙记 JSON 样本）或 #14（Plaud 区域账号实测与部署形态确认）的前置条件即可并行启动；Windows 真机就绪后可补跑 #4 与 #9 的 Live / Perf 验收项。

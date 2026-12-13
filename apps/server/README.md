@@ -4,13 +4,20 @@
 
 ## 核心能力
 
-1. **统一收件箱 (`ingest`)**：`POST /api/v1/ingest/upload`（Bearer Token 鉴权 + SHA-256 幂等去重 + `ingest-meta.schema.json` 严格校验）与 `inbox/` 目录监听。
-2. **云端处理流水线 (`pipeline`)**：跨设备时间轴合并（双轨为主轨、单轨为备份轨）、`ffmpeg` 左右声道拆分、云端中文 ASR、语义切块与 Embedding、说话人统计与 LLM 纪要/待审草稿生成。
-3. **存储与混合检索 (`db` / `search` / `service`)**：纯 Go SQLite（`modernc.org/sqlite`，零 CGO）+ FTS5 中文全文检索 + 进程内余弦语义检索。
+1. **统一收件箱与可插拔拉取底座 (`ingest` / `pullsync`)**：
+   - `POST /api/v1/ingest/upload`（Bearer Token 鉴权 + SHA-256 幂等去重 + `ingest-meta.schema.json` 严格校验）
+   - `inbox/` 目录监听：支持 `inbox/plaud/`、`inbox/anker/` 子目录自动标为 `offline_bean`，并优先从音频容器 `creation_time` 与文件名提取真实录制时间 `started_at`
+   - 可插拔 `internal/pullsync` 调度与 `pull_sync_cursors` 游标底座（migration v6，支持外部 ID + SHA-256 双重去重；安克 #13 与 Plaud #14 具体适配器待接入）
+2. **云端处理流水线与错字治理 (`pipeline`)**：
+   - 跨设备时间轴合并（双轨为主轨、单轨为备份轨）、`ffmpeg` 左右声道拆分（兼容 WAV 与双轨 Ogg Opus）
+   - **个人热词表 ASR 引导**：维护人名/专有名词热词（CLI / `GET|POST|DELETE /api/v1/hotwords`），自动透传 OpenAI `prompt` 与 Deepgram `keyterm`
+   - **可选 LLM 稀疏词级 Patch 错字校对**：开启 `HEARD_CORRECTION_ENABLED=true` 后，按窗口仅输出词级替换补丁并校验原句匹配，写入 `corrected_text`（永不修改原始 `text`），由 FTS5、切块与纪要消费
+   - 语义切块与 Embedding、说话人统计与 LLM 纪要/待审草稿生成
+3. **存储与混合检索 (`db` / `search` / `service`)**：纯 Go SQLite（`modernc.org/sqlite`，零 CGO，当前 schema v6）+ FTS5 中文全文检索 + 进程内余弦语义检索。
 4. **开放接入与极薄 Web 管理台 (`mcp` / `cli` / `web`)**：
    - MCP Server（`heard mcp stdio` 与 `POST /mcp` Streamable HTTP），工具契约见 [contracts/mcp-tools.md](../../contracts/mcp-tools.md)
    - `heard` CLI（支持 `--json`）
-   - 内嵌 `embed.FS` 极薄 Web UI（`GET /`，纯离线零外部 CDN）：统计看板、会话与原声回听（HTTP Range 拖拽定位）、草稿审阅（批准/拒绝）、拖拽手动上传音频。
+   - 内嵌 `embed.FS` 极薄 Web UI（`GET /`，纯离线零外部 CDN）：统计看板、会话与原声回听（HTTP Range 拖拽定位，自动识别浏览器 Ogg Opus 兼容性）、草稿审阅（批准/拒绝）、拖拽手动上传音频。
 
 ## 本地运行
 
@@ -28,6 +35,8 @@ go run ./cmd/heard serve --listen 127.0.0.1:8080 --data-dir ./data
 HEARD_DATA_DIR=./data go run ./cmd/heard stats --period week --json
 HEARD_DATA_DIR=./data go run ./cmd/heard search --query "报价方案" --json
 HEARD_DATA_DIR=./data go run ./cmd/heard drafts list --status pending_review --json
+HEARD_DATA_DIR=./data go run ./cmd/heard hotwords add "张伟" "Deepgram" "CoreAudio"
+HEARD_DATA_DIR=./data go run ./cmd/heard hotwords list --json
 HEARD_DATA_DIR=./data go run ./cmd/heard mcp stdio
 ```
 
@@ -53,4 +62,4 @@ export HEARD_AUTH_TOKEN="replace-with-strong-secret"
 docker compose up -d --build
 ```
 
-建议在 VPS 上使用 Caddy / Nginx 反代到 `127.0.0.1:8080` 并启用 HTTPS（反代透传 `X-Forwarded-Proto: https` 后，原声播放 Cookie 会自动附带 `Secure` 标志）。需要开启云端转写/向量/纪要流水线时，取消 `docker-compose.yml` 中对应 `HEARD_ASR_*`、`HEARD_EMBEDDING_*`、`HEARD_LLM_*` 环境变量注释即可。
+建议在 VPS 上使用 Caddy / Nginx 反代到 `127.0.0.1:8080` 并启用 HTTPS（反代透传 `X-Forwarded-Proto: https` 后，原声播放 Cookie 会自动附带 `Secure` 标志）。需要开启云端转写/向量/纪要流水线时，取消 `docker-compose.yml` 中对应 `HEARD_ASR_*`、`HEARD_EMBEDDING_*`、`HEARD_LLM_*` 环境变量注释即可；如需开启 LLM 稀疏词级错字校对，追加 `HEARD_CORRECTION_ENABLED=true`（默认复用 `HEARD_LLM_*`，也可单独配置 `HEARD_LLM_CORRECT_BASE_URL` / `HEARD_LLM_CORRECT_API_KEY` / `HEARD_LLM_CORRECT_MODEL`）。
