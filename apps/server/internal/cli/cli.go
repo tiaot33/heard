@@ -12,17 +12,20 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/config"
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
 	"github.com/tiaot33/heard/apps/server/internal/mcp"
 	"github.com/tiaot33/heard/apps/server/internal/provider"
+	"github.com/tiaot33/heard/apps/server/internal/pullsync"
 	"github.com/tiaot33/heard/apps/server/internal/service"
 )
 
-const UsageText = "usage: heard <serve|mcp|search|sessions|overview|transcript|stats|ingest|job|propose-edit|drafts|hotwords> [flags]"
+const UsageText = "usage: heard <serve|mcp|search|sessions|overview|transcript|stats|ingest|job|propose-edit|drafts|hotwords|plaud> [flags]"
 
 type IO struct {
 	Getenv func(string) string
@@ -135,6 +138,8 @@ func Run(ctx context.Context, args []string, stdio IO) error {
 		return runDrafts(ctx, args[1:], stdio)
 	case "hotwords":
 		return runHotwords(ctx, args[1:], stdio)
+	case "plaud":
+		return runPlaud(ctx, args[1:], stdio)
 	default:
 		return fmt.Errorf("unknown subcommand %q (%s)", args[0], UsageText)
 	}
@@ -650,6 +655,172 @@ func runHotwords(ctx context.Context, args []string, stdio IO) error {
 		}
 		if _, err := fmt.Fprintf(stdio.Stdout, "deleted=%d total=%d\n", out.Deleted, out.Total); err != nil {
 			return fmt.Errorf("write hotwords output: %w", err)
+		}
+		return nil
+	}
+	return nil
+}
+
+func runPlaud(ctx context.Context, args []string, stdio IO) error {
+	if len(args) == 0 {
+		return errors.New("usage: heard plaud <import-token|status|sync> [flags]")
+	}
+	action := args[0]
+	fs := flag.NewFlagSet("plaud "+action, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	lf := bindLocalFlags(fs, stdio.Getenv, false)
+
+	var (
+		fromPath     string
+		tokenFile    string
+		apiBase      string
+		readAPIBase  string
+		refreshURL   string
+		clientID     string
+		maxFileBytes int64
+		asJSON       bool
+	)
+	envTokenFile := strings.TrimSpace(stdio.Getenv("HEARD_PLAUD_TOKEN_FILE"))
+	fs.StringVar(&tokenFile, "token-file", envTokenFile, "Path to managed Plaud token JSON file (default <data-dir>/plaud-tokens.json)")
+	fs.StringVar(&clientID, "client-id", strings.TrimSpace(stdio.Getenv("HEARD_PLAUD_CLIENT_ID")), "Optional Plaud OAuth2 client_id")
+	fs.BoolVar(&asJSON, "json", false, "Output JSON")
+
+	switch action {
+	case "import-token":
+		fs.StringVar(&fromPath, "from", "", "Source Plaud token file (default ~/.plaud/tokens-identity.json or ~/.plaud/tokens.json)")
+	case "status":
+	case "sync":
+		defaultMaxBytes := config.DefaultPlaudMaxFileBytes
+		if raw := strings.TrimSpace(stdio.Getenv("HEARD_PLAUD_MAX_FILE_BYTES")); raw != "" {
+			n, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				return fmt.Errorf("invalid HEARD_PLAUD_MAX_FILE_BYTES %q: %w", raw, err)
+			}
+			defaultMaxBytes = n
+		}
+		fs.StringVar(&apiBase, "api-base", cmp.Or(strings.TrimSpace(stdio.Getenv("HEARD_PLAUD_API_BASE")), config.DefaultPlaudAPIBaseURL), "Plaud Developer API base URL")
+		fs.StringVar(&readAPIBase, "read-api-base", strings.TrimSpace(stdio.Getenv("HEARD_PLAUD_READ_API_BASE")), "Optional Plaud V2 read API base URL override")
+		fs.StringVar(&refreshURL, "refresh-url", strings.TrimSpace(stdio.Getenv("HEARD_PLAUD_REFRESH_URL")), "Optional Plaud OAuth token refresh URL override")
+		fs.Int64Var(&maxFileBytes, "max-file-bytes", defaultMaxBytes, "Maximum Plaud audio file size in bytes")
+	default:
+		return fmt.Errorf("unknown plaud action %q (expected import-token, status, or sync)", action)
+	}
+
+	if err := parseFlagsNoPositionals(fs, args[1:]); err != nil {
+		return err
+	}
+
+	dataDir := strings.TrimSpace(lf.dataDir)
+	if dataDir == "" {
+		return errors.New("data-dir must not be empty")
+	}
+	if strings.TrimSpace(tokenFile) == "" {
+		tokenFile = filepath.Join(dataDir, "plaud-tokens.json")
+	}
+
+	switch action {
+	case "import-token":
+		if strings.TrimSpace(fromPath) == "" {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return fmt.Errorf("resolve home directory for default --from path: %w", err)
+			}
+			fromPath = pullsync.DefaultPlaudCLITokenPath(home)
+		}
+		summary, err := pullsync.ImportPlaudTokenFile(fromPath, tokenFile, clientID)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return writeJSONOutput(stdio.Stdout, summary)
+		}
+		if _, err := fmt.Fprintf(stdio.Stdout, "imported token_file=%s mode=%s permissions=%s refresh=%v expires_at=%s\n",
+			summary.TokenFile, cmp.Or(summary.AuthMode, "unknown"), summary.Permissions, summary.HasRefreshToken, cmp.Or(summary.ExpiresAt, "unknown")); err != nil {
+			return fmt.Errorf("write plaud import output: %w", err)
+		}
+		return nil
+
+	case "status":
+		tokenSummary, err := pullsync.InspectPlaudTokenFile(tokenFile, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+		if err != nil {
+			return fmt.Errorf("open database: %w", err)
+		}
+		defer store.Close()
+
+		cur, hasCursor, err := store.GetPullSyncCursor(ctx, pullsync.PlaudSourceName)
+		if err != nil {
+			return fmt.Errorf("load plaud sync cursor: %w", err)
+		}
+		out := struct {
+			Token  pullsync.PlaudTokenSummary `json:"token"`
+			Cursor *db.PullSyncCursor         `json:"cursor,omitempty"`
+		}{
+			Token: tokenSummary,
+		}
+		if hasCursor {
+			out.Cursor = &cur
+		}
+		if asJSON {
+			return writeJSONOutput(stdio.Stdout, out)
+		}
+		if _, err := fmt.Fprintf(stdio.Stdout, "token_present=%v mode=%s permissions=%s expired=%v refresh=%v\n",
+			tokenSummary.Present, cmp.Or(tokenSummary.AuthMode, "none"), cmp.Or(tokenSummary.Permissions, "none"), tokenSummary.Expired, tokenSummary.HasRefreshToken); err != nil {
+			return fmt.Errorf("write plaud status output: %w", err)
+		}
+		if hasCursor {
+			if _, err := fmt.Fprintf(stdio.Stdout, "cursor=%s last_synced_at=%s last_error=%s\n",
+				cmp.Or(cur.Cursor, "(empty)"), cmp.Or(cur.LastSyncedAt, "(never)"), cmp.Or(cur.LastError, "(none)")); err != nil {
+				return fmt.Errorf("write plaud cursor output: %w", err)
+			}
+		}
+		return nil
+
+	case "sync":
+		store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+		if err != nil {
+			return fmt.Errorf("open database: %w", err)
+		}
+		defer store.Close()
+
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		ingestSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger)
+		if err != nil {
+			return fmt.Errorf("init ingest service: %w", err)
+		}
+		runner, err := pullsync.NewRunner(pullsync.RunnerConfig{
+			Store:  store,
+			Ingest: ingestSvc,
+			Logger: logger,
+		})
+		if err != nil {
+			return fmt.Errorf("init pullsync runner: %w", err)
+		}
+		adapter, err := pullsync.NewPlaudAdapter(pullsync.PlaudAdapterConfig{
+			APIBaseURL:     apiBase,
+			ReadAPIBaseURL: readAPIBase,
+			RefreshURL:     refreshURL,
+			TokenFile:      tokenFile,
+			ClientID:       clientID,
+			MaxFileBytes:   maxFileBytes,
+		})
+		if err != nil {
+			return err
+		}
+
+		stats, err := runner.SyncOnce(ctx, adapter)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return writeJSONOutput(stdio.Stdout, stats)
+		}
+		if _, err := fmt.Fprintf(stdio.Stdout, "source=%s pages=%d ingested=%d skipped=%d cursor=%s\n",
+			stats.SourceName, stats.Pages, stats.Ingested, stats.Skipped, cmp.Or(stats.Cursor, "(empty)")); err != nil {
+			return fmt.Errorf("write plaud sync output: %w", err)
 		}
 		return nil
 	}

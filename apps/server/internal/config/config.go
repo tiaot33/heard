@@ -24,6 +24,10 @@ const (
 	MinPipelineLeaseTTL         = 10 * time.Millisecond
 	DefaultPipelinePollInterval = 2 * time.Second
 	DefaultFFmpegBin            = "ffmpeg"
+
+	DefaultPlaudAPIBaseURL   = "https://platform.plaud.ai/developer/api"
+	DefaultPlaudPollInterval = 5 * time.Minute
+	DefaultPlaudMaxFileBytes = int64(512 << 20)
 )
 
 type Config struct {
@@ -53,6 +57,15 @@ type Config struct {
 	PipelineLeaseTTL     time.Duration
 	PipelinePollInterval time.Duration
 	FFmpegBin            string
+
+	PlaudEnabled        bool
+	PlaudAPIBaseURL     string
+	PlaudReadAPIBaseURL string
+	PlaudRefreshURL     string
+	PlaudTokenFile      string
+	PlaudClientID       string
+	PlaudPollInterval   time.Duration
+	PlaudMaxFileBytes   int64
 }
 
 func (c Config) DBPath() string {
@@ -61,6 +74,10 @@ func (c Config) DBPath() string {
 
 func (c Config) ArchiveDir() string {
 	return filepath.Join(c.DataDir, "archive")
+}
+
+func (c Config) DefaultPlaudTokenFile() string {
+	return filepath.Join(c.DataDir, "plaud-tokens.json")
 }
 
 func (c Config) PipelineEnabled() bool {
@@ -186,6 +203,31 @@ func (c Config) Validate() error {
 		errs = append(errs, errors.New("HEARD_FFMPEG_BIN must not be empty"))
 	}
 
+	if c.PlaudPollInterval <= 0 {
+		errs = append(errs, errors.New("HEARD_PLAUD_POLL_INTERVAL must be positive"))
+	}
+	if c.PlaudMaxFileBytes <= 0 || c.PlaudMaxFileBytes > DefaultPlaudMaxFileBytes {
+		errs = append(errs, fmt.Errorf("HEARD_PLAUD_MAX_FILE_BYTES must be between 1 and %d", DefaultPlaudMaxFileBytes))
+	}
+	if c.PlaudEnabled {
+		if err := validateHTTPURL("HEARD_PLAUD_API_BASE", c.PlaudAPIBaseURL); err != nil {
+			errs = append(errs, err)
+		}
+		if strings.TrimSpace(c.PlaudReadAPIBaseURL) != "" {
+			if err := validateHTTPURL("HEARD_PLAUD_READ_API_BASE", c.PlaudReadAPIBaseURL); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if strings.TrimSpace(c.PlaudRefreshURL) != "" {
+			if err := validateHTTPURL("HEARD_PLAUD_REFRESH_URL", c.PlaudRefreshURL); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if strings.TrimSpace(c.PlaudTokenFile) == "" {
+			errs = append(errs, errors.New("HEARD_PLAUD_TOKEN_FILE must not be empty when HEARD_PLAUD_ENABLED is true"))
+		}
+	}
+
 	return errors.Join(errs...)
 }
 
@@ -276,6 +318,12 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		PipelineLeaseTTL:     DefaultPipelineLeaseTTL,
 		PipelinePollInterval: DefaultPipelinePollInterval,
 		FFmpegBin:            cmp.Or(strings.TrimSpace(getenv("HEARD_FFMPEG_BIN")), DefaultFFmpegBin),
+		PlaudAPIBaseURL:      cmp.Or(strings.TrimSpace(getenv("HEARD_PLAUD_API_BASE")), DefaultPlaudAPIBaseURL),
+		PlaudReadAPIBaseURL:  strings.TrimSpace(getenv("HEARD_PLAUD_READ_API_BASE")),
+		PlaudRefreshURL:      strings.TrimSpace(getenv("HEARD_PLAUD_REFRESH_URL")),
+		PlaudClientID:        strings.TrimSpace(getenv("HEARD_PLAUD_CLIENT_ID")),
+		PlaudPollInterval:    DefaultPlaudPollInterval,
+		PlaudMaxFileBytes:    DefaultPlaudMaxFileBytes,
 	}
 
 	if raw := strings.TrimSpace(getenv("HEARD_INBOX_POLL_INTERVAL")); raw != "" {
@@ -326,7 +374,32 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		cfg.PipelinePollInterval = d
 	}
 
+	if raw := strings.TrimSpace(getenv("HEARD_PLAUD_ENABLED")); raw != "" {
+		b, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid HEARD_PLAUD_ENABLED %q: %w", raw, err)
+		}
+		cfg.PlaudEnabled = b
+	}
+
+	if raw := strings.TrimSpace(getenv("HEARD_PLAUD_POLL_INTERVAL")); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid HEARD_PLAUD_POLL_INTERVAL %q: %w", raw, err)
+		}
+		cfg.PlaudPollInterval = d
+	}
+
+	if raw := strings.TrimSpace(getenv("HEARD_PLAUD_MAX_FILE_BYTES")); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid HEARD_PLAUD_MAX_FILE_BYTES %q: %w", raw, err)
+		}
+		cfg.PlaudMaxFileBytes = n
+	}
+
 	envInboxDir := strings.TrimSpace(getenv("HEARD_INBOX_DIR"))
+	envPlaudTokenFile := strings.TrimSpace(getenv("HEARD_PLAUD_TOKEN_FILE"))
 
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -355,6 +428,14 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	fs.DurationVar(&cfg.PipelineLeaseTTL, "pipeline-lease-ttl", cfg.PipelineLeaseTTL, "Lease TTL for claimed pipeline jobs")
 	fs.DurationVar(&cfg.PipelinePollInterval, "pipeline-poll-interval", cfg.PipelinePollInterval, "Pipeline job polling interval")
 	fs.StringVar(&cfg.FFmpegBin, "ffmpeg-bin", cfg.FFmpegBin, "Path to ffmpeg binary")
+	fs.BoolVar(&cfg.PlaudEnabled, "plaud-enabled", cfg.PlaudEnabled, "Enable Plaud V2 incremental pull sync")
+	fs.StringVar(&cfg.PlaudAPIBaseURL, "plaud-api-base", cfg.PlaudAPIBaseURL, "Plaud Developer API base URL")
+	fs.StringVar(&cfg.PlaudReadAPIBaseURL, "plaud-read-api-base", cfg.PlaudReadAPIBaseURL, "Optional Plaud V2 read API base URL override")
+	fs.StringVar(&cfg.PlaudRefreshURL, "plaud-refresh-url", cfg.PlaudRefreshURL, "Optional Plaud OAuth token refresh URL override")
+	fs.StringVar(&cfg.PlaudTokenFile, "plaud-token-file", envPlaudTokenFile, "Path to Plaud OAuth token JSON file (0600)")
+	fs.StringVar(&cfg.PlaudClientID, "plaud-client-id", cfg.PlaudClientID, "Optional Plaud OAuth2 client_id for headless token refresh")
+	fs.DurationVar(&cfg.PlaudPollInterval, "plaud-poll-interval", cfg.PlaudPollInterval, "Plaud pull sync polling interval")
+	fs.Int64Var(&cfg.PlaudMaxFileBytes, "plaud-max-file-bytes", cfg.PlaudMaxFileBytes, "Maximum Plaud audio file size in bytes (up to 512 MiB)")
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, fmt.Errorf("parse flags: %w", err)
@@ -370,6 +451,9 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	cfg.CorrectionModel = cfg.EffectiveCorrectionModel()
 	if strings.TrimSpace(cfg.InboxDir) == "" {
 		cfg.InboxDir = filepath.Join(cfg.DataDir, "inbox")
+	}
+	if strings.TrimSpace(cfg.PlaudTokenFile) == "" {
+		cfg.PlaudTokenFile = cfg.DefaultPlaudTokenFile()
 	}
 
 	if err := cfg.Validate(); err != nil {
