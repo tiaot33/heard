@@ -286,7 +286,7 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 				r.recordError(ctx, sourceName, version, sanitized)
 				return stats, fmt.Errorf("ingest %s/%s: %s", safeSource, safeID, sanitized)
 			}
-			if res.Deduplicated && seen {
+			if res.Status == db.PullSyncItemStatusDeleted || (res.Deduplicated && seen) {
 				stats.Skipped++
 			} else {
 				stats.Ingested++

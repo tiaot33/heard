@@ -305,6 +305,17 @@ func removeConfinedArchiveFile(archiveDir, storagePath string) (bool, error) {
 		return false, errUnsafeArchivePath
 	}
 
+	lstatInfo, err := os.Lstat(cleanArchive)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, errUnsafeArchivePath
+	}
+	if lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.IsDir() {
+		return false, errUnsafeArchivePath
+	}
+
 	parentRoot, err := os.OpenRoot(parentDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -321,7 +332,7 @@ func removeConfinedArchiveFile(archiveDir, storagePath string) (bool, error) {
 		}
 		return false, errUnsafeArchivePath
 	}
-	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() || !os.SameFile(lstatInfo, dirInfo) {
 		return false, errUnsafeArchivePath
 	}
 
@@ -333,6 +344,14 @@ func removeConfinedArchiveFile(archiveDir, storagePath string) (bool, error) {
 		return false, errUnsafeArchivePath
 	}
 	defer root.Close()
+
+	rootInfo, err := root.Stat(".")
+	if err != nil {
+		return false, errUnsafeArchivePath
+	}
+	if !rootInfo.IsDir() || !os.SameFile(lstatInfo, rootInfo) {
+		return false, errUnsafeArchivePath
+	}
 
 	var (
 		prefix   string

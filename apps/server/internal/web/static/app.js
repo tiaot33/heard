@@ -77,6 +77,7 @@
     searchResults: [],
     selectedSessionId: "",
     selectedSessionDetail: null,
+    detailLoadingSessionId: "",
     selectedAudioAssets: [],
     selectedAssetId: "",
     pendingSeek: null,
@@ -326,6 +327,7 @@
     state.searchResults = [];
     state.selectedSessionId = "";
     state.selectedSessionDetail = null;
+    state.detailLoadingSessionId = "";
     state.pendingSessionTarget = null;
     state.pendingDeleteSessionId = "";
     state.pendingDeleteSessionTitle = "";
@@ -344,14 +346,31 @@
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     sessionStorage.removeItem(AUDIO_SESSION_ID_KEY);
     resetAudioPlayer();
-    $("detail-edit-form").classList.add("hidden");
-    $("detail-delete-confirm").classList.add("hidden");
+    clearVisibleSessionDetail();
     $("plaud-token-input").value = "";
     $("plaud-token-file").value = "";
     $("hotwords-input").value = "";
-    $("session-detail-content").classList.add("hidden");
-    $("session-detail-empty").classList.remove("hidden");
     setConnectedUI(false);
+  }
+
+  const DEFAULT_DETAIL_EMPTY_TEXT = "选择左侧一条会话查看纪要、说话人分布、逐字稿与原声回听。";
+
+  function clearVisibleSessionDetail(placeholderText = DEFAULT_DETAIL_EMPTY_TEXT) {
+    $("detail-edit-form").classList.add("hidden");
+    $("detail-delete-confirm").classList.add("hidden");
+    $("detail-title").textContent = "";
+    $("detail-meta").replaceChildren();
+    $("detail-tags").replaceChildren();
+    $("detail-summary").textContent = "";
+    $("detail-conclusions").replaceChildren();
+    $("detail-actions").replaceChildren();
+    $("detail-speakers").replaceChildren();
+    $("detail-transcript").replaceChildren();
+    $("transcript-page-info").textContent = "";
+    $("session-detail-content").classList.add("hidden");
+    const emptyBox = $("session-detail-empty");
+    emptyBox.textContent = placeholderText;
+    emptyBox.classList.remove("hidden");
   }
 
   function resetAudioPlayer() {
@@ -754,9 +773,9 @@
       });
       return;
     }
-    // Detail fetch for this same session is already in flight: update the
-    // pending jump target instead of touching the previous session's audio.
-    if (state.selectedSessionId === sessionId) {
+    // Detail fetch for this same session is actively in flight: coalesce clicks
+    // onto the latest jump target without touching previous session audio.
+    if (state.detailLoadingSessionId === sessionId) {
       state.pendingSessionTarget = {
         sessionId,
         fromMs: targetMs,
@@ -792,6 +811,7 @@
     if (switchingSession) {
       state.selectedSessionDetail = null;
       resetAudioPlayer();
+      clearVisibleSessionDetail("加载会话详情中...");
     }
 
     state.selectedSessionId = sessionId;
@@ -819,6 +839,7 @@
     renderSessionList();
     showAlert("");
     const seq = ++state.detailReqSeq;
+    state.detailLoadingSessionId = sessionId;
     state.transcriptReqSeq += 1;
     try {
       const detail = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
@@ -846,7 +867,12 @@
     } catch (err) {
       if (seq !== state.detailReqSeq || !state.token || state.selectedSessionId !== sessionId) return;
       state.pendingSessionTarget = null;
+      clearVisibleSessionDetail("加载会话详情失败，点击会话可重试。");
       showAlert(`加载会话详情失败：${err.message}`);
+    } finally {
+      if (seq === state.detailReqSeq) {
+        state.detailLoadingSessionId = "";
+      }
     }
   }
 

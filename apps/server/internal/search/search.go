@@ -362,10 +362,71 @@ func (s *Searcher) searchSemantic(ctx context.Context, rawQuery string, f compil
 			}
 			h = narrowed
 		}
+		if h.SegmentSeq == nil {
+			seq, ok, err := s.resolveSemanticHitSegmentSeq(ctx, h)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				h.SegmentSeq = new(seq)
+			}
+		}
 		hits[i] = h
 	}
 	sortHitsByExactScore(hits)
 	return hits, nil
+}
+
+func (s *Searcher) resolveSemanticHitSegmentSeq(ctx context.Context, h Hit) (int, bool, error) {
+	rows, err := s.store.Reader().QueryContext(ctx, `
+		SELECT seq, start_ms, end_ms, speaker_label
+		FROM transcript_segments
+		WHERE session_id = ?
+		  AND start_ms <= ?
+		  AND end_ms >= ?
+		ORDER BY seq ASC, id ASC
+	`, h.SessionID, h.EndMs, h.StartMs)
+	if err != nil {
+		return 0, false, fmt.Errorf("resolve semantic hit segment seq: %w", err)
+	}
+	defer rows.Close()
+
+	var (
+		bestSeq  int
+		bestRank int
+	)
+	for rows.Next() {
+		var (
+			segSeq   int
+			sMs, eMs int64
+			lbl      string
+		)
+		if err := rows.Scan(&segSeq, &sMs, &eMs, &lbl); err != nil {
+			return 0, false, fmt.Errorf("scan semantic hit segment seq: %w", err)
+		}
+		if !rangesOverlap(h.StartMs, h.EndMs, sMs, eMs) {
+			continue
+		}
+		rank := 1
+		sameSpeaker := h.SpeakerLabel != "" && lbl == h.SpeakerLabel
+		sameStart := sMs == h.StartMs
+		switch {
+		case sameSpeaker && sameStart:
+			return segSeq, true, nil
+		case sameSpeaker:
+			rank = 3
+		case sameStart:
+			rank = 2
+		}
+		if rank > bestRank {
+			bestRank = rank
+			bestSeq = segSeq
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, false, fmt.Errorf("iterate semantic hit segment seq: %w", err)
+	}
+	return bestSeq, bestRank > 0, nil
 }
 
 type scoredChunkDetail struct {

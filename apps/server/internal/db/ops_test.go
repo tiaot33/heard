@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"path/filepath"
@@ -175,5 +176,47 @@ func TestDeleteSessionExclusivePathsAndFTSConsistency(t *testing.T) {
 		INSERT INTO transcript_segments_fts(transcript_segments_fts) VALUES('integrity-check')
 	`); err != nil {
 		t.Fatalf("FTS5 integrity-check failed after session deletion: %v", err)
+	}
+}
+
+func TestRemoveUnreferencedArchivePathDetachesCallerCancel(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "ops_cancel.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	callerCtx, cancelCaller := context.WithCancel(ctx)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	writerDone := make(chan struct{})
+
+	go func() {
+		<-entered
+		cancelCaller()
+		// A competing WriteTx must remain blocked until removeFn finishes,
+		// proving the detached tx keeps holding SQLite's write lock despite caller cancel.
+		_ = store.WriteTx(ctx, func(tx *sql.Tx) error { return nil })
+		close(writerDone)
+	}()
+
+	removed, err := store.RemoveUnreferencedArchivePath(callerCtx, "archive/2026/12/orphan.wav", func() (bool, error) {
+		close(entered)
+		// Give the goroutine time to cancel callerCtx and attempt WriteTx.
+		select {
+		case <-writerDone:
+			t.Error("concurrent WriteTx acquired lock before removeFn finished after caller cancel")
+		case <-time.After(80 * time.Millisecond):
+		}
+		close(release)
+		return true, nil
+	})
+	<-writerDone
+	if err != nil {
+		t.Fatalf("RemoveUnreferencedArchivePath with canceled caller ctx failed: %v", err)
+	}
+	if !removed {
+		t.Fatalf("expected removed=true, got false")
 	}
 }

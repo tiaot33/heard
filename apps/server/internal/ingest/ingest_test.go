@@ -521,3 +521,58 @@ func TestInboxWatcher_AutoMetaSidecarIgnoreAndFailed(t *testing.T) {
 		}
 	}
 }
+
+func TestIngestSkipsUserDeletedPullSyncItem(t *testing.T) {
+	ctx := t.Context()
+	store, svc, dataDir := newTestEnv(t)
+
+	if err := store.RecordPullSyncItem(ctx, db.PullSyncItem{
+		SourceName: "plaud",
+		ExternalID: "ext-deleted-in-flight",
+		Status:     db.PullSyncItemStatusDeleted,
+	}); err != nil {
+		t.Fatalf("RecordPullSyncItem: %v", err)
+	}
+
+	wav := makeTestWAV(1, 16000, 1000, 0x66)
+	staged, err := svc.StageStream(bytes.NewReader(wav), "deleted.wav")
+	if err != nil {
+		t.Fatalf("StageStream: %v", err)
+	}
+	defer staged.Cleanup()
+
+	res, err := svc.IngestStagedWithOptions(ctx, Meta{
+		SchemaVersion: SchemaVersion,
+		SourceType:    "offline_bean",
+		ChannelLayout: "mono_mixed",
+		Codec:         "wav",
+		StartedAt:     "2026-12-12T10:00:00Z",
+		DurationMs:    new(int64(1000)),
+		SHA256:        sha256Hex(wav),
+	}, staged, IngestOptions{
+		PullSyncSource:     "plaud",
+		PullSyncExternalID: "ext-deleted-in-flight",
+	})
+	if err != nil {
+		t.Fatalf("IngestStreamWithOptions: %v", err)
+	}
+	if !res.Deduplicated || res.Status != db.PullSyncItemStatusDeleted || res.SessionID != "" || res.AssetID != "" {
+		t.Fatalf("unexpected result for deleted pull_sync_item: %+v", res)
+	}
+
+	var sessCount, assetCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&sessCount); err != nil {
+		t.Fatalf("count sessions: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM audio_assets`).Scan(&assetCount); err != nil {
+		t.Fatalf("count assets: %v", err)
+	}
+	if sessCount != 0 || assetCount != 0 {
+		t.Fatalf("deleted pull_sync_item resurrected rows: sessions=%d assets=%d", sessCount, assetCount)
+	}
+
+	archivePath := filepath.Join(dataDir, "archive", "2026", "12", sha256Hex(wav)+".wav")
+	if _, err := os.Stat(archivePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no archive file written for deleted pull_sync_item, stat err = %v", err)
+	}
+}

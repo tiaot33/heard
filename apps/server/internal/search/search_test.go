@@ -367,3 +367,56 @@ func TestLexicalSearchUsesEffectiveCorrectedText(t *testing.T) {
 		t.Fatalf("raw text column mutated: got %q, want %q", storedRaw, rawText)
 	}
 }
+
+func TestSingleSpeakerSemanticHitPopulatesSegmentSeq(t *testing.T) {
+	ctx := t.Context()
+	store := seedSearchDB(t)
+
+	const ts = "2026-12-03T10:00:00Z"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('s-sem-seq', '双轨纯语义序号测试', 'desktop_macos', 'feishu', ?, ?, 60000, 'done', ?, ?)
+	`, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+		VALUES
+			('s-sem-seq', 0, '[我]', 'left', 5000, 9000, '左声道开场白内容。', 0.99, ?),
+			('s-sem-seq', 1, 'spk_1', 'right', 5000, 11000, '右声道远端关键结论内容。', 0.98, ?)
+	`, ts, ts); err != nil {
+		t.Fatalf("seed segments: %v", err)
+	}
+	vecBlob := pipeline.EncodeFloat32Blob([]float32{0, 0, 0, 1})
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, embedding_model, embedding_dim, embedding_blob, created_at)
+		VALUES ('chk-sem-seq', 's-sem-seq', 0, 5000, 11000, '["spk_1"]', '右声道远端关键结论内容。', 'test-emb', 4, ?, ?)
+	`, vecBlob, ts); err != nil {
+		t.Fatalf("seed semantic chunk: %v", err)
+	}
+
+	searcher := NewSearcher(store, stubEmbedder{
+		fn: func(_ context.Context, _ []string) (provider.EmbeddingResult, error) {
+			return provider.EmbeddingResult{
+				Model:   "test-emb",
+				Dim:     4,
+				Vectors: [][]float32{{0, 0, 0, 1}},
+			}, nil
+		},
+	})
+	// Query has no lexical match so the result is a pure single-speaker semantic hit.
+	hits, err := searcher.Search(ctx, Query{Query: "semantic-only-probe", SourceApp: "feishu", Limit: 5})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(hits) != 1 {
+		t.Fatalf("expected 1 semantic hit, got %+v", hits)
+	}
+	hit := hits[0]
+	if hit.MatchType != "semantic" || hit.SessionID != "s-sem-seq" || hit.SpeakerLabel != "spk_1" {
+		t.Fatalf("unexpected hit metadata: %+v", hit)
+	}
+	if hit.SegmentSeq == nil || *hit.SegmentSeq != 1 {
+		t.Fatalf("expected SegmentSeq=1 for spk_1 dual-track semantic hit, got %v", hit.SegmentSeq)
+	}
+}

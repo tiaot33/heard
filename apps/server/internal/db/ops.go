@@ -236,12 +236,16 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, 
 // RemoveUnreferencedArchivePath acquires SQLite's immediate write lock, verifies
 // that no audio_assets row currently references storagePath, and runs removeFn
 // while still holding the write lock so a concurrent ingest cannot re-create the
-// file between the check and unlink.
+// file between the check and unlink. Uses a detached short timeout context so an
+// async caller disconnect cannot roll back the lock tx while removeFn is running.
 func (s *Store) RemoveUnreferencedArchivePath(ctx context.Context, storagePath string, removeFn func() (bool, error)) (bool, error) {
+	txCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
 	var removed bool
-	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+	err := s.WriteTx(txCtx, func(tx *sql.Tx) error {
 		var refCount int
-		if err := tx.QueryRowContext(ctx, `
+		if err := tx.QueryRowContext(txCtx, `
 			SELECT COUNT(*) FROM audio_assets WHERE storage_path = ?
 		`, storagePath).Scan(&refCount); err != nil {
 			return fmt.Errorf("count archive references for %q: %w", storagePath, err)
