@@ -73,7 +73,7 @@ flowchart TD
     S3 -->|"外部单轨（录音豆 / 语音备忘录）"| Mono["直接送云端 ASR（携带个人热词 + 云端说话人分离）<br>后续按需接云端声纹比对或可选 apps/local-infer 认出 [我]"]
     Dual & Mono --> S3B["3.5 可选 LLM 稀疏词级 Patch 校对<br>• 仅输出错字词级 Patch，校验原句匹配后写入 corrected_text<br>• 原始 text 永不篡改，FTS5 / 切块 / 纪要消费有效校对稿"]
     S3B --> S4["4. 切片 + 云端 Embedding + 统计聚合<br>• 按 300~500 字切语义块，调云端 Embedding API<br>• 计算时长、发言占比、来源分布、互动轮次"]
-    S4 --> S5["5. 云端 LLM 纪要 & 说话人姓名草稿<br>• 生成摘要 / 结论 / 待办 / 话题标签<br>• 根据称呼上下文推断 spk_1 真实姓名（写入待审草稿）<br>• 全部写入单文件 SQLite（表 + FTS5 + 向量 BLOB）"]
+    S4 --> S5["5. 云端 LLM 纪要 & 说话人姓名草稿<br>• 生成摘要 / 关键结论 / 话题标签<br>• 根据称呼上下文推断 spk_1 真实姓名（写入待审草稿）<br>• 全部写入单文件 SQLite（表 + FTS5 + 向量 BLOB）"]
 ```
 
 > 可选的跨场声纹识别与本地推理扩展设计（含云端声纹 API 与 `apps/local-infer` 对比评估、Pull 任务队列契约、SQLite 向量表与防漂移机制）详见 [docs/local-infer-architecture.md](local-infer-architecture.md)。
@@ -84,15 +84,15 @@ flowchart TD
 * **统计指标结构化落表**：
   * **时间与来源统计**：按日/周/月汇总总录音时长、会议场次、各渠道占比（腾讯会议 / 飞书 / 钉钉 / 线下导入）。
   * **说话人统计**：每场会里本人发言时长与占比、对方发言时长、互动轮次。
-  * **主题与待办统计**：高频人物/项目/关键词、待办（Action Items）新增与完成趋势。
+  * **主题标签统计**：按周期汇总高频话题标签分布。
 
 ### ④ AI 接入层与极薄管理台（Go 内置 + `packages/skill`）
 
 同一套核心 Service 统一对外开放，不重复写业务逻辑：
 
-1. **Streamable HTTP MCP Server**：服务端统一通过带 Bearer Token 鉴权的 `POST /mcp` 对 AI 暴露记忆检索、统计、草稿查重/提议与热词管理共 11 个工具（详见 [contracts/mcp-tools.md](../contracts/mcp-tools.md)）；服务端自身为纯启停进程，不再提供查询/运维 CLI 或 `stdio` MCP。
+1. **Streamable HTTP MCP Server**：服务端统一通过带 Bearer Token 鉴权的 `POST /mcp` 对 AI 暴露记忆检索、统计、草稿提议与热词管理共 7 个工具（详见 [contracts/mcp-tools.md](../contracts/mcp-tools.md)）；服务端自身为纯启停进程，不再提供查询/运维 CLI 或 `stdio` MCP。
 2. **极薄 Web 管理台与 HTTP API**（`embed.FS` 编进 Go 二进制）：承接人类日常操作——看统计看板、点播回听原声、确认/拒绝 AI 生成的纪要与说话人改名草稿、管理热词、手动拖入外部音频文件。
-3. **标准 `SKILL.md`**：放在 [packages/skill/SKILL.md](../packages/skill/SKILL.md)，教 Agent 先查统计与纪要概览、按 200~500 字分页拉原文、提草稿前先查重、发现高频错字时维护热词表、强制附带来源与时间戳引用且绝不编造。
+3. **标准 `SKILL.md`**：放在 [packages/skill/SKILL.md](../packages/skill/SKILL.md)，教 Agent 先查统计与纪要概览（含该会话待审草稿）、按 200~500 字分页拉原文、提草稿前避免重复提交、发现高频错字时维护热词表、强制附带来源与时间戳引用且绝不编造。
 
 ---
 

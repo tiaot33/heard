@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
-	"github.com/tiaot33/heard/apps/server/internal/provider"
 	"github.com/tiaot33/heard/apps/server/internal/stats"
 )
 
@@ -24,7 +23,6 @@ type UpdateSessionInput struct {
 	Tags           *[]string
 	Summary        *string
 	KeyConclusions *[]string
-	ActionItems    *[]provider.ActionItem
 }
 
 func (s *Service) UpdateSession(ctx context.Context, sessionID string, in UpdateSessionInput) (SessionOverview, error) {
@@ -83,25 +81,6 @@ func (s *Service) UpdateSession(ctx context.Context, sessionID string, in Update
 		args = append(args, string(rawJSON))
 	}
 
-	if in.ActionItems != nil {
-		items := make([]provider.ActionItem, len(*in.ActionItems))
-		for i, item := range *in.ActionItems {
-			item.Task = strings.TrimSpace(item.Task)
-			item.Owner = strings.TrimSpace(item.Owner)
-			item.Deadline = strings.TrimSpace(item.Deadline)
-			if item.Task == "" {
-				return SessionOverview{}, validationErrorf("todos[%d].task must not be empty", i)
-			}
-			items[i] = item
-		}
-		rawJSON, err := json.Marshal(items)
-		if err != nil {
-			return SessionOverview{}, fmt.Errorf("marshal action_items: %w", err)
-		}
-		setClauses = append(setClauses, "action_items_json = ?")
-		args = append(args, string(rawJSON))
-	}
-
 	if len(setClauses) == 0 {
 		return SessionOverview{}, validationErrorf("at least one editable field is required")
 	}
@@ -110,7 +89,7 @@ func (s *Service) UpdateSession(ctx context.Context, sessionID string, in Update
 	setClauses = append(setClauses, "updated_at = ?")
 	args = append(args, nowStr, sessionID)
 
-	touchesPipelineManagedFields := in.Summary != nil || in.KeyConclusions != nil || in.ActionItems != nil
+	touchesPipelineManagedFields := in.Summary != nil || in.KeyConclusions != nil
 	query := "UPDATE sessions SET " + strings.Join(setClauses, ", ") + " WHERE id = ?"
 	if err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		var exists int
@@ -132,7 +111,7 @@ func (s *Service) UpdateSession(ctx context.Context, sessionID string, in Update
 				return fmt.Errorf("check active jobs for session %s: %w", sessionID, err)
 			}
 			if hasActiveJob {
-				return fmt.Errorf("session %q has an active processing job; wait for processing to finish before editing summary, key conclusions, or todos: %w", sessionID, ErrConflict)
+				return fmt.Errorf("session %q has an active processing job; wait for processing to finish before editing summary or key conclusions: %w", sessionID, ErrConflict)
 			}
 		}
 

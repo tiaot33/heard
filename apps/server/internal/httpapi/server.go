@@ -23,7 +23,6 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
 	"github.com/tiaot33/heard/apps/server/internal/mcp"
-	"github.com/tiaot33/heard/apps/server/internal/provider"
 	"github.com/tiaot33/heard/apps/server/internal/pullsync"
 	"github.com/tiaot33/heard/apps/server/internal/service"
 	"github.com/tiaot33/heard/apps/server/internal/web"
@@ -496,8 +495,6 @@ func (h *Handler) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 		Summary        jsontext.Value `json:"summary"`
 		SummaryMD      jsontext.Value `json:"summary_md"`
 		KeyConclusions jsontext.Value `json:"key_conclusions"`
-		Todos          jsontext.Value `json:"todos"`
-		ActionItems    jsontext.Value `json:"action_items"`
 	}
 	if err := json.Unmarshal(raw, &payload, json.RejectUnknownMembers(true)); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid session update body")
@@ -553,35 +550,6 @@ func (h *Handler) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		in.KeyConclusions = new(kc)
-	}
-
-	if len(payload.Todos) > 0 && len(payload.ActionItems) > 0 {
-		writeError(w, http.StatusBadRequest, "specify either todos or action_items, not both")
-		return
-	}
-	if rawTodos := cmp.Or(string(payload.Todos), string(payload.ActionItems)); rawTodos != "" {
-		rawVal := jsontext.Value(rawTodos)
-		if rawVal.Kind() != '[' {
-			writeError(w, http.StatusBadRequest, "todos must be an array")
-			return
-		}
-		var elems []jsontext.Value
-		if err := json.Unmarshal(rawVal, &elems); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid todos array")
-			return
-		}
-		items := make([]provider.ActionItem, len(elems))
-		for i, elem := range elems {
-			if elem.Kind() != '{' {
-				writeError(w, http.StatusBadRequest, "each todo item must be an object")
-				return
-			}
-			if err := json.Unmarshal(elem, &items[i], json.RejectUnknownMembers(true)); err != nil {
-				writeError(w, http.StatusBadRequest, "invalid todo item")
-				return
-			}
-		}
-		in.ActionItems = new(items)
 	}
 
 	out, err := h.appSvc.UpdateSession(r.Context(), sessionID, in)

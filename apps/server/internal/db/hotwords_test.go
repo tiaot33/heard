@@ -173,6 +173,91 @@ func TestHotwordsValidationAndLimits(t *testing.T) {
 	}
 }
 
+func TestManageHotwordsCombinedBoundaryAndRollback(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "manage-hotwords.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	t1 := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+
+	added, deleted, items, err := store.ManageHotwords(ctx, nil, nil, t1)
+	if err != nil || added != 0 || deleted != 0 || len(items) != 0 {
+		t.Fatalf("view-only empty = (%d, %d, len=%d, err=%v), want (0, 0, 0, nil)", added, deleted, len(items), err)
+	}
+
+	added, deleted, items, err = store.ManageHotwords(ctx, []string{"  OceanBase ", "TiDB", "TiDB"}, nil, t1)
+	if err != nil || added != 2 || deleted != 0 || len(items) != 2 {
+		t.Fatalf("add-only = (%d, %d, len=%d, err=%v), want (2, 0, 2, nil)", added, deleted, len(items), err)
+	}
+
+	added, deleted, items, err = store.ManageHotwords(ctx, nil, []string{" TiDB ", "Missing"}, t1.Add(time.Second))
+	if err != nil || added != 0 || deleted != 1 || len(items) != 1 || items[0].Term != "OceanBase" {
+		t.Fatalf("delete-only = (%d, %d, %+v, err=%v)", added, deleted, items, err)
+	}
+
+	added, deleted, items, err = store.ManageHotwords(ctx, []string{"Deepgram", "Anker"}, []string{"OceanBase"}, t1.Add(2*time.Second))
+	if err != nil || added != 2 || deleted != 1 || len(items) != 2 {
+		t.Fatalf("combined delete+add = (%d, %d, %+v, err=%v)", added, deleted, items, err)
+	}
+
+	if _, _, _, err := store.ManageHotwords(ctx, []string{"ValidNew"}, []string{"   "}, t1.Add(3*time.Second)); err == nil {
+		t.Fatal("expected validation error for empty delete term")
+	} else if _, ok := errors.AsType[*ValidationError](err); !ok {
+		t.Fatalf("expected *ValidationError, got %T (%v)", err, err)
+	}
+
+	if _, _, _, err := store.ManageHotwords(ctx, []string{"bad\nterm"}, []string{"Anker"}, t1.Add(3*time.Second)); err == nil {
+		t.Fatal("expected validation error for invalid add term")
+	} else if _, ok := errors.AsType[*ValidationError](err); !ok {
+		t.Fatalf("expected *ValidationError, got %T (%v)", err, err)
+	}
+
+	got, err := store.ListHotwords(ctx)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("invalid inputs must not mutate hotwords: len=%d err=%v", len(got), err)
+	}
+
+	fill := make([]string, 0, MaxHotwordsCount-2)
+	for i := range MaxHotwordsCount - 2 {
+		fill = append(fill, fmt.Sprintf("fill-%03d", i))
+	}
+	if added, _, items, err = store.ManageHotwords(ctx, fill, nil, t1.Add(4*time.Second)); err != nil || added != MaxHotwordsCount-2 || len(items) != MaxHotwordsCount {
+		t.Fatalf("fill to max = (added=%d, len=%d, err=%v)", added, len(items), err)
+	}
+
+	added, deleted, items, err = store.ManageHotwords(ctx, []string{"replacement-term"}, []string{"Anker"}, t1.Add(5*time.Second))
+	if err != nil || added != 1 || deleted != 1 || len(items) != MaxHotwordsCount {
+		t.Fatalf("swap at MaxHotwordsCount = (%d, %d, len=%d, err=%v), want (1, 1, %d, nil)", added, deleted, len(items), err, MaxHotwordsCount)
+	}
+
+	if _, _, _, err := store.ManageHotwords(ctx, []string{"overflow-a", "overflow-b"}, []string{"Deepgram"}, t1.Add(6*time.Second)); err == nil {
+		t.Fatal("expected overflow error when deleting 1 and adding 2 at MaxHotwordsCount")
+	} else if _, ok := errors.AsType[*ValidationError](err); !ok {
+		t.Fatalf("expected *ValidationError on overflow, got %T (%v)", err, err)
+	}
+
+	got, err = store.ListHotwords(ctx)
+	if err != nil {
+		t.Fatalf("ListHotwords after combined overflow rollback: %v", err)
+	}
+	if len(got) != MaxHotwordsCount {
+		t.Fatalf("count after combined overflow rollback = %d, want %d", len(got), MaxHotwordsCount)
+	}
+	foundDeepgram := false
+	for _, hw := range got {
+		if hw.Term == "Deepgram" {
+			foundDeepgram = true
+			break
+		}
+	}
+	if !foundDeepgram {
+		t.Fatal("expected Deepgram delete to be rolled back on overflow")
+	}
+}
+
 func BenchmarkListHotwords500(b *testing.B) {
 	ctx := b.Context()
 	store, err := Open(ctx, filepath.Join(b.TempDir(), "bench.db"))

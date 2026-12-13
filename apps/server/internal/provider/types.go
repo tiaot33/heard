@@ -71,13 +71,6 @@ type SummarizeRequest struct {
 	Lines         []TranscriptLine
 }
 
-type ActionItem struct {
-	Task      string `json:"task"`
-	Owner     string `json:"owner,omitempty"`
-	Deadline  string `json:"deadline,omitempty"`
-	Completed bool   `json:"completed,omitzero"`
-}
-
 type SpeakerHint struct {
 	SpeakerLabel string  `json:"speaker_label"`
 	DisplayName  string  `json:"display_name"`
@@ -89,7 +82,6 @@ type SummarizeResult struct {
 	TitleSuggestion string        `json:"title_suggestion,omitempty"`
 	Summary         string        `json:"summary"`
 	KeyConclusions  []string      `json:"key_conclusions"`
-	ActionItems     []ActionItem  `json:"action_items"`
 	Tags            []string      `json:"tags"`
 	SpeakerHints    []SpeakerHint `json:"speaker_hints"`
 }

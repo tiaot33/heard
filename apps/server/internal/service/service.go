@@ -31,6 +31,8 @@ const (
 	MaxTranscriptPageRunes     = 500
 	summaryPreviewMaxRunes     = 160
 	maxTopTags                 = 20
+	maxInlinePendingDrafts     = 20
+	maxInlinePendingDraftRunes = 240
 )
 
 var (
@@ -292,6 +294,15 @@ type SpeakerOverview struct {
 	TalkRatio      float64 `json:"talk_ratio"`
 }
 
+type PendingDraftSummary struct {
+	DraftID     string `json:"draft_id"`
+	EditType    string `json:"edit_type"`
+	DiffPreview string `json:"diff_preview"`
+	Reason      string `json:"reason"`
+	Source      string `json:"source"`
+	CreatedAt   string `json:"created_at"`
+}
+
 type SessionOverview struct {
 	SessionID            string                `json:"session_id"`
 	Title                string                `json:"title"`
@@ -303,11 +314,11 @@ type SessionOverview struct {
 	Status               string                `json:"status"`
 	Summary              string                `json:"summary"`
 	KeyConclusions       []string              `json:"key_conclusions"`
-	ActionItems          []provider.ActionItem `json:"action_items"`
 	Tags                 []string              `json:"tags"`
 	Speakers             []SpeakerOverview     `json:"speakers"`
 	Stats                stats.SessionStats    `json:"stats"`
 	TranscriptTotalPages int                   `json:"transcript_total_pages"`
+	PendingDrafts        []PendingDraftSummary `json:"pending_drafts"`
 	PendingDraftsCount   int                   `json:"pending_drafts_count"`
 }
 
@@ -346,11 +357,31 @@ func (s *Service) GetSessionOverview(ctx context.Context, sessionID string) (Ses
 	}
 	_, pages := paginateSegments(segs, DefaultTranscriptPageRunes)
 
-	var pendingCount int
-	if err := s.store.Reader().QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM edit_drafts WHERE session_id = ? AND status = 'pending_review'
-	`, sessionID).Scan(&pendingCount); err != nil {
-		return SessionOverview{}, fmt.Errorf("count pending drafts: %w", err)
+	draftRows, err := s.store.Reader().QueryContext(ctx, `
+		SELECT id, edit_type, diff_preview, reason, source, created_at, COUNT(*) OVER() AS total_count
+		FROM edit_drafts
+		WHERE session_id = ? AND status = 'pending_review'
+		ORDER BY created_at DESC, id DESC
+		LIMIT ?
+	`, sessionID, maxInlinePendingDrafts)
+	if err != nil {
+		return SessionOverview{}, fmt.Errorf("list pending drafts: %w", err)
+	}
+	defer draftRows.Close()
+
+	pendingDrafts := []PendingDraftSummary{}
+	pendingCount := 0
+	for draftRows.Next() {
+		var d PendingDraftSummary
+		if err := draftRows.Scan(&d.DraftID, &d.EditType, &d.DiffPreview, &d.Reason, &d.Source, &d.CreatedAt, &pendingCount); err != nil {
+			return SessionOverview{}, fmt.Errorf("scan pending draft: %w", err)
+		}
+		d.DiffPreview = truncateRunes(strings.TrimSpace(d.DiffPreview), maxInlinePendingDraftRunes)
+		d.Reason = truncateRunes(strings.TrimSpace(d.Reason), maxInlinePendingDraftRunes)
+		pendingDrafts = append(pendingDrafts, d)
+	}
+	if err := draftRows.Err(); err != nil {
+		return SessionOverview{}, fmt.Errorf("iterate pending drafts: %w", err)
 	}
 
 	var sessStats stats.SessionStats
@@ -369,11 +400,11 @@ func (s *Service) GetSessionOverview(ctx context.Context, sessionID string) (Ses
 		Status:               sess.Status,
 		Summary:              sess.Summary,
 		KeyConclusions:       parseStringSliceJSON(sess.KeyConclusionsJSON),
-		ActionItems:          parseActionItemsJSON(sess.ActionItemsJSON),
 		Tags:                 parseNormalizedTagsJSON(sess.TagsJSON),
 		Speakers:             speakers,
 		Stats:                sessStats,
 		TranscriptTotalPages: len(pages),
+		PendingDrafts:        pendingDrafts,
 		PendingDraftsCount:   pendingCount,
 	}, nil
 }
@@ -988,20 +1019,18 @@ type TagCount struct {
 }
 
 type VoiceStatsOutput struct {
-	Period               string                     `json:"period"`
-	From                 string                     `json:"from"`
-	To                   string                     `json:"to"`
-	TotalDurationMs      int64                      `json:"total_duration_ms"`
-	SessionCount         int                        `json:"session_count"`
-	BySourceType         map[string]SourceBreakdown `json:"by_source_type"`
-	BySourceApp          map[string]SourceBreakdown `json:"by_source_app"`
-	SelfTalkDurationMs   int64                      `json:"self_talk_duration_ms"`
-	SelfTalkRatio        float64                    `json:"self_talk_ratio"`
-	RemoteTalkDuration   int64                      `json:"remote_talk_duration_ms"`
-	TotalTurns           int                        `json:"total_turns"`
-	TopTags              []TagCount                 `json:"top_tags"`
-	ActionItemsTotal     int                        `json:"action_items_total"`
-	ActionItemsCompleted int                        `json:"action_items_completed"`
+	Period             string                     `json:"period"`
+	From               string                     `json:"from"`
+	To                 string                     `json:"to"`
+	TotalDurationMs    int64                      `json:"total_duration_ms"`
+	SessionCount       int                        `json:"session_count"`
+	BySourceType       map[string]SourceBreakdown `json:"by_source_type"`
+	BySourceApp        map[string]SourceBreakdown `json:"by_source_app"`
+	SelfTalkDurationMs int64                      `json:"self_talk_duration_ms"`
+	SelfTalkRatio      float64                    `json:"self_talk_ratio"`
+	RemoteTalkDuration int64                      `json:"remote_talk_duration_ms"`
+	TotalTurns         int                        `json:"total_turns"`
+	TopTags            []TagCount                 `json:"top_tags"`
 }
 
 func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (VoiceStatsOutput, error) {
@@ -1065,7 +1094,7 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 	toISO := toTime.UTC().Format(time.RFC3339Nano)
 
 	rows, err := s.store.Reader().QueryContext(ctx, `
-		SELECT id, source_type, source_app, duration_ms, action_items_json, tags_json
+		SELECT id, source_type, source_app, duration_ms, tags_json
 		FROM sessions
 		WHERE unixepoch(ended_at, 'subsec') >= unixepoch(?, 'subsec')
 		  AND unixepoch(started_at, 'subsec') <= unixepoch(?, 'subsec')
@@ -1076,10 +1105,8 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 	defer rows.Close()
 
 	var (
-		sessionIDs           []string
-		totalDurationMs      int64
-		actionItemsTotal     int
-		actionItemsCompleted int
+		sessionIDs      []string
+		totalDurationMs int64
 	)
 	bySourceType := make(map[string]SourceBreakdown)
 	bySourceApp := make(map[string]SourceBreakdown)
@@ -1089,10 +1116,9 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 		var (
 			id, srcType, srcApp string
 			durMs               int64
-			actionsJSON         string
 			tagsJSON            string
 		)
-		if err := rows.Scan(&id, &srcType, &srcApp, &durMs, &actionsJSON, &tagsJSON); err != nil {
+		if err := rows.Scan(&id, &srcType, &srcApp, &durMs, &tagsJSON); err != nil {
 			return VoiceStatsOutput{}, fmt.Errorf("scan voice stats session: %w", err)
 		}
 		sessionIDs = append(sessionIDs, id)
@@ -1109,13 +1135,6 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 		sa.DurationMs += max(int64(0), durMs)
 		bySourceApp[appKey] = sa
 
-		items := parseActionItemsJSON(actionsJSON)
-		actionItemsTotal += len(items)
-		for _, item := range items {
-			if item.Completed {
-				actionItemsCompleted++
-			}
-		}
 		for _, tag := range parseNormalizedTagsJSON(tagsJSON) {
 			tagCounts[tag]++
 		}
@@ -1200,20 +1219,18 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 	}
 
 	return VoiceStatsOutput{
-		Period:               period,
-		From:                 fromISO,
-		To:                   toISO,
-		TotalDurationMs:      totalDurationMs,
-		SessionCount:         len(sessionIDs),
-		BySourceType:         bySourceType,
-		BySourceApp:          bySourceApp,
-		SelfTalkDurationMs:   selfTalkMs,
-		SelfTalkRatio:        selfRatio,
-		RemoteTalkDuration:   remoteTalkMs,
-		TotalTurns:           totalTurns,
-		TopTags:              topTags,
-		ActionItemsTotal:     actionItemsTotal,
-		ActionItemsCompleted: actionItemsCompleted,
+		Period:             period,
+		From:               fromISO,
+		To:                 toISO,
+		TotalDurationMs:    totalDurationMs,
+		SessionCount:       len(sessionIDs),
+		BySourceType:       bySourceType,
+		BySourceApp:        bySourceApp,
+		SelfTalkDurationMs: selfTalkMs,
+		SelfTalkRatio:      selfRatio,
+		RemoteTalkDuration: remoteTalkMs,
+		TotalTurns:         totalTurns,
+		TopTags:            topTags,
 	}, nil
 }
 
@@ -1248,7 +1265,7 @@ func (s *Service) GetJobStatus(ctx context.Context, jobID string) (JobStatusOutp
 
 type ProposeEditInput struct {
 	SessionID string         `json:"session_id" jsonschema:"Target session ID"`
-	EditType  string         `json:"edit_type" jsonschema:"Edit type: rename_speaker, update_summary, update_title, or update_todos"`
+	EditType  string         `json:"edit_type" jsonschema:"Edit type: rename_speaker, update_summary, or update_title"`
 	Payload   map[string]any `json:"payload" jsonschema:"Typed edit payload matching edit_type"`
 	Reason    string         `json:"reason" jsonschema:"Reason explaining the proposed edit"`
 }
@@ -1273,10 +1290,6 @@ type updateSummaryPayload struct {
 	KeyConclusions *[]string `json:"key_conclusions,omitzero"`
 }
 
-type updateTodosPayload struct {
-	ActionItems []provider.ActionItem `json:"action_items"`
-}
-
 type renameSpeakerBase struct {
 	DisplayName string `json:"display_name"`
 }
@@ -1288,10 +1301,6 @@ type updateTitleBase struct {
 type updateSummaryBase struct {
 	Summary        string    `json:"summary"`
 	KeyConclusions *[]string `json:"key_conclusions,omitzero"`
-}
-
-type updateTodosBase struct {
-	ActionItems []provider.ActionItem `json:"action_items"`
 }
 
 type EditDraftItem struct {
@@ -1478,59 +1487,52 @@ func (s *Service) ProposeEditRawPayload(ctx context.Context, sessionID, editType
 			return ProposeEditOutput{}, fmt.Errorf("marshal update_summary base snapshot: %w", err)
 		}
 
-	case "update_todos":
-		var raw struct {
-			ActionItems jsontext.Value `json:"action_items"`
-		}
-		if err := json.Unmarshal(rawPayload, &raw, json.RejectUnknownMembers(true)); err != nil {
-			return ProposeEditOutput{}, validationErrorf("invalid update_todos payload: %v", err)
-		}
-		if len(raw.ActionItems) == 0 || raw.ActionItems.Kind() != '[' {
-			return ProposeEditOutput{}, validationErrorf("update_todos requires action_items array")
-		}
-		var rawElems []jsontext.Value
-		if err := json.Unmarshal(raw.ActionItems, &rawElems); err != nil {
-			return ProposeEditOutput{}, validationErrorf("invalid update_todos payload: %v", err)
-		}
-		p := updateTodosPayload{ActionItems: make([]provider.ActionItem, len(rawElems))}
-		for i, elem := range rawElems {
-			if elem.Kind() != '{' {
-				return ProposeEditOutput{}, validationErrorf("action_items[%d] must be an object", i)
-			}
-			if err := json.Unmarshal(elem, &p.ActionItems[i], json.RejectUnknownMembers(true)); err != nil {
-				return ProposeEditOutput{}, validationErrorf("invalid update_todos payload: %v", err)
-			}
-			p.ActionItems[i].Task = strings.TrimSpace(p.ActionItems[i].Task)
-			p.ActionItems[i].Owner = strings.TrimSpace(p.ActionItems[i].Owner)
-			p.ActionItems[i].Deadline = strings.TrimSpace(p.ActionItems[i].Deadline)
-			if p.ActionItems[i].Task == "" {
-				return ProposeEditOutput{}, validationErrorf("action_items[%d].task must not be empty", i)
-			}
-		}
-		oldItems := parseActionItemsJSON(sess.ActionItemsJSON)
-		diffPreview = formatTodosDiffPreview(oldItems, p.ActionItems)
-		canonicalPayload, err = json.Marshal(p)
-		if err != nil {
-			return ProposeEditOutput{}, fmt.Errorf("marshal update_todos payload: %w", err)
-		}
-		baseSnapshot, err = json.Marshal(updateTodosBase{ActionItems: oldItems})
-		if err != nil {
-			return ProposeEditOutput{}, fmt.Errorf("marshal update_todos base snapshot: %w", err)
-		}
-
 	default:
-		return ProposeEditOutput{}, validationErrorf("invalid edit_type %q (expected rename_speaker, update_summary, update_title, or update_todos)", editType)
+		return ProposeEditOutput{}, validationErrorf("invalid edit_type %q (expected rename_speaker, update_summary, or update_title)", editType)
 	}
 
 	draftID := uuid.NewV7().String()
 	nowStr := db.FormatTimestamp(s.now())
 
+	canonicalStr := string(canonicalPayload)
 	if err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, payload_json
+			FROM edit_drafts
+			WHERE session_id = ? AND edit_type = ? AND status = 'pending_review'
+			ORDER BY created_at ASC, id ASC
+		`, sessionID, editType)
+		if err != nil {
+			return fmt.Errorf("check duplicate pending draft: %w", err)
+		}
+		var existingID string
+		for rows.Next() {
+			var id, payloadJSON string
+			if err := rows.Scan(&id, &payloadJSON); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan pending draft for dedup: %w", err)
+			}
+			if payloadJSON == canonicalStr || canonicalizeStoredDraftPayload(editType, payloadJSON) == canonicalStr {
+				existingID = id
+				break
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("iterate pending drafts for dedup: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close pending drafts for dedup: %w", err)
+		}
+		if existingID != "" {
+			return fmt.Errorf("duplicate pending %s draft %q already exists for session %q: %w", editType, existingID, sessionID, ErrConflict)
+		}
+
+		_, err = tx.ExecContext(ctx, `
 			INSERT INTO edit_drafts (
 				id, session_id, edit_type, payload_json, diff_preview, reason, status, source, base_snapshot, created_at
 			) VALUES (?, ?, ?, ?, ?, ?, 'pending_review', 'external', ?, ?)
-		`, draftID, sessionID, editType, string(canonicalPayload), diffPreview, reason, string(baseSnapshot), nowStr)
+		`, draftID, sessionID, editType, canonicalStr, diffPreview, reason, string(baseSnapshot), nowStr)
 		if err != nil {
 			return fmt.Errorf("insert edit draft: %w", err)
 		}
@@ -1544,6 +1546,54 @@ func (s *Service) ProposeEditRawPayload(ctx context.Context, sessionID, editType
 		DiffPreview: diffPreview,
 		Status:      "pending_review",
 	}, nil
+}
+
+func canonicalizeStoredDraftPayload(editType, raw string) string {
+	switch editType {
+	case "rename_speaker":
+		var p renameSpeakerPayload
+		if err := json.Unmarshal([]byte(raw), &p); err != nil {
+			return ""
+		}
+		p.SpeakerLabel = strings.TrimSpace(p.SpeakerLabel)
+		p.DisplayName = strings.TrimSpace(p.DisplayName)
+		b, err := json.Marshal(p)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	case "update_title":
+		var p updateTitlePayload
+		if err := json.Unmarshal([]byte(raw), &p); err != nil {
+			return ""
+		}
+		p.Title = strings.TrimSpace(p.Title)
+		b, err := json.Marshal(p)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	case "update_summary":
+		var p updateSummaryPayload
+		if err := json.Unmarshal([]byte(raw), &p); err != nil {
+			return ""
+		}
+		p.Summary = strings.TrimSpace(p.Summary)
+		if p.KeyConclusions != nil {
+			kc := make([]string, len(*p.KeyConclusions))
+			for i, item := range *p.KeyConclusions {
+				kc[i] = strings.TrimSpace(item)
+			}
+			p.KeyConclusions = &kc
+		}
+		b, err := json.Marshal(p)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	default:
+		return ""
+	}
 }
 
 func (s *Service) ListDrafts(ctx context.Context, in ListDraftsInput) ([]EditDraftItem, error) {
@@ -1762,39 +1812,6 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 				}
 			}
 
-		case "update_todos":
-			var p updateTodosPayload
-			if err := json.Unmarshal([]byte(d.PayloadJSON), &p); err != nil {
-				return fmt.Errorf("decode update_todos payload: %w", err)
-			}
-			if p.ActionItems == nil {
-				return validationErrorf("invalid update_todos draft payload")
-			}
-			if loaded.baseSnapshot != "" {
-				var curItemsJSON string
-				if err := tx.QueryRowContext(ctx, `SELECT action_items_json FROM sessions WHERE id = ?`, d.SessionID).Scan(&curItemsJSON); err != nil {
-					if errors.Is(err, sql.ErrNoRows) {
-						return fmt.Errorf("session %q: %w", d.SessionID, ErrNotFound)
-					}
-					return fmt.Errorf("load session action_items for stale check: %w", err)
-				}
-				var base updateTodosBase
-				if err := json.Unmarshal([]byte(loaded.baseSnapshot), &base); err == nil {
-					if !slices.Equal(parseActionItemsJSON(curItemsJSON), base.ActionItems) {
-						return fmt.Errorf("session %q action_items changed since draft %q was proposed: %w", d.SessionID, draftID, ErrConflict)
-					}
-				}
-			}
-			itemsBytes, err := json.Marshal(p.ActionItems)
-			if err != nil {
-				return fmt.Errorf("marshal action_items: %w", err)
-			}
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE sessions SET action_items_json = ?, updated_at = ? WHERE id = ?
-			`, string(itemsBytes), nowStr, d.SessionID); err != nil {
-				return fmt.Errorf("apply update_todos draft: %w", err)
-			}
-
 		default:
 			return validationErrorf("unsupported edit_type %q", d.EditType)
 		}
@@ -2001,97 +2018,12 @@ func parseStringSliceJSON(raw string) []string {
 	return out
 }
 
-func parseActionItemsJSON(raw string) []provider.ActionItem {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "[]" {
-		return []provider.ActionItem{}
-	}
-	var out []provider.ActionItem
-	if err := json.Unmarshal([]byte(trimmed), &out); err != nil || out == nil {
-		return []provider.ActionItem{}
-	}
-	return out
-}
-
 func truncateRunes(s string, maxRunes int) string {
 	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
 		return s
 	}
 	runes := []rune(s)
 	return string(runes[:maxRunes]) + "..."
-}
-
-func formatTodosDiffPreview(oldItems, newItems []provider.ActionItem) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "action_items: %d -> %d", len(oldItems), len(newItems))
-	if len(newItems) == 0 {
-		if len(oldItems) > 0 {
-			b.WriteString(" (cleared)")
-		}
-		return b.String()
-	}
-
-	b.WriteString(" [")
-	for i, item := range newItems {
-		if i >= 3 {
-			fmt.Fprintf(&b, "; +%d more", len(newItems)-i)
-			break
-		}
-		if i > 0 {
-			b.WriteString("; ")
-		}
-		if i < len(oldItems) {
-			b.WriteString(formatActionItemDiff(oldItems[i], item))
-		} else {
-			b.WriteString(formatActionItemSummary(item))
-		}
-	}
-	b.WriteByte(']')
-	return b.String()
-}
-
-func formatActionItemSummary(item provider.ActionItem) string {
-	var meta []string
-	if item.Owner != "" {
-		meta = append(meta, "@"+item.Owner)
-	}
-	if item.Deadline != "" {
-		meta = append(meta, "due: "+item.Deadline)
-	}
-	if item.Completed {
-		meta = append(meta, "completed")
-	}
-	if len(meta) == 0 {
-		return item.Task
-	}
-	return fmt.Sprintf("%s (%s)", item.Task, strings.Join(meta, ", "))
-}
-
-func formatActionItemDiff(oldItem, newItem provider.ActionItem) string {
-	taskPart := newItem.Task
-	if oldItem.Task != "" && oldItem.Task != newItem.Task {
-		taskPart = oldItem.Task + " -> " + newItem.Task
-	}
-	var meta []string
-	if oldItem.Owner != newItem.Owner {
-		meta = append(meta, fmt.Sprintf("owner: %s -> %s", cmp.Or(oldItem.Owner, "(none)"), cmp.Or(newItem.Owner, "(none)")))
-	} else if newItem.Owner != "" {
-		meta = append(meta, "@"+newItem.Owner)
-	}
-	if oldItem.Deadline != newItem.Deadline {
-		meta = append(meta, fmt.Sprintf("due: %s -> %s", cmp.Or(oldItem.Deadline, "(none)"), cmp.Or(newItem.Deadline, "(none)")))
-	} else if newItem.Deadline != "" {
-		meta = append(meta, "due: "+newItem.Deadline)
-	}
-	if oldItem.Completed != newItem.Completed {
-		meta = append(meta, fmt.Sprintf("completed: %t -> %t", oldItem.Completed, newItem.Completed))
-	} else if newItem.Completed {
-		meta = append(meta, "completed")
-	}
-	if len(meta) == 0 {
-		return taskPart
-	}
-	return fmt.Sprintf("%s (%s)", taskPart, strings.Join(meta, ", "))
 }
 
 type HotwordItem struct {
@@ -2120,6 +2052,35 @@ func toHotwordItems(rows []db.Hotword) []HotwordItem {
 		}
 	}
 	return out
+}
+
+type ManageHotwordsInput struct {
+	Add    []string `json:"add,omitempty" jsonschema:"Optional personal ASR hotwords to add (trimmed and deduplicated)"`
+	Delete []string `json:"delete,omitempty" jsonschema:"Optional personal ASR hotwords to delete (trimmed and deduplicated)"`
+}
+
+type ManageHotwordsOutput struct {
+	Added    int           `json:"added"`
+	Deleted  int           `json:"deleted"`
+	Total    int           `json:"total"`
+	Hotwords []HotwordItem `json:"hotwords"`
+}
+
+func (s *Service) ManageHotwords(ctx context.Context, in ManageHotwordsInput) (ManageHotwordsOutput, error) {
+	added, deleted, rows, err := s.store.ManageHotwords(ctx, in.Add, in.Delete, s.now())
+	if err != nil {
+		if valErr, ok := errors.AsType[*db.ValidationError](err); ok {
+			return ManageHotwordsOutput{}, &ValidationError{Msg: valErr.Msg}
+		}
+		return ManageHotwordsOutput{}, fmt.Errorf("manage hotwords: %w", err)
+	}
+	items := toHotwordItems(rows)
+	return ManageHotwordsOutput{
+		Added:    added,
+		Deleted:  deleted,
+		Total:    len(items),
+		Hotwords: items,
+	}, nil
 }
 
 func (s *Service) ListHotwords(ctx context.Context) ([]HotwordItem, error) {

@@ -32,9 +32,6 @@
     rename_speaker: "重命名说话人",
     update_summary: "更新纪要",
     update_title: "更新标题",
-    update_todos: "更新待办",
-    add_tags: "添加标签",
-    toggle_action_item: "切换待办状态",
   };
 
   const DRAFT_STATUS_LABELS = {
@@ -363,7 +360,6 @@
     $("detail-tags").replaceChildren();
     $("detail-summary").textContent = "";
     $("detail-conclusions").replaceChildren();
-    $("detail-actions").replaceChildren();
     $("detail-speakers").replaceChildren();
     $("detail-transcript").replaceChildren();
     $("transcript-page-info").textContent = "";
@@ -459,11 +455,6 @@
       renderBreakdown($("stats-source-type"), stats.by_source_type || {}, (k) => SOURCE_TYPE_LABELS[k] || k);
       renderBreakdown($("stats-source-app"), stats.by_source_app || {}, (k) => k || "unknown");
       renderTopTags($("stats-top-tags"), stats.top_tags || []);
-
-      const totalTodos = stats.action_items_total || 0;
-      const doneTodos = stats.action_items_completed || 0;
-      $("stats-action-summary").textContent = `已完成 ${doneTodos} / ${totalTodos}`;
-      await loadRecentActionItems(stats.from, stats.to, seq);
     } catch (err) {
       if (seq !== state.statsReqSeq || !state.token) return;
       showAlert(`加载统计失败：${err.message}`);
@@ -511,59 +502,6 @@
         switchTab("sessions");
       });
       container.appendChild(btn);
-    }
-  }
-
-  async function loadRecentActionItems(fromISO, toISO, statsSeq) {
-    const container = $("stats-action-items");
-    const params = new URLSearchParams();
-    params.set("limit", "5");
-    if (fromISO) params.set("from", fromISO);
-    if (toISO) params.set("to", toISO);
-
-    const recentList = await apiFetch(`/api/v1/sessions?${params.toString()}`).catch(() => null);
-    if (statsSeq !== state.statsReqSeq || !state.token) return;
-    const recentSessions = (recentList && Array.isArray(recentList.sessions) ? recentList.sessions : []);
-
-    if (!recentSessions.length) {
-      container.replaceChildren();
-      container.appendChild(el("div", "muted", "当前周期暂无行动项"));
-      return;
-    }
-    const details = await Promise.all(
-      recentSessions.slice(0, 5).map((s) => apiFetch(`/api/v1/sessions/${encodeURIComponent(s.session_id)}`).catch(() => null))
-    );
-    if (statsSeq !== state.statsReqSeq || !state.token) return;
-
-    container.replaceChildren();
-    const items = [];
-    for (const d of details) {
-      if (!d || !Array.isArray(d.action_items)) continue;
-      for (const a of d.action_items) {
-        items.push({ sessionId: d.session_id, title: d.title || d.session_id, item: a });
-      }
-    }
-    if (items.length === 0) {
-      container.appendChild(el("div", "muted", "当前周期会话暂无行动项"));
-      return;
-    }
-    for (const entry of items.slice(0, 8)) {
-      const row = el("div", "action-row");
-      const left = el("div");
-      const prefix = entry.item.completed ? "[已完成] " : "[待办] ";
-      left.appendChild(el("div", "", prefix + (entry.item.task || "")));
-      const metaParts = [];
-      if (entry.item.owner) metaParts.push(`负责人: ${entry.item.owner}`);
-      if (entry.item.deadline) metaParts.push(`截止: ${entry.item.deadline}`);
-      if (metaParts.length) {
-        left.appendChild(el("div", "muted", metaParts.join(" · ")));
-      }
-      const link = el("button", "link-btn", entry.title);
-      link.type = "button";
-      link.addEventListener("click", () => jumpToSession(entry.sessionId));
-      row.appendChild(left);
-      row.appendChild(link);
-      container.appendChild(row);
     }
   }
 
@@ -1008,20 +946,6 @@
     } else {
       for (const c of conclusions) {
         conclusionsEl.appendChild(el("li", "", c));
-      }
-    }
-
-    const actionsEl = $("detail-actions");
-    actionsEl.replaceChildren();
-    const actions = Array.isArray(detail.action_items) ? detail.action_items : [];
-    if (actions.length === 0) {
-      actionsEl.appendChild(el("li", "muted", "暂无待办事项"));
-    } else {
-      for (const a of actions) {
-        const parts = [a.completed ? "[已完成]" : "[待办]", a.task || ""];
-        if (a.owner) parts.push(`(${a.owner})`);
-        if (a.deadline) parts.push(`截止 ${a.deadline}`);
-        actionsEl.appendChild(el("li", "", parts.join(" ")));
       }
     }
 

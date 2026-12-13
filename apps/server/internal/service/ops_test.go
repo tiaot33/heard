@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
-	"github.com/tiaot33/heard/apps/server/internal/provider"
 )
 
 func TestUpdateSessionAndRenameSpeakerPreserveRawTranscript(t *testing.T) {
@@ -25,8 +24,8 @@ func TestUpdateSessionAndRenameSpeakerPreserveRawTranscript(t *testing.T) {
 
 	const ts = "2026-12-12T10:00:00Z"
 	if _, err := store.Writer().ExecContext(ctx, `
-		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, summary, key_conclusions_json, action_items_json, tags_json, created_at, updated_at)
-		VALUES ('s-edit', '旧标题', 'desktop_macos', 'feishu', ?, ?, 60000, 'done', '旧摘要', '[]', '[]', '["旧标签"]', ?, ?)
+		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, summary, key_conclusions_json, tags_json, created_at, updated_at)
+		VALUES ('s-edit', '旧标题', 'desktop_macos', 'feishu', ?, ?, 60000, 'done', '旧摘要', '[]', '["旧标签"]', ?, ?)
 	`, ts, ts, ts, ts); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
@@ -51,12 +50,10 @@ func TestUpdateSessionAndRenameSpeakerPreserveRawTranscript(t *testing.T) {
 	}
 
 	updated, err := svc.UpdateSession(ctx, "s-edit", UpdateSessionInput{
-		Title:   new("新会议标题"),
-		Tags:    new([]string{"架构", "架构", "  ", "产品"}),
-		Summary: new("更新后的会议纪要。"),
-		ActionItems: new([]provider.ActionItem{
-			{Task: "补充单测", Owner: "张三", Completed: false},
-		}),
+		Title:          new("新会议标题"),
+		Tags:           new([]string{"架构", "架构", "  ", "产品"}),
+		Summary:        new("更新后的会议纪要。"),
+		KeyConclusions: new([]string{"补充单测"}),
 	})
 	if err != nil {
 		t.Fatalf("UpdateSession: %v", err)
@@ -67,8 +64,8 @@ func TestUpdateSessionAndRenameSpeakerPreserveRawTranscript(t *testing.T) {
 	if !slices.Equal(updated.Tags, []string{"架构", "产品"}) {
 		t.Fatalf("updated tags = %v, want [架构 产品]", updated.Tags)
 	}
-	if len(updated.ActionItems) != 1 || updated.ActionItems[0].Task != "补充单测" {
-		t.Fatalf("updated action items = %+v", updated.ActionItems)
+	if !slices.Equal(updated.KeyConclusions, []string{"补充单测"}) {
+		t.Fatalf("updated key conclusions = %v, want [补充单测]", updated.KeyConclusions)
 	}
 
 	var verAfterEdit int64
@@ -351,14 +348,12 @@ func TestUpdateSessionConflictsDuringActivePipelineJob(t *testing.T) {
 		t.Fatalf("seed job: %v", err)
 	}
 
-	// Summary, key_conclusions, and todos edits must be rejected with ErrConflict while job is active.
 	for _, tc := range []struct {
 		name string
 		in   UpdateSessionInput
 	}{
 		{name: "summary", in: UpdateSessionInput{Summary: new("人工纪要")}},
 		{name: "key_conclusions", in: UpdateSessionInput{KeyConclusions: new([]string{"结论1"})}},
-		{name: "todos", in: UpdateSessionInput{ActionItems: new([]provider.ActionItem{{Task: "跟进"}})}},
 	} {
 		if _, err := svc.UpdateSession(ctx, "s-active", tc.in); !errors.Is(err, ErrConflict) {
 			t.Fatalf("%s update during active job err = %v, want ErrConflict", tc.name, err)
@@ -377,15 +372,14 @@ func TestUpdateSessionConflictsDuringActivePipelineJob(t *testing.T) {
 		t.Fatalf("title = %q, want 人工重命名标题", updated.Title)
 	}
 
-	// Once job completes, summary and todos edits succeed.
 	if _, err := store.Writer().ExecContext(ctx, `UPDATE jobs SET status = 'done' WHERE id = 'job-active'`); err != nil {
 		t.Fatalf("complete job: %v", err)
 	}
 	if _, err := svc.UpdateSession(ctx, "s-active", UpdateSessionInput{
-		Summary:     new("完成后人工纪要"),
-		ActionItems: new([]provider.ActionItem{{Task: "归档"}}),
+		Summary:        new("完成后人工纪要"),
+		KeyConclusions: new([]string{"归档"}),
 	}); err != nil {
-		t.Fatalf("summary/todos update after job done failed: %v", err)
+		t.Fatalf("summary/key_conclusions update after job done failed: %v", err)
 	}
 }
 

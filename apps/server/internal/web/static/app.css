@@ -476,22 +476,6 @@ body {
   color: var(--text);
 }
 
-.action-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.action-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: 7px;
-  background: var(--surface-subtle);
-}
-
 .link-btn {
   appearance: none;
   border: 0;
@@ -625,14 +609,12 @@ body {
   white-space: pre-wrap;
 }
 
-.bullet-list,
-.todo-list {
+.bullet-list {
   margin: 0;
   padding-left: 18px;
 }
 
-.bullet-list li,
-.todo-list li {
+.bullet-list li {
   margin-bottom: 4px;
 }
 

@@ -191,20 +191,19 @@ func TestStreamableHTTPMCPBearerAuthAnd5StepFlowPlusDraftAPI(t *testing.T) {
 		t.Fatalf("unexpected propose_edit output: %+v", editOut)
 	}
 
-	var mcpDrafts struct {
-		Drafts []service.EditDraftItem `json:"drafts"`
-		Total  int                     `json:"total"`
-	}
-	callJSON("list_drafts", map[string]any{"session_id": ovOut.SessionID}, &mcpDrafts)
-	if mcpDrafts.Total != 1 || mcpDrafts.Drafts[0].DraftID != editOut.DraftID {
-		t.Fatalf("unexpected MCP list_drafts output: %+v", mcpDrafts)
+	var ovWithDraft service.SessionOverview
+	callJSON("get_session_overview", map[string]any{"session_id": ovOut.SessionID}, &ovWithDraft)
+	if ovWithDraft.PendingDraftsCount != 1 || len(ovWithDraft.PendingDrafts) != 1 || ovWithDraft.PendingDrafts[0].DraftID != editOut.DraftID {
+		t.Fatalf("unexpected inline pending_drafts in get_session_overview: %+v", ovWithDraft)
 	}
 
-	if res, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name:      "ingest_audio",
-		Arguments: map[string]any{"file_path": "/etc/passwd"},
-	}); err == nil && (res == nil || !res.IsError) {
-		t.Fatalf("expected removed ingest_audio to fail over HTTP /mcp, got res=%+v", res)
+	for _, removedTool := range []string{"ingest_audio", "list_drafts", "get_job_status", "list_hotwords", "add_hotwords", "delete_hotwords"} {
+		if res, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+			Name:      removedTool,
+			Arguments: map[string]any{},
+		}); err == nil && (res == nil || !res.IsError) {
+			t.Fatalf("expected removed tool %q to fail over HTTP /mcp, got res=%+v", removedTool, res)
+		}
 	}
 
 	listResp, err := httpClient.Get(ts.URL + "/api/v1/drafts?session_id=sess-http-1&status=pending_review")

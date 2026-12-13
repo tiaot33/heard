@@ -276,9 +276,6 @@ func TestOpenAICompatLLMStructuredChineseJSONFixture(t *testing.T) {
 			"title_suggestion": "Q3 服务端语音流水线评审",
 			"summary": "会议明确了服务端采用纯云端 API 与单文件 SQLite 方案，并在低配 VPS 上控制并发。",
 			"key_conclusions": ["采用单文件 SQLite WAL 模式", "双轨录音先拆声道再送云端转写"],
-			"action_items": [
-				{"task": "完成 30 分钟双轨音频压测", "owner": "张三", "deadline": "本周五"}
-			],
 			"tags": ["架构评审", "SQLite", "架构评审"],
 			"speaker_hints": [
 				{"speaker_label": "spk_0", "display_name": "张三", "confidence": 0.92, "reason": "我方称呼 spk_0 为张总且对方自我介绍为张三"},
@@ -319,8 +316,8 @@ func TestOpenAICompatLLMStructuredChineseJSONFixture(t *testing.T) {
 	if res.TitleSuggestion != "Q3 服务端语音流水线评审" {
 		t.Errorf("TitleSuggestion = %q", res.TitleSuggestion)
 	}
-	if len(res.KeyConclusions) != 2 || len(res.ActionItems) != 1 || res.ActionItems[0].Owner != "张三" {
-		t.Fatalf("unexpected conclusions/actions: %+v", res)
+	if len(res.KeyConclusions) != 2 {
+		t.Fatalf("unexpected conclusions: %+v", res)
 	}
 	if len(res.Tags) != 2 {
 		t.Fatalf("expected deduplicated tags, got %v", res.Tags)

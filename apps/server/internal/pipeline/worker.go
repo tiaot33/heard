@@ -475,7 +475,6 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 			DurationMs:            sessStats.TotalAudioDurationMs,
 			Summary:               summaryOut.Summary,
 			KeyConclusionsJSON:    summaryOut.KeyConclusionsJSON,
-			ActionItemsJSON:       summaryOut.ActionItemsJSON,
 			NewTags:               summaryOut.NewTags,
 			StatsJSON:             string(statsBytes),
 			Now:                   doneNow,

@@ -18,7 +18,6 @@ const minSpeakerHintConfidence = 0.5
 type SummaryOutput struct {
 	Summary            string
 	KeyConclusionsJSON string
-	ActionItemsJSON    string
 	NewTags            []string
 	Drafts             []db.EditDraft
 }
@@ -63,15 +62,6 @@ func BuildSummaryOutput(sess db.Session, speakers []stats.SpeakerStats, res prov
 	conclusionsBytes, err := json.Marshal(conclusions)
 	if err != nil {
 		return SummaryOutput{}, fmt.Errorf("marshal key conclusions: %w", err)
-	}
-
-	actionItems := res.ActionItems
-	if actionItems == nil {
-		actionItems = []provider.ActionItem{}
-	}
-	actionBytes, err := json.Marshal(actionItems)
-	if err != nil {
-		return SummaryOutput{}, fmt.Errorf("marshal action items: %w", err)
 	}
 
 	knownSpeakers := make(map[string]bool, len(speakers))
@@ -169,7 +159,6 @@ func BuildSummaryOutput(sess db.Session, speakers []stats.SpeakerStats, res prov
 	return SummaryOutput{
 		Summary:            strings.TrimSpace(res.Summary),
 		KeyConclusionsJSON: string(conclusionsBytes),
-		ActionItemsJSON:    string(actionBytes),
 		NewTags:            slices.Clone(res.Tags),
 		Drafts:             drafts,
 	}, nil

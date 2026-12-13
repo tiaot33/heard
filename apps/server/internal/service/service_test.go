@@ -213,11 +213,11 @@ func TestVoiceStatsAggregation(t *testing.T) {
 	svc, store, _ := setupServiceTest(t)
 
 	if _, err := store.Writer().ExecContext(ctx, `
-		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, action_items_json, tags_json, created_at, updated_at)
+		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, tags_json, created_at, updated_at)
 		VALUES
-			('vs1', '周会', 'desktop_macos', 'tencent_meeting', '2026-12-10T10:00:00Z', '2026-12-10T11:00:00Z', 3600000, 'done', '[{"task":"跟进报价"},{"task":"发纪要"}]', '["预算","周会"]', '2026-12-10T11:00:00Z', '2026-12-10T11:00:00Z'),
-			('vs2', '同步', 'desktop_windows', 'feishu', '2026-12-11T10:00:00Z', '2026-12-11T10:30:00Z', 1800000, 'done', '[{"task":"评审接口"}]', '["预算","架构"]', '2026-12-11T10:30:00Z', '2026-12-11T10:30:00Z'),
-			('vs-old', '上月', 'phone_memo', '', '2026-10-01T10:00:00Z', '2026-10-01T10:30:00Z', 1800000, 'done', '[{"task":"旧待办"}]', '["旧标签"]', '2026-10-01T10:30:00Z', '2026-10-01T10:30:00Z')
+			('vs1', '周会', 'desktop_macos', 'tencent_meeting', '2026-12-10T10:00:00Z', '2026-12-10T11:00:00Z', 3600000, 'done', '["预算","周会"]', '2026-12-10T11:00:00Z', '2026-12-10T11:00:00Z'),
+			('vs2', '同步', 'desktop_windows', 'feishu', '2026-12-11T10:00:00Z', '2026-12-11T10:30:00Z', 1800000, 'done', '["预算","架构"]', '2026-12-11T10:30:00Z', '2026-12-11T10:30:00Z'),
+			('vs-old', '上月', 'phone_memo', '', '2026-10-01T10:00:00Z', '2026-10-01T10:30:00Z', 1800000, 'done', '["旧标签"]', '2026-10-01T10:30:00Z', '2026-10-01T10:30:00Z')
 	`); err != nil {
 		t.Fatalf("seed stats sessions: %v", err)
 	}
@@ -236,7 +236,7 @@ func TestVoiceStatsAggregation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetVoiceStats week: %v", err)
 	}
-	if out.SessionCount != 2 || out.TotalDurationMs != 5400000 || out.ActionItemsTotal != 3 || out.TotalTurns != 40 {
+	if out.SessionCount != 2 || out.TotalDurationMs != 5400000 || out.TotalTurns != 40 {
 		t.Fatalf("unexpected voice stats totals: %+v", out)
 	}
 	if out.SelfTalkDurationMs != 1500000 || out.RemoteTalkDuration != 2000000 {
@@ -320,7 +320,7 @@ func TestProposeApproveRejectDraftKeepsTranscriptImmutable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProposeEdit update_summary: %v", err)
 	}
-	todosDraft, err := svc.ProposeEdit(ctx, ProposeEditInput{
+	if _, err := svc.ProposeEdit(ctx, ProposeEditInput{
 		SessionID: "s-edit",
 		EditType:  "update_todos",
 		Payload: map[string]any{
@@ -329,17 +329,18 @@ func TestProposeApproveRejectDraftKeepsTranscriptImmutable(t *testing.T) {
 			},
 		},
 		Reason: "补充待办",
-	})
-	if err != nil {
-		t.Fatalf("ProposeEdit update_todos: %v", err)
+	}); err == nil {
+		t.Fatal("expected ValidationError for removed update_todos edit_type")
+	} else if _, ok := errors.AsType[*ValidationError](err); !ok {
+		t.Fatalf("expected *ValidationError for update_todos, got %T (%v)", err, err)
 	}
 
 	ovBefore, err := svc.GetSessionOverview(ctx, "s-edit")
 	if err != nil {
 		t.Fatalf("GetSessionOverview before review: %v", err)
 	}
-	if ovBefore.PendingDraftsCount != 4 {
-		t.Fatalf("pending_drafts_count = %d, want 4", ovBefore.PendingDraftsCount)
+	if ovBefore.PendingDraftsCount != 3 || len(ovBefore.PendingDrafts) != 3 {
+		t.Fatalf("pending drafts = (count=%d, len=%d), want (3, 3)", ovBefore.PendingDraftsCount, len(ovBefore.PendingDrafts))
 	}
 
 	if approved, err := svc.ApproveDraft(ctx, renameDraft.DraftID); err != nil || approved.Status != "approved" {
@@ -353,9 +354,6 @@ func TestProposeApproveRejectDraftKeepsTranscriptImmutable(t *testing.T) {
 	}
 	if _, err := svc.ApproveDraft(ctx, summaryDraft.DraftID); err != nil {
 		t.Fatalf("ApproveDraft summary: %v", err)
-	}
-	if _, err := svc.ApproveDraft(ctx, todosDraft.DraftID); err != nil {
-		t.Fatalf("ApproveDraft todos: %v", err)
 	}
 
 	afterHash := hashTranscriptSegmentsTable(t, store)
@@ -375,7 +373,7 @@ func TestProposeApproveRejectDraftKeepsTranscriptImmutable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetSessionOverview after review: %v", err)
 	}
-	if ovAfter.Title != "旧标题" || ovAfter.Summary != "更新后的清晰摘要" || len(ovAfter.KeyConclusions) != 1 || len(ovAfter.ActionItems) != 1 || ovAfter.PendingDraftsCount != 0 {
+	if ovAfter.Title != "旧标题" || ovAfter.Summary != "更新后的清晰摘要" || len(ovAfter.KeyConclusions) != 1 || ovAfter.PendingDraftsCount != 0 || len(ovAfter.PendingDrafts) != 0 || ovAfter.PendingDrafts == nil {
 		t.Fatalf("unexpected session overview after draft review: %+v", ovAfter)
 	}
 }
@@ -483,6 +481,190 @@ func TestServiceHotwordsCRUDAndValidation(t *testing.T) {
 	}
 	if del.Deleted != 1 || del.Total != 1 || len(del.Hotwords) != 1 || del.Hotwords[0].Term != "OceanBase" {
 		t.Fatalf("unexpected DeleteHotwords output: %+v", del)
+	}
+}
+
+func TestServiceManageHotwords(t *testing.T) {
+	ctx := t.Context()
+	svc, _, _ := setupServiceTest(t)
+
+	viewEmpty, err := svc.ManageHotwords(ctx, ManageHotwordsInput{})
+	if err != nil || viewEmpty.Added != 0 || viewEmpty.Deleted != 0 || viewEmpty.Total != 0 || len(viewEmpty.Hotwords) != 0 {
+		t.Fatalf("view-only empty = (%+v, %v)", viewEmpty, err)
+	}
+
+	added, err := svc.ManageHotwords(ctx, ManageHotwordsInput{
+		Add: []string{"  TiDB ", "OceanBase", "TiDB"},
+	})
+	if err != nil || added.Added != 2 || added.Deleted != 0 || added.Total != 2 || len(added.Hotwords) != 2 {
+		t.Fatalf("add-only = (%+v, %v)", added, err)
+	}
+
+	deleted, err := svc.ManageHotwords(ctx, ManageHotwordsInput{
+		Delete: []string{" TiDB ", "NonExistent"},
+	})
+	if err != nil || deleted.Added != 0 || deleted.Deleted != 1 || deleted.Total != 1 || deleted.Hotwords[0].Term != "OceanBase" {
+		t.Fatalf("delete-only = (%+v, %v)", deleted, err)
+	}
+
+	combined, err := svc.ManageHotwords(ctx, ManageHotwordsInput{
+		Add:    []string{"Deepgram", "Anker", " Deepgram "},
+		Delete: []string{"OceanBase"},
+	})
+	if err != nil || combined.Added != 2 || combined.Deleted != 1 || combined.Total != 2 {
+		t.Fatalf("combined = (%+v, %v)", combined, err)
+	}
+
+	if _, err := svc.ManageHotwords(ctx, ManageHotwordsInput{Add: []string{"bad\nterm"}}); err == nil {
+		t.Fatal("expected ValidationError for invalid add term")
+	} else if _, ok := errors.AsType[*ValidationError](err); !ok {
+		t.Fatalf("expected *ValidationError, got %T (%v)", err, err)
+	}
+	if _, err := svc.ManageHotwords(ctx, ManageHotwordsInput{Delete: []string{"   "}}); err == nil {
+		t.Fatal("expected ValidationError for blank delete term")
+	} else if _, ok := errors.AsType[*ValidationError](err); !ok {
+		t.Fatalf("expected *ValidationError, got %T (%v)", err, err)
+	}
+}
+
+func TestProposeEditDuplicatePendingDraftDetectionAndInlineOverview(t *testing.T) {
+	ctx := t.Context()
+	svc, store, _ := setupServiceTest(t)
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, summary, created_at, updated_at)
+		VALUES ('s-dup', '原标题', 'desktop_macos', 'feishu', '2026-12-12T09:00:00Z', '2026-12-12T10:00:00Z', 3600000, 'done', '原摘要', '2026-12-12T10:00:00Z', '2026-12-12T10:00:00Z')
+	`); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	d1, err := svc.ProposeEdit(ctx, ProposeEditInput{
+		SessionID: "s-dup",
+		EditType:  "update_title",
+		Payload:   map[string]any{"title": "新标题A"},
+		Reason:    "第一次提议",
+	})
+	if err != nil {
+		t.Fatalf("ProposeEdit d1: %v", err)
+	}
+
+	if _, err := svc.ProposeEdit(ctx, ProposeEditInput{
+		SessionID: "s-dup",
+		EditType:  "update_title",
+		Payload:   map[string]any{"title": "  新标题A  "},
+		Reason:    "重复提议",
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict for duplicate pending draft, got %v", err)
+	}
+
+	d2, err := svc.ProposeEdit(ctx, ProposeEditInput{
+		SessionID: "s-dup",
+		EditType:  "update_title",
+		Payload:   map[string]any{"title": "新标题B"},
+		Reason:    "不同标题方案",
+	})
+	if err != nil {
+		t.Fatalf("ProposeEdit distinct payload d2: %v", err)
+	}
+
+	ov, err := svc.GetSessionOverview(ctx, "s-dup")
+	if err != nil {
+		t.Fatalf("GetSessionOverview: %v", err)
+	}
+	if ov.PendingDraftsCount != 2 || len(ov.PendingDrafts) != 2 {
+		t.Fatalf("expected 2 inline pending drafts, got count=%d len=%d", ov.PendingDraftsCount, len(ov.PendingDrafts))
+	}
+
+	if _, err := svc.RejectDraft(ctx, d1.DraftID); err != nil {
+		t.Fatalf("RejectDraft d1: %v", err)
+	}
+	d1Again, err := svc.ProposeEdit(ctx, ProposeEditInput{
+		SessionID: "s-dup",
+		EditType:  "update_title",
+		Payload:   map[string]any{"title": "新标题A"},
+		Reason:    "拒绝后重新提议",
+	})
+	if err != nil {
+		t.Fatalf("ProposeEdit after rejection: %v", err)
+	}
+
+	if _, err := svc.ApproveDraft(ctx, d2.DraftID); err != nil {
+		t.Fatalf("ApproveDraft d2: %v", err)
+	}
+	if _, err := svc.RejectDraft(ctx, d1Again.DraftID); err != nil {
+		t.Fatalf("RejectDraft d1Again: %v", err)
+	}
+
+	ovEmpty, err := svc.GetSessionOverview(ctx, "s-dup")
+	if err != nil {
+		t.Fatalf("GetSessionOverview empty drafts: %v", err)
+	}
+	if ovEmpty.PendingDraftsCount != 0 || ovEmpty.PendingDrafts == nil || len(ovEmpty.PendingDrafts) != 0 {
+		t.Fatalf("expected empty non-nil pending_drafts, got %+v", ovEmpty.PendingDrafts)
+	}
+
+	if _, err := svc.ProposeEdit(ctx, ProposeEditInput{
+		SessionID: "s-dup",
+		EditType:  "update_title",
+		Payload:   map[string]any{"title": "新标题B"},
+		Reason:    "审批后再提议",
+	}); err != nil {
+		t.Fatalf("ProposeEdit after approval should be allowed: %v", err)
+	}
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO edit_drafts (id, session_id, edit_type, payload_json, diff_preview, reason, status, source, created_at)
+		VALUES ('legacy-untrimmed-summary', 's-dup', 'update_summary', '{"summary":"报价","key_conclusions":[" 周五确认 "]}', 'diff', '旧版本草稿', 'pending_review', 'external', '2026-12-12T10:05:00Z')
+	`); err != nil {
+		t.Fatalf("seed legacy untrimmed summary draft: %v", err)
+	}
+	if _, err := svc.ProposeEdit(ctx, ProposeEditInput{
+		SessionID: "s-dup",
+		EditType:  "update_summary",
+		Payload:   map[string]any{"summary": "报价", "key_conclusions": []string{"周五确认"}},
+		Reason:    "重复提议旧版纪要草稿",
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict against legacy untrimmed summary draft, got %v", err)
+	}
+
+	longReason := strings.Repeat("长理由内容", 200)
+	longTitle := strings.Repeat("标题", 200)
+	longDraft, err := svc.ProposeEdit(ctx, ProposeEditInput{
+		SessionID: "s-dup",
+		EditType:  "update_title",
+		Payload:   map[string]any{"title": longTitle},
+		Reason:    longReason,
+	})
+	if err != nil {
+		t.Fatalf("ProposeEdit long draft: %v", err)
+	}
+	ovLong, err := svc.GetSessionOverview(ctx, "s-dup")
+	if err != nil {
+		t.Fatalf("GetSessionOverview long draft: %v", err)
+	}
+	foundLong := false
+	for _, d := range ovLong.PendingDrafts {
+		if d.DraftID == longDraft.DraftID {
+			foundLong = true
+			if len([]rune(d.Reason)) > maxInlinePendingDraftRunes+3 || !strings.HasSuffix(d.Reason, "...") {
+				t.Fatalf("expected truncated inline reason, got len=%d", len([]rune(d.Reason)))
+			}
+			if len([]rune(d.DiffPreview)) > maxInlinePendingDraftRunes+3 || !strings.HasSuffix(d.DiffPreview, "...") {
+				t.Fatalf("expected truncated inline diff_preview, got len=%d", len([]rune(d.DiffPreview)))
+			}
+		}
+	}
+	if !foundLong {
+		t.Fatalf("long draft %q missing from inline pending_drafts", longDraft.DraftID)
+	}
+	fullDrafts, err := svc.ListDrafts(ctx, ListDraftsInput{SessionID: "s-dup", Status: "pending_review"})
+	if err != nil {
+		t.Fatalf("ListDrafts: %v", err)
+	}
+	for _, d := range fullDrafts {
+		if d.DraftID == longDraft.DraftID && d.Reason != longReason {
+			t.Fatalf("ListDrafts truncated full reason: got len=%d want %d", len(d.Reason), len(longReason))
+		}
 	}
 }
 
@@ -600,7 +782,7 @@ func TestLiveEndToEnd40SegmentsCorrectionSearchAndTranscript(t *testing.T) {
 	})
 	sumRespBytes, _ := json.Marshal(map[string]any{
 		"choices": []map[string]any{
-			{"message": map[string]any{"content": `{"summary":"确认飞书妙记、Tauri、SQLite、Whisper 与 Deepgram 接入细节。","key_conclusions":["保留原始逐字稿不可变"],"action_items":[],"tags":["技术评审"],"speaker_hints":[]}`}},
+			{"message": map[string]any{"content": `{"summary":"确认飞书妙记、Tauri、SQLite、Whisper 与 Deepgram 接入细节。","key_conclusions":["保留原始逐字稿不可变"],"tags":["技术评审"],"speaker_hints":[]}`}},
 		},
 	})
 

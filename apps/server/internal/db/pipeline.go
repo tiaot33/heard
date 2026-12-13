@@ -64,7 +64,6 @@ type Session struct {
 	Status             string
 	Summary            string
 	KeyConclusionsJSON string
-	ActionItemsJSON    string
 	TagsJSON           string
 	StatsJSON          string
 	CreatedAt          string
@@ -150,7 +149,6 @@ type PipelineCompletion struct {
 	DurationMs            int64
 	Summary               string
 	KeyConclusionsJSON    string
-	ActionItemsJSON       string
 	NewTags               []string
 	StatsJSON             string
 	Now                   time.Time
@@ -728,7 +726,7 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (Session, erro
 	return scanSession(s.reader.QueryRowContext(ctx, `
 		SELECT id, session_client_id, title, source_type, source_app, device_name,
 		       started_at, ended_at, duration_ms, primary_asset_id, status,
-		       summary, key_conclusions_json, action_items_json, tags_json, stats_json,
+		       summary, key_conclusions_json, tags_json, stats_json,
 		       created_at, updated_at
 		FROM sessions
 		WHERE id = ?
@@ -739,7 +737,7 @@ func getSessionTx(ctx context.Context, tx *sql.Tx, sessionID string) (Session, e
 	return scanSession(tx.QueryRowContext(ctx, `
 		SELECT id, session_client_id, title, source_type, source_app, device_name,
 		       started_at, ended_at, duration_ms, primary_asset_id, status,
-		       summary, key_conclusions_json, action_items_json, tags_json, stats_json,
+		       summary, key_conclusions_json, tags_json, stats_json,
 		       created_at, updated_at
 		FROM sessions
 		WHERE id = ?
@@ -755,7 +753,7 @@ func scanSession(row *sql.Row) (Session, error) {
 	err := row.Scan(
 		&sess.ID, &clientID, &sess.Title, &sess.SourceType, &sess.SourceApp, &sess.DeviceName,
 		&sess.StartedAt, &sess.EndedAt, &sess.DurationMs, &primaryAssetID, &sess.Status,
-		&sess.Summary, &sess.KeyConclusionsJSON, &sess.ActionItemsJSON, &sess.TagsJSON, &sess.StatsJSON,
+		&sess.Summary, &sess.KeyConclusionsJSON, &sess.TagsJSON, &sess.StatsJSON,
 		&sess.CreatedAt, &sess.UpdatedAt,
 	)
 	if err != nil {
@@ -1452,16 +1450,15 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 			curDurationMs         int64
 			curSummary            string
 			curKeyConclusionsJSON string
-			curActionItemsJSON    string
 			currentTagsJSON       string
 		)
 		if err := tx.QueryRowContext(ctx, `
-			SELECT started_at, ended_at, duration_ms, summary, key_conclusions_json, action_items_json, tags_json
+			SELECT started_at, ended_at, duration_ms, summary, key_conclusions_json, tags_json
 			FROM sessions
 			WHERE id = ?
 		`, p.SessionID).Scan(
 			&curStartedAt, &curEndedAt, &curDurationMs,
-			&curSummary, &curKeyConclusionsJSON, &curActionItemsJSON, &currentTagsJSON,
+			&curSummary, &curKeyConclusionsJSON, &currentTagsJSON,
 		); err != nil {
 			return fmt.Errorf("query current session state: %w", err)
 		}
@@ -1469,11 +1466,9 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 
 		summary := curSummary
 		keyConclusionsJSON := cmp.Or(curKeyConclusionsJSON, "[]")
-		actionItemsJSON := cmp.Or(curActionItemsJSON, "[]")
 		if p.UpdateSummary {
 			summary = p.Summary
 			keyConclusionsJSON = cmp.Or(p.KeyConclusionsJSON, "[]")
-			actionItemsJSON = cmp.Or(p.ActionItemsJSON, "[]")
 		}
 
 		durationMs := curDurationMs
@@ -1493,14 +1488,13 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 			    duration_ms = ?,
 			    summary = ?,
 			    key_conclusions_json = ?,
-			    action_items_json = ?,
 			    tags_json = ?,
 			    stats_json = ?,
 			    status = 'done',
 			    updated_at = ?
 			WHERE id = ?
 		`,
-			endedAt, durationMs, summary, keyConclusionsJSON, actionItemsJSON, mergedTagsJSON, p.StatsJSON,
+			endedAt, durationMs, summary, keyConclusionsJSON, mergedTagsJSON, p.StatsJSON,
 			nowStr, p.SessionID,
 		); err != nil {
 			return fmt.Errorf("update completed session: %w", err)
