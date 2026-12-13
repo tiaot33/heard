@@ -21,6 +21,7 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
 	"github.com/tiaot33/heard/apps/server/internal/pipeline"
 	"github.com/tiaot33/heard/apps/server/internal/provider"
+	"github.com/tiaot33/heard/apps/server/internal/pullsync"
 	"github.com/tiaot33/heard/apps/server/internal/service"
 	"github.com/tiaot33/heard/apps/server/internal/web"
 )
@@ -98,6 +99,11 @@ func runServe(args []string) error {
 		return fmt.Errorf("init pipeline worker: %w", err)
 	}
 
+	pullScheduler, err := buildPullSyncScheduler(cfg, store, ingestSvc, logger)
+	if err != nil {
+		return fmt.Errorf("init pullsync scheduler: %w", err)
+	}
+
 	webHandler, err := web.New(web.Config{
 		Service:    appSvc,
 		ArchiveDir: cfg.ArchiveDir(),
@@ -143,6 +149,16 @@ func runServe(args []string) error {
 		)
 		wg.Go(func() {
 			pipelineWorker.Run(ctx)
+		})
+	}
+	if pullScheduler != nil {
+		logger.Info("pullsync scheduler enabled",
+			"anker_lark_enabled", cfg.AnkerLarkEnabled,
+			"anker_lark_filter_mode", cfg.AnkerLarkFilterMode,
+			"anker_lark_poll_interval", cfg.AnkerLarkPollInterval.String(),
+		)
+		wg.Go(func() {
+			pullScheduler.Run(ctx)
 		})
 	}
 
@@ -282,6 +298,45 @@ func buildPipelineWorker(cfg config.Config, store *db.Store, emb provider.Embedd
 		Workers:      cfg.PipelineWorkers,
 		LeaseTTL:     cfg.PipelineLeaseTTL,
 		PollInterval: cfg.PipelinePollInterval,
+		Logger:       logger,
+	})
+}
+
+func buildPullSyncScheduler(cfg config.Config, store *db.Store, ingestSvc *ingest.Service, logger *slog.Logger) (*pullsync.Scheduler, error) {
+	var adapters []pullsync.SourceAdapter
+	if cfg.AnkerLarkEnabled {
+		adapter, err := pullsync.NewAnkerLarkAdapter(pullsync.AnkerLarkConfig{
+			Bin:            cfg.AnkerLarkBin,
+			Profile:        cfg.AnkerLarkProfile,
+			OwnerIDs:       cfg.AnkerLarkOwnerIDs,
+			FilterMode:     pullsync.AnkerLarkFilterMode(cfg.AnkerLarkFilterMode),
+			CommandTimeout: cfg.AnkerLarkCommandTimeout,
+			MaxFileBytes:   cfg.AnkerLarkMaxFileBytes,
+			Logger:         logger,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("init anker lark adapter: %w", err)
+		}
+		adapters = append(adapters, adapter)
+	}
+	if len(adapters) == 0 {
+		return nil, nil
+	}
+
+	runner, err := pullsync.NewRunner(pullsync.RunnerConfig{
+		Store:       store,
+		Ingest:      ingestSvc,
+		Logger:      logger,
+		ItemTimeout: 15 * time.Minute,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init pullsync runner: %w", err)
+	}
+
+	return pullsync.NewScheduler(pullsync.SchedulerConfig{
+		Runner:       runner,
+		Adapters:     adapters,
+		PollInterval: cfg.AnkerLarkPollInterval,
 		Logger:       logger,
 	})
 }
