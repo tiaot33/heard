@@ -2,7 +2,7 @@
 
 `heard` 是一套**个人全场景语音记忆系统**：用极简电脑双轨内录器采集会议声音，经由统一音频收件箱汇聚到轻量 Go 服务端完成云端转写、说话人归类、统计分析与 AI 纪要，最终通过 MCP / CLI / SDK + `SKILL.md` 开放给个人 AI 使用。
 
-> **项目阶段与交接必读**：本项目从 `/Users/dur/code/airpods-record` 的路线 B 方案独立拆出（不含硬件录音豆研发）。**一期与二期全部 10 个核心开发 Issue 均已落地合入 `main`**：含双端 `apps/recorder`（macOS CoreAudio Process Tap + Windows WASAPI Process Loopback/自动降级 + 无损 WAV / BSD Ogg Opus 编码 + `config.json` 持久化热更新）、纯 Rust 原生桌面托盘与设置端 `apps/desktop`（`longbridge/nsh` 0.9.0，单进程内嵌 `heard_recorder`），以及完整 Go `apps/server`（收件箱、个人热词表 ASR 透传、LLM 稀疏词级 Patch 错字校对、`pullsync` 拉取底座、`inbox/plaud` 与 `inbox/anker` 时间提取、安克录音豆 `lark-cli` 适配器与纯 Go Plaud V2 适配器及 CLI 令牌托管）。当前剩余外部硬件实测项为 Windows 真机实测（#4/#9）与已绑设备的 Plaud 真账号 Live 联调（#14），以及可选 `apps/local-infer`（服务端隐私与静态加密增强暂缓）。开始修改代码前，请先阅读 [docs/architecture.md](docs/architecture.md)、[docs/background-handoff.md](docs/background-handoff.md) 与 [docs/desktop-gui-adr.md](docs/desktop-gui-adr.md)。
+> **项目现状与交接必读**：本项目从 `/Users/dur/code/airpods-record` 的路线 B 方案独立拆出（不含硬件录音豆研发）。当前仓库已包含完整可运行的核心模块：跨平台双轨采集器 `apps/recorder`（macOS CoreAudio Process Tap + Windows WASAPI Process Loopback/自动降级 + 无损 WAV / BSD Ogg Opus 编码 + `config.json` 热更新）、原生桌面托盘与设置端 `apps/desktop`（`longbridge/nsh` 0.9.0，单进程内嵌 `heard_recorder`）、Go 服务端 `apps/server`（统一收件箱、`inbox/plaud` 与 `inbox/anker` 时间提取、安克录音豆 `lark-cli` 与纯 Go Plaud V2 拉取适配器、个人热词表与 LLM 稀疏词级错字校对、SQLite 混合检索、MCP/CLI 与离线管理台）以及 `packages/skill`。尚未在真实外部硬件环境实测的项为 Windows 真机录制/桌面端验证与已绑定设备的 Plaud 账号实测；可选本地声纹推理端 `apps/local-infer` 暂未实现，归档静态加密增强暂缓。开始修改代码前，请先阅读 [docs/architecture.md](docs/architecture.md)、[docs/background-handoff.md](docs/background-handoff.md) 与 [docs/desktop-gui-adr.md](docs/desktop-gui-adr.md)。
 
 ---
 
@@ -64,7 +64,6 @@
 - `docs/background-handoff.md`：从前期调研与讨论带入的完整背景交接、已拍板决策与待确认项。
 - `docs/architecture.md`：整体四层架构、数据流、云端处理流水线与低配 VPS 性能论证。
 - `docs/desktop-gui-adr.md`：桌面端托盘与配置界面 4 方案实测对比及 `longbridge/nsh` 架构决策记录（ADR）。
-- `docs/phase2-plan.md`：二期分 Issue 交付计划、验收门禁与当前执行进度。
 - `docs/local-infer-architecture.md`：可选本地算力推理端（`apps/local-infer`）架构设计与云端声纹 API 评估。
 - `docs/research/desktop-meeting-audio-capture/`：macOS/Windows 电脑会议内录深度调研报告、独立核查（`verify.md`）与四个一手专题笔记（`notes/`）。
 - `contracts/`：前后端与 AI 工具契约（`ingest-meta.schema.json`、`mcp-tools.md`）。

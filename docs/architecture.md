@@ -2,7 +2,7 @@
 
 > **一句话定位**：**采集端（Rust）只管录音外传，处理中心（Go，纯接云端 API）只管转写/统计/存记忆，AI 接入层（MCP / CLI + Skill + 极薄管理台）只管对外开放能力**——三层彻底解耦，极简轻量化，一台 1C1G / 2C2G 低配云服务器即可常驻运行。
 >
-> **当前落地进度**：一期与二期全部 10 个核心开发子 Issue 均已落地合入 `main`：包括双端 `apps/recorder`（macOS CoreAudio Process Tap + Windows WASAPI Process Loopback/自动降级、AirPods HFP 自愈、黑名单与会议感知、10 秒预录、60 秒切片、无损 WAV / BSD Ogg Opus 编码、`config.json` 持久化热更新、离线 `outbox` 与 Unix Socket / Named Pipe 控录）、跨平台原生桌面托盘与设置壳 `apps/desktop`（`longbridge/nsh` 0.9.0 纯 Rust 单进程内嵌 `heard_recorder`），以及完整 `apps/server`（收件箱、个人热词表 ASR 透传、LLM 稀疏词级 Patch 错字校对、可插拔 `pullsync` 底座与 `inbox/plaud` / `inbox/anker` 容器时间提取、安克录音豆 `lark-cli` 与纯 Go Plaud V2 双硬件拉取适配器、SQLite migration v6 + 内存余弦混合检索、MCP/CLI、极薄 `embed.FS` 管理台与 VPS Docker 包）。当前剩余外部硬件实测项为 Windows 真机实测（#4/#9）、已绑设备 Plaud 真账号 Live 联调（#14），以及可选 `apps/local-infer` 本地声纹推理节点（服务端隐私与静态加密增强暂缓）。
+> **系统现状**：当前代码库已覆盖采集、同步、处理与检索完整主链路：双端 `apps/recorder`（macOS CoreAudio Process Tap + Windows WASAPI Process Loopback/自动降级、AirPods HFP 自愈、黑名单与会议感知、10 秒预录、60 秒切片、无损 WAV / BSD Ogg Opus 编码、`config.json` 热更新、离线 `outbox` 与 Unix Socket / Named Pipe 控录）、跨平台原生桌面托盘与设置壳 `apps/desktop`（`longbridge/nsh` 0.9.0 纯 Rust 单进程内嵌 `heard_recorder`），以及 `apps/server`（统一收件箱、个人热词表 ASR 透传、LLM 稀疏词级 Patch 错字校对、可插拔 `pullsync` 底座、`inbox/plaud` 与 `inbox/anker` 容器时间提取、安克录音豆 `lark-cli` 与纯 Go Plaud V2 拉取适配器、SQLite WAL + FTS5 + 内存余弦混合检索、MCP/CLI、极薄 `embed.FS` 管理台与 VPS Docker 包）。Windows 端与绑定硬件后的 Plaud 真账号尚未在实机/真账号完成端到端验证；可选的本地声纹推理节点 `apps/local-infer` 暂未实现，归档静态加密增强暂缓。
 
 ---
 
@@ -60,7 +60,7 @@ flowchart LR
 
 * **HTTPS 上传接口**：`POST /api/v1/ingest/upload`（Bearer Token 鉴权，基于音频 SHA-256 哈希幂等去重，防重复扣云端转写费）。支持电脑内录器直传，也支持手机快捷指令一键分享上传。
 * **同步目录监听**：监控配置的 `inbox/` 目录（可对接 iCloud / Syncthing / WebDAV），支持 `inbox/plaud/`、`inbox/anker/` 子目录自动识别并标为 `offline_bean`，优先提取音频容器 `creation_time` 与文件名时间戳还原真实 `started_at`，处理完成后归档。
-* **可插拔 Pull 同步底座与硬件适配器（`internal/pullsync`）**：已落地统一 `SourceAdapter` 契约、`pull_sync_cursors` 游标持久化（CAS 版本防并发覆写）、退避重试与外部 ID + SHA-256 双重去重，并内置安克录音豆 `AnkerLarkAdapter`（#13 / PR #20，调本地 `lark-cli` + 纯 Go 流式拉取）与 Plaud V2 `PlaudAdapter`（#14 / PR #21，纯 Go `net/http` + `heard plaud` CLI 令牌托管，支持两者并行启用）。
+* **可插拔 Pull 同步底座与硬件适配器（`internal/pullsync`）**：提供统一 `SourceAdapter` 契约、`pull_sync_cursors` 游标持久化（CAS 版本防并发覆写）、退避重试与外部 ID + SHA-256 双重去重，内置安克录音豆 `AnkerLarkAdapter`（调用本机 `lark-cli` + 纯 Go 流式拉取）与 Plaud V2 `PlaudAdapter`（纯 Go `net/http` + `heard plaud` CLI 令牌托管），支持并行启用。
 
 ### ③ 统一处理与存储中心（`apps/server`，Go 单体二进制 + 纯云端 API）
 
