@@ -2,9 +2,11 @@ package httpapi
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
 	"io"
@@ -12,6 +14,8 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,17 +23,21 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
 	"github.com/tiaot33/heard/apps/server/internal/mcp"
+	"github.com/tiaot33/heard/apps/server/internal/provider"
 	"github.com/tiaot33/heard/apps/server/internal/pullsync"
 	"github.com/tiaot33/heard/apps/server/internal/service"
 	"github.com/tiaot33/heard/apps/server/internal/web"
 )
 
 const (
-	maxMetaPartBytes        = 1 << 20
-	maxDraftActionBodyBytes = 64 << 10
-	maxHotwordsBodyBytes    = 128 << 10
-	maxPlaudTokenBodyBytes  = pullsync.MaxPlaudTokenImportBytes
-	responseWriteDeadline   = 30 * time.Second
+	maxMetaPartBytes          = 1 << 20
+	maxDraftActionBodyBytes   = 64 << 10
+	maxHotwordsBodyBytes      = 128 << 10
+	maxSessionUpdateBodyBytes = 256 << 10
+	maxPlaudTokenBodyBytes    = pullsync.MaxPlaudTokenImportBytes
+	defaultSearchAPILimit     = 20
+	maxSearchAPILimit         = 100
+	responseWriteDeadline     = 30 * time.Second
 )
 
 type HandlerOption func(*Handler)
@@ -99,6 +107,12 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		h.mux.HandleFunc("GET /api/v1/hotwords", h.requireAuth(h.handleListHotwords))
 		h.mux.HandleFunc("POST /api/v1/hotwords", h.requireAuth(h.handleAddHotwords))
 		h.mux.HandleFunc("DELETE /api/v1/hotwords", h.requireAuth(h.handleDeleteHotwords))
+		h.mux.HandleFunc("GET /api/v1/search", h.requireAuth(h.handleSearchMemories))
+		h.mux.HandleFunc("PATCH /api/v1/sessions/{session_id}", h.requireAuth(h.handleUpdateSession))
+		h.mux.HandleFunc("PUT /api/v1/sessions/{session_id}/speakers/{speaker_label}", h.requireAuth(h.handleRenameSessionSpeaker))
+		h.mux.HandleFunc("DELETE /api/v1/sessions/{session_id}", h.requireAuth(h.handleDeleteSession))
+		h.mux.HandleFunc("GET /api/v1/jobs", h.requireAuth(h.handleListJobs))
+		h.mux.HandleFunc("POST /api/v1/jobs/{job_id}/retry", h.requireAuth(h.handleRetryJob))
 	}
 	if h.pullSync != nil {
 		h.mux.HandleFunc("GET /api/v1/pullsync/status", h.requireAuth(h.handlePullSyncStatus))
@@ -411,6 +425,305 @@ func (h *Handler) handleDeleteHotwords(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+func (h *Handler) archiveDir() string {
+	var webDir string
+	if h.webHandler != nil {
+		webDir = h.webHandler.ArchiveDir()
+	}
+	return cmp.Or(h.webArchiveDir, webDir)
+}
+
+func (h *Handler) handleSearchMemories(w http.ResponseWriter, r *http.Request) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid query string")
+		return
+	}
+	queryText := strings.TrimSpace(q.Get("q"))
+	if queryText == "" {
+		writeError(w, http.StatusBadRequest, "q is required")
+		return
+	}
+
+	limit := defaultSearchAPILimit
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n < 1 {
+			writeError(w, http.StatusBadRequest, "limit must be a positive integer")
+			return
+		}
+		limit = min(n, maxSearchAPILimit)
+	}
+
+	out, err := h.appSvc.SearchMemories(r.Context(), service.SearchMemoriesInput{
+		Query:      queryText,
+		From:       q.Get("from"),
+		To:         q.Get("to"),
+		SourceType: q.Get("source_type"),
+		SourceApp:  q.Get("source_app"),
+		Speaker:    q.Get("speaker"),
+		Limit:      limit,
+	})
+	if err != nil {
+		h.writeServiceError(w, "search memories", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("session_id")
+	raw, ok := readJSONObjectBody(w, r, maxSessionUpdateBodyBytes)
+	if !ok {
+		return
+	}
+
+	var keys map[string]jsontext.Value
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid session update body")
+		return
+	}
+	for _, forbidden := range []string{"transcript", "transcript_segments", "segments", "raw_text", "text"} {
+		if _, exists := keys[forbidden]; exists {
+			writeError(w, http.StatusBadRequest, "raw transcript cannot be modified")
+			return
+		}
+	}
+
+	var payload struct {
+		Title          jsontext.Value `json:"title"`
+		Tags           jsontext.Value `json:"tags"`
+		Summary        jsontext.Value `json:"summary"`
+		SummaryMD      jsontext.Value `json:"summary_md"`
+		KeyConclusions jsontext.Value `json:"key_conclusions"`
+		Todos          jsontext.Value `json:"todos"`
+		ActionItems    jsontext.Value `json:"action_items"`
+	}
+	if err := json.Unmarshal(raw, &payload, json.RejectUnknownMembers(true)); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid session update body")
+		return
+	}
+
+	var in service.UpdateSessionInput
+
+	if len(payload.Title) > 0 {
+		if payload.Title.Kind() != '"' {
+			writeError(w, http.StatusBadRequest, "title must be a string")
+			return
+		}
+		var v string
+		if err := json.Unmarshal(payload.Title, &v); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid title")
+			return
+		}
+		in.Title = new(v)
+	}
+
+	if len(payload.Tags) > 0 {
+		tags, errMsg := decodeStringArrayValue(payload.Tags, "tags")
+		if errMsg != "" {
+			writeError(w, http.StatusBadRequest, errMsg)
+			return
+		}
+		in.Tags = new(tags)
+	}
+
+	if len(payload.Summary) > 0 && len(payload.SummaryMD) > 0 {
+		writeError(w, http.StatusBadRequest, "specify either summary or summary_md, not both")
+		return
+	}
+	if rawSummary := cmp.Or(string(payload.Summary), string(payload.SummaryMD)); rawSummary != "" {
+		rawVal := jsontext.Value(rawSummary)
+		if rawVal.Kind() != '"' {
+			writeError(w, http.StatusBadRequest, "summary must be a string")
+			return
+		}
+		var v string
+		if err := json.Unmarshal(rawVal, &v); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid summary")
+			return
+		}
+		in.Summary = new(v)
+	}
+
+	if len(payload.KeyConclusions) > 0 {
+		kc, errMsg := decodeStringArrayValue(payload.KeyConclusions, "key_conclusions")
+		if errMsg != "" {
+			writeError(w, http.StatusBadRequest, errMsg)
+			return
+		}
+		in.KeyConclusions = new(kc)
+	}
+
+	if len(payload.Todos) > 0 && len(payload.ActionItems) > 0 {
+		writeError(w, http.StatusBadRequest, "specify either todos or action_items, not both")
+		return
+	}
+	if rawTodos := cmp.Or(string(payload.Todos), string(payload.ActionItems)); rawTodos != "" {
+		rawVal := jsontext.Value(rawTodos)
+		if rawVal.Kind() != '[' {
+			writeError(w, http.StatusBadRequest, "todos must be an array")
+			return
+		}
+		var elems []jsontext.Value
+		if err := json.Unmarshal(rawVal, &elems); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid todos array")
+			return
+		}
+		items := make([]provider.ActionItem, len(elems))
+		for i, elem := range elems {
+			if elem.Kind() != '{' {
+				writeError(w, http.StatusBadRequest, "each todo item must be an object")
+				return
+			}
+			if err := json.Unmarshal(elem, &items[i], json.RejectUnknownMembers(true)); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid todo item")
+				return
+			}
+		}
+		in.ActionItems = new(items)
+	}
+
+	out, err := h.appSvc.UpdateSession(r.Context(), sessionID, in)
+	if err != nil {
+		h.writeServiceError(w, "update session", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleRenameSessionSpeaker(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("session_id")
+	speakerLabel := r.PathValue("speaker_label")
+
+	raw, ok := readJSONObjectBody(w, r, maxDraftActionBodyBytes)
+	if !ok {
+		return
+	}
+	var payload struct {
+		DisplayName jsontext.Value `json:"display_name"`
+	}
+	if err := json.Unmarshal(raw, &payload, json.RejectUnknownMembers(true)); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid speaker rename body")
+		return
+	}
+	if len(payload.DisplayName) == 0 || payload.DisplayName.Kind() != '"' {
+		writeError(w, http.StatusBadRequest, "display_name must be a non-empty string")
+		return
+	}
+	var displayName string
+	if err := json.Unmarshal(payload.DisplayName, &displayName); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid display_name")
+		return
+	}
+
+	out, err := h.appSvc.RenameSessionSpeaker(r.Context(), sessionID, speakerLabel, displayName)
+	if err != nil {
+		h.writeServiceError(w, "rename session speaker", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	if !validateEmptyActionBody(w, r) {
+		return
+	}
+	sessionID := r.PathValue("session_id")
+	out, err := h.appSvc.DeleteSession(r.Context(), sessionID, h.archiveDir())
+	if err != nil {
+		h.writeServiceError(w, "delete session", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleListJobs(w http.ResponseWriter, r *http.Request) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid query string")
+		return
+	}
+	var limit int
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n < 1 {
+			writeError(w, http.StatusBadRequest, "limit must be a positive integer")
+			return
+		}
+		limit = min(n, db.MaxJobsListLimit)
+	}
+	jobs, err := h.appSvc.ListJobs(r.Context(), service.ListJobsInput{
+		Status: q.Get("status"),
+		Limit:  limit,
+	})
+	if err != nil {
+		h.writeServiceError(w, "list jobs", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs})
+}
+
+func (h *Handler) handleRetryJob(w http.ResponseWriter, r *http.Request) {
+	if !validateEmptyActionBody(w, r) {
+		return
+	}
+	jobID := r.PathValue("job_id")
+	job, err := h.appSvc.RetryJob(r.Context(), jobID)
+	if err != nil {
+		h.writeServiceError(w, "retry job", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func readJSONObjectBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, bool) {
+	if r.Body == nil {
+		writeError(w, http.StatusBadRequest, "request body must be a JSON object")
+		return nil, false
+	}
+	if r.ContentLength > maxBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+		return nil, false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		if _, isMax := errors.AsType[*http.MaxBytesError](err); isMax {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+			return nil, false
+		}
+		writeError(w, http.StatusBadRequest, "failed reading request body")
+		return nil, false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		writeError(w, http.StatusBadRequest, "request body must be a JSON object")
+		return nil, false
+	}
+	return trimmed, true
+}
+
+func decodeStringArrayValue(raw jsontext.Value, field string) ([]string, string) {
+	if raw.Kind() != '[' {
+		return nil, field + " must be an array of strings"
+	}
+	var elems []jsontext.Value
+	if err := json.Unmarshal(raw, &elems); err != nil {
+		return nil, "invalid " + field + " array"
+	}
+	out := make([]string, len(elems))
+	for i, elem := range elems {
+		if elem.Kind() != '"' {
+			return nil, field + " elements must be strings"
+		}
+		if err := json.Unmarshal(elem, &out[i]); err != nil {
+			return nil, "invalid " + field + " element"
+		}
+	}
+	return out, ""
+}
+
 func (h *Handler) handlePullSyncStatus(w http.ResponseWriter, r *http.Request) {
 	status, err := h.pullSync.Status(r.Context())
 	if err != nil {
@@ -486,27 +799,8 @@ func (h *Handler) handlePlaudTokenImport(w http.ResponseWriter, r *http.Request)
 }
 
 func decodeHotwordsTermsBody(w http.ResponseWriter, r *http.Request) ([]string, bool) {
-	if r.Body == nil {
-		writeError(w, http.StatusBadRequest, "request body must be a JSON object with a terms array")
-		return nil, false
-	}
-	if r.ContentLength > maxHotwordsBodyBytes {
-		writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
-		return nil, false
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxHotwordsBodyBytes)
-	raw, err := io.ReadAll(r.Body)
-	if err != nil {
-		if _, isMax := errors.AsType[*http.MaxBytesError](err); isMax {
-			writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
-			return nil, false
-		}
-		writeError(w, http.StatusBadRequest, "failed reading request body")
-		return nil, false
-	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		writeError(w, http.StatusBadRequest, "request body must be a JSON object with a terms array")
+	trimmed, ok := readJSONObjectBody(w, r, maxHotwordsBodyBytes)
+	if !ok {
 		return nil, false
 	}
 	var payload struct {

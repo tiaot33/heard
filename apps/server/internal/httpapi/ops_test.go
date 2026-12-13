@@ -1,0 +1,468 @@
+package httpapi
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	json "encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/tiaot33/heard/apps/server/internal/db"
+	"github.com/tiaot33/heard/apps/server/internal/ingest"
+	"github.com/tiaot33/heard/apps/server/internal/provider"
+	"github.com/tiaot33/heard/apps/server/internal/service"
+	"github.com/tiaot33/heard/apps/server/internal/web"
+)
+
+type stubEmbedder struct {
+	vec []float32
+}
+
+func (e stubEmbedder) Embed(_ context.Context, texts []string) (provider.EmbeddingResult, error) {
+	vecs := make([][]float32, len(texts))
+	for i := range texts {
+		vecs[i] = e.vec
+	}
+	return provider.EmbeddingResult{
+		Model:   "stub-embed-v1",
+		Dim:     len(e.vec),
+		Vectors: vecs,
+	}, nil
+}
+
+func encodeFloat32Vec(vec []float32) []byte {
+	buf := make([]byte, len(vec)*4)
+	for i, v := range vec {
+		binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(v))
+	}
+	return buf
+}
+
+func setupOpsAPITest(t *testing.T, withWebHandler bool) (*httptest.Server, *db.Store, string, string) {
+	t.Helper()
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	archiveDir := filepath.Join(dataDir, "archive")
+
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ingestSvc, err := ingest.NewService(store, archiveDir, logger)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+	appSvc, err := service.New(store, stubEmbedder{vec: []float32{1, 0, 0, 0}})
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	const token = "ops-api-secret-token"
+	var handler *Handler
+	if withWebHandler {
+		webH, err := web.New(web.Config{
+			Service:    appSvc,
+			ArchiveDir: archiveDir,
+			AuthToken:  token,
+			Logger:     logger,
+		})
+		if err != nil {
+			t.Fatalf("web.New: %v", err)
+		}
+		handler = NewHandler(ingestSvc, token, 10<<20, logger, WithService(appSvc), WithWebHandler(webH))
+	} else {
+		handler = NewHandler(ingestSvc, token, 10<<20, logger, WithService(appSvc), WithWebUI(archiveDir))
+	}
+	ts := httptest.NewServer(handler)
+	t.Cleanup(ts.Close)
+	return ts, store, archiveDir, token
+}
+
+func TestSearchAPIMemoryHybridAuthAndValidation(t *testing.T) {
+	ts, store, _, token := setupOpsAPITest(t, true)
+	ctx := t.Context()
+
+	const tsTime = "2026-12-12T10:00:00Z"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, summary, tags_json, created_at, updated_at)
+		VALUES ('sess-s1', '混合检索评审', 'desktop_macos', 'feishu', ?, ?, 60000, 'done', '讨论混合检索', '[]', ?, ?)
+	`, tsTime, tsTime, tsTime, tsTime); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO session_speakers (session_id, speaker_label, display_name, talk_duration_ms, turn_count, talk_ratio, updated_at)
+		VALUES ('sess-s1', 'spk_1', '李四', 30000, 1, 1.0, ?)
+	`, tsTime); err != nil {
+		t.Fatalf("seed speaker: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+		VALUES ('sess-s1', 0, 'spk_1', 'right', 12000, 18000, '飞书妙记混合检索需要支持时间戳跳转。', 0.98, ?)
+	`, tsTime); err != nil {
+		t.Fatalf("seed segment: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, embedding_model, embedding_dim, embedding_blob, created_at)
+		VALUES ('chk-1', 'sess-s1', 0, 12000, 18000, '["spk_1"]', '飞书妙记混合检索需要支持时间戳跳转。', 'stub-embed-v1', 4, ?, ?)
+	`, encodeFloat32Vec([]float32{1, 0, 0, 0}), tsTime); err != nil {
+		t.Fatalf("seed chunk: %v", err)
+	}
+
+	unauthResp, err := http.Get(ts.URL + "/api/v1/search?q=%E6%B7%B7%E5%90%88%E6%A3%80%E7%B4%A2")
+	if err != nil {
+		t.Fatalf("unauth GET /api/v1/search: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth search status = %d, want 401", unauthResp.StatusCode)
+	}
+
+	client := &http.Client{Transport: bearerRoundTripper{token: token}}
+
+	for _, badPath := range []string{
+		"/api/v1/search",
+		"/api/v1/search?q=%20%20",
+		"/api/v1/search?q=test&limit=0",
+		"/api/v1/search?q=test&limit=abc",
+		"/api/v1/search?q=%ZZ",
+	} {
+		resp, err := client.Get(ts.URL + badPath)
+		if err != nil {
+			t.Fatalf("GET %s: %v", badPath, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("GET %s status = %d, want 400", badPath, resp.StatusCode)
+		}
+	}
+
+	resp, err := client.Get(ts.URL + "/api/v1/search?q=%E6%B7%B7%E5%90%88%E6%A3%80%E7%B4%A2&speaker=%E6%9D%8E%E5%9B%9B&limit=10")
+	if err != nil {
+		t.Fatalf("GET /api/v1/search: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/search status = %d, want 200; body=%s", resp.StatusCode, raw)
+	}
+	var out service.SearchMemoriesOutput
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal search output: %v", err)
+	}
+	if out.Total != 1 || len(out.Results) != 1 {
+		t.Fatalf("expected 1 hybrid hit, got %+v", out)
+	}
+	hit := out.Results[0]
+	if hit.SessionID != "sess-s1" || hit.MatchType != "hybrid" || hit.Speaker != "李四" || hit.StartMs != 12000 {
+		t.Fatalf("unexpected search hit: %+v", hit)
+	}
+}
+
+func TestSessionPatchSpeakerRenameAndConfinedDeleteAPI(t *testing.T) {
+	ts, store, archiveDir, token := setupOpsAPITest(t, true)
+	ctx := t.Context()
+
+	subDir := filepath.Join(archiveDir, "2026", "12")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir archive: %v", err)
+	}
+	exclPath := filepath.Join(subDir, "excl.wav")
+	sharedPath := filepath.Join(subDir, "shared.wav")
+	outsidePath := filepath.Join(t.TempDir(), "outside.wav")
+	for _, f := range []string{exclPath, sharedPath, outsidePath} {
+		if err := os.WriteFile(f, []byte("AUDIO-DATA"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", f, err)
+		}
+	}
+
+	const tsTime = "2026-12-12T10:00:00Z"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, summary, tags_json, created_at, updated_at)
+		VALUES
+			('sess-a', '原标题', 'desktop_macos', 'feishu', ?, ?, 60000, 'done', '原摘要', '["旧"]', ?, ?),
+			('sess-b', '保留会话', 'manual_import', '', ?, ?, 60000, 'done', '保留', '[]', ?, ?)
+	`, tsTime, tsTime, tsTime, tsTime, tsTime, tsTime, tsTime, tsTime); err != nil {
+		t.Fatalf("seed sessions: %v", err)
+	}
+
+	addAsset := func(id, sessID, sp string) {
+		sum := sha256.Sum256([]byte(id))
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+			VALUES (?, ?, 'primary', 'manual_import', 'mono_mixed', 'wav', ?, ?, 60000, ?, 10, ?, '{}', ?)
+		`, id, sessID, tsTime, tsTime, hex.EncodeToString(sum[:]), sp, tsTime); err != nil {
+			t.Fatalf("seed asset %s: %v", id, err)
+		}
+	}
+	addAsset("asset-excl", "sess-a", "archive/2026/12/excl.wav")
+	addAsset("asset-shared-a", "sess-a", "archive/2026/12/shared.wav")
+	addAsset("asset-shared-b", "sess-b", "archive/2026/12/shared.wav")
+	addAsset("asset-trav", "sess-a", "archive/2026/../../heard.db")
+	addAsset("asset-outside", "sess-a", outsidePath)
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO session_speakers (session_id, speaker_label, display_name, talk_duration_ms, turn_count, talk_ratio, updated_at)
+		VALUES ('sess-a', 'spk_1', '', 30000, 1, 1.0, ?)
+	`, tsTime); err != nil {
+		t.Fatalf("seed speaker: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+		VALUES ('sess-a', 0, 'spk_1', 'right', 0, 4000, '原始逐字稿不可修改。', 0.99, ?)
+	`, tsTime); err != nil {
+		t.Fatalf("seed segment: %v", err)
+	}
+
+	client := &http.Client{Transport: bearerRoundTripper{token: token}}
+
+	// Audio cookie alone must be rejected on all new write endpoints.
+	mintResp, err := client.Post(ts.URL+"/api/v1/web/audio-session", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("mint audio session: %v", err)
+	}
+	_ = mintResp.Body.Close()
+	var audioCookie *http.Cookie
+	for _, c := range mintResp.Cookies() {
+		if c.Name == web.AudioSessionCookieName {
+			audioCookie = c
+		}
+	}
+	if audioCookie == nil {
+		t.Fatalf("missing audio cookie")
+	}
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/api/v1/search?q=test", ""},
+		{http.MethodPatch, "/api/v1/sessions/sess-a", `{"title":"x"}`},
+		{http.MethodPut, "/api/v1/sessions/sess-a/speakers/spk_1", `{"display_name":"x"}`},
+		{http.MethodDelete, "/api/v1/sessions/sess-a", `{}`},
+		{http.MethodGet, "/api/v1/jobs", ""},
+		{http.MethodPost, "/api/v1/jobs/j1/retry", `{}`},
+	} {
+		req, _ := http.NewRequestWithContext(ctx, tc.method, ts.URL+tc.path, strings.NewReader(tc.body))
+		req.AddCookie(audioCookie)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("cookie %s %s: %v", tc.method, tc.path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("cookie-only %s %s status = %d, want 401", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+
+	doReq := func(method, path, body string) (int, []byte) {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(ctx, method, ts.URL+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	// Reject raw transcript mutation attempts.
+	for _, badBody := range []string{
+		`{"transcript":"hack"}`,
+		`{"transcript_segments":[{"text":"hack"}]}`,
+		`{"text":"hack"}`,
+		`{"unknown_field":1}`,
+		`{"summary":"a","summary_md":"b"}`,
+		`{}`,
+	} {
+		code, raw := doReq(http.MethodPatch, "/api/v1/sessions/sess-a", badBody)
+		if code != http.StatusBadRequest {
+			t.Fatalf("PATCH %s status = %d, want 400; body=%s", badBody, code, raw)
+		}
+	}
+
+	code, raw := doReq(http.MethodPatch, "/api/v1/sessions/sess-a", `{"title":"新标题","tags":["新标签","架构"],"summary_md":"新纪要内容","todos":[{"task":"跟进发布","owner":"我","completed":false}]}`)
+	if code != http.StatusOK {
+		t.Fatalf("PATCH valid status = %d, want 200; body=%s", code, raw)
+	}
+	var updated service.SessionOverview
+	if err := json.Unmarshal(raw, &updated); err != nil {
+		t.Fatalf("unmarshal updated session: %v", err)
+	}
+	if updated.Title != "新标题" || updated.Summary != "新纪要内容" || len(updated.Tags) != 2 || len(updated.ActionItems) != 1 {
+		t.Fatalf("unexpected updated session: %+v", updated)
+	}
+
+	// Verify raw transcript untouched.
+	var segText string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT text FROM transcript_segments WHERE session_id = 'sess-a' AND seq = 0`).Scan(&segText); err != nil {
+		t.Fatalf("read segment text: %v", err)
+	}
+	if segText != "原始逐字稿不可修改。" {
+		t.Fatalf("raw transcript text changed to %q", segText)
+	}
+
+	// Rename speaker.
+	code, raw = doReq(http.MethodPut, "/api/v1/sessions/sess-a/speakers/spk_1", `{"display_name":"王五"}`)
+	if code != http.StatusOK {
+		t.Fatalf("PUT rename speaker status = %d, want 200; body=%s", code, raw)
+	}
+	var renameOut service.RenameSpeakerOutput
+	if err := json.Unmarshal(raw, &renameOut); err != nil {
+		t.Fatalf("unmarshal renameOut: %v", err)
+	}
+	if renameOut.DisplayName != "王五" || renameOut.SpeakerLabel != "spk_1" {
+		t.Fatalf("unexpected renameOut: %+v", renameOut)
+	}
+
+	code, _ = doReq(http.MethodPut, "/api/v1/sessions/sess-a/speakers/%5B%E6%88%91%5D", `{"display_name":"不能改"}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("PUT self speaker status = %d, want 400", code)
+	}
+
+	// Delete missing session -> 404.
+	code, _ = doReq(http.MethodDelete, "/api/v1/sessions/does-not-exist", `{}`)
+	if code != http.StatusNotFound {
+		t.Fatalf("DELETE missing session status = %d, want 404", code)
+	}
+
+	// Delete sess-a -> deletes exclusive file, preserves shared & outside & traversal files.
+	code, raw = doReq(http.MethodDelete, "/api/v1/sessions/sess-a", `{}`)
+	if code != http.StatusOK {
+		t.Fatalf("DELETE sess-a status = %d, want 200; body=%s", code, raw)
+	}
+	var delOut service.DeleteSessionOutput
+	if err := json.Unmarshal(raw, &delOut); err != nil {
+		t.Fatalf("unmarshal delOut: %v", err)
+	}
+	if !delOut.Deleted || delOut.FilesDeleted != 1 || delOut.FilesSkipped != 2 {
+		t.Fatalf("unexpected delOut: %+v", delOut)
+	}
+	if _, err := os.Stat(exclPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected exclusive file deleted, err=%v", err)
+	}
+	for _, kept := range []string{sharedPath, outsidePath, store.Path()} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s to remain intact, err=%v", kept, err)
+		}
+	}
+
+	// Subsequent DELETE returns 404.
+	code, _ = doReq(http.MethodDelete, "/api/v1/sessions/sess-a", `{}`)
+	if code != http.StatusNotFound {
+		t.Fatalf("second DELETE sess-a status = %d, want 404", code)
+	}
+}
+
+func TestJobsListAndRetryAPI(t *testing.T) {
+	ts, store, _, token := setupOpsAPITest(t, false)
+	ctx := t.Context()
+
+	const tsTime = "2026-12-12T10:00:00Z"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('sess-j', 'Job Test', 'manual_import', ?, ?, 60000, 'failed', ?, ?)
+	`, tsTime, tsTime, tsTime, tsTime); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	for i, st := range []struct {
+		id     string
+		status string
+		errMsg string
+	}{
+		{"job-failed", "failed", "asr timeout"},
+		{"job-done", "done", ""},
+		{"job-proc", "processing", ""},
+	} {
+		assetID := fmt.Sprintf("asset-%d", i)
+		sum := sha256.Sum256([]byte(assetID))
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+			VALUES (?, 'sess-j', 'primary', 'manual_import', 'mono_mixed', 'wav', ?, ?, 60000, ?, 10, 'archive/2026/12/a.wav', '{}', ?)
+		`, assetID, tsTime, tsTime, hex.EncodeToString(sum[:]), tsTime); err != nil {
+			t.Fatalf("seed asset: %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, last_error, created_at, updated_at)
+			VALUES (?, 'sess-j', ?, 'transcribe', ?, ?, 3, 3, ?, ?, ?)
+		`, st.id, assetID, st.status, st.status, st.errMsg, tsTime, tsTime); err != nil {
+			t.Fatalf("seed job %s: %v", st.id, err)
+		}
+	}
+
+	client := &http.Client{Transport: bearerRoundTripper{token: token}}
+
+	resp, err := client.Get(ts.URL + "/api/v1/jobs?status=failed&limit=10")
+	if err != nil {
+		t.Fatalf("GET /api/v1/jobs?status=failed: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/jobs status = %d, want 200; body=%s", resp.StatusCode, raw)
+	}
+	var listOut struct {
+		Jobs []service.JobItem `json:"jobs"`
+	}
+	if err := json.Unmarshal(raw, &listOut); err != nil {
+		t.Fatalf("unmarshal jobs list: %v", err)
+	}
+	if len(listOut.Jobs) != 1 || listOut.Jobs[0].JobID != "job-failed" || listOut.Jobs[0].LastError != "asr timeout" {
+		t.Fatalf("unexpected failed jobs list: %+v", listOut.Jobs)
+	}
+
+	// Retry failed -> 200.
+	retryResp, err := client.Post(ts.URL+"/api/v1/jobs/job-failed/retry", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("POST retry failed job: %v", err)
+	}
+	retryRaw, _ := io.ReadAll(retryResp.Body)
+	_ = retryResp.Body.Close()
+	if retryResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST retry failed job status = %d, want 200; body=%s", retryResp.StatusCode, retryRaw)
+	}
+	var retried service.JobItem
+	if err := json.Unmarshal(retryRaw, &retried); err != nil {
+		t.Fatalf("unmarshal retried job: %v", err)
+	}
+	if retried.Status != "queued" || retried.Attempts != 0 || retried.LastError != "" {
+		t.Fatalf("unexpected retried job: %+v", retried)
+	}
+
+	// Retry done / processing / already-queued -> 409.
+	for _, jobID := range []string{"job-done", "job-proc", "job-failed"} {
+		r, err := client.Post(ts.URL+"/api/v1/jobs/"+jobID+"/retry", "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatalf("POST retry %s: %v", jobID, err)
+		}
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusConflict {
+			t.Fatalf("POST retry %s status = %d, want 409", jobID, r.StatusCode)
+		}
+	}
+
+	// Retry missing -> 404.
+	missResp, err := client.Post(ts.URL+"/api/v1/jobs/no-such-job/retry", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("POST retry missing: %v", err)
+	}
+	_ = missResp.Body.Close()
+	if missResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("POST retry missing status = %d, want 404", missResp.StatusCode)
+	}
+}

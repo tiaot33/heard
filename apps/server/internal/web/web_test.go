@@ -964,18 +964,34 @@ func TestTranscriptCorrectionDiffAPIAndOfflineAssets(t *testing.T) {
 		forbidStr []string
 	}{
 		{
-			path:      "/",
-			mustHave:  []string{"transcript-diff-toggle", "显示校对原文"},
-			forbidStr: []string{"http://", "https://"},
+			path: "/",
+			mustHave: []string{
+				"transcript-diff-toggle", "显示校对原文",
+				"panel-hotwords", "hotwords-add-form", "hotwords-input",
+				"panel-ops", "jobs-list", "pullsync-sources", "plaud-token-form",
+				"detail-edit-form", "detail-delete-confirm", "filter-speaker",
+			},
+			forbidStr: []string{"http://", "https://", "onclick=", "style="},
 		},
 		{
-			path:      "/assets/app.js",
-			mustHave:  []string{"computeInlineDiffOps", "renderTranscriptDiffBox", "badge-corrected", "已校对", "显示校对原文", "隐藏校对原文", "raw_text"},
+			path: "/assets/app.js",
+			mustHave: []string{
+				"computeInlineDiffOps", "renderTranscriptDiffBox", "badge-corrected", "已校对", "显示校对原文", "隐藏校对原文", "raw_text",
+				"/api/v1/search", "openSessionAtMs", "from_ms=",
+				"/api/v1/hotwords", "parseHotwordsInput",
+				"handleSessionEditSubmit", "handleConfirmDeleteSession", "/speakers/",
+				"/api/v1/jobs", "/retry",
+				"/api/v1/pullsync/status", "/api/v1/pullsync/plaud/token", "triggerPullSync",
+			},
 			forbidStr: []string{"innerHTML", "http://", "https://"},
 		},
 		{
-			path:      "/assets/app.css",
-			mustHave:  []string{".badge-corrected", ".transcript-diff-box", ".diff-del", ".diff-ins"},
+			path: "/assets/app.css",
+			mustHave: []string{
+				".badge-corrected", ".transcript-diff-box", ".diff-del", ".diff-ins",
+				".search-mode-bar", ".transcript-row-highlight", ".hotword-chip",
+				".data-table", ".pullsync-card", ".speaker-rename-btn", ".confirm-bar",
+			},
 			forbidStr: []string{"http://", "https://"},
 		},
 	}

@@ -1,0 +1,222 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+const (
+	DefaultJobsListLimit = 50
+	MaxJobsListLimit     = 200
+)
+
+var ErrJobNotRetryable = errors.New("job is not in failed state")
+
+func (s *Store) ListJobs(ctx context.Context, status string, limit int) ([]Job, error) {
+	status = strings.TrimSpace(status)
+	if status != "" && status != "queued" && status != "processing" && status != "done" && status != "failed" {
+		return nil, &ValidationError{Msg: fmt.Sprintf("invalid job status %q (expected queued, processing, done, or failed)", status)}
+	}
+	if limit <= 0 {
+		limit = DefaultJobsListLimit
+	}
+	limit = min(limit, MaxJobsListLimit)
+
+	var (
+		sqlBuf strings.Builder
+		args   []any
+	)
+	sqlBuf.WriteString(`
+		SELECT id, session_id, asset_id, job_type, status, stage,
+		       attempts, max_attempts, lease_until, lease_token, last_error, created_at, updated_at
+		FROM jobs
+	`)
+	if status != "" {
+		sqlBuf.WriteString(` WHERE status = ?`)
+		args = append(args, status)
+	}
+	sqlBuf.WriteString(` ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT ?`)
+	args = append(args, limit)
+
+	rows, err := s.reader.QueryContext(ctx, sqlBuf.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("list jobs: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]Job, 0, min(limit, 32))
+	for rows.Next() {
+		var (
+			j          Job
+			leaseUntil sql.NullString
+		)
+		if err := rows.Scan(
+			&j.ID, &j.SessionID, &j.AssetID, &j.JobType, &j.Status, &j.Stage,
+			&j.Attempts, &j.MaxAttempts, &leaseUntil, &j.LeaseToken, &j.LastError, &j.CreatedAt, &j.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan job: %w", err)
+		}
+		if leaseUntil.Valid {
+			j.LeaseUntil = leaseUntil.String
+		}
+		out = append(out, j)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate jobs: %w", err)
+	}
+	return out, nil
+}
+
+func (s *Store) RetryFailedJob(ctx context.Context, jobID string, now time.Time) (Job, error) {
+	jobID = strings.TrimSpace(jobID)
+	if jobID == "" {
+		return Job{}, &ValidationError{Msg: "job_id is required"}
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := FormatTimestamp(now)
+
+	var updated Job
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		var (
+			curStatus string
+			sessionID string
+		)
+		err := tx.QueryRowContext(ctx, `
+			SELECT status, session_id FROM jobs WHERE id = ?
+		`, jobID).Scan(&curStatus, &sessionID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return sql.ErrNoRows
+			}
+			return fmt.Errorf("load job %s for retry: %w", jobID, err)
+		}
+		if curStatus != "failed" {
+			return fmt.Errorf("job %q has status %q: %w", jobID, curStatus, ErrJobNotRetryable)
+		}
+
+		res, err := tx.ExecContext(ctx, `
+			UPDATE jobs
+			SET status = 'queued',
+			    stage = 'queued',
+			    attempts = 0,
+			    lease_until = NULL,
+			    lease_token = '',
+			    last_error = '',
+			    updated_at = ?
+			WHERE id = ? AND status = 'failed'
+		`, nowStr, jobID)
+		if err != nil {
+			return fmt.Errorf("reset failed job %s: %w", jobID, err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return fmt.Errorf("job %q: %w", jobID, ErrJobNotRetryable)
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE sessions
+			SET status = 'queued', updated_at = ?
+			WHERE id = ? AND status = 'failed'
+		`, nowStr, sessionID); err != nil {
+			return fmt.Errorf("requeue session %s: %w", sessionID, err)
+		}
+
+		var leaseUntil sql.NullString
+		if err := tx.QueryRowContext(ctx, `
+			SELECT id, session_id, asset_id, job_type, status, stage,
+			       attempts, max_attempts, lease_until, lease_token, last_error, created_at, updated_at
+			FROM jobs
+			WHERE id = ?
+		`, jobID).Scan(
+			&updated.ID, &updated.SessionID, &updated.AssetID, &updated.JobType, &updated.Status, &updated.Stage,
+			&updated.Attempts, &updated.MaxAttempts, &leaseUntil, &updated.LeaseToken, &updated.LastError, &updated.CreatedAt, &updated.UpdatedAt,
+		); err != nil {
+			return fmt.Errorf("reload retried job %s: %w", jobID, err)
+		}
+		if leaseUntil.Valid {
+			updated.LeaseUntil = leaseUntil.String
+		}
+		return nil
+	})
+	if err != nil {
+		return Job{}, err
+	}
+	return updated, nil
+}
+
+// DeleteSession deletes the session and all dependent rows atomically and returns
+// the distinct storage_path values that were exclusively referenced by this session's
+// audio assets (not referenced by any remaining asset in another session).
+func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, &ValidationError{Msg: "session_id is required"}
+	}
+
+	var exclusivePaths []string
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id = ?`, sessionID).Scan(&exists); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return sql.ErrNoRows
+			}
+			return fmt.Errorf("check session %s: %w", sessionID, err)
+		}
+
+		rows, err := tx.QueryContext(ctx, `
+			SELECT DISTINCT a.storage_path
+			FROM audio_assets a
+			WHERE a.session_id = ?
+			  AND a.storage_path != ''
+			  AND NOT EXISTS (
+			      SELECT 1 FROM audio_assets other
+			      WHERE other.storage_path = a.storage_path
+			        AND other.session_id != ?
+			  )
+		`, sessionID, sessionID)
+		if err != nil {
+			return fmt.Errorf("query exclusive archive paths for session %s: %w", sessionID, err)
+		}
+		for rows.Next() {
+			var p string
+			if err := rows.Scan(&p); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan archive path: %w", err)
+			}
+			exclusivePaths = append(exclusivePaths, p)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("iterate archive paths: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close archive paths rows: %w", err)
+		}
+
+		// Delete child tables explicitly so AFTER DELETE triggers keep FTS5 and
+		// search_index_state versions consistent even when recursive_triggers is off.
+		for _, stmt := range []string{
+			`DELETE FROM transcript_segments WHERE session_id = ?`,
+			`DELETE FROM semantic_chunks WHERE session_id = ?`,
+			`DELETE FROM edit_drafts WHERE session_id = ?`,
+			`DELETE FROM jobs WHERE session_id = ?`,
+			`DELETE FROM session_speakers WHERE session_id = ?`,
+			`DELETE FROM audio_assets WHERE session_id = ?`,
+			`DELETE FROM sessions WHERE id = ?`,
+		} {
+			if _, err := tx.ExecContext(ctx, stmt, sessionID); err != nil {
+				return fmt.Errorf("delete session %s (%s): %w", sessionID, stmt, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return exclusivePaths, nil
+}

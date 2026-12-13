@@ -109,6 +109,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mux.ServeHTTP(w, r)
 }
 
+func (h *Handler) ArchiveDir() string {
+	return h.archiveDir
+}
+
 func (h *Handler) hasValidBearer(r *http.Request) bool {
 	if len(bytes.TrimSpace(h.authToken)) == 0 {
 		return false
