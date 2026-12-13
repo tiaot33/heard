@@ -5,8 +5,9 @@ use heard_desktop::model::{
     DEFAULT_WHITELIST_HOLD_PLACEHOLDER, ProbeContext, QuickStartDraft, SettingsDraft,
     SettingsFormState, StatusTone, TokenEditAction, TrayPresentation, app_rule_membership,
     effective_server_url_for_ui, filter_active_audio_apps, filter_builtin_blacklist_entries,
-    filter_builtin_meeting_apps, filter_installed_apps, primary_alert, truncate_display_text,
-    validated_web_console_url_for_settings, validated_web_console_url_for_status,
+    filter_builtin_meeting_apps, filter_installed_apps, format_active_audio_row_title,
+    primary_alert, truncate_display_text, validated_web_console_url_for_settings,
+    validated_web_console_url_for_status,
 };
 use heard_desktop::platform::{
     InstalledApp, SystemSettingsPane, discover_installed_apps, open_directory, open_http_url,
@@ -322,12 +323,15 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             }
             installed_apps_loading.set(true);
             let host = host_scan.clone();
-            let _ = thread::Builder::new()
+            let spawn_res = thread::Builder::new()
                 .name("heard-app-discovery".to_owned())
                 .spawn(move || {
-                    let apps = discover_installed_apps();
+                    let apps = std::panic::catch_unwind(discover_installed_apps).unwrap_or_default();
                     emit_installed_apps_loaded(&host, &apps);
                 });
+            if spawn_res.is_err() {
+                installed_apps_loading.set(false);
+            }
         }
     };
 
@@ -1951,25 +1955,6 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                     app.identifier.clone()
                                                 },
                                                 move |app_sig, _idx| {
-                                                    let snap = app_sig.get_untracked();
-                                                    let id_meet = snap.identifier.clone();
-                                                    let id_excl = snap.identifier.clone();
-                                                    let id_badge = snap.identifier.clone();
-                                                    let id_btn_m = snap.identifier.clone();
-                                                    let id_btn_e = snap.identifier.clone();
-                                                    let display =
-                                                        truncate_display_text(&snap.app_name, 28);
-                                                    let id_short =
-                                                        truncate_display_text(&snap.identifier, 36);
-                                                    let io_tag = match (
-                                                        snap.is_output_active,
-                                                        snap.is_input_active,
-                                                    ) {
-                                                        (true, true) => "OUT · MIC",
-                                                        (true, false) => "OUT",
-                                                        (false, true) => "MIC",
-                                                        (false, false) => "ACTIVE",
-                                                    };
                                                     view()
                                                         .flex_row()
                                                         .justify_between()
@@ -1986,9 +1971,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 .flex_1()
                                                                 .gap(px(1.5))
                                                                 .child(
-                                                                    text(format!(
-                                                                        "{display}  [{io_tag}]"
-                                                                    ))
+                                                                    text(move || {
+                                                                        format_active_audio_row_title(
+                                                                            &app_sig.get(),
+                                                                        )
+                                                                    })
                                                                     .text_size(px(12.0))
                                                                     .font_weight(FontWeight::MEDIUM)
                                                                     .text_color(move || {
@@ -1997,9 +1984,15 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 )
                                                                 .child(
                                                                     text(move || {
+                                                                        let snap = app_sig.get();
+                                                                        let id_short =
+                                                                            truncate_display_text(
+                                                                                &snap.identifier,
+                                                                                36,
+                                                                            );
                                                                         let membership =
                                                                             app_rule_membership(
-                                                                                &id_badge,
+                                                                                &snap.identifier,
                                                                                 &form_sig
                                                                                     .get()
                                                                                     .draft,
@@ -2023,6 +2016,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 .child(
                                                                     button()
                                                                         .on_press(move || {
+                                                                            let id_meet = app_sig
+                                                                                .get_untracked()
+                                                                                .identifier;
                                                                             let mut res =
                                                                                 Ok(String::new());
                                                                             form_sig.update(|f| {
@@ -2039,7 +2035,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                         .border_1()
                                                                         .border_color(move || {
                                                                             if app_rule_membership(
-                                                                                &id_btn_m,
+                                                                                &app_sig
+                                                                                    .get()
+                                                                                    .identifier,
                                                                                 &form_sig
                                                                                     .get()
                                                                                     .draft,
@@ -2073,6 +2071,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 .child(
                                                                     button()
                                                                         .on_press(move || {
+                                                                            let id_excl = app_sig
+                                                                                .get_untracked()
+                                                                                .identifier;
                                                                             let mut res =
                                                                                 Ok(String::new());
                                                                             form_sig.update(|f| {
@@ -2089,7 +2090,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                         .border_1()
                                                                         .border_color(move || {
                                                                             if app_rule_membership(
-                                                                                &id_btn_e,
+                                                                                &app_sig
+                                                                                    .get()
+                                                                                    .identifier,
                                                                                 &form_sig
                                                                                     .get()
                                                                                     .draft,

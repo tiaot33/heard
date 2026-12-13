@@ -4,9 +4,9 @@ use heard_recorder::cli::{
     RecorderConfig, SettingsSaveDelta, WhitelistDelta, credential_fingerprint,
 };
 use heard_recorder::detect::rules::{
-    BUILTIN_BLACKLIST_ENTRIES, BUILTIN_MEETING_APPS, BuiltinBlacklistEntry, BuiltinMeetingAppSpec,
-    DEFAULT_ENTERTAINMENT_BLACKLIST, MAX_WHITELIST_TRIGGER_HOLD_SECS, classify_meeting_app,
-    normalize_process_identifier,
+    BUILTIN_BLACKLIST_ENTRIES, BUILTIN_MEETING_APPS, BlacklistConfig, BlacklistMatchKind,
+    BuiltinBlacklistEntry, BuiltinMeetingAppSpec, DEFAULT_ENTERTAINMENT_BLACKLIST, DetectorConfig,
+    MAX_WHITELIST_TRIGGER_HOLD_SECS, classify_meeting_app, normalize_process_identifier,
 };
 use heard_recorder::runtime::{
     ActiveAudioAppSnapshot, PlatformAlert, PlatformAlertKind, RuntimeStatusSnapshot,
@@ -264,6 +264,28 @@ impl SettingsDraft {
     pub fn is_builtin_meeting_enabled(&self, key: &str) -> bool {
         let norm = normalize_process_identifier(key);
         self.use_builtin_meeting_apps && !self.disabled_builtin_meeting_apps.contains(&norm)
+    }
+
+    pub fn to_blacklist_config(&self) -> BlacklistConfig {
+        BlacklistConfig::with_disabled_builtins(
+            self.use_default_blacklist,
+            self.disabled_builtin_blacklist.iter().cloned(),
+            self.custom_blacklist.iter().cloned(),
+        )
+    }
+
+    pub fn to_detector_config(&self, blacklist: BlacklistConfig) -> DetectorConfig {
+        DetectorConfig {
+            use_builtin_meeting_apps: self.use_builtin_meeting_apps,
+            disabled_builtin_meeting_apps: self
+                .disabled_builtin_meeting_apps
+                .iter()
+                .cloned()
+                .collect(),
+            custom_meeting_whitelist: self.meeting_whitelist.clone(),
+            excluded_blacklist: blacklist,
+            ..DetectorConfig::default()
+        }
     }
 
     pub fn active_builtin_meeting_count(&self) -> usize {
@@ -876,13 +898,27 @@ impl SettingsFormState {
             ));
         }
 
-        // Remove conflicting custom blacklist entry if present.
+        // Remove conflicting exact custom blacklist entry if present.
         let _ = self.remove_blacklist_entry(&norm);
-        // If it's an enabled built-in blacklist app, disable that built-in exclusion override.
+        // If it's an exact enabled built-in blacklist app, disable that built-in exclusion override.
         if DEFAULT_ENTERTAINMENT_BLACKLIST.contains(&norm.as_str())
             && self.draft.is_builtin_blacklist_enabled(&norm)
         {
             self.toggle_builtin_blacklist_app(&norm);
+        }
+
+        // Check whether a broader parent/prefix exclusion rule still blocks this identifier
+        // (matching the recorder's exact exclusion precedence). Never silently delete a parent
+        // rule or pretend the child app will record while blocked.
+        let effective_bl = self.draft.to_blacklist_config();
+        if let Some((kind, blocking_rule)) = effective_bl.matching_rule_for_identifier(&norm) {
+            let kind_label = match kind {
+                BlacklistMatchKind::Custom => "custom exclusion",
+                BlacklistMatchKind::BuiltIn => "built-in exclusion",
+            };
+            return Err(format!(
+                "'{norm}' is still blocked by {kind_label} rule '{blocking_rule}'; remove or disable '{blocking_rule}' in Exclusion Blacklist first"
+            ));
         }
 
         // If it matches a built-in meeting family that is disabled while built-ins are on, re-enable it.
@@ -898,6 +934,13 @@ impl SettingsFormState {
             }
             return Ok(format!(
                 "'{norm}' is already covered by built-in meeting rule '{key}'"
+            ));
+        }
+
+        let detector_cfg = self.draft.to_detector_config(effective_bl);
+        if let Some(covering) = detector_cfg.match_custom_whitelist_identifier(&norm) {
+            return Ok(format!(
+                "'{norm}' is already covered by custom meeting whitelist rule '{covering}'"
             ));
         }
 
@@ -1108,23 +1151,36 @@ pub fn app_rule_membership(identifier: &str, draft: &SettingsDraft) -> AppRuleMe
     if norm.is_empty() {
         return AppRuleMembership::None;
     }
-    if draft.custom_blacklist.iter().any(|x| x == &norm) {
-        return AppRuleMembership::ExcludedCustom;
-    }
-    if DEFAULT_ENTERTAINMENT_BLACKLIST.contains(&norm.as_str())
-        && draft.is_builtin_blacklist_enabled(&norm)
-    {
-        return AppRuleMembership::ExcludedBuiltIn;
+    let blacklist = draft.to_blacklist_config();
+    match blacklist.classify_identifier(&norm) {
+        Some(BlacklistMatchKind::Custom) => return AppRuleMembership::ExcludedCustom,
+        Some(BlacklistMatchKind::BuiltIn) => return AppRuleMembership::ExcludedBuiltIn,
+        None => {}
     }
     if let Some(app_id) = classify_meeting_app(&norm)
         && draft.is_builtin_meeting_enabled(app_id.as_str())
     {
         return AppRuleMembership::MeetingBuiltIn;
     }
-    if draft.meeting_whitelist.iter().any(|x| x == &norm) {
+    let detector_cfg = draft.to_detector_config(blacklist);
+    if detector_cfg
+        .match_custom_whitelist_identifier(&norm)
+        .is_some()
+    {
         return AppRuleMembership::MeetingCustom;
     }
     AppRuleMembership::None
+}
+
+pub fn format_active_audio_row_title(app: &ActiveAudioAppSnapshot) -> String {
+    let display = truncate_display_text(&app.app_name, 28);
+    let io_tag = match (app.is_output_active, app.is_input_active) {
+        (true, true) => "OUT · MIC",
+        (true, false) => "OUT",
+        (false, true) => "MIC",
+        (false, false) => "ACTIVE",
+    };
+    format!("{display}  [{io_tag}]")
 }
 
 pub fn filter_active_audio_apps(
@@ -2639,5 +2695,65 @@ mod tests {
         assert_eq!(filter_installed_apps(&installed, "welink", 10).len(), 1);
         assert_eq!(filter_installed_apps(&installed, "", 1).len(), 1);
         assert_eq!(truncate_display_text("京ME超长会议名称测试", 5), "京ME超…");
+    }
+
+    #[test]
+    fn prefix_exclusion_classification_and_conflict_note_match_recorder_precedence() {
+        let mut form = SettingsFormState::from_load_result(Ok(RecorderConfig {
+            custom_blacklist: vec!["com.example.suite".to_owned()],
+            ..RecorderConfig::default()
+        }));
+
+        // Child bundle ID inherits parent exclusion, matching recorder prefix precedence.
+        assert_eq!(
+            app_rule_membership("com.example.suite.meet", &form.draft),
+            AppRuleMembership::ExcludedCustom
+        );
+
+        // Clicking "+ Meeting" on child ID must NOT silently delete parent rule or claim it will record.
+        let err = form
+            .pick_add_to_meeting_whitelist("com.example.suite.meet")
+            .unwrap_err();
+        assert!(
+            err.contains("com.example.suite"),
+            "conflict message must name blocking parent exclusion rule: {err}"
+        );
+        assert!(form.draft.custom_blacklist.contains(&"com.example.suite".to_owned()));
+        assert!(!form.draft.meeting_whitelist.contains(&"com.example.suite.meet".to_owned()));
+        assert_eq!(
+            app_rule_membership("com.example.suite.meet", &form.draft),
+            AppRuleMembership::ExcludedCustom
+        );
+
+        // Once the parent rule is removed, child can be added cleanly.
+        assert!(form.remove_blacklist_entry("com.example.suite"));
+        let msg = form
+            .pick_add_to_meeting_whitelist("com.example.suite.meet")
+            .unwrap();
+        assert!(msg.contains("com.example.suite.meet"));
+        assert_eq!(
+            app_rule_membership("com.example.suite.meet", &form.draft),
+            AppRuleMembership::MeetingCustom
+        );
+        assert_eq!(
+            app_rule_membership("com.example.suite.meet.helper", &form.draft),
+            AppRuleMembership::MeetingCustom
+        );
+
+        // Reactive active audio row title transitions (OUT -> OUT · MIC -> MIC -> ACTIVE).
+        let mut app = ActiveAudioAppSnapshot {
+            app_name: "Discord".to_owned(),
+            identifier: "com.hnc.discord".to_owned(),
+            is_output_active: true,
+            is_input_active: false,
+            classification: AudioAppClassification::MeetingBuiltIn,
+        };
+        assert_eq!(format_active_audio_row_title(&app), "Discord  [OUT]");
+        app.is_input_active = true;
+        assert_eq!(format_active_audio_row_title(&app), "Discord  [OUT · MIC]");
+        app.is_output_active = false;
+        assert_eq!(format_active_audio_row_title(&app), "Discord  [MIC]");
+        app.is_input_active = false;
+        assert_eq!(format_active_audio_row_title(&app), "Discord  [ACTIVE]");
     }
 }

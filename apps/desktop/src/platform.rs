@@ -153,20 +153,33 @@ pub fn dedup_and_sort_installed_apps(apps: Vec<InstalledApp>) -> Vec<InstalledAp
 
 #[cfg(target_os = "macos")]
 const MAX_MACOS_APP_SCAN_DEPTH: usize = 2;
+#[cfg(target_os = "macos")]
+const MAX_MACOS_APP_SCAN_ENTRIES: usize = 2_000;
 
 #[cfg(target_os = "macos")]
 pub fn discover_macos_apps_in_dirs(roots: &[PathBuf]) -> Vec<InstalledApp> {
     use heard_recorder::detect::macos_procs::read_app_bundle_info_from_disk;
 
-    fn scan_dir(dir: &Path, depth: usize, out: &mut Vec<InstalledApp>) {
-        if depth > MAX_MACOS_APP_SCAN_DEPTH {
+    fn scan_dir(dir: &Path, depth: usize, scanned: &mut usize, out: &mut Vec<InstalledApp>) {
+        if depth > MAX_MACOS_APP_SCAN_DEPTH || *scanned >= MAX_MACOS_APP_SCAN_ENTRIES {
             return;
         }
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
+            if *scanned >= MAX_MACOS_APP_SCAN_ENTRIES {
+                break;
+            }
+            *scanned += 1;
             let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
             let is_app = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -181,20 +194,23 @@ pub fn discover_macos_apps_in_dirs(roots: &[PathBuf]) -> Vec<InstalledApp> {
                 }
                 continue;
             }
-            if depth < MAX_MACOS_APP_SCAN_DEPTH
-                && let Ok(file_type) = entry.file_type()
-                && file_type.is_dir()
-                && !file_type.is_symlink()
-            {
-                scan_dir(&path, depth + 1, out);
+            if depth < MAX_MACOS_APP_SCAN_DEPTH {
+                scan_dir(&path, depth + 1, scanned, out);
             }
         }
     }
 
     let mut found = Vec::new();
+    let mut scanned = 0usize;
     for root in roots {
-        if root.is_dir() {
-            scan_dir(root, 1, &mut found);
+        if scanned >= MAX_MACOS_APP_SCAN_ENTRIES {
+            break;
+        }
+        let is_real_dir = std::fs::symlink_metadata(root)
+            .map(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_real_dir {
+            scan_dir(root, 1, &mut scanned, &mut found);
         }
     }
     dedup_and_sort_installed_apps(found)
@@ -212,7 +228,8 @@ mod windows_apps {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE,
+        INVALID_HANDLE_VALUE,
     };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -336,9 +353,13 @@ mod windows_apps {
         }
         let parent = OwnedRegKey(parent_raw);
 
+        const MAX_WINDOWS_UNINSTALL_KEYS: u32 = 4_096;
+        const MAX_CONSECUTIVE_MORE_DATA: u32 = 16;
+
         let mut index = 0u32;
+        let mut consecutive_more_data = 0u32;
         let mut name_buf = [0u16; 256];
-        loop {
+        while index < MAX_WINDOWS_UNINSTALL_KEYS {
             let mut name_len = name_buf.len() as u32;
             // SAFETY: Enumerating subkeys into `name_buf` with `name_len` initialized to capacity.
             let status = unsafe {
@@ -357,7 +378,20 @@ mod windows_apps {
             if status == ERROR_NO_MORE_ITEMS {
                 break;
             }
-            if status != ERROR_SUCCESS || name_len == 0 {
+            if status == ERROR_MORE_DATA {
+                consecutive_more_data += 1;
+                if consecutive_more_data >= MAX_CONSECUTIVE_MORE_DATA {
+                    break;
+                }
+                continue;
+            }
+            if status != ERROR_SUCCESS {
+                // Abort cleanly on unrecoverable registry errors (e.g. ERROR_KEY_DELETED,
+                // ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE) instead of looping forever.
+                break;
+            }
+            consecutive_more_data = 0;
+            if name_len == 0 {
                 continue;
             }
             let child_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
@@ -881,6 +915,85 @@ mod tests {
         assert_eq!(discovered[0].display_name, "Discord");
         assert_eq!(discovered[1].identifier, "com.huawei.welink");
         assert_eq!(discovered[1].display_name, "WeLink");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_app_discovery_skips_symlinks_fifos_and_oversized_plists_without_blocking() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        let root = std::env::temp_dir().join(format!(
+            "heard-desktop-macos-safety-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Valid normal bundle
+        let valid_contents = root.join("Valid.app/Contents");
+        fs::create_dir_all(&valid_contents).unwrap();
+        fs::write(
+            valid_contents.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.example.valid</string>
+<key>CFBundleDisplayName</key><string>Valid App</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        // 2. Symlinked .app bundle pointing at Valid.app (must be skipped)
+        symlink(root.join("Valid.app"), root.join("LinkedBundle.app")).unwrap();
+
+        // 3. Bundle whose Info.plist is a symlink (must be skipped)
+        let sym_plist_contents = root.join("SymlinkPlist.app/Contents");
+        fs::create_dir_all(&sym_plist_contents).unwrap();
+        symlink(
+            valid_contents.join("Info.plist"),
+            sym_plist_contents.join("Info.plist"),
+        )
+        .unwrap();
+
+        // 4. Bundle whose Info.plist is a real FIFO (would hang forever if opened blocking!)
+        let fifo_contents = root.join("FifoApp.app/Contents");
+        fs::create_dir_all(&fifo_contents).unwrap();
+        let fifo_path = fifo_contents.join("Info.plist");
+        let mkfifo_status = Command::new("/usr/bin/mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap();
+        assert!(mkfifo_status.success(), "mkfifo failed");
+
+        // 5. Oversized Info.plist > 256 KiB (must be skipped)
+        let big_contents = root.join("HugePlist.app/Contents");
+        fs::create_dir_all(&big_contents).unwrap();
+        let padding = "a".repeat(300 * 1024);
+        fs::write(
+            big_contents.join("Info.plist"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.example.huge</string>
+<key>CFBundleDisplayName</key><string>{padding}</string>
+</dict></plist>"#
+            ),
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let discovered = discover_macos_apps_in_dirs(std::slice::from_ref(&root));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "discovery must skip FIFO immediately without blocking"
+        );
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].identifier, "com.example.valid");
+        assert_eq!(discovered[0].display_name, "Valid App");
 
         let _ = fs::remove_dir_all(&root);
     }

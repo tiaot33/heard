@@ -1,6 +1,7 @@
 use crate::capture::windows_fallback::{extract_process_basename, requires_device_loopback};
 use crate::detect::rules::{
-    WindowsProcNode, classify_snapshot, resolve_windows_parent_attribution,
+    DetectorConfig, ProcessAudioEndpoints, WindowsProcNode, resolve_meeting_audio_endpoints,
+    resolve_windows_parent_attribution,
 };
 use crate::detect::{AttributedApp, AudioProcessSnapshot, HalEventDebouncer};
 use anyhow::{Context, Result};
@@ -107,12 +108,37 @@ pub fn ensure_com_initialized() -> Result<()> {
 #[derive(Debug, Clone, Default)]
 pub struct WindowsAudioSessionSummary {
     pub snapshots: Vec<AudioProcessSnapshot>,
+    pub process_endpoints: BTreeMap<u32, ProcessAudioEndpoints>,
     pub active_meeting_render_session: bool,
     pub communications_app_active: bool,
     pub active_meeting_render_device_id: Option<String>,
     pub active_meeting_capture_device_id: Option<String>,
     pub render_endpoint_peak: f32,
     pub bluetooth_hfp_active: bool,
+}
+
+impl WindowsAudioSessionSummary {
+    /// Returns a summary whose active meeting render/capture device IDs and communications flags
+    /// are resolved dynamically using `detector_config` (honoring custom whitelist entries,
+    /// disabled built-in meeting rules, and exclusion blacklist precedence).
+    pub fn resolved_for_detector(&self, detector_config: &DetectorConfig) -> Self {
+        let resolved = resolve_meeting_audio_endpoints(
+            &self.snapshots,
+            &self.process_endpoints,
+            detector_config,
+            requires_device_loopback,
+        );
+        Self {
+            snapshots: self.snapshots.clone(),
+            process_endpoints: self.process_endpoints.clone(),
+            active_meeting_render_session: resolved.active_meeting_render_session,
+            communications_app_active: resolved.communications_app_active,
+            active_meeting_render_device_id: resolved.active_meeting_render_device_id,
+            active_meeting_capture_device_id: resolved.active_meeting_capture_device_id,
+            render_endpoint_peak: self.render_endpoint_peak,
+            bluetooth_hfp_active: self.bluetooth_hfp_active,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -498,10 +524,7 @@ pub fn enumerate_windows_audio_sessions() -> Result<WindowsAudioSessionSummary> 
     let self_pid = std::process::id();
 
     let mut snapshots = Vec::with_capacity(activity.len());
-    let mut active_meeting_render_session = false;
-    let mut communications_app_active = false;
-    let mut active_meeting_render_device_id: Option<String> = None;
-    let mut active_meeting_capture_device_id: Option<String> = None;
+    let mut process_endpoints: BTreeMap<u32, ProcessAudioEndpoints> = BTreeMap::new();
 
     for (pid, act) in activity {
         populate_chain_creation_times(pid, &mut proc_table);
@@ -547,39 +570,32 @@ pub fn enumerate_windows_audio_sessions() -> Result<WindowsAudioSessionSummary> 
         };
 
         if !snap.is_self && snap.is_running {
-            let is_comm = requires_device_loopback(&snap.attributed.bundle_id)
-                || snap
-                    .raw_bundle_id
-                    .as_deref()
-                    .is_some_and(requires_device_loopback);
-            if is_comm {
-                communications_app_active = true;
-                if let Some(ref dev_id) = act.active_render_device_id {
-                    active_meeting_render_device_id = Some(dev_id.clone());
-                }
-            }
-            if classify_snapshot(&snap).is_some() {
-                if snap.is_running_output {
-                    active_meeting_render_session = true;
-                    if active_meeting_render_device_id.is_none() {
-                        active_meeting_render_device_id = act.active_render_device_id.clone();
-                    }
-                }
-                if snap.is_running_input && active_meeting_capture_device_id.is_none() {
-                    active_meeting_capture_device_id = act.active_capture_device_id.clone();
-                }
-            }
+            process_endpoints.insert(
+                pid,
+                ProcessAudioEndpoints {
+                    render_device_id: act.active_render_device_id,
+                    capture_device_id: act.active_capture_device_id,
+                },
+            );
         }
 
         snapshots.push(snap);
     }
 
+    let default_resolved = resolve_meeting_audio_endpoints(
+        &snapshots,
+        &process_endpoints,
+        &DetectorConfig::default(),
+        requires_device_loopback,
+    );
+
     Ok(WindowsAudioSessionSummary {
         snapshots,
-        active_meeting_render_session,
-        communications_app_active,
-        active_meeting_render_device_id,
-        active_meeting_capture_device_id,
+        process_endpoints,
+        active_meeting_render_session: default_resolved.active_meeting_render_session,
+        communications_app_active: default_resolved.communications_app_active,
+        active_meeting_render_device_id: default_resolved.active_meeting_render_device_id,
+        active_meeting_capture_device_id: default_resolved.active_meeting_capture_device_id,
         render_endpoint_peak: max_render_peak,
         bluetooth_hfp_active,
     })

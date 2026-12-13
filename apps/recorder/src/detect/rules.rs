@@ -19,6 +19,8 @@ pub const DEFAULT_WHITELIST_TRIGGER_HOLD: Duration =
     Duration::from_secs(DEFAULT_WHITELIST_TRIGGER_HOLD_SECS);
 pub const DEFAULT_END_GRACE_PERIOD: Duration = Duration::from_secs(15);
 pub const MAX_ACTIVE_AUDIO_APPS_SNAPSHOT: usize = 64;
+pub const MAX_ACTIVE_AUDIO_APP_NAME_BYTES: usize = 128;
+pub const MAX_ACTIVE_AUDIO_APP_IDENTIFIER_BYTES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinBlacklistEntry {
@@ -301,29 +303,41 @@ impl BlacklistConfig {
         }
     }
 
-    fn matches_set(set: &HashSet<String>, norm: &str, stripped: &str) -> bool {
+    fn find_matching_entry(set: &HashSet<String>, norm: &str, stripped: &str) -> Option<String> {
         if set.contains(norm) {
-            return true;
+            return Some(norm.to_owned());
         }
         if stripped != norm && set.contains(stripped) {
-            return true;
+            return Some(stripped.to_owned());
         }
-        set.iter().any(|entry| matches_bundle_or_child(norm, entry))
+        set.iter()
+            .filter(|entry| {
+                matches_bundle_or_child(norm, entry) || matches_bundle_or_child(stripped, entry)
+            })
+            .min()
+            .cloned()
     }
 
-    pub fn classify_identifier(&self, bundle_id: &str) -> Option<BlacklistMatchKind> {
+    pub fn matching_rule_for_identifier(
+        &self,
+        bundle_id: &str,
+    ) -> Option<(BlacklistMatchKind, String)> {
         let norm = normalize_process_identifier(bundle_id);
         if norm.is_empty() {
             return None;
         }
         let stripped = strip_helper_suffixes(&norm);
-        if Self::matches_set(&self.custom_ids, &norm, stripped) {
-            Some(BlacklistMatchKind::Custom)
-        } else if Self::matches_set(&self.builtin_ids, &norm, stripped) {
-            Some(BlacklistMatchKind::BuiltIn)
+        if let Some(rule) = Self::find_matching_entry(&self.custom_ids, &norm, stripped) {
+            Some((BlacklistMatchKind::Custom, rule))
         } else {
-            None
+            Self::find_matching_entry(&self.builtin_ids, &norm, stripped)
+                .map(|rule| (BlacklistMatchKind::BuiltIn, rule))
         }
+    }
+
+    pub fn classify_identifier(&self, bundle_id: &str) -> Option<BlacklistMatchKind> {
+        self.matching_rule_for_identifier(bundle_id)
+            .map(|(kind, _)| kind)
     }
 
     pub fn classify_snapshot(&self, snap: &AudioProcessSnapshot) -> Option<BlacklistMatchKind> {
@@ -891,6 +905,80 @@ pub fn canonical_snapshot_identifier(snap: &AudioProcessSnapshot) -> String {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessAudioEndpoints {
+    pub render_device_id: Option<String>,
+    pub capture_device_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedMeetingAudioEndpoints {
+    pub active_meeting_render_session: bool,
+    pub communications_app_active: bool,
+    pub active_meeting_render_device_id: Option<String>,
+    pub active_meeting_capture_device_id: Option<String>,
+}
+
+/// Resolves active meeting render/capture endpoint IDs and communications compatibility flags
+/// dynamically from per-PID endpoints using the live `DetectorConfig` (respecting custom
+/// whitelist entries, disabled built-in meeting rules, and exclusion blacklist precedence).
+pub fn resolve_meeting_audio_endpoints<F>(
+    snapshots: &[AudioProcessSnapshot],
+    endpoints_by_pid: &BTreeMap<u32, ProcessAudioEndpoints>,
+    detector_config: &DetectorConfig,
+    requires_device_loopback: F,
+) -> ResolvedMeetingAudioEndpoints
+where
+    F: Fn(&str) -> bool,
+{
+    let mut resolved = ResolvedMeetingAudioEndpoints::default();
+    for snap in snapshots {
+        if snap.is_self || !snap.is_running || !detector_config.is_meeting_snapshot(snap) {
+            continue;
+        }
+        let ep = endpoints_by_pid.get(&snap.audio_object_id);
+        let is_comm = requires_device_loopback(&snap.attributed.bundle_id)
+            || snap
+                .raw_bundle_id
+                .as_deref()
+                .is_some_and(&requires_device_loopback);
+        if is_comm {
+            resolved.communications_app_active = true;
+            if let Some(dev_id) = ep.and_then(|e| e.render_device_id.as_ref()) {
+                resolved.active_meeting_render_device_id = Some(dev_id.clone());
+            }
+        }
+        if snap.is_running_output {
+            resolved.active_meeting_render_session = true;
+            if resolved.active_meeting_render_device_id.is_none() {
+                resolved.active_meeting_render_device_id =
+                    ep.and_then(|e| e.render_device_id.clone());
+            }
+        }
+        if snap.is_running_input && resolved.active_meeting_capture_device_id.is_none() {
+            resolved.active_meeting_capture_device_id =
+                ep.and_then(|e| e.capture_device_id.clone());
+        }
+    }
+    resolved
+}
+
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_owned();
+    }
+    let mut end = 0;
+    for (idx, ch) in trimmed.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    trimmed[..end].to_owned()
+}
+
 pub fn build_active_audio_apps_snapshot(
     snapshots: &[AudioProcessSnapshot],
     detector_config: &DetectorConfig,
@@ -921,7 +1009,7 @@ pub fn build_active_audio_apps_snapshot(
             continue;
         }
         let identifier = canonical_snapshot_identifier(snap);
-        if identifier.is_empty() {
+        if identifier.is_empty() || identifier.len() > MAX_ACTIVE_AUDIO_APP_IDENTIFIER_BYTES {
             continue;
         }
 
@@ -944,11 +1032,12 @@ pub fn build_active_audio_apps_snapshot(
         };
         let app_name = {
             let trimmed = snap.attributed.app_name.trim();
-            if trimmed.is_empty() {
-                identifier.clone()
+            let raw_name = if trimmed.is_empty() {
+                identifier.as_str()
             } else {
-                trimmed.to_owned()
-            }
+                trimmed
+            };
+            truncate_utf8_bytes(raw_name, MAX_ACTIVE_AUDIO_APP_NAME_BYTES)
         };
 
         let entry = by_id.entry(identifier.clone()).or_insert_with(|| Aggregated {
@@ -2575,5 +2664,91 @@ mod tests {
             .collect();
         let capped = build_active_audio_apps_snapshot(&many, &detector_cfg, &blacklist);
         assert_eq!(capped.len(), MAX_ACTIVE_AUDIO_APPS_SNAPSHOT);
+
+        // Huge UTF-8 app_name is truncated cleanly at char boundary <= 128 bytes;
+        // oversized identifier > 256 bytes is skipped (never truncated into a bogus ID).
+        let huge_name = "会议客户端".repeat(40); // 600 bytes UTF-8
+        let huge_id = format!("com.example.{}", "z".repeat(300));
+        let bounded = build_active_audio_apps_snapshot(
+            &[
+                make_snap(501, "com.example.longname", &huge_name, false, true, false),
+                make_snap(502, &huge_id, "Oversized ID App", false, true, false),
+            ],
+            &detector_cfg,
+            &blacklist,
+        );
+        assert_eq!(bounded.len(), 1);
+        assert_eq!(bounded[0].identifier, "com.example.longname");
+        assert!(bounded[0].app_name.len() <= MAX_ACTIVE_AUDIO_APP_NAME_BYTES);
+        assert!(!bounded[0].app_name.is_empty());
+    }
+
+    #[test]
+    fn resolve_meeting_audio_endpoints_selects_custom_whitelist_and_ignores_disabled_or_excluded() {
+        let mut endpoints = BTreeMap::new();
+        endpoints.insert(
+            101,
+            ProcessAudioEndpoints {
+                render_device_id: Some("render-teams".to_owned()),
+                capture_device_id: Some("mic-teams".to_owned()),
+            },
+        );
+        endpoints.insert(
+            102,
+            ProcessAudioEndpoints {
+                render_device_id: Some("render-zoom".to_owned()),
+                capture_device_id: Some("mic-zoom".to_owned()),
+            },
+        );
+        endpoints.insert(
+            103,
+            ProcessAudioEndpoints {
+                render_device_id: Some("render-usb-headset".to_owned()),
+                capture_device_id: Some("mic-usb-boom".to_owned()),
+            },
+        );
+
+        let snapshots = vec![
+            // Disabled built-in meeting app (Teams) — must NOT claim endpoint or comm flag.
+            make_snap(101, "ms-teams.exe", "Microsoft Teams", true, true, false),
+            // Excluded built-in meeting app (Zoom) — must NOT claim endpoint.
+            make_snap(102, "zoom.exe", "Zoom", true, true, false),
+            // Custom whitelisted app using a USB mic & headset — MUST be selected.
+            make_snap(103, "customcall.exe", "CustomCall", true, true, false),
+        ];
+
+        let blacklist = BlacklistConfig::new(true, ["zoom.exe".to_owned()]);
+        let mut disabled_builtin = HashSet::new();
+        disabled_builtin.insert("teams".to_owned());
+        let detector_cfg = DetectorConfig {
+            disabled_builtin_meeting_apps: disabled_builtin,
+            custom_meeting_whitelist: vec!["customcall.exe".to_owned()],
+            excluded_blacklist: blacklist.clone(),
+            ..DetectorConfig::default()
+        };
+
+        let resolved = resolve_meeting_audio_endpoints(
+            &snapshots,
+            &endpoints,
+            &detector_cfg,
+            |id| id.eq_ignore_ascii_case("ms-teams.exe"),
+        );
+        assert!(resolved.active_meeting_render_session);
+        assert!(!resolved.communications_app_active);
+        assert_eq!(
+            resolved.active_meeting_render_device_id.as_deref(),
+            Some("render-usb-headset")
+        );
+        assert_eq!(
+            resolved.active_meeting_capture_device_id.as_deref(),
+            Some("mic-usb-boom")
+        );
+
+        // Parent prefix rule matching check for UI parity.
+        let prefix_bl = BlacklistConfig::new(true, ["com.example.suite".to_owned()]);
+        assert_eq!(
+            prefix_bl.matching_rule_for_identifier("com.example.suite.meet"),
+            Some((BlacklistMatchKind::Custom, "com.example.suite".to_owned()))
+        );
     }
 }

@@ -1316,7 +1316,8 @@ mod windows_platform {
     pub(super) fn cmd_detect_platform(opts: DetectOptions) -> Result<()> {
         let mut detector = MeetingDetector::new(opts.detector_config);
         if !opts.watch {
-            let summary = enumerate_windows_audio_sessions()?;
+            let summary = enumerate_windows_audio_sessions()?
+                .resolved_for_detector(detector.config());
             let eval = detector.evaluate(
                 Instant::now(),
                 &summary.snapshots,
@@ -1479,10 +1480,13 @@ mod windows_platform {
             ..FallbackConfig::default()
         };
 
+        let initial_summary = process_watcher
+            .latest_summary()
+            .resolved_for_detector(meeting_detector.config());
         let mut active = ActiveWindowsCapture::start(
             opts.sample_rate,
             mixer_start,
-            process_watcher.latest_summary(),
+            &initial_summary,
             &opts.blacklist,
             fallback_cfg,
             None,
@@ -1565,14 +1569,9 @@ mod windows_platform {
                 break;
             }
 
-            let mut summary = process_watcher.latest_summary().clone();
-            if !summary.active_meeting_render_session {
-                summary.active_meeting_render_session = summary.snapshots.iter().any(|snap| {
-                    !snap.is_self
-                        && snap.is_running_output
-                        && meeting_detector.config().is_meeting_snapshot(snap)
-                });
-            }
+            let summary = process_watcher
+                .latest_summary()
+                .resolved_for_detector(meeting_detector.config());
             let defer_standby_eval = state_machine.state() == RecorderState::StandbyPreRoll
                 && process_watcher.has_pending_change();
             if opts.auto_detect && !defer_standby_eval {
