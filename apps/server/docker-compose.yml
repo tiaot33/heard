@@ -11,9 +11,10 @@ services:
     volumes:
       - ./data:/data
       # Optional Anker lark-cli mount (the default alpine image does not bundle lark-cli;
-      # host binary must be musl/static-compatible, otherwise run heard directly on the host):
+      # host binary must be musl/static-compatible, otherwise run heard directly on the host.
+      # Always store credentials OUTSIDE the Docker build context directory):
       # - /usr/local/bin/lark-cli:/usr/local/bin/lark-cli:ro
-      # - ./lark-home:/lark-home
+      # - /srv/heard-lark-home:/lark-home
     environment:
       - HEARD_AUTH_TOKEN=${HEARD_AUTH_TOKEN:?HEARD_AUTH_TOKEN is required}
       - HEARD_LISTEN_ADDR=0.0.0.0:8080

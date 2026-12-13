@@ -428,10 +428,11 @@ func buildPullSyncManager(cfg config.Config, store *db.Store, ingestSvc *ingest.
 	)
 	if len(schedules) > 0 {
 		runner, err = pullsync.NewRunner(pullsync.RunnerConfig{
-			Store:       store,
-			Ingest:      ingestSvc,
-			Logger:      logger,
-			ItemTimeout: 15 * time.Minute,
+			Store:          store,
+			Ingest:         ingestSvc,
+			Logger:         logger,
+			ItemTimeout:    15 * time.Minute,
+			SecretProvider: func() []string { return pullsync.PlaudTokenSecrets(cfg.PlaudTokenFile) },
 		})
 		if err != nil {
 			return nil, fmt.Errorf("init pullsync runner: %w", err)

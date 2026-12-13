@@ -67,7 +67,7 @@ docker compose up -d --build
 
 - `GET /api/v1/pullsync/status`：查看 `plaud` 与 `anker_lark` 的启用状态、独立轮询周期、当前游标、上次同步时间、脱敏报错、运行状态、Plaud 令牌安全摘要（不返回明文 token）以及 `lark-cli` 可执行性检查结果。
 - `POST /api/v1/pullsync/{source}/sync`：手动触发 `plaud` 或 `anker_lark` 立即执行一次增量同步（复用每源互斥锁防止并发重入）。
-- `POST /api/v1/pullsync/plaud/token`：导入 Plaud OAuth JSON 凭证（最大 64 KiB），校验后以 `0600` 权限原子写入 `HEARD_PLAUD_TOKEN_FILE`（默认 `<data-dir>/plaud-tokens.json`），仅返回脱敏摘要：
+- `POST /api/v1/pullsync/plaud/token`：导入 Plaud OAuth JSON 凭证（最大 64 KiB，严格字段校验），校验后以 `0600` 权限原子写入 `HEARD_PLAUD_TOKEN_FILE`（默认 `<data-dir>/plaud-tokens.json`），仅返回脱敏摘要。若导入的是 `npx @plaud-ai/cli@latest login` 生成的 `~/.plaud/tokens-identity.json`（文件内默认不含 `client_id`），请同时为服务端配置 `HEARD_PLAUD_CLIENT_ID`（取值见 `~/.plaud/oauth-client-cli.json`）或在提交的 JSON 中补上 `"client_id"` 字段，否则访问令牌过期后无法本地自动刷新：
 
 ```bash
 # 在个人电脑完成一次 npx @plaud-ai/cli@latest login 后，通过 HTTP 导入令牌：
@@ -89,6 +89,6 @@ curl -fsS -X POST "http://127.0.0.1:8080/api/v1/pullsync/plaud/sync" \
 
 1. **宿主机直跑 `heard`（最省心）**：在宿主机安装并登录 `lark-cli` 后直接通过 systemd 运行静态二进制 `heard`，无需处理容器二进制/glibc 兼容问题。
 2. **Docker 挂载宿主机 `lark-cli` 与凭证目录**：
-   - 在宿主机提前完成 `lark-cli` 登录授权，确认凭证目录（通常为 `~/.lark-cli` 或通过 `HOME` 指定的目录）对容器 UID `10001` 可读（若需刷新凭证则可读写）。
+   - 在宿主机提前完成 `lark-cli` 登录授权，将凭证目录放在 Docker 构建上下文目录之外（例如 `/srv/heard-lark-home` 或直接挂载 `${HOME}/.lark-cli:/lark-home/.lark-cli`），切勿放到 `apps/server/` 目录内以免被 `docker build` 打包；确保凭证目录对容器 UID `10001` 可读（若需刷新凭证则可读写）。
    - 注意 Alpine 镜像基于 musl libc：宿主机挂载的 `lark-cli` 需为静态编译二进制或与容器环境兼容；若宿主机 `lark-cli` 依赖 glibc/Node 运行时，优先采用方案 1（宿主机直跑）或基于同底座镜像自行构建。
    - 取消 `docker-compose.yml` 中 `anker_lark` 相关 `volumes` 与 `environment` 注释并设置 `HOME=/lark-home`、`HEARD_ANKER_LARK_BIN=/usr/local/bin/lark-cli`。

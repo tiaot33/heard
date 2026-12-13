@@ -1396,7 +1396,7 @@ func TestPlaudTokenStoreRejectsSQLiteFIFOAndTightens0700(t *testing.T) {
 		t.Fatal("expected ImportPlaudTokenFile to refuse overwriting non-JSON file")
 	}
 
-	// Tighten 0700 -> 0600 (not only 0077 bits).
+	// InspectPlaudTokenFile must be strictly read-only (never chmods 0700), while Load() tightens 0700 -> 0600.
 	if runtime.GOOS != "windows" {
 		tokPath := filepath.Join(dir, "plaud-tokens.json")
 		if err := os.WriteFile(tokPath, []byte(`{"access_token":"tok-0700"}`), 0o700); err != nil {
@@ -1407,8 +1407,19 @@ func TestPlaudTokenStoreRejectsSQLiteFIFOAndTightens0700(t *testing.T) {
 			t.Fatalf("InspectPlaudTokenFile 0700: %v", err)
 		}
 		info, err := os.Stat(tokPath)
-		if err != nil || summary.Permissions != "0600" || info.Mode().Perm() != 0o600 {
-			t.Fatalf("expected 0700 tightened to 0600, got summary=%q perm=%o err=%v", summary.Permissions, info.Mode().Perm(), err)
+		if err != nil || summary.Permissions != "0700" || info.Mode().Perm() != 0o700 {
+			t.Fatalf("InspectPlaudTokenFile must not chmod 0700, got summary=%q perm=%o err=%v", summary.Permissions, info.Mode().Perm(), err)
+		}
+		store, err := NewPlaudTokenStore(tokPath)
+		if err != nil {
+			t.Fatalf("NewPlaudTokenStore: %v", err)
+		}
+		if _, err := store.Load(); err != nil {
+			t.Fatalf("Load 0700: %v", err)
+		}
+		infoAfterLoad, err := os.Stat(tokPath)
+		if err != nil || infoAfterLoad.Mode().Perm() != 0o600 {
+			t.Fatalf("expected Load() to tighten 0700 to 0600, got perm=%o err=%v", infoAfterLoad.Mode().Perm(), err)
 		}
 
 		// Reject FIFO immediately without blocking.
@@ -2288,6 +2299,7 @@ func TestImportPlaudTokenJSONValidationAndPathGuards(t *testing.T) {
 		{"negative_expires", `{"access_token":"a","expires_at":-5}`},
 		{"bad_auth_mode", `{"access_token":"a","auth_mode":"invalid"}`},
 		{"control_char", "{\"access_token\":\"abc\\ndef\"}"},
+		{"unknown_field_typo", `{"access_token":"a","refresh_toke":"typo"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := ImportPlaudTokenJSON([]byte(tc.raw), filepath.Join(dir, tc.name+".json"), "")
@@ -2297,21 +2309,79 @@ func TestImportPlaudTokenJSONValidationAndPathGuards(t *testing.T) {
 		})
 	}
 
-	// Path traversal and database paths must be rejected.
-	if _, err := ImportPlaudTokenJSON([]byte(validJSON), filepath.Join(dir, "sub")+"/../plaud-tokens.json", ""); err == nil {
+	// Path traversal and database paths must be rejected BEFORE creating any .lock file.
+	travDst := filepath.Join(dir, "sub") + "/../plaud-tokens.json"
+	if _, err := ImportPlaudTokenJSON([]byte(validJSON), travDst, ""); err == nil {
 		t.Fatal("expected path traversal destination to be rejected")
 	}
-	if _, err := ImportPlaudTokenJSON([]byte(validJSON), filepath.Join(dir, "heard.db"), ""); err == nil {
+	if _, err := os.Stat(travDst + ".lock"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("path traversal destination created unexpected .lock file: err=%v", err)
+	}
+	dbDst := filepath.Join(dir, "heard.db")
+	if _, err := ImportPlaudTokenJSON([]byte(validJSON), dbDst, ""); err == nil {
 		t.Fatal("expected heard.db destination to be rejected")
 	}
+	if _, err := os.Stat(dbDst + ".lock"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("heard.db destination created unexpected .lock file: err=%v", err)
+	}
 
-	// Missing token error message must point to HTTP API / Web Console rather than removed CLI.
+	// InspectPlaudTokenFile must reject DB paths, traversal, and oversized files without reading/modifying.
+	if _, err := InspectPlaudTokenFile(dbDst, time.Now().UTC()); err == nil {
+		t.Fatal("expected InspectPlaudTokenFile to reject heard.db path")
+	}
+	if _, err := InspectPlaudTokenFile(travDst, time.Now().UTC()); err == nil {
+		t.Fatal("expected InspectPlaudTokenFile to reject path traversal")
+	}
+	hugeTok := filepath.Join(dir, "huge.json")
+	if err := os.WriteFile(hugeTok, bytes.Repeat([]byte("a"), MaxPlaudTokenImportBytes+10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InspectPlaudTokenFile(hugeTok, time.Now().UTC()); err == nil {
+		t.Fatal("expected InspectPlaudTokenFile to reject oversized token file")
+	}
+
+	// Expired access token validity checks: requires non-expired refresh token AND client_id.
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	expiredMs := now.Add(-time.Hour).UnixMilli()
+	expNoCID := filepath.Join(dir, "exp-no-cid.json")
+	if _, err := ImportPlaudTokenJSON([]byte(fmt.Sprintf(`{"access_token":"old","refresh_token":"rt-opaque","expires_at":%d}`, expiredMs)), expNoCID, ""); err != nil {
+		t.Fatalf("import expNoCID: %v", err)
+	}
+	sumNoCID, err := InspectPlaudTokenFile(expNoCID, now)
+	if err != nil {
+		t.Fatalf("inspect expNoCID: %v", err)
+	}
+	if sumNoCID.Valid || !sumNoCID.Expired || !sumNoCID.HasRefreshToken || sumNoCID.HasClientID {
+		t.Fatalf("expired token without client_id must report valid=false, got %+v", sumNoCID)
+	}
+	sumWithCIDOverride, err := InspectPlaudTokenFile(expNoCID, now, "configured-client-id")
+	if err != nil {
+		t.Fatalf("inspect expNoCID with override: %v", err)
+	}
+	if !sumWithCIDOverride.Valid || !sumWithCIDOverride.HasClientID {
+		t.Fatalf("expired token with refresh_token and client_id override must report valid=true, got %+v", sumWithCIDOverride)
+	}
+
+	expiredRefreshJWT := makeFakeJWT("RS256", now.Add(-time.Minute).Unix())
+	expRTFile := filepath.Join(dir, "exp-rt.json")
+	if _, err := ImportPlaudTokenJSON([]byte(fmt.Sprintf(`{"access_token":"old","refresh_token":%q,"expires_at":%d,"client_id":"cid-1"}`, expiredRefreshJWT, expiredMs)), expRTFile, ""); err != nil {
+		t.Fatalf("import expRTFile: %v", err)
+	}
+	sumExpRT, err := InspectPlaudTokenFile(expRTFile, now)
+	if err != nil {
+		t.Fatalf("inspect expRTFile: %v", err)
+	}
+	if sumExpRT.Valid {
+		t.Fatalf("expired access + expired JWT refresh_token must report valid=false, got %+v", sumExpRT)
+	}
+
+	// Missing token error message must point solely to POST /api/v1/pullsync/plaud/token (not removed CLI or unbuilt Web UI).
 	missingStore, err := NewPlaudTokenStore(filepath.Join(dir, "missing.json"))
 	if err != nil {
 		t.Fatalf("NewPlaudTokenStore: %v", err)
 	}
 	_, loadErr := missingStore.Load()
-	if !errors.Is(loadErr, ErrPlaudAuthRequired) || strings.Contains(loadErr.Error(), "heard plaud") || !strings.Contains(loadErr.Error(), "/api/v1/pullsync/plaud/token") {
+	if !errors.Is(loadErr, ErrPlaudAuthRequired) || strings.Contains(loadErr.Error(), "heard plaud") || strings.Contains(loadErr.Error(), "Web Console") || !strings.Contains(loadErr.Error(), "/api/v1/pullsync/plaud/token") {
 		t.Fatalf("unexpected missing token error: %v", loadErr)
 	}
 }

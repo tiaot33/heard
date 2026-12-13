@@ -414,7 +414,7 @@ func (h *Handler) handleDeleteHotwords(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) handlePullSyncStatus(w http.ResponseWriter, r *http.Request) {
 	status, err := h.pullSync.Status(r.Context())
 	if err != nil {
-		h.logger.Error("get pullsync status failed", "err", pullsync.SanitizeError(err))
+		h.logger.Error("get pullsync status failed", "err", h.pullSync.SanitizeError(err))
 		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
@@ -438,7 +438,7 @@ func (h *Handler) handlePullSyncTrigger(w http.ResponseWriter, r *http.Request) 
 		case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
 			writeError(w, http.StatusGatewayTimeout, "pullsync timed out or canceled")
 		default:
-			sanitized := pullsync.SanitizeError(err)
+			sanitized := h.pullSync.SanitizeError(err)
 			h.logger.Warn("manual pullsync failed", "source", source, "err", sanitized)
 			writeError(w, http.StatusBadGateway, sanitized)
 		}
@@ -467,13 +467,17 @@ func (h *Handler) handlePlaudTokenImport(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	status, err := h.pullSync.ImportPlaudToken(raw)
+	status, err := h.pullSync.ImportPlaudToken(r.Context(), raw)
 	if err != nil {
 		if valErr, ok := errors.AsType[*pullsync.PlaudTokenValidationError](err); ok {
 			writeError(w, http.StatusBadRequest, valErr.Error())
 			return
 		}
-		sanitized := pullsync.SanitizeError(err)
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			writeError(w, http.StatusGatewayTimeout, "plaud token import timed out or canceled")
+			return
+		}
+		sanitized := h.pullSync.SanitizeError(err)
 		h.logger.Error("import plaud token failed", "err", sanitized)
 		writeError(w, http.StatusInternalServerError, sanitized)
 		return

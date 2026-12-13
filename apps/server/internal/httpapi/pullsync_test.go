@@ -51,10 +51,15 @@ func setupPullSyncHTTPTest(t *testing.T, plaudAdapter, ankerAdapter pullsync.Sou
 		t.Fatalf("ingest.NewService: %v", err)
 	}
 
+	if plaudTokenFile == "" {
+		plaudTokenFile = filepath.Join(dataDir, "plaud-tokens.json")
+	}
+
 	runner, err := pullsync.NewRunner(pullsync.RunnerConfig{
-		Store:  store,
-		Ingest: ingestSvc,
-		Logger: logger,
+		Store:          store,
+		Ingest:         ingestSvc,
+		Logger:         logger,
+		SecretProvider: func() []string { return pullsync.PlaudTokenSecrets(plaudTokenFile) },
 	})
 	if err != nil {
 		t.Fatalf("pullsync.NewRunner: %v", err)
@@ -85,9 +90,6 @@ func setupPullSyncHTTPTest(t *testing.T, plaudAdapter, ankerAdapter pullsync.Sou
 		}
 	}
 
-	if plaudTokenFile == "" {
-		plaudTokenFile = filepath.Join(dataDir, "plaud-tokens.json")
-	}
 	mgr, err := pullsync.NewManager(pullsync.ManagerConfig{
 		Store:     store,
 		Runner:    runner,
@@ -381,8 +383,9 @@ func TestPullSyncPlaudTokenImportValidationAndPermissions(t *testing.T) {
 	const (
 		rawAccess  = "import_access_secret_alpha"
 		rawRefresh = "import_refresh_secret_beta"
+		rawScope   = "scope_never_echo_999"
 	)
-	payload := fmt.Sprintf(`{"access_token":%q,"refresh_token":%q,"expires_at":%d,"client_id":"cid-xyz","scope":"files:read"}`, rawAccess, rawRefresh, futureMs)
+	payload := fmt.Sprintf(`{"access_token":%q,"refresh_token":%q,"expires_at":%d,"client_id":"cid-xyz","scope":%q}`, rawAccess, rawRefresh, futureMs, rawScope)
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/pullsync/plaud/token", strings.NewReader(payload))
 	req.Header.Set("Authorization", "Bearer "+authToken)
 	req.Header.Set("Content-Type", "application/json")
@@ -395,9 +398,9 @@ func TestPullSyncPlaudTokenImportValidationAndPermissions(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST plaud token status = %d, want 200; body=%s", resp.StatusCode, raw)
 	}
-	for _, secret := range []string{rawAccess, rawRefresh} {
-		if strings.Contains(string(raw), secret) {
-			t.Fatalf("raw token %q echoed in POST /api/v1/pullsync/plaud/token response: %s", secret, raw)
+	for _, forbidden := range []string{rawAccess, rawRefresh, rawScope, `"scope"`} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("forbidden value %q echoed in POST /api/v1/pullsync/plaud/token response: %s", forbidden, raw)
 		}
 	}
 	var tokStatus pullsync.PlaudTokenStatus
@@ -414,8 +417,8 @@ func TestPullSyncPlaudTokenImportValidationAndPermissions(t *testing.T) {
 		}
 	}
 
-	// Invalid payloads -> 400.
-	for _, bad := range []string{"", "not-json", "[]", `{}`, `{"access_token":"a","auth_mode":"bogus"}`} {
+	// Invalid payloads (including unknown field typos) -> 400 and must NOT overwrite existing valid token file.
+	for _, bad := range []string{"", "not-json", "[]", `{}`, `{"access_token":"a","auth_mode":"bogus"}`, `{"access_token":"a","refresh_toke":"typo"}`} {
 		badReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/pullsync/plaud/token", strings.NewReader(bad))
 		badReq.Header.Set("Authorization", "Bearer "+authToken)
 		badResp, err := http.DefaultClient.Do(badReq)
@@ -426,6 +429,10 @@ func TestPullSyncPlaudTokenImportValidationAndPermissions(t *testing.T) {
 		if badResp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("bad payload %q status = %d, want 400", bad, badResp.StatusCode)
 		}
+	}
+	// Confirm existing valid token file was not overwritten by rejected typo request.
+	if diskRaw, err := os.ReadFile(tokenFile); err != nil || !strings.Contains(string(diskRaw), rawAccess) {
+		t.Fatalf("existing valid token file was clobbered after rejected import: err=%v", err)
 	}
 
 	// Oversized payload (> 64 KiB) -> 413.
@@ -441,7 +448,7 @@ func TestPullSyncPlaudTokenImportValidationAndPermissions(t *testing.T) {
 		t.Fatalf("oversized token status = %d, want 413", overResp.StatusCode)
 	}
 
-	// Misconfigured destination pointing to DB path or traversal must refuse without writing.
+	// Misconfigured destination pointing to DB path must refuse without writing file or .lock.
 	dbDest := filepath.Join(t.TempDir(), "heard.db")
 	tsUnsafe, _, tokUnsafe := setupPullSyncHTTPTest(t, nil, nil, dbDest, "lark-cli")
 	unsafeReq, _ := http.NewRequest(http.MethodPost, tsUnsafe.URL+"/api/v1/pullsync/plaud/token", strings.NewReader(payload))
@@ -456,5 +463,180 @@ func TestPullSyncPlaudTokenImportValidationAndPermissions(t *testing.T) {
 	}
 	if _, statErr := os.Stat(dbDest); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("heard.db should not have been created by token import; statErr=%v", statErr)
+	}
+	if _, statErr := os.Stat(dbDest + ".lock"); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("heard.db.lock should not have been created by rejected token import; statErr=%v", statErr)
+	}
+}
+
+func TestPullSyncTokenImportBlockedMidSyncAndAbortsOnCanceledCtx(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "plaud-tokens.json")
+	futureMs := time.Now().UTC().Add(time.Hour).UnixMilli()
+	if _, err := pullsync.ImportPlaudTokenJSON(
+		[]byte(fmt.Sprintf(`{"access_token":"account_a_secret_tok","refresh_token":"account_a_refresh","expires_at":%d,"client_id":"cid-a"}`, futureMs)),
+		tokenFile,
+		"",
+	); err != nil {
+		t.Fatalf("seed account A token: %v", err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var sawTokenAfterRelease atomic.Value
+
+	plaudAdapter := &testPullAdapter{
+		name: pullsync.PlaudSourceName,
+		pollFn: func(context.Context, string) (pullsync.PollResult, error) {
+			close(entered)
+			<-release
+			// Token on disk MUST still belong to account A until Poll finishes.
+			raw, _ := os.ReadFile(tokenFile)
+			sawTokenAfterRelease.Store(string(raw))
+			return pullsync.PollResult{NextCursor: "cur-a"}, nil
+		},
+	}
+
+	ts, _, authToken := setupPullSyncHTTPTest(t, plaudAdapter, nil, tokenFile, "lark-cli")
+
+	syncDone := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/pullsync/plaud/sync", nil)
+		req.Header.Set("Authorization", "Bearer "+authToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			syncDone <- -1
+			return
+		}
+		_ = resp.Body.Close()
+		syncDone <- resp.StatusCode
+	}()
+	<-entered
+
+	// 1. A canceled token import waiting for the source lock must abort promptly and never write account C.
+	cancelCtx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
+	defer cancel()
+	cancelPayload := fmt.Sprintf(`{"access_token":"account_c_canceled","expires_at":%d}`, futureMs)
+	cancelReq, _ := http.NewRequestWithContext(cancelCtx, http.MethodPost, ts.URL+"/api/v1/pullsync/plaud/token", strings.NewReader(cancelPayload))
+	cancelReq.Header.Set("Authorization", "Bearer "+authToken)
+	if resp, err := http.DefaultClient.Do(cancelReq); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("expected canceled token import to abort, got status %d", resp.StatusCode)
+	}
+
+	// 2. A canceled manual sync waiting for the source lock must also abort promptly without blocking.
+	cancelSyncCtx, cancelSync := context.WithTimeout(t.Context(), 60*time.Millisecond)
+	defer cancelSync()
+	cancelSyncReq, _ := http.NewRequestWithContext(cancelSyncCtx, http.MethodPost, ts.URL+"/api/v1/pullsync/plaud/sync", nil)
+	cancelSyncReq.Header.Set("Authorization", "Bearer "+authToken)
+	if resp, err := http.DefaultClient.Do(cancelSyncReq); err == nil {
+		_ = resp.Body.Close()
+		t.Fatalf("expected canceled manual sync to abort, got status %d", resp.StatusCode)
+	}
+
+	// 3. A live token import started mid-sync must wait for sync completion before replacing account A with account B.
+	importDone := make(chan int, 1)
+	importPayload := fmt.Sprintf(`{"access_token":"account_b_secret_tok","refresh_token":"account_b_refresh","expires_at":%d,"client_id":"cid-b"}`, futureMs)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/pullsync/plaud/token", strings.NewReader(importPayload))
+		req.Header.Set("Authorization", "Bearer "+authToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			importDone <- -1
+			return
+		}
+		_ = resp.Body.Close()
+		importDone <- resp.StatusCode
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+	select {
+	case code := <-importDone:
+		t.Fatalf("token import finished mid-sync (code=%d) before plaud lock was released", code)
+	default:
+	}
+
+	close(release)
+	if code := <-syncDone; code != http.StatusOK {
+		t.Fatalf("sync status = %d, want 200", code)
+	}
+	if code := <-importDone; code != http.StatusOK {
+		t.Fatalf("queued token import status = %d, want 200", code)
+	}
+
+	if duringSync, _ := sawTokenAfterRelease.Load().(string); !strings.Contains(duringSync, "account_a_secret_tok") || strings.Contains(duringSync, "account_b_secret_tok") {
+		t.Fatalf("token was swapped during in-flight sync: %q", duringSync)
+	}
+	afterDisk, err := os.ReadFile(tokenFile)
+	if err != nil || !strings.Contains(string(afterDisk), "account_b_secret_tok") || strings.Contains(string(afterDisk), "account_c_canceled") {
+		t.Fatalf("unexpected final token file contents: err=%v body=%q", err, string(afterDisk))
+	}
+}
+
+func TestPullSyncOpaqueTokenSecretsRedactedInErrorsAndStatus(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "plaud-tokens.json")
+	futureMs := time.Now().UTC().Add(time.Hour).UnixMilli()
+	const (
+		opaqueAccess  = "opaque_plaud_acc_99182736"
+		opaqueRefresh = "opaque_plaud_ref_66554433"
+		sensitiveScope = "private_scope_value_xyz"
+	)
+	if _, err := pullsync.ImportPlaudTokenJSON(
+		[]byte(fmt.Sprintf(`{"access_token":%q,"refresh_token":%q,"expires_at":%d,"client_id":"cid-1","scope":%q}`, opaqueAccess, opaqueRefresh, futureMs, sensitiveScope)),
+		tokenFile,
+		"",
+	); err != nil {
+		t.Fatalf("seed opaque token: %v", err)
+	}
+
+	plaudAdapter := &testPullAdapter{
+		name: pullsync.PlaudSourceName,
+		pollFn: func(context.Context, string) (pullsync.PollResult, error) {
+			return pullsync.PollResult{}, fmt.Errorf("upstream rejected %s and %s", opaqueAccess, opaqueRefresh)
+		},
+	}
+
+	ts, store, authToken := setupPullSyncHTTPTest(t, plaudAdapter, nil, tokenFile, "lark-cli")
+
+	syncReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/pullsync/plaud/sync", nil)
+	syncReq.Header.Set("Authorization", "Bearer "+authToken)
+	syncResp, err := http.DefaultClient.Do(syncReq)
+	if err != nil {
+		t.Fatalf("POST sync: %v", err)
+	}
+	syncRaw, _ := io.ReadAll(syncResp.Body)
+	_ = syncResp.Body.Close()
+	if syncResp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("failed sync status = %d, want 502; body=%s", syncResp.StatusCode, syncRaw)
+	}
+
+	cur, _, err := store.GetPullSyncCursor(t.Context(), pullsync.PlaudSourceName)
+	if err != nil {
+		t.Fatalf("GetPullSyncCursor: %v", err)
+	}
+
+	statusReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/pullsync/status", nil)
+	statusReq.Header.Set("Authorization", "Bearer "+authToken)
+	statusResp, err := http.DefaultClient.Do(statusReq)
+	if err != nil {
+		t.Fatalf("GET status: %v", err)
+	}
+	statusRaw, _ := io.ReadAll(statusResp.Body)
+	_ = statusResp.Body.Close()
+
+	for _, secret := range []string{opaqueAccess, opaqueRefresh} {
+		if strings.Contains(string(syncRaw), secret) {
+			t.Fatalf("opaque secret %q leaked in sync error response: %s", secret, syncRaw)
+		}
+		if strings.Contains(cur.LastError, secret) {
+			t.Fatalf("opaque secret %q leaked in stored last_error: %q", secret, cur.LastError)
+		}
+		if strings.Contains(string(statusRaw), secret) {
+			t.Fatalf("opaque secret %q leaked in status response: %s", secret, statusRaw)
+		}
+	}
+	if strings.Contains(string(statusRaw), sensitiveScope) || strings.Contains(string(statusRaw), `"scope"`) {
+		t.Fatalf("scope field leaked in status response: %s", statusRaw)
 	}
 }

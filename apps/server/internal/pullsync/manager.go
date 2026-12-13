@@ -53,14 +53,15 @@ type SourceStatus struct {
 }
 
 type Manager struct {
-	store          *db.Store
-	runner         *Runner
-	scheduler      *Scheduler
-	sources        map[string]SourceConfig
-	plaudTokenFile string
-	plaudClientID  string
-	ankerLarkBin   string
-	now            func() time.Time
+	store             *db.Store
+	runner            *Runner
+	scheduler         *Scheduler
+	sources           map[string]SourceConfig
+	plaudTokenFile    string
+	plaudClientID     string
+	ankerLarkBin      string
+	now               func() time.Time
+	fallbackPlaudLock chan struct{}
 }
 
 var builtinSources = []string{PlaudSourceName, AnkerLarkSourceName}
@@ -90,10 +91,11 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 			PlaudSourceName:     cfg.Plaud,
 			AnkerLarkSourceName: cfg.AnkerLark,
 		},
-		plaudTokenFile: strings.TrimSpace(cfg.PlaudTokenFile),
-		plaudClientID:  strings.TrimSpace(cfg.PlaudClientID),
-		ankerLarkBin:   cmp.Or(strings.TrimSpace(cfg.AnkerLarkBin), DefaultAnkerLarkBin),
-		now:            nowFn,
+		plaudTokenFile:    strings.TrimSpace(cfg.PlaudTokenFile),
+		plaudClientID:     strings.TrimSpace(cfg.PlaudClientID),
+		ankerLarkBin:      cmp.Or(strings.TrimSpace(cfg.AnkerLarkBin), DefaultAnkerLarkBin),
+		now:               nowFn,
+		fallbackPlaudLock: make(chan struct{}, 1),
 	}, nil
 }
 
@@ -101,9 +103,40 @@ func (m *Manager) Scheduler() *Scheduler {
 	return m.scheduler
 }
 
+func (m *Manager) knownSecrets() []string {
+	return PlaudTokenSecrets(m.plaudTokenFile)
+}
+
+func (m *Manager) SanitizeError(err error) string {
+	return SanitizeErrorWithSecrets(err, m.knownSecrets()...)
+}
+
+func (m *Manager) lockPlaud(ctx context.Context) (func(), error) {
+	if m.runner != nil {
+		return m.runner.LockSource(ctx, PlaudSourceName)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case m.fallbackPlaudLock <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-m.fallbackPlaudLock
+		return nil, err
+	}
+	return func() {
+		<-m.fallbackPlaudLock
+	}, nil
+}
+
 func (m *Manager) Status(ctx context.Context) (StatusResponse, error) {
 	out := make([]SourceStatus, 0, len(builtinSources))
 	now := m.now().UTC()
+	secrets := m.knownSecrets()
+
 	for _, name := range builtinSources {
 		cfg := m.sources[name]
 		cur, _, err := m.store.GetPullSyncCursor(ctx, name)
@@ -123,7 +156,7 @@ func (m *Manager) Status(ctx context.Context) (StatusResponse, error) {
 			Enabled:    cfg.Enabled,
 			Cursor:     cur.Cursor,
 			LastSyncAt: cur.LastSyncedAt,
-			LastError:  SanitizeErrorMessage(cur.LastError),
+			LastError:  SanitizeMessageWithSecrets(cur.LastError, secrets...),
 		}
 		if pollInterval > 0 {
 			st.PollInterval = pollInterval.String()
@@ -163,7 +196,10 @@ func (m *Manager) SyncSource(ctx context.Context, source string) (SyncStats, err
 	}
 	stats, err := m.runner.SyncOnce(ctx, cfg.Adapter)
 	if err != nil {
-		return stats, err
+		if errors.Is(err, db.ErrPullSyncCursorConflict) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return stats, err
+		}
+		return stats, errors.New(SanitizeErrorWithSecrets(err, m.knownSecrets()...))
 	}
 	if m.scheduler != nil {
 		m.scheduler.ResetBackoff(name)
@@ -171,10 +207,28 @@ func (m *Manager) SyncSource(ctx context.Context, source string) (SyncStats, err
 	return stats, nil
 }
 
-func (m *Manager) ImportPlaudToken(raw []byte) (PlaudTokenStatus, error) {
-	summary, err := ImportPlaudTokenJSON(raw, m.plaudTokenFile, m.plaudClientID)
+func (m *Manager) ImportPlaudToken(ctx context.Context, raw []byte) (PlaudTokenStatus, error) {
+	if err := ctx.Err(); err != nil {
+		return PlaudTokenStatus{}, err
+	}
+	tok, err := parseAndValidatePlaudTokenJSON(raw, m.plaudClientID)
 	if err != nil {
 		return PlaudTokenStatus{}, err
+	}
+
+	unlock, err := m.lockPlaud(ctx)
+	if err != nil {
+		return PlaudTokenStatus{}, err
+	}
+	defer unlock()
+
+	summary, err := saveImportedPlaudToken(ctx, tok, m.plaudTokenFile, m.plaudClientID)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return PlaudTokenStatus{}, err
+		}
+		secrets := append(m.knownSecrets(), tok.AccessToken, tok.RefreshToken)
+		return PlaudTokenStatus{}, errors.New(SanitizeErrorWithSecrets(err, secrets...))
 	}
 	if m.scheduler != nil {
 		m.scheduler.ResetBackoff(PlaudSourceName)
