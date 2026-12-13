@@ -166,16 +166,15 @@ func TestGetTranscriptPageSplits3000RuneSegmentAndMatchesOverview(t *testing.T) 
 	}
 }
 
-func TestVoiceStatsPrecisionTagsAndCompletedTodos(t *testing.T) {
+func TestVoiceStatsPrecisionAndTags(t *testing.T) {
 	ctx := t.Context()
 	svc, store, _ := setupServiceTest(t)
 
 	if _, err := store.Writer().ExecContext(ctx, `
-		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, action_items_json, tags_json, created_at, updated_at)
+		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, tags_json, created_at, updated_at)
 		VALUES (
 			's-subsec', '精准时间窗测试', 'desktop_macos', 'tencent_meeting',
 			'2026-12-12T09:00:00.500Z', '2026-12-12T09:30:00.500Z', 1800000, 'done',
-			'[{"task":"已完成事项","completed":true},{"task":"未完成事项","completed":false}]',
 			'[" 预算 ", "预算", "周会"]',
 			'2026-12-12T09:30:00.500Z', '2026-12-12T09:30:00.500Z'
 		)
@@ -206,10 +205,6 @@ func TestVoiceStatsPrecisionTagsAndCompletedTodos(t *testing.T) {
 		t.Fatalf("replaying output From=%s To=%s gave count=%d, want %d", st1.From, st1.To, stReplay.SessionCount, st1.SessionCount)
 	}
 
-	if st1.ActionItemsTotal != 2 || st1.ActionItemsCompleted != 1 {
-		t.Fatalf("expected action_items_total=2 action_items_completed=1, got %+v", st1)
-	}
-
 	budgetCount := 0
 	for _, tc := range st1.TopTags {
 		if tc.Tag == "预算" {
@@ -225,16 +220,16 @@ func TestVoiceStatsPrecisionTagsAndCompletedTodos(t *testing.T) {
 	}
 }
 
-func TestDraftUpdateSummaryClearConclusionsNullRejectionAndTodoDiff(t *testing.T) {
+func TestDraftUpdateSummaryClearConclusionsAndNullRejection(t *testing.T) {
 	ctx := t.Context()
 	svc, store, _ := setupServiceTest(t)
 
 	if _, err := store.Writer().ExecContext(ctx, `
-		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, summary, key_conclusions_json, action_items_json, created_at, updated_at)
+		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, summary, key_conclusions_json, created_at, updated_at)
 		VALUES (
 			's-draft', '原标题', 'desktop_macos', 'feishu',
 			'2026-12-12T09:00:00Z', '2026-12-12T10:00:00Z', 3600000, 'done',
-			'旧摘要', '["错误结论1","错误结论2"]', '[{"task":"提交","owner":"张三","deadline":"周五"}]',
+			'旧摘要', '["错误结论1","错误结论2"]',
 			'2026-12-12T10:00:00Z', '2026-12-12T10:00:00Z'
 		)
 	`); err != nil {
@@ -273,24 +268,8 @@ func TestDraftUpdateSummaryClearConclusionsNullRejectionAndTodoDiff(t *testing.T
 		t.Fatalf("expected cleared key_conclusions, got summary=%q key_conclusions=%v", ov.Summary, ov.KeyConclusions)
 	}
 
-	todoDraft, err := svc.ProposeEditRawPayload(ctx, "s-draft", "update_todos", []byte(`{
-		"action_items":[{"task":"提交","owner":"张三","deadline":"周六","completed":true}]
-	}`), "更新截止时间并标记完成")
-	if err != nil {
-		t.Fatalf("ProposeEdit update_todos: %v", err)
-	}
-	if !strings.Contains(todoDraft.DiffPreview, "周五 -> 周六") || !strings.Contains(todoDraft.DiffPreview, "completed: false -> true") {
-		t.Fatalf("diff_preview missing deadline/completed changes: %q", todoDraft.DiffPreview)
-	}
-	if _, err := svc.ApproveDraft(ctx, todoDraft.DraftID); err != nil {
-		t.Fatalf("ApproveDraft update_todos: %v", err)
-	}
-	ov2, err := svc.GetSessionOverview(ctx, "s-draft")
-	if err != nil {
-		t.Fatalf("GetSessionOverview after todo approve: %v", err)
-	}
-	if len(ov2.ActionItems) != 1 || ov2.ActionItems[0].Deadline != "周六" || !ov2.ActionItems[0].Completed {
-		t.Fatalf("unexpected action items after approve: %+v", ov2.ActionItems)
+	if _, err := svc.ProposeEditRawPayload(ctx, "s-draft", "update_todos", []byte(`{"action_items":[{"task":"提交"}]}`), "尝试提交已移除的待办草稿"); err == nil {
+		t.Fatal("expected ValidationError for removed update_todos edit_type")
 	}
 }
 
@@ -300,11 +279,11 @@ func TestDraftStaleConflictAndVanishedSpeakerGhostRejection(t *testing.T) {
 	t.Run("StaleDraftsRejectedAcrossAllEditTypes", func(t *testing.T) {
 		svc, store, _ := setupServiceTest(t)
 		if _, err := store.Writer().ExecContext(ctx, `
-			INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, summary, key_conclusions_json, action_items_json, created_at, updated_at)
+			INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, status, summary, key_conclusions_json, created_at, updated_at)
 			VALUES (
 				's-stale', '旧标题', 'desktop_macos', 'zoom',
 				'2026-12-12T09:00:00Z', '2026-12-12T10:00:00Z', 3600000, 'done',
-				'摘要', '["结论"]', '[{"task":"提交"}]',
+				'摘要', '["结论"]',
 				'2026-12-12T10:00:00Z', '2026-12-12T10:00:00Z'
 			)
 		`); err != nil {
@@ -325,7 +304,6 @@ func TestDraftStaleConflictAndVanishedSpeakerGhostRejection(t *testing.T) {
 			{"update_title", `{"title":"第一版"}`, `{"title":"第二版"}`},
 			{"rename_speaker", `{"speaker_label":"spk_1","display_name":"甲"}`, `{"speaker_label":"spk_1","display_name":"乙"}`},
 			{"update_summary", `{"summary":"第一版摘要"}`, `{"summary":"第二版摘要"}`},
-			{"update_todos", `{"action_items":[{"task":"甲"}]}`, `{"action_items":[{"task":"乙"}]}`},
 		}
 
 		for _, tc := range pairs {
@@ -349,7 +327,7 @@ func TestDraftStaleConflictAndVanishedSpeakerGhostRejection(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetSessionOverview: %v", err)
 		}
-		if ov.Title != "第二版" || ov.Summary != "第二版摘要" || ov.ActionItems[0].Task != "乙" || ov.Speakers[0].DisplayName != "乙" {
+		if ov.Title != "第二版" || ov.Summary != "第二版摘要" || ov.Speakers[0].DisplayName != "乙" {
 			t.Fatalf("stale draft overwrote newer values: %+v", ov)
 		}
 	})

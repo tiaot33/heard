@@ -281,13 +281,14 @@ func TestSessionPatchSpeakerRenameAndConfinedDeleteAPI(t *testing.T) {
 		return resp.StatusCode, raw
 	}
 
-	// Reject raw transcript mutation attempts.
 	for _, badBody := range []string{
 		`{"transcript":"hack"}`,
 		`{"transcript_segments":[{"text":"hack"}]}`,
 		`{"text":"hack"}`,
 		`{"unknown_field":1}`,
 		`{"summary":"a","summary_md":"b"}`,
+		`{"todos":[{"task":"已移除"}]}`,
+		`{"action_items":[{"task":"已移除"}]}`,
 		`{}`,
 	} {
 		code, raw := doReq(http.MethodPatch, "/api/v1/sessions/sess-a", badBody)
@@ -296,7 +297,6 @@ func TestSessionPatchSpeakerRenameAndConfinedDeleteAPI(t *testing.T) {
 		}
 	}
 
-	// Active pipeline job must reject summary/todos PATCH with 409 while allowing title/tags PATCH.
 	if _, err := store.Writer().ExecContext(ctx, `
 		INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, created_at, updated_at)
 		VALUES ('job-active-patch', 'sess-a', 'asset-excl', 'transcribe', 'processing', 'summarize', 1, 3, ?, ?)
@@ -307,9 +307,9 @@ func TestSessionPatchSpeakerRenameAndConfinedDeleteAPI(t *testing.T) {
 	if code != http.StatusConflict {
 		t.Fatalf("PATCH summary during active job status = %d, want 409; body=%s", code, raw)
 	}
-	code, raw = doReq(http.MethodPatch, "/api/v1/sessions/sess-a", `{"todos":[{"task":"处理中改待办"}]}`)
+	code, raw = doReq(http.MethodPatch, "/api/v1/sessions/sess-a", `{"key_conclusions":["处理中改结论"]}`)
 	if code != http.StatusConflict {
-		t.Fatalf("PATCH todos during active job status = %d, want 409; body=%s", code, raw)
+		t.Fatalf("PATCH key_conclusions during active job status = %d, want 409; body=%s", code, raw)
 	}
 	code, raw = doReq(http.MethodPatch, "/api/v1/sessions/sess-a", `{"title":"处理中改标题"}`)
 	if code != http.StatusOK {
@@ -319,7 +319,7 @@ func TestSessionPatchSpeakerRenameAndConfinedDeleteAPI(t *testing.T) {
 		t.Fatalf("mark job done: %v", err)
 	}
 
-	code, raw = doReq(http.MethodPatch, "/api/v1/sessions/sess-a", `{"title":"新标题","tags":["新标签","架构"],"summary_md":"新纪要内容","todos":[{"task":"跟进发布","owner":"我","completed":false}]}`)
+	code, raw = doReq(http.MethodPatch, "/api/v1/sessions/sess-a", `{"title":"新标题","tags":["新标签","架构"],"summary_md":"新纪要内容","key_conclusions":["跟进发布"]}`)
 	if code != http.StatusOK {
 		t.Fatalf("PATCH valid status = %d, want 200; body=%s", code, raw)
 	}
@@ -327,7 +327,7 @@ func TestSessionPatchSpeakerRenameAndConfinedDeleteAPI(t *testing.T) {
 	if err := json.Unmarshal(raw, &updated); err != nil {
 		t.Fatalf("unmarshal updated session: %v", err)
 	}
-	if updated.Title != "新标题" || updated.Summary != "新纪要内容" || len(updated.Tags) != 2 || len(updated.ActionItems) != 1 {
+	if updated.Title != "新标题" || updated.Summary != "新纪要内容" || len(updated.Tags) != 2 || len(updated.KeyConclusions) != 1 {
 		t.Fatalf("unexpected updated session: %+v", updated)
 	}
 

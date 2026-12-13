@@ -41,7 +41,7 @@ services:
       # - HEARD_EMBEDDING_BASE_URL=https://api.openai.com/v1
       # - HEARD_EMBEDDING_API_KEY=your-embedding-api-key
       # - HEARD_EMBEDDING_MODEL=text-embedding-3-small
-      # Optional cloud LLM (for summaries, action items, speaker name drafts):
+      # Optional cloud LLM (for summaries, key conclusions, speaker name drafts):
       # - HEARD_LLM_BASE_URL=https://api.openai.com/v1
       # - HEARD_LLM_API_KEY=your-llm-api-key
       # - HEARD_LLM_MODEL=gpt-4o-mini

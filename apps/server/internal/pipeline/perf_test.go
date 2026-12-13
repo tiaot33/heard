@@ -91,7 +91,6 @@ func TestPerf30MinDualTrackPipeline(t *testing.T) {
 		"title_suggestion": "30分钟架构与性能压测评审",
 		"summary": "团队完整评审了三十分钟双轨会议音频的云端转写、切块、向量化与统计入库流程。",
 		"key_conclusions": ["单文件 SQLite WAL 写入稳定", "30 分钟双轨处理服务端开销低于 2 秒"],
-		"action_items": [{"task": "合并 PR-6 服务端云端流水线", "owner": "张三", "deadline": "本周"}],
 		"tags": ["性能压测", "流水线"],
 		"speaker_hints": [{"speaker_label": "spk_0", "display_name": "张三", "confidence": 0.92, "reason": "会议中自我介绍"}]
 	}`

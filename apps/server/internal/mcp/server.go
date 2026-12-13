@@ -4,7 +4,6 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -16,34 +15,8 @@ const (
 	ServerVersion = "0.1.0"
 )
 
-type emptyArgs struct{}
-
 type getSessionOverviewArgs struct {
 	SessionID string `json:"session_id" jsonschema:"Target session ID"`
-}
-
-type getJobStatusArgs struct {
-	JobID string `json:"job_id" jsonschema:"Target transcription job ID"`
-}
-
-type listDraftsArgs struct {
-	SessionID string `json:"session_id,omitempty" jsonschema:"Optional session ID filter"`
-	Status    string `json:"status,omitempty" jsonschema:"Optional draft status filter: pending_review (default), approved, rejected, or all"`
-	Limit     int    `json:"limit,omitzero" jsonschema:"Maximum drafts to return (default 20, max 100)"`
-}
-
-type listDraftsOutput struct {
-	Drafts []service.EditDraftItem `json:"drafts"`
-	Total  int                     `json:"total"`
-}
-
-type listHotwordsOutput struct {
-	Hotwords []service.HotwordItem `json:"hotwords"`
-	Total    int                   `json:"total"`
-}
-
-type hotwordsArgs struct {
-	Words []string `json:"words" jsonschema:"Non-empty list of personal ASR hotwords (names, acronyms, domain terms)"`
 }
 
 func NewServer(svc *service.Service) *sdkmcp.Server {
@@ -72,7 +45,7 @@ func NewServer(svc *service.Service) *sdkmcp.Server {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "get_session_overview",
-		Description: "Read a single session's summary, key conclusions, action items, speakers with talk duration/ratio stats, total transcript pages, and pending drafts count.",
+		Description: "Read a single session's summary, key conclusions, speakers with talk duration/ratio stats, total transcript pages, inline pending_drafts (up to 20 most recent), and pending_drafts_count.",
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in getSessionOverviewArgs) (*sdkmcp.CallToolResult, service.SessionOverview, error) {
 		out, err := svc.GetSessionOverview(ctx, in.SessionID)
@@ -90,7 +63,7 @@ func NewServer(svc *service.Service) *sdkmcp.Server {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "get_voice_stats",
-		Description: "Aggregate structured voice memory statistics (total duration, session count, source/app breakdown, self vs remote talk ratio, turns, top tags, action items) for day/week/month/custom windows.",
+		Description: "Aggregate structured voice memory statistics (total duration, session count, source/app breakdown, self vs remote talk ratio, turns, top tags) for day/week/month/custom windows.",
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in service.GetVoiceStatsInput) (*sdkmcp.CallToolResult, service.VoiceStatsOutput, error) {
 		out, err := svc.GetVoiceStats(ctx, in)
@@ -98,80 +71,18 @@ func NewServer(svc *service.Service) *sdkmcp.Server {
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "get_job_status",
-		Description: "Poll the processing status and stage of an audio transcription job.",
-		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in getJobStatusArgs) (*sdkmcp.CallToolResult, service.JobStatusOutput, error) {
-		out, err := svc.GetJobStatus(ctx, in.JobID)
-		return nil, out, err
-	})
-
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "propose_edit",
-		Description: "Create a pending_review edit draft with diff preview for rename_speaker, update_summary, update_title, or update_todos. Never mutates original transcripts.",
+		Description: "Create a pending_review edit draft with diff preview for rename_speaker, update_summary, or update_title. Rejects duplicate pending drafts with identical payload and never mutates original transcripts.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in service.ProposeEditInput) (*sdkmcp.CallToolResult, service.ProposeEditOutput, error) {
 		out, err := svc.ProposeEdit(ctx, in)
 		return nil, out, err
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "list_drafts",
-		Description: "List edit drafts filtered by optional session_id, status (default pending_review; supports pending_review, approved, rejected, or all), and limit. Check before calling propose_edit to avoid duplicate proposals.",
-		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in listDraftsArgs) (*sdkmcp.CallToolResult, listDraftsOutput, error) {
-		status := strings.TrimSpace(in.Status)
-		switch status {
-		case "":
-			status = "pending_review"
-		case "all":
-			status = ""
-		}
-		limit := in.Limit
-		if limit == 0 {
-			limit = service.DefaultDraftsLimit
-		}
-		items, err := svc.ListDrafts(ctx, service.ListDraftsInput{
-			SessionID: in.SessionID,
-			Status:    status,
-			Limit:     limit,
-		})
-		if err != nil {
-			return nil, listDraftsOutput{}, err
-		}
-		return nil, listDraftsOutput{
-			Drafts: items,
-			Total:  len(items),
-		}, nil
-	})
-
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "list_hotwords",
-		Description: "List personal ASR hotwords (names, acronyms, domain terms) injected into cloud transcription requests.",
-		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, _ emptyArgs) (*sdkmcp.CallToolResult, listHotwordsOutput, error) {
-		items, err := svc.ListHotwords(ctx)
-		if err != nil {
-			return nil, listHotwordsOutput{}, err
-		}
-		return nil, listHotwordsOutput{
-			Hotwords: items,
-			Total:    len(items),
-		}, nil
-	})
-
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "add_hotwords",
-		Description: "Add one or more personal ASR hotwords (names, acronyms, domain terms); trimmed and deduplicated.",
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in hotwordsArgs) (*sdkmcp.CallToolResult, service.AddHotwordsOutput, error) {
-		out, err := svc.AddHotwords(ctx, in.Words)
-		return nil, out, err
-	})
-
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "delete_hotwords",
-		Description: "Delete one or more terms from the personal ASR hotword list.",
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in hotwordsArgs) (*sdkmcp.CallToolResult, service.DeleteHotwordsOutput, error) {
-		out, err := svc.DeleteHotwords(ctx, in.Words)
+		Name:        "manage_hotwords",
+		Description: "View, add, or delete personal ASR hotwords (names, acronyms, domain terms) in one call. Omit both add and delete to list current hotwords; when both are given, deletes apply before adds atomically.",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in service.ManageHotwordsInput) (*sdkmcp.CallToolResult, service.ManageHotwordsOutput, error) {
+		out, err := svc.ManageHotwords(ctx, in)
 		return nil, out, err
 	})
 

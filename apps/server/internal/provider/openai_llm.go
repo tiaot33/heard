@@ -18,14 +18,13 @@ const (
 	summarizeSystemPrompt    = `你是一个严谨的个人会议语音记忆整理助手。请严格基于提供的会议逐字稿，输出一个合法的 JSON 对象（不要输出任何额外说明或 Markdown 代码块），字段结构如下：
 {
   "title_suggestion": "简明准确的中文会议标题（不超过30字）",
-  "summary": "2-4句精炼摘要，概括会议背景、核心讨论和结果",
-  "key_conclusions": ["核心结论1", "核心结论2"],
-  "action_items": [{"task": "具体待办事项", "owner": "负责人（未知留空）", "deadline": "截止时间（未知留空）"}],
+  "summary": "2-4句精炼摘要，概括会议背景、核心讨论、重要结论与后续跟进事项",
+  "key_conclusions": ["核心结论或重要后续跟进1", "核心结论或重要后续跟进2"],
   "tags": ["话题标签1", "话题标签2"],
   "speaker_hints": [{"speaker_label": "spk_0", "display_name": "真实姓名", "confidence": 0.9, "reason": "逐字稿中的称呼依据"}]
 }
 规则：
-1. 绝不编造逐字稿中未出现的事实、人名或截止时间。
+1. 绝不编造逐字稿中未出现的事实或人名。
 2. speaker_hints 只推断非 "[我]" 的远端说话人（如 spk_0、spk_1）；只有在对话称呼或自我介绍中能明确对应时才给出，confidence 取值 0~1，无法确定则不要输出。
 3. 严禁修改原话含义。`
 	CorrectSystemPrompt = `你是一个极度克制的中文与中英混排语音转写错别字校正助手。请严格基于提供的窗口逐字稿，输出一个合法的 JSON 对象（不要输出任何额外说明或 Markdown 代码块），字段结构如下：
@@ -416,17 +415,6 @@ func sanitizeSummarizeResult(in SummarizeResult) SummarizeResult {
 		if trimmed := strings.TrimSpace(c); trimmed != "" {
 			out.KeyConclusions = append(out.KeyConclusions, trimmed)
 		}
-	}
-	for _, item := range in.ActionItems {
-		task := strings.TrimSpace(item.Task)
-		if task == "" {
-			continue
-		}
-		out.ActionItems = append(out.ActionItems, ActionItem{
-			Task:     task,
-			Owner:    strings.TrimSpace(item.Owner),
-			Deadline: strings.TrimSpace(item.Deadline),
-		})
 	}
 	for _, tag := range in.Tags {
 		if trimmed := strings.TrimSpace(tag); trimmed != "" && !slices.Contains(out.Tags, trimmed) {

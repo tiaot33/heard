@@ -59,11 +59,10 @@ func setupMCPFixture(t *testing.T) mcpFixture {
 	if _, err := store.Writer().ExecContext(ctx, `
 		INSERT INTO sessions (
 			id, title, source_type, source_app, started_at, ended_at, duration_ms, status,
-			summary, key_conclusions_json, action_items_json, tags_json, stats_json, created_at, updated_at
+			summary, key_conclusions_json, tags_json, stats_json, created_at, updated_at
 		) VALUES (
 			'sess-mcp-1', '季度报价评审会', 'desktop_macos', 'tencent_meeting', ?, ?, 3600000, 'done',
 			'评审了 Q4 硬件与云服务报价方案。', '["确认采用纯 Go 服务端方案"]',
-			'[{"task":"发送最终报价单","owner":"spk_1","deadline":"周五"}]',
 			'["报价","架构"]',
 			'{"total_audio_duration_ms":3600000,"total_spoken_ms":2000000,"self_talk_ms":800000,"self_talk_ratio":0.4,"remote_talk_ms":1200000,"speaker_count":2,"turn_count":10,"segment_count":2}',
 			?, ?
@@ -184,31 +183,21 @@ func TestMCPStreamableHTTPAllToolsAndSecurity(t *testing.T) {
 	}
 	slices.Sort(names)
 	wantNames := []string{
-		"add_hotwords",
-		"delete_hotwords",
-		"get_job_status",
 		"get_session_overview",
 		"get_transcript_page",
 		"get_voice_stats",
-		"list_drafts",
-		"list_hotwords",
 		"list_sessions",
+		"manage_hotwords",
 		"propose_edit",
 		"search_memories",
 	}
 	if !slices.Equal(names, wantNames) {
 		t.Fatalf("registered tools = %v, want %v", names, wantNames)
 	}
-	if slices.Contains(names, "ingest_audio") {
-		t.Fatal("ingest_audio must not be registered on HTTP MCP")
-	}
 	for _, roTool := range []string{
-		"get_job_status",
 		"get_session_overview",
 		"get_transcript_page",
 		"get_voice_stats",
-		"list_drafts",
-		"list_hotwords",
 		"list_sessions",
 		"search_memories",
 	} {
@@ -216,11 +205,22 @@ func TestMCPStreamableHTTPAllToolsAndSecurity(t *testing.T) {
 			t.Fatalf("tool %q must declare ReadOnlyHint=true", roTool)
 		}
 	}
+	for _, writeTool := range []string{"propose_edit", "manage_hotwords"} {
+		if readOnlyByTool[writeTool] {
+			t.Fatalf("write tool %q must not declare ReadOnlyHint=true", writeTool)
+		}
+	}
 
-	// Verify ingest_audio cannot be called to probe or hash arbitrary local server paths.
-	ingestRes, ingestErr := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name: "ingest_audio",
-		Arguments: map[string]any{
+	removedCalls := []struct {
+		name string
+		args map[string]any
+	}{
+		{"get_job_status", map[string]any{"job_id": fx.jobID}},
+		{"list_drafts", map[string]any{}},
+		{"list_hotwords", map[string]any{}},
+		{"add_hotwords", map[string]any{"words": []string{"Test"}}},
+		{"delete_hotwords", map[string]any{"words": []string{"Test"}}},
+		{"ingest_audio", map[string]any{
 			"file_path": fx.secretPath,
 			"meta": map[string]any{
 				"schema_version": "1.0",
@@ -230,18 +230,24 @@ func TestMCPStreamableHTTPAllToolsAndSecurity(t *testing.T) {
 				"started_at":     "2026-12-01T08:00:00Z",
 				"sha256":         strings.Repeat("0", 64),
 			},
-		},
-	})
-	if ingestErr == nil && (ingestRes == nil || !ingestRes.IsError) {
-		t.Fatalf("calling removed ingest_audio must fail, got res=%+v err=%v", ingestRes, ingestErr)
+		}},
 	}
-	if ingestErr != nil && strings.Contains(ingestErr.Error(), fx.secretHash) {
-		t.Fatalf("ingest_audio error leaked secret hash: %v", ingestErr)
-	}
-	if ingestRes != nil {
-		for _, c := range ingestRes.Content {
-			if tc, ok := c.(*sdkmcp.TextContent); ok && strings.Contains(tc.Text, fx.secretHash) {
-				t.Fatalf("ingest_audio response leaked secret hash: %s", tc.Text)
+	for _, tc := range removedCalls {
+		res, callErr := session.CallTool(ctx, &sdkmcp.CallToolParams{
+			Name:      tc.name,
+			Arguments: tc.args,
+		})
+		if callErr == nil && (res == nil || !res.IsError) {
+			t.Fatalf("calling removed tool %q must fail, got res=%+v err=%v", tc.name, res, callErr)
+		}
+		if callErr != nil && strings.Contains(callErr.Error(), fx.secretHash) {
+			t.Fatalf("%s error leaked secret hash: %v", tc.name, callErr)
+		}
+		if res != nil {
+			for _, c := range res.Content {
+				if tcContent, ok := c.(*sdkmcp.TextContent); ok && strings.Contains(tcContent.Text, fx.secretHash) {
+					t.Fatalf("%s response leaked secret hash: %s", tc.name, tcContent.Text)
+				}
 			}
 		}
 	}
@@ -279,7 +285,7 @@ func TestMCPStreamableHTTPAllToolsAndSecurity(t *testing.T) {
 		t.Fatalf("call get_session_overview: %v", err)
 	}
 	ovOut := decodeToolJSON[service.SessionOverview](t, ovRes)
-	if ovOut.Title != "季度报价评审会" || ovOut.TranscriptTotalPages != 1 {
+	if ovOut.Title != "季度报价评审会" || ovOut.TranscriptTotalPages != 1 || ovOut.PendingDraftsCount != 0 || len(ovOut.PendingDrafts) != 0 {
 		t.Fatalf("unexpected overview: %+v", ovOut)
 	}
 
@@ -326,88 +332,58 @@ func TestMCPStreamableHTTPAllToolsAndSecurity(t *testing.T) {
 	}
 	edit2Out := decodeToolJSON[service.ProposeEditOutput](t, edit2Res)
 
-	// list_drafts: default status = pending_review
-	draftsRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name:      "list_drafts",
+	todoRes, todoErr := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "propose_edit",
+		Arguments: map[string]any{
+			"session_id": sessionID,
+			"edit_type":  "update_todos",
+			"payload":    map[string]any{"action_items": []map[string]any{{"task": "测试"}}},
+			"reason":     "旧类型测试",
+		},
+	})
+	if todoErr == nil && (todoRes == nil || !todoRes.IsError) {
+		t.Fatalf("expected error for removed update_todos edit_type, got %+v", todoRes)
+	}
+
+	dupRes, dupErr := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "propose_edit",
+		Arguments: map[string]any{
+			"session_id": sessionID,
+			"edit_type":  "update_title",
+			"payload":    map[string]any{"title": "  Q4 报价评审终版  "},
+			"reason":     "重复提交",
+		},
+	})
+	if dupErr == nil && (dupRes == nil || !dupRes.IsError) {
+		t.Fatalf("expected error for duplicate pending draft, got %+v", dupRes)
+	}
+
+	ovBeforeRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "get_session_overview",
 		Arguments: map[string]any{"session_id": sessionID},
 	})
 	if err != nil {
-		t.Fatalf("call list_drafts: %v", err)
+		t.Fatalf("call get_session_overview with pending drafts: %v", err)
 	}
-	draftsOut := decodeToolJSON[listDraftsOutput](t, draftsRes)
-	if draftsOut.Total != 2 || len(draftsOut.Drafts) != 2 {
-		t.Fatalf("list_drafts default = %+v, want 2 pending drafts", draftsOut)
-	}
-
-	// list_drafts with limit=1
-	limitedRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name:      "list_drafts",
-		Arguments: map[string]any{"session_id": sessionID, "limit": 1},
-	})
-	if err != nil {
-		t.Fatalf("call list_drafts limit=1: %v", err)
-	}
-	limitedOut := decodeToolJSON[listDraftsOutput](t, limitedRes)
-	if limitedOut.Total != 1 || len(limitedOut.Drafts) != 1 {
-		t.Fatalf("list_drafts limit=1 = %+v, want 1 draft", limitedOut)
+	ovBefore := decodeToolJSON[service.SessionOverview](t, ovBeforeRes)
+	if ovBefore.PendingDraftsCount != 2 || len(ovBefore.PendingDrafts) != 2 {
+		t.Fatalf("expected 2 inline pending_drafts, got count=%d drafts=%+v", ovBefore.PendingDraftsCount, ovBefore.PendingDrafts)
 	}
 
-	// Approve one draft via service, then verify status filters (default, approved, all).
 	if _, err := fx.svc.ApproveDraft(ctx, edit2Out.DraftID); err != nil {
 		t.Fatalf("ApproveDraft: %v", err)
 	}
 
-	pendingRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name:      "list_drafts",
-		Arguments: map[string]any{},
+	ovAfterOneRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "get_session_overview",
+		Arguments: map[string]any{"session_id": sessionID},
 	})
 	if err != nil {
-		t.Fatalf("call list_drafts pending: %v", err)
+		t.Fatalf("call get_session_overview after approving one draft: %v", err)
 	}
-	pendingOut := decodeToolJSON[listDraftsOutput](t, pendingRes)
-	if pendingOut.Total != 1 || pendingOut.Drafts[0].DraftID != editOut.DraftID {
-		t.Fatalf("list_drafts pending = %+v, want only %s", pendingOut, editOut.DraftID)
-	}
-
-	approvedRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name:      "list_drafts",
-		Arguments: map[string]any{"status": "approved"},
-	})
-	if err != nil {
-		t.Fatalf("call list_drafts approved: %v", err)
-	}
-	approvedOut := decodeToolJSON[listDraftsOutput](t, approvedRes)
-	if approvedOut.Total != 1 || approvedOut.Drafts[0].DraftID != edit2Out.DraftID {
-		t.Fatalf("list_drafts approved = %+v, want only %s", approvedOut, edit2Out.DraftID)
-	}
-
-	allDraftsRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name:      "list_drafts",
-		Arguments: map[string]any{"status": "all"},
-	})
-	if err != nil {
-		t.Fatalf("call list_drafts all: %v", err)
-	}
-	allDraftsOut := decodeToolJSON[listDraftsOutput](t, allDraftsRes)
-	if allDraftsOut.Total != 2 {
-		t.Fatalf("list_drafts all = %+v, want 2", allDraftsOut)
-	}
-
-	// list_drafts validation errors
-	badStatusRes, badStatusErr := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name:      "list_drafts",
-		Arguments: map[string]any{"status": "bogus"},
-	})
-	if badStatusErr == nil && !badStatusRes.IsError {
-		t.Fatalf("expected error for invalid list_drafts status, got %+v", badStatusRes)
-	}
-
-	badLimitRes, badLimitErr := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name:      "list_drafts",
-		Arguments: map[string]any{"limit": -5},
-	})
-	if badLimitErr == nil && !badLimitRes.IsError {
-		t.Fatalf("expected error for negative list_drafts limit, got %+v", badLimitRes)
+	ovAfterOne := decodeToolJSON[service.SessionOverview](t, ovAfterOneRes)
+	if ovAfterOne.Title != "Q4 报价评审终版" || ovAfterOne.PendingDraftsCount != 1 || len(ovAfterOne.PendingDrafts) != 1 || ovAfterOne.PendingDrafts[0].DraftID != editOut.DraftID {
+		t.Fatalf("unexpected overview after approving one draft: %+v", ovAfterOne)
 	}
 
 	listRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
@@ -422,92 +398,62 @@ func TestMCPStreamableHTTPAllToolsAndSecurity(t *testing.T) {
 		t.Fatalf("unexpected list_sessions output: %+v", listOut)
 	}
 
-	jobRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name:      "get_job_status",
-		Arguments: map[string]any{"job_id": fx.jobID},
-	})
-	if err != nil {
-		t.Fatalf("call get_job_status: %v", err)
-	}
-	jobOut := decodeToolJSON[service.JobStatusOutput](t, jobRes)
-	if jobOut.JobID != fx.jobID || jobOut.Status != "queued" {
-		t.Fatalf("unexpected get_job_status output: %+v", jobOut)
-	}
-
-	// Hotwords tools: list -> add -> list -> delete -> list + validation
 	hwEmptyRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name:      "list_hotwords",
+		Name:      "manage_hotwords",
 		Arguments: map[string]any{},
 	})
 	if err != nil {
-		t.Fatalf("call list_hotwords empty: %v", err)
+		t.Fatalf("call manage_hotwords empty: %v", err)
 	}
-	hwEmpty := decodeToolJSON[listHotwordsOutput](t, hwEmptyRes)
-	if hwEmpty.Total != 0 || len(hwEmpty.Hotwords) != 0 {
+	hwEmpty := decodeToolJSON[service.ManageHotwordsOutput](t, hwEmptyRes)
+	if hwEmpty.Added != 0 || hwEmpty.Deleted != 0 || hwEmpty.Total != 0 || len(hwEmpty.Hotwords) != 0 {
 		t.Fatalf("expected empty hotwords, got %+v", hwEmpty)
 	}
 
 	hwAddRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name:      "add_hotwords",
-		Arguments: map[string]any{"words": []string{"  Deepgram  ", "CoreAudio", "Deepgram", "张三"}},
+		Name:      "manage_hotwords",
+		Arguments: map[string]any{"add": []string{"  Deepgram  ", "CoreAudio", "Deepgram", "张三"}},
 	})
 	if err != nil {
-		t.Fatalf("call add_hotwords: %v", err)
+		t.Fatalf("call manage_hotwords add: %v", err)
 	}
-	hwAdd := decodeToolJSON[service.AddHotwordsOutput](t, hwAddRes)
-	if hwAdd.Added != 3 || hwAdd.Total != 3 {
-		t.Fatalf("add_hotwords = %+v, want added=3 total=3", hwAdd)
-	}
-
-	hwAddDupRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name:      "add_hotwords",
-		Arguments: map[string]any{"words": []string{"CoreAudio", "SQLite"}},
-	})
-	if err != nil {
-		t.Fatalf("call add_hotwords dedup: %v", err)
-	}
-	hwAddDup := decodeToolJSON[service.AddHotwordsOutput](t, hwAddDupRes)
-	if hwAddDup.Added != 1 || hwAddDup.Total != 4 {
-		t.Fatalf("add_hotwords dedup = %+v, want added=1 total=4", hwAddDup)
-	}
-
-	hwListRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name:      "list_hotwords",
-		Arguments: map[string]any{},
-	})
-	if err != nil {
-		t.Fatalf("call list_hotwords populated: %v", err)
-	}
-	hwList := decodeToolJSON[listHotwordsOutput](t, hwListRes)
-	if hwList.Total != 4 {
-		t.Fatalf("list_hotwords = %+v, want total=4", hwList)
+	hwAdd := decodeToolJSON[service.ManageHotwordsOutput](t, hwAddRes)
+	if hwAdd.Added != 3 || hwAdd.Deleted != 0 || hwAdd.Total != 3 {
+		t.Fatalf("manage_hotwords add = %+v, want added=3 deleted=0 total=3", hwAdd)
 	}
 
 	hwDelRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name:      "delete_hotwords",
-		Arguments: map[string]any{"words": []string{" Deepgram ", "NotPresent"}},
+		Name:      "manage_hotwords",
+		Arguments: map[string]any{"delete": []string{" Deepgram ", "NotPresent"}},
 	})
 	if err != nil {
-		t.Fatalf("call delete_hotwords: %v", err)
+		t.Fatalf("call manage_hotwords delete: %v", err)
 	}
-	hwDel := decodeToolJSON[service.DeleteHotwordsOutput](t, hwDelRes)
-	if hwDel.Deleted != 1 || hwDel.Total != 3 {
-		t.Fatalf("delete_hotwords = %+v, want deleted=1 total=3", hwDel)
-	}
-
-	hwEmptyAddRes, hwEmptyAddErr := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name:      "add_hotwords",
-		Arguments: map[string]any{"words": []string{}},
-	})
-	if hwEmptyAddErr == nil && !hwEmptyAddRes.IsError {
-		t.Fatalf("expected error for empty add_hotwords, got %+v", hwEmptyAddRes)
+	hwDel := decodeToolJSON[service.ManageHotwordsOutput](t, hwDelRes)
+	if hwDel.Added != 0 || hwDel.Deleted != 1 || hwDel.Total != 2 {
+		t.Fatalf("manage_hotwords delete = %+v, want added=0 deleted=1 total=2", hwDel)
 	}
 
-	hwEmptyDelRes, hwEmptyDelErr := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name:      "delete_hotwords",
-		Arguments: map[string]any{"words": []string{}},
+	hwCombinedRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "manage_hotwords",
+		Arguments: map[string]any{
+			"add":    []string{"SQLite", "CoreAudio", "  Anker  "},
+			"delete": []string{"张三"},
+		},
 	})
-	if hwEmptyDelErr == nil && !hwEmptyDelRes.IsError {
-		t.Fatalf("expected error for empty delete_hotwords, got %+v", hwEmptyDelRes)
+	if err != nil {
+		t.Fatalf("call manage_hotwords combined: %v", err)
+	}
+	hwCombined := decodeToolJSON[service.ManageHotwordsOutput](t, hwCombinedRes)
+	if hwCombined.Added != 2 || hwCombined.Deleted != 1 || hwCombined.Total != 3 {
+		t.Fatalf("manage_hotwords combined = %+v, want added=2 deleted=1 total=3", hwCombined)
+	}
+
+	hwInvalidRes, hwInvalidErr := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "manage_hotwords",
+		Arguments: map[string]any{"add": []string{"   "}},
+	})
+	if hwInvalidErr == nil && (hwInvalidRes == nil || !hwInvalidRes.IsError) {
+		t.Fatalf("expected error for invalid manage_hotwords add, got %+v", hwInvalidRes)
 	}
 }

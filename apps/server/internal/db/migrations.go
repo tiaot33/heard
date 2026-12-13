@@ -333,6 +333,23 @@ ALTER TABLE pull_sync_items ADD COLUMN status TEXT NOT NULL DEFAULT 'synced' CHE
 CREATE INDEX IF NOT EXISTS idx_pull_sync_items_session_id ON pull_sync_items(session_id);
 `,
 	},
+	{
+		version: 8,
+		name:    "retire_update_todos_drafts",
+		sql: `
+UPDATE edit_drafts
+SET status = 'rejected',
+    reviewed_at = COALESCE(NULLIF(reviewed_at, ''), strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+WHERE edit_type = 'update_todos' AND status = 'pending_review';
+
+CREATE TRIGGER IF NOT EXISTS reject_update_todos_drafts_insert
+BEFORE INSERT ON edit_drafts
+WHEN NEW.edit_type = 'update_todos'
+BEGIN
+	SELECT RAISE(ABORT, 'update_todos drafts are no longer supported');
+END;
+`,
+	},
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {

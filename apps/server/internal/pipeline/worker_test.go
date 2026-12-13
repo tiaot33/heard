@@ -158,7 +158,6 @@ func TestWorkerEndToEndDualTrackAndTranscriptImmutability(t *testing.T) {
 				"title_suggestion": "语音记忆系统云端流水线进度同步",
 				"summary": "团队确认低配服务器采用纯云端 API 与单文件 SQLite 方案，并分工推进检索和双轨压测。",
 				"key_conclusions": ["服务端坚持零外部中间件", "采用单文件 SQLite WAL + 内存余弦检索"],
-				"action_items": [{"task": "补完双轨拆声道压测报告", "owner": "spk_1", "deadline": "本周五"}],
 				"tags": ["语音记忆", "SQLite"],
 				"speaker_hints": [
 					{"speaker_label": "spk_0", "display_name": "张三", "confidence": 0.94, "reason": "spk_0 自我介绍为张三"},

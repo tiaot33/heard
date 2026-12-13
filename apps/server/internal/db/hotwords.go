@@ -61,51 +61,82 @@ func (s *Store) ListHotwords(ctx context.Context) ([]Hotword, error) {
 	return listHotwordsQuery(ctx, s.reader)
 }
 
-func (s *Store) AddHotwords(ctx context.Context, terms []string, now time.Time) (int, []Hotword, error) {
-	if len(terms) == 0 {
-		items, err := s.ListHotwords(ctx)
+func (s *Store) ManageHotwords(ctx context.Context, addTerms, deleteTerms []string, now time.Time) (added int, deleted int, items []Hotword, err error) {
+	var cleanedAdd, cleanedDelete []string
+	if len(addTerms) > 0 {
+		cleanedAdd, err = normalizeAndValidateHotwords(addTerms)
 		if err != nil {
-			return 0, nil, err
+			return 0, 0, nil, err
 		}
-		return 0, items, nil
 	}
-	cleaned, err := normalizeAndValidateHotwords(terms)
-	if err != nil {
-		return 0, nil, err
+	if len(deleteTerms) > 0 {
+		cleanedDelete, err = normalizeAndValidateHotwords(deleteTerms)
+		if err != nil {
+			return 0, 0, nil, err
+		}
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
+	if len(cleanedAdd) == 0 && len(cleanedDelete) == 0 {
+		items, err = s.ListHotwords(ctx)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		return 0, 0, items, nil
 	}
-	ts := FormatTimestamp(now)
 
-	var (
-		added int
-		items []Hotword
-	)
+	var ts string
+	if len(cleanedAdd) > 0 {
+		if now.IsZero() {
+			now = time.Now().UTC()
+		}
+		ts = FormatTimestamp(now)
+	}
+
 	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
-		stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO hotwords (term, created_at) VALUES (?, ?)`)
-		if err != nil {
-			return fmt.Errorf("prepare insert hotword: %w", err)
-		}
-		defer stmt.Close()
+		if len(cleanedDelete) > 0 {
+			stmt, err := tx.PrepareContext(ctx, `DELETE FROM hotwords WHERE term = ?`)
+			if err != nil {
+				return fmt.Errorf("prepare delete hotword: %w", err)
+			}
+			defer stmt.Close()
 
-		for _, term := range cleaned {
-			res, err := stmt.ExecContext(ctx, term, ts)
-			if err != nil {
-				return fmt.Errorf("insert hotword %q: %w", term, err)
+			for _, term := range cleanedDelete {
+				res, err := stmt.ExecContext(ctx, term)
+				if err != nil {
+					return fmt.Errorf("delete hotword %q: %w", term, err)
+				}
+				n, err := res.RowsAffected()
+				if err != nil {
+					return fmt.Errorf("rows affected deleting hotword %q: %w", term, err)
+				}
+				deleted += int(n)
 			}
-			n, err := res.RowsAffected()
+		}
+
+		if len(cleanedAdd) > 0 {
+			stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO hotwords (term, created_at) VALUES (?, ?)`)
 			if err != nil {
-				return fmt.Errorf("rows affected for hotword %q: %w", term, err)
+				return fmt.Errorf("prepare insert hotword: %w", err)
 			}
-			added += int(n)
+			defer stmt.Close()
+
+			for _, term := range cleanedAdd {
+				res, err := stmt.ExecContext(ctx, term, ts)
+				if err != nil {
+					return fmt.Errorf("insert hotword %q: %w", term, err)
+				}
+				n, err := res.RowsAffected()
+				if err != nil {
+					return fmt.Errorf("rows affected for hotword %q: %w", term, err)
+				}
+				added += int(n)
+			}
 		}
 
 		items, err = listHotwordsQuery(ctx, tx)
 		if err != nil {
 			return err
 		}
-		if len(items) > MaxHotwordsCount {
+		if len(cleanedAdd) > 0 && len(items) > MaxHotwordsCount {
 			return &ValidationError{
 				Msg: fmt.Sprintf("hotwords limit exceeded: max %d hotwords allowed (got %d)", MaxHotwordsCount, len(items)),
 			}
@@ -113,57 +144,19 @@ func (s *Store) AddHotwords(ctx context.Context, terms []string, now time.Time) 
 		return nil
 	})
 	if err != nil {
-		return 0, nil, err
+		return 0, 0, nil, err
 	}
-	return added, items, nil
+	return added, deleted, items, nil
+}
+
+func (s *Store) AddHotwords(ctx context.Context, terms []string, now time.Time) (int, []Hotword, error) {
+	added, _, items, err := s.ManageHotwords(ctx, terms, nil, now)
+	return added, items, err
 }
 
 func (s *Store) DeleteHotwords(ctx context.Context, terms []string) (int, []Hotword, error) {
-	if len(terms) == 0 {
-		items, err := s.ListHotwords(ctx)
-		if err != nil {
-			return 0, nil, err
-		}
-		return 0, items, nil
-	}
-	cleaned, err := normalizeAndValidateHotwords(terms)
-	if err != nil {
-		return 0, nil, err
-	}
-
-	var (
-		deleted int
-		items   []Hotword
-	)
-	err = s.WriteTx(ctx, func(tx *sql.Tx) error {
-		stmt, err := tx.PrepareContext(ctx, `DELETE FROM hotwords WHERE term = ?`)
-		if err != nil {
-			return fmt.Errorf("prepare delete hotword: %w", err)
-		}
-		defer stmt.Close()
-
-		for _, term := range cleaned {
-			res, err := stmt.ExecContext(ctx, term)
-			if err != nil {
-				return fmt.Errorf("delete hotword %q: %w", term, err)
-			}
-			n, err := res.RowsAffected()
-			if err != nil {
-				return fmt.Errorf("rows affected deleting hotword %q: %w", term, err)
-			}
-			deleted += int(n)
-		}
-
-		items, err = listHotwordsQuery(ctx, tx)
-		if err != nil {
-			return err
-		}
-		return nil
-	})
-	if err != nil {
-		return 0, nil, err
-	}
-	return deleted, items, nil
+	_, deleted, items, err := s.ManageHotwords(ctx, nil, terms, time.Time{})
+	return deleted, items, err
 }
 
 func normalizeAndValidateHotwords(terms []string) ([]string, error) {
