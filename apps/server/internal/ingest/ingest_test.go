@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -192,6 +193,9 @@ func TestIngestSHA256MismatchCleansUpTemp(t *testing.T) {
 	_, err := svc.IngestStream(ctx, meta, "clip.wav", bytes.NewReader(wav))
 	if _, ok := errors.AsType[*ValidationError](err); !ok {
 		t.Fatalf("expected ValidationError on sha256 mismatch, got: %v", err)
+	}
+	if strings.Contains(err.Error(), sha256Hex(wav)) {
+		t.Fatalf("sha256 mismatch error must not leak computed actual hash: %v", err)
 	}
 
 	entries, err := os.ReadDir(filepath.Join(dataDir, "archive", ".tmp"))

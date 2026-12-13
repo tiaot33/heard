@@ -1,47 +1,41 @@
 # apps/server（Go 统一处理服务端 & AI 接入层）
 
-单体静态二进制 + 纯云端 API + 单文件 SQLite（WAL + FTS5 + 向量 BLOB），面向个人低配 VPS（1C1G / 2C2G）常驻部署。
+单体静态二进制 + 纯云端 API + 单文件 SQLite（WAL + FTS5 + 向量 BLOB），面向个人低配 VPS（1C1G / 2C2G）常驻部署。`heard` 是纯粹的服务端启停进程：AI 交互统一走 Streamable HTTP MCP（`POST /mcp`），人工运维与审阅统一走内置 Web 管理台（`GET /`）与 HTTP API。
 
 ## 核心能力
 
 1. **统一收件箱与可插拔拉取底座 (`ingest` / `pullsync`)**：
    - `POST /api/v1/ingest/upload`（Bearer Token 鉴权 + SHA-256 幂等去重 + `ingest-meta.schema.json` 严格校验）
    - `inbox/` 目录监听：支持 `inbox/plaud/`、`inbox/anker/` 子目录自动标为 `offline_bean`，并优先从音频容器 `creation_time` 与文件名提取真实录制时间 `started_at`
-   - 可插拔 `internal/pullsync` 调度与 `pull_sync_cursors` 游标底座（migration v6，支持外部 ID + SHA-256 双重去重），已内置 **安克录音豆 `AnkerLarkAdapter`**（`HEARD_ANKER_LARK_ENABLED=true`，调用本地已授权 `lark-cli` + 纯 Go 流式下载与 RFC 3533 Ogg 完整性校验）与 **Plaud V2 纯 Go `PlaudAdapter`**（`HEARD_PLAUD_ENABLED=true`，支持 `get_changes` 游标、`501` 回退 `list_recordings`、`0600` 令牌安全托管与 `heard plaud import-token|status|sync`）
+   - 可插拔 `internal/pullsync` 调度与 `pull_sync_cursors` 游标底座（migration v6，支持外部 ID + SHA-256 双重去重），已内置 **安克录音豆 `AnkerLarkAdapter`**（`HEARD_ANKER_LARK_ENABLED=true`，调用本地已授权 `lark-cli` + 纯 Go 流式下载与 RFC 3533 Ogg 完整性校验）与 **Plaud V2 纯 Go `PlaudAdapter`**（`HEARD_PLAUD_ENABLED=true`，支持 `get_changes` 游标、`501` 回退 `list_recordings` 与 `0600` 令牌安全托管）
 2. **云端处理流水线与错字治理 (`pipeline`)**：
    - 跨设备时间轴合并（双轨为主轨、单轨为备份轨）、`ffmpeg` 左右声道拆分（兼容 WAV 与双轨 Ogg Opus）
-   - **个人热词表 ASR 引导**：维护人名/专有名词热词（CLI / `GET|POST|DELETE /api/v1/hotwords`），自动透传 OpenAI `prompt` 与 Deepgram `keyterm`
+   - **个人热词表 ASR 引导**：通过 MCP 工具（`list_hotwords` / `add_hotwords` / `delete_hotwords`）或 HTTP API（`GET|POST|DELETE /api/v1/hotwords`）维护人名/专有名词热词，自动透传 OpenAI `prompt` 与 Deepgram `keyterm`
    - **可选 LLM 稀疏词级 Patch 错字校对**：开启 `HEARD_CORRECTION_ENABLED=true` 后，按窗口仅输出词级替换补丁并校验原句匹配，写入 `corrected_text`（永不修改原始 `text`），由 FTS5、切块与纪要消费
    - 语义切块与 Embedding、说话人统计与 LLM 纪要/待审草稿生成
 3. **存储与混合检索 (`db` / `search` / `service`)**：纯 Go SQLite（`modernc.org/sqlite`，零 CGO，当前 schema v6）+ FTS5 中文全文检索 + 进程内余弦语义检索。
-4. **开放接入与极薄 Web 管理台 (`mcp` / `cli` / `web`)**：
-   - MCP Server（`heard mcp stdio` 与 `POST /mcp` Streamable HTTP），工具契约见 [contracts/mcp-tools.md](../../contracts/mcp-tools.md)
-   - `heard` CLI（支持 `--json`）
-   - 内嵌 `embed.FS` 极薄 Web UI（`GET /`，纯离线零外部 CDN）：统计看板、会话与原声回听（HTTP Range 拖拽定位，自动识别浏览器 Ogg Opus 兼容性）、草稿审阅（批准/拒绝）、拖拽手动上传音频。
+4. **Streamable HTTP MCP 与极薄 Web 管理台 (`mcp` / `httpapi` / `web`)**：
+   - **Streamable HTTP MCP**（`POST /mcp`，Bearer Token 鉴权）：提供 11 个记忆检索、统计、草稿查重/提议与热词管理工具，工具契约见 [contracts/mcp-tools.md](../../contracts/mcp-tools.md)
+   - **HTTP API**：`GET /healthz`、`POST /api/v1/ingest/upload`、`GET /api/v1/jobs/{job_id}`、`GET /api/v1/drafts`、`POST /api/v1/drafts/{draft_id}/approve|reject`、`GET|POST|DELETE /api/v1/hotwords`
+   - **内嵌 `embed.FS` 极薄 Web UI**（`GET /`，纯离线零外部 CDN）：统计看板、会话与原声回听（HTTP Range 拖拽定位，自动识别浏览器 Ogg Opus 兼容性）、草稿审阅（批准/拒绝）、拖拽手动上传音频。
 
 ## 本地运行
 
 ```bash
 cd apps/server
 export HEARD_AUTH_TOKEN="replace-with-strong-secret"
+go run ./cmd/heard --listen 127.0.0.1:8080 --data-dir ./data
+```
+
+也兼容 `heard serve [flags]` 启动方式，以及 `--help` / `-h`、`--version` / `-v` 参数（收到 `SIGINT` / `SIGTERM` 后优雅停机）：
+
+```bash
+go run ./cmd/heard --help
+go run ./cmd/heard --version
 go run ./cmd/heard serve --listen 127.0.0.1:8080 --data-dir ./data
 ```
 
-启动后浏览器打开 `http://127.0.0.1:8080/`，在顶部输入 `HEARD_AUTH_TOKEN` 即可使用管理台。
-
-常用 CLI 命令：
-
-```bash
-HEARD_DATA_DIR=./data go run ./cmd/heard stats --period week --json
-HEARD_DATA_DIR=./data go run ./cmd/heard search --query "报价方案" --json
-HEARD_DATA_DIR=./data go run ./cmd/heard drafts list --status pending_review --json
-HEARD_DATA_DIR=./data go run ./cmd/heard hotwords add "张伟" "Deepgram" "CoreAudio"
-HEARD_DATA_DIR=./data go run ./cmd/heard hotwords list --json
-HEARD_DATA_DIR=./data go run ./cmd/heard plaud status --json
-HEARD_DATA_DIR=./data go run ./cmd/heard plaud import-token
-HEARD_DATA_DIR=./data go run ./cmd/heard plaud sync --json
-HEARD_DATA_DIR=./data go run ./cmd/heard mcp stdio
-```
+启动后浏览器打开 `http://127.0.0.1:8080/`，在顶部输入 `HEARD_AUTH_TOKEN` 即可使用管理台；外部 AI 助手在 MCP 配置中指向 `http://127.0.0.1:8080/mcp`（附 `Authorization: Bearer <HEARD_AUTH_TOKEN>`）并加载 [packages/skill/SKILL.md](../../packages/skill/SKILL.md)。
 
 ## 交叉编译（CGO_ENABLED=0 静态单二进制）
 

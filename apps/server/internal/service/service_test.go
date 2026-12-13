@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	json "encoding/json/v2"
@@ -10,7 +11,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -33,12 +33,7 @@ func setupServiceTest(t *testing.T) (*Service, *db.Store, string) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	ingestSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger)
-	if err != nil {
-		t.Fatalf("ingest.NewService: %v", err)
-	}
-	svc, err := New(store, ingestSvc, nil)
+	svc, err := New(store, nil)
 	if err != nil {
 		t.Fatalf("service.New: %v", err)
 	}
@@ -385,44 +380,29 @@ func TestProposeApproveRejectDraftKeepsTranscriptImmutable(t *testing.T) {
 	}
 }
 
-func TestIngestAudioAndJobStatus(t *testing.T) {
+func TestGetJobStatus(t *testing.T) {
 	ctx := t.Context()
-	svc, _, dataDir := setupServiceTest(t)
+	svc, store, dataDir := setupServiceTest(t)
 
-	audioPath := filepath.Join(dataDir, "sample.wav")
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ingestSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+
 	audioBytes := []byte("RIFF-fake-wav-content-for-service-test")
-	if err := os.WriteFile(audioPath, audioBytes, 0o600); err != nil {
-		t.Fatalf("write sample wav: %v", err)
-	}
 	sum := sha256.Sum256(audioBytes)
-	meta := map[string]any{
-		"schema_version": "1.0",
-		"source_type":    "manual_import",
-		"channel_layout": "mono_mixed",
-		"codec":          "wav",
-		"started_at":     "2026-12-12T10:00:00Z",
-		"duration_ms":    5000,
-		"sha256":         hex.EncodeToString(sum[:]),
-	}
-
-	if _, err := svc.IngestAudio(ctx, IngestAudioInput{FilePath: dataDir, Meta: meta}); err == nil {
-		t.Fatal("expected error when ingesting a directory")
-	}
-
-	res1, err := svc.IngestAudio(ctx, IngestAudioInput{FilePath: audioPath, Meta: meta})
+	res1, err := ingestSvc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "manual_import",
+		ChannelLayout: "mono_mixed",
+		Codec:         "wav",
+		StartedAt:     "2026-12-12T10:00:00Z",
+		DurationMs:    new(int64(5000)),
+		SHA256:        hex.EncodeToString(sum[:]),
+	}, "sample.wav", bytes.NewReader(audioBytes))
 	if err != nil {
-		t.Fatalf("IngestAudio 1: %v", err)
-	}
-	if res1.Deduplicated || res1.JobID == "" || res1.SessionID == "" || res1.Status != "queued" {
-		t.Fatalf("unexpected IngestAudio 1 result: %+v", res1)
-	}
-
-	res2, err := svc.IngestAudio(ctx, IngestAudioInput{FilePath: audioPath, Meta: meta})
-	if err != nil {
-		t.Fatalf("IngestAudio 2: %v", err)
-	}
-	if !res2.Deduplicated || res2.JobID != res1.JobID || res2.AssetID != res1.AssetID {
-		t.Fatalf("expected deduplicated ingest result, got %+v", res2)
+		t.Fatalf("IngestStream: %v", err)
 	}
 
 	job, err := svc.GetJobStatus(ctx, res1.JobID)
@@ -431,6 +411,13 @@ func TestIngestAudioAndJobStatus(t *testing.T) {
 	}
 	if job.JobID != res1.JobID || job.SessionID != res1.SessionID || job.Status != "queued" {
 		t.Fatalf("unexpected GetJobStatus result: %+v", job)
+	}
+
+	if _, err := svc.GetJobStatus(ctx, "   "); err == nil {
+		t.Fatal("expected ValidationError for empty job_id")
+	}
+	if _, err := svc.GetJobStatus(ctx, "missing-job"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing job_id, got %v", err)
 	}
 }
 
@@ -636,27 +623,25 @@ func TestLiveEndToEnd40SegmentsCorrectionSearchAndTranscript(t *testing.T) {
 	}))
 	defer mockCloud.Close()
 
-	audioPath := filepath.Join(t.TempDir(), "live-40seg.wav")
-	audioBytes := []byte("RIFF-live-e2e-40-segments-audio-fixture")
-	if err := os.WriteFile(audioPath, audioBytes, 0o600); err != nil {
-		t.Fatalf("write wav: %v", err)
-	}
-	sum := sha256.Sum256(audioBytes)
-	ing, err := svc.IngestAudio(ctx, IngestAudioInput{
-		FilePath: audioPath,
-		Meta: map[string]any{
-			"schema_version": "1.0",
-			"source_type":    "manual_import",
-			"source_app":     "feishu",
-			"channel_layout": "mono_mixed",
-			"codec":          "wav",
-			"started_at":     "2026-12-12T10:00:00Z",
-			"duration_ms":    200000,
-			"sha256":         hex.EncodeToString(sum[:]),
-		},
-	})
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ingestSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger)
 	if err != nil {
-		t.Fatalf("IngestAudio: %v", err)
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+	audioBytes := []byte("RIFF-live-e2e-40-segments-audio-fixture")
+	sum := sha256.Sum256(audioBytes)
+	ing, err := ingestSvc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "manual_import",
+		SourceApp:     "feishu",
+		ChannelLayout: "mono_mixed",
+		Codec:         "wav",
+		StartedAt:     "2026-12-12T10:00:00Z",
+		DurationMs:    new(int64(200000)),
+		SHA256:        hex.EncodeToString(sum[:]),
+	}, "live-40seg.wav", bytes.NewReader(audioBytes))
+	if err != nil {
+		t.Fatalf("IngestStream: %v", err)
 	}
 
 	asr, err := provider.NewOpenAICompatASR(provider.OpenAICompatASRConfig{

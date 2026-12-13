@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	json "encoding/json/v2"
@@ -10,14 +9,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/tiaot33/heard/apps/server/internal/cli"
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
 	"github.com/tiaot33/heard/apps/server/internal/service"
@@ -103,7 +100,7 @@ func TestStreamableHTTPMCPBearerAuthAnd5StepFlowPlusDraftAPI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ingest.NewService: %v", err)
 	}
-	appSvc, err := service.New(store, ingestSvc, nil)
+	appSvc, err := service.New(store, nil)
 	if err != nil {
 		t.Fatalf("service.New: %v", err)
 	}
@@ -194,6 +191,22 @@ func TestStreamableHTTPMCPBearerAuthAnd5StepFlowPlusDraftAPI(t *testing.T) {
 		t.Fatalf("unexpected propose_edit output: %+v", editOut)
 	}
 
+	var mcpDrafts struct {
+		Drafts []service.EditDraftItem `json:"drafts"`
+		Total  int                     `json:"total"`
+	}
+	callJSON("list_drafts", map[string]any{"session_id": ovOut.SessionID}, &mcpDrafts)
+	if mcpDrafts.Total != 1 || mcpDrafts.Drafts[0].DraftID != editOut.DraftID {
+		t.Fatalf("unexpected MCP list_drafts output: %+v", mcpDrafts)
+	}
+
+	if res, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "ingest_audio",
+		Arguments: map[string]any{"file_path": "/etc/passwd"},
+	}); err == nil && (res == nil || !res.IsError) {
+		t.Fatalf("expected removed ingest_audio to fail over HTTP /mcp, got res=%+v", res)
+	}
+
 	listResp, err := httpClient.Get(ts.URL + "/api/v1/drafts?session_id=sess-http-1&status=pending_review")
 	if err != nil {
 		t.Fatalf("GET /api/v1/drafts: %v", err)
@@ -254,7 +267,7 @@ func TestStreamableHTTPMCPAllowsReverseProxiedHostHeader(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ingest.NewService: %v", err)
 	}
-	appSvc, err := service.New(store, ingestSvc, nil)
+	appSvc, err := service.New(store, nil)
 	if err != nil {
 		t.Fatalf("service.New: %v", err)
 	}
@@ -323,7 +336,7 @@ func TestDraftHTTPApproveRejectBodyValidationAndLimits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ingest.NewService: %v", err)
 	}
-	appSvc, err := service.New(store, ingestSvc, nil)
+	appSvc, err := service.New(store, nil)
 	if err != nil {
 		t.Fatalf("service.New: %v", err)
 	}
@@ -371,72 +384,5 @@ func TestDraftHTTPApproveRejectBodyValidationAndLimits(t *testing.T) {
 	_ = okResp.Body.Close()
 	if okResp.StatusCode != http.StatusOK {
 		t.Fatalf("valid {} approve status = %d, want 200", okResp.StatusCode)
-	}
-}
-
-func TestConcurrentCLIIngestDoesNotDeleteInFlightServerUpload(t *testing.T) {
-	ctx := t.Context()
-	dataDir := t.TempDir()
-
-	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
-	if err != nil {
-		t.Fatalf("db.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	serverIngest, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger)
-	if err != nil {
-		t.Fatalf("ingest.NewService: %v", err)
-	}
-
-	serverPayload := []byte("RIFF-in-flight-server-upload-payload")
-	serverHash := sha256.Sum256(serverPayload)
-	staged, err := serverIngest.StageStream(bytes.NewReader(serverPayload), "server.wav")
-	if err != nil {
-		t.Fatalf("StageStream: %v", err)
-	}
-	t.Cleanup(staged.Cleanup)
-
-	cliAudioPath := filepath.Join(dataDir, "cli-other.wav")
-	cliPayload := []byte("RIFF-cli-concurrent-ingest-payload")
-	if err := os.WriteFile(cliAudioPath, cliPayload, 0o600); err != nil {
-		t.Fatalf("write cli audio: %v", err)
-	}
-	cliHash := sha256.Sum256(cliPayload)
-	cliMeta := `{"schema_version":"1.0","source_type":"manual_import","channel_layout":"mono_mixed","codec":"wav","started_at":"2026-12-12T08:00:00Z","duration_ms":2000,"sha256":"` + hex.EncodeToString(cliHash[:]) + `"}`
-
-	var stdout, stderr bytes.Buffer
-	err = cli.Run(ctx, []string{"ingest", "--file", cliAudioPath, "--meta", cliMeta, "--json"}, cli.IO{
-		Getenv: func(k string) string {
-			if k == "HEARD_DATA_DIR" {
-				return dataDir
-			}
-			return ""
-		},
-		Stdout: &stdout,
-		Stderr: &stderr,
-	})
-	if err != nil {
-		t.Fatalf("concurrent CLI ingest failed: %v (stderr=%s)", err, stderr.String())
-	}
-
-	if _, err := os.Stat(staged.TempPath); err != nil {
-		t.Fatalf("CLI ingest deleted server's in-flight staged file %s: %v", staged.TempPath, err)
-	}
-	res, err := serverIngest.IngestStaged(ctx, ingest.Meta{
-		SchemaVersion: ingest.SchemaVersion,
-		SourceType:    "desktop_macos",
-		ChannelLayout: "dual_me_remote",
-		Codec:         "wav",
-		StartedAt:     "2026-12-12T11:00:00Z",
-		DurationMs:    new(int64(4000)),
-		SHA256:        hex.EncodeToString(serverHash[:]),
-	}, staged)
-	if err != nil {
-		t.Fatalf("server IngestStaged failed after concurrent CLI ingest: %v", err)
-	}
-	if res.JobID == "" || res.Status != "queued" {
-		t.Fatalf("unexpected server ingest result: %+v", res)
 	}
 }

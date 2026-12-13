@@ -493,7 +493,7 @@ func TestWithWebHandlerAndWithWebUIWarning(t *testing.T) {
 		t.Fatalf("expected warning log when WithWebUI used without WithService, got %q", logBuf.String())
 	}
 
-	appSvc, err := service.New(store, ingestSvc, nil)
+	appSvc, err := service.New(store, nil)
 	if err != nil {
 		t.Fatalf("service.New: %v", err)
 	}
@@ -531,7 +531,7 @@ func TestHotwordsHTTPAPIAuthAndCRUD(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ingest.NewService: %v", err)
 	}
-	appSvc, err := service.New(store, ingestSvc, nil)
+	appSvc, err := service.New(store, nil)
 	if err != nil {
 		t.Fatalf("service.New: %v", err)
 	}
