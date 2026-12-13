@@ -684,22 +684,24 @@ impl ConnectionTestDisplay {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConnectionTestState {
     next_seq: u64,
-    in_flight_seq: Option<u64>,
+    active_probe_seq: Option<u64>,
+    active_probe_stale: bool,
     pub display: Option<ConnectionTestDisplay>,
 }
 
 impl ConnectionTestState {
     pub fn is_testing(&self) -> bool {
-        self.in_flight_seq.is_some()
+        self.active_probe_seq.is_some()
     }
 
     pub fn begin(&mut self) -> Option<u64> {
-        if self.in_flight_seq.is_some() {
+        if self.active_probe_seq.is_some() {
             return None;
         }
         self.next_seq = self.next_seq.wrapping_add(1);
         let seq = self.next_seq;
-        self.in_flight_seq = Some(seq);
+        self.active_probe_seq = Some(seq);
+        self.active_probe_stale = false;
         self.display = Some(ConnectionTestDisplay {
             tone: ConnectionTestTone::Neutral,
             message: "Testing connection...".to_owned(),
@@ -712,18 +714,29 @@ impl ConnectionTestState {
         seq: u64,
         report: &ServerConnectionReport,
     ) -> Option<ConnectionTestDisplay> {
-        if self.in_flight_seq != Some(seq) {
+        if self.active_probe_seq != Some(seq) {
             return None;
         }
-        self.in_flight_seq = None;
+        self.active_probe_seq = None;
+        if self.active_probe_stale {
+            self.active_probe_stale = false;
+            return None;
+        }
         let display = ConnectionTestDisplay::from_report(report);
         self.display = Some(display.clone());
         Some(display)
     }
 
-    pub fn clear(&mut self) {
-        self.in_flight_seq = None;
-        self.display = None;
+    /// Invalidates any displayed or in-flight result (e.g. after editing Server URL or Auth Token)
+    /// while keeping `is_testing()` true until the in-flight background probe finishes so overlapping
+    /// probes are never spawned. Returns `true` if a visible or non-stale probe was cleared.
+    pub fn invalidate(&mut self) -> bool {
+        let had_display = self.display.take().is_some();
+        let had_valid_active = self.active_probe_seq.is_some() && !self.active_probe_stale;
+        if self.active_probe_seq.is_some() {
+            self.active_probe_stale = true;
+        }
+        had_display || had_valid_active
     }
 }
 
@@ -744,6 +757,23 @@ pub fn effective_server_url_for_ui(
     } else {
         None
     }
+}
+
+/// Returns the validated, normalized HTTP(S) Web Console URL for the Settings window,
+/// or `None` when empty or invalid.
+pub fn validated_web_console_url_for_settings(
+    draft: &SettingsDraft,
+    status: &RuntimeStatusSnapshot,
+) -> Option<String> {
+    let raw = effective_server_url_for_ui(draft, status)?;
+    crate::platform::normalize_user_http_url(&raw).ok()
+}
+
+/// Returns the validated, normalized HTTP(S) Web Console URL from the runtime status snapshot,
+/// or `None` when unset or invalid.
+pub fn validated_web_console_url_for_status(status: &RuntimeStatusSnapshot) -> Option<String> {
+    let raw = status.server_url.as_deref()?;
+    crate::platform::normalize_user_http_url(raw).ok()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -799,10 +829,7 @@ impl TrayRenderKey {
             outbox_failed: status.outbox_failed,
             background_sealing_count: status.background_sealing_count,
             auto_detect: status.auto_detect,
-            web_console_available: status
-                .server_url
-                .as_deref()
-                .is_some_and(|u| crate::platform::validate_http_url(u).is_ok()),
+            web_console_available: validated_web_console_url_for_status(status).is_some(),
             settings_open,
             primary_alert_title: primary_alert(&status.alerts).map(|a| a.title.clone()),
             tray_error: tray_error.map(truncate_tray_error),
@@ -1592,9 +1619,18 @@ mod tests {
         assert!(invalid.message.starts_with("Invalid URL:"));
 
         let seq2 = state.begin().expect("second test starts after completion");
-        state.clear();
-        assert!(!state.is_testing());
+        assert!(state.invalidate(), "invalidation clears active display");
+        // In-flight guard stays active until probe #2 finishes, preventing overlapping probes.
+        assert!(
+            state.is_testing(),
+            "is_testing must stay true while invalidated probe is still in flight"
+        );
         assert!(state.display.is_none());
+        assert_eq!(
+            state.begin(),
+            None,
+            "overlapping probe must not start while invalidated probe is still running"
+        );
         assert_eq!(
             state.finish(
                 seq2,
@@ -1604,8 +1640,28 @@ mod tests {
                 }
             ),
             None,
-            "cleared in-flight test must ignore late completion"
+            "invalidated in-flight test must ignore late completion"
         );
+        assert!(
+            !state.is_testing(),
+            "in-flight slot releases once invalidated probe completes"
+        );
+        assert!(state.display.is_none());
+
+        // A fresh probe can now start cleanly.
+        let seq3 = state
+            .begin()
+            .expect("new probe can start after invalidated probe settles");
+        let fresh = state
+            .finish(
+                seq3,
+                &ServerConnectionReport {
+                    normalized_url: Some("https://heard.example.com".to_owned()),
+                    status: ConnectionCheckStatus::Connected { latency_ms: 19 },
+                },
+            )
+            .expect("fresh probe result renders");
+        assert_eq!(fresh.message, "Connected (19ms)");
     }
 
     #[test]
@@ -1613,18 +1669,39 @@ mod tests {
         let mut status = sample_status();
         let mut draft = SettingsDraft::from_config(&RecorderConfig::default());
         assert_eq!(effective_server_url_for_ui(&draft, &status), None);
+        assert_eq!(validated_web_console_url_for_settings(&draft, &status), None);
 
-        status.server_url = Some("http://127.0.0.1:8080".to_owned());
+        status.server_url = Some("http://127.0.0.1:8080/".to_owned());
         status.server_url_override_active = true;
         assert_eq!(
             effective_server_url_for_ui(&draft, &status).as_deref(),
+            Some("http://127.0.0.1:8080/")
+        );
+        assert_eq!(
+            validated_web_console_url_for_settings(&draft, &status).as_deref(),
             Some("http://127.0.0.1:8080")
         );
 
-        // User explicitly typed an unsaved draft URL -> takes precedence over override.
-        draft.server_url = "https://draft.example.com".to_owned();
+        // User explicitly typed an unsaved invalid draft URL -> disabled for Open Web Console.
+        for bad in [
+            "ftp://bad.example.com",
+            "not a url",
+            "javascript:alert(1)",
+            "https://user:pass@heard.example.com",
+            "https://heard.example.com\n",
+        ] {
+            draft.server_url = bad.to_owned();
+            assert_eq!(
+                validated_web_console_url_for_settings(&draft, &status),
+                None,
+                "invalid draft URL {bad:?} must disable Open Web Console"
+            );
+        }
+
+        // User explicitly typed an unsaved valid draft URL -> takes precedence over override.
+        draft.server_url = "  https://Draft.Example.com/  ".to_owned();
         assert_eq!(
-            effective_server_url_for_ui(&draft, &status).as_deref(),
+            validated_web_console_url_for_settings(&draft, &status).as_deref(),
             Some("https://draft.example.com")
         );
 
@@ -1632,5 +1709,15 @@ mod tests {
         draft.server_url.clear();
         status.server_url_override_active = false;
         assert_eq!(effective_server_url_for_ui(&draft, &status), None);
+        assert_eq!(validated_web_console_url_for_settings(&draft, &status), None);
+
+        // Status helper rejects invalid URLs and normalizes valid ones.
+        status.server_url = Some("ftp://bad.example.com".to_owned());
+        assert_eq!(validated_web_console_url_for_status(&status), None);
+        status.server_url = Some("https://heard.example.com/".to_owned());
+        assert_eq!(
+            validated_web_console_url_for_status(&status).as_deref(),
+            Some("https://heard.example.com")
+        );
     }
 }

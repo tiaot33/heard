@@ -3,10 +3,10 @@
 use heard_desktop::model::{
     ConnectionTestState, ConnectionTestTone, QuickStartDraft, SettingsDraft, SettingsFormState,
     StatusTone, TokenEditAction, TrayPresentation, effective_server_url_for_ui, primary_alert,
+    validated_web_console_url_for_settings, validated_web_console_url_for_status,
 };
 use heard_desktop::platform::{
-    SystemSettingsPane, normalize_user_http_url, open_directory, open_http_url,
-    open_system_settings,
+    SystemSettingsPane, open_directory, open_http_url, open_system_settings,
 };
 use heard_desktop::tray::{TrayActions, mount_tray};
 use heard_recorder::cli::{AudioCodec, RecorderConfig};
@@ -251,7 +251,23 @@ pub fn HeardDesktopApp() -> impl IntoElement {
 
     let feedback_msg = signal("Ready".to_owned());
     let feedback_is_error = signal(false);
+    let feedback_from_conn_test = signal(false);
     let last_tray_error = signal(None::<String>);
+
+    let set_feedback = move |is_err: bool, from_conn_test: bool, msg: String| {
+        feedback_from_conn_test.set(from_conn_test);
+        feedback_is_error.set(is_err);
+        feedback_msg.set(msg);
+    };
+
+    let invalidate_conn_test = move || {
+        conn_test_sig.update(|st| {
+            st.invalidate();
+        });
+        if feedback_from_conn_test.get_untracked() {
+            set_feedback(false, false, "Ready".to_owned());
+        }
+    };
 
     effect(move || {
         settings_visible.set(window_mode.get() == ActiveWindowMode::Settings);
@@ -268,7 +284,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             }
             status_sig.set(g_open.runtime.status_snapshot());
             if !feedback_is_error.get_untracked() {
-                feedback_msg.set("Ready".to_owned());
+                set_feedback(false, false, "Ready".to_owned());
             }
             window_mounted.set(true);
             window_mode.set(ActiveWindowMode::Settings);
@@ -352,8 +368,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if let Some(msg) = json_val.get("message").and_then(|v| v.as_str()) {
-                feedback_is_error.set(is_err);
-                feedback_msg.set(msg.to_owned());
+                set_feedback(is_err, false, msg.to_owned());
                 if is_err && from_tray {
                     last_tray_error.set(Some(msg.to_owned()));
                     drop(show_notification(Notification::new(
@@ -419,8 +434,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 finished = st.finish(seq, &report);
             });
             if let Some(display) = finished {
-                feedback_is_error.set(display.tone == ConnectionTestTone::Error);
-                feedback_msg.set(display.message);
+                set_feedback(
+                    display.tone == ConnectionTestTone::Error,
+                    true,
+                    display.message,
+                );
             }
         }
     });
@@ -570,19 +588,18 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 on_open_web_console: Box::new({
                     let host_web = g.host.clone();
                     move || {
-                        let maybe_url = status_sig.get_untracked().server_url;
-                        let Some(raw_url) = maybe_url else {
+                        let status = status_sig.get_untracked();
+                        let Some(normalized_url) = validated_web_console_url_for_status(&status)
+                        else {
                             emit_feedback(
                                 &host_web,
                                 true,
                                 true,
-                                "Server URL is not configured",
+                                "Configure a valid HTTP(S) Server URL before opening Web Console",
                             );
                             return;
                         };
-                        match normalize_user_http_url(&raw_url)
-                            .and_then(|normalized| open_http_url(&normalized))
-                        {
+                        match open_http_url(&normalized_url) {
                             Ok(()) => emit_feedback(&host_web, false, true, "Opened Web Console"),
                             Err(err) => emit_feedback(
                                 &host_web,
@@ -647,7 +664,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     ActiveWindowMode::Hidden => {
                         win.hide();
                         form_sig.update(SettingsFormState::clear_ephemeral_token_edits);
-                        conn_test_sig.update(ConnectionTestState::clear);
+                        invalidate_conn_test();
                     }
                     ActiveWindowMode::Settings => {
                         win.focus();
@@ -816,16 +833,14 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             let (save_seq, delta) = match begin_res {
                                 Ok(pair) => pair,
                                 Err(err_msg) => {
-                                    feedback_is_error.set(true);
-                                    feedback_msg.set(err_msg);
+                                    set_feedback(true, false, err_msg);
                                     return;
                                 }
                             };
 
                             let runtime = g_save.runtime.clone();
                             let host = g_save.host.clone();
-                            feedback_is_error.set(false);
-                            feedback_msg.set("Saving settings...".to_owned());
+                            set_feedback(false, false, "Saving settings...".to_owned());
                             let _ = thread::spawn(move || {
                                 match runtime.apply_settings_delta(delta) {
                                     Ok(snap) => {
@@ -1144,7 +1159,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             move |next| {
                                                 form_sig
                                                     .update(|f| f.edit_server_url(next.to_owned()));
-                                                conn_test_sig.update(ConnectionTestState::clear);
+                                                invalidate_conn_test();
                                             },
                                             "https://heard.example.com",
                                             false,
@@ -1177,9 +1192,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 form_sig.update(
                                                                     SettingsFormState::toggle_clear_auth_token,
                                                                 );
-                                                                conn_test_sig.update(
-                                                                    ConnectionTestState::clear,
-                                                                );
+                                                                invalidate_conn_test();
                                                             })
                                                             .px(px(8.0))
                                                             .py(px(2.0))
@@ -1230,7 +1243,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 form_sig.update(|f| {
                                                     f.edit_auth_token_input(next.to_owned())
                                                 });
-                                                conn_test_sig.update(ConnectionTestState::clear);
+                                                invalidate_conn_test();
                                             },
                                             "Enter new token (leave blank to preserve)",
                                             true,
@@ -1304,8 +1317,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                     &draft, &status,
                                                                 )
                                                             else {
-                                                                feedback_is_error.set(true);
-                                                                feedback_msg.set(
+                                                                set_feedback(
+                                                                    true,
+                                                                    true,
                                                                     "Enter a Server URL before testing connection"
                                                                         .to_owned(),
                                                                 );
@@ -1318,8 +1332,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             let Some(seq) = started_seq else {
                                                                 return;
                                                             };
-                                                            feedback_is_error.set(false);
-                                                            feedback_msg.set(
+                                                            set_feedback(
+                                                                false,
+                                                                true,
                                                                 "Testing connection...".to_owned(),
                                                             );
                                                             let token_action = draft.token_action();
@@ -1381,7 +1396,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .child(
                                                     button()
                                                         .disabled(move || {
-                                                            effective_server_url_for_ui(
+                                                            validated_web_console_url_for_settings(
                                                                 &form_sig.get().draft,
                                                                 &status_sig.get(),
                                                             )
@@ -1390,34 +1405,36 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         .on_press(move || {
                                                             let draft = form_sig.get_untracked().draft;
                                                             let status = status_sig.get_untracked();
-                                                            let Some(raw_url) =
-                                                                effective_server_url_for_ui(
+                                                            let Some(normalized_url) =
+                                                                validated_web_console_url_for_settings(
                                                                     &draft, &status,
                                                                 )
                                                             else {
-                                                                feedback_is_error.set(true);
-                                                                feedback_msg.set(
-                                                                    "Configure a Server URL before opening Web Console"
+                                                                set_feedback(
+                                                                    true,
+                                                                    false,
+                                                                    "Enter a valid HTTP(S) Server URL before opening Web Console"
                                                                         .to_owned(),
                                                                 );
                                                                 return;
                                                             };
-                                                            match normalize_user_http_url(&raw_url)
-                                                                .and_then(|normalized| {
-                                                                    open_http_url(&normalized)
-                                                                }) {
+                                                            match open_http_url(&normalized_url) {
                                                                 Ok(()) => {
-                                                                    feedback_is_error.set(false);
-                                                                    feedback_msg.set(
+                                                                    set_feedback(
+                                                                        false,
+                                                                        false,
                                                                         "Opened Web Console"
                                                                             .to_owned(),
                                                                     );
                                                                 }
                                                                 Err(err) => {
-                                                                    feedback_is_error.set(true);
-                                                                    feedback_msg.set(format!(
-                                                                        "Open Web Console failed: {err}"
-                                                                    ));
+                                                                    set_feedback(
+                                                                        true,
+                                                                        false,
+                                                                        format!(
+                                                                            "Open Web Console failed: {err}"
+                                                                        ),
+                                                                    );
                                                                 }
                                                             }
                                                         })
@@ -1431,7 +1448,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             text("Open Web Console")
                                                                 .text_size(px(12.0))
                                                                 .text_color(move || {
-                                                                    if effective_server_url_for_ui(
+                                                                    if validated_web_console_url_for_settings(
                                                                         &form_sig.get().draft,
                                                                         &status_sig.get(),
                                                                     )
@@ -1736,21 +1753,24 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                     });
                                                     match add_res {
                                                         Ok(Some(added)) => {
-                                                            feedback_is_error.set(false);
-                                                            feedback_msg.set(format!(
-                                                                "Added '{added}' (click Save to persist)"
-                                                            ));
+                                                            set_feedback(
+                                                                false,
+                                                                false,
+                                                                format!(
+                                                                    "Added '{added}' (click Save to persist)"
+                                                                ),
+                                                            );
                                                         }
                                                         Ok(None) => {
-                                                            feedback_is_error.set(false);
-                                                            feedback_msg.set(
+                                                            set_feedback(
+                                                                false,
+                                                                false,
                                                                 "App is already in custom blacklist"
                                                                     .to_owned(),
                                                             );
                                                         }
                                                         Err(err_msg) => {
-                                                            feedback_is_error.set(true);
-                                                            feedback_msg.set(err_msg);
+                                                            set_feedback(true, false, err_msg);
                                                         }
                                                     }
                                                 })),
@@ -1840,8 +1860,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         if let Err(err) = open_system_settings(
                                                             SystemSettingsPane::Microphone,
                                                         ) {
-                                                            feedback_is_error.set(true);
-                                                            feedback_msg.set(format!("{err:#}"));
+                                                            set_feedback(
+                                                                true,
+                                                                false,
+                                                                format!("{err:#}"),
+                                                            );
                                                         }
                                                     },
                                                 ))
@@ -1851,8 +1874,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         if let Err(err) = open_system_settings(
                                                             SystemSettingsPane::SystemAudioRecording,
                                                         ) {
-                                                            feedback_is_error.set(true);
-                                                            feedback_msg.set(format!("{err:#}"));
+                                                            set_feedback(
+                                                                true,
+                                                                false,
+                                                                format!("{err:#}"),
+                                                            );
                                                         }
                                                     },
                                                 ))
@@ -2088,8 +2114,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             if let Err(err) =
                                                                 open_directory(&g_d.data_dir)
                                                             {
-                                                                feedback_is_error.set(true);
-                                                                feedback_msg.set(format!("{err:#}"));
+                                                                set_feedback(
+                                                                    true,
+                                                                    false,
+                                                                    format!("{err:#}"),
+                                                                );
                                                             }
                                                         },
                                                     )),
@@ -2129,9 +2158,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         .gap(px(8.0))
                         .child(secondary_button("Revert", move || {
                             revert_reload(true);
-                            conn_test_sig.update(ConnectionTestState::clear);
-                            feedback_is_error.set(false);
-                            feedback_msg.set("Reloaded settings from disk".to_owned());
+                            invalidate_conn_test();
+                            set_feedback(
+                                false,
+                                false,
+                                "Reloaded settings from disk".to_owned(),
+                            );
                         }))
                         .child(
                             button()

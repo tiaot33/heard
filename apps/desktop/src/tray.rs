@@ -1,5 +1,4 @@
-use crate::model::{TrayPresentation, TrayRenderKey};
-use crate::platform::validate_http_url;
+use crate::model::{TrayPresentation, TrayRenderKey, validated_web_console_url_for_status};
 use heard_recorder::runtime::RuntimeStatusSnapshot;
 use nsh_core::color::rgb;
 use nsh_core::desktop::TrayTitleRun;
@@ -102,10 +101,7 @@ fn build_live_menu_items(
     items.push(MenuItem::separator());
 
     {
-        let has_web_console = status
-            .server_url
-            .as_deref()
-            .is_some_and(|u| validate_http_url(u).is_ok());
+        let has_web_console = validated_web_console_url_for_status(status).is_some();
         let item = MenuItem::new("Open Web Console").disabled(!has_web_console);
         items.push(if has_web_console {
             let a = Rc::clone(actions);
@@ -157,79 +153,95 @@ pub fn mount_tray(
     actions: Rc<TrayActions>,
 ) {
     if os() == Os::Windows {
-        let mut static_items: Vec<MenuItem> = Vec::new();
-        {
-            let a = Rc::clone(&actions);
-            static_items.push(MenuItem::new("Start / Stop Recording").on_select(move || {
-                let is_rec =
-                    TrayPresentation::from_status_for_os(&status_sig.get_untracked(), true, None)
-                        .is_recording;
-                (a.on_toggle_recording)(is_rec);
-            }));
-        }
-        {
-            let a = Rc::clone(&actions);
-            static_items.push(
-                MenuItem::new("Start with Title / Tags...").on_select(move || {
-                    (a.on_open_quick_start)();
-                }),
-            );
-        }
-        static_items.push(MenuItem::separator());
-        {
-            let a = Rc::clone(&actions);
-            static_items.push(
-                MenuItem::new("Toggle Auto-Detect Meetings").on_select(move || {
-                    let current = status_sig.get_untracked().auto_detect;
-                    (a.on_toggle_auto_detect)(!current);
-                }),
-            );
-        }
-        {
-            let a = Rc::clone(&actions);
-            static_items.push(MenuItem::new("Flush Outbox").on_select(move || {
-                (a.on_flush_outbox)();
-            }));
-        }
-        static_items.push(MenuItem::separator());
-        {
-            let a = Rc::clone(&actions);
-            static_items.push(MenuItem::new("Open Web Console").on_select(move || {
-                (a.on_open_web_console)();
-            }));
-        }
-        {
-            let a = Rc::clone(&actions);
-            static_items.push(MenuItem::new("Settings...").on_select(move || {
-                (a.on_toggle_settings)();
-            }));
-        }
-        {
-            let a = Rc::clone(&actions);
-            static_items.push(MenuItem::new("Quit Heard").on_select(move || {
-                (a.on_quit)();
-            }));
-        }
-
-        let actions_click = Rc::clone(&actions);
-        set_tray(
-            tray()
-                .tooltip("Heard — Meeting Recorder")
-                .menu(static_items)
-                .on_click(move |_| {
-                    let status = status_sig.get_untracked();
-                    let is_open = settings_visible.get_untracked();
-                    let tray_err = last_tray_error.get_untracked();
-                    let (_pres, items) = build_live_menu_items(
-                        &status,
-                        is_open,
-                        tray_err.as_deref(),
+        // Rebuild the Windows right-click menu ONLY when `web_console_available` changes
+        // (triggered by Settings config save), never on recording ticks, outbox updates, or alerts,
+        // so Win32 HMENU command IDs remain stable while open.
+        let web_console_available =
+            computed(move || validated_web_console_url_for_status(&status_sig.get()).is_some());
+        effect(move || {
+            let has_web_console = web_console_available.get();
+            let mut static_items: Vec<MenuItem> = Vec::new();
+            {
+                let a = Rc::clone(&actions);
+                static_items.push(MenuItem::new("Start / Stop Recording").on_select(move || {
+                    let is_rec = TrayPresentation::from_status_for_os(
+                        &status_sig.get_untracked(),
                         true,
-                        &actions_click,
-                    );
-                    drop(popup_menu(items));
-                }),
-        );
+                        None,
+                    )
+                    .is_recording;
+                    (a.on_toggle_recording)(is_rec);
+                }));
+            }
+            {
+                let a = Rc::clone(&actions);
+                static_items.push(
+                    MenuItem::new("Start with Title / Tags...").on_select(move || {
+                        (a.on_open_quick_start)();
+                    }),
+                );
+            }
+            static_items.push(MenuItem::separator());
+            {
+                let a = Rc::clone(&actions);
+                static_items.push(
+                    MenuItem::new("Toggle Auto-Detect Meetings").on_select(move || {
+                        let current = status_sig.get_untracked().auto_detect;
+                        (a.on_toggle_auto_detect)(!current);
+                    }),
+                );
+            }
+            {
+                let a = Rc::clone(&actions);
+                static_items.push(MenuItem::new("Flush Outbox").on_select(move || {
+                    (a.on_flush_outbox)();
+                }));
+            }
+            static_items.push(MenuItem::separator());
+            {
+                let item = MenuItem::new("Open Web Console").disabled(!has_web_console);
+                static_items.push(if has_web_console {
+                    let a = Rc::clone(&actions);
+                    item.on_select(move || {
+                        (a.on_open_web_console)();
+                    })
+                } else {
+                    item
+                });
+            }
+            {
+                let a = Rc::clone(&actions);
+                static_items.push(MenuItem::new("Settings...").on_select(move || {
+                    (a.on_toggle_settings)();
+                }));
+            }
+            {
+                let a = Rc::clone(&actions);
+                static_items.push(MenuItem::new("Quit Heard").on_select(move || {
+                    (a.on_quit)();
+                }));
+            }
+
+            let actions_click = Rc::clone(&actions);
+            set_tray(
+                tray()
+                    .tooltip("Heard — Meeting Recorder")
+                    .menu(static_items)
+                    .on_click(move |_| {
+                        let status = status_sig.get_untracked();
+                        let is_open = settings_visible.get_untracked();
+                        let tray_err = last_tray_error.get_untracked();
+                        let (_pres, items) = build_live_menu_items(
+                            &status,
+                            is_open,
+                            tray_err.as_deref(),
+                            true,
+                            &actions_click,
+                        );
+                        drop(popup_menu(items));
+                    }),
+            );
+        });
         return;
     }
 
@@ -584,5 +596,88 @@ mod tests {
             web_console_called.load(Ordering::Acquire),
             "clicking enabled Open Web Console item must invoke callback"
         );
+
+        // Invalid server_url (e.g. non-HTTP scheme) must disable Open Web Console again.
+        snap.server_url = Some("ftp://heard.example.com".to_owned());
+        push_status(&mut core, &snap);
+        let invalid_trays = extract_set_tray_menus(core.commit());
+        let (_, invalid_items) = invalid_trays.last().expect("tray rebuilt on invalid URL");
+        let (_, _, enabled_on_invalid) = invalid_items
+            .iter()
+            .find(|(l, _, _)| l == "Open Web Console")
+            .expect("Open Web Console item");
+        assert!(
+            !enabled_on_invalid,
+            "Open Web Console must be disabled when server_url is invalid"
+        );
+    }
+
+    #[test]
+    fn windows_tray_open_web_console_disables_when_unset_or_invalid_and_enables_when_valid() {
+        let stop_called = Arc::new(AtomicBool::new(false));
+        let quit_called = Arc::new(AtomicBool::new(false));
+        let saw_recording = Arc::new(AtomicBool::new(false));
+        let web_console_called = Arc::new(AtomicBool::new(false));
+        TEST_HOOKS.with(|s| {
+            *s.borrow_mut() = Some(TestHooks {
+                stop_called: Arc::clone(&stop_called),
+                quit_called: Arc::clone(&quit_called),
+                saw_recording: Arc::clone(&saw_recording),
+                web_console_called: Arc::clone(&web_console_called),
+            })
+        });
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(800.0), Points(600.0)));
+        core.set_environment(Environment {
+            os: Os::Windows,
+            ..Default::default()
+        });
+        core.mount_root(&Root::of::<TrayTestRoot>());
+        let initial = extract_set_tray_menus(core.commit());
+        let (_, initial_items) = initial.last().expect("initial Windows tray");
+        let (_, _, initially_enabled) = initial_items
+            .iter()
+            .find(|(l, _, _)| l == "Open Web Console")
+            .expect("Open Web Console menu item present on Windows");
+        assert!(
+            !initially_enabled,
+            "Windows right-click Open Web Console must be disabled when server_url is unset"
+        );
+
+        // Invalid URL keeps it disabled and does not trigger a rebuild.
+        let mut snap = base_status();
+        snap.server_url = Some("ftp://bad.example.com".to_owned());
+        push_status(&mut core, &snap);
+        assert!(extract_set_tray_menus(core.commit()).is_empty());
+
+        // Valid HTTP(S) URL enables it and fires callback.
+        snap.server_configured = true;
+        snap.server_url = Some("https://heard.example.com/".to_owned());
+        push_status(&mut core, &snap);
+        let enabled_trays = extract_set_tray_menus(core.commit());
+        let (_, enabled_items) = enabled_trays
+            .last()
+            .expect("Windows tray updates once when valid server_url is configured");
+        let (_, web_id, now_enabled) = enabled_items
+            .iter()
+            .find(|(l, _, _)| l == "Open Web Console")
+            .expect("Open Web Console item");
+        assert!(*now_enabled);
+        assert!(dispatch_menu_id(&mut core, *web_id));
+        assert!(web_console_called.load(Ordering::Acquire));
+
+        // Clearing server_url disables it again.
+        snap.server_configured = false;
+        snap.server_url = None;
+        push_status(&mut core, &snap);
+        let cleared_trays = extract_set_tray_menus(core.commit());
+        let (_, cleared_items) = cleared_trays
+            .last()
+            .expect("Windows tray updates when server_url is cleared");
+        let (_, _, cleared_enabled) = cleared_items
+            .iter()
+            .find(|(l, _, _)| l == "Open Web Console")
+            .expect("Open Web Console item");
+        assert!(!cleared_enabled);
     }
 }

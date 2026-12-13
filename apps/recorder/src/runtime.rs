@@ -570,6 +570,19 @@ impl RecorderRuntimeHandle {
         server_url: &str,
         auth_token_draft: Option<&str>,
     ) -> ServerConnectionReport {
+        self.test_server_connection_with_lookup_timeout(
+            server_url,
+            auth_token_draft,
+            INTERNAL_CMD_TIMEOUT,
+        )
+    }
+
+    fn test_server_connection_with_lookup_timeout(
+        &self,
+        server_url: &str,
+        auth_token_draft: Option<&str>,
+        lookup_timeout: Duration,
+    ) -> ServerConnectionReport {
         let normalized_url = match normalize_server_url(server_url) {
             Ok(url) => url,
             Err(err) => {
@@ -589,25 +602,47 @@ impl RecorderRuntimeHandle {
         }
 
         let (reply, rx) = mpsc::sync_channel(1);
-        let (meta, cancelled) = CommandMeta::new(INTERNAL_CMD_TIMEOUT);
-        let resolved_token = if self
+        let (meta, cancelled) = CommandMeta::new(lookup_timeout);
+        if self
             .cmd_tx
             .send(RuntimeCommand::ResolveProbeToken {
                 target_url: normalized_url.clone(),
                 meta,
                 reply,
             })
-            .is_ok()
+            .is_err()
         {
-            match rx.recv_timeout(INTERNAL_CMD_TIMEOUT) {
-                Ok(tok) => tok,
-                Err(_) => {
-                    cancelled.store(true, Ordering::Release);
-                    None
-                }
+            return ServerConnectionReport {
+                normalized_url: Some(normalized_url),
+                status: ConnectionCheckStatus::Unreachable {
+                    detail: "recorder runtime is offline; could not resolve saved auth token"
+                        .to_owned(),
+                },
+            };
+        }
+
+        let resolved_token = match rx.recv_timeout(lookup_timeout) {
+            Ok(tok) => tok,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                cancelled.store(true, Ordering::Release);
+                return ServerConnectionReport {
+                    normalized_url: Some(normalized_url),
+                    status: ConnectionCheckStatus::Unreachable {
+                        detail: "timed out resolving saved auth token from recorder runtime"
+                            .to_owned(),
+                    },
+                };
             }
-        } else {
-            None
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                cancelled.store(true, Ordering::Release);
+                return ServerConnectionReport {
+                    normalized_url: Some(normalized_url),
+                    status: ConnectionCheckStatus::Unreachable {
+                        detail: "recorder runtime stopped while resolving saved auth token"
+                            .to_owned(),
+                    },
+                };
+            }
         };
 
         probe_server_connection(&normalized_url, resolved_token.as_deref())
@@ -6056,6 +6091,44 @@ mod tests {
         assert!(!format!("{r_ov:?}").contains(override_secret));
         runtime_ov.shutdown_and_join();
         handle_ov.join().unwrap();
+
+        // After runtime shuts down, empty draft token lookup must report Unreachable, NOT 401.
+        let r_offline = runtime_ov.test_server_connection(&override_url, None);
+        assert!(
+            matches!(r_offline.status, ConnectionCheckStatus::Unreachable { .. }),
+            "offline runtime token lookup must report Unreachable instead of falling back to 401, got {r_offline:?}"
+        );
+
+        // Simulated runtime command timeout must also report Unreachable, NOT 401.
+        let (stalled_tx, _stalled_rx) = mpsc::channel::<RuntimeCommand>();
+        let stalled_startup = RuntimeStartupArgs::new(dir.clone());
+        let stalled_shared = Arc::new(RuntimeShared {
+            status: RwLock::new(RuntimeStatusSnapshot::initial(
+                &stalled_startup,
+                &RecorderConfig::default(),
+                false,
+            )),
+            listeners: Mutex::new(Vec::new()),
+            stop_requested: Arc::new(AtomicBool::new(false)),
+            running: AtomicBool::new(true),
+            shutdown_sync: ShutdownSync::new(),
+        });
+        let stalled_handle = RecorderRuntimeHandle {
+            cmd_tx: stalled_tx,
+            shared: stalled_shared,
+        };
+        let r_timeout = stalled_handle.test_server_connection_with_lookup_timeout(
+            &override_url,
+            None,
+            Duration::from_millis(50),
+        );
+        assert!(
+            matches!(
+                &r_timeout.status,
+                ConnectionCheckStatus::Unreachable { detail } if detail.contains("timed out")
+            ),
+            "timed-out runtime token lookup must report Unreachable instead of falling back to 401, got {r_timeout:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

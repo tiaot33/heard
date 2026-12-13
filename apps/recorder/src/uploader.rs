@@ -20,7 +20,7 @@ pub const DEFAULT_BASE_BACKOFF: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(300);
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
-const MAX_PROBE_AUTH_BODY_BYTES: usize = 64 * 1024;
+const MAX_PROBE_AUTH_BODY_BYTES: usize = 1024 * 1024;
 const MAX_SERVER_ID_BYTES: usize = 128;
 
 fn validate_server_id(raw: &str) -> Result<String> {
@@ -610,6 +610,24 @@ impl ServerConnectionReport {
     }
 }
 
+fn describe_probe_io_error(io_err: &io::Error) -> String {
+    if let Some(ureq_err) = io_err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<ureq::Error>())
+    {
+        return describe_probe_transport_error(ureq_err);
+    }
+    match io_err.kind() {
+        io::ErrorKind::ConnectionRefused => "connection refused".to_owned(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => "connection timed out".to_owned(),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted => {
+            "connection reset by peer".to_owned()
+        }
+        io::ErrorKind::UnexpectedEof => "server closed connection unexpectedly".to_owned(),
+        _ => "network I/O error".to_owned(),
+    }
+}
+
 fn describe_probe_transport_error(err: &ureq::Error) -> String {
     match err {
         ureq::Error::Timeout(_) => "connection timed out".to_owned(),
@@ -617,39 +635,37 @@ fn describe_probe_transport_error(err: &ureq::Error) -> String {
         ureq::Error::ConnectionFailed => "connection failed".to_owned(),
         ureq::Error::Tls(_) | ureq::Error::NativeTls(_) => "TLS handshake failed".to_owned(),
         ureq::Error::Protocol(_) => "invalid HTTP response from server".to_owned(),
-        ureq::Error::Io(io_err) => match io_err.kind() {
-            io::ErrorKind::ConnectionRefused => "connection refused".to_owned(),
-            io::ErrorKind::TimedOut => "connection timed out".to_owned(),
-            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted => {
-                "connection reset by peer".to_owned()
-            }
-            io::ErrorKind::UnexpectedEof => "server closed connection unexpectedly".to_owned(),
-            _ => "network I/O error".to_owned(),
-        },
+        ureq::Error::Io(io_err) => describe_probe_io_error(io_err),
         _ => "network request failed".to_owned(),
+    }
+}
+
+fn read_bounded_body(reader: impl Read, limit: usize) -> io::Result<(Vec<u8>, bool)> {
+    let mut buf = Vec::new();
+    reader.take((limit + 1) as u64).read_to_end(&mut buf)?;
+    if buf.len() > limit {
+        buf.truncate(limit);
+        Ok((buf, true))
+    } else {
+        Ok((buf, false))
     }
 }
 
 fn is_valid_healthz_body(body: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()
-        .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(|s| s == "ok"))
+        .and_then(|v| {
+            let obj = v.as_object()?;
+            Some(obj.get("status").and_then(|s| s.as_str()) == Some("ok"))
+        })
         .unwrap_or(false)
 }
 
-fn is_valid_hotwords_body(body: &[u8], truncated: bool, content_type: Option<&str>) -> bool {
-    if !truncated {
-        return serde_json::from_slice::<serde_json::Value>(body)
-            .ok()
-            .and_then(|v| v.as_object().map(|obj| obj.contains_key("hotwords")))
-            .unwrap_or(false);
-    }
-    let is_json_ct = content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
-    if !is_json_ct {
-        return false;
-    }
-    let trimmed = std::str::from_utf8(body).unwrap_or("").trim_start();
-    trimmed.starts_with('{') && trimmed.contains("\"hotwords\"")
+fn is_valid_hotwords_body(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.as_object()?.get("hotwords")?.as_array().map(|_| ()))
+        .is_some()
 }
 
 /// Probes whether `server_url` is a reachable `heard` server and whether `auth_token`
@@ -730,13 +746,6 @@ pub fn probe_server_connection_with_timeout(
         }
     };
     let health_status = health_resp.status().as_u16();
-    let mut health_body = Vec::new();
-    let _ = health_resp
-        .into_body()
-        .into_reader()
-        .take(MAX_ERROR_BODY_BYTES as u64)
-        .read_to_end(&mut health_body);
-
     if (300..400).contains(&health_status) {
         return ServerConnectionReport {
             normalized_url: Some(normalized_url),
@@ -755,7 +764,19 @@ pub fn probe_server_connection_with_timeout(
             },
         };
     }
-    if !is_valid_healthz_body(&health_body) {
+    let (health_body, health_truncated) =
+        match read_bounded_body(health_resp.into_body().into_reader(), MAX_ERROR_BODY_BYTES) {
+            Ok(pair) => pair,
+            Err(io_err) => {
+                return ServerConnectionReport {
+                    normalized_url: Some(normalized_url),
+                    status: ConnectionCheckStatus::Unreachable {
+                        detail: describe_probe_io_error(&io_err),
+                    },
+                };
+            }
+        };
+    if health_truncated || !is_valid_healthz_body(&health_body) {
         return ServerConnectionReport {
             normalized_url: Some(normalized_url),
             status: ConnectionCheckStatus::NotHeardServer {
@@ -783,31 +804,32 @@ pub fn probe_server_connection_with_timeout(
         }
     };
     let auth_status = auth_resp.status().as_u16();
-    let content_type = auth_resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-    let mut auth_body = Vec::new();
-    let _ = auth_resp
-        .into_body()
-        .into_reader()
-        .take((MAX_PROBE_AUTH_BODY_BYTES + 1) as u64)
-        .read_to_end(&mut auth_body);
-    let truncated = auth_body.len() > MAX_PROBE_AUTH_BODY_BYTES;
-    if truncated {
-        auth_body.truncate(MAX_PROBE_AUTH_BODY_BYTES);
-    }
 
     let status = match auth_status {
         200 => {
-            if is_valid_hotwords_body(&auth_body, truncated, content_type.as_deref()) {
-                let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                ConnectionCheckStatus::Connected { latency_ms }
-            } else {
-                ConnectionCheckStatus::NotHeardServer {
+            match read_bounded_body(
+                auth_resp.into_body().into_reader(),
+                MAX_PROBE_AUTH_BODY_BYTES,
+            ) {
+                Err(io_err) => ConnectionCheckStatus::Unreachable {
+                    detail: describe_probe_io_error(&io_err),
+                },
+                Ok((_, true)) => ConnectionCheckStatus::NotHeardServer {
                     status: auth_status,
-                    detail: "/api/v1/hotwords did not return expected Heard JSON".to_owned(),
+                    detail: "/api/v1/hotwords response exceeded 1 MiB limit".to_owned(),
+                },
+                Ok((auth_body, false)) => {
+                    if is_valid_hotwords_body(&auth_body) {
+                        let latency_ms =
+                            started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                        ConnectionCheckStatus::Connected { latency_ms }
+                    } else {
+                        ConnectionCheckStatus::NotHeardServer {
+                            status: auth_status,
+                            detail: "/api/v1/hotwords did not return expected Heard JSON"
+                                .to_owned(),
+                        }
+                    }
                 }
             }
         }
@@ -2101,5 +2123,155 @@ mod tests {
             trap_listener.accept(),
             Err(ref err) if err.kind() == io::ErrorKind::WouldBlock
         ));
+    }
+
+    #[test]
+    fn probe_accepts_large_utf8_hotwords_payload_over_64kib_and_rejects_invalid_json_shapes() {
+        // 500 multi-byte Chinese hotword entries (~90+ KiB > 64 KiB).
+        let items: Vec<serde_json::Value> = (0..500)
+            .map(|i| {
+                serde_json::json!({
+                    "term": format!("中文专有名词热词测试条目编号零零零零零零零零零零零零零零零零-{i:03}"),
+                    "created_at": "2026-12-13T12:00:00Z"
+                })
+            })
+            .collect();
+        let large_body = serde_json::json!({ "hotwords": items }).to_string();
+        assert!(
+            large_body.len() > 64 * 1024,
+            "test payload must exceed 64 KiB (got {} bytes)",
+            large_body.len()
+        );
+
+        let (url_large, _, h_large) = spawn_probe_mock_server(vec![
+            ProbeMockResponse {
+                status_line: "200 OK",
+                extra_headers: vec![],
+                body: r#"{"status":"ok"}"#.to_owned(),
+            },
+            ProbeMockResponse {
+                status_line: "200 OK",
+                extra_headers: vec![],
+                body: large_body,
+            },
+        ]);
+        let r_large = probe_server_connection(&url_large, Some("tok"));
+        assert!(
+            r_large.is_connected(),
+            "large >64KiB UTF-8 hotwords list must succeed, got {r_large:?}"
+        );
+        h_large.join().unwrap();
+
+        // Invalid shapes such as `{"hotwords": false}` or `{"hotwords": null}` must be rejected.
+        for bad_body in [
+            r#"{"hotwords":false}"#,
+            r#"{"hotwords":null}"#,
+            r#"{"hotwords":"not-array"}"#,
+            r#"{"hotwords":{}}"#,
+        ] {
+            let (url_bad, _, h_bad) = spawn_probe_mock_server(vec![
+                ProbeMockResponse {
+                    status_line: "200 OK",
+                    extra_headers: vec![],
+                    body: r#"{"status":"ok"}"#.to_owned(),
+                },
+                ProbeMockResponse {
+                    status_line: "200 OK",
+                    extra_headers: vec![],
+                    body: bad_body.to_owned(),
+                },
+            ]);
+            let r_bad = probe_server_connection(&url_bad, Some("tok"));
+            assert!(
+                matches!(
+                    r_bad.status,
+                    ConnectionCheckStatus::NotHeardServer { status: 200, .. }
+                ),
+                "invalid hotwords shape {bad_body} must be rejected as NotHeardServer, got {r_bad:?}"
+            );
+            h_bad.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn probe_classifies_200_body_eof_and_read_timeout_as_unreachable() {
+        // Case 1: /healthz returns 200 OK with Content-Length: 256, then closes stream early.
+        let listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        let h1 = thread::spawn(move || {
+            let (mut stream, _) = listener1.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 256\r\n\r\n{\"status\":",
+            );
+            let _ = stream.flush();
+            // Drop stream without writing the remaining declared bytes.
+        });
+        let r_eof = probe_server_connection_with_timeout(
+            &format!("http://{addr1}"),
+            Some("tok"),
+            Duration::from_secs(2),
+        );
+        assert!(
+            matches!(r_eof.status, ConnectionCheckStatus::Unreachable { .. }),
+            "truncated 200 /healthz stream must be classified as Unreachable, got {r_eof:?}"
+        );
+        h1.join().unwrap();
+
+        // Case 2: /healthz OK, /api/v1/hotwords returns 200 OK headers then stalls past timeout.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let h2 = thread::spawn(move || {
+            // Request 1: valid /healthz.
+            {
+                let (mut s, _) = listener2.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap() == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                let body = r#"{"status":"ok"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+            // Request 2: /api/v1/hotwords sends 200 headers then stalls past probe timeout.
+            {
+                let (mut s, _) = listener2.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap() == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 512\r\n\r\n{\"hotwords\":[",
+                );
+                let _ = s.flush();
+                thread::sleep(Duration::from_millis(600));
+            }
+        });
+        let r_timeout = probe_server_connection_with_timeout(
+            &format!("http://{addr2}"),
+            Some("tok"),
+            Duration::from_millis(250),
+        );
+        assert!(
+            matches!(r_timeout.status, ConnectionCheckStatus::Unreachable { .. }),
+            "200 /api/v1/hotwords body read timeout must be classified as Unreachable, got {r_timeout:?}"
+        );
+        h2.join().unwrap();
     }
 }
