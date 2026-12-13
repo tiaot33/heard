@@ -1,7 +1,8 @@
+use crate::i18n::{IdentifierSetKind, Locale};
 use crate::platform::InstalledApp;
 use heard_recorder::cli::{
     AudioCodec, BlacklistDelta, ConfigPatch, MAX_BLACKLIST_ENTRY_BYTES, MAX_CHUNK_SECS,
-    RecorderConfig, SettingsSaveDelta, WhitelistDelta, credential_fingerprint,
+    MAX_PREROLL_SECS, RecorderConfig, SettingsSaveDelta, WhitelistDelta, credential_fingerprint,
 };
 use heard_recorder::detect::rules::{
     BUILTIN_BLACKLIST_ENTRIES, BUILTIN_MEETING_APPS, BlacklistConfig, BlacklistMatchKind,
@@ -14,6 +15,7 @@ use heard_recorder::runtime::{
 use heard_recorder::uploader::{ConnectionCheckStatus, ServerConnectionReport};
 use std::collections::BTreeSet;
 use std::fmt;
+use std::time::{Duration, Instant};
 
 pub const TRAY_RED_HEX: u32 = 0xdc4437;
 pub const TRAY_AMBER_HEX: u32 = 0xd97706;
@@ -213,27 +215,16 @@ impl SettingsDraft {
         }
     }
 
-    pub fn token_status_label(&self, override_active: bool) -> &'static str {
-        match (self.token_action(), override_active) {
-            (TokenEditAction::SetNew(_), true) => "Auth Token (new token · CLI override active)",
-            (TokenEditAction::SetNew(_), false) => "Auth Token (new token)",
-            (TokenEditAction::ClearExplicitly, true) => {
-                "Auth Token (clearing on save · CLI override active)"
+    pub fn token_status_label(&self, override_active: bool, locale: Locale) -> &'static str {
+        match self.token_action() {
+            TokenEditAction::SetNew(_) => {
+                locale.token_status_label(true, false, self.auth_token_configured, override_active)
             }
-            (TokenEditAction::ClearExplicitly, false) => "Auth Token (clearing on save)",
-            (TokenEditAction::KeepExisting, true) => {
-                if self.auth_token_configured {
-                    "Auth Token (configured · CLI override active)"
-                } else {
-                    "Auth Token (unset on disk · CLI override active)"
-                }
+            TokenEditAction::ClearExplicitly => {
+                locale.token_status_label(false, true, self.auth_token_configured, override_active)
             }
-            (TokenEditAction::KeepExisting, false) => {
-                if self.auth_token_configured {
-                    "Auth Token (configured)"
-                } else {
-                    "Auth Token (unset)"
-                }
+            TokenEditAction::KeepExisting => {
+                locale.token_status_label(false, false, self.auth_token_configured, override_active)
             }
         }
     }
@@ -298,15 +289,17 @@ impl SettingsDraft {
             .count()
     }
 
-    pub fn add_blacklist_identifier(&mut self, raw: &str) -> Result<Option<String>, String> {
+    pub fn add_blacklist_identifier(
+        &mut self,
+        raw: &str,
+        locale: Locale,
+    ) -> Result<Option<String>, String> {
         let norm = normalize_process_identifier(raw);
         if norm.is_empty() {
-            return Err("Enter an app bundle ID or process name (e.g. com.spotify.client)".into());
+            return Err(locale.t().feedback_enter_blacklist_id.to_owned());
         }
         if norm.len() > MAX_BLACKLIST_ENTRY_BYTES {
-            return Err(format!(
-                "Blacklist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
-            ));
+            return Err(locale.fmt_entry_exceeds_max_bytes(false, MAX_BLACKLIST_ENTRY_BYTES));
         }
         let mut set: BTreeSet<String> = self.custom_blacklist.iter().cloned().collect();
         let inserted = set.insert(norm.clone());
@@ -314,9 +307,9 @@ impl SettingsDraft {
         if inserted { Ok(Some(norm)) } else { Ok(None) }
     }
 
-    pub fn add_blacklist_entry(&mut self) -> Result<Option<String>, String> {
+    pub fn add_blacklist_entry(&mut self, locale: Locale) -> Result<Option<String>, String> {
         let raw = self.blacklist_input.clone();
-        let res = self.add_blacklist_identifier(&raw)?;
+        let res = self.add_blacklist_identifier(&raw, locale)?;
         self.blacklist_input.clear();
         Ok(res)
     }
@@ -328,15 +321,17 @@ impl SettingsDraft {
         self.custom_blacklist.len() != before
     }
 
-    pub fn add_whitelist_identifier(&mut self, raw: &str) -> Result<Option<String>, String> {
+    pub fn add_whitelist_identifier(
+        &mut self,
+        raw: &str,
+        locale: Locale,
+    ) -> Result<Option<String>, String> {
         let norm = normalize_process_identifier(raw);
         if norm.is_empty() {
-            return Err("Enter an app bundle ID or process name (e.g. com.hnc.discord)".into());
+            return Err(locale.t().feedback_enter_whitelist_id.to_owned());
         }
         if norm.len() > MAX_BLACKLIST_ENTRY_BYTES {
-            return Err(format!(
-                "Whitelist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
-            ));
+            return Err(locale.fmt_entry_exceeds_max_bytes(true, MAX_BLACKLIST_ENTRY_BYTES));
         }
         let mut set: BTreeSet<String> = self.meeting_whitelist.iter().cloned().collect();
         let inserted = set.insert(norm.clone());
@@ -344,9 +339,9 @@ impl SettingsDraft {
         if inserted { Ok(Some(norm)) } else { Ok(None) }
     }
 
-    pub fn add_whitelist_entry(&mut self) -> Result<Option<String>, String> {
+    pub fn add_whitelist_entry(&mut self, locale: Locale) -> Result<Option<String>, String> {
         let raw = self.whitelist_input.clone();
-        let res = self.add_whitelist_identifier(&raw)?;
+        let res = self.add_whitelist_identifier(&raw, locale)?;
         self.whitelist_input.clear();
         Ok(res)
     }
@@ -363,35 +358,50 @@ impl SettingsDraft {
     pub fn build_save_delta(
         &self,
         baseline: &SettingsBaseline,
+        locale: Locale,
     ) -> Result<SettingsSaveDelta, String> {
         if let Some(ref err) = baseline.load_error {
-            return Err(format!(
-                "Cannot save because config.json failed to load ({err}). Fix or click Reload first."
-            ));
+            return Err(locale.fmt_cannot_save_load_error(err));
         }
 
         let preroll_secs = self
             .preroll_secs
             .trim()
             .parse::<u32>()
-            .map_err(|_| "Pre-roll seconds must be a non-negative integer (0..=60)".to_owned())?;
-        let chunk_secs = self.chunk_secs.trim().parse::<u32>().map_err(|_| {
-            format!("Chunk seconds must be an integer between 1 and {MAX_CHUNK_SECS}")
-        })?;
+            .map_err(|_| locale.t().err_preroll_range.to_owned())?;
+        if preroll_secs > MAX_PREROLL_SECS {
+            return Err(locale.t().err_preroll_range.to_owned());
+        }
+        let chunk_secs = self
+            .chunk_secs
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| locale.fmt_chunk_secs_range(MAX_CHUNK_SECS))?;
+        if chunk_secs == 0 || chunk_secs > MAX_CHUNK_SECS {
+            return Err(locale.fmt_chunk_secs_range(MAX_CHUNK_SECS));
+        }
         let end_grace_secs = self
             .end_grace_secs
             .trim()
             .parse::<f64>()
-            .map_err(|_| "End grace seconds must be a positive number".to_owned())?;
+            .map_err(|_| locale.t().err_end_grace_positive.to_owned())?;
+        if !end_grace_secs.is_finite()
+            || end_grace_secs <= 0.0
+            || Duration::try_from_secs_f64(end_grace_secs)
+                .ok()
+                .and_then(|dur| Instant::now().checked_add(dur))
+                .is_none()
+        {
+            return Err(locale.t().err_end_grace_positive.to_owned());
+        }
         let whitelist_trigger_hold_secs = self
             .whitelist_trigger_hold_secs
             .trim()
             .parse::<u64>()
-            .map_err(|_| {
-                format!(
-                    "Whitelist hold seconds must be an integer (0..={MAX_WHITELIST_TRIGGER_HOLD_SECS})"
-                )
-            })?;
+            .map_err(|_| locale.fmt_whitelist_hold_range(MAX_WHITELIST_TRIGGER_HOLD_SECS))?;
+        if whitelist_trigger_hold_secs > MAX_WHITELIST_TRIGGER_HOLD_SECS {
+            return Err(locale.fmt_whitelist_hold_range(MAX_WHITELIST_TRIGGER_HOLD_SECS));
+        }
 
         let url_trimmed = self.server_url.trim();
         let new_url = if url_trimmed.is_empty() {
@@ -410,10 +420,7 @@ impl SettingsDraft {
         let (auth_token, clear_auth_token) = if clear_server_url {
             match self.token_action() {
                 TokenEditAction::SetNew(_) => {
-                    return Err(
-                        "Cannot set a new auth token while clearing server_url; enter a Server URL or leave Auth Token blank"
-                            .to_owned(),
-                    );
+                    return Err(locale.t().err_new_token_while_clearing_url.to_owned());
                 }
                 TokenEditAction::KeepExisting | TokenEditAction::ClearExplicitly => (None, false),
             }
@@ -466,14 +473,26 @@ impl SettingsDraft {
             meeting_whitelist: baseline.meeting_whitelist.clone(),
             whitelist_trigger_hold_secs: baseline.whitelist_trigger_hold_secs,
         };
-        preview.apply_patch(&patch).map_err(|e| e.to_string())?;
+        preview.apply_patch(&patch).map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("refusing to reuse existing auth_token") {
+                locale.t().err_reuse_token_on_url_change.to_owned()
+            } else {
+                msg
+            }
+        })?;
 
-        let bl =
-            diff_identifier_set(&baseline.custom_blacklist, &self.custom_blacklist, "Blacklist")?;
+        let bl = diff_identifier_set(
+            &baseline.custom_blacklist,
+            &self.custom_blacklist,
+            IdentifierSetKind::Blacklist,
+            locale,
+        )?;
         let bl_dis = diff_identifier_set(
             &baseline.disabled_builtin_blacklist,
             &self.disabled_builtin_blacklist,
-            "Disabled built-in blacklist",
+            IdentifierSetKind::DisabledBuiltinBlacklist,
+            locale,
         )?;
         let use_default_blacklist = (self.use_default_blacklist != baseline.use_default_blacklist)
             .then_some(self.use_default_blacklist);
@@ -481,12 +500,14 @@ impl SettingsDraft {
         let wl = diff_identifier_set(
             &baseline.meeting_whitelist,
             &self.meeting_whitelist,
-            "Whitelist",
+            IdentifierSetKind::Whitelist,
+            locale,
         )?;
         let wl_dis = diff_identifier_set(
             &baseline.disabled_builtin_meeting_apps,
             &self.disabled_builtin_meeting_apps,
-            "Disabled built-in meeting app",
+            IdentifierSetKind::DisabledBuiltinMeetingApp,
+            locale,
         )?;
         let use_builtin_meeting_apps = (self.use_builtin_meeting_apps
             != baseline.use_builtin_meeting_apps)
@@ -552,7 +573,8 @@ struct IdentifierSetDiff {
 fn diff_identifier_set(
     baseline: &[String],
     next: &[String],
-    label: &str,
+    kind: IdentifierSetKind,
+    locale: Locale,
 ) -> Result<IdentifierSetDiff, String> {
     let base_set: BTreeSet<String> = baseline.iter().cloned().collect();
     let next_set: BTreeSet<String> = next
@@ -562,9 +584,7 @@ fn diff_identifier_set(
         .collect();
     for app in &next_set {
         if app.len() > MAX_BLACKLIST_ENTRY_BYTES {
-            return Err(format!(
-                "{label} entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
-            ));
+            return Err(locale.fmt_diff_entry_exceeds_max_bytes(kind, MAX_BLACKLIST_ENTRY_BYTES));
         }
     }
     let added: Vec<String> = next_set.difference(&base_set).cloned().collect();
@@ -805,8 +825,8 @@ impl SettingsFormState {
         }
     }
 
-    pub fn add_blacklist_entry(&mut self) -> Result<Option<String>, String> {
-        let added = self.draft.add_blacklist_entry()?;
+    pub fn add_blacklist_entry(&mut self, locale: Locale) -> Result<Option<String>, String> {
+        let added = self.draft.add_blacklist_entry(locale)?;
         if let Some(ref app) = added {
             self.record_bl_custom_added(app);
         }
@@ -845,8 +865,8 @@ impl SettingsFormState {
         }
     }
 
-    pub fn add_whitelist_entry(&mut self) -> Result<Option<String>, String> {
-        let added = self.draft.add_whitelist_entry()?;
+    pub fn add_whitelist_entry(&mut self, locale: Locale) -> Result<Option<String>, String> {
+        let added = self.draft.add_whitelist_entry(locale)?;
         if let Some(ref app) = added {
             self.record_wl_custom_added(app);
         }
@@ -887,8 +907,12 @@ impl SettingsFormState {
 
     /// One-click picker action: adds `raw_id` to meeting detection (and clears exact conflicting
     /// exclusion rules so the app can actually trigger auto-recording).
-    pub fn pick_add_to_meeting_whitelist(&mut self, raw_id: &str) -> Result<String, String> {
-        self.pick_add_to_meeting_whitelist_with_candidates(raw_id, &[])
+    pub fn pick_add_to_meeting_whitelist(
+        &mut self,
+        raw_id: &str,
+        locale: Locale,
+    ) -> Result<String, String> {
+        self.pick_add_to_meeting_whitelist_with_candidates(raw_id, &[], locale)
     }
 
     /// Atomic one-click picker action that evaluates all candidate identifiers (e.g. Windows MSIX
@@ -898,15 +922,14 @@ impl SettingsFormState {
         &mut self,
         raw_id: &str,
         match_identifiers: &[String],
+        locale: Locale,
     ) -> Result<String, String> {
         let norm = normalize_process_identifier(raw_id);
         if norm.is_empty() {
-            return Err("Invalid empty app identifier".to_owned());
+            return Err(locale.t().feedback_invalid_empty_app_id.to_owned());
         }
         if norm.len() > MAX_BLACKLIST_ENTRY_BYTES {
-            return Err(format!(
-                "Whitelist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
-            ));
+            return Err(locale.fmt_entry_exceeds_max_bytes(true, MAX_BLACKLIST_ENTRY_BYTES));
         }
 
         let candidates = normalized_candidates(&norm, match_identifiers);
@@ -944,13 +967,8 @@ impl SettingsFormState {
             }
         }
         if let Some((kind, blocking_rule)) = blocking {
-            let kind_label = match kind {
-                BlacklistMatchKind::Custom => "custom exclusion",
-                BlacklistMatchKind::BuiltIn => "built-in exclusion",
-            };
-            return Err(format!(
-                "'{norm}' is still blocked by {kind_label} rule '{blocking_rule}'; remove or disable '{blocking_rule}' in Exclusion Blacklist first"
-            ));
+            let is_custom = matches!(kind, BlacklistMatchKind::Custom);
+            return Err(locale.fmt_picker_blocked_by_exclusion(&norm, is_custom, &blocking_rule));
         }
 
         // Conflict checks passed — now apply the exact exclusion overrides atomically.
@@ -968,13 +986,9 @@ impl SettingsFormState {
             let key = builtin_id.as_str();
             if self.draft.disabled_builtin_meeting_apps.iter().any(|k| k == key) {
                 self.toggle_builtin_meeting_app(key);
-                return Ok(format!(
-                    "Re-enabled built-in meeting rule '{key}' (click Save to persist)"
-                ));
+                return Ok(locale.fmt_picker_reenabled_builtin_meeting(key));
             }
-            return Ok(format!(
-                "'{norm}' is already covered by built-in meeting rule '{key}'"
-            ));
+            return Ok(locale.fmt_picker_already_covered_builtin_meeting(&norm, key));
         }
 
         let detector_cfg = self.draft.to_detector_config(tentative_bl);
@@ -982,33 +996,31 @@ impl SettingsFormState {
             .iter()
             .find_map(|cand| detector_cfg.match_custom_whitelist_identifier(cand))
         {
-            return Ok(format!(
-                "'{norm}' is already covered by custom meeting whitelist rule '{covering}'"
-            ));
+            return Ok(locale.fmt_picker_already_covered_custom_whitelist(&norm, &covering));
         }
 
-        match self.draft.add_whitelist_identifier(&norm)? {
+        match self.draft.add_whitelist_identifier(&norm, locale)? {
             Some(added) => {
                 self.record_wl_custom_added(&added);
-                Ok(format!(
-                    "Added '{added}' to meeting whitelist (click Save to persist)"
-                ))
+                Ok(locale.fmt_added_to_whitelist(&added))
             }
-            None => Ok(format!("'{norm}' is already in custom meeting whitelist")),
+            None => Ok(locale.fmt_picker_already_in_custom_whitelist(&norm)),
         }
     }
 
     /// One-click picker action: adds `raw_id` to the exclusion blacklist (and removes it from
     /// custom meeting whitelist so rules do not conflict).
-    pub fn pick_add_to_exclusion_blacklist(&mut self, raw_id: &str) -> Result<String, String> {
+    pub fn pick_add_to_exclusion_blacklist(
+        &mut self,
+        raw_id: &str,
+        locale: Locale,
+    ) -> Result<String, String> {
         let norm = normalize_process_identifier(raw_id);
         if norm.is_empty() {
-            return Err("Invalid empty app identifier".to_owned());
+            return Err(locale.t().feedback_invalid_empty_app_id.to_owned());
         }
         if norm.len() > MAX_BLACKLIST_ENTRY_BYTES {
-            return Err(format!(
-                "Blacklist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
-            ));
+            return Err(locale.fmt_entry_exceeds_max_bytes(false, MAX_BLACKLIST_ENTRY_BYTES));
         }
 
         let _ = self.remove_whitelist_entry(&norm);
@@ -1018,26 +1030,22 @@ impl SettingsFormState {
         {
             if !self.draft.is_builtin_blacklist_enabled(&norm) {
                 self.toggle_builtin_blacklist_app(&norm);
-                return Ok(format!(
-                    "Re-enabled built-in exclusion for '{norm}' (click Save to persist)"
-                ));
+                return Ok(locale.fmt_picker_reenabled_builtin_exclusion(&norm));
             }
-            return Ok(format!("'{norm}' is already in built-in exclusion list"));
+            return Ok(locale.fmt_picker_already_in_builtin_exclusion(&norm));
         }
 
-        match self.draft.add_blacklist_identifier(&norm)? {
+        match self.draft.add_blacklist_identifier(&norm, locale)? {
             Some(added) => {
                 self.record_bl_custom_added(&added);
-                Ok(format!(
-                    "Added '{added}' to exclusion blacklist (click Save to persist)"
-                ))
+                Ok(locale.fmt_added_to_blacklist(&added))
             }
-            None => Ok(format!("'{norm}' is already in custom exclusion blacklist")),
+            None => Ok(locale.fmt_picker_already_in_custom_blacklist(&norm)),
         }
     }
 
-    pub fn begin_save(&mut self) -> Result<(u64, SettingsSaveDelta), String> {
-        let delta = self.draft.build_save_delta(&self.baseline)?;
+    pub fn begin_save(&mut self, locale: Locale) -> Result<(u64, SettingsSaveDelta), String> {
+        let delta = self.draft.build_save_delta(&self.baseline, locale)?;
         self.next_save_seq = self.next_save_seq.wrapping_add(1);
         let seq = self.next_save_seq;
         self.pending_saves.push(PendingSave {
@@ -1170,13 +1178,14 @@ pub enum AppRuleMembership {
 }
 
 impl AppRuleMembership {
-    pub fn badge_label(self) -> &'static str {
+    pub fn badge_label(self, locale: Locale) -> &'static str {
+        let t = locale.t();
         match self {
-            Self::MeetingBuiltIn => "Built-in Meeting",
-            Self::MeetingCustom => "Custom Meeting",
-            Self::ExcludedBuiltIn => "Built-in Excluded",
-            Self::ExcludedCustom => "Custom Excluded",
-            Self::None => "Normal",
+            Self::MeetingBuiltIn => t.badge_builtin_meeting,
+            Self::MeetingCustom => t.badge_custom_meeting,
+            Self::ExcludedBuiltIn => t.badge_builtin_excluded,
+            Self::ExcludedCustom => t.badge_custom_excluded,
+            Self::None => t.badge_normal,
         }
     }
 
@@ -1248,14 +1257,9 @@ pub fn active_audio_app_rule_membership(
     app_rule_membership_for_candidates(&candidates, draft)
 }
 
-pub fn format_active_audio_row_title(app: &ActiveAudioAppSnapshot) -> String {
+pub fn format_active_audio_row_title(app: &ActiveAudioAppSnapshot, locale: Locale) -> String {
     let display = truncate_display_text(&app.app_name, 28);
-    let io_tag = match (app.is_output_active, app.is_input_active) {
-        (true, true) => "OUT · MIC",
-        (true, false) => "OUT",
-        (false, true) => "MIC",
-        (false, false) => "ACTIVE",
-    };
+    let io_tag = locale.active_audio_io_tag(app.is_output_active, app.is_input_active);
     format!("{display}  [{io_tag}]")
 }
 
@@ -1377,31 +1381,31 @@ pub struct ConnectionTestDisplay {
 }
 
 impl ConnectionTestDisplay {
-    pub fn from_report(report: &ServerConnectionReport) -> Self {
+    pub fn from_report(report: &ServerConnectionReport, locale: Locale) -> Self {
         match &report.status {
             ConnectionCheckStatus::Connected { latency_ms } => Self {
                 tone: ConnectionTestTone::Success,
-                message: format!("Connected ({latency_ms}ms)"),
+                message: locale.fmt_conn_connected(*latency_ms),
             },
             ConnectionCheckStatus::AuthFailed { status } => Self {
                 tone: ConnectionTestTone::Error,
-                message: format!("Auth failed ({status}): check Auth Token"),
+                message: locale.fmt_conn_auth_failed(*status),
             },
             ConnectionCheckStatus::NotHeardServer { status, detail } => Self {
                 tone: ConnectionTestTone::Error,
                 message: if (500..600).contains(status) {
-                    format!("Server error ({status}): {detail}")
+                    locale.fmt_conn_server_error(*status, detail)
                 } else {
-                    format!("Not a Heard server ({status}): {detail}")
+                    locale.fmt_conn_not_heard_server(*status, detail)
                 },
             },
             ConnectionCheckStatus::Unreachable { detail } => Self {
                 tone: ConnectionTestTone::Error,
-                message: format!("Unreachable: {detail}"),
+                message: locale.fmt_conn_unreachable(detail),
             },
             ConnectionCheckStatus::InvalidConfig { detail } => Self {
                 tone: ConnectionTestTone::Error,
-                message: format!("Invalid URL: {detail}"),
+                message: locale.fmt_conn_invalid_url(detail),
             },
         }
     }
@@ -1439,6 +1443,12 @@ impl ProbeContext {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConnectionTestOutcome {
+    Testing,
+    Finished(ServerConnectionReport),
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConnectionTestState {
     next_seq: u64,
@@ -1446,12 +1456,28 @@ pub struct ConnectionTestState {
     active_probe_stale: bool,
     active_probe_ctx: Option<ProbeContext>,
     displayed_ctx: Option<ProbeContext>,
-    pub display: Option<ConnectionTestDisplay>,
+    outcome: Option<ConnectionTestOutcome>,
 }
 
 impl ConnectionTestState {
     pub fn is_testing(&self) -> bool {
         self.active_probe_seq.is_some()
+    }
+
+    pub fn has_display(&self) -> bool {
+        self.outcome.is_some()
+    }
+
+    pub fn display_for(&self, locale: Locale) -> Option<ConnectionTestDisplay> {
+        match self.outcome.as_ref()? {
+            ConnectionTestOutcome::Testing => Some(ConnectionTestDisplay {
+                tone: ConnectionTestTone::Neutral,
+                message: locale.t().testing_connection.to_owned(),
+            }),
+            ConnectionTestOutcome::Finished(report) => {
+                Some(ConnectionTestDisplay::from_report(report, locale))
+            }
+        }
     }
 
     pub fn begin(&mut self, ctx: ProbeContext) -> Option<u64> {
@@ -1464,10 +1490,7 @@ impl ConnectionTestState {
         self.active_probe_stale = false;
         self.active_probe_ctx = Some(ctx.clone());
         self.displayed_ctx = Some(ctx);
-        self.display = Some(ConnectionTestDisplay {
-            tone: ConnectionTestTone::Neutral,
-            message: "Testing connection...".to_owned(),
-        });
+        self.outcome = Some(ConnectionTestOutcome::Testing);
         Some(seq)
     }
 
@@ -1476,6 +1499,7 @@ impl ConnectionTestState {
         seq: u64,
         current_ctx: &ProbeContext,
         report: &ServerConnectionReport,
+        locale: Locale,
     ) -> Option<ConnectionTestDisplay> {
         if self.active_probe_seq != Some(seq) {
             return None;
@@ -1486,9 +1510,9 @@ impl ConnectionTestState {
         if was_stale || probe_ctx.as_ref() != Some(current_ctx) {
             return None;
         }
-        let display = ConnectionTestDisplay::from_report(report);
+        let display = ConnectionTestDisplay::from_report(report, locale);
         self.displayed_ctx = Some(current_ctx.clone());
-        self.display = Some(display.clone());
+        self.outcome = Some(ConnectionTestOutcome::Finished(report.clone()));
         Some(display)
     }
 
@@ -1497,7 +1521,7 @@ impl ConnectionTestState {
     /// the in-flight background probe finishes so overlapping probes are never spawned.
     /// Returns `true` if a visible or non-stale probe was cleared.
     pub fn invalidate(&mut self) -> bool {
-        let had_display = self.display.take().is_some();
+        let had_display = self.outcome.take().is_some();
         self.displayed_ctx = None;
         let had_valid_active = self.active_probe_seq.is_some() && !self.active_probe_stale;
         if self.active_probe_seq.is_some() {
@@ -1514,7 +1538,7 @@ impl ConnectionTestState {
             && !self.active_probe_stale
             && self.active_probe_ctx.as_ref() != Some(current_ctx);
         let display_mismatch =
-            self.display.is_some() && self.displayed_ctx.as_ref() != Some(current_ctx);
+            self.outcome.is_some() && self.displayed_ctx.as_ref() != Some(current_ctx);
         if active_mismatch || display_mismatch {
             self.invalidate()
         } else {
@@ -1571,6 +1595,7 @@ pub enum StatusTone {
 /// Used inside `computed(...)` so unchanged ticks never trigger reactive `effect` cleanup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayRenderKey {
+    pub locale: Locale,
     pub state: String,
     pub active_meeting_app: Option<String>,
     pub elapsed_whole_secs: Option<u64>,
@@ -1590,6 +1615,7 @@ impl TrayRenderKey {
         settings_open: bool,
         tray_error: Option<&str>,
         is_windows: bool,
+        locale: Locale,
     ) -> Self {
         let is_recording = matches!(status.state.as_str(), "recording" | "recovering_tap");
         let elapsed_whole_secs = if is_recording && !is_windows {
@@ -1605,6 +1631,7 @@ impl TrayRenderKey {
             None
         };
         Self {
+            locale,
             state: status.state.clone(),
             active_meeting_app: status.active_meeting_app.clone(),
             elapsed_whole_secs,
@@ -1614,7 +1641,8 @@ impl TrayRenderKey {
             auto_detect: status.auto_detect,
             web_console_available: validated_web_console_url_for_status(status).is_some(),
             settings_open,
-            primary_alert_title: primary_alert(&status.alerts).map(|a| a.title.clone()),
+            primary_alert_title: primary_alert(&status.alerts)
+                .map(|a| localized_alert_display(a, locale).0),
             tray_error: tray_error.map(truncate_tray_error),
         }
     }
@@ -1665,120 +1693,126 @@ pub fn primary_alert(alerts: &[PlatformAlert]) -> Option<&PlatformAlert> {
         .or_else(|| alerts.first())
 }
 
+/// Returns `(localized_title, localized_message)` for a recorder platform alert while keeping
+/// raw low-level system/driver diagnostic error text intact for `CaptureWarning`.
+pub fn localized_alert_display(alert: &PlatformAlert, locale: Locale) -> (String, String) {
+    match locale {
+        Locale::En => (alert.title.clone(), alert.message.clone()),
+        Locale::ZhCn => match alert.kind {
+            PlatformAlertKind::WindowsExtremeLoopbackConflict => (
+                "Windows 音频内录冲突".to_owned(),
+                "Windows 进程内录与设备级内录在会议/麦克风活跃期间均持续无声（通常由 AudioCategory_Communications 音频流与蓝牙 HFP 冲突导致）。请改用网页版会议客户端（Chrome/Edge），或改用有线/USB 耳机以采集远端声音。".to_owned(),
+            ),
+            PlatformAlertKind::MacosTapAllZeroWarning => (
+                "系统音频采集持续静音".to_owned(),
+                "本地麦克风正常，但系统音频在多次重建 CoreAudio Process Tap 后仍持续静音。请检查 macOS「系统设置 → 隐私与安全性 → 仅系统音频录音」权限，或检查远端会议音频输出。".to_owned(),
+            ),
+            PlatformAlertKind::CaptureWarning => {
+                let title = match alert.title.as_str() {
+                    "Recording Start Failed" => "开始录音失败".to_owned(),
+                    "Capture Start Failed" => "启动音频采集失败".to_owned(),
+                    "Standby Pre-Roll Unavailable" => "待命预录不可用".to_owned(),
+                    "Auto-Record Promotion Failed" => "自动录音切换失败".to_owned(),
+                    "Auto-Record Failed" => "自动录音失败".to_owned(),
+                    other => other.to_owned(),
+                };
+                (title, alert.message.clone())
+            }
+        },
+    }
+}
+
 impl TrayPresentation {
-    pub fn from_status(status: &RuntimeStatusSnapshot) -> Self {
-        Self::from_status_for_os(status, cfg!(target_os = "windows"), None)
+    pub fn from_status(status: &RuntimeStatusSnapshot, locale: Locale) -> Self {
+        Self::from_status_for_os(status, cfg!(target_os = "windows"), None, locale)
     }
 
     pub fn from_status_for_os(
         status: &RuntimeStatusSnapshot,
         is_windows: bool,
         tray_error: Option<&str>,
+        locale: Locale,
     ) -> Self {
+        let t = locale.t();
         let state = status.state.as_str();
         let is_recording = matches!(state, "recording" | "recovering_tap");
         let is_standby = state == "standby_preroll";
         let is_sealing = state == "sealing";
         let elapsed = format_elapsed_mmss(status.recording_duration_sec);
         let top_alert = primary_alert(&status.alerts);
+        let top_alert_title = top_alert.map(|a| localized_alert_display(a, locale).0);
 
         let title_runs = if is_recording {
             if is_windows {
-                if top_alert.is_some() {
-                    vec![
-                        ("⚠ ".to_owned(), Some(TRAY_AMBER_HEX)),
-                        ("REC".to_owned(), Some(TRAY_RED_HEX)),
-                    ]
-                } else {
-                    vec![("● REC".to_owned(), Some(TRAY_RED_HEX))]
-                }
-            } else if top_alert.is_some() {
-                vec![
-                    ("⚠ ".to_owned(), Some(TRAY_AMBER_HEX)),
-                    ("● ".to_owned(), Some(TRAY_RED_HEX)),
-                    (format!("REC {elapsed}"), None),
-                ]
+                locale.fmt_tray_title_recording_windows(top_alert.is_some())
             } else {
-                vec![
-                    ("● ".to_owned(), Some(TRAY_RED_HEX)),
-                    (format!("REC {elapsed}"), None),
-                ]
+                locale.fmt_tray_title_recording_macos(&elapsed, top_alert.is_some())
             }
         } else if is_sealing {
-            vec![("heard · Sealing".to_owned(), None)]
+            vec![(t.tray_title_sealing.to_owned(), None)]
         } else if top_alert.is_some() {
             vec![
                 ("⚠ ".to_owned(), Some(TRAY_AMBER_HEX)),
                 ("heard".to_owned(), None),
             ]
         } else if is_standby {
-            vec![("heard · Standby".to_owned(), None)]
+            vec![(t.tray_title_standby.to_owned(), None)]
         } else {
             vec![("heard".to_owned(), None)]
         };
 
         let status_menu_label = if is_recording {
-            let rec_prefix = if state == "recovering_tap" {
-                "Recovering"
-            } else {
-                "REC"
-            };
-            match status.active_meeting_app.as_deref() {
-                Some(app) if !app.is_empty() => format!("Status: ● {rec_prefix} {elapsed} · {app}"),
-                _ => format!("Status: ● {rec_prefix} {elapsed}"),
-            }
+            locale.fmt_tray_status_recording(
+                state == "recovering_tap",
+                &elapsed,
+                status.active_meeting_app.as_deref(),
+            )
         } else if is_standby {
-            "Status: Standby (Auto-Detect)".to_owned()
+            t.tray_status_standby.to_owned()
         } else if is_sealing {
-            "Status: Sealing recording...".to_owned()
+            t.tray_status_sealing.to_owned()
         } else {
-            "Status: Idle".to_owned()
+            t.tray_status_idle.to_owned()
         };
 
-        let outbox_menu_label = if status.background_sealing_count > 0 {
-            format!(
-                "Outbox: {} pending · {} failed ({} sealing)",
-                status.outbox_pending, status.outbox_failed, status.background_sealing_count
-            )
-        } else {
-            format!(
-                "Outbox: {} pending · {} failed",
-                status.outbox_pending, status.outbox_failed
-            )
-        };
+        let outbox_menu_label = locale.fmt_tray_outbox(
+            status.outbox_pending,
+            status.outbox_failed,
+            status.background_sealing_count,
+        );
 
-        let alert_menu_label = top_alert.map(|a| format!("⚠ {}", a.title));
+        let alert_menu_label = top_alert_title
+            .as_deref()
+            .map(|title| format!("⚠ {title}"));
         let error_menu_label =
-            tray_error.map(|e| format!("⚠ Last Error: {}", truncate_tray_error(e)));
+            tray_error.map(|e| locale.fmt_tray_last_error(&truncate_tray_error(e)));
 
-        let mut tooltip_parts = vec![format!(
-            "heard — {}",
-            status_menu_label.trim_start_matches("Status: ")
-        )];
+        let mut tooltip_parts = vec![locale.fmt_tray_tooltip_status(&status_menu_label)];
         tooltip_parts.push(outbox_menu_label.clone());
-        if let Some(alert) = top_alert {
-            tooltip_parts.push(format!("Warning: {}", alert.title));
+        if let Some(title) = top_alert_title.as_deref() {
+            tooltip_parts.push(locale.fmt_tray_tooltip_warning(title));
         }
         let tooltip = tooltip_parts.join(" | ");
 
         let (badge_text, badge_tone) = if is_recording {
-            let label = match status.active_meeting_app.as_deref() {
-                Some(app) if !app.is_empty() => format!("● REC {elapsed} · {app}"),
-                _ => format!("● REC {elapsed}"),
-            };
+            let label = locale.fmt_badge_recording(
+                &elapsed,
+                status.active_meeting_app.as_deref(),
+                top_alert.is_some(),
+            );
             if top_alert.is_some() {
-                (format!("⚠ {label}"), StatusTone::Warning)
+                (label, StatusTone::Warning)
             } else {
                 (label, StatusTone::Recording)
             }
         } else if top_alert.is_some() {
-            ("⚠ Attention Needed".to_owned(), StatusTone::Warning)
+            (t.badge_attention_needed.to_owned(), StatusTone::Warning)
         } else if is_standby {
-            ("Standby · Auto-Detect".to_owned(), StatusTone::Standby)
+            (t.badge_standby.to_owned(), StatusTone::Standby)
         } else if is_sealing {
-            ("Sealing...".to_owned(), StatusTone::Standby)
+            (t.badge_sealing.to_owned(), StatusTone::Standby)
         } else {
-            ("Idle".to_owned(), StatusTone::Idle)
+            (t.badge_idle.to_owned(), StatusTone::Idle)
         };
 
         Self {
@@ -1850,7 +1884,7 @@ mod tests {
         draft.retain_uploaded = true;
         assert!(draft.is_dirty(&baseline));
 
-        let delta = draft.build_save_delta(&baseline).unwrap();
+        let delta = draft.build_save_delta(&baseline, Locale::En).unwrap();
         assert_eq!(delta.patch.server_url, None);
         assert!(!delta.patch.clear_server_url);
         assert_eq!(delta.patch.auth_token, None);
@@ -1872,7 +1906,7 @@ mod tests {
 
         // User submits a new token.
         form.edit_auth_token_input("submitted-tok".to_owned());
-        let (seq1, delta1) = form.begin_save().unwrap();
+        let (seq1, delta1) = form.begin_save(Locale::En).unwrap();
         assert_eq!(delta1.patch.auth_token.as_deref(), Some("submitted-tok"));
 
         // Before save_done(seq1) arrives, user edits preroll_secs while CLI revokes token on disk.
@@ -1891,7 +1925,7 @@ mod tests {
         assert!(!form.draft.auth_token_configured);
 
         // Next save only sends preroll_secs=12 and NEVER resurrects submitted-tok.
-        let (_seq2, delta2) = form.begin_save().unwrap();
+        let (_seq2, delta2) = form.begin_save(Locale::En).unwrap();
         assert_eq!(delta2.patch.preroll_secs, Some(12));
         assert_eq!(delta2.patch.auth_token, None);
         assert!(!delta2.patch.clear_auth_token);
@@ -1910,7 +1944,7 @@ mod tests {
 
         // First save changes only chunk_secs=70.
         form.edit_chunk_secs("70".to_owned());
-        let (seq1, _delta1) = form.begin_save().unwrap();
+        let (seq1, _delta1) = form.begin_save(Locale::En).unwrap();
 
         // While save is in flight, CLI clears URL/token, enables retain_uploaded, adds private app,
         // and user edits preroll_secs=15.
@@ -1927,7 +1961,7 @@ mod tests {
 
         // Second save only touches preroll_secs=15; URL stays cleared, retain_uploaded stays true,
         // and CLI's private blacklist entry is preserved.
-        let (_seq2, delta2) = form.begin_save().unwrap();
+        let (_seq2, delta2) = form.begin_save(Locale::En).unwrap();
         assert_eq!(delta2.patch.preroll_secs, Some(15));
         assert_eq!(delta2.patch.server_url, None);
         assert!(!delta2.patch.clear_server_url);
@@ -1948,7 +1982,7 @@ mod tests {
         assert!(!draft.is_dirty(&baseline));
 
         draft.chunk_secs = "75".to_owned();
-        let delta = draft.build_save_delta(&baseline).unwrap();
+        let delta = draft.build_save_delta(&baseline, Locale::En).unwrap();
         assert_eq!(delta.patch.chunk_secs, Some(75));
         assert_eq!(
             delta.patch.end_grace_secs, None,
@@ -1967,7 +2001,7 @@ mod tests {
 
         let mut draft = SettingsDraft::from_config(&persisted);
         draft.retain_uploaded = true;
-        let delta = draft.build_save_delta(&baseline).unwrap();
+        let delta = draft.build_save_delta(&baseline, Locale::En).unwrap();
         assert!(!delta.patch.clear_server_url);
         assert!(!delta.patch.clear_auth_token);
         assert_eq!(delta.patch.auth_token, None);
@@ -1975,7 +2009,7 @@ mod tests {
         let mut token_only = SettingsDraft::from_config(&RecorderConfig::default());
         let empty_base = SettingsBaseline::from_config(&RecorderConfig::default());
         token_only.auth_token_input = "new-staged-token".to_owned();
-        let tok_delta = token_only.build_save_delta(&empty_base).unwrap();
+        let tok_delta = token_only.build_save_delta(&empty_base, Locale::En).unwrap();
         assert!(!tok_delta.patch.clear_server_url);
         assert_eq!(
             tok_delta.patch.auth_token.as_deref(),
@@ -1987,7 +2021,7 @@ mod tests {
     fn load_error_baseline_refuses_save_so_corrupt_config_is_not_overwritten() {
         let (baseline, draft) =
             SettingsBaseline::from_load_result(Err(anyhow::anyhow!("invalid JSON at line 2")));
-        let err = draft.build_save_delta(&baseline).unwrap_err();
+        let err = draft.build_save_delta(&baseline, Locale::En).unwrap_err();
         assert!(err.contains("failed to load"), "unexpected error: {err}");
     }
 
@@ -2006,13 +2040,13 @@ mod tests {
             replace_draft.token_action(),
             TokenEditAction::SetNew("new-token-456".to_owned())
         );
-        let replaced = replace_draft.build_save_delta(&baseline).unwrap();
+        let replaced = replace_draft.build_save_delta(&baseline, Locale::En).unwrap();
         assert_eq!(replaced.patch.auth_token.as_deref(), Some("new-token-456"));
 
         let mut clear_draft = SettingsDraft::from_config(&persisted);
         clear_draft.clear_auth_token = true;
         assert_eq!(clear_draft.token_action(), TokenEditAction::ClearExplicitly);
-        let cleared = clear_draft.build_save_delta(&baseline).unwrap();
+        let cleared = clear_draft.build_save_delta(&baseline, Locale::En).unwrap();
         assert!(cleared.patch.clear_auth_token);
         assert_eq!(cleared.patch.auth_token, None);
     }
@@ -2028,10 +2062,10 @@ mod tests {
 
         let mut draft = SettingsDraft::from_config(&persisted);
         draft.server_url = "https://new.example.com".to_owned();
-        assert!(draft.build_save_delta(&baseline).is_err());
+        assert!(draft.build_save_delta(&baseline, Locale::En).is_err());
 
         draft.clear_auth_token = true;
-        let ok = draft.build_save_delta(&baseline).unwrap();
+        let ok = draft.build_save_delta(&baseline, Locale::En).unwrap();
         assert_eq!(
             ok.patch.server_url.as_deref(),
             Some("https://new.example.com")
@@ -2046,27 +2080,27 @@ mod tests {
 
         let mut bad_url = SettingsDraft::from_config(&persisted);
         bad_url.server_url = "ftp://invalid.host".to_owned();
-        assert!(bad_url.build_save_delta(&baseline).is_err());
+        assert!(bad_url.build_save_delta(&baseline, Locale::En).is_err());
 
         let mut bad_preroll = SettingsDraft::from_config(&persisted);
         bad_preroll.preroll_secs = "999".to_owned();
-        assert!(bad_preroll.build_save_delta(&baseline).is_err());
+        assert!(bad_preroll.build_save_delta(&baseline, Locale::En).is_err());
 
         let mut bad_chunk_zero = SettingsDraft::from_config(&persisted);
         bad_chunk_zero.chunk_secs = "0".to_owned();
-        assert!(bad_chunk_zero.build_save_delta(&baseline).is_err());
+        assert!(bad_chunk_zero.build_save_delta(&baseline, Locale::En).is_err());
 
         let mut bad_chunk_huge = SettingsDraft::from_config(&persisted);
         bad_chunk_huge.chunk_secs = "86400".to_owned();
-        assert!(bad_chunk_huge.build_save_delta(&baseline).is_err());
+        assert!(bad_chunk_huge.build_save_delta(&baseline, Locale::En).is_err());
 
         let mut bad_grace = SettingsDraft::from_config(&persisted);
         bad_grace.end_grace_secs = "-5".to_owned();
-        assert!(bad_grace.build_save_delta(&baseline).is_err());
+        assert!(bad_grace.build_save_delta(&baseline, Locale::En).is_err());
 
         let mut bad_bl = SettingsDraft::from_config(&persisted);
         bad_bl.blacklist_input = "a".repeat(MAX_BLACKLIST_ENTRY_BYTES + 1);
-        assert!(bad_bl.add_blacklist_entry().is_err());
+        assert!(bad_bl.add_blacklist_entry(Locale::En).is_err());
     }
 
     #[test]
@@ -2076,16 +2110,16 @@ mod tests {
 
         draft.blacklist_input = "  Com.Spotify.Client  ".to_owned();
         assert_eq!(
-            draft.add_blacklist_entry().unwrap(),
+            draft.add_blacklist_entry(Locale::En).unwrap(),
             Some("com.spotify.client".to_owned())
         );
         assert!(draft.blacklist_input.is_empty());
 
         draft.blacklist_input = "com.spotify.client".to_owned();
-        assert_eq!(draft.add_blacklist_entry().unwrap(), None);
+        assert_eq!(draft.add_blacklist_entry(Locale::En).unwrap(), None);
 
         draft.blacklist_input = "   ".to_owned();
-        assert!(draft.add_blacklist_entry().is_err());
+        assert!(draft.add_blacklist_entry(Locale::En).is_err());
 
         assert!(draft.remove_blacklist_entry("com.spotify.client"));
         assert!(!draft.remove_blacklist_entry("com.spotify.client"));
@@ -2111,15 +2145,18 @@ mod tests {
         let mut status = sample_status();
         status.state = "recording".to_owned();
         status.recording_duration_sec = 10.10;
-        let k1 = TrayRenderKey::from_state(&status, false, None, false);
+        let k1 = TrayRenderKey::from_state(&status, false, None, false, Locale::En);
 
         status.recording_duration_sec = 10.85;
-        let k2 = TrayRenderKey::from_state(&status, false, None, false);
+        let k2 = TrayRenderKey::from_state(&status, false, None, false, Locale::En);
         assert_eq!(k1, k2, "sub-second ticks should not trigger set_tray");
 
         status.recording_duration_sec = 11.05;
-        let k3 = TrayRenderKey::from_state(&status, false, None, false);
+        let k3 = TrayRenderKey::from_state(&status, false, None, false, Locale::En);
         assert_ne!(k1, k3, "whole-second tick updates macOS menu bar timer");
+
+        let k_zh = TrayRenderKey::from_state(&status, false, None, false, Locale::ZhCn);
+        assert_ne!(k3, k_zh, "locale switch must invalidate TrayRenderKey");
     }
 
     #[test]
@@ -2139,6 +2176,7 @@ mod tests {
             &status,
             false,
             Some("Start failed: mic busy\nstack detail"),
+            Locale::En,
         );
         assert_eq!(pres.badge_tone, StatusTone::Warning);
         assert!(pres.badge_text.starts_with("⚠ ● REC 00:42"));
@@ -2156,7 +2194,7 @@ mod tests {
     #[test]
     fn tray_presentation_formats_idle_standby_recording_and_windows_conflict_alert() {
         let mut status = sample_status();
-        let idle = TrayPresentation::from_status_for_os(&status, false, None);
+        let idle = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
         assert!(!idle.is_recording);
         assert_eq!(idle.title_runs, vec![("heard".to_owned(), None)]);
         assert_eq!(idle.status_menu_label, "Status: Idle");
@@ -2164,7 +2202,7 @@ mod tests {
         assert_eq!(idle.alert_menu_label, None);
 
         status.state = "standby_preroll".to_owned();
-        let standby = TrayPresentation::from_status_for_os(&status, false, None);
+        let standby = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
         assert!(standby.is_standby);
         assert_eq!(
             standby.title_runs,
@@ -2177,7 +2215,7 @@ mod tests {
         status.recording_duration_sec = 75.9;
         status.outbox_pending = 2;
         status.outbox_failed = 1;
-        let rec = TrayPresentation::from_status_for_os(&status, false, None);
+        let rec = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
         assert!(rec.is_recording);
         assert_eq!(
             rec.title_runs,
@@ -2196,7 +2234,7 @@ mod tests {
             message: "Switch to web meeting client".to_owned(),
             silent_secs: Some(6),
         });
-        let alerted = TrayPresentation::from_status_for_os(&status, false, None);
+        let alerted = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
         assert_eq!(
             alerted.alert_menu_label.as_deref(),
             Some("⚠ Windows Audio Loopback Conflict")
@@ -2231,7 +2269,7 @@ mod tests {
         let baseline = SettingsBaseline::from_config(&persisted);
         let mut draft = SettingsDraft::from_config(&persisted);
         draft.server_url = "   ".to_owned();
-        let delta = draft.build_save_delta(&baseline).unwrap();
+        let delta = draft.build_save_delta(&baseline, Locale::En).unwrap();
         assert!(delta.patch.clear_server_url);
         assert_eq!(delta.patch.server_url, None);
     }
@@ -2242,7 +2280,7 @@ mod tests {
         status.state = "recovering_tap".to_owned();
         status.active_meeting_app = Some("feishu".to_owned());
         status.recording_duration_sec = 42.0;
-        let recovering = TrayPresentation::from_status_for_os(&status, false, None);
+        let recovering = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
         assert!(recovering.is_recording);
         assert_eq!(
             recovering.status_menu_label,
@@ -2252,7 +2290,7 @@ mod tests {
         status.state = "sealing".to_owned();
         status.background_sealing_count = 1;
         status.outbox_pending = 3;
-        let sealing = TrayPresentation::from_status_for_os(&status, false, None);
+        let sealing = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
         assert!(sealing.is_sealing);
         assert_eq!(
             sealing.title_runs,
@@ -2284,9 +2322,9 @@ mod tests {
         form.edit_retain_uploaded(true);
         form.edit_chunk_secs("45".to_owned());
         form.edit_blacklist_input("com.spotify.client".to_owned());
-        form.add_blacklist_entry().unwrap();
+        form.add_blacklist_entry(Locale::En).unwrap();
 
-        let (seq1, delta) = form.begin_save().unwrap();
+        let (seq1, delta) = form.begin_save(Locale::En).unwrap();
         let saved_snap = runtime.apply_settings_delta(delta).unwrap();
         form.apply_save_done(seq1, RecorderConfig::load(&dir));
         assert_eq!(saved_snap.audio_codec, AudioCodec::OggOpus);
@@ -2304,7 +2342,7 @@ mod tests {
         assert_eq!(reopened.draft.custom_blacklist, vec!["com.spotify.client"]);
 
         reopened.edit_chunk_secs("60".to_owned());
-        let (_seq2, delta2) = reopened.begin_save().unwrap();
+        let (_seq2, delta2) = reopened.begin_save(Locale::En).unwrap();
         runtime.apply_settings_delta(delta2).unwrap();
         let disk_after = RecorderConfig::load(&dir).unwrap();
         assert_eq!(
@@ -2349,7 +2387,8 @@ mod tests {
                 &ServerConnectionReport {
                     normalized_url: Some("https://heard.example.com".to_owned()),
                     status: ConnectionCheckStatus::Connected { latency_ms: 10 },
-                }
+                },
+                Locale::En,
             ),
             None,
             "stale sequence must be ignored"
@@ -2364,52 +2403,72 @@ mod tests {
                     normalized_url: Some("https://heard.example.com".to_owned()),
                     status: ConnectionCheckStatus::Connected { latency_ms: 42 },
                 },
+                Locale::En,
             )
             .expect("matching sequence completes");
         assert!(!state.is_testing());
         assert_eq!(connected.tone, ConnectionTestTone::Success);
         assert_eq!(connected.message, "Connected (42ms)");
+        assert_eq!(
+            state.display_for(Locale::ZhCn).unwrap().message,
+            "已连接（42ms）"
+        );
 
-        let auth_err = ConnectionTestDisplay::from_report(&ServerConnectionReport {
-            normalized_url: Some("https://heard.example.com".to_owned()),
-            status: ConnectionCheckStatus::AuthFailed { status: 401 },
-        });
+        let auth_err = ConnectionTestDisplay::from_report(
+            &ServerConnectionReport {
+                normalized_url: Some("https://heard.example.com".to_owned()),
+                status: ConnectionCheckStatus::AuthFailed { status: 401 },
+            },
+            Locale::En,
+        );
         assert_eq!(auth_err.tone, ConnectionTestTone::Error);
         assert_eq!(auth_err.message, "Auth failed (401): check Auth Token");
 
-        let srv_err = ConnectionTestDisplay::from_report(&ServerConnectionReport {
-            normalized_url: Some("https://heard.example.com".to_owned()),
-            status: ConnectionCheckStatus::NotHeardServer {
-                status: 503,
-                detail: "/healthz returned HTTP 503".to_owned(),
+        let srv_err = ConnectionTestDisplay::from_report(
+            &ServerConnectionReport {
+                normalized_url: Some("https://heard.example.com".to_owned()),
+                status: ConnectionCheckStatus::NotHeardServer {
+                    status: 503,
+                    detail: "/healthz returned HTTP 503".to_owned(),
+                },
             },
-        });
+            Locale::En,
+        );
         assert_eq!(srv_err.tone, ConnectionTestTone::Error);
         assert!(srv_err.message.starts_with("Server error (503)"));
 
-        let not_heard = ConnectionTestDisplay::from_report(&ServerConnectionReport {
-            normalized_url: Some("https://heard.example.com".to_owned()),
-            status: ConnectionCheckStatus::NotHeardServer {
-                status: 404,
-                detail: "/healthz returned HTTP 404".to_owned(),
+        let not_heard = ConnectionTestDisplay::from_report(
+            &ServerConnectionReport {
+                normalized_url: Some("https://heard.example.com".to_owned()),
+                status: ConnectionCheckStatus::NotHeardServer {
+                    status: 404,
+                    detail: "/healthz returned HTTP 404".to_owned(),
+                },
             },
-        });
+            Locale::En,
+        );
         assert!(not_heard.message.starts_with("Not a Heard server (404)"));
 
-        let unreach = ConnectionTestDisplay::from_report(&ServerConnectionReport {
-            normalized_url: Some("https://heard.example.com".to_owned()),
-            status: ConnectionCheckStatus::Unreachable {
-                detail: "connection refused".to_owned(),
+        let unreach = ConnectionTestDisplay::from_report(
+            &ServerConnectionReport {
+                normalized_url: Some("https://heard.example.com".to_owned()),
+                status: ConnectionCheckStatus::Unreachable {
+                    detail: "connection refused".to_owned(),
+                },
             },
-        });
+            Locale::En,
+        );
         assert_eq!(unreach.message, "Unreachable: connection refused");
 
-        let invalid = ConnectionTestDisplay::from_report(&ServerConnectionReport {
-            normalized_url: None,
-            status: ConnectionCheckStatus::InvalidConfig {
-                detail: "server_url must start with http:// or https://".to_owned(),
+        let invalid = ConnectionTestDisplay::from_report(
+            &ServerConnectionReport {
+                normalized_url: None,
+                status: ConnectionCheckStatus::InvalidConfig {
+                    detail: "server_url must start with http:// or https://".to_owned(),
+                },
             },
-        });
+            Locale::En,
+        );
         assert!(invalid.message.starts_with("Invalid URL:"));
 
         let seq2 = state
@@ -2421,7 +2480,7 @@ mod tests {
             state.is_testing(),
             "is_testing must stay true while invalidated probe is still in flight"
         );
-        assert!(state.display.is_none());
+        assert!(!state.has_display());
         assert_eq!(
             state.begin(ctx.clone()),
             None,
@@ -2434,7 +2493,8 @@ mod tests {
                 &ServerConnectionReport {
                     normalized_url: Some("https://heard.example.com".to_owned()),
                     status: ConnectionCheckStatus::Connected { latency_ms: 5 },
-                }
+                },
+                Locale::En,
             ),
             None,
             "invalidated in-flight test must ignore late completion"
@@ -2443,7 +2503,7 @@ mod tests {
             !state.is_testing(),
             "in-flight slot releases once invalidated probe completes"
         );
-        assert!(state.display.is_none());
+        assert!(!state.has_display());
 
         // A fresh probe can now start cleanly.
         let seq3 = state
@@ -2457,6 +2517,7 @@ mod tests {
                     normalized_url: Some("https://heard.example.com".to_owned()),
                     status: ConnectionCheckStatus::Connected { latency_ms: 19 },
                 },
+                Locale::En,
             )
             .expect("fresh probe result renders");
         assert_eq!(fresh.message, "Connected (19ms)");
@@ -2489,10 +2550,10 @@ mod tests {
         // Unrelated runtime tick (e.g. outbox count) must NOT invalidate probe B.
         status.outbox_pending = 2;
         assert!(!conn_state.reconcile_context(&ProbeContext::from_state(&form, &status)));
-        assert!(conn_state.display.is_some());
+        assert!(conn_state.has_display());
 
         // While B is in flight, user clicks Save (clearing disk & runtime URL and override).
-        let (save_seq, delta) = form.begin_save().unwrap();
+        let (save_seq, delta) = form.begin_save(Locale::En).unwrap();
         assert!(delta.patch.clear_server_url);
         status.server_configured = false;
         status.server_url = None;
@@ -2504,7 +2565,7 @@ mod tests {
             conn_state.reconcile_context(&ctx_cleared),
             "save/snapshot clearing server_url must invalidate in-flight probe"
         );
-        assert!(conn_state.display.is_none());
+        assert!(!conn_state.has_display());
         assert!(
             conn_state.is_testing(),
             "in-flight guard stays active until probe B completes"
@@ -2519,12 +2580,13 @@ mod tests {
                 normalized_url: Some("http://127.0.0.1:19002".to_owned()),
                 status: ConnectionCheckStatus::Connected { latency_ms: 41 },
             },
+            Locale::En,
         );
         assert_eq!(
             late, None,
             "delayed Connected (41ms) from cleared URL B must be discarded"
         );
-        assert!(conn_state.display.is_none());
+        assert!(!conn_state.has_display());
         assert!(!conn_state.is_testing());
     }
 
@@ -2553,7 +2615,7 @@ mod tests {
             conn_state.reconcile_context(&next_ctx),
             "auth_token_revision bump on same server_url must invalidate in-flight probe"
         );
-        assert!(conn_state.display.is_none());
+        assert!(!conn_state.has_display());
         assert!(
             conn_state.is_testing(),
             "in-flight guard remains held until probe completes"
@@ -2566,13 +2628,14 @@ mod tests {
                 normalized_url: Some("https://heard.example.com".to_owned()),
                 status: ConnectionCheckStatus::Connected { latency_ms: 25 },
             },
+            Locale::En,
         );
         assert_eq!(
             late, None,
             "delayed probe using previous auth_token must be discarded"
         );
         assert!(!conn_state.is_testing());
-        assert!(conn_state.display.is_none());
+        assert!(!conn_state.has_display());
     }
 
     #[test]
@@ -2655,7 +2718,7 @@ mod tests {
 
         form.edit_whitelist_input("com.Example.Meet".to_owned());
         assert_eq!(
-            form.add_whitelist_entry().unwrap().as_deref(),
+            form.add_whitelist_entry(Locale::En).unwrap().as_deref(),
             Some("com.example.meet")
         );
         assert!(!form.toggle_builtin_meeting_app("discord"));
@@ -2663,7 +2726,7 @@ mod tests {
         form.edit_whitelist_trigger_hold_secs("3".to_owned());
         assert!(form.is_dirty());
 
-        let (seq1, delta1) = form.begin_save().unwrap();
+        let (seq1, delta1) = form.begin_save(Locale::En).unwrap();
         assert_eq!(delta1.patch.whitelist_trigger_hold_secs, Some(3));
         assert_eq!(delta1.whitelist.added_apps, vec!["com.example.meet"]);
         assert_eq!(delta1.whitelist.disabled_builtin_added, vec!["discord"]);
@@ -2674,7 +2737,7 @@ mod tests {
 
         // Post-submit edit before save_done arrives must survive reconciliation.
         form.edit_whitelist_input("com.post.submit".to_owned());
-        let _ = form.add_whitelist_entry().unwrap();
+        let _ = form.add_whitelist_entry(Locale::En).unwrap();
         let disk_after_seq1 = RecorderConfig {
             meeting_whitelist: vec!["com.example.meet".to_owned()],
             disabled_builtin_meeting_apps: vec!["discord".to_owned()],
@@ -2705,7 +2768,7 @@ mod tests {
         );
         // Clicking "+ Meeting" on Spotify disables the built-in blacklist override and adds to whitelist.
         let msg = form
-            .pick_add_to_meeting_whitelist("com.spotify.client")
+            .pick_add_to_meeting_whitelist("com.spotify.client", Locale::En)
             .unwrap();
         assert!(msg.contains("com.spotify.client"));
         assert_eq!(
@@ -2720,7 +2783,7 @@ mod tests {
 
         // Clicking "+ Exclude" on Spotify removes it from whitelist and re-enables built-in exclusion.
         let _ = form
-            .pick_add_to_exclusion_blacklist("com.spotify.client")
+            .pick_add_to_exclusion_blacklist("com.spotify.client", Locale::En)
             .unwrap();
         assert_eq!(
             app_rule_membership("com.spotify.client", &form.draft),
@@ -2790,7 +2853,7 @@ mod tests {
 
         // Clicking "+ Meeting" on child ID must NOT silently delete parent rule or claim it will record.
         let err = form
-            .pick_add_to_meeting_whitelist("com.example.suite.meet")
+            .pick_add_to_meeting_whitelist("com.example.suite.meet", Locale::En)
             .unwrap_err();
         assert!(
             err.contains("com.example.suite"),
@@ -2806,7 +2869,7 @@ mod tests {
         // Once the parent rule is removed, child can be added cleanly.
         assert!(form.remove_blacklist_entry("com.example.suite"));
         let msg = form
-            .pick_add_to_meeting_whitelist("com.example.suite.meet")
+            .pick_add_to_meeting_whitelist("com.example.suite.meet", Locale::En)
             .unwrap();
         assert!(msg.contains("com.example.suite.meet"));
         assert_eq!(
@@ -2827,13 +2890,17 @@ mod tests {
             is_input_active: false,
             classification: AudioAppClassification::MeetingBuiltIn,
         };
-        assert_eq!(format_active_audio_row_title(&app), "Discord  [OUT]");
+        assert_eq!(format_active_audio_row_title(&app, Locale::En), "Discord  [OUT]");
+        assert_eq!(format_active_audio_row_title(&app, Locale::ZhCn), "Discord  [输出]");
         app.is_input_active = true;
-        assert_eq!(format_active_audio_row_title(&app), "Discord  [OUT · MIC]");
+        assert_eq!(format_active_audio_row_title(&app, Locale::En), "Discord  [OUT · MIC]");
+        assert_eq!(format_active_audio_row_title(&app, Locale::ZhCn), "Discord  [输出 · 麦]");
         app.is_output_active = false;
-        assert_eq!(format_active_audio_row_title(&app), "Discord  [MIC]");
+        assert_eq!(format_active_audio_row_title(&app, Locale::En), "Discord  [MIC]");
+        assert_eq!(format_active_audio_row_title(&app, Locale::ZhCn), "Discord  [麦]");
         app.is_input_active = false;
-        assert_eq!(format_active_audio_row_title(&app), "Discord  [ACTIVE]");
+        assert_eq!(format_active_audio_row_title(&app, Locale::En), "Discord  [ACTIVE]");
+        assert_eq!(format_active_audio_row_title(&app, Locale::ZhCn), "Discord  [活跃]");
     }
 
     #[test]
@@ -2870,6 +2937,7 @@ mod tests {
             .pick_add_to_meeting_whitelist_with_candidates(
                 &msix_app.identifier,
                 &msix_app.match_identifiers,
+                Locale::En,
             )
             .unwrap_err();
         assert!(
@@ -2893,10 +2961,197 @@ mod tests {
         }));
         let child_before = child_form.draft.clone();
         let err2 = child_form
-            .pick_add_to_meeting_whitelist("com.example.suite.meet")
+            .pick_add_to_meeting_whitelist("com.example.suite.meet", Locale::En)
             .unwrap_err();
         assert!(err2.contains("com.example.suite"));
         assert_eq!(child_form.draft, child_before);
         assert!(!child_form.is_dirty());
+    }
+
+    #[test]
+    fn bilingual_tray_presentation_alerts_badges_and_connection_test_render_zh_cn() {
+        let mut status = sample_status();
+        let idle_zh = TrayPresentation::from_status_for_os(&status, false, None, Locale::ZhCn);
+        assert_eq!(idle_zh.status_menu_label, "状态：空闲");
+        assert_eq!(idle_zh.outbox_menu_label, "待传队列：0 待传 · 0 失败");
+        assert_eq!(idle_zh.badge_text, "空闲");
+
+        status.state = "standby_preroll".to_owned();
+        let standby_zh = TrayPresentation::from_status_for_os(&status, false, None, Locale::ZhCn);
+        assert_eq!(standby_zh.title_runs, vec![("heard · 待命".to_owned(), None)]);
+        assert_eq!(standby_zh.status_menu_label, "状态：待命（自动检测）");
+        assert_eq!(standby_zh.badge_text, "待命 · 自动检测");
+
+        status.state = "recording".to_owned();
+        status.active_meeting_app = Some("zoom".to_owned());
+        status.recording_duration_sec = 75.0;
+        status.outbox_pending = 2;
+        status.outbox_failed = 1;
+        status.background_sealing_count = 1;
+        status.alerts.push(PlatformAlert {
+            kind: PlatformAlertKind::WindowsExtremeLoopbackConflict,
+            title: "Windows Audio Loopback Conflict".to_owned(),
+            message: "raw guidance".to_owned(),
+            silent_secs: Some(6),
+        });
+        let rec_zh = TrayPresentation::from_status_for_os(
+            &status,
+            false,
+            Some("mic busy"),
+            Locale::ZhCn,
+        );
+        assert_eq!(
+            rec_zh.title_runs,
+            vec![
+                ("⚠ ".to_owned(), Some(TRAY_AMBER_HEX)),
+                ("● ".to_owned(), Some(TRAY_RED_HEX)),
+                ("录音 01:15".to_owned(), None),
+            ]
+        );
+        assert_eq!(rec_zh.status_menu_label, "状态：● 录音中 01:15 · zoom");
+        assert_eq!(
+            rec_zh.outbox_menu_label,
+            "待传队列：2 待传 · 1 失败（1 封存中）"
+        );
+        assert_eq!(
+            rec_zh.alert_menu_label.as_deref(),
+            Some("⚠ Windows 音频内录冲突")
+        );
+        assert_eq!(
+            rec_zh.error_menu_label.as_deref(),
+            Some("⚠ 最近错误：mic busy")
+        );
+        assert!(rec_zh.tooltip.contains("警告：Windows 音频内录冲突"));
+        assert_eq!(rec_zh.badge_text, "⚠ ● 录音中 01:15 · zoom");
+
+        // Alert localization preserves raw diagnostic message on CaptureWarning.
+        let cap_alert = PlatformAlert {
+            kind: PlatformAlertKind::CaptureWarning,
+            title: "Recording Start Failed".to_owned(),
+            message: "CoreAudio error -10851".to_owned(),
+            silent_secs: None,
+        };
+        let (cap_title, cap_msg) = localized_alert_display(&cap_alert, Locale::ZhCn);
+        assert_eq!(cap_title, "开始录音失败");
+        assert_eq!(cap_msg, "CoreAudio error -10851");
+
+        // Badge labels & token status labels in zh-CN.
+        assert_eq!(AppRuleMembership::MeetingBuiltIn.badge_label(Locale::ZhCn), "内置会议");
+        assert_eq!(AppRuleMembership::ExcludedCustom.badge_label(Locale::ZhCn), "自定义排除");
+        assert_eq!(AppRuleMembership::None.badge_label(Locale::ZhCn), "普通");
+
+        let draft = SettingsDraft::from_config(&RecorderConfig::default());
+        assert_eq!(draft.token_status_label(false, Locale::ZhCn), "Auth Token（未配置）");
+        assert_eq!(
+            draft.token_status_label(true, Locale::ZhCn),
+            "Auth Token（磁盘未配置 · 已由 CLI 覆盖）"
+        );
+
+        // Connection test display in zh-CN preserves raw network error detail.
+        let auth_zh = ConnectionTestDisplay::from_report(
+            &ServerConnectionReport {
+                normalized_url: Some("https://heard.example.com".to_owned()),
+                status: ConnectionCheckStatus::AuthFailed { status: 401 },
+            },
+            Locale::ZhCn,
+        );
+        assert_eq!(auth_zh.message, "认证失败（401）：请检查 Auth Token");
+        let unreach_zh = ConnectionTestDisplay::from_report(
+            &ServerConnectionReport {
+                normalized_url: Some("https://heard.example.com".to_owned()),
+                status: ConnectionCheckStatus::Unreachable {
+                    detail: "connection refused".to_owned(),
+                },
+            },
+            Locale::ZhCn,
+        );
+        assert_eq!(unreach_zh.message, "无法连接：connection refused");
+
+        // Manual recording active_meeting_app ("manual") displays localized Chinese label.
+        status.active_meeting_app = Some("manual".to_owned());
+        status.alerts.clear();
+        let manual_zh = TrayPresentation::from_status_for_os(&status, false, None, Locale::ZhCn);
+        assert_eq!(manual_zh.status_menu_label, "状态：● 录音中 01:15 · 手动录音");
+        assert_eq!(manual_zh.badge_text, "● 录音中 01:15 · 手动录音");
+    }
+
+    #[test]
+    fn zh_cn_validation_errors_localize_out_of_range_numbers_and_token_reuse() {
+        let persisted = RecorderConfig {
+            server_url: Some("https://old.example.com".to_owned()),
+            auth_token: Some("old-secret".to_owned()),
+            ..RecorderConfig::default()
+        };
+        let baseline = SettingsBaseline::from_config(&persisted);
+
+        let mut bad_preroll = SettingsDraft::from_config(&persisted);
+        bad_preroll.preroll_secs = "90".to_owned();
+        let err = bad_preroll.build_save_delta(&baseline, Locale::ZhCn).unwrap_err();
+        assert!(err.contains("预录时长"), "expected zh-CN preroll error, got: {err}");
+
+        let mut bad_chunk = SettingsDraft::from_config(&persisted);
+        bad_chunk.chunk_secs = "0".to_owned();
+        let err = bad_chunk.build_save_delta(&baseline, Locale::ZhCn).unwrap_err();
+        assert!(err.contains("切片时长"), "expected zh-CN chunk error, got: {err}");
+
+        let mut bad_grace = SettingsDraft::from_config(&persisted);
+        bad_grace.end_grace_secs = "-5".to_owned();
+        let err = bad_grace.build_save_delta(&baseline, Locale::ZhCn).unwrap_err();
+        assert!(err.contains("结束缓冲时长"), "expected zh-CN end grace error, got: {err}");
+
+        let mut bad_hold = SettingsDraft::from_config(&persisted);
+        bad_hold.whitelist_trigger_hold_secs = "99".to_owned();
+        let err = bad_hold.build_save_delta(&baseline, Locale::ZhCn).unwrap_err();
+        assert!(err.contains("白名单触发保持时长"), "expected zh-CN hold error, got: {err}");
+
+        let mut reuse_tok = SettingsDraft::from_config(&persisted);
+        reuse_tok.server_url = "https://new.example.com".to_owned();
+        let err = reuse_tok.build_save_delta(&baseline, Locale::ZhCn).unwrap_err();
+        assert!(
+            err.contains("清除 Token") && !err.contains("--auth-token"),
+            "expected GUI zh-CN token reuse error without CLI flags, got: {err}"
+        );
+    }
+
+    #[test]
+    fn localized_alert_display_covers_all_platform_alert_kinds_and_titles() {
+        let tap_alert = PlatformAlert {
+            kind: PlatformAlertKind::MacosTapAllZeroWarning,
+            title: "System Audio Capture Silent".to_owned(),
+            message: "raw tap msg".to_owned(),
+            silent_secs: None,
+        };
+        let (tap_title, tap_msg) = localized_alert_display(&tap_alert, Locale::ZhCn);
+        assert_eq!(tap_title, "系统音频采集持续静音");
+        assert!(tap_msg.contains("CoreAudio Process Tap"));
+
+        let win_alert = PlatformAlert {
+            kind: PlatformAlertKind::WindowsExtremeLoopbackConflict,
+            title: "Windows Audio Loopback Conflict".to_owned(),
+            message: "raw win msg".to_owned(),
+            silent_secs: Some(6),
+        };
+        let (win_title, win_msg) = localized_alert_display(&win_alert, Locale::ZhCn);
+        assert_eq!(win_title, "Windows 音频内录冲突");
+        assert!(win_msg.contains("AudioCategory_Communications"));
+
+        for (raw_title, expected_zh) in [
+            ("Recording Start Failed", "开始录音失败"),
+            ("Capture Start Failed", "启动音频采集失败"),
+            ("Standby Pre-Roll Unavailable", "待命预录不可用"),
+            ("Auto-Record Promotion Failed", "自动录音切换失败"),
+            ("Auto-Record Failed", "自动录音失败"),
+            ("Custom Unknown Alert", "Custom Unknown Alert"),
+        ] {
+            let alert = PlatformAlert {
+                kind: PlatformAlertKind::CaptureWarning,
+                title: raw_title.to_owned(),
+                message: "raw driver err".to_owned(),
+                silent_secs: None,
+            };
+            let (title, msg) = localized_alert_display(&alert, Locale::ZhCn);
+            assert_eq!(title, expected_zh);
+            assert_eq!(msg, "raw driver err");
+        }
     }
 }

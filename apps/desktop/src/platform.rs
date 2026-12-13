@@ -1,3 +1,4 @@
+use crate::i18n::{Locale, parse_locale_tag, resolve_locale_from_tags};
 use anyhow::{Context, Result};
 use heard_recorder::cli::validate_server_url;
 use heard_recorder::detect::rules::{is_windows_shell_boundary, normalize_process_identifier};
@@ -302,8 +303,8 @@ mod windows_apps {
         }
         let u16_count = (byte_len as usize) / 2;
         let mut wide = Vec::with_capacity(u16_count);
-        for chunk in buf[..u16_count * 2].chunks_exact(2) {
-            let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
+        for &[lo, hi] in buf[..u16_count * 2].as_chunks::<2>().0 {
+            let unit = u16::from_le_bytes([lo, hi]);
             if unit == 0 {
                 break;
             }
@@ -715,6 +716,202 @@ pub fn open_http_url(url: &str) -> std::result::Result<(), String> {
     }
 }
 
+pub fn detect_locale_from_env_vars(
+    lc_all: Option<&str>,
+    lc_messages: Option<&str>,
+    lang: Option<&str>,
+) -> Locale {
+    resolve_locale_from_tags([lc_all, lc_messages, lang].into_iter().flatten())
+}
+
+fn detect_env_locale() -> Locale {
+    let lc_all = std::env::var("LC_ALL").ok();
+    let lc_messages = std::env::var("LC_MESSAGES").ok();
+    let lang = std::env::var("LANG").ok();
+    detect_locale_from_env_vars(lc_all.as_deref(), lc_messages.as_deref(), lang.as_deref())
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_preferred_languages() -> Vec<String> {
+    use std::ffi::{CStr, c_char, c_void};
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFLocaleCopyPreferredLanguages() -> *const c_void;
+        fn CFArrayGetCount(the_array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    struct CfOwned(*const c_void);
+    impl Drop for CfOwned {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was created by `CFLocaleCopyPreferredLanguages` and is owned here.
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    // SAFETY: `CFLocaleCopyPreferredLanguages` returns an owned CFArrayRef of CFStringRef (or null).
+    let arr = CfOwned(unsafe { CFLocaleCopyPreferredLanguages() });
+    if arr.0.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `arr.0` is a valid non-null CFArrayRef.
+    let count = unsafe { CFArrayGetCount(arr.0) }.clamp(0, 16);
+    let mut tags = Vec::with_capacity(count as usize);
+    for idx in 0..count {
+        // SAFETY: `idx` is within `0..count` on valid CFArrayRef `arr.0`.
+        let cf_str = unsafe { CFArrayGetValueAtIndex(arr.0, idx) };
+        if cf_str.is_null() {
+            continue;
+        }
+        let mut buf = [0 as c_char; 128];
+        // SAFETY: `cf_str` is a valid CFStringRef element from `CFLocaleCopyPreferredLanguages`;
+        // `buf` is a writable stack buffer of length `buf.len()`.
+        let ok = unsafe {
+            CFStringGetCString(
+                cf_str,
+                buf.as_mut_ptr(),
+                buf.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        };
+        if ok != 0 {
+            // SAFETY: `CFStringGetCString` guarantees NUL-termination when returning non-zero.
+            if let Ok(s) = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    tags.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    tags
+}
+
+/// Parses a Windows double-NUL-terminated (`REG_MULTI_SZ`) UTF-16 language list into tags.
+pub fn parse_windows_multi_sz_tags(buf: &[u16]) -> Vec<String> {
+    let mut tags = Vec::new();
+    let mut start = 0usize;
+    while start < buf.len() {
+        let Some(rel_end) = buf[start..].iter().position(|&c| c == 0) else {
+            let tail = String::from_utf16_lossy(&buf[start..]).trim().to_owned();
+            if !tail.is_empty() {
+                tags.push(tail);
+            }
+            break;
+        };
+        if rel_end == 0 {
+            break;
+        }
+        let item = String::from_utf16_lossy(&buf[start..start + rel_end])
+            .trim()
+            .to_owned();
+        if !item.is_empty() {
+            tags.push(item);
+        }
+        start += rel_end + 1;
+    }
+    tags
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows_preferred_ui_languages() -> Vec<String> {
+    use windows::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
+    use windows_core::PWSTR;
+
+    const MAX_UI_LANG_BUFFER_UNITS: u32 = 4_096;
+
+    let mut num_languages = 0u32;
+    let mut buf_len = 0u32;
+    // SAFETY: Passing `None` buffer queries required UTF-16 length in `buf_len`.
+    if unsafe {
+        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut num_languages, None, &mut buf_len)
+    }
+    .is_err()
+        || buf_len == 0
+        || buf_len > MAX_UI_LANG_BUFFER_UNITS
+    {
+        return Vec::new();
+    }
+
+    let mut buf = vec![0u16; buf_len as usize];
+    // SAFETY: `buf` has `buf_len` writable UTF-16 units matching the queried size.
+    if unsafe {
+        GetUserPreferredUILanguages(
+            MUI_LANGUAGE_NAME,
+            &mut num_languages,
+            Some(PWSTR(buf.as_mut_ptr())),
+            &mut buf_len,
+        )
+    }
+    .is_err()
+    {
+        return Vec::new();
+    }
+
+    let used = (buf_len as usize).min(buf.len());
+    parse_windows_multi_sz_tags(&buf[..used])
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows_user_locale_name() -> Option<String> {
+    use windows::Win32::Globalization::GetUserDefaultLocaleName;
+
+    let mut buf = [0u16; 128];
+    // SAFETY: `buf` is a valid writable UTF-16 buffer passed to `GetUserDefaultLocaleName`.
+    let len = unsafe { GetUserDefaultLocaleName(&mut buf) };
+    if len <= 1 {
+        return None;
+    }
+    let slice_len = ((len as usize).saturating_sub(1)).min(buf.len());
+    let actual_len = buf[..slice_len]
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(slice_len);
+    let tag = String::from_utf16_lossy(&buf[..actual_len]).trim().to_owned();
+    (!tag.is_empty()).then_some(tag)
+}
+
+/// Detects the OS preferred UI language, falling back to `LC_ALL` / `LC_MESSAGES` / `LANG`.
+pub fn detect_system_locale() -> Locale {
+    #[cfg(target_os = "macos")]
+    {
+        let langs = detect_macos_preferred_languages();
+        if let Some(locale) = langs.iter().find_map(|tag| parse_locale_tag(tag)) {
+            return locale;
+        }
+        detect_env_locale()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let ui_langs = detect_windows_preferred_ui_languages();
+        if let Some(locale) = ui_langs.iter().find_map(|tag| parse_locale_tag(tag)) {
+            return locale;
+        }
+        if let Some(tag) = detect_windows_user_locale_name()
+            && let Some(locale) = parse_locale_tag(&tag)
+        {
+            return locale;
+        }
+        detect_env_locale()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        detect_env_locale()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -996,5 +1193,68 @@ mod tests {
         assert_eq!(discovered[0].display_name, "Valid App");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_locale_from_env_vars_respects_precedence_and_defaults_to_english() {
+        assert_eq!(
+            detect_locale_from_env_vars(Some("zh_CN.UTF-8"), Some("en_US.UTF-8"), Some("en_US")),
+            Locale::ZhCn
+        );
+        assert_eq!(
+            detect_locale_from_env_vars(Some(""), Some("zh_CN.UTF-8"), Some("en_US")),
+            Locale::ZhCn
+        );
+        assert_eq!(
+            detect_locale_from_env_vars(None, None, Some("zh-Hans-CN")),
+            Locale::ZhCn
+        );
+        assert_eq!(
+            detect_locale_from_env_vars(Some("en_US.UTF-8"), Some("zh_CN.UTF-8"), None),
+            Locale::En
+        );
+        assert_eq!(
+            detect_locale_from_env_vars(Some("C"), None, Some("zh_CN.UTF-8")),
+            Locale::En
+        );
+        assert_eq!(
+            detect_locale_from_env_vars(Some("C.UTF-8"), None, Some("zh_CN.UTF-8")),
+            Locale::En
+        );
+        assert_eq!(
+            detect_locale_from_env_vars(Some(".UTF-8"), None, Some("zh_CN.UTF-8")),
+            Locale::ZhCn
+        );
+        assert_eq!(
+            detect_locale_from_env_vars(None, None, Some("ja_JP.UTF-8")),
+            Locale::En
+        );
+        assert_eq!(detect_locale_from_env_vars(None, None, None), Locale::En);
+    }
+
+    #[test]
+    fn parse_windows_multi_sz_tags_splits_double_nul_utf16_list() {
+        let mut buf: Vec<u16> = "zh-Hans-CN\0en-US\0\0".encode_utf16().collect();
+        assert_eq!(
+            parse_windows_multi_sz_tags(&buf),
+            vec!["zh-Hans-CN".to_owned(), "en-US".to_owned()]
+        );
+        assert_eq!(
+            resolve_locale_from_tags(
+                parse_windows_multi_sz_tags(&buf)
+                    .iter()
+                    .map(String::as_str)
+            ),
+            Locale::ZhCn
+        );
+
+        buf = "\0\0".encode_utf16().collect();
+        assert!(parse_windows_multi_sz_tags(&buf).is_empty());
+    }
+
+    #[test]
+    fn detect_system_locale_executes_without_panicking() {
+        let locale = detect_system_locale();
+        assert!(matches!(locale, Locale::ZhCn | Locale::En));
     }
 }

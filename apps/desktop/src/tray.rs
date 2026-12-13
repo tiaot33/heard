@@ -1,3 +1,4 @@
+use crate::i18n::Locale;
 use crate::model::{TrayPresentation, TrayRenderKey, validated_web_console_url_for_status};
 use heard_recorder::runtime::RuntimeStatusSnapshot;
 use nsh_core::color::rgb;
@@ -24,9 +25,11 @@ fn build_live_menu_items(
     is_open: bool,
     tray_error: Option<&str>,
     is_windows: bool,
+    locale: Locale,
     actions: &Rc<TrayActions>,
 ) -> (TrayPresentation, Vec<MenuItem>) {
-    let pres = TrayPresentation::from_status_for_os(status, is_windows, tray_error);
+    let t = locale.t();
+    let pres = TrayPresentation::from_status_for_os(status, is_windows, tray_error, locale);
     let is_rec = pres.is_recording;
     let auto_detect_on = status.auto_detect;
 
@@ -38,7 +41,7 @@ fn build_live_menu_items(
     if let Some(alert_label) = pres.alert_menu_label.clone() {
         let a = Rc::clone(actions);
         items.push(
-            MenuItem::new(format!("{alert_label} — Open Details")).on_select(move || {
+            MenuItem::new(locale.fmt_tray_open_details(&alert_label)).on_select(move || {
                 (a.on_open_alert_details)();
             }),
         );
@@ -47,7 +50,7 @@ fn build_live_menu_items(
     if let Some(err_label) = pres.error_menu_label.clone() {
         let a = Rc::clone(actions);
         items.push(
-            MenuItem::new(format!("{err_label} — Dismiss")).on_select(move || {
+            MenuItem::new(locale.fmt_tray_dismiss_error(&err_label)).on_select(move || {
                 (a.on_dismiss_tray_error)();
             }),
         );
@@ -59,9 +62,9 @@ fn build_live_menu_items(
         let a = Rc::clone(actions);
         items.push(
             MenuItem::new(if is_rec {
-                "Stop Recording"
+                t.tray_stop_recording
             } else {
-                "Start Recording"
+                t.tray_start_recording
             })
             .on_select(move || {
                 (a.on_toggle_recording)(is_rec);
@@ -72,7 +75,7 @@ fn build_live_menu_items(
     if !is_rec {
         let a = Rc::clone(actions);
         items.push(
-            MenuItem::new("Start with Title / Tags...").on_select(move || {
+            MenuItem::new(t.tray_start_with_title_tags).on_select(move || {
                 (a.on_open_quick_start)();
             }),
         );
@@ -83,7 +86,7 @@ fn build_live_menu_items(
     {
         let a = Rc::clone(actions);
         items.push(
-            MenuItem::new("Auto-Detect Meetings")
+            MenuItem::new(t.tray_auto_detect_meetings)
                 .checked(auto_detect_on)
                 .on_select(move || {
                     (a.on_toggle_auto_detect)(!auto_detect_on);
@@ -93,7 +96,7 @@ fn build_live_menu_items(
 
     {
         let a = Rc::clone(actions);
-        items.push(MenuItem::new("Flush Outbox").on_select(move || {
+        items.push(MenuItem::new(t.tray_flush_outbox).on_select(move || {
             (a.on_flush_outbox)();
         }));
     }
@@ -102,7 +105,7 @@ fn build_live_menu_items(
 
     {
         let has_web_console = validated_web_console_url_for_status(status).is_some();
-        let item = MenuItem::new("Open Web Console").disabled(!has_web_console);
+        let item = MenuItem::new(t.tray_open_web_console).disabled(!has_web_console);
         items.push(if has_web_console {
             let a = Rc::clone(actions);
             item.on_select(move || {
@@ -117,9 +120,9 @@ fn build_live_menu_items(
         let a = Rc::clone(actions);
         items.push(
             MenuItem::new(if is_open {
-                "Hide Settings"
+                t.tray_hide_settings
             } else {
-                "Settings..."
+                t.tray_settings
             })
             .on_select(move || {
                 (a.on_toggle_settings)();
@@ -129,7 +132,7 @@ fn build_live_menu_items(
 
     {
         let a = Rc::clone(actions);
-        items.push(MenuItem::new("Quit Heard").on_select(move || {
+        items.push(MenuItem::new(t.tray_quit).on_select(move || {
             (a.on_quit)();
         }));
     }
@@ -139,96 +142,106 @@ fn build_live_menu_items(
 
 /// Mounts the native menu bar / system tray for the current OS.
 ///
-/// - On macOS, `computed(...)` deduplicates `TrayRenderKey` so unchanged sub-second ticks never
-///   re-run the `effect` or trigger `set_tray`'s cleanup callback-table wipe; `nsh-platform-macos`
-///   updates open `NSMenu` instances in place when `tray_key` changes.
+/// - On macOS, `computed(...)` deduplicates `TrayRenderKey` (including `Locale`) so unchanged
+///   sub-second ticks never re-run the `effect` or trigger `set_tray`'s cleanup callback-table
+///   wipe; `nsh-platform-macos` updates open `NSMenu` instances in place when `tray_key` changes.
 /// - On Windows, Win32 `TrackPopupMenuEx` captures a snapshot of `HMENU` command IDs when opened,
 ///   and `nsh` 0.9.0's `set_tray(...)` replaces the entire tray callback table with fresh IDs on
-///   every call (there is no in-place item enable/disable API). Therefore Windows registers a
-///   single immutable `tray.menu` once (reading live state at click time so open-menu IDs never
-///   break across ticks, outbox updates, or `server_url` changes) and opens a fresh live
-///   `popup_menu` on primary click (`on_click`) where `Open Web Console` is dynamically disabled
-///   when `server_url` is unset or invalid.
+///   every call (there is no in-place item enable/disable API). Therefore Windows re-registers its
+///   static right-click `tray.menu` ONLY when `locale_sig` changes (reading live state at click
+///   time so open-menu IDs never break across ticks, outbox updates, or `server_url` changes) and
+///   opens a fresh live `popup_menu` on primary click (`on_click`) rendered in the latest `Locale`.
 pub fn mount_tray(
     status_sig: Signal<RuntimeStatusSnapshot>,
     settings_visible: Signal<bool>,
     last_tray_error: Signal<Option<String>>,
+    locale_sig: Signal<Locale>,
     actions: Rc<TrayActions>,
 ) {
     if os() == Os::Windows {
-        let mut static_items: Vec<MenuItem> = Vec::new();
-        {
-            let a = Rc::clone(&actions);
-            static_items.push(MenuItem::new("Start / Stop Recording").on_select(move || {
-                let is_rec =
-                    TrayPresentation::from_status_for_os(&status_sig.get_untracked(), true, None)
-                        .is_recording;
-                (a.on_toggle_recording)(is_rec);
-            }));
-        }
-        {
-            let a = Rc::clone(&actions);
-            static_items.push(
-                MenuItem::new("Start with Title / Tags...").on_select(move || {
-                    (a.on_open_quick_start)();
-                }),
-            );
-        }
-        static_items.push(MenuItem::separator());
-        {
-            let a = Rc::clone(&actions);
-            static_items.push(
-                MenuItem::new("Toggle Auto-Detect Meetings").on_select(move || {
-                    let current = status_sig.get_untracked().auto_detect;
-                    (a.on_toggle_auto_detect)(!current);
-                }),
-            );
-        }
-        {
-            let a = Rc::clone(&actions);
-            static_items.push(MenuItem::new("Flush Outbox").on_select(move || {
-                (a.on_flush_outbox)();
-            }));
-        }
-        static_items.push(MenuItem::separator());
-        {
-            let a = Rc::clone(&actions);
-            static_items.push(MenuItem::new("Open Web Console").on_select(move || {
-                (a.on_open_web_console)();
-            }));
-        }
-        {
-            let a = Rc::clone(&actions);
-            static_items.push(MenuItem::new("Settings...").on_select(move || {
-                (a.on_toggle_settings)();
-            }));
-        }
-        {
-            let a = Rc::clone(&actions);
-            static_items.push(MenuItem::new("Quit Heard").on_select(move || {
-                (a.on_quit)();
-            }));
-        }
-
-        let actions_click = Rc::clone(&actions);
-        set_tray(
-            tray()
-                .tooltip("Heard — Meeting Recorder")
-                .menu(static_items)
-                .on_click(move |_| {
-                    let status = status_sig.get_untracked();
-                    let is_open = settings_visible.get_untracked();
-                    let tray_err = last_tray_error.get_untracked();
-                    let (_pres, items) = build_live_menu_items(
-                        &status,
-                        is_open,
-                        tray_err.as_deref(),
+        effect(move || {
+            let locale = locale_sig.get();
+            let t = locale.t();
+            let mut static_items: Vec<MenuItem> = Vec::new();
+            {
+                let a = Rc::clone(&actions);
+                static_items.push(MenuItem::new(t.tray_start_stop_recording).on_select(move || {
+                    let is_rec = TrayPresentation::from_status_for_os(
+                        &status_sig.get_untracked(),
                         true,
-                        &actions_click,
-                    );
-                    drop(popup_menu(items));
-                }),
-        );
+                        None,
+                        locale_sig.get_untracked(),
+                    )
+                    .is_recording;
+                    (a.on_toggle_recording)(is_rec);
+                }));
+            }
+            {
+                let a = Rc::clone(&actions);
+                static_items.push(
+                    MenuItem::new(t.tray_start_with_title_tags).on_select(move || {
+                        (a.on_open_quick_start)();
+                    }),
+                );
+            }
+            static_items.push(MenuItem::separator());
+            {
+                let a = Rc::clone(&actions);
+                static_items.push(
+                    MenuItem::new(t.tray_toggle_auto_detect_meetings).on_select(move || {
+                        let current = status_sig.get_untracked().auto_detect;
+                        (a.on_toggle_auto_detect)(!current);
+                    }),
+                );
+            }
+            {
+                let a = Rc::clone(&actions);
+                static_items.push(MenuItem::new(t.tray_flush_outbox).on_select(move || {
+                    (a.on_flush_outbox)();
+                }));
+            }
+            static_items.push(MenuItem::separator());
+            {
+                let a = Rc::clone(&actions);
+                static_items.push(MenuItem::new(t.tray_open_web_console).on_select(move || {
+                    (a.on_open_web_console)();
+                }));
+            }
+            {
+                let a = Rc::clone(&actions);
+                static_items.push(MenuItem::new(t.tray_settings).on_select(move || {
+                    (a.on_toggle_settings)();
+                }));
+            }
+            {
+                let a = Rc::clone(&actions);
+                static_items.push(MenuItem::new(t.tray_quit).on_select(move || {
+                    (a.on_quit)();
+                }));
+            }
+
+            let actions_click = Rc::clone(&actions);
+            set_tray(
+                tray()
+                    .tooltip(t.tray_windows_tooltip)
+                    .menu(static_items)
+                    .on_click(move |_| {
+                        let status = status_sig.get_untracked();
+                        let is_open = settings_visible.get_untracked();
+                        let tray_err = last_tray_error.get_untracked();
+                        let current_locale = locale_sig.get_untracked();
+                        let (_pres, items) = build_live_menu_items(
+                            &status,
+                            is_open,
+                            tray_err.as_deref(),
+                            true,
+                            current_locale,
+                            &actions_click,
+                        );
+                        drop(popup_menu(items));
+                    }),
+            );
+        });
         return;
     }
 
@@ -236,7 +249,8 @@ pub fn mount_tray(
         let status = status_sig.get();
         let is_open = settings_visible.get();
         let tray_err = last_tray_error.get();
-        TrayRenderKey::from_state(&status, is_open, tray_err.as_deref(), false)
+        let locale = locale_sig.get();
+        TrayRenderKey::from_state(&status, is_open, tray_err.as_deref(), false, locale)
     });
 
     effect(move || {
@@ -244,9 +258,10 @@ pub fn mount_tray(
         let status = status_sig.get_untracked();
         let is_open = settings_visible.get_untracked();
         let tray_err = last_tray_error.get_untracked();
+        let locale = locale_sig.get_untracked();
 
         let (pres, items) =
-            build_live_menu_items(&status, is_open, tray_err.as_deref(), false, &actions);
+            build_live_menu_items(&status, is_open, tray_err.as_deref(), false, locale, &actions);
 
         let title_runs: Vec<TrayTitleRun> = pres
             .title_runs
@@ -315,6 +330,7 @@ mod tests {
         let status_sig = signal(base_status());
         let settings_visible = signal(false);
         let last_tray_error = signal(None::<String>);
+        let locale_sig = signal(Locale::En);
 
         on_host_event("status_update", move |val| {
             if let Ok(json_val) = serde_json::to_value(val)
@@ -324,10 +340,19 @@ mod tests {
             }
         });
 
+        on_host_event("set_locale", move |val| {
+            if let Some(tag) = val.as_str()
+                && let Some(locale) = crate::i18n::parse_locale_tag(tag)
+            {
+                locale_sig.set(locale);
+            }
+        });
+
         mount_tray(
             status_sig,
             settings_visible,
             last_tray_error,
+            locale_sig,
             Rc::new(TrayActions {
                 on_toggle_recording: Box::new(move |is_rec| {
                     saw_recording.store(is_rec, Ordering::Release);
@@ -713,5 +738,83 @@ mod tests {
             quit_called.load(Ordering::Acquire),
             "original Windows Quit ID must stay valid after server_url changes"
         );
+    }
+
+    #[test]
+    fn macos_and_windows_trays_update_labels_immediately_when_locale_changes() {
+        let stop_called = Arc::new(AtomicBool::new(false));
+        let quit_called = Arc::new(AtomicBool::new(false));
+        let saw_recording = Arc::new(AtomicBool::new(false));
+        let web_console_called = Arc::new(AtomicBool::new(false));
+        TEST_HOOKS.with(|s| {
+            *s.borrow_mut() = Some(TestHooks {
+                stop_called: Arc::clone(&stop_called),
+                quit_called: Arc::clone(&quit_called),
+                saw_recording: Arc::clone(&saw_recording),
+                web_console_called: Arc::clone(&web_console_called),
+            })
+        });
+
+        // 1. macOS: switching Locale::En -> Locale::ZhCn rebuilds tray menu in Chinese.
+        let mut mac_core = Core::new(ApproxTextEngine, Size::new(Points(800.0), Points(600.0)));
+        mac_core.set_environment(Environment {
+            os: Os::MacOs,
+            ..Default::default()
+        });
+        mac_core.mount_root(&Root::of::<TrayTestRoot>());
+        let _ = mac_core.commit();
+
+        mac_core.host_event("set_locale", &nsh_core::JsonValue::String("zh-CN".to_owned()));
+        let zh_trays = extract_set_tray_menus(mac_core.commit());
+        let (_, zh_items) = zh_trays
+            .last()
+            .expect("macOS tray must refresh immediately on locale switch");
+        assert!(zh_items.iter().any(|(l, _, _)| l == "开始录音"));
+        assert!(zh_items.iter().any(|(l, _, _)| l == "设置…"));
+        let zh_quit_id = zh_items
+            .iter()
+            .find(|(l, _, _)| l == "退出 Heard")
+            .map(|(_, id, _)| *id)
+            .expect("Chinese Quit Heard item present");
+        assert!(dispatch_menu_id(&mut mac_core, zh_quit_id));
+        assert!(quit_called.load(Ordering::Acquire));
+
+        // 2. Windows: switching Locale re-registers static right-click menu ONCE and live popup uses zh-CN.
+        quit_called.store(false, Ordering::Release);
+        let mut win_core = Core::new(ApproxTextEngine, Size::new(Points(800.0), Points(600.0)));
+        win_core.set_environment(Environment {
+            os: Os::Windows,
+            ..Default::default()
+        });
+        win_core.mount_root(&Root::of::<TrayTestRoot>());
+        let _ = win_core.commit();
+
+        win_core.host_event("set_locale", &nsh_core::JsonValue::String("zh-CN".to_owned()));
+        let win_zh_trays = extract_set_tray_menus(win_core.commit());
+        assert_eq!(
+            win_zh_trays.len(),
+            1,
+            "Windows tray must re-register static menu once on locale change"
+        );
+        let (zh_click_id, win_zh_items) = &win_zh_trays[0];
+        assert!(win_zh_items.iter().any(|(l, _, _)| l == "开始 / 停止录音"));
+        assert!(win_zh_items.iter().any(|(l, _, _)| l == "退出 Heard"));
+
+        // Subsequent status ticks STILL must not rebuild Windows SetTray!
+        let mut snap = base_status();
+        snap.state = "recording".to_owned();
+        snap.recording_duration_sec = 12.0;
+        push_status(&mut win_core, &snap);
+        assert!(
+            extract_set_tray_menus(win_core.commit()).is_empty(),
+            "Windows tray must not rebuild on status ticks after locale switch"
+        );
+
+        // Primary click opens live popup menu in Chinese!
+        assert!(dispatch_menu_id(&mut win_core, *zh_click_id));
+        let popups = extract_popup_menus(win_core.commit());
+        let popup_items = popups.last().expect("Windows live popup emitted");
+        assert!(popup_items.iter().any(|(l, _, _)| l == "停止录音"));
+        assert!(popup_items.iter().any(|(l, _, _)| l == "退出 Heard"));
     }
 }
