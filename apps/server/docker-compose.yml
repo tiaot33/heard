@@ -9,6 +9,8 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
+      # Put config.yaml inside ./data/config.yaml (copy from config.example.yaml, chmod 600);
+      # heard auto-discovers /data/config.yaml when --config / HEARD_CONFIG is not set.
       - ./data:/data
       # Optional Anker lark-cli mount (the default alpine image does not bundle lark-cli;
       # host binary must be musl/static-compatible, otherwise run heard directly on the host.
@@ -16,38 +18,60 @@ services:
       # - /usr/local/bin/lark-cli:/usr/local/bin/lark-cli:ro
       # - /srv/heard-lark-home:/lark-home
     environment:
-      - HEARD_AUTH_TOKEN=${HEARD_AUTH_TOKEN:?HEARD_AUTH_TOKEN is required}
-      - HEARD_LISTEN_ADDR=0.0.0.0:8080
-      - HEARD_DATA_DIR=/data
-      # Optional inbox / upload tuning:
+      # Pass HEARD_AUTH_TOKEN from host env when using pure-Env mode; leave unset when
+      # server.auth_token is configured in ./data/config.yaml (empty env does not override YAML).
+      - HEARD_AUTH_TOKEN=${HEARD_AUTH_TOKEN:-}
+      # Optional explicit config file path (defaults to <data-dir>/config.yaml if present):
+      # - HEARD_CONFIG=/data/config.yaml
+      # Container defaults (0.0.0.0:8080 and /data) are set via HEARD_DEFAULT_* in Dockerfile
+      # so /data/config.yaml can override them cleanly. Uncomment below to force Env overrides:
+      # - HEARD_LISTEN_ADDR=0.0.0.0:8080
+      # - HEARD_DATA_DIR=/data
+      # Optional inbox / upload tuning (overrides config.yaml):
       # - HEARD_INBOX_DIR=/data/inbox
       # - HEARD_INBOX_POLL_INTERVAL=2s
       # - HEARD_MAX_UPLOAD_BYTES=536870912
-      # Optional cloud ASR (set HEARD_ASR_PROVIDER to openai_compat or deepgram to enable pipeline; API_KEY must be non-empty when enabled):
+      # Optional cloud ASR (set HEARD_ASR_PROVIDER to openai_compat or deepgram to enable pipeline):
       # - HEARD_ASR_PROVIDER=openai_compat
       # - HEARD_ASR_BASE_URL=https://api.openai.com/v1
       # - HEARD_ASR_API_KEY=your-asr-api-key
       # - HEARD_ASR_MODEL=whisper-1
       # - HEARD_ASR_LANGUAGE=zh
-      # Optional cloud Embedding (for semantic vector search; API_KEY must be non-empty when enabled):
+      # Optional cloud Embedding (for semantic vector search):
       # - HEARD_EMBEDDING_BASE_URL=https://api.openai.com/v1
       # - HEARD_EMBEDDING_API_KEY=your-embedding-api-key
       # - HEARD_EMBEDDING_MODEL=text-embedding-3-small
-      # Optional cloud LLM (for summaries, action items, speaker name drafts; API_KEY must be non-empty when enabled):
+      # Optional cloud LLM (for summaries, action items, speaker name drafts):
       # - HEARD_LLM_BASE_URL=https://api.openai.com/v1
       # - HEARD_LLM_API_KEY=your-llm-api-key
       # - HEARD_LLM_MODEL=gpt-4o-mini
+      # Optional LLM sparse transcript typo correction (inherits HEARD_LLM_* unless overridden):
+      # - HEARD_CORRECTION_ENABLED=true
+      # - HEARD_LLM_CORRECT_BASE_URL=https://api.openai.com/v1
+      # - HEARD_LLM_CORRECT_API_KEY=your-correct-api-key
+      # - HEARD_LLM_CORRECT_MODEL=gpt-4o-mini
+      # - HEARD_CORRECTION_MAX_WINDOW_TOKENS=32000
       # Optional pipeline worker tuning:
       # - HEARD_PIPELINE_WORKERS=1
       # - HEARD_PIPELINE_LEASE_TTL=5m
       # - HEARD_PIPELINE_POLL_INTERVAL=2s
-      # Optional Plaud V2 pull sync (independent poll interval; import token via POST /api/v1/pullsync/plaud/token):
+      # - HEARD_FFMPEG_BIN=ffmpeg
+      # Optional Plaud V2 pull sync (import token via POST /api/v1/pullsync/plaud/token):
       # - HEARD_PLAUD_ENABLED=true
+      # - HEARD_PLAUD_API_BASE=https://platform.plaud.ai/developer/api
+      # - HEARD_PLAUD_READ_API_BASE=
+      # - HEARD_PLAUD_REFRESH_URL=
       # - HEARD_PLAUD_TOKEN_FILE=/data/plaud-tokens.json
+      # - HEARD_PLAUD_CLIENT_ID=
       # - HEARD_PLAUD_POLL_INTERVAL=5m
-      # Optional Anker recording bean pull sync via lark-cli (independent poll interval):
+      # - HEARD_PLAUD_MAX_FILE_BYTES=536870912
+      # Optional Anker recording bean pull sync via lark-cli:
       # - HEARD_ANKER_LARK_ENABLED=true
       # - HEARD_ANKER_LARK_BIN=/usr/local/bin/lark-cli
+      # - HEARD_ANKER_LARK_PROFILE=
+      # - HEARD_ANKER_LARK_OWNER_IDS=me
       # - HEARD_ANKER_LARK_FILTER_MODE=anker
       # - HEARD_ANKER_LARK_POLL_INTERVAL=5m
+      # - HEARD_ANKER_LARK_COMMAND_TIMEOUT=30s
+      # - HEARD_ANKER_LARK_MAX_FILE_BYTES=536870912
       # - HOME=/lark-home

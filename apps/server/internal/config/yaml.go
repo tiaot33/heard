@@ -1,0 +1,359 @@
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+)
+
+const maxConfigFileBytes = 1 << 20 // 1 MiB
+
+// Duration parses Go duration strings (e.g. "5m", "30s", "2s", "500ms") from YAML scalars.
+type Duration time.Duration
+
+func (d *Duration) UnmarshalYAML(node *yaml.Node) error {
+	if node == nil {
+		return nil
+	}
+	if node.Kind != yaml.ScalarNode || node.Tag != "!!str" {
+		return fmt.Errorf("line %d: duration must be a string (e.g. \"5m\", \"30s\")", node.Line)
+	}
+	raw := strings.TrimSpace(node.Value)
+	if raw == "" {
+		return fmt.Errorf("line %d: duration must not be empty", node.Line)
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil {
+		return fmt.Errorf("line %d: invalid duration (expected Go duration string like \"5m\" or \"30s\")", node.Line)
+	}
+	if parsed < 0 {
+		return fmt.Errorf("line %d: duration must not be negative", node.Line)
+	}
+	*d = Duration(parsed)
+	return nil
+}
+
+type fileConfig struct {
+	Server     *serverFileConfig     `yaml:"server"`
+	Inbox      *inboxFileConfig      `yaml:"inbox"`
+	ASR        *asrFileConfig        `yaml:"asr"`
+	Embedding  *embeddingFileConfig  `yaml:"embedding"`
+	LLM        *llmFileConfig        `yaml:"llm"`
+	Correction *correctionFileConfig `yaml:"correction"`
+	Pipeline   *pipelineFileConfig   `yaml:"pipeline"`
+	PullSync   *pullSyncFileConfig   `yaml:"pullsync"`
+}
+
+type serverFileConfig struct {
+	ListenAddr     *string `yaml:"listen_addr"`
+	DataDir        *string `yaml:"data_dir"`
+	AuthToken      *string `yaml:"auth_token"`
+	MaxUploadBytes *int64  `yaml:"max_upload_bytes"`
+}
+
+type inboxFileConfig struct {
+	Dir          *string   `yaml:"dir"`
+	PollInterval *Duration `yaml:"poll_interval"`
+}
+
+type asrFileConfig struct {
+	Provider *string `yaml:"provider"`
+	BaseURL  *string `yaml:"base_url"`
+	APIKey   *string `yaml:"api_key"`
+	Model    *string `yaml:"model"`
+	Language *string `yaml:"language"`
+}
+
+type embeddingFileConfig struct {
+	BaseURL *string `yaml:"base_url"`
+	APIKey  *string `yaml:"api_key"`
+	Model   *string `yaml:"model"`
+}
+
+type llmFileConfig struct {
+	BaseURL *string `yaml:"base_url"`
+	APIKey  *string `yaml:"api_key"`
+	Model   *string `yaml:"model"`
+}
+
+type correctionFileConfig struct {
+	Enabled         *bool   `yaml:"enabled"`
+	BaseURL         *string `yaml:"base_url"`
+	APIKey          *string `yaml:"api_key"`
+	Model           *string `yaml:"model"`
+	MaxWindowTokens *int    `yaml:"max_window_tokens"`
+}
+
+type pipelineFileConfig struct {
+	Workers      *int      `yaml:"workers"`
+	LeaseTTL     *Duration `yaml:"lease_ttl"`
+	PollInterval *Duration `yaml:"poll_interval"`
+	FFmpegBin    *string   `yaml:"ffmpeg_bin"`
+}
+
+type pullSyncFileConfig struct {
+	Plaud     *plaudFileConfig     `yaml:"plaud"`
+	AnkerLark *ankerLarkFileConfig `yaml:"anker_lark"`
+}
+
+type plaudFileConfig struct {
+	Enabled      *bool     `yaml:"enabled"`
+	APIBaseURL   *string   `yaml:"api_base"`
+	ReadAPIBase  *string   `yaml:"read_api_base"`
+	RefreshURL   *string   `yaml:"refresh_url"`
+	TokenFile    *string   `yaml:"token_file"`
+	ClientID     *string   `yaml:"client_id"`
+	PollInterval *Duration `yaml:"poll_interval"`
+	MaxFileBytes *int64    `yaml:"max_file_bytes"`
+}
+
+type ankerLarkFileConfig struct {
+	Enabled        *bool     `yaml:"enabled"`
+	Bin            *string   `yaml:"bin"`
+	Profile        *string   `yaml:"profile"`
+	OwnerIDs       *string   `yaml:"owner_ids"`
+	FilterMode     *string   `yaml:"filter_mode"`
+	PollInterval   *Duration `yaml:"poll_interval"`
+	CommandTimeout *Duration `yaml:"command_timeout"`
+	MaxFileBytes   *int64    `yaml:"max_file_bytes"`
+}
+
+func (f *fileConfig) hasSecrets() bool {
+	if f == nil {
+		return false
+	}
+	if f.Server != nil && nonEmptyStringPtr(f.Server.AuthToken) {
+		return true
+	}
+	if f.ASR != nil && nonEmptyStringPtr(f.ASR.APIKey) {
+		return true
+	}
+	if f.Embedding != nil && nonEmptyStringPtr(f.Embedding.APIKey) {
+		return true
+	}
+	if f.LLM != nil && nonEmptyStringPtr(f.LLM.APIKey) {
+		return true
+	}
+	if f.Correction != nil && nonEmptyStringPtr(f.Correction.APIKey) {
+		return true
+	}
+	return false
+}
+
+func nonEmptyStringPtr(p *string) bool {
+	return p != nil && strings.TrimSpace(*p) != ""
+}
+
+func (f *fileConfig) apply(cfg *Config) {
+	if f == nil {
+		return
+	}
+	if s := f.Server; s != nil {
+		applyString(&cfg.ListenAddr, s.ListenAddr)
+		applyString(&cfg.DataDir, s.DataDir)
+		applyString(&cfg.AuthToken, s.AuthToken)
+		applyValue(&cfg.MaxUploadBytes, s.MaxUploadBytes)
+	}
+	if in := f.Inbox; in != nil {
+		applyString(&cfg.InboxDir, in.Dir)
+		applyDuration(&cfg.InboxPollInterval, in.PollInterval)
+	}
+	if a := f.ASR; a != nil {
+		applyString(&cfg.ASRProvider, a.Provider)
+		applyString(&cfg.ASRBaseURL, a.BaseURL)
+		applyString(&cfg.ASRAPIKey, a.APIKey)
+		applyString(&cfg.ASRModel, a.Model)
+		applyString(&cfg.ASRLanguage, a.Language)
+	}
+	if e := f.Embedding; e != nil {
+		applyString(&cfg.EmbeddingBaseURL, e.BaseURL)
+		applyString(&cfg.EmbeddingAPIKey, e.APIKey)
+		applyString(&cfg.EmbeddingModel, e.Model)
+	}
+	if l := f.LLM; l != nil {
+		applyString(&cfg.LLMBaseURL, l.BaseURL)
+		applyString(&cfg.LLMAPIKey, l.APIKey)
+		applyString(&cfg.LLMModel, l.Model)
+	}
+	if c := f.Correction; c != nil {
+		applyValue(&cfg.CorrectionEnabled, c.Enabled)
+		applyString(&cfg.CorrectionBaseURL, c.BaseURL)
+		applyString(&cfg.CorrectionAPIKey, c.APIKey)
+		applyString(&cfg.CorrectionModel, c.Model)
+		applyValue(&cfg.CorrectionMaxWindowTokens, c.MaxWindowTokens)
+	}
+	if p := f.Pipeline; p != nil {
+		applyValue(&cfg.PipelineWorkers, p.Workers)
+		applyDuration(&cfg.PipelineLeaseTTL, p.LeaseTTL)
+		applyDuration(&cfg.PipelinePollInterval, p.PollInterval)
+		applyString(&cfg.FFmpegBin, p.FFmpegBin)
+	}
+	if ps := f.PullSync; ps != nil {
+		if pl := ps.Plaud; pl != nil {
+			applyValue(&cfg.PlaudEnabled, pl.Enabled)
+			applyString(&cfg.PlaudAPIBaseURL, pl.APIBaseURL)
+			applyString(&cfg.PlaudReadAPIBaseURL, pl.ReadAPIBase)
+			applyString(&cfg.PlaudRefreshURL, pl.RefreshURL)
+			applyString(&cfg.PlaudTokenFile, pl.TokenFile)
+			applyString(&cfg.PlaudClientID, pl.ClientID)
+			applyDuration(&cfg.PlaudPollInterval, pl.PollInterval)
+			applyValue(&cfg.PlaudMaxFileBytes, pl.MaxFileBytes)
+		}
+		if al := ps.AnkerLark; al != nil {
+			applyValue(&cfg.AnkerLarkEnabled, al.Enabled)
+			applyString(&cfg.AnkerLarkBin, al.Bin)
+			applyString(&cfg.AnkerLarkProfile, al.Profile)
+			applyString(&cfg.AnkerLarkOwnerIDs, al.OwnerIDs)
+			applyString(&cfg.AnkerLarkFilterMode, al.FilterMode)
+			applyDuration(&cfg.AnkerLarkPollInterval, al.PollInterval)
+			applyDuration(&cfg.AnkerLarkCommandTimeout, al.CommandTimeout)
+			applyValue(&cfg.AnkerLarkMaxFileBytes, al.MaxFileBytes)
+		}
+	}
+}
+
+func applyString(dst, src *string) {
+	if src != nil {
+		*dst = strings.TrimSpace(*src)
+	}
+}
+
+func applyValue[T any](dst, src *T) {
+	if src != nil {
+		*dst = *src
+	}
+}
+
+func applyDuration(dst *time.Duration, src *Duration) {
+	if src != nil {
+		*dst = time.Duration(*src)
+	}
+}
+
+func loadFileConfig(path string) (fileConfig, os.FileMode, error) {
+	lfi, err := os.Lstat(path)
+	if err != nil {
+		return fileConfig{}, 0, fmt.Errorf("stat config file %q: %w", path, err)
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		return fileConfig{}, 0, fmt.Errorf("config file %q must be a regular file, not a symlink", path)
+	}
+	if !lfi.Mode().IsRegular() {
+		return fileConfig{}, 0, fmt.Errorf("config file %q must be a regular file", path)
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return fileConfig{}, 0, fmt.Errorf("open config file %q: %w", path, err)
+	}
+	defer f.Close()
+
+	ffi, err := f.Stat()
+	if err != nil {
+		return fileConfig{}, 0, fmt.Errorf("stat config file %q: %w", path, err)
+	}
+	if !os.SameFile(lfi, ffi) || !ffi.Mode().IsRegular() {
+		return fileConfig{}, 0, fmt.Errorf("config file %q must be a regular file", path)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigFileBytes+1))
+	if err != nil {
+		return fileConfig{}, 0, fmt.Errorf("read config file %q: %w", path, err)
+	}
+	if len(data) > maxConfigFileBytes {
+		return fileConfig{}, 0, fmt.Errorf("config file %q exceeds maximum size of %d bytes", path, maxConfigFileBytes)
+	}
+
+	var fc fileConfig
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&fc); err != nil {
+		if errors.Is(err, io.EOF) {
+			return fileConfig{}, ffi.Mode().Perm(), nil
+		}
+		return fileConfig{}, 0, fmt.Errorf("parse config file %q: %w", path, sanitizeYAMLError(err))
+	}
+
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return fileConfig{}, 0, fmt.Errorf("parse config file %q: %w", path, sanitizeYAMLError(err))
+		}
+		return fileConfig{}, 0, fmt.Errorf("parse config file %q: multiple YAML documents are not supported", path)
+	}
+
+	return fc, ffi.Mode().Perm(), nil
+}
+
+func hasInsecureSecretPermissions(fc *fileConfig, perm os.FileMode) bool {
+	return runtime.GOOS != "windows" && fc.hasSecrets() && perm&0o077 != 0
+}
+
+func sanitizeYAMLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if te, ok := errors.AsType[*yaml.TypeError](err); ok {
+		cleaned := make([]string, 0, len(te.Errors))
+		for _, item := range te.Errors {
+			cleaned = append(cleaned, formatSafeYAMLError(item))
+		}
+		return errors.New(strings.Join(cleaned, "; "))
+	}
+	return errors.New(formatSafeYAMLError(err.Error()))
+}
+
+func formatSafeYAMLError(msg string) string {
+	category := classifyYAMLError(msg)
+	if line, ok := extractYAMLLine(msg); ok {
+		return fmt.Sprintf("line %d: %s", line, category)
+	}
+	return category
+}
+
+func classifyYAMLError(msg string) string {
+	switch {
+	case strings.Contains(msg, "not found in type "):
+		return "unknown configuration field"
+	case strings.Contains(msg, "already set in type "), strings.Contains(msg, "already defined"):
+		return "duplicate configuration field"
+	case strings.Contains(msg, "duration must be a string"):
+		return "duration must be a string (e.g. \"5m\", \"30s\")"
+	case strings.Contains(msg, "duration must not be empty"):
+		return "duration must not be empty"
+	case strings.Contains(msg, "invalid duration"):
+		return "invalid duration (expected Go duration string like \"5m\" or \"30s\")"
+	case strings.Contains(msg, "duration must not be negative"):
+		return "duration must not be negative"
+	case strings.Contains(msg, "unknown anchor"):
+		return "unknown YAML anchor"
+	case strings.Contains(msg, "cannot unmarshal"):
+		return "invalid configuration value type"
+	default:
+		return "invalid YAML syntax or type"
+	}
+}
+
+func extractYAMLLine(msg string) (int, bool) {
+	_, rest, ok := strings.Cut(msg, "line ")
+	if !ok {
+		return 0, false
+	}
+	digits, _, ok := strings.Cut(rest, ":")
+	if !ok || digits == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(digits)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}

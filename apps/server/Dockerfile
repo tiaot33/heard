@@ -23,8 +23,8 @@ RUN apk add --no-cache ffmpeg ca-certificates tzdata \
 
 COPY --from=builder /out/heard /usr/local/bin/heard
 
-ENV HEARD_LISTEN_ADDR=0.0.0.0:8080 \
-    HEARD_DATA_DIR=/data \
+ENV HEARD_DEFAULT_LISTEN_ADDR=0.0.0.0:8080 \
+    HEARD_DEFAULT_DATA_DIR=/data \
     GOMEMLIMIT=400MiB
 
 EXPOSE 8080
