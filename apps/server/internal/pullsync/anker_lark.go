@@ -3,7 +3,10 @@ package pullsync
 import (
 	"bytes"
 	"cmp"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
@@ -37,6 +40,7 @@ const (
 	ankerLarkMaxStdoutBytes = 4 << 20
 	ankerLarkMaxStderrBytes = 64 << 10
 	ankerLarkCmdWaitDelay   = 2 * time.Second
+	ankerLarkMaxRedirects   = 5
 	ankerMaxStartSkewBefore = 30 * 24 * time.Hour
 	ankerMaxStartSkewAfter  = 5 * time.Minute
 	ankerMinRecordingYear   = 2000
@@ -120,8 +124,8 @@ func NewAnkerLarkAdapter(cfg AnkerLarkConfig) (*AnkerLarkAdapter, error) {
 		return nil, fmt.Errorf("anker lark max file bytes must be between 1 and %d, got %d", MaxAnkerLarkFileBytes, maxBytes)
 	}
 
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
+	var httpClient *http.Client
+	if cfg.HTTPClient == nil {
 		transport := &http.Transport{
 			Proxy: http.ProxyFromEnvironment,
 			DialContext: (&net.Dialer{
@@ -129,13 +133,30 @@ func NewAnkerLarkAdapter(cfg AnkerLarkConfig) (*AnkerLarkAdapter, error) {
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
 			ForceAttemptHTTP2:     true,
+			DisableCompression:    true,
 			MaxIdleConns:          8,
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   15 * time.Second,
 			ResponseHeaderTimeout: cmdTimeout,
 			ExpectContinueTimeout: 1 * time.Second,
 		}
-		httpClient = &http.Client{Transport: transport}
+		httpClient = &http.Client{
+			Transport:     transport,
+			CheckRedirect: ankerMediaCheckRedirect,
+		}
+	} else {
+		cloned := *cfg.HTTPClient
+		origCheckRedirect := cloned.CheckRedirect
+		cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if err := ankerMediaCheckRedirect(req, via); err != nil {
+				return err
+			}
+			if origCheckRedirect != nil {
+				return origCheckRedirect(req, via)
+			}
+			return nil
+		}
+		httpClient = &cloned
 	}
 
 	logger := cfg.Logger
@@ -156,11 +177,37 @@ func NewAnkerLarkAdapter(cfg AnkerLarkConfig) (*AnkerLarkAdapter, error) {
 	}, nil
 }
 
+func ankerMediaCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > ankerLarkMaxRedirects {
+		return fmt.Errorf("stopped after %d redirects", ankerLarkMaxRedirects)
+	}
+	scheme := strings.ToLower(req.URL.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("disallowed redirect scheme %q", req.URL.Scheme)
+	}
+	for _, prev := range via {
+		if strings.EqualFold(prev.URL.Scheme, "https") && scheme != "https" {
+			return errors.New("refused insecure redirect downgrade from https to http")
+		}
+	}
+	req.Header.Del("Referer")
+	req.Header.Del("Authorization")
+	req.Header.Del("Cookie")
+	return nil
+}
+
 func (a *AnkerLarkAdapter) Name() string {
 	return AnkerLarkSourceName
 }
 
+func (a *AnkerLarkAdapter) cursorScope() string {
+	owners := dedupSortedStrings(strings.Split(a.ownerIDs, ","))
+	sum := sha256.Sum256([]byte(a.profile + "\x00" + strings.Join(owners, ",")))
+	return hex.EncodeToString(sum[:8])
+}
+
 type ankerLarkCursor struct {
+	Scope              string   `json:"scope,omitempty"`
 	SinceMs            int64    `json:"since_ms,omitzero"`
 	AtSecTokens        []string `json:"at_sec_tokens,omitempty"`
 	PageToken          string   `json:"page_token,omitempty"`
@@ -184,15 +231,17 @@ func decodeAnkerLarkCursor(raw string) (ankerLarkCursor, error) {
 	if cur.SinceMs < 0 || cur.PendingMaxMs < 0 {
 		return ankerLarkCursor{}, errors.New("invalid anker_lark cursor timestamp")
 	}
+	cur.Scope = strings.TrimSpace(cur.Scope)
 	cur.AtSecTokens = dedupSortedStrings(cur.AtSecTokens)
 	cur.PendingAtSecTokens = dedupSortedStrings(cur.PendingAtSecTokens)
 	return cur, nil
 }
 
 func encodeAnkerLarkCursor(cur ankerLarkCursor) (string, error) {
+	cur.Scope = strings.TrimSpace(cur.Scope)
 	cur.AtSecTokens = dedupSortedStrings(cur.AtSecTokens)
 	cur.PendingAtSecTokens = dedupSortedStrings(cur.PendingAtSecTokens)
-	if cur.SinceMs == 0 && len(cur.AtSecTokens) == 0 && cur.PageToken == "" && cur.PendingMaxMs == 0 && len(cur.PendingAtSecTokens) == 0 {
+	if cur.Scope == "" && cur.SinceMs == 0 && len(cur.AtSecTokens) == 0 && cur.PageToken == "" && cur.PendingMaxMs == 0 && len(cur.PendingAtSecTokens) == 0 {
 		return "", nil
 	}
 	raw, err := json.Marshal(cur)
@@ -264,6 +313,12 @@ func (a *AnkerLarkAdapter) Poll(ctx context.Context, cursor string) (PollResult,
 	if err != nil {
 		return PollResult{}, err
 	}
+	scope := a.cursorScope()
+	scopeChanged := cur.Scope != "" && cur.Scope != scope
+	if scopeChanged {
+		a.logger.Info("anker_lark cursor scope changed; resetting watermark")
+		cur = ankerLarkCursor{Scope: scope}
+	}
 
 	searchData, err := a.searchMinutes(ctx, cur)
 	if err != nil {
@@ -286,9 +341,6 @@ func (a *AnkerLarkAdapter) Poll(ctx context.Context, cursor string) (PollResult,
 			return PollResult{}, err
 		}
 		token := strings.TrimSpace(searchItem.Token)
-		if token == "" {
-			continue
-		}
 		if _, dup := seenInPage[token]; dup {
 			continue
 		}
@@ -323,14 +375,23 @@ func (a *AnkerLarkAdapter) Poll(ctx context.Context, cursor string) (PollResult,
 			continue
 		}
 
+		if media.hasContentRange {
+			return PollResult{}, fmt.Errorf("HEAD media for %s returned unexpected Content-Range on HTTP 200", maskAnkerToken(token))
+		}
+		if media.contentEncoding != "" && media.contentEncoding != "identity" && media.contentEncoding != "gzip" {
+			return PollResult{}, fmt.Errorf("HEAD media for %s returned unsupported Content-Encoding %q", maskAnkerToken(token), media.contentEncoding)
+		}
+		if media.contentLength == 0 {
+			return PollResult{}, fmt.Errorf("HEAD media for %s returned empty content length", maskAnkerToken(token))
+		}
 		if media.contentLength > a.maxFileBytes {
-			return PollResult{}, fmt.Errorf("media for %s exceeds max file size (%d > %d bytes)", safeLogIdentifier(token), media.contentLength, a.maxFileBytes)
+			return PollResult{}, fmt.Errorf("media for %s exceeds max file size (%d > %d bytes)", maskAnkerToken(token), media.contentLength, a.maxFileBytes)
 		}
 
 		codec := detectAnkerCodec(media.mediaType, media.filename)
 		origFilename := media.filename
 		if origFilename == "" {
-			origFilename = safeLogIdentifier(token) + codecExtensions[codec]
+			origFilename = strings.ReplaceAll(maskAnkerToken(token), "#", "_") + codecExtensions[codec]
 		}
 
 		var durationPtr *int64
@@ -339,15 +400,14 @@ func (a *AnkerLarkAdapter) Poll(ctx context.Context, cursor string) (PollResult,
 		}
 
 		var expectedBytesPtr *int64
-		if media.contentLength > 0 {
+		if media.contentLength > 0 && (media.contentEncoding == "" || media.contentEncoding == "identity") {
 			expectedBytesPtr = new(media.contentLength)
 		}
 
 		startedAt := resolveAnkerStartedAt(origFilename, createTimeMs)
-		tokCopy := token
-		urlCopy := downloadURL
+		headExpectedBytes := media.contentLength
 		items = append(items, PulledRecording{
-			ExternalID:       tokCopy,
+			ExternalID:       token,
 			DeviceName:       "anker_bean",
 			SourceApp:        "feishu_minutes",
 			Codec:            codec,
@@ -358,7 +418,7 @@ func (a *AnkerLarkAdapter) Poll(ctx context.Context, cursor string) (PollResult,
 			TitleHint:        strings.TrimSpace(minute.Title),
 			Tags:             []string{"anker", "feishu_minutes"},
 			OpenAudio: func(openCtx context.Context) (io.ReadCloser, error) {
-				return a.openMediaStream(openCtx, tokCopy, urlCopy)
+				return a.openMediaStream(openCtx, token, downloadURL, headExpectedBytes)
 			},
 		})
 	}
@@ -371,6 +431,13 @@ func (a *AnkerLarkAdapter) Poll(ctx context.Context, cursor string) (PollResult,
 		nextCur.PageToken = nextPageToken
 	} else {
 		commitAnkerPending(&nextCur)
+	}
+
+	hasWatermark := nextCur.SinceMs > 0 || len(nextCur.AtSecTokens) > 0 || nextCur.PageToken != "" || nextCur.PendingMaxMs > 0 || len(nextCur.PendingAtSecTokens) > 0
+	if hasWatermark || scopeChanged {
+		nextCur.Scope = scope
+	} else {
+		nextCur.Scope = ""
 	}
 
 	encodedCursor, err := encodeAnkerLarkCursor(nextCur)
@@ -483,6 +550,11 @@ func (a *AnkerLarkAdapter) searchMinutes(ctx context.Context, cur ankerLarkCurso
 	if err := a.runLarkCLI(ctx, "minutes +search", args, &data); err != nil {
 		return larkSearchData{}, err
 	}
+	for i, item := range data.Items {
+		if strings.TrimSpace(item.Token) == "" {
+			return larkSearchData{}, fmt.Errorf("lark-cli minutes +search returned item[%d] with empty token", i)
+		}
+	}
 	return data, nil
 }
 
@@ -497,7 +569,13 @@ func (a *AnkerLarkAdapter) getMinuteMeta(ctx context.Context, token string) (lar
 		return larkMinuteMeta{}, err
 	}
 	if data.Minute == nil {
-		return larkMinuteMeta{}, fmt.Errorf("lark-cli minutes get for %s returned empty minute metadata", safeLogIdentifier(token))
+		return larkMinuteMeta{}, fmt.Errorf("lark-cli minutes get for %s returned empty minute metadata", maskAnkerToken(token))
+	}
+	if returned := strings.TrimSpace(data.Minute.Token); returned != "" && returned != token {
+		return larkMinuteMeta{}, fmt.Errorf("lark-cli minutes get for %s returned mismatched minute token", maskAnkerToken(token))
+	}
+	if int64(data.Minute.CreateTime) <= 0 {
+		return larkMinuteMeta{}, fmt.Errorf("lark-cli minutes get for %s returned missing or invalid create_time", maskAnkerToken(token))
 	}
 	return *data.Minute, nil
 }
@@ -513,10 +591,13 @@ func (a *AnkerLarkAdapter) fetchDownloadURL(ctx context.Context, token string) (
 	if err := a.runLarkCLI(ctx, "minutes +download", args, &data); err != nil {
 		return "", err
 	}
+	if returned := strings.TrimSpace(data.MinuteToken); returned != "" && returned != token {
+		return "", fmt.Errorf("lark-cli minutes +download for %s returned mismatched minute token", maskAnkerToken(token))
+	}
 	rawURL := strings.TrimSpace(data.DownloadURL)
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
-		return "", fmt.Errorf("lark-cli minutes +download for %s returned invalid download URL", safeLogIdentifier(token))
+		return "", fmt.Errorf("lark-cli minutes +download for %s returned invalid download URL", maskAnkerToken(token))
 	}
 	return rawURL, nil
 }
@@ -547,11 +628,13 @@ func (a *AnkerLarkAdapter) runLarkCLI(ctx context.Context, op string, subArgs []
 		fullArgs = append(fullArgs, "--profile", a.profile)
 	}
 	fullArgs = append(fullArgs, subArgs...)
+	redactedTokens := extractCLIMinuteTokens(subArgs)
 
 	cmdCtx, cancel := context.WithTimeout(ctx, a.commandTimeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(cmdCtx, a.bin, fullArgs...)
+	configureAnkerCLICommand(cmd)
 	cmd.WaitDelay = ankerLarkCmdWaitDelay
 
 	stdout := &limitedBuffer{limit: ankerLarkMaxStdoutBytes}
@@ -569,9 +652,9 @@ func (a *AnkerLarkAdapter) runLarkCLI(ctx context.Context, op string, subArgs []
 		}
 		detail := extractLarkCLIErrorDetail(stdout.buf.Bytes(), stderr.buf.Bytes())
 		if detail != "" {
-			return fmt.Errorf("lark-cli %s failed: %s", op, SanitizeErrorMessage(detail))
+			return fmt.Errorf("lark-cli %s failed: %s", op, sanitizeAnkerCLIError(detail, redactedTokens...))
 		}
-		return fmt.Errorf("lark-cli %s failed: %s", op, SanitizeError(runErr))
+		return fmt.Errorf("lark-cli %s failed: %s", op, sanitizeAnkerCLIError(runErr.Error(), redactedTokens...))
 	}
 
 	if stdout.truncated {
@@ -589,15 +672,61 @@ func (a *AnkerLarkAdapter) runLarkCLI(ctx context.Context, op string, subArgs []
 	}
 	if !env.OK || env.Code != 0 {
 		detail := formatEnvelopeError(env.Code, env.Msg, env.Error)
-		return fmt.Errorf("lark-cli %s returned error: %s", op, SanitizeErrorMessage(detail))
+		return fmt.Errorf("lark-cli %s returned error: %s", op, sanitizeAnkerCLIError(detail, redactedTokens...))
 	}
-	if len(env.Data) == 0 {
+	trimmedData := bytes.TrimSpace(env.Data)
+	if len(trimmedData) == 0 || bytes.Equal(trimmedData, []byte("null")) {
 		return fmt.Errorf("lark-cli %s returned empty data payload", op)
 	}
-	if err := json.Unmarshal(env.Data, out); err != nil {
+	if err := json.Unmarshal(trimmedData, out); err != nil {
 		return fmt.Errorf("decode lark-cli %s data: %w", op, err)
 	}
 	return nil
+}
+
+var (
+	rePercentEncodedURL  = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*%(?:25)?3a%(?:25)?2f%(?:25)?2f[^\s"'<>\\}\])]+`)
+	reCLIMinuteTokenFlag = regexp.MustCompile(`(?i)(--minute-tokens?(?:\s+|=))([^\s"']+)`)
+)
+
+func maskAnkerToken(token string) string {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return "minute#empty"
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return "minute#" + hex.EncodeToString(sum[:6])
+}
+
+func extractCLIMinuteTokens(args []string) []string {
+	var tokens []string
+	for i := 0; i < len(args); i++ {
+		if (args[i] == "--minute-token" || args[i] == "--minute-tokens") && i+1 < len(args) {
+			if v := strings.TrimSpace(args[i+1]); v != "" {
+				tokens = append(tokens, v)
+			}
+			i++
+		}
+	}
+	return tokens
+}
+
+func sanitizeAnkerCLIError(msg string, tokens ...string) string {
+	s := strings.ReplaceAll(msg, `\/`, "/")
+	s = strings.NewReplacer(
+		`\u002f`, "/", `\u002F`, "/",
+		`\u003f`, "?", `\u003F`, "?",
+		`\u003d`, "=", `\u003D`, "=",
+		`\u0026`, "&",
+	).Replace(s)
+	s = rePercentEncodedURL.ReplaceAllString(s, `[REDACTED_URL]`)
+	s = reCLIMinuteTokenFlag.ReplaceAllString(s, `${1}[REDACTED]`)
+	for _, tok := range tokens {
+		if tok != "" {
+			s = strings.ReplaceAll(s, tok, maskAnkerToken(tok))
+		}
+	}
+	return SanitizeErrorMessage(s)
 }
 
 func extractLarkCLIErrorDetail(stdout, stderr []byte) string {
@@ -648,9 +777,11 @@ func formatEnvelopeError(code int, msg string, rawErr jsontext.Value) string {
 }
 
 type ankerMediaHead struct {
-	mediaType     string
-	filename      string
-	contentLength int64
+	mediaType       string
+	filename        string
+	contentLength   int64
+	contentEncoding string
+	hasContentRange bool
 }
 
 func (a *AnkerLarkAdapter) headMedia(ctx context.Context, token, downloadURL string) (ankerMediaHead, error) {
@@ -659,7 +790,7 @@ func (a *AnkerLarkAdapter) headMedia(ctx context.Context, token, downloadURL str
 
 	req, err := http.NewRequestWithContext(headCtx, http.MethodHead, downloadURL, nil)
 	if err != nil {
-		return ankerMediaHead{}, fmt.Errorf("build HEAD request for %s", safeLogIdentifier(token))
+		return ankerMediaHead{}, fmt.Errorf("build HEAD request for %s", maskAnkerToken(token))
 	}
 
 	resp, err := a.httpClient.Do(req)
@@ -672,18 +803,20 @@ func (a *AnkerLarkAdapter) headMedia(ctx context.Context, token, downloadURL str
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		return ankerMediaHead{}, fmt.Errorf("HEAD media for %s failed with HTTP %d", safeLogIdentifier(token), resp.StatusCode)
+		return ankerMediaHead{}, fmt.Errorf("HEAD media for %s failed with HTTP %d", maskAnkerToken(token), resp.StatusCode)
 	}
 
 	return ankerMediaHead{
-		mediaType:     parseContentMediaType(resp.Header.Get("Content-Type")),
-		filename:      parseContentDispositionFilename(resp.Header.Get("Content-Disposition")),
-		contentLength: resp.ContentLength,
+		mediaType:       parseContentMediaType(resp.Header.Get("Content-Type")),
+		filename:        parseContentDispositionFilename(resp.Header.Get("Content-Disposition")),
+		contentLength:   resp.ContentLength,
+		contentEncoding: strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding"))),
+		hasContentRange: strings.TrimSpace(resp.Header.Get("Content-Range")) != "",
 	}, nil
 }
 
-func (a *AnkerLarkAdapter) openMediaStream(ctx context.Context, token, downloadURL string) (io.ReadCloser, error) {
-	rc, status, err := a.doMediaGet(ctx, token, downloadURL)
+func (a *AnkerLarkAdapter) openMediaStream(ctx context.Context, token, downloadURL string, expectedBytes int64) (io.ReadCloser, error) {
+	rc, status, err := a.doMediaGet(ctx, token, downloadURL, expectedBytes)
 	if err == nil {
 		return rc, nil
 	}
@@ -692,16 +825,16 @@ func (a *AnkerLarkAdapter) openMediaStream(ctx context.Context, token, downloadU
 		if refreshErr != nil {
 			return nil, refreshErr
 		}
-		rc2, _, err2 := a.doMediaGet(ctx, token, refreshedURL)
+		rc2, _, err2 := a.doMediaGet(ctx, token, refreshedURL, expectedBytes)
 		return rc2, err2
 	}
 	return nil, err
 }
 
-func (a *AnkerLarkAdapter) doMediaGet(ctx context.Context, token, downloadURL string) (io.ReadCloser, int, error) {
+func (a *AnkerLarkAdapter) doMediaGet(ctx context.Context, token, downloadURL string, expectedBytes int64) (io.ReadCloser, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
-		return nil, 0, fmt.Errorf("build GET request for %s", safeLogIdentifier(token))
+		return nil, 0, fmt.Errorf("build GET request for %s", maskAnkerToken(token))
 	}
 
 	resp, err := a.httpClient.Do(req)
@@ -712,19 +845,98 @@ func (a *AnkerLarkAdapter) doMediaGet(ctx context.Context, token, downloadURL st
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
-		return nil, resp.StatusCode, fmt.Errorf("GET media for %s failed with HTTP %d", safeLogIdentifier(token), resp.StatusCode)
+		return nil, resp.StatusCode, fmt.Errorf("GET media for %s failed with HTTP %d", maskAnkerToken(token), resp.StatusCode)
+	}
+
+	if strings.TrimSpace(resp.Header.Get("Content-Range")) != "" {
+		_ = resp.Body.Close()
+		return nil, resp.StatusCode, fmt.Errorf("GET media for %s returned unexpected Content-Range on HTTP 200", maskAnkerToken(token))
+	}
+
+	if resp.ContentLength < 0 && len(resp.TransferEncoding) == 0 && resp.Close {
+		_ = resp.Body.Close()
+		return nil, resp.StatusCode, fmt.Errorf("GET media for %s returned unframed HTTP response without Content-Length or chunked encoding", maskAnkerToken(token))
+	}
+
+	getMediaType := parseContentMediaType(resp.Header.Get("Content-Type"))
+	getFilename := parseContentDispositionFilename(resp.Header.Get("Content-Disposition"))
+	if err := validateMediaGetHeaders(token, getMediaType, getFilename); err != nil {
+		_ = resp.Body.Close()
+		return nil, resp.StatusCode, err
+	}
+
+	contentEncoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	if contentEncoding != "" && contentEncoding != "identity" && contentEncoding != "gzip" {
+		_ = resp.Body.Close()
+		return nil, resp.StatusCode, fmt.Errorf("GET media for %s returned unsupported Content-Encoding %q", maskAnkerToken(token), contentEncoding)
+	}
+
+	if resp.ContentLength == 0 {
+		_ = resp.Body.Close()
+		return nil, resp.StatusCode, fmt.Errorf("GET media for %s returned empty content length", maskAnkerToken(token))
 	}
 
 	if resp.ContentLength > a.maxFileBytes {
 		_ = resp.Body.Close()
-		return nil, resp.StatusCode, fmt.Errorf("media for %s exceeds max file size (%d > %d bytes)", safeLogIdentifier(token), resp.ContentLength, a.maxFileBytes)
+		return nil, resp.StatusCode, fmt.Errorf("media for %s exceeds max file size (%d > %d bytes)", maskAnkerToken(token), resp.ContentLength, a.maxFileBytes)
 	}
 
-	return &maxBytesReadCloser{
-		rc:        resp.Body,
-		remaining: a.maxFileBytes,
-		limit:     a.maxFileBytes,
+	if !resp.Uncompressed && expectedBytes > 0 && resp.ContentLength >= 0 && resp.ContentLength != expectedBytes {
+		_ = resp.Body.Close()
+		return nil, resp.StatusCode, fmt.Errorf("GET media for %s content length %d does not match HEAD length %d", maskAnkerToken(token), resp.ContentLength, expectedBytes)
+	}
+
+	var exactExpected int64
+	if !resp.Uncompressed {
+		exactExpected = expectedBytes
+		if exactExpected <= 0 && resp.ContentLength > 0 {
+			exactExpected = resp.ContentLength
+		}
+	}
+
+	if contentEncoding == "gzip" && !resp.Uncompressed {
+		wire := &boundedMediaReadCloser{
+			rc:            resp.Body,
+			remaining:     a.maxFileBytes,
+			limit:         a.maxFileBytes,
+			exactExpected: exactExpected,
+		}
+		gzr, err := gzip.NewReader(wire)
+		if err != nil {
+			_ = resp.Body.Close()
+			return nil, resp.StatusCode, fmt.Errorf("GET media for %s returned invalid gzip stream: %w", maskAnkerToken(token), err)
+		}
+		return &boundedMediaReadCloser{
+			rc:        &gzipMediaReadCloser{gz: gzr, raw: resp.Body},
+			remaining: a.maxFileBytes,
+			limit:     a.maxFileBytes,
+			checkOgg:  true,
+		}, resp.StatusCode, nil
+	}
+
+	return &boundedMediaReadCloser{
+		rc:            resp.Body,
+		remaining:     a.maxFileBytes,
+		limit:         a.maxFileBytes,
+		exactExpected: exactExpected,
+		checkOgg:      true,
 	}, resp.StatusCode, nil
+}
+
+func validateMediaGetHeaders(token, mediaType, filename string) error {
+	if strings.HasPrefix(mediaType, "video/") {
+		return fmt.Errorf("GET media for %s returned video content type %q", maskAnkerToken(token), mediaType)
+	}
+	if mediaType != "" && !isAllowedAudioMediaType(mediaType) {
+		return fmt.Errorf("GET media for %s returned incompatible content type %q", maskAnkerToken(token), mediaType)
+	}
+	if mediaType != "" && mediaType != "application/octet-stream" && detectAnkerCodec(mediaType, filename) == "" {
+		return fmt.Errorf("GET media for %s returned unsupported audio content type %q", maskAnkerToken(token), mediaType)
+	}
+	if ext := filepath.Ext(filename); ext != "" && !isSupportedAudioExt(ext) {
+		return fmt.Errorf("GET media for %s returned unsupported media filename extension %q", maskAnkerToken(token), ext)
+	}
+	return nil
 }
 
 func formatSafeHTTPError(parentCtx, reqCtx context.Context, method, token string, err error) error {
@@ -732,69 +944,228 @@ func formatSafeHTTPError(parentCtx, reqCtx context.Context, method, token string
 		return parentCtx.Err()
 	}
 	if reqCtx.Err() != nil {
-		return fmt.Errorf("%s media for %s: %w", method, safeLogIdentifier(token), reqCtx.Err())
+		return fmt.Errorf("%s media for %s: %w", method, maskAnkerToken(token), reqCtx.Err())
 	}
 	if uerr, ok := errors.AsType[*url.Error](err); ok {
-		return fmt.Errorf("%s media for %s: %s", method, safeLogIdentifier(token), SanitizeError(uerr.Err))
+		return fmt.Errorf("%s media for %s: %s", method, maskAnkerToken(token), SanitizeError(uerr.Err))
 	}
-	return fmt.Errorf("%s media for %s: %s", method, safeLogIdentifier(token), SanitizeError(err))
+	return fmt.Errorf("%s media for %s: %s", method, maskAnkerToken(token), SanitizeError(err))
 }
 
-type maxBytesReadCloser struct {
-	rc        io.ReadCloser
-	remaining int64
-	limit     int64
+type gzipMediaReadCloser struct {
+	gz  *gzip.Reader
+	raw io.ReadCloser
 }
 
-func (r *maxBytesReadCloser) Read(p []byte) (int, error) {
+func (g *gzipMediaReadCloser) Read(p []byte) (int, error) {
+	return g.gz.Read(p)
+}
+
+func (g *gzipMediaReadCloser) Close() error {
+	return errors.Join(g.gz.Close(), g.raw.Close())
+}
+
+type boundedMediaReadCloser struct {
+	rc            io.ReadCloser
+	remaining     int64
+	limit         int64
+	readBytes     int64
+	exactExpected int64
+	checkOgg      bool
+	ogg           oggStreamValidator
+}
+
+func (r *boundedMediaReadCloser) Read(p []byte) (int, error) {
 	if r.remaining <= 0 {
 		var extra [1]byte
 		n, err := r.rc.Read(extra[:])
 		if n > 0 {
 			return 0, fmt.Errorf("audio stream exceeded max file size of %d bytes", r.limit)
 		}
-		if err != nil {
-			return 0, err
+		if err == io.EOF {
+			if verr := r.validateEOF(); verr != nil {
+				return 0, verr
+			}
 		}
-		return 0, nil
+		return 0, err
 	}
 	if int64(len(p)) > r.remaining {
 		p = p[:r.remaining]
 	}
 	n, err := r.rc.Read(p)
-	r.remaining -= int64(n)
+	if n > 0 {
+		r.remaining -= int64(n)
+		r.readBytes += int64(n)
+		if r.checkOgg {
+			r.ogg.feed(p[:n])
+			if r.ogg.corrupt {
+				return n, errors.New("audio stream corrupted: invalid Ogg page framing")
+			}
+		}
+	}
+	if err == io.EOF {
+		if verr := r.validateEOF(); verr != nil {
+			return n, verr
+		}
+	}
 	return n, err
 }
 
-func (r *maxBytesReadCloser) Close() error {
+func (r *boundedMediaReadCloser) validateEOF() error {
+	if r.exactExpected > 0 && r.readBytes != r.exactExpected {
+		return fmt.Errorf("audio stream truncated: expected %d bytes, got %d", r.exactExpected, r.readBytes)
+	}
+	if r.checkOgg {
+		return r.ogg.finish()
+	}
+	return nil
+}
+
+func (r *boundedMediaReadCloser) Close() error {
 	return r.rc.Close()
+}
+
+type oggValidatorState uint8
+
+const (
+	oggStateProbe oggValidatorState = iota
+	oggStateOff
+	oggStateHeader
+	oggStateLacing
+	oggStateBody
+)
+
+type oggStreamValidator struct {
+	state       oggValidatorState
+	hdr         [27]byte
+	hdrPos      int
+	lacingRem   int
+	bodyRem     int
+	seenPages   int
+	openStreams int
+	sawEOS      bool
+	corrupt     bool
+}
+
+func (v *oggStreamValidator) feed(p []byte) {
+	if v.state == oggStateOff || v.corrupt || len(p) == 0 {
+		return
+	}
+	for len(p) > 0 && !v.corrupt && v.state != oggStateOff {
+		switch v.state {
+		case oggStateProbe:
+			n := copy(v.hdr[v.hdrPos:4], p)
+			v.hdrPos += n
+			p = p[n:]
+			if v.hdrPos == 4 {
+				if string(v.hdr[:4]) != "OggS" {
+					v.state = oggStateOff
+					return
+				}
+				v.state = oggStateHeader
+			}
+		case oggStateHeader:
+			n := copy(v.hdr[v.hdrPos:27], p)
+			v.hdrPos += n
+			p = p[n:]
+			if v.hdrPos == 27 {
+				if string(v.hdr[:4]) != "OggS" || v.hdr[4] != 0 {
+					v.corrupt = true
+					return
+				}
+				hdrType := v.hdr[5]
+				if hdrType&0x02 != 0 {
+					v.openStreams++
+				}
+				if hdrType&0x04 != 0 {
+					v.openStreams--
+					v.sawEOS = true
+				}
+				if v.openStreams < 0 {
+					v.corrupt = true
+					return
+				}
+				v.lacingRem = int(v.hdr[26])
+				v.bodyRem = 0
+				if v.lacingRem == 0 {
+					v.seenPages++
+					v.hdrPos = 0
+				} else {
+					v.state = oggStateLacing
+				}
+			}
+		case oggStateLacing:
+			take := min(v.lacingRem, len(p))
+			for i := range take {
+				v.bodyRem += int(p[i])
+			}
+			p = p[take:]
+			v.lacingRem -= take
+			if v.lacingRem == 0 {
+				if v.bodyRem == 0 {
+					v.seenPages++
+					v.hdrPos = 0
+					v.state = oggStateHeader
+				} else {
+					v.state = oggStateBody
+				}
+			}
+		case oggStateBody:
+			skip := min(v.bodyRem, len(p))
+			p = p[skip:]
+			v.bodyRem -= skip
+			if v.bodyRem == 0 {
+				v.seenPages++
+				v.hdrPos = 0
+				v.state = oggStateHeader
+			}
+		}
+	}
+}
+
+func (v *oggStreamValidator) finish() error {
+	if v.state == oggStateOff || (v.state == oggStateProbe && v.hdrPos < 4) {
+		return nil
+	}
+	if v.corrupt {
+		return errors.New("audio stream corrupted: invalid Ogg page framing")
+	}
+	if v.state != oggStateHeader || v.hdrPos != 0 || v.seenPages == 0 || !v.sawEOS || v.openStreams != 0 {
+		return errors.New("audio stream truncated: incomplete Ogg bitstream")
+	}
+	return nil
 }
 
 var reAnkerFilename = regexp.MustCompile(`^(\d{10})_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\.(?i:ogg|opus|m4a|mp3|wav|flac)$`)
 
 func matchesAnkerLarkFilter(mode AnkerLarkFilterMode, cover, mediaType, filename string) bool {
+	if strings.HasPrefix(mediaType, "video/") || detectAnkerCodec(mediaType, filename) == "" {
+		return false
+	}
 	switch mode {
 	case AnkerLarkFilterAnker:
 		return strings.TrimSpace(cover) == "" &&
-			strings.HasPrefix(mediaType, "audio/") &&
+			isAllowedAudioMediaType(mediaType) &&
 			reAnkerFilename.MatchString(filename)
 	case AnkerLarkFilterAudioOnly:
-		return strings.TrimSpace(cover) == "" && isAudioMedia(mediaType, filename)
+		return strings.TrimSpace(cover) == "" && isAllowedAudioMediaType(mediaType)
 	case AnkerLarkFilterAll:
-		return isAudioMedia(mediaType, filename)
+		return isAllowedAudioMediaType(mediaType)
 	default:
 		return false
 	}
 }
 
-func isAudioMedia(mediaType, filename string) bool {
+func isAllowedAudioMediaType(mediaType string) bool {
 	if strings.HasPrefix(mediaType, "audio/") {
 		return true
 	}
-	if strings.HasPrefix(mediaType, "video/") {
+	switch mediaType {
+	case "application/ogg", "application/octet-stream", "":
+		return true
+	default:
 		return false
 	}
-	return isSupportedAudioExt(filepath.Ext(filename))
 }
 
 func isSupportedAudioExt(ext string) bool {
@@ -831,7 +1202,7 @@ func detectAnkerCodec(mediaType, filename string) string {
 		return "m4a"
 	case "audio/mpeg", "audio/mp3":
 		return "mp3"
-	case "audio/wav", "audio/x-wav", "audio/wave":
+	case "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave":
 		return "wav"
 	case "audio/flac", "audio/x-flac":
 		return "flac"
