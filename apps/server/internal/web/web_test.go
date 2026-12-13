@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
-	"github.com/tiaot33/heard/apps/server/internal/ingest"
 	"github.com/tiaot33/heard/apps/server/internal/service"
 )
 
@@ -49,11 +48,7 @@ func newTestFixture(t *testing.T) *testFixture {
 	t.Cleanup(func() { _ = store.Close() })
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	ingestSvc, err := ingest.NewService(store, archiveDir, logger)
-	if err != nil {
-		t.Fatalf("ingest.NewService: %v", err)
-	}
-	appSvc, err := service.New(store, ingestSvc, nil)
+	appSvc, err := service.New(store, nil)
 	if err != nil {
 		t.Fatalf("service.New: %v", err)
 	}

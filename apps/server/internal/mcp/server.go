@@ -2,10 +2,9 @@ package mcp
 
 import (
 	"context"
-	"errors"
-	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -17,12 +16,34 @@ const (
 	ServerVersion = "0.1.0"
 )
 
+type emptyArgs struct{}
+
 type getSessionOverviewArgs struct {
 	SessionID string `json:"session_id" jsonschema:"Target session ID"`
 }
 
 type getJobStatusArgs struct {
 	JobID string `json:"job_id" jsonschema:"Target transcription job ID"`
+}
+
+type listDraftsArgs struct {
+	SessionID string `json:"session_id,omitempty" jsonschema:"Optional session ID filter"`
+	Status    string `json:"status,omitempty" jsonschema:"Optional draft status filter: pending_review (default), approved, rejected, or all"`
+	Limit     int    `json:"limit,omitzero" jsonschema:"Maximum drafts to return (default 20, max 100)"`
+}
+
+type listDraftsOutput struct {
+	Drafts []service.EditDraftItem `json:"drafts"`
+	Total  int                     `json:"total"`
+}
+
+type listHotwordsOutput struct {
+	Hotwords []service.HotwordItem `json:"hotwords"`
+	Total    int                   `json:"total"`
+}
+
+type hotwordsArgs struct {
+	Words []string `json:"words" jsonschema:"Non-empty list of personal ASR hotwords (names, acronyms, domain terms)"`
 }
 
 func NewServer(svc *service.Service) *sdkmcp.Server {
@@ -77,14 +98,6 @@ func NewServer(svc *service.Service) *sdkmcp.Server {
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
-		Name:        "ingest_audio",
-		Description: "Submit a local audio file with ingest-meta.schema.json metadata into the idempotent processing queue.",
-	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in service.IngestAudioInput) (*sdkmcp.CallToolResult, service.IngestAudioOutput, error) {
-		out, err := svc.IngestAudio(ctx, in)
-		return nil, out, err
-	})
-
-	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "get_job_status",
 		Description: "Poll the processing status and stage of an audio transcription job.",
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
@@ -101,21 +114,68 @@ func NewServer(svc *service.Service) *sdkmcp.Server {
 		return nil, out, err
 	})
 
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "list_drafts",
+		Description: "List edit drafts filtered by optional session_id, status (default pending_review; supports pending_review, approved, rejected, or all), and limit. Check before calling propose_edit to avoid duplicate proposals.",
+		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in listDraftsArgs) (*sdkmcp.CallToolResult, listDraftsOutput, error) {
+		status := strings.TrimSpace(in.Status)
+		switch status {
+		case "":
+			status = "pending_review"
+		case "all":
+			status = ""
+		}
+		limit := in.Limit
+		if limit == 0 {
+			limit = service.DefaultDraftsLimit
+		}
+		items, err := svc.ListDrafts(ctx, service.ListDraftsInput{
+			SessionID: in.SessionID,
+			Status:    status,
+			Limit:     limit,
+		})
+		if err != nil {
+			return nil, listDraftsOutput{}, err
+		}
+		return nil, listDraftsOutput{
+			Drafts: items,
+			Total:  len(items),
+		}, nil
+	})
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "list_hotwords",
+		Description: "List personal ASR hotwords (names, acronyms, domain terms) injected into cloud transcription requests.",
+		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, _ emptyArgs) (*sdkmcp.CallToolResult, listHotwordsOutput, error) {
+		items, err := svc.ListHotwords(ctx)
+		if err != nil {
+			return nil, listHotwordsOutput{}, err
+		}
+		return nil, listHotwordsOutput{
+			Hotwords: items,
+			Total:    len(items),
+		}, nil
+	})
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "add_hotwords",
+		Description: "Add one or more personal ASR hotwords (names, acronyms, domain terms); trimmed and deduplicated.",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in hotwordsArgs) (*sdkmcp.CallToolResult, service.AddHotwordsOutput, error) {
+		out, err := svc.AddHotwords(ctx, in.Words)
+		return nil, out, err
+	})
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "delete_hotwords",
+		Description: "Delete one or more terms from the personal ASR hotword list.",
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in hotwordsArgs) (*sdkmcp.CallToolResult, service.DeleteHotwordsOutput, error) {
+		out, err := svc.DeleteHotwords(ctx, in.Words)
+		return nil, out, err
+	})
+
 	return srv
-}
-
-func RunStdio(ctx context.Context, svc *service.Service) error {
-	if svc == nil {
-		return errors.New("service is required")
-	}
-	return NewServer(svc).Run(ctx, &sdkmcp.StdioTransport{})
-}
-
-func RunIO(ctx context.Context, svc *service.Service, r io.ReadCloser, w io.WriteCloser) error {
-	if svc == nil {
-		return errors.New("service is required")
-	}
-	return NewServer(svc).Run(ctx, &sdkmcp.IOTransport{Reader: r, Writer: w})
 }
 
 func NewStreamableHTTPHandler(svc *service.Service, logger *slog.Logger) http.Handler {

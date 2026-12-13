@@ -1,15 +1,79 @@
 package main
 
 import (
+	"bytes"
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/tiaot33/heard/apps/server/internal/config"
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
 )
+
+func TestRunHelpVersionAndUnknownSubcommand(t *testing.T) {
+	emptyEnv := func(string) string { return "" }
+
+	for _, args := range [][]string{
+		{"--help"},
+		{"-h"},
+		{"serve", "--help"},
+		{"serve", "-h"},
+		{"--listen", "127.0.0.1:9999", "--help"},
+	} {
+		var out bytes.Buffer
+		if err := run(args, &out, emptyEnv); err != nil {
+			t.Fatalf("run(%v) returned error: %v", args, err)
+		}
+		text := out.String()
+		if !strings.Contains(text, "heard [flags]") || !strings.Contains(text, "heard serve [flags]") || !strings.Contains(text, "-listen") {
+			t.Fatalf("run(%v) unexpected help output:\n%s", args, text)
+		}
+	}
+
+	for _, args := range [][]string{
+		{"--version"},
+		{"-v"},
+		{"serve", "--version"},
+		{"serve", "-v"},
+	} {
+		var out bytes.Buffer
+		if err := run(args, &out, emptyEnv); err != nil {
+			t.Fatalf("run(%v) returned error: %v", args, err)
+		}
+		if got := strings.TrimSpace(out.String()); got != "heard "+version {
+			t.Fatalf("run(%v) = %q, want %q", args, got, "heard "+version)
+		}
+	}
+
+	for _, args := range [][]string{
+		{"search", "--query", "test"},
+		{"stats"},
+		{"mcp", "stdio"},
+		{"plaud", "status"},
+		{"serve", "unknown"},
+	} {
+		var out bytes.Buffer
+		err := run(args, &out, emptyEnv)
+		if err == nil {
+			t.Fatalf("run(%v) expected error for unknown subcommand, got nil", args)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "Web Console") || !strings.Contains(msg, "POST /mcp") {
+			t.Fatalf("run(%v) error = %q, want guidance to Web Console and POST /mcp", args, msg)
+		}
+	}
+
+	for _, args := range [][]string{nil, {"serve"}} {
+		var out bytes.Buffer
+		err := run(args, &out, emptyEnv)
+		if err == nil || !strings.Contains(err.Error(), "HEARD_AUTH_TOKEN") {
+			t.Fatalf("run(%v) err = %v, want missing HEARD_AUTH_TOKEN error", args, err)
+		}
+	}
+}
 
 func TestBuildPipelineWorkerDisabledAndEnabled(t *testing.T) {
 	ctx := t.Context()

@@ -505,49 +505,9 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	envInboxDir := strings.TrimSpace(getenv("HEARD_INBOX_DIR"))
 	envPlaudTokenFile := strings.TrimSpace(getenv("HEARD_PLAUD_TOKEN_FILE"))
 
-	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs := flag.NewFlagSet("heard", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "HTTP listen address")
-	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Data directory for SQLite DB and archives")
-	fs.StringVar(&cfg.InboxDir, "inbox-dir", envInboxDir, "Inbox directory to watch for dropped audio files")
-	fs.DurationVar(&cfg.InboxPollInterval, "inbox-poll-interval", cfg.InboxPollInterval, "Inbox polling interval")
-	fs.StringVar(&cfg.AuthToken, "auth-token", cfg.AuthToken, "Bearer token required for API requests")
-	fs.Int64Var(&cfg.MaxUploadBytes, "max-upload-bytes", cfg.MaxUploadBytes, "Maximum allowed HTTP upload size in bytes")
-	fs.StringVar(&cfg.ASRProvider, "asr-provider", cfg.ASRProvider, "Cloud ASR provider (disabled, openai_compat, deepgram)")
-	fs.StringVar(&cfg.ASRBaseURL, "asr-base-url", cfg.ASRBaseURL, "Cloud ASR base URL")
-	fs.StringVar(&cfg.ASRAPIKey, "asr-api-key", cfg.ASRAPIKey, "Cloud ASR API key")
-	fs.StringVar(&cfg.ASRModel, "asr-model", cfg.ASRModel, "Cloud ASR model")
-	fs.StringVar(&cfg.ASRLanguage, "asr-language", cfg.ASRLanguage, "Cloud ASR language code")
-	fs.StringVar(&cfg.EmbeddingBaseURL, "embedding-base-url", cfg.EmbeddingBaseURL, "Cloud embedding base URL")
-	fs.StringVar(&cfg.EmbeddingAPIKey, "embedding-api-key", cfg.EmbeddingAPIKey, "Cloud embedding API key")
-	fs.StringVar(&cfg.EmbeddingModel, "embedding-model", cfg.EmbeddingModel, "Cloud embedding model")
-	fs.StringVar(&cfg.LLMBaseURL, "llm-base-url", cfg.LLMBaseURL, "Cloud LLM base URL")
-	fs.StringVar(&cfg.LLMAPIKey, "llm-api-key", cfg.LLMAPIKey, "Cloud LLM API key")
-	fs.StringVar(&cfg.LLMModel, "llm-model", cfg.LLMModel, "Cloud LLM model")
-	fs.BoolVar(&cfg.CorrectionEnabled, "correction-enabled", cfg.CorrectionEnabled, "Enable optional LLM sparse transcript typo correction")
-	fs.StringVar(&cfg.CorrectionBaseURL, "llm-correct-base-url", cfg.CorrectionBaseURL, "Cloud LLM base URL for transcript correction")
-	fs.StringVar(&cfg.CorrectionAPIKey, "llm-correct-api-key", cfg.CorrectionAPIKey, "Cloud LLM API key for transcript correction")
-	fs.StringVar(&cfg.CorrectionModel, "llm-correct-model", cfg.CorrectionModel, "Cloud LLM model for transcript correction")
-	fs.IntVar(&cfg.PipelineWorkers, "pipeline-workers", cfg.PipelineWorkers, "Number of concurrent pipeline workers")
-	fs.DurationVar(&cfg.PipelineLeaseTTL, "pipeline-lease-ttl", cfg.PipelineLeaseTTL, "Lease TTL for claimed pipeline jobs")
-	fs.DurationVar(&cfg.PipelinePollInterval, "pipeline-poll-interval", cfg.PipelinePollInterval, "Pipeline job polling interval")
-	fs.StringVar(&cfg.FFmpegBin, "ffmpeg-bin", cfg.FFmpegBin, "Path to ffmpeg binary")
-	fs.BoolVar(&cfg.PlaudEnabled, "plaud-enabled", cfg.PlaudEnabled, "Enable Plaud V2 incremental pull sync")
-	fs.StringVar(&cfg.PlaudAPIBaseURL, "plaud-api-base", cfg.PlaudAPIBaseURL, "Plaud Developer API base URL")
-	fs.StringVar(&cfg.PlaudReadAPIBaseURL, "plaud-read-api-base", cfg.PlaudReadAPIBaseURL, "Optional Plaud V2 read API base URL override")
-	fs.StringVar(&cfg.PlaudRefreshURL, "plaud-refresh-url", cfg.PlaudRefreshURL, "Optional Plaud OAuth token refresh URL override")
-	fs.StringVar(&cfg.PlaudTokenFile, "plaud-token-file", envPlaudTokenFile, "Path to Plaud OAuth token JSON file (0600)")
-	fs.StringVar(&cfg.PlaudClientID, "plaud-client-id", cfg.PlaudClientID, "Optional Plaud OAuth2 client_id for headless token refresh")
-	fs.DurationVar(&cfg.PlaudPollInterval, "plaud-poll-interval", cfg.PlaudPollInterval, "Plaud pull sync polling interval")
-	fs.Int64Var(&cfg.PlaudMaxFileBytes, "plaud-max-file-bytes", cfg.PlaudMaxFileBytes, "Maximum Plaud audio file size in bytes (up to 512 MiB)")
-	fs.BoolVar(&cfg.AnkerLarkEnabled, "anker-lark-enabled", cfg.AnkerLarkEnabled, "Enable Anker recording bean pull sync via lark-cli")
-	fs.StringVar(&cfg.AnkerLarkBin, "anker-lark-bin", cfg.AnkerLarkBin, "Path to lark-cli binary")
-	fs.StringVar(&cfg.AnkerLarkProfile, "anker-lark-profile", cfg.AnkerLarkProfile, "Optional lark-cli profile name")
-	fs.StringVar(&cfg.AnkerLarkOwnerIDs, "anker-lark-owner-ids", cfg.AnkerLarkOwnerIDs, "Comma-separated Feishu owner IDs for minutes search")
-	fs.StringVar(&cfg.AnkerLarkFilterMode, "anker-lark-filter-mode", cfg.AnkerLarkFilterMode, "Anker lark filter mode (anker, audio_only, all)")
-	fs.DurationVar(&cfg.AnkerLarkPollInterval, "anker-lark-poll-interval", cfg.AnkerLarkPollInterval, "Anker lark pull sync polling interval")
-	fs.DurationVar(&cfg.AnkerLarkCommandTimeout, "anker-lark-command-timeout", cfg.AnkerLarkCommandTimeout, "Per-command timeout for lark-cli and media HEAD requests")
-	fs.Int64Var(&cfg.AnkerLarkMaxFileBytes, "anker-lark-max-file-bytes", cfg.AnkerLarkMaxFileBytes, "Maximum allowed media download size in bytes for Anker lark pull sync")
+	bindFlags(fs, &cfg, envInboxDir, envPlaudTokenFile)
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, fmt.Errorf("parse flags: %w", err)
@@ -576,4 +536,75 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+func WriteFlagDefaults(w io.Writer) {
+	cfg := Config{
+		ListenAddr:              DefaultListenAddr,
+		DataDir:                 DefaultDataDir,
+		InboxPollInterval:       DefaultInboxPollInterval,
+		MaxUploadBytes:          DefaultMaxUploadBytes,
+		ASRLanguage:             DefaultASRLanguage,
+		PipelineWorkers:         DefaultPipelineWorkers,
+		PipelineLeaseTTL:        DefaultPipelineLeaseTTL,
+		PipelinePollInterval:    DefaultPipelinePollInterval,
+		FFmpegBin:               DefaultFFmpegBin,
+		PlaudAPIBaseURL:         DefaultPlaudAPIBaseURL,
+		PlaudPollInterval:       DefaultPlaudPollInterval,
+		PlaudMaxFileBytes:       DefaultPlaudMaxFileBytes,
+		AnkerLarkBin:            DefaultAnkerLarkBin,
+		AnkerLarkOwnerIDs:       DefaultAnkerLarkOwnerIDs,
+		AnkerLarkFilterMode:     DefaultAnkerLarkFilterMode,
+		AnkerLarkPollInterval:   DefaultAnkerLarkPollInterval,
+		AnkerLarkCommandTimeout: DefaultAnkerLarkCommandTimeout,
+		AnkerLarkMaxFileBytes:   DefaultAnkerLarkMaxFileBytes,
+	}
+	fs := flag.NewFlagSet("heard", flag.ContinueOnError)
+	fs.SetOutput(w)
+	bindFlags(fs, &cfg, "", "")
+	fs.PrintDefaults()
+}
+
+func bindFlags(fs *flag.FlagSet, cfg *Config, defaultInboxDir, defaultPlaudTokenFile string) {
+	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "HTTP listen address")
+	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Data directory for SQLite DB and archives")
+	fs.StringVar(&cfg.InboxDir, "inbox-dir", defaultInboxDir, "Inbox directory to watch for dropped audio files")
+	fs.DurationVar(&cfg.InboxPollInterval, "inbox-poll-interval", cfg.InboxPollInterval, "Inbox polling interval")
+	fs.StringVar(&cfg.AuthToken, "auth-token", cfg.AuthToken, "Bearer token required for API requests")
+	fs.Int64Var(&cfg.MaxUploadBytes, "max-upload-bytes", cfg.MaxUploadBytes, "Maximum allowed HTTP upload size in bytes")
+	fs.StringVar(&cfg.ASRProvider, "asr-provider", cfg.ASRProvider, "Cloud ASR provider (disabled, openai_compat, deepgram)")
+	fs.StringVar(&cfg.ASRBaseURL, "asr-base-url", cfg.ASRBaseURL, "Cloud ASR base URL")
+	fs.StringVar(&cfg.ASRAPIKey, "asr-api-key", cfg.ASRAPIKey, "Cloud ASR API key")
+	fs.StringVar(&cfg.ASRModel, "asr-model", cfg.ASRModel, "Cloud ASR model")
+	fs.StringVar(&cfg.ASRLanguage, "asr-language", cfg.ASRLanguage, "Cloud ASR language code")
+	fs.StringVar(&cfg.EmbeddingBaseURL, "embedding-base-url", cfg.EmbeddingBaseURL, "Cloud embedding base URL")
+	fs.StringVar(&cfg.EmbeddingAPIKey, "embedding-api-key", cfg.EmbeddingAPIKey, "Cloud embedding API key")
+	fs.StringVar(&cfg.EmbeddingModel, "embedding-model", cfg.EmbeddingModel, "Cloud embedding model")
+	fs.StringVar(&cfg.LLMBaseURL, "llm-base-url", cfg.LLMBaseURL, "Cloud LLM base URL")
+	fs.StringVar(&cfg.LLMAPIKey, "llm-api-key", cfg.LLMAPIKey, "Cloud LLM API key")
+	fs.StringVar(&cfg.LLMModel, "llm-model", cfg.LLMModel, "Cloud LLM model")
+	fs.BoolVar(&cfg.CorrectionEnabled, "correction-enabled", cfg.CorrectionEnabled, "Enable optional LLM sparse transcript typo correction")
+	fs.StringVar(&cfg.CorrectionBaseURL, "llm-correct-base-url", cfg.CorrectionBaseURL, "Cloud LLM base URL for transcript correction")
+	fs.StringVar(&cfg.CorrectionAPIKey, "llm-correct-api-key", cfg.CorrectionAPIKey, "Cloud LLM API key for transcript correction")
+	fs.StringVar(&cfg.CorrectionModel, "llm-correct-model", cfg.CorrectionModel, "Cloud LLM model for transcript correction")
+	fs.IntVar(&cfg.PipelineWorkers, "pipeline-workers", cfg.PipelineWorkers, "Number of concurrent pipeline workers")
+	fs.DurationVar(&cfg.PipelineLeaseTTL, "pipeline-lease-ttl", cfg.PipelineLeaseTTL, "Lease TTL for claimed pipeline jobs")
+	fs.DurationVar(&cfg.PipelinePollInterval, "pipeline-poll-interval", cfg.PipelinePollInterval, "Pipeline job polling interval")
+	fs.StringVar(&cfg.FFmpegBin, "ffmpeg-bin", cfg.FFmpegBin, "Path to ffmpeg binary")
+	fs.BoolVar(&cfg.PlaudEnabled, "plaud-enabled", cfg.PlaudEnabled, "Enable Plaud V2 incremental pull sync")
+	fs.StringVar(&cfg.PlaudAPIBaseURL, "plaud-api-base", cfg.PlaudAPIBaseURL, "Plaud Developer API base URL")
+	fs.StringVar(&cfg.PlaudReadAPIBaseURL, "plaud-read-api-base", cfg.PlaudReadAPIBaseURL, "Optional Plaud V2 read API base URL override")
+	fs.StringVar(&cfg.PlaudRefreshURL, "plaud-refresh-url", cfg.PlaudRefreshURL, "Optional Plaud OAuth token refresh URL override")
+	fs.StringVar(&cfg.PlaudTokenFile, "plaud-token-file", defaultPlaudTokenFile, "Path to Plaud OAuth token JSON file (0600)")
+	fs.StringVar(&cfg.PlaudClientID, "plaud-client-id", cfg.PlaudClientID, "Optional Plaud OAuth2 client_id for headless token refresh")
+	fs.DurationVar(&cfg.PlaudPollInterval, "plaud-poll-interval", cfg.PlaudPollInterval, "Plaud pull sync polling interval")
+	fs.Int64Var(&cfg.PlaudMaxFileBytes, "plaud-max-file-bytes", cfg.PlaudMaxFileBytes, "Maximum Plaud audio file size in bytes (up to 512 MiB)")
+	fs.BoolVar(&cfg.AnkerLarkEnabled, "anker-lark-enabled", cfg.AnkerLarkEnabled, "Enable Anker recording bean pull sync via lark-cli")
+	fs.StringVar(&cfg.AnkerLarkBin, "anker-lark-bin", cfg.AnkerLarkBin, "Path to lark-cli binary")
+	fs.StringVar(&cfg.AnkerLarkProfile, "anker-lark-profile", cfg.AnkerLarkProfile, "Optional lark-cli profile name")
+	fs.StringVar(&cfg.AnkerLarkOwnerIDs, "anker-lark-owner-ids", cfg.AnkerLarkOwnerIDs, "Comma-separated Feishu owner IDs for minutes search")
+	fs.StringVar(&cfg.AnkerLarkFilterMode, "anker-lark-filter-mode", cfg.AnkerLarkFilterMode, "Anker lark filter mode (anker, audio_only, all)")
+	fs.DurationVar(&cfg.AnkerLarkPollInterval, "anker-lark-poll-interval", cfg.AnkerLarkPollInterval, "Anker lark pull sync polling interval")
+	fs.DurationVar(&cfg.AnkerLarkCommandTimeout, "anker-lark-command-timeout", cfg.AnkerLarkCommandTimeout, "Per-command timeout for lark-cli and media HEAD requests")
+	fs.Int64Var(&cfg.AnkerLarkMaxFileBytes, "anker-lark-max-file-bytes", cfg.AnkerLarkMaxFileBytes, "Maximum allowed media download size in bytes for Anker lark pull sync")
 }

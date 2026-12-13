@@ -38,7 +38,7 @@ func TestWebUIIntegrationWithHTTPAPIAndDraftApprovalImmutability(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ingest.NewService: %v", err)
 	}
-	appSvc, err := service.New(store, ingestSvc, nil)
+	appSvc, err := service.New(store, nil)
 	if err != nil {
 		t.Fatalf("service.New: %v", err)
 	}

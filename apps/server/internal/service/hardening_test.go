@@ -1,19 +1,20 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/tiaot33/heard/apps/server/internal/ingest"
 	"github.com/tiaot33/heard/apps/server/internal/pipeline"
 	"github.com/tiaot33/heard/apps/server/internal/provider"
 )
@@ -407,25 +408,23 @@ func TestNoLLMPipelinePreservesHumanApprovedSummaryAndBackfillsDuration(t *testi
 	ctx := t.Context()
 	svc, store, dataDir := setupServiceTest(t)
 
-	audioPath := filepath.Join(dataDir, "no-hint.mp3")
-	audioBytes := []byte("fake-mp3-audio-payload-without-duration-hint")
-	if err := os.WriteFile(audioPath, audioBytes, 0o600); err != nil {
-		t.Fatalf("write audio: %v", err)
-	}
-	sum := sha256.Sum256(audioBytes)
-	ingestOut, err := svc.IngestAudio(ctx, IngestAudioInput{
-		FilePath: audioPath,
-		Meta: map[string]any{
-			"schema_version": "1.0",
-			"source_type":    "phone_memo",
-			"channel_layout": "mono_mixed",
-			"codec":          "mp3",
-			"started_at":     "2026-12-12T10:00:00Z",
-			"sha256":         hex.EncodeToString(sum[:]),
-		},
-	})
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ingestSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger)
 	if err != nil {
-		t.Fatalf("IngestAudio: %v", err)
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+	audioBytes := []byte("fake-mp3-audio-payload-without-duration-hint")
+	sum := sha256.Sum256(audioBytes)
+	ingestOut, err := ingestSvc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "phone_memo",
+		ChannelLayout: "mono_mixed",
+		Codec:         "mp3",
+		StartedAt:     "2026-12-12T10:00:00Z",
+		SHA256:        hex.EncodeToString(sum[:]),
+	}, "no-hint.mp3", bytes.NewReader(audioBytes))
+	if err != nil {
+		t.Fatalf("IngestStream: %v", err)
 	}
 
 	sumDraft, err := svc.ProposeEditRawPayload(ctx, ingestOut.SessionID, "update_summary", []byte(`{

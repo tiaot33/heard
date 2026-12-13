@@ -9,8 +9,6 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -18,7 +16,6 @@ import (
 	"uuid"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
-	"github.com/tiaot33/heard/apps/server/internal/ingest"
 	"github.com/tiaot33/heard/apps/server/internal/provider"
 	"github.com/tiaot33/heard/apps/server/internal/search"
 	"github.com/tiaot33/heard/apps/server/internal/stats"
@@ -27,6 +24,8 @@ import (
 const (
 	DefaultSessionsLimit       = 20
 	MaxSessionsLimit           = 100
+	DefaultDraftsLimit         = 20
+	MaxDraftsLimit             = 100
 	DefaultTranscriptPageRunes = 350
 	MinTranscriptPageRunes     = 200
 	MaxTranscriptPageRunes     = 500
@@ -53,18 +52,16 @@ func validationErrorf(format string, args ...any) error {
 
 type Service struct {
 	store    *db.Store
-	ingest   *ingest.Service
 	searcher *search.Searcher
 	now      func() time.Time
 }
 
-func New(store *db.Store, ingestSvc *ingest.Service, embedder provider.EmbeddingProvider) (*Service, error) {
+func New(store *db.Store, embedder provider.EmbeddingProvider) (*Service, error) {
 	if store == nil {
 		return nil, errors.New("store is required")
 	}
 	return &Service{
 		store:    store,
-		ingest:   ingestSvc,
 		searcher: search.NewSearcher(store, embedder),
 		now:      func() time.Time { return time.Now().UTC() },
 	}, nil
@@ -1162,83 +1159,6 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 	}, nil
 }
 
-type IngestAudioInput struct {
-	FilePath string         `json:"file_path" jsonschema:"Path to a local regular audio file"`
-	Meta     map[string]any `json:"meta" jsonschema:"Metadata object strictly matching ingest-meta.schema.json"`
-}
-
-type IngestAudioOutput struct {
-	JobID        string `json:"job_id"`
-	SessionID    string `json:"session_id"`
-	AssetID      string `json:"asset_id"`
-	Role         string `json:"role"`
-	Deduplicated bool   `json:"deduplicated"`
-	Status       string `json:"status"`
-}
-
-func (s *Service) IngestAudio(ctx context.Context, in IngestAudioInput) (IngestAudioOutput, error) {
-	if in.Meta == nil {
-		return IngestAudioOutput{}, validationErrorf("meta is required")
-	}
-	rawMeta, err := json.Marshal(in.Meta)
-	if err != nil {
-		return IngestAudioOutput{}, validationErrorf("invalid meta object: %v", err)
-	}
-	return s.IngestAudioRawMeta(ctx, in.FilePath, rawMeta)
-}
-
-func (s *Service) IngestAudioRawMeta(ctx context.Context, filePath string, rawMeta []byte) (IngestAudioOutput, error) {
-	if s.ingest == nil {
-		return IngestAudioOutput{}, errors.New("ingest service is not configured")
-	}
-	filePath = strings.TrimSpace(filePath)
-	if filePath == "" {
-		return IngestAudioOutput{}, validationErrorf("file_path is required")
-	}
-
-	meta, err := ingest.ParseAndValidateMeta(rawMeta)
-	if err != nil {
-		if valErr, ok := errors.AsType[*ingest.ValidationError](err); ok {
-			return IngestAudioOutput{}, &ValidationError{Msg: valErr.Msg}
-		}
-		return IngestAudioOutput{}, err
-	}
-
-	info, err := os.Stat(filePath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return IngestAudioOutput{}, validationErrorf("audio file does not exist: %s", filePath)
-		}
-		return IngestAudioOutput{}, fmt.Errorf("stat audio file: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return IngestAudioOutput{}, validationErrorf("file_path must point to a regular file")
-	}
-
-	f, err := os.Open(filePath)
-	if err != nil {
-		return IngestAudioOutput{}, fmt.Errorf("open audio file: %w", err)
-	}
-	defer f.Close()
-
-	res, err := s.ingest.IngestStream(ctx, meta, filepath.Base(filePath), f)
-	if err != nil {
-		if valErr, ok := errors.AsType[*ingest.ValidationError](err); ok {
-			return IngestAudioOutput{}, &ValidationError{Msg: valErr.Msg}
-		}
-		return IngestAudioOutput{}, err
-	}
-
-	return IngestAudioOutput{
-		JobID:        res.JobID,
-		SessionID:    res.SessionID,
-		AssetID:      res.AssetID,
-		Role:         res.Role,
-		Deduplicated: res.Deduplicated,
-		Status:       res.Status,
-	}, nil
-}
-
 type JobStatusOutput struct {
 	JobID     string `json:"job_id"`
 	SessionID string `json:"session_id"`
@@ -1330,8 +1250,9 @@ type EditDraftItem struct {
 }
 
 type ListDraftsInput struct {
-	SessionID string
-	Status    string
+	SessionID string `json:"session_id,omitempty"`
+	Status    string `json:"status,omitempty"`
+	Limit     int    `json:"limit,omitzero"`
 }
 
 func (s *Service) ProposeEdit(ctx context.Context, in ProposeEditInput) (ProposeEditOutput, error) {
@@ -1572,6 +1493,9 @@ func (s *Service) ListDrafts(ctx context.Context, in ListDraftsInput) ([]EditDra
 	if status != "" && status != "pending_review" && status != "approved" && status != "rejected" {
 		return nil, validationErrorf("invalid status %q (expected pending_review, approved, or rejected)", status)
 	}
+	if in.Limit < 0 {
+		return nil, validationErrorf("limit must be >= 0")
+	}
 
 	var (
 		sqlBuf strings.Builder
@@ -1591,6 +1515,10 @@ func (s *Service) ListDrafts(ctx context.Context, in ListDraftsInput) ([]EditDra
 		args = append(args, status)
 	}
 	sqlBuf.WriteString(` ORDER BY created_at DESC, id DESC`)
+	if in.Limit > 0 {
+		sqlBuf.WriteString(` LIMIT ?`)
+		args = append(args, min(in.Limit, MaxDraftsLimit))
+	}
 
 	rows, err := s.store.Reader().QueryContext(ctx, sqlBuf.String(), args...)
 	if err != nil {

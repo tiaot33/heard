@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -14,11 +16,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/tiaot33/heard/apps/server/internal/cli"
 	"github.com/tiaot33/heard/apps/server/internal/config"
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/httpapi"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
+	"github.com/tiaot33/heard/apps/server/internal/mcp"
 	"github.com/tiaot33/heard/apps/server/internal/pipeline"
 	"github.com/tiaot33/heard/apps/server/internal/provider"
 	"github.com/tiaot33/heard/apps/server/internal/pullsync"
@@ -26,38 +28,78 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/web"
 )
 
+var version = mcp.ServerVersion
+
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	if err := run(os.Args[1:], os.Stdout, os.Getenv); err != nil {
 		fmt.Fprintf(os.Stderr, "heard: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(args []string) error {
-	if len(args) == 0 {
-		return errors.New(cli.UsageText)
-	}
-	if args[0] == "serve" {
-		return runServe(args[1:])
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	return cli.Run(ctx, args, cli.IO{
-		Getenv: os.Getenv,
-		Stdin:  os.Stdin,
-		Stdout: os.Stdout,
-		Stderr: os.Stderr,
-	})
-}
-
-func runServe(args []string) error {
-	cfg, err := config.Load(args, os.Getenv)
+func run(args []string, stdout io.Writer, getenv func(string) string) error {
+	serveArgs, showHelp, showVersion, err := parseServeArgs(args)
 	if err != nil {
 		return err
 	}
+	if showHelp {
+		writeUsage(stdout)
+		return nil
+	}
+	if showVersion {
+		fmt.Fprintf(stdout, "heard %s\n", version)
+		return nil
+	}
 
+	cfg, err := config.Load(serveArgs, getenv)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			writeUsage(stdout)
+			return nil
+		}
+		return err
+	}
+	return runServe(cfg)
+}
+
+func parseServeArgs(args []string) (serveArgs []string, showHelp bool, showVersion bool, err error) {
+	if len(args) > 0 && args[0] == "serve" {
+		args = args[1:]
+	}
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		return nil, false, false, fmt.Errorf(
+			"unknown subcommand %q: heard is a pure server daemon (run `heard [flags]` or `heard serve [flags]`); use the Web Console (GET /) or Streamable HTTP MCP (POST /mcp) instead",
+			args[0],
+		)
+	}
+	if len(args) == 1 {
+		switch args[0] {
+		case "-h", "--help", "-help":
+			return nil, true, false, nil
+		case "-v", "--version", "-version":
+			return nil, false, true, nil
+		}
+	}
+	return args, false, false, nil
+}
+
+func writeUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage:")
+	fmt.Fprintln(w, "  heard [flags]")
+	fmt.Fprintln(w, "  heard serve [flags]")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "heard is the personal voice memory server daemon.")
+	fmt.Fprintln(w, "Use the Web Console (GET /) for human operations and Streamable HTTP MCP (POST /mcp) for AI assistants.")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Options:")
+	fmt.Fprintln(w, "  -h, --help       Show this help message and exit")
+	fmt.Fprintln(w, "  -v, --version    Print version and exit")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Server flags:")
+	config.WriteFlagDefaults(w)
+}
+
+func runServe(cfg config.Config) error {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -89,7 +131,7 @@ func runServe(args []string) error {
 		return fmt.Errorf("init embedding provider: %w", err)
 	}
 
-	appSvc, err := service.New(store, ingestSvc, emb)
+	appSvc, err := service.New(store, emb)
 	if err != nil {
 		return fmt.Errorf("init app service: %w", err)
 	}

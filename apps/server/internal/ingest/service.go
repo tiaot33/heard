@@ -287,7 +287,7 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 		return Result{}, validationErrorf("audio payload must not be empty")
 	}
 	if staged.SHA256 != meta.SHA256 {
-		return Result{}, validationErrorf("sha256 mismatch: expected %s, got %s", meta.SHA256, staged.SHA256)
+		return Result{}, validationErrorf("sha256 mismatch: audio content does not match meta.sha256")
 	}
 
 	ext, codec, err := resolveSafeExtension(staged.OriginalFilename, meta.Codec)

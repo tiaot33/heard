@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,7 +34,14 @@ func (stubEmbedder) Embed(_ context.Context, _ []string) (provider.EmbeddingResu
 	}, nil
 }
 
-func setupMCPFixture(t *testing.T) (*service.Service, string) {
+type mcpFixture struct {
+	svc        *service.Service
+	jobID      string
+	secretPath string
+	secretHash string
+}
+
+func setupMCPFixture(t *testing.T) mcpFixture {
 	t.Helper()
 	ctx := t.Context()
 	dataDir := t.TempDir()
@@ -91,16 +100,38 @@ func setupMCPFixture(t *testing.T) (*service.Service, string) {
 	if err != nil {
 		t.Fatalf("ingest.NewService: %v", err)
 	}
-	svc, err := service.New(store, ingestSvc, stubEmbedder{})
+	audioBytes := []byte("RIFF-mcp-seeded-job-audio")
+	audioSum := sha256.Sum256(audioBytes)
+	ingestRes, err := ingestSvc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "manual_import",
+		ChannelLayout: "mono_mixed",
+		Codec:         "wav",
+		StartedAt:     "2026-12-01T08:00:00Z",
+		DurationMs:    new(int64(4000)),
+		SHA256:        hex.EncodeToString(audioSum[:]),
+	}, "seeded.wav", bytes.NewReader(audioBytes))
+	if err != nil {
+		t.Fatalf("seed ingest job: %v", err)
+	}
+
+	secretContent := []byte("TOP-SECRET-SERVER-FILE")
+	secretPath := filepath.Join(dataDir, "secret.txt")
+	if err := os.WriteFile(secretPath, secretContent, 0o600); err != nil {
+		t.Fatalf("write secret file: %v", err)
+	}
+	secretSum := sha256.Sum256(secretContent)
+
+	svc, err := service.New(store, stubEmbedder{})
 	if err != nil {
 		t.Fatalf("service.New: %v", err)
 	}
-
-	audioPath := filepath.Join(dataDir, "mcp-ingest.wav")
-	if err := os.WriteFile(audioPath, []byte("RIFF-mcp-test-audio-bytes"), 0o600); err != nil {
-		t.Fatalf("write test audio: %v", err)
+	return mcpFixture{
+		svc:        svc,
+		jobID:      ingestRes.JobID,
+		secretPath: secretPath,
+		secretHash: hex.EncodeToString(secretSum[:]),
 	}
-	return svc, audioPath
 }
 
 func decodeToolJSON[T any](t *testing.T, res *sdkmcp.CallToolResult) T {
@@ -122,31 +153,97 @@ func decodeToolJSON[T any](t *testing.T, res *sdkmcp.CallToolResult) T {
 	return out
 }
 
-func runAll8ToolsFlow(t *testing.T, session *sdkmcp.ClientSession, audioPath string) {
-	t.Helper()
+func TestMCPStreamableHTTPAllToolsAndSecurity(t *testing.T) {
 	ctx := t.Context()
+	fx := setupMCPFixture(t)
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ts := httptest.NewServer(NewStreamableHTTPHandler(fx.svc, logger))
+	defer ts.Close()
+
+	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-http-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, &sdkmcp.StreamableClientTransport{
+		Endpoint: ts.URL,
+	}, nil)
+	if err != nil {
+		t.Fatalf("Streamable HTTP client.Connect: %v", err)
+	}
+	defer session.Close()
 
 	toolsRes, err := session.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
+	readOnlyByTool := make(map[string]bool, len(toolsRes.Tools))
 	var names []string
 	for _, tool := range toolsRes.Tools {
 		names = append(names, tool.Name)
+		if tool.Annotations != nil {
+			readOnlyByTool[tool.Name] = tool.Annotations.ReadOnlyHint
+		}
 	}
 	slices.Sort(names)
 	wantNames := []string{
+		"add_hotwords",
+		"delete_hotwords",
 		"get_job_status",
 		"get_session_overview",
 		"get_transcript_page",
 		"get_voice_stats",
-		"ingest_audio",
+		"list_drafts",
+		"list_hotwords",
 		"list_sessions",
 		"propose_edit",
 		"search_memories",
 	}
 	if !slices.Equal(names, wantNames) {
 		t.Fatalf("registered tools = %v, want %v", names, wantNames)
+	}
+	if slices.Contains(names, "ingest_audio") {
+		t.Fatal("ingest_audio must not be registered on HTTP MCP")
+	}
+	for _, roTool := range []string{
+		"get_job_status",
+		"get_session_overview",
+		"get_transcript_page",
+		"get_voice_stats",
+		"list_drafts",
+		"list_hotwords",
+		"list_sessions",
+		"search_memories",
+	} {
+		if !readOnlyByTool[roTool] {
+			t.Fatalf("tool %q must declare ReadOnlyHint=true", roTool)
+		}
+	}
+
+	// Verify ingest_audio cannot be called to probe or hash arbitrary local server paths.
+	ingestRes, ingestErr := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "ingest_audio",
+		Arguments: map[string]any{
+			"file_path": fx.secretPath,
+			"meta": map[string]any{
+				"schema_version": "1.0",
+				"source_type":    "manual_import",
+				"channel_layout": "mono_mixed",
+				"codec":          "wav",
+				"started_at":     "2026-12-01T08:00:00Z",
+				"sha256":         strings.Repeat("0", 64),
+			},
+		},
+	})
+	if ingestErr == nil && (ingestRes == nil || !ingestRes.IsError) {
+		t.Fatalf("calling removed ingest_audio must fail, got res=%+v err=%v", ingestRes, ingestErr)
+	}
+	if ingestErr != nil && strings.Contains(ingestErr.Error(), fx.secretHash) {
+		t.Fatalf("ingest_audio error leaked secret hash: %v", ingestErr)
+	}
+	if ingestRes != nil {
+		for _, c := range ingestRes.Content {
+			if tc, ok := c.(*sdkmcp.TextContent); ok && strings.Contains(tc.Text, fx.secretHash) {
+				t.Fatalf("ingest_audio response leaked secret hash: %s", tc.Text)
+			}
+		}
 	}
 
 	statsRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
@@ -215,6 +312,104 @@ func runAll8ToolsFlow(t *testing.T, session *sdkmcp.ClientSession, audioPath str
 		t.Fatalf("unexpected propose_edit output: %+v", editOut)
 	}
 
+	edit2Res, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "propose_edit",
+		Arguments: map[string]any{
+			"session_id": sessionID,
+			"edit_type":  "update_title",
+			"payload":    map[string]any{"title": "Q4 报价评审终版"},
+			"reason":     "标题更清晰",
+		},
+	})
+	if err != nil {
+		t.Fatalf("call propose_edit 2: %v", err)
+	}
+	edit2Out := decodeToolJSON[service.ProposeEditOutput](t, edit2Res)
+
+	// list_drafts: default status = pending_review
+	draftsRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "list_drafts",
+		Arguments: map[string]any{"session_id": sessionID},
+	})
+	if err != nil {
+		t.Fatalf("call list_drafts: %v", err)
+	}
+	draftsOut := decodeToolJSON[listDraftsOutput](t, draftsRes)
+	if draftsOut.Total != 2 || len(draftsOut.Drafts) != 2 {
+		t.Fatalf("list_drafts default = %+v, want 2 pending drafts", draftsOut)
+	}
+
+	// list_drafts with limit=1
+	limitedRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "list_drafts",
+		Arguments: map[string]any{"session_id": sessionID, "limit": 1},
+	})
+	if err != nil {
+		t.Fatalf("call list_drafts limit=1: %v", err)
+	}
+	limitedOut := decodeToolJSON[listDraftsOutput](t, limitedRes)
+	if limitedOut.Total != 1 || len(limitedOut.Drafts) != 1 {
+		t.Fatalf("list_drafts limit=1 = %+v, want 1 draft", limitedOut)
+	}
+
+	// Approve one draft via service, then verify status filters (default, approved, all).
+	if _, err := fx.svc.ApproveDraft(ctx, edit2Out.DraftID); err != nil {
+		t.Fatalf("ApproveDraft: %v", err)
+	}
+
+	pendingRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "list_drafts",
+		Arguments: map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("call list_drafts pending: %v", err)
+	}
+	pendingOut := decodeToolJSON[listDraftsOutput](t, pendingRes)
+	if pendingOut.Total != 1 || pendingOut.Drafts[0].DraftID != editOut.DraftID {
+		t.Fatalf("list_drafts pending = %+v, want only %s", pendingOut, editOut.DraftID)
+	}
+
+	approvedRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "list_drafts",
+		Arguments: map[string]any{"status": "approved"},
+	})
+	if err != nil {
+		t.Fatalf("call list_drafts approved: %v", err)
+	}
+	approvedOut := decodeToolJSON[listDraftsOutput](t, approvedRes)
+	if approvedOut.Total != 1 || approvedOut.Drafts[0].DraftID != edit2Out.DraftID {
+		t.Fatalf("list_drafts approved = %+v, want only %s", approvedOut, edit2Out.DraftID)
+	}
+
+	allDraftsRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "list_drafts",
+		Arguments: map[string]any{"status": "all"},
+	})
+	if err != nil {
+		t.Fatalf("call list_drafts all: %v", err)
+	}
+	allDraftsOut := decodeToolJSON[listDraftsOutput](t, allDraftsRes)
+	if allDraftsOut.Total != 2 {
+		t.Fatalf("list_drafts all = %+v, want 2", allDraftsOut)
+	}
+
+	// list_drafts validation errors
+	badStatusRes, badStatusErr := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "list_drafts",
+		Arguments: map[string]any{"status": "bogus"},
+	})
+	if badStatusErr == nil && !badStatusRes.IsError {
+		t.Fatalf("expected error for invalid list_drafts status, got %+v", badStatusRes)
+	}
+
+	badLimitRes, badLimitErr := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "list_drafts",
+		Arguments: map[string]any{"limit": -5},
+	})
+	if badLimitErr == nil && !badLimitRes.IsError {
+		t.Fatalf("expected error for negative list_drafts limit, got %+v", badLimitRes)
+	}
+
 	listRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
 		Name:      "list_sessions",
 		Arguments: map[string]any{"limit": 10},
@@ -223,98 +418,96 @@ func runAll8ToolsFlow(t *testing.T, session *sdkmcp.ClientSession, audioPath str
 		t.Fatalf("call list_sessions: %v", err)
 	}
 	listOut := decodeToolJSON[service.ListSessionsOutput](t, listRes)
-	if len(listOut.Sessions) != 1 || listOut.Sessions[0].SessionID != sessionID {
+	if len(listOut.Sessions) != 2 {
 		t.Fatalf("unexpected list_sessions output: %+v", listOut)
-	}
-
-	rawAudio, err := os.ReadFile(audioPath)
-	if err != nil {
-		t.Fatalf("read test audio: %v", err)
-	}
-	sum := sha256.Sum256(rawAudio)
-	ingestRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
-		Name: "ingest_audio",
-		Arguments: map[string]any{
-			"file_path": audioPath,
-			"meta": map[string]any{
-				"schema_version": "1.0",
-				"source_type":    "manual_import",
-				"channel_layout": "mono_mixed",
-				"codec":          "wav",
-				"started_at":     "2026-12-01T08:00:00Z",
-				"duration_ms":    4000,
-				"sha256":         hex.EncodeToString(sum[:]),
-			},
-		},
-	})
-	if err != nil {
-		t.Fatalf("call ingest_audio: %v", err)
-	}
-	ingestOut := decodeToolJSON[service.IngestAudioOutput](t, ingestRes)
-	if ingestOut.JobID == "" || ingestOut.Status != "queued" {
-		t.Fatalf("unexpected ingest_audio output: %+v", ingestOut)
 	}
 
 	jobRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
 		Name:      "get_job_status",
-		Arguments: map[string]any{"job_id": ingestOut.JobID},
+		Arguments: map[string]any{"job_id": fx.jobID},
 	})
 	if err != nil {
 		t.Fatalf("call get_job_status: %v", err)
 	}
 	jobOut := decodeToolJSON[service.JobStatusOutput](t, jobRes)
-	if jobOut.JobID != ingestOut.JobID || jobOut.Status != "queued" {
+	if jobOut.JobID != fx.jobID || jobOut.Status != "queued" {
 		t.Fatalf("unexpected get_job_status output: %+v", jobOut)
 	}
-}
 
-func TestMCPStdioPipeAll8ToolsAnd5StepFlow(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	svc, audioPath := setupMCPFixture(t)
-
-	c2sR, c2sW := io.Pipe()
-	s2cR, s2cW := io.Pipe()
-
-	srvErrCh := make(chan error, 1)
-	go func() {
-		srvErrCh <- RunIO(ctx, svc, c2sR, s2cW)
-	}()
-
-	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-stdio-client", Version: "1.0.0"}, nil)
-	session, err := client.Connect(ctx, &sdkmcp.IOTransport{Reader: s2cR, Writer: c2sW}, nil)
+	// Hotwords tools: list -> add -> list -> delete -> list + validation
+	hwEmptyRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "list_hotwords",
+		Arguments: map[string]any{},
+	})
 	if err != nil {
-		t.Fatalf("stdio client.Connect: %v", err)
+		t.Fatalf("call list_hotwords empty: %v", err)
+	}
+	hwEmpty := decodeToolJSON[listHotwordsOutput](t, hwEmptyRes)
+	if hwEmpty.Total != 0 || len(hwEmpty.Hotwords) != 0 {
+		t.Fatalf("expected empty hotwords, got %+v", hwEmpty)
 	}
 
-	runAll8ToolsFlow(t, session, audioPath)
-
-	_ = session.Close()
-	cancel()
-	select {
-	case <-srvErrCh:
-	case <-time.After(3 * time.Second):
-		t.Fatal("RunIO did not exit after client closed")
-	}
-}
-
-func TestMCPStreamableHTTPAll8ToolsAnd5StepFlow(t *testing.T) {
-	ctx := t.Context()
-	svc, audioPath := setupMCPFixture(t)
-
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	ts := httptest.NewServer(NewStreamableHTTPHandler(svc, logger))
-	defer ts.Close()
-
-	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-http-client", Version: "1.0.0"}, nil)
-	session, err := client.Connect(ctx, &sdkmcp.StreamableClientTransport{
-		Endpoint: ts.URL,
-	}, nil)
+	hwAddRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "add_hotwords",
+		Arguments: map[string]any{"words": []string{"  Deepgram  ", "CoreAudio", "Deepgram", "张三"}},
+	})
 	if err != nil {
-		t.Fatalf("Streamable HTTP client.Connect: %v", err)
+		t.Fatalf("call add_hotwords: %v", err)
 	}
-	defer session.Close()
+	hwAdd := decodeToolJSON[service.AddHotwordsOutput](t, hwAddRes)
+	if hwAdd.Added != 3 || hwAdd.Total != 3 {
+		t.Fatalf("add_hotwords = %+v, want added=3 total=3", hwAdd)
+	}
 
-	runAll8ToolsFlow(t, session, audioPath)
+	hwAddDupRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "add_hotwords",
+		Arguments: map[string]any{"words": []string{"CoreAudio", "SQLite"}},
+	})
+	if err != nil {
+		t.Fatalf("call add_hotwords dedup: %v", err)
+	}
+	hwAddDup := decodeToolJSON[service.AddHotwordsOutput](t, hwAddDupRes)
+	if hwAddDup.Added != 1 || hwAddDup.Total != 4 {
+		t.Fatalf("add_hotwords dedup = %+v, want added=1 total=4", hwAddDup)
+	}
+
+	hwListRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "list_hotwords",
+		Arguments: map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("call list_hotwords populated: %v", err)
+	}
+	hwList := decodeToolJSON[listHotwordsOutput](t, hwListRes)
+	if hwList.Total != 4 {
+		t.Fatalf("list_hotwords = %+v, want total=4", hwList)
+	}
+
+	hwDelRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "delete_hotwords",
+		Arguments: map[string]any{"words": []string{" Deepgram ", "NotPresent"}},
+	})
+	if err != nil {
+		t.Fatalf("call delete_hotwords: %v", err)
+	}
+	hwDel := decodeToolJSON[service.DeleteHotwordsOutput](t, hwDelRes)
+	if hwDel.Deleted != 1 || hwDel.Total != 3 {
+		t.Fatalf("delete_hotwords = %+v, want deleted=1 total=3", hwDel)
+	}
+
+	hwEmptyAddRes, hwEmptyAddErr := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "add_hotwords",
+		Arguments: map[string]any{"words": []string{}},
+	})
+	if hwEmptyAddErr == nil && !hwEmptyAddRes.IsError {
+		t.Fatalf("expected error for empty add_hotwords, got %+v", hwEmptyAddRes)
+	}
+
+	hwEmptyDelRes, hwEmptyDelErr := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "delete_hotwords",
+		Arguments: map[string]any{"words": []string{}},
+	})
+	if hwEmptyDelErr == nil && !hwEmptyDelRes.IsError {
+		t.Fatalf("expected error for empty delete_hotwords, got %+v", hwEmptyDelRes)
+	}
 }
