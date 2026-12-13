@@ -5,7 +5,8 @@ use heard_desktop::model::{
     AppRuleMembership, ConnectionTestState, ConnectionTestTone, DEFAULT_END_GRACE_PLACEHOLDER,
     DEFAULT_WHITELIST_HOLD_PLACEHOLDER, ProbeContext, QuickStartDraft, SettingsDraft,
     SettingsFormState, StatusTone, TokenEditAction, TrayPresentation,
-    active_audio_app_rule_membership, app_rule_membership, effective_server_url_for_ui,
+    active_audio_app_rule_membership, app_rule_membership, blocked_meeting_app_names,
+    effective_server_url_for_ui, exclusion_added_feedback,
     filter_active_audio_apps, filter_builtin_blacklist_entries, filter_builtin_meeting_apps,
     filter_installed_apps, format_active_audio_row_title, localized_alert_display, primary_alert,
     truncate_display_text, validated_web_console_url_for_settings,
@@ -13,7 +14,7 @@ use heard_desktop::model::{
 };
 use heard_desktop::platform::{
     InstalledApp, SystemSettingsPane, detect_system_locale, discover_installed_apps,
-    open_directory, open_http_url, open_system_settings,
+    open_directory, open_http_url, open_system_settings, request_microphone_access,
 };
 use heard_desktop::tray::{TrayActions, mount_tray};
 use heard_recorder::cli::{AudioCodec, RecorderConfig};
@@ -26,7 +27,7 @@ use heard_recorder::runtime::{
 use heard_recorder::uploader::{ServerConnectionReport, probe_server_connection};
 use nsh_base::{button, switch, theme};
 use nsh_core::color::rgb;
-use nsh_core::desktop::WindowAttributes;
+use nsh_core::desktop::{WindowAttributes, WindowFrame};
 use nsh_core::element::desktop::{
     Window, current_window, on_quit_request, on_reopen, quit as nsh_quit, set_tray,
     window as app_window,
@@ -161,7 +162,7 @@ enum AppPickerTab {
     InstalledApps,
 }
 
-const INSTALLED_APPS_RENDER_CAP: usize = 40;
+const INSTALLED_APPS_RENDER_CAP: usize = 8;
 
 fn styled_input(
     value_fn: impl Fn() -> String + 'static,
@@ -243,6 +244,148 @@ fn secondary_button(
         )
 }
 
+fn hint_text(label: impl Fn() -> &'static str + 'static) -> nsh_core::element::Text {
+    text(label)
+        .text_size(px(11.0))
+        .text_color(move || theme().muted_foreground)
+}
+
+/// One option of a small segmented choice; the selected one is filled so it reads at a glance.
+fn choice_button(
+    label: impl Fn() -> &'static str + 'static,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    button()
+        .on_press(on_press)
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if selected() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .child(text(label).text_size(px(12.0)).text_color(move || {
+            if selected() {
+                theme().primary_foreground
+            } else {
+                theme().foreground
+            }
+        }))
+}
+
+/// A labelled numeric input whose border turns red and shows its own message while invalid.
+fn number_field(
+    label: impl Fn() -> &'static str + 'static,
+    value_fn: impl Fn() -> String + 'static,
+    on_change_fn: impl Fn(&str) + 'static,
+    placeholder: &'static str,
+    error_fn: impl Fn() -> Option<String> + Copy + 'static,
+) -> nsh_core::element::View {
+    view()
+        .flex_1()
+        .gap(px(4.0))
+        .child(
+            text(label)
+                .text_size(px(11.0))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(
+            nsh_core::element::input()
+                .value(value_fn)
+                .placeholder(placeholder)
+                .on_change(on_change_fn)
+                .h(px(32.0))
+                .px(px(10.0))
+                .text_size(px(13.0))
+                .text_color(move || theme().foreground)
+                .bg(move || theme().background)
+                .border_1()
+                .border_color(move || {
+                    if error_fn().is_some() {
+                        theme().destructive
+                    } else {
+                        theme().border
+                    }
+                })
+                .rounded(px(6.0)),
+        )
+        .child(when(
+            move || error_fn().is_some(),
+            move || {
+                text(move || error_fn().unwrap_or_default())
+                    .text_size(px(10.5))
+                    .text_color(move || theme().destructive)
+            },
+        ))
+}
+
+/// One numbered line of the first-run checklist; the number becomes a check mark once done.
+fn setup_step(
+    number: &'static str,
+    title: impl Fn() -> &'static str + 'static,
+    desc: impl Fn() -> &'static str + 'static,
+    done: impl Fn() -> bool + Copy + 'static,
+) -> nsh_core::element::View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            view()
+                .w(px(20.0))
+                .h(px(20.0))
+                .rounded(px(999.0))
+                .items_center()
+                .justify_center()
+                .bg(move || if done() { theme().primary } else { theme().muted })
+                .child(
+                    text(move || if done() { "✓" } else { number })
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || {
+                            if done() {
+                                theme().primary_foreground
+                            } else {
+                                theme().muted_foreground
+                            }
+                        }),
+                ),
+        )
+        .child(
+            view()
+                .flex_1()
+                .gap(px(2.0))
+                .child(text(title).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(
+                    move || {
+                        if done() {
+                            theme().muted_foreground
+                        } else {
+                            theme().foreground
+                        }
+                    },
+                ))
+                .child(hint_text(desc)),
+        )
+}
+
+fn compact_switch() -> nsh_base::SwitchElement {
+    switch()
+        .track_class("w-7 rounded-full bg-muted p-0.5 checked:bg-primary")
+        .thumb_class("size-3 rounded-full bg-background checked:translate-x-3")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveWindowMode {
     Hidden,
@@ -259,19 +402,25 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     let language_pref_sig = signal(initial_prefs.language);
     let locale_sig = signal(initial_prefs.language.resolve(detect_system_locale()));
 
+    // Until a server is configured nothing can upload, so the first launch opens Settings with
+    // the setup checklist instead of leaving only an unexplained menu bar icon.
+    let open_on_launch = g.open_settings_on_launch || !initial_status.server_configured;
     let status_sig = signal(initial_status);
     // Single lazy-mounted native window reused for both Settings and Quick-Start. Using one
     // user NSWindow avoids both nsh's duplicate-NSWindow close leak and AppKit re-surfacing a
     // hidden sibling NSWindow when another window orders out.
-    let window_mounted = signal(g.open_settings_on_launch);
-    let window_mode = signal(if g.open_settings_on_launch {
+    let window_mounted = signal(open_on_launch);
+    let window_mode = signal(if open_on_launch {
         ActiveWindowMode::Settings
     } else {
         ActiveWindowMode::Hidden
     });
-    let settings_visible = signal(g.open_settings_on_launch);
+    // Quick-Start opened over a visible Settings window returns there instead of hiding it.
+    let quick_start_returns_to_settings = signal(false);
+    let settings_visible = signal(open_on_launch);
     let window_focus_tick = signal(0u64);
     let advanced_open = signal(false);
+    let revert_confirm = signal(false);
 
     let picker_tab = signal(AppPickerTab::ActiveAudio);
     let picker_search = signal(String::new());
@@ -374,7 +523,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         }
     };
 
-    if g.open_settings_on_launch {
+    if open_on_launch {
         trigger_installed_apps_scan();
     }
 
@@ -407,8 +556,18 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     };
 
     let open_quick_start = move || {
+        quick_start_returns_to_settings
+            .set(window_mode.get_untracked() == ActiveWindowMode::Settings);
         window_mounted.set(true);
         window_mode.set(ActiveWindowMode::QuickStart);
+        window_focus_tick.update(|n| *n = n.wrapping_add(1));
+    };
+    let leave_quick_start = move || {
+        window_mode.set(if quick_start_returns_to_settings.get_untracked() {
+            ActiveWindowMode::Settings
+        } else {
+            ActiveWindowMode::Hidden
+        });
         window_focus_tick.update(|n| *n = n.wrapping_add(1));
     };
 
@@ -447,6 +606,26 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             reconcile_conn_test_context();
         }
     });
+
+    {
+        // A start/stop error is superseded once the recorder actually changes state (e.g. a start
+        // that timed out behind a macOS permission prompt and then began recording anyway).
+        let last_state: Rc<RefCell<String>> =
+            Rc::new(RefCell::new(status_sig.get_untracked().state));
+        effect(move || {
+            let state = status_sig.get().state;
+            let mut prev = last_state.borrow_mut();
+            if *prev != state {
+                *prev = state;
+                if last_tray_error.get_untracked().is_some() {
+                    last_tray_error.set(None);
+                }
+                if feedback_is_error.get_untracked() && !feedback_from_conn_test.get_untracked() {
+                    set_feedback(false, false, None);
+                }
+            }
+        });
+    }
 
     {
         let last_notified_alert: Rc<RefCell<Option<PlatformAlertKind>>> = Rc::new(RefCell::new(None));
@@ -638,12 +817,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     let _ = thread::spawn(move || {
                         if is_rec {
                             match runtime.stop() {
-                                Ok(Some(sid)) => {
+                                Ok(Some(_)) => {
                                     emit_feedback(
                                         &host,
                                         false,
                                         true,
-                                        locale.fmt_stopped_session(&sid),
+                                        locale.t().feedback_recording_stopped,
                                     );
                                 }
                                 Ok(None) => {
@@ -665,12 +844,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             }
                         } else {
                             match runtime.start(None, Vec::new()) {
-                                Ok(sid) => {
+                                Ok(_) => {
                                     emit_feedback(
                                         &host,
                                         false,
                                         true,
-                                        locale.fmt_recording_started(&sid),
+                                        locale.t().feedback_recording_started,
                                     );
                                 }
                                 Err(err) => {
@@ -727,7 +906,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             true,
                             locale.t().feedback_outbox_flush_triggered,
                         ),
-                        Err(err) => emit_feedback(&host, true, true, format!("{err:#}")),
+                        Err(err) => emit_feedback(
+                            &host,
+                            true,
+                            true,
+                            locale.localize_runtime_error(&format!("{err:#}")),
+                        ),
                     });
                 }),
                 on_open_web_console: Box::new({
@@ -814,6 +998,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             let win = current_window();
             #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
             let tel_vis = Arc::clone(&g_win.telemetry);
+            // The shared window shrinks to fit the short Quick-Start form and gets the user's
+            // Settings size back afterwards.
+            let settings_size: Rc<RefCell<Option<(f32, f32)>>> = Rc::new(RefCell::new(None));
             effect(move || {
                 let _ = window_focus_tick.get();
                 match window_mode.get() {
@@ -823,6 +1010,13 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         invalidate_conn_test();
                     }
                     ActiveWindowMode::Settings => {
+                        if let Some((w, h)) = settings_size.borrow_mut().take() {
+                            win.set_bounds(WindowFrame {
+                                width: Some(px(w)),
+                                height: Some(px(h)),
+                                ..Default::default()
+                            });
+                        }
                         win.focus();
                         #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
                         {
@@ -848,6 +1042,19 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         }
                     }
                     ActiveWindowMode::QuickStart => {
+                        let mut saved = settings_size.borrow_mut();
+                        if saved.is_none() {
+                            let current = nsh_core::element::untracked(|| win.state())
+                                .map(|st| (st.bounds.size.width.0, st.bounds.size.height.0))
+                                .filter(|(w, h)| *w > 0.0 && *h > 0.0)
+                                .unwrap_or((820.0, 820.0));
+                            *saved = Some(current);
+                            win.set_bounds(WindowFrame {
+                                width: Some(px(480.0)),
+                                height: Some(px(330.0)),
+                                ..Default::default()
+                            });
+                        }
                         win.focus();
                     }
                 }
@@ -928,7 +1135,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         move || {
                                             quick_dialog_draft_sig
                                                 .set(QuickStartDraft::default());
-                                            window_mode.set(ActiveWindowMode::Hidden);
+                                            leave_quick_start();
                                         },
                                     ))
                                     .child(
@@ -937,19 +1144,19 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 let (title_hint, tags) = quick_dialog_draft_sig
                                                     .get()
                                                     .into_start_args();
-                                                window_mode.set(ActiveWindowMode::Hidden);
+                                                leave_quick_start();
                                                 let runtime = g_go.runtime.clone();
                                                 let host = g_go.host.clone();
                                                 let locale = locale_sig.get_untracked();
                                                 let _ = thread::spawn(move || {
                                                     match runtime.start(title_hint, tags) {
-                                                        Ok(sid) => {
+                                                        Ok(_) => {
                                                             emit_clear_quick_draft(&host, "dialog");
                                                             emit_feedback(
                                                                 &host,
                                                                 false,
                                                                 true,
-                                                                locale.fmt_recording_started(&sid),
+                                                                locale.t().feedback_recording_started,
                                                             );
                                                         }
                                                         Err(err) => emit_feedback(
@@ -995,9 +1202,100 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         let apply_lang_auto = apply_lang_settings.clone();
                         let apply_lang_zh = apply_lang_settings.clone();
                         let apply_lang_en = apply_lang_settings.clone();
+                        let g_stop_btn = Arc::clone(&g_settings);
+
+                        let server_done = move || {
+                            let st = status_sig.get();
+                            st.server_configured
+                                && (form_sig.with(|f| f.baseline.disk_auth_token_configured)
+                                    || st.auth_token_override_active)
+                        };
+                        let mic_done = move || {
+                            status_sig
+                                .get()
+                                .macos_tcc
+                                .map(|t| t.microphone_authorized)
+                                .unwrap_or(true)
+                        };
+                        let mic_denied = move || {
+                            status_sig.get().macos_tcc.is_some_and(|t| {
+                                !t.microphone_authorized && t.microphone_status != "Not Determined"
+                            })
+                        };
+                        let auto_done = move || status_sig.get().auto_detect;
+
+                        let set_auto_detect_now = {
+                            let g_ad = Arc::clone(&g_settings);
+                            move |next: bool| {
+                                let runtime = g_ad.runtime.clone();
+                                let host = g_ad.host.clone();
+                                let locale = locale_sig.get_untracked();
+                                let _ = thread::spawn(move || match runtime.set_auto_detect(next) {
+                                    Ok(_) => {
+                                        emit_sync_auto_detect(&host, next);
+                                        emit_feedback(
+                                            &host,
+                                            false,
+                                            false,
+                                            if next {
+                                                locale.t().feedback_auto_detect_enabled
+                                            } else {
+                                                locale.t().feedback_auto_detect_disabled
+                                            },
+                                        );
+                                    }
+                                    Err(err) => emit_feedback(
+                                        &host,
+                                        true,
+                                        false,
+                                        locale.fmt_toggle_auto_detect_failed(&format!("{err:#}")),
+                                    ),
+                                });
+                            }
+                        };
+                        let set_auto_setup = set_auto_detect_now.clone();
+                        let set_auto_card = set_auto_detect_now.clone();
+
+                        // Asks macOS for the microphone the first time; once the user has answered,
+                        // only System Settings can change it.
+                        let request_mic = {
+                            let g_m = Arc::clone(&g_settings);
+                            move || {
+                                let never_asked = status_sig
+                                    .get_untracked()
+                                    .macos_tcc
+                                    .is_some_and(|t| t.microphone_status == "Not Determined");
+                                if !never_asked {
+                                    if let Err(err) = open_system_settings(SystemSettingsPane::Microphone) {
+                                        set_feedback(true, false, Some(format!("{err:#}")));
+                                    }
+                                    return;
+                                }
+                                let runtime = g_m.runtime.clone();
+                                let host = g_m.host.clone();
+                                let locale = locale_sig.get_untracked();
+                                request_microphone_access(move |_granted| {
+                                    let _ = thread::spawn(move || {
+                                        let _ = runtime.refresh_tcc();
+                                        emit_feedback(&host, false, false, locale.t().feedback_tcc_refreshed);
+                                    });
+                                });
+                            }
+                        };
+                        let request_mic_setup = request_mic.clone();
+                        let request_mic_perm = request_mic.clone();
 
                         let do_save = move || {
                             let locale = locale_sig.get_untracked();
+                            revert_confirm.set(false);
+                            if !form_sig.with_untracked(SettingsFormState::is_dirty) {
+                                set_feedback(
+                                    false,
+                                    false,
+                                    Some(locale.t().nothing_to_save.to_owned()),
+                                );
+                                return;
+                            }
                             let mut begin_res = Err(String::new());
                             form_sig.update(|f| {
                                 begin_res = f.begin_save(locale);
@@ -1005,6 +1303,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             let (save_seq, delta) = match begin_res {
                                 Ok(pair) => pair,
                                 Err(err_msg) => {
+                                    if form_sig.with_untracked(|f| f.draft.field_errors(locale).count()) > 0 {
+                                        advanced_open.set(true);
+                                    }
                                     set_feedback(true, false, Some(err_msg));
                                     return;
                                 }
@@ -1022,16 +1323,13 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             );
                             let _ = thread::spawn(move || {
                                 match runtime.apply_settings_delta(delta) {
-                                    Ok(snap) => {
+                                    Ok(_) => {
                                         emit_save_done(&host, save_seq);
                                         emit_feedback(
                                             &host,
                                             false,
                                             false,
-                                            locale.fmt_saved_and_reloaded(
-                                                snap.audio_codec,
-                                                snap.auto_detect,
-                                            ),
+                                            locale.t().feedback_settings_saved,
                                         );
                                     }
                                     Err(err) => {
@@ -1040,7 +1338,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             &host,
                                             true,
                                             false,
-                                            locale.fmt_save_failed(&format!("{err:#}")),
+                                            locale.fmt_save_failed(
+                                                &locale.localize_runtime_error(&format!("{err:#}")),
+                                            ),
                                         );
                                     }
                                 }
@@ -1062,8 +1362,10 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 .flex_row()
                                 .justify_between()
                                 .items_center()
+                                .gap(px(12.0))
                                 .child(
                                     view()
+                                        .flex_1()
                                         .gap(px(2.0))
                                         .child(
                                             text(move || locale_sig.get().t().settings_heading)
@@ -1071,13 +1373,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(move || theme().foreground),
                                         )
-                                        .child(
-                                            text(move || locale_sig.get().t().settings_subtitle)
-                                                .text_size(px(11.0))
-                                                .text_color(move || theme().muted_foreground),
-                                        ),
+                                        .child(hint_text(move || {
+                                            locale_sig.get().t().settings_subtitle
+                                        })),
                                 )
                                 .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
                                     text(move || {
                                         TrayPresentation::from_status(
                                             &status_sig.get(),
@@ -1105,112 +1410,49 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                     })
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || theme().foreground),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .justify_between()
-                                .items_center()
-                                .px(px(12.0))
-                                .py(px(7.0))
-                                .bg(move || theme().card)
-                                .border_1()
-                                .border_color(move || theme().border)
-                                .rounded(px(10.0))
-                                .child(
-                                    text(move || locale_sig.get().t().language_label)
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || theme().foreground),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            button()
-                                                .on_press(move || {
-                                                    apply_lang_auto(LanguagePreference::Auto);
-                                                })
-                                                .px(px(10.0))
-                                                .py(px(3.5))
-                                                .rounded(px(6.0))
-                                                .border_1()
-                                                .border_color(move || {
-                                                    if language_pref_sig.get()
-                                                        == LanguagePreference::Auto
-                                                    {
-                                                        theme().primary
-                                                    } else {
-                                                        theme().border
-                                                    }
-                                                })
-                                                .bg(move || theme().background)
-                                                .child(
-                                                    text(move || {
-                                                        locale_sig.get().t().language_auto
+                                    .text_color(move || theme().foreground))
+                                        .child(when(
+                                            move || {
+                                                TrayPresentation::from_status(
+                                                    &status_sig.get(),
+                                                    locale_sig.get(),
+                                                )
+                                                .is_recording
+                                            },
+                                            move || {
+                                                let g_s = Arc::clone(&g_stop_btn);
+                                                button()
+                                                    .on_press(move || {
+                                                        let runtime = g_s.runtime.clone();
+                                                        let host = g_s.host.clone();
+                                                        let locale = locale_sig.get_untracked();
+                                                        let _ = thread::spawn(move || match runtime.stop() {
+                                                            Ok(_) => emit_feedback(
+                                                                &host,
+                                                                false,
+                                                                false,
+                                                                locale.t().feedback_recording_stopped,
+                                                            ),
+                                                            Err(err) => emit_feedback(
+                                                                &host,
+                                                                true,
+                                                                false,
+                                                                locale.fmt_stop_failed(&format!("{err:#}")),
+                                                            ),
+                                                        });
                                                     })
-                                                    .text_size(px(11.5))
-                                                    .text_color(move || theme().foreground),
-                                                ),
-                                        )
-                                        .child(
-                                            button()
-                                                .on_press(move || {
-                                                    apply_lang_zh(LanguagePreference::ZhCn);
-                                                })
-                                                .px(px(10.0))
-                                                .py(px(3.5))
-                                                .rounded(px(6.0))
-                                                .border_1()
-                                                .border_color(move || {
-                                                    if language_pref_sig.get()
-                                                        == LanguagePreference::ZhCn
-                                                    {
-                                                        theme().primary
-                                                    } else {
-                                                        theme().border
-                                                    }
-                                                })
-                                                .bg(move || theme().background)
-                                                .child(
-                                                    text(move || {
-                                                        locale_sig.get().t().language_zh_cn
-                                                    })
-                                                    .text_size(px(11.5))
-                                                    .text_color(move || theme().foreground),
-                                                ),
-                                        )
-                                        .child(
-                                            button()
-                                                .on_press(move || {
-                                                    apply_lang_en(LanguagePreference::En);
-                                                })
-                                                .px(px(10.0))
-                                                .py(px(3.5))
-                                                .rounded(px(6.0))
-                                                .border_1()
-                                                .border_color(move || {
-                                                    if language_pref_sig.get()
-                                                        == LanguagePreference::En
-                                                    {
-                                                        theme().primary
-                                                    } else {
-                                                        theme().border
-                                                    }
-                                                })
-                                                .bg(move || theme().background)
-                                                .child(
-                                                    text(move || {
-                                                        locale_sig.get().t().language_en
-                                                    })
-                                                    .text_size(px(11.5))
-                                                    .text_color(move || theme().foreground),
-                                                ),
-                                        ),
+                                                    .px(px(10.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(move || theme().destructive)
+                                                    .child(
+                                                        text(move || locale_sig.get().t().tray_stop_recording)
+                                                            .text_size(px(11.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(move || theme().primary_foreground),
+                                                    )
+                                            },
+                                        )),
                                 ),
                         )
                         .child(when(
@@ -1308,150 +1550,108 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                     )
                             },
                         ))
+                        .child(when(
+                            move || !(server_done() && mic_done() && auto_done()),
+                            move || {
+                                let req_setup = request_mic_setup.clone();
+                                let auto_setup = set_auto_setup.clone();
+                                card()
+                                    .border_color(move || theme().primary)
+                                    .child(
+                                        text(move || locale_sig.get().t().setup_heading)
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().foreground),
+                                    )
+                                    .child(setup_step(
+                                        "1",
+                                        move || locale_sig.get().t().setup_step_server,
+                                        move || locale_sig.get().t().setup_step_server_desc,
+                                        server_done,
+                                    ))
+                                    .child(
+                                        setup_step(
+                                            "2",
+                                            move || locale_sig.get().t().setup_step_mic,
+                                            move || locale_sig.get().t().setup_step_mic_desc,
+                                            mic_done,
+                                        )
+                                        .child(when(
+                                            move || !mic_done(),
+                                            move || {
+                                                let req = req_setup.clone();
+                                                secondary_button(
+                                                    move || {
+                                                        let t = locale_sig.get().t();
+                                                        if mic_denied() {
+                                                            t.btn_mic_privacy
+                                                        } else {
+                                                            t.btn_allow_mic
+                                                        }
+                                                    },
+                                                    req,
+                                                )
+                                            },
+                                        )),
+                                    )
+                                    .child(
+                                        setup_step(
+                                            "3",
+                                            move || locale_sig.get().t().setup_step_auto,
+                                            move || locale_sig.get().t().setup_step_auto_desc,
+                                            auto_done,
+                                        )
+                                        .child(when(
+                                            move || !auto_done(),
+                                            move || {
+                                                let turn_on = auto_setup.clone();
+                                                secondary_button(
+                                                    move || locale_sig.get().t().btn_turn_on,
+                                                    move || turn_on(true),
+                                                )
+                                            },
+                                        )),
+                                    )
+                            },
+                        ))
                         .child(
                             card()
                                 .child(section_title(move || {
-                                    locale_sig.get().t().section_quick_manual_recording
+                                    locale_sig.get().t().section_recording_auto_detect
                                 }))
                                 .child(
-                                    view()
+                                    switch()
+                                        .checked(move || status_sig.get().auto_detect)
+                                        .on_change(move |&v: &bool| set_auto_card(v))
                                         .flex_row()
                                         .items_center()
                                         .gap(px(8.0))
+                                        .track_class("w-9 rounded-full bg-muted p-0.5 checked:bg-primary")
+                                        .thumb_class("size-4 rounded-full bg-background checked:translate-x-4")
                                         .child(
-                                            view().flex_1().child(styled_input(
-                                                move || {
-                                                    settings_quick_draft_sig.get().title_hint
-                                                },
-                                                move |next| {
-                                                    settings_quick_draft_sig.update(|d| {
-                                                        d.title_hint = next.to_owned()
-                                                    });
-                                                },
-                                                move || locale_sig.get().t().quick_title_placeholder,
-                                                false,
-                                            )),
-                                        )
-                                        .child(
-                                            view().flex_1().child(styled_input(
-                                                move || {
-                                                    settings_quick_draft_sig.get().tags_input
-                                                },
-                                                move |next| {
-                                                    settings_quick_draft_sig.update(|d| {
-                                                        d.tags_input = next.to_owned()
-                                                    });
-                                                },
-                                                move || locale_sig.get().t().quick_tags_placeholder,
-                                                false,
-                                            )),
-                                        )
-                                        .child(
-                                            button()
-                                                .on_press(move || {
-                                                    let locale = locale_sig.get_untracked();
-                                                    let is_rec = TrayPresentation::from_status(
-                                                        &status_sig.get(),
-                                                        locale,
-                                                    )
-                                                    .is_recording;
-                                                    let runtime = g_rec_btn.runtime.clone();
-                                                    let host = g_rec_btn.host.clone();
-                                                    let (title_hint, tags) =
-                                                        settings_quick_draft_sig
-                                                            .get()
-                                                            .into_start_args();
-                                                    let _ = thread::spawn(move || {
-                                                        if is_rec {
-                                                            match runtime.stop() {
-                                                                Ok(Some(sid)) => emit_feedback(
-                                                                    &host,
-                                                                    false,
-                                                                    false,
-                                                                    locale
-                                                                        .fmt_stopped_and_queued_seal(
-                                                                            &sid,
-                                                                        ),
-                                                                ),
-                                                                Ok(None) => emit_feedback(
-                                                                    &host,
-                                                                    false,
-                                                                    false,
-                                                                    locale
-                                                                        .t()
-                                                                        .feedback_recording_stopped,
-                                                                ),
-                                                                Err(err) => emit_feedback(
-                                                                    &host,
-                                                                    true,
-                                                                    false,
-                                                                    locale.fmt_stop_failed(
-                                                                        &format!("{err:#}"),
-                                                                    ),
-                                                                ),
-                                                            }
-                                                        } else {
-                                                            match runtime.start(title_hint, tags) {
-                                                                Ok(sid) => {
-                                                                    emit_clear_quick_draft(
-                                                                        &host, "settings",
-                                                                    );
-                                                                    emit_feedback(
-                                                                        &host,
-                                                                        false,
-                                                                        false,
-                                                                        locale
-                                                                            .fmt_recording_started(
-                                                                                &sid,
-                                                                            ),
-                                                                    );
-                                                                }
-                                                                Err(err) => emit_feedback(
-                                                                    &host,
-                                                                    true,
-                                                                    false,
-                                                                    locale.fmt_start_failed(
-                                                                        &format!("{err:#}"),
-                                                                    ),
-                                                                ),
-                                                            }
-                                                        }
-                                                    });
-                                                })
-                                                .px(px(14.0))
-                                                .py(px(6.0))
-                                                .rounded(px(6.0))
-                                                .bg(move || {
-                                                    if TrayPresentation::from_status(
-                                                        &status_sig.get(),
-                                                        locale_sig.get(),
-                                                    )
-                                                    .is_recording
-                                                    {
-                                                        theme().destructive
-                                                    } else {
-                                                        theme().primary
-                                                    }
-                                                })
-                                                .child(
-                                                    text(move || {
-                                                        let locale = locale_sig.get();
-                                                        if TrayPresentation::from_status(
-                                                            &status_sig.get(),
-                                                            locale,
-                                                        )
-                                                        .is_recording
-                                                        {
-                                                            locale.t().tray_stop_recording
-                                                        } else {
-                                                            locale.t().tray_start_recording
-                                                        }
-                                                    })
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(move || theme().primary_foreground),
-                                                ),
+                                            text(move || locale_sig.get().t().auto_detect_meetings)
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || theme().foreground),
                                         ),
+                                )
+                                .child(
+                                    text(move || {
+                                        let t = locale_sig.get().t();
+                                        if status_sig.get().auto_detect {
+                                            t.auto_record_on_desc
+                                        } else {
+                                            t.auto_record_off_desc
+                                        }
+                                    })
+                                    .text_size(px(11.5))
+                                    .text_color(move || {
+                                        if status_sig.get().auto_detect {
+                                            theme().muted_foreground
+                                        } else {
+                                            rgb(0xd97706).into()
+                                        }
+                                    }),
                                 ),
                         )
                         .child(
@@ -1569,7 +1769,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 });
                                                 invalidate_conn_test();
                                             },
-                                            move || locale_sig.get().t().auth_token_placeholder,
+                                            move || {
+                                                let t = locale_sig.get().t();
+                                                if form_sig.get().draft.auth_token_configured
+                                                    || status_sig.get().auth_token_override_active
+                                                {
+                                                    t.auth_token_placeholder
+                                                } else {
+                                                    t.auth_token_placeholder_unset
+                                                }
+                                            },
                                             true,
                                         ))
                                         .child(
@@ -1818,7 +2027,21 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             }),
                                                         ),
                                                 ),
-                                        ),
+                                        )
+                                        .child(when(
+                                            move || {
+                                                validated_web_console_url_for_settings(
+                                                    &form_sig.get().draft,
+                                                    &status_sig.get(),
+                                                )
+                                                .is_none()
+                                            },
+                                            move || {
+                                                hint_text(move || {
+                                                    locale_sig.get().t().web_console_needs_url
+                                                })
+                                            },
+                                        )),
                                 )
                                 .child(
                                     card()
@@ -1867,6 +2090,20 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .child(secondary_button(
                                                     move || locale_sig.get().t().flush_outbox,
                                                     move || {
+                                                        if !status_sig.get_untracked().server_configured {
+                                                            set_feedback(
+                                                                true,
+                                                                false,
+                                                                Some(
+                                                                    locale_sig
+                                                                        .get_untracked()
+                                                                        .t()
+                                                                        .outbox_no_server_hint
+                                                                        .to_owned(),
+                                                                ),
+                                                            );
+                                                            return;
+                                                        }
                                                         let runtime = g_flush_btn.runtime.clone();
                                                         let host = g_flush_btn.host.clone();
                                                         let locale = locale_sig.get_untracked();
@@ -1884,808 +2121,26 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                     &host,
                                                                     true,
                                                                     false,
-                                                                    format!("{err:#}"),
+                                                                    locale.localize_runtime_error(
+                                                                        &format!("{err:#}"),
+                                                                    ),
                                                                 ),
                                                             }
                                                         });
                                                     },
                                                 )),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            card()
-                                .child(section_title(move || {
-                                    locale_sig.get().t().section_recording_auto_detect
-                                }))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .justify_between()
-                                        .items_center()
-                                        .gap(px(12.0))
-                                        .child(
-                                            switch()
-                                                .checked(move || form_sig.get().draft.auto_detect)
-                                                .on_change(move |&v: &bool| {
-                                                    form_sig.update(|f| f.edit_auto_detect(v));
+                                        )
+                                        .child(when(
+                                            move || !status_sig.get().server_configured,
+                                            move || {
+                                                text(move || {
+                                                    locale_sig.get().t().outbox_no_server_hint
                                                 })
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .track_class("w-9 rounded-full bg-muted p-0.5 checked:bg-primary")
-                                                .thumb_class("size-4 rounded-full bg-background checked:translate-x-4")
-                                                .child(
-                                                    text(move || {
-                                                        locale_sig.get().t().auto_detect_meetings
-                                                    })
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().foreground),
-                                                ),
-                                        )
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .child(
-                                                    text(move || locale_sig.get().t().audio_codec)
-                                                        .text_size(px(12.0))
-                                                        .text_color(move || {
-                                                            theme().muted_foreground
-                                                        }),
-                                                )
-                                                .child(
-                                                    button()
-                                                        .on_press(move || {
-                                                            form_sig.update(|f| {
-                                                                f.edit_audio_codec(
-                                                                    AudioCodec::OggOpus,
-                                                                )
-                                                            });
-                                                        })
-                                                        .px(px(10.0))
-                                                        .py(px(4.0))
-                                                        .rounded(px(6.0))
-                                                        .border_1()
-                                                        .border_color(move || {
-                                                            if form_sig.get().draft.audio_codec
-                                                                == AudioCodec::OggOpus
-                                                            {
-                                                                theme().primary
-                                                            } else {
-                                                                theme().border
-                                                            }
-                                                        })
-                                                        .bg(move || theme().background)
-                                                        .child(
-                                                            text("Ogg Opus")
-                                                                .text_size(px(12.0))
-                                                                .text_color(move || {
-                                                                    theme().foreground
-                                                                }),
-                                                        ),
-                                                )
-                                                .child(
-                                                    button()
-                                                        .on_press(move || {
-                                                            form_sig.update(|f| {
-                                                                f.edit_audio_codec(AudioCodec::Wav)
-                                                            });
-                                                        })
-                                                        .px(px(10.0))
-                                                        .py(px(4.0))
-                                                        .rounded(px(6.0))
-                                                        .border_1()
-                                                        .border_color(move || {
-                                                            if form_sig.get().draft.audio_codec
-                                                                == AudioCodec::Wav
-                                                            {
-                                                                theme().primary
-                                                            } else {
-                                                                theme().border
-                                                            }
-                                                        })
-                                                        .bg(move || theme().background)
-                                                        .child(
-                                                            text("WAV")
-                                                                .text_size(px(12.0))
-                                                                .text_color(move || {
-                                                                    theme().foreground
-                                                                }),
-                                                        ),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .gap(px(8.0))
-                                        .child(
-                                            view()
-                                                .flex_1()
-                                                .gap(px(4.0))
-                                                .child(
-                                                    text(move || locale_sig.get().t().preroll_secs)
-                                                        .text_size(px(11.0))
-                                                        .text_color(move || {
-                                                            theme().muted_foreground
-                                                        }),
-                                                )
-                                                .child(styled_input(
-                                                    move || form_sig.get().draft.preroll_secs,
-                                                    move |next| {
-                                                        form_sig.update(|f| {
-                                                            f.edit_preroll_secs(next.to_owned())
-                                                        });
-                                                    },
-                                                    || "10",
-                                                    false,
-                                                )),
-                                        )
-                                        .child(
-                                            view()
-                                                .flex_1()
-                                                .gap(px(4.0))
-                                                .child(
-                                                    text(move || locale_sig.get().t().chunk_secs)
-                                                        .text_size(px(11.0))
-                                                        .text_color(move || {
-                                                            theme().muted_foreground
-                                                        }),
-                                                )
-                                                .child(styled_input(
-                                                    move || form_sig.get().draft.chunk_secs,
-                                                    move |next| {
-                                                        form_sig.update(|f| {
-                                                            f.edit_chunk_secs(next.to_owned())
-                                                        });
-                                                    },
-                                                    || "60",
-                                                    false,
-                                                )),
-                                        )
-                                        .child(
-                                            view()
-                                                .flex_1()
-                                                .gap(px(4.0))
-                                                .child(
-                                                    text(move || {
-                                                        locale_sig.get().t().end_grace_secs
-                                                    })
-                                                    .text_size(px(11.0))
-                                                    .text_color(move || {
-                                                        theme().muted_foreground
-                                                    }),
-                                                )
-                                                .child(styled_input(
-                                                    move || form_sig.get().draft.end_grace_secs,
-                                                    move |next| {
-                                                        form_sig.update(|f| {
-                                                            f.edit_end_grace_secs(next.to_owned())
-                                                        });
-                                                    },
-                                                    || DEFAULT_END_GRACE_PLACEHOLDER,
-                                                    false,
-                                                )),
-                                        )
-                                        .child(
-                                            view()
-                                                .flex_1()
-                                                .gap(px(4.0))
-                                                .child(
-                                                    text(move || {
-                                                        locale_sig.get().t().whitelist_hold_secs
-                                                    })
-                                                    .text_size(px(11.0))
-                                                    .text_color(move || {
-                                                        theme().muted_foreground
-                                                    }),
-                                                )
-                                                .child(styled_input(
-                                                    move || {
-                                                        form_sig
-                                                            .get()
-                                                            .draft
-                                                            .whitelist_trigger_hold_secs
-                                                    },
-                                                    move |next| {
-                                                        form_sig.update(|f| {
-                                                            f.edit_whitelist_trigger_hold_secs(
-                                                                next.to_owned(),
-                                                            )
-                                                        });
-                                                    },
-                                                    || DEFAULT_WHITELIST_HOLD_PLACEHOLDER,
-                                                    false,
-                                                )),
-                                        ),
+                                                .text_size(px(11.0))
+                                                .text_color(move || rgb(0xd97706))
+                                            },
+                                        )),
                                 ),
-                        )
-                        .child(
-                            card()
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .justify_between()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(section_title(move || {
-                                            locale_sig.get().t().section_app_picker
-                                        }))
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(
-                                                    button()
-                                                        .on_press(move || {
-                                                            picker_tab
-                                                                .set(AppPickerTab::ActiveAudio);
-                                                        })
-                                                        .px(px(9.0))
-                                                        .py(px(3.5))
-                                                        .rounded(px(6.0))
-                                                        .border_1()
-                                                        .border_color(move || {
-                                                            if picker_tab.get()
-                                                                == AppPickerTab::ActiveAudio
-                                                            {
-                                                                theme().primary
-                                                            } else {
-                                                                theme().border
-                                                            }
-                                                        })
-                                                        .bg(move || theme().background)
-                                                        .child(
-                                                            text(move || {
-                                                                locale_sig.get().fmt_active_audio_tab(
-                                                                    status_sig
-                                                                        .get()
-                                                                        .active_audio_apps
-                                                                        .len(),
-                                                                )
-                                                            })
-                                                            .text_size(px(11.5))
-                                                            .text_color(move || theme().foreground),
-                                                        ),
-                                                )
-                                                .child(
-                                                    button()
-                                                        .on_press(move || {
-                                                            picker_tab
-                                                                .set(AppPickerTab::InstalledApps);
-                                                        })
-                                                        .px(px(9.0))
-                                                        .py(px(3.5))
-                                                        .rounded(px(6.0))
-                                                        .border_1()
-                                                        .border_color(move || {
-                                                            if picker_tab.get()
-                                                                == AppPickerTab::InstalledApps
-                                                            {
-                                                                theme().primary
-                                                            } else {
-                                                                theme().border
-                                                            }
-                                                        })
-                                                        .bg(move || theme().background)
-                                                        .child(
-                                                            text(move || {
-                                                                let locale = locale_sig.get();
-                                                                if installed_apps_loading.get() {
-                                                                    locale
-                                                                        .t()
-                                                                        .installed_apps_loading
-                                                                        .to_owned()
-                                                                } else {
-                                                                    locale.fmt_installed_apps_tab(
-                                                                        installed_apps_sig
-                                                                            .get()
-                                                                            .len(),
-                                                                    )
-                                                                }
-                                                            })
-                                                            .text_size(px(11.5))
-                                                            .text_color(move || theme().foreground),
-                                                        ),
-                                                )
-                                                .child(secondary_button(
-                                                    move || locale_sig.get().t().refresh,
-                                                    {
-                                                        let scan = refresh_apps_btn.clone();
-                                                        move || {
-                                                            scan();
-                                                            set_feedback(
-                                                                false,
-                                                                false,
-                                                                Some(
-                                                                    locale_sig
-                                                                        .get_untracked()
-                                                                        .t()
-                                                                        .feedback_refreshing_installed_apps
-                                                                        .to_owned(),
-                                                                ),
-                                                            );
-                                                        }
-                                                    },
-                                                )),
-                                        ),
-                                )
-                                .child(styled_input(
-                                    move || picker_search.get(),
-                                    move |next| {
-                                        picker_search.set(next.to_owned());
-                                    },
-                                    move || locale_sig.get().t().picker_search_placeholder,
-                                    false,
-                                ))
-                                .child(when(
-                                    move || picker_tab.get() == AppPickerTab::ActiveAudio,
-                                    move || {
-                                        view()
-                                            .gap(px(4.0))
-                                            .child(when(
-                                                move || {
-                                                    filter_active_audio_apps(
-                                                        &status_sig.get().active_audio_apps,
-                                                        &picker_search.get(),
-                                                    )
-                                                    .is_empty()
-                                                },
-                                                move || {
-                                                    text(move || {
-                                                        locale_sig.get().t().no_active_audio_apps
-                                                    })
-                                                    .text_size(px(11.5))
-                                                    .text_color(move || theme().muted_foreground)
-                                                },
-                                            ))
-                                            .child(each(
-                                                move || {
-                                                    filter_active_audio_apps(
-                                                        &status_sig.get().active_audio_apps,
-                                                        &picker_search.get(),
-                                                    )
-                                                },
-                                                |app: &ActiveAudioAppSnapshot| {
-                                                    app.identifier.clone()
-                                                },
-                                                move |app_sig, _idx| {
-                                                    view()
-                                                        .flex_row()
-                                                        .justify_between()
-                                                        .items_center()
-                                                        .gap(px(8.0))
-                                                        .px(px(8.0))
-                                                        .py(px(5.0))
-                                                        .rounded(px(6.0))
-                                                        .bg(move || theme().background)
-                                                        .border_1()
-                                                        .border_color(move || theme().border)
-                                                        .child(
-                                                            view()
-                                                                .flex_1()
-                                                                .gap(px(1.5))
-                                                                .child(
-                                                                    text(move || {
-                                                                        format_active_audio_row_title(
-                                                                            &app_sig.get(),
-                                                                            locale_sig.get(),
-                                                                        )
-                                                                    })
-                                                                    .text_size(px(12.0))
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .text_color(move || {
-                                                                        theme().foreground
-                                                                    }),
-                                                                )
-                                                                .child(
-                                                                    text(move || {
-                                                                        let snap = app_sig.get();
-                                                                        let id_short =
-                                                                            truncate_display_text(
-                                                                                &snap.identifier,
-                                                                                36,
-                                                                            );
-                                                                        let membership =
-                                                                            active_audio_app_rule_membership(
-                                                                                &snap,
-                                                                                &form_sig
-                                                                                    .get()
-                                                                                    .draft,
-                                                                            );
-                                                                        format!(
-                                                                            "{id_short} · {}",
-                                                                            membership.badge_label(
-                                                                                locale_sig.get()
-                                                                            )
-                                                                        )
-                                                                    })
-                                                                    .text_size(px(10.5))
-                                                                    .text_color(move || {
-                                                                        theme().muted_foreground
-                                                                    }),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            view()
-                                                                .flex_row()
-                                                                .gap(px(5.0))
-                                                                .child(
-                                                                    button()
-                                                                        .on_press(move || {
-                                                                            let snap = app_sig
-                                                                                .get_untracked();
-                                                                            let locale = locale_sig
-                                                                                .get_untracked();
-                                                                            let mut res =
-                                                                                Ok(String::new());
-                                                                            form_sig.update(|f| {
-                                                                                res = f.pick_add_to_meeting_whitelist_with_candidates(
-                                                                                    &snap.identifier,
-                                                                                    &snap.match_identifiers,
-                                                                                    locale,
-                                                                                );
-                                                                            });
-                                                                            match res {
-                                                                                Ok(msg) => set_feedback(false, false, Some(msg)),
-                                                                                Err(err) => set_feedback(true, false, Some(err)),
-                                                                            }
-                                                                        })
-                                                                        .px(px(8.0))
-                                                                        .py(px(3.0))
-                                                                        .rounded(px(5.0))
-                                                                        .border_1()
-                                                                        .border_color(move || {
-                                                                            if active_audio_app_rule_membership(
-                                                                                &app_sig.get(),
-                                                                                &form_sig
-                                                                                    .get()
-                                                                                    .draft,
-                                                                            )
-                                                                            .is_meeting()
-                                                                            {
-                                                                                theme().primary
-                                                                            } else {
-                                                                                theme().border
-                                                                            }
-                                                                        })
-                                                                        .child(
-                                                                            text(move || {
-                                                                                let t = locale_sig
-                                                                                    .get()
-                                                                                    .t();
-                                                                                if active_audio_app_rule_membership(
-                                                                                    &app_sig.get(),
-                                                                                    &form_sig.get().draft,
-                                                                                )
-                                                                                .is_meeting()
-                                                                                {
-                                                                                    t.btn_meeting_checked
-                                                                                } else {
-                                                                                    t.btn_add_meeting
-                                                                                }
-                                                                            })
-                                                                            .text_size(px(11.0))
-                                                                            .text_color(move || {
-                                                                                theme().foreground
-                                                                            }),
-                                                                        ),
-                                                                )
-                                                                .child(
-                                                                    button()
-                                                                        .on_press(move || {
-                                                                            let id_excl = app_sig
-                                                                                .get_untracked()
-                                                                                .identifier;
-                                                                            let locale = locale_sig
-                                                                                .get_untracked();
-                                                                            let mut res =
-                                                                                Ok(String::new());
-                                                                            form_sig.update(|f| {
-                                                                                res = f.pick_add_to_exclusion_blacklist(&id_excl, locale);
-                                                                            });
-                                                                            match res {
-                                                                                Ok(msg) => set_feedback(false, false, Some(msg)),
-                                                                                Err(err) => set_feedback(true, false, Some(err)),
-                                                                            }
-                                                                        })
-                                                                        .px(px(8.0))
-                                                                        .py(px(3.0))
-                                                                        .rounded(px(5.0))
-                                                                        .border_1()
-                                                                        .border_color(move || {
-                                                                            if active_audio_app_rule_membership(
-                                                                                &app_sig.get(),
-                                                                                &form_sig
-                                                                                    .get()
-                                                                                    .draft,
-                                                                            )
-                                                                            .is_excluded()
-                                                                            {
-                                                                                theme().destructive
-                                                                            } else {
-                                                                                theme().border
-                                                                            }
-                                                                        })
-                                                                        .child(
-                                                                            text(move || {
-                                                                                let t = locale_sig
-                                                                                    .get()
-                                                                                    .t();
-                                                                                if active_audio_app_rule_membership(
-                                                                                    &app_sig.get(),
-                                                                                    &form_sig.get().draft,
-                                                                                )
-                                                                                .is_excluded()
-                                                                                {
-                                                                                    t.btn_excluded_checked
-                                                                                } else {
-                                                                                    t.btn_add_exclude
-                                                                                }
-                                                                            })
-                                                                            .text_size(px(11.0))
-                                                                            .text_color(move || {
-                                                                                theme().foreground
-                                                                            }),
-                                                                        ),
-                                                                ),
-                                                        )
-                                                },
-                                            ))
-                                    },
-                                ))
-                                .child(when(
-                                    move || picker_tab.get() == AppPickerTab::InstalledApps,
-                                    move || {
-                                        view()
-                                            .gap(px(4.0))
-                                            .child(when(
-                                                move || {
-                                                    installed_apps_loading.get()
-                                                        && installed_apps_sig.get().is_empty()
-                                                },
-                                                move || {
-                                                    text(move || {
-                                                        locale_sig.get().t().scanning_installed_apps
-                                                    })
-                                                    .text_size(px(11.5))
-                                                    .text_color(move || theme().muted_foreground)
-                                                },
-                                            ))
-                                            .child(when(
-                                                move || {
-                                                    !installed_apps_loading.get()
-                                                        && filter_installed_apps(
-                                                            &installed_apps_sig.get(),
-                                                            &picker_search.get(),
-                                                            INSTALLED_APPS_RENDER_CAP,
-                                                        )
-                                                        .is_empty()
-                                                },
-                                                move || {
-                                                    text(move || {
-                                                        locale_sig.get().t().no_installed_apps
-                                                    })
-                                                    .text_size(px(11.5))
-                                                    .text_color(move || theme().muted_foreground)
-                                                },
-                                            ))
-                                            .child(each(
-                                                move || {
-                                                    filter_installed_apps(
-                                                        &installed_apps_sig.get(),
-                                                        &picker_search.get(),
-                                                        INSTALLED_APPS_RENDER_CAP,
-                                                    )
-                                                },
-                                                |app: &InstalledApp| app.identifier.clone(),
-                                                move |app_sig, _idx| {
-                                                    let app = app_sig.get_untracked();
-                                                    let id_meet = app.identifier.clone();
-                                                    let id_excl = app.identifier.clone();
-                                                    let id_badge = app.identifier.clone();
-                                                    let id_btn_m = app.identifier.clone();
-                                                    let id_btn_e = app.identifier.clone();
-                                                    let display = truncate_display_text(
-                                                        &app.display_name,
-                                                        30,
-                                                    );
-                                                    let id_short =
-                                                        truncate_display_text(&app.identifier, 38);
-                                                    view()
-                                                        .flex_row()
-                                                        .justify_between()
-                                                        .items_center()
-                                                        .gap(px(8.0))
-                                                        .px(px(8.0))
-                                                        .py(px(4.5))
-                                                        .rounded(px(6.0))
-                                                        .bg(move || theme().background)
-                                                        .border_1()
-                                                        .border_color(move || theme().border)
-                                                        .child(
-                                                            view()
-                                                                .flex_1()
-                                                                .gap(px(1.5))
-                                                                .child(
-                                                                    text(display)
-                                                                        .text_size(px(12.0))
-                                                                        .font_weight(
-                                                                            FontWeight::MEDIUM,
-                                                                        )
-                                                                        .text_color(move || {
-                                                                            theme().foreground
-                                                                        }),
-                                                                )
-                                                                .child(
-                                                                    text(move || {
-                                                                        let membership =
-                                                                            app_rule_membership(
-                                                                                &id_badge,
-                                                                                &form_sig
-                                                                                    .get()
-                                                                                    .draft,
-                                                                            );
-                                                                        if membership
-                                                                            == AppRuleMembership::None
-                                                                        {
-                                                                            id_short.clone()
-                                                                        } else {
-                                                                            format!(
-                                                                                "{id_short} · {}",
-                                                                                membership
-                                                                                    .badge_label(
-                                                                                        locale_sig
-                                                                                            .get()
-                                                                                    )
-                                                                            )
-                                                                        }
-                                                                    })
-                                                                    .text_size(px(10.5))
-                                                                    .text_color(move || {
-                                                                        theme().muted_foreground
-                                                                    }),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            view()
-                                                                .flex_row()
-                                                                .gap(px(5.0))
-                                                                .child(
-                                                                    button()
-                                                                        .on_press(move || {
-                                                                            let locale = locale_sig
-                                                                                .get_untracked();
-                                                                            let mut res =
-                                                                                Ok(String::new());
-                                                                            form_sig.update(|f| {
-                                                                                res = f.pick_add_to_meeting_whitelist(&id_meet, locale);
-                                                                            });
-                                                                            match res {
-                                                                                Ok(msg) => set_feedback(false, false, Some(msg)),
-                                                                                Err(err) => set_feedback(true, false, Some(err)),
-                                                                            }
-                                                                        })
-                                                                        .px(px(8.0))
-                                                                        .py(px(3.0))
-                                                                        .rounded(px(5.0))
-                                                                        .border_1()
-                                                                        .border_color(move || {
-                                                                            if app_rule_membership(
-                                                                                &id_btn_m,
-                                                                                &form_sig
-                                                                                    .get()
-                                                                                    .draft,
-                                                                            )
-                                                                            .is_meeting()
-                                                                            {
-                                                                                theme().primary
-                                                                            } else {
-                                                                                theme().border
-                                                                            }
-                                                                        })
-                                                                        .child(
-                                                                            text(move || {
-                                                                                let t = locale_sig
-                                                                                    .get()
-                                                                                    .t();
-                                                                                if app_rule_membership(
-                                                                                    &app_sig.get().identifier,
-                                                                                    &form_sig.get().draft,
-                                                                                )
-                                                                                .is_meeting()
-                                                                                {
-                                                                                    t.btn_meeting_checked
-                                                                                } else {
-                                                                                    t.btn_add_meeting
-                                                                                }
-                                                                            })
-                                                                            .text_size(px(11.0))
-                                                                            .text_color(move || {
-                                                                                theme().foreground
-                                                                            }),
-                                                                        ),
-                                                                )
-                                                                .child(
-                                                                    button()
-                                                                        .on_press(move || {
-                                                                            let locale = locale_sig
-                                                                                .get_untracked();
-                                                                            let mut res =
-                                                                                Ok(String::new());
-                                                                            form_sig.update(|f| {
-                                                                                res = f.pick_add_to_exclusion_blacklist(&id_excl, locale);
-                                                                            });
-                                                                            match res {
-                                                                                Ok(msg) => set_feedback(false, false, Some(msg)),
-                                                                                Err(err) => set_feedback(true, false, Some(err)),
-                                                                            }
-                                                                        })
-                                                                        .px(px(8.0))
-                                                                        .py(px(3.0))
-                                                                        .rounded(px(5.0))
-                                                                        .border_1()
-                                                                        .border_color(move || {
-                                                                            if app_rule_membership(
-                                                                                &id_btn_e,
-                                                                                &form_sig
-                                                                                    .get()
-                                                                                    .draft,
-                                                                            )
-                                                                            .is_excluded()
-                                                                            {
-                                                                                theme().destructive
-                                                                            } else {
-                                                                                theme().border
-                                                                            }
-                                                                        })
-                                                                        .child(
-                                                                            text(move || {
-                                                                                let t = locale_sig
-                                                                                    .get()
-                                                                                    .t();
-                                                                                if app_rule_membership(
-                                                                                    &app_sig.get().identifier,
-                                                                                    &form_sig.get().draft,
-                                                                                )
-                                                                                .is_excluded()
-                                                                                {
-                                                                                    t.btn_excluded_checked
-                                                                                } else {
-                                                                                    t.btn_add_exclude
-                                                                                }
-                                                                            })
-                                                                            .text_size(px(11.0))
-                                                                            .text_color(move || {
-                                                                                theme().foreground
-                                                                            }),
-                                                                        ),
-                                                                ),
-                                                        )
-                                                },
-                                            ))
-                                            .child(when(
-                                                move || {
-                                                    let total = installed_apps_sig.get().len();
-                                                    picker_search.get().trim().is_empty()
-                                                        && total > INSTALLED_APPS_RENDER_CAP
-                                                },
-                                                move || {
-                                                    text(move || {
-                                                        locale_sig.get().fmt_installed_apps_cap_hint(
-                                                            INSTALLED_APPS_RENDER_CAP,
-                                                            installed_apps_sig.get().len(),
-                                                        )
-                                                    })
-                                                    .text_size(px(10.5))
-                                                    .text_color(move || theme().muted_foreground)
-                                                },
-                                            ))
-                                    },
-                                )),
                         )
                         .child(
                             view()
@@ -2696,6 +2151,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         .flex_1()
                                         .child(section_title(move || {
                                             locale_sig.get().t().section_meeting_whitelist
+                                        }))
+                                        .child(hint_text(move || {
+                                            locale_sig.get().t().whitelist_desc
                                         }))
                                         .child(
                                             switch()
@@ -2804,12 +2262,8 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             let key = key_sig.get_untracked();
                                                             let key_toggle = key.clone();
                                                             let key_state = key.clone();
-                                                            let key_state_txt = key.clone();
                                                             let spec = heard_recorder::detect::rules::builtin_meeting_app_spec(&key);
-                                                            let title = spec
-                                                                .map(|s| s.display_name)
-                                                                .unwrap_or(key.as_str())
-                                                                .to_owned();
+                                                            let title_key = key.clone();
                                                             let ids_hint = spec
                                                                 .map(|s| {
                                                                     truncate_display_text(
@@ -2834,7 +2288,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                         .flex_1()
                                                                         .gap(px(1.0))
                                                                         .child(
-                                                                            text(title)
+                                                                            text(move || {
+                                                                                locale_sig
+                                                                                    .get()
+                                                                                    .builtin_meeting_display_name(&title_key)
+                                                                                    .to_owned()
+                                                                            })
                                                                                 .text_size(px(11.5))
                                                                                 .text_color(move || {
                                                                                     theme().foreground
@@ -2850,75 +2309,32 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                         ),
                                                                 )
                                                                 .child(
-                                                                    button()
-                                                                        .on_press(move || {
+                                                                    compact_switch()
+                                                                        .checked(move || {
+                                                                            form_sig.get().draft.is_builtin_meeting_enabled(&key_state)
+                                                                        })
+                                                                        .disabled(move || !form_sig.get().draft.use_builtin_meeting_apps)
+                                                                        .on_change(move |&_v: &bool| {
                                                                             let mut now_on = false;
                                                                             form_sig.update(|f| {
                                                                                 now_on = f.toggle_builtin_meeting_app(&key_toggle);
                                                                             });
-                                                                            let t = locale_sig
-                                                                                .get_untracked()
-                                                                                .t();
+                                                                            let t = locale_sig.get_untracked().t();
                                                                             set_feedback(
                                                                                 false,
                                                                                 false,
                                                                                 Some(if now_on {
-                                                                                    t.feedback_enabled_builtin_meeting
-                                                                                        .to_owned()
+                                                                                    t.feedback_enabled_builtin_meeting.to_owned()
                                                                                 } else {
-                                                                                    t.feedback_disabled_builtin_meeting
-                                                                                        .to_owned()
+                                                                                    t.feedback_disabled_builtin_meeting.to_owned()
                                                                                 }),
                                                                             );
-                                                                        })
-                                                                        .px(px(7.0))
-                                                                        .py(px(2.5))
-                                                                        .rounded(px(4.0))
-                                                                        .border_1()
-                                                                        .border_color(move || {
-                                                                            if form_sig
-                                                                                .get()
-                                                                                .draft
-                                                                                .is_builtin_meeting_enabled(
-                                                                                    &key_state,
-                                                                                )
-                                                                            {
-                                                                                theme().primary
-                                                                            } else {
-                                                                                theme().border
-                                                                            }
-                                                                        })
-                                                                        .child(
-                                                                            text(move || {
-                                                                                let t = locale_sig
-                                                                                    .get()
-                                                                                    .t();
-                                                                                let d = form_sig.get().draft;
-                                                                                if !d.use_builtin_meeting_apps {
-                                                                                    t.rule_group_off
-                                                                                } else if d.is_builtin_meeting_enabled(&key_state_txt) {
-                                                                                    t.rule_enabled
-                                                                                } else {
-                                                                                    t.rule_disabled
-                                                                                }
-                                                                            })
-                                                                            .text_size(px(10.5))
-                                                                            .text_color(move || {
-                                                                                theme().foreground
-                                                                            }),
-                                                                        ),
+                                                                        }),
                                                                 )
                                                         },
                                                     ))
                                             },
                                         ))
-                                        .child(
-                                            text(move || {
-                                                locale_sig.get().t().exclusion_precedence_note
-                                            })
-                                            .text_size(px(10.5))
-                                            .text_color(move || theme().muted_foreground),
-                                        )
                                         .child(
                                             view()
                                                 .flex_row()
@@ -3069,6 +2485,33 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         .child(section_title(move || {
                                             locale_sig.get().t().section_exclusion_blacklist
                                         }))
+                                        .child(hint_text(move || {
+                                            locale_sig.get().t().blacklist_desc
+                                        }))
+                                        .child(when(
+                                            move || {
+                                                !blocked_meeting_app_names(
+                                                    &form_sig.get().draft,
+                                                    locale_sig.get(),
+                                                )
+                                                .is_empty()
+                                            },
+                                            move || {
+                                                text(move || {
+                                                    let locale = locale_sig.get();
+                                                    locale.fmt_meeting_apps_blocked(
+                                                        &blocked_meeting_app_names(
+                                                            &form_sig.get().draft,
+                                                            locale,
+                                                        )
+                                                        .join(", "),
+                                                    )
+                                                })
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || rgb(0xd97706))
+                                            },
+                                        ))
                                         .child(
                                             switch()
                                                 .checked(move || {
@@ -3179,7 +2622,6 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             let id = id_sig.get_untracked();
                                                             let id_toggle = id.clone();
                                                             let id_state = id.clone();
-                                                            let id_state_txt = id.clone();
                                                             let entry = heard_recorder::detect::rules::BUILTIN_BLACKLIST_ENTRIES
                                                                 .iter()
                                                                 .find(|e| e.identifier == id);
@@ -3225,63 +2667,27 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                         ),
                                                                 )
                                                                 .child(
-                                                                    button()
-                                                                        .on_press(move || {
+                                                                    compact_switch()
+                                                                        .checked(move || {
+                                                                            form_sig.get().draft.is_builtin_blacklist_enabled(&id_state)
+                                                                        })
+                                                                        .disabled(move || !form_sig.get().draft.use_default_blacklist)
+                                                                        .on_change(move |&_v: &bool| {
                                                                             let mut now_on = false;
                                                                             form_sig.update(|f| {
                                                                                 now_on = f.toggle_builtin_blacklist_app(&id_toggle);
                                                                             });
-                                                                            let t = locale_sig
-                                                                                .get_untracked()
-                                                                                .t();
+                                                                            let t = locale_sig.get_untracked().t();
                                                                             set_feedback(
                                                                                 false,
                                                                                 false,
                                                                                 Some(if now_on {
-                                                                                    t.feedback_enabled_builtin_exclusion
-                                                                                        .to_owned()
+                                                                                    t.feedback_enabled_builtin_exclusion.to_owned()
                                                                                 } else {
-                                                                                    t.feedback_disabled_builtin_exclusion
-                                                                                        .to_owned()
+                                                                                    t.feedback_disabled_builtin_exclusion.to_owned()
                                                                                 }),
                                                                             );
-                                                                        })
-                                                                        .px(px(7.0))
-                                                                        .py(px(2.5))
-                                                                        .rounded(px(4.0))
-                                                                        .border_1()
-                                                                        .border_color(move || {
-                                                                            if form_sig
-                                                                                .get()
-                                                                                .draft
-                                                                                .is_builtin_blacklist_enabled(
-                                                                                    &id_state,
-                                                                                )
-                                                                            {
-                                                                                theme().destructive
-                                                                            } else {
-                                                                                theme().border
-                                                                            }
-                                                                        })
-                                                                        .child(
-                                                                            text(move || {
-                                                                                let t = locale_sig
-                                                                                    .get()
-                                                                                    .t();
-                                                                                let d = form_sig.get().draft;
-                                                                                if !d.use_default_blacklist {
-                                                                                    t.rule_group_off
-                                                                                } else if d.is_builtin_blacklist_enabled(&id_state_txt) {
-                                                                                    t.rule_excluded
-                                                                                } else {
-                                                                                    t.rule_allowed
-                                                                                }
-                                                                            })
-                                                                            .text_size(px(10.5))
-                                                                            .text_color(move || {
-                                                                                theme().foreground
-                                                                            }),
-                                                                        ),
+                                                                        }),
                                                                 )
                                                         },
                                                     ))
@@ -3330,16 +2736,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         });
                                                         match add_res {
                                                             Ok(Some(added)) => {
-                                                                set_feedback(
-                                                                    false,
-                                                                    false,
-                                                                    Some(
-                                                                        locale
-                                                                            .fmt_added_to_blacklist(
-                                                                                &added,
-                                                                            ),
-                                                                    ),
+                                                                let (warn, msg) = exclusion_added_feedback(
+                                                                    &added,
+                                                                    locale.fmt_added_to_blacklist(&added),
+                                                                    locale,
                                                                 );
+                                                                set_feedback(warn, false, Some(msg));
                                                             }
                                                             Ok(None) => {
                                                                 set_feedback(
@@ -3450,247 +2852,989 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         .flex_row()
                                         .justify_between()
                                         .items_center()
+                                        .gap(px(8.0))
                                         .child(section_title(move || {
-                                            locale_sig.get().t().section_permissions_readiness
+                                            locale_sig.get().t().section_app_picker
                                         }))
                                         .child(
                                             view()
                                                 .flex_row()
+                                                .items_center()
                                                 .gap(px(6.0))
+                                                .child(
+                                                    button()
+                                                        .on_press(move || {
+                                                            picker_tab
+                                                                .set(AppPickerTab::ActiveAudio);
+                                                        })
+                                                        .px(px(9.0))
+                                                        .py(px(3.5))
+                                                        .rounded(px(6.0))
+                                                        .border_1()
+                                                        .border_color(move || {
+                                                            if picker_tab.get()
+                                                                == AppPickerTab::ActiveAudio
+                                                            {
+                                                                theme().primary
+                                                            } else {
+                                                                theme().border
+                                                            }
+                                                        })
+                                                        .bg(move || theme().background)
+                                                        .child(
+                                                            text(move || {
+                                                                locale_sig.get().fmt_active_audio_tab(
+                                                                    filter_active_audio_apps(
+                                                                        &status_sig.get().active_audio_apps,
+                                                                        "",
+                                                                    )
+                                                                    .len(),
+                                                                )
+                                                            })
+                                                            .text_size(px(11.5))
+                                                            .text_color(move || theme().foreground),
+                                                        ),
+                                                )
+                                                .child(
+                                                    button()
+                                                        .on_press(move || {
+                                                            picker_tab
+                                                                .set(AppPickerTab::InstalledApps);
+                                                        })
+                                                        .px(px(9.0))
+                                                        .py(px(3.5))
+                                                        .rounded(px(6.0))
+                                                        .border_1()
+                                                        .border_color(move || {
+                                                            if picker_tab.get()
+                                                                == AppPickerTab::InstalledApps
+                                                            {
+                                                                theme().primary
+                                                            } else {
+                                                                theme().border
+                                                            }
+                                                        })
+                                                        .bg(move || theme().background)
+                                                        .child(
+                                                            text(move || {
+                                                                let locale = locale_sig.get();
+                                                                if installed_apps_loading.get() {
+                                                                    locale
+                                                                        .t()
+                                                                        .installed_apps_loading
+                                                                        .to_owned()
+                                                                } else {
+                                                                    locale.fmt_installed_apps_tab(
+                                                                        installed_apps_sig
+                                                                            .get()
+                                                                            .len(),
+                                                                    )
+                                                                }
+                                                            })
+                                                            .text_size(px(11.5))
+                                                            .text_color(move || theme().foreground),
+                                                        ),
+                                                )
                                                 .child(secondary_button(
-                                                    move || locale_sig.get().t().btn_mic_privacy,
-                                                    move || {
-                                                        if let Err(err) = open_system_settings(
-                                                            SystemSettingsPane::Microphone,
-                                                        ) {
+                                                    move || locale_sig.get().t().refresh,
+                                                    {
+                                                        let scan = refresh_apps_btn.clone();
+                                                        move || {
+                                                            scan();
                                                             set_feedback(
-                                                                true,
                                                                 false,
-                                                                Some(format!("{err:#}")),
+                                                                false,
+                                                                Some(
+                                                                    locale_sig
+                                                                        .get_untracked()
+                                                                        .t()
+                                                                        .feedback_refreshing_installed_apps
+                                                                        .to_owned(),
+                                                                ),
                                                             );
                                                         }
-                                                    },
-                                                ))
-                                                .child(secondary_button(
-                                                    move || {
-                                                        locale_sig.get().t().btn_sys_audio_privacy
-                                                    },
-                                                    move || {
-                                                        if let Err(err) = open_system_settings(
-                                                            SystemSettingsPane::SystemAudioRecording,
-                                                        ) {
-                                                            set_feedback(
-                                                                true,
-                                                                false,
-                                                                Some(format!("{err:#}")),
-                                                            );
-                                                        }
-                                                    },
-                                                ))
-                                                .child(when(
-                                                    move || status_sig.get().macos_tcc.is_some(),
-                                                    move || {
-                                                        let g_t = Arc::clone(&g_tcc_btn);
-                                                        secondary_button(
-                                                            move || {
-                                                                locale_sig.get().t().btn_recheck
-                                                            },
-                                                            move || {
-                                                                let runtime = g_t.runtime.clone();
-                                                                let host = g_t.host.clone();
-                                                                let locale =
-                                                                    locale_sig.get_untracked();
-                                                                let _ = thread::spawn(move || {
-                                                                    match runtime.refresh_tcc() {
-                                                                        Ok(_) => emit_feedback(
-                                                                            &host,
-                                                                            false,
-                                                                            false,
-                                                                            locale
-                                                                                .t()
-                                                                                .feedback_tcc_refreshed,
-                                                                        ),
-                                                                        Err(err) => emit_feedback(
-                                                                            &host,
-                                                                            true,
-                                                                            false,
-                                                                            locale
-                                                                                .fmt_tcc_refresh_failed(
-                                                                                    &format!(
-                                                                                        "{err:#}"
-                                                                                    ),
-                                                                                ),
-                                                                        ),
-                                                                    }
-                                                                });
-                                                            },
-                                                        )
                                                     },
                                                 )),
                                         ),
                                 )
+                                .child(hint_text(move || locale_sig.get().t().picker_desc))
+                                .child(styled_input(
+                                    move || picker_search.get(),
+                                    move |next| {
+                                        picker_search.set(next.to_owned());
+                                    },
+                                    move || locale_sig.get().t().picker_search_placeholder,
+                                    false,
+                                ))
+                                .child(when(
+                                    move || picker_tab.get() == AppPickerTab::ActiveAudio,
+                                    move || {
+                                        view()
+                                            .gap(px(4.0))
+                                            .child(when(
+                                                move || {
+                                                    filter_active_audio_apps(
+                                                        &status_sig.get().active_audio_apps,
+                                                        &picker_search.get(),
+                                                    )
+                                                    .is_empty()
+                                                },
+                                                move || {
+                                                    text(move || {
+                                                        locale_sig.get().t().no_active_audio_apps
+                                                    })
+                                                    .text_size(px(11.5))
+                                                    .text_color(move || theme().muted_foreground)
+                                                },
+                                            ))
+                                            .child(each(
+                                                move || {
+                                                    filter_active_audio_apps(
+                                                        &status_sig.get().active_audio_apps,
+                                                        &picker_search.get(),
+                                                    )
+                                                },
+                                                |app: &ActiveAudioAppSnapshot| {
+                                                    app.identifier.clone()
+                                                },
+                                                move |app_sig, _idx| {
+                                                    view()
+                                                        .flex_row()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .px(px(8.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(move || theme().background)
+                                                        .border_1()
+                                                        .border_color(move || theme().border)
+                                                        .child(
+                                                            view()
+                                                                .flex_1()
+                                                                .gap(px(1.5))
+                                                                .child(
+                                                                    text(move || {
+                                                                        format_active_audio_row_title(
+                                                                            &app_sig.get(),
+                                                                            locale_sig.get(),
+                                                                        )
+                                                                    })
+                                                                    .text_size(px(12.0))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(move || {
+                                                                        theme().foreground
+                                                                    }),
+                                                                )
+                                                                .child(
+                                                                    text(move || {
+                                                                        let snap = app_sig.get();
+                                                                        let id_short =
+                                                                            truncate_display_text(
+                                                                                &snap.identifier,
+                                                                                36,
+                                                                            );
+                                                                        let membership =
+                                                                            active_audio_app_rule_membership(
+                                                                                &snap,
+                                                                                &form_sig
+                                                                                    .get()
+                                                                                    .draft,
+                                                                            );
+                                                                        format!(
+                                                                            "{id_short} · {}",
+                                                                            membership.badge_label(
+                                                                                locale_sig.get()
+                                                                            )
+                                                                        )
+                                                                    })
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(move || {
+                                                                        theme().muted_foreground
+                                                                    }),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            view()
+                                                                .flex_row()
+                                                                .gap(px(5.0))
+                                                                .child(
+                                                                    button()
+                                                                        .on_press(move || {
+                                                                            let snap = app_sig
+                                                                                .get_untracked();
+                                                                            let locale = locale_sig
+                                                                                .get_untracked();
+                                                                            let mut res =
+                                                                                Ok(String::new());
+                                                                            form_sig.update(|f| {
+                                                                                res = f.pick_add_to_meeting_whitelist_with_candidates(
+                                                                                    &snap.identifier,
+                                                                                    &snap.match_identifiers,
+                                                                                    locale,
+                                                                                );
+                                                                            });
+                                                                            match res {
+                                                                                Ok(msg) => set_feedback(false, false, Some(msg)),
+                                                                                Err(err) => set_feedback(true, false, Some(err)),
+                                                                            }
+                                                                        })
+                                                                        .px(px(8.0))
+                                                                        .py(px(3.0))
+                                                                        .rounded(px(5.0))
+                                                                        .border_1()
+                                                                        .border_color(move || {
+                                                                            if active_audio_app_rule_membership(
+                                                                                &app_sig.get(),
+                                                                                &form_sig
+                                                                                    .get()
+                                                                                    .draft,
+                                                                            )
+                                                                            .is_meeting()
+                                                                            {
+                                                                                theme().primary
+                                                                            } else {
+                                                                                theme().border
+                                                                            }
+                                                                        })
+                                                                        .bg(move || {
+                                                                            if active_audio_app_rule_membership(
+                                                                                &app_sig.get(),
+                                                                                &form_sig
+                                                                                    .get()
+                                                                                    .draft,
+                                                                            )
+                                                                            .is_meeting()
+                                                                            {
+                                                                                theme().muted
+                                                                            } else {
+                                                                                theme().background
+                                                                            }
+                                                                        })
+                                                                        .child(
+                                                                            text(move || {
+                                                                                let t = locale_sig
+                                                                                    .get()
+                                                                                    .t();
+                                                                                if active_audio_app_rule_membership(
+                                                                                    &app_sig.get(),
+                                                                                    &form_sig.get().draft,
+                                                                                )
+                                                                                .is_meeting()
+                                                                                {
+                                                                                    t.btn_meeting_checked
+                                                                                } else {
+                                                                                    t.btn_add_meeting
+                                                                                }
+                                                                            })
+                                                                            .text_size(px(11.0))
+                                                                            .text_color(move || {
+                                                                                theme().foreground
+                                                                            }),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    button()
+                                                                        .on_press(move || {
+                                                                            let id_excl = app_sig
+                                                                                .get_untracked()
+                                                                                .identifier;
+                                                                            let locale = locale_sig
+                                                                                .get_untracked();
+                                                                            let mut res =
+                                                                                Ok(String::new());
+                                                                            form_sig.update(|f| {
+                                                                                res = f.pick_add_to_exclusion_blacklist(&id_excl, locale);
+                                                                            });
+                                                                            match res {
+                                                                                Ok(msg) => {
+                                                                                    let (warn, msg) = exclusion_added_feedback(&id_excl, msg, locale);
+                                                                                    set_feedback(warn, false, Some(msg));
+                                                                                }
+                                                                                Err(err) => set_feedback(true, false, Some(err)),
+                                                                            }
+                                                                        })
+                                                                        .px(px(8.0))
+                                                                        .py(px(3.0))
+                                                                        .rounded(px(5.0))
+                                                                        .border_1()
+                                                                        .border_color(move || {
+                                                                            if active_audio_app_rule_membership(
+                                                                                &app_sig.get(),
+                                                                                &form_sig
+                                                                                    .get()
+                                                                                    .draft,
+                                                                            )
+                                                                            .is_excluded()
+                                                                            {
+                                                                                theme().foreground
+                                                                            } else {
+                                                                                theme().border
+                                                                            }
+                                                                        })
+                                                                        .bg(move || {
+                                                                            if active_audio_app_rule_membership(
+                                                                                &app_sig.get(),
+                                                                                &form_sig
+                                                                                    .get()
+                                                                                    .draft,
+                                                                            )
+                                                                            .is_excluded()
+                                                                            {
+                                                                                theme().muted
+                                                                            } else {
+                                                                                theme().background
+                                                                            }
+                                                                        })
+                                                                        .child(
+                                                                            text(move || {
+                                                                                let t = locale_sig
+                                                                                    .get()
+                                                                                    .t();
+                                                                                if active_audio_app_rule_membership(
+                                                                                    &app_sig.get(),
+                                                                                    &form_sig.get().draft,
+                                                                                )
+                                                                                .is_excluded()
+                                                                                {
+                                                                                    t.btn_excluded_checked
+                                                                                } else {
+                                                                                    t.btn_add_exclude
+                                                                                }
+                                                                            })
+                                                                            .text_size(px(11.0))
+                                                                            .text_color(move || {
+                                                                                theme().foreground
+                                                                            }),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                },
+                                            ))
+                                    },
+                                ))
+                                .child(when(
+                                    move || picker_tab.get() == AppPickerTab::InstalledApps,
+                                    move || {
+                                        view()
+                                            .gap(px(4.0))
+                                            .child(when(
+                                                move || {
+                                                    installed_apps_loading.get()
+                                                        && installed_apps_sig.get().is_empty()
+                                                },
+                                                move || {
+                                                    text(move || {
+                                                        locale_sig.get().t().scanning_installed_apps
+                                                    })
+                                                    .text_size(px(11.5))
+                                                    .text_color(move || theme().muted_foreground)
+                                                },
+                                            ))
+                                            .child(when(
+                                                move || {
+                                                    !installed_apps_loading.get()
+                                                        && filter_installed_apps(
+                                                            &installed_apps_sig.get(),
+                                                            &picker_search.get(),
+                                                            INSTALLED_APPS_RENDER_CAP,
+                                                        )
+                                                        .is_empty()
+                                                },
+                                                move || {
+                                                    text(move || {
+                                                        locale_sig.get().t().no_installed_apps
+                                                    })
+                                                    .text_size(px(11.5))
+                                                    .text_color(move || theme().muted_foreground)
+                                                },
+                                            ))
+                                            .child(each(
+                                                move || {
+                                                    filter_installed_apps(
+                                                        &installed_apps_sig.get(),
+                                                        &picker_search.get(),
+                                                        INSTALLED_APPS_RENDER_CAP,
+                                                    )
+                                                },
+                                                |app: &InstalledApp| app.identifier.clone(),
+                                                move |app_sig, _idx| {
+                                                    let app = app_sig.get_untracked();
+                                                    let id_meet = app.identifier.clone();
+                                                    let id_excl = app.identifier.clone();
+                                                    let id_badge = app.identifier.clone();
+                                                    let id_btn_m = app.identifier.clone();
+                                                    let id_btn_e = app.identifier.clone();
+                                                    let id_btn_m_bg = app.identifier.clone();
+                                                    let id_btn_e_bg = app.identifier.clone();
+                                                    let display = truncate_display_text(
+                                                        &app.display_name,
+                                                        30,
+                                                    );
+                                                    let id_short =
+                                                        truncate_display_text(&app.identifier, 38);
+                                                    view()
+                                                        .flex_row()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .px(px(8.0))
+                                                        .py(px(4.5))
+                                                        .rounded(px(6.0))
+                                                        .bg(move || theme().background)
+                                                        .border_1()
+                                                        .border_color(move || theme().border)
+                                                        .child(
+                                                            view()
+                                                                .flex_1()
+                                                                .gap(px(1.5))
+                                                                .child(
+                                                                    text(display)
+                                                                        .text_size(px(12.0))
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(move || {
+                                                                            theme().foreground
+                                                                        }),
+                                                                )
+                                                                .child(
+                                                                    text(move || {
+                                                                        let membership =
+                                                                            app_rule_membership(
+                                                                                &id_badge,
+                                                                                &form_sig
+                                                                                    .get()
+                                                                                    .draft,
+                                                                            );
+                                                                        if membership
+                                                                            == AppRuleMembership::None
+                                                                        {
+                                                                            id_short.clone()
+                                                                        } else {
+                                                                            format!(
+                                                                                "{id_short} · {}",
+                                                                                membership
+                                                                                    .badge_label(
+                                                                                        locale_sig
+                                                                                            .get()
+                                                                                    )
+                                                                            )
+                                                                        }
+                                                                    })
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(move || {
+                                                                        theme().muted_foreground
+                                                                    }),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            view()
+                                                                .flex_row()
+                                                                .gap(px(5.0))
+                                                                .child(
+                                                                    button()
+                                                                        .on_press(move || {
+                                                                            let locale = locale_sig
+                                                                                .get_untracked();
+                                                                            let mut res =
+                                                                                Ok(String::new());
+                                                                            form_sig.update(|f| {
+                                                                                res = f.pick_add_to_meeting_whitelist(&id_meet, locale);
+                                                                            });
+                                                                            match res {
+                                                                                Ok(msg) => set_feedback(false, false, Some(msg)),
+                                                                                Err(err) => set_feedback(true, false, Some(err)),
+                                                                            }
+                                                                        })
+                                                                        .px(px(8.0))
+                                                                        .py(px(3.0))
+                                                                        .rounded(px(5.0))
+                                                                        .border_1()
+                                                                        .border_color(move || {
+                                                                            if app_rule_membership(
+                                                                                &id_btn_m,
+                                                                                &form_sig
+                                                                                    .get()
+                                                                                    .draft,
+                                                                            )
+                                                                            .is_meeting()
+                                                                            {
+                                                                                theme().primary
+                                                                            } else {
+                                                                                theme().border
+                                                                            }
+                                                                        })
+                                                                        .bg(move || {
+                                                                            if app_rule_membership(
+                                                                                &id_btn_m_bg,
+                                                                                &form_sig
+                                                                                    .get()
+                                                                                    .draft,
+                                                                            )
+                                                                            .is_meeting()
+                                                                            {
+                                                                                theme().muted
+                                                                            } else {
+                                                                                theme().background
+                                                                            }
+                                                                        })
+                                                                        .child(
+                                                                            text(move || {
+                                                                                let t = locale_sig
+                                                                                    .get()
+                                                                                    .t();
+                                                                                if app_rule_membership(
+                                                                                    &app_sig.get().identifier,
+                                                                                    &form_sig.get().draft,
+                                                                                )
+                                                                                .is_meeting()
+                                                                                {
+                                                                                    t.btn_meeting_checked
+                                                                                } else {
+                                                                                    t.btn_add_meeting
+                                                                                }
+                                                                            })
+                                                                            .text_size(px(11.0))
+                                                                            .text_color(move || {
+                                                                                theme().foreground
+                                                                            }),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    button()
+                                                                        .on_press(move || {
+                                                                            let locale = locale_sig
+                                                                                .get_untracked();
+                                                                            let mut res =
+                                                                                Ok(String::new());
+                                                                            form_sig.update(|f| {
+                                                                                res = f.pick_add_to_exclusion_blacklist(&id_excl, locale);
+                                                                            });
+                                                                            match res {
+                                                                                Ok(msg) => {
+                                                                                    let (warn, msg) = exclusion_added_feedback(&id_excl, msg, locale);
+                                                                                    set_feedback(warn, false, Some(msg));
+                                                                                }
+                                                                                Err(err) => set_feedback(true, false, Some(err)),
+                                                                            }
+                                                                        })
+                                                                        .px(px(8.0))
+                                                                        .py(px(3.0))
+                                                                        .rounded(px(5.0))
+                                                                        .border_1()
+                                                                        .border_color(move || {
+                                                                            if app_rule_membership(
+                                                                                &id_btn_e,
+                                                                                &form_sig
+                                                                                    .get()
+                                                                                    .draft,
+                                                                            )
+                                                                            .is_excluded()
+                                                                            {
+                                                                                theme().foreground
+                                                                            } else {
+                                                                                theme().border
+                                                                            }
+                                                                        })
+                                                                        .bg(move || {
+                                                                            if app_rule_membership(
+                                                                                &id_btn_e_bg,
+                                                                                &form_sig
+                                                                                    .get()
+                                                                                    .draft,
+                                                                            )
+                                                                            .is_excluded()
+                                                                            {
+                                                                                theme().muted
+                                                                            } else {
+                                                                                theme().background
+                                                                            }
+                                                                        })
+                                                                        .child(
+                                                                            text(move || {
+                                                                                let t = locale_sig
+                                                                                    .get()
+                                                                                    .t();
+                                                                                if app_rule_membership(
+                                                                                    &app_sig.get().identifier,
+                                                                                    &form_sig.get().draft,
+                                                                                )
+                                                                                .is_excluded()
+                                                                                {
+                                                                                    t.btn_excluded_checked
+                                                                                } else {
+                                                                                    t.btn_add_exclude
+                                                                                }
+                                                                            })
+                                                                            .text_size(px(11.0))
+                                                                            .text_color(move || {
+                                                                                theme().foreground
+                                                                            }),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                },
+                                            ))
+                                            .child(when(
+                                                move || {
+                                                    let total = installed_apps_sig.get().len();
+                                                    picker_search.get().trim().is_empty()
+                                                        && total > INSTALLED_APPS_RENDER_CAP
+                                                },
+                                                move || {
+                                                    text(move || {
+                                                        locale_sig.get().fmt_installed_apps_cap_hint(
+                                                            INSTALLED_APPS_RENDER_CAP,
+                                                            installed_apps_sig.get().len(),
+                                                        )
+                                                    })
+                                                    .text_size(px(10.5))
+                                                    .text_color(move || theme().muted_foreground)
+                                                },
+                                            ))
+                                    },
+                                )),
+                        )
+                        .child(
+                            card()
+                                .child(section_title(move || {
+                                    locale_sig.get().t().section_quick_manual_recording
+                                }))
+                                .child(hint_text(move || locale_sig.get().t().manual_desc))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            view().flex_1().child(styled_input(
+                                                move || {
+                                                    settings_quick_draft_sig.get().title_hint
+                                                },
+                                                move |next| {
+                                                    settings_quick_draft_sig.update(|d| {
+                                                        d.title_hint = next.to_owned()
+                                                    });
+                                                },
+                                                move || locale_sig.get().t().quick_title_placeholder,
+                                                false,
+                                            )
+                                            .readonly(move || {
+                                                TrayPresentation::from_status(
+                                                    &status_sig.get(),
+                                                    locale_sig.get(),
+                                                )
+                                                .is_recording
+                                            })),
+                                        )
+                                        .child(
+                                            view().flex_1().child(styled_input(
+                                                move || {
+                                                    settings_quick_draft_sig.get().tags_input
+                                                },
+                                                move |next| {
+                                                    settings_quick_draft_sig.update(|d| {
+                                                        d.tags_input = next.to_owned()
+                                                    });
+                                                },
+                                                move || locale_sig.get().t().quick_tags_placeholder,
+                                                false,
+                                            )
+                                            .readonly(move || {
+                                                TrayPresentation::from_status(
+                                                    &status_sig.get(),
+                                                    locale_sig.get(),
+                                                )
+                                                .is_recording
+                                            })),
+                                        )
+                                        .child(
+                                            button()
+                                                .on_press(move || {
+                                                    let locale = locale_sig.get_untracked();
+                                                    let is_rec = TrayPresentation::from_status(
+                                                        &status_sig.get(),
+                                                        locale,
+                                                    )
+                                                    .is_recording;
+                                                    let runtime = g_rec_btn.runtime.clone();
+                                                    let host = g_rec_btn.host.clone();
+                                                    let (title_hint, tags) =
+                                                        settings_quick_draft_sig
+                                                            .get()
+                                                            .into_start_args();
+                                                    let _ = thread::spawn(move || {
+                                                        if is_rec {
+                                                            match runtime.stop() {
+                                                                Ok(Some(_)) => emit_feedback(
+                                                                    &host,
+                                                                    false,
+                                                                    false,
+                                                                    locale
+                                                                        .t()
+                                                                        .feedback_recording_stopped,
+                                                                ),
+                                                                Ok(None) => emit_feedback(
+                                                                    &host,
+                                                                    false,
+                                                                    false,
+                                                                    locale
+                                                                        .t()
+                                                                        .feedback_recording_stopped,
+                                                                ),
+                                                                Err(err) => emit_feedback(
+                                                                    &host,
+                                                                    true,
+                                                                    false,
+                                                                    locale.fmt_stop_failed(
+                                                                        &format!("{err:#}"),
+                                                                    ),
+                                                                ),
+                                                            }
+                                                        } else {
+                                                            match runtime.start(title_hint, tags) {
+                                                                Ok(_) => {
+                                                                    emit_clear_quick_draft(
+                                                                        &host, "settings",
+                                                                    );
+                                                                    emit_feedback(
+                                                                        &host,
+                                                                        false,
+                                                                        false,
+                                                                        locale
+                                                                            .t()
+                                                                            .feedback_recording_started,
+                                                                    );
+                                                                }
+                                                                Err(err) => emit_feedback(
+                                                                    &host,
+                                                                    true,
+                                                                    false,
+                                                                    locale.fmt_start_failed(
+                                                                        &format!("{err:#}"),
+                                                                    ),
+                                                                ),
+                                                            }
+                                                        }
+                                                    });
+                                                })
+                                                .px(px(14.0))
+                                                .py(px(6.0))
+                                                .rounded(px(6.0))
+                                                .bg(move || {
+                                                    if TrayPresentation::from_status(
+                                                        &status_sig.get(),
+                                                        locale_sig.get(),
+                                                    )
+                                                    .is_recording
+                                                    {
+                                                        theme().destructive
+                                                    } else {
+                                                        theme().primary
+                                                    }
+                                                })
+                                                .child(
+                                                    text(move || {
+                                                        let locale = locale_sig.get();
+                                                        if TrayPresentation::from_status(
+                                                            &status_sig.get(),
+                                                            locale,
+                                                        )
+                                                        .is_recording
+                                                        {
+                                                            locale.t().tray_stop_recording
+                                                        } else {
+                                                            locale.t().tray_start_recording
+                                                        }
+                                                    })
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(move || theme().primary_foreground),
+                                                ),
+                                        ),
+                                )
+                                .child(when(
+                                    move || {
+                                        TrayPresentation::from_status(
+                                            &status_sig.get(),
+                                            locale_sig.get(),
+                                        )
+                                        .is_recording
+                                    },
+                                    move || hint_text(move || locale_sig.get().t().manual_inputs_locked),
+                                ))
+                        )
+                        .child(
+                            card()
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(section_title(move || {
+                                            locale_sig.get().t().section_permissions_readiness
+                                        }))
+                                        .child(when(
+                                            move || status_sig.get().macos_tcc.is_some(),
+                                            move || {
+                                                let g_t = Arc::clone(&g_tcc_btn);
+                                                secondary_button(
+                                                    move || locale_sig.get().t().btn_recheck,
+                                                    move || {
+                                                        let runtime = g_t.runtime.clone();
+                                                        let host = g_t.host.clone();
+                                                        let locale = locale_sig.get_untracked();
+                                                        let _ = thread::spawn(move || {
+                                                            match runtime.refresh_tcc() {
+                                                                Ok(_) => emit_feedback(
+                                                                    &host,
+                                                                    false,
+                                                                    false,
+                                                                    locale.t().feedback_tcc_refreshed,
+                                                                ),
+                                                                Err(err) => emit_feedback(
+                                                                    &host,
+                                                                    true,
+                                                                    false,
+                                                                    locale.fmt_tcc_refresh_failed(
+                                                                        &format!("{err:#}"),
+                                                                    ),
+                                                                ),
+                                                            }
+                                                        });
+                                                    },
+                                                )
+                                            },
+                                        )),
+                                )
                                 .child(when(
                                     move || status_sig.get().macos_tcc.is_some(),
                                     move || {
+                                        let req_perm = request_mic_perm.clone();
                                         view()
-                                            .gap(px(2.0))
-                                            .child(kv_row(
-                                                move || locale_sig.get().t().kv_mic_tcc,
-                                                move || {
-                                                    let locale = locale_sig.get();
-                                                    status_sig
-                                                        .get()
-                                                        .macos_tcc
-                                                        .map(|t| {
-                                                            locale.fmt_macos_mic_status(
-                                                                &t.microphone_status,
-                                                            )
-                                                        })
-                                                        .unwrap_or_else(|| {
-                                                            locale.t().unknown.to_owned()
-                                                        })
-                                                },
-                                            ))
-                                            .child(kv_row(
-                                                move || locale_sig.get().t().kv_process_tap,
-                                                move || {
-                                                    let t = locale_sig.get().t();
-                                                    status_sig
-                                                        .get()
-                                                        .macos_tcc
-                                                        .map(|m| {
-                                                            if m.tap_api_supported {
-                                                                if m.tap_bundle_id_filter_supported {
-                                                                    t.tap_ready_bundle_filter
-                                                                        .to_owned()
-                                                                } else {
-                                                                    t.tap_ready_pid_exclusion
-                                                                        .to_owned()
-                                                                }
-                                                            } else {
-                                                                t.tap_unavailable.to_owned()
-                                                            }
-                                                        })
-                                                        .unwrap_or_else(|| t.unknown.to_owned())
-                                                },
-                                            ))
-                                            .child(kv_row(
-                                                move || locale_sig.get().t().kv_sys_audio_tcc,
-                                                move || {
-                                                    locale_sig
-                                                        .get()
-                                                        .t()
-                                                        .sys_audio_tcc_prompted
-                                                        .to_owned()
-                                                },
-                                            ))
+                                            .gap(px(10.0))
                                             .child(
-                                                text(move || {
-                                                    let t = locale_sig.get().t();
-                                                    status_sig
-                                                        .get()
-                                                        .macos_tcc
-                                                        .map(|m| {
-                                                            if m.tap_api_supported {
-                                                                t.sys_audio_note_supported
-                                                                    .to_owned()
-                                                            } else {
-                                                                t.sys_audio_note_unsupported
-                                                                    .to_owned()
-                                                            }
-                                                        })
-                                                        .unwrap_or_default()
-                                                })
-                                                .text_size(px(10.5))
-                                                .text_color(move || theme().muted_foreground),
-                                            )
-                                            .child(kv_row(
-                                                move || {
-                                                    locale_sig.get().t().kv_app_bundle_identity
-                                                },
-                                                move || {
-                                                    let locale = locale_sig.get();
-                                                    status_sig
-                                                        .get()
-                                                        .macos_tcc
-                                                        .map(|t| {
-                                                            locale.fmt_bundle_identity(
-                                                                &t.bundle_id,
-                                                                &t.signing_status,
-                                                                t.usage_descriptions_present,
+                                                view()
+                                                    .flex_row()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .gap(px(12.0))
+                                                    .child(
+                                                        view()
+                                                            .flex_1()
+                                                            .gap(px(1.0))
+                                                            .child(
+                                                                text(move || locale_sig.get().t().kv_mic_tcc)
+                                                                    .text_size(px(12.0))
+                                                                    .text_color(move || theme().foreground),
                                                             )
-                                                        })
-                                                        .unwrap_or_else(|| {
-                                                            locale.t().unknown.to_owned()
-                                                        })
-                                                },
-                                            ))
-                                            .child(kv_row(
-                                                move || {
-                                                    locale_sig.get().t().kv_active_audio_processes
-                                                },
-                                                move || {
-                                                    locale_sig.get().fmt_detected_count(
-                                                        status_sig.get().audio_process_count,
+                                                            .child(
+                                                                text(move || {
+                                                                    let locale = locale_sig.get();
+                                                                    status_sig
+                                                                        .get()
+                                                                        .macos_tcc
+                                                                        .map(|t| {
+                                                                            locale.fmt_macos_mic_status(
+                                                                                &t.microphone_status,
+                                                                            )
+                                                                        })
+                                                                        .unwrap_or_default()
+                                                                })
+                                                                .text_size(px(11.0))
+                                                                .text_color(move || {
+                                                                    if mic_done() {
+                                                                        theme().muted_foreground
+                                                                    } else {
+                                                                        rgb(0xd97706).into()
+                                                                    }
+                                                                }),
+                                                            ),
                                                     )
-                                                },
-                                            ))
+                                                    .child(when(
+                                                        move || !mic_done(),
+                                                        move || {
+                                                            let req = req_perm.clone();
+                                                            secondary_button(
+                                                                move || {
+                                                                    let t = locale_sig.get().t();
+                                                                    if mic_denied() {
+                                                                        t.btn_mic_privacy
+                                                                    } else {
+                                                                        t.btn_allow_mic
+                                                                    }
+                                                                },
+                                                                req,
+                                                            )
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .gap(px(12.0))
+                                                    .child(
+                                                        view()
+                                                            .flex_1()
+                                                            .gap(px(1.0))
+                                                            .child(
+                                                                text(move || locale_sig.get().t().kv_sys_audio_tcc)
+                                                                    .text_size(px(12.0))
+                                                                    .text_color(move || theme().foreground),
+                                                            )
+                                                            .child(hint_text(move || {
+                                                                locale_sig.get().t().sys_audio_tcc_prompted
+                                                            }))
+                                                            .child(hint_text(move || {
+                                                                let t = locale_sig.get().t();
+                                                                if status_sig
+                                                                    .get()
+                                                                    .macos_tcc
+                                                                    .is_some_and(|m| m.tap_api_supported)
+                                                                {
+                                                                    t.sys_audio_note_supported
+                                                                } else {
+                                                                    t.sys_audio_note_unsupported
+                                                                }
+                                                            })),
+                                                    )
+                                                    .child(secondary_button(
+                                                        move || locale_sig.get().t().btn_sys_audio_privacy,
+                                                        move || {
+                                                            if let Err(err) = open_system_settings(
+                                                                SystemSettingsPane::SystemAudioRecording,
+                                                            ) {
+                                                                set_feedback(true, false, Some(format!("{err:#}")));
+                                                            }
+                                                        },
+                                                    )),
+                                            )
                                     },
                                 ))
                                 .child(when(
                                     move || status_sig.get().macos_tcc.is_none(),
                                     move || {
                                         view()
-                                            .gap(px(2.0))
-                                            .child(kv_row(
-                                                move || locale_sig.get().t().kv_capture_engine,
+                                            .flex_row()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap(px(12.0))
+                                            .child(
+                                                text(move || locale_sig.get().t().kv_mic_tcc)
+                                                    .text_size(px(12.0))
+                                                    .text_color(move || theme().foreground),
+                                            )
+                                            .child(secondary_button(
+                                                move || locale_sig.get().t().btn_mic_privacy,
                                                 move || {
-                                                    locale_sig
-                                                        .get()
-                                                        .t()
-                                                        .windows_capture_engine_value
-                                                        .to_owned()
-                                                },
-                                            ))
-                                            .child(kv_row(
-                                                move || locale_sig.get().t().kv_active_loopback_mode,
-                                                move || {
-                                                    locale_sig.get().fmt_windows_loopback_mode(
-                                                        status_sig
-                                                            .get()
-                                                            .windows_loopback_mode
-                                                            .as_deref(),
-                                                    )
-                                                },
-                                            ))
-                                            .child(kv_row(
-                                                move || locale_sig.get().t().kv_excluded_pid,
-                                                move || {
-                                                    let s = status_sig.get();
-                                                    match (
-                                                        s.windows_loopback_mode.as_deref(),
-                                                        s.windows_excluded_pid,
-                                                    ) {
-                                                        (_, Some(pid)) => pid.to_string(),
-                                                        (Some("device_loopback"), None) => {
-                                                            locale_sig
-                                                                .get()
-                                                                .t()
-                                                                .windows_excluded_pid_device_fallback
-                                                                .to_owned()
-                                                        }
-                                                        _ => "—".to_owned(),
+                                                    if let Err(err) =
+                                                        open_system_settings(SystemSettingsPane::Microphone)
+                                                    {
+                                                        set_feedback(true, false, Some(format!("{err:#}")));
                                                     }
-                                                },
-                                            ))
-                                            .child(kv_row(
-                                                move || {
-                                                    locale_sig.get().t().kv_active_audio_sessions
-                                                },
-                                                move || {
-                                                    locale_sig.get().fmt_detected_count(
-                                                        status_sig.get().audio_process_count,
-                                                    )
                                                 },
                                             ))
                                     },
@@ -3745,6 +3889,181 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         view()
                                             .gap(px(3.0))
                                             .pt(px(4.0))
+                                            .child(section_title(move || {
+                                                locale_sig.get().t().advanced_recording_params
+                                            }))
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .pt(px(2.0))
+                                                    .child(
+                                                        text(move || locale_sig.get().t().audio_codec)
+                                                            .text_size(px(12.0))
+                                                            .text_color(move || theme().muted_foreground),
+                                                    )
+                                                    .child(choice_button(
+                                                        move || locale_sig.get().t().codec_wav,
+                                                        move || form_sig.get().draft.audio_codec == AudioCodec::Wav,
+                                                        move || form_sig.update(|f| f.edit_audio_codec(AudioCodec::Wav)),
+                                                    ))
+                                                    .child(choice_button(
+                                                        move || locale_sig.get().t().codec_opus,
+                                                        move || {
+                                                            form_sig.get().draft.audio_codec == AudioCodec::OggOpus
+                                                        },
+                                                        move || {
+                                                            form_sig.update(|f| f.edit_audio_codec(AudioCodec::OggOpus))
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_start()
+                                                    .gap(px(8.0))
+                                                    .pt(px(6.0))
+                                                    .child(number_field(
+                                                        move || locale_sig.get().t().preroll_secs,
+                                                        move || form_sig.get().draft.preroll_secs,
+                                                        move |next| form_sig.update(|f| f.edit_preroll_secs(next.to_owned())),
+                                                        "10",
+                                                        move || form_sig.get().draft.field_errors(locale_sig.get()).preroll_secs,
+                                                    ))
+                                                    .child(number_field(
+                                                        move || locale_sig.get().t().end_grace_secs,
+                                                        move || form_sig.get().draft.end_grace_secs,
+                                                        move |next| form_sig.update(|f| f.edit_end_grace_secs(next.to_owned())),
+                                                        DEFAULT_END_GRACE_PLACEHOLDER,
+                                                        move || form_sig.get().draft.field_errors(locale_sig.get()).end_grace_secs,
+                                                    )),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_start()
+                                                    .gap(px(8.0))
+                                                    .child(number_field(
+                                                        move || locale_sig.get().t().whitelist_hold_secs,
+                                                        move || form_sig.get().draft.whitelist_trigger_hold_secs,
+                                                        move |next| {
+                                                            form_sig.update(|f| {
+                                                                f.edit_whitelist_trigger_hold_secs(next.to_owned())
+                                                            })
+                                                        },
+                                                        DEFAULT_WHITELIST_HOLD_PLACEHOLDER,
+                                                        move || {
+                                                            form_sig.get().draft.field_errors(locale_sig.get()).whitelist_hold_secs
+                                                        },
+                                                    ))
+                                                    .child(number_field(
+                                                        move || locale_sig.get().t().chunk_secs,
+                                                        move || form_sig.get().draft.chunk_secs,
+                                                        move |next| form_sig.update(|f| f.edit_chunk_secs(next.to_owned())),
+                                                        "60",
+                                                        move || form_sig.get().draft.field_errors(locale_sig.get()).chunk_secs,
+                                                    )),
+                                            )
+                                            .child(view().pt(px(10.0)).child(section_title(move || {
+                                                locale_sig.get().t().advanced_diagnostics_heading
+                                            })))
+                                            .child(when(
+                                                move || status_sig.get().macos_tcc.is_some(),
+                                                move || {
+                                                    view()
+                                                        .gap(px(3.0))
+                                                        .child(kv_row(
+                                                            move || locale_sig.get().t().kv_process_tap,
+                                                            move || {
+                                                                let t = locale_sig.get().t();
+                                                                status_sig
+                                                                    .get()
+                                                                    .macos_tcc
+                                                                    .map(|m| {
+                                                                        if !m.tap_api_supported {
+                                                                            t.tap_unavailable
+                                                                        } else if m.tap_bundle_id_filter_supported {
+                                                                            t.tap_ready_bundle_filter
+                                                                        } else {
+                                                                            t.tap_ready_pid_exclusion
+                                                                        }
+                                                                    })
+                                                                    .unwrap_or(t.unknown)
+                                                                    .to_owned()
+                                                            },
+                                                        ))
+                                                        .child(kv_row(
+                                                            move || locale_sig.get().t().kv_app_bundle_identity,
+                                                            move || {
+                                                                let locale = locale_sig.get();
+                                                                status_sig
+                                                                    .get()
+                                                                    .macos_tcc
+                                                                    .map(|t| {
+                                                                        locale.fmt_bundle_identity(
+                                                                            &t.bundle_id,
+                                                                            &t.signing_status,
+                                                                            t.usage_descriptions_present,
+                                                                        )
+                                                                    })
+                                                                    .unwrap_or_else(|| locale.t().unknown.to_owned())
+                                                            },
+                                                        ))
+                                                        .child(kv_row(
+                                                            move || locale_sig.get().t().kv_active_audio_processes,
+                                                            move || {
+                                                                locale_sig
+                                                                    .get()
+                                                                    .fmt_detected_count(status_sig.get().audio_process_count)
+                                                            },
+                                                        ))
+                                                },
+                                            ))
+                                            .child(when(
+                                                move || status_sig.get().macos_tcc.is_none(),
+                                                move || {
+                                                    view()
+                                                        .gap(px(3.0))
+                                                        .child(kv_row(
+                                                            move || locale_sig.get().t().kv_capture_engine,
+                                                            move || {
+                                                                locale_sig.get().t().windows_capture_engine_value.to_owned()
+                                                            },
+                                                        ))
+                                                        .child(kv_row(
+                                                            move || locale_sig.get().t().kv_active_loopback_mode,
+                                                            move || {
+                                                                locale_sig.get().fmt_windows_loopback_mode(
+                                                                    status_sig.get().windows_loopback_mode.as_deref(),
+                                                                )
+                                                            },
+                                                        ))
+                                                        .child(kv_row(
+                                                            move || locale_sig.get().t().kv_excluded_pid,
+                                                            move || {
+                                                                let s = status_sig.get();
+                                                                match (s.windows_loopback_mode.as_deref(), s.windows_excluded_pid) {
+                                                                    (_, Some(pid)) => pid.to_string(),
+                                                                    (Some("device_loopback"), None) => locale_sig
+                                                                        .get()
+                                                                        .t()
+                                                                        .windows_excluded_pid_device_fallback
+                                                                        .to_owned(),
+                                                                    _ => "—".to_owned(),
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child(kv_row(
+                                                            move || locale_sig.get().t().kv_active_audio_sessions,
+                                                            move || {
+                                                                locale_sig
+                                                                    .get()
+                                                                    .fmt_detected_count(status_sig.get().audio_process_count)
+                                                            },
+                                                        ))
+                                                },
+                                            ))
                                             .child(kv_row(
                                                 move || locale_sig.get().t().kv_data_directory,
                                                 move || {
@@ -3831,6 +4150,45 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             )
                                     },
                                 )),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .justify_between()
+                                .items_center()
+                                .px(px(12.0))
+                                .py(px(7.0))
+                                .bg(move || theme().card)
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .rounded(px(10.0))
+                                .child(
+                                    text(move || locale_sig.get().t().language_label)
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || theme().foreground),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(choice_button(
+                                            move || locale_sig.get().t().language_auto,
+                                            move || language_pref_sig.get() == LanguagePreference::Auto,
+                                            move || apply_lang_auto(LanguagePreference::Auto),
+                                        ))
+                                        .child(choice_button(
+                                            move || locale_sig.get().t().language_zh_cn,
+                                            move || language_pref_sig.get() == LanguagePreference::ZhCn,
+                                            move || apply_lang_zh(LanguagePreference::ZhCn),
+                                        ))
+                                        .child(choice_button(
+                                            move || locale_sig.get().t().language_en,
+                                            move || language_pref_sig.get() == LanguagePreference::En,
+                                            move || apply_lang_en(LanguagePreference::En),
+                                        )),
+                                ),
                         ),
                 )
         )
@@ -3854,14 +4212,23 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             {
                                 return d.message;
                             }
-                            feedback_msg
-                                .get()
-                                .unwrap_or_else(|| locale.t().feedback_ready.to_owned())
+                            if revert_confirm.get() {
+                                return locale.t().confirm_discard.to_owned();
+                            }
+                            let dirty = form_sig.get().is_dirty();
+                            match feedback_msg.get() {
+                                Some(msg) if feedback_is_error.get() || !dirty => msg,
+                                Some(msg) => format!("{} · {msg}", locale.t().unsaved_changes),
+                                None if dirty => locale.t().unsaved_changes.to_owned(),
+                                None => locale.t().feedback_ready.to_owned(),
+                            }
                         })
                         .text_size(px(12.0))
                         .text_color(move || {
                             if feedback_is_error.get() {
                                 theme().destructive
+                            } else if revert_confirm.get() || form_sig.get().is_dirty() {
+                                rgb(0xd97706).into()
                             } else {
                                 theme().muted_foreground
                             }
@@ -3872,22 +4239,50 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     view()
                         .flex_row()
                         .gap(px(8.0))
-                        .child(secondary_button(
-                            move || locale_sig.get().t().btn_revert,
+                        .child(when(
+                            move || revert_confirm.get(),
                             move || {
-                                revert_reload(true);
-                                invalidate_conn_test();
-                                set_feedback(
-                                    false,
-                                    false,
-                                    Some(
-                                        locale_sig
-                                            .get_untracked()
-                                            .t()
-                                            .feedback_reloaded_from_disk
-                                            .to_owned(),
-                                    ),
-                                );
+                                secondary_button(
+                                    move || locale_sig.get().t().cancel,
+                                    move || revert_confirm.set(false),
+                                )
+                            },
+                        ))
+                        .child(when(
+                            move || form_sig.get().is_dirty() || revert_confirm.get(),
+                            move || {
+                                let revert_now = revert_reload.clone();
+                                secondary_button(
+                                    move || {
+                                        let t = locale_sig.get().t();
+                                        if revert_confirm.get() {
+                                            t.btn_confirm_discard
+                                        } else {
+                                            t.btn_revert
+                                        }
+                                    },
+                                    move || {
+                                        if !revert_confirm.get_untracked() {
+                                            set_feedback(false, false, None);
+                                            revert_confirm.set(true);
+                                            return;
+                                        }
+                                        revert_confirm.set(false);
+                                        revert_now(true);
+                                        invalidate_conn_test();
+                                        set_feedback(
+                                            false,
+                                            false,
+                                            Some(
+                                                locale_sig
+                                                    .get_untracked()
+                                                    .t()
+                                                    .feedback_reloaded_from_disk
+                                                    .to_owned(),
+                                            ),
+                                        );
+                                    },
+                                )
                             },
                         ))
                         .child(
@@ -3897,6 +4292,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 .py(px(6.0))
                                 .rounded(px(6.0))
                                 .bg(move || theme().primary)
+                                .opacity(move || if form_sig.get().is_dirty() { 1.0_f32 } else { 0.45 })
                                 .child(
                                     text(move || locale_sig.get().t().btn_save_settings)
                                         .text_size(px(12.0))

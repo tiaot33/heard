@@ -109,6 +109,46 @@ impl SettingsBaseline {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FieldErrors {
+    pub preroll_secs: Option<String>,
+    pub chunk_secs: Option<String>,
+    pub end_grace_secs: Option<String>,
+    pub whitelist_hold_secs: Option<String>,
+}
+
+impl FieldErrors {
+    /// The first error prefixed with its field's label, for the footer where no field is visible.
+    pub fn first_labeled(&self, locale: Locale) -> Option<String> {
+        let t = locale.t();
+        [
+            (t.preroll_secs, &self.preroll_secs),
+            (t.end_grace_secs, &self.end_grace_secs),
+            (t.whitelist_hold_secs, &self.whitelist_hold_secs),
+            (t.chunk_secs, &self.chunk_secs),
+        ]
+        .into_iter()
+        .find_map(|(label, err)| {
+            err.as_ref().map(|msg| match locale {
+                Locale::ZhCn => format!("{label}：{msg}"),
+                Locale::En => format!("{label}: {msg}"),
+            })
+        })
+    }
+
+    pub fn count(&self) -> usize {
+        [
+            &self.preroll_secs,
+            &self.chunk_secs,
+            &self.end_grace_secs,
+            &self.whitelist_hold_secs,
+        ]
+        .iter()
+        .filter(|e| e.is_some())
+        .count()
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct SettingsDraft {
     pub server_url: String,
@@ -355,6 +395,62 @@ impl SettingsDraft {
 
     /// Computes a minimal validated `SettingsSaveDelta` against `baseline` so untouched fields
     /// (including externally modified credentials or startup CLI/env overrides) are never clobbered.
+    fn parse_preroll_secs(&self, locale: Locale) -> Result<u32, String> {
+        self.preroll_secs
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|v| *v <= MAX_PREROLL_SECS)
+            .ok_or_else(|| locale.t().err_preroll_range.to_owned())
+    }
+
+    fn parse_chunk_secs(&self, locale: Locale) -> Result<u32, String> {
+        match self.chunk_secs.trim().parse::<u32>() {
+            Ok(v) if v > MAX_CHUNK_SECS => Err(locale.fmt_chunk_secs_range(MAX_CHUNK_SECS)),
+            Ok(v) if v > 0 => Ok(v),
+            _ if self.chunk_secs.trim().parse::<u64>().is_ok_and(|v| v > 0) => {
+                Err(locale.fmt_chunk_secs_range(MAX_CHUNK_SECS))
+            }
+            _ => Err(locale.t().err_chunk_secs_positive.to_owned()),
+        }
+    }
+
+    fn parse_end_grace_secs(&self, locale: Locale) -> Result<f64, String> {
+        self.end_grace_secs
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| {
+                v.is_finite()
+                    && *v > 0.0
+                    && Duration::try_from_secs_f64(*v)
+                        .ok()
+                        .and_then(|dur| Instant::now().checked_add(dur))
+                        .is_some()
+            })
+            .ok_or_else(|| locale.t().err_end_grace_positive.to_owned())
+    }
+
+    fn parse_whitelist_hold_secs(&self, locale: Locale) -> Result<u64, String> {
+        self.whitelist_trigger_hold_secs
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|v| *v <= MAX_WHITELIST_TRIGGER_HOLD_SECS)
+            .ok_or_else(|| locale.fmt_whitelist_hold_range(MAX_WHITELIST_TRIGGER_HOLD_SECS))
+    }
+
+    /// Per-field validation messages for the numeric recording parameters, shown live under
+    /// each input so a fixed value clears its own error immediately.
+    pub fn field_errors(&self, locale: Locale) -> FieldErrors {
+        FieldErrors {
+            preroll_secs: self.parse_preroll_secs(locale).err(),
+            chunk_secs: self.parse_chunk_secs(locale).err(),
+            end_grace_secs: self.parse_end_grace_secs(locale).err(),
+            whitelist_hold_secs: self.parse_whitelist_hold_secs(locale).err(),
+        }
+    }
+
     pub fn build_save_delta(
         &self,
         baseline: &SettingsBaseline,
@@ -364,44 +460,16 @@ impl SettingsDraft {
             return Err(locale.fmt_cannot_save_load_error(err));
         }
 
-        let preroll_secs = self
-            .preroll_secs
-            .trim()
-            .parse::<u32>()
-            .map_err(|_| locale.t().err_preroll_range.to_owned())?;
-        if preroll_secs > MAX_PREROLL_SECS {
-            return Err(locale.t().err_preroll_range.to_owned());
+        let errors = self.field_errors(locale);
+        match errors.count() {
+            0 => {}
+            1 => return Err(errors.first_labeled(locale).unwrap_or_default()),
+            n => return Err(locale.fmt_field_errors_summary(n)),
         }
-        let chunk_secs = self
-            .chunk_secs
-            .trim()
-            .parse::<u32>()
-            .map_err(|_| locale.fmt_chunk_secs_range(MAX_CHUNK_SECS))?;
-        if chunk_secs == 0 || chunk_secs > MAX_CHUNK_SECS {
-            return Err(locale.fmt_chunk_secs_range(MAX_CHUNK_SECS));
-        }
-        let end_grace_secs = self
-            .end_grace_secs
-            .trim()
-            .parse::<f64>()
-            .map_err(|_| locale.t().err_end_grace_positive.to_owned())?;
-        if !end_grace_secs.is_finite()
-            || end_grace_secs <= 0.0
-            || Duration::try_from_secs_f64(end_grace_secs)
-                .ok()
-                .and_then(|dur| Instant::now().checked_add(dur))
-                .is_none()
-        {
-            return Err(locale.t().err_end_grace_positive.to_owned());
-        }
-        let whitelist_trigger_hold_secs = self
-            .whitelist_trigger_hold_secs
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| locale.fmt_whitelist_hold_range(MAX_WHITELIST_TRIGGER_HOLD_SECS))?;
-        if whitelist_trigger_hold_secs > MAX_WHITELIST_TRIGGER_HOLD_SECS {
-            return Err(locale.fmt_whitelist_hold_range(MAX_WHITELIST_TRIGGER_HOLD_SECS));
-        }
+        let preroll_secs = self.parse_preroll_secs(locale)?;
+        let chunk_secs = self.parse_chunk_secs(locale)?;
+        let end_grace_secs = self.parse_end_grace_secs(locale)?;
+        let whitelist_trigger_hold_secs = self.parse_whitelist_hold_secs(locale)?;
 
         let url_trimmed = self.server_url.trim();
         let new_url = if url_trimmed.is_empty() {
@@ -1249,6 +1317,66 @@ pub fn app_rule_membership(identifier: &str, draft: &SettingsDraft) -> AppRuleMe
     app_rule_membership_for_candidates(&candidates, draft)
 }
 
+/// The built-in meeting app family key an identifier belongs to, if any.
+pub fn meeting_app_key_for_identifier(identifier: &str) -> Option<&'static str> {
+    let id = classify_meeting_app(identifier)?;
+    BUILTIN_MEETING_APPS
+        .iter()
+        .find(|spec| spec.app_id == id)
+        .map(|spec| spec.key)
+}
+
+/// Names of meeting apps that an exclusion rule silently disables: exclusion wins over meeting
+/// detection, so these apps neither start a recording nor get their sound captured.
+pub fn blocked_meeting_app_names(draft: &SettingsDraft, locale: Locale) -> Vec<String> {
+    let blacklist = draft.to_blacklist_config();
+    let mut out = Vec::new();
+    if draft.use_builtin_meeting_apps {
+        for spec in BUILTIN_MEETING_APPS {
+            if draft.is_builtin_meeting_enabled(spec.key)
+                && spec
+                    .identifiers
+                    .iter()
+                    .any(|id| blacklist.classify_identifier(id).is_some())
+            {
+                out.push(locale.builtin_meeting_display_name(spec.key).to_owned());
+            }
+        }
+    }
+    for entry in &draft.meeting_whitelist {
+        if blacklist.classify_identifier(entry).is_some() {
+            out.push(entry.clone());
+        }
+    }
+    out
+}
+
+/// Feedback for an exclusion that was just added: a warning when it hits a meeting app.
+pub fn exclusion_added_feedback(identifier: &str, base_msg: String, locale: Locale) -> (bool, String) {
+    match meeting_app_key_for_identifier(identifier) {
+        Some(key) => (
+            true,
+            locale.fmt_excluded_meeting_app_warning(
+                identifier,
+                locale.builtin_meeting_display_name(key),
+            ),
+        ),
+        None => (false, base_msg),
+    }
+}
+
+/// Background system daemons (e.g. `corespeechd`) that use audio but are not apps a user would
+/// pick as a meeting app or exclude; hiding them keeps the picker list meaningful.
+pub fn is_background_system_process(app: &ActiveAudioAppSnapshot) -> bool {
+    let id = app.identifier.to_ascii_lowercase();
+    if id == "app.heard.desktop" {
+        return true;
+    }
+    (id.starts_with("com.apple.") || !id.contains('.'))
+        && !app.app_name.contains(' ')
+        && app.app_name.chars().all(|c| !c.is_ascii_uppercase())
+}
+
 pub fn active_audio_app_rule_membership(
     app: &ActiveAudioAppSnapshot,
     draft: &SettingsDraft,
@@ -1268,12 +1396,11 @@ pub fn filter_active_audio_apps(
     query: &str,
 ) -> Vec<ActiveAudioAppSnapshot> {
     let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() {
-        return apps.to_vec();
-    }
     apps.iter()
+        .filter(|app| !is_background_system_process(app))
         .filter(|app| {
-            app.app_name.to_ascii_lowercase().contains(&q)
+            q.is_empty()
+                || app.app_name.to_ascii_lowercase().contains(&q)
                 || app.identifier.to_ascii_lowercase().contains(&q)
         })
         .cloned()
@@ -1603,6 +1730,7 @@ pub struct TrayRenderKey {
     pub outbox_failed: usize,
     pub background_sealing_count: usize,
     pub auto_detect: bool,
+    pub server_configured: bool,
     pub web_console_available: bool,
     pub settings_open: bool,
     pub primary_alert_title: Option<String>,
@@ -1639,6 +1767,7 @@ impl TrayRenderKey {
             outbox_failed: status.outbox_failed,
             background_sealing_count: status.background_sealing_count,
             auto_detect: status.auto_detect,
+            server_configured: status.server_configured,
             web_console_available: validated_web_console_url_for_status(status).is_some(),
             settings_open,
             primary_alert_title: primary_alert(&status.alerts)
@@ -1651,6 +1780,7 @@ impl TrayRenderKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayPresentation {
     pub is_recording: bool,
+    pub needs_server_setup: bool,
     pub is_standby: bool,
     pub is_sealing: bool,
     pub title_runs: Vec<(String, Option<u32>)>,
@@ -1700,19 +1830,19 @@ pub fn localized_alert_display(alert: &PlatformAlert, locale: Locale) -> (String
         Locale::En => (alert.title.clone(), alert.message.clone()),
         Locale::ZhCn => match alert.kind {
             PlatformAlertKind::WindowsExtremeLoopbackConflict => (
-                "Windows 音频内录冲突".to_owned(),
-                "Windows 进程内录与设备级内录在会议/麦克风活跃期间均持续无声（通常由 AudioCategory_Communications 音频流与蓝牙 HFP 冲突导致）。请改用网页版会议客户端（Chrome/Edge），或改用有线/USB 耳机以采集远端声音。".to_owned(),
+                "Windows 录不到对方的声音".to_owned(),
+                "会议正在进行，但两种采集方式都录不到对方的声音（通常是蓝牙耳机切到通话模式导致的）。请改用网页版会议（Chrome / Edge），或换成有线 / USB 耳机。".to_owned(),
             ),
             PlatformAlertKind::MacosTapAllZeroWarning => (
-                "系统音频采集持续静音".to_owned(),
-                "本地麦克风正常，但系统音频在多次重建 CoreAudio Process Tap 后仍持续静音。请检查 macOS「系统设置 → 隐私与安全性 → 仅系统音频录音」权限，或检查远端会议音频输出。".to_owned(),
+                "录不到对方的声音".to_owned(),
+                "你的麦克风正常，但系统音频一直是静音，多次重试也没有恢复。请到「系统设置 → 隐私与安全性 → 录屏与系统录音」允许 Heard 录制系统音频，或检查会议软件的声音输出。".to_owned(),
             ),
             PlatformAlertKind::CaptureWarning => {
                 let title = match alert.title.as_str() {
                     "Recording Start Failed" => "开始录音失败".to_owned(),
                     "Capture Start Failed" => "启动音频采集失败".to_owned(),
-                    "Standby Pre-Roll Unavailable" => "待命预录不可用".to_owned(),
-                    "Auto-Record Promotion Failed" => "自动录音切换失败".to_owned(),
+                    "Standby Pre-Roll Unavailable" => "会议前预录暂不可用".to_owned(),
+                    "Auto-Record Promotion Failed" => "自动开始录音失败".to_owned(),
                     "Auto-Record Failed" => "自动录音失败".to_owned(),
                     other => other.to_owned(),
                 };
@@ -1753,12 +1883,10 @@ impl TrayPresentation {
         } else if top_alert.is_some() {
             vec![
                 ("⚠ ".to_owned(), Some(TRAY_AMBER_HEX)),
-                ("heard".to_owned(), None),
+                ("Heard".to_owned(), None),
             ]
-        } else if is_standby {
-            vec![(t.tray_title_standby.to_owned(), None)]
         } else {
-            vec![("heard".to_owned(), None)]
+            vec![("Heard".to_owned(), None)]
         };
 
         let status_menu_label = if is_recording {
@@ -1771,8 +1899,10 @@ impl TrayPresentation {
             t.tray_status_standby.to_owned()
         } else if is_sealing {
             t.tray_status_sealing.to_owned()
-        } else {
+        } else if status.auto_detect {
             t.tray_status_idle.to_owned()
+        } else {
+            t.tray_status_idle_auto_off.to_owned()
         };
 
         let outbox_menu_label = locale.fmt_tray_outbox(
@@ -1817,6 +1947,7 @@ impl TrayPresentation {
 
         Self {
             is_recording,
+            needs_server_setup: !status.server_configured,
             is_standby,
             is_sealing,
             title_runs,
@@ -2022,7 +2153,7 @@ mod tests {
         let (baseline, draft) =
             SettingsBaseline::from_load_result(Err(anyhow::anyhow!("invalid JSON at line 2")));
         let err = draft.build_save_delta(&baseline, Locale::En).unwrap_err();
-        assert!(err.contains("failed to load"), "unexpected error: {err}");
+        assert!(err.contains("could not be read"), "unexpected error: {err}");
     }
 
     #[test]
@@ -2179,7 +2310,7 @@ mod tests {
             Locale::En,
         );
         assert_eq!(pres.badge_tone, StatusTone::Warning);
-        assert!(pres.badge_text.starts_with("⚠ ● REC 00:42"));
+        assert!(pres.badge_text.starts_with("⚠ ● Recording 00:42 · Microsoft Teams"));
         assert_eq!(
             pres.alert_menu_label.as_deref(),
             Some("⚠ Windows Audio Loopback Conflict")
@@ -2196,19 +2327,23 @@ mod tests {
         let mut status = sample_status();
         let idle = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
         assert!(!idle.is_recording);
-        assert_eq!(idle.title_runs, vec![("heard".to_owned(), None)]);
-        assert_eq!(idle.status_menu_label, "Status: Idle");
-        assert_eq!(idle.outbox_menu_label, "Outbox: 0 pending · 0 failed");
+        assert_eq!(idle.title_runs, vec![("Heard".to_owned(), None)]);
+        assert_eq!(
+            idle.status_menu_label,
+            "Status: Idle · automatic recording is off"
+        );
+        assert!(idle.needs_server_setup);
+        assert_eq!(idle.outbox_menu_label, "Upload queue: 0 waiting · 0 failed");
         assert_eq!(idle.alert_menu_label, None);
 
         status.state = "standby_preroll".to_owned();
         let standby = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
         assert!(standby.is_standby);
+        assert_eq!(standby.title_runs, vec![("Heard".to_owned(), None)]);
         assert_eq!(
-            standby.title_runs,
-            vec![("heard · Standby".to_owned(), None)]
+            standby.status_menu_label,
+            "Status: Standing by — meetings are recorded automatically"
         );
-        assert_eq!(standby.status_menu_label, "Status: Standby (Auto-Detect)");
 
         status.state = "recording".to_owned();
         status.active_meeting_app = Some("zoom".to_owned());
@@ -2224,8 +2359,8 @@ mod tests {
                 ("REC 01:15".to_owned(), None),
             ]
         );
-        assert_eq!(rec.status_menu_label, "Status: ● REC 01:15 · zoom");
-        assert_eq!(rec.outbox_menu_label, "Outbox: 2 pending · 1 failed");
+        assert_eq!(rec.status_menu_label, "Status: ● Recording 01:15 · Zoom");
+        assert_eq!(rec.outbox_menu_label, "Upload queue: 2 waiting · 1 failed");
 
         status.state = "idle".to_owned();
         status.alerts.push(PlatformAlert {
@@ -2244,7 +2379,7 @@ mod tests {
             alerted.title_runs,
             vec![
                 ("⚠ ".to_owned(), Some(TRAY_AMBER_HEX)),
-                ("heard".to_owned(), None),
+                ("Heard".to_owned(), None),
             ]
         );
     }
@@ -2284,7 +2419,7 @@ mod tests {
         assert!(recovering.is_recording);
         assert_eq!(
             recovering.status_menu_label,
-            "Status: ● Recovering 00:42 · feishu"
+            "Status: ● Reconnecting audio 00:42 · Feishu / Lark"
         );
 
         status.state = "sealing".to_owned();
@@ -2292,13 +2427,10 @@ mod tests {
         status.outbox_pending = 3;
         let sealing = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
         assert!(sealing.is_sealing);
-        assert_eq!(
-            sealing.title_runs,
-            vec![("heard · Sealing".to_owned(), None)]
-        );
+        assert_eq!(sealing.title_runs, vec![("Finishing".to_owned(), None)]);
         assert_eq!(
             sealing.outbox_menu_label,
-            "Outbox: 3 pending · 0 failed (1 sealing)"
+            "Upload queue: 3 waiting · 0 failed (1 finishing)"
         );
     }
 
@@ -2422,7 +2554,10 @@ mod tests {
             Locale::En,
         );
         assert_eq!(auth_err.tone, ConnectionTestTone::Error);
-        assert_eq!(auth_err.message, "Auth failed (401): check Auth Token");
+        assert_eq!(
+            auth_err.message,
+            "The server rejected the token (401). Check the access token."
+        );
 
         let srv_err = ConnectionTestDisplay::from_report(
             &ServerConnectionReport {
@@ -2447,7 +2582,7 @@ mod tests {
             },
             Locale::En,
         );
-        assert!(not_heard.message.starts_with("Not a Heard server (404)"));
+        assert!(not_heard.message.starts_with("This address isn't a heard server (404)"));
 
         let unreach = ConnectionTestDisplay::from_report(
             &ServerConnectionReport {
@@ -2469,7 +2604,7 @@ mod tests {
             },
             Locale::En,
         );
-        assert!(invalid.message.starts_with("Invalid URL:"));
+        assert!(invalid.message.starts_with("The address isn't valid:"));
 
         let seq2 = state
             .begin(ctx.clone())
@@ -2890,17 +3025,17 @@ mod tests {
             is_input_active: false,
             classification: AudioAppClassification::MeetingBuiltIn,
         };
-        assert_eq!(format_active_audio_row_title(&app, Locale::En), "Discord  [OUT]");
-        assert_eq!(format_active_audio_row_title(&app, Locale::ZhCn), "Discord  [输出]");
+        assert_eq!(format_active_audio_row_title(&app, Locale::En), "Discord  [playing]");
+        assert_eq!(format_active_audio_row_title(&app, Locale::ZhCn), "Discord  [播放]");
         app.is_input_active = true;
-        assert_eq!(format_active_audio_row_title(&app, Locale::En), "Discord  [OUT · MIC]");
-        assert_eq!(format_active_audio_row_title(&app, Locale::ZhCn), "Discord  [输出 · 麦]");
+        assert_eq!(format_active_audio_row_title(&app, Locale::En), "Discord  [playing · mic]");
+        assert_eq!(format_active_audio_row_title(&app, Locale::ZhCn), "Discord  [播放 · 用麦]");
         app.is_output_active = false;
-        assert_eq!(format_active_audio_row_title(&app, Locale::En), "Discord  [MIC]");
-        assert_eq!(format_active_audio_row_title(&app, Locale::ZhCn), "Discord  [麦]");
+        assert_eq!(format_active_audio_row_title(&app, Locale::En), "Discord  [mic]");
+        assert_eq!(format_active_audio_row_title(&app, Locale::ZhCn), "Discord  [用麦]");
         app.is_input_active = false;
-        assert_eq!(format_active_audio_row_title(&app, Locale::En), "Discord  [ACTIVE]");
-        assert_eq!(format_active_audio_row_title(&app, Locale::ZhCn), "Discord  [活跃]");
+        assert_eq!(format_active_audio_row_title(&app, Locale::En), "Discord  [active]");
+        assert_eq!(format_active_audio_row_title(&app, Locale::ZhCn), "Discord  [使用中]");
     }
 
     #[test]
@@ -2972,15 +3107,15 @@ mod tests {
     fn bilingual_tray_presentation_alerts_badges_and_connection_test_render_zh_cn() {
         let mut status = sample_status();
         let idle_zh = TrayPresentation::from_status_for_os(&status, false, None, Locale::ZhCn);
-        assert_eq!(idle_zh.status_menu_label, "状态：空闲");
-        assert_eq!(idle_zh.outbox_menu_label, "待传队列：0 待传 · 0 失败");
+        assert_eq!(idle_zh.status_menu_label, "状态：空闲 · 自动录音已关闭");
+        assert_eq!(idle_zh.outbox_menu_label, "上传队列：0 等待 · 0 失败");
         assert_eq!(idle_zh.badge_text, "空闲");
 
         status.state = "standby_preroll".to_owned();
         let standby_zh = TrayPresentation::from_status_for_os(&status, false, None, Locale::ZhCn);
-        assert_eq!(standby_zh.title_runs, vec![("heard · 待命".to_owned(), None)]);
-        assert_eq!(standby_zh.status_menu_label, "状态：待命（自动检测）");
-        assert_eq!(standby_zh.badge_text, "待命 · 自动检测");
+        assert_eq!(standby_zh.title_runs, vec![("Heard".to_owned(), None)]);
+        assert_eq!(standby_zh.status_menu_label, "状态：待命 · 开会时会自动录音");
+        assert_eq!(standby_zh.badge_text, "待命中");
 
         status.state = "recording".to_owned();
         status.active_meeting_app = Some("zoom".to_owned());
@@ -3008,21 +3143,21 @@ mod tests {
                 ("录音 01:15".to_owned(), None),
             ]
         );
-        assert_eq!(rec_zh.status_menu_label, "状态：● 录音中 01:15 · zoom");
+        assert_eq!(rec_zh.status_menu_label, "状态：● 录音中 01:15 · Zoom");
         assert_eq!(
             rec_zh.outbox_menu_label,
-            "待传队列：2 待传 · 1 失败（1 封存中）"
+            "上传队列：2 等待 · 1 失败（1 整理中）"
         );
         assert_eq!(
             rec_zh.alert_menu_label.as_deref(),
-            Some("⚠ Windows 音频内录冲突")
+            Some("⚠ Windows 录不到对方的声音")
         );
         assert_eq!(
             rec_zh.error_menu_label.as_deref(),
             Some("⚠ 最近错误：mic busy")
         );
-        assert!(rec_zh.tooltip.contains("警告：Windows 音频内录冲突"));
-        assert_eq!(rec_zh.badge_text, "⚠ ● 录音中 01:15 · zoom");
+        assert!(rec_zh.tooltip.contains("警告：Windows 录不到对方的声音"));
+        assert_eq!(rec_zh.badge_text, "⚠ ● 录音中 01:15 · Zoom");
 
         // Alert localization preserves raw diagnostic message on CaptureWarning.
         let cap_alert = PlatformAlert {
@@ -3036,15 +3171,21 @@ mod tests {
         assert_eq!(cap_msg, "CoreAudio error -10851");
 
         // Badge labels & token status labels in zh-CN.
-        assert_eq!(AppRuleMembership::MeetingBuiltIn.badge_label(Locale::ZhCn), "内置会议");
-        assert_eq!(AppRuleMembership::ExcludedCustom.badge_label(Locale::ZhCn), "自定义排除");
-        assert_eq!(AppRuleMembership::None.badge_label(Locale::ZhCn), "普通");
+        assert_eq!(
+            AppRuleMembership::MeetingBuiltIn.badge_label(Locale::ZhCn),
+            "会议应用（内置）"
+        );
+        assert_eq!(
+            AppRuleMembership::ExcludedCustom.badge_label(Locale::ZhCn),
+            "已排除（你添加的）"
+        );
+        assert_eq!(AppRuleMembership::None.badge_label(Locale::ZhCn), "未设置");
 
         let draft = SettingsDraft::from_config(&RecorderConfig::default());
-        assert_eq!(draft.token_status_label(false, Locale::ZhCn), "Auth Token（未配置）");
+        assert_eq!(draft.token_status_label(false, Locale::ZhCn), "访问 Token（未填写）");
         assert_eq!(
             draft.token_status_label(true, Locale::ZhCn),
-            "Auth Token（磁盘未配置 · 已由 CLI 覆盖）"
+            "访问 Token（已由命令行指定）"
         );
 
         // Connection test display in zh-CN preserves raw network error detail.
@@ -3055,7 +3196,7 @@ mod tests {
             },
             Locale::ZhCn,
         );
-        assert_eq!(auth_zh.message, "认证失败（401）：请检查 Auth Token");
+        assert_eq!(auth_zh.message, "服务端不接受这个 Token（401），请检查访问 Token");
         let unreach_zh = ConnectionTestDisplay::from_report(
             &ServerConnectionReport {
                 normalized_url: Some("https://heard.example.com".to_owned()),
@@ -3071,8 +3212,8 @@ mod tests {
         status.active_meeting_app = Some("manual".to_owned());
         status.alerts.clear();
         let manual_zh = TrayPresentation::from_status_for_os(&status, false, None, Locale::ZhCn);
-        assert_eq!(manual_zh.status_menu_label, "状态：● 录音中 01:15 · 手动录音");
-        assert_eq!(manual_zh.badge_text, "● 录音中 01:15 · 手动录音");
+        assert_eq!(manual_zh.status_menu_label, "状态：● 录音中 01:15 · 手动");
+        assert_eq!(manual_zh.badge_text, "● 录音中 01:15 · 手动");
     }
 
     #[test]
@@ -3087,22 +3228,22 @@ mod tests {
         let mut bad_preroll = SettingsDraft::from_config(&persisted);
         bad_preroll.preroll_secs = "90".to_owned();
         let err = bad_preroll.build_save_delta(&baseline, Locale::ZhCn).unwrap_err();
-        assert!(err.contains("预录时长"), "expected zh-CN preroll error, got: {err}");
+        assert!(err.contains("会议开始前预录"), "expected zh-CN preroll error, got: {err}");
 
         let mut bad_chunk = SettingsDraft::from_config(&persisted);
         bad_chunk.chunk_secs = "0".to_owned();
         let err = bad_chunk.build_save_delta(&baseline, Locale::ZhCn).unwrap_err();
-        assert!(err.contains("切片时长"), "expected zh-CN chunk error, got: {err}");
+        assert!(err.contains("防断电分段"), "expected zh-CN chunk error, got: {err}");
 
         let mut bad_grace = SettingsDraft::from_config(&persisted);
         bad_grace.end_grace_secs = "-5".to_owned();
         let err = bad_grace.build_save_delta(&baseline, Locale::ZhCn).unwrap_err();
-        assert!(err.contains("结束缓冲时长"), "expected zh-CN end grace error, got: {err}");
+        assert!(err.contains("会议结束后再录"), "expected zh-CN end grace error, got: {err}");
 
         let mut bad_hold = SettingsDraft::from_config(&persisted);
         bad_hold.whitelist_trigger_hold_secs = "99".to_owned();
         let err = bad_hold.build_save_delta(&baseline, Locale::ZhCn).unwrap_err();
-        assert!(err.contains("白名单触发保持时长"), "expected zh-CN hold error, got: {err}");
+        assert!(err.contains("通话持续多久才开始录"), "expected zh-CN hold error, got: {err}");
 
         let mut reuse_tok = SettingsDraft::from_config(&persisted);
         reuse_tok.server_url = "https://new.example.com".to_owned();
@@ -3122,8 +3263,8 @@ mod tests {
             silent_secs: None,
         };
         let (tap_title, tap_msg) = localized_alert_display(&tap_alert, Locale::ZhCn);
-        assert_eq!(tap_title, "系统音频采集持续静音");
-        assert!(tap_msg.contains("CoreAudio Process Tap"));
+        assert_eq!(tap_title, "录不到对方的声音");
+        assert!(tap_msg.contains("录屏与系统录音"));
 
         let win_alert = PlatformAlert {
             kind: PlatformAlertKind::WindowsExtremeLoopbackConflict,
@@ -3132,14 +3273,14 @@ mod tests {
             silent_secs: Some(6),
         };
         let (win_title, win_msg) = localized_alert_display(&win_alert, Locale::ZhCn);
-        assert_eq!(win_title, "Windows 音频内录冲突");
-        assert!(win_msg.contains("AudioCategory_Communications"));
+        assert_eq!(win_title, "Windows 录不到对方的声音");
+        assert!(win_msg.contains("有线 / USB 耳机"));
 
         for (raw_title, expected_zh) in [
             ("Recording Start Failed", "开始录音失败"),
             ("Capture Start Failed", "启动音频采集失败"),
-            ("Standby Pre-Roll Unavailable", "待命预录不可用"),
-            ("Auto-Record Promotion Failed", "自动录音切换失败"),
+            ("Standby Pre-Roll Unavailable", "会议前预录暂不可用"),
+            ("Auto-Record Promotion Failed", "自动开始录音失败"),
             ("Auto-Record Failed", "自动录音失败"),
             ("Custom Unknown Alert", "Custom Unknown Alert"),
         ] {
@@ -3153,5 +3294,109 @@ mod tests {
             assert_eq!(title, expected_zh);
             assert_eq!(msg, "raw driver err");
         }
+    }
+
+    #[test]
+    fn field_errors_report_each_bad_field_and_clear_once_fixed() {
+        let persisted = RecorderConfig::default();
+        let baseline = SettingsBaseline::from_config(&persisted);
+        let mut draft = SettingsDraft::from_config(&persisted);
+        assert_eq!(draft.field_errors(Locale::En).count(), 0);
+
+        draft.preroll_secs = "abc".to_owned();
+        draft.chunk_secs = "0".to_owned();
+        let errors = draft.field_errors(Locale::ZhCn);
+        assert_eq!(errors.count(), 2);
+        assert_eq!(errors.preroll_secs.as_deref(), Some("请输入 0 到 60 之间的整数"));
+        assert_eq!(errors.chunk_secs.as_deref(), Some("请输入大于 0 的整数"));
+        assert_eq!(
+            draft.build_save_delta(&baseline, Locale::ZhCn).unwrap_err(),
+            "有 2 项填写有误，请看标红的输入框"
+        );
+
+        draft.preroll_secs = "10".to_owned();
+        draft.chunk_secs = "99999999999".to_owned();
+        let errors = draft.field_errors(Locale::En);
+        assert_eq!(errors.preroll_secs, None, "a fixed field clears its own error");
+        assert_eq!(
+            errors.chunk_secs,
+            Some(format!("Must be {MAX_CHUNK_SECS} seconds or less"))
+        );
+        assert_eq!(
+            draft.build_save_delta(&baseline, Locale::En).unwrap_err(),
+            format!("Crash-safe segment length (s): Must be {MAX_CHUNK_SECS} seconds or less")
+        );
+    }
+
+    #[test]
+    fn excluding_a_meeting_app_is_reported_as_blocked_with_a_warning() {
+        let mut form = SettingsFormState::from_load_result(Ok(RecorderConfig::default()));
+        assert!(blocked_meeting_app_names(&form.draft, Locale::ZhCn).is_empty());
+
+        let msg = form
+            .pick_add_to_exclusion_blacklist("com.electron.lark", Locale::ZhCn)
+            .unwrap();
+        let (warn, feedback) = exclusion_added_feedback("com.electron.lark", msg, Locale::ZhCn);
+        assert!(warn);
+        assert!(feedback.contains("飞书"), "{feedback}");
+        assert_eq!(blocked_meeting_app_names(&form.draft, Locale::ZhCn), vec!["飞书"]);
+        assert_eq!(
+            blocked_meeting_app_names(&form.draft, Locale::En),
+            vec!["Feishu / Lark"]
+        );
+
+        let msg = form
+            .pick_add_to_exclusion_blacklist("com.spotify.client", Locale::En)
+            .unwrap();
+        let (warn, _) = exclusion_added_feedback("com.spotify.client", msg, Locale::En);
+        assert!(!warn, "excluding a media app is not a conflict");
+
+        form.edit_use_builtin_meeting_apps(false);
+        assert!(
+            blocked_meeting_app_names(&form.draft, Locale::En).is_empty(),
+            "a turned-off built-in list cannot be blocked"
+        );
+    }
+
+    #[test]
+    fn active_audio_picker_hides_background_system_daemons() {
+        let app = |name: &str, id: &str| ActiveAudioAppSnapshot {
+            app_name: name.to_owned(),
+            identifier: id.to_owned(),
+            match_identifiers: Vec::new(),
+            is_output_active: true,
+            is_input_active: false,
+            classification: AudioAppClassification::Normal,
+        };
+        let apps = vec![
+            app("corespeechd", "com.apple.corespeech"),
+            app("systemsoundserverd", "systemsoundserverd"),
+            app("zoom.us", "us.zoom.xos"),
+            app("FaceTime", "com.apple.FaceTime"),
+            app("Heard", "app.heard.desktop"),
+            app("Lark", "com.electron.lark"),
+        ];
+        let names: Vec<String> = filter_active_audio_apps(&apps, "")
+            .into_iter()
+            .map(|a| a.app_name)
+            .collect();
+        assert_eq!(names, vec!["zoom.us", "FaceTime", "Lark"]);
+    }
+
+    #[test]
+    fn runtime_errors_are_translated_and_unknown_ones_kept() {
+        let zh = Locale::ZhCn.fmt_start_failed("timed out waiting for recorder runtime start");
+        assert!(zh.contains("系统授权窗口"), "{zh}");
+        assert!(!zh.contains("timed out"));
+        assert_eq!(
+            Locale::ZhCn.localize_runtime_error(
+                "server_url is not configured; configure a server before flushing outbox"
+            ),
+            "还没有填写服务端地址，请在「设置 → 连接服务端」里填写。"
+        );
+        assert_eq!(
+            Locale::En.localize_runtime_error("CoreAudio error -10851"),
+            "CoreAudio error -10851"
+        );
     }
 }
