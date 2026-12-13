@@ -112,7 +112,27 @@ func TestBuildPullSyncSchedulerDisabledAndEnabled(t *testing.T) {
 		t.Fatalf("expected (nil, nil) when pullsync disabled, got (%v, %v)", sched, err)
 	}
 
-	enabledCfg, err := config.Load(nil, func(k string) string {
+	plaudCfg, err := config.Load([]string{"--plaud-enabled"}, func(k string) string {
+		switch k {
+		case "HEARD_AUTH_TOKEN":
+			return "tok"
+		case "HEARD_DATA_DIR":
+			return dataDir
+		case "HEARD_PLAUD_API_BASE":
+			return "https://platform.plaud.ai/developer/api"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("Load plaud enabled: %v", err)
+	}
+	sched, err = buildPullSyncScheduler(plaudCfg, store, ingestSvc, logger)
+	if err != nil || sched == nil {
+		t.Fatalf("buildPullSyncScheduler(plaud) = (%v, %v), want non-nil scheduler", sched, err)
+	}
+
+	ankerCfg, err := config.Load(nil, func(k string) string {
 		switch k {
 		case "HEARD_AUTH_TOKEN":
 			return "tok"
@@ -131,10 +151,43 @@ func TestBuildPullSyncSchedulerDisabledAndEnabled(t *testing.T) {
 		}
 	})
 	if err != nil {
-		t.Fatalf("Load enabled: %v", err)
+		t.Fatalf("Load anker enabled: %v", err)
 	}
-	sched, err = buildPullSyncScheduler(enabledCfg, store, ingestSvc, logger)
+	sched, err = buildPullSyncScheduler(ankerCfg, store, ingestSvc, logger)
 	if err != nil || sched == nil {
-		t.Fatalf("buildPullSyncScheduler(enabled) = (%v, %v), want non-nil scheduler", sched, err)
+		t.Fatalf("buildPullSyncScheduler(anker) = (%v, %v), want non-nil scheduler", sched, err)
+	}
+
+	bothCfg, err := config.Load([]string{"--plaud-enabled", "--anker-lark-enabled"}, func(k string) string {
+		switch k {
+		case "HEARD_AUTH_TOKEN":
+			return "tok"
+		case "HEARD_DATA_DIR":
+			return dataDir
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("Load both enabled: %v", err)
+	}
+	sched, err = buildPullSyncScheduler(bothCfg, store, ingestSvc, logger)
+	if err != nil || sched == nil {
+		t.Fatalf("buildPullSyncScheduler(both) = (%v, %v), want non-nil scheduler", sched, err)
+	}
+
+	if _, err := config.Load([]string{"--plaud-enabled"}, func(k string) string {
+		switch k {
+		case "HEARD_AUTH_TOKEN":
+			return "tok"
+		case "HEARD_DATA_DIR":
+			return dataDir
+		case "HEARD_PLAUD_API_BASE":
+			return "https://platform.plaud.ai/developer/api?foo=1"
+		default:
+			return ""
+		}
+	}); err == nil {
+		t.Fatal("expected config.Load to reject HEARD_PLAUD_API_BASE with query parameters")
 	}
 }

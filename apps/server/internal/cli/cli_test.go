@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	json "encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +20,7 @@ import (
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tiaot33/heard/apps/server/internal/db"
+	"github.com/tiaot33/heard/apps/server/internal/pullsync"
 	"github.com/tiaot33/heard/apps/server/internal/service"
 )
 
@@ -357,4 +362,176 @@ type errWriter struct {
 
 func (w errWriter) Write([]byte) (int, error) {
 	return 0, w.err
+}
+
+func makeSmallCLITestWAV() []byte {
+	const dataSize = uint32(1600)
+	buf := new(bytes.Buffer)
+	buf.WriteString("RIFF")
+	_ = binary.Write(buf, binary.LittleEndian, uint32(36)+dataSize)
+	buf.WriteString("WAVEfmt ")
+	_ = binary.Write(buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(buf, binary.LittleEndian, uint32(8000))
+	_ = binary.Write(buf, binary.LittleEndian, uint32(16000))
+	_ = binary.Write(buf, binary.LittleEndian, uint16(2))
+	_ = binary.Write(buf, binary.LittleEndian, uint16(16))
+	buf.WriteString("data")
+	_ = binary.Write(buf, binary.LittleEndian, dataSize)
+	buf.Write(make([]byte, dataSize))
+	return buf.Bytes()
+}
+
+func TestCLIPlaudSubcommands(t *testing.T) {
+	if !strings.Contains(UsageText, "plaud") {
+		t.Fatalf("UsageText %q missing plaud", UsageText)
+	}
+
+	dataDir := t.TempDir()
+	srcDir := t.TempDir()
+	srcTok := filepath.Join(srcDir, "tokens-identity.json")
+	if err := os.WriteFile(srcTok, []byte(fmt.Sprintf(`{
+		"access_token": "cli-secret-access",
+		"refresh_token": "cli-secret-refresh",
+		"expires_at": %d,
+		"scope": "files-all file-audio"
+	}`, time.Now().UTC().Add(time.Hour).UnixMilli())), 0o644); err != nil {
+		t.Fatalf("write src token: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "oauth-client-cli.json"), []byte(`{"client_id":"cli-dcr-id"}`), 0o600); err != nil {
+		t.Fatalf("write companion client: %v", err)
+	}
+
+	var importOut bytes.Buffer
+	if err := Run(t.Context(), []string{"plaud", "import-token", "--data-dir", dataDir, "--from", srcTok, "--json"}, IO{
+		Getenv: func(string) string { return "" },
+		Stdout: &importOut,
+		Stderr: io.Discard,
+	}); err != nil {
+		t.Fatalf("plaud import-token failed: %v", err)
+	}
+	if strings.Contains(importOut.String(), "cli-secret-access") || strings.Contains(importOut.String(), "cli-secret-refresh") {
+		t.Fatalf("import-token output leaked raw tokens: %s", importOut.String())
+	}
+	var tokSummary pullsync.PlaudTokenSummary
+	if err := json.Unmarshal(importOut.Bytes(), &tokSummary); err != nil {
+		t.Fatalf("unmarshal import summary: %v", err)
+	}
+	if !tokSummary.Present || !tokSummary.HasClientID || tokSummary.Permissions != "0600" {
+		t.Fatalf("unexpected import summary: %+v", tokSummary)
+	}
+
+	wav := makeSmallCLITestWAV()
+	var srvURL string
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v2/read/get_changes", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Cursor string `json:"cursor"`
+		}
+		_ = json.UnmarshalRead(r.Body, &req)
+		w.Header().Set("Content-Type", "application/json")
+		if req.Cursor == "cli-ckpt-1" {
+			_, _ = io.WriteString(w, `{"nodes":[],"files":[],"has_more":false,"checkpoint":"cli-ckpt-1"}`)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{
+			"nodes": [{"node_id":"n1","name":"CLI Plaud Test"}],
+			"files": [{"meta":{"file_id":"cli-rec-1","node_id":"n1","file_type":"REC","start_time":1765500000000},"objects":[{"object_id":"o1","object_type":"AUDIO","mime_type":"audio/wav","object_size":%d}]}],
+			"has_more": false,
+			"checkpoint": "cli-ckpt-1"
+		}`, len(wav))
+	})
+	mux.HandleFunc("POST /api/v2/read/get_recording", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"contents":[{"object_id":"o1","content_type":"AUDIO","mime_type":"audio/wav","object_size":%d,"download_available":true,"download_url":"%s/dl"}]}`, len(wav), srvURL)
+	})
+	mux.HandleFunc("GET /dl", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(wav)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	srvURL = srv.URL
+
+	stats1 := runCLIJSON[pullsync.SyncStats](t, dataDir, "plaud", "sync", "--api-base", srv.URL, "--json")
+	if stats1.Ingested != 1 || !strings.HasPrefix(stats1.Cursor, "v2chg:") || !strings.Contains(stats1.Cursor, "cli-ckpt-1") {
+		t.Fatalf("unexpected first sync stats: %+v", stats1)
+	}
+	stats2 := runCLIJSON[pullsync.SyncStats](t, dataDir, "plaud", "sync", "--api-base", srv.URL, "--json")
+	if stats2.Ingested != 0 || stats2.Cursor != stats1.Cursor {
+		t.Fatalf("unexpected second sync stats: %+v", stats2)
+	}
+
+	statusOut := runCLIJSON[struct {
+		Token  pullsync.PlaudTokenSummary `json:"token"`
+		Cursor *db.PullSyncCursor         `json:"cursor"`
+	}](t, dataDir, "plaud", "status", "--json")
+	if !statusOut.Token.Present || statusOut.Cursor == nil || statusOut.Cursor.Cursor != stats1.Cursor {
+		t.Fatalf("unexpected status output: %+v", statusOut)
+	}
+
+	if err := Run(t.Context(), []string{"plaud", "unknown"}, IO{Getenv: func(string) string { return "" }, Stdout: io.Discard, Stderr: io.Discard}); err == nil {
+		t.Fatal("expected error for unknown plaud action")
+	}
+}
+
+func TestCLIPlaudSecurityAndFlagConsistency(t *testing.T) {
+	dataDir := t.TempDir()
+	tokPath := filepath.Join(dataDir, "plaud-tokens.json")
+	if err := os.WriteFile(tokPath, []byte(`{"access_token":"opaque-tok","refresh_token":"rt-1"}`), 0o600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+
+	// heard plaud status honors --client-id / HEARD_PLAUD_CLIENT_ID.
+	var statusBuf bytes.Buffer
+	if err := Run(t.Context(), []string{"plaud", "status", "--data-dir", dataDir, "--client-id", "my-cid", "--json"}, IO{
+		Getenv: func(k string) string {
+			if k == "HEARD_PLAUD_CLIENT_ID" {
+				return "my-cid"
+			}
+			return ""
+		},
+		Stdout: &statusBuf,
+		Stderr: io.Discard,
+	}); err != nil {
+		t.Fatalf("plaud status: %v", err)
+	}
+	var status struct {
+		Token pullsync.PlaudTokenSummary `json:"token"`
+	}
+	if err := json.Unmarshal(statusBuf.Bytes(), &status); err != nil {
+		t.Fatalf("unmarshal status: %v", err)
+	}
+	if !status.Token.HasClientID || status.Token.AuthMode != "oauth2" {
+		t.Fatalf("status ignored --client-id: %+v", status.Token)
+	}
+
+	// import-token refuses to overwrite heard.db and leaves SQLite intact.
+	dbPath := filepath.Join(dataDir, "heard.db")
+	dbBefore, err := os.ReadFile(dbPath)
+	if err != nil || !strings.HasPrefix(string(dbBefore), "SQLite format 3\x00") {
+		t.Fatalf("expected SQLite heard.db after status (err=%v)", err)
+	}
+	if err := Run(t.Context(), []string{"plaud", "import-token", "--data-dir", dataDir, "--from", tokPath, "--token-file", dbPath}, IO{
+		Getenv: func(string) string { return "" },
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	}); err == nil {
+		t.Fatal("expected import-token to refuse overwriting heard.db")
+	}
+	dbAfter, err := os.ReadFile(dbPath)
+	if err != nil || !bytes.Equal(dbBefore[:16], dbAfter[:16]) {
+		t.Fatalf("heard.db header modified after rejected import-token (err=%v)", err)
+	}
+
+	// sync rejects --max-file-bytes <= 0 consistently with config.Validate.
+	for _, val := range []string{"-5", "0"} {
+		if err := Run(t.Context(), []string{"plaud", "sync", "--data-dir", dataDir, "--max-file-bytes", val}, IO{
+			Getenv: func(string) string { return "" },
+			Stdout: io.Discard,
+			Stderr: io.Discard,
+		}); err == nil {
+			t.Fatalf("expected plaud sync --max-file-bytes %s to fail", val)
+		}
+	}
 }

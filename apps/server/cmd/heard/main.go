@@ -153,6 +153,8 @@ func runServe(args []string) error {
 	}
 	if pullScheduler != nil {
 		logger.Info("pullsync scheduler enabled",
+			"plaud_enabled", cfg.PlaudEnabled,
+			"plaud_poll_interval", cfg.PlaudPollInterval.String(),
 			"anker_lark_enabled", cfg.AnkerLarkEnabled,
 			"anker_lark_filter_mode", cfg.AnkerLarkFilterMode,
 			"anker_lark_poll_interval", cfg.AnkerLarkPollInterval.String(),
@@ -303,9 +305,36 @@ func buildPipelineWorker(cfg config.Config, store *db.Store, emb provider.Embedd
 }
 
 func buildPullSyncScheduler(cfg config.Config, store *db.Store, ingestSvc *ingest.Service, logger *slog.Logger) (*pullsync.Scheduler, error) {
-	var adapters []pullsync.SourceAdapter
+	var (
+		adapters     []pullsync.SourceAdapter
+		pollInterval time.Duration
+	)
+	if cfg.PlaudEnabled {
+		plaudAdapter, err := pullsync.NewPlaudAdapter(pullsync.PlaudAdapterConfig{
+			APIBaseURL:     cfg.PlaudAPIBaseURL,
+			ReadAPIBaseURL: cfg.PlaudReadAPIBaseURL,
+			RefreshURL:     cfg.PlaudRefreshURL,
+			TokenFile:      cfg.PlaudTokenFile,
+			ClientID:       cfg.PlaudClientID,
+			MaxFileBytes:   cfg.PlaudMaxFileBytes,
+			Logger:         logger,
+			IsSynced: func(checkCtx context.Context, externalID string) bool {
+				existing, ok, err := store.GetPullSyncItem(checkCtx, pullsync.PlaudSourceName, externalID)
+				if err != nil || !ok {
+					return false
+				}
+				intact, checkErr := ingestSvc.IsAssetArchiveIntact(checkCtx, existing.AssetID)
+				return checkErr == nil && intact
+			},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("init plaud pullsync adapter: %w", err)
+		}
+		adapters = append(adapters, plaudAdapter)
+		pollInterval = cfg.PlaudPollInterval
+	}
 	if cfg.AnkerLarkEnabled {
-		adapter, err := pullsync.NewAnkerLarkAdapter(pullsync.AnkerLarkConfig{
+		ankerAdapter, err := pullsync.NewAnkerLarkAdapter(pullsync.AnkerLarkConfig{
 			Bin:            cfg.AnkerLarkBin,
 			Profile:        cfg.AnkerLarkProfile,
 			OwnerIDs:       cfg.AnkerLarkOwnerIDs,
@@ -317,7 +346,10 @@ func buildPullSyncScheduler(cfg config.Config, store *db.Store, ingestSvc *inges
 		if err != nil {
 			return nil, fmt.Errorf("init anker lark adapter: %w", err)
 		}
-		adapters = append(adapters, adapter)
+		adapters = append(adapters, ankerAdapter)
+		if pollInterval == 0 || cfg.AnkerLarkPollInterval < pollInterval {
+			pollInterval = cfg.AnkerLarkPollInterval
+		}
 	}
 	if len(adapters) == 0 {
 		return nil, nil
@@ -336,7 +368,7 @@ func buildPullSyncScheduler(cfg config.Config, store *db.Store, ingestSvc *inges
 	return pullsync.NewScheduler(pullsync.SchedulerConfig{
 		Runner:       runner,
 		Adapters:     adapters,
-		PollInterval: cfg.AnkerLarkPollInterval,
+		PollInterval: pollInterval,
 		Logger:       logger,
 	})
 }
