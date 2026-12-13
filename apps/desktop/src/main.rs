@@ -1,9 +1,13 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use heard_desktop::model::{
-    QuickStartDraft, SettingsDraft, SettingsFormState, StatusTone, TrayPresentation, primary_alert,
+    ConnectionTestState, ConnectionTestTone, QuickStartDraft, SettingsDraft, SettingsFormState,
+    StatusTone, TokenEditAction, TrayPresentation, effective_server_url_for_ui, primary_alert,
 };
-use heard_desktop::platform::{SystemSettingsPane, open_directory, open_system_settings};
+use heard_desktop::platform::{
+    SystemSettingsPane, normalize_user_http_url, open_directory, open_http_url,
+    open_system_settings,
+};
 use heard_desktop::tray::{TrayActions, mount_tray};
 use heard_recorder::cli::{AudioCodec, RecorderConfig};
 use heard_recorder::current_rss_mb;
@@ -12,6 +16,7 @@ use heard_recorder::runtime::{
     PlatformAlertKind, RecorderRuntime, RecorderRuntimeHandle, RuntimeStartupArgs,
     RuntimeStatusSnapshot, install_termination_handler,
 };
+use heard_recorder::uploader::{ServerConnectionReport, probe_server_connection};
 use nsh_base::{button, switch, theme};
 use nsh_core::color::rgb;
 use nsh_core::desktop::WindowAttributes;
@@ -125,6 +130,16 @@ fn emit_clear_quick_draft(host: &HostChannel, target: &'static str) {
     let _ = host.send("clear_quick_draft", JsonValue::String(target.to_owned()));
 }
 
+fn emit_connection_test_done(host: &HostChannel, seq: u64, report: &ServerConnectionReport) {
+    let payload = serde_json::json!({
+        "seq": seq,
+        "report": report,
+    });
+    if let Ok(json_val) = serde_json::from_value::<JsonValue>(payload) {
+        let _ = host.send("connection_test_done", json_val);
+    }
+}
+
 fn styled_input(
     value_fn: impl Fn() -> String + 'static,
     on_change_fn: impl Fn(&str) + 'static,
@@ -230,6 +245,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     let advanced_open = signal(false);
 
     let form_sig = signal(initial_form);
+    let conn_test_sig = signal(ConnectionTestState::default());
     let quick_dialog_draft_sig = signal(QuickStartDraft::default());
     let settings_quick_draft_sig = signal(QuickStartDraft::default());
 
@@ -392,6 +408,23 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         }
     });
 
+    on_host_event("connection_test_done", move |val| {
+        if let Ok(json_val) = serde_json::to_value(val)
+            && let Some(seq) = json_val.get("seq").and_then(|v| v.as_u64())
+            && let Some(report_val) = json_val.get("report").cloned()
+            && let Ok(report) = serde_json::from_value::<ServerConnectionReport>(report_val)
+        {
+            let mut finished = None;
+            conn_test_sig.update(|st| {
+                finished = st.finish(seq, &report);
+            });
+            if let Some(display) = finished {
+                feedback_is_error.set(display.tone == ConnectionTestTone::Error);
+                feedback_msg.set(display.message);
+            }
+        }
+    });
+
     {
         let g_cmd = Arc::clone(&g);
         #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
@@ -534,6 +567,32 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         Err(err) => emit_feedback(&host, true, true, format!("{err:#}")),
                     });
                 }),
+                on_open_web_console: Box::new({
+                    let host_web = g.host.clone();
+                    move || {
+                        let maybe_url = status_sig.get_untracked().server_url;
+                        let Some(raw_url) = maybe_url else {
+                            emit_feedback(
+                                &host_web,
+                                true,
+                                true,
+                                "Server URL is not configured",
+                            );
+                            return;
+                        };
+                        match normalize_user_http_url(&raw_url)
+                            .and_then(|normalized| open_http_url(&normalized))
+                        {
+                            Ok(()) => emit_feedback(&host_web, false, true, "Opened Web Console"),
+                            Err(err) => emit_feedback(
+                                &host_web,
+                                true,
+                                true,
+                                format!("Open Web Console failed: {err}"),
+                            ),
+                        }
+                    }
+                }),
                 on_toggle_settings: Box::new(move || {
                     if window_mode.get_untracked() == ActiveWindowMode::Settings {
                         window_mode.set(ActiveWindowMode::Hidden);
@@ -588,6 +647,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     ActiveWindowMode::Hidden => {
                         win.hide();
                         form_sig.update(SettingsFormState::clear_ephemeral_token_edits);
+                        conn_test_sig.update(ConnectionTestState::clear);
                     }
                     ActiveWindowMode::Settings => {
                         win.focus();
@@ -739,6 +799,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     move || window_mode.get() != ActiveWindowMode::QuickStart,
                     move || {
                         let g_save = Arc::clone(&g_settings);
+                        let g_test_btn = Arc::clone(&g_settings);
                         let g_rec_btn = Arc::clone(&g_settings);
                         let g_flush_btn = Arc::clone(&g_settings);
                         let g_tcc_btn = Arc::clone(&g_settings);
@@ -1083,6 +1144,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             move |next| {
                                                 form_sig
                                                     .update(|f| f.edit_server_url(next.to_owned()));
+                                                conn_test_sig.update(ConnectionTestState::clear);
                                             },
                                             "https://heard.example.com",
                                             false,
@@ -1114,6 +1176,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             .on_press(move || {
                                                                 form_sig.update(
                                                                     SettingsFormState::toggle_clear_auth_token,
+                                                                );
+                                                                conn_test_sig.update(
+                                                                    ConnectionTestState::clear,
                                                                 );
                                                             })
                                                             .px(px(8.0))
@@ -1165,6 +1230,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 form_sig.update(|f| {
                                                     f.edit_auth_token_input(next.to_owned())
                                                 });
+                                                conn_test_sig.update(ConnectionTestState::clear);
                                             },
                                             "Enter new token (leave blank to preserve)",
                                             true,
@@ -1186,6 +1252,197 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                     text("Retain local audio after upload")
                                                         .text_size(px(12.0))
                                                         .text_color(move || theme().foreground),
+                                                ),
+                                        )
+                                        .child(when(
+                                            move || conn_test_sig.get().display.is_some(),
+                                            move || {
+                                                text(move || {
+                                                    conn_test_sig
+                                                        .get()
+                                                        .display
+                                                        .map(|d| d.message)
+                                                        .unwrap_or_default()
+                                                })
+                                                .text_size(px(11.5))
+                                                .text_color(move || {
+                                                    match conn_test_sig
+                                                        .get()
+                                                        .display
+                                                        .map(|d| d.tone)
+                                                    {
+                                                        Some(ConnectionTestTone::Success) => {
+                                                            rgb(0x16a34a).into()
+                                                        }
+                                                        Some(ConnectionTestTone::Error) => {
+                                                            theme().destructive
+                                                        }
+                                                        _ => theme().muted_foreground,
+                                                    }
+                                                })
+                                            },
+                                        ))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .justify_end()
+                                                .gap(px(6.0))
+                                                .pt(px(4.0))
+                                                .child(
+                                                    button()
+                                                        .disabled(move || {
+                                                            conn_test_sig.get().is_testing()
+                                                        })
+                                                        .busy(move || {
+                                                            conn_test_sig.get().is_testing()
+                                                        })
+                                                        .on_press(move || {
+                                                            let draft = form_sig.get_untracked().draft;
+                                                            let status = status_sig.get_untracked();
+                                                            let Some(raw_url) =
+                                                                effective_server_url_for_ui(
+                                                                    &draft, &status,
+                                                                )
+                                                            else {
+                                                                feedback_is_error.set(true);
+                                                                feedback_msg.set(
+                                                                    "Enter a Server URL before testing connection"
+                                                                        .to_owned(),
+                                                                );
+                                                                return;
+                                                            };
+                                                            let mut started_seq = None;
+                                                            conn_test_sig.update(|st| {
+                                                                started_seq = st.begin();
+                                                            });
+                                                            let Some(seq) = started_seq else {
+                                                                return;
+                                                            };
+                                                            feedback_is_error.set(false);
+                                                            feedback_msg.set(
+                                                                "Testing connection...".to_owned(),
+                                                            );
+                                                            let token_action = draft.token_action();
+                                                            let runtime =
+                                                                g_test_btn.runtime.clone();
+                                                            let host = g_test_btn.host.clone();
+                                                            let _ = thread::spawn(move || {
+                                                                let report = match token_action {
+                                                                    TokenEditAction::KeepExisting => {
+                                                                        runtime
+                                                                            .test_server_connection(
+                                                                                &raw_url, None,
+                                                                            )
+                                                                    }
+                                                                    TokenEditAction::SetNew(tok) => {
+                                                                        runtime
+                                                                            .test_server_connection(
+                                                                                &raw_url,
+                                                                                Some(&tok),
+                                                                            )
+                                                                    }
+                                                                    TokenEditAction::ClearExplicitly => {
+                                                                        probe_server_connection(
+                                                                            &raw_url, None,
+                                                                        )
+                                                                    }
+                                                                };
+                                                                emit_connection_test_done(
+                                                                    &host, seq, &report,
+                                                                );
+                                                            });
+                                                        })
+                                                        .px(px(10.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(6.0))
+                                                        .border_1()
+                                                        .border_color(move || theme().border)
+                                                        .bg(move || theme().background)
+                                                        .child(
+                                                            text(move || {
+                                                                if conn_test_sig.get().is_testing()
+                                                                {
+                                                                    "Testing..."
+                                                                } else {
+                                                                    "Test Connection"
+                                                                }
+                                                            })
+                                                            .text_size(px(12.0))
+                                                            .text_color(move || {
+                                                                if conn_test_sig.get().is_testing()
+                                                                {
+                                                                    theme().muted_foreground
+                                                                } else {
+                                                                    theme().foreground
+                                                                }
+                                                            }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    button()
+                                                        .disabled(move || {
+                                                            effective_server_url_for_ui(
+                                                                &form_sig.get().draft,
+                                                                &status_sig.get(),
+                                                            )
+                                                            .is_none()
+                                                        })
+                                                        .on_press(move || {
+                                                            let draft = form_sig.get_untracked().draft;
+                                                            let status = status_sig.get_untracked();
+                                                            let Some(raw_url) =
+                                                                effective_server_url_for_ui(
+                                                                    &draft, &status,
+                                                                )
+                                                            else {
+                                                                feedback_is_error.set(true);
+                                                                feedback_msg.set(
+                                                                    "Configure a Server URL before opening Web Console"
+                                                                        .to_owned(),
+                                                                );
+                                                                return;
+                                                            };
+                                                            match normalize_user_http_url(&raw_url)
+                                                                .and_then(|normalized| {
+                                                                    open_http_url(&normalized)
+                                                                }) {
+                                                                Ok(()) => {
+                                                                    feedback_is_error.set(false);
+                                                                    feedback_msg.set(
+                                                                        "Opened Web Console"
+                                                                            .to_owned(),
+                                                                    );
+                                                                }
+                                                                Err(err) => {
+                                                                    feedback_is_error.set(true);
+                                                                    feedback_msg.set(format!(
+                                                                        "Open Web Console failed: {err}"
+                                                                    ));
+                                                                }
+                                                            }
+                                                        })
+                                                        .px(px(10.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(6.0))
+                                                        .border_1()
+                                                        .border_color(move || theme().border)
+                                                        .bg(move || theme().background)
+                                                        .child(
+                                                            text("Open Web Console")
+                                                                .text_size(px(12.0))
+                                                                .text_color(move || {
+                                                                    if effective_server_url_for_ui(
+                                                                        &form_sig.get().draft,
+                                                                        &status_sig.get(),
+                                                                    )
+                                                                    .is_none()
+                                                                    {
+                                                                        theme().muted_foreground
+                                                                    } else {
+                                                                        theme().foreground
+                                                                    }
+                                                                }),
+                                                        ),
                                                 ),
                                         ),
                                 )
@@ -1872,6 +2129,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         .gap(px(8.0))
                         .child(secondary_button("Revert", move || {
                             revert_reload(true);
+                            conn_test_sig.update(ConnectionTestState::clear);
                             feedback_is_error.set(false);
                             feedback_msg.set("Reloaded settings from disk".to_owned());
                         }))

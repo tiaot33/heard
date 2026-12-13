@@ -928,6 +928,8 @@ dependencies = [
  "nsh-platform-windows",
  "serde",
  "serde_json",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

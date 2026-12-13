@@ -1,4 +1,5 @@
 use crate::model::{TrayPresentation, TrayRenderKey};
+use crate::platform::validate_http_url;
 use heard_recorder::runtime::RuntimeStatusSnapshot;
 use nsh_core::color::rgb;
 use nsh_core::desktop::TrayTitleRun;
@@ -12,6 +13,7 @@ pub struct TrayActions {
     pub on_open_quick_start: Box<dyn Fn()>,
     pub on_toggle_auto_detect: Box<dyn Fn(bool)>,
     pub on_flush_outbox: Box<dyn Fn()>,
+    pub on_open_web_console: Box<dyn Fn()>,
     pub on_toggle_settings: Box<dyn Fn()>,
     pub on_open_alert_details: Box<dyn Fn()>,
     pub on_dismiss_tray_error: Box<dyn Fn()>,
@@ -100,6 +102,22 @@ fn build_live_menu_items(
     items.push(MenuItem::separator());
 
     {
+        let has_web_console = status
+            .server_url
+            .as_deref()
+            .is_some_and(|u| validate_http_url(u).is_ok());
+        let item = MenuItem::new("Open Web Console").disabled(!has_web_console);
+        items.push(if has_web_console {
+            let a = Rc::clone(actions);
+            item.on_select(move || {
+                (a.on_open_web_console)();
+            })
+        } else {
+            item
+        });
+    }
+
+    {
         let a = Rc::clone(actions);
         items.push(
             MenuItem::new(if is_open {
@@ -174,6 +192,12 @@ pub fn mount_tray(
             }));
         }
         static_items.push(MenuItem::separator());
+        {
+            let a = Rc::clone(&actions);
+            static_items.push(MenuItem::new("Open Web Console").on_select(move || {
+                (a.on_open_web_console)();
+            }));
+        }
         {
             let a = Rc::clone(&actions);
             static_items.push(MenuItem::new("Settings...").on_select(move || {
@@ -267,6 +291,7 @@ mod tests {
         stop_called: Arc<AtomicBool>,
         quit_called: Arc<AtomicBool>,
         saw_recording: Arc<AtomicBool>,
+        web_console_called: Arc<AtomicBool>,
     }
 
     thread_local! {
@@ -287,6 +312,7 @@ mod tests {
         let stop_called = hooks.stop_called;
         let quit_called = hooks.quit_called;
         let saw_recording = hooks.saw_recording;
+        let web_console_called = hooks.web_console_called;
         let status_sig = signal(base_status());
         let settings_visible = signal(false);
         let last_tray_error = signal(None::<String>);
@@ -311,6 +337,9 @@ mod tests {
                 on_open_quick_start: Box::new(|| {}),
                 on_toggle_auto_detect: Box::new(|_| {}),
                 on_flush_outbox: Box::new(|| {}),
+                on_open_web_console: Box::new(move || {
+                    web_console_called.store(true, Ordering::Release);
+                }),
                 on_toggle_settings: Box::new(|| {}),
                 on_open_alert_details: Box::new(|| {}),
                 on_dismiss_tray_error: Box::new(|| {}),
@@ -323,9 +352,9 @@ mod tests {
         view()
     }
 
-    fn extract_set_tray_menus(
-        batch: Option<nsh_core::MountBatch>,
-    ) -> Vec<(u32, Vec<(String, u32)>)> {
+    type TrayMenuSnapshot = (u32, Vec<(String, u32, bool)>);
+
+    fn extract_set_tray_menus(batch: Option<nsh_core::MountBatch>) -> Vec<TrayMenuSnapshot> {
         let mut out = Vec::new();
         let Some(batch) = batch else { return out };
         for item in batch.items {
@@ -338,7 +367,7 @@ mod tests {
                 let mut entries = Vec::new();
                 for mi in t.menu.iter() {
                     if let WireMenuItem::Action(action) = mi {
-                        entries.push((action.label.clone(), action.id));
+                        entries.push((action.label.clone(), action.id, action.enabled));
                     }
                 }
                 out.push((t.click, entries));
@@ -363,11 +392,13 @@ mod tests {
         let stop_called = Arc::new(AtomicBool::new(false));
         let quit_called = Arc::new(AtomicBool::new(false));
         let saw_recording = Arc::new(AtomicBool::new(false));
+        let web_console_called = Arc::new(AtomicBool::new(false));
         TEST_HOOKS.with(|s| {
             *s.borrow_mut() = Some(TestHooks {
                 stop_called: Arc::clone(&stop_called),
                 quit_called: Arc::clone(&quit_called),
                 saw_recording: Arc::clone(&saw_recording),
+                web_console_called: Arc::clone(&web_console_called),
             })
         });
 
@@ -390,13 +421,13 @@ mod tests {
         let (_click, items) = trays.last().expect("SetTray emitted for recording");
         let stop_id = items
             .iter()
-            .find(|(l, _)| l == "Stop Recording")
-            .map(|(_, id)| *id)
+            .find(|(l, _, _)| l == "Stop Recording")
+            .map(|(_, id, _)| *id)
             .expect("Stop Recording item");
         let quit_id = items
             .iter()
-            .find(|(l, _)| l == "Quit Heard")
-            .map(|(_, id)| *id)
+            .find(|(l, _, _)| l == "Quit Heard")
+            .map(|(_, id, _)| *id)
             .expect("Quit Heard item");
 
         // Sub-second tick to 42.35s: must NOT re-run SetTray or wipe callback table!
@@ -426,11 +457,13 @@ mod tests {
         let stop_called = Arc::new(AtomicBool::new(false));
         let quit_called = Arc::new(AtomicBool::new(false));
         let saw_recording = Arc::new(AtomicBool::new(false));
+        let web_console_called = Arc::new(AtomicBool::new(false));
         TEST_HOOKS.with(|s| {
             *s.borrow_mut() = Some(TestHooks {
                 stop_called: Arc::clone(&stop_called),
                 quit_called: Arc::clone(&quit_called),
                 saw_recording: Arc::clone(&saw_recording),
+                web_console_called: Arc::clone(&web_console_called),
             })
         });
 
@@ -448,13 +481,13 @@ mod tests {
         assert_ne!(*click_id, 0, "Windows tray registers on_click live popup");
         let toggle_id = items
             .iter()
-            .find(|(l, _)| l == "Start / Stop Recording")
-            .map(|(_, id)| *id)
+            .find(|(l, _, _)| l == "Start / Stop Recording")
+            .map(|(_, id, _)| *id)
             .expect("Start / Stop Recording item");
         let quit_id = items
             .iter()
-            .find(|(l, _)| l == "Quit Heard")
-            .map(|(_, id)| *id)
+            .find(|(l, _, _)| l == "Quit Heard")
+            .map(|(_, id, _)| *id)
             .expect("Quit Heard item");
 
         // Push recording at 42.10s (outbox_pending=1), then 42.35s, then 43.10s with outbox 1 -> 0 + alert.
@@ -497,6 +530,59 @@ mod tests {
         assert!(
             quit_called.load(Ordering::Acquire),
             "Windows Quit callback must fire with original HMENU ID after outbox change"
+        );
+    }
+
+    #[test]
+    fn tray_open_web_console_reflects_server_url_availability() {
+        let stop_called = Arc::new(AtomicBool::new(false));
+        let quit_called = Arc::new(AtomicBool::new(false));
+        let saw_recording = Arc::new(AtomicBool::new(false));
+        let web_console_called = Arc::new(AtomicBool::new(false));
+        TEST_HOOKS.with(|s| {
+            *s.borrow_mut() = Some(TestHooks {
+                stop_called: Arc::clone(&stop_called),
+                quit_called: Arc::clone(&quit_called),
+                saw_recording: Arc::clone(&saw_recording),
+                web_console_called: Arc::clone(&web_console_called),
+            })
+        });
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(800.0), Points(600.0)));
+        core.set_environment(Environment {
+            os: Os::MacOs,
+            ..Default::default()
+        });
+        core.mount_root(&Root::of::<TrayTestRoot>());
+        let initial = extract_set_tray_menus(core.commit());
+        let (_, initial_items) = initial.last().expect("initial tray");
+        let (_, _, initially_enabled) = initial_items
+            .iter()
+            .find(|(l, _, _)| l == "Open Web Console")
+            .expect("Open Web Console menu item present");
+        assert!(
+            !initially_enabled,
+            "Open Web Console must be disabled when server_url is unset"
+        );
+
+        let mut snap = base_status();
+        snap.server_configured = true;
+        snap.server_url = Some("https://heard.example.com".to_owned());
+        push_status(&mut core, &snap);
+        let updated = extract_set_tray_menus(core.commit());
+        let (_, updated_items) = updated.last().expect("tray rebuilt on server_url change");
+        let (_, web_id, now_enabled) = updated_items
+            .iter()
+            .find(|(l, _, _)| l == "Open Web Console")
+            .expect("Open Web Console menu item present");
+        assert!(
+            *now_enabled,
+            "Open Web Console must be enabled once server_url is configured"
+        );
+        assert!(dispatch_menu_id(&mut core, *web_id));
+        assert!(
+            web_console_called.load(Ordering::Acquire),
+            "clicking enabled Open Web Console item must invoke callback"
         );
     }
 }

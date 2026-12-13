@@ -6,6 +6,7 @@ use heard_recorder::detect::rules::{
     DEFAULT_ENTERTAINMENT_BLACKLIST, normalize_process_identifier,
 };
 use heard_recorder::runtime::{PlatformAlert, PlatformAlertKind, RuntimeStatusSnapshot};
+use heard_recorder::uploader::{ConnectionCheckStatus, ServerConnectionReport};
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -637,6 +638,115 @@ impl QuickStartDraft {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionTestTone {
+    Neutral,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionTestDisplay {
+    pub tone: ConnectionTestTone,
+    pub message: String,
+}
+
+impl ConnectionTestDisplay {
+    pub fn from_report(report: &ServerConnectionReport) -> Self {
+        match &report.status {
+            ConnectionCheckStatus::Connected { latency_ms } => Self {
+                tone: ConnectionTestTone::Success,
+                message: format!("Connected ({latency_ms}ms)"),
+            },
+            ConnectionCheckStatus::AuthFailed { status } => Self {
+                tone: ConnectionTestTone::Error,
+                message: format!("Auth failed ({status}): check Auth Token"),
+            },
+            ConnectionCheckStatus::NotHeardServer { status, detail } => Self {
+                tone: ConnectionTestTone::Error,
+                message: if (500..600).contains(status) {
+                    format!("Server error ({status}): {detail}")
+                } else {
+                    format!("Not a Heard server ({status}): {detail}")
+                },
+            },
+            ConnectionCheckStatus::Unreachable { detail } => Self {
+                tone: ConnectionTestTone::Error,
+                message: format!("Unreachable: {detail}"),
+            },
+            ConnectionCheckStatus::InvalidConfig { detail } => Self {
+                tone: ConnectionTestTone::Error,
+                message: format!("Invalid URL: {detail}"),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConnectionTestState {
+    next_seq: u64,
+    in_flight_seq: Option<u64>,
+    pub display: Option<ConnectionTestDisplay>,
+}
+
+impl ConnectionTestState {
+    pub fn is_testing(&self) -> bool {
+        self.in_flight_seq.is_some()
+    }
+
+    pub fn begin(&mut self) -> Option<u64> {
+        if self.in_flight_seq.is_some() {
+            return None;
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.in_flight_seq = Some(seq);
+        self.display = Some(ConnectionTestDisplay {
+            tone: ConnectionTestTone::Neutral,
+            message: "Testing connection...".to_owned(),
+        });
+        Some(seq)
+    }
+
+    pub fn finish(
+        &mut self,
+        seq: u64,
+        report: &ServerConnectionReport,
+    ) -> Option<ConnectionTestDisplay> {
+        if self.in_flight_seq != Some(seq) {
+            return None;
+        }
+        self.in_flight_seq = None;
+        let display = ConnectionTestDisplay::from_report(report);
+        self.display = Some(display.clone());
+        Some(display)
+    }
+
+    pub fn clear(&mut self) {
+        self.in_flight_seq = None;
+        self.display = None;
+    }
+}
+
+/// Resolves the raw Server URL for Settings actions (`Test Connection` and `Open Web Console`):
+/// prefers the current unsaved draft input, falling back to the runtime URL only when a CLI/env
+/// override is active and the disk-backed form field is empty.
+pub fn effective_server_url_for_ui(
+    draft: &SettingsDraft,
+    status: &RuntimeStatusSnapshot,
+) -> Option<String> {
+    if !draft.server_url.trim().is_empty() {
+        Some(draft.server_url.clone())
+    } else if status.server_url_override_active {
+        status
+            .server_url
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusTone {
     Idle,
     Standby,
@@ -655,6 +765,7 @@ pub struct TrayRenderKey {
     pub outbox_failed: usize,
     pub background_sealing_count: usize,
     pub auto_detect: bool,
+    pub web_console_available: bool,
     pub settings_open: bool,
     pub primary_alert_title: Option<String>,
     pub tray_error: Option<String>,
@@ -688,6 +799,10 @@ impl TrayRenderKey {
             outbox_failed: status.outbox_failed,
             background_sealing_count: status.background_sealing_count,
             auto_detect: status.auto_detect,
+            web_console_available: status
+                .server_url
+                .as_deref()
+                .is_some_and(|u| crate::platform::validate_http_url(u).is_ok()),
             settings_open,
             primary_alert_title: primary_alert(&status.alerts).map(|a| a.title.clone()),
             tray_error: tray_error.map(truncate_tray_error),
@@ -1395,5 +1510,127 @@ mod tests {
 
         runtime.shutdown_and_join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connection_test_state_deduplicates_in_flight_and_formats_all_statuses() {
+        let mut state = ConnectionTestState::default();
+        assert!(!state.is_testing());
+        let seq1 = state.begin().expect("first test starts");
+        assert!(state.is_testing());
+        assert_eq!(
+            state.begin(),
+            None,
+            "double-click while in-flight must be ignored"
+        );
+        assert_eq!(
+            state.finish(
+                seq1 + 99,
+                &ServerConnectionReport {
+                    normalized_url: Some("https://heard.example.com".to_owned()),
+                    status: ConnectionCheckStatus::Connected { latency_ms: 10 },
+                }
+            ),
+            None,
+            "stale sequence must be ignored"
+        );
+        assert!(state.is_testing());
+
+        let connected = state
+            .finish(
+                seq1,
+                &ServerConnectionReport {
+                    normalized_url: Some("https://heard.example.com".to_owned()),
+                    status: ConnectionCheckStatus::Connected { latency_ms: 42 },
+                },
+            )
+            .expect("matching sequence completes");
+        assert!(!state.is_testing());
+        assert_eq!(connected.tone, ConnectionTestTone::Success);
+        assert_eq!(connected.message, "Connected (42ms)");
+
+        let auth_err = ConnectionTestDisplay::from_report(&ServerConnectionReport {
+            normalized_url: Some("https://heard.example.com".to_owned()),
+            status: ConnectionCheckStatus::AuthFailed { status: 401 },
+        });
+        assert_eq!(auth_err.tone, ConnectionTestTone::Error);
+        assert_eq!(auth_err.message, "Auth failed (401): check Auth Token");
+
+        let srv_err = ConnectionTestDisplay::from_report(&ServerConnectionReport {
+            normalized_url: Some("https://heard.example.com".to_owned()),
+            status: ConnectionCheckStatus::NotHeardServer {
+                status: 503,
+                detail: "/healthz returned HTTP 503".to_owned(),
+            },
+        });
+        assert_eq!(srv_err.tone, ConnectionTestTone::Error);
+        assert!(srv_err.message.starts_with("Server error (503)"));
+
+        let not_heard = ConnectionTestDisplay::from_report(&ServerConnectionReport {
+            normalized_url: Some("https://heard.example.com".to_owned()),
+            status: ConnectionCheckStatus::NotHeardServer {
+                status: 404,
+                detail: "/healthz returned HTTP 404".to_owned(),
+            },
+        });
+        assert!(not_heard.message.starts_with("Not a Heard server (404)"));
+
+        let unreach = ConnectionTestDisplay::from_report(&ServerConnectionReport {
+            normalized_url: Some("https://heard.example.com".to_owned()),
+            status: ConnectionCheckStatus::Unreachable {
+                detail: "connection refused".to_owned(),
+            },
+        });
+        assert_eq!(unreach.message, "Unreachable: connection refused");
+
+        let invalid = ConnectionTestDisplay::from_report(&ServerConnectionReport {
+            normalized_url: None,
+            status: ConnectionCheckStatus::InvalidConfig {
+                detail: "server_url must start with http:// or https://".to_owned(),
+            },
+        });
+        assert!(invalid.message.starts_with("Invalid URL:"));
+
+        let seq2 = state.begin().expect("second test starts after completion");
+        state.clear();
+        assert!(!state.is_testing());
+        assert!(state.display.is_none());
+        assert_eq!(
+            state.finish(
+                seq2,
+                &ServerConnectionReport {
+                    normalized_url: Some("https://heard.example.com".to_owned()),
+                    status: ConnectionCheckStatus::Connected { latency_ms: 5 },
+                }
+            ),
+            None,
+            "cleared in-flight test must ignore late completion"
+        );
+    }
+
+    #[test]
+    fn effective_server_url_for_ui_prefers_draft_and_respects_cli_override() {
+        let mut status = sample_status();
+        let mut draft = SettingsDraft::from_config(&RecorderConfig::default());
+        assert_eq!(effective_server_url_for_ui(&draft, &status), None);
+
+        status.server_url = Some("http://127.0.0.1:8080".to_owned());
+        status.server_url_override_active = true;
+        assert_eq!(
+            effective_server_url_for_ui(&draft, &status).as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+
+        // User explicitly typed an unsaved draft URL -> takes precedence over override.
+        draft.server_url = "https://draft.example.com".to_owned();
+        assert_eq!(
+            effective_server_url_for_ui(&draft, &status).as_deref(),
+            Some("https://draft.example.com")
+        );
+
+        // Without CLI override, clearing the draft field returns None even if old status had a URL.
+        draft.server_url.clear();
+        status.server_url_override_active = false;
+        assert_eq!(effective_server_url_for_ui(&draft, &status), None);
     }
 }
