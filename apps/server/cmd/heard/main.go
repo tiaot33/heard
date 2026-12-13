@@ -155,6 +155,9 @@ func runServe(args []string) error {
 		logger.Info("pullsync scheduler enabled",
 			"plaud_enabled", cfg.PlaudEnabled,
 			"plaud_poll_interval", cfg.PlaudPollInterval.String(),
+			"anker_lark_enabled", cfg.AnkerLarkEnabled,
+			"anker_lark_filter_mode", cfg.AnkerLarkFilterMode,
+			"anker_lark_poll_interval", cfg.AnkerLarkPollInterval.String(),
 		)
 		wg.Go(func() {
 			pullScheduler.Run(ctx)
@@ -302,7 +305,10 @@ func buildPipelineWorker(cfg config.Config, store *db.Store, emb provider.Embedd
 }
 
 func buildPullSyncScheduler(cfg config.Config, store *db.Store, ingestSvc *ingest.Service, logger *slog.Logger) (*pullsync.Scheduler, error) {
-	var adapters []pullsync.SourceAdapter
+	var (
+		adapters     []pullsync.SourceAdapter
+		pollInterval time.Duration
+	)
 	if cfg.PlaudEnabled {
 		plaudAdapter, err := pullsync.NewPlaudAdapter(pullsync.PlaudAdapterConfig{
 			APIBaseURL:     cfg.PlaudAPIBaseURL,
@@ -325,23 +331,44 @@ func buildPullSyncScheduler(cfg config.Config, store *db.Store, ingestSvc *inges
 			return nil, fmt.Errorf("init plaud pullsync adapter: %w", err)
 		}
 		adapters = append(adapters, plaudAdapter)
+		pollInterval = cfg.PlaudPollInterval
+	}
+	if cfg.AnkerLarkEnabled {
+		ankerAdapter, err := pullsync.NewAnkerLarkAdapter(pullsync.AnkerLarkConfig{
+			Bin:            cfg.AnkerLarkBin,
+			Profile:        cfg.AnkerLarkProfile,
+			OwnerIDs:       cfg.AnkerLarkOwnerIDs,
+			FilterMode:     pullsync.AnkerLarkFilterMode(cfg.AnkerLarkFilterMode),
+			CommandTimeout: cfg.AnkerLarkCommandTimeout,
+			MaxFileBytes:   cfg.AnkerLarkMaxFileBytes,
+			Logger:         logger,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("init anker lark adapter: %w", err)
+		}
+		adapters = append(adapters, ankerAdapter)
+		if pollInterval == 0 || cfg.AnkerLarkPollInterval < pollInterval {
+			pollInterval = cfg.AnkerLarkPollInterval
+		}
 	}
 	if len(adapters) == 0 {
 		return nil, nil
 	}
 
 	runner, err := pullsync.NewRunner(pullsync.RunnerConfig{
-		Store:  store,
-		Ingest: ingestSvc,
-		Logger: logger,
+		Store:       store,
+		Ingest:      ingestSvc,
+		Logger:      logger,
+		ItemTimeout: 15 * time.Minute,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init pullsync runner: %w", err)
 	}
+
 	return pullsync.NewScheduler(pullsync.SchedulerConfig{
 		Runner:       runner,
 		Adapters:     adapters,
-		PollInterval: cfg.PlaudPollInterval,
+		PollInterval: pollInterval,
 		Logger:       logger,
 	})
 }
