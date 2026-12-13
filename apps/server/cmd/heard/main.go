@@ -381,6 +381,9 @@ func buildPullSyncManager(cfg config.Config, store *db.Store, ingestSvc *ingest.
 				if err != nil || !ok {
 					return false
 				}
+				if existing.Status == db.PullSyncItemStatusDeleted {
+					return true
+				}
 				intact, checkErr := ingestSvc.IsAssetArchiveIntact(checkCtx, existing.AssetID)
 				return checkErr == nil && intact
 			},

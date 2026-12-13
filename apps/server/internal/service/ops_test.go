@@ -1,14 +1,21 @@
 package service
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/tiaot33/heard/apps/server/internal/ingest"
 	"github.com/tiaot33/heard/apps/server/internal/provider"
 )
 
@@ -192,5 +199,247 @@ func TestDeleteSessionConfinedArchiveCleanup(t *testing.T) {
 
 	if _, err := svc.DeleteSession(ctx, "s-del", archiveDir); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("second DeleteSession err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestDeleteSessionRefusesSymlinkedArchiveDir(t *testing.T) {
+	ctx := t.Context()
+	svc, store, dataDir := setupServiceTest(t)
+
+	outsideDir := t.TempDir()
+	outsideSub := filepath.Join(outsideDir, "2026", "12")
+	if err := os.MkdirAll(outsideSub, 0o755); err != nil {
+		t.Fatalf("mkdir outsideSub: %v", err)
+	}
+	outsideFile := filepath.Join(outsideSub, "victim.wav")
+	if err := os.WriteFile(outsideFile, []byte("MUST-NOT-BE-DELETED"), 0o600); err != nil {
+		t.Fatalf("write outsideFile: %v", err)
+	}
+
+	// Replace archiveDir itself with a symlink pointing outside dataDir.
+	symlinkArchiveDir := filepath.Join(dataDir, "archive")
+	if err := os.Symlink(outsideDir, symlinkArchiveDir); err != nil {
+		t.Fatalf("symlink archiveDir: %v", err)
+	}
+
+	const ts = "2026-12-12T10:00:00Z"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('s-sym', 'Symlink Archive Dir', 'manual_import', ?, ?, 60000, 'done', ?, ?)
+	`, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	sum := sha256.Sum256([]byte("victim"))
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+		VALUES ('a-sym', 's-sym', 'primary', 'manual_import', 'mono_mixed', 'wav', ?, ?, 60000, ?, 19, 'archive/2026/12/victim.wav', '{}', ?)
+	`, ts, ts, hex.EncodeToString(sum[:]), ts); err != nil {
+		t.Fatalf("seed asset: %v", err)
+	}
+
+	out, err := svc.DeleteSession(ctx, "s-sym", symlinkArchiveDir)
+	if err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	if !out.Deleted || out.FilesDeleted != 0 || out.FilesSkipped != 1 {
+		t.Fatalf("unexpected delete output: %+v (want deleted=true files_deleted=0 files_skipped=1)", out)
+	}
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("outside file behind symlinked archiveDir was unexpectedly deleted: %v", err)
+	}
+}
+
+func TestDeleteSessionConcurrentReingestPreservesLiveArchiveFile(t *testing.T) {
+	ctx := t.Context()
+	svc, store, dataDir := setupServiceTest(t)
+	archiveDir := filepath.Join(dataDir, "archive")
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ingestSvc, err := ingest.NewService(store, archiveDir, logger)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+
+	audioBytes := []byte("RIFF-CONCURRENT-REINGEST-WAV-PAYLOAD-0123456789ABCDEF")
+	sum := sha256.Sum256(audioBytes)
+	hashHex := hex.EncodeToString(sum[:])
+	startedAt := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	meta := ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "manual_import",
+		ChannelLayout: "mono_mixed",
+		Codec:         "wav",
+		StartedAt:     startedAt.Format(time.RFC3339),
+		EndedAt:       startedAt.Add(time.Minute).Format(time.RFC3339),
+		DurationMs:    new(int64(60000)),
+		SHA256:        hashHex,
+	}
+
+	for iter := range 12 {
+		initial, err := ingestSvc.IngestStream(ctx, meta, "clip.wav", bytes.NewReader(audioBytes))
+		if err != nil {
+			t.Fatalf("iter %d initial IngestStream: %v", iter, err)
+		}
+
+		// Race DeleteSession against an identical re-ingest targeting the same storage_path.
+		startCh := make(chan struct{})
+		var (
+			wg        sync.WaitGroup
+			reingestR ingest.Result
+			reingestE error
+			delErr    error
+		)
+		wg.Go(func() {
+			<-startCh
+			_, delErr = svc.DeleteSession(ctx, initial.SessionID, archiveDir)
+		})
+		wg.Go(func() {
+			<-startCh
+			reingestR, reingestE = ingestSvc.IngestStream(ctx, meta, "clip.wav", bytes.NewReader(audioBytes))
+		})
+		close(startCh)
+		wg.Wait()
+
+		if delErr != nil {
+			t.Fatalf("iter %d DeleteSession: %v", iter, delErr)
+		}
+		if reingestE != nil {
+			t.Fatalf("iter %d concurrent IngestStream: %v", iter, reingestE)
+		}
+
+		// Whenever a live audio_assets row exists after the race, its archive file MUST be intact on disk.
+		var storagePath string
+		qErr := store.Reader().QueryRowContext(ctx, `
+			SELECT storage_path FROM audio_assets WHERE id = ?
+		`, reingestR.AssetID).Scan(&storagePath)
+		if qErr == nil {
+			intact, checkErr := ingestSvc.IsAssetArchiveIntact(ctx, reingestR.AssetID)
+			if checkErr != nil || !intact {
+				t.Fatalf("iter %d live asset %s (%s) lost its archive file during concurrent DeleteSession: intact=%v err=%v",
+					iter, reingestR.AssetID, storagePath, intact, checkErr)
+			}
+			// Clean up for next iteration.
+			if _, err := svc.DeleteSession(ctx, reingestR.SessionID, archiveDir); err != nil {
+				t.Fatalf("iter %d cleanup DeleteSession: %v", iter, err)
+			}
+		}
+	}
+}
+
+func TestUpdateSessionConflictsDuringActivePipelineJob(t *testing.T) {
+	ctx := t.Context()
+	svc, store, _ := setupServiceTest(t)
+
+	const ts = "2026-12-12T10:00:00Z"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, summary, created_at, updated_at)
+		VALUES ('s-active', '处理中会话', 'manual_import', ?, ?, 60000, 'processing', '原纪要', ?, ?)
+	`, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+		VALUES ('a-active', 's-active', 'primary', 'manual_import', 'mono_mixed', 'wav', ?, ?, 60000, 'sha-active', 100, 'archive/2026/12/a.wav', '{}', ?)
+	`, ts, ts, ts); err != nil {
+		t.Fatalf("seed asset: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, created_at, updated_at)
+		VALUES ('job-active', 's-active', 'a-active', 'transcribe', 'processing', 'summarize', 1, 3, ?, ?)
+	`, ts, ts); err != nil {
+		t.Fatalf("seed job: %v", err)
+	}
+
+	// Summary, key_conclusions, and todos edits must be rejected with ErrConflict while job is active.
+	for _, tc := range []struct {
+		name string
+		in   UpdateSessionInput
+	}{
+		{name: "summary", in: UpdateSessionInput{Summary: new("人工纪要")}},
+		{name: "key_conclusions", in: UpdateSessionInput{KeyConclusions: new([]string{"结论1"})}},
+		{name: "todos", in: UpdateSessionInput{ActionItems: new([]provider.ActionItem{{Task: "跟进"}})}},
+	} {
+		if _, err := svc.UpdateSession(ctx, "s-active", tc.in); !errors.Is(err, ErrConflict) {
+			t.Fatalf("%s update during active job err = %v, want ErrConflict", tc.name, err)
+		}
+	}
+
+	// Title and tags updates remain allowed while pipeline is running.
+	updated, err := svc.UpdateSession(ctx, "s-active", UpdateSessionInput{
+		Title: new("人工重命名标题"),
+		Tags:  new([]string{"紧急"}),
+	})
+	if err != nil {
+		t.Fatalf("title/tags update during active job failed: %v", err)
+	}
+	if updated.Title != "人工重命名标题" {
+		t.Fatalf("title = %q, want 人工重命名标题", updated.Title)
+	}
+
+	// Once job completes, summary and todos edits succeed.
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE jobs SET status = 'done' WHERE id = 'job-active'`); err != nil {
+		t.Fatalf("complete job: %v", err)
+	}
+	if _, err := svc.UpdateSession(ctx, "s-active", UpdateSessionInput{
+		Summary:     new("完成后人工纪要"),
+		ActionItems: new([]provider.ActionItem{{Task: "归档"}}),
+	}); err != nil {
+		t.Fatalf("summary/todos update after job done failed: %v", err)
+	}
+}
+
+func TestDualTrackSameMillisecondSearchHitJumpsBySegmentSeq(t *testing.T) {
+	ctx := t.Context()
+	svc, store, _ := setupServiceTest(t)
+
+	const ts = "2026-12-12T10:00:00Z"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('s-dual', '双轨同毫秒测试', 'desktop_macos', ?, ?, 60000, 'done', ?, ?)
+	`, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	// Segment 0 fills page 1 (~340 runes); Segment 1 starts at the EXACT SAME millisecond
+	// (5000ms) on the remote channel and spills onto page 2 (page size = 350 runes).
+	page1Text := strings.Repeat("这是第一页本地麦克风发言内容，用于撑满第一页字数。", 14)
+	page2Text := "这里是远端说话人提到的核心预算审批结论，与第一页同毫秒开始。"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+		VALUES
+			('s-dual', 0, '[我]', 'left', 5000, 10000, ?, 0.99, ?),
+			('s-dual', 1, 'spk_1', 'right', 5000, 11000, ?, 0.98, ?)
+	`, page1Text, ts, page2Text, ts); err != nil {
+		t.Fatalf("seed segments: %v", err)
+	}
+
+	searchOut, err := svc.SearchMemories(ctx, SearchMemoriesInput{Query: "预算审批结论"})
+	if err != nil {
+		t.Fatalf("SearchMemories: %v", err)
+	}
+	if len(searchOut.Results) != 1 {
+		t.Fatalf("expected 1 search result, got %+v", searchOut.Results)
+	}
+	hit := searchOut.Results[0]
+	if hit.SegmentSeq == nil || *hit.SegmentSeq != 1 {
+		t.Fatalf("hit.SegmentSeq = %v, want 1", hit.SegmentSeq)
+	}
+
+	// Jumping purely by from_ms=5000 lands on page 1 (seq 0), while from_seq=1 lands directly on page 2 (seq 1).
+	byMs, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{SessionID: "s-dual", FromMs: new(int64(5000))})
+	if err != nil {
+		t.Fatalf("GetTranscriptPage by from_ms: %v", err)
+	}
+	if byMs.Page != 1 {
+		t.Fatalf("from_ms page = %d, want 1", byMs.Page)
+	}
+
+	bySeq, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{SessionID: "s-dual", FromSeq: hit.SegmentSeq})
+	if err != nil {
+		t.Fatalf("GetTranscriptPage by from_seq: %v", err)
+	}
+	if bySeq.Page != 2 || len(bySeq.Entries) != 1 || bySeq.Entries[0].Seq != 1 {
+		t.Fatalf("from_seq page output = %+v, want page=2 with seq=1", bySeq)
 	}
 }

@@ -469,12 +469,14 @@ func (s *Service) ResolveSessionAudioAsset(ctx context.Context, sessionID, asset
 
 type GetTranscriptPageInput struct {
 	SessionID string `json:"session_id" jsonschema:"Target session ID"`
-	Page      *int   `json:"page,omitempty" jsonschema:"1-based page number (defaults to 1 when from_ms is omitted)"`
+	Page      *int   `json:"page,omitempty" jsonschema:"1-based page number (defaults to 1 when from_ms and from_seq are omitted)"`
 	FromMs    *int64 `json:"from_ms,omitempty" jsonschema:"Optional offset in milliseconds to jump to the page containing that timestamp"`
+	FromSeq   *int   `json:"from_seq,omitempty" jsonschema:"Optional transcript segment sequence number to jump to the exact page containing that segment"`
 	PageSize  int    `json:"page_size,omitzero" jsonschema:"Target runes per page, clamped to 200..500 (default 350)"`
 }
 
 type TranscriptEntry struct {
+	Seq          int    `json:"seq"`
 	Speaker      string `json:"speaker"`
 	SpeakerLabel string `json:"speaker_label"`
 	StartMs      int64  `json:"start_ms"`
@@ -494,6 +496,7 @@ type TranscriptPageOutput struct {
 }
 
 type transcriptSlice struct {
+	seq          int
 	speakerLabel string
 	startMs      int64
 	endMs        int64
@@ -520,6 +523,7 @@ func splitOversizedSegments(segs []db.TranscriptSegment, pageSize int) []transcr
 		}
 		if utf8.RuneCountInString(effective) <= pageSize {
 			out = append(out, transcriptSlice{
+				seq:          seg.Seq,
 				speakerLabel: seg.SpeakerLabel,
 				startMs:      seg.StartMs,
 				endMs:        seg.EndMs,
@@ -539,6 +543,7 @@ func splitOversizedSegments(segs []db.TranscriptSegment, pageSize int) []transcr
 				partRaw = alignedRaw[i]
 			}
 			out = append(out, transcriptSlice{
+				seq:          seg.Seq,
 				speakerLabel: seg.SpeakerLabel,
 				startMs:      seg.StartMs,
 				endMs:        seg.EndMs,
@@ -719,6 +724,33 @@ func paginateSegments(segs []db.TranscriptSegment, pageSize int) ([]transcriptSl
 	return slicesOut, pages
 }
 
+func resolvePageForFromSeq(pages []segmentPage, slices []transcriptSlice, targetSeq int) int {
+	segIdx := -1
+	for idx, sl := range slices {
+		if sl.seq == targetSeq {
+			segIdx = idx
+			break
+		}
+	}
+	if segIdx < 0 {
+		for idx, sl := range slices {
+			if sl.seq >= targetSeq {
+				segIdx = idx
+				break
+			}
+		}
+	}
+	if segIdx < 0 {
+		return -1
+	}
+	for pIdx, pg := range pages {
+		if segIdx >= pg.startIdx && segIdx < pg.endIdx {
+			return pIdx
+		}
+	}
+	return -1
+}
+
 func resolvePageForFromMs(pages []segmentPage, slices []transcriptSlice, targetMs int64) int {
 	segIdx := -1
 	for idx, sl := range slices {
@@ -808,14 +840,27 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 	if sessionID == "" {
 		return TranscriptPageOutput{}, validationErrorf("session_id is required")
 	}
-	if in.Page != nil && in.FromMs != nil {
-		return TranscriptPageOutput{}, validationErrorf("specify either page or from_ms, not both")
+	jumpModes := 0
+	if in.Page != nil {
+		jumpModes++
+	}
+	if in.FromMs != nil {
+		jumpModes++
+	}
+	if in.FromSeq != nil {
+		jumpModes++
+	}
+	if jumpModes > 1 {
+		return TranscriptPageOutput{}, validationErrorf("specify at most one of page, from_ms, or from_seq")
 	}
 	if in.Page != nil && *in.Page < 1 {
 		return TranscriptPageOutput{}, validationErrorf("page must be >= 1")
 	}
 	if in.FromMs != nil && *in.FromMs < 0 {
 		return TranscriptPageOutput{}, validationErrorf("from_ms must be >= 0")
+	}
+	if in.FromSeq != nil && *in.FromSeq < 0 {
+		return TranscriptPageOutput{}, validationErrorf("from_seq must be >= 0")
 	}
 
 	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
@@ -858,7 +903,19 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 	}
 
 	targetPageIdx := 0
-	if in.FromMs != nil {
+	if in.FromSeq != nil {
+		pIdx := resolvePageForFromSeq(pages, slicesOut, *in.FromSeq)
+		if pIdx < 0 {
+			return TranscriptPageOutput{
+				SessionID:  sessionID,
+				Entries:    []TranscriptEntry{},
+				Page:       totalPages,
+				TotalPages: totalPages,
+				HasMore:    false,
+			}, nil
+		}
+		targetPageIdx = pIdx
+	} else if in.FromMs != nil {
 		pIdx := resolvePageForFromMs(pages, slicesOut, *in.FromMs)
 		if pIdx < 0 {
 			return TranscriptPageOutput{
@@ -887,6 +944,7 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 	entries := make([]TranscriptEntry, 0, pg.endIdx-pg.startIdx)
 	for _, sl := range slicesOut[pg.startIdx:pg.endIdx] {
 		entries = append(entries, TranscriptEntry{
+			Seq:          sl.seq,
 			Speaker:      cmp.Or(displayNames[sl.speakerLabel], sl.speakerLabel),
 			SpeakerLabel: sl.speakerLabel,
 			StartMs:      sl.startMs,

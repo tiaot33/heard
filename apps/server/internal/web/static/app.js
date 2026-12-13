@@ -86,9 +86,13 @@
     transcriptTotalPages: 0,
     transcriptEntries: [],
     highlightTranscriptMs: null,
+    highlightTranscriptSeq: null,
     showAllCorrectionDiffs: false,
     transcriptDiffOverrides: {},
     editingSpeakerLabel: "",
+    pendingSessionTarget: null,
+    pendingDeleteSessionId: "",
+    pendingDeleteSessionTitle: "",
     draftStatus: "pending_review",
     hotwords: [],
     jobStatusFilter: "",
@@ -105,6 +109,8 @@
     searchReqSeq: 0,
     detailReqSeq: 0,
     transcriptReqSeq: 0,
+    sessionEditReqSeq: 0,
+    speakerRenameReqSeq: 0,
     draftsReqSeq: 0,
     pendingCountReqSeq: 0,
     hotwordsReqSeq: 0,
@@ -295,6 +301,8 @@
     state.searchReqSeq += 1;
     state.detailReqSeq += 1;
     state.transcriptReqSeq += 1;
+    state.sessionEditReqSeq += 1;
+    state.speakerRenameReqSeq += 1;
     state.draftsReqSeq += 1;
     state.pendingCountReqSeq += 1;
     state.hotwordsReqSeq += 1;
@@ -318,13 +326,13 @@
     state.searchResults = [];
     state.selectedSessionId = "";
     state.selectedSessionDetail = null;
-    state.selectedAudioAssets = [];
-    state.selectedAssetId = "";
-    state.pendingSeek = null;
-    state.audioRetriedSrc = "";
+    state.pendingSessionTarget = null;
+    state.pendingDeleteSessionId = "";
+    state.pendingDeleteSessionTitle = "";
     state.audioRefreshing = false;
     state.transcriptEntries = [];
     state.highlightTranscriptMs = null;
+    state.highlightTranscriptSeq = null;
     state.showAllCorrectionDiffs = false;
     state.transcriptDiffOverrides = {};
     state.editingSpeakerLabel = "";
@@ -335,10 +343,7 @@
     updateTranscriptDiffToggle();
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     sessionStorage.removeItem(AUDIO_SESSION_ID_KEY);
-    const audio = $("detail-audio");
-    audio.pause();
-    audio.removeAttribute("src");
-    audio.load();
+    resetAudioPlayer();
     $("detail-edit-form").classList.add("hidden");
     $("detail-delete-confirm").classList.add("hidden");
     $("plaud-token-input").value = "";
@@ -347,6 +352,19 @@
     $("session-detail-content").classList.add("hidden");
     $("session-detail-empty").classList.remove("hidden");
     setConnectedUI(false);
+  }
+
+  function resetAudioPlayer() {
+    state.selectedAudioAssets = [];
+    state.selectedAssetId = "";
+    state.pendingSeek = null;
+    state.audioRetriedSrc = "";
+    const audio = $("detail-audio");
+    if (audio) {
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+    }
   }
 
   function switchTab(tabName, { load = true } = {}) {
@@ -666,7 +684,7 @@
           card.appendChild(el("div", "search-hit-snippet", hit.snippet));
         }
 
-        card.addEventListener("click", () => openSessionAtMs(hit.session_id, hit.start_ms));
+        card.addEventListener("click", () => openSessionAtMs(hit.session_id, hit.start_ms, hit.segment_seq));
         container.appendChild(card);
       }
     }
@@ -717,15 +735,41 @@
     $("sessions-load-more").classList.toggle("hidden", !state.sessionsHasMore);
   }
 
-  async function openSessionAtMs(sessionId, startMs) {
+  async function openSessionAtMs(sessionId, startMs, segmentSeq = null) {
     if (!state.token || !sessionId) return;
     const targetMs = Math.max(0, Number(startMs) || 0);
-    if (state.selectedSessionId === sessionId && state.selectedSessionDetail) {
+    const hasSeq = Number.isInteger(segmentSeq) && segmentSeq >= 0;
+    const targetSeq = hasSeq ? segmentSeq : null;
+    const alreadyLoaded =
+      state.selectedSessionId === sessionId &&
+      state.selectedSessionDetail &&
+      state.selectedSessionDetail.session_id === sessionId;
+    if (alreadyLoaded) {
       seekAudioToMs(targetMs);
-      await loadTranscriptPage(sessionId, 1, { fromMs: targetMs, highlightMs: targetMs });
+      await loadTranscriptPage(sessionId, 1, {
+        fromSeq: targetSeq,
+        fromMs: hasSeq ? null : targetMs,
+        highlightMs: targetMs,
+        highlightSeq: targetSeq,
+      });
       return;
     }
-    await selectSession(sessionId, { fromMs: targetMs, autoSeek: true });
+    // Detail fetch for this same session is already in flight: update the
+    // pending jump target instead of touching the previous session's audio.
+    if (state.selectedSessionId === sessionId) {
+      state.pendingSessionTarget = {
+        sessionId,
+        fromMs: targetMs,
+        fromSeq: targetSeq,
+        autoSeek: true,
+      };
+      return;
+    }
+    await selectSession(sessionId, {
+      fromMs: targetMs,
+      fromSeq: targetSeq,
+      autoSeek: true,
+    });
   }
 
   async function jumpToSession(sessionId) {
@@ -739,9 +783,33 @@
   async function selectSession(sessionId, options = {}) {
     if (!state.token) return;
     const hasFromMs = options.fromMs !== undefined && options.fromMs !== null;
+    const hasFromSeq = Number.isInteger(options.fromSeq) && options.fromSeq >= 0;
+    const switchingSession =
+      state.selectedSessionId !== sessionId ||
+      !state.selectedSessionDetail ||
+      state.selectedSessionDetail.session_id !== sessionId;
+
+    if (switchingSession) {
+      state.selectedSessionDetail = null;
+      resetAudioPlayer();
+    }
+
     state.selectedSessionId = sessionId;
+    state.pendingSessionTarget = (hasFromMs || hasFromSeq)
+      ? {
+          sessionId,
+          fromMs: hasFromMs ? Math.max(0, Number(options.fromMs) || 0) : null,
+          fromSeq: hasFromSeq ? options.fromSeq : null,
+          autoSeek: Boolean(options.autoSeek),
+        }
+      : null;
+    state.pendingDeleteSessionId = "";
+    state.pendingDeleteSessionTitle = "";
+    state.sessionEditReqSeq += 1;
+    state.speakerRenameReqSeq += 1;
     state.transcriptEntries = [];
     state.highlightTranscriptMs = hasFromMs ? Math.max(0, Number(options.fromMs) || 0) : null;
+    state.highlightTranscriptSeq = hasFromSeq ? options.fromSeq : null;
     state.showAllCorrectionDiffs = false;
     state.transcriptDiffOverrides = {};
     state.editingSpeakerLabel = "";
@@ -754,19 +822,30 @@
     state.transcriptReqSeq += 1;
     try {
       const detail = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
-      if (seq !== state.detailReqSeq || !state.token) return;
+      if (seq !== state.detailReqSeq || !state.token || state.selectedSessionId !== sessionId) return;
+      const target =
+        state.pendingSessionTarget && state.pendingSessionTarget.sessionId === sessionId
+          ? state.pendingSessionTarget
+          : null;
+      state.pendingSessionTarget = null;
       state.selectedSessionDetail = detail;
       renderSessionDetail(detail);
-      if (hasFromMs && options.autoSeek) {
-        seekAudioToMs(options.fromMs);
-      }
-      if (hasFromMs) {
-        await loadTranscriptPage(sessionId, 1, { fromMs: options.fromMs, highlightMs: options.fromMs });
+      if (target) {
+        if (target.autoSeek && target.fromMs !== null) {
+          seekAudioToMs(target.fromMs);
+        }
+        await loadTranscriptPage(sessionId, 1, {
+          fromSeq: target.fromSeq,
+          fromMs: target.fromSeq !== null ? null : target.fromMs,
+          highlightMs: target.fromMs,
+          highlightSeq: target.fromSeq,
+        });
       } else {
         await loadTranscriptPage(sessionId, 1);
       }
     } catch (err) {
-      if (seq !== state.detailReqSeq || !state.token) return;
+      if (seq !== state.detailReqSeq || !state.token || state.selectedSessionId !== sessionId) return;
+      state.pendingSessionTarget = null;
       showAlert(`加载会话详情失败：${err.message}`);
     }
   }
@@ -981,30 +1060,45 @@
             showAlert("说话人姓名不能为空。");
             return;
           }
+          const targetSessionId = detail.session_id;
+          const seq = ++state.speakerRenameReqSeq;
           saveBtn.disabled = true;
           cancelBtn.disabled = true;
           showAlert("");
           try {
             await apiFetch(
-              `/api/v1/sessions/${encodeURIComponent(detail.session_id)}/speakers/${encodeURIComponent(sp.speaker_label)}`,
+              `/api/v1/sessions/${encodeURIComponent(targetSessionId)}/speakers/${encodeURIComponent(sp.speaker_label)}`,
               {
                 method: "PUT",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ display_name: newName }),
               }
             );
-            state.editingSpeakerLabel = "";
-            const updatedDetail = await apiFetch(`/api/v1/sessions/${encodeURIComponent(detail.session_id)}`);
-            if (state.selectedSessionId === detail.session_id && state.selectedSessionDetail) {
-              state.selectedSessionDetail = {
-                ...updatedDetail,
-                audio_assets: state.selectedSessionDetail.audio_assets || updatedDetail.audio_assets || [],
-              };
-              renderDetailSpeakers(state.selectedSessionDetail);
-              await loadTranscriptPage(detail.session_id, state.transcriptPage || 1);
+            if (seq !== state.speakerRenameReqSeq || !state.token || state.selectedSessionId !== targetSessionId) {
+              return;
             }
+            state.editingSpeakerLabel = "";
+            const updatedDetail = await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSessionId)}`);
+            if (
+              seq !== state.speakerRenameReqSeq ||
+              !state.token ||
+              state.selectedSessionId !== targetSessionId ||
+              !state.selectedSessionDetail ||
+              state.selectedSessionDetail.session_id !== targetSessionId
+            ) {
+              return;
+            }
+            state.selectedSessionDetail = {
+              ...updatedDetail,
+              audio_assets: state.selectedSessionDetail.audio_assets || updatedDetail.audio_assets || [],
+            };
+            renderDetailSpeakers(state.selectedSessionDetail);
+            await loadTranscriptPage(targetSessionId, state.transcriptPage || 1);
             showAlert(`已将 ${sp.speaker_label} 重命名为「${newName}」。`, "success");
           } catch (err) {
+            if (seq !== state.speakerRenameReqSeq || !state.token || state.selectedSessionId !== targetSessionId) {
+              return;
+            }
             showAlert(`重命名说话人失败：${err.message}`);
             saveBtn.disabled = false;
             cancelBtn.disabled = false;
@@ -1022,18 +1116,39 @@
 
   function openSessionEditForm() {
     const detail = state.selectedSessionDetail;
-    if (!detail) return;
+    if (!detail || detail.session_id !== state.selectedSessionId) return;
+    state.pendingDeleteSessionId = "";
+    state.pendingDeleteSessionTitle = "";
     $("detail-delete-confirm").classList.add("hidden");
+    $("detail-edit-save-btn").disabled = false;
     $("detail-edit-title-input").value = detail.title || "";
     $("detail-edit-tags-input").value = Array.isArray(detail.tags) ? detail.tags.join(", ") : "";
     $("detail-edit-form").classList.remove("hidden");
     $("detail-edit-title-input").focus();
   }
 
+  function openDeleteConfirmBar() {
+    const detail = state.selectedSessionDetail;
+    if (!detail || detail.session_id !== state.selectedSessionId) return;
+    $("detail-edit-form").classList.add("hidden");
+    const box = $("detail-delete-confirm");
+    if (!box.classList.contains("hidden") && state.pendingDeleteSessionId === detail.session_id) {
+      state.pendingDeleteSessionId = "";
+      state.pendingDeleteSessionTitle = "";
+      box.classList.add("hidden");
+      return;
+    }
+    state.pendingDeleteSessionId = detail.session_id;
+    state.pendingDeleteSessionTitle = detail.title || detail.session_id;
+    $("detail-delete-confirm-text").textContent =
+      `确认永久删除会话「${state.pendingDeleteSessionTitle}」(${state.pendingDeleteSessionId}) 及其独享原声文件？此操作不可撤销。`;
+    box.classList.remove("hidden");
+  }
+
   async function handleSessionEditSubmit(evt) {
     evt.preventDefault();
     const detail = state.selectedSessionDetail;
-    if (!detail || !state.token) return;
+    if (!detail || !state.token || detail.session_id !== state.selectedSessionId) return;
     const title = $("detail-edit-title-input").value.trim();
     if (!title) {
       showAlert("会话标题不能为空。");
@@ -1044,16 +1159,33 @@
       .map((t) => t.trim())
       .filter(Boolean);
 
+    const targetSessionId = detail.session_id;
+    const seq = ++state.sessionEditReqSeq;
     const saveBtn = $("detail-edit-save-btn");
     saveBtn.disabled = true;
     showAlert("");
     try {
-      const updated = await apiFetch(`/api/v1/sessions/${encodeURIComponent(detail.session_id)}`, {
+      const updated = await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSessionId)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title, tags }),
       });
-      const merged = { ...updated, audio_assets: detail.audio_assets || [] };
+      if (!state.token) return;
+      state.sessions = state.sessions.map((s) =>
+        s.session_id === targetSessionId ? { ...s, title: updated.title, tags: updated.tags } : s
+      );
+      state.searchResults = state.searchResults.map((hit) =>
+        hit.session_id === targetSessionId ? { ...hit, title: updated.title } : hit
+      );
+      renderSessionList();
+      if (seq !== state.sessionEditReqSeq || state.selectedSessionId !== targetSessionId) {
+        return;
+      }
+      const existingAssets =
+        (state.selectedSessionDetail && state.selectedSessionDetail.session_id === targetSessionId
+          ? state.selectedSessionDetail.audio_assets
+          : detail.audio_assets) || [];
+      const merged = { ...updated, audio_assets: existingAssets };
       state.selectedSessionDetail = merged;
       $("detail-title").textContent = merged.title || merged.session_id;
       const tagsEl = $("detail-tags");
@@ -1061,56 +1193,65 @@
       for (const t of merged.tags || []) {
         tagsEl.appendChild(el("span", "tag-pill tag-static", `#${t}`));
       }
-      state.sessions = state.sessions.map((s) =>
-        s.session_id === merged.session_id ? { ...s, title: merged.title, tags: merged.tags } : s
-      );
-      state.searchResults = state.searchResults.map((hit) =>
-        hit.session_id === merged.session_id ? { ...hit, title: merged.title } : hit
-      );
-      renderSessionList();
       $("detail-edit-form").classList.add("hidden");
       showAlert("会话标题与标签已更新。", "success");
     } catch (err) {
+      if (seq !== state.sessionEditReqSeq || !state.token || state.selectedSessionId !== targetSessionId) {
+        return;
+      }
       showAlert(`更新会话失败：${err.message}`);
     } finally {
-      saveBtn.disabled = false;
+      if (seq === state.sessionEditReqSeq) {
+        saveBtn.disabled = false;
+      }
     }
   }
 
   async function handleConfirmDeleteSession() {
-    const detail = state.selectedSessionDetail;
-    if (!detail || !state.token) return;
+    const targetId = state.pendingDeleteSessionId;
+    if (
+      !state.token ||
+      !targetId ||
+      targetId !== state.selectedSessionId ||
+      !state.selectedSessionDetail ||
+      state.selectedSessionDetail.session_id !== targetId
+    ) {
+      state.pendingDeleteSessionId = "";
+      state.pendingDeleteSessionTitle = "";
+      $("detail-delete-confirm").classList.add("hidden");
+      showAlert("当前选中的会话已切换，已取消删除操作。");
+      return;
+    }
     const confirmBtn = $("detail-delete-confirm-btn");
     const cancelBtn = $("detail-delete-cancel-btn");
     confirmBtn.disabled = true;
     cancelBtn.disabled = true;
     showAlert("");
-    const targetId = detail.session_id;
     try {
       const res = await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetId)}`, {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
         body: "{}",
       });
-      state.selectedSessionId = "";
-      state.selectedSessionDetail = null;
-      state.selectedAudioAssets = [];
-      state.selectedAssetId = "";
-      state.pendingSeek = null;
-      state.transcriptEntries = [];
-      state.highlightTranscriptMs = null;
-      state.editingSpeakerLabel = "";
+      state.pendingDeleteSessionId = "";
+      state.pendingDeleteSessionTitle = "";
       state.sessions = state.sessions.filter((s) => s.session_id !== targetId);
       state.searchResults = state.searchResults.filter((h) => h.session_id !== targetId);
 
-      const audio = $("detail-audio");
-      audio.pause();
-      audio.removeAttribute("src");
-      audio.load();
-      $("detail-edit-form").classList.add("hidden");
-      $("detail-delete-confirm").classList.add("hidden");
-      $("session-detail-content").classList.add("hidden");
-      $("session-detail-empty").classList.remove("hidden");
+      if (state.selectedSessionId === targetId) {
+        state.selectedSessionId = "";
+        state.selectedSessionDetail = null;
+        state.pendingSessionTarget = null;
+        state.transcriptEntries = [];
+        state.highlightTranscriptMs = null;
+        state.highlightTranscriptSeq = null;
+        state.editingSpeakerLabel = "";
+        resetAudioPlayer();
+        $("detail-edit-form").classList.add("hidden");
+        $("detail-delete-confirm").classList.add("hidden");
+        $("session-detail-content").classList.add("hidden");
+        $("session-detail-empty").classList.remove("hidden");
+      }
       renderSessionList();
       await refreshPendingCount();
       const deletedFiles = (res && res.files_deleted) || 0;
@@ -1288,8 +1429,15 @@
     btn.classList.toggle("btn-toggle-active", state.showAllCorrectionDiffs);
   }
 
-  function findHighlightedEntryIndex(entries, targetMs) {
-    if (targetMs === null || targetMs === undefined || !Array.isArray(entries) || entries.length === 0) {
+  function findHighlightedEntryIndex(entries, targetMs, targetSeq) {
+    if (!Array.isArray(entries) || entries.length === 0) {
+      return -1;
+    }
+    if (Number.isInteger(targetSeq) && targetSeq >= 0) {
+      const bySeq = entries.findIndex((e) => e.seq === targetSeq);
+      if (bySeq >= 0) return bySeq;
+    }
+    if (targetMs === null || targetMs === undefined) {
       return -1;
     }
     const exact = entries.findIndex((e) => e.start_ms === targetMs);
@@ -1310,7 +1458,7 @@
       return;
     }
 
-    const highlightIdx = findHighlightedEntryIndex(entries, state.highlightTranscriptMs);
+    const highlightIdx = findHighlightedEntryIndex(entries, state.highlightTranscriptMs, state.highlightTranscriptSeq);
     let highlightNode = null;
 
     entries.forEach((entry, idx) => {
@@ -1373,11 +1521,16 @@
     const listEl = $("detail-transcript");
     listEl.replaceChildren();
     listEl.appendChild(el("div", "muted", "加载逐字稿中..."));
+    const hasFromSeq = Number.isInteger(options.fromSeq) && options.fromSeq >= 0;
     const hasFromMs = options.fromMs !== undefined && options.fromMs !== null;
     state.highlightTranscriptMs = options.highlightMs !== undefined ? options.highlightMs : null;
-    const query = hasFromMs
-      ? `from_ms=${Math.max(0, Math.floor(Number(options.fromMs) || 0))}`
-      : `page=${page}`;
+    state.highlightTranscriptSeq = Number.isInteger(options.highlightSeq) && options.highlightSeq >= 0 ? options.highlightSeq : null;
+    let query = `page=${page}`;
+    if (hasFromSeq) {
+      query = `from_seq=${options.fromSeq}`;
+    } else if (hasFromMs) {
+      query = `from_ms=${Math.max(0, Math.floor(Number(options.fromMs) || 0))}`;
+    }
     try {
       const data = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}/transcript?${query}`);
       if (seq !== state.transcriptReqSeq || !state.token || state.selectedSessionId !== sessionId) return;
@@ -1391,7 +1544,8 @@
       $("transcript-prev").disabled = state.transcriptPage <= 1;
       $("transcript-next").disabled = !data.has_more;
 
-      renderTranscriptEntries({ scrollToHighlight: state.highlightTranscriptMs !== null });
+      const shouldScroll = state.highlightTranscriptSeq !== null || state.highlightTranscriptMs !== null;
+      renderTranscriptEntries({ scrollToHighlight: shouldScroll });
     } catch (err) {
       if (seq !== state.transcriptReqSeq || !state.token || state.selectedSessionId !== sessionId) return;
       state.transcriptEntries = [];
@@ -2512,12 +2666,11 @@
     $("detail-edit-cancel-btn").addEventListener("click", () => {
       $("detail-edit-form").classList.add("hidden");
     });
-    $("detail-delete-btn").addEventListener("click", () => {
-      $("detail-edit-form").classList.add("hidden");
-      $("detail-delete-confirm").classList.toggle("hidden");
-    });
+    $("detail-delete-btn").addEventListener("click", openDeleteConfirmBar);
     $("detail-delete-confirm-btn").addEventListener("click", handleConfirmDeleteSession);
     $("detail-delete-cancel-btn").addEventListener("click", () => {
+      state.pendingDeleteSessionId = "";
+      state.pendingDeleteSessionTitle = "";
       $("detail-delete-confirm").classList.add("hidden");
     });
 

@@ -341,6 +341,7 @@ func (h *Handler) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
 	var (
 		page     *int
 		fromMs   *int64
+		fromSeq  *int
 		pageSize int
 	)
 	if raw := strings.TrimSpace(q.Get("page")); raw != "" {
@@ -359,6 +360,14 @@ func (h *Handler) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
 		}
 		fromMs = new(v)
 	}
+	if raw := strings.TrimSpace(q.Get("from_seq")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "from_seq must be an integer")
+			return
+		}
+		fromSeq = new(v)
+	}
 	if raw := strings.TrimSpace(q.Get("page_size")); raw != "" {
 		v, err := strconv.Atoi(raw)
 		if err != nil || v < 1 {
@@ -372,6 +381,7 @@ func (h *Handler) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
 		SessionID: sessionID,
 		Page:      page,
 		FromMs:    fromMs,
+		FromSeq:   fromSeq,
 		PageSize:  pageSize,
 	})
 	if err != nil {

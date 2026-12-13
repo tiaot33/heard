@@ -198,6 +198,18 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, 
 			return fmt.Errorf("close archive paths rows: %w", err)
 		}
 
+		// Mark linked pull_sync_items as deleted before deleting audio_assets so
+		// future pullsync polls skip user-deleted recordings cleanly without
+		// resurrecting them or failing fallback list syncs.
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE pull_sync_items
+			SET status = ?, asset_id = '', session_id = ''
+			WHERE session_id = ?
+			   OR (asset_id != '' AND asset_id IN (SELECT id FROM audio_assets WHERE session_id = ?))
+		`, PullSyncItemStatusDeleted, sessionID, sessionID); err != nil {
+			return fmt.Errorf("mark pull_sync_items deleted for session %s: %w", sessionID, err)
+		}
+
 		// Delete child tables explicitly so AFTER DELETE triggers keep FTS5 and
 		// search_index_state versions consistent even when recursive_triggers is off.
 		for _, stmt := range []string{
@@ -219,4 +231,27 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, 
 		return nil, err
 	}
 	return exclusivePaths, nil
+}
+
+// RemoveUnreferencedArchivePath acquires SQLite's immediate write lock, verifies
+// that no audio_assets row currently references storagePath, and runs removeFn
+// while still holding the write lock so a concurrent ingest cannot re-create the
+// file between the check and unlink.
+func (s *Store) RemoveUnreferencedArchivePath(ctx context.Context, storagePath string, removeFn func() (bool, error)) (bool, error) {
+	var removed bool
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		var refCount int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM audio_assets WHERE storage_path = ?
+		`, storagePath).Scan(&refCount); err != nil {
+			return fmt.Errorf("count archive references for %q: %w", storagePath, err)
+		}
+		if refCount > 0 {
+			return nil
+		}
+		var rmErr error
+		removed, rmErr = removeFn()
+		return rmErr
+	})
+	return removed, err
 }

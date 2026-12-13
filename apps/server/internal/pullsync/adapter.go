@@ -266,6 +266,10 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 				return stats, fmt.Errorf("check dedup %s/%s: %s", safeSource, safeID, sanitized)
 			}
 			if seen {
+				if existingItem.Status == db.PullSyncItemStatusDeleted {
+					stats.Skipped++
+					continue
+				}
 				intact, checkErr := r.ingest.IsAssetArchiveIntact(ctx, existingItem.AssetID)
 				if checkErr == nil && intact {
 					stats.Skipped++

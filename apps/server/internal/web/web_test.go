@@ -969,7 +969,7 @@ func TestTranscriptCorrectionDiffAPIAndOfflineAssets(t *testing.T) {
 				"transcript-diff-toggle", "显示校对原文",
 				"panel-hotwords", "hotwords-add-form", "hotwords-input",
 				"panel-ops", "jobs-list", "pullsync-sources", "plaud-token-form",
-				"detail-edit-form", "detail-delete-confirm", "filter-speaker",
+				"detail-edit-form", "detail-delete-confirm", "detail-delete-confirm-text", "filter-speaker",
 			},
 			forbidStr: []string{"http://", "https://", "onclick=", "style="},
 		},
@@ -977,7 +977,8 @@ func TestTranscriptCorrectionDiffAPIAndOfflineAssets(t *testing.T) {
 			path: "/assets/app.js",
 			mustHave: []string{
 				"computeInlineDiffOps", "renderTranscriptDiffBox", "badge-corrected", "已校对", "显示校对原文", "隐藏校对原文", "raw_text",
-				"/api/v1/search", "openSessionAtMs", "from_ms=",
+				"/api/v1/search", "openSessionAtMs", "from_ms=", "from_seq=", "segment_seq",
+				"pendingDeleteSessionId", "pendingSessionTarget", "resetAudioPlayer", "sessionEditReqSeq", "speakerRenameReqSeq",
 				"/api/v1/hotwords", "parseHotwordsInput",
 				"handleSessionEditSubmit", "handleConfirmDeleteSession", "/speakers/",
 				"/api/v1/jobs", "/retry",
@@ -1016,5 +1017,57 @@ func TestTranscriptCorrectionDiffAPIAndOfflineAssets(t *testing.T) {
 				t.Fatalf("GET %s unexpectedly contains forbidden %q", tc.path, forbid)
 			}
 		}
+	}
+}
+
+func TestTranscriptFromSeqJumpOnSameMillisecondDualTrack(t *testing.T) {
+	fx := newTestFixture(t)
+	ctx := t.Context()
+
+	const ts = "2026-12-12T10:00:00Z"
+	if _, err := fx.store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('sess-dual-seq', '同毫秒双轨分页', 'desktop_macos', ?, ?, 60000, 'done', ?, ?)
+	`, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	longLeft := strings.Repeat("这是第一页左声道长文本，确保第二段进入第二页。", 15)
+	if _, err := fx.store.Writer().ExecContext(ctx, `
+		INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+		VALUES
+			('sess-dual-seq', 0, '[我]', 'left', 5000, 9000, ?, 0.99, ?),
+			('sess-dual-seq', 1, 'spk_1', 'right', 5000, 9500, '第二页右声道同毫秒关键发言，必须通过精确序号定位到第二页。', 0.98, ?)
+	`, longLeft, ts, ts); err != nil {
+		t.Fatalf("seed dual segments: %v", err)
+	}
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fx.ts.URL+"/api/v1/sessions/sess-dual-seq/transcript?from_seq=1", nil)
+	req.Header.Set("Authorization", "Bearer "+fx.token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET transcript from_seq=1: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", resp.StatusCode, raw)
+	}
+	var out service.TranscriptPageOutput
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal transcript page: %v", err)
+	}
+	if out.Page != 2 || len(out.Entries) != 1 || out.Entries[0].Seq != 1 {
+		t.Fatalf("from_seq=1 output = %+v, want page=2 seq=1", out)
+	}
+
+	badReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, fx.ts.URL+"/api/v1/sessions/sess-dual-seq/transcript?from_seq=1&from_ms=5000", nil)
+	badReq.Header.Set("Authorization", "Bearer "+fx.token)
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatalf("GET conflicting from_seq+from_ms: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("conflicting from_seq+from_ms status = %d, want 400", badResp.StatusCode)
 	}
 }

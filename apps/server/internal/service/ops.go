@@ -110,8 +110,32 @@ func (s *Service) UpdateSession(ctx context.Context, sessionID string, in Update
 	setClauses = append(setClauses, "updated_at = ?")
 	args = append(args, nowStr, sessionID)
 
+	touchesPipelineManagedFields := in.Summary != nil || in.KeyConclusions != nil || in.ActionItems != nil
 	query := "UPDATE sessions SET " + strings.Join(setClauses, ", ") + " WHERE id = ?"
 	if err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id = ?`, sessionID).Scan(&exists); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("session %q: %w", sessionID, ErrNotFound)
+			}
+			return fmt.Errorf("check session %s: %w", sessionID, err)
+		}
+		if touchesPipelineManagedFields {
+			var hasActiveJob bool
+			if err := tx.QueryRowContext(ctx, `
+				SELECT EXISTS(
+					SELECT 1 FROM jobs
+					WHERE session_id = ?
+					  AND status IN ('queued', 'processing')
+				)
+			`, sessionID).Scan(&hasActiveJob); err != nil {
+				return fmt.Errorf("check active jobs for session %s: %w", sessionID, err)
+			}
+			if hasActiveJob {
+				return fmt.Errorf("session %q has an active processing job; wait for processing to finish before editing summary, key conclusions, or todos: %w", sessionID, ErrConflict)
+			}
+		}
+
 		res, err := tx.ExecContext(ctx, query, args...)
 		if err != nil {
 			return fmt.Errorf("update session %s: %w", sessionID, err)
@@ -254,7 +278,9 @@ func (s *Service) DeleteSession(ctx context.Context, sessionID, archiveDir strin
 	}
 
 	for _, storagePath := range exclusivePaths {
-		removed, rmErr := removeConfinedArchiveFile(absArchive, storagePath)
+		removed, rmErr := s.store.RemoveUnreferencedArchivePath(ctx, storagePath, func() (bool, error) {
+			return removeConfinedArchiveFile(absArchive, storagePath)
+		})
 		if rmErr != nil {
 			out.FilesSkipped++
 			continue
@@ -272,12 +298,39 @@ func removeConfinedArchiveFile(archiveDir, storagePath string) (bool, error) {
 		return false, err
 	}
 
-	root, err := os.OpenRoot(archiveDir)
+	cleanArchive := filepath.Clean(archiveDir)
+	parentDir := filepath.Dir(cleanArchive)
+	baseName := filepath.Base(cleanArchive)
+	if cleanArchive == "" || parentDir == cleanArchive || baseName == "" || baseName == "." || baseName == ".." {
+		return false, errUnsafeArchivePath
+	}
+
+	parentRoot, err := os.OpenRoot(parentDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
 		return false, err
+	}
+	defer parentRoot.Close()
+
+	dirInfo, err := parentRoot.Lstat(baseName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, errUnsafeArchivePath
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return false, errUnsafeArchivePath
+	}
+
+	root, err := parentRoot.OpenRoot(baseName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, errUnsafeArchivePath
 	}
 	defer root.Close()
 

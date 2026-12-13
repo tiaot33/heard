@@ -296,7 +296,30 @@ func TestSessionPatchSpeakerRenameAndConfinedDeleteAPI(t *testing.T) {
 		}
 	}
 
-	code, raw := doReq(http.MethodPatch, "/api/v1/sessions/sess-a", `{"title":"新标题","tags":["新标签","架构"],"summary_md":"新纪要内容","todos":[{"task":"跟进发布","owner":"我","completed":false}]}`)
+	// Active pipeline job must reject summary/todos PATCH with 409 while allowing title/tags PATCH.
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, created_at, updated_at)
+		VALUES ('job-active-patch', 'sess-a', 'asset-excl', 'transcribe', 'processing', 'summarize', 1, 3, ?, ?)
+	`, tsTime, tsTime); err != nil {
+		t.Fatalf("seed active job for patch conflict test: %v", err)
+	}
+	code, raw := doReq(http.MethodPatch, "/api/v1/sessions/sess-a", `{"summary_md":"处理中改纪要"}`)
+	if code != http.StatusConflict {
+		t.Fatalf("PATCH summary during active job status = %d, want 409; body=%s", code, raw)
+	}
+	code, raw = doReq(http.MethodPatch, "/api/v1/sessions/sess-a", `{"todos":[{"task":"处理中改待办"}]}`)
+	if code != http.StatusConflict {
+		t.Fatalf("PATCH todos during active job status = %d, want 409; body=%s", code, raw)
+	}
+	code, raw = doReq(http.MethodPatch, "/api/v1/sessions/sess-a", `{"title":"处理中改标题"}`)
+	if code != http.StatusOK {
+		t.Fatalf("PATCH title during active job status = %d, want 200; body=%s", code, raw)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE jobs SET status = 'done' WHERE id = 'job-active-patch'`); err != nil {
+		t.Fatalf("mark job done: %v", err)
+	}
+
+	code, raw = doReq(http.MethodPatch, "/api/v1/sessions/sess-a", `{"title":"新标题","tags":["新标签","架构"],"summary_md":"新纪要内容","todos":[{"task":"跟进发布","owner":"我","completed":false}]}`)
 	if code != http.StatusOK {
 		t.Fatalf("PATCH valid status = %d, want 200; body=%s", code, raw)
 	}
