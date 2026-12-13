@@ -2,7 +2,7 @@
 
 > **一句话定位**：**采集端（Rust）只管录音外传，处理中心（Go，纯接云端 API）只管转写/统计/存记忆，AI 接入层（Streamable HTTP MCP + Skill + 极薄管理台）只管对外开放能力**——三层彻底解耦，极简轻量化，一台 1C1G / 2C2G 低配云服务器即可常驻运行。
 >
-> **系统现状**：当前代码库已覆盖采集、同步、处理与检索完整主链路：双端 `apps/recorder`（macOS CoreAudio Process Tap + Windows WASAPI Process Loopback/自动降级、AirPods HFP 自愈、黑名单与会议感知、10 秒预录、60 秒切片、无损 WAV / BSD Ogg Opus 编码、`config.json` 热更新、离线 `outbox` 与 Unix Socket / Named Pipe 控录）、跨平台原生桌面托盘与设置壳 `apps/desktop`（`longbridge/nsh` 0.9.0 纯 Rust 单进程内嵌 `heard_recorder`），以及 `apps/server`（纯启停服务进程、统一收件箱、个人热词表 ASR 透传、LLM 稀疏词级 Patch 错字校对、可插拔 `pullsync` 底座、`inbox/plaud` 与 `inbox/anker` 容器时间提取、安克录音豆 `lark-cli` 与纯 Go Plaud V2 拉取适配器、SQLite WAL + FTS5 + 内存余弦混合检索、Streamable HTTP MCP、极薄 `embed.FS` 管理台与 VPS Docker 包）。Windows 端与绑定硬件后的 Plaud 真账号尚未在实机/真账号完成端到端验证；可选的本地声纹推理节点 `apps/local-infer` 暂未实现，归档静态加密增强暂缓。
+> **系统现状**：当前代码库已覆盖采集、同步、长录音切分、云端处理与检索完整主链路：双端 `apps/recorder`（macOS CoreAudio Process Tap + Windows WASAPI Process Loopback/自动降级、AirPods HFP 自愈、黑名单与会议感知、10 秒预录、60 秒切片、无损 WAV / BSD Ogg Opus 编码、`config.json` 热更新、离线 `outbox` 与 Unix Socket / Named Pipe 控录）、跨平台原生桌面托盘与设置壳 `apps/desktop`（`longbridge/nsh` 0.9.0 纯 Rust 单进程内嵌 `heard_recorder`），以及 `apps/server`（纯启停服务进程、统一收件箱、8~24 小时连续长录音 `raw_recordings` 解耦与可插拔 VAD 异步切分、跨设备时间窗口减法去重、通用会话 `kind` 分类/短片段轻量化处理/噪声折叠、单日壁钟时间轴、个人热词表 ASR 透传、LLM 稀疏词级 Patch 错字校对、可插拔 `pullsync` 底座、`inbox/plaud` 与 `inbox/anker` 容器时间提取、安克录音豆 `lark-cli` 与纯 Go Plaud V2 拉取适配器、SQLite WAL + FTS5 + 内存余弦混合检索、Streamable HTTP MCP、极薄 `embed.FS` 管理台与 VPS Docker 包）。Windows 端与绑定硬件后的 Plaud 真账号尚未在实机/真账号完成端到端验证；跨场说话人声纹识别仍归属可选的本地推理节点 `apps/local-infer`（暂未实现），归档静态加密增强暂缓。
 
 ---
 
@@ -20,12 +20,12 @@ flowchart LR
     end
 
     subgraph S3["③ 统一处理与存储中心（apps/server，Go 单体二进制）"]
-        Worker["自动化云端处理流水线<br>1. 原件归档与哈希去重<br>2. 跨设备时间轴重合合并<br>3. 双轨拆声道 + 个人热词引导云端 ASR<br>4. 可选 LLM 稀疏词级 Patch 校对（原稿不可变）<br>5. 语义切片 + 云端 Embedding + 统计聚合 + LLM 纪要"]
-        Store[("单文件 SQLite（WAL）<br>• 会话 / 逐字稿 / 统计 / 草稿表<br>• FTS5 中文全文索引<br>• 向量 BLOB（Go 内存余弦检索）<br>+ 原始音频归档目录")]
+        Worker["自动化云端处理流水线<br>1. 原件归档与哈希去重（长单轨入 raw_recordings）<br>2. 可插拔 VAD 异步切分（Silero CLI / ffmpeg 回退）<br>3. 跨设备时间窗口减法去重 + 拆声道与热词云端 ASR<br>4. 可选 LLM 稀疏词级 Patch 校对（原稿不可变）<br>5. 通用会话分类（4 类 kind）/ 短片段轻量处理 / 噪声折叠 / 摘要"]
+        Store[("单文件 SQLite（WAL）<br>• raw_recordings / 会话 / 逐字稿 / 统计 / 草稿表<br>• FTS5 中文全文索引 + 绝对壁钟时间索引<br>• 向量 BLOB（Go 内存余弦检索）<br>+ 原始音频单份归档目录（零切分副本）")]
     end
 
     subgraph S4["④ AI 接入层与极薄管理台"]
-        Gate["开放能力层（Go 内置）<br>• Streamable HTTP MCP（POST /mcp，Bearer 鉴权）<br>• HTTP API + 极薄 Web 页（embed.FS：看板 / 听原声 / 审草稿 / 上传）<br>• packages/skill/SKILL.md"]
+        Gate["开放能力层（Go 内置）<br>• Streamable HTTP MCP（POST /mcp，7 个工具，支持单日时间轴与噪声折叠）<br>• HTTP API + 极薄 Web 页（embed.FS：看板 / 单日时间轴 / 听原声 / 审草稿 / 上传）<br>• packages/skill/SKILL.md"]
         AI["外部 AI（Claude / Cursor / Codex / Antigravity / 个人 Agent）"]
     end
 
@@ -67,32 +67,37 @@ flowchart LR
 ```mermaid
 flowchart TD
     In["收件箱收到新音频（附来源 / 起止时间 / 声道格式）"] --> S1["1. 原件归档与哈希幂等去重"]
-    S1 --> S2["2. 跨设备时间轴重合合并<br>同一时段若既有电脑双轨又有外部录音：<br>合并为同一会话，优先电脑双轨为主轨，外部录音存为备份轨"]
+    S1 --> S1B{"1.5 是否为长单轨连续录音<br>（≥ vad.min_duration，如 8~24 小时录音豆）"}
+    S1B -->|"是"| Slice["写入 raw_recordings 并异步执行 slice 任务<br>• 按需调用 Silero VAD CLI（--threads 1）或降级 ffmpeg<br>• 切出逻辑片段 sessions，裁剪内部长静音并精确映射时间偏移<br>• 磁盘仅保留原始单份音频，零音频文件复制"]
+    S1B -->|"否"| S2
+    Slice --> S2["2. 跨设备时间窗口减法去重（不做无界传递合并）<br>• 与电脑双轨重合的时间区间挂载为备份轨，跳过重复 ASR<br>• 未被双轨覆盖或溢出的时间段独立转写"]
     S2 --> S3{"3. 声道与说话人处理"}
     S3 -->|"电脑双轨（左=我 / 右=远端）"| Dual["左轨直接标 [我] 送云端 ASR（携带个人热词）<br>右轨送云端 ASR（携带热词 + 云端说话人分离 → spk_0 / spk_1）<br>按时间戳合并成统一对话流"]
-    S3 -->|"外部单轨（录音豆 / 语音备忘录）"| Mono["直接送云端 ASR（携带个人热词 + 云端说话人分离）<br>后续按需接云端声纹比对或可选 apps/local-infer 认出 [我]"]
-    Dual & Mono --> S3B["3.5 可选 LLM 稀疏词级 Patch 校对<br>• 仅输出错字词级 Patch，校验原句匹配后写入 corrected_text<br>• 原始 text 永不篡改，FTS5 / 切块 / 纪要消费有效校对稿"]
-    S3B --> S4["4. 切片 + 云端 Embedding + 统计聚合<br>• 按 300~500 字切语义块，调云端 Embedding API<br>• 计算时长、发言占比、来源分布、互动轮次"]
-    S4 --> S5["5. 云端 LLM 纪要 & 说话人姓名草稿<br>• 生成摘要 / 关键结论 / 话题标签<br>• 根据称呼上下文推断 spk_1 真实姓名（写入待审草稿）<br>• 全部写入单文件 SQLite（表 + FTS5 + 向量 BLOB）"]
+    S3 -->|"外部单轨（录音豆 / 语音备忘录 / 切分片段）"| Mono["送云端 ASR（携带个人热词 + 云端说话人分离）<br>还原原始录音偏移与绝对壁钟时间；跨场声纹留待可选 apps/local-infer"]
+    Dual & Mono --> S3B["3.5 可选 LLM 稀疏词级 Patch 校对<br>• 仅输出错字词级 Patch，校验原句匹配后写入 corrected_text<br>• 原始 text 永不篡改，FTS5 / 切块 / 摘要消费有效校对稿"]
+    S3B --> S4["4. 切片 + 云端 Embedding + 统计聚合<br>• 按 300~500 字切语义块，调云端 Embedding API<br>• 按会话类型汇总时长、发言占比、来源分布、互动轮次（默认排除噪声）"]
+    S4 --> S5["5. 通用会话分类、短片段轻量化处理 & LLM 摘要/草稿<br>• 归类为 meeting / conversation / voice_note / media_or_noise<br>• ≤ short_episode_max_duration（默认 60s）的短片段走轻量路径<br>• 噪声类默认折叠；推断 spk_1 姓名写入待审草稿<br>• 全部落库单文件 SQLite（含绝对壁钟时间、FTS5 与向量 BLOB）"]
 ```
 
-> 可选的跨场声纹识别与本地推理扩展设计（含云端声纹 API 与 `apps/local-infer` 对比评估、Pull 任务队列契约、SQLite 向量表与防漂移机制）详见 [docs/local-infer-architecture.md](local-infer-architecture.md)。
+> **设计边界说明**：
+> * **长录音切分与跨设备去重**：8~24 小时全天连续单轨录音先记录在 `raw_recordings`，经异步 `slice` 任务切出多个逻辑 `sessions`，避免把一整天混成单场超长会话；跨设备去重采用**时间窗口减法**（而非无界传递合并），重合区间挂作备份省去重复云端转写费，非重合溢出片段正常保留转写。
+> * **跨场说话人声纹不在本期范围内**：单轨切片内依赖云端说话人分离区分 `spk_0` / `spk_1` 并辅以上下文姓名推断草稿；跨会话持久声纹识别仍归属可选独立扩展 `apps/local-infer`，详见 [docs/local-infer-architecture.md](local-infer-architecture.md)。
 
 #### 为什么一台 1C1G / 2C2G 便宜 VPS 就能轻松跑稳？
-* **零本地神经网络推理**：ASR、说话人分离、Embedding、LLM 全部外包给云端按量计费 API，Go 服务端几乎只做网络 I/O 和 JSON 编排（仅在云端 ASR 不支持立体声输入时，调系统 `ffmpeg` 做秒级左右声道拆分）。
-* **零独立向量数据库**：按个人重度使用（每天 3 小时、一年 1000 小时）估算，全年仅约 **3 万 ~ 5 万个语义块**。Go 直接从 SQLite 加载（先按时间/来源 SQL 预过滤，再做 int8 粗排 + float32 精确余弦重排）。实测 50,000 条 512 维 float32 向量基准集检索 p95 延迟 **5.58 ms**、峰值 RSS **85.05 MB**，服务空载 RSS **19.36 MB**，完全不需要部署 PostgreSQL、Milvus、Qdrant 或 Redis。
+* **零常驻本地神经网络推理**：ASR、说话人分离、Embedding、LLM 全部外包给云端按量计费 API；长录音 VAD 切分在启用 Silero VAD CLI 时也只以单线程短命子进程按需运行（`--threads 1`，跑完即退出释放内存），未配置时自动降级到系统 `ffmpeg` 静音检测。原始音频单份落盘，切分仅记录时间偏移映射，不放大磁盘占用。
+* **零独立向量数据库**：按个人重度使用（每天 3 小时、一年 1000 小时）估算，全年仅约 **3 万 ~ 5 万个语义块**。Go 直接从 SQLite 加载（先按时间/来源/类型 SQL 预过滤，再做 int8 粗排 + float32 精确余弦重排）。实测 50,000 条 512 维 float32 向量基准集检索 p95 延迟 **5.58 ms**、峰值 RSS **85.05 MB**，服务空载 RSS **19.36 MB**，完全不需要部署 PostgreSQL、Milvus、Qdrant 或 Redis。
 * **统计指标结构化落表**：
-  * **时间与来源统计**：按日/周/月汇总总录音时长、会议场次、各渠道占比（腾讯会议 / 飞书 / 钉钉 / 线下导入）。
-  * **说话人统计**：每场会里本人发言时长与占比、对方发言时长、互动轮次。
+  * **时间、类型与来源统计**：按日/周/月汇总总录音时长、场次、按会话类型（`by_kind`：`meeting` / `conversation` / `voice_note`，默认排除并统计折叠的 `media_or_noise`）及各渠道占比（腾讯会议 / 飞书 / 钉钉 / 线下导入）。
+  * **说话人统计**：每条会话里本人发言时长与占比、对方发言时长、互动轮次。
   * **主题标签统计**：按周期汇总高频话题标签分布。
 
 ### ④ AI 接入层与极薄管理台（Go 内置 + `packages/skill`）
 
 同一套核心 Service 统一对外开放，不重复写业务逻辑：
 
-1. **Streamable HTTP MCP Server**：服务端统一通过带 Bearer Token 鉴权的 `POST /mcp` 对 AI 暴露记忆检索、统计、草稿提议与热词管理共 7 个工具（详见 [contracts/mcp-tools.md](../contracts/mcp-tools.md)）；服务端自身为纯启停进程，不再提供查询/运维 CLI 或 `stdio` MCP。
-2. **极薄 Web 管理台与 HTTP API**（`embed.FS` 编进 Go 二进制）：承接人类日常操作——看统计看板、点播回听原声、确认/拒绝 AI 生成的纪要与说话人改名草稿、管理热词、手动拖入外部音频文件。
-3. **标准 `SKILL.md`**：放在 [packages/skill/SKILL.md](../packages/skill/SKILL.md)，教 Agent 先查统计与纪要概览（含该会话待审草稿）、按 200~500 字分页拉原文、提草稿前避免重复提交、发现高频错字时维护热词表、强制附带来源与时间戳引用且绝不编造。
+1. **Streamable HTTP MCP Server**：服务端统一通过带 Bearer Token 鉴权的 `POST /mcp` 对 AI 暴露记忆检索、单日时间轴与会话列表、概览、逐字稿分页、统计、草稿提议与热词管理共 7 个工具（详见 [contracts/mcp-tools.md](../contracts/mcp-tools.md)），支持 `date` / `timezone`、`kind` 过滤、噪声折叠（`include_noise` / `hidden_noise_count`）与绝对 RFC 3339 壁钟时间戳；服务端自身为纯启停进程，不再提供查询/运维 CLI 或 `stdio` MCP。
+2. **极薄 Web 管理台与 HTTP API**（`embed.FS` 编进 Go 二进制）：承接人类日常操作——看统计看板、按单日时间轴与类型浏览会话、切换噪声折叠、点播回听原声、确认/拒绝 AI 生成的摘要与说话人改名草稿、管理热词、手动拖入外部音频文件。
+3. **标准 `SKILL.md`**：放在 [packages/skill/SKILL.md](../packages/skill/SKILL.md)，教 Agent 用单日时间轴查特定时段对话、先查统计与概览（含待审草稿）、按 200~500 字分页拉原文、尊重折叠的 `media_or_noise`、提草稿前避免重复提交、发现高频错字时维护热词表、引用时强制附带来源与绝对壁钟时间 `HH:MM` 且绝不编造。
 
 ---
 
@@ -102,7 +107,7 @@ flowchart TD
 |---|---|---|
 | **电脑内录器 (`apps/recorder`, Rust)** | `cidre` (MIT)、`cpal` (Apache-2.0)、`wasapi` (MIT)、`ringbuf` (MIT/Apache-2.0)、`rubato` (MIT)、`opus-pure` (BSD-3-Clause) | 双轨采集封装、进程黑名单、macOS 蓝牙断流 Watchdog & 采样率防护、Windows 通信流自动降级与 Named Pipe IPC、三层进程归户、国内会议进程检测 + 10 秒预录、60 秒切片、独立双轨 Ogg Opus 封存、`config.json` 热更新与断网上传队列 |
 | **桌面托盘与设置壳 (`apps/desktop`, Rust)** | `longbridge/nsh` `=0.9.0`（纯 Rust 模式，零 WebView / 零 QuickJS，MIT/Apache-2.0） | 单进程内嵌 `heard_recorder`、macOS 菜单栏 / Windows 托盘状态呈现、原生配置窗与黑名单编辑、`outbox` 队列刷写、平台权限引导与双端打包脚本 |
-| **服务端与接入层 (`apps/server`, Go)** | 纯 Go SQLite（`modernc.org/sqlite`，BSD/MIT，含 FTS5）、官方 Go MCP SDK（MIT）、系统 `ffmpeg` / `ffprobe`（仅 CLI 进程调用拆声道与时间探测，不静态链接） | HTTP/目录收件箱与哈希幂等、`inbox/plaud` & `inbox/anker` 容器时间提取、可插拔 `pullsync` 底座、跨设备时间轴合并、个人热词表与 LLM 稀疏词级 Patch 错字校对、可插拔云端 ASR/LLM/Embedding Provider 接口、统计聚合、SQLite + 内存余弦混合检索、Streamable HTTP MCP、草稿审核流与极薄管理页 |
+| **服务端与接入层 (`apps/server`, Go)** | 纯 Go SQLite（`modernc.org/sqlite`，BSD/MIT，含 FTS5）、官方 Go MCP SDK（MIT）、系统 `ffmpeg` / `ffprobe`（仅 CLI 进程调用拆声道、静音回退与时间探测，不静态链接）、可选轻量 Silero VAD CLI（MIT，按需单线程子进程） | HTTP/目录收件箱与哈希幂等、`inbox/plaud` & `inbox/anker` 容器时间提取、可插拔 `pullsync` 底座、长录音 `raw_recordings` 与异步 VAD 切分、跨设备时间窗口减法去重、通用会话分类/短片段轻量处理/噪声折叠、个人热词表与 LLM 稀疏词级 Patch 错字校对、可插拔云端 ASR/LLM/Embedding Provider 接口、统计聚合、SQLite + 内存余弦混合检索、Streamable HTTP MCP、草稿审核流与极薄管理页 |
 | **可选本地推理端 (`apps/local-infer`, Python/ONNX)** | `sherpa-onnx` (Apache-2.0)、`ONNX Runtime` (MIT)、`Silero VAD` (MIT)、`3D-Speaker CAM++ / ERes2Net` (Apache-2.0) | 无状态音频推理节点（Pull 队列客户端、VAD 有效语音过滤、声纹向量提取与质量打分） |
 | **Agent Skill (`packages/skill`)** | Markdown 规范 | `SKILL.md` 工具使用守则与引用规范 |
 

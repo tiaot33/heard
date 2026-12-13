@@ -297,7 +297,7 @@ func TestMCPStreamableHTTPAllToolsAndSecurity(t *testing.T) {
 		t.Fatalf("call get_transcript_page: %v", err)
 	}
 	pageOut := decodeToolJSON[service.TranscriptPageOutput](t, pageRes)
-	if len(pageOut.Entries) != 2 || pageOut.Entries[1].SpeakerLabel != "spk_1" {
+	if len(pageOut.Entries) != 2 || pageOut.Entries[1].SpeakerLabel != "spk_1" || pageOut.StartedAt == "" || pageOut.Entries[0].StartAt == "" || pageOut.Entries[0].EndAt == "" {
 		t.Fatalf("unexpected transcript page: %+v", pageOut)
 	}
 

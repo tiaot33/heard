@@ -143,15 +143,17 @@ exit 1
 		t.Fatalf("unexpected search args: %q", calls1[0])
 	}
 
-	// Verify DB rows: session, audio_asset, pipeline_jobs, pull_sync_cursors, pull_sync_items.
 	var (
-		sessionID, sourceType, startedAt, title string
-		durationMs                              int64
+		rawID, sourceType, startedAt, title         string
+		durationMs, rawBytes                           int64
+		rawExtSource, rawExtID, rawDevice, rawCodec    string
 	)
 	if err := store.Reader().QueryRowContext(ctx, `
-		SELECT id, source_type, started_at, duration_ms, title FROM sessions
-	`).Scan(&sessionID, &sourceType, &startedAt, &durationMs, &title); err != nil {
-		t.Fatalf("query session: %v", err)
+		SELECT id, source_type, started_at, duration_ms, title_hint,
+		       external_source, external_id, device_name, codec, byte_size
+		FROM raw_recordings
+	`).Scan(&rawID, &sourceType, &startedAt, &durationMs, &title, &rawExtSource, &rawExtID, &rawDevice, &rawCodec, &rawBytes); err != nil {
+		t.Fatalf("query raw_recordings: %v", err)
 	}
 	if sourceType != "offline_bean" {
 		t.Fatalf("source_type = %q, want offline_bean", sourceType)
@@ -163,18 +165,10 @@ exit 1
 		t.Fatalf("duration_ms = %d, want 1434622", durationMs)
 	}
 	if title != "日常闲聊及多事项内容讨论" {
-		t.Fatalf("title = %q, want 日常闲聊及多事项内容讨论", title)
+		t.Fatalf("title_hint = %q, want 日常闲聊及多事项内容讨论", title)
 	}
-
-	var assetExtSource, assetExtID, assetDevice, assetCodec string
-	var assetBytes int64
-	if err := store.Reader().QueryRowContext(ctx, `
-		SELECT external_source, external_id, device_name, codec, byte_size FROM audio_assets
-	`).Scan(&assetExtSource, &assetExtID, &assetDevice, &assetCodec, &assetBytes); err != nil {
-		t.Fatalf("query audio_assets: %v", err)
-	}
-	if assetExtSource != AnkerLarkSourceName || assetExtID != "obcn1" || assetDevice != "anker_bean" || assetCodec != "wav" || assetBytes != int64(len(wavBytes)) {
-		t.Fatalf("unexpected asset row: source=%q id=%q device=%q codec=%q bytes=%d", assetExtSource, assetExtID, assetDevice, assetCodec, assetBytes)
+	if rawExtSource != AnkerLarkSourceName || rawExtID != "obcn1" || rawDevice != "anker_bean" || rawCodec != "wav" || rawBytes != int64(len(wavBytes)) {
+		t.Fatalf("unexpected raw_recording row: source=%q id=%q device=%q codec=%q bytes=%d", rawExtSource, rawExtID, rawDevice, rawCodec, rawBytes)
 	}
 
 	// Clear log before Sync #2 to verify steady-state empty poll makes ONLY 1 CLI call.
@@ -198,18 +192,15 @@ exit 1
 		t.Fatalf("Sync #2 search missing expected --start watermark: %q", calls2[0])
 	}
 
-	var sessionCount, assetCount, jobCount int
-	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&sessionCount); err != nil {
-		t.Fatalf("count sessions: %v", err)
+	var rawCount, jobCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM raw_recordings`).Scan(&rawCount); err != nil {
+		t.Fatalf("count raw_recordings: %v", err)
 	}
-	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM audio_assets`).Scan(&assetCount); err != nil {
-		t.Fatalf("count audio_assets: %v", err)
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE job_type = 'slice'`).Scan(&jobCount); err != nil {
+		t.Fatalf("count slice jobs: %v", err)
 	}
-	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs`).Scan(&jobCount); err != nil {
-		t.Fatalf("count jobs: %v", err)
-	}
-	if sessionCount != 1 || assetCount != 1 || jobCount != 1 {
-		t.Fatalf("counts after Sync #2: sessions=%d assets=%d jobs=%d, want 1/1/1", sessionCount, assetCount, jobCount)
+	if rawCount != 1 || jobCount != 1 {
+		t.Fatalf("counts after Sync #2: raw_recordings=%d slice_jobs=%d, want 1/1", rawCount, jobCount)
 	}
 }
 

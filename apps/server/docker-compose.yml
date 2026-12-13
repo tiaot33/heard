@@ -56,6 +56,19 @@ services:
       # - HEARD_PIPELINE_LEASE_TTL=5m
       # - HEARD_PIPELINE_POLL_INTERVAL=2s
       # - HEARD_FFMPEG_BIN=ffmpeg
+      # - HEARD_SHORT_EPISODE_MAX_DURATION=60s
+      # Optional long-recording VAD slicing (mode: auto | silero | ffmpeg | disabled):
+      # - HEARD_VAD_MODE=auto
+      # - HEARD_VAD_MIN_DURATION=20m
+      # - HEARD_VAD_SILERO_BIN=
+      # - HEARD_VAD_SILERO_MODEL=
+      # - HEARD_VAD_SILERO_THRESHOLD=0.5
+      # - HEARD_VAD_MIN_GAP=3m
+      # - HEARD_VAD_MAX_EPISODE_DURATION=45m
+      # - HEARD_VAD_TRIM_SILENCE_GAP=20s
+      # - HEARD_VAD_MIN_SPEECH_DURATION=2s
+      # - HEARD_VAD_PADDING=500ms
+      # - HEARD_VAD_FFMPEG_NOISE_DB=-35
       # Optional Plaud V2 pull sync (import token via POST /api/v1/pullsync/plaud/token):
       # - HEARD_PLAUD_ENABLED=true
       # - HEARD_PLAUD_API_BASE=https://platform.plaud.ai/developer/api

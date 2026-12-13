@@ -26,13 +26,14 @@ type PullSyncCursor struct {
 }
 
 type PullSyncItem struct {
-	SourceName string `json:"source_name"`
-	ExternalID string `json:"external_id"`
-	AssetID    string `json:"asset_id,omitempty"`
-	SessionID  string `json:"session_id,omitempty"`
-	SHA256     string `json:"sha256,omitempty"`
-	Status     string `json:"status,omitempty"`
-	CreatedAt  string `json:"created_at"`
+	SourceName     string `json:"source_name"`
+	ExternalID     string `json:"external_id"`
+	AssetID        string `json:"asset_id,omitempty"`
+	SessionID      string `json:"session_id,omitempty"`
+	RawRecordingID string `json:"raw_recording_id,omitempty"`
+	SHA256         string `json:"sha256,omitempty"`
+	Status         string `json:"status,omitempty"`
+	CreatedAt      string `json:"created_at"`
 }
 
 func (s *Store) GetPullSyncCursor(ctx context.Context, sourceName string) (PullSyncCursor, bool, error) {
@@ -250,11 +251,11 @@ func (s *Store) GetPullSyncItem(ctx context.Context, sourceName, externalID stri
 	}
 	var item PullSyncItem
 	err := s.reader.QueryRowContext(ctx, `
-		SELECT source_name, external_id, asset_id, session_id, sha256, status, created_at
+		SELECT source_name, external_id, asset_id, session_id, raw_recording_id, sha256, status, created_at
 		FROM pull_sync_items
 		WHERE source_name = ? AND external_id = ?
 	`, sourceName, externalID).Scan(
-		&item.SourceName, &item.ExternalID, &item.AssetID, &item.SessionID, &item.SHA256, &item.Status, &item.CreatedAt,
+		&item.SourceName, &item.ExternalID, &item.AssetID, &item.SessionID, &item.RawRecordingID, &item.SHA256, &item.Status, &item.CreatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PullSyncItem{}, false, nil
@@ -280,10 +281,10 @@ func (s *Store) RecordPullSyncItem(ctx context.Context, item PullSyncItem) error
 	}
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `
-			INSERT INTO pull_sync_items (source_name, external_id, asset_id, session_id, sha256, status, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO pull_sync_items (source_name, external_id, asset_id, session_id, raw_recording_id, sha256, status, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(source_name, external_id) DO NOTHING
-		`, item.SourceName, item.ExternalID, item.AssetID, item.SessionID, item.SHA256, status, createdAt)
+		`, item.SourceName, item.ExternalID, item.AssetID, item.SessionID, item.RawRecordingID, item.SHA256, status, createdAt)
 		if err != nil {
 			return fmt.Errorf("record pull sync item for %q: %w", item.SourceName, err)
 		}

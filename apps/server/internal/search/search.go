@@ -34,23 +34,29 @@ func (e *ValidationError) Error() string {
 }
 
 type Query struct {
-	Query      string
-	From       string
-	To         string
-	SourceType string
-	SourceApp  string
-	Speaker    string
-	Limit      int
+	Query        string
+	From         string
+	To           string
+	HalfOpen     bool
+	SourceType   string
+	SourceApp    string
+	Speaker      string
+	Kind         string
+	IncludeNoise bool
+	Limit        int
 }
 
 type Hit struct {
 	SessionID    string  `json:"session_id"`
 	Title        string  `json:"title"`
+	Kind         string  `json:"kind,omitempty"`
 	StartedAt    string  `json:"started_at"`
 	SourceType   string  `json:"source_type"`
 	SourceApp    string  `json:"source_app"`
 	StartMs      int64   `json:"start_ms"`
 	EndMs        int64   `json:"end_ms"`
+	StartAt      string  `json:"start_at,omitempty"`
+	EndAt        string  `json:"end_at,omitempty"`
 	SegmentSeq   *int    `json:"segment_seq,omitempty"`
 	Speaker      string  `json:"speaker"`
 	SpeakerLabel string  `json:"speaker_label"`
@@ -60,15 +66,20 @@ type Hit struct {
 }
 
 type compiledFilter struct {
-	hasFrom    bool
-	fromISO    string
-	fromUnix   float64
-	hasTo      bool
-	toISO      string
-	toUnix     float64
-	sourceType string
-	sourceApp  string
-	speaker    string
+	hasFrom      bool
+	fromSec      int64
+	fromFrac     string
+	fromNano     int64
+	hasTo        bool
+	toSec        int64
+	toFrac       string
+	toNano       int64
+	halfOpen     bool
+	sourceType   string
+	sourceApp    string
+	speaker      string
+	kind         string
+	includeNoise bool
 }
 
 type Searcher struct {
@@ -149,8 +160,8 @@ func compileFilter(q Query) (compiledFilter, error) {
 		}
 		fromTime = parsed.UTC()
 		f.hasFrom = true
-		f.fromISO = db.FormatTimestamp(fromTime)
-		f.fromUnix = float64(fromTime.UnixNano()) / 1e9
+		f.fromSec, f.fromFrac = db.SplitTimestampSecFrac(fromTime)
+		f.fromNano = fromTime.UnixNano()
 	}
 	if raw := strings.TrimSpace(q.To); raw != "" {
 		parsed, err := time.Parse(time.RFC3339Nano, raw)
@@ -159,15 +170,21 @@ func compileFilter(q Query) (compiledFilter, error) {
 		}
 		toTime = parsed.UTC()
 		f.hasTo = true
-		f.toISO = db.FormatTimestamp(toTime)
-		f.toUnix = float64(toTime.UnixNano()) / 1e9
+		f.toSec, f.toFrac = db.SplitTimestampSecFrac(toTime)
+		f.toNano = toTime.UnixNano()
 	}
 	if f.hasFrom && f.hasTo && fromTime.After(toTime) {
 		return compiledFilter{}, &ValidationError{Msg: "from must be <= to"}
 	}
+	f.halfOpen = q.HalfOpen
 	f.sourceType = strings.TrimSpace(q.SourceType)
 	f.sourceApp = strings.TrimSpace(q.SourceApp)
 	f.speaker = strings.TrimSpace(q.Speaker)
+	f.kind = strings.ToLower(strings.TrimSpace(q.Kind))
+	if f.kind != "" && !db.IsValidSessionKind(f.kind) {
+		return compiledFilter{}, &ValidationError{Msg: fmt.Sprintf("invalid kind %q (expected meeting, conversation, voice_note, or media_or_noise)", q.Kind)}
+	}
+	f.includeNoise = q.IncludeNoise
 	return f, nil
 }
 
@@ -198,7 +215,7 @@ func (s *Searcher) searchLexical(ctx context.Context, rawQuery string, f compile
 	if useFTS {
 		sqlBuf.WriteString(`
 			SELECT
-				ts.session_id, s.title, s.started_at, s.source_type, s.source_app,
+				ts.session_id, s.title, s.kind, s.started_at, s.source_type, s.source_app,
 				ts.seq, ts.start_ms, ts.end_ms, ts.speaker_label, COALESCE(ss.display_name, ''),
 				COALESCE(NULLIF(ts.corrected_text, ''), ts.text)
 			FROM transcript_segments_fts
@@ -212,7 +229,7 @@ func (s *Searcher) searchLexical(ctx context.Context, rawQuery string, f compile
 	} else {
 		sqlBuf.WriteString(`
 			SELECT
-				ts.session_id, s.title, s.started_at, s.source_type, s.source_app,
+				ts.session_id, s.title, s.kind, s.started_at, s.source_type, s.source_app,
 				ts.seq, ts.start_ms, ts.end_ms, ts.speaker_label, COALESCE(ss.display_name, ''),
 				COALESCE(NULLIF(ts.corrected_text, ''), ts.text)
 			FROM transcript_segments ts
@@ -251,11 +268,13 @@ func (s *Searcher) searchLexical(ctx context.Context, rawQuery string, f compile
 			displayName string
 		)
 		if err := rows.Scan(
-			&h.SessionID, &h.Title, &h.StartedAt, &h.SourceType, &h.SourceApp,
+			&h.SessionID, &h.Title, &h.Kind, &h.StartedAt, &h.SourceType, &h.SourceApp,
 			&segSeq, &h.StartMs, &h.EndMs, &h.SpeakerLabel, &displayName, &h.Snippet,
 		); err != nil {
 			return nil, fmt.Errorf("scan lexical search hit: %w", err)
 		}
+		h.StartAt = db.ComputeWallClockRFC3339(h.StartedAt, h.StartMs)
+		h.EndAt = db.ComputeWallClockRFC3339(h.StartedAt, h.EndMs)
 		h.SegmentSeq = new(segSeq)
 		h.Speaker = cmp.Or(displayName, h.SpeakerLabel)
 		h.MatchType = "fts"
@@ -323,11 +342,14 @@ func (s *Searcher) searchSemantic(ctx context.Context, rawQuery string, f compil
 			hit: Hit{
 				SessionID:    c.session.id,
 				Title:        c.session.title,
+				Kind:         c.session.kind,
 				StartedAt:    c.session.startedAt,
 				SourceType:   c.session.sourceType,
 				SourceApp:    c.session.sourceApp,
 				StartMs:      det.startMs,
 				EndMs:        det.endMs,
+				StartAt:      db.ComputeWallClockRFC3339(c.session.startedAt, det.startMs),
+				EndAt:        db.ComputeWallClockRFC3339(c.session.startedAt, det.endMs),
 				Speaker:      resolveSpeakerDisplay(&c.session, lbl),
 				SpeakerLabel: lbl,
 				Snippet:      det.text,
@@ -575,6 +597,8 @@ func (s *Searcher) narrowMultiSpeakerHit(ctx context.Context, h Hit, cs *cachedS
 		h.SegmentSeq = new(firstSeq)
 		h.StartMs = minStart
 		h.EndMs = maxEnd
+		h.StartAt = db.ComputeWallClockRFC3339(h.StartedAt, minStart)
+		h.EndAt = db.ComputeWallClockRFC3339(h.StartedAt, maxEnd)
 		h.SpeakerLabel = firstLbl
 		h.Speaker = resolveSpeakerDisplay(cs, firstLbl)
 		h.Snippet = strings.Join(segTexts, "\n")
@@ -610,13 +634,26 @@ func filterChunkLinesBySpeaker(snippet string, cs *cachedSession, matchedLabels 
 }
 
 func appendSessionAndSpeakerWhere(sqlBuf *strings.Builder, args *[]any, f compiledFilter) {
-	if f.hasFrom {
-		sqlBuf.WriteString(` AND unixepoch(s.ended_at, 'subsec') >= unixepoch(?, 'subsec')`)
-		*args = append(*args, f.fromISO)
-	}
-	if f.hasTo {
-		sqlBuf.WriteString(` AND unixepoch(s.started_at, 'subsec') <= unixepoch(?, 'subsec')`)
-		*args = append(*args, f.toISO)
+	startSub := db.SQLSubsecExpr("s.started_at")
+	endSub := db.SQLSubsecExpr("s.ended_at")
+	if f.halfOpen {
+		if f.hasFrom {
+			sqlBuf.WriteString(` AND ((unixepoch(s.ended_at), ` + endSub + `) > (?, ?) OR ((unixepoch(s.ended_at), ` + endSub + `) = (unixepoch(s.started_at), ` + startSub + `) AND (unixepoch(s.started_at), ` + startSub + `) >= (?, ?)))`)
+			*args = append(*args, f.fromSec, f.fromFrac, f.fromSec, f.fromFrac)
+		}
+		if f.hasTo {
+			sqlBuf.WriteString(` AND (unixepoch(s.started_at), ` + startSub + `) < (?, ?)`)
+			*args = append(*args, f.toSec, f.toFrac)
+		}
+	} else {
+		if f.hasFrom {
+			sqlBuf.WriteString(` AND (unixepoch(s.ended_at), ` + endSub + `) >= (?, ?)`)
+			*args = append(*args, f.fromSec, f.fromFrac)
+		}
+		if f.hasTo {
+			sqlBuf.WriteString(` AND (unixepoch(s.started_at), ` + startSub + `) <= (?, ?)`)
+			*args = append(*args, f.toSec, f.toFrac)
+		}
 	}
 	if f.sourceType != "" {
 		sqlBuf.WriteString(` AND s.source_type = ?`)
@@ -625,6 +662,13 @@ func appendSessionAndSpeakerWhere(sqlBuf *strings.Builder, args *[]any, f compil
 	if f.sourceApp != "" {
 		sqlBuf.WriteString(` AND s.source_app = ?`)
 		*args = append(*args, f.sourceApp)
+	}
+	if f.kind != "" {
+		sqlBuf.WriteString(` AND s.kind = ?`)
+		*args = append(*args, f.kind)
+	} else if !f.includeNoise {
+		sqlBuf.WriteString(` AND s.kind != ?`)
+		*args = append(*args, db.SessionKindMediaOrNoise)
 	}
 	if f.speaker != "" {
 		switch f.speaker {

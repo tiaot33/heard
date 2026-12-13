@@ -65,6 +65,7 @@ type SummarizeRequest struct {
 	ExistingTitle string
 	SourceType    string
 	SourceApp     string
+	StartedAt     string
 	DurationMs    int64
 	ExistingTags  []string
 	Speakers      []string
@@ -80,6 +81,7 @@ type SpeakerHint struct {
 
 type SummarizeResult struct {
 	TitleSuggestion string        `json:"title_suggestion,omitempty"`
+	Kind            string        `json:"kind,omitempty"`
 	Summary         string        `json:"summary"`
 	KeyConclusions  []string      `json:"key_conclusions"`
 	Tags            []string      `json:"tags"`

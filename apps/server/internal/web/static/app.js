@@ -28,9 +28,30 @@
     failed: "失败",
   };
 
+  const KIND_LABELS = {
+    meeting: "会议",
+    conversation: "对话",
+    voice_note: "语音备忘",
+    media_or_noise: "媒体/杂音",
+  };
+
+  const KIND_SHORT_LABELS = {
+    meeting: "会议",
+    conversation: "对话",
+    voice_note: "备忘",
+    media_or_noise: "杂音",
+  };
+
+  const JOB_TYPE_LABELS = {
+    transcribe: "转写 (transcribe)",
+    slice: "VAD 切段 (slice)",
+  };
+
+  const WEEKDAY_NAMES = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+
   const DRAFT_TYPE_LABELS = {
     rename_speaker: "重命名说话人",
-    update_summary: "更新纪要",
+    update_summary: "更新摘要",
     update_title: "更新标题",
   };
 
@@ -69,6 +90,8 @@
     sessionsNextCursor: "",
     sessionsHasMore: false,
     sessionsLoadingMore: false,
+    includeNoise: false,
+    hiddenNoiseCount: 0,
     searchMode: false,
     searchQuery: "",
     searchResults: [],
@@ -82,6 +105,7 @@
     audioRefreshing: false,
     transcriptPage: 1,
     transcriptTotalPages: 0,
+    transcriptStartedAt: "",
     transcriptEntries: [],
     highlightTranscriptMs: null,
     highlightTranscriptSeq: null,
@@ -161,6 +185,109 @@
     if (Number.isNaN(d.getTime())) return iso;
     const pad = (n) => String(n).padStart(2, "0");
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function getBrowserTimezone() {
+    try {
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (tz) return tz;
+    } catch {
+    }
+    return "UTC";
+  }
+
+  function formatLocalDateISO(date) {
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  }
+
+  function shiftLocalDateISO(dateStr, deltaDays) {
+    let base = new Date();
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || "").trim());
+    if (m) {
+      base = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    }
+    base.setDate(base.getDate() + deltaDays);
+    return formatLocalDateISO(base);
+  }
+
+  function formatDateGroupHeader(iso) {
+    if (!iso) return { key: "unknown", label: "未知日期" };
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return { key: "unknown", label: "未知日期" };
+    const key = formatLocalDateISO(d);
+    const weekday = WEEKDAY_NAMES[d.getDay()] || "";
+    return { key, label: weekday ? `${key} · ${weekday}` : key };
+  }
+
+  function formatWallClockHHMM(date) {
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
+  function formatWallClockHHMMSS(date) {
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  }
+
+  function computeWallClockDate(explicitIso, fallbackBaseIso, offsetMs = 0) {
+    if (explicitIso) {
+      const explicit = new Date(explicitIso);
+      if (!Number.isNaN(explicit.getTime())) return explicit;
+    }
+    if (fallbackBaseIso) {
+      const baseMs = Date.parse(fallbackBaseIso);
+      if (Number.isFinite(baseMs)) {
+        const computed = new Date(baseMs + Math.max(0, Number(offsetMs) || 0));
+        if (!Number.isNaN(computed.getTime())) return computed;
+      }
+    }
+    return null;
+  }
+
+  function formatTimeRange(startedAt, endedAt, durationMs) {
+    if (!startedAt) return "—";
+    const start = new Date(startedAt);
+    if (Number.isNaN(start.getTime())) return startedAt;
+    let end = null;
+    if (endedAt) {
+      const parsedEnd = new Date(endedAt);
+      if (!Number.isNaN(parsedEnd.getTime())) end = parsedEnd;
+    }
+    if (!end && Number.isFinite(durationMs) && durationMs > 0) {
+      end = new Date(start.getTime() + durationMs);
+    }
+    const startStr = formatWallClockHHMM(start);
+    if (!end) return startStr;
+    const sameDay =
+      start.getFullYear() === end.getFullYear() &&
+      start.getMonth() === end.getMonth() &&
+      start.getDate() === end.getDate();
+    if (sameDay) {
+      return `${startStr}–${formatWallClockHHMM(end)}`;
+    }
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${startStr}–${pad(end.getMonth() + 1)}-${pad(end.getDate())} ${formatWallClockHHMM(end)}`;
+  }
+
+  function formatDetailTimeRange(startedAt, endedAt, durationMs) {
+    if (!startedAt) return "—";
+    const start = new Date(startedAt);
+    if (Number.isNaN(start.getTime())) return startedAt;
+    const datePart = formatLocalDateISO(start);
+    return `${datePart} ${formatTimeRange(startedAt, endedAt, durationMs)}`;
+  }
+
+  function normalizeKind(kind) {
+    return Object.prototype.hasOwnProperty.call(KIND_LABELS, kind) ? kind : "";
+  }
+
+  function kindBadgeClass(kind) {
+    if (kind === "meeting") return "badge badge-kind-meeting";
+    if (kind === "conversation") return "badge badge-kind-conversation";
+    if (kind === "voice_note") return "badge badge-kind-voice-note";
+    if (kind === "media_or_noise") return "badge badge-kind-noise";
+    return "badge badge-muted";
   }
 
   function formatBytes(n) {
@@ -319,6 +446,8 @@
     state.sessionsNextCursor = "";
     state.sessionsHasMore = false;
     state.sessionsLoadingMore = false;
+    state.includeNoise = false;
+    state.hiddenNoiseCount = 0;
     state.searchMode = false;
     state.searchQuery = "";
     state.searchResults = [];
@@ -329,6 +458,7 @@
     state.pendingDeleteSessionId = "";
     state.pendingDeleteSessionTitle = "";
     state.audioRefreshing = false;
+    state.transcriptStartedAt = "";
     state.transcriptEntries = [];
     state.highlightTranscriptMs = null;
     state.highlightTranscriptSeq = null;
@@ -340,6 +470,8 @@
     state.pullSyncSources = [];
     state.pullSyncInFlight = {};
     updateTranscriptDiffToggle();
+    updateTimelineControlsUI();
+    updateNoiseFoldBar();
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     sessionStorage.removeItem(AUDIO_SESSION_ID_KEY);
     resetAudioPlayer();
@@ -350,12 +482,17 @@
     setConnectedUI(false);
   }
 
-  const DEFAULT_DETAIL_EMPTY_TEXT = "选择左侧一条会话查看纪要、说话人分布、逐字稿与原声回听。";
+  const DEFAULT_DETAIL_EMPTY_TEXT = "选择左侧一条会话查看摘要、说话人分布、逐字稿与原声回听。";
 
   function clearVisibleSessionDetail(placeholderText = DEFAULT_DETAIL_EMPTY_TEXT) {
     $("detail-edit-form").classList.add("hidden");
     $("detail-delete-confirm").classList.add("hidden");
     $("detail-title").textContent = "";
+    const detailKind = $("detail-kind");
+    if (detailKind) {
+      detailKind.textContent = "";
+      detailKind.className = "badge hidden";
+    }
     $("detail-meta").replaceChildren();
     $("detail-tags").replaceChildren();
     $("detail-summary").textContent = "";
@@ -444,7 +581,10 @@
       $("kpi-duration").textContent = formatDuration(stats.total_duration_ms);
       $("kpi-range").textContent = `${formatDateTime(stats.from)} ~ ${formatDateTime(stats.to)}`;
       $("kpi-sessions").textContent = String(stats.session_count || 0);
-      $("kpi-turns").textContent = `总轮次：${stats.total_turns || 0}`;
+      const hiddenNoise = Number(stats.hidden_noise_count) || 0;
+      $("kpi-turns").textContent = hiddenNoise > 0
+        ? `总轮次：${stats.total_turns || 0} · 已折叠杂音：${hiddenNoise}`
+        : `总轮次：${stats.total_turns || 0}`;
       $("kpi-self-ratio").textContent = formatPercent(stats.self_talk_ratio);
       $("kpi-talk-split").textContent = `我 ${formatDuration(stats.self_talk_duration_ms)} / 远端 ${formatDuration(stats.remote_talk_duration_ms)}`;
 
@@ -454,6 +594,10 @@
 
       renderBreakdown($("stats-source-type"), stats.by_source_type || {}, (k) => SOURCE_TYPE_LABELS[k] || k);
       renderBreakdown($("stats-source-app"), stats.by_source_app || {}, (k) => k || "unknown");
+      const statsKindEl = $("stats-kind");
+      if (statsKindEl) {
+        renderBreakdown(statsKindEl, stats.by_kind || {}, (k) => KIND_LABELS[k] || k);
+      }
       renderTopTags($("stats-top-tags"), stats.top_tags || []);
     } catch (err) {
       if (seq !== state.statsReqSeq || !state.token) return;
@@ -505,6 +649,52 @@
     }
   }
 
+  function updateTimelineControlsUI() {
+    const dateInput = $("filter-date");
+    const allBtn = $("timeline-all-btn");
+    const todayBtn = $("timeline-today-btn");
+    const hint = $("timeline-order-hint");
+    if (!dateInput) return;
+    const dateVal = dateInput.value.trim();
+    const todayStr = formatLocalDateISO(new Date());
+    if (allBtn) allBtn.classList.toggle("active", !dateVal);
+    if (todayBtn) todayBtn.classList.toggle("active", dateVal === todayStr);
+    if (hint) {
+      if (dateVal) {
+        hint.textContent = `按时间正序 (${dateVal})`;
+        hint.classList.remove("hidden");
+      } else {
+        hint.textContent = "";
+        hint.classList.add("hidden");
+      }
+    }
+  }
+
+  function updateNoiseFoldBar() {
+    const bar = $("noise-fold-bar");
+    const textEl = $("noise-fold-text");
+    const btn = $("noise-fold-toggle");
+    if (!bar || !textEl || !btn) return;
+    const filterKind = $("filter-kind") ? $("filter-kind").value.trim() : "";
+    if (filterKind === "media_or_noise") {
+      bar.classList.add("hidden");
+      return;
+    }
+    if (state.includeNoise) {
+      textEl.textContent = "已展开媒体/杂音";
+      btn.textContent = "重新折叠";
+      bar.classList.remove("hidden");
+      return;
+    }
+    if (state.hiddenNoiseCount > 0) {
+      textEl.textContent = `已折叠 ${state.hiddenNoiseCount} 条媒体/杂音`;
+      btn.textContent = "展开查看";
+      bar.classList.remove("hidden");
+      return;
+    }
+    bar.classList.add("hidden");
+  }
+
   async function loadSessions(append = false) {
     if (!state.token) return;
     if (append) {
@@ -519,9 +709,18 @@
     const st = $("filter-source-type").value.trim();
     const app = $("filter-source-app").value.trim();
     const tag = $("filter-tag").value.trim();
+    const kind = $("filter-kind") ? $("filter-kind").value.trim() : "";
+    const dateVal = $("filter-date") ? $("filter-date").value.trim() : "";
     if (st) params.set("source_type", st);
     if (app) params.set("source_app", app);
     if (tag) params.set("tag", tag);
+    if (kind) params.set("kind", kind);
+    if (state.includeNoise) params.set("include_noise", "true");
+    if (dateVal) {
+      params.set("date", dateVal);
+      params.set("timezone", getBrowserTimezone());
+      params.set("order", "asc");
+    }
     if (append && state.sessionsNextCursor) {
       params.set("cursor", state.sessionsNextCursor);
     }
@@ -533,6 +732,8 @@
       state.sessions = append ? state.sessions.concat(incoming) : incoming;
       state.sessionsNextCursor = (data && data.next_cursor) || "";
       state.sessionsHasMore = Boolean(data && data.has_more);
+      state.hiddenNoiseCount = Number(data && data.hidden_noise_count) || 0;
+      updateNoiseFoldBar();
       renderSessionList();
     } catch (err) {
       if (seq !== state.sessionsReqSeq || !state.token) return;
@@ -577,9 +778,17 @@
     const st = $("filter-source-type").value.trim();
     const app = $("filter-source-app").value.trim();
     const speaker = $("filter-speaker").value.trim();
+    const kind = $("filter-kind") ? $("filter-kind").value.trim() : "";
+    const dateVal = $("filter-date") ? $("filter-date").value.trim() : "";
     if (st) params.set("source_type", st);
     if (app) params.set("source_app", app);
     if (speaker) params.set("speaker", speaker);
+    if (kind) params.set("kind", kind);
+    if (state.includeNoise) params.set("include_noise", "true");
+    if (dateVal) {
+      params.set("date", dateVal);
+      params.set("timezone", getBrowserTimezone());
+    }
 
     const container = $("sessions-list");
     container.replaceChildren();
@@ -590,10 +799,14 @@
       const data = await apiFetch(`/api/v1/search?${params.toString()}`);
       if (seq !== state.searchReqSeq || !state.token) return;
       state.searchResults = Array.isArray(data && data.results) ? data.results : [];
+      state.hiddenNoiseCount = Number(data && data.hidden_noise_count) || 0;
+      updateNoiseFoldBar();
       renderSessionList();
     } catch (err) {
       if (seq !== state.searchReqSeq || !state.token) return;
       state.searchResults = [];
+      state.hiddenNoiseCount = 0;
+      updateNoiseFoldBar();
       renderSessionList();
       showAlert(`记忆检索失败：${err.message}`);
     }
@@ -624,17 +837,27 @@
       container.appendChild(el("div", "card muted-box", "没有匹配的记忆片段"));
     } else {
       for (const hit of state.searchResults) {
-        const card = el("button", `session-item${hit.session_id === state.selectedSessionId ? " active" : ""}`);
+        const card = el("button", `session-item${hit.session_id === state.selectedSessionId ? " active" : ""}${hit.kind === "media_or_noise" ? " session-item-noise" : ""}`);
         card.type = "button";
 
         const head = el("div", "session-item-head");
         head.appendChild(el("span", "session-item-title", hit.title || hit.session_id));
-        head.appendChild(el("span", matchTypeBadgeClass(hit.match_type), MATCH_TYPE_LABELS[hit.match_type] || hit.match_type || "fts"));
+        const badges = el("div", "session-item-badges");
+        if (hit.kind) {
+          badges.appendChild(el("span", kindBadgeClass(hit.kind), KIND_SHORT_LABELS[hit.kind] || hit.kind));
+        }
+        badges.appendChild(el("span", matchTypeBadgeClass(hit.match_type), MATCH_TYPE_LABELS[hit.match_type] || hit.match_type || "fts"));
+        head.appendChild(badges);
         card.appendChild(head);
 
         const spName = hit.speaker || hit.speaker_label || "未知说话人";
         const srcLabel = SOURCE_TYPE_LABELS[hit.source_type] || hit.source_type || "未知";
-        const metaText = `${spName} · ${formatTimestampMs(hit.start_ms)} · ${formatDateTime(hit.started_at)} · ${srcLabel}`;
+        const wallDate = computeWallClockDate(hit.start_at, hit.started_at, hit.start_ms);
+        const wallTimeText = wallDate
+          ? `${formatLocalDateISO(wallDate)} ${formatWallClockHHMMSS(wallDate)}`
+          : `${formatDateTime(hit.started_at)} · ${formatTimestampMs(hit.start_ms)}`;
+        const appPart = hit.source_app ? ` · ${hit.source_app}` : "";
+        const metaText = `${spName} · ${wallTimeText} · ${srcLabel}${appPart}`;
         card.appendChild(el("div", "session-item-meta", metaText));
 
         if (hit.snippet) {
@@ -659,18 +882,31 @@
     if (state.sessions.length === 0) {
       container.appendChild(el("div", "card muted-box", "没有匹配的会话"));
     } else {
+      let lastDateKey = "";
       for (const s of state.sessions) {
-        const card = el("button", `session-item${s.session_id === state.selectedSessionId ? " active" : ""}`);
+        const group = formatDateGroupHeader(s.started_at);
+        if (group.key !== lastDateKey) {
+          lastDateKey = group.key;
+          container.appendChild(el("div", "session-date-header", group.label));
+        }
+
+        const card = el("button", `session-item${s.session_id === state.selectedSessionId ? " active" : ""}${s.kind === "media_or_noise" ? " session-item-noise" : ""}`);
         card.type = "button";
 
         const head = el("div", "session-item-head");
         head.appendChild(el("span", "session-item-title", s.title || s.session_id));
-        head.appendChild(el("span", statusBadgeClass(s.status), STATUS_LABELS[s.status] || s.status));
+        const badges = el("div", "session-item-badges");
+        if (s.kind) {
+          badges.appendChild(el("span", kindBadgeClass(s.kind), KIND_SHORT_LABELS[s.kind] || s.kind));
+        }
+        badges.appendChild(el("span", statusBadgeClass(s.status), STATUS_LABELS[s.status] || s.status));
+        head.appendChild(badges);
         card.appendChild(head);
 
         const srcLabel = SOURCE_TYPE_LABELS[s.source_type] || s.source_type || "未知";
         const appPart = s.source_app ? ` · ${s.source_app}` : "";
-        card.appendChild(el("div", "session-item-meta", `${formatDateTime(s.started_at)} · ${formatDuration(s.duration_ms)} · ${srcLabel}${appPart}`));
+        const timeRange = formatTimeRange(s.started_at, s.ended_at, s.duration_ms);
+        card.appendChild(el("div", "session-item-meta", `${timeRange} · ${formatDuration(s.duration_ms)} · ${srcLabel}${appPart}`));
 
         if (s.summary_preview) {
           card.appendChild(el("div", "session-item-preview", s.summary_preview));
@@ -765,6 +1001,7 @@
     state.pendingDeleteSessionTitle = "";
     state.sessionEditReqSeq += 1;
     state.speakerRenameReqSeq += 1;
+    state.transcriptStartedAt = "";
     state.transcriptEntries = [];
     state.highlightTranscriptMs = hasFromMs ? Math.max(0, Number(options.fromMs) || 0) : null;
     state.highlightTranscriptSeq = hasFromSeq ? options.fromSeq : null;
@@ -840,14 +1077,30 @@
         backupOrdinal += 1;
         cumulativeBackupMs = offsetMs + durationMs;
       }
+      const sourceOffsetMs = Number.isFinite(a.source_offset_ms) && a.source_offset_ms > 0 ? a.source_offset_ms : 0;
+      const sourceEndMs = Number.isFinite(a.source_end_ms) && a.source_end_ms > 0 ? a.source_end_ms : 0;
       return {
         ...a,
         isPrimary,
         offsetMs,
         durationMs,
+        sourceOffsetMs,
+        sourceEndMs,
         ordinal: isPrimary ? primaryOrdinal : backupOrdinal,
       };
     });
+  }
+
+  function formatAssetSliceText(asset) {
+    if (!asset) return "";
+    const startMs = asset.sourceOffsetMs || 0;
+    const endMs = asset.sourceEndMs || 0;
+    if (startMs <= 0 && endMs <= 0) return "";
+    const resolvedEndMs = endMs > startMs ? endMs : (asset.durationMs > 0 ? startMs + asset.durationMs : 0);
+    if (resolvedEndMs > 0) {
+      return `原始文件切片 ${formatTimestampMs(startMs)}–${formatTimestampMs(resolvedEndMs)}`;
+    }
+    return `原始文件切片 ${formatTimestampMs(startMs)}+`;
   }
 
   function formatAssetRangeText(asset) {
@@ -876,6 +1129,16 @@
     $("session-detail-content").classList.remove("hidden");
 
     $("detail-title").textContent = detail.title || detail.session_id;
+    const kindEl = $("detail-kind");
+    if (kindEl) {
+      if (detail.kind) {
+        kindEl.textContent = KIND_LABELS[detail.kind] || detail.kind;
+        kindEl.className = kindBadgeClass(detail.kind);
+      } else {
+        kindEl.textContent = "";
+        kindEl.className = "badge hidden";
+      }
+    }
     const statusEl = $("detail-status");
     statusEl.textContent = STATUS_LABELS[detail.status] || detail.status;
     statusEl.className = statusBadgeClass(detail.status);
@@ -884,7 +1147,7 @@
     metaRow.replaceChildren();
     const metaItems = [
       `ID: ${detail.session_id}`,
-      `时间: ${formatDateTime(detail.started_at)}`,
+      `时间: ${formatDetailTimeRange(detail.started_at, detail.ended_at, detail.duration_ms)}`,
       `时长: ${formatDuration(detail.duration_ms)}`,
       `来源: ${SOURCE_TYPE_LABELS[detail.source_type] || detail.source_type || "—"}`,
     ];
@@ -936,13 +1199,13 @@
       bindAudioAsset(detail.session_id, assets[0]);
     }
 
-    $("detail-summary").textContent = detail.summary || "暂无 AI 纪要";
+    $("detail-summary").textContent = detail.summary || "暂无 AI 摘要";
 
     const conclusionsEl = $("detail-conclusions");
     conclusionsEl.replaceChildren();
     const conclusions = Array.isArray(detail.key_conclusions) ? detail.key_conclusions : [];
     if (conclusions.length === 0) {
-      conclusionsEl.appendChild(el("li", "muted", "暂无关键结论"));
+      conclusionsEl.appendChild(el("li", "muted", "暂无关键要点"));
     } else {
       for (const c of conclusions) {
         conclusionsEl.appendChild(el("li", "", c));
@@ -1072,6 +1335,10 @@
     $("detail-delete-confirm").classList.add("hidden");
     $("detail-edit-save-btn").disabled = false;
     $("detail-edit-title-input").value = detail.title || "";
+    const kindInput = $("detail-edit-kind-input");
+    if (kindInput) {
+      kindInput.value = normalizeKind(detail.kind) || "meeting";
+    }
     $("detail-edit-tags-input").value = Array.isArray(detail.tags) ? detail.tags.join(", ") : "";
     $("detail-edit-form").classList.remove("hidden");
     $("detail-edit-title-input").focus();
@@ -1099,8 +1366,9 @@
     evt.preventDefault();
     const detail = state.selectedSessionDetail;
     if (!detail || !state.token || detail.session_id !== state.selectedSessionId) return;
+    const origTitle = (detail.title || "").trim();
     const title = $("detail-edit-title-input").value.trim();
-    if (!title) {
+    if (origTitle !== "" && title === "") {
       showAlert("会话标题不能为空。");
       return;
     }
@@ -1108,6 +1376,8 @@
       .split(/[,，]/)
       .map((t) => t.trim())
       .filter(Boolean);
+    const kindInput = $("detail-edit-kind-input");
+    const kind = kindInput ? normalizeKind(kindInput.value.trim()) : "";
 
     const targetSessionId = detail.session_id;
     const seq = ++state.sessionEditReqSeq;
@@ -1115,36 +1385,60 @@
     saveBtn.disabled = true;
     showAlert("");
     try {
+      const payload = { tags };
+      if (title !== "") payload.title = title;
+      if (kind) payload.kind = kind;
       const updated = await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSessionId)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title, tags }),
+        body: JSON.stringify(payload),
       });
       if (!state.token) return;
+      const resolvedKind = updated.kind || kind || detail.kind || "";
+      const kindChanged = updated.kind !== detail.kind;
       state.sessions = state.sessions.map((s) =>
-        s.session_id === targetSessionId ? { ...s, title: updated.title, tags: updated.tags } : s
+        s.session_id === targetSessionId ? { ...s, title: updated.title, tags: updated.tags, kind: resolvedKind } : s
       );
       state.searchResults = state.searchResults.map((hit) =>
-        hit.session_id === targetSessionId ? { ...hit, title: updated.title } : hit
+        hit.session_id === targetSessionId ? { ...hit, title: updated.title, kind: resolvedKind } : hit
       );
       renderSessionList();
       if (seq !== state.sessionEditReqSeq || state.selectedSessionId !== targetSessionId) {
+        if (kindChanged) {
+          await runSessionQuery();
+        }
         return;
       }
       const existingAssets =
         (state.selectedSessionDetail && state.selectedSessionDetail.session_id === targetSessionId
           ? state.selectedSessionDetail.audio_assets
           : detail.audio_assets) || [];
-      const merged = { ...updated, audio_assets: existingAssets };
+      const merged = { ...updated, kind: resolvedKind, audio_assets: existingAssets };
       state.selectedSessionDetail = merged;
       $("detail-title").textContent = merged.title || merged.session_id;
+      const kindEl = $("detail-kind");
+      if (kindEl) {
+        if (merged.kind) {
+          kindEl.textContent = KIND_LABELS[merged.kind] || merged.kind;
+          kindEl.className = kindBadgeClass(merged.kind);
+        } else {
+          kindEl.textContent = "";
+          kindEl.className = "badge hidden";
+        }
+      }
       const tagsEl = $("detail-tags");
       tagsEl.replaceChildren();
       for (const t of merged.tags || []) {
         tagsEl.appendChild(el("span", "tag-pill tag-static", `#${t}`));
       }
       $("detail-edit-form").classList.add("hidden");
-      showAlert("会话标题与标签已更新。", "success");
+      if (kindChanged) {
+        await runSessionQuery();
+        if (seq !== state.sessionEditReqSeq || !state.token) return;
+      }
+      if ($("global-alert").classList.contains("hidden")) {
+        showAlert("会话信息已更新。", "success");
+      }
     } catch (err) {
       if (seq !== state.sessionEditReqSeq || !state.token || state.selectedSessionId !== targetSessionId) {
         return;
@@ -1192,6 +1486,7 @@
         state.selectedSessionId = "";
         state.selectedSessionDetail = null;
         state.pendingSessionTarget = null;
+        state.transcriptStartedAt = "";
         state.transcriptEntries = [];
         state.highlightTranscriptMs = null;
         state.highlightTranscriptSeq = null;
@@ -1216,7 +1511,15 @@
 
   function bindAudioAsset(sessionId, asset, options = {}) {
     if (!options.keepPendingSeek) {
-      state.pendingSeek = null;
+      if (asset.sourceOffsetMs > 0) {
+        state.pendingSeek = {
+          assetId: asset.asset_id,
+          sec: asset.sourceOffsetMs / 1000,
+          autoplay: false,
+        };
+      } else {
+        state.pendingSeek = null;
+      }
     }
     state.selectedAssetId = asset.asset_id;
     state.audioRetriedSrc = "";
@@ -1231,11 +1534,13 @@
       ? (primaryCount > 1 ? `主轨 #${asset.ordinal} (${formatAssetRangeText(asset)})` : "主轨")
       : "备轨";
     const layoutText = CHANNEL_LAYOUT_LABELS[asset.channel_layout] || asset.channel_layout || "";
+    const sliceText = formatAssetSliceText(asset);
     const parts = [
       roleLabel,
       layoutText,
       asset.codec ? asset.codec.toUpperCase() : "",
       formatBytes(asset.byte_size),
+      sliceText,
     ].filter(Boolean);
     assetInfo.textContent = parts.join(" · ");
     audioEl.src = `/api/v1/sessions/${encodeURIComponent(sessionId)}/audio?asset_id=${encodeURIComponent(asset.asset_id)}`;
@@ -1409,6 +1714,7 @@
     }
 
     const highlightIdx = findHighlightedEntryIndex(entries, state.highlightTranscriptMs, state.highlightTranscriptSeq);
+    const baseStartedAt = state.transcriptStartedAt || (state.selectedSessionDetail && state.selectedSessionDetail.started_at) || "";
     let highlightNode = null;
 
     entries.forEach((entry, idx) => {
@@ -1417,9 +1723,12 @@
       if (isHighlighted) {
         highlightNode = row;
       }
-      const tsBtn = el("button", "ts-btn", formatTimestampMs(entry.start_ms));
+      const relOffsetText = formatTimestampMs(entry.start_ms);
+      const wallDate = computeWallClockDate(entry.start_at, baseStartedAt, entry.start_ms);
+      const tsLabel = wallDate ? formatWallClockHHMMSS(wallDate) : relOffsetText;
+      const tsBtn = el("button", "ts-btn", tsLabel);
       tsBtn.type = "button";
-      tsBtn.title = "点击跳转原声播放";
+      tsBtn.title = `点击跳转原声播放 (片段偏移 ${relOffsetText})`;
       tsBtn.addEventListener("click", () => seekAudioToMs(entry.start_ms));
 
       const body = el("div");
@@ -1486,6 +1795,7 @@
       if (seq !== state.transcriptReqSeq || !state.token || state.selectedSessionId !== sessionId) return;
       state.transcriptPage = data.page || 1;
       state.transcriptTotalPages = data.total_pages || 0;
+      state.transcriptStartedAt = (data && data.started_at) || "";
       state.transcriptEntries = Array.isArray(data.entries) ? data.entries : [];
 
       $("transcript-page-info").textContent = state.transcriptTotalPages > 0
@@ -1544,19 +1854,20 @@
     if (!targetChunk) return;
 
     const ms = Math.max(0, Number(sessionMs) || 0);
-    const relSec = Math.max(0, (ms - targetChunk.offsetMs) / 1000);
+    const relMs = Math.max(0, ms - targetChunk.offsetMs);
+    const targetFileSec = Math.max(0, ((targetChunk.sourceOffsetMs || 0) + relMs) / 1000);
     const needSwitch = state.selectedAssetId !== targetChunk.asset_id || !audioEl.getAttribute("src");
     if (needSwitch) {
-      state.pendingSeek = { assetId: targetChunk.asset_id, sec: relSec, autoplay: true };
+      state.pendingSeek = { assetId: targetChunk.asset_id, sec: targetFileSec, autoplay: true };
       bindAudioAsset(detail.session_id, targetChunk, { keepPendingSeek: true });
       return;
     }
 
     if (audioEl.readyState >= 1) {
       state.pendingSeek = null;
-      applyAudioSeekNow(audioEl, relSec, true);
+      applyAudioSeekNow(audioEl, targetFileSec, true);
     } else {
-      state.pendingSeek = { assetId: targetChunk.asset_id, sec: relSec, autoplay: true };
+      state.pendingSeek = { assetId: targetChunk.asset_id, sec: targetFileSec, autoplay: true };
       if (audioEl.networkState !== HTMLMediaElement.NETWORK_LOADING) {
         audioEl.load();
       }
@@ -1832,7 +2143,7 @@
     const table = el("table", "data-table");
     const thead = el("thead");
     const headRow = el("tr");
-    for (const label of ["任务 ID", "会话", "状态", "阶段", "尝试次数", "更新时间", "错误信息", "操作"]) {
+    for (const label of ["任务 ID", "类型", "关联对象", "状态", "阶段", "尝试次数", "更新时间", "错误信息", "操作"]) {
       headRow.appendChild(el("th", "", label));
     }
     thead.appendChild(headRow);
@@ -1844,12 +2155,29 @@
       const idCell = el("td", "mono-cell", job.job_id);
       tr.appendChild(idCell);
 
-      const sessCell = el("td");
-      const sessBtn = el("button", "link-btn mono-cell", job.session_id);
-      sessBtn.type = "button";
-      sessBtn.addEventListener("click", () => jumpToSession(job.session_id));
-      sessCell.appendChild(sessBtn);
-      tr.appendChild(sessCell);
+      const jobType = job.job_type || "transcribe";
+      const typeCell = el("td");
+      typeCell.appendChild(el(
+        "span",
+        jobType === "slice" ? "badge badge-kind-voice-note" : "badge badge-muted",
+        JOB_TYPE_LABELS[jobType] || jobType
+      ));
+      tr.appendChild(typeCell);
+
+      const targetCell = el("td");
+      if (job.session_id) {
+        const sessBtn = el("button", "link-btn mono-cell", job.session_id);
+        sessBtn.type = "button";
+        sessBtn.addEventListener("click", () => jumpToSession(job.session_id));
+        targetCell.appendChild(sessBtn);
+      } else if (job.raw_recording_id) {
+        const rawEl = el("span", "mono-cell muted", job.raw_recording_id);
+        rawEl.title = `原始录音 ID: ${job.raw_recording_id}`;
+        targetCell.appendChild(rawEl);
+      } else {
+        targetCell.appendChild(el("span", "muted", "-"));
+      }
+      tr.appendChild(targetCell);
 
       const statusCell = el("td");
       statusCell.appendChild(el("span", statusBadgeClass(job.status), STATUS_LABELS[job.status] || job.status));
@@ -2519,11 +2847,15 @@
       }
 
       const jobStatus = (res && (res.job_status || res.status)) || "";
+      const isRawUpload = Boolean(res && (res.role === "raw" || (!res.session_id && res.raw_recording_id)));
       let progressMsg = "上传完成";
       let headingMsg = "上传成功，已入库：";
       if (res && res.deduplicated) {
         progressMsg = "已命中去重（文件此前已入库）";
         headingMsg = "文件已存在（SHA-256 幂等去重）：";
+      } else if (isRawUpload) {
+        progressMsg = "上传成功，已进入 VAD 切段队列";
+        headingMsg = "上传成功，已作为原始连续录音入库并排队切段：";
       } else if (res && res.role === "backup") {
         progressMsg = "上传成功，已作为备轨并入现有会话";
         headingMsg = "上传成功，已作为备轨并入现有会话（未重复创建转写任务）：";
@@ -2536,13 +2868,26 @@
       resultEl.replaceChildren();
       resultEl.appendChild(el("div", "", headingMsg));
       const infoList = el("div", "meta-row");
-      const sessBtn = el("button", "link-btn", `会话 ID: ${res.session_id}`);
-      sessBtn.type = "button";
-      sessBtn.addEventListener("click", () => jumpToSession(res.session_id));
-      infoList.appendChild(sessBtn);
-      infoList.appendChild(el("span", "", `角色: ${res.role === "backup" ? "备轨 (backup)" : "主轨 (primary)"}`));
-      infoList.appendChild(el("span", "", `任务 ID: ${res.job_id || "无"}`));
-      infoList.appendChild(el("span", "", `状态: ${STATUS_LABELS[jobStatus] || jobStatus || (res.role === "backup" ? "已归档" : "—")}`));
+      if (isRawUpload) {
+        infoList.appendChild(el("span", "", `原始录音 ID: ${res.raw_recording_id || res.asset_id || "—"}`));
+        infoList.appendChild(el("span", "", "角色: 原始连续录音 (待 VAD 切段)"));
+        infoList.appendChild(el("span", "", `任务 ID: ${res.job_id || "—"}`));
+        infoList.appendChild(el("span", "", `状态: ${STATUS_LABELS[jobStatus] || jobStatus || "排队中"}`));
+        const opsBtn = el("button", "link-btn", "查看任务队列 →");
+        opsBtn.type = "button";
+        opsBtn.addEventListener("click", () => switchTab("ops"));
+        infoList.appendChild(opsBtn);
+      } else {
+        if (res && res.session_id) {
+          const sessBtn = el("button", "link-btn", `会话 ID: ${res.session_id}`);
+          sessBtn.type = "button";
+          sessBtn.addEventListener("click", () => jumpToSession(res.session_id));
+          infoList.appendChild(sessBtn);
+        }
+        infoList.appendChild(el("span", "", `角色: ${res && res.role === "backup" ? "备轨 (backup)" : "主轨 (primary)"}`));
+        infoList.appendChild(el("span", "", `任务 ID: ${(res && res.job_id) || "无"}`));
+        infoList.appendChild(el("span", "", `状态: ${STATUS_LABELS[jobStatus] || jobStatus || (res && res.role === "backup" ? "已归档" : "—")}`));
+      }
       resultEl.appendChild(infoList);
       resultEl.classList.remove("hidden");
 
@@ -2598,15 +2943,54 @@
         loadSessions(false);
       }
     });
+    $("filter-kind").addEventListener("change", () => {
+      updateNoiseFoldBar();
+      runSessionQuery();
+    });
+    $("filter-date").addEventListener("change", () => {
+      updateTimelineControlsUI();
+      runSessionQuery();
+    });
+    $("timeline-all-btn").addEventListener("click", () => {
+      $("filter-date").value = "";
+      updateTimelineControlsUI();
+      runSessionQuery();
+    });
+    $("timeline-prev-btn").addEventListener("click", () => {
+      $("filter-date").value = shiftLocalDateISO($("filter-date").value, -1);
+      updateTimelineControlsUI();
+      runSessionQuery();
+    });
+    $("timeline-today-btn").addEventListener("click", () => {
+      $("filter-date").value = formatLocalDateISO(new Date());
+      updateTimelineControlsUI();
+      runSessionQuery();
+    });
+    $("timeline-next-btn").addEventListener("click", () => {
+      $("filter-date").value = shiftLocalDateISO($("filter-date").value, 1);
+      updateTimelineControlsUI();
+      runSessionQuery();
+    });
+    $("noise-fold-toggle").addEventListener("click", () => {
+      state.includeNoise = !state.includeNoise;
+      updateNoiseFoldBar();
+      runSessionQuery();
+    });
     $("filter-reset-btn").addEventListener("click", () => {
       $("filter-search").value = "";
+      $("filter-kind").value = "";
       $("filter-source-type").value = "";
       $("filter-source-app").value = "";
       $("filter-speaker").value = "";
       $("filter-tag").value = "";
+      $("filter-date").value = "";
+      state.includeNoise = false;
+      state.hiddenNoiseCount = 0;
       state.searchMode = false;
       state.searchQuery = "";
       state.searchResults = [];
+      updateTimelineControlsUI();
+      updateNoiseFoldBar();
       loadSessions(false);
     });
     $("sessions-load-more").addEventListener("click", () => loadSessions(true));
@@ -2632,6 +3016,18 @@
     });
 
     const audioEl = $("detail-audio");
+    const advanceNextPrimaryChunk = () => {
+      if (!state.selectedSessionId || !state.selectedAssetId) return false;
+      const primaries = state.selectedAudioAssets.filter((a) => a.isPrimary);
+      const idx = primaries.findIndex((a) => a.asset_id === state.selectedAssetId);
+      if (idx >= 0 && idx + 1 < primaries.length) {
+        const nextChunk = primaries[idx + 1];
+        state.pendingSeek = { assetId: nextChunk.asset_id, sec: (nextChunk.sourceOffsetMs || 0) / 1000, autoplay: true };
+        bindAudioAsset(state.selectedSessionId, nextChunk, { keepPendingSeek: true });
+        return true;
+      }
+      return false;
+    };
     audioEl.addEventListener("loadedmetadata", () => {
       state.audioRetriedSrc = "";
       const pending = state.pendingSeek;
@@ -2639,15 +3035,29 @@
       state.pendingSeek = null;
       applyAudioSeekNow(audioEl, pending.sec, pending.autoplay);
     });
-    audioEl.addEventListener("ended", () => {
-      if (!state.selectedSessionId || !state.selectedAssetId) return;
-      const primaries = state.selectedAudioAssets.filter((a) => a.isPrimary);
-      const idx = primaries.findIndex((a) => a.asset_id === state.selectedAssetId);
-      if (idx >= 0 && idx + 1 < primaries.length) {
-        const nextChunk = primaries[idx + 1];
-        state.pendingSeek = { assetId: nextChunk.asset_id, sec: 0, autoplay: true };
-        bindAudioAsset(state.selectedSessionId, nextChunk, { keepPendingSeek: true });
+    audioEl.addEventListener("play", () => {
+      if (!state.selectedAssetId) return;
+      const asset = state.selectedAudioAssets.find((a) => a.asset_id === state.selectedAssetId);
+      if (!asset || !(asset.sourceEndMs > 0 && asset.sourceEndMs > asset.sourceOffsetMs)) return;
+      const endSec = asset.sourceEndMs / 1000;
+      if (audioEl.currentTime >= endSec - 0.05) {
+        audioEl.currentTime = (asset.sourceOffsetMs || 0) / 1000;
       }
+    });
+    audioEl.addEventListener("timeupdate", () => {
+      if (!state.selectedAssetId || audioEl.paused) return;
+      const asset = state.selectedAudioAssets.find((a) => a.asset_id === state.selectedAssetId);
+      if (!asset || !(asset.sourceEndMs > 0 && asset.sourceEndMs > asset.sourceOffsetMs)) return;
+      const endSec = asset.sourceEndMs / 1000;
+      if (audioEl.currentTime >= endSec) {
+        audioEl.pause();
+        if (!advanceNextPrimaryChunk()) {
+          audioEl.currentTime = endSec;
+        }
+      }
+    });
+    audioEl.addEventListener("ended", () => {
+      advanceNextPrimaryChunk();
     });
     audioEl.addEventListener("error", async () => {
       const currentSrc = audioEl.getAttribute("src") || "";
@@ -2792,6 +3202,8 @@
 
   function init() {
     bindEvents();
+    updateTimelineControlsUI();
+    updateNoiseFoldBar();
     const saved = sessionStorage.getItem(TOKEN_STORAGE_KEY);
     if (saved) {
       connectWithToken(saved);

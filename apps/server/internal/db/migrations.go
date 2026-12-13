@@ -358,6 +358,88 @@ BEGIN
 END;
 `,
 	},
+	{
+		version: 9,
+		name:    "lifelog_vad_kind_timeline",
+		sql: `
+ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'meeting' CHECK (kind IN ('meeting', 'conversation', 'voice_note', 'media_or_noise'));
+ALTER TABLE sessions ADD COLUMN source_recording_id TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE audio_assets ADD COLUMN source_offset_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE audio_assets ADD COLUMN source_end_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE audio_assets ADD COLUMN speech_map_json TEXT NOT NULL DEFAULT '';
+ALTER TABLE audio_assets ADD COLUMN active_spans_json TEXT NOT NULL DEFAULT '';
+ALTER TABLE audio_assets ADD COLUMN raw_recording_id TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE pull_sync_items ADD COLUMN raw_recording_id TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_pull_sync_items_raw_recording_id ON pull_sync_items(raw_recording_id);
+
+CREATE TABLE IF NOT EXISTS raw_recordings (
+	id TEXT PRIMARY KEY,
+	sha256 TEXT NOT NULL UNIQUE,
+	storage_path TEXT NOT NULL,
+	byte_size INTEGER NOT NULL,
+	original_filename TEXT NOT NULL DEFAULT '',
+	source_type TEXT NOT NULL,
+	source_app TEXT NOT NULL DEFAULT '',
+	device_name TEXT NOT NULL DEFAULT '',
+	channel_layout TEXT NOT NULL,
+	sample_rate_hz INTEGER NOT NULL DEFAULT 0,
+	codec TEXT NOT NULL DEFAULT '',
+	started_at TEXT NOT NULL,
+	ended_at TEXT NOT NULL,
+	duration_ms INTEGER NOT NULL DEFAULT 0,
+	title_hint TEXT NOT NULL DEFAULT '',
+	tags_json TEXT NOT NULL DEFAULT '[]',
+	meta_json TEXT NOT NULL,
+	external_source TEXT NOT NULL DEFAULT '',
+	external_id TEXT NOT NULL DEFAULT '',
+	timestamp_trusted INTEGER NOT NULL DEFAULT 1,
+	status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'processing', 'done', 'failed')),
+	episode_count INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_raw_recordings_status ON raw_recordings(status);
+CREATE INDEX IF NOT EXISTS idx_raw_recordings_external ON raw_recordings(external_source, external_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_kind ON sessions(kind);
+CREATE INDEX IF NOT EXISTS idx_audio_assets_raw_recording_id ON audio_assets(raw_recording_id);
+
+CREATE TABLE jobs_v9 (
+	id TEXT PRIMARY KEY,
+	session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+	asset_id TEXT REFERENCES audio_assets(id) ON DELETE CASCADE,
+	raw_recording_id TEXT REFERENCES raw_recordings(id) ON DELETE CASCADE,
+	job_type TEXT NOT NULL,
+	status TEXT NOT NULL CHECK (status IN ('queued', 'processing', 'done', 'failed')),
+	stage TEXT NOT NULL DEFAULT '',
+	attempts INTEGER NOT NULL DEFAULT 0,
+	max_attempts INTEGER NOT NULL DEFAULT 3,
+	lease_until TEXT,
+	lease_token TEXT NOT NULL DEFAULT '',
+	last_error TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	CHECK ((job_type = 'slice' AND raw_recording_id IS NOT NULL) OR (job_type != 'slice' AND session_id IS NOT NULL AND asset_id IS NOT NULL))
+);
+
+INSERT INTO jobs_v9 (
+	id, session_id, asset_id, raw_recording_id, job_type, status, stage,
+	attempts, max_attempts, lease_until, lease_token, last_error, created_at, updated_at
+)
+SELECT id, session_id, asset_id, NULL, job_type, status, stage,
+       attempts, max_attempts, lease_until, lease_token, last_error, created_at, updated_at
+FROM jobs;
+
+DROP TABLE jobs;
+ALTER TABLE jobs_v9 RENAME TO jobs;
+
+CREATE INDEX IF NOT EXISTS idx_jobs_status_lease ON jobs(status, lease_until);
+CREATE INDEX IF NOT EXISTS idx_jobs_asset_id ON jobs(asset_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_raw_recording_id ON jobs(raw_recording_id);
+`,
+	},
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {

@@ -20,6 +20,7 @@ var errUnsafeArchivePath = errors.New("unsafe archive path")
 
 type UpdateSessionInput struct {
 	Title          *string
+	Kind           *string
 	Tags           *[]string
 	Summary        *string
 	KeyConclusions *[]string
@@ -43,6 +44,15 @@ func (s *Service) UpdateSession(ctx context.Context, sessionID string, in Update
 		}
 		setClauses = append(setClauses, "title = ?")
 		args = append(args, title)
+	}
+
+	if in.Kind != nil {
+		kind := strings.ToLower(strings.TrimSpace(*in.Kind))
+		if !db.IsValidSessionKind(kind) {
+			return SessionOverview{}, validationErrorf("invalid kind %q (expected meeting, conversation, voice_note, or media_or_noise)", *in.Kind)
+		}
+		setClauses = append(setClauses, "kind = ?")
+		args = append(args, kind)
 	}
 
 	if in.Tags != nil {
@@ -89,7 +99,7 @@ func (s *Service) UpdateSession(ctx context.Context, sessionID string, in Update
 	setClauses = append(setClauses, "updated_at = ?")
 	args = append(args, nowStr, sessionID)
 
-	touchesPipelineManagedFields := in.Summary != nil || in.KeyConclusions != nil
+	touchesPipelineManagedFields := in.Kind != nil || in.Summary != nil || in.KeyConclusions != nil
 	query := "UPDATE sessions SET " + strings.Join(setClauses, ", ") + " WHERE id = ?"
 	if err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		var exists int
@@ -111,7 +121,7 @@ func (s *Service) UpdateSession(ctx context.Context, sessionID string, in Update
 				return fmt.Errorf("check active jobs for session %s: %w", sessionID, err)
 			}
 			if hasActiveJob {
-				return fmt.Errorf("session %q has an active processing job; wait for processing to finish before editing summary or key conclusions: %w", sessionID, ErrConflict)
+				return fmt.Errorf("session %q has an active processing job; wait for processing to finish before editing kind, summary, or key conclusions: %w", sessionID, ErrConflict)
 			}
 		}
 
@@ -391,17 +401,18 @@ func validateArchiveSubPath(storagePath string) (string, error) {
 }
 
 type JobItem struct {
-	JobID       string `json:"job_id"`
-	SessionID   string `json:"session_id"`
-	AssetID     string `json:"asset_id"`
-	JobType     string `json:"job_type"`
-	Status      string `json:"status"`
-	Stage       string `json:"stage"`
-	Attempts    int    `json:"attempts"`
-	MaxAttempts int    `json:"max_attempts"`
-	LastError   string `json:"last_error,omitempty"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	JobID          string `json:"job_id"`
+	SessionID      string `json:"session_id"`
+	AssetID        string `json:"asset_id"`
+	RawRecordingID string `json:"raw_recording_id,omitempty"`
+	JobType        string `json:"job_type"`
+	Status         string `json:"status"`
+	Stage          string `json:"stage"`
+	Attempts       int    `json:"attempts"`
+	MaxAttempts    int    `json:"max_attempts"`
+	LastError      string `json:"last_error,omitempty"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
 }
 
 type ListJobsInput struct {
@@ -411,17 +422,18 @@ type ListJobsInput struct {
 
 func toJobItem(j db.Job) JobItem {
 	return JobItem{
-		JobID:       j.ID,
-		SessionID:   j.SessionID,
-		AssetID:     j.AssetID,
-		JobType:     j.JobType,
-		Status:      j.Status,
-		Stage:       j.Stage,
-		Attempts:    j.Attempts,
-		MaxAttempts: j.MaxAttempts,
-		LastError:   j.LastError,
-		CreatedAt:   j.CreatedAt,
-		UpdatedAt:   j.UpdatedAt,
+		JobID:          j.ID,
+		SessionID:      j.SessionID,
+		AssetID:        j.AssetID,
+		RawRecordingID: j.RawRecordingID,
+		JobType:        j.JobType,
+		Status:         j.Status,
+		Stage:          j.Stage,
+		Attempts:       j.Attempts,
+		MaxAttempts:    j.MaxAttempts,
+		LastError:      j.LastError,
+		CreatedAt:      j.CreatedAt,
+		UpdatedAt:      j.UpdatedAt,
 	}
 }
 

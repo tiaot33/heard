@@ -1082,7 +1082,7 @@ func TestPlaudPerfStreaming64MiBMemoryBudgetAndEmptyPollLatency(t *testing.T) {
 	}
 
 	var storedSize int64
-	if err := store.Reader().QueryRowContext(ctx, `SELECT byte_size FROM audio_assets WHERE external_id = 'rec-64m'`).Scan(&storedSize); err != nil {
+	if err := store.Reader().QueryRowContext(ctx, `SELECT byte_size FROM raw_recordings WHERE external_id = 'rec-64m'`).Scan(&storedSize); err != nil {
 		t.Fatalf("query stored byte_size: %v", err)
 	}
 	if storedSize != totalBytes {
@@ -2591,7 +2591,7 @@ func TestPlaudDeleteSessionThenListRecordingsFallbackAdvancesCursor(t *testing.T
 			if existing.Status == db.PullSyncItemStatusDeleted {
 				return true
 			}
-			intact, checkErr := ingestSvc.IsAssetArchiveIntact(checkCtx, existing.AssetID)
+			intact, checkErr := ingestSvc.IsPullSyncItemArchiveIntact(checkCtx, existing)
 			return checkErr == nil && intact
 		},
 		Now: func() time.Time { return now },

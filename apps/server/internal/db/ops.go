@@ -31,7 +31,8 @@ func (s *Store) ListJobs(ctx context.Context, status string, limit int) ([]Job, 
 		args   []any
 	)
 	sqlBuf.WriteString(`
-		SELECT id, session_id, asset_id, job_type, status, stage,
+		SELECT id, COALESCE(session_id, ''), COALESCE(asset_id, ''), COALESCE(raw_recording_id, ''),
+		       job_type, status, stage,
 		       attempts, max_attempts, lease_until, lease_token, last_error, created_at, updated_at
 		FROM jobs
 	`)
@@ -55,7 +56,8 @@ func (s *Store) ListJobs(ctx context.Context, status string, limit int) ([]Job, 
 			leaseUntil sql.NullString
 		)
 		if err := rows.Scan(
-			&j.ID, &j.SessionID, &j.AssetID, &j.JobType, &j.Status, &j.Stage,
+			&j.ID, &j.SessionID, &j.AssetID, &j.RawRecordingID,
+			&j.JobType, &j.Status, &j.Stage,
 			&j.Attempts, &j.MaxAttempts, &leaseUntil, &j.LeaseToken, &j.LastError, &j.CreatedAt, &j.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan job: %w", err)
@@ -84,12 +86,14 @@ func (s *Store) RetryFailedJob(ctx context.Context, jobID string, now time.Time)
 	var updated Job
 	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
 		var (
-			curStatus string
-			sessionID string
+			curStatus      string
+			sessionID      string
+			rawRecordingID string
+			jobType        string
 		)
 		err := tx.QueryRowContext(ctx, `
-			SELECT status, session_id FROM jobs WHERE id = ?
-		`, jobID).Scan(&curStatus, &sessionID)
+			SELECT status, COALESCE(session_id, ''), COALESCE(raw_recording_id, ''), job_type FROM jobs WHERE id = ?
+		`, jobID).Scan(&curStatus, &sessionID, &rawRecordingID, &jobType)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return sql.ErrNoRows
@@ -118,22 +122,34 @@ func (s *Store) RetryFailedJob(ctx context.Context, jobID string, now time.Time)
 			return fmt.Errorf("job %q: %w", jobID, ErrJobNotRetryable)
 		}
 
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE sessions
-			SET status = 'queued', updated_at = ?
-			WHERE id = ? AND status = 'failed'
-		`, nowStr, sessionID); err != nil {
-			return fmt.Errorf("requeue session %s: %w", sessionID, err)
+		if jobType == "slice" && rawRecordingID != "" {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE raw_recordings
+				SET status = 'queued', updated_at = ?
+				WHERE id = ? AND status = 'failed'
+			`, nowStr, rawRecordingID); err != nil {
+				return fmt.Errorf("requeue raw recording %s: %w", rawRecordingID, err)
+			}
+		} else if sessionID != "" {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE sessions
+				SET status = 'queued', updated_at = ?
+				WHERE id = ? AND status = 'failed'
+			`, nowStr, sessionID); err != nil {
+				return fmt.Errorf("requeue session %s: %w", sessionID, err)
+			}
 		}
 
 		var leaseUntil sql.NullString
 		if err := tx.QueryRowContext(ctx, `
-			SELECT id, session_id, asset_id, job_type, status, stage,
+			SELECT id, COALESCE(session_id, ''), COALESCE(asset_id, ''), COALESCE(raw_recording_id, ''),
+			       job_type, status, stage,
 			       attempts, max_attempts, lease_until, lease_token, last_error, created_at, updated_at
 			FROM jobs
 			WHERE id = ?
 		`, jobID).Scan(
-			&updated.ID, &updated.SessionID, &updated.AssetID, &updated.JobType, &updated.Status, &updated.Stage,
+			&updated.ID, &updated.SessionID, &updated.AssetID, &updated.RawRecordingID,
+			&updated.JobType, &updated.Status, &updated.Stage,
 			&updated.Attempts, &updated.MaxAttempts, &leaseUntil, &updated.LeaseToken, &updated.LastError, &updated.CreatedAt, &updated.UpdatedAt,
 		); err != nil {
 			return fmt.Errorf("reload retried job %s: %w", jobID, err)
@@ -178,6 +194,11 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, 
 			      WHERE other.storage_path = a.storage_path
 			        AND other.session_id != ?
 			  )
+			  AND NOT EXISTS (
+			      SELECT 1 FROM raw_recordings rr
+			      WHERE rr.storage_path = a.storage_path
+			        AND rr.status IN ('queued', 'processing')
+			  )
 		`, sessionID, sessionID)
 		if err != nil {
 			return fmt.Errorf("query exclusive archive paths for session %s: %w", sessionID, err)
@@ -198,20 +219,40 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, 
 			return fmt.Errorf("close archive paths rows: %w", err)
 		}
 
-		// Mark linked pull_sync_items as deleted before deleting audio_assets so
-		// future pullsync polls skip user-deleted recordings cleanly without
-		// resurrecting them or failing fallback list syncs.
+		rawRows, err := tx.QueryContext(ctx, `
+			SELECT DISTINCT raw_recording_id
+			FROM audio_assets
+			WHERE session_id = ? AND raw_recording_id != ''
+		`, sessionID)
+		if err != nil {
+			return fmt.Errorf("query linked raw recordings for session %s: %w", sessionID, err)
+		}
+		var linkedRawIDs []string
+		for rawRows.Next() {
+			var rid string
+			if err := rawRows.Scan(&rid); err != nil {
+				_ = rawRows.Close()
+				return fmt.Errorf("scan linked raw recording id: %w", err)
+			}
+			linkedRawIDs = append(linkedRawIDs, rid)
+		}
+		if err := rawRows.Err(); err != nil {
+			_ = rawRows.Close()
+			return fmt.Errorf("iterate linked raw recording ids: %w", err)
+		}
+		if err := rawRows.Close(); err != nil {
+			return fmt.Errorf("close linked raw recording rows: %w", err)
+		}
+
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE pull_sync_items
-			SET status = ?, asset_id = '', session_id = ''
+			SET status = ?, asset_id = '', session_id = '', raw_recording_id = ''
 			WHERE session_id = ?
 			   OR (asset_id != '' AND asset_id IN (SELECT id FROM audio_assets WHERE session_id = ?))
 		`, PullSyncItemStatusDeleted, sessionID, sessionID); err != nil {
 			return fmt.Errorf("mark pull_sync_items deleted for session %s: %w", sessionID, err)
 		}
 
-		// Delete child tables explicitly so AFTER DELETE triggers keep FTS5 and
-		// search_index_state versions consistent even when recursive_triggers is off.
 		for _, stmt := range []string{
 			`DELETE FROM transcript_segments WHERE session_id = ?`,
 			`DELETE FROM semantic_chunks WHERE session_id = ?`,
@@ -225,6 +266,46 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, 
 				return fmt.Errorf("delete session %s (%s): %w", sessionID, stmt, err)
 			}
 		}
+
+		for _, rid := range linkedRawIDs {
+			var (
+				rawSHA         string
+				rawStoragePath string
+				rawStatus      string
+			)
+			err := tx.QueryRowContext(ctx, `
+				SELECT sha256, storage_path, status FROM raw_recordings WHERE id = ?
+			`, rid).Scan(&rawSHA, &rawStoragePath, &rawStatus)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("load raw recording %s: %w", rid, err)
+			}
+			if rawStatus == "queued" || rawStatus == "processing" {
+				continue
+			}
+			var remaining int
+			if err := tx.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM audio_assets
+				WHERE raw_recording_id = ? OR (storage_path != '' AND storage_path = ?)
+			`, rid, rawStoragePath).Scan(&remaining); err != nil {
+				return fmt.Errorf("count remaining assets for raw recording %s: %w", rid, err)
+			}
+			if remaining > 0 {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE pull_sync_items
+				SET status = ?, asset_id = '', session_id = '', raw_recording_id = ''
+				WHERE raw_recording_id = ? OR asset_id = ? OR (sha256 != '' AND sha256 = ?)
+			`, PullSyncItemStatusDeleted, rid, rid, rawSHA); err != nil {
+				return fmt.Errorf("mark pull_sync_items deleted for raw recording %s: %w", rid, err)
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM raw_recordings WHERE id = ?`, rid); err != nil {
+				return fmt.Errorf("delete orphaned raw recording %s: %w", rid, err)
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -234,10 +315,11 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, 
 }
 
 // RemoveUnreferencedArchivePath acquires SQLite's immediate write lock, verifies
-// that no audio_assets row currently references storagePath, and runs removeFn
-// while still holding the write lock so a concurrent ingest cannot re-create the
-// file between the check and unlink. Uses a detached short timeout context so an
-// async caller disconnect cannot roll back the lock tx while removeFn is running.
+// that no audio_assets or raw_recordings row currently references storagePath,
+// and runs removeFn while still holding the write lock so a concurrent ingest
+// cannot re-create the file between the check and unlink. Uses a detached short
+// timeout context so an async caller disconnect cannot roll back the lock tx
+// while removeFn is running.
 func (s *Store) RemoveUnreferencedArchivePath(ctx context.Context, storagePath string, removeFn func() (bool, error)) (bool, error) {
 	txCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
@@ -246,8 +328,9 @@ func (s *Store) RemoveUnreferencedArchivePath(ctx context.Context, storagePath s
 	err := s.WriteTx(txCtx, func(tx *sql.Tx) error {
 		var refCount int
 		if err := tx.QueryRowContext(txCtx, `
-			SELECT COUNT(*) FROM audio_assets WHERE storage_path = ?
-		`, storagePath).Scan(&refCount); err != nil {
+			SELECT (SELECT COUNT(*) FROM audio_assets WHERE storage_path = ?)
+			     + (SELECT COUNT(*) FROM raw_recordings WHERE storage_path = ?)
+		`, storagePath, storagePath).Scan(&refCount); err != nil {
 			return fmt.Errorf("count archive references for %q: %w", storagePath, err)
 		}
 		if refCount > 0 {

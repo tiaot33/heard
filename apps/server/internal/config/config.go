@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -26,6 +27,16 @@ const (
 	DefaultPipelinePollInterval      = 2 * time.Second
 	DefaultFFmpegBin                 = "ffmpeg"
 	DefaultCorrectionMaxWindowTokens = 32000
+	DefaultVADMode                   = "auto"
+	DefaultVADMinDuration            = 20 * time.Minute
+	DefaultVADSileroThreshold        = 0.5
+	DefaultVADMinGap                 = 3 * time.Minute
+	DefaultVADMaxEpisodeDuration     = 45 * time.Minute
+	DefaultVADTrimSilenceGap         = 20 * time.Second
+	DefaultVADMinSpeechDuration      = 2 * time.Second
+	DefaultVADPadding                = 500 * time.Millisecond
+	DefaultVADFFmpegNoiseDB          = -35.0
+	DefaultShortEpisodeMaxDuration   = 60 * time.Second
 	DefaultPlaudAPIBaseURL           = "https://platform.plaud.ai/developer/api"
 	DefaultPlaudPollInterval         = 5 * time.Minute
 	DefaultPlaudMaxFileBytes         = int64(512 << 20)
@@ -66,6 +77,19 @@ type Config struct {
 	PipelineLeaseTTL          time.Duration
 	PipelinePollInterval      time.Duration
 	FFmpegBin                 string
+	ShortEpisodeMaxDuration   time.Duration
+
+	VADMode               string
+	VADMinDuration        time.Duration
+	VADSileroBin          string
+	VADSileroModel        string
+	VADSileroThreshold    float64
+	VADMinGap             time.Duration
+	VADMaxEpisodeDuration time.Duration
+	VADTrimSilenceGap     time.Duration
+	VADMinSpeechDuration  time.Duration
+	VADPadding            time.Duration
+	VADFFmpegNoiseDB      float64
 
 	PlaudEnabled            bool
 	PlaudAPIBaseURL         string
@@ -104,6 +128,10 @@ func (c Config) DefaultPlaudTokenFile() string {
 func (c Config) PipelineEnabled() bool {
 	p := strings.ToLower(strings.TrimSpace(c.ASRProvider))
 	return p != "" && p != "disabled"
+}
+
+func (c Config) VADEnabled() bool {
+	return strings.ToLower(strings.TrimSpace(c.VADMode)) != "disabled"
 }
 
 func (c Config) EmbeddingEnabled() bool {
@@ -226,6 +254,44 @@ func (c Config) Validate() error {
 	}
 	if strings.TrimSpace(c.FFmpegBin) == "" {
 		errs = append(errs, errors.New("HEARD_FFMPEG_BIN must not be empty"))
+	}
+	if c.ShortEpisodeMaxDuration < 0 {
+		errs = append(errs, errors.New("HEARD_SHORT_EPISODE_MAX_DURATION must be >= 0"))
+	}
+
+	vadMode := strings.ToLower(strings.TrimSpace(c.VADMode))
+	switch vadMode {
+	case "auto", "ffmpeg", "disabled":
+	case "silero":
+		if strings.TrimSpace(c.VADSileroBin) == "" {
+			errs = append(errs, errors.New("HEARD_VAD_SILERO_BIN is required when HEARD_VAD_MODE is silero"))
+		}
+	default:
+		errs = append(errs, fmt.Errorf("unsupported HEARD_VAD_MODE %q (expected auto, silero, ffmpeg, or disabled)", c.VADMode))
+	}
+	if c.VADMinDuration <= 0 {
+		errs = append(errs, errors.New("HEARD_VAD_MIN_DURATION must be positive"))
+	}
+	if math.IsNaN(c.VADSileroThreshold) || math.IsInf(c.VADSileroThreshold, 0) || c.VADSileroThreshold <= 0 || c.VADSileroThreshold >= 1 {
+		errs = append(errs, errors.New("HEARD_VAD_SILERO_THRESHOLD must be strictly between 0 and 1"))
+	}
+	if c.VADMinGap <= 0 {
+		errs = append(errs, errors.New("HEARD_VAD_MIN_GAP must be positive"))
+	}
+	if c.VADMaxEpisodeDuration <= 0 {
+		errs = append(errs, errors.New("HEARD_VAD_MAX_EPISODE_DURATION must be positive"))
+	}
+	if c.VADTrimSilenceGap < 0 {
+		errs = append(errs, errors.New("HEARD_VAD_TRIM_SILENCE_GAP must be >= 0"))
+	}
+	if c.VADMinSpeechDuration < 0 {
+		errs = append(errs, errors.New("HEARD_VAD_MIN_SPEECH_DURATION must be >= 0"))
+	}
+	if c.VADPadding < 0 {
+		errs = append(errs, errors.New("HEARD_VAD_PADDING must be >= 0"))
+	}
+	if math.IsNaN(c.VADFFmpegNoiseDB) || math.IsInf(c.VADFFmpegNoiseDB, 0) || c.VADFFmpegNoiseDB < -90 || c.VADFFmpegNoiseDB > -5 {
+		errs = append(errs, errors.New("HEARD_VAD_FFMPEG_NOISE_DB must be between -90 and -5"))
 	}
 
 	if c.PlaudPollInterval <= 0 {
@@ -381,6 +447,16 @@ func defaultConfig() Config {
 		PipelineLeaseTTL:          DefaultPipelineLeaseTTL,
 		PipelinePollInterval:      DefaultPipelinePollInterval,
 		FFmpegBin:                 DefaultFFmpegBin,
+		ShortEpisodeMaxDuration:   DefaultShortEpisodeMaxDuration,
+		VADMode:                   DefaultVADMode,
+		VADMinDuration:            DefaultVADMinDuration,
+		VADSileroThreshold:        DefaultVADSileroThreshold,
+		VADMinGap:                 DefaultVADMinGap,
+		VADMaxEpisodeDuration:     DefaultVADMaxEpisodeDuration,
+		VADTrimSilenceGap:         DefaultVADTrimSilenceGap,
+		VADMinSpeechDuration:      DefaultVADMinSpeechDuration,
+		VADPadding:                DefaultVADPadding,
+		VADFFmpegNoiseDB:          DefaultVADFFmpegNoiseDB,
 		PlaudAPIBaseURL:           DefaultPlaudAPIBaseURL,
 		PlaudPollInterval:         DefaultPlaudPollInterval,
 		PlaudMaxFileBytes:         DefaultPlaudMaxFileBytes,
@@ -555,6 +631,16 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 		}
 		return nil
 	}
+	applyEnvFloat64 := func(key string, dst *float64) error {
+		if v, ok := lookupNonEmptyEnv(lookupEnv, key); ok {
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil {
+				return fmt.Errorf("invalid %s %q: %w", key, v, err)
+			}
+			*dst = f
+		}
+		return nil
+	}
 
 	applyEnvString("HEARD_LISTEN_ADDR", &cfg.ListenAddr)
 	applyEnvString("HEARD_DATA_DIR", &cfg.DataDir)
@@ -597,6 +683,37 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 		return err
 	}
 	applyEnvString("HEARD_FFMPEG_BIN", &cfg.FFmpegBin)
+	if err := applyEnvDuration("HEARD_SHORT_EPISODE_MAX_DURATION", &cfg.ShortEpisodeMaxDuration); err != nil {
+		return err
+	}
+
+	applyEnvString("HEARD_VAD_MODE", &cfg.VADMode)
+	if err := applyEnvDuration("HEARD_VAD_MIN_DURATION", &cfg.VADMinDuration); err != nil {
+		return err
+	}
+	applyEnvString("HEARD_VAD_SILERO_BIN", &cfg.VADSileroBin)
+	applyEnvString("HEARD_VAD_SILERO_MODEL", &cfg.VADSileroModel)
+	if err := applyEnvFloat64("HEARD_VAD_SILERO_THRESHOLD", &cfg.VADSileroThreshold); err != nil {
+		return err
+	}
+	if err := applyEnvDuration("HEARD_VAD_MIN_GAP", &cfg.VADMinGap); err != nil {
+		return err
+	}
+	if err := applyEnvDuration("HEARD_VAD_MAX_EPISODE_DURATION", &cfg.VADMaxEpisodeDuration); err != nil {
+		return err
+	}
+	if err := applyEnvDuration("HEARD_VAD_TRIM_SILENCE_GAP", &cfg.VADTrimSilenceGap); err != nil {
+		return err
+	}
+	if err := applyEnvDuration("HEARD_VAD_MIN_SPEECH_DURATION", &cfg.VADMinSpeechDuration); err != nil {
+		return err
+	}
+	if err := applyEnvDuration("HEARD_VAD_PADDING", &cfg.VADPadding); err != nil {
+		return err
+	}
+	if err := applyEnvFloat64("HEARD_VAD_FFMPEG_NOISE_DB", &cfg.VADFFmpegNoiseDB); err != nil {
+		return err
+	}
 
 	if err := applyEnvBool("HEARD_PLAUD_ENABLED", &cfg.PlaudEnabled); err != nil {
 		return err
@@ -689,6 +806,30 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, visited map[string]bool) {
 			cfg.PipelinePollInterval = flagCfg.PipelinePollInterval
 		case "ffmpeg-bin":
 			cfg.FFmpegBin = flagCfg.FFmpegBin
+		case "short-episode-max-duration":
+			cfg.ShortEpisodeMaxDuration = flagCfg.ShortEpisodeMaxDuration
+		case "vad-mode":
+			cfg.VADMode = flagCfg.VADMode
+		case "vad-min-duration":
+			cfg.VADMinDuration = flagCfg.VADMinDuration
+		case "vad-silero-bin":
+			cfg.VADSileroBin = flagCfg.VADSileroBin
+		case "vad-silero-model":
+			cfg.VADSileroModel = flagCfg.VADSileroModel
+		case "vad-silero-threshold":
+			cfg.VADSileroThreshold = flagCfg.VADSileroThreshold
+		case "vad-min-gap":
+			cfg.VADMinGap = flagCfg.VADMinGap
+		case "vad-max-episode-duration":
+			cfg.VADMaxEpisodeDuration = flagCfg.VADMaxEpisodeDuration
+		case "vad-trim-silence-gap":
+			cfg.VADTrimSilenceGap = flagCfg.VADTrimSilenceGap
+		case "vad-min-speech-duration":
+			cfg.VADMinSpeechDuration = flagCfg.VADMinSpeechDuration
+		case "vad-padding":
+			cfg.VADPadding = flagCfg.VADPadding
+		case "vad-ffmpeg-noise-db":
+			cfg.VADFFmpegNoiseDB = flagCfg.VADFFmpegNoiseDB
 		case "plaud-enabled":
 			cfg.PlaudEnabled = flagCfg.PlaudEnabled
 		case "plaud-api-base":
@@ -745,6 +886,9 @@ func normalizeConfig(cfg *Config) {
 	cfg.CorrectionAPIKey = strings.TrimSpace(cfg.CorrectionAPIKey)
 	cfg.CorrectionModel = strings.TrimSpace(cfg.CorrectionModel)
 	cfg.FFmpegBin = strings.TrimSpace(cfg.FFmpegBin)
+	cfg.VADMode = strings.ToLower(strings.TrimSpace(cfg.VADMode))
+	cfg.VADSileroBin = strings.TrimSpace(cfg.VADSileroBin)
+	cfg.VADSileroModel = strings.TrimSpace(cfg.VADSileroModel)
 	cfg.PlaudAPIBaseURL = strings.TrimSpace(cfg.PlaudAPIBaseURL)
 	cfg.PlaudReadAPIBaseURL = strings.TrimSpace(cfg.PlaudReadAPIBaseURL)
 	cfg.PlaudRefreshURL = strings.TrimSpace(cfg.PlaudRefreshURL)
@@ -804,6 +948,18 @@ func bindFlags(fs *flag.FlagSet, cfg *Config, configPath *string) {
 	fs.DurationVar(&cfg.PipelineLeaseTTL, "pipeline-lease-ttl", cfg.PipelineLeaseTTL, "Lease TTL for claimed pipeline jobs")
 	fs.DurationVar(&cfg.PipelinePollInterval, "pipeline-poll-interval", cfg.PipelinePollInterval, "Pipeline job polling interval")
 	fs.StringVar(&cfg.FFmpegBin, "ffmpeg-bin", cfg.FFmpegBin, "Path to ffmpeg binary")
+	fs.DurationVar(&cfg.ShortEpisodeMaxDuration, "short-episode-max-duration", cfg.ShortEpisodeMaxDuration, "Maximum duration for lightweight short-episode summary without LLM (0 disables)")
+	fs.StringVar(&cfg.VADMode, "vad-mode", cfg.VADMode, "Continuous audio VAD backend (auto, silero, ffmpeg, disabled)")
+	fs.DurationVar(&cfg.VADMinDuration, "vad-min-duration", cfg.VADMinDuration, "Minimum mono recording duration to route through VAD slicing")
+	fs.StringVar(&cfg.VADSileroBin, "vad-silero-bin", cfg.VADSileroBin, "Path to Silero VAD CLI binary")
+	fs.StringVar(&cfg.VADSileroModel, "vad-silero-model", cfg.VADSileroModel, "Optional path to Silero VAD ONNX model file")
+	fs.Float64Var(&cfg.VADSileroThreshold, "vad-silero-threshold", cfg.VADSileroThreshold, "Silero VAD speech probability threshold (0..1)")
+	fs.DurationVar(&cfg.VADMinGap, "vad-min-gap", cfg.VADMinGap, "Minimum silence gap to split continuous audio into distinct episodes")
+	fs.DurationVar(&cfg.VADMaxEpisodeDuration, "vad-max-episode-duration", cfg.VADMaxEpisodeDuration, "Maximum duration of a single sliced episode")
+	fs.DurationVar(&cfg.VADTrimSilenceGap, "vad-trim-silence-gap", cfg.VADTrimSilenceGap, "Excise intra-episode silence gaps at least this long before ASR (0 disables)")
+	fs.DurationVar(&cfg.VADMinSpeechDuration, "vad-min-speech-duration", cfg.VADMinSpeechDuration, "Minimum active speech duration required to keep an episode")
+	fs.DurationVar(&cfg.VADPadding, "vad-padding", cfg.VADPadding, "Padding added around detected speech segments")
+	fs.Float64Var(&cfg.VADFFmpegNoiseDB, "vad-ffmpeg-noise-db", cfg.VADFFmpegNoiseDB, "FFmpeg silencedetect noise floor in dB (-90..-5)")
 	fs.BoolVar(&cfg.PlaudEnabled, "plaud-enabled", cfg.PlaudEnabled, "Enable Plaud V2 incremental pull sync")
 	fs.StringVar(&cfg.PlaudAPIBaseURL, "plaud-api-base", cfg.PlaudAPIBaseURL, "Plaud Developer API base URL")
 	fs.StringVar(&cfg.PlaudReadAPIBaseURL, "plaud-read-api-base", cfg.PlaudReadAPIBaseURL, "Optional Plaud V2 read API base URL override")

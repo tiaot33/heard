@@ -13,9 +13,13 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/stats"
 )
 
-const minSpeakerHintConfidence = 0.5
+const (
+	minSpeakerHintConfidence   = 0.5
+	shortEpisodePreviewMaxRunes = 160
+)
 
 type SummaryOutput struct {
+	Kind               string
 	Summary            string
 	KeyConclusionsJSON string
 	NewTags            []string
@@ -47,10 +51,47 @@ func BuildSummarizeRequest(sess db.Session, segments []db.TranscriptSegment, spe
 		ExistingTitle: sess.Title,
 		SourceType:    sess.SourceType,
 		SourceApp:     sess.SourceApp,
+		StartedAt:     sess.StartedAt,
 		DurationMs:    sess.DurationMs,
 		ExistingTags:  existingTags,
 		Speakers:      speakerLabels,
 		Lines:         lines,
+	}
+}
+
+func BuildLightweightShortSummary(sess db.Session, asset db.AudioAsset, segments []db.TranscriptSegment, speakers []stats.SpeakerStats) SummaryOutput {
+	var kind string
+	switch {
+	case asset.ChannelLayout == "dual_me_remote" || db.IsMeetingSourceApp(sess.SourceApp):
+		kind = db.SessionKindMeeting
+	case len(speakers) <= 1:
+		kind = db.SessionKindVoiceNote
+	default:
+		kind = db.SessionKindConversation
+	}
+
+	parts := make([]string, 0, len(segments))
+	multiSpeaker := len(speakers) > 1
+	for _, seg := range segments {
+		txt := strings.TrimSpace(seg.EffectiveText())
+		if txt == "" {
+			continue
+		}
+		if multiSpeaker && strings.TrimSpace(seg.SpeakerLabel) != "" {
+			parts = append(parts, seg.SpeakerLabel+": "+txt)
+		} else {
+			parts = append(parts, txt)
+		}
+	}
+	summary := strings.Join(parts, " ")
+	runes := []rune(summary)
+	if len(runes) > shortEpisodePreviewMaxRunes {
+		summary = string(runes[:shortEpisodePreviewMaxRunes]) + "..."
+	}
+	return SummaryOutput{
+		Kind:               kind,
+		Summary:            summary,
+		KeyConclusionsJSON: "[]",
 	}
 }
 
@@ -156,7 +197,19 @@ func BuildSummaryOutput(sess db.Session, speakers []stats.SpeakerStats, res prov
 		})
 	}
 
+	effectiveKind := strings.TrimSpace(res.Kind)
+	if !db.IsValidSessionKind(effectiveKind) {
+		effectiveKind = sess.Kind
+	}
+	if !db.IsValidSessionKind(effectiveKind) {
+		effectiveKind = db.SessionKindMeeting
+	}
+	if effectiveKind == db.SessionKindMediaOrNoise {
+		drafts = nil
+	}
+
 	return SummaryOutput{
+		Kind:               effectiveKind,
 		Summary:            strings.TrimSpace(res.Summary),
 		KeyConclusionsJSON: string(conclusionsBytes),
 		NewTags:            slices.Clone(res.Tags),
