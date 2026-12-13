@@ -1,0 +1,1399 @@
+use heard_recorder::cli::{
+    AudioCodec, BlacklistDelta, ConfigPatch, MAX_BLACKLIST_ENTRY_BYTES, MAX_CHUNK_SECS,
+    RecorderConfig, SettingsSaveDelta, credential_fingerprint,
+};
+use heard_recorder::detect::rules::{
+    DEFAULT_ENTERTAINMENT_BLACKLIST, normalize_process_identifier,
+};
+use heard_recorder::runtime::{PlatformAlert, PlatformAlertKind, RuntimeStatusSnapshot};
+use std::collections::BTreeSet;
+use std::fmt;
+
+pub const TRAY_RED_HEX: u32 = 0xdc4437;
+pub const TRAY_AMBER_HEX: u32 = 0xd97706;
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum TokenEditAction {
+    KeepExisting,
+    SetNew(String),
+    ClearExplicitly,
+}
+
+impl fmt::Debug for TokenEditAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::KeepExisting => f.write_str("KeepExisting"),
+            Self::SetNew(_) => f.write_str("SetNew(<redacted>)"),
+            Self::ClearExplicitly => f.write_str("ClearExplicitly"),
+        }
+    }
+}
+
+/// Snapshot of the persisted `config.json` state that a `SettingsDraft` was loaded from.
+/// Used to build minimal `SettingsSaveDelta` patches and detect concurrent credential edits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingsBaseline {
+    pub disk_server_url: Option<String>,
+    pub disk_auth_token_configured: bool,
+    pub disk_credential_fingerprint: String,
+    pub retain_uploaded: bool,
+    pub auto_detect: bool,
+    pub audio_codec: AudioCodec,
+    pub preroll_secs: u32,
+    pub end_grace_secs: f64,
+    pub chunk_secs: u32,
+    pub use_default_blacklist: bool,
+    pub custom_blacklist: Vec<String>,
+    pub load_error: Option<String>,
+}
+
+impl SettingsBaseline {
+    pub fn from_config(cfg: &RecorderConfig) -> Self {
+        let mut normalized = cfg.clone();
+        normalized.normalize();
+        let disk_credential_fingerprint = credential_fingerprint(&normalized);
+        Self {
+            disk_server_url: normalized.server_url.clone(),
+            disk_auth_token_configured: normalized
+                .auth_token
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty()),
+            disk_credential_fingerprint,
+            retain_uploaded: normalized.retain_uploaded,
+            auto_detect: normalized.auto_detect,
+            audio_codec: normalized.audio_codec,
+            preroll_secs: normalized.preroll_secs,
+            end_grace_secs: normalized.end_grace_secs,
+            chunk_secs: normalized.chunk_secs,
+            use_default_blacklist: normalized.use_default_blacklist,
+            custom_blacklist: normalized.custom_blacklist,
+            load_error: None,
+        }
+    }
+
+    pub fn from_load_result(res: anyhow::Result<RecorderConfig>) -> (Self, SettingsDraft) {
+        match res {
+            Ok(cfg) => {
+                let baseline = Self::from_config(&cfg);
+                let draft = SettingsDraft::from_config(&cfg);
+                (baseline, draft)
+            }
+            Err(err) => {
+                let fallback = RecorderConfig::default();
+                let mut baseline = Self::from_config(&fallback);
+                baseline.load_error = Some(format!("{err:#}"));
+                let draft = SettingsDraft::from_config(&fallback);
+                (baseline, draft)
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct SettingsDraft {
+    pub server_url: String,
+    pub auth_token_input: String,
+    pub auth_token_configured: bool,
+    pub clear_auth_token: bool,
+    pub retain_uploaded: bool,
+    pub auto_detect: bool,
+    pub audio_codec: AudioCodec,
+    pub preroll_secs: String,
+    pub end_grace_secs: String,
+    pub chunk_secs: String,
+    pub use_default_blacklist: bool,
+    pub custom_blacklist: Vec<String>,
+    pub blacklist_input: String,
+}
+
+impl fmt::Debug for SettingsDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SettingsDraft")
+            .field("server_url", &self.server_url)
+            .field(
+                "auth_token_input",
+                &if self.auth_token_input.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("auth_token_configured", &self.auth_token_configured)
+            .field("clear_auth_token", &self.clear_auth_token)
+            .field("retain_uploaded", &self.retain_uploaded)
+            .field("auto_detect", &self.auto_detect)
+            .field("audio_codec", &self.audio_codec)
+            .field("preroll_secs", &self.preroll_secs)
+            .field("end_grace_secs", &self.end_grace_secs)
+            .field("chunk_secs", &self.chunk_secs)
+            .field("use_default_blacklist", &self.use_default_blacklist)
+            .field("custom_blacklist", &self.custom_blacklist)
+            .field("blacklist_input", &self.blacklist_input)
+            .finish()
+    }
+}
+
+impl SettingsDraft {
+    pub fn from_config(cfg: &RecorderConfig) -> Self {
+        let mut normalized = cfg.clone();
+        normalized.normalize();
+        Self {
+            server_url: normalized.server_url.clone().unwrap_or_default(),
+            auth_token_input: String::new(),
+            auth_token_configured: normalized
+                .auth_token
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty()),
+            clear_auth_token: false,
+            retain_uploaded: normalized.retain_uploaded,
+            auto_detect: normalized.auto_detect,
+            audio_codec: normalized.audio_codec,
+            preroll_secs: normalized.preroll_secs.to_string(),
+            end_grace_secs: format_grace_secs(normalized.end_grace_secs),
+            chunk_secs: normalized.chunk_secs.to_string(),
+            use_default_blacklist: normalized.use_default_blacklist,
+            custom_blacklist: normalized.custom_blacklist,
+            blacklist_input: String::new(),
+        }
+    }
+
+    pub fn token_action(&self) -> TokenEditAction {
+        let trimmed = self.auth_token_input.trim();
+        if !trimmed.is_empty() {
+            TokenEditAction::SetNew(trimmed.to_owned())
+        } else if self.clear_auth_token {
+            TokenEditAction::ClearExplicitly
+        } else {
+            TokenEditAction::KeepExisting
+        }
+    }
+
+    pub fn token_status_label(&self, override_active: bool) -> &'static str {
+        match (self.token_action(), override_active) {
+            (TokenEditAction::SetNew(_), true) => "Auth Token (new token · CLI override active)",
+            (TokenEditAction::SetNew(_), false) => "Auth Token (new token)",
+            (TokenEditAction::ClearExplicitly, true) => {
+                "Auth Token (clearing on save · CLI override active)"
+            }
+            (TokenEditAction::ClearExplicitly, false) => "Auth Token (clearing on save)",
+            (TokenEditAction::KeepExisting, true) => {
+                if self.auth_token_configured {
+                    "Auth Token (configured · CLI override active)"
+                } else {
+                    "Auth Token (unset on disk · CLI override active)"
+                }
+            }
+            (TokenEditAction::KeepExisting, false) => {
+                if self.auth_token_configured {
+                    "Auth Token (configured)"
+                } else {
+                    "Auth Token (unset)"
+                }
+            }
+        }
+    }
+
+    pub fn default_blacklist_count() -> usize {
+        DEFAULT_ENTERTAINMENT_BLACKLIST.len()
+    }
+
+    pub fn add_blacklist_entry(&mut self) -> Result<Option<String>, String> {
+        let norm = normalize_process_identifier(&self.blacklist_input);
+        if norm.is_empty() {
+            return Err("Enter an app bundle ID or process name (e.g. com.spotify.client)".into());
+        }
+        if norm.len() > MAX_BLACKLIST_ENTRY_BYTES {
+            return Err(format!(
+                "Blacklist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+            ));
+        }
+        let mut set: BTreeSet<String> = self.custom_blacklist.iter().cloned().collect();
+        let inserted = set.insert(norm.clone());
+        self.custom_blacklist = set.into_iter().collect();
+        self.blacklist_input.clear();
+        if inserted {
+            Ok(Some(norm))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn remove_blacklist_entry(&mut self, app: &str) -> bool {
+        let before = self.custom_blacklist.len();
+        self.custom_blacklist.retain(|item| item != app);
+        self.custom_blacklist.len() != before
+    }
+
+    /// Computes a minimal validated `SettingsSaveDelta` against `baseline` so untouched fields
+    /// (including externally modified credentials or startup CLI/env overrides) are never clobbered.
+    pub fn build_save_delta(
+        &self,
+        baseline: &SettingsBaseline,
+    ) -> Result<SettingsSaveDelta, String> {
+        if let Some(ref err) = baseline.load_error {
+            return Err(format!(
+                "Cannot save because config.json failed to load ({err}). Fix or click Reload first."
+            ));
+        }
+
+        let preroll_secs = self
+            .preroll_secs
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| "Pre-roll seconds must be a non-negative integer (0..=60)".to_owned())?;
+        let chunk_secs = self.chunk_secs.trim().parse::<u32>().map_err(|_| {
+            format!("Chunk seconds must be an integer between 1 and {MAX_CHUNK_SECS}")
+        })?;
+        let end_grace_secs = self
+            .end_grace_secs
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| "End grace seconds must be a positive number".to_owned())?;
+
+        let url_trimmed = self.server_url.trim();
+        let new_url = if url_trimmed.is_empty() {
+            None
+        } else {
+            Some(url_trimmed.to_owned())
+        };
+        let (server_url, clear_server_url) = if new_url == baseline.disk_server_url {
+            (None, false)
+        } else if let Some(u) = new_url {
+            (Some(u), false)
+        } else {
+            (None, baseline.disk_server_url.is_some())
+        };
+
+        let (auth_token, clear_auth_token) = if clear_server_url {
+            match self.token_action() {
+                TokenEditAction::SetNew(_) => {
+                    return Err(
+                        "Cannot set a new auth token while clearing server_url; enter a Server URL or leave Auth Token blank"
+                            .to_owned(),
+                    );
+                }
+                TokenEditAction::KeepExisting | TokenEditAction::ClearExplicitly => (None, false),
+            }
+        } else {
+            match self.token_action() {
+                TokenEditAction::KeepExisting => (None, false),
+                TokenEditAction::SetNew(tok) => (Some(tok), false),
+                TokenEditAction::ClearExplicitly => (None, true),
+            }
+        };
+
+        let grace_changed = self.end_grace_secs.trim() != format_grace_secs(baseline.end_grace_secs)
+            && end_grace_secs.to_bits() != baseline.end_grace_secs.to_bits();
+
+        let patch = ConfigPatch {
+            server_url,
+            clear_server_url,
+            auth_token,
+            clear_auth_token,
+            retain_uploaded: (self.retain_uploaded != baseline.retain_uploaded)
+                .then_some(self.retain_uploaded),
+            auto_detect: (self.auto_detect != baseline.auto_detect).then_some(self.auto_detect),
+            preroll_secs: (preroll_secs != baseline.preroll_secs).then_some(preroll_secs),
+            end_grace_secs: grace_changed.then_some(end_grace_secs),
+            chunk_secs: (chunk_secs != baseline.chunk_secs).then_some(chunk_secs),
+            audio_codec: (self.audio_codec != baseline.audio_codec).then_some(self.audio_codec),
+        };
+        patch.validate().map_err(|e| e.to_string())?;
+
+        let mut preview = RecorderConfig {
+            server_url: baseline.disk_server_url.clone(),
+            auth_token: baseline
+                .disk_auth_token_configured
+                .then(|| "configured-placeholder".to_owned()),
+            retain_uploaded: baseline.retain_uploaded,
+            auto_detect: baseline.auto_detect,
+            preroll_secs: baseline.preroll_secs,
+            end_grace_secs: baseline.end_grace_secs,
+            chunk_secs: baseline.chunk_secs,
+            audio_codec: baseline.audio_codec,
+            use_default_blacklist: baseline.use_default_blacklist,
+            custom_blacklist: baseline.custom_blacklist.clone(),
+        };
+        preview.apply_patch(&patch).map_err(|e| e.to_string())?;
+
+        let base_set: BTreeSet<String> = baseline.custom_blacklist.iter().cloned().collect();
+        let next_set: BTreeSet<String> = self
+            .custom_blacklist
+            .iter()
+            .map(|s| normalize_process_identifier(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        for app in &next_set {
+            if app.len() > MAX_BLACKLIST_ENTRY_BYTES {
+                return Err(format!(
+                    "Blacklist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+                ));
+            }
+        }
+        let added_apps: Vec<String> = next_set.difference(&base_set).cloned().collect();
+        let removed_apps: Vec<String> = base_set.difference(&next_set).cloned().collect();
+        let use_default_blacklist = (self.use_default_blacklist != baseline.use_default_blacklist)
+            .then_some(self.use_default_blacklist);
+
+        preview.use_default_blacklist = self.use_default_blacklist;
+        preview.custom_blacklist = next_set.into_iter().collect();
+        preview.normalize();
+        preview.validate().map_err(|e| e.to_string())?;
+
+        Ok(SettingsSaveDelta {
+            patch,
+            blacklist: BlacklistDelta {
+                added_apps,
+                removed_apps,
+                use_default_blacklist,
+            },
+            expected_credential_fingerprint: Some(baseline.disk_credential_fingerprint.clone()),
+        })
+    }
+
+    pub fn is_dirty(&self, baseline: &SettingsBaseline) -> bool {
+        let base_url = baseline.disk_server_url.as_deref().unwrap_or("");
+        self.server_url.trim() != base_url.trim()
+            || !self.auth_token_input.trim().is_empty()
+            || self.clear_auth_token
+            || self.retain_uploaded != baseline.retain_uploaded
+            || self.auto_detect != baseline.auto_detect
+            || self.audio_codec != baseline.audio_codec
+            || self.preroll_secs.trim() != baseline.preroll_secs.to_string()
+            || self.end_grace_secs.trim() != format_grace_secs(baseline.end_grace_secs)
+            || self.chunk_secs.trim() != baseline.chunk_secs.to_string()
+            || self.use_default_blacklist != baseline.use_default_blacklist
+            || self.custom_blacklist != baseline.custom_blacklist
+    }
+}
+
+/// Lossless display formatting for `end_grace_secs`: integers omit `.0`, while non-integers
+/// preserve full `f64` round-trip precision so untouched fields never appear dirty or drift.
+fn format_grace_secs(val: f64) -> String {
+    if val.fract() == 0.0 {
+        format!("{val:.0}")
+    } else {
+        format!("{val}")
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FieldRevisions {
+    pub server_url: u64,
+    pub auth_token: u64,
+    pub retain_uploaded: u64,
+    pub auto_detect: u64,
+    pub audio_codec: u64,
+    pub preroll_secs: u64,
+    pub end_grace_secs: u64,
+    pub chunk_secs: u64,
+    pub use_default_blacklist: u64,
+    pub custom_blacklist: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingSave {
+    seq: u64,
+    submitted_revs: FieldRevisions,
+    post_submit_bl_added: BTreeSet<String>,
+    post_submit_bl_removed: BTreeSet<String>,
+}
+
+/// Manages the Settings baseline, editable draft, per-field revision counters, and in-flight
+/// save receipts so out-of-order saves never resurrect consumed credentials or clobber CLI edits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingsFormState {
+    pub baseline: SettingsBaseline,
+    pub draft: SettingsDraft,
+    revs: FieldRevisions,
+    pending_saves: Vec<PendingSave>,
+    next_save_seq: u64,
+    applied_save_seq: u64,
+}
+
+impl SettingsFormState {
+    pub fn from_load_result(res: anyhow::Result<RecorderConfig>) -> Self {
+        let (baseline, draft) = SettingsBaseline::from_load_result(res);
+        Self {
+            baseline,
+            draft,
+            revs: FieldRevisions::default(),
+            pending_saves: Vec::new(),
+            next_save_seq: 0,
+            applied_save_seq: 0,
+        }
+    }
+
+    pub fn reload_from_disk(&mut self, res: anyhow::Result<RecorderConfig>) {
+        let (baseline, draft) = SettingsBaseline::from_load_result(res);
+        self.baseline = baseline;
+        self.draft = draft;
+        self.pending_saves.clear();
+        self.applied_save_seq = self.next_save_seq;
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.draft.is_dirty(&self.baseline)
+    }
+
+    pub fn sync_auto_detect(&mut self, enabled: bool) {
+        self.baseline.auto_detect = enabled;
+        self.draft.auto_detect = enabled;
+    }
+
+    pub fn edit_server_url(&mut self, next: String) {
+        self.draft.server_url = next;
+        self.revs.server_url = self.revs.server_url.wrapping_add(1);
+    }
+
+    pub fn edit_auth_token_input(&mut self, next: String) {
+        let has_token = !next.trim().is_empty();
+        self.draft.auth_token_input = next;
+        if has_token {
+            self.draft.clear_auth_token = false;
+        }
+        self.revs.auth_token = self.revs.auth_token.wrapping_add(1);
+    }
+
+    pub fn toggle_clear_auth_token(&mut self) {
+        self.draft.clear_auth_token = !self.draft.clear_auth_token;
+        self.revs.auth_token = self.revs.auth_token.wrapping_add(1);
+    }
+
+    pub fn clear_ephemeral_token_edits(&mut self) {
+        self.draft.auth_token_input.clear();
+        self.draft.clear_auth_token = false;
+    }
+
+    pub fn edit_retain_uploaded(&mut self, next: bool) {
+        self.draft.retain_uploaded = next;
+        self.revs.retain_uploaded = self.revs.retain_uploaded.wrapping_add(1);
+    }
+
+    pub fn edit_auto_detect(&mut self, next: bool) {
+        self.draft.auto_detect = next;
+        self.revs.auto_detect = self.revs.auto_detect.wrapping_add(1);
+    }
+
+    pub fn edit_audio_codec(&mut self, next: AudioCodec) {
+        self.draft.audio_codec = next;
+        self.revs.audio_codec = self.revs.audio_codec.wrapping_add(1);
+    }
+
+    pub fn edit_preroll_secs(&mut self, next: String) {
+        self.draft.preroll_secs = next;
+        self.revs.preroll_secs = self.revs.preroll_secs.wrapping_add(1);
+    }
+
+    pub fn edit_end_grace_secs(&mut self, next: String) {
+        self.draft.end_grace_secs = next;
+        self.revs.end_grace_secs = self.revs.end_grace_secs.wrapping_add(1);
+    }
+
+    pub fn edit_chunk_secs(&mut self, next: String) {
+        self.draft.chunk_secs = next;
+        self.revs.chunk_secs = self.revs.chunk_secs.wrapping_add(1);
+    }
+
+    pub fn edit_use_default_blacklist(&mut self, next: bool) {
+        self.draft.use_default_blacklist = next;
+        self.revs.use_default_blacklist = self.revs.use_default_blacklist.wrapping_add(1);
+    }
+
+    pub fn edit_blacklist_input(&mut self, next: String) {
+        self.draft.blacklist_input = next;
+    }
+
+    pub fn add_blacklist_entry(&mut self) -> Result<Option<String>, String> {
+        let added = self.draft.add_blacklist_entry()?;
+        if let Some(ref app) = added {
+            self.revs.custom_blacklist = self.revs.custom_blacklist.wrapping_add(1);
+            for pending in &mut self.pending_saves {
+                pending.post_submit_bl_removed.remove(app);
+                pending.post_submit_bl_added.insert(app.clone());
+            }
+        }
+        Ok(added)
+    }
+
+    pub fn remove_blacklist_entry(&mut self, app: &str) -> bool {
+        let removed = self.draft.remove_blacklist_entry(app);
+        if removed {
+            let norm = normalize_process_identifier(app);
+            self.revs.custom_blacklist = self.revs.custom_blacklist.wrapping_add(1);
+            for pending in &mut self.pending_saves {
+                pending.post_submit_bl_added.remove(&norm);
+                pending.post_submit_bl_removed.insert(norm.clone());
+            }
+        }
+        removed
+    }
+
+    pub fn begin_save(&mut self) -> Result<(u64, SettingsSaveDelta), String> {
+        let delta = self.draft.build_save_delta(&self.baseline)?;
+        self.next_save_seq = self.next_save_seq.wrapping_add(1);
+        let seq = self.next_save_seq;
+        self.pending_saves.push(PendingSave {
+            seq,
+            submitted_revs: self.revs.clone(),
+            post_submit_bl_added: BTreeSet::new(),
+            post_submit_bl_removed: BTreeSet::new(),
+        });
+        Ok((seq, delta))
+    }
+
+    pub fn discard_failed_save(&mut self, seq: u64) {
+        self.pending_saves.retain(|p| p.seq != seq);
+    }
+
+    /// Reconciles an asynchronous save receipt against fresh disk state:
+    /// - Stale receipts (`seq <= applied_save_seq`) are ignored.
+    /// - Consumed fields (including submitted token edits) reset to the latest disk state.
+    /// - Only fields genuinely edited *after* `seq` was submitted are replayed onto the fresh draft.
+    pub fn apply_save_done(&mut self, seq: u64, disk_res: anyhow::Result<RecorderConfig>) {
+        if seq <= self.applied_save_seq {
+            return;
+        }
+        let Some(pos) = self.pending_saves.iter().position(|p| p.seq == seq) else {
+            return;
+        };
+        let pending = self.pending_saves[pos].clone();
+        self.pending_saves.retain(|p| p.seq > seq);
+        self.applied_save_seq = seq;
+
+        let (new_baseline, mut merged_draft) = SettingsBaseline::from_load_result(disk_res);
+
+        if self.revs.server_url != pending.submitted_revs.server_url {
+            merged_draft.server_url = self.draft.server_url.clone();
+        }
+        if self.revs.auth_token != pending.submitted_revs.auth_token {
+            merged_draft.auth_token_input = self.draft.auth_token_input.clone();
+            merged_draft.clear_auth_token = self.draft.clear_auth_token;
+        }
+        if self.revs.retain_uploaded != pending.submitted_revs.retain_uploaded {
+            merged_draft.retain_uploaded = self.draft.retain_uploaded;
+        }
+        if self.revs.auto_detect != pending.submitted_revs.auto_detect {
+            merged_draft.auto_detect = self.draft.auto_detect;
+        }
+        if self.revs.audio_codec != pending.submitted_revs.audio_codec {
+            merged_draft.audio_codec = self.draft.audio_codec;
+        }
+        if self.revs.preroll_secs != pending.submitted_revs.preroll_secs {
+            merged_draft.preroll_secs = self.draft.preroll_secs.clone();
+        }
+        if self.revs.end_grace_secs != pending.submitted_revs.end_grace_secs {
+            merged_draft.end_grace_secs = self.draft.end_grace_secs.clone();
+        }
+        if self.revs.chunk_secs != pending.submitted_revs.chunk_secs {
+            merged_draft.chunk_secs = self.draft.chunk_secs.clone();
+        }
+        if self.revs.use_default_blacklist != pending.submitted_revs.use_default_blacklist {
+            merged_draft.use_default_blacklist = self.draft.use_default_blacklist;
+        }
+        if !pending.post_submit_bl_added.is_empty() || !pending.post_submit_bl_removed.is_empty() {
+            let mut set: BTreeSet<String> = merged_draft.custom_blacklist.into_iter().collect();
+            for app in &pending.post_submit_bl_removed {
+                set.remove(app);
+            }
+            for app in &pending.post_submit_bl_added {
+                set.insert(app.clone());
+            }
+            merged_draft.custom_blacklist = set.into_iter().collect();
+        }
+        merged_draft.blacklist_input = self.draft.blacklist_input.clone();
+
+        self.baseline = new_baseline;
+        self.draft = merged_draft;
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuickStartDraft {
+    pub title_hint: String,
+    pub tags_input: String,
+}
+
+impl QuickStartDraft {
+    pub fn into_start_args(&self) -> (Option<String>, Vec<String>) {
+        let title_hint = {
+            let t = self.title_hint.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_owned())
+            }
+        };
+        let mut seen = BTreeSet::new();
+        let mut tags = Vec::new();
+        for raw in self.tags_input.split([',', ';', '，']) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                tags.push(trimmed.to_owned());
+            }
+        }
+        (title_hint, tags)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusTone {
+    Idle,
+    Standby,
+    Recording,
+    Warning,
+}
+
+/// Structural deduplication key for macOS `set_tray(...)` updates.
+/// Used inside `computed(...)` so unchanged ticks never trigger reactive `effect` cleanup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayRenderKey {
+    pub state: String,
+    pub active_meeting_app: Option<String>,
+    pub elapsed_whole_secs: Option<u64>,
+    pub outbox_pending: usize,
+    pub outbox_failed: usize,
+    pub background_sealing_count: usize,
+    pub auto_detect: bool,
+    pub settings_open: bool,
+    pub primary_alert_title: Option<String>,
+    pub tray_error: Option<String>,
+}
+
+impl TrayRenderKey {
+    pub fn from_state(
+        status: &RuntimeStatusSnapshot,
+        settings_open: bool,
+        tray_error: Option<&str>,
+        is_windows: bool,
+    ) -> Self {
+        let is_recording = matches!(status.state.as_str(), "recording" | "recovering_tap");
+        let elapsed_whole_secs = if is_recording && !is_windows {
+            let secs = if status.recording_duration_sec.is_finite()
+                && status.recording_duration_sec > 0.0
+            {
+                status.recording_duration_sec.floor() as u64
+            } else {
+                0
+            };
+            Some(secs)
+        } else {
+            None
+        };
+        Self {
+            state: status.state.clone(),
+            active_meeting_app: status.active_meeting_app.clone(),
+            elapsed_whole_secs,
+            outbox_pending: status.outbox_pending,
+            outbox_failed: status.outbox_failed,
+            background_sealing_count: status.background_sealing_count,
+            auto_detect: status.auto_detect,
+            settings_open,
+            primary_alert_title: primary_alert(&status.alerts).map(|a| a.title.clone()),
+            tray_error: tray_error.map(truncate_tray_error),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayPresentation {
+    pub is_recording: bool,
+    pub is_standby: bool,
+    pub is_sealing: bool,
+    pub title_runs: Vec<(String, Option<u32>)>,
+    pub tooltip: String,
+    pub status_menu_label: String,
+    pub outbox_menu_label: String,
+    pub alert_menu_label: Option<String>,
+    pub error_menu_label: Option<String>,
+    pub badge_text: String,
+    pub badge_tone: StatusTone,
+}
+
+pub fn format_elapsed_mmss(secs: f64) -> String {
+    let total = if secs.is_finite() && secs > 0.0 {
+        secs.floor() as u64
+    } else {
+        0
+    };
+    let mins = total / 60;
+    let rem = total % 60;
+    format!("{mins:02}:{rem:02}")
+}
+
+pub fn truncate_tray_error(msg: &str) -> String {
+    let one_line = msg.lines().next().unwrap_or(msg).trim();
+    const MAX_CHARS: usize = 84;
+    if one_line.chars().count() <= MAX_CHARS {
+        one_line.to_owned()
+    } else {
+        let mut out: String = one_line.chars().take(MAX_CHARS - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+pub fn primary_alert(alerts: &[PlatformAlert]) -> Option<&PlatformAlert> {
+    alerts
+        .iter()
+        .find(|a| a.kind == PlatformAlertKind::WindowsExtremeLoopbackConflict)
+        .or_else(|| alerts.first())
+}
+
+impl TrayPresentation {
+    pub fn from_status(status: &RuntimeStatusSnapshot) -> Self {
+        Self::from_status_for_os(status, cfg!(target_os = "windows"), None)
+    }
+
+    pub fn from_status_for_os(
+        status: &RuntimeStatusSnapshot,
+        is_windows: bool,
+        tray_error: Option<&str>,
+    ) -> Self {
+        let state = status.state.as_str();
+        let is_recording = matches!(state, "recording" | "recovering_tap");
+        let is_standby = state == "standby_preroll";
+        let is_sealing = state == "sealing";
+        let elapsed = format_elapsed_mmss(status.recording_duration_sec);
+        let top_alert = primary_alert(&status.alerts);
+
+        let title_runs = if is_recording {
+            if is_windows {
+                if top_alert.is_some() {
+                    vec![
+                        ("⚠ ".to_owned(), Some(TRAY_AMBER_HEX)),
+                        ("REC".to_owned(), Some(TRAY_RED_HEX)),
+                    ]
+                } else {
+                    vec![("● REC".to_owned(), Some(TRAY_RED_HEX))]
+                }
+            } else if top_alert.is_some() {
+                vec![
+                    ("⚠ ".to_owned(), Some(TRAY_AMBER_HEX)),
+                    ("● ".to_owned(), Some(TRAY_RED_HEX)),
+                    (format!("REC {elapsed}"), None),
+                ]
+            } else {
+                vec![
+                    ("● ".to_owned(), Some(TRAY_RED_HEX)),
+                    (format!("REC {elapsed}"), None),
+                ]
+            }
+        } else if is_sealing {
+            vec![("heard · Sealing".to_owned(), None)]
+        } else if top_alert.is_some() {
+            vec![
+                ("⚠ ".to_owned(), Some(TRAY_AMBER_HEX)),
+                ("heard".to_owned(), None),
+            ]
+        } else if is_standby {
+            vec![("heard · Standby".to_owned(), None)]
+        } else {
+            vec![("heard".to_owned(), None)]
+        };
+
+        let status_menu_label = if is_recording {
+            let rec_prefix = if state == "recovering_tap" {
+                "Recovering"
+            } else {
+                "REC"
+            };
+            match status.active_meeting_app.as_deref() {
+                Some(app) if !app.is_empty() => format!("Status: ● {rec_prefix} {elapsed} · {app}"),
+                _ => format!("Status: ● {rec_prefix} {elapsed}"),
+            }
+        } else if is_standby {
+            "Status: Standby (Auto-Detect)".to_owned()
+        } else if is_sealing {
+            "Status: Sealing recording...".to_owned()
+        } else {
+            "Status: Idle".to_owned()
+        };
+
+        let outbox_menu_label = if status.background_sealing_count > 0 {
+            format!(
+                "Outbox: {} pending · {} failed ({} sealing)",
+                status.outbox_pending, status.outbox_failed, status.background_sealing_count
+            )
+        } else {
+            format!(
+                "Outbox: {} pending · {} failed",
+                status.outbox_pending, status.outbox_failed
+            )
+        };
+
+        let alert_menu_label = top_alert.map(|a| format!("⚠ {}", a.title));
+        let error_menu_label =
+            tray_error.map(|e| format!("⚠ Last Error: {}", truncate_tray_error(e)));
+
+        let mut tooltip_parts = vec![format!(
+            "heard — {}",
+            status_menu_label.trim_start_matches("Status: ")
+        )];
+        tooltip_parts.push(outbox_menu_label.clone());
+        if let Some(alert) = top_alert {
+            tooltip_parts.push(format!("Warning: {}", alert.title));
+        }
+        let tooltip = tooltip_parts.join(" | ");
+
+        let (badge_text, badge_tone) = if is_recording {
+            let label = match status.active_meeting_app.as_deref() {
+                Some(app) if !app.is_empty() => format!("● REC {elapsed} · {app}"),
+                _ => format!("● REC {elapsed}"),
+            };
+            if top_alert.is_some() {
+                (format!("⚠ {label}"), StatusTone::Warning)
+            } else {
+                (label, StatusTone::Recording)
+            }
+        } else if top_alert.is_some() {
+            ("⚠ Attention Needed".to_owned(), StatusTone::Warning)
+        } else if is_standby {
+            ("Standby · Auto-Detect".to_owned(), StatusTone::Standby)
+        } else if is_sealing {
+            ("Sealing...".to_owned(), StatusTone::Standby)
+        } else {
+            ("Idle".to_owned(), StatusTone::Idle)
+        };
+
+        Self {
+            is_recording,
+            is_standby,
+            is_sealing,
+            title_runs,
+            tooltip,
+            status_menu_label,
+            outbox_menu_label,
+            alert_menu_label,
+            error_menu_label,
+            badge_text,
+            badge_tone,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heard_recorder::runtime::RuntimeStartupArgs;
+    use std::path::PathBuf;
+
+    fn sample_status() -> RuntimeStatusSnapshot {
+        let startup = RuntimeStartupArgs::new(PathBuf::from("/tmp/heard-test"));
+        let cfg = RecorderConfig::default();
+        RuntimeStatusSnapshot::initial(&startup, &cfg, true)
+    }
+
+    #[test]
+    fn settings_draft_debug_and_token_action_debug_redact_secrets() {
+        let mut draft = SettingsDraft::from_config(&RecorderConfig::default());
+        draft.auth_token_input = "super-secret-desktop-tok-999".to_owned();
+        let dbg_draft = format!("{draft:?}");
+        assert!(
+            !dbg_draft.contains("super-secret-desktop-tok-999"),
+            "SettingsDraft Debug leaked token: {dbg_draft}"
+        );
+        assert!(dbg_draft.contains("<redacted>"));
+
+        let action = draft.token_action();
+        let dbg_action = format!("{action:?}");
+        assert!(
+            !dbg_action.contains("super-secret-desktop-tok-999"),
+            "TokenEditAction Debug leaked token: {dbg_action}"
+        );
+        assert!(dbg_action.contains("<redacted>"));
+    }
+
+    #[test]
+    fn settings_draft_builds_minimal_delta_preserving_untouched_credentials() {
+        let persisted = RecorderConfig {
+            server_url: Some("https://heard.example.com".to_owned()),
+            auth_token: Some("secret-token-123".to_owned()),
+            retain_uploaded: false,
+            auto_detect: false,
+            audio_codec: AudioCodec::Wav,
+            ..RecorderConfig::default()
+        };
+
+        let baseline = SettingsBaseline::from_config(&persisted);
+        let mut draft = SettingsDraft::from_config(&persisted);
+        assert!(draft.auth_token_configured);
+        assert_eq!(draft.token_action(), TokenEditAction::KeepExisting);
+        assert!(!draft.is_dirty(&baseline));
+
+        draft.audio_codec = AudioCodec::OggOpus;
+        draft.retain_uploaded = true;
+        assert!(draft.is_dirty(&baseline));
+
+        let delta = draft.build_save_delta(&baseline).unwrap();
+        assert_eq!(delta.patch.server_url, None);
+        assert!(!delta.patch.clear_server_url);
+        assert_eq!(delta.patch.auth_token, None);
+        assert!(!delta.patch.clear_auth_token);
+        assert_eq!(delta.patch.audio_codec, Some(AudioCodec::OggOpus));
+        assert_eq!(delta.patch.retain_uploaded, Some(true));
+        assert_eq!(delta.patch.chunk_secs, None);
+    }
+
+    #[test]
+    fn late_save_done_receipt_consumes_submitted_token_and_preserves_cli_revocation() {
+        let initial = RecorderConfig {
+            server_url: Some("http://127.0.0.1:19001".to_owned()),
+            auth_token: Some("old-tok".to_owned()),
+            preroll_secs: 10,
+            ..RecorderConfig::default()
+        };
+        let mut form = SettingsFormState::from_load_result(Ok(initial));
+
+        // User submits a new token.
+        form.edit_auth_token_input("submitted-tok".to_owned());
+        let (seq1, delta1) = form.begin_save().unwrap();
+        assert_eq!(delta1.patch.auth_token.as_deref(), Some("submitted-tok"));
+
+        // Before save_done(seq1) arrives, user edits preroll_secs while CLI revokes token on disk.
+        form.edit_preroll_secs("12".to_owned());
+        let cli_revoked_disk = RecorderConfig {
+            server_url: Some("http://127.0.0.1:19001".to_owned()),
+            auth_token: None,
+            preroll_secs: 10,
+            ..RecorderConfig::default()
+        };
+        form.apply_save_done(seq1, Ok(cli_revoked_disk));
+
+        // Post-submit edit (preroll_secs=12) survives, but submitted token was consumed!
+        assert_eq!(form.draft.preroll_secs, "12");
+        assert!(form.draft.auth_token_input.is_empty());
+        assert!(!form.draft.auth_token_configured);
+
+        // Next save only sends preroll_secs=12 and NEVER resurrects submitted-tok.
+        let (_seq2, delta2) = form.begin_save().unwrap();
+        assert_eq!(delta2.patch.preroll_secs, Some(12));
+        assert_eq!(delta2.patch.auth_token, None);
+        assert!(!delta2.patch.clear_auth_token);
+    }
+
+    #[test]
+    fn late_save_done_receipt_refreshes_cli_edits_without_clobbering_them_on_second_save() {
+        let initial = RecorderConfig {
+            server_url: Some("http://127.0.0.1:19001".to_owned()),
+            auth_token: Some("tok-1".to_owned()),
+            retain_uploaded: false,
+            chunk_secs: 60,
+            ..RecorderConfig::default()
+        };
+        let mut form = SettingsFormState::from_load_result(Ok(initial));
+
+        // First save changes only chunk_secs=70.
+        form.edit_chunk_secs("70".to_owned());
+        let (seq1, _delta1) = form.begin_save().unwrap();
+
+        // While save is in flight, CLI clears URL/token, enables retain_uploaded, adds private app,
+        // and user edits preroll_secs=15.
+        form.edit_preroll_secs("15".to_owned());
+        let disk_after_cli = RecorderConfig {
+            server_url: None,
+            auth_token: None,
+            retain_uploaded: true,
+            chunk_secs: 70,
+            custom_blacklist: vec!["com.example.private".to_owned()],
+            ..RecorderConfig::default()
+        };
+        form.apply_save_done(seq1, Ok(disk_after_cli));
+
+        // Second save only touches preroll_secs=15; URL stays cleared, retain_uploaded stays true,
+        // and CLI's private blacklist entry is preserved.
+        let (_seq2, delta2) = form.begin_save().unwrap();
+        assert_eq!(delta2.patch.preroll_secs, Some(15));
+        assert_eq!(delta2.patch.server_url, None);
+        assert!(!delta2.patch.clear_server_url);
+        assert_eq!(delta2.patch.retain_uploaded, None);
+        assert!(delta2.blacklist.is_empty());
+    }
+
+    #[test]
+    fn fractional_end_grace_secs_roundtrips_without_spurious_dirty_or_patch() {
+        let persisted = RecorderConfig {
+            end_grace_secs: 15.0000005,
+            chunk_secs: 60,
+            ..RecorderConfig::default()
+        };
+        let baseline = SettingsBaseline::from_config(&persisted);
+        let mut draft = SettingsDraft::from_config(&persisted);
+        assert_eq!(draft.end_grace_secs, "15.0000005");
+        assert!(!draft.is_dirty(&baseline));
+
+        draft.chunk_secs = "75".to_owned();
+        let delta = draft.build_save_delta(&baseline).unwrap();
+        assert_eq!(delta.patch.chunk_secs, Some(75));
+        assert_eq!(
+            delta.patch.end_grace_secs, None,
+            "untouched fractional end_grace_secs must not emit a rounded patch"
+        );
+    }
+
+    #[test]
+    fn empty_server_url_when_already_unset_preserves_untouched_token_and_allows_new_token() {
+        let persisted = RecorderConfig {
+            server_url: None,
+            auth_token: Some("pre-existing-token".to_owned()),
+            ..RecorderConfig::default()
+        };
+        let baseline = SettingsBaseline::from_config(&persisted);
+
+        let mut draft = SettingsDraft::from_config(&persisted);
+        draft.retain_uploaded = true;
+        let delta = draft.build_save_delta(&baseline).unwrap();
+        assert!(!delta.patch.clear_server_url);
+        assert!(!delta.patch.clear_auth_token);
+        assert_eq!(delta.patch.auth_token, None);
+
+        let mut token_only = SettingsDraft::from_config(&RecorderConfig::default());
+        let empty_base = SettingsBaseline::from_config(&RecorderConfig::default());
+        token_only.auth_token_input = "new-staged-token".to_owned();
+        let tok_delta = token_only.build_save_delta(&empty_base).unwrap();
+        assert!(!tok_delta.patch.clear_server_url);
+        assert_eq!(
+            tok_delta.patch.auth_token.as_deref(),
+            Some("new-staged-token")
+        );
+    }
+
+    #[test]
+    fn load_error_baseline_refuses_save_so_corrupt_config_is_not_overwritten() {
+        let (baseline, draft) =
+            SettingsBaseline::from_load_result(Err(anyhow::anyhow!("invalid JSON at line 2")));
+        let err = draft.build_save_delta(&baseline).unwrap_err();
+        assert!(err.contains("failed to load"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn settings_draft_replaces_and_clears_token_explicitly() {
+        let persisted = RecorderConfig {
+            server_url: Some("https://heard.example.com".to_owned()),
+            auth_token: Some("old-token".to_owned()),
+            ..RecorderConfig::default()
+        };
+        let baseline = SettingsBaseline::from_config(&persisted);
+
+        let mut replace_draft = SettingsDraft::from_config(&persisted);
+        replace_draft.auth_token_input = "  new-token-456  ".to_owned();
+        assert_eq!(
+            replace_draft.token_action(),
+            TokenEditAction::SetNew("new-token-456".to_owned())
+        );
+        let replaced = replace_draft.build_save_delta(&baseline).unwrap();
+        assert_eq!(replaced.patch.auth_token.as_deref(), Some("new-token-456"));
+
+        let mut clear_draft = SettingsDraft::from_config(&persisted);
+        clear_draft.clear_auth_token = true;
+        assert_eq!(clear_draft.token_action(), TokenEditAction::ClearExplicitly);
+        let cleared = clear_draft.build_save_delta(&baseline).unwrap();
+        assert!(cleared.patch.clear_auth_token);
+        assert_eq!(cleared.patch.auth_token, None);
+    }
+
+    #[test]
+    fn settings_draft_rejects_url_change_with_reused_token_unless_updated_or_cleared() {
+        let persisted = RecorderConfig {
+            server_url: Some("https://old.example.com".to_owned()),
+            auth_token: Some("old-secret".to_owned()),
+            ..RecorderConfig::default()
+        };
+        let baseline = SettingsBaseline::from_config(&persisted);
+
+        let mut draft = SettingsDraft::from_config(&persisted);
+        draft.server_url = "https://new.example.com".to_owned();
+        assert!(draft.build_save_delta(&baseline).is_err());
+
+        draft.clear_auth_token = true;
+        let ok = draft.build_save_delta(&baseline).unwrap();
+        assert_eq!(
+            ok.patch.server_url.as_deref(),
+            Some("https://new.example.com")
+        );
+        assert!(ok.patch.clear_auth_token);
+    }
+
+    #[test]
+    fn settings_draft_validates_numeric_url_chunk_upper_bound_and_blacklist_length() {
+        let persisted = RecorderConfig::default();
+        let baseline = SettingsBaseline::from_config(&persisted);
+
+        let mut bad_url = SettingsDraft::from_config(&persisted);
+        bad_url.server_url = "ftp://invalid.host".to_owned();
+        assert!(bad_url.build_save_delta(&baseline).is_err());
+
+        let mut bad_preroll = SettingsDraft::from_config(&persisted);
+        bad_preroll.preroll_secs = "999".to_owned();
+        assert!(bad_preroll.build_save_delta(&baseline).is_err());
+
+        let mut bad_chunk_zero = SettingsDraft::from_config(&persisted);
+        bad_chunk_zero.chunk_secs = "0".to_owned();
+        assert!(bad_chunk_zero.build_save_delta(&baseline).is_err());
+
+        let mut bad_chunk_huge = SettingsDraft::from_config(&persisted);
+        bad_chunk_huge.chunk_secs = "86400".to_owned();
+        assert!(bad_chunk_huge.build_save_delta(&baseline).is_err());
+
+        let mut bad_grace = SettingsDraft::from_config(&persisted);
+        bad_grace.end_grace_secs = "-5".to_owned();
+        assert!(bad_grace.build_save_delta(&baseline).is_err());
+
+        let mut bad_bl = SettingsDraft::from_config(&persisted);
+        bad_bl.blacklist_input = "a".repeat(MAX_BLACKLIST_ENTRY_BYTES + 1);
+        assert!(bad_bl.add_blacklist_entry().is_err());
+    }
+
+    #[test]
+    fn settings_draft_blacklist_add_normalize_dedup_and_remove() {
+        let persisted = RecorderConfig::default();
+        let mut draft = SettingsDraft::from_config(&persisted);
+
+        draft.blacklist_input = "  Com.Spotify.Client  ".to_owned();
+        assert_eq!(
+            draft.add_blacklist_entry().unwrap(),
+            Some("com.spotify.client".to_owned())
+        );
+        assert!(draft.blacklist_input.is_empty());
+
+        draft.blacklist_input = "com.spotify.client".to_owned();
+        assert_eq!(draft.add_blacklist_entry().unwrap(), None);
+
+        draft.blacklist_input = "   ".to_owned();
+        assert!(draft.add_blacklist_entry().is_err());
+
+        assert!(draft.remove_blacklist_entry("com.spotify.client"));
+        assert!(!draft.remove_blacklist_entry("com.spotify.client"));
+        assert!(draft.custom_blacklist.is_empty());
+    }
+
+    #[test]
+    fn quick_start_draft_parses_title_and_deduplicates_tags() {
+        let draft = QuickStartDraft {
+            title_hint: "  Weekly Sync  ".to_owned(),
+            tags_input: "eng, product; eng， q4 ".to_owned(),
+        };
+        let (title, tags) = draft.into_start_args();
+        assert_eq!(title.as_deref(), Some("Weekly Sync"));
+        assert_eq!(tags, vec!["eng", "product", "q4"]);
+
+        let empty = QuickStartDraft::default();
+        assert_eq!(empty.into_start_args(), (None, Vec::<String>::new()));
+    }
+
+    #[test]
+    fn macos_tray_key_updates_at_whole_second_granularity_not_250ms_subticks() {
+        let mut status = sample_status();
+        status.state = "recording".to_owned();
+        status.recording_duration_sec = 10.10;
+        let k1 = TrayRenderKey::from_state(&status, false, None, false);
+
+        status.recording_duration_sec = 10.85;
+        let k2 = TrayRenderKey::from_state(&status, false, None, false);
+        assert_eq!(k1, k2, "sub-second ticks should not trigger set_tray");
+
+        status.recording_duration_sec = 11.05;
+        let k3 = TrayRenderKey::from_state(&status, false, None, false);
+        assert_ne!(k1, k3, "whole-second tick updates macOS menu bar timer");
+    }
+
+    #[test]
+    fn tray_presentation_keeps_critical_alert_visible_while_recording_and_surfaces_tray_errors() {
+        let mut status = sample_status();
+        status.state = "recording".to_owned();
+        status.active_meeting_app = Some("teams".to_owned());
+        status.recording_duration_sec = 42.0;
+        status.alerts.push(PlatformAlert {
+            kind: PlatformAlertKind::WindowsExtremeLoopbackConflict,
+            title: "Windows Audio Loopback Conflict".to_owned(),
+            message: "Switch to web meeting client".to_owned(),
+            silent_secs: Some(6),
+        });
+
+        let pres = TrayPresentation::from_status_for_os(
+            &status,
+            false,
+            Some("Start failed: mic busy\nstack detail"),
+        );
+        assert_eq!(pres.badge_tone, StatusTone::Warning);
+        assert!(pres.badge_text.starts_with("⚠ ● REC 00:42"));
+        assert_eq!(
+            pres.alert_menu_label.as_deref(),
+            Some("⚠ Windows Audio Loopback Conflict")
+        );
+        assert_eq!(
+            pres.error_menu_label.as_deref(),
+            Some("⚠ Last Error: Start failed: mic busy")
+        );
+        assert!(pres.title_runs.iter().any(|(t, _)| t.contains('⚠')));
+    }
+
+    #[test]
+    fn tray_presentation_formats_idle_standby_recording_and_windows_conflict_alert() {
+        let mut status = sample_status();
+        let idle = TrayPresentation::from_status_for_os(&status, false, None);
+        assert!(!idle.is_recording);
+        assert_eq!(idle.title_runs, vec![("heard".to_owned(), None)]);
+        assert_eq!(idle.status_menu_label, "Status: Idle");
+        assert_eq!(idle.outbox_menu_label, "Outbox: 0 pending · 0 failed");
+        assert_eq!(idle.alert_menu_label, None);
+
+        status.state = "standby_preroll".to_owned();
+        let standby = TrayPresentation::from_status_for_os(&status, false, None);
+        assert!(standby.is_standby);
+        assert_eq!(
+            standby.title_runs,
+            vec![("heard · Standby".to_owned(), None)]
+        );
+        assert_eq!(standby.status_menu_label, "Status: Standby (Auto-Detect)");
+
+        status.state = "recording".to_owned();
+        status.active_meeting_app = Some("zoom".to_owned());
+        status.recording_duration_sec = 75.9;
+        status.outbox_pending = 2;
+        status.outbox_failed = 1;
+        let rec = TrayPresentation::from_status_for_os(&status, false, None);
+        assert!(rec.is_recording);
+        assert_eq!(
+            rec.title_runs,
+            vec![
+                ("● ".to_owned(), Some(TRAY_RED_HEX)),
+                ("REC 01:15".to_owned(), None),
+            ]
+        );
+        assert_eq!(rec.status_menu_label, "Status: ● REC 01:15 · zoom");
+        assert_eq!(rec.outbox_menu_label, "Outbox: 2 pending · 1 failed");
+
+        status.state = "idle".to_owned();
+        status.alerts.push(PlatformAlert {
+            kind: PlatformAlertKind::WindowsExtremeLoopbackConflict,
+            title: "Windows Audio Loopback Conflict".to_owned(),
+            message: "Switch to web meeting client".to_owned(),
+            silent_secs: Some(6),
+        });
+        let alerted = TrayPresentation::from_status_for_os(&status, false, None);
+        assert_eq!(
+            alerted.alert_menu_label.as_deref(),
+            Some("⚠ Windows Audio Loopback Conflict")
+        );
+        assert_eq!(alerted.badge_tone, StatusTone::Warning);
+        assert_eq!(
+            alerted.title_runs,
+            vec![
+                ("⚠ ".to_owned(), Some(TRAY_AMBER_HEX)),
+                ("heard".to_owned(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn format_elapsed_mmss_handles_edge_values() {
+        assert_eq!(format_elapsed_mmss(0.0), "00:00");
+        assert_eq!(format_elapsed_mmss(-3.0), "00:00");
+        assert_eq!(format_elapsed_mmss(f64::NAN), "00:00");
+        assert_eq!(format_elapsed_mmss(9.9), "00:09");
+        assert_eq!(format_elapsed_mmss(65.2), "01:05");
+        assert_eq!(format_elapsed_mmss(3661.0), "61:01");
+    }
+
+    #[test]
+    fn settings_draft_clearing_configured_server_url_emits_clear_server_url() {
+        let persisted = RecorderConfig {
+            server_url: Some("https://heard.example.com".to_owned()),
+            auth_token: Some("tok-existing".to_owned()),
+            ..RecorderConfig::default()
+        };
+        let baseline = SettingsBaseline::from_config(&persisted);
+        let mut draft = SettingsDraft::from_config(&persisted);
+        draft.server_url = "   ".to_owned();
+        let delta = draft.build_save_delta(&baseline).unwrap();
+        assert!(delta.patch.clear_server_url);
+        assert_eq!(delta.patch.server_url, None);
+    }
+
+    #[test]
+    fn tray_presentation_formats_sealing_and_recovering_states() {
+        let mut status = sample_status();
+        status.state = "recovering_tap".to_owned();
+        status.active_meeting_app = Some("feishu".to_owned());
+        status.recording_duration_sec = 42.0;
+        let recovering = TrayPresentation::from_status_for_os(&status, false, None);
+        assert!(recovering.is_recording);
+        assert_eq!(
+            recovering.status_menu_label,
+            "Status: ● Recovering 00:42 · feishu"
+        );
+
+        status.state = "sealing".to_owned();
+        status.background_sealing_count = 1;
+        status.outbox_pending = 3;
+        let sealing = TrayPresentation::from_status_for_os(&status, false, None);
+        assert!(sealing.is_sealing);
+        assert_eq!(
+            sealing.title_runs,
+            vec![("heard · Sealing".to_owned(), None)]
+        );
+        assert_eq!(
+            sealing.outbox_menu_label,
+            "Outbox: 3 pending · 0 failed (1 sealing)"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn desktop_settings_roundtrip_with_live_recorder_runtime_handle() {
+        use heard_recorder::runtime::{RecorderRuntime, RuntimeStartupArgs};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hd-rt-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let runtime = RecorderRuntime::spawn(RuntimeStartupArgs::new(dir.clone())).unwrap();
+        let mut form = SettingsFormState::from_load_result(RecorderConfig::load(&dir));
+        form.edit_server_url("http://127.0.0.1:19876".to_owned());
+        form.edit_auth_token_input("desktop-secret-token".to_owned());
+        form.edit_audio_codec(AudioCodec::OggOpus);
+        form.edit_retain_uploaded(true);
+        form.edit_chunk_secs("45".to_owned());
+        form.edit_blacklist_input("com.spotify.client".to_owned());
+        form.add_blacklist_entry().unwrap();
+
+        let (seq1, delta) = form.begin_save().unwrap();
+        let saved_snap = runtime.apply_settings_delta(delta).unwrap();
+        form.apply_save_done(seq1, RecorderConfig::load(&dir));
+        assert_eq!(saved_snap.audio_codec, AudioCodec::OggOpus);
+        assert!(saved_snap.auth_token_configured);
+        assert!(saved_snap.retain_uploaded);
+        assert_eq!(saved_snap.chunk_secs, 45);
+        assert_eq!(saved_snap.custom_blacklist, vec!["com.spotify.client"]);
+
+        let mut reopened = SettingsFormState::from_load_result(RecorderConfig::load(&dir));
+        assert!(reopened.draft.auth_token_configured);
+        assert_eq!(reopened.draft.server_url, "http://127.0.0.1:19876");
+        assert_eq!(reopened.draft.audio_codec, AudioCodec::OggOpus);
+        assert!(reopened.draft.retain_uploaded);
+        assert_eq!(reopened.draft.chunk_secs, "45");
+        assert_eq!(reopened.draft.custom_blacklist, vec!["com.spotify.client"]);
+
+        reopened.edit_chunk_secs("60".to_owned());
+        let (_seq2, delta2) = reopened.begin_save().unwrap();
+        runtime.apply_settings_delta(delta2).unwrap();
+        let disk_after = RecorderConfig::load(&dir).unwrap();
+        assert_eq!(
+            disk_after.auth_token.as_deref(),
+            Some("desktop-secret-token")
+        );
+        assert_eq!(disk_after.chunk_secs, 60);
+
+        let live_status = runtime.status_snapshot();
+        assert!(live_status.server_configured);
+        assert_eq!(live_status.audio_codec, AudioCodec::OggOpus);
+        assert!(live_status.ipc_listening);
+
+        runtime.shutdown_and_join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

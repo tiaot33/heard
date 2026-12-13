@@ -1,0 +1,42 @@
+[workspace]
+
+[package]
+name = "heard-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Native macOS & Windows tray and settings shell for heard using longbridge/nsh"
+
+[lib]
+name = "heard_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "heard-desktop"
+path = "src/main.rs"
+
+[features]
+default = []
+# Local-only debug automation socket for window/UI smoke tests; never compiled into release builds.
+test-harness = []
+
+[dependencies]
+anyhow = "1.0.105"
+heard-recorder = { path = "../recorder" }
+nsh-base = { version = "=0.9.0", default-features = false }
+nsh-core = { version = "=0.9.0", default-features = false }
+nsh-engine = { version = "=0.9.0", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "=0.9.0", default-features = false }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { version = "=0.9.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = false

@@ -7,6 +7,7 @@ pub mod meta;
 pub mod mixer;
 pub mod outbox;
 pub mod preroll;
+pub mod runtime;
 pub mod state;
 pub mod uploader;
 
@@ -70,7 +71,24 @@ pub fn current_rss_mb() -> f64 {
     0.0
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+pub fn current_rss_mb() -> f64 {
+    use std::mem::size_of;
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    let cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle and `counters`
+    // is a valid, stack-allocated `PROCESS_MEMORY_COUNTERS` struct of size `cb`.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, cb) }.as_bool();
+    if ok && counters.WorkingSetSize > 0 {
+        return counters.WorkingSetSize as f64 / (1024.0 * 1024.0);
+    }
+    0.0
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn current_rss_mb() -> f64 {
     0.0
 }

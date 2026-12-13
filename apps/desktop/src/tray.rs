@@ -1,0 +1,502 @@
+use crate::model::{TrayPresentation, TrayRenderKey};
+use heard_recorder::runtime::RuntimeStatusSnapshot;
+use nsh_core::color::rgb;
+use nsh_core::desktop::TrayTitleRun;
+use nsh_core::element::desktop::{MenuItem, popup_menu, set_tray, tray};
+use nsh_core::platform::Os;
+use nsh_core::prelude::*;
+use std::rc::Rc;
+
+pub struct TrayActions {
+    pub on_toggle_recording: Box<dyn Fn(bool)>,
+    pub on_open_quick_start: Box<dyn Fn()>,
+    pub on_toggle_auto_detect: Box<dyn Fn(bool)>,
+    pub on_flush_outbox: Box<dyn Fn()>,
+    pub on_toggle_settings: Box<dyn Fn()>,
+    pub on_open_alert_details: Box<dyn Fn()>,
+    pub on_dismiss_tray_error: Box<dyn Fn()>,
+    pub on_quit: Box<dyn Fn()>,
+}
+
+fn build_live_menu_items(
+    status: &RuntimeStatusSnapshot,
+    is_open: bool,
+    tray_error: Option<&str>,
+    is_windows: bool,
+    actions: &Rc<TrayActions>,
+) -> (TrayPresentation, Vec<MenuItem>) {
+    let pres = TrayPresentation::from_status_for_os(status, is_windows, tray_error);
+    let is_rec = pres.is_recording;
+    let auto_detect_on = status.auto_detect;
+
+    let mut items: Vec<MenuItem> = vec![
+        MenuItem::new(pres.status_menu_label.clone()).disabled(true),
+        MenuItem::new(pres.outbox_menu_label.clone()).disabled(true),
+    ];
+
+    if let Some(alert_label) = pres.alert_menu_label.clone() {
+        let a = Rc::clone(actions);
+        items.push(
+            MenuItem::new(format!("{alert_label} — Open Details")).on_select(move || {
+                (a.on_open_alert_details)();
+            }),
+        );
+    }
+
+    if let Some(err_label) = pres.error_menu_label.clone() {
+        let a = Rc::clone(actions);
+        items.push(
+            MenuItem::new(format!("{err_label} — Dismiss")).on_select(move || {
+                (a.on_dismiss_tray_error)();
+            }),
+        );
+    }
+
+    items.push(MenuItem::separator());
+
+    {
+        let a = Rc::clone(actions);
+        items.push(
+            MenuItem::new(if is_rec {
+                "Stop Recording"
+            } else {
+                "Start Recording"
+            })
+            .on_select(move || {
+                (a.on_toggle_recording)(is_rec);
+            }),
+        );
+    }
+
+    if !is_rec {
+        let a = Rc::clone(actions);
+        items.push(
+            MenuItem::new("Start with Title / Tags...").on_select(move || {
+                (a.on_open_quick_start)();
+            }),
+        );
+    }
+
+    items.push(MenuItem::separator());
+
+    {
+        let a = Rc::clone(actions);
+        items.push(
+            MenuItem::new("Auto-Detect Meetings")
+                .checked(auto_detect_on)
+                .on_select(move || {
+                    (a.on_toggle_auto_detect)(!auto_detect_on);
+                }),
+        );
+    }
+
+    {
+        let a = Rc::clone(actions);
+        items.push(MenuItem::new("Flush Outbox").on_select(move || {
+            (a.on_flush_outbox)();
+        }));
+    }
+
+    items.push(MenuItem::separator());
+
+    {
+        let a = Rc::clone(actions);
+        items.push(
+            MenuItem::new(if is_open {
+                "Hide Settings"
+            } else {
+                "Settings..."
+            })
+            .on_select(move || {
+                (a.on_toggle_settings)();
+            }),
+        );
+    }
+
+    {
+        let a = Rc::clone(actions);
+        items.push(MenuItem::new("Quit Heard").on_select(move || {
+            (a.on_quit)();
+        }));
+    }
+
+    (pres, items)
+}
+
+/// Mounts the native menu bar / system tray for the current OS.
+///
+/// - On macOS, `computed(...)` deduplicates `TrayRenderKey` so unchanged sub-second ticks never
+///   re-run the `effect` or trigger `set_tray`'s cleanup callback-table wipe; `nsh-platform-macos`
+///   updates open `NSMenu` instances in place when `tray_key` changes.
+/// - On Windows, Win32 `TrackPopupMenuEx` captures a snapshot of `HMENU` command IDs when opened;
+///   calling `set_tray(...)` during background status/outbox updates shifts IDs and drops clicks.
+///   Therefore Windows registers a single immutable `tray.menu` once (reading live state at click
+///   time so IDs never change) and opens a fresh live `popup_menu` on primary click (`on_click`).
+pub fn mount_tray(
+    status_sig: Signal<RuntimeStatusSnapshot>,
+    settings_visible: Signal<bool>,
+    last_tray_error: Signal<Option<String>>,
+    actions: Rc<TrayActions>,
+) {
+    if os() == Os::Windows {
+        let mut static_items: Vec<MenuItem> = Vec::new();
+        {
+            let a = Rc::clone(&actions);
+            static_items.push(MenuItem::new("Start / Stop Recording").on_select(move || {
+                let is_rec =
+                    TrayPresentation::from_status_for_os(&status_sig.get_untracked(), true, None)
+                        .is_recording;
+                (a.on_toggle_recording)(is_rec);
+            }));
+        }
+        {
+            let a = Rc::clone(&actions);
+            static_items.push(
+                MenuItem::new("Start with Title / Tags...").on_select(move || {
+                    (a.on_open_quick_start)();
+                }),
+            );
+        }
+        static_items.push(MenuItem::separator());
+        {
+            let a = Rc::clone(&actions);
+            static_items.push(
+                MenuItem::new("Toggle Auto-Detect Meetings").on_select(move || {
+                    let current = status_sig.get_untracked().auto_detect;
+                    (a.on_toggle_auto_detect)(!current);
+                }),
+            );
+        }
+        {
+            let a = Rc::clone(&actions);
+            static_items.push(MenuItem::new("Flush Outbox").on_select(move || {
+                (a.on_flush_outbox)();
+            }));
+        }
+        static_items.push(MenuItem::separator());
+        {
+            let a = Rc::clone(&actions);
+            static_items.push(MenuItem::new("Settings...").on_select(move || {
+                (a.on_toggle_settings)();
+            }));
+        }
+        {
+            let a = Rc::clone(&actions);
+            static_items.push(MenuItem::new("Quit Heard").on_select(move || {
+                (a.on_quit)();
+            }));
+        }
+
+        let actions_click = Rc::clone(&actions);
+        set_tray(
+            tray()
+                .tooltip("Heard — Meeting Recorder")
+                .menu(static_items)
+                .on_click(move |_| {
+                    let status = status_sig.get_untracked();
+                    let is_open = settings_visible.get_untracked();
+                    let tray_err = last_tray_error.get_untracked();
+                    let (_pres, items) = build_live_menu_items(
+                        &status,
+                        is_open,
+                        tray_err.as_deref(),
+                        true,
+                        &actions_click,
+                    );
+                    drop(popup_menu(items));
+                }),
+        );
+        return;
+    }
+
+    let tray_key = computed(move || {
+        let status = status_sig.get();
+        let is_open = settings_visible.get();
+        let tray_err = last_tray_error.get();
+        TrayRenderKey::from_state(&status, is_open, tray_err.as_deref(), false)
+    });
+
+    effect(move || {
+        let _key = tray_key.get();
+        let status = status_sig.get_untracked();
+        let is_open = settings_visible.get_untracked();
+        let tray_err = last_tray_error.get_untracked();
+
+        let (pres, items) =
+            build_live_menu_items(&status, is_open, tray_err.as_deref(), false, &actions);
+
+        let title_runs: Vec<TrayTitleRun> = pres
+            .title_runs
+            .iter()
+            .map(|(txt, color_opt)| {
+                let run = TrayTitleRun::new(txt.as_str());
+                match color_opt {
+                    Some(hex) => run.color(rgb(*hex)),
+                    None => run,
+                }
+            })
+            .collect();
+
+        set_tray(
+            tray()
+                .tooltip(pres.tooltip)
+                .title(title_runs)
+                .menu(items),
+        );
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heard_recorder::cli::RecorderConfig;
+    use heard_recorder::runtime::{PlatformAlert, PlatformAlertKind, RuntimeStartupArgs};
+    use nsh_core::desktop::{DesktopCommand, MenuItem as WireMenuItem};
+    use nsh_core::element::{Environment, Root, on_host_event};
+    use nsh_core::geometry::{Points, Size};
+    use nsh_core::{
+        ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, PayloadValue, ROOT_ID,
+    };
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Clone)]
+    struct TestHooks {
+        stop_called: Arc<AtomicBool>,
+        quit_called: Arc<AtomicBool>,
+        saw_recording: Arc<AtomicBool>,
+    }
+
+    thread_local! {
+        static TEST_HOOKS: RefCell<Option<TestHooks>> = const { RefCell::new(None) };
+    }
+
+    fn base_status() -> RuntimeStatusSnapshot {
+        let startup = RuntimeStartupArgs::new(PathBuf::from("/tmp/heard-tray-test"));
+        let cfg = RecorderConfig::default();
+        RuntimeStatusSnapshot::initial(&startup, &cfg, true)
+    }
+
+    #[component]
+    fn TrayTestRoot() -> impl IntoElement {
+        let hooks = TEST_HOOKS
+            .with(|slot| slot.borrow().clone())
+            .expect("TEST_HOOKS installed");
+        let stop_called = hooks.stop_called;
+        let quit_called = hooks.quit_called;
+        let saw_recording = hooks.saw_recording;
+        let status_sig = signal(base_status());
+        let settings_visible = signal(false);
+        let last_tray_error = signal(None::<String>);
+
+        on_host_event("status_update", move |val| {
+            if let Ok(json_val) = serde_json::to_value(val)
+                && let Ok(snap) = serde_json::from_value::<RuntimeStatusSnapshot>(json_val)
+            {
+                status_sig.set(snap);
+            }
+        });
+
+        mount_tray(
+            status_sig,
+            settings_visible,
+            last_tray_error,
+            Rc::new(TrayActions {
+                on_toggle_recording: Box::new(move |is_rec| {
+                    saw_recording.store(is_rec, Ordering::Release);
+                    stop_called.store(true, Ordering::Release);
+                }),
+                on_open_quick_start: Box::new(|| {}),
+                on_toggle_auto_detect: Box::new(|_| {}),
+                on_flush_outbox: Box::new(|| {}),
+                on_toggle_settings: Box::new(|| {}),
+                on_open_alert_details: Box::new(|| {}),
+                on_dismiss_tray_error: Box::new(|| {}),
+                on_quit: Box::new(move || {
+                    quit_called.store(true, Ordering::Release);
+                }),
+            }),
+        );
+
+        view()
+    }
+
+    fn extract_set_tray_menus(
+        batch: Option<nsh_core::MountBatch>,
+    ) -> Vec<(u32, Vec<(String, u32)>)> {
+        let mut out = Vec::new();
+        let Some(batch) = batch else { return out };
+        for item in batch.items {
+            if let MountItem::Command {
+                command: Command::Desktop(desktop),
+                ..
+            } = item
+                && let DesktopCommand::SetTray(Some(t)) = *desktop
+            {
+                let mut entries = Vec::new();
+                for mi in t.menu.iter() {
+                    if let WireMenuItem::Action(action) = mi {
+                        entries.push((action.label.clone(), action.id));
+                    }
+                }
+                out.push((t.click, entries));
+            }
+        }
+        out
+    }
+
+    fn push_status(core: &mut Core<ApproxTextEngine>, snap: &RuntimeStatusSnapshot) {
+        let json_val = serde_json::to_value(snap).unwrap();
+        let nsh_val: nsh_core::JsonValue = serde_json::from_value(json_val).unwrap();
+        core.host_event("status_update", &nsh_val);
+    }
+
+    fn dispatch_menu_id(core: &mut Core<ApproxTextEngine>, id: u32) -> bool {
+        let payload = EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(id)))]);
+        core.component_event(ROOT_ID, EventKind::Menu, &payload)
+    }
+
+    #[test]
+    fn macos_tray_callbacks_stay_live_across_same_second_status_ticks() {
+        let stop_called = Arc::new(AtomicBool::new(false));
+        let quit_called = Arc::new(AtomicBool::new(false));
+        let saw_recording = Arc::new(AtomicBool::new(false));
+        TEST_HOOKS.with(|s| {
+            *s.borrow_mut() = Some(TestHooks {
+                stop_called: Arc::clone(&stop_called),
+                quit_called: Arc::clone(&quit_called),
+                saw_recording: Arc::clone(&saw_recording),
+            })
+        });
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(800.0), Points(600.0)));
+        let env = Environment {
+            os: Os::MacOs,
+            ..Default::default()
+        };
+        core.set_environment(env);
+        core.mount_root(&Root::of::<TrayTestRoot>());
+        let _ = core.commit();
+
+        // Recording at 42.10s: capture Stop Recording and Quit Heard IDs.
+        let mut snap = base_status();
+        snap.state = "recording".to_owned();
+        snap.recording_duration_sec = 42.10;
+        snap.outbox_pending = 1;
+        push_status(&mut core, &snap);
+        let trays = extract_set_tray_menus(core.commit());
+        let (_click, items) = trays.last().expect("SetTray emitted for recording");
+        let stop_id = items
+            .iter()
+            .find(|(l, _)| l == "Stop Recording")
+            .map(|(_, id)| *id)
+            .expect("Stop Recording item");
+        let quit_id = items
+            .iter()
+            .find(|(l, _)| l == "Quit Heard")
+            .map(|(_, id)| *id)
+            .expect("Quit Heard item");
+
+        // Sub-second tick to 42.35s: must NOT re-run SetTray or wipe callback table!
+        snap.recording_duration_sec = 42.35;
+        push_status(&mut core, &snap);
+        let trays_subtick = extract_set_tray_menus(core.commit());
+        assert!(
+            trays_subtick.is_empty(),
+            "same-second tick must not rebuild tray"
+        );
+
+        assert!(dispatch_menu_id(&mut core, stop_id));
+        assert!(
+            stop_called.load(Ordering::Acquire) && saw_recording.load(Ordering::Acquire),
+            "Stop Recording callback must still fire after same-second status refresh"
+        );
+
+        assert!(dispatch_menu_id(&mut core, quit_id));
+        assert!(
+            quit_called.load(Ordering::Acquire),
+            "Quit Heard callback must still fire after same-second status refresh"
+        );
+    }
+
+    #[test]
+    fn windows_tray_menu_ids_and_callbacks_stay_valid_across_ticks_and_outbox_changes() {
+        let stop_called = Arc::new(AtomicBool::new(false));
+        let quit_called = Arc::new(AtomicBool::new(false));
+        let saw_recording = Arc::new(AtomicBool::new(false));
+        TEST_HOOKS.with(|s| {
+            *s.borrow_mut() = Some(TestHooks {
+                stop_called: Arc::clone(&stop_called),
+                quit_called: Arc::clone(&quit_called),
+                saw_recording: Arc::clone(&saw_recording),
+            })
+        });
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(800.0), Points(600.0)));
+        let env = Environment {
+            os: Os::Windows,
+            ..Default::default()
+        };
+        core.set_environment(env);
+        core.mount_root(&Root::of::<TrayTestRoot>());
+        let initial_trays = extract_set_tray_menus(core.commit());
+        let (click_id, items) = initial_trays
+            .last()
+            .expect("Windows tray registered once on mount");
+        assert_ne!(*click_id, 0, "Windows tray registers on_click live popup");
+        let toggle_id = items
+            .iter()
+            .find(|(l, _)| l == "Start / Stop Recording")
+            .map(|(_, id)| *id)
+            .expect("Start / Stop Recording item");
+        let quit_id = items
+            .iter()
+            .find(|(l, _)| l == "Quit Heard")
+            .map(|(_, id)| *id)
+            .expect("Quit Heard item");
+
+        // Push recording at 42.10s (outbox_pending=1), then 42.35s, then 43.10s with outbox 1 -> 0 + alert.
+        let mut snap = base_status();
+        snap.state = "recording".to_owned();
+        snap.recording_duration_sec = 42.10;
+        snap.outbox_pending = 1;
+        push_status(&mut core, &snap);
+        assert!(
+            extract_set_tray_menus(core.commit()).is_empty(),
+            "Windows tray must not rebuild HMENU on status updates"
+        );
+
+        snap.recording_duration_sec = 42.35;
+        push_status(&mut core, &snap);
+        assert!(extract_set_tray_menus(core.commit()).is_empty());
+
+        snap.recording_duration_sec = 43.10;
+        snap.outbox_pending = 0;
+        snap.alerts.push(PlatformAlert {
+            kind: PlatformAlertKind::WindowsExtremeLoopbackConflict,
+            title: "Windows Audio Loopback Conflict".to_owned(),
+            message: "Switch to web meeting client".to_owned(),
+            silent_secs: Some(6),
+        });
+        push_status(&mut core, &snap);
+        assert!(
+            extract_set_tray_menus(core.commit()).is_empty(),
+            "Windows tray must not shift command IDs when outbox_pending changes 1 -> 0"
+        );
+
+        // Original HMENU IDs captured before recording/outbox updates MUST still execute Stop & Quit!
+        assert!(dispatch_menu_id(&mut core, toggle_id));
+        assert!(
+            stop_called.load(Ordering::Acquire) && saw_recording.load(Ordering::Acquire),
+            "Windows Stop callback must fire with original HMENU ID after outbox change"
+        );
+
+        assert!(dispatch_menu_id(&mut core, quit_id));
+        assert!(
+            quit_called.load(Ordering::Acquire),
+            "Windows Quit callback must fire with original HMENU ID after outbox change"
+        );
+    }
+}
