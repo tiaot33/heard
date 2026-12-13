@@ -416,6 +416,19 @@ mod macos_impl {
         })
     }
 
+    pub fn read_app_bundle_info_from_disk(app_bundle_path: &Path) -> Option<BundleInfo> {
+        [
+            app_bundle_path.join("Contents/Info.plist"),
+            app_bundle_path.join("Info.plist"),
+        ]
+        .into_iter()
+        .find_map(|plist_path| {
+            std::fs::read(&plist_path)
+                .ok()
+                .and_then(|bytes| parse_info_plist_bytes(&bytes, app_bundle_path))
+        })
+    }
+
     pub struct MacosProcessInspector {
         plist_cache: RefCell<HashMap<PathBuf, Option<BundleInfo>>>,
     }
@@ -455,16 +468,7 @@ mod macos_impl {
             if let Some(cached) = self.plist_cache.borrow().get(app_bundle_path) {
                 return cached.clone();
             }
-            let parsed = [
-                app_bundle_path.join("Contents/Info.plist"),
-                app_bundle_path.join("Info.plist"),
-            ]
-            .into_iter()
-            .find_map(|plist_path| {
-                std::fs::read(&plist_path)
-                    .ok()
-                    .and_then(|bytes| parse_info_plist_bytes(&bytes, app_bundle_path))
-            });
+            let parsed = read_app_bundle_info_from_disk(app_bundle_path);
             self.plist_cache
                 .borrow_mut()
                 .insert(app_bundle_path.to_path_buf(), parsed.clone());
@@ -781,6 +785,7 @@ mod macos_impl {
 #[cfg(target_os = "macos")]
 pub use macos_impl::{
     MacosAudioProcessWatcher, MacosProcessInspector, enumerate_audio_processes,
+    parse_info_plist_bytes, read_app_bundle_info_from_disk,
 };
 
 #[cfg(test)]

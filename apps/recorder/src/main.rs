@@ -232,10 +232,9 @@ fn main() -> Result<()> {
             let blacklist = runtime
                 .persisted_config
                 .to_blacklist_config(&exclude_apps, no_default_blacklist);
-            let detector_config = DetectorConfig {
-                end_grace_period,
-                ..DetectorConfig::default()
-            };
+            let detector_config = runtime
+                .persisted_config
+                .to_detector_config(end_grace_period, &blacklist);
             cmd_detect_platform(DetectOptions {
                 watch,
                 debounce: Duration::from_millis(debounce_ms),
@@ -285,10 +284,9 @@ fn main() -> Result<()> {
             let blacklist = runtime
                 .persisted_config
                 .to_blacklist_config(&exclude_apps, no_default_blacklist);
-            let detector_config = DetectorConfig {
-                end_grace_period,
-                ..DetectorConfig::default()
-            };
+            let detector_config = runtime
+                .persisted_config
+                .to_detector_config(end_grace_period, &blacklist);
 
             let mode = match output {
                 Some(path) => RecordMode::SingleFile(path),
@@ -327,6 +325,7 @@ fn main() -> Result<()> {
         Commands::Start { title_hint, tags } => cli::cmd_start(&runtime, title_hint, tags),
         Commands::Stop => cli::cmd_stop(&runtime),
         Commands::Blacklist { action } => cli::cmd_blacklist(&runtime, action),
+        Commands::Whitelist { action } => cli::cmd_whitelist(&runtime, action),
         Commands::Outbox { action } => cli::cmd_outbox(&runtime, action),
     }
 }
@@ -397,6 +396,7 @@ fn cmd_record_platform(_opts: RecordOptions) -> Result<()> {
 fn format_detection_snapshot(
     snapshots: &[detect::AudioProcessSnapshot],
     blacklist: &BlacklistConfig,
+    detector_config: &DetectorConfig,
     eval: &detect::rules::MeetingEvaluation,
     bluetooth_hfp_active: bool,
 ) -> String {
@@ -410,9 +410,11 @@ fn format_detection_snapshot(
     let _ = writeln!(out, "processes ({}):", snapshots.len());
     for snap in snapshots {
         let blacklisted = blacklist.is_snapshot_blacklisted(snap);
-        let meeting_app = detect::rules::classify_snapshot(snap)
-            .map(|id| id.as_str())
-            .unwrap_or("-");
+        let meeting_app = match detector_config.classify_snapshot_match(snap) {
+            Some(detect::rules::MeetingMatch::BuiltIn(id)) => id.as_str(),
+            Some(detect::rules::MeetingMatch::Custom(_)) => "custom_whitelist",
+            None => "-",
+        };
         let _ = writeln!(
             out,
             "  - obj={} pid={} bundle={} name={:?} src={} run={} in={} out={} self={} blacklisted={} meeting_app={}",
@@ -482,7 +484,7 @@ fn cmd_detect_platform(opts: DetectOptions) -> Result<()> {
         let eval = detector.evaluate(Instant::now(), &snapshots, hfp);
         print!(
             "{}",
-            format_detection_snapshot(&snapshots, &opts.blacklist, &eval, hfp)
+            format_detection_snapshot(&snapshots, &opts.blacklist, detector.config(), &eval, hfp)
         );
         return Ok(());
     }
@@ -497,8 +499,13 @@ fn cmd_detect_platform(opts: DetectOptions) -> Result<()> {
     let mut watcher = MacosAudioProcessWatcher::start(opts.debounce)?;
     let hfp = default_output_is_hfp();
     let initial_eval = detector.evaluate(Instant::now(), watcher.latest_snapshots(), hfp);
-    let mut last_rendered =
-        format_detection_snapshot(watcher.latest_snapshots(), &opts.blacklist, &initial_eval, hfp);
+    let mut last_rendered = format_detection_snapshot(
+        watcher.latest_snapshots(),
+        &opts.blacklist,
+        detector.config(),
+        &initial_eval,
+        hfp,
+    );
     print!("{last_rendered}");
 
     while !stop_requested.load(Ordering::Acquire) {
@@ -531,8 +538,13 @@ fn cmd_detect_platform(opts: DetectOptions) -> Result<()> {
                 }
             }
         }
-        let rendered =
-            format_detection_snapshot(watcher.latest_snapshots(), &opts.blacklist, &eval, hfp);
+        let rendered = format_detection_snapshot(
+            watcher.latest_snapshots(),
+            &opts.blacklist,
+            detector.config(),
+            &eval,
+            hfp,
+        );
         if rendered != last_rendered {
             print!("{rendered}");
             last_rendered = rendered;
@@ -800,16 +812,19 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
             let eval =
                 meeting_detector.evaluate(now, process_watcher.latest_snapshots(), hfp_active);
             match eval.event {
-                Some(MeetingEvent::MeetingStarted {
-                    app_id,
-                    bundle_id,
-                    app_name,
-                    score,
-                }) => {
+                Some(
+                    ref ev @ MeetingEvent::MeetingStarted {
+                        app_id,
+                        ref bundle_id,
+                        ref app_name,
+                        score,
+                    },
+                ) => {
                     if state_machine.state() == RecorderState::StandbyPreRoll {
                         if stop_requested.load(Ordering::Acquire) {
                             break;
                         }
+                        let app_label = ev.source_app_label();
                         let promoted = match &opts.mode {
                             RecordMode::SingleFile(path) => mixer_handle
                                 .promote_to_recording_cancellable(
@@ -826,7 +841,7 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                             } => {
                                 let mut cfg = ChunkedSessionConfig::new(
                                     data_dir.clone(),
-                                    app_id.as_str(),
+                                    &app_label,
                                     opts.sample_rate,
                                     *chunk_secs,
                                 );
@@ -1328,6 +1343,7 @@ mod windows_platform {
                 format_detection_snapshot(
                     &summary.snapshots,
                     &opts.blacklist,
+                    detector.config(),
                     &eval,
                     summary.bluetooth_hfp_active,
                 )
@@ -1352,6 +1368,7 @@ mod windows_platform {
         let mut last_rendered = format_detection_snapshot(
             &initial.snapshots,
             &opts.blacklist,
+            detector.config(),
             &initial_eval,
             initial.bluetooth_hfp_active,
         );
@@ -1390,6 +1407,7 @@ mod windows_platform {
             let rendered = format_detection_snapshot(
                 &summary.snapshots,
                 &opts.blacklist,
+                detector.config(),
                 &eval,
                 summary.bluetooth_hfp_active,
             );
@@ -1547,7 +1565,14 @@ mod windows_platform {
                 break;
             }
 
-            let summary = process_watcher.latest_summary().clone();
+            let mut summary = process_watcher.latest_summary().clone();
+            if !summary.active_meeting_render_session {
+                summary.active_meeting_render_session = summary.snapshots.iter().any(|snap| {
+                    !snap.is_self
+                        && snap.is_running_output
+                        && meeting_detector.config().is_meeting_snapshot(snap)
+                });
+            }
             let defer_standby_eval = state_machine.state() == RecorderState::StandbyPreRoll
                 && process_watcher.has_pending_change();
             if opts.auto_detect && !defer_standby_eval {
@@ -1557,8 +1582,9 @@ mod windows_platform {
                     summary.bluetooth_hfp_active,
                 );
                 match eval.event {
-                    Some(MeetingEvent::MeetingStarted { app_id, .. }) => {
+                    Some(ref ev @ MeetingEvent::MeetingStarted { .. }) => {
                         if state_machine.state() == RecorderState::StandbyPreRoll {
+                            let app_label = ev.source_app_label();
                             let promoted = match &opts.mode {
                                 RecordMode::SingleFile(path) => active
                                     .mixer_handle
@@ -1576,7 +1602,7 @@ mod windows_platform {
                                 } => {
                                     let mut cfg = ChunkedSessionConfig::new(
                                         data_dir.clone(),
-                                        app_id.as_str(),
+                                        &app_label,
                                         opts.sample_rate,
                                         *chunk_secs,
                                     );
@@ -1591,7 +1617,7 @@ mod windows_platform {
                             };
                             if let Some(flushed) = promoted {
                                 state_machine.promote_to_recording()?;
-                                active.active_meeting_app = Some(app_id.as_str().to_owned());
+                                active.active_meeting_app = Some(app_label.clone());
                                 active.on_promote_to_recording(
                                     now,
                                     &summary,
@@ -1600,7 +1626,7 @@ mod windows_platform {
                                     &stop_requested,
                                 )?;
                                 eprintln!(
-                                    "auto-detect: promoted standby -> recording (app={app_id}, preroll_frames={flushed})"
+                                    "auto-detect: promoted standby -> recording (app={app_label}, preroll_frames={flushed})"
                                 );
                                 if let Some(dur) = opts.duration {
                                     deadline = Some(
@@ -1944,9 +1970,12 @@ mod tests {
             candidates: Vec::new(),
         };
 
-        let block_60 = format_detection_snapshot(&[], &blacklist, &eval_60ms, false);
-        let block_110 = format_detection_snapshot(&[], &blacklist, &eval_110ms, false);
-        let block_160 = format_detection_snapshot(&[], &blacklist, &eval_160ms, false);
+        let detector_cfg = DetectorConfig::default();
+        let block_60 = format_detection_snapshot(&[], &blacklist, &detector_cfg, &eval_60ms, false);
+        let block_110 =
+            format_detection_snapshot(&[], &blacklist, &detector_cfg, &eval_110ms, false);
+        let block_160 =
+            format_detection_snapshot(&[], &blacklist, &detector_cfg, &eval_160ms, false);
 
         assert_eq!(
             block_60, block_110,
