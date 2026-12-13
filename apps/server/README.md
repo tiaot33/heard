@@ -8,16 +8,18 @@
    - `POST /api/v1/ingest/upload`（Bearer Token 鉴权 + SHA-256 幂等去重 + `ingest-meta.schema.json` 严格校验）
    - `inbox/` 目录监听：支持 `inbox/plaud/`、`inbox/anker/` 子目录自动标为 `offline_bean`，并优先从音频容器 `creation_time` 与文件名提取真实录制时间 `started_at`
    - 可插拔 `internal/pullsync` 调度与 `pull_sync_cursors` 游标底座（migration v6，支持外部 ID + SHA-256 双重去重，各适配器拥有独立轮询周期与独立退避状态），已内置 **安克录音豆 `AnkerLarkAdapter`**（`HEARD_ANKER_LARK_ENABLED=true`，调用本地已授权 `lark-cli` + 纯 Go 流式下载与 RFC 3533 Ogg 完整性校验）与 **Plaud V2 纯 Go `PlaudAdapter`**（`HEARD_PLAUD_ENABLED=true`，支持 `get_changes` 游标、`501` 回退 `list_recordings` 与 `0600` 令牌安全托管）
-2. **云端处理流水线与错字治理 (`pipeline`)**：
-   - 跨设备时间轴合并（双轨为主轨、单轨为备份轨）、`ffmpeg` 左右声道拆分（兼容 WAV 与双轨 Ogg Opus）
-   - **个人热词表 ASR 引导**：通过 MCP 工具（`manage_hotwords`）或 HTTP API（`GET|POST|DELETE /api/v1/hotwords`）维护人名/专有名词热词，自动透传 OpenAI `prompt` 与 Deepgram `keyterm`
-   - **可选 LLM 稀疏词级 Patch 错字校对**：开启 `HEARD_CORRECTION_ENABLED=true` 后，按窗口仅输出词级替换补丁并校验原句匹配，写入 `corrected_text`（永不修改原始 `text`），由 FTS5、切块与纪要消费
-   - 语义切块与 Embedding、说话人统计与 LLM 纪要/待审草稿生成
-3. **存储与混合检索 (`db` / `search` / `service`)**：纯 Go SQLite（`modernc.org/sqlite`，零 CGO，当前 schema v8）+ FTS5 中文全文检索 + 进程内余弦语义检索。
+2. **云端处理流水线、长录音切分与错字治理 (`pipeline` / `vad`)**：
+   - **长单轨录音解耦与可插拔 VAD 切分**：针对 8~24 小时全天连续单轨录音，将原始录音档案（`raw_recordings`）与逻辑片段会话（`sessions`）解耦，由异步 `slice` 任务切分为独立片段。支持按需调用轻量本地 Silero VAD CLI（`--threads 1`，空闲零常驻内存）并在未配置时自动降级到 `ffmpeg` 带通滤波 + `silencedetect`；自动裁剪片段内部长静音并将转写时间戳精确映射回原录音真实壁钟时间，磁盘零音频副本复制。
+   - **跨设备时间窗口减法去重**：同一时段同时存在电脑双轨与外部单轨录音时，仅对重合区间挂载为备份轨并跳过重复 ASR，未覆盖/溢出区间独立转写，避免跨多场会话的无界传递合并。
+   - **通用会话分类与短片段/噪声治理**：支持 `meeting`、`conversation`、`voice_note`、`media_or_noise` 四类会话；不超过 `pipeline.short_episode_max_duration`（默认 `60s`）的短片段走轻量化路径，媒体外放与环境杂音默认折叠（可按需展开）。
+   - **双轨拆声道与个人热词表 ASR 引导**：`ffmpeg` 左右声道拆分（兼容 WAV 与双轨 Ogg Opus）；通过 MCP 工具（`manage_hotwords`）或 HTTP API（`GET|POST|DELETE /api/v1/hotwords`）维护人名/专有名词热词，自动透传 OpenAI `prompt` 与 Deepgram `keyterm`。
+   - **可选 LLM 稀疏词级 Patch 错字校对**：开启 `HEARD_CORRECTION_ENABLED=true` 后，按窗口仅输出词级替换补丁并校验原句匹配，写入 `corrected_text`（永不修改原始 `text`），由 FTS5、切块与摘要消费。
+   - **语义切块与统计摘要**：语义切块与 Embedding、说话人统计、LLM 摘要与待审草稿生成（注：跨场说话人声纹识别不在服务端范围内，留待可选的 `apps/local-infer` 扩展）。
+3. **存储与混合检索 (`db` / `search` / `service`)**：纯 Go SQLite（`modernc.org/sqlite`，零 CGO）+ FTS5 中文全文检索 + 进程内余弦语义检索；支持单日时间轴查询、绝对壁钟时间戳（RFC 3339）、按 `kind` 筛选与噪声折叠。
 4. **Streamable HTTP MCP 与极薄 Web 管理台 (`mcp` / `httpapi` / `web`)**：
-   - **Streamable HTTP MCP**（`POST /mcp`，Bearer Token 鉴权）：提供 7 个记忆检索、统计、草稿提议与热词管理工具，工具契约见 [contracts/mcp-tools.md](../../contracts/mcp-tools.md)
+   - **Streamable HTTP MCP**（`POST /mcp`，Bearer Token 鉴权）：保持 7 个核心工具，支持单日时间轴浏览（`date` / `timezone` / `order`）、`kind` 过滤、噪声折叠（`include_noise` / `hidden_noise_count`）与绝对壁钟时间戳，契约见 [contracts/mcp-tools.md](../../contracts/mcp-tools.md)
    - **HTTP API**：`GET /healthz`、`POST /api/v1/ingest/upload`、`GET /api/v1/jobs/{job_id}`、`GET /api/v1/drafts`、`POST /api/v1/drafts/{draft_id}/approve|reject`、`GET|POST|DELETE /api/v1/hotwords`、`GET /api/v1/pullsync/status`、`POST /api/v1/pullsync/{source}/sync`、`POST /api/v1/pullsync/plaud/token`
-   - **内嵌 `embed.FS` 极薄 Web UI**（`GET /`，纯离线零外部 CDN）：统计看板、会话与原声回听（HTTP Range 拖拽定位，自动识别浏览器 Ogg Opus 兼容性）、草稿审阅（批准/拒绝）、拖拽手动上传音频。
+   - **内嵌 `embed.FS` 极薄 Web UI**（`GET /`，纯离线零外部 CDN）：统计看板（含按 `kind` 分布）、单日时间轴与类型筛选、噪声折叠开关、原声回听（HTTP Range 拖拽定位，自动识别浏览器 Ogg Opus 兼容性）、草稿审阅（批准/拒绝）、拖拽手动上传音频。
 
 ## 统一配置文件 (`config.yaml`)
 
@@ -29,6 +31,40 @@
   - 未显式指定时：自动探测 `<data-dir>/config.yaml`；文件不存在则静默跳过（100% 兼容纯环境变量部署），存在但格式错误或不可读则启动报错。
 - **四层优先级（高 -> 低）**：`显式 CLI 参数` > `非空环境变量 (HEARD_*)` > `config.yaml` > `内置默认值（含容器 HEARD_DEFAULT_*）`。未传入的 CLI 默认参数（如 `--correction-enabled=false`）不会覆盖 `config.yaml` 中的配置。
 - **严格校验与安全提醒**：解析启用 `KnownFields(true)`，任何拼写错误或未知字段都会立即阻断启动且不回显密钥值；在非 Windows 平台上，若 `config.yaml` 包含密钥字段且权限宽于 `0600`，启动日志会输出 `WARN` 提示执行 `chmod 600`。
+
+## 长录音 VAD 切分与 Silero VAD CLI 契约
+
+当收件箱收到超过 `vad.min_duration`（默认 `20m`）的单轨连续长录音（如 8~24 小时全天录音豆文件）时，服务端先将其落盘为 `raw_recordings` 并派发异步 `slice` 任务，按 `vad.min_gap`（默认 `3m`）与 `vad.max_episode_duration`（默认 `45m`）切出独立逻辑片段 `sessions`：
+
+- **运行模式（`vad.mode` / `HEARD_VAD_MODE`）**：
+  - `auto`（默认）：若配置了 `vad.silero_bin`（`HEARD_VAD_SILERO_BIN`），优先以短命子进程运行 Silero VAD；未配置或不可用时自动降级到内置 `ffmpeg` 带通滤波 + `silencedetect`（门限由 `vad.ffmpeg_noise_db` 控制，默认 `-35` dB）。
+  - `silero`：强制使用 `silero_bin`，不回退。
+  - `ffmpeg`：仅使用 `ffmpeg` 静音检测。
+  - `disabled`：关闭自动切分，整段音频作为单个会话处理。
+- **内部静音裁剪与零磁盘复制**：片段内部超过 `vad.trim_silence_gap`（默认 `20s`）的连续静音会在送云端 ASR 前裁剪，转写返回时间戳按映射表精确还原为原始长录音中的偏移与绝对壁钟时间；原始音频仅在归档目录保存一份，不因切分在磁盘生成重复音频副本。
+- **短片段与噪声处理**：不超过 `pipeline.short_episode_max_duration`（默认 `60s`）的片段走轻量处理路径；媒体外放与环境噪声归类为 `media_or_noise` 并在默认检索/列表/统计中折叠。跨场说话人声纹识别仍超出服务端范围，留待可选 `apps/local-infer` 承接。
+
+### Silero VAD CLI 外部二进制契约
+
+服务端不常驻加载神经网络模型，而是按需拉起外部轻量原生 CLI（处理完立即退出，不占常驻内存），调用方式固定为：
+
+```bash
+<silero_bin> --input <audio_path> [--model <silero_model>] --threshold <silero_threshold> --threads 1
+```
+
+- `--model <silero_model>` 仅在配置了非空 `vad.silero_model`（`HEARD_VAD_SILERO_MODEL`）时追加。
+- `--threshold` 传入 `vad.silero_threshold`（默认 `0.5`），固定 `--threads 1` 以适配 1C1G / 2C2G 低配 VPS。
+- 进程须向标准输出（stdout）打印以下两种 JSON 结构之一（单位毫秒，非零退出码视为失败）：
+
+```json
+[{"start_ms": 1200, "end_ms": 8450}, {"start_ms": 14200, "end_ms": 31000}]
+```
+
+或包装对象形式：
+
+```json
+{"segments": [{"start_ms": 1200, "end_ms": 8450}, {"start_ms": 14200, "end_ms": 31000}]}
+```
 
 ## 本地运行
 

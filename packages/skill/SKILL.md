@@ -2,31 +2,38 @@
 name: heard
 description: >-
   Query and analyze the user's personal voice memory archive (meetings, conversations,
-  voice stats, transcripts, summaries, key conclusions) via heard Streamable HTTP MCP tools,
-  propose reviewed edits without altering raw transcripts, and maintain personal ASR hotwords.
+  voice notes, daily timelines, voice stats, transcripts, summaries, key conclusions) via
+  heard Streamable HTTP MCP tools, propose reviewed edits without altering raw transcripts,
+  and maintain personal ASR hotwords.
 ---
 
 # heard — 个人语音记忆查询、草稿与热词操作守则
 
 所有与 `heard` 记忆库的 AI 交互均通过 `heard` 服务端暴露的 **Streamable HTTP MCP**（`POST /mcp`，Bearer Token 鉴权）完成；服务端不提供查询/运维 CLI，也不通过远程 MCP 接收音频文件上传（音频提交由录音客户端、Web 管理台拖拽上传、`inbox/` 或硬件拉取完成）。
 
-当你代表用户查阅过往会议、对话原话、个人发言统计、提议修订或维护个人热词表时，必须遵守以下顺序与约束：
+当你代表用户查阅过往会议、日常对话、语音备忘、全天录音片段、个人发言统计、提议修订或维护个人热词表时，必须遵守以下顺序与约束：
 
-## 1. 先看概览与统计，按需分页拉原文（严禁一口气拉爆上下文）
+## 1. 先看概览、时间轴与统计，按需分页拉原文（严禁一口气拉爆上下文）
 
-1. **回答整体趋势 / 周期复盘类问题**（如“这周开了多久会”“我发言占比多少”）：
-   * 优先调用 `get_voice_stats` 和 `list_sessions`。
-2. **查找特定人物、主题或历史细节**（如“上个月谁提过报价”）：
-   * 先调用 `search_memories` 定位命中的 `session_id` 和时间戳片段；
-   * 需要背景时调用 `get_session_overview` 读纪要、关键结论、标签、参会人统计与当前 `pending_drafts`；
+1. **回答单日时间轴 / 特定时段问题**（如“今天下午三点前后和谁聊了什么”“昨天上午都干了啥”）：
+   * 优先调用 `list_sessions(date="YYYY-MM-DD", timezone="Asia/Shanghai")`（按用户所在时区传入 IANA 时区或 `±HH:MM`；传入 `date` 时默认 `order="asc"` 正序返回当天时间轴），查看全天片段的起止时间、`kind` 与摘要，定位目标时段后再调用 `get_session_overview` 或 `get_transcript_page`。
+   * 如需在某一天内按关键词定位，可直接调用 `search_memories(query=..., date="YYYY-MM-DD", timezone=...)`。
+2. **回答整体趋势 / 周期复盘类问题**（如“这周开了多久会”“各类对话和备忘各占多少”）：
+   * 优先调用 `get_voice_stats`（返回 `by_kind` 与 `hidden_noise_count`，默认排除 `media_or_noise`）和 `list_sessions`。
+3. **查找特定人物、主题或历史细节**（如“上个月谁提过报价”）：
+   * 先调用 `search_memories`（可按 `date`、`timezone`、`kind`、`source_type`、`speaker` 过滤）定位命中的 `session_id` 与时间戳片段；
+   * 需要背景时调用 `get_session_overview` 读 `kind`、摘要、关键结论、标签、说话人统计与当前 `pending_drafts`；
    * 只有在需要核对确切原话时，才调用 `get_transcript_page`（每次仅拉取 200~500 字，必要时按 `page` 或 `from_ms` 翻页）。
+4. **尊重默认折叠的噪声片段（`media_or_noise`）**：
+   * `list_sessions`、`search_memories` 默认 `include_noise=false`，会折叠电视/播客外放或环境杂音类片段，并在结果中返回 `hidden_noise_count`。
+   * 日常回答无需主动展开这些片段；只有在用户明确要求排查误判或查找媒体/环境声音时，才传 `include_noise=true` 或 `kind="media_or_noise"`。
 
 ## 2. 严格溯源，禁止编造
 
-* 引用会议结论或对话原话时，**必须附带**：日期、会议标题（或会议软件/来源，如 `腾讯会议` / `线下导入`）、说话人与时间戳（例如 `2026-12-10 · 腾讯会议 · [我] 14:22`）。
-* 搜不到或上下文不足时，**直接如实说明未找到**，严禁脑补或把不同会议的内容混在一起拼凑。
+* 引用结论或对话原话时，**必须附带**：日期、绝对壁钟时间 `HH:MM`（优先取 `start_at` / `end_at` 换算为用户本地时区）、会话标题或来源/类型（如 `腾讯会议` / `线下对话` / `语音备忘`）与说话人（例如 `2026-12-10 15:12 · 线下对话 · [我]` 或 `2026-12-10 14:22 · 腾讯会议 · spk_1`）。
+* 搜不到或上下文不足时，**直接如实说明未找到**，严禁脑补或把不同片段的内容混在一起拼凑。
 
-## 3. 修改纪要、标题或标记说话人真名：先看已有草稿，再提修订
+## 3. 修改摘要、标题或标记说话人真名：先看已有草稿，再提修订
 
 * 永远不要试图覆写或篡改原始逐字稿记录；所有修改都必须走 `propose_edit` 生成待审草稿（`status: "pending_review"`），提醒用户在 Web 管理台确认。
 * **避免重复提交**：调用 `propose_edit` 之前，先检查 `get_session_overview` 返回的 `pending_drafts`（最近最多 20 条待审草稿），确认不存在相同或冲突的修订提案。同一会话下规范化内容相同的重复待审草稿也会被服务端直接拒绝。
@@ -52,7 +59,7 @@ description: >-
    ```
    * `title` 为必填非空字符串。
 
-3. **`update_summary`**（更新会议摘要与可选关键结论）
+3. **`update_summary`**（更新会话摘要与可选关键结论）
    ```json
    {
      "summary": "评审了 Q4 硬件与云服务报价方案，确认交付节点。",

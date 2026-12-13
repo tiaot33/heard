@@ -67,8 +67,37 @@ pipeline:
   lease_ttl: "5m"
   # 任务队列轮询间隔
   poll_interval: "2s"
-  # ffmpeg 可执行文件路径（用于双轨拆声道与轻量转码）
+  # ffmpeg 可执行文件路径（用于双轨拆声道、长录音切分回退与轻量转码）
   ffmpeg_bin: "ffmpeg"
+  # 短片段轻量化处理上限（不超过该时长的独立片段走轻量路径，默认 60s）
+  short_episode_max_duration: "60s"
+
+vad:
+  # 长单轨录音自动 VAD 切分模式：auto | silero | ffmpeg | disabled
+  # auto 模式下若配置了 silero_bin 则优先调用 Silero VAD CLI，否则自动回退到 ffmpeg
+  mode: "auto"
+  # 触发自动 VAD 切分的最短原始单轨时长（低于此值直接作为单个会话处理）
+  min_duration: "20m"
+  # 可选轻量本地 Silero VAD CLI 可执行文件路径
+  # 调用约定：<bin> --input <path> [--model <path>] --threshold <float> --threads 1
+  # 标准输出 JSON：[{"start_ms":...,"end_ms":...}] 或 {"segments":[{"start_ms":...,"end_ms":...}]}
+  silero_bin: ""
+  # 可选 Silero VAD 模型文件路径（非空时以 --model 传给 silero_bin）
+  silero_model: ""
+  # Silero VAD 人声检测阈值（默认 0.5）
+  silero_threshold: 0.5
+  # 切分相邻独立逻辑片段（episode）的最小静音间隔
+  min_gap: "3m"
+  # 单个逻辑片段的最大时长上限（超长连续对话按此切段）
+  max_episode_duration: "45m"
+  # 片段内部可裁剪的连续静音阈值（仅裁剪送检静音并精确映射回原录音时间偏移，不复制磁盘原件）
+  trim_silence_gap: "20s"
+  # 视为有效语音的最短持续时长（过滤极短杂音）
+  min_speech_duration: "2s"
+  # 有效语音前后保留的缓冲时长（避免切掉首尾音节）
+  padding: "500ms"
+  # ffmpeg silencedetect 回退模式的静音阈值（单位 dB，默认 -35）
+  ffmpeg_noise_db: -35
 
 pullsync:
   plaud:
