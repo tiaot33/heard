@@ -51,6 +51,7 @@ type Hit struct {
 	SourceApp    string  `json:"source_app"`
 	StartMs      int64   `json:"start_ms"`
 	EndMs        int64   `json:"end_ms"`
+	SegmentSeq   *int    `json:"segment_seq,omitempty"`
 	Speaker      string  `json:"speaker"`
 	SpeakerLabel string  `json:"speaker_label"`
 	Snippet      string  `json:"snippet"`
@@ -198,7 +199,7 @@ func (s *Searcher) searchLexical(ctx context.Context, rawQuery string, f compile
 		sqlBuf.WriteString(`
 			SELECT
 				ts.session_id, s.title, s.started_at, s.source_type, s.source_app,
-				ts.start_ms, ts.end_ms, ts.speaker_label, COALESCE(ss.display_name, ''),
+				ts.seq, ts.start_ms, ts.end_ms, ts.speaker_label, COALESCE(ss.display_name, ''),
 				COALESCE(NULLIF(ts.corrected_text, ''), ts.text)
 			FROM transcript_segments_fts
 			JOIN transcript_segments ts ON ts.id = transcript_segments_fts.rowid
@@ -212,7 +213,7 @@ func (s *Searcher) searchLexical(ctx context.Context, rawQuery string, f compile
 		sqlBuf.WriteString(`
 			SELECT
 				ts.session_id, s.title, s.started_at, s.source_type, s.source_app,
-				ts.start_ms, ts.end_ms, ts.speaker_label, COALESCE(ss.display_name, ''),
+				ts.seq, ts.start_ms, ts.end_ms, ts.speaker_label, COALESCE(ss.display_name, ''),
 				COALESCE(NULLIF(ts.corrected_text, ''), ts.text)
 			FROM transcript_segments ts
 			JOIN sessions s ON s.id = ts.session_id
@@ -246,14 +247,16 @@ func (s *Searcher) searchLexical(ctx context.Context, rawQuery string, f compile
 	for rows.Next() {
 		var (
 			h           Hit
+			segSeq      int
 			displayName string
 		)
 		if err := rows.Scan(
 			&h.SessionID, &h.Title, &h.StartedAt, &h.SourceType, &h.SourceApp,
-			&h.StartMs, &h.EndMs, &h.SpeakerLabel, &displayName, &h.Snippet,
+			&segSeq, &h.StartMs, &h.EndMs, &h.SpeakerLabel, &displayName, &h.Snippet,
 		); err != nil {
 			return nil, fmt.Errorf("scan lexical search hit: %w", err)
 		}
+		h.SegmentSeq = new(segSeq)
 		h.Speaker = cmp.Or(displayName, h.SpeakerLabel)
 		h.MatchType = "fts"
 		hits = append(hits, h)
@@ -359,10 +362,71 @@ func (s *Searcher) searchSemantic(ctx context.Context, rawQuery string, f compil
 			}
 			h = narrowed
 		}
+		if h.SegmentSeq == nil {
+			seq, ok, err := s.resolveSemanticHitSegmentSeq(ctx, h)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				h.SegmentSeq = new(seq)
+			}
+		}
 		hits[i] = h
 	}
 	sortHitsByExactScore(hits)
 	return hits, nil
+}
+
+func (s *Searcher) resolveSemanticHitSegmentSeq(ctx context.Context, h Hit) (int, bool, error) {
+	rows, err := s.store.Reader().QueryContext(ctx, `
+		SELECT seq, start_ms, end_ms, speaker_label
+		FROM transcript_segments
+		WHERE session_id = ?
+		  AND start_ms <= ?
+		  AND end_ms >= ?
+		ORDER BY seq ASC, id ASC
+	`, h.SessionID, h.EndMs, h.StartMs)
+	if err != nil {
+		return 0, false, fmt.Errorf("resolve semantic hit segment seq: %w", err)
+	}
+	defer rows.Close()
+
+	var (
+		bestSeq  int
+		bestRank int
+	)
+	for rows.Next() {
+		var (
+			segSeq   int
+			sMs, eMs int64
+			lbl      string
+		)
+		if err := rows.Scan(&segSeq, &sMs, &eMs, &lbl); err != nil {
+			return 0, false, fmt.Errorf("scan semantic hit segment seq: %w", err)
+		}
+		if !rangesOverlap(h.StartMs, h.EndMs, sMs, eMs) {
+			continue
+		}
+		rank := 1
+		sameSpeaker := h.SpeakerLabel != "" && lbl == h.SpeakerLabel
+		sameStart := sMs == h.StartMs
+		switch {
+		case sameSpeaker && sameStart:
+			return segSeq, true, nil
+		case sameSpeaker:
+			rank = 3
+		case sameStart:
+			rank = 2
+		}
+		if rank > bestRank {
+			bestRank = rank
+			bestSeq = segSeq
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, false, fmt.Errorf("iterate semantic hit segment seq: %w", err)
+	}
+	return bestSeq, bestRank > 0, nil
 }
 
 type scoredChunkDetail struct {
@@ -450,7 +514,7 @@ func (s *Searcher) narrowMultiSpeakerHit(ctx context.Context, h Hit, cs *cachedS
 	}
 
 	query := `
-		SELECT speaker_label, start_ms, end_ms, COALESCE(NULLIF(corrected_text, ''), text)
+		SELECT seq, speaker_label, start_ms, end_ms, COALESCE(NULLIF(corrected_text, ''), text)
 		FROM transcript_segments
 		WHERE session_id = ?
 		  AND start_ms <= ?
@@ -466,6 +530,7 @@ func (s *Searcher) narrowMultiSpeakerHit(ctx context.Context, h Hit, cs *cachedS
 
 	var (
 		firstSeg = true
+		firstSeq int
 		minStart int64
 		maxEnd   int64
 		firstLbl string
@@ -473,17 +538,19 @@ func (s *Searcher) narrowMultiSpeakerHit(ctx context.Context, h Hit, cs *cachedS
 	)
 	for rows.Next() {
 		var (
+			segSeq   int
 			lbl      string
 			sMs, eMs int64
 			segText  string
 		)
-		if err := rows.Scan(&lbl, &sMs, &eMs, &segText); err != nil {
+		if err := rows.Scan(&segSeq, &lbl, &sMs, &eMs, &segText); err != nil {
 			return h, fmt.Errorf("scan narrowed segment: %w", err)
 		}
 		if !rangesOverlap(h.StartMs, h.EndMs, sMs, eMs) {
 			continue
 		}
 		if firstSeg {
+			firstSeq = segSeq
 			minStart = sMs
 			maxEnd = eMs
 			firstLbl = lbl
@@ -505,6 +572,7 @@ func (s *Searcher) narrowMultiSpeakerHit(ctx context.Context, h Hit, cs *cachedS
 	}
 
 	if !firstSeg && len(segTexts) > 0 {
+		h.SegmentSeq = new(firstSeq)
 		h.StartMs = minStart
 		h.EndMs = maxEnd
 		h.SpeakerLabel = firstLbl

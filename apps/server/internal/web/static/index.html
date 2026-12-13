@@ -43,6 +43,12 @@
         草稿审阅
         <span id="drafts-badge" class="tab-badge hidden">0</span>
       </button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="hotwords" type="button">
+        热词表
+      </button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="ops" type="button">
+        任务与同步
+      </button>
       <button class="tab" role="tab" aria-selected="false" data-tab="upload" type="button">
         手动上传
       </button>
@@ -124,7 +130,7 @@
         <div class="panel-header">
           <h2>会话与原声</h2>
           <form id="sessions-filter-form" class="toolbar filter-bar">
-            <input id="filter-search" class="input" type="search" placeholder="筛选已加载标题/摘要" aria-label="筛选标题或摘要">
+            <input id="filter-search" class="input input-search" type="search" placeholder="搜索记忆内容（全文/语义检索）" aria-label="搜索记忆内容">
             <select id="filter-source-type" class="input" aria-label="来源类型">
               <option value="">全部来源</option>
               <option value="desktop_macos">macOS 电脑</option>
@@ -135,6 +141,7 @@
               <option value="manual_import">手动导入</option>
             </select>
             <input id="filter-source-app" class="input input-sm" type="text" placeholder="应用 (如 feishu)" aria-label="应用">
+            <input id="filter-speaker" class="input input-sm" type="text" placeholder="说话人 (检索)" aria-label="说话人">
             <input id="filter-tag" class="input input-sm" type="text" placeholder="标签" aria-label="标签">
             <button class="btn btn-primary" type="submit">查询</button>
             <button id="filter-reset-btn" class="btn btn-ghost" type="button">重置</button>
@@ -156,11 +163,38 @@
             <div id="session-detail-content" class="hidden">
               <div class="card detail-card">
                 <div class="detail-head">
-                  <div>
+                  <div class="detail-title-wrap">
                     <h3 id="detail-title"></h3>
                     <div id="detail-meta" class="meta-row"></div>
                   </div>
-                  <span id="detail-status" class="badge"></span>
+                  <div class="detail-head-actions">
+                    <span id="detail-status" class="badge"></span>
+                    <button id="detail-edit-btn" class="btn btn-ghost btn-sm" type="button">编辑</button>
+                    <button id="detail-delete-btn" class="btn btn-danger btn-sm" type="button">删除</button>
+                  </div>
+                </div>
+                <form id="detail-edit-form" class="inline-edit-box hidden">
+                  <div class="inline-edit-grid">
+                    <label class="field">
+                      <span>会话标题</span>
+                      <input id="detail-edit-title-input" class="input" type="text" required>
+                    </label>
+                    <label class="field">
+                      <span>标签（逗号分隔）</span>
+                      <input id="detail-edit-tags-input" class="input" type="text" placeholder="例如：架构, 复盘">
+                    </label>
+                  </div>
+                  <div class="toolbar">
+                    <button id="detail-edit-save-btn" class="btn btn-primary btn-sm" type="submit">保存</button>
+                    <button id="detail-edit-cancel-btn" class="btn btn-ghost btn-sm" type="button">取消</button>
+                  </div>
+                </form>
+                <div id="detail-delete-confirm" class="confirm-bar hidden">
+                  <span id="detail-delete-confirm-text">确认永久删除该会话及其独享原声文件？此操作不可撤销。</span>
+                  <div class="toolbar">
+                    <button id="detail-delete-confirm-btn" class="btn btn-danger btn-sm" type="button">确认删除</button>
+                    <button id="detail-delete-cancel-btn" class="btn btn-ghost btn-sm" type="button">取消</button>
+                  </div>
                 </div>
                 <div id="detail-tags" class="tag-cloud"></div>
 
@@ -190,7 +224,7 @@
                 </div>
 
                 <div class="detail-section">
-                  <h4>说话人分布</h4>
+                  <h4>说话人分布（点击说话人直接重命名）</h4>
                   <div id="detail-speakers" class="bar-list"></div>
                 </div>
               </div>
@@ -228,6 +262,79 @@
           </div>
         </div>
         <div id="drafts-list" class="draft-list"></div>
+      </section>
+
+      <section id="panel-hotwords" class="panel hidden" data-panel="hotwords">
+        <div class="panel-header">
+          <div class="toolbar">
+            <h2>热词表</h2>
+            <span id="hotwords-count" class="badge badge-muted">0 条</span>
+          </div>
+          <button id="hotwords-refresh-btn" class="btn btn-ghost" type="button">刷新</button>
+        </div>
+
+        <div class="card hotwords-card">
+          <form id="hotwords-add-form" class="hotwords-form">
+            <label class="field">
+              <span>批量添加热词（支持换行、英文逗号或中文逗号分隔，用于 ASR 与错字校对）</span>
+              <textarea id="hotwords-input" class="input textarea" rows="3" placeholder="例如：飞书妙记, CoreAudio，WASAPI&#10;Ogg Opus"></textarea>
+            </label>
+            <div class="toolbar">
+              <button id="hotwords-add-btn" class="btn btn-primary" type="submit">添加热词</button>
+              <span id="hotwords-feedback" class="muted"></span>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <h3>已配置热词</h3>
+          <div id="hotwords-list" class="hotwords-list"></div>
+        </div>
+      </section>
+
+      <section id="panel-ops" class="panel hidden" data-panel="ops">
+        <div class="ops-section">
+          <div class="panel-header">
+            <h2>处理队列任务</h2>
+            <div class="toolbar">
+              <div class="segmented" role="group" aria-label="任务状态">
+                <button class="seg-btn active" data-job-status="" type="button">全部</button>
+                <button class="seg-btn" data-job-status="failed" type="button">失败</button>
+                <button class="seg-btn" data-job-status="queued" type="button">排队中</button>
+                <button class="seg-btn" data-job-status="processing" type="button">处理中</button>
+                <button class="seg-btn" data-job-status="done" type="button">已完成</button>
+              </div>
+              <button id="jobs-refresh-btn" class="btn btn-ghost" type="button">刷新</button>
+            </div>
+          </div>
+          <div class="card table-card">
+            <div id="jobs-list"></div>
+          </div>
+        </div>
+
+        <div class="ops-section">
+          <div class="panel-header">
+            <h2>硬件 PullSync 同步</h2>
+            <button id="pullsync-refresh-btn" class="btn btn-ghost" type="button">刷新状态</button>
+          </div>
+          <div id="pullsync-sources" class="grid-2"></div>
+
+          <div class="card pullsync-token-card">
+            <h3>导入 Plaud OAuth Token</h3>
+            <p class="muted">粘贴 Plaud OAuth JSON 或选择本地 JSON 文件导入服务端。提交后输入框将立即清空，页面不会回显任何原始 Token。</p>
+            <form id="plaud-token-form" class="hotwords-form" autocomplete="off">
+              <label class="field">
+                <span>Plaud Token JSON</span>
+                <textarea id="plaud-token-input" class="input textarea mono-input" rows="4" placeholder='{"access_token":"...","refresh_token":"...","expires_at":1790000000}' autocomplete="off" spellcheck="false"></textarea>
+              </label>
+              <div class="toolbar">
+                <input id="plaud-token-file" class="input input-file" type="file" accept=".json,application/json" aria-label="选择 Plaud Token JSON 文件">
+                <button id="plaud-token-submit-btn" class="btn btn-primary" type="submit">导入 Token</button>
+                <span id="plaud-token-feedback" class="muted"></span>
+              </div>
+            </form>
+          </div>
+        </div>
       </section>
 
       <section id="panel-upload" class="panel hidden" data-panel="upload">

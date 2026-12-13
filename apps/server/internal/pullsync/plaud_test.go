@@ -23,7 +23,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
+	"github.com/tiaot33/heard/apps/server/internal/service"
 )
 
 func makeFakeJWT(alg string, exp int64) string {
@@ -2499,5 +2501,154 @@ func TestPlaud64KiBImportPrettyPrintReadbackRefreshRedactionAndPreLockPathValida
 		if _, err := os.Stat(lockPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("unexpected lock file created at %s: err=%v", lockPath, err)
 		}
+	}
+}
+
+func TestPlaudDeleteSessionThenListRecordingsFallbackAdvancesCursor(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	archiveDir := filepath.Join(dataDir, "archive")
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ingestSvc, err := ingest.NewService(store, archiveDir, logger)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+	appSvc, err := service.New(store, nil)
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	wav1 := makeTestWAV(1, 8000, 1000, 0x71)
+	wav2 := makeTestWAV(1, 8000, 1000, 0x72)
+
+	var (
+		srvURL         string
+		phase          atomic.Int32
+		getRec1Calls   atomic.Int32
+		download1Calls atomic.Int32
+	)
+	phase.Store(1)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v2/read/get_changes", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotImplemented)
+		_, _ = io.WriteString(w, `{"error":{"code":"UNSUPPORTED","message":"get_changes unavailable"}}`)
+	})
+	mux.HandleFunc("POST /api/v2/read/list_recordings", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if phase.Load() == 1 {
+			_, _ = io.WriteString(w, `{"recordings":[{"file_id":"f-del","name":"To Be Deleted","created_at_ms":1765500000000,"duration_ms":1000}],"next_cursor":null}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"recordings":[{"file_id":"f-new","name":"Brand New","created_at_ms":1765503600000,"duration_ms":1000},{"file_id":"f-del","name":"To Be Deleted","created_at_ms":1765500000000,"duration_ms":1000}],"next_cursor":null}`)
+	})
+	mux.HandleFunc("POST /api/v2/read/get_recording", func(w http.ResponseWriter, r *http.Request) {
+		var req plaudGetRecordingRequest
+		_ = json.UnmarshalRead(r.Body, &req)
+		if req.FileID == "f-del" {
+			getRec1Calls.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"contents":[{"object_id":"o","content_type":"AUDIO","mime_type":"audio/wav","download_available":true,"download_url":"%s/dl/%s"}]}`, srvURL, req.FileID)
+	})
+	mux.HandleFunc("GET /dl/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("id") == "f-del" {
+			download1Calls.Add(1)
+			_, _ = w.Write(wav1)
+			return
+		}
+		_, _ = w.Write(wav2)
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	srvURL = srv.URL
+
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	tokenFile := writeTestPlaudToken(t, t.TempDir(), PlaudTokenSet{
+		AccessToken: "plaud-fallback-del-access",
+		ExpiresAt:   now.Add(2 * time.Hour).UnixMilli(),
+	})
+
+	adapter, err := NewPlaudAdapter(PlaudAdapterConfig{
+		APIBaseURL:     srv.URL,
+		ReadAPIBaseURL: srv.URL,
+		TokenFile:      tokenFile,
+		HTTPClient:     srv.Client(),
+		DownloadClient: srv.Client(),
+		IsSynced: func(checkCtx context.Context, externalID string) bool {
+			existing, ok, err := store.GetPullSyncItem(checkCtx, PlaudSourceName, externalID)
+			if err != nil || !ok {
+				return false
+			}
+			if existing.Status == db.PullSyncItemStatusDeleted {
+				return true
+			}
+			intact, checkErr := ingestSvc.IsAssetArchiveIntact(checkCtx, existing.AssetID)
+			return checkErr == nil && intact
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewPlaudAdapter: %v", err)
+	}
+	runner, err := NewRunner(RunnerConfig{Store: store, Ingest: ingestSvc, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	st1, err := runner.SyncOnce(ctx, adapter)
+	if err != nil {
+		t.Fatalf("initial SyncOnce: %v", err)
+	}
+	if st1.Ingested != 1 || st1.Cursor == "" {
+		t.Fatalf("unexpected initial sync stats: %+v", st1)
+	}
+
+	itemBefore, ok, err := store.GetPullSyncItem(ctx, PlaudSourceName, "f-del")
+	if err != nil || !ok || itemBefore.SessionID == "" {
+		t.Fatalf("GetPullSyncItem f-del before delete: item=%+v ok=%v err=%v", itemBefore, ok, err)
+	}
+
+	delOut, err := appSvc.DeleteSession(ctx, itemBefore.SessionID, archiveDir)
+	if err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	if !delOut.Deleted || delOut.FilesDeleted != 1 {
+		t.Fatalf("unexpected DeleteSession output: %+v", delOut)
+	}
+
+	itemAfter, ok, err := store.GetPullSyncItem(ctx, PlaudSourceName, "f-del")
+	if err != nil || !ok || itemAfter.Status != db.PullSyncItemStatusDeleted {
+		t.Fatalf("expected pull_sync_items status='deleted', got item=%+v ok=%v err=%v", itemAfter, ok, err)
+	}
+
+	phase.Store(2)
+	st2, err := runner.SyncOnce(ctx, adapter)
+	if err != nil {
+		t.Fatalf("second SyncOnce after DeleteSession failed: %v", err)
+	}
+	if st2.Ingested != 1 || st2.Skipped != 1 {
+		t.Fatalf("second SyncOnce stats = %+v, want ingested=1 skipped=1", st2)
+	}
+	if st2.Cursor == st1.Cursor {
+		t.Fatalf("expected list_recordings cursor to advance after f-new, stayed %q", st2.Cursor)
+	}
+	if getRec1Calls.Load() != 1 || download1Calls.Load() != 1 {
+		t.Fatalf("deleted recording f-del was unexpectedly re-fetched: get_recording=%d download=%d", getRec1Calls.Load(), download1Calls.Load())
+	}
+	var sessCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&sessCount); err != nil {
+		t.Fatalf("count sessions: %v", err)
+	}
+	if sessCount != 1 {
+		t.Fatalf("sessions count = %d, want 1 (only f-new, f-del not resurrected)", sessCount)
 	}
 }

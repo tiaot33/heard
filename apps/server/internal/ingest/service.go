@@ -1098,15 +1098,18 @@ func insertJob(ctx context.Context, tx *sql.Tx, sessionID, assetID, nowStr strin
 
 func upsertPullSyncItemTx(ctx context.Context, tx *sql.Tx, sourceName, externalID, assetID, sessionID, hash, createdAt string) error {
 	_, err := tx.ExecContext(ctx, `
-		INSERT INTO pull_sync_items (source_name, external_id, asset_id, session_id, sha256, created_at)
-		VALUES (?, ?, ?, ?, ?, ?)
+		INSERT INTO pull_sync_items (source_name, external_id, asset_id, session_id, sha256, status, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(source_name, external_id) DO UPDATE SET
 			asset_id = excluded.asset_id,
 			session_id = excluded.session_id,
 			sha256 = excluded.sha256
-		WHERE pull_sync_items.asset_id = ''
-		   OR NOT EXISTS (SELECT 1 FROM audio_assets WHERE id = pull_sync_items.asset_id)
-	`, sourceName, externalID, assetID, sessionID, hash, createdAt)
+		WHERE pull_sync_items.status != ?
+		  AND (
+			pull_sync_items.asset_id = ''
+			OR NOT EXISTS (SELECT 1 FROM audio_assets WHERE id = pull_sync_items.asset_id)
+		  )
+	`, sourceName, externalID, assetID, sessionID, hash, db.PullSyncItemStatusSynced, createdAt, db.PullSyncItemStatusDeleted)
 	if err != nil {
 		return fmt.Errorf("upsert pull_sync_items for %q: %w", sourceName, err)
 	}
@@ -1114,6 +1117,21 @@ func upsertPullSyncItemTx(ctx context.Context, tx *sql.Tx, sourceName, externalI
 }
 
 func (s *Service) lookupAndHealExistingPullSyncItem(ctx context.Context, tx *sql.Tx, sourceName, externalID string, staged *StagedFile) (Result, bool, error) {
+	var itemStatus string
+	if err := tx.QueryRowContext(ctx, `
+		SELECT status FROM pull_sync_items
+		WHERE source_name = ? AND external_id = ?
+	`, sourceName, externalID).Scan(&itemStatus); err == nil {
+		if itemStatus == db.PullSyncItemStatusDeleted {
+			return Result{
+				Deduplicated: true,
+				Status:       db.PullSyncItemStatusDeleted,
+			}, true, nil
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return Result{}, false, fmt.Errorf("check pull sync item status for %q: %w", sourceName, err)
+	}
+
 	var (
 		assetID, sessionID, role string
 		primaryAssetID           string

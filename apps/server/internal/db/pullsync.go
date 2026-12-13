@@ -9,6 +9,11 @@ import (
 	"time"
 )
 
+const (
+	PullSyncItemStatusSynced  = "synced"
+	PullSyncItemStatusDeleted = "deleted"
+)
+
 var ErrPullSyncCursorConflict = errors.New("pull sync cursor updated concurrently")
 
 type PullSyncCursor struct {
@@ -26,6 +31,7 @@ type PullSyncItem struct {
 	AssetID    string `json:"asset_id,omitempty"`
 	SessionID  string `json:"session_id,omitempty"`
 	SHA256     string `json:"sha256,omitempty"`
+	Status     string `json:"status,omitempty"`
 	CreatedAt  string `json:"created_at"`
 }
 
@@ -244,11 +250,11 @@ func (s *Store) GetPullSyncItem(ctx context.Context, sourceName, externalID stri
 	}
 	var item PullSyncItem
 	err := s.reader.QueryRowContext(ctx, `
-		SELECT source_name, external_id, asset_id, session_id, sha256, created_at
+		SELECT source_name, external_id, asset_id, session_id, sha256, status, created_at
 		FROM pull_sync_items
 		WHERE source_name = ? AND external_id = ?
 	`, sourceName, externalID).Scan(
-		&item.SourceName, &item.ExternalID, &item.AssetID, &item.SessionID, &item.SHA256, &item.CreatedAt,
+		&item.SourceName, &item.ExternalID, &item.AssetID, &item.SessionID, &item.SHA256, &item.Status, &item.CreatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PullSyncItem{}, false, nil
@@ -268,12 +274,16 @@ func (s *Store) RecordPullSyncItem(ctx context.Context, item PullSyncItem) error
 	if createdAt == "" {
 		createdAt = FormatTimestamp(time.Now().UTC())
 	}
+	status := strings.TrimSpace(item.Status)
+	if status == "" {
+		status = PullSyncItemStatusSynced
+	}
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `
-			INSERT INTO pull_sync_items (source_name, external_id, asset_id, session_id, sha256, created_at)
-			VALUES (?, ?, ?, ?, ?, ?)
+			INSERT INTO pull_sync_items (source_name, external_id, asset_id, session_id, sha256, status, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(source_name, external_id) DO NOTHING
-		`, item.SourceName, item.ExternalID, item.AssetID, item.SessionID, item.SHA256, createdAt)
+		`, item.SourceName, item.ExternalID, item.AssetID, item.SessionID, item.SHA256, status, createdAt)
 		if err != nil {
 			return fmt.Errorf("record pull sync item for %q: %w", item.SourceName, err)
 		}

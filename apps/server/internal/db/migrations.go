@@ -325,6 +325,14 @@ ALTER TABLE sessions ADD COLUMN timestamp_trusted INTEGER NOT NULL DEFAULT 1;
 CREATE INDEX IF NOT EXISTS idx_audio_assets_external ON audio_assets(external_source, external_id);
 `,
 	},
+	{
+		version: 7,
+		name:    "pull_sync_items_status",
+		sql: `
+ALTER TABLE pull_sync_items ADD COLUMN status TEXT NOT NULL DEFAULT 'synced' CHECK (status IN ('synced', 'deleted'));
+CREATE INDEX IF NOT EXISTS idx_pull_sync_items_session_id ON pull_sync_items(session_id);
+`,
+	},
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {
