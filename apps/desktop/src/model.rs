@@ -691,6 +691,7 @@ pub struct ProbeContext {
     pub server_configured: bool,
     pub server_url_override_active: bool,
     pub auth_token_override_active: bool,
+    pub auth_token_revision: u64,
     pub disk_credential_fingerprint: String,
     pub clear_auth_token: bool,
     pub has_draft_token_input: bool,
@@ -704,6 +705,7 @@ impl ProbeContext {
             server_configured: status.server_configured,
             server_url_override_active: status.server_url_override_active,
             auth_token_override_active: status.auth_token_override_active,
+            auth_token_revision: status.auth_token_revision,
             disk_credential_fingerprint: form.baseline.disk_credential_fingerprint.clone(),
             clear_auth_token: form.draft.clear_auth_token,
             has_draft_token_input: !form.draft.auth_token_input.trim().is_empty(),
@@ -1798,6 +1800,53 @@ mod tests {
         );
         assert!(conn_state.display.is_none());
         assert!(!conn_state.is_testing());
+    }
+
+    #[test]
+    fn auth_token_revision_bump_on_same_server_url_invalidates_in_flight_probe() {
+        let form = SettingsFormState::from_load_result(Ok(RecorderConfig {
+            server_url: Some("https://heard.example.com".to_owned()),
+            auth_token: Some("tok-v1".to_owned()),
+            ..RecorderConfig::default()
+        }));
+        let mut status = sample_status();
+        status.server_configured = true;
+        status.server_url = Some("https://heard.example.com".to_owned());
+        status.auth_token_revision = 1;
+
+        let mut conn_state = ConnectionTestState::default();
+        let seq = conn_state
+            .begin(ProbeContext::from_state(&form, &status))
+            .expect("probe starts");
+        assert!(conn_state.is_testing());
+
+        // External IPC rotates auth_token on the SAME server_url -> only auth_token_revision bumps.
+        status.auth_token_revision = 2;
+        let next_ctx = ProbeContext::from_state(&form, &status);
+        assert!(
+            conn_state.reconcile_context(&next_ctx),
+            "auth_token_revision bump on same server_url must invalidate in-flight probe"
+        );
+        assert!(conn_state.display.is_none());
+        assert!(
+            conn_state.is_testing(),
+            "in-flight guard remains held until probe completes"
+        );
+
+        let late = conn_state.finish(
+            seq,
+            &next_ctx,
+            &ServerConnectionReport {
+                normalized_url: Some("https://heard.example.com".to_owned()),
+                status: ConnectionCheckStatus::Connected { latency_ms: 25 },
+            },
+        );
+        assert_eq!(
+            late, None,
+            "delayed probe using previous auth_token must be discarded"
+        );
+        assert!(!conn_state.is_testing());
+        assert!(conn_state.display.is_none());
     }
 
     #[test]

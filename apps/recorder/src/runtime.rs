@@ -119,6 +119,8 @@ pub struct RuntimeStatusSnapshot {
     pub server_url: Option<String>,
     pub server_url_override_active: bool,
     pub auth_token_override_active: bool,
+    #[serde(default)]
+    pub auth_token_revision: u64,
     pub auto_detect: bool,
     pub audio_codec: AudioCodec,
     pub data_dir: PathBuf,
@@ -160,6 +162,9 @@ impl RuntimeStatusSnapshot {
             server_url: effective_server_url,
             server_url_override_active: startup.server_url.is_some(),
             auth_token_override_active: startup.auth_token.is_some(),
+            auth_token_revision: u64::from(
+                startup.auth_token.is_some() || cfg.auth_token.is_some(),
+            ),
             auto_detect: cfg.auto_detect,
             audio_codec: cfg.audio_codec,
             data_dir: startup.data_dir.clone(),
@@ -2609,6 +2614,7 @@ fn build_macos_status_snapshot(
         server_url: opts.runtime_cfg.effective.server_url.clone(),
         server_url_override_active: opts.runtime_cfg.server_url_override_active,
         auth_token_override_active: opts.runtime_cfg.auth_token_override_active,
+        auth_token_revision: opts.runtime_cfg.auth_token_revision,
         auto_detect: opts.runtime_cfg.effective.auto_detect,
         audio_codec: opts.runtime_cfg.effective.audio_codec,
         data_dir: opts.data_dir.clone(),
@@ -4557,6 +4563,7 @@ pub mod windows_runtime {
             server_url: opts.runtime_cfg.effective.server_url.clone(),
             server_url_override_active: opts.runtime_cfg.server_url_override_active,
             auth_token_override_active: opts.runtime_cfg.auth_token_override_active,
+            auth_token_revision: opts.runtime_cfg.auth_token_revision,
             auto_detect: opts.runtime_cfg.effective.auto_detect,
             audio_codec: opts.runtime_cfg.effective.audio_codec,
             data_dir: opts.data_dir.clone(),
@@ -6022,10 +6029,13 @@ mod tests {
         .unwrap();
 
         let runtime = RecorderRuntime::spawn(RuntimeStartupArgs::new(dir.clone())).unwrap();
+        let initial_snap = runtime.status_snapshot();
         assert_eq!(
-            runtime.status_snapshot().server_url.as_deref(),
+            initial_snap.server_url.as_deref(),
             Some(server_a_url.as_str())
         );
+        let rev0 = initial_snap.auth_token_revision;
+        assert!(rev0 >= 1);
 
         // None draft token resolves configured disk token for server A.
         let r_none = runtime.test_server_connection(&server_a_url, None);
@@ -6059,6 +6069,45 @@ mod tests {
             r_other_with_tok.is_connected(),
             "expected Connected for server B with draft token, got {r_other_with_tok:?}"
         );
+
+        // External IPC ConfigSet rotating auth_token on the SAME server_url bumps auth_token_revision.
+        {
+            use std::os::unix::net::UnixStream;
+            let sock_path = cli::control_socket_path(&dir);
+            let req = serde_json::to_vec(&ControlRequest::ConfigSet(ConfigPatch {
+                auth_token: Some("rotated-secret-tok".to_owned()),
+                ..ConfigPatch::default()
+            }))
+            .unwrap();
+            let mut stream = UnixStream::connect(&sock_path).unwrap();
+            stream.write_all(&req).unwrap();
+            stream.write_all(b"\n").unwrap();
+            stream.flush().unwrap();
+            let mut resp_line = String::new();
+            BufReader::new(stream).read_line(&mut resp_line).unwrap();
+            assert!(
+                resp_line.contains("\"ok\":true"),
+                "IPC ConfigSet failed: {resp_line}"
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let rotated_snap = loop {
+            let snap = runtime.status_snapshot();
+            if snap.auth_token_revision == rev0 + 1 || Instant::now() >= deadline {
+                break snap;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            rotated_snap.server_url.as_deref(),
+            Some(server_a_url.as_str())
+        );
+        assert_eq!(
+            rotated_snap.auth_token_revision,
+            rev0 + 1,
+            "rotating auth_token on same server_url via IPC must bump auth_token_revision"
+        );
+        assert!(!format!("{rotated_snap:?}").contains("rotated-secret-tok"));
 
         runtime.shutdown_and_join();
         handle_a.join().unwrap();

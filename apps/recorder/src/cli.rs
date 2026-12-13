@@ -619,6 +619,7 @@ pub struct DaemonRuntimeConfig {
     pub effective: RecorderConfig,
     pub server_url_override_active: bool,
     pub auth_token_override_active: bool,
+    pub auth_token_revision: u64,
     pub startup_bound_server_url: Option<String>,
 }
 
@@ -653,11 +654,13 @@ impl DaemonRuntimeConfig {
         let server_url_override_active = runtime.server_url_from_startup;
         let auth_token_override_active = runtime.auth_token_from_startup;
         let startup_bound_server_url = effective.server_url.clone();
+        let auth_token_revision = u64::from(effective.auth_token.is_some());
         Ok(Self {
             persisted: runtime.persisted_config.clone(),
             effective,
             server_url_override_active,
             auth_token_override_active,
+            auth_token_revision,
             startup_bound_server_url,
         })
     }
@@ -894,11 +897,7 @@ impl DaemonRuntimeConfig {
         prepared: PreparedConfigReload,
     ) -> Result<ConfigReloadEffects> {
         prepared.disk_cfg.save(data_dir)?;
-        self.persisted = prepared.disk_cfg;
-        self.effective = prepared.next_effective;
-        self.server_url_override_active = prepared.next_server_url_override;
-        self.auth_token_override_active = prepared.next_auth_token_override;
-        Ok(prepared.effects)
+        Ok(self.apply_prepared_in_memory(prepared))
     }
 
     pub fn apply_live_patch(
@@ -970,6 +969,9 @@ impl DaemonRuntimeConfig {
     }
 
     pub fn apply_prepared_in_memory(&mut self, prepared: PreparedConfigReload) -> ConfigReloadEffects {
+        if self.effective.auth_token != prepared.next_effective.auth_token {
+            self.auth_token_revision = self.auth_token_revision.wrapping_add(1);
+        }
         self.persisted = prepared.disk_cfg;
         self.effective = prepared.next_effective;
         self.server_url_override_active = prepared.next_server_url_override;
