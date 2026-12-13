@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -31,13 +32,13 @@ import (
 var version = mcp.ServerVersion
 
 func main() {
-	if err := run(os.Args[1:], os.Stdout, os.Getenv); err != nil {
+	if err := run(os.Args[1:], os.Stdout, os.LookupEnv); err != nil {
 		fmt.Fprintf(os.Stderr, "heard: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(args []string, stdout io.Writer, getenv func(string) string) error {
+func run(args []string, stdout io.Writer, lookupEnv func(string) (string, bool)) error {
 	serveArgs, showHelp, showVersion, err := parseServeArgs(args)
 	if err != nil {
 		return err
@@ -51,7 +52,7 @@ func run(args []string, stdout io.Writer, getenv func(string) string) error {
 		return nil
 	}
 
-	cfg, err := config.Load(serveArgs, getenv)
+	cfg, err := config.LoadLookup(serveArgs, lookupEnv)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			writeUsage(stdout)
@@ -99,8 +100,22 @@ func writeUsage(w io.Writer) {
 	config.WriteFlagDefaults(w)
 }
 
+func logStartupConfig(logger *slog.Logger, cfg config.Config) {
+	if logger == nil {
+		return
+	}
+	if cfg.ConfigFilePermissionsInsecure {
+		logger.Warn("config file contains secrets with overly permissive permissions; tighten with chmod 600",
+			"config_file", cfg.ConfigFile,
+			"mode", fmt.Sprintf("%04o", cfg.ConfigFilePerm),
+			"recommended_cmd", fmt.Sprintf("chmod 600 %s", cfg.ConfigFile),
+		)
+	}
+}
+
 func runServe(cfg config.Config) error {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logStartupConfig(logger, cfg)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -212,6 +227,8 @@ func runServe(cfg config.Config) error {
 	go func() {
 		logger.Info("heard server listening",
 			"addr", listener.Addr().String(),
+			"listen_addr", cfg.ListenAddr,
+			"config_file", cmp.Or(cfg.ConfigFile, "none"),
 			"data_dir", cfg.DataDir,
 			"inbox_dir", cfg.InboxDir,
 		)

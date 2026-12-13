@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +18,7 @@ import (
 )
 
 func TestRunHelpVersionAndUnknownSubcommand(t *testing.T) {
-	emptyEnv := func(string) string { return "" }
+	emptyEnv := func(string) (string, bool) { return "", false }
 
 	for _, args := range [][]string{
 		{"--help"},
@@ -30,7 +32,7 @@ func TestRunHelpVersionAndUnknownSubcommand(t *testing.T) {
 			t.Fatalf("run(%v) returned error: %v", args, err)
 		}
 		text := out.String()
-		if !strings.Contains(text, "heard [flags]") || !strings.Contains(text, "heard serve [flags]") || !strings.Contains(text, "-listen") || !strings.Contains(text, "-correction-max-window-tokens") {
+		if !strings.Contains(text, "heard [flags]") || !strings.Contains(text, "heard serve [flags]") || !strings.Contains(text, "-config") || !strings.Contains(text, "-listen") || !strings.Contains(text, "-correction-max-window-tokens") {
 			t.Fatalf("run(%v) unexpected help output:\n%s", args, text)
 		}
 	}
@@ -276,5 +278,64 @@ func TestBuildPullSyncSchedulerDisabledAndEnabled(t *testing.T) {
 		}
 	}); err == nil {
 		t.Fatal("expected config.Load to reject HEARD_PLAUD_API_BASE with query parameters")
+	}
+}
+
+func TestRunConfigFlagErrorAndServeSubcommandAndPermissionsWarning(t *testing.T) {
+	emptyEnv := func(string) (string, bool) { return "", false }
+	missing := filepath.Join(t.TempDir(), "does-not-exist.yaml")
+
+	for _, args := range [][]string{
+		{"--config", missing},
+		{"serve", "--config", missing},
+	} {
+		var out bytes.Buffer
+		err := run(args, &out, emptyEnv)
+		if err == nil || !strings.Contains(err.Error(), missing) {
+			t.Fatalf("run(%v) err = %v, want error mentioning %q", args, err, missing)
+		}
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	dir := t.TempDir()
+	widePath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(widePath, []byte("server:\n  auth_token: SUPER_SECRET_LOG_CHECK\n"), 0o644); err != nil {
+		t.Fatalf("write wide config: %v", err)
+	}
+	if err := os.Chmod(widePath, 0o644); err != nil {
+		t.Fatalf("chmod wide config: %v", err)
+	}
+
+	cfg, err := config.LoadLookup([]string{"--config", widePath}, emptyEnv)
+	if err != nil {
+		t.Fatalf("LoadLookup wide config: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logStartupConfig(logger, cfg)
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, "WARN") || !strings.Contains(logs, "chmod 600") || !strings.Contains(logs, widePath) {
+		t.Fatalf("expected permissions warning with chmod 600 guidance, got:\n%s", logs)
+	}
+	if strings.Contains(logs, "SUPER_SECRET_LOG_CHECK") {
+		t.Fatalf("startup warning leaked secret value:\n%s", logs)
+	}
+
+	if err := os.Chmod(widePath, 0o600); err != nil {
+		t.Fatalf("chmod tight config: %v", err)
+	}
+	tightCfg, err := config.LoadLookup([]string{"--config", widePath}, emptyEnv)
+	if err != nil {
+		t.Fatalf("LoadLookup tight config: %v", err)
+	}
+	logBuf.Reset()
+	logStartupConfig(logger, tightCfg)
+	if logBuf.Len() != 0 {
+		t.Fatalf("expected no warning for 0600 config, got:\n%s", logBuf.String())
 	}
 }

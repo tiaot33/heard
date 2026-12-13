@@ -1,0 +1,107 @@
+# heard 服务端静态配置文件示例（方案 A：纯只读，修改后需重启生效）
+#
+# 使用方式：
+#   cp config.example.yaml ./data/config.yaml
+#   chmod 600 ./data/config.yaml
+#
+# 优先级（高 -> 低）：
+#   CLI 参数 (--listen 等) > 环境变量 (HEARD_*) > config.yaml > 默认值
+#
+# 注意：
+#   - 启用严格解析（KnownFields），任何未知或拼写错误的键都会导致启动失败。
+#   - 未显式指定 --config / HEARD_CONFIG 时，会自动探测 <data-dir>/config.yaml。
+#   - 时长字段使用 Go duration 字符串，例如 "500ms"、"2s"、"30s"、"5m"。
+
+server:
+  # HTTP 监听地址；容器默认 0.0.0.0:8080，宿主机默认 127.0.0.1:8080
+  listen_addr: "127.0.0.1:8080"
+  # SQLite 数据库与音频归档根目录；容器默认 /data，宿主机默认 ./data
+  data_dir: "./data"
+  # Bearer 鉴权密钥（必填；如在 config.yaml 中填写密钥，请确保文件权限为 0600）
+  auth_token: "replace-with-strong-secret"
+  # HTTP 单次上传最大字节数（默认 512 MiB = 536870912）
+  max_upload_bytes: 536870912
+
+inbox:
+  # 监听目录；留空时默认使用 <server.data_dir>/inbox
+  dir: ""
+  # 收件箱目录轮询间隔
+  poll_interval: "2s"
+
+asr:
+  # 云端转写提供方：disabled | openai_compat | deepgram
+  provider: "disabled"
+  # 当 provider != disabled 时，base_url / api_key / model 均为必填
+  base_url: ""
+  api_key: ""
+  model: ""
+  # ASR 识别语言代码（默认 zh）
+  language: "zh"
+
+embedding:
+  # 可选云端向量模型（用于语义混合检索；三项需同时配置或同时留空）
+  base_url: ""
+  api_key: ""
+  model: ""
+
+llm:
+  # 可选云端大模型（用于 AI 纪要、待办提取与说话人姓名推断；三项需同时配置或同时留空）
+  base_url: ""
+  api_key: ""
+  model: ""
+
+correction:
+  # 可选 LLM 稀疏词级错字校对（仅写 corrected_text，不改写原始逐字稿）
+  enabled: false
+  # 以下三项留空时默认复用 llm.*（注意：若 base_url 与 llm.base_url 跨源，必须显式填写 api_key）
+  base_url: ""
+  api_key: ""
+  model: ""
+  # 单个错字校对窗口的最大估算 Prompt Token 数（默认 32000）
+  max_window_tokens: 32000
+
+pipeline:
+  # 并发处理 Worker 数量（低配 1C1G VPS 建议保持 1）
+  workers: 1
+  # 任务租约有效期（最小 10ms）
+  lease_ttl: "5m"
+  # 任务队列轮询间隔
+  poll_interval: "2s"
+  # ffmpeg 可执行文件路径（用于双轨拆声道与轻量转码）
+  ffmpeg_bin: "ffmpeg"
+
+pullsync:
+  plaud:
+    # 启用 Plaud V2 增量拉取同步（令牌通过 POST /api/v1/pullsync/plaud/token 安全导入）
+    enabled: false
+    api_base: "https://platform.plaud.ai/developer/api"
+    # 可选只读 API 地址覆盖（如私有/区域端点）
+    read_api_base: ""
+    # 可选 OAuth 刷新地址覆盖
+    refresh_url: ""
+    # Plaud OAuth 令牌文件路径（0600）；留空时默认 <server.data_dir>/plaud-tokens.json
+    token_file: ""
+    # 可选 OAuth2 client_id（当令牌文件不含 client_id 时用于自动刷新）
+    client_id: ""
+    # Plaud 独立轮询间隔
+    poll_interval: "5m"
+    # 允许拉取的单文件最大字节数（1 ~ 536870912）
+    max_file_bytes: 536870912
+
+  anker_lark:
+    # 启用安克录音豆（经由本地已授权 lark-cli）增量拉取同步
+    enabled: false
+    # lark-cli 可执行文件路径
+    bin: "lark-cli"
+    # 可选 lark-cli profile 名称
+    profile: ""
+    # 逗号分隔的飞书妙记所有者 ID（默认 me）
+    owner_ids: "me"
+    # 筛选模式：anker | audio_only | all
+    filter_mode: "anker"
+    # 安克飞书妙记独立轮询间隔
+    poll_interval: "5m"
+    # 单次 lark-cli 命令及媒体 HEAD 请求超时
+    command_timeout: "30s"
+    # 允许下载的单文件最大字节数（1 ~ 536870912）
+    max_file_bytes: 536870912

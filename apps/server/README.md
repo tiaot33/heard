@@ -19,7 +19,37 @@
    - **HTTP API**：`GET /healthz`、`POST /api/v1/ingest/upload`、`GET /api/v1/jobs/{job_id}`、`GET /api/v1/drafts`、`POST /api/v1/drafts/{draft_id}/approve|reject`、`GET|POST|DELETE /api/v1/hotwords`、`GET /api/v1/pullsync/status`、`POST /api/v1/pullsync/{source}/sync`、`POST /api/v1/pullsync/plaud/token`
    - **内嵌 `embed.FS` 极薄 Web UI**（`GET /`，纯离线零外部 CDN）：统计看板、会话与原声回听（HTTP Range 拖拽定位，自动识别浏览器 Ogg Opus 兼容性）、草稿审阅（批准/拒绝）、拖拽手动上传音频。
 
+## 统一配置文件 (`config.yaml`)
+
+推荐使用静态只读 YAML 配置文件统一管理所有服务端选项（修改后重启生效），同时完全保留原有纯环境变量和命令行参数方式：
+
+- **模板**：复制 [config.example.yaml](config.example.yaml) 到 `./data/config.yaml` 并收紧权限（`chmod 600 ./data/config.yaml`）。
+- **加载顺序与探测**：
+  - 显式传入 `--config <path>` 或设置 `HEARD_CONFIG=<path>`：文件必须存在且可读，否则启动直接报错。
+  - 未显式指定时：自动探测 `<data-dir>/config.yaml`；文件不存在则静默跳过（100% 兼容纯环境变量部署），存在但格式错误或不可读则启动报错。
+- **四层优先级（高 -> 低）**：`显式 CLI 参数` > `非空环境变量 (HEARD_*)` > `config.yaml` > `内置默认值（含容器 HEARD_DEFAULT_*）`。未传入的 CLI 默认参数（如 `--correction-enabled=false`）不会覆盖 `config.yaml` 中的配置。
+- **严格校验与安全提醒**：解析启用 `KnownFields(true)`，任何拼写错误或未知字段都会立即阻断启动且不回显密钥值；在非 Windows 平台上，若 `config.yaml` 包含密钥字段且权限宽于 `0600`，启动日志会输出 `WARN` 提示执行 `chmod 600`。
+
 ## 本地运行
+
+### 方式一：使用 `config.yaml`（推荐）
+
+```bash
+cd apps/server
+mkdir -p data
+cp config.example.yaml data/config.yaml
+chmod 600 data/config.yaml
+# 编辑 data/config.yaml 填写 server.auth_token 及所需云端 API 配置
+go run ./cmd/heard
+```
+
+也可以显式指定配置文件路径并用环境变量或 CLI 参数临时覆盖个别项：
+
+```bash
+go run ./cmd/heard --config /etc/heard/config.yaml --listen 127.0.0.1:9090
+```
+
+### 方式二：纯环境变量 + CLI 参数（完全兼容）
 
 ```bash
 cd apps/server
@@ -50,16 +80,27 @@ make test
 
 ## 低配 VPS Docker 部署
 
-`Dockerfile` 采用多阶段静态编译（运行时仅包含静态二进制 + `ffmpeg` + 非 root 用户 `heard`），`docker-compose.yml` 默认绑定 `127.0.0.1:8080`、限制内存 `512M` 并挂载 `./data:/data`：
+`Dockerfile` 采用多阶段静态编译（运行时仅包含静态二进制 + `ffmpeg` + 非 root 用户 `heard`），并通过位于 `config.yaml` 之下的 `HEARD_DEFAULT_LISTEN_ADDR=0.0.0.0:8080` 与 `HEARD_DEFAULT_DATA_DIR=/data` 提供容器默认配置（不会覆盖挂载进 `/data/config.yaml` 的配置）。`docker-compose.yml` 默认绑定宿主机 `127.0.0.1:8080`、限制内存 `512M` 并挂载 `./data:/data`：
 
 ```bash
 cd apps/server
-mkdir -p data && sudo chown -R 10001:10001 data
+mkdir -p data
+cp config.example.yaml data/config.yaml
+# 编辑 data/config.yaml：将 server.listen_addr 设为 "0.0.0.0:8080"（或删除该行以沿用容器默认值），
+# 将 server.data_dir 设为 "/data"（或删除该行以沿用容器默认值），并填写 server.auth_token
+chmod 600 data/config.yaml
+sudo chown -R 10001:10001 data
+docker compose up -d --build
+```
+
+也支持沿用纯环境变量方式启动（无需放 `config.yaml`，或者仅用环境变量临时覆盖 `config.yaml` 中的部分字段）：
+
+```bash
 export HEARD_AUTH_TOKEN="replace-with-strong-secret"
 docker compose up -d --build
 ```
 
-建议在 VPS 上使用 Caddy / Nginx 反代到 `127.0.0.1:8080` 并启用 HTTPS（反代透传 `X-Forwarded-Proto: https` 后，原声播放 Cookie 会自动附带 `Secure` 标志）。需要开启云端转写/向量/纪要流水线时，取消 `docker-compose.yml` 中对应 `HEARD_ASR_*`、`HEARD_EMBEDDING_*`、`HEARD_LLM_*` 环境变量注释即可；如需开启 LLM 稀疏词级错字校对，追加 `HEARD_CORRECTION_ENABLED=true`（默认复用 `HEARD_LLM_*`，也可单独配置 `HEARD_LLM_CORRECT_BASE_URL` / `HEARD_LLM_CORRECT_API_KEY` / `HEARD_LLM_CORRECT_MODEL`）。
+建议在 VPS 上使用 Caddy / Nginx 反代到 `127.0.0.1:8080` 并启用 HTTPS（反代透传 `X-Forwarded-Proto: https` 后，原声播放 Cookie 会自动附带 `Secure` 标志）。需要开启云端转写/向量/纪要、LLM 错字校对或 Plaud / 安克同步时，可直接在 `data/config.yaml` 中配置，或取消 `docker-compose.yml` 中对应 `HEARD_*` 环境变量注释。
 
 ## 硬件拉取同步（Plaud / 安克）运维 API 与 Docker 指引
 
