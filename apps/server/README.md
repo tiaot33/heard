@@ -93,9 +93,10 @@ sudo chown -R 10001:10001 data
 docker compose up -d --build
 ```
 
-也支持沿用纯环境变量方式启动（无需放 `config.yaml`，或者仅用环境变量临时覆盖 `config.yaml` 中的部分字段）：
+也支持沿用纯环境变量方式启动（无需放 `config.yaml`，或者仅用环境变量临时覆盖 `config.yaml` 中的部分字段；首次运行请先确保 `./data` 对容器 UID `10001` 可写）：
 
 ```bash
+mkdir -p data && sudo chown -R 10001:10001 data
 export HEARD_AUTH_TOKEN="replace-with-strong-secret"
 docker compose up -d --build
 ```

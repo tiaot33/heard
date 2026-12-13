@@ -282,7 +282,7 @@ server:
   auth_token: "TOP_SECRET_AUTH_111"
 unknown_section: "TOP_SECRET_UNKNOWN_222"
 `,
-			wantSub:   `unknown field "unknown_section"`,
+			wantSub:   "unknown configuration field",
 			forbidSub: "TOP_SECRET",
 		},
 		{
@@ -291,8 +291,23 @@ unknown_section: "TOP_SECRET_UNKNOWN_222"
 server:
   auth_tokn: "SECRET_TYPO_333"
 `,
-			wantSub:   `unknown field "auth_tokn"`,
+			wantSub:   "unknown configuration field",
 			forbidSub: "SECRET_TYPO_333",
+		},
+		{
+			name: "missing space after colon in flow mapping does not leak secret",
+			yaml: `server: {auth_token:FAKE_SECRET_123}`,
+			wantSub:   "unknown configuration field",
+			forbidSub: "FAKE_SECRET_123",
+		},
+		{
+			name: "unknown yaml anchor alias does not leak secret",
+			yaml: `
+server:
+  auth_token: *FAKE_SECRET_123
+`,
+			wantSub:   "unknown YAML anchor",
+			forbidSub: "FAKE_SECRET_123",
 		},
 		{
 			name: "type mismatch does not echo secret scalar",
@@ -301,7 +316,7 @@ server:
   auth_token: "ok"
   max_upload_bytes: "sk-secret-api-key-444"
 `,
-			wantSub:   "<redacted>",
+			wantSub:   "invalid configuration value type",
 			forbidSub: "sk-secret-api-key-444",
 		},
 		{

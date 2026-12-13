@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -303,54 +304,56 @@ func sanitizeYAMLError(err error) error {
 	if te, ok := errors.AsType[*yaml.TypeError](err); ok {
 		cleaned := make([]string, 0, len(te.Errors))
 		for _, item := range te.Errors {
-			cleaned = append(cleaned, sanitizeYAMLMessage(item))
+			cleaned = append(cleaned, formatSafeYAMLError(item))
 		}
 		return errors.New(strings.Join(cleaned, "; "))
 	}
-	return errors.New(sanitizeYAMLMessage(err.Error()))
+	return errors.New(formatSafeYAMLError(err.Error()))
 }
 
-func sanitizeYAMLMessage(msg string) string {
-	if prefix, rest, ok := strings.Cut(msg, "field "); ok {
-		if fieldName, _, ok2 := strings.Cut(rest, " not found in type "); ok2 {
-			return prefix + fmt.Sprintf("unknown field %q", safeFieldLabel(fieldName))
-		}
-		if fieldName, _, ok2 := strings.Cut(rest, " already set in type "); ok2 {
-			return prefix + fmt.Sprintf("duplicate field %q", safeFieldLabel(fieldName))
-		}
+func formatSafeYAMLError(msg string) string {
+	category := classifyYAMLError(msg)
+	if line, ok := extractYAMLLine(msg); ok {
+		return fmt.Sprintf("line %d: %s", line, category)
 	}
-	if prefix, rest, ok := strings.Cut(msg, "mapping key "); ok {
-		if _, after, ok2 := strings.Cut(rest, " already defined"); ok2 {
-			return prefix + "duplicate mapping key already defined" + after
-		}
-	}
-	return redactBacktickedValues(msg)
+	return category
 }
 
-func safeFieldLabel(name string) string {
-	trimmed := strings.TrimSpace(name)
-	if trimmed == "" || len(trimmed) > 64 || strings.ContainsAny(trimmed, " \t\r\n") {
-		return "<redacted>"
+func classifyYAMLError(msg string) string {
+	switch {
+	case strings.Contains(msg, "not found in type "):
+		return "unknown configuration field"
+	case strings.Contains(msg, "already set in type "), strings.Contains(msg, "already defined"):
+		return "duplicate configuration field"
+	case strings.Contains(msg, "duration must be a string"):
+		return "duration must be a string (e.g. \"5m\", \"30s\")"
+	case strings.Contains(msg, "duration must not be empty"):
+		return "duration must not be empty"
+	case strings.Contains(msg, "invalid duration"):
+		return "invalid duration (expected Go duration string like \"5m\" or \"30s\")"
+	case strings.Contains(msg, "duration must not be negative"):
+		return "duration must not be negative"
+	case strings.Contains(msg, "unknown anchor"):
+		return "unknown YAML anchor"
+	case strings.Contains(msg, "cannot unmarshal"):
+		return "invalid configuration value type"
+	default:
+		return "invalid YAML syntax or type"
 	}
-	return trimmed
 }
 
-func redactBacktickedValues(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for {
-		before, rest, ok := strings.Cut(s, "`")
-		if !ok {
-			b.WriteString(s)
-			return b.String()
-		}
-		b.WriteString(before)
-		_, after, ok2 := strings.Cut(rest, "`")
-		if !ok2 {
-			b.WriteString("<redacted>")
-			return b.String()
-		}
-		b.WriteString("<redacted>")
-		s = after
+func extractYAMLLine(msg string) (int, bool) {
+	_, rest, ok := strings.Cut(msg, "line ")
+	if !ok {
+		return 0, false
 	}
+	digits, _, ok := strings.Cut(rest, ":")
+	if !ok || digits == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(digits)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
