@@ -563,7 +563,7 @@ func (w *Worker) correctAssetTranscript(ctx context.Context, job db.Job, assetID
 			Tags:            tags,
 			Speakers:        speakers,
 			Hotwords:        hotwords,
-			SessionGlossary: capSessionGlossary(glossary, w.correctionMaxWindowTokens),
+			SessionGlossary: glossary,
 		}
 		win, nextStart := nextCorrectionWindow(assetSegments, segTenths, start, CorrectionWindowOptions{
 			MaxWindowTokens: w.correctionMaxWindowTokens,
@@ -572,9 +572,26 @@ func (w *Worker) correctAssetTranscript(ctx context.Context, job db.Job, assetID
 		})
 
 		req := metaReq
+		req.Hotwords = win.Hotwords
+		req.SessionGlossary = win.SessionGlossary
 		req.ContextBefore = toCorrectionLines(win.ContextBefore)
 		req.Window = toCorrectionLines(win.Segments)
 		req.ContextAfter = toCorrectionLines(win.ContextAfter)
+
+		if estTokens := EstimateCorrectionPromptTokens(req); estTokens > w.correctionMaxWindowTokens {
+			failedWindows++
+			w.logger.Warn("transcript correction window exceeds token budget; skipping window",
+				"job_id", job.ID,
+				"session_id", job.SessionID,
+				"asset_id", assetID,
+				"window_index", totalWindows,
+				"estimated_tokens", estTokens,
+				"max_window_tokens", w.correctionMaxWindowTokens,
+			)
+			start = nextStart
+			totalWindows++
+			continue
+		}
 
 		res, err := w.corrector.CorrectTranscript(ctx, req)
 		if err != nil {
@@ -610,9 +627,17 @@ func (w *Worker) correctAssetTranscript(ctx context.Context, job db.Job, assetID
 				}
 			}
 			for _, entry := range confirmed {
-				if _, exists := glossarySeen[entry.From]; !exists && len(glossary) < maxSessionGlossaryEntries {
-					glossarySeen[entry.From] = struct{}{}
-					glossary = append(glossary, entry)
+				normFrom := strings.TrimSpace(entry.From)
+				normTo := strings.TrimSpace(entry.To)
+				if normFrom == "" || normTo == "" || normFrom == normTo {
+					continue
+				}
+				if _, exists := glossarySeen[normFrom]; !exists && len(glossary) < maxSessionGlossaryEntries {
+					glossarySeen[normFrom] = struct{}{}
+					glossary = append(glossary, provider.GlossaryEntry{
+						From: normFrom,
+						To:   normTo,
+					})
 				}
 			}
 		}

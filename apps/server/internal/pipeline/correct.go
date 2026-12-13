@@ -24,9 +24,11 @@ const (
 )
 
 type CorrectionWindow struct {
-	ContextBefore []db.TranscriptSegment
-	Segments      []db.TranscriptSegment
-	ContextAfter  []db.TranscriptSegment
+	ContextBefore   []db.TranscriptSegment
+	Segments        []db.TranscriptSegment
+	ContextAfter    []db.TranscriptSegment
+	Hotwords        []string
+	SessionGlossary []provider.GlossaryEntry
 }
 
 type CorrectionWindowOptions struct {
@@ -63,12 +65,8 @@ func runeTokenTenths(r rune) int64 {
 }
 
 func EstimateCorrectionPromptTokens(req provider.CorrectTranscriptRequest) int {
-	tenths := estimateTokenTenths(provider.CorrectSystemPrompt) +
-		estimateTokenTenths(provider.BuildCorrectUserPrompt(req))
-	if tenths == 0 {
-		return 0
-	}
-	return int((tenths + 9) / 10)
+	return EstimateTokens(provider.CorrectSystemPrompt) +
+		EstimateTokens(provider.BuildCorrectUserPrompt(req))
 }
 
 func computeSegmentTokenTenths(segments []db.TranscriptSegment) []int64 {
@@ -109,74 +107,122 @@ func nextCorrectionWindow(segments []db.TranscriptSegment, segTenths []int64, st
 		contextTokens = 0
 	}
 
-	baseReq := opts.PromptOverhead
-	baseReq.ContextBefore = nil
-	baseReq.Window = nil
-	baseReq.ContextAfter = nil
-	baseTenths := estimateTokenTenths(provider.CorrectSystemPrompt) +
-		estimateTokenTenths(provider.BuildCorrectUserPrompt(baseReq))
-	beforeHeaderTenths := estimateTokenTenths(provider.CorrectContextBeforeHeader + "\n")
-	afterHeaderTenths := estimateTokenTenths(provider.CorrectContextAfterHeader)
-	maxTenths := int64(maxWindowTokens) * 10
-
-	ctxTenthsBudget := int64(contextTokens) * 10
-	if availTenths := max(int64(0), maxTenths-baseTenths); availTenths > 0 && ctxTenthsBudget > availTenths/4 {
-		ctxTenthsBudget = availTenths / 4
+	sysTokens := EstimateTokens(provider.CorrectSystemPrompt)
+	userMaxTenths := int64(maxWindowTokens-sysTokens) * 10
+	if userMaxTenths <= 0 {
+		return CorrectionWindow{Segments: segments[startIdx : startIdx+1]}, startIdx + 1
 	}
 
-	var (
-		before            []db.TranscriptSegment
-		beforeTotalTenths int64
-	)
-	if startIdx > 0 && contextTokens > 0 {
-		var beforeBodyTenths int64
-		before, beforeBodyTenths = selectContextBefore(segments, segTenths, startIdx, ctxTenthsBudget)
-		if len(before) > 0 {
-			beforeTotalTenths = beforeHeaderTenths + beforeBodyTenths
-		}
+	metaOnlyReq := provider.CorrectTranscriptRequest{
+		SessionTitle: opts.PromptOverhead.SessionTitle,
+		SourceType:   opts.PromptOverhead.SourceType,
+		SourceApp:    opts.PromptOverhead.SourceApp,
+		Tags:         opts.PromptOverhead.Tags,
+		Speakers:     opts.PromptOverhead.Speakers,
+	}
+	metaTenths := estimateTokenTenths(provider.BuildCorrectUserPrompt(metaOnlyReq))
+	if metaTenths+segTenths[startIdx] > userMaxTenths {
+		return CorrectionWindow{Segments: segments[startIdx : startIdx+1]}, startIdx + 1
 	}
 
 	var remTenths int64
 	for i := startIdx; i < len(segments); i++ {
 		remTenths += segTenths[i]
 	}
-	if baseTenths+beforeTotalTenths+remTenths <= maxTenths {
+
+	// Trim hotwords only when they exceed the remaining budget for this window.
+	fittedHotwords := opts.PromptOverhead.Hotwords
+	allHotwordsReq := metaOnlyReq
+	allHotwordsReq.Hotwords = fittedHotwords
+	withHotwordsTenths := estimateTokenTenths(provider.BuildCorrectUserPrompt(allHotwordsReq))
+	if withHotwordsTenths+segTenths[startIdx] > userMaxTenths {
+		bodyReserve := min(remTenths, max(segTenths[startIdx], (userMaxTenths-metaTenths)/4))
+		hotwordsBudget := max(int64(0), userMaxTenths-metaTenths-bodyReserve)
+		fittedHotwords = fitHotwordsToTenths(fittedHotwords, hotwordsBudget)
+		allHotwordsReq.Hotwords = fittedHotwords
+		withHotwordsTenths = estimateTokenTenths(provider.BuildCorrectUserPrompt(allHotwordsReq))
+	}
+
+	glossaryBudget := max(int64(0), userMaxTenths-withHotwordsTenths-segTenths[startIdx])
+	fittedGlossary := fitGlossaryToTenths(opts.PromptOverhead.SessionGlossary, maxWindowTokens, glossaryBudget)
+
+	baseReq := allHotwordsReq
+	baseReq.SessionGlossary = fittedGlossary
+	baseTenths := estimateTokenTenths(provider.BuildCorrectUserPrompt(baseReq))
+	avail := max(int64(0), userMaxTenths-baseTenths)
+
+	beforeHeaderTenths := estimateTokenTenths(provider.CorrectContextBeforeHeader + "\n")
+	afterHeaderTenths := estimateTokenTenths(provider.CorrectContextAfterHeader)
+	softTenthsBudget := int64(contextTokens) * 10
+
+	var (
+		before            []db.TranscriptSegment
+		beforeTotalTenths int64
+	)
+	if startIdx > 0 && contextTokens > 0 {
+		beforeHardLimit := min(avail/3, (avail-segTenths[startIdx])/2)
+		before, beforeTotalTenths = selectContextBeforeBounded(
+			segments, segTenths, startIdx, beforeHeaderTenths, softTenthsBudget, beforeHardLimit,
+		)
+	}
+
+	if baseTenths+beforeTotalTenths+remTenths <= userMaxTenths {
 		return CorrectionWindow{
-			ContextBefore: before,
-			Segments:      segments[startIdx:],
+			ContextBefore:   before,
+			Segments:        segments[startIdx:],
+			Hotwords:        fittedHotwords,
+			SessionGlossary: fittedGlossary,
 		}, len(segments)
 	}
 
 	endIdx := startIdx + 1
 	bodyTenths := segTenths[startIdx]
-	for endIdx < len(segments) && baseTenths+beforeTotalTenths+bodyTenths+segTenths[endIdx] <= maxTenths {
+	for endIdx < len(segments) && baseTenths+beforeTotalTenths+bodyTenths+segTenths[endIdx] <= userMaxTenths {
 		bodyTenths += segTenths[endIdx]
 		endIdx++
 	}
 	if endIdx >= len(segments) {
 		return CorrectionWindow{
-			ContextBefore: before,
-			Segments:      segments[startIdx:],
+			ContextBefore:   before,
+			Segments:        segments[startIdx:],
+			Hotwords:        fittedHotwords,
+			SessionGlossary: fittedGlossary,
 		}, len(segments)
 	}
 
+	desiredAfterCap := min(avail/3, max(int64(0), avail-beforeTotalTenths-segTenths[startIdx]))
 	for {
-		var (
-			after            []db.TranscriptSegment
-			afterTotalTenths int64
-		)
-		if contextTokens > 0 {
-			var afterBodyTenths int64
-			after, afterBodyTenths = selectContextAfter(segments, segTenths, endIdx, ctxTenthsBudget)
-			if len(after) > 0 {
-				afterTotalTenths = afterHeaderTenths + afterBodyTenths
-			}
-		}
-		if baseTenths+beforeTotalTenths+bodyTenths+afterTotalTenths <= maxTenths || endIdx <= startIdx+1 {
+		if contextTokens <= 0 {
 			return CorrectionWindow{
-				ContextBefore: before,
-				Segments:      segments[startIdx:endIdx],
-				ContextAfter:  after,
+				ContextBefore:   before,
+				Segments:        segments[startIdx:endIdx],
+				Hotwords:        fittedHotwords,
+				SessionGlossary: fittedGlossary,
+			}, endIdx
+		}
+		idealAfter, idealAfterTotal := selectContextAfterBounded(
+			segments, segTenths, endIdx, afterHeaderTenths, softTenthsBudget, desiredAfterCap,
+		)
+		if baseTenths+beforeTotalTenths+bodyTenths+idealAfterTotal <= userMaxTenths {
+			return CorrectionWindow{
+				ContextBefore:   before,
+				Segments:        segments[startIdx:endIdx],
+				ContextAfter:    idealAfter,
+				Hotwords:        fittedHotwords,
+				SessionGlossary: fittedGlossary,
+			}, endIdx
+		}
+		if endIdx <= startIdx+1 {
+			afterFree := max(int64(0), userMaxTenths-baseTenths-beforeTotalTenths-bodyTenths)
+			after, _ := selectContextAfterBounded(
+				segments, segTenths, endIdx, afterHeaderTenths, softTenthsBudget, min(desiredAfterCap, afterFree),
+			)
+			return CorrectionWindow{
+				ContextBefore:   before,
+				Segments:        segments[startIdx:endIdx],
+				ContextAfter:    after,
+				Hotwords:        fittedHotwords,
+				SessionGlossary: fittedGlossary,
 			}, endIdx
 		}
 		endIdx--
@@ -184,10 +230,11 @@ func nextCorrectionWindow(segments []db.TranscriptSegment, segTenths []int64, st
 	}
 }
 
-func selectContextBefore(segments []db.TranscriptSegment, segTenths []int64, startIdx int, tokenTenthsBudget int64) ([]db.TranscriptSegment, int64) {
-	if startIdx <= 0 {
+func selectContextBeforeBounded(segments []db.TranscriptSegment, segTenths []int64, startIdx int, headerTenths, softTenthsBudget, hardTenthsLimit int64) ([]db.TranscriptSegment, int64) {
+	if startIdx <= 0 || hardTenthsLimit <= headerTenths {
 		return nil, 0
 	}
+	maxBodyTenths := hardTenthsLimit - headerTenths
 	var used int64
 	ctxStart := startIdx
 	for i := startIdx - 1; i >= 0; i-- {
@@ -195,7 +242,10 @@ func selectContextBefore(segments []db.TranscriptSegment, segTenths []int64, sta
 		if count > MaxCorrectionContextSegments {
 			break
 		}
-		if count > MinCorrectionContextSegments && used+segTenths[i] > tokenTenthsBudget {
+		if used+segTenths[i] > maxBodyTenths {
+			break
+		}
+		if count > MinCorrectionContextSegments && used+segTenths[i] > softTenthsBudget {
 			break
 		}
 		used += segTenths[i]
@@ -204,13 +254,14 @@ func selectContextBefore(segments []db.TranscriptSegment, segTenths []int64, sta
 	if ctxStart == startIdx {
 		return nil, 0
 	}
-	return segments[ctxStart:startIdx], used
+	return segments[ctxStart:startIdx], headerTenths + used
 }
 
-func selectContextAfter(segments []db.TranscriptSegment, segTenths []int64, endIdx int, tokenTenthsBudget int64) ([]db.TranscriptSegment, int64) {
-	if endIdx >= len(segments) {
+func selectContextAfterBounded(segments []db.TranscriptSegment, segTenths []int64, endIdx int, headerTenths, softTenthsBudget, hardTenthsLimit int64) ([]db.TranscriptSegment, int64) {
+	if endIdx >= len(segments) || hardTenthsLimit <= headerTenths {
 		return nil, 0
 	}
+	maxBodyTenths := hardTenthsLimit - headerTenths
 	var used int64
 	ctxEnd := endIdx
 	for i := endIdx; i < len(segments); i++ {
@@ -218,7 +269,10 @@ func selectContextAfter(segments []db.TranscriptSegment, segTenths []int64, endI
 		if count > MaxCorrectionContextSegments {
 			break
 		}
-		if count > MinCorrectionContextSegments && used+segTenths[i] > tokenTenthsBudget {
+		if used+segTenths[i] > maxBodyTenths {
+			break
+		}
+		if count > MinCorrectionContextSegments && used+segTenths[i] > softTenthsBudget {
 			break
 		}
 		used += segTenths[i]
@@ -227,27 +281,69 @@ func selectContextAfter(segments []db.TranscriptSegment, segTenths []int64, endI
 	if ctxEnd == endIdx {
 		return nil, 0
 	}
-	return segments[endIdx:ctxEnd], used
+	return segments[endIdx:ctxEnd], headerTenths + used
 }
 
-func capSessionGlossary(glossary []provider.GlossaryEntry, maxWindowTokens int) []provider.GlossaryEntry {
+func fitHotwordsToTenths(rawHotwords []string, maxTenths int64) []string {
+	var cleaned []string
+	for _, hw := range rawHotwords {
+		if trimmed := strings.TrimSpace(hw); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	headerTenths := estimateTokenTenths("个人热词词表（优先参考拼写）：\n\n")
+	if maxTenths <= headerTenths {
+		return nil
+	}
+	used := headerTenths
+	out := make([]string, 0, len(cleaned))
+	for _, hw := range cleaned {
+		lineTenths := estimateTokenTenths("- " + hw + "\n")
+		if used+lineTenths > maxTenths {
+			break
+		}
+		used += lineTenths
+		out = append(out, hw)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func fitGlossaryToTenths(glossary []provider.GlossaryEntry, maxWindowTokens int, maxTenths int64) []provider.GlossaryEntry {
 	if len(glossary) == 0 {
 		return nil
 	}
 	if maxWindowTokens <= 0 {
 		maxWindowTokens = DefaultCorrectionMaxWindowTokens
 	}
-	maxGlossaryTenths := int64(maxWindowTokens) * 10 / 8
+	glossaryCapTenths := min(maxTenths, int64(maxWindowTokens)*10/8)
+	headerTenths := estimateTokenTenths("本场前序已确认术语（保持全场拼写一致）：\n\n")
+	if glossaryCapTenths <= headerTenths {
+		return nil
+	}
 	limit := min(len(glossary), maxSessionGlossaryEntries)
+	used := headerTenths
 	out := make([]provider.GlossaryEntry, 0, limit)
-	var usedTenths int64
 	for _, entry := range glossary[:limit] {
-		lineTenths := estimateTokenTenths("- " + entry.From + " -> " + entry.To + "\n")
-		if usedTenths+lineTenths > maxGlossaryTenths {
+		from := strings.TrimSpace(entry.From)
+		to := strings.TrimSpace(entry.To)
+		if from == "" || to == "" || from == to {
+			continue
+		}
+		lineTenths := estimateTokenTenths("- " + from + " -> " + to + "\n")
+		if used+lineTenths > glossaryCapTenths {
 			break
 		}
-		usedTenths += lineTenths
-		out = append(out, entry)
+		used += lineTenths
+		out = append(out, provider.GlossaryEntry{From: from, To: to})
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
@@ -406,10 +502,15 @@ func applySparseCorrectionsWithGlossary(window []db.TranscriptSegment, edits []p
 				continue
 			}
 			recordedEdit[sp.editID] = true
-			if sp.fromRunes >= 2 || sp.toRunes >= 2 {
+			normFrom := strings.TrimSpace(sp.from)
+			normTo := strings.TrimSpace(sp.to)
+			if normFrom == "" || normTo == "" || normFrom == normTo {
+				continue
+			}
+			if utf8.RuneCountInString(normFrom) >= 2 || utf8.RuneCountInString(normTo) >= 2 {
 				confirmed = append(confirmed, provider.GlossaryEntry{
-					From: sp.from,
-					To:   sp.to,
+					From: normFrom,
+					To:   normTo,
 				})
 			}
 		}
