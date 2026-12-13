@@ -99,7 +99,14 @@ pub fn validate_http_url(url: &str) -> std::result::Result<String, String> {
         None => (rest, ""),
     };
 
-    if !authority.starts_with('[') {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_host, _)) = after_open.split_once(']') else {
+            return Err("URL has an unterminated IPv6 host bracket".to_owned());
+        };
+        if ipv6_host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("URL contains an invalid IPv6 host".to_owned());
+        }
+    } else {
         let host = authority.split_once(':').map_or(authority, |(h, _)| h);
         if host.is_empty()
             || !host
@@ -231,6 +238,10 @@ mod tests {
             "http://[::1]:8080"
         );
         assert_eq!(
+            validate_http_url("https://[::1]:8080").unwrap(),
+            "https://[::1]:8080"
+        );
+        assert_eq!(
             normalize_user_http_url("  https://heard.example.com/  ").unwrap(),
             "https://heard.example.com"
         );
@@ -251,6 +262,9 @@ mod tests {
             "https:///console",
             "https://:8080",
             "https://...",
+            "https://[:::]",
+            "https://[2001:db8:::1]:8080",
+            "https://[]",
             " https://heard.example.com",
             "https://heard.example.com ",
             "https://heard.example.com/path with space",

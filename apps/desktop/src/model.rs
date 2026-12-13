@@ -681,11 +681,43 @@ impl ConnectionTestDisplay {
     }
 }
 
+/// Non-secret structural snapshot of the effective Server URL and credential state being probed.
+/// Used to detect Save, Reload, or Runtime snapshot changes that invalidate an in-flight or
+/// displayed connection test result without retaining any raw secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeContext {
+    pub effective_server_url: Option<String>,
+    pub runtime_server_url: Option<String>,
+    pub server_configured: bool,
+    pub server_url_override_active: bool,
+    pub auth_token_override_active: bool,
+    pub disk_credential_fingerprint: String,
+    pub clear_auth_token: bool,
+    pub has_draft_token_input: bool,
+}
+
+impl ProbeContext {
+    pub fn from_state(form: &SettingsFormState, status: &RuntimeStatusSnapshot) -> Self {
+        Self {
+            effective_server_url: effective_server_url_for_ui(&form.draft, status),
+            runtime_server_url: status.server_url.clone(),
+            server_configured: status.server_configured,
+            server_url_override_active: status.server_url_override_active,
+            auth_token_override_active: status.auth_token_override_active,
+            disk_credential_fingerprint: form.baseline.disk_credential_fingerprint.clone(),
+            clear_auth_token: form.draft.clear_auth_token,
+            has_draft_token_input: !form.draft.auth_token_input.trim().is_empty(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConnectionTestState {
     next_seq: u64,
     active_probe_seq: Option<u64>,
     active_probe_stale: bool,
+    active_probe_ctx: Option<ProbeContext>,
+    displayed_ctx: Option<ProbeContext>,
     pub display: Option<ConnectionTestDisplay>,
 }
 
@@ -694,7 +726,7 @@ impl ConnectionTestState {
         self.active_probe_seq.is_some()
     }
 
-    pub fn begin(&mut self) -> Option<u64> {
+    pub fn begin(&mut self, ctx: ProbeContext) -> Option<u64> {
         if self.active_probe_seq.is_some() {
             return None;
         }
@@ -702,6 +734,8 @@ impl ConnectionTestState {
         let seq = self.next_seq;
         self.active_probe_seq = Some(seq);
         self.active_probe_stale = false;
+        self.active_probe_ctx = Some(ctx.clone());
+        self.displayed_ctx = Some(ctx);
         self.display = Some(ConnectionTestDisplay {
             tone: ConnectionTestTone::Neutral,
             message: "Testing connection...".to_owned(),
@@ -712,31 +746,52 @@ impl ConnectionTestState {
     pub fn finish(
         &mut self,
         seq: u64,
+        current_ctx: &ProbeContext,
         report: &ServerConnectionReport,
     ) -> Option<ConnectionTestDisplay> {
         if self.active_probe_seq != Some(seq) {
             return None;
         }
         self.active_probe_seq = None;
-        if self.active_probe_stale {
-            self.active_probe_stale = false;
+        let probe_ctx = self.active_probe_ctx.take();
+        let was_stale = std::mem::replace(&mut self.active_probe_stale, false);
+        if was_stale || probe_ctx.as_ref() != Some(current_ctx) {
             return None;
         }
         let display = ConnectionTestDisplay::from_report(report);
+        self.displayed_ctx = Some(current_ctx.clone());
         self.display = Some(display.clone());
         Some(display)
     }
 
-    /// Invalidates any displayed or in-flight result (e.g. after editing Server URL or Auth Token)
-    /// while keeping `is_testing()` true until the in-flight background probe finishes so overlapping
-    /// probes are never spawned. Returns `true` if a visible or non-stale probe was cleared.
+    /// Invalidates any displayed or in-flight result (e.g. after editing Server URL or Auth Token,
+    /// saving credential changes, or reloading settings) while keeping `is_testing()` true until
+    /// the in-flight background probe finishes so overlapping probes are never spawned.
+    /// Returns `true` if a visible or non-stale probe was cleared.
     pub fn invalidate(&mut self) -> bool {
         let had_display = self.display.take().is_some();
+        self.displayed_ctx = None;
         let had_valid_active = self.active_probe_seq.is_some() && !self.active_probe_stale;
         if self.active_probe_seq.is_some() {
             self.active_probe_stale = true;
         }
         had_display || had_valid_active
+    }
+
+    /// Invalidates any displayed or in-flight result if the effective Server URL or credential
+    /// context changed (e.g. via Save, Reload, or a Runtime snapshot update). Unrelated runtime
+    /// ticks leave an active or displayed probe untouched.
+    pub fn reconcile_context(&mut self, current_ctx: &ProbeContext) -> bool {
+        let active_mismatch = self.active_probe_seq.is_some()
+            && !self.active_probe_stale
+            && self.active_probe_ctx.as_ref() != Some(current_ctx);
+        let display_mismatch =
+            self.display.is_some() && self.displayed_ctx.as_ref() != Some(current_ctx);
+        if active_mismatch || display_mismatch {
+            self.invalidate()
+        } else {
+            false
+        }
     }
 }
 
@@ -1541,18 +1596,28 @@ mod tests {
 
     #[test]
     fn connection_test_state_deduplicates_in_flight_and_formats_all_statuses() {
+        let mut status = sample_status();
+        status.server_configured = true;
+        status.server_url = Some("https://heard.example.com".to_owned());
+        let form = SettingsFormState::from_load_result(Ok(RecorderConfig {
+            server_url: Some("https://heard.example.com".to_owned()),
+            ..RecorderConfig::default()
+        }));
+        let ctx = ProbeContext::from_state(&form, &status);
+
         let mut state = ConnectionTestState::default();
         assert!(!state.is_testing());
-        let seq1 = state.begin().expect("first test starts");
+        let seq1 = state.begin(ctx.clone()).expect("first test starts");
         assert!(state.is_testing());
         assert_eq!(
-            state.begin(),
+            state.begin(ctx.clone()),
             None,
             "double-click while in-flight must be ignored"
         );
         assert_eq!(
             state.finish(
                 seq1 + 99,
+                &ctx,
                 &ServerConnectionReport {
                     normalized_url: Some("https://heard.example.com".to_owned()),
                     status: ConnectionCheckStatus::Connected { latency_ms: 10 },
@@ -1566,6 +1631,7 @@ mod tests {
         let connected = state
             .finish(
                 seq1,
+                &ctx,
                 &ServerConnectionReport {
                     normalized_url: Some("https://heard.example.com".to_owned()),
                     status: ConnectionCheckStatus::Connected { latency_ms: 42 },
@@ -1618,7 +1684,9 @@ mod tests {
         });
         assert!(invalid.message.starts_with("Invalid URL:"));
 
-        let seq2 = state.begin().expect("second test starts after completion");
+        let seq2 = state
+            .begin(ctx.clone())
+            .expect("second test starts after completion");
         assert!(state.invalidate(), "invalidation clears active display");
         // In-flight guard stays active until probe #2 finishes, preventing overlapping probes.
         assert!(
@@ -1627,13 +1695,14 @@ mod tests {
         );
         assert!(state.display.is_none());
         assert_eq!(
-            state.begin(),
+            state.begin(ctx.clone()),
             None,
             "overlapping probe must not start while invalidated probe is still running"
         );
         assert_eq!(
             state.finish(
                 seq2,
+                &ctx,
                 &ServerConnectionReport {
                     normalized_url: Some("https://heard.example.com".to_owned()),
                     status: ConnectionCheckStatus::Connected { latency_ms: 5 },
@@ -1650,11 +1719,12 @@ mod tests {
 
         // A fresh probe can now start cleanly.
         let seq3 = state
-            .begin()
+            .begin(ctx.clone())
             .expect("new probe can start after invalidated probe settles");
         let fresh = state
             .finish(
                 seq3,
+                &ctx,
                 &ServerConnectionReport {
                     normalized_url: Some("https://heard.example.com".to_owned()),
                     status: ConnectionCheckStatus::Connected { latency_ms: 19 },
@@ -1662,6 +1732,72 @@ mod tests {
             )
             .expect("fresh probe result renders");
         assert_eq!(fresh.message, "Connected (19ms)");
+    }
+
+    #[test]
+    fn save_clearing_override_during_in_flight_probe_discards_delayed_result() {
+        // Disk has URL A, startup override has URL B.
+        let mut form = SettingsFormState::from_load_result(Ok(RecorderConfig {
+            server_url: Some("http://127.0.0.1:19001".to_owned()),
+            auth_token: Some("tok-a".to_owned()),
+            ..RecorderConfig::default()
+        }));
+        let mut status = sample_status();
+        status.server_configured = true;
+        status.server_url = Some("http://127.0.0.1:19002".to_owned());
+        status.server_url_override_active = true;
+
+        // User clears draft input and clicks Test Connection -> probes effective URL B.
+        form.edit_server_url(String::new());
+        assert_eq!(
+            effective_server_url_for_ui(&form.draft, &status).as_deref(),
+            Some("http://127.0.0.1:19002")
+        );
+        let ctx_b = ProbeContext::from_state(&form, &status);
+        let mut conn_state = ConnectionTestState::default();
+        let seq = conn_state.begin(ctx_b).expect("probe B starts");
+        assert!(conn_state.is_testing());
+
+        // Unrelated runtime tick (e.g. outbox count) must NOT invalidate probe B.
+        status.outbox_pending = 2;
+        assert!(!conn_state.reconcile_context(&ProbeContext::from_state(&form, &status)));
+        assert!(conn_state.display.is_some());
+
+        // While B is in flight, user clicks Save (clearing disk & runtime URL and override).
+        let (save_seq, delta) = form.begin_save().unwrap();
+        assert!(delta.patch.clear_server_url);
+        status.server_configured = false;
+        status.server_url = None;
+        status.server_url_override_active = false;
+        form.apply_save_done(save_seq, Ok(RecorderConfig::default()));
+
+        let ctx_cleared = ProbeContext::from_state(&form, &status);
+        assert!(
+            conn_state.reconcile_context(&ctx_cleared),
+            "save/snapshot clearing server_url must invalidate in-flight probe"
+        );
+        assert!(conn_state.display.is_none());
+        assert!(
+            conn_state.is_testing(),
+            "in-flight guard stays active until probe B completes"
+        );
+        assert_eq!(conn_state.begin(ctx_cleared.clone()), None);
+
+        // Delayed response for URL B arrives -> MUST be discarded!
+        let late = conn_state.finish(
+            seq,
+            &ctx_cleared,
+            &ServerConnectionReport {
+                normalized_url: Some("http://127.0.0.1:19002".to_owned()),
+                status: ConnectionCheckStatus::Connected { latency_ms: 41 },
+            },
+        );
+        assert_eq!(
+            late, None,
+            "delayed Connected (41ms) from cleared URL B must be discarded"
+        );
+        assert!(conn_state.display.is_none());
+        assert!(!conn_state.is_testing());
     }
 
     #[test]

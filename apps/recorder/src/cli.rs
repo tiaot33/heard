@@ -160,11 +160,7 @@ pub fn validate_server_url(raw: &str) -> Result<()> {
         let Some((ipv6_host, after_close)) = after_open.split_once(']') else {
             bail!("server_url has an unterminated IPv6 host bracket");
         };
-        if ipv6_host.is_empty()
-            || !ipv6_host
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-        {
+        if ipv6_host.parse::<std::net::Ipv6Addr>().is_err() {
             bail!("server_url contains an invalid IPv6 host");
         }
         if !after_close.is_empty() {

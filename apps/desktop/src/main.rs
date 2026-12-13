@@ -1,9 +1,9 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use heard_desktop::model::{
-    ConnectionTestState, ConnectionTestTone, QuickStartDraft, SettingsDraft, SettingsFormState,
-    StatusTone, TokenEditAction, TrayPresentation, effective_server_url_for_ui, primary_alert,
-    validated_web_console_url_for_settings, validated_web_console_url_for_status,
+    ConnectionTestState, ConnectionTestTone, ProbeContext, QuickStartDraft, SettingsDraft,
+    SettingsFormState, StatusTone, TokenEditAction, TrayPresentation, effective_server_url_for_ui,
+    primary_alert, validated_web_console_url_for_settings, validated_web_console_url_for_status,
 };
 use heard_desktop::platform::{
     SystemSettingsPane, open_directory, open_http_url, open_system_settings,
@@ -269,6 +269,17 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         }
     };
 
+    let reconcile_conn_test_context = move || {
+        let ctx = ProbeContext::from_state(&form_sig.get_untracked(), &status_sig.get_untracked());
+        let mut invalidated = false;
+        conn_test_sig.update(|st| {
+            invalidated = st.reconcile_context(&ctx);
+        });
+        if invalidated && feedback_from_conn_test.get_untracked() {
+            set_feedback(false, false, "Ready".to_owned());
+        }
+    };
+
     effect(move || {
         settings_visible.set(window_mode.get() == ActiveWindowMode::Settings);
     });
@@ -283,6 +294,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 form_sig.update(|f| f.reload_from_disk(res));
             }
             status_sig.set(g_open.runtime.status_snapshot());
+            if force_reload {
+                invalidate_conn_test();
+            } else {
+                reconcile_conn_test_context();
+            }
             if !feedback_is_error.get_untracked() {
                 set_feedback(false, false, "Ready".to_owned());
             }
@@ -330,6 +346,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             && let Ok(snap) = serde_json::from_value::<RuntimeStatusSnapshot>(json_val)
         {
             status_sig.set(snap);
+            reconcile_conn_test_context();
         }
     });
 
@@ -400,6 +417,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             if let Some(seq) = save_seq {
                 let res = RecorderConfig::load(&g_sd.data_dir);
                 form_sig.update(|f| f.apply_save_done(seq, res));
+                reconcile_conn_test_context();
             }
         });
     }
@@ -429,9 +447,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             && let Some(report_val) = json_val.get("report").cloned()
             && let Ok(report) = serde_json::from_value::<ServerConnectionReport>(report_val)
         {
+            let current_ctx =
+                ProbeContext::from_state(&form_sig.get_untracked(), &status_sig.get_untracked());
             let mut finished = None;
             conn_test_sig.update(|st| {
-                finished = st.finish(seq, &report);
+                finished = st.finish(seq, &current_ctx, &report);
             });
             if let Some(display) = finished {
                 set_feedback(
@@ -838,6 +858,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 }
                             };
 
+                            if delta.touches_credentials() {
+                                invalidate_conn_test();
+                            }
                             let runtime = g_save.runtime.clone();
                             let host = g_save.host.clone();
                             set_feedback(false, false, "Saving settings...".to_owned());
@@ -1310,11 +1333,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             conn_test_sig.get().is_testing()
                                                         })
                                                         .on_press(move || {
-                                                            let draft = form_sig.get_untracked().draft;
+                                                            let form = form_sig.get_untracked();
                                                             let status = status_sig.get_untracked();
                                                             let Some(raw_url) =
                                                                 effective_server_url_for_ui(
-                                                                    &draft, &status,
+                                                                    &form.draft, &status,
                                                                 )
                                                             else {
                                                                 set_feedback(
@@ -1325,9 +1348,13 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 );
                                                                 return;
                                                             };
+                                                            let probe_ctx =
+                                                                ProbeContext::from_state(
+                                                                    &form, &status,
+                                                                );
                                                             let mut started_seq = None;
                                                             conn_test_sig.update(|st| {
-                                                                started_seq = st.begin();
+                                                                started_seq = st.begin(probe_ctx);
                                                             });
                                                             let Some(seq) = started_seq else {
                                                                 return;
@@ -1337,7 +1364,8 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 true,
                                                                 "Testing connection...".to_owned(),
                                                             );
-                                                            let token_action = draft.token_action();
+                                                            let token_action =
+                                                                form.draft.token_action();
                                                             let runtime =
                                                                 g_test_btn.runtime.clone();
                                                             let host = g_test_btn.host.clone();
