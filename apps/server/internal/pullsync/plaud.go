@@ -42,6 +42,7 @@ const (
 	maxPlaudAPIResponseBytes    = 4 << 20
 	maxPlaudTokenResponseBytes  = 128 << 10
 	MaxPlaudTokenImportBytes    = 64 << 10
+	maxPlaudTokenFileBytes      = 256 << 10
 	maxPlaudErrorBodyBytes      = 4 << 10
 	maxPlaudDownloadRedirects   = 3
 	plaudChangesCursorPrefix    = "v2chg:"
@@ -146,6 +147,9 @@ func (s *PlaudTokenStore) Load() (PlaudTokenSet, error) {
 }
 
 func (s *PlaudTokenStore) loadUnlocked() (PlaudTokenSet, error) {
+	if err := validateTokenInspectPath(s.path); err != nil {
+		return PlaudTokenSet{}, err
+	}
 	info, err := os.Lstat(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -159,15 +163,29 @@ func (s *PlaudTokenStore) loadUnlocked() (PlaudTokenSet, error) {
 	if !info.Mode().IsRegular() {
 		return PlaudTokenSet{}, errors.New("plaud token path must be a regular file")
 	}
+	if info.Size() > maxPlaudTokenFileBytes {
+		return PlaudTokenSet{}, errors.New("plaud token file exceeds maximum allowed size")
+	}
 	if info.Mode().Perm() != 0o600 {
 		if chmodErr := os.Chmod(s.path, 0o600); chmodErr != nil {
 			return PlaudTokenSet{}, fmt.Errorf("tighten plaud token file permissions to 0600: %w", chmodErr)
 		}
 	}
 
-	raw, err := os.ReadFile(s.path)
+	f, err := os.Open(s.path)
 	if err != nil {
 		return PlaudTokenSet{}, fmt.Errorf("read plaud token file: %w", err)
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(f, maxPlaudTokenFileBytes+1))
+	_ = f.Close()
+	if readErr != nil {
+		return PlaudTokenSet{}, fmt.Errorf("read plaud token file: %w", readErr)
+	}
+	if len(raw) > maxPlaudTokenFileBytes {
+		return PlaudTokenSet{}, errors.New("plaud token file exceeds maximum allowed size")
+	}
+	if len(raw) >= len(sqliteHeaderMagic) && string(raw[:len(sqliteHeaderMagic)]) == sqliteHeaderMagic {
+		return PlaudTokenSet{}, errors.New("refusing to load SQLite database file as plaud token file")
 	}
 	var tok PlaudTokenSet
 	if err := json.Unmarshal(raw, &tok); err != nil {
@@ -240,16 +258,19 @@ func (s *PlaudTokenStore) saveUnlockedContext(ctx context.Context, tok PlaudToke
 		return err
 	}
 
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create plaud token directory: %w", err)
-	}
-
 	data, err := json.Marshal(tok, jsontext.WithIndent("  "))
 	if err != nil {
 		return fmt.Errorf("marshal plaud token set: %w", err)
 	}
 	data = append(data, '\n')
+	if len(data) > maxPlaudTokenFileBytes {
+		return errors.New("encoded plaud token set exceeds maximum allowed file size")
+	}
+
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create plaud token directory: %w", err)
+	}
 
 	tmp, err := os.CreateTemp(dir, ".plaud-tokens-*.tmp")
 	if err != nil {
@@ -344,7 +365,7 @@ func validateTokenWriteDestination(dstPath string, strictExisting bool) error {
 	}
 
 	if strictExisting && info.Size() > 0 {
-		if info.Size() > maxPlaudTokenResponseBytes {
+		if info.Size() > maxPlaudTokenFileBytes {
 			return errors.New("refusing to overwrite non-token destination file")
 		}
 		raw, readErr := os.ReadFile(dstPath)
@@ -536,7 +557,7 @@ func readPlaudTokenReadOnly(path string) (PlaudTokenSet, os.FileInfo, bool, erro
 	if !info.Mode().IsRegular() {
 		return PlaudTokenSet{}, nil, false, errors.New("plaud token path must be a regular file")
 	}
-	if info.Size() > MaxPlaudTokenImportBytes {
+	if info.Size() > maxPlaudTokenFileBytes {
 		return PlaudTokenSet{}, nil, false, errors.New("plaud token file exceeds maximum allowed size")
 	}
 
@@ -544,12 +565,12 @@ func readPlaudTokenReadOnly(path string) (PlaudTokenSet, os.FileInfo, bool, erro
 	if err != nil {
 		return PlaudTokenSet{}, nil, false, fmt.Errorf("read plaud token file: %w", err)
 	}
-	raw, readErr := io.ReadAll(io.LimitReader(f, MaxPlaudTokenImportBytes+1))
+	raw, readErr := io.ReadAll(io.LimitReader(f, maxPlaudTokenFileBytes+1))
 	_ = f.Close()
 	if readErr != nil {
 		return PlaudTokenSet{}, nil, false, fmt.Errorf("read plaud token file: %w", readErr)
 	}
-	if len(raw) > MaxPlaudTokenImportBytes {
+	if len(raw) > maxPlaudTokenFileBytes {
 		return PlaudTokenSet{}, nil, false, errors.New("plaud token file exceeds maximum allowed size")
 	}
 	if len(raw) >= len(sqliteHeaderMagic) && string(raw[:len(sqliteHeaderMagic)]) == sqliteHeaderMagic {
@@ -1697,6 +1718,9 @@ func (a *PlaudAdapter) tokenNeedsRefresh(tok PlaudTokenSet, now time.Time, faile
 }
 
 func (a *PlaudAdapter) refreshAccessToken(ctx context.Context, failedToken string) (PlaudTokenSet, error) {
+	if err := validateTokenWriteDestination(a.tokenStore.Path(), false); err != nil {
+		return PlaudTokenSet{}, err
+	}
 	unlock, err := acquireTokenFileLock(ctx, a.tokenStore.refreshLockPath())
 	if err != nil {
 		return PlaudTokenSet{}, err
@@ -1727,7 +1751,7 @@ func (a *PlaudAdapter) refreshAccessToken(ctx context.Context, failedToken strin
 
 	finalTok, _, err := a.tokenStore.saveIfUnchanged(ctx, tok, updated)
 	if err != nil {
-		return PlaudTokenSet{}, fmt.Errorf("persist refreshed plaud token: %w", err)
+		return PlaudTokenSet{}, fmt.Errorf("persist refreshed plaud token: %s", sanitizePlaudError(err, tok.AccessToken, tok.RefreshToken, updated.AccessToken, updated.RefreshToken, a.clientSecret))
 	}
 	return finalTok, nil
 }
@@ -1776,10 +1800,11 @@ func (a *PlaudAdapter) refreshTokenHTTP(ctx context.Context, tok PlaudTokenSet, 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxPlaudErrorBodyBytes))
 		_ = resp.Body.Close()
-		oauthErrCode := parseOAuthErrorCode(raw)
+		rawOAuthErrCode := parseOAuthErrorCode(raw)
+		oauthErrCode := SanitizeMessageWithSecrets(rawOAuthErrCode, secrets...)
 		rejected := resp.StatusCode == http.StatusUnauthorized ||
 			resp.StatusCode == http.StatusForbidden ||
-			(resp.StatusCode == http.StatusBadRequest && oauthErrCode == "invalid_grant")
+			(resp.StatusCode == http.StatusBadRequest && rawOAuthErrCode == "invalid_grant")
 		if rejected {
 			detail := fmt.Sprintf("HTTP %d", resp.StatusCode)
 			if oauthErrCode != "" {
@@ -1796,7 +1821,7 @@ func (a *PlaudAdapter) refreshTokenHTTP(ctx context.Context, tok PlaudTokenSet, 
 	raw, readErr := readBoundedBody(resp.Body, maxPlaudTokenResponseBytes)
 	_ = resp.Body.Close()
 	if readErr != nil {
-		return PlaudTokenSet{}, fmt.Errorf("read plaud token refresh response: %w", readErr)
+		return PlaudTokenSet{}, fmt.Errorf("read plaud token refresh response: %s", sanitizePlaudError(readErr, secrets...))
 	}
 
 	var refreshed struct {

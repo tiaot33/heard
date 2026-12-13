@@ -2333,7 +2333,7 @@ func TestImportPlaudTokenJSONValidationAndPathGuards(t *testing.T) {
 		t.Fatal("expected InspectPlaudTokenFile to reject path traversal")
 	}
 	hugeTok := filepath.Join(dir, "huge.json")
-	if err := os.WriteFile(hugeTok, bytes.Repeat([]byte("a"), MaxPlaudTokenImportBytes+10), 0o600); err != nil {
+	if err := os.WriteFile(hugeTok, bytes.Repeat([]byte("a"), maxPlaudTokenFileBytes+10), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := InspectPlaudTokenFile(hugeTok, time.Now().UTC()); err == nil {
@@ -2383,5 +2383,121 @@ func TestImportPlaudTokenJSONValidationAndPathGuards(t *testing.T) {
 	_, loadErr := missingStore.Load()
 	if !errors.Is(loadErr, ErrPlaudAuthRequired) || strings.Contains(loadErr.Error(), "heard plaud") || strings.Contains(loadErr.Error(), "Web Console") || !strings.Contains(loadErr.Error(), "/api/v1/pullsync/plaud/token") {
 		t.Fatalf("unexpected missing token error: %v", loadErr)
+	}
+}
+
+func TestPlaud64KiBImportPrettyPrintReadbackRefreshRedactionAndPreLockPathValidation(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+
+	// 1. A 64 KiB import payload grows past 64 KiB when pretty-printed with metadata,
+	//    and must still persist cleanly and read back via InspectPlaudTokenFile and Load().
+	dir := t.TempDir()
+	dst64K := filepath.Join(dir, "plaud-64k.json")
+	prefix := `{"access_token":"`
+	suffix := fmt.Sprintf(`","refresh_token":"rt-64k","expires_at":%d,"client_id":"cid-64k"}`, now.Add(time.Hour).UnixMilli())
+	padLen := MaxPlaudTokenImportBytes - len(prefix) - len(suffix)
+	payload64K := []byte(prefix + strings.Repeat("x", padLen) + suffix)
+	if len(payload64K) != MaxPlaudTokenImportBytes {
+		t.Fatalf("payload64K len = %d, want %d", len(payload64K), MaxPlaudTokenImportBytes)
+	}
+	summary64K, err := ImportPlaudTokenJSON(payload64K, dst64K, "")
+	if err != nil {
+		t.Fatalf("ImportPlaudTokenJSON(64 KiB): %v", err)
+	}
+	if !summary64K.Present || !summary64K.Valid {
+		t.Fatalf("unexpected 64 KiB summary: %+v", summary64K)
+	}
+	info64K, err := os.Stat(dst64K)
+	if err != nil || info64K.Size() <= MaxPlaudTokenImportBytes {
+		t.Fatalf("expected pretty-printed file > 64 KiB, got size=%d err=%v", info64K.Size(), err)
+	}
+	store64K, err := NewPlaudTokenStore(dst64K)
+	if err != nil {
+		t.Fatalf("NewPlaudTokenStore: %v", err)
+	}
+	if loaded, err := store64K.Load(); err != nil || len(loaded.AccessToken) != padLen {
+		t.Fatalf("Load(64 KiB) failed: len=%d err=%v", len(loaded.AccessToken), err)
+	}
+
+	// 2. Refresh error echoing the active refresh_token in OAuth error code must be redacted directly in-place.
+	const activeRefresh = "rt_active_secret_987654321"
+	const activeAccess = "at_active_secret_123456789"
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnauthorized} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = fmt.Fprintf(w, `{"error":%q}`, activeRefresh)
+		}))
+		defer srv.Close()
+
+		tokPath := filepath.Join(t.TempDir(), "tokens.json")
+		adapter, err := NewPlaudAdapter(PlaudAdapterConfig{
+			APIBaseURL: srv.URL,
+			TokenFile:  tokPath,
+			ClientID:   "cid-redact",
+			HTTPClient: srv.Client(),
+			Now:        func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewPlaudAdapter: %v", err)
+		}
+		// Note: tokPath does not even exist on disk; redaction must happen directly from in-memory tok.
+		_, refreshErr := adapter.refreshTokenHTTP(ctx, PlaudTokenSet{
+			AccessToken:  activeAccess,
+			RefreshToken: activeRefresh,
+			ClientID:     "cid-redact",
+			AuthMode:     "oauth2",
+		}, now)
+		if refreshErr == nil {
+			t.Fatalf("expected refresh error for HTTP %d", status)
+		}
+		if strings.Contains(refreshErr.Error(), activeRefresh) || strings.Contains(refreshErr.Error(), activeAccess) {
+			t.Fatalf("active token leaked in HTTP %d refresh error: %v", status, refreshErr)
+		}
+	}
+
+	// 3. Existing token file configured via relative traversal path (sub/../tokens.json) must fail
+	//    BEFORE creating .refresh.lock or making any upstream HTTP call.
+	travDir := t.TempDir()
+	subDir := filepath.Join(travDir, "sub")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	realTok := filepath.Join(travDir, "tokens.json")
+	if err := os.WriteFile(realTok, []byte(fmt.Sprintf(`{"access_token":"expired","refresh_token":"rt-1","expires_at":%d,"client_id":"cid-1"}`, now.Add(-time.Hour).UnixMilli())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	travPath := subDir + string(filepath.Separator) + ".." + string(filepath.Separator) + "tokens.json"
+
+	var upstreamHits atomic.Int32
+	srvNoHit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		http.Error(w, `{"error":"should_not_be_called"}`, http.StatusInternalServerError)
+	}))
+	defer srvNoHit.Close()
+
+	travAdapter, err := NewPlaudAdapter(PlaudAdapterConfig{
+		APIBaseURL: srvNoHit.URL,
+		TokenFile:  travPath,
+		HTTPClient: srvNoHit.Client(),
+		Now:        func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewPlaudAdapter(trav): %v", err)
+	}
+	if _, err := travAdapter.Poll(ctx, ""); err == nil {
+		t.Fatal("expected Poll on traversal token path to fail")
+	}
+	if _, err := travAdapter.refreshAccessToken(ctx, ""); err == nil {
+		t.Fatal("expected refreshAccessToken on traversal token path to fail")
+	}
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("upstream OAuth server received %d calls for traversal token path, want 0", upstreamHits.Load())
+	}
+	for _, lockPath := range []string{travPath + ".refresh.lock", realTok + ".refresh.lock", travPath + ".lock", realTok + ".lock"} {
+		if _, err := os.Stat(lockPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected lock file created at %s: err=%v", lockPath, err)
+		}
 	}
 }
