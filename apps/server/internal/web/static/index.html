@@ -37,7 +37,7 @@
         统计看板
       </button>
       <button class="tab" role="tab" aria-selected="false" data-tab="sessions" type="button">
-        会话与原声
+        会话与时间线
       </button>
       <button class="tab" role="tab" aria-selected="false" data-tab="drafts" type="button">
         草稿审阅
@@ -106,22 +106,35 @@
             <div id="stats-source-type" class="bar-list"></div>
           </div>
           <div class="card">
-            <h3>会议应用分布</h3>
+            <h3>来源应用分布</h3>
             <div id="stats-source-app" class="bar-list"></div>
           </div>
         </div>
 
-        <div class="card">
-          <h3>高频标签</h3>
-          <div id="stats-top-tags" class="tag-cloud"></div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>片段类型分布</h3>
+            <div id="stats-kind" class="bar-list"></div>
+          </div>
+          <div class="card">
+            <h3>高频标签</h3>
+            <div id="stats-top-tags" class="tag-cloud"></div>
+          </div>
         </div>
       </section>
 
       <section id="panel-sessions" class="panel hidden" data-panel="sessions">
         <div class="panel-header">
-          <h2>会话与原声</h2>
+          <h2>会话与时间线</h2>
           <form id="sessions-filter-form" class="toolbar filter-bar">
             <input id="filter-search" class="input input-search" type="search" placeholder="搜索记忆内容（全文/语义检索）" aria-label="搜索记忆内容">
+            <select id="filter-kind" class="input" aria-label="片段类型">
+              <option value="">全部类型</option>
+              <option value="meeting">会议</option>
+              <option value="conversation">对话</option>
+              <option value="voice_note">语音备忘</option>
+              <option value="media_or_noise">媒体/杂音</option>
+            </select>
             <select id="filter-source-type" class="input" aria-label="来源类型">
               <option value="">全部来源</option>
               <option value="desktop_macos">macOS 电脑</option>
@@ -139,6 +152,23 @@
           </form>
         </div>
 
+        <div class="timeline-bar">
+          <div class="timeline-nav">
+            <div class="segmented" role="group" aria-label="按日时间线">
+              <button id="timeline-all-btn" class="seg-btn active" type="button">全部</button>
+              <button id="timeline-prev-btn" class="seg-btn" type="button">前一天</button>
+              <button id="timeline-today-btn" class="seg-btn" type="button">今天</button>
+              <button id="timeline-next-btn" class="seg-btn" type="button">后一天</button>
+            </div>
+            <input id="filter-date" class="input input-date" type="date" aria-label="选择日期">
+            <span id="timeline-order-hint" class="muted hidden"></span>
+          </div>
+          <div id="noise-fold-bar" class="noise-fold-bar hidden">
+            <span id="noise-fold-text" class="muted"></span>
+            <button id="noise-fold-toggle" class="btn btn-ghost btn-sm" type="button">展开查看</button>
+          </div>
+        </div>
+
         <div class="sessions-layout">
           <div class="sessions-list-col">
             <div id="sessions-list" class="session-list"></div>
@@ -149,7 +179,7 @@
 
           <div id="session-detail-col" class="session-detail-col">
             <div id="session-detail-empty" class="card muted-box">
-              选择左侧一条会话查看纪要、说话人分布、逐字稿与原声回听。
+              选择左侧一条会话查看摘要、说话人分布、逐字稿与原声回听。
             </div>
             <div id="session-detail-content" class="hidden">
               <div class="card detail-card">
@@ -159,16 +189,26 @@
                     <div id="detail-meta" class="meta-row"></div>
                   </div>
                   <div class="detail-head-actions">
+                    <span id="detail-kind" class="badge hidden"></span>
                     <span id="detail-status" class="badge"></span>
                     <button id="detail-edit-btn" class="btn btn-ghost btn-sm" type="button">编辑</button>
                     <button id="detail-delete-btn" class="btn btn-danger btn-sm" type="button">删除</button>
                   </div>
                 </div>
                 <form id="detail-edit-form" class="inline-edit-box hidden">
-                  <div class="inline-edit-grid">
+                  <div class="inline-edit-grid inline-edit-grid-3">
                     <label class="field">
                       <span>会话标题</span>
-                      <input id="detail-edit-title-input" class="input" type="text" required>
+                      <input id="detail-edit-title-input" class="input" type="text">
+                    </label>
+                    <label class="field">
+                      <span>片段类型</span>
+                      <select id="detail-edit-kind-input" class="input">
+                        <option value="meeting">会议 (meeting)</option>
+                        <option value="conversation">对话 (conversation)</option>
+                        <option value="voice_note">语音备忘 (voice_note)</option>
+                        <option value="media_or_noise">媒体/杂音 (media_or_noise)</option>
+                      </select>
                     </label>
                     <label class="field">
                       <span>标签（逗号分隔）</span>
@@ -200,12 +240,12 @@
                 </div>
 
                 <div class="detail-section">
-                  <h4>AI 纪要</h4>
+                  <h4>AI 摘要</h4>
                   <p id="detail-summary" class="prose"></p>
                 </div>
 
                 <div class="detail-section">
-                  <h4>关键结论</h4>
+                  <h4>关键要点</h4>
                   <ul id="detail-conclusions" class="bullet-list"></ul>
                 </div>
 
