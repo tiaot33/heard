@@ -13,6 +13,8 @@ use crate::cli::{
     AudioCodec, ConfigSnapshot, DaemonCliOverrides, DaemonRuntimeConfig, RecorderConfig,
     SettingsSaveDelta, control_endpoint_display,
 };
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::cli::{normalize_server_url, normalized_server_url_key};
 #[cfg(target_os = "macos")]
 use crate::detect::rules::BlacklistConfig;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -20,6 +22,10 @@ use crate::detect::rules::DetectorConfig;
 use crate::outbox::Outbox;
 use crate::state::RecorderState;
 use crate::uploader::{Uploader, UploaderConfig};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::uploader::{
+    ConnectionCheckStatus, ServerConnectionReport, probe_server_connection,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -109,8 +115,12 @@ pub struct RuntimeStatusSnapshot {
     pub outbox_pending: usize,
     pub outbox_failed: usize,
     pub server_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
     pub server_url_override_active: bool,
     pub auth_token_override_active: bool,
+    #[serde(default)]
+    pub auth_token_revision: u64,
     pub auto_detect: bool,
     pub audio_codec: AudioCodec,
     pub data_dir: PathBuf,
@@ -136,15 +146,25 @@ pub struct RuntimeStatusSnapshot {
 
 impl RuntimeStatusSnapshot {
     pub fn initial(startup: &RuntimeStartupArgs, cfg: &RecorderConfig, ipc_listening: bool) -> Self {
+        let effective_server_url = startup
+            .server_url
+            .clone()
+            .or_else(|| cfg.server_url.clone())
+            .map(|u| u.trim().to_owned())
+            .filter(|u| !u.is_empty());
         Self {
             state: RecorderState::Idle.to_string(),
             active_meeting_app: None,
             recording_duration_sec: 0.0,
             outbox_pending: 0,
             outbox_failed: 0,
-            server_configured: cfg.server_url.is_some() || startup.server_url.is_some(),
+            server_configured: effective_server_url.is_some(),
+            server_url: effective_server_url,
             server_url_override_active: startup.server_url.is_some(),
             auth_token_override_active: startup.auth_token.is_some(),
+            auth_token_revision: u64::from(
+                startup.auth_token.is_some() || cfg.auth_token.is_some(),
+            ),
             auto_detect: cfg.auto_detect,
             audio_codec: cfg.audio_codec,
             data_dir: startup.data_dir.clone(),
@@ -290,6 +310,11 @@ enum RuntimeCommand {
     RefreshTcc {
         meta: CommandMeta,
         reply: mpsc::SyncSender<Option<MacosTccReadiness>>,
+    },
+    ResolveProbeToken {
+        target_url: String,
+        meta: CommandMeta,
+        reply: mpsc::SyncSender<Option<String>>,
     },
     DismissAlerts,
     Shutdown,
@@ -540,6 +565,92 @@ impl RecorderRuntimeHandle {
 
     pub fn dismiss_alerts(&self) {
         let _ = self.cmd_tx.send(RuntimeCommand::DismissAlerts);
+    }
+
+    /// Probes `server_url` reachability and Bearer auth without returning any raw token to callers.
+    /// When `auth_token_draft` is `None` or blank, resolves the effective configured token inside
+    /// the runtime (only when `server_url` matches the configured server URL).
+    pub fn test_server_connection(
+        &self,
+        server_url: &str,
+        auth_token_draft: Option<&str>,
+    ) -> ServerConnectionReport {
+        self.test_server_connection_with_lookup_timeout(
+            server_url,
+            auth_token_draft,
+            INTERNAL_CMD_TIMEOUT,
+        )
+    }
+
+    fn test_server_connection_with_lookup_timeout(
+        &self,
+        server_url: &str,
+        auth_token_draft: Option<&str>,
+        lookup_timeout: Duration,
+    ) -> ServerConnectionReport {
+        let normalized_url = match normalize_server_url(server_url) {
+            Ok(url) => url,
+            Err(err) => {
+                return ServerConnectionReport {
+                    normalized_url: None,
+                    status: ConnectionCheckStatus::InvalidConfig {
+                        detail: err.to_string(),
+                    },
+                };
+            }
+        };
+
+        if auth_token_draft
+            .is_some_and(|raw| !raw.trim().is_empty() || raw.chars().any(char::is_control))
+        {
+            return probe_server_connection(&normalized_url, auth_token_draft);
+        }
+
+        let (reply, rx) = mpsc::sync_channel(1);
+        let (meta, cancelled) = CommandMeta::new(lookup_timeout);
+        if self
+            .cmd_tx
+            .send(RuntimeCommand::ResolveProbeToken {
+                target_url: normalized_url.clone(),
+                meta,
+                reply,
+            })
+            .is_err()
+        {
+            return ServerConnectionReport {
+                normalized_url: Some(normalized_url),
+                status: ConnectionCheckStatus::Unreachable {
+                    detail: "recorder runtime is offline; could not resolve saved auth token"
+                        .to_owned(),
+                },
+            };
+        }
+
+        let resolved_token = match rx.recv_timeout(lookup_timeout) {
+            Ok(tok) => tok,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                cancelled.store(true, Ordering::Release);
+                return ServerConnectionReport {
+                    normalized_url: Some(normalized_url),
+                    status: ConnectionCheckStatus::Unreachable {
+                        detail: "timed out resolving saved auth token from recorder runtime"
+                            .to_owned(),
+                    },
+                };
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                cancelled.store(true, Ordering::Release);
+                return ServerConnectionReport {
+                    normalized_url: Some(normalized_url),
+                    status: ConnectionCheckStatus::Unreachable {
+                        detail: "recorder runtime stopped while resolving saved auth token"
+                            .to_owned(),
+                    },
+                };
+            }
+        };
+
+        probe_server_connection(&normalized_url, resolved_token.as_deref())
     }
 
     pub fn shutdown(&self) {
@@ -2410,6 +2521,17 @@ fn dispatch_macos_runtime_command(
             }
             false
         }
+        RuntimeCommand::ResolveProbeToken {
+            target_url,
+            meta,
+            reply,
+        } => {
+            if !meta.is_expired_or_cancelled(ctx.stop_requested) {
+                let tok = resolve_probe_token_for_url(ctx.opts, &target_url);
+                let _ = reply.send(tok);
+            }
+            false
+        }
         RuntimeCommand::DismissAlerts => {
             ctx.alerts.clear();
             false
@@ -2419,6 +2541,34 @@ fn dispatch_macos_runtime_command(
             true
         }
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn resolve_probe_token_for_url(opts: &DaemonOptions, target_url: &str) -> Option<String> {
+    let target_key = normalized_server_url_key(target_url);
+    let matches_key = |url: Option<&str>| {
+        url.map(normalized_server_url_key)
+            .is_some_and(|k| k == target_key)
+    };
+    let clean_tok = |tok: &Option<String>| {
+        tok.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+
+    if matches_key(opts.runtime_cfg.effective.server_url.as_deref()) {
+        return clean_tok(&opts.runtime_cfg.effective.auth_token);
+    }
+    if matches_key(opts.runtime_cfg.persisted.server_url.as_deref()) {
+        return clean_tok(&opts.runtime_cfg.persisted.auth_token);
+    }
+    if let Ok(disk_cfg) = RecorderConfig::load(&opts.data_dir)
+        && matches_key(disk_cfg.server_url.as_deref())
+    {
+        return clean_tok(&disk_cfg.auth_token);
+    }
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -2461,8 +2611,10 @@ fn build_macos_status_snapshot(
         outbox_pending: outbox_summary.pending,
         outbox_failed: outbox_summary.failed_permanent,
         server_configured: opts.runtime_cfg.effective.server_url.is_some(),
+        server_url: opts.runtime_cfg.effective.server_url.clone(),
         server_url_override_active: opts.runtime_cfg.server_url_override_active,
         auth_token_override_active: opts.runtime_cfg.auth_token_override_active,
+        auth_token_revision: opts.runtime_cfg.auth_token_revision,
         auto_detect: opts.runtime_cfg.effective.auto_detect,
         audio_codec: opts.runtime_cfg.effective.audio_codec,
         data_dir: opts.data_dir.clone(),
@@ -3085,7 +3237,8 @@ pub mod windows_runtime {
         RuntimeStatusSnapshot, SNAPSHOT_IDLE_REFRESH_INTERVAL,
         SNAPSHOT_RECORDING_REFRESH_INTERVAL, SealingHandle, UPLOADER_SHUTDOWN_GRACE,
         UploaderHandle, build_uploader_for_config, clear_alert, log_recovery_report,
-        should_evaluate_meeting_detector, upsert_alert, validate_positive_duration,
+        resolve_probe_token_for_url, should_evaluate_meeting_detector, upsert_alert,
+        validate_positive_duration,
     };
     use crate::capture::windows_fallback::{
         EXTREME_CONFLICT_WARNING_GUIDANCE, FallbackConfig, FallbackDecision, FallbackObservation,
@@ -4339,6 +4492,17 @@ pub mod windows_runtime {
                 }
                 false
             }
+            RuntimeCommand::ResolveProbeToken {
+                target_url,
+                meta,
+                reply,
+            } => {
+                if !meta.is_expired_or_cancelled(ctx.stop_requested) {
+                    let tok = resolve_probe_token_for_url(ctx.opts, &target_url);
+                    let _ = reply.send(tok);
+                }
+                false
+            }
             RuntimeCommand::DismissAlerts => {
                 ctx.alerts.clear();
                 false
@@ -4396,8 +4560,10 @@ pub mod windows_runtime {
             outbox_pending: outbox_summary.pending,
             outbox_failed: outbox_summary.failed_permanent,
             server_configured: opts.runtime_cfg.effective.server_url.is_some(),
+            server_url: opts.runtime_cfg.effective.server_url.clone(),
             server_url_override_active: opts.runtime_cfg.server_url_override_active,
             auth_token_override_active: opts.runtime_cfg.auth_token_override_active,
+            auth_token_revision: opts.runtime_cfg.auth_token_revision,
             auto_detect: opts.runtime_cfg.effective.auto_detect,
             audio_codec: opts.runtime_cfg.effective.audio_codec,
             data_dir: opts.data_dir.clone(),
@@ -5777,6 +5943,240 @@ mod tests {
         assert!(
             !cli::control_socket_path(&dir).exists(),
             "cancelled startup must not leave control.sock behind"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn runtime_test_server_connection_falls_back_to_configured_token_without_leaking() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        type RecordedRequests = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+        fn spawn_auth_mock(
+            expected_token: &'static str,
+            expected_requests: usize,
+        ) -> (String, RecordedRequests, thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_bg = Arc::clone(&seen);
+            let handle = thread::spawn(move || {
+                for _ in 0..expected_requests {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    reader.read_line(&mut req_line).unwrap();
+                    let path = req_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("")
+                        .to_owned();
+                    let mut auth = None;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        if line == "\r\n" || line == "\n" || line.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("authorization")
+                        {
+                            auth = Some(v.trim().to_owned());
+                        }
+                    }
+                    seen_bg.lock().unwrap().push((path.clone(), auth.clone()));
+                    let (status_line, body) = if path == "/healthz" {
+                        ("200 OK", r#"{"status":"ok"}"#)
+                    } else if auth.as_deref() == Some(format!("Bearer {expected_token}").as_str()) {
+                        ("200 OK", r#"{"hotwords":[]}"#)
+                    } else {
+                        ("401 Unauthorized", r#"{"error":"unauthorized"}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                }
+            });
+            (format!("http://{addr}"), seen, handle)
+        }
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hr-probe-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let disk_secret = "disk-secret-tok-abc";
+        let (server_a_url, seen_a, handle_a) = spawn_auth_mock(disk_secret, 6);
+        let (server_b_url, seen_b, handle_b) = spawn_auth_mock("other-secret", 4);
+
+        RecorderConfig {
+            server_url: Some(server_a_url.clone()),
+            auth_token: Some(disk_secret.to_owned()),
+            ..RecorderConfig::default()
+        }
+        .save(&dir)
+        .unwrap();
+
+        let runtime = RecorderRuntime::spawn(RuntimeStartupArgs::new(dir.clone())).unwrap();
+        let initial_snap = runtime.status_snapshot();
+        assert_eq!(
+            initial_snap.server_url.as_deref(),
+            Some(server_a_url.as_str())
+        );
+        let rev0 = initial_snap.auth_token_revision;
+        assert!(rev0 >= 1);
+
+        // None draft token resolves configured disk token for server A.
+        let r_none = runtime.test_server_connection(&server_a_url, None);
+        assert!(r_none.is_connected(), "expected Connected, got {r_none:?}");
+        assert!(!format!("{r_none:?}").contains(disk_secret));
+
+        // Blank draft token also resolves configured disk token for server A (even with trailing slash).
+        let r_blank = runtime.test_server_connection(&format!("{server_a_url}/"), Some("   "));
+        assert!(r_blank.is_connected(), "expected Connected, got {r_blank:?}");
+        assert!(!format!("{r_blank:?}").contains(disk_secret));
+
+        // Explicit wrong draft token overrides configured token -> 401.
+        let r_override = runtime.test_server_connection(&server_a_url, Some("wrong-draft-tok"));
+        assert_eq!(
+            r_override.status,
+            ConnectionCheckStatus::AuthFailed { status: 401 }
+        );
+        assert!(!format!("{r_override:?}").contains("wrong-draft-tok"));
+        assert!(!format!("{r_override:?}").contains(disk_secret));
+
+        // Probing a DIFFERENT server B with empty draft token MUST NOT leak server A's token!
+        let r_other_no_tok = runtime.test_server_connection(&server_b_url, None);
+        assert_eq!(
+            r_other_no_tok.status,
+            ConnectionCheckStatus::AuthFailed { status: 401 }
+        );
+
+        // Probing server B with explicit draft token succeeds.
+        let r_other_with_tok = runtime.test_server_connection(&server_b_url, Some("other-secret"));
+        assert!(
+            r_other_with_tok.is_connected(),
+            "expected Connected for server B with draft token, got {r_other_with_tok:?}"
+        );
+
+        // External IPC ConfigSet rotating auth_token on the SAME server_url bumps auth_token_revision.
+        {
+            use std::os::unix::net::UnixStream;
+            let sock_path = cli::control_socket_path(&dir);
+            let req = serde_json::to_vec(&ControlRequest::ConfigSet(ConfigPatch {
+                auth_token: Some("rotated-secret-tok".to_owned()),
+                ..ConfigPatch::default()
+            }))
+            .unwrap();
+            let mut stream = UnixStream::connect(&sock_path).unwrap();
+            stream.write_all(&req).unwrap();
+            stream.write_all(b"\n").unwrap();
+            stream.flush().unwrap();
+            let mut resp_line = String::new();
+            BufReader::new(stream).read_line(&mut resp_line).unwrap();
+            assert!(
+                resp_line.contains("\"ok\":true"),
+                "IPC ConfigSet failed: {resp_line}"
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let rotated_snap = loop {
+            let snap = runtime.status_snapshot();
+            if snap.auth_token_revision == rev0 + 1 || Instant::now() >= deadline {
+                break snap;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            rotated_snap.server_url.as_deref(),
+            Some(server_a_url.as_str())
+        );
+        assert_eq!(
+            rotated_snap.auth_token_revision,
+            rev0 + 1,
+            "rotating auth_token on same server_url via IPC must bump auth_token_revision"
+        );
+        assert!(!format!("{rotated_snap:?}").contains("rotated-secret-tok"));
+
+        runtime.shutdown_and_join();
+        handle_a.join().unwrap();
+        handle_b.join().unwrap();
+
+        let b_reqs = seen_b.lock().unwrap();
+        assert_eq!(b_reqs.len(), 4);
+        assert_eq!(
+            b_reqs[1].1, None,
+            "server A's stored token must NEVER be sent to server B when draft token is empty"
+        );
+        assert_eq!(
+            b_reqs[3].1.as_deref(),
+            Some("Bearer other-secret")
+        );
+        assert_eq!(seen_a.lock().unwrap().len(), 6);
+
+        // Verify startup CLI/env override token is resolved when draft token is empty.
+        let override_secret = "cli-override-secret-xyz";
+        let (override_url, _, handle_ov) = spawn_auth_mock(override_secret, 2);
+        let mut startup_ov = RuntimeStartupArgs::new(dir.clone());
+        startup_ov.server_url = Some(override_url.clone());
+        startup_ov.auth_token = Some(override_secret.to_owned());
+        let runtime_ov = RecorderRuntime::spawn(startup_ov).unwrap();
+        let r_ov = runtime_ov.test_server_connection(&override_url, None);
+        assert!(
+            r_ov.is_connected(),
+            "expected Connected via startup override token, got {r_ov:?}"
+        );
+        assert!(!format!("{r_ov:?}").contains(override_secret));
+        runtime_ov.shutdown_and_join();
+        handle_ov.join().unwrap();
+
+        // After runtime shuts down, empty draft token lookup must report Unreachable, NOT 401.
+        let r_offline = runtime_ov.test_server_connection(&override_url, None);
+        assert!(
+            matches!(r_offline.status, ConnectionCheckStatus::Unreachable { .. }),
+            "offline runtime token lookup must report Unreachable instead of falling back to 401, got {r_offline:?}"
+        );
+
+        // Simulated runtime command timeout must also report Unreachable, NOT 401.
+        let (stalled_tx, _stalled_rx) = mpsc::channel::<RuntimeCommand>();
+        let stalled_startup = RuntimeStartupArgs::new(dir.clone());
+        let stalled_shared = Arc::new(RuntimeShared {
+            status: RwLock::new(RuntimeStatusSnapshot::initial(
+                &stalled_startup,
+                &RecorderConfig::default(),
+                false,
+            )),
+            listeners: Mutex::new(Vec::new()),
+            stop_requested: Arc::new(AtomicBool::new(false)),
+            running: AtomicBool::new(true),
+            shutdown_sync: ShutdownSync::new(),
+        });
+        let stalled_handle = RecorderRuntimeHandle {
+            cmd_tx: stalled_tx,
+            shared: stalled_shared,
+        };
+        let r_timeout = stalled_handle.test_server_connection_with_lookup_timeout(
+            &override_url,
+            None,
+            Duration::from_millis(50),
+        );
+        assert!(
+            matches!(
+                &r_timeout.status,
+                ConnectionCheckStatus::Unreachable { detail } if detail.contains("timed out")
+            ),
+            "timed-out runtime token lookup must report Unreachable instead of falling back to 401, got {r_timeout:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

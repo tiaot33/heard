@@ -1,9 +1,13 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use heard_desktop::model::{
-    QuickStartDraft, SettingsDraft, SettingsFormState, StatusTone, TrayPresentation, primary_alert,
+    ConnectionTestState, ConnectionTestTone, ProbeContext, QuickStartDraft, SettingsDraft,
+    SettingsFormState, StatusTone, TokenEditAction, TrayPresentation, effective_server_url_for_ui,
+    primary_alert, validated_web_console_url_for_settings, validated_web_console_url_for_status,
 };
-use heard_desktop::platform::{SystemSettingsPane, open_directory, open_system_settings};
+use heard_desktop::platform::{
+    SystemSettingsPane, open_directory, open_http_url, open_system_settings,
+};
 use heard_desktop::tray::{TrayActions, mount_tray};
 use heard_recorder::cli::{AudioCodec, RecorderConfig};
 use heard_recorder::current_rss_mb;
@@ -12,6 +16,7 @@ use heard_recorder::runtime::{
     PlatformAlertKind, RecorderRuntime, RecorderRuntimeHandle, RuntimeStartupArgs,
     RuntimeStatusSnapshot, install_termination_handler,
 };
+use heard_recorder::uploader::{ServerConnectionReport, probe_server_connection};
 use nsh_base::{button, switch, theme};
 use nsh_core::color::rgb;
 use nsh_core::desktop::WindowAttributes;
@@ -125,6 +130,16 @@ fn emit_clear_quick_draft(host: &HostChannel, target: &'static str) {
     let _ = host.send("clear_quick_draft", JsonValue::String(target.to_owned()));
 }
 
+fn emit_connection_test_done(host: &HostChannel, seq: u64, report: &ServerConnectionReport) {
+    let payload = serde_json::json!({
+        "seq": seq,
+        "report": report,
+    });
+    if let Ok(json_val) = serde_json::from_value::<JsonValue>(payload) {
+        let _ = host.send("connection_test_done", json_val);
+    }
+}
+
 fn styled_input(
     value_fn: impl Fn() -> String + 'static,
     on_change_fn: impl Fn(&str) + 'static,
@@ -230,12 +245,40 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     let advanced_open = signal(false);
 
     let form_sig = signal(initial_form);
+    let conn_test_sig = signal(ConnectionTestState::default());
     let quick_dialog_draft_sig = signal(QuickStartDraft::default());
     let settings_quick_draft_sig = signal(QuickStartDraft::default());
 
     let feedback_msg = signal("Ready".to_owned());
     let feedback_is_error = signal(false);
+    let feedback_from_conn_test = signal(false);
     let last_tray_error = signal(None::<String>);
+
+    let set_feedback = move |is_err: bool, from_conn_test: bool, msg: String| {
+        feedback_from_conn_test.set(from_conn_test);
+        feedback_is_error.set(is_err);
+        feedback_msg.set(msg);
+    };
+
+    let invalidate_conn_test = move || {
+        conn_test_sig.update(|st| {
+            st.invalidate();
+        });
+        if feedback_from_conn_test.get_untracked() {
+            set_feedback(false, false, "Ready".to_owned());
+        }
+    };
+
+    let reconcile_conn_test_context = move || {
+        let ctx = ProbeContext::from_state(&form_sig.get_untracked(), &status_sig.get_untracked());
+        let mut invalidated = false;
+        conn_test_sig.update(|st| {
+            invalidated = st.reconcile_context(&ctx);
+        });
+        if invalidated && feedback_from_conn_test.get_untracked() {
+            set_feedback(false, false, "Ready".to_owned());
+        }
+    };
 
     effect(move || {
         settings_visible.set(window_mode.get() == ActiveWindowMode::Settings);
@@ -251,8 +294,13 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 form_sig.update(|f| f.reload_from_disk(res));
             }
             status_sig.set(g_open.runtime.status_snapshot());
+            if force_reload {
+                invalidate_conn_test();
+            } else {
+                reconcile_conn_test_context();
+            }
             if !feedback_is_error.get_untracked() {
-                feedback_msg.set("Ready".to_owned());
+                set_feedback(false, false, "Ready".to_owned());
             }
             window_mounted.set(true);
             window_mode.set(ActiveWindowMode::Settings);
@@ -298,6 +346,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             && let Ok(snap) = serde_json::from_value::<RuntimeStatusSnapshot>(json_val)
         {
             status_sig.set(snap);
+            reconcile_conn_test_context();
         }
     });
 
@@ -336,8 +385,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if let Some(msg) = json_val.get("message").and_then(|v| v.as_str()) {
-                feedback_is_error.set(is_err);
-                feedback_msg.set(msg.to_owned());
+                set_feedback(is_err, false, msg.to_owned());
                 if is_err && from_tray {
                     last_tray_error.set(Some(msg.to_owned()));
                     drop(show_notification(Notification::new(
@@ -369,6 +417,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             if let Some(seq) = save_seq {
                 let res = RecorderConfig::load(&g_sd.data_dir);
                 form_sig.update(|f| f.apply_save_done(seq, res));
+                reconcile_conn_test_context();
             }
         });
     }
@@ -388,6 +437,28 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 "dialog" => quick_dialog_draft_sig.set(QuickStartDraft::default()),
                 "settings" => settings_quick_draft_sig.set(QuickStartDraft::default()),
                 _ => {}
+            }
+        }
+    });
+
+    on_host_event("connection_test_done", move |val| {
+        if let Ok(json_val) = serde_json::to_value(val)
+            && let Some(seq) = json_val.get("seq").and_then(|v| v.as_u64())
+            && let Some(report_val) = json_val.get("report").cloned()
+            && let Ok(report) = serde_json::from_value::<ServerConnectionReport>(report_val)
+        {
+            let current_ctx =
+                ProbeContext::from_state(&form_sig.get_untracked(), &status_sig.get_untracked());
+            let mut finished = None;
+            conn_test_sig.update(|st| {
+                finished = st.finish(seq, &current_ctx, &report);
+            });
+            if let Some(display) = finished {
+                set_feedback(
+                    display.tone == ConnectionTestTone::Error,
+                    true,
+                    display.message,
+                );
             }
         }
     });
@@ -534,6 +605,31 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         Err(err) => emit_feedback(&host, true, true, format!("{err:#}")),
                     });
                 }),
+                on_open_web_console: Box::new({
+                    let host_web = g.host.clone();
+                    move || {
+                        let status = status_sig.get_untracked();
+                        let Some(normalized_url) = validated_web_console_url_for_status(&status)
+                        else {
+                            emit_feedback(
+                                &host_web,
+                                true,
+                                true,
+                                "Configure a valid HTTP(S) Server URL before opening Web Console",
+                            );
+                            return;
+                        };
+                        match open_http_url(&normalized_url) {
+                            Ok(()) => emit_feedback(&host_web, false, true, "Opened Web Console"),
+                            Err(err) => emit_feedback(
+                                &host_web,
+                                true,
+                                true,
+                                format!("Open Web Console failed: {err}"),
+                            ),
+                        }
+                    }
+                }),
                 on_toggle_settings: Box::new(move || {
                     if window_mode.get_untracked() == ActiveWindowMode::Settings {
                         window_mode.set(ActiveWindowMode::Hidden);
@@ -588,6 +684,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     ActiveWindowMode::Hidden => {
                         win.hide();
                         form_sig.update(SettingsFormState::clear_ephemeral_token_edits);
+                        invalidate_conn_test();
                     }
                     ActiveWindowMode::Settings => {
                         win.focus();
@@ -739,6 +836,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     move || window_mode.get() != ActiveWindowMode::QuickStart,
                     move || {
                         let g_save = Arc::clone(&g_settings);
+                        let g_test_btn = Arc::clone(&g_settings);
                         let g_rec_btn = Arc::clone(&g_settings);
                         let g_flush_btn = Arc::clone(&g_settings);
                         let g_tcc_btn = Arc::clone(&g_settings);
@@ -755,16 +853,17 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             let (save_seq, delta) = match begin_res {
                                 Ok(pair) => pair,
                                 Err(err_msg) => {
-                                    feedback_is_error.set(true);
-                                    feedback_msg.set(err_msg);
+                                    set_feedback(true, false, err_msg);
                                     return;
                                 }
                             };
 
+                            if delta.touches_credentials() {
+                                invalidate_conn_test();
+                            }
                             let runtime = g_save.runtime.clone();
                             let host = g_save.host.clone();
-                            feedback_is_error.set(false);
-                            feedback_msg.set("Saving settings...".to_owned());
+                            set_feedback(false, false, "Saving settings...".to_owned());
                             let _ = thread::spawn(move || {
                                 match runtime.apply_settings_delta(delta) {
                                     Ok(snap) => {
@@ -1083,6 +1182,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             move |next| {
                                                 form_sig
                                                     .update(|f| f.edit_server_url(next.to_owned()));
+                                                invalidate_conn_test();
                                             },
                                             "https://heard.example.com",
                                             false,
@@ -1115,6 +1215,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 form_sig.update(
                                                                     SettingsFormState::toggle_clear_auth_token,
                                                                 );
+                                                                invalidate_conn_test();
                                                             })
                                                             .px(px(8.0))
                                                             .py(px(2.0))
@@ -1165,6 +1266,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 form_sig.update(|f| {
                                                     f.edit_auth_token_input(next.to_owned())
                                                 });
+                                                invalidate_conn_test();
                                             },
                                             "Enter new token (leave blank to preserve)",
                                             true,
@@ -1186,6 +1288,206 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                     text("Retain local audio after upload")
                                                         .text_size(px(12.0))
                                                         .text_color(move || theme().foreground),
+                                                ),
+                                        )
+                                        .child(when(
+                                            move || conn_test_sig.get().display.is_some(),
+                                            move || {
+                                                text(move || {
+                                                    conn_test_sig
+                                                        .get()
+                                                        .display
+                                                        .map(|d| d.message)
+                                                        .unwrap_or_default()
+                                                })
+                                                .text_size(px(11.5))
+                                                .text_color(move || {
+                                                    match conn_test_sig
+                                                        .get()
+                                                        .display
+                                                        .map(|d| d.tone)
+                                                    {
+                                                        Some(ConnectionTestTone::Success) => {
+                                                            rgb(0x16a34a).into()
+                                                        }
+                                                        Some(ConnectionTestTone::Error) => {
+                                                            theme().destructive
+                                                        }
+                                                        _ => theme().muted_foreground,
+                                                    }
+                                                })
+                                            },
+                                        ))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .justify_end()
+                                                .gap(px(6.0))
+                                                .pt(px(4.0))
+                                                .child(
+                                                    button()
+                                                        .disabled(move || {
+                                                            conn_test_sig.get().is_testing()
+                                                        })
+                                                        .busy(move || {
+                                                            conn_test_sig.get().is_testing()
+                                                        })
+                                                        .on_press(move || {
+                                                            let form = form_sig.get_untracked();
+                                                            let status = status_sig.get_untracked();
+                                                            let Some(raw_url) =
+                                                                effective_server_url_for_ui(
+                                                                    &form.draft, &status,
+                                                                )
+                                                            else {
+                                                                set_feedback(
+                                                                    true,
+                                                                    true,
+                                                                    "Enter a Server URL before testing connection"
+                                                                        .to_owned(),
+                                                                );
+                                                                return;
+                                                            };
+                                                            let probe_ctx =
+                                                                ProbeContext::from_state(
+                                                                    &form, &status,
+                                                                );
+                                                            let mut started_seq = None;
+                                                            conn_test_sig.update(|st| {
+                                                                started_seq = st.begin(probe_ctx);
+                                                            });
+                                                            let Some(seq) = started_seq else {
+                                                                return;
+                                                            };
+                                                            set_feedback(
+                                                                false,
+                                                                true,
+                                                                "Testing connection...".to_owned(),
+                                                            );
+                                                            let token_action =
+                                                                form.draft.token_action();
+                                                            let runtime =
+                                                                g_test_btn.runtime.clone();
+                                                            let host = g_test_btn.host.clone();
+                                                            let _ = thread::spawn(move || {
+                                                                let report = match token_action {
+                                                                    TokenEditAction::KeepExisting => {
+                                                                        runtime
+                                                                            .test_server_connection(
+                                                                                &raw_url, None,
+                                                                            )
+                                                                    }
+                                                                    TokenEditAction::SetNew(tok) => {
+                                                                        runtime
+                                                                            .test_server_connection(
+                                                                                &raw_url,
+                                                                                Some(&tok),
+                                                                            )
+                                                                    }
+                                                                    TokenEditAction::ClearExplicitly => {
+                                                                        probe_server_connection(
+                                                                            &raw_url, None,
+                                                                        )
+                                                                    }
+                                                                };
+                                                                emit_connection_test_done(
+                                                                    &host, seq, &report,
+                                                                );
+                                                            });
+                                                        })
+                                                        .px(px(10.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(6.0))
+                                                        .border_1()
+                                                        .border_color(move || theme().border)
+                                                        .bg(move || theme().background)
+                                                        .child(
+                                                            text(move || {
+                                                                if conn_test_sig.get().is_testing()
+                                                                {
+                                                                    "Testing..."
+                                                                } else {
+                                                                    "Test Connection"
+                                                                }
+                                                            })
+                                                            .text_size(px(12.0))
+                                                            .text_color(move || {
+                                                                if conn_test_sig.get().is_testing()
+                                                                {
+                                                                    theme().muted_foreground
+                                                                } else {
+                                                                    theme().foreground
+                                                                }
+                                                            }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    button()
+                                                        .disabled(move || {
+                                                            validated_web_console_url_for_settings(
+                                                                &form_sig.get().draft,
+                                                                &status_sig.get(),
+                                                            )
+                                                            .is_none()
+                                                        })
+                                                        .on_press(move || {
+                                                            let draft = form_sig.get_untracked().draft;
+                                                            let status = status_sig.get_untracked();
+                                                            let Some(normalized_url) =
+                                                                validated_web_console_url_for_settings(
+                                                                    &draft, &status,
+                                                                )
+                                                            else {
+                                                                set_feedback(
+                                                                    true,
+                                                                    false,
+                                                                    "Enter a valid HTTP(S) Server URL before opening Web Console"
+                                                                        .to_owned(),
+                                                                );
+                                                                return;
+                                                            };
+                                                            match open_http_url(&normalized_url) {
+                                                                Ok(()) => {
+                                                                    set_feedback(
+                                                                        false,
+                                                                        false,
+                                                                        "Opened Web Console"
+                                                                            .to_owned(),
+                                                                    );
+                                                                }
+                                                                Err(err) => {
+                                                                    set_feedback(
+                                                                        true,
+                                                                        false,
+                                                                        format!(
+                                                                            "Open Web Console failed: {err}"
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            }
+                                                        })
+                                                        .px(px(10.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(6.0))
+                                                        .border_1()
+                                                        .border_color(move || theme().border)
+                                                        .bg(move || theme().background)
+                                                        .child(
+                                                            text("Open Web Console")
+                                                                .text_size(px(12.0))
+                                                                .text_color(move || {
+                                                                    if validated_web_console_url_for_settings(
+                                                                        &form_sig.get().draft,
+                                                                        &status_sig.get(),
+                                                                    )
+                                                                    .is_none()
+                                                                    {
+                                                                        theme().muted_foreground
+                                                                    } else {
+                                                                        theme().foreground
+                                                                    }
+                                                                }),
+                                                        ),
                                                 ),
                                         ),
                                 )
@@ -1479,21 +1781,24 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                     });
                                                     match add_res {
                                                         Ok(Some(added)) => {
-                                                            feedback_is_error.set(false);
-                                                            feedback_msg.set(format!(
-                                                                "Added '{added}' (click Save to persist)"
-                                                            ));
+                                                            set_feedback(
+                                                                false,
+                                                                false,
+                                                                format!(
+                                                                    "Added '{added}' (click Save to persist)"
+                                                                ),
+                                                            );
                                                         }
                                                         Ok(None) => {
-                                                            feedback_is_error.set(false);
-                                                            feedback_msg.set(
+                                                            set_feedback(
+                                                                false,
+                                                                false,
                                                                 "App is already in custom blacklist"
                                                                     .to_owned(),
                                                             );
                                                         }
                                                         Err(err_msg) => {
-                                                            feedback_is_error.set(true);
-                                                            feedback_msg.set(err_msg);
+                                                            set_feedback(true, false, err_msg);
                                                         }
                                                     }
                                                 })),
@@ -1583,8 +1888,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         if let Err(err) = open_system_settings(
                                                             SystemSettingsPane::Microphone,
                                                         ) {
-                                                            feedback_is_error.set(true);
-                                                            feedback_msg.set(format!("{err:#}"));
+                                                            set_feedback(
+                                                                true,
+                                                                false,
+                                                                format!("{err:#}"),
+                                                            );
                                                         }
                                                     },
                                                 ))
@@ -1594,8 +1902,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         if let Err(err) = open_system_settings(
                                                             SystemSettingsPane::SystemAudioRecording,
                                                         ) {
-                                                            feedback_is_error.set(true);
-                                                            feedback_msg.set(format!("{err:#}"));
+                                                            set_feedback(
+                                                                true,
+                                                                false,
+                                                                format!("{err:#}"),
+                                                            );
                                                         }
                                                     },
                                                 ))
@@ -1831,8 +2142,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             if let Err(err) =
                                                                 open_directory(&g_d.data_dir)
                                                             {
-                                                                feedback_is_error.set(true);
-                                                                feedback_msg.set(format!("{err:#}"));
+                                                                set_feedback(
+                                                                    true,
+                                                                    false,
+                                                                    format!("{err:#}"),
+                                                                );
                                                             }
                                                         },
                                                     )),
@@ -1872,8 +2186,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         .gap(px(8.0))
                         .child(secondary_button("Revert", move || {
                             revert_reload(true);
-                            feedback_is_error.set(false);
-                            feedback_msg.set("Reloaded settings from disk".to_owned());
+                            invalidate_conn_test();
+                            set_feedback(
+                                false,
+                                false,
+                                "Reloaded settings from disk".to_owned(),
+                            );
                         }))
                         .child(
                             button()

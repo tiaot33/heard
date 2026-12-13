@@ -6,6 +6,7 @@ use heard_recorder::detect::rules::{
     DEFAULT_ENTERTAINMENT_BLACKLIST, normalize_process_identifier,
 };
 use heard_recorder::runtime::{PlatformAlert, PlatformAlertKind, RuntimeStatusSnapshot};
+use heard_recorder::uploader::{ConnectionCheckStatus, ServerConnectionReport};
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -637,6 +638,202 @@ impl QuickStartDraft {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionTestTone {
+    Neutral,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionTestDisplay {
+    pub tone: ConnectionTestTone,
+    pub message: String,
+}
+
+impl ConnectionTestDisplay {
+    pub fn from_report(report: &ServerConnectionReport) -> Self {
+        match &report.status {
+            ConnectionCheckStatus::Connected { latency_ms } => Self {
+                tone: ConnectionTestTone::Success,
+                message: format!("Connected ({latency_ms}ms)"),
+            },
+            ConnectionCheckStatus::AuthFailed { status } => Self {
+                tone: ConnectionTestTone::Error,
+                message: format!("Auth failed ({status}): check Auth Token"),
+            },
+            ConnectionCheckStatus::NotHeardServer { status, detail } => Self {
+                tone: ConnectionTestTone::Error,
+                message: if (500..600).contains(status) {
+                    format!("Server error ({status}): {detail}")
+                } else {
+                    format!("Not a Heard server ({status}): {detail}")
+                },
+            },
+            ConnectionCheckStatus::Unreachable { detail } => Self {
+                tone: ConnectionTestTone::Error,
+                message: format!("Unreachable: {detail}"),
+            },
+            ConnectionCheckStatus::InvalidConfig { detail } => Self {
+                tone: ConnectionTestTone::Error,
+                message: format!("Invalid URL: {detail}"),
+            },
+        }
+    }
+}
+
+/// Non-secret structural snapshot of the effective Server URL and credential state being probed.
+/// Used to detect Save, Reload, or Runtime snapshot changes that invalidate an in-flight or
+/// displayed connection test result without retaining any raw secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeContext {
+    pub effective_server_url: Option<String>,
+    pub runtime_server_url: Option<String>,
+    pub server_configured: bool,
+    pub server_url_override_active: bool,
+    pub auth_token_override_active: bool,
+    pub auth_token_revision: u64,
+    pub disk_credential_fingerprint: String,
+    pub clear_auth_token: bool,
+    pub has_draft_token_input: bool,
+}
+
+impl ProbeContext {
+    pub fn from_state(form: &SettingsFormState, status: &RuntimeStatusSnapshot) -> Self {
+        Self {
+            effective_server_url: effective_server_url_for_ui(&form.draft, status),
+            runtime_server_url: status.server_url.clone(),
+            server_configured: status.server_configured,
+            server_url_override_active: status.server_url_override_active,
+            auth_token_override_active: status.auth_token_override_active,
+            auth_token_revision: status.auth_token_revision,
+            disk_credential_fingerprint: form.baseline.disk_credential_fingerprint.clone(),
+            clear_auth_token: form.draft.clear_auth_token,
+            has_draft_token_input: !form.draft.auth_token_input.trim().is_empty(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConnectionTestState {
+    next_seq: u64,
+    active_probe_seq: Option<u64>,
+    active_probe_stale: bool,
+    active_probe_ctx: Option<ProbeContext>,
+    displayed_ctx: Option<ProbeContext>,
+    pub display: Option<ConnectionTestDisplay>,
+}
+
+impl ConnectionTestState {
+    pub fn is_testing(&self) -> bool {
+        self.active_probe_seq.is_some()
+    }
+
+    pub fn begin(&mut self, ctx: ProbeContext) -> Option<u64> {
+        if self.active_probe_seq.is_some() {
+            return None;
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.active_probe_seq = Some(seq);
+        self.active_probe_stale = false;
+        self.active_probe_ctx = Some(ctx.clone());
+        self.displayed_ctx = Some(ctx);
+        self.display = Some(ConnectionTestDisplay {
+            tone: ConnectionTestTone::Neutral,
+            message: "Testing connection...".to_owned(),
+        });
+        Some(seq)
+    }
+
+    pub fn finish(
+        &mut self,
+        seq: u64,
+        current_ctx: &ProbeContext,
+        report: &ServerConnectionReport,
+    ) -> Option<ConnectionTestDisplay> {
+        if self.active_probe_seq != Some(seq) {
+            return None;
+        }
+        self.active_probe_seq = None;
+        let probe_ctx = self.active_probe_ctx.take();
+        let was_stale = std::mem::replace(&mut self.active_probe_stale, false);
+        if was_stale || probe_ctx.as_ref() != Some(current_ctx) {
+            return None;
+        }
+        let display = ConnectionTestDisplay::from_report(report);
+        self.displayed_ctx = Some(current_ctx.clone());
+        self.display = Some(display.clone());
+        Some(display)
+    }
+
+    /// Invalidates any displayed or in-flight result (e.g. after editing Server URL or Auth Token,
+    /// saving credential changes, or reloading settings) while keeping `is_testing()` true until
+    /// the in-flight background probe finishes so overlapping probes are never spawned.
+    /// Returns `true` if a visible or non-stale probe was cleared.
+    pub fn invalidate(&mut self) -> bool {
+        let had_display = self.display.take().is_some();
+        self.displayed_ctx = None;
+        let had_valid_active = self.active_probe_seq.is_some() && !self.active_probe_stale;
+        if self.active_probe_seq.is_some() {
+            self.active_probe_stale = true;
+        }
+        had_display || had_valid_active
+    }
+
+    /// Invalidates any displayed or in-flight result if the effective Server URL or credential
+    /// context changed (e.g. via Save, Reload, or a Runtime snapshot update). Unrelated runtime
+    /// ticks leave an active or displayed probe untouched.
+    pub fn reconcile_context(&mut self, current_ctx: &ProbeContext) -> bool {
+        let active_mismatch = self.active_probe_seq.is_some()
+            && !self.active_probe_stale
+            && self.active_probe_ctx.as_ref() != Some(current_ctx);
+        let display_mismatch =
+            self.display.is_some() && self.displayed_ctx.as_ref() != Some(current_ctx);
+        if active_mismatch || display_mismatch {
+            self.invalidate()
+        } else {
+            false
+        }
+    }
+}
+
+/// Resolves the raw Server URL for Settings actions (`Test Connection` and `Open Web Console`):
+/// prefers the current unsaved draft input, falling back to the runtime URL only when a CLI/env
+/// override is active and the disk-backed form field is empty.
+pub fn effective_server_url_for_ui(
+    draft: &SettingsDraft,
+    status: &RuntimeStatusSnapshot,
+) -> Option<String> {
+    if !draft.server_url.trim().is_empty() {
+        Some(draft.server_url.clone())
+    } else if status.server_url_override_active {
+        status
+            .server_url
+            .clone()
+            .filter(|u| !u.trim().is_empty())
+    } else {
+        None
+    }
+}
+
+/// Returns the validated, normalized HTTP(S) Web Console URL for the Settings window,
+/// or `None` when empty or invalid.
+pub fn validated_web_console_url_for_settings(
+    draft: &SettingsDraft,
+    status: &RuntimeStatusSnapshot,
+) -> Option<String> {
+    let raw = effective_server_url_for_ui(draft, status)?;
+    crate::platform::normalize_user_http_url(&raw).ok()
+}
+
+/// Returns the validated, normalized HTTP(S) Web Console URL from the runtime status snapshot,
+/// or `None` when unset or invalid.
+pub fn validated_web_console_url_for_status(status: &RuntimeStatusSnapshot) -> Option<String> {
+    let raw = status.server_url.as_deref()?;
+    crate::platform::normalize_user_http_url(raw).ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusTone {
     Idle,
     Standby,
@@ -655,6 +852,7 @@ pub struct TrayRenderKey {
     pub outbox_failed: usize,
     pub background_sealing_count: usize,
     pub auto_detect: bool,
+    pub web_console_available: bool,
     pub settings_open: bool,
     pub primary_alert_title: Option<String>,
     pub tray_error: Option<String>,
@@ -688,6 +886,7 @@ impl TrayRenderKey {
             outbox_failed: status.outbox_failed,
             background_sealing_count: status.background_sealing_count,
             auto_detect: status.auto_detect,
+            web_console_available: validated_web_console_url_for_status(status).is_some(),
             settings_open,
             primary_alert_title: primary_alert(&status.alerts).map(|a| a.title.clone()),
             tray_error: tray_error.map(truncate_tray_error),
@@ -1395,5 +1594,315 @@ mod tests {
 
         runtime.shutdown_and_join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connection_test_state_deduplicates_in_flight_and_formats_all_statuses() {
+        let mut status = sample_status();
+        status.server_configured = true;
+        status.server_url = Some("https://heard.example.com".to_owned());
+        let form = SettingsFormState::from_load_result(Ok(RecorderConfig {
+            server_url: Some("https://heard.example.com".to_owned()),
+            ..RecorderConfig::default()
+        }));
+        let ctx = ProbeContext::from_state(&form, &status);
+
+        let mut state = ConnectionTestState::default();
+        assert!(!state.is_testing());
+        let seq1 = state.begin(ctx.clone()).expect("first test starts");
+        assert!(state.is_testing());
+        assert_eq!(
+            state.begin(ctx.clone()),
+            None,
+            "double-click while in-flight must be ignored"
+        );
+        assert_eq!(
+            state.finish(
+                seq1 + 99,
+                &ctx,
+                &ServerConnectionReport {
+                    normalized_url: Some("https://heard.example.com".to_owned()),
+                    status: ConnectionCheckStatus::Connected { latency_ms: 10 },
+                }
+            ),
+            None,
+            "stale sequence must be ignored"
+        );
+        assert!(state.is_testing());
+
+        let connected = state
+            .finish(
+                seq1,
+                &ctx,
+                &ServerConnectionReport {
+                    normalized_url: Some("https://heard.example.com".to_owned()),
+                    status: ConnectionCheckStatus::Connected { latency_ms: 42 },
+                },
+            )
+            .expect("matching sequence completes");
+        assert!(!state.is_testing());
+        assert_eq!(connected.tone, ConnectionTestTone::Success);
+        assert_eq!(connected.message, "Connected (42ms)");
+
+        let auth_err = ConnectionTestDisplay::from_report(&ServerConnectionReport {
+            normalized_url: Some("https://heard.example.com".to_owned()),
+            status: ConnectionCheckStatus::AuthFailed { status: 401 },
+        });
+        assert_eq!(auth_err.tone, ConnectionTestTone::Error);
+        assert_eq!(auth_err.message, "Auth failed (401): check Auth Token");
+
+        let srv_err = ConnectionTestDisplay::from_report(&ServerConnectionReport {
+            normalized_url: Some("https://heard.example.com".to_owned()),
+            status: ConnectionCheckStatus::NotHeardServer {
+                status: 503,
+                detail: "/healthz returned HTTP 503".to_owned(),
+            },
+        });
+        assert_eq!(srv_err.tone, ConnectionTestTone::Error);
+        assert!(srv_err.message.starts_with("Server error (503)"));
+
+        let not_heard = ConnectionTestDisplay::from_report(&ServerConnectionReport {
+            normalized_url: Some("https://heard.example.com".to_owned()),
+            status: ConnectionCheckStatus::NotHeardServer {
+                status: 404,
+                detail: "/healthz returned HTTP 404".to_owned(),
+            },
+        });
+        assert!(not_heard.message.starts_with("Not a Heard server (404)"));
+
+        let unreach = ConnectionTestDisplay::from_report(&ServerConnectionReport {
+            normalized_url: Some("https://heard.example.com".to_owned()),
+            status: ConnectionCheckStatus::Unreachable {
+                detail: "connection refused".to_owned(),
+            },
+        });
+        assert_eq!(unreach.message, "Unreachable: connection refused");
+
+        let invalid = ConnectionTestDisplay::from_report(&ServerConnectionReport {
+            normalized_url: None,
+            status: ConnectionCheckStatus::InvalidConfig {
+                detail: "server_url must start with http:// or https://".to_owned(),
+            },
+        });
+        assert!(invalid.message.starts_with("Invalid URL:"));
+
+        let seq2 = state
+            .begin(ctx.clone())
+            .expect("second test starts after completion");
+        assert!(state.invalidate(), "invalidation clears active display");
+        // In-flight guard stays active until probe #2 finishes, preventing overlapping probes.
+        assert!(
+            state.is_testing(),
+            "is_testing must stay true while invalidated probe is still in flight"
+        );
+        assert!(state.display.is_none());
+        assert_eq!(
+            state.begin(ctx.clone()),
+            None,
+            "overlapping probe must not start while invalidated probe is still running"
+        );
+        assert_eq!(
+            state.finish(
+                seq2,
+                &ctx,
+                &ServerConnectionReport {
+                    normalized_url: Some("https://heard.example.com".to_owned()),
+                    status: ConnectionCheckStatus::Connected { latency_ms: 5 },
+                }
+            ),
+            None,
+            "invalidated in-flight test must ignore late completion"
+        );
+        assert!(
+            !state.is_testing(),
+            "in-flight slot releases once invalidated probe completes"
+        );
+        assert!(state.display.is_none());
+
+        // A fresh probe can now start cleanly.
+        let seq3 = state
+            .begin(ctx.clone())
+            .expect("new probe can start after invalidated probe settles");
+        let fresh = state
+            .finish(
+                seq3,
+                &ctx,
+                &ServerConnectionReport {
+                    normalized_url: Some("https://heard.example.com".to_owned()),
+                    status: ConnectionCheckStatus::Connected { latency_ms: 19 },
+                },
+            )
+            .expect("fresh probe result renders");
+        assert_eq!(fresh.message, "Connected (19ms)");
+    }
+
+    #[test]
+    fn save_clearing_override_during_in_flight_probe_discards_delayed_result() {
+        // Disk has URL A, startup override has URL B.
+        let mut form = SettingsFormState::from_load_result(Ok(RecorderConfig {
+            server_url: Some("http://127.0.0.1:19001".to_owned()),
+            auth_token: Some("tok-a".to_owned()),
+            ..RecorderConfig::default()
+        }));
+        let mut status = sample_status();
+        status.server_configured = true;
+        status.server_url = Some("http://127.0.0.1:19002".to_owned());
+        status.server_url_override_active = true;
+
+        // User clears draft input and clicks Test Connection -> probes effective URL B.
+        form.edit_server_url(String::new());
+        assert_eq!(
+            effective_server_url_for_ui(&form.draft, &status).as_deref(),
+            Some("http://127.0.0.1:19002")
+        );
+        let ctx_b = ProbeContext::from_state(&form, &status);
+        let mut conn_state = ConnectionTestState::default();
+        let seq = conn_state.begin(ctx_b).expect("probe B starts");
+        assert!(conn_state.is_testing());
+
+        // Unrelated runtime tick (e.g. outbox count) must NOT invalidate probe B.
+        status.outbox_pending = 2;
+        assert!(!conn_state.reconcile_context(&ProbeContext::from_state(&form, &status)));
+        assert!(conn_state.display.is_some());
+
+        // While B is in flight, user clicks Save (clearing disk & runtime URL and override).
+        let (save_seq, delta) = form.begin_save().unwrap();
+        assert!(delta.patch.clear_server_url);
+        status.server_configured = false;
+        status.server_url = None;
+        status.server_url_override_active = false;
+        form.apply_save_done(save_seq, Ok(RecorderConfig::default()));
+
+        let ctx_cleared = ProbeContext::from_state(&form, &status);
+        assert!(
+            conn_state.reconcile_context(&ctx_cleared),
+            "save/snapshot clearing server_url must invalidate in-flight probe"
+        );
+        assert!(conn_state.display.is_none());
+        assert!(
+            conn_state.is_testing(),
+            "in-flight guard stays active until probe B completes"
+        );
+        assert_eq!(conn_state.begin(ctx_cleared.clone()), None);
+
+        // Delayed response for URL B arrives -> MUST be discarded!
+        let late = conn_state.finish(
+            seq,
+            &ctx_cleared,
+            &ServerConnectionReport {
+                normalized_url: Some("http://127.0.0.1:19002".to_owned()),
+                status: ConnectionCheckStatus::Connected { latency_ms: 41 },
+            },
+        );
+        assert_eq!(
+            late, None,
+            "delayed Connected (41ms) from cleared URL B must be discarded"
+        );
+        assert!(conn_state.display.is_none());
+        assert!(!conn_state.is_testing());
+    }
+
+    #[test]
+    fn auth_token_revision_bump_on_same_server_url_invalidates_in_flight_probe() {
+        let form = SettingsFormState::from_load_result(Ok(RecorderConfig {
+            server_url: Some("https://heard.example.com".to_owned()),
+            auth_token: Some("tok-v1".to_owned()),
+            ..RecorderConfig::default()
+        }));
+        let mut status = sample_status();
+        status.server_configured = true;
+        status.server_url = Some("https://heard.example.com".to_owned());
+        status.auth_token_revision = 1;
+
+        let mut conn_state = ConnectionTestState::default();
+        let seq = conn_state
+            .begin(ProbeContext::from_state(&form, &status))
+            .expect("probe starts");
+        assert!(conn_state.is_testing());
+
+        // External IPC rotates auth_token on the SAME server_url -> only auth_token_revision bumps.
+        status.auth_token_revision = 2;
+        let next_ctx = ProbeContext::from_state(&form, &status);
+        assert!(
+            conn_state.reconcile_context(&next_ctx),
+            "auth_token_revision bump on same server_url must invalidate in-flight probe"
+        );
+        assert!(conn_state.display.is_none());
+        assert!(
+            conn_state.is_testing(),
+            "in-flight guard remains held until probe completes"
+        );
+
+        let late = conn_state.finish(
+            seq,
+            &next_ctx,
+            &ServerConnectionReport {
+                normalized_url: Some("https://heard.example.com".to_owned()),
+                status: ConnectionCheckStatus::Connected { latency_ms: 25 },
+            },
+        );
+        assert_eq!(
+            late, None,
+            "delayed probe using previous auth_token must be discarded"
+        );
+        assert!(!conn_state.is_testing());
+        assert!(conn_state.display.is_none());
+    }
+
+    #[test]
+    fn effective_server_url_for_ui_prefers_draft_and_respects_cli_override() {
+        let mut status = sample_status();
+        let mut draft = SettingsDraft::from_config(&RecorderConfig::default());
+        assert_eq!(effective_server_url_for_ui(&draft, &status), None);
+        assert_eq!(validated_web_console_url_for_settings(&draft, &status), None);
+
+        status.server_url = Some("http://127.0.0.1:8080/".to_owned());
+        status.server_url_override_active = true;
+        assert_eq!(
+            effective_server_url_for_ui(&draft, &status).as_deref(),
+            Some("http://127.0.0.1:8080/")
+        );
+        assert_eq!(
+            validated_web_console_url_for_settings(&draft, &status).as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+
+        // User explicitly typed an unsaved invalid draft URL -> disabled for Open Web Console.
+        for bad in [
+            "ftp://bad.example.com",
+            "not a url",
+            "javascript:alert(1)",
+            "https://user:pass@heard.example.com",
+            "https://heard.example.com\n",
+        ] {
+            draft.server_url = bad.to_owned();
+            assert_eq!(
+                validated_web_console_url_for_settings(&draft, &status),
+                None,
+                "invalid draft URL {bad:?} must disable Open Web Console"
+            );
+        }
+
+        // User explicitly typed an unsaved valid draft URL -> takes precedence over override.
+        draft.server_url = "  https://Draft.Example.com/  ".to_owned();
+        assert_eq!(
+            validated_web_console_url_for_settings(&draft, &status).as_deref(),
+            Some("https://draft.example.com")
+        );
+
+        // Without CLI override, clearing the draft field returns None even if old status had a URL.
+        draft.server_url.clear();
+        status.server_url_override_active = false;
+        assert_eq!(effective_server_url_for_ui(&draft, &status), None);
+        assert_eq!(validated_web_console_url_for_settings(&draft, &status), None);
+
+        // Status helper rejects invalid URLs and normalizes valid ones.
+        status.server_url = Some("ftp://bad.example.com".to_owned());
+        assert_eq!(validated_web_console_url_for_status(&status), None);
+        status.server_url = Some("https://heard.example.com/".to_owned());
+        assert_eq!(
+            validated_web_console_url_for_status(&status).as_deref(),
+            Some("https://heard.example.com")
+        );
     }
 }
