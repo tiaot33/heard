@@ -2,6 +2,8 @@ package pullsync
 
 import (
 	"bytes"
+	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	json "encoding/json/v2"
@@ -12,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -241,8 +244,11 @@ func TestPlaudAdapterMultiPageChangesCursorAndDeduplication(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SyncOnce: %v", err)
 	}
-	if stats.Pages != 2 || stats.Ingested != 2 || stats.Skipped != 1 || stats.Cursor != "ckpt-final" {
+	if stats.Pages != 2 || stats.Ingested != 2 || stats.Skipped != 1 {
 		t.Fatalf("unexpected stats: %+v", stats)
+	}
+	if _, rawCur, err := decodeChangesCursor(stats.Cursor); err != nil || rawCur != "ckpt-final" {
+		t.Fatalf("unexpected cursor %q (raw=%q err=%v)", stats.Cursor, rawCur, err)
 	}
 	if getRecCalls.Load() != 2 || downloadCalls.Load() != 2 {
 		t.Fatalf("calls = (get_recording=%d, download=%d), want (2, 2)", getRecCalls.Load(), downloadCalls.Load())
@@ -286,7 +292,7 @@ func TestPlaudAdapterMultiPageChangesCursorAndDeduplication(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second SyncOnce: %v", err)
 	}
-	if stats2.Pages != 1 || stats2.Ingested != 0 || stats2.Skipped != 0 || stats2.Cursor != "ckpt-final" {
+	if stats2.Pages != 1 || stats2.Ingested != 0 || stats2.Skipped != 0 || stats2.Cursor != stats.Cursor {
 		t.Fatalf("unexpected empty poll stats: %+v", stats2)
 	}
 	if getRecCalls.Load() != 2 {
@@ -375,8 +381,11 @@ func TestPlaudAdapterPartialFailurePreservesCursor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("retry SyncOnce: %v", err)
 	}
-	if stats.Ingested != 1 || stats.Skipped != 1 || stats.Cursor != "ckpt-after-ab" {
+	if stats.Ingested != 1 || stats.Skipped != 1 {
 		t.Fatalf("unexpected retry stats: %+v", stats)
+	}
+	if _, rawCur, err := decodeChangesCursor(stats.Cursor); err != nil || rawCur != "ckpt-after-ab" {
+		t.Fatalf("unexpected retry cursor %q (raw=%q err=%v)", stats.Cursor, rawCur, err)
 	}
 	if dlACount.Load() != 1 || dlBCount.Load() != 2 {
 		t.Fatalf("download counts = (a=%d, b=%d), want (1, 2)", dlACount.Load(), dlBCount.Load())
@@ -922,8 +931,11 @@ func TestPlaudAdapterListRecordingsFallbackOnUnsupportedChanges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SyncOnce fallback: %v", err)
 	}
-	if stats.Pages != 2 || stats.Ingested != 2 || stats.Cursor != "v2list:since=1765503600000" {
+	if stats.Pages != 2 || stats.Ingested != 2 {
 		t.Fatalf("unexpected fallback stats: %+v", stats)
+	}
+	if _, sinceMs, _, pageCur, _, err := decodeListCursor(stats.Cursor); err != nil || sinceMs != 1765503600000 || pageCur != "" {
+		t.Fatalf("unexpected fallback cursor %q (since=%d page=%q err=%v)", stats.Cursor, sinceMs, pageCur, err)
 	}
 
 	// Second poll directly uses v2list watermark without calling get_changes again.
@@ -931,11 +943,12 @@ func TestPlaudAdapterListRecordingsFallbackOnUnsupportedChanges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second SyncOnce fallback: %v", err)
 	}
-	if stats2.Ingested != 0 || stats2.Cursor != "v2list:since=1765503600000" {
+	if stats2.Ingested != 0 || stats2.Cursor != stats.Cursor {
 		t.Fatalf("unexpected second fallback stats: %+v", stats2)
 	}
-	if len(listStarts) != 3 || listStarts[2] != 1765503600000 {
-		t.Fatalf("listStarts = %v, want last start_date=1765503600000", listStarts)
+	wantStart := int64(1765503600000) - plaudListLookbackMs
+	if len(listStarts) != 3 || listStarts[2] != wantStart {
+		t.Fatalf("listStarts = %v, want last start_date=%d", listStarts, wantStart)
 	}
 }
 
@@ -1059,8 +1072,11 @@ func TestPlaudPerfStreaming64MiBMemoryBudgetAndEmptyPollLatency(t *testing.T) {
 	}
 	runtime.ReadMemStats(&after)
 
-	if stats.Ingested != 1 || stats.Cursor != "ckpt-perf" {
+	if stats.Ingested != 1 {
 		t.Fatalf("unexpected 64 MiB sync stats: %+v", stats)
+	}
+	if _, rawCur, err := decodeChangesCursor(stats.Cursor); err != nil || rawCur != "ckpt-perf" {
+		t.Fatalf("unexpected 64 MiB cursor %q (raw=%q err=%v)", stats.Cursor, rawCur, err)
 	}
 
 	var storedSize int64
@@ -1119,11 +1135,1124 @@ func BenchmarkPlaudEmptyPoll(b *testing.B) {
 		b.Fatalf("NewPlaudAdapter: %v", err)
 	}
 
+	initialCur := encodeChangesCursor(effectiveTokenScope(PlaudTokenSet{AccessToken: "tok", ExpiresAt: now.Add(time.Hour).UnixMilli()}), "ckpt-bench")
 	b.ReportAllocs()
 	for b.Loop() {
-		res, err := adapter.Poll(ctx, "ckpt-bench")
-		if err != nil || res.HasMore || res.NextCursor != "ckpt-bench" {
+		res, err := adapter.Poll(ctx, initialCur)
+		if err != nil || res.HasMore || res.NextCursor != initialCur {
 			b.Fatalf("Poll = (%+v, %v)", res, err)
 		}
+	}
+}
+
+func TestPlaudAPIClientRefusesRedirects(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+
+	var sinkHits atomic.Int32
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sinkHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer sink.Close()
+
+	// Cross-origin 307 on /token must not forward refresh_token or client_secret.
+	refreshOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, strings.Replace(sink.URL, "127.0.0.1", "localhost", 1)+"/refresh-sink", http.StatusTemporaryRedirect)
+	}))
+	defer refreshOrigin.Close()
+
+	tok1 := writeTestPlaudToken(t, t.TempDir(), PlaudTokenSet{
+		AccessToken:  "exp",
+		RefreshToken: "SECRET_RT_999",
+		ExpiresAt:    now.Add(-time.Minute).UnixMilli(),
+		ClientID:     "cid",
+		AuthMode:     "oauth2",
+	})
+	a1, err := NewPlaudAdapter(PlaudAdapterConfig{
+		APIBaseURL:   refreshOrigin.URL,
+		TokenFile:    tok1,
+		ClientSecret: "SECRET_CS_888",
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewPlaudAdapter a1: %v", err)
+	}
+	if _, err := a1.Poll(ctx, ""); err == nil {
+		t.Fatal("expected token refresh redirect to fail")
+	}
+
+	// HTTPS -> HTTP 307 downgrade on read API must not forward Authorization even with custom HTTPClient.
+	tlsOrigin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, sink.URL+"/api-sink", http.StatusTemporaryRedirect)
+	}))
+	defer tlsOrigin.Close()
+
+	tok2 := writeTestPlaudToken(t, t.TempDir(), PlaudTokenSet{
+		AccessToken: "SECRET_BEARER_777",
+		ExpiresAt:   now.Add(time.Hour).UnixMilli(),
+		AuthMode:    "oauth2",
+	})
+	a2, err := NewPlaudAdapter(PlaudAdapterConfig{
+		APIBaseURL: tlsOrigin.URL,
+		TokenFile:  tok2,
+		HTTPClient: &http.Client{
+			Timeout:   defaultPlaudAPITimeout,
+			Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewPlaudAdapter a2: %v", err)
+	}
+	if _, err := a2.Poll(ctx, ""); err == nil {
+		t.Fatal("expected API redirect to fail")
+	}
+	if sinkHits.Load() != 0 {
+		t.Fatalf("redirect sink received %d requests, want 0", sinkHits.Load())
+	}
+}
+
+func TestPlaudDownloadRedirectRefererStrippingAndSSRFProtection(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	wav := makeTestWAV(1, 8000, 1000, 0x33)
+
+	// 1. Download redirect must strip Referer (signed URL query), Authorization, and Cookie.
+	var gotReferer, gotAuth, gotCookie atomic.Value
+	finalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotReferer.Store(r.Header.Get("Referer"))
+		gotAuth.Store(r.Header.Get("Authorization"))
+		gotCookie.Store(r.Header.Get("Cookie"))
+		_, _ = w.Write(wav)
+	}))
+	defer finalSrv.Close()
+
+	var redirAPIURL string
+	redirAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/read/get_recording":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"contents":[{"object_id":"o1","content_type":"AUDIO","mime_type":"audio/wav","download_available":true,"download_url":"%s/temp?X-Amz-Signature=SECRET_SIG"}]}`, redirAPIURL)
+		case "/temp":
+			http.Redirect(w, r, strings.Replace(finalSrv.URL, "127.0.0.1", "localhost", 1)+"/final", http.StatusFound)
+		}
+	}))
+	defer redirAPI.Close()
+	redirAPIURL = redirAPI.URL
+
+	tok := writeTestPlaudToken(t, t.TempDir(), PlaudTokenSet{AccessToken: "tok", ExpiresAt: now.Add(time.Hour).UnixMilli()})
+	aLoop, err := NewPlaudAdapter(PlaudAdapterConfig{
+		APIBaseURL: redirAPI.URL,
+		TokenFile:  tok,
+		Now:        func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewPlaudAdapter loop: %v", err)
+	}
+	rc, err := aLoop.openRecordingAudio(ctx, "rec-redir")
+	if err != nil {
+		t.Fatalf("openRecordingAudio redirect: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, rc)
+	_ = rc.Close()
+	if ref, _ := gotReferer.Load().(string); ref != "" {
+		t.Fatalf("redirect leaked Referer header: %q", ref)
+	}
+	if auth, _ := gotAuth.Load().(string); auth != "" {
+		t.Fatalf("redirect leaked Authorization header: %q", auth)
+	}
+	if cookie, _ := gotCookie.Load().(string); cookie != "" {
+		t.Fatalf("redirect leaked Cookie header: %q", cookie)
+	}
+
+	// 2. HTTPS API rejects plaintext http:// download_url (scheme downgrade / SSRF).
+	internalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "INTERNAL_SECRET")
+	}))
+	defer internalSrv.Close()
+
+	tlsAPI := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"contents":[{"object_id":"o1","content_type":"AUDIO","download_available":true,"download_url":%q}]}`, internalSrv.URL+"/meta")
+	}))
+	defer tlsAPI.Close()
+
+	aTLS, err := NewPlaudAdapter(PlaudAdapterConfig{
+		APIBaseURL:     tlsAPI.URL,
+		TokenFile:      tok,
+		HTTPClient:     tlsAPI.Client(),
+		DownloadClient: defaultStreamingDownloadClient(),
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewPlaudAdapter tls: %v", err)
+	}
+	if _, err := aTLS.openRecordingAudio(ctx, "rec-ssrf"); err == nil {
+		t.Fatal("expected HTTPS adapter to reject plaintext http:// download_url")
+	}
+
+	// 3. Production policy rejects loopback, link-local, RFC1918, CGNAT, and unspecified targets.
+	for _, blocked := range []string{
+		"http://cdn.plaud.ai/audio.wav",
+		"https://127.0.0.1/audio.wav",
+		"https://[::1]/audio.wav",
+		"https://localhost/audio.wav",
+		"https://169.254.169.254/latest/meta-data",
+		"https://[fe80::1]/audio.wav",
+		"https://10.0.0.1/audio.wav",
+		"https://172.16.0.1/audio.wav",
+		"https://192.168.1.1/audio.wav",
+		"https://100.64.0.1/audio.wav",
+		"https://0.0.0.0/audio.wav",
+	} {
+		if err := validateDownloadURLWithPolicy(blocked, true, true); err == nil {
+			t.Errorf("expected production download policy to block %q", blocked)
+		}
+	}
+	for _, addr := range []string{"127.0.0.1:443", "169.254.169.254:80", "10.0.0.5:443", "[::1]:443", "[fe80::1]:443"} {
+		if err := blockNonPublicDialAddr("tcp", addr, nil); err == nil {
+			t.Errorf("expected dial control to block %q", addr)
+		}
+	}
+	if err := blockNonPublicDialAddr("tcp", "93.184.216.34:443", nil); err != nil {
+		t.Errorf("expected dial control to allow public IP, got %v", err)
+	}
+}
+
+func TestPlaudOpaqueTokenEchoRedactedInErrorsAndDB(t *testing.T) {
+	ctx := t.Context()
+	store, ingestSvc := newTestEnv(t)
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = fmt.Fprintf(w, `{"error":{"code":"DENIED","message":"Rejected value %s"}}`, tok)
+	}))
+	defer srv.Close()
+
+	tokPath := writeTestPlaudToken(t, t.TempDir(), PlaudTokenSet{
+		AccessToken: "fixtureOpaqueToken999",
+		ExpiresAt:   now.Add(time.Hour).UnixMilli(),
+	})
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	adapter, err := NewPlaudAdapter(PlaudAdapterConfig{
+		APIBaseURL: srv.URL,
+		TokenFile:  tokPath,
+		HTTPClient: srv.Client(),
+		Logger:     logger,
+		Now:        func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewPlaudAdapter: %v", err)
+	}
+	runner, err := NewRunner(RunnerConfig{Store: store, Ingest: ingestSvc, Logger: logger})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	_, err = runner.SyncOnce(ctx, adapter)
+	if err == nil {
+		t.Fatal("expected SyncOnce error on HTTP 403")
+	}
+	cur, _, _ := store.GetPullSyncCursor(ctx, PlaudSourceName)
+	combined := err.Error() + "\n" + cur.LastError + "\n" + logBuf.String()
+	if strings.Contains(combined, "fixtureOpaqueToken999") {
+		t.Fatalf("opaque token leaked into error/db/logs:\n%s", combined)
+	}
+	if !strings.Contains(err.Error(), "403") || !strings.Contains(err.Error(), "DENIED") {
+		t.Fatalf("expected status and code preserved, got: %v", err)
+	}
+}
+
+func TestPlaudTokenStoreRejectsSQLiteFIFOAndTightens0700(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.json")
+	if err := os.WriteFile(src, []byte(`{"access_token":"tok-1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Refuse overwriting SQLite file header even under a non-standard filename.
+	sqliteDst := filepath.Join(dir, "custom.db")
+	if err := os.WriteFile(sqliteDst, []byte(sqliteHeaderMagic+"payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ImportPlaudTokenFile(src, sqliteDst, ""); err == nil {
+		t.Fatal("expected ImportPlaudTokenFile to refuse overwriting SQLite file")
+	}
+	if raw, _ := os.ReadFile(sqliteDst); !strings.HasPrefix(string(raw), sqliteHeaderMagic) {
+		t.Fatal("SQLite file was corrupted after rejected import")
+	}
+
+	// Refuse overwriting arbitrary non-JSON file.
+	textDst := filepath.Join(dir, "notes.txt")
+	if err := os.WriteFile(textDst, []byte("not json at all"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ImportPlaudTokenFile(src, textDst, ""); err == nil {
+		t.Fatal("expected ImportPlaudTokenFile to refuse overwriting non-JSON file")
+	}
+
+	// Tighten 0700 -> 0600 (not only 0077 bits).
+	if runtime.GOOS != "windows" {
+		tokPath := filepath.Join(dir, "plaud-tokens.json")
+		if err := os.WriteFile(tokPath, []byte(`{"access_token":"tok-0700"}`), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		summary, err := InspectPlaudTokenFile(tokPath, time.Now().UTC())
+		if err != nil {
+			t.Fatalf("InspectPlaudTokenFile 0700: %v", err)
+		}
+		info, err := os.Stat(tokPath)
+		if err != nil || summary.Permissions != "0600" || info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0700 tightened to 0600, got summary=%q perm=%o err=%v", summary.Permissions, info.Mode().Perm(), err)
+		}
+
+		// Reject FIFO immediately without blocking.
+		fifoPath := filepath.Join(dir, "token.fifo")
+		if err := exec.Command("mkfifo", fifoPath).Run(); err == nil {
+			done := make(chan error, 1)
+			go func() {
+				_, inspectErr := InspectPlaudTokenFile(fifoPath, time.Now().UTC())
+				done <- inspectErr
+			}()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatal("expected InspectPlaudTokenFile to reject FIFO")
+				}
+			case <-time.After(time.Second):
+				t.Fatal("InspectPlaudTokenFile hung on FIFO")
+			}
+		}
+	}
+}
+
+func TestPlaudTokenRefreshLargePayloadAndLargeErrorBody(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+
+	// 1. Valid HTTP 200 refresh response > 4 KiB (large RS256 JWTs) must succeed and persist.
+	bigAT := "eyJhbGciOiJSUzI1NiJ9." + strings.Repeat("A", 2300) + ".sig"
+	bigRT := "eyJhbGciOiJSUzI1NiJ9." + strings.Repeat("B", 2300) + ".sig"
+	srv200 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/token" {
+			_, _ = fmt.Fprintf(w, `{"access_token":%q,"refresh_token":%q,"token_type":"Bearer","expires_in":3600}`, bigAT, bigRT)
+			return
+		}
+		_, _ = io.WriteString(w, `{"nodes":[],"files":[],"has_more":false,"checkpoint":"c-big"}`)
+	}))
+	defer srv200.Close()
+
+	tokPath := writeTestPlaudToken(t, t.TempDir(), PlaudTokenSet{
+		AccessToken:  "old",
+		RefreshToken: "rt-old",
+		ExpiresAt:    now.Add(-time.Minute).UnixMilli(),
+		ClientID:     "cid",
+		AuthMode:     "oauth2",
+	})
+	a1, err := NewPlaudAdapter(PlaudAdapterConfig{
+		APIBaseURL: srv200.URL,
+		TokenFile:  tokPath,
+		HTTPClient: srv200.Client(),
+		Now:        func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewPlaudAdapter: %v", err)
+	}
+	if _, err := a1.Poll(ctx, ""); err != nil {
+		t.Fatalf("HTTP 200 refresh >4KiB failed: %v", err)
+	}
+	store, _ := NewPlaudTokenStore(tokPath)
+	persisted, err := store.Load()
+	if err != nil || persisted.AccessToken != bigAT || persisted.RefreshToken != bigRT {
+		t.Fatalf("large rotated tokens not persisted (err=%v lenAT=%d lenRT=%d)", err, len(persisted.AccessToken), len(persisted.RefreshToken))
+	}
+
+	// 2. HTTP 401 WAF page > 4 KiB and HTTP 400 invalid_grant with > 4 KiB error_description both return ErrPlaudAuthRequired.
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "401_large_html", status: http.StatusUnauthorized, body: "<html>401 " + strings.Repeat("x", 5000) + "</html>"},
+		{name: "400_large_invalid_grant", status: http.StatusBadRequest, body: fmt.Sprintf(`{"error":"invalid_grant","error_description":%q}`, strings.Repeat("e", 5000))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			tp := writeTestPlaudToken(t, t.TempDir(), PlaudTokenSet{
+				AccessToken:  "old",
+				RefreshToken: "rt",
+				ExpiresAt:    now.Add(-time.Minute).UnixMilli(),
+				ClientID:     "cid",
+				AuthMode:     "oauth2",
+			})
+			a, _ := NewPlaudAdapter(PlaudAdapterConfig{
+				APIBaseURL: srv.URL,
+				TokenFile:  tp,
+				HTTPClient: srv.Client(),
+				Now:        func() time.Time { return now },
+			})
+			if _, err := a.Poll(ctx, ""); !errors.Is(err, ErrPlaudAuthRequired) {
+				t.Fatalf("err = %v, want ErrPlaudAuthRequired", err)
+			}
+		})
+	}
+}
+
+func TestPlaudConcurrentRefreshCoalescingCancelAndImportRace(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+
+	// 1. 6 concurrent Polls hitting 400 invalid_grant coalesce to 1 refresh; canceled caller returns immediately.
+	var failHits atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failHits.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+	}))
+	defer failSrv.Close()
+
+	tokFail := writeTestPlaudToken(t, t.TempDir(), PlaudTokenSet{
+		AccessToken:  "old",
+		RefreshToken: "rt-1",
+		ExpiresAt:    1,
+		ClientID:     "cid",
+		AuthMode:     "oauth2",
+	})
+	aFail, _ := NewPlaudAdapter(PlaudAdapterConfig{
+		APIBaseURL: failSrv.URL,
+		TokenFile:  tokFail,
+		HTTPClient: failSrv.Client(),
+		Now:        func() time.Time { return now },
+	})
+	var wg sync.WaitGroup
+	var authCount atomic.Int32
+	for range 6 {
+		wg.Go(func() {
+			_, err := aFail.Poll(ctx, "")
+			if errors.Is(err, ErrPlaudAuthRequired) {
+				authCount.Add(1)
+			}
+		})
+	}
+	<-started
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	cancelDone := make(chan error, 1)
+	go func() {
+		_, err := aFail.Poll(canceledCtx, "")
+		cancelDone <- err
+	}()
+	select {
+	case err := <-cancelDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled Poll err = %v, want context.Canceled", err)
+		}
+	case <-time.After(150 * time.Millisecond):
+		close(release)
+		t.Fatal("canceled Poll blocked behind in-flight refresh")
+	}
+	close(release)
+	wg.Wait()
+	if failHits.Load() != 1 || authCount.Load() != 6 {
+		t.Fatalf("coalesced failure refresh=%d auth=%d, want (1, 6)", failHits.Load(), authCount.Load())
+	}
+
+	// 2. Two independent adapters sharing the same token file serialize single-use refresh via file lock.
+	var twoProcHits atomic.Int32
+	twoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/token" {
+			if twoProcHits.Add(1) > 1 {
+				http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+				return
+			}
+			time.Sleep(60 * time.Millisecond)
+			_, _ = io.WriteString(w, `{"access_token":"renewed","refresh_token":"rotated","expires_in":3600}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"nodes":[],"files":[],"has_more":false,"checkpoint":"c1"}`)
+	}))
+	defer twoSrv.Close()
+
+	sharedTok := writeTestPlaudToken(t, t.TempDir(), PlaudTokenSet{
+		AccessToken:  "old",
+		RefreshToken: "single-use-rt",
+		ExpiresAt:    1,
+		ClientID:     "cid",
+		AuthMode:     "oauth2",
+	})
+	aProc1, _ := NewPlaudAdapter(PlaudAdapterConfig{APIBaseURL: twoSrv.URL, TokenFile: sharedTok, HTTPClient: twoSrv.Client(), Now: func() time.Time { return now }})
+	aProc2, _ := NewPlaudAdapter(PlaudAdapterConfig{APIBaseURL: twoSrv.URL, TokenFile: sharedTok, HTTPClient: twoSrv.Client(), Now: func() time.Time { return now }})
+
+	errs := make([]error, 2)
+	var wg2 sync.WaitGroup
+	wg2.Go(func() { _, errs[0] = aProc1.Poll(ctx, "") })
+	wg2.Go(func() { _, errs[1] = aProc2.Poll(ctx, "") })
+	wg2.Wait()
+	if errs[0] != nil || errs[1] != nil || twoProcHits.Load() != 1 {
+		t.Fatalf("two-adapter refresh errs=%v hits=%d, want (nil, nil, 1)", errs, twoProcHits.Load())
+	}
+
+	// 3. ImportPlaudTokenFile during in-flight refresh succeeds immediately and is NOT overwritten by stale refresh response.
+	raceReceived := make(chan struct{})
+	raceRelease := make(chan struct{})
+	raceSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/token" {
+			close(raceReceived)
+			<-raceRelease
+			_, _ = io.WriteString(w, `{"access_token":"late","refresh_token":"lateR","expires_in":3600}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"nodes":[],"files":[],"has_more":false,"checkpoint":"c1"}`)
+	}))
+	defer raceSrv.Close()
+
+	raceDir := t.TempDir()
+	raceTok := writeTestPlaudToken(t, raceDir, PlaudTokenSet{
+		AccessToken:  "old",
+		RefreshToken: "oldR",
+		ExpiresAt:    1,
+		ClientID:     "cid",
+		AuthMode:     "oauth2",
+	})
+	aRace, _ := NewPlaudAdapter(PlaudAdapterConfig{APIBaseURL: raceSrv.URL, TokenFile: raceTok, HTTPClient: raceSrv.Client(), Now: func() time.Time { return now }})
+
+	pollDone := make(chan error, 1)
+	go func() {
+		_, err := aRace.Poll(ctx, "")
+		pollDone <- err
+	}()
+	<-raceReceived
+
+	freshSrc := filepath.Join(raceDir, "fresh.json")
+	if err := os.WriteFile(freshSrc, []byte(`{"access_token":"fresh","refresh_token":"freshR"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ImportPlaudTokenFile(freshSrc, raceTok, ""); err != nil {
+		close(raceRelease)
+		t.Fatalf("ImportPlaudTokenFile during refresh: %v", err)
+	}
+	close(raceRelease)
+	if err := <-pollDone; err != nil {
+		t.Fatalf("in-flight Poll err: %v", err)
+	}
+	store, _ := NewPlaudTokenStore(raceTok)
+	afterTok, err := store.Load()
+	if err != nil || afterTok.AccessToken != "fresh" || afterTok.RefreshToken != "freshR" {
+		t.Fatalf("stale refresh overwrote imported token: %+v (err=%v)", afterTok, err)
+	}
+}
+
+func TestPlaudAuthModePortalHS256ClientIDOverrideAndShortLivedNoRefresh(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+
+	// 1. HS256 Portal tokens.json with sibling oauth-client-cli.json retains portal mode.
+	plaudDir := t.TempDir()
+	dst1 := filepath.Join(t.TempDir(), "plaud-tokens.json")
+	portalJWT := makeFakeJWT("HS256", now.Add(-time.Minute).Unix())
+	srcPortal := filepath.Join(plaudDir, "tokens.json")
+	_ = os.WriteFile(srcPortal, []byte(fmt.Sprintf(`{"access_token":%q,"refresh_token":"portal-rt"}`, portalJWT)), 0o600)
+	_ = os.WriteFile(filepath.Join(plaudDir, "oauth-client-cli.json"), []byte(`{"client_id":"leftover-dcr-id"}`), 0o600)
+
+	summary1, err := ImportPlaudTokenFile(srcPortal, dst1, "")
+	if err != nil {
+		t.Fatalf("ImportPlaudTokenFile portal: %v", err)
+	}
+	var hitPath atomic.Value
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitPath.Store(r.URL.Path)
+		http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+	}))
+	defer srv1.Close()
+	a1, _ := NewPlaudAdapter(PlaudAdapterConfig{APIBaseURL: srv1.URL, TokenFile: dst1, HTTPClient: srv1.Client(), Now: func() time.Time { return now }})
+	_, _ = a1.Poll(ctx, "")
+	if summary1.AuthMode != "portal" || hitPath.Load() != "/oauth/third-party/access-token/refresh" {
+		t.Fatalf("HS256 portal misclassified: summary=%+v hitPath=%v", summary1, hitPath.Load())
+	}
+
+	// 2. Opaque token imported without --client-id honors later ClientID override -> /token.
+	srcOpaque := filepath.Join(t.TempDir(), "tokens-identity.json")
+	dst2 := filepath.Join(t.TempDir(), "plaud-tokens.json")
+	_ = os.WriteFile(srcOpaque, []byte(`{"access_token":"expired","refresh_token":"rt-opaque","expires_at":1}`), 0o600)
+	if _, err := ImportPlaudTokenFile(srcOpaque, dst2, ""); err != nil {
+		t.Fatalf("ImportPlaudTokenFile opaque: %v", err)
+	}
+	var gotTokenCID atomic.Value
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/token" {
+			_ = r.ParseForm()
+			gotTokenCID.Store(r.Form.Get("client_id"))
+			_, _ = io.WriteString(w, `{"access_token":"ok","expires_in":3600}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"nodes":[],"files":[],"has_more":false,"checkpoint":"c1"}`)
+	}))
+	defer srv2.Close()
+	a2, _ := NewPlaudAdapter(PlaudAdapterConfig{APIBaseURL: srv2.URL, TokenFile: dst2, ClientID: "dcr-fixture", HTTPClient: srv2.Client(), Now: func() time.Time { return now }})
+	if _, err := a2.Poll(ctx, ""); err != nil {
+		t.Fatalf("Poll with later ClientID failed: %v", err)
+	}
+	if gotTokenCID.Load() != "dcr-fixture" {
+		t.Fatalf("token endpoint client_id = %v, want dcr-fixture", gotTokenCID.Load())
+	}
+
+	// 3. Short-lived access token (50s left < 60s margin) with no refresh_token is still used.
+	dst3 := writeTestPlaudToken(t, t.TempDir(), PlaudTokenSet{
+		AccessToken: "stillValid",
+		ExpiresAt:   now.Add(50 * time.Second).UnixMilli(),
+	})
+	a3, _ := NewPlaudAdapter(PlaudAdapterConfig{APIBaseURL: srv2.URL, TokenFile: dst3, HTTPClient: srv2.Client(), Now: func() time.Time { return now }})
+	if _, err := a3.Poll(ctx, ""); err != nil {
+		t.Fatalf("short-lived token without refresh_token failed prematurely: %v", err)
+	}
+}
+
+func TestPlaudCursorPrefixCollisionInvalidCursor501FallbackAndAccountSwitch(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	wav := makeTestWAV(1, 8000, 1000, 0x29)
+
+	// 1. Remote cursor "v2list:token" must stay on get_changes and never switch to list_recordings.
+	var listCalled atomic.Bool
+	var srv1URL string
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/read/get_changes":
+			var req plaudChangesRequest
+			_ = json.UnmarshalRead(r.Body, &req)
+			if req.Cursor == "v2list:token" {
+				_, _ = io.WriteString(w, `{"files":[{"meta":{"file_id":"a","file_type":"REC","start_time":1765500000000},"objects":[{"object_type":"AUDIO","mime_type":"audio/wav"}]}],"has_more":false,"checkpoint":"c-done"}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"files":[],"has_more":true,"next_cursor":"v2list:token"}`)
+		case "/api/v2/read/list_recordings":
+			listCalled.Store(true)
+			_, _ = io.WriteString(w, `{"recordings":[]}`)
+		case "/api/v2/read/get_recording":
+			_, _ = fmt.Fprintf(w, `{"metadata":{"file_id":"a"},"contents":[{"content_type":"AUDIO","mime_type":"audio/wav","download_available":true,"download_url":"%s/dl"}]}`, srv1URL)
+		case "/dl":
+			_, _ = w.Write(wav)
+		}
+	}))
+	defer srv1.Close()
+	srv1URL = srv1.URL
+
+	store1, ingest1 := newTestEnv(t)
+	tok1 := writeTestPlaudToken(t, t.TempDir(), PlaudTokenSet{AccessToken: "tok", ExpiresAt: now.Add(time.Hour).UnixMilli()})
+	a1, _ := NewPlaudAdapter(PlaudAdapterConfig{APIBaseURL: srv1.URL, TokenFile: tok1, HTTPClient: srv1.Client(), Now: func() time.Time { return now }})
+	r1, _ := NewRunner(RunnerConfig{Store: store1, Ingest: ingest1, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	stats1, err := r1.SyncOnce(ctx, a1)
+	if err != nil || stats1.Ingested != 1 || listCalled.Load() {
+		t.Fatalf("cursor prefix collision: stats=%+v listCalled=%v err=%v", stats1, listCalled.Load(), err)
+	}
+
+	// 2. INVALID_CURSOR recovers cleanly after re-login, and 501 with existing checkpoint falls back to list_recordings.
+	var mode atomic.Int32 // 0=grant1, 1=invalid_cursor_grant2, 2=501_fallback
+	var srv2URL string
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/read/get_changes":
+			var req plaudChangesRequest
+			_ = json.UnmarshalRead(r.Body, &req)
+			switch mode.Load() {
+			case 0:
+				_, _ = io.WriteString(w, `{"files":[],"has_more":false,"checkpoint":"grant1-ckpt"}`)
+			case 1:
+				if req.Cursor == "grant1-ckpt" {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, `{"error":{"code":"INVALID_CURSOR","message":"Restart baseline"}}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"files":[],"has_more":false,"checkpoint":"grant2-ckpt"}`)
+			case 2:
+				w.WriteHeader(http.StatusNotImplemented)
+				_, _ = io.WriteString(w, `{"error":{"code":"UNSUPPORTED"}}`)
+			}
+		case "/api/v2/read/list_recordings":
+			_, _ = io.WriteString(w, `{"recordings":[{"file_id":"fallback-rec","created_at_ms":1765500000000}]}`)
+		case "/api/v2/read/get_recording":
+			_, _ = fmt.Fprintf(w, `{"metadata":{"file_id":"fallback-rec"},"contents":[{"content_type":"AUDIO","mime_type":"audio/wav","download_available":true,"download_url":"%s/dl"}]}`, srv2URL)
+		case "/dl":
+			_, _ = w.Write(wav)
+		}
+	}))
+	defer srv2.Close()
+	srv2URL = srv2.URL
+
+	store2, ingest2 := newTestEnv(t)
+	tok2 := writeTestPlaudToken(t, t.TempDir(), PlaudTokenSet{AccessToken: "tok", ExpiresAt: now.Add(time.Hour).UnixMilli()})
+	a2, _ := NewPlaudAdapter(PlaudAdapterConfig{APIBaseURL: srv2.URL, TokenFile: tok2, HTTPClient: srv2.Client(), Now: func() time.Time { return now }})
+	r2, _ := NewRunner(RunnerConfig{Store: store2, Ingest: ingest2, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	if _, err := r2.SyncOnce(ctx, a2); err != nil {
+		t.Fatalf("grant1 sync: %v", err)
+	}
+	mode.Store(1)
+	statsGrant2, err := r2.SyncOnce(ctx, a2)
+	if err != nil {
+		t.Fatalf("INVALID_CURSOR recovery failed: %v", err)
+	}
+	if _, rawCur, err := decodeChangesCursor(statsGrant2.Cursor); err != nil || rawCur != "grant2-ckpt" {
+		t.Fatalf("expected grant2-ckpt, got %q (err=%v)", statsGrant2.Cursor, err)
+	}
+	mode.Store(2)
+	stats501, err := r2.SyncOnce(ctx, a2)
+	if err != nil || stats501.Ingested != 1 || !strings.HasPrefix(stats501.Cursor, plaudListCursorPrefix) {
+		t.Fatalf("501 fallback with existing cursor failed: stats=%+v err=%v", stats501, err)
+	}
+
+	// 3. Switching accounts via ImportPlaudTokenFile must not pass account A's cursor to account B.
+	var seenCursors []string
+	srv3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var req plaudChangesRequest
+		_ = json.UnmarshalRead(r.Body, &req)
+		seenCursors = append(seenCursors, r.Header.Get("Authorization")+":"+req.Cursor)
+		_, _ = io.WriteString(w, `{"files":[],"has_more":false,"checkpoint":"c1"}`)
+	}))
+	defer srv3.Close()
+
+	store3, ingest3 := newTestEnv(t)
+	accDir := t.TempDir()
+	accTok := writeTestPlaudToken(t, accDir, PlaudTokenSet{AccessToken: "alice", ExpiresAt: now.Add(time.Hour).UnixMilli()})
+	a3, _ := NewPlaudAdapter(PlaudAdapterConfig{APIBaseURL: srv3.URL, TokenFile: accTok, HTTPClient: srv3.Client(), Now: func() time.Time { return now }})
+	r3, _ := NewRunner(RunnerConfig{Store: store3, Ingest: ingest3, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if _, err := r3.SyncOnce(ctx, a3); err != nil {
+		t.Fatalf("alice sync: %v", err)
+	}
+	bobSrc := filepath.Join(accDir, "bob.json")
+	_ = os.WriteFile(bobSrc, []byte(`{"access_token":"bob"}`), 0o600)
+	if _, err := ImportPlaudTokenFile(bobSrc, accTok, ""); err != nil {
+		t.Fatalf("import bob: %v", err)
+	}
+	if _, err := r3.SyncOnce(ctx, a3); err != nil {
+		t.Fatalf("bob sync: %v", err)
+	}
+	if len(seenCursors) != 2 || seenCursors[1] != "Bearer bob:" {
+		t.Fatalf("bob received stale cursor from alice: %v", seenCursors)
+	}
+}
+
+func TestPlaudListRecordingsWatermarkDeterminismOfflineLookbackAndZeroEmptyPollRPCs(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	wav1 := makeTestWAV(1, 8000, 1000, 0x71)
+	wav2 := makeTestWAV(1, 8000, 1000, 0x72)
+	wav3 := makeTestWAV(1, 8000, 1000, 0x73)
+
+	// 1. Watermark determinism regardless of response order, when b.start_at_ms > a.created_at_ms.
+	for _, reversed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("order_reversed_%v", reversed), func(t *testing.T) {
+			var round atomic.Int32
+			var srvURL string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/v2/read/get_changes":
+					w.WriteHeader(http.StatusNotImplemented)
+					_, _ = io.WriteString(w, `{"error":{"code":"UNSUPPORTED"}}`)
+				case "/api/v2/read/list_recordings":
+					var req plaudListRecordingsRequest
+					_ = json.UnmarshalRead(r.Body, &req)
+					type item struct {
+						id             string
+						created, start int64
+					}
+					rows := []item{
+						{id: "a", created: 1765503600000},
+						{id: "b", created: 1765500000000, start: 1765510000000},
+					}
+					if reversed {
+						rows[0], rows[1] = rows[1], rows[0]
+					}
+					if round.Load() >= 2 {
+						rows = append(rows, item{id: "c", created: 1765507200000})
+					}
+					var parts []string
+					for _, row := range rows {
+						if req.StartDate == 0 || row.created >= req.StartDate {
+							if row.start > 0 {
+								parts = append(parts, fmt.Sprintf(`{"file_id":%q,"created_at_ms":%d,"start_at_ms":%d}`, row.id, row.created, row.start))
+							} else {
+								parts = append(parts, fmt.Sprintf(`{"file_id":%q,"created_at_ms":%d}`, row.id, row.created))
+							}
+						}
+					}
+					_, _ = fmt.Fprintf(w, `{"recordings":[%s]}`, strings.Join(parts, ","))
+				case "/api/v2/read/get_recording":
+					var req plaudGetRecordingRequest
+					_ = json.UnmarshalRead(r.Body, &req)
+					_, _ = fmt.Fprintf(w, `{"metadata":{"file_id":%q},"contents":[{"content_type":"AUDIO","mime_type":"audio/wav","download_available":true,"download_url":"%s/dl/%s"}]}`, req.FileID, srvURL, req.FileID)
+				case "/dl/a":
+					_, _ = w.Write(wav1)
+				case "/dl/b":
+					_, _ = w.Write(wav2)
+				case "/dl/c":
+					_, _ = w.Write(wav3)
+				}
+			}))
+			defer srv.Close()
+			srvURL = srv.URL
+
+			store, ingestSvc := newTestEnv(t)
+			tok := writeTestPlaudToken(t, t.TempDir(), PlaudTokenSet{AccessToken: "tok", ExpiresAt: now.Add(time.Hour).UnixMilli()})
+			a, _ := NewPlaudAdapter(PlaudAdapterConfig{APIBaseURL: srv.URL, TokenFile: tok, HTTPClient: srv.Client(), Now: func() time.Time { return now }})
+			runner, _ := NewRunner(RunnerConfig{Store: store, Ingest: ingestSvc, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+			round.Store(1)
+			st1, err := runner.SyncOnce(ctx, a)
+			if err != nil || st1.Ingested != 2 {
+				t.Fatalf("round 1: stats=%+v err=%v", st1, err)
+			}
+			_, since1, _, _, _, _ := decodeListCursor(st1.Cursor)
+			if since1 != 1765503600000 {
+				t.Fatalf("round 1 watermark = %d, want 1765503600000", since1)
+			}
+			round.Store(2)
+			st2, err := runner.SyncOnce(ctx, a)
+			if err != nil || st2.Ingested != 1 {
+				t.Fatalf("round 2 missed c: stats=%+v err=%v", st2, err)
+			}
+		})
+	}
+
+	// 2. Late-synced offline bean + zero get_recording RPCs on empty poll + boundary 404 doesn't block new item.
+	var round, getRecCalls atomic.Int32
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/read/get_changes":
+			w.WriteHeader(http.StatusNotImplemented)
+			_, _ = io.WriteString(w, `{"error":{"code":"UNSUPPORTED"}}`)
+		case "/api/v2/read/list_recordings":
+			var req plaudListRecordingsRequest
+			_ = json.UnmarshalRead(r.Body, &req)
+			type row struct {
+				id                 string
+				startMs, createdMs int64
+			}
+			all := []row{{id: "memo-10-00", startMs: 1765500000000, createdMs: 1765500600000}}
+			if round.Load() >= 2 {
+				all = append([]row{{id: "bean-10-05", startMs: 1765500300000, createdMs: 1765500900000}}, all...)
+			}
+			var out []string
+			for _, rec := range all {
+				if req.StartDate == 0 || rec.startMs >= req.StartDate {
+					out = append(out, fmt.Sprintf(`{"file_id":%q,"start_at_ms":%d,"created_at_ms":%d}`, rec.id, rec.startMs, rec.createdMs))
+				}
+			}
+			_, _ = fmt.Fprintf(w, `{"recordings":[%s]}`, strings.Join(out, ","))
+		case "/api/v2/read/get_recording":
+			getRecCalls.Add(1)
+			var req plaudGetRecordingRequest
+			_ = json.UnmarshalRead(r.Body, &req)
+			if round.Load() >= 2 && req.FileID == "memo-10-00" {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":{"code":"NOT_FOUND"}}`)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"metadata":{"file_id":%q},"contents":[{"content_type":"AUDIO","mime_type":"audio/wav","download_available":true,"download_url":"%s/dl/%s"}]}`, req.FileID, srvURL, req.FileID)
+		case "/dl/memo-10-00":
+			_, _ = w.Write(wav1)
+		case "/dl/bean-10-05":
+			_, _ = w.Write(wav2)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	store, ingestSvc := newTestEnv(t)
+	tok := writeTestPlaudToken(t, t.TempDir(), PlaudTokenSet{AccessToken: "tok", ExpiresAt: now.Add(time.Hour).UnixMilli()})
+	runner, _ := NewRunner(RunnerConfig{Store: store, Ingest: ingestSvc, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	// Simulate separate process instances across rounds (fresh PlaudAdapter each round).
+	round.Store(1)
+	a1, _ := NewPlaudAdapter(PlaudAdapterConfig{APIBaseURL: srv.URL, TokenFile: tok, HTTPClient: srv.Client(), Now: func() time.Time { return now }})
+	if st, err := runner.SyncOnce(ctx, a1); err != nil || st.Ingested != 1 {
+		t.Fatalf("round 1: stats=%+v err=%v", st, err)
+	}
+	round.Store(2)
+	a2, _ := NewPlaudAdapter(PlaudAdapterConfig{APIBaseURL: srv.URL, TokenFile: tok, HTTPClient: srv.Client(), Now: func() time.Time { return now }})
+	if st, err := runner.SyncOnce(ctx, a2); err != nil || st.Ingested != 1 {
+		t.Fatalf("round 2 late-synced bean missed or blocked by boundary 404: stats=%+v err=%v", st, err)
+	}
+	beforeEmpty := getRecCalls.Load()
+	a3, _ := NewPlaudAdapter(PlaudAdapterConfig{APIBaseURL: srv.URL, TokenFile: tok, HTTPClient: srv.Client(), Now: func() time.Time { return now }})
+	if st, err := runner.SyncOnce(ctx, a3); err != nil || st.Ingested != 0 {
+		t.Fatalf("round 3 empty poll: stats=%+v err=%v", st, err)
+	}
+	if afterEmpty := getRecCalls.Load(); afterEmpty != beforeEmpty {
+		t.Fatalf("empty poll fired %d redundant get_recording RPC(s)", afterEmpty-beforeEmpty)
+	}
+}
+
+func TestPlaudTrashWhitespaceEmptyFileID404AndOversizedSkip(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	wav1 := makeTestWAV(1, 8000, 1000, 0x81)
+	wav2 := makeTestWAV(1, 8000, 1000, 0x82)
+
+	// 1. Empty file_id on REC audio item returns error and preserves cursor.
+	emptyIDSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"files":[{"meta":{"file_id":"","file_type":"REC"},"objects":[{"object_type":"AUDIO","mime_type":"audio/wav"}]}],"has_more":false,"checkpoint":"c-bad"}`)
+	}))
+	defer emptyIDSrv.Close()
+	store1, ingest1 := newTestEnv(t)
+	tok1 := writeTestPlaudToken(t, t.TempDir(), PlaudTokenSet{AccessToken: "tok", ExpiresAt: now.Add(time.Hour).UnixMilli()})
+	a1, _ := NewPlaudAdapter(PlaudAdapterConfig{APIBaseURL: emptyIDSrv.URL, TokenFile: tok1, HTTPClient: emptyIDSrv.Client(), Now: func() time.Time { return now }})
+	r1, _ := NewRunner(RunnerConfig{Store: store1, Ingest: ingest1, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if _, err := r1.SyncOnce(ctx, a1); err == nil {
+		t.Fatal("expected SyncOnce error on empty file_id")
+	}
+	if cur, _, _ := store1.GetPullSyncCursor(ctx, PlaudSourceName); cur.Cursor != "" {
+		t.Fatalf("cursor advanced despite empty file_id: %q", cur.Cursor)
+	}
+
+	// 2. trash_info="{ }" is NOT trashed; system_folder_type=4 IS trashed; 404 and oversized items skip without blocking healthy items.
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/read/get_changes":
+			_, _ = io.WriteString(w, `{
+				"nodes": [
+					{"node_id":"n-ok","is_deleted":false,"trash_info":{ }},
+					{"node_id":"n-sys-trash","is_deleted":false,"system_folder_type":4}
+				],
+				"files": [
+					{"meta":{"file_id":"rec-sys-trash","node_id":"n-sys-trash","file_type":"REC","start_time":1765500000000},"objects":[{"object_type":"AUDIO","mime_type":"audio/wav"}]},
+					{"meta":{"file_id":"rec-404","file_type":"REC","start_time":1765500500000},"objects":[{"object_type":"AUDIO","mime_type":"audio/wav"}]},
+					{"meta":{"file_id":"rec-huge","file_type":"REC","start_time":1765501000000},"objects":[{"object_type":"AUDIO","mime_type":"audio/wav"}]},
+					{"meta":{"file_id":"rec-space-trash","node_id":"n-ok","file_type":"REC","start_time":1765502000000},"objects":[{"object_type":"AUDIO","mime_type":"audio/wav"}]},
+					{"meta":{"file_id":"rec-healthy","file_type":"REC","start_time":1765503600000},"objects":[{"object_type":"AUDIO","mime_type":"audio/wav"}]}
+				],
+				"has_more": false,
+				"checkpoint": "c-ok"
+			}`)
+		case "/api/v2/read/get_recording":
+			var req plaudGetRecordingRequest
+			_ = json.UnmarshalRead(r.Body, &req)
+			switch req.FileID {
+			case "rec-404":
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"error":{"code":"NOT_FOUND","message":"Not found"}}`)
+			case "rec-huge":
+				_, _ = fmt.Fprintf(w, `{"metadata":{"file_id":"rec-huge"},"contents":[{"content_type":"AUDIO","mime_type":"audio/wav","object_size":%d,"download_available":true,"download_url":"%s/dl/huge"}]}`, DefaultPlaudMaxFileBytes+1, srvURL)
+			default:
+				_, _ = fmt.Fprintf(w, `{"metadata":{"file_id":%q},"contents":[{"content_type":"AUDIO","mime_type":"audio/wav","download_available":true,"download_url":"%s/dl/%s"}]}`, req.FileID, srvURL, req.FileID)
+			}
+		case "/dl/rec-space-trash":
+			_, _ = w.Write(wav1)
+		case "/dl/rec-healthy":
+			_, _ = w.Write(wav2)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	store2, ingest2 := newTestEnv(t)
+	var warnBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&warnBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	a2, _ := NewPlaudAdapter(PlaudAdapterConfig{APIBaseURL: srv.URL, TokenFile: tok1, HTTPClient: srv.Client(), Logger: logger, Now: func() time.Time { return now }})
+	r2, _ := NewRunner(RunnerConfig{Store: store2, Ingest: ingest2, Logger: logger})
+	stats, err := r2.SyncOnce(ctx, a2)
+	if err != nil || stats.Ingested != 2 {
+		t.Fatalf("expected 2 healthy recordings ingested (skipping sys-trash, 404, huge): stats=%+v err=%v", stats, err)
+	}
+	if _, rawCur, err := decodeChangesCursor(stats.Cursor); err != nil || rawCur != "c-ok" {
+		t.Fatalf("expected cursor c-ok, got %q (err=%v)", stats.Cursor, err)
+	}
+	if !strings.Contains(warnBuf.String(), "rec-huge") || !strings.Contains(warnBuf.String(), "rec-404") {
+		t.Fatalf("expected skipped items logged in warnings, got: %s", warnBuf.String())
+	}
+}
+
+func TestPlaudRecordingIdentityIncludeDownloadsTimingCodecPre2001AndStrictDownload(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	wavA := makeTestWAV(1, 8000, 1000, 0x91)
+	wavB := makeTestWAV(1, 8000, 1000, 0x92)
+
+	// 1. Mismatched metadata.file_id rejected; recovery ingests true file a.
+	var fixed atomic.Bool
+	var srv1URL string
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/read/get_changes":
+			_, _ = io.WriteString(w, `{"files":[{"meta":{"file_id":"a","file_type":"REC","start_at_ms":978307200000},"objects":[{"object_type":"AUDIO","mime_type":"audio/wav"}]}],"has_more":false,"checkpoint":"c1"}`)
+		case "/api/v2/read/get_recording":
+			if !fixed.Load() {
+				_, _ = fmt.Fprintf(w, `{"metadata":{"file_id":"b"},"contents":[{"content_type":"AUDIO","mime_type":"audio/wav","download_available":true,"download_url":"%s/dl/b"}]}`, srv1URL)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"metadata":{"file_id":"a"},"contents":[{"content_type":"AUDIO","mime_type":"audio/wav","download_available":true,"download_url":"%s/dl/a"}]}`, srv1URL)
+		case "/dl/a":
+			_, _ = w.Write(wavA)
+		case "/dl/b":
+			_, _ = w.Write(wavB)
+		}
+	}))
+	defer srv1.Close()
+	srv1URL = srv1.URL
+
+	store1, ingest1 := newTestEnv(t)
+	tok := writeTestPlaudToken(t, t.TempDir(), PlaudTokenSet{AccessToken: "tok", ExpiresAt: now.Add(time.Hour).UnixMilli()})
+	a1, _ := NewPlaudAdapter(PlaudAdapterConfig{APIBaseURL: srv1.URL, TokenFile: tok, HTTPClient: srv1.Client(), Now: func() time.Time { return now }})
+	r1, _ := NewRunner(RunnerConfig{Store: store1, Ingest: ingest1, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	if _, err := r1.SyncOnce(ctx, a1); err == nil {
+		t.Fatal("expected SyncOnce to reject mismatched metadata.file_id")
+	}
+	fixed.Store(true)
+	if st, err := r1.SyncOnce(ctx, a1); err != nil || st.Ingested != 1 {
+		t.Fatalf("recovery SyncOnce failed: stats=%+v err=%v", st, err)
+	}
+	var gotSHA, gotStarted string
+	if err := store1.Reader().QueryRowContext(ctx, `SELECT sha256, started_at FROM audio_assets WHERE external_id = 'a'`).Scan(&gotSHA, &gotStarted); err != nil {
+		t.Fatalf("query a: %v", err)
+	}
+	if gotSHA != sha256HexBytes(wavA) {
+		t.Fatalf("a archived wrong bytes: sha=%s want=%s", gotSHA, sha256HexBytes(wavA))
+	}
+	// Pre-2001 explicit start_at_ms=978307200000 -> 2001-01-01T00:00:00Z.
+	if gotStarted != "2001-01-01T00:00:00Z" {
+		t.Fatalf("pre-2001 start_at_ms parsed as %q, want 2001-01-01T00:00:00Z", gotStarted)
+	}
+
+	// 2. include_downloads=true resolves original_filename when mime_type is null, start_at_ms overrides created_at,
+	// and multi-object fallback matches actual downloaded codec & extension.
+	var srv2URL string
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/read/get_changes":
+			_, _ = io.WriteString(w, `{
+				"files": [
+					{"meta":{"file_id":"rec-nullmime","file_type":"REC","created_at":1765503600000},"objects":[{"object_type":"AUDIO","mime_type":null}]},
+					{"meta":{"file_id":"rec-fallback","file_type":"REC","start_time":1765500000000},"objects":[{"object_type":"AUDIO","mime_type":"audio/mpeg"},{"object_type":"ORIGINAL_AUDIO","mime_type":"audio/wav"}]}
+				],
+				"has_more": false,
+				"checkpoint": "c2"
+			}`)
+		case "/api/v2/read/get_recording":
+			var req plaudGetRecordingRequest
+			_ = json.UnmarshalRead(r.Body, &req)
+			if !req.IncludeDownloads {
+				http.Error(w, "include_downloads required", http.StatusBadRequest)
+				return
+			}
+			if req.FileID == "rec-nullmime" {
+				_, _ = fmt.Fprintf(w, `{"metadata":{"file_id":"rec-nullmime","original_filename":"standup.wav","start_at_ms":1765500000000,"created_at_ms":1765503600000},"contents":[{"content_type":"AUDIO","mime_type":null,"download_available":true,"download_url":"%s/dl/a"}]}`, srv2URL)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"metadata":{"file_id":"rec-fallback"},"contents":[{"content_type":"AUDIO","mime_type":"audio/mpeg","download_available":false},{"content_type":"ORIGINAL_AUDIO","mime_type":"audio/wav","download_available":true,"download_url":"%s/dl/b"}]}`, srv2URL)
+		case "/dl/a":
+			_, _ = w.Write(wavA)
+		case "/dl/b":
+			_, _ = w.Write(wavB)
+		}
+	}))
+	defer srv2.Close()
+	srv2URL = srv2.URL
+
+	store2, ingest2 := newTestEnv(t)
+	a2, _ := NewPlaudAdapter(PlaudAdapterConfig{APIBaseURL: srv2.URL, TokenFile: tok, HTTPClient: srv2.Client(), Now: func() time.Time { return now }})
+	r2, _ := NewRunner(RunnerConfig{Store: store2, Ingest: ingest2, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if st, err := r2.SyncOnce(ctx, a2); err != nil || st.Ingested != 2 {
+		t.Fatalf("metadata/codec SyncOnce failed: stats=%+v err=%v", st, err)
+	}
+	var nullStart, nullCodec string
+	_ = store2.Reader().QueryRowContext(ctx, `SELECT started_at, codec FROM audio_assets WHERE external_id = 'rec-nullmime'`).Scan(&nullStart, &nullCodec)
+	if nullStart != "2025-12-12T00:40:00Z" || nullCodec != "wav" {
+		t.Fatalf("rec-nullmime = (started=%q codec=%q), want (2025-12-12T00:40:00Z, wav)", nullStart, nullCodec)
+	}
+	var fbCodec, fbOrig, fbPath string
+	_ = store2.Reader().QueryRowContext(ctx, `SELECT codec, original_filename, storage_path FROM audio_assets WHERE external_id = 'rec-fallback'`).Scan(&fbCodec, &fbOrig, &fbPath)
+	if fbCodec != "wav" || fbOrig != "rec-fallback.wav" || !strings.HasSuffix(fbPath, ".wav") {
+		t.Fatalf("rec-fallback = (codec=%q orig=%q path=%q), want wav / rec-fallback.wav", fbCodec, fbOrig, fbPath)
+	}
+
+	// 3. Reject unrequested HTTP 206 Partial Content and truncated HTTP 200 (< object_size).
+	for _, partialMode := range []string{"206", "truncated_chunked", "content_range_on_200"} {
+		t.Run("partial_"+partialMode, func(t *testing.T) {
+			var serveFull atomic.Bool
+			var srvPURL string
+			srvP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/v2/read/get_changes":
+					_, _ = io.WriteString(w, `{"files":[{"meta":{"file_id":"p1","file_type":"REC","start_at_ms":1765500000000},"objects":[{"object_type":"AUDIO","mime_type":"audio/wav"}]}],"has_more":false,"checkpoint":"cp"}`)
+				case "/api/v2/read/get_recording":
+					_, _ = fmt.Fprintf(w, `{"metadata":{"file_id":"p1"},"contents":[{"content_type":"AUDIO","mime_type":"audio/wav","object_size":%d,"download_available":true,"download_url":"%s/dl"}]}`, len(wavA), srvPURL)
+				case "/dl":
+					if serveFull.Load() {
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write(wavA)
+						return
+					}
+					half := wavA[:len(wavA)/2]
+					switch partialMode {
+					case "206":
+						w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(half)-1, len(wavA)))
+						w.WriteHeader(http.StatusPartialContent)
+						_, _ = w.Write(half)
+					case "content_range_on_200":
+						w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(wavA)-1, len(wavA)))
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write(wavA)
+					case "truncated_chunked":
+						flusher, _ := w.(http.Flusher)
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write(half)
+						if flusher != nil {
+							flusher.Flush()
+						}
+					}
+				}
+			}))
+			defer srvP.Close()
+			srvPURL = srvP.URL
+
+			st, ing := newTestEnv(t)
+			ap, _ := NewPlaudAdapter(PlaudAdapterConfig{APIBaseURL: srvP.URL, TokenFile: tok, HTTPClient: srvP.Client(), Now: func() time.Time { return now }})
+			rp, _ := NewRunner(RunnerConfig{Store: st, Ingest: ing, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+			if _, err := rp.SyncOnce(ctx, ap); err == nil {
+				t.Fatalf("expected SyncOnce to reject %s response", partialMode)
+			}
+			serveFull.Store(true)
+			res, err := rp.SyncOnce(ctx, ap)
+			if err != nil || res.Ingested != 1 {
+				t.Fatalf("full recovery after %s failed: stats=%+v err=%v", partialMode, res, err)
+			}
+			var storedBytes int64
+			_ = st.Reader().QueryRowContext(ctx, `SELECT byte_size FROM audio_assets WHERE external_id = 'p1'`).Scan(&storedBytes)
+			if storedBytes != int64(len(wavA)) {
+				t.Fatalf("stored byte_size = %d, want %d", storedBytes, len(wavA))
+			}
+		})
 	}
 }

@@ -131,4 +131,20 @@ func TestBuildPullSyncSchedulerDisabledAndEnabled(t *testing.T) {
 	if err != nil || sched == nil {
 		t.Fatalf("buildPullSyncScheduler enabled = (%v, %v), want non-nil scheduler", sched, err)
 	}
+
+	// Config validation must reject Plaud URLs with query/userinfo before buildPullSyncScheduler.
+	if _, err := config.Load([]string{"--plaud-enabled"}, func(k string) string {
+		switch k {
+		case "HEARD_AUTH_TOKEN":
+			return "tok"
+		case "HEARD_DATA_DIR":
+			return dataDir
+		case "HEARD_PLAUD_API_BASE":
+			return "https://platform.plaud.ai/developer/api?foo=1"
+		default:
+			return ""
+		}
+	}); err == nil {
+		t.Fatal("expected config.Load to reject HEARD_PLAUD_API_BASE with query parameters")
+	}
 }

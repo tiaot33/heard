@@ -720,6 +720,9 @@ func runPlaud(ctx context.Context, args []string, stdio IO) error {
 
 	switch action {
 	case "import-token":
+		if isHeardDBPath(dataDir, tokenFile) {
+			return errors.New("refusing to write plaud tokens to heard database path")
+		}
 		if strings.TrimSpace(fromPath) == "" {
 			home, err := os.UserHomeDir()
 			if err != nil {
@@ -741,7 +744,7 @@ func runPlaud(ctx context.Context, args []string, stdio IO) error {
 		return nil
 
 	case "status":
-		tokenSummary, err := pullsync.InspectPlaudTokenFile(tokenFile, time.Now().UTC())
+		tokenSummary, err := pullsync.InspectPlaudTokenFile(tokenFile, time.Now().UTC(), clientID)
 		if err != nil {
 			return err
 		}
@@ -780,21 +783,29 @@ func runPlaud(ctx context.Context, args []string, stdio IO) error {
 		return nil
 
 	case "sync":
+		if maxFileBytes <= 0 || maxFileBytes > config.DefaultPlaudMaxFileBytes {
+			return fmt.Errorf("max-file-bytes must be between 1 and %d", config.DefaultPlaudMaxFileBytes)
+		}
 		store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
 		if err != nil {
 			return fmt.Errorf("open database: %w", err)
 		}
 		defer store.Close()
 
-		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-		ingestSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger)
+		discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		warnWriter := stdio.Stderr
+		if warnWriter == nil {
+			warnWriter = io.Discard
+		}
+		warnLogger := slog.New(slog.NewTextHandler(warnWriter, &slog.HandlerOptions{Level: slog.LevelWarn}))
+		ingestSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), discardLogger)
 		if err != nil {
 			return fmt.Errorf("init ingest service: %w", err)
 		}
 		runner, err := pullsync.NewRunner(pullsync.RunnerConfig{
 			Store:  store,
 			Ingest: ingestSvc,
-			Logger: logger,
+			Logger: discardLogger,
 		})
 		if err != nil {
 			return fmt.Errorf("init pullsync runner: %w", err)
@@ -806,12 +817,24 @@ func runPlaud(ctx context.Context, args []string, stdio IO) error {
 			TokenFile:      tokenFile,
 			ClientID:       clientID,
 			MaxFileBytes:   maxFileBytes,
+			Logger:         warnLogger,
+			IsSynced: func(checkCtx context.Context, externalID string) bool {
+				existing, ok, err := store.GetPullSyncItem(checkCtx, pullsync.PlaudSourceName, externalID)
+				if err != nil || !ok {
+					return false
+				}
+				intact, checkErr := ingestSvc.IsAssetArchiveIntact(checkCtx, existing.AssetID)
+				return checkErr == nil && intact
+			},
 		})
 		if err != nil {
 			return err
 		}
 
 		stats, err := runner.SyncOnce(ctx, adapter)
+		if errors.Is(err, db.ErrPullSyncCursorConflict) {
+			stats, err = runner.SyncOnce(ctx, adapter)
+		}
 		if err != nil {
 			return err
 		}
@@ -825,6 +848,37 @@ func runPlaud(ctx context.Context, args []string, stdio IO) error {
 		return nil
 	}
 	return nil
+}
+
+func isHeardDBPath(dataDir, candidate string) bool {
+	candAbs, err := canonicalPath(candidate)
+	if err != nil {
+		return false
+	}
+	for _, name := range []string{"heard.db", "heard.db-wal", "heard.db-shm"} {
+		dbTarget := filepath.Join(dataDir, name)
+		dbAbs, err := canonicalPath(dbTarget)
+		if err == nil && candAbs == dbAbs {
+			return true
+		}
+		if ci, err1 := os.Stat(candidate); err1 == nil {
+			if di, err2 := os.Stat(dbTarget); err2 == nil && os.SameFile(ci, di) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func canonicalPath(p string) (string, error) {
+	abs, err := filepath.Abs(strings.TrimSpace(p))
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		return filepath.Join(resolved, filepath.Base(abs)), nil
+	}
+	return filepath.Clean(abs), nil
 }
 
 func parseHotwordsArgs(fs *flag.FlagSet, args []string) ([]string, error) {

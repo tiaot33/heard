@@ -311,6 +311,15 @@ func buildPullSyncScheduler(cfg config.Config, store *db.Store, ingestSvc *inges
 			TokenFile:      cfg.PlaudTokenFile,
 			ClientID:       cfg.PlaudClientID,
 			MaxFileBytes:   cfg.PlaudMaxFileBytes,
+			Logger:         logger,
+			IsSynced: func(checkCtx context.Context, externalID string) bool {
+				existing, ok, err := store.GetPullSyncItem(checkCtx, pullsync.PlaudSourceName, externalID)
+				if err != nil || !ok {
+					return false
+				}
+				intact, checkErr := ingestSvc.IsAssetArchiveIntact(checkCtx, existing.AssetID)
+				return checkErr == nil && intact
+			},
 		})
 		if err != nil {
 			return nil, fmt.Errorf("init plaud pullsync adapter: %w", err)

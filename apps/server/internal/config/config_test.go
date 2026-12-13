@@ -480,19 +480,27 @@ func TestLoadPlaudConfigDefaultsOverridesAndValidation(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name string
-		env  map[string]string
+		name      string
+		env       map[string]string
+		forbidStr string
 	}{
 		{name: "invalid bool", env: map[string]string{"HEARD_PLAUD_ENABLED": "nope"}},
 		{name: "invalid poll interval", env: map[string]string{"HEARD_PLAUD_POLL_INTERVAL": "0s"}},
 		{name: "exceeds 512 MiB cap", env: map[string]string{"HEARD_PLAUD_MAX_FILE_BYTES": "536870913"}},
+		{name: "negative max file bytes", env: map[string]string{"HEARD_PLAUD_MAX_FILE_BYTES": "-1"}},
 		{name: "invalid api base", env: map[string]string{"HEARD_PLAUD_ENABLED": "true", "HEARD_PLAUD_API_BASE": "ftp://plaud.ai"}},
 		{name: "invalid read api base", env: map[string]string{"HEARD_PLAUD_ENABLED": "true", "HEARD_PLAUD_READ_API_BASE": "not-a-url"}},
-		{name: "invalid refresh url", env: map[string]string{"HEARD_PLAUD_ENABLED": "true", "HEARD_PLAUD_REFRESH_URL": "https://mcp.plaud.ai/token#frag"}},
+		{name: "api base with query", env: map[string]string{"HEARD_PLAUD_ENABLED": "true", "HEARD_PLAUD_API_BASE": "https://platform.plaud.ai/developer/api?access_token=SECRET_Q"}, forbidStr: "SECRET_Q"},
+		{name: "read base with userinfo", env: map[string]string{"HEARD_PLAUD_ENABLED": "true", "HEARD_PLAUD_READ_API_BASE": "https://user:SECRET_PASS@mcp.plaud.ai"}, forbidStr: "SECRET_PASS"},
+		{name: "refresh url with query and fragment", env: map[string]string{"HEARD_PLAUD_ENABLED": "true", "HEARD_PLAUD_REFRESH_URL": "https://mcp.plaud.ai/token?access_token=EXAMPLE_SECRET#frag"}, forbidStr: "EXAMPLE_SECRET"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := Load(nil, baseEnv(tc.env)); err == nil {
+			_, err := Load(nil, baseEnv(tc.env))
+			if err == nil {
 				t.Fatalf("expected validation error for %s", tc.name)
+			}
+			if tc.forbidStr != "" && strings.Contains(err.Error(), tc.forbidStr) {
+				t.Fatalf("validation error leaked secret %q: %v", tc.forbidStr, err)
 			}
 		})
 	}

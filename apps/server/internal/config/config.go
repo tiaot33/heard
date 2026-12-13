@@ -210,16 +210,16 @@ func (c Config) Validate() error {
 		errs = append(errs, fmt.Errorf("HEARD_PLAUD_MAX_FILE_BYTES must be between 1 and %d", DefaultPlaudMaxFileBytes))
 	}
 	if c.PlaudEnabled {
-		if err := validateHTTPURL("HEARD_PLAUD_API_BASE", c.PlaudAPIBaseURL); err != nil {
+		if err := validatePlaudConfigURL("HEARD_PLAUD_API_BASE", c.PlaudAPIBaseURL); err != nil {
 			errs = append(errs, err)
 		}
 		if strings.TrimSpace(c.PlaudReadAPIBaseURL) != "" {
-			if err := validateHTTPURL("HEARD_PLAUD_READ_API_BASE", c.PlaudReadAPIBaseURL); err != nil {
+			if err := validatePlaudConfigURL("HEARD_PLAUD_READ_API_BASE", c.PlaudReadAPIBaseURL); err != nil {
 				errs = append(errs, err)
 			}
 		}
 		if strings.TrimSpace(c.PlaudRefreshURL) != "" {
-			if err := validateHTTPURL("HEARD_PLAUD_REFRESH_URL", c.PlaudRefreshURL); err != nil {
+			if err := validatePlaudConfigURL("HEARD_PLAUD_REFRESH_URL", c.PlaudRefreshURL); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -229,6 +229,36 @@ func (c Config) Validate() error {
 	}
 
 	return errors.Join(errs...)
+}
+
+func validatePlaudConfigURL(envName, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("%s is required", envName)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("%s must be a valid http(s) URL", envName)
+	}
+	if strings.TrimSpace(u.Hostname()) == "" || strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("%s must contain a valid hostname", envName)
+	}
+	if portStr := u.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("%s must have a valid port between 1 and 65535", envName)
+		}
+	}
+	if u.User != nil {
+		return fmt.Errorf("%s must not contain URL credentials", envName)
+	}
+	if u.RawQuery != "" {
+		return fmt.Errorf("%s must not contain URL query parameters", envName)
+	}
+	if u.Fragment != "" {
+		return fmt.Errorf("%s must not contain a URL fragment", envName)
+	}
+	return nil
 }
 
 func validateHTTPURL(envName, raw string) error {

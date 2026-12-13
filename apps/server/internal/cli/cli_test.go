@@ -454,11 +454,11 @@ func TestCLIPlaudSubcommands(t *testing.T) {
 	srvURL = srv.URL
 
 	stats1 := runCLIJSON[pullsync.SyncStats](t, dataDir, "plaud", "sync", "--api-base", srv.URL, "--json")
-	if stats1.Ingested != 1 || stats1.Cursor != "cli-ckpt-1" {
+	if stats1.Ingested != 1 || !strings.HasPrefix(stats1.Cursor, "v2chg:") || !strings.Contains(stats1.Cursor, "cli-ckpt-1") {
 		t.Fatalf("unexpected first sync stats: %+v", stats1)
 	}
 	stats2 := runCLIJSON[pullsync.SyncStats](t, dataDir, "plaud", "sync", "--api-base", srv.URL, "--json")
-	if stats2.Ingested != 0 || stats2.Cursor != "cli-ckpt-1" {
+	if stats2.Ingested != 0 || stats2.Cursor != stats1.Cursor {
 		t.Fatalf("unexpected second sync stats: %+v", stats2)
 	}
 
@@ -466,11 +466,72 @@ func TestCLIPlaudSubcommands(t *testing.T) {
 		Token  pullsync.PlaudTokenSummary `json:"token"`
 		Cursor *db.PullSyncCursor         `json:"cursor"`
 	}](t, dataDir, "plaud", "status", "--json")
-	if !statusOut.Token.Present || statusOut.Cursor == nil || statusOut.Cursor.Cursor != "cli-ckpt-1" {
+	if !statusOut.Token.Present || statusOut.Cursor == nil || statusOut.Cursor.Cursor != stats1.Cursor {
 		t.Fatalf("unexpected status output: %+v", statusOut)
 	}
 
 	if err := Run(t.Context(), []string{"plaud", "unknown"}, IO{Getenv: func(string) string { return "" }, Stdout: io.Discard, Stderr: io.Discard}); err == nil {
 		t.Fatal("expected error for unknown plaud action")
+	}
+}
+
+func TestCLIPlaudSecurityAndFlagConsistency(t *testing.T) {
+	dataDir := t.TempDir()
+	tokPath := filepath.Join(dataDir, "plaud-tokens.json")
+	if err := os.WriteFile(tokPath, []byte(`{"access_token":"opaque-tok","refresh_token":"rt-1"}`), 0o600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+
+	// heard plaud status honors --client-id / HEARD_PLAUD_CLIENT_ID.
+	var statusBuf bytes.Buffer
+	if err := Run(t.Context(), []string{"plaud", "status", "--data-dir", dataDir, "--client-id", "my-cid", "--json"}, IO{
+		Getenv: func(k string) string {
+			if k == "HEARD_PLAUD_CLIENT_ID" {
+				return "my-cid"
+			}
+			return ""
+		},
+		Stdout: &statusBuf,
+		Stderr: io.Discard,
+	}); err != nil {
+		t.Fatalf("plaud status: %v", err)
+	}
+	var status struct {
+		Token pullsync.PlaudTokenSummary `json:"token"`
+	}
+	if err := json.Unmarshal(statusBuf.Bytes(), &status); err != nil {
+		t.Fatalf("unmarshal status: %v", err)
+	}
+	if !status.Token.HasClientID || status.Token.AuthMode != "oauth2" {
+		t.Fatalf("status ignored --client-id: %+v", status.Token)
+	}
+
+	// import-token refuses to overwrite heard.db and leaves SQLite intact.
+	dbPath := filepath.Join(dataDir, "heard.db")
+	dbBefore, err := os.ReadFile(dbPath)
+	if err != nil || !strings.HasPrefix(string(dbBefore), "SQLite format 3\x00") {
+		t.Fatalf("expected SQLite heard.db after status (err=%v)", err)
+	}
+	if err := Run(t.Context(), []string{"plaud", "import-token", "--data-dir", dataDir, "--from", tokPath, "--token-file", dbPath}, IO{
+		Getenv: func(string) string { return "" },
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	}); err == nil {
+		t.Fatal("expected import-token to refuse overwriting heard.db")
+	}
+	dbAfter, err := os.ReadFile(dbPath)
+	if err != nil || !bytes.Equal(dbBefore[:16], dbAfter[:16]) {
+		t.Fatalf("heard.db header modified after rejected import-token (err=%v)", err)
+	}
+
+	// sync rejects --max-file-bytes <= 0 consistently with config.Validate.
+	for _, val := range []string{"-5", "0"} {
+		if err := Run(t.Context(), []string{"plaud", "sync", "--data-dir", dataDir, "--max-file-bytes", val}, IO{
+			Getenv: func(string) string { return "" },
+			Stdout: io.Discard,
+			Stderr: io.Discard,
+		}); err == nil {
+			t.Fatalf("expected plaud sync --max-file-bytes %s to fail", val)
+		}
 	}
 }
