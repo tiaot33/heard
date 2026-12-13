@@ -1,7 +1,527 @@
 use anyhow::{Context, Result};
 use heard_recorder::cli::validate_server_url;
+use heard_recorder::detect::rules::{is_windows_shell_boundary, normalize_process_identifier};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
 use std::process::Command;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstalledAppSource {
+    MacosApplications,
+    WindowsRegistry,
+    WindowsRunningProcess,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledApp {
+    pub display_name: String,
+    pub identifier: String,
+    pub source: InstalledAppSource,
+}
+
+const SELF_APP_IDENTIFIERS: &[&str] = &[
+    "app.heard.desktop",
+    "app.heard.recorder",
+    "heard-desktop.exe",
+    "heard-recorder.exe",
+];
+
+const IGNORED_WINDOWS_EXES: &[&str] = &[
+    "unins000.exe",
+    "unins001.exe",
+    "uninstall.exe",
+    "uninst.exe",
+    "msiexec.exe",
+    "setup.exe",
+    "update.exe",
+    "squirrel.exe",
+    "crashpad_handler.exe",
+    "system",
+    "registry",
+    "smss.exe",
+    "csrss.exe",
+    "lsass.exe",
+    "dwm.exe",
+    "fontdrvhost.exe",
+    "spoolsv.exe",
+    "taskhostw.exe",
+    "searchhost.exe",
+    "searchindexer.exe",
+    "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe",
+    "applicationframehost.exe",
+    "textinputhost.exe",
+    "ctfmon.exe",
+    "audiodg.exe",
+    "dllhost.exe",
+    "wmiprvse.exe",
+    "msmpeng.exe",
+    "securityhealthservice.exe",
+    "smartscreen.exe",
+    "rundll32.exe",
+    "regsvr32.exe",
+    "taskmgr.exe",
+    "mmc.exe",
+    "msiexec.exe",
+];
+
+pub fn is_ignored_windows_exe(exe_name: &str) -> bool {
+    let norm = normalize_process_identifier(exe_name);
+    norm.is_empty()
+        || !norm.ends_with(".exe")
+        || SELF_APP_IDENTIFIERS.contains(&norm.as_str())
+        || is_windows_shell_boundary(&norm)
+        || IGNORED_WINDOWS_EXES.contains(&norm.as_str())
+        || norm.starts_with("unins")
+}
+
+/// Extracts a normalized `.exe` basename from a Windows Uninstall registry `DisplayIcon` value
+/// (e.g. `"C:\Program Files\Zoom\bin\Zoom.exe",0` -> `Some("zoom.exe")`).
+pub fn extract_windows_exe_from_display_icon(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path_part = if let Some(after_quote) = trimmed.strip_prefix('"') {
+        after_quote.split('"').next().unwrap_or("")
+    } else {
+        match trimmed.rsplit_once(',') {
+            Some((prefix, idx))
+                if !idx.trim().is_empty()
+                    && idx
+                        .trim()
+                        .trim_start_matches('-')
+                        .bytes()
+                        .all(|b| b.is_ascii_digit()) =>
+            {
+                prefix
+            }
+            _ => trimmed,
+        }
+    };
+    let norm = normalize_process_identifier(path_part);
+    if is_ignored_windows_exe(&norm) {
+        None
+    } else {
+        Some(norm)
+    }
+}
+
+pub fn dedup_and_sort_installed_apps(apps: Vec<InstalledApp>) -> Vec<InstalledApp> {
+    fn source_priority(source: InstalledAppSource) -> u8 {
+        match source {
+            InstalledAppSource::MacosApplications | InstalledAppSource::WindowsRegistry => 0,
+            InstalledAppSource::WindowsRunningProcess => 1,
+        }
+    }
+
+    let mut by_id: BTreeMap<String, InstalledApp> = BTreeMap::new();
+    for mut app in apps {
+        let id = normalize_process_identifier(&app.identifier);
+        if id.is_empty() || SELF_APP_IDENTIFIERS.contains(&id.as_str()) {
+            continue;
+        }
+        let name = app.display_name.trim().to_owned();
+        app.display_name = if name.is_empty() { id.clone() } else { name };
+        app.identifier = id.clone();
+
+        match by_id.get_mut(&id) {
+            Some(existing) => {
+                if source_priority(app.source) < source_priority(existing.source) {
+                    *existing = app;
+                }
+            }
+            None => {
+                by_id.insert(id, app);
+            }
+        }
+    }
+
+    let mut result: Vec<InstalledApp> = by_id.into_values().collect();
+    result.sort_by(|a, b| {
+        a.display_name
+            .to_ascii_lowercase()
+            .cmp(&b.display_name.to_ascii_lowercase())
+            .then_with(|| a.identifier.cmp(&b.identifier))
+    });
+    result
+}
+
+#[cfg(target_os = "macos")]
+const MAX_MACOS_APP_SCAN_DEPTH: usize = 2;
+#[cfg(target_os = "macos")]
+const MAX_MACOS_APP_SCAN_ENTRIES: usize = 2_000;
+
+#[cfg(target_os = "macos")]
+pub fn discover_macos_apps_in_dirs(roots: &[PathBuf]) -> Vec<InstalledApp> {
+    use heard_recorder::detect::macos_procs::read_app_bundle_info_from_disk;
+
+    fn scan_dir(dir: &Path, depth: usize, scanned: &mut usize, out: &mut Vec<InstalledApp>) {
+        if depth > MAX_MACOS_APP_SCAN_DEPTH || *scanned >= MAX_MACOS_APP_SCAN_ENTRIES {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if *scanned >= MAX_MACOS_APP_SCAN_ENTRIES {
+                break;
+            }
+            *scanned += 1;
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let ft = meta.file_type();
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let is_app = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("app"));
+            if is_app {
+                if let Some(info) = read_app_bundle_info_from_disk(&path) {
+                    out.push(InstalledApp {
+                        display_name: info.app_name,
+                        identifier: info.bundle_id,
+                        source: InstalledAppSource::MacosApplications,
+                    });
+                }
+                continue;
+            }
+            if depth < MAX_MACOS_APP_SCAN_DEPTH {
+                scan_dir(&path, depth + 1, scanned, out);
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    let mut scanned = 0usize;
+    for root in roots {
+        if scanned >= MAX_MACOS_APP_SCAN_ENTRIES {
+            break;
+        }
+        let is_real_dir = std::fs::symlink_metadata(root)
+            .map(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_real_dir {
+            scan_dir(root, 1, &mut scanned, &mut found);
+        }
+    }
+    dedup_and_sort_installed_apps(found)
+}
+
+#[cfg(target_os = "windows")]
+mod windows_apps {
+    use super::{
+        InstalledApp, InstalledAppSource, dedup_and_sort_installed_apps,
+        extract_windows_exe_from_display_icon, is_ignored_windows_exe,
+    };
+    use heard_recorder::detect::rules::normalize_process_identifier;
+    use std::ffi::OsStr;
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE,
+        INVALID_HANDLE_VALUE,
+    };
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ,
+        REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+    };
+    use windows_core::{PCWSTR, PWSTR};
+
+    struct OwnedRegKey(HKEY);
+
+    impl Drop for OwnedRegKey {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid opened registry key handle owned by this guard.
+            let _ = unsafe { RegCloseKey(self.0) };
+        }
+    }
+
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid Win32 handle owned by this guard.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    fn wide_nul(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_reg_string(hkey: HKEY, name: &str) -> Option<String> {
+        let name_wide = wide_nul(name);
+        let mut reg_type = REG_VALUE_TYPE(0);
+        let mut byte_len = 0u32;
+        // SAFETY: Querying value size with `None` buffer on an open read-only registry handle.
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(name_wide.as_ptr()),
+                None,
+                Some(&mut reg_type),
+                None,
+                Some(&mut byte_len),
+            )
+        };
+        if status != ERROR_SUCCESS
+            || byte_len == 0
+            || byte_len > 32_768
+            || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ)
+        {
+            return None;
+        }
+        let mut buf = vec![0u8; byte_len as usize];
+        // SAFETY: `buf` has `byte_len` writable bytes matching the queried registry value size.
+        let status2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(name_wide.as_ptr()),
+                None,
+                Some(&mut reg_type),
+                Some(buf.as_mut_ptr()),
+                Some(&mut byte_len),
+            )
+        };
+        if status2 != ERROR_SUCCESS {
+            return None;
+        }
+        let u16_count = (byte_len as usize) / 2;
+        let mut wide = Vec::with_capacity(u16_count);
+        for chunk in buf[..u16_count * 2].chunks_exact(2) {
+            let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
+            if unit == 0 {
+                break;
+            }
+            wide.push(unit);
+        }
+        let s = String::from_utf16_lossy(&wide).trim().to_owned();
+        (!s.is_empty()).then_some(s)
+    }
+
+    fn find_exe_in_install_dir(install_location: &str) -> Option<String> {
+        let dir = Path::new(install_location.trim().trim_matches('"'));
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return None;
+        };
+        for entry in entries.flatten().take(32) {
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                && let Some(file_name) = path.file_name().and_then(|n| n.to_str())
+            {
+                let norm = normalize_process_identifier(file_name);
+                if !is_ignored_windows_exe(&norm) {
+                    return Some(norm);
+                }
+            }
+        }
+        None
+    }
+
+    fn scan_uninstall_root(root: HKEY, subkey: &str, out: &mut Vec<InstalledApp>) {
+        let subkey_wide = wide_nul(subkey);
+        let mut parent_raw = HKEY::default();
+        // SAFETY: Opening a standard Uninstall registry key with read-only `KEY_READ`.
+        if unsafe {
+            RegOpenKeyExW(
+                root,
+                PCWSTR(subkey_wide.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut parent_raw,
+            )
+        } != ERROR_SUCCESS
+        {
+            return;
+        }
+        let parent = OwnedRegKey(parent_raw);
+
+        const MAX_WINDOWS_UNINSTALL_KEYS: u32 = 4_096;
+        const MAX_CONSECUTIVE_MORE_DATA: u32 = 16;
+
+        let mut index = 0u32;
+        let mut consecutive_more_data = 0u32;
+        let mut name_buf = [0u16; 256];
+        while index < MAX_WINDOWS_UNINSTALL_KEYS {
+            let mut name_len = name_buf.len() as u32;
+            // SAFETY: Enumerating subkeys into `name_buf` with `name_len` initialized to capacity.
+            let status = unsafe {
+                RegEnumKeyExW(
+                    parent.0,
+                    index,
+                    Some(PWSTR(name_buf.as_mut_ptr())),
+                    &mut name_len,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            index = index.saturating_add(1);
+            if status == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if status == ERROR_MORE_DATA {
+                consecutive_more_data += 1;
+                if consecutive_more_data >= MAX_CONSECUTIVE_MORE_DATA {
+                    break;
+                }
+                continue;
+            }
+            if status != ERROR_SUCCESS {
+                // Abort cleanly on unrecoverable registry errors (e.g. ERROR_KEY_DELETED,
+                // ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE) instead of looping forever.
+                break;
+            }
+            consecutive_more_data = 0;
+            if name_len == 0 {
+                continue;
+            }
+            let child_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let child_wide = wide_nul(&child_name);
+            let mut child_raw = HKEY::default();
+            // SAFETY: Opening enumerated subkey read-only.
+            if unsafe {
+                RegOpenKeyExW(
+                    parent.0,
+                    PCWSTR(child_wide.as_ptr()),
+                    Some(0),
+                    KEY_READ,
+                    &mut child_raw,
+                )
+            } != ERROR_SUCCESS
+            {
+                continue;
+            }
+            let child = OwnedRegKey(child_raw);
+            let Some(display_name) = read_reg_string(child.0, "DisplayName") else {
+                continue;
+            };
+            let exe = read_reg_string(child.0, "DisplayIcon")
+                .as_deref()
+                .and_then(extract_windows_exe_from_display_icon)
+                .or_else(|| {
+                    read_reg_string(child.0, "InstallLocation")
+                        .as_deref()
+                        .and_then(find_exe_in_install_dir)
+                });
+            if let Some(identifier) = exe {
+                out.push(InstalledApp {
+                    display_name,
+                    identifier,
+                    source: InstalledAppSource::WindowsRegistry,
+                });
+            }
+        }
+    }
+
+    fn scan_running_processes(out: &mut Vec<InstalledApp>) {
+        // SAFETY: `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` returns a new snapshot handle.
+        let Ok(raw) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+            return;
+        };
+        if raw.is_invalid() || raw == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let snap = OwnedHandle(raw);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `snap.0` is valid and `entry.dwSize` is initialized.
+        if unsafe { Process32FirstW(snap.0, &mut entry) }.is_err() {
+            return;
+        }
+        loop {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let raw_exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            let norm = normalize_process_identifier(&raw_exe);
+            if !is_ignored_windows_exe(&norm) {
+                let display = raw_exe
+                    .strip_suffix(".exe")
+                    .or_else(|| raw_exe.strip_suffix(".EXE"))
+                    .unwrap_or(&raw_exe)
+                    .to_owned();
+                out.push(InstalledApp {
+                    display_name: display,
+                    identifier: norm,
+                    source: InstalledAppSource::WindowsRunningProcess,
+                });
+            }
+            // SAFETY: `snap.0` is valid and `entry.dwSize` is set.
+            if unsafe { Process32NextW(snap.0, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+
+    pub fn discover_windows_apps() -> Vec<InstalledApp> {
+        let mut found = Vec::new();
+        scan_uninstall_root(
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            &mut found,
+        );
+        scan_uninstall_root(
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            &mut found,
+        );
+        scan_uninstall_root(
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            &mut found,
+        );
+        scan_running_processes(&mut found);
+        dedup_and_sort_installed_apps(found)
+    }
+}
+
+pub fn discover_installed_apps() -> Vec<InstalledApp> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut roots = vec![
+            PathBuf::from("/Applications"),
+            PathBuf::from("/System/Applications"),
+        ];
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                roots.push(PathBuf::from(trimmed).join("Applications"));
+            }
+        }
+        discover_macos_apps_in_dirs(&roots)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_apps::discover_windows_apps()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Vec::new()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemSettingsPane {
@@ -290,5 +810,191 @@ mod tests {
         assert!(open_http_url("javascript:alert(1)").is_err());
         assert!(open_http_url("https://heard.example.com\n").is_err());
         assert!(normalize_user_http_url("https://heard.example.com\n").is_err());
+    }
+
+    #[test]
+    fn windows_display_icon_extraction_and_dedup_sorting_work() {
+        assert_eq!(
+            extract_windows_exe_from_display_icon(r#""C:\Program Files\Zoom\bin\Zoom.exe",0"#)
+                .as_deref(),
+            Some("zoom.exe")
+        );
+        assert_eq!(
+            extract_windows_exe_from_display_icon(r"C:\Apps\WeLink\WeLink.exe,-101").as_deref(),
+            Some("welink.exe")
+        );
+        assert_eq!(
+            extract_windows_exe_from_display_icon(r"C:\Apps\App\unins000.exe"),
+            None
+        );
+        assert_eq!(
+            extract_windows_exe_from_display_icon(r"C:\Windows\System32\svchost.exe"),
+            None
+        );
+        assert_eq!(
+            extract_windows_exe_from_display_icon(r"C:\Apps\Heard\heard-desktop.exe"),
+            None
+        );
+
+        let deduped = dedup_and_sort_installed_apps(vec![
+            InstalledApp {
+                display_name: "discord".to_owned(),
+                identifier: "Discord.exe".to_owned(),
+                source: InstalledAppSource::WindowsRunningProcess,
+            },
+            InstalledApp {
+                display_name: "Discord".to_owned(),
+                identifier: "discord.exe".to_owned(),
+                source: InstalledAppSource::WindowsRegistry,
+            },
+            InstalledApp {
+                display_name: "Heard".to_owned(),
+                identifier: "app.heard.desktop".to_owned(),
+                source: InstalledAppSource::MacosApplications,
+            },
+            InstalledApp {
+                display_name: "Alpha Meet".to_owned(),
+                identifier: "com.alpha.meet".to_owned(),
+                source: InstalledAppSource::MacosApplications,
+            },
+        ]);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].display_name, "Alpha Meet");
+        assert_eq!(deduped[1].display_name, "Discord");
+        assert_eq!(deduped[1].source, InstalledAppSource::WindowsRegistry);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_app_discovery_parses_xml_and_binary_plists_and_respects_depth_limit() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("hd-apps-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        let write_bundle = |bundle_path: &Path, bundle_id: &str, name: &str| {
+            let contents = bundle_path.join("Contents");
+            fs::create_dir_all(&contents).unwrap();
+            let plist = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>{bundle_id}</string>
+<key>CFBundleDisplayName</key><string>{name}</string>
+</dict></plist>"#
+            );
+            fs::write(contents.join("Info.plist"), plist).unwrap();
+        };
+
+        // Depth 1: XML plist
+        write_bundle(&root.join("Discord.app"), "com.hnc.Discord", "Discord");
+        // Depth 1: self app must be ignored
+        write_bundle(&root.join("Heard.app"), "app.heard.desktop", "Heard");
+        // Depth 2: binary plist inside subfolder
+        let nested_app = root.join("Office").join("WeLink.app");
+        write_bundle(&nested_app, "com.huawei.welink", "WeLink");
+        let status = Command::new("/usr/bin/plutil")
+            .args(["-convert", "binary1"])
+            .arg(nested_app.join("Contents/Info.plist"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "plutil binary conversion failed");
+        // Depth 3: exceeds MAX_MACOS_APP_SCAN_DEPTH (2), must be skipped
+        write_bundle(
+            &root.join("Deep").join("Sub").join("TooDeep.app"),
+            "com.example.toodeep",
+            "TooDeep",
+        );
+
+        let discovered = discover_macos_apps_in_dirs(std::slice::from_ref(&root));
+        assert_eq!(discovered.len(), 2);
+        assert_eq!(discovered[0].identifier, "com.hnc.discord");
+        assert_eq!(discovered[0].display_name, "Discord");
+        assert_eq!(discovered[1].identifier, "com.huawei.welink");
+        assert_eq!(discovered[1].display_name, "WeLink");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_app_discovery_skips_symlinks_fifos_and_oversized_plists_without_blocking() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        let root = std::env::temp_dir().join(format!(
+            "heard-desktop-macos-safety-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Valid normal bundle
+        let valid_contents = root.join("Valid.app/Contents");
+        fs::create_dir_all(&valid_contents).unwrap();
+        fs::write(
+            valid_contents.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.example.valid</string>
+<key>CFBundleDisplayName</key><string>Valid App</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        // 2. Symlinked .app bundle pointing at Valid.app (must be skipped)
+        symlink(root.join("Valid.app"), root.join("LinkedBundle.app")).unwrap();
+
+        // 3. Bundle whose Info.plist is a symlink (must be skipped)
+        let sym_plist_contents = root.join("SymlinkPlist.app/Contents");
+        fs::create_dir_all(&sym_plist_contents).unwrap();
+        symlink(
+            valid_contents.join("Info.plist"),
+            sym_plist_contents.join("Info.plist"),
+        )
+        .unwrap();
+
+        // 4. Bundle whose Info.plist is a real FIFO (would hang forever if opened blocking!)
+        let fifo_contents = root.join("FifoApp.app/Contents");
+        fs::create_dir_all(&fifo_contents).unwrap();
+        let fifo_path = fifo_contents.join("Info.plist");
+        let mkfifo_status = Command::new("/usr/bin/mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap();
+        assert!(mkfifo_status.success(), "mkfifo failed");
+
+        // 5. Oversized Info.plist > 256 KiB (must be skipped)
+        let big_contents = root.join("HugePlist.app/Contents");
+        fs::create_dir_all(&big_contents).unwrap();
+        let padding = "a".repeat(300 * 1024);
+        fs::write(
+            big_contents.join("Info.plist"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.example.huge</string>
+<key>CFBundleDisplayName</key><string>{padding}</string>
+</dict></plist>"#
+            ),
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let discovered = discover_macos_apps_in_dirs(std::slice::from_ref(&root));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "discovery must skip FIFO immediately without blocking"
+        );
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].identifier, "com.example.valid");
+        assert_eq!(discovered[0].display_name, "Valid App");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

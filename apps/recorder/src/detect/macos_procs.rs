@@ -416,6 +416,54 @@ mod macos_impl {
         })
     }
 
+    const MAX_INFO_PLIST_BYTES: u64 = 256 * 1024;
+
+    fn is_non_symlink_dir(path: &Path) -> bool {
+        std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false)
+    }
+
+    fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return None;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        let fd_meta = file.metadata().ok()?;
+        if !fd_meta.file_type().is_file() {
+            return None;
+        }
+        let mut buf = Vec::new();
+        file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+        if (buf.len() as u64) > max_bytes {
+            return None;
+        }
+        Some(buf)
+    }
+
+    pub fn read_app_bundle_info_from_disk(app_bundle_path: &Path) -> Option<BundleInfo> {
+        if !is_non_symlink_dir(app_bundle_path) {
+            return None;
+        }
+        let contents_dir = app_bundle_path.join("Contents");
+        let candidates = [
+            is_non_symlink_dir(&contents_dir).then(|| contents_dir.join("Info.plist")),
+            Some(app_bundle_path.join("Info.plist")),
+        ];
+        candidates.into_iter().flatten().find_map(|plist_path| {
+            read_regular_file_bounded(&plist_path, MAX_INFO_PLIST_BYTES)
+                .and_then(|bytes| parse_info_plist_bytes(&bytes, app_bundle_path))
+        })
+    }
+
     pub struct MacosProcessInspector {
         plist_cache: RefCell<HashMap<PathBuf, Option<BundleInfo>>>,
     }
@@ -455,16 +503,7 @@ mod macos_impl {
             if let Some(cached) = self.plist_cache.borrow().get(app_bundle_path) {
                 return cached.clone();
             }
-            let parsed = [
-                app_bundle_path.join("Contents/Info.plist"),
-                app_bundle_path.join("Info.plist"),
-            ]
-            .into_iter()
-            .find_map(|plist_path| {
-                std::fs::read(&plist_path)
-                    .ok()
-                    .and_then(|bytes| parse_info_plist_bytes(&bytes, app_bundle_path))
-            });
+            let parsed = read_app_bundle_info_from_disk(app_bundle_path);
             self.plist_cache
                 .borrow_mut()
                 .insert(app_bundle_path.to_path_buf(), parsed.clone());
@@ -781,6 +820,7 @@ mod macos_impl {
 #[cfg(target_os = "macos")]
 pub use macos_impl::{
     MacosAudioProcessWatcher, MacosProcessInspector, enumerate_audio_processes,
+    parse_info_plist_bytes, read_app_bundle_info_from_disk,
 };
 
 #[cfg(test)]

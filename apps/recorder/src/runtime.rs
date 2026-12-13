@@ -3,11 +3,14 @@ use crate::capture::watchdog::WatchdogConfig;
 use crate::chunker::{self, StagedSessionForSeal};
 #[cfg(target_os = "macos")]
 use crate::chunker::{ChunkedSessionConfig, RiffCapacityLimitError, recover_incomplete_sessions};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::cli::{
+    ConfigDirLock, ControlRequestMeta, ControlResponse, validate_combined_config_ipc_bounds,
+};
 #[cfg(target_os = "macos")]
 use crate::cli::{
-    self, ConfigDirLock, ConfigPatch, ConfigReloadEffects, ControlRequest, ControlRequestMeta,
-    ControlResponse, PreparedConfigReload, RecorderStatus, ResolvedRuntimeArgs,
-    validate_blacklist_snapshot_ipc_bounds,
+    self, ConfigPatch, ConfigReloadEffects, ControlRequest, PreparedConfigReload, RecorderStatus,
+    ResolvedRuntimeArgs, validate_builtin_blacklist_keys, validate_builtin_meeting_keys,
 };
 use crate::cli::{
     AudioCodec, ConfigSnapshot, DaemonCliOverrides, DaemonRuntimeConfig, RecorderConfig,
@@ -15,10 +18,11 @@ use crate::cli::{
 };
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::cli::{normalize_server_url, normalized_server_url_key};
-#[cfg(target_os = "macos")]
-use crate::detect::rules::BlacklistConfig;
+pub use crate::detect::rules::{ActiveAudioAppSnapshot, AudioAppClassification};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-use crate::detect::rules::DetectorConfig;
+use crate::detect::rules::{BlacklistConfig, DetectorConfig, MeetingDetector};
+#[cfg(target_os = "macos")]
+use crate::detect::rules::build_active_audio_apps_snapshot;
 use crate::outbox::Outbox;
 use crate::state::RecorderState;
 use crate::uploader::{Uploader, UploaderConfig};
@@ -142,6 +146,8 @@ pub struct RuntimeStatusSnapshot {
     pub alerts: Vec<PlatformAlert>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_tcc: Option<MacosTccReadiness>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_audio_apps: Vec<ActiveAudioAppSnapshot>,
 }
 
 impl RuntimeStatusSnapshot {
@@ -181,6 +187,7 @@ impl RuntimeStatusSnapshot {
             windows_excluded_pid: None,
             alerts: Vec::new(),
             macos_tcc: None,
+            active_audio_apps: Vec::new(),
         }
     }
 }
@@ -293,7 +300,7 @@ enum RuntimeCommand {
         reply: mpsc::SyncSender<Result<ConfigSnapshot>>,
     },
     ApplySettingsDelta {
-        delta: SettingsSaveDelta,
+        delta: Box<SettingsSaveDelta>,
         meta: CommandMeta,
         reply: mpsc::SyncSender<Result<ConfigSnapshot>>,
     },
@@ -434,6 +441,15 @@ impl RecorderRuntimeHandle {
             .clone()
     }
 
+    pub fn active_audio_apps(&self) -> Vec<ActiveAudioAppSnapshot> {
+        self.shared
+            .status
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_audio_apps
+            .clone()
+    }
+
     pub fn is_running(&self) -> bool {
         self.shared.running.load(Ordering::Acquire)
     }
@@ -509,7 +525,11 @@ impl RecorderRuntimeHandle {
         let (reply, rx) = mpsc::sync_channel(1);
         let (meta, cancelled) = CommandMeta::new(timeout);
         self.cmd_tx
-            .send(RuntimeCommand::ApplySettingsDelta { delta, meta, reply })
+            .send(RuntimeCommand::ApplySettingsDelta {
+                delta: Box::new(delta),
+                meta,
+                reply,
+            })
             .map_err(|_| anyhow::anyhow!("recorder runtime is not running"))?;
         Self::wait_reply(rx, cancelled, timeout, "apply_settings_delta")
     }
@@ -1926,10 +1946,15 @@ fn apply_macos_prepared_reload(
         }
     }
 
-    if effects.detector_changed {
+    if effects.detector_changed || effects.blacklist_changed {
         let dur = Duration::from_secs_f64(ctx.opts.runtime_cfg.effective.end_grace_secs);
-        ctx.opts.detector_config.end_grace_period = dur;
-        ctx.meeting_detector.set_end_grace_period(dur);
+        let next_detector_cfg = ctx
+            .opts
+            .runtime_cfg
+            .effective
+            .to_detector_config(dur, ctx.blacklist);
+        ctx.opts.detector_config = next_detector_cfg.clone();
+        ctx.meeting_detector.update_config(next_detector_cfg);
     }
 
     let in_auto_recording = matches!(
@@ -2022,6 +2047,7 @@ fn handle_macos_control_request(
                     server_configured: ctx.opts.runtime_cfg.effective.server_url.is_some(),
                 }),
                 blacklist: None,
+                whitelist: None,
                 config: None,
                 session_client_id: None,
                 message: None,
@@ -2063,6 +2089,7 @@ fn handle_macos_control_request(
                             error: None,
                             status: None,
                             blacklist: None,
+                            whitelist: None,
                             config: None,
                             session_client_id: Some(sid),
                             message: Some("promoted standby pre-roll to recording".to_owned()),
@@ -2104,6 +2131,7 @@ fn handle_macos_control_request(
                         error: None,
                         status: None,
                         blacklist: None,
+                        whitelist: None,
                         config: None,
                         session_client_id: Some(sid),
                         message: Some("manual recording started".to_owned()),
@@ -2171,6 +2199,7 @@ fn handle_macos_control_request(
                         error: None,
                         status: None,
                         blacklist: None,
+                        whitelist: None,
                         config: None,
                         session_client_id: sealed_id,
                         message: Some(message),
@@ -2192,6 +2221,7 @@ fn handle_macos_control_request(
                         ctx.opts.no_default_blacklist,
                     ),
             ),
+            whitelist: None,
             config: None,
             session_client_id: None,
             message: None,
@@ -2199,83 +2229,105 @@ fn handle_macos_control_request(
         ControlRequest::BlacklistSet {
             apps,
             use_default_blacklist,
+            disabled_builtin_apps,
         } => {
-            if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
-                return ControlResponse::err("blacklist update timed out or client disconnected");
-            }
-            let lock_deadline = ipc_meta
-                .map(|m| m.deadline)
-                .unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
-            let cancelled_flag = ipc_meta.map(|m| m.cancelled.as_ref());
-            let _lock = match ConfigDirLock::acquire_cancellable(
-                &ctx.opts.data_dir,
-                lock_deadline,
+            let resp = commit_blacklist_control_mutation(
+                ctx.opts,
+                ctx.blacklist,
+                ctx.meeting_detector,
                 ctx.stop_requested,
-                cancelled_flag,
-            ) {
-                Ok(l) => l,
-                Err(err) => {
-                    return ControlResponse::err(format!("failed to lock config dir: {err:#}"));
-                }
-            };
-            if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
-                return ControlResponse::err("blacklist update timed out or client disconnected");
-            }
-            let mut disk_cfg = match RecorderConfig::load(&ctx.opts.data_dir) {
-                Ok(cfg) => cfg,
-                Err(err) => {
-                    return ControlResponse::err(format!(
-                        "failed to reload config.json before blacklist update: {err:#}"
-                    ));
-                }
-            };
-            disk_cfg.custom_blacklist = apps;
-            if let Some(use_def) = use_default_blacklist {
-                disk_cfg.use_default_blacklist = use_def;
-            }
-            disk_cfg.normalize();
-            if let Err(err) = disk_cfg.validate() {
-                return ControlResponse::err(format!("invalid blacklist config: {err:#}"));
-            }
-            let snap = disk_cfg.blacklist_snapshot_with_overrides(
-                &ctx.opts.extra_exclude_apps,
-                ctx.opts.no_default_blacklist,
+                ipc_meta,
+                |disk_cfg| {
+                    if let Some(ref disabled) = disabled_builtin_apps {
+                        disk_cfg.disabled_builtin_blacklist =
+                            validate_builtin_blacklist_keys(disabled)?;
+                    }
+                    disk_cfg.custom_blacklist = apps.clone();
+                    if let Some(use_def) = use_default_blacklist {
+                        disk_cfg.use_default_blacklist = use_def;
+                    }
+                    Ok(())
+                },
             );
-            if let Err(err) = validate_blacklist_snapshot_ipc_bounds(&snap) {
-                return ControlResponse::err(format!("{err:#}"));
-            }
-            if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
-                return ControlResponse::err("blacklist update timed out or client disconnected");
-            }
-            if let Err(err) = disk_cfg.save(&ctx.opts.data_dir) {
-                return ControlResponse::err(format!("failed to persist config.json: {err:#}"));
-            }
-            ctx.opts.runtime_cfg.sync_blacklist(&disk_cfg);
-            *ctx.blacklist = ctx.opts.runtime_cfg.persisted.to_blacklist_config(
-                &ctx.opts.extra_exclude_apps,
-                ctx.opts.no_default_blacklist,
-            );
-            if let Some(ref mut cap) = *ctx.active_capture {
+            if resp.ok
+                && let Some(ref mut cap) = *ctx.active_capture
+            {
                 let next_excluded = ctx
                     .blacklist
                     .excluded_audio_object_ids(ctx.process_watcher.latest_snapshots());
                 cap.set_desired_exclusions(next_excluded, Instant::now());
             }
-            ControlResponse {
-                ok: true,
-                error: None,
-                status: None,
-                blacklist: Some(snap),
-                config: None,
-                session_client_id: None,
-                message: Some("blacklist updated".to_owned()),
-            }
+            resp
         }
+        ControlRequest::BlacklistPatch(delta) => {
+            let resp = commit_blacklist_control_mutation(
+                ctx.opts,
+                ctx.blacklist,
+                ctx.meeting_detector,
+                ctx.stop_requested,
+                ipc_meta,
+                |disk_cfg| disk_cfg.apply_blacklist_delta(&delta),
+            );
+            if resp.ok
+                && let Some(ref mut cap) = *ctx.active_capture
+            {
+                let next_excluded = ctx
+                    .blacklist
+                    .excluded_audio_object_ids(ctx.process_watcher.latest_snapshots());
+                cap.set_desired_exclusions(next_excluded, Instant::now());
+            }
+            resp
+        }
+        ControlRequest::WhitelistGet => ControlResponse {
+            ok: true,
+            error: None,
+            status: None,
+            blacklist: None,
+            whitelist: Some(ctx.opts.runtime_cfg.persisted.whitelist_snapshot()),
+            config: None,
+            session_client_id: None,
+            message: None,
+        },
+        ControlRequest::WhitelistSet {
+            apps,
+            use_builtin_meeting_apps,
+            disabled_builtin_apps,
+            whitelist_trigger_hold_secs,
+        } => commit_whitelist_control_mutation(
+            ctx.opts,
+            ctx.blacklist,
+            ctx.meeting_detector,
+            ctx.stop_requested,
+            ipc_meta,
+            |disk_cfg| {
+                if let Some(ref disabled) = disabled_builtin_apps {
+                    disk_cfg.disabled_builtin_meeting_apps =
+                        validate_builtin_meeting_keys(disabled)?;
+                }
+                disk_cfg.meeting_whitelist = apps.clone();
+                if let Some(use_builtin) = use_builtin_meeting_apps {
+                    disk_cfg.use_builtin_meeting_apps = use_builtin;
+                }
+                if let Some(hold) = whitelist_trigger_hold_secs {
+                    disk_cfg.whitelist_trigger_hold_secs = hold;
+                }
+                Ok(())
+            },
+        ),
+        ControlRequest::WhitelistPatch(delta) => commit_whitelist_control_mutation(
+            ctx.opts,
+            ctx.blacklist,
+            ctx.meeting_detector,
+            ctx.stop_requested,
+            ipc_meta,
+            |disk_cfg| disk_cfg.apply_whitelist_delta(&delta),
+        ),
         ControlRequest::ConfigGet => ControlResponse {
             ok: true,
             error: None,
             status: None,
             blacklist: None,
+            whitelist: None,
             config: Some(ctx.opts.runtime_cfg.snapshot_with_blacklist_overrides(
                 &ctx.opts.extra_exclude_apps,
                 ctx.opts.no_default_blacklist,
@@ -2325,6 +2377,7 @@ fn handle_macos_control_request(
                     error: None,
                     status: None,
                     blacklist: None,
+                    whitelist: None,
                     config: Some(snapshot),
                     session_client_id: None,
                     message: Some("config updated".to_owned()),
@@ -2339,6 +2392,7 @@ fn handle_macos_control_request(
                         error: Some(format!("{err:#}")),
                         status: None,
                         blacklist: None,
+                        whitelist: None,
                         config: Some(snapshot),
                         session_client_id: None,
                         message: None,
@@ -2544,6 +2598,198 @@ fn dispatch_macos_runtime_command(
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+fn commit_blacklist_control_mutation<F>(
+    opts: &mut DaemonOptions,
+    blacklist: &mut BlacklistConfig,
+    meeting_detector: &mut MeetingDetector,
+    stop_requested: &AtomicBool,
+    ipc_meta: Option<&ControlRequestMeta>,
+    mutate: F,
+) -> ControlResponse
+where
+    F: FnOnce(&mut RecorderConfig) -> Result<()>,
+{
+    if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
+        return ControlResponse::err("blacklist update timed out or client disconnected");
+    }
+    let lock_deadline = ipc_meta
+        .map(|m| m.deadline)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
+    let cancelled_flag = ipc_meta.map(|m| m.cancelled.as_ref());
+    let _lock = match ConfigDirLock::acquire_cancellable(
+        &opts.data_dir,
+        lock_deadline,
+        stop_requested,
+        cancelled_flag,
+    ) {
+        Ok(l) => l,
+        Err(err) => {
+            return ControlResponse::err(format!("failed to lock config dir: {err:#}"));
+        }
+    };
+    if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
+        return ControlResponse::err("blacklist update timed out or client disconnected");
+    }
+    let mut disk_cfg = match RecorderConfig::load(&opts.data_dir) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            return ControlResponse::err(format!(
+                "failed to reload config.json before blacklist update: {err:#}"
+            ));
+        }
+    };
+    if let Err(err) = mutate(&mut disk_cfg) {
+        return ControlResponse::err(format!("invalid blacklist config: {err:#}"));
+    }
+    disk_cfg.normalize();
+    if let Err(err) = disk_cfg.validate() {
+        return ControlResponse::err(format!("invalid blacklist config: {err:#}"));
+    }
+    let mut next_effective = opts.runtime_cfg.effective.clone();
+    next_effective.use_default_blacklist = disk_cfg.use_default_blacklist;
+    next_effective.disabled_builtin_blacklist = disk_cfg.disabled_builtin_blacklist.clone();
+    next_effective.custom_blacklist = disk_cfg.custom_blacklist.clone();
+    if let Err(err) = validate_combined_config_ipc_bounds(
+        &next_effective,
+        &opts.extra_exclude_apps,
+        opts.no_default_blacklist,
+    ) {
+        return ControlResponse::err(format!("{err:#}"));
+    }
+    if let Err(err) = validate_combined_config_ipc_bounds(
+        &disk_cfg,
+        &opts.extra_exclude_apps,
+        opts.no_default_blacklist,
+    ) {
+        return ControlResponse::err(format!("{err:#}"));
+    }
+    let snap = disk_cfg
+        .blacklist_snapshot_with_overrides(&opts.extra_exclude_apps, opts.no_default_blacklist);
+    if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
+        return ControlResponse::err("blacklist update timed out or client disconnected");
+    }
+    if let Err(err) = disk_cfg.save(&opts.data_dir) {
+        return ControlResponse::err(format!("failed to persist config.json: {err:#}"));
+    }
+    opts.runtime_cfg.sync_blacklist(&disk_cfg);
+    *blacklist = opts
+        .runtime_cfg
+        .persisted
+        .to_blacklist_config(&opts.extra_exclude_apps, opts.no_default_blacklist);
+    let dur = Duration::from_secs_f64(opts.runtime_cfg.effective.end_grace_secs);
+    let next_detector_cfg = opts
+        .runtime_cfg
+        .effective
+        .to_detector_config(dur, blacklist);
+    opts.detector_config = next_detector_cfg.clone();
+    meeting_detector.update_config(next_detector_cfg);
+    ControlResponse {
+        ok: true,
+        error: None,
+        status: None,
+        blacklist: Some(snap),
+        whitelist: None,
+        config: None,
+        session_client_id: None,
+        message: Some("blacklist updated".to_owned()),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn commit_whitelist_control_mutation<F>(
+    opts: &mut DaemonOptions,
+    blacklist: &BlacklistConfig,
+    meeting_detector: &mut MeetingDetector,
+    stop_requested: &AtomicBool,
+    ipc_meta: Option<&ControlRequestMeta>,
+    mutate: F,
+) -> ControlResponse
+where
+    F: FnOnce(&mut RecorderConfig) -> Result<()>,
+{
+    if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
+        return ControlResponse::err("whitelist update timed out or client disconnected");
+    }
+    let lock_deadline = ipc_meta
+        .map(|m| m.deadline)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
+    let cancelled_flag = ipc_meta.map(|m| m.cancelled.as_ref());
+    let _lock = match ConfigDirLock::acquire_cancellable(
+        &opts.data_dir,
+        lock_deadline,
+        stop_requested,
+        cancelled_flag,
+    ) {
+        Ok(l) => l,
+        Err(err) => {
+            return ControlResponse::err(format!("failed to lock config dir: {err:#}"));
+        }
+    };
+    if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
+        return ControlResponse::err("whitelist update timed out or client disconnected");
+    }
+    let mut disk_cfg = match RecorderConfig::load(&opts.data_dir) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            return ControlResponse::err(format!(
+                "failed to reload config.json before whitelist update: {err:#}"
+            ));
+        }
+    };
+    if let Err(err) = mutate(&mut disk_cfg) {
+        return ControlResponse::err(format!("invalid whitelist config: {err:#}"));
+    }
+    disk_cfg.normalize();
+    if let Err(err) = disk_cfg.validate() {
+        return ControlResponse::err(format!("invalid whitelist config: {err:#}"));
+    }
+    let mut next_effective = opts.runtime_cfg.effective.clone();
+    next_effective.use_builtin_meeting_apps = disk_cfg.use_builtin_meeting_apps;
+    next_effective.disabled_builtin_meeting_apps = disk_cfg.disabled_builtin_meeting_apps.clone();
+    next_effective.meeting_whitelist = disk_cfg.meeting_whitelist.clone();
+    next_effective.whitelist_trigger_hold_secs = disk_cfg.whitelist_trigger_hold_secs;
+    if let Err(err) = validate_combined_config_ipc_bounds(
+        &next_effective,
+        &opts.extra_exclude_apps,
+        opts.no_default_blacklist,
+    ) {
+        return ControlResponse::err(format!("{err:#}"));
+    }
+    if let Err(err) = validate_combined_config_ipc_bounds(
+        &disk_cfg,
+        &opts.extra_exclude_apps,
+        opts.no_default_blacklist,
+    ) {
+        return ControlResponse::err(format!("{err:#}"));
+    }
+    let snap = disk_cfg.whitelist_snapshot();
+    if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
+        return ControlResponse::err("whitelist update timed out or client disconnected");
+    }
+    if let Err(err) = disk_cfg.save(&opts.data_dir) {
+        return ControlResponse::err(format!("failed to persist config.json: {err:#}"));
+    }
+    opts.runtime_cfg.sync_whitelist(&disk_cfg);
+    let dur = Duration::from_secs_f64(opts.runtime_cfg.effective.end_grace_secs);
+    let next_detector_cfg = opts
+        .runtime_cfg
+        .effective
+        .to_detector_config(dur, blacklist);
+    opts.detector_config = next_detector_cfg.clone();
+    meeting_detector.update_config(next_detector_cfg);
+    ControlResponse {
+        ok: true,
+        error: None,
+        status: None,
+        blacklist: None,
+        whitelist: Some(snap),
+        config: None,
+        session_client_id: None,
+        message: Some("whitelist updated".to_owned()),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn resolve_probe_token_for_url(opts: &DaemonOptions, target_url: &str) -> Option<String> {
     let target_key = normalized_server_url_key(target_url);
     let matches_key = |url: Option<&str>| {
@@ -2579,12 +2825,16 @@ fn build_macos_status_snapshot(
     active_capture: &Option<ActiveDaemonCapture>,
     outbox_summary: &crate::outbox::OutboxSummary,
     sealer_pending: usize,
-    audio_process_count: usize,
+    audio_snapshots: &[crate::detect::AudioProcessSnapshot],
+    blacklist: &BlacklistConfig,
     ipc_endpoint: &str,
     ipc_listening: bool,
     alerts: &[PlatformAlert],
     macos_tcc: &Option<MacosTccReadiness>,
 ) -> RuntimeStatusSnapshot {
+    let audio_process_count = audio_snapshots.len();
+    let active_audio_apps =
+        build_active_audio_apps_snapshot(audio_snapshots, &opts.detector_config, blacklist);
     let (active_app, dur_sec, active_session_id) = match active_capture.as_ref() {
         Some(cap)
             if matches!(
@@ -2631,6 +2881,7 @@ fn build_macos_status_snapshot(
         windows_excluded_pid: None,
         alerts: alerts.to_vec(),
         macos_tcc: tcc,
+        active_audio_apps,
     }
 }
 
@@ -2675,10 +2926,12 @@ fn run_macos_daemon_loop(
         let control_server = ControlServer::bind(&startup.data_dir)?;
         let end_grace_period =
             validate_positive_duration("end_grace_secs", runtime_cfg.effective.end_grace_secs)?;
-        let detector_config = DetectorConfig {
-            end_grace_period,
-            ..DetectorConfig::default()
-        };
+        let blacklist = runtime_cfg
+            .persisted
+            .to_blacklist_config(&startup.extra_exclude_apps, startup.no_default_blacklist);
+        let detector_config = runtime_cfg
+            .effective
+            .to_detector_config(end_grace_period, &blacklist);
         let opts = DaemonOptions {
             data_dir: startup.data_dir,
             sample_rate: startup.sample_rate,
@@ -2691,10 +2944,6 @@ fn run_macos_daemon_loop(
         };
 
         let outbox = Outbox::new(opts.data_dir.clone());
-        let blacklist = opts
-            .runtime_cfg
-            .persisted
-            .to_blacklist_config(&opts.extra_exclude_apps, opts.no_default_blacklist);
 
         let initial_uploader = build_uploader_for_config(&opts.runtime_cfg.effective)?;
         let uploader = UploaderHandle::spawn(opts.data_dir.clone(), initial_uploader)?;
@@ -2705,7 +2954,7 @@ fn run_macos_daemon_loop(
 
         let process_watcher = MacosAudioProcessWatcher::start(DEFAULT_HAL_DEBOUNCE)
             .context("failed to start CoreAudio process watcher")?;
-        let meeting_detector = MeetingDetector::new(opts.detector_config);
+        let meeting_detector = MeetingDetector::new(opts.detector_config.clone());
         let state_machine = StateMachine::new();
         Ok((
             control_server,
@@ -2786,7 +3035,8 @@ fn run_macos_daemon_loop(
             &active_capture,
             &cached_outbox,
             sealer.pending_count(),
-            process_watcher.latest_snapshots().len(),
+            process_watcher.latest_snapshots(),
+            &blacklist,
             &ipc_endpoint,
             true,
             &alerts,
@@ -2892,12 +3142,13 @@ fn run_macos_daemon_loop(
             let eval =
                 meeting_detector.evaluate(now, process_watcher.latest_snapshots(), hfp_active);
             match eval.event {
-                Some(MeetingEvent::MeetingStarted { app_id, .. })
+                Some(ref ev @ MeetingEvent::MeetingStarted { .. })
                     if opts.runtime_cfg.effective.auto_detect =>
                 {
+                    let app_label = ev.source_app_label();
                     let mut chunk_cfg = ChunkedSessionConfig::new(
                         opts.data_dir.clone(),
-                        app_id.as_str(),
+                        &app_label,
                         opts.sample_rate,
                         opts.runtime_cfg.effective.chunk_secs,
                     );
@@ -2913,18 +3164,18 @@ fn run_macos_daemon_loop(
                             Ok(Some(flushed)) => {
                                 let _ = state_machine.promote_to_recording();
                                 cap.session_client_id = Some(sid.clone());
-                                cap.active_meeting_app = Some(app_id.as_str().to_owned());
+                                cap.active_meeting_app = Some(app_label.clone());
                                 cap.manual_recording = false;
                                 clear_alert(&mut alerts, PlatformAlertKind::CaptureWarning);
                                 force_publish = true;
                                 eprintln!(
-                                    "daemon: auto-detect promoted standby -> recording (app={app_id}, session={sid}, preroll_frames={flushed})"
+                                    "daemon: auto-detect promoted standby -> recording (app={app_label}, session={sid}, preroll_frames={flushed})"
                                 );
                             }
                             Ok(None) => {}
                             Err(err) => {
                                 eprintln!(
-                                    "daemon: failed to promote standby pre-roll for {app_id}: {err:#}"
+                                    "daemon: failed to promote standby pre-roll for {app_label}: {err:#}"
                                 );
                                 upsert_alert(
                                     &mut alerts,
@@ -2945,7 +3196,7 @@ fn run_macos_daemon_loop(
                             &opts,
                             excluded,
                             Some(chunk_cfg),
-                            Some(app_id.as_str().to_owned()),
+                            Some(app_label.clone()),
                             false,
                         ) {
                             Ok(cap) => {
@@ -2954,7 +3205,7 @@ fn run_macos_daemon_loop(
                                 clear_alert(&mut alerts, PlatformAlertKind::CaptureWarning);
                                 force_publish = true;
                                 eprintln!(
-                                    "daemon: auto-detect started recording (app={app_id}, session={sid})"
+                                    "daemon: auto-detect started recording (app={app_label}, session={sid})"
                                 );
                             }
                             Err(err) => {
@@ -3111,7 +3362,8 @@ fn run_macos_daemon_loop(
                     &active_capture,
                     &cached_outbox,
                     sealing_now,
-                    process_watcher.latest_snapshots().len(),
+                    process_watcher.latest_snapshots(),
+                    &blacklist,
                     &ipc_endpoint,
                     true,
                     &alerts,
@@ -3176,7 +3428,8 @@ fn run_macos_daemon_loop(
                         &active_capture,
                         &cached_outbox,
                         sealer.pending_count(),
-                        process_watcher.latest_snapshots().len(),
+                        process_watcher.latest_snapshots(),
+                        &blacklist,
                         &ipc_endpoint,
                         true,
                         &alerts,
@@ -3217,7 +3470,8 @@ fn run_macos_daemon_loop(
             &active_capture,
             &outbox.summary().unwrap_or_default(),
             0,
-            0,
+            &[],
+            &blacklist,
             &ipc_endpoint,
             false,
             &alerts,
@@ -3254,11 +3508,13 @@ pub mod windows_runtime {
     use crate::cli::{
         self, ConfigDirLock, ConfigPatch, ConfigReloadEffects, ConfigSnapshot, ControlRequest,
         ControlRequestMeta, ControlResponse, ControlServer, DaemonRuntimeConfig,
-        PreparedConfigReload, RecorderConfig, RecorderStatus, ResolvedRuntimeArgs,
-        validate_blacklist_snapshot_ipc_bounds,
+        PreparedConfigReload, RecorderStatus, ResolvedRuntimeArgs, validate_builtin_blacklist_keys,
+        validate_builtin_meeting_keys,
     };
     use crate::detect::DEFAULT_HAL_DEBOUNCE;
-    use crate::detect::rules::{BlacklistConfig, DetectorConfig, MeetingDetector, MeetingEvent};
+    use crate::detect::rules::{
+        BlacklistConfig, MeetingDetector, MeetingEvent, build_active_audio_apps_snapshot,
+    };
     use crate::detect::windows_procs::{WindowsAudioProcessWatcher, WindowsAudioSessionSummary};
     use crate::mixer::{self, AudioMixerHandle, MixerConfig};
     use crate::outbox::Outbox;
@@ -3898,10 +4154,15 @@ pub mod windows_runtime {
             );
         }
 
-        if effects.detector_changed {
+        if effects.detector_changed || effects.blacklist_changed {
             let dur = Duration::from_secs_f64(ctx.opts.runtime_cfg.effective.end_grace_secs);
-            ctx.opts.detector_config.end_grace_period = dur;
-            ctx.meeting_detector.set_end_grace_period(dur);
+            let next_detector_cfg = ctx
+                .opts
+                .runtime_cfg
+                .effective
+                .to_detector_config(dur, ctx.blacklist);
+            ctx.opts.detector_config = next_detector_cfg.clone();
+            ctx.meeting_detector.update_config(next_detector_cfg);
         }
 
         // Clear sustained timer when auto-detect is disabled unless an auto-detected recording is finishing.
@@ -3932,20 +4193,34 @@ pub mod windows_runtime {
                     if let Some(cap) = ctx.active_capture.take() {
                         let _ = cap.stop_and_seal(ctx.state_machine);
                     }
+                    let summary = ctx
+                        .process_watcher
+                        .latest_summary()
+                        .resolved_for_detector(
+                            ctx.meeting_detector.config(),
+                            ctx.meeting_detector.active_target().as_ref(),
+                        );
                     maybe_start_standby_capture(
                         ctx.opts,
                         ctx.blacklist,
-                        ctx.process_watcher.latest_summary(),
+                        &summary,
                         ctx.state_machine,
                         ctx.active_capture,
                     )
                     .context("config saved, but failed to restart standby pre-roll capture")?;
                 }
                 RecorderState::Idle => {
+                    let summary = ctx
+                        .process_watcher
+                        .latest_summary()
+                        .resolved_for_detector(
+                            ctx.meeting_detector.config(),
+                            ctx.meeting_detector.active_target().as_ref(),
+                        );
                     maybe_start_standby_capture(
                         ctx.opts,
                         ctx.blacklist,
-                        ctx.process_watcher.latest_summary(),
+                        &summary,
                         ctx.state_machine,
                         ctx.active_capture,
                     )
@@ -3995,6 +4270,7 @@ pub mod windows_runtime {
                         server_configured: ctx.opts.runtime_cfg.effective.server_url.is_some(),
                     }),
                     blacklist: None,
+                    whitelist: None,
                     config: None,
                     session_client_id: None,
                     message: None,
@@ -4035,9 +4311,16 @@ pub mod windows_runtime {
                                 ctx.alerts,
                                 PlatformAlertKind::WindowsExtremeLoopbackConflict,
                             );
+                            let summary = ctx
+                                .process_watcher
+                                .latest_summary()
+                                .resolved_for_detector(
+                                    ctx.meeting_detector.config(),
+                                    ctx.meeting_detector.active_target().as_ref(),
+                                );
                             let _ = cap.on_promote_to_recording(
                                 Instant::now(),
-                                ctx.process_watcher.latest_summary(),
+                                &summary,
                                 ctx.blacklist,
                                 ctx.state_machine,
                                 ctx.stop_requested,
@@ -4047,6 +4330,7 @@ pub mod windows_runtime {
                                 error: None,
                                 status: None,
                                 blacklist: None,
+                                whitelist: None,
                                 config: None,
                                 session_client_id: Some(sid),
                                 message: Some("promoted standby pre-roll to recording".to_owned()),
@@ -4072,10 +4356,17 @@ pub mod windows_runtime {
                     process_silence_threshold: ctx.opts.watchdog_config.zero_timeout,
                     ..FallbackConfig::default()
                 };
+                let summary = ctx
+                    .process_watcher
+                    .latest_summary()
+                    .resolved_for_detector(
+                        ctx.meeting_detector.config(),
+                        ctx.meeting_detector.active_target().as_ref(),
+                    );
                 match ActiveWindowsCapture::start(
                     ctx.opts.sample_rate,
                     WindowsMixerStart::Chunked(chunk_cfg),
-                    ctx.process_watcher.latest_summary(),
+                    &summary,
                     ctx.blacklist,
                     fallback_cfg,
                     Some("manual".to_owned()),
@@ -4094,6 +4385,7 @@ pub mod windows_runtime {
                             error: None,
                             status: None,
                             blacklist: None,
+                            whitelist: None,
                             config: None,
                             session_client_id: Some(sid),
                             message: Some("manual recording started".to_owned()),
@@ -4132,10 +4424,17 @@ pub mod windows_runtime {
                         if !enqueued_background {
                             ctx.uploader.trigger();
                         }
+                        let summary = ctx
+                            .process_watcher
+                            .latest_summary()
+                            .resolved_for_detector(
+                                ctx.meeting_detector.config(),
+                                ctx.meeting_detector.active_target().as_ref(),
+                            );
                         if let Err(err) = maybe_start_standby_capture(
                             ctx.opts,
                             ctx.blacklist,
-                            ctx.process_watcher.latest_summary(),
+                            &summary,
                             ctx.state_machine,
                             ctx.active_capture,
                         ) {
@@ -4161,6 +4460,7 @@ pub mod windows_runtime {
                             error: None,
                             status: None,
                             blacklist: None,
+                            whitelist: None,
                             config: None,
                             session_client_id: sealed_id,
                             message: Some(message),
@@ -4182,6 +4482,7 @@ pub mod windows_runtime {
                             ctx.opts.no_default_blacklist,
                         ),
                 ),
+                whitelist: None,
                 config: None,
                 session_client_id: None,
                 message: None,
@@ -4189,83 +4490,83 @@ pub mod windows_runtime {
             ControlRequest::BlacklistSet {
                 apps,
                 use_default_blacklist,
-            } => {
-                if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
-                    return ControlResponse::err(
-                        "blacklist update timed out or client disconnected",
-                    );
-                }
-                let lock_deadline = ipc_meta
-                    .map(|m| m.deadline)
-                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
-                let cancelled_flag = ipc_meta.map(|m| m.cancelled.as_ref());
-                let _lock = match ConfigDirLock::acquire_cancellable(
-                    &ctx.opts.data_dir,
-                    lock_deadline,
-                    ctx.stop_requested,
-                    cancelled_flag,
-                ) {
-                    Ok(l) => l,
-                    Err(err) => {
-                        return ControlResponse::err(format!("failed to lock config dir: {err:#}"));
+                disabled_builtin_apps,
+            } => super::commit_blacklist_control_mutation(
+                ctx.opts,
+                ctx.blacklist,
+                ctx.meeting_detector,
+                ctx.stop_requested,
+                ipc_meta,
+                |disk_cfg| {
+                    if let Some(ref disabled) = disabled_builtin_apps {
+                        disk_cfg.disabled_builtin_blacklist =
+                            validate_builtin_blacklist_keys(disabled)?;
                     }
-                };
-                if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
-                    return ControlResponse::err(
-                        "blacklist update timed out or client disconnected",
-                    );
-                }
-                let mut disk_cfg = match RecorderConfig::load(&ctx.opts.data_dir) {
-                    Ok(cfg) => cfg,
-                    Err(err) => {
-                        return ControlResponse::err(format!(
-                            "failed to reload config.json before blacklist update: {err:#}"
-                        ));
+                    disk_cfg.custom_blacklist = apps.clone();
+                    if let Some(use_def) = use_default_blacklist {
+                        disk_cfg.use_default_blacklist = use_def;
                     }
-                };
-                disk_cfg.custom_blacklist = apps;
-                if let Some(use_def) = use_default_blacklist {
-                    disk_cfg.use_default_blacklist = use_def;
-                }
-                disk_cfg.normalize();
-                if let Err(err) = disk_cfg.validate() {
-                    return ControlResponse::err(format!("invalid blacklist config: {err:#}"));
-                }
-                let snap = disk_cfg.blacklist_snapshot_with_overrides(
-                    &ctx.opts.extra_exclude_apps,
-                    ctx.opts.no_default_blacklist,
-                );
-                if let Err(err) = validate_blacklist_snapshot_ipc_bounds(&snap) {
-                    return ControlResponse::err(format!("{err:#}"));
-                }
-                if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
-                    return ControlResponse::err(
-                        "blacklist update timed out or client disconnected",
-                    );
-                }
-                if let Err(err) = disk_cfg.save(&ctx.opts.data_dir) {
-                    return ControlResponse::err(format!("failed to persist config.json: {err:#}"));
-                }
-                ctx.opts.runtime_cfg.sync_blacklist(&disk_cfg);
-                *ctx.blacklist = ctx.opts.runtime_cfg.persisted.to_blacklist_config(
-                    &ctx.opts.extra_exclude_apps,
-                    ctx.opts.no_default_blacklist,
-                );
-                ControlResponse {
-                    ok: true,
-                    error: None,
-                    status: None,
-                    blacklist: Some(snap),
-                    config: None,
-                    session_client_id: None,
-                    message: Some("blacklist updated".to_owned()),
-                }
-            }
+                    Ok(())
+                },
+            ),
+            ControlRequest::BlacklistPatch(delta) => super::commit_blacklist_control_mutation(
+                ctx.opts,
+                ctx.blacklist,
+                ctx.meeting_detector,
+                ctx.stop_requested,
+                ipc_meta,
+                |disk_cfg| disk_cfg.apply_blacklist_delta(&delta),
+            ),
+            ControlRequest::WhitelistGet => ControlResponse {
+                ok: true,
+                error: None,
+                status: None,
+                blacklist: None,
+                whitelist: Some(ctx.opts.runtime_cfg.persisted.whitelist_snapshot()),
+                config: None,
+                session_client_id: None,
+                message: None,
+            },
+            ControlRequest::WhitelistSet {
+                apps,
+                use_builtin_meeting_apps,
+                disabled_builtin_apps,
+                whitelist_trigger_hold_secs,
+            } => super::commit_whitelist_control_mutation(
+                ctx.opts,
+                ctx.blacklist,
+                ctx.meeting_detector,
+                ctx.stop_requested,
+                ipc_meta,
+                |disk_cfg| {
+                    if let Some(ref disabled) = disabled_builtin_apps {
+                        disk_cfg.disabled_builtin_meeting_apps =
+                            validate_builtin_meeting_keys(disabled)?;
+                    }
+                    disk_cfg.meeting_whitelist = apps.clone();
+                    if let Some(use_builtin) = use_builtin_meeting_apps {
+                        disk_cfg.use_builtin_meeting_apps = use_builtin;
+                    }
+                    if let Some(hold) = whitelist_trigger_hold_secs {
+                        disk_cfg.whitelist_trigger_hold_secs = hold;
+                    }
+                    Ok(())
+                },
+            ),
+            ControlRequest::WhitelistPatch(delta) => super::commit_whitelist_control_mutation(
+                ctx.opts,
+                ctx.blacklist,
+                ctx.meeting_detector,
+                ctx.stop_requested,
+                ipc_meta,
+                |disk_cfg| disk_cfg.apply_whitelist_delta(&delta),
+            ),
             ControlRequest::ConfigGet => ControlResponse {
                 ok: true,
                 error: None,
                 status: None,
                 blacklist: None,
+                whitelist: None,
                 config: Some(ctx.opts.runtime_cfg.snapshot_with_blacklist_overrides(
                     &ctx.opts.extra_exclude_apps,
                     ctx.opts.no_default_blacklist,
@@ -4315,6 +4616,7 @@ pub mod windows_runtime {
                         error: None,
                         status: None,
                         blacklist: None,
+                        whitelist: None,
                         config: Some(snapshot),
                         session_client_id: None,
                         message: Some("config updated".to_owned()),
@@ -4521,11 +4823,15 @@ pub mod windows_runtime {
         active_capture: &Option<ActiveWindowsCapture>,
         outbox_summary: &crate::outbox::OutboxSummary,
         sealer_pending: usize,
-        audio_process_count: usize,
+        audio_snapshots: &[crate::detect::AudioProcessSnapshot],
+        blacklist: &BlacklistConfig,
         ipc_endpoint: &str,
         ipc_listening: bool,
         alerts: &[PlatformAlert],
     ) -> RuntimeStatusSnapshot {
+        let audio_process_count = audio_snapshots.len();
+        let active_audio_apps =
+            build_active_audio_apps_snapshot(audio_snapshots, &opts.detector_config, blacklist);
         let (active_app, dur_sec, active_session_id, loopback_mode, excluded_pid) =
             match active_capture.as_ref() {
                 Some(cap)
@@ -4580,6 +4886,7 @@ pub mod windows_runtime {
             windows_excluded_pid: excluded_pid,
             alerts: alerts.to_vec(),
             macos_tcc: None,
+            active_audio_apps,
         }
     }
 
@@ -4619,10 +4926,12 @@ pub mod windows_runtime {
             let control_server = ControlServer::bind(&startup.data_dir)?;
             let end_grace_period =
                 validate_positive_duration("end_grace_secs", runtime_cfg.effective.end_grace_secs)?;
-            let detector_config = DetectorConfig {
-                end_grace_period,
-                ..DetectorConfig::default()
-            };
+            let blacklist = runtime_cfg
+                .persisted
+                .to_blacklist_config(&startup.extra_exclude_apps, startup.no_default_blacklist);
+            let detector_config = runtime_cfg
+                .effective
+                .to_detector_config(end_grace_period, &blacklist);
             let opts = DaemonOptions {
                 data_dir: startup.data_dir,
                 sample_rate: startup.sample_rate,
@@ -4635,10 +4944,6 @@ pub mod windows_runtime {
             };
 
             let outbox = Outbox::new(opts.data_dir.clone());
-            let blacklist = opts
-                .runtime_cfg
-                .persisted
-                .to_blacklist_config(&opts.extra_exclude_apps, opts.no_default_blacklist);
 
             let initial_uploader = build_uploader_for_config(&opts.runtime_cfg.effective)?;
             let uploader = UploaderHandle::spawn(opts.data_dir.clone(), initial_uploader)?;
@@ -4649,7 +4954,7 @@ pub mod windows_runtime {
 
             let process_watcher = WindowsAudioProcessWatcher::start(DEFAULT_HAL_DEBOUNCE)
                 .context("failed to start Windows IAudioSessionManager2 process watcher")?;
-            let meeting_detector = MeetingDetector::new(opts.detector_config);
+            let meeting_detector = MeetingDetector::new(opts.detector_config.clone());
             let state_machine = StateMachine::new();
             Ok((
                 control_server,
@@ -4688,10 +4993,13 @@ pub mod windows_runtime {
         let mut alerts: Vec<PlatformAlert> = Vec::new();
         let ipc_endpoint = control_server.socket_path().display().to_string();
 
+        let initial_summary = process_watcher
+            .latest_summary()
+            .resolved_for_detector(meeting_detector.config(), None);
         if let Err(err) = maybe_start_standby_capture(
             &opts,
             &blacklist,
-            process_watcher.latest_summary(),
+            &initial_summary,
             &mut state_machine,
             &mut active_capture,
         ) {
@@ -4725,7 +5033,8 @@ pub mod windows_runtime {
                 &active_capture,
                 &cached_outbox,
                 sealer.pending_count(),
-                process_watcher.latest_snapshots().len(),
+                process_watcher.latest_snapshots(),
+                &blacklist,
                 &ipc_endpoint,
                 true,
                 &alerts,
@@ -4749,8 +5058,14 @@ pub mod windows_runtime {
         while !stop_requested.load(Ordering::Acquire) {
             let now = Instant::now();
             let mut force_publish = false;
-            if let Err(err) = process_watcher.poll_changes(now) {
-                eprintln!("daemon: warning: failed to refresh Windows audio sessions: {err:#}");
+            match process_watcher.poll_changes(now) {
+                Ok(Some(_)) => {
+                    force_publish = true;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("daemon: warning: failed to refresh Windows audio sessions: {err:#}");
+                }
             }
 
             while let Ok(cmd) = cmd_rx.try_recv() {
@@ -4800,30 +5115,46 @@ pub mod windows_runtime {
                 handle_windows_daemon_control_request(req, &mut ctx, Some(&meta))
             });
 
-            let summary = process_watcher.latest_summary().clone();
+            let raw_summary = process_watcher.latest_summary();
             let defer_standby_eval = state_machine.state() == RecorderState::StandbyPreRoll
                 && process_watcher.has_pending_change();
             let active_is_auto_recording = active_capture
                 .as_ref()
                 .is_some_and(|cap| !cap.manual_recording);
-            if should_evaluate_meeting_detector(
+            let eval_opt = if should_evaluate_meeting_detector(
                 opts.runtime_cfg.effective.auto_detect,
                 state_machine.state(),
                 active_is_auto_recording,
                 defer_standby_eval,
             ) {
-                let eval = meeting_detector.evaluate(
+                Some(meeting_detector.evaluate(
                     now,
-                    &summary.snapshots,
-                    summary.bluetooth_hfp_active,
-                );
+                    &raw_summary.snapshots,
+                    raw_summary.bluetooth_hfp_active,
+                ))
+            } else {
+                None
+            };
+            let preferred_target = eval_opt
+                .as_ref()
+                .and_then(|ev| {
+                    ev.event
+                        .as_ref()
+                        .and_then(MeetingEvent::active_target)
+                        .or_else(|| ev.state.active_target())
+                })
+                .or_else(|| meeting_detector.active_target());
+            let summary = raw_summary
+                .resolved_for_detector(meeting_detector.config(), preferred_target.as_ref());
+            if let Some(eval) = eval_opt {
                 match eval.event {
-                    Some(MeetingEvent::MeetingStarted { app_id, .. })
+                    Some(ref ev @ MeetingEvent::MeetingStarted { .. })
                         if opts.runtime_cfg.effective.auto_detect =>
                     {
+                        let app_label = ev.source_app_label();
                         let mut chunk_cfg = ChunkedSessionConfig::new(
                             opts.data_dir.clone(),
-                            app_id.as_str(),
+                            &app_label,
                             opts.sample_rate,
                             opts.runtime_cfg.effective.chunk_secs,
                         );
@@ -4839,7 +5170,7 @@ pub mod windows_runtime {
                                 Ok(Some(flushed)) => {
                                     let _ = state_machine.promote_to_recording();
                                     cap.session_client_id = Some(sid.clone());
-                                    cap.active_meeting_app = Some(app_id.as_str().to_owned());
+                                    cap.active_meeting_app = Some(app_label.clone());
                                     cap.manual_recording = false;
                                     clear_alert(&mut alerts, PlatformAlertKind::CaptureWarning);
                                     clear_alert(
@@ -4855,13 +5186,13 @@ pub mod windows_runtime {
                                     );
                                     force_publish = true;
                                     eprintln!(
-                                        "daemon: auto-detect promoted standby -> recording (app={app_id}, session={sid}, preroll_frames={flushed})"
+                                        "daemon: auto-detect promoted standby -> recording (app={app_label}, session={sid}, preroll_frames={flushed})"
                                     );
                                 }
                                 Ok(None) => {}
                                 Err(err) => {
                                     eprintln!(
-                                        "daemon: failed to promote standby pre-roll for {app_id}: {err:#}"
+                                        "daemon: failed to promote standby pre-roll for {app_label}: {err:#}"
                                     );
                                     upsert_alert(
                                         &mut alerts,
@@ -4886,7 +5217,7 @@ pub mod windows_runtime {
                                 &summary,
                                 &blacklist,
                                 fallback_cfg,
-                                Some(app_id.as_str().to_owned()),
+                                Some(app_label.clone()),
                                 false,
                             ) {
                                 Ok(cap) => {
@@ -4899,7 +5230,7 @@ pub mod windows_runtime {
                                     );
                                     force_publish = true;
                                     eprintln!(
-                                        "daemon: auto-detect started recording (app={app_id}, session={sid})"
+                                        "daemon: auto-detect started recording (app={app_label}, session={sid})"
                                     );
                                 }
                                 Err(err) => {
@@ -5062,7 +5393,8 @@ pub mod windows_runtime {
                         &active_capture,
                         &cached_outbox,
                         sealing_now,
-                        process_watcher.latest_snapshots().len(),
+                        process_watcher.latest_snapshots(),
+                        &blacklist,
                         &ipc_endpoint,
                         true,
                         &alerts,
@@ -5125,7 +5457,8 @@ pub mod windows_runtime {
                             &active_capture,
                             &cached_outbox,
                             sealer.pending_count(),
-                            process_watcher.latest_snapshots().len(),
+                            process_watcher.latest_snapshots(),
+                            &blacklist,
                             &ipc_endpoint,
                             true,
                             &alerts,
@@ -5165,7 +5498,8 @@ pub mod windows_runtime {
                 &active_capture,
                 &outbox.summary().unwrap_or_default(),
                 0,
-                0,
+                &[],
+                &blacklist,
                 &ipc_endpoint,
                 false,
                 &alerts,
@@ -5491,8 +5825,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn recorder_runtime_handle_delta_preserves_cli_revocation_and_startup_overrides() {
-        use crate::cli::BlacklistDelta;
-
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("hr-p1d-{}-{id}", std::process::id()));
@@ -5524,8 +5856,8 @@ mod tests {
                 chunk_secs: Some(71),
                 ..ConfigPatch::default()
             },
-            blacklist: BlacklistDelta::default(),
             expected_credential_fingerprint: Some(initial_fp.clone()),
+            ..SettingsSaveDelta::default()
         };
         let after_unrelated = handle.apply_settings_delta(unrelated_delta).unwrap();
         assert_eq!(after_unrelated.chunk_secs, 71);
@@ -5561,6 +5893,7 @@ mod tests {
             &ControlRequest::BlacklistSet {
                 apps: vec!["com.example.private".to_owned()],
                 use_default_blacklist: None,
+                disabled_builtin_apps: None,
             },
         )
         .unwrap()
@@ -5572,8 +5905,8 @@ mod tests {
                 audio_codec: Some(AudioCodec::OggOpus),
                 ..ConfigPatch::default()
             },
-            blacklist: BlacklistDelta::default(),
             expected_credential_fingerprint: Some(initial_fp.clone()),
+            ..SettingsSaveDelta::default()
         };
         let after_stale = handle.apply_settings_delta(stale_codec_delta).unwrap();
         assert_eq!(after_stale.audio_codec, AudioCodec::OggOpus);
@@ -5593,8 +5926,8 @@ mod tests {
                 server_url: Some("http://127.0.0.1:19002".to_owned()),
                 ..ConfigPatch::default()
             },
-            blacklist: BlacklistDelta::default(),
             expected_credential_fingerprint: Some(initial_fp),
+            ..SettingsSaveDelta::default()
         };
         assert!(
             handle.apply_settings_delta(stale_cred_delta).is_err(),
@@ -5630,8 +5963,8 @@ mod tests {
                 auth_token: Some("tok-stale".to_owned()),
                 ..ConfigPatch::default()
             },
-            blacklist: BlacklistDelta::default(),
             expected_credential_fingerprint: Some(fp_v1),
+            ..SettingsSaveDelta::default()
         };
         assert!(
             handle.apply_settings_delta(stale_rot).is_err(),
@@ -5883,6 +6216,7 @@ mod tests {
         let req2 = serde_json::to_vec(&ControlRequest::BlacklistSet {
             apps: vec!["com.example.late".to_owned()],
             use_default_blacklist: None,
+            disabled_builtin_apps: None,
         })
         .unwrap();
 
@@ -6179,6 +6513,169 @@ mod tests {
             "timed-out runtime token lookup must report Unreachable instead of falling back to 401, got {r_timeout:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn runtime_hot_reloads_whitelist_and_builtin_overrides_and_bounds_active_audio_apps() {
+        use crate::cli::{BlacklistDelta, ConfigPatch, WhitelistDelta};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hr-wl-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let handle = RecorderRuntime::spawn(RuntimeStartupArgs::new(dir.clone())).unwrap();
+
+        let delta = SettingsSaveDelta {
+            patch: ConfigPatch {
+                whitelist_trigger_hold_secs: Some(2),
+                ..ConfigPatch::default()
+            },
+            blacklist: BlacklistDelta {
+                disabled_builtin_added: vec!["com.spotify.client".to_owned()],
+                ..BlacklistDelta::default()
+            },
+            whitelist: WhitelistDelta {
+                added_apps: vec!["com.example.customcall".to_owned()],
+                disabled_builtin_added: vec!["discord".to_owned()],
+                ..WhitelistDelta::default()
+            },
+            ..SettingsSaveDelta::default()
+        };
+        let snap = handle.apply_settings_delta(delta).unwrap();
+        assert_eq!(snap.whitelist_trigger_hold_secs, 2);
+        assert_eq!(snap.meeting_whitelist, vec!["com.example.customcall"]);
+        assert_eq!(snap.disabled_builtin_meeting_apps, vec!["discord"]);
+        assert_eq!(snap.disabled_builtin_blacklist, vec!["com.spotify.client"]);
+
+        let wl_resp = cli::try_send_control_request(&dir, &ControlRequest::WhitelistGet)
+            .unwrap()
+            .unwrap();
+        assert!(wl_resp.ok);
+        let wl = wl_resp.whitelist.unwrap();
+        assert_eq!(wl.custom_apps, vec!["com.example.customcall"]);
+        assert_eq!(wl.disabled_builtin_apps, vec!["discord"]);
+        assert_eq!(wl.whitelist_trigger_hold_secs, 2);
+
+        let active = handle.active_audio_apps();
+        assert!(active.len() <= crate::detect::rules::MAX_ACTIVE_AUDIO_APPS_SNAPSHOT);
+
+        handle.shutdown_and_join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn concurrent_ipc_whitelist_and_blacklist_patches_preserve_sibling_updates() {
+        use crate::cli::{
+            BlacklistAction, WhitelistAction, apply_blacklist_action, apply_whitelist_action,
+        };
+        use std::sync::Barrier;
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hr-conc-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let handle = RecorderRuntime::spawn(RuntimeStartupArgs::new(dir.clone())).unwrap();
+
+        let barrier = Arc::new(Barrier::new(6));
+        let mut threads = Vec::new();
+        for (kind, arg) in [
+            ("wl_add", "com.example.parallel.one"),
+            ("wl_add", "com.example.parallel.two"),
+            ("wl_dis", "discord"),
+            ("wl_dis", "welink"),
+            ("bl_add", "com.example.noise.one"),
+            ("bl_dis", "com.spotify.client"),
+        ] {
+            let b = Arc::clone(&barrier);
+            let d = dir.clone();
+            threads.push(thread::spawn(move || {
+                b.wait();
+                match kind {
+                    "wl_add" => {
+                        apply_whitelist_action(
+                            &d,
+                            WhitelistAction::Add {
+                                apps: vec![arg.to_owned()],
+                            },
+                        )
+                        .unwrap();
+                    }
+                    "wl_dis" => {
+                        apply_whitelist_action(
+                            &d,
+                            WhitelistAction::DisableBuiltin {
+                                apps: vec![arg.to_owned()],
+                            },
+                        )
+                        .unwrap();
+                    }
+                    "bl_add" => {
+                        apply_blacklist_action(
+                            &d,
+                            BlacklistAction::Add {
+                                apps: vec![arg.to_owned()],
+                            },
+                        )
+                        .unwrap();
+                    }
+                    "bl_dis" => {
+                        apply_blacklist_action(
+                            &d,
+                            BlacklistAction::DisableBuiltin {
+                                apps: vec![arg.to_owned()],
+                            },
+                        )
+                        .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+
+        let cfg = RecorderConfig::load(&dir).unwrap();
+        assert_eq!(
+            cfg.meeting_whitelist,
+            vec![
+                "com.example.parallel.one".to_owned(),
+                "com.example.parallel.two".to_owned()
+            ]
+        );
+        assert_eq!(
+            cfg.disabled_builtin_meeting_apps,
+            vec!["discord".to_owned(), "welink".to_owned()]
+        );
+        assert_eq!(
+            cfg.custom_blacklist,
+            vec!["com.example.noise.one".to_owned()]
+        );
+        assert_eq!(
+            cfg.disabled_builtin_blacklist,
+            vec!["com.spotify.client".to_owned()]
+        );
+
+        // Live ConfigGet must also reflect all 6 sibling updates without error.
+        let cfg_resp = cli::try_send_control_request(&dir, &ControlRequest::ConfigGet)
+            .unwrap()
+            .unwrap();
+        assert!(cfg_resp.ok);
+        let snap = cfg_resp.config.unwrap();
+        assert_eq!(snap.meeting_whitelist, cfg.meeting_whitelist);
+        assert_eq!(
+            snap.disabled_builtin_meeting_apps,
+            cfg.disabled_builtin_meeting_apps
+        );
+
+        handle.shutdown_and_join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

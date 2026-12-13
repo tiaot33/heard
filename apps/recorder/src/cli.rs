@@ -3,8 +3,9 @@ use crate::chunker::{
     recover_incomplete_sessions,
 };
 use crate::detect::rules::{
-    BlacklistConfig, DEFAULT_END_GRACE_PERIOD, DEFAULT_ENTERTAINMENT_BLACKLIST,
-    normalize_process_identifier,
+    BUILTIN_MEETING_APPS, BlacklistConfig, DEFAULT_END_GRACE_PERIOD,
+    DEFAULT_ENTERTAINMENT_BLACKLIST, DEFAULT_WHITELIST_TRIGGER_HOLD_SECS, DetectorConfig,
+    MAX_WHITELIST_TRIGGER_HOLD_SECS, builtin_meeting_app_keys, normalize_process_identifier,
 };
 use crate::meta::{default_data_dir, hex_encode_lower, write_atomic_file_with_mode};
 use crate::outbox::Outbox;
@@ -43,6 +44,9 @@ const CONFIG_FILE_NAME: &str = "config.json";
 const CONFIG_LOCK_FILE_NAME: &str = ".config.lock";
 const CONTROL_SOCKET_NAME: &str = "control.sock";
 pub const MAX_IPC_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Safe upper bound for serialized `ConfigGet` / `ConfigSet` IPC responses so combined
+/// whitelist + blacklist payloads leave comfortable headroom under `MAX_IPC_MESSAGE_BYTES`.
+pub const MAX_IPC_CONFIG_RESPONSE_BYTES: usize = 768 * 1024;
 pub const MAX_SERVER_URL_BYTES: usize = 2048;
 pub const MAX_BLACKLIST_ENTRY_BYTES: usize = 256;
 pub const MAX_CHUNK_SECS: u32 = 22_369;
@@ -71,6 +75,10 @@ fn default_end_grace_secs() -> f64 {
 
 fn default_chunk_secs() -> u32 {
     DEFAULT_CHUNK_SECS
+}
+
+fn default_whitelist_trigger_hold_secs() -> u64 {
+    DEFAULT_WHITELIST_TRIGGER_HOLD_SECS
 }
 
 fn is_false(v: &bool) -> bool {
@@ -209,7 +217,17 @@ pub struct RecorderConfig {
     #[serde(default = "default_true")]
     pub use_default_blacklist: bool,
     #[serde(default)]
+    pub disabled_builtin_blacklist: Vec<String>,
+    #[serde(default)]
     pub custom_blacklist: Vec<String>,
+    #[serde(default = "default_true")]
+    pub use_builtin_meeting_apps: bool,
+    #[serde(default)]
+    pub disabled_builtin_meeting_apps: Vec<String>,
+    #[serde(default)]
+    pub meeting_whitelist: Vec<String>,
+    #[serde(default = "default_whitelist_trigger_hold_secs")]
+    pub whitelist_trigger_hold_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -232,7 +250,21 @@ impl fmt::Debug for RecorderConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RecorderConfig")
             .field("use_default_blacklist", &self.use_default_blacklist)
+            .field(
+                "disabled_builtin_blacklist",
+                &self.disabled_builtin_blacklist,
+            )
             .field("custom_blacklist", &self.custom_blacklist)
+            .field("use_builtin_meeting_apps", &self.use_builtin_meeting_apps)
+            .field(
+                "disabled_builtin_meeting_apps",
+                &self.disabled_builtin_meeting_apps,
+            )
+            .field("meeting_whitelist", &self.meeting_whitelist)
+            .field(
+                "whitelist_trigger_hold_secs",
+                &self.whitelist_trigger_hold_secs,
+            )
             .field("server_url", &self.server_url)
             .field("auth_token", &self.auth_token.as_ref().map(|_| "[REDACTED]"))
             .field("retain_uploaded", &self.retain_uploaded)
@@ -249,7 +281,12 @@ impl Default for RecorderConfig {
     fn default() -> Self {
         Self {
             use_default_blacklist: true,
+            disabled_builtin_blacklist: Vec::new(),
             custom_blacklist: Vec::new(),
+            use_builtin_meeting_apps: true,
+            disabled_builtin_meeting_apps: Vec::new(),
+            meeting_whitelist: Vec::new(),
+            whitelist_trigger_hold_secs: DEFAULT_WHITELIST_TRIGGER_HOLD_SECS,
             server_url: None,
             auth_token: None,
             retain_uploaded: false,
@@ -265,7 +302,17 @@ impl Default for RecorderConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConfigSnapshot {
     pub use_default_blacklist: bool,
+    #[serde(default)]
+    pub disabled_builtin_blacklist: Vec<String>,
     pub custom_blacklist: Vec<String>,
+    #[serde(default = "default_true")]
+    pub use_builtin_meeting_apps: bool,
+    #[serde(default)]
+    pub disabled_builtin_meeting_apps: Vec<String>,
+    #[serde(default)]
+    pub meeting_whitelist: Vec<String>,
+    #[serde(default = "default_whitelist_trigger_hold_secs")]
+    pub whitelist_trigger_hold_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_url: Option<String>,
     pub auth_token_configured: bool,
@@ -299,6 +346,10 @@ pub struct ConfigPatch {
     pub chunk_secs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_codec: Option<AudioCodec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_builtin_meeting_apps: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whitelist_trigger_hold_secs: Option<u64>,
 }
 
 impl fmt::Debug for ConfigPatch {
@@ -314,6 +365,11 @@ impl fmt::Debug for ConfigPatch {
             .field("end_grace_secs", &self.end_grace_secs)
             .field("chunk_secs", &self.chunk_secs)
             .field("audio_codec", &self.audio_codec)
+            .field("use_builtin_meeting_apps", &self.use_builtin_meeting_apps)
+            .field(
+                "whitelist_trigger_hold_secs",
+                &self.whitelist_trigger_hold_secs,
+            )
             .finish()
     }
 }
@@ -330,6 +386,8 @@ impl ConfigPatch {
             && self.end_grace_secs.is_none()
             && self.chunk_secs.is_none()
             && self.audio_codec.is_none()
+            && self.use_builtin_meeting_apps.is_none()
+            && self.whitelist_trigger_hold_secs.is_none()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -365,6 +423,13 @@ impl ConfigPatch {
         }
         if let Some(end_grace_secs) = self.end_grace_secs {
             let _ = validate_end_grace_secs(end_grace_secs)?;
+        }
+        if let Some(hold_secs) = self.whitelist_trigger_hold_secs
+            && hold_secs > MAX_WHITELIST_TRIGGER_HOLD_SECS
+        {
+            bail!(
+                "whitelist_trigger_hold_secs must be <= {MAX_WHITELIST_TRIGGER_HOLD_SECS} (got {hold_secs})"
+            );
         }
         Ok(())
     }
@@ -534,6 +599,10 @@ pub struct BlacklistDelta {
     pub added_apps: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_apps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_builtin_added: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_builtin_removed: Vec<String>,
 }
 
 impl BlacklistDelta {
@@ -541,6 +610,32 @@ impl BlacklistDelta {
         self.use_default_blacklist.is_none()
             && self.added_apps.is_empty()
             && self.removed_apps.is_empty()
+            && self.disabled_builtin_added.is_empty()
+            && self.disabled_builtin_removed.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhitelistDelta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_builtin_meeting_apps: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_apps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_apps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_builtin_added: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_builtin_removed: Vec<String>,
+}
+
+impl WhitelistDelta {
+    pub fn is_empty(&self) -> bool {
+        self.use_builtin_meeting_apps.is_none()
+            && self.added_apps.is_empty()
+            && self.removed_apps.is_empty()
+            && self.disabled_builtin_added.is_empty()
+            && self.disabled_builtin_removed.is_empty()
     }
 }
 
@@ -573,6 +668,8 @@ pub fn credential_fingerprint(cfg: &RecorderConfig) -> String {
 pub struct SettingsSaveDelta {
     pub patch: ConfigPatch,
     pub blacklist: BlacklistDelta,
+    #[serde(default)]
+    pub whitelist: WhitelistDelta,
     /// Expected `credential_fingerprint` of disk `config.json` observed when the form was loaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_credential_fingerprint: Option<String>,
@@ -583,6 +680,7 @@ impl fmt::Debug for SettingsSaveDelta {
         f.debug_struct("SettingsSaveDelta")
             .field("patch", &self.patch)
             .field("blacklist", &self.blacklist)
+            .field("whitelist", &self.whitelist)
             .field(
                 "expected_credential_fingerprint",
                 &self.expected_credential_fingerprint,
@@ -593,7 +691,7 @@ impl fmt::Debug for SettingsSaveDelta {
 
 impl SettingsSaveDelta {
     pub fn is_empty(&self) -> bool {
-        self.patch.is_empty() && self.blacklist.is_empty()
+        self.patch.is_empty() && self.blacklist.is_empty() && self.whitelist.is_empty()
     }
 
     pub fn touches_credentials(&self) -> bool {
@@ -680,9 +778,24 @@ impl DaemonRuntimeConfig {
 
     pub fn sync_blacklist(&mut self, updated: &RecorderConfig) {
         self.persisted.use_default_blacklist = updated.use_default_blacklist;
+        self.persisted.disabled_builtin_blacklist = updated.disabled_builtin_blacklist.clone();
         self.persisted.custom_blacklist = updated.custom_blacklist.clone();
         self.effective.use_default_blacklist = updated.use_default_blacklist;
+        self.effective.disabled_builtin_blacklist = updated.disabled_builtin_blacklist.clone();
         self.effective.custom_blacklist = updated.custom_blacklist.clone();
+    }
+
+    pub fn sync_whitelist(&mut self, updated: &RecorderConfig) {
+        self.persisted.use_builtin_meeting_apps = updated.use_builtin_meeting_apps;
+        self.persisted.disabled_builtin_meeting_apps =
+            updated.disabled_builtin_meeting_apps.clone();
+        self.persisted.meeting_whitelist = updated.meeting_whitelist.clone();
+        self.persisted.whitelist_trigger_hold_secs = updated.whitelist_trigger_hold_secs;
+        self.effective.use_builtin_meeting_apps = updated.use_builtin_meeting_apps;
+        self.effective.disabled_builtin_meeting_apps =
+            updated.disabled_builtin_meeting_apps.clone();
+        self.effective.meeting_whitelist = updated.meeting_whitelist.clone();
+        self.effective.whitelist_trigger_hold_secs = updated.whitelist_trigger_hold_secs;
     }
 
     pub fn prepare_live_patch(
@@ -715,20 +828,38 @@ impl DaemonRuntimeConfig {
         next_effective.apply_patch(patch)?;
         let blacklist_changed = self.effective.use_default_blacklist
             != disk_cfg.use_default_blacklist
+            || self.effective.disabled_builtin_blacklist != disk_cfg.disabled_builtin_blacklist
             || self.effective.custom_blacklist != disk_cfg.custom_blacklist;
         next_effective.use_default_blacklist = disk_cfg.use_default_blacklist;
+        next_effective.disabled_builtin_blacklist = disk_cfg.disabled_builtin_blacklist.clone();
         next_effective.custom_blacklist = disk_cfg.custom_blacklist.clone();
+        next_effective.use_builtin_meeting_apps = disk_cfg.use_builtin_meeting_apps;
+        next_effective.disabled_builtin_meeting_apps =
+            disk_cfg.disabled_builtin_meeting_apps.clone();
+        next_effective.meeting_whitelist = disk_cfg.meeting_whitelist.clone();
+        next_effective.whitelist_trigger_hold_secs = disk_cfg.whitelist_trigger_hold_secs;
 
-        let response_snapshot = next_effective
-            .snapshot_with_blacklist_overrides(extra_exclude_apps, no_default_blacklist);
-        validate_config_ipc_bounds(&response_snapshot)?;
+        validate_combined_config_ipc_bounds(
+            &next_effective,
+            extra_exclude_apps,
+            no_default_blacklist,
+        )?;
+        validate_combined_config_ipc_bounds(&disk_cfg, extra_exclude_apps, no_default_blacklist)?;
+
+        let detector_rules_changed = self.effective.end_grace_secs.to_bits()
+            != next_effective.end_grace_secs.to_bits()
+            || self.effective.use_builtin_meeting_apps != next_effective.use_builtin_meeting_apps
+            || self.effective.disabled_builtin_meeting_apps
+                != next_effective.disabled_builtin_meeting_apps
+            || self.effective.meeting_whitelist != next_effective.meeting_whitelist
+            || self.effective.whitelist_trigger_hold_secs
+                != next_effective.whitelist_trigger_hold_secs;
 
         let effects = ConfigReloadEffects {
             uploader_changed: self.effective.server_url != next_effective.server_url
                 || self.effective.auth_token != next_effective.auth_token
                 || self.effective.retain_uploaded != next_effective.retain_uploaded,
-            detector_changed: self.effective.end_grace_secs.to_bits()
-                != next_effective.end_grace_secs.to_bits(),
+            detector_changed: detector_rules_changed || blacklist_changed,
             standby_changed: self.effective.auto_detect != next_effective.auto_detect
                 || self.effective.preroll_secs != next_effective.preroll_secs,
             blacklist_changed,
@@ -763,11 +894,18 @@ impl DaemonRuntimeConfig {
         no_default_blacklist: bool,
     ) -> Result<PreparedConfigReload> {
         delta.patch.validate()?;
-        for app in &delta.blacklist.added_apps {
+        for app in delta
+            .blacklist
+            .added_apps
+            .iter()
+            .chain(delta.blacklist.disabled_builtin_added.iter())
+            .chain(delta.whitelist.added_apps.iter())
+            .chain(delta.whitelist.disabled_builtin_added.iter())
+        {
             let norm = normalize_process_identifier(app);
             if norm.len() > MAX_BLACKLIST_ENTRY_BYTES {
                 bail!(
-                    "blacklist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+                    "app rule entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
                 );
             }
         }
@@ -820,48 +958,45 @@ impl DaemonRuntimeConfig {
         }
 
         disk_cfg.apply_patch(&delta.patch)?;
-
-        if let Some(use_def) = delta.blacklist.use_default_blacklist {
-            disk_cfg.use_default_blacklist = use_def;
-        }
-        if !delta.blacklist.added_apps.is_empty() || !delta.blacklist.removed_apps.is_empty() {
-            let mut set: BTreeSet<String> = disk_cfg.custom_blacklist.iter().cloned().collect();
-            for app in &delta.blacklist.removed_apps {
-                let norm = normalize_process_identifier(app);
-                set.remove(&norm);
-            }
-            for app in &delta.blacklist.added_apps {
-                let norm = normalize_process_identifier(app);
-                if !norm.is_empty() {
-                    set.insert(norm);
-                }
-            }
-            disk_cfg.custom_blacklist = set.into_iter().collect();
-        }
-        disk_cfg.normalize();
-        disk_cfg.validate()?;
+        disk_cfg.apply_blacklist_delta(&delta.blacklist)?;
+        disk_cfg.apply_whitelist_delta(&delta.whitelist)?;
 
         let mut next_effective = self.effective.clone();
         next_effective.apply_patch(&delta.patch)?;
         let blacklist_changed = self.effective.use_default_blacklist
             != disk_cfg.use_default_blacklist
+            || self.effective.disabled_builtin_blacklist != disk_cfg.disabled_builtin_blacklist
             || self.effective.custom_blacklist != disk_cfg.custom_blacklist;
         next_effective.use_default_blacklist = disk_cfg.use_default_blacklist;
+        next_effective.disabled_builtin_blacklist = disk_cfg.disabled_builtin_blacklist.clone();
         next_effective.custom_blacklist = disk_cfg.custom_blacklist.clone();
+        next_effective.use_builtin_meeting_apps = disk_cfg.use_builtin_meeting_apps;
+        next_effective.disabled_builtin_meeting_apps =
+            disk_cfg.disabled_builtin_meeting_apps.clone();
+        next_effective.meeting_whitelist = disk_cfg.meeting_whitelist.clone();
+        next_effective.whitelist_trigger_hold_secs = disk_cfg.whitelist_trigger_hold_secs;
 
-        let response_snapshot = next_effective
-            .snapshot_with_blacklist_overrides(extra_exclude_apps, no_default_blacklist);
-        validate_config_ipc_bounds(&response_snapshot)?;
-        let blacklist_snapshot =
-            disk_cfg.blacklist_snapshot_with_overrides(extra_exclude_apps, no_default_blacklist);
-        validate_blacklist_snapshot_ipc_bounds(&blacklist_snapshot)?;
+        validate_combined_config_ipc_bounds(
+            &next_effective,
+            extra_exclude_apps,
+            no_default_blacklist,
+        )?;
+        validate_combined_config_ipc_bounds(&disk_cfg, extra_exclude_apps, no_default_blacklist)?;
+
+        let detector_rules_changed = self.effective.end_grace_secs.to_bits()
+            != next_effective.end_grace_secs.to_bits()
+            || self.effective.use_builtin_meeting_apps != next_effective.use_builtin_meeting_apps
+            || self.effective.disabled_builtin_meeting_apps
+                != next_effective.disabled_builtin_meeting_apps
+            || self.effective.meeting_whitelist != next_effective.meeting_whitelist
+            || self.effective.whitelist_trigger_hold_secs
+                != next_effective.whitelist_trigger_hold_secs;
 
         let effects = ConfigReloadEffects {
             uploader_changed: self.effective.server_url != next_effective.server_url
                 || self.effective.auth_token != next_effective.auth_token
                 || self.effective.retain_uploaded != next_effective.retain_uploaded,
-            detector_changed: self.effective.end_grace_secs.to_bits()
-                != next_effective.end_grace_secs.to_bits(),
+            detector_changed: detector_rules_changed || blacklist_changed,
             standby_changed: self.effective.auto_detect != next_effective.auto_detect
                 || self.effective.preroll_secs != next_effective.preroll_secs,
             blacklist_changed,
@@ -945,18 +1080,30 @@ impl DaemonRuntimeConfig {
         let blacklist_snapshot =
             disk_cfg.blacklist_snapshot_with_overrides(extra_exclude_apps, no_default_blacklist);
         validate_blacklist_snapshot_ipc_bounds(&blacklist_snapshot)?;
+        validate_whitelist_snapshot_ipc_bounds(&disk_cfg.whitelist_snapshot())?;
+
+        let blacklist_changed = self.effective.use_default_blacklist
+            != next_effective.use_default_blacklist
+            || self.effective.disabled_builtin_blacklist
+                != next_effective.disabled_builtin_blacklist
+            || self.effective.custom_blacklist != next_effective.custom_blacklist;
+        let detector_rules_changed = self.effective.end_grace_secs.to_bits()
+            != next_effective.end_grace_secs.to_bits()
+            || self.effective.use_builtin_meeting_apps != next_effective.use_builtin_meeting_apps
+            || self.effective.disabled_builtin_meeting_apps
+                != next_effective.disabled_builtin_meeting_apps
+            || self.effective.meeting_whitelist != next_effective.meeting_whitelist
+            || self.effective.whitelist_trigger_hold_secs
+                != next_effective.whitelist_trigger_hold_secs;
 
         let effects = ConfigReloadEffects {
             uploader_changed: self.effective.server_url != next_effective.server_url
                 || self.effective.auth_token != next_effective.auth_token
                 || self.effective.retain_uploaded != next_effective.retain_uploaded,
-            detector_changed: self.effective.end_grace_secs.to_bits()
-                != next_effective.end_grace_secs.to_bits(),
+            detector_changed: detector_rules_changed || blacklist_changed,
             standby_changed: self.effective.auto_detect != next_effective.auto_detect
                 || self.effective.preroll_secs != next_effective.preroll_secs,
-            blacklist_changed: self.effective.use_default_blacklist
-                != next_effective.use_default_blacklist
-                || self.effective.custom_blacklist != next_effective.custom_blacklist,
+            blacklist_changed,
         };
 
         Ok(PreparedConfigReload {
@@ -978,6 +1125,70 @@ impl DaemonRuntimeConfig {
         self.auth_token_override_active = prepared.next_auth_token_override;
         prepared.effects
     }
+}
+
+fn apply_set_delta(target: &mut Vec<String>, added: &[String], removed: &[String]) {
+    if added.is_empty() && removed.is_empty() {
+        return;
+    }
+    let mut set: BTreeSet<String> = target.iter().cloned().collect();
+    for app in removed {
+        let norm = normalize_process_identifier(app);
+        set.remove(&norm);
+    }
+    for app in added {
+        let norm = normalize_process_identifier(app);
+        if !norm.is_empty() {
+            set.insert(norm);
+        }
+    }
+    *target = set.into_iter().collect();
+}
+
+fn normalize_identifier_list(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .map(|id| normalize_process_identifier(id))
+        .filter(|id| !id.is_empty())
+        .collect::<BTreeSet<String>>()
+        .into_iter()
+        .collect()
+}
+
+pub fn validate_builtin_meeting_keys(keys: &[String]) -> Result<Vec<String>> {
+    let mut out = BTreeSet::new();
+    for raw in keys {
+        let norm = normalize_process_identifier(raw);
+        if norm.is_empty() {
+            bail!("built-in meeting app key cannot be empty");
+        }
+        if !BUILTIN_MEETING_APPS.iter().any(|spec| spec.key == norm) {
+            let valid: Vec<&str> = BUILTIN_MEETING_APPS.iter().map(|s| s.key).collect();
+            bail!(
+                "unknown built-in meeting app key '{raw}'; valid keys are: {}",
+                valid.join(", ")
+            );
+        }
+        out.insert(norm);
+    }
+    Ok(out.into_iter().collect())
+}
+
+pub fn validate_builtin_blacklist_keys(keys: &[String]) -> Result<Vec<String>> {
+    let mut out = BTreeSet::new();
+    for raw in keys {
+        let norm = normalize_process_identifier(raw);
+        if norm.is_empty() {
+            bail!("built-in exclusion app identifier cannot be empty");
+        }
+        if !DEFAULT_ENTERTAINMENT_BLACKLIST.contains(&norm.as_str()) {
+            bail!(
+                "unknown built-in exclusion app identifier '{raw}'; run `heard-recorder blacklist get` to inspect built-in entries"
+            );
+        }
+        out.insert(norm);
+    }
+    Ok(out.into_iter().collect())
 }
 
 impl RecorderConfig {
@@ -1030,6 +1241,12 @@ impl RecorderConfig {
             );
         }
         let _ = validate_end_grace_secs(self.end_grace_secs)?;
+        if self.whitelist_trigger_hold_secs > MAX_WHITELIST_TRIGGER_HOLD_SECS {
+            bail!(
+                "whitelist_trigger_hold_secs must be <= {MAX_WHITELIST_TRIGGER_HOLD_SECS} (got {})",
+                self.whitelist_trigger_hold_secs
+            );
+        }
         if let Some(ref url) = self.server_url {
             validate_server_url(url)?;
         }
@@ -1040,17 +1257,37 @@ impl RecorderConfig {
                 );
             }
         }
+        for app in &self.disabled_builtin_blacklist {
+            if app.len() > MAX_BLACKLIST_ENTRY_BYTES {
+                bail!(
+                    "disabled_builtin_blacklist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+                );
+            }
+        }
+        for app in &self.meeting_whitelist {
+            if app.len() > MAX_BLACKLIST_ENTRY_BYTES {
+                bail!(
+                    "meeting_whitelist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+                );
+            }
+        }
+        for app in &self.disabled_builtin_meeting_apps {
+            if app.len() > MAX_BLACKLIST_ENTRY_BYTES {
+                bail!(
+                    "disabled_builtin_meeting_apps entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+                );
+            }
+        }
         Ok(())
     }
 
     pub fn normalize(&mut self) {
-        let cleaned: BTreeSet<String> = self
-            .custom_blacklist
-            .iter()
-            .map(|id| normalize_process_identifier(id))
-            .filter(|id| !id.is_empty())
-            .collect();
-        self.custom_blacklist = cleaned.into_iter().collect();
+        self.custom_blacklist = normalize_identifier_list(&self.custom_blacklist);
+        self.disabled_builtin_blacklist =
+            normalize_identifier_list(&self.disabled_builtin_blacklist);
+        self.meeting_whitelist = normalize_identifier_list(&self.meeting_whitelist);
+        self.disabled_builtin_meeting_apps =
+            normalize_identifier_list(&self.disabled_builtin_meeting_apps);
         if let Some(ref url) = self.server_url {
             let trimmed = url.trim();
             if trimmed.is_empty() {
@@ -1119,6 +1356,74 @@ impl RecorderConfig {
         if let Some(audio_codec) = patch.audio_codec {
             candidate.audio_codec = audio_codec;
         }
+        if let Some(use_builtin_meeting_apps) = patch.use_builtin_meeting_apps {
+            candidate.use_builtin_meeting_apps = use_builtin_meeting_apps;
+        }
+        if let Some(whitelist_trigger_hold_secs) = patch.whitelist_trigger_hold_secs {
+            candidate.whitelist_trigger_hold_secs = whitelist_trigger_hold_secs;
+        }
+        candidate.normalize();
+        candidate.validate()?;
+        *self = candidate;
+        Ok(())
+    }
+
+    pub fn apply_blacklist_delta(&mut self, delta: &BlacklistDelta) -> Result<()> {
+        let disabled_added = validate_builtin_blacklist_keys(&delta.disabled_builtin_added)?;
+        let disabled_removed = validate_builtin_blacklist_keys(&delta.disabled_builtin_removed)?;
+        for app in &delta.added_apps {
+            let norm = normalize_process_identifier(app);
+            if norm.len() > MAX_BLACKLIST_ENTRY_BYTES {
+                bail!(
+                    "custom_blacklist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+                );
+            }
+        }
+        let mut candidate = self.clone();
+        if let Some(use_def) = delta.use_default_blacklist {
+            candidate.use_default_blacklist = use_def;
+        }
+        apply_set_delta(
+            &mut candidate.custom_blacklist,
+            &delta.added_apps,
+            &delta.removed_apps,
+        );
+        apply_set_delta(
+            &mut candidate.disabled_builtin_blacklist,
+            &disabled_added,
+            &disabled_removed,
+        );
+        candidate.normalize();
+        candidate.validate()?;
+        *self = candidate;
+        Ok(())
+    }
+
+    pub fn apply_whitelist_delta(&mut self, delta: &WhitelistDelta) -> Result<()> {
+        let disabled_added = validate_builtin_meeting_keys(&delta.disabled_builtin_added)?;
+        let disabled_removed = validate_builtin_meeting_keys(&delta.disabled_builtin_removed)?;
+        for app in &delta.added_apps {
+            let norm = normalize_process_identifier(app);
+            if norm.len() > MAX_BLACKLIST_ENTRY_BYTES {
+                bail!(
+                    "meeting_whitelist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+                );
+            }
+        }
+        let mut candidate = self.clone();
+        if let Some(use_builtin) = delta.use_builtin_meeting_apps {
+            candidate.use_builtin_meeting_apps = use_builtin;
+        }
+        apply_set_delta(
+            &mut candidate.meeting_whitelist,
+            &delta.added_apps,
+            &delta.removed_apps,
+        );
+        apply_set_delta(
+            &mut candidate.disabled_builtin_meeting_apps,
+            &disabled_added,
+            &disabled_removed,
+        );
         candidate.normalize();
         candidate.validate()?;
         *self = candidate;
@@ -1143,7 +1448,12 @@ impl RecorderConfig {
         }
         ConfigSnapshot {
             use_default_blacklist: self.use_default_blacklist && !no_default_blacklist,
+            disabled_builtin_blacklist: self.disabled_builtin_blacklist.clone(),
             custom_blacklist: custom.into_iter().collect(),
+            use_builtin_meeting_apps: self.use_builtin_meeting_apps,
+            disabled_builtin_meeting_apps: self.disabled_builtin_meeting_apps.clone(),
+            meeting_whitelist: self.meeting_whitelist.clone(),
+            whitelist_trigger_hold_secs: self.whitelist_trigger_hold_secs,
             server_url: self.server_url.clone(),
             auth_token_configured: self
                 .auth_token
@@ -1169,7 +1479,32 @@ impl RecorderConfig {
             .iter()
             .chain(extra_apps.iter())
             .cloned();
-        BlacklistConfig::new(include_defaults, combined)
+        BlacklistConfig::with_disabled_builtins(
+            include_defaults,
+            self.disabled_builtin_blacklist.iter().cloned(),
+            combined,
+        )
+    }
+
+    pub fn to_detector_config(
+        &self,
+        end_grace_period: Duration,
+        blacklist: &BlacklistConfig,
+    ) -> DetectorConfig {
+        DetectorConfig {
+            end_grace_period,
+            whitelist_trigger_hold: Duration::from_secs(self.whitelist_trigger_hold_secs),
+            use_builtin_meeting_apps: self.use_builtin_meeting_apps,
+            disabled_builtin_meeting_apps: self
+                .disabled_builtin_meeting_apps
+                .iter()
+                .map(|k| normalize_process_identifier(k))
+                .filter(|k| !k.is_empty())
+                .collect(),
+            custom_meeting_whitelist: self.meeting_whitelist.clone(),
+            excluded_blacklist: blacklist.clone(),
+            ..DetectorConfig::default()
+        }
     }
 
     pub fn blacklist_snapshot(&self) -> BlacklistSnapshot {
@@ -1185,10 +1520,20 @@ impl RecorderConfig {
             .iter()
             .map(|s| (*s).to_owned())
             .collect();
+        let disabled_set: BTreeSet<String> = self
+            .disabled_builtin_blacklist
+            .iter()
+            .map(|s| normalize_process_identifier(s))
+            .filter(|s| !s.is_empty())
+            .collect();
         let effective_use_defaults = self.use_default_blacklist && !no_default_blacklist;
         let mut effective: BTreeSet<String> = BTreeSet::new();
         if effective_use_defaults {
-            effective.extend(default_apps.iter().cloned());
+            for app in &default_apps {
+                if !disabled_set.contains(app) {
+                    effective.insert(app.clone());
+                }
+            }
         }
         effective.extend(self.custom_blacklist.iter().cloned());
         for app in extra_apps {
@@ -1199,9 +1544,37 @@ impl RecorderConfig {
         }
         BlacklistSnapshot {
             use_default_blacklist: effective_use_defaults,
+            disabled_builtin_apps: disabled_set.into_iter().collect(),
             custom_apps: self.custom_blacklist.clone(),
             default_apps,
             effective_apps: effective.into_iter().collect(),
+        }
+    }
+
+    pub fn whitelist_snapshot(&self) -> WhitelistSnapshot {
+        let builtin_apps = builtin_meeting_app_keys();
+        let disabled_set: BTreeSet<String> = self
+            .disabled_builtin_meeting_apps
+            .iter()
+            .map(|s| normalize_process_identifier(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let effective_builtin_apps = if self.use_builtin_meeting_apps {
+            BUILTIN_MEETING_APPS
+                .iter()
+                .filter(|spec| !disabled_set.contains(spec.key))
+                .map(|spec| spec.key.to_owned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        WhitelistSnapshot {
+            use_builtin_meeting_apps: self.use_builtin_meeting_apps,
+            whitelist_trigger_hold_secs: self.whitelist_trigger_hold_secs,
+            custom_apps: self.meeting_whitelist.clone(),
+            builtin_apps,
+            disabled_builtin_apps: disabled_set.into_iter().collect(),
+            effective_builtin_apps,
         }
     }
 }
@@ -1251,9 +1624,23 @@ pub fn control_endpoint_display(data_dir: &Path) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlacklistSnapshot {
     pub use_default_blacklist: bool,
+    #[serde(default)]
+    pub disabled_builtin_apps: Vec<String>,
     pub custom_apps: Vec<String>,
     pub default_apps: Vec<String>,
     pub effective_apps: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhitelistSnapshot {
+    pub use_builtin_meeting_apps: bool,
+    #[serde(default = "default_whitelist_trigger_hold_secs")]
+    pub whitelist_trigger_hold_secs: u64,
+    pub custom_apps: Vec<String>,
+    pub builtin_apps: Vec<String>,
+    #[serde(default)]
+    pub disabled_builtin_apps: Vec<String>,
+    pub effective_builtin_apps: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1282,7 +1669,21 @@ pub enum ControlRequest {
         apps: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         use_default_blacklist: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disabled_builtin_apps: Option<Vec<String>>,
     },
+    BlacklistPatch(BlacklistDelta),
+    WhitelistGet,
+    WhitelistSet {
+        apps: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        use_builtin_meeting_apps: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disabled_builtin_apps: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        whitelist_trigger_hold_secs: Option<u64>,
+    },
+    WhitelistPatch(WhitelistDelta),
     ConfigGet,
     ConfigSet(ConfigPatch),
 }
@@ -1293,6 +1694,9 @@ pub fn is_mutating_control_request(req: &ControlRequest) -> bool {
         ControlRequest::Start { .. }
             | ControlRequest::ConfigSet(_)
             | ControlRequest::BlacklistSet { .. }
+            | ControlRequest::BlacklistPatch(_)
+            | ControlRequest::WhitelistSet { .. }
+            | ControlRequest::WhitelistPatch(_)
     )
 }
 
@@ -1305,6 +1709,8 @@ pub struct ControlResponse {
     pub status: Option<RecorderStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blacklist: Option<BlacklistSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whitelist: Option<WhitelistSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<ConfigSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1320,6 +1726,7 @@ impl ControlResponse {
             error: Some(message.into()),
             status: None,
             blacklist: None,
+            whitelist: None,
             config: None,
             session_client_id: None,
             message: None,
@@ -2710,6 +3117,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: BlacklistAction,
     },
+    /// View or modify persisted meeting auto-detection whitelist.
+    Whitelist {
+        #[command(subcommand)]
+        action: WhitelistAction,
+    },
     /// View or modify persisted (or live daemon) recorder configuration.
     Config {
         #[command(subcommand)]
@@ -2794,6 +3206,12 @@ pub enum ConfigAction {
         /// Output audio codec for sealed sessions.
         #[arg(long, value_enum)]
         audio_codec: Option<AudioCodec>,
+        /// Enable or disable built-in meeting app auto-detection rules.
+        #[arg(long)]
+        use_builtin_meeting_apps: Option<bool>,
+        /// Hold duration in seconds before a custom whitelisted app triggers auto-recording (0..=60).
+        #[arg(long)]
+        whitelist_hold_secs: Option<u64>,
     },
 }
 
@@ -2821,6 +3239,62 @@ pub enum BlacklistAction {
     /// Remove one or more bundle IDs from the custom exclusion blacklist.
     Remove {
         /// Bundle IDs to remove.
+        #[arg(required = true)]
+        apps: Vec<String>,
+    },
+    /// Disable one or more built-in entertainment blacklist entries individually.
+    DisableBuiltin {
+        /// Built-in identifiers to disable (e.g. com.spotify.client).
+        #[arg(required = true)]
+        apps: Vec<String>,
+    },
+    /// Re-enable one or more previously disabled built-in blacklist entries.
+    EnableBuiltin {
+        /// Built-in identifiers to re-enable.
+        #[arg(required = true)]
+        apps: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WhitelistAction {
+    /// Print current persisted (or live daemon) meeting auto-detection whitelist.
+    Get,
+    /// Replace custom meeting whitelist identifiers with the provided list.
+    Set {
+        /// Bundle IDs or executable names to treat as meeting apps (pass none to clear custom list).
+        apps: Vec<String>,
+        /// Disable built-in meeting app auto-detection rules.
+        #[arg(long, default_value_t = false)]
+        no_builtin_meeting_apps: bool,
+        /// Re-enable built-in meeting app auto-detection rules.
+        #[arg(long, default_value_t = false)]
+        use_builtin_meeting_apps: bool,
+        /// Optional trigger hold duration in seconds for custom whitelisted apps (0..=60).
+        #[arg(long)]
+        hold_secs: Option<u64>,
+    },
+    /// Add one or more bundle IDs or executable names to the custom meeting whitelist.
+    Add {
+        /// Identifiers to add.
+        #[arg(required = true)]
+        apps: Vec<String>,
+    },
+    /// Remove one or more identifiers from the custom meeting whitelist.
+    Remove {
+        /// Identifiers to remove.
+        #[arg(required = true)]
+        apps: Vec<String>,
+    },
+    /// Disable one or more built-in meeting app families individually (e.g. discord, wechat, browser).
+    DisableBuiltin {
+        /// Built-in family keys to disable.
+        #[arg(required = true)]
+        apps: Vec<String>,
+    },
+    /// Re-enable one or more previously disabled built-in meeting app families.
+    EnableBuiltin {
+        /// Built-in family keys to re-enable.
         #[arg(required = true)]
         apps: Vec<String>,
     },
@@ -3075,18 +3549,34 @@ pub fn validate_config_ipc_bounds(snapshot: &ConfigSnapshot) -> Result<()> {
         error: None,
         status: None,
         blacklist: None,
+        whitelist: None,
         config: Some(snapshot.clone()),
         session_client_id: None,
         message: Some("config updated".to_owned()),
     };
     let resp_bytes = serde_json::to_vec(&snapshot_resp)
         .context("failed to serialize config snapshot size check")?;
-    if resp_bytes.len() >= MAX_IPC_MESSAGE_BYTES {
+    if resp_bytes.len() >= MAX_IPC_CONFIG_RESPONSE_BYTES {
         bail!(
-            "config IPC response size ({} bytes) exceeds maximum allowed size ({MAX_IPC_MESSAGE_BYTES} bytes); configuration unchanged",
+            "config IPC response size ({} bytes) exceeds maximum allowed size ({MAX_IPC_CONFIG_RESPONSE_BYTES} bytes); configuration unchanged",
             resp_bytes.len() + 1
         );
     }
+    Ok(())
+}
+
+pub fn validate_combined_config_ipc_bounds(
+    cfg: &RecorderConfig,
+    extra_exclude_apps: &[String],
+    no_default_blacklist: bool,
+) -> Result<()> {
+    validate_config_ipc_bounds(
+        &cfg.snapshot_with_blacklist_overrides(extra_exclude_apps, no_default_blacklist),
+    )?;
+    validate_blacklist_snapshot_ipc_bounds(
+        &cfg.blacklist_snapshot_with_overrides(extra_exclude_apps, no_default_blacklist),
+    )?;
+    validate_whitelist_snapshot_ipc_bounds(&cfg.whitelist_snapshot())?;
     Ok(())
 }
 
@@ -3096,6 +3586,7 @@ pub fn validate_blacklist_snapshot_ipc_bounds(snapshot: &BlacklistSnapshot) -> R
         error: None,
         status: None,
         blacklist: Some(snapshot.clone()),
+        whitelist: None,
         config: None,
         session_client_id: None,
         message: Some("blacklist updated".to_owned()),
@@ -3111,29 +3602,50 @@ pub fn validate_blacklist_snapshot_ipc_bounds(snapshot: &BlacklistSnapshot) -> R
     Ok(())
 }
 
-fn validate_blacklist_ipc_bounds(cfg: &RecorderConfig, req: &ControlRequest) -> Result<()> {
-    let req_bytes = serde_json::to_vec(req).context("failed to serialize blacklist IPC request")?;
+pub fn validate_whitelist_snapshot_ipc_bounds(snapshot: &WhitelistSnapshot) -> Result<()> {
+    let snapshot_resp = ControlResponse {
+        ok: true,
+        error: None,
+        status: None,
+        blacklist: None,
+        whitelist: Some(snapshot.clone()),
+        config: None,
+        session_client_id: None,
+        message: Some("whitelist updated".to_owned()),
+    };
+    let resp_bytes = serde_json::to_vec(&snapshot_resp)
+        .context("failed to serialize whitelist snapshot size check")?;
+    if resp_bytes.len() >= MAX_IPC_MESSAGE_BYTES {
+        bail!(
+            "whitelist IPC response size ({} bytes) exceeds maximum allowed size ({MAX_IPC_MESSAGE_BYTES} bytes); configuration unchanged",
+            resp_bytes.len() + 1
+        );
+    }
+    Ok(())
+}
+
+fn validate_ipc_request_bounds(req: &ControlRequest, label: &str) -> Result<()> {
+    let req_bytes = serde_json::to_vec(req)
+        .with_context(|| format!("failed to serialize {label} IPC request"))?;
     if req_bytes.len() >= MAX_IPC_MESSAGE_BYTES {
         bail!(
-            "blacklist IPC request size ({} bytes) exceeds maximum allowed size ({MAX_IPC_MESSAGE_BYTES} bytes); configuration unchanged",
+            "{label} IPC request size ({} bytes) exceeds maximum allowed size ({MAX_IPC_MESSAGE_BYTES} bytes); configuration unchanged",
             req_bytes.len() + 1
         );
     }
-    validate_blacklist_snapshot_ipc_bounds(&cfg.blacklist_snapshot())
+    Ok(())
 }
 
-fn apply_blacklist_mutation_locked<F>(
+fn apply_blacklist_request_locked<F>(
     data_dir: &Path,
-    mut build_mutation: F,
+    req: ControlRequest,
+    mut apply_offline: F,
 ) -> Result<BlacklistSnapshot>
 where
-    F: FnMut(&mut RecorderConfig) -> Result<ControlRequest>,
+    F: FnMut(&mut RecorderConfig) -> Result<()>,
 {
+    validate_ipc_request_bounds(&req, "blacklist")?;
     for _ in 0..OFFLINE_IPC_RETRY_ATTEMPTS {
-        let mut cfg = RecorderConfig::load(data_dir)?;
-        let req = build_mutation(&mut cfg)?;
-        validate_blacklist_ipc_bounds(&cfg, &req)?;
-
         if let Some(resp) = try_send_control_request(data_dir, &req)? {
             if !resp.ok {
                 bail!(
@@ -3153,8 +3665,10 @@ where
             continue;
         }
         let mut latest = RecorderConfig::load(data_dir)?;
-        let latest_req = build_mutation(&mut latest)?;
-        validate_blacklist_ipc_bounds(&latest, &latest_req)?;
+        apply_offline(&mut latest)?;
+        latest.normalize();
+        latest.validate()?;
+        validate_combined_config_ipc_bounds(&latest, &[], false)?;
         latest.save(data_dir)?;
         return Ok(latest.blacklist_snapshot());
     }
@@ -3190,47 +3704,87 @@ pub fn apply_blacklist_action(
             if no_default_blacklist && use_default_blacklist {
                 bail!("cannot pass both --no-default-blacklist and --use-default-blacklist");
             }
-            apply_blacklist_mutation_locked(data_dir, |cfg| {
-                cfg.custom_blacklist = apps.clone();
-                let use_defaults_opt = if no_default_blacklist {
-                    cfg.use_default_blacklist = false;
-                    Some(false)
-                } else if use_default_blacklist {
-                    cfg.use_default_blacklist = true;
-                    Some(true)
-                } else {
-                    None
-                };
-                cfg.normalize();
-                Ok(ControlRequest::BlacklistSet {
-                    apps: cfg.custom_blacklist.clone(),
-                    use_default_blacklist: use_defaults_opt,
-                })
+            let normalized_apps = normalize_identifier_list(&apps);
+            for app in &normalized_apps {
+                if app.len() > MAX_BLACKLIST_ENTRY_BYTES {
+                    bail!(
+                        "custom_blacklist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+                    );
+                }
+            }
+            let use_defaults_opt = if no_default_blacklist {
+                Some(false)
+            } else if use_default_blacklist {
+                Some(true)
+            } else {
+                None
+            };
+            let req = ControlRequest::BlacklistSet {
+                apps: normalized_apps.clone(),
+                use_default_blacklist: use_defaults_opt,
+                disabled_builtin_apps: None,
+            };
+            apply_blacklist_request_locked(data_dir, req, |cfg| {
+                cfg.custom_blacklist = normalized_apps.clone();
+                if let Some(use_def) = use_defaults_opt {
+                    cfg.use_default_blacklist = use_def;
+                }
+                Ok(())
             })
         }
-        BlacklistAction::Add { apps } => apply_blacklist_mutation_locked(data_dir, |cfg| {
-            cfg.custom_blacklist.extend(apps.iter().cloned());
-            cfg.normalize();
-            Ok(ControlRequest::BlacklistSet {
-                apps: cfg.custom_blacklist.clone(),
-                use_default_blacklist: None,
-            })
-        }),
+        BlacklistAction::Add { apps } => {
+            let normalized_apps = normalize_identifier_list(&apps);
+            for app in &normalized_apps {
+                if app.len() > MAX_BLACKLIST_ENTRY_BYTES {
+                    bail!(
+                        "custom_blacklist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+                    );
+                }
+            }
+            let delta = BlacklistDelta {
+                added_apps: normalized_apps,
+                ..BlacklistDelta::default()
+            };
+            apply_blacklist_request_locked(
+                data_dir,
+                ControlRequest::BlacklistPatch(delta.clone()),
+                |cfg| cfg.apply_blacklist_delta(&delta),
+            )
+        }
         BlacklistAction::Remove { apps } => {
-            let remove_set: BTreeSet<String> = apps
-                .into_iter()
-                .map(|a| normalize_process_identifier(&a))
-                .filter(|a| !a.is_empty())
-                .collect();
-            apply_blacklist_mutation_locked(data_dir, |cfg| {
-                cfg.custom_blacklist
-                    .retain(|existing| !remove_set.contains(&normalize_process_identifier(existing)));
-                cfg.normalize();
-                Ok(ControlRequest::BlacklistSet {
-                    apps: cfg.custom_blacklist.clone(),
-                    use_default_blacklist: None,
-                })
-            })
+            let delta = BlacklistDelta {
+                removed_apps: normalize_identifier_list(&apps),
+                ..BlacklistDelta::default()
+            };
+            apply_blacklist_request_locked(
+                data_dir,
+                ControlRequest::BlacklistPatch(delta.clone()),
+                |cfg| cfg.apply_blacklist_delta(&delta),
+            )
+        }
+        BlacklistAction::DisableBuiltin { apps } => {
+            let validated = validate_builtin_blacklist_keys(&apps)?;
+            let delta = BlacklistDelta {
+                disabled_builtin_added: validated,
+                ..BlacklistDelta::default()
+            };
+            apply_blacklist_request_locked(
+                data_dir,
+                ControlRequest::BlacklistPatch(delta.clone()),
+                |cfg| cfg.apply_blacklist_delta(&delta),
+            )
+        }
+        BlacklistAction::EnableBuiltin { apps } => {
+            let validated = validate_builtin_blacklist_keys(&apps)?;
+            let delta = BlacklistDelta {
+                disabled_builtin_removed: validated,
+                ..BlacklistDelta::default()
+            };
+            apply_blacklist_request_locked(
+                data_dir,
+                ControlRequest::BlacklistPatch(delta.clone()),
+                |cfg| cfg.apply_blacklist_delta(&delta),
+            )
         }
     }
 }
@@ -3241,12 +3795,223 @@ pub fn cmd_blacklist(runtime: &ResolvedRuntimeArgs, action: BlacklistAction) -> 
         println!("{}", serde_json::to_string_pretty(&snapshot)?);
     } else {
         println!("use_default_blacklist: {}", snapshot.use_default_blacklist);
+        if !snapshot.disabled_builtin_apps.is_empty() {
+            println!(
+                "disabled_builtin_apps ({}):",
+                snapshot.disabled_builtin_apps.len()
+            );
+            for app in &snapshot.disabled_builtin_apps {
+                println!("  - {app}");
+            }
+        }
         println!("custom_apps ({}):", snapshot.custom_apps.len());
         for app in &snapshot.custom_apps {
             println!("  - {app}");
         }
         println!("effective_apps ({}):", snapshot.effective_apps.len());
         for app in &snapshot.effective_apps {
+            println!("  - {app}");
+        }
+    }
+    Ok(())
+}
+
+fn apply_whitelist_request_locked<F>(
+    data_dir: &Path,
+    req: ControlRequest,
+    mut apply_offline: F,
+) -> Result<WhitelistSnapshot>
+where
+    F: FnMut(&mut RecorderConfig) -> Result<()>,
+{
+    validate_ipc_request_bounds(&req, "whitelist")?;
+    for _ in 0..OFFLINE_IPC_RETRY_ATTEMPTS {
+        if let Some(resp) = try_send_control_request(data_dir, &req)? {
+            if !resp.ok {
+                bail!(
+                    "{}",
+                    resp.error
+                        .unwrap_or_else(|| "daemon whitelist update failed".to_owned())
+                );
+            }
+            if let Some(snapshot) = resp.whitelist {
+                return Ok(snapshot);
+            }
+        }
+
+        let lock = ConfigDirLock::acquire(data_dir)?;
+        if is_control_server_listening(data_dir) {
+            drop(lock);
+            continue;
+        }
+        let mut latest = RecorderConfig::load(data_dir)?;
+        apply_offline(&mut latest)?;
+        latest.normalize();
+        latest.validate()?;
+        validate_combined_config_ipc_bounds(&latest, &[], false)?;
+        latest.save(data_dir)?;
+        return Ok(latest.whitelist_snapshot());
+    }
+    bail!("failed to update whitelist: daemon state changed concurrently; retry")
+}
+
+pub fn apply_whitelist_action(
+    data_dir: &Path,
+    action: WhitelistAction,
+) -> Result<WhitelistSnapshot> {
+    match action {
+        WhitelistAction::Get => {
+            if let Some(resp) = try_send_control_request(data_dir, &ControlRequest::WhitelistGet)? {
+                if !resp.ok {
+                    bail!(
+                        "{}",
+                        resp.error
+                            .unwrap_or_else(|| "daemon whitelist get failed".to_owned())
+                    );
+                }
+                if let Some(snapshot) = resp.whitelist {
+                    return Ok(snapshot);
+                }
+            }
+            let cfg = RecorderConfig::load(data_dir)?;
+            Ok(cfg.whitelist_snapshot())
+        }
+        WhitelistAction::Set {
+            apps,
+            no_builtin_meeting_apps,
+            use_builtin_meeting_apps,
+            hold_secs,
+        } => {
+            if no_builtin_meeting_apps && use_builtin_meeting_apps {
+                bail!("cannot pass both --no-builtin-meeting-apps and --use-builtin-meeting-apps");
+            }
+            let normalized_apps = normalize_identifier_list(&apps);
+            for app in &normalized_apps {
+                if app.len() > MAX_BLACKLIST_ENTRY_BYTES {
+                    bail!(
+                        "meeting_whitelist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+                    );
+                }
+            }
+            if let Some(hold) = hold_secs
+                && hold > MAX_WHITELIST_TRIGGER_HOLD_SECS
+            {
+                bail!(
+                    "whitelist_trigger_hold_secs must be <= {MAX_WHITELIST_TRIGGER_HOLD_SECS} (got {hold})"
+                );
+            }
+            let use_builtin_opt = if no_builtin_meeting_apps {
+                Some(false)
+            } else if use_builtin_meeting_apps {
+                Some(true)
+            } else {
+                None
+            };
+            let req = ControlRequest::WhitelistSet {
+                apps: normalized_apps.clone(),
+                use_builtin_meeting_apps: use_builtin_opt,
+                disabled_builtin_apps: None,
+                whitelist_trigger_hold_secs: hold_secs,
+            };
+            apply_whitelist_request_locked(data_dir, req, |cfg| {
+                cfg.meeting_whitelist = normalized_apps.clone();
+                if let Some(use_builtin) = use_builtin_opt {
+                    cfg.use_builtin_meeting_apps = use_builtin;
+                }
+                if let Some(hold) = hold_secs {
+                    cfg.whitelist_trigger_hold_secs = hold;
+                }
+                Ok(())
+            })
+        }
+        WhitelistAction::Add { apps } => {
+            let normalized_apps = normalize_identifier_list(&apps);
+            for app in &normalized_apps {
+                if app.len() > MAX_BLACKLIST_ENTRY_BYTES {
+                    bail!(
+                        "meeting_whitelist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+                    );
+                }
+            }
+            let delta = WhitelistDelta {
+                added_apps: normalized_apps,
+                ..WhitelistDelta::default()
+            };
+            apply_whitelist_request_locked(
+                data_dir,
+                ControlRequest::WhitelistPatch(delta.clone()),
+                |cfg| cfg.apply_whitelist_delta(&delta),
+            )
+        }
+        WhitelistAction::Remove { apps } => {
+            let delta = WhitelistDelta {
+                removed_apps: normalize_identifier_list(&apps),
+                ..WhitelistDelta::default()
+            };
+            apply_whitelist_request_locked(
+                data_dir,
+                ControlRequest::WhitelistPatch(delta.clone()),
+                |cfg| cfg.apply_whitelist_delta(&delta),
+            )
+        }
+        WhitelistAction::DisableBuiltin { apps } => {
+            let validated = validate_builtin_meeting_keys(&apps)?;
+            let delta = WhitelistDelta {
+                disabled_builtin_added: validated,
+                ..WhitelistDelta::default()
+            };
+            apply_whitelist_request_locked(
+                data_dir,
+                ControlRequest::WhitelistPatch(delta.clone()),
+                |cfg| cfg.apply_whitelist_delta(&delta),
+            )
+        }
+        WhitelistAction::EnableBuiltin { apps } => {
+            let validated = validate_builtin_meeting_keys(&apps)?;
+            let delta = WhitelistDelta {
+                disabled_builtin_removed: validated,
+                ..WhitelistDelta::default()
+            };
+            apply_whitelist_request_locked(
+                data_dir,
+                ControlRequest::WhitelistPatch(delta.clone()),
+                |cfg| cfg.apply_whitelist_delta(&delta),
+            )
+        }
+    }
+}
+
+pub fn cmd_whitelist(runtime: &ResolvedRuntimeArgs, action: WhitelistAction) -> Result<()> {
+    let snapshot = apply_whitelist_action(&runtime.data_dir, action)?;
+    if runtime.json {
+        println!("{}", serde_json::to_string_pretty(&snapshot)?);
+    } else {
+        println!(
+            "use_builtin_meeting_apps: {}",
+            snapshot.use_builtin_meeting_apps
+        );
+        println!(
+            "whitelist_trigger_hold_secs: {}",
+            snapshot.whitelist_trigger_hold_secs
+        );
+        println!(
+            "effective_builtin_apps ({}):",
+            snapshot.effective_builtin_apps.len()
+        );
+        for app in &snapshot.effective_builtin_apps {
+            println!("  - {app}");
+        }
+        if !snapshot.disabled_builtin_apps.is_empty() {
+            println!(
+                "disabled_builtin_apps ({}):",
+                snapshot.disabled_builtin_apps.len()
+            );
+            for app in &snapshot.disabled_builtin_apps {
+                println!("  - {app}");
+            }
+        }
+        println!("custom_apps ({}):", snapshot.custom_apps.len());
+        for app in &snapshot.custom_apps {
             println!("  - {app}");
         }
     }
@@ -3295,7 +4060,7 @@ pub fn apply_config_set(data_dir: &Path, patch: ConfigPatch) -> Result<ConfigSna
         let mut cfg = RecorderConfig::load_unvalidated(data_dir)?;
         cfg.apply_patch(&patch)?;
         let snapshot = cfg.snapshot();
-        validate_config_ipc_bounds(&snapshot)?;
+        validate_combined_config_ipc_bounds(&cfg, &[], false)?;
         cfg.save(data_dir)?;
         return Ok(snapshot);
     }
@@ -3320,6 +4085,8 @@ pub fn cmd_config(
             end_grace_secs,
             chunk_secs,
             audio_codec,
+            use_builtin_meeting_apps,
+            whitelist_hold_secs,
         } => {
             let patch = ConfigPatch {
                 server_url,
@@ -3332,6 +4099,8 @@ pub fn cmd_config(
                 end_grace_secs,
                 chunk_secs,
                 audio_codec,
+                use_builtin_meeting_apps,
+                whitelist_trigger_hold_secs: whitelist_hold_secs,
             };
             if patch.is_empty() {
                 bail!("no configuration options provided; pass at least one flag to update");
@@ -3355,7 +4124,27 @@ pub fn cmd_config(
         println!("chunk_secs: {}", snapshot.chunk_secs);
         println!("audio_codec: {}", snapshot.audio_codec);
         println!("use_default_blacklist: {}", snapshot.use_default_blacklist);
+        println!(
+            "disabled_builtin_blacklist_count: {}",
+            snapshot.disabled_builtin_blacklist.len()
+        );
         println!("custom_blacklist_count: {}", snapshot.custom_blacklist.len());
+        println!(
+            "use_builtin_meeting_apps: {}",
+            snapshot.use_builtin_meeting_apps
+        );
+        println!(
+            "disabled_builtin_meeting_apps_count: {}",
+            snapshot.disabled_builtin_meeting_apps.len()
+        );
+        println!(
+            "meeting_whitelist_count: {}",
+            snapshot.meeting_whitelist.len()
+        );
+        println!(
+            "whitelist_trigger_hold_secs: {}",
+            snapshot.whitelist_trigger_hold_secs
+        );
     }
     Ok(())
 }
@@ -3607,6 +4396,7 @@ mod tests {
                             server_configured: true,
                         }),
                         blacklist: None,
+                        whitelist: None,
                         config: None,
                         session_client_id: None,
                         message: None,
@@ -3620,6 +4410,7 @@ mod tests {
                             error: None,
                             status: None,
                             blacklist: None,
+                            whitelist: None,
                             config: None,
                             session_client_id: Some(sid),
                             message: Some(format!("started ({title_hint:?})")),
@@ -3632,6 +4423,7 @@ mod tests {
                             error: None,
                             status: None,
                             blacklist: None,
+                            whitelist: None,
                             config: None,
                             session_client_id: active_session.take(),
                             message: Some("sealed".to_owned()),
@@ -3642,6 +4434,7 @@ mod tests {
                         error: None,
                         status: None,
                         blacklist: Some(cfg.blacklist_snapshot()),
+                        whitelist: None,
                         config: None,
                         session_client_id: None,
                         message: None,
@@ -3649,10 +4442,14 @@ mod tests {
                     ControlRequest::BlacklistSet {
                         apps,
                         use_default_blacklist,
+                        disabled_builtin_apps,
                     } => {
                         cfg.custom_blacklist = apps;
                         if let Some(use_def) = use_default_blacklist {
                             cfg.use_default_blacklist = use_def;
+                        }
+                        if let Some(disabled) = disabled_builtin_apps {
+                            cfg.disabled_builtin_blacklist = disabled;
                         }
                         cfg.normalize();
                         let _ = cfg.save(&dir_bg);
@@ -3661,6 +4458,78 @@ mod tests {
                             error: None,
                             status: None,
                             blacklist: Some(cfg.blacklist_snapshot()),
+                            whitelist: None,
+                            config: None,
+                            session_client_id: None,
+                            message: Some("updated".to_owned()),
+                        }
+                    }
+                    ControlRequest::BlacklistPatch(delta) => {
+                        if let Err(err) = cfg.apply_blacklist_delta(&delta) {
+                            return ControlResponse::err(format!("{err:#}"));
+                        }
+                        let _ = cfg.save(&dir_bg);
+                        ControlResponse {
+                            ok: true,
+                            error: None,
+                            status: None,
+                            blacklist: Some(cfg.blacklist_snapshot()),
+                            whitelist: None,
+                            config: None,
+                            session_client_id: None,
+                            message: Some("updated".to_owned()),
+                        }
+                    }
+                    ControlRequest::WhitelistGet => ControlResponse {
+                        ok: true,
+                        error: None,
+                        status: None,
+                        blacklist: None,
+                        whitelist: Some(cfg.whitelist_snapshot()),
+                        config: None,
+                        session_client_id: None,
+                        message: None,
+                    },
+                    ControlRequest::WhitelistSet {
+                        apps,
+                        use_builtin_meeting_apps,
+                        disabled_builtin_apps,
+                        whitelist_trigger_hold_secs,
+                    } => {
+                        cfg.meeting_whitelist = apps;
+                        if let Some(use_builtin) = use_builtin_meeting_apps {
+                            cfg.use_builtin_meeting_apps = use_builtin;
+                        }
+                        if let Some(disabled) = disabled_builtin_apps {
+                            cfg.disabled_builtin_meeting_apps = disabled;
+                        }
+                        if let Some(hold) = whitelist_trigger_hold_secs {
+                            cfg.whitelist_trigger_hold_secs = hold;
+                        }
+                        cfg.normalize();
+                        let _ = cfg.save(&dir_bg);
+                        ControlResponse {
+                            ok: true,
+                            error: None,
+                            status: None,
+                            blacklist: None,
+                            whitelist: Some(cfg.whitelist_snapshot()),
+                            config: None,
+                            session_client_id: None,
+                            message: Some("updated".to_owned()),
+                        }
+                    }
+                    ControlRequest::WhitelistPatch(delta) => {
+                        if let Err(err) = cfg.apply_whitelist_delta(&delta) {
+                            return ControlResponse::err(format!("{err:#}"));
+                        }
+                        let _ = cfg.save(&dir_bg);
+                        ControlResponse {
+                            ok: true,
+                            error: None,
+                            status: None,
+                            blacklist: None,
+                            whitelist: Some(cfg.whitelist_snapshot()),
                             config: None,
                             session_client_id: None,
                             message: Some("updated".to_owned()),
@@ -3671,6 +4540,7 @@ mod tests {
                         error: None,
                         status: None,
                         blacklist: None,
+                        whitelist: None,
                         config: Some(cfg.snapshot()),
                         session_client_id: None,
                         message: None,
@@ -3683,6 +4553,7 @@ mod tests {
                                 error: None,
                                 status: None,
                                 blacklist: None,
+                                whitelist: None,
                                 config: Some(cfg.snapshot()),
                                 session_client_id: None,
                                 message: Some("config updated".to_owned()),
@@ -3984,6 +4855,7 @@ mod tests {
                             server_configured: false,
                         }),
                         blacklist: None,
+                        whitelist: None,
                         config: None,
                         session_client_id: None,
                         message: None,
@@ -4069,6 +4941,7 @@ mod tests {
                         error: None,
                         status: None,
                         blacklist: Some(live_cfg.blacklist_snapshot()),
+                        whitelist: None,
                         config: None,
                         session_client_id: None,
                         message: None,
@@ -4076,11 +4949,15 @@ mod tests {
                     ControlRequest::BlacklistSet {
                         apps,
                         use_default_blacklist,
+                        disabled_builtin_apps,
                     } => {
                         let mut disk = RecorderConfig::load(&dir_bg).unwrap();
                         disk.custom_blacklist = apps;
                         if let Some(use_def) = use_default_blacklist {
                             disk.use_default_blacklist = use_def;
+                        }
+                        if let Some(disabled) = disabled_builtin_apps {
+                            disk.disabled_builtin_blacklist = disabled;
                         }
                         disk.normalize();
                         disk.save(&dir_bg).unwrap();
@@ -4090,6 +4967,7 @@ mod tests {
                             error: None,
                             status: None,
                             blacklist: Some(live_cfg.blacklist_snapshot()),
+                            whitelist: None,
                             config: None,
                             session_client_id: None,
                             message: Some("updated".to_owned()),
@@ -4461,6 +5339,7 @@ mod tests {
                         end_grace_secs,
                         chunk_secs,
                         audio_codec,
+                        ..
                     },
             } => {
                 assert!(!clear_server_url);
@@ -4658,6 +5537,7 @@ mod tests {
                             server_configured: runtime_cfg.effective.server_url.is_some(),
                         }),
                         blacklist: None,
+                        whitelist: None,
                         config: None,
                         session_client_id: None,
                         message: None,
@@ -4667,6 +5547,7 @@ mod tests {
                         error: None,
                         status: None,
                         blacklist: None,
+                        whitelist: None,
                         config: Some(runtime_cfg.snapshot()),
                         session_client_id: None,
                         message: None,
@@ -4685,6 +5566,7 @@ mod tests {
                                     error: None,
                                     status: None,
                                     blacklist: None,
+                                    whitelist: None,
                                     config: Some(runtime_cfg.snapshot()),
                                     session_client_id: None,
                                     message: Some(format!("reloaded:{reload_count}")),
@@ -5052,6 +5934,7 @@ mod tests {
                         server_configured: false,
                     }),
                     blacklist: None,
+                    whitelist: None,
                     config: None,
                     session_client_id: None,
                     message: None,
@@ -5120,6 +6003,221 @@ mod tests {
         )
         .unwrap();
         assert!(removed.custom_apps.is_empty());
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn whitelist_and_builtin_override_cli_actions_persist_and_reload_cleanly() {
+        let data_dir = temp_data_dir("whitelist-cli");
+
+        let initial = apply_whitelist_action(&data_dir, WhitelistAction::Get).unwrap();
+        assert!(initial.use_builtin_meeting_apps);
+        assert_eq!(
+            initial.whitelist_trigger_hold_secs,
+            DEFAULT_WHITELIST_TRIGGER_HOLD_SECS
+        );
+        assert!(initial.builtin_apps.contains(&"discord".to_owned()));
+        assert!(initial.builtin_apps.contains(&"welink".to_owned()));
+        assert!(initial.builtin_apps.contains(&"jd_me".to_owned()));
+
+        let added = apply_whitelist_action(
+            &data_dir,
+            WhitelistAction::Add {
+                apps: vec!["com.Example.Meet".to_owned(), "CustomCall.exe".to_owned()],
+            },
+        )
+        .unwrap();
+        assert_eq!(added.custom_apps, vec!["com.example.meet", "customcall.exe"]);
+
+        let disabled_wl = apply_whitelist_action(
+            &data_dir,
+            WhitelistAction::DisableBuiltin {
+                apps: vec!["Discord".to_owned()],
+            },
+        )
+        .unwrap();
+        assert_eq!(disabled_wl.disabled_builtin_apps, vec!["discord"]);
+        assert!(!disabled_wl.effective_builtin_apps.contains(&"discord".to_owned()));
+
+        let reenabled_wl = apply_whitelist_action(
+            &data_dir,
+            WhitelistAction::EnableBuiltin {
+                apps: vec!["discord".to_owned()],
+            },
+        )
+        .unwrap();
+        assert!(reenabled_wl.disabled_builtin_apps.is_empty());
+        assert!(reenabled_wl.effective_builtin_apps.contains(&"discord".to_owned()));
+
+        let after_set = apply_whitelist_action(
+            &data_dir,
+            WhitelistAction::Set {
+                apps: vec!["com.only.one".to_owned()],
+                no_builtin_meeting_apps: true,
+                use_builtin_meeting_apps: false,
+                hold_secs: Some(3),
+            },
+        )
+        .unwrap();
+        assert!(!after_set.use_builtin_meeting_apps);
+        assert_eq!(after_set.whitelist_trigger_hold_secs, 3);
+        assert_eq!(after_set.custom_apps, vec!["com.only.one"]);
+        assert!(after_set.effective_builtin_apps.is_empty());
+
+        let bl_dis = apply_blacklist_action(
+            &data_dir,
+            BlacklistAction::DisableBuiltin {
+                apps: vec!["com.spotify.client".to_owned()],
+            },
+        )
+        .unwrap();
+        assert_eq!(bl_dis.disabled_builtin_apps, vec!["com.spotify.client"]);
+        assert!(!bl_dis.effective_apps.contains(&"com.spotify.client".to_owned()));
+
+        let bl_en = apply_blacklist_action(
+            &data_dir,
+            BlacklistAction::EnableBuiltin {
+                apps: vec!["com.spotify.client".to_owned()],
+            },
+        )
+        .unwrap();
+        assert!(bl_en.disabled_builtin_apps.is_empty());
+        assert!(bl_en.effective_apps.contains(&"com.spotify.client".to_owned()));
+
+        let parsed = Cli::try_parse_from([
+            "heard-recorder",
+            "whitelist",
+            "set",
+            "com.example.meet",
+            "--hold-secs",
+            "2",
+            "--no-builtin-meeting-apps",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Commands::Whitelist {
+                action: WhitelistAction::Set {
+                    hold_secs: Some(2),
+                    no_builtin_meeting_apps: true,
+                    ..
+                }
+            }
+        ));
+
+        let parsed_cfg = Cli::try_parse_from([
+            "heard-recorder",
+            "config",
+            "set",
+            "--use-builtin-meeting-apps",
+            "false",
+            "--whitelist-hold-secs",
+            "4",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed_cfg.command,
+            Commands::Config {
+                action: ConfigAction::Set {
+                    use_builtin_meeting_apps: Some(false),
+                    whitelist_hold_secs: Some(4),
+                    ..
+                }
+            }
+        ));
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn unknown_builtin_keys_and_oversized_combined_lists_are_rejected_cleanly() {
+        let data_dir = temp_data_dir("builtin-keys-and-combined-size");
+
+        // Unknown built-in meeting keys (e.g. discord.exe instead of family key "discord") must error.
+        let err = apply_whitelist_action(
+            &data_dir,
+            WhitelistAction::DisableBuiltin {
+                apps: vec!["discord.exe".to_owned()],
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown built-in meeting app key"),
+            "unexpected error: {err:#}"
+        );
+        let err_en = apply_whitelist_action(
+            &data_dir,
+            WhitelistAction::EnableBuiltin {
+                apps: vec!["discord.exe".to_owned()],
+            },
+        )
+        .unwrap_err();
+        assert!(err_en
+            .to_string()
+            .contains("unknown built-in meeting app key"));
+
+        // Unknown built-in blacklist identifiers must also error cleanly.
+        let bl_err = apply_blacklist_action(
+            &data_dir,
+            BlacklistAction::DisableBuiltin {
+                apps: vec!["com.example.not_builtin".to_owned()],
+            },
+        )
+        .unwrap_err();
+        assert!(
+            bl_err
+                .to_string()
+                .contains("unknown built-in exclusion app identifier"),
+            "unexpected error: {bl_err:#}"
+        );
+
+        // Combined blacklist + whitelist exceeding ConfigGet IPC margin must be rejected before write.
+        let big_blacklist: Vec<String> = (0..1_600)
+            .map(|i| {
+                format!(
+                    "com.example.very.long.blacklist.identifier.{i:04}.{}",
+                    "x".repeat(200)
+                )
+            })
+            .collect();
+        apply_blacklist_action(
+            &data_dir,
+            BlacklistAction::Set {
+                apps: big_blacklist.clone(),
+                no_default_blacklist: false,
+                use_default_blacklist: false,
+            },
+        )
+        .unwrap();
+
+        let big_whitelist: Vec<String> = (0..2_200)
+            .map(|i| {
+                format!(
+                    "com.example.very.long.whitelist.identifier.{i:04}.{}",
+                    "y".repeat(200)
+                )
+            })
+            .collect();
+        let combined_err = apply_whitelist_action(
+            &data_dir,
+            WhitelistAction::Set {
+                apps: big_whitelist,
+                no_builtin_meeting_apps: false,
+                use_builtin_meeting_apps: false,
+                hold_secs: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            combined_err.to_string().contains("exceeds maximum allowed size"),
+            "oversized combined config must fail cleanly: {combined_err:#}"
+        );
+
+        // Config on disk must remain intact and valid after rejection.
+        let persisted = RecorderConfig::load(&data_dir).unwrap();
+        assert_eq!(persisted.custom_blacklist.len(), 1_600);
+        assert!(persisted.meeting_whitelist.is_empty());
+
         let _ = fs::remove_dir_all(&data_dir);
     }
 }

@@ -1,17 +1,24 @@
+use crate::platform::InstalledApp;
 use heard_recorder::cli::{
     AudioCodec, BlacklistDelta, ConfigPatch, MAX_BLACKLIST_ENTRY_BYTES, MAX_CHUNK_SECS,
-    RecorderConfig, SettingsSaveDelta, credential_fingerprint,
+    RecorderConfig, SettingsSaveDelta, WhitelistDelta, credential_fingerprint,
 };
 use heard_recorder::detect::rules::{
-    DEFAULT_ENTERTAINMENT_BLACKLIST, normalize_process_identifier,
+    BUILTIN_BLACKLIST_ENTRIES, BUILTIN_MEETING_APPS, BlacklistConfig, BlacklistMatchKind,
+    BuiltinBlacklistEntry, BuiltinMeetingAppSpec, DEFAULT_ENTERTAINMENT_BLACKLIST, DetectorConfig,
+    MAX_WHITELIST_TRIGGER_HOLD_SECS, classify_meeting_app, normalize_process_identifier,
 };
-use heard_recorder::runtime::{PlatformAlert, PlatformAlertKind, RuntimeStatusSnapshot};
+use heard_recorder::runtime::{
+    ActiveAudioAppSnapshot, PlatformAlert, PlatformAlertKind, RuntimeStatusSnapshot,
+};
 use heard_recorder::uploader::{ConnectionCheckStatus, ServerConnectionReport};
 use std::collections::BTreeSet;
 use std::fmt;
 
 pub const TRAY_RED_HEX: u32 = 0xdc4437;
 pub const TRAY_AMBER_HEX: u32 = 0xd97706;
+pub const DEFAULT_END_GRACE_PLACEHOLDER: &str = "15";
+pub const DEFAULT_WHITELIST_HOLD_PLACEHOLDER: &str = "1";
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum TokenEditAction {
@@ -44,7 +51,12 @@ pub struct SettingsBaseline {
     pub end_grace_secs: f64,
     pub chunk_secs: u32,
     pub use_default_blacklist: bool,
+    pub disabled_builtin_blacklist: Vec<String>,
     pub custom_blacklist: Vec<String>,
+    pub use_builtin_meeting_apps: bool,
+    pub disabled_builtin_meeting_apps: Vec<String>,
+    pub meeting_whitelist: Vec<String>,
+    pub whitelist_trigger_hold_secs: u64,
     pub load_error: Option<String>,
 }
 
@@ -67,7 +79,12 @@ impl SettingsBaseline {
             end_grace_secs: normalized.end_grace_secs,
             chunk_secs: normalized.chunk_secs,
             use_default_blacklist: normalized.use_default_blacklist,
+            disabled_builtin_blacklist: normalized.disabled_builtin_blacklist,
             custom_blacklist: normalized.custom_blacklist,
+            use_builtin_meeting_apps: normalized.use_builtin_meeting_apps,
+            disabled_builtin_meeting_apps: normalized.disabled_builtin_meeting_apps,
+            meeting_whitelist: normalized.meeting_whitelist,
+            whitelist_trigger_hold_secs: normalized.whitelist_trigger_hold_secs,
             load_error: None,
         }
     }
@@ -103,8 +120,14 @@ pub struct SettingsDraft {
     pub end_grace_secs: String,
     pub chunk_secs: String,
     pub use_default_blacklist: bool,
+    pub disabled_builtin_blacklist: Vec<String>,
     pub custom_blacklist: Vec<String>,
     pub blacklist_input: String,
+    pub use_builtin_meeting_apps: bool,
+    pub disabled_builtin_meeting_apps: Vec<String>,
+    pub meeting_whitelist: Vec<String>,
+    pub whitelist_trigger_hold_secs: String,
+    pub whitelist_input: String,
 }
 
 impl fmt::Debug for SettingsDraft {
@@ -128,8 +151,23 @@ impl fmt::Debug for SettingsDraft {
             .field("end_grace_secs", &self.end_grace_secs)
             .field("chunk_secs", &self.chunk_secs)
             .field("use_default_blacklist", &self.use_default_blacklist)
+            .field(
+                "disabled_builtin_blacklist",
+                &self.disabled_builtin_blacklist,
+            )
             .field("custom_blacklist", &self.custom_blacklist)
             .field("blacklist_input", &self.blacklist_input)
+            .field("use_builtin_meeting_apps", &self.use_builtin_meeting_apps)
+            .field(
+                "disabled_builtin_meeting_apps",
+                &self.disabled_builtin_meeting_apps,
+            )
+            .field("meeting_whitelist", &self.meeting_whitelist)
+            .field(
+                "whitelist_trigger_hold_secs",
+                &self.whitelist_trigger_hold_secs,
+            )
+            .field("whitelist_input", &self.whitelist_input)
             .finish()
     }
 }
@@ -153,8 +191,14 @@ impl SettingsDraft {
             end_grace_secs: format_grace_secs(normalized.end_grace_secs),
             chunk_secs: normalized.chunk_secs.to_string(),
             use_default_blacklist: normalized.use_default_blacklist,
+            disabled_builtin_blacklist: normalized.disabled_builtin_blacklist,
             custom_blacklist: normalized.custom_blacklist,
             blacklist_input: String::new(),
+            use_builtin_meeting_apps: normalized.use_builtin_meeting_apps,
+            disabled_builtin_meeting_apps: normalized.disabled_builtin_meeting_apps,
+            meeting_whitelist: normalized.meeting_whitelist,
+            whitelist_trigger_hold_secs: normalized.whitelist_trigger_hold_secs.to_string(),
+            whitelist_input: String::new(),
         }
     }
 
@@ -198,8 +242,64 @@ impl SettingsDraft {
         DEFAULT_ENTERTAINMENT_BLACKLIST.len()
     }
 
-    pub fn add_blacklist_entry(&mut self) -> Result<Option<String>, String> {
-        let norm = normalize_process_identifier(&self.blacklist_input);
+    pub fn builtin_meeting_count() -> usize {
+        BUILTIN_MEETING_APPS.len()
+    }
+
+    pub fn is_builtin_blacklist_enabled(&self, identifier: &str) -> bool {
+        let norm = normalize_process_identifier(identifier);
+        self.use_default_blacklist && !self.disabled_builtin_blacklist.contains(&norm)
+    }
+
+    pub fn active_builtin_blacklist_count(&self) -> usize {
+        if !self.use_default_blacklist {
+            return 0;
+        }
+        DEFAULT_ENTERTAINMENT_BLACKLIST
+            .iter()
+            .filter(|&&id| !self.disabled_builtin_blacklist.iter().any(|d| d == id))
+            .count()
+    }
+
+    pub fn is_builtin_meeting_enabled(&self, key: &str) -> bool {
+        let norm = normalize_process_identifier(key);
+        self.use_builtin_meeting_apps && !self.disabled_builtin_meeting_apps.contains(&norm)
+    }
+
+    pub fn to_blacklist_config(&self) -> BlacklistConfig {
+        BlacklistConfig::with_disabled_builtins(
+            self.use_default_blacklist,
+            self.disabled_builtin_blacklist.iter().cloned(),
+            self.custom_blacklist.iter().cloned(),
+        )
+    }
+
+    pub fn to_detector_config(&self, blacklist: BlacklistConfig) -> DetectorConfig {
+        DetectorConfig {
+            use_builtin_meeting_apps: self.use_builtin_meeting_apps,
+            disabled_builtin_meeting_apps: self
+                .disabled_builtin_meeting_apps
+                .iter()
+                .cloned()
+                .collect(),
+            custom_meeting_whitelist: self.meeting_whitelist.clone(),
+            excluded_blacklist: blacklist,
+            ..DetectorConfig::default()
+        }
+    }
+
+    pub fn active_builtin_meeting_count(&self) -> usize {
+        if !self.use_builtin_meeting_apps {
+            return 0;
+        }
+        BUILTIN_MEETING_APPS
+            .iter()
+            .filter(|spec| !self.disabled_builtin_meeting_apps.iter().any(|d| d == spec.key))
+            .count()
+    }
+
+    pub fn add_blacklist_identifier(&mut self, raw: &str) -> Result<Option<String>, String> {
+        let norm = normalize_process_identifier(raw);
         if norm.is_empty() {
             return Err("Enter an app bundle ID or process name (e.g. com.spotify.client)".into());
         }
@@ -211,18 +311,51 @@ impl SettingsDraft {
         let mut set: BTreeSet<String> = self.custom_blacklist.iter().cloned().collect();
         let inserted = set.insert(norm.clone());
         self.custom_blacklist = set.into_iter().collect();
+        if inserted { Ok(Some(norm)) } else { Ok(None) }
+    }
+
+    pub fn add_blacklist_entry(&mut self) -> Result<Option<String>, String> {
+        let raw = self.blacklist_input.clone();
+        let res = self.add_blacklist_identifier(&raw)?;
         self.blacklist_input.clear();
-        if inserted {
-            Ok(Some(norm))
-        } else {
-            Ok(None)
-        }
+        Ok(res)
     }
 
     pub fn remove_blacklist_entry(&mut self, app: &str) -> bool {
+        let norm = normalize_process_identifier(app);
         let before = self.custom_blacklist.len();
-        self.custom_blacklist.retain(|item| item != app);
+        self.custom_blacklist.retain(|item| item != &norm);
         self.custom_blacklist.len() != before
+    }
+
+    pub fn add_whitelist_identifier(&mut self, raw: &str) -> Result<Option<String>, String> {
+        let norm = normalize_process_identifier(raw);
+        if norm.is_empty() {
+            return Err("Enter an app bundle ID or process name (e.g. com.hnc.discord)".into());
+        }
+        if norm.len() > MAX_BLACKLIST_ENTRY_BYTES {
+            return Err(format!(
+                "Whitelist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+            ));
+        }
+        let mut set: BTreeSet<String> = self.meeting_whitelist.iter().cloned().collect();
+        let inserted = set.insert(norm.clone());
+        self.meeting_whitelist = set.into_iter().collect();
+        if inserted { Ok(Some(norm)) } else { Ok(None) }
+    }
+
+    pub fn add_whitelist_entry(&mut self) -> Result<Option<String>, String> {
+        let raw = self.whitelist_input.clone();
+        let res = self.add_whitelist_identifier(&raw)?;
+        self.whitelist_input.clear();
+        Ok(res)
+    }
+
+    pub fn remove_whitelist_entry(&mut self, app: &str) -> bool {
+        let norm = normalize_process_identifier(app);
+        let before = self.meeting_whitelist.len();
+        self.meeting_whitelist.retain(|item| item != &norm);
+        self.meeting_whitelist.len() != before
     }
 
     /// Computes a minimal validated `SettingsSaveDelta` against `baseline` so untouched fields
@@ -250,6 +383,15 @@ impl SettingsDraft {
             .trim()
             .parse::<f64>()
             .map_err(|_| "End grace seconds must be a positive number".to_owned())?;
+        let whitelist_trigger_hold_secs = self
+            .whitelist_trigger_hold_secs
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| {
+                format!(
+                    "Whitelist hold seconds must be an integer (0..={MAX_WHITELIST_TRIGGER_HOLD_SECS})"
+                )
+            })?;
 
         let url_trimmed = self.server_url.trim();
         let new_url = if url_trimmed.is_empty() {
@@ -298,6 +440,10 @@ impl SettingsDraft {
             end_grace_secs: grace_changed.then_some(end_grace_secs),
             chunk_secs: (chunk_secs != baseline.chunk_secs).then_some(chunk_secs),
             audio_codec: (self.audio_codec != baseline.audio_codec).then_some(self.audio_codec),
+            use_builtin_meeting_apps: None,
+            whitelist_trigger_hold_secs: (whitelist_trigger_hold_secs
+                != baseline.whitelist_trigger_hold_secs)
+                .then_some(whitelist_trigger_hold_secs),
         };
         patch.validate().map_err(|e| e.to_string())?;
 
@@ -313,40 +459,63 @@ impl SettingsDraft {
             chunk_secs: baseline.chunk_secs,
             audio_codec: baseline.audio_codec,
             use_default_blacklist: baseline.use_default_blacklist,
+            disabled_builtin_blacklist: baseline.disabled_builtin_blacklist.clone(),
             custom_blacklist: baseline.custom_blacklist.clone(),
+            use_builtin_meeting_apps: baseline.use_builtin_meeting_apps,
+            disabled_builtin_meeting_apps: baseline.disabled_builtin_meeting_apps.clone(),
+            meeting_whitelist: baseline.meeting_whitelist.clone(),
+            whitelist_trigger_hold_secs: baseline.whitelist_trigger_hold_secs,
         };
         preview.apply_patch(&patch).map_err(|e| e.to_string())?;
 
-        let base_set: BTreeSet<String> = baseline.custom_blacklist.iter().cloned().collect();
-        let next_set: BTreeSet<String> = self
-            .custom_blacklist
-            .iter()
-            .map(|s| normalize_process_identifier(s))
-            .filter(|s| !s.is_empty())
-            .collect();
-        for app in &next_set {
-            if app.len() > MAX_BLACKLIST_ENTRY_BYTES {
-                return Err(format!(
-                    "Blacklist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
-                ));
-            }
-        }
-        let added_apps: Vec<String> = next_set.difference(&base_set).cloned().collect();
-        let removed_apps: Vec<String> = base_set.difference(&next_set).cloned().collect();
+        let bl =
+            diff_identifier_set(&baseline.custom_blacklist, &self.custom_blacklist, "Blacklist")?;
+        let bl_dis = diff_identifier_set(
+            &baseline.disabled_builtin_blacklist,
+            &self.disabled_builtin_blacklist,
+            "Disabled built-in blacklist",
+        )?;
         let use_default_blacklist = (self.use_default_blacklist != baseline.use_default_blacklist)
             .then_some(self.use_default_blacklist);
 
+        let wl = diff_identifier_set(
+            &baseline.meeting_whitelist,
+            &self.meeting_whitelist,
+            "Whitelist",
+        )?;
+        let wl_dis = diff_identifier_set(
+            &baseline.disabled_builtin_meeting_apps,
+            &self.disabled_builtin_meeting_apps,
+            "Disabled built-in meeting app",
+        )?;
+        let use_builtin_meeting_apps = (self.use_builtin_meeting_apps
+            != baseline.use_builtin_meeting_apps)
+            .then_some(self.use_builtin_meeting_apps);
+
         preview.use_default_blacklist = self.use_default_blacklist;
-        preview.custom_blacklist = next_set.into_iter().collect();
+        preview.custom_blacklist = bl.next;
+        preview.disabled_builtin_blacklist = bl_dis.next;
+        preview.use_builtin_meeting_apps = self.use_builtin_meeting_apps;
+        preview.meeting_whitelist = wl.next;
+        preview.disabled_builtin_meeting_apps = wl_dis.next;
         preview.normalize();
         preview.validate().map_err(|e| e.to_string())?;
 
         Ok(SettingsSaveDelta {
             patch,
             blacklist: BlacklistDelta {
-                added_apps,
-                removed_apps,
+                added_apps: bl.added,
+                removed_apps: bl.removed,
                 use_default_blacklist,
+                disabled_builtin_added: bl_dis.added,
+                disabled_builtin_removed: bl_dis.removed,
+            },
+            whitelist: WhitelistDelta {
+                use_builtin_meeting_apps,
+                added_apps: wl.added,
+                removed_apps: wl.removed,
+                disabled_builtin_added: wl_dis.added,
+                disabled_builtin_removed: wl_dis.removed,
             },
             expected_credential_fingerprint: Some(baseline.disk_credential_fingerprint.clone()),
         })
@@ -364,8 +533,47 @@ impl SettingsDraft {
             || self.end_grace_secs.trim() != format_grace_secs(baseline.end_grace_secs)
             || self.chunk_secs.trim() != baseline.chunk_secs.to_string()
             || self.use_default_blacklist != baseline.use_default_blacklist
+            || self.disabled_builtin_blacklist != baseline.disabled_builtin_blacklist
             || self.custom_blacklist != baseline.custom_blacklist
+            || self.use_builtin_meeting_apps != baseline.use_builtin_meeting_apps
+            || self.disabled_builtin_meeting_apps != baseline.disabled_builtin_meeting_apps
+            || self.meeting_whitelist != baseline.meeting_whitelist
+            || self.whitelist_trigger_hold_secs.trim()
+                != baseline.whitelist_trigger_hold_secs.to_string()
     }
+}
+
+struct IdentifierSetDiff {
+    added: Vec<String>,
+    removed: Vec<String>,
+    next: Vec<String>,
+}
+
+fn diff_identifier_set(
+    baseline: &[String],
+    next: &[String],
+    label: &str,
+) -> Result<IdentifierSetDiff, String> {
+    let base_set: BTreeSet<String> = baseline.iter().cloned().collect();
+    let next_set: BTreeSet<String> = next
+        .iter()
+        .map(|s| normalize_process_identifier(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    for app in &next_set {
+        if app.len() > MAX_BLACKLIST_ENTRY_BYTES {
+            return Err(format!(
+                "{label} entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+            ));
+        }
+    }
+    let added: Vec<String> = next_set.difference(&base_set).cloned().collect();
+    let removed: Vec<String> = base_set.difference(&next_set).cloned().collect();
+    Ok(IdentifierSetDiff {
+        added,
+        removed,
+        next: next_set.into_iter().collect(),
+    })
 }
 
 /// Lossless display formatting for `end_grace_secs`: integers omit `.0`, while non-integers
@@ -390,6 +598,11 @@ pub struct FieldRevisions {
     pub chunk_secs: u64,
     pub use_default_blacklist: u64,
     pub custom_blacklist: u64,
+    pub disabled_builtin_blacklist: u64,
+    pub use_builtin_meeting_apps: u64,
+    pub disabled_builtin_meeting_apps: u64,
+    pub meeting_whitelist: u64,
+    pub whitelist_trigger_hold_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -398,6 +611,12 @@ struct PendingSave {
     submitted_revs: FieldRevisions,
     post_submit_bl_added: BTreeSet<String>,
     post_submit_bl_removed: BTreeSet<String>,
+    post_submit_bl_dis_added: BTreeSet<String>,
+    post_submit_bl_dis_removed: BTreeSet<String>,
+    post_submit_wl_added: BTreeSet<String>,
+    post_submit_wl_removed: BTreeSet<String>,
+    post_submit_wl_dis_added: BTreeSet<String>,
+    post_submit_wl_dis_removed: BTreeSet<String>,
 }
 
 /// Manages the Settings baseline, editable draft, per-field revision counters, and in-flight
@@ -505,29 +724,316 @@ impl SettingsFormState {
         self.draft.blacklist_input = next;
     }
 
+    pub fn edit_use_builtin_meeting_apps(&mut self, next: bool) {
+        self.draft.use_builtin_meeting_apps = next;
+        self.revs.use_builtin_meeting_apps = self.revs.use_builtin_meeting_apps.wrapping_add(1);
+    }
+
+    pub fn edit_whitelist_trigger_hold_secs(&mut self, next: String) {
+        self.draft.whitelist_trigger_hold_secs = next;
+        self.revs.whitelist_trigger_hold_secs =
+            self.revs.whitelist_trigger_hold_secs.wrapping_add(1);
+    }
+
+    pub fn edit_whitelist_input(&mut self, next: String) {
+        self.draft.whitelist_input = next;
+    }
+
+    fn record_bl_custom_added(&mut self, app: &str) {
+        self.revs.custom_blacklist = self.revs.custom_blacklist.wrapping_add(1);
+        for pending in &mut self.pending_saves {
+            pending.post_submit_bl_removed.remove(app);
+            pending.post_submit_bl_added.insert(app.to_owned());
+        }
+    }
+
+    fn record_bl_custom_removed(&mut self, app: &str) {
+        self.revs.custom_blacklist = self.revs.custom_blacklist.wrapping_add(1);
+        for pending in &mut self.pending_saves {
+            pending.post_submit_bl_added.remove(app);
+            pending.post_submit_bl_removed.insert(app.to_owned());
+        }
+    }
+
+    fn record_bl_disabled_added(&mut self, app: &str) {
+        self.revs.disabled_builtin_blacklist = self.revs.disabled_builtin_blacklist.wrapping_add(1);
+        for pending in &mut self.pending_saves {
+            pending.post_submit_bl_dis_removed.remove(app);
+            pending.post_submit_bl_dis_added.insert(app.to_owned());
+        }
+    }
+
+    fn record_bl_disabled_removed(&mut self, app: &str) {
+        self.revs.disabled_builtin_blacklist = self.revs.disabled_builtin_blacklist.wrapping_add(1);
+        for pending in &mut self.pending_saves {
+            pending.post_submit_bl_dis_added.remove(app);
+            pending.post_submit_bl_dis_removed.insert(app.to_owned());
+        }
+    }
+
+    fn record_wl_custom_added(&mut self, app: &str) {
+        self.revs.meeting_whitelist = self.revs.meeting_whitelist.wrapping_add(1);
+        for pending in &mut self.pending_saves {
+            pending.post_submit_wl_removed.remove(app);
+            pending.post_submit_wl_added.insert(app.to_owned());
+        }
+    }
+
+    fn record_wl_custom_removed(&mut self, app: &str) {
+        self.revs.meeting_whitelist = self.revs.meeting_whitelist.wrapping_add(1);
+        for pending in &mut self.pending_saves {
+            pending.post_submit_wl_added.remove(app);
+            pending.post_submit_wl_removed.insert(app.to_owned());
+        }
+    }
+
+    fn record_wl_disabled_added(&mut self, key: &str) {
+        self.revs.disabled_builtin_meeting_apps =
+            self.revs.disabled_builtin_meeting_apps.wrapping_add(1);
+        for pending in &mut self.pending_saves {
+            pending.post_submit_wl_dis_removed.remove(key);
+            pending.post_submit_wl_dis_added.insert(key.to_owned());
+        }
+    }
+
+    fn record_wl_disabled_removed(&mut self, key: &str) {
+        self.revs.disabled_builtin_meeting_apps =
+            self.revs.disabled_builtin_meeting_apps.wrapping_add(1);
+        for pending in &mut self.pending_saves {
+            pending.post_submit_wl_dis_added.remove(key);
+            pending.post_submit_wl_dis_removed.insert(key.to_owned());
+        }
+    }
+
     pub fn add_blacklist_entry(&mut self) -> Result<Option<String>, String> {
         let added = self.draft.add_blacklist_entry()?;
         if let Some(ref app) = added {
-            self.revs.custom_blacklist = self.revs.custom_blacklist.wrapping_add(1);
-            for pending in &mut self.pending_saves {
-                pending.post_submit_bl_removed.remove(app);
-                pending.post_submit_bl_added.insert(app.clone());
-            }
+            self.record_bl_custom_added(app);
         }
         Ok(added)
     }
 
     pub fn remove_blacklist_entry(&mut self, app: &str) -> bool {
-        let removed = self.draft.remove_blacklist_entry(app);
+        let norm = normalize_process_identifier(app);
+        let removed = self.draft.remove_blacklist_entry(&norm);
         if removed {
-            let norm = normalize_process_identifier(app);
-            self.revs.custom_blacklist = self.revs.custom_blacklist.wrapping_add(1);
-            for pending in &mut self.pending_saves {
-                pending.post_submit_bl_added.remove(&norm);
-                pending.post_submit_bl_removed.insert(norm.clone());
-            }
+            self.record_bl_custom_removed(&norm);
         }
         removed
+    }
+
+    pub fn toggle_builtin_blacklist_app(&mut self, identifier: &str) -> bool {
+        let norm = normalize_process_identifier(identifier);
+        if norm.is_empty() {
+            return false;
+        }
+        let mut set: BTreeSet<String> = self
+            .draft
+            .disabled_builtin_blacklist
+            .iter()
+            .cloned()
+            .collect();
+        if set.remove(&norm) {
+            self.draft.disabled_builtin_blacklist = set.into_iter().collect();
+            self.record_bl_disabled_removed(&norm);
+            true
+        } else {
+            set.insert(norm.clone());
+            self.draft.disabled_builtin_blacklist = set.into_iter().collect();
+            self.record_bl_disabled_added(&norm);
+            false
+        }
+    }
+
+    pub fn add_whitelist_entry(&mut self) -> Result<Option<String>, String> {
+        let added = self.draft.add_whitelist_entry()?;
+        if let Some(ref app) = added {
+            self.record_wl_custom_added(app);
+        }
+        Ok(added)
+    }
+
+    pub fn remove_whitelist_entry(&mut self, app: &str) -> bool {
+        let norm = normalize_process_identifier(app);
+        let removed = self.draft.remove_whitelist_entry(&norm);
+        if removed {
+            self.record_wl_custom_removed(&norm);
+        }
+        removed
+    }
+
+    pub fn toggle_builtin_meeting_app(&mut self, key: &str) -> bool {
+        let norm = normalize_process_identifier(key);
+        if norm.is_empty() {
+            return false;
+        }
+        let mut set: BTreeSet<String> = self
+            .draft
+            .disabled_builtin_meeting_apps
+            .iter()
+            .cloned()
+            .collect();
+        if set.remove(&norm) {
+            self.draft.disabled_builtin_meeting_apps = set.into_iter().collect();
+            self.record_wl_disabled_removed(&norm);
+            true
+        } else {
+            set.insert(norm.clone());
+            self.draft.disabled_builtin_meeting_apps = set.into_iter().collect();
+            self.record_wl_disabled_added(&norm);
+            false
+        }
+    }
+
+    /// One-click picker action: adds `raw_id` to meeting detection (and clears exact conflicting
+    /// exclusion rules so the app can actually trigger auto-recording).
+    pub fn pick_add_to_meeting_whitelist(&mut self, raw_id: &str) -> Result<String, String> {
+        self.pick_add_to_meeting_whitelist_with_candidates(raw_id, &[])
+    }
+
+    /// Atomic one-click picker action that evaluates all candidate identifiers (e.g. Windows MSIX
+    /// package family name + `.exe`) against a tentative draft before mutating state so returning
+    /// `Err` on a parent/prefix exclusion conflict leaves the draft and `is_dirty()` untouched.
+    pub fn pick_add_to_meeting_whitelist_with_candidates(
+        &mut self,
+        raw_id: &str,
+        match_identifiers: &[String],
+    ) -> Result<String, String> {
+        let norm = normalize_process_identifier(raw_id);
+        if norm.is_empty() {
+            return Err("Invalid empty app identifier".to_owned());
+        }
+        if norm.len() > MAX_BLACKLIST_ENTRY_BYTES {
+            return Err(format!(
+                "Whitelist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+            ));
+        }
+
+        let candidates = normalized_candidates(&norm, match_identifiers);
+
+        // Evaluate tentative state first (no mutation to `self` until conflict checks pass).
+        let mut tentative = self.draft.clone();
+        tentative.remove_blacklist_entry(&norm);
+        let should_disable_exact_builtin = DEFAULT_ENTERTAINMENT_BLACKLIST.contains(&norm.as_str())
+            && tentative.is_builtin_blacklist_enabled(&norm);
+        if should_disable_exact_builtin {
+            let mut set: BTreeSet<String> = tentative
+                .disabled_builtin_blacklist
+                .iter()
+                .cloned()
+                .collect();
+            set.insert(norm.clone());
+            tentative.disabled_builtin_blacklist = set.into_iter().collect();
+        }
+
+        let tentative_bl = tentative.to_blacklist_config();
+        let mut blocking: Option<(BlacklistMatchKind, String)> = None;
+        for cand in &candidates {
+            if let Some((kind, rule)) = tentative_bl.matching_rule_for_identifier(cand) {
+                match kind {
+                    BlacklistMatchKind::Custom => {
+                        blocking = Some((kind, rule));
+                        break;
+                    }
+                    BlacklistMatchKind::BuiltIn => {
+                        if blocking.is_none() {
+                            blocking = Some((kind, rule));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((kind, blocking_rule)) = blocking {
+            let kind_label = match kind {
+                BlacklistMatchKind::Custom => "custom exclusion",
+                BlacklistMatchKind::BuiltIn => "built-in exclusion",
+            };
+            return Err(format!(
+                "'{norm}' is still blocked by {kind_label} rule '{blocking_rule}'; remove or disable '{blocking_rule}' in Exclusion Blacklist first"
+            ));
+        }
+
+        // Conflict checks passed — now apply the exact exclusion overrides atomically.
+        let _ = self.remove_blacklist_entry(&norm);
+        if should_disable_exact_builtin {
+            self.toggle_builtin_blacklist_app(&norm);
+        }
+
+        // If any candidate matches a built-in meeting family while built-ins are on, re-enable it.
+        if self.draft.use_builtin_meeting_apps
+            && let Some(builtin_id) = candidates
+                .iter()
+                .find_map(|cand| classify_meeting_app(cand))
+        {
+            let key = builtin_id.as_str();
+            if self.draft.disabled_builtin_meeting_apps.iter().any(|k| k == key) {
+                self.toggle_builtin_meeting_app(key);
+                return Ok(format!(
+                    "Re-enabled built-in meeting rule '{key}' (click Save to persist)"
+                ));
+            }
+            return Ok(format!(
+                "'{norm}' is already covered by built-in meeting rule '{key}'"
+            ));
+        }
+
+        let detector_cfg = self.draft.to_detector_config(tentative_bl);
+        if let Some(covering) = candidates
+            .iter()
+            .find_map(|cand| detector_cfg.match_custom_whitelist_identifier(cand))
+        {
+            return Ok(format!(
+                "'{norm}' is already covered by custom meeting whitelist rule '{covering}'"
+            ));
+        }
+
+        match self.draft.add_whitelist_identifier(&norm)? {
+            Some(added) => {
+                self.record_wl_custom_added(&added);
+                Ok(format!(
+                    "Added '{added}' to meeting whitelist (click Save to persist)"
+                ))
+            }
+            None => Ok(format!("'{norm}' is already in custom meeting whitelist")),
+        }
+    }
+
+    /// One-click picker action: adds `raw_id` to the exclusion blacklist (and removes it from
+    /// custom meeting whitelist so rules do not conflict).
+    pub fn pick_add_to_exclusion_blacklist(&mut self, raw_id: &str) -> Result<String, String> {
+        let norm = normalize_process_identifier(raw_id);
+        if norm.is_empty() {
+            return Err("Invalid empty app identifier".to_owned());
+        }
+        if norm.len() > MAX_BLACKLIST_ENTRY_BYTES {
+            return Err(format!(
+                "Blacklist entry exceeds maximum length of {MAX_BLACKLIST_ENTRY_BYTES} bytes"
+            ));
+        }
+
+        let _ = self.remove_whitelist_entry(&norm);
+
+        if DEFAULT_ENTERTAINMENT_BLACKLIST.contains(&norm.as_str())
+            && self.draft.use_default_blacklist
+        {
+            if !self.draft.is_builtin_blacklist_enabled(&norm) {
+                self.toggle_builtin_blacklist_app(&norm);
+                return Ok(format!(
+                    "Re-enabled built-in exclusion for '{norm}' (click Save to persist)"
+                ));
+            }
+            return Ok(format!("'{norm}' is already in built-in exclusion list"));
+        }
+
+        match self.draft.add_blacklist_identifier(&norm)? {
+            Some(added) => {
+                self.record_bl_custom_added(&added);
+                Ok(format!(
+                    "Added '{added}' to exclusion blacklist (click Save to persist)"
+                ))
+            }
+            None => Ok(format!("'{norm}' is already in custom exclusion blacklist")),
+        }
     }
 
     pub fn begin_save(&mut self) -> Result<(u64, SettingsSaveDelta), String> {
@@ -539,6 +1045,12 @@ impl SettingsFormState {
             submitted_revs: self.revs.clone(),
             post_submit_bl_added: BTreeSet::new(),
             post_submit_bl_removed: BTreeSet::new(),
+            post_submit_bl_dis_added: BTreeSet::new(),
+            post_submit_bl_dis_removed: BTreeSet::new(),
+            post_submit_wl_added: BTreeSet::new(),
+            post_submit_wl_removed: BTreeSet::new(),
+            post_submit_wl_dis_added: BTreeSet::new(),
+            post_submit_wl_dis_removed: BTreeSet::new(),
         });
         Ok((seq, delta))
     }
@@ -592,20 +1104,234 @@ impl SettingsFormState {
         if self.revs.use_default_blacklist != pending.submitted_revs.use_default_blacklist {
             merged_draft.use_default_blacklist = self.draft.use_default_blacklist;
         }
-        if !pending.post_submit_bl_added.is_empty() || !pending.post_submit_bl_removed.is_empty() {
-            let mut set: BTreeSet<String> = merged_draft.custom_blacklist.into_iter().collect();
-            for app in &pending.post_submit_bl_removed {
-                set.remove(app);
-            }
-            for app in &pending.post_submit_bl_added {
-                set.insert(app.clone());
-            }
-            merged_draft.custom_blacklist = set.into_iter().collect();
+        if self.revs.use_builtin_meeting_apps != pending.submitted_revs.use_builtin_meeting_apps {
+            merged_draft.use_builtin_meeting_apps = self.draft.use_builtin_meeting_apps;
         }
+        if self.revs.whitelist_trigger_hold_secs
+            != pending.submitted_revs.whitelist_trigger_hold_secs
+        {
+            merged_draft.whitelist_trigger_hold_secs =
+                self.draft.whitelist_trigger_hold_secs.clone();
+        }
+
+        replay_set_edits(
+            &mut merged_draft.custom_blacklist,
+            &pending.post_submit_bl_added,
+            &pending.post_submit_bl_removed,
+        );
+        replay_set_edits(
+            &mut merged_draft.disabled_builtin_blacklist,
+            &pending.post_submit_bl_dis_added,
+            &pending.post_submit_bl_dis_removed,
+        );
+        replay_set_edits(
+            &mut merged_draft.meeting_whitelist,
+            &pending.post_submit_wl_added,
+            &pending.post_submit_wl_removed,
+        );
+        replay_set_edits(
+            &mut merged_draft.disabled_builtin_meeting_apps,
+            &pending.post_submit_wl_dis_added,
+            &pending.post_submit_wl_dis_removed,
+        );
         merged_draft.blacklist_input = self.draft.blacklist_input.clone();
+        merged_draft.whitelist_input = self.draft.whitelist_input.clone();
 
         self.baseline = new_baseline;
         self.draft = merged_draft;
+    }
+}
+
+fn replay_set_edits(
+    target: &mut Vec<String>,
+    added: &BTreeSet<String>,
+    removed: &BTreeSet<String>,
+) {
+    if added.is_empty() && removed.is_empty() {
+        return;
+    }
+    let mut set: BTreeSet<String> = target.iter().cloned().collect();
+    for item in removed {
+        set.remove(item);
+    }
+    for item in added {
+        set.insert(item.clone());
+    }
+    *target = set.into_iter().collect();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppRuleMembership {
+    MeetingBuiltIn,
+    MeetingCustom,
+    ExcludedBuiltIn,
+    ExcludedCustom,
+    None,
+}
+
+impl AppRuleMembership {
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::MeetingBuiltIn => "Built-in Meeting",
+            Self::MeetingCustom => "Custom Meeting",
+            Self::ExcludedBuiltIn => "Built-in Excluded",
+            Self::ExcludedCustom => "Custom Excluded",
+            Self::None => "Normal",
+        }
+    }
+
+    pub fn is_meeting(self) -> bool {
+        matches!(self, Self::MeetingBuiltIn | Self::MeetingCustom)
+    }
+
+    pub fn is_excluded(self) -> bool {
+        matches!(self, Self::ExcludedBuiltIn | Self::ExcludedCustom)
+    }
+}
+
+fn normalized_candidates(primary: &str, extras: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(1 + extras.len());
+    for raw in std::iter::once(primary).chain(extras.iter().map(String::as_str)) {
+        let norm = normalize_process_identifier(raw);
+        if !norm.is_empty() && !out.iter().any(|existing| existing == &norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+pub fn app_rule_membership_for_candidates(
+    candidates: &[String],
+    draft: &SettingsDraft,
+) -> AppRuleMembership {
+    if candidates.is_empty() {
+        return AppRuleMembership::None;
+    }
+    let blacklist = draft.to_blacklist_config();
+    let mut builtin_excluded = false;
+    for cand in candidates {
+        match blacklist.classify_identifier(cand) {
+            Some(BlacklistMatchKind::Custom) => return AppRuleMembership::ExcludedCustom,
+            Some(BlacklistMatchKind::BuiltIn) => builtin_excluded = true,
+            None => {}
+        }
+    }
+    if builtin_excluded {
+        return AppRuleMembership::ExcludedBuiltIn;
+    }
+    for cand in candidates {
+        if let Some(app_id) = classify_meeting_app(cand)
+            && draft.is_builtin_meeting_enabled(app_id.as_str())
+        {
+            return AppRuleMembership::MeetingBuiltIn;
+        }
+    }
+    let detector_cfg = draft.to_detector_config(blacklist);
+    for cand in candidates {
+        if detector_cfg.match_custom_whitelist_identifier(cand).is_some() {
+            return AppRuleMembership::MeetingCustom;
+        }
+    }
+    AppRuleMembership::None
+}
+
+pub fn app_rule_membership(identifier: &str, draft: &SettingsDraft) -> AppRuleMembership {
+    let candidates = normalized_candidates(identifier, &[]);
+    app_rule_membership_for_candidates(&candidates, draft)
+}
+
+pub fn active_audio_app_rule_membership(
+    app: &ActiveAudioAppSnapshot,
+    draft: &SettingsDraft,
+) -> AppRuleMembership {
+    let candidates = normalized_candidates(&app.identifier, &app.match_identifiers);
+    app_rule_membership_for_candidates(&candidates, draft)
+}
+
+pub fn format_active_audio_row_title(app: &ActiveAudioAppSnapshot) -> String {
+    let display = truncate_display_text(&app.app_name, 28);
+    let io_tag = match (app.is_output_active, app.is_input_active) {
+        (true, true) => "OUT · MIC",
+        (true, false) => "OUT",
+        (false, true) => "MIC",
+        (false, false) => "ACTIVE",
+    };
+    format!("{display}  [{io_tag}]")
+}
+
+pub fn filter_active_audio_apps(
+    apps: &[ActiveAudioAppSnapshot],
+    query: &str,
+) -> Vec<ActiveAudioAppSnapshot> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return apps.to_vec();
+    }
+    apps.iter()
+        .filter(|app| {
+            app.app_name.to_ascii_lowercase().contains(&q)
+                || app.identifier.to_ascii_lowercase().contains(&q)
+        })
+        .cloned()
+        .collect()
+}
+
+pub fn filter_installed_apps(
+    apps: &[InstalledApp],
+    query: &str,
+    limit: usize,
+) -> Vec<InstalledApp> {
+    let q = query.trim().to_ascii_lowercase();
+    apps.iter()
+        .filter(|app| {
+            q.is_empty()
+                || app.display_name.to_ascii_lowercase().contains(&q)
+                || app.identifier.to_ascii_lowercase().contains(&q)
+        })
+        .take(limit)
+        .cloned()
+        .collect()
+}
+
+pub fn filter_builtin_meeting_apps(query: &str) -> Vec<&'static BuiltinMeetingAppSpec> {
+    let q = query.trim().to_ascii_lowercase();
+    BUILTIN_MEETING_APPS
+        .iter()
+        .filter(|spec| {
+            q.is_empty()
+                || spec.key.contains(&q)
+                || spec.display_name.to_ascii_lowercase().contains(&q)
+                || spec.identifiers.iter().any(|id| id.contains(&q))
+        })
+        .collect()
+}
+
+pub fn filter_builtin_blacklist_entries(query: &str) -> Vec<&'static BuiltinBlacklistEntry> {
+    let q = query.trim().to_ascii_lowercase();
+    BUILTIN_BLACKLIST_ENTRIES
+        .iter()
+        .filter(|entry| {
+            q.is_empty()
+                || entry.identifier.contains(&q)
+                || entry.display_name.to_ascii_lowercase().contains(&q)
+                || entry.platform.contains(&q)
+        })
+        .collect()
+}
+
+pub fn truncate_display_text(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if max_chars == 0 {
+        return String::new();
+    }
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else if max_chars == 1 {
+        "…".to_owned()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars - 1).collect();
+        out.push('…');
+        out
     }
 }
 
@@ -1074,7 +1800,7 @@ impl TrayPresentation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use heard_recorder::runtime::RuntimeStartupArgs;
+    use heard_recorder::runtime::{AudioAppClassification, RuntimeStartupArgs};
     use std::path::PathBuf;
 
     fn sample_status() -> RuntimeStatusSnapshot {
@@ -1904,5 +2630,273 @@ mod tests {
             validated_web_console_url_for_status(&status).as_deref(),
             Some("https://heard.example.com")
         );
+    }
+
+    #[test]
+    fn end_grace_and_whitelist_hold_placeholders_match_recorder_defaults() {
+        let defaults = RecorderConfig::default();
+        assert_eq!(
+            DEFAULT_END_GRACE_PLACEHOLDER,
+            format_grace_secs(defaults.end_grace_secs)
+        );
+        assert_eq!(DEFAULT_END_GRACE_PLACEHOLDER, "15");
+        assert_eq!(
+            DEFAULT_WHITELIST_HOLD_PLACEHOLDER,
+            defaults.whitelist_trigger_hold_secs.to_string()
+        );
+        assert_eq!(DEFAULT_WHITELIST_HOLD_PLACEHOLDER, "1");
+    }
+
+    #[test]
+    fn whitelist_and_builtin_overrides_build_delta_and_survive_concurrent_save_receipt() {
+        let initial = RecorderConfig::default();
+        let mut form = SettingsFormState::from_load_result(Ok(initial));
+        assert!(!form.is_dirty());
+
+        form.edit_whitelist_input("com.Example.Meet".to_owned());
+        assert_eq!(
+            form.add_whitelist_entry().unwrap().as_deref(),
+            Some("com.example.meet")
+        );
+        assert!(!form.toggle_builtin_meeting_app("discord"));
+        assert!(!form.toggle_builtin_blacklist_app("com.spotify.client"));
+        form.edit_whitelist_trigger_hold_secs("3".to_owned());
+        assert!(form.is_dirty());
+
+        let (seq1, delta1) = form.begin_save().unwrap();
+        assert_eq!(delta1.patch.whitelist_trigger_hold_secs, Some(3));
+        assert_eq!(delta1.whitelist.added_apps, vec!["com.example.meet"]);
+        assert_eq!(delta1.whitelist.disabled_builtin_added, vec!["discord"]);
+        assert_eq!(
+            delta1.blacklist.disabled_builtin_added,
+            vec!["com.spotify.client"]
+        );
+
+        // Post-submit edit before save_done arrives must survive reconciliation.
+        form.edit_whitelist_input("com.post.submit".to_owned());
+        let _ = form.add_whitelist_entry().unwrap();
+        let disk_after_seq1 = RecorderConfig {
+            meeting_whitelist: vec!["com.example.meet".to_owned()],
+            disabled_builtin_meeting_apps: vec!["discord".to_owned()],
+            disabled_builtin_blacklist: vec!["com.spotify.client".to_owned()],
+            whitelist_trigger_hold_secs: 3,
+            ..RecorderConfig::default()
+        };
+        form.apply_save_done(seq1, Ok(disk_after_seq1));
+        assert_eq!(
+            form.draft.meeting_whitelist,
+            vec!["com.example.meet", "com.post.submit"]
+        );
+        assert_eq!(form.draft.disabled_builtin_meeting_apps, vec!["discord"]);
+        assert_eq!(
+            form.draft.disabled_builtin_blacklist,
+            vec!["com.spotify.client"]
+        );
+    }
+
+    #[test]
+    fn one_click_picker_and_search_filters_handle_conflicts_and_long_names() {
+        let mut form = SettingsFormState::from_load_result(Ok(RecorderConfig::default()));
+
+        // Spotify starts as built-in excluded.
+        assert_eq!(
+            app_rule_membership("com.spotify.client", &form.draft),
+            AppRuleMembership::ExcludedBuiltIn
+        );
+        // Clicking "+ Meeting" on Spotify disables the built-in blacklist override and adds to whitelist.
+        let msg = form
+            .pick_add_to_meeting_whitelist("com.spotify.client")
+            .unwrap();
+        assert!(msg.contains("com.spotify.client"));
+        assert_eq!(
+            app_rule_membership("com.spotify.client", &form.draft),
+            AppRuleMembership::MeetingCustom
+        );
+        assert!(
+            form.draft
+                .disabled_builtin_blacklist
+                .contains(&"com.spotify.client".to_owned())
+        );
+
+        // Clicking "+ Exclude" on Spotify removes it from whitelist and re-enables built-in exclusion.
+        let _ = form
+            .pick_add_to_exclusion_blacklist("com.spotify.client")
+            .unwrap();
+        assert_eq!(
+            app_rule_membership("com.spotify.client", &form.draft),
+            AppRuleMembership::ExcludedBuiltIn
+        );
+        assert!(!form.draft.meeting_whitelist.contains(&"com.spotify.client".to_owned()));
+
+        // Search filters & UTF-8 safe truncation
+        let active = vec![
+            ActiveAudioAppSnapshot {
+                app_name: "京ME 会议".to_owned(),
+                identifier: "com.jd.me".to_owned(),
+                match_identifiers: vec!["com.jd.me".to_owned()],
+                is_output_active: true,
+                is_input_active: true,
+                classification: AudioAppClassification::MeetingBuiltIn,
+            },
+            ActiveAudioAppSnapshot {
+                app_name: "Spotify".to_owned(),
+                identifier: "com.spotify.client".to_owned(),
+                match_identifiers: vec!["com.spotify.client".to_owned()],
+                is_output_active: true,
+                is_input_active: false,
+                classification: AudioAppClassification::ExcludedBuiltIn,
+            },
+        ];
+        assert_eq!(filter_active_audio_apps(&active, "jd.me").len(), 1);
+        assert_eq!(filter_active_audio_apps(&active, "京me").len(), 1);
+        assert!(filter_builtin_meeting_apps("discord").iter().any(|s| s.key == "discord"));
+        assert!(filter_builtin_meeting_apps("welink").iter().any(|s| s.key == "welink"));
+        assert!(filter_builtin_meeting_apps("京me").iter().any(|s| s.key == "jd_me"));
+        assert!(
+            filter_builtin_blacklist_entries("spotify")
+                .iter()
+                .any(|e| e.identifier == "com.spotify.client")
+        );
+
+        let installed = vec![
+            InstalledApp {
+                display_name: "Discord".to_owned(),
+                identifier: "com.hnc.discord".to_owned(),
+                source: crate::platform::InstalledAppSource::MacosApplications,
+            },
+            InstalledApp {
+                display_name: "WeLink".to_owned(),
+                identifier: "com.huawei.welink".to_owned(),
+                source: crate::platform::InstalledAppSource::MacosApplications,
+            },
+        ];
+        assert_eq!(filter_installed_apps(&installed, "welink", 10).len(), 1);
+        assert_eq!(filter_installed_apps(&installed, "", 1).len(), 1);
+        assert_eq!(truncate_display_text("京ME超长会议名称测试", 5), "京ME超…");
+    }
+
+    #[test]
+    fn prefix_exclusion_classification_and_conflict_note_match_recorder_precedence() {
+        let mut form = SettingsFormState::from_load_result(Ok(RecorderConfig {
+            custom_blacklist: vec!["com.example.suite".to_owned()],
+            ..RecorderConfig::default()
+        }));
+
+        // Child bundle ID inherits parent exclusion, matching recorder prefix precedence.
+        assert_eq!(
+            app_rule_membership("com.example.suite.meet", &form.draft),
+            AppRuleMembership::ExcludedCustom
+        );
+
+        // Clicking "+ Meeting" on child ID must NOT silently delete parent rule or claim it will record.
+        let err = form
+            .pick_add_to_meeting_whitelist("com.example.suite.meet")
+            .unwrap_err();
+        assert!(
+            err.contains("com.example.suite"),
+            "conflict message must name blocking parent exclusion rule: {err}"
+        );
+        assert!(form.draft.custom_blacklist.contains(&"com.example.suite".to_owned()));
+        assert!(!form.draft.meeting_whitelist.contains(&"com.example.suite.meet".to_owned()));
+        assert_eq!(
+            app_rule_membership("com.example.suite.meet", &form.draft),
+            AppRuleMembership::ExcludedCustom
+        );
+
+        // Once the parent rule is removed, child can be added cleanly.
+        assert!(form.remove_blacklist_entry("com.example.suite"));
+        let msg = form
+            .pick_add_to_meeting_whitelist("com.example.suite.meet")
+            .unwrap();
+        assert!(msg.contains("com.example.suite.meet"));
+        assert_eq!(
+            app_rule_membership("com.example.suite.meet", &form.draft),
+            AppRuleMembership::MeetingCustom
+        );
+        assert_eq!(
+            app_rule_membership("com.example.suite.meet.helper", &form.draft),
+            AppRuleMembership::MeetingCustom
+        );
+
+        // Reactive active audio row title transitions (OUT -> OUT · MIC -> MIC -> ACTIVE).
+        let mut app = ActiveAudioAppSnapshot {
+            app_name: "Discord".to_owned(),
+            identifier: "com.hnc.discord".to_owned(),
+            match_identifiers: vec!["com.hnc.discord".to_owned()],
+            is_output_active: true,
+            is_input_active: false,
+            classification: AudioAppClassification::MeetingBuiltIn,
+        };
+        assert_eq!(format_active_audio_row_title(&app), "Discord  [OUT]");
+        app.is_input_active = true;
+        assert_eq!(format_active_audio_row_title(&app), "Discord  [OUT · MIC]");
+        app.is_output_active = false;
+        assert_eq!(format_active_audio_row_title(&app), "Discord  [MIC]");
+        app.is_input_active = false;
+        assert_eq!(format_active_audio_row_title(&app), "Discord  [ACTIVE]");
+    }
+
+    #[test]
+    fn msix_candidate_classification_and_atomic_conflict_validation_never_partially_mutate() {
+        // 1. MSIX app carrying exe ("meet.exe") + package family name ("com.example.suite.meet_123456789abcd")
+        //    under parent custom exclusion "com.example.suite".
+        let mut form = SettingsFormState::from_load_result(Ok(RecorderConfig {
+            custom_blacklist: vec![
+                "com.example.suite".to_owned(),
+                "meet.exe".to_owned(),
+            ],
+            ..RecorderConfig::default()
+        }));
+        assert!(!form.is_dirty());
+
+        let msix_app = ActiveAudioAppSnapshot {
+            app_name: "Suite Meet".to_owned(),
+            identifier: "meet.exe".to_owned(),
+            match_identifiers: vec![
+                "meet.exe".to_owned(),
+                "com.example.suite.meet_123456789abcd".to_owned(),
+            ],
+            is_output_active: true,
+            is_input_active: true,
+            classification: AudioAppClassification::ExcludedCustom,
+        };
+        assert_eq!(
+            active_audio_app_rule_membership(&msix_app, &form.draft),
+            AppRuleMembership::ExcludedCustom
+        );
+
+        let draft_before = form.draft.clone();
+        let err = form
+            .pick_add_to_meeting_whitelist_with_candidates(
+                &msix_app.identifier,
+                &msix_app.match_identifiers,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("com.example.suite"),
+            "error must name blocking parent exclusion rule: {err}"
+        );
+        // Atomic: exact child "meet.exe" MUST NOT have been removed when parent rule still blocks!
+        assert_eq!(form.draft, draft_before);
+        assert!(
+            !form.is_dirty(),
+            "failed + Meeting conflict must leave is_dirty() == false"
+        );
+
+        // 2. Same atomicity check when both parent and exact child bundle ID are in custom_blacklist.
+        let mut child_form = SettingsFormState::from_load_result(Ok(RecorderConfig {
+            custom_blacklist: vec![
+                "com.example.suite".to_owned(),
+                "com.example.suite.meet".to_owned(),
+            ],
+            ..RecorderConfig::default()
+        }));
+        let child_before = child_form.draft.clone();
+        let err2 = child_form
+            .pick_add_to_meeting_whitelist("com.example.suite.meet")
+            .unwrap_err();
+        assert!(err2.contains("com.example.suite"));
+        assert_eq!(child_form.draft, child_before);
+        assert!(!child_form.is_dirty());
     }
 }

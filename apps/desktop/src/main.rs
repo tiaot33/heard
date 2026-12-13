@@ -1,20 +1,25 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use heard_desktop::model::{
-    ConnectionTestState, ConnectionTestTone, ProbeContext, QuickStartDraft, SettingsDraft,
-    SettingsFormState, StatusTone, TokenEditAction, TrayPresentation, effective_server_url_for_ui,
-    primary_alert, validated_web_console_url_for_settings, validated_web_console_url_for_status,
+    AppRuleMembership, ConnectionTestState, ConnectionTestTone, DEFAULT_END_GRACE_PLACEHOLDER,
+    DEFAULT_WHITELIST_HOLD_PLACEHOLDER, ProbeContext, QuickStartDraft, SettingsDraft,
+    SettingsFormState, StatusTone, TokenEditAction, TrayPresentation,
+    active_audio_app_rule_membership, app_rule_membership, effective_server_url_for_ui,
+    filter_active_audio_apps, filter_builtin_blacklist_entries, filter_builtin_meeting_apps,
+    filter_installed_apps, format_active_audio_row_title, primary_alert, truncate_display_text,
+    validated_web_console_url_for_settings, validated_web_console_url_for_status,
 };
 use heard_desktop::platform::{
-    SystemSettingsPane, open_directory, open_http_url, open_system_settings,
+    InstalledApp, SystemSettingsPane, discover_installed_apps, open_directory, open_http_url,
+    open_system_settings,
 };
 use heard_desktop::tray::{TrayActions, mount_tray};
 use heard_recorder::cli::{AudioCodec, RecorderConfig};
 use heard_recorder::current_rss_mb;
 use heard_recorder::meta::default_data_dir;
 use heard_recorder::runtime::{
-    PlatformAlertKind, RecorderRuntime, RecorderRuntimeHandle, RuntimeStartupArgs,
-    RuntimeStatusSnapshot, install_termination_handler,
+    ActiveAudioAppSnapshot, PlatformAlertKind, RecorderRuntime, RecorderRuntimeHandle,
+    RuntimeStartupArgs, RuntimeStatusSnapshot, install_termination_handler,
 };
 use heard_recorder::uploader::{ServerConnectionReport, probe_server_connection};
 use nsh_base::{button, switch, theme};
@@ -140,6 +145,22 @@ fn emit_connection_test_done(host: &HostChannel, seq: u64, report: &ServerConnec
     }
 }
 
+fn emit_installed_apps_loaded(host: &HostChannel, apps: &[InstalledApp]) {
+    if let Ok(payload) = serde_json::to_value(apps)
+        && let Ok(json_val) = serde_json::from_value::<JsonValue>(payload)
+    {
+        let _ = host.send("installed_apps_loaded", json_val);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppPickerTab {
+    ActiveAudio,
+    InstalledApps,
+}
+
+const INSTALLED_APPS_RENDER_CAP: usize = 40;
+
 fn styled_input(
     value_fn: impl Fn() -> String + 'static,
     on_change_fn: impl Fn(&str) + 'static,
@@ -244,6 +265,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     let window_focus_tick = signal(0u64);
     let advanced_open = signal(false);
 
+    let picker_tab = signal(AppPickerTab::ActiveAudio);
+    let picker_search = signal(String::new());
+    let installed_apps_sig = signal(Vec::<InstalledApp>::new());
+    let installed_apps_loading = signal(false);
+    let installed_apps_loaded_once = signal(false);
+    let builtin_meeting_open = signal(false);
+    let builtin_meeting_search = signal(String::new());
+    let builtin_blacklist_open = signal(false);
+    let builtin_blacklist_search = signal(String::new());
+
     let form_sig = signal(initial_form);
     let conn_test_sig = signal(ConnectionTestState::default());
     let quick_dialog_draft_sig = signal(QuickStartDraft::default());
@@ -284,8 +315,33 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         settings_visible.set(window_mode.get() == ActiveWindowMode::Settings);
     });
 
+    let trigger_installed_apps_scan = {
+        let host_scan = g.host.clone();
+        move || {
+            if installed_apps_loading.get_untracked() {
+                return;
+            }
+            installed_apps_loading.set(true);
+            let host = host_scan.clone();
+            let spawn_res = thread::Builder::new()
+                .name("heard-app-discovery".to_owned())
+                .spawn(move || {
+                    let apps = std::panic::catch_unwind(discover_installed_apps).unwrap_or_default();
+                    emit_installed_apps_loaded(&host, &apps);
+                });
+            if spawn_res.is_err() {
+                installed_apps_loading.set(false);
+            }
+        }
+    };
+
+    if g.open_settings_on_launch {
+        trigger_installed_apps_scan();
+    }
+
     let open_or_focus_settings = {
         let g_open = Arc::clone(&g);
+        let scan_apps = trigger_installed_apps_scan.clone();
         move |force_reload: bool| {
             let currently_visible = window_mode.get_untracked() == ActiveWindowMode::Settings;
             let currently_dirty = form_sig.with_untracked(SettingsFormState::is_dirty);
@@ -294,6 +350,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 form_sig.update(|f| f.reload_from_disk(res));
             }
             status_sig.set(g_open.runtime.status_snapshot());
+            if !installed_apps_loaded_once.get_untracked() {
+                scan_apps();
+            }
             if force_reload {
                 invalidate_conn_test();
             } else {
@@ -439,6 +498,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 _ => {}
             }
         }
+    });
+
+    on_host_event("installed_apps_loaded", move |val| {
+        if let Ok(json_val) = serde_json::to_value(val)
+            && let Ok(apps) = serde_json::from_value::<Vec<InstalledApp>>(json_val)
+        {
+            installed_apps_sig.set(apps);
+        }
+        installed_apps_loaded_once.set(true);
+        installed_apps_loading.set(false);
     });
 
     on_host_event("connection_test_done", move |val| {
@@ -660,6 +729,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
 
     let g_win = Arc::clone(&g);
     let open_reload_btn = open_or_focus_settings.clone();
+    let scan_apps_win = trigger_installed_apps_scan.clone();
     let heard_window: Window = app_window()
         .id("settings")
         .title(move || match window_mode.get() {
@@ -668,7 +738,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 "Heard — Recorder Settings".to_owned()
             }
         })
-        .default_size(size(px(760.0), px(780.0)))
+        .default_size(size(px(820.0), px(820.0)))
         .attributes(hide_on_close_attrs())
         .open(window_mounted)
         .on_close_press(move |_| {
@@ -720,6 +790,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             let g_qs = Arc::clone(&g_win);
             let g_settings = Arc::clone(&g_win);
             let open_reload_settings = open_reload_btn.clone();
+            let scan_apps_settings = scan_apps_win.clone();
 
             view()
                 .flex_1()
@@ -844,6 +915,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         let g_dir_btn = Arc::clone(&g_settings);
                         let reload_on_err = open_reload_settings.clone();
                         let revert_reload = open_reload_settings.clone();
+                        let refresh_apps_btn = scan_apps_settings.clone();
 
                         let do_save = move || {
                             let mut begin_res = Err(String::new());
@@ -1542,13 +1614,14 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 ),
                         )
                         .child(
-                            view()
-                                .flex_row()
-                                .gap(px(12.0))
+                            card()
+                                .child(section_title("RECORDING & AUTO-DETECT"))
                                 .child(
-                                    card()
-                                        .flex_1()
-                                        .child(section_title("RECORDING & AUTO-DETECT"))
+                                    view()
+                                        .flex_row()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap(px(12.0))
                                         .child(
                                             switch()
                                                 .checked(move || form_sig.get().draft.auto_detect)
@@ -1638,95 +1711,989 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 }),
                                                         ),
                                                 ),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .gap(px(8.0))
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    text("Pre-roll (s)")
+                                                        .text_size(px(11.0))
+                                                        .text_color(move || {
+                                                            theme().muted_foreground
+                                                        }),
+                                                )
+                                                .child(styled_input(
+                                                    move || form_sig.get().draft.preroll_secs,
+                                                    move |next| {
+                                                        form_sig.update(|f| {
+                                                            f.edit_preroll_secs(next.to_owned())
+                                                        });
+                                                    },
+                                                    "10",
+                                                    false,
+                                                )),
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    text("Chunk (s)")
+                                                        .text_size(px(11.0))
+                                                        .text_color(move || {
+                                                            theme().muted_foreground
+                                                        }),
+                                                )
+                                                .child(styled_input(
+                                                    move || form_sig.get().draft.chunk_secs,
+                                                    move |next| {
+                                                        form_sig.update(|f| {
+                                                            f.edit_chunk_secs(next.to_owned())
+                                                        });
+                                                    },
+                                                    "60",
+                                                    false,
+                                                )),
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    text("End Grace (s)")
+                                                        .text_size(px(11.0))
+                                                        .text_color(move || {
+                                                            theme().muted_foreground
+                                                        }),
+                                                )
+                                                .child(styled_input(
+                                                    move || form_sig.get().draft.end_grace_secs,
+                                                    move |next| {
+                                                        form_sig.update(|f| {
+                                                            f.edit_end_grace_secs(next.to_owned())
+                                                        });
+                                                    },
+                                                    DEFAULT_END_GRACE_PLACEHOLDER,
+                                                    false,
+                                                )),
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    text("Whitelist Hold (s)")
+                                                        .text_size(px(11.0))
+                                                        .text_color(move || {
+                                                            theme().muted_foreground
+                                                        }),
+                                                )
+                                                .child(styled_input(
+                                                    move || {
+                                                        form_sig
+                                                            .get()
+                                                            .draft
+                                                            .whitelist_trigger_hold_secs
+                                                    },
+                                                    move |next| {
+                                                        form_sig.update(|f| {
+                                                            f.edit_whitelist_trigger_hold_secs(
+                                                                next.to_owned(),
+                                                            )
+                                                        });
+                                                    },
+                                                    DEFAULT_WHITELIST_HOLD_PLACEHOLDER,
+                                                    false,
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            card()
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(section_title(
+                                            "APP PICKER · ACTIVE AUDIO & INSTALLED APPS",
+                                        ))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    button()
+                                                        .on_press(move || {
+                                                            picker_tab
+                                                                .set(AppPickerTab::ActiveAudio);
+                                                        })
+                                                        .px(px(9.0))
+                                                        .py(px(3.5))
+                                                        .rounded(px(6.0))
+                                                        .border_1()
+                                                        .border_color(move || {
+                                                            if picker_tab.get()
+                                                                == AppPickerTab::ActiveAudio
+                                                            {
+                                                                theme().primary
+                                                            } else {
+                                                                theme().border
+                                                            }
+                                                        })
+                                                        .bg(move || theme().background)
+                                                        .child(
+                                                            text(move || {
+                                                                format!(
+                                                                    "Active Audio ({})",
+                                                                    status_sig
+                                                                        .get()
+                                                                        .active_audio_apps
+                                                                        .len()
+                                                                )
+                                                            })
+                                                            .text_size(px(11.5))
+                                                            .text_color(move || theme().foreground),
+                                                        ),
+                                                )
+                                                .child(
+                                                    button()
+                                                        .on_press(move || {
+                                                            picker_tab
+                                                                .set(AppPickerTab::InstalledApps);
+                                                        })
+                                                        .px(px(9.0))
+                                                        .py(px(3.5))
+                                                        .rounded(px(6.0))
+                                                        .border_1()
+                                                        .border_color(move || {
+                                                            if picker_tab.get()
+                                                                == AppPickerTab::InstalledApps
+                                                            {
+                                                                theme().primary
+                                                            } else {
+                                                                theme().border
+                                                            }
+                                                        })
+                                                        .bg(move || theme().background)
+                                                        .child(
+                                                            text(move || {
+                                                                if installed_apps_loading.get() {
+                                                                    "Installed Apps (…)".to_owned()
+                                                                } else {
+                                                                    format!(
+                                                                        "Installed Apps ({})",
+                                                                        installed_apps_sig
+                                                                            .get()
+                                                                            .len()
+                                                                    )
+                                                                }
+                                                            })
+                                                            .text_size(px(11.5))
+                                                            .text_color(move || theme().foreground),
+                                                        ),
+                                                )
+                                                .child(secondary_button("Refresh", {
+                                                    let scan = refresh_apps_btn.clone();
+                                                    move || {
+                                                        scan();
+                                                        set_feedback(
+                                                            false,
+                                                            false,
+                                                            "Refreshing installed apps..."
+                                                                .to_owned(),
+                                                        );
+                                                    }
+                                                })),
+                                        ),
+                                )
+                                .child(styled_input(
+                                    move || picker_search.get(),
+                                    move |next| {
+                                        picker_search.set(next.to_owned());
+                                    },
+                                    "Search active or installed apps by name, bundle ID, or .exe...",
+                                    false,
+                                ))
+                                .child(when(
+                                    move || picker_tab.get() == AppPickerTab::ActiveAudio,
+                                    move || {
+                                        view()
+                                            .gap(px(4.0))
+                                            .child(when(
+                                                move || {
+                                                    filter_active_audio_apps(
+                                                        &status_sig.get().active_audio_apps,
+                                                        &picker_search.get(),
+                                                    )
+                                                    .is_empty()
+                                                },
+                                                || {
+                                                    text("No matching active audio apps right now. Play audio / join a call, or switch to Installed Apps.")
+                                                        .text_size(px(11.5))
+                                                        .text_color(move || {
+                                                            theme().muted_foreground
+                                                        })
+                                                },
+                                            ))
+                                            .child(each(
+                                                move || {
+                                                    filter_active_audio_apps(
+                                                        &status_sig.get().active_audio_apps,
+                                                        &picker_search.get(),
+                                                    )
+                                                },
+                                                |app: &ActiveAudioAppSnapshot| {
+                                                    app.identifier.clone()
+                                                },
+                                                move |app_sig, _idx| {
+                                                    view()
+                                                        .flex_row()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .px(px(8.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(move || theme().background)
+                                                        .border_1()
+                                                        .border_color(move || theme().border)
+                                                        .child(
+                                                            view()
+                                                                .flex_1()
+                                                                .gap(px(1.5))
+                                                                .child(
+                                                                    text(move || {
+                                                                        format_active_audio_row_title(
+                                                                            &app_sig.get(),
+                                                                        )
+                                                                    })
+                                                                    .text_size(px(12.0))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(move || {
+                                                                        theme().foreground
+                                                                    }),
+                                                                )
+                                                                .child(
+                                                                    text(move || {
+                                                                        let snap = app_sig.get();
+                                                                        let id_short =
+                                                                            truncate_display_text(
+                                                                                &snap.identifier,
+                                                                                36,
+                                                                            );
+                                                                        let membership =
+                                                                            active_audio_app_rule_membership(
+                                                                                &snap,
+                                                                                &form_sig
+                                                                                    .get()
+                                                                                    .draft,
+                                                                            );
+                                                                        format!(
+                                                                            "{id_short} · {}",
+                                                                            membership
+                                                                                .badge_label()
+                                                                        )
+                                                                    })
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(move || {
+                                                                        theme().muted_foreground
+                                                                    }),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            view()
+                                                                .flex_row()
+                                                                .gap(px(5.0))
+                                                                .child(
+                                                                    button()
+                                                                        .on_press(move || {
+                                                                            let snap = app_sig
+                                                                                .get_untracked();
+                                                                            let mut res =
+                                                                                Ok(String::new());
+                                                                            form_sig.update(|f| {
+                                                                                res = f.pick_add_to_meeting_whitelist_with_candidates(
+                                                                                    &snap.identifier,
+                                                                                    &snap.match_identifiers,
+                                                                                );
+                                                                            });
+                                                                            match res {
+                                                                                Ok(msg) => set_feedback(false, false, msg),
+                                                                                Err(err) => set_feedback(true, false, err),
+                                                                            }
+                                                                        })
+                                                                        .px(px(8.0))
+                                                                        .py(px(3.0))
+                                                                        .rounded(px(5.0))
+                                                                        .border_1()
+                                                                        .border_color(move || {
+                                                                            if active_audio_app_rule_membership(
+                                                                                &app_sig.get(),
+                                                                                &form_sig
+                                                                                    .get()
+                                                                                    .draft,
+                                                                            )
+                                                                            .is_meeting()
+                                                                            {
+                                                                                theme().primary
+                                                                            } else {
+                                                                                theme().border
+                                                                            }
+                                                                        })
+                                                                        .child(
+                                                                            text(move || {
+                                                                                if active_audio_app_rule_membership(
+                                                                                    &app_sig.get(),
+                                                                                    &form_sig.get().draft,
+                                                                                )
+                                                                                .is_meeting()
+                                                                                {
+                                                                                    "Meeting ✓"
+                                                                                } else {
+                                                                                    "+ Meeting"
+                                                                                }
+                                                                            })
+                                                                            .text_size(px(11.0))
+                                                                            .text_color(move || {
+                                                                                theme().foreground
+                                                                            }),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    button()
+                                                                        .on_press(move || {
+                                                                            let id_excl = app_sig
+                                                                                .get_untracked()
+                                                                                .identifier;
+                                                                            let mut res =
+                                                                                Ok(String::new());
+                                                                            form_sig.update(|f| {
+                                                                                res = f.pick_add_to_exclusion_blacklist(&id_excl);
+                                                                            });
+                                                                            match res {
+                                                                                Ok(msg) => set_feedback(false, false, msg),
+                                                                                Err(err) => set_feedback(true, false, err),
+                                                                            }
+                                                                        })
+                                                                        .px(px(8.0))
+                                                                        .py(px(3.0))
+                                                                        .rounded(px(5.0))
+                                                                        .border_1()
+                                                                        .border_color(move || {
+                                                                            if active_audio_app_rule_membership(
+                                                                                &app_sig.get(),
+                                                                                &form_sig
+                                                                                    .get()
+                                                                                    .draft,
+                                                                            )
+                                                                            .is_excluded()
+                                                                            {
+                                                                                theme().destructive
+                                                                            } else {
+                                                                                theme().border
+                                                                            }
+                                                                        })
+                                                                        .child(
+                                                                            text(move || {
+                                                                                if active_audio_app_rule_membership(
+                                                                                    &app_sig.get(),
+                                                                                    &form_sig.get().draft,
+                                                                                )
+                                                                                .is_excluded()
+                                                                                {
+                                                                                    "Excluded ✓"
+                                                                                } else {
+                                                                                    "+ Exclude"
+                                                                                }
+                                                                            })
+                                                                            .text_size(px(11.0))
+                                                                            .text_color(move || {
+                                                                                theme().foreground
+                                                                            }),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                },
+                                            ))
+                                    },
+                                ))
+                                .child(when(
+                                    move || picker_tab.get() == AppPickerTab::InstalledApps,
+                                    move || {
+                                        view()
+                                            .gap(px(4.0))
+                                            .child(when(
+                                                move || {
+                                                    installed_apps_loading.get()
+                                                        && installed_apps_sig.get().is_empty()
+                                                },
+                                                || {
+                                                    text("Scanning installed applications...")
+                                                        .text_size(px(11.5))
+                                                        .text_color(move || {
+                                                            theme().muted_foreground
+                                                        })
+                                                },
+                                            ))
+                                            .child(when(
+                                                move || {
+                                                    !installed_apps_loading.get()
+                                                        && filter_installed_apps(
+                                                            &installed_apps_sig.get(),
+                                                            &picker_search.get(),
+                                                            INSTALLED_APPS_RENDER_CAP,
+                                                        )
+                                                        .is_empty()
+                                                },
+                                                || {
+                                                    text("No matching installed apps found. You can also enter a bundle ID or .exe manually below.")
+                                                        .text_size(px(11.5))
+                                                        .text_color(move || {
+                                                            theme().muted_foreground
+                                                        })
+                                                },
+                                            ))
+                                            .child(each(
+                                                move || {
+                                                    filter_installed_apps(
+                                                        &installed_apps_sig.get(),
+                                                        &picker_search.get(),
+                                                        INSTALLED_APPS_RENDER_CAP,
+                                                    )
+                                                },
+                                                |app: &InstalledApp| app.identifier.clone(),
+                                                move |app_sig, _idx| {
+                                                    let app = app_sig.get_untracked();
+                                                    let id_meet = app.identifier.clone();
+                                                    let id_excl = app.identifier.clone();
+                                                    let id_badge = app.identifier.clone();
+                                                    let id_btn_m = app.identifier.clone();
+                                                    let id_btn_e = app.identifier.clone();
+                                                    let display = truncate_display_text(
+                                                        &app.display_name,
+                                                        30,
+                                                    );
+                                                    let id_short =
+                                                        truncate_display_text(&app.identifier, 38);
+                                                    view()
+                                                        .flex_row()
+                                                        .justify_between()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .px(px(8.0))
+                                                        .py(px(4.5))
+                                                        .rounded(px(6.0))
+                                                        .bg(move || theme().background)
+                                                        .border_1()
+                                                        .border_color(move || theme().border)
+                                                        .child(
+                                                            view()
+                                                                .flex_1()
+                                                                .gap(px(1.5))
+                                                                .child(
+                                                                    text(display)
+                                                                        .text_size(px(12.0))
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                        .text_color(move || {
+                                                                            theme().foreground
+                                                                        }),
+                                                                )
+                                                                .child(
+                                                                    text(move || {
+                                                                        let membership =
+                                                                            app_rule_membership(
+                                                                                &id_badge,
+                                                                                &form_sig
+                                                                                    .get()
+                                                                                    .draft,
+                                                                            );
+                                                                        if membership
+                                                                            == AppRuleMembership::None
+                                                                        {
+                                                                            id_short.clone()
+                                                                        } else {
+                                                                            format!(
+                                                                                "{id_short} · {}",
+                                                                                membership
+                                                                                    .badge_label()
+                                                                            )
+                                                                        }
+                                                                    })
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(move || {
+                                                                        theme().muted_foreground
+                                                                    }),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            view()
+                                                                .flex_row()
+                                                                .gap(px(5.0))
+                                                                .child(
+                                                                    button()
+                                                                        .on_press(move || {
+                                                                            let mut res =
+                                                                                Ok(String::new());
+                                                                            form_sig.update(|f| {
+                                                                                res = f.pick_add_to_meeting_whitelist(&id_meet);
+                                                                            });
+                                                                            match res {
+                                                                                Ok(msg) => set_feedback(false, false, msg),
+                                                                                Err(err) => set_feedback(true, false, err),
+                                                                            }
+                                                                        })
+                                                                        .px(px(8.0))
+                                                                        .py(px(3.0))
+                                                                        .rounded(px(5.0))
+                                                                        .border_1()
+                                                                        .border_color(move || {
+                                                                            if app_rule_membership(
+                                                                                &id_btn_m,
+                                                                                &form_sig
+                                                                                    .get()
+                                                                                    .draft,
+                                                                            )
+                                                                            .is_meeting()
+                                                                            {
+                                                                                theme().primary
+                                                                            } else {
+                                                                                theme().border
+                                                                            }
+                                                                        })
+                                                                        .child(
+                                                                            text(move || {
+                                                                                if app_rule_membership(
+                                                                                    &app_sig.get().identifier,
+                                                                                    &form_sig.get().draft,
+                                                                                )
+                                                                                .is_meeting()
+                                                                                {
+                                                                                    "Meeting ✓"
+                                                                                } else {
+                                                                                    "+ Meeting"
+                                                                                }
+                                                                            })
+                                                                            .text_size(px(11.0))
+                                                                            .text_color(move || {
+                                                                                theme().foreground
+                                                                            }),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    button()
+                                                                        .on_press(move || {
+                                                                            let mut res =
+                                                                                Ok(String::new());
+                                                                            form_sig.update(|f| {
+                                                                                res = f.pick_add_to_exclusion_blacklist(&id_excl);
+                                                                            });
+                                                                            match res {
+                                                                                Ok(msg) => set_feedback(false, false, msg),
+                                                                                Err(err) => set_feedback(true, false, err),
+                                                                            }
+                                                                        })
+                                                                        .px(px(8.0))
+                                                                        .py(px(3.0))
+                                                                        .rounded(px(5.0))
+                                                                        .border_1()
+                                                                        .border_color(move || {
+                                                                            if app_rule_membership(
+                                                                                &id_btn_e,
+                                                                                &form_sig
+                                                                                    .get()
+                                                                                    .draft,
+                                                                            )
+                                                                            .is_excluded()
+                                                                            {
+                                                                                theme().destructive
+                                                                            } else {
+                                                                                theme().border
+                                                                            }
+                                                                        })
+                                                                        .child(
+                                                                            text(move || {
+                                                                                if app_rule_membership(
+                                                                                    &app_sig.get().identifier,
+                                                                                    &form_sig.get().draft,
+                                                                                )
+                                                                                .is_excluded()
+                                                                                {
+                                                                                    "Excluded ✓"
+                                                                                } else {
+                                                                                    "+ Exclude"
+                                                                                }
+                                                                            })
+                                                                            .text_size(px(11.0))
+                                                                            .text_color(move || {
+                                                                                theme().foreground
+                                                                            }),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                },
+                                            ))
+                                            .child(when(
+                                                move || {
+                                                    let total = installed_apps_sig.get().len();
+                                                    picker_search.get().trim().is_empty()
+                                                        && total > INSTALLED_APPS_RENDER_CAP
+                                                },
+                                                move || {
+                                                    text(move || {
+                                                        format!(
+                                                            "Showing first {INSTALLED_APPS_RENDER_CAP} of {} installed apps — type in Search above to filter.",
+                                                            installed_apps_sig.get().len()
+                                                        )
+                                                    })
+                                                    .text_size(px(10.5))
+                                                    .text_color(move || theme().muted_foreground)
+                                                },
+                                            ))
+                                    },
+                                )),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .gap(px(12.0))
+                                .child(
+                                    card()
+                                        .flex_1()
+                                        .child(section_title("MEETING WHITELIST"))
+                                        .child(
+                                            switch()
+                                                .checked(move || {
+                                                    form_sig.get().draft.use_builtin_meeting_apps
+                                                })
+                                                .on_change(move |&v: &bool| {
+                                                    form_sig.update(|f| {
+                                                        f.edit_use_builtin_meeting_apps(v)
+                                                    });
+                                                })
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .track_class("w-9 rounded-full bg-muted p-0.5 checked:bg-primary")
+                                                .thumb_class("size-4 rounded-full bg-background checked:translate-x-4")
+                                                .child(
+                                                    text(move || {
+                                                        let d = form_sig.get().draft;
+                                                        format!(
+                                                            "Built-in meeting apps ({}/{} active)",
+                                                            d.active_builtin_meeting_count(),
+                                                            SettingsDraft::builtin_meeting_count()
+                                                        )
+                                                    })
+                                                    .text_size(px(12.0))
+                                                    .text_color(move || theme().foreground),
+                                                ),
+                                        )
+                                        .child(
+                                            button()
+                                                .on_press(move || {
+                                                    builtin_meeting_open
+                                                        .set(!builtin_meeting_open.get());
+                                                })
+                                                .flex_row()
+                                                .justify_between()
+                                                .items_center()
+                                                .px(px(8.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
+                                                .bg(move || theme().background)
+                                                .border_1()
+                                                .border_color(move || theme().border)
+                                                .child(
+                                                    text(move || {
+                                                        let d = form_sig.get().draft;
+                                                        let arrow = if builtin_meeting_open.get() {
+                                                            "▾"
+                                                        } else {
+                                                            "▸"
+                                                        };
+                                                        format!(
+                                                            "{arrow} Inspect built-in meeting apps ({}/{})",
+                                                            d.active_builtin_meeting_count(),
+                                                            SettingsDraft::builtin_meeting_count()
+                                                        )
+                                                    })
+                                                    .text_size(px(11.5))
+                                                    .text_color(move || theme().foreground),
+                                                )
+                                                .child(
+                                                    text(move || {
+                                                        if builtin_meeting_open.get() {
+                                                            "Hide"
+                                                        } else {
+                                                            "Show"
+                                                        }
+                                                    })
+                                                    .text_size(px(11.0))
+                                                    .text_color(move || theme().primary),
+                                                ),
+                                        )
+                                        .child(when(
+                                            move || builtin_meeting_open.get(),
+                                            move || {
+                                                view()
+                                                    .gap(px(4.0))
+                                                    .child(styled_input(
+                                                        move || builtin_meeting_search.get(),
+                                                        move |next| {
+                                                            builtin_meeting_search
+                                                                .set(next.to_owned());
+                                                        },
+                                                        "Filter built-in meeting apps...",
+                                                        false,
+                                                    ))
+                                                    .child(each(
+                                                        move || {
+                                                            filter_builtin_meeting_apps(
+                                                                &builtin_meeting_search.get(),
+                                                            )
+                                                            .into_iter()
+                                                            .map(|s| s.key.to_owned())
+                                                            .collect::<Vec<String>>()
+                                                        },
+                                                        |k: &String| k.clone(),
+                                                        move |key_sig, _idx| {
+                                                            let key = key_sig.get_untracked();
+                                                            let key_toggle = key.clone();
+                                                            let key_state = key.clone();
+                                                            let key_state_txt = key.clone();
+                                                            let spec = heard_recorder::detect::rules::builtin_meeting_app_spec(&key);
+                                                            let title = spec
+                                                                .map(|s| s.display_name)
+                                                                .unwrap_or(key.as_str())
+                                                                .to_owned();
+                                                            let ids_hint = spec
+                                                                .map(|s| {
+                                                                    truncate_display_text(
+                                                                        &s.identifiers.join(", "),
+                                                                        34,
+                                                                    )
+                                                                })
+                                                                .unwrap_or_default();
+                                                            view()
+                                                                .flex_row()
+                                                                .justify_between()
+                                                                .items_center()
+                                                                .gap(px(6.0))
+                                                                .px(px(8.0))
+                                                                .py(px(3.5))
+                                                                .rounded(px(5.0))
+                                                                .bg(move || theme().background)
+                                                                .border_1()
+                                                                .border_color(move || theme().border)
+                                                                .child(
+                                                                    view()
+                                                                        .flex_1()
+                                                                        .gap(px(1.0))
+                                                                        .child(
+                                                                            text(title)
+                                                                                .text_size(px(11.5))
+                                                                                .text_color(move || {
+                                                                                    theme().foreground
+                                                                                }),
+                                                                        )
+                                                                        .child(
+                                                                            text(ids_hint)
+                                                                                .text_size(px(10.0))
+                                                                                .text_color(move || {
+                                                                                    theme()
+                                                                                        .muted_foreground
+                                                                                }),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    button()
+                                                                        .on_press(move || {
+                                                                            let mut now_on = false;
+                                                                            form_sig.update(|f| {
+                                                                                now_on = f.toggle_builtin_meeting_app(&key_toggle);
+                                                                            });
+                                                                            set_feedback(
+                                                                                false,
+                                                                                false,
+                                                                                if now_on {
+                                                                                    "Enabled built-in meeting app (click Save to persist)".to_owned()
+                                                                                } else {
+                                                                                    "Disabled built-in meeting app (click Save to persist)".to_owned()
+                                                                                },
+                                                                            );
+                                                                        })
+                                                                        .px(px(7.0))
+                                                                        .py(px(2.5))
+                                                                        .rounded(px(4.0))
+                                                                        .border_1()
+                                                                        .border_color(move || {
+                                                                            if form_sig
+                                                                                .get()
+                                                                                .draft
+                                                                                .is_builtin_meeting_enabled(
+                                                                                    &key_state,
+                                                                                )
+                                                                            {
+                                                                                theme().primary
+                                                                            } else {
+                                                                                theme().border
+                                                                            }
+                                                                        })
+                                                                        .child(
+                                                                            text(move || {
+                                                                                let d = form_sig.get().draft;
+                                                                                if !d.use_builtin_meeting_apps {
+                                                                                    "Group Off"
+                                                                                } else if d.is_builtin_meeting_enabled(&key_state_txt) {
+                                                                                    "Enabled"
+                                                                                } else {
+                                                                                    "Disabled"
+                                                                                }
+                                                                            })
+                                                                            .text_size(px(10.5))
+                                                                            .text_color(move || {
+                                                                                theme().foreground
+                                                                            }),
+                                                                        ),
+                                                                )
+                                                        },
+                                                    ))
+                                            },
+                                        ))
+                                        .child(
+                                            text("Exclusion blacklist takes precedence over meeting detection.")
+                                                .text_size(px(10.5))
+                                                .text_color(move || theme().muted_foreground),
                                         )
                                         .child(
                                             view()
                                                 .flex_row()
-                                                .gap(px(8.0))
-                                                .child(
-                                                    view()
-                                                        .flex_1()
-                                                        .gap(px(4.0))
-                                                        .child(
-                                                            text("Pre-roll (s)")
-                                                                .text_size(px(11.0))
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(view().flex_1().child(styled_input(
+                                                    move || form_sig.get().draft.whitelist_input,
+                                                    move |next| {
+                                                        form_sig.update(|f| {
+                                                            f.edit_whitelist_input(next.to_owned())
+                                                        });
+                                                    },
+                                                    "Bundle ID or exe (e.g. com.example.meet)",
+                                                    false,
+                                                )))
+                                                .child(secondary_button("Add", move || {
+                                                    let mut add_res = Ok(None);
+                                                    form_sig.update(|f| {
+                                                        add_res = f.add_whitelist_entry();
+                                                    });
+                                                    match add_res {
+                                                        Ok(Some(added)) => {
+                                                            set_feedback(
+                                                                false,
+                                                                false,
+                                                                format!(
+                                                                    "Added '{added}' to meeting whitelist (click Save to persist)"
+                                                                ),
+                                                            );
+                                                        }
+                                                        Ok(None) => {
+                                                            set_feedback(
+                                                                false,
+                                                                false,
+                                                                "App is already in custom meeting whitelist"
+                                                                    .to_owned(),
+                                                            );
+                                                        }
+                                                        Err(err_msg) => {
+                                                            set_feedback(true, false, err_msg);
+                                                        }
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            view()
+                                                .gap(px(4.0))
+                                                .child(when(
+                                                    move || {
+                                                        form_sig
+                                                            .get()
+                                                            .draft
+                                                            .meeting_whitelist
+                                                            .is_empty()
+                                                    },
+                                                    || {
+                                                        text("No custom meeting apps.")
+                                                            .text_size(px(11.5))
+                                                            .text_color(move || {
+                                                                theme().muted_foreground
+                                                            })
+                                                    },
+                                                ))
+                                                .child(each(
+                                                    move || {
+                                                        form_sig.get().draft.meeting_whitelist
+                                                    },
+                                                    |app: &String| app.clone(),
+                                                    move |app_sig, _idx| {
+                                                        let app_name = app_sig.get_untracked();
+                                                        let app_for_remove = app_name.clone();
+                                                        view()
+                                                            .flex_row()
+                                                            .justify_between()
+                                                            .items_center()
+                                                            .px(px(8.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(6.0))
+                                                            .bg(move || theme().background)
+                                                            .border_1()
+                                                            .border_color(move || theme().border)
+                                                            .child(
+                                                                text(truncate_display_text(
+                                                                    &app_name, 34,
+                                                                ))
+                                                                .text_size(px(12.0))
                                                                 .text_color(move || {
-                                                                    theme().muted_foreground
+                                                                    theme().foreground
                                                                 }),
-                                                        )
-                                                        .child(styled_input(
-                                                            move || {
-                                                                form_sig.get().draft.preroll_secs
-                                                            },
-                                                            move |next| {
-                                                                form_sig.update(|f| {
-                                                                    f.edit_preroll_secs(
-                                                                        next.to_owned(),
-                                                                    )
-                                                                });
-                                                            },
-                                                            "10",
-                                                            false,
-                                                        )),
-                                                )
-                                                .child(
-                                                    view()
-                                                        .flex_1()
-                                                        .gap(px(4.0))
-                                                        .child(
-                                                            text("Chunk (s)")
-                                                                .text_size(px(11.0))
-                                                                .text_color(move || {
-                                                                    theme().muted_foreground
-                                                                }),
-                                                        )
-                                                        .child(styled_input(
-                                                            move || {
-                                                                form_sig.get().draft.chunk_secs
-                                                            },
-                                                            move |next| {
-                                                                form_sig.update(|f| {
-                                                                    f.edit_chunk_secs(
-                                                                        next.to_owned(),
-                                                                    )
-                                                                });
-                                                            },
-                                                            "60",
-                                                            false,
-                                                        )),
-                                                )
-                                                .child(
-                                                    view()
-                                                        .flex_1()
-                                                        .gap(px(4.0))
-                                                        .child(
-                                                            text("End Grace (s)")
-                                                                .text_size(px(11.0))
-                                                                .text_color(move || {
-                                                                    theme().muted_foreground
-                                                                }),
-                                                        )
-                                                        .child(styled_input(
-                                                            move || {
-                                                                form_sig.get().draft.end_grace_secs
-                                                            },
-                                                            move |next| {
-                                                                form_sig.update(|f| {
-                                                                    f.edit_end_grace_secs(
-                                                                        next.to_owned(),
-                                                                    )
-                                                                });
-                                                            },
-                                                            "30",
-                                                            false,
-                                                        )),
-                                                ),
+                                                            )
+                                                            .child(
+                                                                button()
+                                                                    .on_press(move || {
+                                                                        form_sig.update(|f| {
+                                                                            f.remove_whitelist_entry(
+                                                                                &app_for_remove,
+                                                                            );
+                                                                        });
+                                                                    })
+                                                                    .px(px(6.0))
+                                                                    .py(px(2.0))
+                                                                    .rounded(px(4.0))
+                                                                    .child(
+                                                                        text("Remove")
+                                                                            .text_size(px(11.0))
+                                                                            .text_color(move || {
+                                                                                theme().destructive
+                                                                            }),
+                                                                    ),
+                                                            )
+                                                    },
+                                                )),
                                         ),
                                 )
                                 .child(
                                     card()
                                         .flex_1()
-                                        .child(section_title("PROCESS BLACKLIST"))
+                                        .child(section_title("EXCLUSION BLACKLIST"))
                                         .child(
                                             switch()
                                                 .checked(move || {
@@ -1743,14 +2710,191 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .track_class("w-9 rounded-full bg-muted p-0.5 checked:bg-primary")
                                                 .thumb_class("size-4 rounded-full bg-background checked:translate-x-4")
                                                 .child(
-                                                    text(format!(
-                                                        "Exclude default media apps ({} built-in)",
-                                                        SettingsDraft::default_blacklist_count()
-                                                    ))
+                                                    text(move || {
+                                                        let d = form_sig.get().draft;
+                                                        format!(
+                                                            "Exclude default media apps ({}/{} active)",
+                                                            d.active_builtin_blacklist_count(),
+                                                            SettingsDraft::default_blacklist_count()
+                                                        )
+                                                    })
                                                     .text_size(px(12.0))
                                                     .text_color(move || theme().foreground),
                                                 ),
                                         )
+                                        .child(
+                                            button()
+                                                .on_press(move || {
+                                                    builtin_blacklist_open
+                                                        .set(!builtin_blacklist_open.get());
+                                                })
+                                                .flex_row()
+                                                .justify_between()
+                                                .items_center()
+                                                .px(px(8.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
+                                                .bg(move || theme().background)
+                                                .border_1()
+                                                .border_color(move || theme().border)
+                                                .child(
+                                                    text(move || {
+                                                        let d = form_sig.get().draft;
+                                                        let arrow = if builtin_blacklist_open.get()
+                                                        {
+                                                            "▾"
+                                                        } else {
+                                                            "▸"
+                                                        };
+                                                        format!(
+                                                            "{arrow} Inspect built-in media apps ({}/{})",
+                                                            d.active_builtin_blacklist_count(),
+                                                            SettingsDraft::default_blacklist_count()
+                                                        )
+                                                    })
+                                                    .text_size(px(11.5))
+                                                    .text_color(move || theme().foreground),
+                                                )
+                                                .child(
+                                                    text(move || {
+                                                        if builtin_blacklist_open.get() {
+                                                            "Hide"
+                                                        } else {
+                                                            "Show"
+                                                        }
+                                                    })
+                                                    .text_size(px(11.0))
+                                                    .text_color(move || theme().primary),
+                                                ),
+                                        )
+                                        .child(when(
+                                            move || builtin_blacklist_open.get(),
+                                            move || {
+                                                view()
+                                                    .gap(px(4.0))
+                                                    .child(styled_input(
+                                                        move || builtin_blacklist_search.get(),
+                                                        move |next| {
+                                                            builtin_blacklist_search
+                                                                .set(next.to_owned());
+                                                        },
+                                                        "Filter built-in media apps (name, id, macos/windows)...",
+                                                        false,
+                                                    ))
+                                                    .child(each(
+                                                        move || {
+                                                            filter_builtin_blacklist_entries(
+                                                                &builtin_blacklist_search.get(),
+                                                            )
+                                                            .into_iter()
+                                                            .map(|e| e.identifier.to_owned())
+                                                            .collect::<Vec<String>>()
+                                                        },
+                                                        |id: &String| id.clone(),
+                                                        move |id_sig, _idx| {
+                                                            let id = id_sig.get_untracked();
+                                                            let id_toggle = id.clone();
+                                                            let id_state = id.clone();
+                                                            let id_state_txt = id.clone();
+                                                            let entry = heard_recorder::detect::rules::BUILTIN_BLACKLIST_ENTRIES
+                                                                .iter()
+                                                                .find(|e| e.identifier == id);
+                                                            let title = entry
+                                                                .map(|e| {
+                                                                    format!(
+                                                                        "{} ({})",
+                                                                        e.display_name, e.platform
+                                                                    )
+                                                                })
+                                                                .unwrap_or_else(|| id.clone());
+                                                            let id_short =
+                                                                truncate_display_text(&id, 30);
+                                                            view()
+                                                                .flex_row()
+                                                                .justify_between()
+                                                                .items_center()
+                                                                .gap(px(6.0))
+                                                                .px(px(8.0))
+                                                                .py(px(3.5))
+                                                                .rounded(px(5.0))
+                                                                .bg(move || theme().background)
+                                                                .border_1()
+                                                                .border_color(move || theme().border)
+                                                                .child(
+                                                                    view()
+                                                                        .flex_1()
+                                                                        .gap(px(1.0))
+                                                                        .child(
+                                                                            text(title)
+                                                                                .text_size(px(11.5))
+                                                                                .text_color(move || {
+                                                                                    theme().foreground
+                                                                                }),
+                                                                        )
+                                                                        .child(
+                                                                            text(id_short)
+                                                                                .text_size(px(10.0))
+                                                                                .text_color(move || {
+                                                                                    theme()
+                                                                                        .muted_foreground
+                                                                                }),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    button()
+                                                                        .on_press(move || {
+                                                                            let mut now_on = false;
+                                                                            form_sig.update(|f| {
+                                                                                now_on = f.toggle_builtin_blacklist_app(&id_toggle);
+                                                                            });
+                                                                            set_feedback(
+                                                                                false,
+                                                                                false,
+                                                                                if now_on {
+                                                                                    "Re-enabled built-in exclusion (click Save to persist)".to_owned()
+                                                                                } else {
+                                                                                    "Disabled built-in exclusion (click Save to persist)".to_owned()
+                                                                                },
+                                                                            );
+                                                                        })
+                                                                        .px(px(7.0))
+                                                                        .py(px(2.5))
+                                                                        .rounded(px(4.0))
+                                                                        .border_1()
+                                                                        .border_color(move || {
+                                                                            if form_sig
+                                                                                .get()
+                                                                                .draft
+                                                                                .is_builtin_blacklist_enabled(
+                                                                                    &id_state,
+                                                                                )
+                                                                            {
+                                                                                theme().destructive
+                                                                            } else {
+                                                                                theme().border
+                                                                            }
+                                                                        })
+                                                                        .child(
+                                                                            text(move || {
+                                                                                let d = form_sig.get().draft;
+                                                                                if !d.use_default_blacklist {
+                                                                                    "Group Off"
+                                                                                } else if d.is_builtin_blacklist_enabled(&id_state_txt) {
+                                                                                    "Excluded"
+                                                                                } else {
+                                                                                    "Allowed"
+                                                                                }
+                                                                            })
+                                                                            .text_size(px(10.5))
+                                                                            .text_color(move || {
+                                                                                theme().foreground
+                                                                            }),
+                                                                        ),
+                                                                )
+                                                        },
+                                                    ))
+                                            },
+                                        ))
                                         .child(when(
                                             move || status_sig.get().macos_tcc.is_none(),
                                             || {
@@ -1785,7 +2929,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 false,
                                                                 false,
                                                                 format!(
-                                                                    "Added '{added}' (click Save to persist)"
+                                                                    "Added '{added}' to exclusion blacklist (click Save to persist)"
                                                                 ),
                                                             );
                                                         }
@@ -1839,11 +2983,13 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             .border_1()
                                                             .border_color(move || theme().border)
                                                             .child(
-                                                                text(app_name)
-                                                                    .text_size(px(12.0))
-                                                                    .text_color(move || {
-                                                                        theme().foreground
-                                                                    }),
+                                                                text(truncate_display_text(
+                                                                    &app_name, 34,
+                                                                ))
+                                                                .text_size(px(12.0))
+                                                                .text_color(move || {
+                                                                    theme().foreground
+                                                                }),
                                                             )
                                                             .child(
                                                                 button()
