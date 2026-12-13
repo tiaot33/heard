@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +35,7 @@ const (
 type WorkerConfig struct {
 	Store                     *db.Store
 	DataDir                   string
+	SliceOnly                 bool
 	ASR                       provider.ASRProvider
 	Embedding                 provider.EmbeddingProvider
 	LLM                       provider.LLMProvider
@@ -41,6 +43,9 @@ type WorkerConfig struct {
 	CorrectionMaxWindowTokens int
 	ASRLanguage               string
 	FFmpegBin                 string
+	VAD                       VADConfig
+	VADDetector               VADDetector
+	ShortEpisodeMaxDuration   time.Duration
 	Workers                   int
 	LeaseTTL                  time.Duration
 	PollInterval              time.Duration
@@ -53,6 +58,7 @@ type WorkerConfig struct {
 type Worker struct {
 	store                     *db.Store
 	dataDir                   string
+	sliceOnly                 bool
 	asr                       provider.ASRProvider
 	embedding                 provider.EmbeddingProvider
 	llm                       provider.LLMProvider
@@ -60,6 +66,9 @@ type Worker struct {
 	correctionMaxWindowTokens int
 	asrLanguage               string
 	ffmpegBin                 string
+	vad                       VADConfig
+	vadDetector               VADDetector
+	shortEpisodeMaxDuration   time.Duration
 	workers                   int
 	leaseTTL                  time.Duration
 	pollInterval              time.Duration
@@ -76,8 +85,14 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	if strings.TrimSpace(cfg.DataDir) == "" {
 		return nil, errors.New("pipeline data directory is required")
 	}
+	vadCfg := normalizeVADConfig(cfg.VAD)
 	if cfg.ASR == nil {
-		return nil, errors.New("pipeline ASR provider is required")
+		if !cfg.SliceOnly {
+			return nil, errors.New("pipeline ASR provider is required")
+		}
+		if vadCfg.Mode == "disabled" && cfg.VADDetector == nil {
+			return nil, errors.New("slice-only pipeline worker requires VAD to be enabled")
+		}
 	}
 	workers := cfg.Workers
 	if workers <= 0 {
@@ -114,6 +129,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	return &Worker{
 		store:                     cfg.Store,
 		dataDir:                   cfg.DataDir,
+		sliceOnly:                 cfg.SliceOnly,
 		asr:                       cfg.ASR,
 		embedding:                 cfg.Embedding,
 		llm:                       cfg.LLM,
@@ -121,6 +137,9 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		correctionMaxWindowTokens: corrMaxWindowTokens,
 		asrLanguage:               cmp.Or(strings.TrimSpace(cfg.ASRLanguage), "zh"),
 		ffmpegBin:                 cmp.Or(strings.TrimSpace(cfg.FFmpegBin), "ffmpeg"),
+		vad:                       vadCfg,
+		vadDetector:               cfg.VADDetector,
+		shortEpisodeMaxDuration:   max(time.Duration(0), cfg.ShortEpisodeMaxDuration),
 		workers:                   workers,
 		leaseTTL:                  leaseTTL,
 		pollInterval:              pollInterval,
@@ -168,7 +187,16 @@ func (w *Worker) runLoop(ctx context.Context) {
 }
 
 func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
-	job, ok, err := w.store.ClaimNextJob(ctx, w.now(), w.leaseTTL)
+	var (
+		job db.Job
+		ok  bool
+		err error
+	)
+	if w.sliceOnly {
+		job, ok, err = w.store.ClaimNextSliceJob(ctx, w.now(), w.leaseTTL)
+	} else {
+		job, ok, err = w.store.ClaimNextJob(ctx, w.now(), w.leaseTTL)
+	}
 	if err != nil {
 		return false, fmt.Errorf("claim next job: %w", err)
 	}
@@ -212,7 +240,14 @@ func (w *Worker) executeJob(ctx context.Context, job db.Job) error {
 		hbWg.Wait()
 	}()
 
-	err := w.runPipeline(jobCtx, job)
+	var err error
+	if job.JobType == "slice" {
+		err = w.runSliceJob(jobCtx, job)
+	} else if w.asr == nil {
+		err = permanentErrorf("pipeline ASR provider is disabled")
+	} else {
+		err = w.runPipeline(jobCtx, job)
+	}
 	if err == nil {
 		return nil
 	}
@@ -275,6 +310,157 @@ func (w *Worker) executeJob(ctx context.Context, job db.Job) error {
 	return err
 }
 
+func (w *Worker) runSliceJob(ctx context.Context, job db.Job) error {
+	raw, err := w.store.GetRawRecording(ctx, job.RawRecordingID)
+	if err != nil {
+		return permanentErrorf("load raw recording %s: %w", job.RawRecordingID, err)
+	}
+
+	audioPath, err := ResolveArchivedAudioPath(w.dataDir, raw.StoragePath)
+	if err != nil {
+		return err
+	}
+
+	rawStart, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(raw.StartedAt))
+	if err != nil {
+		return permanentErrorf("parse raw recording %s started_at: %w", raw.ID, err)
+	}
+	rawStart = rawStart.UTC()
+
+	totalDurMs := raw.DurationMs
+	if totalDurMs <= 0 {
+		if probe, probeErr := ingest.ProbeAudio(ctx, audioPath); probeErr == nil && probe.DurationMs > 0 {
+			totalDurMs = probe.DurationMs
+		}
+	}
+	if totalDurMs <= 0 {
+		if rawEndParsed, endErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(raw.EndedAt)); endErr == nil && rawEndParsed.After(rawStart) {
+			totalDurMs = rawEndParsed.Sub(rawStart).Milliseconds()
+		}
+	}
+	if totalDurMs <= 0 {
+		return permanentErrorf("raw recording %s has non-positive duration", raw.ID)
+	}
+	rawEnd := rawStart.Add(time.Duration(totalDurMs) * time.Millisecond)
+
+	detector := w.vadDetector
+	if detector == nil {
+		detector, err = NewVADDetector(w.vad, w.ffmpegBin, w.logger)
+		if err != nil {
+			return err
+		}
+	}
+
+	if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "vad", w.now()); err != nil {
+		return err
+	}
+	speechSegs, err := detector.DetectSpeech(ctx, audioPath, totalDurMs)
+	if err != nil {
+		return fmt.Errorf("detect speech for raw recording %s: %w", raw.ID, err)
+	}
+
+	if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "slicing", w.now()); err != nil {
+		return err
+	}
+	episodes := BuildEpisodes(speechSegs, totalDurMs, w.vad)
+
+	defaultKind := db.SessionKindConversation
+	if raw.SourceType == "phone_memo" {
+		defaultKind = db.SessionKindVoiceNote
+	} else if db.IsMeetingSourceApp(raw.SourceApp) {
+		defaultKind = db.SessionKindMeeting
+	}
+
+	return w.store.CompleteSliceJob(ctx, db.SliceCompletion{
+		JobID:          job.ID,
+		LeaseToken:     job.LeaseToken,
+		RawRecordingID: raw.ID,
+		RawDurationMs:  totalDurMs,
+		RawEndedAt:     rawEnd.UTC().Format(time.RFC3339Nano),
+		ResolveEpisodes: func(dualRows []db.DualTrackWindow) ([]db.SlicedEpisodeInsert, []db.SlicedBackupInsert, error) {
+			var (
+				kept    []EpisodeCandidate
+				backups []BackupOverlap
+			)
+			if raw.TimestampTrusted && len(episodes) > 0 && len(dualRows) > 0 {
+				var dualWindows []TimeWindow
+				for _, dw := range dualRows {
+					dsStart, err1 := time.Parse(time.RFC3339Nano, strings.TrimSpace(dw.StartedAt))
+					dsEnd, err2 := time.Parse(time.RFC3339Nano, strings.TrimSpace(dw.EndedAt))
+					if err1 != nil || err2 != nil || !dsEnd.After(dsStart) {
+						continue
+					}
+					sMs := max(int64(0), dsStart.UTC().Sub(rawStart).Milliseconds())
+					eMs := min(totalDurMs, dsEnd.UTC().Sub(rawStart).Milliseconds())
+					if eMs > sMs {
+						dualWindows = append(dualWindows, TimeWindow{
+							SessionID: dw.SessionID,
+							StartMs:   sMs,
+							EndMs:     eMs,
+						})
+					}
+				}
+				kept, backups = SubtractDualTrackWindows(episodes, dualWindows, w.vad.MinSpeechDuration.Milliseconds())
+			} else {
+				kept = episodes
+			}
+
+			epInserts := make([]db.SlicedEpisodeInsert, 0, len(kept))
+			for _, ep := range kept {
+				epStart := rawStart.Add(time.Duration(ep.StartMs) * time.Millisecond)
+				epEnd := rawStart.Add(time.Duration(ep.EndMs) * time.Millisecond)
+				var speechMapJSON string
+				if len(ep.SpeechMap) > 0 {
+					b, err := json.Marshal(ep.SpeechMap)
+					if err != nil {
+						return nil, nil, fmt.Errorf("marshal speech map: %w", err)
+					}
+					speechMapJSON = string(b)
+				}
+				var activeSpansJSON string
+				if len(ep.ActiveSpans) > 0 {
+					b, err := json.Marshal(ep.ActiveSpans)
+					if err != nil {
+						return nil, nil, fmt.Errorf("marshal active spans: %w", err)
+					}
+					activeSpansJSON = string(b)
+				}
+				title := ""
+				if len(kept) == 1 && strings.TrimSpace(raw.TitleHint) != "" {
+					title = strings.TrimSpace(raw.TitleHint)
+				}
+				epInserts = append(epInserts, db.SlicedEpisodeInsert{
+					Title:           title,
+					Kind:            defaultKind,
+					StartedAt:       epStart.UTC().Format(time.RFC3339Nano),
+					EndedAt:         epEnd.UTC().Format(time.RFC3339Nano),
+					DurationMs:      ep.EndMs - ep.StartMs,
+					SourceOffsetMs:  ep.StartMs,
+					SourceEndMs:     ep.EndMs,
+					SpeechMapJSON:   speechMapJSON,
+					ActiveSpansJSON: activeSpansJSON,
+				})
+			}
+
+			bkInserts := make([]db.SlicedBackupInsert, 0, len(backups))
+			for _, bk := range backups {
+				bkStart := rawStart.Add(time.Duration(bk.StartMs) * time.Millisecond)
+				bkEnd := rawStart.Add(time.Duration(bk.EndMs) * time.Millisecond)
+				bkInserts = append(bkInserts, db.SlicedBackupInsert{
+					TargetSessionID: bk.TargetSessionID,
+					StartedAt:       bkStart.UTC().Format(time.RFC3339Nano),
+					EndedAt:         bkEnd.UTC().Format(time.RFC3339Nano),
+					DurationMs:      bk.EndMs - bk.StartMs,
+					SourceOffsetMs:  bk.StartMs,
+					SourceEndMs:     bk.EndMs,
+				})
+			}
+			return epInserts, bkInserts, nil
+		},
+		Now: w.now(),
+	})
+}
+
 func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 	asset, err := w.store.GetAudioAsset(ctx, job.AssetID)
 	if err != nil {
@@ -326,8 +512,17 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 		var (
 			leftPath  string
 			rightPath string
+			clipPath  string
 			tmpDir    string
+			speechMap []SpeechSpanMap
 		)
+		if strings.TrimSpace(asset.SpeechMapJSON) != "" {
+			if err := json.Unmarshal([]byte(asset.SpeechMapJSON), &speechMap); err != nil {
+				return permanentErrorf("decode speech_map_json for asset %s: %w", asset.ID, err)
+			}
+		}
+		useClipExtract := !useDualSplit && (asset.SourceEndMs > asset.SourceOffsetMs || len(speechMap) > 0)
+
 		if useDualSplit {
 			tmpDir, err = os.MkdirTemp("", "heard-split-*")
 			if err != nil {
@@ -337,6 +532,17 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 
 			leftPath, rightPath, err = SplitDualTrackWAV(ctx, w.ffmpegBin, audioPath, tmpDir)
 			if err != nil {
+				return err
+			}
+		} else if useClipExtract {
+			tmpDir, err = os.MkdirTemp("", "heard-clip-*")
+			if err != nil {
+				return fmt.Errorf("create clip temp dir: %w", err)
+			}
+			defer os.RemoveAll(tmpDir)
+
+			clipPath = filepath.Join(tmpDir, "clip.wav")
+			if err := ExtractSpeechClipWAV(ctx, w.ffmpegBin, audioPath, clipPath, asset.SourceOffsetMs, asset.SourceEndMs, speechMap); err != nil {
 				return err
 			}
 		}
@@ -359,14 +565,21 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 			}
 			assetSegments = MergeDualTrackSegments(job.SessionID, leftSegs, rightSegs, nowStr)
 		} else {
+			asrPath := audioPath
+			if useClipExtract {
+				asrPath = clipPath
+			}
 			rawSegs, err := w.asr.Transcribe(ctx, provider.ASRRequest{
-				AudioPath: audioPath,
+				AudioPath: asrPath,
 				Language:  w.asrLanguage,
 				Diarize:   true,
 				Hotwords:  hotwords,
 			})
 			if err != nil {
 				return fmt.Errorf("transcribe mixed audio: %w", err)
+			}
+			if len(speechMap) > 0 {
+				rawSegs = RemapClipSegmentsToEpisode(speechMap, rawSegs)
 			}
 			assetSegments = NormalizeMixedSegments(job.SessionID, rawSegs, nowStr)
 		}
@@ -446,7 +659,13 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 
 		var summaryOut SummaryOutput
 		updateSummary := false
-		if w.llm != nil && len(segments) > 0 {
+		updateKind := false
+		replaceDrafts := false
+		if len(segments) > 0 && isShortEpisode(w.shortEpisodeMaxDuration, audioDurMs, sessStats.TotalSpokenMs, segments) {
+			summaryOut = BuildLightweightShortSummary(sess, asset, segments, speakerStats)
+			updateSummary = true
+			updateKind = db.IsValidSessionKind(summaryOut.Kind)
+		} else if w.llm != nil && len(segments) > 0 {
 			sumReq := BuildSummarizeRequest(sess, segments, speakerStats)
 			sumRes, err := w.llm.Summarize(ctx, sumReq)
 			if err != nil {
@@ -457,6 +676,8 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 				return err
 			}
 			updateSummary = true
+			updateKind = db.IsValidSessionKind(summaryOut.Kind)
+			replaceDrafts = true
 		}
 
 		doneNow := w.now()
@@ -469,9 +690,11 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 			Chunks:                chunks,
 			Speakers:              stats.ToDBSessionSpeakers(job.SessionID, speakerStats, doneNowStr),
 			Drafts:                summaryOut.Drafts,
-			ReplacePipelineDrafts: updateSummary,
+			ReplacePipelineDrafts: replaceDrafts,
 			RequireCorrection:     requireCorrection,
 			UpdateSummary:         updateSummary,
+			UpdateKind:            updateKind,
+			Kind:                  summaryOut.Kind,
 			DurationMs:            sessStats.TotalAudioDurationMs,
 			Summary:               summaryOut.Summary,
 			KeyConclusionsJSON:    summaryOut.KeyConclusionsJSON,
@@ -824,6 +1047,14 @@ func isRetryableError(err error) bool {
 		return apiErr.IsRetryable()
 	}
 	return true
+}
+
+func isShortEpisode(maxDur time.Duration, audioDurMs, spokenMs int64, segments []db.TranscriptSegment) bool {
+	if maxDur <= 0 || len(segments) == 0 {
+		return false
+	}
+	maxMs := maxDur.Milliseconds()
+	return audioDurMs <= maxMs && spokenMs <= maxMs
 }
 
 func truncateError(msg string) string {

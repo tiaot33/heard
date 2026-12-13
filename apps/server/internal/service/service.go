@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	_ "time/tzdata"
 	"unicode/utf8"
 	"uuid"
 
@@ -70,30 +71,59 @@ func New(store *db.Store, embedder provider.EmbeddingProvider) (*Service, error)
 }
 
 type SearchMemoriesInput struct {
-	Query      string `json:"query" jsonschema:"Search query text in Chinese or English"`
-	From       string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp filter"`
-	To         string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp filter"`
-	SourceType string `json:"source_type,omitempty" jsonschema:"Optional source type filter (desktop_macos, desktop_windows, offline_bean, phone_memo, phone_call, manual_import)"`
-	SourceApp  string `json:"source_app,omitempty" jsonschema:"Optional meeting app filter (tencent_meeting, feishu, dingtalk, wechat, zoom, teams, browser, unknown)"`
-	Speaker    string `json:"speaker,omitempty" jsonschema:"Optional speaker label or confirmed display name filter (supports '[我]' and '我')"`
-	Limit      int    `json:"limit,omitzero" jsonschema:"Maximum results to return (default 10, max 100)"`
+	Query        string `json:"query" jsonschema:"Search query text in Chinese or English"`
+	Date         string `json:"date,omitempty" jsonschema:"Optional calendar day filter (YYYY-MM-DD); cannot be combined with from/to"`
+	Timezone     string `json:"timezone,omitempty" jsonschema:"Optional IANA timezone (e.g. Asia/Shanghai) or ±HH:MM offset for date (defaults to UTC)"`
+	From         string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp filter"`
+	To           string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp filter"`
+	SourceType   string `json:"source_type,omitempty" jsonschema:"Optional source type filter (desktop_macos, desktop_windows, offline_bean, phone_memo, phone_call, manual_import)"`
+	SourceApp    string `json:"source_app,omitempty" jsonschema:"Optional app filter (tencent_meeting, feishu, dingtalk, wechat, zoom, teams, browser, unknown)"`
+	Speaker      string `json:"speaker,omitempty" jsonschema:"Optional speaker label or confirmed display name filter (supports '[我]' and '我')"`
+	Kind         string `json:"kind,omitempty" jsonschema:"Optional session kind filter (meeting, conversation, voice_note, media_or_noise)"`
+	IncludeNoise bool   `json:"include_noise,omitzero" jsonschema:"Include media_or_noise sessions when kind is omitted (excluded by default)"`
+	Limit        int    `json:"limit,omitzero" jsonschema:"Maximum results to return (default 10, max 100)"`
 }
 
 type SearchMemoriesOutput struct {
-	Results []search.Hit `json:"results"`
-	Total   int          `json:"total"`
+	Results          []search.Hit `json:"results"`
+	Total            int          `json:"total"`
+	HiddenNoiseCount int          `json:"hidden_noise_count,omitzero"`
 }
 
 func (s *Service) SearchMemories(ctx context.Context, in SearchMemoriesInput) (SearchMemoriesOutput, error) {
-	hits, err := s.searcher.Search(ctx, search.Query{
-		Query:      in.Query,
-		From:       in.From,
-		To:         in.To,
-		SourceType: in.SourceType,
-		SourceApp:  in.SourceApp,
-		Speaker:    in.Speaker,
-		Limit:      in.Limit,
-	})
+	from := in.From
+	to := in.To
+	halfOpen := false
+	if strings.TrimSpace(in.Date) != "" {
+		if strings.TrimSpace(in.From) != "" || strings.TrimSpace(in.To) != "" {
+			return SearchMemoriesOutput{}, validationErrorf("cannot combine date with from or to")
+		}
+		dayFrom, nextDayStart, err := resolveDayWindow(in.Date, in.Timezone)
+		if err != nil {
+			return SearchMemoriesOutput{}, err
+		}
+		from = db.FormatTimestamp(dayFrom)
+		to = db.FormatTimestamp(nextDayStart)
+		halfOpen = true
+	} else if strings.TrimSpace(in.Timezone) != "" {
+		if _, err := parseTimezoneLocation(in.Timezone); err != nil {
+			return SearchMemoriesOutput{}, err
+		}
+	}
+
+	baseQuery := search.Query{
+		Query:        in.Query,
+		From:         from,
+		To:           to,
+		HalfOpen:     halfOpen,
+		SourceType:   in.SourceType,
+		SourceApp:    in.SourceApp,
+		Speaker:      in.Speaker,
+		Kind:         in.Kind,
+		IncludeNoise: in.IncludeNoise,
+		Limit:        in.Limit,
+	}
+	hits, err := s.searcher.Search(ctx, baseQuery)
 	if err != nil {
 		if valErr, ok := errors.AsType[*search.ValidationError](err); ok {
 			return SearchMemoriesOutput{}, &ValidationError{Msg: valErr.Msg}
@@ -103,25 +133,54 @@ func (s *Service) SearchMemories(ctx context.Context, in SearchMemoriesInput) (S
 	if hits == nil {
 		hits = []search.Hit{}
 	}
+
+	hiddenNoiseCount := 0
+	if strings.TrimSpace(in.Kind) == "" && !in.IncludeNoise {
+		var hasAnyNoise bool
+		if err := s.store.Reader().QueryRowContext(ctx, `
+			SELECT EXISTS(SELECT 1 FROM sessions WHERE kind = ?)
+		`, db.SessionKindMediaOrNoise).Scan(&hasAnyNoise); err != nil {
+			return SearchMemoriesOutput{}, fmt.Errorf("check media_or_noise sessions: %w", err)
+		}
+		if hasAnyNoise {
+			noiseQuery := baseQuery
+			noiseQuery.Kind = db.SessionKindMediaOrNoise
+			noiseQuery.IncludeNoise = true
+			noiseQuery.Limit = search.MaxLimit
+			noiseHits, err := s.searcher.Search(ctx, noiseQuery)
+			if err != nil {
+				return SearchMemoriesOutput{}, fmt.Errorf("count hidden noise search hits: %w", err)
+			}
+			hiddenNoiseCount = len(noiseHits)
+		}
+	}
+
 	return SearchMemoriesOutput{
-		Results: hits,
-		Total:   len(hits),
+		Results:          hits,
+		Total:            len(hits),
+		HiddenNoiseCount: hiddenNoiseCount,
 	}, nil
 }
 
 type ListSessionsInput struct {
-	From       string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp filter"`
-	To         string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp filter"`
-	SourceType string `json:"source_type,omitempty" jsonschema:"Optional source type filter"`
-	SourceApp  string `json:"source_app,omitempty" jsonschema:"Optional meeting app filter"`
-	Tag        string `json:"tag,omitempty" jsonschema:"Optional tag filter"`
-	Limit      int    `json:"limit,omitzero" jsonschema:"Maximum sessions per page (default 20, max 100)"`
-	Cursor     string `json:"cursor,omitempty" jsonschema:"Opaque keyset pagination cursor from previous response"`
+	Date         string `json:"date,omitempty" jsonschema:"Optional calendar day filter (YYYY-MM-DD) for chronological daily timeline; cannot be combined with from/to"`
+	Timezone     string `json:"timezone,omitempty" jsonschema:"Optional IANA timezone (e.g. Asia/Shanghai) or ±HH:MM offset for date (defaults to UTC)"`
+	Order        string `json:"order,omitempty" jsonschema:"Sort order by started_at: asc or desc (defaults to asc when date is set, desc otherwise)"`
+	From         string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp filter"`
+	To           string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp filter"`
+	SourceType   string `json:"source_type,omitempty" jsonschema:"Optional source type filter"`
+	SourceApp    string `json:"source_app,omitempty" jsonschema:"Optional app filter"`
+	Kind         string `json:"kind,omitempty" jsonschema:"Optional session kind filter (meeting, conversation, voice_note, media_or_noise)"`
+	IncludeNoise bool   `json:"include_noise,omitzero" jsonschema:"Include media_or_noise sessions when kind is omitted (folded by default)"`
+	Tag          string `json:"tag,omitempty" jsonschema:"Optional tag filter"`
+	Limit        int    `json:"limit,omitzero" jsonschema:"Maximum sessions per page (default 20, max 100)"`
+	Cursor       string `json:"cursor,omitempty" jsonschema:"Opaque keyset pagination cursor from previous response"`
 }
 
 type SessionSummary struct {
 	SessionID      string   `json:"session_id"`
 	Title          string   `json:"title"`
+	Kind           string   `json:"kind"`
 	StartedAt      string   `json:"started_at"`
 	EndedAt        string   `json:"ended_at"`
 	DurationMs     int64    `json:"duration_ms"`
@@ -133,25 +192,27 @@ type SessionSummary struct {
 }
 
 type ListSessionsOutput struct {
-	Sessions   []SessionSummary `json:"sessions"`
-	NextCursor string           `json:"next_cursor,omitempty"`
-	HasMore    bool             `json:"has_more"`
+	Sessions         []SessionSummary `json:"sessions"`
+	NextCursor       string           `json:"next_cursor,omitempty"`
+	HasMore          bool             `json:"has_more"`
+	HiddenNoiseCount int              `json:"hidden_noise_count,omitzero"`
 }
 
 type sessionCursor struct {
 	StartedAt string `json:"started_at"`
 	ID        string `json:"id"`
+	Order     string `json:"order,omitempty"`
 }
 
-func encodeSessionCursor(startedAt, id string) string {
-	b, err := json.Marshal(sessionCursor{StartedAt: startedAt, ID: id})
+func encodeSessionCursor(startedAt, id, order string) string {
+	b, err := json.Marshal(sessionCursor{StartedAt: startedAt, ID: id, Order: order})
 	if err != nil {
 		return ""
 	}
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-func decodeSessionCursor(raw string) (sessionCursor, error) {
+func decodeSessionCursor(raw, expectedOrder string) (sessionCursor, error) {
 	decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(raw))
 	if err != nil {
 		return sessionCursor{}, validationErrorf("invalid cursor encoding")
@@ -166,6 +227,17 @@ func decodeSessionCursor(raw string) (sessionCursor, error) {
 	if _, err := time.Parse(time.RFC3339Nano, cur.StartedAt); err != nil {
 		return sessionCursor{}, validationErrorf("cursor has invalid started_at")
 	}
+	curOrder := strings.ToLower(strings.TrimSpace(cur.Order))
+	if curOrder == "" {
+		curOrder = "desc"
+	}
+	if curOrder != "asc" && curOrder != "desc" {
+		return sessionCursor{}, validationErrorf("cursor has invalid order")
+	}
+	if expectedOrder != "" && curOrder != expectedOrder {
+		return sessionCursor{}, validationErrorf("cursor order %q does not match requested order %q", curOrder, expectedOrder)
+	}
+	cur.Order = curOrder
 	return cur, nil
 }
 
@@ -179,65 +251,155 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 	}
 
 	var (
-		sqlBuf   strings.Builder
-		args     []any
 		fromTime time.Time
 		toTime   time.Time
 		hasFrom  bool
 		hasTo    bool
 	)
 
+	hasDate := strings.TrimSpace(in.Date) != ""
+	if hasDate {
+		if strings.TrimSpace(in.From) != "" || strings.TrimSpace(in.To) != "" {
+			return ListSessionsOutput{}, validationErrorf("cannot combine date with from or to")
+		}
+		var err error
+		fromTime, toTime, err = resolveDayWindow(in.Date, in.Timezone)
+		if err != nil {
+			return ListSessionsOutput{}, err
+		}
+		hasFrom = true
+		hasTo = true
+	} else {
+		if strings.TrimSpace(in.Timezone) != "" {
+			if _, err := parseTimezoneLocation(in.Timezone); err != nil {
+				return ListSessionsOutput{}, err
+			}
+		}
+		if raw := strings.TrimSpace(in.From); raw != "" {
+			t, err := parseTimestampArg("from", raw)
+			if err != nil {
+				return ListSessionsOutput{}, err
+			}
+			fromTime = t
+			hasFrom = true
+		}
+		if raw := strings.TrimSpace(in.To); raw != "" {
+			t, err := parseTimestampArg("to", raw)
+			if err != nil {
+				return ListSessionsOutput{}, err
+			}
+			toTime = t
+			hasTo = true
+		}
+		if hasFrom && hasTo && fromTime.After(toTime) {
+			return ListSessionsOutput{}, validationErrorf("from must be <= to")
+		}
+	}
+
+	order := strings.ToLower(strings.TrimSpace(in.Order))
+	if order == "" {
+		if hasDate {
+			order = "asc"
+		} else {
+			order = "desc"
+		}
+	}
+	if order != "asc" && order != "desc" {
+		return ListSessionsOutput{}, validationErrorf("invalid order %q (expected asc or desc)", in.Order)
+	}
+
+	kind := strings.ToLower(strings.TrimSpace(in.Kind))
+	if kind != "" && !db.IsValidSessionKind(kind) {
+		return ListSessionsOutput{}, validationErrorf("invalid kind %q (expected meeting, conversation, voice_note, or media_or_noise)", in.Kind)
+	}
+
+	var (
+		baseWhere strings.Builder
+		baseArgs  []any
+	)
+	startSub := db.SQLSubsecExpr("started_at")
+	endSub := db.SQLSubsecExpr("ended_at")
+	if hasDate {
+		fromSec, fromFrac := db.SplitTimestampSecFrac(fromTime)
+		toSec, toFrac := db.SplitTimestampSecFrac(toTime)
+		baseWhere.WriteString(` AND ((unixepoch(ended_at), ` + endSub + `) > (?, ?) OR ((unixepoch(ended_at), ` + endSub + `) = (unixepoch(started_at), ` + startSub + `) AND (unixepoch(started_at), ` + startSub + `) >= (?, ?)))`)
+		baseArgs = append(baseArgs, fromSec, fromFrac, fromSec, fromFrac)
+		baseWhere.WriteString(` AND (unixepoch(started_at), ` + startSub + `) < (?, ?)`)
+		baseArgs = append(baseArgs, toSec, toFrac)
+	} else {
+		if hasFrom {
+			fromSec, fromFrac := db.SplitTimestampSecFrac(fromTime)
+			baseWhere.WriteString(` AND (unixepoch(ended_at), ` + endSub + `) >= (?, ?)`)
+			baseArgs = append(baseArgs, fromSec, fromFrac)
+		}
+		if hasTo {
+			toSec, toFrac := db.SplitTimestampSecFrac(toTime)
+			baseWhere.WriteString(` AND (unixepoch(started_at), ` + startSub + `) <= (?, ?)`)
+			baseArgs = append(baseArgs, toSec, toFrac)
+		}
+	}
+	if st := strings.TrimSpace(in.SourceType); st != "" {
+		baseWhere.WriteString(` AND source_type = ?`)
+		baseArgs = append(baseArgs, st)
+	}
+	if app := strings.TrimSpace(in.SourceApp); app != "" {
+		baseWhere.WriteString(` AND source_app = ?`)
+		baseArgs = append(baseArgs, app)
+	}
+	if tag := strings.TrimSpace(in.Tag); tag != "" {
+		baseWhere.WriteString(` AND EXISTS(SELECT 1 FROM json_each(tags_json) WHERE type = 'text' AND trim(value, ' ' || char(9) || char(10) || char(13)) = ?)`)
+		baseArgs = append(baseArgs, tag)
+	}
+
+	hiddenNoiseCount := 0
+	if kind == "" && !in.IncludeNoise {
+		noiseQuery := `SELECT COUNT(*) FROM sessions WHERE 1 = 1` + baseWhere.String() + ` AND kind = ?`
+		noiseArgs := append(slices.Clone(baseArgs), db.SessionKindMediaOrNoise)
+		if err := s.store.Reader().QueryRowContext(ctx, noiseQuery, noiseArgs...).Scan(&hiddenNoiseCount); err != nil {
+			return ListSessionsOutput{}, fmt.Errorf("count hidden noise sessions: %w", err)
+		}
+	}
+
+	var sqlBuf strings.Builder
+	args := slices.Clone(baseArgs)
 	sqlBuf.WriteString(`
-		SELECT id, title, started_at, ended_at, duration_ms, source_type, source_app, status, tags_json, summary
+		SELECT id, title, kind, started_at, ended_at, duration_ms, source_type, source_app, status, tags_json, summary
 		FROM sessions
 		WHERE 1 = 1
 	`)
+	sqlBuf.WriteString(baseWhere.String())
 
-	if raw := strings.TrimSpace(in.From); raw != "" {
-		t, err := parseTimestampArg("from", raw)
-		if err != nil {
-			return ListSessionsOutput{}, err
-		}
-		fromTime = t
-		hasFrom = true
-		sqlBuf.WriteString(` AND unixepoch(ended_at, 'subsec') >= unixepoch(?, 'subsec')`)
-		args = append(args, db.FormatTimestamp(fromTime))
+	if kind != "" {
+		sqlBuf.WriteString(` AND kind = ?`)
+		args = append(args, kind)
+	} else if !in.IncludeNoise {
+		sqlBuf.WriteString(` AND kind != ?`)
+		args = append(args, db.SessionKindMediaOrNoise)
 	}
-	if raw := strings.TrimSpace(in.To); raw != "" {
-		t, err := parseTimestampArg("to", raw)
-		if err != nil {
-			return ListSessionsOutput{}, err
-		}
-		toTime = t
-		hasTo = true
-		sqlBuf.WriteString(` AND unixepoch(started_at, 'subsec') <= unixepoch(?, 'subsec')`)
-		args = append(args, db.FormatTimestamp(toTime))
-	}
-	if hasFrom && hasTo && fromTime.After(toTime) {
-		return ListSessionsOutput{}, validationErrorf("from must be <= to")
-	}
-	if st := strings.TrimSpace(in.SourceType); st != "" {
-		sqlBuf.WriteString(` AND source_type = ?`)
-		args = append(args, st)
-	}
-	if app := strings.TrimSpace(in.SourceApp); app != "" {
-		sqlBuf.WriteString(` AND source_app = ?`)
-		args = append(args, app)
-	}
-	if tag := strings.TrimSpace(in.Tag); tag != "" {
-		sqlBuf.WriteString(` AND EXISTS(SELECT 1 FROM json_each(tags_json) WHERE type = 'text' AND trim(value, ' ' || char(9) || char(10) || char(13)) = ?)`)
-		args = append(args, tag)
-	}
+
 	if rawCur := strings.TrimSpace(in.Cursor); rawCur != "" {
-		cur, err := decodeSessionCursor(rawCur)
+		cur, err := decodeSessionCursor(rawCur, order)
 		if err != nil {
 			return ListSessionsOutput{}, err
 		}
-		sqlBuf.WriteString(` AND (unixepoch(started_at, 'subsec') < unixepoch(?, 'subsec') OR (unixepoch(started_at, 'subsec') = unixepoch(?, 'subsec') AND id < ?))`)
-		args = append(args, cur.StartedAt, cur.StartedAt, cur.ID)
+		curTime, err := time.Parse(time.RFC3339Nano, cur.StartedAt)
+		if err != nil {
+			return ListSessionsOutput{}, validationErrorf("cursor has invalid started_at")
+		}
+		curSec, curFrac := db.SplitTimestampSecFrac(curTime)
+		if order == "asc" {
+			sqlBuf.WriteString(` AND (unixepoch(started_at), ` + startSub + `, id) > (?, ?, ?)`)
+		} else {
+			sqlBuf.WriteString(` AND (unixepoch(started_at), ` + startSub + `, id) < (?, ?, ?)`)
+		}
+		args = append(args, curSec, curFrac, cur.ID)
 	}
 
-	sqlBuf.WriteString(` ORDER BY unixepoch(started_at, 'subsec') DESC, id DESC LIMIT ?`)
+	if order == "asc" {
+		sqlBuf.WriteString(` ORDER BY unixepoch(started_at) ASC, ` + startSub + ` ASC, id ASC LIMIT ?`)
+	} else {
+		sqlBuf.WriteString(` ORDER BY unixepoch(started_at) DESC, ` + startSub + ` DESC, id DESC LIMIT ?`)
+	}
 	args = append(args, limit+1)
 
 	rows, err := s.store.Reader().QueryContext(ctx, sqlBuf.String(), args...)
@@ -254,7 +416,7 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 			summary  string
 		)
 		if err := rows.Scan(
-			&item.SessionID, &item.Title, &item.StartedAt, &item.EndedAt,
+			&item.SessionID, &item.Title, &item.Kind, &item.StartedAt, &item.EndedAt,
 			&item.DurationMs, &item.SourceType, &item.SourceApp, &item.Status,
 			&tagsJSON, &summary,
 		); err != nil {
@@ -276,13 +438,14 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 		hasMore = true
 		sessions = sessions[:limit]
 		last := sessions[len(sessions)-1]
-		nextCursor = encodeSessionCursor(last.StartedAt, last.SessionID)
+		nextCursor = encodeSessionCursor(last.StartedAt, last.SessionID, order)
 	}
 
 	return ListSessionsOutput{
-		Sessions:   sessions,
-		NextCursor: nextCursor,
-		HasMore:    hasMore,
+		Sessions:         sessions,
+		NextCursor:       nextCursor,
+		HasMore:          hasMore,
+		HiddenNoiseCount: hiddenNoiseCount,
 	}, nil
 }
 
@@ -306,6 +469,7 @@ type PendingDraftSummary struct {
 type SessionOverview struct {
 	SessionID            string                `json:"session_id"`
 	Title                string                `json:"title"`
+	Kind                 string                `json:"kind"`
 	StartedAt            string                `json:"started_at"`
 	EndedAt              string                `json:"ended_at"`
 	DurationMs           int64                 `json:"duration_ms"`
@@ -392,6 +556,7 @@ func (s *Service) GetSessionOverview(ctx context.Context, sessionID string) (Ses
 	return SessionOverview{
 		SessionID:            sess.ID,
 		Title:                sess.Title,
+		Kind:                 sess.Kind,
 		StartedAt:            sess.StartedAt,
 		EndedAt:              sess.EndedAt,
 		DurationMs:           sess.DurationMs,
@@ -422,6 +587,8 @@ type SessionAudioAsset struct {
 	OriginalFilename string `json:"original_filename"`
 	StartedAt        string `json:"started_at"`
 	EndedAt          string `json:"ended_at"`
+	SourceOffsetMs   int64  `json:"source_offset_ms,omitzero"`
+	SourceEndMs      int64  `json:"source_end_ms,omitzero"`
 }
 
 func (s *Service) ListSessionAudioAssets(ctx context.Context, sessionID string) ([]SessionAudioAsset, error) {
@@ -455,6 +622,8 @@ func (s *Service) ListSessionAudioAssets(ctx context.Context, sessionID string) 
 			OriginalFilename: a.OriginalFilename,
 			StartedAt:        a.StartedAt,
 			EndedAt:          a.EndedAt,
+			SourceOffsetMs:   a.SourceOffsetMs,
+			SourceEndMs:      a.SourceEndMs,
 		}
 	}
 	return out, nil
@@ -512,12 +681,15 @@ type TranscriptEntry struct {
 	SpeakerLabel string `json:"speaker_label"`
 	StartMs      int64  `json:"start_ms"`
 	EndMs        int64  `json:"end_ms"`
+	StartAt      string `json:"start_at,omitempty"`
+	EndAt        string `json:"end_at,omitempty"`
 	Text         string `json:"text"`
 	RawText      string `json:"raw_text,omitempty"`
 }
 
 type TranscriptPageOutput struct {
 	SessionID  string            `json:"session_id"`
+	StartedAt  string            `json:"started_at,omitempty"`
 	Entries    []TranscriptEntry `json:"entries"`
 	Page       int               `json:"page"`
 	TotalPages int               `json:"total_pages"`
@@ -894,7 +1066,8 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 		return TranscriptPageOutput{}, validationErrorf("from_seq must be >= 0")
 	}
 
-	if _, err := s.store.GetSession(ctx, sessionID); err != nil {
+	sess, err := s.store.GetSession(ctx, sessionID)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return TranscriptPageOutput{}, fmt.Errorf("session %q: %w", sessionID, ErrNotFound)
 		}
@@ -926,6 +1099,7 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 		}
 		return TranscriptPageOutput{
 			SessionID:  sessionID,
+			StartedAt:  sess.StartedAt,
 			Entries:    []TranscriptEntry{},
 			Page:       p,
 			TotalPages: 0,
@@ -939,6 +1113,7 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 		if pIdx < 0 {
 			return TranscriptPageOutput{
 				SessionID:  sessionID,
+				StartedAt:  sess.StartedAt,
 				Entries:    []TranscriptEntry{},
 				Page:       totalPages,
 				TotalPages: totalPages,
@@ -951,6 +1126,7 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 		if pIdx < 0 {
 			return TranscriptPageOutput{
 				SessionID:  sessionID,
+				StartedAt:  sess.StartedAt,
 				Entries:    []TranscriptEntry{},
 				Page:       totalPages,
 				TotalPages: totalPages,
@@ -963,6 +1139,7 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 		if targetPageIdx >= totalPages {
 			return TranscriptPageOutput{
 				SessionID:  sessionID,
+				StartedAt:  sess.StartedAt,
 				Entries:    []TranscriptEntry{},
 				Page:       *in.Page,
 				TotalPages: totalPages,
@@ -980,6 +1157,8 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 			SpeakerLabel: sl.speakerLabel,
 			StartMs:      sl.startMs,
 			EndMs:        sl.endMs,
+			StartAt:      db.ComputeWallClockRFC3339(sess.StartedAt, sl.startMs),
+			EndAt:        db.ComputeWallClockRFC3339(sess.StartedAt, sl.endMs),
 			Text:         sl.text,
 			RawText:      sl.rawText,
 		})
@@ -988,6 +1167,7 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 	pageNum := targetPageIdx + 1
 	out := TranscriptPageOutput{
 		SessionID:  sessionID,
+		StartedAt:  sess.StartedAt,
 		Entries:    entries,
 		Page:       pageNum,
 		TotalPages: totalPages,
@@ -1002,9 +1182,10 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 }
 
 type GetVoiceStatsInput struct {
-	Period string `json:"period" jsonschema:"Aggregation period: day, week, month, or custom"`
-	From   string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp (required for custom period)"`
-	To     string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp (defaults to current UTC time)"`
+	Period       string `json:"period" jsonschema:"Aggregation period: day, week, month, or custom"`
+	From         string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp (required for custom period)"`
+	To           string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp (defaults to current UTC time)"`
+	IncludeNoise bool   `json:"include_noise,omitzero" jsonschema:"Include media_or_noise sessions in aggregated statistics (excluded by default)"`
 }
 
 type SourceBreakdown struct {
@@ -1024,6 +1205,8 @@ type VoiceStatsOutput struct {
 	To                 string                     `json:"to"`
 	TotalDurationMs    int64                      `json:"total_duration_ms"`
 	SessionCount       int                        `json:"session_count"`
+	HiddenNoiseCount   int                        `json:"hidden_noise_count,omitzero"`
+	ByKind             map[string]SourceBreakdown `json:"by_kind"`
 	BySourceType       map[string]SourceBreakdown `json:"by_source_type"`
 	BySourceApp        map[string]SourceBreakdown `json:"by_source_app"`
 	SelfTalkDurationMs int64                      `json:"self_talk_duration_ms"`
@@ -1094,7 +1277,7 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 	toISO := toTime.UTC().Format(time.RFC3339Nano)
 
 	rows, err := s.store.Reader().QueryContext(ctx, `
-		SELECT id, source_type, source_app, duration_ms, tags_json
+		SELECT id, kind, source_type, source_app, duration_ms, tags_json
 		FROM sessions
 		WHERE unixepoch(ended_at, 'subsec') >= unixepoch(?, 'subsec')
 		  AND unixepoch(started_at, 'subsec') <= unixepoch(?, 'subsec')
@@ -1105,34 +1288,47 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 	defer rows.Close()
 
 	var (
-		sessionIDs      []string
-		totalDurationMs int64
+		sessionIDs       []string
+		totalDurationMs  int64
+		hiddenNoiseCount int
 	)
+	byKind := make(map[string]SourceBreakdown)
 	bySourceType := make(map[string]SourceBreakdown)
 	bySourceApp := make(map[string]SourceBreakdown)
 	tagCounts := make(map[string]int)
 
 	for rows.Next() {
 		var (
-			id, srcType, srcApp string
-			durMs               int64
-			tagsJSON            string
+			id, kind, srcType, srcApp string
+			durMs                     int64
+			tagsJSON                  string
 		)
-		if err := rows.Scan(&id, &srcType, &srcApp, &durMs, &tagsJSON); err != nil {
+		if err := rows.Scan(&id, &kind, &srcType, &srcApp, &durMs, &tagsJSON); err != nil {
 			return VoiceStatsOutput{}, fmt.Errorf("scan voice stats session: %w", err)
 		}
+		if !in.IncludeNoise && kind == db.SessionKindMediaOrNoise {
+			hiddenNoiseCount++
+			continue
+		}
 		sessionIDs = append(sessionIDs, id)
-		totalDurationMs += max(int64(0), durMs)
+		clampedDur := max(int64(0), durMs)
+		totalDurationMs += clampedDur
+
+		kindKey := cmp.Or(strings.TrimSpace(kind), db.SessionKindMeeting)
+		bk := byKind[kindKey]
+		bk.SessionCount++
+		bk.DurationMs += clampedDur
+		byKind[kindKey] = bk
 
 		st := bySourceType[srcType]
 		st.SessionCount++
-		st.DurationMs += max(int64(0), durMs)
+		st.DurationMs += clampedDur
 		bySourceType[srcType] = st
 
 		appKey := cmp.Or(strings.TrimSpace(srcApp), "unknown")
 		sa := bySourceApp[appKey]
 		sa.SessionCount++
-		sa.DurationMs += max(int64(0), durMs)
+		sa.DurationMs += clampedDur
 		bySourceApp[appKey] = sa
 
 		for _, tag := range parseNormalizedTagsJSON(tagsJSON) {
@@ -1149,13 +1345,19 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 		totalTurns   int
 	)
 	if len(sessionIDs) > 0 {
-		spRows, err := s.store.Reader().QueryContext(ctx, `
+		spQuery := `
 			SELECT sp.speaker_label, sp.talk_duration_ms, sp.turn_count
 			FROM session_speakers sp
 			JOIN sessions s ON s.id = sp.session_id
 			WHERE unixepoch(s.ended_at, 'subsec') >= unixepoch(?, 'subsec')
 			  AND unixepoch(s.started_at, 'subsec') <= unixepoch(?, 'subsec')
-		`, db.FormatTimestamp(fromTime), db.FormatTimestamp(toTime))
+		`
+		spArgs := []any{db.FormatTimestamp(fromTime), db.FormatTimestamp(toTime)}
+		if !in.IncludeNoise {
+			spQuery += ` AND s.kind != ?`
+			spArgs = append(spArgs, db.SessionKindMediaOrNoise)
+		}
+		spRows, err := s.store.Reader().QueryContext(ctx, spQuery, spArgs...)
 		if err != nil {
 			return VoiceStatsOutput{}, fmt.Errorf("query speakers for voice stats: %w", err)
 		}
@@ -1182,6 +1384,14 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 		}
 	}
 
+	for k, v := range byKind {
+		if totalDurationMs > 0 {
+			v.Ratio = float64(v.DurationMs) / float64(totalDurationMs)
+		} else if len(sessionIDs) > 0 {
+			v.Ratio = float64(v.SessionCount) / float64(len(sessionIDs))
+		}
+		byKind[k] = v
+	}
 	for k, v := range bySourceType {
 		if totalDurationMs > 0 {
 			v.Ratio = float64(v.DurationMs) / float64(totalDurationMs)
@@ -1224,6 +1434,8 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 		To:                 toISO,
 		TotalDurationMs:    totalDurationMs,
 		SessionCount:       len(sessionIDs),
+		HiddenNoiseCount:   hiddenNoiseCount,
+		ByKind:             byKind,
 		BySourceType:       bySourceType,
 		BySourceApp:        bySourceApp,
 		SelfTalkDurationMs: selfTalkMs,
@@ -1989,6 +2201,80 @@ func parseTimestampArg(name, raw string) (time.Time, error) {
 		return time.Time{}, validationErrorf("invalid %s timestamp (expected RFC 3339): %v", name, err)
 	}
 	return t.UTC(), nil
+}
+
+func ComputeWallClockRFC3339(sessionStartedAt string, offsetMs int64) string {
+	return db.ComputeWallClockRFC3339(sessionStartedAt, offsetMs)
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func parseTimezoneLocation(raw string) (*time.Location, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "UTC") || strings.EqualFold(trimmed, "Z") {
+		return time.UTC, nil
+	}
+	if len(trimmed) == 6 && (trimmed[0] == '+' || trimmed[0] == '-') && trimmed[3] == ':' {
+		if !isASCIIDigit(trimmed[1]) || !isASCIIDigit(trimmed[2]) || !isASCIIDigit(trimmed[4]) || !isASCIIDigit(trimmed[5]) {
+			return nil, validationErrorf("invalid timezone %q (expected IANA name or ±HH:MM)", raw)
+		}
+		hh := int(trimmed[1]-'0')*10 + int(trimmed[2]-'0')
+		mm := int(trimmed[4]-'0')*10 + int(trimmed[5]-'0')
+		if hh < 0 || hh > 23 || mm < 0 || mm > 59 {
+			return nil, validationErrorf("invalid timezone %q (expected IANA name or ±HH:MM)", raw)
+		}
+		sign := 1
+		if trimmed[0] == '-' {
+			sign = -1
+		}
+		return time.FixedZone(trimmed, sign*(hh*3600+mm*60)), nil
+	}
+	loc, err := time.LoadLocation(trimmed)
+	if err != nil {
+		return nil, validationErrorf("invalid timezone %q: %v", raw, err)
+	}
+	return loc, nil
+}
+
+func startOfLocalDay(year int, month time.Month, day int, loc *time.Location) time.Time {
+	t := time.Date(year, month, day, 0, 0, 0, 0, loc)
+	if y, m, d := t.Date(); y == year && m == month && d == day {
+		return t
+	}
+	lo := t.UnixNano()
+	hi := time.Date(year, month, day, 12, 0, 0, 0, loc).UnixNano()
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		mt := time.Unix(0, mid).In(loc)
+		my, mm, md := mt.Date()
+		if my > year || (my == year && (mm > month || (mm == month && md >= day))) {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return time.Unix(0, lo).In(loc)
+}
+
+func resolveDayWindow(dateStr, tzStr string) (time.Time, time.Time, error) {
+	trimmed := strings.TrimSpace(dateStr)
+	if len(trimmed) != 10 {
+		return time.Time{}, time.Time{}, validationErrorf("invalid date %q (expected YYYY-MM-DD)", dateStr)
+	}
+	loc, err := parseTimezoneLocation(tzStr)
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	d, err := time.ParseInLocation("2006-01-02", trimmed, time.UTC)
+	if err != nil {
+		return time.Time{}, time.Time{}, validationErrorf("invalid date %q (expected YYYY-MM-DD)", dateStr)
+	}
+	dayStart := startOfLocalDay(d.Year(), d.Month(), d.Day(), loc)
+	nextDate := d.AddDate(0, 0, 1)
+	nextDayStart := startOfLocalDay(nextDate.Year(), nextDate.Month(), nextDate.Day(), loc)
+	return dayStart.UTC(), nextDayStart.UTC(), nil
 }
 
 func parseNormalizedTagsJSON(raw string) []string {

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/tiaot33/heard/apps/server/internal/config"
 	"github.com/tiaot33/heard/apps/server/internal/db"
@@ -130,7 +131,16 @@ func runServe(cfg config.Config) error {
 		}
 	}()
 
-	ingestSvc, err := ingest.NewService(store, cfg.ArchiveDir(), logger)
+	ingestSvc, err := ingest.NewService(
+		store,
+		cfg.ArchiveDir(),
+		logger,
+		ingest.WithContinuousAudio(ingest.ContinuousAudioConfig{
+			Enabled:           cfg.VADEnabled(),
+			MinDuration:       cfg.VADMinDuration,
+			MinSpeechDuration: cfg.VADMinSpeechDuration,
+		}),
+	)
 	if err != nil {
 		return fmt.Errorf("init ingest service: %w", err)
 	}
@@ -199,8 +209,10 @@ func runServe(cfg config.Config) error {
 		watcher.Run(ctx)
 	})
 	if pipelineWorker != nil {
-		logger.Info("cloud pipeline worker enabled",
+		logger.Info("pipeline worker enabled",
 			"asr_provider", cfg.ASRProvider,
+			"slice_only", !cfg.PipelineEnabled(),
+			"vad_mode", cfg.VADMode,
 			"workers", cfg.PipelineWorkers,
 			"embedding_enabled", cfg.EmbeddingEnabled(),
 			"llm_enabled", cfg.LLMEnabled(),
@@ -274,8 +286,35 @@ func buildEmbeddingProvider(cfg config.Config) (provider.EmbeddingProvider, erro
 }
 
 func buildPipelineWorker(cfg config.Config, store *db.Store, emb provider.EmbeddingProvider, logger *slog.Logger) (*pipeline.Worker, error) {
+	vadCfg := pipeline.VADConfig{
+		Mode:               cfg.VADMode,
+		SileroBin:          cfg.VADSileroBin,
+		SileroModel:        cfg.VADSileroModel,
+		SileroThreshold:    cfg.VADSileroThreshold,
+		MinGap:             cfg.VADMinGap,
+		MaxEpisodeDuration: cfg.VADMaxEpisodeDuration,
+		TrimSilenceGap:     cfg.VADTrimSilenceGap,
+		MinSpeechDuration:  cfg.VADMinSpeechDuration,
+		Padding:            cfg.VADPadding,
+		FFmpegNoiseDB:      cfg.VADFFmpegNoiseDB,
+	}
+
 	if !cfg.PipelineEnabled() {
-		return nil, nil
+		if !cfg.VADEnabled() {
+			return nil, nil
+		}
+		return pipeline.NewWorker(pipeline.WorkerConfig{
+			Store:                   store,
+			DataDir:                 cfg.DataDir,
+			SliceOnly:               true,
+			FFmpegBin:               cfg.FFmpegBin,
+			VAD:                     vadCfg,
+			ShortEpisodeMaxDuration: cfg.ShortEpisodeMaxDuration,
+			Workers:                 cfg.PipelineWorkers,
+			LeaseTTL:                cfg.PipelineLeaseTTL,
+			PollInterval:            cfg.PipelinePollInterval,
+			Logger:                  logger,
+		})
 	}
 
 	var (
@@ -359,6 +398,8 @@ func buildPipelineWorker(cfg config.Config, store *db.Store, emb provider.Embedd
 		CorrectionMaxWindowTokens: cfg.CorrectionMaxWindowTokens,
 		ASRLanguage:               cfg.ASRLanguage,
 		FFmpegBin:                 cfg.FFmpegBin,
+		VAD:                       vadCfg,
+		ShortEpisodeMaxDuration:   cfg.ShortEpisodeMaxDuration,
 		Workers:                   cfg.PipelineWorkers,
 		LeaseTTL:                  cfg.PipelineLeaseTTL,
 		PollInterval:              cfg.PipelinePollInterval,
@@ -401,7 +442,7 @@ func buildPullSyncManager(cfg config.Config, store *db.Store, ingestSvc *ingest.
 				if existing.Status == db.PullSyncItemStatusDeleted {
 					return true
 				}
-				intact, checkErr := ingestSvc.IsAssetArchiveIntact(checkCtx, existing.AssetID)
+				intact, checkErr := ingestSvc.IsPullSyncItemArchiveIntact(checkCtx, existing)
 				return checkErr == nil && intact
 			},
 		})

@@ -325,6 +325,24 @@ func TestOpenAICompatLLMStructuredChineseJSONFixture(t *testing.T) {
 	if len(res.SpeakerHints) != 1 || res.SpeakerHints[0].SpeakerLabel != "spk_0" || res.SpeakerHints[0].DisplayName != "张三" {
 		t.Fatalf("expected [我] filtered and spk_0 preserved, got %+v", res.SpeakerHints)
 	}
+
+	promptWithWallClock := buildSummarizeUserPrompt(SummarizeRequest{
+		StartedAt: "2026-12-13T09:30:00+08:00",
+		Lines: []TranscriptLine{
+			{Speaker: "spk_0", StartMs: 5 * 60 * 1000, EndMs: 6 * 60 * 1000, Text: "早安"},
+		},
+	})
+	if !strings.Contains(promptWithWallClock, "[09:35] spk_0: 早安") {
+		t.Fatalf("expected wall-clock [09:35] in summarize prompt, got:\n%s", promptWithWallClock)
+	}
+	san := sanitizeSummarizeResult(SummarizeResult{Kind: "conversation", Summary: "聊了周末计划"})
+	if san.Kind != "conversation" {
+		t.Fatalf("sanitized valid kind = %q, want conversation", san.Kind)
+	}
+	sanInvalid := sanitizeSummarizeResult(SummarizeResult{Kind: "unknown_kind", Summary: "测试"})
+	if sanInvalid.Kind != "" {
+		t.Fatalf("sanitized invalid kind = %q, want empty", sanInvalid.Kind)
+	}
 }
 
 func TestAPIErrorCaptureAndRetryability(t *testing.T) {
@@ -1104,12 +1122,12 @@ func TestOpenAICompatLLMCorrectTranscript(t *testing.T) {
 	}
 	userPrompt := gotReq.Messages[1].Content
 	wantOrder := []string{
-		"会议元信息：",
-		"- 会议标题: 桌面端架构评审",
+		"记录元信息：",
+		"- 标题: 桌面端架构评审",
 		"- 来源类型: desktop_macos",
-		"- 会议软件: feishu",
+		"- 应用: feishu",
 		"- 说话人标签: [我], spk_0",
-		"- 会议标签: 架构, 桌面端",
+		"- 标签: 架构, 桌面端",
 		"个人热词词表（优先参考拼写）：",
 		"- 飞书妙记",
 		"本场前序已确认术语（保持全场拼写一致）：",

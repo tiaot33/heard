@@ -454,14 +454,28 @@ func (h *Handler) handleSearchMemories(w http.ResponseWriter, r *http.Request) {
 		limit = min(n, maxSearchAPILimit)
 	}
 
+	var includeNoise bool
+	if rawNoise := strings.TrimSpace(q.Get("include_noise")); rawNoise != "" {
+		parsed, err := strconv.ParseBool(rawNoise)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "include_noise must be a boolean")
+			return
+		}
+		includeNoise = parsed
+	}
+
 	out, err := h.appSvc.SearchMemories(r.Context(), service.SearchMemoriesInput{
-		Query:      queryText,
-		From:       q.Get("from"),
-		To:         q.Get("to"),
-		SourceType: q.Get("source_type"),
-		SourceApp:  q.Get("source_app"),
-		Speaker:    q.Get("speaker"),
-		Limit:      limit,
+		Query:        queryText,
+		Date:         q.Get("date"),
+		Timezone:     q.Get("timezone"),
+		From:         q.Get("from"),
+		To:           q.Get("to"),
+		SourceType:   q.Get("source_type"),
+		SourceApp:    q.Get("source_app"),
+		Speaker:      q.Get("speaker"),
+		Kind:         q.Get("kind"),
+		IncludeNoise: includeNoise,
+		Limit:        limit,
 	})
 	if err != nil {
 		h.writeServiceError(w, "search memories", err)
@@ -491,6 +505,7 @@ func (h *Handler) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 
 	var payload struct {
 		Title          jsontext.Value `json:"title"`
+		Kind           jsontext.Value `json:"kind"`
 		Tags           jsontext.Value `json:"tags"`
 		Summary        jsontext.Value `json:"summary"`
 		SummaryMD      jsontext.Value `json:"summary_md"`
@@ -514,6 +529,19 @@ func (h *Handler) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		in.Title = new(v)
+	}
+
+	if len(payload.Kind) > 0 {
+		if payload.Kind.Kind() != '"' {
+			writeError(w, http.StatusBadRequest, "kind must be a string")
+			return
+		}
+		var v string
+		if err := json.Unmarshal(payload.Kind, &v); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid kind")
+			return
+		}
+		in.Kind = new(v)
 	}
 
 	if len(payload.Tags) > 0 {

@@ -33,10 +33,11 @@ type slabKey struct {
 type cachedSession struct {
 	id           string
 	title        string
+	kind         string
 	startedAt    string
 	endedAt      string
-	startUnix    float64
-	endUnix      float64
+	startNano    int64
+	endNano      int64
 	sourceType   string
 	sourceApp    string
 	displayNames map[string]string
@@ -280,7 +281,7 @@ func remapChunkSessions(prev *indexSnapshot, newSessions []cachedSession, newByI
 
 func loadSessionMeta(ctx context.Context, q queryRower) ([]cachedSession, map[string]uint32, error) {
 	rows, err := q.QueryContext(ctx, `
-		SELECT id, title, started_at, ended_at, source_type, source_app
+		SELECT id, title, kind, started_at, ended_at, source_type, source_app
 		FROM sessions
 		ORDER BY id ASC
 	`)
@@ -293,16 +294,16 @@ func loadSessionMeta(ctx context.Context, q queryRower) ([]cachedSession, map[st
 	byID := make(map[string]uint32)
 	for rows.Next() {
 		var cs cachedSession
-		if err := rows.Scan(&cs.id, &cs.title, &cs.startedAt, &cs.endedAt, &cs.sourceType, &cs.sourceApp); err != nil {
+		if err := rows.Scan(&cs.id, &cs.title, &cs.kind, &cs.startedAt, &cs.endedAt, &cs.sourceType, &cs.sourceApp); err != nil {
 			return nil, nil, fmt.Errorf("scan session meta: %w", err)
 		}
-		if st, ok := parseRFC3339Unix(cs.startedAt); ok {
-			cs.startUnix = st
+		if st, ok := parseRFC3339Nano(cs.startedAt); ok {
+			cs.startNano = st
 		}
-		if et, ok := parseRFC3339Unix(cs.endedAt); ok {
-			cs.endUnix = et
+		if et, ok := parseRFC3339Nano(cs.endedAt); ok {
+			cs.endNano = et
 		} else {
-			cs.endUnix = cs.startUnix
+			cs.endNano = cs.startNano
 		}
 		byID[cs.id] = uint32(len(sessions))
 		sessions = append(sessions, cs)
@@ -503,16 +504,38 @@ func (snap *indexSnapshot) search(qNorm []float32, f compiledFilter, topK int) [
 	anySessionAllowed := false
 	for i := range sessionCount {
 		cs := &snap.sessions[i]
-		if f.hasFrom && cs.endUnix < f.fromUnix {
-			continue
-		}
-		if f.hasTo && cs.startUnix > f.toUnix {
-			continue
+		if f.halfOpen {
+			if f.hasTo && cs.startNano >= f.toNano {
+				continue
+			}
+			if f.hasFrom {
+				if cs.endNano > cs.startNano {
+					if cs.endNano <= f.fromNano {
+						continue
+					}
+				} else if cs.startNano < f.fromNano {
+					continue
+				}
+			}
+		} else {
+			if f.hasFrom && cs.endNano < f.fromNano {
+				continue
+			}
+			if f.hasTo && cs.startNano > f.toNano {
+				continue
+			}
 		}
 		if f.sourceType != "" && cs.sourceType != f.sourceType {
 			continue
 		}
 		if f.sourceApp != "" && cs.sourceApp != f.sourceApp {
+			continue
+		}
+		if f.kind != "" {
+			if cs.kind != f.kind {
+				continue
+			}
+		} else if !f.includeNoise && cs.kind == db.SessionKindMediaOrNoise {
 			continue
 		}
 		sessionAllowed[i] = true
@@ -697,12 +720,12 @@ func parseSpeakerLabelsJSON(raw string) []string {
 	return slices.Clip(labels)
 }
 
-func parseRFC3339Unix(raw string) (float64, bool) {
+func parseRFC3339Nano(raw string) (int64, bool) {
 	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(raw))
 	if err != nil {
 		return 0, false
 	}
-	return float64(t.UTC().UnixNano()) / 1e9, true
+	return t.UTC().UnixNano(), true
 }
 
 func isFinite64(v float64) bool {

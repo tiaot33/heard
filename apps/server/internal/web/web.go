@@ -265,11 +265,21 @@ func (h *Handler) handleGetStats(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	var includeNoise bool
+	if rawNoise := strings.TrimSpace(q.Get("include_noise")); rawNoise != "" {
+		parsed, err := strconv.ParseBool(rawNoise)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "include_noise must be a boolean")
+			return
+		}
+		includeNoise = parsed
+	}
 	granularity := cmp.Or(strings.TrimSpace(q.Get("granularity")), strings.TrimSpace(q.Get("period")), "week")
 	out, err := h.appSvc.GetVoiceStats(r.Context(), service.GetVoiceStatsInput{
-		Period: granularity,
-		From:   q.Get("from"),
-		To:     q.Get("to"),
+		Period:       granularity,
+		From:         q.Get("from"),
+		To:           q.Get("to"),
+		IncludeNoise: includeNoise,
 	})
 	if err != nil {
 		h.writeServiceError(w, "get voice stats", err)
@@ -292,14 +302,28 @@ func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = n
 	}
+	var includeNoise bool
+	if rawNoise := strings.TrimSpace(q.Get("include_noise")); rawNoise != "" {
+		parsed, err := strconv.ParseBool(rawNoise)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "include_noise must be a boolean")
+			return
+		}
+		includeNoise = parsed
+	}
 	out, err := h.appSvc.ListSessions(r.Context(), service.ListSessionsInput{
-		From:       q.Get("from"),
-		To:         q.Get("to"),
-		SourceType: q.Get("source_type"),
-		SourceApp:  q.Get("source_app"),
-		Tag:        q.Get("tag"),
-		Limit:      limit,
-		Cursor:     q.Get("cursor"),
+		Date:         q.Get("date"),
+		Timezone:     q.Get("timezone"),
+		Order:        q.Get("order"),
+		From:         q.Get("from"),
+		To:           q.Get("to"),
+		SourceType:   q.Get("source_type"),
+		SourceApp:    q.Get("source_app"),
+		Kind:         q.Get("kind"),
+		IncludeNoise: includeNoise,
+		Tag:          q.Get("tag"),
+		Limit:        limit,
+		Cursor:       q.Get("cursor"),
 	})
 	if err != nil {
 		h.writeServiceError(w, "list sessions", err)

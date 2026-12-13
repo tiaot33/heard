@@ -88,7 +88,27 @@ func TestBuildPipelineWorkerDisabledAndEnabled(t *testing.T) {
 	}
 	defer store.Close()
 
-	disabledCfg, err := config.Load(nil, func(k string) string {
+	bothDisabledCfg, err := config.Load(nil, func(k string) string {
+		switch k {
+		case "HEARD_AUTH_TOKEN":
+			return "tok"
+		case "HEARD_DATA_DIR":
+			return dataDir
+		case "HEARD_VAD_MODE":
+			return "disabled"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("Load both disabled: %v", err)
+	}
+	w, err := buildPipelineWorker(bothDisabledCfg, store, nil, nil)
+	if err != nil || w != nil {
+		t.Fatalf("expected (nil, nil) when both ASR and VAD disabled, got (%v, %v)", w, err)
+	}
+
+	sliceOnlyCfg, err := config.Load(nil, func(k string) string {
 		switch k {
 		case "HEARD_AUTH_TOKEN":
 			return "tok"
@@ -99,11 +119,11 @@ func TestBuildPipelineWorkerDisabledAndEnabled(t *testing.T) {
 		}
 	})
 	if err != nil {
-		t.Fatalf("Load disabled: %v", err)
+		t.Fatalf("Load slice-only: %v", err)
 	}
-	w, err := buildPipelineWorker(disabledCfg, store, nil, nil)
-	if err != nil || w != nil {
-		t.Fatalf("expected (nil, nil) when pipeline disabled, got (%v, %v)", w, err)
+	sliceWorker, err := buildPipelineWorker(sliceOnlyCfg, store, nil, nil)
+	if err != nil || sliceWorker == nil {
+		t.Fatalf("expected non-nil slice-only worker when ASR disabled and VAD enabled, got (%v, %v)", sliceWorker, err)
 	}
 
 	for _, prov := range []string{"openai_compat", "deepgram"} {

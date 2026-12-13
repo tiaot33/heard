@@ -49,6 +49,7 @@ type fileConfig struct {
 	LLM        *llmFileConfig        `yaml:"llm"`
 	Correction *correctionFileConfig `yaml:"correction"`
 	Pipeline   *pipelineFileConfig   `yaml:"pipeline"`
+	VAD        *vadFileConfig        `yaml:"vad"`
 	PullSync   *pullSyncFileConfig   `yaml:"pullsync"`
 }
 
@@ -93,10 +94,25 @@ type correctionFileConfig struct {
 }
 
 type pipelineFileConfig struct {
-	Workers      *int      `yaml:"workers"`
-	LeaseTTL     *Duration `yaml:"lease_ttl"`
-	PollInterval *Duration `yaml:"poll_interval"`
-	FFmpegBin    *string   `yaml:"ffmpeg_bin"`
+	Workers                 *int      `yaml:"workers"`
+	LeaseTTL                *Duration `yaml:"lease_ttl"`
+	PollInterval            *Duration `yaml:"poll_interval"`
+	FFmpegBin               *string   `yaml:"ffmpeg_bin"`
+	ShortEpisodeMaxDuration *Duration `yaml:"short_episode_max_duration"`
+}
+
+type vadFileConfig struct {
+	Mode               *string   `yaml:"mode"`
+	MinDuration        *Duration `yaml:"min_duration"`
+	SileroBin          *string   `yaml:"silero_bin"`
+	SileroModel        *string   `yaml:"silero_model"`
+	SileroThreshold    *float64  `yaml:"silero_threshold"`
+	MinGap             *Duration `yaml:"min_gap"`
+	MaxEpisodeDuration *Duration `yaml:"max_episode_duration"`
+	TrimSilenceGap     *Duration `yaml:"trim_silence_gap"`
+	MinSpeechDuration  *Duration `yaml:"min_speech_duration"`
+	Padding            *Duration `yaml:"padding"`
+	FFmpegNoiseDB      *float64  `yaml:"ffmpeg_noise_db"`
 }
 
 type pullSyncFileConfig struct {
@@ -195,6 +211,20 @@ func (f *fileConfig) apply(cfg *Config) {
 		applyDuration(&cfg.PipelineLeaseTTL, p.LeaseTTL)
 		applyDuration(&cfg.PipelinePollInterval, p.PollInterval)
 		applyString(&cfg.FFmpegBin, p.FFmpegBin)
+		applyDuration(&cfg.ShortEpisodeMaxDuration, p.ShortEpisodeMaxDuration)
+	}
+	if v := f.VAD; v != nil {
+		applyString(&cfg.VADMode, v.Mode)
+		applyDuration(&cfg.VADMinDuration, v.MinDuration)
+		applyString(&cfg.VADSileroBin, v.SileroBin)
+		applyString(&cfg.VADSileroModel, v.SileroModel)
+		applyValue(&cfg.VADSileroThreshold, v.SileroThreshold)
+		applyDuration(&cfg.VADMinGap, v.MinGap)
+		applyDuration(&cfg.VADMaxEpisodeDuration, v.MaxEpisodeDuration)
+		applyDuration(&cfg.VADTrimSilenceGap, v.TrimSilenceGap)
+		applyDuration(&cfg.VADMinSpeechDuration, v.MinSpeechDuration)
+		applyDuration(&cfg.VADPadding, v.Padding)
+		applyValue(&cfg.VADFFmpegNoiseDB, v.FFmpegNoiseDB)
 	}
 	if ps := f.PullSync; ps != nil {
 		if pl := ps.Plaud; pl != nil {

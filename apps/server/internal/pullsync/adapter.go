@@ -270,7 +270,7 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 					stats.Skipped++
 					continue
 				}
-				intact, checkErr := r.ingest.IsAssetArchiveIntact(ctx, existingItem.AssetID)
+				intact, checkErr := r.ingest.IsPullSyncItemArchiveIntact(ctx, existingItem)
 				if checkErr == nil && intact {
 					stats.Skipped++
 					continue

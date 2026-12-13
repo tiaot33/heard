@@ -156,20 +156,87 @@ func (s *Store) WriteTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	return nil
 }
 
+const (
+	SessionKindMeeting      = "meeting"
+	SessionKindConversation = "conversation"
+	SessionKindVoiceNote    = "voice_note"
+	SessionKindMediaOrNoise = "media_or_noise"
+)
+
+func IsValidSessionKind(kind string) bool {
+	switch kind {
+	case SessionKindMeeting, SessionKindConversation, SessionKindVoiceNote, SessionKindMediaOrNoise:
+		return true
+	default:
+		return false
+	}
+}
+
+func IsMeetingSourceApp(sourceApp string) bool {
+	switch strings.ToLower(strings.TrimSpace(sourceApp)) {
+	case "tencent_meeting", "feishu", "dingtalk", "wechat", "zoom", "teams", "browser", "meet", "webex":
+		return true
+	default:
+		return false
+	}
+}
+
+type SpeechSegment struct {
+	StartMs int64 `json:"start_ms"`
+	EndMs   int64 `json:"end_ms"`
+}
+
+type SpeechSpanMap struct {
+	OrigStartMs int64 `json:"orig_start_ms"`
+	OrigEndMs   int64 `json:"orig_end_ms"`
+	ClipStartMs int64 `json:"clip_start_ms"`
+	ClipEndMs   int64 `json:"clip_end_ms"`
+}
+
+func SQLSubsecExpr(col string) string {
+	afterDot := "substr(" + col + ", instr(" + col + ", '.') + 1)"
+	return "CASE WHEN instr(" + col + ", '.') > 0 THEN rtrim(substr(" + afterDot + ", 1, " +
+		"CASE WHEN instr(" + afterDot + ", '+') > 0 THEN instr(" + afterDot + ", '+') - 1 " +
+		"WHEN instr(" + afterDot + ", '-') > 0 THEN instr(" + afterDot + ", '-') - 1 " +
+		"WHEN instr(" + afterDot + ", 'Z') > 0 THEN instr(" + afterDot + ", 'Z') - 1 " +
+		"ELSE length(" + afterDot + ") END), '0') ELSE '' END"
+}
+
+func SplitTimestampSecFrac(t time.Time) (int64, string) {
+	u := t.UTC()
+	ns := u.Nanosecond()
+	if ns == 0 {
+		return u.Unix(), ""
+	}
+	return u.Unix(), strings.TrimRight(fmt.Sprintf("%09d", ns), "0")
+}
+
+func ComputeWallClockRFC3339(sessionStartedAt string, offsetMs int64) string {
+	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(sessionStartedAt))
+	if err != nil {
+		return ""
+	}
+	if offsetMs < 0 {
+		offsetMs = 0
+	}
+	return t.UTC().Add(time.Duration(offsetMs) * time.Millisecond).Format(time.RFC3339Nano)
+}
+
 type Job struct {
-	ID          string `json:"id"`
-	SessionID   string `json:"session_id"`
-	AssetID     string `json:"asset_id"`
-	JobType     string `json:"job_type"`
-	Status      string `json:"status"`
-	Stage       string `json:"stage"`
-	Attempts    int    `json:"attempts"`
-	MaxAttempts int    `json:"max_attempts"`
-	LeaseUntil  string `json:"lease_until,omitempty"`
-	LeaseToken  string `json:"-"`
-	LastError   string `json:"last_error,omitempty"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	ID             string `json:"id"`
+	SessionID      string `json:"session_id"`
+	AssetID        string `json:"asset_id"`
+	RawRecordingID string `json:"raw_recording_id,omitempty"`
+	JobType        string `json:"job_type"`
+	Status         string `json:"status"`
+	Stage          string `json:"stage"`
+	Attempts       int    `json:"attempts"`
+	MaxAttempts    int    `json:"max_attempts"`
+	LeaseUntil     string `json:"lease_until,omitempty"`
+	LeaseToken     string `json:"-"`
+	LastError      string `json:"last_error,omitempty"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
 }
 
 func (s *Store) GetJob(ctx context.Context, jobID string) (Job, error) {
@@ -178,12 +245,14 @@ func (s *Store) GetJob(ctx context.Context, jobID string) (Job, error) {
 		leaseUntil sql.NullString
 	)
 	err := s.reader.QueryRowContext(ctx, `
-		SELECT id, session_id, asset_id, job_type, status, stage,
+		SELECT id, COALESCE(session_id, ''), COALESCE(asset_id, ''), COALESCE(raw_recording_id, ''),
+		       job_type, status, stage,
 		       attempts, max_attempts, lease_until, lease_token, last_error, created_at, updated_at
 		FROM jobs
 		WHERE id = ?
 	`, jobID).Scan(
-		&j.ID, &j.SessionID, &j.AssetID, &j.JobType, &j.Status, &j.Stage,
+		&j.ID, &j.SessionID, &j.AssetID, &j.RawRecordingID,
+		&j.JobType, &j.Status, &j.Stage,
 		&j.Attempts, &j.MaxAttempts, &leaseUntil, &j.LeaseToken, &j.LastError, &j.CreatedAt, &j.UpdatedAt,
 	)
 	if err != nil {

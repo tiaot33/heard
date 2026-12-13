@@ -10,22 +10,29 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
 const (
 	maxPromptTranscriptRunes = 100000
-	summarizeSystemPrompt    = `你是一个严谨的个人会议语音记忆整理助手。请严格基于提供的会议逐字稿，输出一个合法的 JSON 对象（不要输出任何额外说明或 Markdown 代码块），字段结构如下：
+	summarizeSystemPrompt    = `你是一个严谨的个人全场景语音记忆整理助手。请严格基于提供的语音逐字稿，输出一个合法的 JSON 对象（不要输出任何额外说明或 Markdown 代码块），字段结构如下：
 {
-  "title_suggestion": "简明准确的中文会议标题（不超过30字）",
-  "summary": "2-4句精炼摘要，概括会议背景、核心讨论、重要结论与后续跟进事项",
-  "key_conclusions": ["核心结论或重要后续跟进1", "核心结论或重要后续跟进2"],
+  "title_suggestion": "简明准确的中文标题（不超过30字）",
+  "kind": "meeting | conversation | voice_note | media_or_noise",
+  "summary": "1-4句贴合当前场景的精炼摘要",
+  "key_conclusions": ["核心结论、要点或后续跟进（无则输出空数组 []）"],
   "tags": ["话题标签1", "话题标签2"],
   "speaker_hints": [{"speaker_label": "spk_0", "display_name": "真实姓名", "confidence": 0.9, "reason": "逐字稿中的称呼依据"}]
 }
+场景分类（kind）定义：
+- meeting：正式或半正式会议、线上会议、评审、访谈、需求/进度同步。summary 概括背景、核心讨论、结论与跟进。
+- conversation：日常面对面交流、闲聊、电话沟通、临时讨论。summary 自然简明概括交流主题与要点，不强行套用会议纪要口吻。
+- voice_note：单人语音备忘、自言自语、灵感/待办口述。summary 直接提炼核心想法或事项。
+- media_or_noise：背景电视/播客/视频播放声、路人无关杂音、无实质语义的误录片段。summary 一句话说明内容来源即可，key_conclusions 输出 []，speaker_hints 输出 []。
 规则：
 1. 绝不编造逐字稿中未出现的事实或人名。
-2. speaker_hints 只推断非 "[我]" 的远端说话人（如 spk_0、spk_1）；只有在对话称呼或自我介绍中能明确对应时才给出，confidence 取值 0~1，无法确定则不要输出。
+2. speaker_hints 只推断非 "[我]" 的说话人（如 spk_0、spk_1）；只有在对话称呼或自我介绍中能明确对应时才给出，confidence 取值 0~1，无法确定则不要输出。
 3. 严禁修改原话含义。`
 	CorrectSystemPrompt = `你是一个极度克制的中文与中英混排语音转写错别字校正助手。请严格基于提供的窗口逐字稿，输出一个合法的 JSON 对象（不要输出任何额外说明或 Markdown 代码块），字段结构如下：
 {
@@ -38,7 +45,7 @@ const (
 2. 如果当前窗口没有需要纠正的错误，必须返回 {"edits": []}。
 3. 仅允许针对“待校正窗口”中的 seq 输出修改；前文与后文上下文仅供理解语义，严禁修改。
 4. from 必须是对应 seq 原文中精确连续出现的短词组（优先使用 2~6 字的局部词组，避免单个模糊汉字，不要输出整句），to 为对应的修正词组。
-5. 如提供了会议元信息、个人热词词表或本场前序已确认术语，请结合其保持全场人名、项目名与专有名词拼写一致。
+5. 如提供了记录元信息、个人热词词表或本段前序已确认术语，请结合其保持全程人名、项目名与专有名词拼写一致。
 6. 严禁润色口语风格、改写句式、合并或拆分句子，严禁编造事实。`
 	CorrectContextBeforeHeader = "前文上下文（仅供理解，禁止修改）：\n"
 	CorrectContextAfterHeader  = "\n后文上下文（仅供理解，禁止修改）：\n"
@@ -257,21 +264,21 @@ func BuildCorrectUserPrompt(req CorrectTranscriptRequest) string {
 	tags := cleanStringList(req.Tags)
 	speakers := cleanStringList(req.Speakers)
 	if title != "" || sourceType != "" || sourceApp != "" || len(speakers) > 0 || len(tags) > 0 {
-		b.WriteString("会议元信息：\n")
+		b.WriteString("记录元信息：\n")
 		if title != "" {
-			fmt.Fprintf(&b, "- 会议标题: %s\n", title)
+			fmt.Fprintf(&b, "- 标题: %s\n", title)
 		}
 		if sourceType != "" {
 			fmt.Fprintf(&b, "- 来源类型: %s\n", sourceType)
 		}
 		if sourceApp != "" {
-			fmt.Fprintf(&b, "- 会议软件: %s\n", sourceApp)
+			fmt.Fprintf(&b, "- 应用: %s\n", sourceApp)
 		}
 		if len(speakers) > 0 {
 			fmt.Fprintf(&b, "- 说话人标签: %s\n", strings.Join(speakers, ", "))
 		}
 		if len(tags) > 0 {
-			fmt.Fprintf(&b, "- 会议标签: %s\n", strings.Join(tags, ", "))
+			fmt.Fprintf(&b, "- 标签: %s\n", strings.Join(tags, ", "))
 		}
 		b.WriteByte('\n')
 	}
@@ -332,7 +339,7 @@ func cleanStringList(items []string) []string {
 
 func buildSummarizeUserPrompt(req SummarizeRequest) string {
 	var b strings.Builder
-	b.WriteString("会议元信息：\n")
+	b.WriteString("记录元信息：\n")
 	if req.ExistingTitle != "" {
 		fmt.Fprintf(&b, "- 当前标题: %s\n", req.ExistingTitle)
 	}
@@ -340,7 +347,18 @@ func buildSummarizeUserPrompt(req SummarizeRequest) string {
 		fmt.Fprintf(&b, "- 来源类型: %s\n", req.SourceType)
 	}
 	if req.SourceApp != "" {
-		fmt.Fprintf(&b, "- 会议软件: %s\n", req.SourceApp)
+		fmt.Fprintf(&b, "- 应用: %s\n", req.SourceApp)
+	}
+	var (
+		baseTime    time.Time
+		hasBaseTime bool
+	)
+	if trimmedStart := strings.TrimSpace(req.StartedAt); trimmedStart != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, trimmedStart); err == nil {
+			baseTime = parsed
+			hasBaseTime = true
+			fmt.Fprintf(&b, "- 开始时间: %s\n", trimmedStart)
+		}
 	}
 	if req.DurationMs > 0 {
 		fmt.Fprintf(&b, "- 时长: %d 秒\n", req.DurationMs/1000)
@@ -355,8 +373,15 @@ func buildSummarizeUserPrompt(req SummarizeRequest) string {
 
 	totalRunes := 0
 	for _, line := range req.Lines {
-		sec := line.StartMs / 1000
-		formatted := fmt.Sprintf("[%02d:%02d] %s: %s\n", sec/60, sec%60, line.Speaker, line.Text)
+		var tsLabel string
+		if hasBaseTime {
+			t := baseTime.Add(time.Duration(max(int64(0), line.StartMs)) * time.Millisecond)
+			tsLabel = t.Format("15:04")
+		} else {
+			sec := max(int64(0), line.StartMs) / 1000
+			tsLabel = fmt.Sprintf("%02d:%02d", sec/60, sec%60)
+		}
+		formatted := fmt.Sprintf("[%s] %s: %s\n", tsLabel, line.Speaker, line.Text)
 		lineRunes := utf8.RuneCountInString(formatted)
 		if totalRunes+lineRunes > maxPromptTranscriptRunes {
 			remain := maxPromptTranscriptRunes - totalRunes
@@ -406,9 +431,19 @@ func stripCodeFences(s string) string {
 	return strings.TrimSpace(rest)
 }
 
+func sanitizeSessionKind(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "meeting", "conversation", "voice_note", "media_or_noise":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return ""
+	}
+}
+
 func sanitizeSummarizeResult(in SummarizeResult) SummarizeResult {
 	out := SummarizeResult{
 		TitleSuggestion: strings.TrimSpace(in.TitleSuggestion),
+		Kind:            sanitizeSessionKind(in.Kind),
 		Summary:         strings.TrimSpace(in.Summary),
 	}
 	for _, c := range in.KeyConclusions {
