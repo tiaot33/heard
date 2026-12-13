@@ -4196,7 +4196,10 @@ pub mod windows_runtime {
                     let summary = ctx
                         .process_watcher
                         .latest_summary()
-                        .resolved_for_detector(ctx.meeting_detector.config());
+                        .resolved_for_detector(
+                            ctx.meeting_detector.config(),
+                            ctx.meeting_detector.active_target().as_ref(),
+                        );
                     maybe_start_standby_capture(
                         ctx.opts,
                         ctx.blacklist,
@@ -4210,7 +4213,10 @@ pub mod windows_runtime {
                     let summary = ctx
                         .process_watcher
                         .latest_summary()
-                        .resolved_for_detector(ctx.meeting_detector.config());
+                        .resolved_for_detector(
+                            ctx.meeting_detector.config(),
+                            ctx.meeting_detector.active_target().as_ref(),
+                        );
                     maybe_start_standby_capture(
                         ctx.opts,
                         ctx.blacklist,
@@ -4308,7 +4314,10 @@ pub mod windows_runtime {
                             let summary = ctx
                                 .process_watcher
                                 .latest_summary()
-                                .resolved_for_detector(ctx.meeting_detector.config());
+                                .resolved_for_detector(
+                                    ctx.meeting_detector.config(),
+                                    ctx.meeting_detector.active_target().as_ref(),
+                                );
                             let _ = cap.on_promote_to_recording(
                                 Instant::now(),
                                 &summary,
@@ -4350,7 +4359,10 @@ pub mod windows_runtime {
                 let summary = ctx
                     .process_watcher
                     .latest_summary()
-                    .resolved_for_detector(ctx.meeting_detector.config());
+                    .resolved_for_detector(
+                        ctx.meeting_detector.config(),
+                        ctx.meeting_detector.active_target().as_ref(),
+                    );
                 match ActiveWindowsCapture::start(
                     ctx.opts.sample_rate,
                     WindowsMixerStart::Chunked(chunk_cfg),
@@ -4415,7 +4427,10 @@ pub mod windows_runtime {
                         let summary = ctx
                             .process_watcher
                             .latest_summary()
-                            .resolved_for_detector(ctx.meeting_detector.config());
+                            .resolved_for_detector(
+                                ctx.meeting_detector.config(),
+                                ctx.meeting_detector.active_target().as_ref(),
+                            );
                         if let Err(err) = maybe_start_standby_capture(
                             ctx.opts,
                             ctx.blacklist,
@@ -4980,7 +4995,7 @@ pub mod windows_runtime {
 
         let initial_summary = process_watcher
             .latest_summary()
-            .resolved_for_detector(meeting_detector.config());
+            .resolved_for_detector(meeting_detector.config(), None);
         if let Err(err) = maybe_start_standby_capture(
             &opts,
             &blacklist,
@@ -5100,25 +5115,38 @@ pub mod windows_runtime {
                 handle_windows_daemon_control_request(req, &mut ctx, Some(&meta))
             });
 
-            let summary = process_watcher
-                .latest_summary()
-                .resolved_for_detector(meeting_detector.config());
+            let raw_summary = process_watcher.latest_summary();
             let defer_standby_eval = state_machine.state() == RecorderState::StandbyPreRoll
                 && process_watcher.has_pending_change();
             let active_is_auto_recording = active_capture
                 .as_ref()
                 .is_some_and(|cap| !cap.manual_recording);
-            if should_evaluate_meeting_detector(
+            let eval_opt = if should_evaluate_meeting_detector(
                 opts.runtime_cfg.effective.auto_detect,
                 state_machine.state(),
                 active_is_auto_recording,
                 defer_standby_eval,
             ) {
-                let eval = meeting_detector.evaluate(
+                Some(meeting_detector.evaluate(
                     now,
-                    &summary.snapshots,
-                    summary.bluetooth_hfp_active,
-                );
+                    &raw_summary.snapshots,
+                    raw_summary.bluetooth_hfp_active,
+                ))
+            } else {
+                None
+            };
+            let preferred_target = eval_opt
+                .as_ref()
+                .and_then(|ev| {
+                    ev.event
+                        .as_ref()
+                        .and_then(MeetingEvent::active_target)
+                        .or_else(|| ev.state.active_target())
+                })
+                .or_else(|| meeting_detector.active_target());
+            let summary = raw_summary
+                .resolved_for_detector(meeting_detector.config(), preferred_target.as_ref());
+            if let Some(eval) = eval_opt {
                 match eval.event {
                     Some(ref ev @ MeetingEvent::MeetingStarted { .. })
                         if opts.runtime_cfg.effective.auto_detect =>

@@ -3,11 +3,11 @@
 use heard_desktop::model::{
     AppRuleMembership, ConnectionTestState, ConnectionTestTone, DEFAULT_END_GRACE_PLACEHOLDER,
     DEFAULT_WHITELIST_HOLD_PLACEHOLDER, ProbeContext, QuickStartDraft, SettingsDraft,
-    SettingsFormState, StatusTone, TokenEditAction, TrayPresentation, app_rule_membership,
-    effective_server_url_for_ui, filter_active_audio_apps, filter_builtin_blacklist_entries,
-    filter_builtin_meeting_apps, filter_installed_apps, format_active_audio_row_title,
-    primary_alert, truncate_display_text, validated_web_console_url_for_settings,
-    validated_web_console_url_for_status,
+    SettingsFormState, StatusTone, TokenEditAction, TrayPresentation,
+    active_audio_app_rule_membership, app_rule_membership, effective_server_url_for_ui,
+    filter_active_audio_apps, filter_builtin_blacklist_entries, filter_builtin_meeting_apps,
+    filter_installed_apps, format_active_audio_row_title, primary_alert, truncate_display_text,
+    validated_web_console_url_for_settings, validated_web_console_url_for_status,
 };
 use heard_desktop::platform::{
     InstalledApp, SystemSettingsPane, discover_installed_apps, open_directory, open_http_url,
@@ -1991,8 +1991,8 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                                 36,
                                                                             );
                                                                         let membership =
-                                                                            app_rule_membership(
-                                                                                &snap.identifier,
+                                                                            active_audio_app_rule_membership(
+                                                                                &snap,
                                                                                 &form_sig
                                                                                     .get()
                                                                                     .draft,
@@ -2016,13 +2016,15 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 .child(
                                                                     button()
                                                                         .on_press(move || {
-                                                                            let id_meet = app_sig
-                                                                                .get_untracked()
-                                                                                .identifier;
+                                                                            let snap = app_sig
+                                                                                .get_untracked();
                                                                             let mut res =
                                                                                 Ok(String::new());
                                                                             form_sig.update(|f| {
-                                                                                res = f.pick_add_to_meeting_whitelist(&id_meet);
+                                                                                res = f.pick_add_to_meeting_whitelist_with_candidates(
+                                                                                    &snap.identifier,
+                                                                                    &snap.match_identifiers,
+                                                                                );
                                                                             });
                                                                             match res {
                                                                                 Ok(msg) => set_feedback(false, false, msg),
@@ -2034,10 +2036,8 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                         .rounded(px(5.0))
                                                                         .border_1()
                                                                         .border_color(move || {
-                                                                            if app_rule_membership(
-                                                                                &app_sig
-                                                                                    .get()
-                                                                                    .identifier,
+                                                                            if active_audio_app_rule_membership(
+                                                                                &app_sig.get(),
                                                                                 &form_sig
                                                                                     .get()
                                                                                     .draft,
@@ -2051,8 +2051,8 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                         })
                                                                         .child(
                                                                             text(move || {
-                                                                                if app_rule_membership(
-                                                                                    &app_sig.get().identifier,
+                                                                                if active_audio_app_rule_membership(
+                                                                                    &app_sig.get(),
                                                                                     &form_sig.get().draft,
                                                                                 )
                                                                                 .is_meeting()
@@ -2089,10 +2089,8 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                         .rounded(px(5.0))
                                                                         .border_1()
                                                                         .border_color(move || {
-                                                                            if app_rule_membership(
-                                                                                &app_sig
-                                                                                    .get()
-                                                                                    .identifier,
+                                                                            if active_audio_app_rule_membership(
+                                                                                &app_sig.get(),
                                                                                 &form_sig
                                                                                     .get()
                                                                                     .draft,
@@ -2106,8 +2104,8 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                         })
                                                                         .child(
                                                                             text(move || {
-                                                                                if app_rule_membership(
-                                                                                    &app_sig.get().identifier,
+                                                                                if active_audio_app_rule_membership(
+                                                                                    &app_sig.get(),
                                                                                     &form_sig.get().draft,
                                                                                 )
                                                                                 .is_excluded()

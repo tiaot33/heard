@@ -1,7 +1,7 @@
 use crate::capture::windows_fallback::{extract_process_basename, requires_device_loopback};
 use crate::detect::rules::{
-    DetectorConfig, ProcessAudioEndpoints, WindowsProcNode, resolve_meeting_audio_endpoints,
-    resolve_windows_parent_attribution,
+    ActiveMeetingTarget, DetectorConfig, ProcessAudioEndpoints, WindowsProcNode,
+    resolve_meeting_audio_endpoints, resolve_windows_parent_attribution,
 };
 use crate::detect::{AttributedApp, AudioProcessSnapshot, HalEventDebouncer};
 use anyhow::{Context, Result};
@@ -121,11 +121,16 @@ impl WindowsAudioSessionSummary {
     /// Returns a summary whose active meeting render/capture device IDs and communications flags
     /// are resolved dynamically using `detector_config` (honoring custom whitelist entries,
     /// disabled built-in meeting rules, and exclusion blacklist precedence).
-    pub fn resolved_for_detector(&self, detector_config: &DetectorConfig) -> Self {
+    pub fn resolved_for_detector(
+        &self,
+        detector_config: &DetectorConfig,
+        preferred_target: Option<&ActiveMeetingTarget>,
+    ) -> Self {
         let resolved = resolve_meeting_audio_endpoints(
             &self.snapshots,
             &self.process_endpoints,
             detector_config,
+            preferred_target,
             requires_device_loopback,
         );
         Self {
@@ -586,6 +591,7 @@ pub fn enumerate_windows_audio_sessions() -> Result<WindowsAudioSessionSummary> 
         &snapshots,
         &process_endpoints,
         &DetectorConfig::default(),
+        None,
         requires_device_loopback,
     );
 

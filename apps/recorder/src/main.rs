@@ -1317,7 +1317,7 @@ mod windows_platform {
         let mut detector = MeetingDetector::new(opts.detector_config);
         if !opts.watch {
             let summary = enumerate_windows_audio_sessions()?
-                .resolved_for_detector(detector.config());
+                .resolved_for_detector(detector.config(), None);
             let eval = detector.evaluate(
                 Instant::now(),
                 &summary.snapshots,
@@ -1482,7 +1482,7 @@ mod windows_platform {
 
         let initial_summary = process_watcher
             .latest_summary()
-            .resolved_for_detector(meeting_detector.config());
+            .resolved_for_detector(meeting_detector.config(), None);
         let mut active = ActiveWindowsCapture::start(
             opts.sample_rate,
             mixer_start,
@@ -1569,17 +1569,30 @@ mod windows_platform {
                 break;
             }
 
-            let summary = process_watcher
-                .latest_summary()
-                .resolved_for_detector(meeting_detector.config());
+            let raw_summary = process_watcher.latest_summary();
             let defer_standby_eval = state_machine.state() == RecorderState::StandbyPreRoll
                 && process_watcher.has_pending_change();
-            if opts.auto_detect && !defer_standby_eval {
-                let eval = meeting_detector.evaluate(
+            let eval_opt = if opts.auto_detect && !defer_standby_eval {
+                Some(meeting_detector.evaluate(
                     now,
-                    &summary.snapshots,
-                    summary.bluetooth_hfp_active,
-                );
+                    &raw_summary.snapshots,
+                    raw_summary.bluetooth_hfp_active,
+                ))
+            } else {
+                None
+            };
+            let preferred_target = eval_opt
+                .as_ref()
+                .and_then(|ev| {
+                    ev.event
+                        .as_ref()
+                        .and_then(MeetingEvent::active_target)
+                        .or_else(|| ev.state.active_target())
+                })
+                .or_else(|| meeting_detector.active_target());
+            let summary = raw_summary
+                .resolved_for_detector(meeting_detector.config(), preferred_target.as_ref());
+            if let Some(eval) = eval_opt {
                 match eval.event {
                     Some(ref ev @ MeetingEvent::MeetingStarted { .. }) => {
                         if state_machine.state() == RecorderState::StandbyPreRoll {

@@ -885,9 +885,20 @@ impl SettingsFormState {
         }
     }
 
-    /// One-click picker action: adds `raw_id` to meeting detection (and clears conflicting
+    /// One-click picker action: adds `raw_id` to meeting detection (and clears exact conflicting
     /// exclusion rules so the app can actually trigger auto-recording).
     pub fn pick_add_to_meeting_whitelist(&mut self, raw_id: &str) -> Result<String, String> {
+        self.pick_add_to_meeting_whitelist_with_candidates(raw_id, &[])
+    }
+
+    /// Atomic one-click picker action that evaluates all candidate identifiers (e.g. Windows MSIX
+    /// package family name + `.exe`) against a tentative draft before mutating state so returning
+    /// `Err` on a parent/prefix exclusion conflict leaves the draft and `is_dirty()` untouched.
+    pub fn pick_add_to_meeting_whitelist_with_candidates(
+        &mut self,
+        raw_id: &str,
+        match_identifiers: &[String],
+    ) -> Result<String, String> {
         let norm = normalize_process_identifier(raw_id);
         if norm.is_empty() {
             return Err("Invalid empty app identifier".to_owned());
@@ -898,20 +909,41 @@ impl SettingsFormState {
             ));
         }
 
-        // Remove conflicting exact custom blacklist entry if present.
-        let _ = self.remove_blacklist_entry(&norm);
-        // If it's an exact enabled built-in blacklist app, disable that built-in exclusion override.
-        if DEFAULT_ENTERTAINMENT_BLACKLIST.contains(&norm.as_str())
-            && self.draft.is_builtin_blacklist_enabled(&norm)
-        {
-            self.toggle_builtin_blacklist_app(&norm);
+        let candidates = normalized_candidates(&norm, match_identifiers);
+
+        // Evaluate tentative state first (no mutation to `self` until conflict checks pass).
+        let mut tentative = self.draft.clone();
+        tentative.remove_blacklist_entry(&norm);
+        let should_disable_exact_builtin = DEFAULT_ENTERTAINMENT_BLACKLIST.contains(&norm.as_str())
+            && tentative.is_builtin_blacklist_enabled(&norm);
+        if should_disable_exact_builtin {
+            let mut set: BTreeSet<String> = tentative
+                .disabled_builtin_blacklist
+                .iter()
+                .cloned()
+                .collect();
+            set.insert(norm.clone());
+            tentative.disabled_builtin_blacklist = set.into_iter().collect();
         }
 
-        // Check whether a broader parent/prefix exclusion rule still blocks this identifier
-        // (matching the recorder's exact exclusion precedence). Never silently delete a parent
-        // rule or pretend the child app will record while blocked.
-        let effective_bl = self.draft.to_blacklist_config();
-        if let Some((kind, blocking_rule)) = effective_bl.matching_rule_for_identifier(&norm) {
+        let tentative_bl = tentative.to_blacklist_config();
+        let mut blocking: Option<(BlacklistMatchKind, String)> = None;
+        for cand in &candidates {
+            if let Some((kind, rule)) = tentative_bl.matching_rule_for_identifier(cand) {
+                match kind {
+                    BlacklistMatchKind::Custom => {
+                        blocking = Some((kind, rule));
+                        break;
+                    }
+                    BlacklistMatchKind::BuiltIn => {
+                        if blocking.is_none() {
+                            blocking = Some((kind, rule));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((kind, blocking_rule)) = blocking {
             let kind_label = match kind {
                 BlacklistMatchKind::Custom => "custom exclusion",
                 BlacklistMatchKind::BuiltIn => "built-in exclusion",
@@ -921,9 +953,17 @@ impl SettingsFormState {
             ));
         }
 
-        // If it matches a built-in meeting family that is disabled while built-ins are on, re-enable it.
-        if let Some(builtin_id) = classify_meeting_app(&norm)
-            && self.draft.use_builtin_meeting_apps
+        // Conflict checks passed — now apply the exact exclusion overrides atomically.
+        let _ = self.remove_blacklist_entry(&norm);
+        if should_disable_exact_builtin {
+            self.toggle_builtin_blacklist_app(&norm);
+        }
+
+        // If any candidate matches a built-in meeting family while built-ins are on, re-enable it.
+        if self.draft.use_builtin_meeting_apps
+            && let Some(builtin_id) = candidates
+                .iter()
+                .find_map(|cand| classify_meeting_app(cand))
         {
             let key = builtin_id.as_str();
             if self.draft.disabled_builtin_meeting_apps.iter().any(|k| k == key) {
@@ -937,8 +977,11 @@ impl SettingsFormState {
             ));
         }
 
-        let detector_cfg = self.draft.to_detector_config(effective_bl);
-        if let Some(covering) = detector_cfg.match_custom_whitelist_identifier(&norm) {
+        let detector_cfg = self.draft.to_detector_config(tentative_bl);
+        if let Some(covering) = candidates
+            .iter()
+            .find_map(|cand| detector_cfg.match_custom_whitelist_identifier(cand))
+        {
             return Ok(format!(
                 "'{norm}' is already covered by custom meeting whitelist rule '{covering}'"
             ));
@@ -1146,30 +1189,63 @@ impl AppRuleMembership {
     }
 }
 
-pub fn app_rule_membership(identifier: &str, draft: &SettingsDraft) -> AppRuleMembership {
-    let norm = normalize_process_identifier(identifier);
-    if norm.is_empty() {
+fn normalized_candidates(primary: &str, extras: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(1 + extras.len());
+    for raw in std::iter::once(primary).chain(extras.iter().map(String::as_str)) {
+        let norm = normalize_process_identifier(raw);
+        if !norm.is_empty() && !out.iter().any(|existing| existing == &norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+pub fn app_rule_membership_for_candidates(
+    candidates: &[String],
+    draft: &SettingsDraft,
+) -> AppRuleMembership {
+    if candidates.is_empty() {
         return AppRuleMembership::None;
     }
     let blacklist = draft.to_blacklist_config();
-    match blacklist.classify_identifier(&norm) {
-        Some(BlacklistMatchKind::Custom) => return AppRuleMembership::ExcludedCustom,
-        Some(BlacklistMatchKind::BuiltIn) => return AppRuleMembership::ExcludedBuiltIn,
-        None => {}
+    let mut builtin_excluded = false;
+    for cand in candidates {
+        match blacklist.classify_identifier(cand) {
+            Some(BlacklistMatchKind::Custom) => return AppRuleMembership::ExcludedCustom,
+            Some(BlacklistMatchKind::BuiltIn) => builtin_excluded = true,
+            None => {}
+        }
     }
-    if let Some(app_id) = classify_meeting_app(&norm)
-        && draft.is_builtin_meeting_enabled(app_id.as_str())
-    {
-        return AppRuleMembership::MeetingBuiltIn;
+    if builtin_excluded {
+        return AppRuleMembership::ExcludedBuiltIn;
+    }
+    for cand in candidates {
+        if let Some(app_id) = classify_meeting_app(cand)
+            && draft.is_builtin_meeting_enabled(app_id.as_str())
+        {
+            return AppRuleMembership::MeetingBuiltIn;
+        }
     }
     let detector_cfg = draft.to_detector_config(blacklist);
-    if detector_cfg
-        .match_custom_whitelist_identifier(&norm)
-        .is_some()
-    {
-        return AppRuleMembership::MeetingCustom;
+    for cand in candidates {
+        if detector_cfg.match_custom_whitelist_identifier(cand).is_some() {
+            return AppRuleMembership::MeetingCustom;
+        }
     }
     AppRuleMembership::None
+}
+
+pub fn app_rule_membership(identifier: &str, draft: &SettingsDraft) -> AppRuleMembership {
+    let candidates = normalized_candidates(identifier, &[]);
+    app_rule_membership_for_candidates(&candidates, draft)
+}
+
+pub fn active_audio_app_rule_membership(
+    app: &ActiveAudioAppSnapshot,
+    draft: &SettingsDraft,
+) -> AppRuleMembership {
+    let candidates = normalized_candidates(&app.identifier, &app.match_identifiers);
+    app_rule_membership_for_candidates(&candidates, draft)
 }
 
 pub fn format_active_audio_row_title(app: &ActiveAudioAppSnapshot) -> String {
@@ -2657,6 +2733,7 @@ mod tests {
             ActiveAudioAppSnapshot {
                 app_name: "京ME 会议".to_owned(),
                 identifier: "com.jd.me".to_owned(),
+                match_identifiers: vec!["com.jd.me".to_owned()],
                 is_output_active: true,
                 is_input_active: true,
                 classification: AudioAppClassification::MeetingBuiltIn,
@@ -2664,6 +2741,7 @@ mod tests {
             ActiveAudioAppSnapshot {
                 app_name: "Spotify".to_owned(),
                 identifier: "com.spotify.client".to_owned(),
+                match_identifiers: vec!["com.spotify.client".to_owned()],
                 is_output_active: true,
                 is_input_active: false,
                 classification: AudioAppClassification::ExcludedBuiltIn,
@@ -2744,6 +2822,7 @@ mod tests {
         let mut app = ActiveAudioAppSnapshot {
             app_name: "Discord".to_owned(),
             identifier: "com.hnc.discord".to_owned(),
+            match_identifiers: vec!["com.hnc.discord".to_owned()],
             is_output_active: true,
             is_input_active: false,
             classification: AudioAppClassification::MeetingBuiltIn,
@@ -2755,5 +2834,69 @@ mod tests {
         assert_eq!(format_active_audio_row_title(&app), "Discord  [MIC]");
         app.is_input_active = false;
         assert_eq!(format_active_audio_row_title(&app), "Discord  [ACTIVE]");
+    }
+
+    #[test]
+    fn msix_candidate_classification_and_atomic_conflict_validation_never_partially_mutate() {
+        // 1. MSIX app carrying exe ("meet.exe") + package family name ("com.example.suite.meet_123456789abcd")
+        //    under parent custom exclusion "com.example.suite".
+        let mut form = SettingsFormState::from_load_result(Ok(RecorderConfig {
+            custom_blacklist: vec![
+                "com.example.suite".to_owned(),
+                "meet.exe".to_owned(),
+            ],
+            ..RecorderConfig::default()
+        }));
+        assert!(!form.is_dirty());
+
+        let msix_app = ActiveAudioAppSnapshot {
+            app_name: "Suite Meet".to_owned(),
+            identifier: "meet.exe".to_owned(),
+            match_identifiers: vec![
+                "meet.exe".to_owned(),
+                "com.example.suite.meet_123456789abcd".to_owned(),
+            ],
+            is_output_active: true,
+            is_input_active: true,
+            classification: AudioAppClassification::ExcludedCustom,
+        };
+        assert_eq!(
+            active_audio_app_rule_membership(&msix_app, &form.draft),
+            AppRuleMembership::ExcludedCustom
+        );
+
+        let draft_before = form.draft.clone();
+        let err = form
+            .pick_add_to_meeting_whitelist_with_candidates(
+                &msix_app.identifier,
+                &msix_app.match_identifiers,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("com.example.suite"),
+            "error must name blocking parent exclusion rule: {err}"
+        );
+        // Atomic: exact child "meet.exe" MUST NOT have been removed when parent rule still blocks!
+        assert_eq!(form.draft, draft_before);
+        assert!(
+            !form.is_dirty(),
+            "failed + Meeting conflict must leave is_dirty() == false"
+        );
+
+        // 2. Same atomicity check when both parent and exact child bundle ID are in custom_blacklist.
+        let mut child_form = SettingsFormState::from_load_result(Ok(RecorderConfig {
+            custom_blacklist: vec![
+                "com.example.suite".to_owned(),
+                "com.example.suite.meet".to_owned(),
+            ],
+            ..RecorderConfig::default()
+        }));
+        let child_before = child_form.draft.clone();
+        let err2 = child_form
+            .pick_add_to_meeting_whitelist("com.example.suite.meet")
+            .unwrap_err();
+        assert!(err2.contains("com.example.suite"));
+        assert_eq!(child_form.draft, child_before);
+        assert!(!child_form.is_dirty());
     }
 }

@@ -21,6 +21,7 @@ pub const DEFAULT_END_GRACE_PERIOD: Duration = Duration::from_secs(15);
 pub const MAX_ACTIVE_AUDIO_APPS_SNAPSHOT: usize = 64;
 pub const MAX_ACTIVE_AUDIO_APP_NAME_BYTES: usize = 128;
 pub const MAX_ACTIVE_AUDIO_APP_IDENTIFIER_BYTES: usize = 256;
+pub const MAX_ACTIVE_AUDIO_MATCH_IDENTIFIERS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinBlacklistEntry {
@@ -885,6 +886,8 @@ pub enum AudioAppClassification {
 pub struct ActiveAudioAppSnapshot {
     pub app_name: String,
     pub identifier: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_identifiers: Vec<String>,
     pub is_output_active: bool,
     pub is_input_active: bool,
     pub classification: AudioAppClassification,
@@ -905,6 +908,12 @@ pub fn canonical_snapshot_identifier(snap: &AudioProcessSnapshot) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveMeetingTarget {
+    pub app_id: MeetingAppId,
+    pub bundle_id: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProcessAudioEndpoints {
     pub render_device_id: Option<String>,
@@ -919,47 +928,143 @@ pub struct ResolvedMeetingAudioEndpoints {
     pub active_meeting_capture_device_id: Option<String>,
 }
 
+fn snapshot_matches_target(
+    snap: &AudioProcessSnapshot,
+    matched: &MeetingMatch,
+    target: &ActiveMeetingTarget,
+    detector_config: &DetectorConfig,
+) -> bool {
+    match (target.app_id, matched) {
+        (MeetingAppId::Browser, MeetingMatch::BuiltIn(MeetingAppId::Browser)) => {
+            let target_norm = normalize_process_identifier(&target.bundle_id);
+            let target_family = strip_helper_suffixes(&target_norm);
+            let snap_family = canonical_browser_family(snap);
+            matches_bundle_or_child(&snap_family, target_family)
+                || matches_bundle_or_child(target_family, &snap_family)
+        }
+        (MeetingAppId::Custom, MeetingMatch::Custom(rule)) => {
+            let target_norm = normalize_process_identifier(&target.bundle_id);
+            if target_norm.is_empty() {
+                return false;
+            }
+            if detector_config
+                .match_custom_whitelist_identifier(&target_norm)
+                .as_deref()
+                == Some(rule.as_str())
+            {
+                return true;
+            }
+            let snap_id = canonical_snapshot_identifier(snap);
+            let snap_attr = normalize_process_identifier(&snap.attributed.bundle_id);
+            matches_bundle_or_child(&snap_id, &target_norm)
+                || matches_bundle_or_child(&target_norm, &snap_id)
+                || matches_bundle_or_child(&snap_attr, &target_norm)
+                || matches_bundle_or_child(&target_norm, &snap_attr)
+        }
+        (target_id, MeetingMatch::BuiltIn(snap_id)) => target_id == *snap_id,
+        _ => false,
+    }
+}
+
 /// Resolves active meeting render/capture endpoint IDs and communications compatibility flags
 /// dynamically from per-PID endpoints using the live `DetectorConfig` (respecting custom
-/// whitelist entries, disabled built-in meeting rules, and exclusion blacklist precedence).
+/// whitelist entries, disabled built-in meeting rules, exclusion blacklist precedence, and
+/// Windows communications-category compatibility apps like WhatsApp/8x8).
+///
+/// When `preferred_target` is supplied (the active/triggered meeting process group), endpoints
+/// from that process group take priority over unrelated processes; otherwise duplex active
+/// meeting processes take priority over simplex processes (e.g. a browser holding only a mic).
 pub fn resolve_meeting_audio_endpoints<F>(
     snapshots: &[AudioProcessSnapshot],
     endpoints_by_pid: &BTreeMap<u32, ProcessAudioEndpoints>,
     detector_config: &DetectorConfig,
+    preferred_target: Option<&ActiveMeetingTarget>,
     requires_device_loopback: F,
 ) -> ResolvedMeetingAudioEndpoints
 where
     F: Fn(&str) -> bool,
 {
     let mut resolved = ResolvedMeetingAudioEndpoints::default();
+    // Lower rank wins: (tier, non_duplex, non_comm)
+    let mut best_render: Option<((u8, u8, u8), String)> = None;
+    let mut best_capture: Option<((u8, u8), String)> = None;
+
     for snap in snapshots {
-        if snap.is_self || !snap.is_running || !detector_config.is_meeting_snapshot(snap) {
+        if snap.is_self || !snap.is_running {
             continue;
         }
+        if detector_config.excluded_blacklist.is_snapshot_blacklisted(snap) {
+            continue;
+        }
+
+        let meeting_match = detector_config.classify_snapshot_match(snap);
+        let is_disabled_builtin = meeting_match.is_none()
+            && classify_snapshot(snap)
+                .is_some_and(|id| !detector_config.is_builtin_meeting_app_enabled(id));
+        if is_disabled_builtin {
+            continue;
+        }
+
         let ep = endpoints_by_pid.get(&snap.audio_object_id);
         let is_comm = requires_device_loopback(&snap.attributed.bundle_id)
             || snap
                 .raw_bundle_id
                 .as_deref()
                 .is_some_and(&requires_device_loopback);
+        let non_duplex = u8::from(!(snap.is_running_input && snap.is_running_output));
+        let non_comm = u8::from(!is_comm);
+
         if is_comm {
             resolved.communications_app_active = true;
-            if let Some(dev_id) = ep.and_then(|e| e.render_device_id.as_ref()) {
-                resolved.active_meeting_render_device_id = Some(dev_id.clone());
-            }
         }
-        if snap.is_running_output {
-            resolved.active_meeting_render_session = true;
-            if resolved.active_meeting_render_device_id.is_none() {
-                resolved.active_meeting_render_device_id =
-                    ep.and_then(|e| e.render_device_id.clone());
+
+        if let Some(ref matched) = meeting_match {
+            let matches_target = preferred_target.is_some_and(|t| {
+                snapshot_matches_target(snap, matched, t, detector_config)
+            });
+            let is_browser = matches!(matched, MeetingMatch::BuiltIn(MeetingAppId::Browser));
+            let tier = if matches_target {
+                0
+            } else if snap.is_running_input && snap.is_running_output {
+                1
+            } else if !is_browser {
+                2
+            } else {
+                3
+            };
+
+            if snap.is_running_output {
+                resolved.active_meeting_render_session = true;
+                if let Some(dev_id) = ep.and_then(|e| e.render_device_id.as_ref()) {
+                    let rank = (tier, non_duplex, non_comm);
+                    if best_render.as_ref().is_none_or(|(r, _)| rank < *r) {
+                        best_render = Some((rank, dev_id.clone()));
+                    }
+                }
             }
-        }
-        if snap.is_running_input && resolved.active_meeting_capture_device_id.is_none() {
-            resolved.active_meeting_capture_device_id =
-                ep.and_then(|e| e.capture_device_id.clone());
+            if snap.is_running_input
+                && let Some(dev_id) = ep.and_then(|e| e.capture_device_id.as_ref())
+            {
+                let rank = (tier, non_duplex);
+                if best_capture.as_ref().is_none_or(|(r, _)| rank < *r) {
+                    best_capture = Some((rank, dev_id.clone()));
+                }
+            }
+        } else if is_comm
+            && let Some(dev_id) = ep.and_then(|e| e.render_device_id.as_ref())
+        {
+            // Non-meeting Windows communications compatibility app (e.g. WhatsApp / 8x8 during
+            // manual recording): preserve render endpoint routing for Device Loopback fallback
+            // unless an explicitly targeted meeting app already claimed render.
+            let rank = (1, non_duplex, 0);
+            if best_render.as_ref().is_none_or(|(r, _)| rank < *r) {
+                best_render = Some((rank, dev_id.clone()));
+            }
         }
     }
+
+    resolved.active_meeting_render_device_id = best_render.map(|(_, id)| id);
+    resolved.active_meeting_capture_device_id = best_capture.map(|(_, id)| id);
     resolved
 }
 
@@ -987,10 +1092,25 @@ pub fn build_active_audio_apps_snapshot(
     struct Aggregated {
         app_name: String,
         identifier: String,
+        match_identifiers: Vec<String>,
         is_output_active: bool,
         is_input_active: bool,
         classification: AudioAppClassification,
         source_rank: u8,
+    }
+
+    fn push_bounded_identifier(list: &mut Vec<String>, raw: &str) {
+        if list.len() >= MAX_ACTIVE_AUDIO_MATCH_IDENTIFIERS {
+            return;
+        }
+        let norm = normalize_process_identifier(raw);
+        if norm.is_empty()
+            || norm.len() > MAX_ACTIVE_AUDIO_APP_IDENTIFIER_BYTES
+            || list.iter().any(|existing| existing == &norm)
+        {
+            return;
+        }
+        list.push(norm);
     }
 
     fn classification_priority(c: AudioAppClassification) -> u8 {
@@ -1043,11 +1163,18 @@ pub fn build_active_audio_apps_snapshot(
         let entry = by_id.entry(identifier.clone()).or_insert_with(|| Aggregated {
             app_name: app_name.clone(),
             identifier: identifier.clone(),
+            match_identifiers: Vec::new(),
             is_output_active: false,
             is_input_active: false,
             classification,
             source_rank,
         });
+        push_bounded_identifier(&mut entry.match_identifiers, &identifier);
+        push_bounded_identifier(&mut entry.match_identifiers, &snap.attributed.bundle_id);
+        if let Some(ref raw_id) = snap.raw_bundle_id {
+            push_bounded_identifier(&mut entry.match_identifiers, raw_id);
+        }
+        push_bounded_identifier(&mut entry.match_identifiers, &snap.attributed.app_name);
         entry.is_output_active |= snap.is_running_output;
         entry.is_input_active |= snap.is_running_input;
         if source_rank < entry.source_rank {
@@ -1064,6 +1191,7 @@ pub fn build_active_audio_apps_snapshot(
         .map(|a| ActiveAudioAppSnapshot {
             app_name: a.app_name,
             identifier: a.identifier,
+            match_identifiers: a.match_identifiers,
             is_output_active: a.is_output_active,
             is_input_active: a.is_input_active,
             classification: a.classification,
@@ -1214,6 +1342,26 @@ pub enum MeetingDetectionState {
     },
 }
 
+impl MeetingDetectionState {
+    pub fn active_target(&self) -> Option<ActiveMeetingTarget> {
+        match self {
+            Self::InMeeting {
+                app_id, bundle_id, ..
+            }
+            | Self::EndingGrace {
+                app_id, bundle_id, ..
+            }
+            | Self::PendingHold {
+                app_id, bundle_id, ..
+            } => Some(ActiveMeetingTarget {
+                app_id: *app_id,
+                bundle_id: bundle_id.clone(),
+            }),
+            Self::Idle => None,
+        }
+    }
+}
+
 impl fmt::Display for MeetingDetectionState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1258,6 +1406,18 @@ pub enum MeetingEvent {
 }
 
 impl MeetingEvent {
+    pub fn active_target(&self) -> Option<ActiveMeetingTarget> {
+        match self {
+            Self::MeetingStarted {
+                app_id, bundle_id, ..
+            } => Some(ActiveMeetingTarget {
+                app_id: *app_id,
+                bundle_id: bundle_id.clone(),
+            }),
+            Self::MeetingEnded { .. } => None,
+        }
+    }
+
     pub fn source_app_label(&self) -> String {
         let (app_id, bundle_id, app_name) = match self {
             Self::MeetingStarted {
@@ -1462,6 +1622,13 @@ impl MeetingDetector {
 
     pub fn config(&self) -> &DetectorConfig {
         &self.config
+    }
+
+    pub fn active_target(&self) -> Option<ActiveMeetingTarget> {
+        self.active_meeting.as_ref().map(|m| ActiveMeetingTarget {
+            app_id: m.app_id,
+            bundle_id: m.bundle_id.clone(),
+        })
     }
 
     pub fn reset(&mut self) {
@@ -2731,6 +2898,7 @@ mod tests {
             &snapshots,
             &endpoints,
             &detector_cfg,
+            None,
             |id| id.eq_ignore_ascii_case("ms-teams.exe"),
         );
         assert!(resolved.active_meeting_render_session);
@@ -2749,6 +2917,156 @@ mod tests {
         assert_eq!(
             prefix_bl.matching_rule_for_identifier("com.example.suite.meet"),
             Some((BlacklistMatchKind::Custom, "com.example.suite".to_owned()))
+        );
+    }
+
+    #[test]
+    fn resolve_meeting_audio_endpoints_preserves_windows_compat_fallback_and_triggered_duplex_group()
+    {
+        // 1. Non-meeting communications-compat app (whatsapp.exe) under default config must set
+        //    communications_app_active = true and preserve its render endpoint for manual fallback.
+        let mut whatsapp_eps = BTreeMap::new();
+        whatsapp_eps.insert(
+            50,
+            ProcessAudioEndpoints {
+                render_device_id: Some("render-whatsapp".to_owned()),
+                capture_device_id: Some("mic-whatsapp".to_owned()),
+            },
+        );
+        let whatsapp_snaps = vec![make_snap(50, "whatsapp.exe", "WhatsApp", true, true, false)];
+        let default_cfg = DetectorConfig::default();
+        let compat_resolved = resolve_meeting_audio_endpoints(
+            &whatsapp_snaps,
+            &whatsapp_eps,
+            &default_cfg,
+            None,
+            |id| id.eq_ignore_ascii_case("whatsapp.exe"),
+        );
+        assert!(compat_resolved.communications_app_active);
+        assert_eq!(
+            compat_resolved.active_meeting_render_device_id.as_deref(),
+            Some("render-whatsapp")
+        );
+
+        // Excluded whatsapp.exe must NOT trigger communications fallback.
+        let excl_cfg = DetectorConfig {
+            excluded_blacklist: BlacklistConfig::new(true, ["whatsapp.exe".to_owned()]),
+            ..DetectorConfig::default()
+        };
+        let excl_resolved = resolve_meeting_audio_endpoints(
+            &whatsapp_snaps,
+            &whatsapp_eps,
+            &excl_cfg,
+            None,
+            |id| id.eq_ignore_ascii_case("whatsapp.exe"),
+        );
+        assert!(!excl_resolved.communications_app_active);
+        assert_eq!(excl_resolved.active_meeting_render_device_id, None);
+
+        // 2. PID 10 Chrome (capture=mic-laptop) + PID 20 customcall.exe (duplex mic-usb/out-usb):
+        //    MeetingStarted(Custom) must select customcall.exe's USB mic & output, NOT Chrome's laptop mic.
+        let mut mixed_eps = BTreeMap::new();
+        mixed_eps.insert(
+            10,
+            ProcessAudioEndpoints {
+                render_device_id: None,
+                capture_device_id: Some("mic-laptop".to_owned()),
+            },
+        );
+        mixed_eps.insert(
+            20,
+            ProcessAudioEndpoints {
+                render_device_id: Some("out-usb".to_owned()),
+                capture_device_id: Some("mic-usb".to_owned()),
+            },
+        );
+        let mixed_snaps = vec![
+            make_snap(10, "chrome.exe", "Google Chrome", true, false, false),
+            make_snap(20, "customcall.exe", "CustomCall", true, true, false),
+        ];
+        let custom_cfg = DetectorConfig {
+            whitelist_trigger_hold: Duration::ZERO,
+            custom_meeting_whitelist: vec!["customcall.exe".to_owned()],
+            ..DetectorConfig::default()
+        };
+        let mut detector = MeetingDetector::new(custom_cfg.clone());
+        let eval = detector.evaluate(Instant::now(), &mixed_snaps, false);
+        let target = eval
+            .event
+            .as_ref()
+            .and_then(MeetingEvent::active_target)
+            .expect("customcall.exe must trigger MeetingStarted(Custom)");
+        assert_eq!(target.app_id, MeetingAppId::Custom);
+
+        let triggered_resolved = resolve_meeting_audio_endpoints(
+            &mixed_snaps,
+            &mixed_eps,
+            &custom_cfg,
+            Some(&target),
+            |_| false,
+        );
+        assert!(triggered_resolved.active_meeting_render_session);
+        assert_eq!(
+            triggered_resolved.active_meeting_capture_device_id.as_deref(),
+            Some("mic-usb")
+        );
+        assert_eq!(
+            triggered_resolved.active_meeting_render_device_id.as_deref(),
+            Some("out-usb")
+        );
+
+        // Even before a target triggers (preferred_target = None), duplex customcall.exe must beat
+        // simplex Chrome holding only the laptop mic.
+        let duplex_resolved = resolve_meeting_audio_endpoints(
+            &mixed_snaps,
+            &mixed_eps,
+            &custom_cfg,
+            None,
+            |_| false,
+        );
+        assert_eq!(
+            duplex_resolved.active_meeting_capture_device_id.as_deref(),
+            Some("mic-usb")
+        );
+        assert_eq!(
+            duplex_resolved.active_meeting_render_device_id.as_deref(),
+            Some("out-usb")
+        );
+    }
+
+    #[test]
+    fn active_audio_snapshot_preserves_bounded_msix_match_identifiers() {
+        let msix_snap = AudioProcessSnapshot {
+            audio_object_id: 77,
+            pid: 77,
+            raw_bundle_id: Some("meet.exe".to_owned()),
+            attributed: AttributedApp {
+                bundle_id: "com.example.suite.meet_123456789abcd".to_owned(),
+                app_name: "Suite Meet".to_owned(),
+                pid: 77,
+                audio_object_id: 77,
+                attribution_source: AttributionSource::ParentProcessChain,
+            },
+            is_running: true,
+            is_running_input: true,
+            is_running_output: true,
+            is_self: false,
+        };
+        let blacklist = BlacklistConfig::new(true, ["com.example.suite".to_owned()]);
+        let detector_cfg = DetectorConfig {
+            excluded_blacklist: blacklist.clone(),
+            ..DetectorConfig::default()
+        };
+        let apps = build_active_audio_apps_snapshot(&[msix_snap], &detector_cfg, &blacklist);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].identifier, "meet.exe");
+        assert_eq!(apps[0].classification, AudioAppClassification::ExcludedCustom);
+        assert!(apps[0].match_identifiers.len() <= MAX_ACTIVE_AUDIO_MATCH_IDENTIFIERS);
+        assert!(apps[0].match_identifiers.contains(&"meet.exe".to_owned()));
+        assert!(
+            apps[0]
+                .match_identifiers
+                .contains(&"com.example.suite.meet_123456789abcd".to_owned())
         );
     }
 }
