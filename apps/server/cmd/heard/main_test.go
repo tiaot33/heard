@@ -7,10 +7,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/config"
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
+	"github.com/tiaot33/heard/apps/server/internal/pullsync"
 )
 
 func TestRunHelpVersionAndUnknownSubcommand(t *testing.T) {
@@ -232,6 +234,12 @@ func TestBuildPullSyncSchedulerDisabledAndEnabled(t *testing.T) {
 			return "tok"
 		case "HEARD_DATA_DIR":
 			return dataDir
+		case "HEARD_PLAUD_POLL_INTERVAL":
+			return "2m"
+		case "HEARD_ANKER_LARK_POLL_INTERVAL":
+			return "7m"
+		case "HEARD_ANKER_LARK_BIN":
+			return filepath.Join(dataDir, "missing-lark-cli")
 		default:
 			return ""
 		}
@@ -239,9 +247,20 @@ func TestBuildPullSyncSchedulerDisabledAndEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load both enabled: %v", err)
 	}
-	sched, err = buildPullSyncScheduler(bothCfg, store, ingestSvc, logger)
+	var logBuf bytes.Buffer
+	warnLogger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	sched, err = buildPullSyncScheduler(bothCfg, store, ingestSvc, warnLogger)
 	if err != nil || sched == nil {
 		t.Fatalf("buildPullSyncScheduler(both) = (%v, %v), want non-nil scheduler", sched, err)
+	}
+	if got := sched.PollInterval(pullsync.PlaudSourceName); got != 2*time.Minute {
+		t.Fatalf("plaud PollInterval = %v, want 2m", got)
+	}
+	if got := sched.PollInterval(pullsync.AnkerLarkSourceName); got != 7*time.Minute {
+		t.Fatalf("anker_lark PollInterval = %v, want 7m", got)
+	}
+	if !strings.Contains(logBuf.String(), "lark-cli binary is unavailable") {
+		t.Fatalf("expected startup warning for missing lark-cli binary, got logs:\n%s", logBuf.String())
 	}
 
 	if _, err := config.Load([]string{"--plaud-enabled"}, func(k string) string {

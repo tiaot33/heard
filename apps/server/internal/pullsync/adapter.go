@@ -60,34 +60,37 @@ type SourceAdapter interface {
 }
 
 type SyncStats struct {
-	SourceName string
-	Pages      int
-	Ingested   int
-	Skipped    int
-	Cursor     string
+	SourceName string `json:"source_name"`
+	Pages      int    `json:"pages"`
+	Ingested   int    `json:"ingested"`
+	Skipped    int    `json:"skipped"`
+	Cursor     string `json:"cursor"`
 }
 
 type RunnerConfig struct {
-	Store       *db.Store
-	Ingest      *ingest.Service
-	Logger      *slog.Logger
-	MaxPages    int
-	Location    *time.Location
-	ItemTimeout time.Duration
-	Now         func() time.Time
+	Store          *db.Store
+	Ingest         *ingest.Service
+	Logger         *slog.Logger
+	MaxPages       int
+	Location       *time.Location
+	ItemTimeout    time.Duration
+	Now            func() time.Time
+	SecretProvider func() []string
 }
 
 type Runner struct {
-	store       *db.Store
-	ingest      *ingest.Service
-	logger      *slog.Logger
-	maxPages    int
-	location    *time.Location
-	itemTimeout time.Duration
-	now         func() time.Time
+	store          *db.Store
+	ingest         *ingest.Service
+	logger         *slog.Logger
+	maxPages       int
+	location       *time.Location
+	itemTimeout    time.Duration
+	now            func() time.Time
+	secretProvider func() []string
 
 	locksMu     sync.Mutex
-	sourceLocks map[string]*sync.Mutex
+	sourceLocks map[string]chan struct{}
+	running     map[string]bool
 }
 
 func NewRunner(cfg RunnerConfig) (*Runner, error) {
@@ -121,28 +124,71 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	return &Runner{
-		store:       store,
-		ingest:      cfg.Ingest,
-		logger:      logger,
-		maxPages:    maxPages,
-		location:    loc,
-		itemTimeout: cfg.ItemTimeout,
-		now:         nowFn,
-		sourceLocks: make(map[string]*sync.Mutex),
+		store:          store,
+		ingest:         cfg.Ingest,
+		logger:         logger,
+		maxPages:       maxPages,
+		location:       loc,
+		itemTimeout:    cfg.ItemTimeout,
+		now:            nowFn,
+		secretProvider: cfg.SecretProvider,
+		sourceLocks:    make(map[string]chan struct{}),
+		running:        make(map[string]bool),
 	}, nil
 }
 
-func (r *Runner) lockSource(sourceName string) func() {
+func (r *Runner) LockSource(ctx context.Context, sourceName string) (func(), error) {
+	name := strings.TrimSpace(sourceName)
+	if name == "" {
+		return nil, errors.New("pullsync source name must not be empty")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	r.locksMu.Lock()
-	mu, ok := r.sourceLocks[sourceName]
+	sem, ok := r.sourceLocks[name]
 	if !ok {
-		mu = &sync.Mutex{}
-		r.sourceLocks[sourceName] = mu
+		sem = make(chan struct{}, 1)
+		r.sourceLocks[name] = sem
 	}
 	r.locksMu.Unlock()
 
-	mu.Lock()
-	return mu.Unlock
+	select {
+	case sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-sem
+		return nil, err
+	}
+	return func() {
+		<-sem
+	}, nil
+}
+
+func (r *Runner) setRunning(sourceName string, active bool) {
+	r.locksMu.Lock()
+	defer r.locksMu.Unlock()
+	if active {
+		r.running[sourceName] = true
+		return
+	}
+	delete(r.running, sourceName)
+}
+
+func (r *Runner) IsRunning(sourceName string) bool {
+	r.locksMu.Lock()
+	defer r.locksMu.Unlock()
+	return r.running[strings.TrimSpace(sourceName)]
+}
+
+func (r *Runner) sanitizeErr(err error, identifiers ...string) string {
+	var secrets []string
+	if r.secretProvider != nil {
+		secrets = r.secretProvider()
+	}
+	return sanitizeErrorWithSecretsAndValues(err, secrets, identifiers...)
 }
 
 func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats, error) {
@@ -155,15 +201,22 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 	}
 	safeSource := safeLogIdentifier(sourceName)
 
-	unlock := r.lockSource(sourceName)
-	defer unlock()
+	unlock, err := r.LockSource(ctx, sourceName)
+	if err != nil {
+		return SyncStats{SourceName: sourceName}, err
+	}
+	r.setRunning(sourceName, true)
+	defer func() {
+		r.setRunning(sourceName, false)
+		unlock()
+	}()
 
 	saved, _, err := r.store.GetPullSyncCursor(ctx, sourceName)
 	if err != nil {
 		if ctx.Err() != nil {
 			return SyncStats{SourceName: sourceName}, ctx.Err()
 		}
-		sanitized := sanitizeErrorWithSecrets(err, sourceName)
+		sanitized := r.sanitizeErr(err, sourceName)
 		r.recordError(ctx, sourceName, 0, sanitized)
 		return SyncStats{SourceName: sourceName}, fmt.Errorf("load cursor for %s: %s", safeSource, sanitized)
 	}
@@ -186,7 +239,7 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 			if ctx.Err() != nil {
 				return stats, ctx.Err()
 			}
-			sanitized := sanitizeErrorWithSecrets(err, sourceName)
+			sanitized := r.sanitizeErr(err, sourceName)
 			r.recordError(ctx, sourceName, version, sanitized)
 			return stats, fmt.Errorf("poll %s: %s", safeSource, sanitized)
 		}
@@ -208,7 +261,7 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 				if ctx.Err() != nil {
 					return stats, ctx.Err()
 				}
-				sanitized := sanitizeErrorWithSecrets(err, sourceName, extID)
+				sanitized := r.sanitizeErr(err, sourceName, extID)
 				r.recordError(ctx, sourceName, version, sanitized)
 				return stats, fmt.Errorf("check dedup %s/%s: %s", safeSource, safeID, sanitized)
 			}
@@ -225,7 +278,7 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 				if ctx.Err() != nil {
 					return stats, ctx.Err()
 				}
-				sanitized := sanitizeErrorWithSecrets(err, sourceName, extID)
+				sanitized := r.sanitizeErr(err, sourceName, extID)
 				r.recordError(ctx, sourceName, version, sanitized)
 				return stats, fmt.Errorf("ingest %s/%s: %s", safeSource, safeID, sanitized)
 			}
@@ -253,7 +306,7 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 			if ctx.Err() != nil {
 				return stats, ctx.Err()
 			}
-			sanitized := sanitizeErrorWithSecrets(err, sourceName)
+			sanitized := r.sanitizeErr(err, sourceName)
 			r.recordError(ctx, sourceName, version, sanitized)
 			return stats, fmt.Errorf("save cursor for %s: %s", safeSource, sanitized)
 		}
@@ -274,7 +327,7 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 func (r *Runner) recordError(ctx context.Context, sourceName string, expectedVersion int64, sanitized string) {
 	r.logger.Warn("pullsync failed; preserving previous cursor", "source", safeLogIdentifier(sourceName), "err", sanitized)
 	if err := r.store.RecordPullSyncErrorIfVersion(ctx, sourceName, expectedVersion, sanitized, r.now().UTC()); err != nil {
-		r.logger.Error("failed recording pullsync error", "source", safeLogIdentifier(sourceName), "err", sanitizeErrorWithSecrets(err, sourceName))
+		r.logger.Error("failed recording pullsync error", "source", safeLogIdentifier(sourceName), "err", r.sanitizeErr(err, sourceName))
 	}
 }
 
@@ -478,8 +531,14 @@ func resolveOriginalFilename(extID string, item PulledRecording) string {
 	return safeBase
 }
 
+type AdapterSchedule struct {
+	Adapter      SourceAdapter
+	PollInterval time.Duration
+}
+
 type SchedulerConfig struct {
 	Runner         *Runner
+	Schedules      []AdapterSchedule
 	Adapters       []SourceAdapter
 	PollInterval   time.Duration
 	InitialBackoff time.Duration
@@ -494,10 +553,15 @@ type adapterBackoffState struct {
 	inFlight            bool
 }
 
+type scheduledAdapter struct {
+	name         string
+	adapter      SourceAdapter
+	pollInterval time.Duration
+}
+
 type Scheduler struct {
 	runner         *Runner
-	adapters       []SourceAdapter
-	pollInterval   time.Duration
+	schedules      []scheduledAdapter
 	initialBackoff time.Duration
 	maxBackoff     time.Duration
 	logger         *slog.Logger
@@ -535,27 +599,45 @@ func NewScheduler(cfg SchedulerConfig) (*Scheduler, error) {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 
-	adapters := make([]SourceAdapter, 0, len(cfg.Adapters))
-	states := make(map[string]*adapterBackoffState, len(cfg.Adapters))
-	for _, a := range cfg.Adapters {
+	total := len(cfg.Schedules) + len(cfg.Adapters)
+	schedules := make([]scheduledAdapter, 0, total)
+	states := make(map[string]*adapterBackoffState, total)
+	register := func(a SourceAdapter, interval time.Duration) error {
 		if a == nil {
-			return nil, errors.New("pullsync adapter must not be nil")
+			return errors.New("pullsync adapter must not be nil")
 		}
 		name := strings.TrimSpace(a.Name())
 		if name == "" {
-			return nil, errors.New("pullsync adapter name must not be empty")
+			return errors.New("pullsync adapter name must not be empty")
 		}
 		if _, dup := states[name]; dup {
-			return nil, fmt.Errorf("duplicate pullsync adapter name %q", name)
+			return fmt.Errorf("duplicate pullsync adapter name %q", name)
 		}
-		adapters = append(adapters, a)
+		if interval <= 0 {
+			interval = pollInterval
+		}
+		schedules = append(schedules, scheduledAdapter{
+			name:         name,
+			adapter:      a,
+			pollInterval: interval,
+		})
 		states[name] = &adapterBackoffState{}
+		return nil
+	}
+	for _, item := range cfg.Schedules {
+		if err := register(item.Adapter, item.PollInterval); err != nil {
+			return nil, err
+		}
+	}
+	for _, a := range cfg.Adapters {
+		if err := register(a, pollInterval); err != nil {
+			return nil, err
+		}
 	}
 
 	return &Scheduler{
 		runner:         cfg.Runner,
-		adapters:       adapters,
-		pollInterval:   pollInterval,
+		schedules:      schedules,
 		initialBackoff: initialBackoff,
 		maxBackoff:     maxBackoff,
 		logger:         logger,
@@ -565,55 +647,94 @@ func NewScheduler(cfg SchedulerConfig) (*Scheduler, error) {
 }
 
 func (s *Scheduler) Run(ctx context.Context) {
-	ticker := time.NewTicker(s.pollInterval)
+	if len(s.schedules) == 0 {
+		<-ctx.Done()
+		return
+	}
+	var wg sync.WaitGroup
+	for _, sched := range s.schedules {
+		wg.Go(func() {
+			s.runAdapter(ctx, sched)
+		})
+	}
+	wg.Wait()
+}
+
+func (s *Scheduler) runAdapter(ctx context.Context, sched scheduledAdapter) {
+	ticker := time.NewTicker(sched.pollInterval)
 	defer ticker.Stop()
 
-	s.Tick(ctx)
+	s.tickAdapter(ctx, sched)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.Tick(ctx)
+			s.tickAdapter(ctx, sched)
 		}
 	}
 }
 
 func (s *Scheduler) Tick(ctx context.Context) {
-	for _, adapter := range s.adapters {
+	for _, sched := range s.schedules {
 		if ctx.Err() != nil {
 			return
 		}
-		name := strings.TrimSpace(adapter.Name())
-		now := s.now().UTC()
-		if !s.tryStartAttempt(name, now) {
-			continue
-		}
+		s.tickAdapter(ctx, sched)
+	}
+}
 
-		stats, err := s.runner.SyncOnce(ctx, adapter)
-		if err != nil {
-			if ctx.Err() != nil {
-				s.finishAttemptCanceled(name)
-				return
-			}
-			backoff, failures := s.recordFailure(name, s.now().UTC())
-			s.logger.Warn("pullsync adapter backed off",
-				"source", safeLogIdentifier(name),
-				"consecutive_failures", failures,
-				"backoff", backoff.String(),
-				"err", SanitizeError(err),
-			)
-			continue
+func (s *Scheduler) tickAdapter(ctx context.Context, sched scheduledAdapter) {
+	if ctx.Err() != nil {
+		return
+	}
+	now := s.now().UTC()
+	if !s.tryStartAttempt(sched.name, now) {
+		return
+	}
+
+	stats, err := s.runner.SyncOnce(ctx, sched.adapter)
+	if err != nil {
+		if ctx.Err() != nil {
+			s.finishAttemptCanceled(sched.name)
+			return
 		}
-		s.recordSuccess(name)
-		if stats.Ingested > 0 {
-			s.logger.Info("pullsync completed",
-				"source", safeLogIdentifier(name),
-				"pages", stats.Pages,
-				"ingested", stats.Ingested,
-				"skipped", stats.Skipped,
-			)
+		backoff, failures := s.recordFailure(sched.name, s.now().UTC())
+		s.logger.Warn("pullsync adapter backed off",
+			"source", safeLogIdentifier(sched.name),
+			"consecutive_failures", failures,
+			"backoff", backoff.String(),
+			"err", s.runner.sanitizeErr(err, sched.name),
+		)
+		return
+	}
+	s.recordSuccess(sched.name)
+	if stats.Ingested > 0 {
+		s.logger.Info("pullsync completed",
+			"source", safeLogIdentifier(sched.name),
+			"pages", stats.Pages,
+			"ingested", stats.Ingested,
+			"skipped", stats.Skipped,
+		)
+	}
+}
+
+func (s *Scheduler) PollInterval(sourceName string) time.Duration {
+	sourceName = strings.TrimSpace(sourceName)
+	for _, sched := range s.schedules {
+		if sched.name == sourceName {
+			return sched.pollInterval
 		}
+	}
+	return 0
+}
+
+func (s *Scheduler) ResetBackoff(sourceName string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st, ok := s.states[strings.TrimSpace(sourceName)]; ok {
+		st.consecutiveFailures = 0
+		st.nextAttemptAt = time.Time{}
 	}
 }
 
@@ -733,11 +854,11 @@ func isSafeIdentifierToken(s string) bool {
 	return true
 }
 
-func sanitizeErrorWithSecrets(err error, identifiers ...string) string {
+func sanitizeErrorWithSecretsAndValues(err error, secrets []string, identifiers ...string) string {
 	if err == nil {
 		return ""
 	}
-	msg := err.Error()
+	msg := redactKnownSecrets(err.Error(), secrets)
 	for _, raw := range identifiers {
 		if raw == "" || isSafeIdentifierToken(raw) {
 			continue
@@ -752,6 +873,37 @@ func sanitizeErrorWithSecrets(err error, identifiers ...string) string {
 		}
 	}
 	return SanitizeErrorMessage(msg)
+}
+
+func redactKnownSecrets(msg string, secrets []string) string {
+	for _, secret := range secrets {
+		s := strings.TrimSpace(secret)
+		if s == "" {
+			continue
+		}
+		msg = strings.ReplaceAll(msg, s, "[REDACTED]")
+		if q := strconv.Quote(s); len(q) >= 2 {
+			escaped := q[1 : len(q)-1]
+			if escaped != s {
+				msg = strings.ReplaceAll(msg, escaped, "[REDACTED]")
+			}
+		}
+	}
+	return msg
+}
+
+func SanitizeErrorWithSecrets(err error, secrets ...string) string {
+	if err == nil {
+		return ""
+	}
+	return SanitizeMessageWithSecrets(err.Error(), secrets...)
+}
+
+func SanitizeMessageWithSecrets(msg string, secrets ...string) string {
+	if msg == "" {
+		return ""
+	}
+	return SanitizeErrorMessage(redactKnownSecrets(msg, secrets))
 }
 
 func SanitizeError(err error) string {

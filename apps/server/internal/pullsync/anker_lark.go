@@ -17,9 +17,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -65,6 +67,58 @@ func ParseAnkerLarkFilterMode(raw string) (AnkerLarkFilterMode, error) {
 		return mode, nil
 	default:
 		return "", fmt.Errorf("unsupported anker lark filter mode %q (expected anker, audio_only, or all)", raw)
+	}
+}
+
+type AnkerLarkBinaryStatus struct {
+	ConfiguredBin string `json:"configured_bin"`
+	ResolvedPath  string `json:"resolved_path,omitempty"`
+	Available     bool   `json:"available"`
+	Error         string `json:"error,omitempty"`
+}
+
+func CheckAnkerLarkBinary(bin string) AnkerLarkBinaryStatus {
+	configured := cmp.Or(strings.TrimSpace(bin), DefaultAnkerLarkBin)
+	resolved, err := exec.LookPath(configured)
+	if err != nil {
+		return AnkerLarkBinaryStatus{
+			ConfiguredBin: configured,
+			Available:     false,
+			Error:         err.Error(),
+		}
+	}
+	info, statErr := os.Stat(resolved)
+	if statErr != nil {
+		return AnkerLarkBinaryStatus{
+			ConfiguredBin: configured,
+			ResolvedPath:  resolved,
+			Available:     false,
+			Error:         statErr.Error(),
+		}
+	}
+	if !info.Mode().IsRegular() {
+		return AnkerLarkBinaryStatus{
+			ConfiguredBin: configured,
+			ResolvedPath:  resolved,
+			Available:     false,
+			Error:         "lark-cli path is not a regular executable file",
+		}
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {
+		return AnkerLarkBinaryStatus{
+			ConfiguredBin: configured,
+			ResolvedPath:  resolved,
+			Available:     false,
+			Error:         "lark-cli file is not executable",
+		}
+	}
+	if absPath, absErr := filepath.Abs(resolved); absErr == nil {
+		resolved = absPath
+	}
+	return AnkerLarkBinaryStatus{
+		ConfiguredBin: configured,
+		ResolvedPath:  resolved,
+		Available:     true,
 	}
 }
 

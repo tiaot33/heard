@@ -141,10 +141,11 @@ func runServe(cfg config.Config) error {
 		return fmt.Errorf("init pipeline worker: %w", err)
 	}
 
-	pullScheduler, err := buildPullSyncScheduler(cfg, store, ingestSvc, logger)
+	pullMgr, err := buildPullSyncManager(cfg, store, ingestSvc, logger)
 	if err != nil {
-		return fmt.Errorf("init pullsync scheduler: %w", err)
+		return fmt.Errorf("init pullsync manager: %w", err)
 	}
+	pullScheduler := pullMgr.Scheduler()
 
 	webHandler, err := web.New(web.Config{
 		Service:    appSvc,
@@ -167,6 +168,7 @@ func runServe(cfg config.Config) error {
 		cfg.MaxUploadBytes,
 		logger,
 		httpapi.WithService(appSvc),
+		httpapi.WithPullSync(pullMgr),
 		httpapi.WithWebHandler(webHandler),
 	)
 	server := &http.Server{
@@ -348,12 +350,25 @@ func buildPipelineWorker(cfg config.Config, store *db.Store, emb provider.Embedd
 }
 
 func buildPullSyncScheduler(cfg config.Config, store *db.Store, ingestSvc *ingest.Service, logger *slog.Logger) (*pullsync.Scheduler, error) {
+	mgr, err := buildPullSyncManager(cfg, store, ingestSvc, logger)
+	if err != nil {
+		return nil, err
+	}
+	return mgr.Scheduler(), nil
+}
+
+func buildPullSyncManager(cfg config.Config, store *db.Store, ingestSvc *ingest.Service, logger *slog.Logger) (*pullsync.Manager, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
 	var (
-		adapters     []pullsync.SourceAdapter
-		pollInterval time.Duration
+		schedules    []pullsync.AdapterSchedule
+		plaudAdapter pullsync.SourceAdapter
+		ankerAdapter pullsync.SourceAdapter
 	)
 	if cfg.PlaudEnabled {
-		plaudAdapter, err := pullsync.NewPlaudAdapter(pullsync.PlaudAdapterConfig{
+		adapter, err := pullsync.NewPlaudAdapter(pullsync.PlaudAdapterConfig{
 			APIBaseURL:     cfg.PlaudAPIBaseURL,
 			ReadAPIBaseURL: cfg.PlaudReadAPIBaseURL,
 			RefreshURL:     cfg.PlaudRefreshURL,
@@ -373,11 +388,22 @@ func buildPullSyncScheduler(cfg config.Config, store *db.Store, ingestSvc *inges
 		if err != nil {
 			return nil, fmt.Errorf("init plaud pullsync adapter: %w", err)
 		}
-		adapters = append(adapters, plaudAdapter)
-		pollInterval = cfg.PlaudPollInterval
+		plaudAdapter = adapter
+		schedules = append(schedules, pullsync.AdapterSchedule{
+			Adapter:      plaudAdapter,
+			PollInterval: cfg.PlaudPollInterval,
+		})
 	}
 	if cfg.AnkerLarkEnabled {
-		ankerAdapter, err := pullsync.NewAnkerLarkAdapter(pullsync.AnkerLarkConfig{
+		binStatus := pullsync.CheckAnkerLarkBinary(cfg.AnkerLarkBin)
+		if !binStatus.Available {
+			logger.Warn("anker_lark enabled but lark-cli binary is unavailable; sync will fail until lark-cli is installed or mounted",
+				"bin", binStatus.ConfiguredBin,
+				"err", binStatus.Error,
+				"hint", "install lark-cli on the host or mount host lark-cli and its credential directory into the container (see apps/server/README.md)",
+			)
+		}
+		adapter, err := pullsync.NewAnkerLarkAdapter(pullsync.AnkerLarkConfig{
 			Bin:            cfg.AnkerLarkBin,
 			Profile:        cfg.AnkerLarkProfile,
 			OwnerIDs:       cfg.AnkerLarkOwnerIDs,
@@ -389,29 +415,55 @@ func buildPullSyncScheduler(cfg config.Config, store *db.Store, ingestSvc *inges
 		if err != nil {
 			return nil, fmt.Errorf("init anker lark adapter: %w", err)
 		}
-		adapters = append(adapters, ankerAdapter)
-		if pollInterval == 0 || cfg.AnkerLarkPollInterval < pollInterval {
-			pollInterval = cfg.AnkerLarkPollInterval
+		ankerAdapter = adapter
+		schedules = append(schedules, pullsync.AdapterSchedule{
+			Adapter:      ankerAdapter,
+			PollInterval: cfg.AnkerLarkPollInterval,
+		})
+	}
+
+	var (
+		runner    *pullsync.Runner
+		scheduler *pullsync.Scheduler
+		err       error
+	)
+	if len(schedules) > 0 {
+		runner, err = pullsync.NewRunner(pullsync.RunnerConfig{
+			Store:          store,
+			Ingest:         ingestSvc,
+			Logger:         logger,
+			ItemTimeout:    15 * time.Minute,
+			SecretProvider: func() []string { return pullsync.PlaudTokenSecrets(cfg.PlaudTokenFile) },
+		})
+		if err != nil {
+			return nil, fmt.Errorf("init pullsync runner: %w", err)
+		}
+		scheduler, err = pullsync.NewScheduler(pullsync.SchedulerConfig{
+			Runner:    runner,
+			Schedules: schedules,
+			Logger:    logger,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("init pullsync scheduler: %w", err)
 		}
 	}
-	if len(adapters) == 0 {
-		return nil, nil
-	}
 
-	runner, err := pullsync.NewRunner(pullsync.RunnerConfig{
-		Store:       store,
-		Ingest:      ingestSvc,
-		Logger:      logger,
-		ItemTimeout: 15 * time.Minute,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("init pullsync runner: %w", err)
-	}
-
-	return pullsync.NewScheduler(pullsync.SchedulerConfig{
-		Runner:       runner,
-		Adapters:     adapters,
-		PollInterval: pollInterval,
-		Logger:       logger,
+	return pullsync.NewManager(pullsync.ManagerConfig{
+		Store:     store,
+		Runner:    runner,
+		Scheduler: scheduler,
+		Plaud: pullsync.SourceConfig{
+			Adapter:      plaudAdapter,
+			Enabled:      cfg.PlaudEnabled,
+			PollInterval: cfg.PlaudPollInterval,
+		},
+		PlaudTokenFile: cfg.PlaudTokenFile,
+		PlaudClientID:  cfg.PlaudClientID,
+		AnkerLark: pullsync.SourceConfig{
+			Adapter:      ankerAdapter,
+			Enabled:      cfg.AnkerLarkEnabled,
+			PollInterval: cfg.AnkerLarkPollInterval,
+		},
+		AnkerLarkBin: cfg.AnkerLarkBin,
 	})
 }

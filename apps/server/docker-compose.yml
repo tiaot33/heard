@@ -10,6 +10,11 @@ services:
       - "127.0.0.1:8080:8080"
     volumes:
       - ./data:/data
+      # Optional Anker lark-cli mount (the default alpine image does not bundle lark-cli;
+      # host binary must be musl/static-compatible, otherwise run heard directly on the host.
+      # Always store credentials OUTSIDE the Docker build context directory):
+      # - /usr/local/bin/lark-cli:/usr/local/bin/lark-cli:ro
+      # - /srv/heard-lark-home:/lark-home
     environment:
       - HEARD_AUTH_TOKEN=${HEARD_AUTH_TOKEN:?HEARD_AUTH_TOKEN is required}
       - HEARD_LISTEN_ADDR=0.0.0.0:8080
@@ -36,3 +41,13 @@ services:
       # - HEARD_PIPELINE_WORKERS=1
       # - HEARD_PIPELINE_LEASE_TTL=5m
       # - HEARD_PIPELINE_POLL_INTERVAL=2s
+      # Optional Plaud V2 pull sync (independent poll interval; import token via POST /api/v1/pullsync/plaud/token):
+      # - HEARD_PLAUD_ENABLED=true
+      # - HEARD_PLAUD_TOKEN_FILE=/data/plaud-tokens.json
+      # - HEARD_PLAUD_POLL_INTERVAL=5m
+      # Optional Anker recording bean pull sync via lark-cli (independent poll interval):
+      # - HEARD_ANKER_LARK_ENABLED=true
+      # - HEARD_ANKER_LARK_BIN=/usr/local/bin/lark-cli
+      # - HEARD_ANKER_LARK_FILTER_MODE=anker
+      # - HEARD_ANKER_LARK_POLL_INTERVAL=5m
+      # - HOME=/lark-home

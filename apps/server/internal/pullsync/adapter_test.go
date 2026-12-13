@@ -1480,3 +1480,102 @@ func TestSanitizationEscapedJSONSingleQuotesNonHTTPURLsDBErrorsAndIdempotency(t 
 		t.Fatalf("stale slow failure clobbered verguard cursor/last_error: %+v", vgCur)
 	}
 }
+
+func TestSchedulerIndependentPollIntervalsAndIsolatedBackoff(t *testing.T) {
+	store, ingestSvc := newTestEnv(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	runner, err := NewRunner(RunnerConfig{
+		Store:  store,
+		Ingest: ingestSvc,
+		Logger: logger,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	var fastCalls, slowCalls, failingCalls atomic.Int32
+	fastAdapter := &fakeAdapter{
+		name: "plaud",
+		pollFn: func(_ context.Context, _ string) (PollResult, error) {
+			fastCalls.Add(1)
+			return PollResult{NextCursor: "fast-cur"}, nil
+		},
+	}
+	slowAdapter := &fakeAdapter{
+		name: "anker_lark",
+		pollFn: func(_ context.Context, _ string) (PollResult, error) {
+			slowCalls.Add(1)
+			return PollResult{NextCursor: "slow-cur"}, nil
+		},
+	}
+	failingAdapter := &fakeAdapter{
+		name: "flaky",
+		pollFn: func(_ context.Context, _ string) (PollResult, error) {
+			failingCalls.Add(1)
+			return PollResult{}, errors.New("upstream unavailable")
+		},
+	}
+
+	sched, err := NewScheduler(SchedulerConfig{
+		Runner: runner,
+		Schedules: []AdapterSchedule{
+			{Adapter: fastAdapter, PollInterval: 20 * time.Millisecond},
+			{Adapter: slowAdapter, PollInterval: 220 * time.Millisecond},
+			{Adapter: failingAdapter, PollInterval: 20 * time.Millisecond},
+		},
+		InitialBackoff: 150 * time.Millisecond,
+		MaxBackoff:     600 * time.Millisecond,
+		Logger:         logger,
+	})
+	if err != nil {
+		t.Fatalf("NewScheduler: %v", err)
+	}
+
+	if got := sched.PollInterval("plaud"); got != 20*time.Millisecond {
+		t.Fatalf("plaud PollInterval = %v, want 20ms", got)
+	}
+	if got := sched.PollInterval("anker_lark"); got != 220*time.Millisecond {
+		t.Fatalf("anker_lark PollInterval = %v, want 220ms", got)
+	}
+
+	runCtx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sched.Run(runCtx)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if fastCalls.Load() >= 5 && slowCalls.Load() >= 1 && failingCalls.Load() >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	fast := fastCalls.Load()
+	slow := slowCalls.Load()
+	failing := failingCalls.Load()
+	if fast < 5 {
+		t.Fatalf("fast healthy adapter calls = %d, want >= 5", fast)
+	}
+	if slow >= fast {
+		t.Fatalf("slow adapter (%d calls) should not tick as frequently as fast adapter (%d calls)", slow, fast)
+	}
+	if failing >= fast {
+		t.Fatalf("failing adapter (%d calls) should be held back by independent backoff compared to healthy fast adapter (%d calls)", failing, fast)
+	}
+	if sched.ConsecutiveFailures("plaud") != 0 || !sched.NextAttemptAt("plaud").IsZero() {
+		t.Fatalf("healthy adapter affected by failing adapter: failures=%d next=%v", sched.ConsecutiveFailures("plaud"), sched.NextAttemptAt("plaud"))
+	}
+	if sched.ConsecutiveFailures("flaky") == 0 || sched.NextAttemptAt("flaky").IsZero() {
+		t.Fatalf("expected failing adapter to be backed off: failures=%d next=%v", sched.ConsecutiveFailures("flaky"), sched.NextAttemptAt("flaky"))
+	}
+
+	sched.ResetBackoff("flaky")
+	if sched.ConsecutiveFailures("flaky") != 0 || !sched.NextAttemptAt("flaky").IsZero() {
+		t.Fatalf("ResetBackoff did not clear flaky backoff state")
+	}
+}

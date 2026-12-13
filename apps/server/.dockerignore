@@ -2,6 +2,8 @@
 .gitignore
 .DS_Store
 data/
+lark-home/
+.lark-cli/
 dist/
 bin/
 heard
