@@ -2256,3 +2256,62 @@ func TestPlaudRecordingIdentityIncludeDownloadsTimingCodecPre2001AndStrictDownlo
 		})
 	}
 }
+
+func TestImportPlaudTokenJSONValidationAndPathGuards(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "plaud-tokens.json")
+	futureMs := time.Now().UTC().Add(time.Hour).UnixMilli()
+
+	validJSON := fmt.Sprintf(`{"access_token":"tok-secret-123","refresh_token":"rt-secret-456","expires_at":%d,"client_id":"cid-1","scope":"files:read"}`, futureMs)
+	summary, err := ImportPlaudTokenJSON([]byte(validJSON), dst, "")
+	if err != nil {
+		t.Fatalf("ImportPlaudTokenJSON valid: %v", err)
+	}
+	if !summary.Present || !summary.HasRefreshToken || !summary.HasClientID || summary.AuthMode != "oauth2" || summary.Expired {
+		t.Fatalf("unexpected import summary: %+v", summary)
+	}
+	if runtime.GOOS != "windows" {
+		info, statErr := os.Stat(dst)
+		if statErr != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 permissions, got perm=%o err=%v", info.Mode().Perm(), statErr)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"empty", "   "},
+		{"not_json", "not-json"},
+		{"array", `["a"]`},
+		{"missing_tokens", `{"token_type":"Bearer"}`},
+		{"negative_expires", `{"access_token":"a","expires_at":-5}`},
+		{"bad_auth_mode", `{"access_token":"a","auth_mode":"invalid"}`},
+		{"control_char", "{\"access_token\":\"abc\\ndef\"}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ImportPlaudTokenJSON([]byte(tc.raw), filepath.Join(dir, tc.name+".json"), "")
+			if _, ok := errors.AsType[*PlaudTokenValidationError](err); !ok {
+				t.Fatalf("expected PlaudTokenValidationError for %s, got %v", tc.name, err)
+			}
+		})
+	}
+
+	// Path traversal and database paths must be rejected.
+	if _, err := ImportPlaudTokenJSON([]byte(validJSON), filepath.Join(dir, "sub")+"/../plaud-tokens.json", ""); err == nil {
+		t.Fatal("expected path traversal destination to be rejected")
+	}
+	if _, err := ImportPlaudTokenJSON([]byte(validJSON), filepath.Join(dir, "heard.db"), ""); err == nil {
+		t.Fatal("expected heard.db destination to be rejected")
+	}
+
+	// Missing token error message must point to HTTP API / Web Console rather than removed CLI.
+	missingStore, err := NewPlaudTokenStore(filepath.Join(dir, "missing.json"))
+	if err != nil {
+		t.Fatalf("NewPlaudTokenStore: %v", err)
+	}
+	_, loadErr := missingStore.Load()
+	if !errors.Is(loadErr, ErrPlaudAuthRequired) || strings.Contains(loadErr.Error(), "heard plaud") || !strings.Contains(loadErr.Error(), "/api/v1/pullsync/plaud/token") {
+		t.Fatalf("unexpected missing token error: %v", loadErr)
+	}
+}

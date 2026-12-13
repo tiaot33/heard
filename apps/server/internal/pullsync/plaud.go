@@ -41,6 +41,7 @@ const (
 	defaultPlaudAPITimeout      = 30 * time.Second
 	maxPlaudAPIResponseBytes    = 4 << 20
 	maxPlaudTokenResponseBytes  = 128 << 10
+	MaxPlaudTokenImportBytes    = 64 << 10
 	maxPlaudErrorBodyBytes      = 4 << 10
 	maxPlaudDownloadRedirects   = 3
 	plaudChangesCursorPrefix    = "v2chg:"
@@ -57,6 +58,12 @@ var (
 	ErrPlaudFileTooLarge    = errors.New("plaud audio exceeds maximum size limit")
 	ErrPlaudDownloadExpired = errors.New("plaud temporary download link expired or rejected")
 )
+
+type PlaudTokenValidationError struct {
+	Msg string
+}
+
+func (e *PlaudTokenValidationError) Error() string { return e.Msg }
 
 type PlaudTokenSet struct {
 	AccessToken  string `json:"access_token"`
@@ -79,6 +86,36 @@ type PlaudTokenSummary struct {
 	ExpiresAt       string `json:"expires_at,omitempty"`
 	Expired         bool   `json:"expired"`
 	Permissions     string `json:"permissions,omitempty"`
+}
+
+type PlaudTokenStatus struct {
+	Configured      bool   `json:"configured"`
+	Valid           bool   `json:"valid"`
+	AuthMode        string `json:"auth_mode,omitempty"`
+	HasRefreshToken bool   `json:"has_refresh_token"`
+	HasClientID     bool   `json:"has_client_id"`
+	Scope           string `json:"scope,omitempty"`
+	ExpiresAt       string `json:"expires_at,omitempty"`
+	Expired         bool   `json:"expired"`
+	Permissions     string `json:"permissions,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
+func (s PlaudTokenSummary) toStatus() PlaudTokenStatus {
+	if !s.Present {
+		return PlaudTokenStatus{}
+	}
+	return PlaudTokenStatus{
+		Configured:      true,
+		Valid:           !s.Expired || s.HasRefreshToken,
+		AuthMode:        s.AuthMode,
+		HasRefreshToken: s.HasRefreshToken,
+		HasClientID:     s.HasClientID,
+		Scope:           s.Scope,
+		ExpiresAt:       s.ExpiresAt,
+		Expired:         s.Expired,
+		Permissions:     s.Permissions,
+	}
 }
 
 type PlaudTokenStore struct {
@@ -113,7 +150,7 @@ func (s *PlaudTokenStore) loadUnlocked() (PlaudTokenSet, error) {
 	info, err := os.Lstat(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return PlaudTokenSet{}, fmt.Errorf("%w: token file not found (run 'npx @plaud-ai/cli login' and import via 'heard plaud import-token')", ErrPlaudAuthRequired)
+			return PlaudTokenSet{}, fmt.Errorf("%w: token file not found (run 'npx @plaud-ai/cli login' and import via POST /api/v1/pullsync/plaud/token or the Web Console)", ErrPlaudAuthRequired)
 		}
 		return PlaudTokenSet{}, fmt.Errorf("stat plaud token file: %w", err)
 	}
@@ -249,7 +286,17 @@ func normalizePlaudTokenSet(tok PlaudTokenSet) PlaudTokenSet {
 }
 
 func validateTokenWriteDestination(dstPath string, strictExisting bool) error {
-	base := strings.ToLower(filepath.Base(dstPath))
+	trimmed := strings.TrimSpace(dstPath)
+	if trimmed == "" {
+		return errors.New("plaud token destination must not be empty")
+	}
+	if hasParentDirTraversal(trimmed) {
+		return errors.New("plaud token destination must not contain path traversal")
+	}
+	base := strings.ToLower(filepath.Base(trimmed))
+	if base == "" || base == "." || base == ".." || base == "/" || base == string(filepath.Separator) {
+		return errors.New("plaud token destination must be a regular file path")
+	}
 	if base == "heard.db" || base == "heard.db-wal" || base == "heard.db-shm" {
 		return errors.New("refusing to write plaud tokens to heard database path")
 	}
@@ -297,6 +344,108 @@ func validateTokenWriteDestination(dstPath string, strictExisting bool) error {
 	return nil
 }
 
+func hasParentDirTraversal(p string) bool {
+	for part := range strings.SplitSeq(filepath.ToSlash(p), "/") {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func containsControlChar(s string) bool {
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func parseAndValidatePlaudTokenJSON(raw []byte, clientIDOverride string) (PlaudTokenSet, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return PlaudTokenSet{}, &PlaudTokenValidationError{Msg: "plaud token payload must not be empty"}
+	}
+	if len(raw) > MaxPlaudTokenImportBytes {
+		return PlaudTokenSet{}, &PlaudTokenValidationError{Msg: "plaud token payload exceeds maximum allowed size"}
+	}
+	if trimmed[0] != '{' {
+		return PlaudTokenSet{}, &PlaudTokenValidationError{Msg: "plaud token payload must be a JSON object"}
+	}
+
+	var tok PlaudTokenSet
+	if err := json.Unmarshal(trimmed, &tok); err != nil {
+		return PlaudTokenSet{}, &PlaudTokenValidationError{Msg: "plaud token payload is not valid JSON"}
+	}
+	if tok.ExpiresAt < 0 {
+		return PlaudTokenSet{}, &PlaudTokenValidationError{Msg: "plaud token expires_at must be non-negative"}
+	}
+	if rawAuthMode := strings.TrimSpace(tok.AuthMode); rawAuthMode != "" && normalizePlaudAuthMode(rawAuthMode) == "" {
+		return PlaudTokenSet{}, &PlaudTokenValidationError{Msg: "unsupported plaud token auth_mode (expected oauth2 or portal)"}
+	}
+	for _, field := range []string{tok.AccessToken, tok.RefreshToken, tok.TokenType, tok.Scope, tok.ClientID} {
+		if containsControlChar(field) {
+			return PlaudTokenSet{}, &PlaudTokenValidationError{Msg: "plaud token fields must not contain control characters"}
+		}
+	}
+
+	explicitClientID := strings.TrimSpace(clientIDOverride)
+	tok = normalizePlaudTokenSet(tok)
+	tok.ClientID = cmp.Or(explicitClientID, tok.ClientID)
+	if tok.AccessToken == "" && tok.RefreshToken == "" {
+		return PlaudTokenSet{}, &PlaudTokenValidationError{Msg: "plaud token payload contains neither access_token nor refresh_token"}
+	}
+	return tok, nil
+}
+
+func saveImportedPlaudToken(tok PlaudTokenSet, dstPath, explicitClientID string) (PlaudTokenSummary, error) {
+	if tok.AuthMode == "" {
+		switch {
+		case isHS256JWT(tok.AccessToken):
+			tok.AuthMode = "portal"
+		case tok.ClientID != "" || tok.Scope != "":
+			tok.AuthMode = "oauth2"
+		}
+	}
+	tok.AccountScope = computeTokenScope(tok)
+
+	store, err := NewPlaudTokenStore(dstPath)
+	if err != nil {
+		return PlaudTokenSummary{}, err
+	}
+	if err := store.saveStrict(tok); err != nil {
+		return PlaudTokenSummary{}, err
+	}
+	return InspectPlaudTokenFile(dstPath, time.Now().UTC(), explicitClientID)
+}
+
+func ImportPlaudTokenJSON(raw []byte, dstPath, clientIDOverride string) (PlaudTokenSummary, error) {
+	tok, err := parseAndValidatePlaudTokenJSON(raw, clientIDOverride)
+	if err != nil {
+		return PlaudTokenSummary{}, err
+	}
+	return saveImportedPlaudToken(tok, dstPath, strings.TrimSpace(clientIDOverride))
+}
+
+func InspectPlaudTokenStatus(path string, now time.Time, clientIDOverride string) PlaudTokenStatus {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return PlaudTokenStatus{}
+	}
+	summary, err := InspectPlaudTokenFile(trimmed, now, clientIDOverride)
+	if err != nil {
+		_, statErr := os.Lstat(trimmed)
+		configured := statErr == nil || !errors.Is(statErr, os.ErrNotExist)
+		return PlaudTokenStatus{
+			Configured: configured,
+			Valid:      false,
+			Error:      SanitizeError(err),
+		}
+	}
+	return summary.toStatus()
+}
+
 func ImportPlaudTokenFile(srcPath, dstPath, clientIDOverride string) (PlaudTokenSummary, error) {
 	srcPath = strings.TrimSpace(srcPath)
 	if srcPath == "" {
@@ -314,39 +463,15 @@ func ImportPlaudTokenFile(srcPath, dstPath, clientIDOverride string) (PlaudToken
 	if err != nil {
 		return PlaudTokenSummary{}, fmt.Errorf("read source plaud token file: %w", err)
 	}
-	var tok PlaudTokenSet
-	if err := json.Unmarshal(raw, &tok); err != nil {
-		return PlaudTokenSummary{}, errors.New("source plaud token file is not valid JSON")
-	}
-	explicitClientID := strings.TrimSpace(clientIDOverride)
-	tok = normalizePlaudTokenSet(tok)
-	tok.ClientID = cmp.Or(explicitClientID, tok.ClientID)
-	if tok.AccessToken == "" && tok.RefreshToken == "" {
-		return PlaudTokenSummary{}, errors.New("source plaud token file contains neither access_token nor refresh_token")
-	}
-
-	isPortalJWT := isHS256JWT(tok.AccessToken)
-	if tok.ClientID == "" && !isPortalJWT && tok.AuthMode != "portal" && !strings.EqualFold(filepath.Base(srcPath), "tokens.json") {
-		tok.ClientID = readSiblingOAuthClientID(filepath.Dir(srcPath))
-	}
-	if tok.AuthMode == "" {
-		switch {
-		case isPortalJWT:
-			tok.AuthMode = "portal"
-		case tok.ClientID != "" || tok.Scope != "":
-			tok.AuthMode = "oauth2"
-		}
-	}
-	tok.AccountScope = computeTokenScope(tok)
-
-	store, err := NewPlaudTokenStore(dstPath)
+	tok, err := parseAndValidatePlaudTokenJSON(raw, clientIDOverride)
 	if err != nil {
 		return PlaudTokenSummary{}, err
 	}
-	if err := store.saveStrict(tok); err != nil {
-		return PlaudTokenSummary{}, err
+	explicitClientID := strings.TrimSpace(clientIDOverride)
+	if tok.ClientID == "" && !isHS256JWT(tok.AccessToken) && tok.AuthMode != "portal" && !strings.EqualFold(filepath.Base(srcPath), "tokens.json") {
+		tok.ClientID = readSiblingOAuthClientID(filepath.Dir(srcPath))
 	}
-	return InspectPlaudTokenFile(dstPath, time.Now().UTC(), explicitClientID)
+	return saveImportedPlaudToken(tok, dstPath, explicitClientID)
 }
 
 func InspectPlaudTokenFile(path string, now time.Time, clientIDOverride ...string) (PlaudTokenSummary, error) {
@@ -1491,10 +1616,10 @@ func (a *PlaudAdapter) refreshAccessToken(ctx context.Context, failedToken strin
 	}
 
 	if tok.RefreshToken == "" {
-		return PlaudTokenSet{}, fmt.Errorf("%w: access token expired and no refresh_token is stored; run 'npx @plaud-ai/cli login' and re-import via 'heard plaud import-token'", ErrPlaudAuthRequired)
+		return PlaudTokenSet{}, fmt.Errorf("%w: access token expired and no refresh_token is stored; run 'npx @plaud-ai/cli login' and re-import via POST /api/v1/pullsync/plaud/token or the Web Console", ErrPlaudAuthRequired)
 	}
 	if isJWTExpired(tok.RefreshToken, now) {
-		return PlaudTokenSet{}, fmt.Errorf("%w: refresh_token has expired; run 'npx @plaud-ai/cli login' and re-import via 'heard plaud import-token'", ErrPlaudAuthRequired)
+		return PlaudTokenSet{}, fmt.Errorf("%w: refresh_token has expired; run 'npx @plaud-ai/cli login' and re-import via POST /api/v1/pullsync/plaud/token or the Web Console", ErrPlaudAuthRequired)
 	}
 
 	updated, err := a.refreshTokenHTTP(ctx, tok, now)
@@ -1562,7 +1687,7 @@ func (a *PlaudAdapter) refreshTokenHTTP(ctx context.Context, tok PlaudTokenSet, 
 			if oauthErrCode != "" {
 				detail += " (" + oauthErrCode + ")"
 			}
-			return PlaudTokenSet{}, fmt.Errorf("%w: token refresh rejected (%s); run 'npx @plaud-ai/cli login' and re-import via 'heard plaud import-token'", ErrPlaudAuthRequired, detail)
+			return PlaudTokenSet{}, fmt.Errorf("%w: token refresh rejected (%s); run 'npx @plaud-ai/cli login' and re-import via POST /api/v1/pullsync/plaud/token or the Web Console", ErrPlaudAuthRequired, detail)
 		}
 		if oauthErrCode != "" {
 			return PlaudTokenSet{}, fmt.Errorf("plaud token refresh failed: HTTP %d (%s)", resp.StatusCode, oauthErrCode)

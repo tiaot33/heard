@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"database/sql"
 	json "encoding/json/v2"
@@ -15,8 +16,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
 	"github.com/tiaot33/heard/apps/server/internal/mcp"
+	"github.com/tiaot33/heard/apps/server/internal/pullsync"
 	"github.com/tiaot33/heard/apps/server/internal/service"
 	"github.com/tiaot33/heard/apps/server/internal/web"
 )
@@ -25,6 +28,7 @@ const (
 	maxMetaPartBytes        = 1 << 20
 	maxDraftActionBodyBytes = 64 << 10
 	maxHotwordsBodyBytes    = 128 << 10
+	maxPlaudTokenBodyBytes  = pullsync.MaxPlaudTokenImportBytes
 	responseWriteDeadline   = 30 * time.Second
 )
 
@@ -48,9 +52,16 @@ func WithWebHandler(webHandler *web.Handler) HandlerOption {
 	}
 }
 
+func WithPullSync(mgr *pullsync.Manager) HandlerOption {
+	return func(h *Handler) {
+		h.pullSync = mgr
+	}
+}
+
 type Handler struct {
 	svc            *ingest.Service
 	appSvc         *service.Service
+	pullSync       *pullsync.Manager
 	webArchiveDir  string
 	webHandler     *web.Handler
 	authToken      []byte
@@ -88,6 +99,11 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		h.mux.HandleFunc("GET /api/v1/hotwords", h.requireAuth(h.handleListHotwords))
 		h.mux.HandleFunc("POST /api/v1/hotwords", h.requireAuth(h.handleAddHotwords))
 		h.mux.HandleFunc("DELETE /api/v1/hotwords", h.requireAuth(h.handleDeleteHotwords))
+	}
+	if h.pullSync != nil {
+		h.mux.HandleFunc("GET /api/v1/pullsync/status", h.requireAuth(h.handlePullSyncStatus))
+		h.mux.HandleFunc("POST /api/v1/pullsync/{source}/sync", h.requireAuth(h.handlePullSyncTrigger))
+		h.mux.HandleFunc("POST /api/v1/pullsync/plaud/token", h.requireAuth(h.handlePlaudTokenImport))
 	}
 	if h.webHandler != nil {
 		h.webHandler.RegisterRoutes(h.mux)
@@ -335,7 +351,7 @@ func (h *Handler) handleListDrafts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleApproveDraft(w http.ResponseWriter, r *http.Request) {
-	if !validateEmptyDraftActionBody(w, r) {
+	if !validateEmptyActionBody(w, r) {
 		return
 	}
 	draftID := r.PathValue("draft_id")
@@ -348,7 +364,7 @@ func (h *Handler) handleApproveDraft(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleRejectDraft(w http.ResponseWriter, r *http.Request) {
-	if !validateEmptyDraftActionBody(w, r) {
+	if !validateEmptyActionBody(w, r) {
 		return
 	}
 	draftID := r.PathValue("draft_id")
@@ -395,6 +411,76 @@ func (h *Handler) handleDeleteHotwords(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+func (h *Handler) handlePullSyncStatus(w http.ResponseWriter, r *http.Request) {
+	status, err := h.pullSync.Status(r.Context())
+	if err != nil {
+		h.logger.Error("get pullsync status failed", "err", pullsync.SanitizeError(err))
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (h *Handler) handlePullSyncTrigger(w http.ResponseWriter, r *http.Request) {
+	if !validateEmptyActionBody(w, r) {
+		return
+	}
+	source := strings.TrimSpace(r.PathValue("source"))
+	stats, err := h.pullSync.SyncSource(r.Context(), source)
+	if err != nil {
+		switch {
+		case errors.Is(err, pullsync.ErrUnknownSource):
+			writeError(w, http.StatusNotFound, "unknown pullsync source")
+		case errors.Is(err, pullsync.ErrSourceDisabled):
+			writeError(w, http.StatusConflict, err.Error())
+		case errors.Is(err, db.ErrPullSyncCursorConflict):
+			writeError(w, http.StatusConflict, "pullsync cursor conflict; retry")
+		case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
+			writeError(w, http.StatusGatewayTimeout, "pullsync timed out or canceled")
+		default:
+			sanitized := pullsync.SanitizeError(err)
+			h.logger.Warn("manual pullsync failed", "source", source, "err", sanitized)
+			writeError(w, http.StatusBadGateway, sanitized)
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, stats)
+}
+
+func (h *Handler) handlePlaudTokenImport(w http.ResponseWriter, r *http.Request) {
+	if r.Body == nil {
+		writeError(w, http.StatusBadRequest, "plaud token payload must not be empty")
+		return
+	}
+	if r.ContentLength > maxPlaudTokenBodyBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxPlaudTokenBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		if _, isMax := errors.AsType[*http.MaxBytesError](err); isMax {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "failed reading request body")
+		return
+	}
+
+	status, err := h.pullSync.ImportPlaudToken(raw)
+	if err != nil {
+		if valErr, ok := errors.AsType[*pullsync.PlaudTokenValidationError](err); ok {
+			writeError(w, http.StatusBadRequest, valErr.Error())
+			return
+		}
+		sanitized := pullsync.SanitizeError(err)
+		h.logger.Error("import plaud token failed", "err", sanitized)
+		writeError(w, http.StatusInternalServerError, sanitized)
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
 func decodeHotwordsTermsBody(w http.ResponseWriter, r *http.Request) ([]string, bool) {
 	if r.Body == nil {
 		writeError(w, http.StatusBadRequest, "request body must be a JSON object with a terms array")
@@ -429,7 +515,7 @@ func decodeHotwordsTermsBody(w http.ResponseWriter, r *http.Request) ([]string, 
 	return payload.Terms, true
 }
 
-func validateEmptyDraftActionBody(w http.ResponseWriter, r *http.Request) bool {
+func validateEmptyActionBody(w http.ResponseWriter, r *http.Request) bool {
 	if r.Body == nil {
 		return true
 	}

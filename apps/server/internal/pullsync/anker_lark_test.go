@@ -1880,3 +1880,38 @@ exit 1
 	}
 	t.Logf("PERF 30-MIN STREAMING PULL: bytes=%d (%.1f MiB) elapsed=%v", storedBytes, float64(storedBytes)/(1024*1024), elapsed.Round(time.Millisecond))
 }
+
+func TestCheckAnkerLarkBinary(t *testing.T) {
+	dir := t.TempDir()
+
+	execPath := filepath.Join(dir, "lark-cli")
+	if err := os.WriteFile(execPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write fake executable: %v", err)
+	}
+	okStatus := CheckAnkerLarkBinary(execPath)
+	if !okStatus.Available || okStatus.ResolvedPath == "" || okStatus.Error != "" || okStatus.ConfiguredBin != execPath {
+		t.Fatalf("expected available executable status, got %+v", okStatus)
+	}
+
+	nonExecPath := filepath.Join(dir, "lark-cli-noexec")
+	if err := os.WriteFile(nonExecPath, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatalf("write non-exec file: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		noExecStatus := CheckAnkerLarkBinary(nonExecPath)
+		if noExecStatus.Available || noExecStatus.Error == "" {
+			t.Fatalf("expected non-executable file to fail check, got %+v", noExecStatus)
+		}
+	}
+
+	dirStatus := CheckAnkerLarkBinary(dir)
+	if dirStatus.Available || dirStatus.Error == "" {
+		t.Fatalf("expected directory path to fail check, got %+v", dirStatus)
+	}
+
+	missingPath := filepath.Join(dir, "does-not-exist-lark-cli")
+	missingStatus := CheckAnkerLarkBinary(missingPath)
+	if missingStatus.Available || missingStatus.Error == "" || missingStatus.ConfiguredBin != missingPath {
+		t.Fatalf("expected missing binary to fail check, got %+v", missingStatus)
+	}
+}
