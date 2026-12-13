@@ -20,7 +20,7 @@
 - **单文件存储与低配部署**：使用单文件 SQLite（WAL + FTS5 全文检索 + 进程内向量余弦检索），零外部数据库与中间件，单静态二进制加 Docker 配置即可常驻 1C1G / 2C2G VPS。
 
 ### AI 助手接入与 Web 管理台
-- **开放接口**：内置 **Streamable HTTP MCP**（`POST /mcp`，Bearer Token 鉴权，含记忆检索、统计、草稿查重与热词管理共 11 个工具），以及供外部 AI Agent 加载的 [packages/skill/SKILL.md](packages/skill/SKILL.md)；AI 建议修改纪要、标题或说话人姓名时生成待审草稿，经人确认后再应用。
+- **开放接口**：内置 **Streamable HTTP MCP**（`POST /mcp`，Bearer Token 鉴权，含记忆检索、统计、草稿提议与热词管理共 7 个工具），以及供外部 AI Agent 加载的 [packages/skill/SKILL.md](packages/skill/SKILL.md)；AI 建议修改纪要、标题或说话人姓名时生成待审草稿，经人确认后再应用。
 - **极薄离线管理台**：内嵌纯静态 Web 页面，提供统计看板、原声回听（支持拖拽进度定位）、草稿审阅与手动上传。
 
 ## 当前状态与已知限制

@@ -10,12 +10,12 @@
    - 可插拔 `internal/pullsync` 调度与 `pull_sync_cursors` 游标底座（migration v6，支持外部 ID + SHA-256 双重去重，各适配器拥有独立轮询周期与独立退避状态），已内置 **安克录音豆 `AnkerLarkAdapter`**（`HEARD_ANKER_LARK_ENABLED=true`，调用本地已授权 `lark-cli` + 纯 Go 流式下载与 RFC 3533 Ogg 完整性校验）与 **Plaud V2 纯 Go `PlaudAdapter`**（`HEARD_PLAUD_ENABLED=true`，支持 `get_changes` 游标、`501` 回退 `list_recordings` 与 `0600` 令牌安全托管）
 2. **云端处理流水线与错字治理 (`pipeline`)**：
    - 跨设备时间轴合并（双轨为主轨、单轨为备份轨）、`ffmpeg` 左右声道拆分（兼容 WAV 与双轨 Ogg Opus）
-   - **个人热词表 ASR 引导**：通过 MCP 工具（`list_hotwords` / `add_hotwords` / `delete_hotwords`）或 HTTP API（`GET|POST|DELETE /api/v1/hotwords`）维护人名/专有名词热词，自动透传 OpenAI `prompt` 与 Deepgram `keyterm`
+   - **个人热词表 ASR 引导**：通过 MCP 工具（`manage_hotwords`）或 HTTP API（`GET|POST|DELETE /api/v1/hotwords`）维护人名/专有名词热词，自动透传 OpenAI `prompt` 与 Deepgram `keyterm`
    - **可选 LLM 稀疏词级 Patch 错字校对**：开启 `HEARD_CORRECTION_ENABLED=true` 后，按窗口仅输出词级替换补丁并校验原句匹配，写入 `corrected_text`（永不修改原始 `text`），由 FTS5、切块与纪要消费
    - 语义切块与 Embedding、说话人统计与 LLM 纪要/待审草稿生成
-3. **存储与混合检索 (`db` / `search` / `service`)**：纯 Go SQLite（`modernc.org/sqlite`，零 CGO，当前 schema v6）+ FTS5 中文全文检索 + 进程内余弦语义检索。
+3. **存储与混合检索 (`db` / `search` / `service`)**：纯 Go SQLite（`modernc.org/sqlite`，零 CGO，当前 schema v8）+ FTS5 中文全文检索 + 进程内余弦语义检索。
 4. **Streamable HTTP MCP 与极薄 Web 管理台 (`mcp` / `httpapi` / `web`)**：
-   - **Streamable HTTP MCP**（`POST /mcp`，Bearer Token 鉴权）：提供 11 个记忆检索、统计、草稿查重/提议与热词管理工具，工具契约见 [contracts/mcp-tools.md](../../contracts/mcp-tools.md)
+   - **Streamable HTTP MCP**（`POST /mcp`，Bearer Token 鉴权）：提供 7 个记忆检索、统计、草稿提议与热词管理工具，工具契约见 [contracts/mcp-tools.md](../../contracts/mcp-tools.md)
    - **HTTP API**：`GET /healthz`、`POST /api/v1/ingest/upload`、`GET /api/v1/jobs/{job_id}`、`GET /api/v1/drafts`、`POST /api/v1/drafts/{draft_id}/approve|reject`、`GET|POST|DELETE /api/v1/hotwords`、`GET /api/v1/pullsync/status`、`POST /api/v1/pullsync/{source}/sync`、`POST /api/v1/pullsync/plaud/token`
    - **内嵌 `embed.FS` 极薄 Web UI**（`GET /`，纯离线零外部 CDN）：统计看板、会话与原声回听（HTTP Range 拖拽定位，自动识别浏览器 Ogg Opus 兼容性）、草稿审阅（批准/拒绝）、拖拽手动上传音频。
 
