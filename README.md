@@ -1,6 +1,6 @@
 # heard
 
-`heard` 是一套个人语音记忆系统：电脑端负责无感采集双轨会议音频，轻量 Go 服务端负责云端转写、错字校对、统计分析与混合检索，再通过 MCP、CLI 与 `SKILL.md` 把记忆开放给你的 AI 助手。
+`heard` 是一套个人语音记忆系统：电脑端负责无感采集双轨会议音频，轻量 Go 服务端负责云端转写、错字校对、统计分析与混合检索，再通过 Streamable HTTP MCP 与 `SKILL.md` 把记忆开放给你的 AI 助手，并通过内置 Web 管理台处理人工审阅与上传。
 
 ## 核心功能
 
@@ -12,7 +12,7 @@
 ### 录音豆与外部音频收件箱
 - **统一导入与时间轴合并**：支持 HTTP 上传、网页拖拽上传与 `inbox/` 目录监控（含 `inbox/plaud/`、`inbox/anker/`）；自动从文件名和音频容器元数据还原真实录制时间，将同时段的单轨录音豆音频作为备份轨合并到电脑双轨会话。
 - **安克录音豆自动拉取**：内置 `AnkerLarkAdapter`，通过本机已授权的 `lark-cli` 增量拉取安克录音豆同步到飞书妙记的音频，按文件名时间戳还原录制起点并去重入库。
-- **Plaud V2 自动拉取**：内置纯 Go `PlaudAdapter` 与 `heard plaud` 令牌管理命令，按增量游标拉取原音并安全托管 OAuth 令牌（`0600` 权限）；仅首次桌面登录需运行一次 `npx @plaud-ai/cli@latest login`，服务端零 Node.js 依赖。
+- **Plaud V2 自动拉取**：内置纯 Go `PlaudAdapter`，按增量游标拉取原音并安全托管 OAuth 令牌（`0600` 权限）；仅首次桌面登录需运行一次 `npx @plaud-ai/cli@latest login`，服务端零 Node.js 依赖。
 
 ### 云端转写、错字治理与检索
 - **云端流水线**：对接 OpenAI 兼容或 Deepgram 云端转写与 Embedding/LLM 接口，自动拆轨转写、切块、生成会议纪要与说话人统计。
@@ -20,7 +20,7 @@
 - **单文件存储与低配部署**：使用单文件 SQLite（WAL + FTS5 全文检索 + 进程内向量余弦检索），零外部数据库与中间件，单静态二进制加 Docker 配置即可常驻 1C1G / 2C2G VPS。
 
 ### AI 助手接入与 Web 管理台
-- **开放接口**：内置 MCP 服务（`heard mcp stdio` 与 `POST /mcp` Streamable HTTP）、支持 `--json` 输出的 CLI，以及供外部 AI Agent 加载的 [packages/skill/SKILL.md](packages/skill/SKILL.md)；AI 建议修改纪要、标题或说话人姓名时生成待审草稿，经人确认后再应用。
+- **开放接口**：内置 **Streamable HTTP MCP**（`POST /mcp`，Bearer Token 鉴权，含记忆检索、统计、草稿查重与热词管理共 11 个工具），以及供外部 AI Agent 加载的 [packages/skill/SKILL.md](packages/skill/SKILL.md)；AI 建议修改纪要、标题或说话人姓名时生成待审草稿，经人确认后再应用。
 - **极薄离线管理台**：内嵌纯静态 Web 页面，提供统计看板、原声回听（支持拖拽进度定位）、草稿审阅与手动上传。
 
 ## 当前状态与已知限制
@@ -39,10 +39,11 @@
 ```bash
 cd apps/server
 export HEARD_AUTH_TOKEN="replace-with-strong-secret"
-go run ./cmd/heard serve --listen 127.0.0.1:8080 --data-dir ./data
+go run ./cmd/heard --listen 127.0.0.1:8080 --data-dir ./data
+# 亦兼容旧式启动：go run ./cmd/heard serve --listen 127.0.0.1:8080 --data-dir ./data
 ```
 
-启动后访问 `http://127.0.0.1:8080/`，在顶部填入 `HEARD_AUTH_TOKEN` 即可使用管理台。完整配置项、CLI、MCP、硬件自动同步与 VPS Docker 部署步骤见 [apps/server/README.md](apps/server/README.md)。
+启动后访问 `http://127.0.0.1:8080/`，在顶部填入 `HEARD_AUTH_TOKEN` 即可使用管理台；外部 AI 客户端可直接连接 `POST http://127.0.0.1:8080/mcp`（Bearer Token 鉴权）。完整配置项、HTTP MCP、硬件自动同步与 VPS Docker 部署步骤见 [apps/server/README.md](apps/server/README.md)。
 
 ### 2. 打包并运行桌面端（macOS / Windows）
 
@@ -75,7 +76,7 @@ heard/
 ├── apps/
 │   ├── desktop/              # Rust：macOS / Windows 原生菜单栏/托盘与设置界面（nsh 0.9.0）
 │   ├── recorder/             # Rust：电脑双轨内录器（CLI 与可复用采集库）
-│   ├── server/               # Go：统一收件箱、硬件拉取适配器、云端流水线、SQLite 记忆库、MCP/CLI 与 Web 管理台
+│   ├── server/               # Go：纯服务进程（统一收件箱、硬件拉取适配器、云端流水线、SQLite 记忆库、Streamable HTTP MCP 与 Web 管理台）
 │   └── local-infer/          # 可选扩展：本地无状态 ONNX 声纹推理端（暂未实现）
 ├── contracts/
 │   ├── ingest-meta.schema.json
@@ -92,7 +93,7 @@ heard/
 
 ## 文档导航
 
-- 服务端配置、CLI、MCP、硬件同步与 VPS 部署：[apps/server/README.md](apps/server/README.md)
+- 服务端配置、HTTP MCP、硬件同步与 VPS 部署：[apps/server/README.md](apps/server/README.md)
 - 桌面托盘与设置端打包和开发：[apps/desktop/README.md](apps/desktop/README.md)
 - 命令行内录器权限、Opus 压缩、配置热更新与 `outbox`：[apps/recorder/README.md](apps/recorder/README.md)
 - 系统架构与低配 VPS 性能依据：[docs/architecture.md](docs/architecture.md)

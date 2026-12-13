@@ -1,8 +1,8 @@
 # heard 整体架构方案
 
-> **一句话定位**：**采集端（Rust）只管录音外传，处理中心（Go，纯接云端 API）只管转写/统计/存记忆，AI 接入层（MCP / CLI + Skill + 极薄管理台）只管对外开放能力**——三层彻底解耦，极简轻量化，一台 1C1G / 2C2G 低配云服务器即可常驻运行。
+> **一句话定位**：**采集端（Rust）只管录音外传，处理中心（Go，纯接云端 API）只管转写/统计/存记忆，AI 接入层（Streamable HTTP MCP + Skill + 极薄管理台）只管对外开放能力**——三层彻底解耦，极简轻量化，一台 1C1G / 2C2G 低配云服务器即可常驻运行。
 >
-> **系统现状**：当前代码库已覆盖采集、同步、处理与检索完整主链路：双端 `apps/recorder`（macOS CoreAudio Process Tap + Windows WASAPI Process Loopback/自动降级、AirPods HFP 自愈、黑名单与会议感知、10 秒预录、60 秒切片、无损 WAV / BSD Ogg Opus 编码、`config.json` 热更新、离线 `outbox` 与 Unix Socket / Named Pipe 控录）、跨平台原生桌面托盘与设置壳 `apps/desktop`（`longbridge/nsh` 0.9.0 纯 Rust 单进程内嵌 `heard_recorder`），以及 `apps/server`（统一收件箱、个人热词表 ASR 透传、LLM 稀疏词级 Patch 错字校对、可插拔 `pullsync` 底座、`inbox/plaud` 与 `inbox/anker` 容器时间提取、安克录音豆 `lark-cli` 与纯 Go Plaud V2 拉取适配器、SQLite WAL + FTS5 + 内存余弦混合检索、MCP/CLI、极薄 `embed.FS` 管理台与 VPS Docker 包）。Windows 端与绑定硬件后的 Plaud 真账号尚未在实机/真账号完成端到端验证；可选的本地声纹推理节点 `apps/local-infer` 暂未实现，归档静态加密增强暂缓。
+> **系统现状**：当前代码库已覆盖采集、同步、处理与检索完整主链路：双端 `apps/recorder`（macOS CoreAudio Process Tap + Windows WASAPI Process Loopback/自动降级、AirPods HFP 自愈、黑名单与会议感知、10 秒预录、60 秒切片、无损 WAV / BSD Ogg Opus 编码、`config.json` 热更新、离线 `outbox` 与 Unix Socket / Named Pipe 控录）、跨平台原生桌面托盘与设置壳 `apps/desktop`（`longbridge/nsh` 0.9.0 纯 Rust 单进程内嵌 `heard_recorder`），以及 `apps/server`（纯启停服务进程、统一收件箱、个人热词表 ASR 透传、LLM 稀疏词级 Patch 错字校对、可插拔 `pullsync` 底座、`inbox/plaud` 与 `inbox/anker` 容器时间提取、安克录音豆 `lark-cli` 与纯 Go Plaud V2 拉取适配器、SQLite WAL + FTS5 + 内存余弦混合检索、Streamable HTTP MCP、极薄 `embed.FS` 管理台与 VPS Docker 包）。Windows 端与绑定硬件后的 Plaud 真账号尚未在实机/真账号完成端到端验证；可选的本地声纹推理节点 `apps/local-infer` 暂未实现，归档静态加密增强暂缓。
 
 ---
 
@@ -25,7 +25,7 @@ flowchart LR
     end
 
     subgraph S4["④ AI 接入层与极薄管理台"]
-        Gate["开放能力层（Go 内置）<br>• MCP Server（本机 stdio / 云端 Streamable HTTP）<br>• CLI（--json）+ 轻量 SDK<br>• 极薄 Web 页（embed.FS：看板 / 听原声 / 审草稿）<br>• packages/skill/SKILL.md"]
+        Gate["开放能力层（Go 内置）<br>• Streamable HTTP MCP（POST /mcp，Bearer 鉴权）<br>• HTTP API + 极薄 Web 页（embed.FS：看板 / 听原声 / 审草稿 / 上传）<br>• packages/skill/SKILL.md"]
         AI["外部 AI（Claude / Cursor / Codex / Antigravity / 个人 Agent）"]
     end
 
@@ -60,7 +60,7 @@ flowchart LR
 
 * **HTTPS 上传接口**：`POST /api/v1/ingest/upload`（Bearer Token 鉴权，基于音频 SHA-256 哈希幂等去重，防重复扣云端转写费）。支持电脑内录器直传，也支持手机快捷指令一键分享上传。
 * **同步目录监听**：监控配置的 `inbox/` 目录（可对接 iCloud / Syncthing / WebDAV），支持 `inbox/plaud/`、`inbox/anker/` 子目录自动识别并标为 `offline_bean`，优先提取音频容器 `creation_time` 与文件名时间戳还原真实 `started_at`，处理完成后归档。
-* **可插拔 Pull 同步底座与硬件适配器（`internal/pullsync`）**：提供统一 `SourceAdapter` 契约、`pull_sync_cursors` 游标持久化（CAS 版本防并发覆写）、退避重试与外部 ID + SHA-256 双重去重，内置安克录音豆 `AnkerLarkAdapter`（调用本机 `lark-cli` + 纯 Go 流式拉取）与 Plaud V2 `PlaudAdapter`（纯 Go `net/http` + `heard plaud` CLI 令牌托管），支持并行启用。
+* **可插拔 Pull 同步底座与硬件适配器（`internal/pullsync`）**：提供统一 `SourceAdapter` 契约、`pull_sync_cursors` 游标持久化（CAS 版本防并发覆写）、退避重试与外部 ID + SHA-256 双重去重，内置安克录音豆 `AnkerLarkAdapter`（调用本机 `lark-cli` + 纯 Go 流式拉取）与 Plaud V2 `PlaudAdapter`（纯 Go `net/http` + `0600` 令牌文件托管），支持并行启用。
 
 ### ③ 统一处理与存储中心（`apps/server`，Go 单体二进制 + 纯云端 API）
 
@@ -88,12 +88,11 @@ flowchart TD
 
 ### ④ AI 接入层与极薄管理台（Go 内置 + `packages/skill`）
 
-同一套核心 Service 同时暴露三种接入形态，不重复写业务逻辑：
+同一套核心 Service 统一对外开放，不重复写业务逻辑：
 
-1. **MCP Server**：本机跑时走 **stdio MCP**；部署在 VPS 时走带 Bearer Token 鉴权的 **Streamable HTTP MCP**（详见 [contracts/mcp-tools.md](../contracts/mcp-tools.md)）。
-2. **CLI + 薄 SDK**：`heard` 命令行工具支持 `--json` 输出；如需 TS/Python SDK，只做对 HTTP API / CLI 的薄封装。
-3. **极薄 Web 管理台**（`embed.FS` 编进 Go 二进制）：只干 4 个小事——看统计看板、点播回听原声、点确认/拒绝 AI 生成的纪要与说话人改名草稿、手动拖入外部音频文件。
-4. **标准 `SKILL.md`**：放在 [packages/skill/SKILL.md](../packages/skill/SKILL.md)，教 Agent 先查统计与纪要概览、再按 200~500 字分页拉原文、强制附带来源与时间戳引用、绝不编造。
+1. **Streamable HTTP MCP Server**：服务端统一通过带 Bearer Token 鉴权的 `POST /mcp` 对 AI 暴露记忆检索、统计、草稿查重/提议与热词管理共 11 个工具（详见 [contracts/mcp-tools.md](../contracts/mcp-tools.md)）；服务端自身为纯启停进程，不再提供查询/运维 CLI 或 `stdio` MCP。
+2. **极薄 Web 管理台与 HTTP API**（`embed.FS` 编进 Go 二进制）：承接人类日常操作——看统计看板、点播回听原声、确认/拒绝 AI 生成的纪要与说话人改名草稿、管理热词、手动拖入外部音频文件。
+3. **标准 `SKILL.md`**：放在 [packages/skill/SKILL.md](../packages/skill/SKILL.md)，教 Agent 先查统计与纪要概览、按 200~500 字分页拉原文、提草稿前先查重、发现高频错字时维护热词表、强制附带来源与时间戳引用且绝不编造。
 
 ---
 
@@ -103,7 +102,7 @@ flowchart TD
 |---|---|---|
 | **电脑内录器 (`apps/recorder`, Rust)** | `cidre` (MIT)、`cpal` (Apache-2.0)、`wasapi` (MIT)、`ringbuf` (MIT/Apache-2.0)、`rubato` (MIT)、`opus-pure` (BSD-3-Clause) | 双轨采集封装、进程黑名单、macOS 蓝牙断流 Watchdog & 采样率防护、Windows 通信流自动降级与 Named Pipe IPC、三层进程归户、国内会议进程检测 + 10 秒预录、60 秒切片、独立双轨 Ogg Opus 封存、`config.json` 热更新与断网上传队列 |
 | **桌面托盘与设置壳 (`apps/desktop`, Rust)** | `longbridge/nsh` `=0.9.0`（纯 Rust 模式，零 WebView / 零 QuickJS，MIT/Apache-2.0） | 单进程内嵌 `heard_recorder`、macOS 菜单栏 / Windows 托盘状态呈现、原生配置窗与黑名单编辑、`outbox` 队列刷写、平台权限引导与双端打包脚本 |
-| **服务端与接入层 (`apps/server`, Go)** | 纯 Go SQLite（`modernc.org/sqlite`，BSD/MIT，含 FTS5）、官方 Go MCP SDK（MIT）、系统 `ffmpeg` / `ffprobe`（仅 CLI 进程调用拆声道与时间探测，不静态链接） | HTTP/目录收件箱与哈希幂等、`inbox/plaud` & `inbox/anker` 容器时间提取、可插拔 `pullsync` 底座、跨设备时间轴合并、个人热词表与 LLM 稀疏词级 Patch 错字校对、可插拔云端 ASR/LLM/Embedding Provider 接口、统计聚合、SQLite + 内存余弦混合检索、MCP/CLI/草稿审核流、极薄管理页 |
+| **服务端与接入层 (`apps/server`, Go)** | 纯 Go SQLite（`modernc.org/sqlite`，BSD/MIT，含 FTS5）、官方 Go MCP SDK（MIT）、系统 `ffmpeg` / `ffprobe`（仅 CLI 进程调用拆声道与时间探测，不静态链接） | HTTP/目录收件箱与哈希幂等、`inbox/plaud` & `inbox/anker` 容器时间提取、可插拔 `pullsync` 底座、跨设备时间轴合并、个人热词表与 LLM 稀疏词级 Patch 错字校对、可插拔云端 ASR/LLM/Embedding Provider 接口、统计聚合、SQLite + 内存余弦混合检索、Streamable HTTP MCP、草稿审核流与极薄管理页 |
 | **可选本地推理端 (`apps/local-infer`, Python/ONNX)** | `sherpa-onnx` (Apache-2.0)、`ONNX Runtime` (MIT)、`Silero VAD` (MIT)、`3D-Speaker CAM++ / ERes2Net` (Apache-2.0) | 无状态音频推理节点（Pull 队列客户端、VAD 有效语音过滤、声纹向量提取与质量打分） |
 | **Agent Skill (`packages/skill`)** | Markdown 规范 | `SKILL.md` 工具使用守则与引用规范 |
 

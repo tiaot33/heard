@@ -1,8 +1,8 @@
 # AGENTS.md — heard
 
-`heard` 是一套**个人全场景语音记忆系统**：用极简电脑双轨内录器采集会议声音，经由统一音频收件箱汇聚到轻量 Go 服务端完成云端转写、说话人归类、统计分析与 AI 纪要，最终通过 MCP / CLI / SDK + `SKILL.md` 开放给个人 AI 使用。
+`heard` 是一套**个人全场景语音记忆系统**：用极简电脑双轨内录器采集会议声音，经由统一音频收件箱汇聚到轻量 Go 服务端完成云端转写、说话人归类、统计分析与 AI 纪要，最终通过 Streamable HTTP MCP + `SKILL.md` 开放给个人 AI 使用，并通过内置 Web 管理台承接人工审阅与日常操作。
 
-> **项目现状与交接必读**：本项目从 `/Users/dur/code/airpods-record` 的路线 B 方案独立拆出（不含硬件录音豆研发）。当前仓库已包含完整可运行的核心模块：跨平台双轨采集器 `apps/recorder`（macOS CoreAudio Process Tap + Windows WASAPI Process Loopback/自动降级 + 无损 WAV / BSD Ogg Opus 编码 + `config.json` 热更新）、原生桌面托盘与设置端 `apps/desktop`（`longbridge/nsh` 0.9.0，单进程内嵌 `heard_recorder`）、Go 服务端 `apps/server`（统一收件箱、`inbox/plaud` 与 `inbox/anker` 时间提取、安克录音豆 `lark-cli` 与纯 Go Plaud V2 拉取适配器、个人热词表与 LLM 稀疏词级错字校对、SQLite 混合检索、MCP/CLI 与离线管理台）以及 `packages/skill`。尚未在真实外部硬件环境实测的项为 Windows 真机录制/桌面端验证与已绑定设备的 Plaud 账号实测；可选本地声纹推理端 `apps/local-infer` 暂未实现，归档静态加密增强暂缓。开始修改代码前，请先阅读 [docs/architecture.md](docs/architecture.md)、[docs/background-handoff.md](docs/background-handoff.md) 与 [docs/desktop-gui-adr.md](docs/desktop-gui-adr.md)。
+> **项目现状与交接必读**：本项目从 `/Users/dur/code/airpods-record` 的路线 B 方案独立拆出（不含硬件录音豆研发）。当前仓库已包含完整可运行的核心模块：跨平台双轨采集器 `apps/recorder`（macOS CoreAudio Process Tap + Windows WASAPI Process Loopback/自动降级 + 无损 WAV / BSD Ogg Opus 编码 + `config.json` 热更新）、原生桌面托盘与设置端 `apps/desktop`（`longbridge/nsh` 0.9.0，单进程内嵌 `heard_recorder`）、Go 服务端 `apps/server`（纯启停服务进程、统一收件箱、`inbox/plaud` 与 `inbox/anker` 时间提取、安克录音豆 `lark-cli` 与纯 Go Plaud V2 拉取适配器、个人热词表与 LLM 稀疏词级错字校对、SQLite 混合检索、Streamable HTTP MCP 与离线 Web 管理台）以及 `packages/skill`。尚未在真实外部硬件环境实测的项为 Windows 真机录制/桌面端验证与已绑定设备的 Plaud 账号实测；可选本地声纹推理端 `apps/local-infer` 暂未实现，归档静态加密增强暂缓。开始修改代码前，请先阅读 [docs/architecture.md](docs/architecture.md)、[docs/background-handoff.md](docs/background-handoff.md) 与 [docs/desktop-gui-adr.md](docs/desktop-gui-adr.md)。
 
 ---
 
@@ -13,7 +13,7 @@
    - `apps/recorder` / `apps/desktop` 与 `apps/server` 之间只通过标准契约（`POST /api/v1/ingest/upload` 或本地监控目录 + `contracts/ingest-meta.schema.json`）通信，绝不直接读写服务端数据库。
    - 保持收件箱协议通用：后续任何外部录音豆导出文件、iPhone 语音备忘录、快捷指令上传或自研硬件都走同一个入口。
 2. **服务端纯接云端 API，面向低配 VPS（1C1G / 2C2G）极简部署**：
-   - `apps/server`（Go）编译为单一静态二进制，内置 HTTP 收件箱、目录监听、异步处理流水线、MCP Server（stdio + Streamable HTTP）、CLI 与极薄 Web 管理页（`embed.FS`）。
+   - `apps/server`（Go）编译为单一静态二进制，是纯服务端启停进程（无服务端查询/运维 CLI），内置 HTTP 收件箱、目录监听、异步处理流水线、Streamable HTTP MCP（`POST /mcp`）与极薄 Web 管理页（`embed.FS`）。
    - **不在 VPS 上跑本地 PyTorch / ASR / 声纹推理**：说话人分离、中文转写、向量 Embedding、AI 纪要与说话人姓名推断均调用云端 API；如需跨场声纹等本地模型推理，通过独立无状态的 `apps/local-infer` 外挂接入。
    - **零外部中间件**：使用单文件 **SQLite（WAL 模式）** 存结构化数据 + **FTS5 中文全文索引** + **向量字节块（BLOB）**，语义检索在 Go 进程内按需过滤后做内存余弦计算（个人年量级 3~5 万切片，内存几十 MB、耗时 5~15 ms），不引入 PostgreSQL / Redis / Milvus / Qdrant。
 3. **不篡改原始逐字稿**：
@@ -33,7 +33,7 @@
 - **服务端 & AI 接入层 (`apps/server`)**：**Go**
   - 单文件 SQLite（优先纯 Go `modernc.org/sqlite` 避免跨平台 CGO 负担，确认启用 FTS5）
   - 可选依赖系统 `ffmpeg` 用于立体声拆单声道/轻量转码
-  - MCP Server + CLI + 极薄管理台
+  - Streamable HTTP MCP（`POST /mcp`）+ HTTP API + 极薄 Web 管理台
 - **可选本地算力推理端 (`apps/local-infer`)**：**Python / ONNX Runtime**（`sherpa-onnx` + `Silero VAD` + `3D-Speaker` / `WeSpeaker`，Apache-2.0 / MIT，免 PyTorch，纯无状态推理）
 - **开源许可证红线**：全栈坚持商用友好的 **MIT / Apache-2.0 / BSD**，严禁引入 GPL-3.0 强传染依赖（如 `librepods`、`MagicPodsCore`）或 LGPL 编码器。
 
@@ -69,7 +69,7 @@
 - `contracts/`：前后端与 AI 工具契约（`ingest-meta.schema.json`、`mcp-tools.md`）。
 - `apps/recorder/`：Rust 电脑极简双轨内录器（无头 CLI / `daemon` 与可复用核心库 `heard_recorder`）。
 - `apps/desktop/`：Rust 跨平台（macOS / Windows）原生菜单栏/托盘与配置界面（基于 `nsh` 0.9.0 内嵌 `heard_recorder`）。
-- `apps/server/`：Go 统一收件箱、云端转写/校对/纪要流水线、Pull 同步底座、SQLite 记忆与统计库、MCP/CLI 与极薄 Web 管理台。
+- `apps/server/`：Go 纯服务进程（统一收件箱、云端转写/校对/纪要流水线、Pull 同步底座、SQLite 记忆与统计库、Streamable HTTP MCP 与极薄 Web 管理台）。
 - `apps/local-infer/`：可选本地算力推理端（无状态 ONNX 推理，首期承载跨场声纹特征提取）。
 - `packages/skill/`：供外部 AI Agent 加载的 `SKILL.md`。
 

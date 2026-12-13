@@ -1,24 +1,36 @@
 # MCP 工具契约（`heard`）
 
-以下 8 个记忆与统计工具已由 `apps/server`（Go）统一实现，复用同一套 Service 逻辑并同时支持：
-* **本机部署**：`heard mcp stdio`（`stdio` MCP）
-* **云服务器部署**：`POST /mcp`（`Streamable HTTP` MCP，Bearer Token 鉴权）
-* **CLI 同名能力**：`heard <subcommand> --json`
+以下 **11 个**记忆、统计、草稿与热词工具由 `apps/server`（Go）统一通过 **Streamable HTTP MCP** 暴露：
+
+* **接入端点**：`POST /mcp`（Bearer Token 鉴权，由纯服务进程 `heard` 提供）
+* **职责边界**：服务端不再提供查询/运维 CLI 或 `stdio` MCP，也不通过远程 MCP 暴露基于服务端本地路径的音频导入工具；音频提交统一走 `POST /api/v1/ingest/upload`、Web 管理台拖拽上传（`GET /`）、`inbox/` 目录监控或 `pullsync` 硬件拉取。
 
 ---
 
-## 一、记忆与统计中心工具（`apps/server`）
+## 一、记忆、统计、草稿与热词工具（`apps/server`）
 
-| 工具名 | 用途 | 关键输入参数 | 核心返回字段 |
-|---|---|---|---|
-| `search_memories` | **全文（FTS5）+ 语义（内存余弦）混合检索** | `query`, `from?`, `to?`, `source_type?`, `source_app?`, `speaker?`, `limit?` (默认 10) | 命中的片段列表：含 `session_id`、标题、日期、来源、会议软件、`start_ms` / `end_ms`、说话人、原话片段、相关度分 |
-| `list_sessions` | 按时间、来源、会议软件、标签筛选历史会话列表 | `from?`, `to?`, `source_type?`, `source_app?`, `tag?`, `limit?`, `cursor?` | 会话摘要列表（不含全量逐字稿，省 Token） |
-| `get_session_overview` | 读取单场会议的纪要、结论、待办、参会人与发言统计 | `session_id` | 标题、起止时间、来源、摘要、关键结论、Action Items、说话人列表与各自发言时长/占比、逐字稿总页数 |
-| `get_transcript_page` | 按页（每页约 200~500 字）精确拉取带说话人与时间戳的逐字稿 | `session_id`, `page?` 或 `from_ms?`, `page_size?` | 逐字稿条目数组（`speaker`, `start_ms`, `end_ms`, `text`）及下一页游标 |
-| `get_voice_stats` | 读取结构化统计看板数据 | `period` (`day`/`week`/`month`/`custom`), `from?`, `to?` | 总时长、场次、各渠道/软件占比、本人发言总时长与占比、互动轮次、高频主题、待办新增与完成情况 |
-| `ingest_audio` | 供外部脚本/自动化提交新音频文件进入处理队列（幂等防重） | `file_path` 或上传流 + `meta`（遵循 `ingest-meta.schema.json`） | `job_id`, `session_id`, `deduplicated` (bool), `status` |
-| `get_job_status` | 轮询音频转写、切片、纪要生成进度 | `job_id` | `status` (`queued`/`processing`/`done`/`failed`), `stage`, `error?`, `session_id?` |
-| `propose_edit` | Agent 建议修改会议标题、纪要、待办或补全说话人真实姓名（**绝不直接篡改原始逐字稿**） | `session_id`, `edit_type` (`rename_speaker`/`update_summary`/`update_title`/`update_todos`), `payload`, `reason` | `draft_id`, `diff_preview`, `status: "pending_review"` |
+| 工具名 | 只读 | 用途 | 关键输入参数 | 核心返回字段 |
+|---|---|---|---|---|
+| `search_memories` | 是 | **全文（FTS5）+ 语义（内存余弦）混合检索** | `query`, `from?`, `to?`, `source_type?`, `source_app?`, `speaker?`, `limit?` (默认 10，最大 100) | `results`（含 `session_id`、标题、日期、来源、会议软件、`start_ms` / `end_ms`、说话人、原话片段、相关度分）、`total` |
+| `list_sessions` | 是 | 按时间、来源、会议软件、标签筛选历史会话列表 | `from?`, `to?`, `source_type?`, `source_app?`, `tag?`, `limit?` (默认 20，最大 100), `cursor?` | `sessions`（轻量会话摘要，不含全量逐字稿）、`next_cursor?`、`has_more` |
+| `get_session_overview` | 是 | 读取单场会议的纪要、结论、待办、参会人与发言统计 | `session_id` | 标题、起止时间、来源、摘要、`key_conclusions`、`action_items`、`speakers`（发言时长/占比）、`stats`、`transcript_total_pages`、`pending_drafts_count` |
+| `get_transcript_page` | 是 | 按页（每页 200~500 字）精确拉取带说话人与时间戳的逐字稿 | `session_id`, `page?` 或 `from_ms?`, `page_size?` (默认 350，范围 200~500) | `entries`（`speaker`, `speaker_label`, `start_ms`, `end_ms`, `text`, `raw_text?`）、`page`、`total_pages`、`has_more`、`next_page?`、`next_from_ms?` |
+| `get_voice_stats` | 是 | 读取结构化统计看板数据 | `period` (`day`/`week`/`month`/`custom`), `from?`, `to?` | 总时长、场次、各渠道/软件占比、本人与远端发言时长/占比、总轮次、高频标签、待办总数与完成数 |
+| `get_job_status` | 是 | 轮询音频转写、切片、纪要生成进度 | `job_id` | `job_id`, `session_id`, `status` (`queued`/`processing`/`done`/`failed`), `stage`, `error?` |
+| `propose_edit` | 否 | 建议修改会议标题、纪要、待办或补全说话人真名（**绝不篡改原始逐字稿**） | `session_id`, `edit_type` (`rename_speaker`/`update_summary`/`update_title`/`update_todos`), `payload`, `reason` | `draft_id`, `diff_preview`, `status: "pending_review"` |
+| `list_drafts` | 是 | 列出草稿记录，供 AI 在调用 `propose_edit` 前查重 | `session_id?`, `status?`（默认 `pending_review`，支持 `pending_review`/`approved`/`rejected`/`all`）, `limit?`（默认 20，最大 100） | `drafts`（`draft_id`, `session_id`, `edit_type`, `payload_json`, `diff_preview`, `reason`, `status`, `source`, `created_at`, `reviewed_at?`）、`total` |
+| `list_hotwords` | 是 | 查看个人 ASR 热词表 | 无 | `hotwords`（`term`, `created_at`）、`total` |
+| `add_hotwords` | 否 | 批量添加个人 ASR 热词（自动去首尾空白并去重） | `words`（非空字符串数组） | `added`, `total`, `hotwords` |
+| `delete_hotwords` | 否 | 从个人 ASR 热词表删除指定词条 | `words`（非空字符串数组） | `deleted`, `total`, `hotwords` |
+
+### `propose_edit` `payload` 契约（严格拒绝未知字段）
+
+| `edit_type` | `payload` JSON 结构 | 校验约束 |
+|---|---|---|
+| `rename_speaker` | `{"speaker_label": "spk_1", "display_name": "张三"}` | 两字段必填非空；不可重命名 `[我]`；`speaker_label` 须存在于目标会话 |
+| `update_title` | `{"title": "新标题"}` | `title` 必填非空 |
+| `update_summary` | `{"summary": "摘要正文", "key_conclusions": ["结论1"]}` | `summary` 必填非空；`key_conclusions` 可选（省略则不改动原结论） |
+| `update_todos` | `{"action_items": [{"task": "事项", "owner": "张三", "deadline": "周五", "completed": false}]}` | `action_items` 必填数组且整体替换原列表；每项 `task` 必填非空，`owner`/`deadline`/`completed` 可选 |
 
 ---
 
