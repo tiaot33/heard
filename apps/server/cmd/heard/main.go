@@ -331,18 +331,19 @@ func buildPipelineWorker(cfg config.Config, store *db.Store, emb provider.Embedd
 	}
 
 	return pipeline.NewWorker(pipeline.WorkerConfig{
-		Store:        store,
-		DataDir:      cfg.DataDir,
-		ASR:          asr,
-		Embedding:    emb,
-		LLM:          llm,
-		Corrector:    corrector,
-		ASRLanguage:  cfg.ASRLanguage,
-		FFmpegBin:    cfg.FFmpegBin,
-		Workers:      cfg.PipelineWorkers,
-		LeaseTTL:     cfg.PipelineLeaseTTL,
-		PollInterval: cfg.PipelinePollInterval,
-		Logger:       logger,
+		Store:                     store,
+		DataDir:                   cfg.DataDir,
+		ASR:                       asr,
+		Embedding:                 emb,
+		LLM:                       llm,
+		Corrector:                 corrector,
+		CorrectionMaxWindowTokens: cfg.CorrectionMaxWindowTokens,
+		ASRLanguage:               cfg.ASRLanguage,
+		FFmpegBin:                 cfg.FFmpegBin,
+		Workers:                   cfg.PipelineWorkers,
+		LeaseTTL:                  cfg.PipelineLeaseTTL,
+		PollInterval:              cfg.PipelinePollInterval,
+		Logger:                    logger,
 	})
 }
 

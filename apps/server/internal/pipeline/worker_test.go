@@ -206,11 +206,11 @@ func TestWorkerEndToEndDualTrackAndTranscriptImmutability(t *testing.T) {
 	}
 
 	worker, err := NewWorker(WorkerConfig{
-		Store:   store,
-		DataDir: dataDir,
-		ASR:     asr,
+		Store:     store,
+		DataDir:   dataDir,
+		ASR:       asr,
 		Embedding: emb,
-		LLM:     llm,
+		LLM:       llm,
 	})
 	if err != nil {
 		t.Fatalf("NewWorker: %v", err)
@@ -727,6 +727,7 @@ func TestWorkerCorrectionRetrySkipAndEffectiveDownstream(t *testing.T) {
 		correctCalls    atomic.Int32
 		llmCalls        atomic.Int32
 		gotHotwords     []string
+		gotReq          provider.CorrectTranscriptRequest
 		summarySawFixed bool
 	)
 	rawLine0 := "我们今天参考飞数妙计的交互方案。"
@@ -735,6 +736,10 @@ func TestWorkerCorrectionRetrySkipAndEffectiveDownstream(t *testing.T) {
 	now := time.Date(2026, 12, 12, 11, 0, 0, 0, time.UTC)
 	if _, _, err := store.AddHotwords(ctx, []string{"飞书妙记", "Tauri"}, now); err != nil {
 		t.Fatalf("AddHotwords: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET title = ?, source_app = ?, tags_json = ? WHERE id = ?`,
+		"桌面架构周会", "feishu", `["架构","评审"]`, ing.SessionID); err != nil {
+		t.Fatalf("seed session metadata: %v", err)
 	}
 	worker, err := NewWorker(WorkerConfig{
 		Store:   store,
@@ -748,6 +753,7 @@ func TestWorkerCorrectionRetrySkipAndEffectiveDownstream(t *testing.T) {
 		}},
 		Corrector: fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
 			correctCalls.Add(1)
+			gotReq = req
 			gotHotwords = append([]string(nil), req.Hotwords...)
 			return provider.CorrectTranscriptResult{
 				Edits: []provider.CorrectionEdit{
@@ -784,6 +790,10 @@ func TestWorkerCorrectionRetrySkipAndEffectiveDownstream(t *testing.T) {
 	}
 	if len(gotHotwords) != 2 || gotHotwords[0] != "Tauri" || gotHotwords[1] != "飞书妙记" {
 		t.Fatalf("hotwords passed to corrector = %v", gotHotwords)
+	}
+	if gotReq.SessionTitle != "桌面架构周会" || gotReq.SourceApp != "feishu" || gotReq.SourceType == "" ||
+		len(gotReq.Tags) != 2 || gotReq.Tags[0] != "架构" || len(gotReq.Speakers) != 2 || gotReq.Speakers[0] != "spk_0" || gotReq.Speakers[1] != "spk_1" {
+		t.Fatalf("session metadata not wired to corrector: %+v", gotReq)
 	}
 	assetAfter1, err := store.GetAudioAsset(ctx, ing.AssetID)
 	if err != nil || !assetAfter1.ASRDone || !assetAfter1.CorrectionDone {
@@ -823,29 +833,33 @@ func TestWorkerCorrectionRetrySkipAndEffectiveDownstream(t *testing.T) {
 	}
 }
 
-func TestWorkerCorrectionGracefulWindowDegradationAndBoundedConcurrency(t *testing.T) {
+func TestWorkerCorrectionGracefulWindowDegradationAndSequentialGlossary(t *testing.T) {
 	ctx := t.Context()
 	store, dataDir, ing := setupPipelineTestEnv(t, "mono_mixed", "", nil)
 
-	const totalSegs = 160 // 4 windows of 40
+	const totalSegs = 120
 	asrSegs := make([]provider.ASRSegment, totalSegs)
 	for i := range totalSegs {
 		asrSegs[i] = provider.ASRSegment{
 			StartMs:    int64(i * 1000),
 			EndMs:      int64(i*1000 + 800),
 			Speaker:    "spk_0",
-			Text:       fmt.Sprintf("第%03d句讨论飞数妙计的同步方案。", i),
+			Text:       fmt.Sprintf("第%03d句讨论飞数妙计与太瑞的同步方案细节。", i),
 			Confidence: 0.95,
 		}
 	}
 
 	var (
-		inFlight    atomic.Int32
-		maxInFlight atomic.Int32
+		inFlight        atomic.Int32
+		maxInFlight     atomic.Int32
+		windowFirstSeqs []int
+		glossariesSeen  [][]provider.GlossaryEntry
+		failedSeq       int
 	)
 	worker, err := NewWorker(WorkerConfig{
-		Store:   store,
-		DataDir: dataDir,
+		Store:                     store,
+		DataDir:                   dataDir,
+		CorrectionMaxWindowTokens: 2000,
 		ASR: fakeASR{fn: func(context.Context, provider.ASRRequest) ([]provider.ASRSegment, error) {
 			return asrSegs, nil
 		}},
@@ -858,15 +872,22 @@ func TestWorkerCorrectionGracefulWindowDegradationAndBoundedConcurrency(t *testi
 					break
 				}
 			}
-			time.Sleep(25 * time.Millisecond)
 
+			winIdx := len(windowFirstSeqs)
 			firstSeq := req.Window[0].Seq
-			if firstSeq == 40 {
+			windowFirstSeqs = append(windowFirstSeqs, firstSeq)
+			glossariesSeen = append(glossariesSeen, append([]provider.GlossaryEntry(nil), req.SessionGlossary...))
+
+			if winIdx == 1 {
+				failedSeq = firstSeq
 				return provider.CorrectTranscriptResult{}, errors.New("upstream 502 on window 1")
 			}
 			return provider.CorrectTranscriptResult{
 				Edits: []provider.CorrectionEdit{
 					{Seq: firstSeq, From: "飞数妙计", To: "飞书妙记"},
+					{Seq: firstSeq, From: "太瑞", To: "Tauri"},
+					// Invalid edit must not enter forwarded glossary.
+					{Seq: firstSeq, From: "不存在的词", To: "不会透传"},
 				},
 			}, nil
 		}},
@@ -880,11 +901,30 @@ func TestWorkerCorrectionGracefulWindowDegradationAndBoundedConcurrency(t *testi
 		t.Fatalf("ProcessNext = (%v, %v), want (true, nil) with graceful degradation", processed, err)
 	}
 
-	if peak := maxInFlight.Load(); peak > DefaultCorrectionConcurrency {
-		t.Fatalf("correction concurrency exceeded bound: maxInFlight=%d > %d", peak, DefaultCorrectionConcurrency)
+	if peak := maxInFlight.Load(); peak != 1 {
+		t.Fatalf("correction windows must execute sequentially: maxInFlight=%d, want 1", peak)
 	}
-	if peak := maxInFlight.Load(); peak < 2 {
-		t.Fatalf("expected concurrent window execution, got maxInFlight=%d", peak)
+	if len(windowFirstSeqs) < 3 {
+		t.Fatalf("expected >= 3 sequential windows, got %d (%v)", len(windowFirstSeqs), windowFirstSeqs)
+	}
+	for i := 1; i < len(windowFirstSeqs); i++ {
+		if windowFirstSeqs[i] <= windowFirstSeqs[i-1] {
+			t.Fatalf("windows not strictly chronological: %v", windowFirstSeqs)
+		}
+	}
+	if len(glossariesSeen[0]) != 0 {
+		t.Fatalf("window 0 should start with empty glossary, got %+v", glossariesSeen[0])
+	}
+	wantGlossary := []provider.GlossaryEntry{
+		{From: "飞数妙计", To: "飞书妙记"},
+		{From: "太瑞", To: "Tauri"},
+	}
+	for wIdx := 1; wIdx < len(glossariesSeen); wIdx++ {
+		if len(glossariesSeen[wIdx]) != len(wantGlossary) ||
+			glossariesSeen[wIdx][0] != wantGlossary[0] ||
+			glossariesSeen[wIdx][1] != wantGlossary[1] {
+			t.Fatalf("window %d glossary = %+v, want deduplicated %+v", wIdx, glossariesSeen[wIdx], wantGlossary)
+		}
 	}
 
 	job, err := store.GetJob(ctx, ing.JobID)
@@ -900,17 +940,20 @@ func TestWorkerCorrectionGracefulWindowDegradationAndBoundedConcurrency(t *testi
 	if err != nil || len(segs) != totalSegs {
 		t.Fatalf("ListTranscriptSegments = (%d, %v)", len(segs), err)
 	}
-	for _, seq := range []int{0, 80, 120} {
-		if !strings.Contains(segs[seq].CorrectedText, "飞书妙记") {
+	for idx, seq := range windowFirstSeqs {
+		if idx == 1 {
+			continue
+		}
+		if !strings.Contains(segs[seq].CorrectedText, "飞书妙记") || !strings.Contains(segs[seq].CorrectedText, "Tauri") {
 			t.Errorf("seq %d expected corrected text, got %+v", seq, segs[seq])
 		}
 		if !strings.Contains(segs[seq].Text, "飞数妙计") {
 			t.Errorf("seq %d raw text mutated: %+v", seq, segs[seq])
 		}
 	}
-	// Window 1 (seq 40..79) failed gracefully and must keep raw text without blocking completion.
-	if segs[40].CorrectedText != "" || !strings.Contains(segs[40].EffectiveText(), "飞数妙计") {
-		t.Fatalf("failed window seq 40 should stay uncorrected, got %+v", segs[40])
+	// Window 1 failed gracefully and must keep raw text without blocking completion.
+	if segs[failedSeq].CorrectedText != "" || !strings.Contains(segs[failedSeq].EffectiveText(), "飞数妙计") {
+		t.Fatalf("failed window seq %d should stay uncorrected, got %+v", failedSeq, segs[failedSeq])
 	}
 }
 
@@ -1208,9 +1251,10 @@ func TestWorkerCorrectionDegradedLogRedactsSecretsAndBodies(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
 
 	worker, err := NewWorker(WorkerConfig{
-		Store:   store,
-		DataDir: dataDir,
-		Logger:  logger,
+		Store:                     store,
+		DataDir:                   dataDir,
+		Logger:                    logger,
+		CorrectionMaxWindowTokens: 1100,
 		ASR: fakeASR{fn: func(context.Context, provider.ASRRequest) ([]provider.ASRSegment, error) {
 			return asrSegs, nil
 		}},
@@ -1247,5 +1291,313 @@ func TestWorkerCorrectionDegradedLogRedactsSecretsAndBodies(t *testing.T) {
 		if !strings.Contains(logs, want) {
 			t.Fatalf("expected allowlisted field %s in logs:\n%s", want, logs)
 		}
+	}
+}
+
+func TestWorkerCorrectionStrictTokenBudgetScenarios(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("18_segs_2200_han_at_32000", func(t *testing.T) {
+		store, dataDir, ing := setupPipelineTestEnv(t, "mono_mixed", "", nil)
+		const budget = 32000
+		asrSegs := make([]provider.ASRSegment, 18)
+		body := strings.Repeat("汉", 2190)
+		for i := range asrSegs {
+			asrSegs[i] = provider.ASRSegment{
+				StartMs: int64(i * 1000),
+				EndMs:   int64(i*1000 + 800),
+				Speaker: "spk_0",
+				Text:    fmt.Sprintf("非书%02d%s", i, body),
+			}
+		}
+
+		covered := make(map[int]bool)
+		var calls int
+		worker, err := NewWorker(WorkerConfig{
+			Store:                     store,
+			DataDir:                   dataDir,
+			CorrectionMaxWindowTokens: budget,
+			ASR: fakeASR{fn: func(context.Context, provider.ASRRequest) ([]provider.ASRSegment, error) {
+				return asrSegs, nil
+			}},
+			Corrector: fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+				calls++
+				est := EstimateTokens(provider.CorrectSystemPrompt) + EstimateTokens(provider.BuildCorrectUserPrompt(req))
+				if est > budget {
+					t.Errorf("call %d exceeded budget: est=%d > %d (before=%d body=%d after=%d)",
+						calls, est, budget, len(req.ContextBefore), len(req.Window), len(req.ContextAfter))
+				}
+				var edits []provider.CorrectionEdit
+				for _, line := range req.Window {
+					covered[line.Seq] = true
+					edits = append(edits, provider.CorrectionEdit{Seq: line.Seq, From: "非书", To: "飞书"})
+				}
+				return provider.CorrectTranscriptResult{Edits: edits}, nil
+			}},
+		})
+		if err != nil {
+			t.Fatalf("NewWorker: %v", err)
+		}
+		if processed, err := worker.ProcessNext(ctx); !processed || err != nil {
+			t.Fatalf("ProcessNext = (%v, %v)", processed, err)
+		}
+		if calls < 2 || len(covered) != 18 {
+			t.Fatalf("calls=%d covered=%d, want >=2 calls and 18 covered", calls, len(covered))
+		}
+		segs, err := store.ListTranscriptSegments(ctx, ing.SessionID)
+		if err != nil || len(segs) != 18 {
+			t.Fatalf("ListTranscriptSegments = (%d, %v)", len(segs), err)
+		}
+		if !strings.HasPrefix(segs[0].CorrectedText, "飞书00") {
+			t.Fatalf("expected correction applied on seg 0, got %q", segs[0].CorrectedText[:min(24, len(segs[0].CorrectedText))])
+		}
+	})
+
+	t.Run("12_short_segs_500_hotwords_64_runes_at_32000", func(t *testing.T) {
+		store, dataDir, ing := setupPipelineTestEnv(t, "mono_mixed", "", nil)
+		const budget = 32000
+		now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+		hotwords := make([]string, 500)
+		for i := range hotwords {
+			hotwords[i] = fmt.Sprintf("热词%03d%s", i, strings.Repeat("术", 59))
+		}
+		if _, _, err := store.AddHotwords(ctx, hotwords, now); err != nil {
+			t.Fatalf("AddHotwords: %v", err)
+		}
+
+		asrSegs := make([]provider.ASRSegment, 12)
+		for i := range asrSegs {
+			asrSegs[i] = provider.ASRSegment{
+				StartMs: int64(i * 1000),
+				EndMs:   int64(i*1000 + 800),
+				Speaker: "spk_0",
+				Text:    fmt.Sprintf("第%02d句确认非书接入细节。", i),
+			}
+		}
+
+		covered := make(map[int]bool)
+		var calls int
+		worker, err := NewWorker(WorkerConfig{
+			Store:                     store,
+			DataDir:                   dataDir,
+			CorrectionMaxWindowTokens: budget,
+			ASR: fakeASR{fn: func(context.Context, provider.ASRRequest) ([]provider.ASRSegment, error) {
+				return asrSegs, nil
+			}},
+			Corrector: fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+				calls++
+				est := EstimateTokens(provider.CorrectSystemPrompt) + EstimateTokens(provider.BuildCorrectUserPrompt(req))
+				if est > budget {
+					t.Errorf("call %d exceeded budget: est=%d > %d (hotwords=%d)", calls, est, budget, len(req.Hotwords))
+				}
+				if len(req.Hotwords) == 0 || len(req.Hotwords) >= 500 {
+					t.Errorf("expected trimmed non-empty hotwords (<500), got %d", len(req.Hotwords))
+				}
+				var edits []provider.CorrectionEdit
+				for _, line := range req.Window {
+					covered[line.Seq] = true
+					edits = append(edits, provider.CorrectionEdit{Seq: line.Seq, From: "非书", To: "飞书"})
+				}
+				return provider.CorrectTranscriptResult{Edits: edits}, nil
+			}},
+		})
+		if err != nil {
+			t.Fatalf("NewWorker: %v", err)
+		}
+		if processed, err := worker.ProcessNext(ctx); !processed || err != nil {
+			t.Fatalf("ProcessNext = (%v, %v)", processed, err)
+		}
+		if calls == 0 || len(covered) != 12 {
+			t.Fatalf("calls=%d covered=%d, want >=1 call and 12 covered", calls, len(covered))
+		}
+		segs, err := store.ListTranscriptSegments(ctx, ing.SessionID)
+		if err != nil || len(segs) != 12 || !strings.Contains(segs[11].CorrectedText, "飞书") {
+			t.Fatalf("expected all 12 segments corrected, got len=%d last=%+v err=%v", len(segs), segs[len(segs)-1], err)
+		}
+	})
+
+	t.Run("single_30000_han_segment_skipped_gracefully_at_32000", func(t *testing.T) {
+		store, dataDir, ing := setupPipelineTestEnv(t, "mono_mixed", "", nil)
+		const budget = 32000
+		hugeText := strings.Repeat("汉", 30000)
+
+		var calls int
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+		worker, err := NewWorker(WorkerConfig{
+			Store:                     store,
+			DataDir:                   dataDir,
+			Logger:                    logger,
+			CorrectionMaxWindowTokens: budget,
+			ASR: fakeASR{fn: func(context.Context, provider.ASRRequest) ([]provider.ASRSegment, error) {
+				return []provider.ASRSegment{
+					{StartMs: 0, EndMs: 60000, Speaker: "spk_0", Text: hugeText},
+				}, nil
+			}},
+			Corrector: fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+				calls++
+				est := EstimateTokens(provider.CorrectSystemPrompt) + EstimateTokens(provider.BuildCorrectUserPrompt(req))
+				t.Errorf("oversized single segment should be skipped, but LLM was called with est=%d > %d", est, budget)
+				return provider.CorrectTranscriptResult{}, nil
+			}},
+		})
+		if err != nil {
+			t.Fatalf("NewWorker: %v", err)
+		}
+		if processed, err := worker.ProcessNext(ctx); !processed || err != nil {
+			t.Fatalf("ProcessNext = (%v, %v), want graceful skip", processed, err)
+		}
+		if calls != 0 {
+			t.Fatalf("LLM calls = %d, want 0 for oversized single segment", calls)
+		}
+		if !strings.Contains(logBuf.String(), "exceeds token budget") {
+			t.Fatalf("expected budget skip warning log, got:\n%s", logBuf.String())
+		}
+		segs, err := store.ListTranscriptSegments(ctx, ing.SessionID)
+		if err != nil || len(segs) != 1 || segs[0].Text != hugeText || segs[0].CorrectedText != "" {
+			t.Fatalf("expected original text preserved without mutation, got len=%d correctedLen=%d err=%v", len(segs), len(segs[0].CorrectedText), err)
+		}
+		job, err := store.GetJob(ctx, ing.JobID)
+		if err != nil || job.Status != "done" {
+			t.Fatalf("expected job status=done after graceful skip, got %+v err=%v", job, err)
+		}
+	})
+
+	t.Run("30_segs_300_han_at_4096", func(t *testing.T) {
+		store, dataDir, ing := setupPipelineTestEnv(t, "mono_mixed", "", nil)
+		const budget = 4096
+		asrSegs := make([]provider.ASRSegment, 30)
+		body := strings.Repeat("议", 290)
+		for i := range asrSegs {
+			asrSegs[i] = provider.ASRSegment{
+				StartMs: int64(i * 1000),
+				EndMs:   int64(i*1000 + 800),
+				Speaker: "spk_0",
+				Text:    fmt.Sprintf("非书%02d%s", i, body),
+			}
+		}
+
+		covered := make(map[int]bool)
+		var calls int
+		worker, err := NewWorker(WorkerConfig{
+			Store:                     store,
+			DataDir:                   dataDir,
+			CorrectionMaxWindowTokens: budget,
+			ASR: fakeASR{fn: func(context.Context, provider.ASRRequest) ([]provider.ASRSegment, error) {
+				return asrSegs, nil
+			}},
+			Corrector: fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+				calls++
+				est := EstimateTokens(provider.CorrectSystemPrompt) + EstimateTokens(provider.BuildCorrectUserPrompt(req))
+				if est > budget {
+					t.Errorf("call %d exceeded budget: est=%d > %d (before=%d body=%d after=%d)",
+						calls, est, budget, len(req.ContextBefore), len(req.Window), len(req.ContextAfter))
+				}
+				var edits []provider.CorrectionEdit
+				for _, line := range req.Window {
+					covered[line.Seq] = true
+					edits = append(edits, provider.CorrectionEdit{Seq: line.Seq, From: "非书", To: "飞书"})
+				}
+				return provider.CorrectTranscriptResult{Edits: edits}, nil
+			}},
+		})
+		if err != nil {
+			t.Fatalf("NewWorker: %v", err)
+		}
+		if processed, err := worker.ProcessNext(ctx); !processed || err != nil {
+			t.Fatalf("ProcessNext = (%v, %v)", processed, err)
+		}
+		if calls < 2 || len(covered) != 30 {
+			t.Fatalf("calls=%d covered=%d, want >=2 calls and 30 covered", calls, len(covered))
+		}
+		segs, err := store.ListTranscriptSegments(ctx, ing.SessionID)
+		if err != nil || len(segs) != 30 || !strings.HasPrefix(segs[29].CorrectedText, "飞书29") {
+			t.Fatalf("expected all 30 segments corrected, got len=%d err=%v", len(segs), err)
+		}
+	})
+}
+
+func TestWorkerCorrectionNormalizesAndDeduplicatesGlossaryWhitespace(t *testing.T) {
+	ctx := t.Context()
+	store, dataDir, ing := setupPipelineTestEnv(t, "mono_mixed", "", nil)
+
+	asrSegs := make([]provider.ASRSegment, 40)
+	asrSegs[0] = provider.ASRSegment{StartMs: 0, EndMs: 1000, Speaker: "spk_0", Text: "第一句提到非书的文档同步能力。"}
+	asrSegs[1] = provider.ASRSegment{StartMs: 1000, EndMs: 2000, Speaker: "spk_0", Text: "第二句提到 非书的审批流程设计。"}
+	asrSegs[2] = provider.ASRSegment{StartMs: 2000, EndMs: 3000, Speaker: "spk_0", Text: "第三句提到非书 日历日程提醒功能。"}
+	for i := 3; i < len(asrSegs); i++ {
+		asrSegs[i] = provider.ASRSegment{
+			StartMs: int64(i * 1000),
+			EndMs:   int64(i*1000 + 800),
+			Speaker: "spk_0",
+			Text:    fmt.Sprintf("第%02d段补充会议记录内容用于触发多窗口切分验证术语透传。", i),
+		}
+	}
+
+	var (
+		callIdx        int
+		window2Req     provider.CorrectTranscriptRequest
+		sawWindow2Call bool
+	)
+	worker, err := NewWorker(WorkerConfig{
+		Store:                     store,
+		DataDir:                   dataDir,
+		CorrectionMaxWindowTokens: 1200,
+		ASR: fakeASR{fn: func(context.Context, provider.ASRRequest) ([]provider.ASRSegment, error) {
+			return asrSegs, nil
+		}},
+		Corrector: fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+			callIdx++
+			if callIdx == 1 {
+				return provider.CorrectTranscriptResult{
+					Edits: []provider.CorrectionEdit{
+						{Seq: 0, From: "非书", To: "飞书"},
+						{Seq: 1, From: " 非书", To: " 飞书"},
+						{Seq: 2, From: "非书 ", To: "飞舒 "},
+					},
+				}, nil
+			}
+			if callIdx == 2 {
+				sawWindow2Call = true
+				window2Req = req
+			}
+			return provider.CorrectTranscriptResult{}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	if processed, err := worker.ProcessNext(ctx); !processed || err != nil {
+		t.Fatalf("ProcessNext = (%v, %v)", processed, err)
+	}
+	if !sawWindow2Call {
+		t.Fatalf("expected >= 2 windows to verify glossary forwarding, got %d call(s)", callIdx)
+	}
+
+	// Raw segment edits must still be applied faithfully with their original spacing.
+	segs, err := store.ListTranscriptSegments(ctx, ing.SessionID)
+	if err != nil || len(segs) != len(asrSegs) {
+		t.Fatalf("ListTranscriptSegments = (%d, %v)", len(segs), err)
+	}
+	if segs[0].CorrectedText != "第一句提到飞书的文档同步能力。" ||
+		segs[1].CorrectedText != "第二句提到 飞书的审批流程设计。" ||
+		segs[2].CorrectedText != "第三句提到飞舒 日历日程提醒功能。" {
+		t.Fatalf("unexpected raw segment patch results: [0]=%q [1]=%q [2]=%q",
+			segs[0].CorrectedText, segs[1].CorrectedText, segs[2].CorrectedText)
+	}
+
+	// SessionGlossary must deduplicate by trimmed From and emit only one "非书 -> 飞书".
+	want := []provider.GlossaryEntry{{From: "非书", To: "飞书"}}
+	if len(window2Req.SessionGlossary) != 1 || window2Req.SessionGlossary[0] != want[0] {
+		t.Fatalf("window 2 SessionGlossary = %+v, want %+v", window2Req.SessionGlossary, want)
+	}
+	prompt := provider.BuildCorrectUserPrompt(window2Req)
+	if count := strings.Count(prompt, "- 非书 -> 飞书\n"); count != 1 {
+		t.Fatalf("expected exactly 1 '- 非书 -> 飞书' in window 2 prompt, got %d:\n%s", count, prompt)
+	}
+	if strings.Contains(prompt, "飞舒") {
+		t.Fatalf("window 2 prompt unexpectedly contained conflicting glossary term '飞舒':\n%s", prompt)
 	}
 }

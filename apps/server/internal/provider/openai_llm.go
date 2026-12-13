@@ -28,7 +28,7 @@ const (
 1. 绝不编造逐字稿中未出现的事实、人名或截止时间。
 2. speaker_hints 只推断非 "[我]" 的远端说话人（如 spk_0、spk_1）；只有在对话称呼或自我介绍中能明确对应时才给出，confidence 取值 0~1，无法确定则不要输出。
 3. 严禁修改原话含义。`
-	correctSystemPrompt = `你是一个极度克制的中文与中英混排语音转写错别字校正助手。请严格基于提供的窗口逐字稿，输出一个合法的 JSON 对象（不要输出任何额外说明或 Markdown 代码块），字段结构如下：
+	CorrectSystemPrompt = `你是一个极度克制的中文与中英混排语音转写错别字校正助手。请严格基于提供的窗口逐字稿，输出一个合法的 JSON 对象（不要输出任何额外说明或 Markdown 代码块），字段结构如下：
 {
   "edits": [
     {"seq": 12, "from": "原文中的错别字词组", "to": "修正后的词组"}
@@ -38,8 +38,11 @@ const (
 1. 只输出确定的局部错别字、同音错词、专有名词或热词替换（from -> to）。
 2. 如果当前窗口没有需要纠正的错误，必须返回 {"edits": []}。
 3. 仅允许针对“待校正窗口”中的 seq 输出修改；前文与后文上下文仅供理解语义，严禁修改。
-4. from 必须是对应 seq 原文中精确连续出现的短词组（不要输出整句），to 为对应的修正词组。
-5. 严禁润色口语风格、改写句式、合并或拆分句子，严禁编造事实。`
+4. from 必须是对应 seq 原文中精确连续出现的短词组（优先使用 2~6 字的局部词组，避免单个模糊汉字，不要输出整句），to 为对应的修正词组。
+5. 如提供了会议元信息、个人热词词表或本场前序已确认术语，请结合其保持全场人名、项目名与专有名词拼写一致。
+6. 严禁润色口语风格、改写句式、合并或拆分句子，严禁编造事实。`
+	CorrectContextBeforeHeader = "前文上下文（仅供理解，禁止修改）：\n"
+	CorrectContextAfterHeader  = "\n后文上下文（仅供理解，禁止修改）：\n"
 )
 
 type OpenAICompatLLMConfig struct {
@@ -130,7 +133,7 @@ func (c *OpenAICompatLLM) CorrectTranscript(ctx context.Context, req CorrectTran
 		return CorrectTranscriptResult{}, nil
 	}
 
-	rawJSON, err := c.chatCompletionJSON(ctx, correctSystemPrompt, buildCorrectUserPrompt(req), 0)
+	rawJSON, err := c.chatCompletionJSON(ctx, CorrectSystemPrompt, BuildCorrectUserPrompt(req), 0)
 	if err != nil {
 		return CorrectTranscriptResult{}, err
 	}
@@ -242,39 +245,90 @@ func (c *OpenAICompatLLM) chatCompletionJSON(ctx context.Context, systemPrompt, 
 	return rawJSON, nil
 }
 
-func buildCorrectUserPrompt(req CorrectTranscriptRequest) string {
+func FormatCorrectionLine(line CorrectionLine) string {
+	return fmt.Sprintf("[seq=%d] %s: %s\n", line.Seq, line.Speaker, line.Text)
+}
+
+func BuildCorrectUserPrompt(req CorrectTranscriptRequest) string {
 	var b strings.Builder
-	var hotwords []string
-	for _, hw := range req.Hotwords {
-		if trimmed := strings.TrimSpace(hw); trimmed != "" {
-			hotwords = append(hotwords, trimmed)
+
+	title := strings.TrimSpace(req.SessionTitle)
+	sourceType := strings.TrimSpace(req.SourceType)
+	sourceApp := strings.TrimSpace(req.SourceApp)
+	tags := cleanStringList(req.Tags)
+	speakers := cleanStringList(req.Speakers)
+	if title != "" || sourceType != "" || sourceApp != "" || len(speakers) > 0 || len(tags) > 0 {
+		b.WriteString("会议元信息：\n")
+		if title != "" {
+			fmt.Fprintf(&b, "- 会议标题: %s\n", title)
 		}
+		if sourceType != "" {
+			fmt.Fprintf(&b, "- 来源类型: %s\n", sourceType)
+		}
+		if sourceApp != "" {
+			fmt.Fprintf(&b, "- 会议软件: %s\n", sourceApp)
+		}
+		if len(speakers) > 0 {
+			fmt.Fprintf(&b, "- 说话人标签: %s\n", strings.Join(speakers, ", "))
+		}
+		if len(tags) > 0 {
+			fmt.Fprintf(&b, "- 会议标签: %s\n", strings.Join(tags, ", "))
+		}
+		b.WriteByte('\n')
 	}
-	if len(hotwords) > 0 {
+
+	if hotwords := cleanStringList(req.Hotwords); len(hotwords) > 0 {
 		b.WriteString("个人热词词表（优先参考拼写）：\n")
 		for _, hw := range hotwords {
 			fmt.Fprintf(&b, "- %s\n", hw)
 		}
 		b.WriteByte('\n')
 	}
+
+	var glossary []GlossaryEntry
+	for _, entry := range req.SessionGlossary {
+		from := strings.TrimSpace(entry.From)
+		to := strings.TrimSpace(entry.To)
+		if from != "" && to != "" && from != to {
+			glossary = append(glossary, GlossaryEntry{From: from, To: to})
+		}
+	}
+	if len(glossary) > 0 {
+		b.WriteString("本场前序已确认术语（保持全场拼写一致）：\n")
+		for _, entry := range glossary {
+			fmt.Fprintf(&b, "- %s -> %s\n", entry.From, entry.To)
+		}
+		b.WriteByte('\n')
+	}
+
 	if len(req.ContextBefore) > 0 {
-		b.WriteString("前文上下文（仅供理解，禁止修改）：\n")
+		b.WriteString(CorrectContextBeforeHeader)
 		for _, line := range req.ContextBefore {
-			fmt.Fprintf(&b, "[seq=%d] %s: %s\n", line.Seq, line.Speaker, line.Text)
+			b.WriteString(FormatCorrectionLine(line))
 		}
 		b.WriteByte('\n')
 	}
 	b.WriteString("待校正窗口（仅可针对以下 seq 输出 edits）：\n")
 	for _, line := range req.Window {
-		fmt.Fprintf(&b, "[seq=%d] %s: %s\n", line.Seq, line.Speaker, line.Text)
+		b.WriteString(FormatCorrectionLine(line))
 	}
 	if len(req.ContextAfter) > 0 {
-		b.WriteString("\n后文上下文（仅供理解，禁止修改）：\n")
+		b.WriteString(CorrectContextAfterHeader)
 		for _, line := range req.ContextAfter {
-			fmt.Fprintf(&b, "[seq=%d] %s: %s\n", line.Seq, line.Speaker, line.Text)
+			b.WriteString(FormatCorrectionLine(line))
 		}
 	}
 	return b.String()
+}
+
+func cleanStringList(items []string) []string {
+	var out []string
+	for _, item := range items {
+		if trimmed := strings.TrimSpace(item); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func buildSummarizeUserPrompt(req SummarizeRequest) string {

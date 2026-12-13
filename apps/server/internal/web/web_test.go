@@ -918,3 +918,87 @@ func TestRollingDeadlineResponseWriterRefreshesDeadlineAndUnwraps(t *testing.T) 
 		t.Fatalf("body = %q, want chunk1chunk2", base.Body.String())
 	}
 }
+
+func TestTranscriptCorrectionDiffAPIAndOfflineAssets(t *testing.T) {
+	fx := newTestFixture(t)
+	ctx := t.Context()
+
+	if _, err := fx.store.Writer().ExecContext(ctx, `
+		UPDATE transcript_segments
+		SET corrected_text = '我们先过一下极薄 Web 管理台的飞书妙记设计。'
+		WHERE session_id = 'sess-1' AND seq = 0
+	`); err != nil {
+		t.Fatalf("seed corrected_text: %v", err)
+	}
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fx.ts.URL+"/api/v1/sessions/sess-1/transcript?page=1", nil)
+	req.Header.Set("Authorization", "Bearer "+fx.token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET transcript: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET transcript status = %d, want 200; body=%s", resp.StatusCode, raw)
+	}
+
+	var out service.TranscriptPageOutput
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal transcript: %v", err)
+	}
+	if len(out.Entries) != 2 {
+		t.Fatalf("entries len = %d, want 2", len(out.Entries))
+	}
+	if out.Entries[0].Text != "我们先过一下极薄 Web 管理台的飞书妙记设计。" ||
+		out.Entries[0].RawText != "我们先过一下极薄 Web 管理台的设计。" {
+		t.Fatalf("corrected entry mismatch: %+v", out.Entries[0])
+	}
+	if out.Entries[1].RawText != "" {
+		t.Fatalf("uncorrected entry should omit raw_text, got %q", out.Entries[1].RawText)
+	}
+
+	assetChecks := []struct {
+		path      string
+		mustHave  []string
+		forbidStr []string
+	}{
+		{
+			path:      "/",
+			mustHave:  []string{"transcript-diff-toggle", "显示校对原文"},
+			forbidStr: []string{"http://", "https://"},
+		},
+		{
+			path:      "/assets/app.js",
+			mustHave:  []string{"computeInlineDiffOps", "renderTranscriptDiffBox", "badge-corrected", "已校对", "显示校对原文", "隐藏校对原文", "raw_text"},
+			forbidStr: []string{"innerHTML", "http://", "https://"},
+		},
+		{
+			path:      "/assets/app.css",
+			mustHave:  []string{".badge-corrected", ".transcript-diff-box", ".diff-del", ".diff-ins"},
+			forbidStr: []string{"http://", "https://"},
+		},
+	}
+	for _, tc := range assetChecks {
+		assetResp, err := http.Get(fx.ts.URL + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		bodyBytes, _ := io.ReadAll(assetResp.Body)
+		_ = assetResp.Body.Close()
+		if assetResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", tc.path, assetResp.StatusCode)
+		}
+		body := string(bodyBytes)
+		for _, want := range tc.mustHave {
+			if !strings.Contains(body, want) {
+				t.Fatalf("GET %s missing %q", tc.path, want)
+			}
+		}
+		for _, forbid := range tc.forbidStr {
+			if strings.Contains(body, forbid) {
+				t.Fatalf("GET %s unexpectedly contains forbidden %q", tc.path, forbid)
+			}
+		}
+	}
+}
