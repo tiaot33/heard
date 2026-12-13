@@ -348,6 +348,14 @@ WHEN NEW.edit_type = 'update_todos'
 BEGIN
 	SELECT RAISE(ABORT, 'update_todos drafts are no longer supported');
 END;
+
+CREATE TRIGGER IF NOT EXISTS reject_update_todos_drafts_update
+BEFORE UPDATE ON edit_drafts
+WHEN NEW.edit_type = 'update_todos'
+  AND (OLD.edit_type != 'update_todos' OR (NEW.status = 'pending_review' AND OLD.status != 'pending_review'))
+BEGIN
+	SELECT RAISE(ABORT, 'update_todos drafts are no longer supported');
+END;
 `,
 	},
 }

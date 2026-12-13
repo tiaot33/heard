@@ -611,6 +611,61 @@ func TestProposeEditDuplicatePendingDraftDetectionAndInlineOverview(t *testing.T
 	}); err != nil {
 		t.Fatalf("ProposeEdit after approval should be allowed: %v", err)
 	}
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO edit_drafts (id, session_id, edit_type, payload_json, diff_preview, reason, status, source, created_at)
+		VALUES ('legacy-untrimmed-summary', 's-dup', 'update_summary', '{"summary":"报价","key_conclusions":[" 周五确认 "]}', 'diff', '旧版本草稿', 'pending_review', 'external', '2026-12-12T10:05:00Z')
+	`); err != nil {
+		t.Fatalf("seed legacy untrimmed summary draft: %v", err)
+	}
+	if _, err := svc.ProposeEdit(ctx, ProposeEditInput{
+		SessionID: "s-dup",
+		EditType:  "update_summary",
+		Payload:   map[string]any{"summary": "报价", "key_conclusions": []string{"周五确认"}},
+		Reason:    "重复提议旧版纪要草稿",
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict against legacy untrimmed summary draft, got %v", err)
+	}
+
+	longReason := strings.Repeat("长理由内容", 200)
+	longTitle := strings.Repeat("标题", 200)
+	longDraft, err := svc.ProposeEdit(ctx, ProposeEditInput{
+		SessionID: "s-dup",
+		EditType:  "update_title",
+		Payload:   map[string]any{"title": longTitle},
+		Reason:    longReason,
+	})
+	if err != nil {
+		t.Fatalf("ProposeEdit long draft: %v", err)
+	}
+	ovLong, err := svc.GetSessionOverview(ctx, "s-dup")
+	if err != nil {
+		t.Fatalf("GetSessionOverview long draft: %v", err)
+	}
+	foundLong := false
+	for _, d := range ovLong.PendingDrafts {
+		if d.DraftID == longDraft.DraftID {
+			foundLong = true
+			if len([]rune(d.Reason)) > maxInlinePendingDraftRunes+3 || !strings.HasSuffix(d.Reason, "...") {
+				t.Fatalf("expected truncated inline reason, got len=%d", len([]rune(d.Reason)))
+			}
+			if len([]rune(d.DiffPreview)) > maxInlinePendingDraftRunes+3 || !strings.HasSuffix(d.DiffPreview, "...") {
+				t.Fatalf("expected truncated inline diff_preview, got len=%d", len([]rune(d.DiffPreview)))
+			}
+		}
+	}
+	if !foundLong {
+		t.Fatalf("long draft %q missing from inline pending_drafts", longDraft.DraftID)
+	}
+	fullDrafts, err := svc.ListDrafts(ctx, ListDraftsInput{SessionID: "s-dup", Status: "pending_review"})
+	if err != nil {
+		t.Fatalf("ListDrafts: %v", err)
+	}
+	for _, d := range fullDrafts {
+		if d.DraftID == longDraft.DraftID && d.Reason != longReason {
+			t.Fatalf("ListDrafts truncated full reason: got len=%d want %d", len(d.Reason), len(longReason))
+		}
+	}
 }
 
 func TestGetTranscriptPagePreservesRawTextWhenCorrected(t *testing.T) {

@@ -32,6 +32,7 @@ const (
 	summaryPreviewMaxRunes     = 160
 	maxTopTags                 = 20
 	maxInlinePendingDrafts     = 20
+	maxInlinePendingDraftRunes = 240
 )
 
 var (
@@ -357,37 +358,30 @@ func (s *Service) GetSessionOverview(ctx context.Context, sessionID string) (Ses
 	_, pages := paginateSegments(segs, DefaultTranscriptPageRunes)
 
 	draftRows, err := s.store.Reader().QueryContext(ctx, `
-		SELECT id, edit_type, diff_preview, reason, source, created_at
+		SELECT id, edit_type, diff_preview, reason, source, created_at, COUNT(*) OVER() AS total_count
 		FROM edit_drafts
 		WHERE session_id = ? AND status = 'pending_review'
 		ORDER BY created_at DESC, id DESC
 		LIMIT ?
-	`, sessionID, maxInlinePendingDrafts+1)
+	`, sessionID, maxInlinePendingDrafts)
 	if err != nil {
 		return SessionOverview{}, fmt.Errorf("list pending drafts: %w", err)
 	}
 	defer draftRows.Close()
 
 	pendingDrafts := []PendingDraftSummary{}
+	pendingCount := 0
 	for draftRows.Next() {
 		var d PendingDraftSummary
-		if err := draftRows.Scan(&d.DraftID, &d.EditType, &d.DiffPreview, &d.Reason, &d.Source, &d.CreatedAt); err != nil {
+		if err := draftRows.Scan(&d.DraftID, &d.EditType, &d.DiffPreview, &d.Reason, &d.Source, &d.CreatedAt, &pendingCount); err != nil {
 			return SessionOverview{}, fmt.Errorf("scan pending draft: %w", err)
 		}
+		d.DiffPreview = truncateRunes(strings.TrimSpace(d.DiffPreview), maxInlinePendingDraftRunes)
+		d.Reason = truncateRunes(strings.TrimSpace(d.Reason), maxInlinePendingDraftRunes)
 		pendingDrafts = append(pendingDrafts, d)
 	}
 	if err := draftRows.Err(); err != nil {
 		return SessionOverview{}, fmt.Errorf("iterate pending drafts: %w", err)
-	}
-
-	pendingCount := len(pendingDrafts)
-	if pendingCount > maxInlinePendingDrafts {
-		pendingDrafts = pendingDrafts[:maxInlinePendingDrafts]
-		if err := s.store.Reader().QueryRowContext(ctx, `
-			SELECT COUNT(*) FROM edit_drafts WHERE session_id = ? AND status = 'pending_review'
-		`, sessionID).Scan(&pendingCount); err != nil {
-			return SessionOverview{}, fmt.Errorf("count pending drafts: %w", err)
-		}
 	}
 
 	var sessStats stats.SessionStats
@@ -1500,26 +1494,45 @@ func (s *Service) ProposeEditRawPayload(ctx context.Context, sessionID, editType
 	draftID := uuid.NewV7().String()
 	nowStr := db.FormatTimestamp(s.now())
 
+	canonicalStr := string(canonicalPayload)
 	if err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		var existingID string
-		err := tx.QueryRowContext(ctx, `
-			SELECT id
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, payload_json
 			FROM edit_drafts
-			WHERE session_id = ? AND edit_type = ? AND status = 'pending_review' AND payload_json = ?
-			LIMIT 1
-		`, sessionID, editType, string(canonicalPayload)).Scan(&existingID)
-		if err == nil {
-			return fmt.Errorf("duplicate pending %s draft %q already exists for session %q: %w", editType, existingID, sessionID, ErrConflict)
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+			WHERE session_id = ? AND edit_type = ? AND status = 'pending_review'
+			ORDER BY created_at ASC, id ASC
+		`, sessionID, editType)
+		if err != nil {
 			return fmt.Errorf("check duplicate pending draft: %w", err)
+		}
+		var existingID string
+		for rows.Next() {
+			var id, payloadJSON string
+			if err := rows.Scan(&id, &payloadJSON); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan pending draft for dedup: %w", err)
+			}
+			if payloadJSON == canonicalStr || canonicalizeStoredDraftPayload(editType, payloadJSON) == canonicalStr {
+				existingID = id
+				break
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("iterate pending drafts for dedup: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close pending drafts for dedup: %w", err)
+		}
+		if existingID != "" {
+			return fmt.Errorf("duplicate pending %s draft %q already exists for session %q: %w", editType, existingID, sessionID, ErrConflict)
 		}
 
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO edit_drafts (
 				id, session_id, edit_type, payload_json, diff_preview, reason, status, source, base_snapshot, created_at
 			) VALUES (?, ?, ?, ?, ?, ?, 'pending_review', 'external', ?, ?)
-		`, draftID, sessionID, editType, string(canonicalPayload), diffPreview, reason, string(baseSnapshot), nowStr)
+		`, draftID, sessionID, editType, canonicalStr, diffPreview, reason, string(baseSnapshot), nowStr)
 		if err != nil {
 			return fmt.Errorf("insert edit draft: %w", err)
 		}
@@ -1533,6 +1546,54 @@ func (s *Service) ProposeEditRawPayload(ctx context.Context, sessionID, editType
 		DiffPreview: diffPreview,
 		Status:      "pending_review",
 	}, nil
+}
+
+func canonicalizeStoredDraftPayload(editType, raw string) string {
+	switch editType {
+	case "rename_speaker":
+		var p renameSpeakerPayload
+		if err := json.Unmarshal([]byte(raw), &p); err != nil {
+			return ""
+		}
+		p.SpeakerLabel = strings.TrimSpace(p.SpeakerLabel)
+		p.DisplayName = strings.TrimSpace(p.DisplayName)
+		b, err := json.Marshal(p)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	case "update_title":
+		var p updateTitlePayload
+		if err := json.Unmarshal([]byte(raw), &p); err != nil {
+			return ""
+		}
+		p.Title = strings.TrimSpace(p.Title)
+		b, err := json.Marshal(p)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	case "update_summary":
+		var p updateSummaryPayload
+		if err := json.Unmarshal([]byte(raw), &p); err != nil {
+			return ""
+		}
+		p.Summary = strings.TrimSpace(p.Summary)
+		if p.KeyConclusions != nil {
+			kc := make([]string, len(*p.KeyConclusions))
+			for i, item := range *p.KeyConclusions {
+				kc[i] = strings.TrimSpace(item)
+			}
+			p.KeyConclusions = &kc
+		}
+		b, err := json.Marshal(p)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	default:
+		return ""
+	}
 }
 
 func (s *Service) ListDrafts(ctx context.Context, in ListDraftsInput) ([]EditDraftItem, error) {

@@ -413,4 +413,18 @@ func TestMigrationV8UpgradeFromV7PreservesLegacyDataAndRejectsNewUpdateTodos(t *
 	if !strings.Contains(err.Error(), "update_todos drafts are no longer supported") {
 		t.Fatalf("unexpected trigger error: %v", err)
 	}
+
+	_, err = store.Writer().ExecContext(ctx, `
+		UPDATE edit_drafts SET edit_type = 'update_todos' WHERE id = 'draft-title-pending'
+	`)
+	if err == nil || !strings.Contains(err.Error(), "update_todos drafts are no longer supported") {
+		t.Fatalf("expected SQLite update trigger to reject mutating edit_type to update_todos, got %v", err)
+	}
+
+	_, err = store.Writer().ExecContext(ctx, `
+		UPDATE edit_drafts SET status = 'pending_review' WHERE id = 'draft-todo-pending'
+	`)
+	if err == nil || !strings.Contains(err.Error(), "update_todos drafts are no longer supported") {
+		t.Fatalf("expected SQLite update trigger to reject reopening update_todos draft, got %v", err)
+	}
 }
