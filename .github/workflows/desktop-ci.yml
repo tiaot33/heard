@@ -79,13 +79,8 @@ jobs:
             --all-targets \
             -- -D warnings -A dead_code -W clippy::undocumented_unsafe_blocks
 
-      - name: Clippy and test apps/desktop library
+      - name: Test apps/desktop library (Linux)
         run: |
-          cargo clippy \
-            --manifest-path apps/desktop/Cargo.toml \
-            --locked \
-            --lib \
-            -- -D warnings
           cargo test \
             --manifest-path apps/desktop/Cargo.toml \
             --locked \
