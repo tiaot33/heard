@@ -19,7 +19,7 @@ func TestHotwordsCRUDDeduplicationOrderingAndIdempotency(t *testing.T) {
 
 	var tbl string
 	if err := store.Reader().QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name='hotwords'`).Scan(&tbl); err != nil {
-		t.Fatalf("expected hotwords table from migration v4: %v", err)
+		t.Fatalf("expected hotwords table: %v", err)
 	}
 
 	got, err := store.ListHotwords(ctx)

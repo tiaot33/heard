@@ -11,7 +11,7 @@ import (
 	"uuid"
 )
 
-func TestOpenMigrationsIdempotentAndSchemaComplete(t *testing.T) {
+func TestOpenSchemaIdempotentAndComplete(t *testing.T) {
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "heard.db")
 
@@ -36,8 +36,8 @@ func TestOpenMigrationsIdempotentAndSchemaComplete(t *testing.T) {
 		t.Fatalf("foreign_keys = %d, want 1", fk)
 	}
 
-	if err := Migrate(ctx, store.Writer()); err != nil {
-		t.Fatalf("second Migrate failed: %v", err)
+	if err := InitSchema(ctx, store.Writer()); err != nil {
+		t.Fatalf("second InitSchema failed: %v", err)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)
@@ -49,16 +49,9 @@ func TestOpenMigrationsIdempotentAndSchemaComplete(t *testing.T) {
 	}
 	defer store.Close()
 
-	var migCount int
-	if err := store.Reader().QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&migCount); err != nil {
-		t.Fatalf("count schema_migrations: %v", err)
-	}
-	if migCount != len(migrations) {
-		t.Fatalf("schema_migrations count = %d, want %d", migCount, len(migrations))
-	}
-
 	requiredTables := []string{
 		"sessions",
+		"raw_recordings",
 		"audio_assets",
 		"transcript_segments",
 		"transcript_segments_fts",
@@ -67,6 +60,10 @@ func TestOpenMigrationsIdempotentAndSchemaComplete(t *testing.T) {
 		"speakers",
 		"session_speakers",
 		"edit_drafts",
+		"search_index_state",
+		"hotwords",
+		"pull_sync_cursors",
+		"pull_sync_items",
 	}
 	for _, tbl := range requiredTables {
 		var name string
@@ -79,11 +76,21 @@ func TestOpenMigrationsIdempotentAndSchemaComplete(t *testing.T) {
 	requiredIndexes := []string{
 		"idx_sessions_time",
 		"idx_sessions_client_id",
+		"idx_sessions_kind",
+		"idx_raw_recordings_status",
+		"idx_raw_recordings_external",
 		"idx_audio_assets_session_id",
+		"idx_audio_assets_external",
+		"idx_audio_assets_raw_recording_id",
 		"idx_jobs_status_lease",
+		"idx_jobs_asset_id",
+		"idx_jobs_raw_recording_id",
 		"idx_transcript_segments_session_start",
+		"idx_transcript_segments_session_asset",
 		"idx_semantic_chunks_session_id",
 		"idx_edit_drafts_session_status",
+		"idx_pull_sync_items_session_id",
+		"idx_pull_sync_items_raw_recording_id",
 	}
 	for _, idx := range requiredIndexes {
 		var name string
@@ -91,6 +98,20 @@ func TestOpenMigrationsIdempotentAndSchemaComplete(t *testing.T) {
 		if err != nil {
 			t.Errorf("expected index %q to exist: %v", idx, err)
 		}
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, source_type, started_at, ended_at, created_at, updated_at)
+		VALUES ('sess-check', 'desktop_macos', ?, ?, ?, ?)
+	`, now, now, now, now); err != nil {
+		t.Fatalf("insert session: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO edit_drafts (id, session_id, edit_type, payload_json, status, created_at)
+		VALUES ('draft-bad', 'sess-check', 'update_todos', '{}', 'pending_review', ?)
+	`, now); err == nil {
+		t.Fatal("expected CHECK constraint to reject update_todos edit_type")
 	}
 }
 
@@ -229,7 +250,7 @@ func TestSQLiteWALConcurrentReadWriteStress(t *testing.T) {
 	}
 }
 
-func TestConcurrentColdOpenMigrations(t *testing.T) {
+func TestConcurrentColdOpenInitSchema(t *testing.T) {
 	ctx := t.Context()
 	const (
 		trials       = 20
@@ -263,168 +284,15 @@ func TestConcurrentColdOpenMigrations(t *testing.T) {
 			}
 		}
 
-		var migCount int
-		if err := stores[0].Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migCount); err != nil {
-			t.Fatalf("trial %d count schema_migrations: %v", trial, err)
+		var stateCount int
+		if err := stores[0].Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM search_index_state`).Scan(&stateCount); err != nil {
+			t.Fatalf("trial %d count search_index_state: %v", trial, err)
 		}
 		for _, s := range stores {
 			_ = s.Close()
 		}
-		if migCount != len(migrations) {
-			t.Fatalf("trial %d schema_migrations count = %d, want %d", trial, migCount, len(migrations))
+		if stateCount != 1 {
+			t.Fatalf("trial %d search_index_state count = %d, want 1", trial, stateCount)
 		}
-	}
-}
-
-func TestMigrationV8UpgradeFromV7PreservesLegacyDataAndRejectsNewUpdateTodos(t *testing.T) {
-	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "legacy-v7.db")
-
-	rawDB, err := sql.Open("sqlite", buildDSN(dbPath, true))
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	if err := configureWriter(ctx, rawDB); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("configureWriter: %v", err)
-	}
-
-	if _, err := rawDB.ExecContext(ctx, `
-		CREATE TABLE IF NOT EXISTS schema_migrations (
-			version INTEGER PRIMARY KEY,
-			name TEXT NOT NULL,
-			applied_at TEXT NOT NULL
-		)
-	`); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("create schema_migrations: %v", err)
-	}
-
-	now := "2026-12-10T10:00:00Z"
-	for _, m := range migrations {
-		if m.version >= 8 {
-			continue
-		}
-		if _, err := rawDB.ExecContext(ctx, m.sql); err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("apply v%d (%s): %v", m.version, m.name, err)
-		}
-		if _, err := rawDB.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)`, m.version, m.name, now); err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("record v%d: %v", m.version, err)
-		}
-	}
-
-	legacyActionItems := `[{"task":"旧待办事项","owner":"张三","deadline":"周五","completed":false}]`
-	if _, err := rawDB.ExecContext(ctx, `
-		INSERT INTO sessions (
-			id, title, source_type, source_app, started_at, ended_at, duration_ms,
-			status, summary, key_conclusions_json, action_items_json, tags_json, created_at, updated_at
-		) VALUES (?, ?, 'desktop_macos', 'Feishu', ?, ?, 1800000, 'done', '旧会议纪要', '["结论一"]', ?, '["周会"]', ?, ?)
-	`, "sess-legacy", "旧会议", now, now, legacyActionItems, now, now); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("insert legacy session: %v", err)
-	}
-
-	if _, err := rawDB.ExecContext(ctx, `
-		INSERT INTO edit_drafts (id, session_id, edit_type, payload_json, diff_preview, reason, status, source, created_at, reviewed_at)
-		VALUES
-			('draft-todo-pending', 'sess-legacy', 'update_todos', '{"action_items":[{"task":"待审待办"}]}', 'diff', 'agent', 'pending_review', 'external', ?, NULL),
-			('draft-todo-approved', 'sess-legacy', 'update_todos', '{"action_items":[{"task":"已通过待办"}]}', 'diff', 'agent', 'approved', 'external', ?, '2026-12-10T11:00:00Z'),
-			('draft-title-pending', 'sess-legacy', 'update_title', '{"title":"新标题"}', 'diff', 'agent', 'pending_review', 'external', ?, NULL)
-	`, now, now, now); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("insert legacy drafts: %v", err)
-	}
-	if err := rawDB.Close(); err != nil {
-		t.Fatalf("close v7 db: %v", err)
-	}
-
-	store, err := Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("Open (upgrade v7->v8) failed: %v", err)
-	}
-	defer store.Close()
-
-	var v8Name string
-	if err := store.Reader().QueryRowContext(ctx, `SELECT name FROM schema_migrations WHERE version = 8`).Scan(&v8Name); err != nil {
-		t.Fatalf("query migration v8: %v", err)
-	}
-	if v8Name != "retire_update_todos_drafts" {
-		t.Fatalf("v8 migration name = %q, want retire_update_todos_drafts", v8Name)
-	}
-
-	sess, err := store.GetSession(ctx, "sess-legacy")
-	if err != nil {
-		t.Fatalf("GetSession after upgrade: %v", err)
-	}
-	if sess.Title != "旧会议" || sess.Summary != "旧会议纪要" {
-		t.Fatalf("unexpected upgraded session: %+v", sess)
-	}
-
-	var storedActionItems string
-	if err := store.Reader().QueryRowContext(ctx, `SELECT action_items_json FROM sessions WHERE id = 'sess-legacy'`).Scan(&storedActionItems); err != nil {
-		t.Fatalf("query preserved action_items_json: %v", err)
-	}
-	if storedActionItems != legacyActionItems {
-		t.Fatalf("action_items_json = %q, want %q", storedActionItems, legacyActionItems)
-	}
-
-	var (
-		pendingStatus     string
-		pendingReviewedAt sql.NullString
-	)
-	if err := store.Reader().QueryRowContext(ctx, `SELECT status, reviewed_at FROM edit_drafts WHERE id = 'draft-todo-pending'`).Scan(&pendingStatus, &pendingReviewedAt); err != nil {
-		t.Fatalf("query legacy pending update_todos draft: %v", err)
-	}
-	if pendingStatus != "rejected" || !pendingReviewedAt.Valid || strings.TrimSpace(pendingReviewedAt.String) == "" {
-		t.Fatalf("legacy pending update_todos draft = (status=%q, reviewed_at=%+v), want rejected with reviewed_at", pendingStatus, pendingReviewedAt)
-	}
-
-	var (
-		approvedStatus     string
-		approvedReviewedAt sql.NullString
-	)
-	if err := store.Reader().QueryRowContext(ctx, `SELECT status, reviewed_at FROM edit_drafts WHERE id = 'draft-todo-approved'`).Scan(&approvedStatus, &approvedReviewedAt); err != nil {
-		t.Fatalf("query legacy approved update_todos draft: %v", err)
-	}
-	if approvedStatus != "approved" || !approvedReviewedAt.Valid || approvedReviewedAt.String != "2026-12-10T11:00:00Z" {
-		t.Fatalf("legacy approved update_todos draft = (status=%q, reviewed_at=%+v), want preserved approved", approvedStatus, approvedReviewedAt)
-	}
-
-	var (
-		titleStatus     string
-		titleReviewedAt sql.NullString
-	)
-	if err := store.Reader().QueryRowContext(ctx, `SELECT status, reviewed_at FROM edit_drafts WHERE id = 'draft-title-pending'`).Scan(&titleStatus, &titleReviewedAt); err != nil {
-		t.Fatalf("query legacy pending update_title draft: %v", err)
-	}
-	if titleStatus != "pending_review" || titleReviewedAt.Valid {
-		t.Fatalf("legacy pending update_title draft = (status=%q, reviewed_at=%+v), want untouched pending_review", titleStatus, titleReviewedAt)
-	}
-
-	_, err = store.Writer().ExecContext(ctx, `
-		INSERT INTO edit_drafts (id, session_id, edit_type, payload_json, diff_preview, reason, status, source, created_at)
-		VALUES ('draft-todo-new', 'sess-legacy', 'update_todos', '{"action_items":[]}', 'diff', 'agent', 'pending_review', 'external', ?)
-	`, now)
-	if err == nil {
-		t.Fatal("expected SQLite trigger to reject inserting new update_todos draft")
-	}
-	if !strings.Contains(err.Error(), "update_todos drafts are no longer supported") {
-		t.Fatalf("unexpected trigger error: %v", err)
-	}
-
-	_, err = store.Writer().ExecContext(ctx, `
-		UPDATE edit_drafts SET edit_type = 'update_todos' WHERE id = 'draft-title-pending'
-	`)
-	if err == nil || !strings.Contains(err.Error(), "update_todos drafts are no longer supported") {
-		t.Fatalf("expected SQLite update trigger to reject mutating edit_type to update_todos, got %v", err)
-	}
-
-	_, err = store.Writer().ExecContext(ctx, `
-		UPDATE edit_drafts SET status = 'pending_review' WHERE id = 'draft-todo-pending'
-	`)
-	if err == nil || !strings.Contains(err.Error(), "update_todos drafts are no longer supported") {
-		t.Fatalf("expected SQLite update trigger to reject reopening update_todos draft, got %v", err)
 	}
 }

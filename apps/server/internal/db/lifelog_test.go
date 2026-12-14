@@ -7,91 +7,15 @@ import (
 	"time"
 )
 
-func TestMigrationV9UpgradeFromV8PreservesDataAndEnforcesJobChecks(t *testing.T) {
+func TestJobsCheckConstraints(t *testing.T) {
 	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "legacy-v8.db")
-
-	rawDB, err := sql.Open("sqlite", buildDSN(dbPath, true))
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "jobs-check.db"))
 	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	if err := configureWriter(ctx, rawDB); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("configureWriter: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `
-		CREATE TABLE IF NOT EXISTS schema_migrations (
-			version INTEGER PRIMARY KEY,
-			name TEXT NOT NULL,
-			applied_at TEXT NOT NULL
-		)
-	`); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("create schema_migrations: %v", err)
-	}
-
-	now := "2026-12-12T08:00:00Z"
-	for _, m := range migrations {
-		if m.version >= 9 {
-			continue
-		}
-		if _, err := rawDB.ExecContext(ctx, m.sql); err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("apply v%d: %v", m.version, err)
-		}
-		if _, err := rawDB.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)`, m.version, m.name, now); err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("record v%d: %v", m.version, err)
-		}
-	}
-
-	if _, err := rawDB.ExecContext(ctx, `
-		INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
-		VALUES ('sess-v8', 'V8 Meeting', 'desktop_macos', ?, ?, 60000, 'queued', ?, ?)
-	`, now, now, now, now); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("seed v8 session: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `
-		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
-		VALUES ('asset-v8', 'sess-v8', 'primary', 'desktop_macos', 'dual_me_remote', 'wav', ?, ?, 60000, 'sha-v8', 128, 'archive/2026/12/v8.wav', '{}', ?)
-	`, now, now, now); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("seed v8 asset: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `
-		INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, created_at, updated_at)
-		VALUES ('job-v8', 'sess-v8', 'asset-v8', 'transcribe', 'queued', 'ingested', 0, 3, ?, ?)
-	`, now, now); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("seed v8 job: %v", err)
-	}
-	if err := rawDB.Close(); err != nil {
-		t.Fatalf("close v8 db: %v", err)
-	}
-
-	store, err := Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("Open (v8 -> v9): %v", err)
+		t.Fatalf("Open: %v", err)
 	}
 	defer store.Close()
 
-	sess, err := store.GetSession(ctx, "sess-v8")
-	if err != nil {
-		t.Fatalf("GetSession: %v", err)
-	}
-	if sess.Kind != SessionKindMeeting {
-		t.Fatalf("upgraded session kind = %q, want %q", sess.Kind, SessionKindMeeting)
-	}
-
-	job, err := store.GetJob(ctx, "job-v8")
-	if err != nil {
-		t.Fatalf("GetJob: %v", err)
-	}
-	if job.SessionID != "sess-v8" || job.AssetID != "asset-v8" || job.JobType != "transcribe" || job.RawRecordingID != "" {
-		t.Fatalf("upgraded job mismatch: %+v", job)
-	}
-
+	now := "2026-12-12T08:00:00Z"
 	if _, err := store.Writer().ExecContext(ctx, `
 		INSERT INTO jobs (id, session_id, asset_id, raw_recording_id, job_type, status, stage, created_at, updated_at)
 		VALUES ('bad-slice', NULL, NULL, NULL, 'slice', 'queued', 'ingested', ?, ?)

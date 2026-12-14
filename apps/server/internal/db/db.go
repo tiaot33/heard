@@ -47,9 +47,9 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, err
 	}
 
-	if err := Migrate(ctx, writer); err != nil {
+	if err := InitSchema(ctx, writer); err != nil {
 		_ = writer.Close()
-		return nil, fmt.Errorf("apply migrations: %w", err)
+		return nil, fmt.Errorf("initialize schema: %w", err)
 	}
 
 	readerDSN := buildDSN(absPath, false)

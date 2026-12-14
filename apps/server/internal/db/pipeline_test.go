@@ -166,18 +166,13 @@ func TestLeaseFencingWithoutContenderABAAndSubMillisecondPrecision(t *testing.T)
 	}
 }
 
-func TestMigrationV5CorrectionTwoLayerAndFTS5Sync(t *testing.T) {
+func TestCorrectionTwoLayerAndFTS5Sync(t *testing.T) {
 	ctx := t.Context()
-	store, err := Open(ctx, filepath.Join(t.TempDir(), "v5.db"))
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "correction.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	defer store.Close()
-
-	var v5Count int
-	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 5`).Scan(&v5Count); err != nil || v5Count != 1 {
-		t.Fatalf("schema_migrations v5 count = %d, err = %v", v5Count, err)
-	}
 
 	sessID, assetID, jobID := seedTestJob(t, store, 3)
 	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
@@ -282,49 +277,26 @@ func TestMigrationV5CorrectionTwoLayerAndFTS5Sync(t *testing.T) {
 	}
 }
 
-func TestMigrationV5FTS5ViewIntegrityRebuildAndUpgrade(t *testing.T) {
+func TestFTS5ViewIntegrityAndRebuild(t *testing.T) {
 	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "upgrade-v5.db")
-
-	// Build a pre-v5 database (v1..v4 only) containing a raw typo row, then run full Migrate -> v5.
-	rawDB, err := sql.Open("sqlite", dbPath)
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "fts-integrity.db"))
 	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
+		t.Fatalf("Open: %v", err)
 	}
-	t.Cleanup(func() { _ = rawDB.Close() })
-	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`); err != nil {
-		t.Fatalf("create schema_migrations: %v", err)
-	}
-	for _, m := range migrations {
-		if m.version >= 5 {
-			continue
-		}
-		if _, err := rawDB.ExecContext(ctx, m.sql); err != nil {
-			t.Fatalf("apply v%d: %v", m.version, err)
-		}
-		if _, err := rawDB.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, '2026-12-01T00:00:00Z')`, m.version, m.name); err != nil {
-			t.Fatalf("record v%d: %v", m.version, err)
-		}
-	}
-	if _, err := rawDB.ExecContext(ctx, `
+	defer store.Close()
+
+	if _, err := store.Writer().ExecContext(ctx, `
 		INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
 		VALUES ('s-up', '', 'desktop_macos', '2026-12-01T10:00:00Z', '2026-12-01T10:05:00Z', 300000, 'done', '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z')
 	`); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
-	if _, err := rawDB.ExecContext(ctx, `
+	if _, err := store.Writer().ExecContext(ctx, `
 		INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
 		VALUES ('s-up', 0, '[我]', 'left', 0, 3000, '今天演示飞数妙计同步。', 0.95, '2026-12-01T10:00:00Z')
 	`); err != nil {
-		t.Fatalf("seed pre-v5 segment: %v", err)
+		t.Fatalf("seed segment: %v", err)
 	}
-	_ = rawDB.Close()
-
-	store, err := Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("Open (upgrade to v5): %v", err)
-	}
-	defer store.Close()
 
 	countFTS := func(q string) int {
 		t.Helper()

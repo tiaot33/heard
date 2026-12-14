@@ -84,10 +84,10 @@ func newTestFixture(t *testing.T) *testFixture {
 	oHash := sha256.Sum256([]byte("OTHER-SESSION-AUDIO"))
 
 	if _, err := store.Writer().ExecContext(ctx, `
-		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, primary_asset_id, status, summary, key_conclusions_json, action_items_json, tags_json, created_at, updated_at)
+		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, primary_asset_id, status, summary, key_conclusions_json, tags_json, created_at, updated_at)
 		VALUES
-			('sess-1', '架构评审', 'desktop_macos', 'feishu', ?, ?, 3600000, 'asset-primary', 'done', '讨论极薄 Web 管理台方案。', '["采用 embed.FS"]', '[{"task":"实现 Range 回听","owner":"我","completed":false}]', '["架构","web"]', ?, ?),
-			('sess-2', '客户沟通', 'phone_memo', '', ?, ?, 1800000, 'asset-other', 'done', '另一场会议。', '[]', '[]', '["客户"]', ?, ?)
+			('sess-1', '架构评审', 'desktop_macos', 'feishu', ?, ?, 3600000, 'asset-primary', 'done', '讨论极薄 Web 管理台方案。', '["采用 embed.FS"]', '["架构","web"]', ?, ?),
+			('sess-2', '客户沟通', 'phone_memo', '', ?, ?, 1800000, 'asset-other', 'done', '另一场会议。', '[]', '["客户"]', ?, ?)
 	`, st, et, et, et, st, et, et, et); err != nil {
 		t.Fatalf("seed sessions: %v", err)
 	}
@@ -574,8 +574,8 @@ func TestMultiChunkAudioAssetsOrderingAndChunkIndex(t *testing.T) {
 	c3 := base.Add(180 * time.Second).Format(time.RFC3339)
 
 	if _, err := fx.store.Writer().ExecContext(ctx, `
-		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, primary_asset_id, status, summary, key_conclusions_json, action_items_json, tags_json, created_at, updated_at)
-		VALUES ('sess-multi', '长会议切片测试', 'desktop_macos', 'feishu', ?, ?, 180000, 'mc-p0', 'done', '', '[]', '[]', '[]', ?, ?)
+		INSERT INTO sessions (id, title, source_type, source_app, started_at, ended_at, duration_ms, primary_asset_id, status, summary, key_conclusions_json, tags_json, created_at, updated_at)
+		VALUES ('sess-multi', '长会议切片测试', 'desktop_macos', 'feishu', ?, ?, 180000, 'mc-p0', 'done', '', '[]', '[]', ?, ?)
 	`, c0, c3, c3, c3); err != nil {
 		t.Fatalf("insert multi-chunk session: %v", err)
 	}

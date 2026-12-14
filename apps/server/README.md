@@ -7,7 +7,7 @@
 1. **统一收件箱与可插拔拉取底座 (`ingest` / `pullsync`)**：
    - `POST /api/v1/ingest/upload`（Bearer Token 鉴权 + SHA-256 幂等去重 + `ingest-meta.schema.json` 严格校验）
    - `inbox/` 目录监听：支持 `inbox/plaud/`、`inbox/anker/` 子目录自动标为 `offline_bean`，并优先从音频容器 `creation_time` 与文件名提取真实录制时间 `started_at`
-   - 可插拔 `internal/pullsync` 调度与 `pull_sync_cursors` 游标底座（migration v6，支持外部 ID + SHA-256 双重去重，各适配器拥有独立轮询周期与独立退避状态），已内置 **安克录音豆 `AnkerLarkAdapter`**（`HEARD_ANKER_LARK_ENABLED=true`，调用本地已授权 `lark-cli` + 纯 Go 流式下载与 RFC 3533 Ogg 完整性校验）与 **Plaud V2 纯 Go `PlaudAdapter`**（`HEARD_PLAUD_ENABLED=true`，支持 `get_changes` 游标、`501` 回退 `list_recordings` 与 `0600` 令牌安全托管）
+   - 可插拔 `internal/pullsync` 调度与 `pull_sync_cursors` 游标底座（支持外部 ID + SHA-256 双重去重，各适配器拥有独立轮询周期与独立退避状态），已内置 **安克录音豆 `AnkerLarkAdapter`**（`HEARD_ANKER_LARK_ENABLED=true`，调用本地已授权 `lark-cli` + 纯 Go 流式下载与 RFC 3533 Ogg 完整性校验）与 **Plaud V2 纯 Go `PlaudAdapter`**（`HEARD_PLAUD_ENABLED=true`，支持 `get_changes` 游标、`501` 回退 `list_recordings` 与 `0600` 令牌安全托管）
 2. **云端处理流水线、长录音切分与错字治理 (`pipeline` / `vad`)**：
    - **长单轨录音解耦与可插拔 VAD 切分**：针对 8~24 小时全天连续单轨录音，将原始录音档案（`raw_recordings`）与逻辑片段会话（`sessions`）解耦，由异步 `slice` 任务切分为独立片段。支持按需调用轻量本地 Silero VAD CLI（`--threads 1`，空闲零常驻内存）并在未配置时自动降级到 `ffmpeg` 带通滤波 + `silencedetect`；自动裁剪片段内部长静音并将转写时间戳精确映射回原录音真实壁钟时间，磁盘零音频副本复制。
    - **跨设备时间窗口减法去重**：同一时段同时存在电脑双轨与外部单轨录音时，仅对重合区间挂载为备份轨并跳过重复 ASR，未覆盖/溢出区间独立转写，避免跨多场会话的无界传递合并。

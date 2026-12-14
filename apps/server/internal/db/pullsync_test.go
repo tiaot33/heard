@@ -1,101 +1,11 @@
 package db
 
 import (
-	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
 	"time"
 )
-
-func TestMigrationV6UpgradeFromV5PreservesExistingRows(t *testing.T) {
-	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "upgrade-v6.db")
-
-	rawDB, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = rawDB.Close() })
-
-	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`); err != nil {
-		t.Fatalf("create schema_migrations: %v", err)
-	}
-	for _, m := range migrations {
-		if m.version >= 6 {
-			continue
-		}
-		if _, err := rawDB.ExecContext(ctx, m.sql); err != nil {
-			t.Fatalf("apply v%d: %v", m.version, err)
-		}
-		if _, err := rawDB.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, '2026-12-01T00:00:00Z')`, m.version, m.name); err != nil {
-			t.Fatalf("record v%d: %v", m.version, err)
-		}
-	}
-
-	if _, err := rawDB.ExecContext(ctx, `
-		INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
-		VALUES ('s-v5', 'Existing Meeting', 'desktop_macos', '2026-12-01T10:00:00Z', '2026-12-01T10:05:00Z', 300000, 'done', '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z')
-	`); err != nil {
-		t.Fatalf("seed v5 session: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `
-		INSERT INTO audio_assets (
-			id, session_id, role, source_type, channel_layout, sample_rate_hz, codec,
-			started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at
-		) VALUES (
-			'a-v5', 's-v5', 'primary', 'desktop_macos', 'dual_me_remote', 16000, 'wav',
-			'2026-12-01T10:00:00Z', '2026-12-01T10:05:00Z', 300000,
-			'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-			1024, 'archive/2026/12/a.wav', '{}', '2026-12-01T10:00:00Z'
-		)
-	`); err != nil {
-		t.Fatalf("seed v5 asset: %v", err)
-	}
-	_ = rawDB.Close()
-
-	store, err := Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("Open (upgrade v5 -> v6): %v", err)
-	}
-	defer store.Close()
-
-	var v6Count int
-	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 6`).Scan(&v6Count); err != nil || v6Count != 1 {
-		t.Fatalf("v6 schema_migrations count = %d, err = %v", v6Count, err)
-	}
-
-	var extSource, extID string
-	if err := store.Reader().QueryRowContext(ctx, `SELECT external_source, external_id FROM audio_assets WHERE id = 'a-v5'`).Scan(&extSource, &extID); err != nil {
-		t.Fatalf("query upgraded audio_asset external columns: %v", err)
-	}
-	if extSource != "" || extID != "" {
-		t.Fatalf("upgraded audio_asset external cols = (%q, %q), want empty defaults", extSource, extID)
-	}
-
-	var tsTrusted int
-	if err := store.Reader().QueryRowContext(ctx, `SELECT timestamp_trusted FROM sessions WHERE id = 's-v5'`).Scan(&tsTrusted); err != nil {
-		t.Fatalf("query upgraded session timestamp_trusted: %v", err)
-	}
-	if tsTrusted != 1 {
-		t.Fatalf("upgraded session timestamp_trusted = %d, want 1", tsTrusted)
-	}
-
-	for _, tbl := range []string{"pull_sync_cursors", "pull_sync_items"} {
-		var name string
-		if err := store.Reader().QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&name); err != nil {
-			t.Fatalf("expected table %q after v6 migration: %v", tbl, err)
-		}
-	}
-	var idxName string
-	if err := store.Reader().QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='index' AND name='idx_audio_assets_external'`).Scan(&idxName); err != nil {
-		t.Fatalf("expected idx_audio_assets_external after v6 migration: %v", err)
-	}
-
-	if err := Migrate(ctx, store.Writer()); err != nil {
-		t.Fatalf("second Migrate failed: %v", err)
-	}
-}
 
 func TestPullSyncCursorsAndItemsStore(t *testing.T) {
 	ctx := t.Context()
