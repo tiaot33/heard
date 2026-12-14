@@ -27,6 +27,7 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/provider"
 	"github.com/tiaot33/heard/apps/server/internal/pullsync"
 	"github.com/tiaot33/heard/apps/server/internal/service"
+	"github.com/tiaot33/heard/apps/server/internal/voiceprint"
 	"github.com/tiaot33/heard/apps/server/internal/web"
 )
 
@@ -156,12 +157,31 @@ func runServe(cfg config.Config) error {
 		return fmt.Errorf("init embedding provider: %w", err)
 	}
 
-	appSvc, err := service.New(store, emb)
+	vpExtractor, err := buildVoiceprintExtractor(cfg)
+	if err != nil {
+		return fmt.Errorf("init voiceprint extractor: %w", err)
+	}
+	vpThresholds := voiceprint.MatchThresholds{
+		HighThreshold: cfg.VoiceprintHighThreshold,
+		LowThreshold:  cfg.VoiceprintLowThreshold,
+		MinMargin:     cfg.VoiceprintMargin,
+		AutoBindSelf:  cfg.VoiceprintAutoBindSelf,
+		TopK:          voiceprint.DefaultTopK,
+	}
+
+	appSvc, err := service.New(store, emb, service.WithVoiceprint(service.VoiceprintConfig{
+		Enabled:              cfg.VoiceprintEnabled,
+		Mode:                 cfg.VoiceprintMode,
+		ModelID:              cfg.VoiceprintModelID,
+		Extractor:            vpExtractor,
+		Thresholds:           vpThresholds,
+		MaxSamplesPerSpeaker: cfg.VoiceprintMaxSamplesPerSpeaker,
+	}))
 	if err != nil {
 		return fmt.Errorf("init app service: %w", err)
 	}
 
-	pipelineWorker, err := buildPipelineWorker(cfg, store, emb, logger)
+	pipelineWorker, err := buildPipelineWorkerWithVoiceprint(cfg, store, emb, vpExtractor, vpThresholds, logger)
 	if err != nil {
 		return fmt.Errorf("init pipeline worker: %w", err)
 	}
@@ -217,6 +237,9 @@ func runServe(cfg config.Config) error {
 			"embedding_enabled", cfg.EmbeddingEnabled(),
 			"llm_enabled", cfg.LLMEnabled(),
 			"correction_enabled", cfg.CorrectionEnabled,
+			"voiceprint_enabled", cfg.VoiceprintEnabled,
+			"voiceprint_mode", cfg.VoiceprintMode,
+			"voiceprint_model_id", cfg.VoiceprintModelID,
 		)
 		wg.Go(func() {
 			pipelineWorker.Run(ctx)
@@ -285,7 +308,46 @@ func buildEmbeddingProvider(cfg config.Config) (provider.EmbeddingProvider, erro
 	})
 }
 
+func buildVoiceprintExtractor(cfg config.Config) (voiceprint.Extractor, error) {
+	if !cfg.VoiceprintEnabled {
+		return nil, nil
+	}
+	switch cfg.VoiceprintMode {
+	case "cli":
+		return voiceprint.NewCLIExtractor(voiceprint.CLIExtractorConfig{
+			Bin:          cfg.VoiceprintBin,
+			ModelID:      cfg.VoiceprintModelID,
+			ModelPath:    cfg.VoiceprintModelPath,
+			VADModelPath: cfg.VoiceprintVADModelPath,
+			Timeout:      cfg.VoiceprintTimeout,
+		})
+	case "http":
+		return voiceprint.NewHTTPExtractor(voiceprint.HTTPExtractorConfig{
+			Endpoint: cfg.VoiceprintEndpoint,
+			ModelID:  cfg.VoiceprintModelID,
+			Timeout:  cfg.VoiceprintTimeout,
+		})
+	default:
+		return nil, fmt.Errorf("unsupported voiceprint mode %q", cfg.VoiceprintMode)
+	}
+}
+
 func buildPipelineWorker(cfg config.Config, store *db.Store, emb provider.EmbeddingProvider, logger *slog.Logger) (*pipeline.Worker, error) {
+	vpExtractor, err := buildVoiceprintExtractor(cfg)
+	if err != nil {
+		return nil, err
+	}
+	vpThresholds := voiceprint.MatchThresholds{
+		HighThreshold: cfg.VoiceprintHighThreshold,
+		LowThreshold:  cfg.VoiceprintLowThreshold,
+		MinMargin:     cfg.VoiceprintMargin,
+		AutoBindSelf:  cfg.VoiceprintAutoBindSelf,
+		TopK:          voiceprint.DefaultTopK,
+	}
+	return buildPipelineWorkerWithVoiceprint(cfg, store, emb, vpExtractor, vpThresholds, logger)
+}
+
+func buildPipelineWorkerWithVoiceprint(cfg config.Config, store *db.Store, emb provider.EmbeddingProvider, vpExtractor voiceprint.Extractor, vpThresholds voiceprint.MatchThresholds, logger *slog.Logger) (*pipeline.Worker, error) {
 	vadCfg := pipeline.VADConfig{
 		Mode:               cfg.VADMode,
 		SileroBin:          cfg.VADSileroBin,
@@ -299,8 +361,17 @@ func buildPipelineWorker(cfg config.Config, store *db.Store, emb provider.Embedd
 		FFmpegNoiseDB:      cfg.VADFFmpegNoiseDB,
 	}
 
+	vpCfg := pipeline.VoiceprintConfig{
+		Enabled:              cfg.VoiceprintEnabled,
+		ModelID:              cfg.VoiceprintModelID,
+		Extractor:            vpExtractor,
+		Thresholds:           vpThresholds,
+		MaxSamplesPerSpeaker: cfg.VoiceprintMaxSamplesPerSpeaker,
+		Timeout:              cfg.VoiceprintTimeout,
+	}
+
 	if !cfg.PipelineEnabled() {
-		if !cfg.VADEnabled() {
+		if !cfg.VADEnabled() && !cfg.VoiceprintEnabled {
 			return nil, nil
 		}
 		return pipeline.NewWorker(pipeline.WorkerConfig{
@@ -309,6 +380,7 @@ func buildPipelineWorker(cfg config.Config, store *db.Store, emb provider.Embedd
 			SliceOnly:               true,
 			FFmpegBin:               cfg.FFmpegBin,
 			VAD:                     vadCfg,
+			Voiceprint:              vpCfg,
 			ShortEpisodeMaxDuration: cfg.ShortEpisodeMaxDuration,
 			Workers:                 cfg.PipelineWorkers,
 			LeaseTTL:                cfg.PipelineLeaseTTL,
@@ -399,11 +471,19 @@ func buildPipelineWorker(cfg config.Config, store *db.Store, emb provider.Embedd
 		ASRLanguage:               cfg.ASRLanguage,
 		FFmpegBin:                 cfg.FFmpegBin,
 		VAD:                       vadCfg,
-		ShortEpisodeMaxDuration:   cfg.ShortEpisodeMaxDuration,
-		Workers:                   cfg.PipelineWorkers,
-		LeaseTTL:                  cfg.PipelineLeaseTTL,
-		PollInterval:              cfg.PipelinePollInterval,
-		Logger:                    logger,
+		Voiceprint: pipeline.VoiceprintConfig{
+			Enabled:              cfg.VoiceprintEnabled,
+			ModelID:              cfg.VoiceprintModelID,
+			Extractor:            vpExtractor,
+			Thresholds:           vpThresholds,
+			MaxSamplesPerSpeaker: cfg.VoiceprintMaxSamplesPerSpeaker,
+			Timeout:              cfg.VoiceprintTimeout,
+		},
+		ShortEpisodeMaxDuration: cfg.ShortEpisodeMaxDuration,
+		Workers:                 cfg.PipelineWorkers,
+		LeaseTTL:                cfg.PipelineLeaseTTL,
+		PollInterval:            cfg.PipelinePollInterval,
+		Logger:                  logger,
 	})
 }
 

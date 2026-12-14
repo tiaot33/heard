@@ -45,6 +45,7 @@ type WorkerConfig struct {
 	FFmpegBin                 string
 	VAD                       VADConfig
 	VADDetector               VADDetector
+	Voiceprint                VoiceprintConfig
 	ShortEpisodeMaxDuration   time.Duration
 	Workers                   int
 	LeaseTTL                  time.Duration
@@ -59,6 +60,7 @@ type Worker struct {
 	store                     *db.Store
 	dataDir                   string
 	sliceOnly                 bool
+	claimTypes                []string
 	asr                       provider.ASRProvider
 	embedding                 provider.EmbeddingProvider
 	llm                       provider.LLMProvider
@@ -68,6 +70,7 @@ type Worker struct {
 	ffmpegBin                 string
 	vad                       VADConfig
 	vadDetector               VADDetector
+	voiceprint                VoiceprintConfig
 	shortEpisodeMaxDuration   time.Duration
 	workers                   int
 	leaseTTL                  time.Duration
@@ -86,12 +89,32 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		return nil, errors.New("pipeline data directory is required")
 	}
 	vadCfg := normalizeVADConfig(cfg.VAD)
-	if cfg.ASR == nil {
-		if !cfg.SliceOnly {
+	vpCfg := normalizeVoiceprintConfig(cfg.Voiceprint)
+	vadEnabled := vadCfg.Mode != "disabled" || cfg.VADDetector != nil
+	vpEnabled := vpCfg.Enabled && vpCfg.Extractor != nil && vpCfg.ModelID != ""
+
+	var claimTypes []string
+	if cfg.SliceOnly {
+		if vadEnabled {
+			claimTypes = append(claimTypes, "slice")
+		}
+		if vpEnabled {
+			claimTypes = append(claimTypes, "voiceprint")
+		}
+		if len(claimTypes) == 0 {
+			return nil, errors.New("slice-only pipeline worker requires VAD or voiceprint to be enabled")
+		}
+	} else {
+		if cfg.ASR == nil && !vpEnabled {
 			return nil, errors.New("pipeline ASR provider is required")
 		}
-		if vadCfg.Mode == "disabled" && cfg.VADDetector == nil {
-			return nil, errors.New("slice-only pipeline worker requires VAD to be enabled")
+		if cfg.ASR != nil {
+			claimTypes = append(claimTypes, "slice", "transcribe")
+		} else if vadEnabled {
+			claimTypes = append(claimTypes, "slice")
+		}
+		if vpEnabled {
+			claimTypes = append(claimTypes, "voiceprint")
 		}
 	}
 	workers := cfg.Workers
@@ -130,6 +153,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		store:                     cfg.Store,
 		dataDir:                   cfg.DataDir,
 		sliceOnly:                 cfg.SliceOnly,
+		claimTypes:                claimTypes,
 		asr:                       cfg.ASR,
 		embedding:                 cfg.Embedding,
 		llm:                       cfg.LLM,
@@ -139,6 +163,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		ffmpegBin:                 cmp.Or(strings.TrimSpace(cfg.FFmpegBin), "ffmpeg"),
 		vad:                       vadCfg,
 		vadDetector:               cfg.VADDetector,
+		voiceprint:                vpCfg,
 		shortEpisodeMaxDuration:   max(time.Duration(0), cfg.ShortEpisodeMaxDuration),
 		workers:                   workers,
 		leaseTTL:                  leaseTTL,
@@ -187,16 +212,7 @@ func (w *Worker) runLoop(ctx context.Context) {
 }
 
 func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
-	var (
-		job db.Job
-		ok  bool
-		err error
-	)
-	if w.sliceOnly {
-		job, ok, err = w.store.ClaimNextSliceJob(ctx, w.now(), w.leaseTTL)
-	} else {
-		job, ok, err = w.store.ClaimNextJob(ctx, w.now(), w.leaseTTL)
-	}
+	job, ok, err := w.store.ClaimNextJobOfTypes(ctx, w.now(), w.leaseTTL, w.claimTypes)
 	if err != nil {
 		return false, fmt.Errorf("claim next job: %w", err)
 	}
@@ -241,12 +257,17 @@ func (w *Worker) executeJob(ctx context.Context, job db.Job) error {
 	}()
 
 	var err error
-	if job.JobType == "slice" {
+	switch job.JobType {
+	case "slice":
 		err = w.runSliceJob(jobCtx, job)
-	} else if w.asr == nil {
-		err = permanentErrorf("pipeline ASR provider is disabled")
-	} else {
-		err = w.runPipeline(jobCtx, job)
+	case "voiceprint":
+		err = w.runVoiceprintJob(jobCtx, job)
+	default:
+		if w.asr == nil {
+			err = permanentErrorf("pipeline ASR provider is disabled")
+		} else {
+			err = w.runPipeline(jobCtx, job)
+		}
 	}
 	if err == nil {
 		return nil
@@ -661,6 +682,9 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 			Now:                   doneNow,
 		})
 		if !errors.Is(err, db.ErrSessionSnapshotStale) {
+			if err == nil {
+				w.enqueuePostCompleteVoiceprintJobs(ctx, job.SessionID)
+			}
 			return err
 		}
 

@@ -20,6 +20,7 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/provider"
 	"github.com/tiaot33/heard/apps/server/internal/search"
 	"github.com/tiaot33/heard/apps/server/internal/stats"
+	"github.com/tiaot33/heard/apps/server/internal/voiceprint"
 )
 
 const (
@@ -56,18 +57,30 @@ func validationErrorf(format string, args ...any) error {
 type Service struct {
 	store    *db.Store
 	searcher *search.Searcher
+	vp       VoiceprintConfig
 	now      func() time.Time
 }
 
-func New(store *db.Store, embedder provider.EmbeddingProvider) (*Service, error) {
+func New(store *db.Store, embedder provider.EmbeddingProvider, opts ...Option) (*Service, error) {
 	if store == nil {
 		return nil, errors.New("store is required")
 	}
-	return &Service{
+	svc := &Service{
 		store:    store,
 		searcher: search.NewSearcher(store, embedder),
-		now:      func() time.Time { return time.Now().UTC() },
-	}, nil
+		vp: VoiceprintConfig{
+			Mode:                 "disabled",
+			Thresholds:           voiceprint.DefaultMatchThresholds(),
+			MaxSamplesPerSpeaker: voiceprint.DefaultMaxPerSpk,
+		},
+		now: func() time.Time { return time.Now().UTC() },
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(svc)
+		}
+	}
+	return svc, nil
 }
 
 type SearchMemoriesInput struct {
@@ -466,11 +479,16 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 }
 
 type SpeakerOverview struct {
-	SpeakerLabel   string  `json:"speaker_label"`
-	DisplayName    string  `json:"display_name,omitempty"`
-	TalkDurationMs int64   `json:"talk_duration_ms"`
-	TurnCount      int     `json:"turn_count"`
-	TalkRatio      float64 `json:"talk_ratio"`
+	SpeakerLabel     string  `json:"speaker_label"`
+	SpeakerID        string  `json:"speaker_id,omitempty"`
+	DisplayName      string  `json:"display_name,omitempty"`
+	IsSelf           bool    `json:"is_self,omitzero"`
+	TalkDurationMs   int64   `json:"talk_duration_ms"`
+	TurnCount        int     `json:"turn_count"`
+	TalkRatio        float64 `json:"talk_ratio"`
+	ResolutionSource string  `json:"resolution_source,omitempty"`
+	Confidence       float64 `json:"confidence,omitzero"`
+	ConfirmedAt      string  `json:"confirmed_at,omitempty"`
 }
 
 type PendingDraftSummary struct {
@@ -536,11 +554,16 @@ func (s *Service) GetSessionOverview(ctx context.Context, sessionID string) (Ses
 	speakers := make([]SpeakerOverview, len(dbSpeakers))
 	for i, sp := range dbSpeakers {
 		speakers[i] = SpeakerOverview{
-			SpeakerLabel:   sp.SpeakerLabel,
-			DisplayName:    sp.DisplayName,
-			TalkDurationMs: sp.TalkDurationMs,
-			TurnCount:      sp.TurnCount,
-			TalkRatio:      sp.TalkRatio,
+			SpeakerLabel:     sp.SpeakerLabel,
+			SpeakerID:        sp.SpeakerID,
+			DisplayName:      sp.DisplayName,
+			IsSelf:           sp.IsSelf,
+			TalkDurationMs:   sp.TalkDurationMs,
+			TurnCount:        sp.TurnCount,
+			TalkRatio:        sp.TalkRatio,
+			ResolutionSource: sp.ResolutionSource,
+			Confidence:       sp.Confidence,
+			ConfirmedAt:      sp.ConfirmedAt,
 		}
 	}
 
@@ -604,6 +627,7 @@ func (s *Service) GetSessionOverview(ctx context.Context, sessionID string) (Ses
 	if strings.TrimSpace(sess.StatsJSON) != "" && strings.TrimSpace(sess.StatsJSON) != "{}" {
 		_ = json.Unmarshal([]byte(sess.StatsJSON), &sessStats)
 	}
+	sessStats = stats.ApplySelfStatsFromSessionSpeakers(sessStats, dbSpeakers)
 
 	return SessionOverview{
 		SessionID:            sess.ID,
@@ -1421,9 +1445,10 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 	)
 	if len(sessionIDs) > 0 {
 		spQuery := `
-			SELECT sp.speaker_label, sp.talk_duration_ms, sp.turn_count
+			SELECT sp.speaker_label, COALESCE(spk.is_self, 0), sp.talk_duration_ms, sp.turn_count
 			FROM session_speakers sp
 			JOIN sessions s ON s.id = sp.session_id
+			LEFT JOIN speakers spk ON spk.id = sp.speaker_id
 			WHERE unixepoch(s.ended_at, 'subsec') >= unixepoch(?, 'subsec')
 			  AND unixepoch(s.started_at, 'subsec') <= unixepoch(?, 'subsec')
 		`
@@ -1443,15 +1468,16 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 
 		for spRows.Next() {
 			var (
-				label string
-				durMs int64
-				turns int
+				label     string
+				isSelfInt int
+				durMs     int64
+				turns     int
 			)
-			if err := spRows.Scan(&label, &durMs, &turns); err != nil {
+			if err := spRows.Scan(&label, &isSelfInt, &durMs, &turns); err != nil {
 				return VoiceStatsOutput{}, fmt.Errorf("scan speaker voice stats: %w", err)
 			}
 			totalTurns += max(0, turns)
-			if label == stats.SelfSpeakerLabel {
+			if label == stats.SelfSpeakerLabel || isSelfInt != 0 {
 				selfTalkMs += max(int64(0), durMs)
 			} else {
 				remoteTalkMs += max(int64(0), durMs)
@@ -1595,16 +1621,18 @@ type updateSummaryBase struct {
 }
 
 type EditDraftItem struct {
-	DraftID     string `json:"draft_id"`
-	SessionID   string `json:"session_id"`
-	EditType    string `json:"edit_type"`
-	PayloadJSON string `json:"payload_json"`
-	DiffPreview string `json:"diff_preview"`
-	Reason      string `json:"reason"`
-	Status      string `json:"status"`
-	Source      string `json:"source"`
-	CreatedAt   string `json:"created_at"`
-	ReviewedAt  string `json:"reviewed_at,omitempty"`
+	DraftID                  string                                `json:"draft_id"`
+	SessionID                string                                `json:"session_id"`
+	EditType                 string                                `json:"edit_type"`
+	PayloadJSON              string                                `json:"payload_json"`
+	DiffPreview              string                                `json:"diff_preview"`
+	Reason                   string                                `json:"reason"`
+	Status                   string                                `json:"status"`
+	Source                   string                                `json:"source"`
+	CreatedAt                string                                `json:"created_at"`
+	ReviewedAt               string                                `json:"reviewed_at,omitempty"`
+	Voiceprint               *voiceprint.RenameSpeakerDraftPayload `json:"voiceprint,omitempty"`
+	RetroactiveDraftsCreated int                                   `json:"retroactive_drafts_created,omitzero"`
 }
 
 type ListDraftsInput struct {
@@ -1940,6 +1968,7 @@ func (s *Service) ListDrafts(ctx context.Context, in ListDraftsInput) ([]EditDra
 		if reviewedAt.Valid {
 			item.ReviewedAt = reviewedAt.String
 		}
+		populateDraftVoiceprintMeta(&item)
 		out = append(out, item)
 	}
 	if err := rows.Err(); err != nil {
@@ -1975,15 +2004,17 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 			return fmt.Errorf("draft %q is already %s: %w", draftID, d.Status, ErrConflict)
 		}
 
+		var retroCreated int
 		switch d.EditType {
 		case "rename_speaker":
-			var p renameSpeakerPayload
+			var p voiceprint.RenameSpeakerDraftPayload
 			if err := json.Unmarshal([]byte(d.PayloadJSON), &p); err != nil {
 				return fmt.Errorf("decode rename_speaker payload: %w", err)
 			}
 			p.SpeakerLabel = strings.TrimSpace(p.SpeakerLabel)
 			p.DisplayName = strings.TrimSpace(p.DisplayName)
-			if p.SpeakerLabel == "" || p.SpeakerLabel == stats.SelfSpeakerLabel || p.DisplayName == "" {
+			p.SpeakerID = strings.TrimSpace(p.SpeakerID)
+			if p.SpeakerLabel == "" || p.SpeakerLabel == stats.SelfSpeakerLabel || (p.DisplayName == "" && p.SpeakerID == "") {
 				return validationErrorf("invalid rename_speaker draft payload")
 			}
 
@@ -2003,26 +2034,76 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 				}
 			}
 
-			speakerID, err := upsertSpeakerTx(ctx, tx, p.DisplayName, nowStr)
-			if err != nil {
-				return err
+			var (
+				speakerID   string
+				displayName = p.DisplayName
+			)
+			if p.SpeakerID != "" {
+				var spkName string
+				err := tx.QueryRowContext(ctx, `SELECT display_name FROM speakers WHERE id = ?`, p.SpeakerID).Scan(&spkName)
+				if errors.Is(err, sql.ErrNoRows) {
+					return fmt.Errorf("speaker %q referenced by draft %q no longer exists: %w", p.SpeakerID, draftID, ErrConflict)
+				}
+				if err != nil {
+					return fmt.Errorf("lookup speaker %q: %w", p.SpeakerID, err)
+				}
+				spkName = strings.TrimSpace(spkName)
+				if p.DisplayName != "" && spkName != p.DisplayName {
+					return fmt.Errorf("speaker %q display_name changed from %q to %q since draft %q was proposed: %w", p.SpeakerID, p.DisplayName, spkName, draftID, ErrConflict)
+				}
+				speakerID = p.SpeakerID
+				displayName = cmp.Or(spkName, displayName)
+			}
+			if speakerID == "" {
+				if displayName == stats.SelfDisplayName {
+					selfSpk, err := db.EnsureSelfSpeakerTx(ctx, tx, nowStr)
+					if err != nil {
+						return err
+					}
+					speakerID = selfSpk.ID
+					displayName = selfSpk.DisplayName
+				} else {
+					speakerID, err = upsertSpeakerTx(ctx, tx, displayName, nowStr)
+					if err != nil {
+						return err
+					}
+				}
 			}
 			if inSessionSpeakers {
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE session_speakers
-					SET speaker_id = ?, display_name = ?, updated_at = ?
+					SET speaker_id = ?, display_name = ?,
+					    resolution_source = 'manual', confidence = 1.0, confirmed_at = ?, updated_at = ?
 					WHERE session_id = ? AND speaker_label = ?
-				`, speakerID, p.DisplayName, nowStr, d.SessionID, p.SpeakerLabel); err != nil {
+				`, speakerID, displayName, nowStr, nowStr, d.SessionID, p.SpeakerLabel); err != nil {
 					return fmt.Errorf("apply rename_speaker draft: %w", err)
 				}
 			} else {
 				if _, err := tx.ExecContext(ctx, `
 					INSERT INTO session_speakers (
 						session_id, speaker_label, speaker_id, display_name,
-						talk_duration_ms, turn_count, talk_ratio, updated_at
-					) VALUES (?, ?, ?, ?, 0, 0, 0, ?)
-				`, d.SessionID, p.SpeakerLabel, speakerID, p.DisplayName, nowStr); err != nil {
+						talk_duration_ms, turn_count, talk_ratio,
+						resolution_source, confidence, confirmed_at, updated_at
+					) VALUES (?, ?, ?, ?, 0, 0, 0, 'manual', 1.0, ?, ?)
+				`, d.SessionID, p.SpeakerLabel, speakerID, displayName, nowStr, nowStr); err != nil {
 					return fmt.Errorf("apply rename_speaker draft: %w", err)
+				}
+			}
+
+			if err := db.DemoteConflictingSpeakerEmbeddingsTx(ctx, tx, d.SessionID, p.SpeakerLabel, speakerID); err != nil {
+				return err
+			}
+
+			if s.voiceprintEnabled() {
+				promotedModels, err := db.PromoteSpeakerEmbeddingTx(ctx, tx, d.SessionID, p.SpeakerLabel, speakerID, s.vp.ModelID, s.maxSamplesPerSpeaker())
+				if err != nil {
+					return err
+				}
+				if len(promotedModels) > 0 {
+					retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, s.vp.ModelID, s.vp.Thresholds, nowStr)
+					if err != nil {
+						return err
+					}
 				}
 			}
 
@@ -2115,6 +2196,8 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 
 		d.Status = "approved"
 		d.ReviewedAt = nowStr
+		d.RetroactiveDraftsCreated = retroCreated
+		populateDraftVoiceprintMeta(&d)
 		approved = d
 		return nil
 	})
@@ -2157,6 +2240,7 @@ func (s *Service) RejectDraftForSession(ctx context.Context, draftID, expectedSe
 		}
 		d.Status = "rejected"
 		d.ReviewedAt = nowStr
+		populateDraftVoiceprintMeta(&d)
 		rejected = d
 		return nil
 	})

@@ -101,6 +101,7 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		mcpHandler := mcp.NewStreamableHTTPHandler(h.appSvc, logger)
 		h.mux.Handle("/mcp", h.requireAuth(mcpHandler.ServeHTTP))
 		h.mux.HandleFunc("GET /api/v1/drafts", h.requireAuth(h.handleListDrafts))
+		h.mux.HandleFunc("POST /api/v1/drafts/batch-review", h.requireAuth(h.handleBatchReviewDrafts))
 		h.mux.HandleFunc("POST /api/v1/drafts/{draft_id}/approve", h.requireAuth(h.handleApproveDraft))
 		h.mux.HandleFunc("POST /api/v1/drafts/{draft_id}/reject", h.requireAuth(h.handleRejectDraft))
 		h.mux.HandleFunc("GET /api/v1/hotwords", h.requireAuth(h.handleListHotwords))
@@ -110,6 +111,13 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		h.mux.HandleFunc("PATCH /api/v1/sessions/{session_id}", h.requireAuth(h.handleUpdateSession))
 		h.mux.HandleFunc("PUT /api/v1/sessions/{session_id}/speakers/{speaker_label}", h.requireAuth(h.handleRenameSessionSpeaker))
 		h.mux.HandleFunc("DELETE /api/v1/sessions/{session_id}", h.requireAuth(h.handleDeleteSession))
+		h.mux.HandleFunc("GET /api/v1/speakers", h.requireAuth(h.handleListSpeakers))
+		h.mux.HandleFunc("PATCH /api/v1/speakers/{speaker_id}", h.requireAuth(h.handleUpdateSpeaker))
+		h.mux.HandleFunc("POST /api/v1/speakers/{speaker_id}/merge", h.requireAuth(h.handleMergeSpeakers))
+		h.mux.HandleFunc("GET /api/v1/speakers/{speaker_id}/embeddings", h.requireAuth(h.handleListSpeakerEmbeddings))
+		h.mux.HandleFunc("DELETE /api/v1/voiceprint/embeddings/{embedding_id}", h.requireAuth(h.handleDeleteVoiceprintEmbedding))
+		h.mux.HandleFunc("GET /api/v1/voiceprint/status", h.requireAuth(h.handleVoiceprintStatus))
+		h.mux.HandleFunc("POST /api/v1/voiceprint/backfill", h.requireAuth(h.handleVoiceprintBackfill))
 		h.mux.HandleFunc("GET /api/v1/jobs", h.requireAuth(h.handleListJobs))
 		h.mux.HandleFunc("POST /api/v1/jobs/{job_id}/retry", h.requireAuth(h.handleRetryJob))
 	}
@@ -623,24 +631,271 @@ func (h *Handler) handleRenameSessionSpeaker(w http.ResponseWriter, r *http.Requ
 	}
 	var payload struct {
 		DisplayName jsontext.Value `json:"display_name"`
+		SpeakerID   jsontext.Value `json:"speaker_id"`
+		MarkSelf    jsontext.Value `json:"mark_self"`
+		Unbind      jsontext.Value `json:"unbind"`
 	}
 	if err := json.Unmarshal(raw, &payload, json.RejectUnknownMembers(true)); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid speaker rename body")
 		return
 	}
-	if len(payload.DisplayName) == 0 || payload.DisplayName.Kind() != '"' {
-		writeError(w, http.StatusBadRequest, "display_name must be a non-empty string")
+
+	var in service.AssignSpeakerInput
+	if len(payload.DisplayName) > 0 {
+		if payload.DisplayName.Kind() != '"' {
+			writeError(w, http.StatusBadRequest, "display_name must be a string")
+			return
+		}
+		if err := json.Unmarshal(payload.DisplayName, &in.DisplayName); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid display_name")
+			return
+		}
+	}
+	if len(payload.SpeakerID) > 0 {
+		if payload.SpeakerID.Kind() != '"' {
+			writeError(w, http.StatusBadRequest, "speaker_id must be a string")
+			return
+		}
+		if err := json.Unmarshal(payload.SpeakerID, &in.SpeakerID); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid speaker_id")
+			return
+		}
+	}
+	if len(payload.MarkSelf) > 0 {
+		if payload.MarkSelf.Kind() != 't' && payload.MarkSelf.Kind() != 'f' {
+			writeError(w, http.StatusBadRequest, "mark_self must be a boolean")
+			return
+		}
+		if err := json.Unmarshal(payload.MarkSelf, &in.MarkSelf); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid mark_self")
+			return
+		}
+	}
+	if len(payload.Unbind) > 0 {
+		if payload.Unbind.Kind() != 't' && payload.Unbind.Kind() != 'f' {
+			writeError(w, http.StatusBadRequest, "unbind must be a boolean")
+			return
+		}
+		if err := json.Unmarshal(payload.Unbind, &in.Unbind); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid unbind")
+			return
+		}
+	}
+
+	out, err := h.appSvc.AssignSessionSpeaker(r.Context(), sessionID, speakerLabel, in)
+	if err != nil {
+		h.writeServiceError(w, "assign session speaker", err)
 		return
 	}
-	var displayName string
-	if err := json.Unmarshal(payload.DisplayName, &displayName); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid display_name")
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleBatchReviewDrafts(w http.ResponseWriter, r *http.Request) {
+	raw, ok := readJSONObjectBody(w, r, maxDraftActionBodyBytes)
+	if !ok {
+		return
+	}
+	var payload struct {
+		DraftIDs jsontext.Value `json:"draft_ids"`
+		Action   jsontext.Value `json:"action"`
+	}
+	if err := json.Unmarshal(raw, &payload, json.RejectUnknownMembers(true)); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid batch review body")
+		return
+	}
+	if len(payload.DraftIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "draft_ids is required")
+		return
+	}
+	draftIDs, errMsg := decodeStringArrayValue(payload.DraftIDs, "draft_ids")
+	if errMsg != "" {
+		writeError(w, http.StatusBadRequest, errMsg)
+		return
+	}
+	if len(payload.Action) == 0 || payload.Action.Kind() != '"' {
+		writeError(w, http.StatusBadRequest, "action must be a string (approve or reject)")
+		return
+	}
+	var action string
+	if err := json.Unmarshal(payload.Action, &action); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid action")
 		return
 	}
 
-	out, err := h.appSvc.RenameSessionSpeaker(r.Context(), sessionID, speakerLabel, displayName)
+	out, err := h.appSvc.BatchReviewDrafts(r.Context(), service.BatchReviewDraftsInput{
+		DraftIDs: draftIDs,
+		Action:   action,
+	})
 	if err != nil {
-		h.writeServiceError(w, "rename session speaker", err)
+		h.writeServiceError(w, "batch review drafts", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleListSpeakers(w http.ResponseWriter, r *http.Request) {
+	speakers, err := h.appSvc.ListSpeakers(r.Context())
+	if err != nil {
+		h.writeServiceError(w, "list speakers", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"speakers": speakers})
+}
+
+func (h *Handler) handleUpdateSpeaker(w http.ResponseWriter, r *http.Request) {
+	speakerID := r.PathValue("speaker_id")
+	raw, ok := readJSONObjectBody(w, r, maxDraftActionBodyBytes)
+	if !ok {
+		return
+	}
+	var payload struct {
+		DisplayName jsontext.Value `json:"display_name"`
+		Notes       jsontext.Value `json:"notes"`
+	}
+	if err := json.Unmarshal(raw, &payload, json.RejectUnknownMembers(true)); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid speaker update body")
+		return
+	}
+	var in service.UpdateSpeakerInput
+	if len(payload.DisplayName) > 0 {
+		if payload.DisplayName.Kind() != '"' {
+			writeError(w, http.StatusBadRequest, "display_name must be a string")
+			return
+		}
+		var v string
+		if err := json.Unmarshal(payload.DisplayName, &v); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid display_name")
+			return
+		}
+		in.DisplayName = new(v)
+	}
+	if len(payload.Notes) > 0 {
+		if payload.Notes.Kind() != '"' {
+			writeError(w, http.StatusBadRequest, "notes must be a string")
+			return
+		}
+		var v string
+		if err := json.Unmarshal(payload.Notes, &v); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid notes")
+			return
+		}
+		in.Notes = new(v)
+	}
+	out, err := h.appSvc.UpdateSpeaker(r.Context(), speakerID, in)
+	if err != nil {
+		h.writeServiceError(w, "update speaker", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleMergeSpeakers(w http.ResponseWriter, r *http.Request) {
+	targetID := r.PathValue("speaker_id")
+	raw, ok := readJSONObjectBody(w, r, maxDraftActionBodyBytes)
+	if !ok {
+		return
+	}
+	var payload struct {
+		SourceSpeakerID jsontext.Value `json:"source_speaker_id"`
+	}
+	if err := json.Unmarshal(raw, &payload, json.RejectUnknownMembers(true)); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid speaker merge body")
+		return
+	}
+	if len(payload.SourceSpeakerID) == 0 || payload.SourceSpeakerID.Kind() != '"' {
+		writeError(w, http.StatusBadRequest, "source_speaker_id must be a non-empty string")
+		return
+	}
+	var sourceID string
+	if err := json.Unmarshal(payload.SourceSpeakerID, &sourceID); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid source_speaker_id")
+		return
+	}
+	out, err := h.appSvc.MergeSpeakers(r.Context(), targetID, sourceID)
+	if err != nil {
+		h.writeServiceError(w, "merge speakers", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleListSpeakerEmbeddings(w http.ResponseWriter, r *http.Request) {
+	speakerID := r.PathValue("speaker_id")
+	items, err := h.appSvc.ListSpeakerEmbeddings(r.Context(), speakerID)
+	if err != nil {
+		h.writeServiceError(w, "list speaker embeddings", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"embeddings": items})
+}
+
+func (h *Handler) handleDeleteVoiceprintEmbedding(w http.ResponseWriter, r *http.Request) {
+	if !validateEmptyActionBody(w, r) {
+		return
+	}
+	embeddingID := r.PathValue("embedding_id")
+	out, err := h.appSvc.DeleteVoiceprintEmbedding(r.Context(), embeddingID)
+	if err != nil {
+		h.writeServiceError(w, "delete voiceprint embedding", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleVoiceprintStatus(w http.ResponseWriter, r *http.Request) {
+	out, err := h.appSvc.GetVoiceprintStatus(r.Context())
+	if err != nil {
+		h.writeServiceError(w, "get voiceprint status", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleVoiceprintBackfill(w http.ResponseWriter, r *http.Request) {
+	var force bool
+	if r.Body != nil {
+		if r.ContentLength > maxDraftActionBodyBytes {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxDraftActionBodyBytes)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			if _, isMax := errors.AsType[*http.MaxBytesError](err); isMax {
+				writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds maximum allowed size")
+				return
+			}
+			writeError(w, http.StatusBadRequest, "failed reading request body")
+			return
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) > 0 {
+			if trimmed[0] != '{' {
+				writeError(w, http.StatusBadRequest, "request body must be a JSON object")
+				return
+			}
+			var payload struct {
+				Force jsontext.Value `json:"force"`
+			}
+			if err := json.Unmarshal(trimmed, &payload, json.RejectUnknownMembers(true)); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid voiceprint backfill body")
+				return
+			}
+			if len(payload.Force) > 0 {
+				if payload.Force.Kind() != 't' && payload.Force.Kind() != 'f' {
+					writeError(w, http.StatusBadRequest, "force must be a boolean")
+					return
+				}
+				if err := json.Unmarshal(payload.Force, &force); err != nil {
+					writeError(w, http.StatusBadRequest, "invalid force field")
+					return
+				}
+			}
+		}
+	}
+	out, err := h.appSvc.TriggerVoiceprintBackfill(r.Context(), force)
+	if err != nil {
+		h.writeServiceError(w, "trigger voiceprint backfill", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
