@@ -3,7 +3,11 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"strings"
+	"time"
+	"uuid"
 )
 
 const schemaTablesSQL = `
@@ -186,8 +190,37 @@ CREATE TABLE IF NOT EXISTS session_speakers (
 	talk_duration_ms INTEGER NOT NULL DEFAULT 0,
 	turn_count INTEGER NOT NULL DEFAULT 0,
 	talk_ratio REAL NOT NULL DEFAULT 0,
+	resolution_source TEXT NOT NULL DEFAULT '',
+	confidence REAL NOT NULL DEFAULT 0,
+	confirmed_at TEXT NOT NULL DEFAULT '',
 	updated_at TEXT NOT NULL,
 	PRIMARY KEY (session_id, speaker_label)
+);
+
+CREATE TABLE IF NOT EXISTS speaker_embeddings (
+	id TEXT PRIMARY KEY,
+	speaker_id TEXT REFERENCES speakers(id) ON DELETE SET NULL,
+	session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+	speaker_label TEXT NOT NULL,
+	source_type TEXT NOT NULL,
+	model_id TEXT NOT NULL,
+	dim INTEGER NOT NULL,
+	vector_blob BLOB NOT NULL,
+	speech_ms INTEGER NOT NULL,
+	quality_score REAL NOT NULL,
+	verified INTEGER NOT NULL DEFAULT 0,
+	sample_start_ms INTEGER NOT NULL DEFAULT 0,
+	sample_end_ms INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	UNIQUE (session_id, speaker_label, model_id)
+);
+
+CREATE TABLE IF NOT EXISTS voiceprint_revocations (
+	session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+	speaker_label TEXT NOT NULL,
+	model_id TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	PRIMARY KEY (session_id, speaker_label, model_id)
 );
 
 CREATE TABLE IF NOT EXISTS edit_drafts (
@@ -299,6 +332,10 @@ CREATE INDEX IF NOT EXISTS idx_jobs_raw_recording_id ON jobs(raw_recording_id);
 CREATE INDEX IF NOT EXISTS idx_edit_drafts_session_status ON edit_drafts(session_id, status);
 CREATE INDEX IF NOT EXISTS idx_pull_sync_items_session_id ON pull_sync_items(session_id);
 CREATE INDEX IF NOT EXISTS idx_pull_sync_items_raw_recording_id ON pull_sync_items(raw_recording_id);
+CREATE INDEX IF NOT EXISTS idx_speaker_embeddings_match ON speaker_embeddings(model_id, verified, speaker_id);
+CREATE INDEX IF NOT EXISTS idx_speaker_embeddings_unmatched ON speaker_embeddings(model_id, verified, session_id) WHERE speaker_id IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_speakers_single_self ON speakers(is_self) WHERE is_self = 1;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_active_voiceprint_session ON jobs(session_id) WHERE job_type = 'voiceprint' AND status IN ('queued', 'processing');
 `
 
 func InitSchema(ctx context.Context, db *sql.DB) error {
@@ -323,6 +360,15 @@ func InitSchema(ctx context.Context, db *sql.DB) error {
 	}
 
 	if err := ensureSessionsColumns(ctx, conn); err != nil {
+		return err
+	}
+	if err := ensureSessionSpeakersColumns(ctx, conn); err != nil {
+		return err
+	}
+	if err := ensureSpeakerEmbeddingsColumns(ctx, conn); err != nil {
+		return err
+	}
+	if err := migrateLegacyVoiceprintData(ctx, conn); err != nil {
 		return err
 	}
 
@@ -387,5 +433,271 @@ func ensureSessionsColumns(ctx context.Context, conn *sql.Conn) error {
 			return fmt.Errorf("add sessions column %s: %w", col.name, err)
 		}
 	}
+	return nil
+}
+
+func ensureTableColumns(ctx context.Context, conn *sql.Conn, table string, additions []struct {
+	name string
+	ddl  string
+}) error {
+	rows, err := conn.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return fmt.Errorf("inspect %s table_info: %w", table, err)
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			dfltValue  sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &primaryKey); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan %s table_info: %w", table, err)
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate %s table_info: %w", table, err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close %s table_info: %w", table, err)
+	}
+
+	for _, col := range additions {
+		if existing[col.name] {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, col.ddl); err != nil {
+			return fmt.Errorf("add %s column %s: %w", table, col.name, err)
+		}
+	}
+	return nil
+}
+
+func ensureSessionSpeakersColumns(ctx context.Context, conn *sql.Conn) error {
+	return ensureTableColumns(ctx, conn, "session_speakers", []struct {
+		name string
+		ddl  string
+	}{
+		{
+			name: "resolution_source",
+			ddl:  `ALTER TABLE session_speakers ADD COLUMN resolution_source TEXT NOT NULL DEFAULT ''`,
+		},
+		{
+			name: "confidence",
+			ddl:  `ALTER TABLE session_speakers ADD COLUMN confidence REAL NOT NULL DEFAULT 0`,
+		},
+		{
+			name: "confirmed_at",
+			ddl:  `ALTER TABLE session_speakers ADD COLUMN confirmed_at TEXT NOT NULL DEFAULT ''`,
+		},
+	})
+}
+
+func ensureSpeakerEmbeddingsColumns(ctx context.Context, conn *sql.Conn) error {
+	return ensureTableColumns(ctx, conn, "speaker_embeddings", []struct {
+		name string
+		ddl  string
+	}{
+		{
+			name: "sample_start_ms",
+			ddl:  `ALTER TABLE speaker_embeddings ADD COLUMN sample_start_ms INTEGER NOT NULL DEFAULT 0`,
+		},
+		{
+			name: "sample_end_ms",
+			ddl:  `ALTER TABLE speaker_embeddings ADD COLUMN sample_end_ms INTEGER NOT NULL DEFAULT 0`,
+		},
+	})
+}
+
+func migrateLegacyVoiceprintData(ctx context.Context, conn *sql.Conn) error {
+	nowStr := FormatTimestamp(time.Now().UTC())
+
+	if _, err := conn.ExecContext(ctx, `
+		UPDATE session_speakers
+		SET resolution_source = 'manual',
+		    confidence = CASE WHEN confidence = 0 THEN 1.0 ELSE confidence END,
+		    confirmed_at = COALESCE(NULLIF(updated_at, ''), ?)
+		WHERE speaker_id IS NOT NULL
+		  AND speaker_id != ''
+		  AND resolution_source = ''
+		  AND confirmed_at = ''
+	`, nowStr); err != nil {
+		return fmt.Errorf("backfill legacy manual session_speakers: %w", err)
+	}
+
+	selfRows, err := conn.QueryContext(ctx, `
+		SELECT id FROM speakers
+		WHERE is_self = 1
+		ORDER BY created_at ASC, id ASC
+	`)
+	if err != nil {
+		return fmt.Errorf("query is_self speakers for migration: %w", err)
+	}
+	var selfIDs []string
+	for selfRows.Next() {
+		var id string
+		if err := selfRows.Scan(&id); err != nil {
+			_ = selfRows.Close()
+			return fmt.Errorf("scan is_self speaker id: %w", err)
+		}
+		selfIDs = append(selfIDs, id)
+	}
+	if err := selfRows.Err(); err != nil {
+		_ = selfRows.Close()
+		return fmt.Errorf("iterate is_self speakers: %w", err)
+	}
+	if err := selfRows.Close(); err != nil {
+		return fmt.Errorf("close is_self speakers: %w", err)
+	}
+
+	canonicalSelfID := ""
+	if len(selfIDs) > 0 {
+		canonicalSelfID = selfIDs[0]
+		for _, extraID := range selfIDs[1:] {
+			if _, err := conn.ExecContext(ctx, `
+				UPDATE session_speakers SET speaker_id = ? WHERE speaker_id = ?
+			`, canonicalSelfID, extraID); err != nil {
+				return fmt.Errorf("re-parent session_speakers from duplicate self %s: %w", extraID, err)
+			}
+			if _, err := conn.ExecContext(ctx, `
+				UPDATE speaker_embeddings SET speaker_id = ? WHERE speaker_id = ?
+			`, canonicalSelfID, extraID); err != nil {
+				return fmt.Errorf("re-parent speaker_embeddings from duplicate self %s: %w", extraID, err)
+			}
+			if _, err := conn.ExecContext(ctx, `DELETE FROM speakers WHERE id = ?`, extraID); err != nil {
+				return fmt.Errorf("delete duplicate self speaker %s: %w", extraID, err)
+			}
+		}
+	} else {
+		nameRows, err := conn.QueryContext(ctx, `
+			SELECT id FROM speakers
+			WHERE is_self = 0 AND display_name = ?
+			ORDER BY created_at ASC, id ASC
+		`, SelfDisplayName)
+		if err != nil {
+			return fmt.Errorf("query legacy self-named speakers: %w", err)
+		}
+		var namedIDs []string
+		for nameRows.Next() {
+			var id string
+			if err := nameRows.Scan(&id); err != nil {
+				_ = nameRows.Close()
+				return fmt.Errorf("scan legacy self-named speaker: %w", err)
+			}
+			namedIDs = append(namedIDs, id)
+		}
+		if err := nameRows.Err(); err != nil {
+			_ = nameRows.Close()
+			return fmt.Errorf("iterate legacy self-named speakers: %w", err)
+		}
+		if err := nameRows.Close(); err != nil {
+			return fmt.Errorf("close legacy self-named speakers: %w", err)
+		}
+		if len(namedIDs) == 1 {
+			if _, err := conn.ExecContext(ctx, `
+				UPDATE speakers SET is_self = 1, updated_at = ? WHERE id = ?
+			`, nowStr, namedIDs[0]); err != nil {
+				return fmt.Errorf("promote unambiguous legacy self speaker %s: %w", namedIDs[0], err)
+			}
+			canonicalSelfID = namedIDs[0]
+		}
+	}
+
+	var hasUnboundDualSelf bool
+	if err := conn.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM session_speakers
+			WHERE speaker_label = ? AND (speaker_id IS NULL OR speaker_id = '')
+		)
+	`, SelfSpeakerLabel).Scan(&hasUnboundDualSelf); err != nil {
+		return fmt.Errorf("check unbound dual-track self session_speakers: %w", err)
+	}
+	if hasUnboundDualSelf {
+		if canonicalSelfID == "" {
+			var existingSelf string
+			err := conn.QueryRowContext(ctx, `
+				SELECT id FROM speakers WHERE is_self = 1 ORDER BY created_at ASC, id ASC LIMIT 1
+			`).Scan(&existingSelf)
+			if err == nil {
+				canonicalSelfID = existingSelf
+			} else if errors.Is(err, sql.ErrNoRows) {
+				canonicalSelfID = uuid.NewV7().String()
+				if _, err := conn.ExecContext(ctx, `
+					INSERT INTO speakers (id, display_name, is_self, notes, created_at, updated_at)
+					VALUES (?, ?, 1, '', ?, ?)
+				`, canonicalSelfID, SelfDisplayName, nowStr, nowStr); err != nil {
+					return fmt.Errorf("insert canonical self speaker during migration: %w", err)
+				}
+			} else {
+				return fmt.Errorf("lookup canonical self speaker during migration: %w", err)
+			}
+		}
+		var selfDisplayName string
+		if err := conn.QueryRowContext(ctx, `SELECT display_name FROM speakers WHERE id = ?`, canonicalSelfID).Scan(&selfDisplayName); err != nil {
+			return fmt.Errorf("load canonical self display_name: %w", err)
+		}
+		selfDisplayName = strings.TrimSpace(selfDisplayName)
+		if selfDisplayName == "" {
+			selfDisplayName = SelfDisplayName
+		}
+		if _, err := conn.ExecContext(ctx, `
+			UPDATE session_speakers
+			SET speaker_id = ?,
+			    display_name = COALESCE(NULLIF(display_name, ''), ?),
+			    resolution_source = CASE WHEN resolution_source = '' THEN 'dual_track' ELSE resolution_source END,
+			    confidence = CASE WHEN confidence = 0 THEN 1.0 ELSE confidence END,
+			    confirmed_at = CASE WHEN confirmed_at = '' THEN COALESCE(NULLIF(updated_at, ''), ?) ELSE confirmed_at END
+			WHERE speaker_label = ? AND (speaker_id IS NULL OR speaker_id = '')
+		`, canonicalSelfID, selfDisplayName, nowStr, SelfSpeakerLabel); err != nil {
+			return fmt.Errorf("bind legacy dual-track self session_speakers: %w", err)
+		}
+	}
+
+	dupJobRows, err := conn.QueryContext(ctx, `
+		SELECT id, session_id
+		FROM jobs
+		WHERE job_type = 'voiceprint' AND status IN ('queued', 'processing') AND session_id IS NOT NULL
+		ORDER BY CASE WHEN status = 'processing' THEN 0 ELSE 1 END, created_at ASC, id ASC
+	`)
+	if err != nil {
+		return fmt.Errorf("query active voiceprint jobs for dedup: %w", err)
+	}
+	seenSession := make(map[string]bool)
+	var extraJobIDs []string
+	for dupJobRows.Next() {
+		var jid, sid string
+		if err := dupJobRows.Scan(&jid, &sid); err != nil {
+			_ = dupJobRows.Close()
+			return fmt.Errorf("scan active voiceprint job for dedup: %w", err)
+		}
+		if seenSession[sid] {
+			extraJobIDs = append(extraJobIDs, jid)
+		} else {
+			seenSession[sid] = true
+		}
+	}
+	if err := dupJobRows.Err(); err != nil {
+		_ = dupJobRows.Close()
+		return fmt.Errorf("iterate active voiceprint jobs for dedup: %w", err)
+	}
+	if err := dupJobRows.Close(); err != nil {
+		return fmt.Errorf("close active voiceprint jobs for dedup: %w", err)
+	}
+	for _, jid := range extraJobIDs {
+		if _, err := conn.ExecContext(ctx, `
+			UPDATE jobs
+			SET status = 'done', stage = 'superseded', lease_until = NULL, lease_token = '', updated_at = ?
+			WHERE id = ?
+		`, nowStr, jid); err != nil {
+			return fmt.Errorf("settle duplicate active voiceprint job %s: %w", jid, err)
+		}
+	}
+
 	return nil
 }

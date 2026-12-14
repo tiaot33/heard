@@ -773,10 +773,7 @@ func speakerLabelMatchesQuery(cs *cachedSession, lbl, want string) bool {
 	if want == "" {
 		return true
 	}
-	if want == stats.SelfSpeakerLabel {
-		return lbl == stats.SelfSpeakerLabel
-	}
-	if want == stats.SelfDisplayName {
+	if want == stats.SelfSpeakerLabel || want == stats.SelfDisplayName {
 		return cs.isSelfLabel(lbl)
 	}
 	if lbl == want {

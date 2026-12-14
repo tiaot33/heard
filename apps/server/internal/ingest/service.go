@@ -1037,7 +1037,7 @@ func lookupSliceJobForRaw(ctx context.Context, tx *sql.Tx, rawID, fallbackStatus
 	var jobID, status string
 	err := tx.QueryRowContext(ctx, `
 		SELECT id, status FROM jobs
-		WHERE raw_recording_id = ?
+		WHERE raw_recording_id = ? AND job_type = 'slice'
 		ORDER BY created_at DESC
 		LIMIT 1
 	`, rawID).Scan(&jobID, &status)
@@ -1128,7 +1128,7 @@ func (s *Service) lookupExistingReadOnly(ctx context.Context, hash string) (Resu
 	if rawErr == nil {
 		var jobID, status string
 		err := s.store.Reader().QueryRowContext(ctx, `
-			SELECT id, status FROM jobs WHERE raw_recording_id = ? ORDER BY created_at DESC LIMIT 1
+			SELECT id, status FROM jobs WHERE raw_recording_id = ? AND job_type = 'slice' ORDER BY created_at DESC LIMIT 1
 		`, rawID).Scan(&jobID, &status)
 		if errors.Is(err, sql.ErrNoRows) {
 			status = cmp.Or(rawStatus, "queued")
@@ -1173,7 +1173,7 @@ func (s *Service) lookupExistingReadOnly(ctx context.Context, hash string) (Resu
 	var jobID, status string
 	err = s.store.Reader().QueryRowContext(ctx, `
 		SELECT id, status FROM jobs
-		WHERE asset_id = ? OR asset_id = ?
+		WHERE (asset_id = ? OR asset_id = ?) AND job_type = 'transcribe'
 		ORDER BY CASE WHEN asset_id = ? THEN 0 ELSE 1 END, created_at DESC
 		LIMIT 1
 	`, preferredAssetID, primaryAssetID, preferredAssetID).Scan(&jobID, &status)
@@ -1199,7 +1199,7 @@ func lookupJobForAsset(ctx context.Context, tx *sql.Tx, sessionID, assetID, role
 	var jobID, status string
 	err := tx.QueryRowContext(ctx, `
 		SELECT id, status FROM jobs
-		WHERE asset_id = ?
+		WHERE asset_id = ? AND job_type = 'transcribe'
 		ORDER BY created_at DESC
 		LIMIT 1
 	`, assetID).Scan(&jobID, &status)
@@ -1216,7 +1216,7 @@ func lookupSessionPrimaryJob(ctx context.Context, tx *sql.Tx, sessionID, primary
 	var jobID, status string
 	err := tx.QueryRowContext(ctx, `
 		SELECT id, status FROM jobs
-		WHERE session_id = ? AND (? = '' OR asset_id = ?)
+		WHERE session_id = ? AND job_type = 'transcribe' AND (? = '' OR asset_id = ?)
 		ORDER BY created_at DESC
 		LIMIT 1
 	`, sessionID, primaryAssetID, primaryAssetID).Scan(&jobID, &status)

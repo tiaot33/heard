@@ -162,14 +162,18 @@ type SemanticChunk struct {
 }
 
 type SessionSpeaker struct {
-	SessionID      string
-	SpeakerLabel   string
-	SpeakerID      string
-	DisplayName    string
-	TalkDurationMs int64
-	TurnCount      int
-	TalkRatio      float64
-	UpdatedAt      string
+	SessionID        string
+	SpeakerLabel     string
+	SpeakerID        string
+	DisplayName      string
+	IsSelf           bool
+	TalkDurationMs   int64
+	TurnCount        int
+	TalkRatio        float64
+	ResolutionSource string
+	Confidence       float64
+	ConfirmedAt      string
+	UpdatedAt        string
 }
 
 type EditDraft struct {
@@ -236,14 +240,41 @@ func parseTimestamp(raw string) (time.Time, bool) {
 }
 
 func (s *Store) ClaimNextJob(ctx context.Context, now time.Time, leaseTTL time.Duration) (Job, bool, error) {
-	return s.claimNextJob(ctx, now, leaseTTL, false)
+	return s.ClaimNextJobOfTypes(ctx, now, leaseTTL, []string{"slice", "transcribe", "voiceprint"})
 }
 
 func (s *Store) ClaimNextSliceJob(ctx context.Context, now time.Time, leaseTTL time.Duration) (Job, bool, error) {
-	return s.claimNextJob(ctx, now, leaseTTL, true)
+	return s.ClaimNextJobOfTypes(ctx, now, leaseTTL, []string{"slice"})
 }
 
-func (s *Store) claimNextJob(ctx context.Context, now time.Time, leaseTTL time.Duration, sliceOnly bool) (Job, bool, error) {
+func buildJobTypeClause(jobTypes []string) (string, bool) {
+	allowed := map[string]bool{
+		"slice":      true,
+		"transcribe": true,
+		"voiceprint": true,
+	}
+	var quoted []string
+	seen := make(map[string]bool, len(jobTypes))
+	for _, jt := range jobTypes {
+		t := strings.TrimSpace(jt)
+		if !allowed[t] || seen[t] {
+			continue
+		}
+		seen[t] = true
+		quoted = append(quoted, "'"+t+"'")
+	}
+	if len(quoted) == 0 {
+		return "", false
+	}
+	return "j.job_type IN (" + strings.Join(quoted, ", ") + ")", true
+}
+
+func (s *Store) ClaimNextJobOfTypes(ctx context.Context, now time.Time, leaseTTL time.Duration, jobTypes []string) (Job, bool, error) {
+	jobTypeClause, ok := buildJobTypeClause(jobTypes)
+	if !ok {
+		return Job{}, false, nil
+	}
+
 	nowUTC := now.UTC()
 	nowStr := FormatTimestamp(nowUTC)
 	leaseUntilStr := FormatTimestamp(nowUTC.Add(leaseTTL))
@@ -253,13 +284,8 @@ func (s *Store) claimNextJob(ctx context.Context, now time.Time, leaseTTL time.D
 		claimed bool
 	)
 
-	jobTypeClause := `j.job_type IN ('slice', 'transcribe')`
-	if sliceOnly {
-		jobTypeClause = `j.job_type = 'slice'`
-	}
-
 	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
-		if err := failExhaustedExpiredJobs(ctx, tx, nowUTC, nowStr, sliceOnly); err != nil {
+		if err := failExhaustedExpiredJobs(ctx, tx, nowUTC, nowStr, jobTypeClause); err != nil {
 			return err
 		}
 
@@ -276,7 +302,7 @@ func (s *Store) claimNextJob(ctx context.Context, now time.Time, leaseTTL time.D
 			      OR
 			      (j.status = 'processing' AND j.lease_until IS NOT NULL AND unixepoch(j.lease_until, 'subsec') <= unixepoch(?, 'subsec') + 1)
 			  )
-			ORDER BY j.created_at ASC, j.id ASC
+			ORDER BY CASE WHEN j.job_type = 'voiceprint' THEN 1 ELSE 0 END ASC, j.created_at ASC, j.id ASC
 		`, nowStr, nowStr)
 		if err != nil {
 			return fmt.Errorf("select runnable jobs: %w", err)
@@ -353,7 +379,7 @@ func (s *Store) claimNextJob(ctx context.Context, now time.Time, leaseTTL time.D
 			`, nowStr, job.RawRecordingID); err != nil {
 				return fmt.Errorf("mark raw recording %s processing: %w", job.RawRecordingID, err)
 			}
-		} else if assetRole == "primary" && assetSessionID == job.SessionID {
+		} else if job.JobType == "transcribe" && assetRole == "primary" && assetSessionID == job.SessionID {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE sessions
 				SET status = 'processing', updated_at = ?
@@ -390,11 +416,7 @@ func isJobClaimableAt(status string, leaseUntil sql.NullString, now time.Time) b
 	return false
 }
 
-func failExhaustedExpiredJobs(ctx context.Context, tx *sql.Tx, now time.Time, nowStr string, sliceOnly bool) error {
-	jobTypeClause := `j.job_type IN ('slice', 'transcribe')`
-	if sliceOnly {
-		jobTypeClause = `j.job_type = 'slice'`
-	}
+func failExhaustedExpiredJobs(ctx context.Context, tx *sql.Tx, now time.Time, nowStr, jobTypeClause string) error {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT j.id, j.job_type, COALESCE(j.session_id, ''), COALESCE(j.raw_recording_id, ''),
 		       j.lease_until, COALESCE(a.role, ''), COALESCE(a.session_id, '')
@@ -460,6 +482,21 @@ func failExhaustedExpiredJobs(ctx context.Context, tx *sql.Tx, now time.Time, no
 				WHERE id = ? AND status != 'done'
 			`, nowStr, ej.rawRecordingID); err != nil {
 				return fmt.Errorf("fail raw recording %s for exhausted job: %w", ej.rawRecordingID, err)
+			}
+			continue
+		}
+		if ej.jobType == "voiceprint" {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE jobs
+				SET status = 'failed',
+				    stage = 'failed',
+				    lease_until = NULL,
+				    lease_token = '',
+				    last_error = CASE WHEN last_error != '' THEN last_error ELSE 'lease expired after max attempts' END,
+				    updated_at = ?
+				WHERE id = ?
+			`, nowStr, ej.id); err != nil {
+				return fmt.Errorf("fail exhausted voiceprint job %s: %w", ej.id, err)
 			}
 			continue
 		}
@@ -583,7 +620,7 @@ func (s *Store) UpdateJobStage(ctx context.Context, jobID, leaseToken, stage str
 		if err != nil {
 			return err
 		}
-		if owned.jobType != "slice" {
+		if owned.jobType == "transcribe" {
 			if err := assertPrimaryAsset(owned); err != nil {
 				return err
 			}
@@ -613,7 +650,7 @@ func (s *Store) RequeueJob(ctx context.Context, jobID, leaseToken string, retryA
 		if err != nil {
 			return err
 		}
-		if owned.jobType != "slice" && (owned.assetRole != "primary" || owned.assetSessionID != owned.sessionID) {
+		if owned.jobType == "transcribe" && (owned.assetRole != "primary" || owned.assetSessionID != owned.sessionID) {
 			return settleSupersededJobTx(ctx, tx, jobID, leaseToken, nowStr)
 		}
 		res, err := tx.ExecContext(ctx, `
@@ -641,6 +678,9 @@ func (s *Store) RequeueJob(ctx context.Context, jobID, leaseToken string, retryA
 			}
 			return nil
 		}
+		if owned.jobType == "voiceprint" {
+			return nil
+		}
 		return syncPendingSessionStatusTx(ctx, tx, owned.sessionID, jobID, nowStr)
 	})
 }
@@ -653,7 +693,7 @@ func (s *Store) ReleaseJobOnShutdown(ctx context.Context, jobID, leaseToken stri
 		if err != nil {
 			return err
 		}
-		if owned.jobType != "slice" && (owned.assetRole != "primary" || owned.assetSessionID != owned.sessionID) {
+		if owned.jobType == "transcribe" && (owned.assetRole != "primary" || owned.assetSessionID != owned.sessionID) {
 			return settleSupersededJobTx(ctx, tx, jobID, leaseToken, nowStr)
 		}
 		res, err := tx.ExecContext(ctx, `
@@ -681,6 +721,9 @@ func (s *Store) ReleaseJobOnShutdown(ctx context.Context, jobID, leaseToken stri
 			}
 			return nil
 		}
+		if owned.jobType == "voiceprint" {
+			return nil
+		}
 		return syncPendingSessionStatusTx(ctx, tx, owned.sessionID, jobID, nowStr)
 	})
 }
@@ -693,7 +736,7 @@ func (s *Store) FailJob(ctx context.Context, jobID, leaseToken, lastErr string, 
 		if err != nil {
 			return err
 		}
-		if owned.jobType != "slice" && (owned.assetRole != "primary" || owned.assetSessionID != owned.sessionID) {
+		if owned.jobType == "transcribe" && (owned.assetRole != "primary" || owned.assetSessionID != owned.sessionID) {
 			return settleSupersededJobTx(ctx, tx, jobID, leaseToken, nowStr)
 		}
 		res, err := tx.ExecContext(ctx, `
@@ -720,6 +763,9 @@ func (s *Store) FailJob(ctx context.Context, jobID, leaseToken, lastErr string, 
 			`, nowStr, owned.rawRecordingID); err != nil {
 				return fmt.Errorf("fail raw recording: %w", err)
 			}
+			return nil
+		}
+		if owned.jobType == "voiceprint" {
 			return nil
 		}
 		if _, err := tx.ExecContext(ctx, `
@@ -1620,12 +1666,15 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 		}
 
 		type preservedSpeaker struct {
-			speakerID   sql.NullString
-			displayName string
+			speakerID        sql.NullString
+			displayName      string
+			resolutionSource string
+			confidence       float64
+			confirmedAt      string
 		}
 		existingSpeakers := make(map[string]preservedSpeaker)
 		spRows, err := tx.QueryContext(ctx, `
-			SELECT speaker_label, speaker_id, display_name
+			SELECT speaker_label, speaker_id, display_name, resolution_source, confidence, confirmed_at
 			FROM session_speakers
 			WHERE session_id = ?
 		`, p.SessionID)
@@ -1637,7 +1686,7 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 				label string
 				ps    preservedSpeaker
 			)
-			if err := spRows.Scan(&label, &ps.speakerID, &ps.displayName); err != nil {
+			if err := spRows.Scan(&label, &ps.speakerID, &ps.displayName, &ps.resolutionSource, &ps.confidence, &ps.confirmedAt); err != nil {
 				_ = spRows.Close()
 				return fmt.Errorf("scan existing session speaker: %w", err)
 			}
@@ -1655,11 +1704,24 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 			return fmt.Errorf("delete existing session speakers: %w", err)
 		}
 		if len(p.Speakers) > 0 {
+			var selfSpeaker *Speaker
+			for _, sp := range p.Speakers {
+				if sp.SpeakerLabel == SelfSpeakerLabel {
+					sObj, err := EnsureSelfSpeakerTx(ctx, tx, nowStr)
+					if err != nil {
+						return err
+					}
+					selfSpeaker = &sObj
+					break
+				}
+			}
+
 			stmt, err := tx.PrepareContext(ctx, `
 				INSERT INTO session_speakers (
 					session_id, speaker_label, speaker_id, display_name,
-					talk_duration_ms, turn_count, talk_ratio, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+					talk_duration_ms, turn_count, talk_ratio,
+					resolution_source, confidence, confirmed_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`)
 			if err != nil {
 				return fmt.Errorf("prepare session speaker insert: %w", err)
@@ -1668,6 +1730,9 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 
 			for _, sp := range p.Speakers {
 				displayName := sp.DisplayName
+				resolutionSource := sp.ResolutionSource
+				confidence := sp.Confidence
+				confirmedAt := sp.ConfirmedAt
 				var speakerID any
 				if sp.SpeakerID != "" {
 					speakerID = sp.SpeakerID
@@ -1679,10 +1744,29 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 					if prev.speakerID.Valid && speakerID == nil {
 						speakerID = prev.speakerID.String
 					}
+					if prev.resolutionSource != "" && resolutionSource == "" {
+						resolutionSource = prev.resolutionSource
+					}
+					if prev.confidence > 0 && confidence == 0 {
+						confidence = prev.confidence
+					}
+					if prev.confirmedAt != "" && confirmedAt == "" {
+						confirmedAt = prev.confirmedAt
+					}
+				}
+				if sp.SpeakerLabel == SelfSpeakerLabel && selfSpeaker != nil {
+					speakerID = selfSpeaker.ID
+					displayName = cmp.Or(selfSpeaker.DisplayName, SelfDisplayName)
+					resolutionSource = "dual_track"
+					confidence = 1.0
+					if confirmedAt == "" {
+						confirmedAt = nowStr
+					}
 				}
 				if _, err := stmt.ExecContext(ctx,
 					p.SessionID, sp.SpeakerLabel, speakerID, displayName,
-					sp.TalkDurationMs, sp.TurnCount, sp.TalkRatio, nowStr,
+					sp.TalkDurationMs, sp.TurnCount, sp.TalkRatio,
+					resolutionSource, confidence, confirmedAt, nowStr,
 				); err != nil {
 					return fmt.Errorf("insert session speaker %q: %w", sp.SpeakerLabel, err)
 				}
@@ -1943,12 +2027,16 @@ func (s *Store) ListSemanticChunks(ctx context.Context, sessionID string) ([]Sem
 
 func (s *Store) ListSessionSpeakers(ctx context.Context, sessionID string) ([]SessionSpeaker, error) {
 	rows, err := s.reader.QueryContext(ctx, `
-		SELECT session_id, speaker_label, speaker_id, display_name,
-		       talk_duration_ms, turn_count, talk_ratio, updated_at
-		FROM session_speakers
-		WHERE session_id = ?
-		ORDER BY talk_duration_ms DESC, speaker_label ASC
-	`, sessionID)
+		SELECT ss.session_id, ss.speaker_label, ss.speaker_id, ss.display_name,
+		       COALESCE(spk.is_self, 0),
+		       ss.talk_duration_ms, ss.turn_count, ss.talk_ratio,
+		       ss.resolution_source, ss.confidence, ss.confirmed_at, ss.updated_at
+		FROM session_speakers ss
+		LEFT JOIN speakers spk ON spk.id = ss.speaker_id
+		WHERE ss.session_id = ?
+		ORDER BY CASE WHEN ss.speaker_label = ? OR COALESCE(spk.is_self, 0) = 1 THEN 0 ELSE 1 END,
+		         ss.talk_duration_ms DESC, ss.speaker_label ASC
+	`, sessionID, SelfSpeakerLabel)
 	if err != nil {
 		return nil, err
 	}
@@ -1959,16 +2047,20 @@ func (s *Store) ListSessionSpeakers(ctx context.Context, sessionID string) ([]Se
 		var (
 			sp        SessionSpeaker
 			speakerID sql.NullString
+			isSelfInt int
 		)
 		if err := rows.Scan(
 			&sp.SessionID, &sp.SpeakerLabel, &speakerID, &sp.DisplayName,
-			&sp.TalkDurationMs, &sp.TurnCount, &sp.TalkRatio, &sp.UpdatedAt,
+			&isSelfInt,
+			&sp.TalkDurationMs, &sp.TurnCount, &sp.TalkRatio,
+			&sp.ResolutionSource, &sp.Confidence, &sp.ConfirmedAt, &sp.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
 		if speakerID.Valid {
 			sp.SpeakerID = speakerID.String
 		}
+		sp.IsSelf = sp.SpeakerLabel == SelfSpeakerLabel || isSelfInt != 0
 		out = append(out, sp)
 	}
 	return out, rows.Err()
