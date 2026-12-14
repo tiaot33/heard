@@ -375,4 +375,19 @@ func TestUpdateSessionKindTransitionsReconcileDuplicatesAndSingleEmbedSearch(t *
 	if err != nil || ovExtFromNoise.DuplicateOfSessionID != "dual-k" {
 		t.Fatalf("bean-noise-k should fold to dual-k after restoring from media_or_noise, got (%+v, %v)", ovExtFromNoise, err)
 	}
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		UPDATE sessions SET status = 'failed' WHERE id = 'dual-k'
+	`); err != nil {
+		t.Fatalf("set dual-k failed: %v", err)
+	}
+	if _, err := svc.UpdateSession(ctx, "dual-k", UpdateSessionInput{Kind: new(db.SessionKindMediaOrNoise)}); err != nil {
+		t.Fatalf("UpdateSession failed dual-k -> media_or_noise: %v", err)
+	}
+	for _, childID := range []string{"bean-k", "bean-noise-k"} {
+		ovChild, err := svc.GetSessionOverview(ctx, childID)
+		if err != nil || ovChild.DuplicateOfSessionID != "" {
+			t.Fatalf("child %s must resurface when failed dual-k is marked media_or_noise, got (%+v, %v)", childID, ovChild, err)
+		}
+	}
 }

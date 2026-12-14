@@ -591,3 +591,69 @@ func TestIngestAppendChunkClearsDuplicateOfAndPreservesDismissed(t *testing.T) {
 		t.Fatalf("dedup_dismissed=%v, want preserved true", sess.DedupDismissed)
 	}
 }
+
+func TestIngestAppendChunkToDoneDualReevaluatesFoldedChild(t *testing.T) {
+	ctx := t.Context()
+	store, svc, _ := newTestEnv(t)
+
+	wav0 := makeTestWAV(2, 16000, 2000, 0x71)
+	wav1 := makeTestWAV(2, 16000, 2000, 0x72)
+
+	res0, err := svc.IngestStream(ctx, Meta{
+		SchemaVersion:   SchemaVersion,
+		SessionClientID: "dual-multi-1",
+		ChunkIndex:      new(0),
+		IsFinalChunk:    new(false),
+		SourceType:      "desktop_macos",
+		ChannelLayout:   "dual_me_remote",
+		Codec:           "wav",
+		StartedAt:       "2026-12-14T09:00:00Z",
+		EndedAt:         "2026-12-14T09:02:00Z",
+		DurationMs:      new(int64(120000)),
+		SHA256:          sha256Hex(wav0),
+	}, "dual-0.wav", bytes.NewReader(wav0))
+	if err != nil {
+		t.Fatalf("ingest dual chunk 0: %v", err)
+	}
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		UPDATE sessions SET status = 'done' WHERE id = ?
+	`, res0.SessionID); err != nil {
+		t.Fatalf("mark dual done: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (
+			id, title, kind, duplicate_of_session_id, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at
+		) VALUES (
+			'bean-child-reopen', 'Bean Child', 'conversation', ?, 'offline_bean',
+			'2026-12-14T09:00:00Z', '2026-12-14T09:02:00Z', 120000, 'done',
+			'2026-12-14T09:02:00Z', '2026-12-14T09:02:00Z'
+		)
+	`, res0.SessionID); err != nil {
+		t.Fatalf("seed folded bean child: %v", err)
+	}
+
+	if _, err := svc.IngestStream(ctx, Meta{
+		SchemaVersion:   SchemaVersion,
+		SessionClientID: "dual-multi-1",
+		ChunkIndex:      new(1),
+		IsFinalChunk:    new(true),
+		SourceType:      "desktop_macos",
+		ChannelLayout:   "dual_me_remote",
+		Codec:           "wav",
+		StartedAt:       "2026-12-14T09:02:00Z",
+		EndedAt:         "2026-12-14T09:04:00Z",
+		DurationMs:      new(int64(120000)),
+		SHA256:          sha256Hex(wav1),
+	}, "dual-1.wav", bytes.NewReader(wav1)); err != nil {
+		t.Fatalf("ingest dual chunk 1: %v", err)
+	}
+
+	child, err := store.GetSession(ctx, "bean-child-reopen")
+	if err != nil {
+		t.Fatalf("GetSession bean-child-reopen: %v", err)
+	}
+	if child.DuplicateOfSessionID != "" {
+		t.Fatalf("bean-child-reopen duplicate_of_session_id = %q, want empty after dual reopened to queued", child.DuplicateOfSessionID)
+	}
+}

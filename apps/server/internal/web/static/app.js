@@ -129,12 +129,10 @@
     activeUploadXHR: null,
     activeProbeCancel: null,
     statsReqSeq: 0,
-    sessionsReqSeq: 0,
-    searchReqSeq: 0,
+    sessionQuerySeq: 0,
     detailReqSeq: 0,
     transcriptReqSeq: 0,
-    sessionEditReqSeq: 0,
-    undeduplicateReqSeq: 0,
+    sessionMutSeq: 0,
     speakerRenameReqSeq: 0,
     draftsReqSeq: 0,
     pendingCountReqSeq: 0,
@@ -425,12 +423,10 @@
     showAlert("");
     cancelActiveUpload();
     state.statsReqSeq += 1;
-    state.sessionsReqSeq += 1;
-    state.searchReqSeq += 1;
+    state.sessionQuerySeq += 1;
     state.detailReqSeq += 1;
     state.transcriptReqSeq += 1;
-    state.sessionEditReqSeq += 1;
-    state.undeduplicateReqSeq += 1;
+    state.sessionMutSeq += 1;
     state.speakerRenameReqSeq += 1;
     state.draftsReqSeq += 1;
     state.pendingCountReqSeq += 1;
@@ -730,7 +726,7 @@
       $("sessions-load-more").disabled = true;
     }
     showAlert("");
-    const seq = ++state.sessionsReqSeq;
+    const seq = ++state.sessionQuerySeq;
     const params = new URLSearchParams();
     params.set("limit", "20");
     const st = $("filter-source-type").value.trim();
@@ -755,7 +751,7 @@
 
     try {
       const data = await apiFetch(`/api/v1/sessions?${params.toString()}`);
-      if (seq !== state.sessionsReqSeq || !state.token) return;
+      if (seq !== state.sessionQuerySeq || !state.token) return;
       const incoming = Array.isArray(data && data.sessions) ? data.sessions : [];
       state.sessions = append ? state.sessions.concat(incoming) : incoming;
       state.sessionsNextCursor = (data && data.next_cursor) || "";
@@ -765,7 +761,7 @@
       updateFoldControls();
       renderSessionList();
     } catch (err) {
-      if (seq !== state.sessionsReqSeq || !state.token) return;
+      if (seq !== state.sessionQuerySeq || !state.token) return;
       showAlert(`加载会话列表失败：${err.message}`);
     } finally {
       if (append) {
@@ -800,7 +796,7 @@
     showAlert("");
     state.searchMode = true;
     state.searchQuery = q;
-    const seq = ++state.searchReqSeq;
+    const seq = ++state.sessionQuerySeq;
     const params = new URLSearchParams();
     params.set("q", q);
     params.set("limit", "30");
@@ -827,14 +823,14 @@
 
     try {
       const data = await apiFetch(`/api/v1/search?${params.toString()}`);
-      if (seq !== state.searchReqSeq || !state.token) return;
+      if (seq !== state.sessionQuerySeq || !state.token) return;
       state.searchResults = Array.isArray(data && data.results) ? data.results : [];
       state.hiddenNoiseCount = Number(data && data.hidden_noise_count) || 0;
       state.hiddenDuplicateCount = Number(data && data.hidden_duplicate_count) || 0;
       updateFoldControls();
       renderSessionList();
     } catch (err) {
-      if (seq !== state.searchReqSeq || !state.token) return;
+      if (seq !== state.sessionQuerySeq || !state.token) return;
       state.searchResults = [];
       state.hiddenNoiseCount = 0;
       state.hiddenDuplicateCount = 0;
@@ -1045,8 +1041,7 @@
       : null;
     state.pendingDeleteSessionId = "";
     state.pendingDeleteSessionTitle = "";
-    state.sessionEditReqSeq += 1;
-    state.undeduplicateReqSeq += 1;
+    state.sessionMutSeq += 1;
     state.speakerRenameReqSeq += 1;
     state.transcriptStartedAt = "";
     state.transcriptEntries = [];
@@ -1319,7 +1314,7 @@
       return;
     }
     const targetSessionId = detail.session_id;
-    const seq = ++state.undeduplicateReqSeq;
+    const seq = ++state.sessionMutSeq;
     const btn = $("detail-undeduplicate-btn");
     if (btn) btn.disabled = true;
     showAlert("");
@@ -1329,8 +1324,8 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ undeduplicate: true }),
       });
-      if (seq !== state.undeduplicateReqSeq || !state.token) return;
-      if (state.selectedSessionId === targetSessionId) {
+      if (!state.token) return;
+      if (seq === state.sessionMutSeq && state.selectedSessionId === targetSessionId) {
         const existingAssets =
           (state.selectedSessionDetail && state.selectedSessionDetail.session_id === targetSessionId
             ? state.selectedSessionDetail.audio_assets
@@ -1339,11 +1334,11 @@
         renderDetailDuplicateInfo(state.selectedSessionDetail);
       }
       await runSessionQuery();
-      if (seq !== state.undeduplicateReqSeq || !state.token) return;
+      if (seq !== state.sessionMutSeq || !state.token) return;
       showAlert("已取消折叠，该会话将作为独立会话显示。", "success");
     } catch (err) {
-      if (seq !== state.undeduplicateReqSeq || !state.token) return;
-      if (btn) btn.disabled = false;
+      if (seq !== state.sessionMutSeq || !state.token) return;
+      if (btn && state.selectedSessionId === targetSessionId) btn.disabled = false;
       showAlert(`取消折叠失败：${err.message}`);
     }
   }
@@ -1513,7 +1508,7 @@
     const kind = kindInput ? normalizeKind(kindInput.value.trim()) : "";
 
     const targetSessionId = detail.session_id;
-    const seq = ++state.sessionEditReqSeq;
+    const seq = ++state.sessionMutSeq;
     const saveBtn = $("detail-edit-save-btn");
     saveBtn.disabled = true;
     showAlert("");
@@ -1530,6 +1525,10 @@
       const resolvedKind = updated.kind || kind || detail.kind || "";
       const kindChanged = updated.kind !== detail.kind;
       const duplicateChanged = (updated.duplicate_of_session_id || "") !== (detail.duplicate_of_session_id || "");
+      if (seq !== state.sessionMutSeq || state.selectedSessionId !== targetSessionId) {
+        await runSessionQuery();
+        return;
+      }
       state.sessions = state.sessions.map((s) =>
         s.session_id === targetSessionId
           ? {
@@ -1552,12 +1551,6 @@
           : hit
       );
       renderSessionList();
-      if (seq !== state.sessionEditReqSeq || state.selectedSessionId !== targetSessionId) {
-        if (kindChanged || duplicateChanged) {
-          await runSessionQuery();
-        }
-        return;
-      }
       const existingAssets =
         (state.selectedSessionDetail && state.selectedSessionDetail.session_id === targetSessionId
           ? state.selectedSessionDetail.audio_assets
@@ -1585,20 +1578,18 @@
       $("detail-edit-form").classList.add("hidden");
       if (kindChanged || duplicateChanged) {
         await runSessionQuery();
-        if (seq !== state.sessionEditReqSeq || !state.token) return;
+        if (seq !== state.sessionMutSeq || !state.token) return;
       }
       if ($("global-alert").classList.contains("hidden")) {
         showAlert("会话信息已更新。", "success");
       }
     } catch (err) {
-      if (seq !== state.sessionEditReqSeq || !state.token || state.selectedSessionId !== targetSessionId) {
+      if (seq !== state.sessionMutSeq || !state.token || state.selectedSessionId !== targetSessionId) {
         return;
       }
       showAlert(`更新会话失败：${err.message}`);
     } finally {
-      if (seq === state.sessionEditReqSeq) {
-        saveBtn.disabled = false;
-      }
+      saveBtn.disabled = false;
     }
   }
 
@@ -1617,6 +1608,7 @@
       showAlert("当前选中的会话已切换，已取消删除操作。");
       return;
     }
+    const seq = ++state.sessionMutSeq;
     const confirmBtn = $("detail-delete-confirm-btn");
     const cancelBtn = $("detail-delete-cancel-btn");
     confirmBtn.disabled = true;
@@ -1628,15 +1620,14 @@
         headers: { "Content-Type": "application/json" },
         body: "{}",
       });
-      state.pendingDeleteSessionId = "";
-      state.pendingDeleteSessionTitle = "";
+      if (!state.token) return;
+      if (state.pendingDeleteSessionId === targetId) {
+        state.pendingDeleteSessionId = "";
+        state.pendingDeleteSessionTitle = "";
+      }
       state.sessions = state.sessions.filter((s) => s.session_id !== targetId);
       state.searchResults = state.searchResults.filter((h) => h.session_id !== targetId);
 
-      const detail = state.selectedSessionDetail;
-      const hadDuplicates = Array.isArray(detail && detail.duplicate_sessions) && detail.duplicate_sessions.length > 0;
-      const wasDuplicate = Boolean(detail && detail.duplicate_of_session_id);
-      const wasNoise = Boolean(detail && detail.kind === "media_or_noise");
       if (state.selectedSessionId === targetId) {
         state.selectedSessionId = "";
         state.selectedSessionDetail = null;
@@ -1649,15 +1640,13 @@
         resetAudioPlayer();
         clearVisibleSessionDetail();
       }
-      if (hadDuplicates || wasDuplicate || wasNoise) {
-        await runSessionQuery();
-      } else {
-        renderSessionList();
-      }
+      await runSessionQuery();
       await refreshPendingCount();
+      if (seq !== state.sessionMutSeq || !state.token) return;
       const deletedFiles = (res && res.files_deleted) || 0;
       showAlert(`会话已删除（清理 ${deletedFiles} 个独享原声文件）。`, "success");
     } catch (err) {
+      if (seq !== state.sessionMutSeq || !state.token) return;
       showAlert(`删除会话失败：${err.message}`);
     } finally {
       confirmBtn.disabled = false;

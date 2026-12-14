@@ -28,7 +28,7 @@ func ReconcileSessionDuplicatesTx(ctx context.Context, tx *sql.Tx, sessionID, no
 	if err != nil {
 		return err
 	}
-	if !ok || target.status != "done" {
+	if !ok {
 		return nil
 	}
 
@@ -38,60 +38,59 @@ func ReconcileSessionDuplicatesTx(ctx context.Context, tx *sql.Tx, sessionID, no
 	}
 
 	if !isDual {
-		if !target.timestampTrusted {
-			return nil
-		}
 		return reconcileExternalSessionTx(ctx, tx, target, nowStr)
 	}
 
-	if !target.timestampTrusted {
-		rows, err := tx.QueryContext(ctx, `
+	canServePrimary := target.status == "done" && target.kind != SessionKindMediaOrNoise && target.timestampTrusted
+	winStart := FormatTimestamp(target.startedAt.Add(-dedupCandidateMargin))
+	winEnd := FormatTimestamp(target.endedAt.Add(dedupCandidateMargin))
+
+	var rows *sql.Rows
+	if canServePrimary {
+		rows, err = tx.QueryContext(ctx, `
 			SELECT s.id, s.kind, s.started_at, s.ended_at, s.duration_ms, s.status,
 			       s.timestamp_trusted, s.duplicate_of_session_id, s.dedup_dismissed
 			FROM sessions s
 			WHERE s.id != ?
-			  AND s.duplicate_of_session_id = ?
+			  AND (
+			      s.duplicate_of_session_id = ?
+			      OR (
+			          s.status = 'done'
+			          AND s.timestamp_trusted = 1
+			          AND s.kind != ?
+			          AND s.dedup_dismissed = 0
+			          AND NOT EXISTS (
+			              SELECT 1 FROM audio_assets a
+			              WHERE a.session_id = s.id AND a.role = 'primary' AND a.channel_layout = 'dual_me_remote'
+			          )
+			          AND unixepoch(s.ended_at, 'subsec') >= unixepoch(?, 'subsec')
+			          AND unixepoch(s.started_at, 'subsec') <= unixepoch(?, 'subsec')
+			      )
+			  )
 			ORDER BY unixepoch(s.started_at, 'subsec') ASC, s.id ASC
-		`, sessionID, sessionID)
-		if err != nil {
-			return fmt.Errorf("query bound duplicate sessions for untrusted dual %s: %w", sessionID, err)
-		}
-		externals, err := collectDedupSessionMetas(rows)
-		if err != nil {
-			return err
-		}
-		for _, ext := range externals {
-			if err := reconcileExternalSessionTx(ctx, tx, ext, nowStr); err != nil {
-				return err
-			}
-		}
-		return nil
+		`, sessionID, sessionID, SessionKindMediaOrNoise, winStart, winEnd)
+	} else {
+		rows, err = tx.QueryContext(ctx, `
+			SELECT s.id, s.kind, s.started_at, s.ended_at, s.duration_ms, s.status,
+			       s.timestamp_trusted, s.duplicate_of_session_id, s.dedup_dismissed
+			FROM sessions s
+			WHERE s.id != ?
+			  AND (
+			      s.duplicate_of_session_id = ?
+			      OR (
+			          s.status = 'done'
+			          AND s.duplicate_of_session_id != ''
+			          AND NOT EXISTS (
+			              SELECT 1 FROM audio_assets a
+			              WHERE a.session_id = s.id AND a.role = 'primary' AND a.channel_layout = 'dual_me_remote'
+			          )
+			          AND unixepoch(s.ended_at, 'subsec') >= unixepoch(?, 'subsec')
+			          AND unixepoch(s.started_at, 'subsec') <= unixepoch(?, 'subsec')
+			      )
+			  )
+			ORDER BY unixepoch(s.started_at, 'subsec') ASC, s.id ASC
+		`, sessionID, sessionID, winStart, winEnd)
 	}
-
-	winStart := FormatTimestamp(target.startedAt.Add(-dedupCandidateMargin))
-	winEnd := FormatTimestamp(target.endedAt.Add(dedupCandidateMargin))
-	rows, err := tx.QueryContext(ctx, `
-		SELECT s.id, s.kind, s.started_at, s.ended_at, s.duration_ms, s.status,
-		       s.timestamp_trusted, s.duplicate_of_session_id, s.dedup_dismissed
-		FROM sessions s
-		WHERE s.id != ?
-		  AND s.status = 'done'
-		  AND (
-		      s.duplicate_of_session_id = ?
-		      OR (
-		          s.timestamp_trusted = 1
-		          AND s.kind != ?
-		          AND s.dedup_dismissed = 0
-		          AND NOT EXISTS (
-		              SELECT 1 FROM audio_assets a
-		              WHERE a.session_id = s.id AND a.role = 'primary' AND a.channel_layout = 'dual_me_remote'
-		          )
-		          AND unixepoch(s.ended_at, 'subsec') >= unixepoch(?, 'subsec')
-		          AND unixepoch(s.started_at, 'subsec') <= unixepoch(?, 'subsec')
-		      )
-		  )
-		ORDER BY unixepoch(s.started_at, 'subsec') ASC, s.id ASC
-	`, sessionID, sessionID, SessionKindMediaOrNoise, winStart, winEnd)
 	if err != nil {
 		return fmt.Errorf("query candidate external sessions for dedup: %w", err)
 	}
@@ -132,7 +131,7 @@ func collectDedupSessionMetas(rows *sql.Rows) ([]dedupSessionMeta, error) {
 }
 
 func reconcileExternalSessionTx(ctx context.Context, tx *sql.Tx, ext dedupSessionMeta, nowStr string) error {
-	if ext.kind == SessionKindMediaOrNoise || ext.dedupDismissed || !ext.timestampTrusted {
+	if ext.status != "done" || ext.kind == SessionKindMediaOrNoise || ext.dedupDismissed || !ext.timestampTrusted {
 		if ext.duplicateOf != "" {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE sessions SET duplicate_of_session_id = '', updated_at = ? WHERE id = ?

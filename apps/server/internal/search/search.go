@@ -490,65 +490,108 @@ func (s *Searcher) searchLexicalDistinctSessions(ctx context.Context, qr queryRo
 	return ids, nil
 }
 
+type verifiedHiddenSession struct {
+	sessionID string
+	bucket    hiddenBucket
+}
+
 func (s *Searcher) verifyHiddenSemanticCandidates(
 	ctx context.Context,
 	qr queryRower,
 	qNorm []float32,
 	wantModel string,
 	wantDim int,
-	cands []hiddenVectorCandidate,
-) ([]hiddenVectorCandidate, error) {
+	groups []hiddenSessionCandGroup,
+) ([]verifiedHiddenSession, error) {
 	const batchSize = 500
-	var out []hiddenVectorCandidate
-	for start := 0; start < len(cands); start += batchSize {
-		end := min(len(cands), start+batchSize)
-		batch := cands[start:end]
-		byID := make(map[string]hiddenVectorCandidate, len(batch))
-		placeholders := make([]string, len(batch))
-		args := make([]any, len(batch))
-		for i, c := range batch {
-			byID[c.chunkID] = c
-			placeholders[i] = "?"
-			args[i] = c.chunkID
+	var out []verifiedHiddenSession
+	pending := groups
+
+	for round := 0; len(pending) > 0; round++ {
+		batchCands := make([]hiddenVectorCandidate, 0, len(pending))
+		nextPending := make([]hiddenSessionCandGroup, 0, len(pending))
+		for _, g := range pending {
+			if round < len(g.chunkIDs) {
+				batchCands = append(batchCands, hiddenVectorCandidate{
+					chunkID:   g.chunkIDs[round],
+					sessionID: g.sessionID,
+					bucket:    g.bucket,
+				})
+				nextPending = append(nextPending, g)
+			}
 		}
-		query := `
-			SELECT id, session_id, embedding_model, embedding_dim, embedding_blob
-			FROM semantic_chunks
-			WHERE id IN (` + strings.Join(placeholders, ",") + `)`
-		rows, err := qr.QueryContext(ctx, query, args...)
-		if err != nil {
-			return nil, fmt.Errorf("verify hidden semantic candidates: %w", err)
+		if len(batchCands) == 0 {
+			break
 		}
-		for rows.Next() {
-			var (
-				chunkID   string
-				sessionID string
-				model     string
-				dim       int
-				blob      []byte
-			)
-			if err := rows.Scan(&chunkID, &sessionID, &model, &dim, &blob); err != nil {
+
+		matched := make(map[string]struct{})
+		for start := 0; start < len(batchCands); start += batchSize {
+			end := min(len(batchCands), start+batchSize)
+			batch := batchCands[start:end]
+			byID := make(map[string]hiddenVectorCandidate, len(batch))
+			placeholders := make([]string, len(batch))
+			args := make([]any, len(batch))
+			for i, c := range batch {
+				byID[c.chunkID] = c
+				placeholders[i] = "?"
+				args[i] = c.chunkID
+			}
+			query := `
+				SELECT id, session_id, embedding_model, embedding_dim, embedding_blob
+				FROM semantic_chunks
+				WHERE id IN (` + strings.Join(placeholders, ",") + `)`
+			rows, err := qr.QueryContext(ctx, query, args...)
+			if err != nil {
+				return nil, fmt.Errorf("verify hidden semantic candidates: %w", err)
+			}
+			for rows.Next() {
+				var (
+					chunkID   string
+					sessionID string
+					model     string
+					dim       int
+					blob      []byte
+				)
+				if err := rows.Scan(&chunkID, &sessionID, &model, &dim, &blob); err != nil {
+					_ = rows.Close()
+					return nil, fmt.Errorf("scan hidden semantic candidate: %w", err)
+				}
+				hc, ok := byID[chunkID]
+				if !ok || hc.sessionID != sessionID || dim != wantDim {
+					continue
+				}
+				if wantModel != "" && model != "" && model != wantModel {
+					continue
+				}
+				if score, ok := CosineSimilarityNormalizedBlob(qNorm, blob); ok && score > 0 {
+					if _, already := matched[hc.sessionID]; !already {
+						matched[hc.sessionID] = struct{}{}
+						out = append(out, verifiedHiddenSession{
+							sessionID: hc.sessionID,
+							bucket:    hc.bucket,
+						})
+					}
+				}
+			}
+			if err := rows.Err(); err != nil {
 				_ = rows.Close()
-				return nil, fmt.Errorf("scan hidden semantic candidate: %w", err)
+				return nil, fmt.Errorf("iterate hidden semantic candidates: %w", err)
 			}
-			hc, ok := byID[chunkID]
-			if !ok || hc.sessionID != sessionID || dim != wantDim {
+			if err := rows.Close(); err != nil {
+				return nil, fmt.Errorf("close hidden semantic candidates: %w", err)
+			}
+		}
+
+		filtered := nextPending[:0]
+		for _, g := range nextPending {
+			if _, ok := matched[g.sessionID]; ok {
 				continue
 			}
-			if wantModel != "" && model != "" && model != wantModel {
-				continue
-			}
-			if score, ok := CosineSimilarityNormalizedBlob(qNorm, blob); ok && score > 0 {
-				out = append(out, hc)
+			if round+1 < len(g.chunkIDs) {
+				filtered = append(filtered, g)
 			}
 		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return nil, fmt.Errorf("iterate hidden semantic candidates: %w", err)
-		}
-		if err := rows.Close(); err != nil {
-			return nil, fmt.Errorf("close hidden semantic candidates: %w", err)
-		}
+		pending = filtered
 	}
 	return out, nil
 }

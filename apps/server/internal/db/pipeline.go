@@ -129,14 +129,14 @@ type SliceCompletion struct {
 }
 
 type TranscriptSegment struct {
-	ID           int64
-	SessionID    string
-	AssetID      string
-	Seq          int
-	SpeakerLabel string
-	Channel      string
-	StartMs      int64
-	EndMs        int64
+	ID            int64
+	SessionID     string
+	AssetID       string
+	Seq           int
+	SpeakerLabel  string
+	Channel       string
+	StartMs       int64
+	EndMs         int64
 	Text          string
 	CorrectedText string
 	Confidence    float64
@@ -497,6 +497,9 @@ func failExhaustedExpiredJobs(ctx context.Context, tx *sql.Tx, now time.Time, no
 		`, nowStr, ej.sessionID); err != nil {
 			return fmt.Errorf("fail session %s for exhausted job: %w", ej.sessionID, err)
 		}
+		if err := ReconcileSessionDuplicatesTx(ctx, tx, ej.sessionID, nowStr); err != nil {
+			return fmt.Errorf("reconcile duplicates after failing session %s: %w", ej.sessionID, err)
+		}
 	}
 	return nil
 }
@@ -725,6 +728,9 @@ func (s *Store) FailJob(ctx context.Context, jobID, leaseToken, lastErr string, 
 			WHERE id = ? AND status != 'done'
 		`, nowStr, owned.sessionID); err != nil {
 			return fmt.Errorf("fail session: %w", err)
+		}
+		if err := ReconcileSessionDuplicatesTx(ctx, tx, owned.sessionID, nowStr); err != nil {
+			return fmt.Errorf("reconcile duplicates after failing session %s: %w", owned.sessionID, err)
 		}
 		return nil
 	})

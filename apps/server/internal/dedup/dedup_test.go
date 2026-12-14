@@ -205,23 +205,38 @@ func TestAnalyzeShortBackchannelOnlyDoesNotFalselyFold(t *testing.T) {
 		},
 	}
 
-	ext := SessionInput{
-		SessionID: "bean-backchannel",
+	extIsolated := SessionInput{
+		SessionID: "bean-backchannel-isolated",
 		StartedAt: base,
 		EndedAt:   base.Add(20 * time.Second),
 		Segments: []Segment{
 			{ID: 10, SpeakerLabel: "spk_0", StartMs: 5_000, EndMs: 6_000, Text: "嗯。"},
-			{ID: 11, SpeakerLabel: "spk_0", StartMs: 7_000, EndMs: 8_500, Text: "好的！"},
-			{ID: 12, SpeakerLabel: "spk_0", StartMs: 10_000, EndMs: 11_000, Text: "行"},
+			{ID: 11, SpeakerLabel: "spk_0", StartMs: 8_000, EndMs: 9_500, Text: "好的！"},
+			{ID: 12, SpeakerLabel: "spk_0", StartMs: 12_000, EndMs: 13_000, Text: "行"},
 		},
 	}
 
-	res := Analyze(ext, []SessionInput{dual}, DefaultOptions())
+	res := Analyze(extIsolated, []SessionInput{dual}, DefaultOptions())
 	if res.IsDuplicate {
-		t.Fatalf("expected backchannel-only recording NOT to fold, got %+v", res)
+		t.Fatalf("expected isolated backchannel-only recording NOT to fold, got %+v", res)
 	}
 	if res.TotalEffectiveChars != 0 {
-		t.Fatalf("TotalEffectiveChars = %d, want 0 (tiny <=2 rune fillers skipped)", res.TotalEffectiveChars)
+		t.Fatalf("TotalEffectiveChars = %d, want 0 (isolated <=2 rune fillers skipped)", res.TotalEffectiveChars)
+	}
+
+	extClose := SessionInput{
+		SessionID: "bean-backchannel-close",
+		StartedAt: base,
+		EndedAt:   base.Add(20 * time.Second),
+		Segments: []Segment{
+			{ID: 20, SpeakerLabel: "spk_0", StartMs: 5_000, EndMs: 6_000, Text: "嗯。"},
+			{ID: 21, SpeakerLabel: "spk_0", StartMs: 7_000, EndMs: 8_500, Text: "好的！"},
+			{ID: 22, SpeakerLabel: "spk_0", StartMs: 10_000, EndMs: 11_000, Text: "行"},
+		},
+	}
+	resClose := Analyze(extClose, []SessionInput{dual}, DefaultOptions())
+	if resClose.IsDuplicate {
+		t.Fatalf("expected short close backchannel-only recording NOT to fold, got %+v", resClose)
 	}
 }
 
@@ -736,6 +751,385 @@ func TestAnalyzeBoundary300sSkewRepeated41LinesTwoCharSplitsAndMissingTimestamps
 		}
 		if elapsed > 500*time.Millisecond {
 			t.Fatalf("missing-timestamp guard took too long: %v", elapsed)
+		}
+	})
+}
+
+func TestAnalyzeRound2Regressions(t *testing.T) {
+	base := time.Date(2026, 12, 14, 16, 0, 0, 0, time.UTC)
+
+	t.Run("probe1_overlapping_same_track_diarized_segments", func(t *testing.T) {
+		dual := SessionInput{
+			SessionID: "dual-overlap",
+			StartedAt: base,
+			EndedAt:   base.Add(2 * time.Minute),
+			Segments: []Segment{
+				{
+					ID: 1, SpeakerLabel: "spk_0", Channel: "right", StartMs: 10_000, EndMs: 55_000,
+					Text: "今天我们详细梳理一下数据库索引压缩策略、查询延迟监控指标以及跨机房容灾演练的全链路自动化验收方案。",
+				},
+				{
+					ID: 2, SpeakerLabel: "spk_1", Channel: "right", StartMs: 15_000, EndMs: 21_000,
+					Text: "插一句客户端重连超时阈值也要同步调整到十秒以内。",
+				},
+				{
+					ID: 3, SpeakerLabel: "spk_0", Channel: "right", StartMs: 56_000, EndMs: 70_000,
+					Text: "收到，我会把重连超时阈值和压测基线一起补充到上线检查清单里。",
+				},
+			},
+		}
+		ext := SessionInput{
+			SessionID: "bean-overlap",
+			StartedAt: base,
+			EndedAt:   base.Add(2 * time.Minute),
+			Segments: []Segment{
+				{
+					ID: 10, SpeakerLabel: "spk_a", StartMs: 10_000, EndMs: 55_000,
+					Text: "今天我们详细梳理一下数据库索引压缩策略、查询延迟监控指标以及跨机房容灾演练的全链路自动化验收方案。",
+				},
+				{
+					ID: 11, SpeakerLabel: "spk_b", StartMs: 15_000, EndMs: 21_000,
+					Text: "插一句客户端重连超时阈值也要同步调整到十秒以内。",
+				},
+				{
+					ID: 12, SpeakerLabel: "spk_a", StartMs: 56_000, EndMs: 70_000,
+					Text: "收到，我会把重连超时阈值和压测基线一起补充到上线检查清单里。",
+				},
+			},
+		}
+		res := Analyze(ext, []SessionInput{dual}, DefaultOptions())
+		if !res.IsDuplicate || res.CoverageRatio < 0.99 || res.UncoveredChars != 0 {
+			t.Fatalf("overlapping same-track verbatim audio must fully cover and fold, got %+v", res)
+		}
+	})
+
+	t.Run("probe2_greedy_tail_phrase_does_not_lockout_next_segment", func(t *testing.T) {
+		dual := SessionInput{
+			SessionID: "dual-tail",
+			StartedAt: base,
+			EndedAt:   base.Add(2 * time.Minute),
+			Segments: []Segment{
+				{
+					ID: 1, SpeakerLabel: "[我]", Channel: "left", StartMs: 0, EndMs: 8_000,
+					Text: "我们先核对今天发布窗口里数据库迁移脚本和回滚演练步骤。",
+				},
+				{
+					ID: 2, SpeakerLabel: "[我]", Channel: "left", StartMs: 11_000, EndMs: 24_000,
+					Text: "然后把全量单元测试、并发竞态检查、离线音频归档清理以及灰度监控面板全部验证完，和这个方案。",
+				},
+			},
+		}
+		ext := SessionInput{
+			SessionID: "bean-tail",
+			StartedAt: base,
+			EndedAt:   base.Add(2 * time.Minute),
+			Segments: []Segment{
+				{
+					ID: 10, SpeakerLabel: "spk_0", StartMs: 0, EndMs: 10_000,
+					Text: "我们先核对今天发布窗口里数据库迁移脚本和回滚演练步骤，和这个方案。",
+				},
+				{
+					ID: 11, SpeakerLabel: "spk_0", StartMs: 11_000, EndMs: 24_000,
+					Text: "然后把全量单元测试、并发竞态检查、离线音频归档清理以及灰度监控面板全部验证完，和这个方案。",
+				},
+			},
+		}
+		res := Analyze(ext, []SessionInput{dual}, DefaultOptions())
+		if !res.IsDuplicate || res.CoverageRatio < 0.92 {
+			t.Fatalf("common trailing phrase must not lock out next verbatim segment, got %+v", res)
+		}
+	})
+
+	t.Run("muted_remote_echo_plus_35_char_new_turn_not_folded", func(t *testing.T) {
+		dual := SessionInput{
+			SessionID: "dual-muted-echo",
+			StartedAt: base,
+			EndedAt:   base.Add(5 * time.Minute),
+			Segments: []Segment{
+				{ID: 1, SpeakerLabel: "[我]", Channel: "left", StartMs: 5_000, EndMs: 20_000, Text: "请同步一下核心搜索接口的内存占用、缓存命中率以及弱网重试超时参数的最终压测数据。"},
+				{ID: 2, SpeakerLabel: "[我]", Channel: "left", StartMs: 22_000, EndMs: 36_000, Text: "另外关于下周客户演示环境的域名证书轮换和日志脱敏开关，我们今天也一并确认掉。"},
+				{ID: 3, SpeakerLabel: "[我]", Channel: "left", StartMs: 60_000, EndMs: 75_000, Text: "好的没问题，那我下午就把发布单提上去并安排值班同学跟踪告警指标变化情况。"},
+			},
+		}
+		ext := SessionInput{
+			SessionID: "bean-muted-echo",
+			StartedAt: base,
+			EndedAt:   base.Add(5 * time.Minute),
+			Segments: []Segment{
+				{ID: 10, SpeakerLabel: "spk_0", StartMs: 5_000, EndMs: 20_000, Text: "请同步一下核心搜索接口的内存占用、缓存命中率以及弱网重试超时参数的最终压测数据。"},
+				{ID: 11, SpeakerLabel: "spk_0", StartMs: 22_000, EndMs: 36_000, Text: "另外关于下周客户演示环境的域名证书轮换和日志脱敏开关，我们今天也一并确认掉。"},
+				{ID: 12, SpeakerLabel: "spk_1", StartMs: 38_000, EndMs: 55_000, Text: "我们今天也一并确认掉，但是法务刚才紧急叫停了海外节点签约，必须先补签数据跨境合规补充协议。"},
+				{ID: 13, SpeakerLabel: "spk_0", StartMs: 60_000, EndMs: 75_000, Text: "好的没问题，那我下午就把发布单提上去并安排值班同学跟踪告警指标变化情况。"},
+			},
+		}
+		res := Analyze(ext, []SessionInput{dual}, DefaultOptions())
+		if res.IsDuplicate {
+			t.Fatalf("muted remote new turn (>25 contiguous uncovered chars after short echo) must not fold, got %+v", res)
+		}
+		if res.MaxContiguousUncoveredChars <= 25 {
+			t.Fatalf("MaxContiguousUncoveredChars = %d, want > 25", res.MaxContiguousUncoveredChars)
+		}
+	})
+
+	t.Run("external_15x2char_split_post_meeting_protected", func(t *testing.T) {
+		dual := SessionInput{
+			SessionID: "dual-end-75s",
+			StartedAt: base,
+			EndedAt:   base.Add(75 * time.Second),
+			Segments: []Segment{
+				{ID: 1, SpeakerLabel: "[我]", Channel: "left", StartMs: 5_000, EndMs: 30_000, Text: "今天季度技术评审我们确认了数据库索引优化、检索事务快照和离线录音豆同步幂等校验。"},
+				{ID: 2, SpeakerLabel: "spk_0", Channel: "right", StartMs: 35_000, EndMs: 70_000, Text: "明白，我会在发布前把压测基线、回归用例和灰度回滚步骤全部整理好发给大家复核。"},
+			},
+		}
+		afterChunks := []string{"散会", "以后", "单独", "跟你", "确认", "一下", "明天", "上午", "客户", "现场", "交付", "合同", "报价", "必须", "重算"}
+		extSegs := []Segment{
+			{ID: 10, SpeakerLabel: "spk_0", StartMs: 5_000, EndMs: 30_000, Text: "今天季度技术评审我们确认了数据库索引优化、检索事务快照和离线录音豆同步幂等校验。"},
+			{ID: 11, SpeakerLabel: "spk_1", StartMs: 35_000, EndMs: 70_000, Text: "明白，我会在发布前把压测基线、回归用例和灰度回滚步骤全部整理好发给大家复核。"},
+		}
+		for i, c := range afterChunks {
+			s := int64(80_000 + i*1000)
+			extSegs = append(extSegs, Segment{
+				ID: int64(100 + i), SpeakerLabel: "spk_2", StartMs: s, EndMs: s + 800, Text: c,
+			})
+		}
+		ext := SessionInput{
+			SessionID: "bean-15x2char-after",
+			StartedAt: base,
+			EndedAt:   base.Add(100 * time.Second),
+			Segments:  extSegs,
+		}
+		res := Analyze(ext, []SessionInput{dual}, DefaultOptions())
+		if res.IsDuplicate {
+			t.Fatalf("15x2-char split post-meeting conversation must not disappear or fold, got %+v", res)
+		}
+		if res.OutsideDualUncoveredChars < 30 {
+			t.Fatalf("OutsideDualUncoveredChars = %d, want >= 30", res.OutsideDualUncoveredChars)
+		}
+
+		inWinChunks := []string{"今天", "季度", "技术", "评审", "我们", "确认", "了数", "据库", "索引", "优化", "检索", "事务", "快照", "和离", "线录"}
+		inWinSegs := make([]Segment, 0, len(inWinChunks))
+		for i, c := range inWinChunks {
+			s := int64(5_000 + i*1000)
+			inWinSegs = append(inWinSegs, Segment{
+				ID: int64(200 + i), SpeakerLabel: "spk_0", StartMs: s, EndMs: s + 800, Text: c,
+			})
+		}
+		resInWin := Analyze(
+			SessionInput{SessionID: "bean-15x2char-inwin", StartedAt: base, EndedAt: base.Add(75 * time.Second), Segments: inWinSegs},
+			[]SessionInput{dual},
+			DefaultOptions(),
+		)
+		if !resInWin.IsDuplicate || resInWin.CoverageRatio < 0.99 {
+			t.Fatalf("15x2-char split verbatim external segments inside dual window should merge and fold, got %+v", resInWin)
+		}
+	})
+
+	t.Run("post_meeting_500ms_after_dual_end_chinese_and_english", func(t *testing.T) {
+		dualCN := SessionInput{
+			SessionID: "dual-cn-60s",
+			StartedAt: base,
+			EndedAt:   base.Add(60 * time.Second),
+			Segments: []Segment{
+				{ID: 1, SpeakerLabel: "[我]", Channel: "left", StartMs: 5_000, EndMs: 28_000, Text: "我们今天复盘了核心网关限流策略、日志归档周期和监控告警延迟基线指标。"},
+				{ID: 2, SpeakerLabel: "spk_0", Channel: "right", StartMs: 32_000, EndMs: 58_000, Text: "好的，线上会议到这里结束，大家按排期推进联调并在周五前提交最终验收报告。"},
+			},
+		}
+		extCN := SessionInput{
+			SessionID: "bean-cn-60500ms",
+			StartedAt: base,
+			EndedAt:   base.Add(72 * time.Second),
+			Segments: []Segment{
+				{ID: 10, SpeakerLabel: "spk_0", StartMs: 5_000, EndMs: 28_000, Text: "我们今天复盘了核心网关限流策略、日志归档周期和监控告警延迟基线指标。"},
+				{ID: 11, SpeakerLabel: "spk_1", StartMs: 32_000, EndMs: 58_000, Text: "好的，线上会议到这里结束，大家按排期推进联调并在周五前提交最终验收报告。"},
+				{ID: 12, SpeakerLabel: "spk_2", StartMs: 60_500, EndMs: 70_000, Text: "对了走出会议室提醒你一句明天上午十点记得带客户保密协议和公章。"},
+			},
+		}
+		resCN := Analyze(extCN, []SessionInput{dualCN}, DefaultOptions())
+		if resCN.IsDuplicate {
+			t.Fatalf("29-char Chinese turn 0.5s after dual end must not fold, got %+v", resCN)
+		}
+		if resCN.OutsideDualUncoveredChars < 15 {
+			t.Fatalf("Chinese OutsideDualUncoveredChars = %d, want >= 15", resCN.OutsideDualUncoveredChars)
+		}
+
+		dualEN := SessionInput{
+			SessionID: "dual-en-60s",
+			StartedAt: base,
+			EndedAt:   base.Add(60 * time.Second),
+			Segments: []Segment{
+				{ID: 1, SpeakerLabel: "[我]", Channel: "left", StartMs: 5_000, EndMs: 28_000, Text: "We finalized the Kubernetes cluster upgrade schedule and PostgreSQL failover runbook for Friday morning."},
+				{ID: 2, SpeakerLabel: "spk_0", Channel: "right", StartMs: 32_000, EndMs: 58_000, Text: "Sounds good, I will publish the Terraform diff and verify Prometheus alerts before wrapping up today."},
+			},
+		}
+		extEN := SessionInput{
+			SessionID: "bean-en-60500ms",
+			StartedAt: base,
+			EndedAt:   base.Add(72 * time.Second),
+			Segments: []Segment{
+				{ID: 10, SpeakerLabel: "spk_0", StartMs: 5_000, EndMs: 28_000, Text: "We finalized the Kubernetes cluster upgrade schedule and PostgreSQL failover runbook for Friday morning."},
+				{ID: 11, SpeakerLabel: "spk_1", StartMs: 32_000, EndMs: 58_000, Text: "Sounds good, I will publish the Terraform diff and verify Prometheus alerts before wrapping up today."},
+				{ID: 12, SpeakerLabel: "spk_2", StartMs: 60_500, EndMs: 70_000, Text: "Cancel tomorrow's interview and send Sarah the revised employment contract immediately."},
+			},
+		}
+		resEN := Analyze(extEN, []SessionInput{dualEN}, DefaultOptions())
+		if resEN.IsDuplicate {
+			t.Fatalf("12-word English turn 0.5s after dual end must not fold, got %+v", resEN)
+		}
+		if resEN.OutsideDualUncoveredChars < 15 {
+			t.Fatalf("English OutsideDualUncoveredChars = %d, want >= 15", resEN.OutsideDualUncoveredChars)
+		}
+	})
+
+	t.Run("weak_3char_dual_cannot_expand_protection_window", func(t *testing.T) {
+		dualMain := SessionInput{
+			SessionID: "dual-main",
+			StartedAt: base,
+			EndedAt:   base.Add(60 * time.Second),
+			Segments: []Segment{
+				{ID: 1, SpeakerLabel: "[我]", Channel: "left", StartMs: 5_000, EndMs: 28_000, Text: "我们先过一遍服务端数据库去重收敛逻辑和检索索引并发一致性方案。"},
+				{ID: 2, SpeakerLabel: "spk_0", Channel: "right", StartMs: 32_000, EndMs: 55_000, Text: "确认无误，那线上评审部分先到这里，大家按节点推进研发与验收。"},
+			},
+		}
+		dualWeak := SessionInput{
+			SessionID: "dual-weak-3char",
+			StartedAt: base.Add(62 * time.Second),
+			EndedAt:   base.Add(180 * time.Second),
+			Segments: []Segment{
+				{ID: 10, SpeakerLabel: "[我]", Channel: "left", StartMs: 5_000, EndMs: 8_000, Text: "没问题"},
+				{ID: 11, SpeakerLabel: "spk_0", Channel: "right", StartMs: 20_000, EndMs: 40_000, Text: "这是另一场完全不相关的设计评审会议讨论图标配色与排版规范。"},
+			},
+		}
+		ext := SessionInput{
+			SessionID: "bean-weak-window",
+			StartedAt: base,
+			EndedAt:   base.Add(120 * time.Second),
+			Segments: []Segment{
+				{ID: 20, SpeakerLabel: "spk_0", StartMs: 5_000, EndMs: 28_000, Text: "我们先过一遍服务端数据库去重收敛逻辑和检索索引并发一致性方案。"},
+				{ID: 21, SpeakerLabel: "spk_1", StartMs: 32_000, EndMs: 55_000, Text: "确认无误，那线上评审部分先到这里，大家按节点推进研发与验收。"},
+				{ID: 22, SpeakerLabel: "spk_2", StartMs: 67_000, EndMs: 70_000, Text: "没问题"},
+				{ID: 23, SpeakerLabel: "spk_2", StartMs: 75_000, EndMs: 90_000, Text: "散会后顺便提醒你明天客户现场签约需要提前核对付款条款。"},
+			},
+		}
+		res := Analyze(ext, []SessionInput{dualMain, dualWeak}, DefaultOptions())
+		if res.IsDuplicate {
+			t.Fatalf("weak 3-char dual must not expand dual window to swallow post-meeting speech, got %+v", res)
+		}
+		if len(res.DualMatches) != 1 || res.DualMatches[0].DualSessionID != "dual-main" {
+			t.Fatalf("DualMatches = %+v, want only dual-main", res.DualMatches)
+		}
+	})
+
+	t.Run("english_same_syntax_different_topic_no_cross_word_bridge", func(t *testing.T) {
+		dual := SessionInput{
+			SessionID: "dual-baking",
+			StartedAt: base,
+			EndedAt:   base.Add(2 * time.Minute),
+			Segments: []Segment{
+				{ID: 1, SpeakerLabel: "[我]", Channel: "left", StartMs: 5_000, EndMs: 20_000, Text: "Please check the oven temperature before baking the bread in the kitchen."},
+				{ID: 2, SpeakerLabel: "spk_0", Channel: "right", StartMs: 25_000, EndMs: 40_000, Text: "We should measure the flour weight before mixing the dough on the counter."},
+			},
+		}
+		ext := SessionInput{
+			SessionID: "bean-driving",
+			StartedAt: base,
+			EndedAt:   base.Add(2 * time.Minute),
+			Segments: []Segment{
+				{ID: 10, SpeakerLabel: "spk_0", StartMs: 5_000, EndMs: 20_000, Text: "Please check the engine fuel before driving the truck in the garage."},
+				{ID: 11, SpeakerLabel: "spk_1", StartMs: 25_000, EndMs: 40_000, Text: "We should measure the tire pressure before loading the cargo on the trailer."},
+			},
+		}
+		res := Analyze(ext, []SessionInput{dual}, DefaultOptions())
+		if res.IsDuplicate {
+			t.Fatalf("same-syntax different-topic English must not fold via word bridging, got %+v", res)
+		}
+	})
+
+	t.Run("single_segment_0_0_missing_timestamps_fast_skip", func(t *testing.T) {
+		var huge string
+		chunk := "这是一段缺失时间戳的超长单片段文本用于验证零零时间戳保护在分词前立即跳过避免耗时与内存暴涨"
+		for range 400 {
+			huge += chunk
+		}
+		start := time.Now()
+		res := Analyze(
+			SessionInput{
+				SessionID: "bean-single-0-0",
+				StartedAt: base,
+				EndedAt:   base.Add(10 * time.Minute),
+				Segments:  []Segment{{ID: 1, SpeakerLabel: "spk_0", StartMs: 0, EndMs: 0, Text: huge}},
+			},
+			[]SessionInput{{
+				SessionID: "dual-single-0-0",
+				StartedAt: base,
+				EndedAt:   base.Add(10 * time.Minute),
+				Segments:  []Segment{{ID: 2, SpeakerLabel: "[我]", Channel: "left", StartMs: 0, EndMs: 0, Text: huge}},
+			}},
+			DefaultOptions(),
+		)
+		elapsed := time.Since(start)
+		if res.IsDuplicate {
+			t.Fatalf("1-segment 0/0 recording must skip folding, got %+v", res)
+		}
+		if elapsed > 100*time.Millisecond {
+			t.Fatalf("1-segment 0/0 guard took too long: %v", elapsed)
+		}
+	})
+
+	t.Run("boundary_300s_skew_under_asymmetric_splitting", func(t *testing.T) {
+		dual := SessionInput{
+			SessionID: "dual-asym-300s",
+			StartedAt: base,
+			EndedAt:   base.Add(10 * time.Minute),
+			Segments: []Segment{
+				{
+					ID: 1, SpeakerLabel: "[我]", Channel: "left", StartMs: 0, EndMs: 30_000,
+					Text: "今天我们在边界时钟偏移三百秒的场景下验证非对称分段导致线性插值产生数秒偏差时仍然可以稳定收敛对齐。",
+				},
+			},
+		}
+		for _, skew := range []time.Duration{299 * time.Second, 300 * time.Second, -299 * time.Second, -300 * time.Second} {
+			ext := SessionInput{
+				SessionID: "bean-asym-300s",
+				StartedAt: base.Add(skew),
+				EndedAt:   base.Add(10*time.Minute + skew),
+				Segments: []Segment{
+					{ID: 10, SpeakerLabel: "spk_0", StartMs: 0, EndMs: 24_000, Text: "今天我们在边界时钟偏移三百秒的场景下验证非对称分段"},
+					{ID: 11, SpeakerLabel: "spk_0", StartMs: 24_200, EndMs: 30_000, Text: "导致线性插值产生数秒偏差时仍然可以稳定收敛对齐。"},
+				},
+			}
+			res := Analyze(ext, []SessionInput{dual}, DefaultOptions())
+			if !res.IsDuplicate {
+				t.Fatalf("asymmetric split at skew=%v expected IsDuplicate=true, got %+v", skew, res)
+			}
+		}
+	})
+
+	t.Run("right_track_readback_with_4char_asr_drop_not_attributed_to_self", func(t *testing.T) {
+		dual := SessionInput{
+			SessionID: "dual-readback-drop",
+			StartedAt: base,
+			EndedAt:   base.Add(5 * time.Minute),
+			Segments: []Segment{
+				{ID: 1, SpeakerLabel: "[我]", Channel: "left", StartMs: 10_000, EndMs: 18_000, Text: "我们下周三下午两点准时发布核心版本并通知客户"},
+				{ID: 2, SpeakerLabel: "spk_0", Channel: "right", StartMs: 20_000, EndMs: 28_000, Text: "我们下周三下午两点准时发布版本并通知"},
+				{ID: 3, SpeakerLabel: "[我]", Channel: "left", StartMs: 35_000, EndMs: 45_000, Text: "收到，我把生产环境变更工单和值班排期表提前准备好。"},
+			},
+		}
+		ext := SessionInput{
+			SessionID: "bean-readback-drop",
+			StartedAt: base,
+			EndedAt:   base.Add(5 * time.Minute),
+			Segments: []Segment{
+				{ID: 101, SpeakerLabel: "spk_remote", StartMs: 20_000, EndMs: 28_000, Text: "我们下周三下午两点准时发布核心版本并通知客户"},
+				{ID: 102, SpeakerLabel: "spk_me", StartMs: 35_000, EndMs: 45_000, Text: "收到，我把生产环境变更工单和值班排期表提前准备好。"},
+			},
+		}
+		res := Analyze(ext, []SessionInput{dual}, DefaultOptions())
+		if !res.IsDuplicate {
+			t.Fatalf("expected duplicate, got %+v", res)
+		}
+		if len(res.SelfSpeakerMatches) != 1 || res.SelfSpeakerMatches[0].SpeakerLabel != "spk_me" {
+			t.Fatalf("remote readback with 4-char right-track ASR drop must not attribute spk_remote as self, got %+v", res.SelfSpeakerMatches)
 		}
 	})
 }

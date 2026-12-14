@@ -660,12 +660,18 @@ type hiddenVectorCandidate struct {
 	bucket    hiddenBucket
 }
 
+type hiddenSessionCandGroup struct {
+	sessionID string
+	bucket    hiddenBucket
+	chunkIDs  []string
+}
+
 func (snap *indexSnapshot) hiddenSessionCandidates(
 	qNorm []float32,
 	f compiledFilter,
 	wantNoise, wantDup bool,
 	alreadyNoise, alreadyDup map[string]struct{},
-) []hiddenVectorCandidate {
+) []hiddenSessionCandGroup {
 	if snap == nil || !snap.hasAnyVectors || snap.chunkCount == 0 || len(qNorm) != snap.key.dim || (!wantNoise && !wantDup) {
 		return nil
 	}
@@ -704,12 +710,7 @@ func (snap *indexSnapshot) hiddenSessionCandidates(
 		return nil
 	}
 
-	bestSlot := make([]int, sessionCount)
-	bestSim := make([]float32, sessionCount)
-	for i := range bestSlot {
-		bestSlot[i] = -1
-	}
-
+	bySession := make([][]scoredChunk, sessionCount)
 	dim := snap.key.dim
 	for i := range snap.chunkCount {
 		sIdx := int(snap.chunkSessIdx[i])
@@ -725,21 +726,28 @@ func (snap *indexSnapshot) hiddenSessionCandidates(
 			continue
 		}
 		sim := float32(dot) * qScale * snap.vecScales[i]
-		if bestSlot[sIdx] == -1 || sim > bestSim[sIdx] {
-			bestSlot[sIdx] = i
-			bestSim[sIdx] = sim
-		}
+		bySession[sIdx] = append(bySession[sIdx], scoredChunk{slotIdx: i, score: sim})
 	}
 
-	var out []hiddenVectorCandidate
-	for sIdx, slot := range bestSlot {
-		if slot < 0 {
+	var out []hiddenSessionCandGroup
+	for sIdx, items := range bySession {
+		if len(items) == 0 {
 			continue
 		}
-		out = append(out, hiddenVectorCandidate{
-			chunkID:   snap.chunkID(slot),
+		slices.SortFunc(items, func(a, b scoredChunk) int {
+			if c := cmp.Compare(b.score, a.score); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.slotIdx, b.slotIdx)
+		})
+		ids := make([]string, len(items))
+		for i, sc := range items {
+			ids[i] = snap.chunkID(sc.slotIdx)
+		}
+		out = append(out, hiddenSessionCandGroup{
 			sessionID: snap.sessions[sIdx].id,
 			bucket:    sessionBucket[sIdx],
+			chunkIDs:  ids,
 		})
 	}
 	return out

@@ -659,6 +659,11 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 		); err != nil {
 			return fmt.Errorf("update merged session: %w", err)
 		}
+		if target.Status == "done" && status != "done" {
+			if err := db.ReconcileSessionDuplicatesTx(ctx, tx, target.ID, nowStr); err != nil {
+				return fmt.Errorf("reconcile duplicates after reopening session %s: %w", target.ID, err)
+			}
+		}
 
 		jobID, err := insertJob(ctx, tx, target.ID, assetID, nowStr)
 		if err != nil {

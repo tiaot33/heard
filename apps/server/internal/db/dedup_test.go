@@ -439,3 +439,87 @@ func TestNoiseDualCannotFoldExternalSession(t *testing.T) {
 		t.Fatalf("media_or_noise dual must not fold external session, got duplicate_of=%q", beanSess.DuplicateOfSessionID)
 	}
 }
+
+func TestFailedOrInvalidatedDualReevaluatesFoldedChildren(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "failed_dual.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	segs := []TranscriptSegment{
+		{SpeakerLabel: "[我]", Channel: "left", StartMs: 5_000, EndMs: 18_000, Text: "我们今天核对双轨会话追加切片失败后对已折叠外部录音的影响。"},
+		{SpeakerLabel: "spk_0", Channel: "right", StartMs: 22_000, EndMs: 36_000, Text: "一旦双轨进入失败状态或被标成杂音，外部录音必须立刻解绑恢复可见。"},
+	}
+
+	ld := seedSessionForDedupTest(t, store, "dual-f", "a-df", "j-df", "dual_me_remote", SessionKindMeeting,
+		base, base.Add(10*time.Minute), true, segs)
+	lb := seedSessionForDedupTest(t, store, "bean-f", "a-bf", "j-bf", "mono_mixed", SessionKindConversation,
+		base, base.Add(10*time.Minute), true, segs)
+
+	if err := store.CompletePipelineJob(ctx, PipelineCompletion{
+		JobID: "j-df", LeaseToken: ld, SessionID: "dual-f", Kind: SessionKindMeeting, StatsJSON: "{}", Now: base.Add(1 * time.Minute),
+	}); err != nil {
+		t.Fatalf("complete dual-f: %v", err)
+	}
+	if err := store.CompletePipelineJob(ctx, PipelineCompletion{
+		JobID: "j-bf", LeaseToken: lb, SessionID: "bean-f", Kind: SessionKindConversation, StatsJSON: "{}", Now: base.Add(1 * time.Minute),
+	}); err != nil {
+		t.Fatalf("complete bean-f: %v", err)
+	}
+
+	beanBefore, err := store.GetSession(ctx, "bean-f")
+	if err != nil || beanBefore.DuplicateOfSessionID != "dual-f" {
+		t.Fatalf("expected bean-f folded under dual-f, got (%+v, %v)", beanBefore, err)
+	}
+
+	nowStr := FormatTimestamp(base.Add(2 * time.Minute))
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO audio_assets (
+			id, session_id, role, source_type, channel_layout, codec,
+			started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at
+		) VALUES ('a-df-2', 'dual-f', 'primary', 'desktop_macos', 'dual_me_remote', 'wav', ?, ?, 60000, 'sha-a-df-2', 512, 'archive/2026/12/x2.wav', '{}', ?)
+	`, FormatTimestamp(base.Add(10*time.Minute)), FormatTimestamp(base.Add(11*time.Minute)), nowStr); err != nil {
+		t.Fatalf("insert second chunk asset: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		UPDATE sessions SET status = 'processing', updated_at = ? WHERE id = 'dual-f'
+	`, nowStr); err != nil {
+		t.Fatalf("mark dual-f processing: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO jobs (id, session_id, asset_id, raw_recording_id, job_type, status, stage, attempts, max_attempts, lease_until, lease_token, created_at, updated_at)
+		VALUES ('j-df-2', 'dual-f', 'a-df-2', NULL, 'transcribe', 'processing', 'transcribing', 3, 3, ?, 'lease-df-2', ?, ?)
+	`, FormatTimestamp(base.Add(20*time.Minute)), nowStr, nowStr); err != nil {
+		t.Fatalf("insert second chunk job: %v", err)
+	}
+
+	if err := store.FailJob(ctx, "j-df-2", "lease-df-2", "asr failed", base.Add(3*time.Minute)); err != nil {
+		t.Fatalf("FailJob j-df-2: %v", err)
+	}
+
+	beanAfterFail, err := store.GetSession(ctx, "bean-f")
+	if err != nil || beanAfterFail.DuplicateOfSessionID != "" {
+		t.Fatalf("bean-f must resurface when dual-f fails, got (%+v, %v)", beanAfterFail, err)
+	}
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		UPDATE sessions SET duplicate_of_session_id = 'dual-f' WHERE id = 'bean-f'
+	`); err != nil {
+		t.Fatalf("seed legacy bound child on failed dual: %v", err)
+	}
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET kind = ? WHERE id = 'dual-f'`, SessionKindMediaOrNoise); err != nil {
+			return err
+		}
+		return ReconcileSessionDuplicatesTx(ctx, tx, "dual-f", FormatTimestamp(base.Add(4*time.Minute)))
+	}); err != nil {
+		t.Fatalf("ReconcileSessionDuplicatesTx on failed noise dual: %v", err)
+	}
+	beanAfterNoise, err := store.GetSession(ctx, "bean-f")
+	if err != nil || beanAfterNoise.DuplicateOfSessionID != "" {
+		t.Fatalf("bean-f must resurface when failed dual-f is marked media_or_noise, got (%+v, %v)", beanAfterNoise, err)
+	}
+}

@@ -5,7 +5,6 @@ import (
 	"hash/fnv"
 	"math"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -19,26 +18,31 @@ const (
 	defaultMinCoveredChars       = 20
 	defaultMinCoverageRatio      = 0.75
 	defaultMaxUncoveredChars     = 80
-	defaultMaxContiguousUncov    = 50
+	defaultMaxContiguousUncov    = 25
 	defaultMinSegBigramRecall    = 0.45
 	defaultMaxOutsideDualUncov   = 15
-	defaultOutsideDualPad        = 5 * time.Second
 	defaultClusterOffsetMaxDelta = 30 * time.Second
 
-	minEffectiveSegmentUnits = 3
-	maxAnchorPostingLen      = 40
-	maxLocalCandidatesPerPos = 8
-	shortSegStrictMaxUnits   = 4
-	shortSegMinRecall        = 0.65
-	minMatchedIslandUnits    = 3
-	mergeSameTrackMaxGapMs   = 1500
-	minOffsetPeakWeight      = 3.0
-	minOffsetDistinctAnchors = 2
-	leftWinRecallMargin      = 0.15
-	leftWinTimeMarginMs      = 500
-	leftWinMaxTimeDistMs     = 5000
-	minSegsForTimestampGuard = 5
-	longMeetingUncovRatio    = 0.15
+	minEffectiveSegmentUnits         = 3
+	maxAnchorPostingLen              = 40
+	maxLocalCandidatesPerPos         = 8
+	shortSegStrictMaxUnits           = 4
+	shortSegMinRecall                = 0.65
+	minMatchedIslandUnits            = 3
+	mergeSameTrackMaxGapMs           = 1500
+	minOffsetPeakWeight              = 3.0
+	minOffsetDistinctAnchors         = 2
+	leftWinRecallMargin              = 0.15
+	leftWinTimeMarginMs              = 500
+	leftWinMaxTimeDistMs             = 5000
+	rightCloserMarginMs              = 1000
+	longMeetingUncovRatio            = 0.15
+	minQualifyingDualCoveredChars    = 15
+	minQualifyingDualDistinctAnchors = 4
+	spuriousJumpMaxWeight            = 8
+	spuriousJumpMinDualGap           = 12
+	spuriousJumpMinResidualDeltaMs   = 8000
+	seedTimePenaltyScale             = 0.2
 )
 
 var englishStopWords = map[string]struct{}{
@@ -216,6 +220,26 @@ type normSeg struct {
 	isLeft     bool
 }
 
+type extStreamUnit struct {
+	tokenUnit
+	weight      int
+	origSegIdx  int
+	origSegID   int64
+	origStartMs int64
+	origEndMs   int64
+	segStartMs  int64
+	segEndMs    int64
+}
+
+type extRun struct {
+	speakerLabel string
+	units        []extStreamUnit
+	anchors      []anchorOcc
+	absStartMs   int64
+	absEndMs     int64
+	totalWeight  int
+}
+
 type dualStreamUnit struct {
 	tokenUnit
 	runID      int
@@ -225,17 +249,11 @@ type dualStreamUnit struct {
 }
 
 type trackStream struct {
-	units      []dualStreamUnit
-	cjk2Idx    map[uint64][]int
-	wordIdx    map[uint64][]int
-	word2Idx   map[uint64][]int
-	used       []bool
-	matchMarks []trackMatchMark
-}
-
-type trackMatchMark struct {
-	extEndMs   int64
-	maxDualIdx int
+	units    []dualStreamUnit
+	cjk2Idx  map[uint64][]int
+	wordIdx  map[uint64][]int
+	word2Idx map[uint64][]int
+	used     []bool
 }
 
 type anchorPosting struct {
@@ -414,13 +432,20 @@ func extractAnchorsFromUnits(units []tokenUnit, runBreaks []bool) []anchorOcc {
 	return out
 }
 
+func unitWeight(u tokenUnit) int {
+	if u.kind == unitWord && !u.isStopWord && len(u.text) >= 2 {
+		return 2
+	}
+	return 1
+}
+
 func isLeftTrack(seg Segment) bool {
 	return seg.Channel == "left" || seg.SpeakerLabel == "[我]"
 }
 
 func hasUsableTimestamps(segs []Segment) bool {
-	if len(segs) <= minSegsForTimestampGuard {
-		return true
+	if len(segs) == 0 {
+		return false
 	}
 	zeroCount := 0
 	var (
@@ -504,6 +529,86 @@ func endsWithPunct(text string) bool {
 		return !isCJKUnit(r) && !unicode.IsLetter(r) && !unicode.IsDigit(r)
 	}
 	return false
+}
+
+func buildExternalRuns(extSegs []normSeg) []extRun {
+	if len(extSegs) == 0 {
+		return nil
+	}
+	var (
+		runs         []extRun
+		curUnits     []extStreamUnit
+		curToks      []tokenUnit
+		curSpk       string
+		curStartMs   int64
+		curEndMs     int64
+		curWeight    int
+		hasCur       bool
+		prevKind     unitKind
+		prevEndPunct bool
+	)
+
+	flush := func() {
+		if !hasCur || len(curUnits) == 0 {
+			return
+		}
+		runs = append(runs, extRun{
+			speakerLabel: curSpk,
+			units:        curUnits,
+			anchors:      extractAnchorsFromUnits(curToks, nil),
+			absStartMs:   curStartMs,
+			absEndMs:     curEndMs,
+			totalWeight:  curWeight,
+		})
+		curUnits = nil
+		curToks = nil
+		curWeight = 0
+		hasCur = false
+	}
+
+	for segIdx, es := range extSegs {
+		gap := es.absStartMs - curEndMs
+		sameRun := hasCur && es.seg.SpeakerLabel == curSpk && gap <= mergeSameTrackMaxGapMs
+		if !sameRun {
+			flush()
+			hasCur = true
+			curSpk = es.seg.SpeakerLabel
+			curStartMs = es.absStartMs
+			curEndMs = es.absEndMs
+		} else if es.absEndMs > curEndMs {
+			curEndMs = es.absEndMs
+		}
+
+		curStartPunct := startsWithPunct(es.seg.Text)
+		for i, u := range es.units {
+			tu := u
+			if i == 0 && sameRun && !prevEndPunct && !curStartPunct {
+				if tu.kind == unitCJK && prevKind == unitCJK {
+					tu.breakBefore = false
+					tu.hardBreak = false
+				} else if tu.kind == unitWord && prevKind == unitWord {
+					tu.hardBreak = false
+				}
+			}
+			w := unitWeight(tu)
+			curUnits = append(curUnits, extStreamUnit{
+				tokenUnit:   tu,
+				weight:      w,
+				origSegIdx:  segIdx,
+				origSegID:   es.seg.ID,
+				origStartMs: es.seg.StartMs,
+				origEndMs:   es.seg.EndMs,
+				segStartMs:  es.absStartMs,
+				segEndMs:    es.absEndMs,
+			})
+			curToks = append(curToks, tu)
+			curWeight += w
+			prevKind = tu.kind
+		}
+		prevEndPunct = endsWithPunct(es.seg.Text)
+	}
+	flush()
+	return runs
 }
 
 func buildTrackStream(dualSegs []normSeg, wantLeft bool) *trackStream {
@@ -633,7 +738,7 @@ func buildDualAnchorIndex(left, right *trackStream) map[anchorKey][]anchorPostin
 	return idx
 }
 
-func estimateClockOffset(extSegs []normSeg, dualIdx map[anchorKey][]anchorPosting, opts Options) (int64, bool) {
+func estimateClockOffset(extRuns []extRun, dualIdx map[anchorKey][]anchorPosting, opts Options) (int64, bool) {
 	binMs := opts.OffsetBin.Milliseconds()
 	if binMs <= 0 {
 		binMs = defaultOffsetBin.Milliseconds()
@@ -649,11 +754,11 @@ func estimateClockOffset(extSegs []normSeg, dualIdx map[anchorKey][]anchorPostin
 	}
 	var samples []voteSample
 
-	for _, es := range extSegs {
-		if len(es.units) < minEffectiveSegmentUnits {
+	for _, run := range extRuns {
+		if run.totalWeight < minEffectiveSegmentUnits {
 			continue
 		}
-		for _, occ := range es.anchors {
+		for _, occ := range run.anchors {
 			postings := dualIdx[occ.key]
 			if len(postings) == 0 {
 				continue
@@ -719,7 +824,7 @@ func estimateClockOffset(extSegs []normSeg, dualIdx map[anchorKey][]anchorPostin
 	}
 
 	refinedMs := int64(math.Round(sumWeighted / sumWeights))
-	if abs64(refinedMs) > maxOffsetMs+2*binMs {
+	if abs64(refinedMs) > maxVoteMs {
 		return 0, false
 	}
 	if refinedMs > maxOffsetMs {
@@ -730,8 +835,8 @@ func estimateClockOffset(extSegs []normSeg, dualIdx map[anchorKey][]anchorPostin
 	return refinedMs, true
 }
 
-func minRecallForLength(unitLen int, baseMin float64) float64 {
-	if unitLen <= shortSegStrictMaxUnits {
+func minRecallForLength(weight int, baseMin float64) float64 {
+	if weight <= shortSegStrictMaxUnits {
 		return max(baseMin, shortSegMinRecall)
 	}
 	return baseMin
@@ -750,12 +855,11 @@ type unitPair struct {
 }
 
 type trackSegAlignment struct {
-	matchedPairs    []unitPair
-	coveredMask     []bool
-	matchedUnits    int
-	bestDualSegID   int64
-	meanTimeDistMs  int64
-	maxMatchedDualI int
+	matchedPairs   []unitPair
+	coveredMask    []bool
+	matchedWeight  int
+	bestDualSegID  int64
+	meanTimeDistMs int64
 }
 
 type bitEntry struct {
@@ -793,51 +897,24 @@ func (b *maxBIT) query(idx int) bitEntry {
 	return best
 }
 
-func (tr *trackStream) minAllowedDualIdx(extStartMs int64) int {
-	minIdx := 0
-	for _, m := range tr.matchMarks {
-		if m.extEndMs <= extStartMs && m.maxDualIdx+1 > minIdx {
-			minIdx = m.maxDualIdx + 1
-		}
-	}
-	return minIdx
-}
-
-func (tr *trackStream) recordConsumed(extEndMs int64, pairs []unitPair) {
-	if len(pairs) == 0 {
-		return
-	}
-	maxDual := -1
+func (tr *trackStream) recordConsumed(pairs []unitPair) {
 	for _, p := range pairs {
 		if p.dualIdx >= 0 && p.dualIdx < len(tr.used) {
 			tr.used[p.dualIdx] = true
-			if p.dualIdx > maxDual {
-				maxDual = p.dualIdx
-			}
 		}
 	}
-	if maxDual >= 0 {
-		tr.matchMarks = append(tr.matchMarks, trackMatchMark{
-			extEndMs:   extEndMs,
-			maxDualIdx: maxDual,
-		})
-	}
-}
-
-func filterIndicesInRange(sorted []int, lo, hi int) []int {
-	if len(sorted) == 0 || lo >= hi {
-		return nil
-	}
-	start := sort.SearchInts(sorted, lo)
-	if start >= len(sorted) || sorted[start] >= hi {
-		return nil
-	}
-	end := sort.SearchInts(sorted[start:], hi) + start
-	return sorted[start:end]
 }
 
 func pickClosestDualIndices(candidates []int, tr *trackStream, targetTimeMs, tolMs int64, spanLen int) []int {
-	var valid []int
+	if len(candidates) == 0 {
+		return nil
+	}
+	type cand struct {
+		di   int
+		dist int64
+	}
+	var buf [maxLocalCandidatesPerPos]cand
+	count := 0
 	for _, di := range candidates {
 		if di+spanLen > len(tr.units) {
 			continue
@@ -852,110 +929,108 @@ func pickClosestDualIndices(candidates []int, tr *trackStream, targetTimeMs, tol
 		if usedAny {
 			continue
 		}
-		if abs64(tr.units[di].timeMs-targetTimeMs) > tolMs {
+		dist := abs64(tr.units[di].timeMs - targetTimeMs)
+		if dist > tolMs {
 			continue
 		}
-		valid = append(valid, di)
-	}
-	if len(valid) <= maxLocalCandidatesPerPos {
-		return valid
-	}
-	slices.SortFunc(valid, func(a, b int) int {
-		da := abs64(tr.units[a].timeMs - targetTimeMs)
-		db := abs64(tr.units[b].timeMs - targetTimeMs)
-		if c := cmp.Compare(da, db); c != 0 {
-			return c
+		if count == maxLocalCandidatesPerPos {
+			worst := buf[count-1]
+			if dist > worst.dist || (dist == worst.dist && di >= worst.di) {
+				continue
+			}
 		}
-		return cmp.Compare(a, b)
-	})
-	valid = valid[:maxLocalCandidatesPerPos]
-	slices.Sort(valid)
-	return valid
+		pos := count
+		if pos == maxLocalCandidatesPerPos {
+			pos--
+		} else {
+			count++
+		}
+		for pos > 0 && (dist < buf[pos-1].dist || (dist == buf[pos-1].dist && di < buf[pos-1].di)) {
+			buf[pos] = buf[pos-1]
+			pos--
+		}
+		buf[pos] = cand{di: di, dist: dist}
+	}
+	if count == 0 {
+		return nil
+	}
+	out := make([]int, count)
+	for i := range count {
+		out[i] = buf[i].di
+	}
+	slices.Sort(out)
+	return out
 }
 
-func alignSegmentToTrack(es normSeg, tr *trackStream, offsetMs, tolMs int64) trackSegAlignment {
-	m := len(es.units)
+func alignRunToTrack(run extRun, tr *trackStream, offsetMs, tolMs int64) trackSegAlignment {
+	m := len(run.units)
 	if tr == nil || len(tr.units) == 0 || m == 0 {
 		return trackSegAlignment{}
 	}
 
-	projStart := es.absStartMs - offsetMs
-	projEnd := es.absEndMs - offsetMs
-	winStart := projStart - tolMs
-	winEnd := projEnd + tolMs
-
-	lo := sort.Search(len(tr.units), func(i int) bool {
-		return tr.units[i].timeMs >= winStart
-	})
-	minMono := tr.minAllowedDualIdx(es.absStartMs)
-	if lo < minMono {
-		lo = minMono
-	}
-	hi := sort.Search(len(tr.units), func(i int) bool {
-		return tr.units[i].timeMs > winEnd
-	})
-	if lo >= hi {
-		return trackSegAlignment{}
-	}
+	projStart := run.absStartMs - offsetMs
+	projEnd := run.absEndMs - offsetMs
+	tolF := float64(max(tolMs, 1))
 
 	type seedMatch struct {
-		ei      int
-		rdi     int
-		spanLen int
-		endE    int
-		endD    int
-		timePen float64
+		ei         int
+		di         int
+		spanLen    int
+		spanWeight float64
+		endE       int
+		endD       int
+		timePen    float64
 	}
 	var seeds []seedMatch
 
 	for ei := range m {
-		u := es.units[ei]
+		u := run.units[ei]
 		targetMs := u.timeMs - offsetMs
 		if u.kind == unitCJK {
-			if ei+1 < m && es.units[ei+1].kind == unitCJK && !es.units[ei+1].breakBefore {
-				k := packRune2(u.cjkRune, es.units[ei+1].cjkRune)
-				inRange := filterIndicesInRange(tr.cjk2Idx[k], lo, hi)
-				for _, di := range pickClosestDualIndices(inRange, tr, targetMs, tolMs, 2) {
+			if ei+1 < m && run.units[ei+1].kind == unitCJK && !run.units[ei+1].breakBefore {
+				k := packRune2(u.cjkRune, run.units[ei+1].cjkRune)
+				for _, di := range pickClosestDualIndices(tr.cjk2Idx[k], tr, targetMs, tolMs, 2) {
 					dist := float64(abs64(tr.units[di].timeMs - targetMs))
 					seeds = append(seeds, seedMatch{
-						ei:      ei,
-						rdi:     di - lo,
-						spanLen: 2,
-						endE:    ei + 2,
-						endD:    di - lo + 2,
-						timePen: dist * 1e-7,
+						ei:         ei,
+						di:         di,
+						spanLen:    2,
+						spanWeight: float64(u.weight + run.units[ei+1].weight),
+						endE:       ei + 2,
+						endD:       di + 2,
+						timePen:    (dist / tolF) * seedTimePenaltyScale,
 					})
 				}
 			}
 			continue
 		}
 		if u.kind == unitWord {
-			if ei+1 < m && es.units[ei+1].kind == unitWord && !es.units[ei+1].hardBreak && (!u.isStopWord || !es.units[ei+1].isStopWord) {
-				k := combineHash2(u.key, es.units[ei+1].key)
-				inRange := filterIndicesInRange(tr.word2Idx[k], lo, hi)
-				for _, di := range pickClosestDualIndices(inRange, tr, targetMs, tolMs, 2) {
+			if ei+1 < m && run.units[ei+1].kind == unitWord && !run.units[ei+1].hardBreak && (!u.isStopWord || !run.units[ei+1].isStopWord) {
+				k := combineHash2(u.key, run.units[ei+1].key)
+				for _, di := range pickClosestDualIndices(tr.word2Idx[k], tr, targetMs, tolMs, 2) {
 					dist := float64(abs64(tr.units[di].timeMs - targetMs))
 					seeds = append(seeds, seedMatch{
-						ei:      ei,
-						rdi:     di - lo,
-						spanLen: 2,
-						endE:    ei + 2,
-						endD:    di - lo + 2,
-						timePen: dist * 1e-7,
+						ei:         ei,
+						di:         di,
+						spanLen:    2,
+						spanWeight: float64(u.weight + run.units[ei+1].weight),
+						endE:       ei + 2,
+						endD:       di + 2,
+						timePen:    (dist / tolF) * seedTimePenaltyScale,
 					})
 				}
 			}
 			if !u.isStopWord {
-				inRange := filterIndicesInRange(tr.wordIdx[u.key], lo, hi)
-				for _, di := range pickClosestDualIndices(inRange, tr, targetMs, tolMs, 1) {
+				for _, di := range pickClosestDualIndices(tr.wordIdx[u.key], tr, targetMs, tolMs, 1) {
 					dist := float64(abs64(tr.units[di].timeMs - targetMs))
 					seeds = append(seeds, seedMatch{
-						ei:      ei,
-						rdi:     di - lo,
-						spanLen: 1,
-						endE:    ei + 1,
-						endD:    di - lo + 1,
-						timePen: dist * 1e-7,
+						ei:         ei,
+						di:         di,
+						spanLen:    1,
+						spanWeight: float64(u.weight),
+						endE:       ei + 1,
+						endD:       di + 1,
+						timePen:    (dist / tolF) * seedTimePenaltyScale,
 					})
 				}
 			}
@@ -970,11 +1045,22 @@ func alignSegmentToTrack(es normSeg, tr *trackStream, offsetMs, tolMs int64) tra
 		if c := cmp.Compare(a.ei, b.ei); c != 0 {
 			return c
 		}
-		if c := cmp.Compare(a.rdi, b.rdi); c != 0 {
+		if c := cmp.Compare(a.di, b.di); c != 0 {
 			return c
 		}
 		return cmp.Compare(b.spanLen, a.spanLen)
 	})
+
+	coords := make([]int, 0, len(seeds)*2)
+	for _, s := range seeds {
+		coords = append(coords, s.di, s.endD)
+	}
+	slices.Sort(coords)
+	coords = slices.Compact(coords)
+	compress := func(v int) int {
+		idx, _ := slices.BinarySearch(coords, v)
+		return idx + 1
+	}
 
 	dpScore := make([]float64, len(seeds))
 	dpParent := make([]int, len(seeds))
@@ -984,10 +1070,10 @@ func alignSegmentToTrack(es normSeg, tr *trackStream, offsetMs, tolMs int64) tra
 	}
 
 	finishAt := make([][]int, m+2)
-	bit := newMaxBIT(hi - lo + 2)
+	bit := newMaxBIT(len(coords) + 2)
 	type posKey struct {
-		ei  int
-		rdi int
+		ei int
+		di int
 	}
 	span2At := make(map[posKey]int, len(seeds))
 
@@ -998,28 +1084,27 @@ func alignSegmentToTrack(es normSeg, tr *trackStream, offsetMs, tolMs int64) tra
 	for curE := range m {
 		for _, finIdx := range finishAt[curE] {
 			s := seeds[finIdx]
-			bit.update(s.endD, bitEntry{score: dpScore[finIdx], seedIdx: finIdx})
+			bit.update(compress(s.endD), bitEntry{score: dpScore[finIdx], seedIdx: finIdx})
 		}
 		for seedIdx < len(seeds) && seeds[seedIdx].ei == curE {
 			s := seeds[seedIdx]
-			bestSc := float64(s.spanLen) - s.timePen
+			bestSc := s.spanWeight - s.timePen
 			bestPar := -1
 			bestOv := false
 
-			if s.rdi > 0 {
-				if pred := bit.query(s.rdi); pred.seedIdx != -1 {
-					candSc := pred.score + float64(s.spanLen) - s.timePen
-					if candSc > bestSc {
-						bestSc = candSc
-						bestPar = pred.seedIdx
-						bestOv = false
-					}
+			if pred := bit.query(compress(s.di)); pred.seedIdx != -1 {
+				candSc := pred.score + s.spanWeight - s.timePen
+				if candSc > bestSc {
+					bestSc = candSc
+					bestPar = pred.seedIdx
+					bestOv = false
 				}
 			}
 
-			if s.spanLen == 2 && curE > 0 && s.rdi > 0 {
-				if prevIdx, ok := span2At[posKey{ei: curE - 1, rdi: s.rdi - 1}]; ok {
-					candSc := dpScore[prevIdx] + 1.0 + 0.05 - s.timePen
+			if s.spanLen == 2 && curE > 0 && s.di > 0 {
+				if prevIdx, ok := span2At[posKey{ei: curE - 1, di: s.di - 1}]; ok {
+					addW := float64(run.units[curE+1].weight)
+					candSc := dpScore[prevIdx] + addW + 0.05 - s.timePen
 					if candSc > bestSc {
 						bestSc = candSc
 						bestPar = prevIdx
@@ -1033,7 +1118,7 @@ func alignSegmentToTrack(es normSeg, tr *trackStream, offsetMs, tolMs int64) tra
 			dpOverlap[seedIdx] = bestOv
 			finishAt[s.endE] = append(finishAt[s.endE], seedIdx)
 			if s.spanLen == 2 {
-				span2At[posKey{ei: s.ei, rdi: s.rdi}] = seedIdx
+				span2At[posKey{ei: s.ei, di: s.di}] = seedIdx
 			}
 
 			if bestOverallIdx == -1 || bestSc > bestOverallScore {
@@ -1064,26 +1149,83 @@ func alignSegmentToTrack(es normSeg, tr *trackStream, offsetMs, tolMs int64) tra
 		for k := startOffset; k < s.spanLen; k++ {
 			rawPairs = append(rawPairs, unitPair{
 				extIdx:  s.ei + k,
-				dualIdx: lo + s.rdi + k,
+				dualIdx: s.di + k,
 			})
 		}
 	}
 
-	var keptPairs []unitPair
+	type islandInfo struct {
+		pairs        []unitPair
+		weight       int
+		minDualIdx   int
+		maxDualIdx   int
+		meanResidual int64
+	}
+	var islands []islandInfo
 	islandStart := 0
 	for i := range len(rawPairs) + 1 {
 		endOfIsland := i == len(rawPairs) || (i > islandStart && (rawPairs[i].extIdx-rawPairs[i-1].extIdx > 3 || rawPairs[i].dualIdx-rawPairs[i-1].dualIdx > 6))
 		if endOfIsland {
-			island := rawPairs[islandStart:i]
-			keep := len(island) >= minMatchedIslandUnits
-			if !keep && m <= shortSegStrictMaxUnits && float64(len(island))/float64(m) >= shortSegMinRecall {
-				keep = true
-			}
-			if keep {
-				keptPairs = append(keptPairs, island...)
+			islPairs := rawPairs[islandStart:i]
+			if len(islPairs) > 0 {
+				w := 0
+				minD := islPairs[0].dualIdx
+				maxD := islPairs[0].dualIdx
+				var sumRes int64
+				for _, p := range islPairs {
+					w += run.units[p.extIdx].weight
+					if p.dualIdx < minD {
+						minD = p.dualIdx
+					}
+					if p.dualIdx > maxD {
+						maxD = p.dualIdx
+					}
+					sumRes += tr.units[p.dualIdx].timeMs - (run.units[p.extIdx].timeMs - offsetMs)
+				}
+				keep := w >= minMatchedIslandUnits
+				if !keep && run.totalWeight <= shortSegStrictMaxUnits && float64(w)/float64(run.totalWeight) >= shortSegMinRecall {
+					keep = true
+				}
+				if keep {
+					islands = append(islands, islandInfo{
+						pairs:        islPairs,
+						weight:       w,
+						minDualIdx:   minD,
+						maxDualIdx:   maxD,
+						meanResidual: sumRes / int64(len(islPairs)),
+					})
+				}
 			}
 			islandStart = i
 		}
+	}
+
+	if len(islands) == 0 {
+		return trackSegAlignment{}
+	}
+
+	domIdx := 0
+	for i := 1; i < len(islands); i++ {
+		if islands[i].weight > islands[domIdx].weight {
+			domIdx = i
+		}
+	}
+	dom := islands[domIdx]
+
+	var keptPairs []unitPair
+	for i, isl := range islands {
+		if i != domIdx && dom.weight >= spuriousJumpMaxWeight && isl.weight < spuriousJumpMaxWeight {
+			dGap := 0
+			if isl.minDualIdx > dom.maxDualIdx {
+				dGap = isl.minDualIdx - dom.maxDualIdx - 1
+			} else if dom.minDualIdx > isl.maxDualIdx {
+				dGap = dom.minDualIdx - isl.maxDualIdx - 1
+			}
+			if dGap > spuriousJumpMinDualGap && abs64(isl.meanResidual-dom.meanResidual) > spuriousJumpMinResidualDeltaMs {
+				continue
+			}
+		}
+		keptPairs = append(keptPairs, isl.pairs...)
 	}
 
 	if len(keptPairs) == 0 {
@@ -1101,22 +1243,28 @@ func alignSegmentToTrack(es normSeg, tr *trackStream, offsetMs, tolMs int64) tra
 
 	for _, p := range keptPairs {
 		runID := tr.units[p.dualIdx].runID
-		for ei, di := p.extIdx-1, p.dualIdx-1; ei >= 0 && di >= lo; ei, di = ei-1, di-1 {
+		for ei, di := p.extIdx-1, p.dualIdx-1; ei >= 0 && di >= 0; ei, di = ei-1, di-1 {
 			if coveredMask[ei] || tr.used[di] || claimedDual[di] || tr.units[di].runID != runID {
 				break
 			}
-			if es.units[ei].kind != tr.units[di].kind || es.units[ei].key != tr.units[di].key {
+			if run.units[ei].kind != tr.units[di].kind || run.units[ei].key != tr.units[di].key {
+				break
+			}
+			if abs64(tr.units[di].timeMs-(run.units[ei].timeMs-offsetMs)) > tolMs {
 				break
 			}
 			coveredMask[ei] = true
 			claimedDual[di] = true
 			finalPairs = append(finalPairs, unitPair{extIdx: ei, dualIdx: di})
 		}
-		for ei, di := p.extIdx+1, p.dualIdx+1; ei < m && di < hi; ei, di = ei+1, di+1 {
+		for ei, di := p.extIdx+1, p.dualIdx+1; ei < m && di < len(tr.units); ei, di = ei+1, di+1 {
 			if coveredMask[ei] || tr.used[di] || claimedDual[di] || tr.units[di].runID != runID {
 				break
 			}
-			if es.units[ei].kind != tr.units[di].kind || es.units[ei].key != tr.units[di].key {
+			if run.units[ei].kind != tr.units[di].kind || run.units[ei].key != tr.units[di].key {
+				break
+			}
+			if abs64(tr.units[di].timeMs-(run.units[ei].timeMs-offsetMs)) > tolMs {
 				break
 			}
 			coveredMask[ei] = true
@@ -1148,11 +1296,11 @@ func alignSegmentToTrack(es normSeg, tr *trackStream, offsetMs, tolMs int64) tra
 		if eGap <= 4 && dGap <= 4 {
 			dCur := p.dualIdx + 1
 			for ei := p.extIdx + 1; ei < next.extIdx; ei++ {
-				if coveredMask[ei] || es.units[ei].kind != unitWord {
+				if coveredMask[ei] || run.units[ei].kind != unitWord {
 					continue
 				}
 				for di := dCur; di < next.dualIdx; di++ {
-					if !tr.used[di] && !claimedDual[di] && tr.units[di].kind == unitWord && tr.units[di].key == es.units[ei].key {
+					if !tr.used[di] && !claimedDual[di] && tr.units[di].kind == unitWord && tr.units[di].key == run.units[ei].key {
 						coveredMask[ei] = true
 						claimedDual[di] = true
 						finalPairs = append(finalPairs, unitPair{extIdx: ei, dualIdx: di})
@@ -1164,35 +1312,36 @@ func alignSegmentToTrack(es normSeg, tr *trackStream, offsetMs, tolMs int64) tra
 		}
 
 		if eGap == 1 && dGap <= 2 && !coveredMask[p.extIdx+1] {
-			coveredMask[p.extIdx+1] = true
-			if dGap == 1 && !tr.used[p.dualIdx+1] && !claimedDual[p.dualIdx+1] {
-				claimedDual[p.dualIdx+1] = true
-				finalPairs = append(finalPairs, unitPair{extIdx: p.extIdx + 1, dualIdx: p.dualIdx + 1})
+			mid := run.units[p.extIdx+1]
+			if mid.kind == unitCJK &&
+				run.units[p.extIdx].kind == unitCJK &&
+				run.units[next.extIdx].kind == unitCJK &&
+				run.units[p.extIdx].origSegIdx == mid.origSegIdx &&
+				run.units[next.extIdx].origSegIdx == mid.origSegIdx {
+				coveredMask[p.extIdx+1] = true
+				if dGap == 1 && !tr.used[p.dualIdx+1] && !claimedDual[p.dualIdx+1] && tr.units[p.dualIdx+1].kind == unitCJK {
+					claimedDual[p.dualIdx+1] = true
+					finalPairs = append(finalPairs, unitPair{extIdx: p.extIdx + 1, dualIdx: p.dualIdx + 1})
+				}
 			}
 		}
 	}
 
-	matchedUnits := 0
-	for _, cov := range coveredMask {
+	matchedWeight := 0
+	for i, cov := range coveredMask {
 		if cov {
-			matchedUnits++
+			matchedWeight += run.units[i].weight
 		}
 	}
 
-	var (
-		sumTimeDist int64
-		maxDualIdx  = -1
-	)
+	var sumTimeDist int64
 	segCounts := make(map[int64]int)
 	segMidDist := make(map[int64]int64)
 	projMid := (projStart + projEnd) / 2
 	for _, p := range finalPairs {
 		du := tr.units[p.dualIdx]
-		sumTimeDist += abs64(du.timeMs - (es.units[p.extIdx].timeMs - offsetMs))
-		if p.dualIdx > maxDualIdx {
-			maxDualIdx = p.dualIdx
-		}
-		segCounts[du.segID]++
+		sumTimeDist += abs64(du.timeMs - (run.units[p.extIdx].timeMs - offsetMs))
+		segCounts[du.segID] += run.units[p.extIdx].weight
 		if _, exists := segMidDist[du.segID]; !exists {
 			segMidDist[du.segID] = abs64((du.segStartMs+du.segEndMs)/2 - projMid)
 		}
@@ -1218,12 +1367,11 @@ func alignSegmentToTrack(es normSeg, tr *trackStream, offsetMs, tolMs int64) tra
 	}
 
 	return trackSegAlignment{
-		matchedPairs:    finalPairs,
-		coveredMask:     coveredMask,
-		matchedUnits:    matchedUnits,
-		bestDualSegID:   bestSegID,
-		meanTimeDistMs:  meanDist,
-		maxMatchedDualI: maxDualIdx,
+		matchedPairs:   finalPairs,
+		coveredMask:    coveredMask,
+		matchedWeight:  matchedWeight,
+		bestDualSegID:  bestSegID,
+		meanTimeDistMs: meanDist,
 	}
 }
 
@@ -1234,10 +1382,10 @@ type evaluatedDual struct {
 	coveredUnits          [][]bool
 	firstCoveredExtTimeMs int64
 	lastCoveredExtTimeMs  int64
-	bestLeftByExtIdx      map[int]AlignedSegmentPair
+	bestLeftByOrigSegIdx  map[int]AlignedSegmentPair
 }
 
-func evaluateAgainstDual(extSegs []normSeg, dual SessionInput, opts Options) (evaluatedDual, bool) {
+func evaluateAgainstDual(extRuns []extRun, dual SessionInput, opts Options) (evaluatedDual, bool) {
 	if !hasUsableTimestamps(dual.Segments) {
 		return evaluatedDual{}, false
 	}
@@ -1253,7 +1401,7 @@ func evaluateAgainstDual(extSegs []normSeg, dual SessionInput, opts Options) (ev
 		return evaluatedDual{}, false
 	}
 
-	offsetMs, ok := estimateClockOffset(extSegs, dualIdx, opts)
+	offsetMs, ok := estimateClockOffset(extRuns, dualIdx, opts)
 	if !ok {
 		return evaluatedDual{}, false
 	}
@@ -1271,8 +1419,8 @@ func evaluateAgainstDual(extSegs []normSeg, dual SessionInput, opts Options) (ev
 	}
 
 	tolMs := opts.LocalAlignTolerance.Milliseconds()
-	coveredUnits := make([][]bool, len(extSegs))
-	bestLeftByExtIdx := make(map[int]AlignedSegmentPair)
+	coveredUnits := make([][]bool, len(extRuns))
+	bestLeftByOrigSegIdx := make(map[int]AlignedSegmentPair)
 
 	var (
 		coveredChars          int
@@ -1282,58 +1430,69 @@ func evaluateAgainstDual(extSegs []normSeg, dual SessionInput, opts Options) (ev
 		lastCoveredExtTimeMs  int64
 	)
 
+	distinctMatchedKeys := make(map[anchorKey]struct{})
 	speakerTotals := make(map[string]int)
 	speakerMatched := make(map[string]int)
 	speakerPairs := make(map[string][]AlignedSegmentPair)
 
-	for extIdx, es := range extSegs {
-		if len(es.units) < minEffectiveSegmentUnits {
+	for runIdx, run := range extRuns {
+		if run.totalWeight < minEffectiveSegmentUnits {
 			continue
 		}
-		lbl := strings.TrimSpace(es.seg.SpeakerLabel)
+		lbl := strings.TrimSpace(run.speakerLabel)
 		if lbl != "" {
-			speakerTotals[lbl] += len(es.units)
+			speakerTotals[lbl] += run.totalWeight
 		}
 
-		leftAlign := alignSegmentToTrack(es, leftTrack, offsetMs, tolMs)
-		rightAlign := alignSegmentToTrack(es, rightTrack, offsetMs, tolMs)
+		leftAlign := alignRunToTrack(run, leftTrack, offsetMs, tolMs)
+		rightAlign := alignRunToTrack(run, rightTrack, offsetMs, tolMs)
 
-		if leftAlign.matchedUnits == 0 && rightAlign.matchedUnits == 0 {
+		if leftAlign.matchedWeight == 0 && rightAlign.matchedWeight == 0 {
 			continue
 		}
 
-		nUnits := len(es.units)
-		leftRecall := float64(leftAlign.matchedUnits) / float64(nUnits)
-		rightRecall := float64(rightAlign.matchedUnits) / float64(nUnits)
-		threshold := minRecallForLength(nUnits, opts.MinSegBigramRecall)
+		leftRecall := float64(leftAlign.matchedWeight) / float64(run.totalWeight)
+		rightRecall := float64(rightAlign.matchedWeight) / float64(run.totalWeight)
+		threshold := minRecallForLength(run.totalWeight, opts.MinSegBigramRecall)
+
+		rightClearlyCloser := rightRecall >= opts.MinSegBigramRecall &&
+			rightAlign.meanTimeDistMs+rightCloserMarginMs < leftAlign.meanTimeDistMs
+		leftClearlyCloser := leftRecall >= opts.MinSegBigramRecall &&
+			leftAlign.meanTimeDistMs+rightCloserMarginMs < rightAlign.meanTimeDistMs
 
 		preferLeft := false
 		switch {
-		case leftAlign.matchedUnits > rightAlign.matchedUnits:
+		case rightClearlyCloser:
+			preferLeft = false
+		case leftClearlyCloser:
 			preferLeft = true
-		case rightAlign.matchedUnits > leftAlign.matchedUnits:
+		case leftAlign.matchedWeight > rightAlign.matchedWeight:
+			preferLeft = true
+		case rightAlign.matchedWeight > leftAlign.matchedWeight:
 			preferLeft = false
 		default:
 			preferLeft = leftAlign.meanTimeDistMs < rightAlign.meanTimeDistMs
 		}
 
-		segMask := make([]bool, nUnits)
+		segMask := make([]bool, len(run.units))
 		var (
 			consumeLeft  []unitPair
 			consumeRight []unitPair
 		)
 
 		addSecondary := func(primaryMask []bool, sec trackSegAlignment) []unitPair {
-			if sec.matchedUnits == 0 {
+			if sec.matchedWeight == 0 {
 				return nil
 			}
 			var extra []unitPair
+			extraWeight := 0
 			for _, p := range sec.matchedPairs {
 				if !primaryMask[p.extIdx] {
 					extra = append(extra, p)
+					extraWeight += run.units[p.extIdx].weight
 				}
 			}
-			if len(extra) < minMatchedIslandUnits {
+			if extraWeight < minMatchedIslandUnits {
 				return nil
 			}
 			for _, p := range extra {
@@ -1352,58 +1511,124 @@ func evaluateAgainstDual(extSegs []normSeg, dual SessionInput, opts Options) (ev
 			consumeLeft = addSecondary(segMask, leftAlign)
 		}
 
-		leftTrack.recordConsumed(es.absEndMs, consumeLeft)
-		rightTrack.recordConsumed(es.absEndMs, consumeRight)
+		leftTrack.recordConsumed(consumeLeft)
+		rightTrack.recordConsumed(consumeRight)
 
 		segCovered := 0
 		for i, cov := range segMask {
-			if cov {
-				segCovered++
-				t := es.units[i].timeMs
-				if !hasCovered {
+			if !cov {
+				continue
+			}
+			u := run.units[i]
+			segCovered += u.weight
+			t := u.timeMs
+			if !hasCovered {
+				firstCoveredExtTimeMs = t
+				lastCoveredExtTimeMs = t
+				hasCovered = true
+			} else {
+				if t < firstCoveredExtTimeMs {
 					firstCoveredExtTimeMs = t
+				}
+				if t > lastCoveredExtTimeMs {
 					lastCoveredExtTimeMs = t
-					hasCovered = true
-				} else {
-					if t < firstCoveredExtTimeMs {
-						firstCoveredExtTimeMs = t
-					}
-					if t > lastCoveredExtTimeMs {
-						lastCoveredExtTimeMs = t
-					}
+				}
+			}
+			if u.kind == unitCJK {
+				if i+1 < len(run.units) && segMask[i+1] && run.units[i+1].kind == unitCJK && !run.units[i+1].breakBefore {
+					distinctMatchedKeys[anchorKey{kind: anchorCJK2, hash: packRune2(u.cjkRune, run.units[i+1].cjkRune)}] = struct{}{}
+				}
+			} else if u.kind == unitWord {
+				if !u.isStopWord && len(u.text) >= 2 {
+					distinctMatchedKeys[anchorKey{kind: anchorWord1, hash: u.key}] = struct{}{}
+				}
+				if i+1 < len(run.units) && segMask[i+1] && run.units[i+1].kind == unitWord && !run.units[i+1].hardBreak && (!u.isStopWord || !run.units[i+1].isStopWord) {
+					distinctMatchedKeys[anchorKey{kind: anchorWord2, hash: combineHash2(u.key, run.units[i+1].key)}] = struct{}{}
 				}
 			}
 		}
 		if segCovered > 0 {
-			coveredUnits[extIdx] = segMask
+			coveredUnits[runIdx] = segMask
 			coveredChars += segCovered
 		}
 
-		leftWins := leftRecall >= threshold &&
+		leftWins := !rightClearlyCloser &&
+			leftRecall >= threshold &&
 			(leftRecall >= rightRecall+leftWinRecallMargin ||
 				(leftRecall >= rightRecall &&
 					leftAlign.meanTimeDistMs+leftWinTimeMarginMs < rightAlign.meanTimeDistMs &&
 					leftAlign.meanTimeDistMs <= leftWinMaxTimeDistMs))
 
 		if leftWins {
-			leftCoveredChars += leftAlign.matchedUnits
-			pair := AlignedSegmentPair{
-				ExternalSegmentID: es.seg.ID,
-				DualSegmentID:     leftAlign.bestDualSegID,
-				ExternalStartMs:   es.seg.StartMs,
-				ExternalEndMs:     es.seg.EndMs,
-				MatchedChars:      leftAlign.matchedUnits,
-				Recall:            leftRecall,
+			leftCoveredChars += leftAlign.matchedWeight
+			type segAgg struct {
+				origSegIdx    int
+				extSegID      int64
+				extStartMs    int64
+				extEndMs      int64
+				totalWeight   int
+				matchedWeight int
+				dualSegCounts map[int64]int
 			}
-			bestLeftByExtIdx[extIdx] = pair
-			if lbl != "" {
-				speakerMatched[lbl] += leftAlign.matchedUnits
-				speakerPairs[lbl] = append(speakerPairs[lbl], pair)
+			aggByIdx := make(map[int]*segAgg)
+			var segOrder []int
+			for i, u := range run.units {
+				ag, ok := aggByIdx[u.origSegIdx]
+				if !ok {
+					ag = &segAgg{
+						origSegIdx:    u.origSegIdx,
+						extSegID:      u.origSegID,
+						extStartMs:    u.origStartMs,
+						extEndMs:      u.origEndMs,
+						dualSegCounts: make(map[int64]int),
+					}
+					aggByIdx[u.origSegIdx] = ag
+					segOrder = append(segOrder, u.origSegIdx)
+				}
+				ag.totalWeight += u.weight
+				if leftAlign.coveredMask[i] {
+					ag.matchedWeight += u.weight
+				}
+			}
+			for _, p := range leftAlign.matchedPairs {
+				u := run.units[p.extIdx]
+				if ag, ok := aggByIdx[u.origSegIdx]; ok {
+					ag.dualSegCounts[leftTrack.units[p.dualIdx].segID] += u.weight
+				}
+			}
+			for _, origIdx := range segOrder {
+				ag := aggByIdx[origIdx]
+				if ag.matchedWeight <= 0 {
+					continue
+				}
+				bestDSegID := leftAlign.bestDualSegID
+				bestCnt := -1
+				for dsid, cnt := range ag.dualSegCounts {
+					if cnt > bestCnt || (cnt == bestCnt && dsid < bestDSegID) {
+						bestCnt = cnt
+						bestDSegID = dsid
+					}
+				}
+				segRec := float64(ag.matchedWeight) / float64(ag.totalWeight)
+				pair := AlignedSegmentPair{
+					ExternalSegmentID: ag.extSegID,
+					DualSegmentID:     bestDSegID,
+					ExternalStartMs:   ag.extStartMs,
+					ExternalEndMs:     ag.extEndMs,
+					MatchedChars:      ag.matchedWeight,
+					Recall:            segRec,
+				}
+				bestLeftByOrigSegIdx[origIdx] = pair
+				if lbl != "" {
+					speakerMatched[lbl] += ag.matchedWeight
+					speakerPairs[lbl] = append(speakerPairs[lbl], pair)
+				}
 			}
 		}
 	}
 
-	if coveredChars == 0 {
+	minQualify := min(minQualifyingDualCoveredChars, opts.MinCoveredChars)
+	if coveredChars < minQualify || len(distinctMatchedKeys) < minQualifyingDualDistinctAnchors {
 		return evaluatedDual{}, false
 	}
 
@@ -1440,7 +1665,7 @@ func evaluateAgainstDual(extSegs []normSeg, dual SessionInput, opts Options) (ev
 		coveredUnits:          coveredUnits,
 		firstCoveredExtTimeMs: firstCoveredExtTimeMs,
 		lastCoveredExtTimeMs:  lastCoveredExtTimeMs,
-		bestLeftByExtIdx:      bestLeftByExtIdx,
+		bestLeftByOrigSegIdx:  bestLeftByOrigSegIdx,
 	}, true
 }
 
@@ -1470,31 +1695,30 @@ func dualsCompatible(a, b evaluatedDual) bool {
 }
 
 type clusterEval struct {
-	members          []evaluatedDual
-	coveredUnits     [][]bool
-	coveredChars     int
-	uncoveredChars   int
-	maxContig        int
-	outsideChars     int
-	outsideSegCount  int
-	bestLeftByExtIdx map[int]AlignedSegmentPair
+	members              []evaluatedDual
+	coveredUnits         [][]bool
+	coveredChars         int
+	uncoveredChars       int
+	maxContig            int
+	outsideChars         int
+	outsideSegCount      int
+	bestLeftByOrigSegIdx map[int]AlignedSegmentPair
 }
 
-func evaluateCluster(extSegs []normSeg, members []evaluatedDual) clusterEval {
-	coveredByAny := make([][]bool, len(extSegs))
+func evaluateCluster(extRuns []extRun, members []evaluatedDual) clusterEval {
+	coveredByAny := make([][]bool, len(extRuns))
 	bestLeftPair := make(map[int]AlignedSegmentPair)
 
 	type projectedSpan struct {
 		startMs int64
 		endMs   int64
 	}
-	padMs := defaultOutsideDualPad.Milliseconds()
 	spans := make([]projectedSpan, 0, len(members))
 
 	for _, ev := range members {
 		spans = append(spans, projectedSpan{
-			startMs: ev.dualStart.UnixMilli() + ev.summary.OffsetMs - padMs,
-			endMs:   ev.dualEnd.UnixMilli() + ev.summary.OffsetMs + padMs,
+			startMs: ev.dualStart.UnixMilli() + ev.summary.OffsetMs,
+			endMs:   ev.dualEnd.UnixMilli() + ev.summary.OffsetMs,
 		})
 		for i, mask := range ev.coveredUnits {
 			if len(mask) == 0 {
@@ -1509,15 +1733,23 @@ func evaluateCluster(extSegs []normSeg, members []evaluatedDual) clusterEval {
 				}
 			}
 		}
-		for extIdx, pair := range ev.bestLeftByExtIdx {
-			cur, exists := bestLeftPair[extIdx]
+		for origIdx, pair := range ev.bestLeftByOrigSegIdx {
+			cur, exists := bestLeftPair[origIdx]
 			if !exists || pair.Recall > cur.Recall || (pair.Recall == cur.Recall && pair.MatchedChars > cur.MatchedChars) {
-				bestLeftPair[extIdx] = pair
+				bestLeftPair[origIdx] = pair
 			}
 		}
 	}
 
-	inAnyDualSpan := func(tMs int64) bool {
+	segStrictlyOutsideAll := func(segStartMs, segEndMs int64) bool {
+		for _, sp := range spans {
+			if segStartMs < sp.endMs && segEndMs > sp.startMs {
+				return false
+			}
+		}
+		return true
+	}
+	unitTimeInsideAny := func(tMs int64) bool {
 		for _, sp := range spans {
 			if tMs >= sp.startMs && tMs <= sp.endMs {
 				return true
@@ -1527,54 +1759,65 @@ func evaluateCluster(extSegs []normSeg, members []evaluatedDual) clusterEval {
 	}
 
 	var (
-		coveredChars    int
-		uncoveredChars  int
-		curContig       int
-		maxContig       int
-		outsideChars    int
-		outsideSegCount int
+		coveredChars   int
+		uncoveredChars int
+		curContig      int
+		maxContig      int
+		outsideChars   int
 	)
+	outsideOrigSegs := make(map[int]struct{})
 
-	for i, es := range extSegs {
-		if len(es.units) < minEffectiveSegmentUnits {
+	for i, run := range extRuns {
+		if run.totalWeight < minEffectiveSegmentUnits {
 			continue
 		}
 		mask := coveredByAny[i]
-		segHasOutside := false
-		for uIdx, u := range es.units {
+		n := len(run.units)
+		uIdx := 0
+		for uIdx < n {
 			if len(mask) > uIdx && mask[uIdx] {
-				coveredChars++
+				coveredChars += run.units[uIdx].weight
 				curContig = 0
-			} else {
-				uncoveredChars++
-				curContig++
+				uIdx++
+				continue
+			}
+			start := uIdx
+			hasOutside := false
+			for uIdx < n && !(len(mask) > uIdx && mask[uIdx]) {
+				u := run.units[uIdx]
+				uncoveredChars += u.weight
+				curContig += u.weight
 				if curContig > maxContig {
 					maxContig = curContig
 				}
-				if !inAnyDualSpan(u.timeMs) {
-					outsideChars++
-					segHasOutside = true
+				if segStrictlyOutsideAll(u.segStartMs, u.segEndMs) || !unitTimeInsideAny(u.timeMs) {
+					hasOutside = true
+				}
+				uIdx++
+			}
+			if hasOutside {
+				for k := start; k < uIdx; k++ {
+					u := run.units[k]
+					outsideChars += u.weight
+					outsideOrigSegs[u.origSegIdx] = struct{}{}
 				}
 			}
-		}
-		if segHasOutside {
-			outsideSegCount++
 		}
 	}
 
 	return clusterEval{
-		members:          members,
-		coveredUnits:     coveredByAny,
-		coveredChars:     coveredChars,
-		uncoveredChars:   uncoveredChars,
-		maxContig:        maxContig,
-		outsideChars:     outsideChars,
-		outsideSegCount:  outsideSegCount,
-		bestLeftByExtIdx: bestLeftPair,
+		members:              members,
+		coveredUnits:         coveredByAny,
+		coveredChars:         coveredChars,
+		uncoveredChars:       uncoveredChars,
+		maxContig:            maxContig,
+		outsideChars:         outsideChars,
+		outsideSegCount:      len(outsideOrigSegs),
+		bestLeftByOrigSegIdx: bestLeftPair,
 	}
 }
 
-func selectBestCompatibleCluster(extSegs []normSeg, evaluated []evaluatedDual) clusterEval {
+func selectBestCompatibleCluster(extRuns []extRun, evaluated []evaluatedDual) clusterEval {
 	var (
 		best    clusterEval
 		hasBest bool
@@ -1597,7 +1840,7 @@ func selectBestCompatibleCluster(extSegs []normSeg, evaluated []evaluatedDual) c
 			}
 		}
 		slices.SortFunc(clique, compareEvaluatedDual)
-		cand := evaluateCluster(extSegs, clique)
+		cand := evaluateCluster(extRuns, clique)
 		if !hasBest ||
 			cand.coveredChars > best.coveredChars ||
 			(cand.coveredChars == best.coveredChars && cand.outsideChars < best.outsideChars) ||
@@ -1633,24 +1876,29 @@ func sortSpeakerSelfMatches(items []SpeakerSelfMatch) {
 
 func Analyze(ext SessionInput, duals []SessionInput, opts Options) Analysis {
 	opts = normalizeOptions(opts)
+	if ext.StartedAt.IsZero() || len(ext.Segments) == 0 || !hasUsableTimestamps(ext.Segments) {
+		return Analysis{}
+	}
+
 	extSegs := prepareSegments(ext)
 	if len(extSegs) == 0 {
 		return Analysis{}
 	}
+	extRuns := buildExternalRuns(extSegs)
 
 	var totalEffectiveChars int
 	speakerTotals := make(map[string]int)
-	for _, es := range extSegs {
-		if len(es.units) < minEffectiveSegmentUnits {
+	for _, run := range extRuns {
+		if run.totalWeight < minEffectiveSegmentUnits {
 			continue
 		}
-		totalEffectiveChars += len(es.units)
-		if lbl := strings.TrimSpace(es.seg.SpeakerLabel); lbl != "" {
-			speakerTotals[lbl] += len(es.units)
+		totalEffectiveChars += run.totalWeight
+		if lbl := strings.TrimSpace(run.speakerLabel); lbl != "" {
+			speakerTotals[lbl] += run.totalWeight
 		}
 	}
 
-	if totalEffectiveChars == 0 || len(duals) == 0 || !hasUsableTimestamps(ext.Segments) {
+	if totalEffectiveChars == 0 || len(duals) == 0 {
 		return Analysis{
 			TotalEffectiveChars:         totalEffectiveChars,
 			UncoveredChars:              totalEffectiveChars,
@@ -1663,7 +1911,7 @@ func Analyze(ext SessionInput, duals []SessionInput, opts Options) Analysis {
 		if d.SessionID == "" || d.SessionID == ext.SessionID || d.StartedAt.IsZero() {
 			continue
 		}
-		if ev, ok := evaluateAgainstDual(extSegs, d, opts); ok {
+		if ev, ok := evaluateAgainstDual(extRuns, d, opts); ok {
 			evaluated = append(evaluated, ev)
 		}
 	}
@@ -1677,7 +1925,7 @@ func Analyze(ext SessionInput, duals []SessionInput, opts Options) Analysis {
 	}
 
 	slices.SortFunc(evaluated, compareEvaluatedDual)
-	best := selectBestCompatibleCluster(extSegs, evaluated)
+	best := selectBestCompatibleCluster(extRuns, evaluated)
 
 	dualMatches := make([]DualMatchSummary, 0, len(best.members))
 	for _, ev := range best.members {
@@ -1689,7 +1937,7 @@ func Analyze(ext SessionInput, duals []SessionInput, opts Options) Analysis {
 	aggSpeakerMatched := make(map[string]int)
 	aggSpeakerPairs := make(map[string][]AlignedSegmentPair)
 	for i, es := range extSegs {
-		pair, ok := best.bestLeftByExtIdx[i]
+		pair, ok := best.bestLeftByOrigSegIdx[i]
 		if !ok {
 			continue
 		}

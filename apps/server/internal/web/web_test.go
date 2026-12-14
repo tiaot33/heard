@@ -978,7 +978,7 @@ func TestTranscriptCorrectionDiffAPIAndOfflineAssets(t *testing.T) {
 			mustHave: []string{
 				"computeInlineDiffOps", "renderTranscriptDiffBox", "badge-corrected", "已校对", "显示校对原文", "隐藏校对原文", "raw_text",
 				"/api/v1/search", "openSessionAtMs", "from_ms=", "from_seq=", "segment_seq",
-				"pendingDeleteSessionId", "pendingSessionTarget", "resetAudioPlayer", "detailLoadingSessionId", "clearVisibleSessionDetail", "sessionEditReqSeq", "speakerRenameReqSeq",
+				"pendingDeleteSessionId", "pendingSessionTarget", "resetAudioPlayer", "detailLoadingSessionId", "clearVisibleSessionDetail", "sessionMutSeq", "speakerRenameReqSeq",
 				"/api/v1/hotwords", "parseHotwordsInput",
 				"handleSessionEditSubmit", "handleConfirmDeleteSession", "/speakers/",
 				"/api/v1/jobs", "/retry",
