@@ -259,7 +259,6 @@ func TestPlaudAdapterMultiPageChangesCursorAndDeduplication(t *testing.T) {
 		t.Fatal("CDN download request must not receive Plaud Authorization header")
 	}
 
-	// Verify rec-1 stayed an independent primary session at ingest (post-transcription dedup handles folding).
 	item1, ok, err := store.GetPullSyncItem(ctx, PlaudSourceName, "rec-1")
 	if err != nil || !ok || item1.SessionID == "" || item1.SessionID == deskRes.SessionID {
 		t.Fatalf("rec-1 item = (%+v, %v, %v), want distinct session from %q", item1, ok, err, deskRes.SessionID)

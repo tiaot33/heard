@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -89,7 +90,6 @@ func TestCompletePipelineJobBidirectionalDedupConvergenceAndDeleteUnbind(t *test
 
 			dualLease := seedSessionForDedupTest(t, store, "dual-1", "a-dual", "j-dual", "dual_me_remote", SessionKindMeeting,
 				base, base.Add(10*time.Minute), true, dualSegs)
-			// Bean clock is shifted +2 minutes from desktop.
 			beanLease := seedSessionForDedupTest(t, store, "bean-1", "a-bean", "j-bean", "mono_mixed", SessionKindConversation,
 				base.Add(2*time.Minute), base.Add(12*time.Minute), true, beanSegs)
 
@@ -268,5 +268,174 @@ func TestCompletePipelineJobRespectsUntrustedTimestampNoiseAndDismissed(t *testi
 		if sess.DuplicateOfSessionID != "" {
 			t.Fatalf("session %s should not be folded, got duplicate_of=%q", id, sess.DuplicateOfSessionID)
 		}
+	}
+}
+
+func TestOpenUpgradesLegacyMainSchemaWithoutDedupColumns(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "legacy_main.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	legacySchema := `
+CREATE TABLE sessions (
+	id TEXT PRIMARY KEY,
+	session_client_id TEXT,
+	title TEXT NOT NULL DEFAULT '',
+	kind TEXT NOT NULL DEFAULT 'meeting' CHECK (kind IN ('meeting', 'conversation', 'voice_note', 'media_or_noise')),
+	source_recording_id TEXT NOT NULL DEFAULT '',
+	source_type TEXT NOT NULL,
+	source_app TEXT NOT NULL DEFAULT '',
+	device_name TEXT NOT NULL DEFAULT '',
+	started_at TEXT NOT NULL,
+	ended_at TEXT NOT NULL,
+	duration_ms INTEGER NOT NULL DEFAULT 0,
+	primary_asset_id TEXT,
+	status TEXT NOT NULL DEFAULT 'queued',
+	summary TEXT NOT NULL DEFAULT '',
+	key_conclusions_json TEXT NOT NULL DEFAULT '[]',
+	tags_json TEXT NOT NULL DEFAULT '[]',
+	stats_json TEXT NOT NULL DEFAULT '{}',
+	timestamp_trusted INTEGER NOT NULL DEFAULT 1,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+INSERT INTO sessions (
+	id, title, kind, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at
+) VALUES (
+	'legacy-sess-1', '历史会话', 'meeting', 'desktop_macos',
+	'2026-12-10T01:00:00Z', '2026-12-10T01:20:00Z', 1200000, 'done',
+	'2026-12-10T01:20:00Z', '2026-12-10T01:20:00Z'
+);
+`
+	if _, err := rawDB.ExecContext(ctx, legacySchema); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy schema: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	store, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open on legacy main DB failed: %v", err)
+	}
+	defer store.Close()
+
+	sess, err := store.GetSession(ctx, "legacy-sess-1")
+	if err != nil {
+		t.Fatalf("GetSession legacy-sess-1: %v", err)
+	}
+	if sess.Title != "历史会话" || sess.DuplicateOfSessionID != "" || sess.DedupDismissed {
+		t.Fatalf("upgraded legacy session unexpected: %+v", sess)
+	}
+
+	var idxExists int
+	if err := store.Reader().QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_sessions_duplicate_of'
+	`).Scan(&idxExists); err != nil || idxExists != 1 {
+		t.Fatalf("idx_sessions_duplicate_of count=%d err=%v, want 1", idxExists, err)
+	}
+}
+
+func TestDeleteSecondaryDualInUnionCoverageReevaluatesFoldedExternal(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "union_delete.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	base := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+
+	dual1Segs := []TranscriptSegment{
+		{SpeakerLabel: "[我]", Channel: "left", StartMs: 10_000, EndMs: 25_000, Text: "第一场晨会同步客户端录音权限和本地缓存清理方案进度。"},
+	}
+	dual2Segs := []TranscriptSegment{
+		{SpeakerLabel: "[我]", Channel: "left", StartMs: 10_000, EndMs: 25_000, Text: "第二场架构会确认离线文本去重算法与单次检索事务快照优化方案。"},
+		{SpeakerLabel: "spk_0", Channel: "right", StartMs: 30_000, EndMs: 45_000, Text: "同意，发布前需要把全量并发测试和旧数据库升级测试都跑通过。"},
+	}
+	beanSegs := []TranscriptSegment{
+		{SpeakerLabel: "spk_0", Channel: "mixed", StartMs: 10_000, EndMs: 25_000, Text: "第一场晨会同步客户端录音权限和本地缓存清理方案进度。"},
+		{SpeakerLabel: "spk_0", Channel: "mixed", StartMs: 370_000, EndMs: 385_000, Text: "第二场架构会确认离线文本去重算法与单次检索事务快照优化方案。"},
+		{SpeakerLabel: "spk_1", Channel: "mixed", StartMs: 390_000, EndMs: 405_000, Text: "同意，发布前需要把全量并发测试和旧数据库升级测试都跑通过。"},
+	}
+
+	l1 := seedSessionForDedupTest(t, store, "dual-secondary", "a-d1", "j-d1", "dual_me_remote", SessionKindMeeting,
+		base, base.Add(5*time.Minute), true, dual1Segs)
+	l2 := seedSessionForDedupTest(t, store, "dual-primary", "a-d2", "j-d2", "dual_me_remote", SessionKindMeeting,
+		base.Add(6*time.Minute), base.Add(15*time.Minute), true, dual2Segs)
+	lb := seedSessionForDedupTest(t, store, "bean-union", "a-b", "j-b", "mono_mixed", SessionKindConversation,
+		base, base.Add(15*time.Minute), true, beanSegs)
+
+	for _, c := range []PipelineCompletion{
+		{JobID: "j-d1", LeaseToken: l1, SessionID: "dual-secondary", StatsJSON: "{}", Now: base.Add(1 * time.Minute)},
+		{JobID: "j-d2", LeaseToken: l2, SessionID: "dual-primary", StatsJSON: "{}", Now: base.Add(7 * time.Minute)},
+		{JobID: "j-b", LeaseToken: lb, SessionID: "bean-union", StatsJSON: "{}", Now: base.Add(1 * time.Minute)},
+	} {
+		if err := store.CompletePipelineJob(ctx, c); err != nil {
+			t.Fatalf("CompletePipelineJob %s: %v", c.SessionID, err)
+		}
+	}
+
+	beanBefore, err := store.GetSession(ctx, "bean-union")
+	if err != nil {
+		t.Fatalf("GetSession bean-union: %v", err)
+	}
+	if beanBefore.DuplicateOfSessionID != "dual-primary" {
+		t.Fatalf("bean-union duplicate_of = %q, want dual-primary", beanBefore.DuplicateOfSessionID)
+	}
+
+	if _, err := store.DeleteSession(ctx, "dual-secondary"); err != nil {
+		t.Fatalf("DeleteSession dual-secondary: %v", err)
+	}
+
+	beanAfter, err := store.GetSession(ctx, "bean-union")
+	if err != nil {
+		t.Fatalf("GetSession bean-union after secondary delete: %v", err)
+	}
+	if beanAfter.DuplicateOfSessionID != "" {
+		t.Fatalf("bean-union should resurface after deleting secondary dual, got duplicate_of=%q", beanAfter.DuplicateOfSessionID)
+	}
+}
+
+func TestNoiseDualCannotFoldExternalSession(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "noise_dual.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	base := time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC)
+	segs := []TranscriptSegment{
+		{SpeakerLabel: "[我]", Channel: "left", StartMs: 5_000, EndMs: 18_000, Text: "这段会议内容用来确认被标成媒体杂音的双轨会话不会隐藏外部录音。"},
+		{SpeakerLabel: "spk_0", Channel: "right", StartMs: 22_000, EndMs: 36_000, Text: "只要双轨处于杂音分类，外部真实交谈会话必须继续保持可见状态。"},
+	}
+
+	ld := seedSessionForDedupTest(t, store, "dual-noise", "a-dn", "j-dn", "dual_me_remote", SessionKindMediaOrNoise,
+		base, base.Add(10*time.Minute), true, segs)
+	lb := seedSessionForDedupTest(t, store, "bean-visible", "a-bv", "j-bv", "mono_mixed", SessionKindConversation,
+		base, base.Add(10*time.Minute), true, segs)
+
+	if err := store.CompletePipelineJob(ctx, PipelineCompletion{
+		JobID: "j-dn", LeaseToken: ld, SessionID: "dual-noise", Kind: SessionKindMediaOrNoise, StatsJSON: "{}", Now: base.Add(1 * time.Minute),
+	}); err != nil {
+		t.Fatalf("complete dual-noise: %v", err)
+	}
+	if err := store.CompletePipelineJob(ctx, PipelineCompletion{
+		JobID: "j-bv", LeaseToken: lb, SessionID: "bean-visible", Kind: SessionKindConversation, StatsJSON: "{}", Now: base.Add(1 * time.Minute),
+	}); err != nil {
+		t.Fatalf("complete bean-visible: %v", err)
+	}
+
+	beanSess, err := store.GetSession(ctx, "bean-visible")
+	if err != nil {
+		t.Fatalf("GetSession bean-visible: %v", err)
+	}
+	if beanSess.DuplicateOfSessionID != "" {
+		t.Fatalf("media_or_noise dual must not fold external session, got duplicate_of=%q", beanSess.DuplicateOfSessionID)
 	}
 }

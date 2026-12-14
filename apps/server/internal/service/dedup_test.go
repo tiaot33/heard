@@ -1,12 +1,15 @@
 package service
 
 import (
+	"context"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/pipeline"
+	"github.com/tiaot33/heard/apps/server/internal/provider"
 )
 
 func TestDuplicateFoldingListSearchStatsOverviewUndeduplicateAndDelete(t *testing.T) {
@@ -79,7 +82,6 @@ func TestDuplicateFoldingListSearchStatsOverviewUndeduplicateAndDelete(t *testin
 		t.Fatalf("service.New: %v", err)
 	}
 
-	// 1. ListSessions default vs include_duplicates.
 	listDef, err := svc.ListSessions(ctx, ListSessionsInput{Date: "2026-12-14", Timezone: "UTC"})
 	if err != nil {
 		t.Fatalf("ListSessions default: %v", err)
@@ -99,7 +101,6 @@ func TestDuplicateFoldingListSearchStatsOverviewUndeduplicateAndDelete(t *testin
 		t.Fatalf("duplicate summary missing duplicate_of_session_id: %+v", listWithDup.Sessions[1])
 	}
 
-	// 2. SearchMemories (both FTS and semantic-only) default vs include_duplicates.
 	for _, q := range []string{"离线文本锚点去重", "semantic_only_dedup_probe"} {
 		srDef, err := svc.SearchMemories(ctx, SearchMemoriesInput{Query: q, Date: "2026-12-14", Timezone: "UTC"})
 		if err != nil {
@@ -118,7 +119,6 @@ func TestDuplicateFoldingListSearchStatsOverviewUndeduplicateAndDelete(t *testin
 		}
 	}
 
-	// 3. GetVoiceStats default vs include_duplicates.
 	stDef, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{
 		Period: "custom",
 		From:   "2026-12-14T00:00:00Z",
@@ -146,7 +146,6 @@ func TestDuplicateFoldingListSearchStatsOverviewUndeduplicateAndDelete(t *testin
 		t.Fatalf("GetVoiceStats include_duplicates unexpected: %+v", stWithDup)
 	}
 
-	// 4. GetSessionOverview exposes duplicate_sessions on primary and duplicate_of_session_id on child.
 	primaryOv, err := svc.GetSessionOverview(ctx, "sess-dual")
 	if err != nil {
 		t.Fatalf("GetSessionOverview primary: %v", err)
@@ -162,7 +161,6 @@ func TestDuplicateFoldingListSearchStatsOverviewUndeduplicateAndDelete(t *testin
 		t.Fatalf("dup overview unexpected: %+v", dupOv)
 	}
 
-	// 5. Undeduplicate: false rejected, true unfolds + sets dedup_dismissed = 1.
 	if _, err := svc.UpdateSession(ctx, "sess-bean-dup", UpdateSessionInput{Undeduplicate: new(false)}); err == nil {
 		t.Fatal("expected error for undeduplicate=false")
 	}
@@ -174,7 +172,6 @@ func TestDuplicateFoldingListSearchStatsOverviewUndeduplicateAndDelete(t *testin
 		t.Fatalf("unfolded overview = %+v, want duplicate_of='' and dedup_dismissed=true", unfolded)
 	}
 
-	// Resurfaced across list, search, and stats.
 	listAfter, err := svc.ListSessions(ctx, ListSessionsInput{Date: "2026-12-14", Timezone: "UTC"})
 	if err != nil || len(listAfter.Sessions) != 2 || listAfter.HiddenDuplicateCount != 0 {
 		t.Fatalf("ListSessions after undeduplicate = (%+v, %v)", listAfter, err)
@@ -188,7 +185,6 @@ func TestDuplicateFoldingListSearchStatsOverviewUndeduplicateAndDelete(t *testin
 		t.Fatalf("GetVoiceStats after undeduplicate = (%+v, %v)", stAfter, err)
 	}
 
-	// Completing another overlapping dual-track session must NOT re-fold a dedup_dismissed session.
 	now := time.Date(2026, 12, 14, 2, 32, 0, 0, time.UTC)
 	if _, err := store.Writer().ExecContext(ctx, `
 		INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, timestamp_trusted, created_at, updated_at)
@@ -232,7 +228,6 @@ func TestDuplicateFoldingListSearchStatsOverviewUndeduplicateAndDelete(t *testin
 		t.Fatalf("dedup_dismissed session was re-folded: %+v", stillUnfolded)
 	}
 
-	// 6. Changing a folded session's kind to media_or_noise clears duplicate_of_session_id.
 	if _, err := store.Writer().ExecContext(ctx, `
 		INSERT INTO sessions (id, title, kind, duplicate_of_session_id, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
 		VALUES ('sess-dup-to-noise', '待改杂音', 'meeting', 'sess-dual', 'offline_bean', '2026-12-14T02:02:00Z', '2026-12-14T02:10:00Z', 480000, 'done', '2026-12-14T02:10:00Z', '2026-12-14T02:10:00Z')
@@ -247,7 +242,6 @@ func TestDuplicateFoldingListSearchStatsOverviewUndeduplicateAndDelete(t *testin
 		t.Fatalf("expected duplicate_of_session_id cleared on media_or_noise update, got %+v", toNoise)
 	}
 
-	// 7. DeleteSession unbinds any remaining folded duplicate.
 	if _, err := store.Writer().ExecContext(ctx, `
 		INSERT INTO sessions (id, title, kind, duplicate_of_session_id, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
 		VALUES ('sess-bound-child', '绑定的副本', 'meeting', 'sess-dual', 'offline_bean', '2026-12-14T02:02:00Z', '2026-12-14T02:12:00Z', 600000, 'done', '2026-12-14T02:12:00Z', '2026-12-14T02:12:00Z')
@@ -263,5 +257,122 @@ func TestDuplicateFoldingListSearchStatsOverviewUndeduplicateAndDelete(t *testin
 	}
 	if unboundOv.DuplicateOfSessionID != "" {
 		t.Fatalf("child still bound to deleted primary: %+v", unboundOv)
+	}
+}
+
+type countingVecEmbedder struct {
+	calls atomic.Int64
+}
+
+func (e *countingVecEmbedder) Embed(_ context.Context, texts []string) (provider.EmbeddingResult, error) {
+	e.calls.Add(1)
+	vecs := make([][]float32, len(texts))
+	for i := range texts {
+		vecs[i] = []float32{1, 0, 0, 0}
+	}
+	return provider.EmbeddingResult{Model: "test-emb", Dim: 4, Vectors: vecs}, nil
+}
+
+func TestUpdateSessionKindTransitionsReconcileDuplicatesAndSingleEmbedSearch(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "kind_reconcile.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	blob := pipeline.EncodeFloat32Blob([]float32{1, 0, 0, 0})
+	seedDone := func(id, layout, kind, srcType string) {
+		t.Helper()
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, timestamp_trusted, created_at, updated_at)
+			VALUES (?, ?, ?, ?, '2026-12-14T05:00:00Z', '2026-12-14T05:10:00Z', 600000, ?, 'processing', 1, '2026-12-14T05:00:00Z', '2026-12-14T05:00:00Z')
+		`, id, id, kind, srcType, "a-"+id); err != nil {
+			t.Fatalf("seed session %s: %v", id, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, asr_done, correction_done, created_at)
+			VALUES (?, ?, 'primary', ?, ?, 'wav', '2026-12-14T05:00:00Z', '2026-12-14T05:10:00Z', 600000, ?, 128, 'archive/2026/12/k.wav', '{}', 1, 1, '2026-12-14T05:00:00Z')
+		`, "a-"+id, id, srcType, layout, "sha-"+id); err != nil {
+			t.Fatalf("seed asset %s: %v", id, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, lease_until, lease_token, created_at, updated_at)
+			VALUES (?, ?, ?, 'transcribe', 'processing', 'summarizing', 1, 3, '2026-12-14T06:00:00Z', ?, '2026-12-14T05:00:00Z', '2026-12-14T05:00:00Z')
+		`, "j-"+id, id, "a-"+id, "lease-"+id); err != nil {
+			t.Fatalf("seed job %s: %v", id, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+			VALUES
+				(?, ?, 0, '[我]', 'left', 5000, 15000, '我们今天验证会话类型变更后的自动折叠与解绑状态机收敛逻辑。', 0.96, '2026-12-14T05:00:00Z'),
+				(?, ?, 1, 'spk_0', 'right', 18000, 28000, '双轨改为杂音时外部会话必须立刻解绑，恢复为会议时重新折叠。', 0.96, '2026-12-14T05:00:00Z')
+		`, id, "a-"+id, id, "a-"+id); err != nil {
+			t.Fatalf("seed segs %s: %v", id, err)
+		}
+		if err := store.CompletePipelineJob(ctx, db.PipelineCompletion{
+			JobID:      "j-" + id,
+			LeaseToken: "lease-" + id,
+			SessionID:  id,
+			Kind:       kind,
+			StatsJSON:  "{}",
+			Now:        time.Date(2026, 12, 14, 5, 11, 0, 0, time.UTC),
+		}); err != nil {
+			t.Fatalf("CompletePipelineJob %s: %v", id, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, embedding_model, embedding_dim, embedding_blob, created_at)
+			VALUES (?, ?, 0, 5000, 28000, '["[我]","spk_0"]', '我们今天验证会话类型变更后的自动折叠与解绑状态机收敛逻辑。', 'test-emb', 4, ?, '2026-12-14T05:00:00Z')
+		`, "ch-"+id, id, blob); err != nil {
+			t.Fatalf("seed chunk %s: %v", id, err)
+		}
+	}
+
+	seedDone("dual-k", "dual_me_remote", db.SessionKindMeeting, "desktop_macos")
+	seedDone("bean-k", "mono_mixed", db.SessionKindConversation, "offline_bean")
+	seedDone("bean-noise-k", "mono_mixed", db.SessionKindMediaOrNoise, "offline_bean")
+
+	emb := &countingVecEmbedder{}
+	svc, err := New(store, emb)
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	ovBean, err := svc.GetSessionOverview(ctx, "bean-k")
+	if err != nil || ovBean.DuplicateOfSessionID != "dual-k" {
+		t.Fatalf("expected bean-k folded to dual-k, got (%+v, %v)", ovBean, err)
+	}
+
+	beforeCalls := emb.calls.Load()
+	sr, err := svc.SearchMemories(ctx, SearchMemoriesInput{Query: "自动折叠与解绑状态机"})
+	if err != nil {
+		t.Fatalf("SearchMemories: %v", err)
+	}
+	if emb.calls.Load()-beforeCalls != 1 {
+		t.Fatalf("SearchMemories called Embed %d times, want 1", emb.calls.Load()-beforeCalls)
+	}
+	if sr.Total != 1 || sr.HiddenDuplicateCount != 1 || sr.HiddenNoiseCount != 1 {
+		t.Fatalf("SearchMemories = (total=%d dup=%d noise=%d), want (1, 1, 1)", sr.Total, sr.HiddenDuplicateCount, sr.HiddenNoiseCount)
+	}
+
+	if _, err := svc.UpdateSession(ctx, "dual-k", UpdateSessionInput{Kind: new(db.SessionKindMediaOrNoise)}); err != nil {
+		t.Fatalf("UpdateSession dual-k -> noise: %v", err)
+	}
+	ovAfterDualNoise, err := svc.GetSessionOverview(ctx, "bean-k")
+	if err != nil || ovAfterDualNoise.DuplicateOfSessionID != "" {
+		t.Fatalf("bean-k should unbind when dual-k becomes media_or_noise, got (%+v, %v)", ovAfterDualNoise, err)
+	}
+
+	if _, err := svc.UpdateSession(ctx, "dual-k", UpdateSessionInput{Kind: new(db.SessionKindMeeting)}); err != nil {
+		t.Fatalf("UpdateSession dual-k -> meeting: %v", err)
+	}
+	ovAfterDualRestore, err := svc.GetSessionOverview(ctx, "bean-k")
+	if err != nil || ovAfterDualRestore.DuplicateOfSessionID != "dual-k" {
+		t.Fatalf("bean-k should re-fold when dual-k restores to meeting, got (%+v, %v)", ovAfterDualRestore, err)
+	}
+
+	ovExtFromNoise, err := svc.UpdateSession(ctx, "bean-noise-k", UpdateSessionInput{Kind: new(db.SessionKindConversation)})
+	if err != nil || ovExtFromNoise.DuplicateOfSessionID != "dual-k" {
+		t.Fatalf("bean-noise-k should fold to dual-k after restoring from media_or_noise, got (%+v, %v)", ovExtFromNoise, err)
 	}
 }

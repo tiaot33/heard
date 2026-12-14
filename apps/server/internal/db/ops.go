@@ -253,6 +253,38 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, 
 			return fmt.Errorf("mark pull_sync_items deleted for session %s: %w", sessionID, err)
 		}
 
+		targetMeta, hasTargetMeta, err := loadDedupSessionMetaTx(ctx, tx, sessionID)
+		if err != nil {
+			return err
+		}
+		isDualTarget, err := sessionIsDualTrackTx(ctx, tx, sessionID)
+		if err != nil {
+			return err
+		}
+
+		childRows, err := tx.QueryContext(ctx, `
+			SELECT id FROM sessions WHERE duplicate_of_session_id = ?
+		`, sessionID)
+		if err != nil {
+			return fmt.Errorf("query direct duplicate children of %s: %w", sessionID, err)
+		}
+		directChildren := make(map[string]bool)
+		for childRows.Next() {
+			var cid string
+			if err := childRows.Scan(&cid); err != nil {
+				_ = childRows.Close()
+				return fmt.Errorf("scan direct duplicate child: %w", err)
+			}
+			directChildren[cid] = true
+		}
+		if err := childRows.Err(); err != nil {
+			_ = childRows.Close()
+			return fmt.Errorf("iterate direct duplicate children: %w", err)
+		}
+		if err := childRows.Close(); err != nil {
+			return fmt.Errorf("close direct duplicate children: %w", err)
+		}
+
 		nowStr := FormatTimestamp(time.Now().UTC())
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE sessions
@@ -273,6 +305,42 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, 
 		} {
 			if _, err := tx.ExecContext(ctx, stmt, sessionID); err != nil {
 				return fmt.Errorf("delete session %s (%s): %w", sessionID, stmt, err)
+			}
+		}
+
+		if isDualTarget && hasTargetMeta {
+			winStart := FormatTimestamp(targetMeta.startedAt.Add(-dedupCandidateMargin))
+			winEnd := FormatTimestamp(targetMeta.endedAt.Add(dedupCandidateMargin))
+			affRows, err := tx.QueryContext(ctx, `
+				SELECT s.id, s.kind, s.started_at, s.ended_at, s.duration_ms, s.status,
+				       s.timestamp_trusted, s.duplicate_of_session_id, s.dedup_dismissed
+				FROM sessions s
+				WHERE s.status = 'done'
+				  AND s.timestamp_trusted = 1
+				  AND s.kind != ?
+				  AND s.dedup_dismissed = 0
+				  AND NOT EXISTS (
+				      SELECT 1 FROM audio_assets a
+				      WHERE a.session_id = s.id AND a.role = 'primary' AND a.channel_layout = 'dual_me_remote'
+				  )
+				  AND unixepoch(s.ended_at, 'subsec') >= unixepoch(?, 'subsec')
+				  AND unixepoch(s.started_at, 'subsec') <= unixepoch(?, 'subsec')
+				ORDER BY unixepoch(s.started_at, 'subsec') ASC, s.id ASC
+			`, SessionKindMediaOrNoise, winStart, winEnd)
+			if err != nil {
+				return fmt.Errorf("query affected external sessions after deleting dual %s: %w", sessionID, err)
+			}
+			candidates, err := collectDedupSessionMetas(affRows)
+			if err != nil {
+				return err
+			}
+			for _, ext := range candidates {
+				if ext.duplicateOf == "" && !directChildren[ext.id] {
+					continue
+				}
+				if err := reconcileExternalSessionTx(ctx, tx, ext, nowStr); err != nil {
+					return err
+				}
 			}
 		}
 

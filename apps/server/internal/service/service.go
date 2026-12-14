@@ -126,64 +126,23 @@ func (s *Service) SearchMemories(ctx context.Context, in SearchMemoriesInput) (S
 		IncludeDuplicates: in.IncludeDuplicates,
 		Limit:             in.Limit,
 	}
-	hits, err := s.searcher.Search(ctx, baseQuery)
+	res, err := s.searcher.SearchWithCounts(ctx, baseQuery)
 	if err != nil {
 		if valErr, ok := errors.AsType[*search.ValidationError](err); ok {
 			return SearchMemoriesOutput{}, &ValidationError{Msg: valErr.Msg}
 		}
 		return SearchMemoriesOutput{}, err
 	}
+	hits := res.Hits
 	if hits == nil {
 		hits = []search.Hit{}
-	}
-
-	hiddenNoiseCount := 0
-	if strings.TrimSpace(in.Kind) == "" && !in.IncludeNoise {
-		var hasAnyNoise bool
-		if err := s.store.Reader().QueryRowContext(ctx, `
-			SELECT EXISTS(SELECT 1 FROM sessions WHERE kind = ?)
-		`, db.SessionKindMediaOrNoise).Scan(&hasAnyNoise); err != nil {
-			return SearchMemoriesOutput{}, fmt.Errorf("check media_or_noise sessions: %w", err)
-		}
-		if hasAnyNoise {
-			noiseQuery := baseQuery
-			noiseQuery.Kind = db.SessionKindMediaOrNoise
-			noiseQuery.IncludeNoise = true
-			noiseQuery.Limit = search.MaxLimit
-			noiseHits, err := s.searcher.Search(ctx, noiseQuery)
-			if err != nil {
-				return SearchMemoriesOutput{}, fmt.Errorf("count hidden noise search hits: %w", err)
-			}
-			hiddenNoiseCount = len(noiseHits)
-		}
-	}
-
-	hiddenDuplicateCount := 0
-	if !in.IncludeDuplicates {
-		var hasAnyDup bool
-		if err := s.store.Reader().QueryRowContext(ctx, `
-			SELECT EXISTS(SELECT 1 FROM sessions WHERE duplicate_of_session_id != '')
-		`).Scan(&hasAnyDup); err != nil {
-			return SearchMemoriesOutput{}, fmt.Errorf("check duplicate sessions: %w", err)
-		}
-		if hasAnyDup {
-			dupQuery := baseQuery
-			dupQuery.IncludeDuplicates = true
-			dupQuery.OnlyDuplicates = true
-			dupQuery.Limit = search.MaxLimit
-			dupHits, err := s.searcher.Search(ctx, dupQuery)
-			if err != nil {
-				return SearchMemoriesOutput{}, fmt.Errorf("count hidden duplicate search hits: %w", err)
-			}
-			hiddenDuplicateCount = len(dupHits)
-		}
 	}
 
 	return SearchMemoriesOutput{
 		Results:              hits,
 		Total:                len(hits),
-		HiddenNoiseCount:     hiddenNoiseCount,
-		HiddenDuplicateCount: hiddenDuplicateCount,
+		HiddenNoiseCount:     res.HiddenNoiseCount,
+		HiddenDuplicateCount: res.HiddenDuplicateCount,
 	}, nil
 }
 
@@ -379,6 +338,12 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 		baseArgs = append(baseArgs, tag)
 	}
 
+	tx, err := s.store.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return ListSessionsOutput{}, fmt.Errorf("begin list sessions read tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	hiddenNoiseCount := 0
 	if kind == "" && !in.IncludeNoise {
 		noiseQuery := `SELECT COUNT(*) FROM sessions WHERE 1 = 1` + baseWhere.String() + ` AND kind = ?`
@@ -386,7 +351,7 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 			noiseQuery += ` AND duplicate_of_session_id = ''`
 		}
 		noiseArgs := append(slices.Clone(baseArgs), db.SessionKindMediaOrNoise)
-		if err := s.store.Reader().QueryRowContext(ctx, noiseQuery, noiseArgs...).Scan(&hiddenNoiseCount); err != nil {
+		if err := tx.QueryRowContext(ctx, noiseQuery, noiseArgs...).Scan(&hiddenNoiseCount); err != nil {
 			return ListSessionsOutput{}, fmt.Errorf("count hidden noise sessions: %w", err)
 		}
 	}
@@ -402,7 +367,7 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 			dupQuery += ` AND kind != ?`
 			dupArgs = append(dupArgs, db.SessionKindMediaOrNoise)
 		}
-		if err := s.store.Reader().QueryRowContext(ctx, dupQuery, dupArgs...).Scan(&hiddenDuplicateCount); err != nil {
+		if err := tx.QueryRowContext(ctx, dupQuery, dupArgs...).Scan(&hiddenDuplicateCount); err != nil {
 			return ListSessionsOutput{}, fmt.Errorf("count hidden duplicate sessions: %w", err)
 		}
 	}
@@ -452,7 +417,7 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 	}
 	args = append(args, limit+1)
 
-	rows, err := s.store.Reader().QueryContext(ctx, sqlBuf.String(), args...)
+	rows, err := tx.QueryContext(ctx, sqlBuf.String(), args...)
 	if err != nil {
 		return ListSessionsOutput{}, fmt.Errorf("list sessions query: %w", err)
 	}
@@ -1368,7 +1333,13 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 	fromISO := fromTime.UTC().Format(time.RFC3339Nano)
 	toISO := toTime.UTC().Format(time.RFC3339Nano)
 
-	rows, err := s.store.Reader().QueryContext(ctx, `
+	tx, err := s.store.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return VoiceStatsOutput{}, fmt.Errorf("begin voice stats read tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
 		SELECT id, kind, source_type, source_app, duration_ms, tags_json, duplicate_of_session_id
 		FROM sessions
 		WHERE unixepoch(ended_at, 'subsec') >= unixepoch(?, 'subsec')
@@ -1377,7 +1348,6 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 	if err != nil {
 		return VoiceStatsOutput{}, fmt.Errorf("query sessions for voice stats: %w", err)
 	}
-	defer rows.Close()
 
 	var (
 		sessionIDs           []string
@@ -1398,6 +1368,7 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 			duplicateOf               string
 		)
 		if err := rows.Scan(&id, &kind, &srcType, &srcApp, &durMs, &tagsJSON, &duplicateOf); err != nil {
+			_ = rows.Close()
 			return VoiceStatsOutput{}, fmt.Errorf("scan voice stats session: %w", err)
 		}
 		if !in.IncludeNoise && kind == db.SessionKindMediaOrNoise {
@@ -1436,7 +1407,11 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 		}
 	}
 	if err := rows.Err(); err != nil {
+		_ = rows.Close()
 		return VoiceStatsOutput{}, fmt.Errorf("iterate voice stats sessions: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return VoiceStatsOutput{}, fmt.Errorf("close voice stats sessions: %w", err)
 	}
 
 	var (
@@ -1460,7 +1435,7 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 		if !in.IncludeDuplicates {
 			spQuery += ` AND s.duplicate_of_session_id = ''`
 		}
-		spRows, err := s.store.Reader().QueryContext(ctx, spQuery, spArgs...)
+		spRows, err := tx.QueryContext(ctx, spQuery, spArgs...)
 		if err != nil {
 			return VoiceStatsOutput{}, fmt.Errorf("query speakers for voice stats: %w", err)
 		}
@@ -1540,13 +1515,13 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 		HiddenNoiseCount:     hiddenNoiseCount,
 		HiddenDuplicateCount: hiddenDuplicateCount,
 		ByKind:               byKind,
-		BySourceType:       bySourceType,
-		BySourceApp:        bySourceApp,
-		SelfTalkDurationMs: selfTalkMs,
-		SelfTalkRatio:      selfRatio,
-		RemoteTalkDuration: remoteTalkMs,
-		TotalTurns:         totalTurns,
-		TopTags:            topTags,
+		BySourceType:         bySourceType,
+		BySourceApp:          bySourceApp,
+		SelfTalkDurationMs:   selfTalkMs,
+		SelfTalkRatio:        selfRatio,
+		RemoteTalkDuration:   remoteTalkMs,
+		TotalTurns:           totalTurns,
+		TopTags:              topTags,
 	}, nil
 }
 

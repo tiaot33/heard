@@ -70,7 +70,6 @@ func TestHTTPAPIDuplicateFoldingIncludeDuplicatesAndUndeduplicate(t *testing.T) 
 		return rec
 	}
 
-	// Default list / search / stats hide duplicates and report hidden_duplicate_count = 1.
 	rec := reqJSON(http.MethodGet, "/api/v1/sessions?date=2026-12-14&timezone=UTC", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET sessions status = %d: %s", rec.Code, rec.Body.String())
@@ -143,7 +142,6 @@ func TestHTTPAPIDuplicateFoldingIncludeDuplicatesAndUndeduplicate(t *testing.T) 
 		t.Fatalf("stAll = %+v", stAll)
 	}
 
-	// Invalid include_duplicates query param returns 400 across all 3 read routes.
 	for _, target := range []string{
 		"/api/v1/sessions?include_duplicates=notabool",
 		"/api/v1/search?q=test&include_duplicates=notabool",
@@ -155,7 +153,6 @@ func TestHTTPAPIDuplicateFoldingIncludeDuplicatesAndUndeduplicate(t *testing.T) 
 		}
 	}
 
-	// Detail endpoints expose bidirectional duplicate links.
 	rec = reqJSON(http.MethodGet, "/api/v1/sessions/s-dual", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET primary detail status = %d: %s", rec.Code, rec.Body.String())
@@ -168,7 +165,6 @@ func TestHTTPAPIDuplicateFoldingIncludeDuplicatesAndUndeduplicate(t *testing.T) 
 		t.Fatalf("primary duplicate_sessions = %+v", primaryOv.DuplicateSessions)
 	}
 
-	// Invalid PATCH undeduplicate values return 400.
 	for _, body := range []string{`{"undeduplicate":"true"}`, `{"undeduplicate":false}`} {
 		rec = reqJSON(http.MethodPatch, "/api/v1/sessions/s-bean", []byte(body))
 		if rec.Code != http.StatusBadRequest {
@@ -176,7 +172,6 @@ func TestHTTPAPIDuplicateFoldingIncludeDuplicatesAndUndeduplicate(t *testing.T) 
 		}
 	}
 
-	// Valid PATCH undeduplicate unfolds and resurfaces session.
 	rec = reqJSON(http.MethodPatch, "/api/v1/sessions/s-bean", []byte(`{"undeduplicate":true}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PATCH undeduplicate=true status = %d: %s", rec.Code, rec.Body.String())

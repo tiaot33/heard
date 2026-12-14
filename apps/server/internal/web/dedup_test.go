@@ -103,7 +103,6 @@ func TestWebDuplicateFoldingEndpointsAndStaticControls(t *testing.T) {
 		t.Fatalf("detail duplicate_sessions = %+v", detail.DuplicateSessions)
 	}
 
-	// Verify static UI embeds the offline duplicate folding controls without external resources.
 	indexResp, err := http.Get(fx.ts.URL + "/")
 	if err != nil {
 		t.Fatalf("GET /: %v", err)
@@ -121,9 +120,15 @@ func TestWebDuplicateFoldingEndpointsAndStaticControls(t *testing.T) {
 	}
 	jsBody, _ := io.ReadAll(jsResp.Body)
 	_ = jsResp.Body.Close()
-	for _, token := range []string{"include_duplicates", "undeduplicate", "duplicate_sessions", "duplicate_of_session_id"} {
+	for _, token := range []string{"include_duplicates", "undeduplicate", "duplicate_sessions", "duplicate_of_session_id", "updateFoldControls", "renderDetailDuplicateInfo(merged)", "wasDuplicate || wasNoise"} {
 		if !strings.Contains(string(jsBody), token) {
 			t.Fatalf("app.js missing %q", token)
 		}
+	}
+	if strings.Contains(string(jsBody), "updateNoiseFoldBar") {
+		t.Fatal("app.js still references removed updateNoiseFoldBar")
+	}
+	if strings.Count(string(jsBody), "renderDetailDuplicateInfo(detail);") != 1 {
+		t.Fatalf("expected exactly 1 renderDetailDuplicateInfo(detail); call, got %d", strings.Count(string(jsBody), "renderDetailDuplicateInfo(detail);"))
 	}
 }

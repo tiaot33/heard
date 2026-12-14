@@ -79,7 +79,7 @@ flowchart TD
 ```
 
 > **设计边界说明**：
-> * **长录音切分与转写后文本去重**：8~24 小时全天连续单轨录音先记录在 `raw_recordings`，经异步 `slice` 任务切出多个逻辑 `sessions`，磁盘仅保存原始单份音频；入库与切分阶段**不做跨设备壁钟时间合并或时间窗口减法**（同一次电脑内录的 `session_client_id` 多切片仍聚合为同一会话）。待转写完成落库时，在写事务内通过纯 Go `internal/dedup` 按 ±5 分钟宽窗口做字符 2-gram 锚点投票估计设备时钟偏移 $\Delta t$，再沿时间轴核验左轨/全轨覆盖率与连续未覆盖字数：确认被双轨完整覆盖的外部会话无损标记 `duplicate_of_session_id` 默认折叠（保留原始逐字稿与音频，可随时查看或一键 `undeduplicate` 取消折叠，主会话删除时自动解绑），而会后线下补充聊或双轨漏录远端声音的会话因存在未覆盖内容而自动保留。
+> * **长录音切分与转写后文本去重**：8~24 小时全天连续单轨录音先记录在 `raw_recordings`，经异步 `slice` 任务切出多个逻辑 `sessions`，磁盘仅保存原始单份音频；入库与切分阶段**不做跨设备壁钟时间合并或时间窗口减法**（同一次电脑内录的 `session_client_id` 多切片仍聚合为同一会话，追加新切片时自动清除旧折叠标记）。待转写完成落库、删除双轨或切换 `kind` 时，在写事务内通过纯 Go `internal/dedup` 对 ±5 分钟宽窗口内的非噪声会话做混合语言词元（CJK 2/3-gram 与英文词/词对）锚点投票估计设备时钟偏移 $\Delta t$，并沿时间轴执行**时间单调、单次消费**的逐词元覆盖核验、多双轨偏移一致性校验、双轨窗外独立对话保护以及左右轨竞争归属（防止远端复述污染 `[我]` 声纹锚点）：确认被双轨完整覆盖的外部会话无损标记 `duplicate_of_session_id` 默认折叠（保留原始逐字稿与音频，可随时查看或一键 `undeduplicate` 取消折叠，双轨删除或转为杂音时自动重算解绑），而会前会后线下补充聊或双轨漏录远端声音的会话因存在未覆盖内容而自动保留。
 > * **跨场声纹识别与本地重算力边界**：跨场说话人声纹识别归属 **`apps/server` 自闭环**（规划通过同机短命轻量 ONNX 子进程完成向量提取 + Go 内存多原型余弦匹配，即使不接本地机器也能 7×24 完整运行，尚未实现）；可选独立节点 **`apps/local-infer`** 专注**本地 ASR + 场内说话人分离（吐 `spk_0 / spk_1`）**，通过 OpenAI 兼容 `diarized_json` 替代云端 ASR。详见 [docs/local-infer-architecture.md](local-infer-architecture.md)。
 
 #### 为什么一台 1C1G / 2C2G 便宜 VPS 就能轻松跑稳？
@@ -94,7 +94,7 @@ flowchart TD
 
 同一套核心 Service 统一对外开放，不重复写业务逻辑：
 
-1. **Streamable HTTP MCP Server**：服务端统一通过带 Bearer Token 鉴权的 `POST /mcp` 对 AI 暴露记忆检索、单日时间轴与会话列表、概览、逐字稿分页、统计、草稿提议与热词管理共 7 个工具（详见 [contracts/mcp-tools.md](../contracts/mcp-tools.md)），支持 `date` / `timezone`、`kind` 过滤、噪声折叠（`include_noise` / `hidden_noise_count`）、重复副本折叠（`include_duplicates` / `hidden_duplicate_count`）与绝对 RFC 3339 壁钟时间戳；服务端自身为纯启停进程，不再提供查询/运维 CLI 或 `stdio` MCP。
+1. **Streamable HTTP MCP Server**：服务端统一通过带 Bearer Token 鉴权的 `POST /mcp` 对 AI 暴露记忆检索、单日时间轴与会话列表、概览、逐字稿分页、统计、草稿提议与热词管理共 7 个工具（详见 [contracts/mcp-tools.md](../contracts/mcp-tools.md)），支持 `date` / `timezone`、`kind` 过滤、噪声折叠（`include_noise` / `hidden_noise_count`）、重复副本折叠（`include_duplicates` / `hidden_duplicate_count`，列表/检索/统计统一按单次只读快照下的去重隐藏会话数计数）与绝对 RFC 3339 壁钟时间戳；服务端自身为纯启停进程，不再提供查询/运维 CLI 或 `stdio` MCP。
 2. **极薄 Web 管理台与 HTTP API**（`embed.FS` 编进 Go 二进制）：承接人类日常操作——看统计看板、按单日时间轴与类型浏览会话、切换噪声与重复副本折叠、查看折叠关联或一键取消折叠、点播回听原声、确认/拒绝 AI 生成的摘要与说话人改名草稿、管理热词、手动拖入外部音频文件。
 3. **标准 `SKILL.md`**：放在 [packages/skill/SKILL.md](../packages/skill/SKILL.md)，教 Agent 用单日时间轴查特定时段对话、先查统计与概览（含待审草稿与折叠关联）、按 200~500 字分页拉原文、尊重折叠的 `media_or_noise` 与重复副本、提草稿前避免重复提交、发现高频错字时维护热词表、引用时强制附带来源与绝对壁钟时间 `HH:MM` 且绝不编造。
 

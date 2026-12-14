@@ -2,7 +2,10 @@ package search
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
@@ -10,9 +13,12 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/provider"
 )
 
-type fixedUnitEmbedder struct{}
+type fixedUnitEmbedder struct {
+	calls atomic.Int64
+}
 
-func (fixedUnitEmbedder) Embed(_ context.Context, texts []string) (provider.EmbeddingResult, error) {
+func (e *fixedUnitEmbedder) Embed(_ context.Context, texts []string) (provider.EmbeddingResult, error) {
+	e.calls.Add(1)
 	vecs := make([][]float32, len(texts))
 	for i := range texts {
 		vecs[i] = []float32{1, 0, 0, 0}
@@ -58,7 +64,7 @@ func TestSearchExcludesFoldedDuplicatesAndRefreshesVectorIndex(t *testing.T) {
 		}
 	}
 
-	searcher := NewSearcher(store, fixedUnitEmbedder{})
+	searcher := NewSearcher(store, &fixedUnitEmbedder{})
 
 	for _, queryText := range []string{"预算", "季度预算方案", "semantic_only_probe_token"} {
 		hits, err := searcher.Search(ctx, Query{Query: queryText, Limit: 10})
@@ -95,7 +101,6 @@ func TestSearchExcludesFoldedDuplicatesAndRefreshesVectorIndex(t *testing.T) {
 		}
 	}
 
-	// Unfolding in DB must bump meta_version and refresh vector index snapshot immediately.
 	if _, err := store.Writer().ExecContext(ctx, `
 		UPDATE sessions SET duplicate_of_session_id = '', dedup_dismissed = 1, updated_at = '2026-12-14T01:20:00Z'
 		WHERE id = 'sess-dup'
@@ -110,4 +115,156 @@ func TestSearchExcludesFoldedDuplicatesAndRefreshesVectorIndex(t *testing.T) {
 	if len(semAfter) != 2 {
 		t.Fatalf("semantic hits after unfold = %d, want 2: %+v", len(semAfter), semAfter)
 	}
+}
+
+func TestSearchWithCountsSingleEmbedDistinctMultiSegmentAndOver100HiddenDuplicates(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "search_counts.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	blob := pipeline.EncodeFloat32Blob([]float32{1, 0, 0, 0})
+	seedSession := func(id, kind, dupOf string, segCount, chunkCount int) {
+		t.Helper()
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, duplicate_of_session_id, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES (?, ?, ?, ?, 'offline_bean', '2026-12-14T02:00:00Z', '2026-12-14T02:10:00Z', 600000, 'done', '2026-12-14T02:10:00Z', '2026-12-14T02:10:00Z')
+		`, id, id, kind, dupOf); err != nil {
+			t.Fatalf("seed session %s: %v", id, err)
+		}
+		for s := range segCount {
+			if _, err := store.Writer().ExecContext(ctx, `
+				INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+				VALUES (?, ?, 'spk_0', 'mixed', ?, ?, '批量隐藏重复检测关键词验证多片段去重计数', 0.95, '2026-12-14T02:10:00Z')
+			`, id, s, int64(s*5000+1000), int64(s*5000+4000)); err != nil {
+				t.Fatalf("seed seg %s/%d: %v", id, s, err)
+			}
+		}
+		for c := range chunkCount {
+			if _, err := store.Writer().ExecContext(ctx, `
+				INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, embedding_model, embedding_dim, embedding_blob, created_at)
+				VALUES (?, ?, ?, ?, ?, '["spk_0"]', '批量隐藏重复检测关键词验证多片段去重计数', 'dedup-emb', 4, ?, '2026-12-14T02:10:00Z')
+			`, fmt.Sprintf("ch-%s-%d", id, c), id, c, int64(c*5000+1000), int64(c*5000+4000), blob); err != nil {
+				t.Fatalf("seed chunk %s/%d: %v", id, c, err)
+			}
+		}
+	}
+
+	seedSession("vis-primary", db.SessionKindMeeting, "", 1, 1)
+	for i := range 105 {
+		segs, chunks := 1, 1
+		if i == 0 {
+			segs, chunks = 4, 3
+		}
+		seedSession(fmt.Sprintf("dup-%03d", i), db.SessionKindMeeting, "vis-primary", segs, chunks)
+	}
+	seedSession("noise-1", db.SessionKindMediaOrNoise, "", 3, 2)
+	seedSession("noise-2", db.SessionKindMediaOrNoise, "", 1, 1)
+
+	emb := &fixedUnitEmbedder{}
+	searcher := NewSearcher(store, emb)
+
+	for _, qText := range []string{"批量隐藏重复检测", "semantic_only_over_100_probe"} {
+		beforeCalls := emb.calls.Load()
+		res, err := searcher.SearchWithCounts(ctx, Query{Query: qText, Limit: 10})
+		if err != nil {
+			t.Fatalf("SearchWithCounts(%q): %v", qText, err)
+		}
+		gotCalls := emb.calls.Load() - beforeCalls
+		if gotCalls != 1 {
+			t.Fatalf("SearchWithCounts(%q) called Embed %d times, want exactly 1", qText, gotCalls)
+		}
+		if len(res.Hits) != 1 || res.Hits[0].SessionID != "vis-primary" {
+			t.Fatalf("SearchWithCounts(%q) visible hits = %+v, want only vis-primary", qText, res.Hits)
+		}
+		if res.HiddenDuplicateCount != 105 {
+			t.Fatalf("SearchWithCounts(%q) HiddenDuplicateCount = %d, want 105", qText, res.HiddenDuplicateCount)
+		}
+		if res.HiddenNoiseCount != 2 {
+			t.Fatalf("SearchWithCounts(%q) HiddenNoiseCount = %d, want 2", qText, res.HiddenNoiseCount)
+		}
+	}
+}
+
+func TestSearchWithCountsConcurrentStateFlipMaintainsDisjointSnapshot(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "search_race.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	blob := pipeline.EncodeFloat32Blob([]float32{1, 0, 0, 0})
+	for _, id := range []string{"s-primary", "s-flip"} {
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, duplicate_of_session_id, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES (?, ?, 'meeting', '', 'offline_bean', '2026-12-14T03:00:00Z', '2026-12-14T03:10:00Z', 600000, 'done', '2026-12-14T03:10:00Z', '2026-12-14T03:10:00Z')
+		`, id, id); err != nil {
+			t.Fatalf("seed %s: %v", id, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+			VALUES (?, 0, 'spk_0', 'mixed', 1000, 5000, '并发快照一致性测试目标词', 0.95, '2026-12-14T03:10:00Z')
+		`, id); err != nil {
+			t.Fatalf("seed seg %s: %v", id, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, embedding_model, embedding_dim, embedding_blob, created_at)
+			VALUES (?, ?, 0, 1000, 5000, '["spk_0"]', '并发快照一致性测试目标词', 'dedup-emb', 4, ?, '2026-12-14T03:10:00Z')
+		`, "ch-"+id, id, blob); err != nil {
+			t.Fatalf("seed chunk %s: %v", id, err)
+		}
+	}
+
+	searcher := NewSearcher(store, &fixedUnitEmbedder{})
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		states := []struct {
+			kind  string
+			dupOf string
+		}{
+			{db.SessionKindMeeting, "s-primary"},
+			{db.SessionKindMediaOrNoise, ""},
+			{db.SessionKindMeeting, ""},
+		}
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			st := states[i%len(states)]
+			_, _ = store.Writer().ExecContext(ctx, `
+				UPDATE sessions SET kind = ?, duplicate_of_session_id = ? WHERE id = 's-flip'
+			`, st.kind, st.dupOf)
+		}
+	})
+
+	for i := range 60 {
+		qText := "并发快照一致性"
+		if i%2 == 1 {
+			qText = "semantic_only_race_probe"
+		}
+		res, err := searcher.SearchWithCounts(ctx, Query{Query: qText, Limit: 10})
+		if err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("SearchWithCounts iter %d: %v", i, err)
+		}
+		visSessions := make(map[string]struct{}, len(res.Hits))
+		for _, h := range res.Hits {
+			visSessions[h.SessionID] = struct{}{}
+		}
+		total := len(visSessions) + res.HiddenNoiseCount + res.HiddenDuplicateCount
+		if total != 2 {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("iter %d inconsistent snapshot: visible=%d noise=%d dup=%d total=%d (want 2)", i, len(visSessions), res.HiddenNoiseCount, res.HiddenDuplicateCount, total)
+		}
+	}
+	close(stop)
+	wg.Wait()
 }

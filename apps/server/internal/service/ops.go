@@ -149,6 +149,11 @@ func (s *Service) UpdateSession(ctx context.Context, sessionID string, in Update
 		if n == 0 {
 			return fmt.Errorf("session %q: %w", sessionID, ErrNotFound)
 		}
+		if in.Kind != nil {
+			if err := db.ReconcileSessionDuplicatesTx(ctx, tx, sessionID, nowStr); err != nil {
+				return fmt.Errorf("reconcile duplicates after kind update for %s: %w", sessionID, err)
+			}
+		}
 		return nil
 	}); err != nil {
 		return SessionOverview{}, err

@@ -524,3 +524,70 @@ func TestIngestSkipsUserDeletedPullSyncItem(t *testing.T) {
 		t.Fatalf("expected no archive file written for deleted pull_sync_item, stat err = %v", err)
 	}
 }
+
+func TestIngestAppendChunkClearsDuplicateOfAndPreservesDismissed(t *testing.T) {
+	ctx := t.Context()
+	store, svc, _ := newTestEnv(t)
+
+	wav0 := makeTestWAV(1, 16000, 2000, 0x61)
+	wav1 := makeTestWAV(1, 16000, 2000, 0x62)
+
+	res0, err := svc.IngestStream(ctx, Meta{
+		SchemaVersion:   SchemaVersion,
+		SessionClientID: "bean-multi-1",
+		ChunkIndex:      new(0),
+		IsFinalChunk:    new(false),
+		SourceType:      "offline_bean",
+		ChannelLayout:   "mono_mixed",
+		Codec:           "wav",
+		StartedAt:       "2026-12-14T08:00:00Z",
+		EndedAt:         "2026-12-14T08:02:00Z",
+		DurationMs:      new(int64(120000)),
+		SHA256:          sha256Hex(wav0),
+	}, "bean-0.wav", bytes.NewReader(wav0))
+	if err != nil {
+		t.Fatalf("ingest chunk 0: %v", err)
+	}
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		UPDATE sessions
+		SET status = 'done', duplicate_of_session_id = 'dual-primary', dedup_dismissed = 1
+		WHERE id = ?
+	`, res0.SessionID); err != nil {
+		t.Fatalf("mark folded session: %v", err)
+	}
+
+	res1, err := svc.IngestStream(ctx, Meta{
+		SchemaVersion:   SchemaVersion,
+		SessionClientID: "bean-multi-1",
+		ChunkIndex:      new(1),
+		IsFinalChunk:    new(true),
+		SourceType:      "offline_bean",
+		ChannelLayout:   "mono_mixed",
+		Codec:           "wav",
+		StartedAt:       "2026-12-14T08:02:00Z",
+		EndedAt:         "2026-12-14T08:04:00Z",
+		DurationMs:      new(int64(120000)),
+		SHA256:          sha256Hex(wav1),
+	}, "bean-1.wav", bytes.NewReader(wav1))
+	if err != nil {
+		t.Fatalf("ingest chunk 1: %v", err)
+	}
+	if res1.SessionID != res0.SessionID {
+		t.Fatalf("chunk 1 session=%q, want %q", res1.SessionID, res0.SessionID)
+	}
+
+	sess, err := store.GetSession(ctx, res0.SessionID)
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if sess.Status != "queued" {
+		t.Fatalf("status=%q, want queued", sess.Status)
+	}
+	if sess.DuplicateOfSessionID != "" {
+		t.Fatalf("duplicate_of_session_id=%q, want cleared on new primary chunk", sess.DuplicateOfSessionID)
+	}
+	if !sess.DedupDismissed {
+		t.Fatalf("dedup_dismissed=%v, want preserved true", sess.DedupDismissed)
+	}
+}

@@ -62,7 +62,6 @@ func TestMCPDuplicateFoldingTools(t *testing.T) {
 	}
 	defer session.Close()
 
-	// list_sessions default vs include_duplicates.
 	res, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
 		Name:      "list_sessions",
 		Arguments: map[string]any{"date": "2026-12-14", "timezone": "UTC"},
@@ -87,7 +86,6 @@ func TestMCPDuplicateFoldingTools(t *testing.T) {
 		t.Fatalf("MCP list_sessions include_duplicates = %+v", listAll)
 	}
 
-	// search_memories default vs include_duplicates.
 	res, err = session.CallTool(ctx, &sdkmcp.CallToolParams{
 		Name:      "search_memories",
 		Arguments: map[string]any{"query": "重复副本折叠"},
@@ -112,7 +110,6 @@ func TestMCPDuplicateFoldingTools(t *testing.T) {
 		t.Fatalf("MCP search_memories include_duplicates = %+v", srAll)
 	}
 
-	// get_voice_stats default vs include_duplicates.
 	res, err = session.CallTool(ctx, &sdkmcp.CallToolParams{
 		Name: "get_voice_stats",
 		Arguments: map[string]any{
@@ -146,7 +143,6 @@ func TestMCPDuplicateFoldingTools(t *testing.T) {
 		t.Fatalf("MCP get_voice_stats include_duplicates = %+v", stAll)
 	}
 
-	// get_session_overview exposes duplicate_sessions on primary and duplicate_of_session_id on child.
 	res, err = session.CallTool(ctx, &sdkmcp.CallToolParams{
 		Name:      "get_session_overview",
 		Arguments: map[string]any{"session_id": "mcp-dual"},

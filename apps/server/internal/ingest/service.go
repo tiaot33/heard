@@ -650,7 +650,7 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 			UPDATE sessions
 			SET session_client_id = ?, title = ?, kind = ?, source_type = ?, source_app = ?, device_name = ?,
 			    started_at = ?, ended_at = ?, duration_ms = ?, primary_asset_id = ?,
-			    status = ?, tags_json = ?, updated_at = ?
+			    status = ?, duplicate_of_session_id = '', tags_json = ?, updated_at = ?
 			WHERE id = ?
 		`,
 			nullIfEmpty(sessionClientID), title, kind, target.SourceType, sourceApp, deviceName,

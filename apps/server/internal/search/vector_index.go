@@ -168,15 +168,27 @@ func (idx *vectorIndex) ensureFresh(ctx context.Context, store *db.Store, wantMo
 	if wantDim <= 0 {
 		return nil, nil
 	}
+	tx, err := store.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("begin read tx for vector index refresh: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	return idx.ensureFreshInTx(ctx, tx, wantModel, wantDim)
+}
+
+func (idx *vectorIndex) ensureFreshInTx(ctx context.Context, tx *sql.Tx, wantModel string, wantDim int) (*indexSnapshot, error) {
+	if wantDim <= 0 {
+		return nil, nil
+	}
 	key := slabKey{model: wantModel, dim: wantDim}
 
-	ver, err := readIndexVersion(ctx, store.Reader())
+	snapVer, err := readIndexVersion(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
 
 	idx.mu.RLock()
-	if snap := idx.slabs[key]; snap != nil && snap.version == ver {
+	if snap := idx.slabs[key]; snap != nil && snap.version == snapVer {
 		idx.mu.RUnlock()
 		return snap, nil
 	}
@@ -184,21 +196,6 @@ func (idx *vectorIndex) ensureFresh(ctx context.Context, store *db.Store, wantMo
 
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-
-	if snap := idx.slabs[key]; snap != nil && snap.version == ver {
-		return snap, nil
-	}
-
-	tx, err := store.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return nil, fmt.Errorf("begin read tx for vector index refresh: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	snapVer, err := readIndexVersion(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
 
 	prev := idx.slabs[key]
 	if prev != nil && prev.version == snapVer {
@@ -210,9 +207,10 @@ func (idx *vectorIndex) ensureFresh(ctx context.Context, store *db.Store, wantMo
 		return nil, err
 	}
 
+	var next *indexSnapshot
 	if prev != nil && prev.version.chunkVersion == snapVer.chunkVersion {
 		if remapped, ok := remapChunkSessions(prev, sessions, sessionByID); ok {
-			next := &indexSnapshot{
+			next = &indexSnapshot{
 				version:       snapVer,
 				key:           key,
 				chunkCount:    prev.chunkCount,
@@ -228,16 +226,18 @@ func (idx *vectorIndex) ensureFresh(ctx context.Context, store *db.Store, wantMo
 				sessionByID:   sessionByID,
 				hasAnyVectors: prev.hasAnyVectors,
 			}
-			idx.putSlabLocked(key, next)
-			return next, nil
+		}
+	}
+	if next == nil {
+		next, err = loadChunkSnapshot(ctx, tx, snapVer, key, sessions, sessionByID)
+		if err != nil {
+			return nil, err
 		}
 	}
 
-	next, err := loadChunkSnapshot(ctx, tx, snapVer, key, sessions, sessionByID)
-	if err != nil {
-		return nil, err
+	if prev == nil || snapVer.chunkVersion > prev.version.chunkVersion || (snapVer.chunkVersion == prev.version.chunkVersion && snapVer.metaVersion >= prev.version.metaVersion) {
+		idx.putSlabLocked(key, next)
 	}
-	idx.putSlabLocked(key, next)
 	return next, nil
 }
 
@@ -495,6 +495,37 @@ func loadChunkSnapshot(
 	}, nil
 }
 
+func sessionMatchesNonFoldFilters(cs *cachedSession, f compiledFilter) bool {
+	if f.halfOpen {
+		if f.hasTo && cs.startNano >= f.toNano {
+			return false
+		}
+		if f.hasFrom {
+			if cs.endNano > cs.startNano {
+				if cs.endNano <= f.fromNano {
+					return false
+				}
+			} else if cs.startNano < f.fromNano {
+				return false
+			}
+		}
+	} else {
+		if f.hasFrom && cs.endNano < f.fromNano {
+			return false
+		}
+		if f.hasTo && cs.startNano > f.toNano {
+			return false
+		}
+	}
+	if f.sourceType != "" && cs.sourceType != f.sourceType {
+		return false
+	}
+	if f.sourceApp != "" && cs.sourceApp != f.sourceApp {
+		return false
+	}
+	return true
+}
+
 func (snap *indexSnapshot) search(qNorm []float32, f compiledFilter, topK int) []vectorCandidate {
 	if snap == nil || !snap.hasAnyVectors || snap.chunkCount == 0 || len(qNorm) != snap.key.dim {
 		return nil
@@ -505,31 +536,7 @@ func (snap *indexSnapshot) search(qNorm []float32, f compiledFilter, topK int) [
 	anySessionAllowed := false
 	for i := range sessionCount {
 		cs := &snap.sessions[i]
-		if f.halfOpen {
-			if f.hasTo && cs.startNano >= f.toNano {
-				continue
-			}
-			if f.hasFrom {
-				if cs.endNano > cs.startNano {
-					if cs.endNano <= f.fromNano {
-						continue
-					}
-				} else if cs.startNano < f.fromNano {
-					continue
-				}
-			}
-		} else {
-			if f.hasFrom && cs.endNano < f.fromNano {
-				continue
-			}
-			if f.hasTo && cs.startNano > f.toNano {
-				continue
-			}
-		}
-		if f.sourceType != "" && cs.sourceType != f.sourceType {
-			continue
-		}
-		if f.sourceApp != "" && cs.sourceApp != f.sourceApp {
+		if !sessionMatchesNonFoldFilters(cs, f) {
 			continue
 		}
 		if f.kind != "" {
@@ -634,6 +641,105 @@ func (snap *indexSnapshot) search(qNorm []float32, f compiledFilter, topK int) [
 			endMs:        snap.chunkEndMs[slot],
 			speakerLabel: lbl,
 			score:        float64(sc.score),
+		})
+	}
+	return out
+}
+
+type hiddenBucket uint8
+
+const (
+	hiddenBucketNone hiddenBucket = iota
+	hiddenBucketNoise
+	hiddenBucketDuplicate
+)
+
+type hiddenVectorCandidate struct {
+	chunkID   string
+	sessionID string
+	bucket    hiddenBucket
+}
+
+func (snap *indexSnapshot) hiddenSessionCandidates(
+	qNorm []float32,
+	f compiledFilter,
+	wantNoise, wantDup bool,
+	alreadyNoise, alreadyDup map[string]struct{},
+) []hiddenVectorCandidate {
+	if snap == nil || !snap.hasAnyVectors || snap.chunkCount == 0 || len(qNorm) != snap.key.dim || (!wantNoise && !wantDup) {
+		return nil
+	}
+
+	sessionCount := len(snap.sessions)
+	sessionBucket := make([]hiddenBucket, sessionCount)
+	anyHidden := false
+	for i := range sessionCount {
+		cs := &snap.sessions[i]
+		if !sessionMatchesNonFoldFilters(cs, f) {
+			continue
+		}
+		if wantNoise && cs.kind == db.SessionKindMediaOrNoise {
+			if _, seen := alreadyNoise[cs.id]; !seen {
+				sessionBucket[i] = hiddenBucketNoise
+				anyHidden = true
+			}
+			continue
+		}
+		if wantDup && cs.duplicateOfSessionID != "" && cs.kind != db.SessionKindMediaOrNoise {
+			if f.kind != "" && cs.kind != f.kind {
+				continue
+			}
+			if _, seen := alreadyDup[cs.id]; !seen {
+				sessionBucket[i] = hiddenBucketDuplicate
+				anyHidden = true
+			}
+		}
+	}
+	if !anyHidden {
+		return nil
+	}
+
+	qQ, qScale := quantizeUnitFloat32(qNorm)
+	if qScale == 0 {
+		return nil
+	}
+
+	bestSlot := make([]int, sessionCount)
+	bestSim := make([]float32, sessionCount)
+	for i := range bestSlot {
+		bestSlot[i] = -1
+	}
+
+	dim := snap.key.dim
+	for i := range snap.chunkCount {
+		sIdx := int(snap.chunkSessIdx[i])
+		if sIdx < 0 || sIdx >= sessionCount || sessionBucket[sIdx] == hiddenBucketNone {
+			continue
+		}
+		if f.speaker != "" && !chunkMatchesSpeaker(&snap.sessions[sIdx], snap.chunkSpeakers[i], f.speaker) {
+			continue
+		}
+		base := i * dim
+		dot := dotInt8(qQ, snap.vecsQ[base:base+dim])
+		if dot <= 0 {
+			continue
+		}
+		sim := float32(dot) * qScale * snap.vecScales[i]
+		if bestSlot[sIdx] == -1 || sim > bestSim[sIdx] {
+			bestSlot[sIdx] = i
+			bestSim[sIdx] = sim
+		}
+	}
+
+	var out []hiddenVectorCandidate
+	for sIdx, slot := range bestSlot {
+		if slot < 0 {
+			continue
+		}
+		out = append(out, hiddenVectorCandidate{
+			chunkID:   snap.chunkID(slot),
+			sessionID: snap.sessions[sIdx].id,
+			bucket:    sessionBucket[sIdx],
 		})
 	}
 	return out

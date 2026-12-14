@@ -1529,15 +1529,31 @@
       if (!state.token) return;
       const resolvedKind = updated.kind || kind || detail.kind || "";
       const kindChanged = updated.kind !== detail.kind;
+      const duplicateChanged = (updated.duplicate_of_session_id || "") !== (detail.duplicate_of_session_id || "");
       state.sessions = state.sessions.map((s) =>
-        s.session_id === targetSessionId ? { ...s, title: updated.title, tags: updated.tags, kind: resolvedKind } : s
+        s.session_id === targetSessionId
+          ? {
+              ...s,
+              title: updated.title,
+              tags: updated.tags,
+              kind: resolvedKind,
+              duplicate_of_session_id: updated.duplicate_of_session_id || "",
+            }
+          : s
       );
       state.searchResults = state.searchResults.map((hit) =>
-        hit.session_id === targetSessionId ? { ...hit, title: updated.title, kind: resolvedKind } : hit
+        hit.session_id === targetSessionId
+          ? {
+              ...hit,
+              title: updated.title,
+              kind: resolvedKind,
+              duplicate_of_session_id: updated.duplicate_of_session_id || "",
+            }
+          : hit
       );
       renderSessionList();
       if (seq !== state.sessionEditReqSeq || state.selectedSessionId !== targetSessionId) {
-        if (kindChanged) {
+        if (kindChanged || duplicateChanged) {
           await runSessionQuery();
         }
         return;
@@ -1560,15 +1576,14 @@
           kindEl.className = "badge hidden";
         }
       }
-      renderDetailDuplicateInfo(detail);
 
-    const tagsEl = $("detail-tags");
+      const tagsEl = $("detail-tags");
       tagsEl.replaceChildren();
       for (const t of merged.tags || []) {
         tagsEl.appendChild(el("span", "tag-pill tag-static", `#${t}`));
       }
       $("detail-edit-form").classList.add("hidden");
-      if (kindChanged) {
+      if (kindChanged || duplicateChanged) {
         await runSessionQuery();
         if (seq !== state.sessionEditReqSeq || !state.token) return;
       }
@@ -1618,8 +1633,10 @@
       state.sessions = state.sessions.filter((s) => s.session_id !== targetId);
       state.searchResults = state.searchResults.filter((h) => h.session_id !== targetId);
 
-      const hadDuplicates = Array.isArray(state.selectedSessionDetail && state.selectedSessionDetail.duplicate_sessions)
-        && state.selectedSessionDetail.duplicate_sessions.length > 0;
+      const detail = state.selectedSessionDetail;
+      const hadDuplicates = Array.isArray(detail && detail.duplicate_sessions) && detail.duplicate_sessions.length > 0;
+      const wasDuplicate = Boolean(detail && detail.duplicate_of_session_id);
+      const wasNoise = Boolean(detail && detail.kind === "media_or_noise");
       if (state.selectedSessionId === targetId) {
         state.selectedSessionId = "";
         state.selectedSessionDetail = null;
@@ -1632,7 +1649,7 @@
         resetAudioPlayer();
         clearVisibleSessionDetail();
       }
-      if (hadDuplicates) {
+      if (hadDuplicates || wasDuplicate || wasNoise) {
         await runSessionQuery();
       } else {
         renderSessionList();
@@ -3083,7 +3100,7 @@
       }
     });
     $("filter-kind").addEventListener("change", () => {
-      updateNoiseFoldBar();
+      updateFoldControls();
       runSessionQuery();
     });
     $("filter-date").addEventListener("change", () => {

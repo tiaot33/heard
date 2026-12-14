@@ -3,6 +3,7 @@ package search
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -22,8 +23,6 @@ const (
 	rrfK         = 60.0
 	rrfScale     = (rrfK + 1.0) / 2.0
 )
-
-var errEmbedderUnavailable = errors.New("embedding query failed")
 
 type ValidationError struct {
 	Msg string
@@ -100,19 +99,37 @@ func NewSearcher(store *db.Store, embedder provider.EmbeddingProvider) *Searcher
 	}
 }
 
+type SearchResult struct {
+	Hits                 []Hit
+	HiddenNoiseCount     int
+	HiddenDuplicateCount int
+}
+
 func (s *Searcher) Search(ctx context.Context, q Query) ([]Hit, error) {
+	res, err := s.search(ctx, q, false)
+	if err != nil {
+		return nil, err
+	}
+	return res.Hits, nil
+}
+
+func (s *Searcher) SearchWithCounts(ctx context.Context, q Query) (SearchResult, error) {
+	return s.search(ctx, q, true)
+}
+
+func (s *Searcher) search(ctx context.Context, q Query, includeHiddenCounts bool) (SearchResult, error) {
 	if s == nil || s.store == nil {
-		return nil, errors.New("searcher store is required")
+		return SearchResult{}, errors.New("searcher store is required")
 	}
 
 	trimmedQuery := strings.TrimSpace(q.Query)
 	if trimmedQuery == "" {
-		return nil, &ValidationError{Msg: "query is required"}
+		return SearchResult{}, &ValidationError{Msg: "query is required"}
 	}
 
 	filter, err := compileFilter(q)
 	if err != nil {
-		return nil, err
+		return SearchResult{}, err
 	}
 
 	limit := q.Limit
@@ -124,32 +141,137 @@ func (s *Searcher) Search(ctx context.Context, q Query) ([]Hit, error) {
 	}
 	candLimit := max(limit*3, 30)
 
-	ftsHits, err := s.searchLexical(ctx, trimmedQuery, filter, candLimit)
-	if err != nil {
-		return nil, err
-	}
-
-	var semHits []Hit
+	var (
+		qNorm     []float32
+		wantModel string
+		wantDim   int
+	)
 	if s.embedder != nil {
 		hasVecs, err := s.vectors.hasEmbeddedChunks(ctx, s.store)
 		if err != nil {
-			return nil, err
+			return SearchResult{}, err
 		}
 		if hasVecs {
-			semHits, err = s.searchSemantic(ctx, trimmedQuery, filter, limit, candLimit)
-			if err != nil {
+			embRes, embErr := s.embedder.Embed(ctx, []string{trimmedQuery})
+			if embErr != nil {
 				if ctx.Err() != nil {
-					return nil, ctx.Err()
+					return SearchResult{}, ctx.Err()
 				}
-				if !errors.Is(err, errEmbedderUnavailable) {
-					return nil, err
+			} else if len(embRes.Vectors) > 0 && len(embRes.Vectors[0]) > 0 {
+				if normalized, ok := normalizeFloat32(embRes.Vectors[0]); ok {
+					qNorm = normalized
+					wantModel = strings.TrimSpace(embRes.Model)
+					wantDim = len(qNorm)
 				}
-				semHits = nil
 			}
 		}
 	}
 
-	return fuseHits(ftsHits, semHits, limit), nil
+	tx, err := s.store.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return SearchResult{}, fmt.Errorf("begin search read tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	ftsHits, err := s.searchLexical(ctx, tx, trimmedQuery, filter, candLimit)
+	if err != nil {
+		return SearchResult{}, err
+	}
+
+	var (
+		snap    *indexSnapshot
+		semHits []Hit
+	)
+	if len(qNorm) > 0 {
+		snap, err = s.vectors.ensureFreshInTx(ctx, tx, wantModel, wantDim)
+		if err != nil {
+			return SearchResult{}, err
+		}
+		if snap != nil && snap.hasAnyVectors {
+			semHits, err = s.searchSemanticWithSnap(ctx, tx, qNorm, wantModel, wantDim, snap, filter, limit, candLimit)
+			if err != nil {
+				return SearchResult{}, err
+			}
+		}
+	}
+
+	hits := fuseHits(ftsHits, semHits, limit)
+	if !includeHiddenCounts || filter.onlyDuplicates {
+		return SearchResult{Hits: hits}, nil
+	}
+
+	wantNoise := filter.kind == "" && !filter.includeNoise
+	wantDup := !filter.includeDuplicates
+	if !wantNoise && !wantDup {
+		return SearchResult{Hits: hits}, nil
+	}
+
+	noiseSessions := make(map[string]struct{})
+	dupSessions := make(map[string]struct{})
+
+	if wantNoise {
+		noiseFilter := filter
+		noiseFilter.kind = db.SessionKindMediaOrNoise
+		noiseFilter.includeNoise = true
+		noiseFilter.includeDuplicates = true
+		noiseFilter.onlyDuplicates = false
+		ids, err := s.searchLexicalDistinctSessions(ctx, tx, trimmedQuery, noiseFilter, false)
+		if err != nil {
+			return SearchResult{}, fmt.Errorf("count hidden noise lexical sessions: %w", err)
+		}
+		for _, id := range ids {
+			noiseSessions[id] = struct{}{}
+		}
+	}
+
+	if wantDup {
+		dupFilter := filter
+		dupFilter.includeDuplicates = true
+		dupFilter.onlyDuplicates = true
+		excludeNoise := dupFilter.kind == ""
+		if dupFilter.kind == db.SessionKindMediaOrNoise {
+			wantDup = false
+		} else {
+			ids, err := s.searchLexicalDistinctSessions(ctx, tx, trimmedQuery, dupFilter, excludeNoise)
+			if err != nil {
+				return SearchResult{}, fmt.Errorf("count hidden duplicate lexical sessions: %w", err)
+			}
+			for _, id := range ids {
+				dupSessions[id] = struct{}{}
+			}
+		}
+	}
+
+	if snap != nil && snap.hasAnyVectors && (wantNoise || wantDup) {
+		hiddenCands := snap.hiddenSessionCandidates(qNorm, filter, wantNoise, wantDup, noiseSessions, dupSessions)
+		if len(hiddenCands) > 0 {
+			verified, err := s.verifyHiddenSemanticCandidates(ctx, tx, qNorm, wantModel, wantDim, hiddenCands)
+			if err != nil {
+				return SearchResult{}, err
+			}
+			for _, hc := range verified {
+				switch hc.bucket {
+				case hiddenBucketNoise:
+					noiseSessions[hc.sessionID] = struct{}{}
+				case hiddenBucketDuplicate:
+					if _, inNoise := noiseSessions[hc.sessionID]; !inNoise {
+						dupSessions[hc.sessionID] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+
+	for _, h := range hits {
+		delete(noiseSessions, h.SessionID)
+		delete(dupSessions, h.SessionID)
+	}
+
+	return SearchResult{
+		Hits:                 hits,
+		HiddenNoiseCount:     len(noiseSessions),
+		HiddenDuplicateCount: len(dupSessions),
+	}, nil
 }
 
 func compileFilter(q Query) (compiledFilter, error) {
@@ -195,7 +317,7 @@ func compileFilter(q Query) (compiledFilter, error) {
 	return f, nil
 }
 
-func (s *Searcher) searchLexical(ctx context.Context, rawQuery string, f compiledFilter, limit int) ([]Hit, error) {
+func (s *Searcher) searchLexical(ctx context.Context, qr queryRower, rawQuery string, f compiledFilter, limit int) ([]Hit, error) {
 	tokens := strings.Fields(rawQuery)
 	if len(tokens) == 0 {
 		return nil, nil
@@ -261,7 +383,7 @@ func (s *Searcher) searchLexical(ctx context.Context, rawQuery string, f compile
 	}
 	args = append(args, limit)
 
-	rows, err := s.store.Reader().QueryContext(ctx, sqlBuf.String(), args...)
+	rows, err := qr.QueryContext(ctx, sqlBuf.String(), args...)
 	if err != nil {
 		return nil, fmt.Errorf("lexical search query: %w", err)
 	}
@@ -293,36 +415,161 @@ func (s *Searcher) searchLexical(ctx context.Context, rawQuery string, f compile
 	return hits, nil
 }
 
-func (s *Searcher) searchSemantic(ctx context.Context, rawQuery string, f compiledFilter, userLimit, candLimit int) ([]Hit, error) {
-	embRes, err := s.embedder.Embed(ctx, []string{rawQuery})
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errEmbedderUnavailable, err)
-	}
-	if len(embRes.Vectors) == 0 || len(embRes.Vectors[0]) == 0 {
-		return nil, nil
-	}
-	qNorm, ok := normalizeFloat32(embRes.Vectors[0])
-	if !ok {
+func (s *Searcher) searchLexicalDistinctSessions(ctx context.Context, qr queryRower, rawQuery string, f compiledFilter, excludeNoise bool) ([]string, error) {
+	tokens := strings.Fields(rawQuery)
+	if len(tokens) == 0 {
 		return nil, nil
 	}
 
-	wantModel := strings.TrimSpace(embRes.Model)
-	wantDim := len(qNorm)
-	snap, err := s.vectors.ensureFresh(ctx, s.store, wantModel, wantDim)
-	if err != nil {
-		return nil, err
-	}
-	if snap == nil || !snap.hasAnyVectors {
-		return nil, nil
+	var (
+		ftsTokens  []string
+		likeTokens []string
+	)
+	for _, tok := range tokens {
+		if utf8.RuneCountInString(tok) >= 3 {
+			ftsTokens = append(ftsTokens, quoteFTS5Literal(tok))
+		} else {
+			likeTokens = append(likeTokens, tok)
+		}
 	}
 
+	var (
+		sqlBuf strings.Builder
+		args   []any
+	)
+	if len(ftsTokens) > 0 {
+		sqlBuf.WriteString(`
+			SELECT DISTINCT ts.session_id
+			FROM transcript_segments_fts
+			JOIN transcript_segments ts ON ts.id = transcript_segments_fts.rowid
+			JOIN sessions s ON s.id = ts.session_id
+			LEFT JOIN session_speakers ss
+				ON ss.session_id = ts.session_id AND ss.speaker_label = ts.speaker_label
+			WHERE transcript_segments_fts MATCH ?
+		`)
+		args = append(args, strings.Join(ftsTokens, " "))
+	} else {
+		sqlBuf.WriteString(`
+			SELECT DISTINCT ts.session_id
+			FROM transcript_segments ts
+			JOIN sessions s ON s.id = ts.session_id
+			LEFT JOIN session_speakers ss
+				ON ss.session_id = ts.session_id AND ss.speaker_label = ts.speaker_label
+			WHERE 1 = 1
+		`)
+	}
+
+	for _, tok := range likeTokens {
+		sqlBuf.WriteString(` AND COALESCE(NULLIF(ts.corrected_text, ''), ts.text) LIKE ? ESCAPE '\'`)
+		args = append(args, "%"+escapeLikePattern(tok)+"%")
+	}
+
+	appendSessionAndSpeakerWhere(&sqlBuf, &args, f)
+	if excludeNoise {
+		sqlBuf.WriteString(` AND s.kind != ?`)
+		args = append(args, db.SessionKindMediaOrNoise)
+	}
+
+	rows, err := qr.QueryContext(ctx, sqlBuf.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("lexical distinct sessions query: %w", err)
+	}
+	defer rows.Close()
+
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan lexical distinct session: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate lexical distinct sessions: %w", err)
+	}
+	return ids, nil
+}
+
+func (s *Searcher) verifyHiddenSemanticCandidates(
+	ctx context.Context,
+	qr queryRower,
+	qNorm []float32,
+	wantModel string,
+	wantDim int,
+	cands []hiddenVectorCandidate,
+) ([]hiddenVectorCandidate, error) {
+	const batchSize = 500
+	var out []hiddenVectorCandidate
+	for start := 0; start < len(cands); start += batchSize {
+		end := min(len(cands), start+batchSize)
+		batch := cands[start:end]
+		byID := make(map[string]hiddenVectorCandidate, len(batch))
+		placeholders := make([]string, len(batch))
+		args := make([]any, len(batch))
+		for i, c := range batch {
+			byID[c.chunkID] = c
+			placeholders[i] = "?"
+			args[i] = c.chunkID
+		}
+		query := `
+			SELECT id, session_id, embedding_model, embedding_dim, embedding_blob
+			FROM semantic_chunks
+			WHERE id IN (` + strings.Join(placeholders, ",") + `)`
+		rows, err := qr.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, fmt.Errorf("verify hidden semantic candidates: %w", err)
+		}
+		for rows.Next() {
+			var (
+				chunkID   string
+				sessionID string
+				model     string
+				dim       int
+				blob      []byte
+			)
+			if err := rows.Scan(&chunkID, &sessionID, &model, &dim, &blob); err != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("scan hidden semantic candidate: %w", err)
+			}
+			hc, ok := byID[chunkID]
+			if !ok || hc.sessionID != sessionID || dim != wantDim {
+				continue
+			}
+			if wantModel != "" && model != "" && model != wantModel {
+				continue
+			}
+			if score, ok := CosineSimilarityNormalizedBlob(qNorm, blob); ok && score > 0 {
+				out = append(out, hc)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("iterate hidden semantic candidates: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, fmt.Errorf("close hidden semantic candidates: %w", err)
+		}
+	}
+	return out, nil
+}
+
+func (s *Searcher) searchSemanticWithSnap(
+	ctx context.Context,
+	qr queryRower,
+	qNorm []float32,
+	wantModel string,
+	wantDim int,
+	snap *indexSnapshot,
+	f compiledFilter,
+	userLimit, candLimit int,
+) ([]Hit, error) {
 	rerankK := max(userLimit*32, 256)
 	cands := snap.search(qNorm, f, rerankK)
 	if len(cands) == 0 {
 		return nil, nil
 	}
 
-	details, err := s.loadAndExactScoreChunks(ctx, qNorm, wantModel, wantDim, cands)
+	details, err := s.loadAndExactScoreChunks(ctx, qr, qNorm, wantModel, wantDim, cands)
 	if err != nil {
 		return nil, err
 	}
@@ -352,17 +599,17 @@ func (s *Searcher) searchSemantic(ctx context.Context, rawQuery string, f compil
 				Kind:                 c.session.kind,
 				DuplicateOfSessionID: c.session.duplicateOfSessionID,
 				StartedAt:            c.session.startedAt,
-				SourceType:   c.session.sourceType,
-				SourceApp:    c.session.sourceApp,
-				StartMs:      det.startMs,
-				EndMs:        det.endMs,
-				StartAt:      db.ComputeWallClockRFC3339(c.session.startedAt, det.startMs),
-				EndAt:        db.ComputeWallClockRFC3339(c.session.startedAt, det.endMs),
-				Speaker:      resolveSpeakerDisplay(&c.session, lbl),
-				SpeakerLabel: lbl,
-				Snippet:      det.text,
-				Score:        det.score,
-				MatchType:    "semantic",
+				SourceType:           c.session.sourceType,
+				SourceApp:            c.session.sourceApp,
+				StartMs:              det.startMs,
+				EndMs:                det.endMs,
+				StartAt:              db.ComputeWallClockRFC3339(c.session.startedAt, det.startMs),
+				EndAt:                db.ComputeWallClockRFC3339(c.session.startedAt, det.endMs),
+				Speaker:              resolveSpeakerDisplay(&c.session, lbl),
+				SpeakerLabel:         lbl,
+				Snippet:              det.text,
+				Score:                det.score,
+				MatchType:            "semantic",
 			},
 			cs:     c.session,
 			labels: det.speakerLabels,
@@ -386,14 +633,14 @@ func (s *Searcher) searchSemantic(ctx context.Context, rawQuery string, f compil
 	for i, p := range pending {
 		h := p.hit
 		if f.speaker != "" && len(p.labels) > 1 {
-			narrowed, err := s.narrowMultiSpeakerHit(ctx, h, &p.cs, p.labels, f.speaker)
+			narrowed, err := s.narrowMultiSpeakerHit(ctx, qr, h, &p.cs, p.labels, f.speaker)
 			if err != nil {
 				return nil, err
 			}
 			h = narrowed
 		}
 		if h.SegmentSeq == nil {
-			seq, ok, err := s.resolveSemanticHitSegmentSeq(ctx, h)
+			seq, ok, err := s.resolveSemanticHitSegmentSeq(ctx, qr, h)
 			if err != nil {
 				return nil, err
 			}
@@ -407,8 +654,8 @@ func (s *Searcher) searchSemantic(ctx context.Context, rawQuery string, f compil
 	return hits, nil
 }
 
-func (s *Searcher) resolveSemanticHitSegmentSeq(ctx context.Context, h Hit) (int, bool, error) {
-	rows, err := s.store.Reader().QueryContext(ctx, `
+func (s *Searcher) resolveSemanticHitSegmentSeq(ctx context.Context, qr queryRower, h Hit) (int, bool, error) {
+	rows, err := qr.QueryContext(ctx, `
 		SELECT seq, start_ms, end_ms, speaker_label
 		FROM transcript_segments
 		WHERE session_id = ?
@@ -468,7 +715,7 @@ type scoredChunkDetail struct {
 	score         float64
 }
 
-func (s *Searcher) loadAndExactScoreChunks(ctx context.Context, qNorm []float32, wantModel string, wantDim int, cands []vectorCandidate) (map[string]scoredChunkDetail, error) {
+func (s *Searcher) loadAndExactScoreChunks(ctx context.Context, qr queryRower, qNorm []float32, wantModel string, wantDim int, cands []vectorCandidate) (map[string]scoredChunkDetail, error) {
 	if len(cands) == 0 {
 		return nil, nil
 	}
@@ -482,7 +729,7 @@ func (s *Searcher) loadAndExactScoreChunks(ctx context.Context, qNorm []float32,
 		SELECT id, session_id, start_ms, end_ms, speaker_labels_json, text, embedding_model, embedding_dim, embedding_blob
 		FROM semantic_chunks
 		WHERE id IN (` + strings.Join(placeholders, ",") + `)`
-	rows, err := s.store.Reader().QueryContext(ctx, query, args...)
+	rows, err := qr.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("load matched chunk details: %w", err)
 	}
@@ -529,7 +776,7 @@ func (s *Searcher) loadAndExactScoreChunks(ctx context.Context, qNorm []float32,
 	return details, nil
 }
 
-func (s *Searcher) narrowMultiSpeakerHit(ctx context.Context, h Hit, cs *cachedSession, chunkLabels []string, wantSpeaker string) (Hit, error) {
+func (s *Searcher) narrowMultiSpeakerHit(ctx context.Context, qr queryRower, h Hit, cs *cachedSession, chunkLabels []string, wantSpeaker string) (Hit, error) {
 	matchedLabels := matchingChunkSpeakerLabels(cs, chunkLabels, wantSpeaker)
 	if len(matchedLabels) == 0 {
 		return h, nil
@@ -552,7 +799,7 @@ func (s *Searcher) narrowMultiSpeakerHit(ctx context.Context, h Hit, cs *cachedS
 		  AND speaker_label IN (` + strings.Join(placeholders, ",") + `)
 		ORDER BY seq ASC, id ASC
 	`
-	rows, err := s.store.Reader().QueryContext(ctx, query, args...)
+	rows, err := qr.QueryContext(ctx, query, args...)
 	if err != nil {
 		return h, fmt.Errorf("narrow multi-speaker semantic hit: %w", err)
 	}

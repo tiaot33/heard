@@ -23,8 +23,8 @@
 
 * **会话类型 `kind`**：所有会话统一归类为 `meeting`（正式会议）、`conversation`（日常交谈/面谈）、`voice_note`（单人语音备忘/自言自语）或 `media_or_noise`（电视/播客外放或环境杂音）。
 * **单日时间轴查询**：`search_memories` 与 `list_sessions` 支持传入 `date`（`YYYY-MM-DD`）与 `timezone`（IANA 时区如 `Asia/Shanghai` 或 `±HH:MM` 偏移，默认 `UTC`），自动换算为该自然日的起止区间。调用 `list_sessions` 时若指定了 `date`，`order` 默认改为 `"asc"`（按时间正序浏览全天时间轴）；未指定 `date` 时默认按倒序返回。
-* **噪声默认折叠**：`search_memories`、`list_sessions` 与 `get_voice_stats` 默认 `include_noise: false`，排除 `media_or_noise` 并返回 `hidden_noise_count` 提示被折叠的噪声片段数；需要排查误判时可显式传 `include_noise: true` 或 `kind: "media_or_noise"`。
-* **跨设备重复副本默认折叠**：同一场会议同时被电脑双轨与外部录音豆录下且经转写后文本锚点对齐判定已被双轨完整覆盖时，外部会话会无损标记 `duplicate_of_session_id` 并默认在 `search_memories`、`list_sessions`、`get_voice_stats` 中折叠（返回 `hidden_duplicate_count`）。如需排查或核对原始录音豆逐字稿，可传 `include_duplicates: true`，或从主会话 `get_session_overview` 的 `duplicate_sessions` 字段跳转到对应副本。
+* **噪声默认折叠**：`search_memories`、`list_sessions` 与 `get_voice_stats` 默认 `include_noise: false`，排除 `media_or_noise` 并返回 `hidden_noise_count`（三者均按**去重后的不同被隐藏会话数**计数，与可见结果及 `hidden_duplicate_count` 严格互斥）；需要排查误判时可显式传 `include_noise: true` 或 `kind: "media_or_noise"`。
+* **跨设备重复副本默认折叠**：同一场会议同时被电脑双轨与外部录音豆录下且经转写后文本锚点对齐（按时间单调、单次消费 token 覆盖、双轨窗口外独立对话保护及左右轨竞争归属校验）判定已被双轨完整覆盖时，外部会话会无损标记 `duplicate_of_session_id` 并默认在 `search_memories`、`list_sessions`、`get_voice_stats` 中折叠（返回去重后的不同被隐藏会话数 `hidden_duplicate_count`）。如需排查或核对原始录音豆逐字稿，可传 `include_duplicates: true`，或从主会话 `get_session_overview` 的 `duplicate_sessions` 字段跳转到对应副本。
 * **绝对壁钟时间戳**：`search_memories` 命中项与 `get_transcript_page` 的每条逐字稿均在相对毫秒偏移 `start_ms` / `end_ms` 之外提供 RFC 3339 绝对时间戳 `start_at` / `end_at`（`get_transcript_page` 顶层同时返回会话 `started_at`），即便音频来自 8~24 小时连续长录音的 VAD 切片，也可直接还原真实发生时刻。
 
 ### `propose_edit` `payload` 契约（严格拒绝未知字段）

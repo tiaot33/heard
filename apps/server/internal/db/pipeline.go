@@ -1847,7 +1847,7 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrLeaseLost
 		}
-		if err := reconcileSessionDuplicatesTx(ctx, tx, p.SessionID, nowStr); err != nil {
+		if err := ReconcileSessionDuplicatesTx(ctx, tx, p.SessionID, nowStr); err != nil {
 			return err
 		}
 		return nil

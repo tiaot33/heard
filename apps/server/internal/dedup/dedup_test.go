@@ -76,7 +76,6 @@ func TestAnalyzeExactAndClockSkewedOverlap_HeadphoneAndSpeakerphone(t *testing.T
 func TestAnalyzeASRTyposPunctuationSentenceSplitsAndMixedChineseEnglish(t *testing.T) {
 	base := time.Date(2026, 12, 13, 11, 0, 0, 0, time.UTC)
 
-	// Dual ASR merged two sentences into one segment and used different punctuation/casing.
 	dual := SessionInput{
 		SessionID: "dual-asr",
 		StartedAt: base,
@@ -93,7 +92,6 @@ func TestAnalyzeASRTyposPunctuationSentenceSplitsAndMixedChineseEnglish(t *testi
 		},
 	}
 
-	// External bean ASR split sentences differently, introduced minor homophone/spelling typos, and shifted +90s.
 	ext := SessionInput{
 		SessionID: "bean-asr",
 		StartedAt: base.Add(90 * time.Second),
@@ -128,7 +126,6 @@ func TestAnalyzeMeetingPlusPostMeetingOfflineChatNotFolded(t *testing.T) {
 		},
 	}
 
-	// Bean recorded the whole meeting PLUS an offline corridor conversation afterward.
 	ext := SessionInput{
 		SessionID: "bean-with-afterchat",
 		StartedAt: base,
@@ -173,7 +170,6 @@ func TestAnalyzeTwoBackToBackDualMeetingsUnionCoverageFoldsToPrimary(t *testing.
 		},
 	}
 
-	// One continuous bean episode spans both back-to-back desktop meetings (with +45s clock skew).
 	ext := SessionInput{
 		SessionID: "bean-continuous",
 		StartedAt: base.Add(45 * time.Second),
@@ -232,7 +228,6 @@ func TestAnalyzeShortBackchannelOnlyDoesNotFalselyFold(t *testing.T) {
 func TestAnalyzeDesktopRightTrackMutedFailurePreservesBeanRecording(t *testing.T) {
 	base := time.Date(2026, 12, 13, 17, 0, 0, 0, time.UTC)
 
-	// Desktop only captured [我] because system loopback silently muted remote audio.
 	dual := SessionInput{
 		SessionID: "dual-muted-right",
 		StartedAt: base,
@@ -243,7 +238,6 @@ func TestAnalyzeDesktopRightTrackMutedFailurePreservesBeanRecording(t *testing.T
 		},
 	}
 
-	// Bean captured both [我] and substantial remote speaker explanation on speakerphone.
 	ext := SessionInput{
 		SessionID: "bean-full-speakerphone",
 		StartedAt: base,
@@ -279,7 +273,6 @@ func TestAnalyzeDistinctMeetingsWithSimilarVocabularyDoNotFalselyFold(t *testing
 		},
 	}
 
-	// Case 1: Different meeting starting 2 minutes later using similar tech buzzwords in different order/context.
 	extSimilarTopic := SessionInput{
 		SessionID: "bean-meeting-b",
 		StartedAt: base.Add(2 * time.Minute),
@@ -296,7 +289,6 @@ func TestAnalyzeDistinctMeetingsWithSimilarVocabularyDoNotFalselyFold(t *testing
 		t.Fatalf("expected distinct meeting with shared domain vocabulary NOT to fold, got %+v", resSimilar)
 	}
 
-	// Case 2: Identical text repeated 10 minutes later (outside MaxClockOffset=5m).
 	extLater := SessionInput{
 		SessionID: "bean-10m-later",
 		StartedAt: base.Add(10 * time.Minute),
@@ -356,4 +348,394 @@ func TestAnalyzeSelfSpeakerMatchesIdentifiesSelfInExternalSession(t *testing.T) 
 	if sm.AlignedSegments[1].ExternalSegmentID != 203 || sm.AlignedSegments[1].DualSegmentID != 13 {
 		t.Fatalf("unexpected second aligned pair: %+v", sm.AlignedSegments[1])
 	}
+}
+
+func TestAnalyzeUnrelatedEnglishDoesNotFoldAndDuplicateEnglishFolds(t *testing.T) {
+	base := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
+
+	dual := SessionInput{
+		SessionID: "dual-en",
+		StartedAt: base,
+		EndedAt:   base.Add(15 * time.Minute),
+		Segments: []Segment{
+			{ID: 1, SpeakerLabel: "[我]", Channel: "left", StartMs: 5_000, EndMs: 18_000, Text: "We need to deploy the Kubernetes cluster and configure PostgreSQL streaming replication before Friday."},
+			{ID: 2, SpeakerLabel: "spk_0", Channel: "right", StartMs: 20_000, EndMs: 35_000, Text: "Sure, I will benchmark the Terraform modules and verify all Prometheus alerting rules in staging."},
+			{ID: 3, SpeakerLabel: "[我]", Channel: "left", StartMs: 38_000, EndMs: 52_000, Text: "Let us also rotate the TLS certificates and archive the migration logs after the rollout finishes."},
+		},
+	}
+
+	unrelatedExt := SessionInput{
+		SessionID: "bean-en-unrelated",
+		StartedAt: base,
+		EndedAt:   base.Add(15 * time.Minute),
+		Segments: []Segment{
+			{ID: 10, SpeakerLabel: "spk_0", StartMs: 5_000, EndMs: 18_000, Text: "The weather forecast for this weekend looks sunny so we should hike along the coastal trail early."},
+			{ID: 11, SpeakerLabel: "spk_1", StartMs: 20_000, EndMs: 35_000, Text: "Afterwards we can pick up fresh basil and tomatoes at the farmers market to make homemade pasta."},
+			{ID: 12, SpeakerLabel: "spk_0", StartMs: 38_000, EndMs: 52_000, Text: "Remember to bring extra water bottles and a lightweight jacket because the breeze gets chilly later."},
+		},
+	}
+
+	resUnrelated := Analyze(unrelatedExt, []SessionInput{dual}, DefaultOptions())
+	if resUnrelated.IsDuplicate || resUnrelated.CoveredChars != 0 {
+		t.Fatalf("unrelated English prose must not fold or match chars, got %+v", resUnrelated)
+	}
+
+	dupExt := SessionInput{
+		SessionID: "bean-en-dup",
+		StartedAt: base.Add(2 * time.Minute),
+		EndedAt:   base.Add(17 * time.Minute),
+		Segments: []Segment{
+			{ID: 20, SpeakerLabel: "spk_0", StartMs: 5_000, EndMs: 18_000, Text: "We need to deploy the kubernets cluster and configure PostgreSQL streaming replication before Friday."},
+			{ID: 21, SpeakerLabel: "spk_1", StartMs: 20_000, EndMs: 35_000, Text: "Sure I will benchmark the Terraform modules and verify all Prometheus alerting rules in staging."},
+			{ID: 22, SpeakerLabel: "spk_0", StartMs: 38_000, EndMs: 52_000, Text: "Let us also rotate the TLS certificates and archive the migration logs after the rollout finishes."},
+		},
+	}
+
+	resDup := Analyze(dupExt, []SessionInput{dual}, DefaultOptions())
+	if !resDup.IsDuplicate || resDup.PrimaryDualSessionID != "dual-en" {
+		t.Fatalf("duplicate English meeting should fold, got %+v", resDup)
+	}
+}
+
+func TestAnalyzeMergedMeetingAndAfterchatSingleSegmentNotFolded(t *testing.T) {
+	base := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+
+	meetingPart := "今天上午的季度架构评审我们主要确认了数据库读写分离方案、全文检索分片阈值、监控告警延迟指标以及灰度发布回滚预案，所有研发同学都明确了各自交付节点。"
+	afterchatPart := "对了刚才散会走出会议室顺便跟你单独说一声，下个月大客户现场交付的差旅预算和硬件采购清单明天中午前一定要重新核对完再发给财务审批。"
+
+	dual := SessionInput{
+		SessionID: "dual-merged",
+		StartedAt: base,
+		EndedAt:   base.Add(5 * time.Minute),
+		Segments: []Segment{
+			{ID: 1, SpeakerLabel: "[我]", Channel: "left", StartMs: 10_000, EndMs: 35_000, Text: meetingPart},
+		},
+	}
+
+	ext := SessionInput{
+		SessionID: "bean-merged-single-seg",
+		StartedAt: base,
+		EndedAt:   base.Add(5 * time.Minute),
+		Segments: []Segment{
+			{ID: 10, SpeakerLabel: "spk_0", StartMs: 10_000, EndMs: 60_000, Text: meetingPart + afterchatPart},
+		},
+	}
+
+	res := Analyze(ext, []SessionInput{dual}, DefaultOptions())
+	if res.IsDuplicate {
+		t.Fatalf("merged meeting+afterchat segment must not fold, got %+v", res)
+	}
+	if res.MaxContiguousUncoveredChars <= 50 {
+		t.Fatalf("MaxContiguousUncoveredChars = %d, want > 50", res.MaxContiguousUncoveredChars)
+	}
+}
+
+func TestAnalyzeOutsideDualWindowAfterchatProtectedEvenWhenShort(t *testing.T) {
+	base := time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC)
+
+	dual := SessionInput{
+		SessionID: "dual-ended",
+		StartedAt: base,
+		EndedAt:   base.Add(3 * time.Minute),
+		Segments: []Segment{
+			{ID: 1, SpeakerLabel: "[我]", Channel: "left", StartMs: 10_000, EndMs: 40_000, Text: "我们今天逐项核对数据库索引优化、异步任务重试租约机制以及向量缓存内存占用基线。"},
+			{ID: 2, SpeakerLabel: "spk_0", Channel: "right", StartMs: 50_000, EndMs: 90_000, Text: "目前全量索引峰值内存稳定在三十八兆左右，单次检索平均耗时控制在十二毫秒以内。"},
+			{ID: 3, SpeakerLabel: "[我]", Channel: "left", StartMs: 100_000, EndMs: 150_000, Text: "那本次线上技术评审就先到这里，大家按计划推进联调并在周五前完成最终验收。"},
+		},
+	}
+
+	ext := SessionInput{
+		SessionID: "bean-short-outside-tail",
+		StartedAt: base,
+		EndedAt:   base.Add(4 * time.Minute),
+		Segments: []Segment{
+			{ID: 10, SpeakerLabel: "spk_0", StartMs: 10_000, EndMs: 40_000, Text: "我们今天逐项核对数据库索引优化、异步任务重试租约机制以及向量缓存内存占用基线。"},
+			{ID: 11, SpeakerLabel: "spk_1", StartMs: 50_000, EndMs: 90_000, Text: "目前全量索引峰值内存稳定在三十八兆左右，单次检索平均耗时控制在十二毫秒以内。"},
+			{ID: 12, SpeakerLabel: "spk_0", StartMs: 100_000, EndMs: 150_000, Text: "那本次线上技术评审就先到这里，大家按计划推进联调并在周五前完成最终验收。"},
+			{ID: 13, SpeakerLabel: "spk_2", StartMs: 205_000, EndMs: 220_000, Text: "散会后顺便说一下明天上午十点客户来访记得准备合同。"},
+		},
+	}
+
+	res := Analyze(ext, []SessionInput{dual}, DefaultOptions())
+	if res.IsDuplicate {
+		t.Fatalf("short post-meeting speech strictly outside dual span must prevent folding, got %+v", res)
+	}
+	if res.OutsideDualUncoveredChars < 15 || res.OutsideDualUncoveredSegments != 1 {
+		t.Fatalf("expected OutsideDualUncoveredChars>=15 and segments=1, got %+v", res)
+	}
+}
+
+func TestAnalyzeSingleUseNoEvidenceReuseAndContradictoryMultiDualOffsets(t *testing.T) {
+	base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	dualSingle := SessionInput{
+		SessionID: "dual-one-phrase",
+		StartedAt: base,
+		EndedAt:   base.Add(5 * time.Minute),
+		Segments: []Segment{
+			{ID: 1, SpeakerLabel: "[我]", Channel: "left", StartMs: 5_000, EndMs: 15_000, Text: "我们今天确认一下发布窗口和回滚演练的责任人安排。"},
+			{ID: 2, SpeakerLabel: "spk_0", Channel: "right", StartMs: 20_000, EndMs: 21_000, Text: "没问题"},
+		},
+	}
+
+	extRepeated := SessionInput{
+		SessionID: "bean-seven-phrases",
+		StartedAt: base,
+		EndedAt:   base.Add(5 * time.Minute),
+		Segments: []Segment{
+			{ID: 10, SpeakerLabel: "spk_0", StartMs: 5_000, EndMs: 15_000, Text: "我们今天确认一下发布窗口和回滚演练的责任人安排。"},
+			{ID: 11, SpeakerLabel: "spk_1", StartMs: 16_000, EndMs: 17_000, Text: "没问题"},
+			{ID: 12, SpeakerLabel: "spk_1", StartMs: 18_000, EndMs: 19_000, Text: "没问题"},
+			{ID: 13, SpeakerLabel: "spk_1", StartMs: 20_000, EndMs: 21_000, Text: "没问题"},
+			{ID: 14, SpeakerLabel: "spk_1", StartMs: 22_000, EndMs: 23_000, Text: "没问题"},
+			{ID: 15, SpeakerLabel: "spk_1", StartMs: 24_000, EndMs: 25_000, Text: "没问题"},
+			{ID: 16, SpeakerLabel: "spk_1", StartMs: 26_000, EndMs: 27_000, Text: "没问题"},
+			{ID: 17, SpeakerLabel: "spk_1", StartMs: 28_000, EndMs: 29_000, Text: "没问题"},
+		},
+	}
+
+	resReuse := Analyze(extRepeated, []SessionInput{dualSingle}, DefaultOptions())
+	if resReuse.UncoveredChars < 18 {
+		t.Fatalf("one dual phrase must cover at most one external utterance, got UncoveredChars=%d (%+v)", resReuse.UncoveredChars, resReuse)
+	}
+	if resReuse.IsDuplicate {
+		t.Fatalf("seven uncovered-by-single-use utterances should drop coverage below 0.75, got %+v", resReuse)
+	}
+
+	dualA := SessionInput{
+		SessionID: "dual-a",
+		StartedAt: base,
+		EndedAt:   base.Add(1 * time.Minute),
+		Segments: []Segment{
+			{ID: 1, SpeakerLabel: "[我]", Channel: "left", StartMs: 10_000, EndMs: 25_000, Text: "第一段关于移动端离线缓存同步与弱网重试策略的技术说明。"},
+		},
+	}
+	dualB := SessionInput{
+		SessionID: "dual-b",
+		StartedAt: base.Add(2 * time.Minute),
+		EndedAt:   base.Add(3 * time.Minute),
+		Segments: []Segment{
+			{ID: 2, SpeakerLabel: "[我]", Channel: "left", StartMs: 10_000, EndMs: 25_000, Text: "第二段关于服务端分布式锁和冷热数据归档清理周期的评审意见。"},
+		},
+	}
+	extSwapped := SessionInput{
+		SessionID: "bean-swapped",
+		StartedAt: base,
+		EndedAt:   base.Add(3 * time.Minute),
+		Segments: []Segment{
+			{ID: 20, SpeakerLabel: "spk_0", StartMs: 10_000, EndMs: 25_000, Text: "第二段关于服务端分布式锁和冷热数据归档清理周期的评审意见。"},
+			{ID: 21, SpeakerLabel: "spk_0", StartMs: 130_000, EndMs: 145_000, Text: "第一段关于移动端离线缓存同步与弱网重试策略的技术说明。"},
+		},
+	}
+
+	resContra := Analyze(extSwapped, []SessionInput{dualA, dualB}, DefaultOptions())
+	if resContra.IsDuplicate {
+		t.Fatalf("contradictory multi-dual offsets (+120s vs -120s) must not combine to fold, got %+v", resContra)
+	}
+	if len(resContra.DualMatches) != 1 {
+		t.Fatalf("expected compatible cluster size 1, got %d (%+v)", len(resContra.DualMatches), resContra.DualMatches)
+	}
+}
+
+func TestAnalyzeRightTrackReadbackNotAttributedToSelfSpeaker(t *testing.T) {
+	base := time.Date(2026, 12, 14, 13, 0, 0, 0, time.UTC)
+
+	dual := SessionInput{
+		SessionID: "dual-readback",
+		StartedAt: base,
+		EndedAt:   base.Add(10 * time.Minute),
+		Segments: []Segment{
+			{ID: 1, SpeakerLabel: "[我]", Channel: "left", StartMs: 10_000, EndMs: 18_000, Text: "我们下周三下午两点准时发布核心版本并通知全部客户。"},
+			{ID: 2, SpeakerLabel: "spk_0", Channel: "right", StartMs: 20_000, EndMs: 28_000, Text: "我们下周三下午两点准时发布核心版本并通知全部客户。"},
+			{ID: 3, SpeakerLabel: "spk_0", Channel: "right", StartMs: 32_000, EndMs: 42_000, Text: "测试团队明天上午会提交最终压测报告和回滚演练清单。"},
+			{ID: 4, SpeakerLabel: "[我]", Channel: "left", StartMs: 46_000, EndMs: 56_000, Text: "收到，我把生产环境变更工单和值班排期表提前准备好。"},
+		},
+	}
+
+	ext := SessionInput{
+		SessionID: "bean-readback",
+		StartedAt: base,
+		EndedAt:   base.Add(10 * time.Minute),
+		Segments: []Segment{
+			{ID: 101, SpeakerLabel: "spk_remote", StartMs: 20_000, EndMs: 28_000, Text: "我们下周三下午两点准时发布核心版本并通知全部客户。"},
+			{ID: 102, SpeakerLabel: "spk_remote", StartMs: 32_000, EndMs: 42_000, Text: "测试团队明天上午会提交最终压测报告和回滚演练清单。"},
+			{ID: 103, SpeakerLabel: "spk_me", StartMs: 46_000, EndMs: 56_000, Text: "收到，我把生产环境变更工单和值班排期表提前准备好。"},
+		},
+	}
+
+	res := Analyze(ext, []SessionInput{dual}, DefaultOptions())
+	if !res.IsDuplicate {
+		t.Fatalf("expected duplicate, got %+v", res)
+	}
+	if len(res.SelfSpeakerMatches) != 1 || res.SelfSpeakerMatches[0].SpeakerLabel != "spk_me" {
+		t.Fatalf("SelfSpeakerMatches must attribute only spk_me and exclude remote readback spk_remote, got %+v", res.SelfSpeakerMatches)
+	}
+}
+
+func TestAnalyzeLongMeetingScatteredASRTyposFolds(t *testing.T) {
+	base := time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)
+
+	const numTurns = 160
+	dualSegs := make([]Segment, 0, numTurns)
+	extSegs := make([]Segment, 0, numTurns)
+
+	topics := []string{
+		"存储引擎索引压缩比与写放大控制指标",
+		"网关限流熔断阈值与弱网重连退避策略",
+		"客户端音频采集缓冲区与断电切片落盘",
+		"离线录音豆游标推进与哈希幂等校验",
+		"混合检索内存峰值与余弦打分精度基线",
+		"桌面托盘状态同步与黑名单进程热更新",
+		"云端转写热词透传与稀疏词级错字校对",
+		"会话摘要结构化输出与待审草稿审批流",
+	}
+	prefixes := []string{"我们复盘", "接下来看", "继续核对", "同步一下", "重点确认"}
+	digits := []string{"零", "一", "二", "三", "四", "五", "六", "七", "八", "九"}
+	numCN := func(n int) string {
+		return digits[n/100] + digits[(n/10)%10] + digits[n%10]
+	}
+
+	for i := range numTurns {
+		startMs := int64(i * 15_000)
+		endMs := startMs + 12_000
+		turnText := prefixes[i%len(prefixes)] + "第" + numCN(i+1) + "项" + topics[i%len(topics)] + "并记录阶段验收结论"
+		dualSegs = append(dualSegs, Segment{
+			ID: int64(i + 1), SpeakerLabel: "[我]", Channel: "left",
+			StartMs: startMs, EndMs: endMs, Text: turnText,
+		})
+		extText := turnText
+		if i%10 == 4 {
+			extText = prefixes[i%len(prefixes)] + "第" + numCN(i+1) + "项" + topics[i%len(topics)] + "乱码识别失败十个字词"
+		}
+		extSegs = append(extSegs, Segment{
+			ID: int64(1000 + i), SpeakerLabel: "spk_0",
+			StartMs: startMs, EndMs: endMs, Text: extText,
+		})
+	}
+
+	dual := SessionInput{
+		SessionID: "dual-long-45m",
+		StartedAt: base,
+		EndedAt:   base.Add(45 * time.Minute),
+		Segments:  dualSegs,
+	}
+	ext := SessionInput{
+		SessionID: "bean-long-45m",
+		StartedAt: base.Add(20 * time.Second),
+		EndedAt:   base.Add(45*time.Minute + 20*time.Second),
+		Segments:  extSegs,
+	}
+
+	res := Analyze(ext, []SessionInput{dual}, DefaultOptions())
+	if !res.IsDuplicate {
+		t.Fatalf("expected 45-min meeting with scattered short ASR dropouts to fold, got %+v", res)
+	}
+	if res.UncoveredChars <= 80 {
+		t.Fatalf("expected total scattered uncovered > 80 to exercise long-meeting budget, got %d", res.UncoveredChars)
+	}
+	if res.MaxContiguousUncoveredChars > 50 {
+		t.Fatalf("MaxContiguousUncoveredChars = %d, want <= 50", res.MaxContiguousUncoveredChars)
+	}
+}
+
+func TestAnalyzeBoundary300sSkewRepeated41LinesTwoCharSplitsAndMissingTimestamps(t *testing.T) {
+	base := time.Date(2026, 12, 14, 15, 0, 0, 0, time.UTC)
+
+	t.Run("boundary_plus_minus_300s", func(t *testing.T) {
+		dual := SessionInput{
+			SessionID: "dual-300s",
+			StartedAt: base,
+			EndedAt:   base.Add(10 * time.Minute),
+			Segments: []Segment{
+				{ID: 1, SpeakerLabel: "[我]", Channel: "left", StartMs: 5_000, EndMs: 18_000, Text: "边界时钟偏移测试确保刚好五分钟偏差的录音豆仍能稳定对齐。"},
+				{ID: 2, SpeakerLabel: "spk_0", Channel: "right", StartMs: 22_000, EndMs: 36_000, Text: "同时超过十分钟的独立会议必须继续被安全排除避免误折叠。"},
+			},
+		}
+		for _, skew := range []time.Duration{299 * time.Second, 300 * time.Second, -299 * time.Second, -300 * time.Second} {
+			ext := SessionInput{
+				SessionID: "bean-300s",
+				StartedAt: base.Add(skew),
+				EndedAt:   base.Add(10*time.Minute + skew),
+				Segments: []Segment{
+					{ID: 10, SpeakerLabel: "spk_0", StartMs: 5_000, EndMs: 18_000, Text: "边界时钟偏移测试确保刚好五分钟偏差的录音豆仍能稳定对齐。"},
+					{ID: 11, SpeakerLabel: "spk_1", StartMs: 22_000, EndMs: 36_000, Text: "同时超过十分钟的独立会议必须继续被安全排除避免误折叠。"},
+				},
+			}
+			res := Analyze(ext, []SessionInput{dual}, DefaultOptions())
+			if !res.IsDuplicate {
+				t.Fatalf("skew=%v expected IsDuplicate=true, got %+v", skew, res)
+			}
+		}
+	})
+
+	t.Run("repeated_41_lines", func(t *testing.T) {
+		dualSegs := make([]Segment, 0, 41)
+		extSegs := make([]Segment, 0, 41)
+		for i := range 41 {
+			s := int64(i * 6_000)
+			e := s + 4_000
+			dualSegs = append(dualSegs, Segment{
+				ID: int64(i + 1), SpeakerLabel: "[我]", Channel: "left",
+				StartMs: s, EndMs: e, Text: "继续同步当前版本构建结果",
+			})
+			extSegs = append(extSegs, Segment{
+				ID: int64(100 + i), SpeakerLabel: "spk_0",
+				StartMs: s, EndMs: e, Text: "继续同步当前版本构建结果",
+			})
+		}
+		res := Analyze(
+			SessionInput{SessionID: "bean-41", StartedAt: base.Add(30 * time.Second), EndedAt: base.Add(5*time.Minute + 30*time.Second), Segments: extSegs},
+			[]SessionInput{{SessionID: "dual-41", StartedAt: base, EndedAt: base.Add(5 * time.Minute), Segments: dualSegs}},
+			DefaultOptions(),
+		)
+		if !res.IsDuplicate || res.CoverageRatio < 0.99 {
+			t.Fatalf("41 repeated phrases should still fold with high coverage, got %+v", res)
+		}
+	})
+
+	t.Run("dual_2_char_split_segments", func(t *testing.T) {
+		chunks := []string{"我们", "今天", "确认", "一下", "数据", "库索", "引和", "语音", "去重", "方案", "落地", "细节"}
+		dualSegs := make([]Segment, 0, len(chunks))
+		for i, c := range chunks {
+			dualSegs = append(dualSegs, Segment{
+				ID: int64(i + 1), SpeakerLabel: "[我]", Channel: "left",
+				StartMs: int64(i * 1000), EndMs: int64(i*1000 + 800), Text: c,
+			})
+		}
+		ext := SessionInput{
+			SessionID: "bean-joined",
+			StartedAt: base.Add(10 * time.Second),
+			EndedAt:   base.Add(2 * time.Minute),
+			Segments: []Segment{
+				{ID: 50, SpeakerLabel: "spk_0", StartMs: 0, EndMs: 12_000, Text: "我们今天确认一下数据库索引和语音去重方案落地细节。"},
+			},
+		}
+		res := Analyze(ext, []SessionInput{{SessionID: "dual-2char", StartedAt: base, EndedAt: base.Add(2 * time.Minute), Segments: dualSegs}}, DefaultOptions())
+		if !res.IsDuplicate || res.CoverageRatio < 0.99 {
+			t.Fatalf("2-char split dual segments should merge within 1.5s gap and fold, got %+v", res)
+		}
+	})
+
+	t.Run("missing_segment_timestamps_guard", func(t *testing.T) {
+		segs := make([]Segment, 0, 200)
+		for i := range 200 {
+			segs = append(segs, Segment{
+				ID: int64(i + 1), SpeakerLabel: "spk_0",
+				StartMs: 0, EndMs: 0, Text: "这是一段缺失时间戳的转录片段用于验证性能保护机制",
+			})
+		}
+		start := time.Now()
+		res := Analyze(
+			SessionInput{SessionID: "bean-nots", StartedAt: base, EndedAt: base.Add(10 * time.Minute), Segments: segs},
+			[]SessionInput{{SessionID: "dual-nots", StartedAt: base, EndedAt: base.Add(10 * time.Minute), Segments: segs}},
+			DefaultOptions(),
+		)
+		elapsed := time.Since(start)
+		if res.IsDuplicate {
+			t.Fatalf("missing-timestamp session should conservatively skip folding, got %+v", res)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("missing-timestamp guard took too long: %v", elapsed)
+		}
+	})
 }
