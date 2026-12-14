@@ -179,6 +179,7 @@ func ToDBSessionSpeakers(sessionID string, speakers []SpeakerStats, updatedAt st
 			SessionID:      sessionID,
 			SpeakerLabel:   sp.SpeakerLabel,
 			DisplayName:    sp.DisplayName,
+			IsSelf:         sp.SpeakerLabel == SelfSpeakerLabel,
 			TalkDurationMs: sp.TalkDurationMs,
 			TurnCount:      sp.TurnCount,
 			TalkRatio:      sp.TalkRatio,
@@ -186,4 +187,30 @@ func ToDBSessionSpeakers(sessionID string, speakers []SpeakerStats, updatedAt st
 		}
 	}
 	return out
+}
+
+func ApplySelfStatsFromSessionSpeakers(base SessionStats, speakers []db.SessionSpeaker) SessionStats {
+	if len(speakers) == 0 {
+		return base
+	}
+	var (
+		selfMs   int64
+		remoteMs int64
+	)
+	for _, sp := range speakers {
+		dur := max(int64(0), sp.TalkDurationMs)
+		if sp.IsSelf || sp.SpeakerLabel == SelfSpeakerLabel {
+			selfMs += dur
+		} else {
+			remoteMs += dur
+		}
+	}
+	spoken := selfMs + remoteMs
+	if spoken == 0 {
+		return base
+	}
+	base.SelfTalkMs = selfMs
+	base.RemoteTalkMs = remoteMs
+	base.SelfTalkRatio = float64(selfMs) / float64(spoken)
+	return base
 }

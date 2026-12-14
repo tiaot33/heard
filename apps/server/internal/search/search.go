@@ -975,10 +975,7 @@ func appendSessionAndSpeakerWhere(sqlBuf *strings.Builder, args *[]any, f compil
 	}
 	if f.speaker != "" {
 		switch f.speaker {
-		case stats.SelfSpeakerLabel:
-			sqlBuf.WriteString(` AND ts.speaker_label = ?`)
-			*args = append(*args, stats.SelfSpeakerLabel)
-		case stats.SelfDisplayName:
+		case stats.SelfSpeakerLabel, stats.SelfDisplayName:
 			sqlBuf.WriteString(` AND (ts.speaker_label = ? OR EXISTS(SELECT 1 FROM speakers spk WHERE spk.id = ss.speaker_id AND spk.is_self = 1))`)
 			*args = append(*args, stats.SelfSpeakerLabel)
 		default:

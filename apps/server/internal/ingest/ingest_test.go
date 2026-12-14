@@ -3,6 +3,7 @@ package ingest
 import (
 	"bytes"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	json "encoding/json/v2"
@@ -655,5 +656,61 @@ func TestIngestAppendChunkToDoneDualReevaluatesFoldedChild(t *testing.T) {
 	}
 	if child.DuplicateOfSessionID != "" {
 		t.Fatalf("bean-child-reopen duplicate_of_session_id = %q, want empty after dual reopened to queued", child.DuplicateOfSessionID)
+	}
+}
+
+func TestIngestSHA256DedupIgnoresFailedVoiceprintJob(t *testing.T) {
+	ctx := t.Context()
+	tmp := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(tmp, "ingest-vp.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	svc, err := NewService(store, filepath.Join(tmp, "archive"), nil)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	payload := []byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00")
+	meta := Meta{
+		SchemaVersion: SchemaVersion,
+		SourceType:    "offline_bean",
+		ChannelLayout: "mono_mixed",
+		Codec:         "wav",
+		StartedAt:     "2026-12-14T10:00:00Z",
+		DurationMs:    new(int64(1000)),
+		SHA256:        sha256Hex(payload),
+	}
+	res1, err := svc.IngestStream(ctx, meta, "bean.wav", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("IngestStream first: %v", err)
+	}
+
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE jobs SET status = 'done', stage = 'done' WHERE id = ?`, res1.JobID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, created_at, updated_at)
+			VALUES ('j-vp-newer-failed', ?, ?, 'voiceprint', 'failed', 'failed', 3, 3, '2026-12-14T11:00:00Z', '2026-12-14T11:00:00Z')
+		`, res1.SessionID, res1.AssetID)
+		return err
+	}); err != nil {
+		t.Fatalf("seed done transcribe + failed voiceprint job: %v", err)
+	}
+
+	res2, err := svc.IngestStream(ctx, meta, "bean.wav", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("IngestStream dedup: %v", err)
+	}
+	if !res2.Deduplicated || res2.JobID != res1.JobID || res2.Status != "done" {
+		t.Fatalf("SHA-256 dedup returned wrong job: got %+v, want transcribe job %q status done", res2, res1.JobID)
+	}
+
+	ro, ok, err := svc.lookupExistingReadOnly(ctx, meta.SHA256)
+	if err != nil || !ok || ro.JobID != res1.JobID || ro.Status != "done" {
+		t.Fatalf("lookupExistingReadOnly returned wrong job: got (%+v, %v, %v), want transcribe job %q status done", ro, ok, err, res1.JobID)
 	}
 }

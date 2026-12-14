@@ -103,6 +103,22 @@ func (s *Store) RetryFailedJob(ctx context.Context, jobID string, now time.Time)
 		if curStatus != "failed" {
 			return fmt.Errorf("job %q has status %q: %w", jobID, curStatus, ErrJobNotRetryable)
 		}
+		if jobType == "voiceprint" && sessionID != "" {
+			var hasActiveVP bool
+			if err := tx.QueryRowContext(ctx, `
+				SELECT EXISTS(
+					SELECT 1 FROM jobs
+					WHERE session_id = ?
+					  AND job_type = 'voiceprint'
+					  AND status IN ('queued', 'processing')
+				)
+			`, sessionID).Scan(&hasActiveVP); err != nil {
+				return fmt.Errorf("check active voiceprint job for retry %s: %w", sessionID, err)
+			}
+			if hasActiveVP {
+				return fmt.Errorf("session %q already has an active voiceprint job: %w", sessionID, ErrJobNotRetryable)
+			}
+		}
 
 		res, err := tx.ExecContext(ctx, `
 			UPDATE jobs
@@ -130,7 +146,7 @@ func (s *Store) RetryFailedJob(ctx context.Context, jobID string, now time.Time)
 			`, nowStr, rawRecordingID); err != nil {
 				return fmt.Errorf("requeue raw recording %s: %w", rawRecordingID, err)
 			}
-		} else if sessionID != "" {
+		} else if jobType == "transcribe" && sessionID != "" {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE sessions
 				SET status = 'queued', updated_at = ?
@@ -298,6 +314,8 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, 
 			`DELETE FROM transcript_segments WHERE session_id = ?`,
 			`DELETE FROM semantic_chunks WHERE session_id = ?`,
 			`DELETE FROM edit_drafts WHERE session_id = ?`,
+			`DELETE FROM speaker_embeddings WHERE session_id = ?`,
+			`DELETE FROM voiceprint_revocations WHERE session_id = ?`,
 			`DELETE FROM jobs WHERE session_id = ?`,
 			`DELETE FROM session_speakers WHERE session_id = ?`,
 			`DELETE FROM audio_assets WHERE session_id = ?`,
