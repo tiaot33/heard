@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use heard_recorder::meta::write_atomic_file_with_mode;
+use heard_recorder::runtime::{ConfigApplyWarning, ConfigApplyWarningKind};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor},
@@ -234,6 +235,7 @@ pub struct Strings {
     pub tray_quit: &'static str,
     pub tray_windows_tooltip: &'static str,
     pub notification_tray_error_title: &'static str,
+    pub notification_tray_warning_title: &'static str,
 
     // Tray status / badge
     pub tray_title_sealing: &'static str,
@@ -376,6 +378,7 @@ pub struct Strings {
     pub btn_revert: &'static str,
     pub btn_save_settings: &'static str,
     pub feedback_saving_settings: &'static str,
+    pub feedback_save_queued: &'static str,
     pub feedback_reloaded_from_disk: &'static str,
     pub feedback_recording_stopped: &'static str,
     pub feedback_auto_detect_enabled: &'static str,
@@ -464,6 +467,7 @@ const EN: Strings = Strings {
     tray_quit: "Quit Heard",
     tray_windows_tooltip: "Heard — Meeting Recorder",
     notification_tray_error_title: "Heard Recorder Error",
+    notification_tray_warning_title: "Heard Warning",
 
     tray_title_sealing: "Finishing",
     tray_title_standby: "",
@@ -594,6 +598,7 @@ const EN: Strings = Strings {
     btn_revert: "Discard Changes",
     btn_save_settings: "Save Settings",
     feedback_saving_settings: "Saving settings...",
+    feedback_save_queued: "Saving current changes first; your latest edits will save right after.",
     feedback_reloaded_from_disk: "Changes discarded",
     feedback_recording_stopped: "Recording stopped. It uploads once it's finalized.",
     feedback_auto_detect_enabled: "Automatic recording is on",
@@ -681,6 +686,7 @@ const ZH_CN: Strings = Strings {
     tray_quit: "退出 Heard",
     tray_windows_tooltip: "Heard — 会议录音器",
     notification_tray_error_title: "Heard 录音错误",
+    notification_tray_warning_title: "Heard 提示",
 
     tray_title_sealing: "整理中",
     tray_title_standby: "",
@@ -811,6 +817,7 @@ const ZH_CN: Strings = Strings {
     btn_revert: "放弃更改",
     btn_save_settings: "保存设置",
     feedback_saving_settings: "正在保存设置…",
+    feedback_save_queued: "正在保存上一次修改，新改动已排队，稍后自动保存。",
     feedback_reloaded_from_disk: "已放弃未保存的更改",
     feedback_recording_stopped: "录音已停止，整理好后会自动上传。",
     feedback_auto_detect_enabled: "已开启自动录音",
@@ -1272,6 +1279,119 @@ impl Locale {
         }
     }
 
+    pub fn fmt_config_apply_warning(self, warning: &ConfigApplyWarning) -> String {
+        let detail = self.localize_runtime_error(&warning.detail);
+        match (self, warning.kind) {
+            (Self::En, ConfigApplyWarningKind::StandbyPreRollStartFailed) => {
+                format!("standby pre-roll could not start ({detail})")
+            }
+            (Self::En, ConfigApplyWarningKind::StandbyPreRollRestartFailed) => {
+                format!("standby pre-roll could not restart ({detail})")
+            }
+            (Self::En, ConfigApplyWarningKind::UploaderReconfigureFailed) => {
+                format!("background uploader could not reload ({detail})")
+            }
+            (Self::ZhCn, ConfigApplyWarningKind::StandbyPreRollStartFailed) => {
+                format!("待命预录暂未启动（{detail}）")
+            }
+            (Self::ZhCn, ConfigApplyWarningKind::StandbyPreRollRestartFailed) => {
+                format!("待命预录重启失败（{detail}）")
+            }
+            (Self::ZhCn, ConfigApplyWarningKind::UploaderReconfigureFailed) => {
+                format!("后台上传器重载失败（{detail}）")
+            }
+        }
+    }
+
+    fn fmt_config_apply_warnings(self, warnings: &[ConfigApplyWarning]) -> String {
+        let sep = match self {
+            Self::En => "; ",
+            Self::ZhCn => "；",
+        };
+        warnings
+            .iter()
+            .map(|w| self.fmt_config_apply_warning(w))
+            .collect::<Vec<_>>()
+            .join(sep)
+    }
+
+    pub fn fmt_save_committed_with_warnings(self, warnings: &[ConfigApplyWarning]) -> String {
+        let joined = self.fmt_config_apply_warnings(warnings);
+        match self {
+            Self::En => format!("Settings saved, with a warning: {joined}"),
+            Self::ZhCn => format!("设置已保存，但有运行期提示：{joined}"),
+        }
+    }
+
+    pub fn fmt_save_committed_with_warnings_and_next(
+        self,
+        warnings: &[ConfigApplyWarning],
+    ) -> String {
+        let joined = self.fmt_config_apply_warnings(warnings);
+        match self {
+            Self::En => {
+                format!("Settings saved with warning ({joined}); saving follow-up changes...")
+            }
+            Self::ZhCn => format!("设置已保存但有运行期提示（{joined}）；正在保存后续修改…"),
+        }
+    }
+
+    pub fn fmt_prior_save_warned_and_followup_error(
+        self,
+        warnings: &[ConfigApplyWarning],
+        err: &str,
+    ) -> String {
+        let joined = self.fmt_config_apply_warnings(warnings);
+        match self {
+            Self::En => format!("{err} (previous save committed with warning: {joined})"),
+            Self::ZhCn => format!("{err}（上一次修改已保存，但有运行期提示：{joined}）"),
+        }
+    }
+
+    pub fn fmt_save_receipt_reload_failed(
+        self,
+        err: &str,
+        had_queued_save: bool,
+        warnings: &[ConfigApplyWarning],
+    ) -> String {
+        let mut msg = match (self, had_queued_save) {
+            (Self::En, true) => format!(
+                "Previous changes saved, but reloading config.json failed ({err}); queued follow-up changes were not applied."
+            ),
+            (Self::En, false) => format!(
+                "Settings saved, but reloading config.json failed ({err}). Reload settings before saving again."
+            ),
+            (Self::ZhCn, true) => format!(
+                "上一次修改已保存，但重新读取 config.json 失败（{err}）；排队中的后续修改未提交。"
+            ),
+            (Self::ZhCn, false) => format!(
+                "设置已保存，但重新读取 config.json 失败（{err}），请重新加载后再保存。"
+            ),
+        };
+        if !warnings.is_empty() {
+            let joined = self.fmt_config_apply_warnings(warnings);
+            match self {
+                Self::En => msg.push_str(&format!(" Warning: {joined}")),
+                Self::ZhCn => msg.push_str(&format!(" 运行期提示：{joined}")),
+            }
+        }
+        msg
+    }
+
+    pub fn fmt_auto_detect_committed_with_warnings(
+        self,
+        enabled: bool,
+        warnings: &[ConfigApplyWarning],
+    ) -> String {
+        let joined = self.fmt_config_apply_warnings(warnings);
+        match (self, enabled) {
+            (Self::En, true) => format!("Automatic recording is on, with a warning: {joined}"),
+            (Self::En, false) => format!("Automatic recording is off, with a warning: {joined}"),
+            (Self::ZhCn, true) => format!("已开启自动录音，但有运行期提示：{joined}"),
+            (Self::ZhCn, false) => format!("已关闭自动录音，但有运行期提示：{joined}"),
+        }
+    }
+
     pub fn fmt_start_failed(self, err: &str) -> String {
         let err = self.localize_runtime_error(err);
         match self {
@@ -1573,6 +1693,11 @@ impl Locale {
                 "timed out waiting for recorder runtime",
                 "the recorder didn't respond in time. Please try again.",
                 "录音器没有及时响应，请稍后再试。",
+            ),
+            (
+                "background uploader worker is unavailable",
+                "the background uploader stopped or couldn't reload. Try saving Server settings again or restarting Heard.",
+                "后台上传器已停止或重载失败，请重新保存服务端设置或重启 Heard。",
             ),
             (
                 "server_url is not configured",

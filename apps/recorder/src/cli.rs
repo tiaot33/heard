@@ -1700,6 +1700,9 @@ pub fn is_mutating_control_request(req: &ControlRequest) -> bool {
     )
 }
 
+pub(crate) const CONFIG_UPDATED_MESSAGE: &str = "config updated";
+pub(crate) const CONFIG_UPDATED_WARNING_PREFIX: &str = "config updated, but ";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControlResponse {
     pub ok: bool,
@@ -4036,6 +4039,14 @@ pub fn apply_config_get(data_dir: &Path) -> Result<ConfigSnapshot> {
 }
 
 pub fn apply_config_set(data_dir: &Path, patch: ConfigPatch) -> Result<ConfigSnapshot> {
+    let (snapshot, _warning) = apply_config_set_with_warning(data_dir, patch)?;
+    Ok(snapshot)
+}
+
+pub fn apply_config_set_with_warning(
+    data_dir: &Path,
+    patch: ConfigPatch,
+) -> Result<(ConfigSnapshot, Option<String>)> {
     patch.validate()?;
     let req = ControlRequest::ConfigSet(patch.clone());
     for _ in 0..OFFLINE_IPC_RETRY_ATTEMPTS {
@@ -4048,7 +4059,10 @@ pub fn apply_config_set(data_dir: &Path, patch: ConfigPatch) -> Result<ConfigSna
                 );
             }
             if let Some(snapshot) = resp.config {
-                return Ok(snapshot);
+                let warning = resp
+                    .message
+                    .filter(|msg| msg.starts_with(CONFIG_UPDATED_WARNING_PREFIX));
+                return Ok((snapshot, warning));
             }
         }
 
@@ -4062,7 +4076,7 @@ pub fn apply_config_set(data_dir: &Path, patch: ConfigPatch) -> Result<ConfigSna
         let snapshot = cfg.snapshot();
         validate_combined_config_ipc_bounds(&cfg, &[], false)?;
         cfg.save(data_dir)?;
-        return Ok(snapshot);
+        return Ok((snapshot, None));
     }
     bail!("failed to update config: daemon state changed concurrently; retry")
 }
@@ -4074,8 +4088,8 @@ pub fn cmd_config(
     auth_token: Option<String>,
     json: bool,
 ) -> Result<()> {
-    let snapshot = match action {
-        ConfigAction::Get => apply_config_get(data_dir)?,
+    let (snapshot, warning) = match action {
+        ConfigAction::Get => (apply_config_get(data_dir)?, None),
         ConfigAction::Set {
             clear_server_url,
             clear_auth_token,
@@ -4105,9 +4119,13 @@ pub fn cmd_config(
             if patch.is_empty() {
                 bail!("no configuration options provided; pass at least one flag to update");
             }
-            apply_config_set(data_dir, patch)?
+            apply_config_set_with_warning(data_dir, patch)?
         }
     };
+
+    if let Some(warning) = warning {
+        eprintln!("warning: {warning}");
+    }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&snapshot)?);
@@ -6218,6 +6236,80 @@ mod tests {
         assert_eq!(persisted.custom_blacklist.len(), 1_600);
         assert!(persisted.meeting_whitelist.is_empty());
 
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_config_set_with_warning_preserves_snapshot_and_surfaces_runtime_warning() {
+        let data_dir = temp_data_dir("cw");
+        let server = ControlServer::bind(&data_dir).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let dir_bg = data_dir.clone();
+
+        let worker = thread::spawn(move || {
+            let mut count = 0usize;
+            while !stop_bg.load(Ordering::Acquire) {
+                server.poll_once(|req| match req {
+                    ControlRequest::ConfigSet(patch) => {
+                        count += 1;
+                        let mut cfg = RecorderConfig::load(&dir_bg).unwrap_or_default();
+                        cfg.apply_patch(&patch).unwrap();
+                        cfg.save(&dir_bg).unwrap();
+                        let message = if count == 1 {
+                            format!(
+                                "{CONFIG_UPDATED_WARNING_PREFIX}failed to start standby pre-roll capture: mic denied"
+                            )
+                        } else {
+                            CONFIG_UPDATED_MESSAGE.to_owned()
+                        };
+                        ControlResponse {
+                            ok: true,
+                            error: None,
+                            status: None,
+                            blacklist: None,
+                            whitelist: None,
+                            config: Some(cfg.snapshot()),
+                            session_client_id: None,
+                            message: Some(message),
+                        }
+                    }
+                    _ => ControlResponse::err("unexpected"),
+                });
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let (snap1, warn1) = apply_config_set_with_warning(
+            &data_dir,
+            ConfigPatch {
+                auto_detect: Some(true),
+                ..ConfigPatch::default()
+            },
+        )
+        .unwrap();
+        assert!(snap1.auto_detect);
+        assert!(
+            warn1
+                .as_deref()
+                .is_some_and(|w| w.contains("failed to start standby pre-roll capture")),
+            "expected runtime warning from ConfigSet, got {warn1:?}"
+        );
+
+        let (snap2, warn2) = apply_config_set_with_warning(
+            &data_dir,
+            ConfigPatch {
+                chunk_secs: Some(75),
+                ..ConfigPatch::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(snap2.chunk_secs, 75);
+        assert_eq!(warn2, None);
+
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
         let _ = fs::remove_dir_all(&data_dir);
     }
 }
