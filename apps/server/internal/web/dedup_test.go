@@ -297,7 +297,6 @@ function collectTexts(node, out = []) {
 (async () => {
   vm.runInNewContext(appSource, ctx);
 
-  // Connect token
   fetchHandler = async (url) => {
     if (url.startsWith("/api/v1/stats")) return jsonResp({ total_duration_ms: 0, session_count: 0, total_turns: 0 });
     if (url === "/api/v1/web/audio-session") return jsonResp({ session_id: "as-1" });
@@ -309,7 +308,6 @@ function collectTexts(node, out = []) {
   await getEl("auth-form").dispatch("submit");
   await flushMicrotasks();
 
-  // --- Scenario 1 (P2 #13): Cleared search stale response must NOT overwrite list hidden badges ---
   const slowSearch = deferred();
   fetchHandler = async (url) => {
     if (url.startsWith("/api/v1/search")) return slowSearch.promise;
@@ -326,14 +324,12 @@ function collectTexts(node, out = []) {
   const searchP = getEl("sessions-filter-form").dispatch("submit");
   await flushMicrotasks();
 
-  // Clear search box while search is still in flight
   getEl("filter-search").value = "";
   await getEl("filter-search").dispatch("input");
   await flushMicrotasks();
   assert.strictEqual(getEl("duplicate-count-badge").textContent, "4");
   assert.strictEqual(getEl("noise-count-badge").textContent, "2");
 
-  // Resolve slow search afterward; must be ignored!
   slowSearch.resolve(jsonResp({ results: [], hidden_noise_count: 0, hidden_duplicate_count: 0 }));
   await searchP;
   await flushMicrotasks();
@@ -341,7 +337,6 @@ function collectTexts(node, out = []) {
   assert.strictEqual(getEl("noise-count-badge").textContent, "2", "stale search must not clobber noise badge");
   assert.ok(collectTexts(getEl("sessions-list")).includes("List Session"), "stale search must not overwrite session list");
 
-  // --- Scenario 2 (P2 #12): Stale edit response finishing AFTER newer undeduplicate must NOT revert duplicate_of_session_id ---
   const staleEditResp = deferred();
   const undedupResp = deferred();
   let serverDupOf = "dual-1";
@@ -377,7 +372,6 @@ function collectTexts(node, out = []) {
     return jsonResp({});
   };
 
-  // Load s-dup into list & select it
   await getEl("sessions-filter-form").dispatch("submit");
   await flushMicrotasks();
   const firstCard = getEl("sessions-list").children.find((c) => c.tagName === "BUTTON");
@@ -386,13 +380,11 @@ function collectTexts(node, out = []) {
   await flushMicrotasks();
   assert.strictEqual(getEl("detail-duplicate-banner").classList.contains("hidden"), false);
 
-  // Open edit form and submit (in flight)
   await getEl("detail-edit-btn").dispatch("click");
   getEl("detail-edit-title-input").value = "Renamed Title";
   const editP = getEl("detail-edit-form").dispatch("submit");
   await flushMicrotasks();
 
-  // Click undeduplicate while edit is still in flight; undeduplicate resolves FIRST
   const undedupP = getEl("detail-undeduplicate-btn").dispatch("click");
   undedupResp.resolve(jsonResp({
     session_id: "s-dup", title: "Renamed Title", kind: "conversation", status: "done",
@@ -402,7 +394,6 @@ function collectTexts(node, out = []) {
   await flushMicrotasks();
   assert.strictEqual(getEl("detail-duplicate-banner").classList.contains("hidden"), true);
 
-  // Now stale edit resolves with stale duplicate_of_session_id: "dual-1"
   staleEditResp.resolve(jsonResp({
     session_id: "s-dup", title: "Renamed Title", kind: "conversation", status: "done",
     duplicate_of_session_id: "dual-1", tags: [], speakers: [], key_conclusions: [],
@@ -412,7 +403,6 @@ function collectTexts(node, out = []) {
   assert.strictEqual(getEl("detail-duplicate-banner").classList.contains("hidden"), true, "stale edit must not re-show duplicate banner");
   assert.ok(!collectTexts(getEl("sessions-list")).includes("重复副本"), "stale edit must not re-add duplicate badge in list");
 
-  // --- Scenario 3 (P2 #11): Deleting secondary union dual (0 direct children) & mid-flight selection switch still refresh query ---
   let listFetchCount = 0;
   const deleteResp = deferred();
   const undedupSwitchResp = deferred();
@@ -453,12 +443,10 @@ function collectTexts(node, out = []) {
   await cards[0].dispatch("click");
   await flushMicrotasks();
 
-  // Delete secondary union dual with 0 direct children
   await getEl("detail-delete-btn").dispatch("click");
   const beforeDeleteFetches = listFetchCount;
   const delP = getEl("detail-delete-confirm-btn").dispatch("click");
   await flushMicrotasks();
-  // Switch selection mid-flight!
   await cards[1].dispatch("click");
   await flushMicrotasks();
   deleteResp.resolve(jsonResp({ deleted: true, files_deleted: 1 }));
@@ -466,7 +454,6 @@ function collectTexts(node, out = []) {
   await flushMicrotasks();
   assert.ok(listFetchCount > beforeDeleteFetches, "delete must always refresh session query even with 0 direct children and mid-flight switch");
 
-  // Undeduplicate other-sess and switch away mid-flight
   const beforeUndedupFetches = listFetchCount;
   const uP = getEl("detail-undeduplicate-btn").dispatch("click");
   await flushMicrotasks();

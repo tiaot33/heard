@@ -1589,7 +1589,9 @@
       }
       showAlert(`更新会话失败：${err.message}`);
     } finally {
-      saveBtn.disabled = false;
+      if (seq === state.sessionMutSeq) {
+        saveBtn.disabled = false;
+      }
     }
   }
 
