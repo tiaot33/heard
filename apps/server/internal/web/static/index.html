@@ -43,6 +43,9 @@
         草稿审阅
         <span id="drafts-badge" class="tab-badge hidden">0</span>
       </button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="speakers" type="button">
+        说话人与声纹
+      </button>
       <button class="tab" role="tab" aria-selected="false" data-tab="hotwords" type="button">
         热词表
       </button>
@@ -145,7 +148,8 @@
               <option value="manual_import">手动导入</option>
             </select>
             <input id="filter-source-app" class="input input-sm" type="text" placeholder="应用 (如 feishu)" aria-label="应用">
-            <input id="filter-speaker" class="input input-sm" type="text" placeholder="说话人 (检索)" aria-label="说话人">
+            <input id="filter-speaker" class="input input-sm" type="text" list="speakers-datalist" placeholder="说话人 (检索)" aria-label="说话人">
+            <datalist id="speakers-datalist"></datalist>
             <input id="filter-tag" class="input input-sm" type="text" placeholder="标签" aria-label="标签">
             <button class="btn btn-primary" type="submit">查询</button>
             <button id="filter-reset-btn" class="btn btn-ghost" type="button">重置</button>
@@ -307,7 +311,32 @@
             <button id="drafts-refresh-btn" class="btn btn-ghost" type="button">刷新</button>
           </div>
         </div>
+        <div id="drafts-batch-bar" class="card batch-bar hidden">
+          <div class="toolbar">
+            <label class="fold-toggle-label">
+              <input id="drafts-select-all" type="checkbox">
+              <span>全选重命名草稿</span>
+            </label>
+            <span id="drafts-selected-count" class="muted">已选 0 条</span>
+            <div id="drafts-group-pills" class="toolbar"></div>
+          </div>
+          <div class="toolbar">
+            <button id="drafts-batch-approve-btn" class="btn btn-success btn-sm" type="button" disabled>批量批准</button>
+            <button id="drafts-batch-reject-btn" class="btn btn-danger btn-sm" type="button" disabled>批量拒绝</button>
+          </div>
+        </div>
         <div id="drafts-list" class="draft-list"></div>
+      </section>
+
+      <section id="panel-speakers" class="panel hidden" data-panel="speakers">
+        <div class="panel-header">
+          <div class="toolbar">
+            <h2>说话人与声纹</h2>
+            <span id="speakers-count" class="badge badge-muted">0 位</span>
+          </div>
+          <button id="speakers-refresh-btn" class="btn btn-ghost" type="button">刷新</button>
+        </div>
+        <div id="speakers-list" class="speakers-directory"></div>
       </section>
 
       <section id="panel-hotwords" class="panel hidden" data-panel="hotwords">
@@ -356,6 +385,18 @@
           <div class="card table-card">
             <div id="jobs-list"></div>
           </div>
+        </div>
+
+        <div class="ops-section">
+          <div class="panel-header">
+            <h2>声纹引擎状态与维护</h2>
+            <div class="toolbar">
+              <button id="vp-backfill-btn" class="btn btn-primary btn-sm" type="button">回填历史声纹</button>
+              <button id="vp-recompute-btn" class="btn btn-ghost btn-sm" type="button">全量重算声纹</button>
+              <button id="vp-status-refresh-btn" class="btn btn-ghost btn-sm" type="button">刷新状态</button>
+            </div>
+          </div>
+          <div id="voiceprint-ops-card" class="card"></div>
         </div>
 
         <div class="ops-section">
