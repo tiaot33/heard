@@ -99,6 +99,35 @@ vad:
   # ffmpeg silencedetect 回退模式的静音阈值（单位 dB，默认 -35）
   ffmpeg_noise_db: -35
 
+voiceprint:
+  # 是否启用服务端内置跨场声纹识别（默认关闭；关闭时零额外依赖与内存开销）
+  enabled: false
+  # 声纹向量提取模式：disabled | cli | http
+  # cli 模式按需拉起单线程短命 ONNX Helper 子进程，算完即退；http 模式调用同机 Sidecar
+  mode: "disabled"
+  # CLI 模式下的 ONNX Helper 可执行文件路径
+  bin: ""
+  # HTTP Sidecar 模式下的本地回环地址，例如 http://127.0.0.1:8091
+  endpoint: ""
+  # 当前激活声纹模型的稳定标识符（更换模型时需更新此值并触发历史回填）
+  model_id: ""
+  # CLI 模式下的声纹 ONNX 模型文件路径（如 CAM++ / ERes2NetV2）
+  model_path: ""
+  # 可选：Silero VAD ONNX 模型文件路径（用于去静音净化代表语音切片）
+  vad_model_path: ""
+  # 高置信余弦相似度阈值（默认 0.72；正式上线前建议用阶段 0 标定脚本实测调整）
+  high_threshold: 0.72
+  # 中置信余弦相似度下限（默认 0.55；低于此值保留原 spk_X）
+  low_threshold: 0.55
+  # Top-1 与 Top-2 候选人最小余弦差值（默认 0.08）
+  margin: 0.08
+  # 单轨录音高置信命中本人时是否自动预绑定到规范「我」（不自动置 verified=1，随时可人工撤销）
+  auto_bind_self: true
+  # 每位说话人同一 model_id 下最多保留的已确认样本数（按质量分与时间淘汰）
+  max_samples_per_speaker: 20
+  # 单场会议批量提取声纹向量超时时间
+  timeout: "2m"
+
 pullsync:
   plaud:
     # 启用 Plaud V2 增量拉取同步（令牌通过 POST /api/v1/pullsync/plaud/token 安全导入）
