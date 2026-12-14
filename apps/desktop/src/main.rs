@@ -3,8 +3,8 @@
 use heard_desktop::i18n::{DesktopPrefs, LanguagePreference, Locale};
 use heard_desktop::model::{
     AppRuleMembership, ConnectionTestState, ConnectionTestTone, DEFAULT_END_GRACE_PLACEHOLDER,
-    DEFAULT_WHITELIST_HOLD_PLACEHOLDER, ProbeContext, QuickStartDraft, SettingsDraft,
-    SettingsFormState, StatusTone, TokenEditAction, TrayPresentation,
+    DEFAULT_WHITELIST_HOLD_PLACEHOLDER, OnboardingChecklistState, ProbeContext, QuickStartDraft,
+    SettingsDraft, SettingsFormState, StatusTone, TokenEditAction, TrayPresentation,
     active_audio_app_rule_membership, app_rule_membership, blocked_meeting_app_names,
     count_matching_installed_apps, effective_server_url_for_ui, exclusion_added_feedback,
     filter_active_audio_apps, filter_builtin_blacklist_entries, filter_builtin_meeting_apps,
@@ -1611,25 +1611,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         let apply_lang_en = apply_lang_settings.clone();
                         let g_stop_btn = Arc::clone(&g_settings);
 
-                        let server_done = move || {
-                            let st = status_sig.get();
-                            st.server_configured
-                                && (form_sig.with(|f| f.baseline.disk_auth_token_configured)
-                                    || st.auth_token_override_active)
-                        };
-                        let mic_done = move || {
-                            status_sig
-                                .get()
-                                .macos_tcc
-                                .map(|t| t.microphone_authorized)
-                                .unwrap_or(true)
-                        };
-                        let mic_denied = move || {
-                            status_sig.get().macos_tcc.is_some_and(|t| {
-                                !t.microphone_authorized && t.microphone_status != "Not Determined"
-                            })
-                        };
-                        let auto_done = move || status_sig.get().auto_detect;
+                        let onboarding_state =
+                            move || OnboardingChecklistState::from_status(&status_sig.get());
+                        let server_done = move || onboarding_state().server_done;
+                        let mic_done = move || onboarding_state().mic_done;
+                        let mic_denied = move || onboarding_state().mic_denied;
+                        let auto_done = move || onboarding_state().auto_done;
 
                         let set_auto_detect_now = {
                             let g_ad = Arc::clone(&g_settings);
@@ -2001,7 +1988,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             },
                         ))
                         .child(when(
-                            move || !(server_done() && mic_done() && auto_done()),
+                            move || !onboarding_state().is_complete(),
                             move || {
                                 let req_setup = request_mic_setup.clone();
                                 let auto_setup = set_auto_setup.clone();

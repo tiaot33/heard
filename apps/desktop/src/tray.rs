@@ -639,6 +639,7 @@ mod tests {
         let mut snap = base_status();
         snap.server_configured = true;
         snap.server_url = Some("https://heard.example.com".to_owned());
+        snap.auth_token_configured = true;
         snap.outbox_failed = 2;
         push_status(&mut core, &snap);
         let updated = extract_set_tray_menus(core.commit());
@@ -863,5 +864,71 @@ mod tests {
         let popup_items = popups.last().expect("Windows live popup emitted");
         assert!(popup_items.iter().any(|(l, _, _)| l == "停止录音"));
         assert!(popup_items.iter().any(|(l, _, _)| l == "退出 Heard"));
+    }
+
+    #[test]
+    fn macos_tray_setup_prompt_tracks_auth_token_configured_without_url_change() {
+        let stop_called = Arc::new(AtomicBool::new(false));
+        let quit_called = Arc::new(AtomicBool::new(false));
+        let saw_recording = Arc::new(AtomicBool::new(false));
+        let web_console_called = Arc::new(AtomicBool::new(false));
+        TEST_HOOKS.with(|s| {
+            *s.borrow_mut() = Some(TestHooks {
+                stop_called: Arc::clone(&stop_called),
+                quit_called: Arc::clone(&quit_called),
+                saw_recording: Arc::clone(&saw_recording),
+                web_console_called: Arc::clone(&web_console_called),
+            })
+        });
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(800.0), Points(600.0)));
+        core.set_environment(Environment {
+            os: Os::MacOs,
+            ..Default::default()
+        });
+        core.mount_root(&Root::of::<TrayTestRoot>());
+        let _ = core.commit();
+
+        let mut snap = base_status();
+        snap.server_configured = true;
+        snap.server_url = Some("https://heard.example.com".to_owned());
+        snap.auth_token_configured = false;
+        push_status(&mut core, &snap);
+        let url_only_trays = extract_set_tray_menus(core.commit());
+        let (_, url_only_items) = url_only_trays
+            .last()
+            .expect("tray rebuilt on server_url change");
+        assert!(
+            url_only_items
+                .iter()
+                .any(|(l, _, enabled)| l.starts_with("⚠ Not connected") && *enabled),
+            "setup prompt must stay visible when server_url is set without auth_token"
+        );
+
+        snap.auth_token_configured = true;
+        push_status(&mut core, &snap);
+        let ready_trays = extract_set_tray_menus(core.commit());
+        let (_, ready_items) = ready_trays
+            .last()
+            .expect("tray must rebuild when auth_token_configured becomes true");
+        assert!(
+            !ready_items
+                .iter()
+                .any(|(l, _, _)| l.starts_with("⚠ Not connected")),
+            "setup prompt must disappear once both server_url and auth_token are configured"
+        );
+
+        snap.auth_token_configured = false;
+        push_status(&mut core, &snap);
+        let cleared_trays = extract_set_tray_menus(core.commit());
+        let (_, cleared_items) = cleared_trays
+            .last()
+            .expect("tray must rebuild when auth_token_configured is cleared externally");
+        assert!(
+            cleared_items
+                .iter()
+                .any(|(l, _, enabled)| l.starts_with("⚠ Not connected") && *enabled),
+            "setup prompt must reappear when auth_token is cleared while server_url stays set"
+        );
     }
 }
