@@ -14,7 +14,7 @@
    - **通用会话分类与短片段/噪声治理**：支持 `meeting`、`conversation`、`voice_note`、`media_or_noise` 四类会话；不超过 `pipeline.short_episode_max_duration`（默认 `60s`）的短片段走轻量化路径，媒体外放与环境杂音默认折叠（可按需展开）。
    - **双轨拆声道与个人热词表 ASR 引导**：`ffmpeg` 左右声道拆分（兼容 WAV 与双轨 Ogg Opus）；通过 MCP 工具（`manage_hotwords`）或 HTTP API（`GET|POST|DELETE /api/v1/hotwords`）维护人名/专有名词热词，自动透传 OpenAI `prompt` 与 Deepgram `keyterm`。
    - **可选 LLM 稀疏词级 Patch 错字校对**：开启 `HEARD_CORRECTION_ENABLED=true` 后，按窗口仅输出词级替换补丁并校验原句匹配，写入 `corrected_text`（永不修改原始 `text`），由 FTS5、切块与摘要消费。
-   - **语义切块与统计摘要**：语义切块与 Embedding、说话人统计、LLM 摘要与待审草稿生成（注：跨场说话人声纹识别不在服务端范围内，留待可选的 `apps/local-infer` 扩展）。
+   - **语义切块与统计摘要**：语义切块与 Embedding、说话人统计、LLM 摘要与待审草稿生成（注：服务端自闭环跨场声纹识别已规划在 `apps/server` 落地，暂未实现，详见 [docs/local-infer-architecture.md](../../docs/local-infer-architecture.md)）。
 3. **存储与混合检索 (`db` / `search` / `service`)**：纯 Go SQLite（`modernc.org/sqlite`，零 CGO）+ FTS5 中文全文检索 + 进程内余弦语义检索；支持单日时间轴查询、绝对壁钟时间戳（RFC 3339）、按 `kind` 筛选与噪声折叠。
 4. **Streamable HTTP MCP 与极薄 Web 管理台 (`mcp` / `httpapi` / `web`)**：
    - **Streamable HTTP MCP**（`POST /mcp`，Bearer Token 鉴权）：保持 7 个核心工具，支持单日时间轴浏览（`date` / `timezone` / `order`）、`kind` 过滤、噪声折叠（`include_noise` / `hidden_noise_count`）与绝对壁钟时间戳，契约见 [contracts/mcp-tools.md](../../contracts/mcp-tools.md)
@@ -42,7 +42,7 @@
   - `ffmpeg`：仅使用 `ffmpeg` 静音检测。
   - `disabled`：关闭自动切分，整段音频作为单个会话处理。
 - **内部静音裁剪与零磁盘复制**：片段内部超过 `vad.trim_silence_gap`（默认 `20s`）的连续静音会在送云端 ASR 前裁剪，转写返回时间戳按映射表精确还原为原始长录音中的偏移与绝对壁钟时间；原始音频仅在归档目录保存一份，不因切分在磁盘生成重复音频副本。
-- **短片段与噪声处理**：不超过 `pipeline.short_episode_max_duration`（默认 `60s`）的片段走轻量处理路径；媒体外放与环境噪声归类为 `media_or_noise` 并在默认检索/列表/统计中折叠。跨场说话人声纹识别仍超出服务端范围，留待可选 `apps/local-infer` 承接。
+- **短片段与噪声处理**：不超过 `pipeline.short_episode_max_duration`（默认 `60s`）的片段走轻量处理路径；媒体外放与环境噪声归类为 `media_or_noise` 并在默认检索/列表/统计中折叠。跨场说话人声纹识别将由 `apps/server` 通过同机轻量 ONNX Helper 自闭环补齐（暂未实现）。
 
 ### Silero VAD CLI 外部二进制契约
 
