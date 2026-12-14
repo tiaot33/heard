@@ -1,0 +1,99 @@
+name: Desktop CI
+
+on:
+  pull_request:
+    paths:
+      - "apps/desktop/**"
+      - "apps/recorder/**"
+      - ".github/workflows/desktop-ci.yml"
+      - ".github/workflows/desktop-release.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/desktop/**"
+      - "apps/recorder/**"
+      - ".github/workflows/desktop-ci.yml"
+      - ".github/workflows/desktop-release.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Runs 100% on ubuntu-latest (1x runner cost, zero macOS/Windows runner minutes).
+  # Covers recorder + desktop unit tests, clippy, Windows cross-target typecheck,
+  # script syntax checks, and dual-platform dependency license audit.
+  check:
+    name: Linux CI + Windows Cross-Check
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_MIN_STACK: "268435456"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux audio/TLS build headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev \
+            libssl-dev \
+            pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: x86_64-pc-windows-gnu
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            apps/recorder -> target
+            apps/desktop -> target
+
+      - name: Validate packaging and audit scripts
+        run: |
+          bash -n apps/desktop/scripts/package-macos.sh
+          python3 -m py_compile apps/desktop/scripts/check-licenses.py
+
+      - name: Audit macOS and Windows dependency licenses
+        run: python3 apps/desktop/scripts/check-licenses.py
+
+      - name: Clippy and test apps/recorder
+        run: |
+          cargo clippy \
+            --manifest-path apps/recorder/Cargo.toml \
+            --locked \
+            --all-targets \
+            -- -D warnings -W clippy::undocumented_unsafe_blocks
+          cargo test \
+            --manifest-path apps/recorder/Cargo.toml \
+            --locked
+
+      - name: Clippy and test apps/desktop library
+        run: |
+          cargo clippy \
+            --manifest-path apps/desktop/Cargo.toml \
+            --locked \
+            --lib \
+            -- -D warnings
+          cargo test \
+            --manifest-path apps/desktop/Cargo.toml \
+            --locked \
+            --lib
+
+      - name: Cross-check full Windows desktop target (x86_64-pc-windows-gnu)
+        run: |
+          cargo check \
+            --manifest-path apps/desktop/Cargo.toml \
+            --locked \
+            --target x86_64-pc-windows-gnu \
+            --all-targets

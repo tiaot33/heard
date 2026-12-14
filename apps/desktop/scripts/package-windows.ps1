@@ -1,9 +1,11 @@
 Param(
     [string]$OutputDir = "",
     [string]$Target = "x86_64-pc-windows-msvc",
+    [string]$Version = "",
     [string]$BinaryPath = "",
     [switch]$SkipBuild,
-    [switch]$Zip
+    [switch]$Zip,
+    [switch]$Installer
 )
 
 $ErrorActionPreference = "Stop"
@@ -33,6 +35,113 @@ switch ($Target) {
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $DesktopDir = (Resolve-Path -LiteralPath (Join-Path $ScriptDir "..")).Path
 $ManifestPath = Join-Path $DesktopDir "Cargo.toml"
+
+function Get-ManifestVersion {
+    param([string]$Path)
+    $inPackage = $false
+    foreach ($rawLine in Get-Content -LiteralPath $Path -Encoding UTF8) {
+        $line = $rawLine.Trim()
+        if ($line.StartsWith("[")) {
+            $inPackage = ($line -eq "[package]")
+            continue
+        }
+        if ($inPackage -and $line -match '^version\s*=\s*"([^"]+)"') {
+            return $Matches[1]
+        }
+    }
+    throw "Failed to extract package.version from $Path"
+}
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Version = Get-ManifestVersion -Path $ManifestPath
+}
+if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$') {
+    throw "Invalid version string '$Version' (expected SemVer like 0.2.0 or 0.2.0-rc.1)"
+}
+
+function Find-SignTool {
+    $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+
+    $kitRoot = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10\bin"
+    if (Test-Path -LiteralPath $kitRoot) {
+        $found = Get-ChildItem -Path $kitRoot -Filter "signtool.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+        if ($found) { return $found.FullName }
+    }
+    return $null
+}
+
+function Find-Iscc {
+    if (-not [string]::IsNullOrWhiteSpace($env:ISCC_PATH) -and (Test-Path -LiteralPath $env:ISCC_PATH)) {
+        return $env:ISCC_PATH
+    }
+    $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+
+    foreach ($candidate in @(
+        (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
+        (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe")
+    )) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
+$SigningMode = "unsigned"
+function Invoke-OptionalCodeSign {
+    param([string]$FilePath)
+
+    if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_SCRIPT)) {
+        Write-Host "Signing $FilePath via WINDOWS_SIGN_SCRIPT..."
+        & $env:WINDOWS_SIGN_SCRIPT -FilePath $FilePath
+        if ($LASTEXITCODE -ne 0) {
+            throw "WINDOWS_SIGN_SCRIPT failed for $FilePath with exit code $LASTEXITCODE"
+        }
+        $script:SigningMode = "custom-script"
+        return
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_PATH)) {
+        if (-not (Test-Path -LiteralPath $env:WINDOWS_CERT_PFX_PATH -PathType Leaf)) {
+            throw "WINDOWS_CERT_PFX_PATH not found: $env:WINDOWS_CERT_PFX_PATH"
+        }
+        $signTool = Find-SignTool
+        if (-not $signTool) {
+            throw "signtool.exe not found in PATH or Windows Kits"
+        }
+        $timestampUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_TIMESTAMP_URL)) {
+            "http://timestamp.digicert.com"
+        } else {
+            $env:WINDOWS_TIMESTAMP_URL
+        }
+        Write-Host "Signing $FilePath with signtool.exe..."
+        $signArgs = @(
+            "sign",
+            "/fd", "SHA256",
+            "/f", $env:WINDOWS_CERT_PFX_PATH,
+            "/tr", $timestampUrl,
+            "/td", "SHA256"
+        )
+        if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PASSWORD)) {
+            $signArgs += @("/p", $env:WINDOWS_CERT_PASSWORD)
+        }
+        $signArgs += $FilePath
+        & $signTool @signArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "signtool sign failed for $FilePath with exit code $LASTEXITCODE"
+        }
+        & $signTool verify /pa /v $FilePath | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "signtool verify failed for $FilePath with exit code $LASTEXITCODE"
+        }
+        $script:SigningMode = "pfx"
+    }
+}
 
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
     $OutputDir = Join-Path $DesktopDir "dist"
@@ -115,11 +224,13 @@ $StagingDir = Join-Path $ResolvedOutputDir (".staging-$BundleName-" + [System.Gu
 New-Item -ItemType Directory -Force -Path $StagingDir | Out-Null
 
 try {
-    Copy-Item -LiteralPath $ReleaseExe -Destination (Join-Path $StagingDir "heard-desktop.exe") -Force
+    $StagedExe = Join-Path $StagingDir "heard-desktop.exe"
+    Copy-Item -LiteralPath $ReleaseExe -Destination $StagedExe -Force
+    Invoke-OptionalCodeSign -FilePath $StagedExe
 
     $ReadmeContent = @"
-Heard Desktop (Windows $ArchTag)
-================================
+Heard Desktop $Version (Windows $ArchTag)
+=========================================
 
 Requirements:
 - Windows 10 22H2+ or Windows 11 ($ArchTag)
@@ -148,15 +259,54 @@ Audio Capture Notes:
 
 $ExeSize = (Get-Item -LiteralPath (Join-Path $BundleDir "heard-desktop.exe")).Length
 Write-Host "Packaged: $BundleDir"
+Write-Host "version=$Version"
+Write-Host "arch=$ArchTag"
+Write-Host "signing_mode=$SigningMode"
 Write-Host "source_binary=$ReleaseExe"
 Write-Host "binary_bytes=$ExeSize"
 
 if ($Zip) {
-    $ZipPath = Join-Path $ResolvedOutputDir "$BundleName.zip"
+    $ZipPath = Join-Path $ResolvedOutputDir "Heard-$Version-windows-$ArchTag-portable.zip"
     if (Test-Path -LiteralPath $ZipPath) {
         Remove-Item -LiteralPath $ZipPath -Force
     }
     Compress-Archive -LiteralPath $BundleDir -DestinationPath $ZipPath -Force
     $ZipSize = (Get-Item -LiteralPath $ZipPath).Length
     Write-Host "archive=$ZipPath ($ZipSize bytes)"
+}
+
+if ($Installer) {
+    $IsccPath = Find-Iscc
+    if (-not $IsccPath) {
+        throw "Inno Setup compiler (ISCC.exe) not found. Install Inno Setup 6 or set ISCC_PATH."
+    }
+    $IssPath = Join-Path $DesktopDir "windows\heard-installer.iss"
+    if (-not (Test-Path -LiteralPath $IssPath -PathType Leaf)) {
+        throw "Inno Setup script not found at $IssPath"
+    }
+    $SetupBaseName = "Heard-$Version-windows-$ArchTag-setup"
+    $SetupPath = Join-Path $ResolvedOutputDir "$SetupBaseName.exe"
+    if (Test-Path -LiteralPath $SetupPath) {
+        Remove-Item -LiteralPath $SetupPath -Force
+    }
+
+    Write-Host "Building per-user installer via Inno Setup ($IsccPath)..."
+    & $IsccPath `
+        "/Q" `
+        "/DAppVersion=$Version" `
+        "/DSourceDir=$BundleDir" `
+        "/DOutputDir=$ResolvedOutputDir" `
+        "/DOutputBaseFilename=$SetupBaseName" `
+        "/DArchTag=$ArchTag" `
+        $IssPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "ISCC.exe failed with exit code $LASTEXITCODE"
+    }
+    if (-not (Test-Path -LiteralPath $SetupPath -PathType Leaf)) {
+        throw "Expected installer not found at $SetupPath"
+    }
+
+    Invoke-OptionalCodeSign -FilePath $SetupPath
+    $SetupSize = (Get-Item -LiteralPath $SetupPath).Length
+    Write-Host "installer=$SetupPath ($SetupSize bytes)"
 }

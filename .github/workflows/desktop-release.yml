@@ -1,0 +1,521 @@
+name: Desktop Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version override for dry-run (default: apps/desktop/Cargo.toml version)"
+        required: false
+        type: string
+        default: ""
+      platforms:
+        description: "Platforms to build (avoid burning macOS minutes when testing Windows only)"
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - macos
+          - windows
+      publish_release:
+        description: "Publish a GitHub Release on workflow_dispatch (tag v* always publishes)"
+        required: true
+        type: boolean
+        default: false
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Verify Version & Licenses
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      run_macos: ${{ steps.meta.outputs.run_macos }}
+      run_windows: ${{ steps.meta.outputs.run_windows }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (for cargo metadata)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve release metadata and validate version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          manifest_path = "apps/desktop/Cargo.toml"
+          cargo_version = None
+          in_package = False
+          with open(manifest_path, "r", encoding="utf-8") as fh:
+              for raw in fh:
+                  line = raw.strip()
+                  if line.startswith("["):
+                      in_package = (line == "[package]")
+                      continue
+                  if in_package:
+                      m = re.match(r'^version\s*=\s*"([^"]+)"', line)
+                      if m:
+                          cargo_version = m.group(1)
+                          break
+          if not cargo_version:
+              sys.exit("Failed to read package.version from apps/desktop/Cargo.toml")
+
+          event = os.environ["EVENT_NAME"]
+          ref_name = os.environ["REF_NAME"]
+          semver_re = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
+
+          if event == "push":
+              if not ref_name.startswith("v"):
+                  sys.exit(f"Unexpected tag {ref_name!r}; expected vX.Y.Z")
+              version = ref_name[1:]
+              if not semver_re.match(version):
+                  sys.exit(f"Invalid SemVer in tag {ref_name!r}")
+              if version != cargo_version:
+                  sys.exit(
+                      f"Tag version ({version}) does not match apps/desktop/Cargo.toml ({cargo_version}). "
+                      "Bump apps/desktop/Cargo.toml before tagging."
+                  )
+              tag_name = ref_name
+              should_publish = "true"
+              run_macos = "true"
+              run_windows = "true"
+          else:
+              version = os.environ.get("INPUT_VERSION", "").strip() or cargo_version
+              if not semver_re.match(version):
+                  sys.exit(f"Invalid version input {version!r}")
+              tag_name = f"v{version}"
+              should_publish = "true" if os.environ.get("INPUT_PUBLISH") == "true" else "false"
+              if should_publish == "true" and version != cargo_version:
+                  sys.exit(
+                      f"Refusing to publish release when version ({version}) != Cargo.toml ({cargo_version})"
+                  )
+              platforms = os.environ.get("INPUT_PLATFORMS", "all")
+              run_macos = "true" if platforms in ("all", "macos") else "false"
+              run_windows = "true" if platforms in ("all", "windows") else "false"
+
+          is_prerelease = "true" if "-" in version else "false"
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+              fh.write(f"tag_name={tag_name}\n")
+              fh.write(f"is_prerelease={is_prerelease}\n")
+              fh.write(f"should_publish={should_publish}\n")
+              fh.write(f"run_macos={run_macos}\n")
+              fh.write(f"run_windows={run_windows}\n")
+
+          print(
+              f"Resolved version={version} tag={tag_name} prerelease={is_prerelease} "
+              f"publish={should_publish} macos={run_macos} windows={run_windows}"
+          )
+          PY
+
+      - name: Audit macOS and Windows dependency licenses
+        run: python3 apps/desktop/scripts/check-licenses.py
+
+  # macOS runner is ONLY invoked during actual releases (never in daily CI).
+  # Targets Apple Silicon (aarch64-apple-darwin) only and skips duplicate debug builds
+  # to minimize macOS runner minutes.
+  build-macos:
+    name: Build macOS (Apple Silicon)
+    needs: prepare
+    if: needs.prepare.outputs.run_macos == 'true'
+    runs-on: macos-15
+    env:
+      CARGO_TERM_COLOR: always
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop -> target"
+
+      - name: Configure optional Developer ID signing & Apple Notarization
+        id: sign-setup
+        env:
+          REQUIRE_MACOS_SIGNING: ${{ vars.REQUIRE_MACOS_SIGNING }}
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          SIGNING_MODE="adhoc"
+          NOTARIZE="false"
+
+          if [[ -n "$APPLE_CERTIFICATE_P12_BASE64" || -n "$APPLE_SIGNING_IDENTITY" ]]; then
+            if [[ -z "$APPLE_CERTIFICATE_P12_BASE64" || -z "$APPLE_CERTIFICATE_PASSWORD" || -z "$APPLE_SIGNING_IDENTITY" ]]; then
+              echo "Incomplete Apple signing secrets: APPLE_CERTIFICATE_P12_BASE64, APPLE_CERTIFICATE_PASSWORD, and APPLE_SIGNING_IDENTITY must all be set." >&2
+              exit 1
+            fi
+
+            KEYCHAIN_PATH="$RUNNER_TEMP/heard-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 24)"
+            CERT_PATH="$RUNNER_TEMP/apple-cert.p12"
+
+            printf '%s' "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" \
+              -P "$APPLE_CERTIFICATE_PASSWORD" \
+              -A -t cert -f pkcs12 \
+              -k "$KEYCHAIN_PATH"
+            security set-key-partition-list \
+              -S apple-tool:,apple:,codesign: \
+              -s -k "$KEYCHAIN_PASS" \
+              "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+            echo "CODESIGN_IDENTITY=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
+            echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+            SIGNING_MODE="developer-id"
+
+            if [[ -n "$APPLE_API_KEY_P8_BASE64" || -n "$APPLE_API_KEY_ID" || -n "$APPLE_API_ISSUER_ID" ]]; then
+              if [[ -z "$APPLE_API_KEY_P8_BASE64" || -z "$APPLE_API_KEY_ID" || -z "$APPLE_API_ISSUER_ID" ]]; then
+                echo "Incomplete Apple Notarization secrets: APPLE_API_KEY_P8_BASE64, APPLE_API_KEY_ID, and APPLE_API_ISSUER_ID must all be set." >&2
+                exit 1
+              fi
+              API_KEY_PATH="$RUNNER_TEMP/apple-api-key.p8"
+              printf '%s' "$APPLE_API_KEY_P8_BASE64" | base64 --decode > "$API_KEY_PATH"
+              chmod 600 "$API_KEY_PATH"
+              echo "APPLE_API_KEY_PATH=$API_KEY_PATH" >> "$GITHUB_ENV"
+              echo "APPLE_API_KEY_ID=$APPLE_API_KEY_ID" >> "$GITHUB_ENV"
+              echo "APPLE_API_ISSUER_ID=$APPLE_API_ISSUER_ID" >> "$GITHUB_ENV"
+              NOTARIZE="true"
+            fi
+          elif [[ "$REQUIRE_MACOS_SIGNING" == "true" ]]; then
+            echo "REQUIRE_MACOS_SIGNING is true, but Apple Developer ID secrets are not configured." >&2
+            exit 1
+          else
+            echo "Apple Developer ID secrets not configured; falling back to ad-hoc signing."
+          fi
+
+          echo "signing_mode=$SIGNING_MODE" >> "$GITHUB_OUTPUT"
+          echo "notarized=$NOTARIZE" >> "$GITHUB_OUTPUT"
+
+      - name: Build, sign, and package Heard.app + DMG
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ "${{ steps.sign-setup.outputs.notarized }}" == "true" ]]; then
+            EXTRA_ARGS+=(--notarize)
+          fi
+
+          ./apps/desktop/scripts/package-macos.sh \
+            --version "$VERSION" \
+            --target aarch64-apple-darwin \
+            --output-dir "$RUNNER_TEMP/dist-macos" \
+            --dmg \
+            "${EXTRA_ARGS[@]}"
+
+          cat > "$RUNNER_TEMP/dist-macos/macos-status.json" <<JSON
+          {
+            "platform": "macos-arm64",
+            "signing_mode": "${{ steps.sign-setup.outputs.signing_mode }}",
+            "notarized": ${{ steps.sign-setup.outputs.notarized }}
+          }
+          JSON
+
+      - name: Clean up temporary Apple signing credentials
+        if: always()
+        run: |
+          if [[ -n "${KEYCHAIN_PATH:-}" && -f "${KEYCHAIN_PATH:-}" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+          rm -f "$RUNNER_TEMP/apple-cert.p12" "$RUNNER_TEMP/apple-api-key.p8"
+
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos-arm64
+          path: |
+            ${{ runner.temp }}/dist-macos/Heard-${{ needs.prepare.outputs.version }}-macos-arm64.dmg
+            ${{ runner.temp }}/dist-macos/macos-status.json
+          if-no-files-found: error
+          retention-days: 7
+
+  build-windows:
+    name: Build Windows (x64 Installer + Portable)
+    needs: prepare
+    if: needs.prepare.outputs.run_windows == 'true'
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_MIN_STACK: "268435456"
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop -> target"
+
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          $candidates = @(
+            (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
+            (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe")
+          )
+          $found = if ($iscc) { $iscc.Source } else { $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1 }
+          if (-not $found) {
+            Write-Host "ISCC.exe not preinstalled; installing Inno Setup via Chocolatey..."
+            choco install innosetup -y --no-progress
+            $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $found) {
+            throw "Failed to locate ISCC.exe after installation"
+          }
+          Write-Host "Using ISCC: $found"
+          "ISCC_PATH=$found" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Configure optional Windows code signing
+        id: sign-setup
+        shell: pwsh
+        env:
+          REQUIRE_WINDOWS_SIGNING: ${{ vars.REQUIRE_WINDOWS_SIGNING }}
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          $signingMode = "unsigned"
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64)) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "windows-cert.pfx"
+            [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            "WINDOWS_CERT_PFX_PATH=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_TIMESTAMP_URL)) {
+              "WINDOWS_TIMESTAMP_URL=$env:WINDOWS_TIMESTAMP_URL" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+            $signingMode = "pfx"
+          } elseif ($env:REQUIRE_WINDOWS_SIGNING -eq "true") {
+            throw "REQUIRE_WINDOWS_SIGNING is true, but WINDOWS_CERT_PFX_BASE64 is not configured."
+          } else {
+            Write-Host "Windows code signing secrets not configured; producing unsigned installer and zip."
+          }
+          "signing_mode=$signingMode" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Build, sign, and package Windows installer + portable zip
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP "dist-windows"
+          .\apps\desktop\scripts\package-windows.ps1 `
+            -Version $env:VERSION `
+            -Target x86_64-pc-windows-msvc `
+            -OutputDir $outDir `
+            -Zip `
+            -Installer
+
+          @{
+            platform = "windows-x64"
+            signing_mode = "${{ steps.sign-setup.outputs.signing_mode }}"
+          } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $outDir "windows-status.json") -Encoding UTF8
+
+      - name: Clean up temporary Windows signing certificate
+        if: always()
+        shell: pwsh
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP "windows-cert.pfx"
+          if (Test-Path -LiteralPath $pfxPath) {
+            Remove-Item -LiteralPath $pfxPath -Force
+          }
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows-x64
+          path: |
+            ${{ runner.temp }}/dist-windows/Heard-${{ needs.prepare.outputs.version }}-windows-x64-setup.exe
+            ${{ runner.temp }}/dist-windows/Heard-${{ needs.prepare.outputs.version }}-windows-x64-portable.zip
+            ${{ runner.temp }}/dist-windows/windows-status.json
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Generate Checksums & Publish Release
+    needs: [prepare, build-macos, build-windows]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') &&
+      (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+      IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+      SHOULD_PUBLISH: ${{ needs.prepare.outputs.should_publish }}
+    steps:
+      - name: Download platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded-artifacts
+
+      - name: Assemble release assets and SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets meta
+          find downloaded-artifacts -type f \( -name "*.dmg" -o -name "*.exe" -o -name "*.zip" \) -exec cp {} release-assets/ \;
+          find downloaded-artifacts -type f -name "*-status.json" -exec cp {} meta/ \;
+
+          (
+            cd release-assets
+            sha256sum Heard-* > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: heard-desktop-${{ needs.prepare.outputs.version }}-bundle
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Build Release Notes
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG_NAME"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          assets_dir = pathlib.Path("release-assets")
+          meta_dir = pathlib.Path("meta")
+
+          files = sorted(p.name for p in assets_dir.iterdir() if p.is_file() and p.name != "SHA256SUMS.txt")
+          macos_status = json.loads((meta_dir / "macos-status.json").read_text()) if (meta_dir / "macos-status.json").exists() else None
+          win_status = json.loads((meta_dir / "windows-status.json").read_text()) if (meta_dir / "windows-status.json").exists() else None
+
+          lines = [
+              f"## Heard v{version}",
+              "",
+              "### 下载与安装",
+              "",
+          ]
+
+          for name in files:
+              if name.endswith(".dmg"):
+                  lines.append(f"- **macOS (Apple Silicon, macOS 14.4+)**: `{name}` — 双击挂载后将 `Heard.app` 拖入 `Applications`。")
+              elif name.endswith("-setup.exe"):
+                  lines.append(f"- **Windows (x64, Win10 22H2+ / Win11 推荐安装版)**: `{name}` — 用户级安装器（安装到 `%LOCALAPPDATA%\\Programs\\Heard`，免管理员权限 / 无 UAC）。")
+              elif name.endswith("-portable.zip"):
+                  lines.append(f"- **Windows (x64 绿色便携版)**: `{name}` — 解压后直接双击 `heard-desktop.exe`。")
+
+          lines.append("- **校验文件**: `SHA256SUMS.txt`")
+          lines.append("")
+          lines.append("### 签名与系统权限状态")
+          lines.append("")
+
+          if macos_status:
+              if macos_status.get("notarized"):
+                  lines.append("- **macOS**: Developer ID 签名 + Hardened Runtime + Apple Notarized（可直接打开，升级保留 TCC 麦克风/系统音频权限）。")
+              elif macos_status.get("signing_mode") == "developer-id":
+                  lines.append("- **macOS**: Developer ID 签名（未公证）。")
+              else:
+                  lines.append(
+                      "- **macOS（未配置 Apple Developer ID，当前为本地 ad-hoc 签名）**: "
+                      "首次下载后如遇系统拦截，请在终端执行 `xattr -dr com.apple.quarantine /Applications/Heard.app` 后再打开；"
+                      "每次升级版本后需在「系统设置 → 隐私与安全性」重新授予麦克风与系统音频录制权限。"
+                  )
+
+          if win_status:
+              if win_status.get("signing_mode") != "unsigned":
+                  lines.append(f"- **Windows**: 已执行代码签名（模式：`{win_status['signing_mode']}`）。")
+              else:
+                  lines.append(
+                      "- **Windows（未配置代码签名证书，当前为未签名产物）**: "
+                      "首次运行可能触发 Windows SmartScreen 提示，点击「更多信息 → 仍要运行」即可；"
+                      "若在启用 `LetAppsAccessMicrophone_ForceDenyUnsigned` 策略的企业设备使用，需要配置正式代码签名。"
+                  )
+
+          if os.environ.get("SHOULD_PUBLISH") == "true":
+              try:
+                  res = subprocess.run(
+                      [
+                          "gh", "api",
+                          f"repos/{repo}/releases/generate-notes",
+                          "-f", f"tag_name={tag}",
+                          "-f", f"target_commitish={os.environ['GITHUB_SHA']}",
+                      ],
+                      check=True,
+                      capture_output=True,
+                      text=True,
+                  )
+                  gen_body = json.loads(res.stdout).get("body", "").strip()
+                  if gen_body:
+                      lines.extend(["", "---", "", gen_body])
+              except Exception as exc:
+                  print(f"Skipping auto-generated release notes: {exc}")
+
+          pathlib.Path("RELEASE_NOTES.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print(pathlib.Path("RELEASE_NOTES.md").read_text(encoding="utf-8"))
+          PY
+
+      - name: Publish GitHub Release
+        if: needs.prepare.outputs.should_publish == 'true'
+        run: |
+          set -euo pipefail
+          EXTRA_FLAGS=()
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "Release $TAG_NAME already exists; uploading assets with --clobber and updating notes..."
+            gh release upload "$TAG_NAME" release-assets/* --clobber
+            gh release edit "$TAG_NAME" \
+              --title "Heard v${VERSION}" \
+              --notes-file RELEASE_NOTES.md \
+              "${EXTRA_FLAGS[@]}"
+          else
+            gh release create "$TAG_NAME" \
+              release-assets/* \
+              --target "$GITHUB_SHA" \
+              --title "Heard v${VERSION}" \
+              --notes-file RELEASE_NOTES.md \
+              "${EXTRA_FLAGS[@]}"
+          fi
