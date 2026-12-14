@@ -359,3 +359,54 @@ func TestRunConfigFlagErrorAndServeSubcommandAndPermissionsWarning(t *testing.T)
 		t.Fatalf("expected no warning for 0600 config, got:\n%s", logBuf.String())
 	}
 }
+
+func TestBuildPipelineWorkerStartsWhenASRDisabledAndVoiceprintEnabled(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	modelPath := filepath.Join(dataDir, "campplus.onnx")
+	if err := os.WriteFile(modelPath, []byte("onnx"), 0o600); err != nil {
+		t.Fatalf("write model: %v", err)
+	}
+
+	cfg, err := config.Load([]string{}, func(k string) string {
+		switch k {
+		case "HEARD_AUTH_TOKEN":
+			return "tok"
+		case "HEARD_DATA_DIR":
+			return dataDir
+		case "HEARD_ASR_PROVIDER":
+			return "disabled"
+		case "HEARD_VAD_MODE":
+			return "disabled"
+		case "HEARD_VOICEPRINT_ENABLED":
+			return "true"
+		case "HEARD_VOICEPRINT_MODE":
+			return "cli"
+		case "HEARD_VOICEPRINT_BIN":
+			return "/bin/true"
+		case "HEARD_VOICEPRINT_MODEL_ID":
+			return "campplus-v1"
+		case "HEARD_VOICEPRINT_MODEL_PATH":
+			return modelPath
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	w, err := buildPipelineWorker(cfg, store, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("buildPipelineWorker: %v", err)
+	}
+	if w == nil {
+		t.Fatal("expected non-nil worker when ASR is disabled and voiceprint is enabled")
+	}
+}

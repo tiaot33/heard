@@ -14,6 +14,7 @@ import (
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/stats"
+	"github.com/tiaot33/heard/apps/server/internal/voiceprint"
 )
 
 var errUnsafeArchivePath = errors.New("unsafe archive path")
@@ -128,6 +129,7 @@ func (s *Service) UpdateSession(ctx context.Context, sessionID string, in Update
 				SELECT EXISTS(
 					SELECT 1 FROM jobs
 					WHERE session_id = ?
+					  AND job_type != 'voiceprint'
 					  AND status IN ('queued', 'processing')
 				)
 			`, sessionID).Scan(&hasActiveJob); err != nil {
@@ -154,6 +156,20 @@ func (s *Service) UpdateSession(ctx context.Context, sessionID string, in Update
 				return fmt.Errorf("reconcile duplicates after kind update for %s: %w", sessionID, err)
 			}
 		}
+		if clearsDuplicate && s.voiceprintEnabled() {
+			var (
+				sessStatus     string
+				sessKind       string
+				primaryAssetID sql.NullString
+			)
+			if err := tx.QueryRowContext(ctx, `SELECT status, kind, primary_asset_id FROM sessions WHERE id = ?`, sessionID).Scan(&sessStatus, &sessKind, &primaryAssetID); err == nil {
+				if sessStatus == "done" && sessKind != db.SessionKindMediaOrNoise {
+					if _, _, err := db.EnqueueVoiceprintJobTx(ctx, tx, sessionID, primaryAssetID.String, "queued", nowStr); err != nil {
+						return fmt.Errorf("enqueue voiceprint job after undeduplicate for %s: %w", sessionID, err)
+					}
+				}
+			}
+		}
 		return nil
 	}); err != nil {
 		return SessionOverview{}, err
@@ -163,16 +179,26 @@ func (s *Service) UpdateSession(ctx context.Context, sessionID string, in Update
 }
 
 type RenameSpeakerOutput struct {
-	SessionID    string `json:"session_id"`
-	SpeakerLabel string `json:"speaker_label"`
-	SpeakerID    string `json:"speaker_id"`
-	DisplayName  string `json:"display_name"`
+	SessionID                string  `json:"session_id"`
+	SpeakerLabel             string  `json:"speaker_label"`
+	SpeakerID                string  `json:"speaker_id,omitempty"`
+	DisplayName              string  `json:"display_name"`
+	IsSelf                   bool    `json:"is_self,omitzero"`
+	ResolutionSource         string  `json:"resolution_source,omitempty"`
+	Confidence               float64 `json:"confidence,omitzero"`
+	ConfirmedAt              string  `json:"confirmed_at,omitempty"`
+	RetroactiveDraftsCreated int     `json:"retroactive_drafts_created,omitzero"`
 }
 
 func (s *Service) RenameSessionSpeaker(ctx context.Context, sessionID, speakerLabel, displayName string) (RenameSpeakerOutput, error) {
+	return s.AssignSessionSpeaker(ctx, sessionID, speakerLabel, AssignSpeakerInput{DisplayName: displayName})
+}
+
+func (s *Service) AssignSessionSpeaker(ctx context.Context, sessionID, speakerLabel string, in AssignSpeakerInput) (RenameSpeakerOutput, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	speakerLabel = strings.TrimSpace(speakerLabel)
-	displayName = strings.TrimSpace(displayName)
+	displayName := strings.TrimSpace(in.DisplayName)
+	speakerIDIn := strings.TrimSpace(in.SpeakerID)
 
 	if sessionID == "" {
 		return RenameSpeakerOutput{}, validationErrorf("session_id is required")
@@ -183,8 +209,8 @@ func (s *Service) RenameSessionSpeaker(ctx context.Context, sessionID, speakerLa
 	if speakerLabel == stats.SelfSpeakerLabel {
 		return RenameSpeakerOutput{}, validationErrorf("cannot rename self speaker label %q", stats.SelfSpeakerLabel)
 	}
-	if displayName == "" {
-		return RenameSpeakerOutput{}, validationErrorf("display_name is required")
+	if !in.Unbind && !in.MarkSelf && speakerIDIn == "" && displayName == "" {
+		return RenameSpeakerOutput{}, validationErrorf("display_name, speaker_id, mark_self, or unbind is required")
 	}
 
 	nowStr := db.FormatTimestamp(s.now())
@@ -207,34 +233,126 @@ func (s *Service) RenameSessionSpeaker(ctx context.Context, sessionID, speakerLa
 			return fmt.Errorf("speaker_label %q in session %q: %w", speakerLabel, sessionID, ErrNotFound)
 		}
 
-		speakerID, err := upsertSpeakerTx(ctx, tx, displayName, nowStr)
-		if err != nil {
-			return err
+		if in.Unbind {
+			if inSessionSpeakers {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE session_speakers
+					SET speaker_id = NULL, display_name = '',
+					    resolution_source = 'dismissed', confidence = 0, confirmed_at = '', updated_at = ?
+					WHERE session_id = ? AND speaker_label = ?
+				`, nowStr, sessionID, speakerLabel); err != nil {
+					return fmt.Errorf("unbind session speaker: %w", err)
+				}
+			} else {
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO session_speakers (
+						session_id, speaker_label, speaker_id, display_name,
+						talk_duration_ms, turn_count, talk_ratio,
+						resolution_source, confidence, confirmed_at, updated_at
+					) VALUES (?, ?, NULL, '', 0, 0, 0, 'dismissed', 0, '', ?)
+				`, sessionID, speakerLabel, nowStr); err != nil {
+					return fmt.Errorf("record dismissed session speaker on unbind: %w", err)
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE speaker_embeddings
+				SET speaker_id = NULL, verified = 0
+				WHERE session_id = ? AND speaker_label = ?
+			`, sessionID, speakerLabel); err != nil {
+				return fmt.Errorf("demote speaker embeddings on unbind: %w", err)
+			}
+			out = RenameSpeakerOutput{
+				SessionID:    sessionID,
+				SpeakerLabel: speakerLabel,
+			}
+			return nil
 		}
+
+		var (
+			speakerID   string
+			finalName   string
+			finalIsSelf bool
+		)
+		switch {
+		case in.MarkSelf || (speakerIDIn == "" && displayName == stats.SelfDisplayName):
+			selfSpk, err := db.EnsureSelfSpeakerTx(ctx, tx, nowStr)
+			if err != nil {
+				return err
+			}
+			speakerID = selfSpk.ID
+			finalName = selfSpk.DisplayName
+			finalIsSelf = true
+		case speakerIDIn != "":
+			var (
+				spkName   string
+				isSelfInt int
+			)
+			if err := tx.QueryRowContext(ctx, `SELECT display_name, is_self FROM speakers WHERE id = ?`, speakerIDIn).Scan(&spkName, &isSelfInt); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return fmt.Errorf("speaker %q: %w", speakerIDIn, ErrNotFound)
+				}
+				return fmt.Errorf("lookup speaker %s: %w", speakerIDIn, err)
+			}
+			speakerID = speakerIDIn
+			finalName = spkName
+			finalIsSelf = isSelfInt != 0
+		default:
+			speakerID, err = upsertSpeakerTx(ctx, tx, displayName, nowStr)
+			if err != nil {
+				return err
+			}
+			finalName = displayName
+		}
+
 		if inSessionSpeakers {
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE session_speakers
-				SET speaker_id = ?, display_name = ?, updated_at = ?
+				SET speaker_id = ?, display_name = ?,
+				    resolution_source = 'manual', confidence = 1.0, confirmed_at = ?, updated_at = ?
 				WHERE session_id = ? AND speaker_label = ?
-			`, speakerID, displayName, nowStr, sessionID, speakerLabel); err != nil {
+			`, speakerID, finalName, nowStr, nowStr, sessionID, speakerLabel); err != nil {
 				return fmt.Errorf("update session speaker: %w", err)
 			}
 		} else {
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO session_speakers (
 					session_id, speaker_label, speaker_id, display_name,
-					talk_duration_ms, turn_count, talk_ratio, updated_at
-				) VALUES (?, ?, ?, ?, 0, 0, 0, ?)
-			`, sessionID, speakerLabel, speakerID, displayName, nowStr); err != nil {
+					talk_duration_ms, turn_count, talk_ratio,
+					resolution_source, confidence, confirmed_at, updated_at
+				) VALUES (?, ?, ?, ?, 0, 0, 0, 'manual', 1.0, ?, ?)
+			`, sessionID, speakerLabel, speakerID, finalName, nowStr, nowStr); err != nil {
 				return fmt.Errorf("insert session speaker: %w", err)
 			}
 		}
 
+		if err := db.DemoteConflictingSpeakerEmbeddingsTx(ctx, tx, sessionID, speakerLabel, speakerID); err != nil {
+			return err
+		}
+
+		var retroCreated int
+		if s.voiceprintEnabled() {
+			promotedModels, err := db.PromoteSpeakerEmbeddingTx(ctx, tx, sessionID, speakerLabel, speakerID, s.vp.ModelID, s.maxSamplesPerSpeaker())
+			if err != nil {
+				return err
+			}
+			if len(promotedModels) > 0 {
+				retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, s.vp.ModelID, s.vp.Thresholds, nowStr)
+				if err != nil {
+					return err
+				}
+			}
+		}
+
 		out = RenameSpeakerOutput{
-			SessionID:    sessionID,
-			SpeakerLabel: speakerLabel,
-			SpeakerID:    speakerID,
-			DisplayName:  displayName,
+			SessionID:                sessionID,
+			SpeakerLabel:             speakerLabel,
+			SpeakerID:                speakerID,
+			DisplayName:              finalName,
+			IsSelf:                   finalIsSelf,
+			ResolutionSource:         "manual",
+			Confidence:               1.0,
+			ConfirmedAt:              nowStr,
+			RetroactiveDraftsCreated: retroCreated,
 		}
 		return nil
 	})

@@ -1,0 +1,728 @@
+package service
+
+import (
+	"cmp"
+	"context"
+	"database/sql"
+	json "encoding/json/v2"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/tiaot33/heard/apps/server/internal/db"
+	"github.com/tiaot33/heard/apps/server/internal/voiceprint"
+)
+
+type VoiceprintConfig struct {
+	Enabled              bool
+	Mode                 string
+	ModelID              string
+	Extractor            voiceprint.Extractor
+	Thresholds           voiceprint.MatchThresholds
+	MaxSamplesPerSpeaker int
+}
+
+type Option func(*Service)
+
+func WithVoiceprint(cfg VoiceprintConfig) Option {
+	return func(s *Service) {
+		if cfg.MaxSamplesPerSpeaker <= 0 {
+			cfg.MaxSamplesPerSpeaker = voiceprint.DefaultMaxPerSpk
+		}
+		cfg.Mode = strings.ToLower(strings.TrimSpace(cfg.Mode))
+		if cfg.Mode == "" {
+			cfg.Mode = "disabled"
+		}
+		cfg.ModelID = strings.TrimSpace(cfg.ModelID)
+		s.vp = cfg
+	}
+}
+
+func (s *Service) voiceprintEnabled() bool {
+	return s.vp.Enabled && s.vp.ModelID != ""
+}
+
+func (s *Service) maxSamplesPerSpeaker() int {
+	if s.vp.MaxSamplesPerSpeaker > 0 {
+		return s.vp.MaxSamplesPerSpeaker
+	}
+	return voiceprint.DefaultMaxPerSpk
+}
+
+func populateDraftVoiceprintMeta(item *EditDraftItem) {
+	if item == nil || item.EditType != "rename_speaker" || strings.TrimSpace(item.PayloadJSON) == "" {
+		return
+	}
+	var p voiceprint.RenameSpeakerDraftPayload
+	if err := json.Unmarshal([]byte(item.PayloadJSON), &p); err != nil {
+		return
+	}
+	if p.Confidence > 0 || p.SpeechMs > 0 || p.Conflict || len(p.Candidates) > 0 || p.SampleStartMs > 0 || p.SampleEndMs > 0 || p.SpeakerID != "" || p.Attribution != "" || p.LLMHint != "" {
+		item.Voiceprint = &p
+	}
+}
+
+type AssignSpeakerInput struct {
+	DisplayName string
+	SpeakerID   string
+	MarkSelf    bool
+	Unbind      bool
+}
+
+type SpeakerDirectoryItem struct {
+	SpeakerID               string         `json:"speaker_id"`
+	DisplayName             string         `json:"display_name"`
+	IsSelf                  bool           `json:"is_self,omitzero"`
+	Notes                   string         `json:"notes"`
+	SessionCount            int            `json:"session_count"`
+	VerifiedEmbeddingCount  int            `json:"verified_embedding_count"`
+	EmbeddingsBySourceType  map[string]int `json:"embeddings_by_source_type"`
+	CreatedAt               string         `json:"created_at"`
+	UpdatedAt               string         `json:"updated_at"`
+}
+
+type UpdateSpeakerInput struct {
+	DisplayName *string
+	Notes       *string
+}
+
+type MergeSpeakersOutput struct {
+	TargetSpeakerID    string `json:"target_speaker_id"`
+	SourceSpeakerID    string `json:"source_speaker_id"`
+	DisplayName        string `json:"display_name"`
+	ReboundSessions    int    `json:"rebound_sessions"`
+	ReboundEmbeddings  int    `json:"rebound_embeddings"`
+}
+
+type SpeakerEmbeddingItem struct {
+	ID            string  `json:"id"`
+	SpeakerID     string  `json:"speaker_id"`
+	SessionID     string  `json:"session_id"`
+	SessionTitle  string  `json:"session_title"`
+	SpeakerLabel  string  `json:"speaker_label"`
+	SourceType    string  `json:"source_type"`
+	ModelID       string  `json:"model_id"`
+	SpeechMs      int64   `json:"speech_ms"`
+	QualityScore  float64 `json:"quality_score"`
+	Verified      bool    `json:"verified"`
+	SampleStartMs int64   `json:"sample_start_ms"`
+	SampleEndMs   int64   `json:"sample_end_ms"`
+	CreatedAt     string  `json:"created_at"`
+}
+
+type DeleteEmbeddingOutput struct {
+	EmbeddingID string `json:"embedding_id"`
+	Deleted     bool   `json:"deleted"`
+}
+
+type VoiceprintStatusOutput struct {
+	Enabled                 bool                    `json:"enabled"`
+	Mode                    string                  `json:"mode"`
+	ModelID                 string                  `json:"model_id,omitempty"`
+	Health                  voiceprint.HealthStatus `json:"health"`
+	VerifiedEmbeddings      int                     `json:"verified_embeddings"`
+	UnmatchedEmbeddings     int                     `json:"unmatched_embeddings"`
+	PendingBackfillSessions int                     `json:"pending_backfill_sessions"`
+	ActiveJobs              int                     `json:"active_jobs"`
+	FailedJobs              int                     `json:"failed_jobs"`
+}
+
+type VoiceprintBackfillOutput struct {
+	EnqueuedCount int    `json:"enqueued_count"`
+	SkippedCount  int    `json:"skipped_count"`
+	ModelID       string `json:"model_id"`
+}
+
+type BatchReviewDraftsInput struct {
+	DraftIDs []string
+	Action   string
+}
+
+type BatchReviewFailure struct {
+	DraftID string `json:"draft_id"`
+	Error   string `json:"error"`
+}
+
+type BatchReviewDraftsOutput struct {
+	Action                   string               `json:"action"`
+	Processed                int                  `json:"processed"`
+	Drafts                   []EditDraftItem      `json:"drafts"`
+	Failed                   []BatchReviewFailure `json:"failed,omitempty"`
+	RetroactiveDraftsCreated int                  `json:"retroactive_drafts_created,omitzero"`
+}
+
+func (s *Service) ListSpeakers(ctx context.Context) ([]SpeakerDirectoryItem, error) {
+	tx, err := s.store.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("begin list speakers read tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT spk.id, spk.display_name, spk.is_self, spk.notes, spk.created_at, spk.updated_at,
+		       (SELECT COUNT(DISTINCT ss.session_id) FROM session_speakers ss WHERE ss.speaker_id = spk.id) AS sess_count
+		FROM speakers spk
+		ORDER BY spk.is_self DESC, sess_count DESC, spk.display_name ASC, spk.id ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("query speakers directory: %w", err)
+	}
+	items := []SpeakerDirectoryItem{}
+	idxByID := make(map[string]int)
+	for rows.Next() {
+		var (
+			it        SpeakerDirectoryItem
+			isSelfInt int
+		)
+		if err := rows.Scan(
+			&it.SpeakerID, &it.DisplayName, &isSelfInt, &it.Notes, &it.CreatedAt, &it.UpdatedAt, &it.SessionCount,
+		); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("scan speaker directory row: %w", err)
+		}
+		it.IsSelf = isSelfInt != 0
+		it.EmbeddingsBySourceType = map[string]int{}
+		idxByID[it.SpeakerID] = len(items)
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, fmt.Errorf("iterate speaker directory: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close speaker directory: %w", err)
+	}
+
+	var (
+		embRows *sql.Rows
+		embErr  error
+	)
+	if s.vp.ModelID != "" {
+		embRows, embErr = tx.QueryContext(ctx, `
+			SELECT speaker_id, source_type, COUNT(*)
+			FROM speaker_embeddings
+			WHERE verified = 1 AND speaker_id IS NOT NULL AND model_id = ?
+			GROUP BY speaker_id, source_type
+		`, s.vp.ModelID)
+	} else {
+		embRows, embErr = tx.QueryContext(ctx, `
+			SELECT speaker_id, source_type, COUNT(*)
+			FROM speaker_embeddings
+			WHERE verified = 1 AND speaker_id IS NOT NULL
+			GROUP BY speaker_id, source_type
+		`)
+	}
+	if embErr != nil {
+		return nil, fmt.Errorf("query speaker embedding counts: %w", embErr)
+	}
+	defer embRows.Close()
+
+	for embRows.Next() {
+		var (
+			spkID, srcType string
+			cnt            int
+		)
+		if err := embRows.Scan(&spkID, &srcType, &cnt); err != nil {
+			return nil, fmt.Errorf("scan speaker embedding count: %w", err)
+		}
+		if idx, ok := idxByID[spkID]; ok {
+			items[idx].VerifiedEmbeddingCount += cnt
+			items[idx].EmbeddingsBySourceType[srcType] = cnt
+		}
+	}
+	if err := embRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate speaker embedding counts: %w", err)
+	}
+	return items, nil
+}
+
+func (s *Service) UpdateSpeaker(ctx context.Context, speakerID string, in UpdateSpeakerInput) (SpeakerDirectoryItem, error) {
+	speakerID = strings.TrimSpace(speakerID)
+	if speakerID == "" {
+		return SpeakerDirectoryItem{}, validationErrorf("speaker_id is required")
+	}
+	if in.DisplayName == nil && in.Notes == nil {
+		return SpeakerDirectoryItem{}, validationErrorf("at least one of display_name or notes is required")
+	}
+
+	var newName string
+	if in.DisplayName != nil {
+		newName = strings.TrimSpace(*in.DisplayName)
+		if newName == "" {
+			return SpeakerDirectoryItem{}, validationErrorf("display_name must not be empty")
+		}
+	}
+
+	nowStr := db.FormatTimestamp(s.now())
+	if err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		var (
+			curName string
+			curNote string
+		)
+		if err := tx.QueryRowContext(ctx, `SELECT display_name, notes FROM speakers WHERE id = ?`, speakerID).Scan(&curName, &curNote); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("speaker %q: %w", speakerID, ErrNotFound)
+			}
+			return fmt.Errorf("load speaker %s: %w", speakerID, err)
+		}
+		nameToSave := curName
+		if in.DisplayName != nil {
+			nameToSave = newName
+		}
+		notesToSave := curNote
+		if in.Notes != nil {
+			notesToSave = strings.TrimSpace(*in.Notes)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE speakers SET display_name = ?, notes = ?, updated_at = ? WHERE id = ?
+		`, nameToSave, notesToSave, nowStr, speakerID); err != nil {
+			return fmt.Errorf("update speaker %s: %w", speakerID, err)
+		}
+		if in.DisplayName != nil && nameToSave != curName {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE session_speakers
+				SET display_name = ?, updated_at = ?
+				WHERE speaker_id = ?
+			`, nameToSave, nowStr, speakerID); err != nil {
+				return fmt.Errorf("sync session_speakers display_name for speaker %s: %w", speakerID, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		return SpeakerDirectoryItem{}, err
+	}
+
+	items, err := s.ListSpeakers(ctx)
+	if err != nil {
+		return SpeakerDirectoryItem{}, err
+	}
+	for _, it := range items {
+		if it.SpeakerID == speakerID {
+			return it, nil
+		}
+	}
+	return SpeakerDirectoryItem{}, fmt.Errorf("speaker %q: %w", speakerID, ErrNotFound)
+}
+
+func (s *Service) MergeSpeakers(ctx context.Context, targetSpeakerID, sourceSpeakerID string) (MergeSpeakersOutput, error) {
+	targetSpeakerID = strings.TrimSpace(targetSpeakerID)
+	sourceSpeakerID = strings.TrimSpace(sourceSpeakerID)
+	if targetSpeakerID == "" || sourceSpeakerID == "" {
+		return MergeSpeakersOutput{}, validationErrorf("target_speaker_id and source_speaker_id are required")
+	}
+	if targetSpeakerID == sourceSpeakerID {
+		return MergeSpeakersOutput{}, validationErrorf("cannot merge a speaker into itself")
+	}
+
+	nowStr := db.FormatTimestamp(s.now())
+	var out MergeSpeakersOutput
+
+	if err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		var (
+			targetName   string
+			targetIsSelf int
+			sourceIsSelf int
+		)
+		if err := tx.QueryRowContext(ctx, `SELECT display_name, is_self FROM speakers WHERE id = ?`, targetSpeakerID).Scan(&targetName, &targetIsSelf); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("target speaker %q: %w", targetSpeakerID, ErrNotFound)
+			}
+			return fmt.Errorf("load target speaker %s: %w", targetSpeakerID, err)
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT is_self FROM speakers WHERE id = ?`, sourceSpeakerID).Scan(&sourceIsSelf); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("source speaker %q: %w", sourceSpeakerID, ErrNotFound)
+			}
+			return fmt.Errorf("load source speaker %s: %w", sourceSpeakerID, err)
+		}
+		if sourceIsSelf != 0 && targetIsSelf == 0 {
+			return validationErrorf("cannot merge canonical self speaker into a non-self speaker")
+		}
+
+		ssRes, err := tx.ExecContext(ctx, `
+			UPDATE session_speakers
+			SET speaker_id = ?, display_name = ?, updated_at = ?
+			WHERE speaker_id = ?
+		`, targetSpeakerID, targetName, nowStr, sourceSpeakerID)
+		if err != nil {
+			return fmt.Errorf("re-parent session_speakers: %w", err)
+		}
+		reboundSessions, _ := ssRes.RowsAffected()
+
+		modelRows, err := tx.QueryContext(ctx, `
+			SELECT DISTINCT model_id FROM speaker_embeddings WHERE speaker_id = ?
+		`, sourceSpeakerID)
+		if err != nil {
+			return fmt.Errorf("query source speaker embedding models: %w", err)
+		}
+		var affectedModels []string
+		for modelRows.Next() {
+			var mid string
+			if err := modelRows.Scan(&mid); err != nil {
+				_ = modelRows.Close()
+				return err
+			}
+			affectedModels = append(affectedModels, mid)
+		}
+		_ = modelRows.Close()
+
+		embRes, err := tx.ExecContext(ctx, `
+			UPDATE speaker_embeddings
+			SET speaker_id = ?
+			WHERE speaker_id = ?
+		`, targetSpeakerID, sourceSpeakerID)
+		if err != nil {
+			return fmt.Errorf("re-parent speaker_embeddings: %w", err)
+		}
+		reboundEmbs, _ := embRes.RowsAffected()
+
+		if _, err := tx.ExecContext(ctx, `DELETE FROM speakers WHERE id = ?`, sourceSpeakerID); err != nil {
+			return fmt.Errorf("delete merged source speaker %s: %w", sourceSpeakerID, err)
+		}
+
+		draftRows, err := tx.QueryContext(ctx, `
+			SELECT id, payload_json
+			FROM edit_drafts
+			WHERE edit_type = 'rename_speaker' AND status = 'pending_review'
+		`)
+		if err != nil {
+			return fmt.Errorf("query pending rename drafts for merged speaker %s: %w", sourceSpeakerID, err)
+		}
+		var staleDraftIDs []string
+		for draftRows.Next() {
+			var draftID, payloadJSON string
+			if err := draftRows.Scan(&draftID, &payloadJSON); err != nil {
+				_ = draftRows.Close()
+				return fmt.Errorf("scan pending rename draft during merge: %w", err)
+			}
+			var p voiceprint.RenameSpeakerDraftPayload
+			if err := json.Unmarshal([]byte(payloadJSON), &p); err == nil && strings.TrimSpace(p.SpeakerID) == sourceSpeakerID {
+				staleDraftIDs = append(staleDraftIDs, draftID)
+			}
+		}
+		if err := draftRows.Err(); err != nil {
+			_ = draftRows.Close()
+			return fmt.Errorf("iterate pending rename drafts during merge: %w", err)
+		}
+		if err := draftRows.Close(); err != nil {
+			return fmt.Errorf("close pending rename drafts during merge: %w", err)
+		}
+		for _, did := range staleDraftIDs {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM edit_drafts WHERE id = ?`, did); err != nil {
+				return fmt.Errorf("delete stale draft %s after speaker merge: %w", did, err)
+			}
+		}
+
+		for _, mid := range affectedModels {
+			if err := db.PruneSpeakerEmbeddingsTx(ctx, tx, targetSpeakerID, mid, s.maxSamplesPerSpeaker(), ""); err != nil {
+				return err
+			}
+		}
+
+		out = MergeSpeakersOutput{
+			TargetSpeakerID:   targetSpeakerID,
+			SourceSpeakerID:   sourceSpeakerID,
+			DisplayName:       targetName,
+			ReboundSessions:   int(reboundSessions),
+			ReboundEmbeddings: int(reboundEmbs),
+		}
+		return nil
+	}); err != nil {
+		return MergeSpeakersOutput{}, err
+	}
+	return out, nil
+}
+
+func (s *Service) ListSpeakerEmbeddings(ctx context.Context, speakerID string) ([]SpeakerEmbeddingItem, error) {
+	speakerID = strings.TrimSpace(speakerID)
+	if speakerID == "" {
+		return nil, validationErrorf("speaker_id is required")
+	}
+
+	var exists int
+	if err := s.store.Reader().QueryRowContext(ctx, `SELECT 1 FROM speakers WHERE id = ?`, speakerID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("speaker %q: %w", speakerID, ErrNotFound)
+		}
+		return nil, fmt.Errorf("check speaker %s: %w", speakerID, err)
+	}
+
+	rows, err := s.store.Reader().QueryContext(ctx, `
+		SELECT e.id, COALESCE(e.speaker_id, ''), e.session_id, COALESCE(s.title, ''),
+		       e.speaker_label, e.source_type, e.model_id, e.speech_ms, e.quality_score,
+		       e.verified, e.sample_start_ms, e.sample_end_ms, e.created_at
+		FROM speaker_embeddings e
+		LEFT JOIN sessions s ON s.id = e.session_id
+		WHERE e.speaker_id = ?
+		ORDER BY e.verified DESC, e.quality_score DESC, e.created_at DESC
+	`, speakerID)
+	if err != nil {
+		return nil, fmt.Errorf("list speaker embeddings: %w", err)
+	}
+	defer rows.Close()
+
+	out := []SpeakerEmbeddingItem{}
+	for rows.Next() {
+		var (
+			it          SpeakerEmbeddingItem
+			verifiedInt int
+		)
+		if err := rows.Scan(
+			&it.ID, &it.SpeakerID, &it.SessionID, &it.SessionTitle,
+			&it.SpeakerLabel, &it.SourceType, &it.ModelID, &it.SpeechMs, &it.QualityScore,
+			&verifiedInt, &it.SampleStartMs, &it.SampleEndMs, &it.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan speaker embedding: %w", err)
+		}
+		it.Verified = verifiedInt != 0
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) DeleteVoiceprintEmbedding(ctx context.Context, embeddingID string) (DeleteEmbeddingOutput, error) {
+	embeddingID = strings.TrimSpace(embeddingID)
+	if embeddingID == "" {
+		return DeleteEmbeddingOutput{}, validationErrorf("embedding_id is required")
+	}
+
+	nowStr := db.FormatTimestamp(s.now())
+	if err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		var (
+			sessionID    string
+			speakerLabel string
+			modelID      string
+		)
+		err := tx.QueryRowContext(ctx, `
+			SELECT session_id, speaker_label, model_id
+			FROM speaker_embeddings
+			WHERE id = ?
+		`, embeddingID).Scan(&sessionID, &speakerLabel, &modelID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("voiceprint embedding %q: %w", embeddingID, ErrNotFound)
+		}
+		if err != nil {
+			return fmt.Errorf("lookup voiceprint embedding %s: %w", embeddingID, err)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM speaker_embeddings WHERE id = ?`, embeddingID); err != nil {
+			return fmt.Errorf("delete voiceprint embedding %s: %w", embeddingID, err)
+		}
+		return db.RecordVoiceprintRevocationTx(ctx, tx, sessionID, speakerLabel, modelID, nowStr)
+	}); err != nil {
+		return DeleteEmbeddingOutput{}, err
+	}
+	return DeleteEmbeddingOutput{
+		EmbeddingID: embeddingID,
+		Deleted:     true,
+	}, nil
+}
+
+func (s *Service) GetVoiceprintStatus(ctx context.Context) (VoiceprintStatusOutput, error) {
+	counts, err := s.store.CountVoiceprintStats(ctx, s.vp.ModelID)
+	if err != nil {
+		return VoiceprintStatusOutput{}, err
+	}
+
+	mode := cmp.Or(s.vp.Mode, "disabled")
+	health := voiceprint.HealthStatus{
+		OK:      false,
+		Mode:    mode,
+		ModelID: s.vp.ModelID,
+		Message: "voiceprint disabled",
+	}
+	if s.vp.Enabled {
+		if s.vp.Extractor != nil {
+			health = s.vp.Extractor.Health(ctx)
+		} else {
+			health.Message = "voiceprint extractor not initialized"
+		}
+	}
+
+	return VoiceprintStatusOutput{
+		Enabled:                 s.vp.Enabled,
+		Mode:                    mode,
+		ModelID:                 s.vp.ModelID,
+		Health:                  health,
+		VerifiedEmbeddings:      counts.VerifiedEmbeddings,
+		UnmatchedEmbeddings:     counts.UnmatchedEmbeddings,
+		PendingBackfillSessions: counts.PendingBackfillSessions,
+		ActiveJobs:              counts.ActiveJobs,
+		FailedJobs:              counts.FailedJobs,
+	}, nil
+}
+
+func (s *Service) TriggerVoiceprintBackfill(ctx context.Context, force bool) (VoiceprintBackfillOutput, error) {
+	if !s.voiceprintEnabled() {
+		return VoiceprintBackfillOutput{}, fmt.Errorf("voiceprint is disabled; enable voiceprint in config.yaml first: %w", ErrConflict)
+	}
+
+	nowStr := db.FormatTimestamp(s.now())
+	var out VoiceprintBackfillOutput
+	out.ModelID = s.vp.ModelID
+
+	if err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
+		query := `
+			SELECT s.id, COALESCE(s.primary_asset_id, ''), s.duplicate_of_session_id
+			FROM sessions s
+			WHERE s.status = 'done'
+			  AND s.kind != ?
+			  AND COALESCE(s.primary_asset_id, '') != ''
+			  AND EXISTS (SELECT 1 FROM transcript_segments ts WHERE ts.session_id = s.id)
+		`
+		args := []any{db.SessionKindMediaOrNoise}
+		if force {
+			query += `
+			  AND (
+			      s.duplicate_of_session_id = ''
+			      OR EXISTS (
+			          SELECT 1 FROM sessions p
+			          WHERE p.id = s.duplicate_of_session_id
+			            AND p.status = 'done'
+			            AND p.kind != ?
+			      )
+			  )
+			`
+			args = append(args, db.SessionKindMediaOrNoise)
+		} else {
+			query += `
+			  AND (
+			      (
+			          s.duplicate_of_session_id = ''
+			          AND NOT EXISTS (
+			              SELECT 1 FROM speaker_embeddings e
+			              WHERE e.session_id = s.id AND e.model_id = ?
+			          )
+			          AND EXISTS (
+			              SELECT 1 FROM transcript_segments ts
+			              WHERE ts.session_id = s.id
+			                AND ts.speaker_label != ''
+			                AND NOT EXISTS (
+			                    SELECT 1 FROM voiceprint_revocations r
+			                    WHERE r.session_id = s.id
+			                      AND r.speaker_label = ts.speaker_label
+			                      AND r.model_id = ?
+			                )
+			          )
+			      )
+			      OR (
+			          s.duplicate_of_session_id != ''
+			          AND EXISTS (
+			              SELECT 1 FROM sessions p
+			              WHERE p.id = s.duplicate_of_session_id
+			                AND p.status = 'done'
+			                AND p.kind != ?
+			          )
+			          AND NOT EXISTS (
+			              SELECT 1 FROM voiceprint_revocations r
+			              WHERE r.session_id = s.id AND r.model_id = ?
+			          )
+			          AND NOT EXISTS (
+			              SELECT 1 FROM speaker_embeddings e
+			              JOIN speakers spk ON spk.id = e.speaker_id
+			              WHERE e.session_id = s.id
+			                AND e.model_id = ?
+			                AND e.verified = 1
+			                AND spk.is_self = 1
+			          )
+			      )
+			  )
+			`
+			args = append(args, s.vp.ModelID, s.vp.ModelID, db.SessionKindMediaOrNoise, s.vp.ModelID, s.vp.ModelID)
+		}
+		query += ` ORDER BY unixepoch(s.started_at, 'subsec') DESC, s.id DESC`
+
+		rows, err := tx.QueryContext(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("query sessions for voiceprint backfill: %w", err)
+		}
+		type target struct {
+			sessionID   string
+			assetID     string
+			duplicateOf string
+		}
+		var targets []target
+		for rows.Next() {
+			var t target
+			if err := rows.Scan(&t.sessionID, &t.assetID, &t.duplicateOf); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan backfill session: %w", err)
+			}
+			targets = append(targets, t)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+
+		for _, t := range targets {
+			stage := "backfill"
+			if t.duplicateOf != "" {
+				stage = "cold_start_self"
+			}
+			_, created, err := db.EnqueueVoiceprintJobTx(ctx, tx, t.sessionID, t.assetID, stage, nowStr)
+			if err != nil {
+				return err
+			}
+			if created {
+				out.EnqueuedCount++
+			} else {
+				out.SkippedCount++
+			}
+		}
+		return nil
+	}); err != nil {
+		return VoiceprintBackfillOutput{}, err
+	}
+	return out, nil
+}
+
+func (s *Service) BatchReviewDrafts(ctx context.Context, in BatchReviewDraftsInput) (BatchReviewDraftsOutput, error) {
+	action := strings.ToLower(strings.TrimSpace(in.Action))
+	if action != "approve" && action != "reject" {
+		return BatchReviewDraftsOutput{}, validationErrorf("action must be approve or reject")
+	}
+	uniqueIDs := make([]string, 0, len(in.DraftIDs))
+	for _, raw := range in.DraftIDs {
+		id := strings.TrimSpace(raw)
+		if id != "" && !slices.Contains(uniqueIDs, id) {
+			uniqueIDs = append(uniqueIDs, id)
+		}
+	}
+	if len(uniqueIDs) == 0 {
+		return BatchReviewDraftsOutput{}, validationErrorf("draft_ids must contain at least one draft ID")
+	}
+	if len(uniqueIDs) > MaxDraftsLimit {
+		return BatchReviewDraftsOutput{}, validationErrorf("draft_ids exceeds maximum batch size of %d", MaxDraftsLimit)
+	}
+
+	out := BatchReviewDraftsOutput{
+		Action: action,
+		Drafts: make([]EditDraftItem, 0, len(uniqueIDs)),
+	}
+	for _, id := range uniqueIDs {
+		var (
+			item EditDraftItem
+			err  error
+		)
+		if action == "approve" {
+			item, err = s.ApproveDraft(ctx, id)
+		} else {
+			item, err = s.RejectDraft(ctx, id)
+		}
+		if err != nil {
+			out.Failed = append(out.Failed, BatchReviewFailure{
+				DraftID: id,
+				Error:   err.Error(),
+			})
+			continue
+		}
+		out.Processed++
+		out.Drafts = append(out.Drafts, item)
+		out.RetroactiveDraftsCreated += item.RetroactiveDraftsCreated
+	}
+	return out, nil
+}
