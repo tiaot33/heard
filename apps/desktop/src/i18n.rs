@@ -235,6 +235,7 @@ pub struct Strings {
     pub tray_quit: &'static str,
     pub tray_windows_tooltip: &'static str,
     pub notification_tray_error_title: &'static str,
+    pub notification_tray_warning_title: &'static str,
 
     // Tray status / badge
     pub tray_title_sealing: &'static str,
@@ -466,6 +467,7 @@ const EN: Strings = Strings {
     tray_quit: "Quit Heard",
     tray_windows_tooltip: "Heard — Meeting Recorder",
     notification_tray_error_title: "Heard Recorder Error",
+    notification_tray_warning_title: "Heard Warning",
 
     tray_title_sealing: "Finishing",
     tray_title_standby: "",
@@ -684,6 +686,7 @@ const ZH_CN: Strings = Strings {
     tray_quit: "退出 Heard",
     tray_windows_tooltip: "Heard — 会议录音器",
     notification_tray_error_title: "Heard 录音错误",
+    notification_tray_warning_title: "Heard 提示",
 
     tray_title_sealing: "整理中",
     tray_title_standby: "",
@@ -1320,6 +1323,61 @@ impl Locale {
         }
     }
 
+    pub fn fmt_save_committed_with_warnings_and_next(
+        self,
+        warnings: &[ConfigApplyWarning],
+    ) -> String {
+        let joined = self.fmt_config_apply_warnings(warnings);
+        match self {
+            Self::En => {
+                format!("Settings saved with warning ({joined}); saving follow-up changes...")
+            }
+            Self::ZhCn => format!("设置已保存但有运行期提示（{joined}）；正在保存后续修改…"),
+        }
+    }
+
+    pub fn fmt_prior_save_warned_and_followup_error(
+        self,
+        warnings: &[ConfigApplyWarning],
+        err: &str,
+    ) -> String {
+        let joined = self.fmt_config_apply_warnings(warnings);
+        match self {
+            Self::En => format!("{err} (previous save committed with warning: {joined})"),
+            Self::ZhCn => format!("{err}（上一次修改已保存，但有运行期提示：{joined}）"),
+        }
+    }
+
+    pub fn fmt_save_receipt_reload_failed(
+        self,
+        err: &str,
+        had_queued_save: bool,
+        warnings: &[ConfigApplyWarning],
+    ) -> String {
+        let mut msg = match (self, had_queued_save) {
+            (Self::En, true) => format!(
+                "Previous changes saved, but reloading config.json failed ({err}); queued follow-up changes were not applied."
+            ),
+            (Self::En, false) => format!(
+                "Settings saved, but reloading config.json failed ({err}). Reload settings before saving again."
+            ),
+            (Self::ZhCn, true) => format!(
+                "上一次修改已保存，但重新读取 config.json 失败（{err}）；排队中的后续修改未提交。"
+            ),
+            (Self::ZhCn, false) => format!(
+                "设置已保存，但重新读取 config.json 失败（{err}），请重新加载后再保存。"
+            ),
+        };
+        if !warnings.is_empty() {
+            let joined = self.fmt_config_apply_warnings(warnings);
+            match self {
+                Self::En => msg.push_str(&format!(" Warning: {joined}")),
+                Self::ZhCn => msg.push_str(&format!(" 运行期提示：{joined}")),
+            }
+        }
+        msg
+    }
+
     pub fn fmt_auto_detect_committed_with_warnings(
         self,
         enabled: bool,
@@ -1635,6 +1693,11 @@ impl Locale {
                 "timed out waiting for recorder runtime",
                 "the recorder didn't respond in time. Please try again.",
                 "录音器没有及时响应，请稍后再试。",
+            ),
+            (
+                "background uploader worker is unavailable",
+                "the background uploader stopped or couldn't reload. Try saving Server settings again or restarting Heard.",
+                "后台上传器已停止或重载失败，请重新保存服务端设置或重启 Heard。",
             ),
             (
                 "server_url is not configured",

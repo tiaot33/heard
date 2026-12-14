@@ -10,7 +10,8 @@ use heard_recorder::detect::rules::{
     MAX_WHITELIST_TRIGGER_HOLD_SECS, classify_meeting_app, normalize_process_identifier,
 };
 use heard_recorder::runtime::{
-    ActiveAudioAppSnapshot, PlatformAlert, PlatformAlertKind, RuntimeStatusSnapshot,
+    ActiveAudioAppSnapshot, ConfigApplyWarning, PlatformAlert, PlatformAlertKind,
+    RuntimeStatusSnapshot,
 };
 use heard_recorder::uploader::{ConnectionCheckStatus, ServerConnectionReport};
 use std::collections::BTreeSet;
@@ -693,33 +694,105 @@ pub struct FieldRevisions {
     pub whitelist_trigger_hold_secs: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SetEditJournal {
+    bl_added: BTreeSet<String>,
+    bl_removed: BTreeSet<String>,
+    bl_dis_added: BTreeSet<String>,
+    bl_dis_removed: BTreeSet<String>,
+    wl_added: BTreeSet<String>,
+    wl_removed: BTreeSet<String>,
+    wl_dis_added: BTreeSet<String>,
+    wl_dis_removed: BTreeSet<String>,
+}
+
+impl SetEditJournal {
+    fn clear(&mut self) {
+        self.bl_added.clear();
+        self.bl_removed.clear();
+        self.bl_dis_added.clear();
+        self.bl_dis_removed.clear();
+        self.wl_added.clear();
+        self.wl_removed.clear();
+        self.wl_dis_added.clear();
+        self.wl_dis_removed.clear();
+    }
+
+    fn record_bl_added(&mut self, app: &str) {
+        self.bl_removed.remove(app);
+        self.bl_added.insert(app.to_owned());
+    }
+
+    fn record_bl_removed(&mut self, app: &str) {
+        self.bl_added.remove(app);
+        self.bl_removed.insert(app.to_owned());
+    }
+
+    fn record_bl_dis_added(&mut self, app: &str) {
+        self.bl_dis_removed.remove(app);
+        self.bl_dis_added.insert(app.to_owned());
+    }
+
+    fn record_bl_dis_removed(&mut self, app: &str) {
+        self.bl_dis_added.remove(app);
+        self.bl_dis_removed.insert(app.to_owned());
+    }
+
+    fn record_wl_added(&mut self, app: &str) {
+        self.wl_removed.remove(app);
+        self.wl_added.insert(app.to_owned());
+    }
+
+    fn record_wl_removed(&mut self, app: &str) {
+        self.wl_added.remove(app);
+        self.wl_removed.insert(app.to_owned());
+    }
+
+    fn record_wl_dis_added(&mut self, key: &str) {
+        self.wl_dis_removed.remove(key);
+        self.wl_dis_added.insert(key.to_owned());
+    }
+
+    fn record_wl_dis_removed(&mut self, key: &str) {
+        self.wl_dis_added.remove(key);
+        self.wl_dis_removed.insert(key.to_owned());
+    }
+
+    fn replay_onto(&self, draft: &mut SettingsDraft) {
+        replay_set_edits(&mut draft.custom_blacklist, &self.bl_added, &self.bl_removed);
+        replay_set_edits(
+            &mut draft.disabled_builtin_blacklist,
+            &self.bl_dis_added,
+            &self.bl_dis_removed,
+        );
+        replay_set_edits(&mut draft.meeting_whitelist, &self.wl_added, &self.wl_removed);
+        replay_set_edits(
+            &mut draft.disabled_builtin_meeting_apps,
+            &self.wl_dis_added,
+            &self.wl_dis_removed,
+        );
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingSave {
     seq: u64,
     submitted_revs: FieldRevisions,
-    post_submit_bl_added: BTreeSet<String>,
-    post_submit_bl_removed: BTreeSet<String>,
-    post_submit_bl_dis_added: BTreeSet<String>,
-    post_submit_bl_dis_removed: BTreeSet<String>,
-    post_submit_wl_added: BTreeSet<String>,
-    post_submit_wl_removed: BTreeSet<String>,
-    post_submit_wl_dis_added: BTreeSet<String>,
-    post_submit_wl_dis_removed: BTreeSet<String>,
+    post_submit_sets: SetEditJournal,
+    expected_post_commit_credential_fp: String,
 }
 
 impl PendingSave {
-    fn new(seq: u64, submitted_revs: FieldRevisions) -> Self {
+    fn new(
+        seq: u64,
+        submitted_revs: FieldRevisions,
+        expected_post_commit_credential_fp: String,
+    ) -> Self {
         Self {
             seq,
             submitted_revs,
-            post_submit_bl_added: BTreeSet::new(),
-            post_submit_bl_removed: BTreeSet::new(),
-            post_submit_bl_dis_added: BTreeSet::new(),
-            post_submit_bl_dis_removed: BTreeSet::new(),
-            post_submit_wl_added: BTreeSet::new(),
-            post_submit_wl_removed: BTreeSet::new(),
-            post_submit_wl_dis_added: BTreeSet::new(),
-            post_submit_wl_dis_removed: BTreeSet::new(),
+            post_submit_sets: SetEditJournal::default(),
+            expected_post_commit_credential_fp,
         }
     }
 
@@ -729,23 +802,25 @@ impl PendingSave {
 
     fn reset_post_submit_tracking(&mut self, current_revs: FieldRevisions) {
         self.submitted_revs = current_revs;
-        self.post_submit_bl_added.clear();
-        self.post_submit_bl_removed.clear();
-        self.post_submit_bl_dis_added.clear();
-        self.post_submit_bl_dis_removed.clear();
-        self.post_submit_wl_added.clear();
-        self.post_submit_wl_removed.clear();
-        self.post_submit_wl_dis_added.clear();
-        self.post_submit_wl_dis_removed.clear();
+        self.post_submit_sets.clear();
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
+struct QueuedSave {
+    locale: Locale,
+    submitted_revs: FieldRevisions,
+    frozen_draft: SettingsDraft,
+    queued_sets: SetEditJournal,
+    post_queue_sets: SetEditJournal,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 enum SavePipeline {
     Idle,
     InFlight {
-        active: PendingSave,
-        queued: Option<Locale>,
+        active: Box<PendingSave>,
+        queued: Option<Box<QueuedSave>>,
     },
 }
 
@@ -756,7 +831,7 @@ pub enum SaveRequest {
     Queued,
     Dispatch {
         seq: u64,
-        delta: SettingsSaveDelta,
+        delta: Box<SettingsSaveDelta>,
     },
 }
 
@@ -766,13 +841,116 @@ pub enum SaveDoneOutcome {
     Idle,
     DispatchNext {
         seq: u64,
-        delta: SettingsSaveDelta,
+        delta: Box<SettingsSaveDelta>,
         locale: Locale,
     },
     QueuedValidationFailed {
         error: String,
         has_field_errors: bool,
     },
+    ReceiptReloadFailed {
+        error: String,
+        had_queued_save: bool,
+    },
+}
+
+pub fn merge_config_apply_warnings(
+    carried: &mut Vec<ConfigApplyWarning>,
+    incoming: &[ConfigApplyWarning],
+) {
+    for warning in incoming {
+        if !carried.contains(warning) {
+            carried.push(warning.clone());
+        }
+    }
+}
+
+fn expected_post_commit_credential_fingerprint(
+    baseline_url: Option<&str>,
+    baseline_has_token: bool,
+    baseline_fp: &str,
+    delta: &SettingsSaveDelta,
+) -> String {
+    if !delta.touches_credentials() {
+        return baseline_fp.to_owned();
+    }
+    if delta.patch.clear_server_url {
+        return credential_fingerprint(&RecorderConfig::default());
+    }
+    let next_url = delta
+        .patch
+        .server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| baseline_url.map(str::to_owned));
+    if delta.patch.clear_auth_token {
+        return credential_fingerprint(&RecorderConfig {
+            server_url: next_url,
+            auth_token: None,
+            ..RecorderConfig::default()
+        });
+    }
+    if let Some(ref token) = delta.patch.auth_token {
+        return credential_fingerprint(&RecorderConfig {
+            server_url: next_url,
+            auth_token: Some(token.trim().to_owned()),
+            ..RecorderConfig::default()
+        });
+    }
+    if baseline_has_token {
+        baseline_fp.to_owned()
+    } else {
+        credential_fingerprint(&RecorderConfig {
+            server_url: next_url,
+            auth_token: None,
+            ..RecorderConfig::default()
+        })
+    }
+}
+
+fn replay_scalar_edits(
+    target: &mut SettingsDraft,
+    source: &SettingsDraft,
+    from_revs: &FieldRevisions,
+    to_revs: &FieldRevisions,
+    include_ephemeral_token: bool,
+) {
+    if to_revs.server_url != from_revs.server_url {
+        target.server_url = source.server_url.clone();
+    }
+    if include_ephemeral_token && to_revs.auth_token != from_revs.auth_token {
+        target.auth_token_input = source.auth_token_input.clone();
+        target.clear_auth_token = source.clear_auth_token;
+    }
+    if to_revs.retain_uploaded != from_revs.retain_uploaded {
+        target.retain_uploaded = source.retain_uploaded;
+    }
+    if to_revs.auto_detect != from_revs.auto_detect {
+        target.auto_detect = source.auto_detect;
+    }
+    if to_revs.audio_codec != from_revs.audio_codec {
+        target.audio_codec = source.audio_codec;
+    }
+    if to_revs.preroll_secs != from_revs.preroll_secs {
+        target.preroll_secs = source.preroll_secs.clone();
+    }
+    if to_revs.end_grace_secs != from_revs.end_grace_secs {
+        target.end_grace_secs = source.end_grace_secs.clone();
+    }
+    if to_revs.chunk_secs != from_revs.chunk_secs {
+        target.chunk_secs = source.chunk_secs.clone();
+    }
+    if to_revs.use_default_blacklist != from_revs.use_default_blacklist {
+        target.use_default_blacklist = source.use_default_blacklist;
+    }
+    if to_revs.use_builtin_meeting_apps != from_revs.use_builtin_meeting_apps {
+        target.use_builtin_meeting_apps = source.use_builtin_meeting_apps;
+    }
+    if to_revs.whitelist_trigger_hold_secs != from_revs.whitelist_trigger_hold_secs {
+        target.whitelist_trigger_hold_secs = source.whitelist_trigger_hold_secs.clone();
+    }
 }
 
 /// Manages the Settings baseline, editable draft, per-field revision counters, and serialized
@@ -843,16 +1021,22 @@ impl SettingsFormState {
     pub fn can_save(&self) -> bool {
         match &self.save_pipeline {
             SavePipeline::Idle => self.draft.is_dirty(&self.baseline),
-            SavePipeline::InFlight { active, queued } => {
-                queued.is_none() && active.has_post_submit_edits(&self.revs)
-            }
+            SavePipeline::InFlight {
+                active,
+                queued: None,
+            } => active.has_post_submit_edits(&self.revs),
+            SavePipeline::InFlight {
+                queued: Some(q), ..
+            } => self.revs != q.submitted_revs,
         }
     }
 
-    fn active_pending_mut(&mut self) -> Option<&mut PendingSave> {
-        match &mut self.save_pipeline {
-            SavePipeline::Idle => None,
-            SavePipeline::InFlight { active, .. } => Some(active),
+    fn record_set_journal(&mut self, mut apply: impl FnMut(&mut SetEditJournal)) {
+        if let SavePipeline::InFlight { active, queued } = &mut self.save_pipeline {
+            apply(&mut active.post_submit_sets);
+            if let Some(q) = queued {
+                apply(&mut q.post_queue_sets);
+            }
         }
     }
 
@@ -941,68 +1125,44 @@ impl SettingsFormState {
 
     fn record_bl_custom_added(&mut self, app: &str) {
         self.revs.custom_blacklist = self.revs.custom_blacklist.wrapping_add(1);
-        if let Some(pending) = self.active_pending_mut() {
-            pending.post_submit_bl_removed.remove(app);
-            pending.post_submit_bl_added.insert(app.to_owned());
-        }
+        self.record_set_journal(|j| j.record_bl_added(app));
     }
 
     fn record_bl_custom_removed(&mut self, app: &str) {
         self.revs.custom_blacklist = self.revs.custom_blacklist.wrapping_add(1);
-        if let Some(pending) = self.active_pending_mut() {
-            pending.post_submit_bl_added.remove(app);
-            pending.post_submit_bl_removed.insert(app.to_owned());
-        }
+        self.record_set_journal(|j| j.record_bl_removed(app));
     }
 
     fn record_bl_disabled_added(&mut self, app: &str) {
         self.revs.disabled_builtin_blacklist = self.revs.disabled_builtin_blacklist.wrapping_add(1);
-        if let Some(pending) = self.active_pending_mut() {
-            pending.post_submit_bl_dis_removed.remove(app);
-            pending.post_submit_bl_dis_added.insert(app.to_owned());
-        }
+        self.record_set_journal(|j| j.record_bl_dis_added(app));
     }
 
     fn record_bl_disabled_removed(&mut self, app: &str) {
         self.revs.disabled_builtin_blacklist = self.revs.disabled_builtin_blacklist.wrapping_add(1);
-        if let Some(pending) = self.active_pending_mut() {
-            pending.post_submit_bl_dis_added.remove(app);
-            pending.post_submit_bl_dis_removed.insert(app.to_owned());
-        }
+        self.record_set_journal(|j| j.record_bl_dis_removed(app));
     }
 
     fn record_wl_custom_added(&mut self, app: &str) {
         self.revs.meeting_whitelist = self.revs.meeting_whitelist.wrapping_add(1);
-        if let Some(pending) = self.active_pending_mut() {
-            pending.post_submit_wl_removed.remove(app);
-            pending.post_submit_wl_added.insert(app.to_owned());
-        }
+        self.record_set_journal(|j| j.record_wl_added(app));
     }
 
     fn record_wl_custom_removed(&mut self, app: &str) {
         self.revs.meeting_whitelist = self.revs.meeting_whitelist.wrapping_add(1);
-        if let Some(pending) = self.active_pending_mut() {
-            pending.post_submit_wl_added.remove(app);
-            pending.post_submit_wl_removed.insert(app.to_owned());
-        }
+        self.record_set_journal(|j| j.record_wl_removed(app));
     }
 
     fn record_wl_disabled_added(&mut self, key: &str) {
         self.revs.disabled_builtin_meeting_apps =
             self.revs.disabled_builtin_meeting_apps.wrapping_add(1);
-        if let Some(pending) = self.active_pending_mut() {
-            pending.post_submit_wl_dis_removed.remove(key);
-            pending.post_submit_wl_dis_added.insert(key.to_owned());
-        }
+        self.record_set_journal(|j| j.record_wl_dis_added(key));
     }
 
     fn record_wl_disabled_removed(&mut self, key: &str) {
         self.revs.disabled_builtin_meeting_apps =
             self.revs.disabled_builtin_meeting_apps.wrapping_add(1);
-        if let Some(pending) = self.active_pending_mut() {
-            pending.post_submit_wl_dis_added.remove(key);
-            pending.post_submit_wl_dis_removed.insert(key.to_owned());
-        }
+        self.record_set_journal(|j| j.record_wl_dis_removed(key));
     }
 
     pub fn add_blacklist_entry(&mut self, locale: Locale) -> Result<Option<String>, String> {
@@ -1226,10 +1386,16 @@ impl SettingsFormState {
 
     fn start_save_now(&mut self, locale: Locale) -> Result<(u64, SettingsSaveDelta), String> {
         let delta = self.draft.build_save_delta(&self.baseline, locale)?;
+        let expected_post_fp = expected_post_commit_credential_fingerprint(
+            self.baseline.disk_server_url.as_deref(),
+            self.baseline.disk_auth_token_configured,
+            &self.baseline.disk_credential_fingerprint,
+            &delta,
+        );
         self.next_save_seq = self.next_save_seq.wrapping_add(1);
         let seq = self.next_save_seq;
         self.save_pipeline = SavePipeline::InFlight {
-            active: PendingSave::new(seq, self.revs.clone()),
+            active: Box::new(PendingSave::new(seq, self.revs.clone(), expected_post_fp)),
             queued: None,
         };
         Ok((seq, delta))
@@ -1242,10 +1408,17 @@ impl SettingsFormState {
                     return Ok(SaveRequest::NothingToSave);
                 }
                 let (seq, delta) = self.start_save_now(locale)?;
-                Ok(SaveRequest::Dispatch { seq, delta })
+                Ok(SaveRequest::Dispatch {
+                    seq,
+                    delta: Box::new(delta),
+                })
             }
             SavePipeline::InFlight { active, queued } => {
-                if !active.has_post_submit_edits(&self.revs) {
+                if let Some(existing) = queued.as_ref() {
+                    if self.revs == existing.submitted_revs {
+                        return Ok(SaveRequest::AlreadyInFlight);
+                    }
+                } else if !active.has_post_submit_edits(&self.revs) {
                     return Ok(SaveRequest::AlreadyInFlight);
                 }
                 let errors = self.draft.field_errors(locale);
@@ -1254,7 +1427,13 @@ impl SettingsFormState {
                     1 => return Err(errors.first_labeled(locale).unwrap_or_default()),
                     n => return Err(locale.fmt_field_errors_summary(n)),
                 }
-                *queued = Some(locale);
+                *queued = Some(Box::new(QueuedSave {
+                    locale,
+                    submitted_revs: self.revs.clone(),
+                    frozen_draft: self.draft.clone(),
+                    queued_sets: active.post_submit_sets.clone(),
+                    post_queue_sets: SetEditJournal::default(),
+                }));
                 Ok(SaveRequest::Queued)
             }
         }
@@ -1271,7 +1450,8 @@ impl SettingsFormState {
     }
 
     /// Reconciles a committed save receipt against fresh disk state and, when a follow-up save
-    /// was queued during the in-flight request, computes the next delta against the new baseline.
+    /// was queued during the in-flight request, computes the next delta from the frozen queued
+    /// intent against the new committed baseline while preserving post-queue edits uncommitted.
     pub fn apply_save_done(
         &mut self,
         seq: u64,
@@ -1295,87 +1475,124 @@ impl SettingsFormState {
         };
         self.applied_save_seq = seq;
 
-        let (new_baseline, mut merged_draft) = SettingsBaseline::from_load_result(disk_res);
+        let disk_cfg = match disk_res {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                let load_err = format!("{err:#}");
+                self.baseline.load_error = Some(load_err.clone());
+                let had_queued_save = queued.is_some();
+                if let Some(q) = queued
+                    && self.revs.auth_token == q.submitted_revs.auth_token
+                    && q.submitted_revs.auth_token != pending.submitted_revs.auth_token
+                    && q.frozen_draft.clear_auth_token
+                {
+                    self.draft.clear_auth_token = true;
+                }
+                return SaveDoneOutcome::ReceiptReloadFailed {
+                    error: load_err,
+                    had_queued_save,
+                };
+            }
+        };
 
-        if self.revs.server_url != pending.submitted_revs.server_url {
-            merged_draft.server_url = self.draft.server_url.clone();
-        }
-        if self.revs.auth_token != pending.submitted_revs.auth_token {
-            merged_draft.auth_token_input = self.draft.auth_token_input.clone();
-            merged_draft.clear_auth_token = self.draft.clear_auth_token;
-        }
-        if self.revs.retain_uploaded != pending.submitted_revs.retain_uploaded {
-            merged_draft.retain_uploaded = self.draft.retain_uploaded;
-        }
-        if self.revs.auto_detect != pending.submitted_revs.auto_detect {
-            merged_draft.auto_detect = self.draft.auto_detect;
-        }
-        if self.revs.audio_codec != pending.submitted_revs.audio_codec {
-            merged_draft.audio_codec = self.draft.audio_codec;
-        }
-        if self.revs.preroll_secs != pending.submitted_revs.preroll_secs {
-            merged_draft.preroll_secs = self.draft.preroll_secs.clone();
-        }
-        if self.revs.end_grace_secs != pending.submitted_revs.end_grace_secs {
-            merged_draft.end_grace_secs = self.draft.end_grace_secs.clone();
-        }
-        if self.revs.chunk_secs != pending.submitted_revs.chunk_secs {
-            merged_draft.chunk_secs = self.draft.chunk_secs.clone();
-        }
-        if self.revs.use_default_blacklist != pending.submitted_revs.use_default_blacklist {
-            merged_draft.use_default_blacklist = self.draft.use_default_blacklist;
-        }
-        if self.revs.use_builtin_meeting_apps != pending.submitted_revs.use_builtin_meeting_apps {
-            merged_draft.use_builtin_meeting_apps = self.draft.use_builtin_meeting_apps;
-        }
-        if self.revs.whitelist_trigger_hold_secs
-            != pending.submitted_revs.whitelist_trigger_hold_secs
-        {
-            merged_draft.whitelist_trigger_hold_secs =
-                self.draft.whitelist_trigger_hold_secs.clone();
-        }
+        let (new_baseline, disk_draft) = SettingsBaseline::from_load_result(Ok(disk_cfg));
 
-        replay_set_edits(
-            &mut merged_draft.custom_blacklist,
-            &pending.post_submit_bl_added,
-            &pending.post_submit_bl_removed,
-        );
-        replay_set_edits(
-            &mut merged_draft.disabled_builtin_blacklist,
-            &pending.post_submit_bl_dis_added,
-            &pending.post_submit_bl_dis_removed,
-        );
-        replay_set_edits(
-            &mut merged_draft.meeting_whitelist,
-            &pending.post_submit_wl_added,
-            &pending.post_submit_wl_removed,
-        );
-        replay_set_edits(
-            &mut merged_draft.disabled_builtin_meeting_apps,
-            &pending.post_submit_wl_dis_added,
-            &pending.post_submit_wl_dis_removed,
-        );
-        merged_draft.blacklist_input = self.draft.blacklist_input.clone();
-        merged_draft.whitelist_input = self.draft.whitelist_input.clone();
+        let Some(q) = queued else {
+            let mut merged_draft = disk_draft;
+            replay_scalar_edits(
+                &mut merged_draft,
+                &self.draft,
+                &pending.submitted_revs,
+                &self.revs,
+                true,
+            );
+            pending.post_submit_sets.replay_onto(&mut merged_draft);
+            merged_draft.blacklist_input = self.draft.blacklist_input.clone();
+            merged_draft.whitelist_input = self.draft.whitelist_input.clone();
 
-        self.baseline = new_baseline;
-        self.draft = merged_draft;
-
-        let Some(next_locale) = queued else {
+            self.baseline = new_baseline;
+            self.draft = merged_draft;
             return SaveDoneOutcome::Idle;
         };
-        if !self.draft.is_dirty(&self.baseline) {
+
+        let mut queued_target = disk_draft.clone();
+        replay_scalar_edits(
+            &mut queued_target,
+            &q.frozen_draft,
+            &pending.submitted_revs,
+            &q.submitted_revs,
+            true,
+        );
+        q.queued_sets.replay_onto(&mut queued_target);
+
+        let mut ui_draft = disk_draft;
+        replay_scalar_edits(
+            &mut ui_draft,
+            &q.frozen_draft,
+            &pending.submitted_revs,
+            &q.submitted_revs,
+            false,
+        );
+        if q.submitted_revs.auth_token != pending.submitted_revs.auth_token
+            && self.revs.auth_token == q.submitted_revs.auth_token
+        {
+            ui_draft.auth_token_input = self.draft.auth_token_input.clone();
+            ui_draft.clear_auth_token = self.draft.clear_auth_token;
+        }
+        replay_scalar_edits(
+            &mut ui_draft,
+            &self.draft,
+            &q.submitted_revs,
+            &self.revs,
+            true,
+        );
+        q.queued_sets.replay_onto(&mut ui_draft);
+        q.post_queue_sets.replay_onto(&mut ui_draft);
+        ui_draft.blacklist_input = self.draft.blacklist_input.clone();
+        ui_draft.whitelist_input = self.draft.whitelist_input.clone();
+
+        self.baseline = new_baseline;
+        self.draft = ui_draft;
+
+        if !queued_target.is_dirty(&self.baseline) {
             return SaveDoneOutcome::Idle;
         }
-        match self.start_save_now(next_locale) {
-            Ok((next_seq, delta)) => SaveDoneOutcome::DispatchNext {
-                seq: next_seq,
-                delta,
-                locale: next_locale,
-            },
+
+        match queued_target.build_save_delta(&self.baseline, q.locale) {
+            Ok(mut delta) => {
+                delta.expected_credential_fingerprint =
+                    Some(pending.expected_post_commit_credential_fp.clone());
+                let next_expected_fp = if delta.touches_credentials() {
+                    expected_post_commit_credential_fingerprint(
+                        self.baseline.disk_server_url.as_deref(),
+                        self.baseline.disk_auth_token_configured,
+                        &pending.expected_post_commit_credential_fp,
+                        &delta,
+                    )
+                } else {
+                    self.baseline.disk_credential_fingerprint.clone()
+                };
+                self.next_save_seq = self.next_save_seq.wrapping_add(1);
+                let next_seq = self.next_save_seq;
+                self.save_pipeline = SavePipeline::InFlight {
+                    active: Box::new(PendingSave {
+                        seq: next_seq,
+                        submitted_revs: q.submitted_revs,
+                        post_submit_sets: q.post_queue_sets,
+                        expected_post_commit_credential_fp: next_expected_fp,
+                    }),
+                    queued: None,
+                };
+                SaveDoneOutcome::DispatchNext {
+                    seq: next_seq,
+                    delta: Box::new(delta),
+                    locale: q.locale,
+                }
+            }
             Err(error) => SaveDoneOutcome::QueuedValidationFailed {
                 error,
-                has_field_errors: self.draft.field_errors(next_locale).count() > 0,
+                has_field_errors: queued_target.field_errors(q.locale).count() > 0
+                    || self.draft.field_errors(q.locale).count() > 0,
             },
         }
     }
@@ -2718,7 +2935,7 @@ mod tests {
         else {
             panic!("expected immediate dispatch");
         };
-        let saved_snap = runtime.apply_settings_delta(delta).unwrap().snapshot;
+        let saved_snap = runtime.apply_settings_delta(*delta).unwrap().snapshot;
         assert_eq!(
             form.apply_save_done(seq1, RecorderConfig::load(&dir)),
             SaveDoneOutcome::Idle
@@ -2743,7 +2960,7 @@ mod tests {
         else {
             panic!("expected immediate dispatch");
         };
-        runtime.apply_settings_delta(delta2).unwrap();
+        runtime.apply_settings_delta(*delta2).unwrap();
         let disk_after = RecorderConfig::load(&dir).unwrap();
         assert_eq!(
             disk_after.auth_token.as_deref(),
@@ -3981,9 +4198,8 @@ mod tests {
         else {
             panic!("expected dispatch");
         };
-        form.edit_preroll_secs("20".to_owned());
+        form.edit_server_url("ftp://invalid.example".to_owned());
         assert_eq!(form.request_save(Locale::En).unwrap(), SaveRequest::Queued);
-        form.edit_chunk_secs("0".to_owned());
         let disk_after_seq2 = RecorderConfig {
             chunk_secs: 45,
             preroll_secs: 15,
@@ -3994,7 +4210,7 @@ mod tests {
             matches!(
                 outcome,
                 SaveDoneOutcome::QueuedValidationFailed {
-                    has_field_errors: true,
+                    has_field_errors: false,
                     ..
                 }
             ),
@@ -4002,8 +4218,9 @@ mod tests {
         );
         assert!(!form.is_save_in_flight());
         assert_eq!(form.baseline.chunk_secs, 45);
-        assert_eq!(form.draft.chunk_secs, "0");
+        assert_eq!(form.draft.server_url, "ftp://invalid.example");
 
+        form.edit_server_url(String::new());
         form.edit_chunk_secs("50".to_owned());
         let SaveRequest::Dispatch { seq: seq3, .. } = form.request_save(Locale::En).unwrap()
         else {
@@ -4032,6 +4249,251 @@ mod tests {
         assert!(!form.is_save_in_flight());
         assert_eq!(form.draft.chunk_secs, "50");
         assert_eq!(form.draft.preroll_secs, "20");
+    }
+
+    #[test]
+    fn queued_clear_token_survives_window_close_and_post_queue_edits_stay_uncommitted() {
+        let initial = RecorderConfig {
+            server_url: Some("http://127.0.0.1:19001".to_owned()),
+            auth_token: Some("secret-v1".to_owned()),
+            chunk_secs: 60,
+            preroll_secs: 10,
+            ..RecorderConfig::default()
+        };
+        let mut form = SettingsFormState::from_load_result(Ok(initial.clone()));
+
+        form.edit_chunk_secs("45".to_owned());
+        let SaveRequest::Dispatch {
+            seq: seq1,
+            delta: delta1,
+        } = form.request_save(Locale::En).unwrap()
+        else {
+            panic!("expected dispatch");
+        };
+        assert_eq!(delta1.patch.chunk_secs, Some(45));
+
+        form.toggle_clear_auth_token();
+        assert_eq!(form.request_save(Locale::En).unwrap(), SaveRequest::Queued);
+        assert!(!form.can_save());
+
+        form.clear_ephemeral_token_edits();
+        form.edit_preroll_secs("18".to_owned());
+        form.edit_blacklist_input("com.post.queue".to_owned());
+        form.add_blacklist_entry(Locale::En).unwrap();
+        assert!(form.can_save());
+
+        let mut disk = initial;
+        disk.apply_patch(&delta1.patch).unwrap();
+        let SaveDoneOutcome::DispatchNext {
+            seq: seq2,
+            delta: delta2,
+            ..
+        } = form.apply_save_done(seq1, Ok(disk.clone()))
+        else {
+            panic!("expected frozen queued clear_auth_token to dispatch");
+        };
+        assert!(delta2.patch.clear_auth_token);
+        assert_eq!(delta2.patch.preroll_secs, None);
+        assert!(delta2.blacklist.is_empty());
+
+        disk.apply_patch(&delta2.patch).unwrap();
+        assert_eq!(disk.auth_token, None);
+        assert_eq!(disk.preroll_secs, 10);
+        assert!(disk.custom_blacklist.is_empty());
+
+        assert_eq!(
+            form.apply_save_done(seq2, Ok(disk)),
+            SaveDoneOutcome::Idle
+        );
+        assert_eq!(form.draft.preroll_secs, "18");
+        assert_eq!(form.draft.custom_blacklist, vec!["com.post.queue"]);
+        assert!(form.is_dirty());
+    }
+
+    #[test]
+    fn queued_credential_change_detects_external_cli_credential_update_instead_of_overwriting() {
+        use heard_recorder::cli::{
+            DaemonCliOverrides, DaemonRuntimeConfig, ResolvedRuntimeArgs,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hd-qfp-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let initial = RecorderConfig {
+            server_url: Some("http://127.0.0.1:19001".to_owned()),
+            auth_token: Some("tok-A".to_owned()),
+            chunk_secs: 60,
+            ..RecorderConfig::default()
+        };
+        initial.save(&dir).unwrap();
+        let fp_a = credential_fingerprint(&initial);
+
+        let mut form = SettingsFormState::from_load_result(Ok(initial.clone()));
+        form.edit_chunk_secs("75".to_owned());
+        let SaveRequest::Dispatch {
+            seq: seq1,
+            delta: delta1,
+        } = form.request_save(Locale::En).unwrap()
+        else {
+            panic!("expected dispatch");
+        };
+
+        form.toggle_clear_auth_token();
+        assert_eq!(form.request_save(Locale::En).unwrap(), SaveRequest::Queued);
+
+        let mut disk_after_seq1_and_cli = initial;
+        disk_after_seq1_and_cli.apply_patch(&delta1.patch).unwrap();
+        disk_after_seq1_and_cli.auth_token = Some("tok-B".to_owned());
+        disk_after_seq1_and_cli.save(&dir).unwrap();
+        let fp_b = credential_fingerprint(&disk_after_seq1_and_cli);
+        assert_ne!(fp_a, fp_b);
+
+        let SaveDoneOutcome::DispatchNext {
+            seq: seq2,
+            delta: delta2,
+            ..
+        } = form.apply_save_done(seq1, Ok(disk_after_seq1_and_cli))
+        else {
+            panic!("expected queued clear_auth_token dispatch");
+        };
+        assert!(delta2.patch.clear_auth_token);
+        assert_eq!(
+            delta2.expected_credential_fingerprint.as_deref(),
+            Some(fp_a.as_str())
+        );
+
+        let resolved =
+            ResolvedRuntimeArgs::from_cli(Some(dir.clone()), None, None, false).unwrap();
+        let runtime_cfg =
+            DaemonRuntimeConfig::from_runtime(&resolved, DaemonCliOverrides::default()).unwrap();
+        let conflict = runtime_cfg
+            .prepare_settings_delta(&dir, &delta2, &[], false)
+            .unwrap_err();
+        assert!(
+            conflict
+                .to_string()
+                .contains("server credentials were modified externally"),
+            "unexpected error: {conflict:#}"
+        );
+        assert!(form.discard_failed_save(seq2));
+        assert_eq!(
+            RecorderConfig::load(&dir).unwrap().auth_token.as_deref(),
+            Some("tok-B")
+        );
+
+        let mut form2 = SettingsFormState::from_load_result(RecorderConfig::load(&dir));
+        form2.edit_server_url("http://127.0.0.1:19002".to_owned());
+        form2.edit_auth_token_input("tok-A1".to_owned());
+        let SaveRequest::Dispatch {
+            seq: s1,
+            delta: d1,
+        } = form2.request_save(Locale::En).unwrap()
+        else {
+            panic!("expected dispatch");
+        };
+        form2.edit_server_url("http://127.0.0.1:19003".to_owned());
+        form2.edit_auth_token_input("tok-A2".to_owned());
+        assert_eq!(form2.request_save(Locale::En).unwrap(), SaveRequest::Queued);
+
+        let mut disk_a1 = RecorderConfig::load(&dir).unwrap();
+        disk_a1.apply_patch(&d1.patch).unwrap();
+        disk_a1.save(&dir).unwrap();
+        let fp_a1 = credential_fingerprint(&disk_a1);
+
+        let SaveDoneOutcome::DispatchNext { delta: d2, .. } =
+            form2.apply_save_done(s1, Ok(disk_a1))
+        else {
+            panic!("expected dispatch");
+        };
+        assert_eq!(
+            d2.expected_credential_fingerprint.as_deref(),
+            Some(fp_a1.as_str())
+        );
+        let resolved2 =
+            ResolvedRuntimeArgs::from_cli(Some(dir.clone()), None, None, false).unwrap();
+        let runtime_cfg2 =
+            DaemonRuntimeConfig::from_runtime(&resolved2, DaemonCliOverrides::default()).unwrap();
+        assert!(
+            runtime_cfg2
+                .prepare_settings_delta(&dir, &d2, &[], false)
+                .is_ok()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_disk_reload_on_save_receipt_never_drops_queued_delete_as_noop() {
+        let mut form = SettingsFormState::from_load_result(Ok(RecorderConfig::default()));
+        form.edit_blacklist_input("com.example.x".to_owned());
+        form.add_blacklist_entry(Locale::En).unwrap();
+        let SaveRequest::Dispatch { seq: seq1, .. } = form.request_save(Locale::En).unwrap()
+        else {
+            panic!("expected dispatch");
+        };
+
+        assert!(form.remove_blacklist_entry("com.example.x"));
+        assert_eq!(form.request_save(Locale::En).unwrap(), SaveRequest::Queued);
+
+        let outcome = form.apply_save_done(seq1, Err(anyhow::anyhow!("transient I/O failure")));
+        assert!(
+            matches!(
+                outcome,
+                SaveDoneOutcome::ReceiptReloadFailed {
+                    had_queued_save: true,
+                    ..
+                }
+            ),
+            "failed reload must not treat queued delete as Idle no-op: {outcome:?}"
+        );
+        assert!(form.baseline.load_error.is_some());
+        assert!(!form.is_save_in_flight());
+        assert!(form.draft.custom_blacklist.is_empty());
+    }
+
+    #[test]
+    fn merge_config_apply_warnings_deduplicates_and_formats_followup_and_uploader_errors() {
+        use heard_recorder::runtime::{ConfigApplyWarning, ConfigApplyWarningKind};
+
+        let w1 = ConfigApplyWarning {
+            kind: ConfigApplyWarningKind::StandbyPreRollStartFailed,
+            detail: "microphone permission denied".to_owned(),
+        };
+        let w2 = ConfigApplyWarning {
+            kind: ConfigApplyWarningKind::UploaderReconfigureFailed,
+            detail: "background uploader thread is not running".to_owned(),
+        };
+        let mut carried = Vec::new();
+        merge_config_apply_warnings(&mut carried, std::slice::from_ref(&w1));
+        merge_config_apply_warnings(&mut carried, &[w1.clone(), w2.clone()]);
+        assert_eq!(carried, vec![w1, w2]);
+
+        let next_en = Locale::En.fmt_save_committed_with_warnings_and_next(&carried[..1]);
+        assert!(next_en.contains("saving follow-up changes"), "{next_en}");
+        assert!(next_en.contains("standby pre-roll could not start"), "{next_en}");
+
+        let err_zh = Locale::ZhCn
+            .fmt_prior_save_warned_and_followup_error(&carried[..1], "服务端地址格式无效");
+        assert!(err_zh.contains("服务端地址格式无效"), "{err_zh}");
+        assert!(err_zh.contains("待命预录暂未启动"), "{err_zh}");
+
+        let reload_en = Locale::En.fmt_save_receipt_reload_failed(
+            "permission denied",
+            true,
+            &carried[..1],
+        );
+        assert!(reload_en.contains("queued follow-up changes were not applied"), "{reload_en}");
+        assert!(reload_en.contains("standby pre-roll could not start"), "{reload_en}");
+
+        let uploader_zh = Locale::ZhCn.localize_runtime_error(
+            "background uploader worker is unavailable; restart recorder or retry saving server settings",
+        );
+        assert!(uploader_zh.contains("后台上传器已停止"), "{uploader_zh}");
+        assert!(!uploader_zh.contains("还没有填写服务端地址"), "{uploader_zh}");
     }
 
     #[test]

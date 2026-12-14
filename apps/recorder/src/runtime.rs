@@ -1361,6 +1361,21 @@ impl UploaderHandle {
         }
     }
 
+    pub(crate) fn try_trigger_with_options(&mut self, ignore_backoff: bool) -> bool {
+        if !self.active {
+            return false;
+        }
+        if self
+            .tx
+            .send(UploaderCommand::Trigger { ignore_backoff })
+            .is_err()
+        {
+            self.active = false;
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn trigger_sender(&self) -> mpsc::Sender<UploaderCommand> {
         self.tx.clone()
     }
@@ -2616,9 +2631,13 @@ fn handle_macos_control_request(
             match apply_macos_prepared_reload(ctx, prepared, true, None) {
                 Ok(outcome) => {
                     let message = if outcome.has_warnings() {
-                        format!("config updated, but {}", outcome.warnings_summary())
+                        format!(
+                            "{}{}",
+                            cli::CONFIG_UPDATED_WARNING_PREFIX,
+                            outcome.warnings_summary()
+                        )
                     } else {
-                        "config updated".to_owned()
+                        cli::CONFIG_UPDATED_MESSAGE.to_owned()
                     };
                     ControlResponse {
                         ok: true,
@@ -2801,9 +2820,12 @@ fn dispatch_macos_runtime_command(
                 let _ = reply.send(Err(anyhow::anyhow!("flush_outbox expired or cancelled")));
                 return false;
             }
-            let res = if ctx.uploader.is_active() {
-                ctx.uploader.trigger_with_options(ignore_backoff);
+            let res = if ctx.uploader.try_trigger_with_options(ignore_backoff) {
                 Ok(())
+            } else if ctx.opts.runtime_cfg.effective.server_url.is_some() {
+                Err(anyhow::anyhow!(
+                    "background uploader worker is unavailable; restart recorder or retry saving server settings"
+                ))
             } else {
                 Err(anyhow::anyhow!(
                     "server_url is not configured; configure a server before flushing outbox"
@@ -4984,9 +5006,13 @@ pub mod windows_runtime {
                 match apply_windows_prepared_reload(ctx, prepared, true, None) {
                     Ok(outcome) => {
                         let message = if outcome.has_warnings() {
-                            format!("config updated, but {}", outcome.warnings_summary())
+                            format!(
+                                "{}{}",
+                                cli::CONFIG_UPDATED_WARNING_PREFIX,
+                                outcome.warnings_summary()
+                            )
                         } else {
-                            "config updated".to_owned()
+                            cli::CONFIG_UPDATED_MESSAGE.to_owned()
                         };
                         ControlResponse {
                             ok: true,
@@ -5153,9 +5179,12 @@ pub mod windows_runtime {
                     let _ = reply.send(Err(anyhow::anyhow!("flush_outbox expired or cancelled")));
                     return false;
                 }
-                let res = if ctx.uploader.is_active() {
-                    ctx.uploader.trigger_with_options(ignore_backoff);
+                let res = if ctx.uploader.try_trigger_with_options(ignore_backoff) {
                     Ok(())
+                } else if ctx.opts.runtime_cfg.effective.server_url.is_some() {
+                    Err(anyhow::anyhow!(
+                        "background uploader worker is unavailable; restart recorder or retry saving server settings"
+                    ))
                 } else {
                     Err(anyhow::anyhow!(
                         "server_url is not configured; configure a server before flushing outbox"
@@ -7564,6 +7593,45 @@ mod tests {
             Some("http://127.0.0.1:19003")
         );
         assert_eq!(disk_after_2.auth_token.as_deref(), Some("tok-v3"));
+
+        let mut cached_outbox = crate::outbox::OutboxSummary::default();
+        let mut last_outbox_refresh = Instant::now();
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let (meta, _cancelled) = CommandMeta::new(Duration::from_secs(5));
+        dispatch_macos_runtime_command(
+            RuntimeCommand::FlushOutbox {
+                ignore_backoff: true,
+                meta,
+                reply: reply_tx,
+            },
+            &mut ctx,
+            &mut cached_outbox,
+            &mut last_outbox_refresh,
+        );
+        let flush_err = reply_rx.recv().unwrap().unwrap_err().to_string();
+        assert!(
+            flush_err.contains("background uploader worker is unavailable"),
+            "configured server with dead uploader must not report missing server_url: {flush_err}"
+        );
+
+        ctx.opts.runtime_cfg.effective.server_url = None;
+        let (reply_tx2, reply_rx2) = mpsc::sync_channel(1);
+        let (meta2, _cancelled2) = CommandMeta::new(Duration::from_secs(5));
+        dispatch_macos_runtime_command(
+            RuntimeCommand::FlushOutbox {
+                ignore_backoff: true,
+                meta: meta2,
+                reply: reply_tx2,
+            },
+            &mut ctx,
+            &mut cached_outbox,
+            &mut last_outbox_refresh,
+        );
+        let flush_err2 = reply_rx2.recv().unwrap().unwrap_err().to_string();
+        assert!(
+            flush_err2.contains("server_url is not configured"),
+            "missing server_url should still report unconfigured: {flush_err2}"
+        );
 
         sealer.shutdown_and_join();
         let _ = std::fs::remove_dir_all(&dir);

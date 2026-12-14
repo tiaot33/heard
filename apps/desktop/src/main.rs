@@ -9,9 +9,9 @@ use heard_desktop::model::{
     active_audio_app_rule_membership, app_rule_membership, blocked_meeting_app_names,
     count_matching_installed_apps, effective_server_url_for_ui, exclusion_added_feedback,
     filter_active_audio_apps, filter_builtin_blacklist_entries, filter_builtin_meeting_apps,
-    filter_installed_apps, format_active_audio_row_title, localized_alert_display, primary_alert,
-    truncate_display_text, validated_web_console_url_for_settings,
-    validated_web_console_url_for_status,
+    filter_installed_apps, format_active_audio_row_title, localized_alert_display,
+    merge_config_apply_warnings, primary_alert, truncate_display_text,
+    validated_web_console_url_for_settings, validated_web_console_url_for_status,
 };
 use heard_desktop::platform::{
     InstalledApp, SystemSettingsPane, detect_system_locale, discover_installed_apps,
@@ -199,6 +199,33 @@ fn emit_feedback_with_tone(
     });
     if let Ok(json_val) = serde_json::from_value::<JsonValue>(payload) {
         let _ = host.send("ui_feedback", json_val);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayFeedbackEffect {
+    None,
+    Clear,
+    Notify {
+        id: &'static str,
+        is_warning: bool,
+    },
+}
+
+fn tray_feedback_effect(tone: FeedbackTone, from_tray: bool) -> TrayFeedbackEffect {
+    if !from_tray {
+        return TrayFeedbackEffect::None;
+    }
+    match tone {
+        FeedbackTone::Normal => TrayFeedbackEffect::Clear,
+        FeedbackTone::Warning => TrayFeedbackEffect::Notify {
+            id: "heard-tray-warning",
+            is_warning: true,
+        },
+        FeedbackTone::Error => TrayFeedbackEffect::Notify {
+            id: "heard-tray-error",
+            is_warning: false,
+        },
     }
 }
 
@@ -848,6 +875,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     let feedback_source = signal(FeedbackSource::Other);
     let last_tray_error = signal(None::<String>);
     let last_tray_error_source = signal(FeedbackSource::Other);
+    let carried_save_warnings = signal(Vec::<ConfigApplyWarning>::new());
 
     let set_feedback_tone =
         move |tone: FeedbackTone, source: FeedbackSource, msg: Option<String>| {
@@ -967,6 +995,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             if force_reload || (!currently_visible && !currently_dirty) {
                 let res = RecorderConfig::load(&g_open.data_dir);
                 form_sig.update(|f| f.reload_from_disk(res));
+                if force_reload {
+                    carried_save_warnings.set(Vec::new());
+                }
             }
             status_sig.set(g_open.runtime.status_snapshot());
             if !installed_apps_loaded_once.get_untracked() {
@@ -1121,17 +1152,23 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 .unwrap_or(FeedbackSource::Other);
             if let Some(msg) = json_val.get("message").and_then(|v| v.as_str()) {
                 set_feedback_tone(tone, source, Some(msg.to_owned()));
-                if tone == FeedbackTone::Error && from_tray {
-                    last_tray_error_source.set(source);
-                    last_tray_error.set(Some(msg.to_owned()));
-                    drop(show_notification(Notification::new(
-                        "heard-tray-error",
-                        locale_sig.get_untracked().t().notification_tray_error_title,
-                        msg,
-                    )));
-                } else if tone != FeedbackTone::Error && from_tray {
-                    last_tray_error.set(None);
-                    last_tray_error_source.set(FeedbackSource::Other);
+                match tray_feedback_effect(tone, from_tray) {
+                    TrayFeedbackEffect::None => {}
+                    TrayFeedbackEffect::Clear => {
+                        last_tray_error.set(None);
+                        last_tray_error_source.set(FeedbackSource::Other);
+                    }
+                    TrayFeedbackEffect::Notify { id, is_warning } => {
+                        last_tray_error_source.set(source);
+                        last_tray_error.set(Some(msg.to_owned()));
+                        let t = locale_sig.get_untracked().t();
+                        let title = if is_warning {
+                            t.notification_tray_warning_title
+                        } else {
+                            t.notification_tray_error_title
+                        };
+                        drop(show_notification(Notification::new(id, title, msg)));
+                    }
                 }
             }
         }
@@ -1165,11 +1202,17 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 outcome = f.apply_save_done(seq, res);
             });
             reconcile_conn_test_context();
+            if matches!(outcome, SaveDoneOutcome::Ignored) {
+                return;
+            }
+            let mut merged_warnings = carried_save_warnings.get_untracked();
+            merge_config_apply_warnings(&mut merged_warnings, &warnings);
+            let locale = locale_sig.get_untracked();
             match outcome {
                 SaveDoneOutcome::Ignored => {}
                 SaveDoneOutcome::Idle => {
-                    let locale = locale_sig.get_untracked();
-                    if warnings.is_empty() {
+                    carried_save_warnings.set(Vec::new());
+                    if merged_warnings.is_empty() {
                         set_feedback(
                             false,
                             false,
@@ -1179,7 +1222,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         set_feedback_tone(
                             FeedbackTone::Warning,
                             FeedbackSource::Other,
-                            Some(locale.fmt_save_committed_with_warnings(&warnings)),
+                            Some(locale.fmt_save_committed_with_warnings(&merged_warnings)),
                         );
                     }
                 }
@@ -1191,16 +1234,28 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     if next_delta.touches_credentials() {
                         invalidate_conn_test();
                     }
-                    set_feedback(
-                        false,
-                        false,
-                        Some(next_locale.t().feedback_saving_settings.to_owned()),
-                    );
+                    if merged_warnings.is_empty() {
+                        set_feedback(
+                            false,
+                            false,
+                            Some(next_locale.t().feedback_saving_settings.to_owned()),
+                        );
+                    } else {
+                        set_feedback_tone(
+                            FeedbackTone::Warning,
+                            FeedbackSource::Other,
+                            Some(
+                                next_locale
+                                    .fmt_save_committed_with_warnings_and_next(&merged_warnings),
+                            ),
+                        );
+                    }
+                    carried_save_warnings.set(merged_warnings);
                     spawn_settings_save(
                         g_sd.runtime.clone(),
                         g_sd.host.clone(),
                         next_seq,
-                        next_delta,
+                        *next_delta,
                         next_locale,
                     );
                 }
@@ -1208,9 +1263,15 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     error,
                     has_field_errors,
                 } => {
+                    carried_save_warnings.set(Vec::new());
                     if has_field_errors {
                         advanced_open.set(true);
                     }
+                    let msg = if merged_warnings.is_empty() {
+                        error
+                    } else {
+                        locale.fmt_prior_save_warned_and_followup_error(&merged_warnings, &error)
+                    };
                     set_feedback_with_source(
                         true,
                         if has_field_errors {
@@ -1218,7 +1279,22 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         } else {
                             FeedbackSource::Other
                         },
-                        Some(error),
+                        Some(msg),
+                    );
+                }
+                SaveDoneOutcome::ReceiptReloadFailed {
+                    error,
+                    had_queued_save,
+                } => {
+                    carried_save_warnings.set(Vec::new());
+                    set_feedback_with_source(
+                        true,
+                        FeedbackSource::Other,
+                        Some(locale.fmt_save_receipt_reload_failed(
+                            &error,
+                            had_queued_save,
+                            &merged_warnings,
+                        )),
                     );
                 }
             }
@@ -1240,8 +1316,18 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         form_sig.update(|f| {
             discarded = f.discard_failed_save(seq);
         });
-        if discarded && let Some(msg) = err_msg {
-            set_feedback(true, false, Some(msg));
+        if discarded {
+            let prior_warnings = carried_save_warnings.get_untracked();
+            carried_save_warnings.set(Vec::new());
+            if let Some(msg) = err_msg {
+                let locale = locale_sig.get_untracked();
+                let final_msg = if prior_warnings.is_empty() {
+                    msg
+                } else {
+                    locale.fmt_prior_save_warned_and_followup_error(&prior_warnings, &msg)
+                };
+                set_feedback(true, false, Some(final_msg));
+            }
         }
     });
 
@@ -1924,6 +2010,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             if delta.touches_credentials() {
                                 invalidate_conn_test();
                             }
+                            carried_save_warnings.set(Vec::new());
                             set_feedback(
                                 false,
                                 false,
@@ -1933,7 +2020,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 g_save.runtime.clone(),
                                 g_save.host.clone(),
                                 save_seq,
-                                delta,
+                                *delta,
                                 locale,
                             );
                         };
@@ -5459,6 +5546,32 @@ mod tests {
                 WindowMode::Maximized,
                 fallback_bounds,
             )))
+        );
+    }
+
+    #[test]
+    fn tray_feedback_effect_notifies_on_warning_and_error_and_clears_only_on_normal() {
+        assert_eq!(
+            tray_feedback_effect(FeedbackTone::Warning, true),
+            TrayFeedbackEffect::Notify {
+                id: "heard-tray-warning",
+                is_warning: true,
+            }
+        );
+        assert_eq!(
+            tray_feedback_effect(FeedbackTone::Error, true),
+            TrayFeedbackEffect::Notify {
+                id: "heard-tray-error",
+                is_warning: false,
+            }
+        );
+        assert_eq!(
+            tray_feedback_effect(FeedbackTone::Normal, true),
+            TrayFeedbackEffect::Clear
+        );
+        assert_eq!(
+            tray_feedback_effect(FeedbackTone::Warning, false),
+            TrayFeedbackEffect::None
         );
     }
 }
