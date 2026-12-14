@@ -29,11 +29,12 @@ const (
 - meeting：正式或半正式会议、线上会议、评审、访谈、需求/进度同步。summary 概括背景、核心讨论、结论与跟进。
 - conversation：日常面对面交流、闲聊、电话沟通、临时讨论。summary 自然简明概括交流主题与要点，不强行套用会议纪要口吻。
 - voice_note：单人语音备忘、自言自语、灵感/待办口述。summary 直接提炼核心想法或事项。
-- media_or_noise：背景电视/播客/视频播放声、路人无关杂音、无实质语义的误录片段。summary 一句话说明内容来源即可，key_conclusions 输出 []，speaker_hints 输出 []。
+- media_or_noise：仅限整段几乎完全为背景电视/播客/视频播放声、路人无关杂音或纯无实质语义的误录片段。summary 一句话说明内容来源即可，key_conclusions 输出 []，speaker_hints 输出 []。
 规则：
 1. 绝不编造逐字稿中未出现的事实或人名。
 2. speaker_hints 只推断非 "[我]" 的说话人（如 spk_0、spk_1）；只有在对话称呼或自我介绍中能明确对应时才给出，confidence 取值 0~1，无法确定则不要输出。
-3. 严禁修改原话含义。`
+3. 严禁修改原话含义。
+4. 严格保守判定 media_or_noise（宁漏勿杀）：只要片段包含任何疑似本人参与的真实对话、会议讨论、电话沟通或有意义的个人口述（即使夹杂背景电视/视频声），或无法高度确定是否为纯背景媒体/杂音时，严禁输出 media_or_noise，必须归为 meeting、conversation 或 voice_note。`
 	CorrectSystemPrompt = `你是一个极度克制的中文与中英混排语音转写错别字校正助手。请严格基于提供的窗口逐字稿，输出一个合法的 JSON 对象（不要输出任何额外说明或 Markdown 代码块），字段结构如下：
 {
   "edits": [

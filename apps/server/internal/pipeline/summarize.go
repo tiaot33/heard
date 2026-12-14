@@ -201,6 +201,9 @@ func BuildSummaryOutput(sess db.Session, speakers []stats.SpeakerStats, res prov
 	if !db.IsValidSessionKind(effectiveKind) {
 		effectiveKind = sess.Kind
 	}
+	if effectiveKind == db.SessionKindMediaOrNoise && isProtectedFromNoiseKind(sess, speakers) {
+		effectiveKind = fallbackNonNoiseKind(sess)
+	}
 	if !db.IsValidSessionKind(effectiveKind) {
 		effectiveKind = db.SessionKindMeeting
 	}
@@ -215,4 +218,33 @@ func BuildSummaryOutput(sess db.Session, speakers []stats.SpeakerStats, res prov
 		NewTags:            slices.Clone(res.Tags),
 		Drafts:             drafts,
 	}, nil
+}
+
+func isProtectedFromNoiseKind(sess db.Session, speakers []stats.SpeakerStats) bool {
+	switch sess.SourceType {
+	case "desktop_macos", "desktop_windows", "phone_call":
+		return true
+	}
+	if db.IsMeetingSourceApp(sess.SourceApp) {
+		return true
+	}
+	for _, sp := range speakers {
+		if sp.SpeakerLabel == stats.SelfSpeakerLabel && (sp.TalkDurationMs > 0 || sp.TurnCount > 0) {
+			return true
+		}
+	}
+	return false
+}
+
+func fallbackNonNoiseKind(sess db.Session) string {
+	if db.IsValidSessionKind(sess.Kind) && sess.Kind != db.SessionKindMediaOrNoise {
+		return sess.Kind
+	}
+	if sess.SourceType == "desktop_macos" || sess.SourceType == "desktop_windows" || db.IsMeetingSourceApp(sess.SourceApp) {
+		return db.SessionKindMeeting
+	}
+	if sess.SourceType == "phone_memo" {
+		return db.SessionKindVoiceNote
+	}
+	return db.SessionKindConversation
 }
