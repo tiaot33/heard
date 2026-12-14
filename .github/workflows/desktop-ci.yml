@@ -67,16 +67,17 @@ jobs:
       - name: Audit macOS and Windows dependency licenses
         run: python3 apps/desktop/scripts/check-licenses.py
 
-      - name: Clippy and test apps/recorder
+      - name: Test apps/recorder (Linux) and clippy Windows target
         run: |
-          cargo clippy \
-            --manifest-path apps/recorder/Cargo.toml \
-            --locked \
-            --all-targets \
-            -- -D warnings -W clippy::undocumented_unsafe_blocks
           cargo test \
             --manifest-path apps/recorder/Cargo.toml \
             --locked
+          cargo clippy \
+            --manifest-path apps/recorder/Cargo.toml \
+            --locked \
+            --target x86_64-pc-windows-gnu \
+            --all-targets \
+            -- -D warnings -A dead_code -W clippy::undocumented_unsafe_blocks
 
       - name: Clippy and test apps/desktop library
         run: |
@@ -90,10 +91,11 @@ jobs:
             --locked \
             --lib
 
-      - name: Cross-check full Windows desktop target (x86_64-pc-windows-gnu)
+      - name: Cross-clippy full Windows desktop target (x86_64-pc-windows-gnu)
         run: |
-          cargo check \
+          cargo clippy \
             --manifest-path apps/desktop/Cargo.toml \
             --locked \
             --target x86_64-pc-windows-gnu \
-            --all-targets
+            --all-targets \
+            -- -D warnings

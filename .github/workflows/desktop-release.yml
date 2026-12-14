@@ -227,17 +227,17 @@ jobs:
       - name: Build, sign, and package Heard.app + DMG
         run: |
           set -euo pipefail
-          EXTRA_ARGS=()
+          PKG_ARGS=(
+            --version "$VERSION"
+            --target aarch64-apple-darwin
+            --output-dir "$RUNNER_TEMP/dist-macos"
+            --dmg
+          )
           if [[ "${{ steps.sign-setup.outputs.notarized }}" == "true" ]]; then
-            EXTRA_ARGS+=(--notarize)
+            PKG_ARGS+=(--notarize)
           fi
 
-          ./apps/desktop/scripts/package-macos.sh \
-            --version "$VERSION" \
-            --target aarch64-apple-darwin \
-            --output-dir "$RUNNER_TEMP/dist-macos" \
-            --dmg \
-            "${EXTRA_ARGS[@]}"
+          ./apps/desktop/scripts/package-macos.sh "${PKG_ARGS[@]}"
 
           cat > "$RUNNER_TEMP/dist-macos/macos-status.json" <<JSON
           {
@@ -510,12 +510,12 @@ jobs:
             gh release edit "$TAG_NAME" \
               --title "Heard v${VERSION}" \
               --notes-file RELEASE_NOTES.md \
-              "${EXTRA_FLAGS[@]}"
+              ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
           else
             gh release create "$TAG_NAME" \
               release-assets/* \
               --target "$GITHUB_SHA" \
               --title "Heard v${VERSION}" \
               --notes-file RELEASE_NOTES.md \
-              "${EXTRA_FLAGS[@]}"
+              ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
           fi
