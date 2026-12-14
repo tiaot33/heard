@@ -920,6 +920,7 @@ name = "heard-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cidre",
  "heard-recorder",
  "nsh-base",
  "nsh-core",

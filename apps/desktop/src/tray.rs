@@ -47,6 +47,13 @@ fn build_live_menu_items(
         );
     }
 
+    if pres.needs_server_setup {
+        let a = Rc::clone(actions);
+        items.push(MenuItem::new(t.tray_setup_server).on_select(move || {
+            (a.on_open_alert_details)();
+        }));
+    }
+
     if let Some(err_label) = pres.error_menu_label.clone() {
         let a = Rc::clone(actions);
         items.push(
@@ -95,10 +102,16 @@ fn build_live_menu_items(
     }
 
     {
-        let a = Rc::clone(actions);
-        items.push(MenuItem::new(t.tray_flush_outbox).on_select(move || {
-            (a.on_flush_outbox)();
-        }));
+        let can_upload = status.server_configured && status.outbox_pending > 0;
+        let item = MenuItem::new(t.tray_flush_outbox).disabled(!can_upload);
+        items.push(if can_upload {
+            let a = Rc::clone(actions);
+            item.on_select(move || {
+                (a.on_flush_outbox)();
+            })
+        } else {
+            item
+        });
     }
 
     items.push(MenuItem::separator());
@@ -610,10 +623,23 @@ mod tests {
             !initially_enabled,
             "Open Web Console must be disabled when server_url is unset"
         );
+        assert!(
+            initial_items
+                .iter()
+                .any(|(l, _, enabled)| l == "⚠ Not connected to a server — Set Up…" && *enabled),
+            "an unconfigured server must offer a way to set it up"
+        );
+        assert!(
+            initial_items
+                .iter()
+                .any(|(l, _, enabled)| l == "Upload Now" && !*enabled),
+            "nothing can upload without a server"
+        );
 
         let mut snap = base_status();
         snap.server_configured = true;
         snap.server_url = Some("https://heard.example.com".to_owned());
+        snap.outbox_failed = 2;
         push_status(&mut core, &snap);
         let updated = extract_set_tray_menus(core.commit());
         let (_, updated_items) = updated.last().expect("tray rebuilt on server_url change");
@@ -625,10 +651,31 @@ mod tests {
             *now_enabled,
             "Open Web Console must be enabled once server_url is configured"
         );
+        assert!(
+            !updated_items.iter().any(|(l, _, _)| l.starts_with("⚠ Not connected")),
+            "the setup item disappears once a server is configured"
+        );
+        assert!(
+            updated_items
+                .iter()
+                .any(|(l, _, enabled)| l == "Upload Now" && !*enabled),
+            "permanently failed items are not retried by flush_outbox, so Upload Now stays disabled"
+        );
         assert!(dispatch_menu_id(&mut core, *web_id));
         assert!(
             web_console_called.load(Ordering::Acquire),
             "clicking enabled Open Web Console item must invoke callback"
+        );
+
+        snap.outbox_pending = 1;
+        push_status(&mut core, &snap);
+        let pending_trays = extract_set_tray_menus(core.commit());
+        let (_, pending_items) = pending_trays.last().expect("tray rebuilt on pending outbox");
+        assert!(
+            pending_items
+                .iter()
+                .any(|(l, _, enabled)| l == "Upload Now" && *enabled),
+            "Upload Now enables once there is a pending outbox item"
         );
 
         // Invalid server_url (e.g. non-HTTP scheme) must disable Open Web Console again.

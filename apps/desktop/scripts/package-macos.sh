@@ -167,14 +167,27 @@ cat > "$STAGED_APP/Contents/Info.plist" <<'PLIST'
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Heard records your local microphone as the left channel during meetings.</string>
+  <string>Heard uses the microphone to record what you say in meetings.</string>
   <key>NSAudioCaptureUsageDescription</key>
-  <string>Heard captures remote meeting audio via CoreAudio Process Tap as the right channel.</string>
+  <string>Heard records your computer's sound to capture the other side of your meetings. Music and video apps you exclude are left out.</string>
 </dict>
 </plist>
 PLIST
 
+# Localized permission prompts (macOS shows these in the system's language).
+mkdir -p "$STAGED_APP/Contents/Resources/en.lproj" "$STAGED_APP/Contents/Resources/zh-Hans.lproj"
+cat > "$STAGED_APP/Contents/Resources/en.lproj/InfoPlist.strings" <<'STRINGS'
+"NSMicrophoneUsageDescription" = "Heard uses the microphone to record what you say in meetings.";
+"NSAudioCaptureUsageDescription" = "Heard records your computer's sound to capture the other side of your meetings. Music and video apps you exclude are left out.";
+STRINGS
+cat > "$STAGED_APP/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<'STRINGS'
+"NSMicrophoneUsageDescription" = "Heard 用麦克风录下你在会议中说的话。";
+"NSAudioCaptureUsageDescription" = "Heard 录制电脑播放的声音，用来录下会议里对方说的话。你排除的音乐、视频等应用不会被录进去。";
+STRINGS
+
 plutil -lint "$STAGED_APP/Contents/Info.plist" >/dev/null
+plutil -lint "$STAGED_APP/Contents/Resources/en.lproj/InfoPlist.strings" >/dev/null
+plutil -lint "$STAGED_APP/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" >/dev/null
 codesign --force --deep --sign - "$STAGED_APP"
 codesign --verify --deep --strict "$STAGED_APP"
 

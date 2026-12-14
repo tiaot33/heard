@@ -574,6 +574,28 @@ pub fn open_system_settings(pane: SystemSettingsPane) -> Result<()> {
     }
 }
 
+/// Shows the system microphone prompt when access was never asked for; `on_done` runs on an
+/// arbitrary thread with whether access is granted. Elsewhere it reports `false` at once so the
+/// caller falls back to opening System Settings.
+pub fn request_microphone_access(on_done: impl FnOnce(bool) + Send + 'static) {
+    #[cfg(target_os = "macos")]
+    {
+        use cidre::{av, blocks};
+        let mut on_done = Some(on_done);
+        let mut block = blocks::SendBlock::new1(move |granted: bool| {
+            if let Some(f) = on_done.take() {
+                f(granted);
+            }
+        });
+        let _ = av::CaptureDevice::request_access_for_media_type_ch(
+            av::MediaType::audio(),
+            &mut block,
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    on_done(false);
+}
+
 pub fn open_directory(path: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
