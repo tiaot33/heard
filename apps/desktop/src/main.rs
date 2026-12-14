@@ -27,13 +27,13 @@ use heard_recorder::runtime::{
 use heard_recorder::uploader::{ServerConnectionReport, probe_server_connection};
 use nsh_base::{button, switch, theme};
 use nsh_core::color::rgb;
-use nsh_core::desktop::{WindowAttributes, WindowFrame};
+use nsh_core::desktop::{WindowAttributes, WindowFrame, WindowMode, WindowPlacement, WindowState};
 use nsh_core::element::desktop::{
-    Window, current_window, on_quit_request, on_reopen, quit as nsh_quit, set_tray,
+    Window, WindowRef, current_window, on_quit_request, on_reopen, quit as nsh_quit, set_tray,
     window as app_window,
 };
 use nsh_core::element::{Input, on_host_event, show_notification};
-use nsh_core::geometry::{px, size};
+use nsh_core::geometry::{Bounds, Point, Points, Size, px, size};
 use nsh_core::notifications::Notification;
 use nsh_core::prelude::*;
 use nsh_engine::{HostChannel, JsonValue};
@@ -453,6 +453,229 @@ enum ActiveWindowMode {
     Hidden,
     Settings,
     QuickStart,
+}
+
+const DEFAULT_SETTINGS_SIZE: (f32, f32) = (820.0, 820.0);
+const QUICK_START_SIZE: (f32, f32) = (480.0, 330.0);
+const WINDOW_SIZE_TOLERANCE_PT: f32 = 2.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SavedSettingsTarget {
+    NormalSize(f32, f32),
+    Placement(WindowPlacement),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RestoreExpectation {
+    NormalSize {
+        target: (f32, f32),
+        pre_restore: Option<(WindowMode, (f32, f32))>,
+    },
+    Placement {
+        placement: WindowPlacement,
+        saw_other_mode: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum PlacementPhase {
+    #[default]
+    Idle,
+    InQuickStart {
+        target: SavedSettingsTarget,
+    },
+    RestoringSettings(RestoreExpectation),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum WindowGeometryCommand {
+    SetPlacement(WindowPlacement),
+    SetBounds(WindowFrame),
+}
+
+impl WindowGeometryCommand {
+    fn apply(self, win: &WindowRef) {
+        match self {
+            Self::SetPlacement(placement) => win.set_placement(placement),
+            Self::SetBounds(frame) => win.set_bounds(frame),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct SettingsPlacementMemory {
+    phase: PlacementPhase,
+}
+
+fn has_valid_bounds(bounds: Bounds<Points>) -> bool {
+    bounds.origin.x.0.is_finite()
+        && bounds.origin.y.0.is_finite()
+        && bounds.size.width.0.is_finite()
+        && bounds.size.width.0 > 0.0
+        && bounds.size.height.0.is_finite()
+        && bounds.size.height.0 > 0.0
+}
+
+fn sizes_close(actual: Size<Points>, expected: (f32, f32)) -> bool {
+    (actual.width.0 - expected.0).abs() <= WINDOW_SIZE_TOLERANCE_PT
+        && (actual.height.0 - expected.1).abs() <= WINDOW_SIZE_TOLERANCE_PT
+}
+
+fn frame_with_size((width, height): (f32, f32)) -> WindowFrame {
+    WindowFrame {
+        width: Some(px(width)),
+        height: Some(px(height)),
+        ..Default::default()
+    }
+}
+
+fn quick_start_placement_at(origin: Point<Points>) -> WindowPlacement {
+    WindowPlacement::new(
+        WindowMode::Normal,
+        Bounds::new(origin, size(px(QUICK_START_SIZE.0), px(QUICK_START_SIZE.1))),
+    )
+}
+
+fn capture_settings_target(current_state: Option<WindowState>) -> SavedSettingsTarget {
+    current_state
+        .and_then(|st| {
+            if st.mode != WindowMode::Normal {
+                let bounds = if has_valid_bounds(st.placement.bounds) {
+                    st.placement.bounds
+                } else if has_valid_bounds(st.bounds) {
+                    st.bounds
+                } else {
+                    return None;
+                };
+                Some(SavedSettingsTarget::Placement(WindowPlacement::new(
+                    st.mode, bounds,
+                )))
+            } else if has_valid_bounds(st.bounds) {
+                Some(SavedSettingsTarget::NormalSize(
+                    st.bounds.size.width.0,
+                    st.bounds.size.height.0,
+                ))
+            } else if has_valid_bounds(st.placement.bounds) {
+                Some(SavedSettingsTarget::NormalSize(
+                    st.placement.bounds.size.width.0,
+                    st.placement.bounds.size.height.0,
+                ))
+            } else {
+                None
+            }
+        })
+        .unwrap_or(SavedSettingsTarget::NormalSize(
+            DEFAULT_SETTINGS_SIZE.0,
+            DEFAULT_SETTINGS_SIZE.1,
+        ))
+}
+
+impl SettingsPlacementMemory {
+    fn observe_window_state(&mut self, state: WindowState) {
+        match &mut self.phase {
+            PlacementPhase::Idle | PlacementPhase::InQuickStart { .. } => {}
+            PlacementPhase::RestoringSettings(RestoreExpectation::NormalSize {
+                target,
+                pre_restore,
+            }) => {
+                let settled = if state.mode != WindowMode::Normal {
+                    pre_restore.is_none_or(|(mode, _)| mode != state.mode)
+                } else {
+                    sizes_close(state.bounds.size, *target)
+                        || pre_restore.map_or(
+                            !sizes_close(state.bounds.size, QUICK_START_SIZE),
+                            |(mode, pre_size)| {
+                                mode != WindowMode::Normal
+                                    || !sizes_close(state.bounds.size, pre_size)
+                            },
+                        )
+                };
+                if settled {
+                    self.phase = PlacementPhase::Idle;
+                }
+            }
+            PlacementPhase::RestoringSettings(RestoreExpectation::Placement {
+                placement,
+                saw_other_mode,
+            }) => {
+                if state.mode == placement.mode {
+                    if *saw_other_mode {
+                        self.phase = PlacementPhase::Idle;
+                    }
+                } else if !*saw_other_mode {
+                    if sizes_close(state.bounds.size, QUICK_START_SIZE) {
+                        *saw_other_mode = true;
+                    } else if !sizes_close(
+                        state.bounds.size,
+                        (
+                            placement.bounds.size.width.0,
+                            placement.bounds.size.height.0,
+                        ),
+                    ) {
+                        self.phase = PlacementPhase::Idle;
+                    }
+                }
+            }
+        }
+    }
+
+    fn enter_quick_start(
+        &mut self,
+        current_state: Option<WindowState>,
+    ) -> Option<WindowGeometryCommand> {
+        if let Some(st) = current_state {
+            self.observe_window_state(st);
+        }
+        let target = match self.phase {
+            PlacementPhase::InQuickStart { .. } => return None,
+            PlacementPhase::RestoringSettings(RestoreExpectation::NormalSize {
+                target: (w, h),
+                ..
+            }) => SavedSettingsTarget::NormalSize(w, h),
+            PlacementPhase::RestoringSettings(RestoreExpectation::Placement {
+                placement, ..
+            }) => SavedSettingsTarget::Placement(placement),
+            PlacementPhase::Idle => capture_settings_target(current_state),
+        };
+        self.phase = PlacementPhase::InQuickStart { target };
+        Some(match target {
+            SavedSettingsTarget::Placement(placement) => WindowGeometryCommand::SetPlacement(
+                quick_start_placement_at(placement.bounds.origin),
+            ),
+            SavedSettingsTarget::NormalSize(_, _) => {
+                WindowGeometryCommand::SetBounds(frame_with_size(QUICK_START_SIZE))
+            }
+        })
+    }
+
+    fn restore_settings(
+        &mut self,
+        current_state: Option<WindowState>,
+    ) -> Option<WindowGeometryCommand> {
+        let PlacementPhase::InQuickStart { target } = self.phase else {
+            return None;
+        };
+        match target {
+            SavedSettingsTarget::NormalSize(w, h) => {
+                let pre_restore = current_state
+                    .filter(|st| has_valid_bounds(st.bounds))
+                    .map(|st| (st.mode, (st.bounds.size.width.0, st.bounds.size.height.0)));
+                self.phase = PlacementPhase::RestoringSettings(RestoreExpectation::NormalSize {
+                    target: (w, h),
+                    pre_restore,
+                });
+                Some(WindowGeometryCommand::SetBounds(frame_with_size((w, h))))
+            }
+            SavedSettingsTarget::Placement(placement) => {
+                let saw_other_mode = current_state.is_none_or(|st| st.mode != placement.mode);
+                self.phase = PlacementPhase::RestoringSettings(RestoreExpectation::Placement {
+                    placement,
+                    saw_other_mode,
+                });
+                Some(WindowGeometryCommand::SetPlacement(placement))
+            }
+        }
+    }
 }
 
 #[component]
@@ -1114,7 +1337,10 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 }
             }
         })
-        .default_size(size(px(820.0), px(820.0)))
+        .default_size(size(
+            px(DEFAULT_SETTINGS_SIZE.0),
+            px(DEFAULT_SETTINGS_SIZE.1),
+        ))
         .attributes(hide_on_close_attrs())
         .open(window_mounted)
         .on_close_press(move |_| {
@@ -1128,9 +1354,17 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             let win = current_window();
             #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
             let tel_vis = Arc::clone(&g_win.telemetry);
-            // The shared window shrinks to fit the short Quick-Start form and gets the user's
-            // Settings size back afterwards.
-            let settings_size: Rc<RefCell<Option<(f32, f32)>>> = Rc::new(RefCell::new(None));
+            let settings_placement: Rc<RefCell<SettingsPlacementMemory>> =
+                Rc::new(RefCell::new(SettingsPlacementMemory::default()));
+            {
+                let win_state = win.clone();
+                let placement_obs = Rc::clone(&settings_placement);
+                effect(move || {
+                    if let Some(state) = win_state.state() {
+                        placement_obs.borrow_mut().observe_window_state(state);
+                    }
+                });
+            }
             effect(move || {
                 let _ = window_focus_tick.get();
                 match window_mode.get() {
@@ -1140,12 +1374,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         invalidate_conn_test();
                     }
                     ActiveWindowMode::Settings => {
-                        if let Some((w, h)) = settings_size.borrow_mut().take() {
-                            win.set_bounds(WindowFrame {
-                                width: Some(px(w)),
-                                height: Some(px(h)),
-                                ..Default::default()
-                            });
+                        let current_state = nsh_core::element::untracked(|| win.state());
+                        if let Some(cmd) = settings_placement
+                            .borrow_mut()
+                            .restore_settings(current_state)
+                        {
+                            cmd.apply(&win);
                         }
                         win.focus();
                         #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
@@ -1172,18 +1406,12 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         }
                     }
                     ActiveWindowMode::QuickStart => {
-                        let mut saved = settings_size.borrow_mut();
-                        if saved.is_none() {
-                            let current = nsh_core::element::untracked(|| win.state())
-                                .map(|st| (st.bounds.size.width.0, st.bounds.size.height.0))
-                                .filter(|(w, h)| *w > 0.0 && *h > 0.0)
-                                .unwrap_or((820.0, 820.0));
-                            *saved = Some(current);
-                            win.set_bounds(WindowFrame {
-                                width: Some(px(480.0)),
-                                height: Some(px(330.0)),
-                                ..Default::default()
-                            });
+                        let current_state = nsh_core::element::untracked(|| win.state());
+                        if let Some(cmd) = settings_placement
+                            .borrow_mut()
+                            .enter_quick_start(current_state)
+                        {
+                            cmd.apply(&win);
                         }
                         win.focus();
                     }
@@ -4774,6 +5002,313 @@ mod tests {
         assert_eq!(
             stop_error_feedback_source("timed out waiting for recorder runtime stop"),
             FeedbackSource::StopRecording
+        );
+    }
+
+    fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<Points> {
+        Bounds::new(
+            nsh_core::geometry::point(px(x), px(y)),
+            size(px(width), px(height)),
+        )
+    }
+
+    #[test]
+    fn quick_start_preserves_maximized_mode_and_normal_bounds_on_restore() {
+        let mut memory = SettingsPlacementMemory::default();
+        let normal_bounds = bounds(120.0, 90.0, 960.0, 780.0);
+        let maximized_bounds = bounds(0.0, 0.0, 1920.0, 1040.0);
+        let saved_placement = WindowPlacement::new(WindowMode::Maximized, normal_bounds);
+        let current = WindowState::new(maximized_bounds, saved_placement);
+
+        assert_eq!(
+            memory.enter_quick_start(Some(current)),
+            Some(WindowGeometryCommand::SetPlacement(WindowPlacement::new(
+                WindowMode::Normal,
+                bounds(120.0, 90.0, QUICK_START_SIZE.0, QUICK_START_SIZE.1),
+            )))
+        );
+
+        let quick_start_state = WindowState::new(
+            bounds(120.0, 90.0, QUICK_START_SIZE.0, QUICK_START_SIZE.1),
+            WindowPlacement::new(
+                WindowMode::Normal,
+                bounds(120.0, 90.0, QUICK_START_SIZE.0, QUICK_START_SIZE.1),
+            ),
+        );
+        assert_eq!(memory.enter_quick_start(Some(quick_start_state)), None);
+
+        assert_eq!(
+            memory.restore_settings(Some(quick_start_state)),
+            Some(WindowGeometryCommand::SetPlacement(saved_placement))
+        );
+        assert_eq!(memory.restore_settings(Some(quick_start_state)), None);
+
+        memory.observe_window_state(current);
+        assert_eq!(memory.phase, PlacementPhase::Idle);
+    }
+
+    #[test]
+    fn quick_start_exits_and_restores_full_screen_placement() {
+        let mut memory = SettingsPlacementMemory::default();
+        let normal_bounds = bounds(200.0, 140.0, 880.0, 820.0);
+        let full_screen_bounds = bounds(0.0, 0.0, 2560.0, 1440.0);
+        let saved_placement = WindowPlacement::new(WindowMode::FullScreen, normal_bounds);
+        let current = WindowState::new(full_screen_bounds, saved_placement);
+        let quick_start_state = WindowState::new(
+            bounds(200.0, 140.0, QUICK_START_SIZE.0, QUICK_START_SIZE.1),
+            WindowPlacement::new(
+                WindowMode::Normal,
+                bounds(200.0, 140.0, QUICK_START_SIZE.0, QUICK_START_SIZE.1),
+            ),
+        );
+
+        assert_eq!(
+            memory.enter_quick_start(Some(current)),
+            Some(WindowGeometryCommand::SetPlacement(WindowPlacement::new(
+                WindowMode::Normal,
+                bounds(200.0, 140.0, QUICK_START_SIZE.0, QUICK_START_SIZE.1),
+            )))
+        );
+        assert_eq!(
+            memory.restore_settings(Some(quick_start_state)),
+            Some(WindowGeometryCommand::SetPlacement(saved_placement))
+        );
+
+        memory.observe_window_state(WindowState::new(
+            normal_bounds,
+            WindowPlacement::new(WindowMode::Normal, normal_bounds),
+        ));
+        assert!(matches!(memory.phase, PlacementPhase::RestoringSettings(_)));
+
+        memory.observe_window_state(current);
+        assert_eq!(memory.phase, PlacementPhase::Idle);
+    }
+
+    #[test]
+    fn quick_start_shrinks_normal_window_and_restores_size_without_moving_origin() {
+        let mut memory = SettingsPlacementMemory::default();
+        let first_bounds = bounds(80.0, 60.0, 900.0, 840.0);
+        let first_state = WindowState::new(
+            first_bounds,
+            WindowPlacement::new(WindowMode::Normal, first_bounds),
+        );
+        let quick_start_state = WindowState::new(
+            bounds(80.0, 60.0, QUICK_START_SIZE.0, QUICK_START_SIZE.1),
+            WindowPlacement::new(
+                WindowMode::Normal,
+                bounds(80.0, 60.0, QUICK_START_SIZE.0, QUICK_START_SIZE.1),
+            ),
+        );
+
+        assert_eq!(
+            memory.enter_quick_start(Some(first_state)),
+            Some(WindowGeometryCommand::SetBounds(frame_with_size(
+                QUICK_START_SIZE
+            )))
+        );
+        assert_eq!(
+            memory.restore_settings(Some(quick_start_state)),
+            Some(WindowGeometryCommand::SetBounds(frame_with_size((
+                900.0, 840.0
+            ))))
+        );
+        memory.observe_window_state(first_state);
+        assert_eq!(memory.phase, PlacementPhase::Idle);
+
+        let second_bounds = bounds(300.0, 100.0, 1020.0, 860.0);
+        let second_placement = WindowPlacement::new(WindowMode::Maximized, second_bounds);
+        let second_state = WindowState::new(bounds(0.0, 0.0, 1920.0, 1040.0), second_placement);
+        assert_eq!(
+            memory.enter_quick_start(Some(second_state)),
+            Some(WindowGeometryCommand::SetPlacement(WindowPlacement::new(
+                WindowMode::Normal,
+                bounds(300.0, 100.0, QUICK_START_SIZE.0, QUICK_START_SIZE.1),
+            )))
+        );
+        assert_eq!(
+            memory.restore_settings(Some(quick_start_state)),
+            Some(WindowGeometryCommand::SetPlacement(second_placement))
+        );
+    }
+
+    #[test]
+    fn rapid_toggle_before_async_restore_settles_preserves_placement_and_serializes_order() {
+        let mut memory = SettingsPlacementMemory::default();
+        let normal_bounds = bounds(120.0, 90.0, 960.0, 780.0);
+        let maximized_bounds = bounds(0.0, 0.0, 1920.0, 1040.0);
+        let saved_placement = WindowPlacement::new(WindowMode::Maximized, normal_bounds);
+        let maximized_state = WindowState::new(maximized_bounds, saved_placement);
+        let quick_bounds = bounds(120.0, 90.0, QUICK_START_SIZE.0, QUICK_START_SIZE.1);
+        let quick_state = WindowState::new(
+            quick_bounds,
+            WindowPlacement::new(WindowMode::Normal, quick_bounds),
+        );
+
+        assert_eq!(
+            memory.enter_quick_start(Some(maximized_state)),
+            Some(WindowGeometryCommand::SetPlacement(WindowPlacement::new(
+                WindowMode::Normal,
+                quick_bounds,
+            )))
+        );
+        assert_eq!(
+            memory.restore_settings(Some(quick_state)),
+            Some(WindowGeometryCommand::SetPlacement(saved_placement))
+        );
+
+        assert_eq!(
+            memory.enter_quick_start(Some(quick_state)),
+            Some(WindowGeometryCommand::SetPlacement(WindowPlacement::new(
+                WindowMode::Normal,
+                quick_bounds,
+            )))
+        );
+        assert_eq!(
+            memory.restore_settings(Some(quick_state)),
+            Some(WindowGeometryCommand::SetPlacement(saved_placement))
+        );
+        memory.observe_window_state(maximized_state);
+        assert_eq!(memory.phase, PlacementPhase::Idle);
+
+        assert_eq!(
+            memory.enter_quick_start(Some(maximized_state)),
+            Some(WindowGeometryCommand::SetPlacement(WindowPlacement::new(
+                WindowMode::Normal,
+                quick_bounds,
+            )))
+        );
+        assert_eq!(
+            memory.restore_settings(Some(maximized_state)),
+            Some(WindowGeometryCommand::SetPlacement(saved_placement))
+        );
+        memory.observe_window_state(maximized_state);
+        assert!(matches!(memory.phase, PlacementPhase::RestoringSettings(_)));
+        assert_eq!(
+            memory.enter_quick_start(Some(maximized_state)),
+            Some(WindowGeometryCommand::SetPlacement(WindowPlacement::new(
+                WindowMode::Normal,
+                quick_bounds,
+            )))
+        );
+        assert_eq!(
+            memory.restore_settings(Some(maximized_state)),
+            Some(WindowGeometryCommand::SetPlacement(saved_placement))
+        );
+        memory.observe_window_state(quick_state);
+        assert!(matches!(memory.phase, PlacementPhase::RestoringSettings(_)));
+        memory.observe_window_state(maximized_state);
+        assert_eq!(memory.phase, PlacementPhase::Idle);
+    }
+
+    #[test]
+    fn rapid_normal_toggle_and_clamped_restore_preserve_settings_size() {
+        let mut memory = SettingsPlacementMemory::default();
+        let settings_bounds = bounds(100.0, 100.0, 900.0, 840.0);
+        let settings_state = WindowState::new(
+            settings_bounds,
+            WindowPlacement::new(WindowMode::Normal, settings_bounds),
+        );
+        let resized_quick_bounds = bounds(100.0, 100.0, 600.0, 400.0);
+        let resized_quick_state = WindowState::new(
+            resized_quick_bounds,
+            WindowPlacement::new(WindowMode::Normal, resized_quick_bounds),
+        );
+
+        assert_eq!(
+            memory.enter_quick_start(Some(settings_state)),
+            Some(WindowGeometryCommand::SetBounds(frame_with_size(
+                QUICK_START_SIZE
+            )))
+        );
+        assert_eq!(
+            memory.restore_settings(Some(resized_quick_state)),
+            Some(WindowGeometryCommand::SetBounds(frame_with_size((
+                900.0, 840.0
+            ))))
+        );
+        assert_eq!(
+            memory.enter_quick_start(Some(resized_quick_state)),
+            Some(WindowGeometryCommand::SetBounds(frame_with_size(
+                QUICK_START_SIZE
+            )))
+        );
+        assert_eq!(
+            memory.restore_settings(Some(resized_quick_state)),
+            Some(WindowGeometryCommand::SetBounds(frame_with_size((
+                900.0, 840.0
+            ))))
+        );
+
+        let clamped_bounds = bounds(100.0, 100.0, 900.0, 728.0);
+        memory.observe_window_state(WindowState::new(
+            clamped_bounds,
+            WindowPlacement::new(WindowMode::Normal, clamped_bounds),
+        ));
+        assert_eq!(memory.phase, PlacementPhase::Idle);
+    }
+
+    #[test]
+    fn quick_start_handles_missing_and_invalid_window_state_gracefully() {
+        let mut memory = SettingsPlacementMemory::default();
+        assert_eq!(
+            memory.enter_quick_start(None),
+            Some(WindowGeometryCommand::SetBounds(frame_with_size(
+                QUICK_START_SIZE
+            )))
+        );
+        assert_eq!(
+            memory.restore_settings(None),
+            Some(WindowGeometryCommand::SetBounds(frame_with_size(
+                DEFAULT_SETTINGS_SIZE
+            )))
+        );
+        let default_bounds = bounds(40.0, 40.0, DEFAULT_SETTINGS_SIZE.0, DEFAULT_SETTINGS_SIZE.1);
+        memory.observe_window_state(WindowState::new(
+            default_bounds,
+            WindowPlacement::new(WindowMode::Normal, default_bounds),
+        ));
+        assert_eq!(memory.phase, PlacementPhase::Idle);
+
+        let invalid_state = WindowState::new(
+            bounds(0.0, 0.0, 0.0, 0.0),
+            WindowPlacement::new(WindowMode::Maximized, bounds(f32::NAN, 0.0, -10.0, 0.0)),
+        );
+        assert_eq!(
+            memory.enter_quick_start(Some(invalid_state)),
+            Some(WindowGeometryCommand::SetBounds(frame_with_size(
+                QUICK_START_SIZE
+            )))
+        );
+        assert_eq!(
+            memory.restore_settings(None),
+            Some(WindowGeometryCommand::SetBounds(frame_with_size(
+                DEFAULT_SETTINGS_SIZE
+            )))
+        );
+        memory.observe_window_state(WindowState::new(
+            default_bounds,
+            WindowPlacement::new(WindowMode::Normal, default_bounds),
+        ));
+        assert_eq!(memory.phase, PlacementPhase::Idle);
+
+        let fallback_bounds = bounds(50.0, 40.0, 1280.0, 720.0);
+        let partial_state = WindowState::new(
+            fallback_bounds,
+            WindowPlacement::new(WindowMode::Maximized, bounds(0.0, 0.0, 0.0, 0.0)),
+        );
+        assert_eq!(
+            memory.enter_quick_start(Some(partial_state)),
+            Some(WindowGeometryCommand::SetPlacement(WindowPlacement::new(
+                WindowMode::Normal,
+                bounds(50.0, 40.0, QUICK_START_SIZE.0, QUICK_START_SIZE.1),
+            )))
+        );
+        assert_eq!(
+            memory.restore_settings(None),
+            Some(WindowGeometryCommand::SetPlacement(WindowPlacement::new(
+                WindowMode::Maximized,
+                fallback_bounds,
+            )))
         );
     }
 }
