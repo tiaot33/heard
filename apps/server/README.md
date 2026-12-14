@@ -14,12 +14,12 @@
    - **通用会话分类与短片段/噪声治理**：支持 `meeting`、`conversation`、`voice_note`、`media_or_noise` 四类会话；不超过 `pipeline.short_episode_max_duration`（默认 `60s`）的短片段走轻量化路径，媒体外放与环境杂音默认折叠（可按需展开）。
    - **双轨拆声道与个人热词表 ASR 引导**：`ffmpeg` 左右声道拆分（兼容 WAV 与双轨 Ogg Opus）；通过 MCP 工具（`manage_hotwords`）或 HTTP API（`GET|POST|DELETE /api/v1/hotwords`）维护人名/专有名词热词，自动透传 OpenAI `prompt` 与 Deepgram `keyterm`。
    - **可选 LLM 稀疏词级 Patch 错字校对**：开启 `HEARD_CORRECTION_ENABLED=true` 后，按窗口仅输出词级替换补丁并校验原句匹配，写入 `corrected_text`（永不修改原始 `text`），由 FTS5、切块与摘要消费。
-   - **语义切块与统计摘要**：语义切块与 Embedding、说话人统计、LLM 摘要与待审草稿生成（注：服务端自闭环跨场声纹识别已规划在 `apps/server` 落地，暂未实现，详见 [docs/local-infer-architecture.md](../../docs/local-infer-architecture.md)）。
-3. **存储与混合检索 (`db` / `search` / `service`)**：纯 Go SQLite（`modernc.org/sqlite`，零 CGO）+ FTS5 中文全文检索 + 进程内余弦语义检索；支持单日时间轴查询、绝对壁钟时间戳（RFC 3339）、按 `kind` 筛选、噪声折叠与重复副本折叠。
+   - **语义切块、统计摘要与自闭环跨场声纹识别 (`voiceprint`)**：语义切块与 Embedding、说话人统计（统一按规范本人 `speakers.is_self = 1` 归口，兼容单轨认出本人）、LLM 摘要与待审草稿生成；支持按需开启服务端自闭环跨场声纹识别（默认关闭 `voiceprint.enabled = false`，零额外依赖），通过同机短命轻量 ONNX Helper CLI 或回环 Sidecar 提取 L2 归一化声纹向量，结合 `verified = 1` 防污染多原型底库、`#46` 跨设备 `[我]` 冷启动、LLM 交叉印证与历史追认自动识别跨场说话人（详见 [docs/local-infer-architecture.md](../../docs/local-infer-architecture.md)）。
+3. **存储与混合检索 (`db` / `search` / `service`)**：纯 Go SQLite（`modernc.org/sqlite`，零 CGO）+ FTS5 中文全文检索 + 进程内余弦语义检索 + 声纹向量库（`speaker_embeddings`）；支持单日时间轴查询、绝对壁钟时间戳（RFC 3339）、按 `kind` 筛选、噪声折叠、重复副本折叠，以及按 `speaker="我"` / `"[我]"` 统一命中双轨与单轨已确认本人。
 4. **Streamable HTTP MCP 与极薄 Web 管理台 (`mcp` / `httpapi` / `web`)**：
    - **Streamable HTTP MCP**（`POST /mcp`，Bearer Token 鉴权）：保持 7 个核心工具，支持单日时间轴浏览（`date` / `timezone` / `order`）、`kind` 过滤、噪声折叠（`include_noise` / `hidden_noise_count`）、重复副本折叠（`include_duplicates` / `hidden_duplicate_count`，列表/检索/统计统一按去重后的不同隐藏会话数并在单次只读快照内计数）与绝对壁钟时间戳，契约见 [contracts/mcp-tools.md](../../contracts/mcp-tools.md)
-   - **HTTP API**：`GET /healthz`、`POST /api/v1/ingest/upload`、`GET /api/v1/sessions` / `GET /api/v1/search` / `GET /api/v1/stats`（均支持 `include_noise` 与 `include_duplicates`）、`PATCH /api/v1/sessions/{session_id}`（支持 `undeduplicate: true` 取消折叠）、`GET /api/v1/jobs/{job_id}`、`GET /api/v1/drafts`、`POST /api/v1/drafts/{draft_id}/approve|reject`、`GET|POST|DELETE /api/v1/hotwords`、`GET /api/v1/pullsync/status`、`POST /api/v1/pullsync/{source}/sync`、`POST /api/v1/pullsync/plaud/token`
-   - **内嵌 `embed.FS` 极薄 Web UI**（`GET /`，纯离线零外部 CDN）：统计看板（含按 `kind` 分布与折叠计数）、单日时间轴与类型筛选、噪声与重复副本折叠开关、主会话/折叠副本一键跳转与取消折叠、原声回听（HTTP Range 拖拽定位，自动识别浏览器 Ogg Opus 兼容性）、草稿审阅（批准/拒绝）、拖拽手动上传音频。
+   - **HTTP API**：`GET /healthz`、`POST /api/v1/ingest/upload`、`GET /api/v1/sessions` / `GET /api/v1/search` / `GET /api/v1/stats`（均支持 `include_noise` 与 `include_duplicates`）、`PATCH /api/v1/sessions/{session_id}`（支持 `undeduplicate: true` 取消折叠）、`PUT /api/v1/sessions/{session_id}/speakers/{speaker_label}`（支持选择已有 `speaker_id`、`mark_self: true`、`unbind: true` 或新建姓名并触发历史追认）、`GET /api/v1/speakers`、`PATCH /api/v1/speakers/{id}`、`POST /api/v1/speakers/{id}/merge`、`GET /api/v1/speakers/{id}/embeddings`、`DELETE /api/v1/voiceprint/embeddings/{id}`、`GET /api/v1/voiceprint/status`、`POST /api/v1/voiceprint/backfill`、`GET /api/v1/jobs/{job_id}`、`GET /api/v1/drafts`、`POST /api/v1/drafts/{draft_id}/approve|reject`、`POST /api/v1/drafts/batch-review`、`GET|POST|DELETE /api/v1/hotwords`、`GET /api/v1/pullsync/status`、`POST /api/v1/pullsync/{source}/sync`、`POST /api/v1/pullsync/plaud/token`
+   - **内嵌 `embed.FS` 极薄 Web UI**（`GET /`，纯离线零外部 CDN）：统计看板（含按 `kind` 分布、单轨本人发言统计与折叠计数）、单日时间轴与类型/说话人自动补全筛选、噪声与重复副本折叠开关、主会话/折叠副本一键跳转与取消折叠、原声回听（HTTP Range 拖拽定位，自动识别浏览器 Ogg Opus 兼容性）、会话说话人来源与置信度徽章/快捷标为我/解绑、草稿审阅（含声纹分、LLM 冲突提示、代表片段试听与批量批准/拒绝）、说话人与声纹底库管理（改名、合并、撤销样本）、任务队列与声纹回填运维、拖拽手动上传音频。
 
 ## 统一配置文件 (`config.yaml`)
 
@@ -42,7 +42,7 @@
   - `ffmpeg`：仅使用 `ffmpeg` 静音检测。
   - `disabled`：关闭自动切分，整段音频作为单个会话处理。
 - **内部静音裁剪与零磁盘复制**：片段内部超过 `vad.trim_silence_gap`（默认 `20s`）的连续静音会在送云端 ASR 前裁剪，转写返回时间戳按映射表精确还原为原始长录音中的偏移与绝对壁钟时间；原始音频仅在归档目录保存一份，不因切分在磁盘生成重复音频副本。
-- **短片段与噪声处理**：不超过 `pipeline.short_episode_max_duration`（默认 `60s`）的片段走轻量处理路径；媒体外放与环境噪声归类为 `media_or_noise` 并在默认检索/列表/统计中折叠。跨场说话人声纹识别将由 `apps/server` 通过同机轻量 ONNX Helper 自闭环补齐（暂未实现）。
+- **短片段与噪声处理**：不超过 `pipeline.short_episode_max_duration`（默认 `60s`）的片段走轻量处理路径；媒体外放与环境噪声归类为 `media_or_noise` 并在默认检索/列表/统计中折叠。跨场说话人声纹识别由 `apps/server` 异步任务与同机轻量 ONNX Helper 自闭环完成（默认关闭）。
 
 ### Silero VAD CLI 外部二进制契约
 
@@ -64,6 +64,20 @@
 
 ```json
 {"segments": [{"start_ms": 1200, "end_ms": 8450}, {"start_ms": 14200, "end_ms": 31000}]}
+```
+
+## 自闭环跨场声纹识别与轻量 ONNX Helper
+
+Go 主进程保持 `CGO_ENABLED=0` 零 CGO，默认关闭声纹（`voiceprint.enabled: false`），不增加任何运行时依赖或常驻内存。开启后通过异步 `job_type = 'voiceprint'` 任务在主转写完成后执行，绝不阻塞或导致会话转写失败：
+
+- **运行模式（`voiceprint.mode`）**：
+  - `cli`：按需单线程拉起 [tools/onnx-helper](tools/onnx-helper/README.md)（`heard-onnx-helper embed --manifest ... --threads 1`），算完即退出、空闲零内存；同一工具也提供 `vad` 子命令兼容 `vad.silero_bin`。
+  - `http`：连接同机回环 Sidecar（`heard-onnx-helper serve --model ... --port 8091`），通过 `POST /embed` 与 `GET /healthz` 通信，免去子进程冷启动。
+- **阶段 0 真实样本离线标定**：启用生产阈值前，可使用 `tools/onnx-helper/calibrate.py` 对个人真实同设备 / 跨设备 / 陌生人音频对比多款 Apache-2.0 / MIT ONNX 声纹模型（`CAM++`、`ERes2NetV2`、`WeSpeaker`、`ReDimNet`、`TitaNet-Large`），输出余弦分布、EER 与推荐的 `high_threshold` / `low_threshold` / `margin`。
+- **glibc Docker 变体（`Dockerfile.onnx`）**：默认 [Dockerfile](Dockerfile) 保持 `alpine:3.21` 极简镜像不变；需在容器内运行 ONNX Helper 时使用基于 `debian:bookworm-slim`（glibc）的 [Dockerfile.onnx](Dockerfile.onnx)（已内置 `ffmpeg` 与零 PyTorch 的 `heard-onnx-helper`，挂载 `.onnx` 权重目录并在 `config.yaml` 中启用 `voiceprint` 即可）：
+
+```bash
+docker build -f Dockerfile.onnx -t heard-server:onnx .
 ```
 
 ## 本地运行
