@@ -164,8 +164,13 @@ impl RuntimeStatusSnapshot {
             .or_else(|| cfg.server_url.clone())
             .map(|u| u.trim().to_owned())
             .filter(|u| !u.is_empty());
-        let effective_auth_token_configured = auth_token_is_configured(startup.auth_token.as_deref())
-            || auth_token_is_configured(cfg.auth_token.as_deref());
+        let startup_server_url_configured = startup
+            .server_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+        let startup_auth_token_configured = auth_token_is_configured(startup.auth_token.as_deref());
+        let effective_auth_token_configured =
+            startup_auth_token_configured || auth_token_is_configured(cfg.auth_token.as_deref());
         Self {
             state: RecorderState::Idle.to_string(),
             active_meeting_app: None,
@@ -174,12 +179,10 @@ impl RuntimeStatusSnapshot {
             outbox_failed: 0,
             server_configured: effective_server_url.is_some(),
             server_url: effective_server_url,
-            server_url_override_active: startup.server_url.is_some(),
+            server_url_override_active: startup_server_url_configured,
             auth_token_configured: effective_auth_token_configured,
-            auth_token_override_active: startup.auth_token.is_some(),
-            auth_token_revision: u64::from(
-                startup.auth_token.is_some() || cfg.auth_token.is_some(),
-            ),
+            auth_token_override_active: startup_auth_token_configured,
+            auth_token_revision: u64::from(effective_auth_token_configured),
             auto_detect: cfg.auto_detect,
             audio_codec: cfg.audio_codec,
             data_dir: startup.data_dir.clone(),
@@ -702,6 +705,7 @@ pub struct RecorderRuntime;
 #[cfg(all(test, target_os = "macos"))]
 struct MacosTestHooks {
     tcc_probe: Arc<dyn Fn(usize) -> Option<MacosTccReadiness> + Send + Sync>,
+    mic_status_probe: Arc<dyn Fn() -> (String, bool) + Send + Sync>,
     on_capture_start: Arc<dyn Fn() -> anyhow::Error + Send + Sync>,
 }
 
@@ -1934,17 +1938,28 @@ fn start_macos_capture_with_hooks(
 }
 
 #[cfg(target_os = "macos")]
+fn query_macos_mic_status_with_hooks(#[cfg(test)] hooks: Option<&MacosTestHooks>) -> (String, bool) {
+    #[cfg(test)]
+    if let Some(h) = hooks {
+        return (h.mic_status_probe)();
+    }
+    query_macos_mic_authorization_status()
+}
+
+#[cfg(target_os = "macos")]
 fn refresh_cached_macos_tcc(
     cached_tcc: &mut Option<MacosTccReadiness>,
     audio_process_count: usize,
     #[cfg(test)] hooks: Option<&MacosTestHooks>,
 ) {
-    if cached_tcc.is_some() {
-        *cached_tcc = probe_macos_tcc_with_hooks(
-            audio_process_count,
+    if let Some(tcc) = cached_tcc.as_mut() {
+        let (microphone_status, microphone_authorized) = query_macos_mic_status_with_hooks(
             #[cfg(test)]
             hooks,
         );
+        tcc.microphone_status = microphone_status;
+        tcc.microphone_authorized = microphone_authorized;
+        tcc.audio_process_count = audio_process_count;
     }
 }
 
@@ -2705,11 +2720,21 @@ fn dispatch_macos_runtime_command(
         }
         RuntimeCommand::RefreshTcc { meta, reply } => {
             if !meta.is_expired_or_cancelled(ctx.stop_requested) {
-                *ctx.cached_tcc = probe_macos_tcc_with_hooks(
-                    ctx.process_watcher.latest_snapshots().len(),
-                    #[cfg(test)]
-                    ctx.hooks,
-                );
+                let count = ctx.process_watcher.latest_snapshots().len();
+                if ctx.cached_tcc.is_some() {
+                    refresh_cached_macos_tcc(
+                        ctx.cached_tcc,
+                        count,
+                        #[cfg(test)]
+                        ctx.hooks,
+                    );
+                } else {
+                    *ctx.cached_tcc = probe_macos_tcc_with_hooks(
+                        count,
+                        #[cfg(test)]
+                        ctx.hooks,
+                    );
+                }
                 let _ = reply.send(ctx.cached_tcc.clone());
             }
             false
@@ -6923,6 +6948,7 @@ mod tests {
         startup.auth_token = Some("   ".to_owned());
         let blank_override = RuntimeStatusSnapshot::initial(&startup, &cfg, false);
         assert!(!blank_override.auth_token_configured);
+        assert!(!blank_override.auth_token_override_active);
 
         startup.auth_token = Some("override-token".to_owned());
         let override_set = RuntimeStatusSnapshot::initial(&startup, &cfg, false);
@@ -6953,7 +6979,29 @@ mod tests {
         .save(&dir)
         .unwrap();
 
-        let handle = RecorderRuntime::spawn(RuntimeStartupArgs::new(dir.clone())).unwrap();
+        let env_resolved = ResolvedRuntimeArgs::from_cli_with_env(
+            Some(dir.clone()),
+            None,
+            None,
+            false,
+            |key| match key {
+                "HEARD_AUTH_TOKEN" => Some("env-token-44".to_owned()),
+                _ => None,
+            },
+        )
+        .unwrap();
+        let env_runtime_cfg =
+            DaemonRuntimeConfig::from_runtime(&env_resolved, DaemonCliOverrides::default())
+                .unwrap();
+        assert!(auth_token_is_configured(
+            env_runtime_cfg.effective.auth_token.as_deref()
+        ));
+        assert!(env_runtime_cfg.auth_token_override_active);
+
+        let mut startup = RuntimeStartupArgs::new(dir.clone());
+        startup.server_url = Some(String::new());
+        startup.auth_token = Some(String::new());
+        let handle = RecorderRuntime::spawn(startup).unwrap();
         let (tx, rx) = mpsc::channel::<RuntimeStatusSnapshot>();
         handle.subscribe_status(Arc::new(move |snap| {
             let _ = tx.send(snap.clone());
@@ -6962,6 +7010,7 @@ mod tests {
         let initial = handle.status_snapshot();
         assert!(initial.server_configured);
         assert!(!initial.auth_token_configured);
+        assert!(!initial.auth_token_override_active);
 
         let wait_for = |pred: &dyn Fn(&RuntimeStatusSnapshot) -> bool| -> RuntimeStatusSnapshot {
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -7024,6 +7073,7 @@ mod tests {
         handle.shutdown_and_join();
 
         let mut startup_ov = RuntimeStartupArgs::new(dir.clone());
+        startup_ov.server_url = Some(String::new());
         startup_ov.auth_token = Some("startup-override-44".to_owned());
         let handle_ov = RecorderRuntime::spawn(startup_ov).unwrap();
         let snap_ov = handle_ov.status_snapshot();
@@ -7045,11 +7095,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let mic_granted = Arc::new(AtomicBool::new(false));
-        let probe_flag = Arc::clone(&mic_granted);
+        let full_probe_calls = Arc::new(AtomicUsize::new(0));
+        let init_flag = Arc::clone(&mic_granted);
+        let init_calls = Arc::clone(&full_probe_calls);
+        let mic_flag = Arc::clone(&mic_granted);
         let start_flag = Arc::clone(&mic_granted);
         let hooks = MacosTestHooks {
             tcc_probe: Arc::new(move |audio_process_count| {
-                let authorized = probe_flag.load(Ordering::Acquire);
+                init_calls.fetch_add(1, Ordering::AcqRel);
+                let authorized = init_flag.load(Ordering::Acquire);
                 Some(MacosTccReadiness {
                     microphone_status: if authorized {
                         "Authorized".to_owned()
@@ -7066,15 +7120,25 @@ mod tests {
                     audio_process_count,
                 })
             }),
+            mic_status_probe: Arc::new(move || {
+                let authorized = mic_flag.load(Ordering::Acquire);
+                let status = if authorized {
+                    "Authorized".to_owned()
+                } else {
+                    "Not Determined".to_owned()
+                };
+                (status, authorized)
+            }),
             on_capture_start: Arc::new(move || {
                 start_flag.store(true, Ordering::Release);
                 anyhow::anyhow!("simulated capture start after TCC prompt")
             }),
         };
 
-        let handle =
-            RecorderRuntime::spawn_with_macos_test_hooks(RuntimeStartupArgs::new(dir.clone()), hooks)
-                .unwrap();
+        let mut startup = RuntimeStartupArgs::new(dir.clone());
+        startup.server_url = Some(String::new());
+        startup.auth_token = Some(String::new());
+        let handle = RecorderRuntime::spawn_with_macos_test_hooks(startup, hooks).unwrap();
         let (tx, rx) = mpsc::channel::<RuntimeStatusSnapshot>();
         handle.subscribe_status(Arc::new(move |snap| {
             let _ = tx.send(snap.clone());
@@ -7087,6 +7151,7 @@ mod tests {
                 .expect("macos_tcc populated on startup")
                 .microphone_authorized
         );
+        assert_eq!(full_probe_calls.load(Ordering::Acquire), 1);
 
         let wait_mic_authorized = |expected: bool, ctx_label: &str| {
             let deadline = Instant::now() + Duration::from_secs(1);
@@ -7110,13 +7175,11 @@ mod tests {
 
         let _ = handle.start(None, Vec::new());
         wait_mic_authorized(true, "runtime start");
-        assert!(
-            handle
-                .status_snapshot()
-                .macos_tcc
-                .unwrap()
-                .microphone_authorized
-        );
+        let after_start_tcc = handle.status_snapshot().macos_tcc.unwrap();
+        assert!(after_start_tcc.microphone_authorized);
+        assert_eq!(after_start_tcc.microphone_status, "Authorized");
+        assert_eq!(after_start_tcc.bundle_id, "app.heard.desktop");
+        assert_eq!(after_start_tcc.signing_status, "signed");
 
         mic_granted.store(false, Ordering::Release);
         let _ = handle.refresh_tcc().unwrap();
@@ -7139,6 +7202,12 @@ mod tests {
 
         let _ = handle.set_auto_detect(true);
         wait_mic_authorized(true, "set_auto_detect standby capture start");
+
+        assert_eq!(
+            full_probe_calls.load(Ordering::Acquire),
+            1,
+            "capture start and runtime TCC refresh must reuse static startup metadata without re-running full probe/codesign"
+        );
 
         handle.shutdown_and_join();
         let _ = std::fs::remove_dir_all(&dir);
