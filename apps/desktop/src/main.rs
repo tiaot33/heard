@@ -6,7 +6,7 @@ use heard_desktop::model::{
     DEFAULT_WHITELIST_HOLD_PLACEHOLDER, ProbeContext, QuickStartDraft, SettingsDraft,
     SettingsFormState, StatusTone, TokenEditAction, TrayPresentation,
     active_audio_app_rule_membership, app_rule_membership, blocked_meeting_app_names,
-    effective_server_url_for_ui, exclusion_added_feedback,
+    count_matching_installed_apps, effective_server_url_for_ui, exclusion_added_feedback,
     filter_active_audio_apps, filter_builtin_blacklist_entries, filter_builtin_meeting_apps,
     filter_installed_apps, format_active_audio_row_title, localized_alert_display, primary_alert,
     truncate_display_text, validated_web_console_url_for_settings,
@@ -91,19 +91,81 @@ fn trigger_clean_quit(g: &Arc<AppGlobals>) {
         });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeedbackSource {
+    Other,
+    ConnTest,
+    Validation,
+    StartRecording,
+    StopRecording,
+}
+
+impl FeedbackSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Other => "other",
+            Self::ConnTest => "conn_test",
+            Self::Validation => "validation",
+            Self::StartRecording => "start_recording",
+            Self::StopRecording => "stop_recording",
+        }
+    }
+
+    fn from_str(raw: &str) -> Self {
+        match raw {
+            "conn_test" => Self::ConnTest,
+            "validation" => Self::Validation,
+            "start_recording" => Self::StartRecording,
+            "stop_recording" => Self::StopRecording,
+            _ => Self::Other,
+        }
+    }
+}
+
 fn emit_feedback(
     host: &HostChannel,
     is_error: bool,
     from_tray: bool,
     message: impl Into<String>,
 ) {
+    emit_feedback_with_source(host, is_error, from_tray, FeedbackSource::Other, message);
+}
+
+fn emit_feedback_with_source(
+    host: &HostChannel,
+    is_error: bool,
+    from_tray: bool,
+    source: FeedbackSource,
+    message: impl Into<String>,
+) {
     let payload = serde_json::json!({
         "is_error": is_error,
         "from_tray": from_tray,
+        "source": source.as_str(),
         "message": message.into(),
     });
     if let Ok(json_val) = serde_json::from_value::<JsonValue>(payload) {
         let _ = host.send("ui_feedback", json_val);
+    }
+}
+
+fn stop_error_feedback_source(err_raw: &str) -> FeedbackSource {
+    if err_raw.contains("failed to seal recording") {
+        FeedbackSource::Other
+    } else {
+        FeedbackSource::StopRecording
+    }
+}
+
+fn feedback_superseded_by_state(source: FeedbackSource, next_state: &str) -> bool {
+    match source {
+        FeedbackSource::StartRecording => {
+            matches!(next_state, "recording" | "recovering_tap")
+        }
+        FeedbackSource::StopRecording => {
+            matches!(next_state, "idle" | "standby_preroll")
+        }
+        FeedbackSource::Other | FeedbackSource::ConnTest | FeedbackSource::Validation => false,
     }
 }
 
@@ -333,7 +395,7 @@ fn number_field(
 
 /// One numbered line of the first-run checklist; the number becomes a check mark once done.
 fn setup_step(
-    number: &'static str,
+    number: impl Fn() -> &'static str + 'static,
     title: impl Fn() -> &'static str + 'static,
     desc: impl Fn() -> &'static str + 'static,
     done: impl Fn() -> bool + Copy + 'static,
@@ -351,7 +413,7 @@ fn setup_step(
                 .justify_center()
                 .bg(move || if done() { theme().primary } else { theme().muted })
                 .child(
-                    text(move || if done() { "✓" } else { number })
+                    text(move || if done() { "✓" } else { number() })
                         .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || {
@@ -439,13 +501,27 @@ pub fn HeardDesktopApp() -> impl IntoElement {
 
     let feedback_msg = signal(None::<String>);
     let feedback_is_error = signal(false);
-    let feedback_from_conn_test = signal(false);
+    let feedback_source = signal(FeedbackSource::Other);
     let last_tray_error = signal(None::<String>);
+    let last_tray_error_source = signal(FeedbackSource::Other);
+    let save_in_flight = signal(false);
 
+    let set_feedback_with_source =
+        move |is_err: bool, source: FeedbackSource, msg: Option<String>| {
+            feedback_source.set(source);
+            feedback_is_error.set(is_err);
+            feedback_msg.set(msg);
+        };
     let set_feedback = move |is_err: bool, from_conn_test: bool, msg: Option<String>| {
-        feedback_from_conn_test.set(from_conn_test);
-        feedback_is_error.set(is_err);
-        feedback_msg.set(msg);
+        set_feedback_with_source(
+            is_err,
+            if from_conn_test {
+                FeedbackSource::ConnTest
+            } else {
+                FeedbackSource::Other
+            },
+            msg,
+        );
     };
 
     let apply_language_pref = {
@@ -483,7 +559,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         conn_test_sig.update(|st| {
             st.invalidate();
         });
-        if feedback_from_conn_test.get_untracked() {
+        if feedback_source.get_untracked() == FeedbackSource::ConnTest {
             set_feedback(false, false, None);
         }
     };
@@ -494,7 +570,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         conn_test_sig.update(|st| {
             invalidated = st.reconcile_context(&ctx);
         });
-        if invalidated && feedback_from_conn_test.get_untracked() {
+        if invalidated && feedback_source.get_untracked() == FeedbackSource::ConnTest {
             set_feedback(false, false, None);
         }
     };
@@ -556,8 +632,10 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     };
 
     let open_quick_start = move || {
-        quick_start_returns_to_settings
-            .set(window_mode.get_untracked() == ActiveWindowMode::Settings);
+        let current_mode = window_mode.get_untracked();
+        if current_mode != ActiveWindowMode::QuickStart {
+            quick_start_returns_to_settings.set(current_mode == ActiveWindowMode::Settings);
+        }
         window_mounted.set(true);
         window_mode.set(ActiveWindowMode::QuickStart);
         window_focus_tick.update(|n| *n = n.wrapping_add(1));
@@ -608,24 +686,45 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     });
 
     {
-        // A start/stop error is superseded once the recorder actually changes state (e.g. a start
-        // that timed out behind a macOS permission prompt and then began recording anyway).
+        // Only clear a start/stop error once the recorder enters the state that supersedes it
+        // (e.g. a start that timed out behind a macOS permission prompt and then began recording),
+        // leaving save, upload, and sealing errors intact.
         let last_state: Rc<RefCell<String>> =
             Rc::new(RefCell::new(status_sig.get_untracked().state));
         effect(move || {
             let state = status_sig.get().state;
             let mut prev = last_state.borrow_mut();
             if *prev != state {
+                let next_state = state.clone();
                 *prev = state;
-                if last_tray_error.get_untracked().is_some() {
+                if last_tray_error.get_untracked().is_some()
+                    && feedback_superseded_by_state(
+                        last_tray_error_source.get_untracked(),
+                        &next_state,
+                    )
+                {
                     last_tray_error.set(None);
+                    last_tray_error_source.set(FeedbackSource::Other);
                 }
-                if feedback_is_error.get_untracked() && !feedback_from_conn_test.get_untracked() {
+                if feedback_is_error.get_untracked()
+                    && feedback_superseded_by_state(feedback_source.get_untracked(), &next_state)
+                {
                     set_feedback(false, false, None);
                 }
             }
         });
     }
+
+    effect(move || {
+        let has_field_errors =
+            form_sig.get().draft.field_errors(locale_sig.get()).count() > 0;
+        if !has_field_errors
+            && feedback_is_error.get_untracked()
+            && feedback_source.get_untracked() == FeedbackSource::Validation
+        {
+            set_feedback(false, false, None);
+        }
+    });
 
     {
         let last_notified_alert: Rc<RefCell<Option<PlatformAlertKind>>> = Rc::new(RefCell::new(None));
@@ -663,9 +762,15 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 .get("from_tray")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let source = json_val
+                .get("source")
+                .and_then(|v| v.as_str())
+                .map(FeedbackSource::from_str)
+                .unwrap_or(FeedbackSource::Other);
             if let Some(msg) = json_val.get("message").and_then(|v| v.as_str()) {
-                set_feedback(is_err, false, Some(msg.to_owned()));
+                set_feedback_with_source(is_err, source, Some(msg.to_owned()));
                 if is_err && from_tray {
+                    last_tray_error_source.set(source);
                     last_tray_error.set(Some(msg.to_owned()));
                     drop(show_notification(Notification::new(
                         "heard-tray-error",
@@ -674,6 +779,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     )));
                 } else if !is_err && from_tray {
                     last_tray_error.set(None);
+                    last_tray_error_source.set(FeedbackSource::Other);
                 }
             }
         }
@@ -690,6 +796,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     {
         let g_sd = Arc::clone(&g);
         on_host_event("save_done", move |val| {
+            save_in_flight.set(false);
             let save_seq = serde_json::to_value(val)
                 .ok()
                 .and_then(|v| v.get("save_seq").and_then(|r| r.as_u64()));
@@ -702,6 +809,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     }
 
     on_host_event("save_failed", move |val| {
+        save_in_flight.set(false);
         let save_seq = serde_json::to_value(val)
             .ok()
             .and_then(|v| v.get("save_seq").and_then(|r| r.as_u64()));
@@ -834,11 +942,13 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                     );
                                 }
                                 Err(err) => {
-                                    emit_feedback(
+                                    let err_raw = format!("{err:#}");
+                                    emit_feedback_with_source(
                                         &host,
                                         true,
                                         true,
-                                        locale.fmt_stop_failed(&format!("{err:#}")),
+                                        stop_error_feedback_source(&err_raw),
+                                        locale.fmt_stop_failed(&err_raw),
                                     );
                                 }
                             }
@@ -853,10 +963,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                     );
                                 }
                                 Err(err) => {
-                                    emit_feedback(
+                                    emit_feedback_with_source(
                                         &host,
                                         true,
                                         true,
+                                        FeedbackSource::StartRecording,
                                         locale.fmt_start_failed(&format!("{err:#}")),
                                     );
                                 }
@@ -896,9 +1007,23 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     });
                 }),
                 on_flush_outbox: Box::new(move || {
-                    let runtime = g_flush.runtime.clone();
+                    let status = status_sig.get_untracked();
                     let host = g_flush.host.clone();
                     let locale = locale_sig.get_untracked();
+                    if !status.server_configured {
+                        emit_feedback(&host, true, true, locale.t().outbox_no_server_hint);
+                        return;
+                    }
+                    if status.outbox_pending == 0 {
+                        emit_feedback(
+                            &host,
+                            false,
+                            true,
+                            locale.t().feedback_outbox_nothing_pending,
+                        );
+                        return;
+                    }
+                    let runtime = g_flush.runtime.clone();
                     let _ = thread::spawn(move || match runtime.flush_outbox() {
                         Ok(()) => emit_feedback(
                             &host,
@@ -957,6 +1082,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 }),
                 on_dismiss_tray_error: Box::new(move || {
                     last_tray_error.set(None);
+                    last_tray_error_source.set(FeedbackSource::Other);
                 }),
                 on_quit: Box::new(move || {
                     trigger_clean_quit(&g_quit);
@@ -992,7 +1118,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         .attributes(hide_on_close_attrs())
         .open(window_mounted)
         .on_close_press(move |_| {
-            window_mode.set(ActiveWindowMode::Hidden);
+            if window_mode.get_untracked() == ActiveWindowMode::QuickStart {
+                leave_quick_start();
+            } else {
+                window_mode.set(ActiveWindowMode::Hidden);
+            }
         })
         .content(move || {
             let win = current_window();
@@ -1096,15 +1226,24 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             .text_size(px(12.0))
                                             .text_color(move || theme().foreground),
                                     )
-                                    .child(styled_input(
-                                        move || quick_dialog_draft_sig.get().title_hint,
-                                        move |next| {
-                                            quick_dialog_draft_sig
-                                                .update(|d| d.title_hint = next.to_owned());
-                                        },
-                                        move || locale_sig.get().t().meeting_title_placeholder,
-                                        false,
-                                    )),
+                                    .child(
+                                        styled_input(
+                                            move || quick_dialog_draft_sig.get().title_hint,
+                                            move |next| {
+                                                quick_dialog_draft_sig
+                                                    .update(|d| d.title_hint = next.to_owned());
+                                            },
+                                            move || locale_sig.get().t().meeting_title_placeholder,
+                                            false,
+                                        )
+                                        .readonly(move || {
+                                            TrayPresentation::from_status(
+                                                &status_sig.get(),
+                                                locale_sig.get(),
+                                            )
+                                            .is_recording
+                                        }),
+                                    ),
                             )
                             .child(
                                 view()
@@ -1114,16 +1253,35 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             .text_size(px(12.0))
                                             .text_color(move || theme().foreground),
                                     )
-                                    .child(styled_input(
-                                        move || quick_dialog_draft_sig.get().tags_input,
-                                        move |next| {
-                                            quick_dialog_draft_sig
-                                                .update(|d| d.tags_input = next.to_owned());
-                                        },
-                                        move || locale_sig.get().t().tags_placeholder,
-                                        false,
-                                    )),
+                                    .child(
+                                        styled_input(
+                                            move || quick_dialog_draft_sig.get().tags_input,
+                                            move |next| {
+                                                quick_dialog_draft_sig
+                                                    .update(|d| d.tags_input = next.to_owned());
+                                            },
+                                            move || locale_sig.get().t().tags_placeholder,
+                                            false,
+                                        )
+                                        .readonly(move || {
+                                            TrayPresentation::from_status(
+                                                &status_sig.get(),
+                                                locale_sig.get(),
+                                            )
+                                            .is_recording
+                                        }),
+                                    ),
                             )
+                            .child(when(
+                                move || {
+                                    TrayPresentation::from_status(
+                                        &status_sig.get(),
+                                        locale_sig.get(),
+                                    )
+                                    .is_recording
+                                },
+                                move || hint_text(move || locale_sig.get().t().manual_inputs_locked),
+                            ))
                             .child(
                                 view()
                                     .flex_row()
@@ -1141,13 +1299,21 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                     .child(
                                         button()
                                             .on_press(move || {
+                                                let locale = locale_sig.get_untracked();
+                                                if TrayPresentation::from_status(
+                                                    &status_sig.get_untracked(),
+                                                    locale,
+                                                )
+                                                .is_recording
+                                                {
+                                                    return;
+                                                }
                                                 let (title_hint, tags) = quick_dialog_draft_sig
                                                     .get()
                                                     .into_start_args();
                                                 leave_quick_start();
                                                 let runtime = g_go.runtime.clone();
                                                 let host = g_go.host.clone();
-                                                let locale = locale_sig.get_untracked();
                                                 let _ = thread::spawn(move || {
                                                     match runtime.start(title_hint, tags) {
                                                         Ok(_) => {
@@ -1159,10 +1325,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 locale.t().feedback_recording_started,
                                                             );
                                                         }
-                                                        Err(err) => emit_feedback(
+                                                        Err(err) => emit_feedback_with_source(
                                                             &host,
                                                             true,
                                                             true,
+                                                            FeedbackSource::StartRecording,
                                                             locale.fmt_start_failed(&format!(
                                                                 "{err:#}"
                                                             )),
@@ -1174,6 +1341,18 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             .py(px(6.0))
                                             .rounded(px(6.0))
                                             .bg(move || theme().primary)
+                                            .opacity(move || {
+                                                if TrayPresentation::from_status(
+                                                    &status_sig.get(),
+                                                    locale_sig.get(),
+                                                )
+                                                .is_recording
+                                                {
+                                                    0.45_f32
+                                                } else {
+                                                    1.0_f32
+                                                }
+                                            })
                                             .child(
                                                 text(move || {
                                                     locale_sig.get().t().tray_start_recording
@@ -1274,10 +1453,31 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 let runtime = g_m.runtime.clone();
                                 let host = g_m.host.clone();
                                 let locale = locale_sig.get_untracked();
-                                request_microphone_access(move |_granted| {
-                                    let _ = thread::spawn(move || {
-                                        let _ = runtime.refresh_tcc();
-                                        emit_feedback(&host, false, false, locale.t().feedback_tcc_refreshed);
+                                request_microphone_access(move |granted| {
+                                    let _ = thread::spawn(move || match runtime.refresh_tcc() {
+                                        Ok(_) => {
+                                            if granted {
+                                                emit_feedback(
+                                                    &host,
+                                                    false,
+                                                    false,
+                                                    locale.t().feedback_tcc_refreshed,
+                                                );
+                                            } else {
+                                                emit_feedback(
+                                                    &host,
+                                                    true,
+                                                    false,
+                                                    locale.t().feedback_mic_denied_hint,
+                                                );
+                                            }
+                                        }
+                                        Err(err) => emit_feedback(
+                                            &host,
+                                            true,
+                                            false,
+                                            locale.fmt_tcc_refresh_failed(&format!("{err:#}")),
+                                        ),
                                     });
                                 });
                             }
@@ -1286,6 +1486,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         let request_mic_perm = request_mic.clone();
 
                         let do_save = move || {
+                            if save_in_flight.get_untracked() {
+                                return;
+                            }
                             let locale = locale_sig.get_untracked();
                             revert_confirm.set(false);
                             if !form_sig.with_untracked(SettingsFormState::is_dirty) {
@@ -1303,10 +1506,21 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             let (save_seq, delta) = match begin_res {
                                 Ok(pair) => pair,
                                 Err(err_msg) => {
-                                    if form_sig.with_untracked(|f| f.draft.field_errors(locale).count()) > 0 {
+                                    let has_field_errors = form_sig
+                                        .with_untracked(|f| f.draft.field_errors(locale).count())
+                                        > 0;
+                                    if has_field_errors {
                                         advanced_open.set(true);
                                     }
-                                    set_feedback(true, false, Some(err_msg));
+                                    set_feedback_with_source(
+                                        true,
+                                        if has_field_errors {
+                                            FeedbackSource::Validation
+                                        } else {
+                                            FeedbackSource::Other
+                                        },
+                                        Some(err_msg),
+                                    );
                                     return;
                                 }
                             };
@@ -1316,6 +1530,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             }
                             let runtime = g_save.runtime.clone();
                             let host = g_save.host.clone();
+                            save_in_flight.set(true);
                             set_feedback(
                                 false,
                                 false,
@@ -1433,12 +1648,19 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 false,
                                                                 locale.t().feedback_recording_stopped,
                                                             ),
-                                                            Err(err) => emit_feedback(
-                                                                &host,
-                                                                true,
-                                                                false,
-                                                                locale.fmt_stop_failed(&format!("{err:#}")),
-                                                            ),
+                                                            Err(err) => {
+                                                                let err_raw = format!("{err:#}");
+                                                                emit_feedback_with_source(
+                                                                    &host,
+                                                                    true,
+                                                                    false,
+                                                                    stop_error_feedback_source(
+                                                                        &err_raw,
+                                                                    ),
+                                                                    locale
+                                                                        .fmt_stop_failed(&err_raw),
+                                                                );
+                                                            }
                                                         });
                                                     })
                                                     .px(px(10.0))
@@ -1564,39 +1786,49 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             .text_color(move || theme().foreground),
                                     )
                                     .child(setup_step(
-                                        "1",
+                                        || "1",
                                         move || locale_sig.get().t().setup_step_server,
                                         move || locale_sig.get().t().setup_step_server_desc,
                                         server_done,
                                     ))
+                                    .child(when(
+                                        move || status_sig.get().macos_tcc.is_some(),
+                                        move || {
+                                            let req_setup = req_setup.clone();
+                                            setup_step(
+                                                || "2",
+                                                move || locale_sig.get().t().setup_step_mic,
+                                                move || locale_sig.get().t().setup_step_mic_desc,
+                                                mic_done,
+                                            )
+                                            .child(when(
+                                                move || !mic_done(),
+                                                move || {
+                                                    let req = req_setup.clone();
+                                                    secondary_button(
+                                                        move || {
+                                                            let t = locale_sig.get().t();
+                                                            if mic_denied() {
+                                                                t.btn_mic_privacy
+                                                            } else {
+                                                                t.btn_allow_mic
+                                                            }
+                                                        },
+                                                        req,
+                                                    )
+                                                },
+                                            ))
+                                        },
+                                    ))
                                     .child(
                                         setup_step(
-                                            "2",
-                                            move || locale_sig.get().t().setup_step_mic,
-                                            move || locale_sig.get().t().setup_step_mic_desc,
-                                            mic_done,
-                                        )
-                                        .child(when(
-                                            move || !mic_done(),
                                             move || {
-                                                let req = req_setup.clone();
-                                                secondary_button(
-                                                    move || {
-                                                        let t = locale_sig.get().t();
-                                                        if mic_denied() {
-                                                            t.btn_mic_privacy
-                                                        } else {
-                                                            t.btn_allow_mic
-                                                        }
-                                                    },
-                                                    req,
-                                                )
+                                                if status_sig.get().macos_tcc.is_some() {
+                                                    "3"
+                                                } else {
+                                                    "2"
+                                                }
                                             },
-                                        )),
-                                    )
-                                    .child(
-                                        setup_step(
-                                            "3",
                                             move || locale_sig.get().t().setup_step_auto,
                                             move || locale_sig.get().t().setup_step_auto_desc,
                                             auto_done,
@@ -1637,9 +1869,15 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 )
                                 .child(
                                     text(move || {
-                                        let t = locale_sig.get().t();
-                                        if status_sig.get().auto_detect {
+                                        let locale = locale_sig.get();
+                                        let t = locale.t();
+                                        let st = status_sig.get();
+                                        if st.auto_detect {
                                             t.auto_record_on_desc
+                                        } else if TrayPresentation::from_status(&st, locale)
+                                            .is_recording
+                                        {
+                                            t.auto_record_off_while_recording_desc
                                         } else {
                                             t.auto_record_off_desc
                                         }
@@ -2087,48 +2325,75 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .flex_row()
                                                 .justify_end()
                                                 .pt(px(4.0))
-                                                .child(secondary_button(
-                                                    move || locale_sig.get().t().flush_outbox,
-                                                    move || {
-                                                        if !status_sig.get_untracked().server_configured {
-                                                            set_feedback(
-                                                                true,
-                                                                false,
-                                                                Some(
-                                                                    locale_sig
-                                                                        .get_untracked()
-                                                                        .t()
-                                                                        .outbox_no_server_hint
-                                                                        .to_owned(),
-                                                                ),
-                                                            );
-                                                            return;
-                                                        }
-                                                        let runtime = g_flush_btn.runtime.clone();
-                                                        let host = g_flush_btn.host.clone();
-                                                        let locale = locale_sig.get_untracked();
-                                                        let _ = thread::spawn(move || {
-                                                            match runtime.flush_outbox() {
-                                                                Ok(()) => emit_feedback(
-                                                                    &host,
-                                                                    false,
-                                                                    false,
-                                                                    locale
-                                                                        .t()
-                                                                        .feedback_outbox_flush_triggered,
-                                                                ),
-                                                                Err(err) => emit_feedback(
-                                                                    &host,
+                                                .child(
+                                                    secondary_button(
+                                                        move || locale_sig.get().t().flush_outbox,
+                                                        move || {
+                                                            let st = status_sig.get_untracked();
+                                                            let locale = locale_sig.get_untracked();
+                                                            if !st.server_configured {
+                                                                set_feedback(
                                                                     true,
                                                                     false,
-                                                                    locale.localize_runtime_error(
-                                                                        &format!("{err:#}"),
+                                                                    Some(
+                                                                        locale
+                                                                            .t()
+                                                                            .outbox_no_server_hint
+                                                                            .to_owned(),
                                                                     ),
-                                                                ),
+                                                                );
+                                                                return;
                                                             }
-                                                        });
-                                                    },
-                                                )),
+                                                            if st.outbox_pending == 0 {
+                                                                set_feedback(
+                                                                    false,
+                                                                    false,
+                                                                    Some(
+                                                                        locale
+                                                                            .t()
+                                                                            .feedback_outbox_nothing_pending
+                                                                            .to_owned(),
+                                                                    ),
+                                                                );
+                                                                return;
+                                                            }
+                                                            let runtime =
+                                                                g_flush_btn.runtime.clone();
+                                                            let host = g_flush_btn.host.clone();
+                                                            let _ = thread::spawn(move || {
+                                                                match runtime.flush_outbox() {
+                                                                    Ok(()) => emit_feedback(
+                                                                        &host,
+                                                                        false,
+                                                                        false,
+                                                                        locale
+                                                                            .t()
+                                                                            .feedback_outbox_flush_triggered,
+                                                                    ),
+                                                                    Err(err) => emit_feedback(
+                                                                        &host,
+                                                                        true,
+                                                                        false,
+                                                                        locale
+                                                                            .localize_runtime_error(
+                                                                                &format!("{err:#}"),
+                                                                            ),
+                                                                    ),
+                                                                }
+                                                            });
+                                                        },
+                                                    )
+                                                    .opacity(move || {
+                                                        let st = status_sig.get();
+                                                        if st.server_configured
+                                                            && st.outbox_pending > 0
+                                                        {
+                                                            1.0_f32
+                                                        } else {
+                                                            0.45_f32
+                                                        }
+                                                    }),
+                                                ),
                                         )
                                         .child(when(
                                             move || !status_sig.get().server_configured,
@@ -2252,6 +2517,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         move || {
                                                             filter_builtin_meeting_apps(
                                                                 &builtin_meeting_search.get(),
+                                                                locale_sig.get(),
                                                             )
                                                             .into_iter()
                                                             .map(|s| s.key.to_owned())
@@ -3478,16 +3744,25 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             ))
                                             .child(when(
                                                 move || {
-                                                    let total = installed_apps_sig.get().len();
-                                                    picker_search.get().trim().is_empty()
-                                                        && total > INSTALLED_APPS_RENDER_CAP
+                                                    count_matching_installed_apps(
+                                                        &installed_apps_sig.get(),
+                                                        &picker_search.get(),
+                                                    ) > INSTALLED_APPS_RENDER_CAP
                                                 },
                                                 move || {
                                                     text(move || {
-                                                        locale_sig.get().fmt_installed_apps_cap_hint(
-                                                            INSTALLED_APPS_RENDER_CAP,
-                                                            installed_apps_sig.get().len(),
-                                                        )
+                                                        let query = picker_search.get();
+                                                        let total = count_matching_installed_apps(
+                                                            &installed_apps_sig.get(),
+                                                            &query,
+                                                        );
+                                                        locale_sig
+                                                            .get()
+                                                            .fmt_installed_apps_cap_hint(
+                                                                INSTALLED_APPS_RENDER_CAP,
+                                                                total,
+                                                                !query.trim().is_empty(),
+                                                            )
                                                     })
                                                     .text_size(px(10.5))
                                                     .text_color(move || theme().muted_foreground)
@@ -3583,14 +3858,21 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                         .t()
                                                                         .feedback_recording_stopped,
                                                                 ),
-                                                                Err(err) => emit_feedback(
-                                                                    &host,
-                                                                    true,
-                                                                    false,
-                                                                    locale.fmt_stop_failed(
-                                                                        &format!("{err:#}"),
-                                                                    ),
-                                                                ),
+                                                                Err(err) => {
+                                                                    let err_raw =
+                                                                        format!("{err:#}");
+                                                                    emit_feedback_with_source(
+                                                                        &host,
+                                                                        true,
+                                                                        false,
+                                                                        stop_error_feedback_source(
+                                                                            &err_raw,
+                                                                        ),
+                                                                        locale.fmt_stop_failed(
+                                                                            &err_raw,
+                                                                        ),
+                                                                    );
+                                                                }
                                                             }
                                                         } else {
                                                             match runtime.start(title_hint, tags) {
@@ -3607,14 +3889,17 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                             .feedback_recording_started,
                                                                     );
                                                                 }
-                                                                Err(err) => emit_feedback(
-                                                                    &host,
-                                                                    true,
-                                                                    false,
-                                                                    locale.fmt_start_failed(
-                                                                        &format!("{err:#}"),
-                                                                    ),
-                                                                ),
+                                                                Err(err) => {
+                                                                    emit_feedback_with_source(
+                                                                        &host,
+                                                                        true,
+                                                                        false,
+                                                                        FeedbackSource::StartRecording,
+                                                                        locale.fmt_start_failed(
+                                                                            &format!("{err:#}"),
+                                                                        ),
+                                                                    );
+                                                                }
                                                             }
                                                         }
                                                     });
@@ -4207,7 +4492,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     view().flex_1().child(
                         text(move || {
                             let locale = locale_sig.get();
-                            if feedback_from_conn_test.get()
+                            if feedback_source.get() == FeedbackSource::ConnTest
                                 && let Some(d) = conn_test_sig.get().display_for(locale)
                             {
                                 return d.message;
@@ -4292,7 +4577,13 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 .py(px(6.0))
                                 .rounded(px(6.0))
                                 .bg(move || theme().primary)
-                                .opacity(move || if form_sig.get().is_dirty() { 1.0_f32 } else { 0.45 })
+                                .opacity(move || {
+                                    if form_sig.get().is_dirty() && !save_in_flight.get() {
+                                        1.0_f32
+                                    } else {
+                                        0.45
+                                    }
+                                })
                                 .child(
                                     text(move || locale_sig.get().t().btn_save_settings)
                                         .text_size(px(12.0))
@@ -4432,4 +4723,57 @@ fn main() -> std::process::ExitCode {
 
     runtime.shutdown_and_join();
     exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_transitions_only_clear_matching_start_or_stop_errors() {
+        assert!(feedback_superseded_by_state(
+            FeedbackSource::StartRecording,
+            "recording"
+        ));
+        assert!(feedback_superseded_by_state(
+            FeedbackSource::StartRecording,
+            "recovering_tap"
+        ));
+        assert!(!feedback_superseded_by_state(
+            FeedbackSource::StartRecording,
+            "idle"
+        ));
+
+        assert!(feedback_superseded_by_state(
+            FeedbackSource::StopRecording,
+            "idle"
+        ));
+        assert!(feedback_superseded_by_state(
+            FeedbackSource::StopRecording,
+            "standby_preroll"
+        ));
+        assert!(!feedback_superseded_by_state(
+            FeedbackSource::StopRecording,
+            "recording"
+        ));
+
+        // Save/upload/sealing/validation/conn-test errors must never be wiped by recorder state changes.
+        for src in [
+            FeedbackSource::Other,
+            FeedbackSource::ConnTest,
+            FeedbackSource::Validation,
+        ] {
+            for state in ["idle", "standby_preroll", "recording", "recovering_tap", "sealing"] {
+                assert!(!feedback_superseded_by_state(src, state));
+            }
+        }
+        assert_eq!(
+            stop_error_feedback_source("failed to seal recording: disk full"),
+            FeedbackSource::Other
+        );
+        assert_eq!(
+            stop_error_feedback_source("timed out waiting for recorder runtime stop"),
+            FeedbackSource::StopRecording
+        );
+    }
 }

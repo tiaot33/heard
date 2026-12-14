@@ -1333,13 +1333,23 @@ pub fn blocked_meeting_app_names(draft: &SettingsDraft, locale: Locale) -> Vec<S
     let mut out = Vec::new();
     if draft.use_builtin_meeting_apps {
         for spec in BUILTIN_MEETING_APPS {
-            if draft.is_builtin_meeting_enabled(spec.key)
-                && spec
+            if draft.is_builtin_meeting_enabled(spec.key) {
+                let matched: Vec<&str> = spec
                     .identifiers
                     .iter()
-                    .any(|id| blacklist.classify_identifier(id).is_some())
-            {
-                out.push(locale.builtin_meeting_display_name(spec.key).to_owned());
+                    .copied()
+                    .filter(|id| blacklist.classify_identifier(id).is_some())
+                    .collect();
+                if !matched.is_empty() {
+                    let display = locale.builtin_meeting_display_name(spec.key);
+                    if spec.category == heard_recorder::detect::rules::MeetingAppCategory::Browser
+                        && matched.len() < spec.identifiers.len()
+                    {
+                        out.push(format!("{display} ({})", matched.join(", ")));
+                    } else {
+                        out.push(display.to_owned());
+                    }
+                }
             }
         }
     }
@@ -1372,9 +1382,17 @@ pub fn is_background_system_process(app: &ActiveAudioAppSnapshot) -> bool {
     if id == "app.heard.desktop" {
         return true;
     }
-    (id.starts_with("com.apple.") || !id.contains('.'))
+    if app.classification != heard_recorder::runtime::AudioAppClassification::Normal {
+        return false;
+    }
+    let lowercase_single_token = !app.app_name.is_empty()
         && !app.app_name.contains(' ')
-        && app.app_name.chars().all(|c| !c.is_ascii_uppercase())
+        && app.app_name.chars().all(|c| !c.is_ascii_uppercase());
+    if !lowercase_single_token {
+        return false;
+    }
+    id.starts_with("com.apple.")
+        || (!id.contains('.') && app.app_name.ends_with('d') && app.app_name.len() >= 4)
 }
 
 pub fn active_audio_app_rule_membership(
@@ -1407,6 +1425,19 @@ pub fn filter_active_audio_apps(
         .collect()
 }
 
+fn installed_app_matches_query(app: &InstalledApp, q: &str) -> bool {
+    q.is_empty()
+        || app.display_name.to_ascii_lowercase().contains(q)
+        || app.identifier.to_ascii_lowercase().contains(q)
+}
+
+pub fn count_matching_installed_apps(apps: &[InstalledApp], query: &str) -> usize {
+    let q = query.trim().to_ascii_lowercase();
+    apps.iter()
+        .filter(|app| installed_app_matches_query(app, &q))
+        .count()
+}
+
 pub fn filter_installed_apps(
     apps: &[InstalledApp],
     query: &str,
@@ -1414,17 +1445,16 @@ pub fn filter_installed_apps(
 ) -> Vec<InstalledApp> {
     let q = query.trim().to_ascii_lowercase();
     apps.iter()
-        .filter(|app| {
-            q.is_empty()
-                || app.display_name.to_ascii_lowercase().contains(&q)
-                || app.identifier.to_ascii_lowercase().contains(&q)
-        })
+        .filter(|app| installed_app_matches_query(app, &q))
         .take(limit)
         .cloned()
         .collect()
 }
 
-pub fn filter_builtin_meeting_apps(query: &str) -> Vec<&'static BuiltinMeetingAppSpec> {
+pub fn filter_builtin_meeting_apps(
+    query: &str,
+    locale: Locale,
+) -> Vec<&'static BuiltinMeetingAppSpec> {
     let q = query.trim().to_ascii_lowercase();
     BUILTIN_MEETING_APPS
         .iter()
@@ -1432,6 +1462,10 @@ pub fn filter_builtin_meeting_apps(query: &str) -> Vec<&'static BuiltinMeetingAp
             q.is_empty()
                 || spec.key.contains(&q)
                 || spec.display_name.to_ascii_lowercase().contains(&q)
+                || locale
+                    .builtin_meeting_display_name(spec.key)
+                    .to_ascii_lowercase()
+                    .contains(&q)
                 || spec.identifiers.iter().any(|id| id.contains(&q))
         })
         .collect()
@@ -2947,9 +2981,32 @@ mod tests {
         ];
         assert_eq!(filter_active_audio_apps(&active, "jd.me").len(), 1);
         assert_eq!(filter_active_audio_apps(&active, "京me").len(), 1);
-        assert!(filter_builtin_meeting_apps("discord").iter().any(|s| s.key == "discord"));
-        assert!(filter_builtin_meeting_apps("welink").iter().any(|s| s.key == "welink"));
-        assert!(filter_builtin_meeting_apps("京me").iter().any(|s| s.key == "jd_me"));
+        assert!(
+            filter_builtin_meeting_apps("discord", Locale::En)
+                .iter()
+                .any(|s| s.key == "discord")
+        );
+        assert!(
+            filter_builtin_meeting_apps("welink", Locale::En)
+                .iter()
+                .any(|s| s.key == "welink")
+        );
+        assert!(
+            filter_builtin_meeting_apps("京me", Locale::ZhCn)
+                .iter()
+                .any(|s| s.key == "jd_me")
+        );
+        assert!(
+            filter_builtin_meeting_apps("浏览器", Locale::ZhCn)
+                .iter()
+                .any(|s| s.key == "browser"),
+            "localized Chinese display names must be searchable"
+        );
+        assert!(
+            filter_builtin_meeting_apps("飞书", Locale::ZhCn)
+                .iter()
+                .any(|s| s.key == "feishu")
+        );
         assert!(
             filter_builtin_blacklist_entries("spotify")
                 .iter()
@@ -3243,7 +3300,7 @@ mod tests {
         let mut bad_hold = SettingsDraft::from_config(&persisted);
         bad_hold.whitelist_trigger_hold_secs = "99".to_owned();
         let err = bad_hold.build_save_delta(&baseline, Locale::ZhCn).unwrap_err();
-        assert!(err.contains("通话持续多久才开始录"), "expected zh-CN hold error, got: {err}");
+        assert!(err.contains("自定义会议应用持续多久才开始录"), "expected zh-CN hold error, got: {err}");
 
         let mut reuse_tok = SettingsDraft::from_config(&persisted);
         reuse_tok.server_url = "https://new.example.com".to_owned();
@@ -3346,6 +3403,17 @@ mod tests {
         );
 
         let msg = form
+            .pick_add_to_exclusion_blacklist("com.google.chrome", Locale::ZhCn)
+            .unwrap();
+        let (warn, feedback) = exclusion_added_feedback("com.google.chrome", msg, Locale::ZhCn);
+        assert!(warn);
+        assert!(feedback.contains("com.google.chrome"), "{feedback}");
+        assert_eq!(
+            blocked_meeting_app_names(&form.draft, Locale::ZhCn),
+            vec!["飞书", "网页会议（浏览器） (com.google.chrome)"]
+        );
+
+        let msg = form
             .pick_add_to_exclusion_blacklist("com.spotify.client", Locale::En)
             .unwrap();
         let (warn, _) = exclusion_added_feedback("com.spotify.client", msg, Locale::En);
@@ -3360,27 +3428,46 @@ mod tests {
 
     #[test]
     fn active_audio_picker_hides_background_system_daemons() {
-        let app = |name: &str, id: &str| ActiveAudioAppSnapshot {
-            app_name: name.to_owned(),
-            identifier: id.to_owned(),
-            match_identifiers: Vec::new(),
-            is_output_active: true,
-            is_input_active: false,
-            classification: AudioAppClassification::Normal,
+        let app = |name: &str, id: &str, classification: AudioAppClassification| {
+            ActiveAudioAppSnapshot {
+                app_name: name.to_owned(),
+                identifier: id.to_owned(),
+                match_identifiers: Vec::new(),
+                is_output_active: true,
+                is_input_active: false,
+                classification,
+            }
         };
         let apps = vec![
-            app("corespeechd", "com.apple.corespeech"),
-            app("systemsoundserverd", "systemsoundserverd"),
-            app("zoom.us", "us.zoom.xos"),
-            app("FaceTime", "com.apple.FaceTime"),
-            app("Heard", "app.heard.desktop"),
-            app("Lark", "com.electron.lark"),
+            app("corespeechd", "com.apple.corespeech", AudioAppClassification::Normal),
+            app("systemsoundserverd", "systemsoundserverd", AudioAppClassification::Normal),
+            app("obs", "obs", AudioAppClassification::Normal),
+            app("discord", "discord", AudioAppClassification::MeetingBuiltIn),
+            app("zoom.us", "us.zoom.xos", AudioAppClassification::MeetingBuiltIn),
+            app("FaceTime", "com.apple.FaceTime", AudioAppClassification::MeetingBuiltIn),
+            app("Heard", "app.heard.desktop", AudioAppClassification::Normal),
+            app("Lark", "com.electron.lark", AudioAppClassification::MeetingBuiltIn),
         ];
         let names: Vec<String> = filter_active_audio_apps(&apps, "")
             .into_iter()
             .map(|a| a.app_name)
             .collect();
-        assert_eq!(names, vec!["zoom.us", "FaceTime", "Lark"]);
+        assert_eq!(names, vec!["obs", "discord", "zoom.us", "FaceTime", "Lark"]);
+    }
+
+    #[test]
+    fn count_matching_installed_apps_tracks_search_truncation() {
+        let apps: Vec<InstalledApp> = (0..12)
+            .map(|i| InstalledApp {
+                display_name: format!("Meeting Tool {i}"),
+                identifier: format!("com.example.tool{i}"),
+                source: crate::platform::InstalledAppSource::MacosApplications,
+            })
+            .collect();
+        assert_eq!(count_matching_installed_apps(&apps, ""), 12);
+        assert_eq!(count_matching_installed_apps(&apps, "tool"), 12);
+        assert_eq!(filter_installed_apps(&apps, "tool", 8).len(), 8);
+        assert_eq!(count_matching_installed_apps(&apps, "tool1"), 3);
     }
 
     #[test]

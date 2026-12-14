@@ -415,6 +415,7 @@ pub struct Strings {
     pub btn_turn_on: &'static str,
     pub auto_record_on_desc: &'static str,
     pub auto_record_off_desc: &'static str,
+    pub auto_record_off_while_recording_desc: &'static str,
     pub whitelist_desc: &'static str,
     pub blacklist_desc: &'static str,
     pub picker_desc: &'static str,
@@ -434,6 +435,8 @@ pub struct Strings {
     pub nothing_to_save: &'static str,
     pub feedback_settings_saved: &'static str,
     pub feedback_recording_started: &'static str,
+    pub feedback_outbox_nothing_pending: &'static str,
+    pub feedback_mic_denied_hint: &'static str,
     pub err_chunk_secs_positive: &'static str,
 }
 
@@ -514,7 +517,7 @@ const EN: Strings = Strings {
     preroll_secs: "Keep before the meeting starts (s)",
     chunk_secs: "Crash-safe segment length (s)",
     end_grace_secs: "Keep after the meeting ends (s)",
-    whitelist_hold_secs: "Call must last before recording (s)",
+    whitelist_hold_secs: "Custom meeting app hold time (s)",
 
     section_app_picker: "ADD APPS",
     installed_apps_loading: "Installed Apps (…)",
@@ -629,6 +632,7 @@ const EN: Strings = Strings {
     btn_turn_on: "Turn On",
     auto_record_on_desc: "On: recording starts when one of the meeting apps below is in a call, and stops and uploads when the call ends.",
     auto_record_off_desc: "Off: nothing is recorded unless you start a recording yourself.",
+    auto_record_off_while_recording_desc: "Off: the current recording will continue until it ends (use Stop Recording above to stop now). Future meetings won't record automatically.",
     whitelist_desc: "Recording starts automatically when one of these apps is in a call.",
     blacklist_desc: "Sound from these apps (music, video…) is removed from recordings, and they never start a recording.",
     picker_desc: "Pick from apps playing sound right now or apps installed on this computer.",
@@ -648,6 +652,8 @@ const EN: Strings = Strings {
     nothing_to_save: "Nothing to save",
     feedback_settings_saved: "Settings saved",
     feedback_recording_started: "Recording started",
+    feedback_outbox_nothing_pending: "No recordings waiting to upload",
+    feedback_mic_denied_hint: "Microphone access was not granted. Click Open System Settings to allow it.",
     err_chunk_secs_positive: "Enter a whole number greater than 0",
 };
 
@@ -728,7 +734,7 @@ const ZH_CN: Strings = Strings {
     preroll_secs: "会议开始前预录（秒）",
     chunk_secs: "防断电分段（秒）",
     end_grace_secs: "会议结束后再录（秒）",
-    whitelist_hold_secs: "通话持续多久才开始录（秒）",
+    whitelist_hold_secs: "自定义会议应用持续多久才开始录（秒）",
 
     section_app_picker: "添加应用",
     installed_apps_loading: "已安装应用 (…)",
@@ -843,6 +849,7 @@ const ZH_CN: Strings = Strings {
     btn_turn_on: "打开",
     auto_record_on_desc: "已开启：下方任一会议应用开始通话时自动录音，通话结束后自动停止并上传。",
     auto_record_off_desc: "已关闭：除非手动开始录音，否则不会录。",
+    auto_record_off_while_recording_desc: "已关闭：当前录音会继续到结束（点上方「停止录音」可立即停止）；之后的会议不会再自动录。",
     whitelist_desc: "这些应用开始通话时自动开始录音。",
     blacklist_desc: "录音时剔除这些应用的声音（如音乐、视频），它们也不会触发自动录音。",
     picker_desc: "从正在发声或本机已安装的应用里挑选。",
@@ -862,6 +869,8 @@ const ZH_CN: Strings = Strings {
     nothing_to_save: "没有需要保存的更改",
     feedback_settings_saved: "设置已保存",
     feedback_recording_started: "已开始录音",
+    feedback_outbox_nothing_pending: "当前没有等待上传的录音",
+    feedback_mic_denied_hint: "未授予麦克风权限。请点击「打开系统设置」手动开启。",
     err_chunk_secs_positive: "请输入大于 0 的整数",
 };
 
@@ -1100,12 +1109,20 @@ impl Locale {
         }
     }
 
-    pub fn fmt_installed_apps_cap_hint(self, cap: usize, total: usize) -> String {
-        match self {
-            Self::En => format!(
+    pub fn fmt_installed_apps_cap_hint(self, cap: usize, total: usize, filtered: bool) -> String {
+        match (self, filtered) {
+            (Self::En, false) => format!(
                 "Showing first {cap} of {total} installed apps — type in Search above to filter."
             ),
-            Self::ZhCn => format!("当前显示前 {cap} / {total} 个已安装应用 — 可在上方搜索框筛选。"),
+            (Self::En, true) => format!(
+                "Showing first {cap} of {total} matching apps — refine Search above to narrow down."
+            ),
+            (Self::ZhCn, false) => {
+                format!("当前显示前 {cap} / {total} 个已安装应用 — 可在上方搜索框筛选。")
+            }
+            (Self::ZhCn, true) => {
+                format!("当前显示前 {cap} / {total} 个匹配应用 — 可输入更精确的关键词缩小范围。")
+            }
         }
     }
 
