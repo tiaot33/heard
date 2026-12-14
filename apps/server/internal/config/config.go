@@ -44,9 +44,16 @@ const (
 	DefaultAnkerLarkOwnerIDs         = "me"
 	DefaultAnkerLarkFilterMode       = "anker"
 	DefaultAnkerLarkPollInterval     = 5 * time.Minute
-	DefaultAnkerLarkCommandTimeout   = 30 * time.Second
-	DefaultAnkerLarkMaxFileBytes     = int64(512 << 20)
-	MaxAnkerLarkFileBytes            = int64(512 << 20)
+	DefaultAnkerLarkCommandTimeout      = 30 * time.Second
+	DefaultAnkerLarkMaxFileBytes        = int64(512 << 20)
+	MaxAnkerLarkFileBytes               = int64(512 << 20)
+	DefaultVoiceprintMode               = "disabled"
+	DefaultVoiceprintHighThreshold      = 0.72
+	DefaultVoiceprintLowThreshold       = 0.55
+	DefaultVoiceprintMargin             = 0.08
+	DefaultVoiceprintAutoBindSelf       = true
+	DefaultVoiceprintMaxSamplesPerSpk   = 20
+	DefaultVoiceprintTimeout            = 2 * time.Minute
 )
 
 type Config struct {
@@ -107,6 +114,20 @@ type Config struct {
 	AnkerLarkPollInterval   time.Duration
 	AnkerLarkCommandTimeout time.Duration
 	AnkerLarkMaxFileBytes   int64
+
+	VoiceprintEnabled              bool
+	VoiceprintMode                 string
+	VoiceprintBin                  string
+	VoiceprintEndpoint             string
+	VoiceprintModelID              string
+	VoiceprintModelPath            string
+	VoiceprintVADModelPath         string
+	VoiceprintHighThreshold        float64
+	VoiceprintLowThreshold         float64
+	VoiceprintMargin               float64
+	VoiceprintAutoBindSelf         bool
+	VoiceprintMaxSamplesPerSpeaker int
+	VoiceprintTimeout              time.Duration
 
 	ConfigFile                    string
 	ConfigFilePerm                os.FileMode
@@ -340,6 +361,48 @@ func (c Config) Validate() error {
 		errs = append(errs, fmt.Errorf("HEARD_ANKER_LARK_MAX_FILE_BYTES must be between 1 and %d bytes", MaxAnkerLarkFileBytes))
 	}
 
+	vpMode := strings.ToLower(strings.TrimSpace(c.VoiceprintMode))
+	switch vpMode {
+	case "", "disabled", "cli", "http":
+	default:
+		errs = append(errs, fmt.Errorf("unsupported HEARD_VOICEPRINT_MODE %q (expected disabled, cli, or http)", c.VoiceprintMode))
+	}
+	if math.IsNaN(c.VoiceprintHighThreshold) || math.IsInf(c.VoiceprintHighThreshold, 0) || c.VoiceprintHighThreshold <= 0 || c.VoiceprintHighThreshold > 1 {
+		errs = append(errs, errors.New("HEARD_VOICEPRINT_HIGH_THRESHOLD must be in (0, 1]"))
+	}
+	if math.IsNaN(c.VoiceprintLowThreshold) || math.IsInf(c.VoiceprintLowThreshold, 0) || c.VoiceprintLowThreshold <= 0 || c.VoiceprintLowThreshold >= c.VoiceprintHighThreshold {
+		errs = append(errs, errors.New("HEARD_VOICEPRINT_LOW_THRESHOLD must be > 0 and < HEARD_VOICEPRINT_HIGH_THRESHOLD"))
+	}
+	if math.IsNaN(c.VoiceprintMargin) || math.IsInf(c.VoiceprintMargin, 0) || c.VoiceprintMargin < 0 || c.VoiceprintMargin >= 1 {
+		errs = append(errs, errors.New("HEARD_VOICEPRINT_MARGIN must be in [0, 1)"))
+	}
+	if c.VoiceprintMaxSamplesPerSpeaker <= 0 {
+		errs = append(errs, errors.New("HEARD_VOICEPRINT_MAX_SAMPLES_PER_SPEAKER must be positive"))
+	}
+	if c.VoiceprintTimeout <= 0 {
+		errs = append(errs, errors.New("HEARD_VOICEPRINT_TIMEOUT must be positive"))
+	}
+	if c.VoiceprintEnabled {
+		if strings.TrimSpace(c.VoiceprintModelID) == "" {
+			errs = append(errs, errors.New("HEARD_VOICEPRINT_MODEL_ID is required when HEARD_VOICEPRINT_ENABLED is true"))
+		}
+		switch vpMode {
+		case "cli":
+			if strings.TrimSpace(c.VoiceprintBin) == "" {
+				errs = append(errs, errors.New("HEARD_VOICEPRINT_BIN is required when voiceprint mode is cli"))
+			}
+			if strings.TrimSpace(c.VoiceprintModelPath) == "" {
+				errs = append(errs, errors.New("HEARD_VOICEPRINT_MODEL_PATH is required when voiceprint mode is cli"))
+			}
+		case "http":
+			if err := validateHTTPURL("HEARD_VOICEPRINT_ENDPOINT", c.VoiceprintEndpoint); err != nil {
+				errs = append(errs, err)
+			}
+		default:
+			errs = append(errs, errors.New("HEARD_VOICEPRINT_MODE must be cli or http when HEARD_VOICEPRINT_ENABLED is true"))
+		}
+	}
+
 	return errors.Join(errs...)
 }
 
@@ -463,9 +526,16 @@ func defaultConfig() Config {
 		AnkerLarkBin:              DefaultAnkerLarkBin,
 		AnkerLarkOwnerIDs:         DefaultAnkerLarkOwnerIDs,
 		AnkerLarkFilterMode:       DefaultAnkerLarkFilterMode,
-		AnkerLarkPollInterval:     DefaultAnkerLarkPollInterval,
-		AnkerLarkCommandTimeout:   DefaultAnkerLarkCommandTimeout,
-		AnkerLarkMaxFileBytes:     DefaultAnkerLarkMaxFileBytes,
+		AnkerLarkPollInterval:          DefaultAnkerLarkPollInterval,
+		AnkerLarkCommandTimeout:        DefaultAnkerLarkCommandTimeout,
+		AnkerLarkMaxFileBytes:          DefaultAnkerLarkMaxFileBytes,
+		VoiceprintMode:                 DefaultVoiceprintMode,
+		VoiceprintHighThreshold:        DefaultVoiceprintHighThreshold,
+		VoiceprintLowThreshold:         DefaultVoiceprintLowThreshold,
+		VoiceprintMargin:               DefaultVoiceprintMargin,
+		VoiceprintAutoBindSelf:         DefaultVoiceprintAutoBindSelf,
+		VoiceprintMaxSamplesPerSpeaker: DefaultVoiceprintMaxSamplesPerSpk,
+		VoiceprintTimeout:              DefaultVoiceprintTimeout,
 	}
 }
 
@@ -747,6 +817,34 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 		return err
 	}
 
+	if err := applyEnvBool("HEARD_VOICEPRINT_ENABLED", &cfg.VoiceprintEnabled); err != nil {
+		return err
+	}
+	applyEnvString("HEARD_VOICEPRINT_MODE", &cfg.VoiceprintMode)
+	applyEnvString("HEARD_VOICEPRINT_BIN", &cfg.VoiceprintBin)
+	applyEnvString("HEARD_VOICEPRINT_ENDPOINT", &cfg.VoiceprintEndpoint)
+	applyEnvString("HEARD_VOICEPRINT_MODEL_ID", &cfg.VoiceprintModelID)
+	applyEnvString("HEARD_VOICEPRINT_MODEL_PATH", &cfg.VoiceprintModelPath)
+	applyEnvString("HEARD_VOICEPRINT_VAD_MODEL_PATH", &cfg.VoiceprintVADModelPath)
+	if err := applyEnvFloat64("HEARD_VOICEPRINT_HIGH_THRESHOLD", &cfg.VoiceprintHighThreshold); err != nil {
+		return err
+	}
+	if err := applyEnvFloat64("HEARD_VOICEPRINT_LOW_THRESHOLD", &cfg.VoiceprintLowThreshold); err != nil {
+		return err
+	}
+	if err := applyEnvFloat64("HEARD_VOICEPRINT_MARGIN", &cfg.VoiceprintMargin); err != nil {
+		return err
+	}
+	if err := applyEnvBool("HEARD_VOICEPRINT_AUTO_BIND_SELF", &cfg.VoiceprintAutoBindSelf); err != nil {
+		return err
+	}
+	if err := applyEnvInt("HEARD_VOICEPRINT_MAX_SAMPLES_PER_SPEAKER", &cfg.VoiceprintMaxSamplesPerSpeaker); err != nil {
+		return err
+	}
+	if err := applyEnvDuration("HEARD_VOICEPRINT_TIMEOUT", &cfg.VoiceprintTimeout); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -862,6 +960,32 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, visited map[string]bool) {
 			cfg.AnkerLarkCommandTimeout = flagCfg.AnkerLarkCommandTimeout
 		case "anker-lark-max-file-bytes":
 			cfg.AnkerLarkMaxFileBytes = flagCfg.AnkerLarkMaxFileBytes
+		case "voiceprint-enabled":
+			cfg.VoiceprintEnabled = flagCfg.VoiceprintEnabled
+		case "voiceprint-mode":
+			cfg.VoiceprintMode = flagCfg.VoiceprintMode
+		case "voiceprint-bin":
+			cfg.VoiceprintBin = flagCfg.VoiceprintBin
+		case "voiceprint-endpoint":
+			cfg.VoiceprintEndpoint = flagCfg.VoiceprintEndpoint
+		case "voiceprint-model-id":
+			cfg.VoiceprintModelID = flagCfg.VoiceprintModelID
+		case "voiceprint-model-path":
+			cfg.VoiceprintModelPath = flagCfg.VoiceprintModelPath
+		case "voiceprint-vad-model-path":
+			cfg.VoiceprintVADModelPath = flagCfg.VoiceprintVADModelPath
+		case "voiceprint-high-threshold":
+			cfg.VoiceprintHighThreshold = flagCfg.VoiceprintHighThreshold
+		case "voiceprint-low-threshold":
+			cfg.VoiceprintLowThreshold = flagCfg.VoiceprintLowThreshold
+		case "voiceprint-margin":
+			cfg.VoiceprintMargin = flagCfg.VoiceprintMargin
+		case "voiceprint-auto-bind-self":
+			cfg.VoiceprintAutoBindSelf = flagCfg.VoiceprintAutoBindSelf
+		case "voiceprint-max-samples-per-speaker":
+			cfg.VoiceprintMaxSamplesPerSpeaker = flagCfg.VoiceprintMaxSamplesPerSpeaker
+		case "voiceprint-timeout":
+			cfg.VoiceprintTimeout = flagCfg.VoiceprintTimeout
 		}
 	}
 }
@@ -898,6 +1022,15 @@ func normalizeConfig(cfg *Config) {
 	cfg.AnkerLarkProfile = strings.TrimSpace(cfg.AnkerLarkProfile)
 	cfg.AnkerLarkOwnerIDs = strings.TrimSpace(cfg.AnkerLarkOwnerIDs)
 	cfg.AnkerLarkFilterMode = strings.ToLower(strings.TrimSpace(cfg.AnkerLarkFilterMode))
+	cfg.VoiceprintMode = strings.ToLower(strings.TrimSpace(cfg.VoiceprintMode))
+	if cfg.VoiceprintMode == "" {
+		cfg.VoiceprintMode = DefaultVoiceprintMode
+	}
+	cfg.VoiceprintBin = strings.TrimSpace(cfg.VoiceprintBin)
+	cfg.VoiceprintEndpoint = strings.TrimSpace(cfg.VoiceprintEndpoint)
+	cfg.VoiceprintModelID = strings.TrimSpace(cfg.VoiceprintModelID)
+	cfg.VoiceprintModelPath = strings.TrimSpace(cfg.VoiceprintModelPath)
+	cfg.VoiceprintVADModelPath = strings.TrimSpace(cfg.VoiceprintVADModelPath)
 
 	effCorrAPIKey := cfg.EffectiveCorrectionAPIKey()
 	cfg.CorrectionBaseURL = cfg.EffectiveCorrectionBaseURL()
@@ -976,4 +1109,17 @@ func bindFlags(fs *flag.FlagSet, cfg *Config, configPath *string) {
 	fs.DurationVar(&cfg.AnkerLarkPollInterval, "anker-lark-poll-interval", cfg.AnkerLarkPollInterval, "Anker lark pull sync polling interval")
 	fs.DurationVar(&cfg.AnkerLarkCommandTimeout, "anker-lark-command-timeout", cfg.AnkerLarkCommandTimeout, "Per-command timeout for lark-cli and media HEAD requests")
 	fs.Int64Var(&cfg.AnkerLarkMaxFileBytes, "anker-lark-max-file-bytes", cfg.AnkerLarkMaxFileBytes, "Maximum allowed media download size in bytes for Anker lark pull sync")
+	fs.BoolVar(&cfg.VoiceprintEnabled, "voiceprint-enabled", cfg.VoiceprintEnabled, "Enable self-contained cross-session voiceprint recognition")
+	fs.StringVar(&cfg.VoiceprintMode, "voiceprint-mode", cfg.VoiceprintMode, "Voiceprint extractor mode (disabled, cli, http)")
+	fs.StringVar(&cfg.VoiceprintBin, "voiceprint-bin", cfg.VoiceprintBin, "Path to local ONNX voiceprint helper binary (cli mode)")
+	fs.StringVar(&cfg.VoiceprintEndpoint, "voiceprint-endpoint", cfg.VoiceprintEndpoint, "Loopback/local HTTP endpoint for voiceprint helper sidecar (http mode)")
+	fs.StringVar(&cfg.VoiceprintModelID, "voiceprint-model-id", cfg.VoiceprintModelID, "Stable identifier for the active voiceprint ONNX model")
+	fs.StringVar(&cfg.VoiceprintModelPath, "voiceprint-model-path", cfg.VoiceprintModelPath, "Path to voiceprint ONNX model file (cli mode)")
+	fs.StringVar(&cfg.VoiceprintVADModelPath, "voiceprint-vad-model-path", cfg.VoiceprintVADModelPath, "Optional path to Silero VAD ONNX model file for voiceprint helper")
+	fs.Float64Var(&cfg.VoiceprintHighThreshold, "voiceprint-high-threshold", cfg.VoiceprintHighThreshold, "High confidence cosine similarity threshold for voiceprint matching")
+	fs.Float64Var(&cfg.VoiceprintLowThreshold, "voiceprint-low-threshold", cfg.VoiceprintLowThreshold, "Low confidence cosine similarity threshold for voiceprint matching")
+	fs.Float64Var(&cfg.VoiceprintMargin, "voiceprint-margin", cfg.VoiceprintMargin, "Minimum cosine margin between top-1 and top-2 voiceprint candidates")
+	fs.BoolVar(&cfg.VoiceprintAutoBindSelf, "voiceprint-auto-bind-self", cfg.VoiceprintAutoBindSelf, "Automatically pre-bind high-confidence self matches on single-track recordings")
+	fs.IntVar(&cfg.VoiceprintMaxSamplesPerSpeaker, "voiceprint-max-samples-per-speaker", cfg.VoiceprintMaxSamplesPerSpeaker, "Maximum verified voiceprint embeddings retained per speaker per model")
+	fs.DurationVar(&cfg.VoiceprintTimeout, "voiceprint-timeout", cfg.VoiceprintTimeout, "Timeout for each voiceprint extraction batch")
 }

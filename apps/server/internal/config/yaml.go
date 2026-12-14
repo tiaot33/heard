@@ -50,6 +50,7 @@ type fileConfig struct {
 	Correction *correctionFileConfig `yaml:"correction"`
 	Pipeline   *pipelineFileConfig   `yaml:"pipeline"`
 	VAD        *vadFileConfig        `yaml:"vad"`
+	Voiceprint *voiceprintFileConfig `yaml:"voiceprint"`
 	PullSync   *pullSyncFileConfig   `yaml:"pullsync"`
 }
 
@@ -113,6 +114,22 @@ type vadFileConfig struct {
 	MinSpeechDuration  *Duration `yaml:"min_speech_duration"`
 	Padding            *Duration `yaml:"padding"`
 	FFmpegNoiseDB      *float64  `yaml:"ffmpeg_noise_db"`
+}
+
+type voiceprintFileConfig struct {
+	Enabled              *bool     `yaml:"enabled"`
+	Mode                 *string   `yaml:"mode"`
+	Bin                  *string   `yaml:"bin"`
+	Endpoint             *string   `yaml:"endpoint"`
+	ModelID              *string   `yaml:"model_id"`
+	ModelPath            *string   `yaml:"model_path"`
+	VADModelPath         *string   `yaml:"vad_model_path"`
+	HighThreshold        *float64  `yaml:"high_threshold"`
+	LowThreshold         *float64  `yaml:"low_threshold"`
+	Margin               *float64  `yaml:"margin"`
+	AutoBindSelf         *bool     `yaml:"auto_bind_self"`
+	MaxSamplesPerSpeaker *int      `yaml:"max_samples_per_speaker"`
+	Timeout              *Duration `yaml:"timeout"`
 }
 
 type pullSyncFileConfig struct {
@@ -225,6 +242,21 @@ func (f *fileConfig) apply(cfg *Config) {
 		applyDuration(&cfg.VADMinSpeechDuration, v.MinSpeechDuration)
 		applyDuration(&cfg.VADPadding, v.Padding)
 		applyValue(&cfg.VADFFmpegNoiseDB, v.FFmpegNoiseDB)
+	}
+	if vp := f.Voiceprint; vp != nil {
+		applyValue(&cfg.VoiceprintEnabled, vp.Enabled)
+		applyString(&cfg.VoiceprintMode, vp.Mode)
+		applyString(&cfg.VoiceprintBin, vp.Bin)
+		applyString(&cfg.VoiceprintEndpoint, vp.Endpoint)
+		applyString(&cfg.VoiceprintModelID, vp.ModelID)
+		applyString(&cfg.VoiceprintModelPath, vp.ModelPath)
+		applyString(&cfg.VoiceprintVADModelPath, vp.VADModelPath)
+		applyValue(&cfg.VoiceprintHighThreshold, vp.HighThreshold)
+		applyValue(&cfg.VoiceprintLowThreshold, vp.LowThreshold)
+		applyValue(&cfg.VoiceprintMargin, vp.Margin)
+		applyValue(&cfg.VoiceprintAutoBindSelf, vp.AutoBindSelf)
+		applyValue(&cfg.VoiceprintMaxSamplesPerSpeaker, vp.MaxSamplesPerSpeaker)
+		applyDuration(&cfg.VoiceprintTimeout, vp.Timeout)
 	}
 	if ps := f.PullSync; ps != nil {
 		if pl := ps.Plaud; pl != nil {
