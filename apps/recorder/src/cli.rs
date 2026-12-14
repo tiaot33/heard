@@ -21,7 +21,7 @@ use std::fs;
 #[cfg(unix)]
 use std::io::{self, BufRead, BufReader, Read, Write};
 #[cfg(not(unix))]
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 #[cfg(any(unix, windows))]
 use std::sync::Arc;
@@ -1701,7 +1701,6 @@ pub fn is_mutating_control_request(req: &ControlRequest) -> bool {
 }
 
 pub(crate) const CONFIG_UPDATED_MESSAGE: &str = "config updated";
-pub(crate) const CONFIG_UPDATED_WARNING_PREFIX: &str = "config updated, but ";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControlResponse {
@@ -1720,6 +1719,8 @@ pub struct ControlResponse {
     pub session_client_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl ControlResponse {
@@ -1733,6 +1734,7 @@ impl ControlResponse {
             config: None,
             session_client_id: None,
             message: None,
+            warnings: Vec::new(),
         }
     }
 }
@@ -3556,6 +3558,7 @@ pub fn validate_config_ipc_bounds(snapshot: &ConfigSnapshot) -> Result<()> {
         config: Some(snapshot.clone()),
         session_client_id: None,
         message: Some("config updated".to_owned()),
+        warnings: Vec::new(),
     };
     let resp_bytes = serde_json::to_vec(&snapshot_resp)
         .context("failed to serialize config snapshot size check")?;
@@ -3593,6 +3596,7 @@ pub fn validate_blacklist_snapshot_ipc_bounds(snapshot: &BlacklistSnapshot) -> R
         config: None,
         session_client_id: None,
         message: Some("blacklist updated".to_owned()),
+        warnings: Vec::new(),
     };
     let resp_bytes = serde_json::to_vec(&snapshot_resp)
         .context("failed to serialize blacklist snapshot size check")?;
@@ -3615,6 +3619,7 @@ pub fn validate_whitelist_snapshot_ipc_bounds(snapshot: &WhitelistSnapshot) -> R
         config: None,
         session_client_id: None,
         message: Some("whitelist updated".to_owned()),
+        warnings: Vec::new(),
     };
     let resp_bytes = serde_json::to_vec(&snapshot_resp)
         .context("failed to serialize whitelist snapshot size check")?;
@@ -4059,9 +4064,9 @@ pub fn apply_config_set_with_warning(
                 );
             }
             if let Some(snapshot) = resp.config {
-                let warning = resp
-                    .message
-                    .filter(|msg| msg.starts_with(CONFIG_UPDATED_WARNING_PREFIX));
+                let warning = (!resp.warnings.is_empty()).then(|| {
+                    format!("{CONFIG_UPDATED_MESSAGE}, but {}", resp.warnings.join("; "))
+                });
                 return Ok((snapshot, warning));
             }
         }
@@ -4087,6 +4092,26 @@ pub fn cmd_config(
     server_url: Option<String>,
     auth_token: Option<String>,
     json: bool,
+) -> Result<()> {
+    cmd_config_with_writers(
+        data_dir,
+        action,
+        server_url,
+        auth_token,
+        json,
+        &mut io::stdout(),
+        &mut io::stderr(),
+    )
+}
+
+fn cmd_config_with_writers<WOut: Write, WErr: Write>(
+    data_dir: &Path,
+    action: ConfigAction,
+    server_url: Option<String>,
+    auth_token: Option<String>,
+    json: bool,
+    out: &mut WOut,
+    err: &mut WErr,
 ) -> Result<()> {
     let (snapshot, warning) = match action {
         ConfigAction::Get => (apply_config_get(data_dir)?, None),
@@ -4124,45 +4149,63 @@ pub fn cmd_config(
     };
 
     if let Some(warning) = warning {
-        eprintln!("warning: {warning}");
+        writeln!(err, "warning: {warning}")?;
     }
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&snapshot)?);
+        writeln!(out, "{}", serde_json::to_string_pretty(&snapshot)?)?;
     } else {
-        println!(
+        writeln!(
+            out,
             "server_url: {}",
             snapshot.server_url.as_deref().unwrap_or("-")
-        );
-        println!("auth_token_configured: {}", snapshot.auth_token_configured);
-        println!("retain_uploaded: {}", snapshot.retain_uploaded);
-        println!("auto_detect: {}", snapshot.auto_detect);
-        println!("preroll_secs: {}", snapshot.preroll_secs);
-        println!("end_grace_secs: {}", snapshot.end_grace_secs);
-        println!("chunk_secs: {}", snapshot.chunk_secs);
-        println!("audio_codec: {}", snapshot.audio_codec);
-        println!("use_default_blacklist: {}", snapshot.use_default_blacklist);
-        println!(
+        )?;
+        writeln!(
+            out,
+            "auth_token_configured: {}",
+            snapshot.auth_token_configured
+        )?;
+        writeln!(out, "retain_uploaded: {}", snapshot.retain_uploaded)?;
+        writeln!(out, "auto_detect: {}", snapshot.auto_detect)?;
+        writeln!(out, "preroll_secs: {}", snapshot.preroll_secs)?;
+        writeln!(out, "end_grace_secs: {}", snapshot.end_grace_secs)?;
+        writeln!(out, "chunk_secs: {}", snapshot.chunk_secs)?;
+        writeln!(out, "audio_codec: {}", snapshot.audio_codec)?;
+        writeln!(
+            out,
+            "use_default_blacklist: {}",
+            snapshot.use_default_blacklist
+        )?;
+        writeln!(
+            out,
             "disabled_builtin_blacklist_count: {}",
             snapshot.disabled_builtin_blacklist.len()
-        );
-        println!("custom_blacklist_count: {}", snapshot.custom_blacklist.len());
-        println!(
+        )?;
+        writeln!(
+            out,
+            "custom_blacklist_count: {}",
+            snapshot.custom_blacklist.len()
+        )?;
+        writeln!(
+            out,
             "use_builtin_meeting_apps: {}",
             snapshot.use_builtin_meeting_apps
-        );
-        println!(
+        )?;
+        writeln!(
+            out,
             "disabled_builtin_meeting_apps_count: {}",
             snapshot.disabled_builtin_meeting_apps.len()
-        );
-        println!(
+        )?;
+        writeln!(
+            out,
             "meeting_whitelist_count: {}",
             snapshot.meeting_whitelist.len()
-        );
-        println!(
+        )?;
+        writeln!(
+            out,
             "whitelist_trigger_hold_secs: {}",
             snapshot.whitelist_trigger_hold_secs
-        );
+        )?;
     }
     Ok(())
 }
@@ -4418,6 +4461,7 @@ mod tests {
                         config: None,
                         session_client_id: None,
                         message: None,
+                        warnings: Vec::new(),
                     },
                     ControlRequest::Start { title_hint, .. } => {
                         recording = true;
@@ -4432,6 +4476,7 @@ mod tests {
                             config: None,
                             session_client_id: Some(sid),
                             message: Some(format!("started ({title_hint:?})")),
+                            warnings: Vec::new(),
                         }
                     }
                     ControlRequest::Stop => {
@@ -4445,6 +4490,7 @@ mod tests {
                             config: None,
                             session_client_id: active_session.take(),
                             message: Some("sealed".to_owned()),
+                            warnings: Vec::new(),
                         }
                     }
                     ControlRequest::BlacklistGet => ControlResponse {
@@ -4456,6 +4502,7 @@ mod tests {
                         config: None,
                         session_client_id: None,
                         message: None,
+                        warnings: Vec::new(),
                     },
                     ControlRequest::BlacklistSet {
                         apps,
@@ -4480,6 +4527,7 @@ mod tests {
                             config: None,
                             session_client_id: None,
                             message: Some("updated".to_owned()),
+                            warnings: Vec::new(),
                         }
                     }
                     ControlRequest::BlacklistPatch(delta) => {
@@ -4496,6 +4544,7 @@ mod tests {
                             config: None,
                             session_client_id: None,
                             message: Some("updated".to_owned()),
+                            warnings: Vec::new(),
                         }
                     }
                     ControlRequest::WhitelistGet => ControlResponse {
@@ -4507,6 +4556,7 @@ mod tests {
                         config: None,
                         session_client_id: None,
                         message: None,
+                        warnings: Vec::new(),
                     },
                     ControlRequest::WhitelistSet {
                         apps,
@@ -4535,6 +4585,7 @@ mod tests {
                             config: None,
                             session_client_id: None,
                             message: Some("updated".to_owned()),
+                            warnings: Vec::new(),
                         }
                     }
                     ControlRequest::WhitelistPatch(delta) => {
@@ -4551,6 +4602,7 @@ mod tests {
                             config: None,
                             session_client_id: None,
                             message: Some("updated".to_owned()),
+                            warnings: Vec::new(),
                         }
                     }
                     ControlRequest::ConfigGet => ControlResponse {
@@ -4562,6 +4614,7 @@ mod tests {
                         config: Some(cfg.snapshot()),
                         session_client_id: None,
                         message: None,
+                        warnings: Vec::new(),
                     },
                     ControlRequest::ConfigSet(patch) => match cfg.apply_patch(&patch) {
                         Ok(()) => {
@@ -4575,6 +4628,7 @@ mod tests {
                                 config: Some(cfg.snapshot()),
                                 session_client_id: None,
                                 message: Some("config updated".to_owned()),
+                                warnings: Vec::new(),
                             }
                         }
                         Err(err) => ControlResponse::err(format!("{err:#}")),
@@ -4877,6 +4931,7 @@ mod tests {
                         config: None,
                         session_client_id: None,
                         message: None,
+                        warnings: Vec::new(),
                     },
                     _ => ControlResponse::err("unexpected"),
                 });
@@ -4963,6 +5018,7 @@ mod tests {
                         config: None,
                         session_client_id: None,
                         message: None,
+                        warnings: Vec::new(),
                     },
                     ControlRequest::BlacklistSet {
                         apps,
@@ -4989,6 +5045,7 @@ mod tests {
                             config: None,
                             session_client_id: None,
                             message: Some("updated".to_owned()),
+                            warnings: Vec::new(),
                         }
                     }
                     _ => ControlResponse::err("unexpected"),
@@ -5559,6 +5616,7 @@ mod tests {
                         config: None,
                         session_client_id: None,
                         message: None,
+                        warnings: Vec::new(),
                     },
                     ControlRequest::ConfigGet => ControlResponse {
                         ok: true,
@@ -5569,6 +5627,7 @@ mod tests {
                         config: Some(runtime_cfg.snapshot()),
                         session_client_id: None,
                         message: None,
+                        warnings: Vec::new(),
                     },
                     ControlRequest::ConfigSet(patch) => {
                         match runtime_cfg.apply_live_patch(&dir_bg, &patch) {
@@ -5588,6 +5647,7 @@ mod tests {
                                     config: Some(runtime_cfg.snapshot()),
                                     session_client_id: None,
                                     message: Some(format!("reloaded:{reload_count}")),
+                                    warnings: Vec::new(),
                                 }
                             }
                             Err(err) => ControlResponse::err(format!("{err:#}")),
@@ -5956,6 +6016,7 @@ mod tests {
                     config: None,
                     session_client_id: None,
                     message: None,
+                    warnings: Vec::new(),
                 },
             }
         });
@@ -6257,12 +6318,26 @@ mod tests {
                         let mut cfg = RecorderConfig::load(&dir_bg).unwrap_or_default();
                         cfg.apply_patch(&patch).unwrap();
                         cfg.save(&dir_bg).unwrap();
-                        let message = if count == 1 {
-                            format!(
-                                "{CONFIG_UPDATED_WARNING_PREFIX}failed to start standby pre-roll capture: mic denied"
-                            )
-                        } else {
-                            CONFIG_UPDATED_MESSAGE.to_owned()
+                        let (message, warnings) = match count {
+                            1 => (
+                                CONFIG_UPDATED_MESSAGE.to_owned(),
+                                vec![
+                                    "failed to start standby pre-roll capture: mic denied"
+                                        .to_owned(),
+                                ],
+                            ),
+                            2 => (
+                                "config updated, but ignored message text".to_owned(),
+                                Vec::new(),
+                            ),
+                            _ => (
+                                CONFIG_UPDATED_MESSAGE.to_owned(),
+                                vec![
+                                    "failed to reconfigure background uploader: boom".to_owned(),
+                                    "failed to restart standby pre-roll capture: mic denied"
+                                        .to_owned(),
+                                ],
+                            ),
                         };
                         ControlResponse {
                             ok: true,
@@ -6273,6 +6348,7 @@ mod tests {
                             config: Some(cfg.snapshot()),
                             session_client_id: None,
                             message: Some(message),
+                            warnings,
                         }
                     }
                     _ => ControlResponse::err("unexpected"),
@@ -6290,11 +6366,9 @@ mod tests {
         )
         .unwrap();
         assert!(snap1.auto_detect);
-        assert!(
-            warn1
-                .as_deref()
-                .is_some_and(|w| w.contains("failed to start standby pre-roll capture")),
-            "expected runtime warning from ConfigSet, got {warn1:?}"
+        assert_eq!(
+            warn1.as_deref(),
+            Some("config updated, but failed to start standby pre-roll capture: mic denied")
         );
 
         let (snap2, warn2) = apply_config_set_with_warning(
@@ -6307,6 +6381,44 @@ mod tests {
         .unwrap();
         assert_eq!(snap2.chunk_secs, 75);
         assert_eq!(warn2, None);
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        cmd_config_with_writers(
+            &data_dir,
+            ConfigAction::Set {
+                clear_server_url: false,
+                clear_auth_token: false,
+                retain_uploaded: None,
+                auto_detect: None,
+                preroll_secs: Some(15),
+                end_grace_secs: None,
+                chunk_secs: None,
+                audio_codec: None,
+                use_builtin_meeting_apps: None,
+                whitelist_hold_secs: None,
+            },
+            None,
+            None,
+            false,
+            &mut stdout,
+            &mut stderr,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "warning: config updated, but failed to reconfigure background uploader: boom; failed to restart standby pre-roll capture: mic denied\n"
+        );
+        assert!(
+            String::from_utf8(stdout)
+                .unwrap()
+                .contains("preroll_secs: 15\n")
+        );
+
+        let empty_json = serde_json::to_string(&ControlResponse::err("boom")).unwrap();
+        assert!(!empty_json.contains("\"warnings\""));
+        let decoded: ControlResponse = serde_json::from_str(&empty_json).unwrap();
+        assert!(decoded.warnings.is_empty());
 
         stop.store(true, Ordering::Release);
         worker.join().unwrap();

@@ -2290,6 +2290,7 @@ fn handle_macos_control_request(
                 config: None,
                 session_client_id: None,
                 message: None,
+                warnings: Vec::new(),
             }
         }
         ControlRequest::Start { title_hint, tags } => {
@@ -2338,6 +2339,7 @@ fn handle_macos_control_request(
                             config: None,
                             session_client_id: Some(sid),
                             message: Some("promoted standby pre-roll to recording".to_owned()),
+                            warnings: Vec::new(),
                         };
                     }
                     Ok(None) => return ControlResponse::err("start cancelled during shutdown"),
@@ -2389,6 +2391,7 @@ fn handle_macos_control_request(
                         config: None,
                         session_client_id: Some(sid),
                         message: Some("manual recording started".to_owned()),
+                        warnings: Vec::new(),
                     }
                 }
                 Err(err) => {
@@ -2460,6 +2463,7 @@ fn handle_macos_control_request(
                         config: None,
                         session_client_id: sealed_id,
                         message: Some(message),
+                        warnings: Vec::new(),
                     }
                 }
                 Err(err) => ControlResponse::err(format!("failed to seal recording: {err:#}")),
@@ -2482,6 +2486,7 @@ fn handle_macos_control_request(
             config: None,
             session_client_id: None,
             message: None,
+            warnings: Vec::new(),
         },
         ControlRequest::BlacklistSet {
             apps,
@@ -2544,6 +2549,7 @@ fn handle_macos_control_request(
             config: None,
             session_client_id: None,
             message: None,
+            warnings: Vec::new(),
         },
         ControlRequest::WhitelistSet {
             apps,
@@ -2591,6 +2597,7 @@ fn handle_macos_control_request(
             )),
             session_client_id: None,
             message: None,
+            warnings: Vec::new(),
         },
         ControlRequest::ConfigSet(patch) => {
             if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
@@ -2630,15 +2637,11 @@ fn handle_macos_control_request(
             }
             match apply_macos_prepared_reload(ctx, prepared, true, None) {
                 Ok(outcome) => {
-                    let message = if outcome.has_warnings() {
-                        format!(
-                            "{}{}",
-                            cli::CONFIG_UPDATED_WARNING_PREFIX,
-                            outcome.warnings_summary()
-                        )
-                    } else {
-                        cli::CONFIG_UPDATED_MESSAGE.to_owned()
-                    };
+                    let warnings = outcome
+                        .warnings
+                        .iter()
+                        .map(ConfigApplyWarning::summary)
+                        .collect();
                     ControlResponse {
                         ok: true,
                         error: None,
@@ -2647,7 +2650,8 @@ fn handle_macos_control_request(
                         whitelist: None,
                         config: Some(outcome.snapshot),
                         session_client_id: None,
-                        message: Some(message),
+                        message: Some(cli::CONFIG_UPDATED_MESSAGE.to_owned()),
+                        warnings,
                     }
                 }
                 Err(err) => {
@@ -2664,6 +2668,7 @@ fn handle_macos_control_request(
                         config: Some(snapshot),
                         session_client_id: None,
                         message: None,
+                        warnings: Vec::new(),
                     }
                 }
             }
@@ -2974,6 +2979,7 @@ where
         config: None,
         session_client_id: None,
         message: Some("blacklist updated".to_owned()),
+        warnings: Vec::new(),
     }
 }
 
@@ -3068,6 +3074,7 @@ where
         config: None,
         session_client_id: None,
         message: Some("whitelist updated".to_owned()),
+        warnings: Vec::new(),
     }
 }
 
@@ -4667,6 +4674,7 @@ pub mod windows_runtime {
                     config: None,
                     session_client_id: None,
                     message: None,
+                    warnings: Vec::new(),
                 }
             }
             ControlRequest::Start { title_hint, tags } => {
@@ -4727,6 +4735,7 @@ pub mod windows_runtime {
                                 config: None,
                                 session_client_id: Some(sid),
                                 message: Some("promoted standby pre-roll to recording".to_owned()),
+                                warnings: Vec::new(),
                             };
                         }
                         Ok(None) => return ControlResponse::err("start cancelled during shutdown"),
@@ -4782,6 +4791,7 @@ pub mod windows_runtime {
                             config: None,
                             session_client_id: Some(sid),
                             message: Some("manual recording started".to_owned()),
+                            warnings: Vec::new(),
                         }
                     }
                     Err(err) => {
@@ -4857,6 +4867,7 @@ pub mod windows_runtime {
                             config: None,
                             session_client_id: sealed_id,
                             message: Some(message),
+                            warnings: Vec::new(),
                         }
                     }
                     Err(err) => ControlResponse::err(format!("failed to seal recording: {err:#}")),
@@ -4879,6 +4890,7 @@ pub mod windows_runtime {
                 config: None,
                 session_client_id: None,
                 message: None,
+                warnings: Vec::new(),
             },
             ControlRequest::BlacklistSet {
                 apps,
@@ -4919,6 +4931,7 @@ pub mod windows_runtime {
                 config: None,
                 session_client_id: None,
                 message: None,
+                warnings: Vec::new(),
             },
             ControlRequest::WhitelistSet {
                 apps,
@@ -4966,6 +4979,7 @@ pub mod windows_runtime {
                 )),
                 session_client_id: None,
                 message: None,
+                warnings: Vec::new(),
             },
             ControlRequest::ConfigSet(patch) => {
                 if ipc_meta.is_some_and(ControlRequestMeta::is_expired_or_cancelled) {
@@ -5005,15 +5019,11 @@ pub mod windows_runtime {
                 }
                 match apply_windows_prepared_reload(ctx, prepared, true, None) {
                     Ok(outcome) => {
-                        let message = if outcome.has_warnings() {
-                            format!(
-                                "{}{}",
-                                cli::CONFIG_UPDATED_WARNING_PREFIX,
-                                outcome.warnings_summary()
-                            )
-                        } else {
-                            cli::CONFIG_UPDATED_MESSAGE.to_owned()
-                        };
+                        let warnings = outcome
+                            .warnings
+                            .iter()
+                            .map(ConfigApplyWarning::summary)
+                            .collect();
                         ControlResponse {
                             ok: true,
                             error: None,
@@ -5022,7 +5032,8 @@ pub mod windows_runtime {
                             whitelist: None,
                             config: Some(outcome.snapshot),
                             session_client_id: None,
-                            message: Some(message),
+                            message: Some(cli::CONFIG_UPDATED_MESSAGE.to_owned()),
+                            warnings,
                         }
                     }
                     Err(err) => ControlResponse::err(format!("{err:#}")),
