@@ -222,50 +222,9 @@ func TestReimportBeforeArchiveCleanupBlocksUnlinkAcrossAllRawStatuses(t *testing
 	}
 }
 
-func TestListDualTrackWindowsReturnsExactPerAssetWindows(t *testing.T) {
+func TestCompleteSliceJobAndSliceOnlyClaim(t *testing.T) {
 	ctx := t.Context()
-	store, err := Open(ctx, filepath.Join(t.TempDir(), "dual_gap.db"))
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer store.Close()
-
-	t0 := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
-	ts := FormatTimestamp(t0)
-
-	if _, err := store.Writer().ExecContext(ctx, `
-		INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, timestamp_trusted, created_at, updated_at)
-		VALUES ('sess-dual-gap', 'Chunked Meeting', 'meeting', 'desktop_macos', ?, ?, 3600000, 'done', 1, ?, ?)
-	`, FormatTimestamp(t0), FormatTimestamp(t0.Add(60*time.Minute)), ts, ts); err != nil {
-		t.Fatalf("seed session: %v", err)
-	}
-	if _, err := store.Writer().ExecContext(ctx, `
-		INSERT INTO audio_assets (id, session_id, chunk_index, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
-		VALUES
-			('a-chunk-0', 'sess-dual-gap', 0, 'primary', 'desktop_macos', 'dual_me_remote', 'wav', ?, ?, 600000, 'sha-c0', 100, 'archive/2026/12/c0.wav', '{}', ?),
-			('a-chunk-1', 'sess-dual-gap', 1, 'primary', 'desktop_macos', 'dual_me_remote', 'wav', ?, ?, 600000, 'sha-c1', 100, 'archive/2026/12/c1.wav', '{}', ?)
-	`,
-		FormatTimestamp(t0), FormatTimestamp(t0.Add(10*time.Minute)), ts,
-		FormatTimestamp(t0.Add(50*time.Minute)), FormatTimestamp(t0.Add(60*time.Minute)), ts,
-	); err != nil {
-		t.Fatalf("seed dual assets: %v", err)
-	}
-
-	windows, err := store.ListDualTrackWindows(ctx, t0.Add(-5*time.Minute), t0.Add(65*time.Minute))
-	if err != nil {
-		t.Fatalf("ListDualTrackWindows: %v", err)
-	}
-	if len(windows) != 2 {
-		t.Fatalf("len(windows) = %d, want 2 separate asset windows: %+v", len(windows), windows)
-	}
-	if windows[0].EndedAt != FormatTimestamp(t0.Add(10*time.Minute)) || windows[1].StartedAt != FormatTimestamp(t0.Add(50*time.Minute)) {
-		t.Fatalf("expected 40m gap preserved between dual chunks, got %+v", windows)
-	}
-}
-
-func TestCompleteSliceJobAtomicDualReevaluationAndSliceOnlyClaim(t *testing.T) {
-	ctx := t.Context()
-	store, err := Open(ctx, filepath.Join(t.TempDir(), "slice_toctou.db"))
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "slice_only.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -274,132 +233,49 @@ func TestCompleteSliceJobAtomicDualReevaluationAndSliceOnlyClaim(t *testing.T) {
 	t0 := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
 	ts := FormatTimestamp(t0)
 
-	seedRaw := func(rawID, jobID, sha string) {
-		if _, err := store.Writer().ExecContext(ctx, `
-			INSERT INTO raw_recordings (
-				id, sha256, storage_path, byte_size, original_filename,
-				source_type, channel_layout, codec, started_at, ended_at, duration_ms,
-				meta_json, timestamp_trusted, status, created_at, updated_at
-			) VALUES (?, ?, 'archive/2026/12/raw.wav', 5000, 'raw.wav', 'offline_bean', 'mono_mixed', 'wav', ?, ?, 3600000, '{}', 1, 'queued', ?, ?)
-		`, rawID, sha, FormatTimestamp(t0), FormatTimestamp(t0.Add(time.Hour)), ts, ts); err != nil {
-			t.Fatalf("seed raw %s: %v", rawID, err)
-		}
-		if _, err := store.Writer().ExecContext(ctx, `
-			INSERT INTO jobs (id, session_id, asset_id, raw_recording_id, job_type, status, stage, created_at, updated_at)
-			VALUES (?, NULL, NULL, ?, 'slice', 'queued', 'ingested', ?, ?)
-		`, jobID, rawID, ts, ts); err != nil {
-			t.Fatalf("seed slice job %s: %v", jobID, err)
-		}
-	}
-
 	if _, err := store.Writer().ExecContext(ctx, `
-		INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, timestamp_trusted, created_at, updated_at)
-		VALUES ('dual-del', 'Meeting', 'meeting', 'desktop_macos', ?, ?, 600000, 'done', 1, ?, ?)
-	`, FormatTimestamp(t0.Add(10*time.Minute)), FormatTimestamp(t0.Add(20*time.Minute)), ts, ts); err != nil {
-		t.Fatalf("seed dual-del: %v", err)
+		INSERT INTO raw_recordings (
+			id, sha256, storage_path, byte_size, original_filename,
+			source_type, channel_layout, codec, started_at, ended_at, duration_ms,
+			meta_json, timestamp_trusted, status, created_at, updated_at
+		) VALUES ('raw-1', 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'archive/2026/12/raw.wav', 5000, 'raw.wav', 'offline_bean', 'mono_mixed', 'wav', ?, ?, 3600000, '{}', 1, 'queued', ?, ?)
+	`, FormatTimestamp(t0), FormatTimestamp(t0.Add(time.Hour)), ts, ts); err != nil {
+		t.Fatalf("seed raw: %v", err)
 	}
 	if _, err := store.Writer().ExecContext(ctx, `
-		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
-		VALUES ('a-dual-del', 'dual-del', 'primary', 'desktop_macos', 'dual_me_remote', 'wav', ?, ?, 600000, 'sha-dual-del', 100, 'archive/2026/12/d.wav', '{}', ?)
-	`, FormatTimestamp(t0.Add(10*time.Minute)), FormatTimestamp(t0.Add(20*time.Minute)), ts); err != nil {
-		t.Fatalf("seed dual-del asset: %v", err)
+		INSERT INTO jobs (id, session_id, asset_id, raw_recording_id, job_type, status, stage, created_at, updated_at)
+		VALUES ('job-slice-only', NULL, NULL, 'raw-1', 'slice', 'queued', 'ingested', ?, ?)
+	`, ts, ts); err != nil {
+		t.Fatalf("seed slice job: %v", err)
 	}
 
-	seedRaw("raw-del-race", "job-del-race", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
 	j1, ok, err := store.ClaimNextSliceJob(ctx, t0.Add(time.Second), 5*time.Minute)
-	if err != nil || !ok || j1.ID != "job-del-race" {
+	if err != nil || !ok || j1.ID != "job-slice-only" {
 		t.Fatalf("ClaimNextSliceJob j1 = (%+v, %v, %v)", j1, ok, err)
 	}
 
-	if _, err := store.DeleteSession(ctx, "dual-del"); err != nil {
-		t.Fatalf("DeleteSession dual-del: %v", err)
-	}
-
-	var sawDuals int
 	if err := store.CompleteSliceJob(ctx, SliceCompletion{
 		JobID:          j1.ID,
 		LeaseToken:     j1.LeaseToken,
-		RawRecordingID: "raw-del-race",
-		ResolveEpisodes: func(dualWindows []DualTrackWindow) ([]SlicedEpisodeInsert, []SlicedBackupInsert, error) {
-			sawDuals = len(dualWindows)
-			if len(dualWindows) == 0 {
-				return []SlicedEpisodeInsert{{
-					Kind:           SessionKindConversation,
-					StartedAt:      FormatTimestamp(t0.Add(12 * time.Minute)),
-					EndedAt:        FormatTimestamp(t0.Add(18 * time.Minute)),
-					DurationMs:     360000,
-					SourceOffsetMs: 720000,
-					SourceEndMs:    1080000,
-				}}, nil, nil
-			}
-			return nil, nil, nil
-		},
+		RawRecordingID: "raw-1",
+		Episodes: []SlicedEpisodeInsert{{
+			Kind:           SessionKindConversation,
+			StartedAt:      FormatTimestamp(t0.Add(12 * time.Minute)),
+			EndedAt:        FormatTimestamp(t0.Add(18 * time.Minute)),
+			DurationMs:     360000,
+			SourceOffsetMs: 720000,
+			SourceEndMs:    1080000,
+		}},
 		Now: t0.Add(2 * time.Second),
 	}); err != nil {
-		t.Fatalf("CompleteSliceJob delete race: %v", err)
+		t.Fatalf("CompleteSliceJob: %v", err)
 	}
-	if sawDuals != 0 {
-		t.Fatalf("expected 0 dual windows after concurrent delete, got %d", sawDuals)
-	}
-	rr1, _ := store.GetRawRecording(ctx, "raw-del-race")
-	if rr1.EpisodeCount != 1 {
-		t.Fatalf("raw-del-race episode_count = %d, want 1", rr1.EpisodeCount)
+	rr1, err := store.GetRawRecording(ctx, "raw-1")
+	if err != nil || rr1.EpisodeCount != 1 || rr1.Status != "done" {
+		t.Fatalf("raw-1 = (%+v, %v), want done with episode_count=1", rr1, err)
 	}
 
 	if _, ok, err := store.ClaimNextSliceJob(ctx, t0.Add(3*time.Second), 5*time.Minute); err != nil || ok {
 		t.Fatalf("ClaimNextSliceJob must not claim transcribe jobs: ok=%v err=%v", ok, err)
-	}
-
-	seedRaw("raw-new-race", "job-new-race", "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")
-	j2, ok, err := store.ClaimNextSliceJob(ctx, t0.Add(4*time.Second), 5*time.Minute)
-	if err != nil || !ok || j2.ID != "job-new-race" {
-		t.Fatalf("ClaimNextSliceJob j2 = (%+v, %v, %v)", j2, ok, err)
-	}
-
-	if _, err := store.Writer().ExecContext(ctx, `
-		INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, timestamp_trusted, created_at, updated_at)
-		VALUES ('dual-new', 'New Meeting', 'meeting', 'desktop_macos', ?, ?, 600000, 'queued', 1, ?, ?)
-	`, FormatTimestamp(t0.Add(30*time.Minute)), FormatTimestamp(t0.Add(40*time.Minute)), ts, ts); err != nil {
-		t.Fatalf("seed dual-new: %v", err)
-	}
-	if _, err := store.Writer().ExecContext(ctx, `
-		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
-		VALUES ('a-dual-new', 'dual-new', 'primary', 'desktop_macos', 'dual_me_remote', 'wav', ?, ?, 600000, 'sha-dual-new', 100, 'archive/2026/12/d2.wav', '{}', ?)
-	`, FormatTimestamp(t0.Add(30*time.Minute)), FormatTimestamp(t0.Add(40*time.Minute)), ts); err != nil {
-		t.Fatalf("seed dual-new asset: %v", err)
-	}
-
-	if err := store.CompleteSliceJob(ctx, SliceCompletion{
-		JobID:          j2.ID,
-		LeaseToken:     j2.LeaseToken,
-		RawRecordingID: "raw-new-race",
-		ResolveEpisodes: func(dualWindows []DualTrackWindow) ([]SlicedEpisodeInsert, []SlicedBackupInsert, error) {
-			sawDuals = len(dualWindows)
-			if len(dualWindows) == 1 && dualWindows[0].SessionID == "dual-new" {
-				return nil, []SlicedBackupInsert{{
-					TargetSessionID: "dual-new",
-					StartedAt:       FormatTimestamp(t0.Add(32 * time.Minute)),
-					EndedAt:         FormatTimestamp(t0.Add(38 * time.Minute)),
-					DurationMs:      360000,
-					SourceOffsetMs:  1920000,
-					SourceEndMs:     2280000,
-				}}, nil
-			}
-			return nil, nil, nil
-		},
-		Now: t0.Add(5 * time.Second),
-	}); err != nil {
-		t.Fatalf("CompleteSliceJob new desktop race: %v", err)
-	}
-	if sawDuals != 1 {
-		t.Fatalf("expected 1 dual window after concurrent insert, got %d", sawDuals)
-	}
-	rr2, _ := store.GetRawRecording(ctx, "raw-new-race")
-	if rr2.EpisodeCount != 0 {
-		t.Fatalf("raw-new-race episode_count = %d, want 0", rr2.EpisodeCount)
-	}
-	dualAssets, err := store.ListSessionAudioAssets(ctx, "dual-new")
-	if err != nil || len(dualAssets) != 2 {
-		t.Fatalf("dual-new assets = (%+v, %v), want primary + backup", dualAssets, err)
 	}
 }

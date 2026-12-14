@@ -371,93 +371,51 @@ func (w *Worker) runSliceJob(ctx context.Context, job db.Job) error {
 		defaultKind = db.SessionKindMeeting
 	}
 
+	epInserts := make([]db.SlicedEpisodeInsert, 0, len(episodes))
+	for _, ep := range episodes {
+		epStart := rawStart.Add(time.Duration(ep.StartMs) * time.Millisecond)
+		epEnd := rawStart.Add(time.Duration(ep.EndMs) * time.Millisecond)
+		var speechMapJSON string
+		if len(ep.SpeechMap) > 0 {
+			b, err := json.Marshal(ep.SpeechMap)
+			if err != nil {
+				return fmt.Errorf("marshal speech map: %w", err)
+			}
+			speechMapJSON = string(b)
+		}
+		var activeSpansJSON string
+		if len(ep.ActiveSpans) > 0 {
+			b, err := json.Marshal(ep.ActiveSpans)
+			if err != nil {
+				return fmt.Errorf("marshal active spans: %w", err)
+			}
+			activeSpansJSON = string(b)
+		}
+		title := ""
+		if len(episodes) == 1 && strings.TrimSpace(raw.TitleHint) != "" {
+			title = strings.TrimSpace(raw.TitleHint)
+		}
+		epInserts = append(epInserts, db.SlicedEpisodeInsert{
+			Title:           title,
+			Kind:            defaultKind,
+			StartedAt:       epStart.UTC().Format(time.RFC3339Nano),
+			EndedAt:         epEnd.UTC().Format(time.RFC3339Nano),
+			DurationMs:      ep.EndMs - ep.StartMs,
+			SourceOffsetMs:  ep.StartMs,
+			SourceEndMs:     ep.EndMs,
+			SpeechMapJSON:   speechMapJSON,
+			ActiveSpansJSON: activeSpansJSON,
+		})
+	}
+
 	return w.store.CompleteSliceJob(ctx, db.SliceCompletion{
 		JobID:          job.ID,
 		LeaseToken:     job.LeaseToken,
 		RawRecordingID: raw.ID,
 		RawDurationMs:  totalDurMs,
 		RawEndedAt:     rawEnd.UTC().Format(time.RFC3339Nano),
-		ResolveEpisodes: func(dualRows []db.DualTrackWindow) ([]db.SlicedEpisodeInsert, []db.SlicedBackupInsert, error) {
-			var (
-				kept    []EpisodeCandidate
-				backups []BackupOverlap
-			)
-			if raw.TimestampTrusted && len(episodes) > 0 && len(dualRows) > 0 {
-				var dualWindows []TimeWindow
-				for _, dw := range dualRows {
-					dsStart, err1 := time.Parse(time.RFC3339Nano, strings.TrimSpace(dw.StartedAt))
-					dsEnd, err2 := time.Parse(time.RFC3339Nano, strings.TrimSpace(dw.EndedAt))
-					if err1 != nil || err2 != nil || !dsEnd.After(dsStart) {
-						continue
-					}
-					sMs := max(int64(0), dsStart.UTC().Sub(rawStart).Milliseconds())
-					eMs := min(totalDurMs, dsEnd.UTC().Sub(rawStart).Milliseconds())
-					if eMs > sMs {
-						dualWindows = append(dualWindows, TimeWindow{
-							SessionID: dw.SessionID,
-							StartMs:   sMs,
-							EndMs:     eMs,
-						})
-					}
-				}
-				kept, backups = SubtractDualTrackWindows(episodes, dualWindows, w.vad.MinSpeechDuration.Milliseconds())
-			} else {
-				kept = episodes
-			}
-
-			epInserts := make([]db.SlicedEpisodeInsert, 0, len(kept))
-			for _, ep := range kept {
-				epStart := rawStart.Add(time.Duration(ep.StartMs) * time.Millisecond)
-				epEnd := rawStart.Add(time.Duration(ep.EndMs) * time.Millisecond)
-				var speechMapJSON string
-				if len(ep.SpeechMap) > 0 {
-					b, err := json.Marshal(ep.SpeechMap)
-					if err != nil {
-						return nil, nil, fmt.Errorf("marshal speech map: %w", err)
-					}
-					speechMapJSON = string(b)
-				}
-				var activeSpansJSON string
-				if len(ep.ActiveSpans) > 0 {
-					b, err := json.Marshal(ep.ActiveSpans)
-					if err != nil {
-						return nil, nil, fmt.Errorf("marshal active spans: %w", err)
-					}
-					activeSpansJSON = string(b)
-				}
-				title := ""
-				if len(kept) == 1 && strings.TrimSpace(raw.TitleHint) != "" {
-					title = strings.TrimSpace(raw.TitleHint)
-				}
-				epInserts = append(epInserts, db.SlicedEpisodeInsert{
-					Title:           title,
-					Kind:            defaultKind,
-					StartedAt:       epStart.UTC().Format(time.RFC3339Nano),
-					EndedAt:         epEnd.UTC().Format(time.RFC3339Nano),
-					DurationMs:      ep.EndMs - ep.StartMs,
-					SourceOffsetMs:  ep.StartMs,
-					SourceEndMs:     ep.EndMs,
-					SpeechMapJSON:   speechMapJSON,
-					ActiveSpansJSON: activeSpansJSON,
-				})
-			}
-
-			bkInserts := make([]db.SlicedBackupInsert, 0, len(backups))
-			for _, bk := range backups {
-				bkStart := rawStart.Add(time.Duration(bk.StartMs) * time.Millisecond)
-				bkEnd := rawStart.Add(time.Duration(bk.EndMs) * time.Millisecond)
-				bkInserts = append(bkInserts, db.SlicedBackupInsert{
-					TargetSessionID: bk.TargetSessionID,
-					StartedAt:       bkStart.UTC().Format(time.RFC3339Nano),
-					EndedAt:         bkEnd.UTC().Format(time.RFC3339Nano),
-					DurationMs:      bk.EndMs - bk.StartMs,
-					SourceOffsetMs:  bk.StartMs,
-					SourceEndMs:     bk.EndMs,
-				})
-			}
-			return epInserts, bkInserts, nil
-		},
-		Now: w.now(),
+		Episodes:       epInserts,
+		Now:            w.now(),
 	})
 }
 

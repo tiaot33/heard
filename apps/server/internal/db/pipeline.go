@@ -116,31 +116,14 @@ type SlicedEpisodeInsert struct {
 	ActiveSpansJSON string
 }
 
-type SlicedBackupInsert struct {
-	TargetSessionID string
-	StartedAt       string
-	EndedAt         string
-	DurationMs      int64
-	SourceOffsetMs  int64
-	SourceEndMs     int64
-}
-
-type DualTrackWindow struct {
-	SessionID string
-	StartedAt string
-	EndedAt   string
-}
-
 type SliceCompletion struct {
-	JobID           string
-	LeaseToken      string
-	RawRecordingID  string
-	RawDurationMs   int64
-	RawEndedAt      string
-	Episodes        []SlicedEpisodeInsert
-	Backups         []SlicedBackupInsert
-	ResolveEpisodes func(dualWindows []DualTrackWindow) ([]SlicedEpisodeInsert, []SlicedBackupInsert, error)
-	Now             time.Time
+	JobID          string
+	LeaseToken     string
+	RawRecordingID string
+	RawDurationMs  int64
+	RawEndedAt     string
+	Episodes       []SlicedEpisodeInsert
+	Now            time.Time
 }
 
 type TranscriptSegment struct {
@@ -963,47 +946,6 @@ func scanRawRecording(row interface{ Scan(...any) error }) (RawRecording, error)
 	return rr, nil
 }
 
-func (s *Store) ListDualTrackWindows(ctx context.Context, start, end time.Time) ([]DualTrackWindow, error) {
-	return listDualTrackWindowsQuery(ctx, s.reader, start, end)
-}
-
-func ListDualTrackWindowsTx(ctx context.Context, tx *sql.Tx, start, end time.Time) ([]DualTrackWindow, error) {
-	return listDualTrackWindowsQuery(ctx, tx, start, end)
-}
-
-func listDualTrackWindowsQuery(ctx context.Context, q interface {
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-}, start, end time.Time) ([]DualTrackWindow, error) {
-	rows, err := q.QueryContext(ctx, `
-		SELECT a.session_id, a.started_at, a.ended_at
-		FROM audio_assets a
-		JOIN sessions s ON s.id = a.session_id
-		WHERE a.role = 'primary'
-		  AND a.channel_layout = 'dual_me_remote'
-		  AND s.timestamp_trusted = 1
-		  AND unixepoch(a.ended_at, 'subsec') > unixepoch(?, 'subsec')
-		  AND unixepoch(a.started_at, 'subsec') < unixepoch(?, 'subsec')
-		ORDER BY unixepoch(a.started_at, 'subsec') ASC, a.started_at ASC, a.session_id ASC, a.id ASC
-	`, FormatTimestamp(start), FormatTimestamp(end))
-	if err != nil {
-		return nil, fmt.Errorf("list dual-track windows: %w", err)
-	}
-	defer rows.Close()
-
-	var out []DualTrackWindow
-	for rows.Next() {
-		var w DualTrackWindow
-		if err := rows.Scan(&w.SessionID, &w.StartedAt, &w.EndedAt); err != nil {
-			return nil, fmt.Errorf("scan dual-track window: %w", err)
-		}
-		out = append(out, w)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate dual-track windows: %w", err)
-	}
-	return out, nil
-}
-
 func DeriveWindowAssetSHA256(rawSHA256, role string, offsetMs, endMs int64, targetSessionID string) string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d|%d|%s", rawSHA256, role, offsetMs, endMs, targetSessionID)))
 	return hex.EncodeToString(sum[:])
@@ -1045,28 +987,6 @@ func (s *Store) CompleteSliceJob(ctx context.Context, p SliceCompletion) error {
 		}
 
 		episodes := p.Episodes
-		backups := p.Backups
-		if p.ResolveEpisodes != nil {
-			var dualWindows []DualTrackWindow
-			if raw.TimestampTrusted {
-				rawStart, okS := parseTimestamp(raw.StartedAt)
-				rawEnd, okE := parseTimestamp(rawEndedAt)
-				if okS && !okE && rawDurationMs > 0 {
-					rawEnd = rawStart.Add(time.Duration(rawDurationMs) * time.Millisecond)
-					okE = true
-				}
-				if okS && okE && rawEnd.After(rawStart) {
-					dualWindows, err = ListDualTrackWindowsTx(ctx, tx, rawStart, rawEnd)
-					if err != nil {
-						return err
-					}
-				}
-			}
-			episodes, backups, err = p.ResolveEpisodes(dualWindows)
-			if err != nil {
-				return err
-			}
-		}
 
 		nowStr := FormatTimestamp(curNow)
 		tsTrustedInt := 0
@@ -1123,35 +1043,6 @@ func (s *Store) CompleteSliceJob(ctx context.Context, p SliceCompletion) error {
 				) VALUES (?, ?, ?, NULL, 'transcribe', 'queued', 'sliced', 0, 3, ?, ?)
 			`, jobID, sessionID, assetID, nowStr, nowStr); err != nil {
 				return fmt.Errorf("insert sliced episode transcribe job: %w", err)
-			}
-		}
-
-		for _, bk := range backups {
-			var exists int
-			if err := tx.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id = ?`, bk.TargetSessionID).Scan(&exists); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					continue
-				}
-				return fmt.Errorf("check backup target session %s: %w", bk.TargetSessionID, err)
-			}
-			assetID := uuid.NewV7().String()
-			derivedSHA := DeriveWindowAssetSHA256(raw.SHA256, "backup", bk.SourceOffsetMs, bk.SourceEndMs, bk.TargetSessionID)
-			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO audio_assets (
-					id, session_id, chunk_index, is_final_chunk, role,
-					source_type, source_app, device_name, channel_layout, sample_rate_hz, codec,
-					started_at, ended_at, duration_ms, sha256, byte_size, storage_path,
-					original_filename, meta_json, external_source, external_id,
-					source_offset_ms, source_end_ms, speech_map_json, active_spans_json, raw_recording_id, created_at
-				) VALUES (?, ?, 0, 1, 'backup', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?)
-			`,
-				assetID, bk.TargetSessionID,
-				raw.SourceType, raw.SourceApp, raw.DeviceName, raw.ChannelLayout, raw.SampleRateHz, raw.Codec,
-				bk.StartedAt, bk.EndedAt, bk.DurationMs, derivedSHA, raw.ByteSize, raw.StoragePath,
-				raw.OriginalFilename, raw.MetaJSON, raw.ExternalSource, raw.ExternalID,
-				bk.SourceOffsetMs, bk.SourceEndMs, raw.ID, nowStr,
-			); err != nil {
-				return fmt.Errorf("insert sliced backup audio asset: %w", err)
 			}
 		}
 

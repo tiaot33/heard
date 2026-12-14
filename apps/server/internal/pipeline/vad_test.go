@@ -134,7 +134,7 @@ func TestBuildEpisodesSplittingCapsNoiseDropAndTrimMapRoundTrip(t *testing.T) {
 	}
 }
 
-func TestBuildEpisodesPaddingOrderAndSubtractTrueActiveSpeech(t *testing.T) {
+func TestBuildEpisodesPaddingOrderAndMinSpeechFilter(t *testing.T) {
 	const s = int64(1_000)
 	const m = int64(60_000)
 
@@ -172,104 +172,6 @@ func TestBuildEpisodesPaddingOrderAndSubtractTrueActiveSpeech(t *testing.T) {
 	}, 60*s, cfg)
 	if len(epWithUntrimmedPause) != 1 || epWithUntrimmedPause[0].ActiveSpeechMs != 10500 {
 		t.Fatalf("epWithUntrimmedPause = %+v", epWithUntrimmedPause)
-	}
-	kept, backups := SubtractDualTrackWindows(epWithUntrimmedPause, []TimeWindow{
-		{SessionID: "dual-cover", StartMs: 25 * s, EndMs: 36 * s},
-	}, 2*s)
-	if len(backups) != 1 {
-		t.Fatalf("backups = %+v, want 1", backups)
-	}
-	if len(kept) != 0 {
-		t.Fatalf("expected 0.5s active speech + 14.5s silence dropped, got kept=%+v", kept)
-	}
-}
-
-func TestSubtractDualTrackWindowsFullDayScenario(t *testing.T) {
-	const m = int64(60_000)
-	const s = int64(1_000)
-	const h = int64(3_600_000)
-
-	dualWindows := []TimeWindow{
-		{SessionID: "dual-10", StartMs: 1 * h, EndMs: 2 * h},
-		{SessionID: "dual-14", StartMs: 5 * h, EndMs: 6 * h},
-	}
-
-	epPartialStart := 1*h + 50*m
-	epPartialEnd := 2*h + 25*m
-	episodes := []EpisodeCandidate{
-		{
-			StartMs:        10 * m,
-			EndMs:          20 * m,
-			ActiveSpeechMs: 10 * m,
-			SpeechMap:      []SpeechSpanMap{{OrigStartMs: 0, OrigEndMs: 10 * m, ClipStartMs: 0, ClipEndMs: 10 * m}},
-		},
-		{
-			StartMs:        1*h + 5*m,
-			EndMs:          1*h + 55*m,
-			ActiveSpeechMs: 50 * m,
-			SpeechMap:      []SpeechSpanMap{{OrigStartMs: 0, OrigEndMs: 50 * m, ClipStartMs: 0, ClipEndMs: 50 * m}},
-		},
-		{
-			StartMs:        epPartialStart,
-			EndMs:          epPartialEnd,
-			ActiveSpeechMs: 34*m + 30*s,
-			SpeechMap: []SpeechSpanMap{
-				{OrigStartMs: 0, OrigEndMs: 15 * m, ClipStartMs: 0, ClipEndMs: 15 * m},
-				{OrigStartMs: 15*m + 30*s, OrigEndMs: 35 * m, ClipStartMs: 15 * m, ClipEndMs: 34*m + 30*s},
-			},
-		},
-		{
-			StartMs:        5 * h,
-			EndMs:          6 * h,
-			ActiveSpeechMs: 60 * m,
-			SpeechMap:      []SpeechSpanMap{{OrigStartMs: 0, OrigEndMs: 60 * m, ClipStartMs: 0, ClipEndMs: 60 * m}},
-		},
-		{
-			StartMs:        7*h + 30*m,
-			EndMs:          7*h + 40*m,
-			ActiveSpeechMs: 10 * m,
-			SpeechMap:      []SpeechSpanMap{{OrigStartMs: 0, OrigEndMs: 10 * m, ClipStartMs: 0, ClipEndMs: 10 * m}},
-		},
-	}
-
-	kept, backups := SubtractDualTrackWindows(episodes, dualWindows, 2*s)
-	if len(kept) != 3 {
-		t.Fatalf("len(kept) = %d, want 3: %+v", len(kept), kept)
-	}
-	if len(backups) != 3 {
-		t.Fatalf("len(backups) = %d, want 3: %+v", len(backups), backups)
-	}
-
-	if kept[0].StartMs != 10*m || kept[0].EndMs != 20*m {
-		t.Fatalf("kept[0] = %+v", kept[0])
-	}
-	if kept[1].StartMs != 2*h || kept[1].EndMs != 2*h+25*m {
-		t.Fatalf("kept[1] = %+v, want [2h, 2h25m]", kept[1])
-	}
-	if len(kept[1].SpeechMap) != 2 {
-		t.Fatalf("kept[1] SpeechMap = %+v, want 2 spans", kept[1].SpeechMap)
-	}
-	if kept[1].SpeechMap[0] != (SpeechSpanMap{OrigStartMs: 0, OrigEndMs: 5 * m, ClipStartMs: 0, ClipEndMs: 5 * m}) {
-		t.Fatalf("kept[1] span0 = %+v", kept[1].SpeechMap[0])
-	}
-	if kept[1].SpeechMap[1] != (SpeechSpanMap{OrigStartMs: 5*m + 30*s, OrigEndMs: 25 * m, ClipStartMs: 5 * m, ClipEndMs: 24*m + 30*s}) {
-		t.Fatalf("kept[1] span1 = %+v", kept[1].SpeechMap[1])
-	}
-	if got := MapClipMsToEpisodeMs(kept[1].SpeechMap, 6*m); got != 6*m+30*s {
-		t.Fatalf("kept[1] map 6m = %d, want %d", got, 6*m+30*s)
-	}
-	if kept[2].StartMs != 7*h+30*m || kept[2].EndMs != 7*h+40*m {
-		t.Fatalf("kept[2] = %+v", kept[2])
-	}
-
-	if backups[0] != (BackupOverlap{TargetSessionID: "dual-10", StartMs: 1*h + 5*m, EndMs: 1*h + 55*m}) {
-		t.Fatalf("backups[0] = %+v", backups[0])
-	}
-	if backups[1] != (BackupOverlap{TargetSessionID: "dual-10", StartMs: 1*h + 50*m, EndMs: 2 * h}) {
-		t.Fatalf("backups[1] = %+v", backups[1])
-	}
-	if backups[2] != (BackupOverlap{TargetSessionID: "dual-14", StartMs: 5 * h, EndMs: 6 * h}) {
-		t.Fatalf("backups[2] = %+v", backups[2])
 	}
 }
 
@@ -627,40 +529,6 @@ func TestLifelogEndToEndPipelineIntegration(t *testing.T) {
 
 	dayStart := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
 
-	seedDoneDual := func(idSuffix string, offStartSec, offEndSec int64, app string, leftHz, rightHz float64) string {
-		dualPath := filepath.Join(t.TempDir(), "dual-"+idSuffix+".wav")
-		synthesizeStereoToneWAV(t, dualPath, 16000, 1.0, leftHz, rightHz)
-		rawBytes, _ := os.ReadFile(dualPath)
-		sum := sha256.Sum256(rawBytes)
-		st := dayStart.Add(time.Duration(offStartSec) * time.Second)
-		et := dayStart.Add(time.Duration(offEndSec) * time.Second)
-		res, err := ingestSvc.IngestStream(ctx, ingest.Meta{
-			SchemaVersion: ingest.SchemaVersion,
-			SourceType:    "desktop_macos",
-			SourceApp:     app,
-			ChannelLayout: "dual_me_remote",
-			Codec:         "wav",
-			StartedAt:     st.Format(time.RFC3339),
-			EndedAt:       et.Format(time.RFC3339),
-			DurationMs:    new((offEndSec - offStartSec) * 1000),
-			SHA256:        hex.EncodeToString(sum[:]),
-			TitleHint:     "Desktop Meeting " + idSuffix,
-		}, "dual-"+idSuffix+".wav", bytes.NewReader(rawBytes))
-		if err != nil {
-			t.Fatalf("ingest dual %s: %v", idSuffix, err)
-		}
-		if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET status = 'done' WHERE id = ?`, res.SessionID); err != nil {
-			t.Fatalf("mark dual session done: %v", err)
-		}
-		if _, err := store.Writer().ExecContext(ctx, `UPDATE jobs SET status = 'done', stage = 'done' WHERE id = ?`, res.JobID); err != nil {
-			t.Fatalf("mark dual job done: %v", err)
-		}
-		return res.SessionID
-	}
-
-	dual1ID := seedDoneDual("1", 6, 16, "feishu", 440, 880)
-	dual2ID := seedDoneDual("2", 24, 32, "zoom", 520, 1040)
-
 	beanPath := filepath.Join(t.TempDir(), "bean-full.wav")
 	synthesizeMonoPatternWAV(t, beanPath, 16000, []struct {
 		durSec float64
@@ -708,10 +576,8 @@ func TestLifelogEndToEndPipelineIntegration(t *testing.T) {
 		VADDetector: stubVADDetector{
 			segments: []SpeechSegment{
 				{StartMs: 1000, EndMs: 3000},
-				{StartMs: 7000, EndMs: 10000},
-				{StartMs: 14000, EndMs: 17000},
+				{StartMs: 16000, EndMs: 17000},
 				{StartMs: 19000, EndMs: 20500},
-				{StartMs: 25000, EndMs: 30000},
 				{StartMs: 35000, EndMs: 39000},
 			},
 		},
@@ -745,36 +611,6 @@ func TestLifelogEndToEndPipelineIntegration(t *testing.T) {
 	}
 	if got := llm.calls.Load(); got != 2 {
 		t.Fatalf("LLM calls = %d, want 2 (short episode must skip LLM)", got)
-	}
-
-	for _, tc := range []struct {
-		id          string
-		wantDurMs   int64
-		wantBackups int
-	}{
-		{dual1ID, 10000, 2},
-		{dual2ID, 8000, 1},
-	} {
-		ds, err := store.GetSession(ctx, tc.id)
-		if err != nil {
-			t.Fatalf("GetSession dual %s: %v", tc.id, err)
-		}
-		if ds.Status != "done" || ds.DurationMs != tc.wantDurMs {
-			t.Fatalf("dual session %s was mutated: %+v", tc.id, ds)
-		}
-		assets, err := store.ListSessionAudioAssets(ctx, tc.id)
-		if err != nil {
-			t.Fatalf("ListSessionAudioAssets dual %s: %v", tc.id, err)
-		}
-		backups := 0
-		for _, a := range assets {
-			if a.Role == "backup" && a.RawRecordingID == beanRes.RawRecordingID && a.SourceEndMs > a.SourceOffsetMs {
-				backups++
-			}
-		}
-		if backups != tc.wantBackups {
-			t.Fatalf("dual %s backup count = %d, want %d (assets=%+v)", tc.id, backups, tc.wantBackups, assets)
-		}
 	}
 
 	rows, err := store.Reader().QueryContext(ctx, `

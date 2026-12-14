@@ -322,7 +322,7 @@ func TestProbeAudioExtractsM4ACreationTime(t *testing.T) {
 	}
 }
 
-func TestWatcherCreationTimePriorityOverFilenameAndMtimeAndDualTrackMerge(t *testing.T) {
+func TestWatcherCreationTimePriorityOverFilenameAndMtime(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg not found in PATH")
 	}
@@ -363,11 +363,9 @@ func TestWatcherCreationTimePriorityOverFilenameAndMtimeAndDualTrackMerge(t *tes
 		t.Fatalf("read plaud m4a: %v", err)
 	}
 
-	// Drop Plaud M4A first via watcher.
 	watcher.PollOnce(ctx)
 	watcher.PollOnce(ctx)
 
-	// Simultaneously ingest desktop dual_me_remote WAV covering the exact same recording window.
 	deskWAV := makeTestWAV(2, 16000, 5000, 0x51)
 	deskRes, err := svc.IngestStream(ctx, Meta{
 		SchemaVersion: SchemaVersion,
@@ -389,8 +387,8 @@ func TestWatcherCreationTimePriorityOverFilenameAndMtimeAndDualTrackMerge(t *tes
 	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&sessionCount); err != nil {
 		t.Fatalf("count sessions: %v", err)
 	}
-	if sessionCount != 1 {
-		t.Fatalf("sessionCount = %d, want 1 (Plaud M4A and desktop WAV should merge)", sessionCount)
+	if sessionCount != 2 {
+		t.Fatalf("sessionCount = %d, want 2 (cross-device dedup happens post-transcription)", sessionCount)
 	}
 
 	var plaudRole, plaudSrc, plaudDev, plaudLayout, plaudStarted, plaudSession string
@@ -401,10 +399,10 @@ func TestWatcherCreationTimePriorityOverFilenameAndMtimeAndDualTrackMerge(t *tes
 	`, sha256Hex(m4aBytes)).Scan(&plaudSession, &plaudRole, &plaudSrc, &plaudDev, &plaudLayout, &plaudStarted); err != nil {
 		t.Fatalf("query plaud asset: %v", err)
 	}
-	if plaudSession != deskRes.SessionID {
-		t.Fatalf("plaud session_id = %q, want %q", plaudSession, deskRes.SessionID)
+	if plaudSession == deskRes.SessionID {
+		t.Fatalf("plaud session_id = %q, want distinct session from desktop %q", plaudSession, deskRes.SessionID)
 	}
-	if plaudRole != "backup" || plaudSrc != "offline_bean" || plaudDev != "plaud" || plaudLayout != "mono_mixed" {
+	if plaudRole != "primary" || plaudSrc != "offline_bean" || plaudDev != "plaud" || plaudLayout != "mono_mixed" {
 		t.Fatalf("unexpected plaud asset: role=%q src=%q dev=%q layout=%q", plaudRole, plaudSrc, plaudDev, plaudLayout)
 	}
 	gotStart, err := time.Parse(time.RFC3339Nano, plaudStarted)

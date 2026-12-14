@@ -504,9 +504,9 @@ func (r *Runner) ingestItem(ctx context.Context, sourceName, extID string, item 
 	}
 
 	res, err := r.ingest.IngestStagedWithOptions(itemCtx, meta, staged, ingest.IngestOptions{
-		DisableTimeOverlapMerge: !timestampTrusted,
-		PullSyncSource:          sourceName,
-		PullSyncExternalID:      extID,
+		TimestampUntrusted: !timestampTrusted,
+		PullSyncSource:     sourceName,
+		PullSyncExternalID: extID,
 	})
 	if err != nil {
 		return ingest.Result{}, fmt.Errorf("ingest staged audio: %w", err)

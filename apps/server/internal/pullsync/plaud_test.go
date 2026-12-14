@@ -259,17 +259,17 @@ func TestPlaudAdapterMultiPageChangesCursorAndDeduplication(t *testing.T) {
 		t.Fatal("CDN download request must not receive Plaud Authorization header")
 	}
 
-	// Verify rec-1 merged as backup with desktop dual-track session.
+	// Verify rec-1 stayed an independent primary session at ingest (post-transcription dedup handles folding).
 	item1, ok, err := store.GetPullSyncItem(ctx, PlaudSourceName, "rec-1")
-	if err != nil || !ok || item1.SessionID != deskRes.SessionID {
-		t.Fatalf("rec-1 item = (%+v, %v, %v), want session %q", item1, ok, err, deskRes.SessionID)
+	if err != nil || !ok || item1.SessionID == "" || item1.SessionID == deskRes.SessionID {
+		t.Fatalf("rec-1 item = (%+v, %v, %v), want distinct session from %q", item1, ok, err, deskRes.SessionID)
 	}
 	var role1 string
 	if err := store.Reader().QueryRowContext(ctx, `SELECT role FROM audio_assets WHERE id = ?`, item1.AssetID).Scan(&role1); err != nil {
 		t.Fatalf("query rec-1 role: %v", err)
 	}
-	if role1 != "backup" {
-		t.Fatalf("rec-1 role = %q, want backup", role1)
+	if role1 != "primary" {
+		t.Fatalf("rec-1 role = %q, want primary", role1)
 	}
 
 	// Verify rec-2 created its own offline_bean session with TitleHint.
