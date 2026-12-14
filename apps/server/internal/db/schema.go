@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 	tags_json TEXT NOT NULL DEFAULT '[]',
 	stats_json TEXT NOT NULL DEFAULT '{}',
 	timestamp_trusted INTEGER NOT NULL DEFAULT 1,
+	duplicate_of_session_id TEXT NOT NULL DEFAULT '',
+	dedup_dismissed INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -278,6 +280,7 @@ CREATE TABLE IF NOT EXISTS pull_sync_items (
 CREATE INDEX IF NOT EXISTS idx_sessions_time ON sessions(started_at, ended_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_client_id ON sessions(session_client_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_kind ON sessions(kind);
+CREATE INDEX IF NOT EXISTS idx_sessions_duplicate_of ON sessions(duplicate_of_session_id);
 CREATE INDEX IF NOT EXISTS idx_raw_recordings_status ON raw_recordings(status);
 CREATE INDEX IF NOT EXISTS idx_raw_recordings_external ON raw_recordings(external_source, external_id);
 CREATE INDEX IF NOT EXISTS idx_audio_assets_session_id ON audio_assets(session_id);

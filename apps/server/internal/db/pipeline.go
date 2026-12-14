@@ -56,25 +56,27 @@ type AudioAsset struct {
 }
 
 type Session struct {
-	ID                 string
-	SessionClientID    string
-	Title              string
-	Kind               string
-	SourceRecordingID  string
-	SourceType         string
-	SourceApp          string
-	DeviceName         string
-	StartedAt          string
-	EndedAt            string
-	DurationMs         int64
-	PrimaryAssetID     string
-	Status             string
-	Summary            string
-	KeyConclusionsJSON string
-	TagsJSON           string
-	StatsJSON          string
-	CreatedAt          string
-	UpdatedAt          string
+	ID                   string
+	SessionClientID      string
+	Title                string
+	Kind                 string
+	SourceRecordingID    string
+	SourceType           string
+	SourceApp            string
+	DeviceName           string
+	StartedAt            string
+	EndedAt              string
+	DurationMs           int64
+	PrimaryAssetID       string
+	Status               string
+	Summary              string
+	KeyConclusionsJSON   string
+	TagsJSON             string
+	StatsJSON            string
+	DuplicateOfSessionID string
+	DedupDismissed       bool
+	CreatedAt            string
+	UpdatedAt            string
 }
 
 type RawRecording struct {
@@ -873,6 +875,7 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (Session, erro
 		SELECT id, session_client_id, title, kind, source_recording_id, source_type, source_app, device_name,
 		       started_at, ended_at, duration_ms, primary_asset_id, status,
 		       summary, key_conclusions_json, tags_json, stats_json,
+		       duplicate_of_session_id, dedup_dismissed,
 		       created_at, updated_at
 		FROM sessions
 		WHERE id = ?
@@ -884,6 +887,7 @@ func getSessionTx(ctx context.Context, tx *sql.Tx, sessionID string) (Session, e
 		SELECT id, session_client_id, title, kind, source_recording_id, source_type, source_app, device_name,
 		       started_at, ended_at, duration_ms, primary_asset_id, status,
 		       summary, key_conclusions_json, tags_json, stats_json,
+		       duplicate_of_session_id, dedup_dismissed,
 		       created_at, updated_at
 		FROM sessions
 		WHERE id = ?
@@ -895,12 +899,14 @@ func scanSession(row interface{ Scan(...any) error }) (Session, error) {
 		sess           Session
 		clientID       sql.NullString
 		primaryAssetID sql.NullString
+		dedupDismissed int
 	)
 	err := row.Scan(
 		&sess.ID, &clientID, &sess.Title, &sess.Kind, &sess.SourceRecordingID,
 		&sess.SourceType, &sess.SourceApp, &sess.DeviceName,
 		&sess.StartedAt, &sess.EndedAt, &sess.DurationMs, &primaryAssetID, &sess.Status,
 		&sess.Summary, &sess.KeyConclusionsJSON, &sess.TagsJSON, &sess.StatsJSON,
+		&sess.DuplicateOfSessionID, &dedupDismissed,
 		&sess.CreatedAt, &sess.UpdatedAt,
 	)
 	if err != nil {
@@ -912,6 +918,7 @@ func scanSession(row interface{ Scan(...any) error }) (Session, error) {
 	if primaryAssetID.Valid {
 		sess.PrimaryAssetID = primaryAssetID.String
 	}
+	sess.DedupDismissed = dedupDismissed != 0
 	return sess, nil
 }
 
@@ -1839,6 +1846,9 @@ func (s *Store) CompletePipelineJob(ctx context.Context, p PipelineCompletion) e
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrLeaseLost
+		}
+		if err := reconcileSessionDuplicatesTx(ctx, tx, p.SessionID, nowStr); err != nil {
+			return err
 		}
 		return nil
 	})

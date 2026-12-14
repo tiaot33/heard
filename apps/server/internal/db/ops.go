@@ -253,6 +253,15 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, 
 			return fmt.Errorf("mark pull_sync_items deleted for session %s: %w", sessionID, err)
 		}
 
+		nowStr := FormatTimestamp(time.Now().UTC())
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE sessions
+			SET duplicate_of_session_id = '', updated_at = ?
+			WHERE duplicate_of_session_id = ?
+		`, nowStr, sessionID); err != nil {
+			return fmt.Errorf("unbind duplicate sessions of %s: %w", sessionID, err)
+		}
+
 		for _, stmt := range []string{
 			`DELETE FROM transcript_segments WHERE session_id = ?`,
 			`DELETE FROM semantic_chunks WHERE session_id = ?`,
