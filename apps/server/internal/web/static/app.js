@@ -45,6 +45,15 @@
   const JOB_TYPE_LABELS = {
     transcribe: "转写 (transcribe)",
     slice: "VAD 切段 (slice)",
+    voiceprint: "声纹提取 (voiceprint)",
+  };
+
+  const RESOLUTION_SOURCE_LABELS = {
+    dual_track: "物理双轨",
+    voiceprint: "声纹自动",
+    llm: "LLM 推断",
+    hybrid: "混合确认",
+    manual: "人工确认",
   };
 
   const WEEKDAY_NAMES = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
@@ -118,6 +127,12 @@
     pendingDeleteSessionId: "",
     pendingDeleteSessionTitle: "",
     draftStatus: "pending_review",
+    drafts: [],
+    selectedDraftIds: {},
+    speakersDirectory: [],
+    expandedSpeakerEmbeddings: {},
+    speakerEmbeddingsById: {},
+    voiceprintStatus: null,
     hotwords: [],
     jobStatusFilter: "",
     jobs: [],
@@ -136,6 +151,10 @@
     speakerRenameReqSeq: 0,
     draftsReqSeq: 0,
     pendingCountReqSeq: 0,
+    speakersReqSeq: 0,
+    speakerEmbeddingsReqSeq: 0,
+    inlinePreviewReqSeq: 0,
+    voiceprintStatusReqSeq: 0,
     hotwordsReqSeq: 0,
     jobsReqSeq: 0,
     pullSyncReqSeq: 0,
@@ -407,7 +426,7 @@
         sessionStorage.setItem(AUDIO_SESSION_ID_KEY, state.audioSessionId);
       }
       setConnectedUI(true);
-      await Promise.all([refreshPendingCount(), loadActiveTab()]);
+      await Promise.all([refreshPendingCount(), loadSpeakersDirectory({ silent: true }), loadActiveTab()]);
     } catch (err) {
       state.token = prevToken;
       if (!prevToken) {
@@ -422,6 +441,7 @@
   async function disconnect() {
     showAlert("");
     cancelActiveUpload();
+    resetInlinePreviewAudios();
     state.statsReqSeq += 1;
     state.sessionQuerySeq += 1;
     state.detailReqSeq += 1;
@@ -430,6 +450,10 @@
     state.speakerRenameReqSeq += 1;
     state.draftsReqSeq += 1;
     state.pendingCountReqSeq += 1;
+    state.speakersReqSeq += 1;
+    state.speakerEmbeddingsReqSeq += 1;
+    state.inlinePreviewReqSeq += 1;
+    state.voiceprintStatusReqSeq += 1;
     state.hotwordsReqSeq += 1;
     state.jobsReqSeq += 1;
     state.pullSyncReqSeq += 1;
@@ -467,7 +491,14 @@
     state.showAllCorrectionDiffs = false;
     state.transcriptDiffOverrides = {};
     state.editingSpeakerLabel = "";
+    state.drafts = [];
+    state.selectedDraftIds = {};
+    state.speakersDirectory = [];
+    state.expandedSpeakerEmbeddings = {};
+    state.speakerEmbeddingsById = {};
+    state.voiceprintStatus = null;
     state.hotwords = [];
+    updateSpeakersDatalist();
     state.jobs = [];
     state.pullSyncSources = [];
     state.pullSyncInFlight = {};
@@ -514,11 +545,38 @@
     emptyBox.classList.remove("hidden");
   }
 
+  const activeInlinePreviewAudios = new Set();
+
+  function stopInlinePreviewAudio(audio) {
+    if (!audio) return;
+    try {
+      audio.pause();
+      audio.onloadedmetadata = null;
+      audio.ontimeupdate = null;
+      audio.onerror = null;
+      audio.removeAttribute("src");
+      audio.load();
+    } catch {
+    }
+  }
+
+  function resetInlinePreviewAudios() {
+    state.inlinePreviewReqSeq += 1;
+    for (const audio of activeInlinePreviewAudios) {
+      stopInlinePreviewAudio(audio);
+    }
+    activeInlinePreviewAudios.clear();
+    document.querySelectorAll("audio.inline-preview-audio").forEach((audio) => {
+      stopInlinePreviewAudio(audio);
+    });
+  }
+
   function resetAudioPlayer() {
     state.selectedAudioAssets = [];
     state.selectedAssetId = "";
     state.pendingSeek = null;
     state.audioRetriedSrc = "";
+    resetInlinePreviewAudios();
     const audio = $("detail-audio");
     if (audio) {
       audio.pause();
@@ -528,6 +586,7 @@
   }
 
   function switchTab(tabName, { load = true } = {}) {
+    resetInlinePreviewAudios();
     state.activeTab = tabName;
     document.querySelectorAll(".tab").forEach((btn) => {
       const active = btn.dataset.tab === tabName;
@@ -554,10 +613,12 @@
       }
     } else if (state.activeTab === "drafts") {
       await loadDrafts();
+    } else if (state.activeTab === "speakers") {
+      await loadSpeakersDirectory();
     } else if (state.activeTab === "hotwords") {
       await loadHotwords();
     } else if (state.activeTab === "ops") {
-      await Promise.all([loadJobs(), loadPullSyncStatus()]);
+      await Promise.all([loadJobs(), loadVoiceprintStatus(), loadPullSyncStatus()]);
     }
   }
 
@@ -1343,6 +1404,22 @@
     }
   }
 
+  function formatResolutionBadge(sp) {
+    const src = (sp && sp.resolution_source) || "";
+    if (!src || src === "dismissed") return null;
+    const base = RESOLUTION_SOURCE_LABELS[src] || src;
+    if (src === "voiceprint" && Number.isFinite(sp.confidence) && sp.confidence > 0) {
+      return { text: `${base} ${Number(sp.confidence).toFixed(2)}`, cls: "badge badge-vp" };
+    }
+    if (src === "dual_track" || src === "manual" || src === "hybrid") {
+      return { text: base, cls: "badge badge-ok" };
+    }
+    if (src === "llm") {
+      return { text: base, cls: "badge badge-warn" };
+    }
+    return { text: base, cls: "badge badge-muted" };
+  }
+
   function renderDetailSpeakers(detail) {
     const speakersEl = $("detail-speakers");
     speakersEl.replaceChildren();
@@ -1354,22 +1431,32 @@
     for (const sp of speakers) {
       const wrap = el("div", "bar-item");
       const head = el("div", "bar-item-head");
+      const nameGroup = el("div", "speaker-name-group");
       const nameText = sp.display_name && sp.display_name !== sp.speaker_label
         ? `${sp.display_name} (${sp.speaker_label})`
         : (sp.display_name || sp.speaker_label);
 
       if (sp.speaker_label === "[我]") {
-        head.appendChild(el("span", "", nameText));
+        nameGroup.appendChild(el("span", "", nameText));
       } else {
         const renameBtn = el("button", "speaker-rename-btn", `${nameText} ✎`);
         renameBtn.type = "button";
-        renameBtn.title = "点击直接重命名说话人";
+        renameBtn.title = "点击绑定或重命名说话人";
         renameBtn.addEventListener("click", () => {
           state.editingSpeakerLabel = state.editingSpeakerLabel === sp.speaker_label ? "" : sp.speaker_label;
           renderDetailSpeakers(state.selectedSessionDetail);
         });
-        head.appendChild(renameBtn);
+        nameGroup.appendChild(renameBtn);
       }
+
+      if (sp.is_self && sp.speaker_label !== "[我]") {
+        nameGroup.appendChild(el("span", "badge badge-self", "本人"));
+      }
+      const resBadge = formatResolutionBadge(sp);
+      if (resBadge) {
+        nameGroup.appendChild(el("span", resBadge.cls, resBadge.text));
+      }
+      head.appendChild(nameGroup);
 
       head.appendChild(el("span", "muted", `${formatDuration(sp.talk_duration_ms)} · ${sp.turn_count || 0} 轮 (${formatPercent(sp.talk_ratio)})`));
       const track = el("div", "bar-track");
@@ -1381,45 +1468,67 @@
 
       if (state.editingSpeakerLabel === sp.speaker_label && sp.speaker_label !== "[我]") {
         const form = el("form", "speaker-rename-form");
+        const picker = el("select", "input input-sm");
+        picker.setAttribute("aria-label", `选择已有说话人 ${sp.speaker_label}`);
+        const newOpt = el("option", "", "新建或手动输入姓名...");
+        newOpt.value = "";
+        picker.appendChild(newOpt);
+        for (const item of state.speakersDirectory || []) {
+          const opt = el("option", "", item.is_self ? `${item.display_name} (本人)` : item.display_name);
+          opt.value = item.speaker_id;
+          if (sp.speaker_id && sp.speaker_id === item.speaker_id) {
+            opt.selected = true;
+          }
+          picker.appendChild(opt);
+        }
+
         const input = el("input", "input input-sm");
         input.type = "text";
         input.placeholder = "输入真实姓名";
         input.value = sp.display_name || "";
         input.setAttribute("aria-label", `重命名 ${sp.speaker_label}`);
+        picker.addEventListener("change", () => {
+          const found = (state.speakersDirectory || []).find((x) => x.speaker_id === picker.value);
+          if (found) {
+            input.value = found.display_name || "";
+          }
+        });
+
         const saveBtn = el("button", "btn btn-primary btn-sm", "保存");
         saveBtn.type = "submit";
+        const markSelfBtn = el("button", "btn btn-ghost btn-sm", "标为我");
+        markSelfBtn.type = "button";
+        const unbindBtn = el("button", "btn btn-ghost btn-sm", "撤销绑定");
+        unbindBtn.type = "button";
         const cancelBtn = el("button", "btn btn-ghost btn-sm", "取消");
         cancelBtn.type = "button";
-        cancelBtn.addEventListener("click", () => {
-          state.editingSpeakerLabel = "";
-          renderDetailSpeakers(state.selectedSessionDetail);
-        });
-        form.addEventListener("submit", async (e) => {
-          e.preventDefault();
-          const newName = input.value.trim();
-          if (!newName) {
-            showAlert("说话人姓名不能为空。");
-            return;
-          }
+
+        const submitAssignment = async (payload, successPrefix) => {
           const targetSessionId = detail.session_id;
           const seq = ++state.speakerRenameReqSeq;
           saveBtn.disabled = true;
+          markSelfBtn.disabled = true;
+          unbindBtn.disabled = true;
           cancelBtn.disabled = true;
           showAlert("");
           try {
-            await apiFetch(
+            const res = await apiFetch(
               `/api/v1/sessions/${encodeURIComponent(targetSessionId)}/speakers/${encodeURIComponent(sp.speaker_label)}`,
               {
                 method: "PUT",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ display_name: newName }),
+                body: JSON.stringify(payload),
               }
             );
             if (seq !== state.speakerRenameReqSeq || !state.token || state.selectedSessionId !== targetSessionId) {
               return;
             }
             state.editingSpeakerLabel = "";
-            const updatedDetail = await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSessionId)}`);
+            const [updatedDetail] = await Promise.all([
+              apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSessionId)}`),
+              loadSpeakersDirectory({ silent: true }),
+              refreshPendingCount(),
+            ]);
             if (
               seq !== state.speakerRenameReqSeq ||
               !state.token ||
@@ -1435,18 +1544,50 @@
             };
             renderDetailSpeakers(state.selectedSessionDetail);
             await loadTranscriptPage(targetSessionId, state.transcriptPage || 1);
-            showAlert(`已将 ${sp.speaker_label} 重命名为「${newName}」。`, "success");
+            const retro = Number(res && res.retroactive_drafts_created) || 0;
+            const retroSuffix = retro > 0 ? `，并生成 ${retro} 条历史追认草稿` : "";
+            showAlert(`${successPrefix}${retroSuffix}。`, "success");
           } catch (err) {
             if (seq !== state.speakerRenameReqSeq || !state.token || state.selectedSessionId !== targetSessionId) {
               return;
             }
-            showAlert(`重命名说话人失败：${err.message}`);
+            showAlert(`更新说话人失败：${err.message}`);
             saveBtn.disabled = false;
+            markSelfBtn.disabled = false;
+            unbindBtn.disabled = false;
             cancelBtn.disabled = false;
           }
+        };
+
+        cancelBtn.addEventListener("click", () => {
+          state.editingSpeakerLabel = "";
+          renderDetailSpeakers(state.selectedSessionDetail);
         });
+        markSelfBtn.addEventListener("click", () => submitAssignment({ mark_self: true }, `已将 ${sp.speaker_label} 标记为本人「我」`));
+        unbindBtn.addEventListener("click", () => submitAssignment({ unbind: true }, `已撤销 ${sp.speaker_label} 的说话人绑定`));
+        form.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const selectedId = picker.value.trim();
+          const newName = input.value.trim();
+          const selectedSpeaker = (state.speakersDirectory || []).find((x) => x.speaker_id === selectedId);
+          if (selectedId && selectedSpeaker && (!newName || newName === selectedSpeaker.display_name)) {
+            await submitAssignment({ speaker_id: selectedId }, `已将 ${sp.speaker_label} 绑定至「${selectedSpeaker.display_name}」`);
+            return;
+          }
+          if (!newName) {
+            showAlert("说话人姓名不能为空。");
+            return;
+          }
+          await submitAssignment({ display_name: newName }, `已将 ${sp.speaker_label} 重命名为「${newName}」`);
+        });
+
+        form.appendChild(picker);
         form.appendChild(input);
         form.appendChild(saveBtn);
+        form.appendChild(markSelfBtn);
+        if (sp.speaker_id || sp.display_name) {
+          form.appendChild(unbindBtn);
+        }
         form.appendChild(cancelBtn);
         wrap.appendChild(form);
       }
@@ -1962,9 +2103,10 @@
     }
   }
 
-  function findAudioAssetForSessionMs(sessionMs) {
-    const primaries = state.selectedAudioAssets.filter((a) => a.isPrimary);
-    const candidates = primaries.length > 0 ? primaries : state.selectedAudioAssets;
+  function findAudioAssetInList(assets, sessionMs) {
+    const list = Array.isArray(assets) ? assets : [];
+    const primaries = list.filter((a) => a.isPrimary);
+    const candidates = primaries.length > 0 ? primaries : list;
     if (candidates.length === 0) return null;
     const ms = Math.max(0, Number(sessionMs) || 0);
     for (const chunk of candidates) {
@@ -1978,6 +2120,10 @@
       }
     }
     return candidates[0];
+  }
+
+  function findAudioAssetForSessionMs(sessionMs) {
+    return findAudioAssetInList(state.selectedAudioAssets, sessionMs);
   }
 
   function applyAudioSeekNow(audioEl, sec, autoplay) {
@@ -2031,6 +2177,8 @@
       const data = await apiFetch(`/api/v1/drafts${qs}`);
       if (seq !== state.draftsReqSeq || !state.token) return;
       const drafts = Array.isArray(data && data.drafts) ? data.drafts : [];
+      state.drafts = drafts;
+      state.selectedDraftIds = {};
       if (statusFilter === "pending_review") {
         state.pendingCountReqSeq += 1;
         updatePendingBadge(drafts.length);
@@ -2041,6 +2189,202 @@
     } catch (err) {
       if (seq !== state.draftsReqSeq || !state.token) return;
       showAlert(`加载草稿失败：${err.message}`);
+    }
+  }
+
+  function updateDraftsBatchBar(drafts) {
+    const bar = $("drafts-batch-bar");
+    if (!bar) return;
+    const pendingRenames = (drafts || []).filter((d) => d.status === "pending_review" && d.edit_type === "rename_speaker");
+    if (pendingRenames.length === 0) {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.classList.remove("hidden");
+
+    const selectedIds = pendingRenames.filter((d) => state.selectedDraftIds[d.draft_id]).map((d) => d.draft_id);
+    const selectAll = $("drafts-select-all");
+    if (selectAll) {
+      selectAll.checked = selectedIds.length > 0 && selectedIds.length === pendingRenames.length;
+    }
+    const countEl = $("drafts-selected-count");
+    if (countEl) {
+      countEl.textContent = `已选 ${selectedIds.length} / ${pendingRenames.length} 条`;
+    }
+    const approveBtn = $("drafts-batch-approve-btn");
+    const rejectBtn = $("drafts-batch-reject-btn");
+    if (approveBtn) approveBtn.disabled = selectedIds.length === 0;
+    if (rejectBtn) rejectBtn.disabled = selectedIds.length === 0;
+
+    const groupWrap = $("drafts-group-pills");
+    if (groupWrap) {
+      groupWrap.replaceChildren();
+      const byName = new Map();
+      for (const d of pendingRenames) {
+        let name = (d.voiceprint && d.voiceprint.display_name) || "";
+        if (!name && d.payload_json) {
+          try {
+            name = JSON.parse(d.payload_json).display_name || "";
+          } catch {
+          }
+        }
+        if (!name) continue;
+        if (!byName.has(name)) byName.set(name, []);
+        byName.get(name).push(d.draft_id);
+      }
+      for (const [name, ids] of byName.entries()) {
+        if (ids.length < 2) continue;
+        const pill = el("button", "tag-pill", `选「${name}」(${ids.length})`);
+        pill.type = "button";
+        pill.addEventListener("click", () => {
+          state.selectedDraftIds = {};
+          for (const id of ids) state.selectedDraftIds[id] = true;
+          renderDrafts(state.drafts);
+        });
+        groupWrap.appendChild(pill);
+      }
+    }
+  }
+
+  async function handleBatchReviewDrafts(action) {
+    if (!state.token) return;
+    const ids = Object.keys(state.selectedDraftIds).filter((id) => state.selectedDraftIds[id]);
+    if (ids.length === 0) return;
+    const approveBtn = $("drafts-batch-approve-btn");
+    const rejectBtn = $("drafts-batch-reject-btn");
+    if (approveBtn) approveBtn.disabled = true;
+    if (rejectBtn) rejectBtn.disabled = true;
+    showAlert("");
+    try {
+      const CHUNK_SIZE = 100;
+      let totalProcessed = 0;
+      let totalFailed = 0;
+      let totalRetro = 0;
+      for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
+        const chunk = ids.slice(i, i + CHUNK_SIZE);
+        const res = await apiFetch("/api/v1/drafts/batch-review", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ draft_ids: chunk, action }),
+        });
+        if (!state.token) return;
+        totalProcessed += Number(res && res.processed) || 0;
+        totalFailed += Array.isArray(res && res.failed) ? res.failed.length : 0;
+        totalRetro += Number(res && res.retroactive_drafts_created) || 0;
+      }
+      await Promise.all([loadDrafts(), refreshPendingCount(), loadSpeakersDirectory({ silent: true }), loadSessions(false)]);
+      if (!state.token) return;
+      const actionLabel = action === "approve" ? "批准" : "拒绝";
+      const extra = totalRetro > 0 ? `，新增 ${totalRetro} 条历史追认草稿` : "";
+      const failPart = totalFailed > 0 ? `，${totalFailed} 条失败` : "";
+      showAlert(`已批量${actionLabel} ${totalProcessed} 条草稿${failPart}${extra}。`, totalFailed > 0 ? "error" : "success");
+    } catch (err) {
+      if (!state.token) return;
+      showAlert(`批量审阅失败：${err.message}`);
+      updateDraftsBatchBar(state.drafts);
+    }
+  }
+
+  async function ensureAudioSessionCookie() {
+    if (!state.token) return;
+    const res = await apiFetch("/api/v1/web/audio-session", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    if (res && res.session_id) {
+      state.audioSessionId = res.session_id;
+      sessionStorage.setItem(AUDIO_SESSION_ID_KEY, state.audioSessionId);
+    }
+  }
+
+  async function playInlineSamplePreview(container, sessionId, startMs, endMs) {
+    if (!state.token || !sessionId || !container) return;
+    const seq = ++state.inlinePreviewReqSeq;
+    let audio = container.querySelector("audio.inline-preview-audio");
+    if (!audio) {
+      audio = el("audio", "inline-preview-audio");
+      audio.controls = true;
+      audio.preload = "metadata";
+      container.appendChild(audio);
+    }
+    for (const other of activeInlinePreviewAudios) {
+      if (other !== audio) {
+        try {
+          other.pause();
+        } catch {
+        }
+      }
+    }
+    activeInlinePreviewAudios.add(audio);
+    try {
+      if (!state.audioSessionId) {
+        await ensureAudioSessionCookie();
+      }
+      if (seq !== state.inlinePreviewReqSeq || !state.token || !container.isConnected) return;
+      const detail = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
+      if (seq !== state.inlinePreviewReqSeq || !state.token || !container.isConnected) return;
+      const assets = buildAudioAssetTimeline(detail);
+      const targetMs = Math.max(0, Number(startMs) || 0);
+      const chosen = findAudioAssetInList(assets, targetMs);
+      if (!chosen) {
+        showAlert("该会话暂无可试听的原声文件。");
+        return;
+      }
+      const relMs = Math.max(0, targetMs - chosen.offsetMs);
+      const startSec = Math.max(0, ((chosen.sourceOffsetMs || 0) + relMs) / 1000);
+      const endSec = Number(endMs) > targetMs ? startSec + (Number(endMs) - targetMs) / 1000 : 0;
+
+      const src = `/api/v1/sessions/${encodeURIComponent(sessionId)}/audio?asset_id=${encodeURIComponent(chosen.asset_id)}`;
+      let retriedCookie = false;
+      const seekAndPlay = () => {
+        if (seq !== state.inlinePreviewReqSeq || !state.token || !audio.isConnected) return;
+        applyAudioSeekNow(audio, startSec, true);
+      };
+      audio.ontimeupdate = () => {
+        if (endSec > 0 && !audio.paused && audio.currentTime >= endSec) {
+          audio.pause();
+        }
+      };
+      audio.onerror = async () => {
+        if (
+          seq !== state.inlinePreviewReqSeq ||
+          !state.token ||
+          !audio.isConnected ||
+          retriedCookie ||
+          audio.getAttribute("src") !== src
+        ) {
+          return;
+        }
+        retriedCookie = true;
+        try {
+          await ensureAudioSessionCookie();
+          if (seq !== state.inlinePreviewReqSeq || !state.token || !audio.isConnected || audio.getAttribute("src") !== src) {
+            return;
+          }
+          audio.onloadedmetadata = () => {
+            audio.onloadedmetadata = null;
+            seekAndPlay();
+          };
+          audio.src = src;
+          audio.load();
+        } catch {
+        }
+      };
+      if (audio.getAttribute("src") !== src) {
+        audio.onloadedmetadata = () => {
+          audio.onloadedmetadata = null;
+          retriedCookie = false;
+          seekAndPlay();
+        };
+        audio.src = src;
+        audio.load();
+      } else {
+        seekAndPlay();
+      }
+    } catch (err) {
+      if (seq !== state.inlinePreviewReqSeq || !state.token) return;
+      showAlert(`加载试听音频失败：${err.message}`);
     }
   }
 
@@ -2064,8 +2408,10 @@
   }
 
   function renderDrafts(drafts) {
+    resetInlinePreviewAudios();
     const container = $("drafts-list");
     container.replaceChildren();
+    updateDraftsBatchBar(drafts);
     if (drafts.length === 0) {
       container.appendChild(el("div", "card muted-box", "当前筛选条件下没有草稿。"));
       return;
@@ -2076,6 +2422,17 @@
 
       const head = el("div", "draft-head");
       const left = el("div", "toolbar");
+      if (d.status === "pending_review" && d.edit_type === "rename_speaker") {
+        const cb = el("input", "");
+        cb.type = "checkbox";
+        cb.checked = Boolean(state.selectedDraftIds[d.draft_id]);
+        cb.setAttribute("aria-label", `选择草稿 ${d.draft_id}`);
+        cb.addEventListener("change", () => {
+          state.selectedDraftIds[d.draft_id] = cb.checked;
+          updateDraftsBatchBar(state.drafts);
+        });
+        left.appendChild(cb);
+      }
       left.appendChild(el("span", "badge", DRAFT_TYPE_LABELS[d.edit_type] || d.edit_type));
       left.appendChild(el("span", statusBadgeClass(d.status), DRAFT_STATUS_LABELS[d.status] || d.status));
       left.appendChild(el("span", "muted", `来源: ${d.source || "external"}`));
@@ -2090,6 +2447,40 @@
       const metaParts = [`草稿 ID: ${d.draft_id}`, `创建: ${formatDateTime(d.created_at)}`];
       if (d.reviewed_at) metaParts.push(`审阅: ${formatDateTime(d.reviewed_at)}`);
       card.appendChild(el("div", "muted", metaParts.join(" · ")));
+
+      if (d.voiceprint) {
+        const vp = d.voiceprint;
+        const vpBox = el("div", "draft-vp-box");
+        const vpRow = el("div", "toolbar");
+        if (Number(vp.confidence) > 0) {
+          vpRow.appendChild(el("span", "badge badge-vp", `声纹相似度 ${Number(vp.confidence).toFixed(2)}`));
+        }
+        if (Number(vp.speech_ms) > 0) {
+          vpRow.appendChild(el("span", "muted", `有效语音 ${(Number(vp.speech_ms) / 1000).toFixed(1)}s`));
+        }
+        const startMs = Number(vp.sample_start_ms || 0);
+        const endMs = Number(vp.sample_end_ms || 0);
+        if (endMs > startMs) {
+          const previewBtn = el("button", "btn btn-ghost btn-sm", `▶ 试听代表片段 (${formatTimestampMs(startMs)}–${formatTimestampMs(endMs)})`);
+          previewBtn.type = "button";
+          previewBtn.addEventListener("click", () => playInlineSamplePreview(vpBox, d.session_id, startMs, endMs));
+          vpRow.appendChild(previewBtn);
+        }
+        vpBox.appendChild(vpRow);
+
+        if (vp.conflict) {
+          const warnText = vp.conflict_reason || `声纹候选与 LLM 推断「${vp.llm_hint || ""}」冲突，请试听确认`;
+          vpBox.appendChild(el("div", "draft-conflict-banner", `⚠ 冲突提示：${warnText}`));
+        }
+
+        if (Array.isArray(vp.candidates) && vp.candidates.length > 0) {
+          const candText = vp.candidates
+            .map((c) => `${c.display_name || c.speaker_id} (${Number(c.score || 0).toFixed(2)}${c.same_device ? " 同设备" : ""})`)
+            .join(" · ");
+          vpBox.appendChild(el("div", "muted", `声纹 Top 候选：${candText}`));
+        }
+        card.appendChild(vpBox);
+      }
 
       if (d.reason) {
         card.appendChild(el("div", "", `理由：${d.reason}`));
@@ -2121,12 +2512,13 @@
           rejectBtn.disabled = true;
           errSlot.textContent = "";
           try {
-            await apiFetch(`/api/v1/drafts/${encodeURIComponent(d.draft_id)}/${action}`, {
+            const res = await apiFetch(`/api/v1/drafts/${encodeURIComponent(d.draft_id)}/${action}`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: "{}",
             });
-            const refreshTasks = [loadDrafts(), refreshPendingCount()];
+            const retro = Number(res && res.retroactive_drafts_created) || 0;
+            const refreshTasks = [loadDrafts(), refreshPendingCount(), loadSpeakersDirectory({ silent: true })];
             if (action === "approve") {
               refreshTasks.push(loadSessions(false));
               if (state.selectedSessionId === d.session_id) {
@@ -2134,6 +2526,10 @@
               }
             }
             await Promise.all(refreshTasks);
+            if (!state.token) return;
+            if (action === "approve" && retro > 0) {
+              showAlert(`草稿已批准，并触发历史声纹追认生成 ${retro} 条新草稿。`, "success");
+            }
           } catch (err) {
             errSlot.textContent = `操作失败：${err.message}`;
             approveBtn.disabled = false;
@@ -2151,6 +2547,320 @@
       }
 
       container.appendChild(card);
+    }
+  }
+
+  function updateSpeakersDatalist() {
+    const dl = $("speakers-datalist");
+    if (!dl) return;
+    dl.replaceChildren();
+    const seen = new Set();
+    for (const sp of state.speakersDirectory || []) {
+      const name = (sp && sp.display_name) || "";
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      const opt = el("option", "");
+      opt.value = name;
+      dl.appendChild(opt);
+    }
+  }
+
+  async function loadSpeakersDirectory({ silent = false } = {}) {
+    if (!state.token) return;
+    const seq = ++state.speakersReqSeq;
+    try {
+      const data = await apiFetch("/api/v1/speakers");
+      if (seq !== state.speakersReqSeq || !state.token) return;
+      state.speakersDirectory = Array.isArray(data && data.speakers) ? data.speakers : [];
+      updateSpeakersDatalist();
+      if (state.activeTab === "speakers") {
+        renderSpeakersDirectory();
+      }
+    } catch (err) {
+      if (seq !== state.speakersReqSeq || !state.token) return;
+      if (!silent) {
+        showAlert(`加载说话人名录失败：${err.message}`);
+      }
+    }
+  }
+
+  async function loadSpeakerEmbeddings(speakerId) {
+    if (!state.token || !speakerId) return;
+    const seq = ++state.speakerEmbeddingsReqSeq;
+    try {
+      const data = await apiFetch(`/api/v1/speakers/${encodeURIComponent(speakerId)}/embeddings`);
+      if (seq !== state.speakerEmbeddingsReqSeq || !state.token) return;
+      state.speakerEmbeddingsById[speakerId] = Array.isArray(data && data.embeddings) ? data.embeddings : [];
+      renderSpeakersDirectory();
+    } catch (err) {
+      if (seq !== state.speakerEmbeddingsReqSeq || !state.token) return;
+      showAlert(`加载声纹样本失败：${err.message}`);
+    }
+  }
+
+  function renderSpeakersDirectory() {
+    resetInlinePreviewAudios();
+    const countEl = $("speakers-count");
+    const container = $("speakers-list");
+    if (!container) return;
+    if (countEl) countEl.textContent = `${state.speakersDirectory.length} 位`;
+    container.replaceChildren();
+
+    if (state.speakersDirectory.length === 0) {
+      container.appendChild(el("div", "card muted-box", "暂无已建档说话人。确认会话中的说话人姓名或开启声纹后将自动汇聚于此。"));
+      return;
+    }
+
+    for (const sp of state.speakersDirectory) {
+      const card = el("div", `card speaker-card${sp.is_self ? " speaker-card-self" : ""}`);
+      const head = el("div", "speaker-card-head");
+      const titleRow = el("div", "toolbar");
+      titleRow.appendChild(el("strong", "", sp.display_name || sp.speaker_id));
+      if (sp.is_self) {
+        titleRow.appendChild(el("span", "badge badge-self", "规范本人 (is_self)"));
+      }
+      titleRow.appendChild(el("span", "badge badge-muted", `${sp.session_count || 0} 场会话`));
+      titleRow.appendChild(el("span", "badge badge-vp", `已确认样本 ${sp.verified_embedding_count || 0}`));
+      head.appendChild(titleRow);
+
+      const headActions = el("div", "toolbar");
+      const expanded = Boolean(state.expandedSpeakerEmbeddings[sp.speaker_id]);
+      const toggleEmbBtn = el("button", "btn btn-ghost btn-sm", expanded ? "收起声纹样本" : "查看声纹样本");
+      toggleEmbBtn.type = "button";
+      toggleEmbBtn.addEventListener("click", async () => {
+        state.expandedSpeakerEmbeddings[sp.speaker_id] = !expanded;
+        if (!expanded) {
+          await loadSpeakerEmbeddings(sp.speaker_id);
+        } else {
+          renderSpeakersDirectory();
+        }
+      });
+      headActions.appendChild(toggleEmbBtn);
+      head.appendChild(headActions);
+      card.appendChild(head);
+
+      const srcMap = sp.embeddings_by_source_type || {};
+      const srcEntries = Object.entries(srcMap);
+      const srcSummary = srcEntries.length > 0
+        ? srcEntries.map(([k, v]) => `${SOURCE_TYPE_LABELS[k] || k}: ${v}`).join(" · ")
+        : "暂无已确认声纹样本";
+      card.appendChild(el("div", "muted", `设备分布：${srcSummary}${sp.notes ? ` · 备注：${sp.notes}` : ""}`));
+
+      const editForm = el("form", "speaker-rename-form");
+      const nameInput = el("input", "input input-sm");
+      nameInput.type = "text";
+      nameInput.value = sp.display_name || "";
+      nameInput.placeholder = "人物名称";
+      const notesInput = el("input", "input");
+      notesInput.type = "text";
+      notesInput.value = sp.notes || "";
+      notesInput.placeholder = "备注（可选）";
+      const saveBtn = el("button", "btn btn-primary btn-sm", "更新信息");
+      saveBtn.type = "submit";
+      editForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const dn = nameInput.value.trim();
+        if (!dn) {
+          showAlert("人物名称不能为空。");
+          return;
+        }
+        saveBtn.disabled = true;
+        showAlert("");
+        try {
+          await apiFetch(`/api/v1/speakers/${encodeURIComponent(sp.speaker_id)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ display_name: dn, notes: notesInput.value.trim() }),
+          });
+          showAlert(`已更新说话人「${dn}」。`, "success");
+          await loadSpeakersDirectory();
+        } catch (err) {
+          showAlert(`更新说话人失败：${err.message}`);
+          saveBtn.disabled = false;
+        }
+      });
+      editForm.appendChild(nameInput);
+      editForm.appendChild(notesInput);
+      editForm.appendChild(saveBtn);
+
+      const mergeCandidates = state.speakersDirectory.filter((other) => other.speaker_id !== sp.speaker_id && !other.is_self);
+      if (mergeCandidates.length > 0) {
+        const mergeSelect = el("select", "input input-sm");
+        const placeholder = el("option", "", "合并重复人物...");
+        placeholder.value = "";
+        mergeSelect.appendChild(placeholder);
+        for (const other of mergeCandidates) {
+          const opt = el("option", "", `${other.display_name} (${other.session_count || 0}场)`);
+          opt.value = other.speaker_id;
+          mergeSelect.appendChild(opt);
+        }
+        const mergeBtn = el("button", "btn btn-ghost btn-sm", "合并至此人物");
+        mergeBtn.type = "button";
+        mergeBtn.addEventListener("click", async () => {
+          const sourceId = mergeSelect.value;
+          if (!sourceId) return;
+          mergeBtn.disabled = true;
+          showAlert("");
+          try {
+            const res = await apiFetch(`/api/v1/speakers/${encodeURIComponent(sp.speaker_id)}/merge`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ source_speaker_id: sourceId }),
+            });
+            delete state.speakerEmbeddingsById[sourceId];
+            delete state.expandedSpeakerEmbeddings[sourceId];
+            const tasks = [loadSpeakersDirectory()];
+            if (state.expandedSpeakerEmbeddings[sp.speaker_id]) {
+              tasks.push(loadSpeakerEmbeddings(sp.speaker_id));
+            }
+            await Promise.all(tasks);
+            if (!state.token) return;
+            showAlert(`已合并重复说话人（迁移 ${res.rebound_sessions || 0} 场会话、${res.rebound_embeddings || 0} 条声纹）。`, "success");
+          } catch (err) {
+            showAlert(`合并说话人失败：${err.message}`);
+            mergeBtn.disabled = false;
+          }
+        });
+        editForm.appendChild(mergeSelect);
+        editForm.appendChild(mergeBtn);
+      }
+      card.appendChild(editForm);
+
+      if (expanded) {
+        const embList = el("div", "speaker-embeddings-list");
+        const embs = state.speakerEmbeddingsById[sp.speaker_id] || [];
+        if (embs.length === 0) {
+          embList.appendChild(el("div", "muted", "暂无已入库声纹样本。"));
+        } else {
+          for (const emb of embs) {
+            const row = el("div", "embedding-row");
+            const info = el("div", "");
+            const sessBtn = el("button", "link-btn", emb.session_title || emb.session_id);
+            sessBtn.type = "button";
+            sessBtn.addEventListener("click", () => jumpToSession(emb.session_id));
+            info.appendChild(sessBtn);
+            info.appendChild(el("div", "muted", `${emb.speaker_label} · ${SOURCE_TYPE_LABELS[emb.source_type] || emb.source_type} · 模型 ${emb.model_id} · ${(Number(emb.speech_ms || 0) / 1000).toFixed(1)}s · 质量 ${Number(emb.quality_score || 0).toFixed(2)}`));
+            row.appendChild(info);
+
+            const rowActions = el("div", "toolbar");
+            const embStartMs = Number(emb.sample_start_ms || 0);
+            const embEndMs = Number(emb.sample_end_ms || 0);
+            if (embEndMs > embStartMs) {
+              const playBtn = el("button", "btn btn-ghost btn-sm", "▶ 试听");
+              playBtn.type = "button";
+              playBtn.addEventListener("click", () => playInlineSamplePreview(row, emb.session_id, embStartMs, embEndMs));
+              rowActions.appendChild(playBtn);
+            }
+            const delBtn = el("button", "btn btn-danger btn-sm", "撤销样本");
+            delBtn.type = "button";
+            delBtn.addEventListener("click", async () => {
+              delBtn.disabled = true;
+              showAlert("");
+              try {
+                await apiFetch(`/api/v1/voiceprint/embeddings/${encodeURIComponent(emb.id)}`, {
+                  method: "DELETE",
+                  headers: { "Content-Type": "application/json" },
+                  body: "{}",
+                });
+                await Promise.all([loadSpeakerEmbeddings(sp.speaker_id), loadSpeakersDirectory({ silent: true })]);
+                if (!state.token) return;
+                showAlert("已删除该声纹样本并移出匹配底库。", "success");
+              } catch (err) {
+                showAlert(`删除声纹样本失败：${err.message}`);
+                delBtn.disabled = false;
+              }
+            });
+            rowActions.appendChild(delBtn);
+            row.appendChild(rowActions);
+            embList.appendChild(row);
+          }
+        }
+        card.appendChild(embList);
+      }
+
+      container.appendChild(card);
+    }
+  }
+
+  async function loadVoiceprintStatus() {
+    if (!state.token) return;
+    const seq = ++state.voiceprintStatusReqSeq;
+    const container = $("voiceprint-ops-card");
+    if (!container) return;
+    try {
+      const data = await apiFetch("/api/v1/voiceprint/status");
+      if (seq !== state.voiceprintStatusReqSeq || !state.token) return;
+      state.voiceprintStatus = data;
+      renderVoiceprintStatus();
+    } catch (err) {
+      if (seq !== state.voiceprintStatusReqSeq || !state.token) return;
+      container.replaceChildren();
+      container.appendChild(el("div", "draft-error", `加载声纹引擎状态失败：${err.message}`));
+    }
+  }
+
+  function renderVoiceprintStatus() {
+    const container = $("voiceprint-ops-card");
+    if (!container) return;
+    container.replaceChildren();
+    const st = state.voiceprintStatus;
+    if (!st) {
+      container.appendChild(el("div", "muted", "暂无声纹引擎状态"));
+      return;
+    }
+
+    const head = el("div", "pullsync-card-head");
+    const badges = el("div", "toolbar");
+    badges.appendChild(el("span", st.enabled ? "badge badge-ok" : "badge badge-muted", st.enabled ? "已启用" : "未启用"));
+    badges.appendChild(el("span", "badge badge-muted", `模式: ${st.mode || "disabled"}`));
+    if (st.model_id) {
+      badges.appendChild(el("span", "badge badge-vp", `模型: ${st.model_id}`));
+    }
+    const healthOK = Boolean(st.health && st.health.ok);
+    badges.appendChild(el("span", healthOK ? "badge badge-ok" : (st.enabled ? "badge badge-err" : "badge badge-muted"), `Helper: ${healthOK ? "健康" : ((st.health && st.health.message) || "未就绪")}`));
+    head.appendChild(badges);
+    container.appendChild(head);
+
+    const grid = el("div", "vp-ops-grid");
+    for (const [label, val] of [
+      ["已确认声纹样本", st.verified_embeddings || 0],
+      ["待追认未命名样本", st.unmatched_embeddings || 0],
+      ["待回填历史会话", st.pending_backfill_sessions || 0],
+      ["运行/排队声纹任务", st.active_jobs || 0],
+      ["失败声纹任务", st.failed_jobs || 0],
+    ]) {
+      const m = el("div", "vp-ops-metric");
+      m.appendChild(el("div", "vp-ops-metric-label", label));
+      m.appendChild(el("div", "vp-ops-metric-val", String(val)));
+      grid.appendChild(m);
+    }
+    container.appendChild(grid);
+
+    const backfillBtn = $("vp-backfill-btn");
+    const recomputeBtn = $("vp-recompute-btn");
+    if (backfillBtn) backfillBtn.disabled = !st.enabled;
+    if (recomputeBtn) recomputeBtn.disabled = !st.enabled;
+  }
+
+  async function triggerVoiceprintBackfill(force) {
+    if (!state.token) return;
+    const btn = force ? $("vp-recompute-btn") : $("vp-backfill-btn");
+    if (btn) btn.disabled = true;
+    showAlert("");
+    try {
+      const res = await apiFetch("/api/v1/voiceprint/backfill", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: Boolean(force) }),
+      });
+      showAlert(`已入队 ${res.enqueued_count || 0} 场历史声纹任务（跳过 ${res.skipped_count || 0} 场）。`, "success");
+      await Promise.all([loadJobs(), loadVoiceprintStatus()]);
+    } catch (err) {
+      showAlert(`触发声纹回填失败：${err.message}`);
+    } finally {
+      if (btn && state.voiceprintStatus && state.voiceprintStatus.enabled) {
+        btn.disabled = false;
+      }
     }
   }
 
@@ -2304,11 +3014,10 @@
 
       const jobType = job.job_type || "transcribe";
       const typeCell = el("td");
-      typeCell.appendChild(el(
-        "span",
-        jobType === "slice" ? "badge badge-kind-voice-note" : "badge badge-muted",
-        JOB_TYPE_LABELS[jobType] || jobType
-      ));
+      const jobTypeCls = jobType === "slice"
+        ? "badge badge-kind-voice-note"
+        : (jobType === "voiceprint" ? "badge badge-vp" : "badge badge-muted");
+      typeCell.appendChild(el("span", jobTypeCls, JOB_TYPE_LABELS[jobType] || jobType));
       tr.appendChild(typeCell);
 
       const targetCell = el("td");
@@ -3301,6 +4010,35 @@
       });
     });
     $("drafts-refresh-btn").addEventListener("click", loadDrafts);
+    const selectAllCb = $("drafts-select-all");
+    if (selectAllCb) {
+      selectAllCb.addEventListener("change", () => {
+        const checked = Boolean(selectAllCb.checked);
+        state.selectedDraftIds = {};
+        if (checked) {
+          for (const d of state.drafts || []) {
+            if (d.status === "pending_review" && d.edit_type === "rename_speaker") {
+              state.selectedDraftIds[d.draft_id] = true;
+            }
+          }
+        }
+        renderDrafts(state.drafts);
+      });
+    }
+    const batchApproveBtn = $("drafts-batch-approve-btn");
+    if (batchApproveBtn) batchApproveBtn.addEventListener("click", () => handleBatchReviewDrafts("approve"));
+    const batchRejectBtn = $("drafts-batch-reject-btn");
+    if (batchRejectBtn) batchRejectBtn.addEventListener("click", () => handleBatchReviewDrafts("reject"));
+
+    const speakersRefreshBtn = $("speakers-refresh-btn");
+    if (speakersRefreshBtn) speakersRefreshBtn.addEventListener("click", () => loadSpeakersDirectory());
+
+    const vpStatusRefreshBtn = $("vp-status-refresh-btn");
+    if (vpStatusRefreshBtn) vpStatusRefreshBtn.addEventListener("click", loadVoiceprintStatus);
+    const vpBackfillBtn = $("vp-backfill-btn");
+    if (vpBackfillBtn) vpBackfillBtn.addEventListener("click", () => triggerVoiceprintBackfill(false));
+    const vpRecomputeBtn = $("vp-recompute-btn");
+    if (vpRecomputeBtn) vpRecomputeBtn.addEventListener("click", () => triggerVoiceprintBackfill(true));
 
     $("hotwords-add-form").addEventListener("submit", handleAddHotwordsSubmit);
     $("hotwords-refresh-btn").addEventListener("click", loadHotwords);
