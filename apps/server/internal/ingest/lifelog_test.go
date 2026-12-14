@@ -399,3 +399,31 @@ func TestNonSlicedLongMonoDoesNotAbsorbShortPhoneMemo(t *testing.T) {
 		t.Fatalf("plaud offline_bean kind = %q, want conversation", daySess.Kind)
 	}
 }
+
+func TestShouldRouteContinuousRawPolicy(t *testing.T) {
+	_, svc, _ := newTestEnv(t)
+	longDur := (30 * time.Minute).Milliseconds()
+
+	cases := []struct {
+		name string
+		meta Meta
+		dur  int64
+		want bool
+	}{
+		{name: "offline_bean mono", meta: Meta{SourceType: "offline_bean", ChannelLayout: "mono_mixed"}, dur: longDur, want: true},
+		{name: "phone_memo stereo", meta: Meta{SourceType: "phone_memo", ChannelLayout: "stereo_mixed"}, dur: longDur, want: true},
+		{name: "manual_import mono", meta: Meta{SourceType: "manual_import", ChannelLayout: "mono_mixed"}, dur: longDur, want: true},
+		{name: "desktop_macos mono excluded", meta: Meta{SourceType: "desktop_macos", ChannelLayout: "mono_mixed"}, dur: longDur, want: false},
+		{name: "desktop_windows mono excluded", meta: Meta{SourceType: "desktop_windows", ChannelLayout: "mono_mixed"}, dur: longDur, want: false},
+		{name: "phone_call mono excluded", meta: Meta{SourceType: "phone_call", ChannelLayout: "mono_mixed"}, dur: longDur, want: false},
+		{name: "dual_me_remote guard", meta: Meta{SourceType: "offline_bean", ChannelLayout: "dual_me_remote"}, dur: longDur, want: false},
+		{name: "session_client_id guard", meta: Meta{SourceType: "offline_bean", ChannelLayout: "mono_mixed", SessionClientID: "cli-1"}, dur: longDur, want: false},
+		{name: "below min duration", meta: Meta{SourceType: "offline_bean", ChannelLayout: "mono_mixed"}, dur: (10 * time.Minute).Milliseconds(), want: false},
+	}
+
+	for _, tc := range cases {
+		if got := svc.shouldRouteContinuousRaw(tc.meta, tc.dur); got != tc.want {
+			t.Errorf("%s: shouldRouteContinuousRaw = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

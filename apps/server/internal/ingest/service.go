@@ -826,6 +826,11 @@ func (s *Service) shouldRouteContinuousRaw(meta Meta, durationMs int64) bool {
 	if !s.continuous.Enabled || s.continuous.MinDuration <= 0 {
 		return false
 	}
+	switch meta.SourceType {
+	case "offline_bean", "phone_memo", "manual_import":
+	default:
+		return false
+	}
 	if meta.ChannelLayout == layoutDualMeRemote || meta.SessionClientID != "" {
 		return false
 	}
