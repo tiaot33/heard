@@ -122,6 +122,8 @@ pub struct RuntimeStatusSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_url: Option<String>,
     pub server_url_override_active: bool,
+    #[serde(default)]
+    pub auth_token_configured: bool,
     pub auth_token_override_active: bool,
     #[serde(default)]
     pub auth_token_revision: u64,
@@ -150,6 +152,10 @@ pub struct RuntimeStatusSnapshot {
     pub active_audio_apps: Vec<ActiveAudioAppSnapshot>,
 }
 
+fn auth_token_is_configured(token: Option<&str>) -> bool {
+    token.is_some_and(|t| !t.trim().is_empty())
+}
+
 impl RuntimeStatusSnapshot {
     pub fn initial(startup: &RuntimeStartupArgs, cfg: &RecorderConfig, ipc_listening: bool) -> Self {
         let effective_server_url = startup
@@ -158,6 +164,8 @@ impl RuntimeStatusSnapshot {
             .or_else(|| cfg.server_url.clone())
             .map(|u| u.trim().to_owned())
             .filter(|u| !u.is_empty());
+        let effective_auth_token_configured = auth_token_is_configured(startup.auth_token.as_deref())
+            || auth_token_is_configured(cfg.auth_token.as_deref());
         Self {
             state: RecorderState::Idle.to_string(),
             active_meeting_app: None,
@@ -167,6 +175,7 @@ impl RuntimeStatusSnapshot {
             server_configured: effective_server_url.is_some(),
             server_url: effective_server_url,
             server_url_override_active: startup.server_url.is_some(),
+            auth_token_configured: effective_auth_token_configured,
             auth_token_override_active: startup.auth_token.is_some(),
             auth_token_revision: u64::from(
                 startup.auth_token.is_some() || cfg.auth_token.is_some(),
@@ -2863,6 +2872,9 @@ fn build_macos_status_snapshot(
         server_configured: opts.runtime_cfg.effective.server_url.is_some(),
         server_url: opts.runtime_cfg.effective.server_url.clone(),
         server_url_override_active: opts.runtime_cfg.server_url_override_active,
+        auth_token_configured: auth_token_is_configured(
+            opts.runtime_cfg.effective.auth_token.as_deref(),
+        ),
         auth_token_override_active: opts.runtime_cfg.auth_token_override_active,
         auth_token_revision: opts.runtime_cfg.auth_token_revision,
         auto_detect: opts.runtime_cfg.effective.auto_detect,
@@ -3380,7 +3392,7 @@ fn run_macos_daemon_loop(
                 break;
             }
             let slice = remaining.min(Duration::from_millis(15));
-            let _ = control_server.poll_wait_cancellable_with_meta(
+            let handled_ipc = control_server.poll_wait_cancellable_with_meta(
                 slice,
                 &stop_requested,
                 |req, meta| {
@@ -3400,6 +3412,25 @@ fn run_macos_daemon_loop(
                     handle_macos_control_request(req, &mut ctx, Some(&meta))
                 },
             );
+            if handled_ipc {
+                if let Some(ref sh) = shared {
+                    sh.publish(build_macos_status_snapshot(
+                        &opts,
+                        &state_machine,
+                        &active_capture,
+                        &cached_outbox,
+                        sealer.pending_count(),
+                        process_watcher.latest_snapshots(),
+                        &blacklist,
+                        &ipc_endpoint,
+                        true,
+                        &alerts,
+                        &cached_tcc,
+                    ));
+                    last_snapshot_publish = Instant::now();
+                }
+                break;
+            }
             if let Ok(cmd) = cmd_rx.try_recv() {
                 let mut ctx = MacosDaemonControlState {
                     opts: &mut opts,
@@ -4868,6 +4899,9 @@ pub mod windows_runtime {
             server_configured: opts.runtime_cfg.effective.server_url.is_some(),
             server_url: opts.runtime_cfg.effective.server_url.clone(),
             server_url_override_active: opts.runtime_cfg.server_url_override_active,
+            auth_token_configured: super::auth_token_is_configured(
+                opts.runtime_cfg.effective.auth_token.as_deref(),
+            ),
             auth_token_override_active: opts.runtime_cfg.auth_token_override_active,
             auth_token_revision: opts.runtime_cfg.auth_token_revision,
             auto_detect: opts.runtime_cfg.effective.auto_detect,
@@ -5410,7 +5444,7 @@ pub mod windows_runtime {
                     break;
                 }
                 let slice = remaining.min(Duration::from_millis(15));
-                let _ = control_server.poll_wait_cancellable_with_meta(
+                let handled_ipc = control_server.poll_wait_cancellable_with_meta(
                     slice,
                     &stop_requested,
                     |req, meta| {
@@ -5430,6 +5464,24 @@ pub mod windows_runtime {
                         handle_windows_daemon_control_request(req, &mut ctx, Some(&meta))
                     },
                 );
+                if handled_ipc {
+                    if let Some(ref sh) = shared {
+                        sh.publish(build_windows_status_snapshot(
+                            &opts,
+                            &state_machine,
+                            &active_capture,
+                            &cached_outbox,
+                            sealer.pending_count(),
+                            process_watcher.latest_snapshots(),
+                            &blacklist,
+                            &ipc_endpoint,
+                            true,
+                            &alerts,
+                        ));
+                        last_snapshot_publish = Instant::now();
+                    }
+                    break;
+                }
                 if let Ok(cmd) = cmd_rx.try_recv() {
                     let mut ctx = WindowsDaemonControlState {
                         opts: &mut opts,
@@ -6676,6 +6728,141 @@ mod tests {
         );
 
         handle.shutdown_and_join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_status_snapshot_initial_computes_auth_token_configured_from_non_empty_token() {
+        let mut startup = RuntimeStartupArgs::new(PathBuf::from("/tmp/heard-auth-snap-test"));
+        let mut cfg = RecorderConfig::default();
+
+        let empty = RuntimeStatusSnapshot::initial(&startup, &cfg, false);
+        assert!(!empty.server_configured);
+        assert!(!empty.auth_token_configured);
+
+        cfg.server_url = Some("https://heard.example.com".to_owned());
+        cfg.auth_token = Some("   ".to_owned());
+        let blank_disk = RuntimeStatusSnapshot::initial(&startup, &cfg, false);
+        assert!(blank_disk.server_configured);
+        assert!(!blank_disk.auth_token_configured);
+
+        cfg.auth_token = Some("disk-token".to_owned());
+        let disk_set = RuntimeStatusSnapshot::initial(&startup, &cfg, false);
+        assert!(disk_set.auth_token_configured);
+
+        cfg.auth_token = None;
+        startup.auth_token = Some("   ".to_owned());
+        let blank_override = RuntimeStatusSnapshot::initial(&startup, &cfg, false);
+        assert!(!blank_override.auth_token_configured);
+
+        startup.auth_token = Some("override-token".to_owned());
+        let override_set = RuntimeStatusSnapshot::initial(&startup, &cfg, false);
+        assert!(override_set.auth_token_configured);
+        assert!(override_set.auth_token_override_active);
+
+        let mut json = serde_json::to_value(&override_set).unwrap();
+        assert_eq!(json["auth_token_configured"], serde_json::json!(true));
+        json.as_object_mut().unwrap().remove("auth_token_configured");
+        let compat: RuntimeStatusSnapshot = serde_json::from_value(json).unwrap();
+        assert!(!compat.auth_token_configured);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn runtime_status_snapshot_tracks_auth_token_configured_across_save_and_ipc_clear() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hr-auth-cfg-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        RecorderConfig {
+            server_url: Some("http://127.0.0.1:19144".to_owned()),
+            auth_token: None,
+            ..RecorderConfig::default()
+        }
+        .save(&dir)
+        .unwrap();
+
+        let handle = RecorderRuntime::spawn(RuntimeStartupArgs::new(dir.clone())).unwrap();
+        let (tx, rx) = mpsc::channel::<RuntimeStatusSnapshot>();
+        handle.subscribe_status(Arc::new(move |snap| {
+            let _ = tx.send(snap.clone());
+        }));
+
+        let initial = handle.status_snapshot();
+        assert!(initial.server_configured);
+        assert!(!initial.auth_token_configured);
+
+        let wait_for = |pred: &dyn Fn(&RuntimeStatusSnapshot) -> bool| -> RuntimeStatusSnapshot {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for expected status broadcast; latest={:?}",
+                    handle.status_snapshot()
+                );
+                if let Ok(snap) = rx.recv_timeout(remaining.min(Duration::from_millis(50)))
+                    && pred(&snap)
+                {
+                    return snap;
+                }
+            }
+        };
+
+        handle
+            .apply_settings_delta(SettingsSaveDelta {
+                patch: ConfigPatch {
+                    auth_token: Some("saved-tok-44".to_owned()),
+                    ..ConfigPatch::default()
+                },
+                ..SettingsSaveDelta::default()
+            })
+            .unwrap();
+        let after_save = wait_for(&|s| s.auth_token_configured);
+        assert!(after_save.server_configured);
+        assert!(after_save.auth_token_configured);
+
+        let cli_clear = cli::try_send_control_request(
+            &dir,
+            &ControlRequest::ConfigSet(ConfigPatch {
+                clear_auth_token: true,
+                ..ConfigPatch::default()
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cli_clear.ok);
+        let after_ipc_clear = wait_for(&|s| !s.auth_token_configured);
+        assert!(after_ipc_clear.server_configured);
+        assert!(!after_ipc_clear.auth_token_configured);
+
+        let cli_set = cli::try_send_control_request(
+            &dir,
+            &ControlRequest::ConfigSet(ConfigPatch {
+                auth_token: Some("ipc-tok-44".to_owned()),
+                ..ConfigPatch::default()
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cli_set.ok);
+        let after_ipc_set = wait_for(&|s| s.auth_token_configured);
+        assert!(after_ipc_set.server_configured);
+        assert!(after_ipc_set.auth_token_configured);
+
+        handle.shutdown_and_join();
+
+        let mut startup_ov = RuntimeStartupArgs::new(dir.clone());
+        startup_ov.auth_token = Some("startup-override-44".to_owned());
+        let handle_ov = RecorderRuntime::spawn(startup_ov).unwrap();
+        let snap_ov = handle_ov.status_snapshot();
+        assert!(snap_ov.server_configured);
+        assert!(snap_ov.auth_token_configured);
+        assert!(snap_ov.auth_token_override_active);
+        handle_ov.shutdown_and_join();
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
