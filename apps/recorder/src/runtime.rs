@@ -7212,4 +7212,105 @@ mod tests {
         handle.shutdown_and_join();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn post_commit_runtime_side_effect_failure_still_commits_config_and_avoids_fingerprint_conflict() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hr-commit-warn-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let initial_disk = RecorderConfig {
+            server_url: Some("http://127.0.0.1:19001".to_owned()),
+            auth_token: Some("tok-v1".to_owned()),
+            auto_detect: false,
+            ..RecorderConfig::default()
+        };
+        initial_disk.save(&dir).unwrap();
+        let fp_v1 = cli::credential_fingerprint(&initial_disk);
+
+        let resolved =
+            ResolvedRuntimeArgs::from_cli(Some(dir.clone()), None, None, false).unwrap();
+        let runtime_cfg =
+            DaemonRuntimeConfig::from_runtime(&resolved, DaemonCliOverrides::default()).unwrap();
+        let mut blacklist = runtime_cfg.persisted.to_blacklist_config(&[], false);
+        let detector_config = runtime_cfg.effective.to_detector_config(
+            Duration::from_secs_f64(runtime_cfg.effective.end_grace_secs),
+            &blacklist,
+        );
+        let mut opts = DaemonOptions {
+            data_dir: dir.clone(),
+            sample_rate: 48_000,
+            drift_compensation: false,
+            watchdog_config: WatchdogConfig::default(),
+            extra_exclude_apps: Vec::new(),
+            no_default_blacklist: false,
+            detector_config: detector_config.clone(),
+            runtime_cfg,
+        };
+        let outbox = Outbox::new(dir.clone());
+        let mut uploader = UploaderHandle::spawn(dir.clone(), None).unwrap();
+        let sealer = SealingHandle::spawn(uploader.trigger_sender()).unwrap();
+        let _ = uploader.tx.send(UploaderCommand::Shutdown);
+        if let Some(handle) = uploader.handle.take() {
+            let _ = handle.join();
+        }
+        let process_watcher =
+            crate::detect::macos_procs::MacosAudioProcessWatcher::start(DEFAULT_HAL_DEBOUNCE)
+                .unwrap();
+        let mut meeting_detector = MeetingDetector::new(detector_config);
+        let mut state_machine = StateMachine::new();
+        let mut active_capture = None;
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let mut alerts = Vec::new();
+        let mut cached_tcc = None;
+
+        let mut ctx = MacosDaemonControlState {
+            opts: &mut opts,
+            outbox: &outbox,
+            blacklist: &mut blacklist,
+            uploader: &mut uploader,
+            sealer: &sealer,
+            process_watcher: &process_watcher,
+            meeting_detector: &mut meeting_detector,
+            state_machine: &mut state_machine,
+            active_capture: &mut active_capture,
+            stop_requested: &stop_requested,
+            alerts: &mut alerts,
+            cached_tcc: &mut cached_tcc,
+            hooks: None,
+        };
+
+        let delta1 = SettingsSaveDelta {
+            patch: ConfigPatch {
+                server_url: Some("http://127.0.0.1:19002".to_owned()),
+                auth_token: Some("tok-v2".to_owned()),
+                ..ConfigPatch::default()
+            },
+            expected_credential_fingerprint: Some(fp_v1),
+            ..SettingsSaveDelta::default()
+        };
+        let prepared1 = ctx
+            .opts
+            .runtime_cfg
+            .prepare_settings_delta(&dir, &delta1, &[], false)
+            .unwrap();
+        let res1 = apply_macos_prepared_reload(&mut ctx, prepared1, true, None);
+        assert!(
+            res1.is_ok(),
+            "post-commit uploader reconfigure failure must not report save failure: {res1:?}"
+        );
+
+        let disk_after_1 = RecorderConfig::load(&dir).unwrap();
+        assert_eq!(
+            disk_after_1.server_url.as_deref(),
+            Some("http://127.0.0.1:19002")
+        );
+        assert_eq!(disk_after_1.auth_token.as_deref(), Some("tok-v2"));
+
+        sealer.shutdown_and_join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

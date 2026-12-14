@@ -3629,4 +3629,44 @@ mod tests {
         assert!(tray_after_cli_clear.needs_server_setup);
         assert!(!step_after_cli_clear.is_complete());
     }
+
+    #[test]
+    fn delete_x_then_restore_x_and_add_y_during_in_flight_save_never_loses_x() {
+        let initial = RecorderConfig {
+            custom_blacklist: vec!["com.example.x".to_owned()],
+            ..RecorderConfig::default()
+        };
+        let mut form = SettingsFormState::from_load_result(Ok(initial.clone()));
+
+        assert!(form.remove_blacklist_entry("com.example.x"));
+        let (seq1, delta1) = form.begin_save(Locale::En).unwrap();
+        assert_eq!(delta1.blacklist.removed_apps, vec!["com.example.x"]);
+
+        form.edit_blacklist_input("com.example.x".to_owned());
+        form.add_blacklist_entry(Locale::En).unwrap();
+        form.edit_blacklist_input("com.example.y".to_owned());
+        form.add_blacklist_entry(Locale::En).unwrap();
+
+        let second = form.begin_save(Locale::En);
+        let mut disk = initial;
+        disk.apply_blacklist_delta(&delta1.blacklist).unwrap();
+        assert!(disk.custom_blacklist.is_empty());
+
+        if let Ok((seq2, delta2)) = second {
+            form.apply_save_done(seq1, Ok(disk.clone()));
+            disk.apply_blacklist_delta(&delta2.blacklist).unwrap();
+            form.apply_save_done(seq2, Ok(disk.clone()));
+        } else {
+            form.apply_save_done(seq1, Ok(disk.clone()));
+            let (seq2, delta2) = form.begin_save(Locale::En).unwrap();
+            disk.apply_blacklist_delta(&delta2.blacklist).unwrap();
+            form.apply_save_done(seq2, Ok(disk.clone()));
+        }
+
+        assert_eq!(
+            disk.custom_blacklist,
+            vec!["com.example.x".to_owned(), "com.example.y".to_owned()],
+            "restored entry X must survive when saved after an in-flight deletion"
+        );
+    }
 }
