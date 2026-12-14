@@ -1,0 +1,58 @@
+# syntax=docker/dockerfile:1
+
+FROM --platform=$BUILDPLATFORM golang:1.27.3-bookworm AS builder
+WORKDIR /src
+
+ARG TARGETOS
+ARG TARGETARCH
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w" -o /out/heard ./cmd/heard
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ffmpeg \
+        ca-certificates \
+        tzdata \
+        curl \
+        python3 \
+        python3-venv \
+        python3-pip \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 -r heard \
+    && useradd -u 10001 -r -g heard -M -s /usr/sbin/nologin heard \
+    && mkdir -p /data /models \
+    && chown -R 10001:10001 /data /models
+
+COPY --from=builder /out/heard /usr/local/bin/heard
+COPY tools/onnx-helper /opt/src/onnx-helper
+
+RUN python3 -m venv /opt/heard-onnx-helper \
+    && /opt/heard-onnx-helper/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/heard-onnx-helper/bin/pip install --no-cache-dir /opt/src/onnx-helper \
+    && ln -s /opt/heard-onnx-helper/bin/heard-onnx-helper /usr/local/bin/heard-onnx-helper \
+    && rm -rf /opt/src/onnx-helper
+
+ENV HEARD_DEFAULT_LISTEN_ADDR=0.0.0.0:8080 \
+    HEARD_DEFAULT_DATA_DIR=/data \
+    GOMEMLIMIT=400MiB \
+    OMP_NUM_THREADS=1 \
+    ORT_INTRA_OP_NUM_THREADS=1 \
+    ORT_INTER_OP_NUM_THREADS=1
+
+EXPOSE 8080
+VOLUME ["/data"]
+
+USER 10001:10001
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8080/healthz >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/local/bin/heard"]
+CMD ["serve"]

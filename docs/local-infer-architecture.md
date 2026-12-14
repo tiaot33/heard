@@ -1,8 +1,8 @@
 # 服务端自闭环声纹识别与可选本地推理端（`apps/local-infer`）架构设计
 
-> **核心定位**：
-> * **跨场声纹识别归属 `apps/server` 自闭环**：轻量的声纹向量提取、多原型底库存储、余弦匹配与审批流全部收敛在 `apps/server` 同机完成（Go 主进程依然保持 `CGO_ENABLED=0` 零 CGO，复用短命 ONNX 子进程或同机 Sidecar 模式）。**即使完全不部署 `apps/local-infer`，单靠 `apps/server` + 云端 ASR 也能实现全功能 7×24 自闭环**（含录音豆单轨跨场认出 `[我]` 与常联系人物）。
-> * **可选 `apps/local-infer` 专注重算力替代云端 ASR**：作为完全可选的本地重算力推理节点，专门承接 **本地 ASR + 场内说话人分离（Diarization，统一输出带时间戳的文字与匿名 `spk_0 / spk_1`）**，通过标准 OpenAI 兼容转写协议（`diarized_json`）接入 `apps/server`，不碰数据库、不维护声纹底库。
+> **核心定位与落地现状**：
+> * **跨场声纹识别归属 `apps/server` 自闭环（已落地，默认关闭 `voiceprint.enabled = false`）**：轻量的声纹向量提取、多原型底库存储、余弦匹配、规范本人（`is_self = 1`）单双轨统一归口、`#46` 跨设备 `[我]` 冷启动、LLM 交叉印证、历史追认、离线 Web 管理台 5 处升级、`apps/server/tools/onnx-helper`（含 `vad` / `embed` / `serve` 与阶段 0 标定脚本 `calibrate.py`）及 glibc 镜像 `apps/server/Dockerfile.onnx` 均已在 `apps/server` 完成实现（Go 主进程保持 `CGO_ENABLED=0` 零 CGO）。**即使完全不部署 `apps/local-infer`，单靠 `apps/server` + 云端 ASR 也能实现全功能 7×24 自闭环**（含录音豆单轨跨场认出 `[我]` 与常联系人物）。
+> * **可选 `apps/local-infer` 专注重算力替代云端 ASR（规划中，暂未实现）**：作为完全可选的本地重算力推理节点，专门承接 **本地 ASR + 场内说话人分离（Diarization，统一输出带时间戳的文字与匿名 `spk_0 / spk_1`）**，通过标准 OpenAI 兼容转写协议（`diarized_json`）接入 `apps/server`，不碰数据库、不维护声纹底库。
 
 ---
 
@@ -173,9 +173,9 @@ sequenceDiagram
    * **录音豆信道（借力 `#46` 红利）**：当 `#46` 判定某场录音豆切片与电脑双轨重合且录音豆中某 `spk_X` 与电脑左轨 `[我]` 台词高度一致时，可直接将该 `spk_X` 对应的录音豆语音提取向量并以 `verified = 1` 入库作为本人 `offline_bean` 信道原型，直接根治“AirPods 声纹跨设备认不出录音豆远场 `[我]`”的冷启动痛点。
 3. **切片器必须适配 PR `#41` 的逻辑切片偏移**：
    * 长录音切片共享 `raw_recordings` 单份原件，时间轴通过 `audio_assets.source_offset_ms`、`source_end_ms` 与 `speech_map_json` 映射。代表语音切片器裁剪原音时必须先将 `transcript_segments` 的时间偏移换算回原录音位置，再执行 `ffmpeg` 裁剪，绝不假定所有资产都从 `0 ms` 开始。
-4. **修复当前 `server` 单轨认出 `[我]` 的统计与检索盲区**：
-   * 当前 [stats.go](../apps/server/internal/stats/stats.go) 与 [service.go](../apps/server/internal/service/service.go) 硬编码 `speaker_label == "[我]"` 判定本人发言，且 `upsertSpeakerTx` 硬编码 `is_self = 0`。
-   * 落地声纹时需在 `speakers` 落稳唯一的规范本人记录（`is_self = 1`，默认 `display_name = '我'`），电脑双轨 `[我]` 与单轨认出的本人 `spk_X` 均通过 `session_speakers.speaker_id` 指向该记录；`get_voice_stats`、混合检索 `speaker` 过滤与 Web 展示优先按 `speakers.is_self = 1` 识别本人（同时继续保证 `transcript_segments.speaker_label` 原始不可变）。
+4. **统一单轨认出 `[我]` 的统计与检索口径（已落地）**：
+   * 历史版本在 [stats.go](../apps/server/internal/stats/stats.go) 与 [service.go](../apps/server/internal/service/service.go) 中曾硬编码 `speaker_label == "[我]"` 判定本人发言，且 `upsertSpeakerTx` 硬编码 `is_self = 0`。
+   * 现已在 `speakers` 落稳唯一的规范本人记录（`is_self = 1`，默认 `display_name = '我'`），电脑双轨 `[我]` 与单轨认出的本人 `spk_X` 均通过 `session_speakers.speaker_id` 指向该记录；`get_voice_stats`、混合检索 `speaker` 过滤与 Web 展示优先按 `speakers.is_self = 1` 识别本人（同时继续保证 `transcript_segments.speaker_label` 原始不可变）。
 
 ### 3.5 数据模型设计（对齐现有 `apps/server/internal/db/schema.go`）
 
@@ -207,6 +207,8 @@ CREATE TABLE IF NOT EXISTS speaker_embeddings (
     vector_blob    BLOB NOT NULL,            -- L2 归一化 float32 小端序字节块
     speech_ms      INTEGER NOT NULL,         -- Silero VAD 后有效语音毫秒数
     quality_score  REAL NOT NULL,            -- 0.0 ~ 1.0
+    sample_start_ms INTEGER NOT NULL DEFAULT 0, -- 代表试听片段起点（会话内相对毫秒）
+    sample_end_ms  INTEGER NOT NULL DEFAULT 0,  -- 代表试听片段终点（会话内相对毫秒）
     verified       INTEGER NOT NULL DEFAULT 0, -- 仅 verified = 1 参与底库匹配
     created_at     TEXT NOT NULL,
     UNIQUE (session_id, speaker_label, model_id)
@@ -409,9 +411,9 @@ asr:
 | **`apps/local-infer` 优先暴露 OpenAI 兼容 `/v1/audio/transcriptions` 直连（局域网 / Tailscale），不提前做异步 Pull** | 直接复用现有 `openai_asr.go` 零代码接入，保留 800 字符热词 `prompt` 与 `verbose_json`/`diarized_json` 自动分流 | 自定义私有 Pull 转写队列需要在两端维护独立鉴权、断点续传与状态机，仅在明确无法使用私有组网时再按需扩展 |
 | **严格 `verified = 1` 入底库 + 永不篡改原始逐字稿 + 多原型匹配** | 防止一次误判滚雪球污染底库、解决 AirPods 与录音豆跨设备信道漂移 | 单质心自动滚动更新会在跨设备或偶发误认后持续劣化且难以回滚 |
 
-### 动手实现前的待验证项
+### 生产启用前的实测与后续待验证项
 
-1. **`apps/server` 声纹自闭环（阶段 0，当前优先）**：用真实录制的 10~20 段个人音频（覆盖 **电脑双轨左轨 AirPods `[我]`**、**录音豆单轨 `[我]`** 与 **多位同事/陌生人**）执行一次离线标定：
+1. **`apps/server` 声纹模型阶段 0 真实音频标定**：代码与标定工具（[calibrate.py](../apps/server/tools/onnx-helper/calibrate.py)）已就绪；建议在正式开启生产声纹前，用真实录制的 10~20 段个人音频（覆盖 **电脑双轨左轨 AirPods `[我]`**、**录音豆单轨 `[我]`** 与 **多位同事/陌生人**）执行一次离线标定：
    * 对比 `CAM++`、`ERes2NetV2`、`WeSpeaker`（`SimAM-ResNet100` / `ResNet293-LM`）、`ReDimNet` 与 `TitaNet-Large` 在同设备 / 跨设备 / 不同人三组样本上的余弦分分布与单核耗时，敲定默认首选模型与 `T_high` / `T_low` / `margin` 初始值；
    * 验证 2C2G / 1C1G 环境下单次子进程批量提取的内存峰值，确认默认并发与超时配置。
 2. **`apps/local-infer` 本地 ASR + 场内分离（后续按需启动）**：
