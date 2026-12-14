@@ -78,6 +78,60 @@ const UPLOADER_SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 pub type StatusListener = Arc<dyn Fn(&RuntimeStatusSnapshot) + Send + Sync>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigApplyWarningKind {
+    UploaderReconfigureFailed,
+    StandbyPreRollStartFailed,
+    StandbyPreRollRestartFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigApplyWarning {
+    pub kind: ConfigApplyWarningKind,
+    pub detail: String,
+}
+
+impl ConfigApplyWarning {
+    pub fn summary(&self) -> String {
+        match self.kind {
+            ConfigApplyWarningKind::UploaderReconfigureFailed => {
+                format!("failed to reconfigure background uploader: {}", self.detail)
+            }
+            ConfigApplyWarningKind::StandbyPreRollStartFailed => {
+                format!("failed to start standby pre-roll capture: {}", self.detail)
+            }
+            ConfigApplyWarningKind::StandbyPreRollRestartFailed => {
+                format!(
+                    "failed to restart standby pre-roll capture: {}",
+                    self.detail
+                )
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfigApplyOutcome {
+    pub snapshot: ConfigSnapshot,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ConfigApplyWarning>,
+}
+
+impl ConfigApplyOutcome {
+    pub fn has_warnings(&self) -> bool {
+        !self.warnings.is_empty()
+    }
+
+    pub fn warnings_summary(&self) -> String {
+        self.warnings
+            .iter()
+            .map(ConfigApplyWarning::summary)
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlatformAlertKind {
@@ -309,17 +363,17 @@ enum RuntimeCommand {
     },
     ReloadConfig {
         meta: CommandMeta,
-        reply: mpsc::SyncSender<Result<ConfigSnapshot>>,
+        reply: mpsc::SyncSender<Result<ConfigApplyOutcome>>,
     },
     ApplySettingsDelta {
         delta: Box<SettingsSaveDelta>,
         meta: CommandMeta,
-        reply: mpsc::SyncSender<Result<ConfigSnapshot>>,
+        reply: mpsc::SyncSender<Result<ConfigApplyOutcome>>,
     },
     SetAutoDetect {
         enabled: bool,
         meta: CommandMeta,
-        reply: mpsc::SyncSender<Result<ConfigSnapshot>>,
+        reply: mpsc::SyncSender<Result<ConfigApplyOutcome>>,
     },
     FlushOutbox {
         ignore_backoff: bool,
@@ -516,7 +570,7 @@ impl RecorderRuntimeHandle {
         Self::wait_reply(rx, cancelled, INTERNAL_CMD_TIMEOUT, "stop")
     }
 
-    pub fn reload_config(&self) -> Result<ConfigSnapshot> {
+    pub fn reload_config(&self) -> Result<ConfigApplyOutcome> {
         let (reply, rx) = mpsc::sync_channel(1);
         let (meta, cancelled) = CommandMeta::new(INTERNAL_CMD_TIMEOUT);
         self.cmd_tx
@@ -525,7 +579,7 @@ impl RecorderRuntimeHandle {
         Self::wait_reply(rx, cancelled, INTERNAL_CMD_TIMEOUT, "reload_config")
     }
 
-    pub fn apply_settings_delta(&self, delta: SettingsSaveDelta) -> Result<ConfigSnapshot> {
+    pub fn apply_settings_delta(&self, delta: SettingsSaveDelta) -> Result<ConfigApplyOutcome> {
         self.apply_settings_delta_with_timeout(delta, INTERNAL_CMD_TIMEOUT)
     }
 
@@ -533,7 +587,7 @@ impl RecorderRuntimeHandle {
         &self,
         delta: SettingsSaveDelta,
         timeout: Duration,
-    ) -> Result<ConfigSnapshot> {
+    ) -> Result<ConfigApplyOutcome> {
         let (reply, rx) = mpsc::sync_channel(1);
         let (meta, cancelled) = CommandMeta::new(timeout);
         self.cmd_tx
@@ -546,7 +600,7 @@ impl RecorderRuntimeHandle {
         Self::wait_reply(rx, cancelled, timeout, "apply_settings_delta")
     }
 
-    pub fn set_auto_detect(&self, enabled: bool) -> Result<ConfigSnapshot> {
+    pub fn set_auto_detect(&self, enabled: bool) -> Result<ConfigApplyOutcome> {
         let (reply, rx) = mpsc::sync_channel(1);
         let (meta, cancelled) = CommandMeta::new(INTERNAL_CMD_TIMEOUT);
         self.cmd_tx
@@ -1315,12 +1369,17 @@ impl UploaderHandle {
         let next_active = uploader.is_some();
         let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.reconfig_abort.store(true, Ordering::Release);
-        self.tx
+        if self
+            .tx
             .send(UploaderCommand::Reconfigure {
                 uploader,
                 generation: next_gen,
             })
-            .map_err(|_| anyhow::anyhow!("background uploader thread is not running"))?;
+            .is_err()
+        {
+            self.active = false;
+            bail!("background uploader thread is not running");
+        }
         self.active = next_active;
         Ok(())
     }
@@ -2029,7 +2088,32 @@ fn apply_macos_prepared_reload(
     prepared: PreparedConfigReload,
     persist_to_disk: bool,
     meta: Option<&CommandMeta>,
-) -> Result<ConfigSnapshot> {
+) -> Result<ConfigApplyOutcome> {
+    apply_macos_prepared_reload_with(ctx, prepared, persist_to_disk, meta, |ctx| {
+        maybe_start_standby_capture(
+            ctx.opts,
+            ctx.blacklist,
+            ctx.process_watcher.latest_snapshots(),
+            ctx.state_machine,
+            ctx.active_capture,
+            ctx.cached_tcc,
+            #[cfg(test)]
+            ctx.hooks,
+        )
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_prepared_reload_with<F>(
+    ctx: &mut MacosDaemonControlState<'_>,
+    prepared: PreparedConfigReload,
+    persist_to_disk: bool,
+    meta: Option<&CommandMeta>,
+    mut start_standby: F,
+) -> Result<ConfigApplyOutcome>
+where
+    F: FnMut(&mut MacosDaemonControlState<'_>) -> Result<()>,
+{
     if let Some(m) = meta
         && m.is_expired_or_cancelled(ctx.stop_requested)
     {
@@ -2056,10 +2140,17 @@ fn apply_macos_prepared_reload(
         ctx.opts.runtime_cfg.apply_prepared_in_memory(prepared)
     };
 
-    if let Some(up) = next_uploader {
-        ctx.uploader
-            .reconfigure(up)
-            .context("config saved, but failed to reconfigure background uploader")?;
+    let mut warnings = Vec::new();
+
+    if let Some(up) = next_uploader
+        && let Err(err) = ctx.uploader.reconfigure(up)
+    {
+        let detail = format!("{err:#}");
+        eprintln!("daemon: warning: config committed, but failed to reconfigure uploader: {detail}");
+        warnings.push(ConfigApplyWarning {
+            kind: ConfigApplyWarningKind::UploaderReconfigureFailed,
+            detail,
+        });
     }
 
     if effects.blacklist_changed {
@@ -2114,36 +2205,34 @@ fn apply_macos_prepared_reload(
                 if let Some(cap) = ctx.active_capture.take() {
                     let _ = cap.stop_and_seal(ctx.state_machine);
                 }
-                maybe_start_standby_capture(
-                    ctx.opts,
-                    ctx.blacklist,
-                    ctx.process_watcher.latest_snapshots(),
-                    ctx.state_machine,
-                    ctx.active_capture,
-                    ctx.cached_tcc,
-                    #[cfg(test)]
-                    ctx.hooks,
-                )
-                .context("config saved, but failed to restart standby pre-roll capture")?;
+                if let Err(err) = start_standby(ctx) {
+                    let detail = format!("{err:#}");
+                    eprintln!(
+                        "daemon: warning: config committed, but failed to restart standby pre-roll capture: {detail}"
+                    );
+                    warnings.push(ConfigApplyWarning {
+                        kind: ConfigApplyWarningKind::StandbyPreRollRestartFailed,
+                        detail,
+                    });
+                }
             }
             RecorderState::Idle => {
-                maybe_start_standby_capture(
-                    ctx.opts,
-                    ctx.blacklist,
-                    ctx.process_watcher.latest_snapshots(),
-                    ctx.state_machine,
-                    ctx.active_capture,
-                    ctx.cached_tcc,
-                    #[cfg(test)]
-                    ctx.hooks,
-                )
-                .context("config saved, but failed to start standby pre-roll capture")?;
+                if let Err(err) = start_standby(ctx) {
+                    let detail = format!("{err:#}");
+                    eprintln!(
+                        "daemon: warning: config committed, but failed to start standby pre-roll capture: {detail}"
+                    );
+                    warnings.push(ConfigApplyWarning {
+                        kind: ConfigApplyWarningKind::StandbyPreRollStartFailed,
+                        detail,
+                    });
+                }
             }
             RecorderState::Recording | RecorderState::RecoveringTap | RecorderState::Sealing => {}
         }
     }
 
-    Ok(snapshot)
+    Ok(ConfigApplyOutcome { snapshot, warnings })
 }
 
 #[cfg(target_os = "macos")]
@@ -2525,16 +2614,23 @@ fn handle_macos_control_request(
                 return ControlResponse::err("config update timed out or client disconnected");
             }
             match apply_macos_prepared_reload(ctx, prepared, true, None) {
-                Ok(snapshot) => ControlResponse {
-                    ok: true,
-                    error: None,
-                    status: None,
-                    blacklist: None,
-                    whitelist: None,
-                    config: Some(snapshot),
-                    session_client_id: None,
-                    message: Some("config updated".to_owned()),
-                },
+                Ok(outcome) => {
+                    let message = if outcome.has_warnings() {
+                        format!("config updated, but {}", outcome.warnings_summary())
+                    } else {
+                        "config updated".to_owned()
+                    };
+                    ControlResponse {
+                        ok: true,
+                        error: None,
+                        status: None,
+                        blacklist: None,
+                        whitelist: None,
+                        config: Some(outcome.snapshot),
+                        session_client_id: None,
+                        message: Some(message),
+                    }
+                }
                 Err(err) => {
                     let snapshot = ctx.opts.runtime_cfg.snapshot_with_blacklist_overrides(
                         &ctx.opts.extra_exclude_apps,
@@ -3711,13 +3807,13 @@ fn run_macos_daemon_loop(
 #[cfg(target_os = "windows")]
 pub mod windows_runtime {
     use super::{
-        CommandMeta, DaemonOptions, OUTBOX_REFRESH_INTERVAL, PlatformAlert, PlatformAlertKind,
-        RING_BUFFER_CAPACITY, RuntimeCommand, RuntimeShared, RuntimeStartupArgs,
-        RuntimeStatusSnapshot, SNAPSHOT_IDLE_REFRESH_INTERVAL,
-        SNAPSHOT_RECORDING_REFRESH_INTERVAL, SealingHandle, UPLOADER_SHUTDOWN_GRACE,
-        UploaderHandle, build_uploader_for_config, clear_alert, log_recovery_report,
-        resolve_probe_token_for_url, should_evaluate_meeting_detector, upsert_alert,
-        validate_positive_duration,
+        CommandMeta, ConfigApplyOutcome, ConfigApplyWarning, ConfigApplyWarningKind, DaemonOptions,
+        OUTBOX_REFRESH_INTERVAL, PlatformAlert, PlatformAlertKind, RING_BUFFER_CAPACITY,
+        RuntimeCommand, RuntimeShared, RuntimeStartupArgs, RuntimeStatusSnapshot,
+        SNAPSHOT_IDLE_REFRESH_INTERVAL, SNAPSHOT_RECORDING_REFRESH_INTERVAL, SealingHandle,
+        UPLOADER_SHUTDOWN_GRACE, UploaderHandle, build_uploader_for_config, clear_alert,
+        log_recovery_report, resolve_probe_token_for_url, should_evaluate_meeting_detector,
+        upsert_alert, validate_positive_duration,
     };
     use crate::capture::windows_fallback::{
         EXTREME_CONFLICT_WARNING_GUIDANCE, FallbackConfig, FallbackDecision, FallbackObservation,
@@ -3731,7 +3827,7 @@ pub mod windows_runtime {
         ChunkedSessionConfig, RiffCapacityLimitError, recover_incomplete_sessions,
     };
     use crate::cli::{
-        self, ConfigDirLock, ConfigPatch, ConfigReloadEffects, ConfigSnapshot, ControlRequest,
+        self, ConfigDirLock, ConfigPatch, ConfigReloadEffects, ControlRequest,
         ControlRequestMeta, ControlResponse, ControlServer, DaemonRuntimeConfig,
         PreparedConfigReload, RecorderStatus, ResolvedRuntimeArgs, validate_builtin_blacklist_keys,
         validate_builtin_meeting_keys,
@@ -4339,7 +4435,32 @@ pub mod windows_runtime {
         prepared: PreparedConfigReload,
         persist_to_disk: bool,
         meta: Option<&CommandMeta>,
-    ) -> Result<ConfigSnapshot> {
+    ) -> Result<ConfigApplyOutcome> {
+        apply_windows_prepared_reload_with(
+            ctx,
+            prepared,
+            persist_to_disk,
+            meta,
+            maybe_start_standby_capture,
+        )
+    }
+
+    fn apply_windows_prepared_reload_with<F>(
+        ctx: &mut WindowsDaemonControlState<'_>,
+        prepared: PreparedConfigReload,
+        persist_to_disk: bool,
+        meta: Option<&CommandMeta>,
+        mut start_standby: F,
+    ) -> Result<ConfigApplyOutcome>
+    where
+        F: FnMut(
+            &DaemonOptions,
+            &BlacklistConfig,
+            &WindowsAudioSessionSummary,
+            &mut StateMachine,
+            &mut Option<ActiveWindowsCapture>,
+        ) -> Result<()>,
+    {
         if let Some(m) = meta
             && m.is_expired_or_cancelled(ctx.stop_requested)
         {
@@ -4366,10 +4487,19 @@ pub mod windows_runtime {
             ctx.opts.runtime_cfg.apply_prepared_in_memory(prepared)
         };
 
-        if let Some(up) = next_uploader {
-            ctx.uploader
-                .reconfigure(up)
-                .context("config saved, but failed to reconfigure background uploader")?;
+        let mut warnings = Vec::new();
+
+        if let Some(up) = next_uploader
+            && let Err(err) = ctx.uploader.reconfigure(up)
+        {
+            let detail = format!("{err:#}");
+            eprintln!(
+                "daemon: warning: config committed, but failed to reconfigure uploader: {detail}"
+            );
+            warnings.push(ConfigApplyWarning {
+                kind: ConfigApplyWarningKind::UploaderReconfigureFailed,
+                detail,
+            });
         }
 
         if effects.blacklist_changed {
@@ -4425,14 +4555,22 @@ pub mod windows_runtime {
                             ctx.meeting_detector.config(),
                             ctx.meeting_detector.active_target().as_ref(),
                         );
-                    maybe_start_standby_capture(
+                    if let Err(err) = start_standby(
                         ctx.opts,
                         ctx.blacklist,
                         &summary,
                         ctx.state_machine,
                         ctx.active_capture,
-                    )
-                    .context("config saved, but failed to restart standby pre-roll capture")?;
+                    ) {
+                        let detail = format!("{err:#}");
+                        eprintln!(
+                            "daemon: warning: config committed, but failed to restart standby pre-roll capture: {detail}"
+                        );
+                        warnings.push(ConfigApplyWarning {
+                            kind: ConfigApplyWarningKind::StandbyPreRollRestartFailed,
+                            detail,
+                        });
+                    }
                 }
                 RecorderState::Idle => {
                     let summary = ctx
@@ -4442,14 +4580,22 @@ pub mod windows_runtime {
                             ctx.meeting_detector.config(),
                             ctx.meeting_detector.active_target().as_ref(),
                         );
-                    maybe_start_standby_capture(
+                    if let Err(err) = start_standby(
                         ctx.opts,
                         ctx.blacklist,
                         &summary,
                         ctx.state_machine,
                         ctx.active_capture,
-                    )
-                    .context("config saved, but failed to start standby pre-roll capture")?;
+                    ) {
+                        let detail = format!("{err:#}");
+                        eprintln!(
+                            "daemon: warning: config committed, but failed to start standby pre-roll capture: {detail}"
+                        );
+                        warnings.push(ConfigApplyWarning {
+                            kind: ConfigApplyWarningKind::StandbyPreRollStartFailed,
+                            detail,
+                        });
+                    }
                 }
                 RecorderState::Recording
                 | RecorderState::RecoveringTap
@@ -4457,7 +4603,7 @@ pub mod windows_runtime {
             }
         }
 
-        Ok(snapshot)
+        Ok(ConfigApplyOutcome { snapshot, warnings })
     }
 
     fn handle_windows_daemon_control_request(
@@ -4836,16 +4982,23 @@ pub mod windows_runtime {
                     return ControlResponse::err("config update timed out or client disconnected");
                 }
                 match apply_windows_prepared_reload(ctx, prepared, true, None) {
-                    Ok(snapshot) => ControlResponse {
-                        ok: true,
-                        error: None,
-                        status: None,
-                        blacklist: None,
-                        whitelist: None,
-                        config: Some(snapshot),
-                        session_client_id: None,
-                        message: Some("config updated".to_owned()),
-                    },
+                    Ok(outcome) => {
+                        let message = if outcome.has_warnings() {
+                            format!("config updated, but {}", outcome.warnings_summary())
+                        } else {
+                            "config updated".to_owned()
+                        };
+                        ControlResponse {
+                            ok: true,
+                            error: None,
+                            status: None,
+                            blacklist: None,
+                            whitelist: None,
+                            config: Some(outcome.snapshot),
+                            session_client_id: None,
+                            message: Some(message),
+                        }
+                    }
                     Err(err) => ControlResponse::err(format!("{err:#}")),
                 }
             }
@@ -6105,7 +6258,7 @@ mod tests {
             expected_credential_fingerprint: Some(initial_fp.clone()),
             ..SettingsSaveDelta::default()
         };
-        let after_unrelated = handle.apply_settings_delta(unrelated_delta).unwrap();
+        let after_unrelated = handle.apply_settings_delta(unrelated_delta).unwrap().snapshot;
         assert_eq!(after_unrelated.chunk_secs, 71);
         assert_eq!(
             after_unrelated.server_url.as_deref(),
@@ -6154,7 +6307,7 @@ mod tests {
             expected_credential_fingerprint: Some(initial_fp.clone()),
             ..SettingsSaveDelta::default()
         };
-        let after_stale = handle.apply_settings_delta(stale_codec_delta).unwrap();
+        let after_stale = handle.apply_settings_delta(stale_codec_delta).unwrap().snapshot;
         assert_eq!(after_stale.audio_codec, AudioCodec::OggOpus);
         assert_eq!(after_stale.server_url, None);
         assert!(!after_stale.auth_token_configured);
@@ -6388,7 +6541,7 @@ mod tests {
         }
         .save(&dir1)
         .unwrap();
-        let reloaded1 = h1.reload_config().unwrap();
+        let reloaded1 = h1.reload_config().unwrap().snapshot;
         assert_eq!(
             reloaded1.server_url.as_deref(),
             Some("http://127.0.0.1:19101"),
@@ -6791,7 +6944,7 @@ mod tests {
             },
             ..SettingsSaveDelta::default()
         };
-        let snap = handle.apply_settings_delta(delta).unwrap();
+        let snap = handle.apply_settings_delta(delta).unwrap().snapshot;
         assert_eq!(snap.whitelist_trigger_hold_secs, 2);
         assert_eq!(snap.meeting_whitelist, vec!["com.example.customcall"]);
         assert_eq!(snap.disabled_builtin_meeting_apps, vec!["discord"]);
@@ -7287,9 +7440,15 @@ mod tests {
             patch: ConfigPatch {
                 server_url: Some("http://127.0.0.1:19002".to_owned()),
                 auth_token: Some("tok-v2".to_owned()),
+                auto_detect: Some(true),
+                preroll_secs: Some(10),
                 ..ConfigPatch::default()
             },
-            expected_credential_fingerprint: Some(fp_v1),
+            blacklist: crate::cli::BlacklistDelta {
+                added_apps: vec!["com.example.noise".to_owned()],
+                ..crate::cli::BlacklistDelta::default()
+            },
+            expected_credential_fingerprint: Some(fp_v1.clone()),
             ..SettingsSaveDelta::default()
         };
         let prepared1 = ctx
@@ -7297,10 +7456,40 @@ mod tests {
             .runtime_cfg
             .prepare_settings_delta(&dir, &delta1, &[], false)
             .unwrap();
-        let res1 = apply_macos_prepared_reload(&mut ctx, prepared1, true, None);
+        let outcome1 = apply_macos_prepared_reload_with(
+            &mut ctx,
+            prepared1,
+            true,
+            None,
+            |_| bail!("microphone permission denied"),
+        )
+        .expect("post-commit runtime side-effect failure must still report committed outcome");
+
+        assert_eq!(
+            outcome1.snapshot.server_url.as_deref(),
+            Some("http://127.0.0.1:19002")
+        );
+        assert!(outcome1.snapshot.auth_token_configured);
+        assert_eq!(
+            outcome1.snapshot.custom_blacklist,
+            vec!["com.example.noise".to_owned()]
+        );
+        assert_eq!(
+            outcome1
+                .warnings
+                .iter()
+                .map(|w| w.kind)
+                .collect::<Vec<_>>(),
+            vec![
+                ConfigApplyWarningKind::UploaderReconfigureFailed,
+                ConfigApplyWarningKind::StandbyPreRollStartFailed,
+            ]
+        );
         assert!(
-            res1.is_ok(),
-            "post-commit uploader reconfigure failure must not report save failure: {res1:?}"
+            ctx.blacklist
+                .matching_rule_for_identifier("com.example.noise")
+                .is_some(),
+            "blacklist reload must still run even when uploader reconfigure fails"
         );
 
         let disk_after_1 = RecorderConfig::load(&dir).unwrap();
@@ -7309,6 +7498,72 @@ mod tests {
             Some("http://127.0.0.1:19002")
         );
         assert_eq!(disk_after_1.auth_token.as_deref(), Some("tok-v2"));
+        let fp_v2 = cli::credential_fingerprint(&disk_after_1);
+        assert_ne!(fp_v1, fp_v2);
+
+        let stale_retry = SettingsSaveDelta {
+            patch: ConfigPatch {
+                server_url: Some("http://127.0.0.1:19003".to_owned()),
+                auth_token: Some("tok-v3".to_owned()),
+                ..ConfigPatch::default()
+            },
+            expected_credential_fingerprint: Some(fp_v1),
+            ..SettingsSaveDelta::default()
+        };
+        assert!(
+            ctx.opts
+                .runtime_cfg
+                .prepare_settings_delta(&dir, &stale_retry, &[], false)
+                .is_err(),
+            "stale fingerprint must still be rejected before commit"
+        );
+
+        ctx.state_machine.enter_standby().unwrap();
+        let delta2 = SettingsSaveDelta {
+            patch: ConfigPatch {
+                server_url: Some("http://127.0.0.1:19003".to_owned()),
+                auth_token: Some("tok-v3".to_owned()),
+                preroll_secs: Some(15),
+                ..ConfigPatch::default()
+            },
+            expected_credential_fingerprint: Some(fp_v2),
+            ..SettingsSaveDelta::default()
+        };
+        let prepared2 = ctx
+            .opts
+            .runtime_cfg
+            .prepare_settings_delta(&dir, &delta2, &[], false)
+            .unwrap();
+        let outcome2 = apply_macos_prepared_reload_with(
+            &mut ctx,
+            prepared2,
+            true,
+            None,
+            |_| bail!("microphone still denied"),
+        )
+        .expect("follow-up credential edit with refreshed fingerprint must commit");
+        assert_eq!(
+            outcome2.snapshot.server_url.as_deref(),
+            Some("http://127.0.0.1:19003")
+        );
+        assert_eq!(outcome2.snapshot.preroll_secs, 15);
+        assert_eq!(
+            outcome2
+                .warnings
+                .iter()
+                .map(|w| w.kind)
+                .collect::<Vec<_>>(),
+            vec![
+                ConfigApplyWarningKind::UploaderReconfigureFailed,
+                ConfigApplyWarningKind::StandbyPreRollRestartFailed,
+            ]
+        );
+        let disk_after_2 = RecorderConfig::load(&dir).unwrap();
+        assert_eq!(
+            disk_after_2.server_url.as_deref(),
+            Some("http://127.0.0.1:19003")
+        );
+        assert_eq!(disk_after_2.auth_token.as_deref(), Some("tok-v3"));
 
         sealer.shutdown_and_join();
         let _ = std::fs::remove_dir_all(&dir);

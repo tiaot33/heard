@@ -707,14 +707,82 @@ struct PendingSave {
     post_submit_wl_dis_removed: BTreeSet<String>,
 }
 
-/// Manages the Settings baseline, editable draft, per-field revision counters, and in-flight
-/// save receipts so out-of-order saves never resurrect consumed credentials or clobber CLI edits.
+impl PendingSave {
+    fn new(seq: u64, submitted_revs: FieldRevisions) -> Self {
+        Self {
+            seq,
+            submitted_revs,
+            post_submit_bl_added: BTreeSet::new(),
+            post_submit_bl_removed: BTreeSet::new(),
+            post_submit_bl_dis_added: BTreeSet::new(),
+            post_submit_bl_dis_removed: BTreeSet::new(),
+            post_submit_wl_added: BTreeSet::new(),
+            post_submit_wl_removed: BTreeSet::new(),
+            post_submit_wl_dis_added: BTreeSet::new(),
+            post_submit_wl_dis_removed: BTreeSet::new(),
+        }
+    }
+
+    fn has_post_submit_edits(&self, current: &FieldRevisions) -> bool {
+        self.submitted_revs != *current
+    }
+
+    fn reset_post_submit_tracking(&mut self, current_revs: FieldRevisions) {
+        self.submitted_revs = current_revs;
+        self.post_submit_bl_added.clear();
+        self.post_submit_bl_removed.clear();
+        self.post_submit_bl_dis_added.clear();
+        self.post_submit_bl_dis_removed.clear();
+        self.post_submit_wl_added.clear();
+        self.post_submit_wl_removed.clear();
+        self.post_submit_wl_dis_added.clear();
+        self.post_submit_wl_dis_removed.clear();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SavePipeline {
+    Idle,
+    InFlight {
+        active: PendingSave,
+        queued: Option<Locale>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SaveRequest {
+    NothingToSave,
+    AlreadyInFlight,
+    Queued,
+    Dispatch {
+        seq: u64,
+        delta: SettingsSaveDelta,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SaveDoneOutcome {
+    Ignored,
+    Idle,
+    DispatchNext {
+        seq: u64,
+        delta: SettingsSaveDelta,
+        locale: Locale,
+    },
+    QueuedValidationFailed {
+        error: String,
+        has_field_errors: bool,
+    },
+}
+
+/// Manages the Settings baseline, editable draft, per-field revision counters, and serialized
+/// single-flight save queue so follow-up saves always recompute deltas against committed disk state.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsFormState {
     pub baseline: SettingsBaseline,
     pub draft: SettingsDraft,
     revs: FieldRevisions,
-    pending_saves: Vec<PendingSave>,
+    save_pipeline: SavePipeline,
     next_save_seq: u64,
     applied_save_seq: u64,
 }
@@ -726,7 +794,7 @@ impl SettingsFormState {
             baseline,
             draft,
             revs: FieldRevisions::default(),
-            pending_saves: Vec::new(),
+            save_pipeline: SavePipeline::Idle,
             next_save_seq: 0,
             applied_save_seq: 0,
         }
@@ -736,12 +804,56 @@ impl SettingsFormState {
         let (baseline, draft) = SettingsBaseline::from_load_result(res);
         self.baseline = baseline;
         self.draft = draft;
-        self.pending_saves.clear();
-        self.applied_save_seq = self.next_save_seq;
+        match &mut self.save_pipeline {
+            SavePipeline::Idle => {
+                self.applied_save_seq = self.next_save_seq;
+            }
+            SavePipeline::InFlight { active, queued } => {
+                *queued = None;
+                active.reset_post_submit_tracking(self.revs.clone());
+            }
+        }
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.draft.is_dirty(&self.baseline)
+        self.draft.is_dirty(&self.baseline) || self.has_post_submit_edits()
+    }
+
+    pub fn is_save_in_flight(&self) -> bool {
+        matches!(self.save_pipeline, SavePipeline::InFlight { .. })
+    }
+
+    pub fn has_queued_save(&self) -> bool {
+        matches!(
+            self.save_pipeline,
+            SavePipeline::InFlight {
+                queued: Some(_),
+                ..
+            }
+        )
+    }
+
+    pub fn has_post_submit_edits(&self) -> bool {
+        matches!(
+            &self.save_pipeline,
+            SavePipeline::InFlight { active, .. } if active.has_post_submit_edits(&self.revs)
+        )
+    }
+
+    pub fn can_save(&self) -> bool {
+        match &self.save_pipeline {
+            SavePipeline::Idle => self.draft.is_dirty(&self.baseline),
+            SavePipeline::InFlight { active, queued } => {
+                queued.is_none() && active.has_post_submit_edits(&self.revs)
+            }
+        }
+    }
+
+    fn active_pending_mut(&mut self) -> Option<&mut PendingSave> {
+        match &mut self.save_pipeline {
+            SavePipeline::Idle => None,
+            SavePipeline::InFlight { active, .. } => Some(active),
+        }
     }
 
     pub fn sync_auto_detect(&mut self, enabled: bool) {
@@ -829,7 +941,7 @@ impl SettingsFormState {
 
     fn record_bl_custom_added(&mut self, app: &str) {
         self.revs.custom_blacklist = self.revs.custom_blacklist.wrapping_add(1);
-        for pending in &mut self.pending_saves {
+        if let Some(pending) = self.active_pending_mut() {
             pending.post_submit_bl_removed.remove(app);
             pending.post_submit_bl_added.insert(app.to_owned());
         }
@@ -837,7 +949,7 @@ impl SettingsFormState {
 
     fn record_bl_custom_removed(&mut self, app: &str) {
         self.revs.custom_blacklist = self.revs.custom_blacklist.wrapping_add(1);
-        for pending in &mut self.pending_saves {
+        if let Some(pending) = self.active_pending_mut() {
             pending.post_submit_bl_added.remove(app);
             pending.post_submit_bl_removed.insert(app.to_owned());
         }
@@ -845,7 +957,7 @@ impl SettingsFormState {
 
     fn record_bl_disabled_added(&mut self, app: &str) {
         self.revs.disabled_builtin_blacklist = self.revs.disabled_builtin_blacklist.wrapping_add(1);
-        for pending in &mut self.pending_saves {
+        if let Some(pending) = self.active_pending_mut() {
             pending.post_submit_bl_dis_removed.remove(app);
             pending.post_submit_bl_dis_added.insert(app.to_owned());
         }
@@ -853,7 +965,7 @@ impl SettingsFormState {
 
     fn record_bl_disabled_removed(&mut self, app: &str) {
         self.revs.disabled_builtin_blacklist = self.revs.disabled_builtin_blacklist.wrapping_add(1);
-        for pending in &mut self.pending_saves {
+        if let Some(pending) = self.active_pending_mut() {
             pending.post_submit_bl_dis_added.remove(app);
             pending.post_submit_bl_dis_removed.insert(app.to_owned());
         }
@@ -861,7 +973,7 @@ impl SettingsFormState {
 
     fn record_wl_custom_added(&mut self, app: &str) {
         self.revs.meeting_whitelist = self.revs.meeting_whitelist.wrapping_add(1);
-        for pending in &mut self.pending_saves {
+        if let Some(pending) = self.active_pending_mut() {
             pending.post_submit_wl_removed.remove(app);
             pending.post_submit_wl_added.insert(app.to_owned());
         }
@@ -869,7 +981,7 @@ impl SettingsFormState {
 
     fn record_wl_custom_removed(&mut self, app: &str) {
         self.revs.meeting_whitelist = self.revs.meeting_whitelist.wrapping_add(1);
-        for pending in &mut self.pending_saves {
+        if let Some(pending) = self.active_pending_mut() {
             pending.post_submit_wl_added.remove(app);
             pending.post_submit_wl_removed.insert(app.to_owned());
         }
@@ -878,7 +990,7 @@ impl SettingsFormState {
     fn record_wl_disabled_added(&mut self, key: &str) {
         self.revs.disabled_builtin_meeting_apps =
             self.revs.disabled_builtin_meeting_apps.wrapping_add(1);
-        for pending in &mut self.pending_saves {
+        if let Some(pending) = self.active_pending_mut() {
             pending.post_submit_wl_dis_removed.remove(key);
             pending.post_submit_wl_dis_added.insert(key.to_owned());
         }
@@ -887,7 +999,7 @@ impl SettingsFormState {
     fn record_wl_disabled_removed(&mut self, key: &str) {
         self.revs.disabled_builtin_meeting_apps =
             self.revs.disabled_builtin_meeting_apps.wrapping_add(1);
-        for pending in &mut self.pending_saves {
+        if let Some(pending) = self.active_pending_mut() {
             pending.post_submit_wl_dis_added.remove(key);
             pending.post_submit_wl_dis_removed.insert(key.to_owned());
         }
@@ -1112,42 +1224,75 @@ impl SettingsFormState {
         }
     }
 
-    pub fn begin_save(&mut self, locale: Locale) -> Result<(u64, SettingsSaveDelta), String> {
+    fn start_save_now(&mut self, locale: Locale) -> Result<(u64, SettingsSaveDelta), String> {
         let delta = self.draft.build_save_delta(&self.baseline, locale)?;
         self.next_save_seq = self.next_save_seq.wrapping_add(1);
         let seq = self.next_save_seq;
-        self.pending_saves.push(PendingSave {
-            seq,
-            submitted_revs: self.revs.clone(),
-            post_submit_bl_added: BTreeSet::new(),
-            post_submit_bl_removed: BTreeSet::new(),
-            post_submit_bl_dis_added: BTreeSet::new(),
-            post_submit_bl_dis_removed: BTreeSet::new(),
-            post_submit_wl_added: BTreeSet::new(),
-            post_submit_wl_removed: BTreeSet::new(),
-            post_submit_wl_dis_added: BTreeSet::new(),
-            post_submit_wl_dis_removed: BTreeSet::new(),
-        });
+        self.save_pipeline = SavePipeline::InFlight {
+            active: PendingSave::new(seq, self.revs.clone()),
+            queued: None,
+        };
         Ok((seq, delta))
     }
 
-    pub fn discard_failed_save(&mut self, seq: u64) {
-        self.pending_saves.retain(|p| p.seq != seq);
+    pub fn request_save(&mut self, locale: Locale) -> Result<SaveRequest, String> {
+        match &mut self.save_pipeline {
+            SavePipeline::Idle => {
+                if !self.draft.is_dirty(&self.baseline) {
+                    return Ok(SaveRequest::NothingToSave);
+                }
+                let (seq, delta) = self.start_save_now(locale)?;
+                Ok(SaveRequest::Dispatch { seq, delta })
+            }
+            SavePipeline::InFlight { active, queued } => {
+                if !active.has_post_submit_edits(&self.revs) {
+                    return Ok(SaveRequest::AlreadyInFlight);
+                }
+                let errors = self.draft.field_errors(locale);
+                match errors.count() {
+                    0 => {}
+                    1 => return Err(errors.first_labeled(locale).unwrap_or_default()),
+                    n => return Err(locale.fmt_field_errors_summary(n)),
+                }
+                *queued = Some(locale);
+                Ok(SaveRequest::Queued)
+            }
+        }
     }
 
-    /// Reconciles an asynchronous save receipt against fresh disk state:
-    /// - Stale receipts (`seq <= applied_save_seq`) are ignored.
-    /// - Consumed fields (including submitted token edits) reset to the latest disk state.
-    /// - Only fields genuinely edited *after* `seq` was submitted are replayed onto the fresh draft.
-    pub fn apply_save_done(&mut self, seq: u64, disk_res: anyhow::Result<RecorderConfig>) {
-        if seq <= self.applied_save_seq {
-            return;
+    pub fn discard_failed_save(&mut self, seq: u64) -> bool {
+        match &self.save_pipeline {
+            SavePipeline::InFlight { active, .. } if active.seq == seq => {
+                self.save_pipeline = SavePipeline::Idle;
+                true
+            }
+            _ => false,
         }
-        let Some(pos) = self.pending_saves.iter().position(|p| p.seq == seq) else {
-            return;
+    }
+
+    /// Reconciles a committed save receipt against fresh disk state and, when a follow-up save
+    /// was queued during the in-flight request, computes the next delta against the new baseline.
+    pub fn apply_save_done(
+        &mut self,
+        seq: u64,
+        disk_res: anyhow::Result<RecorderConfig>,
+    ) -> SaveDoneOutcome {
+        if seq <= self.applied_save_seq {
+            return SaveDoneOutcome::Ignored;
+        }
+        let SavePipeline::InFlight { active, .. } = &self.save_pipeline else {
+            return SaveDoneOutcome::Ignored;
         };
-        let pending = self.pending_saves[pos].clone();
-        self.pending_saves.retain(|p| p.seq > seq);
+        if active.seq != seq {
+            return SaveDoneOutcome::Ignored;
+        }
+        let SavePipeline::InFlight {
+            active: pending,
+            queued,
+        } = std::mem::replace(&mut self.save_pipeline, SavePipeline::Idle)
+        else {
+            return SaveDoneOutcome::Ignored;
+        };
         self.applied_save_seq = seq;
 
         let (new_baseline, mut merged_draft) = SettingsBaseline::from_load_result(disk_res);
@@ -1215,6 +1360,24 @@ impl SettingsFormState {
 
         self.baseline = new_baseline;
         self.draft = merged_draft;
+
+        let Some(next_locale) = queued else {
+            return SaveDoneOutcome::Idle;
+        };
+        if !self.draft.is_dirty(&self.baseline) {
+            return SaveDoneOutcome::Idle;
+        }
+        match self.start_save_now(next_locale) {
+            Ok((next_seq, delta)) => SaveDoneOutcome::DispatchNext {
+                seq: next_seq,
+                delta,
+                locale: next_locale,
+            },
+            Err(error) => SaveDoneOutcome::QueuedValidationFailed {
+                error,
+                has_field_errors: self.draft.field_errors(next_locale).count() > 0,
+            },
+        }
     }
 }
 
@@ -2111,7 +2274,13 @@ mod tests {
 
         // User submits a new token.
         form.edit_auth_token_input("submitted-tok".to_owned());
-        let (seq1, delta1) = form.begin_save(Locale::En).unwrap();
+        let SaveRequest::Dispatch {
+            seq: seq1,
+            delta: delta1,
+        } = form.request_save(Locale::En).unwrap()
+        else {
+            panic!("expected immediate dispatch");
+        };
         assert_eq!(delta1.patch.auth_token.as_deref(), Some("submitted-tok"));
 
         // Before save_done(seq1) arrives, user edits preroll_secs while CLI revokes token on disk.
@@ -2122,7 +2291,10 @@ mod tests {
             preroll_secs: 10,
             ..RecorderConfig::default()
         };
-        form.apply_save_done(seq1, Ok(cli_revoked_disk));
+        assert_eq!(
+            form.apply_save_done(seq1, Ok(cli_revoked_disk)),
+            SaveDoneOutcome::Idle
+        );
 
         // Post-submit edit (preroll_secs=12) survives, but submitted token was consumed!
         assert_eq!(form.draft.preroll_secs, "12");
@@ -2130,7 +2302,10 @@ mod tests {
         assert!(!form.draft.auth_token_configured);
 
         // Next save only sends preroll_secs=12 and NEVER resurrects submitted-tok.
-        let (_seq2, delta2) = form.begin_save(Locale::En).unwrap();
+        let SaveRequest::Dispatch { delta: delta2, .. } = form.request_save(Locale::En).unwrap()
+        else {
+            panic!("expected immediate dispatch");
+        };
         assert_eq!(delta2.patch.preroll_secs, Some(12));
         assert_eq!(delta2.patch.auth_token, None);
         assert!(!delta2.patch.clear_auth_token);
@@ -2149,7 +2324,10 @@ mod tests {
 
         // First save changes only chunk_secs=70.
         form.edit_chunk_secs("70".to_owned());
-        let (seq1, _delta1) = form.begin_save(Locale::En).unwrap();
+        let SaveRequest::Dispatch { seq: seq1, .. } = form.request_save(Locale::En).unwrap()
+        else {
+            panic!("expected immediate dispatch");
+        };
 
         // While save is in flight, CLI clears URL/token, enables retain_uploaded, adds private app,
         // and user edits preroll_secs=15.
@@ -2162,11 +2340,17 @@ mod tests {
             custom_blacklist: vec!["com.example.private".to_owned()],
             ..RecorderConfig::default()
         };
-        form.apply_save_done(seq1, Ok(disk_after_cli));
+        assert_eq!(
+            form.apply_save_done(seq1, Ok(disk_after_cli)),
+            SaveDoneOutcome::Idle
+        );
 
         // Second save only touches preroll_secs=15; URL stays cleared, retain_uploaded stays true,
         // and CLI's private blacklist entry is preserved.
-        let (_seq2, delta2) = form.begin_save(Locale::En).unwrap();
+        let SaveRequest::Dispatch { delta: delta2, .. } = form.request_save(Locale::En).unwrap()
+        else {
+            panic!("expected immediate dispatch");
+        };
         assert_eq!(delta2.patch.preroll_secs, Some(15));
         assert_eq!(delta2.patch.server_url, None);
         assert!(!delta2.patch.clear_server_url);
@@ -2530,9 +2714,15 @@ mod tests {
         form.edit_blacklist_input("com.spotify.client".to_owned());
         form.add_blacklist_entry(Locale::En).unwrap();
 
-        let (seq1, delta) = form.begin_save(Locale::En).unwrap();
-        let saved_snap = runtime.apply_settings_delta(delta).unwrap();
-        form.apply_save_done(seq1, RecorderConfig::load(&dir));
+        let SaveRequest::Dispatch { seq: seq1, delta } = form.request_save(Locale::En).unwrap()
+        else {
+            panic!("expected immediate dispatch");
+        };
+        let saved_snap = runtime.apply_settings_delta(delta).unwrap().snapshot;
+        assert_eq!(
+            form.apply_save_done(seq1, RecorderConfig::load(&dir)),
+            SaveDoneOutcome::Idle
+        );
         assert_eq!(saved_snap.audio_codec, AudioCodec::OggOpus);
         assert!(saved_snap.auth_token_configured);
         assert!(saved_snap.retain_uploaded);
@@ -2548,7 +2738,11 @@ mod tests {
         assert_eq!(reopened.draft.custom_blacklist, vec!["com.spotify.client"]);
 
         reopened.edit_chunk_secs("60".to_owned());
-        let (_seq2, delta2) = reopened.begin_save(Locale::En).unwrap();
+        let SaveRequest::Dispatch { delta: delta2, .. } =
+            reopened.request_save(Locale::En).unwrap()
+        else {
+            panic!("expected immediate dispatch");
+        };
         runtime.apply_settings_delta(delta2).unwrap();
         let disk_after = RecorderConfig::load(&dir).unwrap();
         assert_eq!(
@@ -2762,12 +2956,21 @@ mod tests {
         assert!(conn_state.has_display());
 
         // While B is in flight, user clicks Save (clearing disk & runtime URL and override).
-        let (save_seq, delta) = form.begin_save(Locale::En).unwrap();
+        let SaveRequest::Dispatch {
+            seq: save_seq,
+            delta,
+        } = form.request_save(Locale::En).unwrap()
+        else {
+            panic!("expected immediate dispatch");
+        };
         assert!(delta.patch.clear_server_url);
         status.server_configured = false;
         status.server_url = None;
         status.server_url_override_active = false;
-        form.apply_save_done(save_seq, Ok(RecorderConfig::default()));
+        assert_eq!(
+            form.apply_save_done(save_seq, Ok(RecorderConfig::default())),
+            SaveDoneOutcome::Idle
+        );
 
         let ctx_cleared = ProbeContext::from_state(&form, &status);
         assert!(
@@ -2935,7 +3138,13 @@ mod tests {
         form.edit_whitelist_trigger_hold_secs("3".to_owned());
         assert!(form.is_dirty());
 
-        let (seq1, delta1) = form.begin_save(Locale::En).unwrap();
+        let SaveRequest::Dispatch {
+            seq: seq1,
+            delta: delta1,
+        } = form.request_save(Locale::En).unwrap()
+        else {
+            panic!("expected immediate dispatch");
+        };
         assert_eq!(delta1.patch.whitelist_trigger_hold_secs, Some(3));
         assert_eq!(delta1.whitelist.added_apps, vec!["com.example.meet"]);
         assert_eq!(delta1.whitelist.disabled_builtin_added, vec!["discord"]);
@@ -2954,7 +3163,10 @@ mod tests {
             whitelist_trigger_hold_secs: 3,
             ..RecorderConfig::default()
         };
-        form.apply_save_done(seq1, Ok(disk_after_seq1));
+        assert_eq!(
+            form.apply_save_done(seq1, Ok(disk_after_seq1)),
+            SaveDoneOutcome::Idle
+        );
         assert_eq!(
             form.draft.meeting_whitelist,
             vec!["com.example.meet", "com.post.submit"]
@@ -3639,34 +3851,258 @@ mod tests {
         let mut form = SettingsFormState::from_load_result(Ok(initial.clone()));
 
         assert!(form.remove_blacklist_entry("com.example.x"));
-        let (seq1, delta1) = form.begin_save(Locale::En).unwrap();
+        let SaveRequest::Dispatch {
+            seq: seq1,
+            delta: delta1,
+        } = form.request_save(Locale::En).unwrap()
+        else {
+            panic!("expected immediate dispatch for first save");
+        };
+        assert!(form.is_save_in_flight());
+        assert!(!form.can_save());
         assert_eq!(delta1.blacklist.removed_apps, vec!["com.example.x"]);
 
         form.edit_blacklist_input("com.example.x".to_owned());
         form.add_blacklist_entry(Locale::En).unwrap();
         form.edit_blacklist_input("com.example.y".to_owned());
         form.add_blacklist_entry(Locale::En).unwrap();
+        assert!(form.can_save());
 
-        let second = form.begin_save(Locale::En);
+        assert_eq!(form.request_save(Locale::En).unwrap(), SaveRequest::Queued);
+        assert!(form.has_queued_save());
+        assert!(!form.can_save());
+
         let mut disk = initial;
         disk.apply_blacklist_delta(&delta1.blacklist).unwrap();
         assert!(disk.custom_blacklist.is_empty());
 
-        if let Ok((seq2, delta2)) = second {
-            form.apply_save_done(seq1, Ok(disk.clone()));
-            disk.apply_blacklist_delta(&delta2.blacklist).unwrap();
-            form.apply_save_done(seq2, Ok(disk.clone()));
-        } else {
-            form.apply_save_done(seq1, Ok(disk.clone()));
-            let (seq2, delta2) = form.begin_save(Locale::En).unwrap();
-            disk.apply_blacklist_delta(&delta2.blacklist).unwrap();
-            form.apply_save_done(seq2, Ok(disk.clone()));
-        }
+        let SaveDoneOutcome::DispatchNext {
+            seq: seq2,
+            delta: delta2,
+            locale: next_locale,
+        } = form.apply_save_done(seq1, Ok(disk.clone()))
+        else {
+            panic!("expected queued save to dispatch immediately after save 1");
+        };
+        assert_eq!(next_locale, Locale::En);
+        assert_eq!(
+            delta2.blacklist.added_apps,
+            vec!["com.example.x".to_owned(), "com.example.y".to_owned()]
+        );
+        assert!(delta2.blacklist.removed_apps.is_empty());
 
+        disk.apply_blacklist_delta(&delta2.blacklist).unwrap();
+        assert_eq!(
+            form.apply_save_done(seq2, Ok(disk.clone())),
+            SaveDoneOutcome::Idle
+        );
+        assert!(!form.is_save_in_flight());
+        assert!(!form.is_dirty());
         assert_eq!(
             disk.custom_blacklist,
             vec!["com.example.x".to_owned(), "com.example.y".to_owned()],
             "restored entry X must survive when saved after an in-flight deletion"
+        );
+    }
+
+    #[test]
+    fn delete_x_then_restore_only_x_during_in_flight_save_queues_restore_even_when_draft_matches_old_baseline() {
+        let initial = RecorderConfig {
+            custom_blacklist: vec!["com.example.x".to_owned()],
+            ..RecorderConfig::default()
+        };
+        let mut form = SettingsFormState::from_load_result(Ok(initial.clone()));
+
+        assert!(form.remove_blacklist_entry("com.example.x"));
+        let SaveRequest::Dispatch {
+            seq: seq1,
+            delta: delta1,
+        } = form.request_save(Locale::En).unwrap()
+        else {
+            panic!("expected dispatch");
+        };
+
+        form.edit_blacklist_input("com.example.x".to_owned());
+        form.add_blacklist_entry(Locale::En).unwrap();
+        assert_eq!(form.draft.custom_blacklist, form.baseline.custom_blacklist);
+        assert!(form.is_dirty());
+        assert!(form.can_save());
+        assert_eq!(form.request_save(Locale::En).unwrap(), SaveRequest::Queued);
+
+        let mut disk = initial;
+        disk.apply_blacklist_delta(&delta1.blacklist).unwrap();
+        assert!(disk.custom_blacklist.is_empty());
+
+        let SaveDoneOutcome::DispatchNext {
+            seq: seq2,
+            delta: delta2,
+            ..
+        } = form.apply_save_done(seq1, Ok(disk.clone()))
+        else {
+            panic!("expected restore save to dispatch");
+        };
+        assert_eq!(delta2.blacklist.added_apps, vec!["com.example.x"]);
+        disk.apply_blacklist_delta(&delta2.blacklist).unwrap();
+        assert_eq!(
+            form.apply_save_done(seq2, Ok(disk.clone())),
+            SaveDoneOutcome::Idle
+        );
+        assert_eq!(disk.custom_blacklist, vec!["com.example.x"]);
+    }
+
+    #[test]
+    fn save_queue_handles_already_in_flight_failed_save_validation_error_and_reload() {
+        let mut form = SettingsFormState::from_load_result(Ok(RecorderConfig::default()));
+        assert_eq!(
+            form.request_save(Locale::En).unwrap(),
+            SaveRequest::NothingToSave
+        );
+
+        form.edit_chunk_secs("45".to_owned());
+        let SaveRequest::Dispatch { seq: seq1, .. } = form.request_save(Locale::En).unwrap()
+        else {
+            panic!("expected dispatch");
+        };
+        assert_eq!(
+            form.request_save(Locale::En).unwrap(),
+            SaveRequest::AlreadyInFlight
+        );
+
+        form.edit_preroll_secs("15".to_owned());
+        assert_eq!(form.request_save(Locale::En).unwrap(), SaveRequest::Queued);
+        assert!(form.discard_failed_save(seq1));
+        assert!(!form.discard_failed_save(seq1));
+        assert!(!form.is_save_in_flight());
+        assert!(!form.has_queued_save());
+        assert_eq!(form.draft.chunk_secs, "45");
+        assert_eq!(form.draft.preroll_secs, "15");
+
+        let SaveRequest::Dispatch { seq: seq2, .. } = form.request_save(Locale::En).unwrap()
+        else {
+            panic!("expected dispatch");
+        };
+        form.edit_preroll_secs("20".to_owned());
+        assert_eq!(form.request_save(Locale::En).unwrap(), SaveRequest::Queued);
+        form.edit_chunk_secs("0".to_owned());
+        let disk_after_seq2 = RecorderConfig {
+            chunk_secs: 45,
+            preroll_secs: 15,
+            ..RecorderConfig::default()
+        };
+        let outcome = form.apply_save_done(seq2, Ok(disk_after_seq2));
+        assert!(
+            matches!(
+                outcome,
+                SaveDoneOutcome::QueuedValidationFailed {
+                    has_field_errors: true,
+                    ..
+                }
+            ),
+            "unexpected outcome: {outcome:?}"
+        );
+        assert!(!form.is_save_in_flight());
+        assert_eq!(form.baseline.chunk_secs, 45);
+        assert_eq!(form.draft.chunk_secs, "0");
+
+        form.edit_chunk_secs("50".to_owned());
+        let SaveRequest::Dispatch { seq: seq3, .. } = form.request_save(Locale::En).unwrap()
+        else {
+            panic!("expected dispatch");
+        };
+        form.edit_preroll_secs("25".to_owned());
+        assert_eq!(form.request_save(Locale::En).unwrap(), SaveRequest::Queued);
+        form.reload_from_disk(Ok(RecorderConfig {
+            chunk_secs: 45,
+            preroll_secs: 15,
+            ..RecorderConfig::default()
+        }));
+        assert!(form.is_save_in_flight());
+        assert!(!form.has_queued_save());
+        assert_eq!(
+            form.apply_save_done(
+                seq3,
+                Ok(RecorderConfig {
+                    chunk_secs: 50,
+                    preroll_secs: 20,
+                    ..RecorderConfig::default()
+                })
+            ),
+            SaveDoneOutcome::Idle
+        );
+        assert!(!form.is_save_in_flight());
+        assert_eq!(form.draft.chunk_secs, "50");
+        assert_eq!(form.draft.preroll_secs, "20");
+    }
+
+    #[test]
+    fn committed_save_warning_refreshes_credential_fingerprint_and_formats_bilingual_warnings() {
+        use heard_recorder::runtime::{ConfigApplyWarning, ConfigApplyWarningKind};
+
+        let warnings = vec![
+            ConfigApplyWarning {
+                kind: ConfigApplyWarningKind::StandbyPreRollStartFailed,
+                detail: "microphone permission denied".to_owned(),
+            },
+            ConfigApplyWarning {
+                kind: ConfigApplyWarningKind::UploaderReconfigureFailed,
+                detail: "background uploader thread is not running".to_owned(),
+            },
+        ];
+        let en = Locale::En.fmt_save_committed_with_warnings(&warnings);
+        assert!(en.contains("Settings saved, with a warning:"), "{en}");
+        assert!(en.contains("standby pre-roll could not start"), "{en}");
+        assert!(en.contains("background uploader could not reload"), "{en}");
+
+        let zh = Locale::ZhCn.fmt_save_committed_with_warnings(&warnings);
+        assert!(zh.contains("设置已保存，但有运行期提示："), "{zh}");
+        assert!(zh.contains("待命预录暂未启动"), "{zh}");
+        assert!(zh.contains("后台上传器重载失败"), "{zh}");
+
+        let auto_zh = Locale::ZhCn.fmt_auto_detect_committed_with_warnings(true, &warnings[..1]);
+        assert!(auto_zh.contains("已开启自动录音"), "{auto_zh}");
+        assert!(auto_zh.contains("待命预录暂未启动"), "{auto_zh}");
+
+        let initial = RecorderConfig {
+            server_url: Some("http://127.0.0.1:19001".to_owned()),
+            auth_token: Some("tok-1".to_owned()),
+            ..RecorderConfig::default()
+        };
+        let mut form = SettingsFormState::from_load_result(Ok(initial));
+        form.edit_server_url("http://127.0.0.1:19002".to_owned());
+        form.edit_auth_token_input("tok-2".to_owned());
+        let SaveRequest::Dispatch {
+            seq: seq1,
+            delta: delta1,
+        } = form.request_save(Locale::En).unwrap()
+        else {
+            panic!("expected dispatch");
+        };
+
+        let disk_after_warned_commit = RecorderConfig {
+            server_url: Some("http://127.0.0.1:19002".to_owned()),
+            auth_token: Some("tok-2".to_owned()),
+            ..RecorderConfig::default()
+        };
+        assert_eq!(
+            form.apply_save_done(seq1, Ok(disk_after_warned_commit.clone())),
+            SaveDoneOutcome::Idle
+        );
+
+        form.edit_server_url("http://127.0.0.1:19003".to_owned());
+        form.edit_auth_token_input("tok-3".to_owned());
+        let SaveRequest::Dispatch { delta: delta2, .. } = form.request_save(Locale::En).unwrap()
+        else {
+            panic!("expected dispatch");
+        };
+        assert_ne!(
+            delta1.expected_credential_fingerprint,
+            delta2.expected_credential_fingerprint
+        );
+        assert_eq!(
+            delta2.expected_credential_fingerprint.as_deref(),
+            Some(
+                heard_recorder::cli::credential_fingerprint(&disk_after_warned_commit).as_str()
+            )
         );
     }
 }

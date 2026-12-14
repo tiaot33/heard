@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use heard_recorder::meta::write_atomic_file_with_mode;
+use heard_recorder::runtime::{ConfigApplyWarning, ConfigApplyWarningKind};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor},
@@ -376,6 +377,7 @@ pub struct Strings {
     pub btn_revert: &'static str,
     pub btn_save_settings: &'static str,
     pub feedback_saving_settings: &'static str,
+    pub feedback_save_queued: &'static str,
     pub feedback_reloaded_from_disk: &'static str,
     pub feedback_recording_stopped: &'static str,
     pub feedback_auto_detect_enabled: &'static str,
@@ -594,6 +596,7 @@ const EN: Strings = Strings {
     btn_revert: "Discard Changes",
     btn_save_settings: "Save Settings",
     feedback_saving_settings: "Saving settings...",
+    feedback_save_queued: "Saving current changes first; your latest edits will save right after.",
     feedback_reloaded_from_disk: "Changes discarded",
     feedback_recording_stopped: "Recording stopped. It uploads once it's finalized.",
     feedback_auto_detect_enabled: "Automatic recording is on",
@@ -811,6 +814,7 @@ const ZH_CN: Strings = Strings {
     btn_revert: "放弃更改",
     btn_save_settings: "保存设置",
     feedback_saving_settings: "正在保存设置…",
+    feedback_save_queued: "正在保存上一次修改，新改动已排队，稍后自动保存。",
     feedback_reloaded_from_disk: "已放弃未保存的更改",
     feedback_recording_stopped: "录音已停止，整理好后会自动上传。",
     feedback_auto_detect_enabled: "已开启自动录音",
@@ -1269,6 +1273,64 @@ impl Locale {
         match self {
             Self::En => format!("Save failed: {err}"),
             Self::ZhCn => format!("保存失败：{err}"),
+        }
+    }
+
+    pub fn fmt_config_apply_warning(self, warning: &ConfigApplyWarning) -> String {
+        let detail = self.localize_runtime_error(&warning.detail);
+        match (self, warning.kind) {
+            (Self::En, ConfigApplyWarningKind::StandbyPreRollStartFailed) => {
+                format!("standby pre-roll could not start ({detail})")
+            }
+            (Self::En, ConfigApplyWarningKind::StandbyPreRollRestartFailed) => {
+                format!("standby pre-roll could not restart ({detail})")
+            }
+            (Self::En, ConfigApplyWarningKind::UploaderReconfigureFailed) => {
+                format!("background uploader could not reload ({detail})")
+            }
+            (Self::ZhCn, ConfigApplyWarningKind::StandbyPreRollStartFailed) => {
+                format!("待命预录暂未启动（{detail}）")
+            }
+            (Self::ZhCn, ConfigApplyWarningKind::StandbyPreRollRestartFailed) => {
+                format!("待命预录重启失败（{detail}）")
+            }
+            (Self::ZhCn, ConfigApplyWarningKind::UploaderReconfigureFailed) => {
+                format!("后台上传器重载失败（{detail}）")
+            }
+        }
+    }
+
+    fn fmt_config_apply_warnings(self, warnings: &[ConfigApplyWarning]) -> String {
+        let sep = match self {
+            Self::En => "; ",
+            Self::ZhCn => "；",
+        };
+        warnings
+            .iter()
+            .map(|w| self.fmt_config_apply_warning(w))
+            .collect::<Vec<_>>()
+            .join(sep)
+    }
+
+    pub fn fmt_save_committed_with_warnings(self, warnings: &[ConfigApplyWarning]) -> String {
+        let joined = self.fmt_config_apply_warnings(warnings);
+        match self {
+            Self::En => format!("Settings saved, with a warning: {joined}"),
+            Self::ZhCn => format!("设置已保存，但有运行期提示：{joined}"),
+        }
+    }
+
+    pub fn fmt_auto_detect_committed_with_warnings(
+        self,
+        enabled: bool,
+        warnings: &[ConfigApplyWarning],
+    ) -> String {
+        let joined = self.fmt_config_apply_warnings(warnings);
+        match (self, enabled) {
+            (Self::En, true) => format!("Automatic recording is on, with a warning: {joined}"),
+            (Self::En, false) => format!("Automatic recording is off, with a warning: {joined}"),
+            (Self::ZhCn, true) => format!("已开启自动录音，但有运行期提示：{joined}"),
+            (Self::ZhCn, false) => format!("已关闭自动录音，但有运行期提示：{joined}"),
         }
     }
 

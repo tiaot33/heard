@@ -4,7 +4,8 @@ use heard_desktop::i18n::{DesktopPrefs, LanguagePreference, Locale};
 use heard_desktop::model::{
     AppRuleMembership, ConnectionTestState, ConnectionTestTone, DEFAULT_END_GRACE_PLACEHOLDER,
     DEFAULT_WHITELIST_HOLD_PLACEHOLDER, OnboardingChecklistState, ProbeContext, QuickStartDraft,
-    SettingsDraft, SettingsFormState, StatusTone, TokenEditAction, TrayPresentation,
+    SaveDoneOutcome, SaveRequest, SettingsDraft, SettingsFormState, StatusTone, TokenEditAction,
+    TrayPresentation,
     active_audio_app_rule_membership, app_rule_membership, blocked_meeting_app_names,
     count_matching_installed_apps, effective_server_url_for_ui, exclusion_added_feedback,
     filter_active_audio_apps, filter_builtin_blacklist_entries, filter_builtin_meeting_apps,
@@ -17,12 +18,12 @@ use heard_desktop::platform::{
     open_directory, open_http_url, open_system_settings, request_microphone_access,
 };
 use heard_desktop::tray::{TrayActions, mount_tray};
-use heard_recorder::cli::{AudioCodec, RecorderConfig};
+use heard_recorder::cli::{AudioCodec, RecorderConfig, SettingsSaveDelta};
 use heard_recorder::current_rss_mb;
 use heard_recorder::meta::default_data_dir;
 use heard_recorder::runtime::{
-    ActiveAudioAppSnapshot, PlatformAlertKind, RecorderRuntime, RecorderRuntimeHandle,
-    RuntimeStartupArgs, RuntimeStatusSnapshot, install_termination_handler,
+    ActiveAudioAppSnapshot, ConfigApplyWarning, PlatformAlertKind, RecorderRuntime,
+    RecorderRuntimeHandle, RuntimeStartupArgs, RuntimeStatusSnapshot, install_termination_handler,
 };
 use heard_recorder::uploader::{ServerConnectionReport, probe_server_connection};
 use nsh_base::{button, switch, theme};
@@ -122,6 +123,42 @@ impl FeedbackSource {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeedbackTone {
+    Normal,
+    Warning,
+    Error,
+}
+
+impl FeedbackTone {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+
+    fn from_json(json_val: &serde_json::Value) -> Self {
+        match json_val.get("tone").and_then(|v| v.as_str()) {
+            Some("error") => Self::Error,
+            Some("warning") => Self::Warning,
+            Some("normal") => Self::Normal,
+            _ => {
+                if json_val
+                    .get("is_error")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    Self::Error
+                } else {
+                    Self::Normal
+                }
+            }
+        }
+    }
+}
+
 fn emit_feedback(
     host: &HostChannel,
     is_error: bool,
@@ -138,8 +175,24 @@ fn emit_feedback_with_source(
     source: FeedbackSource,
     message: impl Into<String>,
 ) {
+    let tone = if is_error {
+        FeedbackTone::Error
+    } else {
+        FeedbackTone::Normal
+    };
+    emit_feedback_with_tone(host, tone, from_tray, source, message);
+}
+
+fn emit_feedback_with_tone(
+    host: &HostChannel,
+    tone: FeedbackTone,
+    from_tray: bool,
+    source: FeedbackSource,
+    message: impl Into<String>,
+) {
     let payload = serde_json::json!({
-        "is_error": is_error,
+        "is_error": tone == FeedbackTone::Error,
+        "tone": tone.as_str(),
         "from_tray": from_tray,
         "source": source.as_str(),
         "message": message.into(),
@@ -169,18 +222,86 @@ fn feedback_superseded_by_state(source: FeedbackSource, next_state: &str) -> boo
     }
 }
 
-fn emit_save_done(host: &HostChannel, save_seq: u64) {
-    let payload = serde_json::json!({ "save_seq": save_seq });
+fn emit_save_done(host: &HostChannel, save_seq: u64, warnings: &[ConfigApplyWarning]) {
+    let payload = serde_json::json!({
+        "save_seq": save_seq,
+        "warnings": warnings,
+    });
     if let Ok(json_val) = serde_json::from_value::<JsonValue>(payload) {
         let _ = host.send("save_done", json_val);
     }
 }
 
-fn emit_save_failed(host: &HostChannel, save_seq: u64) {
-    let payload = serde_json::json!({ "save_seq": save_seq });
+fn emit_save_failed(host: &HostChannel, save_seq: u64, error: String) {
+    let payload = serde_json::json!({
+        "save_seq": save_seq,
+        "error": error,
+    });
     if let Ok(json_val) = serde_json::from_value::<JsonValue>(payload) {
         let _ = host.send("save_failed", json_val);
     }
+}
+
+fn spawn_settings_save(
+    runtime: RecorderRuntimeHandle,
+    host: HostChannel,
+    save_seq: u64,
+    delta: SettingsSaveDelta,
+    locale: Locale,
+) {
+    let _ = thread::spawn(move || match runtime.apply_settings_delta(delta) {
+        Ok(outcome) => {
+            emit_save_done(&host, save_seq, &outcome.warnings);
+        }
+        Err(err) => {
+            emit_save_failed(
+                &host,
+                save_seq,
+                locale.fmt_save_failed(&locale.localize_runtime_error(&format!("{err:#}"))),
+            );
+        }
+    });
+}
+
+fn spawn_set_auto_detect(
+    runtime: RecorderRuntimeHandle,
+    host: HostChannel,
+    next: bool,
+    from_tray: bool,
+    locale: Locale,
+) {
+    let _ = thread::spawn(move || match runtime.set_auto_detect(next) {
+        Ok(outcome) => {
+            let effective = outcome.snapshot.auto_detect;
+            emit_sync_auto_detect(&host, effective);
+            if outcome.has_warnings() {
+                emit_feedback_with_tone(
+                    &host,
+                    FeedbackTone::Warning,
+                    from_tray,
+                    FeedbackSource::Other,
+                    locale.fmt_auto_detect_committed_with_warnings(effective, &outcome.warnings),
+                );
+            } else {
+                emit_feedback(
+                    &host,
+                    false,
+                    from_tray,
+                    if effective {
+                        locale.t().feedback_auto_detect_enabled
+                    } else {
+                        locale.t().feedback_auto_detect_disabled
+                    },
+                );
+            }
+        }
+        Err(err) => emit_feedback(
+            &host,
+            true,
+            from_tray,
+            locale.fmt_toggle_auto_detect_failed(&format!("{err:#}")),
+        ),
+    });
 }
 
 fn emit_sync_auto_detect(host: &HostChannel, enabled: bool) {
@@ -723,17 +844,28 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     let settings_quick_draft_sig = signal(QuickStartDraft::default());
 
     let feedback_msg = signal(None::<String>);
-    let feedback_is_error = signal(false);
+    let feedback_tone = signal(FeedbackTone::Normal);
     let feedback_source = signal(FeedbackSource::Other);
     let last_tray_error = signal(None::<String>);
     let last_tray_error_source = signal(FeedbackSource::Other);
-    let save_in_flight = signal(false);
 
+    let set_feedback_tone =
+        move |tone: FeedbackTone, source: FeedbackSource, msg: Option<String>| {
+            feedback_source.set(source);
+            feedback_tone.set(tone);
+            feedback_msg.set(msg);
+        };
     let set_feedback_with_source =
         move |is_err: bool, source: FeedbackSource, msg: Option<String>| {
-            feedback_source.set(source);
-            feedback_is_error.set(is_err);
-            feedback_msg.set(msg);
+            set_feedback_tone(
+                if is_err {
+                    FeedbackTone::Error
+                } else {
+                    FeedbackTone::Normal
+                },
+                source,
+                msg,
+            );
         };
     let set_feedback = move |is_err: bool, from_conn_test: bool, msg: Option<String>| {
         set_feedback_with_source(
@@ -845,7 +977,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             } else {
                 reconcile_conn_test_context();
             }
-            if !feedback_is_error.get_untracked() {
+            if feedback_tone.get_untracked() == FeedbackTone::Normal {
                 set_feedback(false, false, None);
             }
             window_mounted.set(true);
@@ -929,7 +1061,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     last_tray_error.set(None);
                     last_tray_error_source.set(FeedbackSource::Other);
                 }
-                if feedback_is_error.get_untracked()
+                if feedback_tone.get_untracked() == FeedbackTone::Error
                     && feedback_superseded_by_state(feedback_source.get_untracked(), &next_state)
                 {
                     set_feedback(false, false, None);
@@ -942,7 +1074,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         let has_field_errors =
             form_sig.get().draft.field_errors(locale_sig.get()).count() > 0;
         if !has_field_errors
-            && feedback_is_error.get_untracked()
+            && feedback_tone.get_untracked() == FeedbackTone::Error
             && feedback_source.get_untracked() == FeedbackSource::Validation
         {
             set_feedback(false, false, None);
@@ -977,10 +1109,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
 
     on_host_event("ui_feedback", move |val| {
         if let Ok(json_val) = serde_json::to_value(val) {
-            let is_err = json_val
-                .get("is_error")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let tone = FeedbackTone::from_json(&json_val);
             let from_tray = json_val
                 .get("from_tray")
                 .and_then(|v| v.as_bool())
@@ -991,8 +1120,8 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 .map(FeedbackSource::from_str)
                 .unwrap_or(FeedbackSource::Other);
             if let Some(msg) = json_val.get("message").and_then(|v| v.as_str()) {
-                set_feedback_with_source(is_err, source, Some(msg.to_owned()));
-                if is_err && from_tray {
+                set_feedback_tone(tone, source, Some(msg.to_owned()));
+                if tone == FeedbackTone::Error && from_tray {
                     last_tray_error_source.set(source);
                     last_tray_error.set(Some(msg.to_owned()));
                     drop(show_notification(Notification::new(
@@ -1000,7 +1129,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         locale_sig.get_untracked().t().notification_tray_error_title,
                         msg,
                     )));
-                } else if !is_err && from_tray {
+                } else if tone != FeedbackTone::Error && from_tray {
                     last_tray_error.set(None);
                     last_tray_error_source.set(FeedbackSource::Other);
                 }
@@ -1019,25 +1148,100 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     {
         let g_sd = Arc::clone(&g);
         on_host_event("save_done", move |val| {
-            save_in_flight.set(false);
-            let save_seq = serde_json::to_value(val)
-                .ok()
-                .and_then(|v| v.get("save_seq").and_then(|r| r.as_u64()));
-            if let Some(seq) = save_seq {
-                let res = RecorderConfig::load(&g_sd.data_dir);
-                form_sig.update(|f| f.apply_save_done(seq, res));
-                reconcile_conn_test_context();
+            let Ok(json_val) = serde_json::to_value(val) else {
+                return;
+            };
+            let Some(seq) = json_val.get("save_seq").and_then(|r| r.as_u64()) else {
+                return;
+            };
+            let warnings: Vec<ConfigApplyWarning> = json_val
+                .get("warnings")
+                .cloned()
+                .and_then(|w| serde_json::from_value(w).ok())
+                .unwrap_or_default();
+            let res = RecorderConfig::load(&g_sd.data_dir);
+            let mut outcome = SaveDoneOutcome::Ignored;
+            form_sig.update(|f| {
+                outcome = f.apply_save_done(seq, res);
+            });
+            reconcile_conn_test_context();
+            match outcome {
+                SaveDoneOutcome::Ignored => {}
+                SaveDoneOutcome::Idle => {
+                    let locale = locale_sig.get_untracked();
+                    if warnings.is_empty() {
+                        set_feedback(
+                            false,
+                            false,
+                            Some(locale.t().feedback_settings_saved.to_owned()),
+                        );
+                    } else {
+                        set_feedback_tone(
+                            FeedbackTone::Warning,
+                            FeedbackSource::Other,
+                            Some(locale.fmt_save_committed_with_warnings(&warnings)),
+                        );
+                    }
+                }
+                SaveDoneOutcome::DispatchNext {
+                    seq: next_seq,
+                    delta: next_delta,
+                    locale: next_locale,
+                } => {
+                    if next_delta.touches_credentials() {
+                        invalidate_conn_test();
+                    }
+                    set_feedback(
+                        false,
+                        false,
+                        Some(next_locale.t().feedback_saving_settings.to_owned()),
+                    );
+                    spawn_settings_save(
+                        g_sd.runtime.clone(),
+                        g_sd.host.clone(),
+                        next_seq,
+                        next_delta,
+                        next_locale,
+                    );
+                }
+                SaveDoneOutcome::QueuedValidationFailed {
+                    error,
+                    has_field_errors,
+                } => {
+                    if has_field_errors {
+                        advanced_open.set(true);
+                    }
+                    set_feedback_with_source(
+                        true,
+                        if has_field_errors {
+                            FeedbackSource::Validation
+                        } else {
+                            FeedbackSource::Other
+                        },
+                        Some(error),
+                    );
+                }
             }
         });
     }
 
     on_host_event("save_failed", move |val| {
-        save_in_flight.set(false);
-        let save_seq = serde_json::to_value(val)
-            .ok()
-            .and_then(|v| v.get("save_seq").and_then(|r| r.as_u64()));
-        if let Some(seq) = save_seq {
-            form_sig.update(|f| f.discard_failed_save(seq));
+        let Ok(json_val) = serde_json::to_value(val) else {
+            return;
+        };
+        let Some(seq) = json_val.get("save_seq").and_then(|r| r.as_u64()) else {
+            return;
+        };
+        let err_msg = json_val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let mut discarded = false;
+        form_sig.update(|f| {
+            discarded = f.discard_failed_save(seq);
+        });
+        if discarded && let Some(msg) = err_msg {
+            set_feedback(true, false, Some(msg));
         }
     });
 
@@ -1202,32 +1406,13 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     open_quick_start();
                 }),
                 on_toggle_auto_detect: Box::new(move |next| {
-                    let runtime = g_ad.runtime.clone();
-                    let host = g_ad.host.clone();
-                    let locale = locale_sig.get_untracked();
-                    let _ = thread::spawn(move || match runtime.set_auto_detect(next) {
-                        Ok(_) => {
-                            emit_sync_auto_detect(&host, next);
-                            emit_feedback(
-                                &host,
-                                false,
-                                true,
-                                if next {
-                                    locale.t().feedback_auto_detect_enabled
-                                } else {
-                                    locale.t().feedback_auto_detect_disabled
-                                },
-                            );
-                        }
-                        Err(err) => {
-                            emit_feedback(
-                                &host,
-                                true,
-                                true,
-                                locale.fmt_toggle_auto_detect_failed(&format!("{err:#}")),
-                            );
-                        }
-                    });
+                    spawn_set_auto_detect(
+                        g_ad.runtime.clone(),
+                        g_ad.host.clone(),
+                        next,
+                        true,
+                        locale_sig.get_untracked(),
+                    );
                 }),
                 on_flush_outbox: Box::new(move || {
                     let status = status_sig.get_untracked();
@@ -1621,30 +1806,13 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         let set_auto_detect_now = {
                             let g_ad = Arc::clone(&g_settings);
                             move |next: bool| {
-                                let runtime = g_ad.runtime.clone();
-                                let host = g_ad.host.clone();
-                                let locale = locale_sig.get_untracked();
-                                let _ = thread::spawn(move || match runtime.set_auto_detect(next) {
-                                    Ok(_) => {
-                                        emit_sync_auto_detect(&host, next);
-                                        emit_feedback(
-                                            &host,
-                                            false,
-                                            false,
-                                            if next {
-                                                locale.t().feedback_auto_detect_enabled
-                                            } else {
-                                                locale.t().feedback_auto_detect_disabled
-                                            },
-                                        );
-                                    }
-                                    Err(err) => emit_feedback(
-                                        &host,
-                                        true,
-                                        false,
-                                        locale.fmt_toggle_auto_detect_failed(&format!("{err:#}")),
-                                    ),
-                                });
+                                spawn_set_auto_detect(
+                                    g_ad.runtime.clone(),
+                                    g_ad.host.clone(),
+                                    next,
+                                    false,
+                                    locale_sig.get_untracked(),
+                                );
                             }
                         };
                         let set_auto_setup = set_auto_detect_now.clone();
@@ -1701,25 +1869,38 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         let request_mic_perm = request_mic.clone();
 
                         let do_save = move || {
-                            if save_in_flight.get_untracked() {
-                                return;
-                            }
                             let locale = locale_sig.get_untracked();
                             revert_confirm.set(false);
-                            if !form_sig.with_untracked(SettingsFormState::is_dirty) {
-                                set_feedback(
-                                    false,
-                                    false,
-                                    Some(locale.t().nothing_to_save.to_owned()),
-                                );
-                                return;
-                            }
-                            let mut begin_res = Err(String::new());
+                            let mut request_res = Ok(SaveRequest::NothingToSave);
                             form_sig.update(|f| {
-                                begin_res = f.begin_save(locale);
+                                request_res = f.request_save(locale);
                             });
-                            let (save_seq, delta) = match begin_res {
-                                Ok(pair) => pair,
+                            let (save_seq, delta) = match request_res {
+                                Ok(SaveRequest::Dispatch { seq, delta }) => (seq, delta),
+                                Ok(SaveRequest::NothingToSave) => {
+                                    set_feedback(
+                                        false,
+                                        false,
+                                        Some(locale.t().nothing_to_save.to_owned()),
+                                    );
+                                    return;
+                                }
+                                Ok(SaveRequest::AlreadyInFlight) => {
+                                    set_feedback(
+                                        false,
+                                        false,
+                                        Some(locale.t().feedback_saving_settings.to_owned()),
+                                    );
+                                    return;
+                                }
+                                Ok(SaveRequest::Queued) => {
+                                    set_feedback(
+                                        false,
+                                        false,
+                                        Some(locale.t().feedback_save_queued.to_owned()),
+                                    );
+                                    return;
+                                }
                                 Err(err_msg) => {
                                     let has_field_errors = form_sig
                                         .with_untracked(|f| f.draft.field_errors(locale).count())
@@ -1743,38 +1924,18 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             if delta.touches_credentials() {
                                 invalidate_conn_test();
                             }
-                            let runtime = g_save.runtime.clone();
-                            let host = g_save.host.clone();
-                            save_in_flight.set(true);
                             set_feedback(
                                 false,
                                 false,
                                 Some(locale.t().feedback_saving_settings.to_owned()),
                             );
-                            let _ = thread::spawn(move || {
-                                match runtime.apply_settings_delta(delta) {
-                                    Ok(_) => {
-                                        emit_save_done(&host, save_seq);
-                                        emit_feedback(
-                                            &host,
-                                            false,
-                                            false,
-                                            locale.t().feedback_settings_saved,
-                                        );
-                                    }
-                                    Err(err) => {
-                                        emit_save_failed(&host, save_seq);
-                                        emit_feedback(
-                                            &host,
-                                            true,
-                                            false,
-                                            locale.fmt_save_failed(
-                                                &locale.localize_runtime_error(&format!("{err:#}")),
-                                            ),
-                                        );
-                                    }
-                                }
-                            });
+                            spawn_settings_save(
+                                g_save.runtime.clone(),
+                                g_save.host.clone(),
+                                save_seq,
+                                delta,
+                                locale,
+                            );
                         };
 
                         view()
@@ -4716,22 +4877,24 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 return locale.t().confirm_discard.to_owned();
                             }
                             let dirty = form_sig.get().is_dirty();
+                            let tone = feedback_tone.get();
                             match feedback_msg.get() {
-                                Some(msg) if feedback_is_error.get() || !dirty => msg,
+                                Some(msg) if tone != FeedbackTone::Normal || !dirty => msg,
                                 Some(msg) => format!("{} · {msg}", locale.t().unsaved_changes),
                                 None if dirty => locale.t().unsaved_changes.to_owned(),
                                 None => locale.t().feedback_ready.to_owned(),
                             }
                         })
                         .text_size(px(12.0))
-                        .text_color(move || {
-                            if feedback_is_error.get() {
-                                theme().destructive
-                            } else if revert_confirm.get() || form_sig.get().is_dirty() {
+                        .text_color(move || match feedback_tone.get() {
+                            FeedbackTone::Error => theme().destructive,
+                            FeedbackTone::Warning => rgb(0xd97706).into(),
+                            FeedbackTone::Normal
+                                if revert_confirm.get() || form_sig.get().is_dirty() =>
+                            {
                                 rgb(0xd97706).into()
-                            } else {
-                                theme().muted_foreground
                             }
+                            FeedbackTone::Normal => theme().muted_foreground,
                         }),
                     ),
                 )
@@ -4793,7 +4956,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 .rounded(px(6.0))
                                 .bg(move || theme().primary)
                                 .opacity(move || {
-                                    if form_sig.get().is_dirty() && !save_in_flight.get() {
+                                    if form_sig.get().can_save() {
                                         1.0_f32
                                     } else {
                                         0.45
