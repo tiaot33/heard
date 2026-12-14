@@ -1031,15 +1031,36 @@ body {
   font-size: 13px;
 }
 
-.noise-fold-bar {
+.fold-toggles {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.fold-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   padding: 4px 10px;
   border-radius: 999px;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
   font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.fold-toggle-label input[type="checkbox"] {
+  margin: 0;
+  cursor: pointer;
+}
+
+.fold-count-badge {
+  padding: 0 6px;
+  font-size: 11px;
+  line-height: 1.5;
 }
 
 .session-date-header {
@@ -1069,9 +1090,55 @@ body {
   justify-content: flex-end;
 }
 
-.session-item-noise {
+.session-item-noise,
+.session-item-duplicate {
   opacity: 0.78;
   border-style: dashed;
+}
+
+.badge-duplicate {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.duplicate-banner {
+  margin: 10px 0 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #e7c97a;
+  background: var(--warn-bg);
+  color: var(--warn);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.duplicate-sessions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.duplicate-session-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+
+.duplicate-session-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
 }
 
 .badge-kind-meeting {

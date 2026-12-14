@@ -31,17 +31,18 @@ type slabKey struct {
 }
 
 type cachedSession struct {
-	id           string
-	title        string
-	kind         string
-	startedAt    string
-	endedAt      string
-	startNano    int64
-	endNano      int64
-	sourceType   string
-	sourceApp    string
-	displayNames map[string]string
-	selfLabels   map[string]bool
+	id                   string
+	title                string
+	kind                 string
+	duplicateOfSessionID string
+	startedAt            string
+	endedAt              string
+	startNano            int64
+	endNano              int64
+	sourceType           string
+	sourceApp            string
+	displayNames         map[string]string
+	selfLabels           map[string]bool
 }
 
 func (cs *cachedSession) isSelfLabel(label string) bool {
@@ -281,7 +282,7 @@ func remapChunkSessions(prev *indexSnapshot, newSessions []cachedSession, newByI
 
 func loadSessionMeta(ctx context.Context, q queryRower) ([]cachedSession, map[string]uint32, error) {
 	rows, err := q.QueryContext(ctx, `
-		SELECT id, title, kind, started_at, ended_at, source_type, source_app
+		SELECT id, title, kind, duplicate_of_session_id, started_at, ended_at, source_type, source_app
 		FROM sessions
 		ORDER BY id ASC
 	`)
@@ -294,7 +295,7 @@ func loadSessionMeta(ctx context.Context, q queryRower) ([]cachedSession, map[st
 	byID := make(map[string]uint32)
 	for rows.Next() {
 		var cs cachedSession
-		if err := rows.Scan(&cs.id, &cs.title, &cs.kind, &cs.startedAt, &cs.endedAt, &cs.sourceType, &cs.sourceApp); err != nil {
+		if err := rows.Scan(&cs.id, &cs.title, &cs.kind, &cs.duplicateOfSessionID, &cs.startedAt, &cs.endedAt, &cs.sourceType, &cs.sourceApp); err != nil {
 			return nil, nil, fmt.Errorf("scan session meta: %w", err)
 		}
 		if st, ok := parseRFC3339Nano(cs.startedAt); ok {
@@ -536,6 +537,13 @@ func (snap *indexSnapshot) search(qNorm []float32, f compiledFilter, topK int) [
 				continue
 			}
 		} else if !f.includeNoise && cs.kind == db.SessionKindMediaOrNoise {
+			continue
+		}
+		if f.onlyDuplicates {
+			if cs.duplicateOfSessionID == "" {
+				continue
+			}
+		} else if !f.includeDuplicates && cs.duplicateOfSessionID != "" {
 			continue
 		}
 		sessionAllowed[i] = true

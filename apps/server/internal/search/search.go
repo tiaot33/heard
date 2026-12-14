@@ -34,52 +34,57 @@ func (e *ValidationError) Error() string {
 }
 
 type Query struct {
-	Query        string
-	From         string
-	To           string
-	HalfOpen     bool
-	SourceType   string
-	SourceApp    string
-	Speaker      string
-	Kind         string
-	IncludeNoise bool
-	Limit        int
+	Query             string
+	From              string
+	To                string
+	HalfOpen          bool
+	SourceType        string
+	SourceApp         string
+	Speaker           string
+	Kind              string
+	IncludeNoise      bool
+	IncludeDuplicates bool
+	OnlyDuplicates    bool
+	Limit             int
 }
 
 type Hit struct {
-	SessionID    string  `json:"session_id"`
-	Title        string  `json:"title"`
-	Kind         string  `json:"kind,omitempty"`
-	StartedAt    string  `json:"started_at"`
-	SourceType   string  `json:"source_type"`
-	SourceApp    string  `json:"source_app"`
-	StartMs      int64   `json:"start_ms"`
-	EndMs        int64   `json:"end_ms"`
-	StartAt      string  `json:"start_at,omitempty"`
-	EndAt        string  `json:"end_at,omitempty"`
-	SegmentSeq   *int    `json:"segment_seq,omitempty"`
-	Speaker      string  `json:"speaker"`
-	SpeakerLabel string  `json:"speaker_label"`
-	Snippet      string  `json:"snippet"`
-	Score        float64 `json:"score"`
-	MatchType    string  `json:"match_type"`
+	SessionID            string  `json:"session_id"`
+	Title                string  `json:"title"`
+	Kind                 string  `json:"kind,omitempty"`
+	DuplicateOfSessionID string  `json:"duplicate_of_session_id,omitempty"`
+	StartedAt            string  `json:"started_at"`
+	SourceType           string  `json:"source_type"`
+	SourceApp            string  `json:"source_app"`
+	StartMs              int64   `json:"start_ms"`
+	EndMs                int64   `json:"end_ms"`
+	StartAt              string  `json:"start_at,omitempty"`
+	EndAt                string  `json:"end_at,omitempty"`
+	SegmentSeq           *int    `json:"segment_seq,omitempty"`
+	Speaker              string  `json:"speaker"`
+	SpeakerLabel         string  `json:"speaker_label"`
+	Snippet              string  `json:"snippet"`
+	Score                float64 `json:"score"`
+	MatchType            string  `json:"match_type"`
 }
 
 type compiledFilter struct {
-	hasFrom      bool
-	fromSec      int64
-	fromFrac     string
-	fromNano     int64
-	hasTo        bool
-	toSec        int64
-	toFrac       string
-	toNano       int64
-	halfOpen     bool
-	sourceType   string
-	sourceApp    string
-	speaker      string
-	kind         string
-	includeNoise bool
+	hasFrom           bool
+	fromSec           int64
+	fromFrac          string
+	fromNano          int64
+	hasTo             bool
+	toSec             int64
+	toFrac            string
+	toNano            int64
+	halfOpen          bool
+	sourceType        string
+	sourceApp         string
+	speaker           string
+	kind              string
+	includeNoise      bool
+	includeDuplicates bool
+	onlyDuplicates    bool
 }
 
 type Searcher struct {
@@ -185,6 +190,8 @@ func compileFilter(q Query) (compiledFilter, error) {
 		return compiledFilter{}, &ValidationError{Msg: fmt.Sprintf("invalid kind %q (expected meeting, conversation, voice_note, or media_or_noise)", q.Kind)}
 	}
 	f.includeNoise = q.IncludeNoise
+	f.includeDuplicates = q.IncludeDuplicates
+	f.onlyDuplicates = q.OnlyDuplicates
 	return f, nil
 }
 
@@ -215,7 +222,7 @@ func (s *Searcher) searchLexical(ctx context.Context, rawQuery string, f compile
 	if useFTS {
 		sqlBuf.WriteString(`
 			SELECT
-				ts.session_id, s.title, s.kind, s.started_at, s.source_type, s.source_app,
+				ts.session_id, s.title, s.kind, s.duplicate_of_session_id, s.started_at, s.source_type, s.source_app,
 				ts.seq, ts.start_ms, ts.end_ms, ts.speaker_label, COALESCE(ss.display_name, ''),
 				COALESCE(NULLIF(ts.corrected_text, ''), ts.text)
 			FROM transcript_segments_fts
@@ -229,7 +236,7 @@ func (s *Searcher) searchLexical(ctx context.Context, rawQuery string, f compile
 	} else {
 		sqlBuf.WriteString(`
 			SELECT
-				ts.session_id, s.title, s.kind, s.started_at, s.source_type, s.source_app,
+				ts.session_id, s.title, s.kind, s.duplicate_of_session_id, s.started_at, s.source_type, s.source_app,
 				ts.seq, ts.start_ms, ts.end_ms, ts.speaker_label, COALESCE(ss.display_name, ''),
 				COALESCE(NULLIF(ts.corrected_text, ''), ts.text)
 			FROM transcript_segments ts
@@ -268,7 +275,7 @@ func (s *Searcher) searchLexical(ctx context.Context, rawQuery string, f compile
 			displayName string
 		)
 		if err := rows.Scan(
-			&h.SessionID, &h.Title, &h.Kind, &h.StartedAt, &h.SourceType, &h.SourceApp,
+			&h.SessionID, &h.Title, &h.Kind, &h.DuplicateOfSessionID, &h.StartedAt, &h.SourceType, &h.SourceApp,
 			&segSeq, &h.StartMs, &h.EndMs, &h.SpeakerLabel, &displayName, &h.Snippet,
 		); err != nil {
 			return nil, fmt.Errorf("scan lexical search hit: %w", err)
@@ -340,10 +347,11 @@ func (s *Searcher) searchSemantic(ctx context.Context, rawQuery string, f compil
 		lbl := pickChunkSpeakerLabel(&c.session, det.speakerLabels, f.speaker)
 		pending = append(pending, pendingHit{
 			hit: Hit{
-				SessionID:    c.session.id,
-				Title:        c.session.title,
-				Kind:         c.session.kind,
-				StartedAt:    c.session.startedAt,
+				SessionID:            c.session.id,
+				Title:                c.session.title,
+				Kind:                 c.session.kind,
+				DuplicateOfSessionID: c.session.duplicateOfSessionID,
+				StartedAt:            c.session.startedAt,
 				SourceType:   c.session.sourceType,
 				SourceApp:    c.session.sourceApp,
 				StartMs:      det.startMs,
@@ -669,6 +677,11 @@ func appendSessionAndSpeakerWhere(sqlBuf *strings.Builder, args *[]any, f compil
 	} else if !f.includeNoise {
 		sqlBuf.WriteString(` AND s.kind != ?`)
 		*args = append(*args, db.SessionKindMediaOrNoise)
+	}
+	if f.onlyDuplicates {
+		sqlBuf.WriteString(` AND s.duplicate_of_session_id != ''`)
+	} else if !f.includeDuplicates {
+		sqlBuf.WriteString(` AND s.duplicate_of_session_id = ''`)
 	}
 	if f.speaker != "" {
 		switch f.speaker {

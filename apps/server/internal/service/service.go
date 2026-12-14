@@ -71,23 +71,25 @@ func New(store *db.Store, embedder provider.EmbeddingProvider) (*Service, error)
 }
 
 type SearchMemoriesInput struct {
-	Query        string `json:"query" jsonschema:"Search query text in Chinese or English"`
-	Date         string `json:"date,omitempty" jsonschema:"Optional calendar day filter (YYYY-MM-DD); cannot be combined with from/to"`
-	Timezone     string `json:"timezone,omitempty" jsonschema:"Optional IANA timezone (e.g. Asia/Shanghai) or ±HH:MM offset for date (defaults to UTC)"`
-	From         string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp filter"`
-	To           string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp filter"`
-	SourceType   string `json:"source_type,omitempty" jsonschema:"Optional source type filter (desktop_macos, desktop_windows, offline_bean, phone_memo, phone_call, manual_import)"`
-	SourceApp    string `json:"source_app,omitempty" jsonschema:"Optional app filter (tencent_meeting, feishu, dingtalk, wechat, zoom, teams, browser, unknown)"`
-	Speaker      string `json:"speaker,omitempty" jsonschema:"Optional speaker label or confirmed display name filter (supports '[我]' and '我')"`
-	Kind         string `json:"kind,omitempty" jsonschema:"Optional session kind filter (meeting, conversation, voice_note, media_or_noise)"`
-	IncludeNoise bool   `json:"include_noise,omitzero" jsonschema:"Include media_or_noise sessions when kind is omitted (excluded by default)"`
-	Limit        int    `json:"limit,omitzero" jsonschema:"Maximum results to return (default 10, max 100)"`
+	Query             string `json:"query" jsonschema:"Search query text in Chinese or English"`
+	Date              string `json:"date,omitempty" jsonschema:"Optional calendar day filter (YYYY-MM-DD); cannot be combined with from/to"`
+	Timezone          string `json:"timezone,omitempty" jsonschema:"Optional IANA timezone (e.g. Asia/Shanghai) or ±HH:MM offset for date (defaults to UTC)"`
+	From              string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp filter"`
+	To                string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp filter"`
+	SourceType        string `json:"source_type,omitempty" jsonschema:"Optional source type filter (desktop_macos, desktop_windows, offline_bean, phone_memo, phone_call, manual_import)"`
+	SourceApp         string `json:"source_app,omitempty" jsonschema:"Optional app filter (tencent_meeting, feishu, dingtalk, wechat, zoom, teams, browser, unknown)"`
+	Speaker           string `json:"speaker,omitempty" jsonschema:"Optional speaker label or confirmed display name filter (supports '[我]' and '我')"`
+	Kind              string `json:"kind,omitempty" jsonschema:"Optional session kind filter (meeting, conversation, voice_note, media_or_noise)"`
+	IncludeNoise      bool   `json:"include_noise,omitzero" jsonschema:"Include media_or_noise sessions when kind is omitted (excluded by default)"`
+	IncludeDuplicates bool   `json:"include_duplicates,omitzero" jsonschema:"Include folded duplicate sessions (excluded by default)"`
+	Limit             int    `json:"limit,omitzero" jsonschema:"Maximum results to return (default 10, max 100)"`
 }
 
 type SearchMemoriesOutput struct {
-	Results          []search.Hit `json:"results"`
-	Total            int          `json:"total"`
-	HiddenNoiseCount int          `json:"hidden_noise_count,omitzero"`
+	Results              []search.Hit `json:"results"`
+	Total                int          `json:"total"`
+	HiddenNoiseCount     int          `json:"hidden_noise_count,omitzero"`
+	HiddenDuplicateCount int          `json:"hidden_duplicate_count,omitzero"`
 }
 
 func (s *Service) SearchMemories(ctx context.Context, in SearchMemoriesInput) (SearchMemoriesOutput, error) {
@@ -112,16 +114,17 @@ func (s *Service) SearchMemories(ctx context.Context, in SearchMemoriesInput) (S
 	}
 
 	baseQuery := search.Query{
-		Query:        in.Query,
-		From:         from,
-		To:           to,
-		HalfOpen:     halfOpen,
-		SourceType:   in.SourceType,
-		SourceApp:    in.SourceApp,
-		Speaker:      in.Speaker,
-		Kind:         in.Kind,
-		IncludeNoise: in.IncludeNoise,
-		Limit:        in.Limit,
+		Query:             in.Query,
+		From:              from,
+		To:                to,
+		HalfOpen:          halfOpen,
+		SourceType:        in.SourceType,
+		SourceApp:         in.SourceApp,
+		Speaker:           in.Speaker,
+		Kind:              in.Kind,
+		IncludeNoise:      in.IncludeNoise,
+		IncludeDuplicates: in.IncludeDuplicates,
+		Limit:             in.Limit,
 	}
 	hits, err := s.searcher.Search(ctx, baseQuery)
 	if err != nil {
@@ -155,47 +158,72 @@ func (s *Service) SearchMemories(ctx context.Context, in SearchMemoriesInput) (S
 		}
 	}
 
+	hiddenDuplicateCount := 0
+	if !in.IncludeDuplicates {
+		var hasAnyDup bool
+		if err := s.store.Reader().QueryRowContext(ctx, `
+			SELECT EXISTS(SELECT 1 FROM sessions WHERE duplicate_of_session_id != '')
+		`).Scan(&hasAnyDup); err != nil {
+			return SearchMemoriesOutput{}, fmt.Errorf("check duplicate sessions: %w", err)
+		}
+		if hasAnyDup {
+			dupQuery := baseQuery
+			dupQuery.IncludeDuplicates = true
+			dupQuery.OnlyDuplicates = true
+			dupQuery.Limit = search.MaxLimit
+			dupHits, err := s.searcher.Search(ctx, dupQuery)
+			if err != nil {
+				return SearchMemoriesOutput{}, fmt.Errorf("count hidden duplicate search hits: %w", err)
+			}
+			hiddenDuplicateCount = len(dupHits)
+		}
+	}
+
 	return SearchMemoriesOutput{
-		Results:          hits,
-		Total:            len(hits),
-		HiddenNoiseCount: hiddenNoiseCount,
+		Results:              hits,
+		Total:                len(hits),
+		HiddenNoiseCount:     hiddenNoiseCount,
+		HiddenDuplicateCount: hiddenDuplicateCount,
 	}, nil
 }
 
 type ListSessionsInput struct {
-	Date         string `json:"date,omitempty" jsonschema:"Optional calendar day filter (YYYY-MM-DD) for chronological daily timeline; cannot be combined with from/to"`
-	Timezone     string `json:"timezone,omitempty" jsonschema:"Optional IANA timezone (e.g. Asia/Shanghai) or ±HH:MM offset for date (defaults to UTC)"`
-	Order        string `json:"order,omitempty" jsonschema:"Sort order by started_at: asc or desc (defaults to asc when date is set, desc otherwise)"`
-	From         string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp filter"`
-	To           string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp filter"`
-	SourceType   string `json:"source_type,omitempty" jsonschema:"Optional source type filter"`
-	SourceApp    string `json:"source_app,omitempty" jsonschema:"Optional app filter"`
-	Kind         string `json:"kind,omitempty" jsonschema:"Optional session kind filter (meeting, conversation, voice_note, media_or_noise)"`
-	IncludeNoise bool   `json:"include_noise,omitzero" jsonschema:"Include media_or_noise sessions when kind is omitted (folded by default)"`
-	Tag          string `json:"tag,omitempty" jsonschema:"Optional tag filter"`
-	Limit        int    `json:"limit,omitzero" jsonschema:"Maximum sessions per page (default 20, max 100)"`
-	Cursor       string `json:"cursor,omitempty" jsonschema:"Opaque keyset pagination cursor from previous response"`
+	Date              string `json:"date,omitempty" jsonschema:"Optional calendar day filter (YYYY-MM-DD) for chronological daily timeline; cannot be combined with from/to"`
+	Timezone          string `json:"timezone,omitempty" jsonschema:"Optional IANA timezone (e.g. Asia/Shanghai) or ±HH:MM offset for date (defaults to UTC)"`
+	Order             string `json:"order,omitempty" jsonschema:"Sort order by started_at: asc or desc (defaults to asc when date is set, desc otherwise)"`
+	From              string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp filter"`
+	To                string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp filter"`
+	SourceType        string `json:"source_type,omitempty" jsonschema:"Optional source type filter"`
+	SourceApp         string `json:"source_app,omitempty" jsonschema:"Optional app filter"`
+	Kind              string `json:"kind,omitempty" jsonschema:"Optional session kind filter (meeting, conversation, voice_note, media_or_noise)"`
+	IncludeNoise      bool   `json:"include_noise,omitzero" jsonschema:"Include media_or_noise sessions when kind is omitted (folded by default)"`
+	IncludeDuplicates bool   `json:"include_duplicates,omitzero" jsonschema:"Include folded duplicate sessions (folded by default)"`
+	Tag               string `json:"tag,omitempty" jsonschema:"Optional tag filter"`
+	Limit             int    `json:"limit,omitzero" jsonschema:"Maximum sessions per page (default 20, max 100)"`
+	Cursor            string `json:"cursor,omitempty" jsonschema:"Opaque keyset pagination cursor from previous response"`
 }
 
 type SessionSummary struct {
-	SessionID      string   `json:"session_id"`
-	Title          string   `json:"title"`
-	Kind           string   `json:"kind"`
-	StartedAt      string   `json:"started_at"`
-	EndedAt        string   `json:"ended_at"`
-	DurationMs     int64    `json:"duration_ms"`
-	SourceType     string   `json:"source_type"`
-	SourceApp      string   `json:"source_app"`
-	Status         string   `json:"status"`
-	Tags           []string `json:"tags"`
-	SummaryPreview string   `json:"summary_preview"`
+	SessionID            string   `json:"session_id"`
+	Title                string   `json:"title"`
+	Kind                 string   `json:"kind"`
+	DuplicateOfSessionID string   `json:"duplicate_of_session_id,omitempty"`
+	StartedAt            string   `json:"started_at"`
+	EndedAt              string   `json:"ended_at"`
+	DurationMs           int64    `json:"duration_ms"`
+	SourceType           string   `json:"source_type"`
+	SourceApp            string   `json:"source_app"`
+	Status               string   `json:"status"`
+	Tags                 []string `json:"tags"`
+	SummaryPreview       string   `json:"summary_preview"`
 }
 
 type ListSessionsOutput struct {
-	Sessions         []SessionSummary `json:"sessions"`
-	NextCursor       string           `json:"next_cursor,omitempty"`
-	HasMore          bool             `json:"has_more"`
-	HiddenNoiseCount int              `json:"hidden_noise_count,omitzero"`
+	Sessions             []SessionSummary `json:"sessions"`
+	NextCursor           string           `json:"next_cursor,omitempty"`
+	HasMore              bool             `json:"has_more"`
+	HiddenNoiseCount     int              `json:"hidden_noise_count,omitzero"`
+	HiddenDuplicateCount int              `json:"hidden_duplicate_count,omitzero"`
 }
 
 type sessionCursor struct {
@@ -354,16 +382,35 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 	hiddenNoiseCount := 0
 	if kind == "" && !in.IncludeNoise {
 		noiseQuery := `SELECT COUNT(*) FROM sessions WHERE 1 = 1` + baseWhere.String() + ` AND kind = ?`
+		if !in.IncludeDuplicates {
+			noiseQuery += ` AND duplicate_of_session_id = ''`
+		}
 		noiseArgs := append(slices.Clone(baseArgs), db.SessionKindMediaOrNoise)
 		if err := s.store.Reader().QueryRowContext(ctx, noiseQuery, noiseArgs...).Scan(&hiddenNoiseCount); err != nil {
 			return ListSessionsOutput{}, fmt.Errorf("count hidden noise sessions: %w", err)
 		}
 	}
 
+	hiddenDuplicateCount := 0
+	if !in.IncludeDuplicates {
+		dupQuery := `SELECT COUNT(*) FROM sessions WHERE 1 = 1` + baseWhere.String() + ` AND duplicate_of_session_id != ''`
+		dupArgs := slices.Clone(baseArgs)
+		if kind != "" {
+			dupQuery += ` AND kind = ?`
+			dupArgs = append(dupArgs, kind)
+		} else if !in.IncludeNoise {
+			dupQuery += ` AND kind != ?`
+			dupArgs = append(dupArgs, db.SessionKindMediaOrNoise)
+		}
+		if err := s.store.Reader().QueryRowContext(ctx, dupQuery, dupArgs...).Scan(&hiddenDuplicateCount); err != nil {
+			return ListSessionsOutput{}, fmt.Errorf("count hidden duplicate sessions: %w", err)
+		}
+	}
+
 	var sqlBuf strings.Builder
 	args := slices.Clone(baseArgs)
 	sqlBuf.WriteString(`
-		SELECT id, title, kind, started_at, ended_at, duration_ms, source_type, source_app, status, tags_json, summary
+		SELECT id, title, kind, duplicate_of_session_id, started_at, ended_at, duration_ms, source_type, source_app, status, tags_json, summary
 		FROM sessions
 		WHERE 1 = 1
 	`)
@@ -375,6 +422,9 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 	} else if !in.IncludeNoise {
 		sqlBuf.WriteString(` AND kind != ?`)
 		args = append(args, db.SessionKindMediaOrNoise)
+	}
+	if !in.IncludeDuplicates {
+		sqlBuf.WriteString(` AND duplicate_of_session_id = ''`)
 	}
 
 	if rawCur := strings.TrimSpace(in.Cursor); rawCur != "" {
@@ -416,7 +466,7 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 			summary  string
 		)
 		if err := rows.Scan(
-			&item.SessionID, &item.Title, &item.Kind, &item.StartedAt, &item.EndedAt,
+			&item.SessionID, &item.Title, &item.Kind, &item.DuplicateOfSessionID, &item.StartedAt, &item.EndedAt,
 			&item.DurationMs, &item.SourceType, &item.SourceApp, &item.Status,
 			&tagsJSON, &summary,
 		); err != nil {
@@ -442,10 +492,11 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 	}
 
 	return ListSessionsOutput{
-		Sessions:         sessions,
-		NextCursor:       nextCursor,
-		HasMore:          hasMore,
-		HiddenNoiseCount: hiddenNoiseCount,
+		Sessions:             sessions,
+		NextCursor:           nextCursor,
+		HasMore:              hasMore,
+		HiddenNoiseCount:     hiddenNoiseCount,
+		HiddenDuplicateCount: hiddenDuplicateCount,
 	}, nil
 }
 
@@ -466,10 +517,23 @@ type PendingDraftSummary struct {
 	CreatedAt   string `json:"created_at"`
 }
 
+type DuplicateSessionRef struct {
+	SessionID  string `json:"session_id"`
+	Title      string `json:"title"`
+	SourceType string `json:"source_type"`
+	StartedAt  string `json:"started_at"`
+	EndedAt    string `json:"ended_at"`
+	DurationMs int64  `json:"duration_ms"`
+	Status     string `json:"status"`
+}
+
 type SessionOverview struct {
 	SessionID            string                `json:"session_id"`
 	Title                string                `json:"title"`
 	Kind                 string                `json:"kind"`
+	DuplicateOfSessionID string                `json:"duplicate_of_session_id,omitempty"`
+	DedupDismissed       bool                  `json:"dedup_dismissed,omitzero"`
+	DuplicateSessions    []DuplicateSessionRef `json:"duplicate_sessions,omitempty"`
 	StartedAt            string                `json:"started_at"`
 	EndedAt              string                `json:"ended_at"`
 	DurationMs           int64                 `json:"duration_ms"`
@@ -548,6 +612,29 @@ func (s *Service) GetSessionOverview(ctx context.Context, sessionID string) (Ses
 		return SessionOverview{}, fmt.Errorf("iterate pending drafts: %w", err)
 	}
 
+	dupRows, err := s.store.Reader().QueryContext(ctx, `
+		SELECT id, title, source_type, started_at, ended_at, duration_ms, status
+		FROM sessions
+		WHERE duplicate_of_session_id = ?
+		ORDER BY unixepoch(started_at, 'subsec') ASC, id ASC
+	`, sessionID)
+	if err != nil {
+		return SessionOverview{}, fmt.Errorf("list duplicate sessions: %w", err)
+	}
+	defer dupRows.Close()
+
+	var duplicateSessions []DuplicateSessionRef
+	for dupRows.Next() {
+		var ref DuplicateSessionRef
+		if err := dupRows.Scan(&ref.SessionID, &ref.Title, &ref.SourceType, &ref.StartedAt, &ref.EndedAt, &ref.DurationMs, &ref.Status); err != nil {
+			return SessionOverview{}, fmt.Errorf("scan duplicate session ref: %w", err)
+		}
+		duplicateSessions = append(duplicateSessions, ref)
+	}
+	if err := dupRows.Err(); err != nil {
+		return SessionOverview{}, fmt.Errorf("iterate duplicate sessions: %w", err)
+	}
+
 	var sessStats stats.SessionStats
 	if strings.TrimSpace(sess.StatsJSON) != "" && strings.TrimSpace(sess.StatsJSON) != "{}" {
 		_ = json.Unmarshal([]byte(sess.StatsJSON), &sessStats)
@@ -557,6 +644,9 @@ func (s *Service) GetSessionOverview(ctx context.Context, sessionID string) (Ses
 		SessionID:            sess.ID,
 		Title:                sess.Title,
 		Kind:                 sess.Kind,
+		DuplicateOfSessionID: sess.DuplicateOfSessionID,
+		DedupDismissed:       sess.DedupDismissed,
+		DuplicateSessions:    duplicateSessions,
 		StartedAt:            sess.StartedAt,
 		EndedAt:              sess.EndedAt,
 		DurationMs:           sess.DurationMs,
@@ -1182,10 +1272,11 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 }
 
 type GetVoiceStatsInput struct {
-	Period       string `json:"period" jsonschema:"Aggregation period: day, week, month, or custom"`
-	From         string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp (required for custom period)"`
-	To           string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp (defaults to current UTC time)"`
-	IncludeNoise bool   `json:"include_noise,omitzero" jsonschema:"Include media_or_noise sessions in aggregated statistics (excluded by default)"`
+	Period            string `json:"period" jsonschema:"Aggregation period: day, week, month, or custom"`
+	From              string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp (required for custom period)"`
+	To                string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp (defaults to current UTC time)"`
+	IncludeNoise      bool   `json:"include_noise,omitzero" jsonschema:"Include media_or_noise sessions in aggregated statistics (excluded by default)"`
+	IncludeDuplicates bool   `json:"include_duplicates,omitzero" jsonschema:"Include folded duplicate sessions in aggregated statistics (excluded by default)"`
 }
 
 type SourceBreakdown struct {
@@ -1200,20 +1291,21 @@ type TagCount struct {
 }
 
 type VoiceStatsOutput struct {
-	Period             string                     `json:"period"`
-	From               string                     `json:"from"`
-	To                 string                     `json:"to"`
-	TotalDurationMs    int64                      `json:"total_duration_ms"`
-	SessionCount       int                        `json:"session_count"`
-	HiddenNoiseCount   int                        `json:"hidden_noise_count,omitzero"`
-	ByKind             map[string]SourceBreakdown `json:"by_kind"`
-	BySourceType       map[string]SourceBreakdown `json:"by_source_type"`
-	BySourceApp        map[string]SourceBreakdown `json:"by_source_app"`
-	SelfTalkDurationMs int64                      `json:"self_talk_duration_ms"`
-	SelfTalkRatio      float64                    `json:"self_talk_ratio"`
-	RemoteTalkDuration int64                      `json:"remote_talk_duration_ms"`
-	TotalTurns         int                        `json:"total_turns"`
-	TopTags            []TagCount                 `json:"top_tags"`
+	Period               string                     `json:"period"`
+	From                 string                     `json:"from"`
+	To                   string                     `json:"to"`
+	TotalDurationMs      int64                      `json:"total_duration_ms"`
+	SessionCount         int                        `json:"session_count"`
+	HiddenNoiseCount     int                        `json:"hidden_noise_count,omitzero"`
+	HiddenDuplicateCount int                        `json:"hidden_duplicate_count,omitzero"`
+	ByKind               map[string]SourceBreakdown `json:"by_kind"`
+	BySourceType         map[string]SourceBreakdown `json:"by_source_type"`
+	BySourceApp          map[string]SourceBreakdown `json:"by_source_app"`
+	SelfTalkDurationMs   int64                      `json:"self_talk_duration_ms"`
+	SelfTalkRatio        float64                    `json:"self_talk_ratio"`
+	RemoteTalkDuration   int64                      `json:"remote_talk_duration_ms"`
+	TotalTurns           int                        `json:"total_turns"`
+	TopTags              []TagCount                 `json:"top_tags"`
 }
 
 func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (VoiceStatsOutput, error) {
@@ -1277,7 +1369,7 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 	toISO := toTime.UTC().Format(time.RFC3339Nano)
 
 	rows, err := s.store.Reader().QueryContext(ctx, `
-		SELECT id, kind, source_type, source_app, duration_ms, tags_json
+		SELECT id, kind, source_type, source_app, duration_ms, tags_json, duplicate_of_session_id
 		FROM sessions
 		WHERE unixepoch(ended_at, 'subsec') >= unixepoch(?, 'subsec')
 		  AND unixepoch(started_at, 'subsec') <= unixepoch(?, 'subsec')
@@ -1288,9 +1380,10 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 	defer rows.Close()
 
 	var (
-		sessionIDs       []string
-		totalDurationMs  int64
-		hiddenNoiseCount int
+		sessionIDs           []string
+		totalDurationMs      int64
+		hiddenNoiseCount     int
+		hiddenDuplicateCount int
 	)
 	byKind := make(map[string]SourceBreakdown)
 	bySourceType := make(map[string]SourceBreakdown)
@@ -1302,12 +1395,19 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 			id, kind, srcType, srcApp string
 			durMs                     int64
 			tagsJSON                  string
+			duplicateOf               string
 		)
-		if err := rows.Scan(&id, &kind, &srcType, &srcApp, &durMs, &tagsJSON); err != nil {
+		if err := rows.Scan(&id, &kind, &srcType, &srcApp, &durMs, &tagsJSON, &duplicateOf); err != nil {
 			return VoiceStatsOutput{}, fmt.Errorf("scan voice stats session: %w", err)
 		}
 		if !in.IncludeNoise && kind == db.SessionKindMediaOrNoise {
-			hiddenNoiseCount++
+			if in.IncludeDuplicates || duplicateOf == "" {
+				hiddenNoiseCount++
+			}
+			continue
+		}
+		if !in.IncludeDuplicates && duplicateOf != "" {
+			hiddenDuplicateCount++
 			continue
 		}
 		sessionIDs = append(sessionIDs, id)
@@ -1356,6 +1456,9 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 		if !in.IncludeNoise {
 			spQuery += ` AND s.kind != ?`
 			spArgs = append(spArgs, db.SessionKindMediaOrNoise)
+		}
+		if !in.IncludeDuplicates {
+			spQuery += ` AND s.duplicate_of_session_id = ''`
 		}
 		spRows, err := s.store.Reader().QueryContext(ctx, spQuery, spArgs...)
 		if err != nil {
@@ -1429,13 +1532,14 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 	}
 
 	return VoiceStatsOutput{
-		Period:             period,
-		From:               fromISO,
-		To:                 toISO,
-		TotalDurationMs:    totalDurationMs,
-		SessionCount:       len(sessionIDs),
-		HiddenNoiseCount:   hiddenNoiseCount,
-		ByKind:             byKind,
+		Period:               period,
+		From:                 fromISO,
+		To:                   toISO,
+		TotalDurationMs:      totalDurationMs,
+		SessionCount:         len(sessionIDs),
+		HiddenNoiseCount:     hiddenNoiseCount,
+		HiddenDuplicateCount: hiddenDuplicateCount,
+		ByKind:               byKind,
 		BySourceType:       bySourceType,
 		BySourceApp:        bySourceApp,
 		SelfTalkDurationMs: selfTalkMs,

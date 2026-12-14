@@ -163,9 +163,17 @@
             <input id="filter-date" class="input input-date" type="date" aria-label="选择日期">
             <span id="timeline-order-hint" class="muted hidden"></span>
           </div>
-          <div id="noise-fold-bar" class="noise-fold-bar hidden">
-            <span id="noise-fold-text" class="muted"></span>
-            <button id="noise-fold-toggle" class="btn btn-ghost btn-sm" type="button">展开查看</button>
+          <div class="fold-toggles">
+            <label id="noise-toggle-wrap" class="fold-toggle-label">
+              <input id="filter-include-noise" type="checkbox">
+              <span>显示媒体/杂音</span>
+              <span id="noise-count-badge" class="badge badge-muted fold-count-badge hidden">0</span>
+            </label>
+            <label id="duplicate-toggle-wrap" class="fold-toggle-label">
+              <input id="filter-include-duplicates" type="checkbox">
+              <span>显示重复副本</span>
+              <span id="duplicate-count-badge" class="badge badge-muted fold-count-badge hidden">0</span>
+            </label>
           </div>
         </div>
 
@@ -227,6 +235,13 @@
                     <button id="detail-delete-cancel-btn" class="btn btn-ghost btn-sm" type="button">取消</button>
                   </div>
                 </div>
+                <div id="detail-duplicate-banner" class="duplicate-banner hidden">
+                  <span id="detail-duplicate-banner-text">已折叠为重复副本</span>
+                  <div class="toolbar">
+                    <button id="detail-jump-primary-btn" class="btn btn-ghost btn-sm" type="button">查看主会话</button>
+                    <button id="detail-undeduplicate-btn" class="btn btn-primary btn-sm" type="button">取消折叠</button>
+                  </div>
+                </div>
                 <div id="detail-tags" class="tag-cloud"></div>
 
                 <div class="audio-box">
@@ -237,6 +252,11 @@
                   </div>
                   <audio id="detail-audio" controls preload="metadata"></audio>
                   <div id="detail-audio-empty" class="muted hidden">该会话暂无可播放的原声文件。</div>
+                </div>
+
+                <div id="detail-duplicate-sessions-section" class="detail-section hidden">
+                  <h4>已折叠的同场录音副本（点击查看原声与逐字稿）</h4>
+                  <div id="detail-duplicate-sessions" class="duplicate-sessions-list"></div>
                 </div>
 
                 <div class="detail-section">

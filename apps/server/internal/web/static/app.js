@@ -92,6 +92,8 @@
     sessionsLoadingMore: false,
     includeNoise: false,
     hiddenNoiseCount: 0,
+    includeDuplicates: false,
+    hiddenDuplicateCount: 0,
     searchMode: false,
     searchQuery: "",
     searchResults: [],
@@ -132,6 +134,7 @@
     detailReqSeq: 0,
     transcriptReqSeq: 0,
     sessionEditReqSeq: 0,
+    undeduplicateReqSeq: 0,
     speakerRenameReqSeq: 0,
     draftsReqSeq: 0,
     pendingCountReqSeq: 0,
@@ -427,6 +430,7 @@
     state.detailReqSeq += 1;
     state.transcriptReqSeq += 1;
     state.sessionEditReqSeq += 1;
+    state.undeduplicateReqSeq += 1;
     state.speakerRenameReqSeq += 1;
     state.draftsReqSeq += 1;
     state.pendingCountReqSeq += 1;
@@ -448,6 +452,8 @@
     state.sessionsLoadingMore = false;
     state.includeNoise = false;
     state.hiddenNoiseCount = 0;
+    state.includeDuplicates = false;
+    state.hiddenDuplicateCount = 0;
     state.searchMode = false;
     state.searchQuery = "";
     state.searchResults = [];
@@ -471,7 +477,7 @@
     state.pullSyncInFlight = {};
     updateTranscriptDiffToggle();
     updateTimelineControlsUI();
-    updateNoiseFoldBar();
+    updateFoldControls();
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     sessionStorage.removeItem(AUDIO_SESSION_ID_KEY);
     resetAudioPlayer();
@@ -487,6 +493,12 @@
   function clearVisibleSessionDetail(placeholderText = DEFAULT_DETAIL_EMPTY_TEXT) {
     $("detail-edit-form").classList.add("hidden");
     $("detail-delete-confirm").classList.add("hidden");
+    const dupBanner = $("detail-duplicate-banner");
+    if (dupBanner) dupBanner.classList.add("hidden");
+    const dupSec = $("detail-duplicate-sessions-section");
+    if (dupSec) dupSec.classList.add("hidden");
+    const dupList = $("detail-duplicate-sessions");
+    if (dupList) dupList.replaceChildren();
     $("detail-title").textContent = "";
     const detailKind = $("detail-kind");
     if (detailKind) {
@@ -582,9 +594,11 @@
       $("kpi-range").textContent = `${formatDateTime(stats.from)} ~ ${formatDateTime(stats.to)}`;
       $("kpi-sessions").textContent = String(stats.session_count || 0);
       const hiddenNoise = Number(stats.hidden_noise_count) || 0;
-      $("kpi-turns").textContent = hiddenNoise > 0
-        ? `总轮次：${stats.total_turns || 0} · 已折叠杂音：${hiddenNoise}`
-        : `总轮次：${stats.total_turns || 0}`;
+      const hiddenDup = Number(stats.hidden_duplicate_count) || 0;
+      const turnParts = [`总轮次：${stats.total_turns || 0}`];
+      if (hiddenNoise > 0) turnParts.push(`已折叠杂音：${hiddenNoise}`);
+      if (hiddenDup > 0) turnParts.push(`已折叠重复：${hiddenDup}`);
+      $("kpi-turns").textContent = turnParts.join(" · ");
       $("kpi-self-ratio").textContent = formatPercent(stats.self_talk_ratio);
       $("kpi-talk-split").textContent = `我 ${formatDuration(stats.self_talk_duration_ms)} / 远端 ${formatDuration(stats.remote_talk_duration_ms)}`;
 
@@ -670,29 +684,42 @@
     }
   }
 
-  function updateNoiseFoldBar() {
-    const bar = $("noise-fold-bar");
-    const textEl = $("noise-fold-text");
-    const btn = $("noise-fold-toggle");
-    if (!bar || !textEl || !btn) return;
+  function updateFoldControls() {
+    const noiseWrap = $("noise-toggle-wrap");
+    const noiseCb = $("filter-include-noise");
+    const noiseBadge = $("noise-count-badge");
+    const dupCb = $("filter-include-duplicates");
+    const dupBadge = $("duplicate-count-badge");
+
     const filterKind = $("filter-kind") ? $("filter-kind").value.trim() : "";
-    if (filterKind === "media_or_noise") {
-      bar.classList.add("hidden");
-      return;
+    if (noiseWrap) {
+      noiseWrap.classList.toggle("hidden", filterKind === "media_or_noise");
     }
-    if (state.includeNoise) {
-      textEl.textContent = "已展开媒体/杂音";
-      btn.textContent = "重新折叠";
-      bar.classList.remove("hidden");
-      return;
+    if (noiseCb) {
+      noiseCb.checked = state.includeNoise;
     }
-    if (state.hiddenNoiseCount > 0) {
-      textEl.textContent = `已折叠 ${state.hiddenNoiseCount} 条媒体/杂音`;
-      btn.textContent = "展开查看";
-      bar.classList.remove("hidden");
-      return;
+    if (noiseBadge) {
+      if (!state.includeNoise && state.hiddenNoiseCount > 0 && filterKind !== "media_or_noise") {
+        noiseBadge.textContent = String(state.hiddenNoiseCount);
+        noiseBadge.classList.remove("hidden");
+      } else {
+        noiseBadge.textContent = "0";
+        noiseBadge.classList.add("hidden");
+      }
     }
-    bar.classList.add("hidden");
+
+    if (dupCb) {
+      dupCb.checked = state.includeDuplicates;
+    }
+    if (dupBadge) {
+      if (!state.includeDuplicates && state.hiddenDuplicateCount > 0) {
+        dupBadge.textContent = String(state.hiddenDuplicateCount);
+        dupBadge.classList.remove("hidden");
+      } else {
+        dupBadge.textContent = "0";
+        dupBadge.classList.add("hidden");
+      }
+    }
   }
 
   async function loadSessions(append = false) {
@@ -716,6 +743,7 @@
     if (tag) params.set("tag", tag);
     if (kind) params.set("kind", kind);
     if (state.includeNoise) params.set("include_noise", "true");
+    if (state.includeDuplicates) params.set("include_duplicates", "true");
     if (dateVal) {
       params.set("date", dateVal);
       params.set("timezone", getBrowserTimezone());
@@ -733,7 +761,8 @@
       state.sessionsNextCursor = (data && data.next_cursor) || "";
       state.sessionsHasMore = Boolean(data && data.has_more);
       state.hiddenNoiseCount = Number(data && data.hidden_noise_count) || 0;
-      updateNoiseFoldBar();
+      state.hiddenDuplicateCount = Number(data && data.hidden_duplicate_count) || 0;
+      updateFoldControls();
       renderSessionList();
     } catch (err) {
       if (seq !== state.sessionsReqSeq || !state.token) return;
@@ -785,6 +814,7 @@
     if (speaker) params.set("speaker", speaker);
     if (kind) params.set("kind", kind);
     if (state.includeNoise) params.set("include_noise", "true");
+    if (state.includeDuplicates) params.set("include_duplicates", "true");
     if (dateVal) {
       params.set("date", dateVal);
       params.set("timezone", getBrowserTimezone());
@@ -800,13 +830,15 @@
       if (seq !== state.searchReqSeq || !state.token) return;
       state.searchResults = Array.isArray(data && data.results) ? data.results : [];
       state.hiddenNoiseCount = Number(data && data.hidden_noise_count) || 0;
-      updateNoiseFoldBar();
+      state.hiddenDuplicateCount = Number(data && data.hidden_duplicate_count) || 0;
+      updateFoldControls();
       renderSessionList();
     } catch (err) {
       if (seq !== state.searchReqSeq || !state.token) return;
       state.searchResults = [];
       state.hiddenNoiseCount = 0;
-      updateNoiseFoldBar();
+      state.hiddenDuplicateCount = 0;
+      updateFoldControls();
       renderSessionList();
       showAlert(`记忆检索失败：${err.message}`);
     }
@@ -837,12 +869,19 @@
       container.appendChild(el("div", "card muted-box", "没有匹配的记忆片段"));
     } else {
       for (const hit of state.searchResults) {
-        const card = el("button", `session-item${hit.session_id === state.selectedSessionId ? " active" : ""}${hit.kind === "media_or_noise" ? " session-item-noise" : ""}`);
+        const isDuplicate = Boolean(hit.duplicate_of_session_id);
+        const card = el(
+          "button",
+          `session-item${hit.session_id === state.selectedSessionId ? " active" : ""}${hit.kind === "media_or_noise" ? " session-item-noise" : ""}${isDuplicate ? " session-item-duplicate" : ""}`
+        );
         card.type = "button";
 
         const head = el("div", "session-item-head");
         head.appendChild(el("span", "session-item-title", hit.title || hit.session_id));
         const badges = el("div", "session-item-badges");
+        if (isDuplicate) {
+          badges.appendChild(el("span", "badge badge-duplicate", "重复副本"));
+        }
         if (hit.kind) {
           badges.appendChild(el("span", kindBadgeClass(hit.kind), KIND_SHORT_LABELS[hit.kind] || hit.kind));
         }
@@ -890,12 +929,19 @@
           container.appendChild(el("div", "session-date-header", group.label));
         }
 
-        const card = el("button", `session-item${s.session_id === state.selectedSessionId ? " active" : ""}${s.kind === "media_or_noise" ? " session-item-noise" : ""}`);
+        const isDuplicate = Boolean(s.duplicate_of_session_id);
+        const card = el(
+          "button",
+          `session-item${s.session_id === state.selectedSessionId ? " active" : ""}${s.kind === "media_or_noise" ? " session-item-noise" : ""}${isDuplicate ? " session-item-duplicate" : ""}`
+        );
         card.type = "button";
 
         const head = el("div", "session-item-head");
         head.appendChild(el("span", "session-item-title", s.title || s.session_id));
         const badges = el("div", "session-item-badges");
+        if (isDuplicate) {
+          badges.appendChild(el("span", "badge badge-duplicate", "重复副本"));
+        }
         if (s.kind) {
           badges.appendChild(el("span", kindBadgeClass(s.kind), KIND_SHORT_LABELS[s.kind] || s.kind));
         }
@@ -1000,6 +1046,7 @@
     state.pendingDeleteSessionId = "";
     state.pendingDeleteSessionTitle = "";
     state.sessionEditReqSeq += 1;
+    state.undeduplicateReqSeq += 1;
     state.speakerRenameReqSeq += 1;
     state.transcriptStartedAt = "";
     state.transcriptEntries = [];
@@ -1157,6 +1204,8 @@
       metaRow.appendChild(el("span", "", m));
     }
 
+    renderDetailDuplicateInfo(detail);
+
     const tagsEl = $("detail-tags");
     tagsEl.replaceChildren();
     for (const t of detail.tags || []) {
@@ -1213,6 +1262,90 @@
     }
 
     renderDetailSpeakers(detail);
+  }
+
+  function renderDetailDuplicateInfo(detail) {
+    const banner = $("detail-duplicate-banner");
+    const bannerText = $("detail-duplicate-banner-text");
+    const jumpBtn = $("detail-jump-primary-btn");
+    const undedupBtn = $("detail-undeduplicate-btn");
+    if (banner) {
+      if (detail && detail.duplicate_of_session_id) {
+        if (bannerText) {
+          bannerText.textContent = `已折叠为重复副本（主会话：${detail.duplicate_of_session_id}）`;
+        }
+        if (jumpBtn) {
+          jumpBtn.dataset.targetSessionId = detail.duplicate_of_session_id;
+        }
+        if (undedupBtn) {
+          undedupBtn.disabled = false;
+        }
+        banner.classList.remove("hidden");
+      } else {
+        banner.classList.add("hidden");
+      }
+    }
+
+    const dupSec = $("detail-duplicate-sessions-section");
+    const dupList = $("detail-duplicate-sessions");
+    if (dupSec && dupList) {
+      dupList.replaceChildren();
+      const dups = Array.isArray(detail && detail.duplicate_sessions) ? detail.duplicate_sessions : [];
+      if (dups.length === 0) {
+        dupSec.classList.add("hidden");
+      } else {
+        for (const item of dups) {
+          const row = el("div", "duplicate-session-row");
+          const info = el("div", "duplicate-session-info");
+          info.appendChild(el("strong", "", item.title || item.session_id));
+          const srcLabel = SOURCE_TYPE_LABELS[item.source_type] || item.source_type || "未知来源";
+          const rangeText = formatTimeRange(item.started_at, item.ended_at, item.duration_ms);
+          info.appendChild(el("span", "muted", `${rangeText} · ${formatDuration(item.duration_ms)} · ${srcLabel}`));
+          row.appendChild(info);
+          const openBtn = el("button", "btn btn-ghost btn-sm", "查看原稿与音频");
+          openBtn.type = "button";
+          openBtn.addEventListener("click", () => jumpToSession(item.session_id));
+          row.appendChild(openBtn);
+          dupList.appendChild(row);
+        }
+        dupSec.classList.remove("hidden");
+      }
+    }
+  }
+
+  async function handleUndeduplicateSession() {
+    const detail = state.selectedSessionDetail;
+    if (!detail || !state.token || detail.session_id !== state.selectedSessionId || !detail.duplicate_of_session_id) {
+      return;
+    }
+    const targetSessionId = detail.session_id;
+    const seq = ++state.undeduplicateReqSeq;
+    const btn = $("detail-undeduplicate-btn");
+    if (btn) btn.disabled = true;
+    showAlert("");
+    try {
+      const updated = await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSessionId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ undeduplicate: true }),
+      });
+      if (seq !== state.undeduplicateReqSeq || !state.token) return;
+      if (state.selectedSessionId === targetSessionId) {
+        const existingAssets =
+          (state.selectedSessionDetail && state.selectedSessionDetail.session_id === targetSessionId
+            ? state.selectedSessionDetail.audio_assets
+            : detail.audio_assets) || [];
+        state.selectedSessionDetail = { ...updated, audio_assets: existingAssets };
+        renderDetailDuplicateInfo(state.selectedSessionDetail);
+      }
+      await runSessionQuery();
+      if (seq !== state.undeduplicateReqSeq || !state.token) return;
+      showAlert("已取消折叠，该会话将作为独立会话显示。", "success");
+    } catch (err) {
+      if (seq !== state.undeduplicateReqSeq || !state.token) return;
+      if (btn) btn.disabled = false;
+      showAlert(`取消折叠失败：${err.message}`);
+    }
   }
 
   function renderDetailSpeakers(detail) {
@@ -1415,6 +1548,7 @@
           : detail.audio_assets) || [];
       const merged = { ...updated, kind: resolvedKind, audio_assets: existingAssets };
       state.selectedSessionDetail = merged;
+      renderDetailDuplicateInfo(merged);
       $("detail-title").textContent = merged.title || merged.session_id;
       const kindEl = $("detail-kind");
       if (kindEl) {
@@ -1426,7 +1560,9 @@
           kindEl.className = "badge hidden";
         }
       }
-      const tagsEl = $("detail-tags");
+      renderDetailDuplicateInfo(detail);
+
+    const tagsEl = $("detail-tags");
       tagsEl.replaceChildren();
       for (const t of merged.tags || []) {
         tagsEl.appendChild(el("span", "tag-pill tag-static", `#${t}`));
@@ -1482,6 +1618,8 @@
       state.sessions = state.sessions.filter((s) => s.session_id !== targetId);
       state.searchResults = state.searchResults.filter((h) => h.session_id !== targetId);
 
+      const hadDuplicates = Array.isArray(state.selectedSessionDetail && state.selectedSessionDetail.duplicate_sessions)
+        && state.selectedSessionDetail.duplicate_sessions.length > 0;
       if (state.selectedSessionId === targetId) {
         state.selectedSessionId = "";
         state.selectedSessionDetail = null;
@@ -1492,12 +1630,13 @@
         state.highlightTranscriptSeq = null;
         state.editingSpeakerLabel = "";
         resetAudioPlayer();
-        $("detail-edit-form").classList.add("hidden");
-        $("detail-delete-confirm").classList.add("hidden");
-        $("session-detail-content").classList.add("hidden");
-        $("session-detail-empty").classList.remove("hidden");
+        clearVisibleSessionDetail();
       }
-      renderSessionList();
+      if (hadDuplicates) {
+        await runSessionQuery();
+      } else {
+        renderSessionList();
+      }
       await refreshPendingCount();
       const deletedFiles = (res && res.files_deleted) || 0;
       showAlert(`会话已删除（清理 ${deletedFiles} 个独享原声文件）。`, "success");
@@ -2971,9 +3110,14 @@
       updateTimelineControlsUI();
       runSessionQuery();
     });
-    $("noise-fold-toggle").addEventListener("click", () => {
-      state.includeNoise = !state.includeNoise;
-      updateNoiseFoldBar();
+    $("filter-include-noise").addEventListener("change", (e) => {
+      state.includeNoise = Boolean(e.target.checked);
+      updateFoldControls();
+      runSessionQuery();
+    });
+    $("filter-include-duplicates").addEventListener("change", (e) => {
+      state.includeDuplicates = Boolean(e.target.checked);
+      updateFoldControls();
       runSessionQuery();
     });
     $("filter-reset-btn").addEventListener("click", () => {
@@ -2986,14 +3130,22 @@
       $("filter-date").value = "";
       state.includeNoise = false;
       state.hiddenNoiseCount = 0;
+      state.includeDuplicates = false;
+      state.hiddenDuplicateCount = 0;
       state.searchMode = false;
       state.searchQuery = "";
       state.searchResults = [];
       updateTimelineControlsUI();
-      updateNoiseFoldBar();
+      updateFoldControls();
       loadSessions(false);
     });
     $("sessions-load-more").addEventListener("click", () => loadSessions(true));
+
+    $("detail-jump-primary-btn").addEventListener("click", () => {
+      const targetId = $("detail-jump-primary-btn").dataset.targetSessionId;
+      if (targetId) jumpToSession(targetId);
+    });
+    $("detail-undeduplicate-btn").addEventListener("click", handleUndeduplicateSession);
 
     $("detail-edit-btn").addEventListener("click", openSessionEditForm);
     $("detail-edit-form").addEventListener("submit", handleSessionEditSubmit);
@@ -3203,7 +3355,7 @@
   function init() {
     bindEvents();
     updateTimelineControlsUI();
-    updateNoiseFoldBar();
+    updateFoldControls();
     const saved = sessionStorage.getItem(TOKEN_STORAGE_KEY);
     if (saved) {
       connectWithToken(saved);

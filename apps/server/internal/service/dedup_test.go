@@ -1,0 +1,267 @@
+package service
+
+import (
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/tiaot33/heard/apps/server/internal/db"
+	"github.com/tiaot33/heard/apps/server/internal/pipeline"
+)
+
+func TestDuplicateFoldingListSearchStatsOverviewUndeduplicateAndDelete(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "dedup_service.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	blob := pipeline.EncodeFloat32Blob([]float32{1, 0, 0, 0})
+	seed := []struct {
+		id, title, kind, dupOf, srcType, st, et string
+		durMs                                   int64
+		text, tag                               string
+		selfMs, remoteMs                        int64
+		turns                                   int
+	}{
+		{
+			id: "sess-dual", title: "产品架构评审", kind: db.SessionKindMeeting, dupOf: "",
+			srcType: "desktop_macos", st: "2026-12-14T02:00:00Z", et: "2026-12-14T02:30:00Z",
+			durMs: 1800000, text: "我们确认采用离线文本锚点去重方案并支持一键取消折叠功能", tag: "架构",
+			selfMs: 600000, remoteMs: 900000, turns: 10,
+		},
+		{
+			id: "sess-bean-dup", title: "录音豆副本", kind: db.SessionKindMeeting, dupOf: "sess-dual",
+			srcType: "offline_bean", st: "2026-12-14T02:01:00Z", et: "2026-12-14T02:31:00Z",
+			durMs: 1800000, text: "我们确认采用离线文本锚点去重方案并支持一键取消折叠功能", tag: "重复标签",
+			selfMs: 500000, remoteMs: 800000, turns: 8,
+		},
+		{
+			id: "sess-noise", title: "背景播客", kind: db.SessionKindMediaOrNoise, dupOf: "",
+			srcType: "offline_bean", st: "2026-12-14T04:00:00Z", et: "2026-12-14T04:10:00Z",
+			durMs: 600000, text: "背景视频提到离线文本锚点去重方案", tag: "播客",
+			selfMs: 0, remoteMs: 300000, turns: 4,
+		},
+	}
+
+	for _, it := range seed {
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, duplicate_of_session_id, source_type, source_app, started_at, ended_at, duration_ms, status, summary, tags_json, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, 'done', ?, ?, ?, ?)
+		`, it.id, it.title, it.kind, it.dupOf, it.srcType, it.st, it.et, it.durMs, it.text, `["`+it.tag+`"]`, it.st, it.et); err != nil {
+			t.Fatalf("seed session %s: %v", it.id, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+			VALUES (?, 0, '[我]', 'left', 1000, 9000, ?, 0.96, ?)
+		`, it.id, it.text, it.st); err != nil {
+			t.Fatalf("seed segment %s: %v", it.id, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, embedding_model, embedding_dim, embedding_blob, created_at)
+			VALUES (?, ?, 0, 1000, 9000, '["[我]"]', ?, 'test-emb', 4, ?, ?)
+		`, "ch-"+it.id, it.id, it.text, blob, it.st); err != nil {
+			t.Fatalf("seed chunk %s: %v", it.id, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO session_speakers (session_id, speaker_label, display_name, talk_duration_ms, turn_count, talk_ratio, updated_at)
+			VALUES
+				(?, '[我]', '我', ?, ?, 0.4, ?),
+				(?, 'spk_1', '王五', ?, ?, 0.6, ?)
+		`, it.id, it.selfMs, it.turns/2, it.et, it.id, it.remoteMs, it.turns-it.turns/2, it.et); err != nil {
+			t.Fatalf("seed speakers %s: %v", it.id, err)
+		}
+	}
+
+	svc, err := New(store, fixedVecEmbedder{})
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	// 1. ListSessions default vs include_duplicates.
+	listDef, err := svc.ListSessions(ctx, ListSessionsInput{Date: "2026-12-14", Timezone: "UTC"})
+	if err != nil {
+		t.Fatalf("ListSessions default: %v", err)
+	}
+	if len(listDef.Sessions) != 1 || listDef.Sessions[0].SessionID != "sess-dual" || listDef.HiddenNoiseCount != 1 || listDef.HiddenDuplicateCount != 1 {
+		t.Fatalf("ListSessions default = %+v, want 1 session, hiddenNoise=1, hiddenDup=1", listDef)
+	}
+
+	listWithDup, err := svc.ListSessions(ctx, ListSessionsInput{Date: "2026-12-14", Timezone: "UTC", IncludeDuplicates: true})
+	if err != nil {
+		t.Fatalf("ListSessions include_duplicates: %v", err)
+	}
+	if len(listWithDup.Sessions) != 2 || listWithDup.HiddenDuplicateCount != 0 || listWithDup.HiddenNoiseCount != 1 {
+		t.Fatalf("ListSessions include_duplicates = %+v, want 2 sessions, hiddenDup=0, hiddenNoise=1", listWithDup)
+	}
+	if listWithDup.Sessions[1].SessionID != "sess-bean-dup" || listWithDup.Sessions[1].DuplicateOfSessionID != "sess-dual" {
+		t.Fatalf("duplicate summary missing duplicate_of_session_id: %+v", listWithDup.Sessions[1])
+	}
+
+	// 2. SearchMemories (both FTS and semantic-only) default vs include_duplicates.
+	for _, q := range []string{"离线文本锚点去重", "semantic_only_dedup_probe"} {
+		srDef, err := svc.SearchMemories(ctx, SearchMemoriesInput{Query: q, Date: "2026-12-14", Timezone: "UTC"})
+		if err != nil {
+			t.Fatalf("SearchMemories(%q) default: %v", q, err)
+		}
+		if srDef.Total != 1 || srDef.HiddenNoiseCount != 1 || srDef.HiddenDuplicateCount != 1 {
+			t.Fatalf("SearchMemories(%q) default = (total=%d noise=%d dup=%d), want (1, 1, 1)", q, srDef.Total, srDef.HiddenNoiseCount, srDef.HiddenDuplicateCount)
+		}
+
+		srDup, err := svc.SearchMemories(ctx, SearchMemoriesInput{Query: q, Date: "2026-12-14", Timezone: "UTC", IncludeDuplicates: true})
+		if err != nil {
+			t.Fatalf("SearchMemories(%q) include_duplicates: %v", q, err)
+		}
+		if srDup.Total != 2 || srDup.HiddenNoiseCount != 1 || srDup.HiddenDuplicateCount != 0 {
+			t.Fatalf("SearchMemories(%q) include_duplicates = (total=%d noise=%d dup=%d), want (2, 1, 0)", q, srDup.Total, srDup.HiddenNoiseCount, srDup.HiddenDuplicateCount)
+		}
+	}
+
+	// 3. GetVoiceStats default vs include_duplicates.
+	stDef, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{
+		Period: "custom",
+		From:   "2026-12-14T00:00:00Z",
+		To:     "2026-12-14T23:59:59Z",
+	})
+	if err != nil {
+		t.Fatalf("GetVoiceStats default: %v", err)
+	}
+	if stDef.SessionCount != 1 || stDef.TotalDurationMs != 1800000 || stDef.HiddenNoiseCount != 1 || stDef.HiddenDuplicateCount != 1 ||
+		stDef.SelfTalkDurationMs != 600000 || stDef.RemoteTalkDuration != 900000 || stDef.TotalTurns != 10 {
+		t.Fatalf("GetVoiceStats default unexpected: %+v", stDef)
+	}
+
+	stWithDup, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{
+		Period:            "custom",
+		From:              "2026-12-14T00:00:00Z",
+		To:                "2026-12-14T23:59:59Z",
+		IncludeDuplicates: true,
+	})
+	if err != nil {
+		t.Fatalf("GetVoiceStats include_duplicates: %v", err)
+	}
+	if stWithDup.SessionCount != 2 || stWithDup.TotalDurationMs != 3600000 || stWithDup.HiddenDuplicateCount != 0 ||
+		stWithDup.SelfTalkDurationMs != 1100000 || stWithDup.RemoteTalkDuration != 1700000 || stWithDup.TotalTurns != 18 {
+		t.Fatalf("GetVoiceStats include_duplicates unexpected: %+v", stWithDup)
+	}
+
+	// 4. GetSessionOverview exposes duplicate_sessions on primary and duplicate_of_session_id on child.
+	primaryOv, err := svc.GetSessionOverview(ctx, "sess-dual")
+	if err != nil {
+		t.Fatalf("GetSessionOverview primary: %v", err)
+	}
+	if primaryOv.DuplicateOfSessionID != "" || len(primaryOv.DuplicateSessions) != 1 || primaryOv.DuplicateSessions[0].SessionID != "sess-bean-dup" {
+		t.Fatalf("primary overview duplicate links unexpected: %+v", primaryOv)
+	}
+	dupOv, err := svc.GetSessionOverview(ctx, "sess-bean-dup")
+	if err != nil {
+		t.Fatalf("GetSessionOverview dup: %v", err)
+	}
+	if dupOv.DuplicateOfSessionID != "sess-dual" || dupOv.DedupDismissed {
+		t.Fatalf("dup overview unexpected: %+v", dupOv)
+	}
+
+	// 5. Undeduplicate: false rejected, true unfolds + sets dedup_dismissed = 1.
+	if _, err := svc.UpdateSession(ctx, "sess-bean-dup", UpdateSessionInput{Undeduplicate: new(false)}); err == nil {
+		t.Fatal("expected error for undeduplicate=false")
+	}
+	unfolded, err := svc.UpdateSession(ctx, "sess-bean-dup", UpdateSessionInput{Undeduplicate: new(true)})
+	if err != nil {
+		t.Fatalf("UpdateSession undeduplicate=true: %v", err)
+	}
+	if unfolded.DuplicateOfSessionID != "" || !unfolded.DedupDismissed {
+		t.Fatalf("unfolded overview = %+v, want duplicate_of='' and dedup_dismissed=true", unfolded)
+	}
+
+	// Resurfaced across list, search, and stats.
+	listAfter, err := svc.ListSessions(ctx, ListSessionsInput{Date: "2026-12-14", Timezone: "UTC"})
+	if err != nil || len(listAfter.Sessions) != 2 || listAfter.HiddenDuplicateCount != 0 {
+		t.Fatalf("ListSessions after undeduplicate = (%+v, %v)", listAfter, err)
+	}
+	srAfter, err := svc.SearchMemories(ctx, SearchMemoriesInput{Query: "离线文本锚点去重", Date: "2026-12-14", Timezone: "UTC"})
+	if err != nil || srAfter.Total != 2 || srAfter.HiddenDuplicateCount != 0 {
+		t.Fatalf("SearchMemories after undeduplicate = (%+v, %v)", srAfter, err)
+	}
+	stAfter, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{Period: "custom", From: "2026-12-14T00:00:00Z", To: "2026-12-14T23:59:59Z"})
+	if err != nil || stAfter.SessionCount != 2 || stAfter.HiddenDuplicateCount != 0 {
+		t.Fatalf("GetVoiceStats after undeduplicate = (%+v, %v)", stAfter, err)
+	}
+
+	// Completing another overlapping dual-track session must NOT re-fold a dedup_dismissed session.
+	now := time.Date(2026, 12, 14, 2, 32, 0, 0, time.UTC)
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, timestamp_trusted, created_at, updated_at)
+		VALUES ('sess-dual-2', '第二场双轨', 'meeting', 'desktop_macos', '2026-12-14T02:00:30Z', '2026-12-14T02:30:30Z', 1800000, 'asset-dual-2', 'processing', 1, '2026-12-14T02:00:30Z', '2026-12-14T02:00:30Z')
+	`); err != nil {
+		t.Fatalf("seed sess-dual-2: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, asr_done, correction_done, created_at)
+		VALUES ('asset-dual-2', 'sess-dual-2', 'primary', 'desktop_macos', 'dual_me_remote', 'wav', '2026-12-14T02:00:30Z', '2026-12-14T02:30:30Z', 1800000, 'sha-dual-2', 128, 'archive/2026/12/d2.wav', '{}', 1, 1, '2026-12-14T02:00:30Z')
+	`); err != nil {
+		t.Fatalf("seed asset-dual-2: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, lease_until, lease_token, created_at, updated_at)
+		VALUES ('job-dual-2', 'sess-dual-2', 'asset-dual-2', 'transcribe', 'processing', 'summarizing', 1, 3, '2026-12-14T03:00:00Z', 'lease-dual-2', '2026-12-14T02:00:30Z', '2026-12-14T02:00:30Z')
+	`); err != nil {
+		t.Fatalf("seed job-dual-2: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+		VALUES ('sess-dual-2', 'asset-dual-2', 0, '[我]', 'left', 1000, 9000, '我们确认采用离线文本锚点去重方案并支持一键取消折叠功能', 0.96, '2026-12-14T02:00:30Z')
+	`); err != nil {
+		t.Fatalf("seed seg sess-dual-2: %v", err)
+	}
+	if err := store.CompletePipelineJob(ctx, db.PipelineCompletion{
+		JobID:      "job-dual-2",
+		LeaseToken: "lease-dual-2",
+		SessionID:  "sess-dual-2",
+		Summary:    "重复测试",
+		StatsJSON:  "{}",
+		Now:        now,
+	}); err != nil {
+		t.Fatalf("CompletePipelineJob sess-dual-2: %v", err)
+	}
+	stillUnfolded, err := svc.GetSessionOverview(ctx, "sess-bean-dup")
+	if err != nil {
+		t.Fatalf("GetSessionOverview after dual-2: %v", err)
+	}
+	if stillUnfolded.DuplicateOfSessionID != "" || !stillUnfolded.DedupDismissed {
+		t.Fatalf("dedup_dismissed session was re-folded: %+v", stillUnfolded)
+	}
+
+	// 6. Changing a folded session's kind to media_or_noise clears duplicate_of_session_id.
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, kind, duplicate_of_session_id, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('sess-dup-to-noise', '待改杂音', 'meeting', 'sess-dual', 'offline_bean', '2026-12-14T02:02:00Z', '2026-12-14T02:10:00Z', 480000, 'done', '2026-12-14T02:10:00Z', '2026-12-14T02:10:00Z')
+	`); err != nil {
+		t.Fatalf("seed sess-dup-to-noise: %v", err)
+	}
+	toNoise, err := svc.UpdateSession(ctx, "sess-dup-to-noise", UpdateSessionInput{Kind: new(db.SessionKindMediaOrNoise)})
+	if err != nil {
+		t.Fatalf("UpdateSession kind=media_or_noise: %v", err)
+	}
+	if toNoise.Kind != db.SessionKindMediaOrNoise || toNoise.DuplicateOfSessionID != "" {
+		t.Fatalf("expected duplicate_of_session_id cleared on media_or_noise update, got %+v", toNoise)
+	}
+
+	// 7. DeleteSession unbinds any remaining folded duplicate.
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, kind, duplicate_of_session_id, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('sess-bound-child', '绑定的副本', 'meeting', 'sess-dual', 'offline_bean', '2026-12-14T02:02:00Z', '2026-12-14T02:12:00Z', 600000, 'done', '2026-12-14T02:12:00Z', '2026-12-14T02:12:00Z')
+	`); err != nil {
+		t.Fatalf("seed sess-bound-child: %v", err)
+	}
+	if _, err := svc.DeleteSession(ctx, "sess-dual", ""); err != nil {
+		t.Fatalf("DeleteSession primary: %v", err)
+	}
+	unboundOv, err := svc.GetSessionOverview(ctx, "sess-bound-child")
+	if err != nil {
+		t.Fatalf("GetSessionOverview unbound child: %v", err)
+	}
+	if unboundOv.DuplicateOfSessionID != "" {
+		t.Fatalf("child still bound to deleted primary: %+v", unboundOv)
+	}
+}
