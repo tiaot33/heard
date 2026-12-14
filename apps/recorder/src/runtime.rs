@@ -1934,12 +1934,28 @@ fn start_macos_capture_with_hooks(
 }
 
 #[cfg(target_os = "macos")]
+fn refresh_cached_macos_tcc(
+    cached_tcc: &mut Option<MacosTccReadiness>,
+    audio_process_count: usize,
+    #[cfg(test)] hooks: Option<&MacosTestHooks>,
+) {
+    if cached_tcc.is_some() {
+        *cached_tcc = probe_macos_tcc_with_hooks(
+            audio_process_count,
+            #[cfg(test)]
+            hooks,
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn maybe_start_standby_capture(
     opts: &DaemonOptions,
     blacklist: &BlacklistConfig,
     snapshots: &[crate::detect::AudioProcessSnapshot],
     state_machine: &mut StateMachine,
     active_capture: &mut Option<ActiveDaemonCapture>,
+    cached_tcc: &mut Option<MacosTccReadiness>,
     #[cfg(test)] hooks: Option<&MacosTestHooks>,
 ) -> Result<()> {
     if !opts.runtime_cfg.effective.auto_detect
@@ -1950,7 +1966,7 @@ fn maybe_start_standby_capture(
         return Ok(());
     }
     let excluded = blacklist.excluded_audio_object_ids(snapshots);
-    let standby = start_macos_capture_with_hooks(
+    let start_res = start_macos_capture_with_hooks(
         opts,
         excluded,
         None,
@@ -1958,7 +1974,14 @@ fn maybe_start_standby_capture(
         false,
         #[cfg(test)]
         hooks,
-    )?;
+    );
+    refresh_cached_macos_tcc(
+        cached_tcc,
+        snapshots.len(),
+        #[cfg(test)]
+        hooks,
+    );
+    let standby = start_res?;
     if let Err(err) = state_machine.enter_standby() {
         let _ = standby.stop_and_seal(state_machine);
         return Err(err.into());
@@ -1980,6 +2003,7 @@ struct MacosDaemonControlState<'a> {
     active_capture: &'a mut Option<ActiveDaemonCapture>,
     stop_requested: &'a Arc<AtomicBool>,
     alerts: &'a mut Vec<PlatformAlert>,
+    cached_tcc: &'a mut Option<MacosTccReadiness>,
     #[cfg(test)]
     hooks: Option<&'a MacosTestHooks>,
 }
@@ -2081,6 +2105,7 @@ fn apply_macos_prepared_reload(
                     ctx.process_watcher.latest_snapshots(),
                     ctx.state_machine,
                     ctx.active_capture,
+                    ctx.cached_tcc,
                     #[cfg(test)]
                     ctx.hooks,
                 )
@@ -2093,6 +2118,7 @@ fn apply_macos_prepared_reload(
                     ctx.process_watcher.latest_snapshots(),
                     ctx.state_machine,
                     ctx.active_capture,
+                    ctx.cached_tcc,
                     #[cfg(test)]
                     ctx.hooks,
                 )
@@ -2168,10 +2194,16 @@ fn handle_macos_control_request(
             if ctx.state_machine.state() == RecorderState::StandbyPreRoll
                 && let Some(ref mut cap) = *ctx.active_capture
             {
-                match cap
+                let promote_res = cap
                     .mixer_handle
-                    .promote_to_chunked_cancellable(chunk_cfg, Arc::clone(ctx.stop_requested))
-                {
+                    .promote_to_chunked_cancellable(chunk_cfg, Arc::clone(ctx.stop_requested));
+                refresh_cached_macos_tcc(
+                    ctx.cached_tcc,
+                    ctx.process_watcher.latest_snapshots().len(),
+                    #[cfg(test)]
+                    ctx.hooks,
+                );
+                match promote_res {
                     Ok(Some(_flushed)) => {
                         let _ = ctx.state_machine.promote_to_recording();
                         cap.session_client_id = Some(sid.clone());
@@ -2208,7 +2240,7 @@ fn handle_macos_control_request(
             let excluded = ctx
                 .blacklist
                 .excluded_audio_object_ids(ctx.process_watcher.latest_snapshots());
-            match start_macos_capture_with_hooks(
+            let start_res = start_macos_capture_with_hooks(
                 ctx.opts,
                 excluded,
                 Some(chunk_cfg),
@@ -2216,7 +2248,14 @@ fn handle_macos_control_request(
                 true,
                 #[cfg(test)]
                 ctx.hooks,
-            ) {
+            );
+            refresh_cached_macos_tcc(
+                ctx.cached_tcc,
+                ctx.process_watcher.latest_snapshots().len(),
+                #[cfg(test)]
+                ctx.hooks,
+            );
+            match start_res {
                 Ok(cap) => {
                     let _ = ctx.state_machine.start_recording();
                     *ctx.active_capture = Some(cap);
@@ -2272,6 +2311,7 @@ fn handle_macos_control_request(
                         ctx.process_watcher.latest_snapshots(),
                         ctx.state_machine,
                         ctx.active_capture,
+                        ctx.cached_tcc,
                         #[cfg(test)]
                         ctx.hooks,
                     ) {
@@ -2502,13 +2542,11 @@ fn handle_macos_control_request(
 }
 
 #[cfg(target_os = "macos")]
-#[allow(clippy::too_many_arguments)]
 fn dispatch_macos_runtime_command(
     cmd: RuntimeCommand,
     ctx: &mut MacosDaemonControlState<'_>,
     cached_outbox: &mut crate::outbox::OutboxSummary,
     last_outbox_refresh: &mut Instant,
-    cached_tcc: &mut Option<MacosTccReadiness>,
 ) -> bool {
     match cmd {
         RuntimeCommand::Start {
@@ -2667,12 +2705,12 @@ fn dispatch_macos_runtime_command(
         }
         RuntimeCommand::RefreshTcc { meta, reply } => {
             if !meta.is_expired_or_cancelled(ctx.stop_requested) {
-                *cached_tcc = probe_macos_tcc_with_hooks(
+                *ctx.cached_tcc = probe_macos_tcc_with_hooks(
                     ctx.process_watcher.latest_snapshots().len(),
                     #[cfg(test)]
                     ctx.hooks,
                 );
-                let _ = reply.send(cached_tcc.clone());
+                let _ = reply.send(ctx.cached_tcc.clone());
             }
             false
         }
@@ -3104,6 +3142,7 @@ fn run_macos_daemon_loop(
         process_watcher.latest_snapshots(),
         &mut state_machine,
         &mut active_capture,
+        &mut None,
         #[cfg(test)]
         hooks.as_ref(),
     ) {
@@ -3201,6 +3240,7 @@ fn run_macos_daemon_loop(
                 active_capture: &mut active_capture,
                 stop_requested: &stop_requested,
                 alerts: &mut alerts,
+                cached_tcc: &mut cached_tcc,
                 #[cfg(test)]
                 hooks: hooks.as_ref(),
             };
@@ -3209,7 +3249,6 @@ fn run_macos_daemon_loop(
                 &mut ctx,
                 &mut cached_outbox,
                 &mut last_outbox_refresh,
-                &mut cached_tcc,
             ) {
                 break;
             }
@@ -3233,6 +3272,7 @@ fn run_macos_daemon_loop(
                 active_capture: &mut active_capture,
                 stop_requested: &stop_requested,
                 alerts: &mut alerts,
+                cached_tcc: &mut cached_tcc,
                 #[cfg(test)]
                 hooks: hooks.as_ref(),
             };
@@ -3272,10 +3312,16 @@ fn run_macos_daemon_loop(
                     if state_machine.state() == RecorderState::StandbyPreRoll
                         && let Some(ref mut cap) = active_capture
                     {
-                        match cap
+                        let promote_res = cap
                             .mixer_handle
-                            .promote_to_chunked_cancellable(chunk_cfg, Arc::clone(&stop_requested))
-                        {
+                            .promote_to_chunked_cancellable(chunk_cfg, Arc::clone(&stop_requested));
+                        refresh_cached_macos_tcc(
+                            &mut cached_tcc,
+                            process_watcher.latest_snapshots().len(),
+                            #[cfg(test)]
+                            hooks.as_ref(),
+                        );
+                        match promote_res {
                             Ok(Some(flushed)) => {
                                 let _ = state_machine.promote_to_recording();
                                 cap.session_client_id = Some(sid.clone());
@@ -3307,7 +3353,7 @@ fn run_macos_daemon_loop(
                     } else if state_machine.state() == RecorderState::Idle {
                         let excluded =
                             blacklist.excluded_audio_object_ids(process_watcher.latest_snapshots());
-                        match start_macos_capture_with_hooks(
+                        let start_res = start_macos_capture_with_hooks(
                             &opts,
                             excluded,
                             Some(chunk_cfg),
@@ -3315,7 +3361,14 @@ fn run_macos_daemon_loop(
                             false,
                             #[cfg(test)]
                             hooks.as_ref(),
-                        ) {
+                        );
+                        refresh_cached_macos_tcc(
+                            &mut cached_tcc,
+                            process_watcher.latest_snapshots().len(),
+                            #[cfg(test)]
+                            hooks.as_ref(),
+                        );
+                        match start_res {
                             Ok(cap) => {
                                 let _ = state_machine.start_recording();
                                 active_capture = Some(cap);
@@ -3376,6 +3429,7 @@ fn run_macos_daemon_loop(
                                     process_watcher.latest_snapshots(),
                                     &mut state_machine,
                                     &mut active_capture,
+                                    &mut cached_tcc,
                                     #[cfg(test)]
                                     hooks.as_ref(),
                                 ) {
@@ -3428,6 +3482,7 @@ fn run_macos_daemon_loop(
                         process_watcher.latest_snapshots(),
                         &mut state_machine,
                         &mut active_capture,
+                        &mut cached_tcc,
                         #[cfg(test)]
                         hooks.as_ref(),
                     ) {
@@ -3517,6 +3572,7 @@ fn run_macos_daemon_loop(
                         active_capture: &mut active_capture,
                         stop_requested: &stop_requested,
                         alerts: &mut alerts,
+                        cached_tcc: &mut cached_tcc,
                         #[cfg(test)]
                         hooks: hooks.as_ref(),
                     };
@@ -3555,6 +3611,7 @@ fn run_macos_daemon_loop(
                     active_capture: &mut active_capture,
                     stop_requested: &stop_requested,
                     alerts: &mut alerts,
+                    cached_tcc: &mut cached_tcc,
                     #[cfg(test)]
                     hooks: hooks.as_ref(),
                 };
@@ -3563,7 +3620,6 @@ fn run_macos_daemon_loop(
                     &mut ctx,
                     &mut cached_outbox,
                     &mut last_outbox_refresh,
-                    &mut cached_tcc,
                 );
                 if let Some(ref sh) = shared {
                     sh.publish(build_macos_status_snapshot(

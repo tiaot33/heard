@@ -639,6 +639,7 @@ mod tests {
         let mut snap = base_status();
         snap.server_configured = true;
         snap.server_url = Some("https://heard.example.com".to_owned());
+        snap.auth_token_configured = true;
         snap.outbox_failed = 2;
         push_status(&mut core, &snap);
         let updated = extract_set_tray_menus(core.commit());

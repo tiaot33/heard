@@ -1752,6 +1752,44 @@ pub enum StatusTone {
     Warning,
 }
 
+pub fn server_setup_complete(status: &RuntimeStatusSnapshot) -> bool {
+    status.server_configured && status.auth_token_configured
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnboardingChecklistState {
+    pub server_done: bool,
+    pub mic_done: bool,
+    pub mic_denied: bool,
+    pub auto_done: bool,
+}
+
+impl OnboardingChecklistState {
+    pub fn from_status(status: &RuntimeStatusSnapshot) -> Self {
+        let server_done = server_setup_complete(status);
+        let mic_done = status
+            .macos_tcc
+            .as_ref()
+            .map(|t| t.microphone_authorized)
+            .unwrap_or(true);
+        let mic_denied = status
+            .macos_tcc
+            .as_ref()
+            .is_some_and(|t| !t.microphone_authorized && t.microphone_status != "Not Determined");
+        let auto_done = status.auto_detect;
+        Self {
+            server_done,
+            mic_done,
+            mic_denied,
+            auto_done,
+        }
+    }
+
+    pub fn is_complete(self) -> bool {
+        self.server_done && self.mic_done && self.auto_done
+    }
+}
+
 /// Structural deduplication key for macOS `set_tray(...)` updates.
 /// Used inside `computed(...)` so unchanged ticks never trigger reactive `effect` cleanup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1765,6 +1803,7 @@ pub struct TrayRenderKey {
     pub background_sealing_count: usize,
     pub auto_detect: bool,
     pub server_configured: bool,
+    pub auth_token_configured: bool,
     pub web_console_available: bool,
     pub settings_open: bool,
     pub primary_alert_title: Option<String>,
@@ -1802,6 +1841,7 @@ impl TrayRenderKey {
             background_sealing_count: status.background_sealing_count,
             auto_detect: status.auto_detect,
             server_configured: status.server_configured,
+            auth_token_configured: status.auth_token_configured,
             web_console_available: validated_web_console_url_for_status(status).is_some(),
             settings_open,
             primary_alert_title: primary_alert(&status.alerts)
@@ -1981,7 +2021,7 @@ impl TrayPresentation {
 
         Self {
             is_recording,
-            needs_server_setup: !status.server_configured,
+            needs_server_setup: !server_setup_complete(status),
             is_standby,
             is_sealing,
             title_runs,
@@ -3522,5 +3562,71 @@ mod tests {
         );
         let key_after_clear = TrayRenderKey::from_state(&status, false, None, false, Locale::En);
         assert_ne!(key_ready, key_after_clear);
+    }
+
+    #[test]
+    fn onboarding_checklist_tracks_runtime_auth_token_and_macos_tcc_updates() {
+        use heard_recorder::runtime::MacosTccReadiness;
+
+        let mut status = sample_status();
+        status.server_configured = true;
+        status.server_url = Some("https://heard.example.com".to_owned());
+        status.auth_token_configured = false;
+        status.auto_detect = true;
+        status.macos_tcc = Some(MacosTccReadiness {
+            microphone_status: "Not Determined".to_owned(),
+            microphone_authorized: false,
+            tap_api_supported: true,
+            tap_bundle_id_filter_supported: false,
+            system_audio_permission_note: String::new(),
+            bundle_id: "app.heard.desktop".to_owned(),
+            signing_status: "signed".to_owned(),
+            usage_descriptions_present: true,
+            audio_process_count: 0,
+        });
+
+        let step0 = OnboardingChecklistState::from_status(&status);
+        let tray0 = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
+        assert!(!step0.server_done);
+        assert!(tray0.needs_server_setup);
+        assert!(!step0.mic_done);
+        assert!(!step0.mic_denied);
+        assert!(!step0.is_complete());
+
+        status.auth_token_configured = true;
+        let step1 = OnboardingChecklistState::from_status(&status);
+        let tray1 = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
+        assert!(step1.server_done);
+        assert!(!tray1.needs_server_setup);
+        assert!(!step1.mic_done);
+        assert!(!step1.is_complete());
+
+        if let Some(ref mut tcc) = status.macos_tcc {
+            tcc.microphone_status = "Denied".to_owned();
+            tcc.microphone_authorized = false;
+        }
+        let step_denied = OnboardingChecklistState::from_status(&status);
+        assert!(!step_denied.mic_done);
+        assert!(step_denied.mic_denied);
+        assert!(!step_denied.is_complete());
+
+        if let Some(ref mut tcc) = status.macos_tcc {
+            tcc.microphone_status = "Authorized".to_owned();
+            tcc.microphone_authorized = true;
+        }
+        let step_done = OnboardingChecklistState::from_status(&status);
+        assert!(step_done.server_done);
+        assert!(step_done.mic_done);
+        assert!(!step_done.mic_denied);
+        assert!(step_done.auto_done);
+        assert!(step_done.is_complete());
+
+        status.auth_token_configured = false;
+        let step_after_cli_clear = OnboardingChecklistState::from_status(&status);
+        let tray_after_cli_clear =
+            TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
+        assert!(!step_after_cli_clear.server_done);
+        assert!(tray_after_cli_clear.needs_server_setup);
+        assert!(!step_after_cli_clear.is_complete());
     }
 }
