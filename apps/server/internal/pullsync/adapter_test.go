@@ -481,21 +481,21 @@ func TestRunnerPulledRecordingMergesAsBackupWithDualTrackDesktop(t *testing.T) {
 
 	var sessions int
 	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&sessions)
-	if sessions != 1 {
-		t.Fatalf("sessions = %d, want 1", sessions)
+	if sessions != 2 {
+		t.Fatalf("sessions = %d, want 2", sessions)
 	}
 	var item db.PullSyncItem
 	item, ok, err := store.GetPullSyncItem(ctx, "plaud", "plaud-overlap-1")
 	if err != nil || !ok {
 		t.Fatalf("GetPullSyncItem = (%+v, %v, %v)", item, ok, err)
 	}
-	if item.SessionID != deskRes.SessionID {
-		t.Fatalf("pulled item session_id = %q, want %q", item.SessionID, deskRes.SessionID)
+	if item.SessionID == "" || item.SessionID == deskRes.SessionID {
+		t.Fatalf("pulled item session_id = %q, want distinct session from %q", item.SessionID, deskRes.SessionID)
 	}
 	var beanRole string
 	_ = store.Reader().QueryRowContext(ctx, `SELECT role FROM audio_assets WHERE id = ?`, item.AssetID).Scan(&beanRole)
-	if beanRole != "backup" {
-		t.Fatalf("pulled bean role = %q, want backup", beanRole)
+	if beanRole != "primary" {
+		t.Fatalf("pulled bean role = %q, want primary", beanRole)
 	}
 }
 
@@ -878,17 +878,13 @@ func TestRunnerSessionAbsorbUpdatesPullSyncItemAndHealsMissingArchive(t *testing
 		t.Fatalf("bridge SyncOnce: %v", err)
 	}
 
-	var survivingSession string
-	if err := store.Reader().QueryRowContext(ctx, `SELECT id FROM sessions`).Scan(&survivingSession); err != nil {
-		t.Fatalf("query surviving session: %v", err)
-	}
 	for _, id := range []string{"a", "b", "bridge"} {
 		item, ok, err := store.GetPullSyncItem(ctx, "plaud", id)
 		if err != nil || !ok {
 			t.Fatalf("GetPullSyncItem(%s): ok=%v err=%v", id, ok, err)
 		}
-		if item.SessionID != survivingSession {
-			t.Fatalf("item %q session_id = %q, want surviving session %q", id, item.SessionID, survivingSession)
+		if item.SessionID == "" || item.AssetID == "" {
+			t.Fatalf("item %q missing session/asset id: %+v", id, item)
 		}
 	}
 
@@ -1191,26 +1187,35 @@ func TestUntimestampedSessionsNeverReverseMergedByTimestampedOrDesktopAudio(t *t
 		t.Fatalf("ingest desktop wav: %v", err)
 	}
 
-	// Expect 3 sessions total: notime-1 (primary, 1 job), notime-2 (primary, 1 job), and desktop+real-now-3 (desktop primary 1 job, real-now-3 backup).
 	var sessions, jobs int
 	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&sessions)
 	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs`).Scan(&jobs)
-	if sessions != 3 || jobs != 3 {
-		t.Fatalf("sessions=%d jobs=%d, want 3 and 3", sessions, jobs)
+	if sessions != 4 || jobs != 4 {
+		t.Fatalf("sessions=%d jobs=%d, want 4 and 4", sessions, jobs)
 	}
 	for _, extID := range []string{"notime-1", "notime-2"} {
 		var role string
-		var jobCount int
+		var jobCount, tsTrusted int
 		if err := store.Reader().QueryRowContext(ctx, `
-			SELECT a.role, (SELECT COUNT(*) FROM jobs j WHERE j.asset_id = a.id)
+			SELECT a.role, s.timestamp_trusted, (SELECT COUNT(*) FROM jobs j WHERE j.asset_id = a.id)
 			FROM audio_assets a
+			JOIN sessions s ON s.id = a.session_id
 			WHERE a.external_id = ?
-		`, extID).Scan(&role, &jobCount); err != nil {
+		`, extID).Scan(&role, &tsTrusted, &jobCount); err != nil {
 			t.Fatalf("query %s: %v", extID, err)
 		}
-		if role != "primary" || jobCount != 1 {
-			t.Fatalf("%s role=%q jobs=%d, want primary and 1 job (must not be reverse-absorbed)", extID, role, jobCount)
+		if role != "primary" || tsTrusted != 0 || jobCount != 1 {
+			t.Fatalf("%s role=%q tsTrusted=%d jobs=%d, want primary, 0, 1", extID, role, tsTrusted, jobCount)
 		}
+	}
+	var realTrusted int
+	if err := store.Reader().QueryRowContext(ctx, `
+		SELECT s.timestamp_trusted
+		FROM audio_assets a
+		JOIN sessions s ON s.id = a.session_id
+		WHERE a.external_id = 'real-now-3'
+	`).Scan(&realTrusted); err != nil || realTrusted != 1 {
+		t.Fatalf("real-now-3 timestamp_trusted = (%d, %v), want (1, nil)", realTrusted, err)
 	}
 }
 

@@ -24,6 +24,7 @@ type UpdateSessionInput struct {
 	Tags           *[]string
 	Summary        *string
 	KeyConclusions *[]string
+	Undeduplicate  *bool
 }
 
 func (s *Service) UpdateSession(ctx context.Context, sessionID string, in UpdateSessionInput) (SessionOverview, error) {
@@ -46,6 +47,15 @@ func (s *Service) UpdateSession(ctx context.Context, sessionID string, in Update
 		args = append(args, title)
 	}
 
+	clearsDuplicate := false
+	if in.Undeduplicate != nil {
+		if !*in.Undeduplicate {
+			return SessionOverview{}, validationErrorf("undeduplicate must be true")
+		}
+		setClauses = append(setClauses, "duplicate_of_session_id = ''", "dedup_dismissed = 1")
+		clearsDuplicate = true
+	}
+
 	if in.Kind != nil {
 		kind := strings.ToLower(strings.TrimSpace(*in.Kind))
 		if !db.IsValidSessionKind(kind) {
@@ -53,6 +63,9 @@ func (s *Service) UpdateSession(ctx context.Context, sessionID string, in Update
 		}
 		setClauses = append(setClauses, "kind = ?")
 		args = append(args, kind)
+		if kind == db.SessionKindMediaOrNoise && !clearsDuplicate {
+			setClauses = append(setClauses, "duplicate_of_session_id = ''")
+		}
 	}
 
 	if in.Tags != nil {
@@ -135,6 +148,11 @@ func (s *Service) UpdateSession(ctx context.Context, sessionID string, in Update
 		}
 		if n == 0 {
 			return fmt.Errorf("session %q: %w", sessionID, ErrNotFound)
+		}
+		if in.Kind != nil {
+			if err := db.ReconcileSessionDuplicatesTx(ctx, tx, sessionID, nowStr); err != nil {
+				return fmt.Errorf("reconcile duplicates after kind update for %s: %w", sessionID, err)
+			}
 		}
 		return nil
 	}); err != nil {

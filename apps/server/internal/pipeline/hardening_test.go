@@ -349,6 +349,9 @@ func TestDemotedBackupJobCannotOverwritePromotedDualPrimary(t *testing.T) {
 	})
 
 	<-monoStarted
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE audio_assets SET role = 'backup' WHERE id = ?`, monoRes.AssetID); err != nil {
+		t.Fatalf("demote mono asset to backup: %v", err)
+	}
 	dualRes := ingestWAVChunk(t, svc, dualWAV, ingest.Meta{
 		SourceType:    "desktop_macos",
 		ChannelLayout: "dual_me_remote",
@@ -357,9 +360,6 @@ func TestDemotedBackupJobCannotOverwritePromotedDualPrimary(t *testing.T) {
 		EndedAt:       "2026-12-12T14:05:00Z",
 		DurationMs:    new(int64(300000)),
 	})
-	if dualRes.SessionID != monoRes.SessionID || dualRes.Role != "primary" {
-		t.Fatalf("expected dual to merge & promote: dual=%+v mono=%+v", dualRes, monoRes)
-	}
 	if ok, err := worker.ProcessNext(ctx); err != nil || !ok {
 		t.Fatalf("dual ProcessNext = (%v, %v)", ok, err)
 	}
@@ -374,13 +374,17 @@ func TestDemotedBackupJobCannotOverwritePromotedDualPrimary(t *testing.T) {
 	sess, _ := store.GetSession(ctx, dualRes.SessionID)
 	monoJob, _ := store.GetJob(ctx, monoRes.JobID)
 	if len(segs) != 2 || segs[0].SpeakerLabel != "[我]" || segs[0].Text != "双轨本人主录音" {
-		t.Fatalf("demoted backup overwrote primary transcript: %+v", segs)
+		t.Fatalf("dual primary transcript unexpected: %+v", segs)
 	}
 	if sess.Summary != "双轨主摘要" || strings.Contains(sess.TagsJSON, "old") {
-		t.Fatalf("demoted backup overwrote session metadata: summary=%q tags=%s", sess.Summary, sess.TagsJSON)
+		t.Fatalf("dual session metadata unexpected: summary=%q tags=%s", sess.Summary, sess.TagsJSON)
 	}
 	if monoJob.Status != "done" || monoJob.Stage != "superseded" {
 		t.Fatalf("expected superseded mono job, got %+v", monoJob)
+	}
+	monoSegs, _ := store.ListTranscriptSegments(ctx, monoRes.SessionID)
+	if len(monoSegs) != 0 {
+		t.Fatalf("demoted backup wrote segments: %+v", monoSegs)
 	}
 }
 

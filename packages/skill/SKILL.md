@@ -19,14 +19,14 @@ description: >-
    * 优先调用 `list_sessions(date="YYYY-MM-DD", timezone="Asia/Shanghai")`（按用户所在时区传入 IANA 时区或 `±HH:MM`；传入 `date` 时默认 `order="asc"` 正序返回当天时间轴），查看全天片段的起止时间、`kind` 与摘要，定位目标时段后再调用 `get_session_overview` 或 `get_transcript_page`。
    * 如需在某一天内按关键词定位，可直接调用 `search_memories(query=..., date="YYYY-MM-DD", timezone=...)`。
 2. **回答整体趋势 / 周期复盘类问题**（如“这周开了多久会”“各类对话和备忘各占多少”）：
-   * 优先调用 `get_voice_stats`（返回 `by_kind` 与 `hidden_noise_count`，默认排除 `media_or_noise`）和 `list_sessions`。
+   * 优先调用 `get_voice_stats`（返回 `by_kind`、`hidden_noise_count` 与 `hidden_duplicate_count`，默认排除 `media_or_noise` 与折叠重复副本）和 `list_sessions`。
 3. **查找特定人物、主题或历史细节**（如“上个月谁提过报价”）：
    * 先调用 `search_memories`（可按 `date`、`timezone`、`kind`、`source_type`、`speaker` 过滤）定位命中的 `session_id` 与时间戳片段；
-   * 需要背景时调用 `get_session_overview` 读 `kind`、摘要、关键结论、标签、说话人统计与当前 `pending_drafts`；
+   * 需要背景时调用 `get_session_overview` 读 `kind`、摘要、关键结论、标签、说话人统计、折叠副本关联（`duplicate_of_session_id` / `duplicate_sessions`）与当前 `pending_drafts`；
    * 只有在需要核对确切原话时，才调用 `get_transcript_page`（每次仅拉取 200~500 字，必要时按 `page` 或 `from_ms` 翻页）。
-4. **尊重默认折叠的噪声片段（`media_or_noise`）**：
-   * `list_sessions`、`search_memories` 默认 `include_noise=false`，会折叠电视/播客外放或环境杂音类片段，并在结果中返回 `hidden_noise_count`。
-   * 日常回答无需主动展开这些片段；只有在用户明确要求排查误判或查找媒体/环境声音时，才传 `include_noise=true` 或 `kind="media_or_noise"`。
+4. **尊重默认折叠的噪声片段（`media_or_noise`）与跨设备重复副本**：
+   * `list_sessions`、`search_memories` 与 `get_voice_stats` 默认 `include_noise=false` 且 `include_duplicates=false`，会折叠媒体外放/环境杂音（`hidden_noise_count`）以及已被电脑双轨完整覆盖的外部录音副本（`hidden_duplicate_count`）。
+   * 日常回答无需主动展开这些片段；只有在用户明确要求排查误判、查找媒体/环境声音或核对录音豆原始副本时，才传 `include_noise=true`、`kind="media_or_noise"` 或 `include_duplicates=true`（也可通过主会话概览中的 `duplicate_sessions` 直接查阅对应副本）。
 
 ## 2. 严格溯源，禁止编造
 

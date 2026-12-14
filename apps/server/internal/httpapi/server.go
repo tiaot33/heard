@@ -464,18 +464,29 @@ func (h *Handler) handleSearchMemories(w http.ResponseWriter, r *http.Request) {
 		includeNoise = parsed
 	}
 
+	var includeDuplicates bool
+	if rawDup := strings.TrimSpace(q.Get("include_duplicates")); rawDup != "" {
+		parsed, err := strconv.ParseBool(rawDup)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "include_duplicates must be a boolean")
+			return
+		}
+		includeDuplicates = parsed
+	}
+
 	out, err := h.appSvc.SearchMemories(r.Context(), service.SearchMemoriesInput{
-		Query:        queryText,
-		Date:         q.Get("date"),
-		Timezone:     q.Get("timezone"),
-		From:         q.Get("from"),
-		To:           q.Get("to"),
-		SourceType:   q.Get("source_type"),
-		SourceApp:    q.Get("source_app"),
-		Speaker:      q.Get("speaker"),
-		Kind:         q.Get("kind"),
-		IncludeNoise: includeNoise,
-		Limit:        limit,
+		Query:             queryText,
+		Date:              q.Get("date"),
+		Timezone:          q.Get("timezone"),
+		From:              q.Get("from"),
+		To:                q.Get("to"),
+		SourceType:        q.Get("source_type"),
+		SourceApp:         q.Get("source_app"),
+		Speaker:           q.Get("speaker"),
+		Kind:              q.Get("kind"),
+		IncludeNoise:      includeNoise,
+		IncludeDuplicates: includeDuplicates,
+		Limit:             limit,
 	})
 	if err != nil {
 		h.writeServiceError(w, "search memories", err)
@@ -510,6 +521,7 @@ func (h *Handler) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 		Summary        jsontext.Value `json:"summary"`
 		SummaryMD      jsontext.Value `json:"summary_md"`
 		KeyConclusions jsontext.Value `json:"key_conclusions"`
+		Undeduplicate  jsontext.Value `json:"undeduplicate"`
 	}
 	if err := json.Unmarshal(raw, &payload, json.RejectUnknownMembers(true)); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid session update body")
@@ -578,6 +590,19 @@ func (h *Handler) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		in.KeyConclusions = new(kc)
+	}
+
+	if len(payload.Undeduplicate) > 0 {
+		if payload.Undeduplicate.Kind() != 't' && payload.Undeduplicate.Kind() != 'f' {
+			writeError(w, http.StatusBadRequest, "undeduplicate must be a boolean")
+			return
+		}
+		var v bool
+		if err := json.Unmarshal(payload.Undeduplicate, &v); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid undeduplicate")
+			return
+		}
+		in.Undeduplicate = new(v)
 	}
 
 	out, err := h.appSvc.UpdateSession(r.Context(), sessionID, in)

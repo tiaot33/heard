@@ -6,7 +6,7 @@ import (
 	"fmt"
 )
 
-const schemaSQL = `
+const schemaTablesSQL = `
 CREATE TABLE IF NOT EXISTS sessions (
 	id TEXT PRIMARY KEY,
 	session_client_id TEXT,
@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 	tags_json TEXT NOT NULL DEFAULT '[]',
 	stats_json TEXT NOT NULL DEFAULT '{}',
 	timestamp_trusted INTEGER NOT NULL DEFAULT 1,
+	duplicate_of_session_id TEXT NOT NULL DEFAULT '',
+	dedup_dismissed INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -275,9 +277,13 @@ CREATE TABLE IF NOT EXISTS pull_sync_items (
 	PRIMARY KEY (source_name, external_id)
 );
 
+`
+
+const schemaIndexesSQL = `
 CREATE INDEX IF NOT EXISTS idx_sessions_time ON sessions(started_at, ended_at);
 CREATE INDEX IF NOT EXISTS idx_sessions_client_id ON sessions(session_client_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_kind ON sessions(kind);
+CREATE INDEX IF NOT EXISTS idx_sessions_duplicate_of ON sessions(duplicate_of_session_id);
 CREATE INDEX IF NOT EXISTS idx_raw_recordings_status ON raw_recordings(status);
 CREATE INDEX IF NOT EXISTS idx_raw_recordings_external ON raw_recordings(external_source, external_id);
 CREATE INDEX IF NOT EXISTS idx_audio_assets_session_id ON audio_assets(session_id);
@@ -312,13 +318,74 @@ func InitSchema(ctx context.Context, db *sql.DB) error {
 		}
 	}()
 
-	if _, err := conn.ExecContext(ctx, schemaSQL); err != nil {
-		return fmt.Errorf("exec schema: %w", err)
+	if _, err := conn.ExecContext(ctx, schemaTablesSQL); err != nil {
+		return fmt.Errorf("exec schema tables: %w", err)
+	}
+
+	if err := ensureSessionsColumns(ctx, conn); err != nil {
+		return err
+	}
+
+	if _, err := conn.ExecContext(ctx, schemaIndexesSQL); err != nil {
+		return fmt.Errorf("exec schema indexes: %w", err)
 	}
 
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return fmt.Errorf("commit schema: %w", err)
 	}
 	committed = true
+	return nil
+}
+
+func ensureSessionsColumns(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(sessions)`)
+	if err != nil {
+		return fmt.Errorf("inspect sessions table_info: %w", err)
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			dfltValue  sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &primaryKey); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan sessions table_info: %w", err)
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate sessions table_info: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close sessions table_info: %w", err)
+	}
+
+	additions := []struct {
+		name string
+		ddl  string
+	}{
+		{
+			name: "duplicate_of_session_id",
+			ddl:  `ALTER TABLE sessions ADD COLUMN duplicate_of_session_id TEXT NOT NULL DEFAULT ''`,
+		},
+		{
+			name: "dedup_dismissed",
+			ddl:  `ALTER TABLE sessions ADD COLUMN dedup_dismissed INTEGER NOT NULL DEFAULT 0`,
+		},
+	}
+	for _, col := range additions {
+		if existing[col.name] {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, col.ddl); err != nil {
+			return fmt.Errorf("add sessions column %s: %w", col.name, err)
+		}
+	}
 	return nil
 }

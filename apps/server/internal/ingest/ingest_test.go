@@ -294,29 +294,54 @@ func TestIngestSequentialAndConcurrentDeduplication(t *testing.T) {
 	}
 }
 
-func TestCrossDeviceOverlapMerge_DualThenMono(t *testing.T) {
+func TestCrossDeviceRecordingsStayIndependentAndSameClientIDMerges(t *testing.T) {
 	ctx := t.Context()
 	store, svc, _ := newTestEnv(t)
 
-	dualWAV := makeTestWAV(2, 48000, 10000, 0x31)
+	dualWAV0 := makeTestWAV(2, 48000, 10000, 0x31)
+	dualWAV1 := makeTestWAV(2, 48000, 10000, 0x33)
 	monoWAV := makeTestWAV(1, 16000, 10000, 0x32)
 
-	dualRes, err := svc.IngestStream(ctx, Meta{
-		SchemaVersion: SchemaVersion,
-		SourceType:    "desktop_macos",
-		SourceApp:     "tencent_meeting",
-		ChannelLayout: "dual_me_remote",
-		Codec:         "wav",
-		StartedAt:     "2026-12-12T09:00:00Z",
-		EndedAt:       "2026-12-12T09:10:00Z",
-		DurationMs:    new(int64(600000)),
-		SHA256:        sha256Hex(dualWAV),
-	}, "desktop.wav", bytes.NewReader(dualWAV))
+	dual0, err := svc.IngestStream(ctx, Meta{
+		SchemaVersion:   SchemaVersion,
+		SessionClientID: "desktop-sess-1",
+		ChunkIndex:      new(0),
+		IsFinalChunk:    new(false),
+		SourceType:      "desktop_macos",
+		SourceApp:       "tencent_meeting",
+		ChannelLayout:   "dual_me_remote",
+		Codec:           "wav",
+		StartedAt:       "2026-12-12T09:00:00Z",
+		EndedAt:         "2026-12-12T09:05:00Z",
+		DurationMs:      new(int64(300000)),
+		SHA256:          sha256Hex(dualWAV0),
+	}, "desktop-0.wav", bytes.NewReader(dualWAV0))
 	if err != nil {
-		t.Fatalf("ingest dual: %v", err)
+		t.Fatalf("ingest dual0: %v", err)
 	}
-	if dualRes.Role != "primary" || dualRes.JobID == "" {
-		t.Fatalf("unexpected dual result: %+v", dualRes)
+	if dual0.Role != "primary" || dual0.JobID == "" {
+		t.Fatalf("unexpected dual0 result: %+v", dual0)
+	}
+
+	dual1, err := svc.IngestStream(ctx, Meta{
+		SchemaVersion:   SchemaVersion,
+		SessionClientID: "desktop-sess-1",
+		ChunkIndex:      new(1),
+		IsFinalChunk:    new(true),
+		SourceType:      "desktop_macos",
+		SourceApp:       "tencent_meeting",
+		ChannelLayout:   "dual_me_remote",
+		Codec:           "wav",
+		StartedAt:       "2026-12-12T09:05:00Z",
+		EndedAt:         "2026-12-12T09:10:00Z",
+		DurationMs:      new(int64(300000)),
+		SHA256:          sha256Hex(dualWAV1),
+	}, "desktop-1.wav", bytes.NewReader(dualWAV1))
+	if err != nil {
+		t.Fatalf("ingest dual1: %v", err)
+	}
+	if dual1.SessionID != dual0.SessionID || dual1.Role != "primary" || dual1.JobID == dual0.JobID {
+		t.Fatalf("expected dual1 to append as primary chunk to %s, got %+v", dual0.SessionID, dual1)
 	}
 
 	monoRes, err := svc.IngestStream(ctx, Meta{
@@ -332,92 +357,15 @@ func TestCrossDeviceOverlapMerge_DualThenMono(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ingest mono: %v", err)
 	}
-
-	if monoRes.SessionID != dualRes.SessionID {
-		t.Fatalf("expected same session_id, got mono=%s dual=%s", monoRes.SessionID, dualRes.SessionID)
-	}
-	if monoRes.Role != "backup" {
-		t.Fatalf("expected mono role=backup, got %q", monoRes.Role)
+	if monoRes.SessionID == dual0.SessionID || monoRes.Role != "primary" || monoRes.JobID == "" {
+		t.Fatalf("expected overlapping mono to stay independent primary session, got %+v", monoRes)
 	}
 
-	var primaryAssetID string
-	if err := store.Reader().QueryRowContext(ctx, `SELECT primary_asset_id FROM sessions WHERE id = ?`, dualRes.SessionID).Scan(&primaryAssetID); err != nil {
-		t.Fatalf("query primary_asset_id: %v", err)
-	}
-	if primaryAssetID != dualRes.AssetID {
-		t.Fatalf("primary_asset_id = %s, want dual asset %s", primaryAssetID, dualRes.AssetID)
-	}
-
-	var jobCount int
-	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE session_id = ?`, dualRes.SessionID).Scan(&jobCount); err != nil {
-		t.Fatalf("count jobs: %v", err)
-	}
-	if jobCount != 1 {
-		t.Fatalf("jobs count = %d, want 1 (no duplicate primary job)", jobCount)
-	}
-}
-
-func TestCrossDeviceOverlapMerge_MonoThenDual(t *testing.T) {
-	ctx := t.Context()
-	store, svc, _ := newTestEnv(t)
-
-	monoWAV := makeTestWAV(1, 16000, 10000, 0x41)
-	dualWAV := makeTestWAV(2, 48000, 10000, 0x42)
-
-	monoRes, err := svc.IngestStream(ctx, Meta{
-		SchemaVersion: SchemaVersion,
-		SourceType:    "phone_memo",
-		ChannelLayout: "mono_mixed",
-		Codec:         "wav",
-		StartedAt:     "2026-12-12T10:00:00Z",
-		EndedAt:       "2026-12-12T10:15:00Z",
-		DurationMs:    new(int64(900000)),
-		SHA256:        sha256Hex(monoWAV),
-	}, "memo.wav", bytes.NewReader(monoWAV))
-	if err != nil {
-		t.Fatalf("ingest mono: %v", err)
-	}
-	if monoRes.Role != "primary" {
-		t.Fatalf("expected initial mono role=primary, got %q", monoRes.Role)
-	}
-
-	dualRes, err := svc.IngestStream(ctx, Meta{
-		SchemaVersion: SchemaVersion,
-		SourceType:    "desktop_macos",
-		SourceApp:     "feishu",
-		ChannelLayout: "dual_me_remote",
-		Codec:         "wav",
-		StartedAt:     "2026-12-12T10:01:00Z",
-		EndedAt:       "2026-12-12T10:14:00Z",
-		DurationMs:    new(int64(780000)),
-		SHA256:        sha256Hex(dualWAV),
-	}, "desktop.wav", bytes.NewReader(dualWAV))
-	if err != nil {
-		t.Fatalf("ingest dual: %v", err)
-	}
-
-	if dualRes.SessionID != monoRes.SessionID {
-		t.Fatalf("expected same session_id, got dual=%s mono=%s", dualRes.SessionID, monoRes.SessionID)
-	}
-	if dualRes.Role != "primary" {
-		t.Fatalf("expected dual role=primary, got %q", dualRes.Role)
-	}
-	if dualRes.JobID == "" || dualRes.JobID == monoRes.JobID {
-		t.Fatalf("expected fresh job for newly promoted dual primary, got dualJob=%q monoJob=%q", dualRes.JobID, monoRes.JobID)
-	}
-
-	var monoRole, dualRole, primaryAssetID string
-	if err := store.Reader().QueryRowContext(ctx, `SELECT role FROM audio_assets WHERE id = ?`, monoRes.AssetID).Scan(&monoRole); err != nil {
-		t.Fatalf("query mono role: %v", err)
-	}
-	if err := store.Reader().QueryRowContext(ctx, `SELECT role FROM audio_assets WHERE id = ?`, dualRes.AssetID).Scan(&dualRole); err != nil {
-		t.Fatalf("query dual role: %v", err)
-	}
-	if err := store.Reader().QueryRowContext(ctx, `SELECT primary_asset_id FROM sessions WHERE id = ?`, dualRes.SessionID).Scan(&primaryAssetID); err != nil {
-		t.Fatalf("query primary_asset_id: %v", err)
-	}
-	if monoRole != "backup" || dualRole != "primary" || primaryAssetID != dualRes.AssetID {
-		t.Fatalf("unexpected post-promotion state: monoRole=%q dualRole=%q primary_asset_id=%q (want %q)", monoRole, dualRole, primaryAssetID, dualRes.AssetID)
+	var sessionCount, dualJobs int
+	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&sessionCount)
+	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE session_id = ?`, dual0.SessionID).Scan(&dualJobs)
+	if sessionCount != 2 || dualJobs != 2 {
+		t.Fatalf("sessionCount=%d dualJobs=%d, want 2 and 2", sessionCount, dualJobs)
 	}
 }
 
@@ -574,5 +522,138 @@ func TestIngestSkipsUserDeletedPullSyncItem(t *testing.T) {
 	archivePath := filepath.Join(dataDir, "archive", "2026", "12", sha256Hex(wav)+".wav")
 	if _, err := os.Stat(archivePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected no archive file written for deleted pull_sync_item, stat err = %v", err)
+	}
+}
+
+func TestIngestAppendChunkClearsDuplicateOfAndPreservesDismissed(t *testing.T) {
+	ctx := t.Context()
+	store, svc, _ := newTestEnv(t)
+
+	wav0 := makeTestWAV(1, 16000, 2000, 0x61)
+	wav1 := makeTestWAV(1, 16000, 2000, 0x62)
+
+	res0, err := svc.IngestStream(ctx, Meta{
+		SchemaVersion:   SchemaVersion,
+		SessionClientID: "bean-multi-1",
+		ChunkIndex:      new(0),
+		IsFinalChunk:    new(false),
+		SourceType:      "offline_bean",
+		ChannelLayout:   "mono_mixed",
+		Codec:           "wav",
+		StartedAt:       "2026-12-14T08:00:00Z",
+		EndedAt:         "2026-12-14T08:02:00Z",
+		DurationMs:      new(int64(120000)),
+		SHA256:          sha256Hex(wav0),
+	}, "bean-0.wav", bytes.NewReader(wav0))
+	if err != nil {
+		t.Fatalf("ingest chunk 0: %v", err)
+	}
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		UPDATE sessions
+		SET status = 'done', duplicate_of_session_id = 'dual-primary', dedup_dismissed = 1
+		WHERE id = ?
+	`, res0.SessionID); err != nil {
+		t.Fatalf("mark folded session: %v", err)
+	}
+
+	res1, err := svc.IngestStream(ctx, Meta{
+		SchemaVersion:   SchemaVersion,
+		SessionClientID: "bean-multi-1",
+		ChunkIndex:      new(1),
+		IsFinalChunk:    new(true),
+		SourceType:      "offline_bean",
+		ChannelLayout:   "mono_mixed",
+		Codec:           "wav",
+		StartedAt:       "2026-12-14T08:02:00Z",
+		EndedAt:         "2026-12-14T08:04:00Z",
+		DurationMs:      new(int64(120000)),
+		SHA256:          sha256Hex(wav1),
+	}, "bean-1.wav", bytes.NewReader(wav1))
+	if err != nil {
+		t.Fatalf("ingest chunk 1: %v", err)
+	}
+	if res1.SessionID != res0.SessionID {
+		t.Fatalf("chunk 1 session=%q, want %q", res1.SessionID, res0.SessionID)
+	}
+
+	sess, err := store.GetSession(ctx, res0.SessionID)
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if sess.Status != "queued" {
+		t.Fatalf("status=%q, want queued", sess.Status)
+	}
+	if sess.DuplicateOfSessionID != "" {
+		t.Fatalf("duplicate_of_session_id=%q, want cleared on new primary chunk", sess.DuplicateOfSessionID)
+	}
+	if !sess.DedupDismissed {
+		t.Fatalf("dedup_dismissed=%v, want preserved true", sess.DedupDismissed)
+	}
+}
+
+func TestIngestAppendChunkToDoneDualReevaluatesFoldedChild(t *testing.T) {
+	ctx := t.Context()
+	store, svc, _ := newTestEnv(t)
+
+	wav0 := makeTestWAV(2, 16000, 2000, 0x71)
+	wav1 := makeTestWAV(2, 16000, 2000, 0x72)
+
+	res0, err := svc.IngestStream(ctx, Meta{
+		SchemaVersion:   SchemaVersion,
+		SessionClientID: "dual-multi-1",
+		ChunkIndex:      new(0),
+		IsFinalChunk:    new(false),
+		SourceType:      "desktop_macos",
+		ChannelLayout:   "dual_me_remote",
+		Codec:           "wav",
+		StartedAt:       "2026-12-14T09:00:00Z",
+		EndedAt:         "2026-12-14T09:02:00Z",
+		DurationMs:      new(int64(120000)),
+		SHA256:          sha256Hex(wav0),
+	}, "dual-0.wav", bytes.NewReader(wav0))
+	if err != nil {
+		t.Fatalf("ingest dual chunk 0: %v", err)
+	}
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		UPDATE sessions SET status = 'done' WHERE id = ?
+	`, res0.SessionID); err != nil {
+		t.Fatalf("mark dual done: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (
+			id, title, kind, duplicate_of_session_id, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at
+		) VALUES (
+			'bean-child-reopen', 'Bean Child', 'conversation', ?, 'offline_bean',
+			'2026-12-14T09:00:00Z', '2026-12-14T09:02:00Z', 120000, 'done',
+			'2026-12-14T09:02:00Z', '2026-12-14T09:02:00Z'
+		)
+	`, res0.SessionID); err != nil {
+		t.Fatalf("seed folded bean child: %v", err)
+	}
+
+	if _, err := svc.IngestStream(ctx, Meta{
+		SchemaVersion:   SchemaVersion,
+		SessionClientID: "dual-multi-1",
+		ChunkIndex:      new(1),
+		IsFinalChunk:    new(true),
+		SourceType:      "desktop_macos",
+		ChannelLayout:   "dual_me_remote",
+		Codec:           "wav",
+		StartedAt:       "2026-12-14T09:02:00Z",
+		EndedAt:         "2026-12-14T09:04:00Z",
+		DurationMs:      new(int64(120000)),
+		SHA256:          sha256Hex(wav1),
+	}, "dual-1.wav", bytes.NewReader(wav1)); err != nil {
+		t.Fatalf("ingest dual chunk 1: %v", err)
+	}
+
+	child, err := store.GetSession(ctx, "bean-child-reopen")
+	if err != nil {
+		t.Fatalf("GetSession bean-child-reopen: %v", err)
+	}
+	if child.DuplicateOfSessionID != "" {
+		t.Fatalf("bean-child-reopen duplicate_of_session_id = %q, want empty after dual reopened to queued", child.DuplicateOfSessionID)
 	}
 }

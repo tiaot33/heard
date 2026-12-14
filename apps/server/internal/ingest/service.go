@@ -24,15 +24,12 @@ import (
 )
 
 const (
-	rolePrimary                = "primary"
-	roleBackup                 = "backup"
-	roleRaw                    = "raw"
-	layoutDualMeRemote         = "dual_me_remote"
-	pointProximityRange        = 30 * time.Second
-	staleTempFileAge           = time.Hour
-	defaultContinuousMinDur    = 20 * time.Minute
-	defaultMinSpeechDur        = 2 * time.Second
-	minUncoveredTailForNoMerge = 5 * time.Minute
+	rolePrimary             = "primary"
+	roleBackup              = "backup"
+	roleRaw                 = "raw"
+	layoutDualMeRemote      = "dual_me_remote"
+	staleTempFileAge        = time.Hour
+	defaultContinuousMinDur = 20 * time.Minute
 )
 
 var allowedExtensions = map[string]string{
@@ -85,9 +82,9 @@ func WithContinuousAudio(cfg ContinuousAudioConfig) ServiceOption {
 }
 
 type IngestOptions struct {
-	DisableTimeOverlapMerge bool
-	PullSyncSource          string
-	PullSyncExternalID      string
+	TimestampUntrusted bool
+	PullSyncSource     string
+	PullSyncExternalID string
 }
 
 type StagedFile struct {
@@ -140,9 +137,8 @@ func NewService(store *db.Store, archiveDir string, logger *slog.Logger, opts ..
 		logger:     logger,
 		now:        func() time.Time { return time.Now().UTC() },
 		continuous: ContinuousAudioConfig{
-			Enabled:           true,
-			MinDuration:       defaultContinuousMinDur,
-			MinSpeechDuration: defaultMinSpeechDur,
+			Enabled:     true,
+			MinDuration: defaultContinuousMinDur,
 		},
 	}
 	for _, opt := range opts {
@@ -455,7 +451,7 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 			rawID := uuid.NewV7().String()
 			tagsJSON := marshalTags(meta.Tags)
 			tsTrustedInt := 1
-			if opts.DisableTimeOverlapMerge {
+			if opts.TimestampUntrusted {
 				tsTrustedInt = 0
 			}
 			if _, err := tx.ExecContext(ctx, `
@@ -514,33 +510,25 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 		}
 
 		var (
-			matchedSessions []sessionRecord
-			clientSessionID string
+			target   sessionRecord
+			hasMatch bool
 		)
-		if opts.DisableTimeOverlapMerge {
-			if meta.SessionClientID != "" {
-				rec, ok, qErr := querySessionByClientID(ctx, tx, meta.SessionClientID)
-				if qErr != nil {
-					return qErr
-				}
-				if ok {
-					matchedSessions = []sessionRecord{rec}
-					clientSessionID = rec.ID
-				}
+		if meta.SessionClientID != "" {
+			rec, ok, qErr := querySessionByClientID(ctx, tx, meta.SessionClientID)
+			if qErr != nil {
+				return qErr
 			}
-		} else {
-			var matchErr error
-			matchedSessions, clientSessionID, matchErr = findMatchingSessions(ctx, tx, meta, startTime, endTime)
-			if matchErr != nil {
-				return matchErr
+			if ok {
+				target = rec
+				hasMatch = true
 			}
 		}
 
-		if len(matchedSessions) == 0 {
+		if !hasMatch {
 			sessionID := uuid.NewV7().String()
 			tagsJSON := marshalTags(meta.Tags)
 			tsTrustedInt := 1
-			if opts.DisableTimeOverlapMerge {
+			if opts.TimestampUntrusted {
 				tsTrustedInt = 0
 			}
 			kind := initialSessionKind(meta)
@@ -588,12 +576,6 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 				}
 			}
 
-			if meta.ChannelLayout == layoutDualMeRemote && !opts.DisableTimeOverlapMerge && endTime.After(startTime) {
-				if err := s.subtractDesktopWindowFromSlicedEpisodesTx(ctx, tx, sessionID, startTime, endTime, nowStr); err != nil {
-					return err
-				}
-			}
-
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -615,33 +597,10 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 			return nil
 		}
 
-		target, others, err := selectTargetSession(ctx, tx, matchedSessions, clientSessionID, startTime, endTime)
-		if err != nil {
-			return err
-		}
-
-		for _, other := range others {
-			if err := absorbSession(ctx, tx, &target, other); err != nil {
-				return err
-			}
-		}
-
-		role, needNewJob, demoteNonDual, hasDualPrimary, err := decideMergedRole(ctx, tx, &target, meta, startTime, endTime)
-		if err != nil {
-			return err
-		}
-
-		sessionHasDual := hasDualPrimary || (meta.ChannelLayout == layoutDualMeRemote && role == rolePrimary)
-		if sessionHasDual {
-			if err := demoteNonDualAndPruneJobs(ctx, tx, target.ID); err != nil {
-				return err
-			}
-		}
-
 		if err := insertAudioAsset(ctx, tx, assetInsert{
 			id:               assetID,
 			sessionID:        target.ID,
-			role:             role,
+			role:             rolePrimary,
 			meta:             meta,
 			isFinalChunk:     isFinalInt,
 			startTime:        startTime,
@@ -658,48 +617,29 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 
 		mergedStart := target.StartTime
 		mergedEnd := target.EndTime
-		mergedDuration := target.DurationMs
-		if role == rolePrimary {
-			if startTime.Before(mergedStart) {
-				mergedStart = startTime
-			}
-			if endTime.After(mergedEnd) {
-				mergedEnd = endTime
-			}
-			mergedDuration = max(target.DurationMs, mergedEnd.Sub(mergedStart).Milliseconds())
+		if startTime.Before(mergedStart) {
+			mergedStart = startTime
 		}
+		if endTime.After(mergedEnd) {
+			mergedEnd = endTime
+		}
+		mergedDuration := max(target.DurationMs, mergedEnd.Sub(mergedStart).Milliseconds())
 
-		primaryAssetID := target.PrimaryAssetID
-		sourceType := target.SourceType
-		sourceApp := target.SourceApp
-		deviceName := target.DeviceName
 		title := target.Title
-		status := target.Status
-		sessionClientID := target.SessionClientID
-
 		if title == "" && meta.TitleHint != "" {
 			title = meta.TitleHint
 		}
-		if demoteNonDual {
-			primaryAssetID = assetID
-			sourceType = meta.SourceType
-			sourceApp = cmp.Or(meta.SourceApp, sourceApp)
-			deviceName = cmp.Or(meta.DeviceName, deviceName)
-			sessionClientID = cmp.Or(meta.SessionClientID, sessionClientID)
+		sourceApp := cmp.Or(target.SourceApp, meta.SourceApp)
+		deviceName := cmp.Or(target.DeviceName, meta.DeviceName)
+		sessionClientID := cmp.Or(target.SessionClientID, meta.SessionClientID)
+		status := target.Status
+		if status == "done" || status == "failed" {
 			status = "queued"
-		} else {
-			sourceApp = cmp.Or(sourceApp, meta.SourceApp)
-			deviceName = cmp.Or(deviceName, meta.DeviceName)
-			sessionClientID = cmp.Or(sessionClientID, meta.SessionClientID)
-			if needNewJob && (status == "done" || status == "failed") {
-				status = "queued"
-			}
 		}
-
 		mergedTags := mergeTagsJSON(target.TagsJSON, meta.Tags)
 
 		kind := target.Kind
-		if demoteNonDual || meta.ChannelLayout == layoutDualMeRemote {
+		if meta.ChannelLayout == layoutDualMeRemote {
 			kind = db.SessionKindMeeting
 		}
 		if !db.IsValidSessionKind(kind) {
@@ -710,38 +650,28 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 			UPDATE sessions
 			SET session_client_id = ?, title = ?, kind = ?, source_type = ?, source_app = ?, device_name = ?,
 			    started_at = ?, ended_at = ?, duration_ms = ?, primary_asset_id = ?,
-			    status = ?, tags_json = ?, updated_at = ?
+			    status = ?, duplicate_of_session_id = '', tags_json = ?, updated_at = ?
 			WHERE id = ?
 		`,
-			nullIfEmpty(sessionClientID), title, kind, sourceType, sourceApp, deviceName,
-			formatTime(mergedStart), formatTime(mergedEnd), mergedDuration, primaryAssetID,
+			nullIfEmpty(sessionClientID), title, kind, target.SourceType, sourceApp, deviceName,
+			formatTime(mergedStart), formatTime(mergedEnd), mergedDuration, target.PrimaryAssetID,
 			status, mergedTags, nowStr, target.ID,
 		); err != nil {
 			return fmt.Errorf("update merged session: %w", err)
 		}
+		if target.Status == "done" && status != "done" {
+			if err := db.ReconcileSessionDuplicatesTx(ctx, tx, target.ID, nowStr); err != nil {
+				return fmt.Errorf("reconcile duplicates after reopening session %s: %w", target.ID, err)
+			}
+		}
 
-		var jobID, jobStatus string
-		if needNewJob {
-			jobID, err = insertJob(ctx, tx, target.ID, assetID, nowStr)
-			if err != nil {
-				return err
-			}
-			jobStatus = "queued"
-		} else {
-			jobID, jobStatus, err = lookupSessionPrimaryJob(ctx, tx, target.ID, primaryAssetID)
-			if err != nil {
-				return err
-			}
+		jobID, err := insertJob(ctx, tx, target.ID, assetID, nowStr)
+		if err != nil {
+			return err
 		}
 
 		if trackPullSync {
 			if err := upsertPullSyncItemTx(ctx, tx, pullSyncSource, pullSyncExternalID, assetID, target.ID, "", meta.SHA256, nowStr); err != nil {
-				return err
-			}
-		}
-
-		if meta.ChannelLayout == layoutDualMeRemote && role == rolePrimary && !opts.DisableTimeOverlapMerge && endTime.After(startTime) {
-			if err := s.subtractDesktopWindowFromSlicedEpisodesTx(ctx, tx, target.ID, startTime, endTime, nowStr); err != nil {
 				return err
 			}
 		}
@@ -760,9 +690,9 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 			JobID:        jobID,
 			SessionID:    target.ID,
 			AssetID:      assetID,
-			Role:         role,
+			Role:         rolePrimary,
 			Deduplicated: false,
-			Status:       jobStatus,
+			Status:       "queued",
 		}
 		return nil
 	})
@@ -837,13 +767,6 @@ func (s *Service) shouldRouteContinuousRaw(meta Meta, durationMs int64) bool {
 	return durationMs >= s.continuous.MinDuration.Milliseconds()
 }
 
-func (s *Service) minSpeechDurationMs() int64 {
-	if s.continuous.MinSpeechDuration > 0 {
-		return s.continuous.MinSpeechDuration.Milliseconds()
-	}
-	return defaultMinSpeechDur.Milliseconds()
-}
-
 func initialSessionKind(meta Meta) string {
 	if meta.ChannelLayout == layoutDualMeRemote || db.IsMeetingSourceApp(meta.SourceApp) {
 		return db.SessionKindMeeting
@@ -852,172 +775,6 @@ func initialSessionKind(meta Meta) string {
 		return db.SessionKindVoiceNote
 	}
 	return db.SessionKindConversation
-}
-
-func hasLargeUncoveredTail(monoDur, overlap time.Duration) bool {
-	if monoDur <= 0 {
-		return false
-	}
-	uncovered := monoDur - overlap
-	return uncovered >= minUncoveredTailForNoMerge && overlap*2 < monoDur
-}
-
-func sessionHasDualPrimary(ctx context.Context, tx *sql.Tx, sessionID string) (bool, error) {
-	var exists bool
-	if err := tx.QueryRowContext(ctx, `
-		SELECT EXISTS(
-			SELECT 1 FROM audio_assets
-			WHERE session_id = ? AND role = 'primary' AND channel_layout = ?
-		)
-	`, sessionID, layoutDualMeRemote).Scan(&exists); err != nil {
-		return false, fmt.Errorf("check session dual primary: %w", err)
-	}
-	return exists, nil
-}
-
-func findMatchingSessions(ctx context.Context, tx *sql.Tx, meta Meta, start, end time.Time) ([]sessionRecord, string, error) {
-	matched := make(map[string]sessionRecord)
-	var clientSessionID string
-
-	if meta.SessionClientID != "" {
-		rec, ok, err := querySessionByClientID(ctx, tx, meta.SessionClientID)
-		if err != nil {
-			return nil, "", err
-		}
-		if ok {
-			matched[rec.ID] = rec
-			clientSessionID = rec.ID
-		}
-	}
-
-	minEnded := formatTime(start.Add(-2 * time.Minute))
-	maxStarted := formatTime(end.Add(2 * time.Minute))
-
-	rows, err := tx.QueryContext(ctx, `
-		SELECT id, COALESCE(session_client_id, ''), title, kind, source_recording_id, source_type, source_app, device_name,
-		       started_at, ended_at, duration_ms, COALESCE(primary_asset_id, ''), status, tags_json
-		FROM sessions
-		WHERE timestamp_trusted = 1
-		  AND started_at <= ? AND ended_at >= ?
-		ORDER BY started_at ASC, id ASC
-	`, maxStarted, minEnded)
-	if err != nil {
-		return nil, "", fmt.Errorf("query candidate sessions: %w", err)
-	}
-
-	var candidates []sessionRecord
-	for rows.Next() {
-		rec, ok, err := scanSessionRow(rows)
-		if err != nil {
-			_ = rows.Close()
-			return nil, "", err
-		}
-		if !ok {
-			continue
-		}
-		if _, exists := matched[rec.ID]; exists {
-			continue
-		}
-		if _, overlaps := intervalsOverlap(start, end, rec.StartTime, rec.EndTime); !overlaps {
-			continue
-		}
-		candidates = append(candidates, rec)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, "", fmt.Errorf("iterate candidate sessions: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, "", fmt.Errorf("close candidate sessions: %w", err)
-	}
-
-	incomingDual := meta.ChannelLayout == layoutDualMeRemote
-	incomingDur := end.Sub(start)
-
-	if incomingDual {
-		for _, rec := range candidates {
-			if rec.SourceRecordingID != "" {
-				continue
-			}
-			recDual, err := sessionHasDualPrimary(ctx, tx, rec.ID)
-			if err != nil {
-				return nil, "", err
-			}
-			if !recDual {
-				monoDur := rec.EndTime.Sub(rec.StartTime)
-				overlap, _ := intervalsOverlap(start, end, rec.StartTime, rec.EndTime)
-				if hasLargeUncoveredTail(monoDur, overlap) {
-					continue
-				}
-			}
-			matched[rec.ID] = rec
-		}
-	} else {
-		var dualMatches []sessionRecord
-		var nonDualMatches []sessionRecord
-		for _, rec := range candidates {
-			recDual, err := sessionHasDualPrimary(ctx, tx, rec.ID)
-			if err != nil {
-				return nil, "", err
-			}
-			overlap, _ := intervalsOverlap(start, end, rec.StartTime, rec.EndTime)
-			if recDual {
-				if hasLargeUncoveredTail(incomingDur, overlap) {
-					continue
-				}
-				dualMatches = append(dualMatches, rec)
-			} else {
-				recDur := rec.EndTime.Sub(rec.StartTime)
-				if hasLargeUncoveredTail(incomingDur, overlap) || hasLargeUncoveredTail(recDur, overlap) {
-					continue
-				}
-				nonDualMatches = append(nonDualMatches, rec)
-			}
-		}
-		if len(dualMatches) == 1 {
-			matched[dualMatches[0].ID] = dualMatches[0]
-		} else if len(dualMatches) == 0 {
-			for _, rec := range nonDualMatches {
-				matched[rec.ID] = rec
-			}
-		}
-	}
-
-	result := make([]sessionRecord, 0, len(matched))
-	for _, rec := range matched {
-		result = append(result, rec)
-	}
-	slices.SortFunc(result, func(a, b sessionRecord) int {
-		if c := a.StartTime.Compare(b.StartTime); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.ID, b.ID)
-	})
-	return result, clientSessionID, nil
-}
-
-func scanSessionRow(scanner interface{ Scan(...any) error }) (sessionRecord, bool, error) {
-	var (
-		rec            sessionRecord
-		started, ended string
-	)
-	if err := scanner.Scan(
-		&rec.ID, &rec.SessionClientID, &rec.Title, &rec.Kind, &rec.SourceRecordingID, &rec.SourceType, &rec.SourceApp, &rec.DeviceName,
-		&started, &ended, &rec.DurationMs, &rec.PrimaryAssetID, &rec.Status, &rec.TagsJSON,
-	); err != nil {
-		return sessionRecord{}, false, fmt.Errorf("scan candidate session: %w", err)
-	}
-	st, err := time.Parse(time.RFC3339Nano, started)
-	if err != nil {
-		return sessionRecord{}, false, nil
-	}
-	et, err := time.Parse(time.RFC3339Nano, ended)
-	if err != nil {
-		et = st.Add(time.Duration(rec.DurationMs) * time.Millisecond)
-	}
-	rec.StartTime = st.UTC()
-	rec.EndTime = et.UTC()
-	return rec, true, nil
 }
 
 func querySessionByClientID(ctx context.Context, tx *sql.Tx, clientID string) (sessionRecord, bool, error) {
@@ -1057,229 +814,6 @@ func querySessionByClientID(ctx context.Context, tx *sql.Tx, clientID string) (s
 	rec.StartTime = st.UTC()
 	rec.EndTime = et.UTC()
 	return rec, true, nil
-}
-
-func selectTargetSession(ctx context.Context, tx *sql.Tx, sessions []sessionRecord, clientSessionID string, start, end time.Time) (sessionRecord, []sessionRecord, error) {
-	if len(sessions) == 1 {
-		return sessions[0], nil, nil
-	}
-
-	hasDual := make(map[string]bool, len(sessions))
-	for _, rec := range sessions {
-		var exists bool
-		if err := tx.QueryRowContext(ctx, `
-			SELECT EXISTS(
-				SELECT 1 FROM audio_assets
-				WHERE session_id = ? AND role = 'primary' AND channel_layout = ?
-			)
-		`, rec.ID, layoutDualMeRemote).Scan(&exists); err != nil {
-			return sessionRecord{}, nil, fmt.Errorf("check session dual primary: %w", err)
-		}
-		hasDual[rec.ID] = exists
-	}
-
-	bestIdx := 0
-	for i := 1; i < len(sessions); i++ {
-		if sessionPriorityLess(sessions[i], sessions[bestIdx], hasDual, clientSessionID, start, end) {
-			bestIdx = i
-		}
-	}
-
-	target := sessions[bestIdx]
-	others := make([]sessionRecord, 0, len(sessions)-1)
-	for i, rec := range sessions {
-		if i != bestIdx {
-			others = append(others, rec)
-		}
-	}
-	return target, others, nil
-}
-
-func sessionPriorityLess(a, b sessionRecord, hasDual map[string]bool, clientSessionID string, start, end time.Time) bool {
-	if hasDual[a.ID] != hasDual[b.ID] {
-		return hasDual[a.ID]
-	}
-	aClient := a.ID == clientSessionID
-	bClient := b.ID == clientSessionID
-	if aClient != bClient {
-		return aClient
-	}
-	aOverlap, _ := intervalsOverlap(start, end, a.StartTime, a.EndTime)
-	bOverlap, _ := intervalsOverlap(start, end, b.StartTime, b.EndTime)
-	if aOverlap != bOverlap {
-		return aOverlap > bOverlap
-	}
-	if c := a.StartTime.Compare(b.StartTime); c != 0 {
-		return c < 0
-	}
-	return a.ID < b.ID
-}
-
-func absorbSession(ctx context.Context, tx *sql.Tx, target *sessionRecord, other sessionRecord) error {
-	for _, stmt := range []string{
-		`UPDATE audio_assets SET session_id = ? WHERE session_id = ?`,
-		`UPDATE jobs SET session_id = ? WHERE session_id = ?`,
-		`UPDATE transcript_segments SET session_id = ? WHERE session_id = ?`,
-		`UPDATE semantic_chunks SET session_id = ? WHERE session_id = ?`,
-		`UPDATE edit_drafts SET session_id = ? WHERE session_id = ?`,
-		`UPDATE pull_sync_items SET session_id = ? WHERE session_id = ?`,
-		`UPDATE OR IGNORE session_speakers SET session_id = ? WHERE session_id = ?`,
-	} {
-		if _, err := tx.ExecContext(ctx, stmt, target.ID, other.ID); err != nil {
-			return fmt.Errorf("re-parent absorbed session %s: %w", other.ID, err)
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM session_speakers WHERE session_id = ?`, other.ID); err != nil {
-		return fmt.Errorf("cleanup absorbed session speakers %s: %w", other.ID, err)
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, other.ID); err != nil {
-		return fmt.Errorf("delete absorbed session %s: %w", other.ID, err)
-	}
-
-	if other.StartTime.Before(target.StartTime) {
-		target.StartTime = other.StartTime
-	}
-	if other.EndTime.After(target.EndTime) {
-		target.EndTime = other.EndTime
-	}
-	target.DurationMs = max(target.DurationMs, other.DurationMs, target.EndTime.Sub(target.StartTime).Milliseconds())
-	target.Title = cmp.Or(target.Title, other.Title)
-	target.SourceApp = cmp.Or(target.SourceApp, other.SourceApp)
-	target.DeviceName = cmp.Or(target.DeviceName, other.DeviceName)
-	target.SessionClientID = cmp.Or(target.SessionClientID, other.SessionClientID)
-
-	var otherTags []string
-	_ = json.Unmarshal([]byte(other.TagsJSON), &otherTags)
-	target.TagsJSON = mergeTagsJSON(target.TagsJSON, otherTags)
-	return nil
-}
-
-func demoteNonDualAndPruneJobs(ctx context.Context, tx *sql.Tx, sessionID string) error {
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE audio_assets
-		SET role = 'backup'
-		WHERE session_id = ? AND role = 'primary' AND channel_layout != ?
-	`, sessionID, layoutDualMeRemote); err != nil {
-		return fmt.Errorf("demote prior primary assets: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM jobs
-		WHERE session_id = ?
-		  AND status = 'queued'
-		  AND asset_id IN (
-		      SELECT id FROM audio_assets
-		      WHERE session_id = ? AND role = 'backup'
-		  )
-	`, sessionID, sessionID); err != nil {
-		return fmt.Errorf("delete queued jobs for demoted backup assets: %w", err)
-	}
-	return nil
-}
-
-func intervalsOverlap(aStart, aEnd, bStart, bEnd time.Time) (time.Duration, bool) {
-	aPos := aEnd.After(aStart)
-	bPos := bEnd.After(bStart)
-
-	switch {
-	case aPos && bPos:
-		if aStart.Before(bEnd) && bStart.Before(aEnd) {
-			lo := aStart
-			if bStart.After(lo) {
-				lo = bStart
-			}
-			hi := aEnd
-			if bEnd.Before(hi) {
-				hi = bEnd
-			}
-			return hi.Sub(lo), true
-		}
-		return 0, false
-	case aPos && !bPos:
-		if !bStart.Before(aStart) && !bStart.After(aEnd) {
-			return 0, true
-		}
-		return 0, false
-	case !aPos && bPos:
-		if !aStart.Before(bStart) && !aStart.After(bEnd) {
-			return 0, true
-		}
-		return 0, false
-	default:
-		diff := aStart.Sub(bStart)
-		if diff < 0 {
-			diff = -diff
-		}
-		if diff <= pointProximityRange {
-			return pointProximityRange - diff, true
-		}
-		return 0, false
-	}
-}
-
-func decideMergedRole(ctx context.Context, tx *sql.Tx, session *sessionRecord, meta Meta, startTime, endTime time.Time) (role string, needNewJob bool, demoteNonDual bool, hasDualPrimary bool, err error) {
-	rows, err := tx.QueryContext(ctx, `
-		SELECT COALESCE(session_client_id, ''), role, channel_layout, started_at, ended_at
-		FROM audio_assets
-		WHERE session_id = ?
-	`, session.ID)
-	if err != nil {
-		return "", false, false, false, fmt.Errorf("query session assets: %w", err)
-	}
-	defer rows.Close()
-
-	var (
-		hasNonDualPrimary   bool
-		sameClientSession   = meta.SessionClientID != "" && meta.SessionClientID == session.SessionClientID
-		overlapsDualPrimary bool
-	)
-	for rows.Next() {
-		var clientID, assetRole, layout, started, ended string
-		if err := rows.Scan(&clientID, &assetRole, &layout, &started, &ended); err != nil {
-			return "", false, false, false, fmt.Errorf("scan session asset: %w", err)
-		}
-		if meta.SessionClientID != "" && clientID == meta.SessionClientID {
-			sameClientSession = true
-		}
-		if assetRole != rolePrimary {
-			continue
-		}
-		if layout == layoutDualMeRemote {
-			hasDualPrimary = true
-			st, err1 := time.Parse(time.RFC3339Nano, started)
-			et, err2 := time.Parse(time.RFC3339Nano, ended)
-			if err1 == nil && err2 == nil {
-				if _, overlaps := intervalsOverlap(startTime, endTime, st.UTC(), et.UTC()); overlaps {
-					overlapsDualPrimary = true
-				}
-			}
-		} else {
-			hasNonDualPrimary = true
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return "", false, false, false, fmt.Errorf("iterate session assets: %w", err)
-	}
-
-	incomingDual := meta.ChannelLayout == layoutDualMeRemote
-
-	if sameClientSession {
-		if incomingDual {
-			return rolePrimary, true, hasNonDualPrimary, hasDualPrimary, nil
-		}
-		if !hasDualPrimary {
-			return rolePrimary, true, false, hasDualPrimary, nil
-		}
-		return roleBackup, false, false, hasDualPrimary, nil
-	}
-
-	if incomingDual {
-		if !overlapsDualPrimary {
-			return rolePrimary, true, hasNonDualPrimary, hasDualPrimary, nil
-		}
-		return roleBackup, false, false, hasDualPrimary, nil
-	}
-
-	return roleBackup, false, false, hasDualPrimary, nil
 }
 
 type assetInsert struct {
@@ -1823,507 +1357,4 @@ func isUniqueSHA256Error(err error) bool {
 	msg := err.Error()
 	return strings.Contains(msg, "UNIQUE constraint failed") &&
 		(strings.Contains(msg, "audio_assets.sha256") || strings.Contains(msg, "raw_recordings.sha256"))
-}
-
-type slicedEpisodeRow struct {
-	assetID          string
-	sessionID        string
-	rawRecordingID   string
-	sourceType       string
-	sourceApp        string
-	deviceName       string
-	channelLayout    string
-	sampleRateHz     int
-	codec            string
-	startedAt        string
-	endedAt          string
-	durationMs       int64
-	byteSize         int64
-	storagePath      string
-	originalFilename string
-	metaJSON         string
-	externalSource   string
-	externalID       string
-	sourceOffsetMs   int64
-	sourceEndMs      int64
-	speechMapJSON    string
-	activeSpansJSON  string
-	title            string
-	kind             string
-	tagsJSON         string
-	rawSHA256        string
-	rawStartedAt     string
-}
-
-type remainingEpisodePiece struct {
-	startMs     int64
-	endMs       int64
-	speechMap   []db.SpeechSpanMap
-	activeSpans []db.SpeechSegment
-}
-
-func (s *Service) subtractDesktopWindowFromSlicedEpisodesTx(ctx context.Context, tx *sql.Tx, desktopSessionID string, desktopStart, desktopEnd time.Time, nowStr string) error {
-	rows, err := tx.QueryContext(ctx, `
-		SELECT a.id, a.session_id, a.raw_recording_id, a.source_type, a.source_app, a.device_name,
-		       a.channel_layout, a.sample_rate_hz, a.codec, a.started_at, a.ended_at, a.duration_ms,
-		       a.byte_size, a.storage_path, a.original_filename, a.meta_json, a.external_source, a.external_id,
-		       a.source_offset_ms, a.source_end_ms, a.speech_map_json, a.active_spans_json,
-		       s.title, s.kind, s.tags_json, r.sha256, r.started_at
-		FROM audio_assets a
-		JOIN sessions s ON s.id = a.session_id
-		JOIN raw_recordings r ON r.id = a.raw_recording_id
-		WHERE a.role = 'primary'
-		  AND a.raw_recording_id != ''
-		  AND a.session_id != ?
-		  AND s.timestamp_trusted = 1
-		  AND unixepoch(a.ended_at, 'subsec') > unixepoch(?, 'subsec')
-		  AND unixepoch(a.started_at, 'subsec') < unixepoch(?, 'subsec')
-		ORDER BY unixepoch(a.started_at, 'subsec') ASC, a.id ASC
-	`, desktopSessionID, formatTime(desktopStart), formatTime(desktopEnd))
-	if err != nil {
-		return fmt.Errorf("query overlapping sliced episodes: %w", err)
-	}
-
-	var candidates []slicedEpisodeRow
-	for rows.Next() {
-		var r slicedEpisodeRow
-		if err := rows.Scan(
-			&r.assetID, &r.sessionID, &r.rawRecordingID, &r.sourceType, &r.sourceApp, &r.deviceName,
-			&r.channelLayout, &r.sampleRateHz, &r.codec, &r.startedAt, &r.endedAt, &r.durationMs,
-			&r.byteSize, &r.storagePath, &r.originalFilename, &r.metaJSON, &r.externalSource, &r.externalID,
-			&r.sourceOffsetMs, &r.sourceEndMs, &r.speechMapJSON, &r.activeSpansJSON,
-			&r.title, &r.kind, &r.tagsJSON, &r.rawSHA256, &r.rawStartedAt,
-		); err != nil {
-			_ = rows.Close()
-			return fmt.Errorf("scan overlapping sliced episode: %w", err)
-		}
-		candidates = append(candidates, r)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return fmt.Errorf("iterate overlapping sliced episodes: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("close overlapping sliced episodes: %w", err)
-	}
-	if len(candidates) == 0 {
-		return nil
-	}
-
-	minSpeechMs := s.minSpeechDurationMs()
-	affectedRawIDs := make(map[string]struct{})
-
-	for _, ep := range candidates {
-		rawStart, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(ep.rawStartedAt))
-		if err != nil {
-			continue
-		}
-		rawStart = rawStart.UTC()
-
-		epOffS := ep.sourceOffsetMs
-		epOffE := ep.sourceEndMs
-		if epOffE <= epOffS {
-			st, err1 := time.Parse(time.RFC3339Nano, strings.TrimSpace(ep.startedAt))
-			et, err2 := time.Parse(time.RFC3339Nano, strings.TrimSpace(ep.endedAt))
-			if err1 != nil || err2 != nil || !et.After(st) {
-				continue
-			}
-			epOffS = max(int64(0), st.UTC().Sub(rawStart).Milliseconds())
-			epOffE = max(epOffS, et.UTC().Sub(rawStart).Milliseconds())
-		}
-		if epOffE <= epOffS {
-			continue
-		}
-
-		deskOffS := desktopStart.UTC().Sub(rawStart).Milliseconds()
-		deskOffE := desktopEnd.UTC().Sub(rawStart).Milliseconds()
-		ovS := max(epOffS, deskOffS)
-		ovE := min(epOffE, deskOffE)
-		if ovE <= ovS {
-			continue
-		}
-
-		if err := upsertWindowedBackupAssetTx(ctx, tx, desktopSessionID, ep, rawStart, ovS, ovE, nowStr); err != nil {
-			return err
-		}
-
-		pieces := computeRemainingEpisodePieces(epOffS, epOffE, ovS, ovE, ep.speechMapJSON, ep.activeSpansJSON, minSpeechMs)
-		affectedRawIDs[ep.rawRecordingID] = struct{}{}
-
-		if len(pieces) == 0 {
-			if err := deleteSlicedEpisodeSessionTx(ctx, tx, ep.sessionID); err != nil {
-				return err
-			}
-			continue
-		}
-
-		if err := updateSlicedEpisodePieceTx(ctx, tx, ep, rawStart, pieces[0], nowStr); err != nil {
-			return err
-		}
-		for _, extra := range pieces[1:] {
-			if err := insertSlicedEpisodePieceTx(ctx, tx, ep, rawStart, extra, nowStr); err != nil {
-				return err
-			}
-		}
-	}
-
-	for rawID := range affectedRawIDs {
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE raw_recordings
-			SET episode_count = (
-				SELECT COUNT(DISTINCT session_id) FROM audio_assets
-				WHERE raw_recording_id = ? AND role = 'primary'
-			),
-			updated_at = ?
-			WHERE id = ?
-		`, rawID, nowStr, rawID); err != nil {
-			return fmt.Errorf("sync raw_recordings episode_count %s: %w", rawID, err)
-		}
-	}
-	return nil
-}
-
-func upsertWindowedBackupAssetTx(ctx context.Context, tx *sql.Tx, desktopSessionID string, ep slicedEpisodeRow, rawStart time.Time, ovS, ovE int64, nowStr string) error {
-	var (
-		existingID   string
-		existingOffS int64
-		existingOffE int64
-	)
-	err := tx.QueryRowContext(ctx, `
-		SELECT id, source_offset_ms, source_end_ms
-		FROM audio_assets
-		WHERE session_id = ?
-		  AND role = 'backup'
-		  AND raw_recording_id = ?
-		  AND source_offset_ms <= ?
-		  AND source_end_ms >= ?
-		ORDER BY source_offset_ms ASC, id ASC
-		LIMIT 1
-	`, desktopSessionID, ep.rawRecordingID, ovE, ovS).Scan(&existingID, &existingOffS, &existingOffE)
-	if err == nil {
-		newS := min(existingOffS, ovS)
-		newE := max(existingOffE, ovE)
-		if newS == existingOffS && newE == existingOffE {
-			return nil
-		}
-		bkStart := rawStart.Add(time.Duration(newS) * time.Millisecond)
-		bkEnd := rawStart.Add(time.Duration(newE) * time.Millisecond)
-		derivedSHA := db.DeriveWindowAssetSHA256(ep.rawSHA256, roleBackup, newS, newE, desktopSessionID)
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE audio_assets
-			SET started_at = ?, ended_at = ?, duration_ms = ?,
-			    source_offset_ms = ?, source_end_ms = ?, sha256 = ?
-			WHERE id = ?
-		`, formatTime(bkStart), formatTime(bkEnd), newE-newS, newS, newE, derivedSHA, existingID); err != nil {
-			return fmt.Errorf("coalesce backup audio asset: %w", err)
-		}
-		return nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("query existing backup audio asset: %w", err)
-	}
-
-	bkStart := rawStart.Add(time.Duration(ovS) * time.Millisecond)
-	bkEnd := rawStart.Add(time.Duration(ovE) * time.Millisecond)
-	assetID := uuid.NewV7().String()
-	derivedSHA := db.DeriveWindowAssetSHA256(ep.rawSHA256, roleBackup, ovS, ovE, desktopSessionID)
-	if _, err := tx.ExecContext(ctx, `
-		INSERT OR IGNORE INTO audio_assets (
-			id, session_id, chunk_index, is_final_chunk, role,
-			source_type, source_app, device_name, channel_layout, sample_rate_hz, codec,
-			started_at, ended_at, duration_ms, sha256, byte_size, storage_path,
-			original_filename, meta_json, external_source, external_id,
-			source_offset_ms, source_end_ms, speech_map_json, active_spans_json, raw_recording_id, created_at
-		) VALUES (?, ?, 0, 1, 'backup', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?)
-	`,
-		assetID, desktopSessionID,
-		ep.sourceType, ep.sourceApp, ep.deviceName, ep.channelLayout, ep.sampleRateHz, ep.codec,
-		formatTime(bkStart), formatTime(bkEnd), ovE-ovS, derivedSHA, ep.byteSize, ep.storagePath,
-		ep.originalFilename, ep.metaJSON, ep.externalSource, ep.externalID,
-		ovS, ovE, ep.rawRecordingID, nowStr,
-	); err != nil {
-		return fmt.Errorf("insert reverse-arrival backup audio asset: %w", err)
-	}
-	return nil
-}
-
-func computeRemainingEpisodePieces(epOffS, epOffE, ovS, ovE int64, speechMapJSON, activeSpansJSON string, minSpeechMs int64) []remainingEpisodePiece {
-	var uncovered []db.SpeechSegment
-	if ovS > epOffS {
-		uncovered = append(uncovered, db.SpeechSegment{StartMs: epOffS, EndMs: ovS})
-	}
-	if epOffE > ovE {
-		uncovered = append(uncovered, db.SpeechSegment{StartMs: ovE, EndMs: epOffE})
-	}
-	if len(uncovered) == 0 {
-		return nil
-	}
-
-	var origSpans []db.SpeechSpanMap
-	if strings.TrimSpace(speechMapJSON) != "" {
-		_ = json.Unmarshal([]byte(speechMapJSON), &origSpans)
-	}
-	if len(origSpans) == 0 {
-		dur := epOffE - epOffS
-		origSpans = []db.SpeechSpanMap{{OrigStartMs: 0, OrigEndMs: dur, ClipStartMs: 0, ClipEndMs: dur}}
-	}
-
-	var origActive []db.SpeechSegment
-	if strings.TrimSpace(activeSpansJSON) != "" {
-		_ = json.Unmarshal([]byte(activeSpansJSON), &origActive)
-	}
-	hasExplicitActive := len(origActive) > 0
-	var padMs int64
-	if hasExplicitActive {
-		padLeft := max(int64(0), origActive[0].StartMs-epOffS)
-		padRight := max(int64(0), epOffE-origActive[len(origActive)-1].EndMs)
-		padMs = max(padLeft, padRight)
-	} else {
-		origActive = make([]db.SpeechSegment, 0, len(origSpans))
-		for _, sp := range origSpans {
-			if sp.OrigEndMs > sp.OrigStartMs {
-				origActive = append(origActive, db.SpeechSegment{
-					StartMs: epOffS + sp.OrigStartMs,
-					EndMs:   epOffS + sp.OrigEndMs,
-				})
-			}
-		}
-	}
-
-	var out []remainingEpisodePiece
-	for _, unc := range uncovered {
-		var remActive []db.SpeechSegment
-		var activeMs int64
-		for _, a := range origActive {
-			s := max(a.StartMs, unc.StartMs)
-			e := min(a.EndMs, unc.EndMs)
-			if e > s {
-				remActive = append(remActive, db.SpeechSegment{StartMs: s, EndMs: e})
-				activeMs += e - s
-			}
-		}
-		if len(remActive) == 0 || activeMs < minSpeechMs {
-			continue
-		}
-
-		loBound := unc.StartMs
-		hiBound := unc.EndMs
-		if hasExplicitActive {
-			loBound = max(unc.StartMs, remActive[0].StartMs-padMs)
-			hiBound = min(unc.EndMs, remActive[len(remActive)-1].EndMs+padMs)
-		}
-
-		var clipped []db.SpeechSegment
-		for _, sp := range origSpans {
-			s := max(epOffS+sp.OrigStartMs, loBound)
-			e := min(epOffS+sp.OrigEndMs, hiBound)
-			if e <= s {
-				continue
-			}
-			if !hasSpanOverlap(s, e, remActive) {
-				continue
-			}
-			clipped = append(clipped, db.SpeechSegment{StartMs: s, EndMs: e})
-		}
-		if len(clipped) == 0 {
-			clipped = remActive
-		}
-
-		newStart := clipped[0].StartMs
-		newEnd := clipped[len(clipped)-1].EndMs
-		newMap := make([]db.SpeechSpanMap, 0, len(clipped))
-		var clipCursor int64
-		for _, c := range clipped {
-			origS := c.StartMs - newStart
-			origE := c.EndMs - newStart
-			dur := origE - origS
-			if dur <= 0 {
-				continue
-			}
-			newMap = append(newMap, db.SpeechSpanMap{
-				OrigStartMs: origS,
-				OrigEndMs:   origE,
-				ClipStartMs: clipCursor,
-				ClipEndMs:   clipCursor + dur,
-			})
-			clipCursor += dur
-		}
-		out = append(out, remainingEpisodePiece{
-			startMs:     newStart,
-			endMs:       newEnd,
-			speechMap:   newMap,
-			activeSpans: remActive,
-		})
-	}
-	return out
-}
-
-func hasSpanOverlap(s, e int64, spans []db.SpeechSegment) bool {
-	for _, a := range spans {
-		if a.EndMs > s && a.StartMs < e {
-			return true
-		}
-	}
-	return false
-}
-
-func deleteSlicedEpisodeSessionTx(ctx context.Context, tx *sql.Tx, sessionID string) error {
-	for _, stmt := range []string{
-		`DELETE FROM transcript_segments WHERE session_id = ?`,
-		`DELETE FROM semantic_chunks WHERE session_id = ?`,
-		`DELETE FROM edit_drafts WHERE session_id = ?`,
-		`DELETE FROM jobs WHERE session_id = ?`,
-		`DELETE FROM session_speakers WHERE session_id = ?`,
-		`DELETE FROM audio_assets WHERE session_id = ?`,
-		`DELETE FROM sessions WHERE id = ?`,
-	} {
-		if _, err := tx.ExecContext(ctx, stmt, sessionID); err != nil {
-			return fmt.Errorf("delete covered sliced episode %s: %w", sessionID, err)
-		}
-	}
-	return nil
-}
-
-func updateSlicedEpisodePieceTx(ctx context.Context, tx *sql.Tx, ep slicedEpisodeRow, rawStart time.Time, piece remainingEpisodePiece, nowStr string) error {
-	epStart := rawStart.Add(time.Duration(piece.startMs) * time.Millisecond)
-	epEnd := rawStart.Add(time.Duration(piece.endMs) * time.Millisecond)
-	durMs := piece.endMs - piece.startMs
-
-	var speechMapJSON string
-	if len(piece.speechMap) > 0 {
-		b, err := json.Marshal(piece.speechMap)
-		if err != nil {
-			return fmt.Errorf("marshal trimmed speech map: %w", err)
-		}
-		speechMapJSON = string(b)
-	}
-	var activeSpansJSON string
-	if len(piece.activeSpans) > 0 {
-		b, err := json.Marshal(piece.activeSpans)
-		if err != nil {
-			return fmt.Errorf("marshal trimmed active spans: %w", err)
-		}
-		activeSpansJSON = string(b)
-	}
-
-	derivedSHA := db.DeriveWindowAssetSHA256(ep.rawSHA256, rolePrimary, piece.startMs, piece.endMs, "")
-
-	for _, stmt := range []string{
-		`DELETE FROM transcript_segments WHERE session_id = ?`,
-		`DELETE FROM semantic_chunks WHERE session_id = ?`,
-		`DELETE FROM session_speakers WHERE session_id = ?`,
-		`DELETE FROM jobs WHERE session_id = ?`,
-	} {
-		if _, err := tx.ExecContext(ctx, stmt, ep.sessionID); err != nil {
-			return fmt.Errorf("reset trimmed sliced episode %s: %w", ep.sessionID, err)
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM edit_drafts WHERE session_id = ? AND source = 'pipeline'`, ep.sessionID); err != nil {
-		return fmt.Errorf("reset pipeline drafts for trimmed episode %s: %w", ep.sessionID, err)
-	}
-
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE audio_assets
-		SET started_at = ?, ended_at = ?, duration_ms = ?, sha256 = ?,
-		    source_offset_ms = ?, source_end_ms = ?, speech_map_json = ?, active_spans_json = ?,
-		    asr_done = 0, correction_done = 0
-		WHERE id = ?
-	`, formatTime(epStart), formatTime(epEnd), durMs, derivedSHA,
-		piece.startMs, piece.endMs, speechMapJSON, activeSpansJSON, ep.assetID); err != nil {
-		return fmt.Errorf("update trimmed sliced episode asset %s: %w", ep.assetID, err)
-	}
-
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE sessions
-		SET started_at = ?, ended_at = ?, duration_ms = ?, status = 'queued',
-		    summary = '', key_conclusions_json = '[]', stats_json = '{}', updated_at = ?
-		WHERE id = ?
-	`, formatTime(epStart), formatTime(epEnd), durMs, nowStr, ep.sessionID); err != nil {
-		return fmt.Errorf("update trimmed sliced episode session %s: %w", ep.sessionID, err)
-	}
-
-	jobID := uuid.NewV7().String()
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO jobs (
-			id, session_id, asset_id, raw_recording_id, job_type, status, stage,
-			attempts, max_attempts, created_at, updated_at
-		) VALUES (?, ?, ?, NULL, 'transcribe', 'queued', 'sliced', 0, 3, ?, ?)
-	`, jobID, ep.sessionID, ep.assetID, nowStr, nowStr); err != nil {
-		return fmt.Errorf("requeue trimmed sliced episode job: %w", err)
-	}
-	return nil
-}
-
-func insertSlicedEpisodePieceTx(ctx context.Context, tx *sql.Tx, ep slicedEpisodeRow, rawStart time.Time, piece remainingEpisodePiece, nowStr string) error {
-	epStart := rawStart.Add(time.Duration(piece.startMs) * time.Millisecond)
-	epEnd := rawStart.Add(time.Duration(piece.endMs) * time.Millisecond)
-	durMs := piece.endMs - piece.startMs
-
-	var speechMapJSON string
-	if len(piece.speechMap) > 0 {
-		b, err := json.Marshal(piece.speechMap)
-		if err != nil {
-			return fmt.Errorf("marshal split speech map: %w", err)
-		}
-		speechMapJSON = string(b)
-	}
-	var activeSpansJSON string
-	if len(piece.activeSpans) > 0 {
-		b, err := json.Marshal(piece.activeSpans)
-		if err != nil {
-			return fmt.Errorf("marshal split active spans: %w", err)
-		}
-		activeSpansJSON = string(b)
-	}
-
-	sessionID := uuid.NewV7().String()
-	assetID := uuid.NewV7().String()
-	jobID := uuid.NewV7().String()
-	kind := ep.kind
-	if !db.IsValidSessionKind(kind) {
-		kind = db.SessionKindConversation
-	}
-	derivedSHA := db.DeriveWindowAssetSHA256(ep.rawSHA256, rolePrimary, piece.startMs, piece.endMs, "")
-
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO sessions (
-			id, title, kind, source_recording_id, source_type, source_app, device_name,
-			started_at, ended_at, duration_ms, primary_asset_id, status,
-			tags_json, timestamp_trusted, created_at, updated_at
-		) VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 1, ?, ?)
-	`,
-		sessionID, kind, ep.rawRecordingID, ep.sourceType, ep.sourceApp, ep.deviceName,
-		formatTime(epStart), formatTime(epEnd), durMs, assetID,
-		cmp.Or(ep.tagsJSON, "[]"), nowStr, nowStr,
-	); err != nil {
-		return fmt.Errorf("insert split sliced episode session: %w", err)
-	}
-
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO audio_assets (
-			id, session_id, chunk_index, is_final_chunk, role,
-			source_type, source_app, device_name, channel_layout, sample_rate_hz, codec,
-			started_at, ended_at, duration_ms, sha256, byte_size, storage_path,
-			original_filename, meta_json, external_source, external_id,
-			source_offset_ms, source_end_ms, speech_map_json, active_spans_json, raw_recording_id, created_at
-		) VALUES (?, ?, 0, 1, 'primary', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`,
-		assetID, sessionID,
-		ep.sourceType, ep.sourceApp, ep.deviceName, ep.channelLayout, ep.sampleRateHz, ep.codec,
-		formatTime(epStart), formatTime(epEnd), durMs, derivedSHA, ep.byteSize, ep.storagePath,
-		ep.originalFilename, ep.metaJSON, ep.externalSource, ep.externalID,
-		piece.startMs, piece.endMs, speechMapJSON, activeSpansJSON, ep.rawRecordingID, nowStr,
-	); err != nil {
-		return fmt.Errorf("insert split sliced episode asset: %w", err)
-	}
-
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO jobs (
-			id, session_id, asset_id, raw_recording_id, job_type, status, stage,
-			attempts, max_attempts, created_at, updated_at
-		) VALUES (?, ?, ?, NULL, 'transcribe', 'queued', 'sliced', 0, 3, ?, ?)
-	`, jobID, sessionID, assetID, nowStr, nowStr); err != nil {
-		return fmt.Errorf("insert split sliced episode job: %w", err)
-	}
-	return nil
 }

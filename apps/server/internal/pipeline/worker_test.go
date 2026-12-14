@@ -1107,7 +1107,7 @@ func TestWorkerMultiAssetWaitsForConcurrentCorrectionBeforeFinalize(t *testing.T
 	}
 }
 
-func TestWorkerCorrectionSurvivesSessionMerge(t *testing.T) {
+func TestWorkerCorrectionAcrossSameClientIDMultiChunk(t *testing.T) {
 	ctx := t.Context()
 	dataDir := t.TempDir()
 	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
@@ -1121,7 +1121,7 @@ func TestWorkerCorrectionSurvivesSessionMerge(t *testing.T) {
 		t.Fatalf("ingest.NewService: %v", err)
 	}
 
-	ingestOne := func(name string, tone float64, startedAt string, durMs int64) ingest.Result {
+	ingestChunk := func(name string, chunkIdx int, isFinal bool, tone float64, startedAt string, durMs int64) ingest.Result {
 		t.Helper()
 		wavPath := filepath.Join(t.TempDir(), name)
 		synthesizeStereoToneWAV(t, wavPath, 16000, 0.5, tone, tone*2)
@@ -1130,14 +1130,17 @@ func TestWorkerCorrectionSurvivesSessionMerge(t *testing.T) {
 		f, _ := os.Open(wavPath)
 		defer f.Close()
 		res, err := svc.IngestStream(ctx, ingest.Meta{
-			SchemaVersion: ingest.SchemaVersion,
-			SourceType:    "desktop_macos",
-			SourceApp:     "feishu",
-			ChannelLayout: "mono_mixed",
-			Codec:         "wav",
-			StartedAt:     startedAt,
-			DurationMs:    new(durMs),
-			SHA256:        hex.EncodeToString(sum[:]),
+			SchemaVersion:   ingest.SchemaVersion,
+			SessionClientID: "client-corr-1",
+			ChunkIndex:      new(chunkIdx),
+			IsFinalChunk:    new(isFinal),
+			SourceType:      "desktop_macos",
+			SourceApp:       "feishu",
+			ChannelLayout:   "mono_mixed",
+			Codec:           "wav",
+			StartedAt:       startedAt,
+			DurationMs:      new(durMs),
+			SHA256:          hex.EncodeToString(sum[:]),
 		}, name, f)
 		if err != nil {
 			t.Fatalf("IngestStream %s: %v", name, err)
@@ -1145,16 +1148,13 @@ func TestWorkerCorrectionSurvivesSessionMerge(t *testing.T) {
 		return res
 	}
 
-	s1 := ingestOne("s1.wav", 440, "2026-12-12T10:00:00Z", 60000)
-	s2 := ingestOne("s2.wav", 660, "2026-12-12T10:02:00Z", 60000)
-	if s1.SessionID == s2.SessionID {
-		t.Fatal("expected s1 and s2 to start as distinct sessions")
+	c1 := ingestChunk("c1.wav", 0, false, 440, "2026-12-12T10:00:00Z", 60000)
+	c2 := ingestChunk("c2.wav", 1, true, 660, "2026-12-12T10:01:00Z", 60000)
+	if c1.SessionID != c2.SessionID {
+		t.Fatalf("expected same session_id for same session_client_id, got %s vs %s", c1.SessionID, c2.SessionID)
 	}
 
-	s2InCorrect := make(chan struct{})
-	releaseS2 := make(chan struct{})
 	var asrCalls atomic.Int32
-
 	worker, err := NewWorker(WorkerConfig{
 		Store:   store,
 		DataDir: dataDir,
@@ -1166,8 +1166,6 @@ func TestWorkerCorrectionSurvivesSessionMerge(t *testing.T) {
 		}},
 		Corrector: fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
 			if len(req.Window) > 0 && strings.Contains(req.Window[0].Text, "飞数妙计") {
-				close(s2InCorrect)
-				<-releaseS2
 				return provider.CorrectTranscriptResult{
 					Edits: []provider.CorrectionEdit{{Seq: req.Window[0].Seq, From: "飞数妙计", To: "飞书妙记"}},
 				}, nil
@@ -1179,48 +1177,22 @@ func TestWorkerCorrectionSurvivesSessionMerge(t *testing.T) {
 		t.Fatalf("NewWorker: %v", err)
 	}
 
-	// Finish s1 completely first.
-	if processed, err := worker.ProcessNext(ctx); !processed || err != nil {
-		t.Fatalf("s1 ProcessNext = (%v, %v)", processed, err)
+	for range 2 {
+		if processed, err := worker.ProcessNext(ctx); !processed || err != nil {
+			t.Fatalf("ProcessNext = (%v, %v)", processed, err)
+		}
 	}
 
-	// Start s2 and pause inside correcting.
-	var wg sync.WaitGroup
-	var errS2 error
-	wg.Go(func() {
-		_, errS2 = worker.ProcessNext(ctx)
-	})
-	<-s2InCorrect
-
-	// Bridge s1 and s2 via an overlapping recording so ingest merges s2 into s1.
-	bridge := ingestOne("bridge.wav", 880, "2026-12-12T10:00:10Z", 120000)
-	if bridge.SessionID != s1.SessionID {
-		t.Fatalf("expected bridge to merge into s1 (%s), got %s", s1.SessionID, bridge.SessionID)
-	}
-
-	close(releaseS2)
-	wg.Wait()
-	if errS2 != nil {
-		t.Fatalf("s2 worker failed after merge: %v", errS2)
-	}
-
-	asset2, err := store.GetAudioAsset(ctx, s2.AssetID)
+	asset2, err := store.GetAudioAsset(ctx, c2.AssetID)
 	if err != nil {
-		t.Fatalf("GetAudioAsset s2: %v", err)
+		t.Fatalf("GetAudioAsset c2: %v", err)
 	}
-	if asset2.SessionID != s1.SessionID || asset2.Role != "primary" || !asset2.CorrectionDone {
-		t.Fatalf("merged primary asset2 unexpected state: %+v", asset2)
+	if asset2.SessionID != c1.SessionID || asset2.Role != "primary" || !asset2.CorrectionDone {
+		t.Fatalf("chunk asset2 unexpected state: %+v", asset2)
 	}
-	job2, err := store.GetJob(ctx, s2.JobID)
-	if err != nil {
-		t.Fatalf("GetJob s2: %v", err)
-	}
-	if job2.Status != "done" || job2.Stage != "done" {
-		t.Fatalf("merged job2 should complete as done (not superseded): %+v", job2)
-	}
-	chunks, err := store.ListSemanticChunks(ctx, s1.SessionID)
+	chunks, err := store.ListSemanticChunks(ctx, c1.SessionID)
 	if err != nil || len(chunks) == 0 {
-		t.Fatalf("merged session semantic chunks = (%d, %v)", len(chunks), err)
+		t.Fatalf("session semantic chunks = (%d, %v)", len(chunks), err)
 	}
 	var allChunkText strings.Builder
 	for _, ch := range chunks {
@@ -1228,7 +1200,7 @@ func TestWorkerCorrectionSurvivesSessionMerge(t *testing.T) {
 		allChunkText.WriteByte('\n')
 	}
 	if !strings.Contains(allChunkText.String(), "第一段会议内容") || !strings.Contains(allChunkText.String(), "飞书妙记") {
-		t.Fatalf("merged session chunks missing corrected s2 content: %q", allChunkText.String())
+		t.Fatalf("session chunks missing corrected c2 content: %q", allChunkText.String())
 	}
 }
 

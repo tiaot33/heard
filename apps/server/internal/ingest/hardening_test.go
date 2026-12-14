@@ -257,225 +257,57 @@ func TestCodecPrecedenceOverFilenameExtension(t *testing.T) {
 	}
 }
 
-func TestMonoThenDualPrunesDemotedBackupJob(t *testing.T) {
+func TestMultiChunkSameClientIDAggregatesWithoutCrossDeviceMerge(t *testing.T) {
 	ctx := t.Context()
 	store, svc, _ := newTestEnv(t)
 
-	monoWAV := makeTestWAV(1, 16000, 10000, 0x71)
-	dualWAV := makeTestWAV(2, 48000, 10000, 0x72)
+	p0 := makeTestWAV(1, 8000, 1000, 0xa1)
+	p1 := makeTestWAV(1, 8000, 1000, 0xa2)
+	d0 := makeTestWAV(2, 16000, 1000, 0xa3)
+	d1 := makeTestWAV(2, 16000, 1000, 0xa4)
 
-	monoMeta := Meta{
-		SchemaVersion: SchemaVersion,
-		SourceType:    "phone_memo",
-		ChannelLayout: "mono_mixed",
-		Codec:         "wav",
-		StartedAt:     "2026-12-12T10:00:00Z",
-		EndedAt:       "2026-12-12T10:15:00Z",
-		DurationMs:    new(int64(900000)),
-		SHA256:        sha256Hex(monoWAV),
-	}
-	if _, err := svc.IngestStream(ctx, monoMeta, "memo.wav", bytes.NewReader(monoWAV)); err != nil {
-		t.Fatalf("ingest mono: %v", err)
-	}
-
-	dualRes, err := svc.IngestStream(ctx, Meta{
-		SchemaVersion: SchemaVersion,
-		SourceType:    "desktop_macos",
-		ChannelLayout: "dual_me_remote",
-		Codec:         "wav",
-		StartedAt:     "2026-12-12T10:01:00Z",
-		EndedAt:       "2026-12-12T10:14:00Z",
-		DurationMs:    new(int64(780000)),
-		SHA256:        sha256Hex(dualWAV),
-	}, "desktop.wav", bytes.NewReader(dualWAV))
+	rP0, err := svc.IngestStream(ctx, Meta{
+		SchemaVersion: SchemaVersion, SessionClientID: "phone-1", ChunkIndex: new(0), IsFinalChunk: new(false),
+		SourceType: "phone_memo", ChannelLayout: "mono_mixed", Codec: "wav",
+		StartedAt: "2026-12-12T14:00:00Z", EndedAt: "2026-12-12T14:01:00Z", DurationMs: new(int64(60000)), SHA256: sha256Hex(p0),
+	}, "p0.wav", bytes.NewReader(p0))
 	if err != nil {
-		t.Fatalf("ingest dual: %v", err)
+		t.Fatalf("p0: %v", err)
 	}
-
-	var queuedTotal, queuedBackup int
-	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE session_id = ? AND status = 'queued'`, dualRes.SessionID).Scan(&queuedTotal); err != nil {
-		t.Fatalf("count queued jobs: %v", err)
-	}
-	if err := store.Reader().QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM jobs j JOIN audio_assets a ON a.id = j.asset_id
-		WHERE j.session_id = ? AND j.status = 'queued' AND a.role = 'backup'
-	`, dualRes.SessionID).Scan(&queuedBackup); err != nil {
-		t.Fatalf("count backup queued jobs: %v", err)
-	}
-	if queuedTotal != 1 || queuedBackup != 0 {
-		t.Fatalf("queuedTotal=%d queuedBackup=%d, want 1 and 0", queuedTotal, queuedBackup)
-	}
-
-	repeatRes, err := svc.IngestStream(ctx, monoMeta, "memo.wav", bytes.NewReader(monoWAV))
+	rD0, err := svc.IngestStream(ctx, Meta{
+		SchemaVersion: SchemaVersion, SessionClientID: "mac-2", ChunkIndex: new(0), IsFinalChunk: new(false),
+		SourceType: "desktop_macos", ChannelLayout: "dual_me_remote", Codec: "wav",
+		StartedAt: "2026-12-12T14:00:00Z", EndedAt: "2026-12-12T14:00:50Z", DurationMs: new(int64(50000)), SHA256: sha256Hex(d0),
+	}, "d0.wav", bytes.NewReader(d0))
 	if err != nil {
-		t.Fatalf("repeat mono failed: %v", err)
+		t.Fatalf("d0: %v", err)
 	}
-	if !repeatRes.Deduplicated || repeatRes.Role != "backup" || repeatRes.JobID != dualRes.JobID {
-		t.Fatalf("repeat mono = %+v, want role=backup job_id=%s", repeatRes, dualRes.JobID)
-	}
-}
-
-func TestTwoDisjointDesktopDualsUnderOneExternalRecording(t *testing.T) {
-	ctx := t.Context()
-	store, svc, _ := newTestEnv(t)
-
-	extWAV := makeTestWAV(1, 8000, 1000, 0x81)
-	d1WAV := makeTestWAV(2, 16000, 1000, 0x82)
-	d2WAV := makeTestWAV(2, 16000, 1000, 0x83)
-
-	if _, err := svc.IngestStream(ctx, Meta{
-		SchemaVersion: SchemaVersion,
-		SourceType:    "phone_memo",
-		ChannelLayout: "mono_mixed",
-		Codec:         "wav",
-		StartedAt:     "2026-12-12T11:00:00Z",
-		EndedAt:       "2026-12-12T11:02:00Z",
-		DurationMs:    new(int64(120000)),
-		SHA256:        sha256Hex(extWAV),
-	}, "phone.wav", bytes.NewReader(extWAV)); err != nil {
-		t.Fatalf("ingest external: %v", err)
-	}
-
-	r1, err := svc.IngestStream(ctx, Meta{
-		SchemaVersion:   SchemaVersion,
-		SessionClientID: "mac-a",
-		SourceType:      "desktop_macos",
-		ChannelLayout:   "dual_me_remote",
-		Codec:           "wav",
-		StartedAt:       "2026-12-12T11:00:00Z",
-		EndedAt:         "2026-12-12T11:00:45Z",
-		DurationMs:      new(int64(45000)),
-		SHA256:          sha256Hex(d1WAV),
-	}, "d1.wav", bytes.NewReader(d1WAV))
+	rP1, err := svc.IngestStream(ctx, Meta{
+		SchemaVersion: SchemaVersion, SessionClientID: "phone-1", ChunkIndex: new(1), IsFinalChunk: new(true),
+		SourceType: "phone_memo", ChannelLayout: "mono_mixed", Codec: "wav",
+		StartedAt: "2026-12-12T14:01:00Z", EndedAt: "2026-12-12T14:02:00Z", DurationMs: new(int64(60000)), SHA256: sha256Hex(p1),
+	}, "p1.wav", bytes.NewReader(p1))
 	if err != nil {
-		t.Fatalf("ingest d1: %v", err)
+		t.Fatalf("p1: %v", err)
 	}
-
-	r2, err := svc.IngestStream(ctx, Meta{
-		SchemaVersion:   SchemaVersion,
-		SessionClientID: "mac-b",
-		SourceType:      "desktop_macos",
-		ChannelLayout:   "dual_me_remote",
-		Codec:           "wav",
-		StartedAt:       "2026-12-12T11:01:10Z",
-		EndedAt:         "2026-12-12T11:01:55Z",
-		DurationMs:      new(int64(45000)),
-		SHA256:          sha256Hex(d2WAV),
-	}, "d2.wav", bytes.NewReader(d2WAV))
+	rD1, err := svc.IngestStream(ctx, Meta{
+		SchemaVersion: SchemaVersion, SessionClientID: "mac-2", ChunkIndex: new(1), IsFinalChunk: new(true),
+		SourceType: "desktop_macos", ChannelLayout: "dual_me_remote", Codec: "wav",
+		StartedAt: "2026-12-12T14:00:50Z", EndedAt: "2026-12-12T14:01:40Z", DurationMs: new(int64(50000)), SHA256: sha256Hex(d1),
+	}, "d1.wav", bytes.NewReader(d1))
 	if err != nil {
-		t.Fatalf("ingest d2: %v", err)
+		t.Fatalf("d1: %v", err)
 	}
 
-	if r1.Role != "primary" || r2.Role != "primary" {
-		t.Fatalf("roles = (%q, %q), want both primary", r1.Role, r2.Role)
+	if rP0.SessionID != rP1.SessionID || rD0.SessionID != rD1.SessionID || rP0.SessionID == rD0.SessionID {
+		t.Fatalf("unexpected sessions: phone=(%s,%s) desktop=(%s,%s)", rP0.SessionID, rP1.SessionID, rD0.SessionID, rD1.SessionID)
 	}
-	if r2.JobID == "" || r2.JobID == r1.JobID {
-		t.Fatalf("expected distinct jobs for disjoint desktop recordings, got r1=%s r2=%s", r1.JobID, r2.JobID)
-	}
-	var sessions, monoPrimary int
+	var sessions, queuedJobs int
 	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&sessions)
-	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM audio_assets WHERE channel_layout != 'dual_me_remote' AND role = 'primary'`).Scan(&monoPrimary)
-	if sessions != 1 || monoPrimary != 0 {
-		t.Fatalf("sessions=%d monoPrimary=%d, want 1 and 0", sessions, monoPrimary)
+	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE status = 'queued'`).Scan(&queuedJobs)
+	if sessions != 2 || queuedJobs != 4 {
+		t.Fatalf("sessions=%d queuedJobs=%d, want 2 and 4", sessions, queuedJobs)
 	}
-}
-
-func TestMultiChunkClientIDAndBridgingMerge(t *testing.T) {
-	ctx := t.Context()
-
-	t.Run("bridge_two_external_sessions", func(t *testing.T) {
-		store, svc, _ := newTestEnv(t)
-
-		ext1 := makeTestWAV(1, 8000, 1000, 0x91)
-		ext2 := makeTestWAV(1, 8000, 1000, 0x92)
-		desk0 := makeTestWAV(2, 16000, 1000, 0x93)
-		desk1 := makeTestWAV(2, 16000, 1000, 0x94)
-
-		if _, err := svc.IngestStream(ctx, Meta{
-			SchemaVersion: SchemaVersion, SourceType: "phone_memo", ChannelLayout: "mono_mixed", Codec: "wav",
-			StartedAt: "2026-12-12T13:00:00Z", EndedAt: "2026-12-12T13:00:50Z", DurationMs: new(int64(50000)), SHA256: sha256Hex(ext1),
-		}, "e1.wav", bytes.NewReader(ext1)); err != nil {
-			t.Fatalf("ext1: %v", err)
-		}
-		if _, err := svc.IngestStream(ctx, Meta{
-			SchemaVersion: SchemaVersion, SourceType: "phone_memo", ChannelLayout: "mono_mixed", Codec: "wav",
-			StartedAt: "2026-12-12T13:01:02Z", EndedAt: "2026-12-12T13:01:47Z", DurationMs: new(int64(45000)), SHA256: sha256Hex(ext2),
-		}, "e2.wav", bytes.NewReader(ext2)); err != nil {
-			t.Fatalf("ext2: %v", err)
-		}
-		if _, err := svc.IngestStream(ctx, Meta{
-			SchemaVersion: SchemaVersion, SessionClientID: "mac-1", ChunkIndex: new(0), IsFinalChunk: new(false),
-			SourceType: "desktop_macos", ChannelLayout: "dual_me_remote", Codec: "wav",
-			StartedAt: "2026-12-12T13:00:00Z", EndedAt: "2026-12-12T13:01:00Z", DurationMs: new(int64(60000)), SHA256: sha256Hex(desk0),
-		}, "d0.wav", bytes.NewReader(desk0)); err != nil {
-			t.Fatalf("desk0: %v", err)
-		}
-		if _, err := svc.IngestStream(ctx, Meta{
-			SchemaVersion: SchemaVersion, SessionClientID: "mac-1", ChunkIndex: new(1), IsFinalChunk: new(true),
-			SourceType: "desktop_macos", ChannelLayout: "dual_me_remote", Codec: "wav",
-			StartedAt: "2026-12-12T13:01:00Z", EndedAt: "2026-12-12T13:02:00Z", DurationMs: new(int64(60000)), SHA256: sha256Hex(desk1),
-		}, "d1.wav", bytes.NewReader(desk1)); err != nil {
-			t.Fatalf("desk1: %v", err)
-		}
-
-		var sessions, extPrimary, queuedJobs int
-		_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&sessions)
-		_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM audio_assets WHERE source_type = 'phone_memo' AND role = 'primary'`).Scan(&extPrimary)
-		_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE status = 'queued'`).Scan(&queuedJobs)
-		if sessions != 1 || extPrimary != 0 || queuedJobs != 2 {
-			t.Fatalf("sessions=%d extPrimary=%d queuedJobs=%d, want 1, 0, 2", sessions, extPrimary, queuedJobs)
-		}
-	})
-
-	t.Run("phone_client_chunks_stay_in_merged_session", func(t *testing.T) {
-		for _, phoneFirst := range []bool{true, false} {
-			store, svc, _ := newTestEnv(t)
-			p0 := makeTestWAV(1, 8000, 1000, 0xa1)
-			p1 := makeTestWAV(1, 8000, 1000, 0xa2)
-			d0 := makeTestWAV(2, 16000, 1000, 0xa3)
-
-			mP0 := Meta{
-				SchemaVersion: SchemaVersion, SessionClientID: "phone-1", ChunkIndex: new(0), IsFinalChunk: new(false),
-				SourceType: "phone_memo", ChannelLayout: "mono_mixed", Codec: "wav",
-				StartedAt: "2026-12-12T14:00:00Z", EndedAt: "2026-12-12T14:01:00Z", DurationMs: new(int64(60000)), SHA256: sha256Hex(p0),
-			}
-			mD0 := Meta{
-				SchemaVersion: SchemaVersion, SessionClientID: "mac-2", ChunkIndex: new(0), IsFinalChunk: new(true),
-				SourceType: "desktop_macos", ChannelLayout: "dual_me_remote", Codec: "wav",
-				StartedAt: "2026-12-12T14:00:00Z", EndedAt: "2026-12-12T14:00:50Z", DurationMs: new(int64(50000)), SHA256: sha256Hex(d0),
-			}
-			mP1 := Meta{
-				SchemaVersion: SchemaVersion, SessionClientID: "phone-1", ChunkIndex: new(1), IsFinalChunk: new(true),
-				SourceType: "phone_memo", ChannelLayout: "mono_mixed", Codec: "wav",
-				StartedAt: "2026-12-12T14:01:00Z", EndedAt: "2026-12-12T14:02:00Z", DurationMs: new(int64(60000)), SHA256: sha256Hex(p1),
-			}
-
-			if phoneFirst {
-				if _, err := svc.IngestStream(ctx, mP0, "p0.wav", bytes.NewReader(p0)); err != nil {
-					t.Fatalf("p0: %v", err)
-				}
-				if _, err := svc.IngestStream(ctx, mD0, "d0.wav", bytes.NewReader(d0)); err != nil {
-					t.Fatalf("d0: %v", err)
-				}
-			} else {
-				if _, err := svc.IngestStream(ctx, mD0, "d0.wav", bytes.NewReader(d0)); err != nil {
-					t.Fatalf("d0: %v", err)
-				}
-				if _, err := svc.IngestStream(ctx, mP0, "p0.wav", bytes.NewReader(p0)); err != nil {
-					t.Fatalf("p0: %v", err)
-				}
-			}
-			if _, err := svc.IngestStream(ctx, mP1, "p1.wav", bytes.NewReader(p1)); err != nil {
-				t.Fatalf("p1: %v", err)
-			}
-
-			var distinctSessions int
-			_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(DISTINCT session_id) FROM audio_assets WHERE session_client_id = 'phone-1'`).Scan(&distinctSessions)
-			if distinctSessions != 1 {
-				t.Fatalf("phoneFirst=%v: phone-1 split across %d sessions, want 1", phoneFirst, distinctSessions)
-			}
-		}
-	})
 }
 
 func TestProbeUnfinalizedWAVClampsToActualLength(t *testing.T) {
@@ -774,20 +606,12 @@ func TestWatcherPairedMovesLongNamesRepeatNamesAndNoSidecarTheft(t *testing.T) {
 func TestWatcherAutoMetaTimestampsModTimeAsEndAndSubsecondPrecision(t *testing.T) {
 	ctx := t.Context()
 
-	t.Run("mtime_as_ended_at_merges_with_desktop", func(t *testing.T) {
+	t.Run("mtime_used_as_ended_at_for_auto_meta", func(t *testing.T) {
 		store, svc, dataDir := newTestEnv(t)
 		inboxDir := filepath.Join(dataDir, "inbox")
 		watcher, err := NewWatcher(inboxDir, 50*time.Millisecond, svc, slog.New(slog.NewTextHandler(io.Discard, nil)))
 		if err != nil {
 			t.Fatalf("NewWatcher: %v", err)
-		}
-
-		deskWAV := makeTestWAV(2, 16000, 10000, 0x12)
-		if _, err := svc.IngestStream(ctx, Meta{
-			SchemaVersion: SchemaVersion, SourceType: "desktop_macos", ChannelLayout: "dual_me_remote", Codec: "wav",
-			StartedAt: "2026-12-12T09:00:00Z", EndedAt: "2026-12-12T09:00:10Z", DurationMs: new(int64(10000)), SHA256: sha256Hex(deskWAV),
-		}, "desk.wav", bytes.NewReader(deskWAV)); err != nil {
-			t.Fatalf("ingest desktop: %v", err)
 		}
 
 		extWAV := makeTestWAV(1, 8000, 10000, 0x13)
@@ -802,12 +626,12 @@ func TestWatcherAutoMetaTimestampsModTimeAsEndAndSubsecondPrecision(t *testing.T
 		watcher.PollOnce(ctx)
 		watcher.PollOnce(ctx)
 
-		var sessions int
-		var extRole string
-		_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&sessions)
-		_ = store.Reader().QueryRowContext(ctx, `SELECT role FROM audio_assets WHERE sha256 = ?`, sha256Hex(extWAV)).Scan(&extRole)
-		if sessions != 1 || extRole != "backup" {
-			t.Fatalf("sessions=%d extRole=%q, want 1 and backup", sessions, extRole)
+		var startedAt, endedAt, extRole string
+		_ = store.Reader().QueryRowContext(ctx, `SELECT started_at, ended_at, role FROM audio_assets WHERE sha256 = ?`, sha256Hex(extWAV)).Scan(&startedAt, &endedAt, &extRole)
+		st, _ := time.Parse(time.RFC3339Nano, startedAt)
+		et, _ := time.Parse(time.RFC3339Nano, endedAt)
+		if extRole != "primary" || !st.Equal(time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)) || !et.Equal(endTS) {
+			t.Fatalf("role=%q started=%s ended=%s, want primary [09:00:00, 09:00:10]", extRole, startedAt, endedAt)
 		}
 	})
 
@@ -891,8 +715,8 @@ func TestStrictMetaValidationOverflowAndZeroDurationProbe(t *testing.T) {
 	var storedMs int64
 	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&sessions)
 	_ = store.Reader().QueryRowContext(ctx, `SELECT duration_ms FROM audio_assets WHERE sha256 = ?`, sha256Hex(phoneWAV)).Scan(&storedMs)
-	if sessions != 1 || storedMs != 60000 {
-		t.Fatalf("sessions=%d storedMs=%d, want 1 and 60000", sessions, storedMs)
+	if sessions != 2 || storedMs != 60000 {
+		t.Fatalf("sessions=%d storedMs=%d, want 2 and 60000", sessions, storedMs)
 	}
 }
 

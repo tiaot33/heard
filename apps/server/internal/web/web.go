@@ -274,12 +274,22 @@ func (h *Handler) handleGetStats(w http.ResponseWriter, r *http.Request) {
 		}
 		includeNoise = parsed
 	}
+	var includeDuplicates bool
+	if rawDup := strings.TrimSpace(q.Get("include_duplicates")); rawDup != "" {
+		parsed, err := strconv.ParseBool(rawDup)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "include_duplicates must be a boolean")
+			return
+		}
+		includeDuplicates = parsed
+	}
 	granularity := cmp.Or(strings.TrimSpace(q.Get("granularity")), strings.TrimSpace(q.Get("period")), "week")
 	out, err := h.appSvc.GetVoiceStats(r.Context(), service.GetVoiceStatsInput{
-		Period:       granularity,
-		From:         q.Get("from"),
-		To:           q.Get("to"),
-		IncludeNoise: includeNoise,
+		Period:            granularity,
+		From:              q.Get("from"),
+		To:                q.Get("to"),
+		IncludeNoise:      includeNoise,
+		IncludeDuplicates: includeDuplicates,
 	})
 	if err != nil {
 		h.writeServiceError(w, "get voice stats", err)
@@ -311,19 +321,29 @@ func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		includeNoise = parsed
 	}
+	var includeDuplicates bool
+	if rawDup := strings.TrimSpace(q.Get("include_duplicates")); rawDup != "" {
+		parsed, err := strconv.ParseBool(rawDup)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "include_duplicates must be a boolean")
+			return
+		}
+		includeDuplicates = parsed
+	}
 	out, err := h.appSvc.ListSessions(r.Context(), service.ListSessionsInput{
-		Date:         q.Get("date"),
-		Timezone:     q.Get("timezone"),
-		Order:        q.Get("order"),
-		From:         q.Get("from"),
-		To:           q.Get("to"),
-		SourceType:   q.Get("source_type"),
-		SourceApp:    q.Get("source_app"),
-		Kind:         q.Get("kind"),
-		IncludeNoise: includeNoise,
-		Tag:          q.Get("tag"),
-		Limit:        limit,
-		Cursor:       q.Get("cursor"),
+		Date:              q.Get("date"),
+		Timezone:          q.Get("timezone"),
+		Order:             q.Get("order"),
+		From:              q.Get("from"),
+		To:                q.Get("to"),
+		SourceType:        q.Get("source_type"),
+		SourceApp:         q.Get("source_app"),
+		Kind:              q.Get("kind"),
+		IncludeNoise:      includeNoise,
+		IncludeDuplicates: includeDuplicates,
+		Tag:               q.Get("tag"),
+		Limit:             limit,
+		Cursor:            q.Get("cursor"),
 	})
 	if err != nil {
 		h.writeServiceError(w, "list sessions", err)
