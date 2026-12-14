@@ -3486,4 +3486,41 @@ mod tests {
             "CoreAudio error -10851"
         );
     }
+
+    #[test]
+    fn tray_setup_state_and_render_key_require_both_server_url_and_auth_token() {
+        let mut status = sample_status();
+        status.server_configured = true;
+        status.server_url = Some("https://heard.example.com".to_owned());
+        status.auth_token_configured = false;
+
+        let url_only = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
+        assert!(
+            url_only.needs_server_setup,
+            "tray must still prompt for server setup when server_url is set without auth_token"
+        );
+        let key_url_only = TrayRenderKey::from_state(&status, false, None, false, Locale::En);
+
+        status.auth_token_configured = true;
+        let ready = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
+        assert!(
+            !ready.needs_server_setup,
+            "tray setup prompt must clear once both server_url and auth_token are configured"
+        );
+        let key_ready = TrayRenderKey::from_state(&status, false, None, false, Locale::En);
+        assert_ne!(
+            key_url_only, key_ready,
+            "TrayRenderKey must change when auth_token_configured flips so macOS tray rebuilds"
+        );
+
+        status.auth_token_configured = false;
+        let after_cli_clear =
+            TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
+        assert!(
+            after_cli_clear.needs_server_setup,
+            "clearing auth_token externally must re-enable tray setup prompt"
+        );
+        let key_after_clear = TrayRenderKey::from_state(&status, false, None, false, Locale::En);
+        assert_ne!(key_ready, key_after_clear);
+    }
 }
