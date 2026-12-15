@@ -26,10 +26,10 @@
 
 ## 当前状态与已知限制
 
-- **已完成实机验证**：服务端核心流水线、检索与管理台、macOS 桌面端与双轨内录、安克录音豆 `lark-cli` 自动同步。
+- **已完成实机验证**：服务端核心流水线、检索与管理台、macOS 桌面端与双轨内录、安克录音豆 `lark-cli` 自动同步、可选本地重算力推理端 `apps/local-infer`（macOS Apple Silicon Metal 实机基准与 `apps/server` `openai_compat` 端到端联调）。
 - **尚未完成真机或硬件实测**：Windows 双轨内录与桌面托盘已通过交叉编译和单元测试，尚未在 Windows 真机实测；Plaud V2 自动拉取已通过单元测试、竞态与内存压测，真实账号同步需在绑定 Plaud 硬件设备的账号上补测；服务端自闭环声纹识别已通过全量单元测试与竞态检测，正式开启前建议用真实个人双轨/录音豆音频运行 `calibrate.py` 标定默认模型与阈值。
 - **采集边界**：电脑端无法录到手机戴耳机通话或微信语音（需通过外部录音豆或导出音频导入）；同一浏览器多标签页的声音在系统层混在一起，无法按标签页拆分。
-- **暂未实现的扩展**：可选本地重算力推理端（`apps/local-infer`，承接本地 ASR + 场内说话人分离）以及服务端归档静态加密增强暂未实现。
+- **暂未实现的扩展**：服务端归档静态加密增强暂未实现。
 
 ## 快速开始
 
@@ -78,7 +78,7 @@ heard/
 │   ├── desktop/              # Rust：macOS / Windows 原生菜单栏/托盘与设置界面（nsh 0.9.0）
 │   ├── recorder/             # Rust：电脑双轨内录器（CLI 与可复用采集库）
 │   ├── server/               # Go：纯服务进程（统一收件箱、硬件拉取适配器、云端流水线、SQLite 记忆库、Streamable HTTP MCP 与 Web 管理台）
-│   └── local-infer/          # 可选扩展：本地 ASR + 场内说话人分离推理端（暂未实现）
+│   └── local-infer/          # Rust + transcribe.cpp：可选本地 ASR + 场内说话人分离推理服务（OpenAI 兼容 diarized_json）
 ├── contracts/
 │   ├── ingest-meta.schema.json
 │   └── mcp-tools.md
