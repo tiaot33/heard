@@ -25,7 +25,7 @@
 
 - **本地电脑采集端 (`apps/recorder`)**：**Rust**
   - macOS 系统内录：`cidre`（MIT，CoreAudio Process Tap），搭配 `ringbuf`（SPSC 无锁缓冲）与 `rubato`（MIT，动态抗混叠重采样）
-  - 本地麦克风：`cpal`（Apache-2.0，Windows 端须保持 2026-06+ 无 `AUTOCONVERTPCM` 修复版本）
+  - 本地麦克风：macOS 走 `cpal`（Apache-2.0，亦用于设备列举）；Windows 走原生 `wasapi`（`WindowsMicCapture`，硬编码 `autoconvert: false` 严禁 `AUTOCONVERTPCM`）
   - Windows 进程内录：`wasapi`（MIT，`wasapi-rs`）+ `windows` / `windows-core`（MIT/Apache-2.0）
   - 音频切片封装：60 秒 PCM16 WAV 防断电切片，封存默认无损 WAV，可选 `opus-pure`（BSD-3-Clause）48 kbps 独立双轨 Ogg Opus（避开 LGPL 的 MP3 编码器）
 - **桌面托盘与设置壳 (`apps/desktop`)**：**Rust**
@@ -61,16 +61,16 @@
 ## 4. 仓库目录结构
 
 - `AGENTS.md`：本文件，架构红线与协作规范。
-- `docs/background-handoff.md`：从前期调研与讨论带入的完整背景交接、已拍板决策与待确认项。
-- `docs/architecture.md`：整体四层架构、数据流、云端处理流水线与低配 VPS 性能论证。
+- `docs/usage.md`、`docs/configuration.md`、`docs/development.md`、`docs/architecture.md`：整仓完整文档四件套（端到端部署使用、跨组件配置与联调对照、全仓开发联调发布、全系统四层架构）。
+- `docs/background-handoff.md`：从前期调研与讨论带入的背景与决策演进归档。
 - `docs/desktop-gui-adr.md`：桌面端托盘与配置界面 4 方案实测对比及 `longbridge/nsh` 架构决策记录（ADR）。
-- `docs/local-infer-architecture.md`：服务端自闭环跨场声纹识别与可选本地推理端（`apps/local-infer`：本地 ASR + 场内说话人分离）架构设计。
+- `docs/local-infer-architecture.md`：服务端自闭环跨场声纹识别与可选本地推理端（`apps/local-infer`：本地 ASR + 场内说话人分离）专题架构设计。
 - `docs/research/desktop-meeting-audio-capture/`：macOS/Windows 电脑会议内录深度调研报告、独立核查（`verify.md`）与四个一手专题笔记（`notes/`）。
 - `contracts/`：前后端与 AI 工具契约（`ingest-meta.schema.json`、`mcp-tools.md`）。
-- `apps/recorder/`：Rust 电脑极简双轨内录器（无头 CLI / `daemon` 与可复用核心库 `heard_recorder`）。
-- `apps/desktop/`：Rust 跨平台（macOS / Windows）原生菜单栏/托盘与配置界面（基于 `nsh` 0.9.0 内嵌 `heard_recorder`）。
-- `apps/server/`：Go 纯服务进程（统一收件箱、云端转写/校对/纪要流水线、Pull 同步底座、SQLite 记忆与统计库、Streamable HTTP MCP 与极薄 Web 管理台）。
-- `apps/local-infer/`：Rust + `transcribe.cpp` 可选本地重算力推理端（本地 ASR + 场内说话人分离，暴露 OpenAI 兼容 `diarized_json` 接口）。
+- `apps/recorder/`：Rust 电脑极简双轨内录器（无头 CLI / `daemon` 与可复用核心库 `heard_recorder`；内置 `docs/{usage,configuration,development,architecture}.md`）。
+- `apps/desktop/`：Rust 跨平台（macOS / Windows）原生菜单栏/托盘与配置界面（基于 `nsh` 0.9.0 内嵌 `heard_recorder`；内置 `docs/{usage,configuration,development,architecture}.md`）。
+- `apps/server/`：Go 纯服务进程（统一收件箱、云端转写/校对/纪要流水线、Pull 同步底座、SQLite 记忆与统计库、Streamable HTTP MCP 与极薄 Web 管理台；内置 `docs/{usage,configuration,development,architecture}.md`）。
+- `apps/local-infer/`：Rust + `transcribe.cpp` 可选本地重算力推理端（本地 ASR + 场内说话人分离，被动监听端口暴露 OpenAI 兼容 `diarized_json` 接口；内置 `docs/{usage,configuration,development,architecture}.md`）。
 - `packages/skill/`：供外部 AI Agent 加载的 `SKILL.md`。
 
 ---

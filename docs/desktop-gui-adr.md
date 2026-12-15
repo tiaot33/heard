@@ -1,9 +1,8 @@
 # 桌面端托盘与配置界面架构决策记录（ADR）
 
-> **状态**：已批准 **方案 D（`longbridge/nsh` 0.9.0 纯 Rust，`default-features = false`）**（Issue #8 完成，已解锁 Issue #9）
-> **日期**：2026-12-13
-> **基线提交**：`a3412c2`（`main` 分支）
-> **一次性原型位置**：`/tmp/heard-gui-proto/`（未合入仓库，含全部 4 套原型源码、`.app` 包、实机截图与原始基准 JSON）
+> **状态**：已批准并已落地于 [`apps/desktop`](../apps/desktop/README.md) — **方案 D（`longbridge/nsh` `=0.9.0` 纯 Rust，`default-features = false`）**
+> **决策日期**：2026-12-13（历史实测基准基线提交 `a3412c2`）
+> **当前实现文档**：桌面端现行架构、使用与配置请查阅 [`apps/desktop/docs/architecture.md`](../apps/desktop/docs/architecture.md) 与 [`apps/desktop/docs/usage.md`](../apps/desktop/docs/usage.md)；本文作为完整 4 方案实测对比与决策依据归档保留。
 
 ## 1. 结论与决策建议
 
@@ -143,13 +142,13 @@
 
 ---
 
-## 7. Issue #9 生产落地前置改动（适用方案 A / C+ / D）
+## 7. 生产落地前置改动（已全部完成）
 
-无论最终选定方案 A、C+ 或 D，Issue #9 正式编码前都需在 `apps/recorder` 做一次轻量解耦：
+以下在选型决策时列出的解耦改动均已在仓库中落地：
 
-1. 将当前位于 `apps/recorder/src/main.rs` 中的 `ActiveDaemonCapture`、`UploaderHandle` 与 `cmd_daemon_platform` 抽离为 `heard_recorder::runtime::RecorderRuntime`，暴露非阻塞 `start` / `stop` / `status` / `reload_config` / `shutdown` 句柄。
-2. 保留 `apps/recorder` 纯命令行二进制（3.7M，供无桌面环境使用）；桌面端壳放在独立 workspace 子包（如 `apps/recorder-desktop`）中依赖 `heard_recorder` 库，不污染无头 CLI 的依赖树。
-3. 桌面壳内嵌 `RecorderRuntime` 时继续绑定 `control.sock`，保持现有 `heard-recorder status / start / stop` 与 MCP 控录无缝兼容。
+1. 已在 `apps/recorder/src/runtime.rs` 抽离 `heard_recorder::runtime::RecorderRuntime`，暴露非阻塞 `start` / `stop` / `status` / `apply_settings_delta` / `shutdown_and_join` 句柄。
+2. 保留 `apps/recorder` 无头 CLI 二进制；桌面端壳落地为独立 workspace 子包 [`apps/desktop`](../apps/desktop/README.md)，单向依赖 `heard_recorder` 库，不污染无头 CLI 的依赖树。
+3. `apps/desktop` 单进程内嵌 `RecorderRuntime` 时继续暴露 macOS `control.sock` 与 Windows Named Pipe，保持与 `heard-recorder` CLI 控制面 100% 兼容。
 
 ---
 

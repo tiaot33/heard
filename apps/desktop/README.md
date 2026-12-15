@@ -1,89 +1,68 @@
-# apps/desktop（macOS + Windows 原生托盘与设置界面）
+# Heard Desktop（`apps/desktop`）
 
-基于 `longbridge/nsh` 0.9.0 纯 Rust 模式（`default-features = false`，零 QuickJS、零 WebView、零 GPL/LGPL/MPL-2.0）实现的单进程桌面端壳，直接内嵌 `heard_recorder::runtime::RecorderRuntime`。
+`apps/desktop` 是 `heard` 的跨平台原生桌面托盘与设置端（支持 macOS 与 Windows）。它在单进程内直接嵌入采集核心 [`apps/recorder`](../recorder/README.md)，提供菜单栏/系统托盘控录、自动会议检测开关、上传队列状态、服务端连接配置、应用白名单/黑名单管理以及权限与诊断视图。
 
-## 架构边界
+## 核心能力
 
-- **单进程内嵌**：与 `heard_recorder` 同进程运行，在 macOS 上拥有单一 TCC 权限身份（`app.heard.desktop`），并继续暴露 `control.sock`（macOS）/ Named Pipe（Windows），与 `heard-recorder` CLI 和 MCP 控录 100% 兼容。
-- **严守 `AGENTS.md` 边界**：仅提供菜单栏/托盘状态、一键启停控录、自动检测开关、手动触发 `outbox` 刷写、原生配置表单、黑名单编辑、平台权限/告警提示与高级诊断视图，不包含转写、LLM、数据库或搜索逻辑。
-- **版本锁定**：`nsh-*` 依赖精确锁定为 `=0.9.0`（`default-features = false`），且不反向污染无头 CLI crate `apps/recorder` 的依赖图。
+- **单进程内嵌采集核心**：直接运行 `heard_recorder::runtime::RecorderRuntime`，在 macOS 上保持单一权限身份（`app.heard.desktop`），同时继续暴露本机控制接口（macOS `control.sock` / Windows Named Pipe），与 `heard-recorder` CLI 及外部控制脚本兼容。
+- **常驻轻量，无浏览器内核**：基于 `longbridge/nsh` 0.9.0 纯 Rust 原生界面模式（`default-features = false`），无 WebView、无 QuickJS、无额外辅助进程；全依赖满足 MIT / Apache-2.0 / BSD 等宽松许可证要求。
+- **开会自动录 + 手动一键录**：支持按会议应用自动触发录音、带标题与标签手动开录、断电分段保存与离线上传队列（`outbox`）。
+- **严守架构边界**：只负责采集控制、本地队列与基础配置，不包含转写、LLM、数据库或搜索逻辑；录音封存后由桌面端主动通过 HTTP 上传至 `apps/server`。
+- **中英文双语界面**：默认跟随操作系统语言，可在设置页即时切换简体中文或英文。
 
-## 开发与验证
+## 当前状态与限制
+
+| 平台 | 最低系统要求 | 当前状态 | 已知说明 |
+| --- | --- | --- | --- |
+| **macOS（Apple Silicon）** | macOS 14.4+ | **已实机验证** | Release 流水线目前仅产出 `arm64`（Apple Silicon）DMG；未配置 Apple Developer ID 公证时为本地 ad-hoc 签名，首次打开需移除隔离属性，每次升级需重授隐私权限。 |
+| **Windows（x64）** | Windows 10 22H2 (19045)+ / Windows 11 | **尚未在 Windows 真机实测** | 已完成 `x86_64-pc-windows-gnu` 交叉编译检查、单元测试、Inno Setup 用户级安装器与便携包脚本及 Release 构建流水线；真机常驻内存、中文输入法、高 DPI 与 WASAPI 共存待实机验证。 |
+
+其他边界与限制：
+
+- 桌面端本身**不处理转写或生成纪要**，必须连接到已运行的 `apps/server` 后才会自动上传录音（未连接时录音暂存在本机上传队列中）。
+- 受操作系统限制，同一浏览器多个标签页的声音无法拆分；手机通话或外部硬件录音请通过 `apps/server` 其他收件箱入口导入。
+
+## 快速开始
+
+### 方式一：安装预构建包（终端用户）
+
+从项目的 GitHub Releases 页面下载对应安装包：
+
+- **macOS (Apple Silicon)**：下载 `Heard-<version>-macos-arm64.dmg`，挂载后将 `Heard.app` 拖入「应用程序（Applications）」并启动。
+- **Windows (x64)**：下载 `Heard-<version>-windows-x64-setup.exe`（免管理员权限，安装至 `%LOCALAPPDATA%\Programs\Heard`）或解压 `Heard-<version>-windows-x64-portable.zip` 后运行 `heard-desktop.exe`。
+
+首次启动且尚未配置服务端地址时，应用会自动弹出设置窗口并显示引导清单。填入 `apps/server` 地址与访问 Token、授予录音权限并开启自动录音即可开始使用。详细步骤见 [使用指南](docs/usage.md)。
+
+### 方式二：从源码本地运行（开发者）
+
+需要 Rust `1.97+` 工具链（`edition = "2024"`）：
 
 ```bash
-# 代码检查、单元测试与许可证红线审计
 cd apps/desktop
-cargo clippy --all-targets -- -D warnings
-cargo test
-python3 scripts/check-licenses.py
-
-# Windows 交叉编译类型检查（在 macOS/Linux 上）
-RUST_MIN_STACK=268435456 cargo check --target x86_64-pc-windows-gnu --all-targets
+# 运行桌面端并主动打开设置窗口
+cargo run -- --open-settings
 ```
 
-## 本地打包
-
-### macOS（Apple Silicon `Heard.app` + `.dmg`，需 macOS 14.4+）
-
-```bash
-# 仅打包本地 ad-hoc 签名的 Heard.app
-./apps/desktop/scripts/package-macos.sh --output-dir /tmp/heard-dist
-
-# 打包带版本号的 DMG（默认读取 apps/desktop/Cargo.toml 版本）
-./apps/desktop/scripts/package-macos.sh --output-dir /tmp/heard-dist --target aarch64-apple-darwin --dmg
-
-# 使用 Developer ID + Hardened Runtime 签名并提交 Apple 公证
-CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
-APPLE_API_KEY_PATH=/path/to/AuthKey_XXXX.p8 \
-APPLE_API_KEY_ID=XXXXXXXXXX \
-APPLE_API_ISSUER_ID=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx \
-  ./apps/desktop/scripts/package-macos.sh --output-dir /tmp/heard-dist --target aarch64-apple-darwin --dmg --notarize
-```
-
-脚本自动生成包含 `LSUIElement=true`、`NSMicrophoneUsageDescription`、`NSAudioCaptureUsageDescription` 与中英文授权文案的 `Heard.app`，非 ad-hoc 签名时加载 [macos/entitlements.plist](macos/entitlements.plist)（非沙盒、仅申请 `com.apple.security.device.audio-input`）。
-
-### Windows（Windows 10 22H2+ / Windows 11 x64）
+在 Windows 上编译前需先设置较大的编译器栈空间：
 
 ```powershell
-# 生成用户级安装器（免管理员/免 UAC，依赖 Inno Setup 6）与便携 .zip
-.\apps\desktop\scripts\package-windows.ps1 -OutputDir .\dist -Zip -Installer
+$env:RUST_MIN_STACK = "268435456"
+cd apps/desktop
+cargo run -- --open-settings
 ```
 
-脚本自动设置 `RUST_MIN_STACK=268435456`，验证 PE 架构且不含 debug/`test-harness` 标记，输出：
-- `Heard-<version>-windows-x64-setup.exe`（基于 [windows/heard-installer.iss](windows/heard-installer.iss)，默认安装到 `%LOCALAPPDATA%\Programs\Heard`，零 UAC）
-- `Heard-<version>-windows-x64-portable.zip`（绿色便携包）
+## 文档导航
 
-若配置环境变量 `WINDOWS_CERT_PFX_PATH`（及 `WINDOWS_CERT_PASSWORD`）或 `WINDOWS_SIGN_SCRIPT`，脚本会在打包前对 `heard-desktop.exe` 及生成后的安装器 `.exe` 执行代码签名与校验。
-
-## GitHub Actions CI 与发布流程
-
-### 1. 日常 CI（`.github/workflows/desktop-ci.yml`）
-- **全程只运行在 `ubuntu-latest`（1x 成本，零 macOS / Windows runner 消耗）**。
-- 自动执行 `apps/recorder` 与 `apps/desktop`（`--lib`）的 `clippy` / 单元测试、Windows 完整目标交叉类型检查（`x86_64-pc-windows-gnu`）、脚本语法校验以及 macOS + Windows 双平台许可证审计。
-
-### 2. 正式发布（`.github/workflows/desktop-release.yml`）
-- **触发方式**：
-  1. 更新 `apps/desktop/Cargo.toml` 的 `version`（例如改为 `0.2.0`）并提交到 `main`。
-  2. 推送对应 Tag：`git tag v0.2.0 && git push origin v0.2.0`。
-  3. 亦支持在 GitHub Actions 页面通过 `workflow_dispatch` 手动试跑（可单独选择 `windows` / `macos` / `all` 避免浪费 macOS 分钟数，默认只传 Artifact 不公开 Release）。
-- **发布产物**（打 Tag 后直接公开发布；版本号带 `-alpha` / `-rc` 自动标为 Pre-release）：
-  - `Heard-<version>-macos-arm64.dmg`（仅 Apple Silicon）
-  - `Heard-<version>-windows-x64-setup.exe`（用户级安装器，无 UAC）
-  - `Heard-<version>-windows-x64-portable.zip`（便携压缩包）
-  - `SHA256SUMS.txt`
-
-### 3. 签名与公证 Secrets（可选，配齐自动启用）
-
-未配置 Secrets 时，流水线默认走无证书模式（macOS ad-hoc 签名 / Windows 未签名）并在 Release Notes 自动注明系统拦截与权限说明；配齐以下 GitHub Repository Secrets 后自动切换为正式签名与公证：
-
-| 平台 | Secret / Variable 名称 | 说明 |
+| 文档 | 面向读者 | 内容说明 |
 | --- | --- | --- |
-| macOS 签名 | `APPLE_CERTIFICATE_P12_BASE64` | Developer ID Application 证书 `.p12` 的 Base64 |
-| macOS 签名 | `APPLE_CERTIFICATE_PASSWORD` | `.p12` 导出密码 |
-| macOS 签名 | `APPLE_SIGNING_IDENTITY` | 如 `Developer ID Application: Your Name (TEAMID)` |
-| macOS 公证 | `APPLE_API_KEY_P8_BASE64` | App Store Connect API Key `.p8` 的 Base64 |
-| macOS 公证 | `APPLE_API_KEY_ID` | API Key ID |
-| macOS 公证 | `APPLE_API_ISSUER_ID` | Issuer UUID |
-| Windows 签名 | `WINDOWS_CERT_PFX_BASE64` | 代码签名 `.pfx` 证书的 Base64 |
-| Windows 签名 | `WINDOWS_CERT_PASSWORD` | `.pfx` 密码 |
-| 强制门禁（可选） | Repo Variables: `REQUIRE_MACOS_SIGNING` / `REQUIRE_WINDOWS_SIGNING` | 设为 `true` 时，缺证书直接中止发布，防止正式版误发成未签名包 |
+| [使用指南](docs/usage.md) | 终端用户 | macOS / Windows 安装与权限授权、连接 `apps/server`、托盘日常操作、应用名单管理与常见故障排查 |
+| [配置与参考](docs/configuration.md) | 进阶用户 / 运维 / 开发者 | CLI 参数、环境变量、数据目录与控制接口路径、`config.json` / `desktop.json` 完整字段表、打包参数与发布 Secrets |
+| [开发、打包与发布](docs/development.md) | 开发者 / 维护者 | 工具链要求、源码结构、许可证审计、本地测试与交叉检查、macOS / Windows 本地打包与 GitHub Actions 流程 |
+| [组件架构说明](docs/architecture.md) | 维护者 / 架构评审 | 模块边界、单进程内嵌 `RecorderRuntime` 线程与消息流、跨平台差异、`nsh` 0.9.0 选型权衡与未实测项 |
+
+相关跨组件文档：
+
+- 整仓四层架构与数据流：[docs/architecture.md](../../docs/architecture.md)
+- 桌面端 GUI 选型基准与 ADR：[docs/desktop-gui-adr.md](../../docs/desktop-gui-adr.md)
+- 底层采集器与 CLI：[apps/recorder/README.md](../recorder/README.md)
+- 服务端部署与配置：[apps/server/README.md](../server/README.md)

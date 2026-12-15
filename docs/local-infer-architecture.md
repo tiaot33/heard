@@ -1,8 +1,8 @@
 # 服务端自闭环声纹识别与可选本地推理端（`apps/local-infer`）架构设计
 
 > **核心定位与落地现状**：
-> * **跨场声纹识别归属 `apps/server` 自闭环（已落地，默认关闭 `voiceprint.enabled = false`）**：轻量的声纹向量提取、多原型底库存储、余弦匹配、规范本人（`is_self = 1`）单双轨统一归口、`#46` 跨设备 `[我]` 冷启动、LLM 交叉印证、历史追认、离线 Web 管理台 5 处升级、`apps/server/tools/onnx-helper`（含 `vad` / `embed` / `serve` 与阶段 0 标定脚本 `calibrate.py`）及 glibc 镜像 `apps/server/Dockerfile.onnx` 均已在 `apps/server` 完成实现（Go 主进程保持 `CGO_ENABLED=0` 零 CGO）。**即使完全不部署 `apps/local-infer`，单靠 `apps/server` + 云端 ASR 也能实现全功能 7×24 自闭环**（含录音豆单轨跨场认出 `[我]` 与常联系人物）。
-> * **可选 `apps/local-infer` 专注重算力替代云端 ASR（已落地，Rust + `transcribe.cpp` `v0.6.0`）**：作为完全可选的本地重算力推理节点，采用单一固定的 `Silero VAD v6.2 F32` + `Qwen3-ASR 1.7B Q8_0` + `Nemotron 3 Diarization BF16` GGUF 栈承接 **本地 ASR + 场内说话人分离（统一输出带时间戳的文字与匿名 `spk_0 / spk_1`）**，通过标准 OpenAI 兼容转写协议（`diarized_json` / `verbose_json`）零代码接入 `apps/server`，不碰数据库、不维护声纹底库。使用与基准见 [apps/local-infer/README.md](../apps/local-infer/README.md)。
+> * **跨场声纹识别归属 `apps/server` 自闭环（已落地，默认关闭 `voiceprint.enabled = false`）**：轻量的声纹向量提取、多原型底库存储、余弦匹配、规范本人（`is_self = 1`）单双轨统一归口、跨设备 `[我]` 冷启动、LLM 交叉印证、历史追认、离线 Web 管理台声纹治理、`apps/server/tools/onnx-helper`（含 `vad` / `embed` / `serve` 与离线标定脚本 `calibrate.py`）及 glibc 镜像 `apps/server/Dockerfile.onnx` 均已在 `apps/server` 完成实现（Go 主进程保持 `CGO_ENABLED=0` 零 CGO）。**即使完全不部署 `apps/local-infer`，单靠 `apps/server` + 云端 ASR 也能实现全功能 7×24 自闭环**（含录音豆单轨跨场认出 `[我]` 与常联系人物）。详细组件架构见 [`apps/server/docs/architecture.md`](../apps/server/docs/architecture.md)。
+> * **可选 `apps/local-infer` 专注重算力替代云端 ASR（已落地，Rust + `transcribe.cpp` `v0.6.0`）**：作为完全可选、被动监听 HTTP 端口的本地重算力推理节点，采用单一固定的 `Silero VAD v6.2 F32` + `Qwen3-ASR 1.7B Q8_0` + `Nemotron 3 Diarization BF16` GGUF 栈承接 **本地 ASR + 场内说话人分离（统一输出带时间戳的文字与匿名 `spk_0 / spk_1`）**，由 `apps/server` 通过标准 OpenAI 兼容转写协议（`diarized_json` / `verbose_json`）零代码主动调用，不碰数据库、不维护声纹底库。详细组件架构与使用请见 [`apps/local-infer/docs/architecture.md`](../apps/local-infer/docs/architecture.md) 与 [`apps/local-infer/docs/usage.md`](../apps/local-infer/docs/usage.md)。
 
 ---
 
@@ -12,9 +12,9 @@
 
 1. **边界怎么划**：为什么把“跨场声纹识别”收回 `apps/server`，而把“本地 ASR + 场内说话人分离”留给 `apps/local-infer`？
 2. **零 CGO 与低配部署怎么兼顾**：`apps/server` 如何在保持纯 Go 单二进制、低内存占用的前提下完成 ONNX 声纹向量提取？
-3. **声纹数据怎么存、怎么防污染**：在单文件 SQLite 里如何应对跨设备信道差异（AirPods vs 录音豆）、换模型升级、单轨认出 `[我]` 的统计归口，以及如何与 `#46` 文本重合折叠和 PR `#41` 长录音逻辑切片联动？
+3. **声纹数据怎么存、怎么防污染**：在单文件 SQLite 里如何应对跨设备信道差异（AirPods vs 录音豆）、换模型升级、单轨认出 `[我]` 的统计归口，以及如何与跨设备文本重合折叠和长录音逻辑切片联动？
 4. **怎么和现有流程协同**：声纹结果如何与 LLM 姓名推断交叉印证，如何复用现有 `edit_drafts`（`rename_speaker`）审批流，以及如何在无服务端 CLI 的约束下完成运维？
-5. **`apps/local-infer` 以后怎么接**：本地 ASR + 场内说话人分离对外暴露什么接口，才能让 `apps/server` 几乎零改动无缝切换？
+5. **`apps/local-infer` 怎么接**：本地 ASR + 场内说话人分离对外暴露什么接口，才能让 `apps/server` 零代码改造无缝切换？
 
 ---
 
@@ -35,7 +35,7 @@ flowchart LR
     end
 
     subgraph Server["apps/server（Go 单体二进制 + 同机轻量 ONNX Helper）"]
-        Pipe["1. 长录音 VAD 切分 + 转写 + 校对 + 摘要\n+ #46 跨设备文本重合折叠"]
+        Pipe["1. 长录音 VAD 切分 + 转写 + 校对 + 摘要\n+ 跨设备文本重合折叠"]
         Slicer["2. 代表语音切片器\n按 source_offset_ms 裁剪 15~30s 干净 16kHz 片段"]
         Helper["3. 同机轻量 ONNX Helper（短命子进程 / Sidecar）\nSilero VAD 去静音 + 声纹模型提向量 + 子窗离群过滤"]
         Matcher["4. Go 内存多原型余弦匹配\n三区间阈值 + LLM 姓名推断交叉印证 + 历史追认"]
@@ -58,7 +58,7 @@ flowchart LR
 
 | 组件 | 负责内容 | 明确不负责 |
 |---|---|---|
-| **`apps/server`（Go 主进程，纯 Go `CGO_ENABLED=0`）** | 1. 统一收件箱、长录音切分、转写编排、错字校对、摘要分类、`#46` 文本重合折叠<br>2. 挑选每个说话人的代表性干净语音段（去重叠、去过短句、换算 PR `#41` 逻辑切片偏移）并生成临时 `16kHz mono` 切片<br>3. 按需调用同机 ONNX Helper 获取 L2 归一化声纹向量（复用 `vad.silero_bin` 同款短命子进程契约）<br>4. 维护 `speakers`、`session_speakers`、`speaker_embeddings`、`edit_drafts`；执行 Go 内存多原型余弦匹配、三区间阈值决策、与 LLM `speaker_hints` 交叉印证及历史回溯追认<br>5. 提供 HTTP API 与 Web 管理台运维入口（查看状态、审核草稿、底库管理、模型重算回填） | 不引入 CGO、不在 Go 进程内直链 PyTorch/ONNX C++ 库、不让声纹失败阻塞转写与检索 |
+| **`apps/server`（Go 主进程，纯 Go `CGO_ENABLED=0`）** | 1. 统一收件箱、长录音切分、转写编排、错字校对、摘要分类、跨设备文本重合折叠<br>2. 挑选每个说话人的代表性干净语音段（去重叠、去过短句、换算长录音逻辑切片偏移）并生成临时 `16kHz mono` 切片<br>3. 按需调用同机 ONNX Helper 获取 L2 归一化声纹向量（复用 `vad.silero_bin` 同款短命子进程契约）<br>4. 维护 `speakers`、`session_speakers`、`speaker_embeddings`、`edit_drafts`；执行 Go 内存多原型余弦匹配、三区间阈值决策、与 LLM `speaker_hints` 交叉印证及历史回溯追认<br>5. 提供 HTTP API 与 Web 管理台运维入口（查看状态、审核草稿、底库管理、模型重算回填） | 不引入 CGO、不在 Go 进程内直链 PyTorch/ONNX C++ 库、不让声纹失败阻塞转写与检索 |
 | **同机轻量 ONNX Helper（`server` 侧可选伴生 CLI / Sidecar）** | 1. 同一套轻量 ONNX 运行时同时提供两个子命令：`vad`（对齐现有 `vad.silero_bin` 契约）与 `embed`（批量接收一场会议的多个说话人短切片，输出声纹向量与质量指标）<br>2. 单切片流程：解码重采样 `16kHz mono` → `Silero VAD` 去静音统计 `speech_ms` → 分 `6~10s` 子窗提向量 + 离群子窗过滤 → 平均并 L2 归一化 | 不碰数据库、不保存用户音频、不常驻占大内存（CLI 模式下算完即退）、不做跨场匹配与业务决策 |
 | **`apps/local-infer`（可选独立重算力节点）** | 1. 在用户自有 Mac / GPU 机器 / 私有服务器上运行**本地 ASR + 场内说话人分离（Diarization）**<br>2. 对外暴露标准 OpenAI 兼容转写接口（`POST /v1/audio/transcriptions`，支持 `response_format=diarized_json` 与热词 `prompt`），输出带时间戳的文本及匿名角色 `spk_0 / spk_1` | 不做跨场声纹底库匹配、不碰 `server` SQLite 数据库、不替代 `server` 的检索/纪要/MCP 层 |
 
@@ -137,7 +137,7 @@ Helper 对每个说话人 15~30 秒的短切片执行纯数学处理：
 
 > 因为 `speaker_embeddings` 强绑定 `model_id` 且底层统一走 ONNX，更换模型只需替换 `.onnx` 文件并触发后台重算回填，架构零耦合。
 
-### 3.4 异步主流程、门禁与 `#46` / PR `#41` 联动
+### 3.4 异步主流程、门禁与跨设备去重 / 长录音切片联动
 
 ```mermaid
 sequenceDiagram
@@ -147,11 +147,11 @@ sequenceDiagram
     participant M as Go 匹配引擎
     participant DB as SQLite & Web/MCP
 
-    P->>P: 完成 ASR + 校对 + 摘要/kind 分类 + #46 文本重合折叠
+    P->>P: 完成 ASR + 校对 + 摘要/kind 分类 + 跨设备文本重合折叠
     Note over P: 主流水线在此结束，会议已可检索/阅读，不被声纹阻塞
 
     alt kind == media_or_noise 或 duplicate_of_session_id != ''
-        P-->>P: 跳过声纹入队（但若命中 #46 折叠，可提取与双轨 [我] 文本对齐的 spk_X 作跨信道冷启动）
+        P-->>P: 跳过常规声纹入队（但若命中跨设备折叠，可提取与双轨 [我] 文本对齐的 spk_X 作跨信道冷启动）
     else 正常有效会话
         P->>S: 异步派发声纹任务（复用 jobs 表，不阻断主状态）
         S->>S: 剔重叠、过滤 <1.5s 句、换算 raw_recordings + source_offset_ms，裁出 15~30s 临时切片
@@ -166,12 +166,12 @@ sequenceDiagram
 
 必须对齐现有代码库的 **4 个关键联动点**：
 
-1. **派单门禁在 `#46` 折叠与摘要分类之后**：
-   * 过滤掉 `kind == 'media_or_noise'`（播客/视频外放声音）和 `#46` 标记的 `duplicate_of_session_id != ''`（已折叠副本），既省算力又防止主播声音污染未确认声纹池。
+1. **派单门禁在跨设备折叠与摘要分类之后**：
+   * 过滤掉 `kind == 'media_or_noise'`（播客/视频外放声音）和标记了 `duplicate_of_session_id != ''` 的已折叠副本，既省算力又防止主播声音污染未确认声纹池。
 2. **双路零录样自动冷启动 `[我]`**：
    * **电脑/耳机信道**：`channel_layout == "dual_me_remote"` 时，左声道 `[我]` 物理 100% 是本人，自动提取向量并以 `verified = 1` 绑定至规范本人记录（`speakers.is_self = 1`）。
-   * **录音豆信道（借力 `#46` 红利）**：当 `#46` 判定某场录音豆切片与电脑双轨重合且录音豆中某 `spk_X` 与电脑左轨 `[我]` 台词高度一致时，可直接将该 `spk_X` 对应的录音豆语音提取向量并以 `verified = 1` 入库作为本人 `offline_bean` 信道原型，直接根治“AirPods 声纹跨设备认不出录音豆远场 `[我]`”的冷启动痛点。
-3. **切片器必须适配 PR `#41` 的逻辑切片偏移**：
+   * **录音豆信道（借力跨设备文本对齐）**：当跨设备去重判定某场录音豆切片与电脑双轨重合且录音豆中某 `spk_X` 与电脑左轨 `[我]` 台词高度一致时，可直接将该 `spk_X` 对应的录音豆语音提取向量并以 `verified = 1` 入库作为本人 `offline_bean` 信道原型，直接根治“AirPods 声纹跨设备认不出录音豆远场 `[我]`”的冷启动痛点。
+3. **切片器必须适配长录音逻辑切片偏移**：
    * 长录音切片共享 `raw_recordings` 单份原件，时间轴通过 `audio_assets.source_offset_ms`、`source_end_ms` 与 `speech_map_json` 映射。代表语音切片器裁剪原音时必须先将 `transcript_segments` 的时间偏移换算回原录音位置，再执行 `ffmpeg` 裁剪，绝不假定所有资产都从 `0 ms` 开始。
 4. **统一单轨认出 `[我]` 的统计与检索口径（已落地）**：
    * 历史版本在 [stats.go](../apps/server/internal/stats/stats.go) 与 [service.go](../apps/server/internal/service/service.go) 中曾硬编码 `speaker_label == "[我]"` 判定本人发言，且 `upsertSpeakerTx` 硬编码 `is_self = 0`。
@@ -182,7 +182,7 @@ sequenceDiagram
 遵循现有扁平化单文件 schema 约定（直接增量修改 `schema.go`，不引入迁移版本号），坚持 **4 条数据不变量**：
 1. **原始逐字稿不可变**：`transcript_segments.speaker_label` 永不覆写；改名、声纹预绑与撤销均通过 `session_speakers` 映射层完成。
 2. **向量强绑定 `model_id`**：匹配强制 `WHERE model_id = ? AND verified = 1`，不同模型向量永不混比。
-3. **防漂移（Verified-Only Pool）**：仅人工确认、电脑双轨左轨 `[我]` 或 `#46` 文本强对齐确认的 `[我]` 才允许置为 `verified = 1`；自动猜出的结果绝不反哺底库。
+3. **防漂移（Verified-Only Pool）**：仅人工确认、电脑双轨左轨 `[我]` 或经跨设备文本强对齐确认的 `[我]` 才允许置为 `verified = 1`；自动猜出的结果绝不反哺底库。
 4. **跨设备多原型匹配**：每人按 `source_type` 分散保留多条高质量样本（如每人上限 20 条，按 `quality_score` 与时间淘汰），匹配时优先同 `source_type` 或取 Top-K（如前 3 条）均值打分，避免单质心在 AirPods 与录音豆之间严重漂移。
 
 ```sql
@@ -265,9 +265,9 @@ CREATE INDEX IF NOT EXISTS idx_speaker_embeddings_unmatched
 
 ## 4. 可选本地重算力推理端（`apps/local-infer`）设计：本地 ASR + 场内说话人分离
 
-当用户希望**省去云端 ASR 费用**或**敏感会议音频不出私网**，且手头有闲置算力（Apple Silicon Mac、独立 NVIDIA GPU 机器或高性能内网服务器）时，可部署可选组件 `apps/local-infer`。
+当用户希望**省去云端 ASR 费用**或**敏感会议音频不出私网**，且手头有闲置算力（Apple Silicon Mac、独立 NVIDIA GPU 机器或高性能内网服务器）时，可部署可选组件 `apps/local-infer`（组件内部完整架构见 [`apps/local-infer/docs/architecture.md`](../apps/local-infer/docs/architecture.md)）。
 
-核心边界：**`apps/local-infer` 与任何云端 ASR 站在完全平等的抽象层之后**——只做无状态的“音频 → 带时间戳文字 + 场内匿名角色 `spk_0 / spk_1`”，不存数据库、不维护声纹底库、不做跨场认人。跨场声纹匹配继续由 `apps/server` 第 3 节的同一套自闭环引擎统一完成，确保切换云端/本地 ASR 时下游行为 100% 一致。
+核心边界：**`apps/local-infer` 与任何云端 ASR 站在完全平等的抽象层之后**——被动监听 HTTP 端口，只做无状态的“音频 → 带时间戳文字 + 场内匿名角色 `spk_0 / spk_1`”，不主动连 `apps/server`、不存数据库、不维护声纹底库、不做跨场认人。跨场声纹匹配继续由 `apps/server` 第 3 节的同一套自闭环引擎统一完成，确保切换云端/本地 ASR 时下游行为 100% 一致。
 
 ### 4.1 内部处理流水线与分流逻辑
 
@@ -329,10 +329,10 @@ asr:
   | 字段 | 必填 | 说明 |
   |---|---|---|
   | `file` | 是 | 单轨音频流（WAV / Ogg Opus / M4A / MP3 / FLAC；长录音已由 `server` 切分在 `vad.max_episode_duration` 默认 45 分钟内并裁剪内部长静音） |
-  | `model` | 是 | 模型路由标识，如 `local-asr-diarize`（支持按需映射不同本地后端组合） |
-  | `response_format` | 否 | `diarized_json`（开启场内说话人分离）或 `verbose_json`（仅转写，默认） |
+  | `model` | 是 | 模型标识，如 `local-asr-diarize`（`local-infer` 本节点仅校验非空并固定执行三模型流水线；`model` 命名规则由 `apps/server` 侧消费以决定是否开启 `diarized_json` 与热词透传） |
+  | `response_format` | 否 | 仅支持 `verbose_json`（默认，仅转写）与 `diarized_json`（开启场内说话人分离）；传其他值返回 `400` |
   | `language` | 否 | 语言代码（默认 `zh`，支持自动检测中英混说） |
-  | `prompt` | 否 | `apps/server` 透传的逗号分隔个人热词表（≤ 800 字符）；`local-infer` 将其拆分为热词列表或拼入 Whisper `initial_prompt` 提升专有名词准确率 |
+  | `prompt` | 否 | `apps/server` 透传的个人热词表（经 `parse_hotwords` 清洗去重，上限 50 词、800 字符），优先注入 `Qwen3-ASR` 词表（`vocabulary`）提升专有名词准确率 |
 * **成功响应（`200 OK`，`application/json`）**：
   ```json
   {
@@ -361,13 +361,15 @@ asr:
   * `confidence` 取 `[0.0, 1.0]`（或由引擎提供 `avg_logprob`，`apps/server` 两者均已原生解析）；
   * 全静音/无人声片段返回 `{"text": "", "duration": ..., "segments": []}`。
 * **错误码与重试契约（对齐 [types.go](../apps/server/internal/provider/types.go#L146-L150)）**：
-  * `400` / `413` / `415`：音频损坏、超限或不支持格式（不可重试，快速失败避免反复重传）；
+  * `400` / `413` / `415`：参数非法、请求体超限（或解码后音频超过 6 小时硬上限）、不支持格式（不可重试，快速失败避免反复重传）；
   * `401`：Token 校验失败（不可重试）；
-  * `429` / `503`：推理槽满载或模型预热中（可重试，`apps/server` 自动退避重排）；
-  * `500`：推理内部异常（可重试，返回简明 `{"error": {"message": "..."}}`）。
+  * `408`：客户端上传流超时（可重试）；
+  * `499`：客户端提前断连，服务端立即中止当前解码或推理并清理临时目录；
+  * `503`：推理槽与 FIFO 等待队列满载（附 `Retry-After: 5`，可重试，`apps/server` 自动退避重排）；
+  * `500`：解码或推理内部异常（可重试，返回 OpenAI 兼容 `{"error": {"message": "...", "type": "..."}}`）。
 * **超时与性能约束**：
   * `apps/server` 当前默认单次 ASR HTTP 超时为 **5 分钟**（`defaultASRTimeout`），而单条长录音切片上限默认 **45 分钟**（`vad.max_episode_duration`）。
-  * 因此本地推理目标吞吐为综合 **RTF ≤ 0.10x**（45 分钟音频 ≤ 4.5 分钟完成，包含 ASR + Diarization）。Apple Silicon（M 系列）与中端 NVIDIA GPU 运行 `Paraformer` / `faster-whisper large-v3-turbo` + 场内分离通常可达 **0.02x ~ 0.06x**，满足要求；若在较慢纯 CPU 设备上运行，应将 `server` 的 `vad.max_episode_duration` 调小（如 `15m~20m`）以留足超时余量。
+  * 因此本地推理目标吞吐为综合 **RTF ≤ 0.10x**（45 分钟音频 ≤ 4.5 分钟完成，包含 ASR + Diarization）。Apple M1 Max（Metal）实测运行 `Silero VAD v6.2` + `Qwen3-ASR 1.7B Q8_0` + `Nemotron 3 Diarization BF16` 处理 24 分钟真实会议长录音的综合吞吐达 **RTF ≈ 0.026x**（约 38.6× 实时倍速），远优于 5 分钟超时门槛；若在较慢纯 CPU 设备上运行，应将 `apps/server` 的 `vad.max_episode_duration` 调小（如 `15m~20m`）以留足超时余量。
 
 ### 4.3 落地推理栈与前期候选对比（全宽松商用友好许可证）
 

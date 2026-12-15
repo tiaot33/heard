@@ -1,5 +1,7 @@
 # 配置与 HTTP 接口参考
 
+本文档仅描述 `heard-local-infer` 自身的命令行参数、配置项、环境变量与 HTTP 契约。若要配置 `apps/server`（`apps/server/config.yaml` 中的 `asr.*`）指向本节点，请参见 [使用与部署操作指南](usage.md#如何零代码接入-appsserver)。
+
 ---
 
 ## 配置优先级与校验规则
@@ -7,14 +9,18 @@
 配置项按以下优先级从高到低合并：
 
 1. **命令行参数**（`--config`、`--host`、`--port`、`--preload`、`--idle-unload-sec`、`--log-level`）
-2. **`LOCAL_INFER_*` 与标准系统环境变量**（模型下载源与鉴权直接读取系统环境变量 `HF_ENDPOINT` 与 `HF_TOKEN`；原生库路径额外回退读取 `TRANSCRIBE_LIBRARY`）
-3. **YAML 配置文件**（通过 `--config` 或 `LOCAL_INFER_CONFIG` 指定）
+2. **环境变量**（`LOCAL_INFER_*`；原生库路径额外回退读取 `TRANSCRIBE_LIBRARY`；模型下载源与缓存读取标准系统环境变量 `HF_ENDPOINT`、`HF_TOKEN`、`HF_HUB_CACHE`、`HF_HOME`）
+3. **YAML 配置文件**（通过 `--config` 或 `LOCAL_INFER_CONFIG` 指定；均未设置时仅使用环境变量与内置默认值）
 4. **内置默认值**
 
-**启动校验（Fail-Fast）**：存在以下任一情况时，进程在绑定端口前立即向 `stderr` 输出错误并以**退出码 `2`** 退出：
+布尔型环境变量（`LOCAL_INFER_PRELOAD`、`LOCAL_INFER_AUTO_DOWNLOAD`）支持不区分大小写的 `true` / `false` / `1` / `0` / `yes` / `no` / `on` / `off`。
+
+**启动校验（Fail-Fast，退出码 `2`）**：在绑定 TCP 端口前完成全部配置解析与校验；出现以下任一错误时，进程立即向 `stderr` 输出诊断信息并以**退出码 `2`** 退出：
+- 指定的 YAML 配置文件不存在或无法读取；
+- YAML 语法错误，或出现任何未定义的顶层/嵌套键名（`deny_unknown_fields`）；
+- `LOCAL_INFER_*` 环境变量无法解析为目标类型（整数、布尔值或合法 `backend`）；
 - `auth.api_key` 为空或仅含空白字符；
-- YAML 中出现任何未定义的顶层或嵌套键名（`deny_unknown_fields`）；
-- 任何数值配置为 `NaN`、`Inf`、负数或超出合法区间（如 `max_concurrency == 0`、`overlap_sec >= max_chunk_sec`），或 `HF_ENDPOINT` 非 `http(s)://` URL。
+- 任何必填字符串为空，或数值配置为 `NaN`、`Inf`、负数或超出合法区间（如 `max_concurrency == 0`、`overlap_sec >= max_chunk_sec`），或 `HF_ENDPOINT` 不以 `http://` / `https://` 开头。
 
 ---
 
@@ -22,34 +28,42 @@
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
-| `--config <PATH>` | 文件路径 | YAML 配置文件路径（未传时读取 `LOCAL_INFER_CONFIG`；均未设时仅用环境变量与默认值） |
+| `--config <PATH>` | 文件路径 | YAML 配置文件路径（未传时读取 `LOCAL_INFER_CONFIG`） |
 | `--host <HOST>` | 字符串 | 覆盖 `server.host` |
 | `--port <PORT>` | `u16` | 覆盖 `server.port`（`0` 表示由操作系统分配临时空闲端口） |
-| `--preload [true\|false]` | 布尔值 | 覆盖 `server.preload`；单独传 `--preload` 等价于 `--preload true` |
+| `--preload [<true\|false>]` | 布尔值 | 覆盖 `server.preload`；单独传 `--preload` 等价于 `--preload true` |
 | `--idle-unload-sec <SEC>` | `u64` | 覆盖 `server.idle_unload_sec`；`0` 表示禁用空闲自动卸载 |
 | `--log-level <LEVEL>` | 字符串 | 覆盖 `server.log_level`（`trace` \| `debug` \| `info` \| `warn` \| `error`） |
 | `-V`, `--version` | — | 打印版本号并退出 |
 | `-h`, `--help` | — | 打印命令行帮助并退出 |
 
+> 另有一个隐藏的内部标志 `--internal-worker`，仅供 HTTP 主进程通过匿名管道拉起隔离推理子进程时内部调用，不可直接手工运行。
+
 ---
 
 ## 配置项与环境变量清单
 
-### `server` 段
+### 配置文件定位
+
+| YAML 键 | 环境变量 | 类型 | 默认值 | 说明 |
+|---|---|---|---|---|
+| —（见 `--config`） | `LOCAL_INFER_CONFIG` | `path?` | `null` | YAML 配置文件路径；优先级低于 `--config` |
+
+### `server` 段（`heard-local-infer` 自身 HTTP 服务设置）
 
 | YAML 键 | 环境变量 | 类型 | 默认值 | 取值约束与说明 |
 |---|---|---|---|---|
-| `server.host` | `LOCAL_INFER_HOST` | `string` | `"127.0.0.1"` | 非空监听地址 |
-| `server.port` | `LOCAL_INFER_PORT` | `u16` | `8090` | `0..=65535` |
-| `server.temp_dir` | `LOCAL_INFER_TEMP_DIR` | `path` | `<cache_dir>/../tmp` | 每请求在此目录下建独立 `0700` 子目录 `req-<uuid>`，请求结束无条件删除；启动时自动清扫残留 `req-*` |
-| `server.max_upload_bytes` | `LOCAL_INFER_MAX_UPLOAD_BYTES` | `u64` | `536870912`（512 MiB） | `> 0`；超出时流式中断并返回 `413` |
-| `server.upload_timeout_sec` | `LOCAL_INFER_UPLOAD_TIMEOUT_SEC` | `u64` | `120` | `> 0`；慢速/卡死上传超时中断并返回 `408` |
-| `server.max_concurrency` | `LOCAL_INFER_MAX_CONCURRENCY` | `usize` | `1` | `>= 1`；底层 GPU Worker 始终单线程串行执行以保护 Metal/CUDA/Vulkan 命令缓冲 |
-| `server.max_queue_size` | `LOCAL_INFER_MAX_QUEUE_SIZE` | `usize` | `1` | `>= 0`；FIFO 等待槽位数。默认 `1+1` 可同时承接双轨左右声道，第 3 个并发请求立即返回 `503` |
-| `server.ffmpeg_bin` | `LOCAL_INFER_FFMPEG_BIN` | `string` | `"ffmpeg"` | 非空可执行文件名或绝对路径 |
-| `server.preload` | `LOCAL_INFER_PRELOAD` | `bool` | `false` | 默认按需懒加载（启动空载仅 `~7.4 MB` RSS）；设为 `true` 时在启动阶段预先下载并加载模型 |
-| `server.idle_unload_sec` | `LOCAL_INFER_IDLE_UNLOAD_SEC` | `u64` | `180` | 闲置满 N 秒（默认 3 分钟）无活跃/排队请求时自动释放三套模型与 GPU 会话内存；设为 `0` 表示永不自动卸载 |
-| `server.log_level` | `LOCAL_INFER_LOG_LEVEL` | `string` | `"info"` | `trace` \| `debug` \| `info` \| `warn` \| `error` |
+| `server.host` | `LOCAL_INFER_HOST` | `string` | `"127.0.0.1"` | 非空；本服务绑定的本机网卡地址 |
+| `server.port` | `LOCAL_INFER_PORT` | `u16` | `8090` | `0..=65535`；本服务监听端口 |
+| `server.temp_dir` | `LOCAL_INFER_TEMP_DIR` | `path` | `<cache_dir>/../tmp` | 实例启动时在此目录下建带独占 OS 文件锁的 `inst-<uuid>/`（`0700`），每请求再建独立 `req-<uuid>/`（`0700`），解码完成或异常退出无条件删除；启动时仅清扫无锁的崩溃残留目录，多实例共存互不干扰 |
+| `server.max_upload_bytes` | `LOCAL_INFER_MAX_UPLOAD_BYTES` | `u64` | `536870912`（512 MiB） | `> 0`；对 `Content-Length` 与实际流式字节数同时生效，超出返回 `413` |
+| `server.upload_timeout_sec` | `LOCAL_INFER_UPLOAD_TIMEOUT_SEC` | `u64` | `120` | `> 0`；上传流超时返回 `408`；同时作为异步 `ffmpeg` 解码超时（超时返回 `500`） |
+| `server.max_concurrency` | `LOCAL_INFER_MAX_CONCURRENCY` | `usize` | `1` | `>= 1`；活跃槽位数。底层推理子进程始终单线程串行执行以保护 GPU 命令缓冲，建议保持 `1` |
+| `server.max_queue_size` | `LOCAL_INFER_MAX_QUEUE_SIZE` | `usize` | `1` | `>= 0`；FIFO 等待槽位数。前置总准入上限为 `max_concurrency + max_queue_size`，超限在收流前即返回 `503` |
+| `server.ffmpeg_bin` | `LOCAL_INFER_FFMPEG_BIN` | `string` | `"ffmpeg"` | 非空；压缩音频与非 16 kHz WAV 回退解码器名称或绝对路径 |
+| `server.preload` | `LOCAL_INFER_PRELOAD` | `bool` | `false` | 默认按需懒加载（启动空载约 `~7.7 MB` RSS）；设为 `true` 时在启动阶段拉起子进程并预先下载/加载全部模型 |
+| `server.idle_unload_sec` | `LOCAL_INFER_IDLE_UNLOAD_SEC` | `u64` | `180` | 闲置满 N 秒（默认 3 分钟）无活跃推理时终止并回收 `--internal-worker` 子进程，归还全部 GPU/系统内存；设为 `0` 表示永不自动卸载 |
+| `server.log_level` | `LOCAL_INFER_LOG_LEVEL` | `string` | `"info"` | `trace` \| `debug` \| `info` \| `warn` \| `error`（不区分大小写） |
 
 ### `auth` 段
 
@@ -61,24 +75,25 @@
 
 | YAML 键 | 环境变量 | 类型 | 默认值 | 取值约束与说明 |
 |---|---|---|---|---|
-| `models.cache_dir` | `LOCAL_INFER_CACHE_DIR` | `path` | `~/.cache/heard-local-infer/models` | GGUF 模型缓存目录 |
-| `models.native_lib_dir` | `LOCAL_INFER_NATIVE_LIB_DIR`（回退 `TRANSCRIBE_LIBRARY`） | `path?` | `null` | `libtranscribe` 所在目录或动态库文件路径；未设时依次搜索 `<exe>/lib`、`<exe>/transcribe-native`、`<cache_dir>/../native`、`/usr/local/lib/heard-local-infer` |
-| `models.auto_download` | `LOCAL_INFER_AUTO_DOWNLOAD` | `bool` | `true` | 缺失 GGUF 或原生运行库时是否自动通过纯 HTTP 下载并原子落盘 |
-| —（仅环境变量） | `HF_ENDPOINT` | `string` | `"https://huggingface.co"` | GGUF 下载源地址，直接读取系统环境变量，必须以 `http://` 或 `https://` 开头 |
-| —（仅环境变量） | `HF_TOKEN` | `string?` | `null` | 可选 HuggingFace Bearer 访问令牌（仅环境变量） |
-| `models.backend` | `LOCAL_INFER_BACKEND` | `string` | `"auto"` | `auto` \| `metal`（别名 `mps`）\| `cuda` \| `vulkan` \| `cpu` \| `cpu_accel` |
+| `models.cache_dir` | `LOCAL_INFER_CACHE_DIR` | `path` | `~/.cache/heard-local-infer/models` | GGUF 模型缓存目录（未设 `HOME`/`USERPROFILE` 时在 Windows 回退到 `%LOCALAPPDATA%\heard-local-infer\models`，再回退到 `.heard-local-infer-cache/models`） |
+| `models.native_lib_dir` | `LOCAL_INFER_NATIVE_LIB_DIR`（回退 `TRANSCRIBE_LIBRARY`） | `path?` | `null` | `libtranscribe` 所在目录或动态库文件绝对路径；未设时依次搜索：`<exe>/lib/<lib>` → `<exe>/transcribe-native/<lib>` → `<exe>/<lib>` → `<cache_dir>/../native/<tarball_stem>/<lib>` → `<cache_dir>/../native/<lib>` → `/usr/local/lib/heard-local-infer/<lib>`（仅 Unix） |
+| `models.auto_download` | `LOCAL_INFER_AUTO_DOWNLOAD` | `bool` | `true` | 本地缺失 GGUF 或原生运行库时是否自动通过纯 HTTP 下载并原子落盘（若显式设置了 `models.native_lib_dir` 且路径不存在，不会触发原生库自动下载） |
+| —（仅环境变量） | `HF_ENDPOINT` | `string` | `"https://huggingface.co"` | GGUF 下载源地址，必须以 `http://` 或 `https://` 开头；当以 `https://` 开头时会先探测本地 HF 缓存（`HF_HUB_CACHE` → `$HF_HOME/hub` → `~/.cache/huggingface/hub`）复用 |
+| —（仅环境变量） | `HF_TOKEN` | `string?` | `null` | 可选 HuggingFace Bearer 访问令牌 |
+| —（仅环境变量） | `LOCAL_INFER_NATIVE_RELEASE_BASE_URL` | `string` | `https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0` | 可选；覆盖自动下载 `libtranscribe` 预编译压缩包的基址（便于内网或镜像托管） |
+| `models.backend` | `LOCAL_INFER_BACKEND` | `string` | `"auto"` | `auto` \| `metal`（别名 `mps`）\| `cuda` \| `vulkan` \| `cpu` \| `cpu_accel`（别名 `cpu-accel`） |
 | `models.threads` | `LOCAL_INFER_THREADS` | `i32` | `0` | `>= 0`；`0` 使用 `transcribe.cpp` 默认线程数 |
 | `models.vad_repo` | — | `string` | `"handy-computer/silero-vad-v6.2-gguf"` | Silero VAD GGUF 仓库 |
 | `models.vad_file` | — | `string` | `"silero-vad-v6.2-F32.gguf"` | Silero VAD GGUF 文件名 |
-| `models.vad_path` | `LOCAL_INFER_VAD_PATH` | `path?` | `null` | 显式覆盖本地 VAD GGUF 路径 |
+| `models.vad_path` | `LOCAL_INFER_VAD_PATH` | `path?` | `null` | 显式覆盖本地 VAD GGUF 文件路径（跳过缓存与自动下载，强校验 GGUF 头） |
 | `models.asr_repo` | — | `string` | `"handy-computer/qwen3-asr-1.7b-gguf"` | Qwen3-ASR GGUF 仓库 |
 | `models.asr_file` | — | `string` | `"Qwen3-ASR-1.7B-Q8_0.gguf"` | Qwen3-ASR GGUF 文件名 |
-| `models.asr_path` | `LOCAL_INFER_ASR_PATH` | `path?` | `null` | 显式覆盖本地 ASR GGUF 路径 |
+| `models.asr_path` | `LOCAL_INFER_ASR_PATH` | `path?` | `null` | 显式覆盖本地 ASR GGUF 文件路径 |
 | `models.diar_repo` | — | `string` | `"handy-computer/Nemotron-3-Diarization-gguf"` | Nemotron 3 Diarization GGUF 仓库 |
 | `models.diar_file` | — | `string` | `"Nemotron-3-Diarization-BF16.gguf"` | Nemotron 3 Diarization GGUF 文件名 |
-| `models.diar_path` | `LOCAL_INFER_DIAR_PATH` | `path?` | `null` | 显式覆盖本地 Diarization GGUF 路径 |
+| `models.diar_path` | `LOCAL_INFER_DIAR_PATH` | `path?` | `null` | 显式覆盖本地 Diarization GGUF 文件路径 |
 
-### `pipeline` 段
+### `pipeline` 段（仅 YAML 配置）
 
 | YAML 键 | 类型 | 默认值 | 合法区间 | 说明 |
 |---|---|---:|---|---|
@@ -87,7 +102,7 @@
 | `pipeline.vad_min_silence_ms` | `i32` | `800` | `>= 0` | 触发切段的静音持续时长（毫秒） |
 | `pipeline.vad_speech_pad_ms` | `i32` | `200` | `>= 0` | 语音段前后填充时长（毫秒） |
 | `pipeline.max_chunk_sec` | `f64` | `28.0` | `[1.0, 600.0]` | 单次送入 ASR 的最大分块时长（秒） |
-| `pipeline.merge_gap_sec` | `f64` | `3.0` | `[0.0, 60.0]` | 合并相邻 VAD 片段的最大间隔（秒） |
+| `pipeline.merge_gap_sec` | `f64` | `3.0` | `[0.0, 60.0]` | 贪心合并相邻 VAD 片段的最大间隔（秒） |
 | `pipeline.overlap_sec` | `f64` | `1.5` | `[0.0, 30.0]` 且 `< max_chunk_sec` | 超长连续独白滑窗切分时的重叠时长（秒） |
 | `pipeline.turn_min_overlap_sec` | `f64` | `0.10` | `[0.01, 5.0]` | 判定 ASR 分段内有效说话人轮次的最小重叠时长（秒） |
 | `pipeline.turn_min_slice_sec` | `f64` | `0.08` | `[0.01, 5.0]` | 轮次重转写允许送入 ASR 的最短切片时长（秒） |
@@ -100,7 +115,7 @@
 
 ### `GET /healthz`
 
-- **鉴权**：无（供本地探针、容器 `HEALTHCHECK` 与人工排障调用，不阻塞于 GPU 推理锁）。
+- **鉴权**：无（不阻塞于 GPU 推理锁，可供容器 `HEALTHCHECK` 与本地探针随时调用）。
 - **响应（`200 OK`，`application/json`）**：
   ```json
   {
@@ -109,26 +124,34 @@
     "asr_backend": "transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf",
     "diarizer_backend": "transcribe.cpp/Nemotron-3-Diarization-BF16.gguf",
     "vad_backend": "transcribe.cpp/silero-vad-v6.2-F32.gguf",
-    "models_loaded": true,
+    "models_loaded": false,
     "active_jobs": 0,
     "queued_jobs": 0,
     "max_concurrency": 1,
     "max_queue_size": 1
   }
   ```
+- **字段说明**：
+  - `models_loaded`：`--internal-worker` 子进程是否处于活跃已加载状态；
+  - `device`：模型加载前为初始推测值（Apple Silicon macOS 下 `backend=auto` 为 `"metal"`，其余平台为 `"auto"` 或所配置的 `models.backend`）；子进程完成加载后更新为实际绑定的归一化设备名（`metal` / `cuda` / `vulkan` / `rocm` / `cpu`）；
+  - `active_jobs` / `queued_jobs`：当前正在执行与在 FIFO 队列中等待的请求数。
+
+---
 
 ### `POST /v1/audio/transcriptions`
 
-- **鉴权**：请求头 `Authorization: Bearer <auth.api_key>`。
-- **请求体**：`multipart/form-data`：
+- **鉴权**：请求头 `Authorization: Bearer <auth.api_key>`（Scheme 不区分大小写）。
+- **请求体**：`Content-Type: multipart/form-data`，单个文本字段上限 `64 KiB`：
 
   | 字段名 | 必填 | 说明 |
   |---|---|---|
-  | `file` | 是 | 音频二进制流。支持扩展名与对应音频 MIME：`wav`、`ogg`、`opus`、`m4a`、`mp3`、`flac`（兼容 Go 标准库默认的 `application/octet-stream` + 合法扩展名） |
-  | `model` | 是 | 非空模型标识字符串（推荐 `local-asr-diarize`） |
-  | `response_format` | 否 | `verbose_json`（默认，跳过说话人分离，省略 `segments[].speaker`）或 `diarized_json`（运行说话人分离并输出 `spk_0`、`spk_1`……） |
-  | `language` | 否 | 语言代码（如 `zh`、`en`）或 `auto` / 留空自动检测 |
-  | `prompt` | 否 | 热词提示串。按 `,` `，` `、` `;` `；` `\r` `\n` 切分，清洗控制字符、引号、列表符号及特殊标记，去重后硬限制在 **≤ 50 个词且 ≤ 800 字符** |
+  | `file` | 是 | 音频二进制流（不可重复提交、不可为 0 字节）。支持 6 种格式：`wav`、`ogg`、`opus`、`m4a`、`mp3`、`flac`（同时校验扩展名与 MIME；兼容 Go 标准库默认的 `application/octet-stream` 或省略 MIME + 合法扩展名；`ogg` 与 `opus` 扩展名/MIME 互认，其他冲突返回 `415`） |
+  | `model` | 是 | 非空字符串。本节点仅校验非空并始终使用已配置的三模型流水线（接入 `apps/server` 时推荐填 `local-asr-diarize`，该命名规则由 `apps/server` 侧消费） |
+  | `response_format` | 否 | **仅支持两种值**：`verbose_json`（留空或省略时的默认值，跳过说话人分离，响应省略 `segments[].speaker`）或 `diarized_json`（运行场内说话人分离并输出 `spk_0`、`spk_1`……）。传 `json`、`text`、`srt`、`vtt` 等其他非空值均返回 `400` |
+  | `language` | 否 | 语言代码（如 `zh`、`en`，内部将 `_` 规范化为 `-`）；留空或传 `auto` 表示自动检测 |
+  | `prompt` | 否 | 热词提示串。按 `,` `，` `、` `;` `；` `\r` `\n` 切分，剥离控制字符、`<\|...\|>` 特殊标记、列表符号与引号，ASCII 大小写不敏感 / CJK 精确去重，硬限制在 **≤ 50 个词且拼接后 ≤ 800 字符**；畸形输入优雅降级为空列表 |
+
+  未列出的其他表单字段会被忽略（仍受单字段 64 KiB 与总请求 `max_upload_bytes` 约束）。
 
 - **成功响应（`200 OK`，`application/json`）**：
   ```json
@@ -153,17 +176,33 @@
     ]
   }
   ```
-  - **响应不变量**：所有数值严格有限（无 `NaN`/`Inf`）；`0.0 <= start <= end <= duration`；`segments` 按 `start` 单调非降排列；`diarized_json` 模式下 `speaker` 严格按首次出场顺序编号为 `spk_0, spk_1, ...`；全静音或无有效人声返回 `{"text": "", "duration": <sec>, "segments": []}`。
+  - **响应不变量**：
+    - 所有数值严格有限（无 `NaN` / `Inf`）；
+    - `duration`、`start`、`end` 单位为秒并保留至毫秒精度（3 位小数），`0.0 <= start <= end <= duration`，`segments` 按 `start` 单调非降排列；
+    - `confidence` 取 `[0.0, 1.0]` 并保留 4 位小数（不可用时省略该字段）；
+    - `diarized_json` 模式下 `speaker` 按首次出场顺序规范化为 `spk_0, spk_1, ...`；`verbose_json` 模式下省略 `speaker` 字段；
+    - 全静音或无有效人声返回 `{"text": "", "duration": <sec>, "segments": []}`。
 
-- **错误状态码与 `apps/server` 重试行为**：
+- **错误响应格式（OpenAI 兼容信封）**：
+  所有非 `200` 响应均返回 `application/json`：
+  ```json
+  {
+    "error": {
+      "message": "inference worker and queue are saturated; retry after backoff",
+      "type": "server_busy"
+    }
+  }
+  ```
 
-  | HTTP 状态码 | 触发条件 | 额外响应头 | `apps/server` `IsRetryable()` |
-  |---:|---|---|---|
-  | `400 Bad Request` | 缺必填字段、0 字节文件、音频头损坏/解码失败、不支持的 `response_format` 或语言代码 | — | `false`（不重试） |
-  | `401 Unauthorized` | 缺少 `Authorization` 头、非 `Bearer` 或密钥不匹配 | — | `false`（不重试） |
-  | `408 Request Timeout` | 上传流耗时超过 `server.upload_timeout_sec` | — | `true`（可重试） |
-  | `413 Payload Too Large` | `Content-Length` 或实际流式字节数超过 `server.max_upload_bytes` | — | `false`（不重试） |
-  | `415 Unsupported Media Type` | 请求非 `multipart/form-data`，或扩展名 / MIME 不属于 6 种支持格式 | — | `false`（不重试） |
-  | `499 Client Closed Request` | 客户端在上传途中、队列等待中、队列刚晋升瞬间或推理途中主动断开 TCP 连接 | — | 客户端已断连 |
-  | `500 Internal Server Error` | 模型加载失败、缺少 `ffmpeg` 或底层推理异常 | — | `true`（退避重试） |
-  | `503 Service Unavailable` | 活跃槽位与 FIFO 队列均满载 | `Retry-After: 5` | `true`（退避重试） |
+- **错误状态码、`error.type` 与 `apps/server` 重试行为**：
+
+  | HTTP 状态码 | `error.type` | 触发条件 | 额外响应头 | `apps/server` `IsRetryable()` |
+  |---:|---|---|---|---|
+  | `400 Bad Request` | `invalid_request_error` | 缺 `file` 或 `model`、重复 `file`、单文本字段超 64 KiB、畸形 `Content-Length` 或畸形 multipart 流、0 字节文件、音频头损坏/解码失败、不支持的 `response_format` 或语言代码 | — | `false`（不重试） |
+  | `401 Unauthorized` | `authentication_error` | 缺少 `Authorization` 头、非 `Bearer` 方案或密钥不匹配 | — | `false`（不重试） |
+  | `408 Request Timeout` | `request_timeout` | multipart 上传流总耗时超过 `server.upload_timeout_sec` | — | `true`（可重试） |
+  | `413 Payload Too Large` | `invalid_request_error` | `Content-Length` 或实际流式字节数超过 `server.max_upload_bytes`，**或解码后的 16 kHz PCM 时长超过 6 小时硬上限** | — | `false`（不重试） |
+  | `415 Unsupported Media Type` | `invalid_request_error` | 请求 `Content-Type` 非 `multipart/form-data`，或上传文件扩展名 / MIME 不属于 6 种支持格式或彼此冲突 | — | `false`（不重试） |
+  | `499 Client Closed Request` | `client_closed_request` | 客户端在上传途中、FIFO 排队中、队列刚晋升瞬间、异步 `ffmpeg` 解码中或 GPU 推理中途断开 TCP 连接（或服务收到关闭信号） | — | 客户端已断连 |
+  | `500 Internal Server Error` | `server_error` | 缺少 `ffmpeg`、异步 `ffmpeg` 解码超时、原生库或模型下载/加载失败、子进程异常退出或底层推理错误 | — | `true`（退避重试） |
+  | `503 Service Unavailable` | `server_busy` | 已达前置总准入上限（`max_concurrency + max_queue_size`） | `Retry-After: 5` | `true`（退避重试） |

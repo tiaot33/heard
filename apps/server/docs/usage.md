@@ -1,0 +1,457 @@
+# 使用与部署操作指南
+
+本文面向部署与日常使用 `apps/server` 的操作者，按具体任务提供可直接执行的步骤。全量配置项与 HTTP/MCP 接口细节见 [配置与接口参考](configuration.md)，架构原理见 [组件架构文档](architecture.md)。
+
+---
+
+## 1. 本地运行与首次初始化
+
+### 使用 `config.yaml` 启动（推荐）
+
+需要本机已安装 Go `1.27.3+`；如需处理电脑双轨拆声道、非 WAV 容器探测或 `ffmpeg` 静音切分回退，需安装 `ffmpeg` 与 `ffprobe`。
+
+```bash
+cd apps/server
+mkdir -p data
+cp config.example.yaml data/config.yaml
+chmod 600 data/config.yaml
+```
+
+编辑 `data/config.yaml`，至少修改 `server.auth_token`，然后启动服务：
+
+```bash
+go run ./cmd/heard
+```
+
+启动后，`heard` 会自动探测 `<data-dir>/config.yaml` 并初始化 `data/heard.db`、`data/archive/` 与 `data/inbox/`。
+
+验证服务已就绪：
+
+```bash
+curl -fsS http://127.0.0.1:8080/healthz
+# 预期输出：{"status":"ok"}
+```
+
+### 使用纯环境变量或 CLI 参数启动
+
+如果不放 `config.yaml`，可直接通过环境变量与 CLI 参数启动（也兼容 `heard serve [flags]`）：
+
+```bash
+cd apps/server
+export HEARD_AUTH_TOKEN="replace-with-strong-secret"
+go run ./cmd/heard serve --listen 127.0.0.1:8080 --data-dir ./data
+```
+
+显式指定外部配置文件并临时覆盖个别参数：
+
+```bash
+go run ./cmd/heard --config /etc/heard/config.yaml --listen 127.0.0.1:9090
+```
+
+查看帮助与版本：
+
+```bash
+go run ./cmd/heard --help
+go run ./cmd/heard --version
+```
+
+收到 `SIGINT`（Ctrl+C）或 `SIGTERM` 时，服务会停止接收新请求、等待进行中的 HTTP 请求排空，并释放当前未完成的后台任务租约后退出。
+
+---
+
+## 2. 在低配 VPS 上通过 Docker 部署
+
+`apps/server` 提供两套多阶段构建镜像，均以非 root 用户 `heard`（UID/GID `10001`）运行，并预设 `GOMEMLIMIT=400MiB`、`HEARD_DEFAULT_LISTEN_ADDR=0.0.0.0:8080` 与 `HEARD_DEFAULT_DATA_DIR=/data`。
+
+### 路径 A：标准 Alpine 镜像（默认，不启用容器内声纹）
+
+适合 1C1G / 2C2G VPS 常规部署，镜像仅含静态编译 `heard` 与 `ffmpeg`。
+
+```bash
+cd apps/server
+mkdir -p data
+cp config.example.yaml data/config.yaml
+# 编辑 data/config.yaml：
+# 1. 设置 server.auth_token
+# 2. 将 server.listen_addr 改为 "0.0.0.0:8080"、server.data_dir 改为 "/data"（或删除这两行沿用容器默认值）
+chmod 600 data/config.yaml
+sudo chown -R 10001:10001 data
+
+docker compose up -d --build
+```
+
+`docker-compose.yml` 默认将容器 `8080` 端口映射到宿主机 `127.0.0.1:8080`，内存上限设为 `512m`。验证健康状态：
+
+```bash
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+### 路径 B：开启跨场声纹识别的 glibc 镜像（`Dockerfile.onnx`）
+
+`onnxruntime` 需要 glibc 环境。需在容器内运行 `heard-onnx-helper`（`cli` 短命子进程或 `http` Sidecar）时，使用基于 `debian:bookworm-slim` 的 [Dockerfile.onnx](../Dockerfile.onnx)，镜像内已安装 `ffmpeg` 与 `/usr/local/bin/heard-onnx-helper`（零 PyTorch），并锁定单线程环境变量：
+
+```bash
+cd apps/server
+docker build -f Dockerfile.onnx -t heard-server:onnx .
+
+mkdir -p data models
+# 将下载好的 .onnx 声纹模型（及可选 silero_vad.onnx）放入 ./models
+sudo chown -R 10001:10001 data models
+
+docker run -d \
+  --name heard \
+  --restart unless-stopped \
+  --memory 512m \
+  -p 127.0.0.1:8080:8080 \
+  -v "$(pwd)/data:/data" \
+  -v "$(pwd)/models:/models:ro" \
+  heard-server:onnx
+```
+
+在 `data/config.yaml` 中将 `voiceprint.bin` 指向 `"/usr/local/bin/heard-onnx-helper"`，将 `voiceprint.model_path` 指向 `"/models/<模型文件>.onnx"`（详见第 5 节）。
+
+### 配置 HTTPS 反向代理（推荐）
+
+不要把 `8080` 端口直接裸露到公网。建议在宿主机用 Caddy 或 Nginx 反代到 `127.0.0.1:8080`：
+
+- 反代须向后端透传 `X-Forwarded-Proto: https`（仅来自回环或私网反代地址的请求会被信任）；
+- 服务端识别为 HTTPS 后，Web 管理台原声播放使用的 `heard_audio_session` Cookie 会自动加上 `Secure` 标志；
+- 如果反代上传大音频文件，需调大反代请求体限制（与 `server.max_upload_bytes` 一致，默认 `512 MiB`）并关闭缓冲超时，避免流式上传与 `/mcp` 长连接被截断。
+
+---
+
+## 3. 接入各类音频来源
+
+所有音频最终走同一套归档与幂等去重逻辑（基于音频 SHA-256，重复提交返回 `200 OK` 且 `deduplicated: true`，不会重复扣云端转写费）。
+
+### 3.1 电脑双轨采集器（`apps/recorder` / `apps/desktop`）
+
+在电脑端配置中将服务端根地址（`server_url`）设为 `https://<你的域名>`（或本机 `http://127.0.0.1:8080`，采集端会自动拼接 `/api/v1/ingest/upload`、`/healthz` 等路径），鉴权令牌填写 `server.auth_token`。
+
+也可以用 `curl` 手动模拟一次上传（`meta` 字段需满足 [contracts/ingest-meta.schema.json](../../../contracts/ingest-meta.schema.json)）：
+
+```bash
+FILE="/path/to/meeting.wav"
+SHA=$(shasum -a 256 "$FILE" | awk '{print $1}')
+META=$(cat <<EOF
+{
+  "schema_version": "1.0",
+  "source_type": "manual_import",
+  "channel_layout": "mono_mixed",
+  "started_at": "2026-12-15T09:00:00Z",
+  "sha256": "${SHA}",
+  "title_hint": "项目沟通"
+}
+EOF
+)
+
+curl -fsS -X POST "http://127.0.0.1:8080/api/v1/ingest/upload" \
+  -H "Authorization: Bearer ${HEARD_AUTH_TOKEN}" \
+  -F "meta=${META}" \
+  -F "audio=@${FILE}"
+```
+
+### 3.2 同步目录监听（`inbox/`）
+
+把音频文件（支持 `.wav` / `.opus` / `.ogg` / `.m4a` / `.mp3` / `.flac`）同步或拖入 `inbox.dir`（默认 `<data-dir>/inbox`），服务会按以下规则自动入库：
+
+| 放入目录 | 自动 `source_type` | 自动 `device_name` |
+|---|---|---|
+| `<inbox>/` | `manual_import` | 空 |
+| `<inbox>/plaud/` | `offline_bean` | `plaud` |
+| `<inbox>/anker/` | `offline_bean` | `anker_work` |
+
+- **录制时间提取顺序**：优先读取音频容器元数据 `creation_time`（通过 `ffprobe`）→ 其次解析文件名中的时间戳（支持 `YYYY-MM-DD_HH-MM-SS`、`YYYYMMDD_HHMMSS`、`YYYYMMDDHHMMSS` 等格式）→ 最后按文件修改时间反推开始时间。
+- **可选元数据伴生文件**：在同一目录放置 `<音频名>.meta.json` 或 `<去扩展名>.meta.json`，可直接提供完整 `ingest-meta` 字段。
+- **处理结果目录**：等待文件大小与修改时间在连续两次轮询间稳定后才认领入库；入库成功后原文件移至 `<inbox>/.processed/`，校验失败的非法文件移至 `<inbox>/.failed/`。
+
+### 3.3 Web 管理台拖拽上传
+
+打开 `http://127.0.0.1:8080/`，切换到 **手动上传** 标签页，拖入或选择音频文件。浏览器会在本地计算 SHA-256 后直接调用 `POST /api/v1/ingest/upload`，可补充标题提示、来源类型、声道布局、标签与开始时间。
+
+### 3.4 安克录音豆（`anker_lark` 飞书妙记自动拉取）
+
+安克录音豆通过本机已授权的 `lark-cli` 增量拉取飞书妙记音频。
+
+**前置条件**：先在宿主机完成 `lark-cli` 安装与账号登录，并确认能查询自己的妙记列表。
+
+在 `config.yaml` 中启用：
+
+```yaml
+pullsync:
+  anker_lark:
+    enabled: true
+    bin: "lark-cli"        # 或绝对路径 /usr/local/bin/lark-cli
+    profile: ""            # 使用多 profile 时填写
+    owner_ids: "me"
+    filter_mode: "anker"   # anker | audio_only | all
+    poll_interval: "5m"
+```
+
+**Docker 部署注意事项**：
+
+- 标准 Alpine 镜像**不内置 `lark-cli`**。若宿主机 `lark-cli` 依赖 glibc 或 Node 运行时，**优先采用宿主机直跑 `heard` 静态二进制**（如通过 systemd 管理），避免容器兼容问题。
+- 若宿主机 `lark-cli` 为静态编译或与容器兼容，可将二进制与凭证目录挂载进容器（凭证目录必须放在 `apps/server/` 构建上下文之外，且对 UID `10001` 可读/可写）：
+  - 挂载 `/usr/local/bin/lark-cli:/usr/local/bin/lark-cli:ro` 与 `/srv/heard-lark-home:/lark-home`；
+  - 设置环境变量 `HOME=/lark-home` 与 `HEARD_ANKER_LARK_BIN=/usr/local/bin/lark-cli`。
+
+### 3.5 Plaud V2 自动拉取
+
+1. 在 `config.yaml` 中启用 Plaud 同步并重启服务：
+
+```yaml
+pullsync:
+  plaud:
+    enabled: true
+    client_id: "" # 若导入的 tokens-identity.json 不含 client_id，请填入 ~/.plaud/oauth-client-cli.json 中的 client_id
+    poll_interval: "5m"
+```
+
+2. 在个人电脑上完成一次登录授权：
+
+```bash
+npx @plaud-ai/cli@latest login
+```
+
+3. 通过 HTTP 接口或 Web 管理台的 **任务与同步 → 导入 Plaud OAuth Token** 将凭证导入服务端（服务端校验后以 `0600` 权限原子写入 `pullsync.plaud.token_file`，默认 `<data-dir>/plaud-tokens.json`）：
+
+```bash
+curl -fsS -X POST "http://127.0.0.1:8080/api/v1/pullsync/plaud/token" \
+  -H "Authorization: Bearer ${HEARD_AUTH_TOKEN}" \
+  -H "Content-Type: application/json" \
+  --data-binary "@${HOME}/.plaud/tokens-identity.json"
+```
+
+4. 检查状态并手动触发一次同步：
+
+```bash
+curl -fsS "http://127.0.0.1:8080/api/v1/pullsync/status" \
+  -H "Authorization: Bearer ${HEARD_AUTH_TOKEN}"
+
+curl -fsS -X POST "http://127.0.0.1:8080/api/v1/pullsync/plaud/sync" \
+  -H "Authorization: Bearer ${HEARD_AUTH_TOKEN}"
+```
+
+> **提示**：如未在提交的 JSON 中包含 `client_id` 且未配置 `pullsync.plaud.client_id`，访问令牌过期后将无法在服务端自动刷新。
+
+---
+
+## 4. 配置转写、向量、摘要与错字校对
+
+### 4.1 接入云端 ASR（OpenAI 兼容或 Deepgram）
+
+`asr.provider` 默认为 `disabled`（仅入库归档和长录音 VAD 切分，不执行转写）。启用云端转写需配置 `base_url`、`api_key`、`model` 三项：
+
+**OpenAI 兼容接口（`openai_compat`）**：
+
+```yaml
+asr:
+  provider: "openai_compat"
+  base_url: "https://api.openai.com/v1"
+  api_key: "sk-..."
+  model: "gpt-4o-transcribe-diarize" # 或 whisper-1 等兼容模型
+  language: "zh"
+```
+
+**Deepgram（`deepgram`）**：
+
+```yaml
+asr:
+  provider: "deepgram"
+  base_url: "https://api.deepgram.com"
+  api_key: "dg-..."
+  model: "nova-3" # nova-3 / flux 透传 keyterm，nova-2 等透传 keywords
+  language: "zh"
+```
+
+### 4.2 接入可选本地推理节点（`apps/local-infer`）
+
+若希望省去云端转写费用或让敏感音频不出私网，可以在自有 Apple Silicon Mac 或 GPU 机器上运行 `apps/local-infer`（默认监听 `:8090`），然后让 **`apps/server` 主动向 `apps/local-infer` 发起标准 OpenAI 兼容 HTTP 请求**（零代码改动）：
+
+```yaml
+asr:
+  provider: "openai_compat"
+  base_url: "http://127.0.0.1:8090/v1" # 跨机部署填 Tailscale/WireGuard 内网地址，如 http://100.x.y.z:8090/v1
+  api_key: "replace-with-local-infer-secret"
+  # 重要：model 名称必须包含 "diarize" 以触发 diarized_json 说话人分离，
+  # 且不要以 "gpt-4o-transcribe-diarize" 开头，否则 apps/server 会抑制热词 prompt 透传
+  model: "local-asr-diarize"
+  language: "zh"
+```
+
+> **架构提醒**：`apps/local-infer` 只负责本地 ASR 与场内说话人分离（吐 `spk_0 / spk_1`），不连接 `apps/server` 的数据库，也不负责跨场声纹认人。
+
+### 4.3 开启语义向量、AI 摘要与稀疏错字校对
+
+```yaml
+embedding:
+  base_url: "https://api.openai.com/v1"
+  api_key: "sk-..."
+  model: "text-embedding-3-small"
+
+llm:
+  base_url: "https://api.openai.com/v1"
+  api_key: "sk-..."
+  model: "gpt-4o-mini"
+
+correction:
+  enabled: true
+  # 留空默认复用 llm.*；若 base_url 与 llm.base_url 不同源，必须显式填写 api_key
+  base_url: ""
+  api_key: ""
+  model: ""
+  max_window_tokens: 32000
+```
+
+- `embedding` 与 `llm` 各自要求 `base_url` / `api_key` / `model` **同时配置或同时留空**。
+- 开启 `correction.enabled: true` 后，错字校对只写入 `corrected_text` 字段，**原始 `text` 永不修改**；单个窗口调用失败会降级跳过，不阻断整条会话完成。
+- 不超过 `pipeline.short_episode_max_duration`（默认 `60s`）的短片段走轻量化摘要路径，不调用 LLM（设为 `"0s"` 可关闭该优化）。
+
+---
+
+## 5. 开启、标定与回填跨场声纹识别
+
+跨场声纹识别默认关闭（`voiceprint.enabled: false`），开启前建议先准备 `heard-onnx-helper` 与 ONNX 声纹模型（如 `CAM++`、`ERes2NetV2`、`WeSpeaker`），并用个人真实录音跑一次阶段 0 标定。
+
+### 5.1 阶段 0：用真实样本离线标定阈值
+
+准备若干段自己与常见对话人的真实音频（覆盖电脑双轨与录音豆跨设备样本），编写数据集文件 `calibration_samples.json`：
+
+```json
+[
+  {"id": "me_mac_1", "speaker": "me", "device": "desktop_macos", "audio_path": "/data/samples/me_mac_1.wav"},
+  {"id": "me_bean_1", "speaker": "me", "device": "offline_bean", "audio_path": "/data/samples/me_bean_1.wav"},
+  {"id": "bob_1", "speaker": "bob", "device": "desktop_macos", "audio_path": "/data/samples/bob_1.wav"}
+]
+```
+
+运行标定脚本（单核模式贴近低配 VPS）：
+
+```bash
+cd apps/server/tools/onnx-helper
+uv sync
+uv run python calibrate.py \
+  --dataset ./calibration_samples.json \
+  --model CAM++=/models/campplus.onnx \
+  --vad-model /models/silero_vad.onnx \
+  --threads 1
+```
+
+观察输出的 `same_device`、`cross_device`、`imposter` 分数分布、`eer_cross_device` 与 `recommended`（含 `T_high`、`T_low`、`margin`），将推荐阈值填入 `config.yaml`。
+
+### 5.2 在 `config.yaml` 中启用声纹识别
+
+**方式 A：短命子进程模式（`cli`，空闲零常驻内存，推荐 1C1G/2C2G VPS）**
+
+```yaml
+voiceprint:
+  enabled: true
+  mode: "cli"
+  bin: "/usr/local/bin/heard-onnx-helper"
+  model_id: "campplus-v1"
+  model_path: "/models/campplus.onnx"
+  vad_model_path: "/models/silero_vad.onnx" # 可选；留空回退能量 VAD
+  high_threshold: 0.72
+  low_threshold: 0.55
+  margin: 0.08
+  auto_bind_self: true
+  max_samples_per_speaker: 20
+  timeout: "2m"
+```
+
+**方式 B：本地回环 Sidecar 模式（`http`，免去子进程冷启动）**
+
+先启动回环 Sidecar（建议配合 `--allowed-dir` 限制读取范围，注意声纹切片临时文件由 `apps/server` 写入系统临时目录 `os.TempDir()`，若设置 `--allowed-dir` 须覆盖 `TMPDIR` 所在目录）：
+
+```bash
+heard-onnx-helper serve \
+  --model /models/campplus.onnx \
+  --model-id campplus-v1 \
+  --vad-model /models/silero_vad.onnx \
+  --host 127.0.0.1 \
+  --port 8091 \
+  --threads 1
+```
+
+在 `config.yaml` 中配置：
+
+```yaml
+voiceprint:
+  enabled: true
+  mode: "http"
+  endpoint: "http://127.0.0.1:8091"
+  model_id: "campplus-v1"
+  high_threshold: 0.72
+  low_threshold: 0.55
+  margin: 0.08
+```
+
+### 5.3 检查状态与回填历史会话
+
+重启 `apps/server` 后检查声纹引擎健康度：
+
+```bash
+curl -fsS "http://127.0.0.1:8080/api/v1/voiceprint/status" \
+  -H "Authorization: Bearer ${HEARD_AUTH_TOKEN}"
+```
+
+为历史已完成会话补充提取声纹（或在更换 `model_id` 后全量重算）：
+
+```bash
+# 仅回填当前 model_id 下尚未提取声纹的历史会话
+curl -fsS -X POST "http://127.0.0.1:8080/api/v1/voiceprint/backfill" \
+  -H "Authorization: Bearer ${HEARD_AUTH_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+
+# 强制重算全部历史已完成非杂音会话
+curl -fsS -X POST "http://127.0.0.1:8080/api/v1/voiceprint/backfill" \
+  -H "Authorization: Bearer ${HEARD_AUTH_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"force": true}'
+```
+
+以上操作也可以在 Web 管理台的 **任务与同步 → 声纹引擎状态与维护** 中直接点击按钮触发。
+
+---
+
+## 6. 接入外部 AI 客户端（MCP + `SKILL.md`）
+
+1. 在支持 Streamable HTTP MCP 的 AI 客户端（如 Claude、Cursor、Codex、Antigravity 或自建 Agent）中添加远程 MCP 服务：
+   - **URL**：`http://127.0.0.1:8080/mcp`（公网部署请使用 `https://<你的域名>/mcp`）
+   - **Header**：`Authorization: Bearer <你的 server.auth_token>`
+2. 将仓库中的 [packages/skill/SKILL.md](../../../packages/skill/SKILL.md) 加载到你的 AI 客户端，使 Agent 遵循“先看时间轴/统计/概览、再分页拉逐字稿、不篡改原始逐字稿、高频专有名词错字主动维护热词表”的规范。
+
+---
+
+## 7. Web 管理台日常操作
+
+浏览器打开 `http://127.0.0.1:8080/`，在顶部输入 `server.auth_token` 点击 **连接**（Token 仅存在当前标签页 `sessionStorage`，不会出现在 URL）。顶部 7 个标签页对应日常全部人工操作：
+
+- **统计看板**：按近 24 小时 / 近 7 天 / 近 30 天查看总时长、会话数、本人发言占比（兼容单轨已确认本人）、来源类型/软件/片段类型分布与高频标签。
+- **会话与时间线**：
+  - 按单日时间线（默认正序）或关键词全文/语义检索浏览历史会话，支持按 `kind`、来源类型、应用、说话人自动补全、标签筛选；
+  - 勾选 **显示媒体/杂音** 或 **显示重复副本** 可展开默认折叠的会话，并在详情页一键跳转主会话或点击 **取消折叠**（永久标记 `dedup_dismissed`）；
+  - 点击任意逐字稿时间戳直接跳转原声播放器对应位置（支持 HTTP `Range` 拖拽，有校对稿时可切换 **显示校对原文**）；
+  - 点击会话中的说话人可直接绑定已有说话人、标为「我」、新建姓名或解绑，同时展示来源徽章与置信度。
+- **草稿审阅**：集中审批由 LLM、声纹引擎或外部 AI 通过 `propose_edit` 提交的标题/摘要/说话人改名草稿；支持试听声纹代表片段、查看 LLM 冲突告警，并对重命名草稿执行一键全选与批量批准/拒绝。
+- **说话人与声纹**：管理全局说话人目录、修改姓名/备注、将重复建档的两个说话人合并，或展开查看/撤销单个已确认声纹样本（撤销后自动写入 `voiceprint_revocations` 防重新入库）。
+- **热词表**：批量增删人名、项目名与领域缩写（支持换行与中英文逗号分隔），后续转写与校对自动生效。
+- **任务与同步**：按状态查看处理队列并重试失败任务、查看声纹引擎健康度并触发回填/全量重算、查看 `plaud` 与 `anker_lark` 同步状态、手动触发同步或导入 Plaud Token。
+- **手动上传**：浏览器内直接拖拽上传音频并显示实时进度。
+
+---
+
+## 8. 常见排障
+
+| 现象 | 排查与处理 |
+|---|---|
+| 启动报错 `unknown configuration field` | `config.yaml` 启用严格字段校验，检查报错行号是否存在拼写错误或多余键名。 |
+| 启动日志出现 `config file contains secrets with overly permissive permissions` | 在 Linux/macOS 上执行 `chmod 600 <config.yaml路径>`；若通过环境变量注入密钥且 YAML 不含密钥字段，则不会触发该告警。 |
+| 长录音没有自动按静音切分 | 确认音频为单轨/非 `dual_me_remote`、未携带 `session_client_id`、`source_type` 属于 `offline_bean`/`phone_memo`/`manual_import`、时长 `>= vad.min_duration`（默认 `20m`），且 `vad.mode != "disabled"`。 |
+| `vad.mode: "silero"` 报错或 `auto` 回退到 `ffmpeg` | 检查 `vad.silero_bin` 是否可执行、路径是否正确；测试单独执行 `<silero_bin> --input <音频> --threshold 0.5 --threads 1` 是否输出合法 JSON。 |
+| `anker_lark` 状态显示二进制不可用 | 确认宿主机已安装 `lark-cli` 且 `pullsync.anker_lark.bin` 指向可执行文件；Alpine 容器内若出现无法运行 glibc 二进制，请改为宿主机直跑 `heard`。 |
+| Plaud 令牌过期无法自动刷新 | 检查 `GET /api/v1/pullsync/status` 中 `token.has_refresh_token` 与 `token.has_client_id`；若缺少 `client_id`，在 `config.yaml` 填写 `pullsync.plaud.client_id`（取自 `~/.plaud/oauth-client-cli.json`）后重启。 |
+| Web 管理台无法播放 Ogg Opus 音频 | 部分旧版 Safari 对 Ogg Opus 原生解码支持受限，请改用 Chrome / Firefox / Edge 或新版 Safari 播放；也可通过 `GET /api/v1/sessions/{id}/audio` 下载原件。 |
+| 编辑会话 `kind`、`summary` 或 `key_conclusions` 返回 `409 Conflict` | 该会话仍有处于 `queued` 或 `processing` 的非声纹处理任务，等待任务完成后再编辑。 |
+| 后台任务长期失败 | 在 Web 管理台 **任务与同步**（或 `GET /api/v1/jobs?status=failed`）查看 `last_error`，修复网络/API Key/模型配置后点击重试（或调用 `POST /api/v1/jobs/{job_id}/retry`）。 |
