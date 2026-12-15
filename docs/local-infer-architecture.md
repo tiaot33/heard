@@ -2,7 +2,7 @@
 
 > **核心定位与落地现状**：
 > * **跨场声纹识别归属 `apps/server` 自闭环（已落地，默认关闭 `voiceprint.enabled = false`）**：轻量的声纹向量提取、多原型底库存储、余弦匹配、规范本人（`is_self = 1`）单双轨统一归口、`#46` 跨设备 `[我]` 冷启动、LLM 交叉印证、历史追认、离线 Web 管理台 5 处升级、`apps/server/tools/onnx-helper`（含 `vad` / `embed` / `serve` 与阶段 0 标定脚本 `calibrate.py`）及 glibc 镜像 `apps/server/Dockerfile.onnx` 均已在 `apps/server` 完成实现（Go 主进程保持 `CGO_ENABLED=0` 零 CGO）。**即使完全不部署 `apps/local-infer`，单靠 `apps/server` + 云端 ASR 也能实现全功能 7×24 自闭环**（含录音豆单轨跨场认出 `[我]` 与常联系人物）。
-> * **可选 `apps/local-infer` 专注重算力替代云端 ASR（规划中，暂未实现）**：作为完全可选的本地重算力推理节点，专门承接 **本地 ASR + 场内说话人分离（Diarization，统一输出带时间戳的文字与匿名 `spk_0 / spk_1`）**，通过标准 OpenAI 兼容转写协议（`diarized_json`）接入 `apps/server`，不碰数据库、不维护声纹底库。
+> * **可选 `apps/local-infer` 专注重算力替代云端 ASR（已落地，Rust + `transcribe.cpp` `v0.6.0`）**：作为完全可选的本地重算力推理节点，采用单一固定的 `Silero VAD v6.2 F32` + `Qwen3-ASR 1.7B Q8_0` + `Nemotron 3 Diarization BF16` GGUF 栈承接 **本地 ASR + 场内说话人分离（统一输出带时间戳的文字与匿名 `spk_0 / spk_1`）**，通过标准 OpenAI 兼容转写协议（`diarized_json` / `verbose_json`）零代码接入 `apps/server`，不碰数据库、不维护声纹底库。使用与基准见 [apps/local-infer/README.md](../apps/local-infer/README.md)。
 
 ---
 
@@ -273,25 +273,22 @@ CREATE INDEX IF NOT EXISTS idx_speaker_embeddings_unmatched
 
 ```mermaid
 flowchart LR
-    Req["POST /v1/audio/transcriptions\n(Bearer Token + multipart 音频 + language + prompt)"] --> Guard["1. 鉴权与并发保护\n校验大小/格式；推理槽满返回 503/429\n交由 server 队列退避重试"]
-    Guard --> Norm["2. 音频标准化\n解码重采样 16kHz mono float32\n请求结束立即删除临时文件"]
-    Norm --> Mode{"3. 按 response_format 分流"}
+    Req["POST /v1/audio/transcriptions\n(Bearer Token + multipart 音频 + language + prompt)"] --> Guard["1. 鉴权与前置总准入\n校验大小/格式；满载 (1+1) 收流前即返 503\n交由 server 退避重试"]
+    Guard --> Norm["2. 音频标准化\n16kHz PCM16 WAV 直读 / 可取消 ffmpeg\n解码后立即删除请求级临时目录"]
+    Norm --> VAD["3. Silero VAD v6.2 + 初遍 Qwen3-ASR\n有界切块 (<=28s, 1.5s 滑窗去重)\n注入 <=50 热词输出带标点初稿"]
+    VAD --> Mode{"4. 按 response_format 分流"}
 
-    Mode -->|"verbose_json\n(如电脑双轨左轨 [我]，无需分离)"| ASROnly["仅运行本地 ASR\n(注入 prompt 热词引导 + 词/句时间戳)"]
-    ASROnly --> OutPlain["输出 segments\n(speaker 为空)"]
+    Mode -->|"verbose_json\n(如电脑双轨左轨 [我]，无需分离)"| OutPlain["直接输出 segments\n(省略 speaker 字段)"]
 
-    Mode -->|"diarized_json\n(如单轨录音豆 / 电脑双轨右轨)"| Split["并行 / 串联重算力流水线"]
-    Split --> ASR["本地 ASR 引擎\n(热词引导 + 词级/短句级时间戳)"]
-    Split --> Diar["场内说话人分离引擎 (Diarizer)\n(Silero VAD + 场内特征聚类 / 端到端分离\n→ [(t_start, t_end, spk_k)])"]
-    ASR & Diar --> Align["4. 时间戳对齐与合并器\n• 按最大时间重叠给每个词/短句分配 spk_k\n• 说话人切换处自动切句、平滑极短抖动\n• 按首次出场顺序规范化为 spk_0, spk_1..."]
-    Align --> OutDiar["输出 segments\n(start / end / speaker / text / confidence)"]
+    Mode -->|"diarized_json\n(如单轨录音豆 / 电脑双轨右轨)"| Diar["5. Nemotron 3 场内分离 (10ms 帧网格)\n+ 跨说话人分段直切 PCM 重跑 Qwen3-ASR\n(跳过二次 VAD，按首次出场输出 spk_0 / spk_1)"]
+    Diar --> OutDiar["输出 segments\n(start / end / speaker / text / confidence)"]
 ```
 
 **关键设计点**：
 * **利用 `response_format` 自动省算力**：对照 [openai_asr.go](../apps/server/internal/provider/openai_asr.go#L231-L238)，`apps/server` 处理电脑双轨左轨（`[我]`，`Diarize: false`）时会发 `response_format=verbose_json`，处理单轨或双轨右轨（`Diarize: true`）且模型名含 `diarize` 时才会发 `response_format=diarized_json`。`apps/local-infer` 据此按需跳过 Diarizer，避免无意义的重复计算。
-* **词级对齐优于粗句级对齐**：当一句话里出现两人快速插话时，若先用词级（或字级）时间戳与 Diarizer 时间区间按最大重叠比对齐，再在 `speaker` 变化处切分句子，能显著降低“把插嘴拼进前一个人段落”的串标率（同时也为 `apps/server` 后续裁干净声纹切片打好基础）。
-* **严格有界并发防 OOM**：单台 GPU / Apple Silicon 机器通常只适合 `max_concurrency = 1`（或显存充足时 `2`）；当收到超出并发上限的请求时，不无限排队塞爆内存，直接返回 `503 Service Unavailable`（或 `429`），由 `apps/server` 的 `APIError.IsRetryable()` 自动退避重试。
-* **零留存隐私边界**：上传音频仅落在内存或请求级临时目录，响应发回或异常中断后立即清理，推理节点本地不持久化任何原始音频与逐字稿。
+* **Nemotron 10ms 轮次对齐重转写（免外挂词级对齐器）**：单人分段直接赋予对应说话人；仅当某条初遍 ASR 分段内出现 `>= 2` 位不同说话人时，按 Nemotron 10ms 切换中点直接切分 16 kHz PCM 重跑 `Qwen3-ASR`（跳过二次 Silero VAD 以保留 `0.4s` 级短插话，若任一子片失败则保守回退整段初稿不丢字）。
+* **严格有界并发与空闲零负担**：默认 `max_concurrency = 1` + `max_queue_size = 1`（前置吸收双轨左右声道并发，第 3 路请求在上传落盘前直接返回 `503 Service Unavailable` + `Retry-After: 5`）；推理运行在按需拉起的同二进制 `--internal-worker` 子进程中，闲置满 3 分钟自动退出子进程，使待机内存回落至 `~8 MB` RSS。
+* **零留存隐私边界**：上传音频仅落在带实例文件锁的隔离临时目录，解码完成后或异常中断后立即清理，推理节点本地不持久化任何原始音频与逐字稿。
 
 ### 4.2 与 `apps/server` 的接口契约（零代码复用 `openai_compat`）
 
@@ -310,15 +307,19 @@ asr:
 ```
 
 #### 1) 健康探测：`GET /healthz`
-* 无需大开销推理，返回 `200 OK` 及节点运行摘要（便于人工排障或监控探测）：
+* 无需触发推理，返回 `200 OK` 及节点运行摘要（便于人工排障或监控探测）：
   ```json
   {
     "status": "ok",
-    "device": "mps",
-    "asr_backend": "funasr-seaco-paraformer",
-    "diarizer_backend": "3dspeaker-cluster",
+    "device": "metal",
+    "asr_backend": "transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf",
+    "diarizer_backend": "transcribe.cpp/Nemotron-3-Diarization-BF16.gguf",
+    "vad_backend": "transcribe.cpp/silero-vad-v6.2-F32.gguf",
+    "models_loaded": false,
     "active_jobs": 0,
-    "max_concurrency": 1
+    "queued_jobs": 0,
+    "max_concurrency": 1,
+    "max_queue_size": 1
   }
   ```
 
@@ -368,17 +369,14 @@ asr:
   * `apps/server` 当前默认单次 ASR HTTP 超时为 **5 分钟**（`defaultASRTimeout`），而单条长录音切片上限默认 **45 分钟**（`vad.max_episode_duration`）。
   * 因此本地推理目标吞吐为综合 **RTF ≤ 0.10x**（45 分钟音频 ≤ 4.5 分钟完成，包含 ASR + Diarization）。Apple Silicon（M 系列）与中端 NVIDIA GPU 运行 `Paraformer` / `faster-whisper large-v3-turbo` + 场内分离通常可达 **0.02x ~ 0.06x**，满足要求；若在较慢纯 CPU 设备上运行，应将 `server` 的 `vad.max_episode_duration` 调小（如 `15m~20m`）以留足超时余量。
 
-### 4.3 开源后端选型与可插拔架构（全 MIT / Apache-2.0 / BSD）
+### 4.3 落地推理栈与前期候选对比（全宽松商用友好许可证）
 
-`apps/local-infer` 内部采用 **`ASRBackend` + `DiarizerBackend` 双插件解耦**，严守商用友好许可证红线，不锁死单一推理框架：
+`apps/local-infer` 最终锁定 **Rust 单二进制 + [`handy-computer/transcribe.cpp`](https://github.com/handy-computer/transcribe.cpp) `v0.6.0`（MIT，`ggml` + GGUF）固定三模型栈**（详见 [apps/local-infer/README.md](../apps/local-infer/README.md)）：
+* **前置 VAD**：`silero-vad-v6.2-F32.gguf`（1.2 MB，MIT）—— 压制静音及环境底噪幻觉，按最长停顿切分 `<= 28s` 语音块。
+* **主转写 ASR**：`Qwen3-ASR-1.7B-Q8_0.gguf`（2.19 GB，Apache-2.0）—— 中文与中英混说准确率高、原生带标点大小写、支持热词词表注入（Apple M1 Max 实测热词命中率 `2/7 → 7/7`）。
+* **场内说话人分离**：`Nemotron-3-Diarization-BF16.gguf`（199 MB，OpenMDW-1.1）—— 端到端 10ms 分辨率（支持最多 8 人），无需 HuggingFace 门禁协议，配合 10ms 轮次对齐重转写消除外挂词级对齐器开销（M1 Max 24 分钟真实会议录音综合 **RTF ≈ 0.026x**）。
 
-| 层次 | 推荐候选 | 许可证 | 适用硬件与优势 | 注意事项 |
-|---|---|---|---|---|
-| **本地 ASR（中文主力 + 热词强）** | **`FunASR`**（`SeACo-Paraformer` 热词版 / `Paraformer-Large`）或 **`SenseVoice`** | MIT / Apache-2.0 | 中文及中英混说准确率高、`SeACo-Paraformer` 原生支持热词列表注入、自带标点与词级时间戳，推理速度极快 | 偏重中文/东亚语种；依赖 PyTorch 或 ONNX 导出版本 |
-| **本地 ASR（多语种 / 通用）** | **`faster-whisper`**（CTranslate2，CUDA/CPU）或 **`mlx-whisper`** / **`whisper.cpp`**（Apple Silicon Metal） | MIT | `large-v3-turbo` 中英混说与专业技术词稳健，原生支持 `initial_prompt` 注入热词；`mlx-whisper` / `whisper.cpp` 在 Mac 上极省内存 | Whisper 偶发幻觉需配内置 Silero VAD 过滤静音段；词级时间戳需开启 `word_timestamps=True` |
-| **本地 ASR（零 PyTorch 极简）** | **`sherpa-onnx`** | Apache-2.0 | 纯 ONNX Runtime，免装 PyTorch，打包轻量，适合无独立 GPU 的迷你主机 | 最高精度略逊于大模型 GPU 方案 |
-| **场内说话人分离（Diarizer）** | **`3D-Speaker` 场内分离流水线**（Silero VAD + 滑窗声纹 + 谱聚类） | Apache-2.0 | 全栈开放权重无门禁 Token、中文场景稳定、容易与 FunASR 同环境部署 | 多人重叠说话（overlap）细分略弱于专用端到端分离模型 |
-| **场内说话人分离（端到端备选）** | **`NVIDIA NeMo Sortformer`** 或 **`pyannote`**（社区版） | Apache-2.0 / MIT | `pyannote` 生态成熟、重叠说话检测强；`Sortformer` 端到端低延迟 | `pyannote` 需 HuggingFace 账号同意权重协议并配下载 Token；`Sortformer` 更适合 ≤ 4 人常见会议 |
+> **前期调研淘汰或归档备选记录**（保留供背景对照）：`FunASR SeACo-Paraformer` / `3D-Speaker` / `pyannote` 依赖庞大 Python + PyTorch 运行时或门禁 Token；`whisper.cpp` / `mlx-whisper` 在中文热词引导与长静音幻觉控制上弱于 `Silero VAD + Qwen3-ASR`；双插件动态路由在无真实第二套引擎需求前属于冗余抽象，因此收敛为单一固定 GGUF 三模型栈。
 
 ### 4.4 部署拓扑与故障降级矩阵
 
@@ -416,5 +414,5 @@ asr:
 1. **`apps/server` 声纹模型阶段 0 真实音频标定**：代码与标定工具（[calibrate.py](../apps/server/tools/onnx-helper/calibrate.py)）已就绪；建议在正式开启生产声纹前，用真实录制的 10~20 段个人音频（覆盖 **电脑双轨左轨 AirPods `[我]`**、**录音豆单轨 `[我]`** 与 **多位同事/陌生人**）执行一次离线标定：
    * 对比 `CAM++`、`ERes2NetV2`、`WeSpeaker`（`SimAM-ResNet100` / `ResNet293-LM`）、`ReDimNet` 与 `TitaNet-Large` 在同设备 / 跨设备 / 不同人三组样本上的余弦分分布与单核耗时，敲定默认首选模型与 `T_high` / `T_low` / `margin` 初始值；
    * 验证 2C2G / 1C1G 环境下单次子进程批量提取的内存峰值，确认默认并发与超时配置。
-2. **`apps/local-infer` 本地 ASR + 场内分离（后续按需启动）**：
-   * 在目标算力机（Mac Apple Silicon / GPU 主机）上用真实中英混说会议与录音豆音频对比 `FunASR SeACo-Paraformer` vs `faster-whisper / mlx-whisper` 搭配 `3D-Speaker` / `Sortformer` / `pyannote` 的字错率、热词命中率、说话人分离准确度与综合 RTF（验证 45 分钟切片 ≤ 4.5 分钟完成，匹配 `server` 默认 5 分钟超时）。
+2. **`apps/local-infer` 跨平台 GPU 节点实测扩展**：
+   * Apple Silicon（M1 Max Metal）已完成合成双人热词与 24 分钟真实会议长录音基准（综合 **RTF ≈ 0.026x**，远低于 `server` 5 分钟超时门槛）；后续可在 Linux NVIDIA CUDA / Vulkan 与 Windows 节点补充实机吞吐基线。

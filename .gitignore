@@ -21,6 +21,7 @@ coverage.txt
 /apps/recorder/target/
 /apps/desktop/target/
 /apps/desktop/dist/
+/apps/local-infer/target/
 
 # Python
 .venv/

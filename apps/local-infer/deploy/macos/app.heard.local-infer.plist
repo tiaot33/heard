@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS LaunchAgent template for heard-local-infer (Apple Silicon Metal).
+
+  Install:
+    1. Copy binary to /usr/local/bin/heard-local-infer (and optional libtranscribe bundle to /usr/local/lib/heard-local-infer/).
+    2. Copy config.example.yaml to ~/.config/heard-local-infer/config.yaml and set a strong auth.api_key (chmod 600).
+    3. Replace /Users/YOUR_USERNAME below, copy this plist to ~/Library/LaunchAgents/app.heard.local-infer.plist, then run:
+         launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/app.heard.local-infer.plist
+         launchctl kickstart -k gui/$(id -u)/app.heard.local-infer
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>app.heard.local-infer</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/heard-local-infer</string>
+        <string>--config</string>
+        <string>/Users/YOUR_USERNAME/.config/heard-local-infer/config.yaml</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+        <key>HOME</key>
+        <string>/Users/YOUR_USERNAME</string>
+        <!-- Optional HuggingFace mirror for first-time auto-download:
+        <key>HF_ENDPOINT</key>
+        <string>https://hf-mirror.com</string>
+        -->
+    </dict>
+
+    <!-- Avoid macOS Background QoS GPU/ANE throttling during 45-minute meeting bursts -->
+    <key>ProcessType</key>
+    <string>Standard</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+
+    <key>StandardOutPath</key>
+    <string>/Users/YOUR_USERNAME/Library/Logs/heard-local-infer.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/YOUR_USERNAME/Library/Logs/heard-local-infer.err.log</string>
+</dict>
+</plist>
