@@ -376,6 +376,10 @@ func TestBuildPipelineWorkerStartsWhenASRDisabledAndVoiceprintEnabled(t *testing
 	if err := os.WriteFile(modelPath, []byte("onnx"), 0o600); err != nil {
 		t.Fatalf("write model: %v", err)
 	}
+	vadPath := filepath.Join(dataDir, "silero_vad.onnx")
+	if err := os.WriteFile(vadPath, []byte("vad"), 0o600); err != nil {
+		t.Fatalf("write vad model: %v", err)
+	}
 
 	cfg, err := config.Load([]string{}, func(k string) string {
 		switch k {
@@ -393,6 +397,8 @@ func TestBuildPipelineWorkerStartsWhenASRDisabledAndVoiceprintEnabled(t *testing
 			return "/bin/true"
 		case "HEARD_ONNX_SPEAKER_MODEL":
 			return modelPath
+		case "HEARD_ONNX_VAD_MODEL":
+			return vadPath
 		default:
 			return ""
 		}

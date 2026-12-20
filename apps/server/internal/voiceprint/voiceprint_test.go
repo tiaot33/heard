@@ -6,7 +6,11 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	json "encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -140,9 +145,48 @@ printf '{"model_id":"test-campplus-v1","dim":4,"results":[{"speaker_label":"spk_
 		}
 	}
 
-	mismatchExt, _ := NewCLIExtractor(CLIExtractorConfig{Bin: mockScript, ModelID: "other-model-v2", ModelPath: modelPath})
-	if _, err := mismatchExt.Extract(t.Context(), []SliceInput{{SpeakerLabel: "spk_0", AudioPath: "/tmp/a.wav"}, {SpeakerLabel: "spk_1", AudioPath: "/tmp/b.wav"}}); err == nil || !strings.Contains(err.Error(), "model_id") {
-		t.Fatalf("expected model_id mismatch error, got %v", err)
+	if _, err := NewCLIExtractor(CLIExtractorConfig{Bin: mockScript, ModelID: "m", ModelPath: modelPath}); err == nil || !strings.Contains(err.Error(), "vad_model_path") {
+		t.Fatalf("expected NewCLIExtractor without VADModelPath to fail, got %v", err)
+	}
+	missingVADExt, err := NewCLIExtractor(CLIExtractorConfig{
+		Bin:          mockScript,
+		ModelID:      "m",
+		ModelPath:    modelPath,
+		VADModelPath: filepath.Join(dir, "missing-silero.onnx"),
+	})
+	if err != nil {
+		t.Fatalf("NewCLIExtractor(missing vad path): %v", err)
+	}
+	if h := missingVADExt.Health(t.Context()); h.OK || !strings.Contains(h.Message, "vad_model_path") {
+		t.Fatalf("expected Health to fail when VAD model missing, got %+v", h)
+	}
+	emptyVADPath := filepath.Join(dir, "empty-silero.onnx")
+	if err := os.WriteFile(emptyVADPath, nil, 0o600); err != nil {
+		t.Fatalf("write empty vad: %v", err)
+	}
+	emptyVADExt, _ := NewCLIExtractor(CLIExtractorConfig{
+		Bin:          mockScript,
+		ModelID:      "m",
+		ModelPath:    modelPath,
+		VADModelPath: emptyVADPath,
+	})
+	if h := emptyVADExt.Health(t.Context()); h.OK || !strings.Contains(h.Message, "vad_model_path") {
+		t.Fatalf("expected Health to fail when VAD model empty, got %+v", h)
+	}
+	if h := (&CLIExtractor{bin: mockScript, modelPath: modelPath}).Health(t.Context()); h.OK {
+		t.Fatalf("expected Health to fail when vadModelPath unset, got %+v", h)
+	}
+
+	mismatchExt, err := NewCLIExtractor(CLIExtractorConfig{Bin: mockScript, ModelID: "other-model-v2", ModelPath: modelPath, VADModelPath: vadPath})
+	if err != nil {
+		t.Fatalf("NewCLIExtractor(mismatch): %v", err)
+	}
+	_, mismatchErr := mismatchExt.Extract(t.Context(), []SliceInput{{SpeakerLabel: "spk_0", AudioPath: "/tmp/a.wav"}, {SpeakerLabel: "spk_1", AudioPath: "/tmp/b.wav"}})
+	if mismatchErr == nil || !strings.Contains(mismatchErr.Error(), "model_id") {
+		t.Fatalf("expected model_id mismatch error, got %v", mismatchErr)
+	}
+	if _, ok := errors.AsType[*PermanentError](mismatchErr); !ok {
+		t.Fatalf("expected CLI model_id mismatch to be *PermanentError, got %T", mismatchErr)
 	}
 
 	badScript := filepath.Join(dir, "bad-helper.sh")
@@ -150,7 +194,10 @@ printf '{"model_id":"test-campplus-v1","dim":4,"results":[{"speaker_label":"spk_
 	if err := os.WriteFile(badScript, []byte("#!/bin/sh\necho '{\"model_id\":\"m\",\"dim\":4,\"results\":[{\"speaker_label\":\"spk_0\",\"status\":\"ok\",\"vector_f32_b64\":\""+badB64+"\",\"speech_ms\":5000}]}'\n"), 0o755); err != nil {
 		t.Fatalf("write bad helper: %v", err)
 	}
-	badExt, _ := NewCLIExtractor(CLIExtractorConfig{Bin: badScript, ModelID: "m", ModelPath: modelPath})
+	badExt, err := NewCLIExtractor(CLIExtractorConfig{Bin: badScript, ModelID: "m", ModelPath: modelPath, VADModelPath: vadPath})
+	if err != nil {
+		t.Fatalf("NewCLIExtractor(bad): %v", err)
+	}
 	if _, err := badExt.Extract(t.Context(), []SliceInput{{SpeakerLabel: "spk_0", AudioPath: "/tmp/a.wav"}}); err == nil {
 		t.Fatal("expected dim mismatch error from bad helper")
 	}
@@ -158,51 +205,275 @@ printf '{"model_id":"test-campplus-v1","dim":4,"results":[{"speaker_label":"spk_
 
 func TestHTTPExtractor(t *testing.T) {
 	vecB64 := base64.StdEncoding.EncodeToString(EncodeVectorBlob([]float32{0, 1, 0, 0}))
+	audioPayload := []byte("OggS-fake-opus-bytes-for-multipart-test")
+	audioFile := filepath.Join(t.TempDir(), "s0.ogg")
+	if err := os.WriteFile(audioFile, audioPayload, 0o600); err != nil {
+		t.Fatalf("write temp audio: %v", err)
+	}
+
+	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/healthz":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"status":"ok","model_id":"sidecar-v1"}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/embed":
-			var req rawExtractManifest
-			if err := json.UnmarshalRead(r.Body, &req); err != nil {
+			_, _ = w.Write([]byte(`{"status":"ok","service":"heard-onnx-helper","model_id":"wespeaker-cnceleb-resnet34-lm","dim":4}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/audio/speaker-embeddings":
+			gotAuth = r.Header.Get("Authorization")
+			mr, err := r.MultipartReader()
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusUnsupportedMediaType)
+				return
+			}
+			parts := map[string][]byte{}
+			for {
+				p, err := mr.NextPart()
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				b, _ := io.ReadAll(p)
+				parts[p.FormName()] = b
+				_ = p.Close()
+			}
+			var meta multipartExtractMeta
+			if err := json.Unmarshal(parts["meta"], &meta); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			if len(req.Slices) != 1 || req.Slices[0].SpeakerLabel != "spk_0" {
-				http.Error(w, "unexpected slices", http.StatusBadRequest)
+			if len(meta.Slices) != 1 || meta.Slices[0].SpeakerLabel != "spk_0" || meta.Slices[0].Field != "file_0" {
+				http.Error(w, "unexpected meta slices", http.StatusBadRequest)
+				return
+			}
+			if !bytes.Equal(parts["file_0"], audioPayload) {
+				http.Error(w, "audio bytes mismatch", http.StatusBadRequest)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"model_id":"sidecar-v1","dim":4,"results":[{"speaker_label":"spk_0","status":"ok","vector_f32_b64":"` + vecB64 + `","speech_ms":12000,"window_count":2,"quality_score":0.91}]}`))
+			_, _ = w.Write([]byte(`{"model_id":"wespeaker-cnceleb-resnet34-lm","dim":4,"results":[{"speaker_label":"spk_0","status":"ok","vector_f32_b64":"` + vecB64 + `","speech_ms":12000,"window_count":2,"quality_score":0.91}]}`))
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer srv.Close()
 
+	// Both bare base URL and full /v1/audio/speaker-embeddings URL must normalize identically.
+	for _, endpoint := range []string{srv.URL, srv.URL + "/v1/audio/speaker-embeddings"} {
+		gotAuth = ""
+		ext, err := NewHTTPExtractor(HTTPExtractorConfig{
+			Endpoint: endpoint,
+			APIKey:   "test-secret-key",
+			Timeout:  5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewHTTPExtractor(%s): %v", endpoint, err)
+		}
+
+		h := ext.Health(t.Context())
+		if !h.OK || h.Mode != "http" || h.ModelID != "wespeaker-cnceleb-resnet34-lm" {
+			t.Fatalf("unexpected HTTP health for %s: %+v", endpoint, h)
+		}
+		if ext.ModelID() != "wespeaker-cnceleb-resnet34-lm" {
+			t.Fatalf("expected adopted ModelID after Health, got %q", ext.ModelID())
+		}
+
+		res, err := ext.Extract(t.Context(), []SliceInput{
+			{SpeakerLabel: "spk_0", AudioPath: audioFile, SourceType: "desktop_macos"},
+		})
+		if err != nil {
+			t.Fatalf("HTTP Extract(%s): %v", endpoint, err)
+		}
+		if gotAuth != "Bearer test-secret-key" {
+			t.Fatalf("Authorization = %q, want Bearer test-secret-key", gotAuth)
+		}
+		if res.ModelID != "wespeaker-cnceleb-resnet34-lm" || res.Dim != 4 || len(res.Results) != 1 || res.Results[0].Vector[1] < 0.99 {
+			t.Fatalf("unexpected HTTP extract response: %+v", res)
+		}
+	}
+}
+
+func TestHTTPExtractorAutoBatchingOver64Slices(t *testing.T) {
+	vecB64 := base64.StdEncoding.EncodeToString(EncodeVectorBlob([]float32{1, 0, 0, 0}))
+	audioFile := filepath.Join(t.TempDir(), "slice.ogg")
+	if err := os.WriteFile(audioFile, []byte("OggSmock-opus-audio"), 0o600); err != nil {
+		t.Fatalf("write slice: %v", err)
+	}
+
+	var batchSizes []int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/audio/speaker-embeddings" {
+			http.NotFound(w, r)
+			return
+		}
+		mr, err := r.MultipartReader()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		parts := map[string][]byte{}
+		for {
+			p, err := mr.NextPart()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			b, _ := io.ReadAll(p)
+			parts[p.FormName()] = b
+			_ = p.Close()
+		}
+		var meta multipartExtractMeta
+		if err := json.Unmarshal(parts["meta"], &meta); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if len(meta.Slices) > maxHTTPBatchSlices {
+			http.Error(w, "batch exceeded 64", http.StatusBadRequest)
+			return
+		}
+		batchSizes = append(batchSizes, len(meta.Slices))
+		results := make([]rawEmbedResult, 0, len(meta.Slices))
+		for _, sl := range meta.Slices {
+			if len(parts[sl.Field]) == 0 {
+				http.Error(w, "missing audio field "+sl.Field, http.StatusBadRequest)
+				return
+			}
+			results = append(results, rawEmbedResult{
+				SpeakerLabel: sl.SpeakerLabel,
+				Status:       StatusOK,
+				VectorF32B64: vecB64,
+				SpeechMs:     5000,
+				WindowCount:  1,
+				QualityScore: 0.85,
+			})
+		}
+		raw, _ := json.Marshal(rawExtractResponse{
+			ModelID: "wespeaker-cnceleb-resnet34-lm",
+			Dim:     4,
+			Results: results,
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(raw)
+	}))
+	defer srv.Close()
+
+	ext, err := NewHTTPExtractor(HTTPExtractorConfig{Endpoint: srv.URL, Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatalf("NewHTTPExtractor: %v", err)
+	}
+
+	const totalSlices = 130
+	inputs := make([]SliceInput, totalSlices)
+	for i := range totalSlices {
+		inputs[i] = SliceInput{
+			SpeakerLabel: fmt.Sprintf("spk_%d", i),
+			AudioPath:    audioFile,
+			SourceType:   "offline_bean",
+		}
+	}
+
+	res, err := ext.Extract(t.Context(), inputs)
+	if err != nil {
+		t.Fatalf("Extract 130 slices: %v", err)
+	}
+	if len(batchSizes) != 3 || batchSizes[0] != 64 || batchSizes[1] != 64 || batchSizes[2] != 2 {
+		t.Fatalf("batchSizes = %v, want [64 64 2]", batchSizes)
+	}
+	if res.ModelID != "wespeaker-cnceleb-resnet34-lm" || res.Dim != 4 || len(res.Results) != totalSlices {
+		t.Fatalf("merged response = (model=%q dim=%d len=%d)", res.ModelID, res.Dim, len(res.Results))
+	}
+	if res.Results[0].SpeakerLabel != "spk_0" || res.Results[129].SpeakerLabel != "spk_129" {
+		t.Fatalf("unexpected result order: first=%q last=%q", res.Results[0].SpeakerLabel, res.Results[129].SpeakerLabel)
+	}
+}
+
+func TestHTTPExtractorErrorClassificationAndRetryAfter(t *testing.T) {
+	audioFile := filepath.Join(t.TempDir(), "s.ogg")
+	if err := os.WriteFile(audioFile, []byte("OggSbytes"), 0o600); err != nil {
+		t.Fatalf("write slice: %v", err)
+	}
+	vecB64 := base64.StdEncoding.EncodeToString(EncodeVectorBlob([]float32{1, 0, 0, 0}))
+
+	var statusToReturn atomic.Int32
+	var retryAfterHeader atomic.Value
+	retryAfterHeader.Store("")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		code := int(statusToReturn.Load())
+		if ra, _ := retryAfterHeader.Load().(string); ra != "" {
+			w.Header().Set("Retry-After", ra)
+		}
+		if code == http.StatusOK {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model_id":"unexpected-other-model","dim":4,"results":[{"speaker_label":"spk_0","status":"ok","vector_f32_b64":"` + vecB64 + `","speech_ms":5000}]}`))
+			return
+		}
+		http.Error(w, "status-error", code)
+	}))
+	defer srv.Close()
+
 	ext, err := NewHTTPExtractor(HTTPExtractorConfig{
 		Endpoint: srv.URL,
-		ModelID:  "sidecar-v1",
+		ModelID:  "expected-wespeaker",
 		Timeout:  5 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("NewHTTPExtractor: %v", err)
 	}
+	input := []SliceInput{{SpeakerLabel: "spk_0", AudioPath: audioFile}}
 
-	h := ext.Health(t.Context())
-	if !h.OK || h.Mode != "http" || h.ModelID != "sidecar-v1" {
-		t.Fatalf("unexpected HTTP health: %+v", h)
+	for _, code := range []int{http.StatusBadRequest, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity} {
+		statusToReturn.Store(int32(code))
+		retryAfterHeader.Store("")
+		_, err := ext.Extract(t.Context(), input)
+		permErr, ok := errors.AsType[*PermanentError](err)
+		if !ok {
+			t.Fatalf("HTTP %d: expected *PermanentError, got %T (%v)", code, err, err)
+		}
+		if permErr.StatusCode != code || permErr.IsRetryable() {
+			t.Fatalf("HTTP %d: unexpected PermanentError %+v", code, permErr)
+		}
 	}
 
-	res, err := ext.Extract(t.Context(), []SliceInput{
-		{SpeakerLabel: "spk_0", AudioPath: "/tmp/s0.wav", SourceType: "desktop_macos"},
-	})
-	if err != nil {
-		t.Fatalf("HTTP Extract: %v", err)
+	// model_id mismatch must also be classified as *PermanentError.
+	statusToReturn.Store(http.StatusOK)
+	retryAfterHeader.Store("")
+	_, err = ext.Extract(t.Context(), input)
+	if permErr, ok := errors.AsType[*PermanentError](err); !ok || permErr.IsRetryable() {
+		t.Fatalf("model_id mismatch: expected *PermanentError, got %T (%v)", err, err)
 	}
-	if res.ModelID != "sidecar-v1" || res.Dim != 4 || len(res.Results) != 1 || res.Results[0].Vector[1] < 0.99 {
-		t.Fatalf("unexpected HTTP extract response: %+v", res)
+
+	// 408, 429, 503 stay retryable and preserve Retry-After.
+	for _, tc := range []struct {
+		code       int
+		retryAfter string
+		wantDelay  time.Duration
+	}{
+		{http.StatusRequestTimeout, "", 0},
+		{http.StatusTooManyRequests, "17", 17 * time.Second},
+		{http.StatusServiceUnavailable, "30", 30 * time.Second},
+	} {
+		statusToReturn.Store(int32(tc.code))
+		retryAfterHeader.Store(tc.retryAfter)
+		_, err := ext.Extract(t.Context(), input)
+		if _, isPerm := errors.AsType[*PermanentError](err); isPerm {
+			t.Fatalf("HTTP %d: must NOT be *PermanentError", tc.code)
+		}
+		retryErr, ok := errors.AsType[*RetryableHTTPError](err)
+		if !ok || !retryErr.IsRetryable() || retryErr.StatusCode != tc.code || retryErr.RetryAfter != tc.wantDelay {
+			t.Fatalf("HTTP %d: got (%T, %+v), want RetryableHTTPError with RetryAfter=%v", tc.code, err, retryErr, tc.wantDelay)
+		}
+	}
+
+	// HTTP-date Retry-After format.
+	future := time.Now().UTC().Add(25 * time.Second).Format(http.TimeFormat)
+	if d := parseRetryAfter(future); d < 20*time.Second || d > 30*time.Second {
+		t.Fatalf("parseRetryAfter(HTTP-date) = %v, want ~25s", d)
 	}
 }
 
@@ -536,9 +807,13 @@ func TestExtractorHardeningLabelsModelRedirectsAndTimeout(t *testing.T) {
 		}
 	}
 
+	redirAudio := filepath.Join(t.TempDir(), "redir.ogg")
+	if err := os.WriteFile(redirAudio, []byte("OggSredir"), 0o600); err != nil {
+		t.Fatalf("write redir audio: %v", err)
+	}
 	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/embed":
+		case "/v1/audio/speaker-embeddings":
 			http.Redirect(w, r, "/other", http.StatusFound)
 		case "/healthz":
 			w.Header().Set("Content-Type", "application/json")
@@ -551,7 +826,7 @@ func TestExtractorHardeningLabelsModelRedirectsAndTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewHTTPExtractor: %v", err)
 	}
-	if _, err := httpExt.Extract(t.Context(), []SliceInput{{SpeakerLabel: "spk_0", AudioPath: "/tmp/a.wav"}}); err == nil {
+	if _, err := httpExt.Extract(t.Context(), []SliceInput{{SpeakerLabel: "spk_0", AudioPath: redirAudio}}); err == nil {
 		t.Fatal("expected HTTPExtractor to reject 3xx redirect")
 	}
 	if h := httpExt.Health(t.Context()); h.OK {
@@ -562,9 +837,11 @@ func TestExtractorHardeningLabelsModelRedirectsAndTimeout(t *testing.T) {
 		dir := t.TempDir()
 		modelPath := filepath.Join(dir, "m.onnx")
 		_ = os.WriteFile(modelPath, []byte("m"), 0o600)
+		vadPath := filepath.Join(dir, "silero.onnx")
+		_ = os.WriteFile(vadPath, []byte("v"), 0o600)
 		hangScript := filepath.Join(dir, "hang.sh")
 		_ = os.WriteFile(hangScript, []byte("#!/bin/sh\nsleep 30 &\nsleep 30\n"), 0o755)
-		cliExt, err := NewCLIExtractor(CLIExtractorConfig{Bin: hangScript, ModelID: "m1", ModelPath: modelPath, Timeout: 200 * time.Millisecond})
+		cliExt, err := NewCLIExtractor(CLIExtractorConfig{Bin: hangScript, ModelID: "m1", ModelPath: modelPath, VADModelPath: vadPath, Timeout: 200 * time.Millisecond})
 		if err != nil {
 			t.Fatalf("NewCLIExtractor: %v", err)
 		}
@@ -575,5 +852,281 @@ func TestExtractorHardeningLabelsModelRedirectsAndTimeout(t *testing.T) {
 		if elapsed := time.Since(start); elapsed > 5*time.Second {
 			t.Fatalf("hanging grandchild stalled CLIExtractor timeout for %v", elapsed)
 		}
+	}
+}
+
+func writeTestPCM16WAV(t *testing.T, path string, sampleRate int, durSec float64) {
+	t.Helper()
+	numSamples := int(math.Round(float64(sampleRate) * durSec))
+	dataSize := uint32(numSamples * 2)
+	var buf bytes.Buffer
+	buf.WriteString("RIFF")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(36)+dataSize)
+	buf.WriteString("WAVE")
+	buf.WriteString("fmt ")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sampleRate))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sampleRate*2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(16))
+	buf.WriteString("data")
+	_ = binary.Write(&buf, binary.LittleEndian, dataSize)
+	for i := range numSamples {
+		v := int16(math.Sin(2*math.Pi*440*float64(i)/float64(sampleRate)) * 12000)
+		_ = binary.Write(&buf, binary.LittleEndian, v)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write test wav %s: %v", path, err)
+	}
+}
+
+func TestHTTPExtractorTranscodesWAVToOpusNeverSendsRIFF(t *testing.T) {
+	ffmpegBin, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+
+	dir := t.TempDir()
+	wavPath := filepath.Join(dir, "spk_0.wav")
+	writeTestPCM16WAV(t, wavPath, 16000, 2.0)
+	// Also test a WAV file without .wav extension to verify RIFF magic detection.
+	magicPath := filepath.Join(dir, "spk_1.bin")
+	wavBytes, err := os.ReadFile(wavPath)
+	if err != nil {
+		t.Fatalf("read wav: %v", err)
+	}
+	if err := os.WriteFile(magicPath, wavBytes, 0o600); err != nil {
+		t.Fatalf("write magic wav: %v", err)
+	}
+
+	vecB64 := base64.StdEncoding.EncodeToString(EncodeVectorBlob([]float32{1, 0, 0, 0}))
+	var received map[string][]byte
+	var filenames map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mr, err := r.MultipartReader()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		received = make(map[string][]byte)
+		filenames = make(map[string]string)
+		for {
+			p, err := mr.NextPart()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			b, _ := io.ReadAll(p)
+			received[p.FormName()] = b
+			filenames[p.FormName()] = p.FileName()
+			_ = p.Close()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model_id":"wespeaker","dim":4,"results":[{"speaker_label":"spk_0","status":"ok","vector_f32_b64":"` + vecB64 + `","speech_ms":2000},{"speaker_label":"spk_1","status":"ok","vector_f32_b64":"` + vecB64 + `","speech_ms":2000}]}`))
+	}))
+	defer srv.Close()
+
+	ext, err := NewHTTPExtractor(HTTPExtractorConfig{
+		Endpoint:  srv.URL,
+		FFmpegBin: ffmpegBin,
+		Timeout:   15 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPExtractor: %v", err)
+	}
+	res, err := ext.Extract(t.Context(), []SliceInput{
+		{SpeakerLabel: "spk_0", AudioPath: wavPath},
+		{SpeakerLabel: "spk_1", AudioPath: magicPath},
+	})
+	if err != nil {
+		t.Fatalf("Extract WAV slices over HTTP: %v", err)
+	}
+	if len(res.Results) != 2 {
+		t.Fatalf("expected 2 results, got %+v", res.Results)
+	}
+	for _, field := range []string{"file_0", "file_1"} {
+		payload := received[field]
+		if len(payload) < 4 {
+			t.Fatalf("%s empty payload", field)
+		}
+		if bytes.HasPrefix(payload, []byte("RIFF")) || bytes.HasPrefix(payload, []byte("RF64")) {
+			t.Fatalf("%s uploaded raw WAV bytes over HTTP!", field)
+		}
+		if !bytes.HasPrefix(payload, []byte("OggS")) || !bytes.Contains(payload, []byte("OpusHead")) {
+			t.Fatalf("%s expected OggS/OpusHead payload, got prefix %q", field, payload[:min(16, len(payload))])
+		}
+		if !strings.HasSuffix(filenames[field], ".ogg") {
+			t.Fatalf("%s filename = %q, want .ogg suffix", field, filenames[field])
+		}
+		if len(payload) >= len(wavBytes) {
+			t.Fatalf("%s opus payload (%d bytes) should be smaller than raw WAV (%d bytes)", field, len(payload), len(wavBytes))
+		}
+	}
+}
+
+func TestHTTPExtractorPreservesDialErrorAndTruncatedErrorStatus(t *testing.T) {
+	audioFile := filepath.Join(t.TempDir(), "s.ogg")
+	if err := os.WriteFile(audioFile, []byte("OggS-test-payload"), 0o600); err != nil {
+		t.Fatalf("write slice: %v", err)
+	}
+	input := []SliceInput{{SpeakerLabel: "spk_0", AudioPath: audioFile}}
+
+	// 1. Dial refused must preserve original network error, NOT io.ErrClosedPipe.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	closedAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	dialExt, err := NewHTTPExtractor(HTTPExtractorConfig{
+		Endpoint: "http://" + closedAddr,
+		Timeout:  3 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPExtractor dial: %v", err)
+	}
+	_, dialErr := dialExt.Extract(t.Context(), input)
+	if dialErr == nil {
+		t.Fatal("expected dial error on closed port")
+	}
+	if errors.Is(dialErr, io.ErrClosedPipe) || strings.Contains(dialErr.Error(), "closed pipe") {
+		t.Fatalf("dial failure was masked by pipe error: %v", dialErr)
+	}
+	if _, ok := errors.AsType[*net.OpError](dialErr); !ok {
+		t.Fatalf("expected *net.OpError preserved in dial failure, got %T (%v)", dialErr, dialErr)
+	}
+
+	// 2. Truncated 400 and truncated 503 with Retry-After must still classify from headers.
+	var statusCode atomic.Int32
+	truncSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		code := int(statusCode.Load())
+		if code == http.StatusBadRequest {
+			_, _ = rw.WriteString("HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 500\r\n\r\npartial-bad-req")
+		} else {
+			_, _ = rw.WriteString("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 42\r\nContent-Type: text/plain\r\nContent-Length: 500\r\n\r\noverloaded-trunc")
+		}
+		_ = rw.Flush()
+		_ = conn.Close()
+	}))
+	defer truncSrv.Close()
+
+	truncExt, err := NewHTTPExtractor(HTTPExtractorConfig{
+		Endpoint: truncSrv.URL,
+		Timeout:  5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPExtractor trunc: %v", err)
+	}
+
+	statusCode.Store(http.StatusBadRequest)
+	_, err400 := truncExt.Extract(t.Context(), input)
+	permErr, ok := errors.AsType[*PermanentError](err400)
+	if !ok || permErr.StatusCode != http.StatusBadRequest || !strings.Contains(permErr.Error(), "partial-bad-req") {
+		t.Fatalf("truncated 400: got (%T, %v), want *PermanentError(400) with partial body", err400, err400)
+	}
+
+	statusCode.Store(http.StatusServiceUnavailable)
+	_, err503 := truncExt.Extract(t.Context(), input)
+	retryErr, ok := errors.AsType[*RetryableHTTPError](err503)
+	if !ok || retryErr.StatusCode != http.StatusServiceUnavailable || retryErr.RetryAfter != 42*time.Second || !strings.Contains(retryErr.Body, "overloaded-trunc") {
+		t.Fatalf("truncated 503: got (%T, %+v), want *RetryableHTTPError(503, RetryAfter=42s) with partial body", err503, retryErr)
+	}
+}
+
+func TestHTTPExtractorStalled503BodyRespectsShortErrorReadDeadline(t *testing.T) {
+	origTimeout := errorBodyReadTimeout
+	errorBodyReadTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { errorBodyReadTimeout = origTimeout })
+
+	audioFile := filepath.Join(t.TempDir(), "s.ogg")
+	if err := os.WriteFile(audioFile, []byte("OggS-test-payload"), 0o600); err != nil {
+		t.Fatalf("write slice: %v", err)
+	}
+
+	releaseConn := make(chan struct{})
+	t.Cleanup(func() { close(releaseConn) })
+
+	stallSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 19\r\nContent-Type: text/plain\r\nContent-Length: 500\r\n\r\nstalled-503-body")
+		_ = rw.Flush()
+		<-releaseConn
+	}))
+	defer stallSrv.Close()
+
+	ext, err := NewHTTPExtractor(HTTPExtractorConfig{
+		Endpoint: stallSrv.URL,
+		Timeout:  10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPExtractor: %v", err)
+	}
+
+	start := time.Now()
+	_, err = ext.Extract(t.Context(), []SliceInput{{SpeakerLabel: "spk_0", AudioPath: audioFile}})
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Fatalf("stalled 503 body consumed too much time: %v", elapsed)
+	}
+	retryErr, ok := errors.AsType[*RetryableHTTPError](err)
+	if !ok || retryErr.StatusCode != http.StatusServiceUnavailable || retryErr.RetryAfter != 19*time.Second || !strings.Contains(retryErr.Body, "stalled-503-body") {
+		t.Fatalf("stalled 503: got (%T, %+v), want *RetryableHTTPError(503, RetryAfter=19s) with partial body", err, retryErr)
+	}
+}
+
+func TestHTTPExtractorWAVTranscodeWaitDelayOnHangingFFmpeg(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires unix")
+	}
+	dir := t.TempDir()
+	wavPath := filepath.Join(dir, "spk_0.wav")
+	writeTestPCM16WAV(t, wavPath, 16000, 1.0)
+
+	hangFFmpeg := filepath.Join(dir, "hang-ffmpeg.sh")
+	if err := os.WriteFile(hangFFmpeg, []byte("#!/bin/sh\nsleep 30 &\nsleep 30\n"), 0o755); err != nil {
+		t.Fatalf("write hang-ffmpeg: %v", err)
+	}
+
+	ext, err := NewHTTPExtractor(HTTPExtractorConfig{
+		Endpoint:  "http://127.0.0.1:1",
+		FFmpegBin: hangFFmpeg,
+		Timeout:   150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPExtractor: %v", err)
+	}
+
+	start := time.Now()
+	if _, err := ext.Extract(t.Context(), []SliceInput{{SpeakerLabel: "spk_0", AudioPath: wavPath}}); err == nil {
+		t.Fatal("expected timeout error from hanging ffmpeg transcode")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("hanging ffmpeg grandchild stalled transcode cancellation for %v", elapsed)
 	}
 }

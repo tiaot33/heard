@@ -429,7 +429,7 @@ func (c Config) EffectiveVoiceprintMode(onnx ResolvedONNX) string {
 		if strings.TrimSpace(c.VoiceprintEndpoint) != "" {
 			return "http"
 		}
-		if onnx.Bin != "" && onnx.SpeakerModel != "" {
+		if onnx.Bin != "" && onnx.SpeakerModel != "" && onnx.VADModel != "" {
 			return "cli"
 		}
 		return "disabled"
@@ -850,6 +850,9 @@ func (c Config) Validate() error {
 		}
 		if resolvedONNX.SpeakerModel == "" {
 			errs = append(errs, errors.New("HEARD_ONNX_SPEAKER_MODEL (or speaker model under /models) is required when voiceprint mode is cli"))
+		}
+		if resolvedONNX.VADModel == "" {
+			errs = append(errs, errors.New("HEARD_ONNX_VAD_MODEL (or silero_vad.onnx under /models) is required when voiceprint mode is cli"))
 		}
 	case "http":
 		if err := validateHTTPURL("HEARD_VOICEPRINT_ENDPOINT", c.VoiceprintEndpoint); err != nil {

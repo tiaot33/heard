@@ -1,15 +1,27 @@
-"""Speaker embedding extraction, sub-window outlier filtering, and L2 normalization."""
+"""Speaker embedding extraction (Apache-2.0 WeSpeaker default, 2D/3D auto frontend), sub-window outlier filtering, and L2 normalization."""
 
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
 
-from .audio import TARGET_SAMPLE_RATE, compute_fbank_80, load_audio_16k_mono
-from .vad import EnergyVAD, SileroOnnxVAD, VADRunner, collect_speech_waveform
+from .audio import (
+    TARGET_SAMPLE_RATE,
+    AudioInvalidError,
+    AudioTooLongError,
+    compute_fbank_80,
+    decode_audio_bytes_16k_mono,
+    load_audio_16k_mono,
+)
+from .vad import SileroOnnxVAD, VADRunner, collect_speech_waveform
+
+DEFAULT_SPEAKER_MODEL_FAMILY = "WeSpeaker"
+DEFAULT_SPEAKER_MODEL_FILENAME = "cnceleb_resnet34_LM.onnx"
+DEFAULT_SPEAKER_MODEL_ID = "wespeaker-cnceleb-resnet34-lm"
 
 MIN_USABLE_SPEECH_MS = 1500
 SUBWINDOW_TRIGGER_MS = 12000
@@ -22,11 +34,38 @@ OUTLIER_ABS_FLOOR = 0.45
 LOW_CONSISTENCY_FLOOR = 0.35
 
 
+DEFAULT_MAX_SLICE_AUDIO_SECONDS = 180
+DEFAULT_MAX_SLICE_AUDIO_SAMPLES = TARGET_SAMPLE_RATE * DEFAULT_MAX_SLICE_AUDIO_SECONDS
+
+
 class EmbeddingBackend(Protocol):
     model_id: str
     dim: int
 
     def embed_window(self, speech_16k: np.ndarray) -> np.ndarray: ...
+
+
+@dataclass(frozen=True)
+class AudioBytesSlice:
+    speaker_label: str
+    audio_bytes: bytes
+    filename: str = ""
+    source_type: str = ""
+
+
+@dataclass(frozen=True)
+class AudioFileSlice:
+    speaker_label: str
+    audio_path: Path
+    source_type: str = ""
+
+
+class AudioLimitError(ValueError):
+    """Raised when decoded audio exceeds per-slice or total request duration limits."""
+
+
+class AudioDecodeError(RuntimeError):
+    """Raised when uploaded audio bytes cannot be decoded as valid audio."""
 
 
 def l2_normalize(vec: np.ndarray) -> np.ndarray:
@@ -175,14 +214,27 @@ def process_slice_waveform(
     }
 
 
+def _slice_sample_budget(max_slice_samples: int, max_total_samples: int, total_samples: int) -> int:
+    limit = max_slice_samples if max_slice_samples > 0 else 0
+    if max_total_samples > 0:
+        remaining = max_total_samples - total_samples
+        if remaining <= 0:
+            raise AudioLimitError("total audio duration exceeds maximum allowed limit")
+        limit = remaining if limit <= 0 else min(limit, remaining)
+    return limit
+
+
 def extract_manifest_slices(
     slices: list[dict[str, Any]],
     embedder: EmbeddingBackend,
-    vad_runner: VADRunner | None = None,
+    vad_runner: VADRunner,
     vad_threshold: float = 0.5,
     max_total_samples: int = 0,
+    max_slice_samples: int = DEFAULT_MAX_SLICE_AUDIO_SAMPLES,
+    ffmpeg_bin: str = "ffmpeg",
 ) -> dict[str, Any]:
-    runner = vad_runner or EnergyVAD()
+    if vad_runner is None:
+        raise ValueError("vad_runner is required")
     results: list[dict[str, Any]] = []
     detected_dim = int(embedder.dim)
     total_samples = 0
@@ -190,15 +242,127 @@ def extract_manifest_slices(
     for item in slices:
         if not isinstance(item, dict):
             raise ValueError("each slice must be a JSON object")
-        label = str(item.get("speaker_label", "")).strip()
-        audio_path = str(item.get("audio_path", "")).strip()
+        raw_label = item.get("speaker_label")
+        raw_audio_path = item.get("audio_path")
+        if not isinstance(raw_label, str) or not isinstance(raw_audio_path, str):
+            raise ValueError("each slice requires string speaker_label and audio_path")
+        label = raw_label.strip()
+        audio_path = raw_audio_path.strip()
         if not label or not audio_path:
             raise ValueError("each slice requires non-empty speaker_label and audio_path")
-        wav = load_audio_16k_mono(audio_path)
+        slice_limit = _slice_sample_budget(max_slice_samples, max_total_samples, total_samples)
+        try:
+            wav = load_audio_16k_mono(audio_path, ffmpeg_bin=ffmpeg_bin, max_samples=slice_limit)
+        except AudioTooLongError as exc:
+            raise AudioLimitError(f"slice {label!r}: {exc}") from exc
+        except AudioInvalidError as exc:
+            raise AudioDecodeError(f"decode slice {label!r}: {exc}") from exc
         total_samples += int(wav.size)
         if max_total_samples > 0 and total_samples > max_total_samples:
-            raise ValueError("total audio duration exceeds maximum allowed limit")
-        res = process_slice_waveform(label, wav, runner, embedder, vad_threshold=vad_threshold)
+            raise AudioLimitError("total audio duration exceeds maximum allowed limit")
+        res = process_slice_waveform(label, wav, vad_runner, embedder, vad_threshold=vad_threshold)
+        del wav
+        if res.get("status") == "ok" and detected_dim <= 0:
+            raw = base64.b64decode(res["vector_f32_b64"])
+            detected_dim = len(raw) // 4
+        results.append(res)
+
+    return {
+        "model_id": embedder.model_id,
+        "dim": detected_dim,
+        "results": results,
+    }
+
+
+def extract_audio_bytes_slices(
+    slices: list[AudioBytesSlice],
+    embedder: EmbeddingBackend,
+    vad_runner: VADRunner,
+    vad_threshold: float = 0.5,
+    max_total_samples: int = 0,
+    max_slice_samples: int = DEFAULT_MAX_SLICE_AUDIO_SAMPLES,
+    ffmpeg_bin: str = "ffmpeg",
+) -> dict[str, Any]:
+    """Extract speaker embeddings directly from in-memory audio bytes without local shared paths."""
+    if vad_runner is None:
+        raise ValueError("vad_runner is required")
+    results: list[dict[str, Any]] = []
+    detected_dim = int(embedder.dim)
+    total_samples = 0
+
+    for sl in slices:
+        if not isinstance(sl.speaker_label, str):
+            raise ValueError("each slice requires string speaker_label")
+        label = sl.speaker_label.strip()
+        if not label:
+            raise ValueError("each slice requires non-empty speaker_label")
+        slice_limit = _slice_sample_budget(max_slice_samples, max_total_samples, total_samples)
+        try:
+            wav = decode_audio_bytes_16k_mono(
+                sl.audio_bytes,
+                filename=sl.filename,
+                ffmpeg_bin=ffmpeg_bin,
+                max_samples=slice_limit,
+            )
+        except AudioTooLongError as exc:
+            raise AudioLimitError(f"slice {label!r}: {exc}") from exc
+        except AudioInvalidError as exc:
+            raise AudioDecodeError(f"decode slice {label!r}: {exc}") from exc
+        total_samples += int(wav.size)
+        if max_total_samples > 0 and total_samples > max_total_samples:
+            raise AudioLimitError("total audio duration exceeds maximum allowed limit")
+        res = process_slice_waveform(label, wav, vad_runner, embedder, vad_threshold=vad_threshold)
+        del wav
+        if res.get("status") == "ok" and detected_dim <= 0:
+            raw = base64.b64decode(res["vector_f32_b64"])
+            detected_dim = len(raw) // 4
+        results.append(res)
+
+    return {
+        "model_id": embedder.model_id,
+        "dim": detected_dim,
+        "results": results,
+    }
+
+
+def extract_audio_file_slices(
+    slices: list[AudioFileSlice],
+    embedder: EmbeddingBackend,
+    vad_runner: VADRunner,
+    vad_threshold: float = 0.5,
+    max_total_samples: int = 0,
+    max_slice_samples: int = DEFAULT_MAX_SLICE_AUDIO_SAMPLES,
+    ffmpeg_bin: str = "ffmpeg",
+) -> dict[str, Any]:
+    """Extract speaker embeddings from spooled slice files with per-slice decoded PCM caps."""
+    if vad_runner is None:
+        raise ValueError("vad_runner is required")
+    results: list[dict[str, Any]] = []
+    detected_dim = int(embedder.dim)
+    total_samples = 0
+
+    for sl in slices:
+        if not isinstance(sl.speaker_label, str):
+            raise ValueError("each slice requires string speaker_label")
+        label = sl.speaker_label.strip()
+        if not label:
+            raise ValueError("each slice requires non-empty speaker_label")
+        slice_limit = _slice_sample_budget(max_slice_samples, max_total_samples, total_samples)
+        try:
+            wav = load_audio_16k_mono(
+                sl.audio_path,
+                ffmpeg_bin=ffmpeg_bin,
+                max_samples=slice_limit,
+            )
+        except AudioTooLongError as exc:
+            raise AudioLimitError(f"slice {label!r}: {exc}") from exc
+        except AudioInvalidError as exc:
+            raise AudioDecodeError(f"decode slice {label!r}: {exc}") from exc
+        total_samples += int(wav.size)
+        if max_total_samples > 0 and total_samples > max_total_samples:
+            raise AudioLimitError("total audio duration exceeds maximum allowed limit")
+        res = process_slice_waveform(label, wav, vad_runner, embedder, vad_threshold=vad_threshold)
+        del wav
         if res.get("status") == "ok" and detected_dim <= 0:
             raw = base64.b64decode(res["vector_f32_b64"])
             detected_dim = len(raw) // 4
@@ -220,13 +384,19 @@ def _length_dtype_from_ort_type(ort_type: str) -> Any:
     return np.int64
 
 
+def _is_positive_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
 class OnnxSpeakerEmbedder:
-    """Zero-PyTorch ONNX Runtime speaker embedding extractor (supports fbank, raw-waveform, and multi-input models)."""
+    """Zero-PyTorch ONNX Runtime speaker embedding extractor with 2D raw-waveform and 3D Kaldi Fbank auto frontend."""
 
     def __init__(self, model_path: str | Path, model_id: str = "", threads: int = 1) -> None:
         import onnxruntime as ort  # type: ignore
 
         path = Path(model_path)
+        if not path.is_file() or path.stat().st_size == 0:
+            raise FileNotFoundError(f"speaker ONNX model file not found or empty: {path}")
         self.model_id = model_id.strip() or path.stem
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = max(1, int(threads))
@@ -242,47 +412,93 @@ class OnnxSpeakerEmbedder:
         if not inputs:
             raise ValueError("ONNX speaker model has no inputs")
 
-        primary = inputs[0]
         length_inp = None
         if len(inputs) >= 2:
             for candidate in inputs:
-                cname = candidate.name.lower()
-                if "len" in cname:
+                if "len" in candidate.name.lower():
                     length_inp = candidate
-                elif primary is inputs[0] and "len" in primary.name.lower():
-                    primary = candidate
+                    break
             if length_inp is None:
                 for candidate in inputs:
-                    if candidate is not primary:
-                        ctype = str(getattr(candidate, "type", "")).lower()
-                        cshape = list(candidate.shape) if candidate.shape is not None else []
-                        if "int" in ctype or len(cshape) <= 1:
-                            length_inp = candidate
-                            break
+                    ctype = str(getattr(candidate, "type", "")).lower()
+                    cshape = list(candidate.shape) if candidate.shape is not None else []
+                    if "int" in ctype or len(cshape) <= 1:
+                        length_inp = candidate
+                        break
+
+        primary = next((inp for inp in inputs if inp is not length_inp), inputs[0])
 
         self._input_name = primary.name
         self._input_shape = list(primary.shape) if primary.shape is not None else []
         self._input_rank = len(self._input_shape)
         self._length_input_name: str | None = length_inp.name if length_inp is not None else None
-        self._length_input_rank: int = len(list(length_inp.shape)) if (length_inp is not None and length_inp.shape is not None) else 1
-        self._length_input_dtype: Any = _length_dtype_from_ort_type(getattr(length_inp, "type", "tensor(int64)")) if length_inp is not None else np.int64
+        self._length_input_rank: int = (
+            len(list(length_inp.shape))
+            if (length_inp is not None and length_inp.shape is not None)
+            else 1
+        )
+        self._length_input_dtype: Any = (
+            _length_dtype_from_ort_type(getattr(length_inp, "type", "tensor(int64)"))
+            if length_inp is not None
+            else np.int64
+        )
 
-        out = self._sess.get_outputs()[0]
+        # Auto-detect 2D raw 16 kHz waveform ([B, N]) vs 3D Kaldi Fbank ([B, T, F] / [B, F, T]).
+        if self._input_rank == 2:
+            self.frontend_mode = "raw_waveform"
+            self.num_mel_bins = 0
+        elif self._input_rank == 3:
+            dim1 = self._input_shape[1]
+            dim2 = self._input_shape[2]
+            dim1_static = _is_positive_int(dim1)
+            dim2_static = _is_positive_int(dim2)
+            if dim1_static and not dim2_static:
+                self.frontend_mode = "fbank_bft"
+                self.num_mel_bins = int(dim1)
+            elif dim2_static and not dim1_static:
+                self.frontend_mode = "fbank_btf"
+                self.num_mel_bins = int(dim2)
+            elif dim1_static and dim2_static:
+                if int(dim1) == 80 and int(dim2) != 80:
+                    self.frontend_mode = "fbank_bft"
+                    self.num_mel_bins = 80
+                else:
+                    self.frontend_mode = "fbank_btf"
+                    self.num_mel_bins = int(dim2)
+            else:
+                self.frontend_mode = "fbank_btf"
+                self.num_mel_bins = 80
+        else:
+            raise ValueError(
+                f"unsupported ONNX speaker input rank {self._input_rank} for {self._input_name!r}: {self._input_shape}"
+            )
+
+        outputs = list(self._sess.get_outputs())
+        if not outputs:
+            raise ValueError("ONNX speaker model has no outputs")
+        out_idx = 0
+        if len(outputs) > 1:
+            for idx, candidate in enumerate(outputs):
+                if "emb" in candidate.name.lower():
+                    out_idx = idx
+                    break
+        self._output_index = out_idx
+        out = outputs[out_idx]
         last_dim = out.shape[-1] if out.shape else 0
-        self.dim = int(last_dim) if isinstance(last_dim, int) and last_dim > 0 else 0
+        self.dim = int(last_dim) if _is_positive_int(last_dim) else 0
 
     def embed_window(self, speech_16k: np.ndarray) -> np.ndarray:
         wav = np.asarray(speech_16k, dtype=np.float32).reshape(-1)
-        if self._input_rank == 2:
-            x = wav[None, :]
+        if self.frontend_mode == "raw_waveform":
+            x = wav[None, :]  # [1, N]
             seq_len = int(x.shape[1])
         else:
-            fbank = compute_fbank_80(wav)  # [T, 80]
-            if len(self._input_shape) == 3 and isinstance(self._input_shape[1], int) and self._input_shape[1] == 80:
-                x = fbank.T[None, :, :]  # [1, 80, T]
+            fbank = compute_fbank_80(wav, num_mel_bins=self.num_mel_bins)  # [T, F]
+            if self.frontend_mode == "fbank_bft":
+                x = fbank.T[None, :, :]  # [1, F, T]
                 seq_len = int(x.shape[2])
             else:
-                x = fbank[None, :, :]  # [1, T, 80]
+                x = fbank[None, :, :]  # [1, T, F]
                 seq_len = int(x.shape[1])
 
         feed: dict[str, np.ndarray] = {self._input_name: x.astype(np.float32, copy=False)}
@@ -293,13 +509,18 @@ class OnnxSpeakerEmbedder:
                 feed[self._length_input_name] = np.array([seq_len], dtype=self._length_input_dtype)
 
         outs = self._sess.run(None, feed)
-        vec = np.asarray(outs[0], dtype=np.float32).reshape(-1)
+        vec = np.asarray(outs[self._output_index], dtype=np.float32).reshape(-1)
         if self.dim <= 0:
             self.dim = int(vec.size)
         return l2_normalize(vec)
 
 
 def build_vad_runner(vad_model_path: str | None, threads: int = 1) -> VADRunner:
-    if vad_model_path and str(vad_model_path).strip():
-        return SileroOnnxVAD(vad_model_path, threads=threads)
-    return EnergyVAD()
+    """Load Silero ONNX VAD; fail fast when the model path is missing or unreadable."""
+    raw = str(vad_model_path or "").strip()
+    if not raw:
+        raise FileNotFoundError("silero VAD model path is required (pass --model / --vad-model)")
+    path = Path(raw)
+    if not path.is_file() or path.stat().st_size == 0:
+        raise FileNotFoundError(f"silero VAD model file not found or empty: {path}")
+    return SileroOnnxVAD(path, threads=threads)

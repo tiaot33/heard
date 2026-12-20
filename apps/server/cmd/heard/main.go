@@ -155,9 +155,10 @@ func resolveVoiceprint(ctx context.Context, cfg config.Config, onnx config.Resol
 		}, nil
 	case "http":
 		ext, err := voiceprint.NewHTTPExtractor(voiceprint.HTTPExtractorConfig{
-			Endpoint: cfg.VoiceprintEndpoint,
-			ModelID:  cfg.VoiceprintModelID,
-			Timeout:  cfg.VoiceprintTimeout,
+			Endpoint:  cfg.VoiceprintEndpoint,
+			ModelID:   cfg.VoiceprintModelID,
+			FFmpegBin: cfg.FFmpegBin,
+			Timeout:   cfg.VoiceprintTimeout,
 		})
 		if err != nil {
 			return resolvedVoiceprint{}, err

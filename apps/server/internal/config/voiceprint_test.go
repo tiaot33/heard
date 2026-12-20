@@ -83,6 +83,12 @@ func TestVoiceprintAutoDetectionAndONNXConsolidation(t *testing.T) {
 	if mode := cfg.EffectiveVoiceprintMode(resolved); mode != "cli" {
 		t.Fatalf("EffectiveVoiceprintMode(local ONNX) = %q, want cli", mode)
 	}
+	if mode := cfg.EffectiveVoiceprintMode(ResolvedONNX{Bin: fakeBin, SpeakerModel: spkPath}); mode != "disabled" {
+		t.Fatalf("EffectiveVoiceprintMode(missing VAD model) = %q, want disabled", mode)
+	}
+	if mode := cfg.EffectiveVoiceprintMode(ResolvedONNX{Bin: fakeBin, VADModel: vadPath}); mode != "disabled" {
+		t.Fatalf("EffectiveVoiceprintMode(missing speaker model) = %q, want disabled", mode)
+	}
 	if mode := cfg.EffectiveVoiceprintMode(ResolvedONNX{}); mode != "disabled" {
 		t.Fatalf("EffectiveVoiceprintMode(neither) = %q, want disabled", mode)
 	}
@@ -104,6 +110,16 @@ func TestVoiceprintConfigValidation(t *testing.T) {
 				"HEARD_VOICEPRINT_MODE": "cli",
 			},
 			wantErr: "HEARD_ONNX_BIN",
+		},
+		{
+			name: "cli missing vad model",
+			env: map[string]string{
+				"HEARD_AUTH_TOKEN":         "tok",
+				"HEARD_VOICEPRINT_MODE":    "cli",
+				"HEARD_ONNX_BIN":           "/usr/local/bin/heard-onnx-helper",
+				"HEARD_ONNX_SPEAKER_MODEL": "/models/cnceleb_resnet34_LM.onnx",
+			},
+			wantErr: "HEARD_ONNX_VAD_MODEL",
 		},
 		{
 			name: "http invalid endpoint",

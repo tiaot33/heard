@@ -10,11 +10,16 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -25,10 +30,64 @@ const (
 	defaultCLIWaitDelay      = 2 * time.Second
 	maxVoiceprintStdoutBytes = 16 << 20
 	maxVoiceprintStderrBytes = 8 << 10
+	maxHTTPBatchSlices       = 64
+	speakerEmbeddingsPath    = "/v1/audio/speaker-embeddings"
 )
+
+var errorBodyReadTimeout = 2 * time.Second
+
+// PermanentError marks a non-retryable voiceprint extraction failure
+// (such as HTTP 400/415/422 or model_id mismatch).
+type PermanentError struct {
+	StatusCode int
+	Err        error
+}
+
+func (e *PermanentError) Error() string {
+	if e == nil || e.Err == nil {
+		return "permanent voiceprint error"
+	}
+	return e.Err.Error()
+}
+
+func (e *PermanentError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func (e *PermanentError) IsRetryable() bool { return false }
+
+// RetryableHTTPError marks a transient HTTP error (408, 429, 5xx) from a
+// voiceprint sidecar and preserves any parsed Retry-After duration.
+type RetryableHTTPError struct {
+	StatusCode int
+	Body       string
+	RetryAfter time.Duration
+}
+
+func (e *RetryableHTTPError) Error() string {
+	if e.Body == "" {
+		return fmt.Sprintf("voiceprint HTTP sidecar returned %d", e.StatusCode)
+	}
+	return fmt.Sprintf("voiceprint HTTP sidecar returned %d: %s", e.StatusCode, e.Body)
+}
+
+func (e *RetryableHTTPError) IsRetryable() bool { return true }
 
 type rawExtractManifest struct {
 	Slices []SliceInput `json:"slices"`
+}
+
+type multipartSliceMeta struct {
+	SpeakerLabel string `json:"speaker_label"`
+	Field        string `json:"field"`
+	SourceType   string `json:"source_type,omitempty"`
+}
+
+type multipartExtractMeta struct {
+	Slices []multipartSliceMeta `json:"slices"`
 }
 
 type rawEmbedResult struct {
@@ -73,6 +132,10 @@ func NewCLIExtractor(cfg CLIExtractorConfig) (*CLIExtractor, error) {
 	if modelPath == "" {
 		return nil, errors.New("voiceprint model_path is required for CLI mode")
 	}
+	vadModelPath := strings.TrimSpace(cfg.VADModelPath)
+	if vadModelPath == "" {
+		return nil, errors.New("voiceprint vad_model_path is required for CLI mode")
+	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = defaultExtractTimeout
@@ -81,7 +144,7 @@ func NewCLIExtractor(cfg CLIExtractorConfig) (*CLIExtractor, error) {
 		bin:          bin,
 		modelID:      strings.TrimSpace(cfg.ModelID),
 		modelPath:    modelPath,
-		vadModelPath: strings.TrimSpace(cfg.VADModelPath),
+		vadModelPath: vadModelPath,
 		timeout:      timeout,
 	}, nil
 }
@@ -117,16 +180,18 @@ func (e *CLIExtractor) Extract(ctx context.Context, slices []SliceInput) (Extrac
 		defer cancel()
 	}
 
+	if strings.TrimSpace(e.vadModelPath) == "" {
+		return ExtractResponse{}, errors.New("voiceprint vad_model_path is required for CLI mode")
+	}
+
 	args := []string{
 		"embed",
 		"--manifest", manifestPath,
 		"--model", e.modelPath,
+		"--vad-model", e.vadModelPath,
 	}
 	if e.modelID != "" {
 		args = append(args, "--model-id", e.modelID)
-	}
-	if e.vadModelPath != "" {
-		args = append(args, "--vad-model", e.vadModelPath)
 	}
 	args = append(args, "--threads", "1")
 
@@ -134,6 +199,10 @@ func (e *CLIExtractor) Extract(ctx context.Context, slices []SliceInput) (Extrac
 	cmd.WaitDelay = defaultCLIWaitDelay
 	cmd.Env = append(os.Environ(),
 		"OMP_NUM_THREADS=1",
+		"OPENBLAS_NUM_THREADS=1",
+		"MKL_NUM_THREADS=1",
+		"NUMEXPR_NUM_THREADS=1",
+		"VECLIB_MAXIMUM_THREADS=1",
 		"ORT_INTRA_OP_NUM_THREADS=1",
 		"ORT_INTER_OP_NUM_THREADS=1",
 	)
@@ -202,13 +271,21 @@ func (e *CLIExtractor) Health(_ context.Context) HealthStatus {
 		st.Message = fmt.Sprintf("model_path %q must be a non-empty file", e.modelPath)
 		return st
 	}
-	if e.vadModelPath != "" {
-		vInfo, vErr := os.Stat(e.vadModelPath)
-		if vErr != nil || vInfo.IsDir() || vInfo.Size() == 0 {
-			st.OK = false
-			st.Message = fmt.Sprintf("vad_model_path %q inaccessible or empty", e.vadModelPath)
-			return st
-		}
+	if strings.TrimSpace(e.vadModelPath) == "" {
+		st.OK = false
+		st.Message = "vad_model_path is required for CLI mode"
+		return st
+	}
+	vInfo, vErr := os.Stat(e.vadModelPath)
+	if vErr != nil {
+		st.OK = false
+		st.Message = fmt.Sprintf("vad_model_path %q inaccessible: %v", e.vadModelPath, vErr)
+		return st
+	}
+	if vInfo.IsDir() || vInfo.Size() == 0 {
+		st.OK = false
+		st.Message = fmt.Sprintf("vad_model_path %q must be a non-empty file", e.vadModelPath)
+		return st
 	}
 	st.OK = true
 	st.Message = "cli helper ready"
@@ -216,17 +293,23 @@ func (e *CLIExtractor) Health(_ context.Context) HealthStatus {
 }
 
 type HTTPExtractorConfig struct {
-	Endpoint string
-	ModelID  string
-	Timeout  time.Duration
-	Client   *http.Client
+	Endpoint  string
+	APIKey    string
+	ModelID   string
+	FFmpegBin string
+	Timeout   time.Duration
+	Client    *http.Client
 }
 
 type HTTPExtractor struct {
-	endpoint string
-	modelID  string
-	timeout  time.Duration
-	client   *http.Client
+	baseEndpoint   string
+	extractURL     string
+	apiKey         string
+	modelID        string
+	ffmpegBin      string
+	adoptedModelID atomic.Pointer[string]
+	timeout        time.Duration
+	client         *http.Client
 }
 
 func NewHTTPExtractor(cfg HTTPExtractorConfig) (*HTTPExtractor, error) {
@@ -248,6 +331,8 @@ func NewHTTPExtractor(cfg HTTPExtractorConfig) (*HTTPExtractor, error) {
 		return nil, errors.New("voiceprint HTTP endpoint must not contain query or fragment")
 	}
 
+	baseEndpoint := strings.TrimRight(strings.TrimSuffix(endpoint, speakerEmbeddingsPath), "/")
+
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = defaultExtractTimeout
@@ -266,22 +351,40 @@ func NewHTTPExtractor(cfg HTTPExtractorConfig) (*HTTPExtractor, error) {
 		cloned.CheckRedirect = noRedirect
 		client = &cloned
 	}
+	ffmpegBin := cmp.Or(strings.TrimSpace(cfg.FFmpegBin), "ffmpeg")
 	return &HTTPExtractor{
-		endpoint: endpoint,
-		modelID:  strings.TrimSpace(cfg.ModelID),
-		timeout:  timeout,
-		client:   client,
+		baseEndpoint: baseEndpoint,
+		extractURL:   baseEndpoint + speakerEmbeddingsPath,
+		apiKey:       strings.TrimSpace(cfg.APIKey),
+		modelID:      strings.TrimSpace(cfg.ModelID),
+		ffmpegBin:    ffmpegBin,
+		timeout:      timeout,
+		client:       client,
 	}, nil
+}
+
+// ModelID returns the configured model_id, or the most recently adopted
+// model_id reported by the remote extractor when config did not hardcode one.
+func (e *HTTPExtractor) ModelID() string {
+	if e.modelID != "" {
+		return e.modelID
+	}
+	if p := e.adoptedModelID.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+func (e *HTTPExtractor) recordAdoptedModelID(id string) {
+	id = strings.TrimSpace(id)
+	if e.modelID == "" && id != "" {
+		e.adoptedModelID.Store(new(id))
+	}
 }
 
 func (e *HTTPExtractor) Extract(ctx context.Context, slices []SliceInput) (ExtractResponse, error) {
 	if len(slices) == 0 {
-		return ExtractResponse{ModelID: e.modelID}, nil
-	}
-
-	reqBody, err := json.Marshal(rawExtractManifest{Slices: slices})
-	if err != nil {
-		return ExtractResponse{}, fmt.Errorf("marshal voiceprint HTTP request: %w", err)
+		return ExtractResponse{ModelID: e.ModelID()}, nil
 	}
 
 	runCtx := ctx
@@ -291,40 +394,324 @@ func (e *HTTPExtractor) Extract(ctx context.Context, slices []SliceInput) (Extra
 		defer cancel()
 	}
 
-	req, err := http.NewRequestWithContext(runCtx, http.MethodPost, e.endpoint+"/embed", bytes.NewReader(reqBody))
+	merged := ExtractResponse{
+		ModelID: e.modelID,
+		Results: make([]EmbedResult, 0, len(slices)),
+	}
+	expectedModelID := e.modelID
+
+	for start := 0; start < len(slices); start += maxHTTPBatchSlices {
+		end := min(start+maxHTTPBatchSlices, len(slices))
+		batchResp, err := e.extractBatch(runCtx, slices[start:end], expectedModelID)
+		if err != nil {
+			return ExtractResponse{}, err
+		}
+		if expectedModelID == "" && batchResp.ModelID != "" {
+			expectedModelID = batchResp.ModelID
+		}
+		if merged.ModelID == "" {
+			merged.ModelID = batchResp.ModelID
+		}
+		if merged.Dim <= 0 && batchResp.Dim > 0 {
+			merged.Dim = batchResp.Dim
+		} else if merged.Dim > 0 && batchResp.Dim > 0 && merged.Dim != batchResp.Dim {
+			return ExtractResponse{}, &PermanentError{
+				Err: fmt.Errorf("voiceprint batch dim %d does not match previous batch dim %d", batchResp.Dim, merged.Dim),
+			}
+		}
+		merged.Results = append(merged.Results, batchResp.Results...)
+	}
+
+	e.recordAdoptedModelID(merged.ModelID)
+	return merged, nil
+}
+
+type preparedUploadSlice struct {
+	speakerLabel string
+	fieldName    string
+	uploadPath   string
+	uploadName   string
+}
+
+func (e *HTTPExtractor) extractBatch(ctx context.Context, batch []SliceInput, expectedModelID string) (ExtractResponse, error) {
+	meta := multipartExtractMeta{
+		Slices: make([]multipartSliceMeta, 0, len(batch)),
+	}
+	uploadSlices := make([]preparedUploadSlice, 0, len(batch))
+	var cleanupPaths []string
+	defer func() {
+		for _, p := range cleanupPaths {
+			_ = os.Remove(p)
+		}
+	}()
+
+	for i, sl := range batch {
+		label := strings.TrimSpace(sl.SpeakerLabel)
+		audioPath := strings.TrimSpace(sl.AudioPath)
+		if label == "" || audioPath == "" {
+			return ExtractResponse{}, &PermanentError{
+				Err: fmt.Errorf("voiceprint slice[%d] requires non-empty speaker_label and audio_path", i),
+			}
+		}
+		fieldName := fmt.Sprintf("file_%d", i)
+		isWAV, err := isWAVFile(audioPath)
+		if err != nil {
+			return ExtractResponse{}, fmt.Errorf("inspect voiceprint audio slice %q (%s): %w", label, audioPath, err)
+		}
+
+		uploadPath := audioPath
+		baseName := filepath.Base(audioPath)
+		if baseName == "" || baseName == "." || baseName == string(filepath.Separator) {
+			baseName = fieldName + ".ogg"
+		}
+		uploadName := baseName
+		if isWAV {
+			tmpOgg, err := transcodeWAVSliceToOpus(ctx, e.ffmpegBin, audioPath)
+			if err != nil {
+				return ExtractResponse{}, err
+			}
+			cleanupPaths = append(cleanupPaths, tmpOgg)
+			uploadPath = tmpOgg
+			stem := strings.TrimSuffix(baseName, filepath.Ext(baseName))
+			uploadName = cmp.Or(stem, fieldName) + ".ogg"
+		}
+
+		meta.Slices = append(meta.Slices, multipartSliceMeta{
+			SpeakerLabel: label,
+			Field:        fieldName,
+			SourceType:   strings.TrimSpace(sl.SourceType),
+		})
+		uploadSlices = append(uploadSlices, preparedUploadSlice{
+			speakerLabel: label,
+			fieldName:    fieldName,
+			uploadPath:   uploadPath,
+			uploadName:   uploadName,
+		})
+	}
+	metaBytes, err := json.Marshal(meta)
 	if err != nil {
+		return ExtractResponse{}, fmt.Errorf("marshal voiceprint multipart meta: %w", err)
+	}
+
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	contentType := mw.FormDataContentType()
+
+	var (
+		writeErr error
+		wg       sync.WaitGroup
+	)
+	wg.Go(func() {
+		err := writeMultipartBatch(mw, metaBytes, uploadSlices)
+		if closeErr := mw.Close(); err == nil {
+			err = closeErr
+		}
+		writeErr = err
+		_ = pw.CloseWithError(err)
+	})
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.extractURL, pr)
+	if err != nil {
+		_ = pr.Close()
+		wg.Wait()
 		return ExtractResponse{}, fmt.Errorf("create voiceprint HTTP request: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
+	if e.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+e.apiKey)
+	}
 
 	resp, err := e.client.Do(req)
 	if err != nil {
+		_ = pr.Close()
+		wg.Wait()
+		if writeErr != nil && !errors.Is(writeErr, io.ErrClosedPipe) && ctx.Err() == nil {
+			return ExtractResponse{}, writeErr
+		}
 		return ExtractResponse{}, fmt.Errorf("call voiceprint HTTP sidecar: %w", err)
 	}
 	defer resp.Body.Close()
+	_ = pr.Close()
+	wg.Wait()
 
-	rawOut, err := io.ReadAll(io.LimitReader(resp.Body, maxVoiceprintStdoutBytes+1))
-	if err != nil {
-		return ExtractResponse{}, fmt.Errorf("read voiceprint HTTP response: %w", err)
+	if resp.StatusCode != http.StatusOK {
+		statusCode := resp.StatusCode
+		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+		bodyStr := readErrorBodySnippet(ctx, resp.Body, maxVoiceprintStderrBytes, errorBodyReadTimeout)
+		switch {
+		case statusCode == http.StatusBadRequest ||
+			statusCode == http.StatusUnsupportedMediaType ||
+			statusCode == http.StatusUnprocessableEntity:
+			return ExtractResponse{}, &PermanentError{
+				StatusCode: statusCode,
+				Err:        fmt.Errorf("voiceprint HTTP sidecar returned %d: %s", statusCode, bodyStr),
+			}
+		case statusCode == http.StatusRequestTimeout ||
+			statusCode == http.StatusTooManyRequests ||
+			statusCode >= 500:
+			return ExtractResponse{}, &RetryableHTTPError{
+				StatusCode: statusCode,
+				Body:       bodyStr,
+				RetryAfter: retryAfter,
+			}
+		default:
+			return ExtractResponse{}, fmt.Errorf("voiceprint HTTP sidecar returned %d: %s", statusCode, bodyStr)
+		}
+	}
+
+	rawOut, readErr := io.ReadAll(io.LimitReader(resp.Body, maxVoiceprintStdoutBytes+1))
+	if readErr != nil {
+		return ExtractResponse{}, fmt.Errorf("read voiceprint HTTP response: %w", readErr)
 	}
 	if len(rawOut) > maxVoiceprintStdoutBytes {
 		return ExtractResponse{}, fmt.Errorf("voiceprint HTTP response exceeds %d bytes limit", maxVoiceprintStdoutBytes)
 	}
-	if resp.StatusCode != http.StatusOK {
-		return ExtractResponse{}, fmt.Errorf("voiceprint HTTP sidecar returned %d: %s", resp.StatusCode, strings.TrimSpace(string(rawOut)))
+
+	return decodeExtractResponse(rawOut, expectedModelID, requestedLabelSet(batch))
+}
+
+func readErrorBodySnippet(ctx context.Context, body io.ReadCloser, limit int64, timeout time.Duration) string {
+	if body == nil || limit <= 0 {
+		return ""
 	}
-	return decodeExtractResponse(rawOut, e.modelID, requestedLabelSet(slices))
+	readCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		readCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	stop := context.AfterFunc(readCtx, func() {
+		_ = body.Close()
+	})
+	defer stop()
+	snippet, _ := io.ReadAll(io.LimitReader(body, limit))
+	return strings.TrimSpace(string(snippet))
+}
+
+func isWAVFile(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	var hdr [12]byte
+	n, readErr := io.ReadFull(f, hdr[:])
+	_ = f.Close()
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return false, readErr
+	}
+	if strings.EqualFold(filepath.Ext(path), ".wav") {
+		return true, nil
+	}
+	if n >= 4 && (bytes.Equal(hdr[:4], []byte("RIFF")) || bytes.Equal(hdr[:4], []byte("RF64"))) {
+		return true, nil
+	}
+	return false, nil
+}
+
+func transcodeWAVSliceToOpus(ctx context.Context, ffmpegBin, srcPath string) (string, error) {
+	tmpFile, err := os.CreateTemp("", "heard-vp-upload-*.ogg")
+	if err != nil {
+		return "", fmt.Errorf("create temp opus slice: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("close temp opus slice: %w", err)
+	}
+
+	cmd := exec.CommandContext(ctx, ffmpegBin,
+		"-hide_banner",
+		"-loglevel", "error",
+		"-nostdin",
+		"-y",
+		"-i", srcPath,
+		"-vn",
+		"-ac", "1",
+		"-c:a", "libopus",
+		"-b:a", "24k",
+		"-vbr", "on",
+		"-application", "voip",
+		tmpPath,
+	)
+	cmd.WaitDelay = defaultCLIWaitDelay
+	var stderr limitedBuffer
+	stderr.limit = maxVoiceprintStderrBytes
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		_ = os.Remove(tmpPath)
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return "", fmt.Errorf("transcode WAV slice %q to ogg opus: %w: %s", srcPath, err, msg)
+		}
+		return "", fmt.Errorf("transcode WAV slice %q to ogg opus: %w", srcPath, err)
+	}
+	info, err := os.Stat(tmpPath)
+	if err != nil || info.IsDir() || info.Size() == 0 {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("transcoded ogg opus slice for %q is empty", srcPath)
+	}
+	return tmpPath, nil
+}
+
+func writeMultipartBatch(mw *multipart.Writer, metaBytes []byte, batch []preparedUploadSlice) error {
+	metaWriter, err := mw.CreateFormField("meta")
+	if err != nil {
+		return fmt.Errorf("create multipart meta field: %w", err)
+	}
+	if _, err := metaWriter.Write(metaBytes); err != nil {
+		return fmt.Errorf("write multipart meta field: %w", err)
+	}
+
+	for _, sl := range batch {
+		f, err := os.Open(sl.uploadPath)
+		if err != nil {
+			return fmt.Errorf("open voiceprint audio slice %q (%s): %w", sl.speakerLabel, sl.uploadPath, err)
+		}
+		part, err := mw.CreateFormFile(sl.fieldName, sl.uploadName)
+		if err != nil {
+			_ = f.Close()
+			return fmt.Errorf("create multipart file part %s: %w", sl.fieldName, err)
+		}
+		_, copyErr := io.Copy(part, f)
+		closeErr := f.Close()
+		if copyErr != nil {
+			return fmt.Errorf("stream voiceprint audio slice %q: %w", sl.speakerLabel, copyErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("close voiceprint audio slice %q: %w", sl.speakerLabel, closeErr)
+		}
+	}
+	return nil
+}
+
+func parseRetryAfter(raw string) time.Duration {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(trimmed); err == nil {
+		if secs > 0 {
+			return time.Duration(secs) * time.Second
+		}
+		return 0
+	}
+	if ts, err := http.ParseTime(trimmed); err == nil {
+		if d := time.Until(ts); d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 func (e *HTTPExtractor) Health(ctx context.Context) HealthStatus {
 	st := HealthStatus{
 		Mode:    "http",
-		ModelID: e.modelID,
+		ModelID: e.ModelID(),
 	}
 	hCtx, cancel := context.WithTimeout(ctx, defaultHealthTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(hCtx, http.MethodGet, e.endpoint+"/healthz", nil)
+	req, err := http.NewRequestWithContext(hCtx, http.MethodGet, e.baseEndpoint+"/healthz", nil)
 	if err != nil {
 		st.Message = fmt.Sprintf("invalid healthz request: %v", err)
 		return st
@@ -361,6 +748,7 @@ func (e *HTTPExtractor) Health(ctx context.Context) HealthStatus {
 		st.Message = fmt.Sprintf("sidecar model_id %q does not match configured %q", retModelID, e.modelID)
 		return st
 	}
+	e.recordAdoptedModelID(retModelID)
 	st.ModelID = cmp.Or(retModelID, st.ModelID)
 	st.Message = cmp.Or(strings.TrimSpace(payload.Message), strings.TrimSpace(payload.Status), "ok")
 	st.OK = true
@@ -391,7 +779,9 @@ func decodeExtractResponse(raw []byte, expectedModelID string, requestedLabels m
 	expectedModelID = strings.TrimSpace(expectedModelID)
 	wireModelID := strings.TrimSpace(wire.ModelID)
 	if expectedModelID != "" && wireModelID != "" && wireModelID != expectedModelID {
-		return ExtractResponse{}, fmt.Errorf("voiceprint response model_id %q does not match configured %q", wireModelID, expectedModelID)
+		return ExtractResponse{}, &PermanentError{
+			Err: fmt.Errorf("voiceprint response model_id %q does not match configured %q", wireModelID, expectedModelID),
+		}
 	}
 	modelID := cmp.Or(wireModelID, expectedModelID)
 	dim := wire.Dim
