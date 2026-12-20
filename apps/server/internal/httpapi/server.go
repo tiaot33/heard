@@ -31,6 +31,7 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/mcp"
 	"github.com/tiaot33/heard/apps/server/internal/pullsync"
 	"github.com/tiaot33/heard/apps/server/internal/service"
+	"github.com/tiaot33/heard/apps/server/internal/voiceprint"
 	"github.com/tiaot33/heard/apps/server/internal/web"
 )
 
@@ -186,11 +187,15 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		h.mux.HandleFunc("POST /api/v1/drafts/batch-review", h.requireAuth(h.handleBatchReviewDrafts))
 		h.mux.HandleFunc("POST /api/v1/drafts/{draft_id}/approve", h.requireAuth(h.handleApproveDraft))
 		h.mux.HandleFunc("POST /api/v1/drafts/{draft_id}/reject", h.requireAuth(h.handleRejectDraft))
+		h.mux.HandleFunc("GET /api/v1/drafts/{draft_id}/audio-preview", h.requireAuth(h.handleDraftAudioPreview))
 		h.mux.HandleFunc("GET /api/v1/hotwords", h.requireAuth(h.handleListHotwords))
 		h.mux.HandleFunc("POST /api/v1/hotwords", h.requireAuth(h.handleAddHotwords))
 		h.mux.HandleFunc("DELETE /api/v1/hotwords", h.requireAuth(h.handleDeleteHotwords))
+		h.mux.HandleFunc("GET /api/v1/hotwords/suggestions", h.requireAuth(h.handleListHotwordSuggestions))
+		h.mux.HandleFunc("POST /api/v1/hotwords/suggestions/dismiss", h.requireAuth(h.handleDismissHotwordSuggestion))
 		h.mux.HandleFunc("GET /api/v1/search", h.requireAuth(h.handleSearchMemories))
 		h.mux.HandleFunc("PATCH /api/v1/sessions/{session_id}", h.requireAuth(h.handleUpdateSession))
+		h.mux.HandleFunc("POST /api/v1/sessions/{session_id}/rerun", h.requireAuth(h.handleRerunSessionStage))
 		h.mux.HandleFunc("PUT /api/v1/sessions/{session_id}/speakers/{speaker_label}", h.requireAuth(h.handleRenameSessionSpeaker))
 		h.mux.HandleFunc("DELETE /api/v1/sessions/{session_id}", h.requireAuth(h.handleDeleteSession))
 		h.mux.HandleFunc("GET /api/v1/speakers", h.requireAuth(h.handleListSpeakers))
@@ -684,6 +689,144 @@ func (h *Handler) handleDeleteHotwords(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleListHotwordSuggestions(w http.ResponseWriter, r *http.Request) {
+	items, err := h.appSvc.ListHotwordSuggestions(r.Context())
+	if err != nil {
+		h.writeServiceError(w, "list hotword suggestions", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"suggestions": items})
+}
+
+func (h *Handler) handleDismissHotwordSuggestion(w http.ResponseWriter, r *http.Request) {
+	raw, ok := readJSONObjectBody(w, r, maxDraftActionBodyBytes)
+	if !ok {
+		return
+	}
+	var payload struct {
+		Term jsontext.Value `json:"term"`
+	}
+	if err := json.Unmarshal(raw, &payload, json.RejectUnknownMembers(true)); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid dismiss suggestion body")
+		return
+	}
+	if len(payload.Term) == 0 || payload.Term.Kind() != '"' {
+		writeError(w, http.StatusBadRequest, "term must be a string")
+		return
+	}
+	var term string
+	if err := json.Unmarshal(payload.Term, &term); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid term")
+		return
+	}
+	if err := h.appSvc.DismissHotwordSuggestion(r.Context(), term); err != nil {
+		h.writeServiceError(w, "dismiss hotword suggestion", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"dismissed": true, "term": strings.TrimSpace(term)})
+}
+
+func (h *Handler) handleDraftAudioPreview(w http.ResponseWriter, r *http.Request) {
+	draftID := r.PathValue("draft_id")
+	plan, err := h.appSvc.ResolveDraftAudioPreview(r.Context(), draftID)
+	if err != nil {
+		h.writeServiceError(w, "resolve draft audio preview", err)
+		return
+	}
+
+	archiveDir := h.archiveDir()
+	if archiveDir == "" {
+		writeError(w, http.StatusNotFound, "audio archive is not configured")
+		return
+	}
+	absArchive, err := filepath.Abs(archiveDir)
+	if err != nil {
+		h.logger.Error("resolve archive dir for draft preview failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	dataDir := filepath.Dir(absArchive)
+
+	tmpDir, err := os.MkdirTemp("", "heard-draft-preview-*")
+	if err != nil {
+		h.logger.Error("create draft preview temp dir failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+
+	clipCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	clipPath := filepath.Join(tmpDir, "preview.wav")
+	if err := voiceprint.ExtractPreviewClipWAV(
+		clipCtx,
+		"ffmpeg",
+		dataDir,
+		plan.Session,
+		plan.Assets,
+		plan.SpeakerLabel,
+		plan.Channel,
+		plan.SampleStartMs,
+		plan.SampleEndMs,
+		clipPath,
+	); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusNotFound, "audio file not found")
+			return
+		}
+		h.logger.Warn("extract draft audio preview clip failed", "draft_id", draftID, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to extract representative audio preview")
+		return
+	}
+
+	wavBytes, err := os.ReadFile(clipPath)
+	if err != nil || len(wavBytes) <= 44 {
+		h.logger.Warn("read extracted draft preview clip failed", "draft_id", draftID, "err", err)
+		writeError(w, http.StatusInternalServerError, "failed to read representative audio preview")
+		return
+	}
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(responseWriteDeadline))
+	w.Header().Set("Content-Type", "audio/wav")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Sample-Start-Ms", strconv.FormatInt(plan.SampleStartMs, 10))
+	w.Header().Set("X-Sample-End-Ms", strconv.FormatInt(plan.SampleEndMs, 10))
+	http.ServeContent(w, r, "preview.wav", time.Time{}, bytes.NewReader(wavBytes))
+}
+
+func (h *Handler) handleRerunSessionStage(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.PathValue("session_id")
+	raw, ok := readJSONObjectBody(w, r, maxDraftActionBodyBytes)
+	if !ok {
+		return
+	}
+	var payload struct {
+		Stage jsontext.Value `json:"stage"`
+	}
+	if err := json.Unmarshal(raw, &payload, json.RejectUnknownMembers(true)); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid rerun request body")
+		return
+	}
+	if len(payload.Stage) == 0 || payload.Stage.Kind() != '"' {
+		writeError(w, http.StatusBadRequest, "stage must be a string (correct, summarize, or embed)")
+		return
+	}
+	var stage string
+	if err := json.Unmarshal(payload.Stage, &stage); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid stage")
+		return
+	}
+	job, err := h.appSvc.RerunSessionStage(r.Context(), sessionID, stage)
+	if err != nil {
+		h.writeServiceError(w, "rerun session stage", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
 }
 
 func (h *Handler) archiveDir() string {

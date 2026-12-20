@@ -56,7 +56,8 @@ func TestHotwordsCRUDDeduplicationOrderingAndIdempotency(t *testing.T) {
 		t.Fatalf("idempotent retry added=%d len(items)=%d, want 0, 5", added, len(items))
 	}
 
-	wantTerms := []string{"OceanBase", "TiDB", "飞书文档", "Anker", "Deepgram"}
+	// Newest-first ordering: created_at DESC, rowid DESC.
+	wantTerms := []string{"Anker", "Deepgram", "飞书文档", "TiDB", "OceanBase"}
 	for i, want := range wantTerms {
 		if items[i].Term != want {
 			t.Errorf("items[%d].Term = %q, want %q", i, items[i].Term, want)

@@ -598,3 +598,47 @@ func BenchmarkApplySparseCorrections500Segments40Typos(b *testing.B) {
 		}
 	}
 }
+
+func TestApplySparseCorrectionsShortUtteranceAndContextBeforeEffectiveText(t *testing.T) {
+	// 1. Short single-word utterances (fromRunes == segRunes <= 8) must be allowed to be corrected
+	// when a single span replaces a misheard term without bloat or deletion.
+	window := []db.TranscriptSegment{
+		{Seq: 0, Text: "太瑞"},
+		{Seq: 1, Text: "飞数妙计"},
+		{Seq: 2, Text: "不同意"},
+		{Seq: 3, Text: "好"},
+	}
+	edits := []provider.CorrectionEdit{
+		{Seq: 0, From: "太瑞", To: "Tauri"},
+		{Seq: 1, From: "飞数妙计", To: "飞书妙记"},
+		// Bloat rewrite on short utterance must still be rejected.
+		{Seq: 2, From: "不同意", To: "我完全同意批准额外的一百万元采购预算方案"},
+		// Deleting short utterance must still be rejected.
+		{Seq: 3, From: "好", To: ""},
+	}
+	applied, rejected := ApplySparseCorrections(window, edits)
+	if applied[0] != "Tauri" {
+		t.Fatalf("short 2-rune utterance not corrected: applied=%+v", applied)
+	}
+	if applied[1] != "飞书妙记" {
+		t.Fatalf("short 4-rune utterance not corrected: applied=%+v", applied)
+	}
+	if _, ok := applied[2]; ok {
+		t.Fatalf("bloat rewrite on seq 2 must be rejected, got %q", applied[2])
+	}
+	if _, ok := applied[3]; ok {
+		t.Fatalf("blank To on seq 3 must be rejected, got %q", applied[3])
+	}
+	if rejected != 2 {
+		t.Fatalf("rejected = %d, want 2", rejected)
+	}
+
+	// 2. ContextBefore / toCorrectionLines MUST prefer CorrectedText (EffectiveText) over raw Text.
+	prevSegs := []db.TranscriptSegment{
+		{Seq: 0, SpeakerLabel: "[我]", Text: "我们用太瑞开发桌面端", CorrectedText: "我们用Tauri开发桌面端"},
+	}
+	lines := toCorrectionLines(prevSegs)
+	if len(lines) != 1 || lines[0].Text != "我们用Tauri开发桌面端" {
+		t.Fatalf("toCorrectionLines did not use EffectiveText: %+v", lines)
+	}
+}

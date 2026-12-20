@@ -16,7 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
+	"github.com/tiaot33/heard/apps/server/internal/voiceprint"
 )
 
 func TestUpdateSessionAndRenameSpeakerPreserveRawTranscript(t *testing.T) {
@@ -462,5 +464,161 @@ func TestDualTrackSameMillisecondSearchHitJumpsBySegmentSeq(t *testing.T) {
 	}
 	if bySeq.Page != 2 || len(bySeq.Entries) != 1 || bySeq.Entries[0].Seq != 1 {
 		t.Fatalf("from_seq page output = %+v, want page=2 with seq=1", bySeq)
+	}
+}
+
+func TestUpdateSessionAndDeleteSessionDispatchVoiceprintJobs(t *testing.T) {
+	ctx := t.Context()
+	_, store, dataDir := setupServiceTest(t)
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	nowStr := now.Format(time.RFC3339)
+
+	svc, err := New(store, nil, WithVoiceprint(VoiceprintConfig{
+		Enabled:              true,
+		ModelID:              "m1",
+		Extractor:            &stubServiceExtractor{health: voiceprint.HealthStatus{OK: true, Mode: "cli", ModelID: "m1"}},
+		Thresholds:           voiceprint.DefaultMatchThresholds(),
+		MaxSamplesPerSpeaker: 20,
+	}))
+	if err != nil {
+		t.Fatalf("New voiceprint svc: %v", err)
+	}
+	svc.now = func() time.Time { return now }
+
+	// Seed:
+	// 1. s-media: kind='media_or_noise', status='done' -> rescuing to 'meeting' must enqueue voiceprint job!
+	// 2. s-dual-primary + s-ext-folded (duplicate_of='s-dual-primary') -> deleting s-dual-primary unfolds s-ext-folded and must enqueue voiceprint job!
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, duplicate_of_session_id, created_at, updated_at)
+		VALUES
+			('s-media', '误判播客', 'media_or_noise', 'offline_bean', ?, ?, 60000, 'done', '', ?, ?),
+			('s-dual-primary', '双轨主会话', 'meeting', 'desktop_macos', ?, ?, 60000, 'done', '', ?, ?),
+			('s-ext-folded', '被折叠外置录音', 'meeting', 'offline_bean', ?, ?, 60000, 'done', 's-dual-primary', ?, ?)
+	`, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr); err != nil {
+		t.Fatalf("seed sessions: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+		VALUES
+			('a-media', 's-media', 'primary', 'offline_bean', 'mono_mixed', 'wav', ?, ?, 60000, 'sha-m', 100, 'archive/m.wav', '{}', ?),
+			('a-dual', 's-dual-primary', 'primary', 'desktop_macos', 'dual_me_remote', 'wav', ?, ?, 60000, 'sha-d', 100, 'archive/d.wav', '{}', ?),
+			('a-ext', 's-ext-folded', 'primary', 'offline_bean', 'mono_mixed', 'wav', ?, ?, 60000, 'sha-e', 100, 'archive/e.wav', '{}', ?)
+	`, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr); err != nil {
+		t.Fatalf("seed assets: %v", err)
+	}
+
+	// 1. Rescue media_or_noise -> meeting.
+	if _, err := svc.UpdateSession(ctx, "s-media", UpdateSessionInput{Kind: new("meeting")}); err != nil {
+		t.Fatalf("UpdateSession rescue media_or_noise: %v", err)
+	}
+	var mediaVPJobs int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE session_id = 's-media' AND job_type = 'voiceprint' AND status = 'queued'`).Scan(&mediaVPJobs); err != nil {
+		t.Fatalf("count media vp jobs: %v", err)
+	}
+	if mediaVPJobs != 1 {
+		t.Fatalf("rescuing media_or_noise expected 1 queued voiceprint job, got %d", mediaVPJobs)
+	}
+
+	// 2. Delete dual-track primary -> unfolds s-ext-folded AND enqueues voiceprint job!
+	if _, err := svc.DeleteSession(ctx, "s-dual-primary", filepath.Join(dataDir, "archive")); err != nil {
+		t.Fatalf("DeleteSession s-dual-primary: %v", err)
+	}
+	var unfoldedDupOf string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT duplicate_of_session_id FROM sessions WHERE id = 's-ext-folded'`).Scan(&unfoldedDupOf); err != nil {
+		t.Fatalf("query unfolded session: %v", err)
+	}
+	if unfoldedDupOf != "" {
+		t.Fatalf("expected s-ext-folded duplicate_of='', got %q", unfoldedDupOf)
+	}
+	var extVPJobs int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE session_id = 's-ext-folded' AND job_type = 'voiceprint' AND status = 'queued'`).Scan(&extVPJobs); err != nil {
+		t.Fatalf("count unfolded vp jobs: %v", err)
+	}
+	if extVPJobs != 1 {
+		t.Fatalf("deleting dual-track primary expected 1 queued voiceprint job for unfolded child, got %d", extVPJobs)
+	}
+}
+
+func TestGetVoiceStatsOnlyCountsDoneSessions(t *testing.T) {
+	ctx := t.Context()
+	svc, store, _ := setupServiceTest(t)
+
+	ts := "2026-12-12T10:00:00Z"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES
+			('s-done', '已完成', 'meeting', 'desktop_macos', ?, ?, 60000, 'done', ?, ?),
+			('s-queued', '排队中', 'meeting', 'desktop_macos', ?, ?, 600000, 'queued', ?, ?),
+			('s-proc', '处理中', 'meeting', 'desktop_macos', ?, ?, 600000, 'processing', ?, ?),
+			('s-failed', '失败了', 'meeting', 'desktop_macos', ?, ?, 600000, 'failed', ?, ?)
+	`, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed stats sessions: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO session_speakers (session_id, speaker_label, display_name, talk_duration_ms, turn_count, talk_ratio, updated_at)
+		VALUES
+			('s-done', '[我]', '我', 30000, 3, 0.5, ?),
+			('s-done', 'spk_0', '张三', 30000, 3, 0.5, ?)
+	`, ts, ts); err != nil {
+		t.Fatalf("seed stats speakers: %v", err)
+	}
+
+	out, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{
+		Period: "custom",
+		From:   "2026-12-12T00:00:00Z",
+		To:     "2026-12-13T00:00:00Z",
+	})
+	if err != nil {
+		t.Fatalf("GetVoiceStats: %v", err)
+	}
+	if out.SessionCount != 1 || out.TotalDurationMs != 60000 {
+		t.Fatalf("GetVoiceStats included non-done sessions: session_count=%d total_duration_ms=%d", out.SessionCount, out.TotalDurationMs)
+	}
+	if out.SelfTalkDurationMs != 30000 || out.SelfTalkRatio < 0.49 || out.SelfTalkRatio > 0.51 {
+		t.Fatalf("GetVoiceStats talk ratio distorted by non-done sessions: my_ms=%d ratio=%.4f", out.SelfTalkDurationMs, out.SelfTalkRatio)
+	}
+}
+
+func TestRerunSessionStageRejectsUnconfiguredProvider(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "rerun-cap.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	svc, err := New(store, nil, WithRuntimeStatus(func() PipelineRuntimeStatus {
+		return PipelineRuntimeStatus{
+			LLMConfigured:       true,
+			CorrectionEnabled:   false,
+			EmbeddingConfigured: false,
+		}
+	}))
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	ts := "2026-12-15T10:00:00Z"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('s-cap', '已完成', 'meeting', 'offline_bean', ?, ?, 60000, 'done', ?, ?)
+	`, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, created_at)
+		VALUES ('a-cap', 's-cap', 'primary', 'offline_bean', 'mono_mixed', 'sha-cap', 1024, 'archive/cap.ogg', '{}', ?, ?, 60000, ?)
+	`, ts, ts, ts); err != nil {
+		t.Fatalf("seed asset: %v", err)
+	}
+
+	if _, err := svc.RerunSessionStage(ctx, "s-cap", "embed"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("RerunSessionStage(embed) without embedding provider = %v, want ErrConflict", err)
+	}
+	if _, err := svc.RerunSessionStage(ctx, "s-cap", "correct"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("RerunSessionStage(correct) without correction provider = %v, want ErrConflict", err)
+	}
+	if job, err := svc.RerunSessionStage(ctx, "s-cap", "summarize"); err != nil || job.JobType != "rerun_summarize" {
+		t.Fatalf("RerunSessionStage(summarize) with LLM configured = (%+v, %v)", job, err)
 	}
 }

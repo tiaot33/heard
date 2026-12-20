@@ -318,8 +318,15 @@ func TestDraftStaleConflictAndVanishedSpeakerGhostRejection(t *testing.T) {
 			if _, err := svc.ApproveDraft(ctx, d2.DraftID); err != nil {
 				t.Fatalf("approve second %s: %v", tc.editType, err)
 			}
-			if _, err := svc.ApproveDraft(ctx, d1.DraftID); !errors.Is(err, ErrConflict) {
-				t.Fatalf("expected ErrConflict approving stale %s draft, got %v", tc.editType, err)
+			if tc.editType == "rename_speaker" {
+				// Approving a rename_speaker draft cleans up stale conflicting pending drafts for the same speaker label.
+				if _, err := svc.ApproveDraft(ctx, d1.DraftID); !errors.Is(err, ErrNotFound) {
+					t.Fatalf("expected ErrNotFound for auto-cleaned stale rename_speaker draft, got %v", err)
+				}
+			} else {
+				if _, err := svc.ApproveDraft(ctx, d1.DraftID); !errors.Is(err, ErrConflict) {
+					t.Fatalf("expected ErrConflict approving stale %s draft, got %v", tc.editType, err)
+				}
 			}
 		}
 

@@ -253,6 +253,14 @@ CREATE TABLE IF NOT EXISTS voiceprint_revocations (
 	PRIMARY KEY (session_id, speaker_label, model_id)
 );
 
+CREATE TABLE IF NOT EXISTS voiceprint_attempts (
+	session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+	model_id TEXT NOT NULL,
+	stage TEXT NOT NULL DEFAULT '',
+	attempted_at TEXT NOT NULL,
+	PRIMARY KEY (session_id, model_id)
+);
+
 CREATE TABLE IF NOT EXISTS edit_drafts (
 	id TEXT PRIMARY KEY,
 	session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -319,6 +327,20 @@ CREATE TABLE IF NOT EXISTS hotwords (
 	created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS correction_glossary_hits (
+	session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+	from_term TEXT NOT NULL,
+	to_term TEXT NOT NULL,
+	occurrences INTEGER NOT NULL DEFAULT 1,
+	created_at TEXT NOT NULL,
+	PRIMARY KEY (session_id, from_term, to_term)
+);
+
+CREATE TABLE IF NOT EXISTS dismissed_hotword_suggestions (
+	term TEXT PRIMARY KEY,
+	dismissed_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS pull_sync_cursors (
 	source_name TEXT PRIMARY KEY,
 	cursor TEXT NOT NULL DEFAULT '',
@@ -368,6 +390,7 @@ CREATE INDEX IF NOT EXISTS idx_speaker_embeddings_match ON speaker_embeddings(mo
 CREATE INDEX IF NOT EXISTS idx_speaker_embeddings_unmatched ON speaker_embeddings(model_id, verified, session_id) WHERE speaker_id IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_speakers_single_self ON speakers(is_self) WHERE is_self = 1;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_active_voiceprint_session ON jobs(session_id) WHERE job_type = 'voiceprint' AND status IN ('queued', 'processing');
+CREATE INDEX IF NOT EXISTS idx_correction_glossary_to ON correction_glossary_hits(to_term, session_id);
 `
 
 func InitSchema(ctx context.Context, db *sql.DB) error {

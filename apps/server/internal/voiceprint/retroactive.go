@@ -49,6 +49,7 @@ func RunRetroactiveMatchTx(
 		}
 		gallery = append(gallery, GallerySample{
 			ID:           row.ID,
+			SessionID:    row.SessionID,
 			SpeakerID:    row.SpeakerID,
 			DisplayName:  row.DisplayName,
 			IsSelf:       row.IsSelf,
@@ -62,14 +63,36 @@ func RunRetroactiveMatchTx(
 		return 0, nil
 	}
 
-	var selfSpeakerID string
-	_ = tx.QueryRowContext(ctx, `SELECT id FROM speakers WHERE is_self = 1 ORDER BY created_at ASC, id ASC LIMIT 1`).Scan(&selfSpeakerID)
+	var (
+		selfSpeakerID   string
+		selfDisplayName string
+	)
+	_ = tx.QueryRowContext(ctx, `SELECT id, display_name FROM speakers WHERE is_self = 1 ORDER BY created_at ASC, id ASC LIMIT 1`).Scan(&selfSpeakerID, &selfDisplayName)
 
 	unmatchedRows, err := db.ListUnmatchedEmbeddingsTx(ctx, tx, modelID)
 	if err != nil {
 		return 0, err
 	}
 
+	dualSessionCache := make(map[string]bool)
+	isDualSession := func(sessID string) (bool, error) {
+		if cached, ok := dualSessionCache[sessID]; ok {
+			return cached, nil
+		}
+		var dual bool
+		if err := tx.QueryRowContext(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM audio_assets
+				WHERE session_id = ? AND role = 'primary' AND channel_layout = 'dual_me_remote'
+			)
+		`, sessID).Scan(&dual); err != nil {
+			return false, fmt.Errorf("check dual-track session %s for retroactive match: %w", sessID, err)
+		}
+		dualSessionCache[sessID] = dual
+		return dual, nil
+	}
+
+	th := normalizeThresholds(thresholds)
 	created := 0
 	for _, u := range unmatchedRows {
 		if u.SpeakerLabel == stats.SelfSpeakerLabel {
@@ -81,41 +104,73 @@ func RunRetroactiveMatchTx(
 		}
 
 		var (
-			curSpeakerID   sql.NullString
-			curDisplayName string
-			curConfirmedAt string
+			curSpeakerID        sql.NullString
+			curDisplayName      string
+			curResolutionSource string
+			curConfirmedAt      string
 		)
 		err := tx.QueryRowContext(ctx, `
-			SELECT speaker_id, display_name, confirmed_at
+			SELECT speaker_id, display_name, resolution_source, confirmed_at
 			FROM session_speakers
 			WHERE session_id = ? AND speaker_label = ?
-		`, u.SessionID, u.SpeakerLabel).Scan(&curSpeakerID, &curDisplayName, &curConfirmedAt)
+		`, u.SessionID, u.SpeakerLabel).Scan(&curSpeakerID, &curDisplayName, &curResolutionSource, &curConfirmedAt)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return created, fmt.Errorf("check session_speakers for retroactive match: %w", err)
 		}
-		if curConfirmedAt != "" || (curSpeakerID.Valid && strings.TrimSpace(curSpeakerID.String) != "") {
+		if curConfirmedAt != "" || (curSpeakerID.Valid && strings.TrimSpace(curSpeakerID.String) != "") || curResolutionSource == "dismissed" {
 			continue
 		}
 
-		draftState, err := inspectRetroactiveDraftStateTx(ctx, tx, u.SessionID, u.SpeakerLabel, selfSpeakerID)
+		draftState, err := inspectRetroactiveDraftStateTx(ctx, tx, u.SessionID, u.SpeakerLabel, selfSpeakerID, selfDisplayName, th)
 		if err != nil {
 			return created, err
 		}
-		if draftState.hasExternalPending || draftState.hasVoiceprintPending {
+		if draftState.hasExternalPending {
 			continue
 		}
 
-		decision := EvaluateMatch(vec, u.SourceType, u.SpeechMs, gallery, draftState.llmHint, thresholds)
+		effGallery := FilterGalleryExcludeSession(gallery, u.SessionID)
+		isDual, err := isDualSession(u.SessionID)
+		if err != nil {
+			return created, err
+		}
+		if isDual {
+			effGallery = FilterGalleryExcludeSelf(effGallery)
+		}
+		if len(effGallery) == 0 {
+			continue
+		}
+
+		decision := EvaluateMatch(vec, u.SourceType, u.SpeechMs, effGallery, draftState.llmHint, th)
 		if decision.Best == nil || (decision.Action != ActionDraftRename && decision.Action != ActionAutoBindSelf) {
 			continue
 		}
-		if draftState.rejectedNames[strings.TrimSpace(decision.Best.DisplayName)] || (decision.Best.IsSelf && draftState.rejectedSelf) {
+		if draftState.isRejectedCandidate(*decision.Best) {
 			continue
 		}
 
-		for _, pid := range draftState.pipelineDraftIDs {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM edit_drafts WHERE id = ?`, pid); err != nil {
-				return created, fmt.Errorf("replace pipeline draft %s during retroactive match: %w", pid, err)
+		// If a pending voiceprint/hybrid draft already exists, only replace it when
+		// upgrading a non-high-confidence (low-score, low-margin, short-speech, or conflicted)
+		// pending draft to high-confidence.
+		if draftState.hasVoiceprintPending {
+			canUpgrade := decision.HighConfidence && draftState.voiceprintNeedsUpgrade
+			if !canUpgrade {
+				continue
+			}
+			for _, vid := range draftState.voiceprintDraftIDs {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM edit_drafts WHERE id = ?`, vid); err != nil {
+					return created, fmt.Errorf("upgrade low-confidence voiceprint draft %s: %w", vid, err)
+				}
+			}
+		}
+
+		// On voiceprint vs LLM conflict, preserve the pending LLM pipeline draft so
+		// the operator retains both candidates instead of losing the LLM proposal.
+		if !decision.Conflict {
+			for _, pid := range draftState.pipelineDraftIDs {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM edit_drafts WHERE id = ?`, pid); err != nil {
+					return created, fmt.Errorf("replace pipeline draft %s during retroactive match: %w", pid, err)
+				}
 			}
 		}
 
@@ -125,6 +180,7 @@ func RunRetroactiveMatchTx(
 			DisplayName:    decision.Best.DisplayName,
 			SpeakerID:      decision.Best.SpeakerID,
 			Confidence:     decision.Best.Score,
+			Margin:         decision.Margin,
 			SpeechMs:       u.SpeechMs,
 			Attribution:    source,
 			Conflict:       decision.Conflict,
@@ -167,18 +223,56 @@ func RunRetroactiveMatchTx(
 }
 
 type retroactiveDraftState struct {
-	hasExternalPending   bool
-	hasVoiceprintPending bool
-	pipelineDraftIDs     []string
-	llmHint              *LLMHint
-	rejectedNames        map[string]bool
-	rejectedSelf         bool
+	hasExternalPending     bool
+	hasVoiceprintPending   bool
+	voiceprintDraftIDs     []string
+	voiceprintNeedsUpgrade bool
+	pipelineDraftIDs       []string
+	llmHint                *LLMHint
+	rejectedSpeakerIDs     map[string]bool
+	rejectedNames          map[string]bool
+	rejectedSelf           bool
+}
+
+func isPendingVoiceprintDraftHighConfidence(p RenameSpeakerDraftPayload, th MatchThresholds) bool {
+	if p.Conflict {
+		return false
+	}
+	if p.Confidence < th.HighThreshold {
+		return false
+	}
+	if p.SpeechMs > 0 && p.SpeechMs < MinEnrollableMs {
+		return false
+	}
+	if len(p.Candidates) >= 2 {
+		margin := p.Candidates[0].Score - p.Candidates[1].Score
+		if margin+1e-9 < th.MinMargin {
+			return false
+		}
+	} else if p.Margin > 0 && p.Margin+1e-9 < th.MinMargin {
+		return false
+	}
+	return true
+}
+
+func (st retroactiveDraftState) isRejectedCandidate(cand MatchCandidate) bool {
+	if cand.IsSelf && st.rejectedSelf {
+		return true
+	}
+	if spkID := strings.TrimSpace(cand.SpeakerID); spkID != "" && st.rejectedSpeakerIDs[spkID] {
+		return true
+	}
+	if name := strings.TrimSpace(cand.DisplayName); name != "" && st.rejectedNames[name] {
+		return true
+	}
+	return false
 }
 
 func inspectRetroactiveDraftStateTx(
 	ctx context.Context,
 	tx *sql.Tx,
-	sessionID, speakerLabel, selfSpeakerID string,
+	sessionID, speakerLabel, selfSpeakerID, selfDisplayName string,
+	th MatchThresholds,
 ) (retroactiveDraftState, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, status, source, payload_json, reason
@@ -192,8 +286,10 @@ func inspectRetroactiveDraftStateTx(
 	defer rows.Close()
 
 	st := retroactiveDraftState{
-		rejectedNames: make(map[string]bool),
+		rejectedSpeakerIDs: make(map[string]bool),
+		rejectedNames:      make(map[string]bool),
 	}
+	hasHighConfVoiceprint := false
 	for rows.Next() {
 		var id, status, source, payloadJSON, reason string
 		if err := rows.Scan(&id, &status, &source, &payloadJSON, &reason); err != nil {
@@ -207,11 +303,14 @@ func inspectRetroactiveDraftStateTx(
 			continue
 		}
 		name := strings.TrimSpace(p.DisplayName)
+		spkID := strings.TrimSpace(p.SpeakerID)
 		if status == "rejected" {
-			if name != "" {
+			if spkID != "" {
+				st.rejectedSpeakerIDs[spkID] = true
+			} else if name != "" {
 				st.rejectedNames[name] = true
 			}
-			if isSelfDraftPayload(p, selfSpeakerID) {
+			if isSelfDraftPayload(p, selfSpeakerID, selfDisplayName) {
 				st.rejectedSelf = true
 			}
 			continue
@@ -227,17 +326,30 @@ func inspectRetroactiveDraftStateTx(
 			}
 		case "voiceprint", "hybrid":
 			st.hasVoiceprintPending = true
+			st.voiceprintDraftIDs = append(st.voiceprintDraftIDs, id)
+			if isPendingVoiceprintDraftHighConfidence(p, th) {
+				hasHighConfVoiceprint = true
+			}
 		default:
 			st.hasExternalPending = true
 		}
 	}
+	if st.hasVoiceprintPending && !hasHighConfVoiceprint {
+		st.voiceprintNeedsUpgrade = true
+	}
 	return st, rows.Err()
 }
 
-func isSelfDraftPayload(p RenameSpeakerDraftPayload, selfSpeakerID string) bool {
+func isSelfDraftPayload(p RenameSpeakerDraftPayload, selfSpeakerID, selfDisplayName string) bool {
 	if selfSpeakerID != "" && strings.TrimSpace(p.SpeakerID) == selfSpeakerID {
 		return true
 	}
 	name := strings.TrimSpace(p.DisplayName)
-	return name == stats.SelfDisplayName || name == stats.SelfSpeakerLabel
+	if name == stats.SelfDisplayName || name == stats.SelfSpeakerLabel {
+		return true
+	}
+	if selfDisplayName != "" && name == strings.TrimSpace(selfDisplayName) {
+		return true
+	}
+	return false
 }

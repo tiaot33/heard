@@ -20,6 +20,7 @@ const (
 	maxSessionGlossaryEntries        = 100
 	maxCorrectionEditRunes           = 32
 	minRewriteGuardRunes             = 12
+	maxShortUtteranceRunes           = 8
 	maxShortSegmentNetGrowth         = 6
 )
 
@@ -75,7 +76,7 @@ func computeSegmentTokenTenths(segments []db.TranscriptSegment) []int64 {
 		tenths[i] = estimateTokenTenths(provider.FormatCorrectionLine(provider.CorrectionLine{
 			Seq:     seg.Seq,
 			Speaker: seg.SpeakerLabel,
-			Text:    seg.Text,
+			Text:    seg.EffectiveText(),
 		}))
 	}
 	return tenths
@@ -396,7 +397,8 @@ func applySparseCorrectionsWithGlossary(window []db.TranscriptSegment, edits []p
 			continue
 		}
 
-		starts, ok := findNonOverlappingMatches(seg.Text, edit.From)
+		segText := seg.EffectiveText()
+		starts, ok := findNonOverlappingMatches(segText, edit.From)
 		if !ok {
 			rejected++
 			continue
@@ -407,9 +409,9 @@ func applySparseCorrectionsWithGlossary(window []db.TranscriptSegment, edits []p
 		}
 
 		changedRunes := max(fromRunes, toRunes)
-		segRunes := utf8.RuneCountInString(seg.Text)
+		segRunes := utf8.RuneCountInString(segText)
 		count := len(starts)
-		if exceedsRewriteLimit(segRunes, count*fromRunes, count*toRunes, count*changedRunes) {
+		if exceedsRewriteLimit(segRunes, count*fromRunes, count*toRunes, count*changedRunes, count) {
 			rejected++
 			continue
 		}
@@ -464,30 +466,31 @@ func applySparseCorrectionsWithGlossary(window []db.TranscriptSegment, edits []p
 		}
 
 		seg := segBySeq[seq]
-		segRunes := utf8.RuneCountInString(seg.Text)
+		segText := seg.EffectiveText()
+		segRunes := utf8.RuneCountInString(segText)
 		var totalFrom, totalTo, totalChanged int
 		for _, sp := range nonOverlapping {
 			totalFrom += sp.fromRunes
 			totalTo += sp.toRunes
 			totalChanged += sp.changedRunes
 		}
-		if exceedsRewriteLimit(segRunes, totalFrom, totalTo, totalChanged) {
+		if exceedsRewriteLimit(segRunes, totalFrom, totalTo, totalChanged, len(nonOverlapping)) {
 			rejected += len(survivingEdits)
 			continue
 		}
 
 		var b strings.Builder
-		b.Grow(len(seg.Text))
+		b.Grow(len(segText))
 		pos := 0
 		for _, sp := range nonOverlapping {
-			b.WriteString(seg.Text[pos:sp.start])
+			b.WriteString(segText[pos:sp.start])
 			b.WriteString(sp.to)
 			pos = sp.end
 		}
-		b.WriteString(seg.Text[pos:])
+		b.WriteString(segText[pos:])
 
 		corrected := b.String()
-		if corrected == seg.Text || strings.TrimSpace(corrected) == "" {
+		if corrected == segText || strings.TrimSpace(corrected) == "" {
 			rejected += len(survivingEdits)
 			continue
 		}
@@ -545,7 +548,18 @@ func findNonOverlappingMatches(text, substr string) ([]int, bool) {
 	return starts, true
 }
 
-func exceedsRewriteLimit(segRunes, fromRunes, toRunes, changedRunes int) bool {
+func exceedsRewriteLimit(segRunes, fromRunes, toRunes, changedRunes, spanCount int) bool {
+	// Allow valid single-word / short-utterance corrections (where fromRunes may equal
+	// or exceed half of segRunes) while still blocking hallucinated expansion or deletion.
+	if segRunes <= maxShortUtteranceRunes && spanCount == 1 {
+		if toRunes-fromRunes > maxShortSegmentNetGrowth {
+			return true
+		}
+		if fromRunes-toRunes > maxShortSegmentNetGrowth {
+			return true
+		}
+		return toRunes > segRunes+maxShortSegmentNetGrowth
+	}
 	if fromRunes >= segRunes {
 		return true
 	}
@@ -579,7 +593,7 @@ func toCorrectionLines(segs []db.TranscriptSegment) []provider.CorrectionLine {
 		lines[i] = provider.CorrectionLine{
 			Seq:     seg.Seq,
 			Speaker: seg.SpeakerLabel,
-			Text:    seg.Text,
+			Text:    seg.EffectiveText(),
 		}
 	}
 	return lines

@@ -76,6 +76,9 @@
     transcribe: "转写 (transcribe)",
     slice: "VAD 切段 (slice)",
     voiceprint: "声纹提取 (voiceprint)",
+    rerun_correct: "重跑校对 (rerun_correct)",
+    rerun_summarize: "重跑摘要 (rerun_summarize)",
+    rerun_embed: "重跑向量 (rerun_embed)",
   };
 
   const RESOLUTION_SOURCE_LABELS = {
@@ -171,6 +174,7 @@
     voiceprintStatus: null,
     opsStatus: null,
     hotwords: [],
+    hotwordSuggestions: [],
     jobStatusFilter: "",
     jobs: [],
     rawStatusFilter: "",
@@ -197,6 +201,7 @@
     voiceprintStatusReqSeq: 0,
     opsStatusReqSeq: 0,
     hotwordsReqSeq: 0,
+    hotwordSuggestionsReqSeq: 0,
     jobsReqSeq: 0,
     rawRecordingsReqSeq: 0,
     inboxFailedReqSeq: 0,
@@ -707,6 +712,7 @@
     state.voiceprintStatusReqSeq += 1;
     state.opsStatusReqSeq += 1;
     state.hotwordsReqSeq += 1;
+    state.hotwordSuggestionsReqSeq += 1;
     state.jobsReqSeq += 1;
     state.rawRecordingsReqSeq += 1;
     state.inboxFailedReqSeq += 1;
@@ -756,6 +762,7 @@
     state.voiceprintStatus = null;
     state.opsStatus = null;
     state.hotwords = [];
+    state.hotwordSuggestions = [];
     updateSpeakersDatalist();
     state.jobs = [];
     state.rawRecordings = [];
@@ -791,6 +798,8 @@
       jobBanner.classList.add("hidden");
       jobBanner.replaceChildren();
     }
+    const rerunBar = $("detail-rerun-bar");
+    if (rerunBar) rerunBar.classList.add("hidden");
     const dupSec = $("detail-duplicate-sessions-section");
     if (dupSec) dupSec.classList.add("hidden");
     const dupList = $("detail-duplicate-sessions");
@@ -815,6 +824,7 @@
   }
 
   const activeInlinePreviewAudios = new Set();
+  const activePreviewBlobUrls = new Set();
 
   function stopInlinePreviewAudio(audio) {
     if (!audio) return;
@@ -835,6 +845,13 @@
       stopInlinePreviewAudio(audio);
     }
     activeInlinePreviewAudios.clear();
+    for (const url of activePreviewBlobUrls) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+      }
+    }
+    activePreviewBlobUrls.clear();
     document.querySelectorAll("audio.inline-preview-audio").forEach((audio) => {
       stopInlinePreviewAudio(audio);
     });
@@ -1573,6 +1590,7 @@
 
     renderDetailDuplicateInfo(detail);
     renderDetailJobBanner(detail);
+    renderDetailRerunBar(detail);
 
     const tagsEl = $("detail-tags");
     tagsEl.replaceChildren();
@@ -1634,6 +1652,52 @@
     }
 
     renderDetailSpeakers(detail);
+  }
+
+  function renderDetailRerunBar(detail) {
+    const bar = $("detail-rerun-bar");
+    if (!bar) return;
+    const canRerun = Boolean(detail && detail.status === "done");
+    bar.classList.toggle("hidden", !canRerun);
+    if (typeof bar.querySelectorAll === "function") {
+      bar.querySelectorAll("[data-rerun-stage]").forEach((btn) => {
+        btn.disabled = !canRerun;
+      });
+    }
+  }
+
+  async function handleSessionStageRerun(stage, triggerBtn) {
+    const detail = state.selectedSessionDetail;
+    if (!state.token || !detail || detail.session_id !== state.selectedSessionId || detail.status !== "done") {
+      return;
+    }
+    const stageLabels = { correct: "错字校对", summarize: "AI 摘要", embed: "切块与向量化" };
+    const bar = $("detail-rerun-bar");
+    const buttons = bar && typeof bar.querySelectorAll === "function"
+      ? Array.from(bar.querySelectorAll("[data-rerun-stage]"))
+      : [];
+    buttons.forEach((b) => { b.disabled = true; });
+    showAlert("");
+    try {
+      const job = await apiFetch(`/api/v1/sessions/${encodeURIComponent(detail.session_id)}/rerun`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ stage }),
+      });
+      if (!state.token) return;
+      showAlert(
+        `已入队「${stageLabels[stage] || stage}」重跑任务（任务 ID: ${(job && job.job_id) || "—"}），可在「任务与同步」页查看进度。`,
+        "success"
+      );
+    } catch (err) {
+      if (!state.token) return;
+      showAlert(`触发阶段重跑失败：${err.message}`);
+    } finally {
+      if (state.selectedSessionDetail && state.selectedSessionDetail.session_id === detail.session_id && state.selectedSessionDetail.status === "done") {
+        buttons.forEach((b) => { b.disabled = false; });
+      }
+      if (triggerBtn && !triggerBtn.isConnected) return;
+    }
   }
 
   function renderDetailDuplicateInfo(detail) {
@@ -2637,6 +2701,81 @@
     }
   }
 
+  async function playDraftAudioPreview(container, draftId, sessionId, startMs, endMs) {
+    if (!state.token || !container) return;
+    if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+      await playInlineSamplePreview(container, sessionId, startMs, endMs);
+      return;
+    }
+    const seq = ++state.inlinePreviewReqSeq;
+    let audio = container.querySelector("audio.inline-preview-audio");
+    if (!audio) {
+      audio = el("audio", "inline-preview-audio");
+      audio.controls = true;
+      audio.preload = "auto";
+      container.appendChild(audio);
+    }
+    for (const other of activeInlinePreviewAudios) {
+      if (other !== audio) {
+        try {
+          other.pause();
+        } catch {
+        }
+      }
+    }
+    activeInlinePreviewAudios.add(audio);
+
+    try {
+      const resp = await fetch(`/api/v1/drafts/${encodeURIComponent(draftId)}/audio-preview`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${state.token}` },
+        credentials: "same-origin",
+      });
+      if (seq !== state.inlinePreviewReqSeq || !state.token || !container.isConnected) return;
+      const ct = (resp.headers && typeof resp.headers.get === "function" && resp.headers.get("content-type")) || "";
+      if (!resp.ok || !ct.startsWith("audio/")) {
+        if (sessionId && endMs > startMs) {
+          await playInlineSamplePreview(container, sessionId, startMs, Math.min(endMs, startMs + 5000));
+          return;
+        }
+        let msg = `试听片段加载失败 (${resp.status})`;
+        try {
+          const errData = await resp.json();
+          if (errData && errData.error) msg = errData.error;
+        } catch {
+        }
+        showAlert(msg);
+        return;
+      }
+      const blob = await resp.blob();
+      if (seq !== state.inlinePreviewReqSeq || !state.token || !container.isConnected) return;
+      const oldBlobUrl = audio.dataset.blobUrl;
+      if (oldBlobUrl) {
+        activePreviewBlobUrls.delete(oldBlobUrl);
+        try {
+          URL.revokeObjectURL(oldBlobUrl);
+        } catch {
+        }
+      }
+      const blobUrl = URL.createObjectURL(blob);
+      activePreviewBlobUrls.add(blobUrl);
+      audio.dataset.blobUrl = blobUrl;
+      audio.src = blobUrl;
+      audio.load();
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch(() => {});
+      }
+    } catch (err) {
+      if (seq !== state.inlinePreviewReqSeq || !state.token) return;
+      if (sessionId && endMs > startMs) {
+        await playInlineSamplePreview(container, sessionId, startMs, Math.min(endMs, startMs + 5000));
+        return;
+      }
+      showAlert(`加载试听音频失败：${err.message}`);
+    }
+  }
+
   async function playInlineSamplePreview(container, sessionId, startMs, endMs) {
     if (!state.token || !sessionId || !container) return;
     const seq = ++state.inlinePreviewReqSeq;
@@ -2787,8 +2926,8 @@
       if (d.reviewed_at) metaParts.push(`审阅: ${formatDateTime(d.reviewed_at)}`);
       card.appendChild(el("div", "muted", metaParts.join(" · ")));
 
-      if (d.voiceprint) {
-        const vp = d.voiceprint;
+      if (d.voiceprint || (d.status === "pending_review" && d.edit_type === "rename_speaker")) {
+        const vp = d.voiceprint || {};
         const vpBox = el("div", "draft-vp-box");
         const vpRow = el("div", "toolbar");
         if (Number(vp.confidence) > 0) {
@@ -2799,10 +2938,14 @@
         }
         const startMs = Number(vp.sample_start_ms || 0);
         const endMs = Number(vp.sample_end_ms || 0);
-        if (endMs > startMs) {
-          const previewBtn = el("button", "btn btn-ghost btn-sm", `▶ 试听代表片段 (${formatTimestampMs(startMs)}–${formatTimestampMs(endMs)})`);
+        if (d.edit_type === "rename_speaker") {
+          const previewEndMs = endMs > startMs ? Math.min(endMs, startMs + 5000) : 0;
+          const rangeLabel = previewEndMs > startMs
+            ? ` (${formatTimestampMs(startMs)}–${formatTimestampMs(previewEndMs)})`
+            : " (3~5秒)";
+          const previewBtn = el("button", "btn btn-ghost btn-sm", `▶ 试听代表片段${rangeLabel}`);
           previewBtn.type = "button";
-          previewBtn.addEventListener("click", () => playInlineSamplePreview(vpBox, d.session_id, startMs, endMs));
+          previewBtn.addEventListener("click", () => playDraftAudioPreview(vpBox, d.draft_id, d.session_id, startMs, previewEndMs));
           vpRow.appendChild(previewBtn);
         }
         vpBox.appendChild(vpRow);
@@ -3221,13 +3364,99 @@
     showAlert("");
     const seq = ++state.hotwordsReqSeq;
     try {
-      const data = await apiFetch("/api/v1/hotwords");
+      const [data, sugData] = await Promise.all([
+        apiFetch("/api/v1/hotwords"),
+        apiFetch("/api/v1/hotwords/suggestions").catch(() => ({ suggestions: [] })),
+      ]);
       if (seq !== state.hotwordsReqSeq || !state.token) return;
       state.hotwords = Array.isArray(data && data.hotwords) ? data.hotwords : [];
+      state.hotwordSuggestions = Array.isArray(sugData && sugData.suggestions) ? sugData.suggestions : [];
       renderHotwords();
+      renderHotwordSuggestions();
     } catch (err) {
       if (seq !== state.hotwordsReqSeq || !state.token) return;
       showAlert(`加载热词表失败：${err.message}`);
+    }
+  }
+
+  function renderHotwordSuggestions() {
+    const card = $("hotword-suggestions-card");
+    const countEl = $("hotword-suggestions-count");
+    const listEl = $("hotword-suggestions-list");
+    if (!card || !listEl) return;
+
+    const suggestions = Array.isArray(state.hotwordSuggestions) ? state.hotwordSuggestions : [];
+    if (suggestions.length === 0) {
+      card.classList.add("hidden");
+      listEl.replaceChildren();
+      return;
+    }
+
+    card.classList.remove("hidden");
+    if (countEl) countEl.textContent = `${suggestions.length} 条建议`;
+    listEl.replaceChildren();
+
+    for (const s of suggestions) {
+      const row = el("div", "suggestion-row");
+      const info = el("div", "suggestion-info");
+      info.appendChild(el("strong", "", s.term));
+      const fromList = Array.isArray(s.from_terms) && s.from_terms.length > 0
+        ? `常误识别为：${s.from_terms.join("、")} · `
+        : "";
+      info.appendChild(el("div", "muted suggestion-meta", `${fromList}跨 ${s.session_count || 0} 场会话 · 校对 ${s.occurrences || 0} 次`));
+      row.appendChild(info);
+
+      const actions = el("div", "toolbar");
+      const addBtn = el("button", "btn btn-primary btn-sm", "一键加入热词");
+      addBtn.type = "button";
+      const dismissBtn = el("button", "btn btn-ghost btn-sm", "忽略");
+      dismissBtn.type = "button";
+
+      addBtn.addEventListener("click", async () => {
+        addBtn.disabled = true;
+        dismissBtn.disabled = true;
+        showAlert("");
+        try {
+          const res = await apiFetch("/api/v1/hotwords", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ terms: [s.term] }),
+          });
+          state.hotwords = Array.isArray(res && res.hotwords) ? res.hotwords : state.hotwords;
+          state.hotwordSuggestions = state.hotwordSuggestions.filter((x) => x.term !== s.term);
+          renderHotwords();
+          renderHotwordSuggestions();
+          showAlert(`已将建议词「${s.term}」加入热词表。`, "success");
+        } catch (err) {
+          addBtn.disabled = false;
+          dismissBtn.disabled = false;
+          showAlert(`加入热词失败：${err.message}`);
+        }
+      });
+
+      dismissBtn.addEventListener("click", async () => {
+        addBtn.disabled = true;
+        dismissBtn.disabled = true;
+        showAlert("");
+        try {
+          await apiFetch("/api/v1/hotwords/suggestions/dismiss", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ term: s.term }),
+          });
+          state.hotwordSuggestions = state.hotwordSuggestions.filter((x) => x.term !== s.term);
+          renderHotwordSuggestions();
+        } catch (err) {
+          addBtn.disabled = false;
+          dismissBtn.disabled = false;
+          showAlert(`忽略建议热词失败：${err.message}`);
+        }
+      });
+
+      actions.appendChild(addBtn);
+      actions.appendChild(dismissBtn);
+      row.appendChild(actions);
+      listEl.appendChild(row);
     }
   }
 
@@ -4498,6 +4727,9 @@
       if (targetId) jumpToSession(targetId);
     });
     $("detail-undeduplicate-btn").addEventListener("click", handleUndeduplicateSession);
+    document.querySelectorAll("[data-rerun-stage]").forEach((btn) => {
+      btn.addEventListener("click", () => handleSessionStageRerun(btn.dataset.rerunStage, btn));
+    });
 
     $("detail-edit-btn").addEventListener("click", openSessionEditForm);
     $("detail-edit-form").addEventListener("submit", handleSessionEditSubmit);

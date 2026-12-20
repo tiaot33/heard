@@ -116,8 +116,8 @@ func (s *Service) UpdateSession(ctx context.Context, sessionID string, in Update
 	touchesPipelineManagedFields := in.Kind != nil || in.Summary != nil || in.KeyConclusions != nil
 	query := "UPDATE sessions SET " + strings.Join(setClauses, ", ") + " WHERE id = ?"
 	if err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
-		var exists int
-		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id = ?`, sessionID).Scan(&exists); err != nil {
+		var prevKind string
+		if err := tx.QueryRowContext(ctx, `SELECT kind FROM sessions WHERE id = ?`, sessionID).Scan(&prevKind); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("session %q: %w", sessionID, ErrNotFound)
 			}
@@ -140,6 +140,21 @@ func (s *Service) UpdateSession(ctx context.Context, sessionID string, in Update
 			}
 		}
 
+		var prevDirectChildren []string
+		if in.Kind != nil {
+			cRows, err := tx.QueryContext(ctx, `SELECT id FROM sessions WHERE duplicate_of_session_id = ?`, sessionID)
+			if err != nil {
+				return fmt.Errorf("query direct duplicate children before kind update %s: %w", sessionID, err)
+			}
+			for cRows.Next() {
+				var cid string
+				if err := cRows.Scan(&cid); err == nil {
+					prevDirectChildren = append(prevDirectChildren, cid)
+				}
+			}
+			_ = cRows.Close()
+		}
+
 		res, err := tx.ExecContext(ctx, query, args...)
 		if err != nil {
 			return fmt.Errorf("update session %s: %w", sessionID, err)
@@ -156,16 +171,53 @@ func (s *Service) UpdateSession(ctx context.Context, sessionID string, in Update
 				return fmt.Errorf("reconcile duplicates after kind update for %s: %w", sessionID, err)
 			}
 		}
-		if clearsDuplicate && s.voiceprintEnabled() {
+
+		if s.voiceprintEnabled() {
 			var (
 				sessStatus     string
 				sessKind       string
+				sessDupOf      string
 				primaryAssetID sql.NullString
 			)
-			if err := tx.QueryRowContext(ctx, `SELECT status, kind, primary_asset_id FROM sessions WHERE id = ?`, sessionID).Scan(&sessStatus, &sessKind, &primaryAssetID); err == nil {
-				if sessStatus == "done" && sessKind != db.SessionKindMediaOrNoise {
-					if _, _, err := db.EnqueueVoiceprintJobTx(ctx, tx, sessionID, primaryAssetID.String, "queued", nowStr); err != nil {
-						return fmt.Errorf("enqueue voiceprint job after undeduplicate for %s: %w", sessionID, err)
+			if err := tx.QueryRowContext(ctx, `
+				SELECT status, kind, duplicate_of_session_id, primary_asset_id
+				FROM sessions
+				WHERE id = ?
+			`, sessionID).Scan(&sessStatus, &sessKind, &sessDupOf, &primaryAssetID); err == nil {
+				rescuedFromNoise := prevKind == db.SessionKindMediaOrNoise && sessKind != db.SessionKindMediaOrNoise
+				if (clearsDuplicate || rescuedFromNoise) && sessStatus == "done" && sessKind != db.SessionKindMediaOrNoise {
+					if err := db.ClearVoiceprintAttemptsTx(ctx, tx, sessionID); err != nil {
+						return err
+					}
+					stage := "queued"
+					if sessDupOf != "" {
+						stage = "cold_start_self"
+					}
+					if _, _, err := db.EnqueueVoiceprintJobTx(ctx, tx, sessionID, primaryAssetID.String, stage, nowStr); err != nil {
+						return fmt.Errorf("enqueue voiceprint job after session update for %s: %w", sessionID, err)
+					}
+				}
+			}
+
+			for _, cid := range prevDirectChildren {
+				var (
+					cStatus  string
+					cKind    string
+					cDupOf   string
+					cAssetID sql.NullString
+				)
+				if err := tx.QueryRowContext(ctx, `
+					SELECT status, kind, duplicate_of_session_id, primary_asset_id
+					FROM sessions
+					WHERE id = ?
+				`, cid).Scan(&cStatus, &cKind, &cDupOf, &cAssetID); err == nil {
+					if cDupOf == "" && cStatus == "done" && cKind != db.SessionKindMediaOrNoise {
+						if err := db.ClearVoiceprintAttemptsTx(ctx, tx, cid); err != nil {
+							return err
+						}
+						if _, _, err := db.EnqueueVoiceprintJobTx(ctx, tx, cid, cAssetID.String, "queued", nowStr); err != nil {
+							return fmt.Errorf("enqueue voiceprint job for unfolded duplicate %s: %w", cid, err)
+						}
 					}
 				}
 			}
@@ -225,7 +277,7 @@ func (s *Service) AssignSessionSpeaker(ctx context.Context, sessionID, speakerLa
 			return fmt.Errorf("check session %s: %w", sessionID, err)
 		}
 
-		inSessionSpeakers, inSegments, _, err := lookupSessionSpeakerTx(ctx, tx, sessionID, speakerLabel)
+		inSessionSpeakers, inSegments, prevDisplayName, err := lookupSessionSpeakerTx(ctx, tx, sessionID, speakerLabel)
 		if err != nil {
 			return err
 		}
@@ -261,6 +313,12 @@ func (s *Service) AssignSessionSpeaker(ctx context.Context, sessionID, speakerLa
 			`, sessionID, speakerLabel); err != nil {
 				return fmt.Errorf("demote speaker embeddings on unbind: %w", err)
 			}
+			if err := cleanupPendingRenameDraftsForSpeakerTx(ctx, tx, sessionID, speakerLabel, ""); err != nil {
+				return err
+			}
+			if err := db.RefreshSessionSemanticChunkSpeakerNameTx(ctx, tx, sessionID, speakerLabel, prevDisplayName, ""); err != nil {
+				return err
+			}
 			out = RenameSpeakerOutput{
 				SessionID:    sessionID,
 				SpeakerLabel: speakerLabel,
@@ -274,7 +332,7 @@ func (s *Service) AssignSessionSpeaker(ctx context.Context, sessionID, speakerLa
 			finalIsSelf bool
 		)
 		switch {
-		case in.MarkSelf || (speakerIDIn == "" && displayName == stats.SelfDisplayName):
+		case in.MarkSelf:
 			selfSpk, err := db.EnsureSelfSpeakerTx(ctx, tx, nowStr)
 			if err != nil {
 				return err
@@ -297,11 +355,10 @@ func (s *Service) AssignSessionSpeaker(ctx context.Context, sessionID, speakerLa
 			finalName = spkName
 			finalIsSelf = isSelfInt != 0
 		default:
-			speakerID, err = upsertSpeakerTx(ctx, tx, displayName, nowStr)
+			speakerID, finalName, finalIsSelf, err = resolveOrUpsertSpeakerByNameTx(ctx, tx, displayName, nowStr)
 			if err != nil {
 				return err
 			}
-			finalName = displayName
 		}
 
 		if inSessionSpeakers {
@@ -323,6 +380,13 @@ func (s *Service) AssignSessionSpeaker(ctx context.Context, sessionID, speakerLa
 			`, sessionID, speakerLabel, speakerID, finalName, nowStr, nowStr); err != nil {
 				return fmt.Errorf("insert session speaker: %w", err)
 			}
+		}
+
+		if err := cleanupPendingRenameDraftsForSpeakerTx(ctx, tx, sessionID, speakerLabel, ""); err != nil {
+			return err
+		}
+		if err := db.RefreshSessionSemanticChunkSpeakerNameTx(ctx, tx, sessionID, speakerLabel, prevDisplayName, finalName); err != nil {
+			return err
 		}
 
 		if err := db.DemoteConflictingSpeakerEmbeddingsTx(ctx, tx, sessionID, speakerLabel, speakerID); err != nil {
@@ -376,7 +440,7 @@ func (s *Service) DeleteSession(ctx context.Context, sessionID, archiveDir strin
 		return DeleteSessionOutput{}, validationErrorf("session_id is required")
 	}
 
-	exclusivePaths, err := s.store.DeleteSession(ctx, sessionID)
+	delRes, err := s.store.DeleteSessionWithOptions(ctx, sessionID, s.voiceprintEnabled(), s.now())
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return DeleteSessionOutput{}, fmt.Errorf("session %q: %w", sessionID, ErrNotFound)
@@ -386,6 +450,7 @@ func (s *Service) DeleteSession(ctx context.Context, sessionID, archiveDir strin
 		}
 		return DeleteSessionOutput{}, fmt.Errorf("delete session: %w", err)
 	}
+	exclusivePaths := delRes.ExclusivePaths
 
 	out := DeleteSessionOutput{
 		SessionID: sessionID,
@@ -749,4 +814,46 @@ func (s *Service) RetryAllFailedJobs(ctx context.Context) (RetryAllFailedJobsOut
 		SkippedCount: res.SkippedCount,
 		JobIDs:       ids,
 	}, nil
+}
+
+func (s *Service) RerunSessionStage(ctx context.Context, sessionID, stage string) (JobItem, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	stage = strings.ToLower(strings.TrimSpace(stage))
+	if sessionID == "" {
+		return JobItem{}, validationErrorf("session_id is required")
+	}
+	if stage == "" {
+		return JobItem{}, validationErrorf("stage is required (correct, summarize, or embed)")
+	}
+	if s.runtimeStatusFn != nil {
+		st := s.runtimeStatusFn()
+		switch stage {
+		case "correct":
+			if !st.CorrectionEnabled {
+				return JobItem{}, fmt.Errorf("transcript correction provider is not configured; cannot rerun correct: %w", ErrConflict)
+			}
+		case "summarize":
+			if !st.LLMConfigured {
+				return JobItem{}, fmt.Errorf("LLM provider is not configured; cannot rerun summarize: %w", ErrConflict)
+			}
+		case "embed":
+			if !st.EmbeddingConfigured {
+				return JobItem{}, fmt.Errorf("embedding provider is not configured; cannot rerun embed: %w", ErrConflict)
+			}
+		}
+	}
+	job, err := s.store.EnqueueSessionStageRerun(ctx, sessionID, stage, s.now())
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return JobItem{}, fmt.Errorf("session %q: %w", sessionID, ErrNotFound)
+		}
+		if errors.Is(err, db.ErrSessionNotDone) || errors.Is(err, db.ErrSessionHasActiveJob) {
+			return JobItem{}, fmt.Errorf("%s: %w", err.Error(), ErrConflict)
+		}
+		if valErr, ok := errors.AsType[*db.ValidationError](err); ok {
+			return JobItem{}, &ValidationError{Msg: valErr.Msg}
+		}
+		return JobItem{}, fmt.Errorf("rerun session stage: %w", err)
+	}
+	return toJobItem(job), nil
 }

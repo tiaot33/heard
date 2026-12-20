@@ -22,6 +22,8 @@ const (
 	coldStartMinMatchedChars = 20
 	coldStartMinMatchRatio   = 0.70
 	coldStartMinRatioMargin  = 0.25
+	defaultPreMatchTimeout   = 5 * time.Second
+	coldStartOverlapMargin   = 5 * time.Minute
 )
 
 type VoiceprintConfig struct {
@@ -33,6 +35,7 @@ type VoiceprintConfig struct {
 	Thresholds           voiceprint.MatchThresholds
 	MaxSamplesPerSpeaker int
 	Timeout              time.Duration
+	PreMatchTimeout      time.Duration
 }
 
 func normalizeVoiceprintConfig(cfg VoiceprintConfig) VoiceprintConfig {
@@ -42,6 +45,9 @@ func normalizeVoiceprintConfig(cfg VoiceprintConfig) VoiceprintConfig {
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 2 * time.Minute
+	}
+	if cfg.PreMatchTimeout <= 0 {
+		cfg.PreMatchTimeout = defaultPreMatchTimeout
 	}
 	return cfg
 }
@@ -54,6 +60,208 @@ func (w *Worker) effectiveVoiceprintModelID() string {
 		return strings.TrimSpace(w.voiceprint.ModelIDFunc())
 	}
 	return ""
+}
+
+type preMatchResult struct {
+	displayNames map[string]string
+	hasSelf      bool
+}
+
+// runPreSummarizeVoiceprintMatch performs a lightweight, read-only voiceprint match
+// before chunking and summarizing, guarded by a short non-blocking timeout so
+// extraction errors or stalls never block or fail the core pipeline.
+func (w *Worker) runPreSummarizeVoiceprintMatch(
+	ctx context.Context,
+	sess db.Session,
+	assets []db.AudioAsset,
+	segments []db.TranscriptSegment,
+) preMatchResult {
+	out := preMatchResult{
+		displayNames: make(map[string]string),
+	}
+
+	dismissedLabels := make(map[string]bool)
+	if existingSpeakers, err := loadSessionSpeakerState(ctx, w.store.Reader(), sess.ID); err == nil {
+		for lbl, st := range existingSpeakers {
+			if st.resolutionSource == "dismissed" {
+				dismissedLabels[lbl] = true
+				continue
+			}
+			if st.displayName != "" {
+				out.displayNames[lbl] = st.displayName
+			}
+			if st.isSelf && lbl != stats.SelfSpeakerLabel {
+				out.hasSelf = true
+			}
+		}
+	}
+
+	vpModelID := w.effectiveVoiceprintModelID()
+	if !w.voiceprintReady() || vpModelID == "" || len(segments) == 0 || len(assets) == 0 {
+		return out
+	}
+
+	preCtx, cancel := context.WithTimeout(ctx, w.voiceprint.PreMatchTimeout)
+	defer cancel()
+
+	verifiedRows, err := w.store.ListVerifiedEmbeddings(preCtx, vpModelID)
+	if err != nil || len(verifiedRows) == 0 {
+		return out
+	}
+
+	gallery := make([]voiceprint.GallerySample, 0, len(verifiedRows))
+	for _, row := range verifiedRows {
+		if row.SessionID == sess.ID {
+			continue
+		}
+		vec, decErr := voiceprint.DecodeVectorBlob(row.VectorBlob, row.Dim)
+		if decErr != nil {
+			continue
+		}
+		gallery = append(gallery, voiceprint.GallerySample{
+			ID:           row.ID,
+			SessionID:    row.SessionID,
+			SpeakerID:    row.SpeakerID,
+			DisplayName:  row.DisplayName,
+			IsSelf:       row.IsSelf,
+			SourceType:   row.SourceType,
+			Vector:       vec,
+			SpeechMs:     row.SpeechMs,
+			QualityScore: row.QualityScore,
+		})
+	}
+	if len(gallery) == 0 {
+		return out
+	}
+
+	var targetLabels []string
+	seenLabel := make(map[string]bool)
+	for _, seg := range segments {
+		lbl := strings.TrimSpace(seg.SpeakerLabel)
+		if lbl == "" || lbl == stats.SelfSpeakerLabel || seenLabel[lbl] || dismissedLabels[lbl] {
+			continue
+		}
+		seenLabel[lbl] = true
+		if out.displayNames[lbl] != "" {
+			continue
+		}
+		targetLabels = append(targetLabels, lbl)
+	}
+	if len(targetLabels) == 0 {
+		return out
+	}
+
+	selfSpeakerID, selfDisplayName := loadSelfSpeakerInfo(preCtx, w.store.Reader())
+	draftCtx, draftErr := loadRenameDraftContext(preCtx, w.store.Reader(), sess.ID, selfSpeakerID, selfDisplayName)
+	if draftErr != nil {
+		w.logger.Warn("load rename draft context for pre-summarize voiceprint failed",
+			"session_id", sess.ID,
+			"err", draftErr,
+		)
+	}
+
+	isDual := hasPrimaryDualTrackAsset(assets)
+
+	type extractOutcome struct {
+		prepByLabel map[string]voiceprint.PreparedSlice
+		resp        voiceprint.ExtractResponse
+		err         error
+	}
+	resCh := make(chan extractOutcome, 1)
+	go func() {
+		tmpDir, mkErr := os.MkdirTemp("", "heard-vp-pre-*")
+		if mkErr != nil {
+			resCh <- extractOutcome{err: mkErr}
+			return
+		}
+		defer os.RemoveAll(tmpDir)
+
+		prepared, sliceErr := voiceprint.ExtractSpeakerSlices(
+			preCtx, w.ffmpegBin, w.dataDir, sess, assets, segments, targetLabels, tmpDir,
+		)
+		if sliceErr != nil || len(prepared) == 0 {
+			resCh <- extractOutcome{err: sliceErr}
+			return
+		}
+		sliceInputs := make([]voiceprint.SliceInput, len(prepared))
+		prepByLabel := make(map[string]voiceprint.PreparedSlice, len(prepared))
+		for i, p := range prepared {
+			sliceInputs[i] = voiceprint.SliceInput{
+				SpeakerLabel: p.SpeakerLabel,
+				AudioPath:    p.AudioPath,
+				SourceType:   p.SourceType,
+			}
+			prepByLabel[p.SpeakerLabel] = p
+		}
+		resp, extErr := w.voiceprint.Extractor.Extract(preCtx, sliceInputs)
+		if extErr != nil {
+			resCh <- extractOutcome{err: extErr}
+			return
+		}
+		if valErr := validateExtractResponse(resp, vpModelID, prepByLabel); valErr != nil {
+			resCh <- extractOutcome{err: valErr}
+			return
+		}
+		resCh <- extractOutcome{prepByLabel: prepByLabel, resp: resp}
+	}()
+
+	var outcome extractOutcome
+	select {
+	case outcome = <-resCh:
+		if outcome.err != nil {
+			w.logger.Warn("pre-summarize voiceprint match degraded gracefully",
+				"session_id", sess.ID,
+				"err", outcome.err,
+			)
+			return out
+		}
+	case <-preCtx.Done():
+		w.logger.Warn("pre-summarize voiceprint match timed out; continuing without pre-match",
+			"session_id", sess.ID,
+			"timeout", w.voiceprint.PreMatchTimeout.String(),
+		)
+		return out
+	}
+
+	th := w.voiceprint.Thresholds
+	th.AutoBindSelf = th.AutoBindSelf && !isDual
+	for _, r := range outcome.resp.Results {
+		if r.Status != voiceprint.StatusOK || r.SpeechMs < voiceprint.MinEnrollableMs || len(r.Vector) == 0 {
+			continue
+		}
+		prep, ok := outcome.prepByLabel[r.SpeakerLabel]
+		if !ok {
+			continue
+		}
+		effGallery := gallery
+		if isDual && !prep.IsLeftTrack {
+			effGallery = voiceprint.FilterGalleryExcludeSelf(gallery)
+		}
+		if len(effGallery) == 0 {
+			continue
+		}
+		if dismissedLabels[r.SpeakerLabel] {
+			continue
+		}
+		decision := voiceprint.EvaluateMatch(r.Vector, sess.SourceType, r.SpeechMs, effGallery, nil, th)
+		if !decision.HighConfidence || decision.Best == nil {
+			continue
+		}
+		if draftErr == nil && draftCtx.isRejectedCandidate(r.SpeakerLabel, *decision.Best) {
+			continue
+		}
+		name := strings.TrimSpace(decision.Best.DisplayName)
+		if decision.Best.IsSelf && !isDual {
+			out.hasSelf = true
+			if name == "" {
+				name = stats.SelfDisplayName
+			}
+		}
+		if name != "" {
+			out.displayNames[r.SpeakerLabel] = name
+		}
+	}
+	return out
 }
 
 func (w *Worker) voiceprintEnabled() bool {
@@ -91,12 +299,26 @@ func (w *Worker) enqueuePostCompleteVoiceprintJobs(ctx context.Context, sessionI
 	}
 
 	if sess.DuplicateOfSessionID == "" {
-		w.enqueueFoldedDuplicateColdStartJobs(ctx, sess.ID)
+		w.enqueueFoldedDuplicateColdStartJobs(ctx, sess)
 	}
 }
 
-func (w *Worker) enqueueFoldedDuplicateColdStartJobs(ctx context.Context, primaryDualSessionID string) {
+func (w *Worker) enqueueFoldedDuplicateColdStartJobs(ctx context.Context, primarySess db.Session) {
 	vpModelID := w.effectiveVoiceprintModelID()
+	assets, err := w.store.ListSessionAudioAssets(ctx, primarySess.ID)
+	if err != nil || !hasPrimaryDualTrackAsset(assets) {
+		return
+	}
+
+	type coldStartTarget struct {
+		sessionID string
+		assetID   string
+		stage     string
+	}
+	seen := make(map[string]bool)
+	var targets []coldStartTarget
+
+	// 1. Folded duplicates linked directly to this dual-track primary session.
 	rows, err := w.store.Reader().QueryContext(ctx, `
 		SELECT s.id, COALESCE(s.primary_asset_id, '')
 		FROM sessions s
@@ -115,27 +337,77 @@ func (w *Worker) enqueueFoldedDuplicateColdStartJobs(ctx context.Context, primar
 		        AND e.verified = 1
 		        AND spk.is_self = 1
 		  )
-	`, primaryDualSessionID, db.SessionKindMediaOrNoise, vpModelID, vpModelID)
+	`, primarySess.ID, db.SessionKindMediaOrNoise, vpModelID, vpModelID)
 	if err != nil {
-		w.logger.Warn("query folded duplicates for cold-start voiceprint failed", "primary_session_id", primaryDualSessionID, "err", err)
-		return
+		w.logger.Warn("query folded duplicates for cold-start voiceprint failed", "primary_session_id", primarySess.ID, "err", err)
+	} else {
+		for rows.Next() {
+			var sid, aid string
+			if scanErr := rows.Scan(&sid, &aid); scanErr == nil && !seen[sid] {
+				seen[sid] = true
+				targets = append(targets, coldStartTarget{sessionID: sid, assetID: aid, stage: "cold_start_self"})
+			}
+		}
+		_ = rows.Close()
 	}
-	type dupTarget struct {
-		sessionID string
-		assetID   string
-	}
-	var targets []dupTarget
-	for rows.Next() {
-		var t dupTarget
-		if scanErr := rows.Scan(&t.sessionID, &t.assetID); scanErr == nil {
-			targets = append(targets, t)
+
+	// 2. Partial-overlap external (non-dual, non-folded) sessions that completed before this dual-track session.
+	if st, ok := parseRFC3339UTC(primarySess.StartedAt); ok {
+		et, etOK := parseRFC3339UTC(primarySess.EndedAt)
+		if !etOK || et.Before(st) {
+			if primarySess.DurationMs > 0 {
+				et = st.Add(time.Duration(primarySess.DurationMs) * time.Millisecond)
+			} else {
+				et = st
+			}
+		}
+		winStart := db.FormatTimestamp(st.Add(-coldStartOverlapMargin))
+		winEnd := db.FormatTimestamp(et.Add(coldStartOverlapMargin))
+
+		ovRows, ovErr := w.store.Reader().QueryContext(ctx, `
+			SELECT s.id, COALESCE(s.primary_asset_id, '')
+			FROM sessions s
+			WHERE s.id != ?
+			  AND s.duplicate_of_session_id = ''
+			  AND s.status = 'done'
+			  AND s.timestamp_trusted = 1
+			  AND s.kind != ?
+			  AND NOT EXISTS (
+			      SELECT 1 FROM audio_assets a
+			      WHERE a.session_id = s.id AND a.role = 'primary' AND a.channel_layout = 'dual_me_remote'
+			  )
+			  AND unixepoch(s.ended_at, 'subsec') >= unixepoch(?, 'subsec')
+			  AND unixepoch(s.started_at, 'subsec') <= unixepoch(?, 'subsec')
+			  AND NOT EXISTS (
+			      SELECT 1 FROM voiceprint_revocations r
+			      WHERE r.session_id = s.id AND r.model_id = ?
+			  )
+			  AND NOT EXISTS (
+			      SELECT 1 FROM speaker_embeddings e
+			      JOIN speakers spk ON spk.id = e.speaker_id
+			      WHERE e.session_id = s.id
+			        AND e.model_id = ?
+			        AND e.verified = 1
+			        AND spk.is_self = 1
+			  )
+		`, primarySess.ID, db.SessionKindMediaOrNoise, winStart, winEnd, vpModelID, vpModelID)
+		if ovErr != nil {
+			w.logger.Warn("query partial-overlap external sessions for cold-start voiceprint failed", "primary_session_id", primarySess.ID, "err", ovErr)
+		} else {
+			for ovRows.Next() {
+				var sid, aid string
+				if scanErr := ovRows.Scan(&sid, &aid); scanErr == nil && !seen[sid] {
+					seen[sid] = true
+					targets = append(targets, coldStartTarget{sessionID: sid, assetID: aid, stage: "queued"})
+				}
+			}
+			_ = ovRows.Close()
 		}
 	}
-	_ = rows.Close()
 
 	for _, t := range targets {
-		if _, _, err := w.store.EnqueueVoiceprintJob(ctx, t.sessionID, t.assetID, "cold_start_self", w.now()); err != nil {
-			w.logger.Warn("enqueue cold-start voiceprint job failed", "session_id", t.sessionID, "err", err)
+		if _, _, err := w.store.EnqueueVoiceprintJob(ctx, t.sessionID, t.assetID, t.stage, w.now()); err != nil {
+			w.logger.Warn("enqueue cold-start voiceprint job failed", "session_id", t.sessionID, "stage", t.stage, "err", err)
 		}
 	}
 }
@@ -162,7 +434,13 @@ func (w *Worker) runVoiceprintJob(ctx context.Context, job db.Job) error {
 		return fmt.Errorf("list transcript segments for voiceprint %s: %w", sess.ID, err)
 	}
 	if len(segments) == 0 || len(assets) == 0 {
-		return w.store.CompleteVoiceprintJob(ctx, job.ID, job.LeaseToken, "done_empty", w.now())
+		vpModelID := w.effectiveVoiceprintModelID()
+		return w.store.CommitVoiceprintJob(ctx, job.ID, job.LeaseToken, w.now(), func(tx *sql.Tx, curSess db.Session, nowStr string) (string, string, error) {
+			if err := db.RecordVoiceprintAttemptTx(ctx, tx, curSess.ID, vpModelID, "done_empty", nowStr); err != nil {
+				return "", "", err
+			}
+			return "done_empty", "", nil
+		})
 	}
 
 	tmpDir, err := os.MkdirTemp("", "heard-vp-*")
@@ -208,12 +486,12 @@ func (w *Worker) runFoldedDuplicateColdStart(
 	if err != nil {
 		return fmt.Errorf("load pre-slice speaker state for %s: %w", sess.ID, err)
 	}
-	preSelfSpeakerID := loadSelfSpeakerID(ctx, w.store.Reader())
-	_, _, preRejectedSelf, err := loadRenameDraftContext(ctx, w.store.Reader(), sess.ID, preSelfSpeakerID)
+	preSelfSpeakerID, preSelfDisplayName := loadSelfSpeakerInfo(ctx, w.store.Reader())
+	preDraftCtx, err := loadRenameDraftContext(ctx, w.store.Reader(), sess.ID, preSelfSpeakerID, preSelfDisplayName)
 	if err != nil {
 		return fmt.Errorf("load pre-slice rename draft context for %s: %w", sess.ID, err)
 	}
-	if cur, exists := preSpeakers[selfMatch.SpeakerLabel]; (exists && ((cur.confirmedAt != "" && cur.speakerID != "" && !cur.isSelf) || cur.resolutionSource == "dismissed")) || preRejectedSelf[selfMatch.SpeakerLabel] {
+	if cur, exists := preSpeakers[selfMatch.SpeakerLabel]; (exists && ((cur.confirmedAt != "" && cur.speakerID != "" && !cur.isSelf) || cur.resolutionSource == "dismissed")) || preDraftCtx.rejectedSelf[selfMatch.SpeakerLabel] {
 		return w.settleColdStartSkipped(ctx, job, "done")
 	}
 
@@ -260,12 +538,15 @@ func (w *Worker) runFoldedDuplicateColdStart(
 		if err != nil {
 			return "", "", err
 		}
-		selfSpeakerID := loadSelfSpeakerID(ctx, tx)
-		_, _, rejectedSelf, err := loadRenameDraftContext(ctx, tx, curSess.ID, selfSpeakerID)
+		selfSpeakerID, selfDisplayName := loadSelfSpeakerInfo(ctx, tx)
+		draftCtx, err := loadRenameDraftContext(ctx, tx, curSess.ID, selfSpeakerID, selfDisplayName)
 		if err != nil {
 			return "", "", err
 		}
-		if curSpk, exists := existingSpeakers[selfMatch.SpeakerLabel]; (exists && ((curSpk.confirmedAt != "" && curSpk.speakerID != "" && !curSpk.isSelf) || curSpk.resolutionSource == "dismissed")) || rejectedSelf[selfMatch.SpeakerLabel] {
+		if curSpk, exists := existingSpeakers[selfMatch.SpeakerLabel]; (exists && ((curSpk.confirmedAt != "" && curSpk.speakerID != "" && !curSpk.isSelf) || curSpk.resolutionSource == "dismissed")) || draftCtx.rejectedSelf[selfMatch.SpeakerLabel] {
+			if err := db.RecordVoiceprintAttemptTx(ctx, tx, curSess.ID, effModelID, "done", nowStr); err != nil {
+				return "", "", err
+			}
 			return "done", "", nil
 		}
 
@@ -293,33 +574,46 @@ func (w *Worker) runFoldedDuplicateColdStart(
 			if err != nil {
 				return "", "", err
 			}
-			if alreadyVerified {
-				continue
-			}
 			selfSpk, err := db.EnsureSelfSpeakerTx(ctx, tx, nowStr)
 			if err != nil {
 				return "", "", err
 			}
-			if err := db.UpsertSpeakerEmbeddingTx(ctx, tx, db.SpeakerEmbedding{
-				SessionID:     curSess.ID,
-				SpeakerID:     selfSpk.ID,
-				SpeakerLabel:  res.SpeakerLabel,
-				SourceType:    curSess.SourceType,
-				ModelID:       effModelID,
-				Dim:           dim,
-				VectorBlob:    blob,
-				SpeechMs:      res.SpeechMs,
-				QualityScore:  res.QualityScore,
-				Verified:      true,
-				SampleStartMs: alignedSlice.SampleStartMs,
-				SampleEndMs:   alignedSlice.SampleEndMs,
-				CreatedAt:     nowStr,
-			}, w.voiceprint.MaxSamplesPerSpeaker); err != nil {
-				return "", "", err
+			if !alreadyVerified {
+				if err := db.UpsertSpeakerEmbeddingTx(ctx, tx, db.SpeakerEmbedding{
+					SessionID:     curSess.ID,
+					SpeakerID:     selfSpk.ID,
+					SpeakerLabel:  res.SpeakerLabel,
+					SourceType:    curSess.SourceType,
+					ModelID:       effModelID,
+					Dim:           dim,
+					VectorBlob:    blob,
+					SpeechMs:      res.SpeechMs,
+					QualityScore:  res.QualityScore,
+					Verified:      true,
+					SampleStartMs: alignedSlice.SampleStartMs,
+					SampleEndMs:   alignedSlice.SampleEndMs,
+					CreatedAt:     nowStr,
+				}, w.voiceprint.MaxSamplesPerSpeaker); err != nil {
+					return "", "", err
+				}
+				newVerified = true
 			}
-			newVerified = true
+			// Always bind session_speakers when enrolling verified=1 on a folded duplicate
+			// so unfolding later preserves the confirmed self binding rather than self-matching at 1.0.
+			curSpk := existingSpeakers[res.SpeakerLabel]
+			if curSpk.confirmedAt == "" {
+				if err := upsertSessionSpeakerBindingTx(ctx, tx, curSess.ID, res.SpeakerLabel, selfSpk.ID, selfSpk.DisplayName, "hybrid", 1.0, nowStr, nowStr); err != nil {
+					return "", "", err
+				}
+				if err := deletePendingSystemRenameDraftsTx(ctx, tx, curSess.ID, res.SpeakerLabel, false); err != nil {
+					return "", "", err
+				}
+			}
 		}
 
+		if err := db.RecordVoiceprintAttemptTx(ctx, tx, curSess.ID, effModelID, "done", nowStr); err != nil {
+			return "", "", err
+		}
 		if newVerified {
 			if _, err := voiceprint.RunRetroactiveMatchTx(ctx, tx, effModelID, w.voiceprint.Thresholds, nowStr); err != nil {
 				return "", "", err
@@ -330,12 +624,16 @@ func (w *Worker) runFoldedDuplicateColdStart(
 }
 
 func (w *Worker) settleColdStartSkipped(ctx context.Context, job db.Job, stage string) error {
-	return w.store.CommitVoiceprintJob(ctx, job.ID, job.LeaseToken, w.now(), func(_ *sql.Tx, curSess db.Session, _ string) (string, string, error) {
+	vpModelID := w.effectiveVoiceprintModelID()
+	return w.store.CommitVoiceprintJob(ctx, job.ID, job.LeaseToken, w.now(), func(tx *sql.Tx, curSess db.Session, nowStr string) (string, string, error) {
 		if curSess.Status != "done" || curSess.Kind == db.SessionKindMediaOrNoise {
 			return "skipped_noise", "", nil
 		}
 		if curSess.DuplicateOfSessionID == "" {
 			return "stale_unfolded", "queued", nil
+		}
+		if err := db.RecordVoiceprintAttemptTx(ctx, tx, curSess.ID, vpModelID, stage, nowStr); err != nil {
+			return "", "", err
 		}
 		return stage, "", nil
 	})
@@ -369,15 +667,15 @@ func (w *Worker) runNormalSessionVoiceprint(
 		if loadErr == nil && len(dualIns) > 0 && len(extIn.Segments) > 0 {
 			analysis := dedup.Analyze(extIn, dualIns, dedup.DefaultOptions())
 			if match, ok := selectStrongSelfSpeakerMatch(analysis.SelfSpeakerMatches); ok {
-				preSelfSpeakerID := loadSelfSpeakerID(ctx, w.store.Reader())
-				_, _, preRejectedSelf, draftErr := loadRenameDraftContext(ctx, w.store.Reader(), sess.ID, preSelfSpeakerID)
+				preSelfSpeakerID, preSelfDisplayName := loadSelfSpeakerInfo(ctx, w.store.Reader())
+				preDraftCtx, draftErr := loadRenameDraftContext(ctx, w.store.Reader(), sess.ID, preSelfSpeakerID, preSelfDisplayName)
 				if draftErr != nil {
 					return fmt.Errorf("load pre-slice rename draft context for %s: %w", sess.ID, draftErr)
 				}
 				curSpk := preSpeakers[match.SpeakerLabel]
 				skipCrossSelf := (curSpk.confirmedAt != "" && curSpk.speakerID != "" && !curSpk.isSelf) ||
 					curSpk.resolutionSource == "dismissed" ||
-					preRejectedSelf[match.SpeakerLabel]
+					preDraftCtx.rejectedSelf[match.SpeakerLabel]
 				if !skipCrossSelf {
 					alignedSl, slicedOK, sliceErr := voiceprint.ExtractAlignedSpeakerSlice(
 						ctx, w.ffmpegBin, w.dataDir, sess, assets, segments, match.SpeakerLabel, match.AlignedSegments, tmpDir,
@@ -427,12 +725,16 @@ func (w *Worker) runNormalSessionVoiceprint(
 	}
 
 	if len(prepared) == 0 {
-		return w.store.CommitVoiceprintJob(ctx, job.ID, job.LeaseToken, w.now(), func(_ *sql.Tx, curSess db.Session, _ string) (string, string, error) {
+		vpModelID := w.effectiveVoiceprintModelID()
+		return w.store.CommitVoiceprintJob(ctx, job.ID, job.LeaseToken, w.now(), func(tx *sql.Tx, curSess db.Session, nowStr string) (string, string, error) {
 			if curSess.Status != "done" || curSess.Kind == db.SessionKindMediaOrNoise {
 				return "skipped_noise", "", nil
 			}
 			if curSess.DuplicateOfSessionID != "" {
 				return "stale_folded", "cold_start_self", nil
+			}
+			if err := db.RecordVoiceprintAttemptTx(ctx, tx, curSess.ID, vpModelID, "done_empty", nowStr); err != nil {
+				return "", "", err
 			}
 			return "done_empty", "", nil
 		})
@@ -485,12 +787,18 @@ func (w *Worker) runNormalSessionVoiceprint(
 		}
 		gallery := make([]voiceprint.GallerySample, 0, len(verifiedRows))
 		for _, row := range verifiedRows {
+			// Exclude current session's own embeddings so unfolding a previously
+			// enrolled duplicate can never self-match at 1.0.
+			if row.SessionID == curSess.ID {
+				continue
+			}
 			vec, decErr := voiceprint.DecodeVectorBlob(row.VectorBlob, row.Dim)
 			if decErr != nil {
 				continue
 			}
 			gallery = append(gallery, voiceprint.GallerySample{
 				ID:           row.ID,
+				SessionID:    row.SessionID,
 				SpeakerID:    row.SpeakerID,
 				DisplayName:  row.DisplayName,
 				IsSelf:       row.IsSelf,
@@ -505,9 +813,9 @@ func (w *Worker) runNormalSessionVoiceprint(
 		if err != nil {
 			return "", "", err
 		}
-		selfSpeakerID := loadSelfSpeakerID(ctx, tx)
+		selfSpeakerID, selfDisplayName := loadSelfSpeakerInfo(ctx, tx)
 
-		llmHints, rejectedPairs, rejectedSelf, err := loadRenameDraftContext(ctx, tx, curSess.ID, selfSpeakerID)
+		draftCtx, err := loadRenameDraftContext(ctx, tx, curSess.ID, selfSpeakerID, selfDisplayName)
 		if err != nil {
 			return "", "", err
 		}
@@ -585,7 +893,7 @@ func (w *Worker) runNormalSessionVoiceprint(
 				if err := upsertSessionSpeakerBindingTx(ctx, tx, curSess.ID, res.SpeakerLabel, selfSpk.ID, selfSpk.DisplayName, "dual_track", 1.0, cmp.Or(curSpk.confirmedAt, nowStr), nowStr); err != nil {
 					return "", "", err
 				}
-				if err := deletePendingSystemRenameDraftsTx(ctx, tx, curSess.ID, res.SpeakerLabel); err != nil {
+				if err := deletePendingSystemRenameDraftsTx(ctx, tx, curSess.ID, res.SpeakerLabel, false); err != nil {
 					return "", "", err
 				}
 				continue
@@ -623,7 +931,7 @@ func (w *Worker) runNormalSessionVoiceprint(
 			}
 
 			if !isDual && hasCrossAligned && res.SpeakerLabel == crossAlignedLabel {
-				if curSpk.resolutionSource == "dismissed" || rejectedSelf[res.SpeakerLabel] {
+				if curSpk.resolutionSource == "dismissed" || draftCtx.rejectedSelf[res.SpeakerLabel] {
 					continue
 				}
 				selfSpk, err := ensureSelf()
@@ -654,7 +962,7 @@ func (w *Worker) runNormalSessionVoiceprint(
 					if err := upsertSessionSpeakerBindingTx(ctx, tx, curSess.ID, res.SpeakerLabel, selfSpk.ID, selfSpk.DisplayName, "hybrid", 1.0, nowStr, nowStr); err != nil {
 						return "", "", err
 					}
-					if err := deletePendingSystemRenameDraftsTx(ctx, tx, curSess.ID, res.SpeakerLabel); err != nil {
+					if err := deletePendingSystemRenameDraftsTx(ctx, tx, curSess.ID, res.SpeakerLabel, false); err != nil {
 						return "", "", err
 					}
 				}
@@ -662,14 +970,19 @@ func (w *Worker) runNormalSessionVoiceprint(
 			}
 
 			var hint *voiceprint.LLMHint
-			if h, ok := llmHints[res.SpeakerLabel]; ok {
+			if h, ok := draftCtx.llmHints[res.SpeakerLabel]; ok {
 				hint = &h
 			}
 			labelThresholds := baseThresholds
-			if curSpk.resolutionSource == "dismissed" || rejectedSelf[res.SpeakerLabel] {
+			if curSpk.resolutionSource == "dismissed" || draftCtx.rejectedSelf[res.SpeakerLabel] {
 				labelThresholds.AutoBindSelf = false
 			}
-			decision := voiceprint.EvaluateMatch(res.Vector, curSess.SourceType, res.SpeechMs, gallery, hint, labelThresholds)
+			effGallery := gallery
+			// On dual-track recordings, remote right-track speakers must never match is_self = 1.
+			if isDual && !prep.IsLeftTrack {
+				effGallery = voiceprint.FilterGalleryExcludeSelf(gallery)
+			}
+			decision := voiceprint.EvaluateMatch(res.Vector, curSess.SourceType, res.SpeechMs, effGallery, hint, labelThresholds)
 
 			switch decision.Action {
 			case voiceprint.ActionAutoBindSelf:
@@ -680,7 +993,7 @@ func (w *Worker) runNormalSessionVoiceprint(
 				if err := upsertSessionSpeakerBindingTx(ctx, tx, curSess.ID, res.SpeakerLabel, selfSpk.ID, selfSpk.DisplayName, "voiceprint", decision.Best.Score, "", nowStr); err != nil {
 					return "", "", err
 				}
-				if err := deletePendingSystemRenameDraftsTx(ctx, tx, curSess.ID, res.SpeakerLabel); err != nil {
+				if err := deletePendingSystemRenameDraftsTx(ctx, tx, curSess.ID, res.SpeakerLabel, false); err != nil {
 					return "", "", err
 				}
 				if !alreadyVerified {
@@ -731,9 +1044,7 @@ func (w *Worker) runNormalSessionVoiceprint(
 						return "", "", err
 					}
 				}
-				if decision.Best != nil &&
-					!rejectedPairs[renamePairKey{label: res.SpeakerLabel, name: decision.Best.DisplayName}] &&
-					!(decision.Best.IsSelf && rejectedSelf[res.SpeakerLabel]) {
+				if decision.Best != nil && !draftCtx.isRejectedCandidate(res.SpeakerLabel, *decision.Best) {
 					if err := upsertVoiceprintRenameDraftTx(ctx, tx, curSess.ID, res.SpeakerLabel, curSpk.displayName, res.SpeechMs, prep, decision, hint, nowStr); err != nil {
 						return "", "", err
 					}
@@ -767,6 +1078,9 @@ func (w *Worker) runNormalSessionVoiceprint(
 			}
 		}
 
+		if err := db.RecordVoiceprintAttemptTx(ctx, tx, curSess.ID, effModelID, "done", nowStr); err != nil {
+			return "", "", err
+		}
 		if newVerifiedInserted {
 			if _, err := voiceprint.RunRetroactiveMatchTx(ctx, tx, effModelID, w.voiceprint.Thresholds, nowStr); err != nil {
 				return "", "", err
@@ -888,10 +1202,10 @@ type rowQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-func loadSelfSpeakerID(ctx context.Context, q rowQuerier) string {
-	var selfSpeakerID string
-	_ = q.QueryRowContext(ctx, `SELECT id FROM speakers WHERE is_self = 1 ORDER BY created_at ASC, id ASC LIMIT 1`).Scan(&selfSpeakerID)
-	return selfSpeakerID
+func loadSelfSpeakerInfo(ctx context.Context, q rowQuerier) (string, string) {
+	var selfSpeakerID, selfDisplayName string
+	_ = q.QueryRowContext(ctx, `SELECT id, display_name FROM speakers WHERE is_self = 1 ORDER BY created_at ASC, id ASC LIMIT 1`).Scan(&selfSpeakerID, &selfDisplayName)
+	return selfSpeakerID, strings.TrimSpace(selfDisplayName)
 }
 
 func loadSessionSpeakerState(ctx context.Context, q rowQuerier, sessionID string) (map[string]sessionSpeakerState, error) {
@@ -931,12 +1245,38 @@ type renamePairKey struct {
 	name  string
 }
 
+type renameSpeakerIDKey struct {
+	label     string
+	speakerID string
+}
+
+type renameDraftContext struct {
+	llmHints           map[string]voiceprint.LLMHint
+	rejectedSpeakerIDs map[renameSpeakerIDKey]bool
+	rejectedNames      map[renamePairKey]bool
+	rejectedSelf       map[string]bool
+}
+
+func (c renameDraftContext) isRejectedCandidate(speakerLabel string, cand voiceprint.MatchCandidate) bool {
+	if cand.IsSelf && c.rejectedSelf[speakerLabel] {
+		return true
+	}
+	if spkID := strings.TrimSpace(cand.SpeakerID); spkID != "" && c.rejectedSpeakerIDs[renameSpeakerIDKey{label: speakerLabel, speakerID: spkID}] {
+		return true
+	}
+	if name := strings.TrimSpace(cand.DisplayName); name != "" && c.rejectedNames[renamePairKey{label: speakerLabel, name: name}] {
+		return true
+	}
+	return false
+}
+
 func loadRenameDraftContext(
 	ctx context.Context,
 	q rowQuerier,
 	sessionID string,
 	selfSpeakerID string,
-) (map[string]voiceprint.LLMHint, map[renamePairKey]bool, map[string]bool, error) {
+	selfDisplayName string,
+) (renameDraftContext, error) {
 	rows, err := q.QueryContext(ctx, `
 		SELECT payload_json, reason, status, source
 		FROM edit_drafts
@@ -944,17 +1284,20 @@ func loadRenameDraftContext(
 		ORDER BY created_at DESC, id DESC
 	`, sessionID)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("load rename_speaker drafts context: %w", err)
+		return renameDraftContext{}, fmt.Errorf("load rename_speaker drafts context: %w", err)
 	}
 	defer rows.Close()
 
-	llmHints := make(map[string]voiceprint.LLMHint)
-	rejected := make(map[renamePairKey]bool)
-	rejectedSelf := make(map[string]bool)
+	out := renameDraftContext{
+		llmHints:           make(map[string]voiceprint.LLMHint),
+		rejectedSpeakerIDs: make(map[renameSpeakerIDKey]bool),
+		rejectedNames:      make(map[renamePairKey]bool),
+		rejectedSelf:       make(map[string]bool),
+	}
 	for rows.Next() {
 		var payloadJSON, reason, status, source string
 		if err := rows.Scan(&payloadJSON, &reason, &status, &source); err != nil {
-			return nil, nil, nil, fmt.Errorf("scan rename_speaker draft context: %w", err)
+			return renameDraftContext{}, fmt.Errorf("scan rename_speaker draft context: %w", err)
 		}
 		var p voiceprint.RenameSpeakerDraftPayload
 		if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
@@ -962,29 +1305,33 @@ func loadRenameDraftContext(
 		}
 		lbl := strings.TrimSpace(p.SpeakerLabel)
 		name := strings.TrimSpace(p.DisplayName)
+		spkID := strings.TrimSpace(p.SpeakerID)
 		if lbl == "" {
 			continue
 		}
 		if status == "rejected" {
-			if name != "" {
-				rejected[renamePairKey{label: lbl, name: name}] = true
+			if spkID != "" {
+				out.rejectedSpeakerIDs[renameSpeakerIDKey{label: lbl, speakerID: spkID}] = true
+			} else if name != "" {
+				out.rejectedNames[renamePairKey{label: lbl, name: name}] = true
 			}
-			if (selfSpeakerID != "" && strings.TrimSpace(p.SpeakerID) == selfSpeakerID) ||
-				name == stats.SelfDisplayName || name == stats.SelfSpeakerLabel {
-				rejectedSelf[lbl] = true
+			if (selfSpeakerID != "" && spkID == selfSpeakerID) ||
+				name == stats.SelfDisplayName || name == stats.SelfSpeakerLabel ||
+				(selfDisplayName != "" && name == selfDisplayName) {
+				out.rejectedSelf[lbl] = true
 			}
 		}
 		if status == "pending_review" {
 			if source == "pipeline" && name != "" {
-				if _, exists := llmHints[lbl]; !exists {
-					llmHints[lbl] = voiceprint.LLMHint{
+				if _, exists := out.llmHints[lbl]; !exists {
+					out.llmHints[lbl] = voiceprint.LLMHint{
 						DisplayName: name,
 						Reason:      reason,
 					}
 				}
 			} else if p.LLMHint != "" {
-				if _, exists := llmHints[lbl]; !exists {
-					llmHints[lbl] = voiceprint.LLMHint{
+				if _, exists := out.llmHints[lbl]; !exists {
+					out.llmHints[lbl] = voiceprint.LLMHint{
 						DisplayName: p.LLMHint,
 						Reason:      reason,
 					}
@@ -992,7 +1339,7 @@ func loadRenameDraftContext(
 			}
 		}
 	}
-	return llmHints, rejected, rejectedSelf, rows.Err()
+	return out, rows.Err()
 }
 
 func upsertSessionSpeakerBindingTx(
@@ -1049,15 +1396,26 @@ func clearUnconfirmedVoiceprintBindingTx(ctx context.Context, tx *sql.Tx, sessio
 	return nil
 }
 
-func deletePendingSystemRenameDraftsTx(ctx context.Context, tx *sql.Tx, sessionID, speakerLabel string) error {
-	rows, err := tx.QueryContext(ctx, `
+func deletePendingSystemRenameDraftsTx(ctx context.Context, tx *sql.Tx, sessionID, speakerLabel string, preservePipeline bool) error {
+	query := `
 		SELECT id, payload_json
 		FROM edit_drafts
 		WHERE session_id = ?
 		  AND edit_type = 'rename_speaker'
 		  AND status = 'pending_review'
 		  AND source IN ('pipeline', 'voiceprint', 'hybrid')
-	`, sessionID)
+	`
+	if preservePipeline {
+		query = `
+			SELECT id, payload_json
+			FROM edit_drafts
+			WHERE session_id = ?
+			  AND edit_type = 'rename_speaker'
+			  AND status = 'pending_review'
+			  AND source IN ('voiceprint', 'hybrid')
+		`
+	}
+	rows, err := tx.QueryContext(ctx, query, sessionID)
 	if err != nil {
 		return fmt.Errorf("query existing pending system rename drafts: %w", err)
 	}
@@ -1098,7 +1456,9 @@ func upsertVoiceprintRenameDraftTx(
 	llmHint *voiceprint.LLMHint,
 	nowStr string,
 ) error {
-	if err := deletePendingSystemRenameDraftsTx(ctx, tx, sessionID, speakerLabel); err != nil {
+	// When voiceprint conflicts with an LLM pipeline draft, preserve the pending
+	// pipeline draft so the operator retains both candidates.
+	if err := deletePendingSystemRenameDraftsTx(ctx, tx, sessionID, speakerLabel, decision.Conflict); err != nil {
 		return err
 	}
 
@@ -1107,6 +1467,7 @@ func upsertVoiceprintRenameDraftTx(
 		DisplayName:    decision.Best.DisplayName,
 		SpeakerID:      decision.Best.SpeakerID,
 		Confidence:     decision.Best.Score,
+		Margin:         decision.Margin,
 		SpeechMs:       speechMs,
 		Attribution:    decision.Attribution,
 		Conflict:       decision.Conflict,

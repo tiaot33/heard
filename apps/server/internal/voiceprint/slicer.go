@@ -50,6 +50,19 @@ type interval struct {
 	end   int64
 }
 
+func normalizeSegmentChannel(ch string) string {
+	return strings.ToLower(strings.TrimSpace(ch))
+}
+
+func channelsCanOverlap(chA, chB string) bool {
+	a := normalizeSegmentChannel(chA)
+	b := normalizeSegmentChannel(chB)
+	if (a == "left" && b == "right") || (a == "right" && b == "left") {
+		return false
+	}
+	return true
+}
+
 func SelectCleanSpans(segments []db.TranscriptSegment, targetLabels []string) map[string]CleanSelection {
 	if len(segments) == 0 {
 		return nil
@@ -82,21 +95,34 @@ func SelectCleanSpans(segments []db.TranscriptSegment, targetLabels []string) ma
 		if allowed != nil && !allowed[lbl] {
 			continue
 		}
-		var others []interval
-		for otherLbl, otherSegs := range bySpeaker {
-			if otherLbl == lbl {
-				continue
+
+		// Isolate overlap subtraction by channel so physically separate stereo
+		// tracks (left [我] vs right spk_X) never subtract spans from each other.
+		mergedOthersByChannel := make(map[string][]interval)
+		getOthersForChannel := func(ch string) []interval {
+			normCh := normalizeSegmentChannel(ch)
+			if cached, ok := mergedOthersByChannel[normCh]; ok {
+				return cached
 			}
-			for _, os := range otherSegs {
-				if os.EndMs > os.StartMs {
-					others = append(others, interval{start: os.StartMs, end: os.EndMs})
+			var others []interval
+			for otherLbl, otherSegs := range bySpeaker {
+				if otherLbl == lbl {
+					continue
+				}
+				for _, os := range otherSegs {
+					if os.EndMs > os.StartMs && channelsCanOverlap(normCh, os.Channel) {
+						others = append(others, interval{start: os.StartMs, end: os.EndMs})
+					}
 				}
 			}
+			merged := mergeIntervals(others)
+			mergedOthersByChannel[normCh] = merged
+			return merged
 		}
-		others = mergeIntervals(others)
 
 		var clean []CleanSpan
 		for _, seg := range bySpeaker[lbl] {
+			others := getOthersForChannel(seg.Channel)
 			pieces := subtractIntervals(interval{start: seg.StartMs, end: seg.EndMs}, others)
 			for _, p := range pieces {
 				if p.end-p.start < MinUsableSpeechMs {
@@ -150,7 +176,7 @@ func SelectCleanSpansForAligned(
 
 	var (
 		targetSegs []db.TranscriptSegment
-		others     []interval
+		otherSegs  []db.TranscriptSegment
 	)
 	for _, seg := range segments {
 		lbl := strings.TrimSpace(seg.SpeakerLabel)
@@ -163,16 +189,33 @@ func SelectCleanSpansForAligned(
 			}
 			targetSegs = append(targetSegs, seg)
 		} else {
-			others = append(others, interval{start: seg.StartMs, end: seg.EndMs})
+			otherSegs = append(otherSegs, seg)
 		}
 	}
 	if len(targetSegs) == 0 {
 		return CleanSelection{}, false
 	}
-	others = mergeIntervals(others)
+
+	mergedOthersByChannel := make(map[string][]interval)
+	getOthersForChannel := func(ch string) []interval {
+		normCh := normalizeSegmentChannel(ch)
+		if cached, ok := mergedOthersByChannel[normCh]; ok {
+			return cached
+		}
+		var others []interval
+		for _, os := range otherSegs {
+			if channelsCanOverlap(normCh, os.Channel) {
+				others = append(others, interval{start: os.StartMs, end: os.EndMs})
+			}
+		}
+		merged := mergeIntervals(others)
+		mergedOthersByChannel[normCh] = merged
+		return merged
+	}
 
 	var clean []CleanSpan
 	for _, seg := range targetSegs {
+		others := getOthersForChannel(seg.Channel)
 		clipped := intersectIntervals(interval{start: seg.StartMs, end: seg.EndMs}, alignedIvs)
 		for _, piece := range clipped {
 			for _, p := range subtractIntervals(piece, others) {
@@ -574,6 +617,38 @@ func ExtractAlignedSpeakerSlice(
 		SampleEndMs:   sel.SampleEndMs,
 		IsLeftTrack:   allLeft,
 	}, true, nil
+}
+
+// ExtractPreviewClipWAV renders a single short representative audio preview clip
+// (with dual-track channel isolation and source offsets applied) into a 16kHz mono WAV file.
+func ExtractPreviewClipWAV(
+	ctx context.Context,
+	ffmpegBin string,
+	dataDir string,
+	sess db.Session,
+	assets []db.AudioAsset,
+	speakerLabel string,
+	channel string,
+	startMs int64,
+	endMs int64,
+	outPath string,
+) error {
+	if endMs <= startMs {
+		return errors.New("preview clip requires end_ms > start_ms")
+	}
+	ffmpegBin = cmp.Or(strings.TrimSpace(ffmpegBin), "ffmpeg")
+	spans, err := ResolveFileSpans(ctx, dataDir, sess, assets, speakerLabel, []CleanSpan{{
+		Channel:        channel,
+		SessionStartMs: startMs,
+		SessionEndMs:   endMs,
+	}})
+	if err != nil {
+		return err
+	}
+	if len(spans) == 0 {
+		return errors.New("no resolvable audio span for preview clip")
+	}
+	return renderFileSpansWAV(ctx, ffmpegBin, spans, outPath)
 }
 
 func renderFileSpansWAV(ctx context.Context, ffmpegBin string, spans []FileAudioSpan, outPath string) error {

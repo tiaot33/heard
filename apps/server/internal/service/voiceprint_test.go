@@ -5,10 +5,12 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
+	"github.com/tiaot33/heard/apps/server/internal/pipeline"
 	"github.com/tiaot33/heard/apps/server/internal/voiceprint"
 )
 
@@ -352,8 +354,23 @@ func TestManualConfirmRespectsEnabledFlagModelIDAndMergeDraftInvalidation(t *tes
 	}
 
 	s2Drafts, err := enabledSvc.ListDrafts(ctx, ListDraftsInput{SessionID: "s2", Status: "pending_review"})
-	if err != nil || len(s2Drafts) != 1 || s2Drafts[0].Voiceprint == nil || !s2Drafts[0].Voiceprint.Conflict || s2Drafts[0].Voiceprint.LLMHint != "王五" {
-		t.Fatalf("expected s2 pipeline LLM draft replaced by conflict-annotated retroactive draft, got %+v (err=%v)", s2Drafts, err)
+	if err != nil || len(s2Drafts) != 2 {
+		t.Fatalf("expected s2 to preserve pipeline LLM draft alongside conflict-annotated retroactive voiceprint draft, got %+v (err=%v)", s2Drafts, err)
+	}
+	var sawS2LLM, sawS2VP bool
+	for _, d := range s2Drafts {
+		switch d.Source {
+		case "pipeline":
+			sawS2LLM = true
+		case "voiceprint":
+			sawS2VP = true
+			if d.Voiceprint == nil || !d.Voiceprint.Conflict || d.Voiceprint.LLMHint != "王五" {
+				t.Fatalf("unexpected voiceprint conflict draft: %+v", d)
+			}
+		}
+	}
+	if !sawS2LLM || !sawS2VP {
+		t.Fatalf("expected both pipeline and voiceprint drafts on s2, got %+v", s2Drafts)
 	}
 	s3Drafts, err := enabledSvc.ListDrafts(ctx, ListDraftsInput{SessionID: "s3", Status: "pending_review"})
 	if err != nil || len(s3Drafts) != 1 || s3Drafts[0].DraftID != "d-s3-ext" {
@@ -628,18 +645,254 @@ func TestMergeSpeakersDoesNotPoisonRejectionAndReassignDemotesStaleEmbeddings(t 
 		t.Fatalf("active v2 embedding must be promoted to spk-bob, got speaker_id=%v verified=%d", v2SpkID, v2Ver)
 	}
 
-	if _, err := v2Svc.MergeSpeakers(ctx, "spk-alice", "spk-alice-dup"); err != nil {
+	mergeOut, err := v2Svc.MergeSpeakers(ctx, "spk-alice", "spk-alice-dup")
+	if err != nil {
 		t.Fatalf("MergeSpeakers same-name duplicate: %v", err)
 	}
-	var retroCreated int
-	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
-		var err error
-		retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, "v2", voiceprint.DefaultMatchThresholds(), nowStr)
-		return err
-	}); err != nil {
-		t.Fatalf("RunRetroactiveMatchTx after merge: %v", err)
+	if mergeOut.RetroactiveDraftsCreated != 1 {
+		t.Fatalf("merge must trigger retroactive matching without poisoning same-name history, got RetroactiveDraftsCreated=%d want 1", mergeOut.RetroactiveDraftsCreated)
 	}
-	if retroCreated != 1 {
-		t.Fatalf("merge must not poison same-name retroactive matching, got retroCreated=%d want 1", retroCreated)
+	sRetroDrafts, err := v2Svc.ListDrafts(ctx, ListDraftsInput{SessionID: "s-retro", Status: "pending_review"})
+	if err != nil || len(sRetroDrafts) != 1 {
+		t.Fatalf("expected 1 retroactive draft on s-retro after merge, got %+v (err=%v)", sRetroDrafts, err)
+	}
+}
+
+func TestSpeakerRenameApprovalMergeRefreshChunksCleanupDraftsAndCustomSelf(t *testing.T) {
+	ctx := t.Context()
+	_, store, _ := setupServiceTest(t)
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	nowStr := now.Format(time.RFC3339)
+
+	svc, err := New(store, nil, WithVoiceprint(VoiceprintConfig{
+		Enabled:              true,
+		ModelID:              "m1",
+		Extractor:            &stubServiceExtractor{health: voiceprint.HealthStatus{OK: true, Mode: "cli", ModelID: "m1"}},
+		Thresholds:           voiceprint.DefaultMatchThresholds(),
+		MaxSamplesPerSpeaker: 20,
+	}))
+	if err != nil {
+		t.Fatalf("New svc: %v", err)
+	}
+	svc.now = func() time.Time { return now }
+
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO speakers (id, display_name, is_self, created_at, updated_at)
+			VALUES
+				('spk-self', '我', 1, ?, ?),
+				('spk-alice', '张三', 0, ?, ?),
+				('spk-alice-alias', '张总', 0, ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES
+				('s-self-custom', '自定义自己名', 'offline_bean', ?, ?, 60000, 'done', ?, ?),
+				('s-approve', '审批刷新chunk', 'offline_bean', ?, ?, 60000, 'done', ?, ?),
+				('s-merge', '合并刷新chunk', 'offline_bean', ?, ?, 60000, 'done', ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO session_speakers (session_id, speaker_label, speaker_id, display_name, talk_duration_ms, turn_count, talk_ratio, resolution_source, confidence, confirmed_at, updated_at)
+			VALUES
+				('s-self-custom', '[我]', 'spk-self', '我', 10000, 1, 0.5, 'hardware', 1.0, ?, ?),
+				('s-self-custom', 'spk_0', NULL, '', 10000, 1, 0.5, '', 0, '', ?),
+				('s-approve', 'spk_0', NULL, '', 10000, 1, 1.0, '', 0, '', ?),
+				('s-merge', 'spk_0', 'spk-alice-alias', '张总', 10000, 1, 1.0, 'manual', 1.0, ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+			VALUES
+				('s-self-custom', 0, '[我]', 'left', 0, 5000, '我来负责接口联调。', 0.99, ?),
+				('s-approve', 0, 'spk_0', 'mixed', 0, 5000, '下周三上线新版本。', 0.99, ?),
+				('s-merge', 0, 'spk_0', 'mixed', 0, 5000, '这个指标需要优化。', 0.99, ?)
+		`, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, created_at)
+			VALUES
+				('c-self', 's-self-custom', 0, 0, 5000, '["[我]"]', '[00:00] 我: 我来负责接口联调。', ?),
+				('c-approve', 's-approve', 0, 0, 5000, '["spk_0"]', '[00:00] spk_0: 下周三上线新版本。', ?),
+				('c-merge', 's-merge', 0, 0, 5000, '["spk_0"]', '[00:00] 张总: 这个指标需要优化。', ?)
+		`, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO edit_drafts (id, session_id, edit_type, payload_json, diff_preview, reason, status, source, base_snapshot, created_at)
+			VALUES
+				('d-llm', 's-approve', 'rename_speaker', '{"speaker_label":"spk_0","display_name":"王五"}', 'spk_0 -> 王五', 'llm', 'pending_review', 'pipeline', '{"display_name":""}', ?),
+				('d-vp-conflict', 's-approve', 'rename_speaker', '{"speaker_label":"spk_0","display_name":"张三","speaker_id":"spk-alice","conflict":true,"llm_hint":"王五"}', 'spk_0 -> 张三', 'vp', 'pending_review', 'voiceprint', '{"display_name":""}', ?)
+		`, nowStr, nowStr); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed chunk refresh test: %v", err)
+	}
+
+	// 1. Rename self speaker from "我" to custom name "大明" -> refreshes semantic_chunks.text!
+	if _, err := svc.UpdateSpeaker(ctx, "spk-self", UpdateSpeakerInput{DisplayName: new("大明")}); err != nil {
+		t.Fatalf("UpdateSpeaker self -> 大明: %v", err)
+	}
+	var selfChunkText string
+	_ = store.Reader().QueryRowContext(ctx, `SELECT text FROM semantic_chunks WHERE id = 'c-self'`).Scan(&selfChunkText)
+	if !strings.Contains(selfChunkText, "大明:") {
+		t.Fatalf("UpdateSpeaker did not refresh semantic_chunks.text: %q", selfChunkText)
+	}
+
+	// Assigning spk_0 by custom self name "大明" MUST bind to existing spk-self (is_self=1), NOT create a duplicate non-self speaker!
+	assignSelf, err := svc.AssignSessionSpeaker(ctx, "s-self-custom", "spk_0", AssignSpeakerInput{DisplayName: "大明"})
+	if err != nil {
+		t.Fatalf("AssignSessionSpeaker custom self name: %v", err)
+	}
+	if assignSelf.SpeakerID != "spk-self" || !assignSelf.IsSelf {
+		t.Fatalf("expected custom self name to bind spk-self (is_self=true), got %+v", assignSelf)
+	}
+	var damingCnt int
+	_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM speakers WHERE display_name = '大明'`).Scan(&damingCnt)
+	if damingCnt != 1 {
+		t.Fatalf("duplicate speaker created for custom self name: count=%d", damingCnt)
+	}
+
+	// 2. Rejecting the conflicting voiceprint draft leaves preserved LLM draft approvable,
+	// and approving the LLM draft refreshes semantic_chunks.text cleanly!
+	if _, err := svc.RejectDraft(ctx, "d-vp-conflict"); err != nil {
+		t.Fatalf("RejectDraft d-vp-conflict: %v", err)
+	}
+	if _, err := svc.ApproveDraft(ctx, "d-llm"); err != nil {
+		t.Fatalf("ApproveDraft preserved LLM draft after rejecting vp conflict: %v", err)
+	}
+	var approveChunkText string
+	_ = store.Reader().QueryRowContext(ctx, `SELECT text FROM semantic_chunks WHERE id = 'c-approve'`).Scan(&approveChunkText)
+	if !strings.Contains(approveChunkText, "王五:") {
+		t.Fatalf("ApproveDraft did not synchronously refresh semantic_chunks.text: %q", approveChunkText)
+	}
+
+	// 3. MergeSpeakers synchronously refreshes semantic_chunks.text on rebound sessions.
+	if _, err := svc.MergeSpeakers(ctx, "spk-alice", "spk-alice-alias"); err != nil {
+		t.Fatalf("MergeSpeakers: %v", err)
+	}
+	var mergeChunkText string
+	_ = store.Reader().QueryRowContext(ctx, `SELECT text FROM semantic_chunks WHERE id = 'c-merge'`).Scan(&mergeChunkText)
+	if !strings.Contains(mergeChunkText, "张三:") {
+		t.Fatalf("MergeSpeakers did not synchronously refresh semantic_chunks.text: %q", mergeChunkText)
+	}
+}
+
+func TestRenameSpeakerRefreshesSplitLongPrematchedChunks(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "split-prematch.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	svc, err := New(store, nil)
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	nowStr := "2026-12-15T10:00:00Z"
+	// Build a >500-rune segment for spk_0 so BuildSemanticChunksWithDisplayNames splits it across
+	// chunk 0 (only spk_0) and chunk 1 (tail of spk_0 + spk_1).
+	longText := strings.Repeat("这是项目复盘与架构演进的详细说明内容，", 35) + "尾部收束结论。"
+	otherText := "收到，我来跟进下半周的联调排期。"
+
+	segs := []db.TranscriptSegment{
+		{SessionID: "s-split", AssetID: "a-split", Seq: 0, SpeakerLabel: "spk_0", Channel: "mixed", StartMs: 0, EndMs: 60000, Text: longText, CreatedAt: nowStr},
+		{SessionID: "s-split", AssetID: "a-split", Seq: 1, SpeakerLabel: "spk_1", Channel: "mixed", StartMs: 60000, EndMs: 65000, Text: otherText, CreatedAt: nowStr},
+	}
+	chunks := pipeline.BuildSemanticChunksWithDisplayNames(
+		"s-split",
+		segs,
+		map[string]string{"spk_0": "Alice"},
+		pipeline.DefaultMinChunkRunes,
+		pipeline.DefaultMaxChunkRunes,
+		nowStr,
+	)
+	if len(chunks) < 2 {
+		t.Fatalf("expected long segment to split into >=2 chunks, got %d", len(chunks))
+	}
+
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES ('s-split', '长发言切块测试', 'offline_bean', ?, ?, 65000, 'done', ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, created_at)
+			VALUES ('a-split', 's-split', 'primary', 'offline_bean', 'mono_mixed', 'sha-split', 1024, 'archive/a.ogg', '{}', ?, ?, 65000, ?)
+		`, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		for _, seg := range segs {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1.0, ?)
+			`, seg.SessionID, seg.AssetID, seg.Seq, seg.SpeakerLabel, seg.Channel, seg.StartMs, seg.EndMs, seg.Text, seg.CreatedAt); err != nil {
+				return err
+			}
+		}
+		// Pre-match wrote "Alice: " into semantic_chunks while session_speakers.display_name is still empty.
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO session_speakers (session_id, speaker_label, display_name, talk_duration_ms, turn_count, talk_ratio, updated_at)
+			VALUES
+				('s-split', 'spk_0', '', 60000, 1, 0.92, ?),
+				('s-split', 'spk_1', '', 5000, 1, 0.08, ?)
+		`, nowStr, nowStr); err != nil {
+			return err
+		}
+		for _, ch := range chunks {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, created_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			`, ch.ID, ch.SessionID, ch.ChunkIndex, ch.StartMs, ch.EndMs, ch.SpeakerLabelsJSON, ch.Text, ch.CreatedAt); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed split chunk test: %v", err)
+	}
+
+	if _, err := svc.RenameSessionSpeaker(ctx, "s-split", "spk_0", "Bob"); err != nil {
+		t.Fatalf("RenameSessionSpeaker spk_0 -> Bob: %v", err)
+	}
+
+	rows, err := store.Reader().QueryContext(ctx, `
+		SELECT chunk_index, text FROM semantic_chunks WHERE session_id = 's-split' ORDER BY chunk_index ASC
+	`)
+	if err != nil {
+		t.Fatalf("query chunks after rename: %v", err)
+	}
+	defer rows.Close()
+
+	var sawMixedTail bool
+	for rows.Next() {
+		var idx int
+		var txt string
+		if err := rows.Scan(&idx, &txt); err != nil {
+			t.Fatalf("scan chunk: %v", err)
+		}
+		if strings.Contains(txt, "Alice:") {
+			t.Fatalf("chunk %d retained stale pre-matched prefix Alice after rename to Bob: %q", idx, txt)
+		}
+		if strings.Contains(txt, "尾部收束结论") {
+			sawMixedTail = true
+			if !strings.Contains(txt, "Bob: ") || !strings.Contains(txt, "spk_1: "+otherText) {
+				t.Fatalf("mixed tail chunk %d unexpected text: %q", idx, txt)
+			}
+		}
+	}
+	if !sawMixedTail {
+		t.Fatal("expected to inspect mixed tail chunk containing 尾部收束结论")
 	}
 }

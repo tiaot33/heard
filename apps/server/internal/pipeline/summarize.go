@@ -27,20 +27,48 @@ type SummaryOutput struct {
 }
 
 func BuildSummarizeRequest(sess db.Session, segments []db.TranscriptSegment, speakers []stats.SpeakerStats) provider.SummarizeRequest {
+	return BuildSummarizeRequestWithContext(sess, segments, speakers, nil, nil)
+}
+
+func BuildSummarizeRequestWithContext(
+	sess db.Session,
+	segments []db.TranscriptSegment,
+	speakers []stats.SpeakerStats,
+	displayNames map[string]string,
+	knownContacts []string,
+) provider.SummarizeRequest {
 	var existingTags []string
 	if sess.TagsJSON != "" {
 		_ = json.Unmarshal([]byte(sess.TagsJSON), &existingTags)
 	}
 
-	speakerLabels := make([]string, len(speakers))
-	for i, sp := range speakers {
-		speakerLabels[i] = sp.SpeakerLabel
+	speakerLabels := make([]string, 0, len(speakers)+len(knownContacts))
+	usedDisplayNames := make(map[string]bool, len(displayNames))
+	for _, sp := range speakers {
+		if dn := strings.TrimSpace(displayNames[sp.SpeakerLabel]); dn != "" && dn != sp.SpeakerLabel {
+			speakerLabels = append(speakerLabels, fmt.Sprintf("%s (%s)", sp.SpeakerLabel, dn))
+			usedDisplayNames[dn] = true
+		} else {
+			speakerLabels = append(speakerLabels, sp.SpeakerLabel)
+		}
+	}
+	for _, contact := range knownContacts {
+		c := strings.TrimSpace(contact)
+		if c == "" || usedDisplayNames[c] {
+			continue
+		}
+		speakerLabels = append(speakerLabels, "contact:"+c)
+		usedDisplayNames[c] = true
 	}
 
 	lines := make([]provider.TranscriptLine, len(segments))
 	for i, seg := range segments {
+		spk := seg.SpeakerLabel
+		if dn := strings.TrimSpace(displayNames[seg.SpeakerLabel]); dn != "" {
+			spk = dn
+		}
 		lines[i] = provider.TranscriptLine{
-			Speaker: seg.SpeakerLabel,
+			Speaker: spk,
 			StartMs: seg.StartMs,
 			EndMs:   seg.EndMs,
 			Text:    seg.EffectiveText(),
@@ -96,6 +124,10 @@ func BuildLightweightShortSummary(sess db.Session, asset db.AudioAsset, segments
 }
 
 func BuildSummaryOutput(sess db.Session, speakers []stats.SpeakerStats, res provider.SummarizeResult, nowStr string) (SummaryOutput, error) {
+	return BuildSummaryOutputWithContext(sess, speakers, res, false, nowStr)
+}
+
+func BuildSummaryOutputWithContext(sess db.Session, speakers []stats.SpeakerStats, res provider.SummarizeResult, hasPreMatchedSelf bool, nowStr string) (SummaryOutput, error) {
 	conclusions := res.KeyConclusions
 	if conclusions == nil {
 		conclusions = []string{}
@@ -201,7 +233,7 @@ func BuildSummaryOutput(sess db.Session, speakers []stats.SpeakerStats, res prov
 	if !db.IsValidSessionKind(effectiveKind) {
 		effectiveKind = sess.Kind
 	}
-	if effectiveKind == db.SessionKindMediaOrNoise && isProtectedFromNoiseKind(sess, speakers) {
+	if effectiveKind == db.SessionKindMediaOrNoise && isProtectedFromNoiseKind(sess, speakers, hasPreMatchedSelf) {
 		effectiveKind = fallbackNonNoiseKind(sess)
 	}
 	if !db.IsValidSessionKind(effectiveKind) {
@@ -220,7 +252,10 @@ func BuildSummaryOutput(sess db.Session, speakers []stats.SpeakerStats, res prov
 	}, nil
 }
 
-func isProtectedFromNoiseKind(sess db.Session, speakers []stats.SpeakerStats) bool {
+func isProtectedFromNoiseKind(sess db.Session, speakers []stats.SpeakerStats, hasPreMatchedSelf bool) bool {
+	if hasPreMatchedSelf {
+		return true
+	}
 	switch sess.SourceType {
 	case "desktop_macos", "desktop_windows", "phone_call":
 		return true
