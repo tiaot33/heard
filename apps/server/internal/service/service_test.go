@@ -1047,3 +1047,301 @@ func TestGetTranscriptPageAlignedRawTextForOversizedSegment(t *testing.T) {
 		t.Fatalf("aligned pagination summary unexpected: tauri=%v whisper=%v unmodified=%d", sawTauriDiff, sawWhisperDiff, unmodifiedMiddlePages)
 	}
 }
+
+func TestListSpeakersDirectoryAndPipelineStatus(t *testing.T) {
+	ctx := t.Context()
+	svc, store, _ := setupServiceTest(t)
+
+	const ts = "2026-12-12T10:00:00Z"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES
+			('sp-s1', 'S1', 'desktop_macos', ?, ?, 60000, 'done', ?, ?),
+			('sp-s2', 'S2', 'desktop_macos', ?, ?, 60000, 'processing', ?, ?);
+		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+		VALUES
+			('sp-a1', 'sp-s1', 'primary', 'desktop_macos', 'dual_me_remote', ?, ?, 60000, 'sha-sp-1', 100, 'archive/sp1.ogg', '{}', ?),
+			('sp-a2', 'sp-s2', 'primary', 'desktop_macos', 'dual_me_remote', ?, ?, 60000, 'sha-sp-2', 100, 'archive/sp2.ogg', '{}', ?);
+		INSERT INTO speakers (id, display_name, is_self, notes, created_at, updated_at)
+		VALUES
+			('spk-self', '我', 1, '本人', ?, ?),
+			('spk-alice', 'Alice Chen', 0, '产品经理', ?, ?),
+			('spk-bob', 'Bob Wang', 0, '架构负责人', ?, ?);
+		INSERT INTO session_speakers (session_id, speaker_label, speaker_id, display_name, talk_duration_ms, turn_count, talk_ratio, updated_at)
+		VALUES
+			('sp-s1', '[我]', 'spk-self', '我', 30000, 3, 0.5, ?),
+			('sp-s1', 'spk_1', 'spk-alice', 'Alice Chen', 30000, 3, 0.5, ?);
+		INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, last_error, created_at, updated_at)
+		VALUES
+			('j-queued', 'sp-s2', 'sp-a2', 'process', 'queued', 'queued', 0, 3, '', ?, ?),
+			('j-proc', 'sp-s2', 'sp-a2', 'process', 'processing', 'transcribing', 1, 3, '', ?, ?),
+			('j-fail-sql', 'sp-s1', 'sp-a1', 'process', 'failed', 'summarizing', 3, 3, 'SQL logic error: no such table: foo in /var/lib/heard/heard.db', ?, ?),
+			('j-fail-path', 'sp-s1', 'sp-a1', 'voiceprint', 'failed', 'extracting', 3, 3, 'open /tmp/heard-secret/audio.ogg: permission denied', ?, ?),
+			('j-done', 'sp-s1', 'sp-a1', 'process', 'done', 'done', 1, 3, '', ?, ?);
+	`, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed speakers and jobs: %v", err)
+	}
+
+	dirAll, err := svc.ListSpeakersDirectory(ctx, ListSpeakersInput{})
+	if err != nil {
+		t.Fatalf("ListSpeakersDirectory all: %v", err)
+	}
+	if dirAll.Total != 3 || len(dirAll.Speakers) != 3 || dirAll.HasMore {
+		t.Fatalf("unexpected directory all: %+v", dirAll)
+	}
+	if !dirAll.Speakers[0].IsSelf || dirAll.Speakers[0].SpeakerID != "spk-self" {
+		t.Fatalf("expected self speaker first, got %+v", dirAll.Speakers[0])
+	}
+
+	dirPaged, err := svc.ListSpeakersDirectory(ctx, ListSpeakersInput{Limit: 2, Offset: 0})
+	if err != nil || len(dirPaged.Speakers) != 2 || !dirPaged.HasMore || dirPaged.Total != 3 {
+		t.Fatalf("unexpected directory page 1: (%+v, %v)", dirPaged, err)
+	}
+	dirFiltered, err := svc.ListSpeakersDirectory(ctx, ListSpeakersInput{Query: "产品"})
+	if err != nil || dirFiltered.Total != 1 || dirFiltered.Speakers[0].SpeakerID != "spk-alice" {
+		t.Fatalf("unexpected filtered speakers: (%+v, %v)", dirFiltered, err)
+	}
+	if _, err := svc.ListSpeakersDirectory(ctx, ListSpeakersInput{Offset: -1}); err == nil {
+		t.Fatal("expected validation error for negative offset")
+	}
+
+	rtOnline := false
+	svcWithRT, err := New(store, nil, WithRuntimeStatus(func() PipelineRuntimeStatus {
+		return PipelineRuntimeStatus{
+			ASRConfigured:    true,
+			ASRBackend:       "local_infer",
+			LocalInferActive: true,
+			LocalInferOnline: rtOnline,
+			LLMConfigured:    true,
+		}
+	}))
+	if err != nil {
+		t.Fatalf("service.New with runtime status: %v", err)
+	}
+
+	st, err := svcWithRT.GetPipelineStatus(ctx, GetPipelineStatusInput{RecentLimit: 5})
+	if err != nil {
+		t.Fatalf("GetPipelineStatus: %v", err)
+	}
+	if st.Healthy {
+		t.Fatalf("expected healthy=false when failed jobs > 0 and local_infer offline: %+v", st)
+	}
+	if st.Jobs.Queued != 1 || st.Jobs.Processing != 1 || st.Jobs.Failed != 2 || st.Jobs.Done != 1 {
+		t.Fatalf("unexpected job counts: %+v", st.Jobs)
+	}
+	if len(st.ActiveJobs) != 1 || st.ActiveJobs[0].Stage != "transcribing" {
+		t.Fatalf("unexpected active jobs: %+v", st.ActiveJobs)
+	}
+	if len(st.RecentFailed) != 2 {
+		t.Fatalf("unexpected recent failed jobs: %+v", st.RecentFailed)
+	}
+	for _, fj := range st.RecentFailed {
+		lower := strings.ToLower(fj.ErrorSummary)
+		if strings.Contains(lower, "sqlite") || strings.Contains(lower, "no such table") || strings.Contains(fj.ErrorSummary, "/var/lib/heard") || strings.Contains(fj.ErrorSummary, "/tmp/heard-secret") {
+			t.Fatalf("failed job error summary leaked internal details: %q", fj.ErrorSummary)
+		}
+	}
+	if st.Runtime == nil || !st.Runtime.LocalInferActive || st.Runtime.LocalInferOnline {
+		t.Fatalf("unexpected runtime status: %+v", st.Runtime)
+	}
+}
+
+func TestVoiceStatsTimezoneCalendarBoundariesAndDoneStatusFilter(t *testing.T) {
+	ctx := t.Context()
+	svc, store, _ := setupServiceTest(t)
+
+	// Fix "now" to 2026-12-19T17:00:00Z == 2026-12-20T01:00:00+08:00 (Sunday in Asia/Shanghai, Saturday in UTC).
+	svc.now = func() time.Time {
+		return time.Date(2026, 12, 19, 17, 0, 0, 0, time.UTC)
+	}
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, kind, source_type, source_app, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES
+			-- 2026-12-19 23:30..23:50 +08:00 (Dec 19 in Shanghai, Dec 19 in UTC)
+			('tz-prev-day', '上海前一天深夜', 'meeting', 'desktop_macos', 'feishu', '2026-12-19T15:30:00Z', '2026-12-19T15:50:00Z', 1200000, 'done', '2026-12-19T15:50:00Z', '2026-12-19T15:50:00Z'),
+			-- 2026-12-20 00:15..00:45 +08:00 (Dec 20 in Shanghai, Dec 19 in UTC)
+			('tz-today-sh', '上海当天凌晨', 'meeting', 'desktop_macos', 'feishu', '2026-12-19T16:15:00Z', '2026-12-19T16:45:00Z', 1800000, 'done', '2026-12-19T16:45:00Z', '2026-12-19T16:45:00Z'),
+			-- Queued & failed sessions on the same Shanghai day must be excluded from stats!
+			('tz-queued', '排队中会话', 'meeting', 'desktop_macos', 'feishu', '2026-12-19T16:20:00Z', '2026-12-19T16:50:00Z', 1800000, 'queued', '2026-12-19T16:50:00Z', '2026-12-19T16:50:00Z'),
+			('tz-failed', '失败会话', 'meeting', 'desktop_macos', 'feishu', '2026-12-19T16:25:00Z', '2026-12-19T16:55:00Z', 1800000, 'failed', '2026-12-19T16:55:00Z', '2026-12-19T16:55:00Z'),
+			-- Previous ISO week (2026-12-13 23:00 +08:00 = Sunday of previous week)
+			('tz-prev-week', '上周日深夜', 'meeting', 'desktop_macos', 'feishu', '2026-12-13T15:00:00Z', '2026-12-13T15:30:00Z', 1800000, 'done', '2026-12-13T15:30:00Z', '2026-12-13T15:30:00Z'),
+			-- Previous month (2026-11-30 23:30 +08:00)
+			('tz-prev-month', '上月末深夜', 'meeting', 'desktop_macos', 'feishu', '2026-11-30T15:30:00Z', '2026-11-30T15:50:00Z', 1200000, 'done', '2026-11-30T15:50:00Z', '2026-11-30T15:50:00Z')
+	`); err != nil {
+		t.Fatalf("seed tz sessions: %v", err)
+	}
+
+	// Asia/Shanghai calendar day 2026-12-20: only tz-today-sh (excludes tz-prev-day, tz-queued, tz-failed).
+	shDay, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{Period: "day", Timezone: "Asia/Shanghai"})
+	if err != nil {
+		t.Fatalf("GetVoiceStats Shanghai day: %v", err)
+	}
+	if shDay.From != "2026-12-20T00:00:00+08:00" || shDay.To != "2026-12-21T00:00:00+08:00" {
+		t.Fatalf("unexpected Shanghai day bounds: from=%s to=%s", shDay.From, shDay.To)
+	}
+	if shDay.SessionCount != 1 || shDay.TotalDurationMs != 1800000 {
+		t.Fatalf("Shanghai day stats = (count=%d dur=%d), want (1, 1800000)", shDay.SessionCount, shDay.TotalDurationMs)
+	}
+
+	// UTC calendar day 2026-12-19: includes BOTH tz-prev-day and tz-today-sh, still excludes queued/failed.
+	utcDay, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{Period: "day", Timezone: "UTC"})
+	if err != nil {
+		t.Fatalf("GetVoiceStats UTC day: %v", err)
+	}
+	if utcDay.From != "2026-12-19T00:00:00Z" || utcDay.To != "2026-12-20T00:00:00Z" {
+		t.Fatalf("unexpected UTC day bounds: from=%s to=%s", utcDay.From, utcDay.To)
+	}
+	if utcDay.SessionCount != 2 || utcDay.TotalDurationMs != 3000000 {
+		t.Fatalf("UTC day stats = (count=%d dur=%d), want (2, 3000000)", utcDay.SessionCount, utcDay.TotalDurationMs)
+	}
+
+	// Asia/Shanghai calendar week (Mon 2026-12-14 .. Mon 2026-12-21): includes tz-prev-day + tz-today-sh, excludes tz-prev-week.
+	shWeek, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{Period: "week", Timezone: "Asia/Shanghai"})
+	if err != nil {
+		t.Fatalf("GetVoiceStats Shanghai week: %v", err)
+	}
+	if shWeek.From != "2026-12-14T00:00:00+08:00" || shWeek.To != "2026-12-21T00:00:00+08:00" {
+		t.Fatalf("unexpected Shanghai week bounds: from=%s to=%s", shWeek.From, shWeek.To)
+	}
+	if shWeek.SessionCount != 2 {
+		t.Fatalf("Shanghai week count = %d, want 2", shWeek.SessionCount)
+	}
+
+	// Asia/Shanghai calendar month (2026-12-01 .. 2027-01-01): includes Dec 13, Dec 19, Dec 20 (3 done), excludes Nov 30.
+	shMonth, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{Period: "month", Timezone: "Asia/Shanghai"})
+	if err != nil {
+		t.Fatalf("GetVoiceStats Shanghai month: %v", err)
+	}
+	if shMonth.From != "2026-12-01T00:00:00+08:00" || shMonth.To != "2027-01-01T00:00:00+08:00" {
+		t.Fatalf("unexpected Shanghai month bounds: from=%s to=%s", shMonth.From, shMonth.To)
+	}
+	if shMonth.SessionCount != 3 {
+		t.Fatalf("Shanghai month count = %d, want 3", shMonth.SessionCount)
+	}
+
+	// Invalid IANA timezone returns ValidationError.
+	if _, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{Period: "day", Timezone: "Mars/Olympus_Mons"}); err == nil {
+		t.Fatal("expected error for invalid IANA timezone")
+	} else if _, ok := errors.AsType[*ValidationError](err); !ok {
+		t.Fatalf("expected ValidationError for invalid timezone, got %T: %v", err, err)
+	}
+}
+
+func TestProposeAndApproveUpdateKindAndUpdateTags(t *testing.T) {
+	ctx := t.Context()
+	svc, store, _ := setupServiceTest(t)
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, tags_json, created_at, updated_at)
+		VALUES ('s-kt', '误判噪声会议', 'media_or_noise', 'offline_bean', '2026-12-12T09:00:00Z', '2026-12-12T09:30:00Z', 1800000, 'done', '["旧标签"]', '2026-12-12T09:30:00Z', '2026-12-12T09:30:00Z')
+	`); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	// Invalid kind rejected.
+	if _, err := svc.ProposeEdit(ctx, ProposeEditInput{
+		SessionID: "s-kt",
+		EditType:  "update_kind",
+		Payload:   map[string]any{"kind": "podcast"},
+		Reason:    "invalid",
+	}); err == nil {
+		t.Fatal("expected invalid kind error")
+	}
+	// Unknown field in update_kind rejected.
+	if _, err := svc.ProposeEdit(ctx, ProposeEditInput{
+		SessionID: "s-kt",
+		EditType:  "update_kind",
+		Payload:   map[string]any{"kind": "meeting", "extra": true},
+		Reason:    "extra field",
+	}); err == nil {
+		t.Fatal("expected unknown field error in update_kind")
+	}
+
+	// Rescue media_or_noise -> meeting.
+	kindDraft, err := svc.ProposeEdit(ctx, ProposeEditInput{
+		SessionID: "s-kt",
+		EditType:  "update_kind",
+		Payload:   map[string]any{"kind": " Meeting "},
+		Reason:    "这是线下产品评审，不是播客",
+	})
+	if err != nil {
+		t.Fatalf("ProposeEdit update_kind: %v", err)
+	}
+	if !strings.Contains(kindDraft.DiffPreview, "media_or_noise -> meeting") {
+		t.Fatalf("unexpected kind diff preview: %q", kindDraft.DiffPreview)
+	}
+	// Duplicate pending kind draft rejected.
+	if _, err := svc.ProposeEdit(ctx, ProposeEditInput{
+		SessionID: "s-kt",
+		EditType:  "update_kind",
+		Payload:   map[string]any{"kind": "meeting"},
+		Reason:    "dup",
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict for duplicate kind draft, got %v", err)
+	}
+
+	if _, err := svc.ApproveDraft(ctx, kindDraft.DraftID); err != nil {
+		t.Fatalf("ApproveDraft update_kind: %v", err)
+	}
+	ov, err := svc.GetSessionOverview(ctx, "s-kt")
+	if err != nil || ov.Kind != db.SessionKindMeeting {
+		t.Fatalf("overview after update_kind = (%+v, %v), want kind=meeting", ov, err)
+	}
+
+	// Invalid tags rejected (blank element, non-array).
+	if _, err := svc.ProposeEdit(ctx, ProposeEditInput{
+		SessionID: "s-kt",
+		EditType:  "update_tags",
+		Payload:   map[string]any{"tags": []string{"  "}},
+		Reason:    "blank tag",
+	}); err == nil {
+		t.Fatal("expected error for blank tag element")
+	}
+
+	// Valid tags draft trims & deduplicates.
+	tagsDraft, err := svc.ProposeEdit(ctx, ProposeEditInput{
+		SessionID: "s-kt",
+		EditType:  "update_tags",
+		Payload:   map[string]any{"tags": []string{" 报价 ", "产品评审", "报价"}},
+		Reason:    "补齐主题标签",
+	})
+	if err != nil {
+		t.Fatalf("ProposeEdit update_tags: %v", err)
+	}
+	// Duplicate normalized tags draft rejected.
+	if _, err := svc.ProposeEdit(ctx, ProposeEditInput{
+		SessionID: "s-kt",
+		EditType:  "update_tags",
+		Payload:   map[string]any{"tags": []string{"报价", "产品评审"}},
+		Reason:    "dup tags",
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict for duplicate tags draft, got %v", err)
+	}
+	if _, err := svc.ApproveDraft(ctx, tagsDraft.DraftID); err != nil {
+		t.Fatalf("ApproveDraft update_tags: %v", err)
+	}
+	ov2, err := svc.GetSessionOverview(ctx, "s-kt")
+	if err != nil || len(ov2.Tags) != 2 || ov2.Tags[0] != "报价" || ov2.Tags[1] != "产品评审" {
+		t.Fatalf("overview after update_tags = (%+v, %v)", ov2, err)
+	}
+
+	// Empty array clears tags cleanly.
+	clearDraft, err := svc.ProposeEdit(ctx, ProposeEditInput{
+		SessionID: "s-kt",
+		EditType:  "update_tags",
+		Payload:   map[string]any{"tags": []string{}},
+		Reason:    "清空标签",
+	})
+	if err != nil {
+		t.Fatalf("ProposeEdit clear tags: %v", err)
+	}
+	if _, err := svc.ApproveDraft(ctx, clearDraft.DraftID); err != nil {
+		t.Fatalf("ApproveDraft clear tags: %v", err)
+	}
+	ov3, err := svc.GetSessionOverview(ctx, "s-kt")
+	if err != nil || len(ov3.Tags) != 0 {
+		t.Fatalf("overview after clearing tags = (%+v, %v)", ov3, err)
+	}
+}

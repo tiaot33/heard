@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"math"
@@ -317,22 +318,22 @@ func compileFilter(q Query) (compiledFilter, error) {
 	return f, nil
 }
 
-func (s *Searcher) searchLexical(ctx context.Context, qr queryRower, rawQuery string, f compiledFilter, limit int) ([]Hit, error) {
-	tokens := strings.Fields(rawQuery)
-	if len(tokens) == 0 {
-		return nil, nil
-	}
-
-	var (
-		ftsTokens  []string
-		likeTokens []string
-	)
+func splitLexicalTokens(rawQuery string) (tokens, ftsTokens, likeTokens []string) {
+	tokens = strings.Fields(rawQuery)
 	for _, tok := range tokens {
 		if utf8.RuneCountInString(tok) >= 3 {
 			ftsTokens = append(ftsTokens, quoteFTS5Literal(tok))
 		} else {
 			likeTokens = append(likeTokens, tok)
 		}
+	}
+	return tokens, ftsTokens, likeTokens
+}
+
+func (s *Searcher) searchLexical(ctx context.Context, qr queryRower, rawQuery string, f compiledFilter, limit int) ([]Hit, error) {
+	tokens, ftsTokens, likeTokens := splitLexicalTokens(rawQuery)
+	if len(tokens) == 0 {
+		return nil, nil
 	}
 
 	var (
@@ -374,7 +375,8 @@ func (s *Searcher) searchLexical(ctx context.Context, qr queryRower, rawQuery st
 		args = append(args, "%"+escapeLikePattern(tok)+"%")
 	}
 
-	appendSessionAndSpeakerWhere(&sqlBuf, &args, f)
+	appendSessionWhere(&sqlBuf, &args, f)
+	appendSegmentSpeakerWhere(&sqlBuf, &args, f)
 
 	if useFTS {
 		sqlBuf.WriteString(` ORDER BY bm25(transcript_segments_fts) ASC, s.started_at DESC, ts.start_ms ASC LIMIT ?`)
@@ -390,6 +392,7 @@ func (s *Searcher) searchLexical(ctx context.Context, qr queryRower, rawQuery st
 	defer rows.Close()
 
 	var hits []Hit
+	seenSessions := make(map[string]struct{})
 	for rows.Next() {
 		var (
 			h           Hit
@@ -408,29 +411,159 @@ func (s *Searcher) searchLexical(ctx context.Context, qr queryRower, rawQuery st
 		h.Speaker = cmp.Or(displayName, h.SpeakerLabel)
 		h.MatchType = "fts"
 		hits = append(hits, h)
+		seenSessions[h.SessionID] = struct{}{}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate lexical search hits: %w", err)
 	}
+
+	metaHits, err := s.searchSessionMetadataLexical(ctx, qr, tokens, ftsTokens, likeTokens, f, limit+len(seenSessions))
+	if err != nil {
+		return nil, err
+	}
+	for _, mh := range metaHits {
+		if _, exists := seenSessions[mh.SessionID]; exists {
+			continue
+		}
+		seenSessions[mh.SessionID] = struct{}{}
+		hits = append(hits, mh)
+		if len(hits) >= limit {
+			break
+		}
+	}
 	return hits, nil
 }
 
-func (s *Searcher) searchLexicalDistinctSessions(ctx context.Context, qr queryRower, rawQuery string, f compiledFilter, excludeNoise bool) ([]string, error) {
-	tokens := strings.Fields(rawQuery)
-	if len(tokens) == 0 {
+func (s *Searcher) searchSessionMetadataLexical(
+	ctx context.Context,
+	qr queryRower,
+	tokens, ftsTokens, likeTokens []string,
+	f compiledFilter,
+	limit int,
+) ([]Hit, error) {
+	if limit <= 0 {
 		return nil, nil
 	}
-
 	var (
-		ftsTokens  []string
-		likeTokens []string
+		sqlBuf strings.Builder
+		args   []any
 	)
-	for _, tok := range tokens {
-		if utf8.RuneCountInString(tok) >= 3 {
-			ftsTokens = append(ftsTokens, quoteFTS5Literal(tok))
-		} else {
-			likeTokens = append(likeTokens, tok)
+	useFTS := len(ftsTokens) > 0
+	if useFTS {
+		sqlBuf.WriteString(`
+			SELECT
+				s.id, s.title, s.kind, s.duplicate_of_session_id, s.started_at, s.source_type, s.source_app,
+				s.summary, s.key_conclusions_json
+			FROM sessions_fts
+			JOIN sessions s ON s.rowid = sessions_fts.rowid
+			WHERE sessions_fts MATCH ?
+		`)
+		args = append(args, strings.Join(ftsTokens, " "))
+	} else {
+		sqlBuf.WriteString(`
+			SELECT
+				s.id, s.title, s.kind, s.duplicate_of_session_id, s.started_at, s.source_type, s.source_app,
+				s.summary, s.key_conclusions_json
+			FROM sessions s
+			WHERE 1 = 1
+		`)
+	}
+
+	for _, tok := range likeTokens {
+		pat := "%" + escapeLikePattern(tok) + "%"
+		sqlBuf.WriteString(` AND (s.title LIKE ? ESCAPE '\' OR s.summary LIKE ? ESCAPE '\' OR s.key_conclusions_json LIKE ? ESCAPE '\')`)
+		args = append(args, pat, pat, pat)
+	}
+
+	appendSessionWhere(&sqlBuf, &args, f)
+	appendSessionSpeakerWhere(&sqlBuf, &args, f)
+
+	if useFTS {
+		sqlBuf.WriteString(` ORDER BY bm25(sessions_fts) ASC, s.started_at DESC, s.id ASC LIMIT ?`)
+	} else {
+		sqlBuf.WriteString(` ORDER BY s.started_at DESC, s.id ASC LIMIT ?`)
+	}
+	args = append(args, limit)
+
+	rows, err := qr.QueryContext(ctx, sqlBuf.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("session metadata lexical search query: %w", err)
+	}
+	defer rows.Close()
+
+	var hits []Hit
+	for rows.Next() {
+		var (
+			h                  Hit
+			summary            string
+			keyConclusionsJSON string
+		)
+		if err := rows.Scan(
+			&h.SessionID, &h.Title, &h.Kind, &h.DuplicateOfSessionID, &h.StartedAt, &h.SourceType, &h.SourceApp,
+			&summary, &keyConclusionsJSON,
+		); err != nil {
+			return nil, fmt.Errorf("scan session metadata lexical hit: %w", err)
 		}
+		h.StartAt = db.ComputeWallClockRFC3339(h.StartedAt, 0)
+		h.EndAt = h.StartAt
+		h.Snippet = buildSessionMetadataSnippet(h.Title, summary, keyConclusionsJSON, tokens)
+		h.MatchType = "fts"
+		hits = append(hits, h)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate session metadata lexical hits: %w", err)
+	}
+	return hits, nil
+}
+
+func buildSessionMetadataSnippet(title, summary, keyConclusionsJSON string, tokens []string) string {
+	title = strings.TrimSpace(title)
+	summary = strings.TrimSpace(summary)
+
+	containsAnyToken := func(text string) bool {
+		if text == "" {
+			return false
+		}
+		lower := strings.ToLower(text)
+		for _, tok := range tokens {
+			if tok != "" && strings.Contains(lower, strings.ToLower(tok)) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if summary != "" && containsAnyToken(summary) {
+		return summary
+	}
+	if rawKC := strings.TrimSpace(keyConclusionsJSON); rawKC != "" && rawKC != "[]" {
+		var conclusions []string
+		if err := json.Unmarshal([]byte(rawKC), &conclusions); err == nil {
+			var matched []string
+			for _, item := range conclusions {
+				trimmed := strings.TrimSpace(item)
+				if trimmed != "" && containsAnyToken(trimmed) {
+					matched = append(matched, trimmed)
+				}
+			}
+			if len(matched) > 0 {
+				return strings.Join(matched, "; ")
+			}
+		}
+	}
+	if title != "" && containsAnyToken(title) {
+		if summary != "" {
+			return title + " — " + summary
+		}
+		return title
+	}
+	return cmp.Or(summary, title, strings.TrimSpace(keyConclusionsJSON))
+}
+
+func (s *Searcher) searchLexicalDistinctSessions(ctx context.Context, qr queryRower, rawQuery string, f compiledFilter, excludeNoise bool) ([]string, error) {
+	tokens, ftsTokens, likeTokens := splitLexicalTokens(rawQuery)
+	if len(tokens) == 0 {
+		return nil, nil
 	}
 
 	var (
@@ -464,7 +597,8 @@ func (s *Searcher) searchLexicalDistinctSessions(ctx context.Context, qr queryRo
 		args = append(args, "%"+escapeLikePattern(tok)+"%")
 	}
 
-	appendSessionAndSpeakerWhere(&sqlBuf, &args, f)
+	appendSessionWhere(&sqlBuf, &args, f)
+	appendSegmentSpeakerWhere(&sqlBuf, &args, f)
 	if excludeNoise {
 		sqlBuf.WriteString(` AND s.kind != ?`)
 		args = append(args, db.SessionKindMediaOrNoise)
@@ -476,16 +610,71 @@ func (s *Searcher) searchLexicalDistinctSessions(ctx context.Context, qr queryRo
 	}
 	defer rows.Close()
 
+	seen := make(map[string]struct{})
 	var ids []string
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
 			return nil, fmt.Errorf("scan lexical distinct session: %w", err)
 		}
-		ids = append(ids, id)
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate lexical distinct sessions: %w", err)
+	}
+
+	var (
+		metaBuf  strings.Builder
+		metaArgs []any
+	)
+	if len(ftsTokens) > 0 {
+		metaBuf.WriteString(`
+			SELECT DISTINCT s.id
+			FROM sessions_fts
+			JOIN sessions s ON s.rowid = sessions_fts.rowid
+			WHERE sessions_fts MATCH ?
+		`)
+		metaArgs = append(metaArgs, strings.Join(ftsTokens, " "))
+	} else {
+		metaBuf.WriteString(`
+			SELECT DISTINCT s.id
+			FROM sessions s
+			WHERE 1 = 1
+		`)
+	}
+	for _, tok := range likeTokens {
+		pat := "%" + escapeLikePattern(tok) + "%"
+		metaBuf.WriteString(` AND (s.title LIKE ? ESCAPE '\' OR s.summary LIKE ? ESCAPE '\' OR s.key_conclusions_json LIKE ? ESCAPE '\')`)
+		metaArgs = append(metaArgs, pat, pat, pat)
+	}
+	appendSessionWhere(&metaBuf, &metaArgs, f)
+	appendSessionSpeakerWhere(&metaBuf, &metaArgs, f)
+	if excludeNoise {
+		metaBuf.WriteString(` AND s.kind != ?`)
+		metaArgs = append(metaArgs, db.SessionKindMediaOrNoise)
+	}
+
+	metaRows, err := qr.QueryContext(ctx, metaBuf.String(), metaArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("session metadata lexical distinct sessions query: %w", err)
+	}
+	defer metaRows.Close()
+
+	for metaRows.Next() {
+		var id string
+		if err := metaRows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan session metadata lexical distinct session: %w", err)
+		}
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+	}
+	if err := metaRows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate session metadata lexical distinct sessions: %w", err)
 	}
 	return ids, nil
 }
@@ -931,7 +1120,7 @@ func filterChunkLinesBySpeaker(snippet string, cs *cachedSession, matchedLabels 
 	return snippet
 }
 
-func appendSessionAndSpeakerWhere(sqlBuf *strings.Builder, args *[]any, f compiledFilter) {
+func appendSessionWhere(sqlBuf *strings.Builder, args *[]any, f compiledFilter) {
 	startSub := db.SQLSubsecExpr("s.started_at")
 	endSub := db.SQLSubsecExpr("s.ended_at")
 	if f.halfOpen {
@@ -973,15 +1162,33 @@ func appendSessionAndSpeakerWhere(sqlBuf *strings.Builder, args *[]any, f compil
 	} else if !f.includeDuplicates {
 		sqlBuf.WriteString(` AND s.duplicate_of_session_id = ''`)
 	}
-	if f.speaker != "" {
-		switch f.speaker {
-		case stats.SelfSpeakerLabel, stats.SelfDisplayName:
-			sqlBuf.WriteString(` AND (ts.speaker_label = ? OR EXISTS(SELECT 1 FROM speakers spk WHERE spk.id = ss.speaker_id AND spk.is_self = 1))`)
-			*args = append(*args, stats.SelfSpeakerLabel)
-		default:
-			sqlBuf.WriteString(` AND (ts.speaker_label = ? OR ss.display_name = ?)`)
-			*args = append(*args, f.speaker, f.speaker)
-		}
+}
+
+func appendSegmentSpeakerWhere(sqlBuf *strings.Builder, args *[]any, f compiledFilter) {
+	if f.speaker == "" {
+		return
+	}
+	switch f.speaker {
+	case stats.SelfSpeakerLabel, stats.SelfDisplayName:
+		sqlBuf.WriteString(` AND (ts.speaker_label = ? OR EXISTS(SELECT 1 FROM speakers spk WHERE spk.id = ss.speaker_id AND spk.is_self = 1))`)
+		*args = append(*args, stats.SelfSpeakerLabel)
+	default:
+		sqlBuf.WriteString(` AND (ts.speaker_label = ? OR ss.display_name = ?)`)
+		*args = append(*args, f.speaker, f.speaker)
+	}
+}
+
+func appendSessionSpeakerWhere(sqlBuf *strings.Builder, args *[]any, f compiledFilter) {
+	if f.speaker == "" {
+		return
+	}
+	switch f.speaker {
+	case stats.SelfSpeakerLabel, stats.SelfDisplayName:
+		sqlBuf.WriteString(` AND (EXISTS(SELECT 1 FROM session_speakers ss LEFT JOIN speakers spk ON spk.id = ss.speaker_id WHERE ss.session_id = s.id AND (ss.speaker_label = ? OR spk.is_self = 1)) OR EXISTS(SELECT 1 FROM transcript_segments ts WHERE ts.session_id = s.id AND ts.speaker_label = ?))`)
+		*args = append(*args, stats.SelfSpeakerLabel, stats.SelfSpeakerLabel)
+	default:
+		sqlBuf.WriteString(` AND (EXISTS(SELECT 1 FROM session_speakers ss WHERE ss.session_id = s.id AND (ss.speaker_label = ? OR ss.display_name = ?)) OR EXISTS(SELECT 1 FROM transcript_segments ts WHERE ts.session_id = s.id AND ts.speaker_label = ?))`)
+		*args = append(*args, f.speaker, f.speaker, f.speaker)
 	}
 }
 
@@ -1014,7 +1221,7 @@ func fuseHits(ftsHits, semHits []Hit, limit int) []Hit {
 
 		merged := false
 		for i := range fused {
-			if fused[i].SessionID == sh.SessionID && rangesOverlap(fused[i].StartMs, fused[i].EndMs, sh.StartMs, sh.EndMs) {
+			if fused[i].SessionID == sh.SessionID && ((fused[i].MatchType == "fts" && fused[i].SegmentSeq == nil) || rangesOverlap(fused[i].StartMs, fused[i].EndMs, sh.StartMs, sh.EndMs)) {
 				if fused[i].MatchType == "fts" {
 					fused[i].Score += semContribution
 					fused[i].MatchType = "hybrid"

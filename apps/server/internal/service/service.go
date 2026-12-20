@@ -26,6 +26,10 @@ import (
 const (
 	DefaultSessionsLimit       = 20
 	MaxSessionsLimit           = 100
+	DefaultSpeakersLimit       = 50
+	MaxSpeakersLimit           = 200
+	DefaultPipelineRecentLimit = 10
+	MaxPipelineRecentLimit     = 50
 	DefaultDraftsLimit         = 20
 	MaxDraftsLimit             = 100
 	DefaultTranscriptPageRunes = 350
@@ -35,6 +39,7 @@ const (
 	maxTopTags                 = 20
 	maxInlinePendingDrafts     = 20
 	maxInlinePendingDraftRunes = 240
+	maxPipelineErrorRunes      = 200
 )
 
 var (
@@ -55,11 +60,18 @@ func validationErrorf(format string, args ...any) error {
 }
 
 type Service struct {
-	store      *db.Store
-	searcher   *search.Searcher
-	vp         VoiceprintConfig
-	defaultLoc *time.Location
-	now        func() time.Time
+	store           *db.Store
+	searcher        *search.Searcher
+	vp              VoiceprintConfig
+	defaultLoc      *time.Location
+	runtimeStatusFn func() PipelineRuntimeStatus
+	now             func() time.Time
+}
+
+func WithRuntimeStatus(fn func() PipelineRuntimeStatus) Option {
+	return func(s *Service) {
+		s.runtimeStatusFn = fn
+	}
 }
 
 func New(store *db.Store, embedder provider.EmbeddingProvider, opts ...Option) (*Service, error) {
@@ -1270,7 +1282,7 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 }
 
 type GetVoiceStatsInput struct {
-	Period            string `json:"period" jsonschema:"Aggregation period: day, week, month, or custom"`
+	Period            string `json:"period" jsonschema:"Aggregation period: day, week, month, or custom (day/week/month use calendar boundaries in the resolved timezone)"`
 	Timezone          string `json:"timezone,omitempty" jsonschema:"Optional IANA timezone (e.g. Asia/Shanghai) or ±HH:MM offset (defaults to server timezone)"`
 	From              string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp (required for custom period)"`
 	To                string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp (defaults to current time)"`
@@ -1307,65 +1319,121 @@ type VoiceStatsOutput struct {
 	TopTags              []TagCount                 `json:"top_tags"`
 }
 
+func calendarPeriodBounds(refLocal time.Time, period string, loc *time.Location) (time.Time, time.Time) {
+	y, m, d := refLocal.Date()
+	switch period {
+	case "day":
+		start := startOfLocalDay(y, m, d, loc)
+		next := time.Date(y, m, d, 0, 0, 0, 0, time.UTC).AddDate(0, 0, 1)
+		end := startOfLocalDay(next.Year(), next.Month(), next.Day(), loc)
+		return start, end
+	case "week":
+		// ISO calendar week: Monday 00:00:00 through next Monday 00:00:00 in loc.
+		daysSinceMonday := (int(refLocal.Weekday()) + 6) % 7
+		weekStart := time.Date(y, m, d, 0, 0, 0, 0, time.UTC).AddDate(0, 0, -daysSinceMonday)
+		start := startOfLocalDay(weekStart.Year(), weekStart.Month(), weekStart.Day(), loc)
+		nextWeek := weekStart.AddDate(0, 0, 7)
+		end := startOfLocalDay(nextWeek.Year(), nextWeek.Month(), nextWeek.Day(), loc)
+		return start, end
+	case "month":
+		start := startOfLocalDay(y, m, 1, loc)
+		nextMonth := time.Date(y, m, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 1, 0)
+		end := startOfLocalDay(nextMonth.Year(), nextMonth.Month(), 1, loc)
+		return start, end
+	default:
+		return refLocal, refLocal
+	}
+}
+
+func addCalendarPeriod(fromLocal time.Time, period string) time.Time {
+	switch period {
+	case "day":
+		return fromLocal.AddDate(0, 0, 1)
+	case "week":
+		return fromLocal.AddDate(0, 0, 7)
+	case "month":
+		return fromLocal.AddDate(0, 1, 0)
+	default:
+		return fromLocal
+	}
+}
+
 func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (VoiceStatsOutput, error) {
 	period := strings.ToLower(strings.TrimSpace(in.Period))
 	if period == "" {
 		return VoiceStatsOutput{}, validationErrorf("period is required (day, week, month, or custom)")
 	}
 
-	now := s.now().UTC()
-	var (
-		fromTime time.Time
-		toTime   time.Time
-		err      error
-	)
-
-	var window time.Duration
-	switch period {
-	case "day":
-		window = 24 * time.Hour
-	case "week":
-		window = 7 * 24 * time.Hour
-	case "month":
-		window = 30 * 24 * time.Hour
-	case "custom":
-	default:
-		return VoiceStatsOutput{}, validationErrorf("invalid period %q (expected day, week, month, or custom)", in.Period)
-	}
-
-	hasFrom := strings.TrimSpace(in.From) != ""
-	hasTo := strings.TrimSpace(in.To) != ""
-
-	if hasTo {
-		toTime, err = parseTimestampArg("to", in.To)
-		if err != nil {
-			return VoiceStatsOutput{}, err
-		}
-	} else {
-		toTime = now
-	}
-
-	if hasFrom {
-		fromTime, err = parseTimestampArg("from", in.From)
-		if err != nil {
-			return VoiceStatsOutput{}, err
-		}
-		if !hasTo && period != "custom" {
-			toTime = fromTime.Add(window)
-		}
-	} else {
-		if period == "custom" {
-			return VoiceStatsOutput{}, validationErrorf("from is required when period is custom")
-		}
-		fromTime = toTime.Add(-window)
-	}
-
 	loc := s.defaultLocation()
 	if strings.TrimSpace(in.Timezone) != "" {
+		var err error
 		loc, err = parseTimezoneLocation(in.Timezone)
 		if err != nil {
 			return VoiceStatsOutput{}, err
 		}
+	}
+
+	now := s.now().UTC()
+	var (
+		fromTime time.Time
+		toTime   time.Time
+		halfOpen bool
+		err      error
+	)
+
+	hasFrom := strings.TrimSpace(in.From) != ""
+	hasTo := strings.TrimSpace(in.To) != ""
+
+	switch period {
+	case "day", "week", "month":
+		switch {
+		case !hasFrom && !hasTo:
+			fromLocal, toLocal := calendarPeriodBounds(now.In(loc), period, loc)
+			fromTime = fromLocal.UTC()
+			toTime = toLocal.UTC()
+			halfOpen = true
+		case hasFrom && hasTo:
+			fromTime, err = parseTimestampArg("from", in.From)
+			if err != nil {
+				return VoiceStatsOutput{}, err
+			}
+			toTime, err = parseTimestampArg("to", in.To)
+			if err != nil {
+				return VoiceStatsOutput{}, err
+			}
+		case hasFrom && !hasTo:
+			fromTime, err = parseTimestampArg("from", in.From)
+			if err != nil {
+				return VoiceStatsOutput{}, err
+			}
+			toTime = addCalendarPeriod(fromTime.In(loc), period).UTC()
+			halfOpen = true
+		default:
+			toTime, err = parseTimestampArg("to", in.To)
+			if err != nil {
+				return VoiceStatsOutput{}, err
+			}
+			fromLocal, _ := calendarPeriodBounds(toTime.In(loc), period, loc)
+			fromTime = fromLocal.UTC()
+		}
+	case "custom":
+		if !hasFrom {
+			return VoiceStatsOutput{}, validationErrorf("from is required when period is custom")
+		}
+		fromTime, err = parseTimestampArg("from", in.From)
+		if err != nil {
+			return VoiceStatsOutput{}, err
+		}
+		if hasTo {
+			toTime, err = parseTimestampArg("to", in.To)
+			if err != nil {
+				return VoiceStatsOutput{}, err
+			}
+		} else {
+			toTime = now
+		}
+	default:
+		return VoiceStatsOutput{}, validationErrorf("invalid period %q (expected day, week, month, or custom)", in.Period)
 	}
 
 	if fromTime.After(toTime) {
@@ -1381,12 +1449,29 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	fromSec, fromFrac := db.SplitTimestampSecFrac(fromTime)
+	toSec, toFrac := db.SplitTimestampSecFrac(toTime)
+
+	buildTimeWhere := func(prefix string) (string, []any) {
+		startCol := prefix + "started_at"
+		endCol := prefix + "ended_at"
+		startSub := db.SQLSubsecExpr(startCol)
+		endSub := db.SQLSubsecExpr(endCol)
+		if halfOpen {
+			clause := `((unixepoch(` + endCol + `), ` + endSub + `) > (?, ?) OR ((unixepoch(` + endCol + `), ` + endSub + `) = (unixepoch(` + startCol + `), ` + startSub + `) AND (unixepoch(` + startCol + `), ` + startSub + `) >= (?, ?)))` +
+				` AND (unixepoch(` + startCol + `), ` + startSub + `) < (?, ?)`
+			return clause, []any{fromSec, fromFrac, fromSec, fromFrac, toSec, toFrac}
+		}
+		clause := `(unixepoch(` + endCol + `), ` + endSub + `) >= (?, ?) AND (unixepoch(` + startCol + `), ` + startSub + `) <= (?, ?)`
+		return clause, []any{fromSec, fromFrac, toSec, toFrac}
+	}
+
+	sessTimeClause, sessTimeArgs := buildTimeWhere("")
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, kind, source_type, source_app, duration_ms, tags_json, duplicate_of_session_id
 		FROM sessions
-		WHERE unixepoch(ended_at, 'subsec') >= unixepoch(?, 'subsec')
-		  AND unixepoch(started_at, 'subsec') <= unixepoch(?, 'subsec')
-	`, db.FormatTimestamp(fromTime), db.FormatTimestamp(toTime))
+		WHERE status = 'done'
+		  AND `+sessTimeClause, sessTimeArgs...)
 	if err != nil {
 		return VoiceStatsOutput{}, fmt.Errorf("query sessions for voice stats: %w", err)
 	}
@@ -1462,15 +1547,14 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 		totalTurns   int
 	)
 	if len(sessionIDs) > 0 {
+		spTimeClause, spArgs := buildTimeWhere("s.")
 		spQuery := `
 			SELECT sp.speaker_label, COALESCE(spk.is_self, 0), sp.talk_duration_ms, sp.turn_count
 			FROM session_speakers sp
 			JOIN sessions s ON s.id = sp.session_id
 			LEFT JOIN speakers spk ON spk.id = sp.speaker_id
-			WHERE unixepoch(s.ended_at, 'subsec') >= unixepoch(?, 'subsec')
-			  AND unixepoch(s.started_at, 'subsec') <= unixepoch(?, 'subsec')
-		`
-		spArgs := []any{db.FormatTimestamp(fromTime), db.FormatTimestamp(toTime)}
+			WHERE s.status = 'done'
+			  AND ` + spTimeClause
 		if !in.IncludeNoise {
 			spQuery += ` AND s.kind != ?`
 			spArgs = append(spArgs, db.SessionKindMediaOrNoise)
@@ -1598,9 +1682,269 @@ func (s *Service) GetJobStatus(ctx context.Context, jobID string) (JobStatusOutp
 	}, nil
 }
 
+type ListSpeakersInput struct {
+	Query  string `json:"query,omitempty" jsonschema:"Optional case-insensitive substring filter on speaker display_name or notes"`
+	Limit  int    `json:"limit,omitzero" jsonschema:"Maximum speakers to return (default 50, max 200)"`
+	Offset int    `json:"offset,omitzero" jsonschema:"Optional 0-based pagination offset"`
+}
+
+type ListSpeakersOutput struct {
+	Speakers []SpeakerDirectoryItem `json:"speakers"`
+	Total    int                    `json:"total"`
+	HasMore  bool                   `json:"has_more"`
+}
+
+func (s *Service) ListSpeakersDirectory(ctx context.Context, in ListSpeakersInput) (ListSpeakersOutput, error) {
+	if in.Offset < 0 {
+		return ListSpeakersOutput{}, validationErrorf("offset must be >= 0")
+	}
+	limit := in.Limit
+	if limit <= 0 {
+		limit = DefaultSpeakersLimit
+	}
+	if limit > MaxSpeakersLimit {
+		limit = MaxSpeakersLimit
+	}
+
+	all, err := s.ListSpeakers(ctx)
+	if err != nil {
+		return ListSpeakersOutput{}, err
+	}
+
+	q := strings.ToLower(strings.TrimSpace(in.Query))
+	filtered := all
+	if q != "" {
+		filtered = make([]SpeakerDirectoryItem, 0, len(all))
+		for _, sp := range all {
+			if strings.Contains(strings.ToLower(sp.DisplayName), q) || strings.Contains(strings.ToLower(sp.Notes), q) {
+				filtered = append(filtered, sp)
+			}
+		}
+	}
+
+	total := len(filtered)
+	start := min(in.Offset, total)
+	end := min(start+limit, total)
+	page := filtered[start:end]
+	if page == nil {
+		page = []SpeakerDirectoryItem{}
+	}
+	return ListSpeakersOutput{
+		Speakers: page,
+		Total:    total,
+		HasMore:  end < total,
+	}, nil
+}
+
+type PipelineRuntimeStatus struct {
+	ASRConfigured       bool   `json:"asr_configured"`
+	ASRBackend          string `json:"asr_backend,omitempty"`
+	LocalInferActive    bool   `json:"local_infer_active,omitzero"`
+	LocalInferOnline    bool   `json:"local_infer_online,omitzero"`
+	LLMConfigured       bool   `json:"llm_configured"`
+	CorrectionEnabled   bool   `json:"correction_enabled"`
+	EmbeddingConfigured bool   `json:"embedding_configured"`
+	VoiceprintEnabled   bool   `json:"voiceprint_enabled"`
+}
+
+type PipelineJobCounts struct {
+	Queued     int `json:"queued"`
+	Processing int `json:"processing"`
+	Failed     int `json:"failed"`
+	Done       int `json:"done"`
+}
+
+type PipelineActiveJob struct {
+	JobID          string `json:"job_id"`
+	SessionID      string `json:"session_id,omitempty"`
+	RawRecordingID string `json:"raw_recording_id,omitempty"`
+	JobType        string `json:"job_type"`
+	Stage          string `json:"stage"`
+	Attempts       int    `json:"attempts"`
+	MaxAttempts    int    `json:"max_attempts"`
+	UpdatedAt      string `json:"updated_at"`
+}
+
+type PipelineFailedJob struct {
+	JobID          string `json:"job_id"`
+	SessionID      string `json:"session_id,omitempty"`
+	RawRecordingID string `json:"raw_recording_id,omitempty"`
+	JobType        string `json:"job_type"`
+	Stage          string `json:"stage"`
+	Attempts       int    `json:"attempts"`
+	MaxAttempts    int    `json:"max_attempts"`
+	ErrorSummary   string `json:"error_summary"`
+	UpdatedAt      string `json:"updated_at"`
+}
+
+type GetPipelineStatusInput struct {
+	RecentLimit int `json:"recent_limit,omitzero" jsonschema:"Maximum active and recent failed jobs to return (default 10, max 50)"`
+}
+
+type PipelineStatusOutput struct {
+	Healthy      bool                   `json:"healthy"`
+	Jobs         PipelineJobCounts      `json:"jobs"`
+	ActiveJobs   []PipelineActiveJob    `json:"active_jobs"`
+	RecentFailed []PipelineFailedJob    `json:"recent_failed"`
+	Runtime      *PipelineRuntimeStatus `json:"runtime,omitempty"`
+}
+
+func (s *Service) GetPipelineStatus(ctx context.Context, in GetPipelineStatusInput) (PipelineStatusOutput, error) {
+	if in.RecentLimit < 0 {
+		return PipelineStatusOutput{}, validationErrorf("recent_limit must be >= 0")
+	}
+	recentLimit := in.RecentLimit
+	if recentLimit == 0 {
+		recentLimit = DefaultPipelineRecentLimit
+	}
+	if recentLimit > MaxPipelineRecentLimit {
+		recentLimit = MaxPipelineRecentLimit
+	}
+
+	tx, err := s.store.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return PipelineStatusOutput{}, fmt.Errorf("begin pipeline status read tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var counts PipelineJobCounts
+	countRows, err := tx.QueryContext(ctx, `SELECT status, COUNT(*) FROM jobs GROUP BY status`)
+	if err != nil {
+		return PipelineStatusOutput{}, fmt.Errorf("count pipeline jobs: %w", err)
+	}
+	for countRows.Next() {
+		var (
+			status string
+			n      int
+		)
+		if err := countRows.Scan(&status, &n); err != nil {
+			_ = countRows.Close()
+			return PipelineStatusOutput{}, fmt.Errorf("scan pipeline job count: %w", err)
+		}
+		switch status {
+		case "queued":
+			counts.Queued = n
+		case "processing":
+			counts.Processing = n
+		case "failed":
+			counts.Failed = n
+		case "done":
+			counts.Done = n
+		}
+	}
+	if err := countRows.Err(); err != nil {
+		_ = countRows.Close()
+		return PipelineStatusOutput{}, fmt.Errorf("iterate pipeline job counts: %w", err)
+	}
+	if err := countRows.Close(); err != nil {
+		return PipelineStatusOutput{}, fmt.Errorf("close pipeline job counts: %w", err)
+	}
+
+	activeJobs := []PipelineActiveJob{}
+	activeRows, err := tx.QueryContext(ctx, `
+		SELECT id, COALESCE(session_id, ''), COALESCE(raw_recording_id, ''), job_type, stage, attempts, max_attempts, updated_at
+		FROM jobs
+		WHERE status = 'processing'
+		ORDER BY updated_at DESC, id DESC
+		LIMIT ?
+	`, recentLimit)
+	if err != nil {
+		return PipelineStatusOutput{}, fmt.Errorf("query active pipeline jobs: %w", err)
+	}
+	for activeRows.Next() {
+		var item PipelineActiveJob
+		if err := activeRows.Scan(
+			&item.JobID, &item.SessionID, &item.RawRecordingID, &item.JobType,
+			&item.Stage, &item.Attempts, &item.MaxAttempts, &item.UpdatedAt,
+		); err != nil {
+			_ = activeRows.Close()
+			return PipelineStatusOutput{}, fmt.Errorf("scan active pipeline job: %w", err)
+		}
+		activeJobs = append(activeJobs, item)
+	}
+	if err := activeRows.Err(); err != nil {
+		_ = activeRows.Close()
+		return PipelineStatusOutput{}, fmt.Errorf("iterate active pipeline jobs: %w", err)
+	}
+	if err := activeRows.Close(); err != nil {
+		return PipelineStatusOutput{}, fmt.Errorf("close active pipeline jobs: %w", err)
+	}
+
+	recentFailed := []PipelineFailedJob{}
+	failedRows, err := tx.QueryContext(ctx, `
+		SELECT id, COALESCE(session_id, ''), COALESCE(raw_recording_id, ''), job_type, stage, attempts, max_attempts, last_error, updated_at
+		FROM jobs
+		WHERE status = 'failed'
+		ORDER BY updated_at DESC, id DESC
+		LIMIT ?
+	`, recentLimit)
+	if err != nil {
+		return PipelineStatusOutput{}, fmt.Errorf("query failed pipeline jobs: %w", err)
+	}
+	for failedRows.Next() {
+		var (
+			item    PipelineFailedJob
+			rawErr  string
+		)
+		if err := failedRows.Scan(
+			&item.JobID, &item.SessionID, &item.RawRecordingID, &item.JobType,
+			&item.Stage, &item.Attempts, &item.MaxAttempts, &rawErr, &item.UpdatedAt,
+		); err != nil {
+			_ = failedRows.Close()
+			return PipelineStatusOutput{}, fmt.Errorf("scan failed pipeline job: %w", err)
+		}
+		item.ErrorSummary = sanitizePipelineErrorSummary(rawErr)
+		recentFailed = append(recentFailed, item)
+	}
+	if err := failedRows.Err(); err != nil {
+		_ = failedRows.Close()
+		return PipelineStatusOutput{}, fmt.Errorf("iterate failed pipeline jobs: %w", err)
+	}
+	if err := failedRows.Close(); err != nil {
+		return PipelineStatusOutput{}, fmt.Errorf("close failed pipeline jobs: %w", err)
+	}
+
+	out := PipelineStatusOutput{
+		Jobs:         counts,
+		ActiveJobs:   activeJobs,
+		RecentFailed: recentFailed,
+	}
+	if s.runtimeStatusFn != nil {
+		rt := s.runtimeStatusFn()
+		out.Runtime = &rt
+	}
+	out.Healthy = counts.Failed == 0 && (out.Runtime == nil || !out.Runtime.LocalInferActive || out.Runtime.LocalInferOnline)
+	return out, nil
+}
+
+func sanitizePipelineErrorSummary(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	for _, needle := range []string{
+		"sqlite", "sql:", "sql logic", "no such table", "no such column",
+		"constraint failed", "database is locked", "syntax error", "goroutine ",
+	} {
+		if strings.Contains(lower, needle) {
+			return "internal database error"
+		}
+	}
+	// Strip potential local filesystem paths from error text.
+	words := strings.Fields(trimmed)
+	for i, w := range words {
+		clean := strings.Trim(w, `"'(),:;[]`)
+		if strings.HasPrefix(clean, "/") || (len(clean) >= 3 && ((clean[0] >= 'A' && clean[0] <= 'Z') || (clean[0] >= 'a' && clean[0] <= 'z')) && clean[1] == ':' && (clean[2] == '\\' || clean[2] == '/')) {
+			words[i] = "<path>"
+		}
+	}
+	return truncateRunes(strings.Join(words, " "), maxPipelineErrorRunes)
+}
+
 type ProposeEditInput struct {
 	SessionID string         `json:"session_id" jsonschema:"Target session ID"`
-	EditType  string         `json:"edit_type" jsonschema:"Edit type: rename_speaker, update_summary, or update_title"`
+	EditType  string         `json:"edit_type" jsonschema:"Edit type: rename_speaker, update_title, update_summary, update_kind, or update_tags"`
 	Payload   map[string]any `json:"payload" jsonschema:"Typed edit payload matching edit_type"`
 	Reason    string         `json:"reason" jsonschema:"Reason explaining the proposed edit"`
 }
@@ -1625,6 +1969,14 @@ type updateSummaryPayload struct {
 	KeyConclusions *[]string `json:"key_conclusions,omitzero"`
 }
 
+type updateKindPayload struct {
+	Kind string `json:"kind"`
+}
+
+type updateTagsPayload struct {
+	Tags []string `json:"tags"`
+}
+
 type renameSpeakerBase struct {
 	DisplayName string `json:"display_name"`
 }
@@ -1636,6 +1988,14 @@ type updateTitleBase struct {
 type updateSummaryBase struct {
 	Summary        string    `json:"summary"`
 	KeyConclusions *[]string `json:"key_conclusions,omitzero"`
+}
+
+type updateKindBase struct {
+	Kind string `json:"kind"`
+}
+
+type updateTagsBase struct {
+	Tags []string `json:"tags"`
 }
 
 type EditDraftItem struct {
@@ -1824,8 +2184,80 @@ func (s *Service) ProposeEditRawPayload(ctx context.Context, sessionID, editType
 			return ProposeEditOutput{}, fmt.Errorf("marshal update_summary base snapshot: %w", err)
 		}
 
+	case "update_kind":
+		var raw struct {
+			Kind jsontext.Value `json:"kind"`
+		}
+		if err := json.Unmarshal(rawPayload, &raw, json.RejectUnknownMembers(true)); err != nil {
+			return ProposeEditOutput{}, validationErrorf("invalid update_kind payload: %v", err)
+		}
+		var p updateKindPayload
+		if err := unmarshalRequiredString(raw.Kind, "kind", &p.Kind); err != nil {
+			return ProposeEditOutput{}, err
+		}
+		p.Kind = strings.ToLower(strings.TrimSpace(p.Kind))
+		if !db.IsValidSessionKind(p.Kind) {
+			return ProposeEditOutput{}, validationErrorf("invalid kind %q (expected meeting, conversation, voice_note, or media_or_noise)", p.Kind)
+		}
+		oldKind := cmp.Or(strings.TrimSpace(sess.Kind), db.SessionKindMeeting)
+		diffPreview = fmt.Sprintf("kind: %s -> %s", oldKind, p.Kind)
+		canonicalPayload, err = json.Marshal(p)
+		if err != nil {
+			return ProposeEditOutput{}, fmt.Errorf("marshal update_kind payload: %w", err)
+		}
+		baseSnapshot, err = json.Marshal(updateKindBase{Kind: sess.Kind})
+		if err != nil {
+			return ProposeEditOutput{}, fmt.Errorf("marshal update_kind base snapshot: %w", err)
+		}
+
+	case "update_tags":
+		var raw struct {
+			Tags jsontext.Value `json:"tags"`
+		}
+		if err := json.Unmarshal(rawPayload, &raw, json.RejectUnknownMembers(true)); err != nil {
+			return ProposeEditOutput{}, validationErrorf("invalid update_tags payload: %v", err)
+		}
+		if len(raw.Tags) == 0 {
+			return ProposeEditOutput{}, validationErrorf("tags is required")
+		}
+		if raw.Tags.Kind() != '[' {
+			return ProposeEditOutput{}, validationErrorf("tags must be an array of strings")
+		}
+		var rawElems []jsontext.Value
+		if err := json.Unmarshal(raw.Tags, &rawElems); err != nil {
+			return ProposeEditOutput{}, validationErrorf("invalid tags array: %v", err)
+		}
+		cleaned := make([]string, 0, len(rawElems))
+		for i, elem := range rawElems {
+			if elem.Kind() != '"' {
+				return ProposeEditOutput{}, validationErrorf("tags[%d] must be a string", i)
+			}
+			var item string
+			if err := json.Unmarshal(elem, &item); err != nil {
+				return ProposeEditOutput{}, validationErrorf("invalid tags[%d]: %v", i, err)
+			}
+			tag := strings.TrimSpace(item)
+			if tag == "" {
+				return ProposeEditOutput{}, validationErrorf("tags[%d] must not be empty", i)
+			}
+			if !slices.Contains(cleaned, tag) {
+				cleaned = append(cleaned, tag)
+			}
+		}
+		p := updateTagsPayload{Tags: cleaned}
+		oldTags := parseNormalizedTagsJSON(sess.TagsJSON)
+		diffPreview = fmt.Sprintf("tags: [%s] -> [%s]", strings.Join(oldTags, ", "), strings.Join(p.Tags, ", "))
+		canonicalPayload, err = json.Marshal(p)
+		if err != nil {
+			return ProposeEditOutput{}, fmt.Errorf("marshal update_tags payload: %w", err)
+		}
+		baseSnapshot, err = json.Marshal(updateTagsBase{Tags: oldTags})
+		if err != nil {
+			return ProposeEditOutput{}, fmt.Errorf("marshal update_tags base snapshot: %w", err)
+		}
+
 	default:
-		return ProposeEditOutput{}, validationErrorf("invalid edit_type %q (expected rename_speaker, update_summary, or update_title)", editType)
+		return ProposeEditOutput{}, validationErrorf("invalid edit_type %q (expected rename_speaker, update_title, update_summary, update_kind, or update_tags)", editType)
 	}
 
 	draftID := uuid.NewV7().String()
@@ -1923,6 +2355,34 @@ func canonicalizeStoredDraftPayload(editType, raw string) string {
 			}
 			p.KeyConclusions = &kc
 		}
+		b, err := json.Marshal(p)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	case "update_kind":
+		var p updateKindPayload
+		if err := json.Unmarshal([]byte(raw), &p); err != nil {
+			return ""
+		}
+		p.Kind = strings.ToLower(strings.TrimSpace(p.Kind))
+		b, err := json.Marshal(p)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	case "update_tags":
+		var p updateTagsPayload
+		if err := json.Unmarshal([]byte(raw), &p); err != nil {
+			return ""
+		}
+		cleaned := make([]string, 0, len(p.Tags))
+		for _, item := range p.Tags {
+			if tag := strings.TrimSpace(item); tag != "" && !slices.Contains(cleaned, tag) {
+				cleaned = append(cleaned, tag)
+			}
+		}
+		p.Tags = cleaned
 		b, err := json.Marshal(p)
 		if err != nil {
 			return ""
@@ -2225,6 +2685,102 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 				`, strings.TrimSpace(p.Summary), nowStr, d.SessionID); err != nil {
 					return fmt.Errorf("apply update_summary draft: %w", err)
 				}
+			}
+
+		case "update_kind":
+			var p updateKindPayload
+			if err := json.Unmarshal([]byte(d.PayloadJSON), &p); err != nil {
+				return fmt.Errorf("decode update_kind payload: %w", err)
+			}
+			p.Kind = strings.ToLower(strings.TrimSpace(p.Kind))
+			if !db.IsValidSessionKind(p.Kind) {
+				return validationErrorf("invalid update_kind draft payload")
+			}
+			var hasActiveJob bool
+			if err := tx.QueryRowContext(ctx, `
+				SELECT EXISTS(
+					SELECT 1 FROM jobs
+					WHERE session_id = ?
+					  AND job_type != 'voiceprint'
+					  AND status IN ('queued', 'processing')
+				)
+			`, d.SessionID).Scan(&hasActiveJob); err != nil {
+				return fmt.Errorf("check active jobs for update_kind draft: %w", err)
+			}
+			if hasActiveJob {
+				return fmt.Errorf("session %q has an active processing job; wait for processing to finish before approving kind update: %w", d.SessionID, ErrConflict)
+			}
+			var (
+				curKind        string
+				sessStatus     string
+				primaryAssetID sql.NullString
+			)
+			if err := tx.QueryRowContext(ctx, `SELECT kind, status, primary_asset_id FROM sessions WHERE id = ?`, d.SessionID).Scan(&curKind, &sessStatus, &primaryAssetID); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return fmt.Errorf("session %q: %w", d.SessionID, ErrNotFound)
+				}
+				return fmt.Errorf("load session kind for stale check: %w", err)
+			}
+			if loaded.baseSnapshot != "" {
+				var base updateKindBase
+				if err := json.Unmarshal([]byte(loaded.baseSnapshot), &base); err == nil {
+					if curKind != base.Kind {
+						return fmt.Errorf("session %q kind changed since draft %q was proposed: %w", d.SessionID, draftID, ErrConflict)
+					}
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE sessions
+				SET kind = ?,
+				    duplicate_of_session_id = CASE WHEN ? = ? THEN '' ELSE duplicate_of_session_id END,
+				    updated_at = ?
+				WHERE id = ?
+			`, p.Kind, p.Kind, db.SessionKindMediaOrNoise, nowStr, d.SessionID); err != nil {
+				return fmt.Errorf("apply update_kind draft: %w", err)
+			}
+			if err := db.ReconcileSessionDuplicatesTx(ctx, tx, d.SessionID, nowStr); err != nil {
+				return fmt.Errorf("reconcile duplicates after update_kind draft: %w", err)
+			}
+			if curKind == db.SessionKindMediaOrNoise && p.Kind != db.SessionKindMediaOrNoise && sessStatus == "done" && s.voiceprintEnabled() {
+				if _, _, err := db.EnqueueVoiceprintJobTx(ctx, tx, d.SessionID, primaryAssetID.String, "queued", nowStr); err != nil {
+					return fmt.Errorf("enqueue voiceprint job after kind rescue: %w", err)
+				}
+			}
+
+		case "update_tags":
+			var p updateTagsPayload
+			if err := json.Unmarshal([]byte(d.PayloadJSON), &p); err != nil {
+				return fmt.Errorf("decode update_tags payload: %w", err)
+			}
+			cleaned := make([]string, 0, len(p.Tags))
+			for _, rawTag := range p.Tags {
+				if tag := strings.TrimSpace(rawTag); tag != "" && !slices.Contains(cleaned, tag) {
+					cleaned = append(cleaned, tag)
+				}
+			}
+			if loaded.baseSnapshot != "" {
+				var curTagsJSON string
+				if err := tx.QueryRowContext(ctx, `SELECT tags_json FROM sessions WHERE id = ?`, d.SessionID).Scan(&curTagsJSON); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						return fmt.Errorf("session %q: %w", d.SessionID, ErrNotFound)
+					}
+					return fmt.Errorf("load session tags for stale check: %w", err)
+				}
+				var base updateTagsBase
+				if err := json.Unmarshal([]byte(loaded.baseSnapshot), &base); err == nil {
+					if !slices.Equal(parseNormalizedTagsJSON(curTagsJSON), base.Tags) {
+						return fmt.Errorf("session %q tags changed since draft %q was proposed: %w", d.SessionID, draftID, ErrConflict)
+					}
+				}
+			}
+			tagsBytes, err := json.Marshal(cleaned)
+			if err != nil {
+				return fmt.Errorf("marshal tags for update_tags draft: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE sessions SET tags_json = ?, updated_at = ? WHERE id = ?
+			`, string(tagsBytes), nowStr, d.SessionID); err != nil {
+				return fmt.Errorf("apply update_tags draft: %w", err)
 			}
 
 		default:

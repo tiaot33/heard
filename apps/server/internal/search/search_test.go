@@ -420,3 +420,139 @@ func TestSingleSpeakerSemanticHitPopulatesSegmentSeq(t *testing.T) {
 		t.Fatalf("expected SegmentSeq=1 for spk_1 dual-track semantic hit, got %v", hit.SegmentSeq)
 	}
 }
+
+func TestSearchSessionsFTSMetadataAndHiddenCountsExclusivity(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "search_sessions_fts.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	const ts = "2026-12-16T08:00:00Z"
+	seed := []struct {
+		id, title, kind, dupOf, summary, conclusions, transcript string
+	}{
+		{
+			id:          "s-visible",
+			title:       "年度供应链峰会",
+			kind:        db.SessionKindMeeting,
+			dupOf:       "",
+			summary:     "本次会议重点对齐晶圆代工备货策略与弹性排产。",
+			conclusions: `["确定第三季度优先保障主控芯片产能","启动备用封装厂评审"]`,
+			transcript:  "大家好，今天按议程先过一下交付时间表。",
+		},
+		{
+			id:          "s-noise",
+			title:       "播客：晶圆代工行业观察",
+			kind:        db.SessionKindMediaOrNoise,
+			dupOf:       "",
+			summary:     "外部播客讨论晶圆代工备货策略与行业周期。",
+			conclusions: `["确定第三季度优先保障主控芯片产能"]`,
+			transcript:  "欢迎收听今天的科技播客节目。",
+		},
+		{
+			id:          "s-dup",
+			title:       "录音豆副本：年度供应链峰会",
+			kind:        db.SessionKindMeeting,
+			dupOf:       "s-visible",
+			summary:     "副本摘要包含晶圆代工备货策略。",
+			conclusions: `["确定第三季度优先保障主控芯片产能"]`,
+			transcript:  "大家好，今天按议程先过一下交付时间表。",
+		},
+		{
+			id:          "s-noise-dup",
+			title:       "噪声兼副本",
+			kind:        db.SessionKindMediaOrNoise,
+			dupOf:       "s-visible",
+			summary:     "这条同时是噪声且被标记为副本，包含晶圆代工备货策略。",
+			conclusions: `[]`,
+			transcript:  "杂音片段。",
+		},
+	}
+
+	for _, r := range seed {
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, duplicate_of_session_id, source_type, source_app, started_at, ended_at, duration_ms, status, summary, key_conclusions_json, created_at, updated_at)
+			VALUES (?, ?, ?, ?, 'desktop_macos', 'feishu', ?, ?, 600000, 'done', ?, ?, ?, ?)
+		`, r.id, r.title, r.kind, r.dupOf, ts, ts, r.summary, r.conclusions, ts, ts); err != nil {
+			t.Fatalf("seed session %s: %v", r.id, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+			VALUES (?, 0, 'spk_1', 'right', 1000, 5000, ?, 0.95, ?)
+		`, r.id, r.transcript, ts); err != nil {
+			t.Fatalf("seed segment %s: %v", r.id, err)
+		}
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO session_speakers (session_id, speaker_label, display_name, talk_duration_ms, turn_count, talk_ratio, updated_at)
+		VALUES ('s-visible', 'spk_1', '赵六', 5000, 1, 1.0, ?)
+	`, ts); err != nil {
+		t.Fatalf("seed speaker: %v", err)
+	}
+
+	searcher := NewSearcher(store, nil)
+
+	// 1. Title-only keyword (>= 3 runes FTS5)
+	resTitle, err := searcher.SearchWithCounts(ctx, Query{Query: "供应链峰会", Limit: 10})
+	if err != nil {
+		t.Fatalf("SearchWithCounts title: %v", err)
+	}
+	if len(resTitle.Hits) != 1 || resTitle.Hits[0].SessionID != "s-visible" || resTitle.Hits[0].SegmentSeq != nil {
+		t.Fatalf("title search hits = %+v, want only s-visible metadata hit", resTitle.Hits)
+	}
+	if resTitle.HiddenDuplicateCount != 1 || resTitle.HiddenNoiseCount != 0 {
+		t.Fatalf("title search hidden counts = (noise=%d dup=%d), want (0, 1)", resTitle.HiddenNoiseCount, resTitle.HiddenDuplicateCount)
+	}
+
+	// 2. Summary-only keyword with noise + duplicate + noise-and-duplicate exclusivity
+	resSummary, err := searcher.SearchWithCounts(ctx, Query{Query: "晶圆代工备货策略", Limit: 10})
+	if err != nil {
+		t.Fatalf("SearchWithCounts summary: %v", err)
+	}
+	if len(resSummary.Hits) != 1 || resSummary.Hits[0].SessionID != "s-visible" || !strings.Contains(resSummary.Hits[0].Snippet, "晶圆代工备货策略") {
+		t.Fatalf("summary search hits = %+v", resSummary.Hits)
+	}
+	// s-noise and s-noise-dup are both counted in hidden_noise_count (2), while s-dup is counted in hidden_duplicate_count (1) — strictly disjoint!
+	if resSummary.HiddenNoiseCount != 2 || resSummary.HiddenDuplicateCount != 1 {
+		t.Fatalf("summary search hidden counts = (noise=%d dup=%d), want (2, 1)", resSummary.HiddenNoiseCount, resSummary.HiddenDuplicateCount)
+	}
+
+	// 3. Key conclusions-only keyword
+	resKC, err := searcher.SearchWithCounts(ctx, Query{Query: "备用封装厂评审", Limit: 10})
+	if err != nil {
+		t.Fatalf("SearchWithCounts key_conclusions: %v", err)
+	}
+	if len(resKC.Hits) != 1 || resKC.Hits[0].SessionID != "s-visible" || !strings.Contains(resKC.Hits[0].Snippet, "备用封装厂评审") {
+		t.Fatalf("key_conclusions search hits = %+v", resKC.Hits)
+	}
+
+	// 4. Short (< 3 runes) metadata-only keyword via LIKE fallback
+	resShort, err := searcher.SearchWithCounts(ctx, Query{Query: "晶圆", Limit: 10})
+	if err != nil {
+		t.Fatalf("SearchWithCounts short: %v", err)
+	}
+	if len(resShort.Hits) != 1 || resShort.Hits[0].SessionID != "s-visible" || resShort.HiddenNoiseCount != 2 || resShort.HiddenDuplicateCount != 1 {
+		t.Fatalf("short metadata search = %+v", resShort)
+	}
+
+	// 5. Speaker filter applies to metadata-only hits
+	resSpkMatch, err := searcher.SearchWithCounts(ctx, Query{Query: "备用封装厂评审", Speaker: "赵六", Limit: 10})
+	if err != nil || len(resSpkMatch.Hits) != 1 || resSpkMatch.Hits[0].SessionID != "s-visible" {
+		t.Fatalf("speaker-filtered metadata search = (%+v, %v), want s-visible", resSpkMatch, err)
+	}
+	resSpkMiss, err := searcher.SearchWithCounts(ctx, Query{Query: "备用封装厂评审", Speaker: "不存在的人", Limit: 10})
+	if err != nil || len(resSpkMiss.Hits) != 0 {
+		t.Fatalf("non-matching speaker metadata search = (%+v, %v), want 0 hits", resSpkMiss, err)
+	}
+
+	// 6. IncludeNoise + IncludeDuplicates reveals all 4 sessions and zeros hidden counts
+	resAll, err := searcher.SearchWithCounts(ctx, Query{Query: "晶圆代工备货策略", IncludeNoise: true, IncludeDuplicates: true, Limit: 10})
+	if err != nil {
+		t.Fatalf("SearchWithCounts include all: %v", err)
+	}
+	if len(resAll.Hits) != 4 || resAll.HiddenNoiseCount != 0 || resAll.HiddenDuplicateCount != 0 {
+		t.Fatalf("include all = (hits=%d noise=%d dup=%d), want (4, 0, 0)", len(resAll.Hits), resAll.HiddenNoiseCount, resAll.HiddenDuplicateCount)
+	}
+}

@@ -210,10 +210,12 @@ func TestMCPStreamableHTTPAllToolsAndSecurity(t *testing.T) {
 	}
 	slices.Sort(names)
 	wantNames := []string{
+		"get_pipeline_status",
 		"get_session_overview",
 		"get_transcript_page",
 		"get_voice_stats",
 		"list_sessions",
+		"list_speakers",
 		"manage_hotwords",
 		"propose_edit",
 		"search_memories",
@@ -222,10 +224,12 @@ func TestMCPStreamableHTTPAllToolsAndSecurity(t *testing.T) {
 		t.Fatalf("registered tools = %v, want %v", names, wantNames)
 	}
 	for _, roTool := range []string{
+		"get_pipeline_status",
 		"get_session_overview",
 		"get_transcript_page",
 		"get_voice_stats",
 		"list_sessions",
+		"list_speakers",
 		"search_memories",
 	} {
 		if !readOnlyByTool[roTool] {
@@ -482,5 +486,255 @@ func TestMCPStreamableHTTPAllToolsAndSecurity(t *testing.T) {
 	})
 	if hwInvalidErr == nil && (hwInvalidRes == nil || !hwInvalidRes.IsError) {
 		t.Fatalf("expected error for invalid manage_hotwords add, got %+v", hwInvalidRes)
+	}
+}
+
+func TestMCPNewToolsStrictSchemaTimezoneAndErrorSanitization(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	now := time.Now().UTC()
+	shLoc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatalf("LoadLocation Asia/Shanghai: %v", err)
+	}
+	shNow := now.In(shLoc)
+	shMidnight := time.Date(shNow.Year(), shNow.Month(), shNow.Day(), 0, 0, 0, 0, shLoc)
+	inTodayStart := shMidnight.Add(15 * time.Minute).UTC().Format(time.RFC3339)
+	inTodayEnd := shMidnight.Add(45 * time.Minute).UTC().Format(time.RFC3339)
+	prevDayStart := shMidnight.Add(-45 * time.Minute).UTC().Format(time.RFC3339)
+	prevDayEnd := shMidnight.Add(-15 * time.Minute).UTC().Format(time.RFC3339)
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (
+			id, title, kind, source_type, source_app, started_at, ended_at, duration_ms, status,
+			summary, key_conclusions_json, tags_json, created_at, updated_at
+		) VALUES
+			('s-today', '跨时区今日复盘', 'media_or_noise', 'desktop_macos', 'feishu', ?, ?, 1800000, 'done',
+			 '摘要专有词：量子存储架构蓝图', '["结论专有词：切换至混合冷热分层"]', '["架构"]', ?, ?),
+			('s-prev', '跨时区昨日深夜', 'meeting', 'desktop_macos', 'feishu', ?, ?, 1200000, 'done',
+			 '昨日会议', '[]', '[]', ?, ?),
+			('s-queued', '未完成会话', 'meeting', 'desktop_macos', 'feishu', ?, ?, 3600000, 'queued',
+			 '', '[]', '[]', ?, ?);
+		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+		VALUES ('a-q', 's-queued', 'primary', 'desktop_macos', 'dual_me_remote', ?, ?, 3600000, 'sha-q', 100, 'archive/q.ogg', '{}', ?);
+		INSERT INTO speakers (id, display_name, is_self, notes, created_at, updated_at)
+		VALUES
+			('spk-me', '我', 1, '本人', ?, ?),
+			('spk-li', '李四', 0, '商务对接', ?, ?);
+		INSERT INTO session_speakers (session_id, speaker_label, speaker_id, display_name, talk_duration_ms, turn_count, talk_ratio, updated_at)
+		VALUES
+			('s-today', '[我]', 'spk-me', '我', 900000, 4, 0.5, ?),
+			('s-today', 'spk_1', 'spk-li', '李四', 900000, 4, 0.5, ?);
+		INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, last_error, created_at, updated_at)
+		VALUES
+			('job-run', 's-queued', 'a-q', 'process', 'processing', 'transcribing', 1, 3, '', ?, ?),
+			('job-fail', 's-queued', 'a-q', 'voiceprint', 'failed', 'extracting', 3, 3, 'sqlite error: no such column at /tmp/secret.db', ?, ?);
+	`, inTodayStart, inTodayEnd, inTodayEnd, inTodayEnd,
+		prevDayStart, prevDayEnd, prevDayEnd, prevDayEnd,
+		inTodayStart, inTodayEnd, inTodayEnd, inTodayEnd,
+		inTodayStart, inTodayEnd, inTodayEnd,
+		inTodayEnd, inTodayEnd, inTodayEnd, inTodayEnd,
+		inTodayEnd, inTodayEnd,
+		inTodayEnd, inTodayEnd, inTodayEnd, inTodayEnd); err != nil {
+		t.Fatalf("seed mcp test data: %v", err)
+	}
+
+	svc, err := service.New(store, nil, service.WithRuntimeStatus(func() service.PipelineRuntimeStatus {
+		return service.PipelineRuntimeStatus{
+			ASRConfigured:    true,
+			ASRBackend:       "local_infer",
+			LocalInferActive: true,
+			LocalInferOnline: true,
+			LLMConfigured:    true,
+		}
+	}))
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ts := httptest.NewServer(NewStreamableHTTPHandler(svc, logger))
+	defer ts.Close()
+
+	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-new-tools", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, &sdkmcp.StreamableClientTransport{Endpoint: ts.URL}, nil)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	defer session.Close()
+
+	// 1. Inspect propose_edit strict typed JSON Schema from tools/list.
+	toolsRes, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	var proposeSchemaBytes []byte
+	for _, tl := range toolsRes.Tools {
+		if tl.Name == "propose_edit" {
+			proposeSchemaBytes, err = json.Marshal(tl.InputSchema)
+			if err != nil {
+				t.Fatalf("marshal propose_edit schema: %v", err)
+			}
+			break
+		}
+	}
+	schemaStr := string(proposeSchemaBytes)
+	for _, want := range []string{`"rename_speaker"`, `"update_title"`, `"update_summary"`, `"update_kind"`, `"update_tags"`, `"media_or_noise"`, `"additionalProperties":false`, `"allOf"`} {
+		if !strings.Contains(schemaStr, want) {
+			t.Fatalf("propose_edit InputSchema missing %s: %s", want, schemaStr)
+		}
+	}
+
+	// 2. list_speakers tool.
+	spkRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "list_speakers",
+		Arguments: map[string]any{"query": "商务"},
+	})
+	if err != nil {
+		t.Fatalf("call list_speakers: %v", err)
+	}
+	spkOut := decodeToolJSON[service.ListSpeakersOutput](t, spkRes)
+	if spkOut.Total != 1 || len(spkOut.Speakers) != 1 || spkOut.Speakers[0].DisplayName != "李四" {
+		t.Fatalf("unexpected list_speakers output: %+v", spkOut)
+	}
+
+	// 3. get_pipeline_status tool (including sanitized failed job error summary).
+	pipeRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "get_pipeline_status",
+		Arguments: map[string]any{},
+	})
+	if err != nil {
+		t.Fatalf("call get_pipeline_status: %v", err)
+	}
+	pipeOut := decodeToolJSON[service.PipelineStatusOutput](t, pipeRes)
+	if pipeOut.Healthy || pipeOut.Jobs.Processing != 1 || pipeOut.Jobs.Failed != 1 || pipeOut.Runtime == nil || !pipeOut.Runtime.LocalInferOnline {
+		t.Fatalf("unexpected get_pipeline_status output: %+v", pipeOut)
+	}
+	if len(pipeOut.RecentFailed) != 1 || strings.Contains(strings.ToLower(pipeOut.RecentFailed[0].ErrorSummary), "sqlite") {
+		t.Fatalf("failed job error leaked sqlite details: %+v", pipeOut.RecentFailed)
+	}
+
+	// 4. propose_edit schema validation rejects unknown fields & invalid kind before applying.
+	badCases := []map[string]any{
+		{
+			"session_id": "s-today",
+			"edit_type":  "update_kind",
+			"payload":    map[string]any{"kind": "invalid_kind"},
+			"reason":     "bad kind",
+		},
+		{
+			"session_id": "s-today",
+			"edit_type":  "update_kind",
+			"payload":    map[string]any{"kind": "meeting", "unknown_field": 1},
+			"reason":     "unknown field",
+		},
+		{
+			"session_id": "s-today",
+			"edit_type":  "update_tags",
+			"payload":    map[string]any{"tags": "not-an-array"},
+			"reason":     "wrong type",
+		},
+	}
+	for i, args := range badCases {
+		res, callErr := session.CallTool(ctx, &sdkmcp.CallToolParams{Name: "propose_edit", Arguments: args})
+		if callErr == nil && (res == nil || !res.IsError) {
+			t.Fatalf("bad case %d should fail schema validation, got res=%+v", i, res)
+		}
+	}
+
+	// 5. propose_edit update_kind (rescue media_or_noise -> meeting) & update_tags, then approve.
+	kindRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "propose_edit",
+		Arguments: map[string]any{
+			"session_id": "s-today",
+			"edit_type":  "update_kind",
+			"payload":    map[string]any{"kind": "meeting"},
+			"reason":     "救回误判噪声的正式会议",
+		},
+	})
+	if err != nil {
+		t.Fatalf("call propose_edit update_kind: %v", err)
+	}
+	kindDraft := decodeToolJSON[service.ProposeEditOutput](t, kindRes)
+	if _, err := svc.ApproveDraft(ctx, kindDraft.DraftID); err != nil {
+		t.Fatalf("ApproveDraft update_kind: %v", err)
+	}
+
+	tagsRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name: "propose_edit",
+		Arguments: map[string]any{
+			"session_id": "s-today",
+			"edit_type":  "update_tags",
+			"payload":    map[string]any{"tags": []string{"架构", "存储"}},
+			"reason":     "补充存储标签",
+		},
+	})
+	if err != nil {
+		t.Fatalf("call propose_edit update_tags: %v", err)
+	}
+	tagsDraft := decodeToolJSON[service.ProposeEditOutput](t, tagsRes)
+	if _, err := svc.ApproveDraft(ctx, tagsDraft.DraftID); err != nil {
+		t.Fatalf("ApproveDraft update_tags: %v", err)
+	}
+
+	// 6. search_memories finds summary-only and key_conclusions-only keywords on rescued session.
+	for _, kw := range []string{"量子存储架构蓝图", "混合冷热分层"} {
+		srRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+			Name:      "search_memories",
+			Arguments: map[string]any{"query": kw},
+		})
+		if err != nil {
+			t.Fatalf("call search_memories(%q): %v", kw, err)
+		}
+		srOut := decodeToolJSON[service.SearchMemoriesOutput](t, srRes)
+		if srOut.Total != 1 || srOut.Results[0].SessionID != "s-today" {
+			t.Fatalf("search_memories(%q) = %+v, want s-today", kw, srOut)
+		}
+	}
+
+	// 7. get_voice_stats with timezone Asia/Shanghai counts only today's completed session (excludes s-prev & s-queued).
+	vsRes, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "get_voice_stats",
+		Arguments: map[string]any{"period": "day", "timezone": "Asia/Shanghai"},
+	})
+	if err != nil {
+		t.Fatalf("call get_voice_stats Asia/Shanghai: %v", err)
+	}
+	vsOut := decodeToolJSON[service.VoiceStatsOutput](t, vsRes)
+	if vsOut.SessionCount != 1 || vsOut.TotalDurationMs != 1800000 || !strings.HasSuffix(vsOut.From, "+08:00") {
+		t.Fatalf("unexpected Asia/Shanghai voice stats: %+v", vsOut)
+	}
+
+	// 8. MCP SQL/DB error sanitization: drop a required table to force a real SQLite error and verify zero SQL/sqlite leakage.
+	if _, err := store.Writer().ExecContext(ctx, `DROP TABLE speakers`); err != nil {
+		t.Fatalf("drop speakers table for error sanitization test: %v", err)
+	}
+	errRes, errCall := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "list_speakers",
+		Arguments: map[string]any{},
+	})
+	var errText string
+	if errCall != nil {
+		errText = errCall.Error()
+	} else if errRes != nil && errRes.IsError && len(errRes.Content) > 0 {
+		if tc, ok := errRes.Content[0].(*sdkmcp.TextContent); ok {
+			errText = tc.Text
+		}
+	}
+	if errText == "" {
+		t.Fatalf("expected sanitized MCP error after dropping speakers table, got res=%+v err=%v", errRes, errCall)
+	}
+	lowerErr := strings.ToLower(errText)
+	for _, forbidden := range []string{"sqlite", "no such table", "select ", "speakers", dataDir} {
+		if strings.Contains(lowerErr, strings.ToLower(forbidden)) {
+			t.Fatalf("MCP error leaked internal detail %q: %q", forbidden, errText)
+		}
 	}
 }
