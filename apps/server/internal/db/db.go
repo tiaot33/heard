@@ -210,13 +210,6 @@ type SpeechSegment struct {
 	EndMs   int64 `json:"end_ms"`
 }
 
-type SpeechSpanMap struct {
-	OrigStartMs int64 `json:"orig_start_ms"`
-	OrigEndMs   int64 `json:"orig_end_ms"`
-	ClipStartMs int64 `json:"clip_start_ms"`
-	ClipEndMs   int64 `json:"clip_end_ms"`
-}
-
 func SQLSubsecExpr(col string) string {
 	afterDot := "substr(" + col + ", instr(" + col + ", '.') + 1)"
 	return "CASE WHEN instr(" + col + ", '.') > 0 THEN rtrim(substr(" + afterDot + ", 1, " +

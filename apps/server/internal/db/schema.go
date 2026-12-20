@@ -90,7 +90,6 @@ CREATE TABLE IF NOT EXISTS audio_assets (
 	external_id TEXT NOT NULL DEFAULT '',
 	source_offset_ms INTEGER NOT NULL DEFAULT 0,
 	source_end_ms INTEGER NOT NULL DEFAULT 0,
-	speech_map_json TEXT NOT NULL DEFAULT '',
 	active_spans_json TEXT NOT NULL DEFAULT '',
 	raw_recording_id TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL

@@ -17,10 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
-	"github.com/tiaot33/heard/apps/server/internal/provider"
 )
 
 const (
@@ -36,14 +34,11 @@ const (
 
 type SpeechSegment = db.SpeechSegment
 
-type SpeechSpanMap = db.SpeechSpanMap
-
 type EpisodeCandidate struct {
 	StartMs        int64
 	EndMs          int64
 	ActiveSpeechMs int64
 	ActiveSpans    []SpeechSegment
-	SpeechMap      []SpeechSpanMap
 }
 
 type VADConfig struct {
@@ -53,7 +48,6 @@ type VADConfig struct {
 	SileroThreshold    float64
 	MinGap             time.Duration
 	MaxEpisodeDuration time.Duration
-	TrimSilenceGap     time.Duration
 	MinSpeechDuration  time.Duration
 	Padding            time.Duration
 	FFmpegNoiseDB      float64
@@ -65,7 +59,6 @@ func DefaultVADConfig() VADConfig {
 		SileroThreshold:    defaultVADSileroThreshold,
 		MinGap:             defaultVADMinGap,
 		MaxEpisodeDuration: defaultVADMaxEpisodeDuration,
-		TrimSilenceGap:     20 * time.Second,
 		MinSpeechDuration:  2 * time.Second,
 		Padding:            500 * time.Millisecond,
 		FFmpegNoiseDB:      defaultVADFFmpegNoiseDB,
@@ -88,9 +81,6 @@ func normalizeVADConfig(cfg VADConfig) VADConfig {
 	if cfg.MaxEpisodeDuration <= 0 {
 		cfg.MaxEpisodeDuration = defaultVADMaxEpisodeDuration
 	}
-	if cfg.TrimSilenceGap < 0 {
-		cfg.TrimSilenceGap = 0
-	}
 	if cfg.MinSpeechDuration < 0 {
 		cfg.MinSpeechDuration = 0
 	}
@@ -111,9 +101,6 @@ func computeFFmpegSilenceDuration(cfg VADConfig) time.Duration {
 	minPos := defaultFFmpegSilenceDuration
 	if cfg.MinGap > 0 && cfg.MinGap < minPos {
 		minPos = cfg.MinGap
-	}
-	if cfg.TrimSilenceGap > 0 && cfg.TrimSilenceGap < minPos {
-		minPos = cfg.TrimSilenceGap
 	}
 	if minPos < defaultFFmpegSilenceDuration {
 		minPos = minPos * 4 / 5
@@ -504,7 +491,6 @@ func BuildEpisodes(speech []SpeechSegment, totalDurationMs int64, cfg VADConfig)
 	paddingMs := cfg.Padding.Milliseconds()
 	minGapMs := cfg.MinGap.Milliseconds()
 	maxEpMs := cfg.MaxEpisodeDuration.Milliseconds()
-	trimGapMs := cfg.TrimSilenceGap.Milliseconds()
 	minSpeechMs := cfg.MinSpeechDuration.Milliseconds()
 
 	raw := make([]SpeechSegment, 0, len(speech))
@@ -562,7 +548,6 @@ func BuildEpisodes(speech []SpeechSegment, totalDurationMs int64, cfg VADConfig)
 	type keptGroup struct {
 		activeSpans []SpeechSegment
 		activeMs    int64
-		rawSpans    []SpeechSegment
 	}
 	var kept []keptGroup
 	for _, g := range bounded {
@@ -579,7 +564,6 @@ func BuildEpisodes(speech []SpeechSegment, totalDurationMs int64, cfg VADConfig)
 		kept = append(kept, keptGroup{
 			activeSpans: slices.Clone(g),
 			activeMs:    activeMs,
-			rawSpans:    groupRawClipSpans(g, trimGapMs),
 		})
 	}
 	if len(kept) == 0 {
@@ -588,121 +572,46 @@ func BuildEpisodes(speech []SpeechSegment, totalDurationMs int64, cfg VADConfig)
 
 	episodes := make([]EpisodeCandidate, 0, len(kept))
 	for epIdx, kg := range kept {
-		paddedSpans := make([]SpeechSegment, 0, len(kg.rawSpans))
-		for spIdx, sp := range kg.rawSpans {
-			loBound := int64(0)
-			if spIdx > 0 {
-				prevE := kg.rawSpans[spIdx-1].EndMs
-				gap := sp.StartMs - prevE
-				if gap > 0 {
-					loBound = prevE + (gap+1)/2
-				} else {
-					loBound = sp.StartMs
-				}
-			} else if epIdx > 0 {
-				prevEp := kept[epIdx-1].activeSpans
-				prevE := prevEp[len(prevEp)-1].EndMs
-				gap := sp.StartMs - prevE
-				if gap > 0 {
-					loBound = prevE + (gap+1)/2
-				} else {
-					loBound = sp.StartMs
-				}
-			}
+		rawStart := kg.activeSpans[0].StartMs
+		rawEnd := kg.activeSpans[len(kg.activeSpans)-1].EndMs
 
-			hiBound := int64(math.MaxInt64)
-			if totalDurationMs > 0 {
-				hiBound = totalDurationMs
-			}
-			if spIdx+1 < len(kg.rawSpans) {
-				nextS := kg.rawSpans[spIdx+1].StartMs
-				gap := nextS - sp.EndMs
-				if gap > 0 {
-					hiBound = min(hiBound, sp.EndMs+(gap-1)/2)
-				} else {
-					hiBound = min(hiBound, sp.EndMs)
-				}
-			} else if epIdx+1 < len(kept) {
-				nextS := kept[epIdx+1].activeSpans[0].StartMs
-				gap := nextS - sp.EndMs
-				if gap > 0 {
-					hiBound = min(hiBound, sp.EndMs+(gap-1)/2)
-				} else {
-					hiBound = min(hiBound, sp.EndMs)
-				}
-			}
-
-			ps := max(loBound, sp.StartMs-paddingMs)
-			if ps > sp.StartMs {
-				ps = sp.StartMs
-			}
-			pe := min(hiBound, sp.EndMs+paddingMs)
-			if pe < sp.EndMs {
-				pe = sp.EndMs
-			}
-			if pe > ps {
-				paddedSpans = append(paddedSpans, SpeechSegment{StartMs: ps, EndMs: pe})
+		loBound := int64(0)
+		if epIdx > 0 {
+			prevEp := kept[epIdx-1].activeSpans
+			prevE := prevEp[len(prevEp)-1].EndMs
+			if gap := rawStart - prevE; gap > 0 {
+				loBound = prevE + (gap+1)/2
+			} else {
+				loBound = rawStart
 			}
 		}
-		if len(paddedSpans) == 0 {
+
+		hiBound := int64(math.MaxInt64)
+		if totalDurationMs > 0 {
+			hiBound = totalDurationMs
+		}
+		if epIdx+1 < len(kept) {
+			nextS := kept[epIdx+1].activeSpans[0].StartMs
+			if gap := nextS - rawEnd; gap > 0 {
+				hiBound = min(hiBound, rawEnd+(gap-1)/2)
+			} else {
+				hiBound = min(hiBound, rawEnd)
+			}
+		}
+
+		epStart := min(rawStart, max(loBound, rawStart-paddingMs))
+		epEnd := max(rawEnd, min(hiBound, rawEnd+paddingMs))
+		if epEnd <= epStart {
 			continue
 		}
-		epStart := paddedSpans[0].StartMs
-		epEnd := paddedSpans[len(paddedSpans)-1].EndMs
-		speechMap := buildSpeechMapFromSpans(paddedSpans, epStart)
 		episodes = append(episodes, EpisodeCandidate{
 			StartMs:        epStart,
 			EndMs:          epEnd,
 			ActiveSpeechMs: kg.activeMs,
 			ActiveSpans:    kg.activeSpans,
-			SpeechMap:      speechMap,
 		})
 	}
 	return episodes
-}
-
-func groupRawClipSpans(segs []SpeechSegment, trimGapMs int64) []SpeechSegment {
-	if len(segs) == 0 {
-		return nil
-	}
-	if trimGapMs <= 0 {
-		return []SpeechSegment{{StartMs: segs[0].StartMs, EndMs: segs[len(segs)-1].EndMs}}
-	}
-	var spans []SpeechSegment
-	cur := segs[0]
-	for _, seg := range segs[1:] {
-		if seg.StartMs-cur.EndMs < trimGapMs {
-			if seg.EndMs > cur.EndMs {
-				cur.EndMs = seg.EndMs
-			}
-		} else {
-			spans = append(spans, cur)
-			cur = seg
-		}
-	}
-	spans = append(spans, cur)
-	return spans
-}
-
-func buildSpeechMapFromSpans(spans []SpeechSegment, epStart int64) []SpeechSpanMap {
-	out := make([]SpeechSpanMap, 0, len(spans))
-	var clipCursor int64
-	for _, sp := range spans {
-		origS := sp.StartMs - epStart
-		origE := sp.EndMs - epStart
-		dur := origE - origS
-		if dur <= 0 {
-			continue
-		}
-		out = append(out, SpeechSpanMap{
-			OrigStartMs: origS,
-			OrigEndMs:   origE,
-			ClipStartMs: clipCursor,
-			ClipEndMs:   clipCursor + dur,
-		})
-		clipCursor += dur
-	}
-	return out
 }
 
 func splitGroupByMaxDuration(segs []SpeechSegment, maxEpMs int64) [][]SpeechSegment {
@@ -765,233 +674,4 @@ func splitGroupByMaxDuration(segs []SpeechSegment, maxEpMs int64) [][]SpeechSegm
 		rem = right
 	}
 	return out
-}
-
-func MapClipMsToEpisodeMs(spans []SpeechSpanMap, clipMs int64) int64 {
-	if clipMs < 0 {
-		clipMs = 0
-	}
-	if len(spans) == 0 {
-		return clipMs
-	}
-	if clipMs <= spans[0].ClipStartMs {
-		return spans[0].OrigStartMs
-	}
-	for i, sp := range spans {
-		isLast := i == len(spans)-1
-		if clipMs >= sp.ClipStartMs && (clipMs < sp.ClipEndMs || (isLast && clipMs <= sp.ClipEndMs)) {
-			mapped := sp.OrigStartMs + (clipMs - sp.ClipStartMs)
-			return min(mapped, sp.OrigEndMs)
-		}
-		if clipMs < sp.ClipStartMs {
-			return sp.OrigStartMs
-		}
-	}
-	return spans[len(spans)-1].OrigEndMs
-}
-
-func MapClipRangeToEpisodeMs(spans []SpeechSpanMap, clipStartMs, clipEndMs int64) (int64, int64) {
-	if clipStartMs < 0 {
-		clipStartMs = 0
-	}
-	if clipEndMs < clipStartMs {
-		clipEndMs = clipStartMs
-	}
-	if len(spans) == 0 {
-		return clipStartMs, clipEndMs
-	}
-	mappedStart := MapClipMsToEpisodeMs(spans, clipStartMs)
-	mappedEnd := mapClipEndMsToEpisodeMs(spans, clipEndMs)
-	if mappedEnd < mappedStart {
-		mappedEnd = mappedStart
-	}
-	return mappedStart, mappedEnd
-}
-
-func mapClipEndMsToEpisodeMs(spans []SpeechSpanMap, clipEndMs int64) int64 {
-	if len(spans) == 0 {
-		return max(int64(0), clipEndMs)
-	}
-	if clipEndMs <= spans[0].ClipStartMs {
-		return spans[0].OrigStartMs
-	}
-	for _, sp := range spans {
-		if clipEndMs > sp.ClipStartMs && clipEndMs <= sp.ClipEndMs {
-			mapped := sp.OrigStartMs + (clipEndMs - sp.ClipStartMs)
-			return min(mapped, sp.OrigEndMs)
-		}
-		if clipEndMs <= sp.ClipStartMs {
-			return sp.OrigStartMs
-		}
-	}
-	return spans[len(spans)-1].OrigEndMs
-}
-
-type spanOverlap struct {
-	span    SpeechSpanMap
-	ovStart int64
-	ovEnd   int64
-}
-
-func RemapClipSegmentsToEpisode(spans []SpeechSpanMap, segs []provider.ASRSegment) []provider.ASRSegment {
-	if len(spans) == 0 || len(segs) == 0 {
-		return segs
-	}
-
-	out := make([]provider.ASRSegment, 0, len(segs))
-	for _, seg := range segs {
-		cStart := max(int64(0), seg.StartMs)
-		cEnd := max(cStart, seg.EndMs)
-
-		if cStart == cEnd {
-			msS, msE := MapClipRangeToEpisodeMs(spans, cStart, cEnd)
-			mapped := seg
-			mapped.StartMs = msS
-			mapped.EndMs = msE
-			out = append(out, mapped)
-			continue
-		}
-
-		var overlaps []spanOverlap
-		for _, sp := range spans {
-			s := max(cStart, sp.ClipStartMs)
-			e := min(cEnd, sp.ClipEndMs)
-			if e > s {
-				overlaps = append(overlaps, spanOverlap{span: sp, ovStart: s, ovEnd: e})
-			}
-		}
-
-		if len(overlaps) == 0 {
-			msS, msE := MapClipRangeToEpisodeMs(spans, cStart, cEnd)
-			mapped := seg
-			mapped.StartMs = msS
-			mapped.EndMs = msE
-			out = append(out, mapped)
-			continue
-		}
-
-		if len(overlaps) == 1 {
-			ov := overlaps[0]
-			mapped := seg
-			mapped.StartMs = ov.span.OrigStartMs + (ov.ovStart - ov.span.ClipStartMs)
-			mapped.EndMs = min(ov.span.OrigEndMs, ov.span.OrigStartMs+(ov.ovEnd-ov.span.ClipStartMs))
-			out = append(out, mapped)
-			continue
-		}
-
-		hasGap := false
-		for i := 1; i < len(overlaps); i++ {
-			if overlaps[i].span.OrigStartMs > overlaps[i-1].span.OrigEndMs {
-				hasGap = true
-				break
-			}
-		}
-		if !hasGap {
-			first := overlaps[0]
-			last := overlaps[len(overlaps)-1]
-			mapped := seg
-			mapped.StartMs = first.span.OrigStartMs + (first.ovStart - first.span.ClipStartMs)
-			mapped.EndMs = min(last.span.OrigEndMs, last.span.OrigStartMs+(last.ovEnd-last.span.ClipStartMs))
-			out = append(out, mapped)
-			continue
-		}
-
-		text := strings.TrimSpace(seg.Text)
-		runes := []rune(text)
-		if len(runes) < 2 {
-			best := overlaps[0]
-			for _, ov := range overlaps[1:] {
-				if ov.ovEnd-ov.ovStart > best.ovEnd-best.ovStart {
-					best = ov
-				}
-			}
-			mapped := seg
-			mapped.StartMs = best.span.OrigStartMs + (best.ovStart - best.span.ClipStartMs)
-			mapped.EndMs = min(best.span.OrigEndMs, best.span.OrigStartMs+(best.ovEnd-best.span.ClipStartMs))
-			out = append(out, mapped)
-			continue
-		}
-
-		var totalDur int64
-		for _, ov := range overlaps {
-			totalDur += ov.ovEnd - ov.ovStart
-		}
-		cuts := make([]int, len(overlaps)+1)
-		cuts[len(overlaps)] = len(runes)
-		var accDur int64
-		for i := 0; i < len(overlaps)-1; i++ {
-			accDur += overlaps[i].ovEnd - overlaps[i].ovStart
-			target := int(math.Round(float64(len(runes)) * float64(accDur) / float64(totalDur)))
-			target = max(cuts[i], min(len(runes), target))
-			cuts[i+1] = snapSplitBoundary(runes, cuts[i], len(runes), target)
-		}
-
-		emitted := false
-		for i, ov := range overlaps {
-			part := strings.TrimSpace(string(runes[cuts[i]:cuts[i+1]]))
-			if part == "" {
-				continue
-			}
-			mapped := seg
-			mapped.StartMs = ov.span.OrigStartMs + (ov.ovStart - ov.span.ClipStartMs)
-			mapped.EndMs = min(ov.span.OrigEndMs, ov.span.OrigStartMs+(ov.ovEnd-ov.span.ClipStartMs))
-			mapped.Text = part
-			out = append(out, mapped)
-			emitted = true
-		}
-		if !emitted {
-			best := overlaps[0]
-			for _, ov := range overlaps[1:] {
-				if ov.ovEnd-ov.ovStart > best.ovEnd-best.ovStart {
-					best = ov
-				}
-			}
-			mapped := seg
-			mapped.StartMs = best.span.OrigStartMs + (best.ovStart - best.span.ClipStartMs)
-			mapped.EndMs = min(best.span.OrigEndMs, best.span.OrigStartMs+(best.ovEnd-best.span.ClipStartMs))
-			out = append(out, mapped)
-		}
-	}
-	return out
-}
-
-func snapSplitBoundary(runes []rune, minPos, maxPos, target int) int {
-	if target <= minPos || target >= maxPos {
-		return target
-	}
-	radius := min(12, max(2, (maxPos-minPos)/4))
-	bestPos := target
-	bestRank := 0
-	bestDist := radius + 1
-	for d := 0; d <= radius; d++ {
-		for _, sign := range []int{-1, 1} {
-			if d == 0 && sign == 1 {
-				continue
-			}
-			pos := target + sign*d
-			if pos <= minPos || pos >= maxPos {
-				continue
-			}
-			rank := boundaryRank(runes[pos-1], runes[pos])
-			if rank > bestRank || (rank == bestRank && rank > 0 && d < bestDist) {
-				bestRank = rank
-				bestPos = pos
-				bestDist = d
-			}
-		}
-	}
-	return bestPos
-}
-
-func boundaryRank(prev, next rune) int {
-	switch prev {
-	case '。', '！', '？', '；', '.', '!', '?', ';':
-		return 3
-	case '，', '、', ',', ':':
-		return 2
-	}
-	if unicode.IsSpace(prev) || unicode.IsSpace(next) {
-		return 1
-	}
-	return 0
 }

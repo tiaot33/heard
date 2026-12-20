@@ -3,7 +3,6 @@ package voiceprint
 import (
 	"cmp"
 	"context"
-	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
@@ -347,7 +346,6 @@ type resolvedAsset struct {
 	asset         db.AudioAsset
 	audioPath     string
 	sessionOffMs  int64
-	speechMap     []db.SpeechSpanMap
 	channelCount  int
 	channelProbed bool
 }
@@ -374,15 +372,10 @@ func ResolveFileSpans(
 		if err != nil {
 			return nil, fmt.Errorf("resolve asset %s audio path: %w", a.ID, err)
 		}
-		var spMap []db.SpeechSpanMap
-		if strings.TrimSpace(a.SpeechMapJSON) != "" {
-			_ = json.Unmarshal([]byte(a.SpeechMapJSON), &spMap)
-		}
 		ra := &resolvedAsset{
 			asset:        a,
 			audioPath:    audioPath,
 			sessionOffMs: computeAssetOffsetMs(sess.StartedAt, a.StartedAt),
-			speechMap:    spMap,
 		}
 		primaries = append(primaries, ra)
 		byID[a.ID] = ra
@@ -438,11 +431,7 @@ func ResolveFileSpans(
 			}
 		}
 
-		mappedIntervals := mapEpisodeIntervalToFile(ra.asset.SourceOffsetMs, ra.asset.SourceEndMs, ra.speechMap, localStart, localEnd)
-		for _, iv := range mappedIntervals {
-			if iv.end <= iv.start {
-				continue
-			}
+		if iv, ok := mapEpisodeIntervalToFile(ra.asset.SourceOffsetMs, ra.asset.SourceEndMs, localStart, localEnd); ok {
 			out = append(out, FileAudioSpan{
 				AssetID:     ra.asset.ID,
 				AudioPath:   ra.audioPath,
@@ -455,41 +444,20 @@ func ResolveFileSpans(
 	return out, nil
 }
 
-func mapEpisodeIntervalToFile(sourceOffsetMs, sourceEndMs int64, speechMap []db.SpeechSpanMap, localStart, localEnd int64) []interval {
+func mapEpisodeIntervalToFile(sourceOffsetMs, sourceEndMs, localStart, localEnd int64) (interval, bool) {
 	if sourceOffsetMs < 0 {
 		sourceOffsetMs = 0
 	}
-	if len(speechMap) == 0 {
-		fs := sourceOffsetMs + localStart
-		fe := sourceOffsetMs + localEnd
-		if sourceEndMs > sourceOffsetMs {
-			fs = max(sourceOffsetMs, min(sourceEndMs, fs))
-			fe = max(fs, min(sourceEndMs, fe))
-		}
-		if fe <= fs {
-			return nil
-		}
-		return []interval{{start: fs, end: fe}}
+	fs := sourceOffsetMs + localStart
+	fe := sourceOffsetMs + localEnd
+	if sourceEndMs > sourceOffsetMs {
+		fs = max(sourceOffsetMs, min(sourceEndMs, fs))
+		fe = max(fs, min(sourceEndMs, fe))
 	}
-
-	var out []interval
-	for _, sm := range speechMap {
-		s := max(localStart, sm.OrigStartMs)
-		e := min(localEnd, sm.OrigEndMs)
-		if e <= s {
-			continue
-		}
-		fs := sourceOffsetMs + s
-		fe := sourceOffsetMs + e
-		if sourceEndMs > sourceOffsetMs {
-			fs = max(sourceOffsetMs, min(sourceEndMs, fs))
-			fe = max(fs, min(sourceEndMs, fe))
-		}
-		if fe > fs {
-			out = append(out, interval{start: fs, end: fe})
-		}
+	if fe <= fs {
+		return interval{}, false
 	}
-	return out
+	return interval{start: fs, end: fe}, true
 }
 
 func ExtractSpeakerSlices(

@@ -355,7 +355,6 @@ func buildPipelineWorkerWithVoiceprint(cfg config.Config, store *db.Store, emb p
 		SileroThreshold:    cfg.VADSileroThreshold,
 		MinGap:             cfg.VADMinGap,
 		MaxEpisodeDuration: cfg.VADMaxEpisodeDuration,
-		TrimSilenceGap:     cfg.VADTrimSilenceGap,
 		MinSpeechDuration:  cfg.VADMinSpeechDuration,
 		Padding:            cfg.VADPadding,
 		FFmpegNoiseDB:      cfg.VADFFmpegNoiseDB,

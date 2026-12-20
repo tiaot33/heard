@@ -1572,3 +1572,129 @@ func TestWorkerCorrectionNormalizesAndDeduplicatesGlossaryWhitespace(t *testing.
 		t.Fatalf("window 2 prompt unexpectedly contained conflicting glossary term '飞舒':\n%s", prompt)
 	}
 }
+
+type stubStaticASR struct {
+	segs []provider.ASRSegment
+}
+
+func (s stubStaticASR) Transcribe(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
+	return slices.Clone(s.segs), nil
+}
+
+func TestWorkerClipExtractClampsOutOfBoundsASRTimestamps(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "clip_clamp.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ingestSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger, ingest.WithContinuousAudio(ingest.ContinuousAudioConfig{
+		Enabled:     true,
+		MinDuration: 10 * time.Second,
+	}))
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+
+	wavPath := filepath.Join(t.TempDir(), "long.wav")
+	synthesizeMonoPatternWAV(t, wavPath, 16000, []struct {
+		durSec float64
+		freqHz float64
+	}{{20.0, 440}})
+	rawBytes, err := os.ReadFile(wavPath)
+	if err != nil {
+		t.Fatalf("read wav: %v", err)
+	}
+	sum := sha256.Sum256(rawBytes)
+	t0 := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
+
+	res, err := ingestSvc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "offline_bean",
+		ChannelLayout: "mono_mixed",
+		Codec:         "wav",
+		StartedAt:     t0.Format(time.RFC3339),
+		EndedAt:       t0.Add(20 * time.Second).Format(time.RFC3339),
+		DurationMs:    new(int64(20_000)),
+		SHA256:        hex.EncodeToString(sum[:]),
+	}, "long.wav", bytes.NewReader(rawBytes))
+	if err != nil {
+		t.Fatalf("IngestStream: %v", err)
+	}
+
+	worker, err := NewWorker(WorkerConfig{
+		Store:   store,
+		DataDir: dataDir,
+		ASR: stubStaticASR{
+			segs: []provider.ASRSegment{
+				{StartMs: -200, EndMs: 900, Speaker: "spk_0", Text: "开头正常内容。", Confidence: 0.95},
+				{StartMs: 3200, EndMs: 5000, Speaker: "spk_1", Text: "结尾超时但文字保留。", Confidence: 0.93},
+				{StartMs: 4700, EndMs: 5200, Speaker: "spk_0", Text: "完全超出片段尾部。", Confidence: 0.91},
+			},
+		},
+		VAD: VADConfig{
+			Mode:               "ffmpeg",
+			MinGap:             3 * time.Second,
+			MaxEpisodeDuration: 20 * time.Second,
+			MinSpeechDuration:  1 * time.Second,
+			Padding:            0,
+		},
+		VADDetector: stubVADDetector{
+			segments: []SpeechSegment{
+				{StartMs: 6_000, EndMs: 10_500},
+			},
+		},
+		ShortEpisodeMaxDuration: 60 * time.Second,
+		Logger:                  logger,
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	for range 4 {
+		processed, err := worker.ProcessNext(ctx)
+		if err != nil {
+			t.Fatalf("ProcessNext: %v", err)
+		}
+		if !processed {
+			break
+		}
+	}
+
+	var sessID string
+	if err := store.Reader().QueryRowContext(ctx, `
+		SELECT id FROM sessions WHERE source_recording_id = ?
+	`, res.RawRecordingID).Scan(&sessID); err != nil {
+		t.Fatalf("query sliced session: %v", err)
+	}
+
+	segs, err := store.ListTranscriptSegments(ctx, sessID)
+	if err != nil {
+		t.Fatalf("ListTranscriptSegments: %v", err)
+	}
+	if len(segs) != 3 {
+		t.Fatalf("len(segs) = %d, want 3: %+v", len(segs), segs)
+	}
+
+	want := []struct {
+		start int64
+		end   int64
+		text  string
+	}{
+		{0, 900, "开头正常内容。"},
+		{3200, 4500, "结尾超时但文字保留。"},
+		{4500, 4500, "完全超出片段尾部。"},
+	}
+	for i, w := range want {
+		if segs[i].StartMs != w.start || segs[i].EndMs != w.end || segs[i].Text != w.text {
+			t.Fatalf("seg[%d] = [%d, %d] %q, want [%d, %d] %q",
+				i, segs[i].StartMs, segs[i].EndMs, segs[i].Text, w.start, w.end, w.text)
+		}
+	}
+}

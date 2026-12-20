@@ -110,7 +110,6 @@
 | `vad.silero_threshold` | `HEARD_VAD_SILERO_THRESHOLD` | `--vad-silero-threshold` | `float64` | `0.5` | 须严格在 `(0, 1)` 之间；Silero 语音概率阈值 |
 | `vad.min_gap` | `HEARD_VAD_MIN_GAP` | `--vad-min-gap` | `duration` | `"3m"` | 须 `> 0`；切分相邻独立会话的最小连续静音间隔 |
 | `vad.max_episode_duration` | `HEARD_VAD_MAX_EPISODE_DURATION` | `--vad-max-episode-duration` | `duration` | `"45m"` | 须 `> 0`；单个切分会话的最大时长上限 |
-| `vad.trim_silence_gap` | `HEARD_VAD_TRIM_SILENCE_GAP` | `--vad-trim-silence-gap` | `duration` | `"20s"` | 须 `>= 0`；送 ASR 前裁剪片段内部不短于该值的静音（`"0s"` 关闭裁剪） |
 | `vad.min_speech_duration` | `HEARD_VAD_MIN_SPEECH_DURATION` | `--vad-min-speech-duration` | `duration` | `"2s"` | 须 `>= 0`；保留片段所需的最短累计有效人声时长 |
 | `vad.padding` | `HEARD_VAD_PADDING` | `--vad-padding` | `duration` | `"500ms"` | 须 `>= 0`；有效语音段前后保留的缓冲时长 |
 | `vad.ffmpeg_noise_db` | `HEARD_VAD_FFMPEG_NOISE_DB` | `--vad-ffmpeg-noise-db` | `float64` | `-35` | 须在 `[-90, -5]` 之间；`ffmpeg silencedetect` 静音门限（dB） |

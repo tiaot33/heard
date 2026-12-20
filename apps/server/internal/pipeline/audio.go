@@ -136,11 +136,6 @@ func formatFFmpegSeconds(ms int64) string {
 	return strconv.FormatFloat(float64(ms)/1000.0, 'f', 3, 64)
 }
 
-const (
-	maxInlineFilterSpans = 64
-	clipExtractBatchSize = 32
-)
-
 func runFFmpeg(ctx context.Context, ffmpegBin string, args []string, op string) error {
 	cmd := exec.CommandContext(ctx, ffmpegBin, args...)
 	var stderr limitedBuffer
@@ -156,27 +151,11 @@ func runFFmpeg(ctx context.Context, ffmpegBin string, args []string, op string) 
 	return nil
 }
 
-func extractInlineFilterSpans(ctx context.Context, ffmpegBin, inputPath, outPath string, sourceOffsetMs, sourceEndMs int64, spans []SpeechSpanMap) error {
-	minOrig := spans[0].OrigStartMs
-	maxOrig := spans[0].OrigEndMs
-	for _, sp := range spans[1:] {
-		if sp.OrigStartMs < minOrig {
-			minOrig = sp.OrigStartMs
-		}
-		if sp.OrigEndMs > maxOrig {
-			maxOrig = sp.OrigEndMs
-		}
-	}
-	if minOrig < 0 {
-		minOrig = 0
-	}
-	seekMs := sourceOffsetMs + minOrig
-	windowDurMs := maxOrig - minOrig
-	if sourceEndMs > seekMs && windowDurMs <= 0 {
-		windowDurMs = sourceEndMs - seekMs
-	}
-	if windowDurMs <= 0 {
-		return permanentErrorf("invalid speech map window duration")
+const hybridAccurateSeekTailMs int64 = 5_000
+
+func buildExtractSpeechClipArgs(inputPath, outPath string, sourceOffsetMs, sourceEndMs int64) []string {
+	if sourceOffsetMs < 0 {
+		sourceOffsetMs = 0
 	}
 
 	args := []string{
@@ -185,111 +164,30 @@ func extractInlineFilterSpans(ctx context.Context, ffmpegBin, inputPath, outPath
 		"-nostdin",
 		"-y",
 	}
-	if seekMs > 0 {
-		args = append(args, "-ss", formatFFmpegSeconds(seekMs))
-	}
-	args = append(args, "-t", formatFFmpegSeconds(windowDurMs), "-i", inputPath, "-vn")
-
-	if len(spans) == 1 {
-		args = append(args, "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", outPath)
-		return runFFmpeg(ctx, ffmpegBin, args, "ffmpeg extract speech clip")
-	}
-
-	var filter strings.Builder
-	var labels strings.Builder
-	for i, sp := range spans {
-		fmt.Fprintf(&filter, "[0:a]atrim=start=%s:end=%s,asetpts=PTS-STARTPTS[s%d];",
-			formatFFmpegSeconds(sp.OrigStartMs-minOrig),
-			formatFFmpegSeconds(sp.OrigEndMs-minOrig),
-			i,
+	if sourceOffsetMs > hybridAccurateSeekTailMs {
+		args = append(args,
+			"-ss", formatFFmpegSeconds(sourceOffsetMs-hybridAccurateSeekTailMs),
+			"-i", inputPath,
+			"-vn",
+			"-ss", formatFFmpegSeconds(hybridAccurateSeekTailMs),
 		)
-		fmt.Fprintf(&labels, "[s%d]", i)
-	}
-	fmt.Fprintf(&filter, "%sconcat=n=%d:v=0:a=1[out]", labels.String(), len(spans))
-
-	args = append(args, "-filter_complex", filter.String(), "-map", "[out]", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", outPath)
-	return runFFmpeg(ctx, ffmpegBin, args, "ffmpeg extract speech clip")
-}
-
-func quoteFFmpegConcatPath(p string) string {
-	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
-}
-
-func ExtractSpeechClipWAV(ctx context.Context, ffmpegBin, inputPath, outPath string, sourceOffsetMs, sourceEndMs int64, speechMap []SpeechSpanMap) error {
-	ffmpegBin = cmp.Or(strings.TrimSpace(ffmpegBin), "ffmpeg")
-	if sourceOffsetMs < 0 {
-		sourceOffsetMs = 0
-	}
-
-	if len(speechMap) == 0 {
-		args := []string{
-			"-hide_banner",
-			"-loglevel", "error",
-			"-nostdin",
-			"-y",
-		}
+	} else {
+		args = append(args, "-i", inputPath, "-vn")
 		if sourceOffsetMs > 0 {
 			args = append(args, "-ss", formatFFmpegSeconds(sourceOffsetMs))
 		}
-		if sourceEndMs > sourceOffsetMs {
-			args = append(args, "-t", formatFFmpegSeconds(sourceEndMs-sourceOffsetMs))
-		}
-		args = append(args, "-i", inputPath, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", outPath)
-		if err := runFFmpeg(ctx, ffmpegBin, args, "ffmpeg extract speech clip"); err != nil {
-			return err
-		}
-	} else {
-		valid := make([]SpeechSpanMap, 0, len(speechMap))
-		for _, sp := range speechMap {
-			if sp.OrigEndMs > sp.OrigStartMs {
-				valid = append(valid, sp)
-			}
-		}
-		if len(valid) == 0 {
-			return permanentErrorf("speech map has no positive-duration spans")
-		}
+	}
+	if sourceEndMs > sourceOffsetMs {
+		args = append(args, "-t", formatFFmpegSeconds(sourceEndMs-sourceOffsetMs))
+	}
+	return append(args, "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", outPath)
+}
 
-		if len(valid) <= maxInlineFilterSpans {
-			if err := extractInlineFilterSpans(ctx, ffmpegBin, inputPath, outPath, sourceOffsetMs, sourceEndMs, valid); err != nil {
-				return err
-			}
-		} else {
-			batchDir, err := os.MkdirTemp(filepath.Dir(outPath), "heard-clip-batches-*")
-			if err != nil {
-				return fmt.Errorf("create clip batch temp dir: %w", err)
-			}
-			defer os.RemoveAll(batchDir)
-
-			var listBuf strings.Builder
-			batchIdx := 0
-			for start := 0; start < len(valid); start += clipExtractBatchSize {
-				end := min(len(valid), start+clipExtractBatchSize)
-				batchPath := filepath.Join(batchDir, fmt.Sprintf("batch-%04d.wav", batchIdx))
-				if err := extractInlineFilterSpans(ctx, ffmpegBin, inputPath, batchPath, sourceOffsetMs, sourceEndMs, valid[start:end]); err != nil {
-					return err
-				}
-				fmt.Fprintf(&listBuf, "file %s\n", quoteFFmpegConcatPath(batchPath))
-				batchIdx++
-			}
-			listPath := filepath.Join(batchDir, "concat.txt")
-			if err := os.WriteFile(listPath, []byte(listBuf.String()), 0o600); err != nil {
-				return fmt.Errorf("write ffmpeg concat list: %w", err)
-			}
-			concatArgs := []string{
-				"-hide_banner",
-				"-loglevel", "error",
-				"-nostdin",
-				"-y",
-				"-f", "concat",
-				"-safe", "0",
-				"-i", listPath,
-				"-c", "copy",
-				outPath,
-			}
-			if err := runFFmpeg(ctx, ffmpegBin, concatArgs, "ffmpeg concat speech clip batches"); err != nil {
-				return err
-			}
-		}
+func ExtractSpeechClipWAV(ctx context.Context, ffmpegBin, inputPath, outPath string, sourceOffsetMs, sourceEndMs int64) error {
+	ffmpegBin = cmp.Or(strings.TrimSpace(ffmpegBin), "ffmpeg")
+	args := buildExtractSpeechClipArgs(inputPath, outPath, sourceOffsetMs, sourceEndMs)
+	if err := runFFmpeg(ctx, ffmpegBin, args, "ffmpeg extract speech clip"); err != nil {
+		return err
 	}
 
 	info, statErr := os.Stat(outPath)

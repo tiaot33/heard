@@ -279,3 +279,78 @@ func TestCompleteSliceJobAndSliceOnlyClaim(t *testing.T) {
 		t.Fatalf("ClaimNextSliceJob must not claim transcribe jobs: ok=%v err=%v", ok, err)
 	}
 }
+
+func TestOpenExistingDBWithLegacyExtraAssetColumn(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "legacy_extra_col.db")
+	store, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open initial: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		ALTER TABLE audio_assets ADD COLUMN legacy_unused_json TEXT NOT NULL DEFAULT ''
+	`); err != nil {
+		t.Fatalf("add legacy column: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close initial: %v", err)
+	}
+
+	reopened, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen DB with extra column: %v", err)
+	}
+	defer reopened.Close()
+
+	t0 := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	ts := FormatTimestamp(t0)
+	if _, err := reopened.Writer().ExecContext(ctx, `
+		INSERT INTO raw_recordings (
+			id, sha256, storage_path, byte_size, original_filename,
+			source_type, channel_layout, codec, started_at, ended_at, duration_ms,
+			meta_json, timestamp_trusted, status, created_at, updated_at
+		) VALUES ('raw-legacy', 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd', 'archive/2026/12/raw.ogg', 5000, 'raw.ogg', 'offline_bean', 'mono_mixed', 'opus', ?, ?, 3600000, '{}', 1, 'queued', ?, ?)
+	`, ts, FormatTimestamp(t0.Add(time.Hour)), ts, ts); err != nil {
+		t.Fatalf("seed raw: %v", err)
+	}
+	if _, err := reopened.Writer().ExecContext(ctx, `
+		INSERT INTO jobs (id, session_id, asset_id, raw_recording_id, job_type, status, stage, created_at, updated_at)
+		VALUES ('job-legacy', NULL, NULL, 'raw-legacy', 'slice', 'queued', 'ingested', ?, ?)
+	`, ts, ts); err != nil {
+		t.Fatalf("seed slice job: %v", err)
+	}
+
+	j, ok, err := reopened.ClaimNextSliceJob(ctx, t0.Add(time.Second), 5*time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("ClaimNextSliceJob = (%v, %v)", ok, err)
+	}
+	if err := reopened.CompleteSliceJob(ctx, SliceCompletion{
+		JobID:          j.ID,
+		LeaseToken:     j.LeaseToken,
+		RawRecordingID: "raw-legacy",
+		Episodes: []SlicedEpisodeInsert{{
+			Kind:           SessionKindConversation,
+			StartedAt:      FormatTimestamp(t0.Add(5 * time.Minute)),
+			EndedAt:        FormatTimestamp(t0.Add(10 * time.Minute)),
+			DurationMs:     300000,
+			SourceOffsetMs: 300000,
+			SourceEndMs:    600000,
+		}},
+		Now: t0.Add(2 * time.Second),
+	}); err != nil {
+		t.Fatalf("CompleteSliceJob on DB with extra column: %v", err)
+	}
+
+	var sessID, assetID string
+	if err := reopened.Reader().QueryRowContext(ctx, `SELECT id, primary_asset_id FROM sessions WHERE source_recording_id = 'raw-legacy'`).Scan(&sessID, &assetID); err != nil {
+		t.Fatalf("query sliced session: %v", err)
+	}
+	asset, err := reopened.GetAudioAsset(ctx, assetID)
+	if err != nil || asset.SourceOffsetMs != 300000 || asset.SourceEndMs != 600000 {
+		t.Fatalf("GetAudioAsset = (%+v, %v)", asset, err)
+	}
+	list, err := reopened.ListSessionAudioAssets(ctx, sessID)
+	if err != nil || len(list) != 1 || list[0].ID != assetID {
+		t.Fatalf("ListSessionAudioAssets = (%+v, %v)", list, err)
+	}
+}

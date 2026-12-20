@@ -1,6 +1,7 @@
 package voiceprint
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -312,10 +313,6 @@ func TestExtractSpeakerSlicesRawRecordingOffsetAndDualTrack(t *testing.T) {
 		t.Fatalf("generate test stereo wav: %v: %s", err, string(out))
 	}
 
-	speechMapJSON, _ := json.Marshal([]db.SpeechSpanMap{
-		{OrigStartMs: 0, OrigEndMs: 2500, ClipStartMs: 0, ClipEndMs: 2500},
-		{OrigStartMs: 3500, OrigEndMs: 6000, ClipStartMs: 2500, ClipEndMs: 5000},
-	})
 	sess := db.Session{
 		ID:         "s-raw",
 		SourceType: "offline_bean",
@@ -332,12 +329,24 @@ func TestExtractSpeakerSlicesRawRecordingOffsetAndDualTrack(t *testing.T) {
 			StoragePath:    "archive/2026/12/raw.wav",
 			SourceOffsetMs: 5000,
 			SourceEndMs:    11000,
-			SpeechMapJSON:  string(speechMapJSON),
 		},
 	}
 	segs := []db.TranscriptSegment{
 		{SessionID: "s-raw", AssetID: "a-raw", SpeakerLabel: "spk_0", StartMs: 0, EndMs: 2500},
 		{SessionID: "s-raw", AssetID: "a-raw", SpeakerLabel: "spk_0", StartMs: 3500, EndMs: 6000},
+	}
+
+	resolved, err := ResolveFileSpans(t.Context(), dataDir, sess, assets, "spk_0", []CleanSpan{
+		{AssetID: "a-raw", SessionStartMs: 0, SessionEndMs: 2500},
+		{AssetID: "a-raw", SessionStartMs: 3500, SessionEndMs: 6000},
+	})
+	if err != nil {
+		t.Fatalf("ResolveFileSpans: %v", err)
+	}
+	if len(resolved) != 2 ||
+		resolved[0].FileStartMs != 5000 || resolved[0].FileEndMs != 7500 ||
+		resolved[1].FileStartMs != 8500 || resolved[1].FileEndMs != 11000 {
+		t.Fatalf("unexpected resolved file spans: %+v", resolved)
 	}
 
 	outDir := filepath.Join(t.TempDir(), "slices")
@@ -358,6 +367,82 @@ func TestExtractSpeakerSlicesRawRecordingOffsetAndDualTrack(t *testing.T) {
 	if probe.Channels != 1 || probe.SampleRateHz != 16000 || probe.DurationMs < 4500 || probe.DurationMs > 5500 {
 		t.Fatalf("unexpected rendered slice probe: %+v", probe)
 	}
+
+	t.Run("compressed_ogg_offset_accuracy", func(t *testing.T) {
+		oggPath := filepath.Join(archiveDir, "long.ogg")
+		genOgg := exec.CommandContext(t.Context(), ffmpegBin,
+			"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+			"-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=120",
+			"-f", "lavfi", "-i", "sine=f=1000:r=16000:d=2",
+			"-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=10",
+			"-filter_complex", "[0:a][1:a][2:a]concat=n=3:v=0:a=1[a]",
+			"-map", "[a]", "-c:a", "libopus", "-b:a", "24k", oggPath,
+		)
+		if out, err := genOgg.CombinedOutput(); err != nil {
+			t.Skipf("ffmpeg libopus encoder unavailable: %v (%s)", err, bytes.TrimSpace(out))
+		}
+		oggSess := db.Session{
+			ID:         "s-ogg",
+			SourceType: "offline_bean",
+			StartedAt:  "2026-12-14T10:01:58Z",
+		}
+		oggAssets := []db.AudioAsset{
+			{
+				ID:             "a-ogg",
+				SessionID:      "s-ogg",
+				Role:           "primary",
+				ChannelLayout:  "mono_mixed",
+				StartedAt:      "2026-12-14T10:01:58Z",
+				DurationMs:     8000,
+				StoragePath:    "archive/2026/12/long.ogg",
+				SourceOffsetMs: 118000,
+				SourceEndMs:    126000,
+			},
+		}
+		oggSegs := []db.TranscriptSegment{
+			{SessionID: "s-ogg", AssetID: "a-ogg", SpeakerLabel: "spk_0", StartMs: 1000, EndMs: 5000},
+		}
+		oggSpans, err := ResolveFileSpans(t.Context(), dataDir, oggSess, oggAssets, "spk_0", []CleanSpan{
+			{AssetID: "a-ogg", SessionStartMs: 1000, SessionEndMs: 5000},
+		})
+		if err != nil {
+			t.Fatalf("ResolveFileSpans ogg: %v", err)
+		}
+		if len(oggSpans) != 1 || oggSpans[0].FileStartMs != 119000 || oggSpans[0].FileEndMs != 123000 {
+			t.Fatalf("unexpected ogg file spans: %+v", oggSpans)
+		}
+		oggOutDir := filepath.Join(t.TempDir(), "ogg-slices")
+		if err := os.MkdirAll(oggOutDir, 0o755); err != nil {
+			t.Fatalf("mkdir oggOutDir: %v", err)
+		}
+		oggSlices, err := ExtractSpeakerSlices(t.Context(), ffmpegBin, dataDir, oggSess, oggAssets, oggSegs, nil, oggOutDir)
+		if err != nil {
+			t.Fatalf("ExtractSpeakerSlices ogg: %v", err)
+		}
+		if len(oggSlices) != 1 || oggSlices[0].SelectedMs != 4000 {
+			t.Fatalf("unexpected ogg slices: %+v", oggSlices)
+		}
+		rawWav, err := os.ReadFile(oggSlices[0].AudioPath)
+		if err != nil {
+			t.Fatalf("read ogg slice wav: %v", err)
+		}
+		dataIdx := bytes.Index(rawWav, []byte("data"))
+		if dataIdx < 0 || dataIdx+8 > len(rawWav) {
+			t.Fatalf("ogg slice wav missing data chunk")
+		}
+		pcm := rawWav[dataIdx+8:]
+		onsetMs := -1.0
+		for i := 0; i+1 < len(pcm); i += 2 {
+			v := int16(binary.LittleEndian.Uint16(pcm[i : i+2]))
+			if v >= 2000 || v <= -2000 {
+				onsetMs = float64(i/2) * 1000.0 / 16000.0
+				break
+			}
+		}
+		if onsetMs < 0 || math.Abs(onsetMs-1000.0) >= 50.0 {
+			t.Fatalf("ogg voiceprint slice tone onset = %.2f ms, want 1000 ms (<50ms drift)", onsetMs)
+		}
+	})
 
 	dualSess := db.Session{
 		ID:         "s-dual",
