@@ -66,23 +66,55 @@ func WithWebHandler(webHandler *web.Handler) HandlerOption {
 	}
 }
 
+type LocalInferNodeStatus struct {
+	Configured        bool   `json:"configured"`
+	Discovered        bool   `json:"discovered"`
+	Active            bool   `json:"active"`
+	Online            bool   `json:"online"`
+	URL               string `json:"url,omitempty"`
+	Device            string `json:"device,omitempty"`
+	ModelsLoaded      bool   `json:"models_loaded"`
+	ActiveJobs        int    `json:"active_jobs"`
+	QueuedJobs        int    `json:"queued_jobs"`
+	MaxQueueSize      int    `json:"max_queue_size"`
+	QueueDepth        int    `json:"queue_depth"`
+	VoiceprintModelID string `json:"voiceprint_model_id,omitempty"`
+	VoiceprintDim     int    `json:"voiceprint_dim,omitzero"`
+	LastCheckedAt     string `json:"last_checked_at,omitempty"`
+	LastError         string `json:"last_error,omitempty"`
+}
+
 type Capabilities struct {
-	Version             string `json:"version"`
-	MaxUploadBytes      int64  `json:"max_upload_bytes"`
-	Timezone            string `json:"timezone"`
-	ASRConfigured       bool   `json:"asr_configured"`
-	ASRBackend          string `json:"asr_backend"`
-	LocalInferActive    bool   `json:"local_infer_active"`
-	LocalInferOnline    bool   `json:"local_infer_online"`
-	LLMConfigured       bool   `json:"llm_configured"`
-	CorrectionEnabled   bool   `json:"correction_enabled"`
-	EmbeddingConfigured bool   `json:"embedding_configured"`
-	VoiceprintEnabled   bool   `json:"voiceprint_enabled"`
+	Version             string                `json:"version"`
+	MaxUploadBytes      int64                 `json:"max_upload_bytes"`
+	Timezone            string                `json:"timezone"`
+	ASRConfigured       bool                  `json:"asr_configured"`
+	ASRBackend          string                `json:"asr_backend"`
+	LocalInferActive    bool                  `json:"local_infer_active"`
+	LocalInferOnline    bool                  `json:"local_infer_online"`
+	LocalInfer          *LocalInferNodeStatus `json:"local_infer,omitempty"`
+	LLMConfigured       bool                  `json:"llm_configured"`
+	CorrectionEnabled   bool                  `json:"correction_enabled"`
+	EmbeddingConfigured bool                  `json:"embedding_configured"`
+	VoiceprintEnabled   bool                  `json:"voiceprint_enabled"`
+}
+
+type OpsStatus struct {
+	ASRConfigured     bool                  `json:"asr_configured"`
+	ASRBackend        string                `json:"asr_backend"`
+	VoiceprintEnabled bool                  `json:"voiceprint_enabled"`
+	LocalInfer        *LocalInferNodeStatus `json:"local_infer,omitempty"`
 }
 
 func WithCapabilities(fn func() Capabilities) HandlerOption {
 	return func(h *Handler) {
 		h.capabilitiesFn = fn
+	}
+}
+
+func WithJobsWake(fn func()) HandlerOption {
+	return func(h *Handler) {
+		h.jobsWakeFn = fn
 	}
 }
 
@@ -111,6 +143,7 @@ type Handler struct {
 	appSvc                *service.Service
 	pullSync              *pullsync.Manager
 	capabilitiesFn        func() Capabilities
+	jobsWakeFn            func()
 	webArchiveDir         string
 	inboxDir              string
 	webHandler            *web.Handler
@@ -141,6 +174,7 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 	}
 	h.mux.HandleFunc("GET /healthz", h.handleHealthz)
 	h.mux.HandleFunc("GET /api/v1/capabilities", h.requireAuth(h.handleCapabilities))
+	h.mux.HandleFunc("GET /api/v1/ops/status", h.requireAuth(h.handleOpsStatus))
 	h.mux.HandleFunc("POST /api/v1/ingest/upload", h.requireAuth(h.handleUpload))
 	h.mux.HandleFunc("GET /api/v1/jobs/{job_id}", h.requireAuth(h.handleGetJob))
 	h.mux.HandleFunc("GET /api/v1/inbox/failed", h.requireAuth(h.handleListInboxFailed))
@@ -167,6 +201,7 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		h.mux.HandleFunc("GET /api/v1/voiceprint/status", h.requireAuth(h.handleVoiceprintStatus))
 		h.mux.HandleFunc("POST /api/v1/voiceprint/backfill", h.requireAuth(h.handleVoiceprintBackfill))
 		h.mux.HandleFunc("GET /api/v1/jobs", h.requireAuth(h.handleListJobs))
+		h.mux.HandleFunc("POST /api/v1/jobs/retry-failed", h.requireAuth(h.handleRetryAllFailedJobs))
 		h.mux.HandleFunc("POST /api/v1/jobs/{job_id}/retry", h.requireAuth(h.handleRetryJob))
 		h.mux.HandleFunc("GET /api/v1/raw-recordings", h.requireAuth(h.handleListRawRecordings))
 	}
@@ -238,7 +273,7 @@ func (h *Handler) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
-func (h *Handler) handleCapabilities(w http.ResponseWriter, _ *http.Request) {
+func (h *Handler) currentCapabilities() Capabilities {
 	var caps Capabilities
 	if h.capabilitiesFn != nil {
 		caps = h.capabilitiesFn()
@@ -258,7 +293,28 @@ func (h *Handler) handleCapabilities(w http.ResponseWriter, _ *http.Request) {
 	if caps.Timezone == "" {
 		caps.Timezone = time.Local.String()
 	}
-	writeJSON(w, http.StatusOK, caps)
+	return caps
+}
+
+func (h *Handler) handleCapabilities(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, h.currentCapabilities())
+}
+
+func (h *Handler) handleOpsStatus(w http.ResponseWriter, _ *http.Request) {
+	caps := h.currentCapabilities()
+	node := caps.LocalInfer
+	if node == nil {
+		node = &LocalInferNodeStatus{
+			Active: caps.LocalInferActive,
+			Online: caps.LocalInferOnline,
+		}
+	}
+	writeJSON(w, http.StatusOK, OpsStatus{
+		ASRConfigured:     caps.ASRConfigured,
+		ASRBackend:        caps.ASRBackend,
+		VoiceprintEnabled: caps.VoiceprintEnabled,
+		LocalInfer:        node,
+	})
 }
 
 func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
@@ -1148,7 +1204,25 @@ func (h *Handler) handleRetryJob(w http.ResponseWriter, r *http.Request) {
 		h.writeServiceError(w, "retry job", err)
 		return
 	}
+	if h.jobsWakeFn != nil {
+		h.jobsWakeFn()
+	}
 	writeJSON(w, http.StatusOK, job)
+}
+
+func (h *Handler) handleRetryAllFailedJobs(w http.ResponseWriter, r *http.Request) {
+	if !validateEmptyActionBody(w, r) {
+		return
+	}
+	out, err := h.appSvc.RetryAllFailedJobs(r.Context())
+	if err != nil {
+		h.writeServiceError(w, "retry all failed jobs", err)
+		return
+	}
+	if out.RetriedCount > 0 && h.jobsWakeFn != nil {
+		h.jobsWakeFn()
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (h *Handler) handleListRawRecordings(w http.ResponseWriter, r *http.Request) {

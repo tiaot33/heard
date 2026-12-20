@@ -427,7 +427,15 @@ func TestHTTPExtractorErrorClassificationAndRetryAfter(t *testing.T) {
 	}
 	input := []SliceInput{{SpeakerLabel: "spk_0", AudioPath: audioFile}}
 
-	for _, code := range []int{http.StatusBadRequest, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity} {
+	for _, code := range []int{
+		http.StatusBadRequest,
+		http.StatusUnauthorized,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusRequestEntityTooLarge,
+		http.StatusUnsupportedMediaType,
+		http.StatusUnprocessableEntity,
+	} {
 		statusToReturn.Store(int32(code))
 		retryAfterHeader.Store("")
 		_, err := ext.Extract(t.Context(), input)

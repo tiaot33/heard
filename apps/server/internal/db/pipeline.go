@@ -32,6 +32,7 @@ type AudioAsset struct {
 	IsFinalChunk     bool
 	Role             string
 	ASRDone          bool
+	ASRTracksDone    string
 	CorrectionDone   bool
 	SourceType       string
 	SourceApp        string
@@ -688,6 +689,100 @@ func (s *Store) RequeueJob(ctx context.Context, jobID, leaseToken string, retryA
 	})
 }
 
+// DeferJob requeues a job after a transient compute-backend offline/busy/timeout
+// error without burning its permanent-failure attempts counter. Instead it
+// increments defer_count and schedules the next attempt via computeRetryAt.
+func (s *Store) DeferJob(ctx context.Context, jobID, leaseToken, lastErr string, now time.Time, computeRetryAt func(deferCount int) time.Time) (int, time.Time, error) {
+	nowUTC := now.UTC()
+	nowStr := FormatTimestamp(nowUTC)
+	var (
+		nextDefer int
+		retryAt   time.Time
+	)
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		owned, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, nowUTC)
+		if err != nil {
+			return err
+		}
+		if owned.jobType == "transcribe" && (owned.assetRole != "primary" || owned.assetSessionID != owned.sessionID) {
+			return settleSupersededJobTx(ctx, tx, jobID, leaseToken, nowStr)
+		}
+		var curDefer int
+		if err := tx.QueryRowContext(ctx, `SELECT defer_count FROM jobs WHERE id = ?`, jobID).Scan(&curDefer); err != nil {
+			return fmt.Errorf("load job defer_count: %w", err)
+		}
+		nextDefer = curDefer + 1
+		if computeRetryAt != nil {
+			retryAt = computeRetryAt(nextDefer).UTC()
+		} else {
+			retryAt = nowUTC
+		}
+		retryAtStr := FormatTimestamp(retryAt)
+
+		res, err := tx.ExecContext(ctx, `
+			UPDATE jobs
+			SET status = 'queued',
+			    attempts = MAX(0, attempts - 1),
+			    defer_count = ?,
+			    lease_until = ?,
+			    lease_token = '',
+			    last_error = ?,
+			    updated_at = ?
+			WHERE id = ? AND status = 'processing' AND lease_token = ?
+		`, nextDefer, retryAtStr, lastErr, nowStr, jobID, leaseToken)
+		if err != nil {
+			return fmt.Errorf("defer job: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrLeaseLost
+		}
+		if owned.jobType == "slice" {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE raw_recordings
+				SET status = 'queued', updated_at = ?
+				WHERE id = ? AND status != 'done'
+			`, nowStr, owned.rawRecordingID); err != nil {
+				return fmt.Errorf("sync raw recording status on defer: %w", err)
+			}
+			return nil
+		}
+		if owned.jobType == "voiceprint" {
+			return nil
+		}
+		return syncPendingSessionStatusTx(ctx, tx, owned.sessionID, jobID, nowStr)
+	})
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	return nextDefer, retryAt, nil
+}
+
+// WakeDeferredJobs clears future backoff timestamps on queued jobs so workers
+// claim them immediately when a compute backend transitions Offline -> Online.
+func (s *Store) WakeDeferredJobs(ctx context.Context, now time.Time) (int64, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := FormatTimestamp(now.UTC())
+	var woken int64
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE jobs
+			SET lease_until = NULL,
+			    defer_count = 0,
+			    updated_at = ?
+			WHERE status = 'queued'
+			  AND (lease_until IS NOT NULL OR defer_count > 0)
+		`, nowStr)
+		if err != nil {
+			return fmt.Errorf("wake deferred jobs: %w", err)
+		}
+		woken, _ = res.RowsAffected()
+		return nil
+	})
+	return woken, err
+}
+
 func (s *Store) ReleaseJobOnShutdown(ctx context.Context, jobID, leaseToken string, now time.Time) error {
 	nowUTC := now.UTC()
 	nowStr := FormatTimestamp(nowUTC)
@@ -864,14 +959,14 @@ func (s *Store) GetAudioAsset(ctx context.Context, assetID string) (AudioAsset, 
 		correctionDoneInt int
 	)
 	err := s.reader.QueryRowContext(ctx, `
-		SELECT id, session_id, session_client_id, chunk_index, is_final_chunk, role, asr_done, correction_done,
+		SELECT id, session_id, session_client_id, chunk_index, is_final_chunk, role, asr_done, asr_tracks_done, correction_done,
 		       source_type, source_app, device_name, channel_layout, sample_rate_hz, codec,
 		       started_at, ended_at, duration_ms, sha256, archive_sha256, byte_size, storage_path,
 		       original_filename, meta_json, source_offset_ms, source_end_ms, active_spans_json, raw_recording_id, created_at
 		FROM audio_assets
 		WHERE id = ?
 	`, assetID).Scan(
-		&a.ID, &a.SessionID, &clientID, &a.ChunkIndex, &isFinalInt, &a.Role, &asrDoneInt, &correctionDoneInt,
+		&a.ID, &a.SessionID, &clientID, &a.ChunkIndex, &isFinalInt, &a.Role, &asrDoneInt, &a.ASRTracksDone, &correctionDoneInt,
 		&a.SourceType, &a.SourceApp, &a.DeviceName, &a.ChannelLayout, &a.SampleRateHz, &a.Codec,
 		&a.StartedAt, &a.EndedAt, &a.DurationMs, &a.SHA256, &a.ArchiveSHA256, &a.ByteSize, &a.StoragePath,
 		&a.OriginalFilename, &a.MetaJSON, &a.SourceOffsetMs, &a.SourceEndMs, &a.ActiveSpansJSON, &a.RawRecordingID, &a.CreatedAt,
@@ -890,7 +985,7 @@ func (s *Store) GetAudioAsset(ctx context.Context, assetID string) (AudioAsset, 
 
 func (s *Store) ListSessionAudioAssets(ctx context.Context, sessionID string) ([]AudioAsset, error) {
 	rows, err := s.reader.QueryContext(ctx, `
-		SELECT id, session_id, session_client_id, chunk_index, is_final_chunk, role, asr_done, correction_done,
+		SELECT id, session_id, session_client_id, chunk_index, is_final_chunk, role, asr_done, asr_tracks_done, correction_done,
 		       source_type, source_app, device_name, channel_layout, sample_rate_hz, codec,
 		       started_at, ended_at, duration_ms, sha256, archive_sha256, byte_size, storage_path,
 		       original_filename, meta_json, source_offset_ms, source_end_ms, active_spans_json, raw_recording_id, created_at
@@ -913,7 +1008,7 @@ func (s *Store) ListSessionAudioAssets(ctx context.Context, sessionID string) ([
 			correctionDoneInt int
 		)
 		if err := rows.Scan(
-			&a.ID, &a.SessionID, &clientID, &a.ChunkIndex, &isFinalInt, &a.Role, &asrDoneInt, &correctionDoneInt,
+			&a.ID, &a.SessionID, &clientID, &a.ChunkIndex, &isFinalInt, &a.Role, &asrDoneInt, &a.ASRTracksDone, &correctionDoneInt,
 			&a.SourceType, &a.SourceApp, &a.DeviceName, &a.ChannelLayout, &a.SampleRateHz, &a.Codec,
 			&a.StartedAt, &a.EndedAt, &a.DurationMs, &a.SHA256, &a.ArchiveSHA256, &a.ByteSize, &a.StoragePath,
 			&a.OriginalFilename, &a.MetaJSON, &a.SourceOffsetMs, &a.SourceEndMs, &a.ActiveSpansJSON, &a.RawRecordingID, &a.CreatedAt,
@@ -1206,7 +1301,7 @@ func (s *Store) SaveAssetTranscript(ctx context.Context, jobID, leaseToken, sess
 		}
 
 		if _, err := tx.ExecContext(ctx, `
-			UPDATE audio_assets SET asr_done = 1, correction_done = 0 WHERE id = ?
+			UPDATE audio_assets SET asr_done = 1, asr_tracks_done = 'left,right', correction_done = 0 WHERE id = ?
 		`, assetID); err != nil {
 			return fmt.Errorf("mark asset asr_done: %w", err)
 		}
@@ -1219,6 +1314,196 @@ func (s *Store) SaveAssetTranscript(ctx context.Context, jobID, leaseToken, sess
 			return err
 		}
 
+		loaded, err := buildSessionTranscriptSnapshotTx(ctx, tx, activeSessionID, false)
+		if err != nil {
+			return err
+		}
+		snap = loaded
+		return nil
+	})
+	if err != nil {
+		return SessionTranscriptSnapshot{}, err
+	}
+	return snap, nil
+}
+
+func HasASRTrackDone(tracksDone, track string) bool {
+	track = strings.TrimSpace(track)
+	if track == "" {
+		return false
+	}
+	for part := range strings.SplitSeq(tracksDone, ",") {
+		if strings.TrimSpace(part) == track {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeASRTracksDone(existing, addTrack string) string {
+	hasLeft := HasASRTrackDone(existing, "left") || addTrack == "left"
+	hasRight := HasASRTrackDone(existing, "right") || addTrack == "right"
+	switch {
+	case hasLeft && hasRight:
+		return "left,right"
+	case hasLeft:
+		return "left"
+	case hasRight:
+		return "right"
+	default:
+		return ""
+	}
+}
+
+// SaveAssetTrackTranscript persists a single dual-track channel ("left" or "right")
+// checkpoint atomically so a later failure/defer on the sibling track does not
+// discard or re-transcribe the already-completed track. When markASRDone is true,
+// it also marks asr_done=1, reindexes all session segments, and returns the
+// finalize snapshot.
+func (s *Store) SaveAssetTrackTranscript(
+	ctx context.Context,
+	jobID, leaseToken, sessionID, assetID, track string,
+	segments []TranscriptSegment,
+	markASRDone bool,
+	now time.Time,
+) (SessionTranscriptSnapshot, error) {
+	if track != "left" && track != "right" {
+		return SessionTranscriptSnapshot{}, &ValidationError{Msg: fmt.Sprintf("invalid dual-track name %q", track)}
+	}
+	enteredAt := time.Now()
+	nowUTC := now.UTC()
+	var snap SessionTranscriptSnapshot
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		owned, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, txNow(nowUTC, enteredAt))
+		if err != nil {
+			return err
+		}
+		if err := assertPrimaryAsset(owned); err != nil {
+			return err
+		}
+		if owned.assetID != assetID {
+			return ErrAssetSuperseded
+		}
+		activeSessionID := owned.sessionID
+
+		var existingTracks string
+		if err := tx.QueryRowContext(ctx, `SELECT asr_tracks_done FROM audio_assets WHERE id = ?`, assetID).Scan(&existingTracks); err != nil {
+			return fmt.Errorf("load asset asr_tracks_done: %w", err)
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM transcript_segments
+			WHERE session_id = ?
+			  AND asset_id = ?
+			  AND channel = ?
+		`, activeSessionID, assetID, track); err != nil {
+			return fmt.Errorf("delete prior %s track segments: %w", track, err)
+		}
+
+		if markASRDone {
+			if _, err := tx.ExecContext(ctx, `
+				DELETE FROM transcript_segments
+				WHERE session_id = ?
+				  AND (
+				      asset_id = ''
+				      OR asset_id NOT IN (
+				          SELECT id FROM audio_assets WHERE session_id = ? AND role = 'primary'
+				      )
+				  )
+			`, activeSessionID, activeSessionID); err != nil {
+				return fmt.Errorf("prune orphaned transcript segments: %w", err)
+			}
+		}
+
+		if len(segments) > 0 {
+			stmt, err := tx.PrepareContext(ctx, `
+				INSERT INTO transcript_segments (
+					session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`)
+			if err != nil {
+				return fmt.Errorf("prepare %s track segment insert: %w", track, err)
+			}
+			defer stmt.Close()
+
+			for _, seg := range segments {
+				if _, err := stmt.ExecContext(ctx,
+					activeSessionID, assetID, seg.Seq, seg.SpeakerLabel, track,
+					seg.StartMs, seg.EndMs, seg.Text, seg.Confidence, seg.CreatedAt,
+				); err != nil {
+					return fmt.Errorf("insert %s track segment %d: %w", track, seg.Seq, err)
+				}
+			}
+		}
+
+		updatedTracks := mergeASRTracksDone(existingTracks, track)
+		if markASRDone {
+			updatedTracks = "left,right"
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE audio_assets SET asr_done = 1, asr_tracks_done = ?, correction_done = 0 WHERE id = ?
+			`, updatedTracks, assetID); err != nil {
+				return fmt.Errorf("mark asset asr_done after %s track: %w", track, err)
+			}
+			if err := reindexTranscriptSegmentsTx(ctx, tx, activeSessionID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE audio_assets SET asr_tracks_done = ? WHERE id = ?
+			`, updatedTracks, assetID); err != nil {
+				return fmt.Errorf("update asset asr_tracks_done (%s): %w", updatedTracks, err)
+			}
+		}
+
+		if _, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, txNow(nowUTC, enteredAt)); err != nil {
+			return err
+		}
+
+		if markASRDone {
+			loaded, err := buildSessionTranscriptSnapshotTx(ctx, tx, activeSessionID, false)
+			if err != nil {
+				return err
+			}
+			snap = loaded
+		}
+		return nil
+	})
+	if err != nil {
+		return SessionTranscriptSnapshot{}, err
+	}
+	return snap, nil
+}
+
+// FinalizeAssetTracksDone marks an asset asr_done=1 when all tracks were already
+// checkpointed on a previous attempt before finalization completed.
+func (s *Store) FinalizeAssetTracksDone(ctx context.Context, jobID, leaseToken, sessionID, assetID string, now time.Time) (SessionTranscriptSnapshot, error) {
+	enteredAt := time.Now()
+	nowUTC := now.UTC()
+	var snap SessionTranscriptSnapshot
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		owned, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, txNow(nowUTC, enteredAt))
+		if err != nil {
+			return err
+		}
+		if err := assertPrimaryAsset(owned); err != nil {
+			return err
+		}
+		if owned.assetID != assetID {
+			return ErrAssetSuperseded
+		}
+		activeSessionID := owned.sessionID
+
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE audio_assets SET asr_done = 1, asr_tracks_done = 'left,right', correction_done = 0 WHERE id = ?
+		`, assetID); err != nil {
+			return fmt.Errorf("finalize asset asr_done: %w", err)
+		}
+		if err := reindexTranscriptSegmentsTx(ctx, tx, activeSessionID); err != nil {
+			return err
+		}
+		if _, err := assertJobOwnedTx(ctx, tx, jobID, leaseToken, txNow(nowUTC, enteredAt)); err != nil {
+			return err
+		}
 		loaded, err := buildSessionTranscriptSnapshotTx(ctx, tx, activeSessionID, false)
 		if err != nil {
 			return err

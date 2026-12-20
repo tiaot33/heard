@@ -134,6 +134,7 @@ type APIError struct {
 	Provider   string
 	StatusCode int
 	Body       string
+	RetryAfter time.Duration
 }
 
 func (e *APIError) Error() string {
@@ -144,9 +145,75 @@ func (e *APIError) Error() string {
 }
 
 func (e *APIError) IsRetryable() bool {
+	if e == nil {
+		return false
+	}
 	return e.StatusCode == http.StatusRequestTimeout ||
 		e.StatusCode == http.StatusTooManyRequests ||
 		e.StatusCode >= 500
+}
+
+// IsBackendUnavailable reports whether the HTTP status indicates a transiently
+// unavailable or overloaded compute backend (as opposed to permanent data/auth
+// errors like 400/401/403/413/415/422 or internal 500 bugs).
+func (e *APIError) IsBackendUnavailable() bool {
+	if e == nil {
+		return false
+	}
+	switch e.StatusCode {
+	case http.StatusRequestTimeout,
+		http.StatusTooManyRequests,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+const (
+	minRetryAfter = time.Second
+	maxRetryAfter = 24 * time.Hour
+)
+
+// ParseRetryAfter parses an HTTP Retry-After header value in either
+// delta-seconds or HTTP-date format. Returns 0 when absent, invalid, or in the past;
+// valid positive values are overflow-safe and clamped to [1s, 24h].
+func ParseRetryAfter(raw string) time.Duration {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		maxSecs := int64(maxRetryAfter / time.Second)
+		if secs > maxSecs {
+			return maxRetryAfter
+		}
+		return time.Duration(secs) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) {
+		if strings.HasPrefix(trimmed, "-") {
+			return 0
+		}
+		return maxRetryAfter
+	}
+	if ts, err := http.ParseTime(trimmed); err == nil {
+		d := time.Until(ts)
+		if d <= 0 {
+			return 0
+		}
+		if d < minRetryAfter {
+			return minRetryAfter
+		}
+		if d > maxRetryAfter {
+			return maxRetryAfter
+		}
+		return d
+	}
+	return 0
 }
 
 func readErrorBody(r io.Reader) string {

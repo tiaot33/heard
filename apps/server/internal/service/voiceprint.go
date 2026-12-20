@@ -17,8 +17,10 @@ import (
 
 type VoiceprintConfig struct {
 	Enabled              bool
+	EnabledFunc          func() bool
 	Mode                 string
 	ModelID              string
+	ModelIDFunc          func() string
 	Extractor            voiceprint.Extractor
 	Thresholds           voiceprint.MatchThresholds
 	MaxSamplesPerSpeaker int
@@ -48,8 +50,23 @@ func WithVoiceprint(cfg VoiceprintConfig) Option {
 	}
 }
 
+func (s *Service) voiceprintModelID() string {
+	if s.vp.ModelIDFunc != nil {
+		if id := strings.TrimSpace(s.vp.ModelIDFunc()); id != "" {
+			return id
+		}
+	}
+	return strings.TrimSpace(s.vp.ModelID)
+}
+
 func (s *Service) voiceprintEnabled() bool {
-	return s.vp.Enabled && s.vp.ModelID != ""
+	if s.voiceprintModelID() == "" {
+		return false
+	}
+	if s.vp.EnabledFunc != nil {
+		return s.vp.EnabledFunc()
+	}
+	return s.vp.Enabled
 }
 
 func (s *Service) maxSamplesPerSpeaker() int {
@@ -207,13 +224,14 @@ func (s *Service) ListSpeakers(ctx context.Context) ([]SpeakerDirectoryItem, err
 		embRows *sql.Rows
 		embErr  error
 	)
-	if s.vp.ModelID != "" {
+	vpModelID := s.voiceprintModelID()
+	if vpModelID != "" {
 		embRows, embErr = tx.QueryContext(ctx, `
 			SELECT speaker_id, source_type, COUNT(*)
 			FROM speaker_embeddings
 			WHERE verified = 1 AND speaker_id IS NOT NULL AND model_id = ?
 			GROUP BY speaker_id, source_type
-		`, s.vp.ModelID)
+		`, vpModelID)
 	} else {
 		embRows, embErr = tx.QueryContext(ctx, `
 			SELECT speaker_id, source_type, COUNT(*)
@@ -528,7 +546,9 @@ func (s *Service) DeleteVoiceprintEmbedding(ctx context.Context, embeddingID str
 }
 
 func (s *Service) GetVoiceprintStatus(ctx context.Context) (VoiceprintStatusOutput, error) {
-	counts, err := s.store.CountVoiceprintStats(ctx, s.vp.ModelID)
+	vpModelID := s.voiceprintModelID()
+	vpEnabled := s.voiceprintEnabled()
+	counts, err := s.store.CountVoiceprintStats(ctx, vpModelID)
 	if err != nil {
 		return VoiceprintStatusOutput{}, err
 	}
@@ -537,10 +557,10 @@ func (s *Service) GetVoiceprintStatus(ctx context.Context) (VoiceprintStatusOutp
 	health := voiceprint.HealthStatus{
 		OK:      false,
 		Mode:    mode,
-		ModelID: s.vp.ModelID,
+		ModelID: vpModelID,
 		Message: "voiceprint disabled",
 	}
-	if s.vp.Enabled {
+	if vpEnabled {
 		if s.vp.Extractor != nil {
 			health = s.vp.Extractor.Health(ctx)
 		} else {
@@ -549,9 +569,9 @@ func (s *Service) GetVoiceprintStatus(ctx context.Context) (VoiceprintStatusOutp
 	}
 
 	return VoiceprintStatusOutput{
-		Enabled:                 s.vp.Enabled,
+		Enabled:                 vpEnabled,
 		Mode:                    mode,
-		ModelID:                 s.vp.ModelID,
+		ModelID:                 vpModelID,
 		Health:                  health,
 		VerifiedEmbeddings:      counts.VerifiedEmbeddings,
 		UnmatchedEmbeddings:     counts.UnmatchedEmbeddings,
@@ -566,9 +586,10 @@ func (s *Service) TriggerVoiceprintBackfill(ctx context.Context, force bool) (Vo
 		return VoiceprintBackfillOutput{}, fmt.Errorf("voiceprint is disabled; enable voiceprint in config.yaml first: %w", ErrConflict)
 	}
 
+	vpModelID := s.voiceprintModelID()
 	nowStr := db.FormatTimestamp(s.now())
 	var out VoiceprintBackfillOutput
-	out.ModelID = s.vp.ModelID
+	out.ModelID = vpModelID
 
 	if err := s.store.WriteTx(ctx, func(tx *sql.Tx) error {
 		query := `
@@ -637,7 +658,7 @@ func (s *Service) TriggerVoiceprintBackfill(ctx context.Context, force bool) (Vo
 			      )
 			  )
 			`
-			args = append(args, s.vp.ModelID, s.vp.ModelID, db.SessionKindMediaOrNoise, s.vp.ModelID, s.vp.ModelID)
+			args = append(args, vpModelID, vpModelID, db.SessionKindMediaOrNoise, vpModelID, vpModelID)
 		}
 		query += ` ORDER BY unixepoch(s.started_at, 'subsec') DESC, s.id DESC`
 

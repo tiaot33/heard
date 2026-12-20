@@ -1512,6 +1512,21 @@ body {
   margin-top: 10px;
 }
 
+.compute-node-metric-val {
+  font-size: 14px;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.compute-node-note {
+  margin-top: 10px;
+  font-size: 13px;
+}
+
+.compute-node-err {
+  margin-top: 10px;
+}
+
 @media (max-width: 900px) {
   .kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
