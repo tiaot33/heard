@@ -206,6 +206,14 @@ pub struct MacosTccReadiness {
     pub audio_process_count: usize,
 }
 
+impl MacosTccReadiness {
+    /// Returns true when macOS microphone authorization and CoreAudio Process Tap API support
+    /// are ready for automatic standby pre-roll and automatic meeting-triggered capture.
+    pub fn is_auto_capture_ready(&self) -> bool {
+        self.microphone_authorized && self.tap_api_supported
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeStatusSnapshot {
     pub state: String,
@@ -220,6 +228,8 @@ pub struct RuntimeStatusSnapshot {
     pub server_url_override_active: bool,
     #[serde(default)]
     pub auth_token_configured: bool,
+    #[serde(default)]
+    pub loopback_token_discovered: bool,
     pub auth_token_override_active: bool,
     #[serde(default)]
     pub auth_token_revision: u64,
@@ -266,8 +276,14 @@ impl RuntimeStatusSnapshot {
             .as_deref()
             .is_some_and(|u| !u.trim().is_empty());
         let startup_auth_token_configured = auth_token_is_configured(startup.auth_token.as_deref());
-        let effective_auth_token_configured =
+        let explicit_or_persisted_token =
             startup_auth_token_configured || auth_token_is_configured(cfg.auth_token.as_deref());
+        let loopback_token_discovered = !explicit_or_persisted_token
+            && effective_server_url.as_deref().is_some_and(|u| {
+                crate::cli::discover_loopback_auth_token(u, &startup.data_dir).is_some()
+            });
+        let effective_auth_token_configured =
+            explicit_or_persisted_token || loopback_token_discovered;
         Self {
             state: RecorderState::Idle.to_string(),
             active_meeting_app: None,
@@ -278,6 +294,7 @@ impl RuntimeStatusSnapshot {
             server_url: effective_server_url,
             server_url_override_active: startup_server_url_configured,
             auth_token_configured: effective_auth_token_configured,
+            loopback_token_discovered,
             auth_token_override_active: startup_auth_token_configured,
             auth_token_revision: u64::from(effective_auth_token_configured),
             auto_detect: cfg.auto_detect,
@@ -750,6 +767,7 @@ impl RecorderRuntimeHandle {
                     status: ConnectionCheckStatus::InvalidConfig {
                         detail: err.to_string(),
                     },
+                    capabilities: None,
                 };
             }
         };
@@ -777,6 +795,7 @@ impl RecorderRuntimeHandle {
                     detail: "recorder runtime is offline; could not resolve saved auth token"
                         .to_owned(),
                 },
+                capabilities: None,
             };
         }
 
@@ -790,6 +809,7 @@ impl RecorderRuntimeHandle {
                         detail: "timed out resolving saved auth token from recorder runtime"
                             .to_owned(),
                     },
+                    capabilities: None,
                 };
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -800,6 +820,7 @@ impl RecorderRuntimeHandle {
                         detail: "recorder runtime stopped while resolving saved auth token"
                             .to_owned(),
                     },
+                    capabilities: None,
                 };
             }
         };
@@ -1477,7 +1498,7 @@ pub struct PendingRebuild {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) enum UploaderCommand {
     Reconfigure {
-        uploader: Option<Uploader>,
+        uploader: Option<Box<Uploader>>,
         generation: u64,
     },
     Trigger {
@@ -1527,7 +1548,7 @@ impl UploaderHandle {
                                 uploader,
                                 generation,
                             }) => {
-                                current_uploader = uploader;
+                                current_uploader = uploader.map(|u| *u);
                                 current_gen = generation;
                             }
                             Ok(UploaderCommand::Trigger { ignore_backoff }) => {
@@ -1581,7 +1602,7 @@ impl UploaderHandle {
                             uploader,
                             generation,
                         }) => {
-                            current_uploader = uploader;
+                            current_uploader = uploader.map(|u| *u);
                             current_gen = generation;
                         }
                         Ok(UploaderCommand::Trigger { ignore_backoff }) => {
@@ -1650,7 +1671,7 @@ impl UploaderHandle {
         if self
             .tx
             .send(UploaderCommand::Reconfigure {
-                uploader,
+                uploader: uploader.map(Box::new),
                 generation: next_gen,
             })
             .is_err()
@@ -1706,13 +1727,29 @@ impl UploaderHandle {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn build_uploader_for_config(cfg: &RecorderConfig) -> Result<Option<Uploader>> {
+fn build_uploader_for_config(
+    cfg: &RecorderConfig,
+    data_dir: &std::path::Path,
+) -> Result<Option<Uploader>> {
     let Some(ref url) = cfg.server_url else {
         return Ok(None);
     };
     let mut up_cfg = UploaderConfig::new(url.clone(), cfg.auth_token.clone().unwrap_or_default());
     up_cfg.retain_uploaded = cfg.retain_uploaded;
+    up_cfg.loopback_token_data_dir = Some(data_dir.to_path_buf());
     Ok(Some(Uploader::new(up_cfg)?))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn is_loopback_token_discovered(opts: &DaemonOptions) -> bool {
+    if auth_token_is_configured(opts.runtime_cfg.effective.auth_token.as_deref()) {
+        return false;
+    }
+    opts.runtime_cfg
+        .effective
+        .server_url
+        .as_deref()
+        .is_some_and(|u| crate::cli::discover_loopback_auth_token(u, &opts.data_dir).is_some())
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -2317,6 +2354,84 @@ fn refresh_cached_macos_tcc(
 }
 
 #[cfg(target_os = "macos")]
+fn macos_auto_capture_ready(
+    cached_tcc: &Option<MacosTccReadiness>,
+    #[cfg(test)] hooks: Option<&MacosTestHooks>,
+) -> bool {
+    if let Some(tcc) = cached_tcc {
+        tcc.is_auto_capture_ready()
+    } else {
+        let (_status, mic_authorized) = query_macos_mic_status_with_hooks(
+            #[cfg(test)]
+            hooks,
+        );
+        mic_authorized && probe_base_tap_api_available()
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn handle_macos_tcc_ready_transition(
+    opts: &DaemonOptions,
+    blacklist: &BlacklistConfig,
+    snapshots: &[crate::detect::AudioProcessSnapshot],
+    state_machine: &mut StateMachine,
+    active_capture: &mut Option<ActiveDaemonCapture>,
+    cached_tcc: &mut Option<MacosTccReadiness>,
+    meeting_detector: &mut MeetingDetector,
+    alerts: &mut Vec<PlatformAlert>,
+    capture_availability: &mut CaptureAvailability,
+    failed_auto_start_target: &mut Option<crate::detect::rules::ActiveMeetingTarget>,
+    #[cfg(test)] hooks: Option<&MacosTestHooks>,
+) {
+    if !opts.runtime_cfg.effective.auto_detect {
+        return;
+    }
+    if state_machine.state() == RecorderState::Idle {
+        meeting_detector.reset();
+    }
+    if opts.runtime_cfg.effective.preroll_secs > 0
+        && state_machine.state() == RecorderState::Idle
+        && active_capture.is_none()
+    {
+        match maybe_start_standby_capture(
+            opts,
+            blacklist,
+            snapshots,
+            state_machine,
+            active_capture,
+            cached_tcc,
+            #[cfg(test)]
+            hooks,
+        ) {
+            Ok(()) => {
+                if active_capture.is_some() {
+                    record_capture_ready_and_reconcile_auto_start(
+                        alerts,
+                        capture_availability,
+                        opts.runtime_cfg.effective.auto_detect,
+                        state_machine.state(),
+                        meeting_detector,
+                        failed_auto_start_target,
+                    );
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "daemon: warning: standby pre-roll start after TCC ready failed: {err:#}"
+                );
+                record_capture_start_failure(
+                    alerts,
+                    capture_availability,
+                    &err,
+                    "Standby Pre-Roll Unavailable",
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn maybe_start_standby_capture(
     opts: &DaemonOptions,
     blacklist: &BlacklistConfig,
@@ -2331,6 +2446,19 @@ fn maybe_start_standby_capture(
         || state_machine.state() != RecorderState::Idle
         || active_capture.is_some()
     {
+        return Ok(());
+    }
+    refresh_cached_macos_tcc(
+        cached_tcc,
+        snapshots.len(),
+        #[cfg(test)]
+        hooks,
+    );
+    if !macos_auto_capture_ready(
+        cached_tcc,
+        #[cfg(test)]
+        hooks,
+    ) {
         return Ok(());
     }
     let excluded = blacklist.excluded_audio_object_ids(snapshots);
@@ -2420,7 +2548,7 @@ where
         || (!ctx.uploader.is_active() && prepared.next_effective.server_url.is_some());
     let next_uploader = if should_reconfigure_uploader {
         Some(
-            build_uploader_for_config(&prepared.next_effective)
+            build_uploader_for_config(&prepared.next_effective, &ctx.opts.data_dir)
                 .context("failed to initialize uploader for updated config")?,
         )
     } else {
@@ -2572,32 +2700,44 @@ where
         && ctx.state_machine.state() == RecorderState::Idle
         && ctx.active_capture.is_none()
     {
-        match probe_macos_default_input_with_hooks(
+        refresh_cached_macos_tcc(
+            ctx.cached_tcc,
+            ctx.process_watcher.latest_snapshots().len(),
+            #[cfg(test)]
+            ctx.hooks,
+        );
+        if macos_auto_capture_ready(
+            ctx.cached_tcc,
             #[cfg(test)]
             ctx.hooks,
         ) {
-            Ok(()) => {
-                record_input_endpoint_detected_and_reconcile_auto_start(
-                    ctx.alerts,
-                    ctx.capture_availability,
-                    ctx.opts.runtime_cfg.effective.auto_detect,
-                    ctx.state_machine.state(),
-                    ctx.meeting_detector,
-                    ctx.failed_auto_start_target,
-                );
-            }
-            Err(err) => {
-                let detail = format!("{err:#}");
-                record_capture_start_failure(
-                    ctx.alerts,
-                    ctx.capture_availability,
-                    &err,
-                    "Standby Pre-Roll Unavailable",
-                );
-                warnings.push(ConfigApplyWarning {
-                    kind: ConfigApplyWarningKind::StandbyPreRollStartFailed,
-                    detail,
-                });
+            match probe_macos_default_input_with_hooks(
+                #[cfg(test)]
+                ctx.hooks,
+            ) {
+                Ok(()) => {
+                    record_input_endpoint_detected_and_reconcile_auto_start(
+                        ctx.alerts,
+                        ctx.capture_availability,
+                        ctx.opts.runtime_cfg.effective.auto_detect,
+                        ctx.state_machine.state(),
+                        ctx.meeting_detector,
+                        ctx.failed_auto_start_target,
+                    );
+                }
+                Err(err) => {
+                    let detail = format!("{err:#}");
+                    record_capture_start_failure(
+                        ctx.alerts,
+                        ctx.capture_availability,
+                        &err,
+                        "Standby Pre-Roll Unavailable",
+                    );
+                    warnings.push(ConfigApplyWarning {
+                        kind: ConfigApplyWarningKind::StandbyPreRollStartFailed,
+                        detail,
+                    });
+                }
             }
         }
     }
@@ -3194,6 +3334,11 @@ fn dispatch_macos_runtime_command(
         }
         RuntimeCommand::RefreshTcc { meta, reply } => {
             if !meta.is_expired_or_cancelled(ctx.stop_requested) {
+                let was_ready = macos_auto_capture_ready(
+                    ctx.cached_tcc,
+                    #[cfg(test)]
+                    ctx.hooks,
+                );
                 let count = ctx.process_watcher.latest_snapshots().len();
                 if ctx.cached_tcc.is_some() {
                     refresh_cached_macos_tcc(
@@ -3209,6 +3354,27 @@ fn dispatch_macos_runtime_command(
                         ctx.hooks,
                     );
                 }
+                let now_ready = macos_auto_capture_ready(
+                    ctx.cached_tcc,
+                    #[cfg(test)]
+                    ctx.hooks,
+                );
+                if !was_ready && now_ready {
+                    handle_macos_tcc_ready_transition(
+                        ctx.opts,
+                        ctx.blacklist,
+                        ctx.process_watcher.latest_snapshots(),
+                        ctx.state_machine,
+                        ctx.active_capture,
+                        ctx.cached_tcc,
+                        ctx.meeting_detector,
+                        ctx.alerts,
+                        ctx.capture_availability,
+                        ctx.failed_auto_start_target,
+                        #[cfg(test)]
+                        ctx.hooks,
+                    );
+                }
                 let _ = reply.send(ctx.cached_tcc.clone());
             }
             false
@@ -3218,6 +3384,11 @@ fn dispatch_macos_runtime_command(
                 let _ = reply.send(Err(anyhow::anyhow!("retry_capture expired or cancelled")));
                 return false;
             }
+            let was_ready = macos_auto_capture_ready(
+                ctx.cached_tcc,
+                #[cfg(test)]
+                ctx.hooks,
+            );
             let count = ctx.process_watcher.latest_snapshots().len();
             if ctx.cached_tcc.is_some() {
                 refresh_cached_macos_tcc(
@@ -3226,6 +3397,18 @@ fn dispatch_macos_runtime_command(
                     #[cfg(test)]
                     ctx.hooks,
                 );
+            }
+            let now_ready = macos_auto_capture_ready(
+                ctx.cached_tcc,
+                #[cfg(test)]
+                ctx.hooks,
+            );
+            if !was_ready
+                && now_ready
+                && ctx.opts.runtime_cfg.effective.auto_detect
+                && ctx.state_machine.state() == RecorderState::Idle
+            {
+                ctx.meeting_detector.reset();
             }
             let res = if let Some(ref cap) = *ctx.active_capture {
                 if cap.mixer_handle.is_finished() {
@@ -3241,6 +3424,10 @@ fn dispatch_macos_runtime_command(
                     );
                     Ok(RetryCaptureOutcome::CaptureReady)
                 }
+            } else if !now_ready {
+                Err(anyhow::anyhow!(
+                    "macOS recording permission is not ready yet; allow microphone access in System Settings"
+                ))
             } else if ctx.opts.runtime_cfg.effective.auto_detect
                 && ctx.opts.runtime_cfg.effective.preroll_secs > 0
             {
@@ -3545,18 +3732,23 @@ fn resolve_probe_token_for_url(opts: &DaemonOptions, target_url: &str) -> Option
             .map(str::to_owned)
     };
 
-    if matches_key(opts.runtime_cfg.effective.server_url.as_deref()) {
-        return clean_tok(&opts.runtime_cfg.effective.auth_token);
+    if matches_key(opts.runtime_cfg.effective.server_url.as_deref())
+        && let Some(tok) = clean_tok(&opts.runtime_cfg.effective.auth_token)
+    {
+        return Some(tok);
     }
-    if matches_key(opts.runtime_cfg.persisted.server_url.as_deref()) {
-        return clean_tok(&opts.runtime_cfg.persisted.auth_token);
+    if matches_key(opts.runtime_cfg.persisted.server_url.as_deref())
+        && let Some(tok) = clean_tok(&opts.runtime_cfg.persisted.auth_token)
+    {
+        return Some(tok);
     }
     if let Ok(disk_cfg) = RecorderConfig::load(&opts.data_dir)
         && matches_key(disk_cfg.server_url.as_deref())
+        && let Some(tok) = clean_tok(&disk_cfg.auth_token)
     {
-        return clean_tok(&disk_cfg.auth_token);
+        return Some(tok);
     }
-    None
+    crate::cli::discover_loopback_auth_token(target_url, &opts.data_dir)
 }
 
 #[cfg(target_os = "macos")]
@@ -3574,6 +3766,7 @@ fn build_macos_status_snapshot(
     alerts: &[PlatformAlert],
     capture_availability: CaptureAvailability,
     macos_tcc: &Option<MacosTccReadiness>,
+    loopback_token_discovered: bool,
 ) -> RuntimeStatusSnapshot {
     let audio_process_count = audio_snapshots.len();
     let active_audio_apps =
@@ -3597,6 +3790,9 @@ fn build_macos_status_snapshot(
     if let Some(ref mut info) = tcc {
         info.audio_process_count = audio_process_count;
     }
+    let explicit_or_persisted_token =
+        auth_token_is_configured(opts.runtime_cfg.effective.auth_token.as_deref());
+    let effective_loopback_discovered = !explicit_or_persisted_token && loopback_token_discovered;
     RuntimeStatusSnapshot {
         state: state_machine.state().to_string(),
         active_meeting_app: active_app,
@@ -3606,9 +3802,8 @@ fn build_macos_status_snapshot(
         server_configured: opts.runtime_cfg.effective.server_url.is_some(),
         server_url: opts.runtime_cfg.effective.server_url.clone(),
         server_url_override_active: opts.runtime_cfg.server_url_override_active,
-        auth_token_configured: auth_token_is_configured(
-            opts.runtime_cfg.effective.auth_token.as_deref(),
-        ),
+        auth_token_configured: explicit_or_persisted_token || effective_loopback_discovered,
+        loopback_token_discovered: effective_loopback_discovered,
         auth_token_override_active: opts.runtime_cfg.auth_token_override_active,
         auth_token_revision: opts.runtime_cfg.auth_token_revision,
         auto_detect: opts.runtime_cfg.effective.auto_detect,
@@ -3692,7 +3887,8 @@ fn run_macos_daemon_loop(
 
         let outbox = Outbox::new(opts.data_dir.clone());
 
-        let initial_uploader = build_uploader_for_config(&opts.runtime_cfg.effective)?;
+        let initial_uploader =
+            build_uploader_for_config(&opts.runtime_cfg.effective, &opts.data_dir)?;
         let uploader = UploaderHandle::spawn(opts.data_dir.clone(), initial_uploader)?;
         let sealer = SealingHandle::spawn(uploader.trigger_sender())?;
         if !recovery.recovered.is_empty() {
@@ -3742,13 +3938,23 @@ fn run_macos_daemon_loop(
     let mut failed_auto_start_target: Option<crate::detect::rules::ActiveMeetingTarget> = None;
     let ipc_endpoint = control_server.socket_path().display().to_string();
 
+    let mut cached_tcc = if shared.is_some() {
+        probe_macos_tcc_with_hooks(
+            process_watcher.latest_snapshots().len(),
+            #[cfg(test)]
+            hooks.as_ref(),
+        )
+    } else {
+        None
+    };
+
     if let Err(err) = maybe_start_standby_capture(
         &opts,
         &blacklist,
         process_watcher.latest_snapshots(),
         &mut state_machine,
         &mut active_capture,
-        &mut None,
+        &mut cached_tcc,
         #[cfg(test)]
         hooks.as_ref(),
     ) {
@@ -3768,18 +3974,16 @@ fn run_macos_daemon_loop(
     } else {
         Default::default()
     };
+    let mut cached_loopback_token_discovered = is_loopback_token_discovered(&opts);
+    let mut last_tcc_auto_ready = macos_auto_capture_ready(
+        &cached_tcc,
+        #[cfg(test)]
+        hooks.as_ref(),
+    );
+    let mut last_tcc_poll = Instant::now();
     let mut last_outbox_refresh = Instant::now();
     let mut last_snapshot_publish = Instant::now();
     let mut last_sealing_count = sealer.pending_count();
-    let mut cached_tcc = if shared.is_some() {
-        probe_macos_tcc_with_hooks(
-            process_watcher.latest_snapshots().len(),
-            #[cfg(test)]
-            hooks.as_ref(),
-        )
-    } else {
-        None
-    };
 
     if let Some(ref sh) = shared {
         sh.publish(build_macos_status_snapshot(
@@ -3795,6 +3999,7 @@ fn run_macos_daemon_loop(
             &alerts,
             capture_availability,
             &cached_tcc,
+            cached_loopback_token_discovered,
         ));
     }
     if let Some(tx) = ready_tx.take() {
@@ -3857,13 +4062,20 @@ fn run_macos_daemon_loop(
             ) {
                 break;
             }
+            last_tcc_auto_ready = macos_auto_capture_ready(
+                &cached_tcc,
+                #[cfg(test)]
+                hooks.as_ref(),
+            );
         }
 
         if stop_requested.load(Ordering::Acquire) {
             break;
         }
 
+        let mut handled_poll_once = false;
         control_server.poll_once_with_meta(|req, meta| {
+            handled_poll_once = true;
             force_publish = true;
             let mut ctx = MacosDaemonControlState {
                 opts: &mut opts,
@@ -3885,13 +4097,64 @@ fn run_macos_daemon_loop(
             };
             handle_macos_control_request(req, &mut ctx, Some(&meta))
         });
+        if handled_poll_once {
+            last_tcc_auto_ready = macos_auto_capture_ready(
+                &cached_tcc,
+                #[cfg(test)]
+                hooks.as_ref(),
+            );
+        }
+
+        // Passively poll macOS microphone TCC readiness (zero-prompt authorizationStatus read)
+        // when not yet ready so granting permission in System Settings auto-recovers both desktop
+        // and headless daemon without manual Recheck or restart.
+        if !last_tcc_auto_ready && now.saturating_duration_since(last_tcc_poll) >= OUTBOX_REFRESH_INTERVAL
+        {
+            last_tcc_poll = now;
+            let prev_tcc = cached_tcc.clone();
+            refresh_cached_macos_tcc(
+                &mut cached_tcc,
+                process_watcher.latest_snapshots().len(),
+                #[cfg(test)]
+                hooks.as_ref(),
+            );
+            let now_ready = macos_auto_capture_ready(
+                &cached_tcc,
+                #[cfg(test)]
+                hooks.as_ref(),
+            );
+            if now_ready {
+                last_tcc_auto_ready = true;
+                handle_macos_tcc_ready_transition(
+                    &opts,
+                    &blacklist,
+                    process_watcher.latest_snapshots(),
+                    &mut state_machine,
+                    &mut active_capture,
+                    &mut cached_tcc,
+                    &mut meeting_detector,
+                    &mut alerts,
+                    &mut capture_availability,
+                    &mut failed_auto_start_target,
+                    #[cfg(test)]
+                    hooks.as_ref(),
+                );
+                force_publish = true;
+            } else if cached_tcc != prev_tcc {
+                force_publish = true;
+            }
+        }
 
         let defer_standby_eval = state_machine.state() == RecorderState::StandbyPreRoll
             && process_watcher.has_pending_change();
         let active_is_auto_recording = active_capture
             .as_ref()
             .is_some_and(|cap| !cap.manual_recording);
-        if should_evaluate_meeting_detector(
+        let tcc_blocks_auto_eval =
+            state_machine.state() == RecorderState::Idle && !last_tcc_auto_ready;
+        if tcc_blocks_auto_eval {
+            meeting_detector.reset();
+        } else if should_evaluate_meeting_detector(
             opts.runtime_cfg.effective.auto_detect,
             state_machine.state(),
             active_is_auto_recording,
@@ -3958,48 +4221,67 @@ fn run_macos_daemon_loop(
                             }
                         }
                     } else if state_machine.state() == RecorderState::Idle {
-                        let excluded =
-                            blacklist.excluded_audio_object_ids(process_watcher.latest_snapshots());
-                        let start_res = start_macos_capture_with_hooks(
-                            &opts,
-                            excluded,
-                            Some(chunk_cfg),
-                            Some(app_label.clone()),
-                            false,
-                            #[cfg(test)]
-                            hooks.as_ref(),
-                        );
                         refresh_cached_macos_tcc(
                             &mut cached_tcc,
                             process_watcher.latest_snapshots().len(),
                             #[cfg(test)]
                             hooks.as_ref(),
                         );
-                        match start_res {
-                            Ok(cap) => {
-                                let _ = state_machine.start_recording();
-                                active_capture = Some(cap);
-                                failed_auto_start_target = None;
-                                record_capture_ready(&mut alerts, &mut capture_availability);
-                                force_publish = true;
-                                eprintln!(
-                                    "daemon: auto-detect started recording (app={app_label}, session={sid})"
-                                );
-                            }
-                            Err(err) => {
-                                eprintln!(
-                                    "daemon: failed to start auto-detected recording: {err:#}"
-                                );
-                                if crate::capture::mic::is_no_input_device_error(&err) {
-                                    failed_auto_start_target = ev.active_target();
+                        if !macos_auto_capture_ready(
+                            &cached_tcc,
+                            #[cfg(test)]
+                            hooks.as_ref(),
+                        ) {
+                            // ADR §3.2 rule 6: gate automatic capture trigger on macOS recording
+                            // permission readiness and reset the edge-triggered detector so an
+                            // active meeting is captured once permission is granted.
+                            last_tcc_auto_ready = false;
+                            meeting_detector.reset();
+                            force_publish = true;
+                        } else {
+                            let excluded = blacklist
+                                .excluded_audio_object_ids(process_watcher.latest_snapshots());
+                            let start_res = start_macos_capture_with_hooks(
+                                &opts,
+                                excluded,
+                                Some(chunk_cfg),
+                                Some(app_label.clone()),
+                                false,
+                                #[cfg(test)]
+                                hooks.as_ref(),
+                            );
+                            refresh_cached_macos_tcc(
+                                &mut cached_tcc,
+                                process_watcher.latest_snapshots().len(),
+                                #[cfg(test)]
+                                hooks.as_ref(),
+                            );
+                            match start_res {
+                                Ok(cap) => {
+                                    let _ = state_machine.start_recording();
+                                    active_capture = Some(cap);
+                                    failed_auto_start_target = None;
+                                    record_capture_ready(&mut alerts, &mut capture_availability);
+                                    force_publish = true;
+                                    eprintln!(
+                                        "daemon: auto-detect started recording (app={app_label}, session={sid})"
+                                    );
                                 }
-                                record_capture_start_failure(
-                                    &mut alerts,
-                                    &mut capture_availability,
-                                    &err,
-                                    "Auto-Record Failed",
-                                );
-                                force_publish = true;
+                                Err(err) => {
+                                    eprintln!(
+                                        "daemon: failed to start auto-detected recording: {err:#}"
+                                    );
+                                    if crate::capture::mic::is_no_input_device_error(&err) {
+                                        failed_auto_start_target = ev.active_target();
+                                    }
+                                    record_capture_start_failure(
+                                        &mut alerts,
+                                        &mut capture_availability,
+                                        &err,
+                                        "Auto-Record Failed",
+                                    );
+                                    force_publish = true;
+                                }
                             }
                         }
                     }
@@ -4121,6 +4403,11 @@ fn run_macos_daemon_loop(
             } else if now.saturating_duration_since(last_outbox_refresh) >= OUTBOX_REFRESH_INTERVAL
             {
                 cached_outbox = outbox.summary().unwrap_or_default();
+                let next_discovered = is_loopback_token_discovered(&opts);
+                if next_discovered != cached_loopback_token_discovered {
+                    cached_loopback_token_discovered = next_discovered;
+                    force_publish = true;
+                }
                 last_outbox_refresh = now;
             }
 
@@ -4148,6 +4435,7 @@ fn run_macos_daemon_loop(
                     &alerts,
                     capture_availability,
                     &cached_tcc,
+                    cached_loopback_token_discovered,
                 ));
                 last_snapshot_publish = now;
             }
@@ -4186,6 +4474,12 @@ fn run_macos_daemon_loop(
                 },
             );
             if handled_ipc {
+                last_tcc_auto_ready = macos_auto_capture_ready(
+                    &cached_tcc,
+                    #[cfg(test)]
+                    hooks.as_ref(),
+                );
+                cached_loopback_token_discovered = is_loopback_token_discovered(&opts);
                 if let Some(ref sh) = shared {
                     sh.publish(build_macos_status_snapshot(
                         &opts,
@@ -4200,6 +4494,7 @@ fn run_macos_daemon_loop(
                         &alerts,
                         capture_availability,
                         &cached_tcc,
+                        cached_loopback_token_discovered,
                     ));
                     last_snapshot_publish = Instant::now();
                 }
@@ -4230,6 +4525,12 @@ fn run_macos_daemon_loop(
                     &mut cached_outbox,
                     &mut last_outbox_refresh,
                 );
+                last_tcc_auto_ready = macos_auto_capture_ready(
+                    &cached_tcc,
+                    #[cfg(test)]
+                    hooks.as_ref(),
+                );
+                cached_loopback_token_discovered = is_loopback_token_discovered(&opts);
                 if let Some(ref sh) = shared {
                     sh.publish(build_macos_status_snapshot(
                         &opts,
@@ -4244,6 +4545,7 @@ fn run_macos_daemon_loop(
                         &alerts,
                         capture_availability,
                         &cached_tcc,
+                        cached_loopback_token_discovered,
                     ));
                 }
                 if should_break {
@@ -4287,6 +4589,7 @@ fn run_macos_daemon_loop(
             &alerts,
             capture_availability,
             &cached_tcc,
+            cached_loopback_token_discovered,
         ));
     }
 
@@ -4303,7 +4606,8 @@ pub mod windows_runtime {
         RuntimeShared, RuntimeStartupArgs, RuntimeStatusSnapshot, SNAPSHOT_IDLE_REFRESH_INTERVAL,
         SNAPSHOT_RECORDING_REFRESH_INTERVAL, SealingHandle, UPLOADER_SHUTDOWN_GRACE,
         UploaderHandle, build_uploader_for_config, classify_capture_start_error, clear_alert,
-        log_recovery_report, record_background_capture_failure, record_capture_ready,
+        is_loopback_token_discovered, log_recovery_report, record_background_capture_failure,
+        record_capture_ready,
         record_capture_ready_and_reconcile_auto_start, record_capture_start_failure,
         record_input_endpoint_detected_and_reconcile_auto_start, resolve_probe_token_for_url,
         should_evaluate_meeting_detector, upsert_alert, validate_positive_duration,
@@ -5099,7 +5403,7 @@ pub mod windows_runtime {
             || (!ctx.uploader.is_active() && prepared.next_effective.server_url.is_some());
         let next_uploader = if should_reconfigure_uploader {
             Some(
-                build_uploader_for_config(&prepared.next_effective)
+                build_uploader_for_config(&prepared.next_effective, &ctx.opts.data_dir)
                     .context("failed to initialize uploader for updated config")?,
             )
         } else {
@@ -6113,6 +6417,7 @@ pub mod windows_runtime {
         ipc_listening: bool,
         alerts: &[PlatformAlert],
         capture_availability: CaptureAvailability,
+        loopback_token_discovered: bool,
     ) -> RuntimeStatusSnapshot {
         let audio_process_count = audio_snapshots.len();
         let active_audio_apps =
@@ -6144,6 +6449,10 @@ pub mod windows_runtime {
                 }
                 None => (None, 0.0, None, None, None),
             };
+        let explicit_or_persisted_token =
+            super::auth_token_is_configured(opts.runtime_cfg.effective.auth_token.as_deref());
+        let effective_loopback_discovered =
+            !explicit_or_persisted_token && loopback_token_discovered;
         RuntimeStatusSnapshot {
             state: state_machine.state().to_string(),
             active_meeting_app: active_app,
@@ -6153,9 +6462,8 @@ pub mod windows_runtime {
             server_configured: opts.runtime_cfg.effective.server_url.is_some(),
             server_url: opts.runtime_cfg.effective.server_url.clone(),
             server_url_override_active: opts.runtime_cfg.server_url_override_active,
-            auth_token_configured: super::auth_token_is_configured(
-                opts.runtime_cfg.effective.auth_token.as_deref(),
-            ),
+            auth_token_configured: explicit_or_persisted_token || effective_loopback_discovered,
+            loopback_token_discovered: effective_loopback_discovered,
             auth_token_override_active: opts.runtime_cfg.auth_token_override_active,
             auth_token_revision: opts.runtime_cfg.auth_token_revision,
             auto_detect: opts.runtime_cfg.effective.auto_detect,
@@ -6233,7 +6541,8 @@ pub mod windows_runtime {
 
             let outbox = Outbox::new(opts.data_dir.clone());
 
-            let initial_uploader = build_uploader_for_config(&opts.runtime_cfg.effective)?;
+            let initial_uploader =
+                build_uploader_for_config(&opts.runtime_cfg.effective, &opts.data_dir)?;
             let uploader = UploaderHandle::spawn(opts.data_dir.clone(), initial_uploader)?;
             let sealer = SealingHandle::spawn(uploader.trigger_sender())?;
             if !recovery.recovered.is_empty() {
@@ -6328,6 +6637,7 @@ pub mod windows_runtime {
         } else {
             Default::default()
         };
+        let mut cached_loopback_token_discovered = is_loopback_token_discovered(&opts);
         let mut last_outbox_refresh = Instant::now();
         let mut last_snapshot_publish = Instant::now();
         let mut last_sealing_count = sealer.pending_count();
@@ -6345,6 +6655,7 @@ pub mod windows_runtime {
                 true,
                 &alerts,
                 capture_availability,
+                cached_loopback_token_discovered,
             ));
         }
         if let Some(tx) = ready_tx.take() {
@@ -6775,6 +7086,11 @@ pub mod windows_runtime {
                     >= OUTBOX_REFRESH_INTERVAL
                 {
                     cached_outbox = outbox.summary().unwrap_or_default();
+                    let next_discovered = is_loopback_token_discovered(&opts);
+                    if next_discovered != cached_loopback_token_discovered {
+                        cached_loopback_token_discovered = next_discovered;
+                        force_publish = true;
+                    }
                     last_outbox_refresh = now;
                 }
 
@@ -6801,6 +7117,7 @@ pub mod windows_runtime {
                         true,
                         &alerts,
                         capture_availability,
+                        cached_loopback_token_discovered,
                     ));
                     last_snapshot_publish = now;
                 }
@@ -6837,6 +7154,7 @@ pub mod windows_runtime {
                     },
                 );
                 if handled_ipc {
+                    cached_loopback_token_discovered = is_loopback_token_discovered(&opts);
                     if let Some(ref sh) = shared {
                         sh.publish(build_windows_status_snapshot(
                             &opts,
@@ -6850,6 +7168,7 @@ pub mod windows_runtime {
                             true,
                             &alerts,
                             capture_availability,
+                            cached_loopback_token_discovered,
                         ));
                         last_snapshot_publish = Instant::now();
                     }
@@ -6878,6 +7197,7 @@ pub mod windows_runtime {
                         &mut cached_outbox,
                         &mut last_outbox_refresh,
                     );
+                    cached_loopback_token_discovered = is_loopback_token_discovered(&opts);
                     if let Some(ref sh) = shared {
                         sh.publish(build_windows_status_snapshot(
                             &opts,
@@ -6891,6 +7211,7 @@ pub mod windows_runtime {
                             true,
                             &alerts,
                             capture_availability,
+                            cached_loopback_token_discovered,
                         ));
                     }
                     if should_break {
@@ -6933,6 +7254,7 @@ pub mod windows_runtime {
                 false,
                 &alerts,
                 capture_availability,
+                cached_loopback_token_discovered,
             ));
         }
 
@@ -7759,7 +8081,10 @@ mod tests {
                     let (status_line, body) = if path == "/healthz" {
                         ("200 OK", r#"{"status":"ok"}"#)
                     } else if auth.as_deref() == Some(format!("Bearer {expected_token}").as_str()) {
-                        ("200 OK", r#"{"hotwords":[]}"#)
+                        (
+                            "200 OK",
+                            r#"{"version":"0.2.0","max_upload_bytes":536870912,"asr_configured":true,"local_infer_active":true,"local_infer_online":true,"voiceprint_enabled":true}"#,
+                        )
                     } else {
                         ("401 Unauthorized", r#"{"error":"unauthorized"}"#)
                     };
@@ -7787,6 +8112,7 @@ mod tests {
         RecorderConfig {
             server_url: Some(server_a_url.clone()),
             auth_token: Some(disk_secret.to_owned()),
+            auto_detect: false,
             ..RecorderConfig::default()
         }
         .save(&dir)
@@ -8114,6 +8440,18 @@ mod tests {
         let mut startup = RuntimeStartupArgs::new(PathBuf::from("/tmp/heard-auth-snap-test"));
         let mut cfg = RecorderConfig::default();
 
+        // Zero-choice defaults prefill http://127.0.0.1:8080 and auto_detect=true.
+        let defaults = RuntimeStatusSnapshot::initial(&startup, &cfg, false);
+        assert!(defaults.server_configured);
+        assert_eq!(
+            defaults.server_url.as_deref(),
+            Some(crate::cli::DEFAULT_SERVER_URL)
+        );
+        assert!(defaults.auto_detect);
+        assert!(!defaults.auth_token_configured);
+        assert!(!defaults.loopback_token_discovered);
+
+        cfg.server_url = None;
         let empty = RuntimeStatusSnapshot::initial(&startup, &cfg, false);
         assert!(!empty.server_configured);
         assert!(!empty.auth_token_configured);
@@ -8381,12 +8719,33 @@ mod tests {
         .unwrap();
         wait_mic_authorized(true, "IPC start");
 
+        // While macOS microphone permission is NOT granted, enabling auto_detect must stay
+        // cleanly idle without triggering background capture start or alert spam (ADR §3.2 rule 6).
+        handle.dismiss_alerts();
         mic_granted.store(false, Ordering::Release);
         let _ = handle.refresh_tcc().unwrap();
         wait_mic_authorized(false, "reset before auto_detect standby start");
 
-        let _ = handle.set_auto_detect(true);
-        wait_mic_authorized(true, "set_auto_detect standby capture start");
+        let outcome_ungranted = handle.set_auto_detect(true).unwrap();
+        assert!(outcome_ungranted.snapshot.auto_detect);
+        assert!(
+            outcome_ungranted.warnings.is_empty(),
+            "ungranted macOS TCC must gate standby start cleanly without warning spam: {:?}",
+            outcome_ungranted.warnings
+        );
+        let ungranted_snap = handle.status_snapshot();
+        assert_eq!(ungranted_snap.state, "idle");
+        assert!(
+            ungranted_snap.alerts.is_empty(),
+            "ungranted macOS TCC must not emit capture alert spam: {:?}",
+            ungranted_snap.alerts
+        );
+
+        // Once macOS microphone permission IS granted and refresh_tcc runs, standby capture starts.
+        mic_granted.store(true, Ordering::Release);
+        let refreshed = handle.refresh_tcc().unwrap().expect("tcc refreshed");
+        assert!(refreshed.microphone_authorized);
+        wait_mic_authorized(true, "refresh_tcc once authorized");
 
         assert_eq!(
             full_probe_calls.load(Ordering::Acquire),
@@ -8395,6 +8754,332 @@ mod tests {
         );
 
         handle.shutdown_and_join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_first_launch_default_auto_detect_gated_until_tcc_ready_and_discovers_loopback_token() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hr-first-launch-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Seed a valid 0600 loopback auth_token file in the shared data dir.
+        crate::meta::write_atomic_file_with_mode(
+            &dir.join("auth_token"),
+            b"first-launch-loopback-tok\n",
+            Some(0o600),
+        )
+        .unwrap();
+
+        let capture_starts = Arc::new(AtomicUsize::new(0));
+        let capture_starts_hook = Arc::clone(&capture_starts);
+        let mic_granted = Arc::new(AtomicBool::new(false));
+        let mic_flag = Arc::clone(&mic_granted);
+
+        let hooks = MacosTestHooks {
+            tcc_probe: Arc::new(|audio_process_count| {
+                Some(MacosTccReadiness {
+                    microphone_status: "Not Determined".to_owned(),
+                    microphone_authorized: false,
+                    tap_api_supported: true,
+                    tap_bundle_id_filter_supported: false,
+                    system_audio_permission_note: String::new(),
+                    bundle_id: "app.heard.desktop".to_owned(),
+                    signing_status: "signed".to_owned(),
+                    usage_descriptions_present: true,
+                    audio_process_count,
+                })
+            }),
+            mic_status_probe: Arc::new(move || {
+                if mic_flag.load(Ordering::Acquire) {
+                    ("Authorized".to_owned(), true)
+                } else {
+                    ("Not Determined".to_owned(), false)
+                }
+            }),
+            on_capture_start: Arc::new(move || {
+                capture_starts_hook.fetch_add(1, Ordering::AcqRel);
+                anyhow::anyhow!("simulated capture start")
+            }),
+            input_device_probe: None,
+        };
+
+        // Zero-config startup: default auto_detect=true, server_url=http://127.0.0.1:8080.
+        let startup = RuntimeStartupArgs::new(dir.clone());
+        let handle = RecorderRuntime::spawn_with_macos_test_hooks(startup, hooks).unwrap();
+
+        let snap = handle.status_snapshot();
+        assert!(snap.auto_detect, "auto_detect must default to true");
+        assert_eq!(snap.server_url.as_deref(), Some(cli::DEFAULT_SERVER_URL));
+        assert!(snap.server_configured);
+        assert!(snap.auth_token_configured);
+        assert!(snap.loopback_token_discovered);
+        assert_eq!(snap.state, "idle");
+        assert!(snap.alerts.is_empty(), "first launch before TCC must emit 0 alerts");
+        assert_eq!(
+            capture_starts.load(Ordering::Acquire),
+            0,
+            "first launch before TCC authorization must not invoke capture start"
+        );
+
+        // Once macOS TCC is authorized and refresh_tcc is called, standby capture is attempted.
+        mic_granted.store(true, Ordering::Release);
+        let tcc = handle.refresh_tcc().unwrap().expect("tcc present");
+        assert!(tcc.is_auto_capture_ready());
+        assert_eq!(
+            capture_starts.load(Ordering::Acquire),
+            1,
+            "refresh_tcc transition to ready must trigger standby capture"
+        );
+
+        handle.shutdown_and_join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_passive_tcc_poll_recovers_standby_without_manual_refresh() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("hr-passive-tcc-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let capture_starts = Arc::new(AtomicUsize::new(0));
+        let capture_starts_hook = Arc::clone(&capture_starts);
+        let mic_granted = Arc::new(AtomicBool::new(false));
+        let mic_flag = Arc::clone(&mic_granted);
+
+        let hooks = MacosTestHooks {
+            tcc_probe: Arc::new(|audio_process_count| {
+                Some(MacosTccReadiness {
+                    microphone_status: "Not Determined".to_owned(),
+                    microphone_authorized: false,
+                    tap_api_supported: true,
+                    tap_bundle_id_filter_supported: false,
+                    system_audio_permission_note: String::new(),
+                    bundle_id: "app.heard.desktop".to_owned(),
+                    signing_status: "signed".to_owned(),
+                    usage_descriptions_present: true,
+                    audio_process_count,
+                })
+            }),
+            mic_status_probe: Arc::new(move || {
+                if mic_flag.load(Ordering::Acquire) {
+                    ("Authorized".to_owned(), true)
+                } else {
+                    ("Not Determined".to_owned(), false)
+                }
+            }),
+            on_capture_start: Arc::new(move || {
+                capture_starts_hook.fetch_add(1, Ordering::AcqRel);
+                anyhow::anyhow!("simulated capture start")
+            }),
+            input_device_probe: None,
+        };
+
+        let mut startup = RuntimeStartupArgs::new(dir.clone());
+        startup.server_url = Some(String::new());
+        startup.auth_token = Some(String::new());
+        let handle = RecorderRuntime::spawn_with_macos_test_hooks(startup, hooks).unwrap();
+
+        let initial = handle.status_snapshot();
+        assert!(initial.auto_detect);
+        assert!(
+            !initial
+                .macos_tcc
+                .as_ref()
+                .expect("tcc present")
+                .is_auto_capture_ready()
+        );
+        assert_eq!(capture_starts.load(Ordering::Acquire), 0);
+
+        // Simulate user granting microphone permission in System Settings without clicking Recheck.
+        mic_granted.store(true, Ordering::Release);
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let snap = handle.status_snapshot();
+            let tcc_ready = snap
+                .macos_tcc
+                .as_ref()
+                .is_some_and(MacosTccReadiness::is_auto_capture_ready);
+            if tcc_ready && capture_starts.load(Ordering::Acquire) >= 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "passive TCC poll did not recover within 4s: tcc={:?}, capture_starts={}",
+                snap.macos_tcc,
+                capture_starts.load(Ordering::Acquire)
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        handle.shutdown_and_join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_tcc_ready_transition_and_retry_capture_reset_meeting_detector() {
+        use crate::detect::rules::MeetingEvent;
+        use crate::detect::{AttributedApp, AttributionSource, AudioProcessSnapshot};
+        use crate::outbox::OutboxSummary;
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hr-tcc-reset-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let resolved =
+            ResolvedRuntimeArgs::from_cli(Some(dir.clone()), None, None, false).unwrap();
+        let runtime_cfg =
+            DaemonRuntimeConfig::from_runtime(&resolved, DaemonCliOverrides::default()).unwrap();
+        let mut blacklist = runtime_cfg.persisted.to_blacklist_config(&[], false);
+        let detector_config = runtime_cfg.effective.to_detector_config(
+            Duration::from_secs_f64(runtime_cfg.effective.end_grace_secs),
+            &blacklist,
+        );
+        let mut opts = DaemonOptions {
+            data_dir: dir.clone(),
+            sample_rate: 48_000,
+            drift_compensation: false,
+            watchdog_config: WatchdogConfig::default(),
+            extra_exclude_apps: Vec::new(),
+            no_default_blacklist: false,
+            detector_config: detector_config.clone(),
+            runtime_cfg,
+        };
+        let outbox = Outbox::new(dir.clone());
+        let mut uploader = UploaderHandle::spawn(dir.clone(), None).unwrap();
+        let sealer = SealingHandle::spawn(uploader.trigger_sender()).unwrap();
+        let process_watcher =
+            crate::detect::macos_procs::MacosAudioProcessWatcher::start(DEFAULT_HAL_DEBOUNCE)
+                .unwrap();
+        let mut meeting_detector = MeetingDetector::new(detector_config);
+        let mut state_machine = StateMachine::new();
+        let mut active_capture = None;
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let mut alerts = Vec::new();
+        let mut capture_availability = CaptureAvailability::Ready;
+        let mut failed_auto_start_target = None;
+        let mut cached_tcc = Some(MacosTccReadiness {
+            microphone_status: "Not Determined".to_owned(),
+            microphone_authorized: false,
+            tap_api_supported: true,
+            tap_bundle_id_filter_supported: false,
+            system_audio_permission_note: String::new(),
+            bundle_id: "app.heard.desktop".to_owned(),
+            signing_status: "signed".to_owned(),
+            usage_descriptions_present: true,
+            audio_process_count: 1,
+        });
+
+        let zoom_snap = AudioProcessSnapshot {
+            audio_object_id: 9,
+            pid: 9999,
+            raw_bundle_id: Some("us.zoom.xos".to_owned()),
+            attributed: AttributedApp {
+                bundle_id: "us.zoom.xos".to_owned(),
+                app_name: "Zoom".to_owned(),
+                pid: 9999,
+                audio_object_id: 9,
+                attribution_source: AttributionSource::OutermostAppBundle,
+            },
+            is_running: true,
+            is_running_input: true,
+            is_running_output: true,
+            is_self: false,
+        };
+
+        // Latch MeetingDetector on an ongoing Zoom meeting.
+        let t0 = Instant::now();
+        let ev0 = meeting_detector.evaluate(t0, std::slice::from_ref(&zoom_snap), false);
+        assert!(matches!(ev0.event, Some(MeetingEvent::MeetingStarted { .. })));
+        let ev_latched =
+            meeting_detector.evaluate(t0 + Duration::from_secs(1), std::slice::from_ref(&zoom_snap), false);
+        assert!(ev_latched.event.is_none());
+
+        let hooks = MacosTestHooks {
+            tcc_probe: Arc::new(|_| None),
+            mic_status_probe: Arc::new(|| ("Authorized".to_owned(), true)),
+            on_capture_start: Arc::new(|| anyhow::anyhow!("simulated capture start")),
+            input_device_probe: Some(Arc::new(|| Ok(()))),
+        };
+
+        // 1) handle_macos_tcc_ready_transition resets meeting_detector while idle so active
+        //    meetings re-emit MeetingStarted instead of being dropped.
+        cached_tcc.as_mut().unwrap().microphone_authorized = true;
+        cached_tcc.as_mut().unwrap().microphone_status = "Authorized".to_owned();
+        handle_macos_tcc_ready_transition(
+            &opts,
+            &blacklist,
+            std::slice::from_ref(&zoom_snap),
+            &mut state_machine,
+            &mut active_capture,
+            &mut cached_tcc,
+            &mut meeting_detector,
+            &mut alerts,
+            &mut capture_availability,
+            &mut failed_auto_start_target,
+            Some(&hooks),
+        );
+        let ev_after_transition =
+            meeting_detector.evaluate(t0 + Duration::from_secs(2), std::slice::from_ref(&zoom_snap), false);
+        assert!(
+            matches!(ev_after_transition.event, Some(MeetingEvent::MeetingStarted { .. })),
+            "TCC ready transition must reset MeetingDetector so active meeting re-triggers"
+        );
+
+        // 2) RetryCapture also resets meeting_detector on !was_ready -> now_ready transition.
+        cached_tcc.as_mut().unwrap().microphone_authorized = false;
+        cached_tcc.as_mut().unwrap().microphone_status = "Denied".to_owned();
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let mut cached_outbox = OutboxSummary::default();
+        let mut last_outbox_refresh = Instant::now();
+        let mut ctx = MacosDaemonControlState {
+            opts: &mut opts,
+            outbox: &outbox,
+            blacklist: &mut blacklist,
+            uploader: &mut uploader,
+            sealer: &sealer,
+            process_watcher: &process_watcher,
+            meeting_detector: &mut meeting_detector,
+            state_machine: &mut state_machine,
+            active_capture: &mut active_capture,
+            stop_requested: &stop_requested,
+            alerts: &mut alerts,
+            capture_availability: &mut capture_availability,
+            failed_auto_start_target: &mut failed_auto_start_target,
+            cached_tcc: &mut cached_tcc,
+            hooks: Some(&hooks),
+        };
+        dispatch_macos_runtime_command(
+            RuntimeCommand::RetryCapture {
+                meta: CommandMeta::new(Duration::from_secs(5)).0,
+                reply: reply_tx,
+            },
+            &mut ctx,
+            &mut cached_outbox,
+            &mut last_outbox_refresh,
+        );
+        let _ = reply_rx.recv().unwrap();
+        let ev_after_retry =
+            ctx.meeting_detector
+                .evaluate(t0 + Duration::from_secs(3), std::slice::from_ref(&zoom_snap), false);
+        assert!(
+            matches!(ev_after_retry.event, Some(MeetingEvent::MeetingStarted { .. })),
+            "RetryCapture !was_ready -> now_ready must reset MeetingDetector"
+        );
+
+        sealer.shutdown_and_join();
+        uploader.shutdown_and_join_bounded(Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

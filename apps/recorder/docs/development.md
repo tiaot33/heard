@@ -118,7 +118,7 @@ cargo check --target x86_64-pc-windows-gnu --all-targets
    - `RecorderRuntime::spawn(RuntimeStartupArgs) -> Result<RecorderRuntimeHandle>`：在独立线程 `heard-runtime` 中启动后台循环（包括本机 IPC 监听、会议感知、异步封存与上传），初始化就绪后返回可克隆的 `RecorderRuntimeHandle`。
    - `RecorderRuntimeHandle`：提供 `status_snapshot()`、`active_audio_apps()`、`subscribe_status(StatusListener)`、`start()`、`stop()`、`set_auto_detect()`、`apply_settings_delta(SettingsSaveDelta)`、`reload_config()`、`flush_outbox()`、`refresh_tcc()`、`test_server_connection()`、`dismiss_alerts()`、`shutdown_and_join()`。
    - **设置保存并发保护**：桌面端保存配置时应使用 `SettingsSaveDelta` 并附带读取表单时的 `cli::credential_fingerprint(&cfg)`，防止外部 CLI 在设置窗口打开期间旋转了服务端凭证而被静默覆盖。
-   - **凭据不越界暴露**：`test_server_connection` 在用户未改动令牌输入框时，会在运行时内部自行解析当前有效令牌并探测 `/healthz` 与 `GET /api/v1/hotwords`（`max_redirects(0)` 防重定向泄露 Header），绝不把明文令牌回传给 UI 层。
+   - **凭据不越界暴露**：`test_server_connection` 在用户未改动令牌输入框时，会在运行时内部自行解析当前有效令牌（含回环地址的 `0600` 本机令牌自动发现），并依次探测 `/healthz` 与 `GET /api/v1/capabilities`（旧服务端自动降级至 `GET /api/v1/hotwords`，`max_redirects(0)` 防重定向泄露 Header），绝不把明文令牌回传给 UI 层。
    - **信号接管**：嵌入模式下 `RuntimeStartupArgs::install_signal_handler` 默认为 `false`，由宿主通过 `external_stop_flag` 与 `install_termination_handler` 统一协调优雅退出。
 
 ---

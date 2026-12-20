@@ -22,7 +22,7 @@
 - **职责范围内**：菜单栏/系统托盘展示与控录、自动会议检测开关、手动带标题/标签开录、离线上传队列（`outbox`）状态与手动触发、服务端地址与 Token 配置、会议应用与排除应用名单管理、平台权限引导与基础诊断。
 - **严禁进入本组件**：音频转写（ASR）、说话人分离/声纹、LLM 纪要、SQLite 数据库、全文或向量检索。
 - **对外通信契约**：
-  - 与 `apps/server`：仅由内嵌的 `heard_recorder` 上传器主动发起 HTTP 请求（上传走 `POST /api/v1/ingest/upload`，连接探测走 `/healthz` 与 `GET /api/v1/hotwords`）；打开 Web 管理台仅调用系统浏览器访问校验通过的 `http(s)://` 根地址，不附带凭证。
+  - 与 `apps/server`：仅由内嵌的 `heard_recorder` 上传器主动发起 HTTP 请求（上传走 `POST /api/v1/ingest/upload`，连接探测走 `/healthz` 与 `GET /api/v1/capabilities`，旧服务端自动降级至 `GET /api/v1/hotwords`）；打开 Web 管理台仅调用系统浏览器访问校验通过的 `http(s)://` 根地址，不附带凭证。
   - 与 `heard-recorder` CLI / 外部控制方：同进程继续监听 `<data_dir>/control.sock`（macOS）或 `\\.\pipe\heard-recorder-<hash>`（Windows），保持本地控制协议 100% 兼容。
   - 依赖方向：`apps/desktop` 单向依赖 `apps/recorder` 库目标（`heard_recorder`），绝不反向把 GUI 依赖引入 `apps/recorder`。
 

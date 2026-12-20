@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use heard_recorder::meta::write_atomic_file_with_mode;
 use heard_recorder::runtime::{ConfigApplyWarning, ConfigApplyWarningKind};
+use heard_recorder::uploader::ServerCapabilities;
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor},
@@ -243,6 +244,9 @@ pub struct Strings {
     pub tray_status_standby: &'static str,
     pub tray_status_sealing: &'static str,
     pub tray_status_idle: &'static str,
+    pub tray_status_waiting_tcc: &'static str,
+    pub tray_setup_mic_permission: &'static str,
+    pub tray_tooltip_waiting_tcc: &'static str,
     pub tray_status_mic_unavailable_auto_on: &'static str,
     pub tray_status_mic_unavailable_auto_off: &'static str,
     pub tray_mic_unavailable_hint: &'static str,
@@ -250,6 +254,7 @@ pub struct Strings {
     pub tray_retry_microphone: &'static str,
     pub badge_attention_needed: &'static str,
     pub badge_mic_unavailable: &'static str,
+    pub badge_waiting_tcc: &'static str,
     pub badge_standby: &'static str,
     pub badge_sealing: &'static str,
     pub badge_idle: &'static str,
@@ -431,6 +436,7 @@ pub struct Strings {
     pub btn_retry: &'static str,
     pub btn_windows_sound_settings: &'static str,
     pub auto_record_on_desc: &'static str,
+    pub auto_record_on_waiting_tcc_desc: &'static str,
     pub auto_record_on_mic_unavailable_desc: &'static str,
     pub auto_record_off_desc: &'static str,
     pub auto_record_off_mic_unavailable_desc: &'static str,
@@ -441,7 +447,9 @@ pub struct Strings {
     pub whitelist_desc: &'static str,
     pub blacklist_desc: &'static str,
     pub picker_desc: &'static str,
+    pub section_app_picker_toggle: &'static str,
     pub auth_token_placeholder_unset: &'static str,
+    pub auth_token_placeholder_loopback_discovered: &'static str,
     pub web_console_needs_url: &'static str,
     pub outbox_no_server_hint: &'static str,
     pub source_manual: &'static str,
@@ -494,6 +502,9 @@ const EN: Strings = Strings {
     tray_status_standby: "Status: Standing by — meetings are recorded automatically",
     tray_status_sealing: "Status: Finishing the recording…",
     tray_status_idle: "Status: Idle",
+    tray_status_waiting_tcc: "Status: Waiting for microphone permission (auto-record paused)",
+    tray_setup_mic_permission: "⚠ Allow microphone permission — Set Up…",
+    tray_tooltip_waiting_tcc: "Allow microphone permission in Settings to start recording",
     tray_status_mic_unavailable_auto_on: "Status: Recording unavailable — no microphone detected (auto-record paused)",
     tray_status_mic_unavailable_auto_off: "Status: Recording unavailable — no microphone detected",
     tray_mic_unavailable_hint: "Connect a microphone or select a default input device",
@@ -501,6 +512,7 @@ const EN: Strings = Strings {
     tray_retry_microphone: "Retry Microphone Check",
     badge_attention_needed: "⚠ Attention Needed",
     badge_mic_unavailable: "⚠ No Microphone",
+    badge_waiting_tcc: "⚠ Allow Microphone",
     badge_standby: "Standing by",
     badge_sealing: "Finishing…",
     badge_idle: "Idle",
@@ -656,7 +668,7 @@ const EN: Strings = Strings {
     tray_setup_server: "⚠ Not connected to a server — Set Up…",
     setup_heading: "Finish these steps so Heard can record your meetings",
     setup_step_server: "Connect your heard server",
-    setup_step_server_desc: "Fill in the address and token under “Server” below, then click Save Settings.",
+    setup_step_server_desc: "Defaults to http://127.0.0.1:8080 for local use (auto-reads local token when present). For a remote server, enter its address and token under “Server” below, then click Save Settings.",
     setup_step_mic: "Allow the microphone",
     setup_step_mic_desc: "Records your own voice. System audio (the other side) is asked the first time you record.",
     setup_step_mic_unavailable: "Connect a microphone",
@@ -670,6 +682,7 @@ const EN: Strings = Strings {
     btn_retry: "Retry",
     btn_windows_sound_settings: "Sound Settings",
     auto_record_on_desc: "On: recording starts when one of the meeting apps below is in a call, and stops and uploads when the call ends.",
+    auto_record_on_waiting_tcc_desc: "On (waiting for macOS recording permission): allow microphone access below so meetings can be recorded automatically.",
     auto_record_on_mic_unavailable_desc: "Preference saved (On), but recording can't start right now because no active microphone was found. Connect a microphone or choose a default input device in System Settings, then click Retry.",
     auto_record_off_desc: "Off: nothing is recorded unless you start a recording yourself.",
     auto_record_off_mic_unavailable_desc: "Off, and recording can't start right now because no active microphone was found. Connect a microphone or choose a default input device in System Settings.",
@@ -680,7 +693,9 @@ const EN: Strings = Strings {
     whitelist_desc: "Recording starts automatically when one of these apps is in a call.",
     blacklist_desc: "Sound from these apps (music, video…) is removed from recordings, and they never start a recording.",
     picker_desc: "Pick from apps playing sound right now or apps installed on this computer.",
+    section_app_picker_toggle: "Add apps from running or installed list",
     auth_token_placeholder_unset: "Paste the access token from your heard server",
+    auth_token_placeholder_loopback_discovered: "Using auto-discovered local server token (paste a token to override)",
     web_console_needs_url: "Fill in the server address to open the Web Console, where your recordings and notes are.",
     outbox_no_server_hint: "Not connected to a server yet: recordings stay on this computer and upload once you connect.",
     source_manual: "Manual",
@@ -733,6 +748,9 @@ const ZH_CN: Strings = Strings {
     tray_status_standby: "状态：待命 · 开会时会自动录音",
     tray_status_sealing: "状态：正在整理录音文件…",
     tray_status_idle: "状态：空闲",
+    tray_status_waiting_tcc: "状态：等待麦克风权限（自动录音已暂停）",
+    tray_setup_mic_permission: "⚠ 需要麦克风权限 — 去设置…",
+    tray_tooltip_waiting_tcc: "请在设置中允许麦克风权限后再开始录音",
     tray_status_mic_unavailable_auto_on: "状态：无法录音 · 未检测到麦克风（自动录音已暂停）",
     tray_status_mic_unavailable_auto_off: "状态：无法录音 · 未检测到麦克风",
     tray_mic_unavailable_hint: "请连接麦克风或选择系统默认输入设备",
@@ -740,6 +758,7 @@ const ZH_CN: Strings = Strings {
     tray_retry_microphone: "重新检测麦克风",
     badge_attention_needed: "⚠ 需要关注",
     badge_mic_unavailable: "⚠ 缺少麦克风",
+    badge_waiting_tcc: "⚠ 等待麦克风权限",
     badge_standby: "待命中",
     badge_sealing: "整理录音中…",
     badge_idle: "空闲",
@@ -895,7 +914,7 @@ const ZH_CN: Strings = Strings {
     tray_setup_server: "⚠ 还没连接服务端 — 去设置…",
     setup_heading: "完成以下设置后，Heard 就能自动录会议",
     setup_step_server: "连接你的 heard 服务端",
-    setup_step_server_desc: "在下方「连接服务端」填写地址和 Token，然后点「保存设置」。",
+    setup_step_server_desc: "默认连接本机 http://127.0.0.1:8080（存在本机密钥时自动读取）。如连接远程服务端，请在下方「连接服务端」填写地址与 Token，然后点「保存设置」。",
     setup_step_mic: "允许使用麦克风",
     setup_step_mic_desc: "用来录你说的话。录会议对方声音的「系统音频」权限会在第一次录音时询问。",
     setup_step_mic_unavailable: "连接或选择可用麦克风",
@@ -909,6 +928,7 @@ const ZH_CN: Strings = Strings {
     btn_retry: "重试",
     btn_windows_sound_settings: "声音设置",
     auto_record_on_desc: "已开启：下方任一会议应用开始通话时自动录音，通话结束后自动停止并上传。",
+    auto_record_on_waiting_tcc_desc: "已开启（等待系统录音权限）：允许下方麦克风权限后即可自动开始录会议。",
     auto_record_on_mic_unavailable_desc: "已保留开启偏好，但当前未检测到可用麦克风，录音暂时无法启动。请连接麦克风，或在系统设置中选择默认输入设备后点击「重试」。",
     auto_record_off_desc: "已关闭：除非手动开始录音，否则不会录。",
     auto_record_off_mic_unavailable_desc: "已关闭，且当前未检测到可用麦克风，手动录音暂时也无法启动。请连接麦克风或在系统设置中选择默认输入设备。",
@@ -919,7 +939,9 @@ const ZH_CN: Strings = Strings {
     whitelist_desc: "这些应用开始通话时自动开始录音。",
     blacklist_desc: "录音时剔除这些应用的声音（如音乐、视频），它们也不会触发自动录音。",
     picker_desc: "从正在发声或本机已安装的应用里挑选。",
+    section_app_picker_toggle: "从正在发声或已安装应用中添加",
     auth_token_placeholder_unset: "粘贴 heard 服务端的访问 Token",
+    auth_token_placeholder_loopback_discovered: "已自动使用本机服务端密钥（粘贴新 Token 可覆盖）",
     web_console_needs_url: "填写服务端地址后，可以在 Web 管理台查看录音和纪要。",
     outbox_no_server_hint: "还没连接服务端：录音会先保存在本机，连上后自动上传。",
     source_manual: "手动",
@@ -956,6 +978,23 @@ impl Locale {
         configured: bool,
         override_active: bool,
     ) -> &'static str {
+        self.token_status_label_with_loopback(is_new, is_clear, configured, override_active, false)
+    }
+
+    pub fn token_status_label_with_loopback(
+        self,
+        is_new: bool,
+        is_clear: bool,
+        configured: bool,
+        override_active: bool,
+        loopback_discovered: bool,
+    ) -> &'static str {
+        if !is_new && !is_clear && !configured && !override_active && loopback_discovered {
+            return match self {
+                Self::En => "Access token (auto-discovered from local server)",
+                Self::ZhCn => "访问 Token（已自动发现本机服务端密钥）",
+            };
+        }
         match self {
             Self::En => match (is_new, is_clear, configured, override_active) {
                 (true, _, _, true) => "Access token (new · set by command line)",
@@ -1655,6 +1694,55 @@ impl Locale {
         }
     }
 
+    pub fn fmt_conn_connected_with_capabilities(
+        self,
+        latency_ms: u64,
+        caps: &ServerCapabilities,
+    ) -> String {
+        let ver = caps.version.trim();
+        let ver_tag = if ver.starts_with('v') || ver.starts_with('V') {
+            ver.to_owned()
+        } else {
+            format!("v{ver}")
+        };
+        let asr_tag = match self {
+            Self::En => {
+                if caps.local_infer_active {
+                    if caps.local_infer_online {
+                        "Local ASR online"
+                    } else {
+                        "Local ASR offline"
+                    }
+                } else if caps.asr_configured {
+                    "ASR ready"
+                } else {
+                    "ASR not configured"
+                }
+            }
+            Self::ZhCn => {
+                if caps.local_infer_active {
+                    if caps.local_infer_online {
+                        "本地转写在线"
+                    } else {
+                        "本地转写离线"
+                    }
+                } else if caps.asr_configured {
+                    "转写已就绪"
+                } else {
+                    "未配置转写"
+                }
+            }
+        };
+        let mut parts = vec![self.fmt_conn_connected(latency_ms), ver_tag, asr_tag.to_owned()];
+        if caps.voiceprint_enabled {
+            parts.push(match self {
+                Self::En => "Voiceprint on".to_owned(),
+                Self::ZhCn => "声纹已开启".to_owned(),
+            });
+        }
+        parts.join(" · ")
+    }
+
     pub fn fmt_conn_auth_failed(self, status: u16) -> String {
         match self {
             Self::En => format!("The server rejected the token ({status}). Check the access token."),
@@ -1777,6 +1865,11 @@ impl Locale {
                 "server_url is not configured",
                 "no server address yet. Fill it in under Settings → Server.",
                 "还没有填写服务端地址，请在「设置 → 连接服务端」里填写。",
+            ),
+            (
+                "macOS recording permission is not ready yet",
+                "macOS microphone permission is not granted yet. Allow microphone access in System Settings, then retry.",
+                "尚未授予 macOS 麦克风权限。请到系统设置中允许麦克风权限后再重试。",
             ),
             (
                 "recorder runtime stopped",
@@ -1951,5 +2044,20 @@ mod tests {
         assert_eq!(DesktopPrefs::load_or_default(&dir), DesktopPrefs::default());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn localize_runtime_error_translates_macos_permission_not_ready() {
+        let raw = "macOS recording permission is not ready yet; grant microphone access in System Settings and retry";
+        let zh = Locale::ZhCn.localize_runtime_error(raw);
+        assert!(
+            zh.contains("麦克风权限") && zh.contains("系统设置"),
+            "expected zh-CN localization, got: {zh}"
+        );
+        let en = Locale::En.localize_runtime_error(raw);
+        assert!(
+            en.contains("microphone permission") && en.contains("System Settings"),
+            "expected en localization, got: {en}"
+        );
     }
 }

@@ -107,15 +107,15 @@ open -W -n ./apps/recorder/target/macos/HeardRecorder.app \
 
 ## 4. 启动后台守护进程（`daemon`）实现自动录会议与上传
 
-日常推荐先将常用参数写入 `config.json`，再长期运行 `daemon`。
+`heard-recorder` 开箱即带零选择默认值：默认连接本机 `http://127.0.0.1:8080`、默认开启自动会议检测（`auto_detect: true`，macOS 仅在授予录音权限后自动触发采集），并自动发现本机 `apps/server` 生成的 `0600` 回环密钥文件（`<HEARD_DATA_DIR>/auth_token`、共享 `<data_dir>/auth_token` 或默认 `./data/auth_token`）。
 
-1. 写入服务端地址、认证令牌及自动录制选项（`config.json` 自动设为 `0600` 权限）：
+1. **场景 1（本机直通）**：直接启动本机 `heard serve` 与 `daemon`，无需先写配置文件。
+2. **场景 2 / 3（连接远程 VPS）**：只需写入远程服务端地址与认证令牌（`config.json` 自动设为 `0600` 权限）：
 
    ```bash
    $REC config set \
-     --server-url http://127.0.0.1:8080 \
-     --auth-token replace-with-strong-secret \
-     --auto-detect true
+     --server-url https://heard.example.com \
+     --auth-token replace-with-strong-secret
    ```
 
    核对生效配置（令牌不会回显明文，仅显示 `auth_token_configured: true`）：
@@ -124,7 +124,7 @@ open -W -n ./apps/recorder/target/macos/HeardRecorder.app \
    $REC config get
    ```
 
-2. 启动 `daemon`：
+3. 启动 `daemon`：
 
    - **macOS**（通过 `.app` 启动以确保 TCC 权限生效）：
      ```bash
@@ -135,9 +135,9 @@ open -W -n ./apps/recorder/target/macos/HeardRecorder.app \
      .\heard-recorder.exe daemon
      ```
 
-   启动后会先恢复此前因断电或崩溃遗留在 `staging/` 中的未封存录音，再监听本机控制端（macOS 为 `control.sock`，Windows 为 Named Pipe）。开启 `--auto-detect` 后，程序进入待命预录（`standby_preroll`），仅在检测到会议时落盘，会议结束静默 15 秒后自动封存并后台上传。
+   启动后会先恢复此前因断电或崩溃遗留在 `staging/` 中的未封存录音，再监听本机控制端（macOS 为 `control.sock`，Windows 为 Named Pipe）。默认 `auto_detect = true` 在权限与输入设备就绪后自动进入待命预录（`standby_preroll`），仅在检测到会议时落盘，会议结束静默 15 秒后自动封存并后台上传；macOS 尚未授权录音权限时会静默保持 `idle`，不会反复弹出采集报错。
 
-3. 同一数据目录同时只允许运行一个 `daemon` 实例。若需启动独立测试实例，用 `--data-dir <目录>` 或环境变量 `HEARD_RECORDER_DATA_DIR` 隔离。
+4. 同一数据目录同时只允许运行一个 `daemon` 实例。若需启动独立测试实例，用 `--data-dir <目录>` 或环境变量 `HEARD_RECORDER_DATA_DIR` 隔离。
 
 ---
 

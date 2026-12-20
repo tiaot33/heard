@@ -39,6 +39,7 @@
 | `HEARD_RECORDER_DATA_DIR` | `heard_recorder::meta` | 低于 `--data-dir`，高于平台默认数据目录；非空时指定数据目录。 |
 | `HEARD_SERVER_URL` | `heard_recorder::cli` | 低于 `--server-url`，高于 `config.json` 的 `server_url`。设置后界面标签会标注「已由命令行或环境变量指定」。 |
 | `HEARD_AUTH_TOKEN` | `heard_recorder::cli` | 低于 `--auth-token`，高于 `config.json` 的 `auth_token`。 |
+| `HEARD_DATA_DIR` | `heard_recorder::cli` | 可选，指向同机 `apps/server` 数据目录；当 `server_url` 指向回环地址且未显式配置 Token 时，优先从此目录安全读取 `0600` 权限的 `auth_token` 文件。 |
 | `LC_ALL` / `LC_MESSAGES` / `LANG` | `heard_desktop::platform` | 仅在 `desktop.json` 语言为 `"auto"` 且操作系统语言 API 未返回有效标签时按顺序回退；匹配 `zh` / `zh-*` 解析为简体中文，其余非空值或全空均回退为英文。 |
 | `HOME` | `heard_desktop::platform` / `heard_recorder::meta` | macOS 上用于定位 `~/Library/Application Support/heard-recorder` 与扫描 `~/Applications`。 |
 | `APPDATA` / `LOCALAPPDATA` / `USERPROFILE` | `heard_recorder::meta` | Windows 上按 `APPDATA` → `LOCALAPPDATA` → `USERPROFILE\AppData\Roaming` → 系统临时目录顺序解析默认数据目录。 |
@@ -77,10 +78,10 @@
 
 | `config.json` 字段 | 设置页位置 | 类型 | 默认值 | 校验规则与说明 |
 | --- | --- | --- | --- | --- |
-| `server_url` | 连接服务端 → 服务端地址 | `string \| null` | `null` | 必须为 `http://` 或 `https://` 开头；最长 `2048` 字节；禁止空白字符、控制字符、内嵌账密（`user:pass@`）、查询串 `?` 和片段 `#`；支持 IPv4、域名与 `[IPv6]:port`。 |
-| `auth_token` | 连接服务端 → 访问 Token | `string \| null` | `null` | 对应 `apps/server` 的 `HEARD_AUTH_TOKEN` / `server.auth_token`。清空 `server_url` 时不允许同时提交新 Token；修改 `server_url` 时不允许沿用旧 Token。 |
+| `server_url` | 连接服务端 → 服务端地址 | `string \| null` | `"http://127.0.0.1:8080"` | 必须为 `http://` 或 `https://` 开头；最长 `2048` 字节；禁止空白字符、控制字符、内嵌账密（`user:pass@`）、查询串 `?` 和片段 `#`；支持 IPv4、域名与 `[IPv6]:port`；显式清空后落盘为 `null`。 |
+| `auth_token` | 连接服务端 → 访问 Token | `string \| null` | `null`（回环地址自动发现本机 `0600` 密钥） | 对应 `apps/server` 的 `HEARD_AUTH_TOKEN` / `server.auth_token`。清空 `server_url` 时不允许同时提交新 Token；修改 `server_url` 时不允许沿用旧 Token。 |
 | `retain_uploaded` | 连接服务端 → 上传成功后在本机保留一份录音 | `bool` | `false` | `true` 时上传成功后移动到 `<data_dir>/uploaded/`；`false` 时删除本地 outbox 副本。 |
-| `auto_detect` | 自动录音 → 开会时自动录音 | `bool` | `false` | 切换此开关会**立即生效并落盘**，无需点击「保存设置」。 |
+| `auto_detect` | 自动录音 → 开会时自动录音 | `bool` | `true` | 切换此开关会**立即生效并落盘**，无需点击「保存设置」。macOS 仅在授予录音权限后自动启动采集，未授权时保持等待状态不弹出告警循环。 |
 | `preroll_secs` | 高级设置与诊断 → 会议开始前预录（秒） | `u32` | `10` | 范围 `0..=60` 整数；设为 `0` 关闭预录缓冲。 |
 | `end_grace_secs` | 高级设置与诊断 → 会议结束后再录（秒） | `f64` | `15` | 必须为大于 `0` 的有限浮点数（且不超出系统计时器可表示范围）。 |
 | `chunk_secs` | 高级设置与诊断 → 防断电分段（秒） | `u32` | `60` | 范围 `1..=22369` 整数（上限保证单分段暂存 WAV 不超过 RIFF 4 GiB 容量限制；封存统一为 48 kbps 独立双轨 Ogg Opus）。 |

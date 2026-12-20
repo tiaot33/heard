@@ -41,7 +41,7 @@ flowchart LR
     DESK -->|"进程内调用 RecorderRuntimeHandle"| REC
     REC <-->|"原子读写 / flock / 切片与封存"| FS
     REC -->|"POST /api/v1/ingest/upload (流式 multipart + Bearer Token)"| SRV
-    REC -.->|"可选连通性探测 GET /healthz 与 /api/v1/hotwords"| SRV
+    REC -.->|"可选连通性探测 GET /healthz 与 /api/v1/capabilities"| SRV
 ```
 
 **图 1：`apps/recorder` 系统上下文图（系统边界层级）**

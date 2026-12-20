@@ -7,20 +7,21 @@ use heard_desktop::model::{
     SaveDoneOutcome, SaveRequest, SettingsDraft, SettingsFormState, StatusTone, TokenEditAction,
     TrayPresentation,
     active_audio_app_rule_membership, app_rule_membership, auto_detect_card_presentation,
-    blocked_meeting_app_names,
-    count_matching_installed_apps, effective_server_url_for_ui, exclusion_added_feedback,
-    filter_active_audio_apps, filter_builtin_blacklist_entries, filter_builtin_meeting_apps,
-    filter_installed_apps, format_active_audio_row_title, localized_alert_display_for_status,
+    blocked_meeting_app_names, count_matching_installed_apps, draft_uses_discovered_loopback_token,
+    effective_server_url_for_ui, exclusion_added_feedback, filter_active_audio_apps,
+    filter_builtin_blacklist_entries, filter_builtin_meeting_apps, filter_installed_apps,
+    format_active_audio_row_title, localized_alert_display_for_status,
     merge_config_apply_warnings, missing_mic_settings_pane, onboarding_auto_step_desc,
-    primary_alert, truncate_display_text,
-    validated_web_console_url_for_settings, validated_web_console_url_for_status,
+    primary_alert, resolve_clear_explicitly_probe_token, should_open_settings_on_launch,
+    truncate_display_text, validated_web_console_url_for_settings,
+    validated_web_console_url_for_status,
 };
 use heard_desktop::platform::{
     InstalledApp, SystemSettingsPane, detect_system_locale, discover_installed_apps,
     open_directory, open_http_url, open_system_settings, request_microphone_access,
 };
 use heard_desktop::tray::{TrayActions, mount_tray};
-use heard_recorder::cli::{RecorderConfig, SettingsSaveDelta};
+use heard_recorder::cli::{DEFAULT_SERVER_URL, RecorderConfig, SettingsSaveDelta};
 use heard_recorder::current_rss_mb;
 use heard_recorder::meta::default_data_dir;
 use heard_recorder::runtime::{
@@ -976,9 +977,10 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     let language_pref_sig = signal(initial_prefs.language);
     let locale_sig = signal(initial_prefs.language.resolve(detect_system_locale()));
 
-    // Until a server is configured nothing can upload, so the first launch opens Settings with
-    // the setup checklist instead of leaving only an unexplained menu bar icon.
-    let open_on_launch = g.open_settings_on_launch || !initial_status.server_configured;
+    // Open Settings on launch until server credentials and microphone permission / device
+    // readiness are satisfied (never gated on auto_done so intentionally disabling auto_detect
+    // does not reopen Settings on every launch).
+    let open_on_launch = should_open_settings_on_launch(g.open_settings_on_launch, &initial_status);
     let status_sig = signal(initial_status);
     // Single lazy-mounted native window reused for both Settings and Quick-Start. Using one
     // user NSWindow avoids both nsh's duplicate-NSWindow close leak and AppKit re-surfacing a
@@ -993,6 +995,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     let quick_start_returns_to_settings = signal(false);
     let settings_visible = signal(open_on_launch);
     let window_focus_tick = signal(0u64);
+    let app_picker_open = signal(false);
     let advanced_open = signal(false);
     let revert_confirm = signal(false);
 
@@ -1123,10 +1126,6 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         }
     };
 
-    if open_on_launch {
-        trigger_installed_apps_scan();
-    }
-
     let open_or_focus_settings = {
         let g_open = Arc::clone(&g);
         let scan_apps = trigger_installed_apps_scan.clone();
@@ -1141,7 +1140,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 }
             }
             status_sig.set(g_open.runtime.status_snapshot());
-            if !installed_apps_loaded_once.get_untracked() {
+            if app_picker_open.get_untracked() && !installed_apps_loaded_once.get_untracked() {
                 scan_apps();
             }
             if force_reload {
@@ -2772,7 +2771,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                     .update(|f| f.edit_server_url(next.to_owned()));
                                                 invalidate_conn_test();
                                             },
-                                            || "https://heard.example.com",
+                                            || DEFAULT_SERVER_URL,
                                             false,
                                         ))
                                         .child(
@@ -2782,10 +2781,15 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .items_center()
                                                 .child(
                                                     text(move || {
-                                                        form_sig.get().draft.token_status_label(
-                                                            status_sig
-                                                                .get()
-                                                                .auth_token_override_active,
+                                                        let st = status_sig.get();
+                                                        let draft = form_sig.get().draft;
+                                                        let loopback_discovered =
+                                                            draft_uses_discovered_loopback_token(
+                                                                &draft, &st,
+                                                            );
+                                                        draft.token_status_label_with_loopback(
+                                                            st.auth_token_override_active,
+                                                            loopback_discovered,
                                                             locale_sig.get(),
                                                         )
                                                     })
@@ -2860,10 +2864,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             },
                                             move || {
                                                 let t = locale_sig.get().t();
-                                                if form_sig.get().draft.auth_token_configured
-                                                    || status_sig.get().auth_token_override_active
+                                                let st = status_sig.get();
+                                                let draft = form_sig.get().draft;
+                                                if draft.auth_token_configured
+                                                    || st.auth_token_override_active
                                                 {
                                                     t.auth_token_placeholder
+                                                } else if draft_uses_discovered_loopback_token(
+                                                    &draft, &st,
+                                                ) {
+                                                    t.auth_token_placeholder_loopback_discovered
                                                 } else {
                                                     t.auth_token_placeholder_unset
                                                 }
@@ -2980,6 +2990,8 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             let runtime =
                                                                 g_test_btn.runtime.clone();
                                                             let host = g_test_btn.host.clone();
+                                                            let data_dir =
+                                                                g_test_btn.data_dir.clone();
                                                             let _ = thread::spawn(move || {
                                                                 let report = match token_action {
                                                                     TokenEditAction::KeepExisting => {
@@ -2996,8 +3008,13 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                             )
                                                                     }
                                                                     TokenEditAction::ClearExplicitly => {
+                                                                        let discovered =
+                                                                            resolve_clear_explicitly_probe_token(
+                                                                                &raw_url, &data_dir,
+                                                                            );
                                                                         probe_server_connection(
-                                                                            &raw_url, None,
+                                                                            &raw_url,
+                                                                            discovered.as_deref(),
                                                                         )
                                                                     }
                                                                 };
@@ -3962,128 +3979,196 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         ),
                                 ),
                         )
-                        .child(
+                        .child({
+                            let scan_on_open = refresh_apps_btn.clone();
+                            let refresh_apps_inner = refresh_apps_btn.clone();
                             card()
                                 .child(
-                                    view()
+                                    button()
+                                        .on_press(move || {
+                                            let next = !app_picker_open.get();
+                                            app_picker_open.set(next);
+                                            if next && !installed_apps_loaded_once.get_untracked() {
+                                                scan_on_open();
+                                            }
+                                        })
                                         .flex_row()
                                         .justify_between()
                                         .items_center()
-                                        .gap(px(8.0))
-                                        .child(section_title(move || {
-                                            locale_sig.get().t().section_app_picker
-                                        }))
                                         .child(
-                                            view()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(
-                                                    button()
-                                                        .on_press(move || {
-                                                            picker_tab
-                                                                .set(AppPickerTab::ActiveAudio);
-                                                        })
-                                                        .px(px(9.0))
-                                                        .py(px(3.5))
-                                                        .rounded(px(6.0))
-                                                        .border_1()
-                                                        .border_color(move || {
-                                                            if picker_tab.get()
-                                                                == AppPickerTab::ActiveAudio
-                                                            {
-                                                                theme().primary
-                                                            } else {
-                                                                theme().border
-                                                            }
-                                                        })
-                                                        .bg(move || theme().background)
-                                                        .child(
-                                                            text(move || {
-                                                                locale_sig.get().fmt_active_audio_tab(
-                                                                    filter_active_audio_apps(
-                                                                        &status_sig.get().active_audio_apps,
-                                                                        "",
-                                                                    )
-                                                                    .len(),
-                                                                )
-                                                            })
-                                                            .text_size(px(11.5))
-                                                            .text_color(move || theme().foreground),
-                                                        ),
+                                            text(move || {
+                                                let arrow = if app_picker_open.get() {
+                                                    "▾"
+                                                } else {
+                                                    "▸"
+                                                };
+                                                format!(
+                                                    "{arrow} {}",
+                                                    locale_sig.get().t().section_app_picker_toggle
                                                 )
-                                                .child(
-                                                    button()
-                                                        .on_press(move || {
-                                                            picker_tab
-                                                                .set(AppPickerTab::InstalledApps);
-                                                        })
-                                                        .px(px(9.0))
-                                                        .py(px(3.5))
-                                                        .rounded(px(6.0))
-                                                        .border_1()
-                                                        .border_color(move || {
-                                                            if picker_tab.get()
-                                                                == AppPickerTab::InstalledApps
-                                                            {
-                                                                theme().primary
-                                                            } else {
-                                                                theme().border
-                                                            }
-                                                        })
-                                                        .bg(move || theme().background)
-                                                        .child(
-                                                            text(move || {
-                                                                let locale = locale_sig.get();
-                                                                if installed_apps_loading.get() {
-                                                                    locale
-                                                                        .t()
-                                                                        .installed_apps_loading
-                                                                        .to_owned()
-                                                                } else {
-                                                                    locale.fmt_installed_apps_tab(
-                                                                        installed_apps_sig
-                                                                            .get()
-                                                                            .len(),
-                                                                    )
-                                                                }
-                                                            })
-                                                            .text_size(px(11.5))
-                                                            .text_color(move || theme().foreground),
-                                                        ),
-                                                )
-                                                .child(secondary_button(
-                                                    move || locale_sig.get().t().refresh,
-                                                    {
-                                                        let scan = refresh_apps_btn.clone();
-                                                        move || {
-                                                            scan();
-                                                            set_feedback(
-                                                                false,
-                                                                false,
-                                                                Some(
-                                                                    locale_sig
-                                                                        .get_untracked()
-                                                                        .t()
-                                                                        .feedback_refreshing_installed_apps
-                                                                        .to_owned(),
-                                                                ),
-                                                            );
-                                                        }
-                                                    },
-                                                )),
+                                            })
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || theme().muted_foreground),
+                                        )
+                                        .child(
+                                            text(move || {
+                                                let t = locale_sig.get().t();
+                                                if app_picker_open.get() {
+                                                    t.hide
+                                                } else {
+                                                    t.show
+                                                }
+                                            })
+                                            .text_size(px(11.0))
+                                            .text_color(move || theme().primary),
                                         ),
                                 )
-                                .child(hint_text(move || locale_sig.get().t().picker_desc))
-                                .child(styled_input(
-                                    move || picker_search.get(),
-                                    move |next| {
-                                        picker_search.set(next.to_owned());
-                                    },
-                                    move || locale_sig.get().t().picker_search_placeholder,
-                                    false,
-                                ))
                                 .child(when(
+                                    move || app_picker_open.get(),
+                                    move || {
+                                        let refresh_apps_btn = refresh_apps_inner.clone();
+                                        view()
+                                            .gap(px(8.0))
+                                            .pt(px(4.0))
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(hint_text(move || {
+                                                        locale_sig.get().t().picker_desc
+                                                    }))
+                                                    .child(
+                                                        view()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .child(
+                                                                button()
+                                                                    .on_press(move || {
+                                                                        picker_tab.set(
+                                                                            AppPickerTab::ActiveAudio,
+                                                                        );
+                                                                    })
+                                                                    .px(px(9.0))
+                                                                    .py(px(3.5))
+                                                                    .rounded(px(6.0))
+                                                                    .border_1()
+                                                                    .border_color(move || {
+                                                                        if picker_tab.get()
+                                                                            == AppPickerTab::ActiveAudio
+                                                                        {
+                                                                            theme().primary
+                                                                        } else {
+                                                                            theme().border
+                                                                        }
+                                                                    })
+                                                                    .bg(move || theme().background)
+                                                                    .child(
+                                                                        text(move || {
+                                                                            locale_sig
+                                                                                .get()
+                                                                                .fmt_active_audio_tab(
+                                                                                    filter_active_audio_apps(
+                                                                                        &status_sig
+                                                                                            .get()
+                                                                                            .active_audio_apps,
+                                                                                        "",
+                                                                                    )
+                                                                                    .len(),
+                                                                                )
+                                                                        })
+                                                                        .text_size(px(11.5))
+                                                                        .text_color(move || {
+                                                                            theme().foreground
+                                                                        }),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                button()
+                                                                    .on_press(move || {
+                                                                        picker_tab.set(
+                                                                            AppPickerTab::InstalledApps,
+                                                                        );
+                                                                    })
+                                                                    .px(px(9.0))
+                                                                    .py(px(3.5))
+                                                                    .rounded(px(6.0))
+                                                                    .border_1()
+                                                                    .border_color(move || {
+                                                                        if picker_tab.get()
+                                                                            == AppPickerTab::InstalledApps
+                                                                        {
+                                                                            theme().primary
+                                                                        } else {
+                                                                            theme().border
+                                                                        }
+                                                                    })
+                                                                    .bg(move || theme().background)
+                                                                    .child(
+                                                                        text(move || {
+                                                                            let locale =
+                                                                                locale_sig.get();
+                                                                            if installed_apps_loading
+                                                                                .get()
+                                                                            {
+                                                                                locale
+                                                                                    .t()
+                                                                                    .installed_apps_loading
+                                                                                    .to_owned()
+                                                                            } else {
+                                                                                locale
+                                                                                    .fmt_installed_apps_tab(
+                                                                                        installed_apps_sig
+                                                                                            .get()
+                                                                                            .len(),
+                                                                                    )
+                                                                            }
+                                                                        })
+                                                                        .text_size(px(11.5))
+                                                                        .text_color(move || {
+                                                                            theme().foreground
+                                                                        }),
+                                                                    ),
+                                                            )
+                                                            .child(secondary_button(
+                                                                move || {
+                                                                    locale_sig.get().t().refresh
+                                                                },
+                                                                {
+                                                                    let scan =
+                                                                        refresh_apps_btn.clone();
+                                                                    move || {
+                                                                        scan();
+                                                                        set_feedback(
+                                                                            false,
+                                                                            false,
+                                                                            Some(
+                                                                                locale_sig
+                                                                                    .get_untracked()
+                                                                                    .t()
+                                                                                    .feedback_refreshing_installed_apps
+                                                                                    .to_owned(),
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(styled_input(
+                                                move || picker_search.get(),
+                                                move |next| {
+                                                    picker_search.set(next.to_owned());
+                                                },
+                                                move || {
+                                                    locale_sig.get().t().picker_search_placeholder
+                                                },
+                                                false,
+                                            ))
+                                            .child(when(
                                     move || picker_tab.get() == AppPickerTab::ActiveAudio,
                                     move || {
                                         view()
@@ -4620,8 +4705,10 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 },
                                             ))
                                     },
-                                )),
-                        )
+                                ))
+                                    },
+                                ))
+                        })
                         .child(
                             card()
                                 .child(section_title(move || {
