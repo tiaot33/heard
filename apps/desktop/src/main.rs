@@ -7,13 +7,14 @@ use heard_desktop::model::{
     SaveDoneOutcome, SaveRequest, SettingsDraft, SettingsFormState, StatusTone, TokenEditAction,
     TrayPresentation,
     active_audio_app_rule_membership, app_rule_membership, auto_detect_card_presentation,
-    blocked_meeting_app_names,
-    count_matching_installed_apps, effective_server_url_for_ui, exclusion_added_feedback,
-    filter_active_audio_apps, filter_builtin_blacklist_entries, filter_builtin_meeting_apps,
-    filter_installed_apps, format_active_audio_row_title, localized_alert_display_for_status,
+    blocked_meeting_app_names, count_matching_installed_apps, draft_uses_discovered_loopback_token,
+    effective_server_url_for_ui, exclusion_added_feedback, filter_active_audio_apps,
+    filter_builtin_blacklist_entries, filter_builtin_meeting_apps, filter_installed_apps,
+    format_active_audio_row_title, localized_alert_display_for_status,
     merge_config_apply_warnings, missing_mic_settings_pane, onboarding_auto_step_desc,
-    primary_alert, server_setup_complete, truncate_display_text,
-    validated_web_console_url_for_settings, validated_web_console_url_for_status,
+    primary_alert, resolve_clear_explicitly_probe_token, should_open_settings_on_launch,
+    truncate_display_text, validated_web_console_url_for_settings,
+    validated_web_console_url_for_status,
 };
 use heard_desktop::platform::{
     InstalledApp, SystemSettingsPane, detect_system_locale, discover_installed_apps,
@@ -976,9 +977,10 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     let language_pref_sig = signal(initial_prefs.language);
     let locale_sig = signal(initial_prefs.language.resolve(detect_system_locale()));
 
-    // Until server address + token (explicit or auto-discovered loopback token) are ready nothing
-    // can upload, so first launch opens Settings with the setup checklist.
-    let open_on_launch = g.open_settings_on_launch || !server_setup_complete(&initial_status);
+    // Open Settings on launch until server credentials and microphone permission / device
+    // readiness are satisfied (never gated on auto_done so intentionally disabling auto_detect
+    // does not reopen Settings on every launch).
+    let open_on_launch = should_open_settings_on_launch(g.open_settings_on_launch, &initial_status);
     let status_sig = signal(initial_status);
     // Single lazy-mounted native window reused for both Settings and Quick-Start. Using one
     // user NSWindow avoids both nsh's duplicate-NSWindow close leak and AppKit re-surfacing a
@@ -2780,14 +2782,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 .child(
                                                     text(move || {
                                                         let st = status_sig.get();
-                                                        form_sig
-                                                            .get()
-                                                            .draft
-                                                            .token_status_label_with_loopback(
-                                                                st.auth_token_override_active,
-                                                                st.loopback_token_discovered,
-                                                                locale_sig.get(),
-                                                            )
+                                                        let draft = form_sig.get().draft;
+                                                        let loopback_discovered =
+                                                            draft_uses_discovered_loopback_token(
+                                                                &draft, &st,
+                                                            );
+                                                        draft.token_status_label_with_loopback(
+                                                            st.auth_token_override_active,
+                                                            loopback_discovered,
+                                                            locale_sig.get(),
+                                                        )
                                                     })
                                                     .text_size(px(12.0))
                                                     .text_color(move || theme().foreground),
@@ -2861,11 +2865,14 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             move || {
                                                 let t = locale_sig.get().t();
                                                 let st = status_sig.get();
-                                                if form_sig.get().draft.auth_token_configured
+                                                let draft = form_sig.get().draft;
+                                                if draft.auth_token_configured
                                                     || st.auth_token_override_active
                                                 {
                                                     t.auth_token_placeholder
-                                                } else if st.loopback_token_discovered {
+                                                } else if draft_uses_discovered_loopback_token(
+                                                    &draft, &st,
+                                                ) {
                                                     t.auth_token_placeholder_loopback_discovered
                                                 } else {
                                                     t.auth_token_placeholder_unset
@@ -2983,6 +2990,8 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                             let runtime =
                                                                 g_test_btn.runtime.clone();
                                                             let host = g_test_btn.host.clone();
+                                                            let data_dir =
+                                                                g_test_btn.data_dir.clone();
                                                             let _ = thread::spawn(move || {
                                                                 let report = match token_action {
                                                                     TokenEditAction::KeepExisting => {
@@ -2999,8 +3008,13 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                             )
                                                                     }
                                                                     TokenEditAction::ClearExplicitly => {
+                                                                        let discovered =
+                                                                            resolve_clear_explicitly_probe_token(
+                                                                                &raw_url, &data_dir,
+                                                                            );
                                                                         probe_server_connection(
-                                                                            &raw_url, None,
+                                                                            &raw_url,
+                                                                            discovered.as_deref(),
                                                                         )
                                                                     }
                                                                 };

@@ -56,6 +56,13 @@ fn build_live_menu_items(
         }));
     }
 
+    if pres.waiting_for_macos_tcc {
+        let a = Rc::clone(actions);
+        items.push(MenuItem::new(t.tray_setup_mic_permission).on_select(move || {
+            (a.on_open_alert_details)();
+        }));
+    }
+
     if pres.needs_server_setup {
         let a = Rc::clone(actions);
         items.push(MenuItem::new(t.tray_setup_server).on_select(move || {
@@ -348,6 +355,7 @@ mod tests {
 
     thread_local! {
         static TEST_HOOKS: RefCell<Option<TestHooks>> = const { RefCell::new(None) };
+        static OPEN_ALERT_DETAILS_CALLED: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
     }
 
     fn base_status() -> RuntimeStatusSnapshot {
@@ -404,7 +412,13 @@ mod tests {
                     web_console_called.store(true, Ordering::Release);
                 }),
                 on_toggle_settings: Box::new(|| {}),
-                on_open_alert_details: Box::new(|| {}),
+                on_open_alert_details: Box::new(|| {
+                    OPEN_ALERT_DETAILS_CALLED.with(|slot| {
+                        if let Some(flag) = slot.borrow().as_ref() {
+                            flag.store(true, Ordering::Release);
+                        }
+                    });
+                }),
                 on_retry_capture: Box::new(move || {
                     retry_capture_called.store(true, Ordering::Release);
                 }),
@@ -1143,6 +1157,109 @@ mod tests {
                 || l.contains("未检测到可用麦克风")
                 || l.contains("默认输入设备")),
             "stale missing-mic items must disappear on recovery: {popup_recovered:?}"
+        );
+    }
+
+    #[test]
+    fn macos_tray_shows_waiting_tcc_setup_item_and_clears_when_authorized() {
+        use heard_recorder::runtime::MacosTccReadiness;
+
+        let open_details_called = Arc::new(AtomicBool::new(false));
+        TEST_HOOKS.with(|s| {
+            *s.borrow_mut() = Some(TestHooks {
+                stop_called: Arc::new(AtomicBool::new(false)),
+                quit_called: Arc::new(AtomicBool::new(false)),
+                saw_recording: Arc::new(AtomicBool::new(false)),
+                web_console_called: Arc::new(AtomicBool::new(false)),
+                retry_capture_called: Arc::new(AtomicBool::new(false)),
+            })
+        });
+        OPEN_ALERT_DETAILS_CALLED.with(|s| {
+            *s.borrow_mut() = Some(Arc::clone(&open_details_called));
+        });
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(800.0), Points(600.0)));
+        core.set_environment(Environment {
+            os: Os::MacOs,
+            ..Default::default()
+        });
+        core.mount_root(&Root::of::<TrayTestRoot>());
+        let _ = core.commit();
+
+        let mut snap = base_status();
+        snap.server_configured = true;
+        snap.server_url = Some("http://127.0.0.1:8080".to_owned());
+        snap.auth_token_configured = true;
+        snap.loopback_token_discovered = true;
+        snap.auto_detect = true;
+        snap.macos_tcc = Some(MacosTccReadiness {
+            microphone_status: "Not Determined".to_owned(),
+            microphone_authorized: false,
+            tap_api_supported: true,
+            tap_bundle_id_filter_supported: false,
+            system_audio_permission_note: String::new(),
+            bundle_id: "app.heard.desktop".to_owned(),
+            signing_status: "signed".to_owned(),
+            usage_descriptions_present: true,
+            audio_process_count: 0,
+        });
+        push_status(&mut core, &snap);
+        let trays_en = extract_set_tray_menus(core.commit());
+        let (_click_en, items_en) = trays_en.last().expect("EN tray emitted for waiting TCC");
+        assert!(
+            items_en
+                .iter()
+                .any(|(l, _, enabled)| l == Locale::En.t().tray_status_waiting_tcc && !*enabled),
+            "expected EN waiting-for-mic-permission status: {items_en:?}"
+        );
+        let setup_id = items_en
+            .iter()
+            .find(|(l, _, enabled)| l == Locale::En.t().tray_setup_mic_permission && *enabled)
+            .map(|(_, id, _)| *id)
+            .expect("expected clickable EN microphone permission setup item");
+        assert!(dispatch_menu_id(&mut core, setup_id));
+        assert!(
+            open_details_called.swap(false, Ordering::AcqRel),
+            "clicking tray setup mic item must invoke on_open_alert_details"
+        );
+
+        // Switch locale to zh-CN and verify localized status and clickable setup item.
+        core.host_event("set_locale", &nsh_core::JsonValue::String("zh-CN".to_owned()));
+        let trays_zh = extract_set_tray_menus(core.commit());
+        let (_click_zh, items_zh) = trays_zh.last().expect("ZH tray emitted");
+        assert!(
+            items_zh
+                .iter()
+                .any(|(l, _, enabled)| l == Locale::ZhCn.t().tray_status_waiting_tcc && !*enabled),
+            "expected ZH waiting-for-mic-permission status: {items_zh:?}"
+        );
+        assert!(
+            items_zh
+                .iter()
+                .any(|(l, _, enabled)| l == Locale::ZhCn.t().tray_setup_mic_permission && *enabled),
+            "expected clickable ZH microphone permission setup item: {items_zh:?}"
+        );
+
+        // Once macOS TCC is granted, TrayRenderKey updates and removes the setup item.
+        snap.macos_tcc.as_mut().unwrap().microphone_authorized = true;
+        snap.macos_tcc.as_mut().unwrap().microphone_status = "Authorized".to_owned();
+        snap.state = "standby_preroll".to_owned();
+        push_status(&mut core, &snap);
+        let trays_ready = extract_set_tray_menus(core.commit());
+        let (_click_ready, items_ready) = trays_ready
+            .last()
+            .expect("tray must rebuild when macOS TCC flips to authorized");
+        assert!(
+            !items_ready
+                .iter()
+                .any(|(l, _, _)| l == Locale::ZhCn.t().tray_setup_mic_permission),
+            "microphone permission setup item must disappear once granted: {items_ready:?}"
+        );
+        assert!(
+            items_ready
+                .iter()
+                .any(|(l, _, _)| l == Locale::ZhCn.t().tray_status_standby),
+            "expected standby status once granted: {items_ready:?}"
         );
     }
 }

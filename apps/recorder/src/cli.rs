@@ -242,18 +242,13 @@ pub fn read_verified_loopback_token_file(path: &Path) -> Option<String> {
 
     #[cfg(windows)]
     let file = {
-        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
-        let link_meta = fs::symlink_metadata(path).ok()?;
-        if link_meta.file_type().is_symlink()
-            || !link_meta.file_type().is_file()
-            || (link_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || link_meta.len() > MAX_LOOPBACK_TOKEN_FILE_BYTES as u64
-        {
-            return None;
-        }
-        let file = fs::File::open(path).ok()?;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = opts.open(path).ok()?;
         let meta = file.metadata().ok()?;
         if !meta.is_file()
             || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
@@ -326,6 +321,42 @@ where
     }
 }
 
+fn default_recorder_data_dir_with_env<F>(env_lookup: &F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(dir) = env_lookup("HEARD_RECORDER_DATA_DIR")
+        && !dir.trim().is_empty()
+    {
+        return Some(PathBuf::from(dir.trim()));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        env_lookup("HOME")
+            .filter(|v| !v.trim().is_empty())
+            .map(|home| PathBuf::from(home).join("Library/Application Support/heard-recorder"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for key in ["APPDATA", "LOCALAPPDATA"] {
+            if let Some(val) = env_lookup(key)
+                && !val.trim().is_empty()
+            {
+                return Some(PathBuf::from(val).join("heard-recorder"));
+            }
+        }
+        env_lookup("USERPROFILE")
+            .filter(|v| !v.trim().is_empty())
+            .map(|p| PathBuf::from(p).join("AppData/Roaming/heard-recorder"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        env_lookup("HOME")
+            .filter(|v| !v.trim().is_empty())
+            .map(|home| PathBuf::from(home).join(".local/share/heard-recorder"))
+    }
+}
+
 /// Discovers an auto-generated loopback `0600` Bearer token file for `server_url`.
 /// Returns `None` immediately for non-loopback URLs.
 pub fn discover_loopback_auth_token(server_url: &str, recorder_data_dir: &Path) -> Option<String> {
@@ -353,7 +384,9 @@ where
 
     // Only consult ambient working-directory and platform-wide server paths when running with
     // the default recorder data directory so isolated `--data-dir` instances and tests stay hermetic.
-    if recorder_data_dir == default_data_dir() {
+    if default_recorder_data_dir_with_env(&env_lookup)
+        .is_some_and(|default_dir| recorder_data_dir == default_dir)
+    {
         candidates.push(PathBuf::from("data").join(LOOPBACK_TOKEN_FILE_NAME));
         if let Some(sys_server_dir) = default_local_server_data_dir(&env_lookup) {
             candidates.push(sys_server_dir.join(LOOPBACK_TOKEN_FILE_NAME));
@@ -5371,6 +5404,46 @@ mod tests {
             discover_loopback_auth_token_with_env("http://localhost:8080", &recorder_dir, |_| None)
                 .as_deref(),
             Some("shared-dir-token")
+        );
+
+        // Hermetic discovery via injected env_lookup: default recorder dir discovers
+        // default_local_server_data_dir, whereas an isolated recorder_data_dir does not.
+        let fake_home = dir.join("fake-home");
+        let env_fn = |k: &str| match k {
+            "HOME" | "APPDATA" | "USERPROFILE" => Some(fake_home.display().to_string()),
+            _ => None,
+        };
+        let injected_recorder_dir =
+            default_recorder_data_dir_with_env(&env_fn).expect("injected recorder dir");
+        let injected_server_dir =
+            default_local_server_data_dir(&env_fn).expect("injected server dir");
+        fs::create_dir_all(&injected_recorder_dir).unwrap();
+        fs::create_dir_all(&injected_server_dir).unwrap();
+        write_atomic_file_with_mode(
+            &injected_server_dir.join(LOOPBACK_TOKEN_FILE_NAME),
+            b"hermetic-default-server-tok\n",
+            Some(0o600),
+        )
+        .unwrap();
+        assert_eq!(
+            discover_loopback_auth_token_with_env(
+                "http://127.0.0.1:8080",
+                &injected_recorder_dir,
+                env_fn,
+            )
+            .as_deref(),
+            Some("hermetic-default-server-tok")
+        );
+        let isolated_dir = dir.join("isolated-recorder");
+        fs::create_dir_all(&isolated_dir).unwrap();
+        assert_eq!(
+            discover_loopback_auth_token_with_env(
+                "http://127.0.0.1:8080",
+                &isolated_dir,
+                env_fn,
+            ),
+            None,
+            "isolated recorder data dir must not fall back to system default server dir"
         );
 
         // Reject token containing internal whitespace or control characters.

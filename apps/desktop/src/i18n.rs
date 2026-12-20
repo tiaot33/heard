@@ -244,6 +244,9 @@ pub struct Strings {
     pub tray_status_standby: &'static str,
     pub tray_status_sealing: &'static str,
     pub tray_status_idle: &'static str,
+    pub tray_status_waiting_tcc: &'static str,
+    pub tray_setup_mic_permission: &'static str,
+    pub tray_tooltip_waiting_tcc: &'static str,
     pub tray_status_mic_unavailable_auto_on: &'static str,
     pub tray_status_mic_unavailable_auto_off: &'static str,
     pub tray_mic_unavailable_hint: &'static str,
@@ -251,6 +254,7 @@ pub struct Strings {
     pub tray_retry_microphone: &'static str,
     pub badge_attention_needed: &'static str,
     pub badge_mic_unavailable: &'static str,
+    pub badge_waiting_tcc: &'static str,
     pub badge_standby: &'static str,
     pub badge_sealing: &'static str,
     pub badge_idle: &'static str,
@@ -498,6 +502,9 @@ const EN: Strings = Strings {
     tray_status_standby: "Status: Standing by — meetings are recorded automatically",
     tray_status_sealing: "Status: Finishing the recording…",
     tray_status_idle: "Status: Idle",
+    tray_status_waiting_tcc: "Status: Waiting for microphone permission (auto-record paused)",
+    tray_setup_mic_permission: "⚠ Allow microphone permission — Set Up…",
+    tray_tooltip_waiting_tcc: "Allow microphone permission in Settings to start recording",
     tray_status_mic_unavailable_auto_on: "Status: Recording unavailable — no microphone detected (auto-record paused)",
     tray_status_mic_unavailable_auto_off: "Status: Recording unavailable — no microphone detected",
     tray_mic_unavailable_hint: "Connect a microphone or select a default input device",
@@ -505,6 +512,7 @@ const EN: Strings = Strings {
     tray_retry_microphone: "Retry Microphone Check",
     badge_attention_needed: "⚠ Attention Needed",
     badge_mic_unavailable: "⚠ No Microphone",
+    badge_waiting_tcc: "⚠ Allow Microphone",
     badge_standby: "Standing by",
     badge_sealing: "Finishing…",
     badge_idle: "Idle",
@@ -740,6 +748,9 @@ const ZH_CN: Strings = Strings {
     tray_status_standby: "状态：待命 · 开会时会自动录音",
     tray_status_sealing: "状态：正在整理录音文件…",
     tray_status_idle: "状态：空闲",
+    tray_status_waiting_tcc: "状态：等待麦克风权限（自动录音已暂停）",
+    tray_setup_mic_permission: "⚠ 需要麦克风权限 — 去设置…",
+    tray_tooltip_waiting_tcc: "请在设置中允许麦克风权限后再开始录音",
     tray_status_mic_unavailable_auto_on: "状态：无法录音 · 未检测到麦克风（自动录音已暂停）",
     tray_status_mic_unavailable_auto_off: "状态：无法录音 · 未检测到麦克风",
     tray_mic_unavailable_hint: "请连接麦克风或选择系统默认输入设备",
@@ -747,6 +758,7 @@ const ZH_CN: Strings = Strings {
     tray_retry_microphone: "重新检测麦克风",
     badge_attention_needed: "⚠ 需要关注",
     badge_mic_unavailable: "⚠ 缺少麦克风",
+    badge_waiting_tcc: "⚠ 等待麦克风权限",
     badge_standby: "待命中",
     badge_sealing: "整理录音中…",
     badge_idle: "空闲",
@@ -1855,6 +1867,11 @@ impl Locale {
                 "还没有填写服务端地址，请在「设置 → 连接服务端」里填写。",
             ),
             (
+                "macOS recording permission is not ready yet",
+                "macOS microphone permission is not granted yet. Allow microphone access in System Settings, then retry.",
+                "尚未授予 macOS 麦克风权限。请到系统设置中允许麦克风权限后再重试。",
+            ),
+            (
                 "recorder runtime stopped",
                 "the recorder has stopped. Please restart Heard.",
                 "录音器已停止，请重新打开 Heard。",
@@ -2027,5 +2044,20 @@ mod tests {
         assert_eq!(DesktopPrefs::load_or_default(&dir), DesktopPrefs::default());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn localize_runtime_error_translates_macos_permission_not_ready() {
+        let raw = "macOS recording permission is not ready yet; grant microphone access in System Settings and retry";
+        let zh = Locale::ZhCn.localize_runtime_error(raw);
+        assert!(
+            zh.contains("麦克风权限") && zh.contains("系统设置"),
+            "expected zh-CN localization, got: {zh}"
+        );
+        let en = Locale::En.localize_runtime_error(raw);
+        assert!(
+            en.contains("microphone permission") && en.contains("System Settings"),
+            "expected en localization, got: {en}"
+        );
     }
 }

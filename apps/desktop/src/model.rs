@@ -2151,6 +2151,51 @@ pub fn server_setup_complete(status: &RuntimeStatusSnapshot) -> bool {
     status.server_configured && status.auth_token_configured
 }
 
+/// Returns `true` when the Settings UI draft currently targets a loopback server URL and the
+/// runtime has discovered a local `0600` loopback token. Editing the draft URL to a remote host
+/// or clearing it immediately disables the "auto-discovered local token" label/placeholder.
+pub fn draft_uses_discovered_loopback_token(
+    draft: &SettingsDraft,
+    status: &RuntimeStatusSnapshot,
+) -> bool {
+    status.loopback_token_discovered
+        && effective_server_url_for_ui(draft, status)
+            .as_deref()
+            .is_some_and(heard_recorder::cli::is_loopback_server_url)
+}
+
+/// Resolves the probe token when the user clicked "Clear Token" (`TokenEditAction::ClearExplicitly`)
+/// before testing a connection: remote URLs probe unauthenticated (`None`), while loopback URLs
+/// fall back to any verified local `0600` token (matching what saving the cleared config does).
+pub fn resolve_clear_explicitly_probe_token(
+    raw_url: &str,
+    data_dir: &std::path::Path,
+) -> Option<String> {
+    heard_recorder::cli::discover_loopback_auth_token(raw_url, data_dir)
+}
+
+/// Returns `true` when macOS automatic capture is paused waiting for recording permission.
+pub fn is_waiting_for_macos_tcc(status: &RuntimeStatusSnapshot) -> bool {
+    let is_recording = matches!(status.state.as_str(), "recording" | "recovering_tap");
+    status.auto_detect
+        && !is_recording
+        && status
+            .macos_tcc
+            .as_ref()
+            .is_some_and(|t| !t.is_auto_capture_ready())
+}
+
+/// Opens Settings on launch when forced by CLI flag, when server setup is incomplete, or when
+/// microphone permission / device readiness is not yet complete (intentionally NOT gated on
+/// `auto_done` so users who deliberately disable `auto_detect` are not harassed on every launch).
+pub fn should_open_settings_on_launch(
+    force_open: bool,
+    status: &RuntimeStatusSnapshot,
+) -> bool {
+    let initial_checklist = OnboardingChecklistState::from_status(status);
+    force_open || !initial_checklist.server_done || !initial_checklist.mic_done
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OnboardingChecklistState {
     pub server_done: bool,
@@ -2292,6 +2337,7 @@ pub struct TrayRenderKey {
     pub background_sealing_count: usize,
     pub auto_detect: bool,
     pub capture_unavailable: bool,
+    pub waiting_for_macos_tcc: bool,
     pub server_configured: bool,
     pub auth_token_configured: bool,
     pub web_console_available: bool,
@@ -2331,6 +2377,7 @@ impl TrayRenderKey {
             background_sealing_count: status.background_sealing_count,
             auto_detect: status.auto_detect,
             capture_unavailable: status.is_microphone_unavailable(),
+            waiting_for_macos_tcc: is_waiting_for_macos_tcc(status),
             server_configured: status.server_configured,
             auth_token_configured: status.auth_token_configured,
             web_console_available: validated_web_console_url_for_status(status).is_some(),
@@ -2347,6 +2394,7 @@ pub struct TrayPresentation {
     pub is_recording: bool,
     pub needs_server_setup: bool,
     pub capture_unavailable: bool,
+    pub waiting_for_macos_tcc: bool,
     pub is_standby: bool,
     pub is_sealing: bool,
     pub title_runs: Vec<(String, Option<u32>)>,
@@ -2471,6 +2519,7 @@ impl TrayPresentation {
         let is_sealing = state == "sealing";
         let mic_unavailable = status.is_microphone_unavailable();
         let capture_unavailable = mic_unavailable;
+        let waiting_for_macos_tcc = is_waiting_for_macos_tcc(status);
         let elapsed = format_elapsed_mmss(status.recording_duration_sec);
         let top_alert = primary_alert(&status.alerts);
         let top_alert_title = top_alert
@@ -2484,7 +2533,7 @@ impl TrayPresentation {
                     }
                 })
             });
-        let has_warning = top_alert.is_some() || mic_unavailable;
+        let has_warning = top_alert.is_some() || mic_unavailable || waiting_for_macos_tcc;
 
         let title_runs = if is_recording {
             if is_windows {
@@ -2517,6 +2566,8 @@ impl TrayPresentation {
             } else {
                 t.tray_status_mic_unavailable_auto_off.to_owned()
             }
+        } else if waiting_for_macos_tcc {
+            t.tray_status_waiting_tcc.to_owned()
         } else if is_standby {
             t.tray_status_standby.to_owned()
         } else if status.auto_detect {
@@ -2541,6 +2592,8 @@ impl TrayPresentation {
         tooltip_parts.push(outbox_menu_label.clone());
         if let Some(title) = top_alert_title.as_deref() {
             tooltip_parts.push(locale.fmt_tray_tooltip_warning(title));
+        } else if waiting_for_macos_tcc {
+            tooltip_parts.push(t.tray_tooltip_waiting_tcc.to_owned());
         }
         let tooltip = tooltip_parts.join(" | ");
 
@@ -2559,6 +2612,8 @@ impl TrayPresentation {
             (t.badge_mic_unavailable.to_owned(), StatusTone::Warning)
         } else if top_alert.is_some() {
             (t.badge_attention_needed.to_owned(), StatusTone::Warning)
+        } else if waiting_for_macos_tcc {
+            (t.badge_waiting_tcc.to_owned(), StatusTone::Warning)
         } else if is_standby {
             (t.badge_standby.to_owned(), StatusTone::Standby)
         } else if is_sealing {
@@ -2571,6 +2626,7 @@ impl TrayPresentation {
             is_recording,
             needs_server_setup: !server_setup_complete(status),
             capture_unavailable,
+            waiting_for_macos_tcc,
             is_standby,
             is_sealing,
             title_runs,
@@ -5075,5 +5131,165 @@ mod tests {
             ConnectionTestDisplay::from_report(&report_no_asr, Locale::ZhCn).message,
             "已连接（8ms） · v0.2.0 · 未配置转写"
         );
+    }
+
+    #[test]
+    fn open_on_launch_opens_for_missing_mic_permission_but_not_disabled_auto_detect() {
+        use heard_recorder::runtime::MacosTccReadiness;
+
+        // Scenario 1 zero-config macOS first launch: server + loopback token ready, mic not yet granted.
+        let mut status = sample_status();
+        status.server_configured = true;
+        status.server_url = Some("http://127.0.0.1:8080".to_owned());
+        status.auth_token_configured = true;
+        status.loopback_token_discovered = true;
+        status.auto_detect = true;
+        status.macos_tcc = Some(MacosTccReadiness {
+            microphone_status: "Not Determined".to_owned(),
+            microphone_authorized: false,
+            tap_api_supported: true,
+            tap_bundle_id_filter_supported: false,
+            system_audio_permission_note: String::new(),
+            bundle_id: "app.heard.desktop".to_owned(),
+            signing_status: "signed".to_owned(),
+            usage_descriptions_present: true,
+            audio_process_count: 0,
+        });
+        assert!(
+            should_open_settings_on_launch(false, &status),
+            "Scenario 1 first launch with ungranted macOS mic permission must open Settings"
+        );
+
+        // Once mic is granted, Settings stays closed even if user intentionally disabled auto_detect.
+        status.macos_tcc.as_mut().unwrap().microphone_authorized = true;
+        status.macos_tcc.as_mut().unwrap().microphone_status = "Authorized".to_owned();
+        status.auto_detect = false;
+        assert!(
+            !should_open_settings_on_launch(false, &status),
+            "intentional auto_detect=false must NOT reopen Settings on launch"
+        );
+        assert!(
+            should_open_settings_on_launch(true, &status),
+            "explicit force_open CLI flag must open Settings"
+        );
+    }
+
+    #[test]
+    fn tray_surfaces_waiting_for_macos_tcc_and_updates_render_key_when_granted() {
+        use heard_recorder::runtime::MacosTccReadiness;
+
+        let mut status = sample_status();
+        status.server_configured = true;
+        status.server_url = Some("http://127.0.0.1:8080".to_owned());
+        status.auth_token_configured = true;
+        status.auto_detect = true;
+        status.macos_tcc = Some(MacosTccReadiness {
+            microphone_status: "Not Determined".to_owned(),
+            microphone_authorized: false,
+            tap_api_supported: true,
+            tap_bundle_id_filter_supported: false,
+            system_audio_permission_note: String::new(),
+            bundle_id: "app.heard.desktop".to_owned(),
+            signing_status: "signed".to_owned(),
+            usage_descriptions_present: true,
+            audio_process_count: 0,
+        });
+
+        let key_before = TrayRenderKey::from_state(&status, false, None, false, Locale::En);
+        assert!(key_before.waiting_for_macos_tcc);
+
+        let pres_en = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
+        assert!(pres_en.waiting_for_macos_tcc);
+        assert_eq!(
+            pres_en.title_runs,
+            vec![
+                ("⚠ ".to_owned(), Some(TRAY_AMBER_HEX)),
+                ("Heard".to_owned(), None)
+            ]
+        );
+        assert_eq!(pres_en.status_menu_label, Locale::En.t().tray_status_waiting_tcc);
+        assert_eq!(pres_en.badge_text, Locale::En.t().badge_waiting_tcc);
+        assert_eq!(pres_en.badge_tone, StatusTone::Warning);
+        assert!(pres_en.tooltip.contains(Locale::En.t().tray_tooltip_waiting_tcc));
+
+        let pres_zh = TrayPresentation::from_status_for_os(&status, false, None, Locale::ZhCn);
+        assert!(pres_zh.waiting_for_macos_tcc);
+        assert_eq!(pres_zh.status_menu_label, Locale::ZhCn.t().tray_status_waiting_tcc);
+        assert_eq!(pres_zh.badge_text, Locale::ZhCn.t().badge_waiting_tcc);
+
+        // Flip TCC to authorized -> render key changes so macOS tray refreshes immediately.
+        status.macos_tcc.as_mut().unwrap().microphone_authorized = true;
+        status.macos_tcc.as_mut().unwrap().microphone_status = "Authorized".to_owned();
+        let key_after = TrayRenderKey::from_state(&status, false, None, false, Locale::En);
+        assert!(!key_after.waiting_for_macos_tcc);
+        assert_ne!(key_before, key_after);
+
+        let pres_ready = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
+        assert!(!pres_ready.waiting_for_macos_tcc);
+        assert_eq!(pres_ready.title_runs, vec![("Heard".to_owned(), None)]);
+        assert_eq!(pres_ready.badge_tone, StatusTone::Idle);
+    }
+
+    #[test]
+    fn draft_uses_discovered_loopback_token_gates_on_draft_server_url() {
+        let mut status = sample_status();
+        status.server_configured = true;
+        status.server_url = Some("http://127.0.0.1:8080".to_owned());
+        status.auth_token_configured = true;
+        status.loopback_token_discovered = true;
+
+        let mut draft = SettingsDraft::from_config(&RecorderConfig::default());
+        assert!(
+            draft_uses_discovered_loopback_token(&draft, &status),
+            "default loopback draft URL should show auto-discovered local token"
+        );
+
+        // Switching draft Server URL to a remote host immediately disables the loopback label.
+        draft.server_url = "https://heard.example.com".to_owned();
+        assert!(
+            !draft_uses_discovered_loopback_token(&draft, &status),
+            "remote draft URL must not show auto-discovered local token"
+        );
+
+        // Clearing draft Server URL (when no CLI override is active) also disables it.
+        draft.server_url.clear();
+        assert!(
+            !draft_uses_discovered_loopback_token(&draft, &status),
+            "empty draft URL must not show auto-discovered local token"
+        );
+
+        // With CLI/env loopback override active and empty draft URL, effective URL is loopback.
+        status.server_url_override_active = true;
+        assert!(draft_uses_discovered_loopback_token(&draft, &status));
+    }
+
+    #[test]
+    fn clear_explicitly_probe_token_discovers_loopback_only() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "heard-clear-probe-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        heard_recorder::meta::write_atomic_file_with_mode(
+            &dir.join("auth_token"),
+            b"local-loopback-clear-tok\n",
+            Some(0o600),
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_clear_explicitly_probe_token("http://127.0.0.1:8080", &dir).as_deref(),
+            Some("local-loopback-clear-tok")
+        );
+        assert_eq!(
+            resolve_clear_explicitly_probe_token("https://heard.example.com", &dir),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
