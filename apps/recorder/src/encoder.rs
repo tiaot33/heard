@@ -1,5 +1,4 @@
 use crate::capture::resampler::MonoResampler;
-use crate::cli::AudioCodec;
 use crate::meta::hex_encode_lower;
 use anyhow::{Context, Result, bail};
 use opus_pure::{
@@ -14,9 +13,8 @@ use std::path::Path;
 
 pub const DEFAULT_OPUS_BITRATE_BPS: u32 = 48_000;
 pub const OPUS_GRANULE_RATE_HZ: u32 = 48_000;
-pub const AUDIO_FILE_WAV: &str = "audio.wav";
 pub const AUDIO_FILE_OGG: &str = "audio.ogg";
-pub const CODEC_WAV: &str = "wav";
+pub const AUDIO_MIME_OGG: &str = "audio/ogg";
 pub const CODEC_OGG_OPUS: &str = "ogg_opus";
 
 const OPUS_FRAME_MS: u32 = 20;
@@ -28,32 +26,6 @@ const OPUS_CHANNEL_MAPPING_STEREO: [u8; 2] = [0, 1];
 const OPUS_VENDOR_STRING: &str = "heard-recorder";
 const MAX_OGG_PAGE_PAYLOAD: usize = 255 * 255;
 const MAX_OGG_PACKET_BYTES: usize = 16 * 1024 * 1024;
-
-pub fn audio_file_name(codec: AudioCodec) -> &'static str {
-    match codec {
-        AudioCodec::Wav => AUDIO_FILE_WAV,
-        AudioCodec::OggOpus => AUDIO_FILE_OGG,
-    }
-}
-
-pub fn audio_file_name_for_meta_codec(codec: Option<&str>) -> &'static str {
-    match codec {
-        Some(CODEC_OGG_OPUS) | Some("opus") => AUDIO_FILE_OGG,
-        _ => AUDIO_FILE_WAV,
-    }
-}
-
-pub fn audio_upload_part_metadata(path: &Path) -> (&'static str, &'static str) {
-    match path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("ogg") | Some("opus") => (AUDIO_FILE_OGG, "audio/ogg"),
-        _ => (AUDIO_FILE_WAV, "audio/wav"),
-    }
-}
 
 pub struct HashingWriter<W: Write> {
     inner: W,

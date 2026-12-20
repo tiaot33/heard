@@ -18,7 +18,7 @@ use heard_desktop::platform::{
     open_directory, open_http_url, open_system_settings, request_microphone_access,
 };
 use heard_desktop::tray::{TrayActions, mount_tray};
-use heard_recorder::cli::{AudioCodec, RecorderConfig, SettingsSaveDelta};
+use heard_recorder::cli::{RecorderConfig, SettingsSaveDelta};
 use heard_recorder::current_rss_mb;
 use heard_recorder::meta::default_data_dir;
 use heard_recorder::runtime::{
@@ -4643,35 +4643,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             .child(
                                                 view()
                                                     .flex_row()
-                                                    .items_center()
-                                                    .gap(px(8.0))
-                                                    .pt(px(2.0))
-                                                    .child(
-                                                        text(move || locale_sig.get().t().audio_codec)
-                                                            .text_size(px(12.0))
-                                                            .text_color(move || theme().muted_foreground),
-                                                    )
-                                                    .child(choice_button(
-                                                        move || locale_sig.get().t().codec_wav,
-                                                        move || form_sig.get().draft.audio_codec == AudioCodec::Wav,
-                                                        move || form_sig.update(|f| f.edit_audio_codec(AudioCodec::Wav)),
-                                                    ))
-                                                    .child(choice_button(
-                                                        move || locale_sig.get().t().codec_opus,
-                                                        move || {
-                                                            form_sig.get().draft.audio_codec == AudioCodec::OggOpus
-                                                        },
-                                                        move || {
-                                                            form_sig.update(|f| f.edit_audio_codec(AudioCodec::OggOpus))
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                view()
-                                                    .flex_row()
                                                     .items_start()
                                                     .gap(px(8.0))
-                                                    .pt(px(6.0))
+                                                    .pt(px(2.0))
                                                     .child(number_field(
                                                         move || locale_sig.get().t().preroll_secs,
                                                         move || form_sig.get().draft.preroll_secs,

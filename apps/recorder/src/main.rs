@@ -8,12 +8,9 @@ use heard_recorder::capture::watchdog::WatchdogConfig;
 use heard_recorder::capture::{self, create_ring_buffer};
 use heard_recorder::chunker::{self, DEFAULT_CHUNK_SECS};
 #[cfg(target_os = "macos")]
-use heard_recorder::chunker::{
-    ChunkedSessionConfig, RiffCapacityLimitError, recover_incomplete_sessions,
-};
-use heard_recorder::cli::{
-    self, AudioCodec, Cli, Commands, DaemonCliOverrides, ResolvedRuntimeArgs,
-};
+use heard_recorder::chunker::{ChunkedSessionConfig, recover_incomplete_sessions};
+use heard_recorder::cli::{self, Cli, Commands, DaemonCliOverrides, ResolvedRuntimeArgs};
+use heard_recorder::encoder::AUDIO_FILE_OGG;
 #[cfg(target_os = "macos")]
 use heard_recorder::current_rss_mb;
 use heard_recorder::detect;
@@ -63,7 +60,6 @@ enum RecordMode {
     Chunked {
         data_dir: PathBuf,
         chunk_secs: u32,
-        audio_codec: AudioCodec,
         title_hint: Option<String>,
         tags: Vec<String>,
         server_url: Option<String>,
@@ -95,7 +91,7 @@ fn format_sealed_session_output(
         .audio_path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("audio.wav");
+        .unwrap_or(AUDIO_FILE_OGG);
     let mut lines = match upload_dest {
         Some(Some(uploaded_dir)) => vec![
             format!("output: {}", uploaded_dir.join(audio_file_name).display()),
@@ -121,20 +117,12 @@ fn format_sealed_session_output(
     lines
 }
 
-fn validate_single_file_record_output(
-    path: &std::path::Path,
-    audio_codec: Option<AudioCodec>,
-) -> Result<()> {
-    if audio_codec == Some(AudioCodec::OggOpus) {
-        anyhow::bail!(
-            "cannot combine -o/--output (single-file WAV mode) with --audio-codec ogg_opus; omit -o to record Ogg Opus in chunked outbox mode"
-        );
-    }
+fn validate_single_file_record_output(path: &std::path::Path) -> Result<()> {
     if let Some(ext) = path.extension().and_then(|e| e.to_str())
         && !ext.eq_ignore_ascii_case("wav")
     {
         anyhow::bail!(
-            "-o/--output writes WAV only (got extension '.{ext}'); use a .wav path or omit -o with --audio-codec ogg_opus for chunked Ogg Opus recording"
+            "-o/--output writes single-file debug WAV only (got extension '.{ext}'); use a .wav path or omit -o to record Ogg Opus in chunked outbox mode"
         );
     }
     Ok(())
@@ -176,7 +164,6 @@ fn main() -> Result<()> {
         preroll_secs,
         end_grace_secs,
         retain_uploaded,
-        audio_codec,
     } = cli.command
     {
         let _ = validate_record_args(sample_rate, None)?;
@@ -202,7 +189,6 @@ fn main() -> Result<()> {
                 preroll_secs,
                 end_grace_secs,
                 retain_uploaded,
-                audio_codec,
             },
             install_signal_handler: true,
             external_stop_flag: None,
@@ -260,7 +246,6 @@ fn main() -> Result<()> {
             title_hint,
             tags,
             retain_uploaded,
-            audio_codec,
         } => {
             if output.is_some() && (chunk_secs.is_some() || outbox_dir.is_some()) {
                 anyhow::bail!(
@@ -268,7 +253,7 @@ fn main() -> Result<()> {
                 );
             }
             if let Some(ref path) = output {
-                validate_single_file_record_output(path, audio_codec)?;
+                validate_single_file_record_output(path)?;
             }
             let duration = validate_record_args(sample_rate, duration)?;
             let watchdog_config = WatchdogConfig {
@@ -298,7 +283,6 @@ fn main() -> Result<()> {
                     RecordMode::Chunked {
                         data_dir: runtime.data_dir,
                         chunk_secs: secs,
-                        audio_codec: audio_codec.unwrap_or(runtime.persisted_config.audio_codec),
                         title_hint,
                         tags,
                         server_url: runtime.server_url,
@@ -666,7 +650,6 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
             RecordMode::Chunked {
                 data_dir,
                 chunk_secs,
-                audio_codec,
                 title_hint,
                 tags,
                 ..
@@ -677,7 +660,6 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                     opts.sample_rate,
                     *chunk_secs,
                 );
-                cfg.audio_codec = *audio_codec;
                 cfg.title_hint = title_hint.clone();
                 cfg.tags = tags.clone();
                 AudioMixerHandle::spawn_chunked(
@@ -834,7 +816,6 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                             RecordMode::Chunked {
                                 data_dir,
                                 chunk_secs,
-                                audio_codec,
                                 title_hint,
                                 tags,
                                 ..
@@ -845,7 +826,6 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
                                     opts.sample_rate,
                                     *chunk_secs,
                                 );
-                                cfg.audio_codec = *audio_codec;
                                 cfg.title_hint = title_hint.clone();
                                 cfg.tags = tags.clone();
                                 mixer_handle.promote_to_chunked_cancellable(
@@ -1152,26 +1132,6 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
             } else {
                 let _ = state_machine.finish_sealing();
             }
-            if err.downcast_ref::<RiffCapacityLimitError>().is_some()
-                && let RecordMode::Chunked {
-                    ref data_dir,
-                    server_url: Some(ref server_url),
-                    ref auth_token,
-                    retain_uploaded,
-                    ..
-                } = opts.mode
-            {
-                eprintln!(
-                    "recorder: WAV 4 GiB RIFF size limit reached; accumulated chunks were sealed to outbox"
-                );
-                let mut up_cfg =
-                    UploaderConfig::new(server_url.clone(), auth_token.clone().unwrap_or_default());
-                up_cfg.retain_uploaded = retain_uploaded;
-                if let Ok(uploader) = Uploader::new(up_cfg) {
-                    let outbox = Outbox::new(data_dir.clone());
-                    let _ = uploader.flush_outbox(&outbox, false);
-                }
-            }
             return Err(err);
         }
     };
@@ -1217,10 +1177,15 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
     let tap_snap = tap_metrics.snapshot();
     let rss_mb = current_rss_mb();
 
-    let wav_duration_sec = mixer_stats.frames_written as f64 / f64::from(opts.sample_rate);
+    let audio_duration_sec = mixer_stats.frames_written as f64 / f64::from(opts.sample_rate);
+    let is_single_file_wav = matches!(opts.mode, RecordMode::SingleFile(_));
 
     println!("state: {}", state_machine.state());
-    println!("wav_created: {}", mixer_stats.wav_created);
+    if is_single_file_wav {
+        println!("wav_created: {}", mixer_stats.audio_created);
+    } else {
+        println!("audio_created: {}", mixer_stats.audio_created);
+    }
     if let Some(ref sealed) = mixer_stats.sealed_session {
         for line in format_sealed_session_output(sealed, post_flush_report.as_ref()) {
             println!("{line}");
@@ -1243,7 +1208,11 @@ fn cmd_record_platform(opts: RecordOptions) -> Result<()> {
         rate_estimator.rejected_discontinuities()
     );
     println!("wall_duration_sec: {wall_secs:.3}");
-    println!("wav_duration_sec: {wav_duration_sec:.3}");
+    if is_single_file_wav {
+        println!("wav_duration_sec: {audio_duration_sec:.3}");
+    } else {
+        println!("audio_duration_sec: {audio_duration_sec:.3}");
+    }
     println!("frames_written: {}", mixer_stats.frames_written);
     println!(
         "preroll_frames_flushed: {}",
@@ -1456,7 +1425,6 @@ mod windows_platform {
                 RecordMode::Chunked {
                     data_dir,
                     chunk_secs,
-                    audio_codec,
                     title_hint,
                     tags,
                     ..
@@ -1467,7 +1435,6 @@ mod windows_platform {
                         opts.sample_rate,
                         *chunk_secs,
                     );
-                    cfg.audio_codec = *audio_codec;
                     cfg.title_hint = title_hint.clone();
                     cfg.tags = tags.clone();
                     WindowsMixerStart::Chunked(cfg)
@@ -1607,7 +1574,6 @@ mod windows_platform {
                                 RecordMode::Chunked {
                                     data_dir,
                                     chunk_secs,
-                                    audio_codec,
                                     title_hint,
                                     tags,
                                     ..
@@ -1618,7 +1584,6 @@ mod windows_platform {
                                         opts.sample_rate,
                                         *chunk_secs,
                                     );
-                                    cfg.audio_codec = *audio_codec;
                                     cfg.title_hint = title_hint.clone();
                                     cfg.tags = tags.clone();
                                     active.mixer_handle.promote_to_chunked_cancellable(
@@ -1716,10 +1681,15 @@ mod windows_platform {
         let mic_snap = mic_metrics.snapshot();
         let sys_snap = loopback_metrics.snapshot();
         let rss_mb = current_rss_mb();
-        let wav_duration_sec = mixer_stats.frames_written as f64 / f64::from(opts.sample_rate);
+        let audio_duration_sec = mixer_stats.frames_written as f64 / f64::from(opts.sample_rate);
+        let is_single_file_wav = matches!(opts.mode, RecordMode::SingleFile(_));
 
         println!("state: {}", state_machine.state());
-        println!("wav_created: {}", mixer_stats.wav_created);
+        if is_single_file_wav {
+            println!("wav_created: {}", mixer_stats.audio_created);
+        } else {
+            println!("audio_created: {}", mixer_stats.audio_created);
+        }
         if let Some(ref sealed) = mixer_stats.sealed_session {
             for line in format_sealed_session_output(sealed, post_flush_report.as_ref()) {
                 println!("{line}");
@@ -1734,7 +1704,11 @@ mod windows_platform {
         println!("windows_fallback_count: {fallback_count}");
         println!("windows_extreme_conflict_count: {conflict_count}");
         println!("wall_duration_sec: {wall_secs:.3}");
-        println!("wav_duration_sec: {wav_duration_sec:.3}");
+        if is_single_file_wav {
+            println!("wav_duration_sec: {audio_duration_sec:.3}");
+        } else {
+            println!("audio_duration_sec: {audio_duration_sec:.3}");
+        }
         println!("frames_written: {}", mixer_stats.frames_written);
         println!(
             "preroll_frames_flushed: {}",
@@ -1910,39 +1884,9 @@ mod tests {
     }
 
     #[test]
-    fn record_audio_codec_flag_parses_and_rejects_non_wav_single_file_outputs() {
-        let opus_cli = Cli::try_parse_from([
-            "heard-recorder",
-            "record",
-            "--audio-codec",
-            "ogg_opus",
-        ])
-        .expect("record --audio-codec ogg_opus should parse");
-        match opus_cli.command {
-            Commands::Record { audio_codec, .. } => {
-                assert_eq!(audio_codec, Some(AudioCodec::OggOpus));
-            }
-            _ => panic!("expected Record subcommand"),
-        }
-
-        assert!(validate_single_file_record_output(std::path::Path::new("out.wav"), None).is_ok());
-        assert!(
-            validate_single_file_record_output(
-                std::path::Path::new("out.wav"),
-                Some(AudioCodec::Wav)
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_single_file_record_output(std::path::Path::new("meeting.ogg"), None).is_err()
-        );
-        assert!(
-            validate_single_file_record_output(
-                std::path::Path::new("out.wav"),
-                Some(AudioCodec::OggOpus)
-            )
-            .is_err()
-        );
+    fn single_file_record_output_accepts_wav_and_rejects_non_wav_extensions() {
+        assert!(validate_single_file_record_output(std::path::Path::new("out.wav")).is_ok());
+        assert!(validate_single_file_record_output(std::path::Path::new("meeting.ogg")).is_err());
     }
 
     #[cfg(target_os = "macos")]
@@ -2063,7 +2007,6 @@ mod tests {
             session_client_id: sid.clone(),
             source_app: "zoom".to_owned(),
             sample_rate_hz: 48_000,
-            codec: AudioCodec::Wav,
             started_at: now - time::Duration::seconds(5),
             ended_at: now,
             duration_ms: 5_000,
@@ -2075,7 +2018,7 @@ mod tests {
         let sealed = chunker::SealedSession {
             session_client_id: sid.clone(),
             outbox_dir: PathBuf::from(format!("/tmp/data/outbox/{sid}")),
-            audio_path: PathBuf::from(format!("/tmp/data/outbox/{sid}/audio.wav")),
+            audio_path: PathBuf::from(format!("/tmp/data/outbox/{sid}/audio.ogg")),
             meta_path: PathBuf::from(format!("/tmp/data/outbox/{sid}/meta.json")),
             meta,
             frames_written: 240_000,
@@ -2091,7 +2034,7 @@ mod tests {
         assert!(
             retained_lines
                 .iter()
-                .any(|l| l == &format!("output: /tmp/data/uploaded/{sid}/audio.wav"))
+                .any(|l| l == &format!("output: /tmp/data/uploaded/{sid}/audio.ogg"))
         );
         assert!(
             retained_lines
@@ -2111,16 +2054,7 @@ mod tests {
         assert!(
             pending_lines
                 .iter()
-                .any(|l| l == &format!("output: /tmp/data/outbox/{sid}/audio.wav"))
-        );
-
-        let mut sealed_ogg = sealed;
-        sealed_ogg.audio_path = PathBuf::from(format!("/tmp/data/outbox/{sid}/audio.ogg"));
-        let retained_ogg_lines = format_sealed_session_output(&sealed_ogg, Some(&flush_retained));
-        assert!(
-            retained_ogg_lines
-                .iter()
-                .any(|l| l == &format!("output: /tmp/data/uploaded/{sid}/audio.ogg"))
+                .any(|l| l == &format!("output: /tmp/data/outbox/{sid}/audio.ogg"))
         );
     }
 }

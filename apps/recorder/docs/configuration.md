@@ -36,7 +36,7 @@
 │   ├── .tmp-<session_id>-<pid>-<seq>/       # 封存阶段临时目录，成功后原子 rename 发布
 │   ├── .corrupt-<session_id>-<ts>-<seq>/    # 校验失败的损坏会话隔离目录（不直接删音频）
 │   └── <session_client_id>/
-│       ├── audio.wav | audio.ogg            # 二选一；同时存在视为冲突并拒绝上传
+│       ├── audio.ogg                        # 48 kbps 独立双轨 Ogg Opus 封存音频
 │       ├── meta.json                        # 符合 contracts/ingest-meta.schema.json
 │       └── upload_state.json                # 重试计数、退避时间与错误分类摘要
 └── uploaded/                                # 仅在 retain_uploaded = true 时保存已上传副本
@@ -92,8 +92,7 @@
 | `auto_detect` | `bool` | `false` | — | `Idle` / `StandbyPreRoll` 时立即切换待命预录状态；录制中不中断当前会话，停录后按新值决定是否回到待命 |
 | `preroll_secs` | `u32` | `10` | `0..=60`（秒）；实际内存受 4 MiB 硬上限截断（48 kHz 下最多约 17.47 秒） | `Idle` / `StandbyPreRoll` 时立即重启待命预录缓冲；录制中下次待命生效 |
 | `end_grace_secs` | `f64` | `15.0` | 正有限浮点数（`> 0`） | 立即更新会议检测器结束宽限时常 |
-| `chunk_secs` | `u32` | `60` | `1..=22369`（48 kHz 立体声 PCM16 的 4 GiB RIFF 上限） | 对**下一次新录制会话**生效 |
-| `audio_codec` | `"wav" \| "ogg_opus"` | `"wav"` | 仅允许 `wav` 或 `ogg_opus` | 对**下一次新录制会话**生效 |
+| `chunk_secs` | `u32` | `60` | `1..=22369`（单段暂存 WAV 的 48 kHz RIFF 4 GiB 上限） | 对**下一次新录制会话**生效 |
 
 > **IPC 体积保护**：组合后的 `ConfigSnapshot` 序列化响应必须 `< 768 KiB`，`BlacklistSnapshot` / `WhitelistSnapshot` 必须 `< 1 MiB`，超限时拒绝写入并保持原配置不变。
 
@@ -136,7 +135,7 @@
 
 | 选项 | 类型 | 默认值 | 说明与约束 |
 | --- | --- | --- | --- |
-| `-o, --output <PATH>` | `PathBuf` | 无 | 单文件模式输出路径，**必须为 `.wav`**；与 `--chunk-secs`、`--outbox-dir`、`--audio-codec ogg_opus` 互斥 |
+| `-o, --output <PATH>` | `PathBuf` | 无 | 单文件调试试录输出路径，**必须为 `.wav`**；与 `--chunk-secs`、`--outbox-dir` 互斥 |
 | `-d, --duration <SECS>` | `f64` | 无 | 录制时长（秒，须 `> 0`）；省略时持续录制直到 `SIGINT`/`SIGTERM` 或 `--auto-detect` 会议结束 |
 | `--sample-rate <HZ>` | `u32` | `48000` | 目标输出采样率，范围 `8000..=384000` |
 | `--drift-compensation <BOOL>` | `bool` | `false` | macOS CoreAudio `kAudioSubTapDriftCompensationKey` 开关（需显式写值，如 `--drift-compensation true`） |
@@ -153,7 +152,6 @@
 | `--title-hint <TEXT>` | `String` | 无 | 写入 `meta.json` 的会议标题提示（仅切片模式生效） |
 | `--tag <TAG>` | `String`（可重复） | `[]` | 写入 `meta.json` 的标签列表（仅切片模式生效） |
 | `--retain-uploaded` | flag | `false` | 上传成功后保留文件到 `<data_dir>/uploaded/`（与 `config.json` 取逻辑或） |
-| `--audio-codec <CODEC>` | `wav \| ogg_opus` | 继承 `config.json`（默认 `wav`） | 封存编码格式；单文件模式不可设为 `ogg_opus` |
 
 ### 4.4 `daemon`
 
@@ -173,7 +171,6 @@
 | `--preroll-secs <SECS>` | `u32` | 继承 `config.json`（`10`） | 覆盖预录时长（`0..=60`） |
 | `--end-grace-secs <SECS>` | `f64` | 继承 `config.json`（`15.0`） | 覆盖会议结束宽限秒数（`> 0`） |
 | `--retain-uploaded [BOOL]` | `Option<bool>` | 继承 `config.json`（`false`） | 可直接写 `--retain-uploaded`（等价 `true`）或传布尔值 |
-| `--audio-codec <CODEC>` | `wav \| ogg_opus` | 继承 `config.json`（`wav`） | 覆盖封存编码格式 |
 
 ### 4.5 `status` / `start` / `stop`
 
@@ -186,7 +183,7 @@
 | 子动作 | 选项 | 说明 |
 | --- | --- | --- |
 | `config get` | — | 输出运行中 `daemon`（若在线）或磁盘 `config.json` 快照，`auth_token` 脱敏为 `auth_token_configured` |
-| `config set` | 配合全局 `--server-url`、`--auth-token`，以及 `--clear-server-url`、`--clear-auth-token`、`--retain-uploaded <BOOL>`、`--auto-detect <BOOL>`、`--preroll-secs <U32>`、`--end-grace-secs <F64>`、`--chunk-secs <U32>`、`--audio-codec <wav\|ogg_opus>`、`--use-builtin-meeting-apps <BOOL>`、`--whitelist-hold-secs <U64>` | 至少需提供一个修改项；`--server-url` 与 `--clear-server-url` 互斥；`--auth-token` 与 `--clear-auth-token` / `--clear-server-url` 互斥；清空 `server_url` 会同时清空 `auth_token` |
+| `config set` | 配合全局 `--server-url`、`--auth-token`，以及 `--clear-server-url`、`--clear-auth-token`、`--retain-uploaded <BOOL>`、`--auto-detect <BOOL>`、`--preroll-secs <U32>`、`--end-grace-secs <F64>`、`--chunk-secs <U32>`、`--use-builtin-meeting-apps <BOOL>`、`--whitelist-hold-secs <U64>` | 至少需提供一个修改项；`--server-url` 与 `--clear-server-url` 互斥；`--auth-token` 与 `--clear-auth-token` / `--clear-server-url` 互斥；清空 `server_url` 会同时清空 `auth_token` |
 
 ### 4.7 `blacklist`
 
@@ -243,7 +240,7 @@
 | `start` | `{"cmd":"start","title_hint":"周会","tags":["a"]}` | 启动手动录制，返回 `session_client_id` 与 `message` |
 | `stop` | `{"cmd":"stop"}` | 停止当前录制并异步封存，返回 `session_client_id` 与 `message` |
 | `config_get` | `{"cmd":"config_get"}` | 返回 `config` 字段（`ConfigSnapshot`） |
-| `config_set` | `{"cmd":"config_set","auto_detect":true,"audio_codec":"ogg_opus"}` | 字段对应 `ConfigPatch`；返回更新后 `config`、可选 `warnings` |
+| `config_set` | `{"cmd":"config_set","auto_detect":true,"chunk_secs":60}` | 字段对应 `ConfigPatch`；返回更新后 `config`、可选 `warnings` |
 | `blacklist_get` | `{"cmd":"blacklist_get"}` | 返回 `blacklist` 字段（`BlacklistSnapshot`） |
 | `blacklist_set` | `{"cmd":"blacklist_set","apps":["com.foo"],"use_default_blacklist":true,"disabled_builtin_apps":[]}` | 替换自定义黑名单，返回 `blacklist` |
 | `blacklist_patch` | `{"cmd":"blacklist_patch","added_apps":["com.foo"],"removed_apps":[],"disabled_builtin_added":[],"disabled_builtin_removed":[]}` | 增量修改黑名单，返回 `blacklist` |
@@ -285,7 +282,7 @@
 - **认证**：当 `auth_token` 非空时发送 `Authorization: Bearer <auth_token>`。
 - **传输**：流式 `multipart/form-data`（不把整个音频读入内存），携带精确 `Content-Length` 与 `Expect: 100-continue`（等待 100-continue 超时 `500 ms`）：
   - Part `meta`：`Content-Type: application/json`，内容为校验后的 `meta.json`
-  - Part `audio`：文件名 `audio.wav`（`Content-Type: audio/wav`）或 `audio.ogg`（`Content-Type: audio/ogg`）
+  - Part `audio`：文件名 `audio.ogg`（`Content-Type: audio/ogg`）
 - **超时与 TLS**：使用平台原生 TLS 与系统根证书；连接超时 `10 s`，单次请求总超时 `300 s`。
 - **状态码处理与指数退避**（`base_backoff = 5s`，`max_backoff = 300s`，延迟为 `min(5s * 2^min(attempts, 10), 300s)`）：
   - `200`（须 `deduplicated: true`）或 `201`（须 `deduplicated: false`）且包含合法 `session_id` 与 `job_id`：视为成功。校验本地目录与文件身份及 SHA-256 未变后，按 `retain_uploaded` 移动至 `uploaded/` 或删除。
@@ -322,10 +319,10 @@
 | `device_name` | 本机主机名（非空时输出） |
 | `channel_layout` | 固定 `"dual_me_remote"`（左 = 本地麦，右 = 远端系统声音） |
 | `sample_rate_hz` | 录制采样率（`>= 8000`，默认 `48000`） |
-| `codec` | `"wav"` 或 `"ogg_opus"` |
+| `codec` | 固定 `"ogg_opus"` |
 | `started_at` / `ended_at` | UTC RFC 3339 时间戳（毫秒精度，`ended_at >= started_at`） |
 | `duration_ms` | 实际写入帧数换算的毫秒时长 |
-| `sha256` | 最终 `audio.wav` 或 `audio.ogg` 的 64 位小写十六进制 SHA-256 |
+| `sha256` | 最终 `audio.ogg` 的 64 位小写十六进制 SHA-256 |
 | `title_hint` / `tags` | 可选；为空或空数组时省略不写 |
 
 ---

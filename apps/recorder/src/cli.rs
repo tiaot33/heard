@@ -12,7 +12,7 @@ use crate::outbox::Outbox;
 use crate::preroll::DEFAULT_PREROLL_SECS;
 use crate::uploader::{FlushReport, Uploader, UploaderConfig, classify_safe_error_summary};
 use anyhow::{Context, Result, bail};
-use clap::{ArgAction, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -83,30 +83,6 @@ fn default_whitelist_trigger_hold_secs() -> u64 {
 
 fn is_false(v: &bool) -> bool {
     !*v
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ValueEnum)]
-#[serde(rename_all = "snake_case")]
-#[value(rename_all = "snake_case")]
-pub enum AudioCodec {
-    #[default]
-    Wav,
-    OggOpus,
-}
-
-impl AudioCodec {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Wav => "wav",
-            Self::OggOpus => "ogg_opus",
-        }
-    }
-}
-
-impl fmt::Display for AudioCodec {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
 }
 
 fn parse_url_port(port_str: &str) -> Result<u16> {
@@ -213,6 +189,7 @@ fn validate_end_grace_secs(secs: f64) -> Result<Duration> {
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecorderConfig {
     #[serde(default = "default_true")]
     pub use_default_blacklist: bool,
@@ -242,8 +219,6 @@ pub struct RecorderConfig {
     pub end_grace_secs: f64,
     #[serde(default = "default_chunk_secs")]
     pub chunk_secs: u32,
-    #[serde(default)]
-    pub audio_codec: AudioCodec,
 }
 
 impl fmt::Debug for RecorderConfig {
@@ -272,7 +247,6 @@ impl fmt::Debug for RecorderConfig {
             .field("preroll_secs", &self.preroll_secs)
             .field("end_grace_secs", &self.end_grace_secs)
             .field("chunk_secs", &self.chunk_secs)
-            .field("audio_codec", &self.audio_codec)
             .finish()
     }
 }
@@ -294,7 +268,6 @@ impl Default for RecorderConfig {
             preroll_secs: DEFAULT_PREROLL_SECS,
             end_grace_secs: DEFAULT_END_GRACE_SECS,
             chunk_secs: DEFAULT_CHUNK_SECS,
-            audio_codec: AudioCodec::Wav,
         }
     }
 }
@@ -321,10 +294,10 @@ pub struct ConfigSnapshot {
     pub preroll_secs: u32,
     pub end_grace_secs: f64,
     pub chunk_secs: u32,
-    pub audio_codec: AudioCodec,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConfigPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_url: Option<String>,
@@ -345,8 +318,6 @@ pub struct ConfigPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_secs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub audio_codec: Option<AudioCodec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_builtin_meeting_apps: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whitelist_trigger_hold_secs: Option<u64>,
@@ -364,7 +335,6 @@ impl fmt::Debug for ConfigPatch {
             .field("preroll_secs", &self.preroll_secs)
             .field("end_grace_secs", &self.end_grace_secs)
             .field("chunk_secs", &self.chunk_secs)
-            .field("audio_codec", &self.audio_codec)
             .field("use_builtin_meeting_apps", &self.use_builtin_meeting_apps)
             .field(
                 "whitelist_trigger_hold_secs",
@@ -385,7 +355,6 @@ impl ConfigPatch {
             && self.preroll_secs.is_none()
             && self.end_grace_secs.is_none()
             && self.chunk_secs.is_none()
-            && self.audio_codec.is_none()
             && self.use_builtin_meeting_apps.is_none()
             && self.whitelist_trigger_hold_secs.is_none()
     }
@@ -580,7 +549,6 @@ pub struct DaemonCliOverrides {
     pub preroll_secs: Option<u32>,
     pub end_grace_secs: Option<f64>,
     pub retain_uploaded: Option<bool>,
-    pub audio_codec: Option<AudioCodec>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -743,9 +711,6 @@ impl DaemonRuntimeConfig {
         }
         if let Some(retain_uploaded) = overrides.retain_uploaded {
             effective.retain_uploaded = retain_uploaded;
-        }
-        if let Some(audio_codec) = overrides.audio_codec {
-            effective.audio_codec = audio_codec;
         }
         effective.normalize();
         effective.validate()?;
@@ -1353,9 +1318,6 @@ impl RecorderConfig {
         if let Some(chunk_secs) = patch.chunk_secs {
             candidate.chunk_secs = chunk_secs;
         }
-        if let Some(audio_codec) = patch.audio_codec {
-            candidate.audio_codec = audio_codec;
-        }
         if let Some(use_builtin_meeting_apps) = patch.use_builtin_meeting_apps {
             candidate.use_builtin_meeting_apps = use_builtin_meeting_apps;
         }
@@ -1464,7 +1426,6 @@ impl RecorderConfig {
             preroll_secs: self.preroll_secs,
             end_grace_secs: self.end_grace_secs,
             chunk_secs: self.chunk_secs,
-            audio_codec: self.audio_codec,
         }
     }
 
@@ -3047,9 +3008,9 @@ pub enum Commands {
         #[arg(long, default_value_t = DEFAULT_END_GRACE_PERIOD.as_secs_f64())]
         end_grace_secs: f64,
     },
-    /// Record dual-track stereo audio (single-file WAV via -o/--output or crash-safe 60s chunks sealed as WAV/Ogg Opus into outbox).
+    /// Record dual-track stereo audio (single-file debug WAV via -o/--output or crash-safe 60s chunks sealed as Ogg Opus into outbox).
     Record {
-        /// Output WAV file path (omit to record crash-safe 60s chunks into <data_dir>/outbox).
+        /// Single-file debug WAV output path (omit to record crash-safe 60s chunks sealed as Ogg Opus into <data_dir>/outbox).
         #[arg(short, long, conflicts_with_all = ["chunk_secs", "outbox_dir"])]
         output: Option<PathBuf>,
         /// Optional recording duration in seconds (omit to record until SIGINT/SIGTERM or meeting end).
@@ -3100,9 +3061,6 @@ pub enum Commands {
         /// Retain uploaded sessions under <data_dir>/uploaded instead of deleting after upload.
         #[arg(long, default_value_t = false)]
         retain_uploaded: bool,
-        /// Output audio codec for chunked outbox sessions (falls back to persisted config).
-        #[arg(long, value_enum)]
-        audio_codec: Option<AudioCodec>,
     },
     /// Query recorder status from running daemon or offline outbox state on disk.
     Status,
@@ -3175,9 +3133,6 @@ pub enum Commands {
         /// Retain uploaded sessions under <data_dir>/uploaded instead of deleting after upload.
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         retain_uploaded: Option<bool>,
-        /// Output audio codec for sealed sessions (falls back to persisted config).
-        #[arg(long, value_enum)]
-        audio_codec: Option<AudioCodec>,
     },
 }
 
@@ -3208,9 +3163,6 @@ pub enum ConfigAction {
         /// Chunk rotation duration in seconds (>= 1).
         #[arg(long)]
         chunk_secs: Option<u32>,
-        /// Output audio codec for sealed sessions.
-        #[arg(long, value_enum)]
-        audio_codec: Option<AudioCodec>,
         /// Enable or disable built-in meeting app auto-detection rules.
         #[arg(long)]
         use_builtin_meeting_apps: Option<bool>,
@@ -4123,7 +4075,6 @@ fn cmd_config_with_writers<WOut: Write, WErr: Write>(
             preroll_secs,
             end_grace_secs,
             chunk_secs,
-            audio_codec,
             use_builtin_meeting_apps,
             whitelist_hold_secs,
         } => {
@@ -4137,7 +4088,6 @@ fn cmd_config_with_writers<WOut: Write, WErr: Write>(
                 preroll_secs,
                 end_grace_secs,
                 chunk_secs,
-                audio_codec,
                 use_builtin_meeting_apps,
                 whitelist_trigger_hold_secs: whitelist_hold_secs,
             };
@@ -4170,7 +4120,6 @@ fn cmd_config_with_writers<WOut: Write, WErr: Write>(
         writeln!(out, "preroll_secs: {}", snapshot.preroll_secs)?;
         writeln!(out, "end_grace_secs: {}", snapshot.end_grace_secs)?;
         writeln!(out, "chunk_secs: {}", snapshot.chunk_secs)?;
-        writeln!(out, "audio_codec: {}", snapshot.audio_codec)?;
         writeln!(
             out,
             "use_default_blacklist: {}",
@@ -5131,7 +5080,6 @@ mod tests {
         assert_eq!(loaded.preroll_secs, DEFAULT_PREROLL_SECS);
         assert_eq!(loaded.end_grace_secs, DEFAULT_END_GRACE_SECS);
         assert_eq!(loaded.chunk_secs, DEFAULT_CHUNK_SECS);
-        assert_eq!(loaded.audio_codec, AudioCodec::Wav);
 
         let _ = fs::remove_dir_all(&data_dir);
     }
@@ -5198,7 +5146,6 @@ mod tests {
             preroll_secs: MAX_PREROLL_SECS,
             chunk_secs: 1,
             end_grace_secs: 0.5,
-            audio_codec: AudioCodec::OggOpus,
             ..RecorderConfig::default()
         };
         valid.save(&data_dir).unwrap();
@@ -5250,11 +5197,10 @@ mod tests {
     }
 
     #[test]
-    fn config_snapshot_redacts_auth_token_and_serializes_snake_case_codec() {
+    fn config_snapshot_redacts_auth_token() {
         let cfg = RecorderConfig {
             server_url: Some("https://heard.example.com".to_owned()),
             auth_token: Some("top-secret-bearer-token-xyz".to_owned()),
-            audio_codec: AudioCodec::OggOpus,
             auto_detect: true,
             preroll_secs: 12,
             end_grace_secs: 20.5,
@@ -5264,14 +5210,12 @@ mod tests {
 
         let snap = cfg.snapshot();
         assert!(snap.auth_token_configured);
-        assert_eq!(snap.audio_codec, AudioCodec::OggOpus);
         let serialized = serde_json::to_string(&snap).unwrap();
         assert!(
             !serialized.contains("top-secret-bearer-token-xyz"),
             "ConfigSnapshot JSON must never leak raw auth_token"
         );
         assert!(serialized.contains("\"auth_token_configured\":true"));
-        assert!(serialized.contains("\"audio_codec\":\"ogg_opus\""));
 
         let no_token = RecorderConfig::default().snapshot();
         assert!(!no_token.auth_token_configured);
@@ -5288,7 +5232,6 @@ mod tests {
             preroll_secs: 15,
             end_grace_secs: 25.0,
             chunk_secs: 90,
-            audio_codec: AudioCodec::OggOpus,
             ..RecorderConfig::default()
         };
         initial.save(&data_dir).unwrap();
@@ -5314,7 +5257,6 @@ mod tests {
                 preroll_secs: Some(5),
                 end_grace_secs: Some(8.0),
                 retain_uploaded: Some(false),
-                audio_codec: Some(AudioCodec::Wav),
             },
         )
         .unwrap();
@@ -5323,7 +5265,6 @@ mod tests {
         assert_eq!(cfg_overridden.effective.preroll_secs, 5);
         assert_eq!(cfg_overridden.effective.end_grace_secs, 8.0);
         assert!(!cfg_overridden.effective.retain_uploaded);
-        assert_eq!(cfg_overridden.effective.audio_codec, AudioCodec::Wav);
 
         let effects = cfg_overridden
             .apply_live_patch(
@@ -5392,8 +5333,6 @@ mod tests {
             "20.5",
             "--chunk-secs",
             "45",
-            "--audio-codec",
-            "ogg_opus",
             "--json",
         ])
         .unwrap();
@@ -5413,7 +5352,6 @@ mod tests {
                         preroll_secs,
                         end_grace_secs,
                         chunk_secs,
-                        audio_codec,
                         ..
                     },
             } => {
@@ -5424,7 +5362,6 @@ mod tests {
                 assert_eq!(preroll_secs, Some(15));
                 assert_eq!(end_grace_secs, Some(20.5));
                 assert_eq!(chunk_secs, Some(45));
-                assert_eq!(audio_codec, Some(AudioCodec::OggOpus));
             }
             _ => panic!("expected Config Set"),
         }
@@ -5435,8 +5372,6 @@ mod tests {
             "set",
             "--clear-server-url",
             "--clear-auth-token",
-            "--audio-codec",
-            "wav",
         ])
         .unwrap();
         match clear_cli.command {
@@ -5445,28 +5380,14 @@ mod tests {
                     ConfigAction::Set {
                         clear_server_url,
                         clear_auth_token,
-                        audio_codec,
                         ..
                     },
             } => {
                 assert!(clear_server_url);
                 assert!(clear_auth_token);
-                assert_eq!(audio_codec, Some(AudioCodec::Wav));
             }
             _ => panic!("expected Config Set"),
         }
-
-        assert!(
-            Cli::try_parse_from([
-                "heard-recorder",
-                "config",
-                "set",
-                "--audio-codec",
-                "mp3",
-            ])
-            .is_err(),
-            "unsupported audio codec must be rejected by CLI"
-        );
 
         let daemon_bare = Cli::try_parse_from(["heard-recorder", "daemon"]).unwrap();
         match daemon_bare.command {
@@ -5476,7 +5397,6 @@ mod tests {
                 preroll_secs,
                 end_grace_secs,
                 retain_uploaded,
-                audio_codec,
                 ..
             } => {
                 assert_eq!(chunk_secs, None);
@@ -5484,7 +5404,6 @@ mod tests {
                 assert_eq!(preroll_secs, None);
                 assert_eq!(end_grace_secs, None);
                 assert_eq!(retain_uploaded, None);
-                assert_eq!(audio_codec, None);
             }
             _ => panic!("expected Daemon"),
         }
@@ -5496,8 +5415,6 @@ mod tests {
             "--retain-uploaded=false",
             "--end-grace-secs",
             "12.5",
-            "--audio-codec",
-            "ogg_opus",
         ])
         .unwrap();
         match daemon_override.command {
@@ -5505,13 +5422,11 @@ mod tests {
                 auto_detect,
                 retain_uploaded,
                 end_grace_secs,
-                audio_codec,
                 ..
             } => {
                 assert_eq!(auto_detect, Some(false));
                 assert_eq!(retain_uploaded, Some(false));
                 assert_eq!(end_grace_secs, Some(12.5));
-                assert_eq!(audio_codec, Some(AudioCodec::OggOpus));
             }
             _ => panic!("expected Daemon"),
         }
@@ -5528,7 +5443,6 @@ mod tests {
         assert_eq!(initial.preroll_secs, DEFAULT_PREROLL_SECS);
         assert_eq!(initial.end_grace_secs, DEFAULT_END_GRACE_SECS);
         assert_eq!(initial.chunk_secs, DEFAULT_CHUNK_SECS);
-        assert_eq!(initial.audio_codec, AudioCodec::Wav);
 
         let updated = apply_config_set(
             &data_dir,
@@ -5540,7 +5454,6 @@ mod tests {
                 preroll_secs: Some(20),
                 end_grace_secs: Some(30.0),
                 chunk_secs: Some(45),
-                audio_codec: Some(AudioCodec::OggOpus),
                 ..ConfigPatch::default()
             },
         )
@@ -5555,7 +5468,6 @@ mod tests {
         assert_eq!(updated.preroll_secs, 20);
         assert_eq!(updated.end_grace_secs, 30.0);
         assert_eq!(updated.chunk_secs, 45);
-        assert_eq!(updated.audio_codec, AudioCodec::OggOpus);
 
         let cleared = apply_config_set(
             &data_dir,
@@ -5569,7 +5481,6 @@ mod tests {
         assert_eq!(cleared.server_url, None);
         assert!(!cleared.auth_token_configured);
         assert_eq!(cleared.chunk_secs, 45);
-        assert_eq!(cleared.audio_codec, AudioCodec::OggOpus);
 
         let _ = fs::remove_dir_all(&data_dir);
     }
@@ -5674,7 +5585,6 @@ mod tests {
                 preroll_secs: Some(15),
                 end_grace_secs: Some(18.0),
                 chunk_secs: Some(30),
-                audio_codec: Some(AudioCodec::OggOpus),
                 retain_uploaded: Some(true),
                 ..ConfigPatch::default()
             },
@@ -5686,7 +5596,6 @@ mod tests {
         assert_eq!(snap.preroll_secs, 15);
         assert_eq!(snap.end_grace_secs, 18.0);
         assert_eq!(snap.chunk_secs, 30);
-        assert_eq!(snap.audio_codec, AudioCodec::OggOpus);
 
         let mut raw_stream = UnixStream::connect(&sock_path).unwrap();
         raw_stream
@@ -5696,7 +5605,6 @@ mod tests {
         let raw_line = read_ipc_line_bounded(&raw_stream, MAX_IPC_MESSAGE_BYTES).unwrap();
         assert!(!raw_line.contains("live-wire-secret-999"));
         assert!(raw_line.contains("\"auth_token_configured\":true"));
-        assert!(raw_line.contains("\"audio_codec\":\"ogg_opus\""));
 
         let st_after = send_control_request(&data_dir, &ControlRequest::Status)
             .unwrap()
@@ -5728,7 +5636,6 @@ mod tests {
             persisted.auth_token.as_deref(),
             Some("live-wire-secret-999")
         );
-        assert_eq!(persisted.audio_codec, AudioCodec::OggOpus);
 
         let _ = fs::remove_dir_all(&data_dir);
     }
@@ -6394,7 +6301,6 @@ mod tests {
                 preroll_secs: Some(15),
                 end_grace_secs: None,
                 chunk_secs: None,
-                audio_codec: None,
                 use_builtin_meeting_apps: None,
                 whitelist_hold_secs: None,
             },
@@ -6422,6 +6328,66 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         worker.join().unwrap();
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn config_and_patch_reject_deprecated_and_unknown_fields() {
+        let data_dir = temp_data_dir("deny-unknown-config");
+        let legacy_key = ["audio", "codec"].join("_");
+
+        let legacy_cfg_json = format!(r#"{{"{}": "wav"}}"#, legacy_key);
+        let cfg_err = serde_json::from_str::<RecorderConfig>(&legacy_cfg_json).unwrap_err();
+        assert!(
+            cfg_err.to_string().contains("unknown field"),
+            "expected unknown field error for deprecated key, got: {cfg_err}"
+        );
+
+        let unknown_cfg_err =
+            serde_json::from_str::<RecorderConfig>(r#"{"unexpected_key": 123}"#).unwrap_err();
+        assert!(
+            unknown_cfg_err.to_string().contains("unknown field"),
+            "expected unknown field error, got: {unknown_cfg_err}"
+        );
+
+        fs::write(config_file_path(&data_dir), legacy_cfg_json.as_bytes()).unwrap();
+        let load_err = RecorderConfig::load(&data_dir).unwrap_err();
+        assert!(
+            format!("{load_err:#}").contains("unknown field"),
+            "RecorderConfig::load must reject deprecated config key, got: {load_err:#}"
+        );
+
+        let legacy_patch_json = format!(r#"{{"{}": "wav"}}"#, legacy_key);
+        let patch_err = serde_json::from_str::<ConfigPatch>(&legacy_patch_json).unwrap_err();
+        assert!(
+            patch_err.to_string().contains("unknown field"),
+            "ConfigPatch must reject deprecated key, got: {patch_err}"
+        );
+
+        let unknown_patch_err =
+            serde_json::from_str::<ConfigPatch>(r#"{"unknown_patch_key": true}"#).unwrap_err();
+        assert!(
+            unknown_patch_err.to_string().contains("unknown field"),
+            "ConfigPatch must reject unknown keys, got: {unknown_patch_err}"
+        );
+
+        let legacy_ipc_json = format!(r#"{{"cmd":"config_set","{}":"wav"}}"#, legacy_key);
+        let ipc_err = serde_json::from_str::<ControlRequest>(&legacy_ipc_json).unwrap_err();
+        assert!(
+            ipc_err.to_string().contains("unknown field"),
+            "IPC config_set must reject deprecated key, got: {ipc_err}"
+        );
+
+        let valid_ipc: ControlRequest =
+            serde_json::from_str(r#"{"cmd":"config_set","chunk_secs":45}"#).unwrap();
+        assert!(matches!(
+            valid_ipc,
+            ControlRequest::ConfigSet(ConfigPatch {
+                chunk_secs: Some(45),
+                ..
+            })
+        ));
+
         let _ = fs::remove_dir_all(&data_dir);
     }
 }
