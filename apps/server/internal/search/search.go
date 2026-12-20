@@ -391,7 +391,7 @@ func (s *Searcher) searchLexical(ctx context.Context, qr queryRower, rawQuery st
 	}
 	defer rows.Close()
 
-	var hits []Hit
+	var segHits []Hit
 	seenSessions := make(map[string]struct{})
 	for rows.Next() {
 		var (
@@ -410,25 +410,55 @@ func (s *Searcher) searchLexical(ctx context.Context, qr queryRower, rawQuery st
 		h.SegmentSeq = new(segSeq)
 		h.Speaker = cmp.Or(displayName, h.SpeakerLabel)
 		h.MatchType = "fts"
-		hits = append(hits, h)
+		segHits = append(segHits, h)
 		seenSessions[h.SessionID] = struct{}{}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate lexical search hits: %w", err)
 	}
 
-	metaHits, err := s.searchSessionMetadataLexical(ctx, qr, tokens, ftsTokens, likeTokens, f, limit+len(seenSessions))
+	rawMetaHits, err := s.searchSessionMetadataLexical(ctx, qr, tokens, ftsTokens, likeTokens, f, limit+len(seenSessions))
 	if err != nil {
 		return nil, err
 	}
-	for _, mh := range metaHits {
+	var uniqueMetaHits []Hit
+	for _, mh := range rawMetaHits {
 		if _, exists := seenSessions[mh.SessionID]; exists {
 			continue
 		}
 		seenSessions[mh.SessionID] = struct{}{}
-		hits = append(hits, mh)
-		if len(hits) >= limit {
+		uniqueMetaHits = append(uniqueMetaHits, mh)
+		if len(uniqueMetaHits) >= limit {
 			break
+		}
+	}
+
+	if len(uniqueMetaHits) == 0 {
+		if len(segHits) > limit {
+			return segHits[:limit], nil
+		}
+		return segHits, nil
+	}
+	if len(segHits) == 0 {
+		if len(uniqueMetaHits) > limit {
+			return uniqueMetaHits[:limit], nil
+		}
+		return uniqueMetaHits, nil
+	}
+
+	// Interleave segment hits and distinct session-metadata hits (2:1) up to limit
+	// so exact transcript hits stay rank-1 while a single long chatty session cannot
+	// starve title/summary/conclusion matches from other sessions.
+	hits := make([]Hit, 0, min(limit, len(segHits)+len(uniqueMetaHits)))
+	si, mi := 0, 0
+	for len(hits) < limit && (si < len(segHits) || mi < len(uniqueMetaHits)) {
+		for k := 0; k < 2 && si < len(segHits) && len(hits) < limit; k++ {
+			hits = append(hits, segHits[si])
+			si++
+		}
+		if mi < len(uniqueMetaHits) && len(hits) < limit {
+			hits = append(hits, uniqueMetaHits[mi])
+			mi++
 		}
 	}
 	return hits, nil
@@ -1207,9 +1237,12 @@ func fuseHits(ftsHits, semHits []Hit, limit int) []Hit {
 	}
 
 	fused := make([]Hit, 0, len(ftsHits)+len(semHits))
+	isSessionMeta := make([]bool, len(ftsHits))
+	metaMerged := make([]bool, len(ftsHits))
 	for rank, h := range ftsHits {
 		h.Score = rrfScale / (rrfK + float64(rank+1))
 		h.MatchType = "fts"
+		isSessionMeta[rank] = h.SegmentSeq == nil
 		fused = append(fused, h)
 	}
 
@@ -1221,7 +1254,35 @@ func fuseHits(ftsHits, semHits []Hit, limit int) []Hit {
 
 		merged := false
 		for i := range fused {
-			if fused[i].SessionID == sh.SessionID && ((fused[i].MatchType == "fts" && fused[i].SegmentSeq == nil) || rangesOverlap(fused[i].StartMs, fused[i].EndMs, sh.StartMs, sh.EndMs)) {
+			if fused[i].SessionID != sh.SessionID {
+				continue
+			}
+			if i < len(isSessionMeta) && isSessionMeta[i] {
+				if !metaMerged[i] {
+					fused[i].Score += semContribution
+					fused[i].MatchType = "hybrid"
+					fused[i].StartMs = sh.StartMs
+					fused[i].EndMs = sh.EndMs
+					fused[i].StartAt = sh.StartAt
+					fused[i].EndAt = sh.EndAt
+					fused[i].SegmentSeq = sh.SegmentSeq
+					if fused[i].Speaker == "" {
+						fused[i].Speaker = sh.Speaker
+					}
+					if fused[i].SpeakerLabel == "" {
+						fused[i].SpeakerLabel = sh.SpeakerLabel
+					}
+					metaMerged[i] = true
+					merged = true
+					break
+				}
+				if fused[i].EndMs > fused[i].StartMs && rangesOverlap(fused[i].StartMs, fused[i].EndMs, sh.StartMs, sh.EndMs) {
+					merged = true
+					break
+				}
+				continue
+			}
+			if rangesOverlap(fused[i].StartMs, fused[i].EndMs, sh.StartMs, sh.EndMs) {
 				if fused[i].MatchType == "fts" {
 					fused[i].Score += semContribution
 					fused[i].MatchType = "hybrid"

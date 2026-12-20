@@ -9,10 +9,12 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 	_ "time/tzdata"
+	"unicode"
 	"unicode/utf8"
 	"uuid"
 
@@ -107,7 +109,7 @@ func (s *Service) defaultLocation() *time.Location {
 type SearchMemoriesInput struct {
 	Query             string `json:"query" jsonschema:"Search query text in Chinese or English"`
 	Date              string `json:"date,omitempty" jsonschema:"Optional calendar day filter (YYYY-MM-DD); cannot be combined with from/to"`
-	Timezone          string `json:"timezone,omitempty" jsonschema:"Optional IANA timezone (e.g. Asia/Shanghai) or ±HH:MM offset for date (defaults to UTC)"`
+	Timezone          string `json:"timezone,omitempty" jsonschema:"Optional IANA timezone (e.g. Asia/Shanghai) or ±HH:MM offset for date (defaults to server timezone)"`
 	From              string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp filter"`
 	To                string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp filter"`
 	SourceType        string `json:"source_type,omitempty" jsonschema:"Optional source type filter (desktop_macos, desktop_windows, offline_bean, phone_memo, phone_call, manual_import)"`
@@ -182,7 +184,7 @@ func (s *Service) SearchMemories(ctx context.Context, in SearchMemoriesInput) (S
 
 type ListSessionsInput struct {
 	Date              string `json:"date,omitempty" jsonschema:"Optional calendar day filter (YYYY-MM-DD) for chronological daily timeline; cannot be combined with from/to"`
-	Timezone          string `json:"timezone,omitempty" jsonschema:"Optional IANA timezone (e.g. Asia/Shanghai) or ±HH:MM offset for date (defaults to UTC)"`
+	Timezone          string `json:"timezone,omitempty" jsonschema:"Optional IANA timezone (e.g. Asia/Shanghai) or ±HH:MM offset for date (defaults to server timezone)"`
 	Order             string `json:"order,omitempty" jsonschema:"Sort order by started_at: asc or desc (defaults to asc when date is set, desc otherwise)"`
 	From              string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp filter"`
 	To                string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp filter"`
@@ -1345,17 +1347,35 @@ func calendarPeriodBounds(refLocal time.Time, period string, loc *time.Location)
 	}
 }
 
-func addCalendarPeriod(fromLocal time.Time, period string) time.Time {
+func addCalendarPeriod(fromLocal time.Time, period string, loc *time.Location) time.Time {
+	y, m, d := fromLocal.Date()
+	hh, mm, ss := fromLocal.Clock()
+	ns := fromLocal.Nanosecond()
+
+	var (
+		ty int
+		tm time.Month
+		td int
+	)
 	switch period {
 	case "day":
-		return fromLocal.AddDate(0, 0, 1)
+		t := time.Date(y, m, d, 0, 0, 0, 0, time.UTC).AddDate(0, 0, 1)
+		ty, tm, td = t.Date()
 	case "week":
-		return fromLocal.AddDate(0, 0, 7)
+		t := time.Date(y, m, d, 0, 0, 0, 0, time.UTC).AddDate(0, 0, 7)
+		ty, tm, td = t.Date()
 	case "month":
-		return fromLocal.AddDate(0, 1, 0)
+		firstOfNext := time.Date(y, m, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 1, 0)
+		lastDayOfNext := firstOfNext.AddDate(0, 1, -1).Day()
+		ty, tm, td = firstOfNext.Year(), firstOfNext.Month(), min(d, lastDayOfNext)
 	default:
 		return fromLocal
 	}
+
+	if hh == 0 && mm == 0 && ss == 0 && ns == 0 {
+		return startOfLocalDay(ty, tm, td, loc)
+	}
+	return time.Date(ty, tm, td, hh, mm, ss, ns, loc)
 }
 
 func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (VoiceStatsOutput, error) {
@@ -1406,14 +1426,19 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 			if err != nil {
 				return VoiceStatsOutput{}, err
 			}
-			toTime = addCalendarPeriod(fromTime.In(loc), period).UTC()
+			toTime = addCalendarPeriod(fromTime.In(loc), period, loc).UTC()
 			halfOpen = true
 		default:
 			toTime, err = parseTimestampArg("to", in.To)
 			if err != nil {
 				return VoiceStatsOutput{}, err
 			}
-			fromLocal, _ := calendarPeriodBounds(toTime.In(loc), period, loc)
+			toLocal := toTime.In(loc)
+			fromLocal, _ := calendarPeriodBounds(toLocal, period, loc)
+			if toLocal.Equal(fromLocal) {
+				fromLocal, _ = calendarPeriodBounds(toLocal.Add(-time.Nanosecond).In(loc), period, loc)
+				halfOpen = true
+			}
 			fromTime = fromLocal.UTC()
 		}
 	case "custom":
@@ -1917,6 +1942,27 @@ func (s *Service) GetPipelineStatus(ctx context.Context, in GetPipelineStatusInp
 	return out, nil
 }
 
+const pipelineSecretKeyPattern = `access_token|refresh_token|id_token|api[_-]?key|client_secret|password|passwd|secret|token|auth|signature|sig|credential|cookie|session|sid|download_ticket|ticket`
+
+var (
+	rePipelineFileURI        = regexp.MustCompile(`(?i)\bfile:(?://)?(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s"',;)\]}<>]+)`)
+	rePipelineURL            = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>\\)\]}]+`)
+	rePipelineHeaderSecret   = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n]+`)
+	rePipelineAuthScheme     = regexp.MustCompile(`(?i)\b(bearer|basic|token)\s+(?:\[REDACTED[^\]]*\]|[A-Za-z0-9._~+/=-]+)`)
+	rePipelineSecretQuotedD  = regexp.MustCompile(`(?i)("?(?:` + pipelineSecretKeyPattern + `)"?\s*[:=]\s*")[^"]*(")`)
+	rePipelineSecretQuotedS  = regexp.MustCompile(`(?i)('?(?:` + pipelineSecretKeyPattern + `)'?\s*[:=]\s*')[^']*(')`)
+	rePipelineSecretKV       = regexp.MustCompile(`(?i)((?:` + pipelineSecretKeyPattern + `)\s*[:=]\s*)([^\s&"',;}\]]+)`)
+	rePipelineJWT            = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+	rePipelineKeyPrefix      = regexp.MustCompile(`\b(?:sk|pk|ghp|gho|glpat|xoxb|xoxp|dg)-[A-Za-z0-9._-]{8,}\b`)
+	rePipelineQuotedUnixPath = regexp.MustCompile(`"(/[^\r\n"]+)"`)
+	rePipelineSingleUnixPath = regexp.MustCompile(`'(/[^\r\n']+)'`)
+	rePipelineQuotedWinPath  = regexp.MustCompile(`(?i)"((?:[A-Za-z]:[\\/]|\\\\)[^\r\n"]+)"`)
+	rePipelineSingleWinPath  = regexp.MustCompile(`(?i)'((?:[A-Za-z]:[\\/]|\\\\)[^\r\n']+)'`)
+	rePipelineWinPath        = regexp.MustCompile(`(?i)(^|[\s=:(,\[])(?:[A-Za-z]:[\\/]|\\\\[^\s"'<>|:,;)\]}\\/]+\\)(?:[^\s"'<>|:,;)\]}\\/]+(?:[ \t]+[^\s"'<>|:,;)\]}\\/]+)*[\\/])*[^\s"'<>|:,;)\]}\\/]+`)
+	rePipelineUnixPath       = regexp.MustCompile(`(^|[\s=:(,\[])/(?:[^\s"'<>|:,;)\]}\\/]+(?:[ \t]+[^\s"'<>|:,;)\]}\\/]+)*/)+[^\s"'<>|:,;)\]}\\/]+`)
+	rePipelineRootUnixPath   = regexp.MustCompile(`(^|[\s=:(,\[])/(?:tmp|var|etc|opt|home|usr|bin|sbin|dev|proc|sys|mnt|media|data|root|private|Users|Library|Applications|Volumes)\b[^\s"'<>|:,;)\]}]*`)
+)
+
 func sanitizePipelineErrorSummary(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -1924,22 +1970,65 @@ func sanitizePipelineErrorSummary(raw string) string {
 	}
 	lower := strings.ToLower(trimmed)
 	for _, needle := range []string{
-		"sqlite", "sql:", "sql logic", "no such table", "no such column",
-		"constraint failed", "database is locked", "syntax error", "goroutine ",
+		"sqlite",
+		"sql:",
+		"sql logic",
+		"no such table",
+		"no such column",
+		"constraint failed",
+		"database is locked",
+		"database is closed",
+		"database or disk is full",
+		"readonly database",
+		"unable to open database",
+		"disk i/o error",
+		"malformed",
+		"fts5:",
+		"foreign key",
+		"syntax error",
+		"goroutine ",
+		"panic:",
+		"runtime error:",
 	} {
 		if strings.Contains(lower, needle) {
 			return "internal database error"
 		}
 	}
-	// Strip potential local filesystem paths from error text.
-	words := strings.Fields(trimmed)
-	for i, w := range words {
-		clean := strings.Trim(w, `"'(),:;[]`)
-		if strings.HasPrefix(clean, "/") || (len(clean) >= 3 && ((clean[0] >= 'A' && clean[0] <= 'Z') || (clean[0] >= 'a' && clean[0] <= 'z')) && clean[1] == ':' && (clean[2] == '\\' || clean[2] == '/')) {
-			words[i] = "<path>"
+
+	s := rePipelineHeaderSecret.ReplaceAllString(trimmed, `${1}: [REDACTED]`)
+	s = rePipelineFileURI.ReplaceAllString(s, `<path>`)
+	s = rePipelineURL.ReplaceAllString(s, `<url>`)
+	s = rePipelineAuthScheme.ReplaceAllString(s, `${1} [REDACTED]`)
+	s = rePipelineSecretQuotedD.ReplaceAllString(s, `${1}[REDACTED]${2}`)
+	s = rePipelineSecretQuotedS.ReplaceAllString(s, `${1}[REDACTED]${2}`)
+	s = rePipelineSecretKV.ReplaceAllStringFunc(s, func(match string) string {
+		sub := rePipelineSecretKV.FindStringSubmatch(match)
+		if len(sub) != 3 || strings.HasPrefix(sub[2], "[REDACTED") {
+			return match
+		}
+		return sub[1] + "[REDACTED]"
+	})
+	s = rePipelineJWT.ReplaceAllString(s, `[REDACTED_JWT]`)
+	s = rePipelineKeyPrefix.ReplaceAllString(s, `[REDACTED_KEY]`)
+
+	s = rePipelineQuotedWinPath.ReplaceAllString(s, `"<path>"`)
+	s = rePipelineSingleWinPath.ReplaceAllString(s, `'<path>'`)
+	s = rePipelineQuotedUnixPath.ReplaceAllString(s, `"<path>"`)
+	s = rePipelineSingleUnixPath.ReplaceAllString(s, `'<path>'`)
+	s = rePipelineWinPath.ReplaceAllString(s, `${1}<path>`)
+	s = rePipelineUnixPath.ReplaceAllString(s, `${1}<path>`)
+	s = rePipelineRootUnixPath.ReplaceAllString(s, `${1}<path>`)
+
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
 		}
 	}
-	return truncateRunes(strings.Join(words, " "), maxPipelineErrorRunes)
+	return truncateRunes(strings.Join(strings.Fields(b.String()), " "), maxPipelineErrorRunes)
 }
 
 type ProposeEditInput struct {

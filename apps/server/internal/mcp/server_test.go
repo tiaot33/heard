@@ -577,12 +577,21 @@ func TestMCPNewToolsStrictSchemaTimezoneAndErrorSanitization(t *testing.T) {
 	}
 	var proposeSchemaBytes []byte
 	for _, tl := range toolsRes.Tools {
-		if tl.Name == "propose_edit" {
+		switch tl.Name {
+		case "propose_edit":
 			proposeSchemaBytes, err = json.Marshal(tl.InputSchema)
 			if err != nil {
 				t.Fatalf("marshal propose_edit schema: %v", err)
 			}
-			break
+		case "search_memories", "list_sessions":
+			rawSchema, mErr := json.Marshal(tl.InputSchema)
+			if mErr != nil {
+				t.Fatalf("marshal %s schema: %v", tl.Name, mErr)
+			}
+			s := string(rawSchema)
+			if strings.Contains(s, "defaults to UTC") || !strings.Contains(s, "defaults to server timezone") {
+				t.Fatalf("%s timezone schema description is stale: %s", tl.Name, s)
+			}
 		}
 	}
 	schemaStr := string(proposeSchemaBytes)

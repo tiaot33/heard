@@ -556,3 +556,129 @@ func TestSearchSessionsFTSMetadataAndHiddenCountsExclusivity(t *testing.T) {
 		t.Fatalf("include all = (hits=%d noise=%d dup=%d), want (4, 0, 0)", len(resAll.Hits), resAll.HiddenNoiseCount, resAll.HiddenDuplicateCount)
 	}
 }
+
+func TestHybridFusionMetadataHitPreservesTopSemanticLocationAndStartMsZeroChunk(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "search_meta_hybrid.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	const ts = "2026-12-16T09:00:00Z"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, kind, source_type, source_app, started_at, ended_at, duration_ms, status, summary, key_conclusions_json, created_at, updated_at)
+		VALUES ('s-hyb', '存储演进复盘', 'meeting', 'desktop_macos', 'feishu', ?, ?, 600000, 'done', '摘要仅出现：弹性分层缓存策略', '[]', ?, ?);
+		INSERT INTO session_speakers (session_id, speaker_label, display_name, talk_duration_ms, turn_count, talk_ratio, updated_at)
+		VALUES
+			('s-hyb', 'spk_1', 'Alice', 30000, 1, 0.5, ?),
+			('s-hyb', 'spk_2', 'Bob', 30000, 1, 0.5, ?);
+		INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+		VALUES
+			('s-hyb', 0, 'spk_2', 'right', 0, 30000, '开场先同步一下旧系统的读写瓶颈。', 0.95, ?),
+			('s-hyb', 18, 'spk_1', 'right', 120000, 150000, '核心方案是把冷热数据按访问频率切分到不同介质。', 0.96, ?);
+	`, ts, ts, ts, ts, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed session/segments: %v", err)
+	}
+
+	topVec := pipeline.EncodeFloat32Blob([]float32{1, 0, 0, 0})
+	overlapVec := pipeline.EncodeFloat32Blob([]float32{0.95, 0.31, 0, 0})
+	zeroStartVec := pipeline.EncodeFloat32Blob([]float32{0.8, 0.6, 0, 0})
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, embedding_model, embedding_dim, embedding_blob, created_at)
+		VALUES
+			('ch-zero', 's-hyb', 0, 0, 30000, '["spk_2"]', '开场先同步一下旧系统的读写瓶颈。', 'test-emb', 4, ?, ?),
+			('ch-top', 's-hyb', 1, 120000, 150000, '["spk_1"]', '核心方案是把冷热数据按访问频率切分到不同介质。', 'test-emb', 4, ?, ?),
+			('ch-overlap', 's-hyb', 2, 130000, 160000, '["spk_1"]', '重叠片段补充冷热切分细节。', 'test-emb', 4, ?, ?)
+	`, zeroStartVec, ts, topVec, ts, overlapVec, ts); err != nil {
+		t.Fatalf("seed chunks: %v", err)
+	}
+
+	searcher := NewSearcher(store, stubEmbedder{
+		fn: func(_ context.Context, _ []string) (provider.EmbeddingResult, error) {
+			return provider.EmbeddingResult{Model: "test-emb", Dim: 4, Vectors: [][]float32{{1, 0, 0, 0}}}, nil
+		},
+	})
+
+	hits, err := searcher.Search(ctx, Query{Query: "弹性分层缓存策略", Limit: 10})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(hits) != 2 {
+		t.Fatalf("expected 2 hits (hybrid top + non-overlapping StartMs==0 semantic), got %d: %+v", len(hits), hits)
+	}
+	top := hits[0]
+	if top.MatchType != "hybrid" || top.StartMs != 120000 || top.EndMs != 150000 || top.SegmentSeq == nil || *top.SegmentSeq != 18 || top.Speaker != "Alice" || top.SpeakerLabel != "spk_1" {
+		t.Fatalf("top hybrid hit did not preserve #1 semantic location/speaker: %+v", top)
+	}
+	if !strings.Contains(top.Snippet, "弹性分层缓存策略") {
+		t.Fatalf("top hybrid hit lost metadata snippet: %+v", top)
+	}
+	second := hits[1]
+	if second.MatchType != "semantic" || second.StartMs != 0 || second.EndMs != 30000 || second.SegmentSeq == nil || *second.SegmentSeq != 0 || second.Speaker != "Bob" {
+		t.Fatalf("StartMs==0 second semantic chunk was dropped or corrupted: %+v", second)
+	}
+}
+
+func TestSearchLexicalLimitBoundAndNoStarvationByChattySession(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "search_no_starve.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	const ts = "2026-12-16T10:00:00Z"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, summary, created_at, updated_at)
+		VALUES
+			('s-chatty', '普通例会', 'meeting', 'desktop_macos', ?, ?, 3600000, 'done', '日常沟通', ?, ?),
+			('s-title', '年度预算核对专场', 'meeting', 'desktop_macos', ?, ?, 1800000, 'done', '敲定明年部门支出', ?, ?),
+			('s-summary', '高管闭门会', 'meeting', 'desktop_macos', ?, ?, 1800000, 'done', '重点完成年度预算核对与资源重配', ?, ?)
+	`, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed sessions: %v", err)
+	}
+	for i := range 35 {
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+			VALUES ('s-chatty', ?, 'spk_1', 'right', ?, ?, ?, 0.95, ?)
+		`, i, int64(i*2000), int64(i*2000+1500), "第"+string(rune('A'+i%26))+"轮继续年度预算核对细节", ts); err != nil {
+			t.Fatalf("seed chatty seg %d: %v", i, err)
+		}
+	}
+
+	searcher := NewSearcher(store, nil)
+
+	// 1. Direct searchLexical must strictly honor limit (never limit+1).
+	lexHits, err := searcher.searchLexical(ctx, store.Reader(), "年度预算核对", compiledFilter{}, 30)
+	if err != nil {
+		t.Fatalf("searchLexical: %v", err)
+	}
+	if len(lexHits) != 30 {
+		t.Fatalf("searchLexical returned %d hits, want exactly 30 (must never exceed limit)", len(lexHits))
+	}
+
+	// 2. Top-10 Search results must not let s-chatty starve s-title or s-summary.
+	hits, err := searcher.Search(ctx, Query{Query: "年度预算核对", Limit: 10})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(hits) != 10 {
+		t.Fatalf("Search returned %d hits, want 10", len(hits))
+	}
+	if hits[0].SessionID != "s-chatty" {
+		t.Fatalf("expected exact transcript hit s-chatty at rank 1, got %+v", hits[0])
+	}
+	foundTitle, foundSummary := false, false
+	for _, h := range hits {
+		if h.SessionID == "s-title" {
+			foundTitle = true
+		}
+		if h.SessionID == "s-summary" {
+			foundSummary = true
+		}
+	}
+	if !foundTitle || !foundSummary {
+		t.Fatalf("chatty session starved metadata hits in top 10 (foundTitle=%v foundSummary=%v): %+v", foundTitle, foundSummary, hits)
+	}
+}

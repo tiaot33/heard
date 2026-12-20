@@ -1345,3 +1345,157 @@ func TestProposeAndApproveUpdateKindAndUpdateTags(t *testing.T) {
 		t.Fatalf("overview after clearing tags = (%+v, %v)", ov3, err)
 	}
 }
+
+func TestSanitizePipelineErrorSummaryHardening(t *testing.T) {
+	dbCases := []string{
+		"database disk image is malformed: fts5: missing row 42 from content table sessions (11)",
+		"disk I/O error (10)",
+		"database or disk is full (13)",
+		"unable to open database file (14)",
+		"attempt to write a readonly database (8)",
+		"sql: database is closed",
+		"FOREIGN KEY constraint failed (787)",
+	}
+	for _, raw := range dbCases {
+		if got := sanitizePipelineErrorSummary(raw); got != "internal database error" {
+			t.Errorf("sanitizePipelineErrorSummary(%q) = %q, want %q", raw, got, "internal database error")
+		}
+	}
+
+	redactCases := []struct {
+		name      string
+		raw       string
+		forbidden []string
+		wantSub   string
+	}{
+		{
+			name:      "file_uri_and_flags",
+			raw:       `failed loading file:/var/lib/heard/heard.db with --model=/opt/heard/models/wespeaker.onnx path=/Users/alice/heard/audio.ogg`,
+			forbidden: []string{"/var/lib/heard", "/opt/heard", "/Users/alice", "wespeaker.onnx"},
+			wantSub:   "<path>",
+		},
+		{
+			name:      "paths_with_spaces_unix_and_windows",
+			raw:       `open /Users/alice/Library/Application Support/heard/archive/a.ogg failed; exec C:\Program Files\heard\ffmpeg.exe and output="/tmp/my clip.ogg"`,
+			forbidden: []string{"Application Support", "alice", "a.ogg", "Program Files", "ffmpeg.exe", "my clip.ogg"},
+			wantSub:   "<path>",
+		},
+		{
+			name:      "internal_url_and_credentials",
+			raw:       `POST http://100.64.1.2:8090/v1/audio/transcriptions?token=secret123 failed: Authorization: Bearer sk-proj-1234567890abcdef jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U api_key=sk-abcdef12345678`,
+			forbidden: []string{"100.64.1.2", "secret123", "sk-proj-1234567890abcdef", "eyJhbGci", "sk-abcdef12345678"},
+			wantSub:   "<url>",
+		},
+	}
+	for _, tc := range redactCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sanitizePipelineErrorSummary(tc.raw)
+			for _, bad := range tc.forbidden {
+				if strings.Contains(got, bad) {
+					t.Errorf("sanitizePipelineErrorSummary leaked %q in %q", bad, got)
+				}
+			}
+			if tc.wantSub != "" && !strings.Contains(got, tc.wantSub) {
+				t.Errorf("sanitizePipelineErrorSummary(%q) = %q, expected %q", tc.raw, got, tc.wantSub)
+			}
+		})
+	}
+
+	benign := "upstream ASR returned 503 (attempt 1/3)"
+	if got := sanitizePipelineErrorSummary(benign); got != benign {
+		t.Errorf("benign error mutated: got %q, want %q", got, benign)
+	}
+}
+
+func TestVoiceStatsCalendarEdgeCases(t *testing.T) {
+	ctx := t.Context()
+	svc, store, _ := setupServiceTest(t)
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, kind, source_type, source_app, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES
+			('edge-dec20', '12月20日会议', 'meeting', 'desktop_macos', 'feishu', '2026-12-20T02:00:00Z', '2026-12-20T02:30:00Z', 1800000, 'done', '2026-12-20T02:30:00Z', '2026-12-20T02:30:00Z'),
+			('edge-dec21', '12月21日零点会议', 'meeting', 'desktop_macos', 'feishu', '2026-12-20T16:00:00Z', '2026-12-20T16:30:00Z', 1800000, 'done', '2026-12-20T16:30:00Z', '2026-12-20T16:30:00Z')
+	`); err != nil {
+		t.Fatalf("seed edge sessions: %v", err)
+	}
+
+	// 1. Month-end clamping on hasFrom && !hasTo: Jan 31 + 1 month -> Feb 28 (non-leap) / Feb 29 (leap).
+	janNonLeap, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{
+		Period:   "month",
+		Timezone: "Asia/Shanghai",
+		From:     "2026-01-31T00:00:00+08:00",
+	})
+	if err != nil {
+		t.Fatalf("GetVoiceStats Jan 31 non-leap: %v", err)
+	}
+	if janNonLeap.To != "2026-02-28T00:00:00+08:00" {
+		t.Fatalf("Jan 31 2026 + 1 month To = %s, want 2026-02-28T00:00:00+08:00", janNonLeap.To)
+	}
+
+	janLeap, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{
+		Period:   "month",
+		Timezone: "UTC",
+		From:     "2024-01-31T00:00:00Z",
+	})
+	if err != nil {
+		t.Fatalf("GetVoiceStats Jan 31 leap: %v", err)
+	}
+	if janLeap.To != "2024-02-29T00:00:00Z" {
+		t.Fatalf("Jan 31 2024 + 1 month To = %s, want 2024-02-29T00:00:00Z", janLeap.To)
+	}
+
+	// 2. DST midnight spring-forward (America/Havana clocks jump 00:00 -> 01:00 on 2026-03-08).
+	havanaDay, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{
+		Period:   "day",
+		Timezone: "America/Havana",
+		From:     "2026-03-07T00:00:00-05:00",
+	})
+	if err != nil {
+		t.Fatalf("GetVoiceStats Havana DST: %v", err)
+	}
+	if havanaDay.To != "2026-03-08T01:00:00-04:00" {
+		t.Fatalf("Havana DST day To = %s, want 2026-03-08T01:00:00-04:00", havanaDay.To)
+	}
+
+	// 3. !hasFrom && hasTo with exact local midnight resolves the preceding calendar period as half-open [from, to).
+	toMidnightDay, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{
+		Period:   "day",
+		Timezone: "Asia/Shanghai",
+		To:       "2026-12-21T00:00:00+08:00",
+	})
+	if err != nil {
+		t.Fatalf("GetVoiceStats midnight day To: %v", err)
+	}
+	if toMidnightDay.From != "2026-12-20T00:00:00+08:00" || toMidnightDay.To != "2026-12-21T00:00:00+08:00" {
+		t.Fatalf("midnight day To bounds = [%s, %s), want [2026-12-20T00:00:00+08:00, 2026-12-21T00:00:00+08:00)", toMidnightDay.From, toMidnightDay.To)
+	}
+	// edge-dec20 (Dec 20 10:00 +08) included; edge-dec21 (Dec 21 00:00 +08) excluded by half-open bound.
+	if toMidnightDay.SessionCount != 1 || toMidnightDay.TotalDurationMs != 1800000 {
+		t.Fatalf("midnight day To stats = (count=%d dur=%d), want (1, 1800000)", toMidnightDay.SessionCount, toMidnightDay.TotalDurationMs)
+	}
+
+	toMidnightWeek, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{
+		Period:   "week",
+		Timezone: "Asia/Shanghai",
+		To:       "2026-12-21T00:00:00+08:00", // Monday 00:00
+	})
+	if err != nil {
+		t.Fatalf("GetVoiceStats midnight week To: %v", err)
+	}
+	if toMidnightWeek.From != "2026-12-14T00:00:00+08:00" || toMidnightWeek.To != "2026-12-21T00:00:00+08:00" || toMidnightWeek.SessionCount != 1 {
+		t.Fatalf("midnight week To = %+v", toMidnightWeek)
+	}
+
+	toMidnightMonth, err := svc.GetVoiceStats(ctx, GetVoiceStatsInput{
+		Period:   "month",
+		Timezone: "Asia/Shanghai",
+		To:       "2027-01-01T00:00:00+08:00",
+	})
+	if err != nil {
+		t.Fatalf("GetVoiceStats midnight month To: %v", err)
+	}
+	if toMidnightMonth.From != "2026-12-01T00:00:00+08:00" || toMidnightMonth.To != "2027-01-01T00:00:00+08:00" || toMidnightMonth.SessionCount != 2 {
+		t.Fatalf("midnight month To = %+v", toMidnightMonth)
+	}
+}
