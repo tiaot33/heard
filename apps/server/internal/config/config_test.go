@@ -1,24 +1,49 @@
 package config
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
-func TestLoadRequiresAuthToken(t *testing.T) {
-	_, err := Load(nil, func(string) string { return "" })
-	if err == nil {
-		t.Fatal("expected error when HEARD_AUTH_TOKEN is missing")
+func TestLoadRequiresAuthTokenOnNonLoopbackAndAllowsLoopbackZeroConfig(t *testing.T) {
+	// Loopback default (127.0.0.1:8080) allows empty auth_token (auto-generated at startup).
+	cfg, err := Load(nil, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("expected loopback empty auth_token to succeed, got: %v", err)
 	}
-	if !strings.Contains(err.Error(), "HEARD_AUTH_TOKEN") {
-		t.Fatalf("unexpected error: %v", err)
+	if cfg.AuthToken != "" {
+		t.Fatalf("expected empty AuthToken before EnsureLoopbackAuthToken, got %q", cfg.AuthToken)
 	}
 
-	_, err = Load([]string{"--auth-token", "   "}, func(string) string { return "" })
-	if err == nil {
-		t.Fatal("expected error when auth token is whitespace")
+	// Non-loopback without auth_token MUST fail fast.
+	for _, listen := range []string{"0.0.0.0:8080", "[::]:8080", "100.64.0.1:8080"} {
+		_, err := Load([]string{"--listen", listen}, func(string) string { return "" })
+		if err == nil || !strings.Contains(err.Error(), "HEARD_AUTH_TOKEN") {
+			t.Fatalf("listen=%s expected HEARD_AUTH_TOKEN error, got %v", listen, err)
+		}
+	}
+
+	// Loopback auto-token generation creates 0600 file and reuses it across restarts.
+	dataDir := t.TempDir()
+	tok1, path1, created1, err := EnsureLoopbackAuthToken(dataDir)
+	if err != nil {
+		t.Fatalf("EnsureLoopbackAuthToken create: %v", err)
+	}
+	if !created1 || len(tok1) < 32 {
+		t.Fatalf("unexpected created token: created=%v len=%d", created1, len(tok1))
+	}
+	tok2, path2, created2, err := EnsureLoopbackAuthToken(dataDir)
+	if err != nil {
+		t.Fatalf("EnsureLoopbackAuthToken reuse: %v", err)
+	}
+	if created2 || tok2 != tok1 || path2 != path1 {
+		t.Fatalf("expected reused token (%q, %q), got (created=%v, %q, %q)", tok1, path1, created2, tok2, path2)
 	}
 }
 
@@ -253,11 +278,41 @@ func TestLoadCorrectionConfigInheritanceAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load default: %v", err)
 	}
-	if defCfg.CorrectionEnabled {
-		t.Fatal("expected CorrectionEnabled default false")
+	if defCfg.CorrectionActive() {
+		t.Fatal("expected CorrectionActive default false when LLM is unconfigured")
 	}
 	if defCfg.CorrectionMaxWindowTokens != DefaultCorrectionMaxWindowTokens {
 		t.Fatalf("CorrectionMaxWindowTokens = %d, want %d", defCfg.CorrectionMaxWindowTokens, DefaultCorrectionMaxWindowTokens)
+	}
+
+	// Configuring LLM automatically enables correction and inherits credentials.
+	autoWithLLM, err := Load(nil, baseEnv(map[string]string{
+		"HEARD_LLM_BASE_URL": "https://llm.example.com/v1",
+		"HEARD_LLM_API_KEY":  "llm-key",
+		"HEARD_LLM_MODEL":    "gpt-4o-mini",
+	}))
+	if err != nil {
+		t.Fatalf("Load auto-on correction with LLM: %v", err)
+	}
+	if !autoWithLLM.CorrectionActive() ||
+		autoWithLLM.CorrectionBaseURL != "https://llm.example.com/v1" ||
+		autoWithLLM.CorrectionAPIKey != "llm-key" ||
+		autoWithLLM.CorrectionModel != "gpt-4o-mini" {
+		t.Fatalf("expected correction auto-enabled with LLM: %+v", autoWithLLM)
+	}
+
+	// Explicit correction.enabled=false disables correction even when LLM is configured.
+	explicitOff, err := Load(nil, baseEnv(map[string]string{
+		"HEARD_LLM_BASE_URL":       "https://llm.example.com/v1",
+		"HEARD_LLM_API_KEY":        "llm-key",
+		"HEARD_LLM_MODEL":          "gpt-4o-mini",
+		"HEARD_CORRECTION_ENABLED": "false",
+	}))
+	if err != nil {
+		t.Fatalf("Load explicit-off correction: %v", err)
+	}
+	if explicitOff.CorrectionActive() {
+		t.Fatal("expected CorrectionActive false when HEARD_CORRECTION_ENABLED=false")
 	}
 
 	inherited, err := Load(nil, baseEnv(map[string]string{
@@ -269,7 +324,7 @@ func TestLoadCorrectionConfigInheritanceAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load inherited correction config: %v", err)
 	}
-	if !inherited.CorrectionEnabled ||
+	if !inherited.CorrectionActive() ||
 		inherited.CorrectionBaseURL != "https://llm.example.com/v1" ||
 		inherited.CorrectionAPIKey != "llm-key" ||
 		inherited.CorrectionModel != "gpt-4o-mini" {
@@ -288,7 +343,7 @@ func TestLoadCorrectionConfigInheritanceAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load overridden correction config: %v", err)
 	}
-	if !overridden.CorrectionEnabled ||
+	if !overridden.CorrectionActive() ||
 		overridden.CorrectionBaseURL != "https://fast.example.com/v1" ||
 		overridden.CorrectionAPIKey != "fast-key" ||
 		overridden.CorrectionModel != "gpt-4o-mini" ||
@@ -315,7 +370,7 @@ func TestLoadCorrectionConfigInheritanceAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load standalone correction config: %v", err)
 	}
-	if !standalone.CorrectionEnabled || standalone.LLMEnabled() {
+	if !standalone.CorrectionActive() || standalone.LLMEnabled() {
 		t.Fatalf("expected standalone correction without summary LLM: %+v", standalone)
 	}
 
@@ -418,7 +473,7 @@ func TestLoadCorrectionCrossOriginKeyIsolationAndURLValidation(t *testing.T) {
 	} {
 		t.Run("cross_origin_"+tc.name, func(t *testing.T) {
 			direct := Config{
-				CorrectionEnabled: true,
+				CorrectionEnabled: new(true),
 				LLMBaseURL:        "https://llm.example.com/v1",
 				LLMAPIKey:         "summary-secret",
 				LLMModel:          "gpt-4o",
@@ -479,18 +534,16 @@ func TestLoadPlaudConfigDefaultsOverridesAndValidation(t *testing.T) {
 	if defCfg.PlaudEnabled ||
 		defCfg.PlaudAPIBaseURL != DefaultPlaudAPIBaseURL ||
 		defCfg.PlaudPollInterval != DefaultPlaudPollInterval ||
-		defCfg.PlaudMaxFileBytes != DefaultPlaudMaxFileBytes ||
 		defCfg.PlaudTokenFile != filepath.Join(DefaultDataDir, "plaud-tokens.json") {
 		t.Fatalf("unexpected plaud defaults: %+v", defCfg)
 	}
 
 	cfg, err := Load([]string{"--plaud-enabled", "--plaud-poll-interval", "2m"}, baseEnv(map[string]string{
-		"HEARD_DATA_DIR":             "/var/lib/heard",
-		"HEARD_PLAUD_API_BASE":       "https://platform.plaud.cn/developer/api",
-		"HEARD_PLAUD_READ_API_BASE":  "https://mcp.plaud.cn",
-		"HEARD_PLAUD_REFRESH_URL":    "https://mcp.plaud.cn/token",
-		"HEARD_PLAUD_CLIENT_ID":      "cid-1",
-		"HEARD_PLAUD_MAX_FILE_BYTES": "1048576",
+		"HEARD_DATA_DIR":            "/var/lib/heard",
+		"HEARD_PLAUD_API_BASE":      "https://platform.plaud.cn/developer/api",
+		"HEARD_PLAUD_READ_API_BASE": "https://mcp.plaud.cn",
+		"HEARD_PLAUD_REFRESH_URL":   "https://mcp.plaud.cn/token",
+		"HEARD_PLAUD_CLIENT_ID":     "cid-1",
 	}))
 	if err != nil {
 		t.Fatalf("Load enabled plaud config: %v", err)
@@ -501,7 +554,6 @@ func TestLoadPlaudConfigDefaultsOverridesAndValidation(t *testing.T) {
 		cfg.PlaudRefreshURL != "https://mcp.plaud.cn/token" ||
 		cfg.PlaudClientID != "cid-1" ||
 		cfg.PlaudPollInterval != 2*time.Minute ||
-		cfg.PlaudMaxFileBytes != 1048576 ||
 		cfg.PlaudTokenFile != filepath.Join("/var/lib/heard", "plaud-tokens.json") {
 		t.Fatalf("unexpected enabled plaud config: %+v", cfg)
 	}
@@ -513,8 +565,6 @@ func TestLoadPlaudConfigDefaultsOverridesAndValidation(t *testing.T) {
 	}{
 		{name: "invalid bool", env: map[string]string{"HEARD_PLAUD_ENABLED": "nope"}},
 		{name: "invalid poll interval", env: map[string]string{"HEARD_PLAUD_POLL_INTERVAL": "0s"}},
-		{name: "exceeds 512 MiB cap", env: map[string]string{"HEARD_PLAUD_MAX_FILE_BYTES": "536870913"}},
-		{name: "negative max file bytes", env: map[string]string{"HEARD_PLAUD_MAX_FILE_BYTES": "-1"}},
 		{name: "invalid api base", env: map[string]string{"HEARD_PLAUD_ENABLED": "true", "HEARD_PLAUD_API_BASE": "ftp://plaud.ai"}},
 		{name: "invalid read api base", env: map[string]string{"HEARD_PLAUD_ENABLED": "true", "HEARD_PLAUD_READ_API_BASE": "not-a-url"}},
 		{name: "api base with query", env: map[string]string{"HEARD_PLAUD_ENABLED": "true", "HEARD_PLAUD_API_BASE": "https://platform.plaud.ai/developer/api?access_token=SECRET_Q"}, forbidStr: "SECRET_Q"},
@@ -556,8 +606,7 @@ func TestLoadAnkerLarkConfigDefaultsPrecedenceAndValidation(t *testing.T) {
 		defCfg.AnkerLarkOwnerIDs != DefaultAnkerLarkOwnerIDs ||
 		defCfg.AnkerLarkFilterMode != DefaultAnkerLarkFilterMode ||
 		defCfg.AnkerLarkPollInterval != DefaultAnkerLarkPollInterval ||
-		defCfg.AnkerLarkCommandTimeout != DefaultAnkerLarkCommandTimeout ||
-		defCfg.AnkerLarkMaxFileBytes != DefaultAnkerLarkMaxFileBytes {
+		defCfg.AnkerLarkCommandTimeout != DefaultAnkerLarkCommandTimeout {
 		t.Fatalf("unexpected default AnkerLark config: %+v", defCfg)
 	}
 
@@ -569,7 +618,6 @@ func TestLoadAnkerLarkConfigDefaultsPrecedenceAndValidation(t *testing.T) {
 		"HEARD_ANKER_LARK_FILTER_MODE":     "AUDIO_ONLY",
 		"HEARD_ANKER_LARK_POLL_INTERVAL":   "2m",
 		"HEARD_ANKER_LARK_COMMAND_TIMEOUT": "45s",
-		"HEARD_ANKER_LARK_MAX_FILE_BYTES":  "104857600",
 	}))
 	if err != nil {
 		t.Fatalf("Load AnkerLark from env: %v", err)
@@ -580,8 +628,7 @@ func TestLoadAnkerLarkConfigDefaultsPrecedenceAndValidation(t *testing.T) {
 		envCfg.AnkerLarkOwnerIDs != "ou_1,ou_2" ||
 		envCfg.AnkerLarkFilterMode != "audio_only" ||
 		envCfg.AnkerLarkPollInterval != 2*time.Minute ||
-		envCfg.AnkerLarkCommandTimeout != 45*time.Second ||
-		envCfg.AnkerLarkMaxFileBytes != 104857600 {
+		envCfg.AnkerLarkCommandTimeout != 45*time.Second {
 		t.Fatalf("unexpected env AnkerLark config: %+v", envCfg)
 	}
 
@@ -593,7 +640,6 @@ func TestLoadAnkerLarkConfigDefaultsPrecedenceAndValidation(t *testing.T) {
 		"--anker-lark-filter-mode", "all",
 		"--anker-lark-poll-interval", "10m",
 		"--anker-lark-command-timeout", "15s",
-		"--anker-lark-max-file-bytes", "67108864",
 	}, baseEnv(map[string]string{
 		"HEARD_ANKER_LARK_ENABLED": "true",
 		"HEARD_ANKER_LARK_BIN":     "/opt/bin/lark-cli",
@@ -607,8 +653,7 @@ func TestLoadAnkerLarkConfigDefaultsPrecedenceAndValidation(t *testing.T) {
 		flagCfg.AnkerLarkOwnerIDs != "me" ||
 		flagCfg.AnkerLarkFilterMode != "all" ||
 		flagCfg.AnkerLarkPollInterval != 10*time.Minute ||
-		flagCfg.AnkerLarkCommandTimeout != 15*time.Second ||
-		flagCfg.AnkerLarkMaxFileBytes != 67108864 {
+		flagCfg.AnkerLarkCommandTimeout != 15*time.Second {
 		t.Fatalf("flags did not override env: %+v", flagCfg)
 	}
 
@@ -623,9 +668,6 @@ func TestLoadAnkerLarkConfigDefaultsPrecedenceAndValidation(t *testing.T) {
 		{name: "zero poll interval", env: map[string]string{"HEARD_ANKER_LARK_POLL_INTERVAL": "0s"}},
 		{name: "negative command timeout", env: map[string]string{"HEARD_ANKER_LARK_COMMAND_TIMEOUT": "-5s"}},
 		{name: "invalid command timeout syntax", env: map[string]string{"HEARD_ANKER_LARK_COMMAND_TIMEOUT": "nope"}},
-		{name: "invalid max file bytes syntax", env: map[string]string{"HEARD_ANKER_LARK_MAX_FILE_BYTES": "big"}},
-		{name: "zero max file bytes", env: map[string]string{"HEARD_ANKER_LARK_MAX_FILE_BYTES": "0"}},
-		{name: "oversized max file bytes", env: map[string]string{"HEARD_ANKER_LARK_MAX_FILE_BYTES": "536870913"}},
 		{name: "empty bin flag", args: []string{"--anker-lark-bin", "   "}},
 		{name: "empty owner ids flag", args: []string{"--anker-lark-owner-ids", "   "}},
 	} {
@@ -634,5 +676,203 @@ func TestLoadAnkerLarkConfigDefaultsPrecedenceAndValidation(t *testing.T) {
 				t.Fatalf("expected validation error for %s", tc.name)
 			}
 		})
+	}
+}
+
+func TestZeroChoiceLinkageRules(t *testing.T) {
+	baseEnv := func(overrides map[string]string) func(string) string {
+		return func(k string) string {
+			if v, ok := overrides[k]; ok {
+				return v
+			}
+			if k == "HEARD_AUTH_TOKEN" {
+				return "secret"
+			}
+			return ""
+		}
+	}
+
+	// 1. Top-level local_infer takes priority over cloud ASR without requiring asr.provider.
+	liCfg, err := Load(nil, baseEnv(map[string]string{
+		"HEARD_LOCAL_INFER_URL":     "http://100.64.0.10:8090/v1/",
+		"HEARD_LOCAL_INFER_API_KEY": "mac-secret",
+	}))
+	if err != nil {
+		t.Fatalf("Load local_infer: %v", err)
+	}
+	if liCfg.EffectiveASRProvider() != "local_infer" || !liCfg.PipelineEnabled() || liCfg.NormalizedLocalInferURL() != "http://100.64.0.10:8090" {
+		t.Fatalf("unexpected local_infer cfg: %+v", liCfg)
+	}
+
+	// 2. Cloud ASR auto-infers deepgram vs openai_compat without asr.provider.
+	dgCfg, err := Load(nil, baseEnv(map[string]string{
+		"HEARD_ASR_BASE_URL": "https://api.deepgram.com",
+		"HEARD_ASR_API_KEY":  "dg-key",
+		"HEARD_ASR_MODEL":    "nova-3",
+	}))
+	if err != nil {
+		t.Fatalf("Load inferred deepgram: %v", err)
+	}
+	if dgCfg.EffectiveASRProvider() != "deepgram" {
+		t.Fatalf("EffectiveASRProvider = %q, want deepgram", dgCfg.EffectiveASRProvider())
+	}
+
+	oaCfg, err := Load(nil, baseEnv(map[string]string{
+		"HEARD_ASR_BASE_URL":        "https://api.openai.com/v1",
+		"HEARD_ASR_API_KEY":         "oa-key",
+		"HEARD_ASR_MODEL":           "gpt-4o-transcribe-diarize",
+		"HEARD_ASR_RESPONSE_FORMAT": "diarized_json",
+		"HEARD_ASR_TIMEOUT":         "10m",
+	}))
+	if err != nil {
+		t.Fatalf("Load inferred openai_compat: %v", err)
+	}
+	if oaCfg.EffectiveASRProvider() != "openai_compat" || oaCfg.ASRResponseFormat != "diarized_json" || oaCfg.ASRTimeout != 10*time.Minute {
+		t.Fatalf("unexpected inferred openai_compat: %+v", oaCfg)
+	}
+
+	// 3. Embedding inherits llm.base_url and llm.api_key when only embedding.model is set.
+	embInherit, err := Load(nil, baseEnv(map[string]string{
+		"HEARD_LLM_BASE_URL":    "https://api.openai.com/v1",
+		"HEARD_LLM_API_KEY":     "sk-shared",
+		"HEARD_LLM_MODEL":       "gpt-4o-mini",
+		"HEARD_EMBEDDING_MODEL": "text-embedding-3-small",
+	}))
+	if err != nil {
+		t.Fatalf("Load embedding inherit: %v", err)
+	}
+	if !embInherit.EmbeddingEnabled() || embInherit.EmbeddingBaseURL != "https://api.openai.com/v1" || embInherit.EmbeddingAPIKey != "sk-shared" {
+		t.Fatalf("embedding did not inherit llm credentials: %+v", embInherit)
+	}
+
+	// Cross-origin embedding base_url must NOT inherit llm.api_key.
+	if _, err := Load(nil, baseEnv(map[string]string{
+		"HEARD_LLM_BASE_URL":       "https://api.openai.com/v1",
+		"HEARD_LLM_API_KEY":        "sk-shared",
+		"HEARD_LLM_MODEL":          "gpt-4o-mini",
+		"HEARD_EMBEDDING_BASE_URL": "https://other.example.com/v1",
+		"HEARD_EMBEDDING_MODEL":    "text-embedding-3-small",
+	})); err == nil {
+		t.Fatal("expected error for cross-origin embedding URL without explicit API key")
+	}
+
+	// 4. Timezone precedence: HEARD_TIMEZONE > TZ, invalid timezone rejected.
+	tzCfg, err := Load(nil, baseEnv(map[string]string{
+		"TZ":             "America/New_York",
+		"HEARD_TIMEZONE": "Asia/Shanghai",
+	}))
+	if err != nil {
+		t.Fatalf("Load timezone: %v", err)
+	}
+	if tzCfg.Timezone != "Asia/Shanghai" {
+		t.Fatalf("Timezone = %q, want Asia/Shanghai", tzCfg.Timezone)
+	}
+	if _, err := tzCfg.Location(); err != nil {
+		t.Fatalf("Location(): %v", err)
+	}
+	if _, err := Load(nil, baseEnv(map[string]string{"HEARD_TIMEZONE": "Invalid/Zone_999"})); err == nil {
+		t.Fatal("expected invalid timezone error")
+	}
+}
+
+func TestEnsureLoopbackAuthTokenConcurrentAndSymlinkSafe(t *testing.T) {
+	dataDir := t.TempDir()
+	const workers = 16
+	start := make(chan struct{})
+	tokens := make([]string, workers)
+	created := make([]bool, workers)
+	errs := make([]error, workers)
+
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Go(func() {
+			<-start
+			tok, _, wasCreated, err := EnsureLoopbackAuthToken(dataDir)
+			tokens[i] = tok
+			created[i] = wasCreated
+			errs[i] = err
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	createdCount := 0
+	for i := range workers {
+		if errs[i] != nil {
+			t.Fatalf("worker %d failed: %v", i, errs[i])
+		}
+		if tokens[i] == "" || tokens[i] != tokens[0] {
+			t.Fatalf("worker %d token mismatch: got %q, want %q", i, tokens[i], tokens[0])
+		}
+		if created[i] {
+			createdCount++
+		}
+	}
+	if createdCount != 1 {
+		t.Fatalf("createdCount = %d, want exactly 1", createdCount)
+	}
+
+	tokenPath := filepath.Join(dataDir, "auth_token")
+	if runtime.GOOS != "windows" {
+		fi, err := os.Lstat(tokenPath)
+		if err != nil {
+			t.Fatalf("Lstat auth_token: %v", err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("auth_token perm = %04o, want 0600", fi.Mode().Perm())
+		}
+
+		// Wide permissions on existing token file are tightened back to 0600.
+		if err := os.Chmod(tokenPath, 0o644); err != nil {
+			t.Fatalf("chmod 0644: %v", err)
+		}
+		tokAgain, _, createdAgain, err := EnsureLoopbackAuthToken(dataDir)
+		if err != nil || createdAgain || tokAgain != tokens[0] {
+			t.Fatalf("re-read after chmod: tok=%q created=%v err=%v", tokAgain, createdAgain, err)
+		}
+		fi2, err := os.Lstat(tokenPath)
+		if err != nil || fi2.Mode().Perm() != 0o600 {
+			t.Fatalf("expected tightened perm 0600, got %04o err=%v", fi2.Mode().Perm(), err)
+		}
+
+		// Symlink at <data-dir>/auth_token must be rejected without following.
+		symDir := t.TempDir()
+		target := filepath.Join(t.TempDir(), "secret-target")
+		if err := os.WriteFile(target, []byte("do-not-read-or-overwrite\n"), 0o600); err != nil {
+			t.Fatalf("write symlink target: %v", err)
+		}
+		if err := os.Symlink(target, filepath.Join(symDir, "auth_token")); err != nil {
+			t.Fatalf("os.Symlink: %v", err)
+		}
+		if _, _, _, err := EnsureLoopbackAuthToken(symDir); err == nil {
+			t.Fatal("expected EnsureLoopbackAuthToken to reject symlink auth_token")
+		}
+		rawTarget, err := os.ReadFile(target)
+		if err != nil || string(rawTarget) != "do-not-read-or-overwrite\n" {
+			t.Fatalf("symlink target modified or unreadable: %q err=%v", string(rawTarget), err)
+		}
+	}
+}
+
+func TestEnsureLoopbackAuthTokenPublishErrorFailsWithoutFallback(t *testing.T) {
+	dataDir := t.TempDir()
+	origPublish := publishTokenFileFn
+	sentinel := errors.New("simulated publish failure")
+	publishTokenFileFn = func(tmpPath, tokenPath string) error {
+		return sentinel
+	}
+	t.Cleanup(func() {
+		publishTokenFileFn = origPublish
+	})
+
+	if _, _, _, err := EnsureLoopbackAuthToken(dataDir); !errors.Is(err, sentinel) {
+		t.Fatalf("EnsureLoopbackAuthToken err = %v, want %v", err, sentinel)
+	}
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected clean dataDir after publish failure, found %d entries", len(entries))
 	}
 }

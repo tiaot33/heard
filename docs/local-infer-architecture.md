@@ -1,7 +1,7 @@
 # 服务端自闭环声纹识别与可选本地推理端（`apps/local-infer`）架构设计
 
 > **核心定位与落地现状**：
-> * **跨场声纹识别归属 `apps/server` 自闭环（已落地，默认关闭 `voiceprint.enabled = false`）**：轻量的声纹向量提取、多原型底库存储、余弦匹配、规范本人（`is_self = 1`）单双轨统一归口、跨设备 `[我]` 冷启动、LLM 交叉印证、历史追认、离线 Web 管理台声纹治理、`apps/server/tools/onnx-helper`（含 `vad` / `embed` / `serve` 与离线标定脚本 `calibrate.py`）及 glibc 镜像 `apps/server/Dockerfile.onnx` 均已在 `apps/server` 完成实现（Go 主进程保持 `CGO_ENABLED=0` 零 CGO）。**即使完全不部署 `apps/local-infer`，单靠 `apps/server` + 云端 ASR 也能实现全功能 7×24 自闭环**（含录音豆单轨跨场认出 `[我]` 与常联系人物）。详细组件架构见 [`apps/server/docs/architecture.md`](../apps/server/docs/architecture.md)。
+> * **跨场声纹识别归属 `apps/server` 自闭环（已落地，`voiceprint.mode: "auto"` 按环境自动开启）**：轻量的声纹向量提取、多原型底库存储、余弦匹配、规范本人（`is_self = 1`）单双轨统一归口、跨设备 `[我]` 冷启动、LLM 交叉印证、历史追认、离线 Web 管理台声纹治理、`apps/server/tools/onnx-helper`（含 `vad` / `embed` / `serve` 与离线标定脚本 `calibrate.py`）及 glibc 镜像 `apps/server/Dockerfile.onnx` 均已在 `apps/server` 完成实现（Go 主进程保持 `CGO_ENABLED=0` 零 CGO）。**即使完全不部署 `apps/local-infer`，单靠 `apps/server` + 云端 ASR 也能实现全功能 7×24 自闭环**（含录音豆单轨跨场认出 `[我]` 与常联系人物）。详细组件架构见 [`apps/server/docs/architecture.md`](../apps/server/docs/architecture.md)。
 > * **可选 `apps/local-infer` 专注重算力替代云端 ASR（已落地，Rust + `transcribe.cpp` `v0.6.0`）**：作为完全可选、被动监听 HTTP 端口的本地重算力推理节点，采用单一固定的 `Silero VAD v6.2 F32` + `Qwen3-ASR 1.7B Q8_0` + `Nemotron 3 Diarization BF16` GGUF 栈承接 **本地 ASR + 场内说话人分离（统一输出带时间戳的文字与匿名 `spk_0 / spk_1`）**，由 `apps/server` 通过标准 OpenAI 兼容转写协议（`diarized_json` / `verbose_json`）零代码主动调用，不碰数据库、不维护声纹底库。详细组件架构与使用请见 [`apps/local-infer/docs/architecture.md`](../apps/local-infer/docs/architecture.md) 与 [`apps/local-infer/docs/usage.md`](../apps/local-infer/docs/usage.md)。
 
 ---
@@ -240,7 +240,7 @@ CREATE INDEX IF NOT EXISTS idx_speaker_embeddings_unmatched
 
 因服务端保持纯启停进程（无服务端查询/运维 CLI），声纹的日常审阅、底库治理与换模型回填全部收口在静态配置 + HTTP API + 内嵌 Web 管理台（[index.html](../apps/server/internal/web/static/index.html) / [app.js](../apps/server/internal/web/static/app.js)）：
 
-* **静态配置（`config.yaml`）**：新增 `voiceprint` 配置段（`enabled`、`mode: disabled|cli|http`、`bin` / `endpoint`、`model_id`、`model_path`、`vad_model_path`、`high_threshold`、`low_threshold`、`margin`、`auto_bind_self`、`max_samples_per_speaker`）。
+* **静态配置（`config.yaml`）**：统一本地 `onnx`（`bin`、`vad_model`、`speaker_model`，留空自动探测 `/opt/heard-onnx-helper` 与 `/models`）与 `voiceprint` 配置段（`mode: auto|cli|http|disabled`、`endpoint`、`model_id`、`high_threshold`、`low_threshold`、`margin`、`auto_bind_self`、`max_samples_per_speaker`）。
 * **Web 管理台 5 处改造（衔接现有 6 个 Tab，不破坏纯离线极薄原则）**：
   1. **会话详情 → 说话人分布（`#detail-speakers`）**：
      * 展示识别来源与置信度徽章（`物理双轨` / `声纹自动 0.84` / `LLM 推断` / `人工确认`）；
@@ -287,29 +287,25 @@ flowchart LR
 **关键设计点**：
 * **利用 `response_format` 自动省算力**：对照 [openai_asr.go](../apps/server/internal/provider/openai_asr.go#L231-L238)，`apps/server` 处理电脑双轨左轨（`[我]`，`Diarize: false`）时会发 `response_format=verbose_json`，处理单轨或双轨右轨（`Diarize: true`）且模型名含 `diarize` 时才会发 `response_format=diarized_json`。`apps/local-infer` 据此按需跳过 Diarizer，避免无意义的重复计算。
 * **Nemotron 10ms 轮次对齐重转写（免外挂词级对齐器）**：单人分段直接赋予对应说话人；仅当某条初遍 ASR 分段内出现 `>= 2` 位不同说话人时，按 Nemotron 10ms 切换中点直接切分 16 kHz PCM 重跑 `Qwen3-ASR`（跳过二次 Silero VAD 以保留 `0.4s` 级短插话，若任一子片失败则保守回退整段初稿不丢字）。
-* **严格有界并发与空闲零负担**：默认 `max_concurrency = 1` + `max_queue_size = 1`（前置吸收双轨左右声道并发，第 3 路请求在上传落盘前直接返回 `503 Service Unavailable` + `Retry-After: 5`）；推理运行在按需拉起的同二进制 `--internal-worker` 子进程中，闲置满 3 分钟自动退出子进程，使待机内存回落至 `~8 MB` RSS。
+* **严格有界并发与空闲零负担**：固定单槽 GPU 串行 + 默认 `max_queue_size = 1`（前置总准入 `1 + max_queue_size`，吸收双轨左右声道并发，第 3 路请求在上传落盘前直接返回 `503 Service Unavailable` + `Retry-After: 5`）；推理运行在按需拉起的同二进制 `--internal-worker` 子进程中，闲置满 3 分钟自动退出子进程，使待机内存回落至 `~8 MB` RSS。
 * **零留存隐私边界**：上传音频仅落在带实例文件锁的隔离临时目录，解码完成后或异常中断后立即清理，推理节点本地不持久化任何原始音频与逐字稿。
 
-### 4.2 与 `apps/server` 的接口契约（零代码复用 `openai_compat`）
+### 4.2 与 `apps/server` 的接口契约（顶层 `local_infer:` 一键接入）
 
-`apps/local-infer` 直接实现 [openai_asr.go](../apps/server/internal/provider/openai_asr.go) 消费的 OpenAI 兼容协议，使 `apps/server` **无需改动任何 Go 业务代码**即可通过 `config.yaml` 接入：
+`apps/local-infer` 直接实现 [openai_asr.go](../apps/server/internal/provider/openai_asr.go) 消费的 OpenAI 兼容协议；同机部署时 `apps/server` 自动安全探测 `http://127.0.0.1:8090/healthz` 接入，跨机部署只需配置顶层 `local_infer:` 块：
 
 ```yaml
-# apps/server/config.yaml 接入示例
-asr:
-  provider: "openai_compat"
-  base_url: "http://100.x.y.z:8090/v1" # 局域网或 Tailscale/WireGuard 内网地址
+# apps/server/config.yaml 跨机接入示例
+local_infer:
+  url: "http://100.x.y.z:8090" # 局域网或 Tailscale/WireGuard 内网地址（无需手拼 /v1）
   api_key: "replace-with-local-infer-secret"
-  # 命名约定：必须包含 "diarize"（触发 diarized_json），且不能以 "gpt-4o-transcribe-diarize" 开头
-  # （以保留 apps/server 自动透传个人热词 prompt，最多 800 字符）
-  model: "local-asr-diarize"
-  language: "zh"
 ```
 
 #### 1) 健康探测：`GET /healthz`
-* 无需触发推理，返回 `200 OK` 及节点运行摘要（便于人工排障或监控探测）：
+* 无需触发推理，返回 `200 OK` 及节点运行摘要（含固定服务身份标识 `"service": "heard-local-infer"`，便于 `apps/server` 安全探测与运维监控）：
   ```json
   {
+    "service": "heard-local-infer",
     "status": "ok",
     "device": "metal",
     "asr_backend": "transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf",
@@ -318,8 +314,8 @@ asr:
     "models_loaded": false,
     "active_jobs": 0,
     "queued_jobs": 0,
-    "max_concurrency": 1,
-    "max_queue_size": 1
+    "max_queue_size": 1,
+    "voiceprint_model_id": "wespeaker-cnceleb-resnet34-lm-v1"
   }
   ```
 

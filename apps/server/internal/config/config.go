@@ -2,14 +2,19 @@ package config
 
 import (
 	"cmp"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +25,8 @@ const (
 	DefaultDataDir                   = "./data"
 	DefaultInboxPollInterval         = 2 * time.Second
 	DefaultMaxUploadBytes            = int64(512 << 20)
+	DefaultLocalInferLoopbackURL     = "http://127.0.0.1:8090"
+	DefaultLocalInferModel           = "heard-local-infer"
 	DefaultASRLanguage               = "zh"
 	DefaultPipelineWorkers           = 1
 	DefaultPipelineLeaseTTL          = 5 * time.Minute
@@ -38,43 +45,65 @@ const (
 	DefaultShortEpisodeMaxDuration   = 60 * time.Second
 	DefaultPlaudAPIBaseURL           = "https://platform.plaud.ai/developer/api"
 	DefaultPlaudPollInterval         = 5 * time.Minute
-	DefaultPlaudMaxFileBytes         = int64(512 << 20)
 	DefaultAnkerLarkBin              = "lark-cli"
 	DefaultAnkerLarkOwnerIDs         = "me"
 	DefaultAnkerLarkFilterMode       = "anker"
 	DefaultAnkerLarkPollInterval     = 5 * time.Minute
-	DefaultAnkerLarkCommandTimeout      = 30 * time.Second
-	DefaultAnkerLarkMaxFileBytes        = int64(512 << 20)
-	MaxAnkerLarkFileBytes               = int64(512 << 20)
-	DefaultVoiceprintMode               = "disabled"
-	DefaultVoiceprintHighThreshold      = 0.72
-	DefaultVoiceprintLowThreshold       = 0.55
-	DefaultVoiceprintMargin             = 0.08
-	DefaultVoiceprintAutoBindSelf       = true
-	DefaultVoiceprintMaxSamplesPerSpk   = 20
-	DefaultVoiceprintTimeout            = 2 * time.Minute
+	DefaultAnkerLarkCommandTimeout   = 30 * time.Second
+	DefaultVoiceprintMode            = "auto"
+	DefaultVoiceprintHighThreshold   = 0.72
+	DefaultVoiceprintLowThreshold    = 0.55
+	DefaultVoiceprintMargin          = 0.08
+	DefaultVoiceprintAutoBindSelf    = true
+	DefaultVoiceprintMaxSamplesPerSpk = 20
+	DefaultVoiceprintTimeout         = 2 * time.Minute
 )
+
+var (
+	defaultONNXBinCandidates = []string{
+		"/opt/heard-onnx-helper/bin/heard-onnx-helper",
+		"/usr/local/bin/heard-onnx-helper",
+	}
+	defaultSpeakerModelNames = []string{
+		"cnceleb_resnet34_LM.onnx",
+		"wespeaker.onnx",
+		"speaker.onnx",
+		"campplus.onnx",
+	}
+)
+
+type ResolvedONNX struct {
+	Bin          string
+	VADModel     string
+	SpeakerModel string
+}
 
 type Config struct {
 	ListenAddr        string
 	DataDir           string
+	Timezone          string
 	InboxDir          string
 	InboxPollInterval time.Duration
 	AuthToken         string
 	MaxUploadBytes    int64
+
+	LocalInferURL    string
+	LocalInferAPIKey string
 
 	ASRProvider               string
 	ASRBaseURL                string
 	ASRAPIKey                 string
 	ASRModel                  string
 	ASRLanguage               string
+	ASRResponseFormat         string
+	ASRTimeout                time.Duration
 	EmbeddingBaseURL          string
 	EmbeddingAPIKey           string
 	EmbeddingModel            string
 	LLMBaseURL                string
 	LLMAPIKey                 string
 	LLMModel                  string
-	CorrectionEnabled         bool
+	CorrectionEnabled         *bool
 	CorrectionBaseURL         string
 	CorrectionAPIKey          string
 	CorrectionModel           string
@@ -85,10 +114,12 @@ type Config struct {
 	FFmpegBin                 string
 	ShortEpisodeMaxDuration   time.Duration
 
+	ONNXBin          string
+	ONNXVADModel     string
+	ONNXSpeakerModel string
+
 	VADMode               string
 	VADMinDuration        time.Duration
-	VADSileroBin          string
-	VADSileroModel        string
 	VADSileroThreshold    float64
 	VADMinGap             time.Duration
 	VADMaxEpisodeDuration time.Duration
@@ -103,7 +134,6 @@ type Config struct {
 	PlaudTokenFile          string
 	PlaudClientID           string
 	PlaudPollInterval       time.Duration
-	PlaudMaxFileBytes       int64
 	AnkerLarkEnabled        bool
 	AnkerLarkBin            string
 	AnkerLarkProfile        string
@@ -111,15 +141,10 @@ type Config struct {
 	AnkerLarkFilterMode     string
 	AnkerLarkPollInterval   time.Duration
 	AnkerLarkCommandTimeout time.Duration
-	AnkerLarkMaxFileBytes   int64
 
-	VoiceprintEnabled              bool
 	VoiceprintMode                 string
-	VoiceprintBin                  string
 	VoiceprintEndpoint             string
 	VoiceprintModelID              string
-	VoiceprintModelPath            string
-	VoiceprintVADModelPath         string
 	VoiceprintHighThreshold        float64
 	VoiceprintLowThreshold         float64
 	VoiceprintMargin               float64
@@ -144,8 +169,73 @@ func (c Config) DefaultPlaudTokenFile() string {
 	return filepath.Join(c.DataDir, "plaud-tokens.json")
 }
 
-func (c Config) PipelineEnabled() bool {
+func (c Config) LoopbackAuthTokenFile() string {
+	return filepath.Join(c.DataDir, "auth_token")
+}
+
+func (c Config) Location() (*time.Location, error) {
+	return LoadTimezone(c.Timezone)
+}
+
+func (c Config) ResolvedTimezone() string {
+	if tz := strings.TrimSpace(c.Timezone); tz != "" {
+		return tz
+	}
+	return time.Local.String()
+}
+
+func (c Config) LocalInferConfigured() bool {
+	return strings.TrimSpace(c.LocalInferURL) != ""
+}
+
+func (c Config) NormalizedLocalInferURL() string {
+	return NormalizeLocalInferRootURL(c.LocalInferURL)
+}
+
+func (c Config) hasCloudASRFields() bool {
+	return strings.TrimSpace(c.ASRBaseURL) != "" ||
+		strings.TrimSpace(c.ASRAPIKey) != "" ||
+		strings.TrimSpace(c.ASRModel) != ""
+}
+
+// ShouldAutoDiscoverLocalInfer returns true when neither local_infer.url nor cloud ASR
+// settings are configured and asr.provider was not explicitly disabled.
+func (c Config) ShouldAutoDiscoverLocalInfer() bool {
 	p := strings.ToLower(strings.TrimSpace(c.ASRProvider))
+	if p == "disabled" || p == "openai_compat" || p == "deepgram" {
+		return false
+	}
+	if c.LocalInferConfigured() {
+		return false
+	}
+	return !c.hasCloudASRFields()
+}
+
+// EffectiveASRProvider resolves the active ASR backend from explicit override,
+// top-level local_infer, or inferred cloud ASR credentials.
+func (c Config) EffectiveASRProvider() string {
+	p := strings.ToLower(strings.TrimSpace(c.ASRProvider))
+	switch p {
+	case "disabled", "openai_compat", "deepgram", "local_infer":
+		return p
+	case "":
+		if c.LocalInferConfigured() {
+			return "local_infer"
+		}
+		if c.hasCloudASRFields() {
+			if strings.Contains(strings.ToLower(c.ASRBaseURL), "deepgram") {
+				return "deepgram"
+			}
+			return "openai_compat"
+		}
+		return ""
+	default:
+		return p
+	}
+}
+
+func (c Config) PipelineEnabled() bool {
+	p := c.EffectiveASRProvider()
 	return p != "" && p != "disabled"
 }
 
@@ -159,10 +249,44 @@ func (c Config) EmbeddingEnabled() bool {
 		strings.TrimSpace(c.EmbeddingModel) != ""
 }
 
+func (c Config) EffectiveEmbeddingBaseURL() string {
+	if !c.EmbeddingEnabled() {
+		return ""
+	}
+	return cmp.Or(strings.TrimSpace(c.EmbeddingBaseURL), strings.TrimSpace(c.LLMBaseURL))
+}
+
+func (c Config) EffectiveEmbeddingAPIKey() string {
+	if !c.EmbeddingEnabled() {
+		return ""
+	}
+	if key := strings.TrimSpace(c.EmbeddingAPIKey); key != "" {
+		return key
+	}
+	embURL := strings.TrimSpace(c.EmbeddingBaseURL)
+	if embURL == "" || sameURLOrigin(embURL, c.LLMBaseURL) {
+		return strings.TrimSpace(c.LLMAPIKey)
+	}
+	return ""
+}
+
 func (c Config) LLMEnabled() bool {
 	return strings.TrimSpace(c.LLMBaseURL) != "" ||
 		strings.TrimSpace(c.LLMAPIKey) != "" ||
 		strings.TrimSpace(c.LLMModel) != ""
+}
+
+func (c Config) hasExplicitCorrectionFields() bool {
+	return strings.TrimSpace(c.CorrectionBaseURL) != "" ||
+		strings.TrimSpace(c.CorrectionAPIKey) != "" ||
+		strings.TrimSpace(c.CorrectionModel) != ""
+}
+
+func (c Config) CorrectionActive() bool {
+	if c.CorrectionEnabled != nil {
+		return *c.CorrectionEnabled
+	}
+	return c.LLMEnabled() || c.hasExplicitCorrectionFields()
 }
 
 func (c Config) EffectiveCorrectionBaseURL() string {
@@ -184,6 +308,331 @@ func (c Config) EffectiveCorrectionModel() string {
 	return cmp.Or(strings.TrimSpace(c.CorrectionModel), strings.TrimSpace(c.LLMModel))
 }
 
+// ResolveONNX resolves explicit onnx.* settings or probes conventional installation paths
+// (such as Dockerfile.onnx's /opt/heard-onnx-helper and /models or <data-dir>/models).
+func (c Config) ResolveONNX() ResolvedONNX {
+	return resolveONNXWithProbes(c, defaultONNXBinCandidates, []string{"/models", filepath.Join(c.DataDir, "models")}, exec.LookPath)
+}
+
+func resolveONNXWithProbes(
+	c Config,
+	binCandidates []string,
+	modelDirs []string,
+	lookPath func(string) (string, error),
+) ResolvedONNX {
+	out := ResolvedONNX{
+		Bin:          strings.TrimSpace(c.ONNXBin),
+		VADModel:     strings.TrimSpace(c.ONNXVADModel),
+		SpeakerModel: strings.TrimSpace(c.ONNXSpeakerModel),
+	}
+
+	if out.Bin == "" {
+		for _, cand := range binCandidates {
+			if isRegularExecutableOrFile(cand) {
+				out.Bin = cand
+				break
+			}
+		}
+		if out.Bin == "" && lookPath != nil {
+			if found, err := lookPath("heard-onnx-helper"); err == nil && strings.TrimSpace(found) != "" {
+				out.Bin = found
+			}
+		}
+	}
+
+	if out.VADModel == "" {
+		for _, dir := range modelDirs {
+			if strings.TrimSpace(dir) == "" {
+				continue
+			}
+			cand := filepath.Join(dir, "silero_vad.onnx")
+			if isNonEmptyRegularFile(cand) {
+				out.VADModel = cand
+				break
+			}
+		}
+	}
+
+	if out.SpeakerModel == "" {
+		for _, dir := range modelDirs {
+			if strings.TrimSpace(dir) == "" {
+				continue
+			}
+			for _, name := range defaultSpeakerModelNames {
+				cand := filepath.Join(dir, name)
+				if isNonEmptyRegularFile(cand) {
+					out.SpeakerModel = cand
+					break
+				}
+			}
+			if out.SpeakerModel != "" {
+				break
+			}
+			if found := findFallbackSpeakerONNX(dir); found != "" {
+				out.SpeakerModel = found
+				break
+			}
+		}
+	}
+
+	return out
+}
+
+func isRegularExecutableOrFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+func isNonEmptyRegularFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir() && info.Size() > 0
+}
+
+func findFallbackSpeakerONNX(dir string) string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		lower := strings.ToLower(name)
+		if !strings.HasSuffix(lower, ".onnx") || strings.Contains(lower, "silero") || strings.Contains(lower, "vad") {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		cand := filepath.Join(dir, name)
+		if isNonEmptyRegularFile(cand) {
+			return cand
+		}
+	}
+	return ""
+}
+
+// EffectiveVoiceprintMode determines the active voiceprint mode from explicit config or local ONNX paths.
+func (c Config) EffectiveVoiceprintMode(onnx ResolvedONNX) string {
+	mode := strings.ToLower(strings.TrimSpace(c.VoiceprintMode))
+	switch mode {
+	case "disabled":
+		return "disabled"
+	case "cli":
+		return "cli"
+	case "http":
+		return "http"
+	case "", "auto":
+		if strings.TrimSpace(c.VoiceprintEndpoint) != "" {
+			return "http"
+		}
+		if onnx.Bin != "" && onnx.SpeakerModel != "" {
+			return "cli"
+		}
+		return "disabled"
+	default:
+		return mode
+	}
+}
+
+func DeriveVoiceprintModelID(explicitModelID, remoteModelID, speakerModelPath string) string {
+	if id := strings.TrimSpace(explicitModelID); id != "" {
+		return id
+	}
+	if id := strings.TrimSpace(remoteModelID); id != "" {
+		return id
+	}
+	p := strings.TrimSpace(speakerModelPath)
+	if p == "" {
+		return ""
+	}
+	base := filepath.Base(p)
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	return strings.TrimSpace(stem)
+}
+
+func NormalizeLocalInferRootURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	if lower := strings.ToLower(trimmed); strings.HasSuffix(lower, "/v1") {
+		trimmed = strings.TrimRight(trimmed[:len(trimmed)-3], "/")
+	}
+	return trimmed
+}
+
+func IsLoopbackListenAddr(addr string) bool {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+const maxAuthTokenFileBytes = 4096
+
+func readVerifiedTokenFile(tokenPath string) (string, error) {
+	f, err := openTokenFileNoFollow(tokenPath, os.O_RDONLY, 0)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("stat auth token file %q: %w", tokenPath, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("auth token path %q must be a regular file", tokenPath)
+	}
+	if err := enforceTokenFileMode(f, fi); err != nil {
+		return "", fmt.Errorf("enforce 0600 permissions on auth token file %q: %w", tokenPath, err)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxAuthTokenFileBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read auth token file %q: %w", tokenPath, err)
+	}
+	if len(raw) > maxAuthTokenFileBytes {
+		return "", fmt.Errorf("auth token file %q exceeds %d bytes", tokenPath, maxAuthTokenFileBytes)
+	}
+	token := strings.TrimSpace(string(raw))
+	if token == "" {
+		return "", fmt.Errorf("auth token file %q is empty", tokenPath)
+	}
+	return token, nil
+}
+
+func createTempTokenFile(dataDir string) (*os.File, error) {
+	var suffix [12]byte
+	for range 16 {
+		if _, err := rand.Read(suffix[:]); err != nil {
+			return nil, fmt.Errorf("generate temp auth token filename: %w", err)
+		}
+		tmpPath := filepath.Join(dataDir, ".auth_token-"+hex.EncodeToString(suffix[:]))
+		f, err := openTokenFileNoFollow(tmpPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+		if err == nil {
+			return f, nil
+		}
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		return nil, err
+	}
+	return nil, errors.New("could not allocate unique temp auth token file")
+}
+
+// EnsureLoopbackAuthToken loads or atomically creates a cryptographically random 0600 Bearer token
+// at <data-dir>/auth_token for loopback zero-config launches. Concurrent callers converge on the
+// single winning token without overwriting each other, and symlinks are rejected without following.
+func EnsureLoopbackAuthToken(dataDir string) (token string, tokenPath string, created bool, err error) {
+	if strings.TrimSpace(dataDir) == "" {
+		return "", "", false, errors.New("data directory must not be empty")
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return "", "", false, fmt.Errorf("create data directory %q: %w", dataDir, err)
+	}
+	tokenPath = filepath.Join(dataDir, "auth_token")
+
+	if existing, readErr := readVerifiedTokenFile(tokenPath); readErr == nil {
+		return existing, tokenPath, false, nil
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return "", "", false, readErr
+	}
+
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", "", false, fmt.Errorf("generate random auth token: %w", err)
+	}
+	token = hex.EncodeToString(buf[:])
+
+	tmpFile, err := createTempTokenFile(dataDir)
+	if err != nil {
+		return "", "", false, fmt.Errorf("create temp auth token file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer func() {
+		_ = os.Remove(tmpPath)
+	}()
+
+	tmpFI, err := tmpFile.Stat()
+	if err != nil {
+		_ = tmpFile.Close()
+		return "", "", false, fmt.Errorf("stat temp auth token file: %w", err)
+	}
+	if err := enforceTokenFileMode(tmpFile, tmpFI); err != nil {
+		_ = tmpFile.Close()
+		return "", "", false, fmt.Errorf("enforce permissions on temp auth token file: %w", err)
+	}
+	if _, err := tmpFile.WriteString(token + "\n"); err != nil {
+		_ = tmpFile.Close()
+		return "", "", false, fmt.Errorf("write auth token file: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return "", "", false, fmt.Errorf("sync auth token file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return "", "", false, fmt.Errorf("close auth token file: %w", err)
+	}
+
+	if pubErr := publishTokenFileFn(tmpPath, tokenPath); pubErr == nil {
+		return token, tokenPath, true, nil
+	} else if errors.Is(pubErr, os.ErrExist) {
+		winner, readErr := readVerifiedTokenFile(tokenPath)
+		if readErr != nil {
+			return "", "", false, readErr
+		}
+		return winner, tokenPath, false, nil
+	} else {
+		return "", "", false, fmt.Errorf("publish auth token file %q: %w", tokenPath, pubErr)
+	}
+}
+
+var publishTokenFileFn = publishTokenFile
+
+func LoadTimezone(raw string) (*time.Location, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "Local") {
+		return time.Local, nil
+	}
+	if strings.EqualFold(trimmed, "UTC") || strings.EqualFold(trimmed, "Z") {
+		return time.UTC, nil
+	}
+	if len(trimmed) == 6 && (trimmed[0] == '+' || trimmed[0] == '-') && trimmed[3] == ':' {
+		hh, errH := strconv.Atoi(trimmed[1:3])
+		mm, errM := strconv.Atoi(trimmed[4:6])
+		if errH != nil || errM != nil || hh < 0 || hh > 23 || mm < 0 || mm > 59 {
+			return nil, fmt.Errorf("invalid server.timezone %q (expected IANA name or ±HH:MM)", raw)
+		}
+		sign := 1
+		if trimmed[0] == '-' {
+			sign = -1
+		}
+		return time.FixedZone(trimmed, sign*(hh*3600+mm*60)), nil
+	}
+	loc, err := time.LoadLocation(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("invalid server.timezone %q: %w", raw, err)
+	}
+	return loc, nil
+}
+
 func (c Config) Validate() error {
 	var errs []error
 	if strings.TrimSpace(c.ListenAddr) == "" {
@@ -192,42 +641,64 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.DataDir) == "" {
 		errs = append(errs, errors.New("data directory must not be empty"))
 	}
+	if _, err := LoadTimezone(c.Timezone); err != nil {
+		errs = append(errs, err)
+	}
 	if strings.TrimSpace(c.InboxDir) == "" {
 		errs = append(errs, errors.New("inbox directory must not be empty"))
 	}
 	if c.InboxPollInterval <= 0 {
 		errs = append(errs, errors.New("inbox poll interval must be positive"))
 	}
-	if strings.TrimSpace(c.AuthToken) == "" {
-		errs = append(errs, errors.New("HEARD_AUTH_TOKEN (or --auth-token or server.auth_token in config.yaml) is required"))
+	if strings.TrimSpace(c.AuthToken) == "" && !IsLoopbackListenAddr(c.ListenAddr) {
+		errs = append(errs, errors.New("HEARD_AUTH_TOKEN (or --auth-token or server.auth_token in config.yaml) is required when listening on a non-loopback address"))
 	}
 	if c.MaxUploadBytes <= 0 {
 		errs = append(errs, errors.New("max upload bytes must be positive"))
 	}
 
+	if strings.TrimSpace(c.LocalInferURL) != "" {
+		if err := validateHTTPURL("HEARD_LOCAL_INFER_URL", c.LocalInferURL); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
 	asrProvider := strings.ToLower(strings.TrimSpace(c.ASRProvider))
 	switch asrProvider {
-	case "", "disabled":
+	case "", "disabled", "local_infer", "openai_compat", "deepgram":
+	default:
+		errs = append(errs, fmt.Errorf("unsupported HEARD_ASR_PROVIDER %q (expected disabled, local_infer, openai_compat, or deepgram)", c.ASRProvider))
+	}
+
+	effASR := c.EffectiveASRProvider()
+	switch effASR {
 	case "openai_compat", "deepgram":
 		if err := validateHTTPURL("HEARD_ASR_BASE_URL", c.ASRBaseURL); err != nil {
 			errs = append(errs, err)
 		}
 		if strings.TrimSpace(c.ASRAPIKey) == "" {
-			errs = append(errs, errors.New("HEARD_ASR_API_KEY is required when HEARD_ASR_PROVIDER is enabled"))
+			errs = append(errs, errors.New("HEARD_ASR_API_KEY is required when cloud ASR is configured"))
 		}
 		if strings.TrimSpace(c.ASRModel) == "" {
-			errs = append(errs, errors.New("HEARD_ASR_MODEL is required when HEARD_ASR_PROVIDER is enabled"))
+			errs = append(errs, errors.New("HEARD_ASR_MODEL is required when cloud ASR is configured"))
 		}
+	}
+
+	switch strings.ToLower(strings.TrimSpace(c.ASRResponseFormat)) {
+	case "", "verbose_json", "diarized_json", "json":
 	default:
-		errs = append(errs, fmt.Errorf("unsupported HEARD_ASR_PROVIDER %q (expected disabled, openai_compat, or deepgram)", c.ASRProvider))
+		errs = append(errs, fmt.Errorf("unsupported HEARD_ASR_RESPONSE_FORMAT %q (expected verbose_json, diarized_json, or json)", c.ASRResponseFormat))
+	}
+	if c.ASRTimeout < 0 {
+		errs = append(errs, errors.New("HEARD_ASR_TIMEOUT must be >= 0"))
 	}
 
 	if c.EmbeddingEnabled() {
-		if err := validateHTTPURL("HEARD_EMBEDDING_BASE_URL", c.EmbeddingBaseURL); err != nil {
+		if err := validateHTTPURL("HEARD_EMBEDDING_BASE_URL", c.EffectiveEmbeddingBaseURL()); err != nil {
 			errs = append(errs, err)
 		}
-		if strings.TrimSpace(c.EmbeddingAPIKey) == "" {
-			errs = append(errs, errors.New("HEARD_EMBEDDING_API_KEY is required when embedding provider is configured"))
+		if c.EffectiveEmbeddingAPIKey() == "" {
+			errs = append(errs, errors.New("HEARD_EMBEDDING_API_KEY (or HEARD_LLM_API_KEY) is required when embedding provider is configured"))
 		}
 		if strings.TrimSpace(c.EmbeddingModel) == "" {
 			errs = append(errs, errors.New("HEARD_EMBEDDING_MODEL is required when embedding provider is configured"))
@@ -246,15 +717,15 @@ func (c Config) Validate() error {
 		}
 	}
 
-	if c.CorrectionEnabled {
+	if c.CorrectionActive() {
 		if err := validateHTTPURL("HEARD_LLM_CORRECT_BASE_URL", c.EffectiveCorrectionBaseURL()); err != nil {
 			errs = append(errs, err)
 		}
 		if c.EffectiveCorrectionAPIKey() == "" {
-			errs = append(errs, errors.New("HEARD_LLM_CORRECT_API_KEY (or HEARD_LLM_API_KEY) is required when HEARD_CORRECTION_ENABLED is true"))
+			errs = append(errs, errors.New("HEARD_LLM_CORRECT_API_KEY (or HEARD_LLM_API_KEY) is required when correction is enabled"))
 		}
 		if c.EffectiveCorrectionModel() == "" {
-			errs = append(errs, errors.New("HEARD_LLM_CORRECT_MODEL (or HEARD_LLM_MODEL) is required when HEARD_CORRECTION_ENABLED is true"))
+			errs = append(errs, errors.New("HEARD_LLM_CORRECT_MODEL (or HEARD_LLM_MODEL) is required when correction is enabled"))
 		}
 	}
 
@@ -278,12 +749,13 @@ func (c Config) Validate() error {
 		errs = append(errs, errors.New("HEARD_SHORT_EPISODE_MAX_DURATION must be >= 0"))
 	}
 
+	resolvedONNX := c.ResolveONNX()
 	vadMode := strings.ToLower(strings.TrimSpace(c.VADMode))
 	switch vadMode {
 	case "auto", "ffmpeg", "disabled":
 	case "silero":
-		if strings.TrimSpace(c.VADSileroBin) == "" {
-			errs = append(errs, errors.New("HEARD_VAD_SILERO_BIN is required when HEARD_VAD_MODE is silero"))
+		if resolvedONNX.Bin == "" {
+			errs = append(errs, errors.New("HEARD_ONNX_BIN (or installed heard-onnx-helper) is required when HEARD_VAD_MODE is silero"))
 		}
 	default:
 		errs = append(errs, fmt.Errorf("unsupported HEARD_VAD_MODE %q (expected auto, silero, ffmpeg, or disabled)", c.VADMode))
@@ -312,9 +784,6 @@ func (c Config) Validate() error {
 
 	if c.PlaudPollInterval <= 0 {
 		errs = append(errs, errors.New("HEARD_PLAUD_POLL_INTERVAL must be positive"))
-	}
-	if c.PlaudMaxFileBytes <= 0 || c.PlaudMaxFileBytes > DefaultPlaudMaxFileBytes {
-		errs = append(errs, fmt.Errorf("HEARD_PLAUD_MAX_FILE_BYTES must be between 1 and %d", DefaultPlaudMaxFileBytes))
 	}
 	if c.PlaudEnabled {
 		if err := validatePlaudConfigURL("HEARD_PLAUD_API_BASE", c.PlaudAPIBaseURL); err != nil {
@@ -352,15 +821,12 @@ func (c Config) Validate() error {
 	if c.AnkerLarkCommandTimeout <= 0 {
 		errs = append(errs, errors.New("HEARD_ANKER_LARK_COMMAND_TIMEOUT must be positive"))
 	}
-	if c.AnkerLarkMaxFileBytes <= 0 || c.AnkerLarkMaxFileBytes > MaxAnkerLarkFileBytes {
-		errs = append(errs, fmt.Errorf("HEARD_ANKER_LARK_MAX_FILE_BYTES must be between 1 and %d bytes", MaxAnkerLarkFileBytes))
-	}
 
 	vpMode := strings.ToLower(strings.TrimSpace(c.VoiceprintMode))
 	switch vpMode {
-	case "", "disabled", "cli", "http":
+	case "", "auto", "disabled", "cli", "http":
 	default:
-		errs = append(errs, fmt.Errorf("unsupported HEARD_VOICEPRINT_MODE %q (expected disabled, cli, or http)", c.VoiceprintMode))
+		errs = append(errs, fmt.Errorf("unsupported HEARD_VOICEPRINT_MODE %q (expected auto, disabled, cli, or http)", c.VoiceprintMode))
 	}
 	if math.IsNaN(c.VoiceprintHighThreshold) || math.IsInf(c.VoiceprintHighThreshold, 0) || c.VoiceprintHighThreshold <= 0 || c.VoiceprintHighThreshold > 1 {
 		errs = append(errs, errors.New("HEARD_VOICEPRINT_HIGH_THRESHOLD must be in (0, 1]"))
@@ -377,24 +843,23 @@ func (c Config) Validate() error {
 	if c.VoiceprintTimeout <= 0 {
 		errs = append(errs, errors.New("HEARD_VOICEPRINT_TIMEOUT must be positive"))
 	}
-	if c.VoiceprintEnabled {
-		if strings.TrimSpace(c.VoiceprintModelID) == "" {
-			errs = append(errs, errors.New("HEARD_VOICEPRINT_MODEL_ID is required when HEARD_VOICEPRINT_ENABLED is true"))
+	switch vpMode {
+	case "cli":
+		if resolvedONNX.Bin == "" {
+			errs = append(errs, errors.New("HEARD_ONNX_BIN (or installed heard-onnx-helper) is required when voiceprint mode is cli"))
 		}
-		switch vpMode {
-		case "cli":
-			if strings.TrimSpace(c.VoiceprintBin) == "" {
-				errs = append(errs, errors.New("HEARD_VOICEPRINT_BIN is required when voiceprint mode is cli"))
-			}
-			if strings.TrimSpace(c.VoiceprintModelPath) == "" {
-				errs = append(errs, errors.New("HEARD_VOICEPRINT_MODEL_PATH is required when voiceprint mode is cli"))
-			}
-		case "http":
+		if resolvedONNX.SpeakerModel == "" {
+			errs = append(errs, errors.New("HEARD_ONNX_SPEAKER_MODEL (or speaker model under /models) is required when voiceprint mode is cli"))
+		}
+	case "http":
+		if err := validateHTTPURL("HEARD_VOICEPRINT_ENDPOINT", c.VoiceprintEndpoint); err != nil {
+			errs = append(errs, err)
+		}
+	case "", "auto":
+		if strings.TrimSpace(c.VoiceprintEndpoint) != "" {
 			if err := validateHTTPURL("HEARD_VOICEPRINT_ENDPOINT", c.VoiceprintEndpoint); err != nil {
 				errs = append(errs, err)
 			}
-		default:
-			errs = append(errs, errors.New("HEARD_VOICEPRINT_MODE must be cli or http when HEARD_VOICEPRINT_ENABLED is true"))
 		}
 	}
 
@@ -495,34 +960,32 @@ func normalizedHTTPOrigin(raw string) (scheme, host, port string, ok bool) {
 
 func defaultConfig() Config {
 	return Config{
-		ListenAddr:                DefaultListenAddr,
-		DataDir:                   DefaultDataDir,
-		InboxPollInterval:         DefaultInboxPollInterval,
-		MaxUploadBytes:            DefaultMaxUploadBytes,
-		ASRLanguage:               DefaultASRLanguage,
-		CorrectionMaxWindowTokens: DefaultCorrectionMaxWindowTokens,
-		PipelineWorkers:           DefaultPipelineWorkers,
-		PipelineLeaseTTL:          DefaultPipelineLeaseTTL,
-		PipelinePollInterval:      DefaultPipelinePollInterval,
-		FFmpegBin:                 DefaultFFmpegBin,
-		ShortEpisodeMaxDuration:   DefaultShortEpisodeMaxDuration,
-		VADMode:                   DefaultVADMode,
-		VADMinDuration:            DefaultVADMinDuration,
-		VADSileroThreshold:        DefaultVADSileroThreshold,
-		VADMinGap:                 DefaultVADMinGap,
-		VADMaxEpisodeDuration:     DefaultVADMaxEpisodeDuration,
-		VADMinSpeechDuration:      DefaultVADMinSpeechDuration,
-		VADPadding:                DefaultVADPadding,
-		VADFFmpegNoiseDB:          DefaultVADFFmpegNoiseDB,
-		PlaudAPIBaseURL:           DefaultPlaudAPIBaseURL,
-		PlaudPollInterval:         DefaultPlaudPollInterval,
-		PlaudMaxFileBytes:         DefaultPlaudMaxFileBytes,
-		AnkerLarkBin:              DefaultAnkerLarkBin,
-		AnkerLarkOwnerIDs:         DefaultAnkerLarkOwnerIDs,
-		AnkerLarkFilterMode:       DefaultAnkerLarkFilterMode,
+		ListenAddr:                     DefaultListenAddr,
+		DataDir:                        DefaultDataDir,
+		InboxPollInterval:              DefaultInboxPollInterval,
+		MaxUploadBytes:                 DefaultMaxUploadBytes,
+		ASRLanguage:                    DefaultASRLanguage,
+		CorrectionMaxWindowTokens:      DefaultCorrectionMaxWindowTokens,
+		PipelineWorkers:                DefaultPipelineWorkers,
+		PipelineLeaseTTL:               DefaultPipelineLeaseTTL,
+		PipelinePollInterval:           DefaultPipelinePollInterval,
+		FFmpegBin:                      DefaultFFmpegBin,
+		ShortEpisodeMaxDuration:        DefaultShortEpisodeMaxDuration,
+		VADMode:                        DefaultVADMode,
+		VADMinDuration:                 DefaultVADMinDuration,
+		VADSileroThreshold:             DefaultVADSileroThreshold,
+		VADMinGap:                      DefaultVADMinGap,
+		VADMaxEpisodeDuration:          DefaultVADMaxEpisodeDuration,
+		VADMinSpeechDuration:           DefaultVADMinSpeechDuration,
+		VADPadding:                     DefaultVADPadding,
+		VADFFmpegNoiseDB:               DefaultVADFFmpegNoiseDB,
+		PlaudAPIBaseURL:                DefaultPlaudAPIBaseURL,
+		PlaudPollInterval:              DefaultPlaudPollInterval,
+		AnkerLarkBin:                   DefaultAnkerLarkBin,
+		AnkerLarkOwnerIDs:              DefaultAnkerLarkOwnerIDs,
+		AnkerLarkFilterMode:            DefaultAnkerLarkFilterMode,
 		AnkerLarkPollInterval:          DefaultAnkerLarkPollInterval,
 		AnkerLarkCommandTimeout:        DefaultAnkerLarkCommandTimeout,
-		AnkerLarkMaxFileBytes:          DefaultAnkerLarkMaxFileBytes,
 		VoiceprintMode:                 DefaultVoiceprintMode,
 		VoiceprintHighThreshold:        DefaultVoiceprintHighThreshold,
 		VoiceprintLowThreshold:         DefaultVoiceprintLowThreshold,
@@ -548,12 +1011,13 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 
 func LoadLookup(args []string, lookupEnv func(string) (string, bool)) (Config, error) {
 	var (
-		flagCfg        = defaultConfig()
-		flagConfigPath string
+		flagCfg               = defaultConfig()
+		flagConfigPath        string
+		flagCorrectionEnabled bool
 	)
 	fs := flag.NewFlagSet("heard", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	bindFlags(fs, &flagCfg, &flagConfigPath)
+	bindFlags(fs, &flagCfg, &flagConfigPath, &flagCorrectionEnabled)
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, fmt.Errorf("parse flags: %w", err)
@@ -574,6 +1038,9 @@ func LoadLookup(args []string, lookupEnv func(string) (string, bool)) (Config, e
 	}
 	if v, ok := lookupNonEmptyEnv(lookupEnv, "HEARD_DEFAULT_DATA_DIR"); ok {
 		cfg.DataDir = v
+	}
+	if v, ok := lookupNonEmptyEnv(lookupEnv, "TZ"); ok {
+		cfg.Timezone = v
 	}
 
 	// Bootstrap config file path: explicit --config / HEARD_CONFIG (required), or probe <data-dir>/config.yaml (optional).
@@ -624,7 +1091,7 @@ func LoadLookup(args []string, lookupEnv func(string) (string, bool)) (Config, e
 	}
 
 	// Layer 4: explicit CLI flags only (unset flags never clobber YAML or Env values).
-	applyVisitedFlags(&cfg, flagCfg, visited)
+	applyVisitedFlags(&cfg, flagCfg, flagCorrectionEnabled, visited)
 
 	normalizeConfig(&cfg)
 
@@ -695,6 +1162,16 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 		}
 		return nil
 	}
+	applyEnvBoolPtr := func(key string, dst **bool) error {
+		if v, ok := lookupNonEmptyEnv(lookupEnv, key); ok {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return fmt.Errorf("invalid %s %q: %w", key, v, err)
+			}
+			*dst = new(b)
+		}
+		return nil
+	}
 	applyEnvFloat64 := func(key string, dst *float64) error {
 		if v, ok := lookupNonEmptyEnv(lookupEnv, key); ok {
 			f, err := strconv.ParseFloat(v, 64)
@@ -708,6 +1185,7 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 
 	applyEnvString("HEARD_LISTEN_ADDR", &cfg.ListenAddr)
 	applyEnvString("HEARD_DATA_DIR", &cfg.DataDir)
+	applyEnvString("HEARD_TIMEZONE", &cfg.Timezone)
 	applyEnvString("HEARD_INBOX_DIR", &cfg.InboxDir)
 	if err := applyEnvDuration("HEARD_INBOX_POLL_INTERVAL", &cfg.InboxPollInterval); err != nil {
 		return err
@@ -717,18 +1195,25 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 		return err
 	}
 
+	applyEnvString("HEARD_LOCAL_INFER_URL", &cfg.LocalInferURL)
+	applyEnvString("HEARD_LOCAL_INFER_API_KEY", &cfg.LocalInferAPIKey)
+
 	applyEnvString("HEARD_ASR_PROVIDER", &cfg.ASRProvider)
 	applyEnvString("HEARD_ASR_BASE_URL", &cfg.ASRBaseURL)
 	applyEnvString("HEARD_ASR_API_KEY", &cfg.ASRAPIKey)
 	applyEnvString("HEARD_ASR_MODEL", &cfg.ASRModel)
 	applyEnvString("HEARD_ASR_LANGUAGE", &cfg.ASRLanguage)
+	applyEnvString("HEARD_ASR_RESPONSE_FORMAT", &cfg.ASRResponseFormat)
+	if err := applyEnvDuration("HEARD_ASR_TIMEOUT", &cfg.ASRTimeout); err != nil {
+		return err
+	}
 	applyEnvString("HEARD_EMBEDDING_BASE_URL", &cfg.EmbeddingBaseURL)
 	applyEnvString("HEARD_EMBEDDING_API_KEY", &cfg.EmbeddingAPIKey)
 	applyEnvString("HEARD_EMBEDDING_MODEL", &cfg.EmbeddingModel)
 	applyEnvString("HEARD_LLM_BASE_URL", &cfg.LLMBaseURL)
 	applyEnvString("HEARD_LLM_API_KEY", &cfg.LLMAPIKey)
 	applyEnvString("HEARD_LLM_MODEL", &cfg.LLMModel)
-	if err := applyEnvBool("HEARD_CORRECTION_ENABLED", &cfg.CorrectionEnabled); err != nil {
+	if err := applyEnvBoolPtr("HEARD_CORRECTION_ENABLED", &cfg.CorrectionEnabled); err != nil {
 		return err
 	}
 	applyEnvString("HEARD_LLM_CORRECT_BASE_URL", &cfg.CorrectionBaseURL)
@@ -751,12 +1236,14 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 		return err
 	}
 
+	applyEnvString("HEARD_ONNX_BIN", &cfg.ONNXBin)
+	applyEnvString("HEARD_ONNX_VAD_MODEL", &cfg.ONNXVADModel)
+	applyEnvString("HEARD_ONNX_SPEAKER_MODEL", &cfg.ONNXSpeakerModel)
+
 	applyEnvString("HEARD_VAD_MODE", &cfg.VADMode)
 	if err := applyEnvDuration("HEARD_VAD_MIN_DURATION", &cfg.VADMinDuration); err != nil {
 		return err
 	}
-	applyEnvString("HEARD_VAD_SILERO_BIN", &cfg.VADSileroBin)
-	applyEnvString("HEARD_VAD_SILERO_MODEL", &cfg.VADSileroModel)
 	if err := applyEnvFloat64("HEARD_VAD_SILERO_THRESHOLD", &cfg.VADSileroThreshold); err != nil {
 		return err
 	}
@@ -787,9 +1274,6 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 	if err := applyEnvDuration("HEARD_PLAUD_POLL_INTERVAL", &cfg.PlaudPollInterval); err != nil {
 		return err
 	}
-	if err := applyEnvInt64("HEARD_PLAUD_MAX_FILE_BYTES", &cfg.PlaudMaxFileBytes); err != nil {
-		return err
-	}
 
 	if err := applyEnvBool("HEARD_ANKER_LARK_ENABLED", &cfg.AnkerLarkEnabled); err != nil {
 		return err
@@ -804,19 +1288,10 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 	if err := applyEnvDuration("HEARD_ANKER_LARK_COMMAND_TIMEOUT", &cfg.AnkerLarkCommandTimeout); err != nil {
 		return err
 	}
-	if err := applyEnvInt64("HEARD_ANKER_LARK_MAX_FILE_BYTES", &cfg.AnkerLarkMaxFileBytes); err != nil {
-		return err
-	}
 
-	if err := applyEnvBool("HEARD_VOICEPRINT_ENABLED", &cfg.VoiceprintEnabled); err != nil {
-		return err
-	}
 	applyEnvString("HEARD_VOICEPRINT_MODE", &cfg.VoiceprintMode)
-	applyEnvString("HEARD_VOICEPRINT_BIN", &cfg.VoiceprintBin)
 	applyEnvString("HEARD_VOICEPRINT_ENDPOINT", &cfg.VoiceprintEndpoint)
 	applyEnvString("HEARD_VOICEPRINT_MODEL_ID", &cfg.VoiceprintModelID)
-	applyEnvString("HEARD_VOICEPRINT_MODEL_PATH", &cfg.VoiceprintModelPath)
-	applyEnvString("HEARD_VOICEPRINT_VAD_MODEL_PATH", &cfg.VoiceprintVADModelPath)
 	if err := applyEnvFloat64("HEARD_VOICEPRINT_HIGH_THRESHOLD", &cfg.VoiceprintHighThreshold); err != nil {
 		return err
 	}
@@ -839,7 +1314,7 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 	return nil
 }
 
-func applyVisitedFlags(cfg *Config, flagCfg Config, visited map[string]bool) {
+func applyVisitedFlags(cfg *Config, flagCfg Config, flagCorrectionEnabled bool, visited map[string]bool) {
 	for name := range visited {
 		switch name {
 		case "config":
@@ -847,6 +1322,8 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, visited map[string]bool) {
 			cfg.ListenAddr = flagCfg.ListenAddr
 		case "data-dir":
 			cfg.DataDir = flagCfg.DataDir
+		case "timezone":
+			cfg.Timezone = flagCfg.Timezone
 		case "inbox-dir":
 			cfg.InboxDir = flagCfg.InboxDir
 		case "inbox-poll-interval":
@@ -855,6 +1332,10 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, visited map[string]bool) {
 			cfg.AuthToken = flagCfg.AuthToken
 		case "max-upload-bytes":
 			cfg.MaxUploadBytes = flagCfg.MaxUploadBytes
+		case "local-infer-url":
+			cfg.LocalInferURL = flagCfg.LocalInferURL
+		case "local-infer-api-key":
+			cfg.LocalInferAPIKey = flagCfg.LocalInferAPIKey
 		case "asr-provider":
 			cfg.ASRProvider = flagCfg.ASRProvider
 		case "asr-base-url":
@@ -865,6 +1346,10 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, visited map[string]bool) {
 			cfg.ASRModel = flagCfg.ASRModel
 		case "asr-language":
 			cfg.ASRLanguage = flagCfg.ASRLanguage
+		case "asr-response-format":
+			cfg.ASRResponseFormat = flagCfg.ASRResponseFormat
+		case "asr-timeout":
+			cfg.ASRTimeout = flagCfg.ASRTimeout
 		case "embedding-base-url":
 			cfg.EmbeddingBaseURL = flagCfg.EmbeddingBaseURL
 		case "embedding-api-key":
@@ -878,7 +1363,7 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, visited map[string]bool) {
 		case "llm-model":
 			cfg.LLMModel = flagCfg.LLMModel
 		case "correction-enabled":
-			cfg.CorrectionEnabled = flagCfg.CorrectionEnabled
+			cfg.CorrectionEnabled = new(flagCorrectionEnabled)
 		case "llm-correct-base-url":
 			cfg.CorrectionBaseURL = flagCfg.CorrectionBaseURL
 		case "llm-correct-api-key":
@@ -897,14 +1382,16 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, visited map[string]bool) {
 			cfg.FFmpegBin = flagCfg.FFmpegBin
 		case "short-episode-max-duration":
 			cfg.ShortEpisodeMaxDuration = flagCfg.ShortEpisodeMaxDuration
+		case "onnx-bin":
+			cfg.ONNXBin = flagCfg.ONNXBin
+		case "onnx-vad-model":
+			cfg.ONNXVADModel = flagCfg.ONNXVADModel
+		case "onnx-speaker-model":
+			cfg.ONNXSpeakerModel = flagCfg.ONNXSpeakerModel
 		case "vad-mode":
 			cfg.VADMode = flagCfg.VADMode
 		case "vad-min-duration":
 			cfg.VADMinDuration = flagCfg.VADMinDuration
-		case "vad-silero-bin":
-			cfg.VADSileroBin = flagCfg.VADSileroBin
-		case "vad-silero-model":
-			cfg.VADSileroModel = flagCfg.VADSileroModel
 		case "vad-silero-threshold":
 			cfg.VADSileroThreshold = flagCfg.VADSileroThreshold
 		case "vad-min-gap":
@@ -931,8 +1418,6 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, visited map[string]bool) {
 			cfg.PlaudClientID = flagCfg.PlaudClientID
 		case "plaud-poll-interval":
 			cfg.PlaudPollInterval = flagCfg.PlaudPollInterval
-		case "plaud-max-file-bytes":
-			cfg.PlaudMaxFileBytes = flagCfg.PlaudMaxFileBytes
 		case "anker-lark-enabled":
 			cfg.AnkerLarkEnabled = flagCfg.AnkerLarkEnabled
 		case "anker-lark-bin":
@@ -947,22 +1432,12 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, visited map[string]bool) {
 			cfg.AnkerLarkPollInterval = flagCfg.AnkerLarkPollInterval
 		case "anker-lark-command-timeout":
 			cfg.AnkerLarkCommandTimeout = flagCfg.AnkerLarkCommandTimeout
-		case "anker-lark-max-file-bytes":
-			cfg.AnkerLarkMaxFileBytes = flagCfg.AnkerLarkMaxFileBytes
-		case "voiceprint-enabled":
-			cfg.VoiceprintEnabled = flagCfg.VoiceprintEnabled
 		case "voiceprint-mode":
 			cfg.VoiceprintMode = flagCfg.VoiceprintMode
-		case "voiceprint-bin":
-			cfg.VoiceprintBin = flagCfg.VoiceprintBin
 		case "voiceprint-endpoint":
 			cfg.VoiceprintEndpoint = flagCfg.VoiceprintEndpoint
 		case "voiceprint-model-id":
 			cfg.VoiceprintModelID = flagCfg.VoiceprintModelID
-		case "voiceprint-model-path":
-			cfg.VoiceprintModelPath = flagCfg.VoiceprintModelPath
-		case "voiceprint-vad-model-path":
-			cfg.VoiceprintVADModelPath = flagCfg.VoiceprintVADModelPath
 		case "voiceprint-high-threshold":
 			cfg.VoiceprintHighThreshold = flagCfg.VoiceprintHighThreshold
 		case "voiceprint-low-threshold":
@@ -982,13 +1457,17 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, visited map[string]bool) {
 func normalizeConfig(cfg *Config) {
 	cfg.ListenAddr = strings.TrimSpace(cfg.ListenAddr)
 	cfg.DataDir = strings.TrimSpace(cfg.DataDir)
+	cfg.Timezone = strings.TrimSpace(cfg.Timezone)
 	cfg.InboxDir = strings.TrimSpace(cfg.InboxDir)
 	cfg.AuthToken = strings.TrimSpace(cfg.AuthToken)
+	cfg.LocalInferURL = strings.TrimSpace(cfg.LocalInferURL)
+	cfg.LocalInferAPIKey = strings.TrimSpace(cfg.LocalInferAPIKey)
 	cfg.ASRProvider = strings.ToLower(strings.TrimSpace(cfg.ASRProvider))
 	cfg.ASRBaseURL = strings.TrimSpace(cfg.ASRBaseURL)
 	cfg.ASRAPIKey = strings.TrimSpace(cfg.ASRAPIKey)
 	cfg.ASRModel = strings.TrimSpace(cfg.ASRModel)
 	cfg.ASRLanguage = strings.TrimSpace(cfg.ASRLanguage)
+	cfg.ASRResponseFormat = strings.ToLower(strings.TrimSpace(cfg.ASRResponseFormat))
 	cfg.EmbeddingBaseURL = strings.TrimSpace(cfg.EmbeddingBaseURL)
 	cfg.EmbeddingAPIKey = strings.TrimSpace(cfg.EmbeddingAPIKey)
 	cfg.EmbeddingModel = strings.TrimSpace(cfg.EmbeddingModel)
@@ -999,9 +1478,10 @@ func normalizeConfig(cfg *Config) {
 	cfg.CorrectionAPIKey = strings.TrimSpace(cfg.CorrectionAPIKey)
 	cfg.CorrectionModel = strings.TrimSpace(cfg.CorrectionModel)
 	cfg.FFmpegBin = strings.TrimSpace(cfg.FFmpegBin)
+	cfg.ONNXBin = strings.TrimSpace(cfg.ONNXBin)
+	cfg.ONNXVADModel = strings.TrimSpace(cfg.ONNXVADModel)
+	cfg.ONNXSpeakerModel = strings.TrimSpace(cfg.ONNXSpeakerModel)
 	cfg.VADMode = strings.ToLower(strings.TrimSpace(cfg.VADMode))
-	cfg.VADSileroBin = strings.TrimSpace(cfg.VADSileroBin)
-	cfg.VADSileroModel = strings.TrimSpace(cfg.VADSileroModel)
 	cfg.PlaudAPIBaseURL = strings.TrimSpace(cfg.PlaudAPIBaseURL)
 	cfg.PlaudReadAPIBaseURL = strings.TrimSpace(cfg.PlaudReadAPIBaseURL)
 	cfg.PlaudRefreshURL = strings.TrimSpace(cfg.PlaudRefreshURL)
@@ -1015,11 +1495,14 @@ func normalizeConfig(cfg *Config) {
 	if cfg.VoiceprintMode == "" {
 		cfg.VoiceprintMode = DefaultVoiceprintMode
 	}
-	cfg.VoiceprintBin = strings.TrimSpace(cfg.VoiceprintBin)
 	cfg.VoiceprintEndpoint = strings.TrimSpace(cfg.VoiceprintEndpoint)
 	cfg.VoiceprintModelID = strings.TrimSpace(cfg.VoiceprintModelID)
-	cfg.VoiceprintModelPath = strings.TrimSpace(cfg.VoiceprintModelPath)
-	cfg.VoiceprintVADModelPath = strings.TrimSpace(cfg.VoiceprintVADModelPath)
+
+	if cfg.EmbeddingEnabled() {
+		effEmbAPIKey := cfg.EffectiveEmbeddingAPIKey()
+		cfg.EmbeddingBaseURL = cfg.EffectiveEmbeddingBaseURL()
+		cfg.EmbeddingAPIKey = effEmbAPIKey
+	}
 
 	effCorrAPIKey := cfg.EffectiveCorrectionAPIKey()
 	cfg.CorrectionBaseURL = cfg.EffectiveCorrectionBaseURL()
@@ -1035,33 +1518,41 @@ func normalizeConfig(cfg *Config) {
 
 func WriteFlagDefaults(w io.Writer) {
 	cfg := defaultConfig()
-	var configPath string
+	var (
+		configPath        string
+		correctionEnabled bool
+	)
 	fs := flag.NewFlagSet("heard", flag.ContinueOnError)
 	fs.SetOutput(w)
-	bindFlags(fs, &cfg, &configPath)
+	bindFlags(fs, &cfg, &configPath, &correctionEnabled)
 	fs.PrintDefaults()
 }
 
-func bindFlags(fs *flag.FlagSet, cfg *Config, configPath *string) {
+func bindFlags(fs *flag.FlagSet, cfg *Config, configPath *string, correctionEnabled *bool) {
 	fs.StringVar(configPath, "config", "", "Path to YAML config file (default: <data-dir>/config.yaml if present)")
 	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "HTTP listen address")
 	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Data directory for SQLite DB and archives")
+	fs.StringVar(&cfg.Timezone, "timezone", cfg.Timezone, "IANA timezone or ±HH:MM offset (default: OS local timezone)")
 	fs.StringVar(&cfg.InboxDir, "inbox-dir", cfg.InboxDir, "Inbox directory to watch for dropped audio files")
 	fs.DurationVar(&cfg.InboxPollInterval, "inbox-poll-interval", cfg.InboxPollInterval, "Inbox polling interval")
-	fs.StringVar(&cfg.AuthToken, "auth-token", cfg.AuthToken, "Bearer token required for API requests")
-	fs.Int64Var(&cfg.MaxUploadBytes, "max-upload-bytes", cfg.MaxUploadBytes, "Maximum allowed HTTP upload size in bytes")
-	fs.StringVar(&cfg.ASRProvider, "asr-provider", cfg.ASRProvider, "Cloud ASR provider (disabled, openai_compat, deepgram)")
+	fs.StringVar(&cfg.AuthToken, "auth-token", cfg.AuthToken, "Bearer token required for API requests (auto-generated on loopback when unset)")
+	fs.Int64Var(&cfg.MaxUploadBytes, "max-upload-bytes", cfg.MaxUploadBytes, "Maximum allowed HTTP upload and pull-sync file size in bytes")
+	fs.StringVar(&cfg.LocalInferURL, "local-infer-url", cfg.LocalInferURL, "Optional heard-local-infer base URL (e.g. http://100.x.y.z:8090)")
+	fs.StringVar(&cfg.LocalInferAPIKey, "local-infer-api-key", cfg.LocalInferAPIKey, "Optional Bearer API key for heard-local-infer")
+	fs.StringVar(&cfg.ASRProvider, "asr-provider", cfg.ASRProvider, "Optional ASR provider override (local_infer, openai_compat, deepgram, disabled)")
 	fs.StringVar(&cfg.ASRBaseURL, "asr-base-url", cfg.ASRBaseURL, "Cloud ASR base URL")
 	fs.StringVar(&cfg.ASRAPIKey, "asr-api-key", cfg.ASRAPIKey, "Cloud ASR API key")
 	fs.StringVar(&cfg.ASRModel, "asr-model", cfg.ASRModel, "Cloud ASR model")
-	fs.StringVar(&cfg.ASRLanguage, "asr-language", cfg.ASRLanguage, "Cloud ASR language code")
-	fs.StringVar(&cfg.EmbeddingBaseURL, "embedding-base-url", cfg.EmbeddingBaseURL, "Cloud embedding base URL")
-	fs.StringVar(&cfg.EmbeddingAPIKey, "embedding-api-key", cfg.EmbeddingAPIKey, "Cloud embedding API key")
+	fs.StringVar(&cfg.ASRLanguage, "asr-language", cfg.ASRLanguage, "ASR language code")
+	fs.StringVar(&cfg.ASRResponseFormat, "asr-response-format", cfg.ASRResponseFormat, "Optional OpenAI-compatible ASR response_format override (verbose_json, diarized_json, json)")
+	fs.DurationVar(&cfg.ASRTimeout, "asr-timeout", cfg.ASRTimeout, "Optional ASR request timeout override (e.g. 10m; 0 uses default 5m)")
+	fs.StringVar(&cfg.EmbeddingBaseURL, "embedding-base-url", cfg.EmbeddingBaseURL, "Cloud embedding base URL (inherits llm.base_url when omitted)")
+	fs.StringVar(&cfg.EmbeddingAPIKey, "embedding-api-key", cfg.EmbeddingAPIKey, "Cloud embedding API key (inherits llm.api_key when same-origin)")
 	fs.StringVar(&cfg.EmbeddingModel, "embedding-model", cfg.EmbeddingModel, "Cloud embedding model")
 	fs.StringVar(&cfg.LLMBaseURL, "llm-base-url", cfg.LLMBaseURL, "Cloud LLM base URL")
 	fs.StringVar(&cfg.LLMAPIKey, "llm-api-key", cfg.LLMAPIKey, "Cloud LLM API key")
 	fs.StringVar(&cfg.LLMModel, "llm-model", cfg.LLMModel, "Cloud LLM model")
-	fs.BoolVar(&cfg.CorrectionEnabled, "correction-enabled", cfg.CorrectionEnabled, "Enable optional LLM sparse transcript typo correction")
+	fs.BoolVar(correctionEnabled, "correction-enabled", false, "Enable or disable LLM sparse transcript typo correction (defaults to true when llm is configured)")
 	fs.StringVar(&cfg.CorrectionBaseURL, "llm-correct-base-url", cfg.CorrectionBaseURL, "Cloud LLM base URL for transcript correction")
 	fs.StringVar(&cfg.CorrectionAPIKey, "llm-correct-api-key", cfg.CorrectionAPIKey, "Cloud LLM API key for transcript correction")
 	fs.StringVar(&cfg.CorrectionModel, "llm-correct-model", cfg.CorrectionModel, "Cloud LLM model for transcript correction")
@@ -1071,10 +1562,11 @@ func bindFlags(fs *flag.FlagSet, cfg *Config, configPath *string) {
 	fs.DurationVar(&cfg.PipelinePollInterval, "pipeline-poll-interval", cfg.PipelinePollInterval, "Pipeline job polling interval")
 	fs.StringVar(&cfg.FFmpegBin, "ffmpeg-bin", cfg.FFmpegBin, "Path to ffmpeg binary")
 	fs.DurationVar(&cfg.ShortEpisodeMaxDuration, "short-episode-max-duration", cfg.ShortEpisodeMaxDuration, "Maximum duration for lightweight short-episode summary without LLM (0 disables)")
+	fs.StringVar(&cfg.ONNXBin, "onnx-bin", cfg.ONNXBin, "Optional path to local heard-onnx-helper binary (auto-probed when omitted)")
+	fs.StringVar(&cfg.ONNXVADModel, "onnx-vad-model", cfg.ONNXVADModel, "Optional path to Silero VAD ONNX model file (auto-probed when omitted)")
+	fs.StringVar(&cfg.ONNXSpeakerModel, "onnx-speaker-model", cfg.ONNXSpeakerModel, "Optional path to speaker embedding ONNX model file (auto-probed when omitted)")
 	fs.StringVar(&cfg.VADMode, "vad-mode", cfg.VADMode, "Continuous audio VAD backend (auto, silero, ffmpeg, disabled)")
 	fs.DurationVar(&cfg.VADMinDuration, "vad-min-duration", cfg.VADMinDuration, "Minimum mono recording duration to route through VAD slicing")
-	fs.StringVar(&cfg.VADSileroBin, "vad-silero-bin", cfg.VADSileroBin, "Path to Silero VAD CLI binary")
-	fs.StringVar(&cfg.VADSileroModel, "vad-silero-model", cfg.VADSileroModel, "Optional path to Silero VAD ONNX model file")
 	fs.Float64Var(&cfg.VADSileroThreshold, "vad-silero-threshold", cfg.VADSileroThreshold, "Silero VAD speech probability threshold (0..1)")
 	fs.DurationVar(&cfg.VADMinGap, "vad-min-gap", cfg.VADMinGap, "Minimum silence gap to split continuous audio into distinct episodes")
 	fs.DurationVar(&cfg.VADMaxEpisodeDuration, "vad-max-episode-duration", cfg.VADMaxEpisodeDuration, "Maximum duration of a single sliced episode")
@@ -1088,7 +1580,6 @@ func bindFlags(fs *flag.FlagSet, cfg *Config, configPath *string) {
 	fs.StringVar(&cfg.PlaudTokenFile, "plaud-token-file", cfg.PlaudTokenFile, "Path to Plaud OAuth token JSON file (0600)")
 	fs.StringVar(&cfg.PlaudClientID, "plaud-client-id", cfg.PlaudClientID, "Optional Plaud OAuth2 client_id for headless token refresh")
 	fs.DurationVar(&cfg.PlaudPollInterval, "plaud-poll-interval", cfg.PlaudPollInterval, "Plaud pull sync polling interval")
-	fs.Int64Var(&cfg.PlaudMaxFileBytes, "plaud-max-file-bytes", cfg.PlaudMaxFileBytes, "Maximum Plaud audio file size in bytes (up to 512 MiB)")
 	fs.BoolVar(&cfg.AnkerLarkEnabled, "anker-lark-enabled", cfg.AnkerLarkEnabled, "Enable Anker recording bean pull sync via lark-cli")
 	fs.StringVar(&cfg.AnkerLarkBin, "anker-lark-bin", cfg.AnkerLarkBin, "Path to lark-cli binary")
 	fs.StringVar(&cfg.AnkerLarkProfile, "anker-lark-profile", cfg.AnkerLarkProfile, "Optional lark-cli profile name")
@@ -1096,14 +1587,9 @@ func bindFlags(fs *flag.FlagSet, cfg *Config, configPath *string) {
 	fs.StringVar(&cfg.AnkerLarkFilterMode, "anker-lark-filter-mode", cfg.AnkerLarkFilterMode, "Anker lark filter mode (anker, audio_only, all)")
 	fs.DurationVar(&cfg.AnkerLarkPollInterval, "anker-lark-poll-interval", cfg.AnkerLarkPollInterval, "Anker lark pull sync polling interval")
 	fs.DurationVar(&cfg.AnkerLarkCommandTimeout, "anker-lark-command-timeout", cfg.AnkerLarkCommandTimeout, "Per-command timeout for lark-cli and media HEAD requests")
-	fs.Int64Var(&cfg.AnkerLarkMaxFileBytes, "anker-lark-max-file-bytes", cfg.AnkerLarkMaxFileBytes, "Maximum allowed media download size in bytes for Anker lark pull sync")
-	fs.BoolVar(&cfg.VoiceprintEnabled, "voiceprint-enabled", cfg.VoiceprintEnabled, "Enable self-contained cross-session voiceprint recognition")
-	fs.StringVar(&cfg.VoiceprintMode, "voiceprint-mode", cfg.VoiceprintMode, "Voiceprint extractor mode (disabled, cli, http)")
-	fs.StringVar(&cfg.VoiceprintBin, "voiceprint-bin", cfg.VoiceprintBin, "Path to local ONNX voiceprint helper binary (cli mode)")
-	fs.StringVar(&cfg.VoiceprintEndpoint, "voiceprint-endpoint", cfg.VoiceprintEndpoint, "Loopback/local HTTP endpoint for voiceprint helper sidecar (http mode)")
-	fs.StringVar(&cfg.VoiceprintModelID, "voiceprint-model-id", cfg.VoiceprintModelID, "Stable identifier for the active voiceprint ONNX model")
-	fs.StringVar(&cfg.VoiceprintModelPath, "voiceprint-model-path", cfg.VoiceprintModelPath, "Path to voiceprint ONNX model file (cli mode)")
-	fs.StringVar(&cfg.VoiceprintVADModelPath, "voiceprint-vad-model-path", cfg.VoiceprintVADModelPath, "Optional path to Silero VAD ONNX model file for voiceprint helper")
+	fs.StringVar(&cfg.VoiceprintMode, "voiceprint-mode", cfg.VoiceprintMode, "Voiceprint extractor mode (auto, cli, http, disabled)")
+	fs.StringVar(&cfg.VoiceprintEndpoint, "voiceprint-endpoint", cfg.VoiceprintEndpoint, "Optional HTTP endpoint for voiceprint helper sidecar")
+	fs.StringVar(&cfg.VoiceprintModelID, "voiceprint-model-id", cfg.VoiceprintModelID, "Optional override identifier for the active voiceprint ONNX model")
 	fs.Float64Var(&cfg.VoiceprintHighThreshold, "voiceprint-high-threshold", cfg.VoiceprintHighThreshold, "High confidence cosine similarity threshold for voiceprint matching")
 	fs.Float64Var(&cfg.VoiceprintLowThreshold, "voiceprint-low-threshold", cfg.VoiceprintLowThreshold, "Low confidence cosine similarity threshold for voiceprint matching")
 	fs.Float64Var(&cfg.VoiceprintMargin, "voiceprint-margin", cfg.VoiceprintMargin, "Minimum cosine margin between top-1 and top-2 voiceprint candidates")

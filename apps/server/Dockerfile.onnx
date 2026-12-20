@@ -41,6 +41,7 @@ RUN python3 -m venv /opt/heard-onnx-helper \
 
 ENV HEARD_DEFAULT_LISTEN_ADDR=0.0.0.0:8080 \
     HEARD_DEFAULT_DATA_DIR=/data \
+    TZ=UTC \
     GOMEMLIMIT=400MiB \
     OMP_NUM_THREADS=1 \
     ORT_INTRA_OP_NUM_THREADS=1 \

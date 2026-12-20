@@ -116,9 +116,9 @@ flowchart TD
 | --- | --- | --- | --- |
 | **拓扑 A：本机一体** | `desktop` + `server`（+ 可选 `local-infer`）全跑在同一台 Mac / 主机 | `desktop` → `127.0.0.1:8080` (`server`)<br>`server` → `127.0.0.1:8090` (`local-infer`) | 个人单机体验、开发调试；零公网暴露、延迟最低 |
 | **拓扑 B：公网低配 VPS + 电脑桌面端（默认推荐）** | `server` 跑在 1C1G / 2C2G 公网 VPS（配 HTTPS 反代）；`desktop` 跑在日常工作电脑；ASR/LLM 走云端 API | `desktop` → `https://<域名>` (`server`)<br>`server` → 云端 API<br>外部 AI / 浏览器 → `https://<域名>` (`server`) | 7×24 全天候收录（含录音豆同步与手机 MCP 访问）；电脑合盖不影响历史查询 |
-| **拓扑 C：公网 VPS + 私有隧道本地推理节点** | `server` 在公网 VPS；`local-infer` 在家里 Mac / GPU 主机；两端经 Tailscale / WireGuard 互联 | `desktop` → `https://<域名>` (`server`)<br>`server` → `http://100.x.y.z:8090/v1` (`local-infer`) | 省去云端 ASR 费用且音频不出私网；**切勿把 `local-infer` 暴露到公网**，其配置中的 `server.host` 仅绑定虚拟网卡 IP |
+| **拓扑 C：公网 VPS + 私有隧道本地推理节点** | `server` 在公网 VPS；`local-infer` 在家里 Mac / GPU 主机；两端经 Tailscale / WireGuard 互联 | `desktop` → `https://<域名>` (`server`)<br>`server` → `http://100.x.y.z:8090` (`local-infer`) | 省去云端 ASR 费用且音频不出私网；**切勿把 `local-infer` 暴露到公网**，其配置中的 `server.listen_addr` 仅绑定虚拟网卡地址且强制设置 `auth.api_key` |
 
-> **关键排障提醒**：`apps/local-infer` 配置文件中的 `server.host` / `server.port` 是它**自己**的监听地址；让 `apps/server` 调用它时，修改的是 **`apps/server/config.yaml`** 中的 `asr.base_url` 与 `asr.api_key`。
+> **关键排障提醒**：`apps/local-infer` 配置文件中的 `server.listen_addr` 是它**自己**的监听地址；让 `apps/server` 调用它时，修改的是 **`apps/server/config.yaml`** 中的顶层 `local_infer.url` 与 `local_infer.api_key`（同机默认 `127.0.0.1:8090` 零配置自动探测）。
 
 ---
 

@@ -25,6 +25,7 @@ COPY --from=builder /out/heard /usr/local/bin/heard
 
 ENV HEARD_DEFAULT_LISTEN_ADDR=0.0.0.0:8080 \
     HEARD_DEFAULT_DATA_DIR=/data \
+    TZ=UTC \
     GOMEMLIMIT=400MiB
 
 EXPOSE 8080

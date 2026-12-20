@@ -8,19 +8,19 @@
 
 配置项按以下优先级从高到低合并：
 
-1. **命令行参数**（`--config`、`--host`、`--port`、`--preload`、`--idle-unload-sec`、`--log-level`）
+1. **命令行参数**（`--config`、`--listen-addr`、`--preload`、`--idle-unload-sec`、`--log-level`）
 2. **环境变量**（`LOCAL_INFER_*`；原生库路径额外回退读取 `TRANSCRIBE_LIBRARY`；模型下载源与缓存读取标准系统环境变量 `HF_ENDPOINT`、`HF_TOKEN`、`HF_HUB_CACHE`、`HF_HOME`）
-3. **YAML 配置文件**（通过 `--config` 或 `LOCAL_INFER_CONFIG` 指定；均未设置时仅使用环境变量与内置默认值）
+3. **YAML 配置文件**（优先 `--config` / `LOCAL_INFER_CONFIG`；均未设置时自动按序探测 `./config.yaml` 与 `~/.config/heard-local-infer/config.yaml`；若均不存在则使用内置默认值零配置启动）
 4. **内置默认值**
 
 布尔型环境变量（`LOCAL_INFER_PRELOAD`、`LOCAL_INFER_AUTO_DOWNLOAD`）支持不区分大小写的 `true` / `false` / `1` / `0` / `yes` / `no` / `on` / `off`。
 
 **启动校验（Fail-Fast，退出码 `2`）**：在绑定 TCP 端口前完成全部配置解析与校验；出现以下任一错误时，进程立即向 `stderr` 输出诊断信息并以**退出码 `2`** 退出：
-- 指定的 YAML 配置文件不存在或无法读取；
+- 显式指定的 YAML 配置文件不存在或无法读取；
 - YAML 语法错误，或出现任何未定义的顶层/嵌套键名（`deny_unknown_fields`）；
 - `LOCAL_INFER_*` 环境变量无法解析为目标类型（整数、布尔值或合法 `backend`）；
-- `auth.api_key` 为空或仅含空白字符；
-- 任何必填字符串为空，或数值配置为 `NaN`、`Inf`、负数或超出合法区间（如 `max_concurrency == 0`、`overlap_sec >= max_chunk_sec`），或 `HF_ENDPOINT` 不以 `http://` / `https://` 开头。
+- `server.listen_addr` 非合法 `host:port` 地址，或绑定**非回环地址**（如 `0.0.0.0:8090`、Tailscale IP）且 `auth.api_key` 为空；
+- 任何必填字符串为空，或数值配置为 `NaN`、`Inf`、负数或超出合法区间（如 `max_upload_bytes == 0`、`overlap_sec >= max_chunk_sec`），或 `HF_ENDPOINT` 不以 `http://` / `https://` 开头。
 
 ---
 
@@ -28,9 +28,8 @@
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
-| `--config <PATH>` | 文件路径 | YAML 配置文件路径（未传时读取 `LOCAL_INFER_CONFIG`） |
-| `--host <HOST>` | 字符串 | 覆盖 `server.host` |
-| `--port <PORT>` | `u16` | 覆盖 `server.port`（`0` 表示由操作系统分配临时空闲端口） |
+| `--config <PATH>` | 文件路径 | YAML 配置文件路径（未传时读取 `LOCAL_INFER_CONFIG`，再自动探测 `./config.yaml` 与 `~/.config/heard-local-infer/config.yaml`） |
+| `--listen-addr <ADDR>` | 字符串 | 覆盖 `server.listen_addr`（`host:port` 或 `[ipv6]:port`，如 `127.0.0.1:8090`；端口 `0` 表示临时空闲端口） |
 | `--preload [<true\|false>]` | 布尔值 | 覆盖 `server.preload`；单独传 `--preload` 等价于 `--preload true` |
 | `--idle-unload-sec <SEC>` | `u64` | 覆盖 `server.idle_unload_sec`；`0` 表示禁用空闲自动卸载 |
 | `--log-level <LEVEL>` | 字符串 | 覆盖 `server.log_level`（`trace` \| `debug` \| `info` \| `warn` \| `error`） |
@@ -53,13 +52,11 @@
 
 | YAML 键 | 环境变量 | 类型 | 默认值 | 取值约束与说明 |
 |---|---|---|---|---|
-| `server.host` | `LOCAL_INFER_HOST` | `string` | `"127.0.0.1"` | 非空；本服务绑定的本机网卡地址 |
-| `server.port` | `LOCAL_INFER_PORT` | `u16` | `8090` | `0..=65535`；本服务监听端口 |
+| `server.listen_addr` | `LOCAL_INFER_LISTEN_ADDR` | `string` | `"127.0.0.1:8090"` | `host:port` 或 `[ipv6]:port`（与 `apps/server` 对齐）；回环地址支持免 `api_key` 零配置启动，非回环地址强制要求 `auth.api_key` |
 | `server.temp_dir` | `LOCAL_INFER_TEMP_DIR` | `path` | `<cache_dir>/../tmp` | 实例启动时在此目录下建带独占 OS 文件锁的 `inst-<uuid>/`（`0700`），每请求再建独立 `req-<uuid>/`（`0700`），解码完成或异常退出无条件删除；启动时仅清扫无锁的崩溃残留目录，多实例共存互不干扰 |
 | `server.max_upload_bytes` | `LOCAL_INFER_MAX_UPLOAD_BYTES` | `u64` | `536870912`（512 MiB） | `> 0`；对 `Content-Length` 与实际流式字节数同时生效，超出返回 `413` |
 | `server.upload_timeout_sec` | `LOCAL_INFER_UPLOAD_TIMEOUT_SEC` | `u64` | `120` | `> 0`；上传流超时返回 `408`；同时作为异步 `ffmpeg` 解码超时（超时返回 `500`） |
-| `server.max_concurrency` | `LOCAL_INFER_MAX_CONCURRENCY` | `usize` | `1` | `>= 1`；活跃槽位数。底层推理子进程始终单线程串行执行以保护 GPU 命令缓冲，建议保持 `1` |
-| `server.max_queue_size` | `LOCAL_INFER_MAX_QUEUE_SIZE` | `usize` | `1` | `>= 0`；FIFO 等待槽位数。前置总准入上限为 `max_concurrency + max_queue_size`，超限在收流前即返回 `503` |
+| `server.max_queue_size` | `LOCAL_INFER_MAX_QUEUE_SIZE` | `usize` | `1` | `>= 0`；FIFO 等待槽位数。底层推理子进程固定单槽串行，前置总准入上限为 `1 + max_queue_size`，超限在收流前即返回 `503` |
 | `server.ffmpeg_bin` | `LOCAL_INFER_FFMPEG_BIN` | `string` | `"ffmpeg"` | 非空；压缩音频与非 16 kHz WAV 回退解码器名称或绝对路径 |
 | `server.preload` | `LOCAL_INFER_PRELOAD` | `bool` | `false` | 默认按需懒加载（启动空载约 `~7.7 MB` RSS）；设为 `true` 时在启动阶段拉起子进程并预先下载/加载全部模型 |
 | `server.idle_unload_sec` | `LOCAL_INFER_IDLE_UNLOAD_SEC` | `u64` | `180` | 闲置满 N 秒（默认 3 分钟）无活跃推理时终止并回收 `--internal-worker` 子进程，归还全部 GPU/系统内存；设为 `0` 表示永不自动卸载 |
@@ -69,7 +66,7 @@
 
 | YAML 键 | 环境变量 | 类型 | 默认值 | 取值约束与说明 |
 |---|---|---|---|---|
-| `auth.api_key` | `LOCAL_INFER_API_KEY` | `string` | 无（**必填**） | 非空 Bearer 密钥；服务端对双端 SHA-256 摘要执行常量时间比对 |
+| `auth.api_key` | `LOCAL_INFER_API_KEY` | `string` | `""` | 回环地址（`127.0.0.1` / `::1` / `localhost`）留空时免鉴权；绑定非回环地址时**必填**（启动阶段强校验，对双端 SHA-256 摘要执行常量时间比对） |
 
 ### `models` 段
 
@@ -92,6 +89,10 @@
 | `models.diar_repo` | — | `string` | `"handy-computer/Nemotron-3-Diarization-gguf"` | Nemotron 3 Diarization GGUF 仓库 |
 | `models.diar_file` | — | `string` | `"Nemotron-3-Diarization-BF16.gguf"` | Nemotron 3 Diarization GGUF 文件名 |
 | `models.diar_path` | `LOCAL_INFER_DIAR_PATH` | `path?` | `null` | 显式覆盖本地 Diarization GGUF 文件路径 |
+| `models.voiceprint_model_id` | `LOCAL_INFER_VOICEPRINT_MODEL_ID` | `string` | `"wespeaker-cnceleb-resnet34-lm-v1"` | Apache-2.0 WeSpeaker 声纹模型稳定标识（随 `/healthz` 返回） |
+| `models.voiceprint_repo` | — | `string` | `"Wespeaker/wespeaker-cnceleb-resnet34-LM"` | WeSpeaker 声纹 ONNX 仓库 |
+| `models.voiceprint_file` | — | `string` | `"cnceleb_resnet34_LM.onnx"` | WeSpeaker 声纹 ONNX 文件名 |
+| `models.voiceprint_path` | `LOCAL_INFER_VOICEPRINT_PATH` | `path?` | `null` | 显式覆盖本地声纹 ONNX 模型路径 |
 
 ### `pipeline` 段（仅 YAML 配置）
 
@@ -119,6 +120,7 @@
 - **响应（`200 OK`，`application/json`）**：
   ```json
   {
+    "service": "heard-local-infer",
     "status": "ok",
     "device": "metal",
     "asr_backend": "transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf",
@@ -127,14 +129,16 @@
     "models_loaded": false,
     "active_jobs": 0,
     "queued_jobs": 0,
-    "max_concurrency": 1,
-    "max_queue_size": 1
+    "max_queue_size": 1,
+    "voiceprint_model_id": "wespeaker-cnceleb-resnet34-lm-v1"
   }
   ```
 - **字段说明**：
+  - `service`：固定身份标识 `"heard-local-infer"`，供 `apps/server` 自动探测 `127.0.0.1:8090/healthz` 时校验，避免误连占用同端口的其他进程；
   - `models_loaded`：`--internal-worker` 子进程是否处于活跃已加载状态；
   - `device`：模型加载前为初始推测值（Apple Silicon macOS 下 `backend=auto` 为 `"metal"`，其余平台为 `"auto"` 或所配置的 `models.backend`）；子进程完成加载后更新为实际绑定的归一化设备名（`metal` / `cuda` / `vulkan` / `rocm` / `cpu`）；
-  - `active_jobs` / `queued_jobs`：当前正在执行与在 FIFO 队列中等待的请求数。
+  - `active_jobs` / `queued_jobs`：当前正在执行与在 FIFO 队列中等待的请求数；
+  - `voiceprint_model_id`：当前配置的声纹模型标识（可选，供 `apps/server` 同步）。
 
 ---
 
@@ -205,4 +209,4 @@
   | `415 Unsupported Media Type` | `invalid_request_error` | 请求 `Content-Type` 非 `multipart/form-data`，或上传文件扩展名 / MIME 不属于 7 种支持格式或彼此冲突 | — | `false`（不重试） |
   | `499 Client Closed Request` | `client_closed_request` | 客户端在上传途中、FIFO 排队中、队列刚晋升瞬间、异步 `ffmpeg` 解码中或 GPU 推理中途断开 TCP 连接（或服务收到关闭信号） | — | 客户端已断连 |
   | `500 Internal Server Error` | `server_error` | 缺少 `ffmpeg`、异步 `ffmpeg` 解码超时、原生库或模型下载/加载失败、子进程异常退出或底层推理错误 | — | `true`（退避重试） |
-  | `503 Service Unavailable` | `server_busy` | 已达前置总准入上限（`max_concurrency + max_queue_size`） | `Retry-After: 5` | `true`（退避重试） |
+  | `503 Service Unavailable` | `server_busy` | 已达前置总准入上限（`1 + max_queue_size`） | `Retry-After: 5` | `true`（退避重试） |

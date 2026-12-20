@@ -126,7 +126,8 @@ curl -fsS http://127.0.0.1:8080/healthz
 
 ### 5.1 在推理节点启动 `heard-local-infer`
 
-在自有 Mac（Apple Silicon Metal）或 GPU 服务器上构建并准备配置（国内网络可先设 `HF_ENDPOINT=https://hf-mirror.com` 加速首次下载 3 个 GGUF 模型）：
+- **同机零配置（场景 1）**：在 Mac / GPU 主机直接运行 `./apps/local-infer/target/release/heard-local-infer`（0 参数、0 配置文件），默认监听 `127.0.0.1:8090` 并免 `api_key`；本机 `heard serve` 会自动安全探测并连接，无需任何配置。
+- **跨机部署（场景 2：VPS + 家里 Mac）**：构建并在推理节点准备 `~/.config/heard-local-infer/config.yaml`（启动自动发现，无需传 `--config`）：
 
 ```bash
 cargo build --manifest-path apps/local-infer/Cargo.toml --release
@@ -136,40 +137,33 @@ chmod 600 ~/.config/heard-local-infer/config.yaml
 ```
 
 编辑**推理节点上的** `~/.config/heard-local-infer/config.yaml`：
-- `server.host`：同机部署填 `"127.0.0.1"`；跨机部署填**推理节点本机**的 Tailscale / WireGuard 虚拟网卡 IP（如 `"100.x.y.z"`，**切勿填公网 IP**）。
-- `server.port`：默认 `8090`。
-- `auth.api_key`：设置一把独立随机密钥（用于校验来自 `apps/server` 的请求）。
+- `server.listen_addr`：同机默认 `"127.0.0.1:8090"`；跨机填**推理节点本机**的 Tailscale / WireGuard 虚拟网卡地址（如 `"100.x.y.z:8090"`，**切勿填公网 IP**）。
+- `auth.api_key`：非回环地址部署时必填一把独立随机密钥。
 
 启动并验证：
 
 ```bash
-./apps/local-infer/target/release/heard-local-infer --config ~/.config/heard-local-infer/config.yaml
+./apps/local-infer/target/release/heard-local-infer
 curl -fsS http://127.0.0.1:8090/healthz
 ```
 
-### 5.2 在服务端修改 `apps/server/config.yaml` 指向推理节点
+### 5.2 在服务端配置顶层 `local_infer:`（仅跨机需要）
 
-编辑**服务端上的** `apps/server/config.yaml` 中的 `asr` 段并重启 `apps/server`：
+编辑**服务端上的** `apps/server/config.yaml`，填写顶层 `local_infer:` 两行并重启 `apps/server`（无需手拼 `/v1`、无需配置 `asr.provider` 或含 `"diarize"` 的魔术模型名）：
 
 ```yaml
-asr:
-  provider: "openai_compat"
-  # 填 heard-local-infer 的监听地址（同机 http://127.0.0.1:8090/v1；跨机填推理节点的 Tailscale 地址）
-  base_url: "http://100.x.y.z:8090/v1"
-  # 填上一步 heard-local-infer 配置中的 auth.api_key
+local_infer:
+  url: "http://100.x.y.z:8090"
   api_key: "replace-with-local-infer-secret"
-  # 命名须包含 "diarize" 且不以 "gpt-4o-transcribe-diarize" 开头，以同时开启说话人分离与热词透传
-  model: "local-asr-diarize"
-  language: "zh"
 ```
 
 > `heard-local-infer` 空闲满 180 秒会自动退出推理子进程归还 GPU/内存（待机约 7.7 MB RSS）；若 Mac 合盖休眠，录音收件箱、Web 管理台与历史检索均不受影响，唤醒后可在 Web 管理台「任务与同步」一键重试积压任务。更多常驻与 Docker CUDA 配置见 [`apps/local-infer/docs/usage.md`](../apps/local-infer/docs/usage.md)。
 
 ---
 
-## 6. 第五步（可选）：标定并开启服务端自闭环跨场声纹
+## 6. 第五步（可选）：标定与跨场声纹微调
 
-即使不部署 `apps/local-infer`，`apps/server` 自身也可以通过轻量 ONNX Helper 识别跨场说话人（默认关闭 `voiceprint.enabled: false`）：
+即使不部署 `apps/local-infer`，`apps/server` 自身在探测到约定路径的 `heard-onnx-helper` 与声纹 `.onnx` 模型（例如使用 `Dockerfile.onnx` 并挂载 `/models`）时也会自动开启跨场声纹识别（`voiceprint.mode: "auto"`）：
 
 1. **阶段 0 离线标定**：准备几段自己（覆盖电脑双轨与录音豆）和常联系人的真实音频，用 `apps/server/tools/onnx-helper/calibrate.py` 跑一次单核标定，取得适配你设备的 `high_threshold`、`low_threshold` 与 `margin`。
 2. **在 `apps/server/config.yaml` 开启 `voiceprint`**：1C1G/2C2G VPS 推荐 `mode: "cli"`（短命子进程，算完即退、空闲零内存）；内存充裕可选 `mode: "http"` 连回环 Sidecar。

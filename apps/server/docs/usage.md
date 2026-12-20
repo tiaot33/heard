@@ -108,7 +108,7 @@ docker run -d \
   heard-server:onnx
 ```
 
-在 `data/config.yaml` 中将 `voiceprint.bin` 指向 `"/usr/local/bin/heard-onnx-helper"`，将 `voiceprint.model_path` 指向 `"/models/<模型文件>.onnx"`（详见第 5 节）。
+`Dockerfile.onnx` 内已预装 `/usr/local/bin/heard-onnx-helper`；只需把声纹 `.onnx` 模型（及可选 `silero_vad.onnx`）挂载到 `/models`（或 `/data/models`），启动时会自动探测并开启跨场声纹与 Silero VAD，无需手填 `onnx.*` / `voiceprint.*`（详见第 5 节）。
 
 ### 配置 HTTPS 反向代理（推荐）
 
@@ -303,15 +303,15 @@ correction:
   max_window_tokens: 32000
 ```
 
-- `embedding` 与 `llm` 各自要求 `base_url` / `api_key` / `model` **同时配置或同时留空**。
-- 开启 `correction.enabled: true` 后，错字校对只写入 `corrected_text` 字段，**原始 `text` 永不修改**；单个窗口调用失败会降级跳过，不阻断整条会话完成。
+- 配置 `llm` 后自动启用错字校对并复用 `llm` 凭据（仅显式设 `correction.enabled: false` 时关闭）；错字校对只写入 `corrected_text` 字段，**原始 `text` 永不修改**；单个窗口调用失败会降级跳过，不阻断整条会话完成。
+- 配置 `embedding.model` 且留空 `embedding.base_url`/`api_key` 时，自动继承 `llm.base_url` 与同源 `llm.api_key`。
 - 不超过 `pipeline.short_episode_max_duration`（默认 `60s`）的短片段走轻量化摘要路径，不调用 LLM（设为 `"0s"` 可关闭该优化）。
 
 ---
 
 ## 5. 开启、标定与回填跨场声纹识别
 
-跨场声纹识别默认关闭（`voiceprint.enabled: false`），开启前建议先准备 `heard-onnx-helper` 与 ONNX 声纹模型（如 `CAM++`、`ERes2NetV2`、`WeSpeaker`），并用个人真实录音跑一次阶段 0 标定。
+跨场声纹识别默认处于 `voiceprint.mode: "auto"`：只要配置了 `voiceprint.endpoint`，或在默认路径（`/opt/heard-onnx-helper` / `PATH` + `/models` 或 `<data-dir>/models`）探测到 `heard-onnx-helper` 与声纹 `.onnx` 模型（如 Apache-2.0 `WeSpeaker`），服务端即自动开启（无需手写 `voiceprint.model_id`）；两者均不存在时静默跳过。上线前仍建议用个人真实录音跑一次阶段 0 标定。
 
 ### 5.1 阶段 0：用真实样本离线标定阈值
 
@@ -339,24 +339,23 @@ uv run python calibrate.py \
 
 观察输出的 `same_device`、`cross_device`、`imposter` 分数分布、`eer_cross_device` 与 `recommended`（含 `T_high`、`T_low`、`margin`），将推荐阈值填入 `config.yaml`。
 
-### 5.2 在 `config.yaml` 中启用声纹识别
+### 5.2 在 `config.yaml` 中微调或显式指定声纹路径
 
-**方式 A：短命子进程模式（`cli`，空闲零常驻内存，推荐 1C1G/2C2G VPS）**
+**方式 A：约定路径自动探测 / `cli` 短命子进程模式（推荐 1C1G/2C2G VPS）**
+
+若将 `heard-onnx-helper` 放在 `/usr/local/bin/`（`Dockerfile.onnx` 已内置）且将声纹 `.onnx` 与 `silero_vad.onnx` 放在 `/models` 或 `<data-dir>/models`，**零配置即自动启用**。如需自定义路径或阈值，配置统一的 `onnx:` 与 `voiceprint:` 段：
 
 ```yaml
-voiceprint:
-  enabled: true
-  mode: "cli"
+onnx:
   bin: "/usr/local/bin/heard-onnx-helper"
-  model_id: "campplus-v1"
-  model_path: "/models/campplus.onnx"
-  vad_model_path: "/models/silero_vad.onnx" # 可选；留空回退能量 VAD
+  vad_model: "/models/silero_vad.onnx"      # 可选；Silero VAD 与声纹净化共用
+  speaker_model: "/models/cnceleb_resnet34_LM.onnx"
+
+voiceprint:
+  mode: "auto"                              # auto | cli | http | disabled
   high_threshold: 0.72
   low_threshold: 0.55
   margin: 0.08
-  auto_bind_self: true
-  max_samples_per_speaker: 20
-  timeout: "2m"
 ```
 
 **方式 B：本地回环 Sidecar 模式（`http`，免去子进程冷启动）**
@@ -365,8 +364,8 @@ voiceprint:
 
 ```bash
 heard-onnx-helper serve \
-  --model /models/campplus.onnx \
-  --model-id campplus-v1 \
+  --model /models/cnceleb_resnet34_LM.onnx \
+  --model-id wespeaker-cnceleb-resnet34-lm-v1 \
   --vad-model /models/silero_vad.onnx \
   --host 127.0.0.1 \
   --port 8091 \
@@ -377,7 +376,7 @@ heard-onnx-helper serve \
 
 ```yaml
 voiceprint:
-  enabled: true
+  mode: "http"
   mode: "http"
   endpoint: "http://127.0.0.1:8091"
   model_id: "campplus-v1"
@@ -449,7 +448,7 @@ curl -fsS -X POST "http://127.0.0.1:8080/api/v1/voiceprint/backfill" \
 | 启动报错 `unknown configuration field` | `config.yaml` 启用严格字段校验，检查报错行号是否存在拼写错误或多余键名。 |
 | 启动日志出现 `config file contains secrets with overly permissive permissions` | 在 Linux/macOS 上执行 `chmod 600 <config.yaml路径>`；若通过环境变量注入密钥且 YAML 不含密钥字段，则不会触发该告警。 |
 | 长录音没有自动按静音切分 | 确认音频为单轨/非 `dual_me_remote`、未携带 `session_client_id`、`source_type` 属于 `offline_bean`/`phone_memo`/`manual_import`、时长 `>= vad.min_duration`（默认 `20m`），且 `vad.mode != "disabled"`。 |
-| `vad.mode: "silero"` 报错或 `auto` 回退到 `ffmpeg` | 检查 `vad.silero_bin` 是否可执行、路径是否正确；测试单独执行 `<silero_bin> --input <音频> --threshold 0.5 --threads 1` 是否输出合法 JSON。 |
+| `vad.mode: "silero"` 报错或 `auto` 回退到 `ffmpeg` | 检查 `onnx.bin`（或默认路径 `/usr/local/bin/heard-onnx-helper`）是否可执行；测试单独执行 `<onnx.bin> --input <音频> --threshold 0.5 --threads 1` 是否输出合法 JSON。 |
 | `anker_lark` 状态显示二进制不可用 | 确认宿主机已安装 `lark-cli` 且 `pullsync.anker_lark.bin` 指向可执行文件；Alpine 容器内若出现无法运行 glibc 二进制，请改为宿主机直跑 `heard`。 |
 | Plaud 令牌过期无法自动刷新 | 检查 `GET /api/v1/pullsync/status` 中 `token.has_refresh_token` 与 `token.has_client_id`；若缺少 `client_id`，在 `config.yaml` 填写 `pullsync.plaud.client_id`（取自 `~/.plaud/oauth-client-cli.json`）后重启。 |
 | Web 管理台无法播放 Ogg Opus 音频 | 部分旧版 Safari 对 Ogg Opus 原生解码支持受限，请改用 Chrome / Firefox / Edge 或新版 Safari 播放；也可通过 `GET /api/v1/sessions/{id}/audio` 下载原件。 |

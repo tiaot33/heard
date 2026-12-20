@@ -342,9 +342,10 @@ func (e *HTTPExtractor) Health(ctx context.Context) HealthStatus {
 		return st
 	}
 	var payload struct {
-		Status  string `json:"status"`
-		ModelID string `json:"model_id"`
-		Message string `json:"message"`
+		Status            string `json:"status"`
+		ModelID           string `json:"model_id"`
+		VoiceprintModelID string `json:"voiceprint_model_id"`
+		Message           string `json:"message"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		st.Message = fmt.Sprintf("invalid sidecar healthz JSON: %v", err)
@@ -354,7 +355,7 @@ func (e *HTTPExtractor) Health(ctx context.Context) HealthStatus {
 		st.Message = fmt.Sprintf("sidecar healthz status %q is not ok", strings.TrimSpace(payload.Status))
 		return st
 	}
-	retModelID := strings.TrimSpace(payload.ModelID)
+	retModelID := cmp.Or(strings.TrimSpace(payload.ModelID), strings.TrimSpace(payload.VoiceprintModelID))
 	if e.modelID != "" && retModelID != "" && retModelID != e.modelID {
 		st.ModelID = retModelID
 		st.Message = fmt.Sprintf("sidecar model_id %q does not match configured %q", retModelID, e.modelID)

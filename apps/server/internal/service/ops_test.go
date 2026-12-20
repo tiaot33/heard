@@ -164,7 +164,7 @@ func TestDeleteSessionConfinedArchiveCleanup(t *testing.T) {
 		sum := sha256.Sum256([]byte(id))
 		if _, err := store.Writer().ExecContext(ctx, `
 			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
-			VALUES (?, ?, 'backup', 'manual_import', 'mono_mixed', 'wav', ?, ?, 60000, ?, 10, ?, '{}', ?)
+			VALUES (?, ?, 'primary', 'manual_import', 'mono_mixed', 'wav', ?, ?, 60000, ?, 10, ?, '{}', ?)
 		`, id, sessionID, ts, ts, hex.EncodeToString(sum[:]), storagePath, ts); err != nil {
 			t.Fatalf("insert asset %s: %v", id, err)
 		}

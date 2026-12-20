@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -160,12 +161,15 @@ func truncateTermToBudget(term string, maxRunes, maxTokens int) string {
 }
 
 type OpenAICompatASRConfig struct {
-	BaseURL        string
-	APIKey         string
-	Model          string
-	Language       string
-	ResponseFormat string
-	HTTPClient     *http.Client
+	BaseURL          string
+	APIKey           string
+	AllowEmptyAPIKey bool
+	Model            string
+	Language         string
+	ResponseFormat   string
+	AlwaysDiarize    bool
+	Timeout          time.Duration
+	HTTPClient       *http.Client
 }
 
 type OpenAICompatASR struct {
@@ -174,6 +178,7 @@ type OpenAICompatASR struct {
 	model          string
 	language       string
 	responseFormat string
+	alwaysDiarize  bool
 	client         *http.Client
 }
 
@@ -182,7 +187,7 @@ func NewOpenAICompatASR(cfg OpenAICompatASRConfig) (*OpenAICompatASR, error) {
 	if err != nil {
 		return nil, fmt.Errorf("openai_compat ASR %w", err)
 	}
-	if strings.TrimSpace(cfg.APIKey) == "" {
+	if strings.TrimSpace(cfg.APIKey) == "" && !cfg.AllowEmptyAPIKey {
 		return nil, errors.New("openai_compat ASR API key is required")
 	}
 	if strings.TrimSpace(cfg.Model) == "" {
@@ -190,7 +195,8 @@ func NewOpenAICompatASR(cfg OpenAICompatASRConfig) (*OpenAICompatASR, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: defaultASRTimeout}
+		timeout := cmp.Or(cfg.Timeout, defaultASRTimeout)
+		client = &http.Client{Timeout: timeout}
 	}
 	return &OpenAICompatASR{
 		endpoint:       endpointURL.String(),
@@ -198,6 +204,7 @@ func NewOpenAICompatASR(cfg OpenAICompatASRConfig) (*OpenAICompatASR, error) {
 		model:          strings.TrimSpace(cfg.Model),
 		language:       strings.TrimSpace(cfg.Language),
 		responseFormat: strings.TrimSpace(cfg.ResponseFormat),
+		alwaysDiarize:  cfg.AlwaysDiarize,
 		client:         client,
 	}, nil
 }
@@ -230,7 +237,7 @@ func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASR
 
 	respFormat := c.responseFormat
 	if respFormat == "" {
-		if req.Diarize && strings.Contains(strings.ToLower(c.model), "diarize") {
+		if req.Diarize && (c.alwaysDiarize || strings.Contains(strings.ToLower(c.model), "diarize")) {
 			respFormat = "diarized_json"
 		} else {
 			respFormat = "verbose_json"
@@ -281,7 +288,9 @@ func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASR
 		_ = pr.Close()
 		return nil, fmt.Errorf("build openai_compat ASR request: %w", err)
 	}
-	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if c.apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
 	httpReq.Header.Set("Content-Type", mw.FormDataContentType())
 
 	resp, err := c.client.Do(httpReq)

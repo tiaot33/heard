@@ -774,7 +774,7 @@ func NewPlaudAdapter(cfg PlaudAdapterConfig) (*PlaudAdapter, error) {
 
 	maxFileBytes := cfg.MaxFileBytes
 	if maxFileBytes < 0 || maxFileBytes > DefaultPlaudMaxFileBytes {
-		return nil, fmt.Errorf("plaud max_file_bytes must be between 1 and %d", DefaultPlaudMaxFileBytes)
+		return nil, fmt.Errorf("plaud max file size must be between 1 and %d", DefaultPlaudMaxFileBytes)
 	}
 	if maxFileBytes == 0 {
 		maxFileBytes = DefaultPlaudMaxFileBytes
@@ -1241,7 +1241,7 @@ func (a *PlaudAdapter) mapChangeFileToRecording(f plaudChangeFile, nodesByID map
 	if allKnownOversized {
 		a.logger.Warn("skipping oversized plaud recording from change metadata",
 			"file_id", safeLogIdentifier(fileID),
-			"max_file_bytes", a.maxFileBytes,
+			"max_upload_bytes", a.maxFileBytes,
 		)
 		return PulledRecording{}, false, false, nil
 	}
@@ -1328,7 +1328,7 @@ func (a *PlaudAdapter) resolveRecordingDetail(ctx context.Context, rec *PulledRe
 		if errors.Is(err, ErrPlaudFileTooLarge) {
 			a.logger.Warn("skipping oversized plaud recording",
 				"file_id", safeLogIdentifier(rec.ExternalID),
-				"max_file_bytes", a.maxFileBytes,
+				"max_upload_bytes", a.maxFileBytes,
 				"err", SanitizeError(err),
 			)
 			return true, nil

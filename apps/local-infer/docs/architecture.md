@@ -176,7 +176,7 @@ sequenceDiagram
 
     C->>H: POST /v1/audio/transcriptions
     H->>H: 1. 鉴权 (401) -> Content-Length (413) -> multipart (415)
-    H->>L: 2. try_admit() 前置总准入 (上限 max_concurrency + max_queue_size)
+    H->>L: 2. try_admit() 前置总准入 (上限 1 + max_queue_size)
     alt 已达总容量上限 (例如第 3 路并发)
         L-->>H: QueueFull
         H-->>C: 503 Service Unavailable + Retry-After: 5 (不建临时目录/不收流)
@@ -210,7 +210,7 @@ sequenceDiagram
 
 ### 并发与容错核心不变量
 
-1. **前置总准入防止内存与磁盘打爆**：`try_admit()` 在创建请求临时目录和读取上传流**之前**就原子扣减 `max_concurrency + max_queue_size` 总名额。默认 `1 + 1` 正好无损吸收 `apps/server` 对电脑双轨录音同时发出的左轨（`verbose_json`）和右轨（`diarized_json`）请求；第 3 路请求不会占磁盘也不挂起，立即收到 `503` 与 `Retry-After: 5` 交由服务端退避重放。
+1. **前置总准入防止内存与磁盘打爆**：`try_admit()` 在创建请求临时目录和读取上传流**之前**就原子扣减 `1 + max_queue_size` 总名额。默认 `1 + 1` 正好无损吸收 `apps/server` 对电脑双轨录音同时发出的左轨（`verbose_json`）和右轨（`diarized_json`）请求；第 3 路请求不会占磁盘也不挂起，立即收到 `503` 与 `Retry-After: 5` 交由服务端退避重放。
 2. **全阶段 15ms 断连探测 + 晋升竞态防护**：接受 TCP 连接时用 `try_clone_to_owned` 复制非阻塞探测套接字（Unix `AsFd` / Windows `AsSocket`），通过 `peek(1)` 在上传、FIFO 排队、晋升瞬间（`yield_now()` 后二次复检）、异步 `ffmpeg` 解码及 GPU 推理全阶段监听 `FIN` / `ECONNRESET`。
 3. **`ActivePermit` 生命周期与底层彻底绑定**：`ActivePermit` 被移交进 `TranscribeJob`，只有在推理正常结束、或者中止回调返回 / 超时 `800ms` 强杀并 `wait()` 回收子进程之后才会释放，彻底杜绝两个请求重叠触碰同一 GPU 资源或过早清理正在被 `ffmpeg` 读取的临时文件。
 4. **多实例临时目录锁隔离**：服务启动时在 `server.temp_dir` 下创建 `inst-<uuid>/`（权限 `0700`）并持独占 OS 文件锁（Unix `flock` / Windows `share_mode(0)`）。启动清扫只删除锁已释放的崩溃残留 `inst-*` 目录，多实例共存时互不干扰。
@@ -272,7 +272,7 @@ sequenceDiagram
 
 ### 已知限制与未实测项
 
-- **单子进程 GPU 串行**：底层推理始终在唯一 `--internal-worker` 子进程内串行执行；调大 `server.max_concurrency` 不会带来 GPU 并行加速，反而会增加排队解码内存，生产环境建议保持 `max_concurrency: 1`。
+- **单子进程 GPU 串行**：底层推理始终在唯一 `--internal-worker` 子进程内单槽串行执行，避免多任务重叠争抢 GPU 命令缓冲。
 - **场内人数与音频时长上限**：Nemotron 3 Diarization 最多支持 8 位场内说话人；单次请求上传上限默认 512 MiB，且解码后 16 kHz PCM 硬上限为 **6 小时**（超限返回 `413`）。
 - **输出格式收敛**：`response_format` 仅支持 `verbose_json` 与 `diarized_json`，不支持 Whisper 生态的 `text` / `json` / `srt` / `vtt`。
 - **尚未完成真机吞吐基准的平台**：Linux NVIDIA CUDA 12、Linux Vulkan/CPU 与 Windows CUDA/Vulkan 节点已完成代码适配与容器/动态库加载实现，但**尚未在这些平台上跑完与 M1 Max 同规格的长录音实机基准**。

@@ -70,11 +70,14 @@ func TestRunHelpVersionAndUnknownSubcommand(t *testing.T) {
 		}
 	}
 
-	for _, args := range [][]string{nil, {"serve"}} {
+	for _, args := range [][]string{
+		{"--listen", "0.0.0.0:18080"},
+		{"serve", "--listen", "0.0.0.0:18080"},
+	} {
 		var out bytes.Buffer
 		err := run(args, &out, emptyEnv)
 		if err == nil || !strings.Contains(err.Error(), "HEARD_AUTH_TOKEN") {
-			t.Fatalf("run(%v) err = %v, want missing HEARD_AUTH_TOKEN error", args, err)
+			t.Fatalf("run(%v) err = %v, want missing HEARD_AUTH_TOKEN error on non-loopback", args, err)
 		}
 	}
 }
@@ -384,15 +387,11 @@ func TestBuildPipelineWorkerStartsWhenASRDisabledAndVoiceprintEnabled(t *testing
 			return "disabled"
 		case "HEARD_VAD_MODE":
 			return "disabled"
-		case "HEARD_VOICEPRINT_ENABLED":
-			return "true"
 		case "HEARD_VOICEPRINT_MODE":
 			return "cli"
-		case "HEARD_VOICEPRINT_BIN":
+		case "HEARD_ONNX_BIN":
 			return "/bin/true"
-		case "HEARD_VOICEPRINT_MODEL_ID":
-			return "campplus-v1"
-		case "HEARD_VOICEPRINT_MODEL_PATH":
+		case "HEARD_ONNX_SPEAKER_MODEL":
 			return modelPath
 		default:
 			return ""
@@ -408,5 +407,40 @@ func TestBuildPipelineWorkerStartsWhenASRDisabledAndVoiceprintEnabled(t *testing
 	}
 	if w == nil {
 		t.Fatal("expected non-nil worker when ASR is disabled and voiceprint is enabled")
+	}
+}
+
+func TestCapabilitiesVoiceprintMatchesActiveWorkerExtractor(t *testing.T) {
+	cfg, err := config.Load(nil, func(k string) string {
+		switch k {
+		case "HEARD_AUTH_TOKEN":
+			return "tok"
+		case "HEARD_DATA_DIR":
+			return t.TempDir()
+		case "HEARD_LOCAL_INFER_URL":
+			return "http://127.0.0.1:8090"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	// Without local ONNX helper or explicit voiceprint.endpoint, PR-06 must NOT falsely enable
+	// voiceprint against local_infer /embed (which does not exist until PR-08/PR-11).
+	vpResolved, err := resolveVoiceprint(t.Context(), cfg, config.ResolvedONNX{})
+	if err != nil {
+		t.Fatalf("resolveVoiceprint: %v", err)
+	}
+	if vpResolved.active() {
+		t.Fatalf("expected voiceprint inactive without ONNX helper/endpoint, got %+v", vpResolved)
+	}
+	mon := buildLocalInferMonitor(cfg, nil)
+	caps := buildCapabilitiesSnapshot(cfg, mon, vpResolved.active())
+	if !caps.LocalInferActive || caps.ASRBackend != "local_infer" || !caps.ASRConfigured {
+		t.Fatalf("unexpected local_infer capabilities: %+v", caps)
+	}
+	if caps.VoiceprintEnabled {
+		t.Fatalf("expected VoiceprintEnabled=false when worker has no extractor, got %+v", caps)
 	}
 }

@@ -153,12 +153,10 @@ async fn start_test_server(
     let yaml = format!(
         r#"
 server:
-  host: "127.0.0.1"
-  port: 0
+  listen_addr: "127.0.0.1:0"
   temp_dir: "{}"
   max_upload_bytes: {max_upload_bytes}
   upload_timeout_sec: {upload_timeout_sec}
-  max_concurrency: 1
   max_queue_size: 1
 auth:
   api_key: "test-secret-token"
@@ -301,9 +299,12 @@ fn binary_fails_fast_with_exit_code_2_on_invalid_configs() {
     let bin = env!("CARGO_BIN_EXE_heard-local-infer");
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. Empty api_key
+    // 1. Non-loopback bind with empty api_key must fail fast with exit code 2
     let out1 = Command::new(bin)
+        .args(["--listen-addr", "0.0.0.0:18090"])
         .env_remove("LOCAL_INFER_API_KEY")
+        .env_remove("LOCAL_INFER_CONFIG")
+        .current_dir(dir.path())
         .output()
         .unwrap();
     assert_eq!(out1.status.code(), Some(EXIT_CODE_CONFIG_ERROR));
@@ -322,7 +323,7 @@ fn binary_fails_fast_with_exit_code_2_on_invalid_configs() {
     let bad_num = dir.path().join("bad_num.yaml");
     fs::write(
         &bad_num,
-        "auth:\n  api_key: secret\nserver:\n  max_concurrency: 0\n",
+        "auth:\n  api_key: secret\nserver:\n  max_upload_bytes: 0\n",
     )
     .unwrap();
     let out3 = Command::new(bin)
@@ -350,7 +351,9 @@ async fn auth_media_bounds_timeout_and_zero_retention() {
     );
     assert_eq!(st, 200);
     let health: HealthResponse = serde_json::from_str(&hbody).unwrap();
+    assert_eq!(health.service, "heard-local-infer");
     assert_eq!(health.status, "ok");
+    assert!(health.voiceprint_model_id.is_some());
 
     // 2. Missing / wrong token -> 401:
     let (st, _, _) = post_multipart(
@@ -899,12 +902,7 @@ async fn review_regressions_tempdir_isolation_wire_413_connected_400_and_ffmpeg_
     // Launch a second binary targeting the SAME port & SAME temp_dir (fails on port bind before touching temp_dir):
     let bin = env!("CARGO_BIN_EXE_heard-local-infer");
     let dup_out = Command::new(bin)
-        .args([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &addr_iso.port().to_string(),
-        ])
+        .args(["--listen-addr", &format!("127.0.0.1:{}", addr_iso.port())])
         .env("LOCAL_INFER_API_KEY", "test-secret-token")
         .env("LOCAL_INFER_TEMP_DIR", &srv_iso.temp_dir)
         .output()
@@ -943,10 +941,8 @@ async fn review_regressions_tempdir_isolation_wire_413_connected_400_and_ffmpeg_
         let yaml = format!(
             r#"
 server:
-  host: "127.0.0.1"
-  port: 0
+  listen_addr: "127.0.0.1:0"
   temp_dir: "{}"
-  max_concurrency: 1
   max_queue_size: 0
   ffmpeg_bin: "{}"
 auth:
@@ -1101,4 +1097,59 @@ async fn webm_opus_upload_decodes_and_transcribes() {
 
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_no_leftover_req_dirs(&srv.temp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn loopback_zero_config_skips_bearer_auth_and_reports_service_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = format!(
+        r#"
+server:
+  listen_addr: "127.0.0.1:0"
+  temp_dir: "{}"
+models:
+  cache_dir: "{}"
+"#,
+        dir.path().join("tmp").display(),
+        dir.path().join("models").display()
+    );
+    let cfg = Config::from_sources(&CliArgs::default(), Some(&yaml), &HashMap::new()).unwrap();
+    assert!(cfg.is_loopback_no_key());
+    let engine = ControllableMockEngine::new(false);
+    let state = AppState::new(&cfg, engine).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = serve_with_shutdown(listener, state, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await;
+    });
+
+    let (st_h, _, hbody) = send_raw_http(
+        addr,
+        &format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+        b"",
+    );
+    assert_eq!(st_h, 200);
+    let health: HealthResponse = serde_json::from_str(&hbody).unwrap();
+    assert_eq!(health.service, "heard-local-infer");
+    assert_eq!(health.status, "ok");
+
+    // POST without Authorization header succeeds on loopback no-key mode.
+    let wav = make_speech_wav_bytes(800);
+    let (st, _, ok_body) = post_multipart(
+        addr,
+        None,
+        "good.wav",
+        "audio/wav",
+        &wav,
+        &[
+            ("model", "heard-local-infer"),
+            ("response_format", "diarized_json"),
+        ],
+    );
+    assert_eq!(st, 200, "body={ok_body}");
+    let _ = shutdown_tx.send(());
 }

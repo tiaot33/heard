@@ -37,6 +37,10 @@ type wavProbeResult struct {
 }
 
 func ProbeAudio(ctx context.Context, path string) (AudioProbe, error) {
+	return ProbeAudioInLocation(ctx, path, nil)
+}
+
+func ProbeAudioInLocation(ctx context.Context, path string, loc *time.Location) (AudioProbe, error) {
 	res, err := probeWAV(path)
 	if err == nil {
 		res.AudioProbe.Incomplete = res.Incomplete
@@ -45,7 +49,7 @@ func ProbeAudio(ctx context.Context, path string) (AudioProbe, error) {
 	if res.Incomplete {
 		return AudioProbe{Incomplete: true}, err
 	}
-	return probeWithFFprobe(ctx, path)
+	return probeWithFFprobe(ctx, path, loc)
 }
 
 func probeWAV(path string) (wavProbeResult, error) {
@@ -207,7 +211,7 @@ type ffprobeOutput struct {
 	} `json:"format"`
 }
 
-func probeWithFFprobe(ctx context.Context, path string) (AudioProbe, error) {
+func probeWithFFprobe(ctx context.Context, path string, defaultLoc *time.Location) (AudioProbe, error) {
 	bin, err := exec.LookPath("ffprobe")
 	if err != nil {
 		return AudioProbe{}, err
@@ -252,13 +256,13 @@ func probeWithFFprobe(ctx context.Context, path string) (AudioProbe, error) {
 		}
 	}
 	if raw := extractTagCaseInsensitive(parsed.Format.Tags, "creation_time"); raw != "" {
-		if ts, ok := parseContainerCreationTime(raw); ok {
+		if ts, ok := parseContainerCreationTimeInLocation(raw, defaultLoc); ok {
 			p.CreationTime = new(ts)
 		}
 	}
 	if p.CreationTime == nil && len(parsed.Streams) > 0 {
 		if raw := extractTagCaseInsensitive(parsed.Streams[0].Tags, "creation_time"); raw != "" {
-			if ts, ok := parseContainerCreationTime(raw); ok {
+			if ts, ok := parseContainerCreationTimeInLocation(raw, defaultLoc); ok {
 				p.CreationTime = new(ts)
 			}
 		}
@@ -276,6 +280,10 @@ func extractTagCaseInsensitive(tags map[string]string, want string) string {
 }
 
 func parseContainerCreationTime(raw string) (time.Time, bool) {
+	return parseContainerCreationTimeInLocation(raw, nil)
+}
+
+func parseContainerCreationTimeInLocation(raw string, defaultLoc *time.Location) (time.Time, bool) {
 	s := strings.TrimSpace(raw)
 	if len(s) < 19 {
 		return time.Time{}, false
@@ -312,7 +320,7 @@ func parseContainerCreationTime(raw string) (time.Time, bool) {
 		rest = nextRest
 	}
 
-	loc, ok := parseStrictContainerTimezone(rest)
+	loc, ok := parseStrictContainerTimezoneInLocation(rest, defaultLoc)
 	if !ok {
 		return time.Time{}, false
 	}
@@ -348,8 +356,15 @@ func parseFractionalSeconds(rest string) (int, string, bool) {
 }
 
 func parseStrictContainerTimezone(rest string) (*time.Location, bool) {
+	return parseStrictContainerTimezoneInLocation(rest, nil)
+}
+
+func parseStrictContainerTimezoneInLocation(rest string, defaultLoc *time.Location) (*time.Location, bool) {
 	trimmed := strings.TrimSpace(rest)
 	if trimmed == "" {
+		if defaultLoc != nil {
+			return defaultLoc, true
+		}
 		return time.UTC, true
 	}
 	if strings.EqualFold(trimmed, "Z") || strings.EqualFold(trimmed, "UTC") || strings.EqualFold(trimmed, "GMT") {

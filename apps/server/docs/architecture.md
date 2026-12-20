@@ -130,7 +130,7 @@ flowchart TD
     Corr --> Post["4. 终结阶段 (全部主切片完成后)\n语义切块 (300~500 字) -> Embedding 向量化\n统计聚合 -> 短片段轻量摘要 或 LLM 摘要与草稿"]
     Post --> DedupTx["5. 写事务内跨设备去重\n±5m 宽窗口混合词元锚点投票估计 Δt\n时间单调覆盖 + 窗外对话保护 + 左右轨竞争归属\n完全覆盖则标记 duplicate_of_session_id 无损折叠"]
 
-    DedupTx --> VPCheck{"voiceprint.enabled\n且非 media_or_noise?"}
+    DedupTx --> VPCheck{"声纹已启用\n(auto/cli/http) 且非 media_or_noise?"}
     VPCheck -->|"否"| Done["完成: 可供 MCP / Web 检索与审阅"]
     VPCheck -->|"是"| VPJob["6. 异步 voiceprint 任务 (不阻塞转写)\n提取纯净单人切片 -> ONNX Helper 提向量\n双轨左轨 & 跨设备强对齐自动冷启动 [我]\n多原型余弦匹配 + LLM 交叉印证 -> 预绑定或待审草稿\n新确认样本入库后触发历史追认"]
     VPJob --> Done

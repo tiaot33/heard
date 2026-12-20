@@ -26,7 +26,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use crate::audio::{self, AudioError, MediaFormat};
-use crate::config::Config;
+use crate::config::{Config, SERVICE_IDENTITY};
 use crate::engine::{InferenceService, TranscribeJob};
 use crate::hotwords::parse_hotwords;
 use crate::pipeline::{EngineError, ResponseFormat};
@@ -122,7 +122,7 @@ struct LimiterInner {
 }
 
 pub struct FifoLimiter {
-    max_concurrency: usize,
+    max_active: usize,
     max_queue_size: usize,
     next_id: AtomicU64,
     inner: Mutex<LimiterInner>,
@@ -168,9 +168,9 @@ impl Drop for WaiterGuard {
 }
 
 impl FifoLimiter {
-    pub fn new(max_concurrency: usize, max_queue_size: usize) -> Arc<Self> {
+    pub fn new(max_active: usize, max_queue_size: usize) -> Arc<Self> {
         Arc::new(Self {
-            max_concurrency: max_concurrency.max(1),
+            max_active: max_active.max(1),
             max_queue_size,
             next_id: AtomicU64::new(1),
             inner: Mutex::new(LimiterInner {
@@ -186,19 +186,15 @@ impl FifoLimiter {
         (guard.active, guard.waiters.len())
     }
 
-    pub fn max_concurrency(&self) -> usize {
-        self.max_concurrency
-    }
-
     pub fn max_queue_size(&self) -> usize {
         self.max_queue_size
     }
 
-    /// Atomically reserves total in-flight admission capacity (`max_concurrency + max_queue_size`)
+    /// Atomically reserves total in-flight admission capacity (`1 + max_queue_size`)
     /// BEFORE creating temporary directories or streaming upload bodies so excess requests fail
     /// immediately with `503 Service Unavailable`.
     pub fn try_admit(self: &Arc<Self>) -> Result<AdmissionPermit, AcquireError> {
-        let cap = self.max_concurrency.saturating_add(self.max_queue_size);
+        let cap = self.max_active.saturating_add(self.max_queue_size);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.admitted >= cap {
             return Err(AcquireError::QueueFull);
@@ -226,7 +222,7 @@ impl FifoLimiter {
 
         let (mut rx, mut waiter_guard) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.active < self.max_concurrency {
+            if guard.active < self.max_active {
                 guard.active += 1;
                 drop(guard);
                 if shutdown.load(Ordering::Acquire) || probe.is_disconnected_now() {
@@ -519,6 +515,8 @@ impl Drop for InstanceTempRoot {
 
 pub struct AppState {
     pub api_key: String,
+    pub allow_unauthenticated_loopback: bool,
+    pub voiceprint_model_id: String,
     pub temp_dir: PathBuf,
     pub instance_temp: InstanceTempRoot,
     pub max_upload_bytes: u64,
@@ -537,12 +535,14 @@ impl AppState {
         let instance_temp = InstanceTempRoot::initialize(&cfg.server.temp_dir)?;
         Ok(Arc::new(Self {
             api_key: cfg.auth.api_key.clone(),
+            allow_unauthenticated_loopback: cfg.is_loopback_no_key(),
+            voiceprint_model_id: cfg.models.voiceprint_model_id.clone(),
             temp_dir: cfg.server.temp_dir.clone(),
             instance_temp,
             max_upload_bytes: cfg.server.max_upload_bytes,
             upload_timeout: Duration::from_secs(cfg.server.upload_timeout_sec),
             ffmpeg_bin: cfg.server.ffmpeg_bin.clone(),
-            limiter: FifoLimiter::new(cfg.server.max_concurrency, cfg.server.max_queue_size),
+            limiter: FifoLimiter::new(1, cfg.server.max_queue_size),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             engine,
         }))
@@ -634,6 +634,7 @@ where
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthResponse {
+    pub service: String,
     pub status: String,
     pub device: String,
     pub asr_backend: String,
@@ -642,14 +643,18 @@ pub struct HealthResponse {
     pub models_loaded: bool,
     pub active_jobs: usize,
     pub queued_jobs: usize,
-    pub max_concurrency: usize,
     pub max_queue_size: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voiceprint_model_id: Option<String>,
 }
 
 async fn handle_healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let snap = state.engine.health_snapshot();
     let (active_jobs, queued_jobs) = state.limiter.counts();
+    let voiceprint_model_id = (!state.voiceprint_model_id.is_empty())
+        .then(|| state.voiceprint_model_id.clone());
     let body = HealthResponse {
+        service: SERVICE_IDENTITY.to_owned(),
         status: "ok".to_owned(),
         device: snap.device,
         asr_backend: snap.asr_backend,
@@ -658,8 +663,8 @@ async fn handle_healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse
         models_loaded: snap.models_loaded,
         active_jobs,
         queued_jobs,
-        max_concurrency: state.limiter.max_concurrency(),
         max_queue_size: state.limiter.max_queue_size(),
+        voiceprint_model_id,
     };
     (StatusCode::OK, axum::Json(body))
 }
@@ -760,7 +765,10 @@ async fn handle_transcriptions(
     let peer = req.extensions().get::<SocketAddr>().copied();
 
     // 1. Constant-time Bearer token check BEFORE touching disk, body, or queue.
-    if !verify_bearer_token(req.headers(), &state.api_key) {
+    //    Skipped ONLY when loopback zero-config mode is active (loopback listen_addr + empty api_key).
+    if !(state.allow_unauthenticated_loopback && state.api_key.is_empty())
+        && !verify_bearer_token(req.headers(), &state.api_key)
+    {
         return error_response(
             StatusCode::UNAUTHORIZED,
             "authentication_error",
@@ -814,7 +822,7 @@ async fn handle_transcriptions(
         );
     }
 
-    // 4. Reserve bounded server admission capacity (`max_concurrency + max_queue_size`) BEFORE
+    // 4. Reserve bounded server admission capacity (`1 + max_queue_size`) BEFORE
     //    creating temp dirs or streaming uploads so excess concurrent callers get immediate 503.
     let admission = match state.limiter.try_admit() {
         Ok(adm) => adm,

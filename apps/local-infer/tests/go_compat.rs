@@ -192,10 +192,8 @@ async fn go_openai_asr_client_end_to_end_compatibility() {
     let yaml = format!(
         r#"
 server:
-  host: "127.0.0.1"
-  port: 0
+  listen_addr: "127.0.0.1:0"
   temp_dir: "{}"
-  max_concurrency: 1
   max_queue_size: 1
 auth:
   api_key: "go-e2e-secret"
@@ -582,8 +580,7 @@ fn go_openai_asr_against_live_transcribe_cpp_metal_binary_when_models_cached() {
         format!(
             r#"
 server:
-  host: "127.0.0.1"
-  port: {port}
+  listen_addr: "127.0.0.1:{port}"
   temp_dir: "{}"
   preload: false
   idle_unload_sec: 2

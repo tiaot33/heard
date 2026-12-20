@@ -186,6 +186,12 @@ body {
   color: var(--success);
 }
 
+.alert-warn {
+  background: #fff8e6;
+  border-color: #f0d080;
+  color: #7a5200;
+}
+
 .panel-header {
   display: flex;
   align-items: center;

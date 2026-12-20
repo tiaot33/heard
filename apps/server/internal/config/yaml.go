@@ -43,12 +43,14 @@ func (d *Duration) UnmarshalYAML(node *yaml.Node) error {
 
 type fileConfig struct {
 	Server     *serverFileConfig     `yaml:"server"`
+	LocalInfer *localInferFileConfig `yaml:"local_infer"`
 	Inbox      *inboxFileConfig      `yaml:"inbox"`
 	ASR        *asrFileConfig        `yaml:"asr"`
 	Embedding  *embeddingFileConfig  `yaml:"embedding"`
 	LLM        *llmFileConfig        `yaml:"llm"`
 	Correction *correctionFileConfig `yaml:"correction"`
 	Pipeline   *pipelineFileConfig   `yaml:"pipeline"`
+	ONNX       *onnxFileConfig       `yaml:"onnx"`
 	VAD        *vadFileConfig        `yaml:"vad"`
 	Voiceprint *voiceprintFileConfig `yaml:"voiceprint"`
 	PullSync   *pullSyncFileConfig   `yaml:"pullsync"`
@@ -57,8 +59,14 @@ type fileConfig struct {
 type serverFileConfig struct {
 	ListenAddr     *string `yaml:"listen_addr"`
 	DataDir        *string `yaml:"data_dir"`
+	Timezone       *string `yaml:"timezone"`
 	AuthToken      *string `yaml:"auth_token"`
 	MaxUploadBytes *int64  `yaml:"max_upload_bytes"`
+}
+
+type localInferFileConfig struct {
+	URL    *string `yaml:"url"`
+	APIKey *string `yaml:"api_key"`
 }
 
 type inboxFileConfig struct {
@@ -67,11 +75,13 @@ type inboxFileConfig struct {
 }
 
 type asrFileConfig struct {
-	Provider *string `yaml:"provider"`
-	BaseURL  *string `yaml:"base_url"`
-	APIKey   *string `yaml:"api_key"`
-	Model    *string `yaml:"model"`
-	Language *string `yaml:"language"`
+	Provider       *string   `yaml:"provider"`
+	BaseURL        *string   `yaml:"base_url"`
+	APIKey         *string   `yaml:"api_key"`
+	Model          *string   `yaml:"model"`
+	Language       *string   `yaml:"language"`
+	ResponseFormat *string   `yaml:"response_format"`
+	Timeout        *Duration `yaml:"timeout"`
 }
 
 type embeddingFileConfig struct {
@@ -102,11 +112,15 @@ type pipelineFileConfig struct {
 	ShortEpisodeMaxDuration *Duration `yaml:"short_episode_max_duration"`
 }
 
+type onnxFileConfig struct {
+	Bin          *string `yaml:"bin"`
+	VADModel     *string `yaml:"vad_model"`
+	SpeakerModel *string `yaml:"speaker_model"`
+}
+
 type vadFileConfig struct {
 	Mode               *string   `yaml:"mode"`
 	MinDuration        *Duration `yaml:"min_duration"`
-	SileroBin          *string   `yaml:"silero_bin"`
-	SileroModel        *string   `yaml:"silero_model"`
 	SileroThreshold    *float64  `yaml:"silero_threshold"`
 	MinGap             *Duration `yaml:"min_gap"`
 	MaxEpisodeDuration *Duration `yaml:"max_episode_duration"`
@@ -116,13 +130,9 @@ type vadFileConfig struct {
 }
 
 type voiceprintFileConfig struct {
-	Enabled              *bool     `yaml:"enabled"`
 	Mode                 *string   `yaml:"mode"`
-	Bin                  *string   `yaml:"bin"`
 	Endpoint             *string   `yaml:"endpoint"`
 	ModelID              *string   `yaml:"model_id"`
-	ModelPath            *string   `yaml:"model_path"`
-	VADModelPath         *string   `yaml:"vad_model_path"`
 	HighThreshold        *float64  `yaml:"high_threshold"`
 	LowThreshold         *float64  `yaml:"low_threshold"`
 	Margin               *float64  `yaml:"margin"`
@@ -144,7 +154,6 @@ type plaudFileConfig struct {
 	TokenFile    *string   `yaml:"token_file"`
 	ClientID     *string   `yaml:"client_id"`
 	PollInterval *Duration `yaml:"poll_interval"`
-	MaxFileBytes *int64    `yaml:"max_file_bytes"`
 }
 
 type ankerLarkFileConfig struct {
@@ -155,7 +164,6 @@ type ankerLarkFileConfig struct {
 	FilterMode     *string   `yaml:"filter_mode"`
 	PollInterval   *Duration `yaml:"poll_interval"`
 	CommandTimeout *Duration `yaml:"command_timeout"`
-	MaxFileBytes   *int64    `yaml:"max_file_bytes"`
 }
 
 func (f *fileConfig) hasSecrets() bool {
@@ -163,6 +171,9 @@ func (f *fileConfig) hasSecrets() bool {
 		return false
 	}
 	if f.Server != nil && nonEmptyStringPtr(f.Server.AuthToken) {
+		return true
+	}
+	if f.LocalInfer != nil && nonEmptyStringPtr(f.LocalInfer.APIKey) {
 		return true
 	}
 	if f.ASR != nil && nonEmptyStringPtr(f.ASR.APIKey) {
@@ -191,8 +202,13 @@ func (f *fileConfig) apply(cfg *Config) {
 	if s := f.Server; s != nil {
 		applyString(&cfg.ListenAddr, s.ListenAddr)
 		applyString(&cfg.DataDir, s.DataDir)
+		applyString(&cfg.Timezone, s.Timezone)
 		applyString(&cfg.AuthToken, s.AuthToken)
 		applyValue(&cfg.MaxUploadBytes, s.MaxUploadBytes)
+	}
+	if li := f.LocalInfer; li != nil {
+		applyString(&cfg.LocalInferURL, li.URL)
+		applyString(&cfg.LocalInferAPIKey, li.APIKey)
 	}
 	if in := f.Inbox; in != nil {
 		applyString(&cfg.InboxDir, in.Dir)
@@ -204,6 +220,8 @@ func (f *fileConfig) apply(cfg *Config) {
 		applyString(&cfg.ASRAPIKey, a.APIKey)
 		applyString(&cfg.ASRModel, a.Model)
 		applyString(&cfg.ASRLanguage, a.Language)
+		applyString(&cfg.ASRResponseFormat, a.ResponseFormat)
+		applyDuration(&cfg.ASRTimeout, a.Timeout)
 	}
 	if e := f.Embedding; e != nil {
 		applyString(&cfg.EmbeddingBaseURL, e.BaseURL)
@@ -216,7 +234,9 @@ func (f *fileConfig) apply(cfg *Config) {
 		applyString(&cfg.LLMModel, l.Model)
 	}
 	if c := f.Correction; c != nil {
-		applyValue(&cfg.CorrectionEnabled, c.Enabled)
+		if c.Enabled != nil {
+			cfg.CorrectionEnabled = new(*c.Enabled)
+		}
 		applyString(&cfg.CorrectionBaseURL, c.BaseURL)
 		applyString(&cfg.CorrectionAPIKey, c.APIKey)
 		applyString(&cfg.CorrectionModel, c.Model)
@@ -229,11 +249,14 @@ func (f *fileConfig) apply(cfg *Config) {
 		applyString(&cfg.FFmpegBin, p.FFmpegBin)
 		applyDuration(&cfg.ShortEpisodeMaxDuration, p.ShortEpisodeMaxDuration)
 	}
+	if o := f.ONNX; o != nil {
+		applyString(&cfg.ONNXBin, o.Bin)
+		applyString(&cfg.ONNXVADModel, o.VADModel)
+		applyString(&cfg.ONNXSpeakerModel, o.SpeakerModel)
+	}
 	if v := f.VAD; v != nil {
 		applyString(&cfg.VADMode, v.Mode)
 		applyDuration(&cfg.VADMinDuration, v.MinDuration)
-		applyString(&cfg.VADSileroBin, v.SileroBin)
-		applyString(&cfg.VADSileroModel, v.SileroModel)
 		applyValue(&cfg.VADSileroThreshold, v.SileroThreshold)
 		applyDuration(&cfg.VADMinGap, v.MinGap)
 		applyDuration(&cfg.VADMaxEpisodeDuration, v.MaxEpisodeDuration)
@@ -242,13 +265,9 @@ func (f *fileConfig) apply(cfg *Config) {
 		applyValue(&cfg.VADFFmpegNoiseDB, v.FFmpegNoiseDB)
 	}
 	if vp := f.Voiceprint; vp != nil {
-		applyValue(&cfg.VoiceprintEnabled, vp.Enabled)
 		applyString(&cfg.VoiceprintMode, vp.Mode)
-		applyString(&cfg.VoiceprintBin, vp.Bin)
 		applyString(&cfg.VoiceprintEndpoint, vp.Endpoint)
 		applyString(&cfg.VoiceprintModelID, vp.ModelID)
-		applyString(&cfg.VoiceprintModelPath, vp.ModelPath)
-		applyString(&cfg.VoiceprintVADModelPath, vp.VADModelPath)
 		applyValue(&cfg.VoiceprintHighThreshold, vp.HighThreshold)
 		applyValue(&cfg.VoiceprintLowThreshold, vp.LowThreshold)
 		applyValue(&cfg.VoiceprintMargin, vp.Margin)
@@ -265,7 +284,6 @@ func (f *fileConfig) apply(cfg *Config) {
 			applyString(&cfg.PlaudTokenFile, pl.TokenFile)
 			applyString(&cfg.PlaudClientID, pl.ClientID)
 			applyDuration(&cfg.PlaudPollInterval, pl.PollInterval)
-			applyValue(&cfg.PlaudMaxFileBytes, pl.MaxFileBytes)
 		}
 		if al := ps.AnkerLark; al != nil {
 			applyValue(&cfg.AnkerLarkEnabled, al.Enabled)
@@ -275,7 +293,6 @@ func (f *fileConfig) apply(cfg *Config) {
 			applyString(&cfg.AnkerLarkFilterMode, al.FilterMode)
 			applyDuration(&cfg.AnkerLarkPollInterval, al.PollInterval)
 			applyDuration(&cfg.AnkerLarkCommandTimeout, al.CommandTimeout)
-			applyValue(&cfg.AnkerLarkMaxFileBytes, al.MaxFileBytes)
 		}
 	}
 }

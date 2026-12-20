@@ -49,7 +49,7 @@ fn main() {
 async fn run_http_server(cfg: Config) {
     // Bind TCP port BEFORE initializing temp_dir or preloading models so a duplicate launch on an
     // occupied port fails fast without touching an active instance's storage or GPU memory.
-    let bind_addr = format!("{}:{}", cfg.server.host, cfg.server.port);
+    let bind_addr = cfg.server.listen_addr.clone();
     let listener = match TcpListener::bind(&bind_addr).await {
         Ok(l) => l,
         Err(err) => {
@@ -83,7 +83,7 @@ async fn run_http_server(cfg: Config) {
 
     tracing::info!(
         listen = %local_addr,
-        max_concurrency = cfg.server.max_concurrency,
+        auth_mode = if cfg.is_loopback_no_key() { "loopback_no_key" } else { "bearer" },
         max_queue_size = cfg.server.max_queue_size,
         max_upload_bytes = cfg.server.max_upload_bytes,
         preload = cfg.server.preload,

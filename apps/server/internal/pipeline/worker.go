@@ -38,6 +38,7 @@ type WorkerConfig struct {
 	DataDir                   string
 	SliceOnly                 bool
 	ASR                       provider.ASRProvider
+	ASRReady                  func() bool
 	Embedding                 provider.EmbeddingProvider
 	LLM                       provider.LLMProvider
 	Corrector                 provider.TranscriptCorrector
@@ -63,6 +64,7 @@ type Worker struct {
 	sliceOnly                 bool
 	claimTypes                []string
 	asr                       provider.ASRProvider
+	asrReady                  func() bool
 	embedding                 provider.EmbeddingProvider
 	llm                       provider.LLMProvider
 	corrector                 provider.TranscriptCorrector
@@ -156,6 +158,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		sliceOnly:                 cfg.SliceOnly,
 		claimTypes:                claimTypes,
 		asr:                       cfg.ASR,
+		asrReady:                  cfg.ASRReady,
 		embedding:                 cfg.Embedding,
 		llm:                       cfg.LLM,
 		corrector:                 cfg.Corrector,
@@ -212,8 +215,26 @@ func (w *Worker) runLoop(ctx context.Context) {
 	}
 }
 
+func (w *Worker) effectiveClaimTypes() []string {
+	if w.asrReady == nil || w.asrReady() {
+		return w.claimTypes
+	}
+	filtered := make([]string, 0, len(w.claimTypes))
+	for _, jt := range w.claimTypes {
+		if jt == "transcribe" {
+			continue
+		}
+		filtered = append(filtered, jt)
+	}
+	return filtered
+}
+
 func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
-	job, ok, err := w.store.ClaimNextJobOfTypes(ctx, w.now(), w.leaseTTL, w.claimTypes)
+	claimTypes := w.effectiveClaimTypes()
+	if len(claimTypes) == 0 {
+		return false, nil
+	}
+	job, ok, err := w.store.ClaimNextJobOfTypes(ctx, w.now(), w.leaseTTL, claimTypes)
 	if err != nil {
 		return false, fmt.Errorf("claim next job: %w", err)
 	}

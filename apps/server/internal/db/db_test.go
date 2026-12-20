@@ -495,3 +495,84 @@ func TestOpenPathWithSpacesAndChinese(t *testing.T) {
 		t.Fatalf("title = %q, want %q", title, "中文会议记录")
 	}
 }
+
+func TestInitSchemaCleansNonPrimaryLegacyAudioAssets(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "legacy-role.db")
+
+	// Start from a full schema, then simulate a pre-PR-06 DB whose audio_assets had a non-primary role row.
+	initStore, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("initial Open: %v", err)
+	}
+	legacyRole := strings.Join([]string{"back", "up"}, "")
+	if _, err := initStore.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, started_at, ended_at, created_at, updated_at)
+		VALUES ('s-legacy', 'Legacy', 'manual_import', '2026-12-01T10:00:00Z', '2026-12-01T10:01:00Z', '2026-12-01T10:01:00Z', '2026-12-01T10:01:00Z');
+		DROP TABLE audio_assets;
+		CREATE TABLE audio_assets (
+			id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+			session_client_id TEXT,
+			chunk_index INTEGER NOT NULL DEFAULT 0,
+			is_final_chunk INTEGER NOT NULL DEFAULT 1,
+			role TEXT NOT NULL,
+			source_type TEXT NOT NULL,
+			source_app TEXT NOT NULL DEFAULT '',
+			device_name TEXT NOT NULL DEFAULT '',
+			channel_layout TEXT NOT NULL,
+			sample_rate_hz INTEGER NOT NULL DEFAULT 0,
+			codec TEXT NOT NULL DEFAULT '',
+			started_at TEXT NOT NULL,
+			ended_at TEXT NOT NULL,
+			duration_ms INTEGER NOT NULL DEFAULT 0,
+			sha256 TEXT NOT NULL UNIQUE,
+			archive_sha256 TEXT NOT NULL DEFAULT '',
+			byte_size INTEGER NOT NULL,
+			storage_path TEXT NOT NULL,
+			original_filename TEXT NOT NULL DEFAULT '',
+			meta_json TEXT NOT NULL,
+			asr_done INTEGER NOT NULL DEFAULT 0,
+			correction_done INTEGER NOT NULL DEFAULT 0,
+			external_source TEXT NOT NULL DEFAULT '',
+			external_id TEXT NOT NULL DEFAULT '',
+			source_offset_ms INTEGER NOT NULL DEFAULT 0,
+			source_end_ms INTEGER NOT NULL DEFAULT 0,
+			active_spans_json TEXT NOT NULL DEFAULT '',
+			raw_recording_id TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL
+		);
+	`); err != nil {
+		_ = initStore.Close()
+		t.Fatalf("seed legacy audio_assets table: %v", err)
+	}
+	if _, err := initStore.Writer().ExecContext(ctx, `
+		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, started_at, ended_at, sha256, byte_size, storage_path, meta_json, created_at)
+		VALUES
+			('a-primary', 's-legacy', 'primary', 'manual_import', 'mono_mixed', '2026-12-01T10:00:00Z', '2026-12-01T10:01:00Z', 'sha-p', 100, 'archive/2026/12/p.ogg', '{}', '2026-12-01T10:01:00Z'),
+			('a-legacy', 's-legacy', ?, 'manual_import', 'mono_mixed', '2026-12-01T10:00:00Z', '2026-12-01T10:01:00Z', 'sha-b', 100, 'archive/2026/12/b.ogg', '{}', '2026-12-01T10:01:00Z')
+	`, legacyRole); err != nil {
+		_ = initStore.Close()
+		t.Fatalf("seed legacy audio_assets rows: %v", err)
+	}
+	if err := initStore.Close(); err != nil {
+		t.Fatalf("close initial store: %v", err)
+	}
+
+	store, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	defer store.Close()
+
+	var primaryCount, nonPrimaryCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM audio_assets WHERE role = 'primary'`).Scan(&primaryCount); err != nil {
+		t.Fatalf("count primary: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM audio_assets WHERE role != 'primary'`).Scan(&nonPrimaryCount); err != nil {
+		t.Fatalf("count non-primary: %v", err)
+	}
+	if primaryCount != 1 || nonPrimaryCount != 0 {
+		t.Fatalf("got primary=%d nonPrimary=%d, want (1, 0)", primaryCount, nonPrimaryCount)
+	}
+}

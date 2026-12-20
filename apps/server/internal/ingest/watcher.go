@@ -773,12 +773,12 @@ func buildAutoMetaFromStaged(ctx context.Context, staged *StagedFile, originalNa
 		creationTime  *time.Time
 	)
 
-	probe, probeErr := ProbeAudio(ctx, staged.TempPath)
+	probe, probeErr := ProbeAudioInLocation(ctx, staged.TempPath, loc)
 	if probe.Incomplete || (codec == "wav" && probeErr != nil) {
 		return Meta{}, true, nil
 	}
 	if probeErr != nil && !errors.Is(probeErr, exec.ErrNotFound) && ctx.Err() == nil {
-		if retryProbe, retryErr := ProbeAudio(ctx, staged.TempPath); retryErr == nil {
+		if retryProbe, retryErr := ProbeAudioInLocation(ctx, staged.TempPath, loc); retryErr == nil {
 			probe = retryProbe
 			probeErr = nil
 		} else if retryProbe.Incomplete {
