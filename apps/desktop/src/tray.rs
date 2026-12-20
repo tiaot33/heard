@@ -118,8 +118,14 @@ fn build_live_menu_items(
     }
 
     {
-        let can_upload = status.server_configured && status.outbox_pending > 0;
-        let item = MenuItem::new(t.tray_flush_outbox).disabled(!can_upload);
+        let can_upload =
+            status.server_configured && status.outbox_pending > 0 && !status.outbox_flushing;
+        let label = if status.outbox_flushing {
+            t.tray_flushing_outbox
+        } else {
+            t.tray_flush_outbox
+        };
+        let item = MenuItem::new(label).disabled(!can_upload);
         items.push(if can_upload {
             let a = Rc::clone(actions);
             item.on_select(move || {
@@ -1261,5 +1267,93 @@ mod tests {
                 .any(|(l, _, _)| l == Locale::ZhCn.t().tray_status_standby),
             "expected standby status once granted: {items_ready:?}"
         );
+    }
+
+    #[test]
+    fn tray_outbox_flushing_updates_label_and_disables_item_en_and_zh() {
+        TEST_HOOKS.with(|s| {
+            *s.borrow_mut() = Some(TestHooks {
+                stop_called: Arc::new(AtomicBool::new(false)),
+                quit_called: Arc::new(AtomicBool::new(false)),
+                saw_recording: Arc::new(AtomicBool::new(false)),
+                web_console_called: Arc::new(AtomicBool::new(false)),
+                retry_capture_called: Arc::new(AtomicBool::new(false)),
+            })
+        });
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(800.0), Points(600.0)));
+        core.set_environment(Environment {
+            os: Os::MacOs,
+            ..Default::default()
+        });
+        core.mount_root(&Root::of::<TrayTestRoot>());
+        let _ = core.commit();
+
+        for (locale_tag, locale) in [("en", Locale::En), ("zh-CN", Locale::ZhCn)] {
+            core.host_event("set_locale", &nsh_core::JsonValue::String(locale_tag.to_owned()));
+            let _ = core.commit();
+
+            let mut snap = base_status();
+            snap.server_configured = true;
+            snap.outbox_pending = 2;
+            snap.outbox_flushing = false;
+            push_status(&mut core, &snap);
+            let trays_idle = extract_set_tray_menus(core.commit());
+            let (_, items_idle) = trays_idle.last().expect("idle tray emitted");
+            assert!(
+                items_idle
+                    .iter()
+                    .any(|(l, _, enabled)| l == locale.t().tray_flush_outbox && *enabled),
+                "Upload Now must be enabled when pending > 0 and not flushing ({locale:?}): {items_idle:?}"
+            );
+
+            // While flushing: TrayRenderKey changes, queue line shows uploading, item disabled.
+            let key_idle = TrayRenderKey::from_state(&snap, false, None, false, locale);
+            snap.outbox_flushing = true;
+            let key_flushing = TrayRenderKey::from_state(&snap, false, None, false, locale);
+            assert_ne!(key_idle, key_flushing);
+            push_status(&mut core, &snap);
+            let trays_flushing = extract_set_tray_menus(core.commit());
+            let (_, items_flushing) = trays_flushing
+                .last()
+                .expect("tray must rebuild when outbox_flushing flips true");
+            assert!(
+                items_flushing
+                    .iter()
+                    .any(|(l, _, enabled)| l == locale.t().tray_flushing_outbox && !*enabled),
+                "tray menu must show disabled Uploading item while outbox_flushing is true ({locale:?}): {items_flushing:?}"
+            );
+            match locale {
+                Locale::En => assert!(
+                    items_flushing.iter().any(|(l, _, _)| l.contains("(uploading…)")),
+                    "expected EN uploading queue status: {items_flushing:?}"
+                ),
+                Locale::ZhCn => assert!(
+                    items_flushing.iter().any(|(l, _, _)| l.contains("（正在上传…）")),
+                    "expected ZH uploading queue status: {items_flushing:?}"
+                ),
+            }
+
+            // Once drained: item returns to disabled Upload Now and uploading marker clears.
+            snap.outbox_pending = 0;
+            snap.outbox_flushing = false;
+            push_status(&mut core, &snap);
+            let trays_drained = extract_set_tray_menus(core.commit());
+            let (_, items_drained) = trays_drained
+                .last()
+                .expect("tray must rebuild when flush drains to empty");
+            assert!(
+                items_drained
+                    .iter()
+                    .any(|(l, _, enabled)| l == locale.t().tray_flush_outbox && !*enabled),
+                "Upload Now must be disabled once queue drains to 0 ({locale:?}): {items_drained:?}"
+            );
+            assert!(
+                !items_drained
+                    .iter()
+                    .any(|(l, _, _)| l.contains("uploading…") || l.contains("正在上传…")),
+                "uploading indicator must clear once flush finishes ({locale:?}): {items_drained:?}"
+            );
+        }
     }
 }

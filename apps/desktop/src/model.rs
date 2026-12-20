@@ -10,8 +10,8 @@ use heard_recorder::detect::rules::{
     MAX_WHITELIST_TRIGGER_HOLD_SECS, classify_meeting_app, normalize_process_identifier,
 };
 use heard_recorder::runtime::{
-    ActiveAudioAppSnapshot, ConfigApplyWarning, PlatformAlert, PlatformAlertKind,
-    RuntimeStatusSnapshot,
+    ActiveAudioAppSnapshot, ConfigApplyWarning, OutboxFlushSnapshot, PlatformAlert,
+    PlatformAlertKind, RuntimeStatusSnapshot,
 };
 use heard_recorder::uploader::{ConnectionCheckStatus, ServerConnectionReport};
 use std::collections::BTreeSet;
@@ -2103,6 +2103,380 @@ impl ConnectionTestState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxFlushTone {
+    Normal,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxFlushDisplay {
+    pub tone: OutboxFlushTone,
+    pub message: String,
+}
+
+impl OutboxFlushDisplay {
+    pub fn from_snapshot(snapshot: &OutboxFlushSnapshot, locale: Locale) -> Self {
+        if let Some(ref err_kind) = snapshot.error {
+            if err_kind == "server_not_configured" {
+                return Self {
+                    tone: OutboxFlushTone::Warning,
+                    message: locale.t().outbox_no_server_hint.to_owned(),
+                };
+            }
+            return Self {
+                tone: OutboxFlushTone::Error,
+                message: locale.fmt_outbox_flush_error(err_kind),
+            };
+        }
+
+        if snapshot.permanent_failed > 0 {
+            return Self {
+                tone: OutboxFlushTone::Error,
+                message: locale.fmt_outbox_flush_permanent_failure(
+                    snapshot.uploaded,
+                    snapshot.permanent_failed,
+                    snapshot.retryable_failed,
+                ),
+            };
+        }
+
+        if snapshot.retryable_failed > 0 {
+            let is_auth_error = matches!(
+                snapshot.last_error_kind.as_deref(),
+                Some("http_401_unauthorized" | "http_403_forbidden")
+            );
+            if is_auth_error {
+                return Self {
+                    tone: OutboxFlushTone::Error,
+                    message: locale
+                        .fmt_outbox_flush_auth_failed(snapshot.uploaded, snapshot.retryable_failed),
+                };
+            }
+            return Self {
+                tone: OutboxFlushTone::Warning,
+                message: locale
+                    .fmt_outbox_flush_offline_retry(snapshot.uploaded, snapshot.retryable_failed),
+            };
+        }
+
+        if snapshot.remaining_pending == 0 {
+            Self {
+                tone: OutboxFlushTone::Normal,
+                message: locale.fmt_outbox_flush_complete(snapshot.uploaded),
+            }
+        } else {
+            Self {
+                tone: OutboxFlushTone::Normal,
+                message: locale.fmt_outbox_flush_remaining_waiting(
+                    snapshot.uploaded,
+                    snapshot.remaining_pending,
+                ),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboxFlushTransition {
+    InProgress {
+        display: OutboxFlushDisplay,
+        from_tray: bool,
+    },
+    Finished {
+        display: OutboxFlushDisplay,
+        from_tray: bool,
+    },
+    Cleared,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OutboxFlushPhase {
+    Requesting {
+        ui_request_id: u64,
+        from_tray: bool,
+    },
+    InFlight {
+        from_tray: bool,
+        target_trigger_seq: u64,
+        uploader_active: bool,
+    },
+    Completed {
+        from_tray: bool,
+        snapshot: OutboxFlushSnapshot,
+    },
+    RequestFailed {
+        from_tray: bool,
+        error_raw: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutboxFlushUiState {
+    next_ui_request_id: u64,
+    phase: Option<OutboxFlushPhase>,
+}
+
+impl OutboxFlushUiState {
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.phase,
+            Some(OutboxFlushPhase::Requesting { .. } | OutboxFlushPhase::InFlight { .. })
+        )
+    }
+
+    pub fn should_show_uploading(&self, status: &RuntimeStatusSnapshot) -> bool {
+        self.is_active() || status.outbox_flushing
+    }
+
+    pub fn can_trigger_flush(&self, status: &RuntimeStatusSnapshot) -> bool {
+        status.server_configured
+            && status.outbox_pending > 0
+            && !self.is_active()
+            && !status.outbox_flushing
+    }
+
+    pub fn display_for(
+        &self,
+        locale: Locale,
+        status: &RuntimeStatusSnapshot,
+    ) -> Option<OutboxFlushDisplay> {
+        let t = locale.t();
+        match self.phase.as_ref()? {
+            OutboxFlushPhase::Requesting { .. } | OutboxFlushPhase::InFlight { .. } => {
+                let message = if status.outbox_flushing {
+                    t.feedback_outbox_flush_triggered
+                } else {
+                    t.feedback_outbox_flush_requested
+                };
+                Some(OutboxFlushDisplay {
+                    tone: OutboxFlushTone::Normal,
+                    message: message.to_owned(),
+                })
+            }
+            OutboxFlushPhase::Completed { snapshot, .. } => {
+                Some(OutboxFlushDisplay::from_snapshot(snapshot, locale))
+            }
+            OutboxFlushPhase::RequestFailed { error_raw, .. } => Some(OutboxFlushDisplay {
+                tone: OutboxFlushTone::Error,
+                message: locale.localize_runtime_error(error_raw),
+            }),
+        }
+    }
+
+    /// Starts a manual outbox flush UI request. Returns `None` when a flush request is already
+    /// in flight so rapid/duplicate clicks never spawn overlapping requests or lose state.
+    pub fn begin_request(&mut self, from_tray: bool) -> Option<u64> {
+        if let Some(
+            OutboxFlushPhase::Requesting {
+                from_tray: active_from_tray,
+                ..
+            }
+            | OutboxFlushPhase::InFlight {
+                from_tray: active_from_tray,
+                ..
+            },
+        ) = self.phase.as_mut()
+        {
+            if from_tray {
+                *active_from_tray = true;
+            }
+            return None;
+        }
+        self.next_ui_request_id = self.next_ui_request_id.wrapping_add(1).max(1);
+        let ui_request_id = self.next_ui_request_id;
+        self.phase = Some(OutboxFlushPhase::Requesting {
+            ui_request_id,
+            from_tray,
+        });
+        Some(ui_request_id)
+    }
+
+    pub fn on_request_accepted(
+        &mut self,
+        ui_request_id: u64,
+        target_trigger_seq: u64,
+        current_status: &RuntimeStatusSnapshot,
+        locale: Locale,
+    ) -> Option<OutboxFlushTransition> {
+        let from_tray = match self.phase {
+            Some(OutboxFlushPhase::Requesting {
+                ui_request_id: id,
+                from_tray,
+            }) if id == ui_request_id => from_tray,
+            _ => return None,
+        };
+
+        if !current_status.server_configured {
+            self.phase = None;
+            return Some(OutboxFlushTransition::Cleared);
+        }
+
+        if let Some(last) = current_status.last_outbox_flush.as_ref()
+            && last.trigger_seq >= target_trigger_seq
+            && !current_status.outbox_flushing
+        {
+            let display = OutboxFlushDisplay::from_snapshot(last, locale);
+            self.phase = Some(OutboxFlushPhase::Completed {
+                from_tray,
+                snapshot: last.clone(),
+            });
+            return Some(OutboxFlushTransition::Finished { display, from_tray });
+        }
+
+        self.phase = Some(OutboxFlushPhase::InFlight {
+            from_tray,
+            target_trigger_seq,
+            uploader_active: current_status.outbox_flushing,
+        });
+        let display = self.display_for(locale, current_status)?;
+        Some(OutboxFlushTransition::InProgress { display, from_tray })
+    }
+
+    pub fn on_request_failed(
+        &mut self,
+        ui_request_id: u64,
+        error_raw: String,
+        locale: Locale,
+    ) -> Option<OutboxFlushTransition> {
+        let from_tray = match self.phase {
+            Some(OutboxFlushPhase::Requesting {
+                ui_request_id: id,
+                from_tray,
+            }) if id == ui_request_id => from_tray,
+            _ => return None,
+        };
+        let display = OutboxFlushDisplay {
+            tone: OutboxFlushTone::Error,
+            message: locale.localize_runtime_error(&error_raw),
+        };
+        self.phase = Some(OutboxFlushPhase::RequestFailed {
+            from_tray,
+            error_raw,
+        });
+        Some(OutboxFlushTransition::Finished { display, from_tray })
+    }
+
+    pub fn reconcile_status(
+        &mut self,
+        status: &RuntimeStatusSnapshot,
+        locale: Locale,
+    ) -> Option<OutboxFlushTransition> {
+        let phase = self.phase.clone()?;
+        match phase {
+            OutboxFlushPhase::Requesting { from_tray, .. } => {
+                if !status.server_configured {
+                    self.phase = None;
+                    return Some(OutboxFlushTransition::Cleared);
+                }
+                if status.outbox_flushing {
+                    let display = self.display_for(locale, status)?;
+                    return Some(OutboxFlushTransition::InProgress { display, from_tray });
+                }
+                None
+            }
+            OutboxFlushPhase::InFlight {
+                from_tray,
+                target_trigger_seq,
+                uploader_active,
+            } => {
+                if !status.server_configured {
+                    self.phase = None;
+                    return Some(OutboxFlushTransition::Cleared);
+                }
+                if let Some(last) = status.last_outbox_flush.as_ref()
+                    && last.trigger_seq >= target_trigger_seq
+                    && !status.outbox_flushing
+                {
+                    let display = OutboxFlushDisplay::from_snapshot(last, locale);
+                    self.phase = Some(OutboxFlushPhase::Completed {
+                        from_tray,
+                        snapshot: last.clone(),
+                    });
+                    return Some(OutboxFlushTransition::Finished { display, from_tray });
+                }
+                if uploader_active
+                    && !status.outbox_flushing
+                    && status.outbox_pending == 0
+                    && status.last_outbox_flush.is_none()
+                {
+                    let synthetic = OutboxFlushSnapshot {
+                        seq: 0,
+                        trigger_seq: target_trigger_seq,
+                        ignore_backoff: true,
+                        attempted: 0,
+                        uploaded: 0,
+                        deduplicated: 0,
+                        retryable_failed: 0,
+                        permanent_failed: 0,
+                        remaining_pending: 0,
+                        remaining_failed: status.outbox_failed,
+                        completed_at: String::new(),
+                        last_error_kind: None,
+                        error: None,
+                    };
+                    let display = OutboxFlushDisplay::from_snapshot(&synthetic, locale);
+                    self.phase = Some(OutboxFlushPhase::Completed {
+                        from_tray,
+                        snapshot: synthetic,
+                    });
+                    return Some(OutboxFlushTransition::Finished { display, from_tray });
+                }
+                if status.outbox_flushing && !uploader_active {
+                    self.phase = Some(OutboxFlushPhase::InFlight {
+                        from_tray,
+                        target_trigger_seq,
+                        uploader_active: true,
+                    });
+                    let display = self.display_for(locale, status)?;
+                    return Some(OutboxFlushTransition::InProgress { display, from_tray });
+                }
+                None
+            }
+            OutboxFlushPhase::Completed {
+                from_tray,
+                snapshot,
+            } => {
+                if let Some(newer) = status.last_outbox_flush.as_ref()
+                    && newer.seq > snapshot.seq
+                    && !status.outbox_flushing
+                {
+                    let display = OutboxFlushDisplay::from_snapshot(newer, locale);
+                    self.phase = Some(OutboxFlushPhase::Completed {
+                        from_tray,
+                        snapshot: newer.clone(),
+                    });
+                    return Some(OutboxFlushTransition::Finished { display, from_tray });
+                }
+                None
+            }
+            OutboxFlushPhase::RequestFailed { .. } => {
+                if let Some(newer) = status.last_outbox_flush.as_ref()
+                    && newer.remaining_pending == 0
+                    && newer.permanent_failed == 0
+                    && newer.retryable_failed == 0
+                    && newer.error.is_none()
+                    && !status.outbox_flushing
+                {
+                    self.phase = None;
+                    return Some(OutboxFlushTransition::Cleared);
+                }
+                None
+            }
+        }
+    }
+
+    pub fn clear_completed(&mut self) {
+        if matches!(
+            self.phase,
+            Some(OutboxFlushPhase::Completed { .. } | OutboxFlushPhase::RequestFailed { .. })
+        ) {
+            self.phase = None;
+        }
+    }
+}
+
 /// Resolves the raw Server URL for Settings actions (`Test Connection` and `Open Web Console`):
 /// prefers the current unsaved draft input, falling back to the runtime URL only when a CLI/env
 /// override is active and the disk-backed form field is empty.
@@ -2334,6 +2708,7 @@ pub struct TrayRenderKey {
     pub elapsed_whole_secs: Option<u64>,
     pub outbox_pending: usize,
     pub outbox_failed: usize,
+    pub outbox_flushing: bool,
     pub background_sealing_count: usize,
     pub auto_detect: bool,
     pub capture_unavailable: bool,
@@ -2374,6 +2749,7 @@ impl TrayRenderKey {
             elapsed_whole_secs,
             outbox_pending: status.outbox_pending,
             outbox_failed: status.outbox_failed,
+            outbox_flushing: status.outbox_flushing,
             background_sealing_count: status.background_sealing_count,
             auto_detect: status.auto_detect,
             capture_unavailable: status.is_microphone_unavailable(),
@@ -2576,10 +2952,11 @@ impl TrayPresentation {
             t.tray_status_idle_auto_off.to_owned()
         };
 
-        let outbox_menu_label = locale.fmt_tray_outbox(
+        let outbox_menu_label = locale.fmt_tray_outbox_status(
             status.outbox_pending,
             status.outbox_failed,
             status.background_sealing_count,
+            status.outbox_flushing,
         );
 
         let alert_menu_label = top_alert_title
@@ -5290,6 +5667,457 @@ mod tests {
             None
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flush_snap(
+        seq: u64,
+        trigger_seq: u64,
+        uploaded: usize,
+        retryable_failed: usize,
+        permanent_failed: usize,
+        remaining_pending: usize,
+        remaining_failed: usize,
+        last_error_kind: Option<&str>,
+    ) -> OutboxFlushSnapshot {
+        OutboxFlushSnapshot {
+            seq,
+            trigger_seq,
+            ignore_backoff: true,
+            attempted: uploaded + retryable_failed + permanent_failed,
+            uploaded,
+            deduplicated: 0,
+            retryable_failed,
+            permanent_failed,
+            remaining_pending,
+            remaining_failed,
+            completed_at: "2026-12-20T00:00:00Z".to_owned(),
+            last_error_kind: last_error_kind.map(str::to_owned),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn outbox_flush_ui_transitions_flush_to_empty_en_and_zh() {
+        for locale in [Locale::En, Locale::ZhCn] {
+            let mut status = sample_status();
+            status.server_configured = true;
+            status.outbox_pending = 2;
+
+            let mut ui = OutboxFlushUiState::default();
+            assert!(ui.can_trigger_flush(&status));
+
+            // 1. User clicks Upload Now -> immediate "requested" copy (never claims success).
+            let req_id = ui.begin_request(false).expect("request starts");
+            assert!(ui.is_active());
+            assert!(ui.should_show_uploading(&status));
+            assert!(!ui.can_trigger_flush(&status));
+            let d_req = ui.display_for(locale, &status).expect("requested display");
+            assert_eq!(d_req.tone, OutboxFlushTone::Normal);
+            assert_eq!(d_req.message, locale.t().feedback_outbox_flush_requested);
+
+            // Duplicate rapid click while in flight is ignored cleanly.
+            assert_eq!(ui.begin_request(false), None);
+
+            // 2. Runtime accepts request with trigger_seq = 1 and starts uploading.
+            status.outbox_flushing = true;
+            let tr_acc = ui
+                .on_request_accepted(req_id, 1, &status, locale)
+                .expect("accepted");
+            assert_eq!(
+                tr_acc,
+                OutboxFlushTransition::InProgress {
+                    display: OutboxFlushDisplay {
+                        tone: OutboxFlushTone::Normal,
+                        message: locale.t().feedback_outbox_flush_triggered.to_owned(),
+                    },
+                    from_tray: false,
+                }
+            );
+
+            // 3. Background uploader drains both items -> status_update automatically finishes UI.
+            status.outbox_flushing = false;
+            status.outbox_pending = 0;
+            status.last_outbox_flush = Some(flush_snap(1, 1, 2, 0, 0, 0, 0, None));
+            let tr_done = ui
+                .reconcile_status(&status, locale)
+                .expect("flush-to-empty completion");
+            match tr_done {
+                OutboxFlushTransition::Finished { display, from_tray } => {
+                    assert!(!from_tray);
+                    assert_eq!(display.tone, OutboxFlushTone::Normal);
+                    assert_ne!(display.message, locale.t().feedback_outbox_flush_triggered);
+                    assert_ne!(display.message, locale.t().feedback_outbox_flush_requested);
+                    match locale {
+                        Locale::En => assert!(display.message.contains("Upload complete (2")),
+                        Locale::ZhCn => assert!(display.message.contains("上传完成（已上传 2")),
+                    }
+                }
+                other => panic!("expected Finished, got {other:?}"),
+            }
+            assert!(!ui.is_active());
+            assert!(!ui.should_show_uploading(&status));
+        }
+    }
+
+    #[test]
+    fn outbox_flush_ui_handles_partial_failure_and_offline_retry_en_and_zh() {
+        for locale in [Locale::En, Locale::ZhCn] {
+            // Partial permanent failure (1 uploaded, 1 permanently failed) from Tray.
+            let mut status = sample_status();
+            status.server_configured = true;
+            status.outbox_pending = 2;
+            let mut ui = OutboxFlushUiState::default();
+            let req_id = ui.begin_request(true).unwrap();
+            let _ = ui.on_request_accepted(req_id, 1, &status, locale);
+
+            status.outbox_flushing = false;
+            status.outbox_pending = 0;
+            status.outbox_failed = 1;
+            status.last_outbox_flush = Some(flush_snap(
+                1,
+                1,
+                1,
+                0,
+                1,
+                0,
+                1,
+                Some("http_413_payload_too_large"),
+            ));
+            let tr_partial = ui
+                .reconcile_status(&status, locale)
+                .expect("partial failure transition");
+            match tr_partial {
+                OutboxFlushTransition::Finished { display, from_tray } => {
+                    assert!(from_tray);
+                    assert_eq!(display.tone, OutboxFlushTone::Error);
+                    assert_ne!(display.message, locale.t().feedback_outbox_flush_triggered);
+                    match locale {
+                        Locale::En => {
+                            assert!(display.message.contains("Uploaded 1"));
+                            assert!(display.message.contains("1 failed permanently"));
+                        }
+                        Locale::ZhCn => {
+                            assert!(display.message.contains("已上传 1 条"));
+                            assert!(display.message.contains("1 条上传失败"));
+                        }
+                    }
+                }
+                other => panic!("expected Finished, got {other:?}"),
+            }
+
+            // Offline retry (server unreachable) -> Warning tone, then auto-clears on later recovery.
+            let mut status2 = sample_status();
+            status2.server_configured = true;
+            status2.outbox_pending = 2;
+            let mut ui2 = OutboxFlushUiState::default();
+            let req2 = ui2.begin_request(false).unwrap();
+            // Rapid duplicate click from tray upgrades tray notification flag without duplicating.
+            assert_eq!(ui2.begin_request(true), None);
+            let _ = ui2.on_request_accepted(req2, 2, &status2, locale);
+
+            status2.outbox_flushing = false;
+            status2.last_outbox_flush = Some(flush_snap(
+                2,
+                2,
+                0,
+                2,
+                0,
+                2,
+                0,
+                Some("network_or_io_error"),
+            ));
+            let tr_offline = ui2
+                .reconcile_status(&status2, locale)
+                .expect("offline retry transition");
+            match tr_offline {
+                OutboxFlushTransition::Finished { display, from_tray } => {
+                    assert!(from_tray);
+                    assert_eq!(display.tone, OutboxFlushTone::Warning);
+                    match locale {
+                        Locale::En => {
+                            assert!(display.message.contains("unreachable"));
+                            assert!(display.message.contains("2 recordings"));
+                        }
+                        Locale::ZhCn => {
+                            assert!(display.message.contains("暂不可达"));
+                            assert!(display.message.contains("2 条录音"));
+                        }
+                    }
+                }
+                other => panic!("expected Finished warning, got {other:?}"),
+            }
+
+            // Background periodic retry later succeeds -> automatically updates offline warning to complete.
+            status2.outbox_pending = 0;
+            status2.last_outbox_flush = Some(flush_snap(3, 2, 2, 0, 0, 0, 0, None));
+            let tr_recovered = ui2
+                .reconcile_status(&status2, locale)
+                .expect("background recovery updates stale offline warning");
+            match tr_recovered {
+                OutboxFlushTransition::Finished { display, .. } => {
+                    assert_eq!(display.tone, OutboxFlushTone::Normal);
+                }
+                other => panic!("expected Finished normal on recovery, got {other:?}"),
+            }
+
+            // Auth failure (401) produces Error tone instead of generic unreachable copy.
+            let mut status3 = sample_status();
+            status3.server_configured = true;
+            status3.outbox_pending = 1;
+            let mut ui3 = OutboxFlushUiState::default();
+            let req3 = ui3.begin_request(false).unwrap();
+            let _ = ui3.on_request_accepted(req3, 3, &status3, locale);
+            status3.last_outbox_flush = Some(flush_snap(
+                4,
+                3,
+                0,
+                1,
+                0,
+                1,
+                0,
+                Some("http_401_unauthorized"),
+            ));
+            let tr_auth = ui3.reconcile_status(&status3, locale).unwrap();
+            match tr_auth {
+                OutboxFlushTransition::Finished { display, .. } => {
+                    assert_eq!(display.tone, OutboxFlushTone::Error);
+                    match locale {
+                        Locale::En => assert!(display.message.contains("authentication failed")),
+                        Locale::ZhCn => assert!(display.message.contains("鉴权失败")),
+                    }
+                }
+                other => panic!("expected Finished auth error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn outbox_flush_ui_handles_fast_completion_before_accept_and_server_clear() {
+        let mut status = sample_status();
+        status.server_configured = true;
+        status.outbox_pending = 1;
+
+        let mut ui = OutboxFlushUiState::default();
+        let req_id = ui.begin_request(false).unwrap();
+
+        // Status broadcast arrives BEFORE on_request_accepted returns to UI thread.
+        status.outbox_flushing = false;
+        status.outbox_pending = 0;
+        status.last_outbox_flush = Some(flush_snap(1, 1, 1, 0, 0, 0, 0, None));
+        assert_eq!(ui.reconcile_status(&status, Locale::En), None);
+
+        // When on_request_accepted arrives, it immediately resolves to Finished (never stuck!).
+        let tr = ui
+            .on_request_accepted(req_id, 1, &status, Locale::En)
+            .expect("must immediately resolve already-completed flush");
+        match tr {
+            OutboxFlushTransition::Finished { display, .. } => {
+                assert_eq!(display.tone, OutboxFlushTone::Normal);
+                assert!(display.message.contains("1 recording uploaded"));
+            }
+            other => panic!("expected immediate Finished, got {other:?}"),
+        }
+        assert!(!ui.is_active());
+
+        // Clearing server_configured while a flush is in flight clears active state cleanly.
+        let mut ui2 = OutboxFlushUiState::default();
+        let req2 = ui2.begin_request(false).unwrap();
+        let mut st2 = sample_status();
+        st2.server_configured = true;
+        st2.outbox_pending = 1;
+        let _ = ui2.on_request_accepted(req2, 5, &st2, Locale::ZhCn);
+        st2.server_configured = false;
+        assert_eq!(
+            ui2.reconcile_status(&st2, Locale::ZhCn),
+            Some(OutboxFlushTransition::Cleared)
+        );
+        assert!(!ui2.is_active());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn desktop_outbox_flush_live_offline_to_online_transitions_under_2s() {
+        use heard_recorder::chunker::{ChunkedSessionConfig, ChunkedSessionWriter};
+        use heard_recorder::runtime::{RecorderRuntime, RuntimeStartupArgs};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, mpsc};
+        use std::thread;
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "heard-desktop-live-flush-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let mut sids = Vec::new();
+        for app in ["zoom", "feishu"] {
+            let cfg = ChunkedSessionConfig::new(dir.clone(), app, 8_000, 60);
+            let mut w = ChunkedSessionWriter::create(cfg).unwrap();
+            w.write_frame(200, -200).unwrap();
+            let sealed = w.finish_and_seal().unwrap().expect("sealed");
+            sids.push(sealed.session_client_id);
+        }
+
+        RecorderConfig {
+            server_url: Some(format!("http://127.0.0.1:{port}")),
+            auth_token: Some("tok-live-desktop".to_owned()),
+            retain_uploaded: true,
+            ..RecorderConfig::default()
+        }
+        .save(&dir)
+        .unwrap();
+
+        let runtime = RecorderRuntime::spawn(RuntimeStartupArgs::new(dir.clone())).unwrap();
+        let (tx, rx) = mpsc::channel::<RuntimeStatusSnapshot>();
+        runtime.subscribe_status(Arc::new(move |snap| {
+            let _ = tx.send(snap.clone());
+        }));
+
+        // Step 1 (Offline): Click "立即上传" while server is unreachable -> must leave "正在上传…"
+        // within < 2s and show offline retry warning.
+        let mut ui = OutboxFlushUiState::default();
+        let req_off = ui.begin_request(false).unwrap();
+        let trigger_off = runtime.request_outbox_flush().unwrap();
+        let mut off_transition =
+            ui.on_request_accepted(req_off, trigger_off, &runtime.status_snapshot(), Locale::ZhCn);
+        let t_off = Instant::now();
+        while !matches!(off_transition, Some(OutboxFlushTransition::Finished { .. })) {
+            assert!(
+                t_off.elapsed() < Duration::from_secs(2),
+                "offline flush UI stayed stuck > 2s; status={:?}",
+                runtime.status_snapshot()
+            );
+            let snap = rx
+                .recv_timeout(Duration::from_millis(100))
+                .unwrap_or_else(|_| runtime.status_snapshot());
+            if let Some(tr) = ui.reconcile_status(&snap, Locale::ZhCn) {
+                off_transition = Some(tr);
+            }
+        }
+        match off_transition.unwrap() {
+            OutboxFlushTransition::Finished { display, .. } => {
+                assert_eq!(display.tone, OutboxFlushTone::Warning);
+                assert!(
+                    display.message.contains("暂不可达"),
+                    "unexpected offline ZH copy: {}",
+                    display.message
+                );
+            }
+            other => panic!("expected Finished warning, got {other:?}"),
+        }
+
+        // Step 2 (Online): Start local mock HTTP server returning 201 for both .ogg uploads,
+        // click "立即上传", and verify UI exits "正在上传…" within < 2s when outbox_pending == 0.
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let server = thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut header_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len = 0usize;
+                let mut body_start = None;
+                while body_start.is_none() {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    header_buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = header_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&header_buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some(v) = line
+                                .strip_prefix("Content-Length:")
+                                .or_else(|| line.strip_prefix("content-length:"))
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        if hdr.to_ascii_lowercase().contains("expect: 100-continue") {
+                            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                            let _ = stream.flush();
+                        }
+                        body_start = Some(pos + 4);
+                    }
+                }
+                if let Some(start) = body_start {
+                    let mut already = header_buf.len().saturating_sub(start);
+                    while already < content_len {
+                        let n = stream.read(&mut tmp).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        already += n;
+                    }
+                }
+                let body = format!(
+                    r#"{{"session_id":"live-s-{idx}","job_id":"live-j-{idx}","deduplicated":false,"status":"queued"}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let t_online = Instant::now();
+        let req_on = ui.begin_request(false).unwrap();
+        let trigger_on = runtime.request_outbox_flush().unwrap();
+        let mut on_transition =
+            ui.on_request_accepted(req_on, trigger_on, &runtime.status_snapshot(), Locale::ZhCn);
+        while !matches!(on_transition, Some(OutboxFlushTransition::Finished { .. })) {
+            assert!(
+                t_online.elapsed() < Duration::from_secs(2),
+                "online flush UI stayed stuck on 正在上传… > 2s; status={:?}",
+                runtime.status_snapshot()
+            );
+            let snap = rx
+                .recv_timeout(Duration::from_millis(50))
+                .unwrap_or_else(|_| runtime.status_snapshot());
+            if let Some(tr) = ui.reconcile_status(&snap, Locale::ZhCn) {
+                on_transition = Some(tr);
+            }
+        }
+        let elapsed = t_online.elapsed();
+        assert!(elapsed < Duration::from_secs(2));
+        match on_transition.unwrap() {
+            OutboxFlushTransition::Finished { display, .. } => {
+                assert_eq!(display.tone, OutboxFlushTone::Normal);
+                assert_ne!(display.message, Locale::ZhCn.t().feedback_outbox_flush_triggered);
+                assert!(
+                    display.message.contains("上传完成（已上传 2 条录音）"),
+                    "unexpected ZH completion copy: {}",
+                    display.message
+                );
+            }
+            other => panic!("expected Finished normal, got {other:?}"),
+        }
+        assert_eq!(runtime.status_snapshot().outbox_pending, 0);
+        assert!(!runtime.status_snapshot().outbox_flushing);
+        server.join().unwrap();
+
+        for sid in &sids {
+            let retained = dir.join("uploaded").join(sid);
+            assert!(retained.join("audio.ogg").is_file());
+            assert!(retained.join("meta.json").is_file());
+            assert!(!retained.join("upload_state.json").exists());
+        }
+
+        runtime.shutdown_and_join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

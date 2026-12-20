@@ -230,6 +230,7 @@ pub struct Strings {
     pub tray_auto_detect_meetings: &'static str,
     pub tray_toggle_auto_detect_meetings: &'static str,
     pub tray_flush_outbox: &'static str,
+    pub tray_flushing_outbox: &'static str,
     pub tray_open_web_console: &'static str,
     pub tray_hide_settings: &'static str,
     pub tray_settings: &'static str,
@@ -302,6 +303,7 @@ pub struct Strings {
     pub kv_outbox_failed: &'static str,
     pub kv_background_sealing: &'static str,
     pub flush_outbox: &'static str,
+    pub flush_outbox_uploading: &'static str,
 
     // Recording & Auto-Detect section
     pub section_recording_auto_detect: &'static str,
@@ -396,6 +398,7 @@ pub struct Strings {
     pub feedback_recording_stopped: &'static str,
     pub feedback_auto_detect_enabled: &'static str,
     pub feedback_auto_detect_disabled: &'static str,
+    pub feedback_outbox_flush_requested: &'static str,
     pub feedback_outbox_flush_triggered: &'static str,
     pub feedback_opened_web_console: &'static str,
     pub feedback_enter_server_url_before_test: &'static str,
@@ -489,6 +492,7 @@ const EN: Strings = Strings {
     tray_auto_detect_meetings: "Record Meetings Automatically",
     tray_toggle_auto_detect_meetings: "Turn Automatic Recording On / Off",
     tray_flush_outbox: "Upload Now",
+    tray_flushing_outbox: "Uploading…",
     tray_open_web_console: "Open Web Console",
     tray_hide_settings: "Hide Settings",
     tray_settings: "Settings...",
@@ -555,6 +559,7 @@ const EN: Strings = Strings {
     kv_outbox_failed: "Upload failed",
     kv_background_sealing: "Being finalized",
     flush_outbox: "Upload Now",
+    flush_outbox_uploading: "Uploading…",
 
     section_recording_auto_detect: "AUTOMATIC RECORDING",
     auto_detect_meetings: "Record meetings automatically",
@@ -643,6 +648,7 @@ const EN: Strings = Strings {
     feedback_recording_stopped: "Recording stopped. It uploads once it's finalized.",
     feedback_auto_detect_enabled: "Automatic recording is on",
     feedback_auto_detect_disabled: "Automatic recording is off",
+    feedback_outbox_flush_requested: "Upload requested…",
     feedback_outbox_flush_triggered: "Uploading…",
     feedback_opened_web_console: "Opened Web Console",
     feedback_enter_server_url_before_test: "Enter the server address first",
@@ -735,6 +741,7 @@ const ZH_CN: Strings = Strings {
     tray_auto_detect_meetings: "开会时自动录音",
     tray_toggle_auto_detect_meetings: "开启 / 关闭自动录音",
     tray_flush_outbox: "立即上传",
+    tray_flushing_outbox: "正在上传…",
     tray_open_web_console: "打开 Web 管理台",
     tray_hide_settings: "隐藏设置",
     tray_settings: "设置…",
@@ -801,6 +808,7 @@ const ZH_CN: Strings = Strings {
     kv_outbox_failed: "上传失败",
     kv_background_sealing: "正在整理的录音",
     flush_outbox: "立即上传",
+    flush_outbox_uploading: "正在上传…",
 
     section_recording_auto_detect: "自动录音",
     auto_detect_meetings: "开会时自动录音",
@@ -889,6 +897,7 @@ const ZH_CN: Strings = Strings {
     feedback_recording_stopped: "录音已停止，整理好后会自动上传。",
     feedback_auto_detect_enabled: "已开启自动录音",
     feedback_auto_detect_disabled: "已关闭自动录音",
+    feedback_outbox_flush_requested: "已请求上传…",
     feedback_outbox_flush_triggered: "正在上传…",
     feedback_opened_web_console: "已打开 Web 管理台",
     feedback_enter_server_url_before_test: "请先填写服务端地址",
@@ -1125,19 +1134,186 @@ impl Locale {
     }
 
     pub fn fmt_tray_outbox(self, pending: usize, failed: usize, sealing: usize) -> String {
+        self.fmt_tray_outbox_status(pending, failed, sealing, false)
+    }
+
+    pub fn fmt_tray_outbox_status(
+        self,
+        pending: usize,
+        failed: usize,
+        sealing: usize,
+        flushing: bool,
+    ) -> String {
+        match self {
+            Self::En => match (flushing, sealing > 0) {
+                (true, true) => format!(
+                    "Upload queue: {pending} waiting · {failed} failed (uploading…, {sealing} finishing)"
+                ),
+                (true, false) => {
+                    format!("Upload queue: {pending} waiting · {failed} failed (uploading…)")
+                }
+                (false, true) => {
+                    format!("Upload queue: {pending} waiting · {failed} failed ({sealing} finishing)")
+                }
+                (false, false) => format!("Upload queue: {pending} waiting · {failed} failed"),
+            },
+            Self::ZhCn => match (flushing, sealing > 0) {
+                (true, true) => {
+                    format!("上传队列：{pending} 等待 · {failed} 失败（正在上传…，{sealing} 整理中）")
+                }
+                (true, false) => {
+                    format!("上传队列：{pending} 等待 · {failed} 失败（正在上传…）")
+                }
+                (false, true) => {
+                    format!("上传队列：{pending} 等待 · {failed} 失败（{sealing} 整理中）")
+                }
+                (false, false) => format!("上传队列：{pending} 等待 · {failed} 失败"),
+            },
+        }
+    }
+
+    pub fn fmt_outbox_flush_error(self, err_kind: &str) -> String {
+        match self {
+            Self::En => format!("Upload check failed ({err_kind}); recordings kept locally"),
+            Self::ZhCn => format!("检查上传队列失败（{err_kind}），录音已保留在本地"),
+        }
+    }
+
+    pub fn fmt_outbox_flush_permanent_failure(
+        self,
+        uploaded: usize,
+        permanent_failed: usize,
+        retryable_failed: usize,
+    ) -> String {
+        match self {
+            Self::En => match (uploaded > 0, retryable_failed > 0) {
+                (false, false) => {
+                    if permanent_failed == 1 {
+                        "Upload failed (1 recording permanently rejected — open data folder to inspect)"
+                            .to_owned()
+                    } else {
+                        format!(
+                            "Upload failed ({permanent_failed} recordings permanently rejected — open data folder to inspect)"
+                        )
+                    }
+                }
+                (true, false) => format!(
+                    "Uploaded {uploaded}; {permanent_failed} failed permanently — open data folder to inspect"
+                ),
+                (false, true) => format!(
+                    "{permanent_failed} failed permanently; {retryable_failed} queued for background retry"
+                ),
+                (true, true) => format!(
+                    "Uploaded {uploaded}; {permanent_failed} failed permanently, {retryable_failed} queued for background retry"
+                ),
+            },
+            Self::ZhCn => match (uploaded > 0, retryable_failed > 0) {
+                (false, false) => {
+                    format!("上传失败（{permanent_failed} 条永久失败，请打开数据目录查看原因）")
+                }
+                (true, false) => {
+                    format!("已上传 {uploaded} 条，{permanent_failed} 条上传失败（请打开数据目录查看原因）")
+                }
+                (false, true) => {
+                    format!("{permanent_failed} 条上传失败，{retryable_failed} 条已排入后台重试")
+                }
+                (true, true) => format!(
+                    "已上传 {uploaded} 条，{permanent_failed} 条上传失败，{retryable_failed} 条已排入后台重试"
+                ),
+            },
+        }
+    }
+
+    pub fn fmt_outbox_flush_auth_failed(self, uploaded: usize, retryable_failed: usize) -> String {
         match self {
             Self::En => {
-                if sealing > 0 {
-                    format!("Upload queue: {pending} waiting · {failed} failed ({sealing} finishing)")
+                if uploaded > 0 {
+                    format!(
+                        "Uploaded {uploaded}; {retryable_failed} paused due to server auth error (check token)"
+                    )
                 } else {
-                    format!("Upload queue: {pending} waiting · {failed} failed")
+                    "Server authentication failed (check token); recordings kept locally for retry"
+                        .to_owned()
                 }
             }
             Self::ZhCn => {
-                if sealing > 0 {
-                    format!("上传队列：{pending} 等待 · {failed} 失败（{sealing} 整理中）")
+                if uploaded > 0 {
+                    format!(
+                        "已上传 {uploaded} 条，{retryable_failed} 条因服务端鉴权失败暂停（请检查 Token）"
+                    )
                 } else {
-                    format!("上传队列：{pending} 等待 · {failed} 失败")
+                    "服务端鉴权失败（请检查 Token），录音已保留在本地，修正后将重试".to_owned()
+                }
+            }
+        }
+    }
+
+    pub fn fmt_outbox_flush_offline_retry(
+        self,
+        uploaded: usize,
+        retryable_failed: usize,
+    ) -> String {
+        match self {
+            Self::En => {
+                if uploaded > 0 {
+                    format!(
+                        "Uploaded {uploaded}; {retryable_failed} queued for background retry (server unreachable)"
+                    )
+                } else if retryable_failed == 1 {
+                    "Server temporarily unreachable; 1 recording queued for background retry"
+                        .to_owned()
+                } else {
+                    format!(
+                        "Server temporarily unreachable; {retryable_failed} recordings queued for background retry"
+                    )
+                }
+            }
+            Self::ZhCn => {
+                if uploaded > 0 {
+                    format!(
+                        "已上传 {uploaded} 条，{retryable_failed} 条因服务端暂不可达已排入后台重试"
+                    )
+                } else {
+                    format!("服务端暂不可达，{retryable_failed} 条录音已排入后台重试")
+                }
+            }
+        }
+    }
+
+    pub fn fmt_outbox_flush_complete(self, uploaded: usize) -> String {
+        match self {
+            Self::En => match uploaded {
+                0 => "Upload complete — queue is empty".to_owned(),
+                1 => "Upload complete (1 recording uploaded)".to_owned(),
+                n => format!("Upload complete ({n} recordings uploaded)"),
+            },
+            Self::ZhCn => match uploaded {
+                0 => "上传完成，队列已清空".to_owned(),
+                n => format!("上传完成（已上传 {n} 条录音）"),
+            },
+        }
+    }
+
+    pub fn fmt_outbox_flush_remaining_waiting(
+        self,
+        uploaded: usize,
+        remaining_pending: usize,
+    ) -> String {
+        match self {
+            Self::En => {
+                if uploaded > 0 {
+                    format!("Uploaded {uploaded}; {remaining_pending} still waiting in queue")
+                } else if remaining_pending == 1 {
+                    "1 recording still waiting; queued for background retry".to_owned()
+                } else {
+                    format!("{remaining_pending} recordings still waiting; queued for background retry")
+                }
+            }
+            Self::ZhCn => {
+                if uploaded > 0 {
+                    format!("已上传 {uploaded} 条，仍有 {remaining_pending} 条等待上传")
+                } else {
+                    format!("仍有 {remaining_pending} 条等待上传，已排入后台重试")
                 }
             }
         }
