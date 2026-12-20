@@ -1995,6 +1995,31 @@ func (s *Service) ListDrafts(ctx context.Context, in ListDraftsInput) ([]EditDra
 	return out, nil
 }
 
+func (s *Service) CountDrafts(ctx context.Context, sessionID, status string) (int, error) {
+	status = strings.TrimSpace(status)
+	if status != "" && status != "pending_review" && status != "approved" && status != "rejected" {
+		return 0, validationErrorf("invalid status %q (expected pending_review, approved, or rejected)", status)
+	}
+	var (
+		sqlBuf strings.Builder
+		args   []any
+	)
+	sqlBuf.WriteString(`SELECT COUNT(*) FROM edit_drafts WHERE 1 = 1`)
+	if sessID := strings.TrimSpace(sessionID); sessID != "" {
+		sqlBuf.WriteString(` AND session_id = ?`)
+		args = append(args, sessID)
+	}
+	if status != "" {
+		sqlBuf.WriteString(` AND status = ?`)
+		args = append(args, status)
+	}
+	var count int
+	if err := s.store.Reader().QueryRowContext(ctx, sqlBuf.String(), args...).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count edit drafts: %w", err)
+	}
+	return count, nil
+}
+
 func (s *Service) ApproveDraft(ctx context.Context, draftID string) (EditDraftItem, error) {
 	return s.ApproveDraftForSession(ctx, draftID, "")
 }

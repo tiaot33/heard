@@ -176,6 +176,8 @@ func isHTTPSRequest(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimSpace(last), "https")
 }
 
+var tailscaleCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
 func isTrustedProxyAddr(remoteAddr string) bool {
 	host := strings.TrimSpace(remoteAddr)
 	if host == "" {
@@ -190,7 +192,7 @@ func isTrustedProxyAddr(remoteAddr string) bool {
 		return false
 	}
 	addr = addr.Unmap()
-	return addr.IsLoopback() || addr.IsPrivate()
+	return addr.IsLoopback() || addr.IsPrivate() || tailscaleCGNATPrefix.Contains(addr)
 }
 
 func setAudioSessionCookie(w http.ResponseWriter, r *http.Request, token string, ttl time.Duration) {

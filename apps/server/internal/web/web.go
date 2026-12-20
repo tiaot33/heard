@@ -355,6 +355,7 @@ func (h *Handler) handleListSessions(w http.ResponseWriter, r *http.Request) {
 type SessionDetailResponse struct {
 	service.SessionOverview
 	AudioAssets []service.SessionAudioAsset `json:"audio_assets"`
+	Job         *service.SessionJobStatus   `json:"job,omitempty"`
 }
 
 func (h *Handler) handleGetSessionDetail(w http.ResponseWriter, r *http.Request) {
@@ -369,9 +370,15 @@ func (h *Handler) handleGetSessionDetail(w http.ResponseWriter, r *http.Request)
 		h.writeServiceError(w, "list session audio assets", err)
 		return
 	}
+	jobStatus, err := h.appSvc.GetSessionLatestJob(r.Context(), sessionID)
+	if err != nil {
+		h.writeServiceError(w, "get session latest job", err)
+		return
+	}
 	writeJSON(w, http.StatusOK, SessionDetailResponse{
 		SessionOverview: overview,
 		AudioAssets:     assets,
+		Job:             jobStatus,
 	})
 }
 

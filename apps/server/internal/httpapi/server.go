@@ -13,11 +13,17 @@ import (
 	"log/slog"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
@@ -37,6 +43,7 @@ const (
 	defaultSearchAPILimit     = 20
 	maxSearchAPILimit         = 100
 	responseWriteDeadline     = 30 * time.Second
+	defaultUploadReadIdleTime = 60 * time.Second
 )
 
 type HandlerOption func(*Handler)
@@ -85,18 +92,34 @@ func WithPullSync(mgr *pullsync.Manager) HandlerOption {
 	}
 }
 
+func WithInboxDir(inboxDir string) HandlerOption {
+	return func(h *Handler) {
+		h.inboxDir = strings.TrimSpace(inboxDir)
+	}
+}
+
+func WithUploadReadIdleTimeout(d time.Duration) HandlerOption {
+	return func(h *Handler) {
+		if d > 0 {
+			h.uploadReadIdleTimeout = d
+		}
+	}
+}
+
 type Handler struct {
-	svc            *ingest.Service
-	appSvc         *service.Service
-	pullSync       *pullsync.Manager
-	capabilitiesFn func() Capabilities
-	webArchiveDir  string
-	webHandler     *web.Handler
-	authToken      []byte
-	maxUploadBytes int64
-	logger         *slog.Logger
-	mux            *http.ServeMux
-	inFlight       sync.WaitGroup
+	svc                   *ingest.Service
+	appSvc                *service.Service
+	pullSync              *pullsync.Manager
+	capabilitiesFn        func() Capabilities
+	webArchiveDir         string
+	inboxDir              string
+	webHandler            *web.Handler
+	authToken             []byte
+	maxUploadBytes        int64
+	uploadReadIdleTimeout time.Duration
+	logger                *slog.Logger
+	mux                   *http.ServeMux
+	inFlight              sync.WaitGroup
 }
 
 func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, logger *slog.Logger, opts ...HandlerOption) *Handler {
@@ -104,11 +127,12 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		logger = slog.Default()
 	}
 	h := &Handler{
-		svc:            svc,
-		authToken:      []byte(authToken),
-		maxUploadBytes: maxUploadBytes,
-		logger:         logger,
-		mux:            http.NewServeMux(),
+		svc:                   svc,
+		authToken:             []byte(authToken),
+		maxUploadBytes:        maxUploadBytes,
+		uploadReadIdleTimeout: defaultUploadReadIdleTime,
+		logger:                logger,
+		mux:                   http.NewServeMux(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -119,10 +143,12 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 	h.mux.HandleFunc("GET /api/v1/capabilities", h.requireAuth(h.handleCapabilities))
 	h.mux.HandleFunc("POST /api/v1/ingest/upload", h.requireAuth(h.handleUpload))
 	h.mux.HandleFunc("GET /api/v1/jobs/{job_id}", h.requireAuth(h.handleGetJob))
+	h.mux.HandleFunc("GET /api/v1/inbox/failed", h.requireAuth(h.handleListInboxFailed))
 	if h.appSvc != nil {
 		mcpHandler := mcp.NewStreamableHTTPHandler(h.appSvc, logger)
 		h.mux.Handle("/mcp", h.requireAuth(mcpHandler.ServeHTTP))
 		h.mux.HandleFunc("GET /api/v1/drafts", h.requireAuth(h.handleListDrafts))
+		h.mux.HandleFunc("GET /api/v1/drafts/count", h.requireAuth(h.handleCountDrafts))
 		h.mux.HandleFunc("POST /api/v1/drafts/batch-review", h.requireAuth(h.handleBatchReviewDrafts))
 		h.mux.HandleFunc("POST /api/v1/drafts/{draft_id}/approve", h.requireAuth(h.handleApproveDraft))
 		h.mux.HandleFunc("POST /api/v1/drafts/{draft_id}/reject", h.requireAuth(h.handleRejectDraft))
@@ -142,10 +168,13 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		h.mux.HandleFunc("POST /api/v1/voiceprint/backfill", h.requireAuth(h.handleVoiceprintBackfill))
 		h.mux.HandleFunc("GET /api/v1/jobs", h.requireAuth(h.handleListJobs))
 		h.mux.HandleFunc("POST /api/v1/jobs/{job_id}/retry", h.requireAuth(h.handleRetryJob))
+		h.mux.HandleFunc("GET /api/v1/raw-recordings", h.requireAuth(h.handleListRawRecordings))
 	}
 	if h.pullSync != nil {
 		h.mux.HandleFunc("GET /api/v1/pullsync/status", h.requireAuth(h.handlePullSyncStatus))
 		h.mux.HandleFunc("POST /api/v1/pullsync/{source}/sync", h.requireAuth(h.handlePullSyncTrigger))
+		h.mux.HandleFunc("GET /api/v1/pullsync/{source}/items", h.requireAuth(h.handlePullSyncListItems))
+		h.mux.HandleFunc("DELETE /api/v1/pullsync/{source}/tombstones", h.requireAuth(h.handlePullSyncClearTombstones))
 		h.mux.HandleFunc("POST /api/v1/pullsync/plaud/token", h.requireAuth(h.handlePlaudTokenImport))
 	}
 	if h.webHandler != nil {
@@ -246,7 +275,24 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "expected multipart/form-data request")
 		return
 	}
-	boundaryObs := newClosingBoundaryObserver(r.Body, params["boundary"])
+
+	// Enforce per-read idle timeout on the upload stream so stalled connections
+	// cannot leak goroutines or .tmp files even when Server.ReadTimeout is 0.
+	rc := http.NewResponseController(w)
+	idleTimeout := h.uploadReadIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultUploadReadIdleTime
+	}
+	defer func() {
+		_ = rc.SetReadDeadline(time.Time{})
+	}()
+
+	idleBody := &uploadIdleDeadlineReader{
+		r:           r.Body,
+		rc:          rc,
+		idleTimeout: idleTimeout,
+	}
+	boundaryObs := newClosingBoundaryObserver(idleBody, params["boundary"])
 	mr := multipart.NewReader(boundaryObs, params["boundary"])
 
 	var (
@@ -265,17 +311,18 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 		// mime/multipart wraps io.EOF on truncated headers and returns raw io.EOF after non-final boundaries, so require closing "--boundary--".
 		if err == io.EOF {
 			if !boundaryObs.SawClosingBoundary() {
-				writeError(w, http.StatusBadRequest, "truncated multipart stream: missing closing boundary")
+				if idleBody.timedOut {
+					writeError(w, http.StatusRequestTimeout, "upload read timed out")
+					return
+				}
+				writeError(w, http.StatusRequestTimeout, "truncated multipart stream: missing closing boundary")
 				return
 			}
 			break
 		}
 		if err != nil {
-			if _, isMax := errors.AsType[*http.MaxBytesError](err); isMax {
-				writeError(w, http.StatusRequestEntityTooLarge, "upload exceeds maximum allowed size")
-				return
-			}
-			writeError(w, http.StatusBadRequest, "failed reading multipart stream")
+			status, msg := classifyUploadReadError(r.Context(), err, idleBody.timedOut, "failed reading multipart stream")
+			writeError(w, status, msg)
 			return
 		}
 
@@ -289,11 +336,8 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 			raw, readErr := io.ReadAll(io.LimitReader(part, maxMetaPartBytes+1))
 			_ = part.Close()
 			if readErr != nil {
-				if _, isMax := errors.AsType[*http.MaxBytesError](readErr); isMax {
-					writeError(w, http.StatusRequestEntityTooLarge, "upload exceeds maximum allowed size")
-					return
-				}
-				writeError(w, http.StatusBadRequest, "failed reading meta part")
+				status, msg := classifyUploadReadError(r.Context(), readErr, idleBody.timedOut, "failed reading meta part")
+				writeError(w, status, msg)
 				return
 			}
 			if int64(len(raw)) > maxMetaPartBytes {
@@ -322,7 +366,8 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				if _, isRead := errors.AsType[*ingest.StreamReadError](stageErr); isRead {
-					writeError(w, http.StatusBadRequest, "failed reading uploaded audio stream")
+					status, msg := classifyUploadReadError(r.Context(), stageErr, idleBody.timedOut, "interrupted while reading uploaded audio stream")
+					writeError(w, status, msg)
 					return
 				}
 				h.logger.Error("stage audio stream failed", "err", stageErr)
@@ -335,23 +380,17 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 			_, copyErr := io.Copy(io.Discard, part)
 			_ = part.Close()
 			if copyErr != nil {
-				if _, isMax := errors.AsType[*http.MaxBytesError](copyErr); isMax {
-					writeError(w, http.StatusRequestEntityTooLarge, "upload exceeds maximum allowed size")
-					return
-				}
-				writeError(w, http.StatusBadRequest, "failed reading multipart part")
+				status, msg := classifyUploadReadError(r.Context(), copyErr, idleBody.timedOut, "failed reading multipart part")
+				writeError(w, status, msg)
 				return
 			}
 		}
 	}
 
 	// Drain multipart epilogue so MaxBytesReader enforces maxUploadBytes over the full body.
-	if _, drainErr := io.Copy(io.Discard, r.Body); drainErr != nil {
-		if _, isMax := errors.AsType[*http.MaxBytesError](drainErr); isMax {
-			writeError(w, http.StatusRequestEntityTooLarge, "upload exceeds maximum allowed size")
-			return
-		}
-		writeError(w, http.StatusBadRequest, "failed reading request body")
+	if _, drainErr := io.Copy(io.Discard, idleBody); drainErr != nil {
+		status, msg := classifyUploadReadError(r.Context(), drainErr, idleBody.timedOut, "failed reading request body")
+		writeError(w, status, msg)
 		return
 	}
 
@@ -366,6 +405,10 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 	res, err := h.svc.IngestStaged(r.Context(), meta, staged)
 	if err != nil {
+		if audioErr, ok := errors.AsType[*ingest.AudioValidationError](err); ok {
+			writeError(w, http.StatusUnprocessableEntity, audioErr.Error())
+			return
+		}
 		if valErr, ok := errors.AsType[*ingest.ValidationError](err); ok {
 			writeError(w, http.StatusBadRequest, valErr.Error())
 			return
@@ -380,6 +423,71 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusOK
 	}
 	writeJSON(w, status, res)
+}
+
+type uploadIdleDeadlineReader struct {
+	r           io.Reader
+	rc          *http.ResponseController
+	idleTimeout time.Duration
+	timedOut    bool
+}
+
+func (u *uploadIdleDeadlineReader) Read(p []byte) (int, error) {
+	if u.idleTimeout > 0 && u.rc != nil {
+		_ = u.rc.SetReadDeadline(time.Now().Add(u.idleTimeout))
+	}
+	n, err := u.r.Read(p)
+	if err != nil && isTimeoutError(err) {
+		u.timedOut = true
+	}
+	return n, err
+}
+
+func isTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// classifyUploadReadError guarantees stream read interruptions and idle timeouts
+// return retryable 408/503 status codes (never 400 Bad Request, which clients
+// treat as FailedPermanent).
+func classifyUploadReadError(ctx context.Context, err error, timedOut bool, fallbackMsg string) (int, string) {
+	if _, isMax := errors.AsType[*http.MaxBytesError](err); isMax {
+		return http.StatusRequestEntityTooLarge, "upload exceeds maximum allowed size"
+	}
+	if timedOut || isTimeoutError(err) {
+		return http.StatusRequestTimeout, "upload read timed out"
+	}
+	if errors.Is(err, context.Canceled) || (ctx != nil && ctx.Err() != nil) {
+		return http.StatusServiceUnavailable, "upload interrupted before completion"
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, http.ErrBodyReadAfterClose) {
+		return http.StatusRequestTimeout, fallbackMsg
+	}
+	if _, isRead := errors.AsType[*ingest.StreamReadError](err); isRead {
+		return http.StatusRequestTimeout, fallbackMsg
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return http.StatusRequestTimeout, fallbackMsg
+	}
+	// Interrupted multipart headers/boundaries (e.g. unexpected EOF mid-header) are also retryable.
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "eof") || strings.Contains(lower, "timeout") || strings.Contains(lower, "reset") {
+		return http.StatusRequestTimeout, fallbackMsg
+	}
+	return http.StatusRequestTimeout, fallbackMsg
 }
 
 func (h *Handler) handleGetJob(w http.ResponseWriter, r *http.Request) {
@@ -404,16 +512,61 @@ func (h *Handler) handleGetJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleListDrafts(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid query string")
+		return
+	}
+	var limit int
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n < 1 {
+			writeError(w, http.StatusBadRequest, "limit must be a positive integer")
+			return
+		}
+		limit = min(n, service.MaxDraftsLimit)
+	}
+	sessionID := q.Get("session_id")
+	status := q.Get("status")
 	drafts, err := h.appSvc.ListDrafts(r.Context(), service.ListDraftsInput{
-		SessionID: q.Get("session_id"),
-		Status:    q.Get("status"),
+		SessionID: sessionID,
+		Status:    status,
+		Limit:     limit,
 	})
 	if err != nil {
 		h.writeServiceError(w, "list drafts", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"drafts": drafts})
+	total, err := h.appSvc.CountDrafts(r.Context(), sessionID, status)
+	if err != nil {
+		h.writeServiceError(w, "count drafts", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"drafts": drafts,
+		"total":  total,
+	})
+}
+
+func (h *Handler) handleCountDrafts(w http.ResponseWriter, r *http.Request) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid query string")
+		return
+	}
+	status := strings.TrimSpace(q.Get("status"))
+	if status == "" && !q.Has("status") {
+		status = "pending_review"
+	}
+	count, err := h.appSvc.CountDrafts(r.Context(), q.Get("session_id"), status)
+	if err != nil {
+		h.writeServiceError(w, "count drafts", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"count":  count,
+		"status": status,
+	})
 }
 
 func (h *Handler) handleApproveDraft(w http.ResponseWriter, r *http.Request) {
@@ -998,6 +1151,184 @@ func (h *Handler) handleRetryJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, job)
 }
 
+func (h *Handler) handleListRawRecordings(w http.ResponseWriter, r *http.Request) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid query string")
+		return
+	}
+	var limit int
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n < 1 {
+			writeError(w, http.StatusBadRequest, "limit must be a positive integer")
+			return
+		}
+		limit = min(n, db.MaxJobsListLimit)
+	}
+	items, err := h.appSvc.ListRawRecordings(r.Context(), service.ListRawRecordingsInput{
+		Status: q.Get("status"),
+		Limit:  limit,
+	})
+	if err != nil {
+		h.writeServiceError(w, "list raw recordings", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"raw_recordings": items})
+}
+
+type InboxFailedItem struct {
+	Path       string `json:"path"`
+	Name       string `json:"name"`
+	Subdir     string `json:"subdir,omitempty"`
+	ByteSize   int64  `json:"byte_size"`
+	ModifiedAt string `json:"modified_at"`
+	HasSidecar bool   `json:"has_sidecar,omitzero"`
+}
+
+func (h *Handler) handleListInboxFailed(w http.ResponseWriter, _ *http.Request) {
+	if h.inboxDir == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []InboxFailedItem{}})
+		return
+	}
+	items, err := listFailedInboxItems(h.inboxDir)
+	if err != nil {
+		h.logger.Error("list inbox/.failed items failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func listFailedInboxItems(inboxDir string) ([]InboxFailedItem, error) {
+	absInbox, err := filepath.Abs(inboxDir)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(absInbox)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []InboxFailedItem{}, nil
+		}
+		return nil, err
+	}
+	defer root.Close()
+
+	failedInfo, err := root.Lstat(".failed")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []InboxFailedItem{}, nil
+		}
+		return nil, err
+	}
+	if !failedInfo.IsDir() || failedInfo.Mode()&os.ModeSymlink != 0 {
+		return []InboxFailedItem{}, nil
+	}
+	failedRoot, err := root.OpenRoot(".failed")
+	if err != nil {
+		return nil, err
+	}
+	defer failedRoot.Close()
+
+	items := []InboxFailedItem{}
+	scanDir := func(dirRoot *os.Root, subdir string) {
+		f, err := dirRoot.Open(".")
+		if err != nil {
+			return
+		}
+		entries, err := f.ReadDir(-1)
+		_ = f.Close()
+		if err != nil {
+			return
+		}
+		sidecars := make(map[string]bool)
+		type rawEntry struct {
+			name string
+			info os.FileInfo
+		}
+		var regulars []rawEntry
+		for _, entry := range entries {
+			name := entry.Name()
+			if strings.HasPrefix(name, ".") {
+				continue
+			}
+			info, lstatErr := dirRoot.Lstat(name)
+			if lstatErr != nil || info.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			if info.IsDir() && subdir == "" {
+				if subRoot, openErr := dirRoot.OpenRoot(name); openErr == nil {
+					subF, subErr := subRoot.Open(".")
+					if subErr == nil {
+						subEntries, _ := subF.ReadDir(-1)
+						_ = subF.Close()
+						subSidecars := make(map[string]bool)
+						var subRegulars []rawEntry
+						for _, se := range subEntries {
+							sName := se.Name()
+							if strings.HasPrefix(sName, ".") {
+								continue
+							}
+							sInfo, sErr := subRoot.Lstat(sName)
+							if sErr != nil || !sInfo.Mode().IsRegular() {
+								continue
+							}
+							if strings.HasSuffix(strings.ToLower(sName), ".meta.json") {
+								subSidecars[sName] = true
+								continue
+							}
+							subRegulars = append(subRegulars, rawEntry{name: sName, info: sInfo})
+						}
+						for _, sr := range subRegulars {
+							stem := strings.TrimSuffix(sr.name, filepath.Ext(sr.name))
+							hasSC := subSidecars[sr.name+".meta.json"] || subSidecars[stem+".meta.json"]
+							items = append(items, InboxFailedItem{
+								Path:       path.Join(name, sr.name),
+								Name:       sr.name,
+								Subdir:     name,
+								ByteSize:   sr.info.Size(),
+								ModifiedAt: sr.info.ModTime().UTC().Format(time.RFC3339),
+								HasSidecar: hasSC,
+							})
+						}
+					}
+					_ = subRoot.Close()
+				}
+				continue
+			}
+			if !info.Mode().IsRegular() {
+				continue
+			}
+			if strings.HasSuffix(strings.ToLower(name), ".meta.json") {
+				sidecars[name] = true
+				continue
+			}
+			regulars = append(regulars, rawEntry{name: name, info: info})
+		}
+		for _, reg := range regulars {
+			stem := strings.TrimSuffix(reg.name, filepath.Ext(reg.name))
+			hasSC := sidecars[reg.name+".meta.json"] || sidecars[stem+".meta.json"]
+			items = append(items, InboxFailedItem{
+				Path:       reg.name,
+				Name:       reg.name,
+				Subdir:     subdir,
+				ByteSize:   reg.info.Size(),
+				ModifiedAt: reg.info.ModTime().UTC().Format(time.RFC3339),
+				HasSidecar: hasSC,
+			})
+		}
+	}
+	scanDir(failedRoot, "")
+
+	slices.SortFunc(items, func(a, b InboxFailedItem) int {
+		if c := cmp.Compare(b.ModifiedAt, a.ModifiedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Path, b.Path)
+	})
+	return items, nil
+}
+
 func readJSONObjectBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, bool) {
 	if r.Body == nil {
 		writeError(w, http.StatusBadRequest, "request body must be a JSON object")
@@ -1079,6 +1410,72 @@ func (h *Handler) handlePullSyncTrigger(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, stats)
+}
+
+func (h *Handler) handlePullSyncListItems(w http.ResponseWriter, r *http.Request) {
+	source := strings.TrimSpace(r.PathValue("source"))
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid query string")
+		return
+	}
+	var limit int
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n < 1 {
+			writeError(w, http.StatusBadRequest, "limit must be a positive integer")
+			return
+		}
+		limit = min(n, db.MaxJobsListLimit)
+	}
+	items, err := h.pullSync.ListItems(r.Context(), source, q.Get("status"), limit)
+	if err != nil {
+		if errors.Is(err, pullsync.ErrUnknownSource) {
+			writeError(w, http.StatusNotFound, "unknown pullsync source")
+			return
+		}
+		if valErr, ok := errors.AsType[*db.ValidationError](err); ok {
+			writeError(w, http.StatusBadRequest, valErr.Error())
+			return
+		}
+		h.logger.Error("list pullsync items failed", "source", source, "err", h.pullSync.SanitizeError(err))
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handler) handlePullSyncClearTombstones(w http.ResponseWriter, r *http.Request) {
+	source := strings.TrimSpace(r.PathValue("source"))
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid query string")
+		return
+	}
+	var resetCursor bool
+	if rawReset := strings.TrimSpace(q.Get("reset_cursor")); rawReset != "" {
+		parsed, parseErr := strconv.ParseBool(rawReset)
+		if parseErr != nil {
+			writeError(w, http.StatusBadRequest, "reset_cursor must be a boolean")
+			return
+		}
+		resetCursor = parsed
+	}
+	res, err := h.pullSync.ClearTombstones(r.Context(), source, q.Get("external_id"), q.Get("status"), resetCursor)
+	if err != nil {
+		if errors.Is(err, pullsync.ErrUnknownSource) {
+			writeError(w, http.StatusNotFound, "unknown pullsync source")
+			return
+		}
+		if valErr, ok := errors.AsType[*db.ValidationError](err); ok {
+			writeError(w, http.StatusBadRequest, valErr.Error())
+			return
+		}
+		h.logger.Error("clear pullsync tombstones failed", "source", source, "err", h.pullSync.SanitizeError(err))
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (h *Handler) handlePlaudTokenImport(w http.ResponseWriter, r *http.Request) {

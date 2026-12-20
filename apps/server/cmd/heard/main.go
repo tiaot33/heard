@@ -290,6 +290,7 @@ func runServe(cfg config.Config) error {
 		return fmt.Errorf("init inbox watcher: %w", err)
 	}
 	watcher.SetLocation(loc)
+	watcher.RecoverProcessing(ctx)
 
 	emb, err := buildEmbeddingProvider(cfg)
 	if err != nil {
@@ -360,6 +361,7 @@ func runServe(cfg config.Config) error {
 		logger,
 		httpapi.WithService(appSvc),
 		httpapi.WithPullSync(pullMgr),
+		httpapi.WithInboxDir(cfg.InboxDir),
 		httpapi.WithWebHandler(webHandler),
 		httpapi.WithCapabilities(func() httpapi.Capabilities {
 			return buildCapabilitiesSnapshot(cfg, localInferMonitor, vpActive)
@@ -688,7 +690,7 @@ func buildPullSyncManager(cfg config.Config, store *db.Store, ingestSvc *ingest.
 				if err != nil || !ok {
 					return false
 				}
-				if existing.Status == db.PullSyncItemStatusDeleted {
+				if existing.Status == db.PullSyncItemStatusDeleted || existing.Status == db.PullSyncItemStatusFailed {
 					return true
 				}
 				intact, checkErr := ingestSvc.IsPullSyncItemArchiveIntact(checkCtx, existing)

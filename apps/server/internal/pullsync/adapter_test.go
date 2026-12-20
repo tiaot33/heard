@@ -52,6 +52,67 @@ func makeTestWAV(channels uint16, sampleRate uint32, durationMs int, seed byte) 
 	return buf.Bytes()
 }
 
+func makeOggPage(headerType byte, granule uint64, serial, seq uint32, payload []byte) []byte {
+	var segs []byte
+	rem := len(payload)
+	for rem >= 255 {
+		segs = append(segs, 255)
+		rem -= 255
+	}
+	segs = append(segs, byte(rem))
+
+	page := make([]byte, 0, 27+len(segs)+len(payload))
+	page = append(page, 'O', 'g', 'g', 'S', 0, headerType)
+	var u64 [8]byte
+	binary.LittleEndian.PutUint64(u64[:], granule)
+	page = append(page, u64[:]...)
+	var u32 [4]byte
+	binary.LittleEndian.PutUint32(u32[:], serial)
+	page = append(page, u32[:]...)
+	binary.LittleEndian.PutUint32(u32[:], seq)
+	page = append(page, u32[:]...)
+	page = append(page, 0, 0, 0, 0)
+	page = append(page, byte(len(segs)))
+	page = append(page, segs...)
+	page = append(page, payload...)
+
+	var crc uint32
+	for _, b := range page {
+		crc ^= uint32(b) << 24
+		for range 8 {
+			if crc&0x80000000 != 0 {
+				crc = (crc << 1) ^ 0x04c11db7
+			} else {
+				crc <<= 1
+			}
+		}
+	}
+	binary.LittleEndian.PutUint32(page[22:26], crc)
+	return page
+}
+
+func makeSyntheticOggOpus(channels uint8, sampleRate uint32, durationMs int, serial uint32) []byte {
+	var opusHead [19]byte
+	copy(opusHead[0:8], "OpusHead")
+	opusHead[8] = 1
+	opusHead[9] = channels
+	binary.LittleEndian.PutUint16(opusHead[10:12], 312)
+	binary.LittleEndian.PutUint32(opusHead[12:16], sampleRate)
+
+	var opusTags bytes.Buffer
+	opusTags.WriteString("OpusTags")
+	_ = binary.Write(&opusTags, binary.LittleEndian, uint32(5))
+	opusTags.WriteString("heard")
+	_ = binary.Write(&opusTags, binary.LittleEndian, uint32(0))
+
+	granule := uint64(max(1, durationMs)) * 48
+	var out bytes.Buffer
+	out.Write(makeOggPage(0x02, 0, serial, 0, opusHead[:]))
+	out.Write(makeOggPage(0x00, 0, serial, 1, opusTags.Bytes()))
+	out.Write(makeOggPage(0x04, granule, serial, 2, []byte{0xf8, 0xff, 0xfe}))
+	return out.Bytes()
+}
+
 type fakeAdapter struct {
 	name   string
 	pollFn func(ctx context.Context, cursor string) (PollResult, error)

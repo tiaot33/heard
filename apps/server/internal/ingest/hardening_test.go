@@ -45,7 +45,7 @@ func TestCanceledIngestDoesNotDeleteRetryArchive(t *testing.T) {
 	ctx := t.Context()
 	store, svc, dataDir := newTestEnv(t)
 
-	wav := makeTestWAV(1, 16000, 1000, 0x61)
+	wav := makeTestWAV(2, 16000, 1000, 0x61)
 	hash := sha256Hex(wav)
 	meta := Meta{
 		SchemaVersion: SchemaVersion,
@@ -246,7 +246,7 @@ func TestCodecPrecedenceOverFilenameExtension(t *testing.T) {
 	ctx := t.Context()
 	store, svc, _ := newTestEnv(t)
 
-	payload := []byte("OggS-fake-opus-payload")
+	payload := makeTestOggOpus(t, 2, 48000, 500)
 	hash := sha256Hex(payload)
 	res, err := svc.IngestStream(ctx, Meta{
 		SchemaVersion: SchemaVersion,
@@ -561,7 +561,7 @@ func TestWatcherPairedMovesLongNamesRepeatNamesAndNoSidecarTheft(t *testing.T) {
 	}
 
 	for i, seed := range []byte{0xf2, 0xf3} {
-		wav := makeTestWAV(1, 8000, 1000, seed)
+		wav := makeTestWAV(2, 8000, 1000, seed)
 		sc, _ := json.Marshal(Meta{
 			SchemaVersion: SchemaVersion, SourceType: "desktop_macos", ChannelLayout: "dual_me_remote", Codec: "wav",
 			StartedAt:  time.Date(2026, 12, 12, 16, i, 0, 0, time.UTC).Format(time.RFC3339),

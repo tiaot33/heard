@@ -12,6 +12,7 @@ import (
 const (
 	PullSyncItemStatusSynced  = "synced"
 	PullSyncItemStatusDeleted = "deleted"
+	PullSyncItemStatusFailed  = "failed"
 )
 
 var ErrPullSyncCursorConflict = errors.New("pull sync cursor updated concurrently")
@@ -33,7 +34,9 @@ type PullSyncItem struct {
 	RawRecordingID string `json:"raw_recording_id,omitempty"`
 	SHA256         string `json:"sha256,omitempty"`
 	Status         string `json:"status,omitempty"`
+	LastError      string `json:"last_error,omitempty"`
 	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at,omitempty"`
 }
 
 func (s *Store) GetPullSyncCursor(ctx context.Context, sourceName string) (PullSyncCursor, bool, error) {
@@ -251,11 +254,11 @@ func (s *Store) GetPullSyncItem(ctx context.Context, sourceName, externalID stri
 	}
 	var item PullSyncItem
 	err := s.reader.QueryRowContext(ctx, `
-		SELECT source_name, external_id, asset_id, session_id, raw_recording_id, sha256, status, created_at
+		SELECT source_name, external_id, asset_id, session_id, raw_recording_id, sha256, status, last_error, created_at, updated_at
 		FROM pull_sync_items
 		WHERE source_name = ? AND external_id = ?
 	`, sourceName, externalID).Scan(
-		&item.SourceName, &item.ExternalID, &item.AssetID, &item.SessionID, &item.RawRecordingID, &item.SHA256, &item.Status, &item.CreatedAt,
+		&item.SourceName, &item.ExternalID, &item.AssetID, &item.SessionID, &item.RawRecordingID, &item.SHA256, &item.Status, &item.LastError, &item.CreatedAt, &item.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PullSyncItem{}, false, nil
@@ -275,19 +278,166 @@ func (s *Store) RecordPullSyncItem(ctx context.Context, item PullSyncItem) error
 	if createdAt == "" {
 		createdAt = FormatTimestamp(time.Now().UTC())
 	}
+	updatedAt := strings.TrimSpace(item.UpdatedAt)
+	if updatedAt == "" {
+		updatedAt = createdAt
+	}
 	status := strings.TrimSpace(item.Status)
 	if status == "" {
 		status = PullSyncItemStatusSynced
 	}
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `
-			INSERT INTO pull_sync_items (source_name, external_id, asset_id, session_id, raw_recording_id, sha256, status, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO pull_sync_items (source_name, external_id, asset_id, session_id, raw_recording_id, sha256, status, last_error, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(source_name, external_id) DO NOTHING
-		`, item.SourceName, item.ExternalID, item.AssetID, item.SessionID, item.RawRecordingID, item.SHA256, status, createdAt)
+		`, item.SourceName, item.ExternalID, item.AssetID, item.SessionID, item.RawRecordingID, item.SHA256, status, item.LastError, createdAt, updatedAt)
 		if err != nil {
 			return fmt.Errorf("record pull sync item for %q: %w", item.SourceName, err)
 		}
 		return nil
 	})
+}
+
+func (s *Store) RecordPullSyncFailedItem(ctx context.Context, sourceName, externalID, sha256Hex, errMsg string, at time.Time) error {
+	sourceName = strings.TrimSpace(sourceName)
+	if sourceName == "" || strings.TrimSpace(externalID) == "" {
+		return &ValidationError{Msg: "source_name and external_id must not be empty"}
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	ts := FormatTimestamp(at)
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO pull_sync_items (source_name, external_id, asset_id, session_id, raw_recording_id, sha256, status, last_error, created_at, updated_at)
+			VALUES (?, ?, '', '', '', ?, ?, ?, ?, ?)
+			ON CONFLICT(source_name, external_id) DO UPDATE SET
+				sha256 = CASE WHEN excluded.sha256 != '' THEN excluded.sha256 ELSE pull_sync_items.sha256 END,
+				status = excluded.status,
+				last_error = excluded.last_error,
+				updated_at = excluded.updated_at
+			WHERE pull_sync_items.status = ?
+		`, sourceName, externalID, sha256Hex, PullSyncItemStatusFailed, errMsg, ts, ts, PullSyncItemStatusFailed)
+		if err != nil {
+			return fmt.Errorf("record failed pull sync item for %q: %w", sourceName, err)
+		}
+		return nil
+	})
+}
+
+func (s *Store) ListPullSyncItems(ctx context.Context, sourceName, status string, limit int) ([]PullSyncItem, error) {
+	sourceName = strings.TrimSpace(sourceName)
+	status = strings.TrimSpace(status)
+	if status != "" && status != PullSyncItemStatusSynced && status != PullSyncItemStatusDeleted && status != PullSyncItemStatusFailed {
+		return nil, &ValidationError{Msg: fmt.Sprintf("invalid pull sync item status %q (expected synced, deleted, or failed)", status)}
+	}
+	if limit <= 0 {
+		limit = DefaultJobsListLimit
+	}
+	limit = min(limit, MaxJobsListLimit)
+
+	var (
+		sqlBuf strings.Builder
+		args   []any
+	)
+	sqlBuf.WriteString(`
+		SELECT source_name, external_id, asset_id, session_id, raw_recording_id, sha256, status, last_error, created_at, updated_at
+		FROM pull_sync_items
+		WHERE 1 = 1
+	`)
+	if sourceName != "" {
+		sqlBuf.WriteString(` AND source_name = ?`)
+		args = append(args, sourceName)
+	}
+	if status != "" {
+		sqlBuf.WriteString(` AND status = ?`)
+		args = append(args, status)
+	}
+	sqlBuf.WriteString(` ORDER BY COALESCE(NULLIF(updated_at, ''), created_at) DESC, external_id ASC LIMIT ?`)
+	args = append(args, limit)
+
+	rows, err := s.reader.QueryContext(ctx, sqlBuf.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("list pull sync items: %w", err)
+	}
+	defer rows.Close()
+
+	out := []PullSyncItem{}
+	for rows.Next() {
+		var item PullSyncItem
+		if err := rows.Scan(
+			&item.SourceName, &item.ExternalID, &item.AssetID, &item.SessionID, &item.RawRecordingID,
+			&item.SHA256, &item.Status, &item.LastError, &item.CreatedAt, &item.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan pull sync item: %w", err)
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate pull sync items: %w", err)
+	}
+	return out, nil
+}
+
+func (s *Store) CountPullSyncItemsByStatus(ctx context.Context, sourceName string) (deletedCount int, failedCount int, err error) {
+	sourceName = strings.TrimSpace(sourceName)
+	if sourceName == "" {
+		return 0, 0, &ValidationError{Msg: "source_name must not be empty"}
+	}
+	err = s.reader.QueryRowContext(ctx, `
+		SELECT
+			COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0)
+		FROM pull_sync_items
+		WHERE source_name = ?
+	`, PullSyncItemStatusDeleted, PullSyncItemStatusFailed, sourceName).Scan(&deletedCount, &failedCount)
+	if err != nil {
+		return 0, 0, fmt.Errorf("count pull sync items for %q: %w", sourceName, err)
+	}
+	return deletedCount, failedCount, nil
+}
+
+// ClearPullSyncItems removes tombstones (status='deleted') or quarantined items (status='failed')
+// for sourceName (optionally scoped to a single externalID) so they can be re-pulled on demand.
+func (s *Store) ClearPullSyncItems(ctx context.Context, sourceName, externalID, status string) (int64, error) {
+	sourceName = strings.TrimSpace(sourceName)
+	if sourceName == "" {
+		return 0, &ValidationError{Msg: "source_name must not be empty"}
+	}
+	status = strings.TrimSpace(status)
+	if status == "" {
+		status = PullSyncItemStatusDeleted
+	}
+	if status != PullSyncItemStatusDeleted && status != PullSyncItemStatusFailed {
+		return 0, &ValidationError{Msg: fmt.Sprintf("invalid clear status %q (expected deleted or failed)", status)}
+	}
+
+	var cleared int64
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		var (
+			res sql.Result
+			err error
+		)
+		if externalID != "" {
+			res, err = tx.ExecContext(ctx, `
+				DELETE FROM pull_sync_items
+				WHERE source_name = ? AND external_id = ? AND status = ?
+			`, sourceName, externalID, status)
+		} else {
+			res, err = tx.ExecContext(ctx, `
+				DELETE FROM pull_sync_items
+				WHERE source_name = ? AND status = ?
+			`, sourceName, status)
+		}
+		if err != nil {
+			return fmt.Errorf("clear pull sync %s items for %q: %w", status, sourceName, err)
+		}
+		cleared, err = res.RowsAffected()
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return cleared, nil
 }

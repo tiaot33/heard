@@ -260,6 +260,13 @@ func probeWithFFprobe(ctx context.Context, path string, defaultLoc *time.Locatio
 			p.CreationTime = new(ts)
 		}
 	}
+	if p.CreationTime == nil {
+		if raw := extractTagCaseInsensitive(parsed.Format.Tags, "com.apple.quicktime.creationdate"); raw != "" {
+			if ts, ok := parseContainerCreationTimeInLocation(raw, defaultLoc); ok {
+				p.CreationTime = new(ts)
+			}
+		}
+	}
 	if p.CreationTime == nil && len(parsed.Streams) > 0 {
 		if raw := extractTagCaseInsensitive(parsed.Streams[0].Tags, "creation_time"); raw != "" {
 			if ts, ok := parseContainerCreationTimeInLocation(raw, defaultLoc); ok {
@@ -268,6 +275,358 @@ func probeWithFFprobe(ctx context.Context, path string, defaultLoc *time.Locatio
 		}
 	}
 	return p, nil
+}
+
+// AudioContainerInfo holds lightweight verified container facts extracted before ingesting.
+type AudioContainerInfo struct {
+	Codec        string // canonical detected codec: wav, ogg_opus, flac, m4a, mp3
+	Channels     int
+	SampleRateHz int
+	DurationMs   int64
+	CreationTime *time.Time
+}
+
+// ValidateAudioContainer performs lightweight magic-byte, container header, codec consistency,
+// and channel legality checks before accepting an audio payload into DB/archive.
+func ValidateAudioContainer(ctx context.Context, filePath, declaredCodec, channelLayout string, loc *time.Location, needProbeMeta bool) (AudioContainerInfo, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return AudioContainerInfo{}, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return AudioContainerInfo{}, err
+	}
+	fileSize := info.Size()
+	if fileSize <= 0 {
+		return AudioContainerInfo{}, audioValidationErrorf("audio file is empty")
+	}
+
+	var head [4096]byte
+	n, readErr := io.ReadFull(f, head[:min(int64(len(head)), fileSize)])
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return AudioContainerInfo{}, readErr
+	}
+	hdr := head[:n]
+
+	var detected AudioContainerInfo
+	switch {
+	case len(hdr) >= 12 && (string(hdr[0:4]) == "RIFF" || string(hdr[0:4]) == "RF64") && string(hdr[8:12]) == "WAVE":
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return AudioContainerInfo{}, err
+		}
+		wavRes, wavErr := probeWAVFile(f)
+		if wavRes.Incomplete {
+			return AudioContainerInfo{}, &AudioValidationError{Msg: "incomplete or truncated WAV container", Incomplete: true}
+		}
+		if wavErr != nil {
+			return AudioContainerInfo{}, audioValidationErrorf("invalid WAV container: %v", wavErr)
+		}
+		if wavRes.Channels < 1 || wavRes.Channels > 8 {
+			return AudioContainerInfo{}, audioValidationErrorf("invalid WAV channel count %d", wavRes.Channels)
+		}
+		if wavRes.SampleRateHz < 8000 {
+			return AudioContainerInfo{}, audioValidationErrorf("invalid WAV sample rate %d Hz", wavRes.SampleRateHz)
+		}
+		detected = AudioContainerInfo{
+			Codec:        "wav",
+			Channels:     wavRes.Channels,
+			SampleRateHz: wavRes.SampleRateHz,
+			DurationMs:   wavRes.DurationMs,
+		}
+
+	case len(hdr) >= 4 && string(hdr[0:4]) == "OggS":
+		channels, sampleRate, oggErr := inspectOggOpusHeader(hdr, fileSize)
+		if oggErr != nil {
+			return AudioContainerInfo{}, audioValidationErrorf("invalid Ogg Opus container: %v", oggErr)
+		}
+		detected = AudioContainerInfo{
+			Codec:        "ogg_opus",
+			Channels:     channels,
+			SampleRateHz: sampleRate,
+		}
+
+	case len(hdr) >= 4 && string(hdr[0:4]) == "fLaC":
+		channels, sampleRate, flacErr := inspectFLACHeader(hdr)
+		if flacErr != nil {
+			return AudioContainerInfo{}, audioValidationErrorf("invalid FLAC container: %v", flacErr)
+		}
+		detected = AudioContainerInfo{
+			Codec:        "flac",
+			Channels:     channels,
+			SampleRateHz: sampleRate,
+		}
+
+	case isISOBMFFHeader(hdr, fileSize):
+		detected = AudioContainerInfo{
+			Codec: "m4a",
+		}
+
+	case isMP3Header(hdr, fileSize):
+		channels, sampleRate, mp3Err := inspectMP3Header(f, hdr, fileSize)
+		if mp3Err != nil {
+			return AudioContainerInfo{}, audioValidationErrorf("invalid MP3 audio container: %v", mp3Err)
+		}
+		detected = AudioContainerInfo{
+			Codec:        "mp3",
+			Channels:     channels,
+			SampleRateHz: sampleRate,
+		}
+
+	default:
+		if isWAVHeaderPrefix(hdr) {
+			return AudioContainerInfo{}, &AudioValidationError{Msg: "incomplete WAV header", Incomplete: true}
+		}
+		return AudioContainerInfo{}, audioValidationErrorf("unrecognized or corrupt audio file header")
+	}
+
+	// Never blindly trust declared codec: verify declared codec matches actual container bytes.
+	// Valid RIFF/WAVE payloads are always accepted as detected "wav" so ingest forces transcoding to Ogg Opus.
+	if declaredCodec != "" && detected.Codec != "wav" && !codecMatchesDetected(declaredCodec, detected.Codec) {
+		return AudioContainerInfo{}, audioValidationErrorf("declared codec %q does not match actual audio container %q", declaredCodec, detected.Codec)
+	}
+
+	// Probe with ffprobe when needed for metadata or when pure-Go header lacks channel info (e.g. M4A).
+	needFFprobe := detected.Codec != "wav" && (needProbeMeta || detected.Channels == 0)
+	if needFFprobe {
+		if probe, probeErr := probeWithFFprobe(ctx, filePath, loc); probeErr == nil {
+			if probe.Channels > 0 {
+				detected.Channels = probe.Channels
+			}
+			if probe.SampleRateHz >= 8000 {
+				detected.SampleRateHz = probe.SampleRateHz
+			}
+			if probe.DurationMs > 0 {
+				detected.DurationMs = probe.DurationMs
+			}
+			if probe.CreationTime != nil {
+				detected.CreationTime = probe.CreationTime
+			}
+		} else if !errors.Is(probeErr, exec.ErrNotFound) {
+			if ctx.Err() != nil {
+				return AudioContainerInfo{}, ctx.Err()
+			}
+			if detected.Codec == "m4a" {
+				// M4A with valid ftyp prefix that fails ffprobe is often truncated (missing moov) or corrupt.
+				return AudioContainerInfo{}, &AudioValidationError{Msg: "corrupt or incomplete M4A/MP4 audio container", Incomplete: true}
+			}
+			return AudioContainerInfo{}, audioValidationErrorf("unreadable %s audio container: %v", detected.Codec, probeErr)
+		}
+	}
+
+	// Channel legality validation.
+	// Note: 1-channel audio labeled dual_me_remote is allowed so pipeline can fall back
+	// gracefully to single-track mixed ASR; >2 channels for dual_me_remote or out-of-range
+	// channel counts are rejected immediately at ingest time (HTTP 422).
+	if detected.Channels > 0 {
+		if detected.Channels > 8 {
+			return AudioContainerInfo{}, audioValidationErrorf("unsupported audio channel count %d (expected 1..8)", detected.Channels)
+		}
+		if channelLayout == layoutDualMeRemote && detected.Channels > 2 {
+			return AudioContainerInfo{}, audioValidationErrorf("channel_layout %q supports at most 2 channels, got %d", layoutDualMeRemote, detected.Channels)
+		}
+	} else if detected.Codec == "m4a" {
+		if _, lookErr := exec.LookPath("ffprobe"); lookErr == nil {
+			return AudioContainerInfo{}, audioValidationErrorf("M4A/MP4 container has no valid audio stream")
+		}
+	}
+
+	return detected, nil
+}
+
+func codecMatchesDetected(declared, detected string) bool {
+	if declared == detected {
+		return true
+	}
+	if (declared == "opus" || declared == "ogg_opus") && detected == "ogg_opus" {
+		return true
+	}
+	return false
+}
+
+func inspectOggOpusHeader(hdr []byte, fileSize int64) (channels int, sampleRate int, err error) {
+	if len(hdr) < 28 || string(hdr[0:4]) != "OggS" {
+		return 0, 0, errors.New("missing OggS capture pattern")
+	}
+	if hdr[4] != 0 {
+		return 0, 0, errors.New("unsupported Ogg stream structure version")
+	}
+	if hdr[5]&0x02 == 0 {
+		return 0, 0, errors.New("first Ogg page missing BOS flag")
+	}
+	numSegments := int(hdr[26])
+	pageHeaderLen := 27 + numSegments
+	if pageHeaderLen > len(hdr) {
+		return 0, 0, errors.New("truncated Ogg segment table")
+	}
+	payloadLen := 0
+	for i := range numSegments {
+		payloadLen += int(hdr[27+i])
+	}
+	pageLen := pageHeaderLen + payloadLen
+	if int64(pageLen) > fileSize || pageLen > len(hdr) {
+		return 0, 0, errors.New("truncated first Ogg page")
+	}
+	if err := verifyOggPageCRC(hdr[:pageLen]); err != nil {
+		return 0, 0, err
+	}
+	payload := hdr[pageHeaderLen:pageLen]
+	if len(payload) < 19 || string(payload[0:8]) != "OpusHead" {
+		return 0, 0, errors.New("first Ogg page is not an OpusHead identification header")
+	}
+	if payload[8] != 1 {
+		return 0, 0, errors.New("unsupported OpusHead version")
+	}
+	ch := int(payload[9])
+	if ch < 1 || ch > 8 {
+		return 0, 0, errors.New("invalid OpusHead channel count")
+	}
+	// Opus always decodes at 48 kHz; input sample rate in header may be 0 (unspecified).
+	inSR := int(binary.LittleEndian.Uint32(payload[12:16]))
+	if inSR < 8000 {
+		inSR = 48000
+	}
+	return ch, inSR, nil
+}
+
+func verifyOggPageCRC(page []byte) error {
+	if len(page) < 27 {
+		return errors.New("ogg page too short")
+	}
+	expected := binary.LittleEndian.Uint32(page[22:26])
+	var crc uint32
+	for i, b := range page {
+		if i >= 22 && i < 26 {
+			b = 0
+		}
+		crc ^= uint32(b) << 24
+		for range 8 {
+			if crc&0x80000000 != 0 {
+				crc = (crc << 1) ^ 0x04c11db7
+			} else {
+				crc <<= 1
+			}
+		}
+	}
+	if crc != expected {
+		return errors.New("invalid Ogg page CRC32")
+	}
+	return nil
+}
+
+func inspectFLACHeader(hdr []byte) (channels int, sampleRate int, err error) {
+	if len(hdr) < 42 || string(hdr[0:4]) != "fLaC" {
+		return 0, 0, errors.New("truncated FLAC header")
+	}
+	blockType := hdr[4] & 0x7f
+	blockLen := int(hdr[5])<<16 | int(hdr[6])<<8 | int(hdr[7])
+	if blockType != 0 || blockLen != 34 {
+		return 0, 0, errors.New("missing FLAC STREAMINFO block")
+	}
+	si := hdr[8:42]
+	sr := int(si[10])<<12 | int(si[11])<<4 | int(si[12]>>4)
+	ch := int((si[12]>>1)&0x07) + 1
+	if sr < 8000 {
+		return 0, 0, errors.New("invalid FLAC sample rate")
+	}
+	if ch < 1 || ch > 8 {
+		return 0, 0, errors.New("invalid FLAC channel count")
+	}
+	return ch, sr, nil
+}
+
+func isISOBMFFHeader(hdr []byte, fileSize int64) bool {
+	if len(hdr) < 12 || string(hdr[4:8]) != "ftyp" {
+		return false
+	}
+	boxSize := int64(binary.BigEndian.Uint32(hdr[0:4]))
+	if boxSize == 1 {
+		if len(hdr) < 16 {
+			return false
+		}
+		boxSize = int64(binary.BigEndian.Uint64(hdr[8:16]))
+		return boxSize >= 16 && boxSize <= fileSize
+	}
+	return boxSize >= 12 && boxSize <= fileSize
+}
+
+func isMP3Header(hdr []byte, fileSize int64) bool {
+	if len(hdr) >= 10 && string(hdr[0:3]) == "ID3" &&
+		hdr[3] < 0xff && hdr[4] < 0xff &&
+		hdr[6] < 0x80 && hdr[7] < 0x80 && hdr[8] < 0x80 && hdr[9] < 0x80 {
+		tagSize := int64(hdr[6])<<21 | int64(hdr[7])<<14 | int64(hdr[8])<<7 | int64(hdr[9])
+		return 10+tagSize < fileSize
+	}
+	_, _, ok := parseMPEGFrameHeader(hdr)
+	return ok
+}
+
+func inspectMP3Header(f *os.File, hdr []byte, fileSize int64) (channels int, sampleRate int, err error) {
+	offset := int64(0)
+	buf := hdr
+	if len(hdr) >= 10 && string(hdr[0:3]) == "ID3" {
+		tagSize := int64(hdr[6])<<21 | int64(hdr[7])<<14 | int64(hdr[8])<<7 | int64(hdr[9])
+		offset = 10 + tagSize
+		if hdr[5]&0x10 != 0 {
+			offset += 10
+		}
+		if offset >= fileSize {
+			return 0, 0, errors.New("ID3 tag exceeds file size")
+		}
+		if offset+4 <= int64(len(hdr)) {
+			buf = hdr[offset:]
+		} else {
+			if _, err := f.Seek(offset, io.SeekStart); err != nil {
+				return 0, 0, err
+			}
+			var tmp [2048]byte
+			n, rErr := io.ReadFull(f, tmp[:min(int64(len(tmp)), fileSize-offset)])
+			if rErr != nil && !errors.Is(rErr, io.EOF) && !errors.Is(rErr, io.ErrUnexpectedEOF) {
+				return 0, 0, rErr
+			}
+			buf = tmp[:n]
+		}
+	}
+	for i := 0; i+4 <= len(buf); i++ {
+		if ch, sr, ok := parseMPEGFrameHeader(buf[i:]); ok {
+			return ch, sr, nil
+		}
+	}
+	return 0, 0, errors.New("no valid MPEG audio frame header found")
+}
+
+func parseMPEGFrameHeader(b []byte) (channels int, sampleRate int, ok bool) {
+	if len(b) < 4 {
+		return 0, 0, false
+	}
+	if b[0] != 0xFF || (b[1]&0xE0) != 0xE0 {
+		return 0, 0, false
+	}
+	versionBits := (b[1] >> 3) & 0x03
+	layerBits := (b[1] >> 1) & 0x03
+	bitrateIdx := (b[2] >> 4) & 0x0F
+	sampleRateIdx := (b[2] >> 2) & 0x03
+	if versionBits == 1 || layerBits == 0 || bitrateIdx == 0 || bitrateIdx == 0x0F || sampleRateIdx == 3 {
+		return 0, 0, false
+	}
+	var srTable [3]int
+	switch versionBits {
+	case 3: // MPEG1
+		srTable = [3]int{44100, 48000, 32000}
+	case 2: // MPEG2
+		srTable = [3]int{22050, 24000, 16000}
+	case 0: // MPEG2.5
+		srTable = [3]int{11025, 12000, 8000}
+	}
+	chMode := (b[3] >> 6) & 0x03
+	if chMode == 3 {
+		channels = 1
+	} else {
+		channels = 2
+	}
+	return channels, srTable[sampleRateIdx], true
 }
 
 func extractTagCaseInsensitive(tags map[string]string, want string) string {

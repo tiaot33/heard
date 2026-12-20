@@ -32,7 +32,7 @@ func (s *Store) ListJobs(ctx context.Context, status string, limit int) ([]Job, 
 	)
 	sqlBuf.WriteString(`
 		SELECT id, COALESCE(session_id, ''), COALESCE(asset_id, ''), COALESCE(raw_recording_id, ''),
-		       job_type, status, stage,
+		       job_type, status, stage, failed_stage,
 		       attempts, max_attempts, lease_until, lease_token, last_error, created_at, updated_at
 		FROM jobs
 	`)
@@ -57,7 +57,7 @@ func (s *Store) ListJobs(ctx context.Context, status string, limit int) ([]Job, 
 		)
 		if err := rows.Scan(
 			&j.ID, &j.SessionID, &j.AssetID, &j.RawRecordingID,
-			&j.JobType, &j.Status, &j.Stage,
+			&j.JobType, &j.Status, &j.Stage, &j.FailedStage,
 			&j.Attempts, &j.MaxAttempts, &leaseUntil, &j.LeaseToken, &j.LastError, &j.CreatedAt, &j.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan job: %w", err)
@@ -124,6 +124,7 @@ func (s *Store) RetryFailedJob(ctx context.Context, jobID string, now time.Time)
 			UPDATE jobs
 			SET status = 'queued',
 			    stage = 'queued',
+			    failed_stage = '',
 			    attempts = 0,
 			    lease_until = NULL,
 			    lease_token = '',
@@ -159,13 +160,13 @@ func (s *Store) RetryFailedJob(ctx context.Context, jobID string, now time.Time)
 		var leaseUntil sql.NullString
 		if err := tx.QueryRowContext(ctx, `
 			SELECT id, COALESCE(session_id, ''), COALESCE(asset_id, ''), COALESCE(raw_recording_id, ''),
-			       job_type, status, stage,
+			       job_type, status, stage, failed_stage,
 			       attempts, max_attempts, lease_until, lease_token, last_error, created_at, updated_at
 			FROM jobs
 			WHERE id = ?
 		`, jobID).Scan(
 			&updated.ID, &updated.SessionID, &updated.AssetID, &updated.RawRecordingID,
-			&updated.JobType, &updated.Status, &updated.Stage,
+			&updated.JobType, &updated.Status, &updated.Stage, &updated.FailedStage,
 			&updated.Attempts, &updated.MaxAttempts, &leaseUntil, &updated.LeaseToken, &updated.LastError, &updated.CreatedAt, &updated.UpdatedAt,
 		); err != nil {
 			return fmt.Errorf("reload retried job %s: %w", jobID, err)
@@ -436,4 +437,119 @@ func (s *Store) RemoveUnreferencedArchivePath(ctx context.Context, storagePath s
 		return rmErr
 	})
 	return removed, err
+}
+
+func (s *Store) GetSessionLatestJob(ctx context.Context, sessionID string) (Job, bool, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return Job{}, false, &ValidationError{Msg: "session_id is required"}
+	}
+	var (
+		j          Job
+		leaseUntil sql.NullString
+	)
+	err := s.reader.QueryRowContext(ctx, `
+		SELECT id, COALESCE(session_id, ''), COALESCE(asset_id, ''), COALESCE(raw_recording_id, ''),
+		       job_type, status, stage, failed_stage,
+		       attempts, max_attempts, lease_until, lease_token, last_error, created_at, updated_at
+		FROM jobs
+		WHERE session_id = ?
+		ORDER BY CASE WHEN job_type = 'transcribe' THEN 0 ELSE 1 END, updated_at DESC, created_at DESC, id DESC
+		LIMIT 1
+	`, sessionID).Scan(
+		&j.ID, &j.SessionID, &j.AssetID, &j.RawRecordingID,
+		&j.JobType, &j.Status, &j.Stage, &j.FailedStage,
+		&j.Attempts, &j.MaxAttempts, &leaseUntil, &j.LeaseToken, &j.LastError, &j.CreatedAt, &j.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Job{}, false, nil
+	}
+	if err != nil {
+		return Job{}, false, fmt.Errorf("get latest job for session %s: %w", sessionID, err)
+	}
+	if leaseUntil.Valid {
+		j.LeaseUntil = leaseUntil.String
+	}
+	return j, true, nil
+}
+
+type RawRecordingWithJob struct {
+	RawRecording
+	LatestJobID          string
+	LatestJobStatus      string
+	LatestJobStage       string
+	LatestJobFailedStage string
+	LatestJobError       string
+}
+
+func (s *Store) ListRawRecordings(ctx context.Context, status string, limit int) ([]RawRecordingWithJob, error) {
+	status = strings.TrimSpace(status)
+	switch status {
+	case "", "queued", "processing", "done", "done_empty", "failed":
+	default:
+		return nil, &ValidationError{Msg: fmt.Sprintf("invalid raw recording status %q (expected queued, processing, done, done_empty, or failed)", status)}
+	}
+	if limit <= 0 {
+		limit = DefaultJobsListLimit
+	}
+	limit = min(limit, MaxJobsListLimit)
+
+	var (
+		sqlBuf strings.Builder
+		args   []any
+	)
+	sqlBuf.WriteString(`
+		SELECT r.id, r.sha256, COALESCE(NULLIF(r.archive_sha256, ''), r.sha256), r.storage_path, r.byte_size, r.original_filename,
+		       r.source_type, r.source_app, r.device_name, r.channel_layout, r.sample_rate_hz, r.codec,
+		       r.started_at, r.ended_at, r.duration_ms, r.title_hint, r.tags_json, r.meta_json,
+		       r.external_source, r.external_id, r.timestamp_trusted, r.status, r.episode_count,
+		       r.created_at, r.updated_at,
+		       COALESCE((SELECT j.id FROM jobs j WHERE j.raw_recording_id = r.id AND j.job_type = 'slice' ORDER BY j.updated_at DESC, j.created_at DESC LIMIT 1), ''),
+		       COALESCE((SELECT j.status FROM jobs j WHERE j.raw_recording_id = r.id AND j.job_type = 'slice' ORDER BY j.updated_at DESC, j.created_at DESC LIMIT 1), ''),
+		       COALESCE((SELECT j.stage FROM jobs j WHERE j.raw_recording_id = r.id AND j.job_type = 'slice' ORDER BY j.updated_at DESC, j.created_at DESC LIMIT 1), ''),
+		       COALESCE((SELECT j.failed_stage FROM jobs j WHERE j.raw_recording_id = r.id AND j.job_type = 'slice' ORDER BY j.updated_at DESC, j.created_at DESC LIMIT 1), ''),
+		       COALESCE((SELECT j.last_error FROM jobs j WHERE j.raw_recording_id = r.id AND j.job_type = 'slice' ORDER BY j.updated_at DESC, j.created_at DESC LIMIT 1), '')
+		FROM raw_recordings r
+		WHERE 1 = 1
+	`)
+	switch status {
+	case "done_empty":
+		sqlBuf.WriteString(` AND r.status = 'done' AND r.episode_count = 0`)
+	case "":
+	default:
+		sqlBuf.WriteString(` AND r.status = ?`)
+		args = append(args, status)
+	}
+	sqlBuf.WriteString(` ORDER BY r.updated_at DESC, r.created_at DESC, r.id DESC LIMIT ?`)
+	args = append(args, limit)
+
+	rows, err := s.reader.QueryContext(ctx, sqlBuf.String(), args...)
+	if err != nil {
+		return nil, fmt.Errorf("list raw recordings: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]RawRecordingWithJob, 0, min(limit, 32))
+	for rows.Next() {
+		var (
+			item        RawRecordingWithJob
+			tsTrusted   int
+		)
+		if err := rows.Scan(
+			&item.ID, &item.SHA256, &item.ArchiveSHA256, &item.StoragePath, &item.ByteSize, &item.OriginalFilename,
+			&item.SourceType, &item.SourceApp, &item.DeviceName, &item.ChannelLayout, &item.SampleRateHz, &item.Codec,
+			&item.StartedAt, &item.EndedAt, &item.DurationMs, &item.TitleHint, &item.TagsJSON, &item.MetaJSON,
+			&item.ExternalSource, &item.ExternalID, &tsTrusted, &item.Status, &item.EpisodeCount,
+			&item.CreatedAt, &item.UpdatedAt,
+			&item.LatestJobID, &item.LatestJobStatus, &item.LatestJobStage, &item.LatestJobFailedStage, &item.LatestJobError,
+		); err != nil {
+			return nil, fmt.Errorf("scan raw recording: %w", err)
+		}
+		item.TimestampTrusted = tsTrusted != 0
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate raw recordings: %w", err)
+	}
+	return out, nil
 }

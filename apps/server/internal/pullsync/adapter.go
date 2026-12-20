@@ -10,7 +10,6 @@ import (
 	"io"
 	"log/slog"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -64,8 +63,17 @@ type SyncStats struct {
 	Pages      int    `json:"pages"`
 	Ingested   int    `json:"ingested"`
 	Skipped    int    `json:"skipped"`
+	Failed     int    `json:"failed,omitzero"`
 	Cursor     string `json:"cursor"`
 }
+
+type permanentItemError struct {
+	err    error
+	sha256 string
+}
+
+func (e *permanentItemError) Error() string { return e.err.Error() }
+func (e *permanentItemError) Unwrap() error { return e.err }
 
 type RunnerConfig struct {
 	Store          *db.Store
@@ -266,7 +274,7 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 				return stats, fmt.Errorf("check dedup %s/%s: %s", safeSource, safeID, sanitized)
 			}
 			if seen {
-				if existingItem.Status == db.PullSyncItemStatusDeleted {
+				if existingItem.Status == db.PullSyncItemStatusDeleted || existingItem.Status == db.PullSyncItemStatusFailed {
 					stats.Skipped++
 					continue
 				}
@@ -281,6 +289,21 @@ func (r *Runner) SyncOnce(ctx context.Context, adapter SourceAdapter) (SyncStats
 			if err != nil {
 				if ctx.Err() != nil {
 					return stats, ctx.Err()
+				}
+				if permErr, isPerm := errors.AsType[*permanentItemError](err); isPerm {
+					sanitized := r.sanitizeErr(permErr, sourceName, extID)
+					if recErr := r.store.RecordPullSyncFailedItem(ctx, sourceName, extID, permErr.sha256, sanitized, r.now().UTC()); recErr != nil {
+						recSanitized := r.sanitizeErr(recErr, sourceName, extID)
+						r.recordError(ctx, sourceName, version, recSanitized)
+						return stats, fmt.Errorf("quarantine failed item %s/%s: %s", safeSource, safeID, recSanitized)
+					}
+					r.logger.Warn("pullsync quarantined permanently invalid item; continuing page",
+						"source", safeSource,
+						"external_id", safeID,
+						"err", sanitized,
+					)
+					stats.Failed++
+					continue
 				}
 				sanitized := r.sanitizeErr(err, sourceName, extID)
 				r.recordError(ctx, sourceName, version, sanitized)
@@ -349,6 +372,9 @@ func (r *Runner) ingestItem(ctx context.Context, sourceName, extID string, item 
 
 	rc, err := item.OpenAudio(itemCtx)
 	if err != nil {
+		if errors.Is(err, ErrPlaudFileTooLarge) {
+			return ingest.Result{}, &permanentItemError{err: fmt.Errorf("open audio stream: %w", err)}
+		}
 		return ingest.Result{}, fmt.Errorf("open audio stream: %w", err)
 	}
 
@@ -386,47 +412,69 @@ func (r *Runner) ingestItem(ctx context.Context, sourceName, extID string, item 
 		return ingest.Result{}, fmt.Errorf("close audio stream: %w", streamCloseErr)
 	}
 
+	completeDownloadVerified := false
 	if item.ExpectedBytes != nil {
 		if *item.ExpectedBytes <= 0 || staged.ByteSize != *item.ExpectedBytes {
 			return ingest.Result{}, fmt.Errorf("audio size mismatch: expected %d bytes, got %d", *item.ExpectedBytes, staged.ByteSize)
 		}
+		completeDownloadVerified = true
 	}
 	if expectedHash := strings.ToLower(strings.TrimSpace(item.ExpectedSHA256)); expectedHash != "" {
 		if staged.SHA256 != expectedHash {
 			return ingest.Result{}, errors.New("audio sha256 mismatch with source metadata")
 		}
+		completeDownloadVerified = true
+	}
+	if staged.ByteSize == 0 {
+		return ingest.Result{}, &permanentItemError{err: errors.New("empty audio payload"), sha256: staged.SHA256}
 	}
 
-	isWAV := strings.EqualFold(strings.TrimSpace(item.Codec), "wav") || strings.EqualFold(filepath.Ext(origFilename), ".wav")
-
-	probe, probeErr := ingest.ProbeAudio(itemCtx, staged.TempPath)
-	if probe.Incomplete {
-		return ingest.Result{}, errors.New("incomplete audio stream (truncated WAV container)")
-	}
-	if probeErr != nil && !errors.Is(probeErr, exec.ErrNotFound) && itemCtx.Err() == nil {
-		if retryProbe, retryErr := ingest.ProbeAudio(itemCtx, staged.TempPath); retryErr == nil {
-			probe = retryProbe
-			probeErr = nil
-		} else {
-			if retryProbe.Incomplete {
-				return ingest.Result{}, errors.New("incomplete audio stream (truncated WAV container)")
+	declaredCodec := strings.TrimSpace(item.Codec)
+	declaredLayout := strings.TrimSpace(item.ChannelLayout)
+	containerInfo, valErr := ingest.ValidateAudioContainer(itemCtx, staged.TempPath, declaredCodec, declaredLayout, r.location, true)
+	if valErr != nil {
+		if itemCtx.Err() != nil {
+			return ingest.Result{}, itemCtx.Err()
+		}
+		if audioVal, ok := errors.AsType[*ingest.AudioValidationError](valErr); ok {
+			if audioVal.Incomplete && !completeDownloadVerified {
+				return ingest.Result{}, errors.New("incomplete audio stream: " + audioVal.Error())
 			}
-			probeErr = retryErr
+			return ingest.Result{}, &permanentItemError{err: audioVal, sha256: staged.SHA256}
+		}
+		return ingest.Result{}, fmt.Errorf("validate audio container: %w", valErr)
+	}
+
+	// ProbeAudioInLocation extracts creation_time and duration if ValidateAudioContainer didn't need ffprobe.
+	probe := ingest.AudioProbe{
+		Channels:     containerInfo.Channels,
+		SampleRateHz: containerInfo.SampleRateHz,
+		DurationMs:   containerInfo.DurationMs,
+		CreationTime: containerInfo.CreationTime,
+	}
+	var probeErr error
+	if containerInfo.Codec != "wav" && probe.DurationMs == 0 && probe.CreationTime == nil {
+		if p, pErr := ingest.ProbeAudioInLocation(itemCtx, staged.TempPath, r.location); pErr == nil {
+			if p.Channels > 0 {
+				probe.Channels = p.Channels
+			}
+			if p.SampleRateHz >= 8000 {
+				probe.SampleRateHz = p.SampleRateHz
+			}
+			if p.DurationMs > 0 {
+				probe.DurationMs = p.DurationMs
+			}
+			if p.CreationTime != nil {
+				probe.CreationTime = p.CreationTime
+			}
+		} else if !errors.Is(pErr, exec.ErrNotFound) {
+			probeErr = pErr
 		}
 	}
-	if probeErr == nil && probe.Incomplete {
-		return ingest.Result{}, errors.New("incomplete audio stream (truncated WAV container)")
-	}
-	if isWAV && probeErr != nil {
-		return ingest.Result{}, errors.New("incomplete or invalid WAV container")
-	}
-	if !isWAV && probeErr != nil && !errors.Is(probeErr, exec.ErrNotFound) {
-		return ingest.Result{}, errors.New("incomplete or unreadable audio container")
-	}
 
-	channelLayout := strings.TrimSpace(item.ChannelLayout)
+	channelLayout := declaredLayout
 	if channelLayout == "" {
-		if probeErr == nil && probe.Channels >= 2 {
+		if probe.Channels >= 2 {
 			channelLayout = "stereo_mixed"
 		} else {
 			channelLayout = "mono_mixed"
@@ -434,14 +482,14 @@ func (r *Runner) ingestItem(ctx context.Context, sourceName, extID string, item 
 	}
 
 	var sampleRatePtr *int
-	if probeErr == nil && probe.SampleRateHz >= 8000 {
+	if probe.SampleRateHz >= 8000 {
 		sampleRatePtr = new(probe.SampleRateHz)
 	}
 
 	var durationPtr *int64
 	if item.DurationMs != nil && *item.DurationMs > 0 {
 		durationPtr = new(*item.DurationMs)
-	} else if probeErr == nil && probe.DurationMs > 0 {
+	} else if probe.DurationMs > 0 {
 		durationPtr = new(probe.DurationMs)
 	}
 
@@ -492,7 +540,7 @@ func (r *Runner) ingestItem(ctx context.Context, sourceName, extID string, item 
 		DeviceName:     cmp.Or(strings.TrimSpace(item.DeviceName), sourceName),
 		ChannelLayout:  channelLayout,
 		SampleRateHz:   sampleRatePtr,
-		Codec:          strings.TrimSpace(item.Codec),
+		Codec:          cmp.Or(declaredCodec, containerInfo.Codec),
 		StartedAt:      startTime.Format(time.RFC3339Nano),
 		EndedAt:        endedAt,
 		DurationMs:     durationPtr,
@@ -509,6 +557,12 @@ func (r *Runner) ingestItem(ctx context.Context, sourceName, extID string, item 
 		PullSyncExternalID: extID,
 	})
 	if err != nil {
+		if audioVal, ok := errors.AsType[*ingest.AudioValidationError](err); ok && (!audioVal.Incomplete || completeDownloadVerified) {
+			return ingest.Result{}, &permanentItemError{err: audioVal, sha256: staged.SHA256}
+		}
+		if valErr, ok := errors.AsType[*ingest.ValidationError](err); ok {
+			return ingest.Result{}, &permanentItemError{err: valErr, sha256: staged.SHA256}
+		}
 		return ingest.Result{}, fmt.Errorf("ingest staged audio: %w", err)
 	}
 

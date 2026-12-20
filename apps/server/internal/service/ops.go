@@ -544,11 +544,24 @@ type JobItem struct {
 	JobType        string `json:"job_type"`
 	Status         string `json:"status"`
 	Stage          string `json:"stage"`
+	FailedStage    string `json:"failed_stage,omitempty"`
 	Attempts       int    `json:"attempts"`
 	MaxAttempts    int    `json:"max_attempts"`
 	LastError      string `json:"last_error,omitempty"`
 	CreatedAt      string `json:"created_at"`
 	UpdatedAt      string `json:"updated_at"`
+}
+
+type SessionJobStatus struct {
+	JobID        string `json:"job_id"`
+	JobType      string `json:"job_type"`
+	Status       string `json:"status"`
+	Stage        string `json:"stage"`
+	FailedStage  string `json:"failed_stage,omitempty"`
+	Attempts     int    `json:"attempts"`
+	MaxAttempts  int    `json:"max_attempts"`
+	ErrorMessage string `json:"error_message,omitempty"`
+	UpdatedAt    string `json:"updated_at"`
 }
 
 type ListJobsInput struct {
@@ -565,12 +578,112 @@ func toJobItem(j db.Job) JobItem {
 		JobType:        j.JobType,
 		Status:         j.Status,
 		Stage:          j.Stage,
+		FailedStage:    j.FailedStage,
 		Attempts:       j.Attempts,
 		MaxAttempts:    j.MaxAttempts,
 		LastError:      j.LastError,
 		CreatedAt:      j.CreatedAt,
 		UpdatedAt:      j.UpdatedAt,
 	}
+}
+
+func (s *Service) GetSessionLatestJob(ctx context.Context, sessionID string) (*SessionJobStatus, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, validationErrorf("session_id is required")
+	}
+	job, ok, err := s.store.GetSessionLatestJob(ctx, sessionID)
+	if err != nil {
+		if valErr, isVal := errors.AsType[*db.ValidationError](err); isVal {
+			return nil, &ValidationError{Msg: valErr.Msg}
+		}
+		return nil, fmt.Errorf("get session latest job: %w", err)
+	}
+	if !ok {
+		return nil, nil
+	}
+	return &SessionJobStatus{
+		JobID:        job.ID,
+		JobType:      job.JobType,
+		Status:       job.Status,
+		Stage:        job.Stage,
+		FailedStage:  job.FailedStage,
+		Attempts:     job.Attempts,
+		MaxAttempts:  job.MaxAttempts,
+		ErrorMessage: job.LastError,
+		UpdatedAt:    job.UpdatedAt,
+	}, nil
+}
+
+type RawRecordingItem struct {
+	RawRecordingID       string `json:"raw_recording_id"`
+	OriginalFilename     string `json:"original_filename"`
+	SourceType           string `json:"source_type"`
+	SourceApp            string `json:"source_app,omitempty"`
+	DeviceName           string `json:"device_name,omitempty"`
+	Codec                string `json:"codec"`
+	DurationMs           int64  `json:"duration_ms"`
+	ByteSize             int64  `json:"byte_size"`
+	StartedAt            string `json:"started_at"`
+	EndedAt              string `json:"ended_at"`
+	Status               string `json:"status"`
+	EffectiveStatus      string `json:"effective_status"`
+	DoneEmpty            bool   `json:"done_empty,omitzero"`
+	EpisodeCount         int    `json:"episode_count"`
+	LatestJobID          string `json:"latest_job_id,omitempty"`
+	LatestJobStatus      string `json:"latest_job_status,omitempty"`
+	LatestJobStage       string `json:"latest_job_stage,omitempty"`
+	LatestJobFailedStage string `json:"latest_job_failed_stage,omitempty"`
+	LatestJobError       string `json:"latest_job_error,omitempty"`
+	CreatedAt            string `json:"created_at"`
+	UpdatedAt            string `json:"updated_at"`
+}
+
+type ListRawRecordingsInput struct {
+	Status string
+	Limit  int
+}
+
+func (s *Service) ListRawRecordings(ctx context.Context, in ListRawRecordingsInput) ([]RawRecordingItem, error) {
+	rows, err := s.store.ListRawRecordings(ctx, in.Status, in.Limit)
+	if err != nil {
+		if valErr, ok := errors.AsType[*db.ValidationError](err); ok {
+			return nil, &ValidationError{Msg: valErr.Msg}
+		}
+		return nil, fmt.Errorf("list raw recordings: %w", err)
+	}
+	out := make([]RawRecordingItem, len(rows))
+	for i, r := range rows {
+		doneEmpty := r.Status == "done" && r.EpisodeCount == 0
+		effStatus := r.Status
+		if doneEmpty {
+			effStatus = "done_empty"
+		}
+		out[i] = RawRecordingItem{
+			RawRecordingID:       r.ID,
+			OriginalFilename:     r.OriginalFilename,
+			SourceType:           r.SourceType,
+			SourceApp:            r.SourceApp,
+			DeviceName:           r.DeviceName,
+			Codec:                r.Codec,
+			DurationMs:           r.DurationMs,
+			ByteSize:             r.ByteSize,
+			StartedAt:            r.StartedAt,
+			EndedAt:              r.EndedAt,
+			Status:               r.Status,
+			EffectiveStatus:      effStatus,
+			DoneEmpty:            doneEmpty,
+			EpisodeCount:         r.EpisodeCount,
+			LatestJobID:          r.LatestJobID,
+			LatestJobStatus:      r.LatestJobStatus,
+			LatestJobStage:       r.LatestJobStage,
+			LatestJobFailedStage: r.LatestJobFailedStage,
+			LatestJobError:       r.LatestJobError,
+			CreatedAt:            r.CreatedAt,
+			UpdatedAt:            r.UpdatedAt,
+		}
+	}
+	return out, nil
 }
 
 func (s *Service) ListJobs(ctx context.Context, in ListJobsInput) ([]JobItem, error) {

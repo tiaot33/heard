@@ -462,8 +462,8 @@ func (a *AnkerLarkAdapter) Poll(ctx context.Context, cursor string) (PollResult,
 		headExpectedBytes := media.contentLength
 		items = append(items, PulledRecording{
 			ExternalID:       token,
-			DeviceName:       "anker_bean",
-			SourceApp:        "feishu_minutes",
+			DeviceName:       "anker_work",
+			SourceApp:        "anker_work",
 			Codec:            codec,
 			OriginalFilename: origFilename,
 			StartedAt:        startedAt,
