@@ -3,7 +3,10 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"net/url"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -294,5 +297,201 @@ func TestConcurrentColdOpenInitSchema(t *testing.T) {
 		if stateCount != 1 {
 			t.Fatalf("trial %d search_index_state count = %d, want 1", trial, stateCount)
 		}
+	}
+}
+
+func TestBuildDSN(t *testing.T) {
+	tests := []struct {
+		name       string
+		absPath    string
+		wantPrefix string
+	}{
+		{
+			name:       "unix absolute",
+			absPath:    "/tmp/heard.db",
+			wantPrefix: "file:///tmp/heard.db",
+		},
+		{
+			name:       "unix spaces and chinese",
+			absPath:    "/tmp/dir with space/中文/heard.db",
+			wantPrefix: "file:///tmp/dir%20with%20space/%E4%B8%AD%E6%96%87/heard.db",
+		},
+		{
+			name:       "windows uppercase drive backslash",
+			absPath:    `C:\dir\heard.db`,
+			wantPrefix: "file:///C:/dir/heard.db",
+		},
+		{
+			name:       "windows lowercase drive backslash spaces chinese",
+			absPath:    `c:\dir with space\中文\heard.db`,
+			wantPrefix: "file:///c:/dir%20with%20space/%E4%B8%AD%E6%96%87/heard.db",
+		},
+		{
+			name:       "windows uppercase drive forward slash spaces chinese",
+			absPath:    "C:/dir with space/中文/heard.db",
+			wantPrefix: "file:///C:/dir%20with%20space/%E4%B8%AD%E6%96%87/heard.db",
+		},
+		{
+			name:       "windows unc backslash",
+			absPath:    `\\server\share\heard.db`,
+			wantPrefix: "file:////server/share/heard.db",
+		},
+		{
+			name:       "windows unc spaces chinese",
+			absPath:    `\\server\share with space\中文\heard.db`,
+			wantPrefix: "file:////server/share%20with%20space/%E4%B8%AD%E6%96%87/heard.db",
+		},
+		{
+			name:       "windows unc forward slash",
+			absPath:    "//server/share/heard.db",
+			wantPrefix: "file:////server/share/heard.db",
+		},
+		{
+			name:       "windows verbatim long path",
+			absPath:    `\\?\C:\dir\heard.db`,
+			wantPrefix: "file:///%5C%5C%3F%5CC:%5Cdir%5Cheard.db",
+		},
+	}
+
+	for _, tc := range tests {
+		for _, write := range []bool{true, false} {
+			mode := "read"
+			if write {
+				mode = "write"
+			}
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				dsn := buildDSN(tc.absPath, write)
+				prefix, rawQuery, ok := strings.Cut(dsn, "?")
+				if !ok {
+					t.Fatalf("buildDSN(%q, %v) = %q, missing query", tc.absPath, write, dsn)
+				}
+				if prefix != tc.wantPrefix {
+					t.Fatalf("buildDSN(%q, %v) prefix = %q, want %q", tc.absPath, write, prefix, tc.wantPrefix)
+				}
+
+				parsed, err := url.Parse(dsn)
+				if err != nil {
+					t.Fatalf("url.Parse(%q) failed: %v", dsn, err)
+				}
+				if parsed.Scheme != "file" {
+					t.Fatalf("scheme = %q, want file", parsed.Scheme)
+				}
+				if parsed.Host != "" {
+					t.Fatalf("host = %q, want empty authority for SQLite URI", parsed.Host)
+				}
+
+				q, err := url.ParseQuery(rawQuery)
+				if err != nil {
+					t.Fatalf("url.ParseQuery(%q) failed: %v", rawQuery, err)
+				}
+				pragmas := q["_pragma"]
+				wantPragmas := []string{"foreign_keys(ON)", "busy_timeout(5000)"}
+				if write {
+					wantPragmas = append(wantPragmas, "synchronous(NORMAL)")
+					if got := q.Get("_txlock"); got != "immediate" {
+						t.Fatalf("_txlock = %q, want immediate", got)
+					}
+				} else {
+					wantPragmas = append(wantPragmas, "query_only(ON)")
+					if got := q.Get("_txlock"); got != "" {
+						t.Fatalf("_txlock = %q, want empty for reader", got)
+					}
+				}
+				if !slices.Equal(pragmas, wantPragmas) {
+					t.Fatalf("_pragma = %v, want %v", pragmas, wantPragmas)
+				}
+			})
+		}
+	}
+}
+
+func TestBuildDSNSQLiteURIValidation(t *testing.T) {
+	ctx := t.Context()
+
+	brokenDB, err := sql.Open("sqlite", "file://C:/nonexistent-heard-dir/heard.db?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("sql.Open broken URI: %v", err)
+	}
+	err = brokenDB.PingContext(ctx)
+	_ = brokenDB.Close()
+	if err == nil || !strings.Contains(err.Error(), "invalid uri authority") {
+		t.Fatalf("expected broken authority URI to fail with invalid uri authority, got: %v", err)
+	}
+
+	paths := []struct {
+		name      string
+		path      string
+		isNetwork bool
+	}{
+		{name: "windows drive uppercase", path: `C:\nonexistent-heard-dir\sub\heard.db`},
+		{name: "windows drive lowercase spaces chinese", path: `c:\nonexistent heard\中文\heard.db`},
+		{name: "windows drive forward slash", path: "C:/nonexistent heard/中文/heard.db"},
+		{name: "windows verbatim long path", path: `\\?\C:\nonexistent-heard-dir\sub\heard.db`},
+		{name: "windows unc", path: `\\nonexistent-heard-host\share\heard.db`, isNetwork: true},
+	}
+
+	for _, tc := range paths {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.isNetwork && runtime.GOOS == "windows" {
+				t.Skip("skip live UNC open on Windows to avoid SMB network timeout")
+			}
+			for _, write := range []bool{true, false} {
+				dsn := buildDSN(tc.path, write) + "&mode=ro"
+				conn, err := sql.Open("sqlite", dsn)
+				if err != nil {
+					t.Fatalf("sql.Open(%q): %v", dsn, err)
+				}
+				err = conn.PingContext(ctx)
+				_ = conn.Close()
+				if err != nil && strings.Contains(err.Error(), "invalid uri authority") {
+					t.Fatalf("SQLite rejected URI authority for %q: %v", dsn, err)
+				}
+			}
+		})
+	}
+}
+
+func TestOpenPathWithSpacesAndChinese(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "dir with space", "中文目录", "heard.db")
+
+	store, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, started_at, ended_at, created_at, updated_at)
+		VALUES ('sess-unicode', '中文会议记录', 'desktop_windows', ?, ?, ?, ?)
+	`, now, now, now, now); err != nil {
+		_ = store.Close()
+		t.Fatalf("insert session: %v", err)
+	}
+
+	if _, err := store.Reader().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, started_at, ended_at, created_at, updated_at)
+		VALUES ('sess-ro-fail', 'should fail', 'desktop_windows', ?, ?, ?, ?)
+	`, now, now, now, now); err == nil {
+		_ = store.Close()
+		t.Fatal("expected reader connection to reject writes")
+	}
+
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	reopened, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer reopened.Close()
+
+	var title string
+	if err := reopened.Reader().QueryRowContext(ctx, `SELECT title FROM sessions WHERE id = 'sess-unicode'`).Scan(&title); err != nil {
+		t.Fatalf("read persisted session after reopen: %v", err)
+	}
+	if title != "中文会议记录" {
+		t.Fatalf("title = %q, want %q", title, "中文会议记录")
 	}
 }

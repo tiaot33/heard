@@ -87,10 +87,34 @@ func buildDSN(absPath string, write bool) string {
 	}
 	u := url.URL{
 		Scheme:   "file",
-		Path:     filepath.ToSlash(absPath),
+		Path:     sqliteURIPath(absPath),
 		RawQuery: q.Encode(),
 	}
 	return u.String()
+}
+
+func sqliteURIPath(absPath string) string {
+	if strings.HasPrefix(absPath, `\\?\`) {
+		return "/" + absPath
+	}
+	p := filepath.ToSlash(absPath)
+	if isWindowsDrivePath(p) {
+		return "/" + strings.ReplaceAll(p, `\`, "/")
+	}
+	if strings.HasPrefix(p, `\\`) {
+		return strings.ReplaceAll(p, `\`, "/")
+	}
+	if !strings.HasPrefix(p, "/") {
+		return "/" + p
+	}
+	return p
+}
+
+func isWindowsDrivePath(p string) bool {
+	return len(p) >= 3 &&
+		((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
+		p[1] == ':' &&
+		(p[2] == '/' || p[2] == '\\')
 }
 
 func configureWriter(ctx context.Context, db *sql.DB) error {
