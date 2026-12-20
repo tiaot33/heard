@@ -180,6 +180,11 @@
     rawStatusFilter: "",
     rawRecordings: [],
     inboxFailedItems: [],
+    storageBreakdown: null,
+    pendingPruneCategories: [],
+    pruningStorage: false,
+    backups: [],
+    creatingBackup: false,
     pullSyncSources: [],
     pullSyncInFlight: {},
     selectedFile: null,
@@ -205,6 +210,8 @@
     jobsReqSeq: 0,
     rawRecordingsReqSeq: 0,
     inboxFailedReqSeq: 0,
+    storageReqSeq: 0,
+    backupsReqSeq: 0,
     pullSyncReqSeq: 0,
   };
 
@@ -800,6 +807,8 @@
     }
     const rerunBar = $("detail-rerun-bar");
     if (rerunBar) rerunBar.classList.add("hidden");
+    const echoBanner = $("detail-echo-banner");
+    if (echoBanner) echoBanner.classList.add("hidden");
     const dupSec = $("detail-duplicate-sessions-section");
     if (dupSec) dupSec.classList.add("hidden");
     const dupList = $("detail-duplicate-sessions");
@@ -904,7 +913,16 @@
     } else if (state.activeTab === "hotwords") {
       await loadHotwords();
     } else if (state.activeTab === "ops") {
-      await Promise.all([loadOpsStatus(), loadJobs(), loadRawRecordings(), loadInboxFailed(), loadVoiceprintStatus(), loadPullSyncStatus()]);
+      await Promise.all([
+        loadOpsStatus(),
+        loadJobs(),
+        loadRawRecordings(),
+        loadInboxFailed(),
+        loadStorageBreakdown(),
+        loadBackups(),
+        loadVoiceprintStatus(),
+        loadPullSyncStatus(),
+      ]);
     }
     scheduleLiveRefresh();
   }
@@ -1591,6 +1609,7 @@
     renderDetailDuplicateInfo(detail);
     renderDetailJobBanner(detail);
     renderDetailRerunBar(detail);
+    renderDetailEchoWarning(detail);
 
     const tagsEl = $("detail-tags");
     tagsEl.replaceChildren();
@@ -1598,9 +1617,11 @@
       tagsEl.appendChild(el("span", "tag-pill tag-static", `#${t}`));
     }
 
-    const assets = buildAudioAssetTimeline(detail);
+    const allAssets = buildAudioAssetTimeline(detail);
+    const assets = detail.audio_pruned ? [] : allAssets.filter((a) => !a.audio_pruned);
     const sameAssetList =
       options.preserveAudio &&
+      !detail.audio_pruned &&
       state.selectedAudioAssets.length === assets.length &&
       assets.every((a, idx) => state.selectedAudioAssets[idx] && state.selectedAudioAssets[idx].asset_id === a.asset_id);
     if (!sameAssetList) {
@@ -1611,7 +1632,7 @@
       const assetInfo = $("detail-asset-info");
 
       assetSelect.replaceChildren();
-      if (assets.length === 0) {
+      if (detail.audio_pruned || assets.length === 0) {
         state.selectedAssetId = "";
         state.pendingSeek = null;
         state.audioRetriedSrc = "";
@@ -1620,6 +1641,10 @@
         audioEl.load();
         assetSelect.classList.add("hidden");
         assetInfo.textContent = "";
+        audioEmpty.textContent =
+          detail.audio_pruned || (allAssets.length > 0 && assets.length === 0)
+            ? "原声音频已清理释放磁盘，逐字稿与 AI 摘要完整保留。"
+            : "该会话暂无可播放的原声文件。";
         audioEmpty.classList.remove("hidden");
       } else {
         audioEmpty.classList.add("hidden");
@@ -1697,6 +1722,20 @@
         buttons.forEach((b) => { b.disabled = false; });
       }
       if (triggerBtn && !triggerBtn.isConnected) return;
+    }
+  }
+
+  function renderDetailEchoWarning(detail) {
+    const banner = $("detail-echo-banner");
+    const textEl = $("detail-echo-banner-text");
+    if (!banner || !textEl) return;
+    const removed = Number(detail && detail.echo_segments_removed) || 0;
+    if (detail && detail.echo_detected && removed > 0) {
+      textEl.textContent = `检测到较明显外放回声串轨，已自动去重 ${removed} 条回声台词，建议下次会议佩戴耳机`;
+      banner.classList.remove("hidden");
+    } else {
+      textEl.textContent = "";
+      banner.classList.add("hidden");
     }
   }
 
@@ -3901,6 +3940,229 @@
     container.appendChild(table);
   }
 
+  const STORAGE_CATEGORY_LABELS = {
+    normal: "正常会话",
+    media_or_noise: "媒体/杂音",
+    folded_duplicate: "已折叠副本",
+  };
+
+  async function loadStorageBreakdown() {
+    if (!state.token) return;
+    const seq = ++state.storageReqSeq;
+    try {
+      const data = await apiFetch("/api/v1/ops/storage");
+      if (seq !== state.storageReqSeq || !state.token) return;
+      state.storageBreakdown = data || null;
+      renderStorageBreakdown();
+    } catch (err) {
+      if (seq !== state.storageReqSeq || !state.token) return;
+      const box = $("storage-breakdown");
+      if (box) {
+        box.replaceChildren(el("div", "draft-error", `加载存储分布失败：${err.message}`));
+      }
+    }
+  }
+
+  function renderStorageBreakdown() {
+    const box = $("storage-breakdown");
+    const badge = $("storage-total-badge");
+    if (!box) return;
+    box.replaceChildren();
+    const data = state.storageBreakdown;
+    if (!data || !data.categories) {
+      if (badge) badge.textContent = "—";
+      box.appendChild(el("div", "muted-box", "暂无存储占用数据。"));
+      return;
+    }
+
+    const totalBytes = Number(data.total_bytes) || 0;
+    const totalFiles = Number(data.total_files) || 0;
+    const prunedSessions = Number(data.pruned_sessions) || 0;
+    if (badge) {
+      badge.textContent = `${formatBytes(totalBytes)} · ${totalFiles} 文件${prunedSessions > 0 ? ` · 已瘦身 ${prunedSessions} 会话` : ""}`;
+    }
+
+    const order = ["normal", "media_or_noise", "folded_duplicate"];
+    for (const key of order) {
+      const cat = data.categories[key] || { sessions: 0, files: 0, bytes: 0 };
+      const bytes = Number(cat.bytes) || 0;
+      const files = Number(cat.files) || 0;
+      const sessions = Number(cat.sessions) || 0;
+      const pct = totalBytes > 0 ? Math.min(100, Math.round((bytes / totalBytes) * 100)) : 0;
+
+      const row = el("div", "storage-cat-row");
+      const head = el("div", "storage-cat-head");
+      const left = el("div");
+      left.appendChild(el("strong", "", STORAGE_CATEGORY_LABELS[key] || key));
+      left.appendChild(el("div", "storage-cat-meta", `${sessions} 条未清理会话 · ${files} 个归档文件 · ${formatBytes(bytes)} (${pct}%)`));
+      head.appendChild(left);
+
+      if (key === "media_or_noise" || key === "folded_duplicate") {
+        const pruneBtn = el("button", "btn btn-danger btn-sm", "一键清理音频");
+        pruneBtn.type = "button";
+        pruneBtn.disabled = state.pruningStorage || (sessions === 0 && files === 0);
+        pruneBtn.addEventListener("click", () => openStoragePruneConfirm([key]));
+        head.appendChild(pruneBtn);
+      } else {
+        head.appendChild(el("span", "badge badge-ok", "受保护"));
+      }
+      row.appendChild(head);
+
+      const track = el("div", "bar-track");
+      const fill = el("div", "bar-fill");
+      fill.style.width = `${pct}%`;
+      track.appendChild(fill);
+      row.appendChild(track);
+      box.appendChild(row);
+    }
+
+    const noiseStats = data.categories.media_or_noise || { sessions: 0, files: 0 };
+    const dupStats = data.categories.folded_duplicate || { sessions: 0, files: 0 };
+    if ((noiseStats.sessions > 0 || noiseStats.files > 0) && (dupStats.sessions > 0 || dupStats.files > 0)) {
+      const footer = el("div", "toolbar");
+      const bothBtn = el("button", "btn btn-danger btn-sm", "一键清理全部杂音与副本音频");
+      bothBtn.type = "button";
+      bothBtn.disabled = state.pruningStorage;
+      bothBtn.addEventListener("click", () => openStoragePruneConfirm(["media_or_noise", "folded_duplicate"]));
+      footer.appendChild(bothBtn);
+      box.appendChild(footer);
+    }
+  }
+
+  function openStoragePruneConfirm(categories) {
+    const confirmBar = $("storage-prune-confirm");
+    const confirmText = $("storage-prune-confirm-text");
+    if (!confirmBar || !confirmText || !Array.isArray(categories) || categories.length === 0) return;
+
+    state.pendingPruneCategories = categories.slice();
+    const data = state.storageBreakdown;
+    let estFiles = 0;
+    let estBytes = 0;
+    const labels = categories.map((c) => {
+      const st = data && data.categories && data.categories[c];
+      if (st) {
+        estFiles += Number(st.files) || 0;
+        estBytes += Number(st.bytes) || 0;
+      }
+      return STORAGE_CATEGORY_LABELS[c] || c;
+    });
+    confirmText.textContent = `确认永久删除「${labels.join(" + ")}」类别的归档音频文件（预计 ${estFiles} 个文件，约 ${formatBytes(estBytes)}）？删除后原声无法回放，但会话元数据、逐字稿、AI 摘要与语义检索将完整保留。`;
+    confirmBar.classList.remove("hidden");
+  }
+
+  function closeStoragePruneConfirm() {
+    state.pendingPruneCategories = [];
+    const confirmBar = $("storage-prune-confirm");
+    if (confirmBar) confirmBar.classList.add("hidden");
+  }
+
+  async function handleConfirmStoragePrune() {
+    if (!state.token || state.pruningStorage || state.pendingPruneCategories.length === 0) return;
+    const categories = state.pendingPruneCategories.slice();
+    state.pruningStorage = true;
+    const confirmBtn = $("storage-prune-confirm-btn");
+    if (confirmBtn) {
+      confirmBtn.disabled = true;
+      confirmBtn.textContent = "清理中...";
+    }
+    showAlert("");
+    try {
+      const res = await apiFetch("/api/v1/ops/storage/prune", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ categories, older_than_days: 0 }),
+      });
+      closeStoragePruneConfirm();
+      showAlert(
+        `音频清理完成：已瘦身 ${res.sessions_pruned || 0} 条会话，删除 ${res.files_deleted || 0} 个音频文件，释放 ${formatBytes(res.bytes_freed || 0)}（逐字稿与摘要已完整保留）。`,
+        "success"
+      );
+      await loadStorageBreakdown();
+    } catch (err) {
+      showAlert(`清理归档音频失败：${err.message}`);
+    } finally {
+      state.pruningStorage = false;
+      if (confirmBtn) {
+        confirmBtn.disabled = false;
+        confirmBtn.textContent = "确认清理音频";
+      }
+      renderStorageBreakdown();
+    }
+  }
+
+  async function loadBackups() {
+    if (!state.token) return;
+    const seq = ++state.backupsReqSeq;
+    try {
+      const data = await apiFetch("/api/v1/ops/backups");
+      if (seq !== state.backupsReqSeq || !state.token) return;
+      state.backups = Array.isArray(data && data.backups) ? data.backups : [];
+      renderBackups();
+    } catch (err) {
+      if (seq !== state.backupsReqSeq || !state.token) return;
+      const box = $("backups-list");
+      if (box) {
+        box.replaceChildren(el("div", "draft-error", `加载备份列表失败：${err.message}`));
+      }
+    }
+  }
+
+  function renderBackups() {
+    const box = $("backups-list");
+    const badge = $("backups-count-badge");
+    if (!box) return;
+    box.replaceChildren();
+    if (badge) {
+      badge.textContent = `${state.backups.length} 份`;
+    }
+    if (state.backups.length === 0) {
+      box.appendChild(el("div", "muted-box", "尚无 SQLite 热备份快照，点击「立即热备份」生成首份快照。"));
+      return;
+    }
+    for (const item of state.backups) {
+      const row = el("div", "backup-row");
+      const info = el("div");
+      info.appendChild(el("div", "mono-cell", item.filename));
+      info.appendChild(el("div", "storage-cat-meta", `${formatDateTime(item.created_at)} · ${formatBytes(item.byte_size || 0)}`));
+      row.appendChild(info);
+      row.appendChild(el("span", "badge badge-ok", "0600 · 已校验"));
+      box.appendChild(row);
+    }
+  }
+
+  async function handleCreateBackup() {
+    if (!state.token || state.creatingBackup) return;
+    state.creatingBackup = true;
+    const btn = $("backup-now-btn");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "备份中...";
+    }
+    showAlert("");
+    try {
+      const res = await apiFetch("/api/v1/ops/backup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const b = res && res.backup ? res.backup : {};
+      const prunedMsg = res && res.pruned_old_backups > 0 ? `，已滚动清理 ${res.pruned_old_backups} 份旧快照` : "";
+      showAlert(
+        `热备份完成：${b.filename || "snapshot"}（${formatBytes(b.byte_size || 0)}，完整性校验通过${prunedMsg}）。`,
+        "success"
+      );
+      await loadBackups();
+    } catch (err) {
+      showAlert(`创建热备份失败：${err.message}`);
+    } finally {
+      state.creatingBackup = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "立即热备份";
+      }
+    }
+  }
+
   async function loadPullSyncStatus({ silent = false } = {}) {
     if (!state.token) return;
     const seq = ++state.pullSyncReqSeq;
@@ -4933,6 +5195,17 @@
     if (rawRefreshBtn) rawRefreshBtn.addEventListener("click", () => loadRawRecordings());
     const inboxFailedRefreshBtn = $("inbox-failed-refresh-btn");
     if (inboxFailedRefreshBtn) inboxFailedRefreshBtn.addEventListener("click", () => loadInboxFailed());
+
+    const storageRefreshBtn = $("storage-refresh-btn");
+    if (storageRefreshBtn) storageRefreshBtn.addEventListener("click", () => loadStorageBreakdown());
+    const storagePruneConfirmBtn = $("storage-prune-confirm-btn");
+    if (storagePruneConfirmBtn) storagePruneConfirmBtn.addEventListener("click", handleConfirmStoragePrune);
+    const storagePruneCancelBtn = $("storage-prune-cancel-btn");
+    if (storagePruneCancelBtn) storagePruneCancelBtn.addEventListener("click", closeStoragePruneConfirm);
+    const backupNowBtn = $("backup-now-btn");
+    if (backupNowBtn) backupNowBtn.addEventListener("click", handleCreateBackup);
+    const backupsRefreshBtn = $("backups-refresh-btn");
+    if (backupsRefreshBtn) backupsRefreshBtn.addEventListener("click", () => loadBackups());
 
     $("pullsync-refresh-btn").addEventListener("click", () => loadPullSyncStatus());
     $("plaud-token-form").addEventListener("submit", handlePlaudTokenSubmit);

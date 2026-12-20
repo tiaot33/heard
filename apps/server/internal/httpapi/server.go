@@ -209,6 +209,10 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		h.mux.HandleFunc("POST /api/v1/jobs/retry-failed", h.requireAuth(h.handleRetryAllFailedJobs))
 		h.mux.HandleFunc("POST /api/v1/jobs/{job_id}/retry", h.requireAuth(h.handleRetryJob))
 		h.mux.HandleFunc("GET /api/v1/raw-recordings", h.requireAuth(h.handleListRawRecordings))
+		h.mux.HandleFunc("GET /api/v1/ops/storage", h.requireAuth(h.handleGetStorageBreakdown))
+		h.mux.HandleFunc("POST /api/v1/ops/storage/prune", h.requireAuth(h.handlePruneStorage))
+		h.mux.HandleFunc("GET /api/v1/ops/backups", h.requireAuth(h.handleListBackups))
+		h.mux.HandleFunc("POST /api/v1/ops/backup", h.requireAuth(h.handleCreateBackup))
 	}
 	if h.pullSync != nil {
 		h.mux.HandleFunc("GET /api/v1/pullsync/status", h.requireAuth(h.handlePullSyncStatus))
@@ -1544,6 +1548,81 @@ func listFailedInboxItems(inboxDir string) ([]InboxFailedItem, error) {
 		return cmp.Compare(a.Path, b.Path)
 	})
 	return items, nil
+}
+
+func (h *Handler) handleGetStorageBreakdown(w http.ResponseWriter, r *http.Request) {
+	out, err := h.appSvc.GetStorageBreakdown(r.Context(), h.archiveDir())
+	if err != nil {
+		h.writeServiceError(w, "get storage breakdown", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handlePruneStorage(w http.ResponseWriter, r *http.Request) {
+	raw, ok := readJSONObjectBody(w, r, maxDraftActionBodyBytes)
+	if !ok {
+		return
+	}
+	var payload struct {
+		Categories    jsontext.Value `json:"categories"`
+		OlderThanDays jsontext.Value `json:"older_than_days"`
+	}
+	if err := json.Unmarshal(raw, &payload, json.RejectUnknownMembers(true)); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid storage prune body")
+		return
+	}
+	if len(payload.Categories) == 0 {
+		writeError(w, http.StatusBadRequest, "categories is required")
+		return
+	}
+	cats, errMsg := decodeStringArrayValue(payload.Categories, "categories")
+	if errMsg != "" {
+		writeError(w, http.StatusBadRequest, errMsg)
+		return
+	}
+	var olderThanDays int
+	if len(payload.OlderThanDays) > 0 {
+		if payload.OlderThanDays.Kind() != '0' {
+			writeError(w, http.StatusBadRequest, "older_than_days must be a non-negative integer")
+			return
+		}
+		if err := json.Unmarshal(payload.OlderThanDays, &olderThanDays); err != nil || olderThanDays < 0 {
+			writeError(w, http.StatusBadRequest, "older_than_days must be a non-negative integer")
+			return
+		}
+	}
+
+	out, err := h.appSvc.PruneStorage(r.Context(), h.archiveDir(), service.PruneStorageInput{
+		Categories:    cats,
+		OlderThanDays: olderThanDays,
+	})
+	if err != nil {
+		h.writeServiceError(w, "prune storage", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleListBackups(w http.ResponseWriter, r *http.Request) {
+	backups, err := h.appSvc.ListBackups(r.Context(), "")
+	if err != nil {
+		h.writeServiceError(w, "list backups", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"backups": backups})
+}
+
+func (h *Handler) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
+	if !validateEmptyActionBody(w, r) {
+		return
+	}
+	out, err := h.appSvc.CreateBackup(r.Context(), "", h.appSvc.DefaultBackupKeepCount())
+	if err != nil {
+		h.writeServiceError(w, "create backup", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func readJSONObjectBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, bool) {

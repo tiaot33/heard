@@ -1,16 +1,20 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/stats"
@@ -856,4 +860,700 @@ func (s *Service) RerunSessionStage(ctx context.Context, sessionID, stage string
 		return JobItem{}, fmt.Errorf("rerun session stage: %w", err)
 	}
 	return toJobItem(job), nil
+}
+
+const (
+	backupFilePrefix      = "heard-backup-"
+	backupFileSuffix      = ".db"
+	backupTimestampFmt    = "20060102T150405.000Z"
+	defaultBackupKeepCnt  = 7
+	MaxPruneOlderThanDays = 36500
+)
+
+type StorageOpsConfig struct {
+	ArchiveDir      string
+	BackupDir       string
+	BackupKeepCount int
+	configured      bool
+}
+
+func WithStorageOps(cfg StorageOpsConfig) Option {
+	return func(s *Service) {
+		s.storageCfg = StorageOpsConfig{
+			ArchiveDir:      strings.TrimSpace(cfg.ArchiveDir),
+			BackupDir:       strings.TrimSpace(cfg.BackupDir),
+			BackupKeepCount: max(0, cfg.BackupKeepCount),
+			configured:      true,
+		}
+	}
+}
+
+func (s *Service) effectiveArchiveDir(override string) string {
+	return cmp.Or(strings.TrimSpace(override), s.storageCfg.ArchiveDir)
+}
+
+func (s *Service) effectiveBackupDir(override string) string {
+	if d := cmp.Or(strings.TrimSpace(override), s.storageCfg.BackupDir); d != "" {
+		return d
+	}
+	if dbPath := strings.TrimSpace(s.store.Path()); dbPath != "" {
+		return filepath.Join(filepath.Dir(dbPath), "backups")
+	}
+	return ""
+}
+
+type StorageCategoryStats struct {
+	Sessions int   `json:"sessions"`
+	Files    int   `json:"files"`
+	Bytes    int64 `json:"bytes"`
+}
+
+type StorageBreakdown struct {
+	TotalFiles     int                             `json:"total_files"`
+	TotalBytes     int64                           `json:"total_bytes"`
+	PrunedSessions int                             `json:"pruned_sessions"`
+	Categories     map[string]StorageCategoryStats `json:"categories"`
+}
+
+func (s *Service) GetStorageBreakdown(ctx context.Context, archiveDir string) (StorageBreakdown, error) {
+	rows, prunedSessions, err := s.store.ListActiveArchiveAssets(ctx)
+	if err != nil {
+		return StorageBreakdown{}, fmt.Errorf("list active archive assets: %w", err)
+	}
+	rawRows, err := s.store.ListActiveRawRecordingArchives(ctx)
+	if err != nil {
+		return StorageBreakdown{}, fmt.Errorf("list active raw recording archives: %w", err)
+	}
+
+	resolvedArchive := s.effectiveArchiveDir(archiveDir)
+	absArchive := ""
+	if resolvedArchive != "" {
+		if abs, absErr := filepath.Abs(resolvedArchive); absErr == nil {
+			absArchive = abs
+		}
+	}
+
+	type pathAgg struct {
+		hasNormal bool
+		hasNoise  bool
+		hasDup    bool
+		dbBytes   int64
+	}
+	byPath := make(map[string]*pathAgg)
+	sessionsByCat := map[string]map[string]struct{}{
+		db.StorageCategoryNormal:          {},
+		db.StorageCategoryMediaOrNoise:    {},
+		db.StorageCategoryFoldedDuplicate: {},
+	}
+
+	for _, r := range rows {
+		cat := classifySessionStorageCategory(r.SessionKind, r.DuplicateOfSessionID)
+		sessionsByCat[cat][r.SessionID] = struct{}{}
+
+		agg, ok := byPath[r.StoragePath]
+		if !ok {
+			agg = &pathAgg{dbBytes: r.ByteSize}
+			byPath[r.StoragePath] = agg
+		} else if r.ByteSize > agg.dbBytes {
+			agg.dbBytes = r.ByteSize
+		}
+
+		if r.HasActiveRaw || r.SessionStatus != "done" || cat == db.StorageCategoryNormal {
+			agg.hasNormal = true
+		} else if cat == db.StorageCategoryFoldedDuplicate {
+			agg.hasDup = true
+		} else {
+			agg.hasNoise = true
+		}
+	}
+
+	// Include active/un-sliced/failed raw_recordings deduplicated by storage_path so large
+	// raw archive files without audio_assets are still visible under the protected normal category.
+	for _, r := range rawRows {
+		agg, ok := byPath[r.StoragePath]
+		if !ok {
+			byPath[r.StoragePath] = &pathAgg{
+				hasNormal: true,
+				dbBytes:   r.ByteSize,
+			}
+			continue
+		}
+		if r.ByteSize > agg.dbBytes {
+			agg.dbBytes = r.ByteSize
+		}
+		if r.Status == "queued" || r.Status == "processing" {
+			agg.hasNormal = true
+		}
+	}
+
+	cats := map[string]StorageCategoryStats{
+		db.StorageCategoryNormal:          {Sessions: len(sessionsByCat[db.StorageCategoryNormal])},
+		db.StorageCategoryMediaOrNoise:    {Sessions: len(sessionsByCat[db.StorageCategoryMediaOrNoise])},
+		db.StorageCategoryFoldedDuplicate: {Sessions: len(sessionsByCat[db.StorageCategoryFoldedDuplicate])},
+	}
+
+	var (
+		totalFiles int
+		totalBytes int64
+	)
+	for storagePath, agg := range byPath {
+		var fileCat string
+		switch {
+		case agg.hasNormal:
+			fileCat = db.StorageCategoryNormal
+		case agg.hasDup && !agg.hasNoise:
+			fileCat = db.StorageCategoryFoldedDuplicate
+		default:
+			fileCat = db.StorageCategoryMediaOrNoise
+		}
+
+		var size int64
+		if absArchive != "" {
+			diskSize, exists, statErr := statConfinedArchiveFile(absArchive, storagePath)
+			if statErr == nil && exists {
+				size = diskSize
+			} else if !exists {
+				size = 0
+			} else {
+				size = max(int64(0), agg.dbBytes)
+			}
+		} else {
+			size = max(int64(0), agg.dbBytes)
+		}
+
+		st := cats[fileCat]
+		st.Files++
+		st.Bytes += size
+		cats[fileCat] = st
+		totalFiles++
+		totalBytes += size
+	}
+
+	return StorageBreakdown{
+		TotalFiles:     totalFiles,
+		TotalBytes:     totalBytes,
+		PrunedSessions: prunedSessions,
+		Categories:     cats,
+	}, nil
+}
+
+func classifySessionStorageCategory(kind, duplicateOfSessionID string) string {
+	if strings.TrimSpace(duplicateOfSessionID) != "" {
+		return db.StorageCategoryFoldedDuplicate
+	}
+	if strings.EqualFold(strings.TrimSpace(kind), db.SessionKindMediaOrNoise) {
+		return db.StorageCategoryMediaOrNoise
+	}
+	return db.StorageCategoryNormal
+}
+
+type PruneStorageInput struct {
+	Categories    []string `json:"categories"`
+	OlderThanDays int      `json:"older_than_days,omitzero"`
+}
+
+type PruneStorageOutput struct {
+	Categories     []string `json:"categories"`
+	OlderThanDays  int      `json:"older_than_days"`
+	SessionsPruned int      `json:"sessions_pruned"`
+	FilesDeleted   int      `json:"files_deleted"`
+	BytesFreed     int64    `json:"bytes_freed"`
+	FilesSkipped   int      `json:"files_skipped,omitzero"`
+}
+
+func (s *Service) PruneStorage(ctx context.Context, archiveDir string, in PruneStorageInput) (PruneStorageOutput, error) {
+	if len(in.Categories) == 0 {
+		return PruneStorageOutput{}, validationErrorf("categories must contain at least one of media_or_noise or folded_duplicate")
+	}
+	if in.OlderThanDays < 0 || in.OlderThanDays > MaxPruneOlderThanDays {
+		return PruneStorageOutput{}, validationErrorf("older_than_days must be between 0 and %d", MaxPruneOlderThanDays)
+	}
+
+	normalizedCats := make([]string, 0, len(in.Categories))
+	for _, raw := range in.Categories {
+		cat := strings.ToLower(strings.TrimSpace(raw))
+		if cat != db.StorageCategoryMediaOrNoise && cat != db.StorageCategoryFoldedDuplicate {
+			return PruneStorageOutput{}, validationErrorf("invalid prune category %q (expected media_or_noise or folded_duplicate)", raw)
+		}
+		if !slices.Contains(normalizedCats, cat) {
+			normalizedCats = append(normalizedCats, cat)
+		}
+	}
+
+	now := s.now().UTC()
+	var cutoff *time.Time
+	if in.OlderThanDays > 0 {
+		c := now.AddDate(0, 0, -in.OlderThanDays)
+		if c.After(now) {
+			return PruneStorageOutput{}, validationErrorf("older_than_days %d produced an invalid future cutoff", in.OlderThanDays)
+		}
+		cutoff = &c
+	}
+
+	var unlinkFn func(storagePath string) (bool, int64, error)
+	if resolvedArchive := s.effectiveArchiveDir(archiveDir); resolvedArchive != "" {
+		absArchive, err := filepath.Abs(resolvedArchive)
+		if err != nil {
+			return PruneStorageOutput{}, fmt.Errorf("resolve archive directory: %w", err)
+		}
+		unlinkFn = func(storagePath string) (bool, int64, error) {
+			return removeConfinedArchiveFileWithSize(absArchive, storagePath)
+		}
+	}
+
+	dbRes, err := s.store.PruneSessionsAudioWithUnlink(ctx, normalizedCats, cutoff, now, unlinkFn)
+	if err != nil {
+		if valErr, ok := errors.AsType[*db.ValidationError](err); ok {
+			return PruneStorageOutput{}, &ValidationError{Msg: valErr.Msg}
+		}
+		return PruneStorageOutput{}, fmt.Errorf("prune session audio: %w", err)
+	}
+
+	return PruneStorageOutput{
+		Categories:     normalizedCats,
+		OlderThanDays:  in.OlderThanDays,
+		SessionsPruned: dbRes.SessionsPruned,
+		FilesDeleted:   dbRes.FilesDeleted,
+		BytesFreed:     dbRes.BytesFreed,
+		FilesSkipped:   dbRes.FilesSkipped,
+	}, nil
+}
+
+func statConfinedArchiveFile(archiveDir, storagePath string) (int64, bool, error) {
+	subRel, err := validateArchiveSubPath(storagePath)
+	if err != nil {
+		return 0, false, err
+	}
+	root, err := os.OpenRoot(filepath.Clean(archiveDir))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	defer root.Close()
+
+	var (
+		prefix   string
+		leafInfo os.FileInfo
+	)
+	for seg := range strings.SplitSeq(subRel, "/") {
+		if prefix == "" {
+			prefix = seg
+		} else {
+			prefix = prefix + "/" + seg
+		}
+		linfo, err := root.Lstat(prefix)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return 0, false, nil
+			}
+			return 0, false, errUnsafeArchivePath
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return 0, false, errUnsafeArchivePath
+		}
+		leafInfo = linfo
+	}
+	if leafInfo == nil || !leafInfo.Mode().IsRegular() {
+		return 0, false, errUnsafeArchivePath
+	}
+	return leafInfo.Size(), true, nil
+}
+
+func removeConfinedArchiveFileWithSize(archiveDir, storagePath string) (bool, int64, error) {
+	size, exists, statErr := statConfinedArchiveFile(archiveDir, storagePath)
+	if statErr != nil {
+		return false, 0, statErr
+	}
+	if !exists {
+		return false, 0, nil
+	}
+	removed, err := removeConfinedArchiveFile(archiveDir, storagePath)
+	if err != nil || !removed {
+		return removed, 0, err
+	}
+	return true, size, nil
+}
+
+type BackupInfo struct {
+	Filename  string `json:"filename"`
+	ByteSize  int64  `json:"byte_size"`
+	CreatedAt string `json:"created_at"`
+}
+
+type CreateBackupOutput struct {
+	Backup           BackupInfo `json:"backup"`
+	IntegrityOK      bool       `json:"integrity_ok"`
+	PrunedOldBackups int        `json:"pruned_old_backups,omitzero"`
+	TotalBackups     int        `json:"total_backups"`
+}
+
+func (s *Service) CreateBackup(ctx context.Context, backupDir string, keepCount int) (CreateBackupOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return CreateBackupOutput{}, err
+	}
+	dir := s.effectiveBackupDir(backupDir)
+	if dir == "" {
+		return CreateBackupOutput{}, validationErrorf("backup directory is not configured")
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return CreateBackupOutput{}, fmt.Errorf("resolve backup directory: %w", err)
+	}
+	if keepCount < 0 {
+		return CreateBackupOutput{}, validationErrorf("backup keep count must be >= 0")
+	}
+
+	s.backupMu.Lock()
+	defer s.backupMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return CreateBackupOutput{}, err
+	}
+	if err := os.MkdirAll(absDir, 0o700); err != nil {
+		return CreateBackupOutput{}, fmt.Errorf("create backup directory: %w", err)
+	}
+
+	now := s.now().UTC()
+	filename := backupFilePrefix + now.Format(backupTimestampFmt) + backupFileSuffix
+	destPath := filepath.Join(absDir, filename)
+	// Avoid same-millisecond filename collisions on rapid sequential triggers.
+	// Return immediately on real filesystem errors (e.g. EACCES/EIO) or context cancellation.
+	for i := 1; ; i++ {
+		if err := ctx.Err(); err != nil {
+			return CreateBackupOutput{}, err
+		}
+		_, statErr := os.Lstat(destPath)
+		if errors.Is(statErr, os.ErrNotExist) {
+			break
+		}
+		if statErr != nil {
+			return CreateBackupOutput{}, fmt.Errorf("probe backup destination %q: %w", destPath, statErr)
+		}
+		filename = fmt.Sprintf("%s%s-%d%s", backupFilePrefix, now.Format(backupTimestampFmt), i, backupFileSuffix)
+		destPath = filepath.Join(absDir, filename)
+	}
+
+	if err := s.store.BackupTo(ctx, destPath); err != nil {
+		if valErr, ok := errors.AsType[*db.ValidationError](err); ok {
+			return CreateBackupOutput{}, &ValidationError{Msg: valErr.Msg}
+		}
+		return CreateBackupOutput{}, fmt.Errorf("create hot backup: %w", err)
+	}
+
+	info, err := os.Stat(destPath)
+	if err != nil {
+		return CreateBackupOutput{}, fmt.Errorf("stat created backup: %w", err)
+	}
+
+	pruned, total, rotErr := rotateBackups(absDir, keepCount)
+	if rotErr != nil {
+		return CreateBackupOutput{}, fmt.Errorf("rotate backups: %w", rotErr)
+	}
+
+	return CreateBackupOutput{
+		Backup: BackupInfo{
+			Filename:  filename,
+			ByteSize:  info.Size(),
+			CreatedAt: now.Format(time.RFC3339Nano),
+		},
+		IntegrityOK:      true,
+		PrunedOldBackups: pruned,
+		TotalBackups:     total,
+	}, nil
+}
+
+func (s *Service) ListBackups(ctx context.Context, backupDir string) ([]BackupInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dir := s.effectiveBackupDir(backupDir)
+	if dir == "" {
+		return []BackupInfo{}, nil
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve backup directory: %w", err)
+	}
+
+	entries, err := os.ReadDir(absDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []BackupInfo{}, nil
+		}
+		return nil, fmt.Errorf("read backup directory: %w", err)
+	}
+
+	type listedItem struct {
+		info      BackupInfo
+		createdAt time.Time
+		seq       int
+	}
+	var items []listedItem
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		createdAt, seq, ok := parseManagedBackupFilename(name)
+		if !ok {
+			continue
+		}
+		linfo, lerr := os.Lstat(filepath.Join(absDir, name))
+		if lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+			continue
+		}
+		items = append(items, listedItem{
+			info: BackupInfo{
+				Filename:  name,
+				ByteSize:  linfo.Size(),
+				CreatedAt: createdAt.Format(time.RFC3339Nano),
+			},
+			createdAt: createdAt,
+			seq:       seq,
+		})
+	}
+
+	slices.SortFunc(items, func(a, b listedItem) int {
+		if c := b.createdAt.Compare(a.createdAt); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.seq, a.seq); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.info.Filename, a.info.Filename)
+	})
+	out := make([]BackupInfo, len(items))
+	for i, it := range items {
+		out[i] = it.info
+	}
+	return out, nil
+}
+
+// parseManagedBackupFilename strictly matches only program-generated snapshot filenames:
+//   - heard-backup-20060102T150405.000Z.db
+//   - heard-backup-20060102T150405.000Z-<positive-integer>.db
+// Custom-named files (e.g. heard-backup-important-manual.db) return ok=false and are
+// never listed as managed snapshots or deleted by rotation.
+func parseManagedBackupFilename(name string) (time.Time, int, bool) {
+	if !strings.HasPrefix(name, backupFilePrefix) || !strings.HasSuffix(name, backupFileSuffix) {
+		return time.Time{}, 0, false
+	}
+	body := strings.TrimSuffix(strings.TrimPrefix(name, backupFilePrefix), backupFileSuffix)
+	tsLen := len(backupTimestampFmt)
+	if len(body) < tsLen {
+		return time.Time{}, 0, false
+	}
+	tsPart := body[:tsLen]
+	seq := 0
+	if len(body) > tsLen {
+		if body[tsLen] != '-' {
+			return time.Time{}, 0, false
+		}
+		seqPart := body[tsLen+1:]
+		if len(seqPart) == 0 || seqPart[0] < '1' || seqPart[0] > '9' {
+			return time.Time{}, 0, false
+		}
+		for i := 1; i < len(seqPart); i++ {
+			if seqPart[i] < '0' || seqPart[i] > '9' {
+				return time.Time{}, 0, false
+			}
+		}
+		n, err := strconv.Atoi(seqPart)
+		if err != nil || n <= 0 {
+			return time.Time{}, 0, false
+		}
+		seq = n
+	}
+	t, err := time.Parse(backupTimestampFmt, tsPart)
+	if err != nil {
+		return time.Time{}, 0, false
+	}
+	utc := t.UTC()
+	if utc.Format(backupTimestampFmt) != tsPart {
+		return time.Time{}, 0, false
+	}
+	return utc, seq, true
+}
+
+func rotateBackups(absDir string, keepCount int) (pruned int, remaining int, err error) {
+	entries, err := os.ReadDir(absDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, 0, nil
+		}
+		return 0, 0, err
+	}
+	type item struct {
+		name      string
+		createdAt time.Time
+		seq       int
+	}
+	var items []item
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		createdAt, seq, ok := parseManagedBackupFilename(name)
+		if !ok {
+			continue
+		}
+		linfo, lerr := os.Lstat(filepath.Join(absDir, name))
+		if lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+			continue
+		}
+		items = append(items, item{
+			name:      name,
+			createdAt: createdAt,
+			seq:       seq,
+		})
+	}
+	slices.SortFunc(items, func(a, b item) int {
+		if c := b.createdAt.Compare(a.createdAt); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.seq, a.seq); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.name, a.name)
+	})
+
+	if keepCount <= 0 || len(items) <= keepCount {
+		return 0, len(items), nil
+	}
+
+	root, err := os.OpenRoot(absDir)
+	if err != nil {
+		return 0, len(items), err
+	}
+	defer root.Close()
+
+	for _, old := range items[keepCount:] {
+		if rmErr := root.Remove(old.name); rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
+			pruned++
+		}
+	}
+	return pruned, len(items) - pruned, nil
+}
+
+func (s *Service) DefaultBackupKeepCount() int {
+	if s.storageCfg.configured {
+		return s.storageCfg.BackupKeepCount
+	}
+	return defaultBackupKeepCnt
+}
+
+type StorageMaintenanceConfig struct {
+	ArchiveDir              string
+	PruneNoiseAfterDays     int
+	PruneDuplicatesAfterDay int
+	PruneCheckInterval      time.Duration
+	BackupDir               string
+	BackupInterval          time.Duration
+	BackupKeepCount         int
+	Logger                  *slog.Logger
+}
+
+// RunScheduledPruneOnce executes one pass of age-based pruning for configured categories.
+func (s *Service) RunScheduledPruneOnce(ctx context.Context, archiveDir string, noiseAfterDays, duplicatesAfterDays int) (PruneStorageOutput, error) {
+	var total PruneStorageOutput
+	if noiseAfterDays > 0 {
+		res, err := s.PruneStorage(ctx, archiveDir, PruneStorageInput{
+			Categories:    []string{db.StorageCategoryMediaOrNoise},
+			OlderThanDays: noiseAfterDays,
+		})
+		if err != nil {
+			return total, err
+		}
+		total.Categories = append(total.Categories, db.StorageCategoryMediaOrNoise)
+		total.SessionsPruned += res.SessionsPruned
+		total.FilesDeleted += res.FilesDeleted
+		total.BytesFreed += res.BytesFreed
+		total.FilesSkipped += res.FilesSkipped
+	}
+	if duplicatesAfterDays > 0 {
+		res, err := s.PruneStorage(ctx, archiveDir, PruneStorageInput{
+			Categories:    []string{db.StorageCategoryFoldedDuplicate},
+			OlderThanDays: duplicatesAfterDays,
+		})
+		if err != nil {
+			return total, err
+		}
+		total.Categories = append(total.Categories, db.StorageCategoryFoldedDuplicate)
+		total.SessionsPruned += res.SessionsPruned
+		total.FilesDeleted += res.FilesDeleted
+		total.BytesFreed += res.BytesFreed
+		total.FilesSkipped += res.FilesSkipped
+	}
+	return total, nil
+}
+
+// RunStorageMaintenance runs optional scheduled audio pruning and SQLite hot backups until ctx is cancelled.
+func (s *Service) RunStorageMaintenance(ctx context.Context, cfg StorageMaintenanceConfig) {
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	pruneEnabled := cfg.PruneNoiseAfterDays > 0 || cfg.PruneDuplicatesAfterDay > 0
+	backupEnabled := cfg.BackupInterval > 0
+	if !pruneEnabled && !backupEnabled {
+		return
+	}
+
+	var pruneCh <-chan time.Time
+	if pruneEnabled {
+		interval := cfg.PruneCheckInterval
+		if interval <= 0 {
+			interval = time.Hour
+		}
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		pruneCh = t.C
+	}
+
+	var backupCh <-chan time.Time
+	if backupEnabled {
+		t := time.NewTicker(cfg.BackupInterval)
+		defer t.Stop()
+		backupCh = t.C
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-pruneCh:
+			res, err := s.RunScheduledPruneOnce(ctx, cfg.ArchiveDir, cfg.PruneNoiseAfterDays, cfg.PruneDuplicatesAfterDay)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				logger.Warn("scheduled storage prune failed", "err", err)
+			} else if res.SessionsPruned > 0 || res.FilesDeleted > 0 {
+				logger.Info("scheduled storage prune completed",
+					"sessions_pruned", res.SessionsPruned,
+					"files_deleted", res.FilesDeleted,
+					"bytes_freed", res.BytesFreed,
+				)
+			}
+		case <-backupCh:
+			res, err := s.CreateBackup(ctx, cfg.BackupDir, cfg.BackupKeepCount)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				logger.Warn("scheduled sqlite hot backup failed", "err", err)
+			} else {
+				logger.Info("scheduled sqlite hot backup completed",
+					"filename", res.Backup.Filename,
+					"bytes", res.Backup.ByteSize,
+					"pruned_old_backups", res.PrunedOldBackups,
+					"total_backups", res.TotalBackups,
+				)
+			}
+		}
+	}
 }

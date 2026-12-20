@@ -384,10 +384,15 @@ func TestUpdateSessionKindTransitionsReconcileDuplicatesAndSingleEmbedSearch(t *
 	if _, err := svc.UpdateSession(ctx, "dual-k", UpdateSessionInput{Kind: new(db.SessionKindMediaOrNoise)}); err != nil {
 		t.Fatalf("UpdateSession failed dual-k -> media_or_noise: %v", err)
 	}
-	for _, childID := range []string{"bean-k", "bean-noise-k"} {
-		ovChild, err := svc.GetSessionOverview(ctx, childID)
-		if err != nil || ovChild.DuplicateOfSessionID != "" {
-			t.Fatalf("child %s must resurface when failed dual-k is marked media_or_noise, got (%+v, %v)", childID, ovChild, err)
-		}
+	// With non-dual cross-source dedup enabled, once dual-k is marked media_or_noise,
+	// bean-k resurfaces as the elected non-dual primary and its identical sibling
+	// bean-noise-k re-folds into bean-k rather than pointing at dual-k or duplicating.
+	ovBeanAfter, err := svc.GetSessionOverview(ctx, "bean-k")
+	if err != nil || ovBeanAfter.DuplicateOfSessionID != "" {
+		t.Fatalf("bean-k must resurface as primary when failed dual-k is marked media_or_noise, got (%+v, %v)", ovBeanAfter, err)
+	}
+	ovBeanNoiseAfter, err := svc.GetSessionOverview(ctx, "bean-noise-k")
+	if err != nil || ovBeanNoiseAfter.DuplicateOfSessionID != "bean-k" {
+		t.Fatalf("bean-noise-k must re-fold into bean-k when failed dual-k is marked media_or_noise, got (%+v, %v)", ovBeanNoiseAfter, err)
 	}
 }

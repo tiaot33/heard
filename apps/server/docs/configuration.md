@@ -170,6 +170,16 @@ Silero VAD 与同机跨场声纹共享同一组约定路径（留空时自动探
 | `pullsync.anker_lark.poll_interval` | `HEARD_ANKER_LARK_POLL_INTERVAL` | `--anker-lark-poll-interval` | `duration` | `"5m"` | 须 `> 0`；独立轮询间隔 |
 | `pullsync.anker_lark.command_timeout` | `HEARD_ANKER_LARK_COMMAND_TIMEOUT` | `--anker-lark-command-timeout` | `duration` | `"30s"` | 须 `> 0`；单次 `lark-cli` 命令与媒体 HEAD 请求超时 |
 
+### 2.15 `storage`（小盘磁盘瘦身与 SQLite 在线热备份）
+
+| YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
+|---|---|---|---|---|---|
+| `storage.prune_noise_after_days` | `HEARD_STORAGE_PRUNE_NOISE_AFTER_DAYS` | `--storage-prune-noise-after-days` | `int` | `0` | 须 `>= 0`；自动清理超过 N 天的 `media_or_noise` 归档音频（`0` 表示禁用定时清理，仅手动触发） |
+| `storage.prune_duplicates_after_days` | `HEARD_STORAGE_PRUNE_DUPLICATES_AFTER_DAYS` | `--storage-prune-duplicates-after-days` | `int` | `0` | 须 `>= 0`；自动清理超过 N 天的已折叠重复副本归档音频（`0` 表示禁用定时清理，仅手动触发） |
+| `storage.backup_dir` | `HEARD_STORAGE_BACKUP_DIR` | `--storage-backup-dir` | `string` | `<server.data_dir>/backups` | SQLite `VACUUM INTO` 热备份快照输出目录（快照文件权限 `0600`） |
+| `storage.backup_interval_hours` | `HEARD_STORAGE_BACKUP_INTERVAL_HOURS` | `--storage-backup-interval-hours` | `int` | `0` | 须 `>= 0`；定时执行 SQLite 热备份的间隔小时数（`0` 表示禁用定时备份，仍可随时手动触发） |
+| `storage.backup_keep_count` | `HEARD_STORAGE_BACKUP_KEEP_COUNT` | `--storage-backup-keep-count` | `int` | `7` | 须 `>= 0`；滚动保留的最新热备份份数（超出部分按最旧优先删除；`0` 表示不自动清理旧快照） |
+
 ---
 
 ## 3. 外部工具契约（Silero VAD CLI 与 ONNX Helper）
@@ -272,11 +282,11 @@ Silero VAD 与同机跨场声纹共享同一组约定路径（留空时自动探
 | 方法与路径 | 鉴权 | 查询参数 / 请求体 | 响应与说明 |
 |---|---|---|---|
 | `GET /api/v1/sessions` | Bearer | `?date=&timezone=&order=&from=&to=&source_type=&source_app=&kind=&include_noise=&include_duplicates=&tag=&limit=&cursor=`（`limit` 默认 `20`，最大 `100`） | 返回 `{sessions, next_cursor?, has_more, hidden_noise_count?, hidden_duplicate_count?}`；传 `date` 时不可与 `from`/`to` 共用，且 `order` 默认 `asc` |
-| `GET /api/v1/sessions/{session_id}` | Bearer | 无 | 返回 `SessionOverview`（含 `kind`、摘要、关键结论、说话人统计、折叠关联、`pending_drafts`）及 `audio_assets` 数组 |
+| `GET /api/v1/sessions/{session_id}` | Bearer | 无 | 返回 `SessionOverview`（含 `kind`、摘要、关键结论、说话人统计、折叠关联、`echo_detected`/`echo_segments_removed`/`echo_bleed_ratio`、`audio_pruned`、`pending_drafts`）及 `audio_assets` 数组 |
 | `PATCH /api/v1/sessions/{session_id}` | Bearer | JSON（上限 `256 KiB`，严禁含 `transcript`/`text` 等原始逐字稿字段）：可选 `title`、`kind`、`tags`、`summary` 或 `summary_md`（二选一）、`key_conclusions`、`undeduplicate: true` | 返回更新后的 `SessionOverview`；会话仍有活跃非声纹任务时修改 `kind`/`summary`/`key_conclusions` 返回 `409 Conflict` |
 | `DELETE /api/v1/sessions/{session_id}` | Bearer | 空或 `{}` | 级联删除会话、删除不再被引用的归档原声文件，并重算相邻重复折叠关系 |
 | `GET /api/v1/sessions/{session_id}/transcript` | Bearer | `?page=&from_ms=&from_seq=&page_size=`（`page_size` 限制 `200..500`，默认 `350` 字） | 返回分页逐字稿（每条含 `seq`、`speaker`、`speaker_label`、`start_ms`/`end_ms`、`start_at`/`end_at`、`text`、`raw_text?`） |
-| `GET /api/v1/sessions/{session_id}/audio` | Bearer 或 `heard_audio_session` Cookie | 可选 `?asset_id=`；同时支持 `HEAD` 与 HTTP `Range` | 流式输出受 `os.OpenRoot` 沙盒约束的归档原声文件，`Cache-Control: private, no-store` |
+| `GET /api/v1/sessions/{session_id}/audio` | Bearer 或 `heard_audio_session` Cookie | 可选 `?asset_id=`；同时支持 `HEAD` 与 HTTP `Range` | 流式输出受 `os.OpenRoot` 沙盒约束的归档原声文件，`Cache-Control: private, no-store`；若该会话音频已被磁盘瘦身清理（`audio_pruned = 1`），返回 `410 Gone`（逐字稿与摘要仍可正常访问） |
 | `GET /api/v1/search` | Bearer | 必填 `?q=`；可选 `date`、`timezone`、`from`、`to`、`source_type`、`source_app`、`speaker`、`kind`、`include_noise`、`include_duplicates`、`limit`（HTTP 接口默认 `20`，最大 `100`） | 全文（FTS5）+ 语义（内存余弦）RRF 融合检索，返回 `{results, total, hidden_noise_count?, hidden_duplicate_count?}` |
 | `GET /api/v1/stats` | Bearer | `?granularity=` 或 `?period=`（`day` / `week` / `month` / `custom`，默认 `week`），`&from=&to=&include_noise=&include_duplicates=` | 返回周期结构化语音统计（总时长、会话数、`by_kind`、`by_source_type`、`by_source_app`、本人/远端占比、轮次、高频标签、隐藏计数） |
 
@@ -305,8 +315,12 @@ Silero VAD 与同机跨场声纹共享同一组约定路径（留空时自动探
 | `POST /api/v1/hotwords` | Bearer | JSON（上限 `128 KiB`）：`{"terms": ["..."]}` | 批量添加个人 ASR 热词（去空白去重） |
 | `DELETE /api/v1/hotwords` | Bearer | JSON（上限 `128 KiB`）：`{"terms": ["..."]}` | 批量删除热词 |
 | `GET /api/v1/jobs` | Bearer | 可选 `?status=`（`queued` / `processing` / `done` / `failed`）、`&limit=`（默认 `50`，最大 `200`） | 返回 `{jobs: [...]}` |
-| `GET /api/v1/jobs/{job_id}` | Bearer | 无 | 返回单条 `Job` 详情（含 `job_type`、`status`、`stage`、`attempts`、`last_error`） |
+| `GET /api/v1/jobs/{job_id}` | Bearer | 无 | 返回单条 `Job` 详情（含 `job_type`、`status`、`stage`、`attempts`、`last_error` 以及关联会话的 `echo_detected`/`echo_segments_removed`/`echo_bleed_ratio`） |
 | `POST /api/v1/jobs/{job_id}/retry` | Bearer | 空或 `{}` | 重新入队失败任务 |
+| `GET /api/v1/ops/storage` | Bearer | 无 | 返回归档磁盘按类别占用分布（`normal` / `media_or_noise` / `folded_duplicate` 各自的文件数、未清理会话数与字节数，以及 `pruned_sessions` 计数） |
+| `POST /api/v1/ops/storage/prune` | Bearer | JSON：`{"categories": ["media_or_noise" \| "folded_duplicate"], "older_than_days": 0}`（拒绝 `normal`） | 删除选定类别独享的归档 `.ogg` 音频并标记 `audio_pruned = 1`，完整保留会话元数据、逐字稿、AI 摘要与语义向量 |
+| `GET /api/v1/ops/backups` | Bearer | 无 | 列出 `storage.backup_dir` 下的最新 SQLite 热备份快照清单（文件名、字节大小、创建时间） |
+| `POST /api/v1/ops/backup` | Bearer | 空或 `{}` | 立即触发一次 WAL 模式 `VACUUM INTO` 在线热备份，强制 `0600` 权限与 `PRAGMA integrity_check` 校验，并按 `storage.backup_keep_count` 执行 N 份滚动清理 |
 | `GET /api/v1/pullsync/status` | Bearer | 无 | 返回 `plaud` 与 `anker_lark` 启用状态、轮询周期、游标、上次同步时间、脱敏报错、退避状态、Plaud 令牌摘要与 `lark-cli` 检查结果 |
 | `POST /api/v1/pullsync/{source}/sync` | Bearer | 空或 `{}`；`{source}` 为 `plaud` 或 `anker_lark` | 手动触发一次增量同步（每源互斥锁防重入）；未启用返回 `409`，未知源返回 `404`，上游失败返回 `502` |
 | `POST /api/v1/pullsync/plaud/token` | Bearer | Plaud OAuth JSON（上限 `64 KiB`） | 校验并以 `0600` 原子写入 `token_file`，仅返回脱敏后的 `PlaudTokenStatus` |

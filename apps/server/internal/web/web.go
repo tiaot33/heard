@@ -699,6 +699,10 @@ func (h *Handler) writeServiceError(w http.ResponseWriter, op string, err error)
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
+	if errors.Is(err, service.ErrGone) {
+		writeError(w, http.StatusGone, err.Error())
+		return
+	}
 	h.logger.Error(op+" failed", "err", err)
 	writeError(w, http.StatusInternalServerError, "internal server error")
 }

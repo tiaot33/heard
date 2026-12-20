@@ -144,7 +144,8 @@ flowchart TD
 | **服务端单文件 SQLite + Go 内存余弦混合检索** | 1C1G / 2C2G VPS 极简部署、零外部数据库/中间件运维负担 | Postgres + pgvector / Qdrant + Redis 超出低配 VPS 预算；个人年量级 3~5 万切片在内存余弦只需毫秒级 | [apps/server 架构](../apps/server/docs/architecture.md) |
 | **跨场声纹识别归属 `apps/server` 同机自闭环（零 CGO）** | 不部署重算力节点也能 7×24 跨场认人，消除跨网队列复杂度 | 放到 `apps/local-infer` 会强绑定本地 GPU 机器；Go 直接 CGO 链接 ONNX Runtime 破坏静态跨平台编译 | [local-infer-architecture.md](local-infer-architecture.md) |
 | **`apps/local-infer` 专注无状态本地 ASR + 场内分离** | 统一走 OpenAI 兼容协议零代码替换云端 ASR，不与业务数据库耦合 | 自定义私有协议或把业务底库放进推理节点会造成多处状态分裂 | [apps/local-infer 架构](../apps/local-infer/docs/architecture.md) |
-| **转写后跨设备文本锚点去重 + 原始逐字稿不可变** | 避免设备时钟漂移丢稿、防止 AI 幻觉破坏原始录音证据链 | 入库前按壁钟硬切会丢掉会前会后线下补充聊；允许 MCP 直改原文不可逆 | [apps/server 架构](../apps/server/docs/architecture.md) |
+| **双轨回声去重 + 全场景跨源无损折叠 + 原始逐字稿不可变** | 避免外放串轨刷双份、避免多设备时钟漂移丢稿、防止 AI 幻觉破坏原始录音证据链 | 入库前按壁钟硬切会丢掉会前会后线下补充聊；允许 MCP 直改原文不可逆 | [apps/server 架构](../apps/server/docs/architecture.md) |
+| **小盘可控音频瘦身 + SQLite `VACUUM INTO` 热备份** | 控制低配 VPS 长期磁盘增长并支持不停服备份单文件记忆库至 NAS/对象存储 | 直接删除整条会话会丢失逐字稿与检索记忆；停服冷备影响 7×24 MCP 与收件箱 | [apps/server 架构](../apps/server/docs/architecture.md) |
 
 ---
 

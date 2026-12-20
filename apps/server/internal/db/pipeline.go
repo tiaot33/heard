@@ -1263,6 +1263,10 @@ func (s *Store) CompleteSliceJob(ctx context.Context, p SliceCompletion) error {
 }
 
 func (s *Store) SaveAssetTranscript(ctx context.Context, jobID, leaseToken, sessionID, assetID string, segments []TranscriptSegment, now time.Time) (SessionTranscriptSnapshot, error) {
+	return s.SaveAssetTranscriptWithEcho(ctx, jobID, leaseToken, sessionID, assetID, segments, nil, now)
+}
+
+func (s *Store) SaveAssetTranscriptWithEcho(ctx context.Context, jobID, leaseToken, sessionID, assetID string, segments []TranscriptSegment, echo *AssetEchoMetrics, now time.Time) (SessionTranscriptSnapshot, error) {
 	enteredAt := time.Now()
 	nowUTC := now.UTC()
 	var snap SessionTranscriptSnapshot
@@ -1320,6 +1324,12 @@ func (s *Store) SaveAssetTranscript(ctx context.Context, jobID, leaseToken, sess
 			return fmt.Errorf("mark asset asr_done: %w", err)
 		}
 
+		if echo != nil {
+			if err := saveAssetEchoMetricsTx(ctx, tx, activeSessionID, assetID, *echo, FormatTimestamp(txNow(nowUTC, enteredAt))); err != nil {
+				return err
+			}
+		}
+
 		if err := reindexTranscriptSegmentsTx(ctx, tx, activeSessionID); err != nil {
 			return err
 		}
@@ -1339,6 +1349,35 @@ func (s *Store) SaveAssetTranscript(ctx context.Context, jobID, leaseToken, sess
 		return SessionTranscriptSnapshot{}, err
 	}
 	return snap, nil
+}
+
+func (s *Store) ListAssetTranscriptSegments(ctx context.Context, sessionID, assetID string) ([]TranscriptSegment, error) {
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT id, session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, created_at
+		FROM transcript_segments
+		WHERE session_id = ? AND asset_id = ?
+		ORDER BY start_ms ASC, end_ms ASC, channel ASC, seq ASC, id ASC
+	`, sessionID, assetID)
+	if err != nil {
+		return nil, fmt.Errorf("list asset transcript segments: %w", err)
+	}
+	defer rows.Close()
+
+	var out []TranscriptSegment
+	for rows.Next() {
+		var seg TranscriptSegment
+		if err := rows.Scan(
+			&seg.ID, &seg.SessionID, &seg.AssetID, &seg.Seq, &seg.SpeakerLabel,
+			&seg.Channel, &seg.StartMs, &seg.EndMs, &seg.Text, &seg.CorrectedText, &seg.Confidence, &seg.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan asset transcript segment: %w", err)
+		}
+		out = append(out, seg)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate asset transcript segments: %w", err)
+	}
+	return out, nil
 }
 
 func HasASRTrackDone(tracksDone, track string) bool {

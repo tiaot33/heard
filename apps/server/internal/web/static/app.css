@@ -1570,6 +1570,63 @@ body {
   margin-top: 10px;
 }
 
+.echo-banner {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 7px;
+  background: var(--warn-bg);
+  border: 1px solid #e6c670;
+  color: var(--warn);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.storage-breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.storage-cat-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 7px;
+  background: var(--surface-subtle);
+}
+
+.storage-cat-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.storage-cat-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.backups-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.backup-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--surface-subtle);
+}
+
 @media (max-width: 900px) {
   .kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

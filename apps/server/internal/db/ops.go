@@ -422,18 +422,12 @@ func (s *Store) DeleteSessionWithOptions(ctx context.Context, sessionID string, 
 		if err != nil {
 			return err
 		}
-		isDualTarget, err := sessionIsDualTrackTx(ctx, tx, sessionID)
-		if err != nil {
-			return err
-		}
-
 		childRows, err := tx.QueryContext(ctx, `
 			SELECT id FROM sessions WHERE duplicate_of_session_id = ?
 		`, sessionID)
 		if err != nil {
 			return fmt.Errorf("query direct duplicate children of %s: %w", sessionID, err)
 		}
-		directChildren := make(map[string]bool)
 		var directChildOrder []string
 		for childRows.Next() {
 			var cid string
@@ -441,7 +435,6 @@ func (s *Store) DeleteSessionWithOptions(ctx context.Context, sessionID string, 
 				_ = childRows.Close()
 				return fmt.Errorf("scan direct duplicate child: %w", err)
 			}
-			directChildren[cid] = true
 			directChildOrder = append(directChildOrder, cid)
 		}
 		if err := childRows.Err(); err != nil {
@@ -479,45 +472,43 @@ func (s *Store) DeleteSessionWithOptions(ctx context.Context, sessionID string, 
 			}
 		}
 
-		candidateUnfolded := make(map[string]bool, len(directChildren))
+		candidateUnfolded := make(map[string]bool, len(directChildOrder))
 		for _, cid := range directChildOrder {
 			candidateUnfolded[cid] = true
 		}
 
-		if isDualTarget && hasTargetMeta {
+		if hasTargetMeta {
 			winStart := FormatTimestamp(targetMeta.startedAt.Add(-dedupCandidateMargin))
 			winEnd := FormatTimestamp(targetMeta.endedAt.Add(dedupCandidateMargin))
-			affRows, err := tx.QueryContext(ctx, `
-				SELECT s.id, s.kind, s.started_at, s.ended_at, s.duration_ms, s.status,
-				       s.timestamp_trusted, s.duplicate_of_session_id, s.dedup_dismissed
-				FROM sessions s
-				WHERE s.status = 'done'
-				  AND s.timestamp_trusted = 1
-				  AND s.kind != ?
-				  AND s.dedup_dismissed = 0
-				  AND NOT EXISTS (
-				      SELECT 1 FROM audio_assets a
-				      WHERE a.session_id = s.id AND a.role = 'primary' AND a.channel_layout = 'dual_me_remote'
-				  )
-				  AND unixepoch(s.ended_at, 'subsec') >= unixepoch(?, 'subsec')
-				  AND unixepoch(s.started_at, 'subsec') <= unixepoch(?, 'subsec')
-				ORDER BY unixepoch(s.started_at, 'subsec') ASC, s.id ASC
-			`, SessionKindMediaOrNoise, winStart, winEnd)
+			foldedRows, err := tx.QueryContext(ctx, `
+				SELECT id
+				FROM sessions
+				WHERE status = 'done'
+				  AND duplicate_of_session_id != ''
+				  AND unixepoch(ended_at, 'subsec') >= unixepoch(?, 'subsec')
+				  AND unixepoch(started_at, 'subsec') <= unixepoch(?, 'subsec')
+			`, winStart, winEnd)
 			if err != nil {
-				return fmt.Errorf("query affected external sessions after deleting dual %s: %w", sessionID, err)
+				return fmt.Errorf("query folded window sessions before reconcile after deleting %s: %w", sessionID, err)
 			}
-			candidates, err := collectDedupSessionMetas(affRows)
-			if err != nil {
-				return err
+			for foldedRows.Next() {
+				var fid string
+				if err := foldedRows.Scan(&fid); err != nil {
+					_ = foldedRows.Close()
+					return fmt.Errorf("scan folded window session: %w", err)
+				}
+				candidateUnfolded[fid] = true
 			}
-			for _, ext := range candidates {
-				if ext.duplicateOf == "" && !directChildren[ext.id] {
-					continue
-				}
-				candidateUnfolded[ext.id] = true
-				if err := reconcileExternalSessionTx(ctx, tx, ext, nowStr); err != nil {
-					return err
-				}
+			if err := foldedRows.Err(); err != nil {
+				_ = foldedRows.Close()
+				return fmt.Errorf("iterate folded window sessions: %w", err)
+			}
+			if err := foldedRows.Close(); err != nil {
+				return fmt.Errorf("close folded window sessions: %w", err)
+			}
+
+			if err := ReconcileWindowNonDualDuplicatesTx(ctx, tx, targetMeta.startedAt, targetMeta.endedAt, nowStr); err != nil {
+				return fmt.Errorf("reconcile duplicates after deleting session %s: %w", sessionID, err)
 			}
 		}
 
@@ -944,8 +935,8 @@ func (s *Store) RemoveUnreferencedArchivePath(ctx context.Context, storagePath s
 	err := s.WriteTx(txCtx, func(tx *sql.Tx) error {
 		var refCount int
 		if err := tx.QueryRowContext(txCtx, `
-			SELECT (SELECT COUNT(*) FROM audio_assets WHERE storage_path = ?)
-			     + (SELECT COUNT(*) FROM raw_recordings WHERE storage_path = ?)
+			SELECT (SELECT COUNT(*) FROM audio_assets WHERE storage_path = ? AND audio_pruned = 0)
+			     + (SELECT COUNT(*) FROM raw_recordings WHERE storage_path = ? AND audio_pruned = 0)
 		`, storagePath, storagePath).Scan(&refCount); err != nil {
 			return fmt.Errorf("count archive references for %q: %w", storagePath, err)
 		}
@@ -965,21 +956,27 @@ func (s *Store) GetSessionLatestJob(ctx context.Context, sessionID string) (Job,
 		return Job{}, false, &ValidationError{Msg: "session_id is required"}
 	}
 	var (
-		j          Job
-		leaseUntil sql.NullString
+		j               Job
+		leaseUntil      sql.NullString
+		echoDetectedInt int
 	)
 	err := s.reader.QueryRowContext(ctx, `
-		SELECT id, COALESCE(session_id, ''), COALESCE(asset_id, ''), COALESCE(raw_recording_id, ''),
-		       job_type, status, stage, failed_stage,
-		       attempts, max_attempts, lease_until, lease_token, last_error, created_at, updated_at
-		FROM jobs
-		WHERE session_id = ?
-		ORDER BY CASE WHEN job_type = 'transcribe' THEN 0 ELSE 1 END, updated_at DESC, created_at DESC, id DESC
+		SELECT j.id, COALESCE(j.session_id, ''), COALESCE(j.asset_id, ''), COALESCE(j.raw_recording_id, ''),
+		       j.job_type, j.status, j.stage, j.failed_stage,
+		       j.attempts, j.max_attempts, j.lease_until, j.lease_token, j.last_error,
+		       COALESCE(s.echo_detected, 0), COALESCE(s.echo_segments_removed, 0), COALESCE(s.echo_bleed_ratio, 0),
+		       j.created_at, j.updated_at
+		FROM jobs j
+		LEFT JOIN sessions s ON s.id = j.session_id
+		WHERE j.session_id = ?
+		ORDER BY CASE WHEN j.job_type = 'transcribe' THEN 0 ELSE 1 END, j.updated_at DESC, j.created_at DESC, j.id DESC
 		LIMIT 1
 	`, sessionID).Scan(
 		&j.ID, &j.SessionID, &j.AssetID, &j.RawRecordingID,
 		&j.JobType, &j.Status, &j.Stage, &j.FailedStage,
-		&j.Attempts, &j.MaxAttempts, &leaseUntil, &j.LeaseToken, &j.LastError, &j.CreatedAt, &j.UpdatedAt,
+		&j.Attempts, &j.MaxAttempts, &leaseUntil, &j.LeaseToken, &j.LastError,
+		&echoDetectedInt, &j.EchoSegmentsRemoved, &j.EchoBleedRatio,
+		&j.CreatedAt, &j.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Job{}, false, nil
@@ -990,6 +987,7 @@ func (s *Store) GetSessionLatestJob(ctx context.Context, sessionID string) (Job,
 	if leaseUntil.Valid {
 		j.LeaseUntil = leaseUntil.String
 	}
+	j.EchoDetected = echoDetectedInt != 0
 	return j, true, nil
 }
 
@@ -1052,8 +1050,8 @@ func (s *Store) ListRawRecordings(ctx context.Context, status string, limit int)
 	out := make([]RawRecordingWithJob, 0, min(limit, 32))
 	for rows.Next() {
 		var (
-			item        RawRecordingWithJob
-			tsTrusted   int
+			item      RawRecordingWithJob
+			tsTrusted int
 		)
 		if err := rows.Scan(
 			&item.ID, &item.SHA256, &item.ArchiveSHA256, &item.StoragePath, &item.ByteSize, &item.OriginalFilename,
@@ -1070,6 +1068,380 @@ func (s *Store) ListRawRecordings(ctx context.Context, status string, limit int)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate raw recordings: %w", err)
+	}
+	return out, nil
+}
+
+const (
+	StorageCategoryNormal          = "normal"
+	StorageCategoryMediaOrNoise    = "media_or_noise"
+	StorageCategoryFoldedDuplicate = "folded_duplicate"
+)
+
+type ActiveArchiveAssetRow struct {
+	SessionID            string
+	AssetID              string
+	StoragePath          string
+	ByteSize             int64
+	SessionKind          string
+	DuplicateOfSessionID string
+	SessionStatus        string
+	HasActiveRaw         bool
+}
+
+func (s *Store) ListActiveArchiveAssets(ctx context.Context) ([]ActiveArchiveAssetRow, int, error) {
+	var prunedSessions int
+	if err := s.reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE audio_pruned = 1`).Scan(&prunedSessions); err != nil {
+		return nil, 0, fmt.Errorf("count pruned sessions: %w", err)
+	}
+
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT a.session_id, a.id, a.storage_path, a.byte_size,
+		       s.kind, s.duplicate_of_session_id, s.status,
+		       EXISTS(
+		           SELECT 1 FROM raw_recordings rr
+		           WHERE rr.storage_path = a.storage_path
+		             AND rr.status IN ('queued', 'processing')
+		       ) AS has_active_raw
+		FROM audio_assets a
+		JOIN sessions s ON s.id = a.session_id
+		WHERE a.audio_pruned = 0
+		  AND s.audio_pruned = 0
+		  AND a.storage_path != ''
+		ORDER BY a.storage_path ASC, a.session_id ASC
+	`)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list active archive assets: %w", err)
+	}
+	defer rows.Close()
+
+	var out []ActiveArchiveAssetRow
+	for rows.Next() {
+		var (
+			row          ActiveArchiveAssetRow
+			activeRawInt int
+		)
+		if err := rows.Scan(
+			&row.SessionID, &row.AssetID, &row.StoragePath, &row.ByteSize,
+			&row.SessionKind, &row.DuplicateOfSessionID, &row.SessionStatus,
+			&activeRawInt,
+		); err != nil {
+			return nil, 0, fmt.Errorf("scan active archive asset: %w", err)
+		}
+		row.HasActiveRaw = activeRawInt != 0
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("iterate active archive assets: %w", err)
+	}
+	return out, prunedSessions, nil
+}
+
+type ActiveRawArchiveRow struct {
+	RawRecordingID string
+	StoragePath    string
+	ByteSize       int64
+	Status         string
+}
+
+func (s *Store) ListActiveRawRecordingArchives(ctx context.Context) ([]ActiveRawArchiveRow, error) {
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT id, storage_path, byte_size, status
+		FROM raw_recordings
+		WHERE audio_pruned = 0
+		  AND storage_path != ''
+		ORDER BY storage_path ASC, id ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("list active raw recording archives: %w", err)
+	}
+	defer rows.Close()
+
+	var out []ActiveRawArchiveRow
+	for rows.Next() {
+		var row ActiveRawArchiveRow
+		if err := rows.Scan(&row.RawRecordingID, &row.StoragePath, &row.ByteSize, &row.Status); err != nil {
+			return nil, fmt.Errorf("scan active raw recording archive: %w", err)
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate active raw recording archives: %w", err)
+	}
+	return out, nil
+}
+
+type PruneDBResult struct {
+	SessionsPruned int
+	FilesDeleted   int
+	BytesFreed     int64
+	FilesSkipped   int
+	ExclusivePaths []string
+}
+
+// MarkSessionsAudioPruned marks eligible done sessions (and their audio assets)
+// in the requested prunable categories as audio_pruned = 1 without performing
+// disk unlinks itself. Callers that need crash/retry-safe physical file removal
+// should use PruneSessionsAudioWithUnlink so files are unlinked before committing
+// audio_pruned = 1.
+func (s *Store) MarkSessionsAudioPruned(ctx context.Context, categories []string, cutoff *time.Time, now time.Time) (PruneDBResult, error) {
+	return s.PruneSessionsAudioWithUnlink(ctx, categories, cutoff, now, nil)
+}
+
+// PruneSessionsAudioWithUnlink unlinks exclusively referenced archive files while
+// holding SQLite's immediate write lock and ONLY commits audio_pruned = 1 for
+// sessions/assets whose exclusive files were actually deleted (or already absent),
+// so permission or I/O errors never hide undeleted files from storage stats or retries.
+func (s *Store) PruneSessionsAudioWithUnlink(
+	ctx context.Context,
+	categories []string,
+	cutoff *time.Time,
+	now time.Time,
+	unlinkFn func(storagePath string) (deleted bool, bytesFreed int64, err error),
+) (PruneDBResult, error) {
+	if len(categories) == 0 {
+		return PruneDBResult{}, &ValidationError{Msg: "at least one prunable category is required"}
+	}
+	var wantNoise, wantDup bool
+	for _, cat := range categories {
+		switch strings.ToLower(strings.TrimSpace(cat)) {
+		case StorageCategoryMediaOrNoise:
+			wantNoise = true
+		case StorageCategoryFoldedDuplicate:
+			wantDup = true
+		default:
+			return PruneDBResult{}, &ValidationError{Msg: fmt.Sprintf("category %q cannot be pruned (expected media_or_noise or folded_duplicate)", cat)}
+		}
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := FormatTimestamp(now)
+
+	var (
+		catClauses []string
+		args       []any
+	)
+	if wantNoise {
+		catClauses = append(catClauses, "(s.kind = ? AND s.duplicate_of_session_id = '')")
+		args = append(args, SessionKindMediaOrNoise)
+	}
+	if wantDup {
+		catClauses = append(catClauses, "(s.duplicate_of_session_id != '')")
+	}
+
+	var q strings.Builder
+	q.WriteString(`
+		SELECT s.id
+		FROM sessions s
+		WHERE s.audio_pruned = 0
+		  AND s.status = 'done'
+		  AND (` + strings.Join(catClauses, " OR ") + `)
+		  AND NOT EXISTS (
+		      SELECT 1 FROM jobs j
+		      WHERE j.session_id = s.id
+		        AND j.status IN ('queued', 'processing')
+		  )
+	`)
+	if cutoff != nil {
+		q.WriteString(` AND unixepoch(s.ended_at, 'subsec') <= unixepoch(?, 'subsec')`)
+		args = append(args, FormatTimestamp(cutoff.UTC()))
+	}
+	q.WriteString(` ORDER BY unixepoch(s.started_at, 'subsec') ASC, s.id ASC`)
+
+	var out PruneDBResult
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, q.String(), args...)
+		if err != nil {
+			return fmt.Errorf("query prunable sessions: %w", err)
+		}
+		var sessionIDs []string
+		for rows.Next() {
+			var sid string
+			if err := rows.Scan(&sid); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan prunable session id: %w", err)
+			}
+			sessionIDs = append(sessionIDs, sid)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("iterate prunable sessions: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close prunable sessions: %w", err)
+		}
+		if len(sessionIDs) == 0 {
+			return nil
+		}
+
+		candidateSet := make(map[string]bool, len(sessionIDs))
+		sessionPaths := make(map[string][]string, len(sessionIDs))
+		candidatePathSet := make(map[string]struct{})
+		for _, sid := range sessionIDs {
+			candidateSet[sid] = true
+			pRows, err := tx.QueryContext(ctx, `
+				SELECT DISTINCT storage_path
+				FROM audio_assets
+				WHERE session_id = ? AND audio_pruned = 0 AND storage_path != ''
+			`, sid)
+			if err != nil {
+				return fmt.Errorf("query storage paths for pruned session %s: %w", sid, err)
+			}
+			for pRows.Next() {
+				var p string
+				if err := pRows.Scan(&p); err != nil {
+					_ = pRows.Close()
+					return fmt.Errorf("scan pruned storage path: %w", err)
+				}
+				sessionPaths[sid] = append(sessionPaths[sid], p)
+				candidatePathSet[p] = struct{}{}
+			}
+			if err := pRows.Err(); err != nil {
+				_ = pRows.Close()
+				return fmt.Errorf("iterate pruned storage paths: %w", err)
+			}
+			if err := pRows.Close(); err != nil {
+				return fmt.Errorf("close pruned storage paths: %w", err)
+			}
+		}
+
+		sortedPaths := make([]string, 0, len(candidatePathSet))
+		for p := range candidatePathSet {
+			sortedPaths = append(sortedPaths, p)
+		}
+		slices.Sort(sortedPaths)
+
+		pathCanPrune := make(map[string]bool, len(sortedPaths))
+		pathUnlinked := make(map[string]bool, len(sortedPaths))
+
+		for _, storagePath := range sortedPaths {
+			refRows, err := tx.QueryContext(ctx, `
+				SELECT DISTINCT session_id
+				FROM audio_assets
+				WHERE storage_path = ? AND audio_pruned = 0
+			`, storagePath)
+			if err != nil {
+				return fmt.Errorf("query active session refs for %q: %w", storagePath, err)
+			}
+			hasExternalRef := false
+			for refRows.Next() {
+				var refSID string
+				if err := refRows.Scan(&refSID); err != nil {
+					_ = refRows.Close()
+					return fmt.Errorf("scan active session ref for %q: %w", storagePath, err)
+				}
+				if !candidateSet[refSID] {
+					hasExternalRef = true
+				}
+			}
+			if err := refRows.Err(); err != nil {
+				_ = refRows.Close()
+				return fmt.Errorf("iterate active session refs for %q: %w", storagePath, err)
+			}
+			if err := refRows.Close(); err != nil {
+				return fmt.Errorf("close active session refs for %q: %w", storagePath, err)
+			}
+
+			if !hasExternalRef {
+				var activeRaw int
+				if err := tx.QueryRowContext(ctx, `
+					SELECT COUNT(*) FROM raw_recordings
+					WHERE storage_path = ? AND status IN ('queued', 'processing')
+				`, storagePath).Scan(&activeRaw); err != nil {
+					return fmt.Errorf("check active raw_recordings for %q: %w", storagePath, err)
+				}
+				if activeRaw > 0 {
+					hasExternalRef = true
+				}
+			}
+
+			if hasExternalRef {
+				// File is still needed by another unpruned session or active raw recording.
+				// Mark only the candidate sessions/assets pruned without unlinking the shared file.
+				pathCanPrune[storagePath] = true
+				continue
+			}
+
+			if unlinkFn != nil {
+				deleted, freed, rmErr := unlinkFn(storagePath)
+				if rmErr != nil {
+					// Leave audio_pruned = 0 so the undeleted file remains visible in stats and retryable.
+					out.FilesSkipped++
+					pathCanPrune[storagePath] = false
+					continue
+				}
+				if deleted {
+					out.FilesDeleted++
+					out.BytesFreed += freed
+				}
+			}
+
+			out.ExclusivePaths = append(out.ExclusivePaths, storagePath)
+			pathCanPrune[storagePath] = true
+			pathUnlinked[storagePath] = true
+		}
+
+		for _, sid := range sessionIDs {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE audio_assets SET audio_pruned = 1
+				WHERE session_id = ? AND audio_pruned = 0 AND storage_path = ''
+			`, sid); err != nil {
+				return fmt.Errorf("mark empty-path audio_assets pruned for session %s: %w", sid, err)
+			}
+
+			allPathsPruned := true
+			for _, p := range sessionPaths[sid] {
+				if !pathCanPrune[p] {
+					allPathsPruned = false
+					continue
+				}
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE audio_assets SET audio_pruned = 1
+					WHERE session_id = ? AND storage_path = ?
+				`, sid, p); err != nil {
+					return fmt.Errorf("mark audio_assets pruned for session %s path %q: %w", sid, p, err)
+				}
+			}
+			if !allPathsPruned {
+				continue
+			}
+
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE sessions SET audio_pruned = 1, updated_at = ? WHERE id = ?
+			`, nowStr, sid); err != nil {
+				return fmt.Errorf("mark session %s audio_pruned: %w", sid, err)
+			}
+			out.SessionsPruned++
+		}
+
+		for _, storagePath := range sortedPaths {
+			if !pathUnlinked[storagePath] {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE raw_recordings SET audio_pruned = 1, updated_at = ?
+				WHERE storage_path = ? AND status NOT IN ('queued', 'processing')
+			`, nowStr, storagePath); err != nil {
+				return fmt.Errorf("mark raw_recordings audio_pruned for %q: %w", storagePath, err)
+			}
+
+			// Mark matching pull_sync_items as deleted so pullsync does not re-download intentionally pruned audio.
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE pull_sync_items
+				SET status = ?
+				WHERE session_id IN (SELECT session_id FROM audio_assets WHERE storage_path = ? AND audio_pruned = 1)
+				   OR asset_id IN (SELECT id FROM audio_assets WHERE storage_path = ? AND audio_pruned = 1)
+				   OR raw_recording_id IN (SELECT id FROM raw_recordings WHERE storage_path = ? AND audio_pruned = 1)
+			`, PullSyncItemStatusDeleted, storagePath, storagePath, storagePath); err != nil {
+				return fmt.Errorf("mark pull_sync_items deleted for pruned path %q: %w", storagePath, err)
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return PruneDBResult{}, err
 	}
 	return out, nil
 }

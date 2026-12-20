@@ -611,3 +611,57 @@ func TestConfigFileSecretPermissionsWarningDetection(t *testing.T) {
 		t.Fatal("expected insecure=false when config.yaml contains no secrets")
 	}
 }
+
+func TestStorageConfigYAMLEnvFlagsAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := writeTestConfigFile(t, dir, "storage.yaml", `
+server:
+  data_dir: "/tmp/heard-storage-test"
+storage:
+  prune_noise_after_days: 14
+  prune_duplicates_after_days: 30
+  backup_dir: "/srv/heard/backups"
+  backup_interval_hours: 24
+  backup_keep_count: 5
+`, 0o600)
+
+	cfg, err := LoadLookup([]string{"--config", cfgPath}, mapLookup(nil))
+	if err != nil {
+		t.Fatalf("LoadLookup storage.yaml: %v", err)
+	}
+	if cfg.StoragePruneNoiseAfterDays != 14 ||
+		cfg.StoragePruneDuplicatesAfterDays != 30 ||
+		cfg.StorageBackupDir != "/srv/heard/backups" ||
+		cfg.BackupDir() != "/srv/heard/backups" ||
+		cfg.StorageBackupIntervalHours != 24 ||
+		cfg.StorageBackupKeepCount != 5 {
+		t.Fatalf("storage YAML mismatch: %+v", cfg)
+	}
+
+	over, err := LoadLookup(
+		[]string{"--config", cfgPath, "--storage-backup-keep-count=10"},
+		mapLookup(map[string]string{
+			"HEARD_STORAGE_PRUNE_NOISE_AFTER_DAYS": "7",
+			"HEARD_STORAGE_BACKUP_KEEP_COUNT":      "3",
+		}),
+	)
+	if err != nil {
+		t.Fatalf("LoadLookup overrides: %v", err)
+	}
+	if over.StoragePruneNoiseAfterDays != 7 || over.StorageBackupKeepCount != 10 {
+		t.Fatalf("storage precedence mismatch: noise=%d keep=%d", over.StoragePruneNoiseAfterDays, over.StorageBackupKeepCount)
+	}
+
+	if _, err := LoadLookup([]string{"--storage-prune-noise-after-days=-1"}, mapLookup(nil)); err == nil {
+		t.Fatal("expected negative prune_noise_after_days to fail validation")
+	}
+	if _, err := LoadLookup([]string{"--storage-prune-noise-after-days=106752"}, mapLookup(nil)); err == nil {
+		t.Fatal("expected overflowing prune_noise_after_days=106752 to fail validation")
+	}
+	if _, err := LoadLookup([]string{"--storage-prune-duplicates-after-days=106752"}, mapLookup(nil)); err == nil {
+		t.Fatal("expected overflowing prune_duplicates_after_days=106752 to fail validation")
+	}
+	if _, err := LoadLookup([]string{"--storage-backup-keep-count=-1"}, mapLookup(nil)); err == nil {
+		t.Fatal("expected negative backup_keep_count to fail validation")
+	}
+}

@@ -32,6 +32,10 @@ CREATE TABLE IF NOT EXISTS sessions (
 	timestamp_trusted INTEGER NOT NULL DEFAULT 1,
 	duplicate_of_session_id TEXT NOT NULL DEFAULT '',
 	dedup_dismissed INTEGER NOT NULL DEFAULT 0,
+	echo_detected INTEGER NOT NULL DEFAULT 0,
+	echo_segments_removed INTEGER NOT NULL DEFAULT 0,
+	echo_bleed_ratio REAL NOT NULL DEFAULT 0,
+	audio_pruned INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -60,6 +64,7 @@ CREATE TABLE IF NOT EXISTS raw_recordings (
 	timestamp_trusted INTEGER NOT NULL DEFAULT 1,
 	status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'processing', 'done', 'failed')),
 	episode_count INTEGER NOT NULL DEFAULT 0,
+	audio_pruned INTEGER NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -95,6 +100,10 @@ CREATE TABLE IF NOT EXISTS audio_assets (
 	source_end_ms INTEGER NOT NULL DEFAULT 0,
 	active_spans_json TEXT NOT NULL DEFAULT '',
 	raw_recording_id TEXT NOT NULL DEFAULT '',
+	audio_pruned INTEGER NOT NULL DEFAULT 0,
+	echo_detected INTEGER NOT NULL DEFAULT 0,
+	echo_segments_removed INTEGER NOT NULL DEFAULT 0,
+	echo_bleed_ratio REAL NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL
 );
 
@@ -506,6 +515,22 @@ func ensureSessionsColumns(ctx context.Context, conn *sql.Conn) error {
 			name: "dedup_dismissed",
 			ddl:  `ALTER TABLE sessions ADD COLUMN dedup_dismissed INTEGER NOT NULL DEFAULT 0`,
 		},
+		{
+			name: "echo_detected",
+			ddl:  `ALTER TABLE sessions ADD COLUMN echo_detected INTEGER NOT NULL DEFAULT 0`,
+		},
+		{
+			name: "echo_segments_removed",
+			ddl:  `ALTER TABLE sessions ADD COLUMN echo_segments_removed INTEGER NOT NULL DEFAULT 0`,
+		},
+		{
+			name: "echo_bleed_ratio",
+			ddl:  `ALTER TABLE sessions ADD COLUMN echo_bleed_ratio REAL NOT NULL DEFAULT 0`,
+		},
+		{
+			name: "audio_pruned",
+			ddl:  `ALTER TABLE sessions ADD COLUMN audio_pruned INTEGER NOT NULL DEFAULT 0`,
+		},
 	}
 	for _, col := range additions {
 		if existing[col.name] {
@@ -570,6 +595,10 @@ func ensureRawRecordingsColumns(ctx context.Context, conn *sql.Conn) error {
 			name: "archive_sha256",
 			ddl:  `ALTER TABLE raw_recordings ADD COLUMN archive_sha256 TEXT NOT NULL DEFAULT ''`,
 		},
+		{
+			name: "audio_pruned",
+			ddl:  `ALTER TABLE raw_recordings ADD COLUMN audio_pruned INTEGER NOT NULL DEFAULT 0`,
+		},
 	})
 }
 
@@ -585,6 +614,22 @@ func ensureAudioAssetsColumns(ctx context.Context, conn *sql.Conn) error {
 		{
 			name: "asr_tracks_done",
 			ddl:  `ALTER TABLE audio_assets ADD COLUMN asr_tracks_done TEXT NOT NULL DEFAULT ''`,
+		},
+		{
+			name: "audio_pruned",
+			ddl:  `ALTER TABLE audio_assets ADD COLUMN audio_pruned INTEGER NOT NULL DEFAULT 0`,
+		},
+		{
+			name: "echo_detected",
+			ddl:  `ALTER TABLE audio_assets ADD COLUMN echo_detected INTEGER NOT NULL DEFAULT 0`,
+		},
+		{
+			name: "echo_segments_removed",
+			ddl:  `ALTER TABLE audio_assets ADD COLUMN echo_segments_removed INTEGER NOT NULL DEFAULT 0`,
+		},
+		{
+			name: "echo_bleed_ratio",
+			ddl:  `ALTER TABLE audio_assets ADD COLUMN echo_bleed_ratio REAL NOT NULL DEFAULT 0`,
 		},
 	})
 }
