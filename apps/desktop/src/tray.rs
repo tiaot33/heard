@@ -652,17 +652,40 @@ mod tests {
             .find(|(l, _, _)| l == "Open Web Console")
             .expect("Open Web Console menu item present");
         assert!(
-            !initially_enabled,
-            "Open Web Console must be disabled when server_url is unset"
+            *initially_enabled,
+            "Open Web Console must be enabled by default with http://127.0.0.1:8080"
         );
         assert!(
             initial_items
                 .iter()
                 .any(|(l, _, enabled)| l == "⚠ Not connected to a server — Set Up…" && *enabled),
+            "default server_url without auth token must still offer a way to finish setup"
+        );
+
+        // Explicitly clearing server_url disables Open Web Console and Upload Now.
+        let mut unset_snap = base_status();
+        unset_snap.server_configured = false;
+        unset_snap.server_url = None;
+        unset_snap.outbox_pending = 1;
+        push_status(&mut core, &unset_snap);
+        let unset_trays = extract_set_tray_menus(core.commit());
+        let (_, unset_items) = unset_trays.last().expect("tray rebuilt when server_url unset");
+        let (_, _, enabled_when_unset) = unset_items
+            .iter()
+            .find(|(l, _, _)| l == "Open Web Console")
+            .expect("Open Web Console menu item present");
+        assert!(
+            !enabled_when_unset,
+            "Open Web Console must be disabled when server_url is explicitly unset"
+        );
+        assert!(
+            unset_items
+                .iter()
+                .any(|(l, _, enabled)| l == "⚠ Not connected to a server — Set Up…" && *enabled),
             "an unconfigured server must offer a way to set it up"
         );
         assert!(
-            initial_items
+            unset_items
                 .iter()
                 .any(|(l, _, enabled)| l == "Upload Now" && !*enabled),
             "nothing can upload without a server"
@@ -766,7 +789,22 @@ mod tests {
             .map(|(_, id, _)| *id)
             .expect("Quit Heard item");
 
-        // Primary click when server_url is unset -> live popup disables Open Web Console.
+        // Primary click with default server_url (http://127.0.0.1:8080) -> live popup enables Open Web Console.
+        assert!(dispatch_menu_id(&mut core, *click_id));
+        let popups_default = extract_popup_menus(core.commit());
+        let popup_default = popups_default.last().expect("live popup emitted");
+        let (_, _, popup_enabled_default) = popup_default
+            .iter()
+            .find(|(l, _, _)| l == "Open Web Console")
+            .expect("Open Web Console in Windows live popup");
+        assert!(*popup_enabled_default);
+
+        // Explicitly unset server_url -> live popup disables Open Web Console without rebuilding SetTray.
+        let mut unset_snap = base_status();
+        unset_snap.server_configured = false;
+        unset_snap.server_url = None;
+        push_status(&mut core, &unset_snap);
+        assert!(extract_set_tray_menus(core.commit()).is_empty());
         assert!(dispatch_menu_id(&mut core, *click_id));
         let popups_unset = extract_popup_menus(core.commit());
         let popup_unset = popups_unset.last().expect("live popup emitted");
@@ -922,24 +960,20 @@ mod tests {
             ..Default::default()
         });
         core.mount_root(&Root::of::<TrayTestRoot>());
-        let _ = core.commit();
+        let initial_trays = extract_set_tray_menus(core.commit());
+        let (_, initial_items) = initial_trays
+            .last()
+            .expect("initial tray mounted with default server_url");
+        assert!(
+            initial_items
+                .iter()
+                .any(|(l, _, enabled)| l.starts_with("⚠ Not connected") && *enabled),
+            "setup prompt must stay visible when default server_url is set without auth_token"
+        );
 
         let mut snap = base_status();
         snap.server_configured = true;
         snap.server_url = Some("https://heard.example.com".to_owned());
-        snap.auth_token_configured = false;
-        push_status(&mut core, &snap);
-        let url_only_trays = extract_set_tray_menus(core.commit());
-        let (_, url_only_items) = url_only_trays
-            .last()
-            .expect("tray rebuilt on server_url change");
-        assert!(
-            url_only_items
-                .iter()
-                .any(|(l, _, enabled)| l.starts_with("⚠ Not connected") && *enabled),
-            "setup prompt must stay visible when server_url is set without auth_token"
-        );
-
         snap.auth_token_configured = true;
         push_status(&mut core, &snap);
         let ready_trays = extract_set_tray_menus(core.commit());

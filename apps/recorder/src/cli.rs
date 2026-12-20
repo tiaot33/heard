@@ -21,7 +21,7 @@ use std::fs;
 #[cfg(unix)]
 use std::io::{self, BufRead, BufReader, Read, Write};
 #[cfg(not(unix))]
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(any(unix, windows))]
 use std::sync::Arc;
@@ -60,9 +60,16 @@ const IPC_QUEUE_CAPACITY: usize = 64;
 
 pub const MAX_PREROLL_SECS: u32 = 60;
 pub const DEFAULT_END_GRACE_SECS: f64 = DEFAULT_END_GRACE_PERIOD.as_secs_f64();
+pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8080";
+const LOOPBACK_TOKEN_FILE_NAME: &str = "auth_token";
+const MAX_LOOPBACK_TOKEN_FILE_BYTES: usize = 4096;
 
 fn default_true() -> bool {
     true
+}
+
+fn default_server_url() -> Option<String> {
+    Some(DEFAULT_SERVER_URL.to_owned())
 }
 
 fn default_preroll_secs() -> u32 {
@@ -177,6 +184,190 @@ pub fn validate_server_url(raw: &str) -> Result<()> {
     Ok(())
 }
 
+/// Returns true when `raw` is a valid HTTP(S) `server_url` whose host targets loopback
+/// (`127.0.0.0/8`, `::1`, or `localhost`).
+pub fn is_loopback_server_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if validate_server_url(trimmed).is_err() {
+        return false;
+    }
+    let Some((_, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_host, _)) = after_open.split_once(']') else {
+            return false;
+        };
+        return ipv6_host
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    let host = match authority.split_once(':') {
+        Some((h, _)) => h,
+        None => authority,
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Reads and validates a local `apps/server` loopback `auth_token` file without following
+/// symlinks. On Unix, requires a regular file owned by the current effective UID with no
+/// group or world permission bits (`mode & 0o077 == 0`, e.g. `0600`).
+pub fn read_verified_loopback_token_file(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).custom_flags(libc::O_NOFOLLOW);
+        let file = opts.open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > MAX_LOOPBACK_TOKEN_FILE_BYTES as u64 {
+            return None;
+        }
+        // SAFETY: `geteuid` is an always-safe POSIX syscall with no pointer arguments.
+        let my_uid = unsafe { libc::geteuid() };
+        if meta.uid() != my_uid {
+            return None;
+        }
+        if (meta.mode() & 0o077) != 0 {
+            return None;
+        }
+        file
+    };
+
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        let link_meta = fs::symlink_metadata(path).ok()?;
+        if link_meta.file_type().is_symlink()
+            || !link_meta.file_type().is_file()
+            || (link_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || link_meta.len() > MAX_LOOPBACK_TOKEN_FILE_BYTES as u64
+        {
+            return None;
+        }
+        let file = fs::File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || meta.len() > MAX_LOOPBACK_TOKEN_FILE_BYTES as u64
+        {
+            return None;
+        }
+        file
+    };
+
+    #[cfg(not(any(unix, windows)))]
+    let file = {
+        let link_meta = fs::symlink_metadata(path).ok()?;
+        if link_meta.file_type().is_symlink()
+            || !link_meta.file_type().is_file()
+            || link_meta.len() > MAX_LOOPBACK_TOKEN_FILE_BYTES as u64
+        {
+            return None;
+        }
+        fs::File::open(path).ok()?
+    };
+
+    let mut raw = Vec::new();
+    file.take((MAX_LOOPBACK_TOKEN_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() > MAX_LOOPBACK_TOKEN_FILE_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(raw).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn default_local_server_data_dir<F>(env_lookup: &F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    #[cfg(target_os = "macos")]
+    {
+        env_lookup("HOME")
+            .filter(|v| !v.trim().is_empty())
+            .map(|home| PathBuf::from(home).join("Library/Application Support/heard"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for key in ["APPDATA", "LOCALAPPDATA"] {
+            if let Some(val) = env_lookup(key)
+                && !val.trim().is_empty()
+            {
+                return Some(PathBuf::from(val).join("heard"));
+            }
+        }
+        env_lookup("USERPROFILE")
+            .filter(|v| !v.trim().is_empty())
+            .map(|p| PathBuf::from(p).join("AppData/Roaming/heard"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        env_lookup("HOME")
+            .filter(|v| !v.trim().is_empty())
+            .map(|home| PathBuf::from(home).join(".local/share/heard"))
+    }
+}
+
+/// Discovers an auto-generated loopback `0600` Bearer token file for `server_url`.
+/// Returns `None` immediately for non-loopback URLs.
+pub fn discover_loopback_auth_token(server_url: &str, recorder_data_dir: &Path) -> Option<String> {
+    discover_loopback_auth_token_with_env(server_url, recorder_data_dir, |k| std::env::var(k).ok())
+}
+
+pub fn discover_loopback_auth_token_with_env<F>(
+    server_url: &str,
+    recorder_data_dir: &Path,
+    env_lookup: F,
+) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if !is_loopback_server_url(server_url) {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    if let Some(server_dir) = env_lookup("HEARD_DATA_DIR")
+        && !server_dir.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(server_dir.trim()).join(LOOPBACK_TOKEN_FILE_NAME));
+    }
+    candidates.push(recorder_data_dir.join(LOOPBACK_TOKEN_FILE_NAME));
+
+    // Only consult ambient working-directory and platform-wide server paths when running with
+    // the default recorder data directory so isolated `--data-dir` instances and tests stay hermetic.
+    if recorder_data_dir == default_data_dir() {
+        candidates.push(PathBuf::from("data").join(LOOPBACK_TOKEN_FILE_NAME));
+        if let Some(sys_server_dir) = default_local_server_data_dir(&env_lookup) {
+            candidates.push(sys_server_dir.join(LOOPBACK_TOKEN_FILE_NAME));
+        }
+    }
+
+    for candidate in candidates {
+        if let Some(token) = read_verified_loopback_token_file(&candidate) {
+            return Some(token);
+        }
+    }
+    None
+}
+
 fn validate_end_grace_secs(secs: f64) -> Result<Duration> {
     if !secs.is_finite() || secs <= 0.0 {
         bail!("end_grace_secs must be a positive finite number of seconds");
@@ -205,13 +396,13 @@ pub struct RecorderConfig {
     pub meeting_whitelist: Vec<String>,
     #[serde(default = "default_whitelist_trigger_hold_secs")]
     pub whitelist_trigger_hold_secs: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default = "default_server_url")]
     pub server_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_token: Option<String>,
     #[serde(default)]
     pub retain_uploaded: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub auto_detect: bool,
     #[serde(default = "default_preroll_secs")]
     pub preroll_secs: u32,
@@ -261,10 +452,10 @@ impl Default for RecorderConfig {
             disabled_builtin_meeting_apps: Vec::new(),
             meeting_whitelist: Vec::new(),
             whitelist_trigger_hold_secs: DEFAULT_WHITELIST_TRIGGER_HOLD_SECS,
-            server_url: None,
+            server_url: Some(DEFAULT_SERVER_URL.to_owned()),
             auth_token: None,
             retain_uploaded: false,
-            auto_detect: false,
+            auto_detect: true,
             preroll_secs: DEFAULT_PREROLL_SECS,
             end_grace_secs: DEFAULT_END_GRACE_SECS,
             chunk_secs: DEFAULT_CHUNK_SECS,
@@ -4221,6 +4412,7 @@ pub fn cmd_outbox(runtime: &ResolvedRuntimeArgs, action: OutboxAction) -> Result
             let recovery = recover_incomplete_sessions(&runtime.data_dir)?;
             let mut cfg = UploaderConfig::new(server_url, auth_token);
             cfg.retain_uploaded = retain_uploaded || runtime.persisted_config.retain_uploaded;
+            cfg.loopback_token_data_dir = Some(runtime.data_dir.clone());
             let uploader = Uploader::new(cfg)?;
             let flush = uploader.flush_outbox(&outbox, !respect_backoff)?;
 
@@ -5076,12 +5268,137 @@ mod tests {
         );
         assert_eq!(loaded.auth_token.as_deref(), Some("legacy-secret-token"));
         assert!(loaded.retain_uploaded);
-        assert!(!loaded.auto_detect);
+        assert!(loaded.auto_detect);
         assert_eq!(loaded.preroll_secs, DEFAULT_PREROLL_SECS);
         assert_eq!(loaded.end_grace_secs, DEFAULT_END_GRACE_SECS);
         assert_eq!(loaded.chunk_secs, DEFAULT_CHUNK_SECS);
 
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn zero_choice_defaults_and_clear_server_url_roundtrip() {
+        let data_dir = temp_data_dir("zero-choice-defaults");
+        let missing = RecorderConfig::load(&data_dir).unwrap();
+        assert_eq!(missing.server_url.as_deref(), Some(DEFAULT_SERVER_URL));
+        assert!(missing.auto_detect);
+        assert_eq!(missing.auth_token, None);
+
+        // Empty JSON object inherits zero-choice defaults.
+        fs::write(config_file_path(&data_dir), b"{}").unwrap();
+        let from_empty = RecorderConfig::load(&data_dir).unwrap();
+        assert_eq!(from_empty.server_url.as_deref(), Some(DEFAULT_SERVER_URL));
+        assert!(from_empty.auto_detect);
+
+        // Explicit clear_server_url persists null and reloads as None (never reverts to default).
+        let mut cleared = from_empty;
+        cleared
+            .apply_patch(&ConfigPatch {
+                clear_server_url: true,
+                auto_detect: Some(false),
+                ..ConfigPatch::default()
+            })
+            .unwrap();
+        cleared.save(&data_dir).unwrap();
+        let reloaded = RecorderConfig::load(&data_dir).unwrap();
+        assert_eq!(reloaded.server_url, None);
+        assert!(!reloaded.auto_detect);
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn loopback_url_classification_and_token_file_security_checks() {
+        for ok in [
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1",
+            "https://127.0.1.1:8443/prefix",
+            "http://[::1]:8080",
+            "http://localhost:8080",
+            "https://LOCALHOST:9000/",
+        ] {
+            assert!(is_loopback_server_url(ok), "expected loopback for {ok}");
+        }
+        for bad in [
+            "",
+            "https://heard.example.com",
+            "http://10.0.0.1:8080",
+            "http://192.168.1.2:8080",
+            "http://100.64.0.5:8080",
+            "http://[::2]:8080",
+            "http://localhost.evil.com:8080",
+            "http://user:pass@127.0.0.1:8080",
+        ] {
+            assert!(
+                !is_loopback_server_url(bad),
+                "expected non-loopback for {bad}"
+            );
+        }
+
+        let dir = temp_data_dir("loopback-token-sec");
+        let server_dir = dir.join("server-data");
+        let recorder_dir = dir.join("recorder-data");
+        fs::create_dir_all(&server_dir).unwrap();
+        fs::create_dir_all(&recorder_dir).unwrap();
+
+        let tok_path = server_dir.join(LOOPBACK_TOKEN_FILE_NAME);
+        write_atomic_file_with_mode(&tok_path, b"loopback-secret-hex-0123456789\n", Some(0o600))
+            .unwrap();
+
+        let env_server = server_dir.display().to_string();
+        assert_eq!(
+            discover_loopback_auth_token_with_env("http://127.0.0.1:8080", &recorder_dir, |k| {
+                (k == "HEARD_DATA_DIR").then(|| env_server.clone())
+            })
+            .as_deref(),
+            Some("loopback-secret-hex-0123456789")
+        );
+
+        // Non-loopback URL must NEVER receive a discovered loopback token.
+        assert_eq!(
+            discover_loopback_auth_token_with_env(
+                "https://heard.example.com",
+                &recorder_dir,
+                |k| (k == "HEARD_DATA_DIR").then(|| env_server.clone()),
+            ),
+            None
+        );
+
+        // Token in recorder_data_dir works without HEARD_DATA_DIR.
+        let shared_tok = recorder_dir.join(LOOPBACK_TOKEN_FILE_NAME);
+        write_atomic_file_with_mode(&shared_tok, b"shared-dir-token\n", Some(0o600)).unwrap();
+        assert_eq!(
+            discover_loopback_auth_token_with_env("http://localhost:8080", &recorder_dir, |_| None)
+                .as_deref(),
+            Some("shared-dir-token")
+        );
+
+        // Reject token containing internal whitespace or control characters.
+        write_atomic_file_with_mode(&shared_tok, b"bad token with space\n", Some(0o600)).unwrap();
+        assert_eq!(read_verified_loopback_token_file(&shared_tok), None);
+
+        #[cfg(unix)]
+        {
+            // Reject overly permissive mode (0644).
+            write_atomic_file_with_mode(&shared_tok, b"world-readable-tok\n", Some(0o600)).unwrap();
+            fs::set_permissions(&shared_tok, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                read_verified_loopback_token_file(&shared_tok),
+                None,
+                "0644 token file must be rejected"
+            );
+
+            // Reject symlinks even if target is 0600.
+            let link_path = dir.join("link_token");
+            std::os::unix::fs::symlink(&tok_path, &link_path).unwrap();
+            assert_eq!(
+                read_verified_loopback_token_file(&link_path),
+                None,
+                "symlink token file must be rejected"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5437,9 +5754,9 @@ mod tests {
         let data_dir = temp_data_dir("offline-config");
 
         let initial = apply_config_get(&data_dir).unwrap();
-        assert_eq!(initial.server_url, None);
+        assert_eq!(initial.server_url.as_deref(), Some(DEFAULT_SERVER_URL));
         assert!(!initial.auth_token_configured);
-        assert!(!initial.auto_detect);
+        assert!(initial.auto_detect);
         assert_eq!(initial.preroll_secs, DEFAULT_PREROLL_SECS);
         assert_eq!(initial.end_grace_secs, DEFAULT_END_GRACE_SECS);
         assert_eq!(initial.chunk_secs, DEFAULT_CHUNK_SECS);
@@ -5574,7 +5891,7 @@ mod tests {
             .unwrap()
             .status
             .unwrap();
-        assert!(!st_before.server_configured);
+        assert!(st_before.server_configured);
 
         let snap = apply_config_set(
             &data_dir,

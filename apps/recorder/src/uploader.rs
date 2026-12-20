@@ -108,6 +108,7 @@ pub struct UploaderConfig {
     pub server_url: String,
     pub auth_token: String,
     pub retain_uploaded: bool,
+    pub loopback_token_data_dir: Option<PathBuf>,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub await_100_timeout: Duration,
@@ -128,6 +129,7 @@ impl fmt::Debug for UploaderConfig {
                 },
             )
             .field("retain_uploaded", &self.retain_uploaded)
+            .field("loopback_token_data_dir", &self.loopback_token_data_dir)
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
             .field("await_100_timeout", &self.await_100_timeout)
@@ -143,6 +145,7 @@ impl UploaderConfig {
             server_url: server_url.into(),
             auth_token: auth_token.into(),
             retain_uploaded: false,
+            loopback_token_data_dir: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             await_100_timeout: DEFAULT_AWAIT_100_TIMEOUT,
@@ -382,8 +385,15 @@ impl Uploader {
             .header("Content-Type", &content_type)
             .header("Content-Length", &content_length)
             .header("Expect", "100-continue");
-        if !self.config.auth_token.is_empty() {
-            req = req.header("Authorization", &format!("Bearer {}", self.config.auth_token));
+        let effective_token = if !self.config.auth_token.is_empty() {
+            Some(self.config.auth_token.clone())
+        } else if let Some(ref data_dir) = self.config.loopback_token_data_dir {
+            crate::cli::discover_loopback_auth_token(&self.config.server_url, data_dir)
+        } else {
+            None
+        };
+        if let Some(ref tok) = effective_token {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
         }
 
         let response = match req.send(ureq::SendBody::from_owned_reader(reader)) {
@@ -590,6 +600,30 @@ impl Uploader {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerCapabilities {
+    pub version: String,
+    pub max_upload_bytes: u64,
+    #[serde(default)]
+    pub timezone: String,
+    #[serde(default)]
+    pub asr_configured: bool,
+    #[serde(default)]
+    pub asr_backend: String,
+    #[serde(default)]
+    pub local_infer_active: bool,
+    #[serde(default)]
+    pub local_infer_online: bool,
+    #[serde(default)]
+    pub llm_configured: bool,
+    #[serde(default)]
+    pub correction_enabled: bool,
+    #[serde(default)]
+    pub embedding_configured: bool,
+    #[serde(default)]
+    pub voiceprint_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ConnectionCheckStatus {
     Connected { latency_ms: u64 },
@@ -603,6 +637,8 @@ pub enum ConnectionCheckStatus {
 pub struct ServerConnectionReport {
     pub normalized_url: Option<String>,
     pub status: ConnectionCheckStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ServerCapabilities>,
 }
 
 impl ServerConnectionReport {
@@ -669,8 +705,25 @@ fn is_valid_hotwords_body(body: &[u8]) -> bool {
         .is_some()
 }
 
-/// Probes whether `server_url` is a reachable `heard` server and whether `auth_token`
-/// (if provided) passes Bearer authentication on `GET /api/v1/hotwords`.
+fn parse_capabilities_body(body: &[u8]) -> Option<ServerCapabilities> {
+    let val = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let version = {
+        let obj = val.as_object()?;
+        let version = obj.get("version")?.as_str()?.trim();
+        if version.is_empty() {
+            return None;
+        }
+        let _ = obj.get("max_upload_bytes")?.as_u64()?;
+        version.to_owned()
+    };
+    let mut caps: ServerCapabilities = serde_json::from_value(val).ok()?;
+    caps.version = version;
+    Some(caps)
+}
+
+/// Probes whether `server_url` is a reachable `heard` server, whether `auth_token`
+/// (if provided) passes Bearer authentication on `GET /api/v1/capabilities` (degrading cleanly
+/// to `GET /api/v1/hotwords` on older servers), and returns discovered server capabilities.
 ///
 /// Redirects are strictly disabled (`max_redirects(0)`) so `Authorization: Bearer <token>`
 /// can never be forwarded to a redirect target, and `/healthz` is probed without auth first.
@@ -694,6 +747,7 @@ pub fn probe_server_connection_with_timeout(
                 status: ConnectionCheckStatus::InvalidConfig {
                     detail: err.to_string(),
                 },
+                capabilities: None,
             };
         }
     };
@@ -706,6 +760,7 @@ pub fn probe_server_connection_with_timeout(
                     status: ConnectionCheckStatus::InvalidConfig {
                         detail: "auth token contains invalid control characters".to_owned(),
                     },
+                    capabilities: None,
                 };
             }
             let trimmed = raw.trim();
@@ -743,6 +798,7 @@ pub fn probe_server_connection_with_timeout(
                 status: ConnectionCheckStatus::Unreachable {
                     detail: describe_probe_transport_error(&err),
                 },
+                capabilities: None,
             };
         }
     };
@@ -754,6 +810,7 @@ pub fn probe_server_connection_with_timeout(
                 status: health_status,
                 detail: format!("unexpected redirect (HTTP {health_status}) from /healthz"),
             },
+            capabilities: None,
         };
     }
     if health_status != 200 {
@@ -763,6 +820,7 @@ pub fn probe_server_connection_with_timeout(
                 status: health_status,
                 detail: format!("/healthz returned HTTP {health_status}"),
             },
+            capabilities: None,
         };
     }
     let (health_body, health_truncated) =
@@ -774,6 +832,7 @@ pub fn probe_server_connection_with_timeout(
                     status: ConnectionCheckStatus::Unreachable {
                         detail: describe_probe_io_error(&io_err),
                     },
+                    capabilities: None,
                 };
             }
         };
@@ -784,10 +843,109 @@ pub fn probe_server_connection_with_timeout(
                 status: health_status,
                 detail: "/healthz did not return expected Heard health JSON".to_owned(),
             },
+            capabilities: None,
         };
     }
 
-    // Step 2: Authenticated read-only probe against /api/v1/hotwords.
+    // Step 2: Authenticated capabilities discovery on GET /api/v1/capabilities.
+    let caps_url = format!("{normalized_url}/api/v1/capabilities");
+    let mut caps_req = agent.get(&caps_url);
+    if let Some(tok) = clean_token {
+        caps_req = caps_req.header("Authorization", &format!("Bearer {tok}"));
+    }
+    let caps_resp = match caps_req.call() {
+        Ok(resp) => resp,
+        Err(err) => {
+            return ServerConnectionReport {
+                normalized_url: Some(normalized_url),
+                status: ConnectionCheckStatus::Unreachable {
+                    detail: describe_probe_transport_error(&err),
+                },
+                capabilities: None,
+            };
+        }
+    };
+    let caps_status = caps_resp.status().as_u16();
+    match caps_status {
+        200 => {
+            return match read_bounded_body(
+                caps_resp.into_body().into_reader(),
+                MAX_PROBE_AUTH_BODY_BYTES,
+            ) {
+                Err(io_err) => ServerConnectionReport {
+                    normalized_url: Some(normalized_url),
+                    status: ConnectionCheckStatus::Unreachable {
+                        detail: describe_probe_io_error(&io_err),
+                    },
+                    capabilities: None,
+                },
+                Ok((_, true)) => ServerConnectionReport {
+                    normalized_url: Some(normalized_url),
+                    status: ConnectionCheckStatus::NotHeardServer {
+                        status: caps_status,
+                        detail: "/api/v1/capabilities response exceeded 1 MiB limit".to_owned(),
+                    },
+                    capabilities: None,
+                },
+                Ok((caps_body, false)) => {
+                    if let Some(caps) = parse_capabilities_body(&caps_body) {
+                        let latency_ms =
+                            started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                        ServerConnectionReport {
+                            normalized_url: Some(normalized_url),
+                            status: ConnectionCheckStatus::Connected { latency_ms },
+                            capabilities: Some(caps),
+                        }
+                    } else {
+                        ServerConnectionReport {
+                            normalized_url: Some(normalized_url),
+                            status: ConnectionCheckStatus::NotHeardServer {
+                                status: caps_status,
+                                detail: "/api/v1/capabilities did not return expected Heard JSON"
+                                    .to_owned(),
+                            },
+                            capabilities: None,
+                        }
+                    }
+                }
+            };
+        }
+        401 | 403 => {
+            return ServerConnectionReport {
+                normalized_url: Some(normalized_url),
+                status: ConnectionCheckStatus::AuthFailed {
+                    status: caps_status,
+                },
+                capabilities: None,
+            };
+        }
+        300..=399 => {
+            return ServerConnectionReport {
+                normalized_url: Some(normalized_url),
+                status: ConnectionCheckStatus::NotHeardServer {
+                    status: caps_status,
+                    detail: format!(
+                        "unexpected redirect (HTTP {caps_status}) from /api/v1/capabilities"
+                    ),
+                },
+                capabilities: None,
+            };
+        }
+        // Clean degradation for older servers that do not yet expose /api/v1/capabilities.
+        404 | 405 | 501 => {}
+        other => {
+            return ServerConnectionReport {
+                normalized_url: Some(normalized_url),
+                status: ConnectionCheckStatus::NotHeardServer {
+                    status: other,
+                    detail: format!("/api/v1/capabilities returned HTTP {other}"),
+                },
+                capabilities: None,
+            };
+        }
+    }
+
+    // Step 2b (fallback): Authenticated read-only probe against /api/v1/hotwords.
     let auth_url = format!("{normalized_url}/api/v1/hotwords");
     let mut req = agent.get(&auth_url);
     if let Some(tok) = clean_token {
@@ -801,6 +959,7 @@ pub fn probe_server_connection_with_timeout(
                 status: ConnectionCheckStatus::Unreachable {
                     detail: describe_probe_transport_error(&err),
                 },
+                capabilities: None,
             };
         }
     };
@@ -850,6 +1009,7 @@ pub fn probe_server_connection_with_timeout(
     ServerConnectionReport {
         normalized_url: Some(normalized_url),
         status,
+        capabilities: None,
     }
 }
 
@@ -1925,13 +2085,20 @@ mod tests {
             ProbeMockResponse {
                 status_line: "200 OK",
                 extra_headers: vec![],
-                body: r#"{"hotwords":["Antigravity","heard"]}"#.to_owned(),
+                body: r#"{"version":"0.2.0","max_upload_bytes":536870912,"timezone":"Asia/Shanghai","asr_configured":true,"asr_backend":"local_infer","local_infer_active":true,"local_infer_online":true,"llm_configured":true,"correction_enabled":true,"embedding_configured":false,"voiceprint_enabled":true}"#.to_owned(),
             },
         ]);
 
         let report = probe_server_connection(&format!("  {url}/  "), Some(secret));
         assert!(report.is_connected(), "expected Connected, got {report:?}");
         assert_eq!(report.normalized_url.as_deref(), Some(url.as_str()));
+        let caps = report.capabilities.as_ref().expect("capabilities populated");
+        assert_eq!(caps.version, "0.2.0");
+        assert_eq!(caps.max_upload_bytes, 536_870_912);
+        assert!(caps.asr_configured);
+        assert!(caps.local_infer_active);
+        assert!(caps.local_infer_online);
+        assert!(caps.voiceprint_enabled);
         assert!(!format!("{report:?}").contains(secret));
 
         handle.join().unwrap();
@@ -1942,11 +2109,81 @@ mod tests {
             reqs[0].auth_header, None,
             "/healthz must be probed without sending Authorization header"
         );
-        assert_eq!(reqs[1].path, "/api/v1/hotwords");
+        assert_eq!(reqs[1].path, "/api/v1/capabilities");
         assert_eq!(
             reqs[1].auth_header.as_deref(),
             Some("Bearer probe-secret-tok-123")
         );
+    }
+
+    #[test]
+    fn probe_degrades_cleanly_to_hotwords_when_capabilities_not_found() {
+        let secret = "legacy-srv-tok";
+        let (url, received, handle) = spawn_probe_mock_server(vec![
+            ProbeMockResponse {
+                status_line: "200 OK",
+                extra_headers: vec![],
+                body: r#"{"status":"ok"}"#.to_owned(),
+            },
+            ProbeMockResponse {
+                status_line: "404 Not Found",
+                extra_headers: vec![],
+                body: r#"{"error":"not found"}"#.to_owned(),
+            },
+            ProbeMockResponse {
+                status_line: "200 OK",
+                extra_headers: vec![],
+                body: r#"{"hotwords":["Antigravity","heard"]}"#.to_owned(),
+            },
+        ]);
+
+        let report = probe_server_connection(&url, Some(secret));
+        assert!(report.is_connected(), "expected Connected fallback, got {report:?}");
+        assert_eq!(report.capabilities, None);
+        assert!(!format!("{report:?}").contains(secret));
+
+        handle.join().unwrap();
+        let reqs = received.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].path, "/healthz");
+        assert_eq!(reqs[1].path, "/api/v1/capabilities");
+        assert_eq!(reqs[2].path, "/api/v1/hotwords");
+        assert_eq!(reqs[2].auth_header.as_deref(), Some("Bearer legacy-srv-tok"));
+    }
+
+    #[test]
+    fn uploader_discovers_loopback_0600_token_file_when_auth_token_empty() {
+        let data_dir = temp_dir("loopback-upload");
+        let outbox = Outbox::new(data_dir.clone());
+        let _sid = seed_small_outbox_session(&data_dir, "zoom");
+
+        crate::meta::write_atomic_file_with_mode(
+            &data_dir.join("auth_token"),
+            b"auto-loopback-secret-tok\n",
+            Some(0o600),
+        )
+        .unwrap();
+
+        let (server_url, received, server_handle) = spawn_mock_server(vec![MockServerResponse {
+            status_line: "201 Created",
+            body: r#"{"session_id":"srv-lb-1","job_id":"job-lb-1","deduplicated":false,"status":"queued"}"#.to_owned(),
+        }]);
+
+        let mut cfg = UploaderConfig::new(server_url, "");
+        cfg.loopback_token_data_dir = Some(data_dir.clone());
+        let uploader = Uploader::new(cfg).unwrap();
+        let report = uploader.flush_outbox(&outbox, true).unwrap();
+        assert_eq!(report.uploaded, 1);
+
+        server_handle.join().unwrap();
+        let captured = received.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(
+            captured[0].auth_header.as_deref(),
+            Some("Bearer auto-loopback-secret-tok")
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 
     #[test]
@@ -1991,7 +2228,7 @@ mod tests {
         handle.join().unwrap();
         let reqs = received.lock().unwrap();
         assert_eq!(reqs.len(), 4);
-        assert_eq!(reqs[3].path, "/api/v1/hotwords");
+        assert_eq!(reqs[3].path, "/api/v1/capabilities");
         assert_eq!(reqs[3].auth_header, None);
     }
 
@@ -2174,6 +2411,11 @@ mod tests {
                 body: r#"{"status":"ok"}"#.to_owned(),
             },
             ProbeMockResponse {
+                status_line: "404 Not Found",
+                extra_headers: vec![],
+                body: r#"{"error":"not found"}"#.to_owned(),
+            },
+            ProbeMockResponse {
                 status_line: "200 OK",
                 extra_headers: vec![],
                 body: large_body,
@@ -2198,6 +2440,11 @@ mod tests {
                     status_line: "200 OK",
                     extra_headers: vec![],
                     body: r#"{"status":"ok"}"#.to_owned(),
+                },
+                ProbeMockResponse {
+                    status_line: "404 Not Found",
+                    extra_headers: vec![],
+                    body: r#"{"error":"not found"}"#.to_owned(),
                 },
                 ProbeMockResponse {
                     status_line: "200 OK",

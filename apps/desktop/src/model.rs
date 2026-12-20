@@ -252,16 +252,37 @@ impl SettingsDraft {
     }
 
     pub fn token_status_label(&self, override_active: bool, locale: Locale) -> &'static str {
+        self.token_status_label_with_loopback(override_active, false, locale)
+    }
+
+    pub fn token_status_label_with_loopback(
+        &self,
+        override_active: bool,
+        loopback_discovered: bool,
+        locale: Locale,
+    ) -> &'static str {
         match self.token_action() {
-            TokenEditAction::SetNew(_) => {
-                locale.token_status_label(true, false, self.auth_token_configured, override_active)
-            }
-            TokenEditAction::ClearExplicitly => {
-                locale.token_status_label(false, true, self.auth_token_configured, override_active)
-            }
-            TokenEditAction::KeepExisting => {
-                locale.token_status_label(false, false, self.auth_token_configured, override_active)
-            }
+            TokenEditAction::SetNew(_) => locale.token_status_label_with_loopback(
+                true,
+                false,
+                self.auth_token_configured,
+                override_active,
+                loopback_discovered,
+            ),
+            TokenEditAction::ClearExplicitly => locale.token_status_label_with_loopback(
+                false,
+                true,
+                self.auth_token_configured,
+                override_active,
+                loopback_discovered,
+            ),
+            TokenEditAction::KeepExisting => locale.token_status_label_with_loopback(
+                false,
+                false,
+                self.auth_token_configured,
+                override_active,
+                loopback_discovered,
+            ),
         }
     }
 
@@ -866,7 +887,11 @@ fn expected_post_commit_credential_fingerprint(
         return baseline_fp.to_owned();
     }
     if delta.patch.clear_server_url {
-        return credential_fingerprint(&RecorderConfig::default());
+        return credential_fingerprint(&RecorderConfig {
+            server_url: None,
+            auth_token: None,
+            ..RecorderConfig::default()
+        });
     }
     let next_url = delta
         .patch
@@ -1909,7 +1934,12 @@ impl ConnectionTestDisplay {
         match &report.status {
             ConnectionCheckStatus::Connected { latency_ms } => Self {
                 tone: ConnectionTestTone::Success,
-                message: locale.fmt_conn_connected(*latency_ms),
+                message: match report.capabilities.as_ref() {
+                    Some(caps) => {
+                        locale.fmt_conn_connected_with_capabilities(*latency_ms, caps)
+                    }
+                    None => locale.fmt_conn_connected(*latency_ms),
+                },
             },
             ConnectionCheckStatus::AuthFailed { status } => Self {
                 tone: ConnectionTestTone::Error,
@@ -1945,6 +1975,7 @@ pub struct ProbeContext {
     pub server_configured: bool,
     pub server_url_override_active: bool,
     pub auth_token_override_active: bool,
+    pub loopback_token_discovered: bool,
     pub auth_token_revision: u64,
     pub disk_credential_fingerprint: String,
     pub clear_auth_token: bool,
@@ -1959,6 +1990,7 @@ impl ProbeContext {
             server_configured: status.server_configured,
             server_url_override_active: status.server_url_override_active,
             auth_token_override_active: status.auth_token_override_active,
+            loopback_token_discovered: status.loopback_token_discovered,
             auth_token_revision: status.auth_token_revision,
             disk_credential_fingerprint: form.baseline.disk_credential_fingerprint.clone(),
             clear_auth_token: form.draft.clear_auth_token,
@@ -2215,6 +2247,18 @@ pub fn auto_detect_card_presentation(
         };
     }
     if status.auto_detect {
+        if !is_recording
+            && status
+                .macos_tcc
+                .as_ref()
+                .is_some_and(|t| !t.is_auto_capture_ready())
+        {
+            return AutoDetectCardPresentation {
+                description: t.auto_record_on_waiting_tcc_desc,
+                is_warning: true,
+                show_mic_recovery_actions: false,
+            };
+        }
         AutoDetectCardPresentation {
             description: t.auto_record_on_desc,
             is_warning: false,
@@ -2922,9 +2966,14 @@ mod tests {
     #[test]
     fn tray_presentation_formats_idle_standby_recording_and_windows_conflict_alert() {
         let mut status = sample_status();
+        let idle_default = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
+        assert!(!idle_default.is_recording);
+        assert_eq!(idle_default.title_runs, vec![("Heard".to_owned(), None)]);
+        assert_eq!(idle_default.status_menu_label, "Status: Idle");
+        assert!(idle_default.needs_server_setup);
+
+        status.auto_detect = false;
         let idle = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
-        assert!(!idle.is_recording);
-        assert_eq!(idle.title_runs, vec![("Heard".to_owned(), None)]);
         assert_eq!(
             idle.status_menu_label,
             "Status: Idle · automatic recording is off"
@@ -3122,6 +3171,7 @@ mod tests {
                 &ServerConnectionReport {
                     normalized_url: Some("https://heard.example.com".to_owned()),
                     status: ConnectionCheckStatus::Connected { latency_ms: 10 },
+                    capabilities: None,
                 },
                 Locale::En,
             ),
@@ -3137,6 +3187,7 @@ mod tests {
                 &ServerConnectionReport {
                     normalized_url: Some("https://heard.example.com".to_owned()),
                     status: ConnectionCheckStatus::Connected { latency_ms: 42 },
+                    capabilities: None,
                 },
                 Locale::En,
             )
@@ -3153,6 +3204,7 @@ mod tests {
             &ServerConnectionReport {
                 normalized_url: Some("https://heard.example.com".to_owned()),
                 status: ConnectionCheckStatus::AuthFailed { status: 401 },
+                capabilities: None,
             },
             Locale::En,
         );
@@ -3169,6 +3221,7 @@ mod tests {
                     status: 503,
                     detail: "/healthz returned HTTP 503".to_owned(),
                 },
+                capabilities: None,
             },
             Locale::En,
         );
@@ -3182,6 +3235,7 @@ mod tests {
                     status: 404,
                     detail: "/healthz returned HTTP 404".to_owned(),
                 },
+                capabilities: None,
             },
             Locale::En,
         );
@@ -3193,6 +3247,7 @@ mod tests {
                 status: ConnectionCheckStatus::Unreachable {
                     detail: "connection refused".to_owned(),
                 },
+                capabilities: None,
             },
             Locale::En,
         );
@@ -3204,6 +3259,7 @@ mod tests {
                 status: ConnectionCheckStatus::InvalidConfig {
                     detail: "server_url must start with http:// or https://".to_owned(),
                 },
+                capabilities: None,
             },
             Locale::En,
         );
@@ -3231,6 +3287,7 @@ mod tests {
                 &ServerConnectionReport {
                     normalized_url: Some("https://heard.example.com".to_owned()),
                     status: ConnectionCheckStatus::Connected { latency_ms: 5 },
+                    capabilities: None,
                 },
                 Locale::En,
             ),
@@ -3254,6 +3311,7 @@ mod tests {
                 &ServerConnectionReport {
                     normalized_url: Some("https://heard.example.com".to_owned()),
                     status: ConnectionCheckStatus::Connected { latency_ms: 19 },
+                    capabilities: None,
                 },
                 Locale::En,
             )
@@ -3326,6 +3384,7 @@ mod tests {
             &ServerConnectionReport {
                 normalized_url: Some("http://127.0.0.1:19002".to_owned()),
                 status: ConnectionCheckStatus::Connected { latency_ms: 41 },
+                capabilities: None,
             },
             Locale::En,
         );
@@ -3374,6 +3433,7 @@ mod tests {
             &ServerConnectionReport {
                 normalized_url: Some("https://heard.example.com".to_owned()),
                 status: ConnectionCheckStatus::Connected { latency_ms: 25 },
+                capabilities: None,
             },
             Locale::En,
         );
@@ -3389,6 +3449,18 @@ mod tests {
     fn effective_server_url_for_ui_prefers_draft_and_respects_cli_override() {
         let mut status = sample_status();
         let mut draft = SettingsDraft::from_config(&RecorderConfig::default());
+        // Zero-choice default prefills http://127.0.0.1:8080.
+        assert_eq!(
+            effective_server_url_for_ui(&draft, &status).as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            validated_web_console_url_for_settings(&draft, &status).as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+
+        // Clearing draft without CLI override yields None.
+        draft.server_url.clear();
         assert_eq!(effective_server_url_for_ui(&draft, &status), None);
         assert_eq!(validated_web_console_url_for_settings(&draft, &status), None);
 
@@ -3750,6 +3822,10 @@ mod tests {
     #[test]
     fn bilingual_tray_presentation_alerts_badges_and_connection_test_render_zh_cn() {
         let mut status = sample_status();
+        let idle_default_zh = TrayPresentation::from_status_for_os(&status, false, None, Locale::ZhCn);
+        assert_eq!(idle_default_zh.status_menu_label, "状态：空闲");
+
+        status.auto_detect = false;
         let idle_zh = TrayPresentation::from_status_for_os(&status, false, None, Locale::ZhCn);
         assert_eq!(idle_zh.status_menu_label, "状态：空闲 · 自动录音已关闭");
         assert_eq!(idle_zh.outbox_menu_label, "上传队列：0 等待 · 0 失败");
@@ -3837,6 +3913,7 @@ mod tests {
             &ServerConnectionReport {
                 normalized_url: Some("https://heard.example.com".to_owned()),
                 status: ConnectionCheckStatus::AuthFailed { status: 401 },
+                capabilities: None,
             },
             Locale::ZhCn,
         );
@@ -3847,6 +3924,7 @@ mod tests {
                 status: ConnectionCheckStatus::Unreachable {
                     detail: "connection refused".to_owned(),
                 },
+                capabilities: None,
             },
             Locale::ZhCn,
         );
@@ -4883,5 +4961,119 @@ mod tests {
         let render_err = "failed to start Windows Device Loopback fallback: failed to open default Windows audio endpoint: Windows returned an error: 找不到元素。 (0x80070490)";
         assert_eq!(Locale::En.localize_runtime_error(render_err), render_err);
         assert_eq!(Locale::ZhCn.localize_runtime_error(render_err), render_err);
+    }
+
+    #[test]
+    fn zero_choice_loopback_onboarding_capabilities_and_macos_tcc_waiting_copy() {
+        use heard_recorder::runtime::MacosTccReadiness;
+        use heard_recorder::uploader::ServerCapabilities;
+
+        // 1. Default SettingsDraft prefills http://127.0.0.1:8080 and auto_detect=true.
+        let draft = SettingsDraft::from_config(&RecorderConfig::default());
+        assert_eq!(draft.server_url, "http://127.0.0.1:8080");
+        assert!(draft.auto_detect);
+
+        // 2. Scenario 1 loopback auto-discovered token marks server setup complete and uses clear
+        // EN & ZH labels instead of misleading "not set".
+        let mut status = sample_status();
+        status.server_configured = true;
+        status.server_url = Some("http://127.0.0.1:8080".to_owned());
+        status.auth_token_configured = true;
+        status.loopback_token_discovered = true;
+        status.auto_detect = true;
+
+        let checklist = OnboardingChecklistState::from_status(&status);
+        assert!(checklist.server_done);
+        assert!(checklist.auto_done);
+        assert!(checklist.is_complete());
+        let tray = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
+        assert!(!tray.needs_server_setup);
+
+        assert_eq!(
+            draft.token_status_label_with_loopback(false, true, Locale::En),
+            "Access token (auto-discovered from local server)"
+        );
+        assert_eq!(
+            draft.token_status_label_with_loopback(false, true, Locale::ZhCn),
+            "访问 Token（已自动发现本机服务端密钥）"
+        );
+
+        // 3. macOS ungranted TCC with auto_detect=true shows honest waiting-for-permission hint.
+        status.macos_tcc = Some(MacosTccReadiness {
+            microphone_status: "Not Determined".to_owned(),
+            microphone_authorized: false,
+            tap_api_supported: true,
+            tap_bundle_id_filter_supported: false,
+            system_audio_permission_note: String::new(),
+            bundle_id: "app.heard.desktop".to_owned(),
+            signing_status: "signed".to_owned(),
+            usage_descriptions_present: true,
+            audio_process_count: 0,
+        });
+        let waiting_en = auto_detect_card_presentation(&status, Locale::En);
+        assert!(waiting_en.is_warning);
+        assert_eq!(
+            waiting_en.description,
+            Locale::En.t().auto_record_on_waiting_tcc_desc
+        );
+        let waiting_zh = auto_detect_card_presentation(&status, Locale::ZhCn);
+        assert!(waiting_zh.is_warning);
+        assert_eq!(
+            waiting_zh.description,
+            Locale::ZhCn.t().auto_record_on_waiting_tcc_desc
+        );
+
+        // 4. ConnectionTestDisplay formats ServerCapabilities in EN and ZH.
+        let report_local = ServerConnectionReport {
+            normalized_url: Some("http://127.0.0.1:8080".to_owned()),
+            status: ConnectionCheckStatus::Connected { latency_ms: 14 },
+            capabilities: Some(ServerCapabilities {
+                version: "0.2.0".to_owned(),
+                max_upload_bytes: 536_870_912,
+                timezone: "Asia/Shanghai".to_owned(),
+                asr_configured: true,
+                asr_backend: "local_infer".to_owned(),
+                local_infer_active: true,
+                local_infer_online: true,
+                llm_configured: false,
+                correction_enabled: false,
+                embedding_configured: false,
+                voiceprint_enabled: true,
+            }),
+        };
+        assert_eq!(
+            ConnectionTestDisplay::from_report(&report_local, Locale::En).message,
+            "Connected (14ms) · v0.2.0 · Local ASR online · Voiceprint on"
+        );
+        assert_eq!(
+            ConnectionTestDisplay::from_report(&report_local, Locale::ZhCn).message,
+            "已连接（14ms） · v0.2.0 · 本地转写在线 · 声纹已开启"
+        );
+
+        let report_no_asr = ServerConnectionReport {
+            normalized_url: Some("http://127.0.0.1:8080".to_owned()),
+            status: ConnectionCheckStatus::Connected { latency_ms: 8 },
+            capabilities: Some(ServerCapabilities {
+                version: "v0.2.0".to_owned(),
+                max_upload_bytes: 536_870_912,
+                timezone: "UTC".to_owned(),
+                asr_configured: false,
+                asr_backend: String::new(),
+                local_infer_active: false,
+                local_infer_online: false,
+                llm_configured: false,
+                correction_enabled: false,
+                embedding_configured: false,
+                voiceprint_enabled: false,
+            }),
+        };
+        assert_eq!(
+            ConnectionTestDisplay::from_report(&report_no_asr, Locale::En).message,
+            "Connected (8ms) · v0.2.0 · ASR not configured"
+        );
+        assert_eq!(
+            ConnectionTestDisplay::from_report(&report_no_asr, Locale::ZhCn).message,
+            "已连接（8ms） · v0.2.0 · 未配置转写"
+        );
     }
 }
