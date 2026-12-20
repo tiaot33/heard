@@ -4526,6 +4526,87 @@ struct OutboxFlushOutput {
     flush: FlushReport,
 }
 
+#[derive(Debug, Serialize)]
+struct OutboxRetryFailedOutput {
+    reset_count: usize,
+    delegated_to_daemon: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+    flush: Option<FlushReport>,
+}
+
+fn parse_daemon_requeued_count(msg: Option<&str>) -> usize {
+    msg.and_then(|m| {
+        m.split_whitespace()
+            .skip_while(|tok| *tok != "requeued")
+            .nth(1)
+            .and_then(|n| n.parse::<usize>().ok())
+    })
+    .unwrap_or(0)
+}
+
+fn execute_outbox_retry_failed(
+    runtime: &ResolvedRuntimeArgs,
+    outbox: &Outbox,
+    retain_uploaded: bool,
+    no_flush: bool,
+) -> Result<OutboxRetryFailedOutput> {
+    let has_cli_override =
+        retain_uploaded || runtime.server_url_from_startup || runtime.auth_token_from_startup;
+
+    if !no_flush
+        && !has_cli_override
+        && let Some(resp) =
+            try_send_control_request(&runtime.data_dir, &ControlRequest::RetryFailedOutbox)?
+    {
+        if !resp.ok {
+            bail!(
+                "{}",
+                resp.error
+                    .unwrap_or_else(|| "daemon retry_failed_outbox failed".to_owned())
+            );
+        }
+        let reset_count = parse_daemon_requeued_count(resp.message.as_deref());
+        return Ok(OutboxRetryFailedOutput {
+            reset_count,
+            delegated_to_daemon: true,
+            message: resp.message,
+            flush: None,
+        });
+    }
+
+    if !no_flush && let Some(server_url) = runtime.server_url.clone() {
+        let auth_token = runtime.auth_token.clone().unwrap_or_default();
+        let mut cfg = UploaderConfig::new(server_url, auth_token);
+        cfg.retain_uploaded = retain_uploaded || runtime.persisted_config.retain_uploaded;
+        cfg.loopback_token_data_dir = Some(runtime.data_dir.clone());
+        let uploader = Uploader::new(cfg)?;
+        let (reset_count, flush) = if has_cli_override {
+            // Keep per-session locks across reset + upload so a running daemon with different
+            // `retain_uploaded` / server settings cannot race to steal and delete retried entries.
+            uploader.retry_failed_permanent_outbox(outbox)?
+        } else {
+            let count = outbox.reset_failed_permanent()?;
+            let report = uploader.flush_outbox(outbox, true)?;
+            (count, report)
+        };
+        return Ok(OutboxRetryFailedOutput {
+            reset_count,
+            delegated_to_daemon: false,
+            message: None,
+            flush: Some(flush),
+        });
+    }
+
+    let reset_count = outbox.reset_failed_permanent()?;
+    Ok(OutboxRetryFailedOutput {
+        reset_count,
+        delegated_to_daemon: false,
+        message: None,
+        flush: None,
+    })
+}
+
 pub fn cmd_outbox(runtime: &ResolvedRuntimeArgs, action: OutboxAction) -> Result<()> {
     let outbox = Outbox::new(runtime.data_dir.clone());
     match action {
@@ -4609,53 +4690,22 @@ pub fn cmd_outbox(runtime: &ResolvedRuntimeArgs, action: OutboxAction) -> Result
             retain_uploaded,
             no_flush,
         } => {
-            if !no_flush
-                && let Some(resp) =
-                    try_send_control_request(&runtime.data_dir, &ControlRequest::RetryFailedOutbox)?
-            {
-                if !resp.ok {
-                    bail!(
-                        "{}",
-                        resp.error
-                            .unwrap_or_else(|| "daemon retry_failed_outbox failed".to_owned())
-                    );
-                }
-                if runtime.json {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
-                } else {
-                    println!(
-                        "{}",
-                        resp.message
-                            .as_deref()
-                            .unwrap_or("requeued permanently failed outbox entries")
-                    );
-                }
-                return Ok(());
-            }
-
-            let reset_count = outbox.reset_failed_permanent()?;
-            let flush = if !no_flush && let Some(server_url) = runtime.server_url.clone() {
-                let auth_token = runtime.auth_token.clone().unwrap_or_default();
-                let mut cfg = UploaderConfig::new(server_url, auth_token);
-                cfg.retain_uploaded = retain_uploaded || runtime.persisted_config.retain_uploaded;
-                cfg.loopback_token_data_dir = Some(runtime.data_dir.clone());
-                let uploader = Uploader::new(cfg)?;
-                Some(uploader.flush_outbox(&outbox, true)?)
-            } else {
-                None
-            };
+            let output =
+                execute_outbox_retry_failed(runtime, &outbox, retain_uploaded, no_flush)?;
 
             if runtime.json {
+                println!("{}", serde_json::to_string_pretty(&output)?);
+            } else if output.delegated_to_daemon {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "reset_count": reset_count,
-                        "flush": flush,
-                    }))?
+                    output
+                        .message
+                        .as_deref()
+                        .unwrap_or("requeued permanently failed outbox entries")
                 );
             } else {
-                println!("reset_failed_permanent: {reset_count}");
-                if let Some(ref f) = flush {
+                println!("reset_failed_permanent: {}", output.reset_count);
+                if let Some(ref f) = output.flush {
                     println!("attempted: {}", f.attempted);
                     println!("uploaded: {}", f.uploaded);
                     println!("retryable_failed: {}", f.retryable_failed);
@@ -7129,6 +7179,183 @@ mod tests {
 
         let reloaded = RecorderConfig::load_locked(&data_dir).unwrap();
         assert!(reloaded.capture_meeting_window_title);
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn outbox_retry_failed_honors_retain_uploaded_and_emits_consistent_json() {
+        use crate::meta::{IngestMeta, SealedSessionMetaParams, now_utc};
+        use crate::outbox::UploadState;
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::thread;
+
+        let data_dir = temp_data_dir("rf");
+        let outbox = Outbox::new(data_dir.clone());
+
+        let seed_failed = |sid: &str| {
+            let entry_dir = outbox.root().join(sid);
+            fs::create_dir_all(&entry_dir).unwrap();
+            let bytes = b"OggS-fake-retry-audio";
+            let sha: String = Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let now = now_utc();
+            let meta = IngestMeta::for_sealed_desktop_session(SealedSessionMetaParams {
+                session_client_id: sid.to_owned(),
+                source_app: "zoom".to_owned(),
+                sample_rate_hz: 48_000,
+                started_at: now - time::Duration::seconds(10),
+                ended_at: now,
+                duration_ms: 10_000,
+                sha256: sha,
+                title_hint: None,
+                tags: Vec::new(),
+            })
+            .unwrap();
+            fs::write(entry_dir.join("audio.ogg"), bytes).unwrap();
+            fs::write(
+                entry_dir.join("meta.json"),
+                meta.to_validated_json_bytes().unwrap(),
+            )
+            .unwrap();
+            let entry = outbox.reload_entry(&entry_dir).unwrap().unwrap();
+            let mut st = UploadState::new_pending();
+            st.record_permanent_failure("HTTP 401");
+            outbox.save_state(&entry, &st).unwrap();
+        };
+
+        // Start a mock ControlServer (simulating a running daemon).
+        let control_server = ControlServer::bind(&data_dir).unwrap();
+        let daemon_hits = Arc::new(AtomicUsize::new(0));
+        let daemon_hits_bg = Arc::clone(&daemon_hits);
+        let stop_daemon = Arc::new(AtomicBool::new(false));
+        let stop_daemon_bg = Arc::clone(&stop_daemon);
+        let daemon_thread = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !stop_daemon_bg.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                control_server.poll_once(|req| match req {
+                    ControlRequest::RetryFailedOutbox => {
+                        daemon_hits_bg.fetch_add(1, Ordering::AcqRel);
+                        ControlResponse {
+                            ok: true,
+                            error: None,
+                            status: None,
+                            blacklist: None,
+                            whitelist: None,
+                            config: None,
+                            session_client_id: None,
+                            message: Some("requeued 2 failed outbox entries".to_owned()),
+                            warnings: Vec::new(),
+                        }
+                    }
+                    _ => ControlResponse::err("unexpected"),
+                });
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+
+        // Start a mock HTTP ingest server returning 201 Created.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let http_thread = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut hdr = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_len = 0usize;
+                let mut body_start = None;
+                while body_start.is_none() {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    hdr.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = hdr.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let s = String::from_utf8_lossy(&hdr[..pos]);
+                        for line in s.lines() {
+                            if let Some(v) = line
+                                .strip_prefix("Content-Length:")
+                                .or_else(|| line.strip_prefix("content-length:"))
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        if s.to_ascii_lowercase().contains("expect: 100-continue") {
+                            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                            let _ = stream.flush();
+                        }
+                        body_start = Some(pos + 4);
+                    }
+                }
+                if let Some(start) = body_start {
+                    let mut have = hdr.len().saturating_sub(start);
+                    while have < content_len {
+                        let n = stream.read(&mut tmp).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        have += n;
+                    }
+                }
+                let body = r#"{"session_id":"sess_ret","job_id":"job_ret","deduplicated":false,"status":"queued"}"#;
+                let resp = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let sid1 = "550e8400-e29b-41d4-a716-446655440811";
+        seed_failed(sid1);
+
+        let runtime_with_override = ResolvedRuntimeArgs {
+            data_dir: data_dir.clone(),
+            server_url: Some(format!("http://{addr}")),
+            auth_token: Some("tok".to_owned()),
+            server_url_from_startup: false,
+            auth_token_from_startup: false,
+            persisted_config: RecorderConfig::default(),
+            json: true,
+        };
+
+        // 1. With `--retain-uploaded`, must NOT delegate to daemon and must retain uploaded copy!
+        let out_direct =
+            execute_outbox_retry_failed(&runtime_with_override, &outbox, true, false).unwrap();
+        assert!(!out_direct.delegated_to_daemon);
+        assert_eq!(out_direct.reset_count, 1);
+        assert_eq!(out_direct.flush.as_ref().unwrap().uploaded, 1);
+        assert_eq!(daemon_hits.load(Ordering::Acquire), 0);
+        assert!(
+            outbox.uploaded_root().join(sid1).join("audio.ogg").exists(),
+            "--retain-uploaded must preserve the uploaded copy under uploaded/"
+        );
+
+        // 2. Without CLI overrides, delegates to running daemon and emits uniform JSON schema.
+        let out_delegated =
+            execute_outbox_retry_failed(&runtime_with_override, &outbox, false, false).unwrap();
+        assert!(out_delegated.delegated_to_daemon);
+        assert_eq!(out_delegated.reset_count, 2);
+        assert!(out_delegated.flush.is_none());
+        assert_eq!(daemon_hits.load(Ordering::Acquire), 1);
+
+        let v_direct = serde_json::to_value(&out_direct).unwrap();
+        let v_delegated = serde_json::to_value(&out_delegated).unwrap();
+        assert!(v_direct.get("reset_count").is_some());
+        assert!(v_direct.get("delegated_to_daemon").is_some());
+        assert!(v_delegated.get("reset_count").is_some());
+        assert!(v_delegated.get("delegated_to_daemon").is_some());
+
+        stop_daemon.store(true, Ordering::Release);
+        let _ = daemon_thread.join();
+        let _ = http_thread.join();
         let _ = fs::remove_dir_all(&data_dir);
     }
 }

@@ -1341,20 +1341,26 @@ impl Locale {
         match self {
             Self::En => match job_status {
                 "done" => format!("{title} · Summary ready"),
+                "done_empty" => format!("{title} · No speech detected"),
                 "failed" => match failed_stage {
                     Some(st) if !st.is_empty() => format!("{title} · Failed ({st})"),
                     _ => format!("{title} · Failed"),
                 },
-                "running" => format!("{title} · Processing…"),
+                "processing" | "running" => format!("{title} · Processing…"),
+                "cancelled" => format!("{title} · Cancelled"),
+                "not_found" => format!("{title} · Removed on server"),
                 _ => format!("{title} · Queued"),
             },
             Self::ZhCn => match job_status {
                 "done" => format!("{title} · 纪要已就绪"),
+                "done_empty" => format!("{title} · 未检测到人声"),
                 "failed" => match failed_stage {
                     Some(st) if !st.is_empty() => format!("{title} · 处理失败（{st}）"),
                     _ => format!("{title} · 处理失败"),
                 },
-                "running" => format!("{title} · 处理中…"),
+                "processing" | "running" => format!("{title} · 处理中…"),
+                "cancelled" => format!("{title} · 已取消"),
+                "not_found" => format!("{title} · 服务端已删除"),
                 _ => format!("{title} · 排队中"),
             },
         }
@@ -2467,6 +2473,34 @@ mod tests {
         assert!(
             en.contains("microphone permission") && en.contains("System Settings"),
             "expected en localization, got: {en}"
+        );
+    }
+
+    #[test]
+    fn fmt_latest_upload_summary_maps_processing_and_running_statuses() {
+        assert_eq!(
+            Locale::En.fmt_latest_upload_summary("Weekly", "processing", None),
+            "Weekly · Processing…"
+        );
+        assert_eq!(
+            Locale::En.fmt_latest_upload_summary("Weekly", "running", None),
+            "Weekly · Processing…"
+        );
+        assert_eq!(
+            Locale::ZhCn.fmt_latest_upload_summary("周会", "processing", None),
+            "周会 · 处理中…"
+        );
+        assert_eq!(
+            Locale::ZhCn.fmt_latest_upload_summary("周会", "running", None),
+            "周会 · 处理中…"
+        );
+        assert_eq!(
+            Locale::En.fmt_latest_upload_summary("Weekly", "not_found", None),
+            "Weekly · Removed on server"
+        );
+        assert_eq!(
+            Locale::ZhCn.fmt_latest_upload_summary("周会", "done_empty", None),
+            "周会 · 未检测到人声"
         );
     }
 }

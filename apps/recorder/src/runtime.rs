@@ -32,7 +32,7 @@ use crate::state::RecorderState;
 use crate::uploader::{ActiveUploadProgress, Uploader, UploaderConfig};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::uploader::{
-    ConnectionCheckStatus, ServerConnectionReport, classify_safe_error_summary,
+    ConnectionCheckStatus, PollJobOutcome, ServerConnectionReport, classify_safe_error_summary,
     probe_server_connection,
 };
 use anyhow::{Context, Result, bail};
@@ -1726,8 +1726,17 @@ fn poll_active_recent_jobs(
             continue;
         }
         polled += 1;
-        let Ok(job) = uploader.poll_job_status(&rec.job_id) else {
-            continue;
+        let job = match uploader.poll_job_status(&rec.job_id) {
+            Ok(PollJobOutcome::Found(job)) => job,
+            Ok(PollJobOutcome::NotFound) => {
+                if rec.job_status != "not_found" {
+                    rec.job_status = "not_found".to_owned();
+                    rec.job_stage = None;
+                    changed = true;
+                }
+                continue;
+            }
+            Err(_) => continue,
         };
         let next_status = job.status.trim().to_owned();
         if !next_status.is_empty() && next_status != rec.job_status {
@@ -2371,12 +2380,25 @@ pub(crate) fn should_evaluate_meeting_detector(
 type PendingMetadataPatch = (Option<String>, Option<Vec<String>>);
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Debug, Clone)]
+struct InFlightSealingSession {
+    info: RecentSessionRef,
+    ended_at: String,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Debug, Default)]
+struct SealingSharedState {
+    in_flight: Vec<InFlightSealingSession>,
+    pending_metadata: HashMap<String, PendingMetadataPatch>,
+    last_sealed: Option<(RecentSessionRef, String)>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) struct SealingHandle {
     tx: Option<mpsc::Sender<StagedSessionForSeal>>,
     pending_count: Arc<AtomicUsize>,
-    in_flight_ids: Arc<Mutex<Vec<String>>>,
-    pending_metadata: Arc<Mutex<HashMap<String, PendingMetadataPatch>>>,
-    last_sealed: Arc<Mutex<Option<RecentSessionRef>>>,
+    state: Arc<Mutex<SealingSharedState>>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -2388,15 +2410,11 @@ impl SealingHandle {
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<StagedSessionForSeal>();
         let pending_count = Arc::new(AtomicUsize::new(0));
-        let in_flight_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let pending_metadata: Arc<Mutex<HashMap<String, PendingMetadataPatch>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let last_sealed: Arc<Mutex<Option<RecentSessionRef>>> = Arc::new(Mutex::new(None));
+        let state: Arc<Mutex<SealingSharedState>> =
+            Arc::new(Mutex::new(SealingSharedState::default()));
 
         let pending_bg = Arc::clone(&pending_count);
-        let in_flight_bg = Arc::clone(&in_flight_ids);
-        let pending_meta_bg = Arc::clone(&pending_metadata);
-        let last_sealed_bg = Arc::clone(&last_sealed);
+        let state_bg = Arc::clone(&state);
 
         let handle = thread::Builder::new()
             .name("heard-sealer".to_owned())
@@ -2406,45 +2424,59 @@ impl SealingHandle {
                     let sid = staged.session_client_id().to_owned();
                     match staged.seal() {
                         Ok(Some(mut sealed)) => {
-                            if let Some((title_hint, tags)) = pending_meta_bg
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .remove(&sealed.session_client_id)
-                                && outbox
-                                    .update_entry_metadata(
-                                        &sealed.session_client_id,
-                                        title_hint.clone(),
-                                        tags.clone(),
-                                    )
-                                    .unwrap_or(false)
+                            let sealed_ts = sealed
+                                .meta
+                                .ended_at
+                                .clone()
+                                .unwrap_or_else(|| sealed.meta.started_at.clone());
+                            // Hold the single state lock while transitioning out of `in_flight`,
+                            // draining `pending_metadata`, and applying it to the outbox so a
+                            // concurrent `queue_metadata_patch` cannot observe a split-lock gap.
                             {
-                                if let Some(t) = title_hint {
-                                    let trimmed = t.trim().to_owned();
-                                    sealed.meta.title_hint =
-                                        (!trimmed.is_empty()).then_some(trimmed);
+                                let mut guard = state_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                guard
+                                    .in_flight
+                                    .retain(|item| item.info.session_client_id != sid);
+                                if let Some((title_hint, tags)) =
+                                    guard.pending_metadata.remove(&sealed.session_client_id)
+                                    && outbox
+                                        .update_entry_metadata(
+                                            &sealed.session_client_id,
+                                            title_hint.clone(),
+                                            tags.clone(),
+                                        )
+                                        .unwrap_or(false)
+                                {
+                                    if let Some(t) = title_hint {
+                                        let trimmed = t.trim().to_owned();
+                                        sealed.meta.title_hint =
+                                            (!trimmed.is_empty()).then_some(trimmed);
+                                    }
+                                    if let Some(tl) = tags {
+                                        let cleaned: Vec<String> = tl
+                                            .into_iter()
+                                            .map(|s| s.trim().to_owned())
+                                            .filter(|s| !s.is_empty())
+                                            .collect();
+                                        sealed.meta.tags = (!cleaned.is_empty()).then_some(cleaned);
+                                    }
                                 }
-                                if let Some(tl) = tags {
-                                    let cleaned: Vec<String> = tl
-                                        .into_iter()
-                                        .map(|s| s.trim().to_owned())
-                                        .filter(|s| !s.is_empty())
-                                        .collect();
-                                    sealed.meta.tags = (!cleaned.is_empty()).then_some(cleaned);
-                                }
+                                guard.last_sealed = Some((
+                                    RecentSessionRef {
+                                        session_client_id: sealed.session_client_id.clone(),
+                                        source_app: sealed
+                                            .meta
+                                            .source_app
+                                            .clone()
+                                            .unwrap_or_else(|| "unknown".to_owned()),
+                                        title_hint: sealed.meta.title_hint.clone(),
+                                        tags: sealed.meta.tags.clone().unwrap_or_default(),
+                                        server_session_id: None,
+                                        is_recording: false,
+                                    },
+                                    sealed_ts,
+                                ));
                             }
-                            *last_sealed_bg.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some(RecentSessionRef {
-                                    session_client_id: sealed.session_client_id.clone(),
-                                    source_app: sealed
-                                        .meta
-                                        .source_app
-                                        .clone()
-                                        .unwrap_or_else(|| "unknown".to_owned()),
-                                    title_hint: sealed.meta.title_hint.clone(),
-                                    tags: sealed.meta.tags.clone().unwrap_or_default(),
-                                    server_session_id: None,
-                                    is_recording: false,
-                                });
                             eprintln!(
                                 "daemon: background sealed session_client_id={} codec=ogg_opus frames={} path={}",
                                 sealed.session_client_id,
@@ -2457,24 +2489,30 @@ impl SealingHandle {
                             });
                         }
                         Ok(None) => {
-                            pending_meta_bg
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .remove(&sid);
+                            {
+                                let mut guard = state_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                guard
+                                    .in_flight
+                                    .retain(|item| item.info.session_client_id != sid);
+                                guard.pending_metadata.remove(&sid);
+                            }
                             eprintln!(
                                 "daemon: background seal discarded empty session_client_id={sid}"
                             );
                         }
                         Err(err) => {
+                            {
+                                let mut guard = state_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                guard
+                                    .in_flight
+                                    .retain(|item| item.info.session_client_id != sid);
+                                guard.pending_metadata.remove(&sid);
+                            }
                             eprintln!(
                                 "daemon: warning: background seal failed for session_client_id={sid} (staging preserved): {err:#}"
                             );
                         }
                     }
-                    in_flight_bg
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .retain(|id| id != &sid);
                     pending_bg.fetch_sub(1, Ordering::AcqRel);
                 }
             })
@@ -2483,9 +2521,7 @@ impl SealingHandle {
         Ok(Self {
             tx: Some(tx),
             pending_count,
-            in_flight_ids,
-            pending_metadata,
-            last_sealed,
+            state,
             handle: Some(handle),
         })
     }
@@ -2496,26 +2532,53 @@ impl SealingHandle {
         title_hint: Option<String>,
         tags: Option<Vec<String>>,
     ) -> bool {
-        let is_in_flight = self
-            .in_flight_ids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|id| id == session_client_id);
-        if !is_in_flight {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(item) = guard
+            .in_flight
+            .iter_mut()
+            .find(|item| item.info.session_client_id == session_client_id)
+        else {
             return false;
+        };
+        if let Some(ref t) = title_hint {
+            let trimmed = t.trim().to_owned();
+            item.info.title_hint = (!trimmed.is_empty()).then_some(trimmed);
         }
-        self.pending_metadata
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(session_client_id.to_owned(), (title_hint, tags));
+        if let Some(ref tl) = tags {
+            item.info.tags = tl
+                .iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        let entry = guard
+            .pending_metadata
+            .entry(session_client_id.to_owned())
+            .or_insert((None, None));
+        if title_hint.is_some() {
+            entry.0 = title_hint;
+        }
+        if tags.is_some() {
+            entry.1 = tags;
+        }
         true
     }
 
-    pub(crate) fn last_sealed(&self) -> Option<RecentSessionRef> {
-        self.last_sealed
+    pub(crate) fn latest_in_flight(&self) -> Option<(RecentSessionRef, String)> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .in_flight
+            .iter()
+            .enumerate()
+            .max_by_key(|(idx, item)| (parse_rfc3339_sort_key(&item.ended_at), *idx))
+            .map(|(_, item)| (item.info.clone(), item.ended_at.clone()))
+    }
+
+    pub(crate) fn last_sealed_with_timestamp(&self) -> Option<(RecentSessionRef, String)> {
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .last_sealed
             .clone()
     }
 
@@ -2525,8 +2588,8 @@ impl SealingHandle {
         title_hint: Option<&str>,
         tags: Option<&[String]>,
     ) {
-        let mut guard = self.last_sealed.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref mut rec) = *guard
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ref mut rec, _)) = guard.last_sealed
             && rec.session_client_id == session_client_id
         {
             if let Some(t) = title_hint {
@@ -2546,18 +2609,33 @@ impl SealingHandle {
     pub(crate) fn enqueue(&self, staged: StagedSessionForSeal) -> Result<bool> {
         if let Some(ref tx) = self.tx {
             let sid = staged.session_client_id().to_owned();
+            let in_flight_entry = InFlightSealingSession {
+                info: RecentSessionRef {
+                    session_client_id: sid.clone(),
+                    source_app: staged.source_app().to_owned(),
+                    title_hint: staged.title_hint().map(str::to_owned),
+                    tags: staged.tags().to_vec(),
+                    server_session_id: None,
+                    is_recording: false,
+                },
+                ended_at: staged.ended_at_rfc3339(),
+            };
             self.pending_count.fetch_add(1, Ordering::AcqRel);
-            self.in_flight_ids
+            self.state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(sid.clone());
+                .in_flight
+                .push(in_flight_entry);
             match tx.send(staged) {
                 Ok(()) => return Ok(true),
                 Err(send_err) => {
-                    self.in_flight_ids
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .retain(|id| id != &sid);
+                    {
+                        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard
+                            .in_flight
+                            .retain(|item| item.info.session_client_id != sid);
+                        guard.pending_metadata.remove(&sid);
+                    }
                     self.pending_count.fetch_sub(1, Ordering::AcqRel);
                     let fallback = send_err.0;
                     eprintln!(
@@ -2681,6 +2759,127 @@ fn resolve_auto_title_hint(
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+fn parse_rfc3339_sort_key(ts: &str) -> i128 {
+    parse_strict_rfc3339(ts)
+        .map(|dt| dt.unix_timestamp_nanos())
+        .unwrap_or(i128::MIN)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RecentCandidateRank {
+    RemoteServer = 1,
+    LastSealed = 2,
+    LocalOutbox = 3,
+    InFlightSealing = 4,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn resolve_non_recording_recent_session_ref(
+    outbox: &Outbox,
+    sealer: &SealingHandle,
+    recent_uploads: &[UploadedSessionRecord],
+) -> Option<RecentSessionRef> {
+    let mut best: Option<((i128, RecentCandidateRank), RecentSessionRef)> = None;
+    let mut consider = |ts: &str, rank: RecentCandidateRank, candidate: RecentSessionRef| {
+        let key = (parse_rfc3339_sort_key(ts), rank);
+        let replace = match best {
+            Some((best_key, _)) => key > best_key,
+            None => true,
+        };
+        if replace {
+            best = Some((key, candidate));
+        }
+    };
+
+    if let Some((in_flight, ended_at)) = sealer.latest_in_flight() {
+        consider(&ended_at, RecentCandidateRank::InFlightSealing, in_flight);
+    }
+
+    if let Ok(entries) = outbox.list()
+        && let Some((ts, latest)) = entries
+            .into_iter()
+            .enumerate()
+            .map(|(idx, entry)| {
+                let ts = entry
+                    .meta
+                    .ended_at
+                    .clone()
+                    .unwrap_or_else(|| entry.meta.started_at.clone());
+                let key = (parse_rfc3339_sort_key(&ts), idx);
+                (key, ts, entry)
+            })
+            .max_by_key(|(key, _, _)| *key)
+            .map(|(_, ts, entry)| (ts, entry))
+    {
+        consider(
+            &ts,
+            RecentCandidateRank::LocalOutbox,
+            RecentSessionRef {
+                session_client_id: latest.session_client_id,
+                source_app: latest
+                    .meta
+                    .source_app
+                    .unwrap_or_else(|| "unknown".to_owned()),
+                title_hint: latest.meta.title_hint,
+                tags: latest.meta.tags.unwrap_or_default(),
+                server_session_id: None,
+                is_recording: false,
+            },
+        );
+    }
+
+    if let Some((sealed, sealed_ts)) = sealer.last_sealed_with_timestamp() {
+        if let Some(up) = recent_uploads
+            .iter()
+            .find(|r| r.session_client_id == sealed.session_client_id)
+        {
+            consider(
+                up.session_timestamp(),
+                RecentCandidateRank::RemoteServer,
+                RecentSessionRef {
+                    session_client_id: up.session_client_id.clone(),
+                    source_app: up.source_app.clone(),
+                    title_hint: up.summary_title.clone().or_else(|| up.title_hint.clone()),
+                    tags: up.tags.clone(),
+                    server_session_id: Some(up.session_id.clone()),
+                    is_recording: false,
+                },
+            );
+        } else {
+            consider(&sealed_ts, RecentCandidateRank::LastSealed, sealed);
+        }
+    }
+
+    if let Some(up) = recent_uploads
+        .iter()
+        .enumerate()
+        .max_by_key(|(idx, rec)| {
+            (
+                parse_rfc3339_sort_key(rec.session_timestamp()),
+                std::cmp::Reverse(*idx),
+            )
+        })
+        .map(|(_, rec)| rec)
+    {
+        consider(
+            up.session_timestamp(),
+            RecentCandidateRank::RemoteServer,
+            RecentSessionRef {
+                session_client_id: up.session_client_id.clone(),
+                source_app: up.source_app.clone(),
+                title_hint: up.summary_title.clone().or_else(|| up.title_hint.clone()),
+                tags: up.tags.clone(),
+                server_session_id: Some(up.session_id.clone()),
+                is_recording: false,
+            },
+        );
+    }
+
+    best.map(|(_, r)| r)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn resolve_recent_session_ref(
     opts: &DaemonOptions,
     active_session_id: Option<&str>,
@@ -2699,46 +2898,7 @@ fn resolve_recent_session_ref(
             is_recording: true,
         });
     }
-    if let Ok(entries) = outbox.list()
-        && let Some(latest) = entries.last()
-    {
-        return Some(RecentSessionRef {
-            session_client_id: latest.session_client_id.clone(),
-            source_app: latest
-                .meta
-                .source_app
-                .clone()
-                .unwrap_or_else(|| "unknown".to_owned()),
-            title_hint: latest.meta.title_hint.clone(),
-            tags: latest.meta.tags.clone().unwrap_or_default(),
-            server_session_id: None,
-            is_recording: false,
-        });
-    }
-    if let Some(sealed) = sealer.last_sealed() {
-        if let Some(up) = recent_uploads
-            .iter()
-            .find(|r| r.session_client_id == sealed.session_client_id)
-        {
-            return Some(RecentSessionRef {
-                session_client_id: up.session_client_id.clone(),
-                source_app: up.source_app.clone(),
-                title_hint: up.summary_title.clone().or_else(|| up.title_hint.clone()),
-                tags: up.tags.clone(),
-                server_session_id: Some(up.session_id.clone()),
-                is_recording: false,
-            });
-        }
-        return Some(sealed);
-    }
-    recent_uploads.first().map(|up| RecentSessionRef {
-        session_client_id: up.session_client_id.clone(),
-        source_app: up.source_app.clone(),
-        title_hint: up.summary_title.clone().or_else(|| up.title_hint.clone()),
-        tags: up.tags.clone(),
-        server_session_id: Some(up.session_id.clone()),
-        is_recording: false,
-    })
+    resolve_non_recording_recent_session_ref(outbox, sealer, recent_uploads)
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -2750,9 +2910,9 @@ fn apply_non_recording_session_metadata_update(
     sealer: &SealingHandle,
     uploader: &UploaderHandle,
 ) -> Result<SessionMetadataUpdateOutcome> {
-    let clean_title = title_hint
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    // Preserve `Some("")` so callers can explicitly clear an unwanted/auto-captured local
+    // `title_hint`, while `None` leaves the existing title unchanged.
+    let clean_title = title_hint.map(|s| s.trim().to_owned());
     let clean_tags = tags.map(|list| {
         list.into_iter()
             .map(|t| t.trim().to_owned())
@@ -2760,91 +2920,50 @@ fn apply_non_recording_session_metadata_update(
             .collect::<Vec<_>>()
     });
 
-    if let Some(target_sid) = target_session_client_id {
-        if sealer.queue_metadata_patch(target_sid, clean_title.clone(), clean_tags.clone()) {
-            return Ok(SessionMetadataUpdateOutcome {
-                target: SessionMetadataUpdateTarget::PendingSealing,
-                session_client_id: target_sid.to_owned(),
-                server_session_id: None,
-            });
-        }
-        if outbox.update_entry_metadata(target_sid, clean_title.clone(), clean_tags.clone())? {
-            sealer.update_last_sealed_metadata(
-                target_sid,
-                clean_title.as_deref(),
-                clean_tags.as_deref(),
-            );
-            return Ok(SessionMetadataUpdateOutcome {
-                target: SessionMetadataUpdateTarget::LocalOutbox,
-                session_client_id: target_sid.to_owned(),
-                server_session_id: None,
-            });
-        }
-        let recent = RecentUploadsStore::new(outbox.data_dir()).load();
-        if let Some(rec) = recent.iter().find(|r| r.session_client_id == target_sid) {
-            uploader.patch_remote_session_metadata(
-                rec.session_id.clone(),
-                clean_title,
-                clean_tags,
-            )?;
-            return Ok(SessionMetadataUpdateOutcome {
-                target: SessionMetadataUpdateTarget::RemoteServer,
-                session_client_id: rec.session_client_id.clone(),
-                server_session_id: Some(rec.session_id.clone()),
-            });
-        }
-        bail!("session {target_sid} not found in active recording, outbox, or recent uploads");
-    }
+    let recent = RecentUploadsStore::new(outbox.data_dir()).load();
+    let resolved_sid = match target_session_client_id {
+        Some(sid) => sid.to_owned(),
+        None => resolve_non_recording_recent_session_ref(outbox, sealer, &recent)
+            .map(|r| r.session_client_id)
+            .ok_or_else(|| {
+                anyhow::anyhow!("no active or recent meeting session available to annotate")
+            })?,
+    };
 
-    if let Ok(entries) = outbox.list()
-        && let Some(latest) = entries.last()
-        && outbox.update_entry_metadata(
-            &latest.session_client_id,
-            clean_title.clone(),
-            clean_tags.clone(),
-        )?
-    {
+    if sealer.queue_metadata_patch(&resolved_sid, clean_title.clone(), clean_tags.clone()) {
+        return Ok(SessionMetadataUpdateOutcome {
+            target: SessionMetadataUpdateTarget::PendingSealing,
+            session_client_id: resolved_sid,
+            server_session_id: None,
+        });
+    }
+    if outbox.update_entry_metadata(&resolved_sid, clean_title.clone(), clean_tags.clone())? {
         sealer.update_last_sealed_metadata(
-            &latest.session_client_id,
+            &resolved_sid,
             clean_title.as_deref(),
             clean_tags.as_deref(),
         );
         return Ok(SessionMetadataUpdateOutcome {
             target: SessionMetadataUpdateTarget::LocalOutbox,
-            session_client_id: latest.session_client_id.clone(),
+            session_client_id: resolved_sid,
             server_session_id: None,
         });
     }
-
-    if let Some(sealed) = sealer.last_sealed()
-        && sealer.queue_metadata_patch(
-            &sealed.session_client_id,
-            clean_title.clone(),
-            clean_tags.clone(),
-        )
+    // Reload recent uploads once in case the uploader finished uploading the session right
+    // after sealing or outbox selection.
+    let recent_fresh = RecentUploadsStore::new(outbox.data_dir()).load();
+    if let Some(rec) = recent_fresh
+        .iter()
+        .find(|r| r.session_client_id == resolved_sid)
     {
-        return Ok(SessionMetadataUpdateOutcome {
-            target: SessionMetadataUpdateTarget::PendingSealing,
-            session_client_id: sealed.session_client_id,
-            server_session_id: None,
-        });
-    }
-
-    let recent = RecentUploadsStore::new(outbox.data_dir()).load();
-    if let Some(latest_up) = recent.first() {
-        uploader.patch_remote_session_metadata(
-            latest_up.session_id.clone(),
-            clean_title,
-            clean_tags,
-        )?;
+        uploader.patch_remote_session_metadata(rec.session_id.clone(), clean_title, clean_tags)?;
         return Ok(SessionMetadataUpdateOutcome {
             target: SessionMetadataUpdateTarget::RemoteServer,
-            session_client_id: latest_up.session_client_id.clone(),
-            server_session_id: Some(latest_up.session_id.clone()),
+            session_client_id: rec.session_client_id.clone(),
+            server_session_id: Some(rec.session_id.clone()),
         });
     }
-
-    bail!("no active or recent meeting session available to annotate")
+    bail!("session {resolved_sid} not found in active recording, outbox, or recent uploads")
 }
 
 #[cfg(target_os = "macos")]
@@ -5648,37 +5767,40 @@ fn run_macos_daemon_loop(
                     force_publish = true;
                 }
                 let next_config_stamp = read_config_file_stamp(&opts.data_dir);
-                if next_config_stamp != last_config_stamp {
-                    last_config_stamp = next_config_stamp;
-                    if let Ok(_lock) = ConfigDirLock::acquire_cancellable(
+                if next_config_stamp != last_config_stamp
+                    && let Ok(_lock) = ConfigDirLock::acquire_cancellable(
                         &opts.data_dir,
                         Instant::now() + Duration::from_millis(250),
                         &stop_requested,
                         None,
-                    ) && let Ok(prepared) = opts.runtime_cfg.prepare_disk_reload(
+                    )
+                    && let Ok(prepared) = opts.runtime_cfg.prepare_disk_reload(
                         &opts.data_dir,
                         &opts.extra_exclude_apps,
                         opts.no_default_blacklist,
-                    ) {
-                        let mut ctx = MacosDaemonControlState {
-                            opts: &mut opts,
-                            outbox: &outbox,
-                            blacklist: &mut blacklist,
-                            uploader: &mut uploader,
-                            sealer: &sealer,
-                            process_watcher: &process_watcher,
-                            meeting_detector: &mut meeting_detector,
-                            state_machine: &mut state_machine,
-                            active_capture: &mut active_capture,
-                            stop_requested: &stop_requested,
-                            alerts: &mut alerts,
-                            capture_availability: &mut capture_availability,
-                            failed_auto_start_target: &mut failed_auto_start_target,
-                            cached_tcc: &mut cached_tcc,
-                            #[cfg(test)]
-                            hooks: hooks.as_ref(),
-                        };
-                        let _ = apply_macos_prepared_reload(&mut ctx, prepared, false, None);
+                    )
+                {
+                    let loaded_stamp = read_config_file_stamp(&opts.data_dir);
+                    let mut ctx = MacosDaemonControlState {
+                        opts: &mut opts,
+                        outbox: &outbox,
+                        blacklist: &mut blacklist,
+                        uploader: &mut uploader,
+                        sealer: &sealer,
+                        process_watcher: &process_watcher,
+                        meeting_detector: &mut meeting_detector,
+                        state_machine: &mut state_machine,
+                        active_capture: &mut active_capture,
+                        stop_requested: &stop_requested,
+                        alerts: &mut alerts,
+                        capture_availability: &mut capture_availability,
+                        failed_auto_start_target: &mut failed_auto_start_target,
+                        cached_tcc: &mut cached_tcc,
+                        #[cfg(test)]
+                        hooks: hooks.as_ref(),
+                    };
+                    if apply_macos_prepared_reload(&mut ctx, prepared, false, None).is_ok() {
+                        last_config_stamp = loaded_stamp;
                         force_publish = true;
                     }
                 }
@@ -8632,35 +8754,38 @@ pub mod windows_runtime {
                         force_publish = true;
                     }
                     let next_config_stamp = read_config_file_stamp(&opts.data_dir);
-                    if next_config_stamp != last_config_stamp {
-                        last_config_stamp = next_config_stamp;
-                        if let Ok(_lock) = ConfigDirLock::acquire_cancellable(
+                    if next_config_stamp != last_config_stamp
+                        && let Ok(_lock) = ConfigDirLock::acquire_cancellable(
                             &opts.data_dir,
                             Instant::now() + Duration::from_millis(250),
                             &stop_requested,
                             None,
-                        ) && let Ok(prepared) = opts.runtime_cfg.prepare_disk_reload(
+                        )
+                        && let Ok(prepared) = opts.runtime_cfg.prepare_disk_reload(
                             &opts.data_dir,
                             &opts.extra_exclude_apps,
                             opts.no_default_blacklist,
-                        ) {
-                            let mut ctx = WindowsDaemonControlState {
-                                opts: &mut opts,
-                                outbox: &outbox,
-                                blacklist: &mut blacklist,
-                                uploader: &mut uploader,
-                                sealer: &sealer,
-                                process_watcher: &process_watcher,
-                                meeting_detector: &mut meeting_detector,
-                                state_machine: &mut state_machine,
-                                active_capture: &mut active_capture,
-                                stop_requested: &stop_requested,
-                                alerts: &mut alerts,
-                                capture_availability: &mut capture_availability,
-                                mic_alert_dismissed: &mut mic_alert_dismissed,
-                                failed_auto_start_target: &mut failed_auto_start_target,
-                            };
-                            let _ = apply_windows_prepared_reload(&mut ctx, prepared, false, None);
+                        )
+                    {
+                        let loaded_stamp = read_config_file_stamp(&opts.data_dir);
+                        let mut ctx = WindowsDaemonControlState {
+                            opts: &mut opts,
+                            outbox: &outbox,
+                            blacklist: &mut blacklist,
+                            uploader: &mut uploader,
+                            sealer: &sealer,
+                            process_watcher: &process_watcher,
+                            meeting_detector: &mut meeting_detector,
+                            state_machine: &mut state_machine,
+                            active_capture: &mut active_capture,
+                            stop_requested: &stop_requested,
+                            alerts: &mut alerts,
+                            capture_availability: &mut capture_availability,
+                            mic_alert_dismissed: &mut mic_alert_dismissed,
+                            failed_auto_start_target: &mut failed_auto_start_target,
+                        };
+                        if apply_windows_prepared_reload(&mut ctx, prepared, false, None).is_ok() {
+                            last_config_stamp = loaded_stamp;
                             force_publish = true;
                         }
                     }
@@ -11850,6 +11975,244 @@ mod tests {
         server_partial.join().unwrap();
 
         handle.shutdown_and_join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn quick_note_prioritizes_in_flight_sealing_and_timestamps_and_clears_title() {
+        use crate::meta::{IngestMeta, SealedSessionMetaParams};
+        use crate::outbox::UploadState;
+        use sha2::{Digest, Sha256};
+
+        let dir = std::env::temp_dir().join(format!(
+            "heard-runtime-quick-note-priority-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let outbox = Outbox::new(dir.clone());
+
+        // Seed an OLD FailedPermanent entry in outbox (2026-12-01).
+        let old_sid = "550e8400-e29b-41d4-a716-446655440701".to_owned();
+        let old_dir = outbox.root().join(&old_sid);
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let old_bytes = b"old-failed-ogg";
+        let old_sha: String = Sha256::digest(old_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let old_started = parse_strict_rfc3339("2026-12-01T10:00:00Z").unwrap();
+        let old_ended = parse_strict_rfc3339("2026-12-01T10:30:00Z").unwrap();
+        let old_meta = IngestMeta::for_sealed_desktop_session(SealedSessionMetaParams {
+            session_client_id: old_sid.clone(),
+            source_app: "zoom".to_owned(),
+            sample_rate_hz: 48_000,
+            started_at: old_started,
+            ended_at: old_ended,
+            duration_ms: 1_800_000,
+            sha256: old_sha,
+            title_hint: Some("Stale Failed Meeting".to_owned()),
+            tags: vec!["old".to_owned()],
+        })
+        .unwrap();
+        std::fs::write(old_dir.join("audio.ogg"), old_bytes).unwrap();
+        std::fs::write(
+            old_dir.join("meta.json"),
+            old_meta.to_validated_json_bytes().unwrap(),
+        )
+        .unwrap();
+        let old_entry = outbox.reload_entry(&old_dir).unwrap().unwrap();
+        let mut perm = UploadState::new_pending();
+        perm.record_permanent_failure("HTTP 401");
+        outbox.save_state(&old_entry, &perm).unwrap();
+
+        // A NEWER uploaded meeting on the server (2026-12-20T10:30:00Z).
+        let uploaded = vec![UploadedSessionRecord {
+            session_client_id: "550e8400-e29b-41d4-a716-446655440702".to_owned(),
+            server_url: "https://heard.example.com".to_owned(),
+            session_id: "srv_newer".to_owned(),
+            job_id: "job_newer".to_owned(),
+            source_app: "teams".to_owned(),
+            title_hint: Some("Newer Uploaded Meeting".to_owned()),
+            tags: vec!["weekly".to_owned()],
+            ended_at: Some("2026-12-20T10:30:00Z".to_owned()),
+            uploaded_at: "2026-12-20T10:31:00Z".to_owned(),
+            deduplicated: false,
+            job_status: "done".to_owned(),
+            job_stage: Some("done".to_owned()),
+            failed_stage: None,
+            summary_title: Some("Newer Uploaded Meeting".to_owned()),
+            summary_ready_notified: false,
+            echo_detected: false,
+            echo_warning: None,
+        }];
+
+        let (up_tx, _up_rx) = mpsc::channel();
+        let sealer = SealingHandle::spawn(dir.clone(), up_tx).unwrap();
+
+        // 1. Without any in-flight sealing session, the NEWER uploaded session must win over the
+        //    older FailedPermanent outbox entry (P2 #1 timestamp priority).
+        let picked = resolve_non_recording_recent_session_ref(&outbox, &sealer, &uploaded)
+            .expect("must resolve recent session");
+        assert_eq!(
+            picked.session_client_id,
+            "550e8400-e29b-41d4-a716-446655440702"
+        );
+        assert_eq!(picked.server_session_id.as_deref(), Some("srv_newer"));
+
+        // 2. When a JUST-ENDED session is in-flight sealing (2026-12-20T11:00:00Z), it must win
+        //    immediately in Quick Note, and queuing a patch with `Some("")` must clear its title
+        //    atomically under the single SealingHandle lock (P2 #1 + P2 #2).
+        let sealing_sid = "550e8400-e29b-41d4-a716-446655440703".to_owned();
+        {
+            let mut guard = sealer.state.lock().unwrap();
+            guard.in_flight.push(InFlightSealingSession {
+                info: RecentSessionRef {
+                    session_client_id: sealing_sid.clone(),
+                    source_app: "zoom".to_owned(),
+                    title_hint: Some("Auto Window Title".to_owned()),
+                    tags: vec!["auto".to_owned()],
+                    server_session_id: None,
+                    is_recording: false,
+                },
+                ended_at: "2026-12-20T11:00:00Z".to_owned(),
+            });
+        }
+        let picked_sealing = resolve_non_recording_recent_session_ref(&outbox, &sealer, &uploaded)
+            .expect("must resolve in-flight sealing session");
+        assert_eq!(picked_sealing.session_client_id, sealing_sid);
+        assert_eq!(
+            picked_sealing.title_hint.as_deref(),
+            Some("Auto Window Title")
+        );
+
+        let dummy_uploader = UploaderHandle::spawn(dir.clone(), None).unwrap();
+        let outcome = apply_non_recording_session_metadata_update(
+            None,
+            Some("".to_owned()),
+            Some(vec!["cleaned".to_owned()]),
+            &outbox,
+            &sealer,
+            &dummy_uploader,
+        )
+        .expect("must target in-flight sealing session");
+        assert_eq!(outcome.target, SessionMetadataUpdateTarget::PendingSealing);
+        assert_eq!(outcome.session_client_id, sealing_sid);
+
+        let updated_in_flight =
+            resolve_non_recording_recent_session_ref(&outbox, &sealer, &uploaded)
+                .expect("still in-flight");
+        assert_eq!(updated_in_flight.title_hint, None);
+        assert_eq!(updated_in_flight.tags, vec!["cleaned".to_owned()]);
+
+        // 3. Clearing title_hint on a local outbox entry explicitly via `Some("")` must clear it.
+        let outbox_outcome = apply_non_recording_session_metadata_update(
+            Some(&old_sid),
+            Some("".to_owned()),
+            None,
+            &outbox,
+            &sealer,
+            &dummy_uploader,
+        )
+        .expect("must update outbox entry");
+        assert_eq!(
+            outbox_outcome.target,
+            SessionMetadataUpdateTarget::LocalOutbox
+        );
+        let reloaded_old = outbox.reload_entry(&old_dir).unwrap().unwrap();
+        assert_eq!(reloaded_old.meta.title_hint, None);
+
+        sealer.shutdown_and_join();
+        dummy_uploader.shutdown_and_join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn poll_active_recent_jobs_marks_404_terminal_and_stops_polling() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "heard-runtime-poll-404-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let server_done = Arc::new(AtomicBool::new(false));
+        let server_done_bg = Arc::clone(&server_done);
+        listener.set_nonblocking(true).unwrap();
+
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !server_done_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits_bg.fetch_add(1, Ordering::AcqRel);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf);
+                        let body = r#"{"error":"not found"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let server_url = format!("http://{addr}");
+        let recent_store = RecentUploadsStore::new(&dir);
+        recent_store
+            .record_upload(UploadedSessionRecord {
+                session_client_id: "client-404".to_owned(),
+                server_url: server_url.clone(),
+                session_id: "sess_deleted".to_owned(),
+                job_id: "job_deleted".to_owned(),
+                source_app: "zoom".to_owned(),
+                title_hint: Some("Deleted Meeting".to_owned()),
+                tags: Vec::new(),
+                ended_at: Some(format_rfc3339_utc(now_utc()).unwrap()),
+                uploaded_at: format_rfc3339_utc(now_utc()).unwrap(),
+                deduplicated: false,
+                job_status: "processing".to_owned(),
+                job_stage: Some("transcribing".to_owned()),
+                failed_stage: None,
+                summary_title: None,
+                summary_ready_notified: false,
+                echo_detected: false,
+                echo_warning: None,
+            })
+            .unwrap();
+
+        let uploader = Uploader::new(UploaderConfig::new(server_url, "tok")).unwrap();
+        let stop = AtomicBool::new(false);
+
+        let updated = poll_active_recent_jobs(&uploader, &recent_store, &stop)
+            .expect("first poll should record not_found");
+        assert_eq!(updated[0].job_status, "not_found");
+        assert!(updated[0].is_terminal_job_status());
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        // Second poll must skip the job completely without contacting the server.
+        assert!(poll_active_recent_jobs(&uploader, &recent_store, &stop).is_none());
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        server_done.store(true, Ordering::Release);
+        let _ = server.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

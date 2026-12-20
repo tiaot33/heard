@@ -37,6 +37,19 @@ fn path_identity(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
+fn validate_session_client_id(session_id: &str) -> Result<()> {
+    if session_id.is_empty()
+        || session_id.starts_with('.')
+        || session_id.contains('/')
+        || session_id.contains('\\')
+        || session_id.contains("..")
+        || session_id.contains('\0')
+    {
+        anyhow::bail!("invalid outbox session_id: {:?}", session_id);
+    }
+    Ok(())
+}
+
 pub struct OutboxSessionLock {
     _file: File,
 }
@@ -46,14 +59,7 @@ impl OutboxSessionLock {
     /// Shared by both the uploader and crash recovery so an outbox directory cannot be
     /// quarantined or replaced while an upload of the same session is in flight.
     pub fn try_acquire_session(outbox_root: &Path, session_id: &str) -> Result<Option<Self>> {
-        if session_id.is_empty()
-            || session_id.starts_with('.')
-            || session_id.contains('/')
-            || session_id.contains('\\')
-            || session_id.contains("..")
-        {
-            anyhow::bail!("invalid outbox session_id for lock: {:?}", session_id);
-        }
+        validate_session_client_id(session_id)?;
 
         let locks_dir = outbox_root.join(SESSION_LOCKS_DIR_NAME);
         fs::create_dir_all(&locks_dir)
@@ -308,6 +314,8 @@ pub struct UploadedSessionRecord {
     pub title_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
     pub uploaded_at: String,
     pub deduplicated: bool,
     #[serde(default)]
@@ -330,8 +338,12 @@ impl UploadedSessionRecord {
     pub fn is_terminal_job_status(&self) -> bool {
         matches!(
             self.job_status.as_str(),
-            "done" | "done_empty" | "failed" | "cancelled"
+            "done" | "done_empty" | "failed" | "cancelled" | "not_found"
         )
+    }
+
+    pub fn session_timestamp(&self) -> &str {
+        self.ended_at.as_deref().unwrap_or(&self.uploaded_at)
     }
 }
 
@@ -632,6 +644,7 @@ impl Outbox {
         title_hint: Option<String>,
         tags: Option<Vec<String>>,
     ) -> Result<bool> {
+        validate_session_client_id(session_client_id)?;
         let entry_dir = self.root().join(session_client_id);
         let Some(_lock) = OutboxSessionLock::try_acquire(&entry_dir)? else {
             return Ok(false);
@@ -1257,6 +1270,77 @@ mod tests {
         assert_eq!(after.pending, 1);
         assert!(!after.auth_failed);
         assert_eq!(after.last_error, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_entry_metadata_rejects_path_traversal_and_clears_title_hint() {
+        use crate::meta::SealedSessionMetaParams;
+
+        let dir = std::env::temp_dir().join(format!(
+            "heard-outbox-meta-hardening-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let outbox = Outbox::new(dir.clone());
+        let sid = "550e8400-e29b-41d4-a716-446655440998".to_owned();
+        let entry_dir = outbox.root().join(&sid);
+        fs::create_dir_all(&entry_dir).unwrap();
+
+        let bytes = b"ogg-bytes";
+        let sha = hex_encode_lower(&Sha256::digest(bytes));
+        let now = now_utc();
+        let meta = IngestMeta::for_sealed_desktop_session(SealedSessionMetaParams {
+            session_client_id: sid.clone(),
+            source_app: "zoom".to_owned(),
+            sample_rate_hz: 48_000,
+            started_at: now - time::Duration::seconds(5),
+            ended_at: now,
+            duration_ms: 5_000,
+            sha256: sha,
+            title_hint: Some("Auto Captured Window".to_owned()),
+            tags: vec!["sync".to_owned()],
+        })
+        .unwrap();
+        fs::write(entry_dir.join("audio.ogg"), bytes).unwrap();
+        fs::write(
+            entry_dir.join("meta.json"),
+            meta.to_validated_json_bytes().unwrap(),
+        )
+        .unwrap();
+
+        // P3 #6: Path traversal or separator characters must be rejected before joining.
+        for bad_id in ["", ".", "..", ".hidden", "../uploaded/abc", "a/b", "a\\b", "abc\0def"] {
+            assert!(
+                outbox
+                    .update_entry_metadata(bad_id, Some("Title".to_owned()), None)
+                    .is_err(),
+                "expected invalid session_client_id `{bad_id:?}` to error"
+            );
+        }
+
+        // P2 #2: `None` leaves title_hint unchanged; `Some("")` explicitly clears it.
+        assert!(
+            outbox
+                .update_entry_metadata(&sid, None, Some(vec!["updated".to_owned()]))
+                .unwrap()
+        );
+        let preserved = outbox.reload_entry(&entry_dir).unwrap().unwrap();
+        assert_eq!(
+            preserved.meta.title_hint.as_deref(),
+            Some("Auto Captured Window")
+        );
+        assert_eq!(preserved.meta.tags, Some(vec!["updated".to_owned()]));
+
+        assert!(
+            outbox
+                .update_entry_metadata(&sid, Some("   ".to_owned()), None)
+                .unwrap()
+        );
+        let cleared = outbox.reload_entry(&entry_dir).unwrap().unwrap();
+        assert_eq!(cleared.meta.title_hint, None);
+        assert_eq!(cleared.meta.tags, Some(vec!["updated".to_owned()]));
 
         let _ = fs::remove_dir_all(&dir);
     }

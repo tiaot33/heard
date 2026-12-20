@@ -2642,8 +2642,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         button()
                                             .on_press(move || {
                                                 let locale = locale_sig.get_untracked();
-                                                let (title_hint, tags) =
-                                                    quick_note_draft_sig.get().into_start_args();
+                                                let (title_hint, tags) = quick_note_draft_sig
+                                                    .get()
+                                                    .into_quick_note_args();
                                                 let target_sid =
                                                     quick_note_target_sid.get_untracked();
                                                 leave_quick_start();

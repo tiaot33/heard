@@ -217,6 +217,12 @@ pub struct PolledJobStatus {
     pub echo_warning: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollJobOutcome {
+    Found(PolledJobStatus),
+    NotFound,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolledSessionDetail {
     #[serde(default)]
@@ -719,7 +725,7 @@ impl Uploader {
         }
     }
 
-    pub fn poll_job_status(&self, job_id: &str) -> Result<PolledJobStatus> {
+    pub fn poll_job_status(&self, job_id: &str) -> Result<PollJobOutcome> {
         let clean_id = validate_server_id(job_id)?;
         let url = format!("{}/api/v1/jobs/{clean_id}", self.config.base_url());
         let mut req = self.api_agent.get(&url);
@@ -730,6 +736,9 @@ impl Uploader {
             .call()
             .map_err(|e| anyhow::anyhow!("job status request failed: {}", describe_probe_transport_error(&e)))?;
         let status = resp.status().as_u16();
+        if status == 404 {
+            return Ok(PollJobOutcome::NotFound);
+        }
         if status != 200 {
             bail!("job status returned HTTP {status}");
         }
@@ -738,7 +747,9 @@ impl Uploader {
         if truncated {
             bail!("job status response exceeded size limit");
         }
-        serde_json::from_slice(&body).context("failed to parse job status JSON")
+        let parsed: PolledJobStatus =
+            serde_json::from_slice(&body).context("failed to parse job status JSON")?;
+        Ok(PollJobOutcome::Found(parsed))
     }
 
     pub fn fetch_session_detail(&self, session_id: &str) -> Result<PolledSessionDetail> {
@@ -907,6 +918,11 @@ impl Uploader {
                             .unwrap_or_else(|| "unknown".to_owned()),
                         title_hint: entry.meta.title_hint.clone(),
                         tags: entry.meta.tags.clone().unwrap_or_default(),
+                        ended_at: entry
+                            .meta
+                            .ended_at
+                            .clone()
+                            .or_else(|| Some(entry.meta.started_at.clone())),
                         uploaded_at,
                         deduplicated: resp.deduplicated,
                         job_status,
@@ -988,6 +1004,121 @@ impl Uploader {
 
         report.remaining_pending = outbox.summary()?.pending;
         Ok(report)
+    }
+
+    /// Directly retries `FailedPermanent` entries while holding `OutboxSessionLock` throughout
+    /// each upload so a running daemon with different settings (e.g. `retain_uploaded: false`)
+    /// cannot race to steal and delete the entry before this CLI upload finishes.
+    pub fn retry_failed_permanent_outbox(&self, outbox: &Outbox) -> Result<(usize, FlushReport)> {
+        let entries = outbox.list()?;
+        let recent_store = RecentUploadsStore::new(outbox.data_dir());
+        let mut reset_count = 0usize;
+        let mut report = FlushReport::default();
+
+        for candidate in entries {
+            if candidate.state.status != UploadStatus::FailedPermanent {
+                continue;
+            }
+            let _session_lock = match OutboxSessionLock::try_acquire(&candidate.dir) {
+                Ok(Some(lock)) => lock,
+                Ok(None) => continue,
+                Err(err) => {
+                    eprintln!(
+                        "uploader: warning: failed to lock failed outbox session {}: {err:#}",
+                        candidate.dir.display()
+                    );
+                    report.retryable_failed += 1;
+                    continue;
+                }
+            };
+            let Some(entry) = outbox.reload_entry(&candidate.dir)? else {
+                continue;
+            };
+            if entry.state.status != UploadStatus::FailedPermanent {
+                continue;
+            }
+            reset_count += 1;
+            report.attempted += 1;
+            match self.upload_entry_with_progress(&entry, None)? {
+                UploadAttemptOutcome::Uploaded(resp) => {
+                    let uploaded_at = format_rfc3339_utc(now_utc()).unwrap_or_default();
+                    let final_dir = outbox.complete_upload(&entry, self.config.retain_uploaded)?;
+                    let receipt = UploadReceipt {
+                        session_client_id: entry.session_client_id.clone(),
+                        session_id: resp.session_id.clone(),
+                        job_id: resp.job_id.clone(),
+                        uploaded_at: uploaded_at.clone(),
+                        deduplicated: resp.deduplicated,
+                    };
+                    if let Some(ref retained_dir) = final_dir {
+                        let _ = outbox.write_upload_receipt(retained_dir, &receipt);
+                    }
+                    let job_status = if resp.status.trim().is_empty() {
+                        "queued".to_owned()
+                    } else {
+                        resp.status.trim().to_owned()
+                    };
+                    let record = UploadedSessionRecord {
+                        session_client_id: entry.session_client_id.clone(),
+                        server_url: self.config.base_url(),
+                        session_id: resp.session_id.clone(),
+                        job_id: resp.job_id.clone(),
+                        source_app: entry
+                            .meta
+                            .source_app
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_owned()),
+                        title_hint: entry.meta.title_hint.clone(),
+                        tags: entry.meta.tags.clone().unwrap_or_default(),
+                        ended_at: entry
+                            .meta
+                            .ended_at
+                            .clone()
+                            .or_else(|| Some(entry.meta.started_at.clone())),
+                        uploaded_at,
+                        deduplicated: resp.deduplicated,
+                        job_status,
+                        job_stage: None,
+                        failed_stage: None,
+                        summary_title: None,
+                        summary_ready_notified: false,
+                        echo_detected: false,
+                        echo_warning: None,
+                    };
+                    let _ = recent_store.record_upload(record);
+                    report
+                        .uploaded_destinations
+                        .insert(entry.session_client_id.clone(), final_dir);
+                    report.uploaded_receipts.push(receipt);
+                    report.uploaded += 1;
+                    if resp.deduplicated {
+                        report.deduplicated += 1;
+                    }
+                }
+                UploadAttemptOutcome::RetryableError { message, .. } => {
+                    let mut next_state = crate::outbox::UploadState::new_pending();
+                    let _ = next_state.record_retryable_failure(
+                        now_utc(),
+                        message.clone(),
+                        self.config.base_backoff,
+                        self.config.max_backoff,
+                    )?;
+                    let _ = outbox.save_state(&entry, &next_state);
+                    report.retryable_failed += 1;
+                    report.last_error_kind = Some(classify_safe_error_summary(&message));
+                }
+                UploadAttemptOutcome::PermanentError { message, .. } => {
+                    let mut next_state = entry.state.clone();
+                    next_state.record_permanent_failure(message.clone());
+                    let _ = outbox.save_state(&entry, &next_state);
+                    report.permanent_failed += 1;
+                    report.last_error_kind = Some(classify_safe_error_summary(&message));
+                }
+            }
+        }
+
+        report.remaining_pending = outbox.summary()?.pending;
+        Ok((reset_count, report))
     }
 }
 
@@ -3094,7 +3225,7 @@ mod tests {
         assert_eq!(recent[0].job_id, "job_01");
 
         let job = uploader.poll_job_status("job_01").unwrap();
-        assert_eq!(job.status, "done");
+        assert!(matches!(job, PollJobOutcome::Found(ref j) if j.status == "done"));
         let detail = uploader.fetch_session_detail("sess_01").unwrap();
         assert_eq!(detail.title.as_deref(), Some("Weekly Architecture Sync"));
         assert!(detail.has_echo_bleed());

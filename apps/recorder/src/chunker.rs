@@ -225,6 +225,23 @@ impl StagedSessionForSeal {
         &self.state.session_client_id
     }
 
+    pub fn source_app(&self) -> &str {
+        &self.state.source_app
+    }
+
+    pub fn title_hint(&self) -> Option<&str> {
+        self.state.title_hint.as_deref()
+    }
+
+    pub fn tags(&self) -> &[String] {
+        &self.state.tags
+    }
+
+    pub fn ended_at_rfc3339(&self) -> String {
+        format_rfc3339_utc(self.ended_at)
+            .unwrap_or_else(|_| self.state.last_updated_at.clone())
+    }
+
     pub fn seal(self) -> Result<Option<SealedSession>> {
         let outbox_dir_root = outbox_root(&self.data_dir);
         let Some(_outbox_lock) =

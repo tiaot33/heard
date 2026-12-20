@@ -1470,6 +1470,7 @@ mod tests {
             source_app: "zoom".to_owned(),
             title_hint: Some("Design Sync".to_owned()),
             tags: vec!["product".to_owned()],
+            ended_at: None,
             uploaded_at: "2026-12-20T10:00:00Z".to_owned(),
             deduplicated: false,
             job_status: "done".to_owned(),

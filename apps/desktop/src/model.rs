@@ -1198,6 +1198,28 @@ impl SettingsFormState {
             };
         }
 
+        macro_rules! merge_set_field {
+            ($field:ident) => {
+                if self.baseline.$field != next_base.$field {
+                    let old_base_set: BTreeSet<String> =
+                        self.baseline.$field.iter().cloned().collect();
+                    let old_draft_set: BTreeSet<String> =
+                        self.draft.$field.iter().cloned().collect();
+                    let user_added: BTreeSet<String> =
+                        old_draft_set.difference(&old_base_set).cloned().collect();
+                    let user_removed: BTreeSet<String> =
+                        old_base_set.difference(&old_draft_set).cloned().collect();
+                    let mut merged = next_base.$field.clone();
+                    replay_set_edits(&mut merged, &user_added, &user_removed);
+                    self.baseline.$field = next_base.$field.clone();
+                    if self.draft.$field != merged {
+                        self.draft.$field = merged;
+                        changed = true;
+                    }
+                }
+            };
+        }
+
         merge_eq_field!(retain_uploaded);
         merge_eq_field!(auto_detect);
         merge_str_field!(preroll_secs, self.baseline.preroll_secs.to_string());
@@ -1212,11 +1234,11 @@ impl SettingsFormState {
         }
         merge_str_field!(chunk_secs, self.baseline.chunk_secs.to_string());
         merge_eq_field!(use_default_blacklist);
-        merge_eq_field!(disabled_builtin_blacklist);
-        merge_eq_field!(custom_blacklist);
+        merge_set_field!(disabled_builtin_blacklist);
+        merge_set_field!(custom_blacklist);
         merge_eq_field!(use_builtin_meeting_apps);
-        merge_eq_field!(disabled_builtin_meeting_apps);
-        merge_eq_field!(meeting_whitelist);
+        merge_set_field!(disabled_builtin_meeting_apps);
+        merge_set_field!(meeting_whitelist);
         merge_str_field!(
             whitelist_trigger_hold_secs,
             self.baseline.whitelist_trigger_hold_secs.to_string()
@@ -1990,6 +2012,18 @@ pub struct QuickStartDraft {
 }
 
 impl QuickStartDraft {
+    fn parsed_tags(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut tags = Vec::new();
+        for raw in self.tags_input.split([',', ';', '，']) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                tags.push(trimmed.to_owned());
+            }
+        }
+        tags
+    }
+
     pub fn into_start_args(&self) -> (Option<String>, Vec<String>) {
         let title_hint = {
             let t = self.title_hint.trim();
@@ -1999,15 +2033,14 @@ impl QuickStartDraft {
                 Some(t.to_owned())
             }
         };
-        let mut seen = BTreeSet::new();
-        let mut tags = Vec::new();
-        for raw in self.tags_input.split([',', ';', '，']) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
-                tags.push(trimmed.to_owned());
-            }
-        }
-        (title_hint, tags)
+        (title_hint, self.parsed_tags())
+    }
+
+    /// Converts the draft into arguments for Quick Note metadata updates, preserving `Some("")`
+    /// when the title field is blank so an unwanted/auto-captured local `title_hint` can be
+    /// explicitly cleared instead of silently keeping the previous value.
+    pub fn into_quick_note_args(&self) -> (Option<String>, Vec<String>) {
+        (Some(self.title_hint.trim().to_owned()), self.parsed_tags())
     }
 }
 
@@ -6809,6 +6842,7 @@ mod tests {
             source_app: "zoom".to_owned(),
             title_hint: Some("Sprint Review".to_owned()),
             tags: vec!["eng".to_owned()],
+            ended_at: None,
             uploaded_at: "2026-12-20T10:00:00Z".to_owned(),
             deduplicated: false,
             job_status: "running".to_owned(),
@@ -6871,5 +6905,80 @@ mod tests {
         let alerts = [offline_alert, auth_alert];
         let picked = primary_alert(&alerts).unwrap();
         assert_eq!(picked.kind, PlatformAlertKind::UploadAuthFailed);
+    }
+
+    #[test]
+    fn quick_note_draft_into_quick_note_args_preserves_empty_title_for_clearing() {
+        let cleared = QuickStartDraft {
+            title_hint: "   ".to_owned(),
+            tags_input: "eng, review".to_owned(),
+        };
+        assert_eq!(
+            cleared.into_start_args(),
+            (None, vec!["eng".to_owned(), "review".to_owned()])
+        );
+        assert_eq!(
+            cleared.into_quick_note_args(),
+            (Some(String::new()), vec!["eng".to_owned(), "review".to_owned()])
+        );
+    }
+
+    #[test]
+    fn merge_external_non_credential_reload_three_way_merges_set_fields() {
+        let initial_disk = RecorderConfig {
+            custom_blacklist: vec!["com.a".to_owned()],
+            disabled_builtin_blacklist: vec!["spotify".to_owned()],
+            meeting_whitelist: vec!["com.meet.a".to_owned()],
+            disabled_builtin_meeting_apps: vec!["zoom".to_owned()],
+            ..RecorderConfig::default()
+        };
+        let mut form = SettingsFormState::from_load_result(Ok(initial_disk.clone()));
+
+        // User makes unsaved edits: adds `com.b` to custom_blacklist, removes `com.meet.a` and
+        // adds `com.meet.b` in meeting_whitelist.
+        form.draft.custom_blacklist = vec!["com.a".to_owned(), "com.b".to_owned()];
+        form.draft.meeting_whitelist = vec!["com.meet.b".to_owned()];
+
+        // Meanwhile an external CLI adds `com.cli` to custom_blacklist and `com.meet.cli` to
+        // meeting_whitelist.
+        let external_disk = RecorderConfig {
+            custom_blacklist: vec!["com.a".to_owned(), "com.cli".to_owned()],
+            disabled_builtin_blacklist: vec!["spotify".to_owned(), "music".to_owned()],
+            meeting_whitelist: vec!["com.meet.a".to_owned(), "com.meet.cli".to_owned()],
+            disabled_builtin_meeting_apps: vec!["zoom".to_owned()],
+            ..initial_disk
+        };
+
+        assert!(form.merge_external_non_credential_reload(Ok(external_disk)));
+        assert_eq!(
+            form.baseline.custom_blacklist,
+            vec!["com.a".to_owned(), "com.cli".to_owned()]
+        );
+        assert_eq!(
+            form.draft.custom_blacklist,
+            vec!["com.a".to_owned(), "com.b".to_owned(), "com.cli".to_owned()]
+        );
+        assert_eq!(
+            form.draft.disabled_builtin_blacklist,
+            vec!["music".to_owned(), "spotify".to_owned()]
+        );
+        assert_eq!(
+            form.baseline.meeting_whitelist,
+            vec!["com.meet.a".to_owned(), "com.meet.cli".to_owned()]
+        );
+        assert_eq!(
+            form.draft.meeting_whitelist,
+            vec!["com.meet.b".to_owned(), "com.meet.cli".to_owned()]
+        );
+
+        // Saving must emit ONLY the user's delta and NEVER revert the external CLI's additions.
+        let delta = form
+            .draft
+            .build_save_delta(&form.baseline, Locale::En)
+            .expect("valid delta");
+        assert_eq!(delta.blacklist.added_apps, vec!["com.b".to_owned()]);
+        assert!(delta.blacklist.removed_apps.is_empty());
+        assert_eq!(delta.whitelist.added_apps, vec!["com.meet.b".to_owned()]);
+        assert_eq!(delta.whitelist.removed_apps, vec!["com.meet.a".to_owned()]);
     }
 }
