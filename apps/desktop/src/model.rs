@@ -2161,6 +2161,17 @@ impl OutboxFlushDisplay {
             };
         }
 
+        if snapshot.remaining_failed > 0 {
+            return Self {
+                tone: OutboxFlushTone::Warning,
+                message: locale.fmt_outbox_flush_remaining_failed(
+                    snapshot.uploaded,
+                    snapshot.remaining_pending,
+                    snapshot.remaining_failed,
+                ),
+            };
+        }
+
         if snapshot.remaining_pending == 0 {
             Self {
                 tone: OutboxFlushTone::Normal,
@@ -2183,10 +2194,12 @@ pub enum OutboxFlushTransition {
     InProgress {
         display: OutboxFlushDisplay,
         from_tray: bool,
+        owns_bottom_bar: bool,
     },
     Finished {
         display: OutboxFlushDisplay,
         from_tray: bool,
+        owns_bottom_bar: bool,
     },
     Cleared,
 }
@@ -2196,18 +2209,19 @@ enum OutboxFlushPhase {
     Requesting {
         ui_request_id: u64,
         from_tray: bool,
+        owns_bottom_bar: bool,
     },
     InFlight {
         from_tray: bool,
         target_trigger_seq: u64,
         uploader_active: bool,
+        owns_bottom_bar: bool,
     },
     Completed {
-        from_tray: bool,
         snapshot: OutboxFlushSnapshot,
+        owns_bottom_bar: bool,
     },
     RequestFailed {
-        from_tray: bool,
         error_raw: String,
     },
 }
@@ -2258,7 +2272,7 @@ impl OutboxFlushUiState {
             OutboxFlushPhase::Completed { snapshot, .. } => {
                 Some(OutboxFlushDisplay::from_snapshot(snapshot, locale))
             }
-            OutboxFlushPhase::RequestFailed { error_raw, .. } => Some(OutboxFlushDisplay {
+            OutboxFlushPhase::RequestFailed { error_raw } => Some(OutboxFlushDisplay {
                 tone: OutboxFlushTone::Error,
                 message: locale.localize_runtime_error(error_raw),
             }),
@@ -2271,10 +2285,12 @@ impl OutboxFlushUiState {
         if let Some(
             OutboxFlushPhase::Requesting {
                 from_tray: active_from_tray,
+                owns_bottom_bar,
                 ..
             }
             | OutboxFlushPhase::InFlight {
                 from_tray: active_from_tray,
+                owns_bottom_bar,
                 ..
             },
         ) = self.phase.as_mut()
@@ -2282,6 +2298,7 @@ impl OutboxFlushUiState {
             if from_tray {
                 *active_from_tray = true;
             }
+            *owns_bottom_bar = true;
             return None;
         }
         self.next_ui_request_id = self.next_ui_request_id.wrapping_add(1).max(1);
@@ -2289,8 +2306,41 @@ impl OutboxFlushUiState {
         self.phase = Some(OutboxFlushPhase::Requesting {
             ui_request_id,
             from_tray,
+            owns_bottom_bar: true,
         });
         Some(ui_request_id)
+    }
+
+    fn complete_request(
+        &mut self,
+        from_tray: bool,
+        owns_bottom_bar: bool,
+        snapshot: OutboxFlushSnapshot,
+        locale: Locale,
+    ) -> OutboxFlushTransition {
+        let display = OutboxFlushDisplay::from_snapshot(&snapshot, locale);
+        let unresolved = display.tone != OutboxFlushTone::Normal;
+        self.phase = if owns_bottom_bar {
+            Some(OutboxFlushPhase::Completed {
+                snapshot,
+                owns_bottom_bar: true,
+            })
+        } else if from_tray && unresolved {
+            // Keep tracking background recovery solely so a tray-initiated error/warning can still
+            // clear or refresh `last_tray_error` once a retry finishes, without touching the
+            // bottom bar.
+            Some(OutboxFlushPhase::Completed {
+                snapshot,
+                owns_bottom_bar: false,
+            })
+        } else {
+            None
+        };
+        OutboxFlushTransition::Finished {
+            display,
+            from_tray,
+            owns_bottom_bar,
+        }
     }
 
     pub fn on_request_accepted(
@@ -2300,11 +2350,12 @@ impl OutboxFlushUiState {
         current_status: &RuntimeStatusSnapshot,
         locale: Locale,
     ) -> Option<OutboxFlushTransition> {
-        let from_tray = match self.phase {
+        let (from_tray, owns_bottom_bar) = match self.phase {
             Some(OutboxFlushPhase::Requesting {
                 ui_request_id: id,
                 from_tray,
-            }) if id == ui_request_id => from_tray,
+                owns_bottom_bar,
+            }) if id == ui_request_id => (from_tray, owns_bottom_bar),
             _ => return None,
         };
 
@@ -2317,21 +2368,21 @@ impl OutboxFlushUiState {
             && last.trigger_seq >= target_trigger_seq
             && !current_status.outbox_flushing
         {
-            let display = OutboxFlushDisplay::from_snapshot(last, locale);
-            self.phase = Some(OutboxFlushPhase::Completed {
-                from_tray,
-                snapshot: last.clone(),
-            });
-            return Some(OutboxFlushTransition::Finished { display, from_tray });
+            return Some(self.complete_request(from_tray, owns_bottom_bar, last.clone(), locale));
         }
 
         self.phase = Some(OutboxFlushPhase::InFlight {
             from_tray,
             target_trigger_seq,
             uploader_active: current_status.outbox_flushing,
+            owns_bottom_bar,
         });
         let display = self.display_for(locale, current_status)?;
-        Some(OutboxFlushTransition::InProgress { display, from_tray })
+        Some(OutboxFlushTransition::InProgress {
+            display,
+            from_tray,
+            owns_bottom_bar,
+        })
     }
 
     pub fn on_request_failed(
@@ -2340,22 +2391,28 @@ impl OutboxFlushUiState {
         error_raw: String,
         locale: Locale,
     ) -> Option<OutboxFlushTransition> {
-        let from_tray = match self.phase {
+        let (from_tray, owns_bottom_bar) = match self.phase {
             Some(OutboxFlushPhase::Requesting {
                 ui_request_id: id,
                 from_tray,
-            }) if id == ui_request_id => from_tray,
+                owns_bottom_bar,
+            }) if id == ui_request_id => (from_tray, owns_bottom_bar),
             _ => return None,
         };
         let display = OutboxFlushDisplay {
             tone: OutboxFlushTone::Error,
             message: locale.localize_runtime_error(&error_raw),
         };
-        self.phase = Some(OutboxFlushPhase::RequestFailed {
+        self.phase = if owns_bottom_bar || from_tray {
+            Some(OutboxFlushPhase::RequestFailed { error_raw })
+        } else {
+            None
+        };
+        Some(OutboxFlushTransition::Finished {
+            display,
             from_tray,
-            error_raw,
-        });
-        Some(OutboxFlushTransition::Finished { display, from_tray })
+            owns_bottom_bar,
+        })
     }
 
     pub fn reconcile_status(
@@ -2365,14 +2422,22 @@ impl OutboxFlushUiState {
     ) -> Option<OutboxFlushTransition> {
         let phase = self.phase.clone()?;
         match phase {
-            OutboxFlushPhase::Requesting { from_tray, .. } => {
+            OutboxFlushPhase::Requesting {
+                from_tray,
+                owns_bottom_bar,
+                ..
+            } => {
                 if !status.server_configured {
                     self.phase = None;
                     return Some(OutboxFlushTransition::Cleared);
                 }
                 if status.outbox_flushing {
                     let display = self.display_for(locale, status)?;
-                    return Some(OutboxFlushTransition::InProgress { display, from_tray });
+                    return Some(OutboxFlushTransition::InProgress {
+                        display,
+                        from_tray,
+                        owns_bottom_bar,
+                    });
                 }
                 None
             }
@@ -2380,6 +2445,7 @@ impl OutboxFlushUiState {
                 from_tray,
                 target_trigger_seq,
                 uploader_active,
+                owns_bottom_bar,
             } => {
                 if !status.server_configured {
                     self.phase = None;
@@ -2389,12 +2455,12 @@ impl OutboxFlushUiState {
                     && last.trigger_seq >= target_trigger_seq
                     && !status.outbox_flushing
                 {
-                    let display = OutboxFlushDisplay::from_snapshot(last, locale);
-                    self.phase = Some(OutboxFlushPhase::Completed {
+                    return Some(self.complete_request(
                         from_tray,
-                        snapshot: last.clone(),
-                    });
-                    return Some(OutboxFlushTransition::Finished { display, from_tray });
+                        owns_bottom_bar,
+                        last.clone(),
+                        locale,
+                    ));
                 }
                 if uploader_active
                     && !status.outbox_flushing
@@ -2416,44 +2482,64 @@ impl OutboxFlushUiState {
                         last_error_kind: None,
                         error: None,
                     };
-                    let display = OutboxFlushDisplay::from_snapshot(&synthetic, locale);
-                    self.phase = Some(OutboxFlushPhase::Completed {
+                    return Some(self.complete_request(
                         from_tray,
-                        snapshot: synthetic,
-                    });
-                    return Some(OutboxFlushTransition::Finished { display, from_tray });
+                        owns_bottom_bar,
+                        synthetic,
+                        locale,
+                    ));
                 }
                 if status.outbox_flushing && !uploader_active {
                     self.phase = Some(OutboxFlushPhase::InFlight {
                         from_tray,
                         target_trigger_seq,
                         uploader_active: true,
+                        owns_bottom_bar,
                     });
                     let display = self.display_for(locale, status)?;
-                    return Some(OutboxFlushTransition::InProgress { display, from_tray });
+                    return Some(OutboxFlushTransition::InProgress {
+                        display,
+                        from_tray,
+                        owns_bottom_bar,
+                    });
                 }
                 None
             }
             OutboxFlushPhase::Completed {
-                from_tray,
                 snapshot,
+                owns_bottom_bar,
             } => {
                 if let Some(newer) = status.last_outbox_flush.as_ref()
                     && newer.seq > snapshot.seq
                     && !status.outbox_flushing
                 {
                     let display = OutboxFlushDisplay::from_snapshot(newer, locale);
-                    self.phase = Some(OutboxFlushPhase::Completed {
-                        from_tray,
-                        snapshot: newer.clone(),
+                    let unresolved = display.tone != OutboxFlushTone::Normal;
+                    self.phase = if owns_bottom_bar {
+                        Some(OutboxFlushPhase::Completed {
+                            snapshot: newer.clone(),
+                            owns_bottom_bar: true,
+                        })
+                    } else if unresolved {
+                        Some(OutboxFlushPhase::Completed {
+                            snapshot: newer.clone(),
+                            owns_bottom_bar: false,
+                        })
+                    } else {
+                        None
+                    };
+                    return Some(OutboxFlushTransition::Finished {
+                        display,
+                        from_tray: false,
+                        owns_bottom_bar,
                     });
-                    return Some(OutboxFlushTransition::Finished { display, from_tray });
                 }
                 None
             }
             OutboxFlushPhase::RequestFailed { .. } => {
                 if let Some(newer) = status.last_outbox_flush.as_ref()
                     && newer.remaining_pending == 0
+                    && newer.remaining_failed == 0
                     && newer.permanent_failed == 0
                     && newer.retryable_failed == 0
                     && newer.error.is_none()
@@ -2464,6 +2550,29 @@ impl OutboxFlushUiState {
                 }
                 None
             }
+        }
+    }
+
+    /// Relinquishes Settings bottom-bar ownership when an unrelated action writes its own
+    /// feedback. Completed/failed flush states are cleared immediately so subsequent automatic
+    /// background flushes cannot reclaim the bottom bar; in-flight requests continue tracking
+    /// button / uploading state without overwriting the bottom bar upon completion.
+    pub fn relinquish_bottom_bar(&mut self) {
+        match self.phase.as_mut() {
+            Some(
+                OutboxFlushPhase::Requesting {
+                    owns_bottom_bar, ..
+                }
+                | OutboxFlushPhase::InFlight {
+                    owns_bottom_bar, ..
+                },
+            ) => {
+                *owns_bottom_bar = false;
+            }
+            Some(OutboxFlushPhase::Completed { .. } | OutboxFlushPhase::RequestFailed { .. }) => {
+                self.phase = None;
+            }
+            None => {}
         }
     }
 
@@ -5733,6 +5842,7 @@ mod tests {
                         message: locale.t().feedback_outbox_flush_triggered.to_owned(),
                     },
                     from_tray: false,
+                    owns_bottom_bar: true,
                 }
             );
 
@@ -5744,8 +5854,13 @@ mod tests {
                 .reconcile_status(&status, locale)
                 .expect("flush-to-empty completion");
             match tr_done {
-                OutboxFlushTransition::Finished { display, from_tray } => {
+                OutboxFlushTransition::Finished {
+                    display,
+                    from_tray,
+                    owns_bottom_bar,
+                } => {
                     assert!(!from_tray);
+                    assert!(owns_bottom_bar);
                     assert_eq!(display.tone, OutboxFlushTone::Normal);
                     assert_ne!(display.message, locale.t().feedback_outbox_flush_triggered);
                     assert_ne!(display.message, locale.t().feedback_outbox_flush_requested);
@@ -5789,8 +5904,13 @@ mod tests {
                 .reconcile_status(&status, locale)
                 .expect("partial failure transition");
             match tr_partial {
-                OutboxFlushTransition::Finished { display, from_tray } => {
+                OutboxFlushTransition::Finished {
+                    display,
+                    from_tray,
+                    owns_bottom_bar,
+                } => {
                     assert!(from_tray);
+                    assert!(owns_bottom_bar);
                     assert_eq!(display.tone, OutboxFlushTone::Error);
                     assert_ne!(display.message, locale.t().feedback_outbox_flush_triggered);
                     match locale {
@@ -5832,8 +5952,13 @@ mod tests {
                 .reconcile_status(&status2, locale)
                 .expect("offline retry transition");
             match tr_offline {
-                OutboxFlushTransition::Finished { display, from_tray } => {
+                OutboxFlushTransition::Finished {
+                    display,
+                    from_tray,
+                    owns_bottom_bar,
+                } => {
                     assert!(from_tray);
+                    assert!(owns_bottom_bar);
                     assert_eq!(display.tone, OutboxFlushTone::Warning);
                     match locale {
                         Locale::En => {
@@ -5934,6 +6059,299 @@ mod tests {
             Some(OutboxFlushTransition::Cleared)
         );
         assert!(!ui2.is_active());
+    }
+
+    #[test]
+    fn outbox_flush_ui_relinquishes_bottom_bar_and_blocks_background_overwrite_en_and_zh() {
+        for locale in [Locale::En, Locale::ZhCn] {
+            // Case 1: Save error takes over bottom bar while a tray flush is in flight -> flush
+            // finishes cleanly without reclaiming bottom bar, and later background failures emit
+            // no transition at all.
+            let mut status = sample_status();
+            status.server_configured = true;
+            status.outbox_pending = 1;
+            status.outbox_flushing = true;
+
+            let mut ui = OutboxFlushUiState::default();
+            let req_id = ui.begin_request(true).expect("start flush");
+            let tr_acc = ui
+                .on_request_accepted(req_id, 1, &status, locale)
+                .expect("accepted");
+            assert!(matches!(
+                tr_acc,
+                OutboxFlushTransition::InProgress {
+                    from_tray: true,
+                    owns_bottom_bar: true,
+                    ..
+                }
+            ));
+
+            // Unrelated Save error takes over the bottom bar while flush is still active.
+            ui.relinquish_bottom_bar();
+            assert!(
+                ui.is_active(),
+                "relinquishing bottom bar must keep upload button disabled while in flight"
+            );
+
+            // Manual flush succeeds cleanly -> must report owns_bottom_bar=false and leave phase=None.
+            status.outbox_flushing = false;
+            status.outbox_pending = 0;
+            status.last_outbox_flush = Some(flush_snap(1, 1, 1, 0, 0, 0, 0, None));
+            let tr_done = ui
+                .reconcile_status(&status, locale)
+                .expect("manual completion transition");
+            assert!(matches!(
+                tr_done,
+                OutboxFlushTransition::Finished {
+                    display: OutboxFlushDisplay {
+                        tone: OutboxFlushTone::Normal,
+                        ..
+                    },
+                    from_tray: true,
+                    owns_bottom_bar: false,
+                }
+            ));
+            assert!(!ui.is_active());
+
+            // Subsequent unrelated automatic background retry fails offline -> must emit None so
+            // the unresolved Save error on the bottom bar is never clobbered.
+            status.outbox_pending = 1;
+            status.last_outbox_flush = Some(flush_snap(
+                2,
+                1,
+                0,
+                1,
+                0,
+                1,
+                0,
+                Some("network_or_io_error"),
+            ));
+            assert_eq!(
+                ui.reconcile_status(&status, locale),
+                None,
+                "background retry after superseded flush must not emit a transition ({locale:?})"
+            );
+
+            // Case 2: In-flight tray flush relinquished to Save error, then the flush itself ends
+            // in Warning (offline retry). Bottom bar stays unowned across retries and recovery.
+            let mut ui2 = OutboxFlushUiState::default();
+            let mut st2 = sample_status();
+            st2.server_configured = true;
+            st2.outbox_pending = 1;
+            st2.outbox_flushing = true;
+            let req2 = ui2.begin_request(true).unwrap();
+            let _ = ui2.on_request_accepted(req2, 3, &st2, locale);
+            ui2.relinquish_bottom_bar();
+
+            st2.outbox_flushing = false;
+            st2.last_outbox_flush = Some(flush_snap(
+                3,
+                3,
+                0,
+                1,
+                0,
+                1,
+                0,
+                Some("network_or_io_error"),
+            ));
+            let tr_warn = ui2.reconcile_status(&st2, locale).unwrap();
+            assert!(matches!(
+                tr_warn,
+                OutboxFlushTransition::Finished {
+                    display: OutboxFlushDisplay {
+                        tone: OutboxFlushTone::Warning,
+                        ..
+                    },
+                    from_tray: true,
+                    owns_bottom_bar: false,
+                }
+            ));
+
+            // Later background retry recovers cleanly -> tray clears (owns_bottom_bar=false,
+            // from_tray=false), and any subsequent unrelated flush emits None.
+            st2.outbox_pending = 0;
+            st2.last_outbox_flush = Some(flush_snap(4, 3, 1, 0, 0, 0, 0, None));
+            let tr_rec = ui2.reconcile_status(&st2, locale).unwrap();
+            assert!(matches!(
+                tr_rec,
+                OutboxFlushTransition::Finished {
+                    display: OutboxFlushDisplay {
+                        tone: OutboxFlushTone::Normal,
+                        ..
+                    },
+                    from_tray: false,
+                    owns_bottom_bar: false,
+                }
+            ));
+
+            st2.outbox_pending = 1;
+            st2.last_outbox_flush = Some(flush_snap(
+                5,
+                3,
+                0,
+                1,
+                0,
+                1,
+                0,
+                Some("network_or_io_error"),
+            ));
+            assert_eq!(ui2.reconcile_status(&st2, locale), None);
+
+            // Case 3: Relinquishing after Completed clears tracking immediately.
+            let mut ui3 = OutboxFlushUiState::default();
+            let mut st3 = sample_status();
+            st3.server_configured = true;
+            st3.outbox_pending = 1;
+            let req3 = ui3.begin_request(false).unwrap();
+            st3.last_outbox_flush = Some(flush_snap(6, 4, 1, 0, 0, 0, 0, None));
+            let _ = ui3.on_request_accepted(req3, 4, &st3, locale);
+            ui3.relinquish_bottom_bar();
+            st3.last_outbox_flush = Some(flush_snap(
+                7,
+                4,
+                0,
+                1,
+                0,
+                1,
+                0,
+                Some("network_or_io_error"),
+            ));
+            assert_eq!(ui3.reconcile_status(&st3, locale), None);
+        }
+    }
+
+    #[test]
+    fn outbox_flush_display_and_ui_respect_remaining_failed_en_and_zh() {
+        for locale in [Locale::En, Locale::ZhCn] {
+            // 1. Manual flush gets 413 (permanent_failed=1) + 503 (retryable_failed=1).
+            let mut status = sample_status();
+            status.server_configured = true;
+            status.outbox_pending = 2;
+            let mut ui = OutboxFlushUiState::default();
+            let req_id = ui.begin_request(true).unwrap();
+            let _ = ui.on_request_accepted(req_id, 1, &status, locale);
+
+            status.outbox_flushing = false;
+            status.outbox_pending = 1;
+            status.outbox_failed = 1;
+            status.last_outbox_flush = Some(flush_snap(
+                1,
+                1,
+                0,
+                1,
+                1,
+                1,
+                1,
+                Some("http_503_service_unavailable"),
+            ));
+            let tr_first = ui.reconcile_status(&status, locale).unwrap();
+            assert!(matches!(
+                tr_first,
+                OutboxFlushTransition::Finished {
+                    display: OutboxFlushDisplay {
+                        tone: OutboxFlushTone::Error,
+                        ..
+                    },
+                    from_tray: true,
+                    owns_bottom_bar: true,
+                }
+            ));
+
+            // 2. Background retry succeeds for the 503 item, leaving the 413 item permanently
+            // failed in outbox: permanent_failed=0, remaining_pending=0, remaining_failed=1.
+            // Must render Warning partial-failure copy (NEVER Normal "Upload complete"/"上传完成").
+            status.outbox_pending = 0;
+            status.outbox_failed = 1;
+            status.last_outbox_flush = Some(flush_snap(2, 1, 1, 0, 0, 0, 1, None));
+            let tr_recovered = ui
+                .reconcile_status(&status, locale)
+                .expect("retry recovery with remaining_failed must emit transition");
+            match tr_recovered {
+                OutboxFlushTransition::Finished {
+                    display,
+                    from_tray,
+                    owns_bottom_bar,
+                } => {
+                    assert!(!from_tray);
+                    assert!(owns_bottom_bar);
+                    assert_eq!(
+                        display.tone,
+                        OutboxFlushTone::Warning,
+                        "remaining_failed > 0 must never be Normal ({locale:?}): {}",
+                        display.message
+                    );
+                    match locale {
+                        Locale::En => {
+                            assert!(!display.message.contains("Upload complete"));
+                            assert!(display.message.contains("Uploaded 1"));
+                            assert!(display.message.contains("1 recording still failed"));
+                        }
+                        Locale::ZhCn => {
+                            assert!(!display.message.contains("上传完成"));
+                            assert!(display.message.contains("已上传 1 条"));
+                            assert!(display.message.contains("仍有 1 条永久失败"));
+                        }
+                    }
+                }
+                other => panic!("expected Finished Warning, got {other:?}"),
+            }
+
+            // 3. Zero uploaded, zero pending, multiple remaining_failed -> Warning with count.
+            let d_zero_up = OutboxFlushDisplay::from_snapshot(
+                &flush_snap(3, 1, 0, 0, 0, 0, 2, None),
+                locale,
+            );
+            assert_eq!(d_zero_up.tone, OutboxFlushTone::Warning);
+            match locale {
+                Locale::En => {
+                    assert!(!d_zero_up.message.contains("Upload complete"));
+                    assert!(d_zero_up.message.contains("2 recordings still failed"));
+                }
+                Locale::ZhCn => {
+                    assert!(!d_zero_up.message.contains("上传完成"));
+                    assert!(d_zero_up.message.contains("仍有 2 条永久失败"));
+                }
+            }
+
+            // 4. Uploaded + remaining_pending > 0 + remaining_failed > 0 -> Warning (not Normal).
+            let d_mixed = OutboxFlushDisplay::from_snapshot(
+                &flush_snap(4, 1, 1, 0, 0, 2, 1, None),
+                locale,
+            );
+            assert_eq!(d_mixed.tone, OutboxFlushTone::Warning);
+            match locale {
+                Locale::En => {
+                    assert!(d_mixed.message.contains("Uploaded 1"));
+                    assert!(d_mixed.message.contains("2 waiting"));
+                    assert!(d_mixed.message.contains("1 recording still failed"));
+                }
+                Locale::ZhCn => {
+                    assert!(d_mixed.message.contains("已上传 1 条"));
+                    assert!(d_mixed.message.contains("2 条等待上传"));
+                    assert!(d_mixed.message.contains("仍有 1 条永久失败"));
+                }
+            }
+
+            // 5. RequestFailed must not auto-clear while remaining_failed > 0, and clears once 0.
+            let mut ui_fail = OutboxFlushUiState::default();
+            let req_f = ui_fail.begin_request(true).unwrap();
+            let _ = ui_fail.on_request_failed(req_f, "runtime channel closed".to_owned(), locale);
+            let mut st_f = sample_status();
+            st_f.server_configured = true;
+            st_f.outbox_failed = 1;
+            st_f.last_outbox_flush = Some(flush_snap(5, 1, 1, 0, 0, 0, 1, None));
+            assert_eq!(
+                ui_fail.reconcile_status(&st_f, locale),
+                None,
+                "RequestFailed must not clear while remaining_failed > 0"
+            );
+            st_f.outbox_failed = 0;
+            st_f.last_outbox_flush = Some(flush_snap(6, 1, 0, 0, 0, 0, 0, None));
+            assert_eq!(
+                ui_fail.reconcile_status(&st_f, locale),
+                Some(OutboxFlushTransition::Cleared)
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]

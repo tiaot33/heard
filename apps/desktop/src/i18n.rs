@@ -1294,6 +1294,51 @@ impl Locale {
         }
     }
 
+    pub fn fmt_outbox_flush_remaining_failed(
+        self,
+        uploaded: usize,
+        remaining_pending: usize,
+        remaining_failed: usize,
+    ) -> String {
+        match self {
+            Self::En => {
+                let failed_phrase = if remaining_failed == 1 {
+                    "1 recording still failed".to_owned()
+                } else {
+                    format!("{remaining_failed} recordings still failed")
+                };
+                match (uploaded > 0, remaining_pending > 0) {
+                    (true, false) => format!(
+                        "Uploaded {uploaded}; {failed_phrase} — open data folder to inspect"
+                    ),
+                    (false, false) => format!(
+                        "No pending uploads; {failed_phrase} — open data folder to inspect"
+                    ),
+                    (true, true) => format!(
+                        "Uploaded {uploaded}; {remaining_pending} waiting, {failed_phrase} — open data folder to inspect"
+                    ),
+                    (false, true) => format!(
+                        "{remaining_pending} waiting; {failed_phrase} — open data folder to inspect"
+                    ),
+                }
+            }
+            Self::ZhCn => match (uploaded > 0, remaining_pending > 0) {
+                (true, false) => format!(
+                    "已上传 {uploaded} 条，仍有 {remaining_failed} 条永久失败（请打开数据目录查看原因）"
+                ),
+                (false, false) => format!(
+                    "暂无待传录音，仍有 {remaining_failed} 条永久失败（请打开数据目录查看原因）"
+                ),
+                (true, true) => format!(
+                    "已上传 {uploaded} 条，{remaining_pending} 条等待上传，仍有 {remaining_failed} 条永久失败（请打开数据目录查看原因）"
+                ),
+                (false, true) => format!(
+                    "{remaining_pending} 条等待上传，仍有 {remaining_failed} 条永久失败（请打开数据目录查看原因）"
+                ),
+            },
+        }
+    }
+
     pub fn fmt_outbox_flush_remaining_waiting(
         self,
         uploaded: usize,

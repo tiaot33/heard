@@ -269,6 +269,59 @@ fn tray_feedback_effect(tone: FeedbackTone, from_tray: bool) -> TrayFeedbackEffe
     }
 }
 
+fn should_update_bottom_bar_for_outbox_flush(
+    owns_bottom_bar: bool,
+    current_source: FeedbackSource,
+) -> bool {
+    owns_bottom_bar && current_source == FeedbackSource::OutboxFlush
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutboxTrayErrorAction {
+    None,
+    Clear,
+    RefreshWithoutNotify,
+    Notify {
+        id: &'static str,
+        is_warning: bool,
+    },
+}
+
+fn outbox_flush_finish_tray_action(
+    tone: FeedbackTone,
+    from_tray: bool,
+    outbox_failed: usize,
+    current_tray_error_source: FeedbackSource,
+) -> OutboxTrayErrorAction {
+    if tone == FeedbackTone::Normal {
+        if outbox_failed == 0 && current_tray_error_source == FeedbackSource::OutboxFlush {
+            OutboxTrayErrorAction::Clear
+        } else {
+            OutboxTrayErrorAction::None
+        }
+    } else {
+        match tray_feedback_effect(tone, from_tray) {
+            TrayFeedbackEffect::None => {
+                if current_tray_error_source == FeedbackSource::OutboxFlush {
+                    OutboxTrayErrorAction::RefreshWithoutNotify
+                } else {
+                    OutboxTrayErrorAction::None
+                }
+            }
+            TrayFeedbackEffect::Clear => {
+                if outbox_failed == 0 && current_tray_error_source == FeedbackSource::OutboxFlush {
+                    OutboxTrayErrorAction::Clear
+                } else {
+                    OutboxTrayErrorAction::None
+                }
+            }
+            TrayFeedbackEffect::Notify { id, is_warning } => {
+                OutboxTrayErrorAction::Notify { id, is_warning }
+            }
+        }
+    }
+}
+
 fn start_error_feedback_source(err_raw: &str) -> FeedbackSource {
     if heard_recorder::capture::mic::error_text_indicates_no_input_device(err_raw) {
         FeedbackSource::MissingMic
@@ -1061,7 +1114,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     let set_feedback_tone =
         move |tone: FeedbackTone, source: FeedbackSource, msg: Option<String>| {
             if source != FeedbackSource::OutboxFlush {
-                flush_ui_sig.update(|st| st.clear_completed());
+                flush_ui_sig.update(|st| st.relinquish_bottom_bar());
             }
             feedback_source.set(source);
             feedback_tone.set(tone);
@@ -1246,58 +1299,70 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     }
 
     let apply_flush_transition = move |transition: OutboxFlushTransition| match transition {
-        OutboxFlushTransition::InProgress { display, from_tray } => {
+        OutboxFlushTransition::InProgress {
+            display,
+            from_tray,
+            owns_bottom_bar,
+        } => {
             let tone = feedback_tone_for_outbox_flush(display.tone);
-            if feedback_source.get_untracked() == FeedbackSource::OutboxFlush
-                || feedback_msg.get_untracked().is_none()
-                || feedback_tone.get_untracked() == FeedbackTone::Normal
-            {
+            if should_update_bottom_bar_for_outbox_flush(
+                owns_bottom_bar,
+                feedback_source.get_untracked(),
+            ) {
                 set_feedback_tone(tone, FeedbackSource::OutboxFlush, Some(display.message));
             }
-            if from_tray && last_tray_error_source.get_untracked() == FeedbackSource::OutboxFlush {
+            if from_tray
+                && status_sig.get_untracked().outbox_failed == 0
+                && last_tray_error_source.get_untracked() == FeedbackSource::OutboxFlush
+            {
                 last_tray_error.set(None);
                 last_tray_error_source.set(FeedbackSource::Other);
             }
         }
-        OutboxFlushTransition::Finished { display, from_tray } => {
+        OutboxFlushTransition::Finished {
+            display,
+            from_tray,
+            owns_bottom_bar,
+        } => {
             let tone = feedback_tone_for_outbox_flush(display.tone);
-            if feedback_source.get_untracked() == FeedbackSource::OutboxFlush
-                || feedback_tone.get_untracked() != FeedbackTone::Error
-                || tone != FeedbackTone::Normal
-            {
+            if should_update_bottom_bar_for_outbox_flush(
+                owns_bottom_bar,
+                feedback_source.get_untracked(),
+            ) {
                 set_feedback_tone(
                     tone,
                     FeedbackSource::OutboxFlush,
                     Some(display.message.clone()),
                 );
             }
-            if tone == FeedbackTone::Normal {
-                if last_tray_error_source.get_untracked() == FeedbackSource::OutboxFlush {
+            match outbox_flush_finish_tray_action(
+                tone,
+                from_tray,
+                status_sig.get_untracked().outbox_failed,
+                last_tray_error_source.get_untracked(),
+            ) {
+                OutboxTrayErrorAction::None => {}
+                OutboxTrayErrorAction::Clear => {
                     last_tray_error.set(None);
                     last_tray_error_source.set(FeedbackSource::Other);
                 }
-            } else {
-                match tray_feedback_effect(tone, from_tray) {
-                    TrayFeedbackEffect::None => {}
-                    TrayFeedbackEffect::Clear => {
-                        last_tray_error.set(None);
-                        last_tray_error_source.set(FeedbackSource::Other);
-                    }
-                    TrayFeedbackEffect::Notify { id, is_warning } => {
-                        last_tray_error_source.set(FeedbackSource::OutboxFlush);
-                        last_tray_error.set(Some(display.message.clone()));
-                        let t = locale_sig.get_untracked().t();
-                        let title = if is_warning {
-                            t.notification_tray_warning_title
-                        } else {
-                            t.notification_tray_error_title
-                        };
-                        drop(show_notification(Notification::new(
-                            id,
-                            title,
-                            &display.message,
-                        )));
-                    }
+                OutboxTrayErrorAction::RefreshWithoutNotify => {
+                    last_tray_error.set(Some(display.message.clone()));
+                }
+                OutboxTrayErrorAction::Notify { id, is_warning } => {
+                    last_tray_error_source.set(FeedbackSource::OutboxFlush);
+                    last_tray_error.set(Some(display.message.clone()));
+                    let t = locale_sig.get_untracked().t();
+                    let title = if is_warning {
+                        t.notification_tray_warning_title
+                    } else {
+                        t.notification_tray_error_title
+                    };
+                    drop(show_notification(Notification::new(
+                        id,
+                        title,
+                        &display.message,
+                    )));
                 }
             }
         }
@@ -1337,6 +1402,25 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 return;
             }
             if st.outbox_pending == 0 {
+                if st.outbox_failed > 0 {
+                    let msg = locale.fmt_outbox_flush_remaining_failed(0, 0, st.outbox_failed);
+                    if from_tray {
+                        emit_feedback_with_tone(
+                            &host_for_flush,
+                            FeedbackTone::Warning,
+                            true,
+                            FeedbackSource::OutboxFlush,
+                            msg,
+                        );
+                    } else {
+                        set_feedback_tone(
+                            FeedbackTone::Warning,
+                            FeedbackSource::OutboxFlush,
+                            Some(msg),
+                        );
+                    }
+                    return;
+                }
                 let msg = locale.t().feedback_outbox_nothing_pending;
                 if from_tray {
                     emit_feedback_with_source(
@@ -1366,7 +1450,10 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     Some(display.message),
                 );
             }
-            if from_tray && last_tray_error_source.get_untracked() == FeedbackSource::OutboxFlush {
+            if from_tray
+                && st.outbox_failed == 0
+                && last_tray_error_source.get_untracked() == FeedbackSource::OutboxFlush
+            {
                 last_tray_error.set(None);
                 last_tray_error_source.set(FeedbackSource::Other);
             }
@@ -6404,5 +6491,235 @@ mod tests {
         // Subsequent new disconnect episode pops notification again.
         let s5 = make_status(CaptureAvailability::NoInputDevice, vec![mic_alert.clone()]);
         assert_eq!(notifier.observe(&s5), Some(mic_alert));
+    }
+
+    #[test]
+    fn outbox_flush_bottom_bar_and_tray_rules_protect_unrelated_errors_and_remaining_failed_en_and_zh()
+    {
+        use heard_recorder::runtime::OutboxFlushSnapshot;
+
+        let make_flush_snap = |seq: u64,
+                               trigger_seq: u64,
+                               uploaded: usize,
+                               retryable_failed: usize,
+                               permanent_failed: usize,
+                               remaining_pending: usize,
+                               remaining_failed: usize,
+                               last_error_kind: Option<&str>| {
+            OutboxFlushSnapshot {
+                seq,
+                trigger_seq,
+                ignore_backoff: true,
+                attempted: uploaded + retryable_failed + permanent_failed,
+                uploaded,
+                deduplicated: 0,
+                retryable_failed,
+                permanent_failed,
+                remaining_pending,
+                remaining_failed,
+                completed_at: "2026-12-21T00:00:00Z".to_owned(),
+                last_error_kind: last_error_kind.map(str::to_owned),
+                error: None,
+            }
+        };
+
+        for locale in [Locale::En, Locale::ZhCn] {
+            // --- P2 #1: Background retry must never clobber an unrelated non-flush Error ---
+            let mut status = RuntimeStatusSnapshot::initial(
+                &RuntimeStartupArgs::new(std::path::PathBuf::from("/tmp/heard-flush-guard-test")),
+                &RecorderConfig::default(),
+                true,
+            );
+            status.server_configured = true;
+            status.outbox_pending = 1;
+            status.outbox_flushing = true;
+
+            let mut flush_ui = OutboxFlushUiState::default();
+            let req_id = flush_ui.begin_request(true).unwrap();
+            let mut bottom_source = FeedbackSource::OutboxFlush;
+            let mut bottom_tone = FeedbackTone::Normal;
+            let mut bottom_msg = flush_ui
+                .display_for(locale, &status)
+                .map(|d| d.message);
+            assert_eq!(bottom_source, FeedbackSource::OutboxFlush);
+            assert_eq!(bottom_tone, FeedbackTone::Normal);
+            assert_eq!(
+                bottom_msg.as_deref(),
+                Some(locale.t().feedback_outbox_flush_triggered)
+            );
+
+            let _ = flush_ui.on_request_accepted(req_id, 1, &status, locale);
+
+            // Unrelated Save error takes over the bottom bar while flush is in flight.
+            let save_err = match locale {
+                Locale::En => "SAVE_ERROR_SENTINEL_En",
+                Locale::ZhCn => "保存失败哨兵_Zh",
+            };
+            flush_ui.relinquish_bottom_bar();
+            bottom_source = FeedbackSource::Other;
+            bottom_tone = FeedbackTone::Error;
+            bottom_msg = Some(save_err.to_owned());
+
+            // In-flight manual flush finishes cleanly -> bottom bar stays on save_err.
+            status.outbox_flushing = false;
+            status.outbox_pending = 0;
+            status.last_outbox_flush = Some(make_flush_snap(1, 1, 1, 0, 0, 0, 0, None));
+            if let Some(OutboxFlushTransition::Finished {
+                display,
+                owns_bottom_bar,
+                ..
+            }) = flush_ui.reconcile_status(&status, locale)
+                && should_update_bottom_bar_for_outbox_flush(owns_bottom_bar, bottom_source)
+            {
+                bottom_source = FeedbackSource::OutboxFlush;
+                bottom_tone = feedback_tone_for_outbox_flush(display.tone);
+                bottom_msg = Some(display.message);
+            }
+            assert_eq!(bottom_source, FeedbackSource::Other);
+            assert_eq!(bottom_tone, FeedbackTone::Error);
+            assert_eq!(bottom_msg.as_deref(), Some(save_err));
+
+            // Subsequent unrelated background retry fails offline -> must emit None and keep save_err.
+            status.outbox_pending = 1;
+            status.last_outbox_flush = Some(make_flush_snap(
+                2,
+                1,
+                0,
+                1,
+                0,
+                1,
+                0,
+                Some("network_or_io_error"),
+            ));
+            assert_eq!(flush_ui.reconcile_status(&status, locale), None);
+            assert_eq!(bottom_source, FeedbackSource::Other);
+            assert_eq!(bottom_tone, FeedbackTone::Error);
+            assert_eq!(bottom_msg.as_deref(), Some(save_err));
+
+            // Defense-in-depth: even if owns_bottom_bar were false or source were non-OutboxFlush,
+            // bottom bar helper never permits clobbering.
+            assert!(!should_update_bottom_bar_for_outbox_flush(
+                false,
+                FeedbackSource::OutboxFlush
+            ));
+            assert!(!should_update_bottom_bar_for_outbox_flush(
+                true,
+                FeedbackSource::Other
+            ));
+            assert!(should_update_bottom_bar_for_outbox_flush(
+                true,
+                FeedbackSource::OutboxFlush
+            ));
+
+            // --- P2 #2: Retry recovery with remaining_failed > 0 keeps Warning & tray error ---
+            let mut status2 = status.clone();
+            status2.outbox_pending = 2;
+            status2.outbox_failed = 0;
+            status2.outbox_flushing = true;
+            status2.last_outbox_flush = None;
+
+            let mut flush_ui2 = OutboxFlushUiState::default();
+            let req2 = flush_ui2.begin_request(true).unwrap();
+            let _ = flush_ui2.on_request_accepted(req2, 10, &status2, locale);
+
+            let tray_err_src_initial = FeedbackSource::Other;
+
+            // Pass 1: 413 permanent + 503 retryable -> tray error set and notified.
+            status2.outbox_flushing = false;
+            status2.outbox_pending = 1;
+            status2.outbox_failed = 1;
+            status2.last_outbox_flush = Some(make_flush_snap(
+                10,
+                10,
+                0,
+                1,
+                1,
+                1,
+                1,
+                Some("http_503_service_unavailable"),
+            ));
+            let tr1 = flush_ui2.reconcile_status(&status2, locale).unwrap();
+            let OutboxFlushTransition::Finished {
+                display: d1,
+                from_tray: ft1,
+                owns_bottom_bar: ob1,
+            } = tr1
+            else {
+                panic!("expected Finished");
+            };
+            assert!(ft1 && ob1);
+            let tone1 = feedback_tone_for_outbox_flush(d1.tone);
+            assert_eq!(tone1, FeedbackTone::Error);
+            assert_eq!(
+                outbox_flush_finish_tray_action(
+                    tone1,
+                    ft1,
+                    status2.outbox_failed,
+                    tray_err_src_initial
+                ),
+                OutboxTrayErrorAction::Notify {
+                    id: "heard-tray-error",
+                    is_warning: false,
+                }
+            );
+            let tray_err_src = FeedbackSource::OutboxFlush;
+            let tray_err_after_pass1 = Some(d1.message);
+            assert!(tray_err_after_pass1.is_some());
+
+            // Pass 2: Background retry succeeds for 503 while 413 remains failed in outbox.
+            status2.outbox_pending = 0;
+            status2.outbox_failed = 1;
+            status2.last_outbox_flush = Some(make_flush_snap(11, 10, 1, 0, 0, 0, 1, None));
+            let tr2 = flush_ui2.reconcile_status(&status2, locale).unwrap();
+            let OutboxFlushTransition::Finished {
+                display: d2,
+                from_tray: ft2,
+                owns_bottom_bar: ob2,
+            } = tr2
+            else {
+                panic!("expected Finished");
+            };
+            assert!(!ft2 && ob2);
+            let tone2 = feedback_tone_for_outbox_flush(d2.tone);
+            assert_eq!(tone2, FeedbackTone::Warning);
+            match locale {
+                Locale::En => {
+                    assert!(!d2.message.contains("Upload complete"));
+                    assert!(d2.message.contains("1 recording still failed"));
+                }
+                Locale::ZhCn => {
+                    assert!(!d2.message.contains("上传完成"));
+                    assert!(d2.message.contains("仍有 1 条永久失败"));
+                }
+            }
+            assert_eq!(
+                outbox_flush_finish_tray_action(tone2, ft2, status2.outbox_failed, tray_err_src),
+                OutboxTrayErrorAction::RefreshWithoutNotify,
+                "tray upload error must remain visible and refresh while remaining_failed > 0"
+            );
+            let tray_err_after_pass2 = Some(d2.message);
+            assert!(tray_err_after_pass2.is_some());
+
+            // Defense-in-depth: Normal tone with outbox_failed > 0 must never clear tray error;
+            // Normal tone with outbox_failed == 0 clears OutboxFlush tray error cleanly.
+            assert_eq!(
+                outbox_flush_finish_tray_action(
+                    FeedbackTone::Normal,
+                    false,
+                    1,
+                    FeedbackSource::OutboxFlush
+                ),
+                OutboxTrayErrorAction::None
+            );
+            assert_eq!(
+                outbox_flush_finish_tray_action(
+                    FeedbackTone::Normal,
+                    false,
+                    0,
+                    FeedbackSource::OutboxFlush
+                ),
+                OutboxTrayErrorAction::Clear
+            );
+        }
     }
 }
