@@ -54,6 +54,7 @@ func TestOpenSchemaIdempotentAndComplete(t *testing.T) {
 
 	requiredTables := []string{
 		"sessions",
+		"sessions_fts",
 		"raw_recordings",
 		"audio_assets",
 		"transcript_segments",
@@ -574,5 +575,170 @@ func TestInitSchemaCleansNonPrimaryLegacyAudioAssets(t *testing.T) {
 	}
 	if primaryCount != 1 || nonPrimaryCount != 0 {
 		t.Fatalf("got primary=%d nonPrimary=%d, want (1, 0)", primaryCount, nonPrimaryCount)
+	}
+}
+
+func TestSessionsFTSBackfillAndTriggers(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "sessions-fts-migrate.db")
+
+	store, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("initial Open: %v", err)
+	}
+	now := "2026-12-15T10:00:00Z"
+	// Simulate a pre-migration DB without sessions_fts or its triggers.
+	if _, err := store.Writer().ExecContext(ctx, `
+		DROP TRIGGER IF EXISTS sessions_fts_ai;
+		DROP TRIGGER IF EXISTS sessions_fts_ad;
+		DROP TRIGGER IF EXISTS sessions_fts_au;
+		DROP TABLE IF EXISTS sessions_fts;
+		INSERT INTO sessions (id, title, summary, key_conclusions_json, source_type, started_at, ended_at, status, created_at, updated_at)
+		VALUES ('s-legacy-fts', '年度战略复盘', '探讨了海外市场渠道拓展计划', '["确立东南亚试点预算"]', 'desktop_macos', ?, ?, 'done', ?, ?);
+	`, now, now, now, now); err != nil {
+		_ = store.Close()
+		t.Fatalf("seed legacy db without sessions_fts: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	// Reopen should create sessions_fts, install triggers, and backfill existing rows idempotently.
+	migrated, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	defer migrated.Close()
+
+	for _, term := range []string{"战略复盘", "海外市场", "东南亚试点"} {
+		var cnt int
+		if err := migrated.Reader().QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM sessions_fts
+			JOIN sessions s ON s.rowid = sessions_fts.rowid
+			WHERE sessions_fts MATCH ? AND s.id = 's-legacy-fts'
+		`, `"`+term+`"`).Scan(&cnt); err != nil {
+			t.Fatalf("query backfilled sessions_fts %q: %v", term, err)
+		}
+		if cnt != 1 {
+			t.Fatalf("backfilled sessions_fts %q count = %d, want 1", term, cnt)
+		}
+	}
+
+	// Idempotent second InitSchema must not duplicate FTS entries.
+	if err := InitSchema(ctx, migrated.Writer()); err != nil {
+		t.Fatalf("second InitSchema: %v", err)
+	}
+	var docCount int
+	if err := migrated.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions_fts WHERE sessions_fts MATCH '"战略复盘"'`).Scan(&docCount); err != nil {
+		t.Fatalf("query after idempotent init: %v", err)
+	}
+	if docCount != 1 {
+		t.Fatalf("docCount after idempotent InitSchema = %d, want 1", docCount)
+	}
+
+	// Verify UPDATE trigger replaces old terms with new terms.
+	if _, err := migrated.Writer().ExecContext(ctx, `
+		UPDATE sessions
+		SET title = '新季度供应链复盘', summary = '聚焦芯片备货周期', key_conclusions_json = '["锁定主芯片产能"]'
+		WHERE id = 's-legacy-fts'
+	`); err != nil {
+		t.Fatalf("update session metadata: %v", err)
+	}
+	for _, oldTerm := range []string{"战略复盘", "海外市场", "东南亚试点"} {
+		var cnt int
+		if err := migrated.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions_fts WHERE sessions_fts MATCH ?`, `"`+oldTerm+`"`).Scan(&cnt); err != nil {
+			t.Fatalf("query stale term %q: %v", oldTerm, err)
+		}
+		if cnt != 0 {
+			t.Fatalf("stale term %q count = %d, want 0", oldTerm, cnt)
+		}
+	}
+	for _, newTerm := range []string{"供应链复盘", "芯片备货", "主芯片产能"} {
+		var cnt int
+		if err := migrated.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions_fts WHERE sessions_fts MATCH ?`, `"`+newTerm+`"`).Scan(&cnt); err != nil {
+			t.Fatalf("query updated term %q: %v", newTerm, err)
+		}
+		if cnt != 1 {
+			t.Fatalf("updated term %q count = %d, want 1", newTerm, cnt)
+		}
+	}
+
+	// Verify DELETE trigger removes FTS entry.
+	if _, err := migrated.Writer().ExecContext(ctx, `DELETE FROM sessions WHERE id = 's-legacy-fts'`); err != nil {
+		t.Fatalf("delete session: %v", err)
+	}
+	var afterDel int
+	if err := migrated.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions_fts WHERE sessions_fts MATCH '"供应链复盘"'`).Scan(&afterDel); err != nil {
+		t.Fatalf("query after delete: %v", err)
+	}
+	if afterDel != 0 {
+		t.Fatalf("after delete count = %d, want 0", afterDel)
+	}
+}
+
+func TestEditDraftsSchemaMigrationAddsKindAndTags(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "edit-drafts-migrate.db")
+
+	store, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("initial Open: %v", err)
+	}
+	now := "2026-12-15T10:00:00Z"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, started_at, ended_at, status, created_at, updated_at)
+		VALUES ('s-draft-mig', 'Draft Mig', 'desktop_macos', ?, ?, 'done', ?, ?);
+		DROP TABLE edit_drafts;
+		CREATE TABLE edit_drafts (
+			id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+			edit_type TEXT NOT NULL CHECK (edit_type IN ('rename_speaker', 'update_summary', 'update_title')),
+			payload_json TEXT NOT NULL,
+			diff_preview TEXT NOT NULL DEFAULT '',
+			reason TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL CHECK (status IN ('pending_review', 'approved', 'rejected')),
+			source TEXT NOT NULL DEFAULT 'external',
+			base_snapshot TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			reviewed_at TEXT
+		);
+		INSERT INTO edit_drafts (id, session_id, edit_type, payload_json, diff_preview, reason, status, source, base_snapshot, created_at)
+		VALUES ('d-old-1', 's-draft-mig', 'update_title', '{"title":"Old"}', 'a -> b', 'keep', 'pending_review', 'external', '', ?);
+	`, now, now, now, now, now); err != nil {
+		_ = store.Close()
+		t.Fatalf("seed legacy edit_drafts: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	migrated, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	defer migrated.Close()
+
+	var preserved int
+	if err := migrated.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM edit_drafts WHERE id = 'd-old-1'`).Scan(&preserved); err != nil {
+		t.Fatalf("count preserved draft: %v", err)
+	}
+	if preserved != 1 {
+		t.Fatalf("preserved draft count = %d, want 1", preserved)
+	}
+
+	for _, et := range []string{"update_kind", "update_tags"} {
+		if _, err := migrated.Writer().ExecContext(ctx, `
+			INSERT INTO edit_drafts (id, session_id, edit_type, payload_json, status, created_at)
+			VALUES (?, 's-draft-mig', ?, '{}', 'pending_review', ?)
+		`, "d-"+et, et, now); err != nil {
+			t.Fatalf("insert migrated edit_type %s failed: %v", et, err)
+		}
+	}
+	if _, err := migrated.Writer().ExecContext(ctx, `
+		INSERT INTO edit_drafts (id, session_id, edit_type, payload_json, status, created_at)
+		VALUES ('d-invalid', 's-draft-mig', 'update_todos', '{}', 'pending_review', ?)
+	`, now); err == nil {
+		t.Fatal("expected CHECK constraint to still reject invalid edit_type")
 	}
 }

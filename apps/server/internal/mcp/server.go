@@ -2,8 +2,11 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -19,7 +22,147 @@ type getSessionOverviewArgs struct {
 	SessionID string `json:"session_id" jsonschema:"Target session ID"`
 }
 
+const proposeEditInputSchemaJSON = `{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["session_id", "edit_type", "payload", "reason"],
+  "properties": {
+    "session_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Target session ID"
+    },
+    "edit_type": {
+      "type": "string",
+      "enum": ["rename_speaker", "update_title", "update_summary", "update_kind", "update_tags"],
+      "description": "Edit action type: rename_speaker, update_title, update_summary, update_kind, or update_tags"
+    },
+    "payload": {
+      "type": "object",
+      "description": "Strict typed payload matching edit_type (unknown fields are rejected)"
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Reason explaining the proposed edit"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "edit_type": { "const": "rename_speaker" } },
+        "required": ["edit_type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["speaker_label", "display_name"],
+            "properties": {
+              "speaker_label": { "type": "string", "minLength": 1, "description": "Existing remote speaker label in the session (cannot be [我])" },
+              "display_name": { "type": "string", "minLength": 1, "description": "Proposed real display name for the speaker" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "edit_type": { "const": "update_title" } },
+        "required": ["edit_type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["title"],
+            "properties": {
+              "title": { "type": "string", "minLength": 1, "description": "Proposed non-empty session title" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "edit_type": { "const": "update_summary" } },
+        "required": ["edit_type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["summary"],
+            "properties": {
+              "summary": { "type": "string", "minLength": 1, "description": "Proposed non-empty session summary" },
+              "key_conclusions": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Optional replacement list of key conclusions and follow-ups"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "edit_type": { "const": "update_kind" } },
+        "required": ["edit_type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind"],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["meeting", "conversation", "voice_note", "media_or_noise"],
+                "description": "Proposed canonical session kind"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "edit_type": { "const": "update_tags" } },
+        "required": ["edit_type"]
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["tags"],
+            "properties": {
+              "tags": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 },
+                "description": "Replacement array of normalized non-empty session tags (empty array clears tags)"
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}`
+
 func NewServer(svc *service.Service) *sdkmcp.Server {
+	return newServer(svc, slog.Default())
+}
+
+func newServer(svc *service.Service, logger *slog.Logger) *sdkmcp.Server {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	srv := sdkmcp.NewServer(&sdkmcp.Implementation{
 		Name:    ServerName,
 		Version: ServerVersion,
@@ -27,11 +170,11 @@ func NewServer(svc *service.Service) *sdkmcp.Server {
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "search_memories",
-		Description: "Hybrid full-text (FTS5) and semantic (in-memory cosine) search across personal voice memories with date/timezone or time range, kind, source, app, and speaker filters; excludes media_or_noise unless include_noise is true and excludes folded duplicate sessions unless include_duplicates is true (reporting hidden_noise_count and hidden_duplicate_count), returning wall-clock start_at/end_at timestamps.",
+		Description: "Hybrid full-text (FTS5 over transcript segments plus session title, summary, and key conclusions) and semantic (in-memory cosine) search across personal voice memories with date/timezone or time range, kind, source, app, and speaker filters; excludes media_or_noise unless include_noise is true and excludes folded duplicate sessions unless include_duplicates is true (reporting hidden_noise_count and hidden_duplicate_count), returning wall-clock start_at/end_at timestamps.",
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in service.SearchMemoriesInput) (*sdkmcp.CallToolResult, service.SearchMemoriesOutput, error) {
 		out, err := svc.SearchMemories(ctx, in)
-		return nil, out, err
+		return nil, out, sanitizeToolError(logger, "search_memories", err)
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
@@ -40,7 +183,7 @@ func NewServer(svc *service.Service) *sdkmcp.Server {
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in service.ListSessionsInput) (*sdkmcp.CallToolResult, service.ListSessionsOutput, error) {
 		out, err := svc.ListSessions(ctx, in)
-		return nil, out, err
+		return nil, out, sanitizeToolError(logger, "list_sessions", err)
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
@@ -49,7 +192,7 @@ func NewServer(svc *service.Service) *sdkmcp.Server {
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in getSessionOverviewArgs) (*sdkmcp.CallToolResult, service.SessionOverview, error) {
 		out, err := svc.GetSessionOverview(ctx, in.SessionID)
-		return nil, out, err
+		return nil, out, sanitizeToolError(logger, "get_session_overview", err)
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
@@ -58,24 +201,43 @@ func NewServer(svc *service.Service) *sdkmcp.Server {
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in service.GetTranscriptPageInput) (*sdkmcp.CallToolResult, service.TranscriptPageOutput, error) {
 		out, err := svc.GetTranscriptPage(ctx, in)
-		return nil, out, err
+		return nil, out, sanitizeToolError(logger, "get_transcript_page", err)
+	})
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "list_speakers",
+		Description: "List known speakers from the personal speaker directory (speaker_id, display_name, is_self, notes, session_count, verified_embedding_count, embeddings_by_source_type) with optional substring query and limit/offset pagination.",
+		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in service.ListSpeakersInput) (*sdkmcp.CallToolResult, service.ListSpeakersOutput, error) {
+		out, err := svc.ListSpeakersDirectory(ctx, in)
+		return nil, out, sanitizeToolError(logger, "list_speakers", err)
+	})
+
+	sdkmcp.AddTool(srv, &sdkmcp.Tool{
+		Name:        "get_pipeline_status",
+		Description: "Inspect live pipeline and job queue health (queued/processing/failed/done counts, active job stages, recent sanitized failures, and ASR/local-infer/LLM/embedding/voiceprint runtime readiness when available).",
+		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in service.GetPipelineStatusInput) (*sdkmcp.CallToolResult, service.PipelineStatusOutput, error) {
+		out, err := svc.GetPipelineStatus(ctx, in)
+		return nil, out, sanitizeToolError(logger, "get_pipeline_status", err)
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "get_voice_stats",
-		Description: "Aggregate structured voice memory statistics (total duration, session count, by_kind/by_source_type/by_source_app breakdown, self vs remote talk ratio, turns, top tags) for day/week/month/custom windows; excludes media_or_noise unless include_noise is true and excludes folded duplicate sessions unless include_duplicates is true.",
+		Description: "Aggregate structured voice memory statistics across completed (status=done) sessions (total duration, session count, by_kind/by_source_type/by_source_app breakdown, self vs remote talk ratio, turns, top tags) for calendar day/week/month or custom windows in the requested IANA timezone (defaulting to server timezone); excludes media_or_noise unless include_noise is true and excludes folded duplicate sessions unless include_duplicates is true.",
 		Annotations: &sdkmcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in service.GetVoiceStatsInput) (*sdkmcp.CallToolResult, service.VoiceStatsOutput, error) {
 		out, err := svc.GetVoiceStats(ctx, in)
-		return nil, out, err
+		return nil, out, sanitizeToolError(logger, "get_voice_stats", err)
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
 		Name:        "propose_edit",
-		Description: "Create a pending_review edit draft with diff preview for rename_speaker, update_summary, or update_title. Rejects duplicate pending drafts with identical payload and never mutates original transcripts.",
+		Description: "Create a pending_review edit draft with diff preview for rename_speaker, update_title, update_summary, update_kind, or update_tags. Enforces a strict typed payload schema per edit_type, rejects duplicate pending drafts with identical payload, and never mutates original transcripts.",
+		InputSchema: json.RawMessage(proposeEditInputSchemaJSON),
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in service.ProposeEditInput) (*sdkmcp.CallToolResult, service.ProposeEditOutput, error) {
 		out, err := svc.ProposeEdit(ctx, in)
-		return nil, out, err
+		return nil, out, sanitizeToolError(logger, "propose_edit", err)
 	})
 
 	sdkmcp.AddTool(srv, &sdkmcp.Tool{
@@ -83,14 +245,14 @@ func NewServer(svc *service.Service) *sdkmcp.Server {
 		Description: "View, add, or delete personal ASR hotwords (names, acronyms, domain terms) in one call. Omit both add and delete to list current hotwords; when both are given, deletes apply before adds atomically.",
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in service.ManageHotwordsInput) (*sdkmcp.CallToolResult, service.ManageHotwordsOutput, error) {
 		out, err := svc.ManageHotwords(ctx, in)
-		return nil, out, err
+		return nil, out, sanitizeToolError(logger, "manage_hotwords", err)
 	})
 
 	return srv
 }
 
 func NewStreamableHTTPHandler(svc *service.Service, logger *slog.Logger) http.Handler {
-	srv := NewServer(svc)
+	srv := newServer(svc, logger)
 	return sdkmcp.NewStreamableHTTPHandler(
 		func(_ *http.Request) *sdkmcp.Server { return srv },
 		&sdkmcp.StreamableHTTPOptions{
@@ -99,4 +261,91 @@ func NewStreamableHTTPHandler(svc *service.Service, logger *slog.Logger) http.Ha
 			DisableLocalhostProtection: true,
 		},
 	)
+}
+
+func sanitizeToolError(logger *slog.Logger, tool string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if valErr, ok := errors.AsType[*service.ValidationError](err); ok {
+		msg := strings.TrimSpace(valErr.Error())
+		if msg != "" && !containsInternalDetails(msg) {
+			return errors.New(msg)
+		}
+		if logger != nil {
+			logger.Warn("sanitized mcp validation error", "tool", tool, "err", err)
+		}
+		return errors.New("invalid request parameters")
+	}
+	if errors.Is(err, service.ErrNotFound) {
+		msg := strings.TrimSpace(strings.TrimSuffix(err.Error(), ": "+service.ErrNotFound.Error()))
+		if msg != "" && !containsInternalDetails(msg) {
+			return errors.New(msg + ": not found")
+		}
+		if logger != nil {
+			logger.Warn("sanitized mcp not-found error", "tool", tool, "err", err)
+		}
+		return errors.New("requested resource was not found")
+	}
+	if errors.Is(err, service.ErrConflict) {
+		msg := strings.TrimSpace(strings.TrimSuffix(err.Error(), ": "+service.ErrConflict.Error()))
+		if msg != "" && !containsInternalDetails(msg) {
+			return errors.New(msg + ": conflict")
+		}
+		if logger != nil {
+			logger.Warn("sanitized mcp conflict error", "tool", tool, "err", err)
+		}
+		return errors.New("request conflicted with current state")
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return errors.New("request timed out or was canceled")
+	}
+	if logger != nil {
+		logger.Error("mcp tool internal error", "tool", tool, "err", err)
+	}
+	return errors.New("internal server error while processing request")
+}
+
+func containsInternalDetails(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, needle := range []string{
+		"sqlite",
+		"sql:",
+		"sql logic",
+		"no such table",
+		"no such column",
+		"constraint failed",
+		"database is locked",
+		"database is closed",
+		"database or disk is full",
+		"readonly database",
+		"unable to open database",
+		"disk i/o error",
+		"malformed",
+		"fts5:",
+		"syntax error",
+		"foreign key",
+		"select ",
+		"insert into ",
+		"delete from ",
+		"goroutine ",
+		"panic:",
+		"runtime error:",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	for _, tok := range strings.Fields(msg) {
+		clean := strings.Trim(tok, `"'(),:;[]`)
+		for _, prefix := range []string{"/users/", "/var/", "/tmp/", "/etc/", "/home/", "/opt/", "/data/", "/private/"} {
+			if strings.HasPrefix(strings.ToLower(clean), prefix) {
+				return true
+			}
+		}
+		if len(clean) >= 3 && ((clean[0] >= 'A' && clean[0] <= 'Z') || (clean[0] >= 'a' && clean[0] <= 'z')) && clean[1] == ':' && (clean[2] == '\\' || clean[2] == '/') {
+			return true
+		}
+	}
+	return false
 }

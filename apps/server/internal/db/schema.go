@@ -142,6 +142,32 @@ CREATE TRIGGER IF NOT EXISTS transcript_segments_au AFTER UPDATE ON transcript_s
 	VALUES (new.id, COALESCE(NULLIF(new.corrected_text, ''), new.text), new.session_id, new.speaker_label);
 END;
 
+CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
+	title,
+	summary,
+	key_conclusions_json,
+	content='sessions',
+	content_rowid='rowid',
+	tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS sessions_fts_ai AFTER INSERT ON sessions BEGIN
+	INSERT INTO sessions_fts(rowid, title, summary, key_conclusions_json)
+	VALUES (new.rowid, new.title, new.summary, new.key_conclusions_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS sessions_fts_ad AFTER DELETE ON sessions BEGIN
+	INSERT INTO sessions_fts(sessions_fts, rowid, title, summary, key_conclusions_json)
+	VALUES ('delete', old.rowid, old.title, old.summary, old.key_conclusions_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS sessions_fts_au AFTER UPDATE OF title, summary, key_conclusions_json ON sessions BEGIN
+	INSERT INTO sessions_fts(sessions_fts, rowid, title, summary, key_conclusions_json)
+	VALUES ('delete', old.rowid, old.title, old.summary, old.key_conclusions_json);
+	INSERT INTO sessions_fts(rowid, title, summary, key_conclusions_json)
+	VALUES (new.rowid, new.title, new.summary, new.key_conclusions_json);
+END;
+
 CREATE TABLE IF NOT EXISTS semantic_chunks (
 	id TEXT PRIMARY KEY,
 	session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -228,7 +254,7 @@ CREATE TABLE IF NOT EXISTS voiceprint_revocations (
 CREATE TABLE IF NOT EXISTS edit_drafts (
 	id TEXT PRIMARY KEY,
 	session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-	edit_type TEXT NOT NULL CHECK (edit_type IN ('rename_speaker', 'update_summary', 'update_title')),
+	edit_type TEXT NOT NULL CHECK (edit_type IN ('rename_speaker', 'update_summary', 'update_title', 'update_kind', 'update_tags')),
 	payload_json TEXT NOT NULL,
 	diff_preview TEXT NOT NULL DEFAULT '',
 	reason TEXT NOT NULL DEFAULT '',
@@ -359,11 +385,22 @@ func InitSchema(ctx context.Context, db *sql.DB) error {
 		}
 	}()
 
+	var hadSessionsFTS bool
+	if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions_fts')`).Scan(&hadSessionsFTS); err != nil {
+		return fmt.Errorf("check sessions_fts existence: %w", err)
+	}
+
 	if _, err := conn.ExecContext(ctx, schemaTablesSQL); err != nil {
 		return fmt.Errorf("exec schema tables: %w", err)
 	}
 
 	if err := ensureSessionsColumns(ctx, conn); err != nil {
+		return err
+	}
+	if err := ensureSessionsFTS(ctx, conn, hadSessionsFTS); err != nil {
+		return err
+	}
+	if err := ensureEditDraftsSchema(ctx, conn); err != nil {
 		return err
 	}
 	if err := ensureRawRecordingsColumns(ctx, conn); err != nil {
@@ -816,5 +853,65 @@ func migrateLegacyVoiceprintData(ctx context.Context, conn *sql.Conn) error {
 		}
 	}
 
+	return nil
+}
+
+func ensureSessionsFTS(ctx context.Context, conn *sql.Conn, hadSessionsFTS bool) error {
+	needRebuild := !hadSessionsFTS
+	if !needRebuild {
+		var sessCount, ftsCount int
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&sessCount); err != nil {
+			return fmt.Errorf("count sessions for sessions_fts check: %w", err)
+		}
+		if sessCount > 0 {
+			if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions_fts_docsize`).Scan(&ftsCount); err != nil {
+				return fmt.Errorf("count sessions_fts_docsize: %w", err)
+			}
+			needRebuild = ftsCount == 0
+		}
+	}
+	if !needRebuild {
+		return nil
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO sessions_fts(sessions_fts) VALUES('rebuild')`); err != nil {
+		return fmt.Errorf("rebuild sessions_fts: %w", err)
+	}
+	return nil
+}
+
+func ensureEditDraftsSchema(ctx context.Context, conn *sql.Conn) error {
+	var ddl string
+	if err := conn.QueryRowContext(ctx, `SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = 'edit_drafts'`).Scan(&ddl); err != nil {
+		return fmt.Errorf("inspect edit_drafts schema: %w", err)
+	}
+	if strings.Contains(ddl, "'update_kind'") && strings.Contains(ddl, "'update_tags'") {
+		return nil
+	}
+	const migrateSQL = `
+CREATE TABLE edit_drafts_migrated (
+	id TEXT PRIMARY KEY,
+	session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+	edit_type TEXT NOT NULL CHECK (edit_type IN ('rename_speaker', 'update_summary', 'update_title', 'update_kind', 'update_tags')),
+	payload_json TEXT NOT NULL,
+	diff_preview TEXT NOT NULL DEFAULT '',
+	reason TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL CHECK (status IN ('pending_review', 'approved', 'rejected')),
+	source TEXT NOT NULL DEFAULT 'external',
+	base_snapshot TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	reviewed_at TEXT
+);
+INSERT INTO edit_drafts_migrated (
+	id, session_id, edit_type, payload_json, diff_preview, reason, status, source, base_snapshot, created_at, reviewed_at
+)
+SELECT
+	id, session_id, edit_type, payload_json, diff_preview, reason, status, source, base_snapshot, created_at, reviewed_at
+FROM edit_drafts;
+DROP TABLE edit_drafts;
+ALTER TABLE edit_drafts_migrated RENAME TO edit_drafts;
+`
+	if _, err := conn.ExecContext(ctx, migrateSQL); err != nil {
+		return fmt.Errorf("migrate edit_drafts edit_type constraint: %w", err)
+	}
 	return nil
 }

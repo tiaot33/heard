@@ -323,6 +323,19 @@ func runServe(cfg config.Config) error {
 			Thresholds:           vpThresholds,
 			MaxSamplesPerSpeaker: cfg.VoiceprintMaxSamplesPerSpeaker,
 		}),
+		service.WithRuntimeStatus(func() service.PipelineRuntimeStatus {
+			caps := buildCapabilitiesSnapshot(cfg, localInferMonitor, vpActive)
+			return service.PipelineRuntimeStatus{
+				ASRConfigured:       caps.ASRConfigured,
+				ASRBackend:          caps.ASRBackend,
+				LocalInferActive:    caps.LocalInferActive,
+				LocalInferOnline:    caps.LocalInferOnline,
+				LLMConfigured:       caps.LLMConfigured,
+				CorrectionEnabled:   caps.CorrectionEnabled,
+				EmbeddingConfigured: caps.EmbeddingConfigured,
+				VoiceprintEnabled:   caps.VoiceprintEnabled,
+			}
+		}),
 	)
 	if err != nil {
 		return fmt.Errorf("init app service: %w", err)
