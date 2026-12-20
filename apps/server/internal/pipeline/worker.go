@@ -396,14 +396,6 @@ func (w *Worker) runSliceJob(ctx context.Context, job db.Job) error {
 	for _, ep := range episodes {
 		epStart := rawStart.Add(time.Duration(ep.StartMs) * time.Millisecond)
 		epEnd := rawStart.Add(time.Duration(ep.EndMs) * time.Millisecond)
-		var speechMapJSON string
-		if len(ep.SpeechMap) > 0 {
-			b, err := json.Marshal(ep.SpeechMap)
-			if err != nil {
-				return fmt.Errorf("marshal speech map: %w", err)
-			}
-			speechMapJSON = string(b)
-		}
 		var activeSpansJSON string
 		if len(ep.ActiveSpans) > 0 {
 			b, err := json.Marshal(ep.ActiveSpans)
@@ -424,7 +416,6 @@ func (w *Worker) runSliceJob(ctx context.Context, job db.Job) error {
 			DurationMs:      ep.EndMs - ep.StartMs,
 			SourceOffsetMs:  ep.StartMs,
 			SourceEndMs:     ep.EndMs,
-			SpeechMapJSON:   speechMapJSON,
 			ActiveSpansJSON: activeSpansJSON,
 		})
 	}
@@ -493,14 +484,8 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 			rightPath string
 			clipPath  string
 			tmpDir    string
-			speechMap []SpeechSpanMap
 		)
-		if strings.TrimSpace(asset.SpeechMapJSON) != "" {
-			if err := json.Unmarshal([]byte(asset.SpeechMapJSON), &speechMap); err != nil {
-				return permanentErrorf("decode speech_map_json for asset %s: %w", asset.ID, err)
-			}
-		}
-		useClipExtract := !useDualSplit && (asset.SourceEndMs > asset.SourceOffsetMs || len(speechMap) > 0)
+		useClipExtract := !useDualSplit && asset.SourceEndMs > asset.SourceOffsetMs
 
 		if useDualSplit {
 			tmpDir, err = os.MkdirTemp("", "heard-split-*")
@@ -521,7 +506,7 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 			defer os.RemoveAll(tmpDir)
 
 			clipPath = filepath.Join(tmpDir, "clip.wav")
-			if err := ExtractSpeechClipWAV(ctx, w.ffmpegBin, audioPath, clipPath, asset.SourceOffsetMs, asset.SourceEndMs, speechMap); err != nil {
+			if err := ExtractSpeechClipWAV(ctx, w.ffmpegBin, audioPath, clipPath, asset.SourceOffsetMs, asset.SourceEndMs); err != nil {
 				return err
 			}
 		}
@@ -557,8 +542,14 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 			if err != nil {
 				return fmt.Errorf("transcribe mixed audio: %w", err)
 			}
-			if len(speechMap) > 0 {
-				rawSegs = RemapClipSegmentsToEpisode(speechMap, rawSegs)
+			if useClipExtract {
+				clipMaxMs := asset.SourceEndMs - max(int64(0), asset.SourceOffsetMs)
+				for i := range rawSegs {
+					s := min(max(int64(0), rawSegs[i].StartMs), clipMaxMs)
+					e := min(max(s, rawSegs[i].EndMs), clipMaxMs)
+					rawSegs[i].StartMs = s
+					rawSegs[i].EndMs = e
+				}
 			}
 			assetSegments = NormalizeMixedSegments(job.SessionID, rawSegs, nowStr)
 		}

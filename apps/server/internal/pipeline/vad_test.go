@@ -66,11 +66,10 @@ func synthesizeMonoPatternWAV(t *testing.T, outPath string, sampleRate int, segm
 	}
 }
 
-func TestBuildEpisodesSplittingCapsNoiseDropAndTrimMapRoundTrip(t *testing.T) {
+func TestBuildEpisodesSplittingCapsAndNoiseDrop(t *testing.T) {
 	cfg := VADConfig{
 		MinGap:             3 * time.Minute,
 		MaxEpisodeDuration: 10 * time.Minute,
-		TrimSilenceGap:     20 * time.Second,
 		MinSpeechDuration:  2 * time.Second,
 		Padding:            0,
 	}
@@ -96,28 +95,8 @@ func TestBuildEpisodesSplittingCapsNoiseDropAndTrimMapRoundTrip(t *testing.T) {
 	if ep1.StartMs != 5*m || ep1.EndMs != 6*m || ep1.ActiveSpeechMs != 30*s {
 		t.Fatalf("ep1 = %+v", ep1)
 	}
-	if len(ep1.SpeechMap) != 2 {
-		t.Fatalf("ep1 SpeechMap len = %d, want 2: %+v", len(ep1.SpeechMap), ep1.SpeechMap)
-	}
-	if ep1.SpeechMap[0] != (SpeechSpanMap{OrigStartMs: 0, OrigEndMs: 10 * s, ClipStartMs: 0, ClipEndMs: 10 * s}) {
-		t.Fatalf("ep1 span 0 = %+v", ep1.SpeechMap[0])
-	}
-	if ep1.SpeechMap[1] != (SpeechSpanMap{OrigStartMs: 40 * s, OrigEndMs: 60 * s, ClipStartMs: 10 * s, ClipEndMs: 30 * s}) {
-		t.Fatalf("ep1 span 1 = %+v", ep1.SpeechMap[1])
-	}
-	if got := MapClipMsToEpisodeMs(ep1.SpeechMap, 5*s); got != 5*s {
-		t.Fatalf("map 5s = %d, want 5000", got)
-	}
-	if got := MapClipMsToEpisodeMs(ep1.SpeechMap, 15*s); got != 45*s {
-		t.Fatalf("map 15s = %d, want 45000", got)
-	}
-	msS, msE := MapClipRangeToEpisodeMs(ep1.SpeechMap, 0, 10*s)
-	if msS != 0 || msE != 10*s {
-		t.Fatalf("range [0,10s] -> [%d,%d]", msS, msE)
-	}
-	msS, msE = MapClipRangeToEpisodeMs(ep1.SpeechMap, 10*s, 20*s)
-	if msS != 40*s || msE != 50*s {
-		t.Fatalf("range [10s,20s] -> [%d,%d]", msS, msE)
+	if len(ep1.ActiveSpans) != 2 {
+		t.Fatalf("ep1 ActiveSpans len = %d, want 2: %+v", len(ep1.ActiveSpans), ep1.ActiveSpans)
 	}
 
 	if eps[1].StartMs != 15*m || eps[1].EndMs != 22*m {
@@ -141,7 +120,6 @@ func TestBuildEpisodesPaddingOrderAndMinSpeechFilter(t *testing.T) {
 	cfg := VADConfig{
 		MinGap:             3 * time.Minute,
 		MaxEpisodeDuration: 45 * time.Minute,
-		TrimSilenceGap:     20 * time.Second,
 		MinSpeechDuration:  2 * time.Second,
 		Padding:            500 * time.Millisecond,
 	}
@@ -156,8 +134,8 @@ func TestBuildEpisodesPaddingOrderAndMinSpeechFilter(t *testing.T) {
 	if len(eps) != 2 {
 		t.Fatalf("len(eps) = %d, want 2 (1.2s noise dropped, exact 3m gap splits): %+v", len(eps), eps)
 	}
-	if eps[0].ActiveSpeechMs != 20*s || len(eps[0].SpeechMap) != 2 {
-		t.Fatalf("eps[0] = %+v, want ActiveSpeechMs=20000 and 2 spans", eps[0])
+	if eps[0].ActiveSpeechMs != 20*s || len(eps[0].ActiveSpans) != 2 {
+		t.Fatalf("eps[0] = %+v, want ActiveSpeechMs=20000 and 2 active spans", eps[0])
 	}
 	if eps[0].StartMs != 5*m-500 || eps[0].EndMs != 5*m+40*s+500 {
 		t.Fatalf("eps[0] padded bounds = [%d, %d]", eps[0].StartMs, eps[0].EndMs)
@@ -166,45 +144,12 @@ func TestBuildEpisodesPaddingOrderAndMinSpeechFilter(t *testing.T) {
 		t.Fatalf("adjacent episodes overlapped after padding: ep0=%+v ep1=%+v", eps[0], eps[1])
 	}
 
-	epWithUntrimmedPause := BuildEpisodes([]SpeechSegment{
+	epWithInternalPause := BuildEpisodes([]SpeechSegment{
 		{StartMs: 10 * s, EndMs: 10500},
 		{StartMs: 25 * s, EndMs: 35 * s},
 	}, 60*s, cfg)
-	if len(epWithUntrimmedPause) != 1 || epWithUntrimmedPause[0].ActiveSpeechMs != 10500 {
-		t.Fatalf("epWithUntrimmedPause = %+v", epWithUntrimmedPause)
-	}
-}
-
-func TestRemapClipSegmentsToEpisodeAcrossTrimmedSilence(t *testing.T) {
-	spans := []SpeechSpanMap{
-		{OrigStartMs: 0, OrigEndMs: 10_000, ClipStartMs: 0, ClipEndMs: 10_000},
-		{OrigStartMs: 70_000, OrigEndMs: 80_000, ClipStartMs: 10_000, ClipEndMs: 20_000},
-	}
-
-	bridging := []provider.ASRSegment{
-		{StartMs: 8_000, EndMs: 12_000, Speaker: "spk_0", Text: "前半段讨论方案。后半段确认排期。"},
-		{StartMs: 9_500, EndMs: 10_200, Speaker: "spk_1", Text: "好"},
-	}
-
-	remapped := RemapClipSegmentsToEpisode(spans, bridging)
-	if len(remapped) != 3 {
-		t.Fatalf("len(remapped) = %d, want 3: %+v", len(remapped), remapped)
-	}
-	if remapped[0].StartMs != 8_000 || remapped[0].EndMs != 10_000 || remapped[0].Text != "前半段讨论方案。" {
-		t.Fatalf("remapped[0] = %+v", remapped[0])
-	}
-	if remapped[1].StartMs != 70_000 || remapped[1].EndMs != 72_000 || remapped[1].Text != "后半段确认排期。" {
-		t.Fatalf("remapped[1] = %+v", remapped[1])
-	}
-	if remapped[2].StartMs != 9_500 || remapped[2].EndMs != 10_000 || remapped[2].Text != "好" {
-		t.Fatalf("remapped[2] = %+v", remapped[2])
-	}
-	var totalSpoken int64
-	for _, seg := range remapped {
-		totalSpoken += seg.EndMs - seg.StartMs
-	}
-	if totalSpoken != 4_500 {
-		t.Fatalf("totalSpoken = %d ms, want 4500ms (excised 60s silence must not inflate duration)", totalSpoken)
+	if len(epWithInternalPause) != 1 || epWithInternalPause[0].ActiveSpeechMs != 10500 {
+		t.Fatalf("epWithInternalPause = %+v", epWithInternalPause)
 	}
 }
 
@@ -287,10 +232,9 @@ echo '{"segments":[{"start":0.5,"end":2.25},{"start":5.0,"end":7.5}]}'
 		}
 
 		autoDet, err := NewVADDetector(VADConfig{
-			Mode:           "auto",
-			SileroBin:      failScript,
-			MinGap:         1 * time.Second,
-			TrimSilenceGap: 1 * time.Second,
+			Mode:      "auto",
+			SileroBin: failScript,
+			MinGap:    1 * time.Second,
 		}, "ffmpeg", slog.New(slog.NewTextHandler(io.Discard, nil)))
 		if err != nil {
 			t.Fatalf("NewVADDetector auto: %v", err)
@@ -346,33 +290,26 @@ func TestFFmpegSilenceVADAndExtractSpeechClipWAV(t *testing.T) {
 	}
 
 	eps := BuildEpisodes(segs, 10000, VADConfig{
-		MinGap:             10 * time.Second,
+		MinGap:             3 * time.Second,
 		MaxEpisodeDuration: 5 * time.Minute,
-		TrimSilenceGap:     2 * time.Second,
 		MinSpeechDuration:  1 * time.Second,
 		Padding:            100 * time.Millisecond,
 	})
-	if len(eps) != 1 || len(eps[0].SpeechMap) != 2 {
-		t.Fatalf("expected 1 episode with 2-span speech map, got %+v", eps)
+	if len(eps) != 2 {
+		t.Fatalf("expected 2 episodes split across 4s silence, got %+v", eps)
 	}
 
 	clipPath := filepath.Join(tmpDir, "clip.wav")
-	if err := ExtractSpeechClipWAV(ctx, "ffmpeg", wavPath, clipPath, eps[0].StartMs, eps[0].EndMs, eps[0].SpeechMap); err != nil {
+	if err := ExtractSpeechClipWAV(ctx, "ffmpeg", wavPath, clipPath, eps[1].StartMs, eps[1].EndMs); err != nil {
 		t.Fatalf("ExtractSpeechClipWAV: %v", err)
 	}
 	probe, err := ingest.ProbeAudio(ctx, clipPath)
 	if err != nil {
 		t.Fatalf("ProbeAudio clip: %v", err)
 	}
-	if probe.DurationMs < 5000 || probe.DurationMs > 7500 {
-		t.Fatalf("extracted clip duration = %d ms, want ~6000ms (silence excised)", probe.DurationMs)
-	}
-
-	secondSpanClipMid := eps[0].SpeechMap[1].ClipStartMs + 1000
-	mapped := MapClipMsToEpisodeMs(eps[0].SpeechMap, secondSpanClipMid)
-	origOffset := eps[0].StartMs + mapped
-	if origOffset < 7500 || origOffset > 8600 {
-		t.Fatalf("remapped original offset = %d ms, want ~8000ms", origOffset)
+	expectedDur := eps[1].EndMs - eps[1].StartMs
+	if math.Abs(float64(probe.DurationMs-expectedDur)) > 150 {
+		t.Fatalf("extracted clip duration = %d ms, want ~%d ms", probe.DurationMs, expectedDur)
 	}
 
 	shortGapPath := filepath.Join(tmpDir, "short-silence.wav")
@@ -385,9 +322,8 @@ func TestFFmpegSilenceVADAndExtractSpeechClipWAV(t *testing.T) {
 		{2.0, 880},
 	})
 	dynDet, err := NewVADDetector(VADConfig{
-		Mode:           "ffmpeg",
-		MinGap:         1 * time.Second,
-		TrimSilenceGap: 1 * time.Second,
+		Mode:   "ffmpeg",
+		MinGap: 1 * time.Second,
 	}, "ffmpeg")
 	if err != nil {
 		t.Fatalf("NewVADDetector dynamic: %v", err)
@@ -395,46 +331,6 @@ func TestFFmpegSilenceVADAndExtractSpeechClipWAV(t *testing.T) {
 	dynSegs, err := dynDet.DetectSpeech(ctx, shortGapPath, 5250)
 	if err != nil || len(dynSegs) != 2 {
 		t.Fatalf("dynamic ffmpeg silencedetect = (%+v, %v), want 2 segments across 1.25s silence", dynSegs, err)
-	}
-}
-
-func TestExtractSpeechClipWAVManySpansBatchedConcat(t *testing.T) {
-	if _, err := exec.LookPath("ffmpeg"); err != nil {
-		t.Skip("ffmpeg not found in PATH")
-	}
-	ctx := t.Context()
-	tmpDir := t.TempDir()
-	wavPath := filepath.Join(tmpDir, "long-for-many-spans.wav")
-	synthesizeMonoPatternWAV(t, wavPath, 16000, []struct {
-		durSec float64
-		freqHz float64
-	}{{20.0, 440}})
-
-	const spanCount = 70
-	spans := make([]SpeechSpanMap, 0, spanCount)
-	var clipCursor int64
-	for i := range spanCount {
-		origS := int64(i) * 250
-		origE := origS + 100
-		spans = append(spans, SpeechSpanMap{
-			OrigStartMs: origS,
-			OrigEndMs:   origE,
-			ClipStartMs: clipCursor,
-			ClipEndMs:   clipCursor + 100,
-		})
-		clipCursor += 100
-	}
-
-	outPath := filepath.Join(tmpDir, "many-spans-clip.wav")
-	if err := ExtractSpeechClipWAV(ctx, "ffmpeg", wavPath, outPath, 0, 20000, spans); err != nil {
-		t.Fatalf("ExtractSpeechClipWAV(%d spans): %v", spanCount, err)
-	}
-	probe, err := ingest.ProbeAudio(ctx, outPath)
-	if err != nil {
-		t.Fatalf("ProbeAudio many-spans clip: %v", err)
-	}
-	if probe.DurationMs < 6500 || probe.DurationMs > 7500 {
-		t.Fatalf("many-spans clip duration = %d ms, want ~7000ms", probe.DurationMs)
 	}
 }
 
@@ -465,9 +361,12 @@ func (s *stubLifelogASR) Transcribe(ctx context.Context, req provider.ASRRequest
 			{StartMs: 0, EndMs: 2000, Speaker: "spk_0", Text: "提醒自己下午四点前发报价单。", Confidence: 0.96},
 		}, nil
 	case 2:
+		if probe.DurationMs < 4000 || probe.DurationMs > 5000 {
+			return nil, permanentErrorf("episode 2 continuous clip duration = %d ms, want ~4500ms", probe.DurationMs)
+		}
 		return []provider.ASRSegment{
 			{StartMs: 100, EndMs: 900, Speaker: "spk_0", Text: "刚才会议结束后我们顺路继续聊了接口设计。", Confidence: 0.95},
-			{StartMs: 1200, EndMs: 2400, Speaker: "spk_1", Text: "好的，我明天把接口文档同步给你。", Confidence: 0.94},
+			{StartMs: 3200, EndMs: 4400, Speaker: "spk_1", Text: "好的，我明天把接口文档同步给你。", Confidence: 0.94},
 		}, nil
 	default:
 		return []provider.ASRSegment{
@@ -569,7 +468,6 @@ func TestLifelogEndToEndPipelineIntegration(t *testing.T) {
 			Mode:               "ffmpeg",
 			MinGap:             3 * time.Second,
 			MaxEpisodeDuration: 20 * time.Second,
-			TrimSilenceGap:     1500 * time.Millisecond,
 			MinSpeechDuration:  1 * time.Second,
 			Padding:            0,
 		},
@@ -644,7 +542,7 @@ func TestLifelogEndToEndPipelineIntegration(t *testing.T) {
 		t.Fatalf("overflow segments = (%+v, %v)", overflowSegs, err)
 	}
 	if overflowSegs[1].StartMs != 3200 || overflowSegs[1].EndMs != 4400 {
-		t.Fatalf("expected remapped second segment [3200, 4400] across trimmed silence, got %+v", overflowSegs[1])
+		t.Fatalf("expected continuous episode second segment [3200, 4400], got %+v", overflowSegs[1])
 	}
 
 	if eps[2].kind != db.SessionKindMediaOrNoise || eps[2].status != "done" {

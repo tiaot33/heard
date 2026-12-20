@@ -188,7 +188,6 @@ func TestReverseArrivalBeanThenDesktopChunkedPartialStraddleAndDistinctMeetings(
 		offS := startMin * 60_000
 		offE := endMin * 60_000
 		dur := offE - offS
-		sm, _ := json.Marshal([]db.SpeechSpanMap{{OrigStartMs: 0, OrigEndMs: dur, ClipStartMs: 0, ClipEndMs: dur}})
 		as, _ := json.Marshal([]db.SpeechSegment{{StartMs: offS, EndMs: offE}})
 		return db.SlicedEpisodeInsert{
 			Kind:            db.SessionKindConversation,
@@ -197,7 +196,6 @@ func TestReverseArrivalBeanThenDesktopChunkedPartialStraddleAndDistinctMeetings(
 			DurationMs:      dur,
 			SourceOffsetMs:  offS,
 			SourceEndMs:     offE,
-			SpeechMapJSON:   string(sm),
 			ActiveSpansJSON: string(as),
 		}
 	}

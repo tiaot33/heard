@@ -110,7 +110,6 @@ type vadFileConfig struct {
 	SileroThreshold    *float64  `yaml:"silero_threshold"`
 	MinGap             *Duration `yaml:"min_gap"`
 	MaxEpisodeDuration *Duration `yaml:"max_episode_duration"`
-	TrimSilenceGap     *Duration `yaml:"trim_silence_gap"`
 	MinSpeechDuration  *Duration `yaml:"min_speech_duration"`
 	Padding            *Duration `yaml:"padding"`
 	FFmpegNoiseDB      *float64  `yaml:"ffmpeg_noise_db"`
@@ -238,7 +237,6 @@ func (f *fileConfig) apply(cfg *Config) {
 		applyValue(&cfg.VADSileroThreshold, v.SileroThreshold)
 		applyDuration(&cfg.VADMinGap, v.MinGap)
 		applyDuration(&cfg.VADMaxEpisodeDuration, v.MaxEpisodeDuration)
-		applyDuration(&cfg.VADTrimSilenceGap, v.TrimSilenceGap)
 		applyDuration(&cfg.VADMinSpeechDuration, v.MinSpeechDuration)
 		applyDuration(&cfg.VADPadding, v.Padding)
 		applyValue(&cfg.VADFFmpegNoiseDB, v.FFmpegNoiseDB)

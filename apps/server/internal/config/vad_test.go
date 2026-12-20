@@ -20,7 +20,6 @@ func TestVADAndShortEpisodeDefaultsPrecedenceAndValidation(t *testing.T) {
 		cfg.VADSileroThreshold != 0.5 ||
 		cfg.VADMinGap != 3*time.Minute ||
 		cfg.VADMaxEpisodeDuration != 45*time.Minute ||
-		cfg.VADTrimSilenceGap != 20*time.Second ||
 		cfg.VADMinSpeechDuration != 2*time.Second ||
 		cfg.VADPadding != 500*time.Millisecond ||
 		cfg.VADFFmpegNoiseDB != -35 ||
@@ -43,7 +42,6 @@ vad:
   silero_threshold: 0.65
   min_gap: "4m"
   max_episode_duration: "50m"
-  trim_silence_gap: "15s"
   min_speech_duration: "3s"
   padding: "400ms"
   ffmpeg_noise_db: -40
@@ -57,7 +55,6 @@ vad:
 	}
 	cfg2, err := LoadLookup([]string{
 		"--vad-mode", "silero",
-		"--vad-trim-silence-gap", "0s",
 		"--vad-silero-threshold", "0.7",
 	}, mapLookup(env))
 	if err != nil {
@@ -66,7 +63,7 @@ vad:
 	if cfg2.ConfigFile != filepath.Clean(yamlPath) {
 		t.Fatalf("ConfigFile = %q", cfg2.ConfigFile)
 	}
-	if cfg2.VADMode != "silero" || cfg2.VADTrimSilenceGap != 0 || cfg2.VADSileroThreshold != 0.7 {
+	if cfg2.VADMode != "silero" || cfg2.VADSileroThreshold != 0.7 {
 		t.Fatalf("flag overrides failed: %+v", cfg2)
 	}
 	if cfg2.VADMinGap != 5*time.Minute || cfg2.VADFFmpegNoiseDB != -32.5 || cfg2.ShortEpisodeMaxDuration != 0 {
@@ -101,7 +98,6 @@ vad:
 		{"min_duration_zero", map[string]string{"HEARD_VAD_MIN_DURATION": "0s"}, "HEARD_VAD_MIN_DURATION"},
 		{"min_gap_zero", map[string]string{"HEARD_VAD_MIN_GAP": "0s"}, "HEARD_VAD_MIN_GAP"},
 		{"max_ep_zero", map[string]string{"HEARD_VAD_MAX_EPISODE_DURATION": "0s"}, "HEARD_VAD_MAX_EPISODE_DURATION"},
-		{"trim_gap_negative", map[string]string{"HEARD_VAD_TRIM_SILENCE_GAP": "-1s"}, "HEARD_VAD_TRIM_SILENCE_GAP"},
 		{"min_speech_negative", map[string]string{"HEARD_VAD_MIN_SPEECH_DURATION": "-1s"}, "HEARD_VAD_MIN_SPEECH_DURATION"},
 		{"padding_negative", map[string]string{"HEARD_VAD_PADDING": "-1ms"}, "HEARD_VAD_PADDING"},
 		{"noise_db_too_low", map[string]string{"HEARD_VAD_FFMPEG_NOISE_DB": "-91"}, "HEARD_VAD_FFMPEG_NOISE_DB"},

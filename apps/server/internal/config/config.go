@@ -32,7 +32,6 @@ const (
 	DefaultVADSileroThreshold        = 0.5
 	DefaultVADMinGap                 = 3 * time.Minute
 	DefaultVADMaxEpisodeDuration     = 45 * time.Minute
-	DefaultVADTrimSilenceGap         = 20 * time.Second
 	DefaultVADMinSpeechDuration      = 2 * time.Second
 	DefaultVADPadding                = 500 * time.Millisecond
 	DefaultVADFFmpegNoiseDB          = -35.0
@@ -93,7 +92,6 @@ type Config struct {
 	VADSileroThreshold    float64
 	VADMinGap             time.Duration
 	VADMaxEpisodeDuration time.Duration
-	VADTrimSilenceGap     time.Duration
 	VADMinSpeechDuration  time.Duration
 	VADPadding            time.Duration
 	VADFFmpegNoiseDB      float64
@@ -301,9 +299,6 @@ func (c Config) Validate() error {
 	}
 	if c.VADMaxEpisodeDuration <= 0 {
 		errs = append(errs, errors.New("HEARD_VAD_MAX_EPISODE_DURATION must be positive"))
-	}
-	if c.VADTrimSilenceGap < 0 {
-		errs = append(errs, errors.New("HEARD_VAD_TRIM_SILENCE_GAP must be >= 0"))
 	}
 	if c.VADMinSpeechDuration < 0 {
 		errs = append(errs, errors.New("HEARD_VAD_MIN_SPEECH_DURATION must be >= 0"))
@@ -516,7 +511,6 @@ func defaultConfig() Config {
 		VADSileroThreshold:        DefaultVADSileroThreshold,
 		VADMinGap:                 DefaultVADMinGap,
 		VADMaxEpisodeDuration:     DefaultVADMaxEpisodeDuration,
-		VADTrimSilenceGap:         DefaultVADTrimSilenceGap,
 		VADMinSpeechDuration:      DefaultVADMinSpeechDuration,
 		VADPadding:                DefaultVADPadding,
 		VADFFmpegNoiseDB:          DefaultVADFFmpegNoiseDB,
@@ -772,9 +766,6 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 	if err := applyEnvDuration("HEARD_VAD_MAX_EPISODE_DURATION", &cfg.VADMaxEpisodeDuration); err != nil {
 		return err
 	}
-	if err := applyEnvDuration("HEARD_VAD_TRIM_SILENCE_GAP", &cfg.VADTrimSilenceGap); err != nil {
-		return err
-	}
 	if err := applyEnvDuration("HEARD_VAD_MIN_SPEECH_DURATION", &cfg.VADMinSpeechDuration); err != nil {
 		return err
 	}
@@ -920,8 +911,6 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, visited map[string]bool) {
 			cfg.VADMinGap = flagCfg.VADMinGap
 		case "vad-max-episode-duration":
 			cfg.VADMaxEpisodeDuration = flagCfg.VADMaxEpisodeDuration
-		case "vad-trim-silence-gap":
-			cfg.VADTrimSilenceGap = flagCfg.VADTrimSilenceGap
 		case "vad-min-speech-duration":
 			cfg.VADMinSpeechDuration = flagCfg.VADMinSpeechDuration
 		case "vad-padding":
@@ -1089,7 +1078,6 @@ func bindFlags(fs *flag.FlagSet, cfg *Config, configPath *string) {
 	fs.Float64Var(&cfg.VADSileroThreshold, "vad-silero-threshold", cfg.VADSileroThreshold, "Silero VAD speech probability threshold (0..1)")
 	fs.DurationVar(&cfg.VADMinGap, "vad-min-gap", cfg.VADMinGap, "Minimum silence gap to split continuous audio into distinct episodes")
 	fs.DurationVar(&cfg.VADMaxEpisodeDuration, "vad-max-episode-duration", cfg.VADMaxEpisodeDuration, "Maximum duration of a single sliced episode")
-	fs.DurationVar(&cfg.VADTrimSilenceGap, "vad-trim-silence-gap", cfg.VADTrimSilenceGap, "Excise intra-episode silence gaps at least this long before ASR (0 disables)")
 	fs.DurationVar(&cfg.VADMinSpeechDuration, "vad-min-speech-duration", cfg.VADMinSpeechDuration, "Minimum active speech duration required to keep an episode")
 	fs.DurationVar(&cfg.VADPadding, "vad-padding", cfg.VADPadding, "Padding added around detected speech segments")
 	fs.Float64Var(&cfg.VADFFmpegNoiseDB, "vad-ffmpeg-noise-db", cfg.VADFFmpegNoiseDB, "FFmpeg silencedetect noise floor in dB (-90..-5)")

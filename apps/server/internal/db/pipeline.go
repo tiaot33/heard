@@ -49,7 +49,6 @@ type AudioAsset struct {
 	MetaJSON         string
 	SourceOffsetMs   int64
 	SourceEndMs      int64
-	SpeechMapJSON    string
 	ActiveSpansJSON  string
 	RawRecordingID   string
 	CreatedAt        string
@@ -114,7 +113,6 @@ type SlicedEpisodeInsert struct {
 	DurationMs      int64
 	SourceOffsetMs  int64
 	SourceEndMs     int64
-	SpeechMapJSON   string
 	ActiveSpansJSON string
 }
 
@@ -855,14 +853,14 @@ func (s *Store) GetAudioAsset(ctx context.Context, assetID string) (AudioAsset, 
 		SELECT id, session_id, session_client_id, chunk_index, is_final_chunk, role, asr_done, correction_done,
 		       source_type, source_app, device_name, channel_layout, sample_rate_hz, codec,
 		       started_at, ended_at, duration_ms, sha256, byte_size, storage_path,
-		       original_filename, meta_json, source_offset_ms, source_end_ms, speech_map_json, active_spans_json, raw_recording_id, created_at
+		       original_filename, meta_json, source_offset_ms, source_end_ms, active_spans_json, raw_recording_id, created_at
 		FROM audio_assets
 		WHERE id = ?
 	`, assetID).Scan(
 		&a.ID, &a.SessionID, &clientID, &a.ChunkIndex, &isFinalInt, &a.Role, &asrDoneInt, &correctionDoneInt,
 		&a.SourceType, &a.SourceApp, &a.DeviceName, &a.ChannelLayout, &a.SampleRateHz, &a.Codec,
 		&a.StartedAt, &a.EndedAt, &a.DurationMs, &a.SHA256, &a.ByteSize, &a.StoragePath,
-		&a.OriginalFilename, &a.MetaJSON, &a.SourceOffsetMs, &a.SourceEndMs, &a.SpeechMapJSON, &a.ActiveSpansJSON, &a.RawRecordingID, &a.CreatedAt,
+		&a.OriginalFilename, &a.MetaJSON, &a.SourceOffsetMs, &a.SourceEndMs, &a.ActiveSpansJSON, &a.RawRecordingID, &a.CreatedAt,
 	)
 	if err != nil {
 		return AudioAsset{}, err
@@ -881,7 +879,7 @@ func (s *Store) ListSessionAudioAssets(ctx context.Context, sessionID string) ([
 		SELECT id, session_id, session_client_id, chunk_index, is_final_chunk, role, asr_done, correction_done,
 		       source_type, source_app, device_name, channel_layout, sample_rate_hz, codec,
 		       started_at, ended_at, duration_ms, sha256, byte_size, storage_path,
-		       original_filename, meta_json, source_offset_ms, source_end_ms, speech_map_json, active_spans_json, raw_recording_id, created_at
+		       original_filename, meta_json, source_offset_ms, source_end_ms, active_spans_json, raw_recording_id, created_at
 		FROM audio_assets
 		WHERE session_id = ?
 		ORDER BY CASE WHEN role = 'primary' THEN 0 ELSE 1 END, chunk_index ASC, unixepoch(started_at, 'subsec') ASC, created_at ASC, id ASC
@@ -904,7 +902,7 @@ func (s *Store) ListSessionAudioAssets(ctx context.Context, sessionID string) ([
 			&a.ID, &a.SessionID, &clientID, &a.ChunkIndex, &isFinalInt, &a.Role, &asrDoneInt, &correctionDoneInt,
 			&a.SourceType, &a.SourceApp, &a.DeviceName, &a.ChannelLayout, &a.SampleRateHz, &a.Codec,
 			&a.StartedAt, &a.EndedAt, &a.DurationMs, &a.SHA256, &a.ByteSize, &a.StoragePath,
-			&a.OriginalFilename, &a.MetaJSON, &a.SourceOffsetMs, &a.SourceEndMs, &a.SpeechMapJSON, &a.ActiveSpansJSON, &a.RawRecordingID, &a.CreatedAt,
+			&a.OriginalFilename, &a.MetaJSON, &a.SourceOffsetMs, &a.SourceEndMs, &a.ActiveSpansJSON, &a.RawRecordingID, &a.CreatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan session audio asset: %w", err)
 		}
@@ -1083,14 +1081,14 @@ func (s *Store) CompleteSliceJob(ctx context.Context, p SliceCompletion) error {
 					source_type, source_app, device_name, channel_layout, sample_rate_hz, codec,
 					started_at, ended_at, duration_ms, sha256, byte_size, storage_path,
 					original_filename, meta_json, external_source, external_id,
-					source_offset_ms, source_end_ms, speech_map_json, active_spans_json, raw_recording_id, created_at
-				) VALUES (?, ?, 0, 1, 'primary', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					source_offset_ms, source_end_ms, active_spans_json, raw_recording_id, created_at
+				) VALUES (?, ?, 0, 1, 'primary', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`,
 				assetID, sessionID,
 				raw.SourceType, raw.SourceApp, raw.DeviceName, raw.ChannelLayout, raw.SampleRateHz, raw.Codec,
 				ep.StartedAt, ep.EndedAt, ep.DurationMs, derivedSHA, raw.ByteSize, raw.StoragePath,
 				raw.OriginalFilename, raw.MetaJSON, raw.ExternalSource, raw.ExternalID,
-				ep.SourceOffsetMs, ep.SourceEndMs, ep.SpeechMapJSON, ep.ActiveSpansJSON, raw.ID, nowStr,
+				ep.SourceOffsetMs, ep.SourceEndMs, ep.ActiveSpansJSON, raw.ID, nowStr,
 			); err != nil {
 				return fmt.Errorf("insert sliced episode audio asset: %w", err)
 			}
