@@ -101,6 +101,9 @@ CREATE TABLE IF NOT EXISTS audio_assets (
 	active_spans_json TEXT NOT NULL DEFAULT '',
 	raw_recording_id TEXT NOT NULL DEFAULT '',
 	audio_pruned INTEGER NOT NULL DEFAULT 0,
+	echo_detected INTEGER NOT NULL DEFAULT 0,
+	echo_segments_removed INTEGER NOT NULL DEFAULT 0,
+	echo_bleed_ratio REAL NOT NULL DEFAULT 0,
 	created_at TEXT NOT NULL
 );
 
@@ -615,6 +618,18 @@ func ensureAudioAssetsColumns(ctx context.Context, conn *sql.Conn) error {
 		{
 			name: "audio_pruned",
 			ddl:  `ALTER TABLE audio_assets ADD COLUMN audio_pruned INTEGER NOT NULL DEFAULT 0`,
+		},
+		{
+			name: "echo_detected",
+			ddl:  `ALTER TABLE audio_assets ADD COLUMN echo_detected INTEGER NOT NULL DEFAULT 0`,
+		},
+		{
+			name: "echo_segments_removed",
+			ddl:  `ALTER TABLE audio_assets ADD COLUMN echo_segments_removed INTEGER NOT NULL DEFAULT 0`,
+		},
+		{
+			name: "echo_bleed_ratio",
+			ddl:  `ALTER TABLE audio_assets ADD COLUMN echo_bleed_ratio REAL NOT NULL DEFAULT 0`,
 		},
 	})
 }

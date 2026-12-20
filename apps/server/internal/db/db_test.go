@@ -940,3 +940,145 @@ func TestPerfBackupToConcurrentReadersP95LatencyAndIntegrity(t *testing.T) {
 		t.Fatalf("backup integrity check failed: %v", err)
 	}
 }
+
+func TestStoreBackupToStagesInPrivate0700DirEvenIn0755Parent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits are not enforced on Windows")
+	}
+	ctx := t.Context()
+	dir := t.TempDir()
+	store, err := Open(ctx, filepath.Join(dir, "heard.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	now := FormatTimestamp(time.Now().UTC())
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, started_at, ended_at, status, created_at, updated_at)
+		VALUES ('s-priv', '私密会议', 'desktop_macos', ?, ?, 'done', ?, ?)
+	`, now, now, now, now); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	parentDir := filepath.Join(dir, "shared-0755-backups")
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		t.Fatalf("mkdir parent: %v", err)
+	}
+	if err := os.Chmod(parentDir, 0o755); err != nil {
+		t.Fatalf("chmod parent 0755: %v", err)
+	}
+
+	destPath := filepath.Join(parentDir, "heard-backup-20261220T120000.000Z.db")
+	stopScan := make(chan struct{})
+	var leakedPerm atomic.Uint32
+	var scanWg sync.WaitGroup
+	scanWg.Go(func() {
+		for {
+			select {
+			case <-stopScan:
+				return
+			default:
+			}
+			entries, err := os.ReadDir(parentDir)
+			if err != nil {
+				continue
+			}
+			for _, e := range entries {
+				info, err := os.Lstat(filepath.Join(parentDir, e.Name()))
+				if err != nil {
+					continue
+				}
+				if perm := uint32(info.Mode().Perm()); perm&0o077 != 0 {
+					leakedPerm.Store(perm)
+				}
+			}
+		}
+	})
+
+	backupErr := store.BackupTo(ctx, destPath)
+	close(stopScan)
+	scanWg.Wait()
+
+	if backupErr != nil {
+		t.Fatalf("BackupTo: %v", backupErr)
+	}
+	if got := leakedPerm.Load(); got != 0 {
+		t.Fatalf("observed world/group-accessible entry in parent backup dir during VACUUM INTO: %04o", got)
+	}
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		t.Fatalf("readdir parent: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != filepath.Base(destPath) {
+		t.Fatalf("expected only final backup file left in parentDir, got %d entries", len(entries))
+	}
+	info, err := os.Stat(destPath)
+	if err != nil {
+		t.Fatalf("stat final backup: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("final backup mode = %04o, want 0600", info.Mode().Perm())
+	}
+}
+
+func TestSaveAssetEchoMetricsIsOrderIndependentAndIdempotent(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "echo-rollup.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	ts := FormatTimestamp(now)
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, started_at, ended_at, status, created_at, updated_at)
+		VALUES ('s-multi', '多片会话', 'desktop_macos', ?, ?, 'processing', ?, ?)
+	`, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO audio_assets (id, session_id, chunk_index, role, source_type, channel_layout, started_at, ended_at, sha256, byte_size, storage_path, meta_json, created_at)
+		VALUES
+			('a-chunk0', 's-multi', 0, 'primary', 'desktop_macos', 'dual_me_remote', ?, ?, 'sha-c0', 100, '', '{}', ?),
+			('a-chunk1', 's-multi', 1, 'primary', 'desktop_macos', 'dual_me_remote', ?, ?, 'sha-c1', 100, '', '{}', ?)
+	`, ts, ts, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed assets: %v", err)
+	}
+
+	// Chunk 1 finishes first with severe echo.
+	if err := store.SaveAssetEchoMetrics(ctx, "s-multi", "a-chunk1", AssetEchoMetrics{
+		EchoDetected:        true,
+		EchoSegmentsRemoved: 3,
+		EchoBleedRatio:      0.75,
+	}, now); err != nil {
+		t.Fatalf("SaveAssetEchoMetrics chunk1: %v", err)
+	}
+
+	// Chunk 0 finishes second with zero echo: MUST NOT overwrite chunk 1's echo metrics!
+	if err := store.SaveAssetEchoMetrics(ctx, "s-multi", "a-chunk0", AssetEchoMetrics{
+		EchoDetected:        false,
+		EchoSegmentsRemoved: 0,
+		EchoBleedRatio:      0,
+	}, now.Add(time.Second)); err != nil {
+		t.Fatalf("SaveAssetEchoMetrics chunk0: %v", err)
+	}
+
+	// Retrying chunk 1 with the same metrics MUST be idempotent (no double-counting).
+	if err := store.SaveAssetEchoMetrics(ctx, "s-multi", "a-chunk1", AssetEchoMetrics{
+		EchoDetected:        true,
+		EchoSegmentsRemoved: 3,
+		EchoBleedRatio:      0.75,
+	}, now.Add(2*time.Second)); err != nil {
+		t.Fatalf("retry SaveAssetEchoMetrics chunk1: %v", err)
+	}
+
+	flags, err := store.GetSessionQualityFlags(ctx, "s-multi")
+	if err != nil {
+		t.Fatalf("GetSessionQualityFlags: %v", err)
+	}
+	if !flags.EchoDetected || flags.EchoSegmentsRemoved != 3 || flags.EchoBleedRatio != 0.75 {
+		t.Fatalf("unexpected rolled-up session echo flags: %+v", flags)
+	}
+}

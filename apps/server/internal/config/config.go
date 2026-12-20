@@ -1013,11 +1013,12 @@ func (c Config) Validate() error {
 		}
 	}
 
-	if c.StoragePruneNoiseAfterDays < 0 {
-		errs = append(errs, errors.New("HEARD_STORAGE_PRUNE_NOISE_AFTER_DAYS must be >= 0"))
+	const maxStorageRetentionDays = 36500
+	if c.StoragePruneNoiseAfterDays < 0 || c.StoragePruneNoiseAfterDays > maxStorageRetentionDays {
+		errs = append(errs, fmt.Errorf("HEARD_STORAGE_PRUNE_NOISE_AFTER_DAYS must be between 0 and %d", maxStorageRetentionDays))
 	}
-	if c.StoragePruneDuplicatesAfterDays < 0 {
-		errs = append(errs, errors.New("HEARD_STORAGE_PRUNE_DUPLICATES_AFTER_DAYS must be >= 0"))
+	if c.StoragePruneDuplicatesAfterDays < 0 || c.StoragePruneDuplicatesAfterDays > maxStorageRetentionDays {
+		errs = append(errs, fmt.Errorf("HEARD_STORAGE_PRUNE_DUPLICATES_AFTER_DAYS must be between 0 and %d", maxStorageRetentionDays))
 	}
 	if c.StorageBackupIntervalHours < 0 {
 		errs = append(errs, errors.New("HEARD_STORAGE_BACKUP_INTERVAL_HOURS must be >= 0"))

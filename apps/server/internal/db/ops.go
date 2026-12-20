@@ -1137,17 +1137,68 @@ func (s *Store) ListActiveArchiveAssets(ctx context.Context) ([]ActiveArchiveAss
 	return out, prunedSessions, nil
 }
 
+type ActiveRawArchiveRow struct {
+	RawRecordingID string
+	StoragePath    string
+	ByteSize       int64
+	Status         string
+}
+
+func (s *Store) ListActiveRawRecordingArchives(ctx context.Context) ([]ActiveRawArchiveRow, error) {
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT id, storage_path, byte_size, status
+		FROM raw_recordings
+		WHERE audio_pruned = 0
+		  AND storage_path != ''
+		ORDER BY storage_path ASC, id ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("list active raw recording archives: %w", err)
+	}
+	defer rows.Close()
+
+	var out []ActiveRawArchiveRow
+	for rows.Next() {
+		var row ActiveRawArchiveRow
+		if err := rows.Scan(&row.RawRecordingID, &row.StoragePath, &row.ByteSize, &row.Status); err != nil {
+			return nil, fmt.Errorf("scan active raw recording archive: %w", err)
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate active raw recording archives: %w", err)
+	}
+	return out, nil
+}
+
 type PruneDBResult struct {
 	SessionsPruned int
+	FilesDeleted   int
+	BytesFreed     int64
+	FilesSkipped   int
 	ExclusivePaths []string
 }
 
 // MarkSessionsAudioPruned marks eligible done sessions (and their audio assets)
-// in the requested prunable categories as audio_pruned = 1 while retaining all
-// session metadata, summaries, transcripts, and semantic chunks. It returns the
-// distinct storage_path values that are no longer referenced by any unpruned
-// audio_assets or active raw_recordings and are safe to unlink from disk.
+// in the requested prunable categories as audio_pruned = 1 without performing
+// disk unlinks itself. Callers that need crash/retry-safe physical file removal
+// should use PruneSessionsAudioWithUnlink so files are unlinked before committing
+// audio_pruned = 1.
 func (s *Store) MarkSessionsAudioPruned(ctx context.Context, categories []string, cutoff *time.Time, now time.Time) (PruneDBResult, error) {
+	return s.PruneSessionsAudioWithUnlink(ctx, categories, cutoff, now, nil)
+}
+
+// PruneSessionsAudioWithUnlink unlinks exclusively referenced archive files while
+// holding SQLite's immediate write lock and ONLY commits audio_pruned = 1 for
+// sessions/assets whose exclusive files were actually deleted (or already absent),
+// so permission or I/O errors never hide undeleted files from storage stats or retries.
+func (s *Store) PruneSessionsAudioWithUnlink(
+	ctx context.Context,
+	categories []string,
+	cutoff *time.Time,
+	now time.Time,
+	unlinkFn func(storagePath string) (deleted bool, bytesFreed int64, err error),
+) (PruneDBResult, error) {
 	if len(categories) == 0 {
 		return PruneDBResult{}, &ValidationError{Msg: "at least one prunable category is required"}
 	}
@@ -1224,8 +1275,11 @@ func (s *Store) MarkSessionsAudioPruned(ctx context.Context, categories []string
 			return nil
 		}
 
-		candidatePaths := make(map[string]struct{})
+		candidateSet := make(map[string]bool, len(sessionIDs))
+		sessionPaths := make(map[string][]string, len(sessionIDs))
+		candidatePathSet := make(map[string]struct{})
 		for _, sid := range sessionIDs {
+			candidateSet[sid] = true
 			pRows, err := tx.QueryContext(ctx, `
 				SELECT DISTINCT storage_path
 				FROM audio_assets
@@ -1240,7 +1294,8 @@ func (s *Store) MarkSessionsAudioPruned(ctx context.Context, categories []string
 					_ = pRows.Close()
 					return fmt.Errorf("scan pruned storage path: %w", err)
 				}
-				candidatePaths[p] = struct{}{}
+				sessionPaths[sid] = append(sessionPaths[sid], p)
+				candidatePathSet[p] = struct{}{}
 			}
 			if err := pRows.Err(); err != nil {
 				_ = pRows.Close()
@@ -1249,33 +1304,121 @@ func (s *Store) MarkSessionsAudioPruned(ctx context.Context, categories []string
 			if err := pRows.Close(); err != nil {
 				return fmt.Errorf("close pruned storage paths: %w", err)
 			}
+		}
 
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE audio_assets SET audio_pruned = 1 WHERE session_id = ?
-			`, sid); err != nil {
-				return fmt.Errorf("mark audio_assets pruned for session %s: %w", sid, err)
+		sortedPaths := make([]string, 0, len(candidatePathSet))
+		for p := range candidatePathSet {
+			sortedPaths = append(sortedPaths, p)
+		}
+		slices.Sort(sortedPaths)
+
+		pathCanPrune := make(map[string]bool, len(sortedPaths))
+		pathUnlinked := make(map[string]bool, len(sortedPaths))
+
+		for _, storagePath := range sortedPaths {
+			refRows, err := tx.QueryContext(ctx, `
+				SELECT DISTINCT session_id
+				FROM audio_assets
+				WHERE storage_path = ? AND audio_pruned = 0
+			`, storagePath)
+			if err != nil {
+				return fmt.Errorf("query active session refs for %q: %w", storagePath, err)
 			}
+			hasExternalRef := false
+			for refRows.Next() {
+				var refSID string
+				if err := refRows.Scan(&refSID); err != nil {
+					_ = refRows.Close()
+					return fmt.Errorf("scan active session ref for %q: %w", storagePath, err)
+				}
+				if !candidateSet[refSID] {
+					hasExternalRef = true
+				}
+			}
+			if err := refRows.Err(); err != nil {
+				_ = refRows.Close()
+				return fmt.Errorf("iterate active session refs for %q: %w", storagePath, err)
+			}
+			if err := refRows.Close(); err != nil {
+				return fmt.Errorf("close active session refs for %q: %w", storagePath, err)
+			}
+
+			if !hasExternalRef {
+				var activeRaw int
+				if err := tx.QueryRowContext(ctx, `
+					SELECT COUNT(*) FROM raw_recordings
+					WHERE storage_path = ? AND status IN ('queued', 'processing')
+				`, storagePath).Scan(&activeRaw); err != nil {
+					return fmt.Errorf("check active raw_recordings for %q: %w", storagePath, err)
+				}
+				if activeRaw > 0 {
+					hasExternalRef = true
+				}
+			}
+
+			if hasExternalRef {
+				// File is still needed by another unpruned session or active raw recording.
+				// Mark only the candidate sessions/assets pruned without unlinking the shared file.
+				pathCanPrune[storagePath] = true
+				continue
+			}
+
+			if unlinkFn != nil {
+				deleted, freed, rmErr := unlinkFn(storagePath)
+				if rmErr != nil {
+					// Leave audio_pruned = 0 so the undeleted file remains visible in stats and retryable.
+					out.FilesSkipped++
+					pathCanPrune[storagePath] = false
+					continue
+				}
+				if deleted {
+					out.FilesDeleted++
+					out.BytesFreed += freed
+				}
+			}
+
+			out.ExclusivePaths = append(out.ExclusivePaths, storagePath)
+			pathCanPrune[storagePath] = true
+			pathUnlinked[storagePath] = true
+		}
+
+		for _, sid := range sessionIDs {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE audio_assets SET audio_pruned = 1
+				WHERE session_id = ? AND audio_pruned = 0 AND storage_path = ''
+			`, sid); err != nil {
+				return fmt.Errorf("mark empty-path audio_assets pruned for session %s: %w", sid, err)
+			}
+
+			allPathsPruned := true
+			for _, p := range sessionPaths[sid] {
+				if !pathCanPrune[p] {
+					allPathsPruned = false
+					continue
+				}
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE audio_assets SET audio_pruned = 1
+					WHERE session_id = ? AND storage_path = ?
+				`, sid, p); err != nil {
+					return fmt.Errorf("mark audio_assets pruned for session %s path %q: %w", sid, p, err)
+				}
+			}
+			if !allPathsPruned {
+				continue
+			}
+
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE sessions SET audio_pruned = 1, updated_at = ? WHERE id = ?
 			`, nowStr, sid); err != nil {
 				return fmt.Errorf("mark session %s audio_pruned: %w", sid, err)
 			}
+			out.SessionsPruned++
 		}
 
-		for storagePath := range candidatePaths {
-			var activeRefs int
-			if err := tx.QueryRowContext(ctx, `
-				SELECT (SELECT COUNT(*) FROM audio_assets WHERE storage_path = ? AND audio_pruned = 0)
-				     + (SELECT COUNT(*) FROM raw_recordings WHERE storage_path = ? AND status IN ('queued', 'processing'))
-			`, storagePath, storagePath).Scan(&activeRefs); err != nil {
-				return fmt.Errorf("check active refs for pruned path %q: %w", storagePath, err)
-			}
-			if activeRefs > 0 {
+		for _, storagePath := range sortedPaths {
+			if !pathUnlinked[storagePath] {
 				continue
 			}
-
-			out.ExclusivePaths = append(out.ExclusivePaths, storagePath)
-
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE raw_recordings SET audio_pruned = 1, updated_at = ?
 				WHERE storage_path = ? AND status NOT IN ('queued', 'processing')
@@ -1287,15 +1430,14 @@ func (s *Store) MarkSessionsAudioPruned(ctx context.Context, categories []string
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE pull_sync_items
 				SET status = ?
-				WHERE session_id IN (SELECT session_id FROM audio_assets WHERE storage_path = ?)
-				   OR asset_id IN (SELECT id FROM audio_assets WHERE storage_path = ?)
-				   OR raw_recording_id IN (SELECT id FROM raw_recordings WHERE storage_path = ?)
+				WHERE session_id IN (SELECT session_id FROM audio_assets WHERE storage_path = ? AND audio_pruned = 1)
+				   OR asset_id IN (SELECT id FROM audio_assets WHERE storage_path = ? AND audio_pruned = 1)
+				   OR raw_recording_id IN (SELECT id FROM raw_recordings WHERE storage_path = ? AND audio_pruned = 1)
 			`, PullSyncItemStatusDeleted, storagePath, storagePath, storagePath); err != nil {
 				return fmt.Errorf("mark pull_sync_items deleted for pruned path %q: %w", storagePath, err)
 			}
 		}
 
-		out.SessionsPruned = len(sessionIDs)
 		return nil
 	})
 	if err != nil {

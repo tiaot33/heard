@@ -655,6 +655,12 @@ storage:
 	if _, err := LoadLookup([]string{"--storage-prune-noise-after-days=-1"}, mapLookup(nil)); err == nil {
 		t.Fatal("expected negative prune_noise_after_days to fail validation")
 	}
+	if _, err := LoadLookup([]string{"--storage-prune-noise-after-days=106752"}, mapLookup(nil)); err == nil {
+		t.Fatal("expected overflowing prune_noise_after_days=106752 to fail validation")
+	}
+	if _, err := LoadLookup([]string{"--storage-prune-duplicates-after-days=106752"}, mapLookup(nil)); err == nil {
+		t.Fatal("expected overflowing prune_duplicates_after_days=106752 to fail validation")
+	}
 	if _, err := LoadLookup([]string{"--storage-backup-keep-count=-1"}, mapLookup(nil)); err == nil {
 		t.Fatal("expected negative backup_keep_count to fail validation")
 	}

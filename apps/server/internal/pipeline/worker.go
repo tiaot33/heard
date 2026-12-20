@@ -632,11 +632,7 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 		rightDone := useDualSplit && db.HasASRTrackDone(asset.ASRTracksDone, ChannelRight)
 
 		if useDualSplit && leftDone && rightDone {
-			snap, err = w.store.FinalizeAssetTracksDone(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, w.now())
-			if err != nil {
-				return err
-			}
-			snap, err = w.applyDualTrackEchoDedupOnSnapshot(ctx, job, asset, snap)
+			snap, err = w.finalizeCheckpointedDualTrack(ctx, job, asset)
 			if err != nil {
 				return err
 			}
@@ -1619,50 +1615,44 @@ func formatTrackDBSegmentsWithEchoDedup(sessionID, assetID string, chunkIndex in
 	return segs, echoRes
 }
 
-func (w *Worker) persistDualTrackEchoMetrics(ctx context.Context, job db.Job, sessionID string, asset db.AudioAsset, echoAnalysis dedup.EchoAnalysis) error {
+func (w *Worker) commitDualTrackTranscriptWithEcho(
+	ctx context.Context,
+	job db.Job,
+	asset db.AudioAsset,
+	segments []db.TranscriptSegment,
+	echoAnalysis dedup.EchoAnalysis,
+) (db.SessionTranscriptSnapshot, error) {
 	if echoAnalysis.EchoSegmentsRemoved > 0 {
 		w.logger.Info("removed dual-track speakerphone echo segments",
 			"job_id", job.ID,
-			"session_id", sessionID,
+			"session_id", job.SessionID,
 			"asset_id", asset.ID,
 			"echo_segments_removed", echoAnalysis.EchoSegmentsRemoved,
 			"echo_bleed_ratio", echoAnalysis.EchoBleedRatio,
 			"echo_detected", echoAnalysis.EchoDetected,
 		)
 	}
-	if echoErr := w.store.SaveSessionEchoMetrics(
-		ctx,
-		sessionID,
-		echoAnalysis.EchoDetected,
-		echoAnalysis.EchoSegmentsRemoved,
-		echoAnalysis.EchoBleedRatio,
-		asset.ChunkIndex > 0,
-		w.now(),
-	); echoErr != nil {
-		return fmt.Errorf("save session echo metrics: %w", echoErr)
+	metrics := &db.AssetEchoMetrics{
+		EchoDetected:        echoAnalysis.EchoDetected,
+		EchoSegmentsRemoved: echoAnalysis.EchoSegmentsRemoved,
+		EchoBleedRatio:      echoAnalysis.EchoBleedRatio,
 	}
-	return nil
+	return w.store.SaveAssetTranscriptWithEcho(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, segments, metrics, w.now())
 }
 
-func (w *Worker) applyDualTrackEchoDedupOnSnapshot(ctx context.Context, job db.Job, asset db.AudioAsset, snap db.SessionTranscriptSnapshot) (db.SessionTranscriptSnapshot, error) {
+func filterCheckpointedDualTrackSegments(assetSegs []db.TranscriptSegment) ([]db.TranscriptSegment, dedup.EchoAnalysis) {
 	var (
-		assetSegs  []db.TranscriptSegment
 		leftDedup  []dedup.Segment
 		rightDedup []dedup.Segment
 		leftOrig   []int
 	)
-	for _, seg := range snap.Segments {
-		if seg.AssetID != asset.ID {
-			continue
-		}
-		idx := len(assetSegs)
-		assetSegs = append(assetSegs, seg)
+	for i, seg := range assetSegs {
 		text := strings.TrimSpace(seg.Text)
 		if text == "" {
 			continue
 		}
 		dSeg := dedup.Segment{
-			ID:           int64(idx + 1),
+			ID:           int64(i + 1),
 			SpeakerLabel: seg.SpeakerLabel,
 			Channel:      seg.Channel,
 			StartMs:      seg.StartMs,
@@ -1672,37 +1662,39 @@ func (w *Worker) applyDualTrackEchoDedupOnSnapshot(ctx context.Context, job db.J
 		switch seg.Channel {
 		case ChannelLeft:
 			leftDedup = append(leftDedup, dSeg)
-			leftOrig = append(leftOrig, idx)
+			leftOrig = append(leftOrig, i)
 		case ChannelRight:
 			rightDedup = append(rightDedup, dSeg)
 		}
 	}
 
 	echoRes := dedup.AnalyzeDualTrackEcho(leftDedup, rightDedup, dedup.DefaultEchoOptions())
-	if len(echoRes.RemovedLeftIndices) > 0 {
-		removed := make(map[int]bool, len(echoRes.RemovedLeftIndices))
-		for _, li := range echoRes.RemovedLeftIndices {
-			if li >= 0 && li < len(leftOrig) {
-				removed[leftOrig[li]] = true
-			}
-		}
-		filtered := make([]db.TranscriptSegment, 0, len(assetSegs)-len(removed))
-		for i, seg := range assetSegs {
-			if removed[i] {
-				continue
-			}
-			filtered = append(filtered, seg)
-		}
-		var err error
-		snap, err = w.store.SaveAssetTranscript(ctx, job.ID, job.LeaseToken, snap.Session.ID, asset.ID, filtered, w.now())
-		if err != nil {
-			return db.SessionTranscriptSnapshot{}, err
+	if len(echoRes.RemovedLeftIndices) == 0 {
+		return assetSegs, echoRes
+	}
+	removed := make(map[int]bool, len(echoRes.RemovedLeftIndices))
+	for _, li := range echoRes.RemovedLeftIndices {
+		if li >= 0 && li < len(leftOrig) {
+			removed[leftOrig[li]] = true
 		}
 	}
-	if err := w.persistDualTrackEchoMetrics(ctx, job, snap.Session.ID, asset, echoRes); err != nil {
+	filtered := make([]db.TranscriptSegment, 0, len(assetSegs)-len(removed))
+	for i, seg := range assetSegs {
+		if removed[i] {
+			continue
+		}
+		filtered = append(filtered, seg)
+	}
+	return filtered, echoRes
+}
+
+func (w *Worker) finalizeCheckpointedDualTrack(ctx context.Context, job db.Job, asset db.AudioAsset) (db.SessionTranscriptSnapshot, error) {
+	assetSegs, err := w.store.ListAssetTranscriptSegments(ctx, job.SessionID, asset.ID)
+	if err != nil {
 		return db.SessionTranscriptSnapshot{}, err
 	}
-	return snap, nil
+	filtered, echoRes := filterCheckpointedDualTrackSegments(assetSegs)
+	return w.commitDualTrackTranscriptWithEcho(ctx, job, asset, filtered, echoRes)
 }
 
 func (w *Worker) runDualTrackASR(
@@ -1721,27 +1713,21 @@ func (w *Worker) runDualTrackASR(
 			"session_id", job.SessionID,
 			"asset_id", asset.ID,
 		)
-		var (
-			snap db.SessionTranscriptSnapshot
-			err  error
-		)
+		var assetSegments []db.TranscriptSegment
 		if rightDone {
-			snap, err = w.store.FinalizeAssetTracksDone(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, w.now())
+			segs, err := w.store.ListAssetTranscriptSegments(ctx, job.SessionID, asset.ID)
+			if err != nil {
+				return db.SessionTranscriptSnapshot{}, err
+			}
+			assetSegments = segs
 		} else {
 			rightSegs, trErr := w.transcribeSingleTrack(ctx, rightPath, trackDurMs, true, hotwords, tmpDir)
 			if trErr != nil {
 				return db.SessionTranscriptSnapshot{}, fmt.Errorf("transcribe right track: %w", trErr)
 			}
-			assetSegments := formatTrackDBSegments(job.SessionID, asset.ID, asset.ChunkIndex, nil, rightSegs, offsetMs, nowStr)
-			snap, err = w.store.SaveAssetTranscript(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, assetSegments, w.now())
+			assetSegments = formatTrackDBSegments(job.SessionID, asset.ID, asset.ChunkIndex, nil, rightSegs, offsetMs, nowStr)
 		}
-		if err != nil {
-			return db.SessionTranscriptSnapshot{}, err
-		}
-		if err := w.persistDualTrackEchoMetrics(ctx, job, snap.Session.ID, asset, dedup.EchoAnalysis{}); err != nil {
-			return db.SessionTranscriptSnapshot{}, err
-		}
-		return snap, nil
+		return w.commitDualTrackTranscriptWithEcho(ctx, job, asset, assetSegments, dedup.EchoAnalysis{})
 	}
 
 	if leftDone && !rightDone {
@@ -1755,11 +1741,10 @@ func (w *Worker) runDualTrackASR(
 			return db.SessionTranscriptSnapshot{}, fmt.Errorf("transcribe right track: %w", err)
 		}
 		rightDBSegs := formatTrackDBSegments(job.SessionID, asset.ID, asset.ChunkIndex, nil, rightSegs, offsetMs, nowStr)
-		snap, err := w.store.SaveAssetTrackTranscript(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, ChannelRight, rightDBSegs, true, w.now())
-		if err != nil {
+		if _, err := w.store.SaveAssetTrackTranscript(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, ChannelRight, rightDBSegs, false, w.now()); err != nil {
 			return db.SessionTranscriptSnapshot{}, err
 		}
-		return w.applyDualTrackEchoDedupOnSnapshot(ctx, job, asset, snap)
+		return w.finalizeCheckpointedDualTrack(ctx, job, asset)
 	}
 
 	if !leftDone && rightDone {
@@ -1773,11 +1758,10 @@ func (w *Worker) runDualTrackASR(
 			return db.SessionTranscriptSnapshot{}, fmt.Errorf("transcribe left track: %w", err)
 		}
 		leftDBSegs := formatTrackDBSegments(job.SessionID, asset.ID, asset.ChunkIndex, leftSegs, nil, offsetMs, nowStr)
-		snap, err := w.store.SaveAssetTrackTranscript(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, ChannelLeft, leftDBSegs, true, w.now())
-		if err != nil {
+		if _, err := w.store.SaveAssetTrackTranscript(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, ChannelLeft, leftDBSegs, false, w.now()); err != nil {
 			return db.SessionTranscriptSnapshot{}, err
 		}
-		return w.applyDualTrackEchoDedupOnSnapshot(ctx, job, asset, snap)
+		return w.finalizeCheckpointedDualTrack(ctx, job, asset)
 	}
 
 	if w.serializeDualTrack {
@@ -1795,11 +1779,11 @@ func (w *Worker) runDualTrackASR(
 			return db.SessionTranscriptSnapshot{}, fmt.Errorf("transcribe right track: %w", err)
 		}
 		rightDBSegs := formatTrackDBSegments(job.SessionID, asset.ID, asset.ChunkIndex, nil, rightSegs, offsetMs, nowStr)
-		snap, err := w.store.SaveAssetTrackTranscript(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, ChannelRight, rightDBSegs, true, w.now())
-		if err != nil {
+		if _, err := w.store.SaveAssetTrackTranscript(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, ChannelRight, rightDBSegs, false, w.now()); err != nil {
 			return db.SessionTranscriptSnapshot{}, err
 		}
-		return w.applyDualTrackEchoDedupOnSnapshot(ctx, job, asset, snap)
+		assetSegments, echoAnalysis := formatTrackDBSegmentsWithEchoDedup(job.SessionID, asset.ID, asset.ChunkIndex, leftSegs, rightSegs, offsetMs, nowStr)
+		return w.commitDualTrackTranscriptWithEcho(ctx, job, asset, assetSegments, echoAnalysis)
 	}
 
 	subCtx, cancel := context.WithCancelCause(ctx)
@@ -1837,14 +1821,7 @@ func (w *Worker) runDualTrackASR(
 
 	if leftErr == nil && rightErr == nil {
 		assetSegments, echoAnalysis := formatTrackDBSegmentsWithEchoDedup(job.SessionID, asset.ID, asset.ChunkIndex, leftSegs, rightSegs, offsetMs, nowStr)
-		snap, err := w.store.SaveAssetTranscript(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, assetSegments, w.now())
-		if err != nil {
-			return db.SessionTranscriptSnapshot{}, err
-		}
-		if err := w.persistDualTrackEchoMetrics(ctx, job, snap.Session.ID, asset, echoAnalysis); err != nil {
-			return db.SessionTranscriptSnapshot{}, err
-		}
-		return snap, nil
+		return w.commitDualTrackTranscriptWithEcho(ctx, job, asset, assetSegments, echoAnalysis)
 	}
 	if leftErr == nil && rightErr != nil && ctx.Err() == nil {
 		leftDBSegs := formatTrackDBSegments(job.SessionID, asset.ID, asset.ChunkIndex, leftSegs, nil, offsetMs, nowStr)

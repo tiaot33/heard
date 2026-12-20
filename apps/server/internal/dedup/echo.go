@@ -8,12 +8,15 @@ import (
 )
 
 const (
-	defaultEchoMaxLagMs              = 3500
-	defaultEchoMaxLeadMs             = 1500
+	defaultEchoMaxLagMs              = 1500
+	defaultEchoMaxLeadMs             = 800
+	defaultEchoMinOverlapRatio       = 0.50
 	defaultEchoMinSegmentUnits       = 4
-	defaultEchoMinRecall             = 0.65
-	defaultEchoShortMaxUnits         = 5
-	defaultEchoShortMinRecall        = 0.75
+	defaultEchoMinRecall             = 0.85
+	defaultEchoShortMaxUnits         = 6
+	defaultEchoShortMinRecall        = 0.90
+	defaultEchoMinRightSpanCoverage  = 0.75
+	defaultEchoMaxUnmatchedRunWeight = 2
 	defaultEchoSevereMinSegments     = 3
 	defaultEchoSevereRatioMinSegs    = 2
 	defaultEchoSevereMinBleedRatio   = 0.25
@@ -25,10 +28,13 @@ const (
 type EchoOptions struct {
 	MaxLagMs              int64
 	MaxLeadMs             int64
+	MinOverlapRatio       float64
 	MinSegmentUnits       int
 	MinRecall             float64
 	ShortMaxUnits         int
 	ShortMinRecall        float64
+	MinRightSpanCoverage  float64
+	MaxUnmatchedRunWeight int
 	SevereMinSegments     int
 	SevereRatioMinSegs    int
 	SevereMinBleedRatio   float64
@@ -40,10 +46,13 @@ func DefaultEchoOptions() EchoOptions {
 	return EchoOptions{
 		MaxLagMs:              defaultEchoMaxLagMs,
 		MaxLeadMs:             defaultEchoMaxLeadMs,
+		MinOverlapRatio:       defaultEchoMinOverlapRatio,
 		MinSegmentUnits:       defaultEchoMinSegmentUnits,
 		MinRecall:             defaultEchoMinRecall,
 		ShortMaxUnits:         defaultEchoShortMaxUnits,
 		ShortMinRecall:        defaultEchoShortMinRecall,
+		MinRightSpanCoverage:  defaultEchoMinRightSpanCoverage,
+		MaxUnmatchedRunWeight: defaultEchoMaxUnmatchedRunWeight,
 		SevereMinSegments:     defaultEchoSevereMinSegments,
 		SevereRatioMinSegs:    defaultEchoSevereRatioMinSegs,
 		SevereMinBleedRatio:   defaultEchoSevereMinBleedRatio,
@@ -60,6 +69,9 @@ func normalizeEchoOptions(opts EchoOptions) EchoOptions {
 	if opts.MaxLeadMs <= 0 {
 		opts.MaxLeadMs = def.MaxLeadMs
 	}
+	if opts.MinOverlapRatio <= 0 || opts.MinOverlapRatio > 1 {
+		opts.MinOverlapRatio = def.MinOverlapRatio
+	}
 	if opts.MinSegmentUnits <= 0 {
 		opts.MinSegmentUnits = def.MinSegmentUnits
 	}
@@ -71,6 +83,12 @@ func normalizeEchoOptions(opts EchoOptions) EchoOptions {
 	}
 	if opts.ShortMinRecall <= 0 || opts.ShortMinRecall > 1 {
 		opts.ShortMinRecall = def.ShortMinRecall
+	}
+	if opts.MinRightSpanCoverage <= 0 || opts.MinRightSpanCoverage > 1 {
+		opts.MinRightSpanCoverage = def.MinRightSpanCoverage
+	}
+	if opts.MaxUnmatchedRunWeight <= 0 {
+		opts.MaxUnmatchedRunWeight = def.MaxUnmatchedRunWeight
 	}
 	if opts.SevereMinSegments <= 0 {
 		opts.SevereMinSegments = def.SevereMinSegments
@@ -200,11 +218,15 @@ func AnalyzeDualTrackEcho(left, right []Segment, opts EchoOptions) EchoAnalysis 
 		}
 
 		// Verify acoustic echo timing: left mic receives speakerphone bleed roughly at or
-		// slightly after remote playback (with bounded ASR timestamp jitter on either side).
+		// slightly after remote playback (with bounded ASR timestamp jitter on either side),
+		// and genuine acoustic echo overlaps in time with the matched right-track playback.
 		var (
 			validPairs     []unitPair
 			validMask      = make([]bool, len(run.units))
+			matchedDualIdx = make(map[int]bool, len(align.matchedPairs))
 			sumSignedLagMs int64
+			minDualIdx     = -1
+			maxDualIdx     = -1
 		)
 		for _, p := range align.matchedPairs {
 			signedLag := run.units[p.extIdx].timeMs - rightStream.units[p.dualIdx].timeMs
@@ -213,19 +235,71 @@ func AnalyzeDualTrackEcho(left, right []Segment, opts EchoOptions) EchoAnalysis 
 			}
 			validPairs = append(validPairs, p)
 			validMask[p.extIdx] = true
+			matchedDualIdx[p.dualIdx] = true
 			sumSignedLagMs += signedLag
+			if minDualIdx < 0 || p.dualIdx < minDualIdx {
+				minDualIdx = p.dualIdx
+			}
+			if p.dualIdx > maxDualIdx {
+				maxDualIdx = p.dualIdx
+			}
 		}
-		if len(validPairs) == 0 {
+		if len(validPairs) == 0 || minDualIdx < 0 || maxDualIdx < minDualIdx {
+			continue
+		}
+
+		// Require genuine temporal overlap between the left segment and the matched right-track
+		// span so a separate reply turn spoken after remote stops is never misclassified as echo.
+		rightSpanStartMs := rightStream.units[minDualIdx].timeMs
+		if minDualIdx == 0 || rightStream.units[minDualIdx-1].segID != rightStream.units[minDualIdx].segID {
+			rightSpanStartMs = rightStream.units[minDualIdx].segStartMs
+		}
+		rightSpanEndMs := rightStream.units[maxDualIdx].timeMs
+		if maxDualIdx+1 == len(rightStream.units) || rightStream.units[maxDualIdx+1].segID != rightStream.units[maxDualIdx].segID {
+			rightSpanEndMs = rightStream.units[maxDualIdx].segEndMs
+		}
+		rightSpanEndMs = max(rightSpanStartMs, rightSpanEndMs)
+
+		startLagMs := item.ns.absStartMs - rightSpanStartMs
+		endLagMs := item.ns.absEndMs - rightSpanEndMs
+		if startLagMs < -opts.MaxLeadMs || startLagMs > opts.MaxLagMs {
+			continue
+		}
+		if endLagMs < -opts.MaxLeadMs || endLagMs > opts.MaxLagMs {
+			continue
+		}
+
+		leftDurMs := item.ns.absEndMs - item.ns.absStartMs
+		if leftDurMs > 0 {
+			overlapMs := min(item.ns.absEndMs, rightSpanEndMs) - max(item.ns.absStartMs, rightSpanStartMs)
+			if overlapMs <= 0 || float64(overlapMs)/float64(leftDurMs) < opts.MinOverlapRatio {
+				continue
+			}
+		} else if item.ns.absStartMs > rightSpanEndMs {
 			continue
 		}
 
 		matchedWeight := 0
+		maxUnmatchedRun := 0
+		curUnmatchedRun := 0
 		for i, cov := range validMask {
+			w := run.units[i].weight
 			if cov {
-				matchedWeight += run.units[i].weight
+				matchedWeight += w
+				curUnmatchedRun = 0
+			} else {
+				curUnmatchedRun += w
+				if curUnmatchedRun > maxUnmatchedRun {
+					maxUnmatchedRun = curUnmatchedRun
+				}
 			}
 		}
 		if matchedWeight < opts.MinSegmentUnits {
+			continue
+		}
+		// Never drop an entire left-track segment that contains a coherent unmatched local clause
+		// (e.g. echo prefix + "但我坚决反对").
+		if maxUnmatchedRun > opts.MaxUnmatchedRunWeight {
 			continue
 		}
 
@@ -235,6 +309,22 @@ func AnalyzeDualTrackEcho(left, right []Segment, opts EchoOptions) EchoAnalysis 
 			minRecall = max(minRecall, opts.ShortMinRecall)
 		}
 		if recall < minRecall {
+			continue
+		}
+
+		// Verify right-span coverage (length ratio / precision against the matched right span)
+		// so sparse accidental matches over a longer remote utterance are never dropped.
+		rightSpanWeight := 0
+		for di := minDualIdx; di <= maxDualIdx; di++ {
+			rightSpanWeight += unitWeight(rightStream.units[di].tokenUnit)
+		}
+		if rightSpanWeight <= 0 || float64(matchedWeight)/float64(rightSpanWeight) < opts.MinRightSpanCoverage {
+			continue
+		}
+
+		// Never drop a left segment when negation or polarity markers differ from the matched
+		// right-track span (e.g. "一定要完成" vs "一定不要完成", "can" vs "can't").
+		if hasEchoNegationMismatch(run.units, validMask, rightStream.units[minDualIdx:maxDualIdx+1], minDualIdx, matchedDualIdx) {
 			continue
 		}
 
@@ -418,4 +508,74 @@ func buildEchoTrackStream(rightSegs []normSeg) *trackStream {
 		word2Idx: word2Idx,
 		used:     make([]bool, len(units)),
 	}
+}
+
+var echoEnglishNegationWords = map[string]struct{}{
+	"no": {}, "not": {}, "never": {}, "none": {}, "nothing": {}, "neither": {}, "nor": {},
+	"cannot": {}, "cant": {}, "dont": {}, "doesnt": {}, "didnt": {}, "wont": {}, "wouldnt": {},
+	"shouldnt": {}, "couldnt": {}, "isnt": {}, "arent": {}, "wasnt": {}, "werent": {},
+	"hasnt": {}, "havent": {}, "hadnt": {}, "mustnt": {}, "neednt": {},
+	"don": {}, "doesn": {}, "didn": {}, "won": {}, "wouldn": {}, "shouldn": {}, "couldn": {},
+	"isn": {}, "aren": {}, "wasn": {}, "weren": {}, "hasn": {}, "haven": {}, "hadn": {},
+	"disagree": {}, "oppose": {}, "reject": {}, "cancel": {}, "refuse": {}, "stop": {},
+}
+
+func isNegationUnit(u tokenUnit, next *tokenUnit) bool {
+	if u.kind == unitCJK {
+		switch u.cjkRune {
+		case '不', '没', '别', '勿', '非', '未', '无', '否', '反', '莫':
+			return true
+		}
+		return false
+	}
+	if u.kind == unitWord {
+		if _, ok := echoEnglishNegationWords[u.text]; ok {
+			return true
+		}
+		// Handle apostrophe-split contractions such as "can't" -> ["can", "t"].
+		if next != nil && next.kind == unitWord && next.text == "t" && (u.text == "can" || strings.HasSuffix(u.text, "n")) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasEchoNegationMismatch(leftUnits []extStreamUnit, leftMatched []bool, rightSpan []dualStreamUnit, rightBaseIdx int, matchedDualIdx map[int]bool) bool {
+	leftNegCount := 0
+	for i := range leftUnits {
+		var next *tokenUnit
+		if i+1 < len(leftUnits) {
+			next = &leftUnits[i+1].tokenUnit
+		}
+		if isNegationUnit(leftUnits[i].tokenUnit, next) {
+			leftNegCount++
+			if !leftMatched[i] {
+				return true
+			}
+			// If this is an apostrophe-split contraction like "can't" where "t" was unmatched,
+			// treat it as a polarity difference too.
+			if next != nil && next.kind == unitWord && next.text == "t" && !leftMatched[i+1] {
+				return true
+			}
+		}
+	}
+
+	rightNegCount := 0
+	for i := range rightSpan {
+		var next *tokenUnit
+		if i+1 < len(rightSpan) {
+			next = &rightSpan[i+1].tokenUnit
+		}
+		if isNegationUnit(rightSpan[i].tokenUnit, next) {
+			rightNegCount++
+			if !matchedDualIdx[rightBaseIdx+i] {
+				return true
+			}
+			if next != nil && next.kind == unitWord && next.text == "t" && !matchedDualIdx[rightBaseIdx+i+1] {
+				return true
+			}
+		}
+	}
+
+	return leftNegCount != rightNegCount
 }

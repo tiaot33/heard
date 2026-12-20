@@ -2,9 +2,7 @@ package db
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
@@ -301,49 +299,55 @@ type SessionQualityFlags struct {
 	AudioPruned         bool
 }
 
-func (s *Store) SaveSessionEchoMetrics(ctx context.Context, sessionID string, detected bool, removed int, bleedRatio float64, accumulate bool, now time.Time) error {
+type AssetEchoMetrics struct {
+	EchoDetected        bool
+	EchoSegmentsRemoved int
+	EchoBleedRatio      float64
+}
+
+func saveAssetEchoMetricsTx(ctx context.Context, tx *sql.Tx, sessionID, assetID string, metrics AssetEchoMetrics, nowStr string) error {
+	detInt := 0
+	if metrics.EchoDetected {
+		detInt = 1
+	}
+	removed := max(0, metrics.EchoSegmentsRemoved)
+	bleedRatio := min(1.0, max(0.0, metrics.EchoBleedRatio))
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE audio_assets
+		SET echo_detected = ?,
+		    echo_segments_removed = ?,
+		    echo_bleed_ratio = ?
+		WHERE id = ? AND session_id = ?
+	`, detInt, removed, bleedRatio, assetID, sessionID); err != nil {
+		return fmt.Errorf("update asset echo metrics %s: %w", assetID, err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE sessions
+		SET echo_detected = COALESCE((SELECT MAX(echo_detected) FROM audio_assets WHERE session_id = ? AND role = 'primary'), 0),
+		    echo_segments_removed = COALESCE((SELECT SUM(echo_segments_removed) FROM audio_assets WHERE session_id = ? AND role = 'primary'), 0),
+		    echo_bleed_ratio = COALESCE((SELECT MAX(echo_bleed_ratio) FROM audio_assets WHERE session_id = ? AND role = 'primary'), 0),
+		    updated_at = ?
+		WHERE id = ?
+	`, sessionID, sessionID, sessionID, nowStr, sessionID); err != nil {
+		return fmt.Errorf("rollup session echo metrics %s: %w", sessionID, err)
+	}
+	return nil
+}
+
+func (s *Store) SaveAssetEchoMetrics(ctx context.Context, sessionID, assetID string, metrics AssetEchoMetrics, now time.Time) error {
 	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" {
-		return &ValidationError{Msg: "session_id is required"}
+	assetID = strings.TrimSpace(assetID)
+	if sessionID == "" || assetID == "" {
+		return &ValidationError{Msg: "session_id and asset_id are required"}
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 	nowStr := FormatTimestamp(now)
-	detInt := 0
-	if detected {
-		detInt = 1
-	}
-	if removed < 0 {
-		removed = 0
-	}
-	if bleedRatio < 0 {
-		bleedRatio = 0
-	}
-	if bleedRatio > 1 {
-		bleedRatio = 1
-	}
 	return s.WriteTx(ctx, func(tx *sql.Tx) error {
-		if accumulate {
-			_, err := tx.ExecContext(ctx, `
-				UPDATE sessions
-				SET echo_detected = CASE WHEN echo_detected = 1 OR ? = 1 THEN 1 ELSE 0 END,
-				    echo_segments_removed = echo_segments_removed + ?,
-				    echo_bleed_ratio = MAX(echo_bleed_ratio, ?),
-				    updated_at = ?
-				WHERE id = ?
-			`, detInt, removed, bleedRatio, nowStr, sessionID)
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `
-			UPDATE sessions
-			SET echo_detected = ?,
-			    echo_segments_removed = ?,
-			    echo_bleed_ratio = ?,
-			    updated_at = ?
-			WHERE id = ?
-		`, detInt, removed, bleedRatio, nowStr, sessionID)
-		return err
+		return saveAssetEchoMetricsTx(ctx, tx, sessionID, assetID, metrics, nowStr)
 	})
 }
 
@@ -434,19 +438,18 @@ func (s *Store) BackupTo(ctx context.Context, destPath string) error {
 		return fmt.Errorf("inspect backup destination: %w", err)
 	}
 
-	var randBuf [8]byte
-	if _, err := rand.Read(randBuf[:]); err != nil {
-		return fmt.Errorf("generate backup temp suffix: %w", err)
+	// Stage VACUUM INTO inside a private 0700 subdirectory of destDir so the temporary
+	// database file is never readable by other local users even when destDir itself is 0755,
+	// while keeping the final atomic os.Rename on the same filesystem.
+	stageDir, err := os.MkdirTemp(destDir, ".heard-backup-stage-*")
+	if err != nil {
+		return fmt.Errorf("create private backup staging directory: %w", err)
 	}
-	tmpPath := filepath.Join(destDir, fmt.Sprintf(".heard-backup-%d-%s.tmp", os.Getpid(), hex.EncodeToString(randBuf[:])))
-	committed := false
-	defer func() {
-		if !committed {
-			_ = os.Remove(tmpPath)
-			_ = os.Remove(tmpPath + "-wal")
-			_ = os.Remove(tmpPath + "-shm")
-		}
-	}()
+	defer os.RemoveAll(stageDir)
+	if err := os.Chmod(stageDir, 0o700); err != nil {
+		return fmt.Errorf("chmod backup staging directory: %w", err)
+	}
+	tmpPath := filepath.Join(stageDir, "snapshot.db")
 
 	// Open a dedicated connection to the live DB without query_only so SQLite VACUUM INTO
 	// takes an online WAL read snapshot without contending for s.writer's single pool slot
@@ -477,7 +480,6 @@ func (s *Store) BackupTo(ctx context.Context, destPath string) error {
 	if err := os.Chmod(cleanDest, 0o600); err != nil {
 		return fmt.Errorf("chmod backup file: %w", err)
 	}
-	committed = true
 	return nil
 }
 

@@ -135,7 +135,7 @@ func ReconcileSessionDuplicatesTx(ctx context.Context, tx *sql.Tx, sessionID, no
 		return 0
 	})
 
-	return reconcileNonDualGroupTx(ctx, tx, nonDuals, nowStr)
+	return reconcileNonDualGroupTx(ctx, tx, sessionID, isDual, nonDuals, nowStr)
 }
 
 // ReconcileWindowNonDualDuplicatesTx reconciles all non-dual sessions overlapping
@@ -166,7 +166,7 @@ func ReconcileWindowNonDualDuplicatesTx(ctx context.Context, tx *sql.Tx, started
 		}
 		return 0
 	})
-	return reconcileNonDualGroupTx(ctx, tx, nonDuals, nowStr)
+	return reconcileNonDualGroupTx(ctx, tx, "", true, nonDuals, nowStr)
 }
 
 func loadOverlappingNonDualIntoMapTx(
@@ -216,7 +216,7 @@ func loadOverlappingNonDualIntoMapTx(
 	return nil
 }
 
-func reconcileNonDualGroupTx(ctx context.Context, tx *sql.Tx, nonDuals []dedupSessionMeta, nowStr string) error {
+func reconcileNonDualGroupTx(ctx context.Context, tx *sql.Tx, triggerSessionID string, triggerIsDual bool, nonDuals []dedupSessionMeta, nowStr string) error {
 	segCache := make(map[string][]dedup.Segment, len(nonDuals))
 	loadSegs := func(sid string) ([]dedup.Segment, error) {
 		if cached, ok := segCache[sid]; ok {
@@ -238,6 +238,18 @@ func reconcileNonDualGroupTx(ctx context.Context, tx *sql.Tx, nonDuals []dedupSe
 		if !ext.eligibleForDedup() {
 			desiredDupOf[ext.id] = ""
 			continue
+		}
+
+		// When reconciling an unrelated non-dual session update, preserve existing Tier 1
+		// bindings to unaffected live dual-track primaries (non-dual updates cannot alter
+		// dual-track union coverage).
+		if triggerSessionID != "" && !triggerIsDual && ext.duplicateOf != "" && ext.id != triggerSessionID && ext.duplicateOf != triggerSessionID {
+			if ok, err := isLiveEligibleDualPrimaryTx(ctx, tx, ext.duplicateOf); err != nil {
+				return err
+			} else if ok {
+				desiredDupOf[ext.id] = ext.duplicateOf
+				continue
+			}
 		}
 
 		dualPrimary, err := matchDualTrackPrimaryTx(ctx, tx, ext, loadSegs)
@@ -483,4 +495,26 @@ func loadDedupSegmentsTx(ctx context.Context, tx *sql.Tx, sessionID string) ([]d
 		return nil, fmt.Errorf("iterate dedup segments for %s: %w", sessionID, err)
 	}
 	return segs, nil
+}
+
+func isLiveEligibleDualPrimaryTx(ctx context.Context, tx *sql.Tx, sessionID string) (bool, error) {
+	var ok bool
+	err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1
+			FROM sessions s
+			WHERE s.id = ?
+			  AND s.status = 'done'
+			  AND s.kind != ?
+			  AND s.timestamp_trusted = 1
+			  AND EXISTS (
+			      SELECT 1 FROM audio_assets a
+			      WHERE a.session_id = s.id AND a.role = 'primary' AND a.channel_layout = 'dual_me_remote'
+			  )
+		)
+	`, sessionID, SessionKindMediaOrNoise).Scan(&ok)
+	if err != nil {
+		return false, fmt.Errorf("check live dual primary %s: %w", sessionID, err)
+	}
+	return ok, nil
 }

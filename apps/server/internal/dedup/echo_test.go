@@ -101,3 +101,98 @@ func TestAnalyzeDualTrackEchoPreservesPartialMixedSegment(t *testing.T) {
 		t.Fatalf("expected partial mixed segment to be preserved, got removed=%d", res.EchoSegmentsRemoved)
 	}
 }
+
+func TestAnalyzeDualTrackEchoPreservesMixedObjectionNegationAndNonOverlappingReply(t *testing.T) {
+	tests := []struct {
+		name  string
+		right []Segment
+		left  []Segment
+	}{
+		{
+			name: "echo_plus_local_objection_same_window",
+			right: []Segment{
+				{ID: 1, SpeakerLabel: "spk_0", Channel: "right", StartMs: 1000, EndMs: 6000, Text: "今天我们要把服务端存储清理方案上线到生产环境"},
+			},
+			left: []Segment{
+				{ID: 10, SpeakerLabel: "[我]", Channel: "left", StartMs: 1200, EndMs: 6500, Text: "今天我们要把服务端存储清理方案上线到生产环境，但我坚决反对"},
+			},
+		},
+		{
+			name: "negative_correction_short",
+			right: []Segment{
+				{ID: 1, SpeakerLabel: "spk_0", Channel: "right", StartMs: 1000, EndMs: 3000, Text: "一定要完成"},
+			},
+			left: []Segment{
+				{ID: 10, SpeakerLabel: "[我]", Channel: "left", StartMs: 1150, EndMs: 3150, Text: "一定不要完成"},
+			},
+		},
+		{
+			name: "negative_correction_long_chinese",
+			right: []Segment{
+				{ID: 1, SpeakerLabel: "spk_0", Channel: "right", StartMs: 1000, EndMs: 5000, Text: "我们今天下午三点之前一定要完成这个版本上线"},
+			},
+			left: []Segment{
+				{ID: 10, SpeakerLabel: "[我]", Channel: "left", StartMs: 1150, EndMs: 5150, Text: "我们今天下午三点之前一定不要完成这个版本上线"},
+			},
+		},
+		{
+			name: "negative_correction_english_contraction",
+			right: []Segment{
+				{ID: 1, SpeakerLabel: "spk_0", Channel: "right", StartMs: 1000, EndMs: 4500, Text: "We can deploy the SQLite hot backup script today"},
+			},
+			left: []Segment{
+				{ID: 10, SpeakerLabel: "[我]", Channel: "left", StartMs: 1200, EndMs: 4700, Text: "We can't deploy the SQLite hot backup script today"},
+			},
+		},
+		{
+			name: "negative_correction_english_not",
+			right: []Segment{
+				{ID: 1, SpeakerLabel: "spk_0", Channel: "right", StartMs: 1000, EndMs: 4500, Text: "We will ship the storage pruning change tonight"},
+			},
+			left: []Segment{
+				{ID: 10, SpeakerLabel: "[我]", Channel: "left", StartMs: 1200, EndMs: 4700, Text: "We will not ship the storage pruning change tonight"},
+			},
+		},
+		{
+			name: "reply_after_remote_stops",
+			right: []Segment{
+				{ID: 1, SpeakerLabel: "spk_0", Channel: "right", StartMs: 6000, EndMs: 8000, Text: "好的没问题"},
+			},
+			left: []Segment{
+				{ID: 10, SpeakerLabel: "[我]", Channel: "left", StartMs: 8100, EndMs: 9500, Text: "好的没问题"},
+			},
+		},
+		{
+			name: "brief_barge_in_reply_low_overlap",
+			right: []Segment{
+				{ID: 1, SpeakerLabel: "spk_0", Channel: "right", StartMs: 6000, EndMs: 8000, Text: "好的没问题"},
+			},
+			left: []Segment{
+				{ID: 10, SpeakerLabel: "[我]", Channel: "left", StartMs: 7800, EndMs: 9500, Text: "好的没问题"},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			res := AnalyzeDualTrackEcho(tc.left, tc.right, DefaultEchoOptions())
+			if res.EchoSegmentsRemoved != 0 {
+				t.Fatalf("expected left speech to be preserved, got EchoSegmentsRemoved=%d (indices=%v)",
+					res.EchoSegmentsRemoved, res.RemovedLeftIndices)
+			}
+		})
+	}
+}
+
+func TestAnalyzeDualTrackEchoStillRemovesTrueEchoWithSharedNegation(t *testing.T) {
+	right := []Segment{
+		{ID: 1, SpeakerLabel: "spk_0", Channel: "right", StartMs: 1000, EndMs: 5000, Text: "大家不要着急，下周把压测报告补齐。"},
+	}
+	left := []Segment{
+		{ID: 10, SpeakerLabel: "[我]", Channel: "left", StartMs: 1200, EndMs: 5200, Text: "大家不要着急，下周把压侧报告补齐。"},
+	}
+	res := AnalyzeDualTrackEcho(left, right, DefaultEchoOptions())
+	if res.EchoSegmentsRemoved != 1 {
+		t.Fatalf("expected true echo with shared negation and 1-char typo to be removed, got %d", res.EchoSegmentsRemoved)
+	}
+}

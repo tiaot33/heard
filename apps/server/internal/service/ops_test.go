@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -795,5 +797,294 @@ func TestCreateBackupAndNCopyRotation(t *testing.T) {
 		if listed[i].Filename != want {
 			t.Fatalf("listed[%d] = %q, want %q (all=%+v)", i, listed[i].Filename, want, listed)
 		}
+	}
+}
+
+func TestBackupRotationPreservesCustomNamedFiles(t *testing.T) {
+	ctx := t.Context()
+	svc, _, _ := setupServiceTest(t)
+	backupDir := filepath.Join(t.TempDir(), "backups")
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
+		t.Fatalf("mkdir backups: %v", err)
+	}
+
+	customNames := []string{
+		"heard-backup-important-manual.db",
+		"heard-backup-20261220T100000.000Z-abc.db",
+		"heard-backup-20261220T100000.000Z-0.db",
+		"heard-backup-20261220T100000.000Z-01.db",
+	}
+	for _, name := range customNames {
+		p := filepath.Join(backupDir, name)
+		if err := os.WriteFile(p, []byte("manual-keep"), 0o600); err != nil {
+			t.Fatalf("write custom file %s: %v", name, err)
+		}
+	}
+
+	base := time.Date(2026, 12, 20, 11, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return base }
+	res1, err := svc.CreateBackup(ctx, backupDir, 1)
+	if err != nil {
+		t.Fatalf("CreateBackup #1: %v", err)
+	}
+	if res1.PrunedOldBackups != 0 || res1.TotalBackups != 1 {
+		t.Fatalf("CreateBackup #1 pruned=%d total=%d, want (0, 1)", res1.PrunedOldBackups, res1.TotalBackups)
+	}
+
+	svc.now = func() time.Time { return base.Add(time.Minute) }
+	res2, err := svc.CreateBackup(ctx, backupDir, 1)
+	if err != nil {
+		t.Fatalf("CreateBackup #2: %v", err)
+	}
+	if res2.PrunedOldBackups != 1 || res2.TotalBackups != 1 {
+		t.Fatalf("CreateBackup #2 pruned=%d total=%d, want (1, 1)", res2.PrunedOldBackups, res2.TotalBackups)
+	}
+
+	// All custom-named files MUST survive untouched and MUST NOT appear in ListBackups.
+	for _, name := range customNames {
+		if _, err := os.Stat(filepath.Join(backupDir, name)); err != nil {
+			t.Fatalf("custom file %q was unexpectedly deleted: %v", name, err)
+		}
+	}
+	listed, err := svc.ListBackups(ctx, backupDir)
+	if err != nil {
+		t.Fatalf("ListBackups: %v", err)
+	}
+	if len(listed) != 1 || listed[0].Filename != res2.Backup.Filename {
+		t.Fatalf("ListBackups = %+v, want only %q", listed, res2.Backup.Filename)
+	}
+}
+
+func TestCreateBackupInaccessibleDirFailsFastAndHonorsCancel(t *testing.T) {
+	ctx := t.Context()
+	svc, _, _ := setupServiceTest(t)
+
+	// Cancelled context returns immediately.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := svc.CreateBackup(cancelCtx, filepath.Join(t.TempDir(), "backups"), 3); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled CreateBackup err = %v, want context.Canceled", err)
+	}
+
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX non-root directory execute permission required")
+	}
+
+	backupDir := filepath.Join(t.TempDir(), "no-exec-backups")
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Chmod(backupDir, 0o600); err != nil {
+		t.Fatalf("chmod 0600: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(backupDir, 0o700) })
+
+	timedCtx, timedCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer timedCancel()
+	start := time.Now()
+	_, err := svc.CreateBackup(timedCtx, backupDir, 3)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected CreateBackup to fail on non-searchable 0600 directory")
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("CreateBackup took %v on inaccessible directory; expected immediate failure without spinning", elapsed)
+	}
+}
+
+func TestFailedPrunePreservesStatsAndAllowsRetry(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("POSIX non-root directory write permission required")
+	}
+	ctx := t.Context()
+	svc, store, _ := setupServiceTest(t)
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return now }
+
+	archiveDir := filepath.Join(t.TempDir(), "archive")
+	subDir := filepath.Join(archiveDir, "2026", "12")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir archive: %v", err)
+	}
+	noisePath := filepath.Join(subDir, "retry-noise.ogg")
+	if err := os.WriteFile(noisePath, bytes.Repeat([]byte("N"), 2048), 0o644); err != nil {
+		t.Fatalf("write noise file: %v", err)
+	}
+
+	ts := db.FormatTimestamp(now.Add(-48 * time.Hour))
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, summary, created_at, updated_at)
+		VALUES ('s-retry-noise', '重试噪声', 'media_or_noise', 'offline_bean', ?, ?, 60000, 'a-retry-noise', 'done', '摘要', ?, ?)
+	`, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, asr_done, correction_done, created_at)
+		VALUES ('a-retry-noise', 's-retry-noise', 'primary', 'offline_bean', 'mono_mixed', 'ogg_opus', ?, ?, 60000, 'sha-retry', 2048, 'archive/2026/12/retry-noise.ogg', '{}', 1, 1, ?)
+	`, ts, ts, ts); err != nil {
+		t.Fatalf("seed asset: %v", err)
+	}
+
+	// Make parent directory read-only (0500) so unlink fails with EACCES.
+	if err := os.Chmod(subDir, 0o500); err != nil {
+		t.Fatalf("chmod 0500: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(subDir, 0o755) })
+
+	first, err := svc.PruneStorage(ctx, archiveDir, PruneStorageInput{Categories: []string{db.StorageCategoryMediaOrNoise}})
+	if err != nil {
+		t.Fatalf("first PruneStorage: %v", err)
+	}
+	if first.SessionsPruned != 0 || first.FilesDeleted != 0 || first.FilesSkipped != 1 {
+		t.Fatalf("first PruneStorage = %+v, want SessionsPruned=0 FilesDeleted=0 FilesSkipped=1", first)
+	}
+
+	// File is still on disk -> MUST still appear in storage stats and NOT be marked audio_pruned=1.
+	bdBefore, err := svc.GetStorageBreakdown(ctx, archiveDir)
+	if err != nil {
+		t.Fatalf("GetStorageBreakdown after failed prune: %v", err)
+	}
+	if bdBefore.TotalFiles != 1 || bdBefore.TotalBytes != 2048 || bdBefore.PrunedSessions != 0 {
+		t.Fatalf("storage stats hid undeleted file: %+v", bdBefore)
+	}
+	if _, err := svc.ResolveSessionAudioAsset(ctx, "s-retry-noise", ""); err != nil {
+		t.Fatalf("expected undeleted audio to remain resolvable, got err=%v", err)
+	}
+
+	// Restore permissions and retry prune -> MUST now delete the file and mark audio_pruned=1.
+	if err := os.Chmod(subDir, 0o755); err != nil {
+		t.Fatalf("chmod 0755: %v", err)
+	}
+	second, err := svc.PruneStorage(ctx, archiveDir, PruneStorageInput{Categories: []string{db.StorageCategoryMediaOrNoise}})
+	if err != nil {
+		t.Fatalf("second PruneStorage: %v", err)
+	}
+	if second.SessionsPruned != 1 || second.FilesDeleted != 1 || second.BytesFreed != 2048 || second.FilesSkipped != 0 {
+		t.Fatalf("second PruneStorage = %+v, want SessionsPruned=1 FilesDeleted=1 BytesFreed=2048 FilesSkipped=0", second)
+	}
+	if _, err := os.Stat(noisePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected file removed after retry, stat err=%v", err)
+	}
+	bdAfter, err := svc.GetStorageBreakdown(ctx, archiveDir)
+	if err != nil {
+		t.Fatalf("GetStorageBreakdown after retry: %v", err)
+	}
+	if bdAfter.TotalFiles != 0 || bdAfter.TotalBytes != 0 || bdAfter.PrunedSessions != 1 {
+		t.Fatalf("unexpected breakdown after successful retry: %+v", bdAfter)
+	}
+}
+
+func TestStorageBreakdownCountsPendingAndFailedRawRecordings(t *testing.T) {
+	ctx := t.Context()
+	svc, store, _ := setupServiceTest(t)
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	ts := db.FormatTimestamp(now)
+
+	archiveDir := filepath.Join(t.TempDir(), "archive")
+	subDir := filepath.Join(archiveDir, "2026", "12")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "raw-queued.ogg"), bytes.Repeat([]byte("Q"), 4096), 0o644); err != nil {
+		t.Fatalf("write raw-queued: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "raw-failed.ogg"), bytes.Repeat([]byte("F"), 2048), 0o644); err != nil {
+		t.Fatalf("write raw-failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "raw-sliced.ogg"), bytes.Repeat([]byte("S"), 3000), 0o644); err != nil {
+		t.Fatalf("write raw-sliced: %v", err)
+	}
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO raw_recordings (id, sha256, storage_path, byte_size, original_filename, source_type, channel_layout, codec, started_at, ended_at, duration_ms, meta_json, status, episode_count, created_at, updated_at)
+		VALUES
+			('raw-q', 'sha-rq', 'archive/2026/12/raw-queued.ogg', 4096, 'q.ogg', 'offline_bean', 'mono_mixed', 'ogg_opus', ?, ?, 600000, '{}', 'queued', 0, ?, ?),
+			('raw-f', 'sha-rf', 'archive/2026/12/raw-failed.ogg', 2048, 'f.ogg', 'offline_bean', 'mono_mixed', 'ogg_opus', ?, ?, 300000, '{}', 'failed', 0, ?, ?),
+			('raw-s', 'sha-rs', 'archive/2026/12/raw-sliced.ogg', 3000, 's.ogg', 'offline_bean', 'mono_mixed', 'ogg_opus', ?, ?, 300000, '{}', 'done', 1, ?, ?)
+	`, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed raw_recordings: %v", err)
+	}
+	// Seed a noise episode pointing to raw-sliced.ogg to verify deduplication (not double-counted and stays prunable).
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, created_at, updated_at)
+		VALUES ('s-from-raw', 'Sliced Noise', 'media_or_noise', 'offline_bean', ?, ?, 60000, 'a-from-raw', 'done', ?, ?)
+	`, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, raw_recording_id, meta_json, asr_done, correction_done, created_at)
+		VALUES ('a-from-raw', 's-from-raw', 'primary', 'offline_bean', 'mono_mixed', 'ogg_opus', ?, ?, 60000, 'sha-af', 3000, 'archive/2026/12/raw-sliced.ogg', 'raw-s', '{}', 1, 1, ?)
+	`, ts, ts, ts); err != nil {
+		t.Fatalf("seed asset: %v", err)
+	}
+
+	bd, err := svc.GetStorageBreakdown(ctx, archiveDir)
+	if err != nil {
+		t.Fatalf("GetStorageBreakdown: %v", err)
+	}
+	if bd.TotalFiles != 3 || bd.TotalBytes != 4096+2048+3000 {
+		t.Fatalf("unexpected totals: %+v", bd)
+	}
+	if bd.Categories[db.StorageCategoryNormal].Files != 2 || bd.Categories[db.StorageCategoryNormal].Bytes != 4096+2048 {
+		t.Fatalf("normal category should include pending/failed raw_recordings: %+v", bd.Categories[db.StorageCategoryNormal])
+	}
+	if bd.Categories[db.StorageCategoryMediaOrNoise].Files != 1 || bd.Categories[db.StorageCategoryMediaOrNoise].Bytes != 3000 {
+		t.Fatalf("noise category should deduplicate done raw_recording path: %+v", bd.Categories[db.StorageCategoryMediaOrNoise])
+	}
+}
+
+func TestPruneStorageRejectsOverflowRetentionDays(t *testing.T) {
+	ctx := t.Context()
+	svc, store, _ := setupServiceTest(t)
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return now }
+
+	archiveDir := filepath.Join(t.TempDir(), "archive")
+	subDir := filepath.Join(archiveDir, "2026", "12")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	recentPath := filepath.Join(subDir, "recent.ogg")
+	if err := os.WriteFile(recentPath, bytes.Repeat([]byte("R"), 1024), 0o644); err != nil {
+		t.Fatalf("write recent: %v", err)
+	}
+	ts := db.FormatTimestamp(now.Add(-2 * time.Hour))
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, created_at, updated_at)
+		VALUES ('s-recent', 'Recent Noise', 'media_or_noise', 'offline_bean', ?, ?, 60000, 'a-recent', 'done', ?, ?)
+	`, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, asr_done, correction_done, created_at)
+		VALUES ('a-recent', 's-recent', 'primary', 'offline_bean', 'mono_mixed', 'ogg_opus', ?, ?, 60000, 'sha-rec', 1024, 'archive/2026/12/recent.ogg', '{}', 1, 1, ?)
+	`, ts, ts, ts); err != nil {
+		t.Fatalf("seed asset: %v", err)
+	}
+
+	// 106752 days would overflow int64 time.Duration nanoseconds into the future; MUST be rejected.
+	if _, err := svc.PruneStorage(ctx, archiveDir, PruneStorageInput{
+		Categories:    []string{db.StorageCategoryMediaOrNoise},
+		OlderThanDays: 106752,
+	}); err == nil {
+		t.Fatal("expected PruneStorage to reject older_than_days=106752")
+	}
+	if _, err := os.Stat(recentPath); err != nil {
+		t.Fatalf("recent audio must remain untouched after rejected overflow prune: %v", err)
+	}
+
+	// MaxPruneOlderThanDays (36500 = ~100 years) uses AddDate safely and must NOT delete recent 2026 audio.
+	res, err := svc.PruneStorage(ctx, archiveDir, PruneStorageInput{
+		Categories:    []string{db.StorageCategoryMediaOrNoise},
+		OlderThanDays: MaxPruneOlderThanDays,
+	})
+	if err != nil {
+		t.Fatalf("PruneStorage(MaxPruneOlderThanDays): %v", err)
+	}
+	if res.SessionsPruned != 0 || res.FilesDeleted != 0 {
+		t.Fatalf("expected 0 pruned for 100-year retention on recent session, got %+v", res)
+	}
+	if _, err := os.Stat(recentPath); err != nil {
+		t.Fatalf("recent audio was unexpectedly deleted: %v", err)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -862,10 +863,11 @@ func (s *Service) RerunSessionStage(ctx context.Context, sessionID, stage string
 }
 
 const (
-	backupFilePrefix     = "heard-backup-"
-	backupFileSuffix     = ".db"
-	backupTimestampFmt   = "20060102T150405.000Z"
-	defaultBackupKeepCnt = 7
+	backupFilePrefix      = "heard-backup-"
+	backupFileSuffix      = ".db"
+	backupTimestampFmt    = "20060102T150405.000Z"
+	defaultBackupKeepCnt  = 7
+	MaxPruneOlderThanDays = 36500
 )
 
 type StorageOpsConfig struct {
@@ -918,6 +920,10 @@ func (s *Service) GetStorageBreakdown(ctx context.Context, archiveDir string) (S
 	if err != nil {
 		return StorageBreakdown{}, fmt.Errorf("list active archive assets: %w", err)
 	}
+	rawRows, err := s.store.ListActiveRawRecordingArchives(ctx)
+	if err != nil {
+		return StorageBreakdown{}, fmt.Errorf("list active raw recording archives: %w", err)
+	}
 
 	resolvedArchive := s.effectiveArchiveDir(archiveDir)
 	absArchive := ""
@@ -958,6 +964,25 @@ func (s *Service) GetStorageBreakdown(ctx context.Context, archiveDir string) (S
 			agg.hasDup = true
 		} else {
 			agg.hasNoise = true
+		}
+	}
+
+	// Include active/un-sliced/failed raw_recordings deduplicated by storage_path so large
+	// raw archive files without audio_assets are still visible under the protected normal category.
+	for _, r := range rawRows {
+		agg, ok := byPath[r.StoragePath]
+		if !ok {
+			byPath[r.StoragePath] = &pathAgg{
+				hasNormal: true,
+				dbBytes:   r.ByteSize,
+			}
+			continue
+		}
+		if r.ByteSize > agg.dbBytes {
+			agg.dbBytes = r.ByteSize
+		}
+		if r.Status == "queued" || r.Status == "processing" {
+			agg.hasNormal = true
 		}
 	}
 
@@ -1040,8 +1065,8 @@ func (s *Service) PruneStorage(ctx context.Context, archiveDir string, in PruneS
 	if len(in.Categories) == 0 {
 		return PruneStorageOutput{}, validationErrorf("categories must contain at least one of media_or_noise or folded_duplicate")
 	}
-	if in.OlderThanDays < 0 {
-		return PruneStorageOutput{}, validationErrorf("older_than_days must be >= 0")
+	if in.OlderThanDays < 0 || in.OlderThanDays > MaxPruneOlderThanDays {
+		return PruneStorageOutput{}, validationErrorf("older_than_days must be between 0 and %d", MaxPruneOlderThanDays)
 	}
 
 	normalizedCats := make([]string, 0, len(in.Categories))
@@ -1055,14 +1080,28 @@ func (s *Service) PruneStorage(ctx context.Context, archiveDir string, in PruneS
 		}
 	}
 
-	now := s.now()
+	now := s.now().UTC()
 	var cutoff *time.Time
 	if in.OlderThanDays > 0 {
-		c := now.Add(-time.Duration(in.OlderThanDays) * 24 * time.Hour)
+		c := now.AddDate(0, 0, -in.OlderThanDays)
+		if c.After(now) {
+			return PruneStorageOutput{}, validationErrorf("older_than_days %d produced an invalid future cutoff", in.OlderThanDays)
+		}
 		cutoff = &c
 	}
 
-	dbRes, err := s.store.MarkSessionsAudioPruned(ctx, normalizedCats, cutoff, now)
+	var unlinkFn func(storagePath string) (bool, int64, error)
+	if resolvedArchive := s.effectiveArchiveDir(archiveDir); resolvedArchive != "" {
+		absArchive, err := filepath.Abs(resolvedArchive)
+		if err != nil {
+			return PruneStorageOutput{}, fmt.Errorf("resolve archive directory: %w", err)
+		}
+		unlinkFn = func(storagePath string) (bool, int64, error) {
+			return removeConfinedArchiveFileWithSize(absArchive, storagePath)
+		}
+	}
+
+	dbRes, err := s.store.PruneSessionsAudioWithUnlink(ctx, normalizedCats, cutoff, now, unlinkFn)
 	if err != nil {
 		if valErr, ok := errors.AsType[*db.ValidationError](err); ok {
 			return PruneStorageOutput{}, &ValidationError{Msg: valErr.Msg}
@@ -1070,39 +1109,14 @@ func (s *Service) PruneStorage(ctx context.Context, archiveDir string, in PruneS
 		return PruneStorageOutput{}, fmt.Errorf("prune session audio: %w", err)
 	}
 
-	out := PruneStorageOutput{
+	return PruneStorageOutput{
 		Categories:     normalizedCats,
 		OlderThanDays:  in.OlderThanDays,
 		SessionsPruned: dbRes.SessionsPruned,
-	}
-
-	resolvedArchive := s.effectiveArchiveDir(archiveDir)
-	if resolvedArchive == "" || len(dbRes.ExclusivePaths) == 0 {
-		return out, nil
-	}
-	absArchive, err := filepath.Abs(resolvedArchive)
-	if err != nil {
-		out.FilesSkipped = len(dbRes.ExclusivePaths)
-		return out, nil
-	}
-
-	for _, storagePath := range dbRes.ExclusivePaths {
-		var freedBytes int64
-		removed, rmErr := s.store.RemoveUnreferencedArchivePath(ctx, storagePath, func() (bool, error) {
-			ok, sz, err := removeConfinedArchiveFileWithSize(absArchive, storagePath)
-			freedBytes = sz
-			return ok, err
-		})
-		if rmErr != nil {
-			out.FilesSkipped++
-			continue
-		}
-		if removed {
-			out.FilesDeleted++
-			out.BytesFreed += freedBytes
-		}
-	}
-	return out, nil
+		FilesDeleted:   dbRes.FilesDeleted,
+		BytesFreed:     dbRes.BytesFreed,
+		FilesSkipped:   dbRes.FilesSkipped,
+	}, nil
 }
 
 func statConfinedArchiveFile(archiveDir, storagePath string) (int64, bool, error) {
@@ -1176,6 +1190,9 @@ type CreateBackupOutput struct {
 }
 
 func (s *Service) CreateBackup(ctx context.Context, backupDir string, keepCount int) (CreateBackupOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return CreateBackupOutput{}, err
+	}
 	dir := s.effectiveBackupDir(backupDir)
 	if dir == "" {
 		return CreateBackupOutput{}, validationErrorf("backup directory is not configured")
@@ -1191,6 +1208,9 @@ func (s *Service) CreateBackup(ctx context.Context, backupDir string, keepCount 
 	s.backupMu.Lock()
 	defer s.backupMu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return CreateBackupOutput{}, err
+	}
 	if err := os.MkdirAll(absDir, 0o700); err != nil {
 		return CreateBackupOutput{}, fmt.Errorf("create backup directory: %w", err)
 	}
@@ -1199,9 +1219,17 @@ func (s *Service) CreateBackup(ctx context.Context, backupDir string, keepCount 
 	filename := backupFilePrefix + now.Format(backupTimestampFmt) + backupFileSuffix
 	destPath := filepath.Join(absDir, filename)
 	// Avoid same-millisecond filename collisions on rapid sequential triggers.
+	// Return immediately on real filesystem errors (e.g. EACCES/EIO) or context cancellation.
 	for i := 1; ; i++ {
-		if _, statErr := os.Lstat(destPath); errors.Is(statErr, os.ErrNotExist) {
+		if err := ctx.Err(); err != nil {
+			return CreateBackupOutput{}, err
+		}
+		_, statErr := os.Lstat(destPath)
+		if errors.Is(statErr, os.ErrNotExist) {
 			break
+		}
+		if statErr != nil {
+			return CreateBackupOutput{}, fmt.Errorf("probe backup destination %q: %w", destPath, statErr)
 		}
 		filename = fmt.Sprintf("%s%s-%d%s", backupFilePrefix, now.Format(backupTimestampFmt), i, backupFileSuffix)
 		destPath = filepath.Join(absDir, filename)
@@ -1257,53 +1285,96 @@ func (s *Service) ListBackups(ctx context.Context, backupDir string) ([]BackupIn
 		return nil, fmt.Errorf("read backup directory: %w", err)
 	}
 
-	var out []BackupInfo
+	type listedItem struct {
+		info      BackupInfo
+		createdAt time.Time
+		seq       int
+	}
+	var items []listedItem
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
 		name := entry.Name()
-		if !isManagedBackupFilename(name) {
+		createdAt, seq, ok := parseManagedBackupFilename(name)
+		if !ok {
 			continue
 		}
 		linfo, lerr := os.Lstat(filepath.Join(absDir, name))
 		if lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
 			continue
 		}
-		createdAt := parseBackupCreatedAt(name, linfo.ModTime().UTC())
-		out = append(out, BackupInfo{
-			Filename:  name,
-			ByteSize:  linfo.Size(),
-			CreatedAt: createdAt.Format(time.RFC3339Nano),
+		items = append(items, listedItem{
+			info: BackupInfo{
+				Filename:  name,
+				ByteSize:  linfo.Size(),
+				CreatedAt: createdAt.Format(time.RFC3339Nano),
+			},
+			createdAt: createdAt,
+			seq:       seq,
 		})
 	}
 
-	slices.SortFunc(out, func(a, b BackupInfo) int {
-		if c := cmp.Compare(b.CreatedAt, a.CreatedAt); c != 0 {
+	slices.SortFunc(items, func(a, b listedItem) int {
+		if c := b.createdAt.Compare(a.createdAt); c != 0 {
 			return c
 		}
-		return cmp.Compare(b.Filename, a.Filename)
+		if c := cmp.Compare(b.seq, a.seq); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.info.Filename, a.info.Filename)
 	})
-	if out == nil {
-		out = []BackupInfo{}
+	out := make([]BackupInfo, len(items))
+	for i, it := range items {
+		out[i] = it.info
 	}
 	return out, nil
 }
 
-func isManagedBackupFilename(name string) bool {
-	return strings.HasPrefix(name, backupFilePrefix) && strings.HasSuffix(name, backupFileSuffix)
-}
-
-func parseBackupCreatedAt(filename string, fallback time.Time) time.Time {
-	trimmed := strings.TrimPrefix(filename, backupFilePrefix)
-	trimmed = strings.TrimSuffix(trimmed, backupFileSuffix)
-	if dash := strings.IndexByte(trimmed, '-'); dash > 0 {
-		trimmed = trimmed[:dash]
+// parseManagedBackupFilename strictly matches only program-generated snapshot filenames:
+//   - heard-backup-20060102T150405.000Z.db
+//   - heard-backup-20060102T150405.000Z-<positive-integer>.db
+// Custom-named files (e.g. heard-backup-important-manual.db) return ok=false and are
+// never listed as managed snapshots or deleted by rotation.
+func parseManagedBackupFilename(name string) (time.Time, int, bool) {
+	if !strings.HasPrefix(name, backupFilePrefix) || !strings.HasSuffix(name, backupFileSuffix) {
+		return time.Time{}, 0, false
 	}
-	if t, err := time.Parse(backupTimestampFmt, trimmed); err == nil {
-		return t.UTC()
+	body := strings.TrimSuffix(strings.TrimPrefix(name, backupFilePrefix), backupFileSuffix)
+	tsLen := len(backupTimestampFmt)
+	if len(body) < tsLen {
+		return time.Time{}, 0, false
 	}
-	return fallback.UTC()
+	tsPart := body[:tsLen]
+	seq := 0
+	if len(body) > tsLen {
+		if body[tsLen] != '-' {
+			return time.Time{}, 0, false
+		}
+		seqPart := body[tsLen+1:]
+		if len(seqPart) == 0 || seqPart[0] < '1' || seqPart[0] > '9' {
+			return time.Time{}, 0, false
+		}
+		for i := 1; i < len(seqPart); i++ {
+			if seqPart[i] < '0' || seqPart[i] > '9' {
+				return time.Time{}, 0, false
+			}
+		}
+		n, err := strconv.Atoi(seqPart)
+		if err != nil || n <= 0 {
+			return time.Time{}, 0, false
+		}
+		seq = n
+	}
+	t, err := time.Parse(backupTimestampFmt, tsPart)
+	if err != nil {
+		return time.Time{}, 0, false
+	}
+	utc := t.UTC()
+	if utc.Format(backupTimestampFmt) != tsPart {
+		return time.Time{}, 0, false
+	}
+	return utc, seq, true
 }
 
 func rotateBackups(absDir string, keepCount int) (pruned int, remaining int, err error) {
@@ -1317,6 +1388,7 @@ func rotateBackups(absDir string, keepCount int) (pruned int, remaining int, err
 	type item struct {
 		name      string
 		createdAt time.Time
+		seq       int
 	}
 	var items []item
 	for _, entry := range entries {
@@ -1324,7 +1396,8 @@ func rotateBackups(absDir string, keepCount int) (pruned int, remaining int, err
 			continue
 		}
 		name := entry.Name()
-		if !isManagedBackupFilename(name) {
+		createdAt, seq, ok := parseManagedBackupFilename(name)
+		if !ok {
 			continue
 		}
 		linfo, lerr := os.Lstat(filepath.Join(absDir, name))
@@ -1333,11 +1406,15 @@ func rotateBackups(absDir string, keepCount int) (pruned int, remaining int, err
 		}
 		items = append(items, item{
 			name:      name,
-			createdAt: parseBackupCreatedAt(name, linfo.ModTime().UTC()),
+			createdAt: createdAt,
+			seq:       seq,
 		})
 	}
 	slices.SortFunc(items, func(a, b item) int {
 		if c := b.createdAt.Compare(a.createdAt); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.seq, a.seq); c != 0 {
 			return c
 		}
 		return cmp.Compare(b.name, a.name)
