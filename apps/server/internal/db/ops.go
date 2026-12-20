@@ -1,12 +1,16 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
+	"uuid"
 )
 
 const (
@@ -14,7 +18,11 @@ const (
 	MaxJobsListLimit     = 200
 )
 
-var ErrJobNotRetryable = errors.New("job is not in failed state")
+var (
+	ErrJobNotRetryable     = errors.New("job is not in failed state")
+	ErrSessionNotDone      = errors.New("session is not in done state")
+	ErrSessionHasActiveJob = errors.New("session already has an active processing job")
+)
 
 func (s *Store) ListJobs(ctx context.Context, status string, limit int) ([]Job, error) {
 	status = strings.TrimSpace(status)
@@ -306,16 +314,32 @@ func (s *Store) RetryAllFailedJobs(ctx context.Context, now time.Time) (RetryAll
 	return result, nil
 }
 
+type DeleteSessionResult struct {
+	ExclusivePaths     []string
+	UnfoldedSessionIDs []string
+}
+
 // DeleteSession deletes the session and all dependent rows atomically and returns
 // the distinct storage_path values that were exclusively referenced by this session's
 // audio assets (not referenced by any remaining asset in another session).
 func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, error) {
+	res, err := s.DeleteSessionWithOptions(ctx, sessionID, false, time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	return res.ExclusivePaths, nil
+}
+
+func (s *Store) DeleteSessionWithOptions(ctx context.Context, sessionID string, enqueueVoiceprint bool, now time.Time) (DeleteSessionResult, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
-		return nil, &ValidationError{Msg: "session_id is required"}
+		return DeleteSessionResult{}, &ValidationError{Msg: "session_id is required"}
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
 
-	var exclusivePaths []string
+	var result DeleteSessionResult
 	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
 		var exists int
 		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id = ?`, sessionID).Scan(&exists); err != nil {
@@ -350,7 +374,7 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, 
 				_ = rows.Close()
 				return fmt.Errorf("scan archive path: %w", err)
 			}
-			exclusivePaths = append(exclusivePaths, p)
+			result.ExclusivePaths = append(result.ExclusivePaths, p)
 		}
 		if err := rows.Err(); err != nil {
 			_ = rows.Close()
@@ -410,6 +434,7 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, 
 			return fmt.Errorf("query direct duplicate children of %s: %w", sessionID, err)
 		}
 		directChildren := make(map[string]bool)
+		var directChildOrder []string
 		for childRows.Next() {
 			var cid string
 			if err := childRows.Scan(&cid); err != nil {
@@ -417,6 +442,7 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, 
 				return fmt.Errorf("scan direct duplicate child: %w", err)
 			}
 			directChildren[cid] = true
+			directChildOrder = append(directChildOrder, cid)
 		}
 		if err := childRows.Err(); err != nil {
 			_ = childRows.Close()
@@ -426,7 +452,7 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, 
 			return fmt.Errorf("close direct duplicate children: %w", err)
 		}
 
-		nowStr := FormatTimestamp(time.Now().UTC())
+		nowStr := FormatTimestamp(now)
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE sessions
 			SET duplicate_of_session_id = '', updated_at = ?
@@ -441,6 +467,8 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, 
 			`DELETE FROM edit_drafts WHERE session_id = ?`,
 			`DELETE FROM speaker_embeddings WHERE session_id = ?`,
 			`DELETE FROM voiceprint_revocations WHERE session_id = ?`,
+			`DELETE FROM voiceprint_attempts WHERE session_id = ?`,
+			`DELETE FROM correction_glossary_hits WHERE session_id = ?`,
 			`DELETE FROM jobs WHERE session_id = ?`,
 			`DELETE FROM session_speakers WHERE session_id = ?`,
 			`DELETE FROM audio_assets WHERE session_id = ?`,
@@ -449,6 +477,11 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, 
 			if _, err := tx.ExecContext(ctx, stmt, sessionID); err != nil {
 				return fmt.Errorf("delete session %s (%s): %w", sessionID, stmt, err)
 			}
+		}
+
+		candidateUnfolded := make(map[string]bool, len(directChildren))
+		for _, cid := range directChildOrder {
+			candidateUnfolded[cid] = true
 		}
 
 		if isDualTarget && hasTargetMeta {
@@ -481,8 +514,47 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, 
 				if ext.duplicateOf == "" && !directChildren[ext.id] {
 					continue
 				}
+				candidateUnfolded[ext.id] = true
 				if err := reconcileExternalSessionTx(ctx, tx, ext, nowStr); err != nil {
 					return err
+				}
+			}
+		}
+
+		if len(candidateUnfolded) > 0 {
+			ids := make([]string, 0, len(candidateUnfolded))
+			for id := range candidateUnfolded {
+				ids = append(ids, id)
+			}
+			slices.Sort(ids)
+			for _, uid := range ids {
+				var (
+					uStatus    string
+					uKind      string
+					uDupOf     string
+					uAssetID   sql.NullString
+				)
+				if err := tx.QueryRowContext(ctx, `
+					SELECT status, kind, duplicate_of_session_id, primary_asset_id
+					FROM sessions
+					WHERE id = ?
+				`, uid).Scan(&uStatus, &uKind, &uDupOf, &uAssetID); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						continue
+					}
+					return fmt.Errorf("inspect unfolded session %s: %w", uid, err)
+				}
+				if uDupOf != "" {
+					continue
+				}
+				result.UnfoldedSessionIDs = append(result.UnfoldedSessionIDs, uid)
+				if err := ClearVoiceprintAttemptsTx(ctx, tx, uid); err != nil {
+					return err
+				}
+				if enqueueVoiceprint && uStatus == "done" && uKind != SessionKindMediaOrNoise {
+					if _, _, err := EnqueueVoiceprintJobTx(ctx, tx, uid, uAssetID.String, "queued", nowStr); err != nil {
+						return fmt.Errorf("enqueue voiceprint job for unfolded session %s: %w", uid, err)
+					}
 				}
 			}
 		}
@@ -529,9 +601,285 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) ([]string, 
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return DeleteSessionResult{}, err
 	}
-	return exclusivePaths, nil
+	return result, nil
+}
+
+// EnqueueSessionStageRerun enqueues a cognitive stage rerun job ("correct", "summarize", or "embed")
+// for a completed ('done') session without re-transcribing audio.
+func (s *Store) EnqueueSessionStageRerun(ctx context.Context, sessionID, stage string, now time.Time) (Job, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	stage = strings.ToLower(strings.TrimSpace(stage))
+	if sessionID == "" {
+		return Job{}, &ValidationError{Msg: "session_id is required"}
+	}
+	var jobType string
+	switch stage {
+	case "correct":
+		jobType = "rerun_correct"
+	case "summarize":
+		jobType = "rerun_summarize"
+	case "embed":
+		jobType = "rerun_embed"
+	default:
+		return Job{}, &ValidationError{Msg: fmt.Sprintf("invalid rerun stage %q (expected correct, summarize, or embed)", stage)}
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := FormatTimestamp(now)
+
+	var created Job
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		var (
+			sessStatus     string
+			primaryAssetID sql.NullString
+		)
+		if err := tx.QueryRowContext(ctx, `
+			SELECT status, primary_asset_id FROM sessions WHERE id = ?
+		`, sessionID).Scan(&sessStatus, &primaryAssetID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return sql.ErrNoRows
+			}
+			return fmt.Errorf("load session %s for stage rerun: %w", sessionID, err)
+		}
+		if sessStatus != "done" {
+			return fmt.Errorf("session %q has status %q: %w", sessionID, sessStatus, ErrSessionNotDone)
+		}
+
+		var hasActiveJob bool
+		if err := tx.QueryRowContext(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM jobs
+				WHERE session_id = ?
+				  AND job_type != 'voiceprint'
+				  AND status IN ('queued', 'processing')
+			)
+		`, sessionID).Scan(&hasActiveJob); err != nil {
+			return fmt.Errorf("check active jobs for session %s rerun: %w", sessionID, err)
+		}
+		if hasActiveJob {
+			return fmt.Errorf("session %q: %w", sessionID, ErrSessionHasActiveJob)
+		}
+
+		assetID := strings.TrimSpace(primaryAssetID.String)
+		if assetID == "" {
+			if err := tx.QueryRowContext(ctx, `
+				SELECT id FROM audio_assets
+				WHERE session_id = ?
+				ORDER BY CASE WHEN role = 'primary' THEN 0 ELSE 1 END, chunk_index ASC, id ASC
+				LIMIT 1
+			`, sessionID).Scan(&assetID); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return &ValidationError{Msg: fmt.Sprintf("session %q has no audio assets", sessionID)}
+				}
+				return fmt.Errorf("lookup primary asset for session %s rerun: %w", sessionID, err)
+			}
+		}
+
+		if stage == "correct" {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE audio_assets
+				SET correction_done = 0
+				WHERE session_id = ? AND role = 'primary'
+			`, sessionID); err != nil {
+				return fmt.Errorf("reset correction_done for session %s rerun: %w", sessionID, err)
+			}
+		}
+
+		jobID := uuid.NewV7().String()
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO jobs (
+				id, session_id, asset_id, raw_recording_id, job_type, status, stage,
+				attempts, max_attempts, created_at, updated_at
+			) VALUES (?, ?, ?, NULL, ?, 'queued', 'queued', 0, 3, ?, ?)
+		`, jobID, sessionID, assetID, jobType, nowStr, nowStr); err != nil {
+			return fmt.Errorf("insert stage rerun job (%s/%s): %w", sessionID, jobType, err)
+		}
+
+		created = Job{
+			ID:          jobID,
+			SessionID:   sessionID,
+			AssetID:     assetID,
+			JobType:     jobType,
+			Status:      "queued",
+			Stage:       "queued",
+			Attempts:    0,
+			MaxAttempts: 3,
+			CreatedAt:   nowStr,
+			UpdatedAt:   nowStr,
+		}
+		return nil
+	})
+	if err != nil {
+		return Job{}, err
+	}
+	return created, nil
+}
+
+// RefreshSessionSemanticChunkSpeakerNameTx synchronously updates speaker display name prefixes
+// in semantic_chunks.text for a session while preserving embedding blobs and chunk IDs.
+func RefreshSessionSemanticChunkSpeakerNameTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	sessionID string,
+	speakerLabel string,
+	oldDisplayName string,
+	newDisplayName string,
+) error {
+	sessionID = strings.TrimSpace(sessionID)
+	speakerLabel = strings.TrimSpace(speakerLabel)
+	if sessionID == "" || speakerLabel == "" {
+		return nil
+	}
+	targetPrefix := cmp.Or(strings.TrimSpace(newDisplayName), speakerLabel)
+	oldDisplayName = strings.TrimSpace(oldDisplayName)
+
+	var oldPrefixes []string
+	if speakerLabel != targetPrefix {
+		oldPrefixes = append(oldPrefixes, speakerLabel)
+	}
+	if oldDisplayName != "" && oldDisplayName != targetPrefix && oldDisplayName != speakerLabel {
+		var otherUsesOld bool
+		if err := tx.QueryRowContext(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM session_speakers
+				WHERE session_id = ? AND speaker_label != ? AND display_name = ?
+			)
+		`, sessionID, speakerLabel, oldDisplayName).Scan(&otherUsesOld); err != nil {
+			return fmt.Errorf("check shared speaker display_name %q in session %s: %w", oldDisplayName, sessionID, err)
+		}
+		if !otherUsesOld {
+			oldPrefixes = append(oldPrefixes, oldDisplayName)
+		}
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, speaker_labels_json, text
+		FROM semantic_chunks
+		WHERE session_id = ?
+	`, sessionID)
+	if err != nil {
+		return fmt.Errorf("query semantic_chunks for speaker refresh (%s): %w", sessionID, err)
+	}
+	type chunkRow struct {
+		id     string
+		labels []string
+		text   string
+	}
+	var chunks []chunkRow
+	for rows.Next() {
+		var (
+			id, labelsJSON, text string
+		)
+		if err := rows.Scan(&id, &labelsJSON, &text); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan semantic_chunk for speaker refresh: %w", err)
+		}
+		var labels []string
+		if strings.TrimSpace(labelsJSON) != "" {
+			_ = json.Unmarshal([]byte(labelsJSON), &labels)
+		}
+		if len(labels) > 0 && !slices.Contains(labels, speakerLabel) {
+			continue
+		}
+		chunks = append(chunks, chunkRow{id: id, labels: labels, text: text})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate semantic_chunks for speaker refresh: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close semantic_chunks for speaker refresh: %w", err)
+	}
+
+	// Load transcript segment effective texts for this session so multi-speaker chunks
+	// that already received a pre-matched voiceprint display name (differing from
+	// session_speakers.display_name) are still accurately refreshed by speaker_label.
+	targetSegTexts := make(map[string]bool)
+	otherSegTexts := make(map[string]bool)
+	segRows, err := tx.QueryContext(ctx, `
+		SELECT speaker_label, COALESCE(NULLIF(corrected_text, ''), text)
+		FROM transcript_segments
+		WHERE session_id = ?
+	`, sessionID)
+	if err != nil {
+		return fmt.Errorf("query transcript_segments for speaker refresh (%s): %w", sessionID, err)
+	}
+	for segRows.Next() {
+		var lbl, txt string
+		if err := segRows.Scan(&lbl, &txt); err != nil {
+			_ = segRows.Close()
+			return fmt.Errorf("scan transcript_segment for speaker refresh: %w", err)
+		}
+		trimmed := strings.TrimSpace(txt)
+		if trimmed == "" {
+			continue
+		}
+		if lbl == speakerLabel {
+			targetSegTexts[trimmed] = true
+		} else {
+			otherSegTexts[trimmed] = true
+		}
+	}
+	if err := segRows.Err(); err != nil {
+		_ = segRows.Close()
+		return fmt.Errorf("iterate transcript_segments for speaker refresh: %w", err)
+	}
+	if err := segRows.Close(); err != nil {
+		return fmt.Errorf("close transcript_segments for speaker refresh: %w", err)
+	}
+
+	splitChunkSpeakerLine := func(line string) (tsPrefix, speakerPrefix, rest string, ok bool) {
+		body := line
+		if strings.HasPrefix(body, "[") {
+			if closeIdx := strings.Index(body, "] "); closeIdx > 1 {
+				// Distinguish timestamp "[00:00] " from speaker label "[我]: ".
+				candTS := body[:closeIdx+2]
+				if !strings.HasPrefix(body[closeIdx+1:], ":") {
+					tsPrefix = candTS
+					body = body[closeIdx+2:]
+				}
+			}
+		}
+		sp, r, found := strings.Cut(body, ": ")
+		if !found || sp == "" {
+			return "", "", "", false
+		}
+		return tsPrefix, sp, r, true
+	}
+
+	for _, ch := range chunks {
+		onlyTargetSpeaker := len(ch.labels) == 1 && ch.labels[0] == speakerLabel
+		lines := strings.Split(ch.text, "\n")
+		changed := false
+		for i, line := range lines {
+			tsPrefix, curPrefix, rest, ok := splitChunkSpeakerLine(line)
+			if !ok || curPrefix == targetPrefix {
+				continue
+			}
+			shouldReplace := onlyTargetSpeaker || slices.Contains(oldPrefixes, curPrefix)
+			if !shouldReplace {
+				trimmedRest := strings.TrimSpace(rest)
+				if targetSegTexts[trimmedRest] && !otherSegTexts[trimmedRest] {
+					shouldReplace = true
+				}
+			}
+			if shouldReplace {
+				lines[i] = tsPrefix + targetPrefix + ": " + rest
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		newText := strings.Join(lines, "\n")
+		if _, err := tx.ExecContext(ctx, `UPDATE semantic_chunks SET text = ? WHERE id = ?`, newText, ch.id); err != nil {
+			return fmt.Errorf("update semantic_chunk %s speaker prefix: %w", ch.id, err)
+		}
+	}
+	return nil
 }
 
 // RemoveUnreferencedArchivePath acquires SQLite's immediate write lock, verifies

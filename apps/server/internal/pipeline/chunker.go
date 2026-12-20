@@ -27,6 +27,17 @@ type chunkPiece struct {
 }
 
 func BuildSemanticChunks(sessionID string, segments []db.TranscriptSegment, minRunes, maxRunes int, createdAt string) []db.SemanticChunk {
+	return BuildSemanticChunksWithDisplayNames(sessionID, segments, nil, minRunes, maxRunes, createdAt)
+}
+
+func BuildSemanticChunksWithDisplayNames(
+	sessionID string,
+	segments []db.TranscriptSegment,
+	displayNames map[string]string,
+	minRunes int,
+	maxRunes int,
+	createdAt string,
+) []db.SemanticChunk {
 	if len(segments) == 0 {
 		return nil
 	}
@@ -104,7 +115,11 @@ func BuildSemanticChunks(sessionID string, segments []db.TranscriptSegment, minR
 		if speaker == "" {
 			speaker = "spk_0"
 		}
-		prefix := speaker + ": "
+		displaySpeaker := speaker
+		if dn := strings.TrimSpace(displayNames[speaker]); dn != "" {
+			displaySpeaker = dn
+		}
+		prefix := displaySpeaker + ": "
 		prefixRunes := utf8.RuneCountInString(prefix)
 		runes := []rune(text)
 		totalContent := len(runes)

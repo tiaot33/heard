@@ -96,9 +96,94 @@ def recommend_thresholds(
     return {"T_high": t_high, "T_low": t_low, "margin": margin}
 
 
+def top_k_mean(scores: list[float], top_k: int = 3) -> float:
+    if not scores:
+        return 0.0
+    k = min(max(1, top_k), len(scores))
+    top = sorted(scores, reverse=True)[:k]
+    return float(sum(top) / k)
+
+
+def score_gallery_fused(
+    probe_vec: np.ndarray,
+    probe_device: str,
+    gallery: list[tuple[SampleItem, np.ndarray]],
+    top_k: int = 3,
+) -> dict[str, tuple[float, bool]]:
+    """Score a probe against a multi-prototype gallery using the exact fusion formula in Go matcher.go."""
+    import numpy as np
+
+    k = max(1, top_k)
+    probe_dev = probe_device.strip()
+    groups: dict[str, tuple[list[float], list[float]]] = {}
+    for item, vec in gallery:
+        sim = float(np.clip(np.dot(probe_vec, vec), -1.0, 1.0))
+        same_scores, all_scores = groups.setdefault(item.speaker, ([], []))
+        all_scores.append(sim)
+        if probe_dev and item.device.strip() == probe_dev:
+            same_scores.append(sim)
+
+    out: dict[str, tuple[float, bool]] = {}
+    for speaker, (same_scores, all_scores) in groups.items():
+        all_score = top_k_mean(all_scores, k)
+        score = all_score
+        same_device = False
+        if same_scores:
+            same_score = top_k_mean(same_scores, k)
+            w = min(len(same_scores), k) / float(k)
+            blended = w * same_score + (1.0 - w) * all_score
+            if blended > score:
+                score = blended
+            same_device = same_score >= all_score
+        out[speaker] = (round(score, 4), same_device)
+    return out
+
+
+def evaluate_gallery_fused(
+    samples: list[SampleItem],
+    vectors: dict[str, np.ndarray],
+    top_k: int = 3,
+) -> dict[str, Any]:
+    """Leave-one-out gallery evaluation aligned with Go voiceprint.ScoreGallery."""
+    valid = [(s, vectors[s.sample_id]) for s in samples if s.sample_id in vectors]
+    same_device: list[float] = []
+    cross_device: list[float] = []
+    imposter: list[float] = []
+
+    for idx, (probe, probe_vec) in enumerate(valid):
+        gallery = valid[:idx] + valid[idx + 1 :]
+        if not gallery:
+            continue
+        scored = score_gallery_fused(probe_vec, probe.device, gallery, top_k=top_k)
+        for speaker, (score, used_same_device) in scored.items():
+            if speaker == probe.speaker:
+                if used_same_device:
+                    same_device.append(score)
+                else:
+                    cross_device.append(score)
+            else:
+                imposter.append(score)
+
+    eer_all, eer_th = compute_eer(same_device + cross_device, imposter)
+    eer_cross, _ = compute_eer(cross_device, imposter)
+    return {
+        "top_k": max(1, top_k),
+        "status": "ok" if eer_all is not None else "insufficient_data",
+        "cross_device_status": "ok" if eer_cross is not None else "insufficient_data",
+        "same_device": summarize_scores(same_device),
+        "cross_device": summarize_scores(cross_device),
+        "imposter": summarize_scores(imposter),
+        "eer_all": eer_all,
+        "eer_cross_device": eer_cross,
+        "eer_threshold": eer_th,
+        "recommended": recommend_thresholds(same_device, cross_device, imposter),
+    }
+
+
 def evaluate_embeddings(
     samples: list[SampleItem],
     vectors: dict[str, np.ndarray],
+    top_k: int = 3,
 ) -> dict[str, Any]:
     import numpy as np
 
@@ -121,6 +206,7 @@ def evaluate_embeddings(
 
     eer_all, eer_th = compute_eer(same_device + cross_device, imposter)
     eer_cross, _ = compute_eer(cross_device, imposter)
+    gallery_eval = evaluate_gallery_fused(samples, vectors, top_k=top_k)
     return {
         "status": "ok" if eer_all is not None else "insufficient_data",
         "cross_device_status": "ok" if eer_cross is not None else "insufficient_data",
@@ -130,7 +216,8 @@ def evaluate_embeddings(
         "eer_all": eer_all,
         "eer_cross_device": eer_cross,
         "eer_threshold": eer_th,
-        "recommended": recommend_thresholds(same_device, cross_device, imposter),
+        "recommended": gallery_eval["recommended"] or recommend_thresholds(same_device, cross_device, imposter),
+        "gallery_eval": gallery_eval,
     }
 
 

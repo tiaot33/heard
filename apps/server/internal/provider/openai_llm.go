@@ -365,7 +365,29 @@ func buildSummarizeUserPrompt(req SummarizeRequest) string {
 		fmt.Fprintf(&b, "- 时长: %d 秒\n", req.DurationMs/1000)
 	}
 	if len(req.Speakers) > 0 {
-		fmt.Fprintf(&b, "- 说话人标签: %s\n", strings.Join(req.Speakers, ", "))
+		var (
+			sessionSpeakers []string
+			knownContacts   []string
+		)
+		for _, sp := range req.Speakers {
+			trimmed := strings.TrimSpace(sp)
+			if trimmed == "" {
+				continue
+			}
+			if contact, ok := strings.CutPrefix(trimmed, "contact:"); ok {
+				if c := strings.TrimSpace(contact); c != "" && !slices.Contains(knownContacts, c) {
+					knownContacts = append(knownContacts, c)
+				}
+				continue
+			}
+			sessionSpeakers = append(sessionSpeakers, trimmed)
+		}
+		if len(sessionSpeakers) > 0 {
+			fmt.Fprintf(&b, "- 说话人标签: %s\n", strings.Join(sessionSpeakers, ", "))
+		}
+		if len(knownContacts) > 0 {
+			fmt.Fprintf(&b, "- 已知联系人参考（供准确识别人名拼写，勿强行套用未发言人）: %s\n", strings.Join(knownContacts, ", "))
+		}
 	}
 	if len(req.ExistingTags) > 0 {
 		fmt.Fprintf(&b, "- 已有标签: %s\n", strings.Join(req.ExistingTags, ", "))

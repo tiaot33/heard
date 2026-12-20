@@ -115,9 +115,13 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	vpConfigured := vpCfg.Enabled && vpCfg.Extractor != nil && (vpCfg.ModelID != "" || vpCfg.ModelIDFunc != nil)
 
 	var claimTypes []string
+	hasCognitive := cfg.LLM != nil || cfg.Embedding != nil || cfg.Corrector != nil
 	if cfg.SliceOnly {
 		if vadEnabled {
 			claimTypes = append(claimTypes, "slice")
+		}
+		if hasCognitive {
+			claimTypes = append(claimTypes, "rerun_correct", "rerun_summarize", "rerun_embed")
 		}
 		if vpConfigured {
 			claimTypes = append(claimTypes, "voiceprint")
@@ -126,13 +130,16 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 			return nil, errors.New("slice-only pipeline worker requires VAD or voiceprint to be enabled")
 		}
 	} else {
-		if cfg.ASR == nil && !vpConfigured {
+		if cfg.ASR == nil && !vpConfigured && !hasCognitive {
 			return nil, errors.New("pipeline ASR provider is required")
 		}
 		if cfg.ASR != nil {
 			claimTypes = append(claimTypes, "slice", "transcribe")
 		} else if vadEnabled {
 			claimTypes = append(claimTypes, "slice")
+		}
+		if cfg.ASR != nil || hasCognitive {
+			claimTypes = append(claimTypes, "rerun_correct", "rerun_summarize", "rerun_embed")
 		}
 		if vpConfigured {
 			claimTypes = append(claimTypes, "voiceprint")
@@ -355,6 +362,12 @@ func (w *Worker) executeJob(ctx context.Context, job db.Job) error {
 		err = w.runSliceJob(jobCtx, job)
 	case "voiceprint":
 		err = w.runVoiceprintJob(jobCtx, job)
+	case "rerun_summarize":
+		err = w.runStageRerunSummarize(jobCtx, job)
+	case "rerun_embed":
+		err = w.runStageRerunEmbed(jobCtx, job)
+	case "rerun_correct":
+		err = w.runStageRerunCorrect(jobCtx, job)
 	default:
 		if w.asr == nil {
 			err = permanentErrorf("pipeline ASR provider is disabled")
@@ -593,6 +606,10 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 							"asset_id", asset.ID,
 							"session_id", job.SessionID,
 						)
+						if err := w.store.UpdateAudioAssetChannelLayout(ctx, job.ID, job.LeaseToken, asset.ID, "mono_mixed", w.now()); err != nil {
+							return err
+						}
+						asset.ChannelLayout = "mono_mixed"
 						useDualSplit = false
 					case probe.Channels == 2:
 						dualChannelsVerified = true
@@ -704,6 +721,7 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 					assetSegments[i].AssetID = asset.ID
 					assetSegments[i].StartMs += offsetMs
 					assetSegments[i].EndMs += offsetMs
+					assetSegments[i].SpeakerLabel = namespaceChunkSpeakerLabel(asset.ChunkIndex, assetSegments[i].SpeakerLabel)
 				}
 
 				snap, err = w.store.SaveAssetTranscript(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, assetSegments, w.now())
@@ -717,12 +735,13 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 	}
 
 	if w.corrector != nil && !asset.CorrectionDone {
-		snap, err = w.correctAssetTranscript(ctx, job, asset.ID, snap)
+		var corrDone bool
+		snap, corrDone, err = w.correctAssetTranscript(ctx, job, asset.ID, snap)
 		if err != nil {
 			return err
 		}
 		job.SessionID = snap.Session.ID
-		asset.CorrectionDone = true
+		asset.CorrectionDone = corrDone
 	}
 
 	if !snap.AllPrimaryDone {
@@ -733,12 +752,18 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 		sess := snap.Session
 		segments := snap.Segments
 
+		// Lightweight read-only voiceprint pre-match BEFORE chunking & summarizing
+		// (short non-blocking timeout; failure/timeout never blocks or fails the pipeline).
+		sessionAssets, _ := w.store.ListSessionAudioAssets(ctx, sess.ID)
+		preMatch := w.runPreSummarizeVoiceprintMatch(ctx, sess, sessionAssets, segments)
+		knownContacts, _ := w.store.ListSpeakerDirectoryNames(ctx)
+
 		if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "chunking", w.now()); err != nil {
 			return err
 		}
 
 		chunkNow := db.FormatTimestamp(w.now())
-		chunks := BuildSemanticChunks(job.SessionID, segments, DefaultMinChunkRunes, DefaultMaxChunkRunes, chunkNow)
+		chunks := BuildSemanticChunksWithDisplayNames(job.SessionID, segments, preMatch.displayNames, DefaultMinChunkRunes, DefaultMaxChunkRunes, chunkNow)
 		audioDurMs := max(sess.DurationMs, asset.DurationMs)
 		sessStats, speakerStats := stats.Aggregate(audioDurMs, segments)
 		statsBytes, err := json.Marshal(sessStats)
@@ -783,12 +808,12 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 			updateSummary = true
 			updateKind = db.IsValidSessionKind(summaryOut.Kind)
 		} else if w.llm != nil && len(segments) > 0 {
-			sumReq := BuildSummarizeRequest(sess, segments, speakerStats)
+			sumReq := BuildSummarizeRequestWithContext(sess, segments, speakerStats, preMatch.displayNames, knownContacts)
 			sumRes, err := w.llm.Summarize(ctx, sumReq)
 			if err != nil {
 				return fmt.Errorf("summarize transcript: %w", err)
 			}
-			summaryOut, err = BuildSummaryOutput(sess, speakerStats, sumRes, db.FormatTimestamp(w.now()))
+			summaryOut, err = BuildSummaryOutputWithContext(sess, speakerStats, sumRes, preMatch.hasSelf, db.FormatTimestamp(w.now()))
 			if err != nil {
 				return err
 			}
@@ -849,28 +874,31 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 	return nil
 }
 
-func (w *Worker) correctAssetTranscript(ctx context.Context, job db.Job, assetID string, snap db.SessionTranscriptSnapshot) (db.SessionTranscriptSnapshot, error) {
+func (w *Worker) correctAssetTranscript(ctx context.Context, job db.Job, assetID string, snap db.SessionTranscriptSnapshot) (db.SessionTranscriptSnapshot, bool, error) {
 	if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "correcting", w.now()); err != nil {
-		return db.SessionTranscriptSnapshot{}, err
+		return db.SessionTranscriptSnapshot{}, false, err
 	}
 
 	assetSegments := make([]db.TranscriptSegment, 0, len(snap.Segments))
 	idBySeq := make(map[int]int64, len(snap.Segments))
+	idxBySeq := make(map[int]int, len(snap.Segments))
 	for _, seg := range snap.Segments {
 		if seg.AssetID == assetID {
+			idxBySeq[seg.Seq] = len(assetSegments)
 			assetSegments = append(assetSegments, seg)
 			idBySeq[seg.Seq] = seg.ID
 		}
 	}
 
 	if len(assetSegments) == 0 {
-		return w.store.SaveAssetCorrections(ctx, job.ID, job.LeaseToken, job.SessionID, assetID, nil, w.now())
+		saved, err := w.store.SaveAssetCorrectionsWithStatus(ctx, job.ID, job.LeaseToken, job.SessionID, assetID, nil, true, w.now())
+		return saved, err == nil, err
 	}
 
 	hotwords, err := w.loadHotwordTerms(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
-			return db.SessionTranscriptSnapshot{}, context.Cause(ctx)
+			return db.SessionTranscriptSnapshot{}, false, context.Cause(ctx)
 		}
 		w.logger.Warn("load personal hotwords failed; continuing correction without hotwords",
 			"job_id", job.ID,
@@ -885,17 +913,22 @@ func (w *Worker) correctAssetTranscript(ctx context.Context, job db.Job, assetID
 	speakers := collectDistinctSpeakers(snap.Segments)
 	segTenths := computeSegmentTokenTenths(assetSegments)
 
+	type glossaryPair struct {
+		from string
+		to   string
+	}
 	var (
-		glossary      []provider.GlossaryEntry
-		glossarySeen  = make(map[string]struct{})
-		updatesByID   = make(map[int64]string)
-		failedWindows int
-		totalWindows  int
+		glossary       []provider.GlossaryEntry
+		glossarySeen   = make(map[string]struct{})
+		glossaryCounts = make(map[glossaryPair]int)
+		updatesByID    = make(map[int64]string)
+		failedWindows  int
+		totalWindows   int
 	)
 
 	for start := 0; start < len(assetSegments); {
 		if ctx.Err() != nil {
-			return db.SessionTranscriptSnapshot{}, context.Cause(ctx)
+			return db.SessionTranscriptSnapshot{}, false, context.Cause(ctx)
 		}
 
 		metaReq := provider.CorrectTranscriptRequest{
@@ -938,7 +971,7 @@ func (w *Worker) correctAssetTranscript(ctx context.Context, job db.Job, assetID
 		res, err := w.corrector.CorrectTranscript(ctx, req)
 		if err != nil {
 			if ctx.Err() != nil {
-				return db.SessionTranscriptSnapshot{}, context.Cause(ctx)
+				return db.SessionTranscriptSnapshot{}, false, context.Cause(ctx)
 			}
 			failedWindows++
 			provName, statusCode, errCategory := classifyCorrectionWindowError(err)
@@ -967,6 +1000,16 @@ func (w *Worker) correctAssetTranscript(ctx context.Context, job db.Job, assetID
 				if segID, ok := idBySeq[seq]; ok {
 					updatesByID[segID] = corrected
 				}
+				// Update in-memory CorrectedText so subsequent windows receive
+				// already-corrected text in ContextBefore.
+				if idx, ok := idxBySeq[seq]; ok {
+					assetSegments[idx].CorrectedText = corrected
+					segTenths[idx] = estimateTokenTenths(provider.FormatCorrectionLine(provider.CorrectionLine{
+						Seq:     assetSegments[idx].Seq,
+						Speaker: assetSegments[idx].SpeakerLabel,
+						Text:    corrected,
+					}))
+				}
 			}
 			for _, entry := range confirmed {
 				normFrom := strings.TrimSpace(entry.From)
@@ -974,6 +1017,7 @@ func (w *Worker) correctAssetTranscript(ctx context.Context, job db.Job, assetID
 				if normFrom == "" || normTo == "" || normFrom == normTo {
 					continue
 				}
+				glossaryCounts[glossaryPair{from: normFrom, to: normTo}]++
 				if _, exists := glossarySeen[normFrom]; !exists && len(glossary) < maxSessionGlossaryEntries {
 					glossarySeen[normFrom] = struct{}{}
 					glossary = append(glossary, provider.GlossaryEntry{
@@ -989,10 +1033,25 @@ func (w *Worker) correctAssetTranscript(ctx context.Context, job db.Job, assetID
 	}
 
 	if ctx.Err() != nil {
-		return db.SessionTranscriptSnapshot{}, context.Cause(ctx)
+		return db.SessionTranscriptSnapshot{}, false, context.Cause(ctx)
 	}
+	if len(glossaryCounts) > 0 {
+		hits := make([]db.CorrectionGlossaryHit, 0, len(glossaryCounts))
+		for pair, cnt := range glossaryCounts {
+			hits = append(hits, db.CorrectionGlossaryHit{
+				From:        pair.from,
+				To:          pair.to,
+				Occurrences: cnt,
+			})
+		}
+		if recErr := w.store.RecordCorrectionGlossaryHits(ctx, job.SessionID, hits, w.now()); recErr != nil {
+			w.logger.Warn("record correction glossary hits failed", "session_id", job.SessionID, "err", recErr)
+		}
+	}
+
+	markDone := failedWindows == 0
 	if failedWindows > 0 {
-		w.logger.Warn("transcript correction completed with degraded windows",
+		w.logger.Warn("transcript correction completed with degraded windows; leaving correction_done=0 for retryability",
 			"job_id", job.ID,
 			"session_id", job.SessionID,
 			"asset_id", assetID,
@@ -1001,7 +1060,236 @@ func (w *Worker) correctAssetTranscript(ctx context.Context, job db.Job, assetID
 		)
 	}
 
-	return w.store.SaveAssetCorrections(ctx, job.ID, job.LeaseToken, job.SessionID, assetID, updatesByID, w.now())
+	saved, err := w.store.SaveAssetCorrectionsWithStatus(ctx, job.ID, job.LeaseToken, job.SessionID, assetID, updatesByID, markDone, w.now())
+	return saved, markDone && err == nil, err
+}
+
+func namespaceChunkSpeakerLabel(chunkIndex int, label string) string {
+	lbl := strings.TrimSpace(label)
+	if chunkIndex <= 0 || lbl == "" || lbl == stats.SelfSpeakerLabel {
+		return lbl
+	}
+	return fmt.Sprintf("c%d_%s", chunkIndex, lbl)
+}
+
+func (w *Worker) runStageRerunSummarize(ctx context.Context, job db.Job) error {
+	if w.llm == nil {
+		return permanentErrorf("LLM provider is not configured for summarize rerun")
+	}
+	sess, err := w.store.GetSession(ctx, job.SessionID)
+	if err != nil {
+		return permanentErrorf("load session %s for summarize rerun: %w", job.SessionID, err)
+	}
+	segments, err := w.store.ListTranscriptSegments(ctx, sess.ID)
+	if err != nil {
+		return fmt.Errorf("list transcript segments for summarize rerun %s: %w", sess.ID, err)
+	}
+	assets, err := w.store.ListSessionAudioAssets(ctx, sess.ID)
+	if err != nil {
+		return fmt.Errorf("list session assets for summarize rerun %s: %w", sess.ID, err)
+	}
+
+	preMatch := w.runPreSummarizeVoiceprintMatch(ctx, sess, assets, segments)
+	knownContacts, _ := w.store.ListSpeakerDirectoryNames(ctx)
+	_, speakerStats := stats.Aggregate(sess.DurationMs, segments)
+
+	if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "summarizing", w.now()); err != nil {
+		return err
+	}
+
+	var summaryOut SummaryOutput
+	updateSummary := false
+	updateKind := false
+	replaceDrafts := false
+	if len(segments) > 0 {
+		sumReq := BuildSummarizeRequestWithContext(sess, segments, speakerStats, preMatch.displayNames, knownContacts)
+		sumRes, err := w.llm.Summarize(ctx, sumReq)
+		if err != nil {
+			return fmt.Errorf("summarize transcript rerun: %w", err)
+		}
+		summaryOut, err = BuildSummaryOutputWithContext(sess, speakerStats, sumRes, preMatch.hasSelf, db.FormatTimestamp(w.now()))
+		if err != nil {
+			return err
+		}
+		updateSummary = true
+		updateKind = db.IsValidSessionKind(summaryOut.Kind)
+		replaceDrafts = true
+	}
+
+	doneNow := w.now()
+	return w.store.CompleteStageRerunSummarizeJob(ctx, db.PipelineCompletion{
+		JobID:                 job.ID,
+		LeaseToken:            job.LeaseToken,
+		SessionID:             sess.ID,
+		Drafts:                summaryOut.Drafts,
+		ReplacePipelineDrafts: replaceDrafts,
+		UpdateSummary:         updateSummary,
+		UpdateKind:            updateKind,
+		Kind:                  summaryOut.Kind,
+		Summary:               summaryOut.Summary,
+		KeyConclusionsJSON:    summaryOut.KeyConclusionsJSON,
+		NewTags:               summaryOut.NewTags,
+		Now:                   doneNow,
+	})
+}
+
+func (w *Worker) runStageRerunEmbed(ctx context.Context, job db.Job) error {
+	sess, err := w.store.GetSession(ctx, job.SessionID)
+	if err != nil {
+		return permanentErrorf("load session %s for embed rerun: %w", job.SessionID, err)
+	}
+	segments, err := w.store.ListTranscriptSegments(ctx, sess.ID)
+	if err != nil {
+		return fmt.Errorf("list transcript segments for embed rerun %s: %w", sess.ID, err)
+	}
+	assets, err := w.store.ListSessionAudioAssets(ctx, sess.ID)
+	if err != nil {
+		return fmt.Errorf("list session assets for embed rerun %s: %w", sess.ID, err)
+	}
+
+	preMatch := w.runPreSummarizeVoiceprintMatch(ctx, sess, assets, segments)
+
+	if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "chunking", w.now()); err != nil {
+		return err
+	}
+	chunks := BuildSemanticChunksWithDisplayNames(sess.ID, segments, preMatch.displayNames, DefaultMinChunkRunes, DefaultMaxChunkRunes, db.FormatTimestamp(w.now()))
+
+	if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "embedding", w.now()); err != nil {
+		return err
+	}
+	if w.embedding != nil && len(chunks) > 0 {
+		texts := make([]string, len(chunks))
+		for i, ch := range chunks {
+			texts[i] = ch.Text
+		}
+		embRes, err := w.embedding.Embed(ctx, texts)
+		if err != nil {
+			return fmt.Errorf("embed semantic chunks rerun: %w", err)
+		}
+		dim, err := validateEmbeddingResult(embRes, len(chunks))
+		if err != nil {
+			return err
+		}
+		for i := range chunks {
+			chunks[i].EmbeddingModel = embRes.Model
+			chunks[i].EmbeddingDim = dim
+			chunks[i].EmbeddingBlob = EncodeFloat32Blob(embRes.Vectors[i])
+		}
+	}
+
+	return w.store.CompleteStageRerunEmbedJob(ctx, job.ID, job.LeaseToken, sess.ID, chunks, w.now())
+}
+
+func (w *Worker) runStageRerunCorrect(ctx context.Context, job db.Job) error {
+	if w.corrector == nil {
+		return permanentErrorf("transcript corrector is not configured for correct rerun")
+	}
+	sess, err := w.store.GetSession(ctx, job.SessionID)
+	if err != nil {
+		return permanentErrorf("load session %s for correct rerun: %w", job.SessionID, err)
+	}
+	assets, err := w.store.ListSessionAudioAssets(ctx, sess.ID)
+	if err != nil {
+		return fmt.Errorf("list session assets for correct rerun %s: %w", sess.ID, err)
+	}
+
+	var snap db.SessionTranscriptSnapshot
+	for _, a := range assets {
+		if a.Role != "primary" || a.CorrectionDone {
+			continue
+		}
+		snap, err = w.store.ResetAssetCorrectedTextForRerun(ctx, job.ID, job.LeaseToken, sess.ID, a.ID, w.now())
+		if err != nil {
+			return err
+		}
+		snap, _, err = w.correctAssetTranscript(ctx, job, a.ID, snap)
+		if err != nil {
+			return err
+		}
+	}
+
+	segments, err := w.store.ListTranscriptSegments(ctx, sess.ID)
+	if err != nil {
+		return fmt.Errorf("reload transcript segments after correct rerun %s: %w", sess.ID, err)
+	}
+	preMatch := w.runPreSummarizeVoiceprintMatch(ctx, sess, assets, segments)
+	knownContacts, _ := w.store.ListSpeakerDirectoryNames(ctx)
+
+	if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "chunking", w.now()); err != nil {
+		return err
+	}
+	chunks := BuildSemanticChunksWithDisplayNames(sess.ID, segments, preMatch.displayNames, DefaultMinChunkRunes, DefaultMaxChunkRunes, db.FormatTimestamp(w.now()))
+	sessStats, speakerStats := stats.Aggregate(sess.DurationMs, segments)
+	statsBytes, err := json.Marshal(sessStats)
+	if err != nil {
+		return fmt.Errorf("marshal session stats for correct rerun: %w", err)
+	}
+
+	if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "embedding", w.now()); err != nil {
+		return err
+	}
+	if w.embedding != nil && len(chunks) > 0 {
+		texts := make([]string, len(chunks))
+		for i, ch := range chunks {
+			texts[i] = ch.Text
+		}
+		embRes, err := w.embedding.Embed(ctx, texts)
+		if err != nil {
+			return fmt.Errorf("embed semantic chunks after correct rerun: %w", err)
+		}
+		dim, err := validateEmbeddingResult(embRes, len(chunks))
+		if err != nil {
+			return err
+		}
+		for i := range chunks {
+			chunks[i].EmbeddingModel = embRes.Model
+			chunks[i].EmbeddingDim = dim
+			chunks[i].EmbeddingBlob = EncodeFloat32Blob(embRes.Vectors[i])
+		}
+	}
+
+	var summaryOut SummaryOutput
+	updateSummary := false
+	updateKind := false
+	replaceDrafts := false
+	if w.llm != nil && len(segments) > 0 {
+		if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "summarizing", w.now()); err != nil {
+			return err
+		}
+		sumReq := BuildSummarizeRequestWithContext(sess, segments, speakerStats, preMatch.displayNames, knownContacts)
+		sumRes, err := w.llm.Summarize(ctx, sumReq)
+		if err != nil {
+			return fmt.Errorf("summarize transcript after correct rerun: %w", err)
+		}
+		summaryOut, err = BuildSummaryOutputWithContext(sess, speakerStats, sumRes, preMatch.hasSelf, db.FormatTimestamp(w.now()))
+		if err != nil {
+			return err
+		}
+		updateSummary = true
+		updateKind = db.IsValidSessionKind(summaryOut.Kind)
+		replaceDrafts = true
+	}
+
+	doneNow := w.now()
+	doneNowStr := db.FormatTimestamp(doneNow)
+	return w.store.CompletePipelineJob(ctx, db.PipelineCompletion{
+		JobID:                 job.ID,
+		LeaseToken:            job.LeaseToken,
+		SessionID:             sess.ID,
+		Chunks:                chunks,
+		Speakers:              stats.ToDBSessionSpeakers(sess.ID, speakerStats, doneNowStr),
+		Drafts:                summaryOut.Drafts,
+		ReplacePipelineDrafts: replaceDrafts,
+		UpdateSummary:         updateSummary,
+		UpdateKind:            updateKind,
+		Kind:                  summaryOut.Kind,
+		DurationMs:            sessStats.TotalAudioDurationMs,
+		Summary:               summaryOut.Summary,
+		KeyConclusionsJSON:    summaryOut.KeyConclusionsJSON,
+		NewTags:               summaryOut.NewTags,
+		StatsJSON:             string(statsBytes),
+		Now:                   doneNow,
+	})
 }
 
 func collectDistinctSpeakers(segments []db.TranscriptSegment) []string {
@@ -1080,12 +1368,26 @@ func (w *Worker) loadHotwordTerms(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(items) == 0 {
+	contacts, contactErr := w.store.ListSpeakerDirectoryNames(ctx)
+	if contactErr != nil {
+		contacts = nil
+	}
+	if len(items) == 0 && len(contacts) == 0 {
 		return nil, nil
 	}
-	terms := make([]string, len(items))
-	for i, hw := range items {
-		terms[i] = hw.Term
+	seen := make(map[string]struct{}, len(items)+len(contacts))
+	terms := make([]string, 0, len(items)+len(contacts))
+	for _, hw := range items {
+		if _, ok := seen[hw.Term]; !ok {
+			seen[hw.Term] = struct{}{}
+			terms = append(terms, hw.Term)
+		}
+	}
+	for _, name := range contacts {
+		if _, ok := seen[name]; !ok {
+			seen[name] = struct{}{}
+			terms = append(terms, name)
+		}
 	}
 	return terms, nil
 }
@@ -1213,12 +1515,13 @@ func (w *Worker) transcribeSingleTrack(ctx context.Context, trackPath string, tr
 	return combined, nil
 }
 
-func formatTrackDBSegments(sessionID, assetID string, left, right []provider.ASRSegment, offsetMs int64, nowStr string) []db.TranscriptSegment {
+func formatTrackDBSegments(sessionID, assetID string, chunkIndex int, left, right []provider.ASRSegment, offsetMs int64, nowStr string) []db.TranscriptSegment {
 	segs := MergeDualTrackSegments(sessionID, left, right, nowStr)
 	for i := range segs {
 		segs[i].AssetID = assetID
 		segs[i].StartMs += offsetMs
 		segs[i].EndMs += offsetMs
+		segs[i].SpeakerLabel = namespaceChunkSpeakerLabel(chunkIndex, segs[i].SpeakerLabel)
 	}
 	return segs
 }
@@ -1246,7 +1549,7 @@ func (w *Worker) runDualTrackASR(
 		if err != nil {
 			return db.SessionTranscriptSnapshot{}, fmt.Errorf("transcribe right track: %w", err)
 		}
-		assetSegments := formatTrackDBSegments(job.SessionID, asset.ID, nil, rightSegs, offsetMs, nowStr)
+		assetSegments := formatTrackDBSegments(job.SessionID, asset.ID, asset.ChunkIndex, nil, rightSegs, offsetMs, nowStr)
 		return w.store.SaveAssetTranscript(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, assetSegments, w.now())
 	}
 
@@ -1260,7 +1563,7 @@ func (w *Worker) runDualTrackASR(
 		if err != nil {
 			return db.SessionTranscriptSnapshot{}, fmt.Errorf("transcribe right track: %w", err)
 		}
-		rightDBSegs := formatTrackDBSegments(job.SessionID, asset.ID, nil, rightSegs, offsetMs, nowStr)
+		rightDBSegs := formatTrackDBSegments(job.SessionID, asset.ID, asset.ChunkIndex, nil, rightSegs, offsetMs, nowStr)
 		return w.store.SaveAssetTrackTranscript(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, ChannelRight, rightDBSegs, true, w.now())
 	}
 
@@ -1274,7 +1577,7 @@ func (w *Worker) runDualTrackASR(
 		if err != nil {
 			return db.SessionTranscriptSnapshot{}, fmt.Errorf("transcribe left track: %w", err)
 		}
-		leftDBSegs := formatTrackDBSegments(job.SessionID, asset.ID, leftSegs, nil, offsetMs, nowStr)
+		leftDBSegs := formatTrackDBSegments(job.SessionID, asset.ID, asset.ChunkIndex, leftSegs, nil, offsetMs, nowStr)
 		return w.store.SaveAssetTrackTranscript(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, ChannelLeft, leftDBSegs, true, w.now())
 	}
 
@@ -1283,7 +1586,7 @@ func (w *Worker) runDualTrackASR(
 		if err != nil {
 			return db.SessionTranscriptSnapshot{}, fmt.Errorf("transcribe left track: %w", err)
 		}
-		leftDBSegs := formatTrackDBSegments(job.SessionID, asset.ID, leftSegs, nil, offsetMs, nowStr)
+		leftDBSegs := formatTrackDBSegments(job.SessionID, asset.ID, asset.ChunkIndex, leftSegs, nil, offsetMs, nowStr)
 		if _, err := w.store.SaveAssetTrackTranscript(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, ChannelLeft, leftDBSegs, false, w.now()); err != nil {
 			return db.SessionTranscriptSnapshot{}, err
 		}
@@ -1292,7 +1595,7 @@ func (w *Worker) runDualTrackASR(
 		if err != nil {
 			return db.SessionTranscriptSnapshot{}, fmt.Errorf("transcribe right track: %w", err)
 		}
-		rightDBSegs := formatTrackDBSegments(job.SessionID, asset.ID, nil, rightSegs, offsetMs, nowStr)
+		rightDBSegs := formatTrackDBSegments(job.SessionID, asset.ID, asset.ChunkIndex, nil, rightSegs, offsetMs, nowStr)
 		return w.store.SaveAssetTrackTranscript(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, ChannelRight, rightDBSegs, true, w.now())
 	}
 
@@ -1330,18 +1633,18 @@ func (w *Worker) runDualTrackASR(
 	wg.Wait()
 
 	if leftErr == nil && rightErr == nil {
-		assetSegments := formatTrackDBSegments(job.SessionID, asset.ID, leftSegs, rightSegs, offsetMs, nowStr)
+		assetSegments := formatTrackDBSegments(job.SessionID, asset.ID, asset.ChunkIndex, leftSegs, rightSegs, offsetMs, nowStr)
 		return w.store.SaveAssetTranscript(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, assetSegments, w.now())
 	}
 	if leftErr == nil && rightErr != nil && ctx.Err() == nil {
-		leftDBSegs := formatTrackDBSegments(job.SessionID, asset.ID, leftSegs, nil, offsetMs, nowStr)
+		leftDBSegs := formatTrackDBSegments(job.SessionID, asset.ID, asset.ChunkIndex, leftSegs, nil, offsetMs, nowStr)
 		if _, saveErr := w.store.SaveAssetTrackTranscript(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, ChannelLeft, leftDBSegs, false, w.now()); saveErr != nil {
 			w.logger.Warn("checkpoint left track after right track error failed", "job_id", job.ID, "err", saveErr)
 		}
 		return db.SessionTranscriptSnapshot{}, fmt.Errorf("transcribe right track: %w", rightErr)
 	}
 	if rightErr == nil && leftErr != nil && ctx.Err() == nil {
-		rightDBSegs := formatTrackDBSegments(job.SessionID, asset.ID, nil, rightSegs, offsetMs, nowStr)
+		rightDBSegs := formatTrackDBSegments(job.SessionID, asset.ID, asset.ChunkIndex, nil, rightSegs, offsetMs, nowStr)
 		if _, saveErr := w.store.SaveAssetTrackTranscript(ctx, job.ID, job.LeaseToken, job.SessionID, asset.ID, ChannelRight, rightDBSegs, false, w.now()); saveErr != nil {
 			w.logger.Warn("checkpoint right track after left track error failed", "job_id", job.ID, "err", saveErr)
 		}

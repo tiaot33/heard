@@ -2651,18 +2651,10 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 				displayName = cmp.Or(spkName, displayName)
 			}
 			if speakerID == "" {
-				if displayName == stats.SelfDisplayName {
-					selfSpk, err := db.EnsureSelfSpeakerTx(ctx, tx, nowStr)
-					if err != nil {
-						return err
-					}
-					speakerID = selfSpk.ID
-					displayName = selfSpk.DisplayName
-				} else {
-					speakerID, err = upsertSpeakerTx(ctx, tx, displayName, nowStr)
-					if err != nil {
-						return err
-					}
+				var err error
+				speakerID, displayName, _, err = resolveOrUpsertSpeakerByNameTx(ctx, tx, displayName, nowStr)
+				if err != nil {
+					return err
 				}
 			}
 			if inSessionSpeakers {
@@ -2684,6 +2676,13 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 				`, d.SessionID, p.SpeakerLabel, speakerID, displayName, nowStr, nowStr); err != nil {
 					return fmt.Errorf("apply rename_speaker draft: %w", err)
 				}
+			}
+
+			if err := db.RefreshSessionSemanticChunkSpeakerNameTx(ctx, tx, d.SessionID, p.SpeakerLabel, currentDisplay, displayName); err != nil {
+				return err
+			}
+			if err := cleanupPendingRenameDraftsForSpeakerTx(ctx, tx, d.SessionID, p.SpeakerLabel, draftID); err != nil {
+				return err
 			}
 
 			if err := db.DemoteConflictingSpeakerEmbeddingsTx(ctx, tx, d.SessionID, p.SpeakerLabel, speakerID); err != nil {
@@ -3005,6 +3004,84 @@ func unmarshalRequiredString(raw jsontext.Value, field string, dst *string) erro
 	return nil
 }
 
+// resolveOrUpsertSpeakerByNameTx resolves displayName against the canonical self speaker
+// first (supporting custom renamed self names as well as "我"/"[我]"), then existing
+// non-self speakers, creating a new non-self speaker only when no match exists.
+func resolveOrUpsertSpeakerByNameTx(ctx context.Context, tx *sql.Tx, displayName, nowStr string) (speakerID string, finalName string, isSelf bool, err error) {
+	displayName = strings.TrimSpace(displayName)
+	if displayName == stats.SelfDisplayName || displayName == stats.SelfSpeakerLabel {
+		selfSpk, err := db.EnsureSelfSpeakerTx(ctx, tx, nowStr)
+		if err != nil {
+			return "", "", false, err
+		}
+		return selfSpk.ID, selfSpk.DisplayName, true, nil
+	}
+
+	var (
+		selfID   string
+		selfName string
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT id, display_name FROM speakers WHERE is_self = 1 ORDER BY created_at ASC, id ASC LIMIT 1
+	`).Scan(&selfID, &selfName)
+	if err == nil && strings.TrimSpace(selfName) == displayName {
+		if _, updErr := tx.ExecContext(ctx, `UPDATE speakers SET updated_at = ? WHERE id = ?`, nowStr, selfID); updErr != nil {
+			return "", "", false, fmt.Errorf("touch self speaker %s: %w", selfID, updErr)
+		}
+		return selfID, strings.TrimSpace(selfName), true, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", "", false, fmt.Errorf("lookup canonical self speaker: %w", err)
+	}
+
+	id, err := upsertSpeakerTx(ctx, tx, displayName, nowStr)
+	if err != nil {
+		return "", "", false, err
+	}
+	return id, displayName, false, nil
+}
+
+func cleanupPendingRenameDraftsForSpeakerTx(ctx context.Context, tx *sql.Tx, sessionID, speakerLabel, excludeDraftID string) error {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, payload_json
+		FROM edit_drafts
+		WHERE session_id = ?
+		  AND edit_type = 'rename_speaker'
+		  AND status = 'pending_review'
+	`, sessionID)
+	if err != nil {
+		return fmt.Errorf("query pending rename drafts for cleanup (%s/%s): %w", sessionID, speakerLabel, err)
+	}
+	var toDelete []string
+	for rows.Next() {
+		var id, payloadJSON string
+		if err := rows.Scan(&id, &payloadJSON); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan pending rename draft for cleanup: %w", err)
+		}
+		if excludeDraftID != "" && id == excludeDraftID {
+			continue
+		}
+		var p voiceprint.RenameSpeakerDraftPayload
+		if err := json.Unmarshal([]byte(payloadJSON), &p); err == nil && strings.TrimSpace(p.SpeakerLabel) == speakerLabel {
+			toDelete = append(toDelete, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, id := range toDelete {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM edit_drafts WHERE id = ?`, id); err != nil {
+			return fmt.Errorf("delete stale pending rename draft %s: %w", id, err)
+		}
+	}
+	return nil
+}
+
 func upsertSpeakerTx(ctx context.Context, tx *sql.Tx, displayName, nowStr string) (string, error) {
 	var existingID string
 	err := tx.QueryRowContext(ctx, `
@@ -3281,4 +3358,22 @@ func (s *Service) DeleteHotwords(ctx context.Context, terms []string) (DeleteHot
 		Total:    len(items),
 		Hotwords: items,
 	}, nil
+}
+
+func (s *Service) ListHotwordSuggestions(ctx context.Context) ([]db.HotwordSuggestion, error) {
+	items, err := s.store.ListHotwordSuggestions(ctx, db.DefaultHotwordSuggestionMinSessions, db.DefaultHotwordSuggestionsLimit)
+	if err != nil {
+		return nil, fmt.Errorf("list hotword suggestions: %w", err)
+	}
+	return items, nil
+}
+
+func (s *Service) DismissHotwordSuggestion(ctx context.Context, term string) error {
+	if err := s.store.DismissHotwordSuggestion(ctx, term, s.now()); err != nil {
+		if valErr, ok := errors.AsType[*db.ValidationError](err); ok {
+			return &ValidationError{Msg: valErr.Msg}
+		}
+		return fmt.Errorf("dismiss hotword suggestion: %w", err)
+	}
+	return nil
 }

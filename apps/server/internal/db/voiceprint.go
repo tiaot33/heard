@@ -320,6 +320,38 @@ func ClearVoiceprintRevocationTx(ctx context.Context, tx *sql.Tx, sessionID, spe
 	return nil
 }
 
+func RecordVoiceprintAttemptTx(ctx context.Context, tx *sql.Tx, sessionID, modelID, stage, nowStr string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	modelID = strings.TrimSpace(modelID)
+	if sessionID == "" || modelID == "" {
+		return nil
+	}
+	if strings.TrimSpace(nowStr) == "" {
+		nowStr = FormatTimestamp(time.Now().UTC())
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO voiceprint_attempts (session_id, model_id, stage, attempted_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (session_id, model_id) DO UPDATE SET
+			stage = excluded.stage,
+			attempted_at = excluded.attempted_at
+	`, sessionID, modelID, strings.TrimSpace(stage), nowStr); err != nil {
+		return fmt.Errorf("record voiceprint attempt (%s/%s): %w", sessionID, modelID, err)
+	}
+	return nil
+}
+
+func ClearVoiceprintAttemptsTx(ctx context.Context, tx *sql.Tx, sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM voiceprint_attempts WHERE session_id = ?`, sessionID); err != nil {
+		return fmt.Errorf("clear voiceprint attempts (%s): %w", sessionID, err)
+	}
+	return nil
+}
+
 func (s *Store) CompleteVoiceprintJob(ctx context.Context, jobID, leaseToken, stage string, now time.Time) error {
 	return s.CommitVoiceprintJob(ctx, jobID, leaseToken, now, func(_ *sql.Tx, _ Session, _ string) (string, string, error) {
 		return stage, "", nil
@@ -667,6 +699,10 @@ func (s *Store) CountVoiceprintStats(ctx context.Context, modelID string) (Voice
 			  AND s.kind != ?
 			  AND COALESCE(s.primary_asset_id, '') != ''
 			  AND EXISTS (SELECT 1 FROM transcript_segments ts WHERE ts.session_id = s.id)
+			  AND NOT EXISTS (
+			      SELECT 1 FROM voiceprint_attempts va
+			      WHERE va.session_id = s.id AND va.model_id = ?
+			  )
 			  AND (
 			      (
 			          s.duplicate_of_session_id = ''
@@ -708,7 +744,7 @@ func (s *Store) CountVoiceprintStats(ctx context.Context, modelID string) (Voice
 			          )
 			      )
 			  )
-		`, SessionKindMediaOrNoise, modelID, modelID, SessionKindMediaOrNoise, modelID, modelID).Scan(&c.PendingBackfillSessions); err != nil {
+		`, SessionKindMediaOrNoise, modelID, modelID, modelID, SessionKindMediaOrNoise, modelID, modelID).Scan(&c.PendingBackfillSessions); err != nil {
 			return VoiceprintCounts{}, fmt.Errorf("count pending backfill sessions: %w", err)
 		}
 	}

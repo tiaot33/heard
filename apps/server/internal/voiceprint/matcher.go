@@ -10,6 +10,7 @@ import (
 
 type GallerySample struct {
 	ID           string
+	SessionID    string
 	SpeakerID    string
 	DisplayName  string
 	IsSelf       bool
@@ -17,6 +18,35 @@ type GallerySample struct {
 	Vector       []float32
 	SpeechMs     int64
 	QualityScore float64
+}
+
+func FilterGalleryExcludeSelf(gallery []GallerySample) []GallerySample {
+	if len(gallery) == 0 {
+		return nil
+	}
+	out := make([]GallerySample, 0, len(gallery))
+	for _, s := range gallery {
+		if s.IsSelf {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func FilterGalleryExcludeSession(gallery []GallerySample, sessionID string) []GallerySample {
+	sessionID = strings.TrimSpace(sessionID)
+	if len(gallery) == 0 || sessionID == "" {
+		return gallery
+	}
+	out := make([]GallerySample, 0, len(gallery))
+	for _, s := range gallery {
+		if strings.TrimSpace(s.SessionID) == sessionID {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
 }
 
 type MatchCandidate struct {
@@ -128,31 +158,29 @@ func ScoreGallery(probe []float32, probeSourceType string, gallery []GallerySamp
 
 	candidates := make([]MatchCandidate, 0, len(groups))
 	for _, g := range groups {
-		scores := g.allScores
-		sameDevice := false
-		if len(g.sameScores) > 0 {
-			scores = g.sameScores
-			sameDevice = true
-		}
-		if len(scores) == 0 {
+		if len(g.allScores) == 0 {
 			continue
 		}
-		slices.SortFunc(scores, func(a, b float64) int {
-			return cmp.Compare(b, a)
-		})
-		k := min(topK, len(scores))
-		var sum float64
-		for i := range k {
-			sum += scores[i]
+		allScore := topKMean(g.allScores, topK)
+		score := allScore
+		sameDevice := false
+		if len(g.sameScores) > 0 {
+			sameScore := topKMean(g.sameScores, topK)
+			w := float64(min(len(g.sameScores), topK)) / float64(topK)
+			blended := w*sameScore + (1.0-w)*allScore
+			if blended > score {
+				score = blended
+			}
+			sameDevice = sameScore >= allScore
 		}
-		mean := math.Round((sum/float64(k))*1e4) / 1e4
+		mean := math.Round(score*1e4) / 1e4
 		candidates = append(candidates, MatchCandidate{
 			SpeakerID:   g.speakerID,
 			DisplayName: g.displayName,
 			IsSelf:      g.isSelf,
 			Score:       mean,
 			SameDevice:  sameDevice,
-			SampleCount: len(scores),
+			SampleCount: len(g.allScores),
 		})
 	}
 
@@ -166,6 +194,22 @@ func ScoreGallery(probe []float32, probeSourceType string, gallery []GallerySamp
 		return cmp.Compare(a.SpeakerID, b.SpeakerID)
 	})
 	return candidates
+}
+
+func topKMean(scores []float64, topK int) float64 {
+	if len(scores) == 0 {
+		return 0
+	}
+	sorted := slices.Clone(scores)
+	slices.SortFunc(sorted, func(a, b float64) int {
+		return cmp.Compare(b, a)
+	})
+	k := min(topK, len(sorted))
+	var sum float64
+	for i := range k {
+		sum += sorted[i]
+	}
+	return sum / float64(k)
 }
 
 func EvaluateMatch(

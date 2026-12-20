@@ -114,11 +114,12 @@ type UpdateSpeakerInput struct {
 }
 
 type MergeSpeakersOutput struct {
-	TargetSpeakerID    string `json:"target_speaker_id"`
-	SourceSpeakerID    string `json:"source_speaker_id"`
-	DisplayName        string `json:"display_name"`
-	ReboundSessions    int    `json:"rebound_sessions"`
-	ReboundEmbeddings  int    `json:"rebound_embeddings"`
+	TargetSpeakerID          string `json:"target_speaker_id"`
+	SourceSpeakerID          string `json:"source_speaker_id"`
+	DisplayName              string `json:"display_name"`
+	ReboundSessions          int    `json:"rebound_sessions"`
+	ReboundEmbeddings        int    `json:"rebound_embeddings"`
+	RetroactiveDraftsCreated int    `json:"retroactive_drafts_created,omitzero"`
 }
 
 type SpeakerEmbeddingItem struct {
@@ -307,12 +308,108 @@ func (s *Service) UpdateSpeaker(ctx context.Context, speakerID string, in Update
 			return fmt.Errorf("update speaker %s: %w", speakerID, err)
 		}
 		if in.DisplayName != nil && nameToSave != curName {
+			type boundSessSpk struct {
+				sessionID    string
+				speakerLabel string
+			}
+			var bound []boundSessSpk
+			bRows, err := tx.QueryContext(ctx, `
+				SELECT session_id, speaker_label
+				FROM session_speakers
+				WHERE speaker_id = ?
+			`, speakerID)
+			if err != nil {
+				return fmt.Errorf("query sessions bound to speaker %s: %w", speakerID, err)
+			}
+			for bRows.Next() {
+				var b boundSessSpk
+				if err := bRows.Scan(&b.sessionID, &b.speakerLabel); err != nil {
+					_ = bRows.Close()
+					return err
+				}
+				bound = append(bound, b)
+			}
+			if err := bRows.Err(); err != nil {
+				_ = bRows.Close()
+				return err
+			}
+			if err := bRows.Close(); err != nil {
+				return err
+			}
+
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE session_speakers
 				SET display_name = ?, updated_at = ?
 				WHERE speaker_id = ?
 			`, nameToSave, nowStr, speakerID); err != nil {
 				return fmt.Errorf("sync session_speakers display_name for speaker %s: %w", speakerID, err)
+			}
+
+			for _, b := range bound {
+				if err := db.RefreshSessionSemanticChunkSpeakerNameTx(ctx, tx, b.sessionID, b.speakerLabel, curName, nameToSave); err != nil {
+					return err
+				}
+				if err := cleanupPendingRenameDraftsForSpeakerTx(ctx, tx, b.sessionID, b.speakerLabel, ""); err != nil {
+					return err
+				}
+			}
+
+			// Refresh pending rename_speaker drafts that reference this speaker_id so
+			// approving them does not fail with 409 Conflict due to stale display_name.
+			dRows, err := tx.QueryContext(ctx, `
+				SELECT id, payload_json, base_snapshot
+				FROM edit_drafts
+				WHERE edit_type = 'rename_speaker' AND status = 'pending_review'
+			`)
+			if err != nil {
+				return fmt.Errorf("query pending rename drafts for updated speaker %s: %w", speakerID, err)
+			}
+			type draftUpdate struct {
+				id          string
+				payloadJSON string
+				diffPreview string
+			}
+			var updates []draftUpdate
+			for dRows.Next() {
+				var id, payloadJSON, baseSnap string
+				if err := dRows.Scan(&id, &payloadJSON, &baseSnap); err != nil {
+					_ = dRows.Close()
+					return err
+				}
+				var p voiceprint.RenameSpeakerDraftPayload
+				if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
+					continue
+				}
+				if strings.TrimSpace(p.SpeakerID) != speakerID {
+					continue
+				}
+				p.DisplayName = nameToSave
+				newPayloadBytes, err := json.Marshal(p)
+				if err != nil {
+					continue
+				}
+				var base renameSpeakerBase
+				_ = json.Unmarshal([]byte(baseSnap), &base)
+				fromLabel := cmp.Or(strings.TrimSpace(base.DisplayName), p.SpeakerLabel)
+				updates = append(updates, draftUpdate{
+					id:          id,
+					payloadJSON: string(newPayloadBytes),
+					diffPreview: fmt.Sprintf("%s: %s -> %s", p.SpeakerLabel, fromLabel, nameToSave),
+				})
+			}
+			if err := dRows.Err(); err != nil {
+				_ = dRows.Close()
+				return err
+			}
+			if err := dRows.Close(); err != nil {
+				return err
+			}
+			for _, u := range updates {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE edit_drafts SET payload_json = ?, diff_preview = ? WHERE id = ?
+				`, u.payloadJSON, u.diffPreview, u.id); err != nil {
+					return fmt.Errorf("refresh pending draft %s after speaker rename: %w", u.id, err)
+				}
 			}
 		}
 		return nil
@@ -349,6 +446,7 @@ func (s *Service) MergeSpeakers(ctx context.Context, targetSpeakerID, sourceSpea
 		var (
 			targetName   string
 			targetIsSelf int
+			sourceName   string
 			sourceIsSelf int
 		)
 		if err := tx.QueryRowContext(ctx, `SELECT display_name, is_self FROM speakers WHERE id = ?`, targetSpeakerID).Scan(&targetName, &targetIsSelf); err != nil {
@@ -357,7 +455,7 @@ func (s *Service) MergeSpeakers(ctx context.Context, targetSpeakerID, sourceSpea
 			}
 			return fmt.Errorf("load target speaker %s: %w", targetSpeakerID, err)
 		}
-		if err := tx.QueryRowContext(ctx, `SELECT is_self FROM speakers WHERE id = ?`, sourceSpeakerID).Scan(&sourceIsSelf); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT display_name, is_self FROM speakers WHERE id = ?`, sourceSpeakerID).Scan(&sourceName, &sourceIsSelf); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("source speaker %q: %w", sourceSpeakerID, ErrNotFound)
 			}
@@ -365,6 +463,35 @@ func (s *Service) MergeSpeakers(ctx context.Context, targetSpeakerID, sourceSpea
 		}
 		if sourceIsSelf != 0 && targetIsSelf == 0 {
 			return validationErrorf("cannot merge canonical self speaker into a non-self speaker")
+		}
+
+		type reboundSessSpk struct {
+			sessionID    string
+			speakerLabel string
+		}
+		var reboundList []reboundSessSpk
+		rbRows, err := tx.QueryContext(ctx, `
+			SELECT session_id, speaker_label
+			FROM session_speakers
+			WHERE speaker_id = ?
+		`, sourceSpeakerID)
+		if err != nil {
+			return fmt.Errorf("query session_speakers to re-parent: %w", err)
+		}
+		for rbRows.Next() {
+			var rb reboundSessSpk
+			if err := rbRows.Scan(&rb.sessionID, &rb.speakerLabel); err != nil {
+				_ = rbRows.Close()
+				return err
+			}
+			reboundList = append(reboundList, rb)
+		}
+		if err := rbRows.Err(); err != nil {
+			_ = rbRows.Close()
+			return err
+		}
+		if err := rbRows.Close(); err != nil {
+			return err
 		}
 
 		ssRes, err := tx.ExecContext(ctx, `
@@ -376,6 +503,17 @@ func (s *Service) MergeSpeakers(ctx context.Context, targetSpeakerID, sourceSpea
 			return fmt.Errorf("re-parent session_speakers: %w", err)
 		}
 		reboundSessions, _ := ssRes.RowsAffected()
+
+		for _, rb := range reboundList {
+			if sourceName != targetName {
+				if err := db.RefreshSessionSemanticChunkSpeakerNameTx(ctx, tx, rb.sessionID, rb.speakerLabel, sourceName, targetName); err != nil {
+					return err
+				}
+			}
+			if err := cleanupPendingRenameDraftsForSpeakerTx(ctx, tx, rb.sessionID, rb.speakerLabel, ""); err != nil {
+				return err
+			}
+		}
 
 		modelRows, err := tx.QueryContext(ctx, `
 			SELECT DISTINCT model_id FROM speaker_embeddings WHERE speaker_id = ?
@@ -447,12 +585,21 @@ func (s *Service) MergeSpeakers(ctx context.Context, targetSpeakerID, sourceSpea
 			}
 		}
 
+		var retroCreated int
+		if s.voiceprintEnabled() && reboundEmbs > 0 {
+			retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, s.voiceprintModelID(), s.vp.Thresholds, nowStr)
+			if err != nil {
+				return err
+			}
+		}
+
 		out = MergeSpeakersOutput{
-			TargetSpeakerID:   targetSpeakerID,
-			SourceSpeakerID:   sourceSpeakerID,
-			DisplayName:       targetName,
-			ReboundSessions:   int(reboundSessions),
-			ReboundEmbeddings: int(reboundEmbs),
+			TargetSpeakerID:          targetSpeakerID,
+			SourceSpeakerID:          sourceSpeakerID,
+			DisplayName:              targetName,
+			ReboundSessions:          int(reboundSessions),
+			ReboundEmbeddings:        int(reboundEmbs),
+			RetroactiveDraftsCreated: retroCreated,
 		}
 		return nil
 	}); err != nil {
@@ -616,6 +763,10 @@ func (s *Service) TriggerVoiceprintBackfill(ctx context.Context, force bool) (Vo
 			args = append(args, db.SessionKindMediaOrNoise)
 		} else {
 			query += `
+			  AND NOT EXISTS (
+			      SELECT 1 FROM voiceprint_attempts va
+			      WHERE va.session_id = s.id AND va.model_id = ?
+			  )
 			  AND (
 			      (
 			          s.duplicate_of_session_id = ''
@@ -658,7 +809,7 @@ func (s *Service) TriggerVoiceprintBackfill(ctx context.Context, force bool) (Vo
 			      )
 			  )
 			`
-			args = append(args, vpModelID, vpModelID, db.SessionKindMediaOrNoise, vpModelID, vpModelID)
+			args = append(args, vpModelID, vpModelID, vpModelID, db.SessionKindMediaOrNoise, vpModelID, vpModelID)
 		}
 		query += ` ORDER BY unixepoch(s.started_at, 'subsec') DESC, s.id DESC`
 
@@ -755,4 +906,131 @@ func (s *Service) BatchReviewDrafts(ctx context.Context, in BatchReviewDraftsInp
 		out.RetroactiveDraftsCreated += item.RetroactiveDraftsCreated
 	}
 	return out, nil
+}
+
+const maxDraftAudioPreviewMs int64 = 5000
+
+type DraftAudioPreviewPlan struct {
+	DraftID       string
+	Session       db.Session
+	Assets        []db.AudioAsset
+	SpeakerLabel  string
+	Channel       string
+	SampleStartMs int64
+	SampleEndMs   int64
+}
+
+// ResolveDraftAudioPreview resolves the representative 3~5s audio span for a rename_speaker draft,
+// using payload sample_start_ms/sample_end_ms first, falling back to speaker_embeddings and
+// clean transcript spans if absent, and clamping duration to at most 5 seconds.
+func (s *Service) ResolveDraftAudioPreview(ctx context.Context, draftID string) (DraftAudioPreviewPlan, error) {
+	draftID = strings.TrimSpace(draftID)
+	if draftID == "" {
+		return DraftAudioPreviewPlan{}, validationErrorf("draft_id is required")
+	}
+
+	var (
+		sessionID   string
+		editType    string
+		payloadJSON string
+	)
+	err := s.store.Reader().QueryRowContext(ctx, `
+		SELECT session_id, edit_type, payload_json
+		FROM edit_drafts
+		WHERE id = ?
+	`, draftID).Scan(&sessionID, &editType, &payloadJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DraftAudioPreviewPlan{}, fmt.Errorf("draft %q: %w", draftID, ErrNotFound)
+	}
+	if err != nil {
+		return DraftAudioPreviewPlan{}, fmt.Errorf("load draft %q for audio preview: %w", draftID, err)
+	}
+	if editType != "rename_speaker" {
+		return DraftAudioPreviewPlan{}, validationErrorf("audio preview is only supported for rename_speaker drafts")
+	}
+
+	var payload voiceprint.RenameSpeakerDraftPayload
+	if err := json.Unmarshal([]byte(payloadJSON), &payload); err != nil {
+		return DraftAudioPreviewPlan{}, fmt.Errorf("decode rename_speaker payload: %w", err)
+	}
+	speakerLabel := strings.TrimSpace(payload.SpeakerLabel)
+	if speakerLabel == "" {
+		return DraftAudioPreviewPlan{}, validationErrorf("rename_speaker draft missing speaker_label")
+	}
+
+	sess, err := s.store.GetSession(ctx, sessionID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return DraftAudioPreviewPlan{}, fmt.Errorf("session %q: %w", sessionID, ErrNotFound)
+		}
+		return DraftAudioPreviewPlan{}, fmt.Errorf("load session %q for audio preview: %w", sessionID, err)
+	}
+	assets, err := s.store.ListSessionAudioAssets(ctx, sessionID)
+	if err != nil {
+		return DraftAudioPreviewPlan{}, fmt.Errorf("list assets for audio preview %q: %w", sessionID, err)
+	}
+	if len(assets) == 0 {
+		return DraftAudioPreviewPlan{}, fmt.Errorf("audio assets for session %q: %w", sessionID, ErrNotFound)
+	}
+
+	startMs := payload.SampleStartMs
+	endMs := payload.SampleEndMs
+
+	if endMs <= startMs {
+		var embStart, embEnd int64
+		if err := s.store.Reader().QueryRowContext(ctx, `
+			SELECT sample_start_ms, sample_end_ms
+			FROM speaker_embeddings
+			WHERE session_id = ? AND speaker_label = ? AND sample_end_ms > sample_start_ms
+			ORDER BY created_at DESC, id DESC
+			LIMIT 1
+		`, sessionID, speakerLabel).Scan(&embStart, &embEnd); err == nil && embEnd > embStart {
+			startMs = embStart
+			endMs = embEnd
+		}
+	}
+
+	var channel string
+	segs, segErr := s.store.ListTranscriptSegments(ctx, sessionID)
+	if segErr == nil && len(segs) > 0 {
+		for _, seg := range segs {
+			if strings.TrimSpace(seg.SpeakerLabel) == speakerLabel && seg.Channel != "" {
+				channel = seg.Channel
+				break
+			}
+		}
+		if endMs <= startMs {
+			if sels := voiceprint.SelectCleanSpans(segs, []string{speakerLabel}); sels != nil {
+				if sel, ok := sels[speakerLabel]; ok && sel.SampleEndMs > sel.SampleStartMs {
+					startMs = sel.SampleStartMs
+					endMs = sel.SampleEndMs
+				}
+			}
+		}
+		if endMs <= startMs {
+			for _, seg := range segs {
+				if strings.TrimSpace(seg.SpeakerLabel) == speakerLabel && (seg.EndMs-seg.StartMs) > (endMs-startMs) {
+					startMs = max(int64(0), seg.StartMs)
+					endMs = seg.EndMs
+				}
+			}
+		}
+	}
+
+	if endMs <= startMs {
+		return DraftAudioPreviewPlan{}, fmt.Errorf("no representative audio span available for draft %q: %w", draftID, ErrNotFound)
+	}
+	if endMs-startMs > maxDraftAudioPreviewMs {
+		endMs = startMs + maxDraftAudioPreviewMs
+	}
+
+	return DraftAudioPreviewPlan{
+		DraftID:       draftID,
+		Session:       sess,
+		Assets:        assets,
+		SpeakerLabel:  speakerLabel,
+		Channel:       channel,
+		SampleStartMs: startMs,
+		SampleEndMs:   endMs,
+	}, nil
 }

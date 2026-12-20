@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -393,15 +394,30 @@ func TestVoiceprintPipelineDualEnrollColdStartConflictAndFailureIsolation(t *tes
 	if err != nil {
 		t.Fatalf("ListEditDrafts s-solo: %v", err)
 	}
-	if len(soloDrafts) != 1 {
-		t.Fatalf("expected 1 consolidated conflict draft for s-solo, got %d: %+v", len(soloDrafts), soloDrafts)
+	if len(soloDrafts) != 2 {
+		t.Fatalf("expected 2 drafts (preserved pipeline LLM + voiceprint conflict) for s-solo, got %d: %+v", len(soloDrafts), soloDrafts)
 	}
-	var p voiceprint.RenameSpeakerDraftPayload
-	if err := json.Unmarshal([]byte(soloDrafts[0].PayloadJSON), &p); err != nil {
-		t.Fatalf("unmarshal conflict draft payload: %v", err)
+	var foundLLM, foundVP bool
+	for _, d := range soloDrafts {
+		switch d.Source {
+		case "pipeline":
+			foundLLM = true
+			if !strings.Contains(d.PayloadJSON, `"王五"`) {
+				t.Fatalf("unexpected preserved LLM draft payload: %+v", d)
+			}
+		case "voiceprint":
+			foundVP = true
+			var p voiceprint.RenameSpeakerDraftPayload
+			if err := json.Unmarshal([]byte(d.PayloadJSON), &p); err != nil {
+				t.Fatalf("unmarshal conflict draft payload: %v", err)
+			}
+			if !p.Conflict || p.DisplayName != "张三" || p.LLMHint != "王五" || p.SampleEndMs <= p.SampleStartMs {
+				t.Fatalf("unexpected conflict draft payload: %+v", p)
+			}
+		}
 	}
-	if !p.Conflict || p.DisplayName != "张三" || p.LLMHint != "王五" || p.SampleEndMs <= p.SampleStartMs {
-		t.Fatalf("unexpected conflict draft payload: %+v", p)
+	if !foundLLM || !foundVP {
+		t.Fatalf("expected both pipeline and voiceprint drafts, got %+v", soloDrafts)
 	}
 
 	ext.err = permanentErrorf("onnx runtime crashed")
@@ -598,8 +614,8 @@ func TestVoiceprintReviewFixesEndToEnd(t *testing.T) {
 		}
 	}
 	dualDrafts, _ := store.ListEditDrafts(ctx, "s-dual")
-	if len(dualDrafts) != 1 {
-		t.Fatalf("expected 1 review draft for dual-track right channel matching self, got %+v", dualDrafts)
+	if len(dualDrafts) != 0 {
+		t.Fatalf("dual-track right channel must exclude is_self from gallery and emit 0 self drafts, got %+v", dualDrafts)
 	}
 
 	wCold := makeWorker(&stubVPExtractor{modelID: "campplus-test", vectors: map[string][]float32{"spk_9": selfVec}})
@@ -900,5 +916,505 @@ func TestCrossChannelColdStartSkipsDismissedAndRejectedSelf(t *testing.T) {
 				t.Fatalf("session %s spk_0 must not be bound to self after dismiss/reject: %+v", sid, sp)
 			}
 		}
+	}
+}
+
+func TestPreSummarizeVoiceprintInjectionAndMediaProtection(t *testing.T) {
+	ffmpegBin, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "pre-sum.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	t0 := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	nowStr := t0.Format(time.RFC3339)
+	selfVec := []float32{1, 0, 0, 0}
+	aliceVec := []float32{0, 1, 0, 0}
+
+	// Seed verified gallery for self + 张三 + another known contact 李四.
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO speakers (id, display_name, is_self, created_at, updated_at)
+			VALUES
+				('spk-self', '我', 1, ?, ?),
+				('spk-alice', '张三', 0, ?, ?),
+				('spk-bob', '李四', 0, ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES ('s-seed', '历史会议', 'offline_bean', ?, ?, 60000, 'done', ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		for _, e := range []db.SpeakerEmbedding{
+			{ID: "e-seed-self", SessionID: "s-seed", SpeakerID: "spk-self", SpeakerLabel: "spk_0", SourceType: "offline_bean", ModelID: "m1", Dim: 4, VectorBlob: voiceprint.EncodeVectorBlob(selfVec), SpeechMs: 8000, QualityScore: 0.9, Verified: true, CreatedAt: nowStr},
+			{ID: "e-seed-alice", SessionID: "s-seed", SpeakerID: "spk-alice", SpeakerLabel: "spk_1", SourceType: "offline_bean", ModelID: "m1", Dim: 4, VectorBlob: voiceprint.EncodeVectorBlob(aliceVec), SpeechMs: 8000, QualityScore: 0.9, Verified: true, CreatedAt: nowStr},
+		} {
+			if err := db.UpsertSpeakerEmbeddingTx(ctx, tx, e, 0); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed gallery: %v", err)
+	}
+
+	// Create a new single-track offline_bean recording + queued pipeline job.
+	audioRel := "archive/2026/12/pre-sum.wav"
+	writeSyntheticWAV(t, ffmpegBin, filepath.Join(tmpDir, audioRel), false, "12")
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES ('s-new', '新录音', 'offline_bean', ?, ?, 12000, 'queued', ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+			VALUES ('a-new', 's-new', 'primary', 'offline_bean', 'mono_mixed', 'wav', ?, ?, 12000, 'sha-new', 1000, ?, '{}', ?)
+		`, nowStr, nowStr, audioRel, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, created_at, updated_at)
+			VALUES ('job-new', 's-new', 'a-new', 'transcribe', 'queued', 'queued', 0, 3, ?, ?)
+		`, nowStr, nowStr); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed new session: %v", err)
+	}
+
+	var capturedSumReq provider.SummarizeRequest
+	w, err := NewWorker(WorkerConfig{
+		Store:     store,
+		DataDir:   tmpDir,
+		FFmpegBin: ffmpegBin,
+		ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
+			return []provider.ASRSegment{
+				{StartMs: 0, EndMs: 5000, Speaker: "spk_0", Text: "今天我们确认一下下周的交付计划。"},
+				{StartMs: 5500, EndMs: 11000, Speaker: "spk_1", Text: "好的，我这边已经把接口文档准备好了。"},
+			}, nil
+		}},
+		LLM: fakeLLM{fn: func(_ context.Context, req provider.SummarizeRequest) (provider.SummarizeResult, error) {
+			capturedSumReq = req
+			// Intentionally return Kind="media_or_noise" to verify pre-matched self protects the session.
+			return provider.SummarizeResult{
+				TitleSuggestion: "交付计划同步",
+				Kind:            "media_or_noise",
+				Summary:         "我与张三确认了交付计划。",
+			}, nil
+		}},
+		Voiceprint: VoiceprintConfig{
+			Enabled:              true,
+			ModelID:              "m1",
+			Extractor:            &stubVPExtractor{modelID: "m1", vectors: map[string][]float32{"spk_0": selfVec, "spk_1": aliceVec}},
+			Thresholds:           voiceprint.DefaultMatchThresholds(),
+			MaxSamplesPerSpeaker: 20,
+			PreMatchTimeout:      5 * time.Second,
+			Timeout:              30 * time.Second,
+		},
+		Now: func() time.Time { return t0.Add(time.Minute) },
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext: ok=%v err=%v", ok, err)
+	}
+
+	// 1. Summarize received real pre-matched display names AND known contacts.
+	var sawMeLine, sawAliceLine bool
+	for _, ln := range capturedSumReq.Lines {
+		if ln.Speaker == "我" {
+			sawMeLine = true
+		}
+		if ln.Speaker == "张三" {
+			sawAliceLine = true
+		}
+	}
+	if !sawMeLine || !sawAliceLine {
+		t.Fatalf("summarize lines missing pre-matched real speaker names: %+v", capturedSumReq.Lines)
+	}
+	var sawContactBob bool
+	for _, sp := range capturedSumReq.Speakers {
+		if sp == "contact:李四" {
+			sawContactBob = true
+		}
+	}
+	if !sawContactBob {
+		t.Fatalf("expected known contact 李四 in SummarizeRequest.Speakers, got %v", capturedSumReq.Speakers)
+	}
+
+	// 2. semantic_chunks.text contains real pre-matched display names.
+	chunks, err := store.ListSemanticChunks(ctx, "s-new")
+	if err != nil || len(chunks) == 0 {
+		t.Fatalf("ListSemanticChunks: len=%d err=%v", len(chunks), err)
+	}
+	if !strings.Contains(chunks[0].Text, "我:") || !strings.Contains(chunks[0].Text, "张三:") {
+		t.Fatalf("semantic_chunks.text missing pre-matched display names: %q", chunks[0].Text)
+	}
+
+	// 3. Single-track pre-matched self protected session from false media_or_noise classification.
+	sess, err := store.GetSession(ctx, "s-new")
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if sess.Status != "done" || sess.Kind == "media_or_noise" {
+		t.Fatalf("expected done non-media session protected by pre-matched self, got status=%q kind=%q", sess.Status, sess.Kind)
+	}
+}
+
+func TestPreSummarizeVoiceprintTimeoutDoesNotStallPipeline(t *testing.T) {
+	ffmpegBin, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "pre-timeout.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	t0 := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	nowStr := t0.Format(time.RFC3339)
+	audioRel := "archive/2026/12/timeout.wav"
+	writeSyntheticWAV(t, ffmpegBin, filepath.Join(tmpDir, audioRel), false, "8")
+
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO speakers (id, display_name, is_self, created_at, updated_at)
+			VALUES ('spk-alice', '张三', 0, ?, ?)
+		`, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES
+				('s-seed', '种子', 'offline_bean', ?, ?, 60000, 'done', ?, ?),
+				('s-hang', '阻塞测试', 'offline_bean', ?, ?, 8000, 'queued', ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if err := db.UpsertSpeakerEmbeddingTx(ctx, tx, db.SpeakerEmbedding{
+			ID: "e-seed", SessionID: "s-seed", SpeakerID: "spk-alice", SpeakerLabel: "spk_0",
+			SourceType: "offline_bean", ModelID: "m1", Dim: 4,
+			VectorBlob: voiceprint.EncodeVectorBlob([]float32{1, 0, 0, 0}), SpeechMs: 8000, QualityScore: 0.9, Verified: true, CreatedAt: nowStr,
+		}, 0); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+			VALUES ('a-hang', 's-hang', 'primary', 'offline_bean', 'mono_mixed', 'wav', ?, ?, 8000, 'sha-hang', 1000, ?, '{}', ?)
+		`, nowStr, nowStr, audioRel, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, created_at, updated_at)
+			VALUES ('job-hang', 's-hang', 'a-hang', 'transcribe', 'queued', 'queued', 0, 3, ?, ?)
+		`, nowStr, nowStr); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed timeout test: %v", err)
+	}
+
+	releaseHang := make(chan struct{})
+	defer close(releaseHang)
+	hangingExt := &hookVPExtractor{fn: func(_ context.Context, _ []voiceprint.SliceInput) (voiceprint.ExtractResponse, error) {
+		// Deliberately ignore ctx cancellation to test non-blocking goroutine timeout guard!
+		<-releaseHang
+		return voiceprint.ExtractResponse{}, nil
+	}}
+
+	w, err := NewWorker(WorkerConfig{
+		Store:     store,
+		DataDir:   tmpDir,
+		FFmpegBin: ffmpegBin,
+		ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
+			return []provider.ASRSegment{{StartMs: 0, EndMs: 6000, Speaker: "spk_0", Text: "确认项目上线时间。"}}, nil
+		}},
+		LLM: fakeLLM{fn: func(_ context.Context, _ provider.SummarizeRequest) (provider.SummarizeResult, error) {
+			return provider.SummarizeResult{TitleSuggestion: "上线同步", Summary: "确认了上线时间。"}, nil
+		}},
+		Voiceprint: VoiceprintConfig{
+			Enabled:              true,
+			ModelID:              "m1",
+			Extractor:            hangingExt,
+			Thresholds:           voiceprint.DefaultMatchThresholds(),
+			MaxSamplesPerSpeaker: 20,
+			PreMatchTimeout:      150 * time.Millisecond,
+			Timeout:              30 * time.Second,
+		},
+		Now: func() time.Time { return t0.Add(time.Minute) },
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	start := time.Now()
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext with hanging extractor: ok=%v err=%v", ok, err)
+	}
+	elapsed := time.Since(start)
+	if elapsed > 3*time.Second {
+		t.Fatalf("hanging pre-summarize voiceprint extractor stalled pipeline for %v", elapsed)
+	}
+	sess, err := store.GetSession(ctx, "s-hang")
+	if err != nil || sess.Status != "done" || sess.Summary != "确认了上线时间。" {
+		t.Fatalf("expected session done despite pre-match timeout, got %+v err=%v", sess, err)
+	}
+}
+
+func TestFoldedColdStartPartialOverlapBindsSessionSpeakersAndUnfoldExcludesSelf(t *testing.T) {
+	ffmpegBin, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "partial-cold.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	t0 := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	extRel := "archive/2026/12/ext-partial.wav"
+	dualRel := "archive/2026/12/dual-partial.wav"
+	writeSyntheticWAV(t, ffmpegBin, filepath.Join(tmpDir, extRel), false, "10")
+	writeSyntheticWAV(t, ffmpegBin, filepath.Join(tmpDir, dualRel), true, "10")
+
+	// External recording arrived FIRST with partial overlap (starts 2s before dual-track; ends 2s before dual-track ends).
+	// Dual-track arrives second and completes its pipeline job, which must enqueue cold_start_self for the partial-overlap external recording!
+	extStart := t0.Format(time.RFC3339)
+	extEnd := t0.Add(10 * time.Second).Format(time.RFC3339)
+	dualStart := t0.Add(2 * time.Second).Format(time.RFC3339)
+	dualEnd := t0.Add(12 * time.Second).Format(time.RFC3339)
+	nowStr := t0.Add(time.Minute).Format(time.RFC3339)
+
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES
+				('s-ext', '先到的外置录音', 'offline_bean', ?, ?, 10000, 'done', ?, ?),
+				('s-dual', '后到的双轨录音', 'desktop_macos', ?, ?, 10000, 'queued', ?, ?)
+		`, extStart, extEnd, nowStr, nowStr, dualStart, dualEnd, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+			VALUES
+				('a-ext', 's-ext', 'primary', 'offline_bean', 'mono_mixed', 'wav', ?, ?, 10000, 'sha-ext', 1000, ?, '{}', ?),
+				('a-dual', 's-dual', 'primary', 'desktop_macos', 'dual_me_remote', 'wav', ?, ?, 10000, 'sha-dual', 2000, ?, '{}', ?)
+		`, extStart, extEnd, extRel, nowStr, dualStart, dualEnd, dualRel, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+			VALUES
+				('s-ext', 'a-ext', 0, 'spk_0', 'mixed', 2000, 8000, '今天我们讨论一下季度研发计划和里程碑节点', 0.95, ?),
+				('s-ext', 'a-ext', 1, 'spk_1', 'mixed', 8200, 10000, '好的收到我们明天同步', 0.95, ?)
+		`, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO session_speakers (session_id, speaker_label, display_name, talk_duration_ms, turn_count, talk_ratio, updated_at)
+			VALUES
+				('s-ext', 'spk_0', '', 6000, 1, 0.75, ?),
+				('s-ext', 'spk_1', '', 1800, 1, 0.25, ?)
+		`, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, created_at, updated_at)
+			VALUES ('job-dual', 's-dual', 'a-dual', 'transcribe', 'queued', 'queued', 0, 3, ?, ?)
+		`, nowStr, nowStr); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed partial-overlap test: %v", err)
+	}
+
+	selfVec := []float32{1, 0, 0, 0}
+	ext := &stubVPExtractor{modelID: "m1", vectors: map[string][]float32{
+		"[我]":   selfVec,
+		"spk_0": selfVec,
+		"spk_1": selfVec, // Same vector as spk_0 in s-ext to verify unfold re-match excludes s-ext's own verified sample!
+	}}
+	w, err := NewWorker(WorkerConfig{
+		Store:     store,
+		DataDir:   tmpDir,
+		FFmpegBin: ffmpegBin,
+		ASR: fakeASR{fn: func(_ context.Context, req provider.ASRRequest) ([]provider.ASRSegment, error) {
+			if filepath.Base(req.AudioPath) == "left.ogg" {
+				return []provider.ASRSegment{{StartMs: 0, EndMs: 6000, Text: "今天我们讨论一下季度研发计划和里程碑节点"}}, nil
+			}
+			return []provider.ASRSegment{{StartMs: 6200, EndMs: 8000, Speaker: "spk_0", Text: "好的收到我们明天同步"}}, nil
+		}},
+		Voiceprint: VoiceprintConfig{
+			Enabled:              true,
+			ModelID:              "m1",
+			Extractor:            ext,
+			Thresholds:           voiceprint.DefaultMatchThresholds(),
+			MaxSamplesPerSpeaker: 20,
+			Timeout:              30 * time.Second,
+		},
+		Now: func() time.Time { return t0.Add(2 * time.Minute) },
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	// Process dual-track transcribe job, then drain enqueued voiceprint jobs (s-dual + partial-overlap s-ext cold_start_self).
+	for range 5 {
+		ok, err := w.ProcessNext(ctx)
+		if err != nil {
+			t.Fatalf("ProcessNext: %v", err)
+		}
+		if !ok {
+			break
+		}
+	}
+
+	// Verify s-ext cold_start_self stored verified=1 AND bound session_speakers properly!
+	var extVerified int
+	_ = store.Reader().QueryRowContext(ctx, `SELECT verified FROM speaker_embeddings WHERE session_id = 's-ext' AND speaker_label = 'spk_0'`).Scan(&extVerified)
+	if extVerified != 1 {
+		t.Fatalf("expected partial-overlap external session s-ext spk_0 to enroll verified=1 via cold_start_self, got %d", extVerified)
+	}
+	extSpks, err := store.ListSessionSpeakers(ctx, "s-ext")
+	if err != nil {
+		t.Fatalf("ListSessionSpeakers s-ext: %v", err)
+	}
+	var spk0BoundSelf bool
+	for _, sp := range extSpks {
+		if sp.SpeakerLabel == "spk_0" && sp.IsSelf && sp.SpeakerID != "" && sp.ResolutionSource == "hybrid" {
+			spk0BoundSelf = true
+		}
+	}
+	if !spk0BoundSelf {
+		t.Fatalf("cold_start_self did not bind session_speakers for s-ext spk_0: %+v", extSpks)
+	}
+
+	// Now delete s-dual's embedding so ONLY s-ext's own verified embedding exists in the gallery,
+	// then run normal voiceprint matching on s-ext (simulating unfold re-match).
+	// s-ext spk_1 must NOT match s-ext's own spk_0 sample at 1.0!
+	if _, err := store.Writer().ExecContext(ctx, `DELETE FROM speaker_embeddings WHERE session_id = 's-dual'`); err != nil {
+		t.Fatalf("delete s-dual embeddings: %v", err)
+	}
+	if _, _, err := store.EnqueueVoiceprintJob(ctx, "s-ext", "a-ext", "queued", t0.Add(3*time.Minute)); err != nil {
+		t.Fatalf("enqueue unfold re-match: %v", err)
+	}
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext unfold re-match: ok=%v err=%v", ok, err)
+	}
+	extSpksAfter, _ := store.ListSessionSpeakers(ctx, "s-ext")
+	for _, sp := range extSpksAfter {
+		if sp.SpeakerLabel == "spk_1" && (sp.SpeakerID != "" || sp.IsSelf) {
+			t.Fatalf("unfold re-match matched s-ext against its own verified sample: %+v", sp)
+		}
+	}
+	extDrafts, _ := store.ListEditDrafts(ctx, "s-ext")
+	if len(extDrafts) != 0 {
+		t.Fatalf("unfold re-match created self-match draft for s-ext: %+v", extDrafts)
+	}
+}
+
+func TestZeroResultVoiceprintBackfillTerminates(t *testing.T) {
+	ffmpegBin, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "zero-backfill.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	t0 := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	nowStr := t0.Format(time.RFC3339)
+	audioRel := "archive/2026/12/short.wav"
+	writeSyntheticWAV(t, ffmpegBin, filepath.Join(tmpDir, audioRel), false, "2")
+
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, created_at, updated_at)
+			VALUES ('s-short', '极短语音', 'offline_bean', ?, ?, 2000, 'a-short', 'done', ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+			VALUES ('a-short', 's-short', 'primary', 'offline_bean', 'mono_mixed', 'wav', ?, ?, 2000, 'sha-short', 1000, ?, '{}', ?)
+		`, nowStr, nowStr, audioRel, nowStr); err != nil {
+			return err
+		}
+		// Only 500ms segment (< 1500ms minimum clean span) -> 0 extractable spans!
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+			VALUES ('s-short', 'a-short', 0, 'spk_0', 'mixed', 0, 500, '嗯', 0.9, ?)
+		`, nowStr); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed short session: %v", err)
+	}
+
+	statsBefore, err := store.CountVoiceprintStats(ctx, "m1")
+	if err != nil {
+		t.Fatalf("CountVoiceprintStats before: %v", err)
+	}
+	if statsBefore.PendingBackfillSessions != 1 {
+		t.Fatalf("PendingBackfillSessions before = %d, want 1", statsBefore.PendingBackfillSessions)
+	}
+
+	w, err := NewWorker(WorkerConfig{
+		Store:     store,
+		DataDir:   tmpDir,
+		FFmpegBin: ffmpegBin,
+		Voiceprint: VoiceprintConfig{
+			Enabled:              true,
+			ModelID:              "m1",
+			Extractor:            &stubVPExtractor{modelID: "m1"},
+			Thresholds:           voiceprint.DefaultMatchThresholds(),
+			MaxSamplesPerSpeaker: 20,
+			Timeout:              30 * time.Second,
+		},
+		Now: func() time.Time { return t0.Add(time.Minute) },
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+	if _, _, err := store.EnqueueVoiceprintJob(ctx, "s-short", "a-short", "backfill", t0); err != nil {
+		t.Fatalf("EnqueueVoiceprintJob: %v", err)
+	}
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext zero-span backfill: ok=%v err=%v", ok, err)
+	}
+
+	statsAfter, err := store.CountVoiceprintStats(ctx, "m1")
+	if err != nil {
+		t.Fatalf("CountVoiceprintStats after: %v", err)
+	}
+	if statsAfter.PendingBackfillSessions != 0 {
+		t.Fatalf("PendingBackfillSessions after zero-result backfill = %d, want 0 (infinite backfill loop!)", statsAfter.PendingBackfillSessions)
 	}
 }

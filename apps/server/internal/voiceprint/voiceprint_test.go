@@ -3,6 +3,7 @@ package voiceprint
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/binary"
 	json "encoding/json/v2"
@@ -1136,5 +1137,222 @@ func TestHTTPExtractorWAVTranscodeWaitDelayOnHangingFFmpeg(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("hanging ffmpeg grandchild stalled transcode cancellation for %v", elapsed)
+	}
+}
+
+func TestScoreGalleryCrossDeviceFusionNoSingleSampleVeto(t *testing.T) {
+	query := []float32{1, 0, 0, 0}
+	// 1 low-quality same-device (offline_bean) sample with cosine ~0.25
+	// + 19 high-quality cross-device (desktop_macos) samples with cosine ~0.95.
+	// Old same-device veto discarded all 19 desktop samples and returned 0.25 (unmatched).
+	// New fusion scoring must preserve high confidence (~0.95).
+	samples := make([]GallerySample, 0, 20)
+	samples = append(samples, GallerySample{
+		SpeakerID:   "spk-alice",
+		DisplayName: "张三",
+		SourceType:  "offline_bean",
+		SessionID:   "s-bad",
+		Vector:      []float32{0.25, 0.9682458, 0, 0},
+	})
+	for i := range 19 {
+		samples = append(samples, GallerySample{
+			SpeakerID:   "spk-alice",
+			DisplayName: "张三",
+			SourceType:  "desktop_macos",
+			SessionID:   fmt.Sprintf("s-desk-%d", i),
+			Vector:      []float32{0.95, 0.3122499, 0, 0},
+		})
+	}
+
+	candidates := ScoreGallery(query, "offline_bean", samples, 3)
+	if len(candidates) != 1 {
+		t.Fatalf("expected 1 candidate, got %+v", candidates)
+	}
+	c := candidates[0]
+	if c.SampleCount != 20 {
+		t.Fatalf("SampleCount = %d, want 20", c.SampleCount)
+	}
+	if c.Score < 0.90 {
+		t.Fatalf("single bad same-device sample vetoed 19 cross-device samples: score=%.4f", c.Score)
+	}
+	if c.SameDevice {
+		t.Fatalf("expected SameDevice=false when cross-device samples carried the score")
+	}
+
+	decision := EvaluateMatch(query, "offline_bean", 8000, samples, nil, DefaultMatchThresholds())
+	if decision.Action != ActionDraftRename || !decision.HighConfidence {
+		t.Fatalf("expected high-confidence ActionDraftRename with 19 cross-device samples, got %+v", decision)
+	}
+
+	// Verify helper filters exclude self and current session cleanly.
+	withSelf := append(samples,
+		GallerySample{SpeakerID: "spk-self", DisplayName: "我", IsSelf: true, SourceType: "desktop_macos", SessionID: "s-self", Vector: []float32{1, 0, 0, 0}},
+		GallerySample{SpeakerID: "spk-bob", DisplayName: "李四", SourceType: "offline_bean", SessionID: "s-cur", Vector: []float32{1, 0, 0, 0}},
+	)
+	noSelf := FilterGalleryExcludeSelf(withSelf)
+	for _, s := range noSelf {
+		if s.IsSelf {
+			t.Fatalf("FilterGalleryExcludeSelf leaked self sample: %+v", s)
+		}
+	}
+	noCur := FilterGalleryExcludeSession(withSelf, "s-cur")
+	for _, s := range noCur {
+		if s.SessionID == "s-cur" {
+			t.Fatalf("FilterGalleryExcludeSession leaked current session sample: %+v", s)
+		}
+	}
+}
+
+func TestSelectCleanSpansChannelIsolation(t *testing.T) {
+	// Dual-track: [我] on left (0..10s) overlaps completely with spk_0 on right (0..10s).
+	// Because they are physically separated channels, left MUST NOT subtract right spans!
+	// Meanwhile spk_1 on right (4..6s) DOES overlap spk_0 on right and MUST be subtracted.
+	segs := []db.TranscriptSegment{
+		{ID: 1, AssetID: "a1", SpeakerLabel: "[我]", Channel: "left", StartMs: 0, EndMs: 10000},
+		{ID: 2, AssetID: "a1", SpeakerLabel: "spk_0", Channel: "right", StartMs: 0, EndMs: 10000},
+		{ID: 3, AssetID: "a1", SpeakerLabel: "spk_1", Channel: "right", StartMs: 4000, EndMs: 6000},
+	}
+
+	selected := SelectCleanSpans(segs, []string{"[我]", "spk_0"})
+	selMe, ok := selected["[我]"]
+	if !ok || selMe.TotalMs != 10000 {
+		t.Fatalf("left [我] must not be subtracted by right channel: ok=%v sel=%+v", ok, selMe)
+	}
+
+	selRemote, ok := selected["spk_0"]
+	if !ok || selRemote.TotalMs != 8000 {
+		t.Fatalf("right spk_0 should only subtract same-channel spk_1 (4..6s -> 8000ms), got ok=%v sel=%+v", ok, selRemote)
+	}
+	if len(selRemote.Spans) != 2 ||
+		selRemote.Spans[0].SessionStartMs != 0 || selRemote.Spans[0].SessionEndMs != 4000 ||
+		selRemote.Spans[1].SessionStartMs != 6000 || selRemote.Spans[1].SessionEndMs != 10000 {
+		t.Fatalf("unexpected right spk_0 clean spans: %+v", selRemote.Spans)
+	}
+}
+
+func TestRunRetroactiveMatchTxDismissedUpgradeSelfExcludeAndSpeakerIDRejection(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "retro.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	nowStr := "2026-12-14T12:00:00Z"
+	aliceVec := EncodeVectorBlob([]float32{1, 0, 0, 0})
+	aliceNear := EncodeVectorBlob([]float32{0.96, 0.28, 0, 0})
+	selfVec := EncodeVectorBlob([]float32{0, 1, 0, 0})
+
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO speakers (id, display_name, is_self, created_at, updated_at)
+			VALUES
+				('spk-self', '我', 1, ?, ?),
+				('spk-alice', '张三新名字', 0, ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		for _, s := range []struct {
+			id, src, layout string
+		}{
+			{"s-gallery", "offline_bean", "mono_mixed"},
+			{"s-dismissed", "offline_bean", "mono_mixed"},
+			{"s-upgrade", "offline_bean", "mono_mixed"},
+			{"s-dual-right", "desktop_macos", "dual_me_remote"},
+			{"s-rejected-id", "offline_bean", "mono_mixed"},
+			{"s-self-unfold", "offline_bean", "mono_mixed"},
+		} {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, 60000, 'done', ?, ?)
+			`, s.id, s.id, s.src, nowStr, nowStr, nowStr, nowStr); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+				VALUES (?, ?, 'primary', ?, ?, 'wav', ?, ?, 60000, ?, 100, 'archive/a.wav', '{}', ?)
+			`, "a-"+s.id, s.id, s.src, s.layout, nowStr, nowStr, "sha-"+s.id, nowStr); err != nil {
+				return err
+			}
+		}
+
+		// Session speakers:
+		// - s-dismissed: resolution_source = 'dismissed' -> must NEVER be resurrected
+		// - s-upgrade: pending low-confidence draft -> must be upgraded to high-confidence
+		// - s-dual-right: dual-track right channel matching selfVec -> must exclude is_self=1
+		// - s-rejected-id: previously rejected spk-alice under old display_name '张三旧名' -> must stay rejected by speaker_id!
+		// - s-self-unfold: only has its OWN verified sample in gallery (hypothetically) -> excluded by session_id
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO session_speakers (session_id, speaker_label, speaker_id, display_name, talk_duration_ms, turn_count, talk_ratio, resolution_source, confidence, confirmed_at, updated_at)
+			VALUES
+				('s-dismissed', 'spk_0', NULL, '', 10000, 1, 1.0, 'dismissed', 0, '', ?),
+				('s-upgrade', 'spk_0', NULL, '', 10000, 1, 1.0, '', 0, '', ?),
+				('s-dual-right', 'spk_0', NULL, '', 10000, 1, 1.0, '', 0, '', ?),
+				('s-rejected-id', 'spk_0', NULL, '', 10000, 1, 1.0, '', 0, '', ?),
+				('s-self-unfold', 'spk_0', NULL, '', 10000, 1, 1.0, '', 0, '', ?)
+		`, nowStr, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+
+		for _, e := range []db.SpeakerEmbedding{
+			{ID: "e-gal-alice", SessionID: "s-gallery", SpeakerID: "spk-alice", SpeakerLabel: "spk_0", SourceType: "offline_bean", ModelID: "m1", Dim: 4, VectorBlob: aliceVec, SpeechMs: 8000, QualityScore: 0.9, Verified: true, CreatedAt: nowStr},
+			{ID: "e-gal-self", SessionID: "s-gallery", SpeakerID: "spk-self", SpeakerLabel: "[我]", SourceType: "desktop_macos", ModelID: "m1", Dim: 4, VectorBlob: selfVec, SpeechMs: 8000, QualityScore: 0.9, Verified: true, CreatedAt: nowStr},
+			{ID: "e-dismissed", SessionID: "s-dismissed", SpeakerLabel: "spk_0", SourceType: "offline_bean", ModelID: "m1", Dim: 4, VectorBlob: aliceNear, SpeechMs: 8000, QualityScore: 0.9, Verified: false, CreatedAt: nowStr},
+			{ID: "e-upgrade", SessionID: "s-upgrade", SpeakerLabel: "spk_0", SourceType: "offline_bean", ModelID: "m1", Dim: 4, VectorBlob: aliceNear, SpeechMs: 8000, QualityScore: 0.9, Verified: false, CreatedAt: nowStr},
+			{ID: "e-dual-right", SessionID: "s-dual-right", SpeakerLabel: "spk_0", SourceType: "desktop_macos", ModelID: "m1", Dim: 4, VectorBlob: selfVec, SpeechMs: 8000, QualityScore: 0.9, Verified: false, CreatedAt: nowStr},
+			{ID: "e-rej-id", SessionID: "s-rejected-id", SpeakerLabel: "spk_0", SourceType: "offline_bean", ModelID: "m1", Dim: 4, VectorBlob: aliceNear, SpeechMs: 8000, QualityScore: 0.9, Verified: false, CreatedAt: nowStr},
+			// Unfolded session has its own verified embedding from another label (e.g. cold-start), plus an unverified embedding with a unique vector.
+			{ID: "e-self-own-ver", SessionID: "s-self-unfold", SpeakerID: "spk-self", SpeakerLabel: "spk_9", SourceType: "offline_bean", ModelID: "m1", Dim: 4, VectorBlob: EncodeVectorBlob([]float32{0, 0, 1, 0}), SpeechMs: 8000, QualityScore: 0.9, Verified: true, CreatedAt: nowStr},
+			{ID: "e-self-unfold-u", SessionID: "s-self-unfold", SpeakerLabel: "spk_0", SourceType: "offline_bean", ModelID: "m1", Dim: 4, VectorBlob: EncodeVectorBlob([]float32{0, 0, 1, 0}), SpeechMs: 8000, QualityScore: 0.9, Verified: false, CreatedAt: nowStr},
+		} {
+			if err := db.UpsertSpeakerEmbeddingTx(ctx, tx, e, 0); err != nil {
+				return err
+			}
+		}
+
+		// Seed low-confidence pending draft on s-upgrade and rejected draft (by old name + speaker_id) on s-rejected-id.
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO edit_drafts (id, session_id, edit_type, payload_json, diff_preview, reason, status, source, base_snapshot, created_at)
+			VALUES
+				('d-low', 's-upgrade', 'rename_speaker', '{"speaker_label":"spk_0","display_name":"张三新名字","speaker_id":"spk-alice","confidence":0.56,"band":"low","same_device":false}', 'spk_0 -> 张三新名字', 'low', 'pending_review', 'voiceprint', '{"display_name":""}', ?),
+				('d-rej-old-name', 's-rejected-id', 'rename_speaker', '{"speaker_label":"spk_0","display_name":"张三旧名","speaker_id":"spk-alice"}', 'spk_0 -> 张三旧名', 'vp', 'rejected', 'voiceprint', '{"display_name":""}', ?)
+		`, nowStr, nowStr); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed retro test: %v", err)
+	}
+
+	var created int
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		created, err = RunRetroactiveMatchTx(ctx, tx, "m1", DefaultMatchThresholds(), nowStr)
+		return err
+	}); err != nil {
+		t.Fatalf("RunRetroactiveMatchTx: %v", err)
+	}
+	if created != 1 {
+		t.Fatalf("expected exactly 1 upgraded draft (s-upgrade), got created=%d", created)
+	}
+
+	for _, zeroSess := range []string{"s-dismissed", "s-dual-right", "s-rejected-id", "s-self-unfold"} {
+		var cnt int
+		_ = store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM edit_drafts WHERE session_id = ? AND status = 'pending_review'`, zeroSess).Scan(&cnt)
+		if cnt != 0 {
+			t.Fatalf("session %s expected 0 pending drafts, got %d", zeroSess, cnt)
+		}
+	}
+
+	var upPayload string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT payload_json FROM edit_drafts WHERE session_id = 's-upgrade' AND status = 'pending_review'`).Scan(&upPayload); err != nil {
+		t.Fatalf("query upgraded draft: %v", err)
+	}
+	var p RenameSpeakerDraftPayload
+	if err := json.Unmarshal([]byte(upPayload), &p); err != nil {
+		t.Fatalf("unmarshal upgraded draft: %v", err)
+	}
+	if p.Confidence < DefaultMatchThresholds().HighThreshold {
+		t.Fatalf("expected low-confidence draft to be upgraded to high confidence (>=%.2f), got %+v", DefaultMatchThresholds().HighThreshold, p)
 	}
 }

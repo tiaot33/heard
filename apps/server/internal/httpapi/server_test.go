@@ -11,6 +11,8 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -653,5 +655,157 @@ func TestHotwordsHTTPAPIAuthAndCRUD(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("DELETE bad body %q = %d, want 400 (body=%s)", badBody, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+func TestDraftAudioPreviewHotwordSuggestionsAndSessionRerunAPI(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	archiveDir := filepath.Join(dataDir, "archive")
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ingestSvc, err := ingest.NewService(store, archiveDir, logger)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+	appSvc, err := service.New(store, nil)
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	const token = "pr14-api-token"
+	h := NewHandler(ingestSvc, token, 10<<20, logger, WithService(appSvc), WithWebUI(archiveDir))
+
+	// Create a real 8-second WAV file in archiveDir so preview extraction returns real WAV audio.
+	wavPath := filepath.Join(archiveDir, "2026", "12", "preview.wav")
+	if err := os.MkdirAll(filepath.Dir(wavPath), 0o755); err != nil {
+		t.Fatalf("mkdir archive: %v", err)
+	}
+	wavBytes := makeMinimalTestWAV(1, 16000, 8000, 0x31)
+	if err := os.WriteFile(wavPath, wavBytes, 0o600); err != nil {
+		t.Fatalf("write wav: %v", err)
+	}
+
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	nowStr := now.Format(time.RFC3339)
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES
+			('s-done', '已完成会议', 'offline_bean', ?, ?, 8000, 'done', ?, ?),
+			('s-queued', '排队会议', 'offline_bean', ?, ?, 8000, 'queued', ?, ?)
+	`, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr); err != nil {
+		t.Fatalf("seed sessions: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+		VALUES ('a-done', 's-done', 'primary', 'offline_bean', 'mono_mixed', 'wav', ?, ?, 8000, 'sha-done', ?, 'archive/2026/12/preview.wav', '{}', ?)
+	`, nowStr, nowStr, len(wavBytes), nowStr); err != nil {
+		t.Fatalf("seed asset: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO edit_drafts (id, session_id, edit_type, payload_json, diff_preview, reason, status, source, base_snapshot, created_at)
+		VALUES ('d-preview', 's-done', 'rename_speaker', '{"speaker_label":"spk_0","display_name":"张三","sample_start_ms":1000,"sample_end_ms":7500,"sample_asset_id":"a-done"}', 'spk_0 -> 张三', 'vp', 'pending_review', 'voiceprint', '{"display_name":""}', ?)
+	`, nowStr); err != nil {
+		t.Fatalf("seed preview draft: %v", err)
+	}
+
+	// Seed cross-session glossary hits for hotword suggestions.
+	if err := store.RecordCorrectionGlossaryHits(ctx, "s-done", []db.CorrectionGlossaryHit{{From: "太瑞", To: "Tauri", Occurrences: 1}}, now); err != nil {
+		t.Fatalf("RecordCorrectionGlossaryHits 1: %v", err)
+	}
+	if err := store.RecordCorrectionGlossaryHits(ctx, "s-queued", []db.CorrectionGlossaryHit{{From: "太瑞", To: "Tauri", Occurrences: 1}}, now); err != nil {
+		t.Fatalf("RecordCorrectionGlossaryHits 2: %v", err)
+	}
+
+	authReq := func(method, path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, r)
+		req.Header.Set("Authorization", "Bearer "+token)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Draft audio preview endpoint: auth, 404, and 200 WAV clamped to <= 5s.
+	unauth := httptest.NewRecorder()
+	h.ServeHTTP(unauth, httptest.NewRequest(http.MethodGet, "/api/v1/drafts/d-preview/audio-preview", nil))
+	if unauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated audio-preview = %d, want 401", unauth.Code)
+	}
+	notFound := authReq(http.MethodGet, "/api/v1/drafts/d-missing/audio-preview", "")
+	if notFound.Code != http.StatusNotFound {
+		t.Fatalf("missing draft audio-preview = %d, want 404", notFound.Code)
+	}
+	prevRec := authReq(http.MethodGet, "/api/v1/drafts/d-preview/audio-preview", "")
+	if prevRec.Code != http.StatusOK {
+		t.Fatalf("GET audio-preview = %d: %s", prevRec.Code, prevRec.Body.String())
+	}
+	if ct := prevRec.Header().Get("Content-Type"); !strings.Contains(ct, "audio/wav") {
+		t.Fatalf("audio-preview Content-Type = %q, want audio/wav", ct)
+	}
+	if !bytes.HasPrefix(prevRec.Body.Bytes(), []byte("RIFF")) {
+		t.Fatalf("audio-preview did not return valid RIFF WAV bytes")
+	}
+	if prevRec.Header().Get("X-Sample-Start-Ms") != "1000" || prevRec.Header().Get("X-Sample-End-Ms") != "6000" {
+		t.Fatalf("expected 6500ms preview clamped to 5000ms (1000..6000), got headers start=%q end=%q",
+			prevRec.Header().Get("X-Sample-Start-Ms"), prevRec.Header().Get("X-Sample-End-Ms"))
+	}
+
+	// 2. Hotword suggestions + dismiss endpoints.
+	sugRec := authReq(http.MethodGet, "/api/v1/hotwords/suggestions", "")
+	if sugRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/hotwords/suggestions = %d: %s", sugRec.Code, sugRec.Body.String())
+	}
+	var sugResp struct {
+		Suggestions []db.HotwordSuggestion `json:"suggestions"`
+	}
+	if err := json.Unmarshal(sugRec.Body.Bytes(), &sugResp); err != nil {
+		t.Fatalf("unmarshal suggestions: %v", err)
+	}
+	if len(sugResp.Suggestions) != 1 || sugResp.Suggestions[0].Term != "Tauri" {
+		t.Fatalf("unexpected suggestions response: %+v", sugResp)
+	}
+	disRec := authReq(http.MethodPost, "/api/v1/hotwords/suggestions/dismiss", `{"term":"Tauri"}`)
+	if disRec.Code != http.StatusOK {
+		t.Fatalf("POST dismiss suggestion = %d: %s", disRec.Code, disRec.Body.String())
+	}
+	sugRec2 := authReq(http.MethodGet, "/api/v1/hotwords/suggestions", "")
+	if err := json.Unmarshal(sugRec2.Body.Bytes(), &sugResp); err != nil {
+		t.Fatalf("unmarshal suggestions after dismiss: %v", err)
+	}
+	if len(sugResp.Suggestions) != 0 {
+		t.Fatalf("expected 0 suggestions after dismiss, got %+v", sugResp.Suggestions)
+	}
+
+	// 3. Done-session stage rerun endpoint.
+	badStage := authReq(http.MethodPost, "/api/v1/sessions/s-done/rerun", `{"stage":"invalid"}`)
+	if badStage.Code != http.StatusBadRequest {
+		t.Fatalf("invalid rerun stage = %d, want 400", badStage.Code)
+	}
+	notDone := authReq(http.MethodPost, "/api/v1/sessions/s-queued/rerun", `{"stage":"summarize"}`)
+	if notDone.Code != http.StatusConflict {
+		t.Fatalf("rerun on non-done session = %d, want 409", notDone.Code)
+	}
+	okRerun := authReq(http.MethodPost, "/api/v1/sessions/s-done/rerun", `{"stage":"summarize"}`)
+	if okRerun.Code != http.StatusAccepted && okRerun.Code != http.StatusOK {
+		t.Fatalf("POST rerun summarize = %d: %s", okRerun.Code, okRerun.Body.String())
+	}
+	dupRerun := authReq(http.MethodPost, "/api/v1/sessions/s-done/rerun", `{"stage":"embed"}`)
+	if dupRerun.Code != http.StatusConflict {
+		t.Fatalf("concurrent rerun while job active = %d, want 409", dupRerun.Code)
 	}
 }

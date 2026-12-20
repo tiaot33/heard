@@ -252,6 +252,14 @@
                   </div>
                 </div>
                 <div id="detail-job-banner" class="job-status-banner hidden"></div>
+                <div id="detail-rerun-bar" class="rerun-bar hidden">
+                  <span class="muted">按阶段重跑（不重新转写）：</span>
+                  <div class="toolbar">
+                    <button id="rerun-correct-btn" class="btn btn-ghost btn-sm" data-rerun-stage="correct" type="button">重跑校对</button>
+                    <button id="rerun-summarize-btn" class="btn btn-ghost btn-sm" data-rerun-stage="summarize" type="button">重跑摘要</button>
+                    <button id="rerun-embed-btn" class="btn btn-ghost btn-sm" data-rerun-stage="embed" type="button">重跑向量</button>
+                  </div>
+                </div>
                 <div id="detail-tags" class="tag-cloud"></div>
 
                 <div class="audio-box">
@@ -365,6 +373,15 @@
               <span id="hotwords-feedback" class="muted"></span>
             </div>
           </form>
+        </div>
+
+        <div id="hotword-suggestions-card" class="card hotwords-card hidden">
+          <div class="card-head-row">
+            <h3>高频校对建议热词</h3>
+            <span id="hotword-suggestions-count" class="badge badge-warn">0 条建议</span>
+          </div>
+          <p class="muted">以下术语在多场会话的自动校对中反复出现，一键加入热词表后可从转写源头提升准确率。</p>
+          <div id="hotword-suggestions-list" class="suggestion-list"></div>
         </div>
 
         <div class="card">
