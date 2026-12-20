@@ -6,11 +6,13 @@ use heard_desktop::model::{
     DEFAULT_WHITELIST_HOLD_PLACEHOLDER, OnboardingChecklistState, ProbeContext, QuickStartDraft,
     SaveDoneOutcome, SaveRequest, SettingsDraft, SettingsFormState, StatusTone, TokenEditAction,
     TrayPresentation,
-    active_audio_app_rule_membership, app_rule_membership, blocked_meeting_app_names,
+    active_audio_app_rule_membership, app_rule_membership, auto_detect_card_presentation,
+    blocked_meeting_app_names,
     count_matching_installed_apps, effective_server_url_for_ui, exclusion_added_feedback,
     filter_active_audio_apps, filter_builtin_blacklist_entries, filter_builtin_meeting_apps,
-    filter_installed_apps, format_active_audio_row_title, localized_alert_display,
-    merge_config_apply_warnings, primary_alert, truncate_display_text,
+    filter_installed_apps, format_active_audio_row_title, localized_alert_display_for_status,
+    merge_config_apply_warnings, missing_mic_settings_pane, onboarding_auto_step_desc,
+    primary_alert, truncate_display_text,
     validated_web_console_url_for_settings, validated_web_console_url_for_status,
 };
 use heard_desktop::platform::{
@@ -22,8 +24,9 @@ use heard_recorder::cli::{RecorderConfig, SettingsSaveDelta};
 use heard_recorder::current_rss_mb;
 use heard_recorder::meta::default_data_dir;
 use heard_recorder::runtime::{
-    ActiveAudioAppSnapshot, ConfigApplyWarning, PlatformAlertKind, RecorderRuntime,
-    RecorderRuntimeHandle, RuntimeStartupArgs, RuntimeStatusSnapshot, install_termination_handler,
+    ActiveAudioAppSnapshot, CaptureAvailability, ConfigApplyWarning, ConfigApplyWarningKind,
+    PlatformAlert, PlatformAlertKind, RecorderRuntime, RecorderRuntimeHandle, RetryCaptureOutcome,
+    RuntimeStartupArgs, RuntimeStatusSnapshot, install_termination_handler,
 };
 use heard_recorder::uploader::{ServerConnectionReport, probe_server_connection};
 use nsh_base::{button, switch, theme};
@@ -98,6 +101,7 @@ enum FeedbackSource {
     ConnTest,
     Validation,
     StartRecording,
+    MissingMic,
     StopRecording,
 }
 
@@ -108,6 +112,7 @@ impl FeedbackSource {
             Self::ConnTest => "conn_test",
             Self::Validation => "validation",
             Self::StartRecording => "start_recording",
+            Self::MissingMic => "missing_mic",
             Self::StopRecording => "stop_recording",
         }
     }
@@ -117,6 +122,7 @@ impl FeedbackSource {
             "conn_test" => Self::ConnTest,
             "validation" => Self::Validation,
             "start_recording" => Self::StartRecording,
+            "missing_mic" => Self::MissingMic,
             "stop_recording" => Self::StopRecording,
             _ => Self::Other,
         }
@@ -229,6 +235,14 @@ fn tray_feedback_effect(tone: FeedbackTone, from_tray: bool) -> TrayFeedbackEffe
     }
 }
 
+fn start_error_feedback_source(err_raw: &str) -> FeedbackSource {
+    if heard_recorder::capture::mic::error_text_indicates_no_input_device(err_raw) {
+        FeedbackSource::MissingMic
+    } else {
+        FeedbackSource::StartRecording
+    }
+}
+
 fn stop_error_feedback_source(err_raw: &str) -> FeedbackSource {
     if err_raw.contains("failed to seal recording") {
         FeedbackSource::Other
@@ -237,16 +251,115 @@ fn stop_error_feedback_source(err_raw: &str) -> FeedbackSource {
     }
 }
 
-fn feedback_superseded_by_state(source: FeedbackSource, next_state: &str) -> bool {
+fn feedback_superseded_by_status(
+    source: FeedbackSource,
+    next_state: &str,
+    mic_unavailable: bool,
+) -> bool {
     match source {
         FeedbackSource::StartRecording => {
             matches!(next_state, "recording" | "recovering_tap")
+        }
+        FeedbackSource::MissingMic => {
+            !mic_unavailable
+                && matches!(
+                    next_state,
+                    "idle" | "standby_preroll" | "recording" | "recovering_tap"
+                )
         }
         FeedbackSource::StopRecording => {
             matches!(next_state, "idle" | "standby_preroll")
         }
         FeedbackSource::Other | FeedbackSource::ConnTest | FeedbackSource::Validation => false,
     }
+}
+
+fn warnings_feedback_source(warnings: &[ConfigApplyWarning]) -> FeedbackSource {
+    if !warnings.is_empty()
+        && warnings.iter().all(|w| {
+            matches!(
+                w.kind,
+                ConfigApplyWarningKind::StandbyPreRollStartFailed
+                    | ConfigApplyWarningKind::StandbyPreRollRestartFailed
+            ) && heard_recorder::capture::mic::error_text_indicates_no_input_device(&w.detail)
+        })
+    {
+        FeedbackSource::MissingMic
+    } else {
+        FeedbackSource::Other
+    }
+}
+
+fn feedback_should_clear_on_status_change(
+    tone: FeedbackTone,
+    source: FeedbackSource,
+    next_state: &str,
+    mic_unavailable: bool,
+) -> bool {
+    let clearable_tone = tone == FeedbackTone::Error
+        || (tone == FeedbackTone::Warning && source == FeedbackSource::MissingMic);
+    clearable_tone && feedback_superseded_by_status(source, next_state, mic_unavailable)
+}
+
+fn retry_capture_success_feedback(outcome: RetryCaptureOutcome, locale: Locale) -> &'static str {
+    match outcome {
+        RetryCaptureOutcome::CaptureReady => locale.t().feedback_mic_ready,
+        RetryCaptureOutcome::InputDeviceDetected => locale.t().feedback_mic_detected,
+    }
+}
+
+#[derive(Debug, Default)]
+struct PlatformAlertNotifierState {
+    last_notified_alert: Option<(PlatformAlertKind, bool)>,
+    /// Suppresses repeat desktop notifications for `MicrophoneUnavailable` during the same
+    /// disconnect episode (including after the user dismisses the banner and background
+    /// rebuild retries fire again). Reset only when `capture_availability` returns to `Ready`.
+    mic_episode_notified: bool,
+}
+
+impl PlatformAlertNotifierState {
+    fn observe(&mut self, status: &RuntimeStatusSnapshot) -> Option<PlatformAlert> {
+        if status.capture_availability == CaptureAvailability::Ready {
+            self.mic_episode_notified = false;
+        }
+        let current = primary_alert(&status.alerts).cloned();
+        let is_recording = matches!(status.state.as_str(), "recording" | "recovering_tap");
+        match current {
+            Some(alert) => {
+                if alert.kind == PlatformAlertKind::MicrophoneUnavailable {
+                    if self.mic_episode_notified {
+                        self.last_notified_alert = Some((alert.kind, is_recording));
+                        return None;
+                    }
+                    self.mic_episode_notified = true;
+                    self.last_notified_alert = Some((alert.kind.clone(), is_recording));
+                    return Some(alert);
+                }
+                let key = (alert.kind.clone(), is_recording);
+                if self.last_notified_alert.as_ref() != Some(&key) {
+                    self.last_notified_alert = Some(key);
+                    Some(alert)
+                } else {
+                    None
+                }
+            }
+            None => {
+                self.last_notified_alert = None;
+                None
+            }
+        }
+    }
+
+    fn mark_dismissed(&mut self, status: &RuntimeStatusSnapshot) {
+        if status.capture_availability == CaptureAvailability::NoInputDevice {
+            self.mic_episode_notified = true;
+        }
+    }
+}
+
+#[cfg(test)]
+fn feedback_superseded_by_state(source: FeedbackSource, next_state: &str) -> bool {
+    feedback_superseded_by_status(source, next_state, false)
 }
 
 fn emit_save_done(host: &HostChannel, save_seq: u64, warnings: &[ConfigApplyWarning]) {
@@ -302,11 +415,12 @@ fn spawn_set_auto_detect(
             let effective = outcome.snapshot.auto_detect;
             emit_sync_auto_detect(&host, effective);
             if outcome.has_warnings() {
+                let source = warnings_feedback_source(&outcome.warnings);
                 emit_feedback_with_tone(
                     &host,
                     FeedbackTone::Warning,
                     from_tray,
-                    FeedbackSource::Other,
+                    source,
                     locale.fmt_auto_detect_committed_with_warnings(effective, &outcome.warnings),
                 );
             } else {
@@ -328,6 +442,33 @@ fn spawn_set_auto_detect(
             from_tray,
             locale.fmt_toggle_auto_detect_failed(&format!("{err:#}")),
         ),
+    });
+}
+
+fn spawn_retry_capture(
+    runtime: RecorderRuntimeHandle,
+    host: HostChannel,
+    from_tray: bool,
+    locale: Locale,
+) {
+    emit_feedback(&host, false, false, locale.t().feedback_retrying_mic);
+    let _ = thread::spawn(move || match runtime.retry_capture() {
+        Ok(outcome) => emit_feedback(
+            &host,
+            false,
+            from_tray,
+            retry_capture_success_feedback(outcome, locale),
+        ),
+        Err(err) => {
+            let err_raw = format!("{err:#}");
+            emit_feedback_with_source(
+                &host,
+                true,
+                from_tray,
+                start_error_feedback_source(&err_raw),
+                locale.fmt_retry_capture_failed(&err_raw),
+            );
+        }
     });
 }
 
@@ -1072,29 +1213,39 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     });
 
     {
-        // Only clear a start/stop error once the recorder enters the state that supersedes it
-        // (e.g. a start that timed out behind a macOS permission prompt and then began recording),
+        // Only clear a start/stop/missing-mic error once the recorder enters a status that
+        // supersedes it (e.g. a start that timed out behind a macOS permission prompt and then
+        // began recording, or a missing-mic error cleared when capture availability recovers),
         // leaving save, upload, and sealing errors intact.
-        let last_state: Rc<RefCell<String>> =
-            Rc::new(RefCell::new(status_sig.get_untracked().state));
+        let initial_snap = status_sig.get_untracked();
+        let initial_mic_unavail = initial_snap.is_microphone_unavailable();
+        let last_observed: Rc<RefCell<(String, bool)>> =
+            Rc::new(RefCell::new((initial_snap.state, initial_mic_unavail)));
         effect(move || {
-            let state = status_sig.get().state;
-            let mut prev = last_state.borrow_mut();
-            if *prev != state {
-                let next_state = state.clone();
-                *prev = state;
+            let snap = status_sig.get();
+            let next_state = snap.state.clone();
+            let next_mic_unavail = snap.is_microphone_unavailable();
+            let mut prev = last_observed.borrow_mut();
+            if prev.0 != next_state || prev.1 != next_mic_unavail {
+                *prev = (next_state.clone(), next_mic_unavail);
                 if last_tray_error.get_untracked().is_some()
-                    && feedback_superseded_by_state(
+                    && feedback_superseded_by_status(
                         last_tray_error_source.get_untracked(),
                         &next_state,
+                        next_mic_unavail,
                     )
                 {
                     last_tray_error.set(None);
                     last_tray_error_source.set(FeedbackSource::Other);
                 }
-                if feedback_tone.get_untracked() == FeedbackTone::Error
-                    && feedback_superseded_by_state(feedback_source.get_untracked(), &next_state)
-                {
+                let tone = feedback_tone.get_untracked();
+                let source = feedback_source.get_untracked();
+                if feedback_should_clear_on_status_change(
+                    tone,
+                    source,
+                    &next_state,
+                    next_mic_unavail,
+                ) {
                     set_feedback(false, false, None);
                 }
             }
@@ -1112,28 +1263,23 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         }
     });
 
+    let alert_notifier: Rc<RefCell<PlatformAlertNotifierState>> =
+        Rc::new(RefCell::new(PlatformAlertNotifierState::default()));
     {
-        let last_notified_alert: Rc<RefCell<Option<PlatformAlertKind>>> = Rc::new(RefCell::new(None));
+        let alert_notifier_effect = Rc::clone(&alert_notifier);
         effect(move || {
             let status = status_sig.get();
-            let current = primary_alert(&status.alerts).cloned();
-            let mut prev = last_notified_alert.borrow_mut();
-            match current {
-                Some(alert) => {
-                    if prev.as_ref() != Some(&alert.kind) {
-                        *prev = Some(alert.kind.clone());
-                        let (title, message) =
-                            localized_alert_display(&alert, locale_sig.get_untracked());
-                        drop(show_notification(Notification::new(
-                            "heard-platform-alert",
-                            title,
-                            message,
-                        )));
-                    }
-                }
-                None => {
-                    *prev = None;
-                }
+            if let Some(alert) = alert_notifier_effect.borrow_mut().observe(&status) {
+                let (title, message) = localized_alert_display_for_status(
+                    &alert,
+                    &status,
+                    locale_sig.get_untracked(),
+                );
+                drop(show_notification(Notification::new(
+                    "heard-platform-alert",
+                    title,
+                    message,
+                )));
             }
         });
     }
@@ -1221,7 +1367,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     } else {
                         set_feedback_tone(
                             FeedbackTone::Warning,
-                            FeedbackSource::Other,
+                            warnings_feedback_source(&merged_warnings),
                             Some(locale.fmt_save_committed_with_warnings(&merged_warnings)),
                         );
                     }
@@ -1243,7 +1389,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     } else {
                         set_feedback_tone(
                             FeedbackTone::Warning,
-                            FeedbackSource::Other,
+                            warnings_feedback_source(&merged_warnings),
                             Some(
                                 next_locale
                                     .fmt_save_committed_with_warnings_and_next(&merged_warnings),
@@ -1421,6 +1567,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         let g_rec = Arc::clone(&g);
         let g_ad = Arc::clone(&g);
         let g_flush = Arc::clone(&g);
+        let g_retry_tray = Arc::clone(&g);
         let g_quit = Arc::clone(&g);
         let open_set = open_or_focus_settings.clone();
         let open_alert = open_or_focus_settings.clone();
@@ -1476,12 +1623,13 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                     );
                                 }
                                 Err(err) => {
+                                    let err_raw = format!("{err:#}");
                                     emit_feedback_with_source(
                                         &host,
                                         true,
                                         true,
-                                        FeedbackSource::StartRecording,
-                                        locale.fmt_start_failed(&format!("{err:#}")),
+                                        start_error_feedback_source(&err_raw),
+                                        locale.fmt_start_failed(&err_raw),
                                     );
                                 }
                             }
@@ -1574,6 +1722,14 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 on_open_alert_details: Box::new(move || {
                     open_alert(false);
                 }),
+                on_retry_capture: Box::new(move || {
+                    spawn_retry_capture(
+                        g_retry_tray.runtime.clone(),
+                        g_retry_tray.host.clone(),
+                        true,
+                        locale_sig.get_untracked(),
+                    );
+                }),
                 on_dismiss_tray_error: Box::new(move || {
                     last_tray_error.set(None);
                     last_tray_error_source.set(FeedbackSource::Other);
@@ -1594,6 +1750,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     }
 
     let g_win = Arc::clone(&g);
+    let alert_notifier_win = Rc::clone(&alert_notifier);
     let open_reload_btn = open_or_focus_settings.clone();
     let scan_apps_win = trigger_installed_apps_scan.clone();
     let apply_lang_win = apply_language_pref.clone();
@@ -1691,6 +1848,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
 
             let g_qs = Arc::clone(&g_win);
             let g_settings = Arc::clone(&g_win);
+            let alert_notifier_settings = Rc::clone(&alert_notifier_win);
             let open_reload_settings = open_reload_btn.clone();
             let scan_apps_settings = scan_apps_win.clone();
             let apply_lang_settings = apply_lang_win.clone();
@@ -1824,15 +1982,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                 locale.t().feedback_recording_started,
                                                             );
                                                         }
-                                                        Err(err) => emit_feedback_with_source(
-                                                            &host,
-                                                            true,
-                                                            true,
-                                                            FeedbackSource::StartRecording,
-                                                            locale.fmt_start_failed(&format!(
-                                                                "{err:#}"
-                                                            )),
-                                                        ),
+                                                        Err(err) => {
+                                                            let err_raw = format!("{err:#}");
+                                                            emit_feedback_with_source(
+                                                                &host,
+                                                                true,
+                                                                true,
+                                                                start_error_feedback_source(&err_raw),
+                                                                locale.fmt_start_failed(&err_raw),
+                                                            );
+                                                        }
                                                     }
                                                 });
                                             })
@@ -1873,6 +2032,11 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         let g_flush_btn = Arc::clone(&g_settings);
                         let g_tcc_btn = Arc::clone(&g_settings);
                         let g_dismiss = Arc::clone(&g_settings);
+                        let alert_notifier_dismiss = Rc::clone(&alert_notifier_settings);
+                        let g_retry_banner = Arc::clone(&g_settings);
+                        let g_retry_setup = Arc::clone(&g_settings);
+                        let g_retry_auto = Arc::clone(&g_settings);
+                        let g_retry_perm = Arc::clone(&g_settings);
                         let g_dir_btn = Arc::clone(&g_settings);
                         let reload_on_err = open_reload_settings.clone();
                         let revert_reload = open_reload_settings.clone();
@@ -1914,7 +2078,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                     .macos_tcc
                                     .is_some_and(|t| t.microphone_status == "Not Determined");
                                 if !never_asked {
-                                    if let Err(err) = open_system_settings(SystemSettingsPane::Microphone) {
+                                    let pane =
+                                        missing_mic_settings_pane(&status_sig.get_untracked());
+                                    if let Err(err) = open_system_settings(pane) {
                                         set_feedback(true, false, Some(format!("{err:#}")));
                                     }
                                     return;
@@ -2188,6 +2354,8 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             move || !status_sig.get().alerts.is_empty(),
                             move || {
                                 let g_d = Arc::clone(&g_dismiss);
+                                let notifier_d = Rc::clone(&alert_notifier_dismiss);
+                                let g_rb = Arc::clone(&g_retry_banner);
                                 view()
                                     .p(px(12.0))
                                     .gap(px(6.0))
@@ -2203,11 +2371,15 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             .child(
                                                 text(move || {
                                                     let locale = locale_sig.get();
-                                                    primary_alert(&status_sig.get().alerts)
+                                                    let status = status_sig.get();
+                                                    primary_alert(&status.alerts)
                                                         .map(|a| {
                                                             format!(
                                                                 "⚠ {}",
-                                                                localized_alert_display(a, locale).0
+                                                                localized_alert_display_for_status(
+                                                                    a, &status, locale
+                                                                )
+                                                                .0
                                                             )
                                                         })
                                                         .unwrap_or_default()
@@ -2219,6 +2391,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                             .child(secondary_button(
                                                 move || locale_sig.get().t().dismiss,
                                                 move || {
+                                                    notifier_d
+                                                        .borrow_mut()
+                                                        .mark_dismissed(&status_sig.get_untracked());
                                                     g_d.runtime.dismiss_alerts();
                                                 },
                                             )),
@@ -2226,13 +2401,94 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                     .child(
                                         text(move || {
                                             let locale = locale_sig.get();
-                                            primary_alert(&status_sig.get().alerts)
-                                                .map(|a| localized_alert_display(a, locale).1)
+                                            let status = status_sig.get();
+                                            primary_alert(&status.alerts)
+                                                .map(|a| {
+                                                    localized_alert_display_for_status(
+                                                        a, &status, locale,
+                                                    )
+                                                    .1
+                                                })
                                                 .unwrap_or_default()
                                         })
                                         .text_size(px(11.5))
                                         .text_color(move || theme().foreground),
                                     )
+                                    .child(when(
+                                        move || {
+                                            primary_alert(&status_sig.get().alerts).is_some_and(
+                                                |a| {
+                                                    a.kind
+                                                        == PlatformAlertKind::MicrophoneUnavailable
+                                                },
+                                            )
+                                        },
+                                        move || {
+                                            let g_retry = Arc::clone(&g_rb);
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .pt(px(2.0))
+                                                .child(secondary_button(
+                                                    move || {
+                                                        let t = locale_sig.get().t();
+                                                        if status_sig.get().macos_tcc.is_none() {
+                                                            t.btn_windows_sound_settings
+                                                        } else {
+                                                            t.btn_mic_privacy
+                                                        }
+                                                    },
+                                                    move || {
+                                                        let pane = missing_mic_settings_pane(
+                                                            &status_sig.get_untracked(),
+                                                        );
+                                                        if let Err(err) = open_system_settings(pane)
+                                                        {
+                                                            set_feedback(
+                                                                true,
+                                                                false,
+                                                                Some(format!("{err:#}")),
+                                                            );
+                                                        }
+                                                    },
+                                                ))
+                                                .child(when(
+                                                    move || status_sig.get().macos_tcc.is_none(),
+                                                    move || {
+                                                        secondary_button(
+                                                            move || {
+                                                                locale_sig.get().t().btn_mic_privacy
+                                                            },
+                                                            move || {
+                                                                if let Err(err) =
+                                                                    open_system_settings(
+                                                                        SystemSettingsPane::Microphone,
+                                                                    )
+                                                                {
+                                                                    set_feedback(
+                                                                        true,
+                                                                        false,
+                                                                        Some(format!("{err:#}")),
+                                                                    );
+                                                                }
+                                                            },
+                                                        )
+                                                    },
+                                                ))
+                                                .child(secondary_button(
+                                                    move || locale_sig.get().t().btn_retry,
+                                                    move || {
+                                                        spawn_retry_capture(
+                                                            g_retry.runtime.clone(),
+                                                            g_retry.host.clone(),
+                                                            false,
+                                                            locale_sig.get_untracked(),
+                                                        );
+                                                    },
+                                                ))
+                                        },
+                                    ))
                             },
                         ))
                         .child(when(
@@ -2240,6 +2496,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             move || {
                                 let req_setup = request_mic_setup.clone();
                                 let auto_setup = set_auto_setup.clone();
+                                let g_rs = Arc::clone(&g_retry_setup);
                                 card()
                                     .border_color(move || theme().primary)
                                     .child(
@@ -2255,30 +2512,85 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         server_done,
                                     ))
                                     .child(when(
-                                        move || status_sig.get().macos_tcc.is_some(),
+                                        move || {
+                                            status_sig.get().macos_tcc.is_some()
+                                                || onboarding_state().mic_unavailable
+                                        },
                                         move || {
                                             let req_setup = req_setup.clone();
+                                            let g_retry_step = Arc::clone(&g_rs);
                                             setup_step(
                                                 || "2",
-                                                move || locale_sig.get().t().setup_step_mic,
-                                                move || locale_sig.get().t().setup_step_mic_desc,
+                                                move || {
+                                                    let t = locale_sig.get().t();
+                                                    if onboarding_state().mic_unavailable {
+                                                        t.setup_step_mic_unavailable
+                                                    } else {
+                                                        t.setup_step_mic
+                                                    }
+                                                },
+                                                move || {
+                                                    let t = locale_sig.get().t();
+                                                    if onboarding_state().mic_unavailable {
+                                                        t.setup_step_mic_unavailable_desc
+                                                    } else {
+                                                        t.setup_step_mic_desc
+                                                    }
+                                                },
                                                 mic_done,
                                             )
                                             .child(when(
                                                 move || !mic_done(),
                                                 move || {
                                                     let req = req_setup.clone();
-                                                    secondary_button(
-                                                        move || {
-                                                            let t = locale_sig.get().t();
-                                                            if mic_denied() {
-                                                                t.btn_mic_privacy
-                                                            } else {
-                                                                t.btn_allow_mic
-                                                            }
-                                                        },
-                                                        req,
-                                                    )
+                                                    let g_retry = Arc::clone(&g_retry_step);
+                                                    view()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(secondary_button(
+                                                            move || {
+                                                                let t = locale_sig.get().t();
+                                                                if onboarding_state().mic_unavailable
+                                                                    && status_sig
+                                                                        .get()
+                                                                        .macos_tcc
+                                                                        .is_none()
+                                                                {
+                                                                    t.btn_windows_sound_settings
+                                                                } else if onboarding_state()
+                                                                    .mic_unavailable
+                                                                    || mic_denied()
+                                                                {
+                                                                    t.btn_mic_privacy
+                                                                } else {
+                                                                    t.btn_allow_mic
+                                                                }
+                                                            },
+                                                            req,
+                                                        ))
+                                                        .child(when(
+                                                            move || {
+                                                                onboarding_state().mic_unavailable
+                                                            },
+                                                            move || {
+                                                                let g_r = Arc::clone(&g_retry);
+                                                                secondary_button(
+                                                                    move || {
+                                                                        locale_sig.get().t().btn_retry
+                                                                    },
+                                                                    move || {
+                                                                        spawn_retry_capture(
+                                                                            g_r.runtime.clone(),
+                                                                            g_r.host.clone(),
+                                                                            false,
+                                                                            locale_sig
+                                                                                .get_untracked(),
+                                                                        );
+                                                                    },
+                                                                )
+                                                            },
+                                                        ))
                                                 },
                                             ))
                                         },
@@ -2286,14 +2598,21 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                     .child(
                                         setup_step(
                                             move || {
-                                                if status_sig.get().macos_tcc.is_some() {
+                                                if status_sig.get().macos_tcc.is_some()
+                                                    || onboarding_state().mic_unavailable
+                                                {
                                                     "3"
                                                 } else {
                                                     "2"
                                                 }
                                             },
                                             move || locale_sig.get().t().setup_step_auto,
-                                            move || locale_sig.get().t().setup_step_auto_desc,
+                                            move || {
+                                                onboarding_auto_step_desc(
+                                                    &status_sig.get(),
+                                                    locale_sig.get(),
+                                                )
+                                            },
                                             auto_done,
                                         )
                                         .child(when(
@@ -2332,28 +2651,97 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 )
                                 .child(
                                     text(move || {
-                                        let locale = locale_sig.get();
-                                        let t = locale.t();
-                                        let st = status_sig.get();
-                                        if st.auto_detect {
-                                            t.auto_record_on_desc
-                                        } else if TrayPresentation::from_status(&st, locale)
-                                            .is_recording
-                                        {
-                                            t.auto_record_off_while_recording_desc
-                                        } else {
-                                            t.auto_record_off_desc
-                                        }
+                                        auto_detect_card_presentation(
+                                            &status_sig.get(),
+                                            locale_sig.get(),
+                                        )
+                                        .description
                                     })
                                     .text_size(px(11.5))
                                     .text_color(move || {
-                                        if status_sig.get().auto_detect {
-                                            theme().muted_foreground
-                                        } else {
+                                        if auto_detect_card_presentation(
+                                            &status_sig.get(),
+                                            locale_sig.get(),
+                                        )
+                                        .is_warning
+                                        {
                                             rgb(0xd97706).into()
+                                        } else {
+                                            theme().muted_foreground
                                         }
                                     }),
-                                ),
+                                )
+                                .child(when(
+                                    move || {
+                                        auto_detect_card_presentation(
+                                            &status_sig.get(),
+                                            locale_sig.get(),
+                                        )
+                                        .show_mic_recovery_actions
+                                    },
+                                    move || {
+                                        let g_ra = Arc::clone(&g_retry_auto);
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .pt(px(2.0))
+                                            .child(secondary_button(
+                                                move || {
+                                                    let t = locale_sig.get().t();
+                                                    if status_sig.get().macos_tcc.is_none() {
+                                                        t.btn_windows_sound_settings
+                                                    } else {
+                                                        t.btn_mic_privacy
+                                                    }
+                                                },
+                                                move || {
+                                                    let pane = missing_mic_settings_pane(
+                                                        &status_sig.get_untracked(),
+                                                    );
+                                                    if let Err(err) = open_system_settings(pane) {
+                                                        set_feedback(
+                                                            true,
+                                                            false,
+                                                            Some(format!("{err:#}")),
+                                                        );
+                                                    }
+                                                },
+                                            ))
+                                            .child(when(
+                                                move || status_sig.get().macos_tcc.is_none(),
+                                                move || {
+                                                    secondary_button(
+                                                        move || {
+                                                            locale_sig.get().t().btn_mic_privacy
+                                                        },
+                                                        move || {
+                                                            if let Err(err) = open_system_settings(
+                                                                SystemSettingsPane::Microphone,
+                                                            ) {
+                                                                set_feedback(
+                                                                    true,
+                                                                    false,
+                                                                    Some(format!("{err:#}")),
+                                                                );
+                                                            }
+                                                        },
+                                                    )
+                                                },
+                                            ))
+                                            .child(secondary_button(
+                                                move || locale_sig.get().t().btn_retry,
+                                                move || {
+                                                    spawn_retry_capture(
+                                                        g_ra.runtime.clone(),
+                                                        g_ra.host.clone(),
+                                                        false,
+                                                        locale_sig.get_untracked(),
+                                                    );
+                                                },
+                                            ))
+                                    },
+                                )),
                         )
                         .child(
                             view()
@@ -4353,13 +4741,17 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                                     );
                                                                 }
                                                                 Err(err) => {
+                                                                    let err_raw =
+                                                                        format!("{err:#}");
                                                                     emit_feedback_with_source(
                                                                         &host,
                                                                         true,
                                                                         false,
-                                                                        FeedbackSource::StartRecording,
+                                                                        start_error_feedback_source(
+                                                                            &err_raw,
+                                                                        ),
                                                                         locale.fmt_start_failed(
-                                                                            &format!("{err:#}"),
+                                                                            &err_raw,
                                                                         ),
                                                                     );
                                                                 }
@@ -4565,26 +4957,100 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                 .child(when(
                                     move || status_sig.get().macos_tcc.is_none(),
                                     move || {
+                                        let g_rp = Arc::clone(&g_retry_perm);
                                         view()
                                             .flex_row()
                                             .justify_between()
                                             .items_center()
                                             .gap(px(12.0))
                                             .child(
-                                                text(move || locale_sig.get().t().kv_mic_tcc)
-                                                    .text_size(px(12.0))
-                                                    .text_color(move || theme().foreground),
+                                                view()
+                                                    .flex_1()
+                                                    .gap(px(1.0))
+                                                    .child(
+                                                        text(move || {
+                                                            locale_sig.get().t().kv_mic_tcc
+                                                        })
+                                                        .text_size(px(12.0))
+                                                        .text_color(move || theme().foreground),
+                                                    )
+                                                    .child(
+                                                        text(move || {
+                                                            let t = locale_sig.get().t();
+                                                            if status_sig
+                                                                .get()
+                                                                .is_microphone_unavailable()
+                                                            {
+                                                                t.windows_mic_status_unavailable
+                                                            } else {
+                                                                t.windows_mic_status_ready
+                                                            }
+                                                        })
+                                                        .text_size(px(11.0))
+                                                        .text_color(move || {
+                                                            if status_sig
+                                                                .get()
+                                                                .is_microphone_unavailable()
+                                                            {
+                                                                rgb(0xd97706).into()
+                                                            } else {
+                                                                theme().muted_foreground
+                                                            }
+                                                        }),
+                                                    ),
                                             )
-                                            .child(secondary_button(
-                                                move || locale_sig.get().t().btn_mic_privacy,
-                                                move || {
-                                                    if let Err(err) =
-                                                        open_system_settings(SystemSettingsPane::Microphone)
-                                                    {
-                                                        set_feedback(true, false, Some(format!("{err:#}")));
-                                                    }
-                                                },
-                                            ))
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(secondary_button(
+                                                        move || locale_sig.get().t().btn_retry,
+                                                        move || {
+                                                            spawn_retry_capture(
+                                                                g_rp.runtime.clone(),
+                                                                g_rp.host.clone(),
+                                                                false,
+                                                                locale_sig.get_untracked(),
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(secondary_button(
+                                                        move || {
+                                                            locale_sig
+                                                                .get()
+                                                                .t()
+                                                                .btn_windows_sound_settings
+                                                        },
+                                                        move || {
+                                                            if let Err(err) = open_system_settings(
+                                                                SystemSettingsPane::SystemAudioRecording,
+                                                            ) {
+                                                                set_feedback(
+                                                                    true,
+                                                                    false,
+                                                                    Some(format!("{err:#}")),
+                                                                );
+                                                            }
+                                                        },
+                                                    ))
+                                                    .child(secondary_button(
+                                                        move || {
+                                                            locale_sig.get().t().btn_mic_privacy
+                                                        },
+                                                        move || {
+                                                            if let Err(err) = open_system_settings(
+                                                                SystemSettingsPane::Microphone,
+                                                            ) {
+                                                                set_feedback(
+                                                                    true,
+                                                                    false,
+                                                                    Some(format!("{err:#}")),
+                                                                );
+                                                            }
+                                                        },
+                                                    )),
+                                            )
                                     },
                                 )),
                         )
@@ -5214,6 +5680,35 @@ mod tests {
             stop_error_feedback_source("timed out waiting for recorder runtime stop"),
             FeedbackSource::StopRecording
         );
+
+        assert_eq!(
+            start_error_feedback_source(
+                "failed to start Windows raw WASAPI microphone capture: Windows returned an error: 找不到元素。 (0x80070490)"
+            ),
+            FeedbackSource::MissingMic
+        );
+        assert_eq!(
+            start_error_feedback_source(
+                "failed to start Windows Device Loopback fallback: (0x80070490)"
+            ),
+            FeedbackSource::StartRecording
+        );
+        assert!(
+            !feedback_superseded_by_status(FeedbackSource::MissingMic, "idle", true),
+            "missing-mic tray error must remain while microphone is still unavailable"
+        );
+        assert!(
+            !feedback_superseded_by_status(FeedbackSource::MissingMic, "standby_preroll", true),
+            "missing-mic tray error must remain in standby while microphone is still unavailable"
+        );
+        assert!(
+            feedback_superseded_by_status(FeedbackSource::MissingMic, "idle", false),
+            "idle recovery snapshot must clear stale missing-mic tray error"
+        );
+        assert!(
+            feedback_superseded_by_status(FeedbackSource::MissingMic, "standby_preroll", false),
+            "standby recovery snapshot must clear stale missing-mic tray error"
+        );
     }
 
     fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<Points> {
@@ -5547,5 +6042,121 @@ mod tests {
             tray_feedback_effect(FeedbackTone::Warning, false),
             TrayFeedbackEffect::None
         );
+    }
+
+    #[test]
+    fn retry_capture_success_feedback_distinguishes_endpoint_probe_from_full_capture() {
+        for locale in [Locale::En, Locale::ZhCn] {
+            let full = retry_capture_success_feedback(RetryCaptureOutcome::CaptureReady, locale);
+            let probe =
+                retry_capture_success_feedback(RetryCaptureOutcome::InputDeviceDetected, locale);
+            assert_eq!(full, locale.t().feedback_mic_ready);
+            assert_eq!(probe, locale.t().feedback_mic_detected);
+            assert_ne!(full, probe);
+        }
+    }
+
+    #[test]
+    fn zero_preroll_missing_mic_save_warning_classified_as_missing_mic_and_clears_on_recovery() {
+        let missing_mic_warning = ConfigApplyWarning {
+            kind: ConfigApplyWarningKind::StandbyPreRollStartFailed,
+            detail: "no active microphone or default audio input device available: 0x80070490"
+                .to_owned(),
+        };
+        let uploader_warning = ConfigApplyWarning {
+            kind: ConfigApplyWarningKind::UploaderReconfigureFailed,
+            detail: "invalid server url".to_owned(),
+        };
+        let busy_standby_warning = ConfigApplyWarning {
+            kind: ConfigApplyWarningKind::StandbyPreRollStartFailed,
+            detail: "AUDCLNT_E_DEVICE_IN_USE".to_owned(),
+        };
+
+        let mic_only_source = warnings_feedback_source(std::slice::from_ref(&missing_mic_warning));
+        assert_eq!(mic_only_source, FeedbackSource::MissingMic);
+        assert!(
+            !feedback_should_clear_on_status_change(
+                FeedbackTone::Warning,
+                mic_only_source,
+                "idle",
+                true
+            ),
+            "missing-mic save warning must stay visible while mic is still unavailable"
+        );
+        assert!(
+            feedback_should_clear_on_status_change(
+                FeedbackTone::Warning,
+                mic_only_source,
+                "idle",
+                false
+            ),
+            "missing-mic save warning must clear automatically once capture recovers"
+        );
+
+        let unrelated_source = warnings_feedback_source(std::slice::from_ref(&uploader_warning));
+        assert_eq!(unrelated_source, FeedbackSource::Other);
+        assert!(
+            !feedback_should_clear_on_status_change(
+                FeedbackTone::Warning,
+                unrelated_source,
+                "idle",
+                false
+            ),
+            "unrelated save warning must remain intact after mic recovery"
+        );
+
+        let busy_source = warnings_feedback_source(std::slice::from_ref(&busy_standby_warning));
+        assert_eq!(busy_source, FeedbackSource::Other);
+
+        let mixed_source = warnings_feedback_source(&[missing_mic_warning, uploader_warning]);
+        assert_eq!(
+            mixed_source,
+            FeedbackSource::Other,
+            "mixed save warnings must not wipe unrelated save warnings on mic recovery"
+        );
+    }
+
+    #[test]
+    fn platform_alert_notifier_suppresses_repeat_mic_disconnect_until_capture_recovers() {
+        let make_status = |avail: CaptureAvailability, alerts: Vec<PlatformAlert>| {
+            let mut s = RuntimeStatusSnapshot::initial(
+                &RuntimeStartupArgs::new(std::path::PathBuf::from("/tmp/heard-notifier-test")),
+                &RecorderConfig::default(),
+                true,
+            );
+            s.state = "standby_preroll".to_owned();
+            s.capture_availability = avail;
+            s.alerts = alerts;
+            s
+        };
+        let mic_alert = PlatformAlert {
+            kind: PlatformAlertKind::MicrophoneUnavailable,
+            title: "No Microphone Detected".to_owned(),
+            message: "connect mic".to_owned(),
+            silent_secs: None,
+        };
+
+        let mut notifier = PlatformAlertNotifierState::default();
+
+        // First disconnect pops notification once.
+        let s1 = make_status(CaptureAvailability::NoInputDevice, vec![mic_alert.clone()]);
+        assert_eq!(notifier.observe(&s1), Some(mic_alert.clone()));
+
+        // User dismisses banner while still disconnected -> no notification, latch stays set.
+        notifier.mark_dismissed(&s1);
+        let s2 = make_status(CaptureAvailability::NoInputDevice, Vec::new());
+        assert_eq!(notifier.observe(&s2), None);
+
+        // Background rebuild retry re-emits MicrophoneUnavailable in same episode -> suppressed!
+        let s3 = make_status(CaptureAvailability::NoInputDevice, vec![mic_alert.clone()]);
+        assert_eq!(notifier.observe(&s3), None);
+
+        // Capture recovers to Ready -> dismissal latch resets cleanly.
+        let s4 = make_status(CaptureAvailability::Ready, Vec::new());
+        assert_eq!(notifier.observe(&s4), None);
+
+        // Subsequent new disconnect episode pops notification again.
+        let s5 = make_status(CaptureAvailability::NoInputDevice, vec![mic_alert.clone()]);
+        assert_eq!(notifier.observe(&s5), Some(mic_alert));
     }
 }

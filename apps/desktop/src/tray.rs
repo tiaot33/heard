@@ -16,6 +16,7 @@ pub struct TrayActions {
     pub on_open_web_console: Box<dyn Fn()>,
     pub on_toggle_settings: Box<dyn Fn()>,
     pub on_open_alert_details: Box<dyn Fn()>,
+    pub on_retry_capture: Box<dyn Fn()>,
     pub on_dismiss_tray_error: Box<dyn Fn()>,
     pub on_quit: Box<dyn Fn()>,
 }
@@ -45,6 +46,14 @@ fn build_live_menu_items(
                 (a.on_open_alert_details)();
             }),
         );
+    }
+
+    if pres.capture_unavailable {
+        items.push(MenuItem::new(t.tray_mic_unavailable_hint).disabled(true));
+        let a = Rc::clone(actions);
+        items.push(MenuItem::new(t.tray_retry_microphone).on_select(move || {
+            (a.on_retry_capture)();
+        }));
     }
 
     if pres.needs_server_setup {
@@ -216,6 +225,21 @@ pub fn mount_tray(
             static_items.push(MenuItem::separator());
             {
                 let a = Rc::clone(&actions);
+                static_items.push(MenuItem::new(t.tray_windows_mic_status).on_select(move || {
+                    let _status = status_sig.get_untracked();
+                    (a.on_open_alert_details)();
+                }));
+            }
+            {
+                let a = Rc::clone(&actions);
+                static_items.push(MenuItem::new(t.tray_retry_microphone).on_select(move || {
+                    let _status = status_sig.get_untracked();
+                    (a.on_retry_capture)();
+                }));
+            }
+            static_items.push(MenuItem::separator());
+            {
+                let a = Rc::clone(&actions);
                 static_items.push(MenuItem::new(t.tray_open_web_console).on_select(move || {
                     (a.on_open_web_console)();
                 }));
@@ -319,6 +343,7 @@ mod tests {
         quit_called: Arc<AtomicBool>,
         saw_recording: Arc<AtomicBool>,
         web_console_called: Arc<AtomicBool>,
+        retry_capture_called: Arc<AtomicBool>,
     }
 
     thread_local! {
@@ -340,6 +365,7 @@ mod tests {
         let quit_called = hooks.quit_called;
         let saw_recording = hooks.saw_recording;
         let web_console_called = hooks.web_console_called;
+        let retry_capture_called = hooks.retry_capture_called;
         let status_sig = signal(base_status());
         let settings_visible = signal(false);
         let last_tray_error = signal(None::<String>);
@@ -379,6 +405,9 @@ mod tests {
                 }),
                 on_toggle_settings: Box::new(|| {}),
                 on_open_alert_details: Box::new(|| {}),
+                on_retry_capture: Box::new(move || {
+                    retry_capture_called.store(true, Ordering::Release);
+                }),
                 on_dismiss_tray_error: Box::new(|| {}),
                 on_quit: Box::new(move || {
                     quit_called.store(true, Ordering::Release);
@@ -458,6 +487,7 @@ mod tests {
                 quit_called: Arc::clone(&quit_called),
                 saw_recording: Arc::clone(&saw_recording),
                 web_console_called: Arc::clone(&web_console_called),
+                retry_capture_called: Arc::new(AtomicBool::new(false)),
             })
         });
 
@@ -523,6 +553,7 @@ mod tests {
                 quit_called: Arc::clone(&quit_called),
                 saw_recording: Arc::clone(&saw_recording),
                 web_console_called: Arc::clone(&web_console_called),
+                retry_capture_called: Arc::new(AtomicBool::new(false)),
             })
         });
 
@@ -604,6 +635,7 @@ mod tests {
                 quit_called: Arc::clone(&quit_called),
                 saw_recording: Arc::clone(&saw_recording),
                 web_console_called: Arc::clone(&web_console_called),
+                retry_capture_called: Arc::new(AtomicBool::new(false)),
             })
         });
 
@@ -706,6 +738,7 @@ mod tests {
                 quit_called: Arc::clone(&quit_called),
                 saw_recording: Arc::clone(&saw_recording),
                 web_console_called: Arc::clone(&web_console_called),
+                retry_capture_called: Arc::new(AtomicBool::new(false)),
             })
         });
 
@@ -800,6 +833,7 @@ mod tests {
                 quit_called: Arc::clone(&quit_called),
                 saw_recording: Arc::clone(&saw_recording),
                 web_console_called: Arc::clone(&web_console_called),
+                retry_capture_called: Arc::new(AtomicBool::new(false)),
             })
         });
 
@@ -878,6 +912,7 @@ mod tests {
                 quit_called: Arc::clone(&quit_called),
                 saw_recording: Arc::clone(&saw_recording),
                 web_console_called: Arc::clone(&web_console_called),
+                retry_capture_called: Arc::new(AtomicBool::new(false)),
             })
         });
 
@@ -929,6 +964,151 @@ mod tests {
                 .iter()
                 .any(|(l, _, enabled)| l.starts_with("⚠ Not connected") && *enabled),
             "setup prompt must reappear when auth_token is cleared while server_url stays set"
+        );
+    }
+
+    #[test]
+    fn windows_live_tray_surfaces_missing_mic_guidance_retry_and_clears_on_recovery() {
+        use heard_recorder::runtime::CaptureAvailability;
+
+        let retry_capture_called = Arc::new(AtomicBool::new(false));
+        TEST_HOOKS.with(|s| {
+            *s.borrow_mut() = Some(TestHooks {
+                stop_called: Arc::new(AtomicBool::new(false)),
+                quit_called: Arc::new(AtomicBool::new(false)),
+                saw_recording: Arc::new(AtomicBool::new(false)),
+                web_console_called: Arc::new(AtomicBool::new(false)),
+                retry_capture_called: Arc::clone(&retry_capture_called),
+            })
+        });
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(800.0), Points(600.0)));
+        core.set_environment(Environment {
+            os: Os::Windows,
+            ..Default::default()
+        });
+        core.mount_root(&Root::of::<TrayTestRoot>());
+        let initial = extract_set_tray_menus(core.commit());
+        let (click_id, static_en_items) = initial.last().expect("Windows tray registered");
+        let static_mic_status_id = static_en_items
+            .iter()
+            .find(|(l, _, enabled)| l == "Microphone Status / Details..." && *enabled)
+            .map(|(_, id, _)| *id)
+            .expect("Windows static right-click Microphone Status item");
+        let static_retry_id = static_en_items
+            .iter()
+            .find(|(l, _, enabled)| l == "Retry Microphone Check" && *enabled)
+            .map(|(_, id, _)| *id)
+            .expect("Windows static right-click Retry Microphone item");
+
+        let mut snap = base_status();
+        snap.server_configured = true;
+        snap.server_url = Some("https://heard.example.com".to_owned());
+        snap.auth_token_configured = true;
+        snap.auto_detect = true;
+        snap.capture_availability = CaptureAvailability::NoInputDevice;
+        snap.alerts.push(PlatformAlert {
+            kind: PlatformAlertKind::MicrophoneUnavailable,
+            title: "No Microphone Detected".to_owned(),
+            message: "Connect a microphone".to_owned(),
+            silent_secs: None,
+        });
+        push_status(&mut core, &snap);
+        assert!(extract_set_tray_menus(core.commit()).is_empty());
+
+        // Windows static right-click menu IDs stay live across status updates.
+        assert!(dispatch_menu_id(&mut core, static_mic_status_id));
+        assert!(dispatch_menu_id(&mut core, static_retry_id));
+        assert!(retry_capture_called.swap(false, Ordering::AcqRel));
+
+        // EN live popup shows unavailable status, guidance hint, alert details, and working retry action.
+        assert!(dispatch_menu_id(&mut core, *click_id));
+        let popups_en = extract_popup_menus(core.commit());
+        let popup_en = popups_en.last().expect("EN popup");
+        assert!(
+            popup_en
+                .iter()
+                .any(|(l, _, _)| l.contains("Recording unavailable — no microphone detected")),
+            "expected EN unavailable status in popup: {popup_en:?}"
+        );
+        assert!(
+            popup_en.iter().any(|(l, _, enabled)| {
+                l == "Connect a microphone or select a default input device" && !*enabled
+            }),
+            "expected EN guidance hint in popup: {popup_en:?}"
+        );
+        assert!(
+            popup_en
+                .iter()
+                .any(|(l, _, enabled)| l == "⚠ No Microphone Detected — Open Details" && *enabled),
+            "expected EN alert item in popup: {popup_en:?}"
+        );
+        let retry_id = popup_en
+            .iter()
+            .find(|(l, _, enabled)| l == "Retry Microphone Check" && *enabled)
+            .map(|(_, id, _)| *id)
+            .expect("EN retry microphone menu item");
+        assert!(dispatch_menu_id(&mut core, retry_id));
+        assert!(retry_capture_called.load(Ordering::Acquire));
+
+        // ZH locale updates static right-click menu and live popup shows Chinese unavailable guidance + retry item.
+        core.host_event("set_locale", &nsh_core::JsonValue::String("zh-CN".to_owned()));
+        let zh_trays = extract_set_tray_menus(core.commit());
+        let (zh_click_id, static_zh_items) = zh_trays.last().expect("Windows ZH tray");
+        assert!(
+            static_zh_items
+                .iter()
+                .any(|(l, _, enabled)| l == "麦克风状态 / 详情…" && *enabled),
+            "expected ZH static mic status item: {static_zh_items:?}"
+        );
+        assert!(
+            static_zh_items
+                .iter()
+                .any(|(l, _, enabled)| l == "重新检测麦克风" && *enabled),
+            "expected ZH static retry item: {static_zh_items:?}"
+        );
+        assert!(dispatch_menu_id(&mut core, *zh_click_id));
+        let popups_zh = extract_popup_menus(core.commit());
+        let popup_zh = popups_zh.last().expect("ZH popup");
+        assert!(
+            popup_zh
+                .iter()
+                .any(|(l, _, _)| l.contains("无法录音 · 未检测到麦克风")),
+            "expected ZH unavailable status in popup: {popup_zh:?}"
+        );
+        assert!(
+            popup_zh
+                .iter()
+                .any(|(l, _, enabled)| l == "请连接麦克风或选择系统默认输入设备" && !*enabled),
+            "expected ZH guidance hint in popup: {popup_zh:?}"
+        );
+        assert!(
+            popup_zh
+                .iter()
+                .any(|(l, _, enabled)| l == "重新检测麦克风" && *enabled),
+            "expected ZH retry item in popup: {popup_zh:?}"
+        );
+
+        // Recovery snapshot clears unavailable status, hint, and retry item immediately.
+        snap.capture_availability = CaptureAvailability::Ready;
+        snap.alerts.clear();
+        snap.state = "standby_preroll".to_owned();
+        push_status(&mut core, &snap);
+        let _ = core.commit();
+        assert!(dispatch_menu_id(&mut core, *zh_click_id));
+        let popups_recovered = extract_popup_menus(core.commit());
+        let popup_recovered = popups_recovered.last().expect("recovered popup");
+        assert!(
+            popup_recovered
+                .iter()
+                .any(|(l, _, _)| l == "状态：待命 · 开会时会自动录音"),
+            "expected standby status after recovery: {popup_recovered:?}"
+        );
+        assert!(
+            !popup_recovered.iter().any(|(l, _, _)| l == "重新检测麦克风"
+                || l.contains("未检测到可用麦克风")
+                || l.contains("默认输入设备")),
+            "stale missing-mic items must disappear on recovery: {popup_recovered:?}"
         );
     }
 }

@@ -1,3 +1,4 @@
+use crate::capture::mic::{NoInputDeviceError, is_windows_not_found_hresult_code};
 use crate::capture::windows_fallback::{
     QpcAlignAction, QpcTimelineAligner, WindowsLoopbackMode,
 };
@@ -13,7 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use wasapi::{
     AudioClient, BufferFlags, Device, DeviceEnumerator, Direction, SampleType, StreamMode,
-    WaveFormat,
+    WasapiError, WaveFormat,
 };
 use windows::Win32::Media::Audio::{
     AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
@@ -404,27 +405,83 @@ fn push_wasapi_packet_to_ring(
     );
 }
 
+fn is_wasapi_not_found(err: &WasapiError) -> bool {
+    match err {
+        WasapiError::DeviceNotFound(_) => true,
+        WasapiError::Windows(win_err) => is_windows_not_found_hresult_code(win_err.code().0),
+        _ => false,
+    }
+}
+
+fn active_endpoint_count(enumerator: &DeviceEnumerator, direction: Direction) -> Option<u32> {
+    enumerator
+        .get_device_collection(direction)
+        .ok()
+        .and_then(|collection| collection.get_nbr_devices().ok())
+}
+
+fn map_capture_endpoint_open_error(
+    enumerator: &DeviceEnumerator,
+    err: WasapiError,
+) -> anyhow::Error {
+    let active_inputs = active_endpoint_count(enumerator, Direction::Capture);
+    if is_wasapi_not_found(&err) || active_inputs == Some(0) {
+        anyhow::Error::new(NoInputDeviceError::new(format!(
+            "Windows WASAPI reported no active input device (active_inputs={active_inputs:?}, cause={err})"
+        )))
+    } else {
+        anyhow::Error::new(err).context("failed to open default Windows audio endpoint")
+    }
+}
+
+fn map_mic_wasapi_error(err: WasapiError, context: impl Into<String>) -> anyhow::Error {
+    let context = context.into();
+    if is_wasapi_not_found(&err) {
+        anyhow::Error::new(NoInputDeviceError::new(format!("{context}: {err}")))
+    } else {
+        anyhow::Error::new(err).context(context)
+    }
+}
+
 fn open_device_by_id_or_default(
     enumerator: &DeviceEnumerator,
     direction: Direction,
     endpoint_id: Option<&str>,
 ) -> Result<(Device, String, String)> {
+    let open_default = || -> Result<Device> {
+        match enumerator.get_default_device(direction) {
+            Ok(dev) => Ok(dev),
+            Err(err) if direction == Direction::Capture => {
+                Err(map_capture_endpoint_open_error(enumerator, err))
+            }
+            Err(err) => {
+                Err(anyhow::Error::new(err).context("failed to open default Windows audio endpoint"))
+            }
+        }
+    };
     let device = match endpoint_id {
         Some(id) => match enumerator.get_device(id) {
             Ok(dev) => dev,
-            Err(_) => enumerator
-                .get_default_device(direction)
-                .context("failed to open default Windows audio endpoint")?,
+            Err(_) => open_default()?,
         },
-        None => enumerator
-            .get_default_device(direction)
-            .context("failed to open default Windows audio endpoint")?,
+        None => open_default()?,
     };
     let dev_id = device.get_id().unwrap_or_default();
     let dev_name = device
         .get_friendlyname()
         .unwrap_or_else(|_| "<unknown-wasapi-device>".to_owned());
     Ok((device, dev_id, dev_name))
+}
+
+/// Probes whether Windows currently has an active default capture endpoint without opening an
+/// audio stream. Returns a typed `NoInputDeviceError` when WASAPI reports `0x80070490` or zero
+/// active capture endpoints. Must only be called from a background worker thread.
+pub fn probe_default_input_device() -> Result<()> {
+    ensure_com_initialized()?;
+    let enumerator = DeviceEnumerator::new()
+        .context("failed to create WASAPI DeviceEnumerator for microphone probe")?;
+    let _ = open_device_by_id_or_default(&enumerator, Direction::Capture, None)?;
+    Ok(())
 }
 
 struct SilentRenderKeepalive {
@@ -978,8 +1035,11 @@ impl WindowsMicCapture {
                                     Direction::Capture,
                                     None,
                                 )?;
-                                let client = device.get_iaudioclient().with_context(|| {
-                                    format!("failed to get IAudioClient for mic {dev_name:?}")
+                                let client = device.get_iaudioclient().map_err(|err| {
+                                    map_mic_wasapi_error(
+                                        err,
+                                        format!("failed to get IAudioClient for mic {dev_name:?}"),
+                                    )
                                 })?;
                                 (client, dev_id, dev_name)
                             }
@@ -993,19 +1053,26 @@ impl WindowsMicCapture {
                                 Direction::Capture,
                                 Some(id),
                             )?;
-                            let client = device.get_iaudioclient().with_context(|| {
-                                format!("failed to get IAudioClient for mic {dev_name:?}")
+                            let client = device.get_iaudioclient().map_err(|err| {
+                                map_mic_wasapi_error(
+                                    err,
+                                    format!("failed to get IAudioClient for mic {dev_name:?}"),
+                                )
                             })?;
                             (client, dev_id, dev_name)
                         }
                     };
-                    let mix_format = client
-                        .get_mixformat()
-                        .with_context(|| format!("get_mixformat failed for mic {dev_name:?}"))?;
+                    let mix_format = client.get_mixformat().map_err(|err| {
+                        map_mic_wasapi_error(err, format!("get_mixformat failed for mic {dev_name:?}"))
+                    })?;
                     let pcm_fmt = NativePcmFormat::from_waveformat(&mix_format)?;
-                    let (default_period, _min_period) = client
-                        .get_device_period()
-                        .with_context(|| format!("get_device_period failed for mic {dev_name:?}"))?;
+                    let (default_period, _min_period) =
+                        client.get_device_period().map_err(|err| {
+                            map_mic_wasapi_error(
+                                err,
+                                format!("get_device_period failed for mic {dev_name:?}"),
+                            )
+                        })?;
 
                     // RED LINE #2: NEVER set AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM on microphone!
                     client
@@ -1018,17 +1085,25 @@ impl WindowsMicCapture {
                             },
                             None,
                         )
-                        .with_context(|| format!("failed to initialize raw WASAPI mic {dev_name:?}"))?;
+                        .map_err(|err| {
+                            map_mic_wasapi_error(
+                                err,
+                                format!("failed to initialize raw WASAPI mic {dev_name:?}"),
+                            )
+                        })?;
 
-                    let h_event = client
-                        .set_get_eventhandle()
-                        .context("failed to set mic event handle")?;
-                    let capture_client = client
-                        .get_audiocaptureclient()
-                        .context("failed to obtain mic IAudioCaptureClient")?;
-                    client
-                        .start_stream()
-                        .with_context(|| format!("failed to start mic stream on {dev_name:?}"))?;
+                    let h_event = client.set_get_eventhandle().map_err(|err| {
+                        map_mic_wasapi_error(err, "failed to set mic event handle")
+                    })?;
+                    let capture_client = client.get_audiocaptureclient().map_err(|err| {
+                        map_mic_wasapi_error(err, "failed to obtain mic IAudioCaptureClient")
+                    })?;
+                    client.start_stream().map_err(|err| {
+                        map_mic_wasapi_error(
+                            err,
+                            format!("failed to start mic stream on {dev_name:?}"),
+                        )
+                    })?;
 
                     Ok((
                         client,

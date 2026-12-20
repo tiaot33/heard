@@ -243,10 +243,19 @@ pub struct Strings {
     pub tray_status_standby: &'static str,
     pub tray_status_sealing: &'static str,
     pub tray_status_idle: &'static str,
+    pub tray_status_mic_unavailable_auto_on: &'static str,
+    pub tray_status_mic_unavailable_auto_off: &'static str,
+    pub tray_mic_unavailable_hint: &'static str,
+    pub tray_windows_mic_status: &'static str,
+    pub tray_retry_microphone: &'static str,
     pub badge_attention_needed: &'static str,
+    pub badge_mic_unavailable: &'static str,
     pub badge_standby: &'static str,
     pub badge_sealing: &'static str,
     pub badge_idle: &'static str,
+    pub alert_mic_unavailable_title: &'static str,
+    pub alert_mic_unavailable_message: &'static str,
+    pub alert_mic_interrupted_title: &'static str,
 
     // Quick-start dialog
     pub quick_start_heading: &'static str,
@@ -411,13 +420,24 @@ pub struct Strings {
     pub setup_step_server_desc: &'static str,
     pub setup_step_mic: &'static str,
     pub setup_step_mic_desc: &'static str,
+    pub setup_step_mic_unavailable: &'static str,
+    pub setup_step_mic_unavailable_desc: &'static str,
     pub setup_step_auto: &'static str,
     pub setup_step_auto_desc: &'static str,
+    pub setup_step_auto_paused_desc: &'static str,
+    pub setup_step_auto_unavailable_desc: &'static str,
     pub btn_allow_mic: &'static str,
     pub btn_turn_on: &'static str,
+    pub btn_retry: &'static str,
+    pub btn_windows_sound_settings: &'static str,
     pub auto_record_on_desc: &'static str,
+    pub auto_record_on_mic_unavailable_desc: &'static str,
     pub auto_record_off_desc: &'static str,
+    pub auto_record_off_mic_unavailable_desc: &'static str,
+    pub auto_record_recording_mic_interrupted_desc: &'static str,
     pub auto_record_off_while_recording_desc: &'static str,
+    pub windows_mic_status_unavailable: &'static str,
+    pub windows_mic_status_ready: &'static str,
     pub whitelist_desc: &'static str,
     pub blacklist_desc: &'static str,
     pub picker_desc: &'static str,
@@ -437,6 +457,9 @@ pub struct Strings {
     pub feedback_recording_started: &'static str,
     pub feedback_outbox_nothing_pending: &'static str,
     pub feedback_mic_denied_hint: &'static str,
+    pub feedback_mic_ready: &'static str,
+    pub feedback_mic_detected: &'static str,
+    pub feedback_retrying_mic: &'static str,
     pub err_chunk_secs_positive: &'static str,
 }
 
@@ -471,10 +494,19 @@ const EN: Strings = Strings {
     tray_status_standby: "Status: Standing by — meetings are recorded automatically",
     tray_status_sealing: "Status: Finishing the recording…",
     tray_status_idle: "Status: Idle",
+    tray_status_mic_unavailable_auto_on: "Status: Recording unavailable — no microphone detected (auto-record paused)",
+    tray_status_mic_unavailable_auto_off: "Status: Recording unavailable — no microphone detected",
+    tray_mic_unavailable_hint: "Connect a microphone or select a default input device",
+    tray_windows_mic_status: "Microphone Status / Details...",
+    tray_retry_microphone: "Retry Microphone Check",
     badge_attention_needed: "⚠ Attention Needed",
+    badge_mic_unavailable: "⚠ No Microphone",
     badge_standby: "Standing by",
     badge_sealing: "Finishing…",
     badge_idle: "Idle",
+    alert_mic_unavailable_title: "No Microphone Detected",
+    alert_mic_unavailable_message: "Recording can't start because no active microphone or default input device was found. Connect a microphone or choose a default input device in System Settings, then click Retry.",
+    alert_mic_interrupted_title: "Microphone Disconnected",
 
     quick_start_heading: "Start Recording",
     quick_start_desc: "A title hint and tags help the AI write the meeting notes. Both are optional.",
@@ -627,13 +659,24 @@ const EN: Strings = Strings {
     setup_step_server_desc: "Fill in the address and token under “Server” below, then click Save Settings.",
     setup_step_mic: "Allow the microphone",
     setup_step_mic_desc: "Records your own voice. System audio (the other side) is asked the first time you record.",
+    setup_step_mic_unavailable: "Connect a microphone",
+    setup_step_mic_unavailable_desc: "No active input device was found. Connect a microphone or choose a default input device in System Settings, then click Retry.",
     setup_step_auto: "Turn on automatic recording",
     setup_step_auto_desc: "Recording starts when a meeting app is in a call, and stops and uploads when the call ends.",
+    setup_step_auto_paused_desc: "Saved as On, but paused until a microphone is connected or selected as default.",
+    setup_step_auto_unavailable_desc: "Can be turned on now, but automatic recording won't start until a microphone is available.",
     btn_allow_mic: "Allow Microphone",
     btn_turn_on: "Turn On",
+    btn_retry: "Retry",
+    btn_windows_sound_settings: "Sound Settings",
     auto_record_on_desc: "On: recording starts when one of the meeting apps below is in a call, and stops and uploads when the call ends.",
+    auto_record_on_mic_unavailable_desc: "Preference saved (On), but recording can't start right now because no active microphone was found. Connect a microphone or choose a default input device in System Settings, then click Retry.",
     auto_record_off_desc: "Off: nothing is recorded unless you start a recording yourself.",
+    auto_record_off_mic_unavailable_desc: "Off, and recording can't start right now because no active microphone was found. Connect a microphone or choose a default input device in System Settings.",
+    auto_record_recording_mic_interrupted_desc: "Microphone disconnected during this recording — your voice isn't being captured. Reconnect a microphone or choose a default input device in System Settings, then click Retry.",
     auto_record_off_while_recording_desc: "Off: the current recording will continue until it ends (use Stop Recording above to stop now). Future meetings won't record automatically.",
+    windows_mic_status_unavailable: "No active input device detected — connect a microphone or choose a default input device in Windows Settings",
+    windows_mic_status_ready: "Available (managed in Windows Settings)",
     whitelist_desc: "Recording starts automatically when one of these apps is in a call.",
     blacklist_desc: "Sound from these apps (music, video…) is removed from recordings, and they never start a recording.",
     picker_desc: "Pick from apps playing sound right now or apps installed on this computer.",
@@ -653,6 +696,9 @@ const EN: Strings = Strings {
     feedback_recording_started: "Recording started",
     feedback_outbox_nothing_pending: "No recordings waiting to upload",
     feedback_mic_denied_hint: "Microphone access was not granted. Click Open System Settings to allow it.",
+    feedback_mic_ready: "Microphone is ready. Recording can now start.",
+    feedback_mic_detected: "Input device detected. Full capture will start when recording begins.",
+    feedback_retrying_mic: "Checking microphone...",
     err_chunk_secs_positive: "Enter a whole number greater than 0",
 };
 
@@ -687,10 +733,19 @@ const ZH_CN: Strings = Strings {
     tray_status_standby: "状态：待命 · 开会时会自动录音",
     tray_status_sealing: "状态：正在整理录音文件…",
     tray_status_idle: "状态：空闲",
+    tray_status_mic_unavailable_auto_on: "状态：无法录音 · 未检测到麦克风（自动录音已暂停）",
+    tray_status_mic_unavailable_auto_off: "状态：无法录音 · 未检测到麦克风",
+    tray_mic_unavailable_hint: "请连接麦克风或选择系统默认输入设备",
+    tray_windows_mic_status: "麦克风状态 / 详情…",
+    tray_retry_microphone: "重新检测麦克风",
     badge_attention_needed: "⚠ 需要关注",
+    badge_mic_unavailable: "⚠ 缺少麦克风",
     badge_standby: "待命中",
     badge_sealing: "整理录音中…",
     badge_idle: "空闲",
+    alert_mic_unavailable_title: "未检测到可用麦克风",
+    alert_mic_unavailable_message: "当前没有可用的麦克风或系统默认输入设备，录音暂时无法启动。请连接麦克风，或在系统设置中选择默认输入设备后点击「重试」。",
+    alert_mic_interrupted_title: "录音中麦克风已断开",
 
     quick_start_heading: "开始录音",
     quick_start_desc: "标题提示和标签能帮 AI 写纪要，都可以留空。",
@@ -843,13 +898,24 @@ const ZH_CN: Strings = Strings {
     setup_step_server_desc: "在下方「连接服务端」填写地址和 Token，然后点「保存设置」。",
     setup_step_mic: "允许使用麦克风",
     setup_step_mic_desc: "用来录你说的话。录会议对方声音的「系统音频」权限会在第一次录音时询问。",
+    setup_step_mic_unavailable: "连接或选择可用麦克风",
+    setup_step_mic_unavailable_desc: "未检测到可用输入设备。请连接麦克风，或在系统设置中选择默认输入设备后点击「重试」。",
     setup_step_auto: "打开自动录音",
     setup_step_auto_desc: "会议应用开始通话时自动录音，通话结束后自动停止并上传。",
+    setup_step_auto_paused_desc: "已保存为开启，但需先连接麦克风或选择默认输入设备后才能自动录音。",
+    setup_step_auto_unavailable_desc: "可先开启偏好，但在接入可用麦克风前不会自动开始录音。",
     btn_allow_mic: "允许麦克风",
     btn_turn_on: "打开",
+    btn_retry: "重试",
+    btn_windows_sound_settings: "声音设置",
     auto_record_on_desc: "已开启：下方任一会议应用开始通话时自动录音，通话结束后自动停止并上传。",
+    auto_record_on_mic_unavailable_desc: "已保留开启偏好，但当前未检测到可用麦克风，录音暂时无法启动。请连接麦克风，或在系统设置中选择默认输入设备后点击「重试」。",
     auto_record_off_desc: "已关闭：除非手动开始录音，否则不会录。",
+    auto_record_off_mic_unavailable_desc: "已关闭，且当前未检测到可用麦克风，手动录音暂时也无法启动。请连接麦克风或在系统设置中选择默认输入设备。",
+    auto_record_recording_mic_interrupted_desc: "当前录音过程中麦克风已断开，暂时无法录下你的声音。请重新连接麦克风，或在系统设置中选择默认输入设备后点击「重试」。",
     auto_record_off_while_recording_desc: "已关闭：当前录音会继续到结束（点上方「停止录音」可立即停止）；之后的会议不会再自动录。",
+    windows_mic_status_unavailable: "未检测到可用输入设备 — 请连接麦克风或在 Windows 系统设置中选择默认输入设备",
+    windows_mic_status_ready: "可用（在 Windows 系统设置中管理）",
     whitelist_desc: "这些应用开始通话时自动开始录音。",
     blacklist_desc: "录音时剔除这些应用的声音（如音乐、视频），它们也不会触发自动录音。",
     picker_desc: "从正在发声或本机已安装的应用里挑选。",
@@ -869,6 +935,9 @@ const ZH_CN: Strings = Strings {
     feedback_recording_started: "已开始录音",
     feedback_outbox_nothing_pending: "当前没有等待上传的录音",
     feedback_mic_denied_hint: "未授予麦克风权限。请点击「打开系统设置」手动开启。",
+    feedback_mic_ready: "麦克风已就绪，现在可以正常录音。",
+    feedback_mic_detected: "已检测到可用输入设备，开始录音时将启动完整采集。",
+    feedback_retrying_mic: "正在检测麦克风…",
     err_chunk_secs_positive: "请输入大于 0 的整数",
 };
 
@@ -1391,6 +1460,14 @@ impl Locale {
         }
     }
 
+    pub fn fmt_retry_capture_failed(self, err: &str) -> String {
+        let err = self.localize_runtime_error(err);
+        match self {
+            Self::En => format!("Still can't start recording: {err}"),
+            Self::ZhCn => format!("仍无法开始录音：{err}"),
+        }
+    }
+
     pub fn fmt_stop_failed(self, err: &str) -> String {
         let err = self.localize_runtime_error(err);
         match self {
@@ -1674,6 +1751,12 @@ impl Locale {
     /// Translates known recorder runtime error messages into plain user-facing text; unknown
     /// errors are passed through unchanged so diagnostic detail is never lost.
     pub fn localize_runtime_error(self, err: &str) -> String {
+        if heard_recorder::capture::mic::error_text_indicates_no_input_device(err) {
+            return match self {
+                Self::En => "no active microphone or default input device was found. Connect a microphone or choose a default input device in System Settings, then retry.".to_owned(),
+                Self::ZhCn => "未检测到可用的麦克风或系统默认输入设备。请连接麦克风，或在系统设置中选择默认输入设备后重试。".to_owned(),
+            };
+        }
         let known: &[(&str, &str, &str)] = &[
             (
                 "timed out waiting for recorder runtime start",
