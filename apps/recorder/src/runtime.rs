@@ -567,6 +567,9 @@ enum RuntimeCommand {
     MarkSummaryNotified {
         session_id: String,
     },
+    MarkEchoTipNotified {
+        session_id: String,
+    },
     RefreshTcc {
         meta: CommandMeta,
         reply: mpsc::SyncSender<Option<MacosTccReadiness>>,
@@ -868,6 +871,12 @@ impl RecorderRuntimeHandle {
         let _ = self
             .cmd_tx
             .send(RuntimeCommand::MarkSummaryNotified { session_id });
+    }
+
+    pub fn mark_echo_tip_notified(&self, session_id: String) {
+        let _ = self
+            .cmd_tx
+            .send(RuntimeCommand::MarkEchoTipNotified { session_id });
     }
 
     pub fn refresh_tcc(&self) -> Result<Option<MacosTccReadiness>> {
@@ -1676,6 +1685,9 @@ pub(crate) enum UploaderCommand {
     MarkSummaryNotified {
         session_id: String,
     },
+    MarkEchoTipNotified {
+        session_id: String,
+    },
     PatchRemoteSessionMetadata {
         session_id: String,
         title_hint: Option<String>,
@@ -1748,16 +1760,25 @@ fn poll_active_recent_jobs(
             rec.job_stage = next_stage;
             changed = true;
         }
-        if job.failed_stage != rec.failed_stage {
-            rec.failed_stage = job.failed_stage;
-            changed = true;
-        }
-        if job.echo_detected.unwrap_or(false) && !rec.echo_detected {
+        if job.has_echo_bleed() && !rec.echo_detected {
             rec.echo_detected = true;
             changed = true;
         }
-        if job.echo_warning.is_some() && job.echo_warning != rec.echo_warning {
-            rec.echo_warning = job.echo_warning;
+        if let Some(removed) = job.echo_segments_removed
+            && removed > 0
+            && removed != rec.echo_segments_removed
+        {
+            rec.echo_segments_removed = removed;
+            changed = true;
+        }
+        if let Some(ratio) = job.sanitized_echo_bleed_ratio()
+            && (ratio - rec.echo_bleed_ratio).abs() > f64::EPSILON
+        {
+            rec.echo_bleed_ratio = ratio;
+            changed = true;
+        }
+        if job.failed_stage != rec.failed_stage {
+            rec.failed_stage = job.failed_stage;
             changed = true;
         }
         if rec.job_status == "done"
@@ -1777,10 +1798,17 @@ fn poll_active_recent_jobs(
                 rec.echo_detected = true;
                 changed = true;
             }
-            if let Some(warn) = detail.resolved_echo_warning()
-                && rec.echo_warning.as_deref() != Some(warn.as_str())
+            if let Some(removed) = detail.resolved_echo_segments_removed()
+                && removed > 0
+                && removed != rec.echo_segments_removed
             {
-                rec.echo_warning = Some(warn);
+                rec.echo_segments_removed = removed;
+                changed = true;
+            }
+            if let Some(ratio) = detail.resolved_echo_bleed_ratio()
+                && (ratio - rec.echo_bleed_ratio).abs() > f64::EPSILON
+            {
+                rec.echo_bleed_ratio = ratio;
                 changed = true;
             }
         }
@@ -1909,6 +1937,14 @@ impl UploaderHandle {
                         UploaderCommand::MarkSummaryNotified { session_id } => {
                             if let Ok(true) = recent_store.update_by_session_id(&session_id, |r| {
                                 r.summary_ready_notified = true;
+                            }) {
+                                set_recent(recent_store.load().into_iter().take(5).collect());
+                            }
+                            false
+                        }
+                        UploaderCommand::MarkEchoTipNotified { session_id } => {
+                            if let Ok(true) = recent_store.update_by_session_id(&session_id, |r| {
+                                r.echo_tip_notified = true;
                             }) {
                                 set_recent(recent_store.load().into_iter().take(5).collect());
                             }
@@ -2200,6 +2236,12 @@ impl UploaderHandle {
         let _ = self
             .tx
             .send(UploaderCommand::MarkSummaryNotified { session_id });
+    }
+
+    pub(crate) fn mark_echo_tip_notified(&self, session_id: String) {
+        let _ = self
+            .tx
+            .send(UploaderCommand::MarkEchoTipNotified { session_id });
     }
 
     pub(crate) fn patch_remote_session_metadata(
@@ -4570,6 +4612,10 @@ fn dispatch_macos_runtime_command(
         }
         RuntimeCommand::MarkSummaryNotified { session_id } => {
             ctx.uploader.mark_summary_notified(session_id);
+            false
+        }
+        RuntimeCommand::MarkEchoTipNotified { session_id } => {
+            ctx.uploader.mark_echo_tip_notified(session_id);
             false
         }
         RuntimeCommand::RefreshTcc { meta, reply } => {
@@ -7773,6 +7819,10 @@ pub mod windows_runtime {
             }
             RuntimeCommand::MarkSummaryNotified { session_id } => {
                 ctx.uploader.mark_summary_notified(session_id);
+                false
+            }
+            RuntimeCommand::MarkEchoTipNotified { session_id } => {
+                ctx.uploader.mark_echo_tip_notified(session_id);
                 false
             }
             RuntimeCommand::RefreshTcc { meta, reply } => {
@@ -12044,7 +12094,9 @@ mod tests {
             summary_title: Some("Newer Uploaded Meeting".to_owned()),
             summary_ready_notified: false,
             echo_detected: false,
-            echo_warning: None,
+            echo_segments_removed: 0,
+            echo_bleed_ratio: 0.0,
+            echo_tip_notified: false,
         }];
 
         let (up_tx, _up_rx) = mpsc::channel();
@@ -12194,7 +12246,9 @@ mod tests {
                 summary_title: None,
                 summary_ready_notified: false,
                 echo_detected: false,
-                echo_warning: None,
+                echo_segments_removed: 0,
+                echo_bleed_ratio: 0.0,
+                echo_tip_notified: false,
             })
             .unwrap();
 
@@ -12213,6 +12267,169 @@ mod tests {
 
         server_done.store(true, Ordering::Release);
         let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn poll_active_recent_jobs_captures_echo_telemetry_with_zero_extra_requests() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("hr-poll-echo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let requested_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let requested_paths_bg = Arc::clone(&requested_paths);
+        let job_poll_count = Arc::new(AtomicUsize::new(0));
+        let job_poll_count_bg = Arc::clone(&job_poll_count);
+
+        let srv = thread::spawn(move || {
+            for _ in 0..5 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let path = req_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_owned();
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                }
+                requested_paths_bg.lock().unwrap().push(path.clone());
+
+                let (status_line, body) = if path == "/api/v1/jobs/job_echo_1" {
+                    let n = job_poll_count_bg.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        (
+                            "HTTP/1.1 200 OK",
+                            r#"{"job_id":"job_echo_1","session_id":"sess_echo_1","status":"running","stage":"asr"}"#,
+                        )
+                    } else {
+                        (
+                            "HTTP/1.1 200 OK",
+                            r#"{"job_id":"job_echo_1","session_id":"sess_echo_1","status":"done","stage":"done","echo_detected":true,"echo_segments_removed":7,"echo_bleed_ratio":0.58}"#,
+                        )
+                    }
+                } else if path == "/api/v1/sessions/sess_echo_1" {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"session_id":"sess_echo_1","title":"Speakerphone Sync","status":"done","echo_detected":true,"echo_segments_removed":7,"echo_bleed_ratio":0.58}"#,
+                    )
+                } else if path == "/api/v1/jobs/job_echo_2" {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"job_id":"job_echo_2","session_id":"sess_echo_2","status":"done","stage":"done","echo_detected":true,"echo_segments_removed":4,"echo_bleed_ratio":0.33}"#,
+                    )
+                } else {
+                    ("HTTP/1.1 503 Service Unavailable", r#"{"error":"busy"}"#)
+                };
+
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let server_url = format!("http://{addr}");
+        let recent_store = RecentUploadsStore::new(&dir);
+        let uploaded_at = format_rfc3339_utc(now_utc()).unwrap();
+        recent_store
+            .record_upload(UploadedSessionRecord {
+                session_client_id: "client-echo-1".to_owned(),
+                server_url: server_url.clone(),
+                session_id: "sess_echo_1".to_owned(),
+                job_id: "job_echo_1".to_owned(),
+                source_app: "zoom".to_owned(),
+                title_hint: Some("Daily Sync".to_owned()),
+                tags: Vec::new(),
+                ended_at: None,
+                uploaded_at: uploaded_at.clone(),
+                deduplicated: false,
+                job_status: "queued".to_owned(),
+                job_stage: None,
+                failed_stage: None,
+                summary_title: None,
+                summary_ready_notified: false,
+                echo_detected: false,
+                echo_segments_removed: 0,
+                echo_bleed_ratio: 0.0,
+                echo_tip_notified: false,
+            })
+            .unwrap();
+
+        let uploader = Uploader::new(UploaderConfig::new(server_url.clone(), "tok-echo")).unwrap();
+        let stop_flag = AtomicBool::new(false);
+
+        let tick1 = poll_active_recent_jobs(&uploader, &recent_store, &stop_flag).unwrap();
+        assert_eq!(tick1[0].job_status, "running");
+        assert!(!tick1[0].echo_detected);
+        assert_eq!(requested_paths.lock().unwrap().len(), 1);
+
+        let tick2 = poll_active_recent_jobs(&uploader, &recent_store, &stop_flag).unwrap();
+        assert_eq!(tick2[0].job_status, "done");
+        assert_eq!(tick2[0].summary_title.as_deref(), Some("Speakerphone Sync"));
+        assert!(tick2[0].echo_detected);
+        assert_eq!(tick2[0].echo_segments_removed, 7);
+        assert!((tick2[0].echo_bleed_ratio - 0.58).abs() < 1e-6);
+        assert!(!tick2[0].echo_tip_notified);
+        assert_eq!(
+            *requested_paths.lock().unwrap(),
+            vec![
+                "/api/v1/jobs/job_echo_1",
+                "/api/v1/jobs/job_echo_1",
+                "/api/v1/sessions/sess_echo_1",
+            ]
+        );
+
+        assert!(poll_active_recent_jobs(&uploader, &recent_store, &stop_flag).is_none());
+        assert!(poll_active_recent_jobs(&uploader, &recent_store, &stop_flag).is_none());
+        assert_eq!(requested_paths.lock().unwrap().len(), 3);
+
+        recent_store
+            .record_upload(UploadedSessionRecord {
+                session_client_id: "client-echo-2".to_owned(),
+                server_url,
+                session_id: "sess_echo_2".to_owned(),
+                job_id: "job_echo_2".to_owned(),
+                source_app: "teams".to_owned(),
+                title_hint: Some("Design Review".to_owned()),
+                tags: Vec::new(),
+                ended_at: None,
+                uploaded_at,
+                deduplicated: false,
+                job_status: "queued".to_owned(),
+                job_stage: None,
+                failed_stage: None,
+                summary_title: None,
+                summary_ready_notified: false,
+                echo_detected: false,
+                echo_segments_removed: 0,
+                echo_bleed_ratio: 0.0,
+                echo_tip_notified: false,
+            })
+            .unwrap();
+
+        let tick5 = poll_active_recent_jobs(&uploader, &recent_store, &stop_flag).unwrap();
+        assert_eq!(tick5[0].session_id, "sess_echo_2");
+        assert_eq!(tick5[0].job_status, "done");
+        assert!(tick5[0].echo_detected);
+        assert_eq!(tick5[0].echo_segments_removed, 4);
+        assert!((tick5[0].echo_bleed_ratio - 0.33).abs() < 1e-6);
+
+        srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

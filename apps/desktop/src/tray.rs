@@ -1479,7 +1479,9 @@ mod tests {
             summary_title: Some("Design Sync Summary".to_owned()),
             summary_ready_notified: false,
             echo_detected: false,
-            echo_warning: None,
+            echo_segments_removed: 0,
+            echo_bleed_ratio: 0.0,
+            echo_tip_notified: false,
         }];
         push_status(&mut core, &snap);
         let trays = extract_set_tray_menus(core.commit());
@@ -1499,6 +1501,65 @@ mod tests {
                 .iter()
                 .any(|(l, _, _)| l.contains("http_401_unauthorized")),
             "redacted last_error must be shown on outbox queue line: {items:?}"
+        );
+    }
+
+    #[test]
+    fn tray_controls_remain_non_blocking_when_echo_detected() {
+        TEST_HOOKS.with(|s| {
+            *s.borrow_mut() = Some(TestHooks {
+                stop_called: Arc::new(AtomicBool::new(false)),
+                quit_called: Arc::new(AtomicBool::new(false)),
+                saw_recording: Arc::new(AtomicBool::new(false)),
+                web_console_called: Arc::new(AtomicBool::new(false)),
+                retry_capture_called: Arc::new(AtomicBool::new(false)),
+            })
+        });
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(800.0), Points(600.0)));
+        core.set_environment(Environment {
+            os: Os::MacOs,
+            ..Default::default()
+        });
+        core.mount_root(&Root::of::<TrayTestRoot>());
+        let _ = core.commit();
+
+        let mut snap = base_status();
+        snap.server_configured = true;
+        snap.server_url = Some("https://heard.example.com".to_owned());
+        snap.recent_uploads = vec![heard_recorder::outbox::UploadedSessionRecord {
+            session_client_id: "client-echo".to_owned(),
+            server_url: "https://heard.example.com".to_owned(),
+            session_id: "sess_echo".to_owned(),
+            job_id: "job_echo".to_owned(),
+            source_app: "zoom".to_owned(),
+            title_hint: Some("Echo Meeting".to_owned()),
+            tags: Vec::new(),
+            ended_at: None,
+            uploaded_at: "2026-12-20T10:00:00Z".to_owned(),
+            deduplicated: false,
+            job_status: "done".to_owned(),
+            job_stage: Some("done".to_owned()),
+            failed_stage: None,
+            summary_title: Some("Echo Meeting".to_owned()),
+            summary_ready_notified: false,
+            echo_detected: true,
+            echo_segments_removed: 5,
+            echo_bleed_ratio: 0.45,
+            echo_tip_notified: false,
+        }];
+        push_status(&mut core, &snap);
+        let trays = extract_set_tray_menus(core.commit());
+        let (_, items) = trays.last().expect("tray emitted");
+
+        assert!(items.iter().any(|(l, _, enabled)| l == Locale::En.t().tray_start_recording && *enabled));
+        assert!(items.iter().any(|(l, _, enabled)| l == Locale::En.t().tray_auto_detect_meetings && *enabled));
+        assert!(items.iter().any(|(l, _, enabled)| l == Locale::En.t().tray_settings && *enabled));
+        assert!(items.iter().any(|(l, _, enabled)| l == Locale::En.t().tray_quit && *enabled));
+        assert!(items.iter().any(|(l, _, enabled)| l.contains("Open Latest Summary: Echo Meeting") && *enabled));
+        assert!(
+            !items.iter().any(|(l, _, _)| l.contains("Open Details")),
+            "gentle echo tip must not create a blocking platform alert in tray: {items:?}"
         );
     }
 }
