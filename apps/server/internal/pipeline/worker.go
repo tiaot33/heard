@@ -23,13 +23,14 @@ import (
 )
 
 const (
-	defaultLeaseTTL     = 5 * time.Minute
-	defaultPollInterval = 2 * time.Second
-	defaultBaseBackoff  = 5 * time.Second
-	defaultMaxBackoff   = 5 * time.Minute
-	maxLastErrorLen     = 1024
-	cleanupTimeout      = 5 * time.Second
-	maxFinalizeRetries  = 2
+	defaultLeaseTTL          = 5 * time.Minute
+	defaultPollInterval      = 2 * time.Second
+	defaultBaseBackoff       = 5 * time.Second
+	defaultMaxBackoff        = 5 * time.Minute
+	maxLastErrorLen          = 1024
+	cleanupTimeout           = 5 * time.Second
+	maxFinalizeRetries       = 2
+	monoOpusPassthroughMaxMs = 20 * 60 * 1000
 )
 
 type WorkerConfig struct {
@@ -464,8 +465,11 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 		}
 
 		useDualSplit := asset.ChannelLayout == "dual_me_remote"
+		dualChannelsVerified := false
+		probedChannels := 0
 		if useDualSplit {
 			if probe, probeErr := ingest.ProbeAudio(ctx, audioPath); probeErr == nil && probe.Channels > 0 {
+				probedChannels = probe.Channels
 				switch {
 				case probe.Channels == 1:
 					w.logger.Warn("dual_me_remote asset has 1 channel; falling back to single-track mixed transcription",
@@ -473,6 +477,8 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 						"session_id", job.SessionID,
 					)
 					useDualSplit = false
+				case probe.Channels == 2:
+					dualChannelsVerified = true
 				case probe.Channels > 2:
 					return permanentErrorf("dual_me_remote asset %s has %d channels, expected 2", asset.ID, probe.Channels)
 				}
@@ -480,12 +486,15 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 		}
 
 		var (
-			leftPath  string
-			rightPath string
-			clipPath  string
-			tmpDir    string
+			leftPath   string
+			rightPath  string
+			leftSilent bool
+			clipPath   string
+			tmpDir     string
 		)
 		useClipExtract := !useDualSplit && asset.SourceEndMs > asset.SourceOffsetMs
+		useMonoOpusPassthrough := canPassthroughMonoOpus(ctx, asset, audioPath, useDualSplit, probedChannels)
+		needsOpusPrep := !useDualSplit && !useMonoOpusPassthrough
 
 		if useDualSplit {
 			tmpDir, err = os.MkdirTemp("", "heard-split-*")
@@ -494,19 +503,26 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 			}
 			defer os.RemoveAll(tmpDir)
 
-			leftPath, rightPath, err = SplitDualTrackWAV(ctx, w.ffmpegBin, audioPath, tmpDir)
-			if err != nil {
-				return err
+			splitRes, splitErr := splitDualTrackOpus(ctx, w.ffmpegBin, audioPath, tmpDir, dualChannelsVerified)
+			if splitErr != nil {
+				return splitErr
 			}
-		} else if useClipExtract {
+			leftPath = splitRes.LeftPath
+			rightPath = splitRes.RightPath
+			leftSilent = splitRes.LeftSilent
+		} else if needsOpusPrep {
 			tmpDir, err = os.MkdirTemp("", "heard-clip-*")
 			if err != nil {
 				return fmt.Errorf("create clip temp dir: %w", err)
 			}
 			defer os.RemoveAll(tmpDir)
 
-			clipPath = filepath.Join(tmpDir, "clip.wav")
-			if err := ExtractSpeechClipWAV(ctx, w.ffmpegBin, audioPath, clipPath, asset.SourceOffsetMs, asset.SourceEndMs); err != nil {
+			clipPath = filepath.Join(tmpDir, "clip.ogg")
+			offsetMs, endMs := int64(0), int64(0)
+			if useClipExtract {
+				offsetMs, endMs = asset.SourceOffsetMs, asset.SourceEndMs
+			}
+			if err := ExtractSpeechClipOpus(ctx, w.ffmpegBin, audioPath, clipPath, offsetMs, endMs); err != nil {
 				return err
 			}
 		}
@@ -523,14 +539,32 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 		nowStr := db.FormatTimestamp(w.now())
 		var assetSegments []db.TranscriptSegment
 		if useDualSplit {
-			leftSegs, rightSegs, err := w.transcribeDualTracks(ctx, leftPath, rightPath, hotwords)
-			if err != nil {
-				return err
+			var leftSegs, rightSegs []provider.ASRSegment
+			if leftSilent {
+				w.logger.Info("skipping ASR for silent left track",
+					"job_id", job.ID,
+					"session_id", job.SessionID,
+					"asset_id", asset.ID,
+				)
+				rightSegs, err = w.asr.Transcribe(ctx, provider.ASRRequest{
+					AudioPath: rightPath,
+					Language:  w.asrLanguage,
+					Diarize:   true,
+					Hotwords:  hotwords,
+				})
+				if err != nil {
+					return fmt.Errorf("transcribe right track: %w", err)
+				}
+			} else {
+				leftSegs, rightSegs, err = w.transcribeDualTracks(ctx, leftPath, rightPath, hotwords)
+				if err != nil {
+					return err
+				}
 			}
 			assetSegments = MergeDualTrackSegments(job.SessionID, leftSegs, rightSegs, nowStr)
 		} else {
 			asrPath := audioPath
-			if useClipExtract {
+			if needsOpusPrep {
 				asrPath = clipPath
 			}
 			rawSegs, err := w.asr.Transcribe(ctx, provider.ASRRequest{
@@ -1018,6 +1052,54 @@ func isRetryableError(err error) bool {
 	}
 	if apiErr, ok := errors.AsType[*provider.APIError](err); ok {
 		return apiErr.IsRetryable()
+	}
+	return true
+}
+
+func isOggOpusAsset(asset db.AudioAsset, audioPath string) bool {
+	switch strings.ToLower(strings.TrimSpace(asset.Codec)) {
+	case "ogg_opus", "opus":
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(audioPath)) {
+	case ".ogg", ".opus":
+		return true
+	}
+	return false
+}
+
+func canPassthroughMonoOpus(ctx context.Context, asset db.AudioAsset, audioPath string, useDualSplit bool, probedChannels int) bool {
+	if useDualSplit {
+		return false
+	}
+	if asset.SourceOffsetMs != 0 || asset.SourceEndMs != 0 {
+		return false
+	}
+	if !isOggOpusAsset(asset, audioPath) {
+		return false
+	}
+	if asset.DurationMs <= 0 || asset.DurationMs >= monoOpusPassthroughMaxMs {
+		return false
+	}
+
+	layout := strings.ToLower(strings.TrimSpace(asset.ChannelLayout))
+	switch layout {
+	case "mono_mixed", "mono":
+	case "stereo_mixed":
+		return false
+	default:
+		if probedChannels != 1 {
+			return false
+		}
+	}
+
+	if probedChannels == 0 {
+		if probe, err := ingest.ProbeAudio(ctx, audioPath); err == nil && probe.Channels > 0 {
+			probedChannels = probe.Channels
+		}
+	}
+	if probedChannels > 1 {
+		return false
 	}
 	return true
 }

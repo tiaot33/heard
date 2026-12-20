@@ -622,6 +622,8 @@ func audioContentType(codec, filename string) string {
 		return "audio/mpeg"
 	case "ogg_opus", "ogg", "opus":
 		return "audio/ogg"
+	case "webm":
+		return "audio/webm"
 	case "flac":
 		return "audio/flac"
 	}
@@ -634,6 +636,8 @@ func audioContentType(codec, filename string) string {
 		return "audio/mpeg"
 	case ".ogg", ".opus":
 		return "audio/ogg"
+	case ".webm":
+		return "audio/webm"
 	case ".flac":
 		return "audio/flac"
 	default:

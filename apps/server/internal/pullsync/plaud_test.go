@@ -1081,11 +1081,12 @@ func TestPlaudPerfStreaming64MiBMemoryBudgetAndEmptyPollLatency(t *testing.T) {
 	}
 
 	var storedSize int64
-	if err := store.Reader().QueryRowContext(ctx, `SELECT byte_size FROM raw_recordings WHERE external_id = 'rec-64m'`).Scan(&storedSize); err != nil {
+	var storedCodec, storedPath string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT byte_size, codec, storage_path FROM raw_recordings WHERE external_id = 'rec-64m'`).Scan(&storedSize, &storedCodec, &storedPath); err != nil {
 		t.Fatalf("query stored byte_size: %v", err)
 	}
-	if storedSize != totalBytes {
-		t.Fatalf("stored byte_size = %d, want %d", storedSize, totalBytes)
+	if storedCodec != "ogg_opus" || !strings.HasSuffix(storedPath, ".ogg") || storedSize <= 28 || storedSize >= totalBytes {
+		t.Fatalf("stored raw recording = (codec=%q path=%q bytes=%d), want transcoded ogg_opus < %d", storedCodec, storedPath, storedSize, totalBytes)
 	}
 
 	heapInuseMB := float64(after.HeapInuse) / (1024 * 1024)
@@ -2198,13 +2199,13 @@ func TestPlaudRecordingIdentityIncludeDownloadsTimingCodecPre2001AndStrictDownlo
 	}
 	var nullStart, nullCodec string
 	_ = store2.Reader().QueryRowContext(ctx, `SELECT started_at, codec FROM audio_assets WHERE external_id = 'rec-nullmime'`).Scan(&nullStart, &nullCodec)
-	if nullStart != "2025-12-12T00:40:00Z" || nullCodec != "wav" {
-		t.Fatalf("rec-nullmime = (started=%q codec=%q), want (2025-12-12T00:40:00Z, wav)", nullStart, nullCodec)
+	if nullStart != "2025-12-12T00:40:00Z" || nullCodec != "ogg_opus" {
+		t.Fatalf("rec-nullmime = (started=%q codec=%q), want (2025-12-12T00:40:00Z, ogg_opus)", nullStart, nullCodec)
 	}
 	var fbCodec, fbOrig, fbPath string
 	_ = store2.Reader().QueryRowContext(ctx, `SELECT codec, original_filename, storage_path FROM audio_assets WHERE external_id = 'rec-fallback'`).Scan(&fbCodec, &fbOrig, &fbPath)
-	if fbCodec != "wav" || fbOrig != "rec-fallback.wav" || !strings.HasSuffix(fbPath, ".wav") {
-		t.Fatalf("rec-fallback = (codec=%q orig=%q path=%q), want wav / rec-fallback.wav", fbCodec, fbOrig, fbPath)
+	if fbCodec != "ogg_opus" || fbOrig != "rec-fallback.wav" || !strings.HasSuffix(fbPath, ".ogg") {
+		t.Fatalf("rec-fallback = (codec=%q orig=%q path=%q), want ogg_opus / rec-fallback.wav / .ogg", fbCodec, fbOrig, fbPath)
 	}
 
 	// 3. Reject unrequested HTTP 206 Partial Content and truncated HTTP 200 (< object_size).
@@ -2261,9 +2262,10 @@ func TestPlaudRecordingIdentityIncludeDownloadsTimingCodecPre2001AndStrictDownlo
 				t.Fatalf("full recovery after %s failed: stats=%+v err=%v", partialMode, res, err)
 			}
 			var storedBytes int64
-			_ = st.Reader().QueryRowContext(ctx, `SELECT byte_size FROM audio_assets WHERE external_id = 'p1'`).Scan(&storedBytes)
-			if storedBytes != int64(len(wavA)) {
-				t.Fatalf("stored byte_size = %d, want %d", storedBytes, len(wavA))
+			var storedCodec, storedSHA string
+			_ = st.Reader().QueryRowContext(ctx, `SELECT byte_size, codec, sha256 FROM audio_assets WHERE external_id = 'p1'`).Scan(&storedBytes, &storedCodec, &storedSHA)
+			if storedCodec != "ogg_opus" || storedSHA != sha256HexBytes(wavA) || storedBytes <= 28 || storedBytes >= int64(len(wavA)) {
+				t.Fatalf("stored = (codec=%q sha=%q bytes=%d), want transcoded ogg_opus from wavA (%d bytes)", storedCodec, storedSHA, storedBytes, len(wavA))
 			}
 		})
 	}

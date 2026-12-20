@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path"
@@ -18,7 +20,17 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
 )
 
-const maxFFmpegStderrBytes = 8 << 10
+const (
+	maxFFmpegStderrBytes       = 8 << 10
+	leftTrackSilentMaxVolumeDB = -65.0
+	minValidOggOpusBytes       = 28
+)
+
+type DualTrackSplitResult struct {
+	LeftPath   string
+	RightPath  string
+	LeftSilent bool
+}
 
 type PermanentError struct {
 	Err error
@@ -86,47 +98,141 @@ func ResolveArchivedAudioPath(dataDir, storagePath string) (string, error) {
 	return filepath.Join(absArchiveDir, filepath.FromSlash(subRel)), nil
 }
 
-func SplitDualTrackWAV(ctx context.Context, ffmpegBin, inputPath, outDir string) (leftPath, rightPath string, err error) {
-	if probe, probeErr := ingest.ProbeAudio(ctx, inputPath); probeErr == nil && probe.Channels > 0 && probe.Channels != 2 {
-		return "", "", permanentErrorf("cannot split dual-track audio: input has %d channel(s), expected 2", probe.Channels)
+func SplitDualTrackOpus(ctx context.Context, ffmpegBin, inputPath, outDir string) (DualTrackSplitResult, error) {
+	return splitDualTrackOpus(ctx, ffmpegBin, inputPath, outDir, false)
+}
+
+func splitDualTrackOpus(ctx context.Context, ffmpegBin, inputPath, outDir string, channelsVerified bool) (DualTrackSplitResult, error) {
+	if !channelsVerified {
+		if probe, probeErr := ingest.ProbeAudio(ctx, inputPath); probeErr == nil && probe.Channels > 0 && probe.Channels != 2 {
+			return DualTrackSplitResult{}, permanentErrorf("cannot split dual-track audio: input has %d channel(s), expected 2", probe.Channels)
+		}
 	}
 
-	if strings.TrimSpace(ffmpegBin) == "" {
-		ffmpegBin = "ffmpeg"
-	}
-	leftPath = filepath.Join(outDir, "left.wav")
-	rightPath = filepath.Join(outDir, "right.wav")
+	ffmpegBin = cmp.Or(strings.TrimSpace(ffmpegBin), "ffmpeg")
+	leftPath := filepath.Join(outDir, "left.ogg")
+	rightPath := filepath.Join(outDir, "right.ogg")
 
 	cmd := exec.CommandContext(ctx, ffmpegBin,
 		"-hide_banner",
-		"-loglevel", "error",
+		"-nostats",
+		"-loglevel", "info",
 		"-nostdin",
 		"-y",
 		"-i", inputPath,
-		"-filter_complex", "channelsplit=channel_layout=stereo[left][right]",
-		"-map", "[left]", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", leftPath,
-		"-map", "[right]", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", rightPath,
+		"-filter_complex", "aresample=16000,channelsplit=channel_layout=stereo[l][r];[l]volumedetect[lout]",
+		"-map", "[lout]", "-ac", "1", "-c:a", "libopus", "-b:a", "24k", "-vbr", "on", "-application", "audio", "-compression_level", "0", "-frame_duration", "60", leftPath,
+		"-map", "[r]", "-ac", "1", "-c:a", "libopus", "-b:a", "24k", "-vbr", "on", "-application", "audio", "-compression_level", "0", "-frame_duration", "60", rightPath,
 	)
 
-	var stderr limitedBuffer
-	stderr.limit = maxFFmpegStderrBytes
-	cmd.Stderr = &stderr
+	stderr := newVolumeDetectStderrWriter(maxFFmpegStderrBytes)
+	cmd.Stderr = stderr
 
 	if err := cmd.Run(); err != nil {
+		stderr.Flush()
 		msg := strings.TrimSpace(stderr.String())
 		if msg != "" {
-			return "", "", fmt.Errorf("ffmpeg dual-track split failed: %w: %s", err, msg)
+			return DualTrackSplitResult{}, fmt.Errorf("ffmpeg dual-track split failed: %w: %s", err, msg)
 		}
-		return "", "", fmt.Errorf("ffmpeg dual-track split failed: %w", err)
+		return DualTrackSplitResult{}, fmt.Errorf("ffmpeg dual-track split failed: %w", err)
 	}
+	stderr.Flush()
 
 	for _, p := range []string{leftPath, rightPath} {
-		info, statErr := os.Stat(p)
-		if statErr != nil || info.Size() <= 44 {
-			return "", "", fmt.Errorf("ffmpeg produced invalid split output %s", filepath.Base(p))
+		if err := verifyOggOpusFile(p); err != nil {
+			return DualTrackSplitResult{}, fmt.Errorf("ffmpeg produced invalid split output %s: %w", filepath.Base(p), err)
 		}
 	}
-	return leftPath, rightPath, nil
+
+	leftSilent := stderr.hasMaxVolume && stderr.maxVolumeDB <= leftTrackSilentMaxVolumeDB
+	return DualTrackSplitResult{
+		LeftPath:   leftPath,
+		RightPath:  rightPath,
+		LeftSilent: leftSilent,
+	}, nil
+}
+
+func verifyOggOpusFile(p string) error {
+	info, err := os.Stat(p)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() <= minValidOggOpusBytes {
+		return fmt.Errorf("file size %d too small", info.Size())
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var magic [4]byte
+	if _, err := io.ReadFull(f, magic[:]); err != nil {
+		return err
+	}
+	if string(magic[:]) != "OggS" {
+		return fmt.Errorf("unexpected container magic %q", string(magic[:]))
+	}
+	return nil
+}
+
+type volumeDetectStderrWriter struct {
+	limited      limitedBuffer
+	lineBuf      bytes.Buffer
+	hasMaxVolume bool
+	maxVolumeDB  float64
+}
+
+func newVolumeDetectStderrWriter(limit int) *volumeDetectStderrWriter {
+	return &volumeDetectStderrWriter{
+		limited: limitedBuffer{limit: limit},
+	}
+}
+
+func (w *volumeDetectStderrWriter) Write(p []byte) (int, error) {
+	_, _ = w.limited.Write(p)
+	for _, b := range p {
+		if b == '\n' || b == '\r' {
+			w.parseLine(w.lineBuf.String())
+			w.lineBuf.Reset()
+			continue
+		}
+		if w.lineBuf.Len() < 1024 {
+			w.lineBuf.WriteByte(b)
+		}
+	}
+	return len(p), nil
+}
+
+func (w *volumeDetectStderrWriter) Flush() {
+	if w.lineBuf.Len() > 0 {
+		w.parseLine(w.lineBuf.String())
+		w.lineBuf.Reset()
+	}
+}
+
+func (w *volumeDetectStderrWriter) String() string {
+	return w.limited.String()
+}
+
+func (w *volumeDetectStderrWriter) parseLine(line string) {
+	_, after, ok := strings.Cut(line, "max_volume:")
+	if !ok {
+		return
+	}
+	fields := strings.Fields(after)
+	if len(fields) == 0 {
+		return
+	}
+	valStr := fields[0]
+	if strings.EqualFold(valStr, "-inf") {
+		w.hasMaxVolume = true
+		w.maxVolumeDB = math.Inf(-1)
+		return
+	}
+	if v, err := strconv.ParseFloat(valStr, 64); err == nil && !math.IsNaN(v) {
+		w.hasMaxVolume = true
+		w.maxVolumeDB = v
+	}
 }
 
 func formatFFmpegSeconds(ms int64) string {
@@ -180,19 +286,28 @@ func buildExtractSpeechClipArgs(inputPath, outPath string, sourceOffsetMs, sourc
 	if sourceEndMs > sourceOffsetMs {
 		args = append(args, "-t", formatFFmpegSeconds(sourceEndMs-sourceOffsetMs))
 	}
-	return append(args, "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", outPath)
+	return append(args,
+		"-ac", "1",
+		"-ar", "16000",
+		"-c:a", "libopus",
+		"-b:a", "24k",
+		"-vbr", "on",
+		"-application", "audio",
+		"-compression_level", "0",
+		"-frame_duration", "60",
+		outPath,
+	)
 }
 
-func ExtractSpeechClipWAV(ctx context.Context, ffmpegBin, inputPath, outPath string, sourceOffsetMs, sourceEndMs int64) error {
+func ExtractSpeechClipOpus(ctx context.Context, ffmpegBin, inputPath, outPath string, sourceOffsetMs, sourceEndMs int64) error {
 	ffmpegBin = cmp.Or(strings.TrimSpace(ffmpegBin), "ffmpeg")
 	args := buildExtractSpeechClipArgs(inputPath, outPath, sourceOffsetMs, sourceEndMs)
 	if err := runFFmpeg(ctx, ffmpegBin, args, "ffmpeg extract speech clip"); err != nil {
 		return err
 	}
 
-	info, statErr := os.Stat(outPath)
-	if statErr != nil || info.Size() <= 44 {
-		return fmt.Errorf("ffmpeg produced invalid speech clip %s", filepath.Base(outPath))
+	if err := verifyOggOpusFile(outPath); err != nil {
+		return fmt.Errorf("ffmpeg produced invalid speech clip %s: %w", filepath.Base(outPath), err)
 	}
 	return nil
 }

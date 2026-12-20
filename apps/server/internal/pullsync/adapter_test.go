@@ -606,12 +606,17 @@ func TestRunnerRejectsTruncatedWAVAndCloseErrorWithoutSkippingRetry(t *testing.T
 	if stats.Ingested != 1 || stats.Skipped != 0 || stats.Cursor != "c2" {
 		t.Fatalf("unexpected complete retry stats: %+v", stats)
 	}
-	var byteSize int64
-	if err := store.Reader().QueryRowContext(ctx, `SELECT byte_size FROM audio_assets WHERE external_id = 'rec-trunc'`).Scan(&byteSize); err != nil {
+	var (
+		byteSize         int64
+		codec, sha, path string
+	)
+	if err := store.Reader().QueryRowContext(ctx, `
+		SELECT byte_size, codec, sha256, storage_path FROM audio_assets WHERE external_id = 'rec-trunc'
+	`).Scan(&byteSize, &codec, &sha, &path); err != nil {
 		t.Fatalf("query byte_size: %v", err)
 	}
-	if byteSize != int64(len(fullWAV)) {
-		t.Fatalf("byte_size = %d, want %d", byteSize, len(fullWAV))
+	if codec != "ogg_opus" || !strings.HasSuffix(path, ".ogg") || sha != sha256HexBytes(fullWAV) || byteSize <= 28 || byteSize >= int64(len(fullWAV)) {
+		t.Fatalf("unexpected transcoded asset: byte_size=%d (wav=%d) codec=%q sha=%q path=%q", byteSize, len(fullWAV), codec, sha, path)
 	}
 }
 

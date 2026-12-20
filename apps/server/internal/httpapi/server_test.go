@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	json "encoding/json/v2"
 	"io"
@@ -118,10 +119,36 @@ func TestHealthzAndAuthEnforcement(t *testing.T) {
 	}
 }
 
+func makeMinimalTestWAV(channels uint16, sampleRate uint32, durationMs int, seed byte) []byte {
+	bitsPerSample := uint16(16)
+	blockAlign := channels * (bitsPerSample / 8)
+	byteRate := sampleRate * uint32(blockAlign)
+	numSamples := max(1, int(uint64(sampleRate)*uint64(durationMs)/1000))
+	dataSize := uint32(numSamples) * uint32(blockAlign)
+
+	buf := new(bytes.Buffer)
+	buf.WriteString("RIFF")
+	_ = binary.Write(buf, binary.LittleEndian, uint32(36)+dataSize)
+	buf.WriteString("WAVE")
+	buf.WriteString("fmt ")
+	_ = binary.Write(buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(buf, binary.LittleEndian, channels)
+	_ = binary.Write(buf, binary.LittleEndian, sampleRate)
+	_ = binary.Write(buf, binary.LittleEndian, byteRate)
+	_ = binary.Write(buf, binary.LittleEndian, blockAlign)
+	_ = binary.Write(buf, binary.LittleEndian, bitsPerSample)
+	buf.WriteString("data")
+	_ = binary.Write(buf, binary.LittleEndian, dataSize)
+	payload := bytes.Repeat([]byte{seed, seed ^ 0x55}, int(dataSize)/2+1)
+	buf.Write(payload[:dataSize])
+	return buf.Bytes()
+}
+
 func TestUploadDedupPartOrderAndJobLookup(t *testing.T) {
 	ts, token := setupTestServer(t, 10<<20)
 
-	audio := bytes.Repeat([]byte("RIFF-fake-wav-data"), 256)
+	audio := makeMinimalTestWAV(2, 16000, 100, 0x21)
 	sum := sha256.Sum256(audio)
 	hash := hex.EncodeToString(sum[:])
 
@@ -364,12 +391,12 @@ func TestOversizedMultipartEpilogueReturns413(t *testing.T) {
 func TestStrictMetaAndSchemaNumbersOverHTTP(t *testing.T) {
 	ts, token := setupTestServer(t, 10<<20)
 
-	audio := []byte("fake-audio-payload")
+	audio := makeMinimalTestWAV(2, 8000, 50, 0x31)
 	sum := sha256.Sum256(audio)
 	hash := hex.EncodeToString(sum[:])
 
 	for i, sr := range []string{"8000", "8000.0", "8e3"} {
-		payload := append(bytes.Clone(audio), byte(i))
+		payload := makeMinimalTestWAV(2, 8000, 50, byte(0x40+i))
 		hSum := sha256.Sum256(payload)
 		metaJSON := `{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","codec":"wav","sample_rate_hz":` + sr + `,"started_at":"2026-12-12T11:00:00Z","duration_ms":1e3,"sha256":"` + hex.EncodeToString(hSum[:]) + `"}`
 		body, ct := makeMultipartUpload(t, metaJSON, "a.wav", payload, false)
@@ -435,7 +462,7 @@ func TestSlowStreamingUploadReceivesResponseWithUnsetWriteTimeout(t *testing.T) 
 	ts.Start()
 	t.Cleanup(ts.Close)
 
-	audio := bytes.Repeat([]byte("slow-chunk"), 128)
+	audio := makeMinimalTestWAV(2, 16000, 100, 0x51)
 	sum := sha256.Sum256(audio)
 	metaJSON := `{"schema_version":"1.0","source_type":"desktop_macos","channel_layout":"dual_me_remote","codec":"wav","started_at":"2026-12-12T11:00:00Z","duration_ms":2000,"sha256":"` + hex.EncodeToString(sum[:]) + `"}`
 	fullBody, ct := makeMultipartUpload(t, metaJSON, "slow.wav", audio, false)

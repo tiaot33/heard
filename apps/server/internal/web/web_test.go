@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/hex"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -21,6 +23,7 @@ import (
 	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
+	"github.com/tiaot33/heard/apps/server/internal/ingest"
 	"github.com/tiaot33/heard/apps/server/internal/service"
 )
 
@@ -1069,5 +1072,154 @@ func TestTranscriptFromSeqJumpOnSameMillisecondDualTrack(t *testing.T) {
 	_ = badResp.Body.Close()
 	if badResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("conflicting from_seq+from_ms status = %d, want 400", badResp.StatusCode)
+	}
+}
+
+func TestAudioContentTypeIncludesWebM(t *testing.T) {
+	if got := audioContentType("webm", "clip.bin"); got != "audio/webm" {
+		t.Fatalf("audioContentType(webm) = %q, want audio/webm", got)
+	}
+	if got := audioContentType("", "clip.webm"); got != "audio/webm" {
+		t.Fatalf("audioContentType(.webm) = %q, want audio/webm", got)
+	}
+	if got := audioContentType("ogg_opus", "clip.wav"); got != "audio/ogg" {
+		t.Fatalf("audioContentType(ogg_opus) = %q, want audio/ogg", got)
+	}
+}
+
+func makeLegacyTestWAV(sampleRate uint32, durationMs int, seed byte) []byte {
+	const (
+		channels      = uint16(1)
+		bitsPerSample = uint16(16)
+	)
+	blockAlign := channels * (bitsPerSample / 8)
+	byteRate := sampleRate * uint32(blockAlign)
+	numSamples := max(1, int(uint64(sampleRate)*uint64(durationMs)/1000))
+	dataSize := uint32(numSamples) * uint32(blockAlign)
+
+	buf := new(bytes.Buffer)
+	buf.WriteString("RIFF")
+	_ = binary.Write(buf, binary.LittleEndian, uint32(36)+dataSize)
+	buf.WriteString("WAVEfmt ")
+	_ = binary.Write(buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(buf, binary.LittleEndian, channels)
+	_ = binary.Write(buf, binary.LittleEndian, sampleRate)
+	_ = binary.Write(buf, binary.LittleEndian, byteRate)
+	_ = binary.Write(buf, binary.LittleEndian, blockAlign)
+	_ = binary.Write(buf, binary.LittleEndian, bitsPerSample)
+	buf.WriteString("data")
+	_ = binary.Write(buf, binary.LittleEndian, dataSize)
+	payload := bytes.Repeat([]byte{seed, seed ^ 0x55}, int(dataSize)/2+1)
+	buf.Write(payload[:dataSize])
+	return buf.Bytes()
+}
+
+func TestLegacyWAVHealMigratesPathCodecAndWebServesAudioOgg(t *testing.T) {
+	ctx := t.Context()
+	fx := newTestFixture(t)
+
+	ingestSvc, err := ingest.NewService(fx.store, fx.archiveDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+
+	wavBytes := makeLegacyTestWAV(16000, 1000, 0x33)
+	origSum := sha256.Sum256(wavBytes)
+	origSHA := hex.EncodeToString(origSum[:])
+	legacyStoragePath := "archive/2026/12/" + origSHA + ".wav"
+	legacyDiskPath := filepath.Join(fx.archiveDir, "2026", "12", origSHA+".wav")
+
+	// Seed a legacy .wav row (archive_sha256 == "") with a stale corrupt .wav file on disk.
+	if err := os.MkdirAll(filepath.Dir(legacyDiskPath), 0o755); err != nil {
+		t.Fatalf("mkdir legacy dir: %v", err)
+	}
+	if err := os.WriteFile(legacyDiskPath, []byte("corrupt-legacy-wav"), 0o600); err != nil {
+		t.Fatalf("write stale legacy wav: %v", err)
+	}
+
+	const ts = "2026-12-15T12:00:00Z"
+	if _, err := fx.store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, created_at, updated_at)
+		VALUES ('sess-legacy-wav', 'Legacy WAV Session', 'manual_import', ?, ?, 1000, 'asset-legacy-wav', 'done', ?, ?)
+	`, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed legacy session: %v", err)
+	}
+	if _, err := fx.store.Writer().ExecContext(ctx, `
+		INSERT INTO audio_assets (
+			id, session_id, chunk_index, is_final_chunk, role, source_type, channel_layout,
+			sample_rate_hz, codec, started_at, ended_at, duration_ms,
+			sha256, archive_sha256, byte_size, storage_path, original_filename, meta_json, created_at
+		) VALUES ('asset-legacy-wav', 'sess-legacy-wav', 0, 1, 'primary', 'manual_import', 'mono_mixed',
+			16000, 'wav', ?, ?, 1000, ?, '', ?, ?, 'legacy.wav', '{}', ?)
+	`, ts, ts, origSHA, len(wavBytes), legacyStoragePath, ts); err != nil {
+		t.Fatalf("seed legacy asset: %v", err)
+	}
+
+	// Re-upload the original WAV to trigger heal + atomic migration to .ogg.
+	res, err := ingestSvc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "manual_import",
+		ChannelLayout: "mono_mixed",
+		Codec:         "wav",
+		StartedAt:     ts,
+		DurationMs:    new(int64(1000)),
+		SHA256:        origSHA,
+	}, "legacy.wav", bytes.NewReader(wavBytes))
+	if err != nil {
+		t.Fatalf("re-upload heal legacy WAV: %v", err)
+	}
+	if !res.Deduplicated || res.SessionID != "sess-legacy-wav" || res.AssetID != "asset-legacy-wav" {
+		t.Fatalf("unexpected heal result: %+v", res)
+	}
+
+	asset, err := fx.store.GetAudioAsset(ctx, "asset-legacy-wav")
+	if err != nil {
+		t.Fatalf("GetAudioAsset: %v", err)
+	}
+	wantOggPath := "archive/2026/12/" + origSHA + ".ogg"
+	if asset.StoragePath != wantOggPath {
+		t.Fatalf("healed storage_path = %q, want %q", asset.StoragePath, wantOggPath)
+	}
+	if asset.Codec != "ogg_opus" {
+		t.Fatalf("healed codec = %q, want ogg_opus", asset.Codec)
+	}
+	if _, err := os.Stat(legacyDiskPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale legacy .wav file was not removed: stat err = %v", err)
+	}
+
+	healedDiskPath := filepath.Join(fx.archiveDir, "2026", "12", origSHA+".ogg")
+	healedBytes, err := os.ReadFile(healedDiskPath)
+	if err != nil {
+		t.Fatalf("read healed .ogg: %v", err)
+	}
+	healedSum := sha256.Sum256(healedBytes)
+	healedSHA := hex.EncodeToString(healedSum[:])
+	if asset.ArchiveSHA256 != healedSHA || asset.ByteSize != int64(len(healedBytes)) || asset.SHA256 != origSHA {
+		t.Fatalf("healed asset metadata mismatch: sha=%q archive_sha=%q (want %q) bytes=%d (want %d)",
+			asset.SHA256, asset.ArchiveSHA256, healedSHA, asset.ByteSize, len(healedBytes))
+	}
+	intact, err := ingestSvc.IsAssetArchiveIntact(ctx, "asset-legacy-wav")
+	if err != nil || !intact {
+		t.Fatalf("IsAssetArchiveIntact = (%v, %v), want (true, nil)", intact, err)
+	}
+
+	// Verify Web endpoint serves the migrated archive with audio/ogg and valid OggS bytes.
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fx.ts.URL+"/api/v1/sessions/sess-legacy-wav/audio", nil)
+	req.Header.Set("Authorization", "Bearer "+fx.token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET migrated session audio: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET audio status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "audio/ogg" {
+		t.Fatalf("Content-Type = %q, want audio/ogg", ct)
+	}
+	if len(body) <= 28 || string(body[:4]) != "OggS" || !bytes.Equal(body, healedBytes) {
+		t.Fatalf("web audio response does not match migrated Ogg Opus bytes (len=%d)", len(body))
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,33 +27,35 @@ func TestPerf30MinDualTrackPipeline(t *testing.T) {
 	ctx := t.Context()
 
 	srcDir := t.TempDir()
-	wavPath := filepath.Join(srcDir, "meeting-30min-dual.wav")
+	oggPath := filepath.Join(srcDir, "meeting-30min-dual.ogg")
 	genCmd := exec.CommandContext(ctx, "ffmpeg",
 		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-		"-f", "lavfi", "-i", "anullsrc=r=16000:cl=stereo",
-		"-t", "1800",
-		"-c:a", "pcm_s16le",
-		wavPath,
+		"-f", "lavfi", "-i", "sine=f=440:r=48000:d=1800,volume='lt(mod(t,20),8)':eval=frame",
+		"-f", "lavfi", "-i", "sine=f=660:r=48000:d=1800,volume='gt(mod(t,20),10)':eval=frame",
+		"-filter_complex", "[0:a][1:a]amerge=inputs=2[a]",
+		"-map", "[a]",
+		"-c:a", "libopus", "-b:a", "48k", "-vbr", "on", "-application", "audio", "-compression_level", "0", "-frame_duration", "60",
+		oggPath,
 	)
 	if out, err := genCmd.CombinedOutput(); err != nil {
-		t.Fatalf("synthesize 30-min stereo wav failed: %v (%s)", err, string(out))
+		t.Fatalf("synthesize 30-min stereo ogg opus failed: %v (%s)", err, string(out))
 	}
 
-	wavInfo, err := os.Stat(wavPath)
+	oggInfo, err := os.Stat(oggPath)
 	if err != nil {
-		t.Fatalf("stat 30-min wav: %v", err)
+		t.Fatalf("stat 30-min ogg: %v", err)
 	}
-	fHash, err := os.Open(wavPath)
+	fHash, err := os.Open(oggPath)
 	if err != nil {
-		t.Fatalf("open 30-min wav: %v", err)
+		t.Fatalf("open 30-min ogg: %v", err)
 	}
 	h := sha256.New()
 	if _, err := io.Copy(h, fHash); err != nil {
 		_ = fHash.Close()
-		t.Fatalf("hash 30-min wav: %v", err)
+		t.Fatalf("hash 30-min ogg: %v", err)
 	}
 	_ = fHash.Close()
-	wavSHA := hex.EncodeToString(h.Sum(nil))
+	oggSHA := hex.EncodeToString(h.Sum(nil))
 
 	type segJSON struct {
 		Start      float64 `json:"start"`
@@ -100,6 +103,11 @@ func TestPerf30MinDualTrackPipeline(t *testing.T) {
 		},
 	})
 
+	var (
+		uploadMu    sync.Mutex
+		uploadSizes = make(map[string]int64)
+	)
+
 	mockCloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -109,7 +117,10 @@ func TestPerf30MinDualTrackPipeline(t *testing.T) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			var filename string
+			var (
+				filename string
+				fileSize int64
+			)
 			for {
 				p, err := mr.NextPart()
 				if err == io.EOF {
@@ -119,13 +130,17 @@ func TestPerf30MinDualTrackPipeline(t *testing.T) {
 					http.Error(w, err.Error(), http.StatusBadRequest)
 					return
 				}
+				n, _ := io.Copy(io.Discard, p)
 				if p.FormName() == "file" {
 					filename = p.FileName()
+					fileSize = n
 				}
-				_, _ = io.Copy(io.Discard, p)
 				_ = p.Close()
 			}
-			if filename == "left.wav" {
+			uploadMu.Lock()
+			uploadSizes[filename] = fileSize
+			uploadMu.Unlock()
+			if filename == "left.ogg" {
 				_, _ = w.Write(leftResp)
 			} else {
 				_, _ = w.Write(rightResp)
@@ -184,30 +199,30 @@ func TestPerf30MinDualTrackPipeline(t *testing.T) {
 			t.Fatalf("trial %d db.Open: %v", trial+1, err)
 		}
 
-		archiveRel := fmt.Sprintf("archive/2026/12/%s.wav", wavSHA)
+		archiveRel := fmt.Sprintf("archive/2026/12/%s.ogg", oggSHA)
 		archiveAbs := filepath.Join(dataDir, filepath.FromSlash(archiveRel))
 		if err := os.MkdirAll(filepath.Dir(archiveAbs), 0o755); err != nil {
 			_ = store.Close()
 			t.Fatalf("mkdir archive: %v", err)
 		}
-		if err := os.Link(wavPath, archiveAbs); err != nil {
-			srcF, openErr := os.Open(wavPath)
+		if err := os.Link(oggPath, archiveAbs); err != nil {
+			srcF, openErr := os.Open(oggPath)
 			if openErr != nil {
 				_ = store.Close()
-				t.Fatalf("open wav: %v", openErr)
+				t.Fatalf("open ogg: %v", openErr)
 			}
 			dstF, createErr := os.Create(archiveAbs)
 			if createErr != nil {
 				_ = srcF.Close()
 				_ = store.Close()
-				t.Fatalf("create archive wav: %v", createErr)
+				t.Fatalf("create archive ogg: %v", createErr)
 			}
 			_, copyErr := io.Copy(dstF, srcF)
 			_ = srcF.Close()
 			_ = dstF.Close()
 			if copyErr != nil {
 				_ = store.Close()
-				t.Fatalf("copy wav: %v", copyErr)
+				t.Fatalf("copy ogg: %v", copyErr)
 			}
 		}
 
@@ -225,9 +240,9 @@ func TestPerf30MinDualTrackPipeline(t *testing.T) {
 		if _, err := store.Writer().ExecContext(ctx, `
 			INSERT INTO audio_assets (
 				id, session_id, role, source_type, source_app, channel_layout, sample_rate_hz, codec,
-				started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at
-			) VALUES (?, ?, 'primary', 'desktop_macos', 'tencent_meeting', 'dual_me_remote', 16000, 'wav', ?, ?, 1800000, ?, ?, ?, '{}', ?)
-		`, assetID, sessID, now, now, wavSHA, wavInfo.Size(), archiveRel, now); err != nil {
+				started_at, ended_at, duration_ms, sha256, archive_sha256, byte_size, storage_path, meta_json, created_at
+			) VALUES (?, ?, 'primary', 'desktop_macos', 'tencent_meeting', 'dual_me_remote', 48000, 'ogg_opus', ?, ?, 1800000, ?, ?, ?, ?, '{}', ?)
+		`, assetID, sessID, now, now, oggSHA, oggSHA, oggInfo.Size(), archiveRel, now); err != nil {
 			_ = store.Close()
 			t.Fatalf("insert asset: %v", err)
 		}
@@ -268,15 +283,93 @@ func TestPerf30MinDualTrackPipeline(t *testing.T) {
 		_ = store.Close()
 
 		durations = append(durations, elapsed)
-		t.Logf("30-min dual-track WAV trial %d: %v (size=%d bytes, segs=%d, chunks=%d)", trial+1, elapsed, wavInfo.Size(), len(segs), len(chunks))
+		uploadMu.Lock()
+		leftSize := uploadSizes["left.ogg"]
+		rightSize := uploadSizes["right.ogg"]
+		uploadMu.Unlock()
+		if leftSize <= 0 || rightSize <= 0 {
+			t.Fatalf("trial %d expected both left.ogg and right.ogg uploaded, got sizes=%v", trial+1, uploadSizes)
+		}
+		const maxTrackBytes = 10 << 20
+		if leftSize >= maxTrackBytes || rightSize >= maxTrackBytes {
+			t.Fatalf("trial %d split Opus track exceeded 10 MiB: left=%d right=%d", trial+1, leftSize, rightSize)
+		}
+		t.Logf("30-min dual-track Opus trial %d: %v (input=%d bytes, left.ogg=%d bytes, right.ogg=%d bytes, segs=%d, chunks=%d)",
+			trial+1, elapsed, oggInfo.Size(), leftSize, rightSize, len(segs), len(chunks))
 	}
 
 	sorted := slices.Clone(durations)
 	slices.Sort(sorted)
 	median := sorted[len(sorted)/2]
-	t.Logf("30-min dual-track WAV trials=%v median=%v (gate < 2.0s)", durations, median)
+	t.Logf("30-min dual-track Opus trials=%v median=%v (gate < 2.0s, race=%v)", durations, median, raceDetectorEnabled)
 
+	if raceDetectorEnabled {
+		t.Logf("skipping strict 2.0s wall-clock assertion under -race (median=%v)", median)
+		return
+	}
 	if median >= 2*time.Second {
 		t.Fatalf("performance gate FAILED: median %v >= 2.0s (trials=%v)", median, durations)
+	}
+}
+
+func TestPerf45MinMonoOpusASRClipSize(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+
+	// 1. Worst-case continuous 45-min pure sine wave.
+	sineSrc := filepath.Join(tmpDir, "sine45m.ogg")
+	genSine := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+		"-f", "lavfi", "-i", "sine=f=440:r=16000:d=2700",
+		"-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "24k", "-vbr", "on", "-application", "audio", "-compression_level", "0", "-frame_duration", "60",
+		sineSrc,
+	)
+	if out, err := genSine.CombinedOutput(); err != nil {
+		t.Fatalf("generate 45-min sine ogg: %v (%s)", err, string(out))
+	}
+	sineClip := filepath.Join(tmpDir, "clip-sine45m.ogg")
+	if err := ExtractSpeechClipOpus(ctx, "ffmpeg", sineSrc, sineClip, 0, 2_700_000); err != nil {
+		t.Fatalf("ExtractSpeechClipOpus sine 45m: %v", err)
+	}
+	sineInfo, err := os.Stat(sineClip)
+	if err != nil {
+		t.Fatalf("stat sine clip: %v", err)
+	}
+
+	// 2. Speech-like duty cycle (~45% active voice / 55% natural pauses) over 45 min.
+	speechSrc := filepath.Join(tmpDir, "speech45m.ogg")
+	genSpeech := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+		"-f", "lavfi", "-i", "sine=f=300:r=16000:d=2700,volume='lt(mod(t,10),4.5)':eval=frame",
+		"-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "24k", "-vbr", "on", "-application", "audio", "-compression_level", "0", "-frame_duration", "60",
+		speechSrc,
+	)
+	if out, err := genSpeech.CombinedOutput(); err != nil {
+		t.Fatalf("generate 45-min speech-pattern ogg: %v (%s)", err, string(out))
+	}
+	speechClip := filepath.Join(tmpDir, "clip-speech45m.ogg")
+	if err := ExtractSpeechClipOpus(ctx, "ffmpeg", speechSrc, speechClip, 0, 2_700_000); err != nil {
+		t.Fatalf("ExtractSpeechClipOpus speech 45m: %v", err)
+	}
+	speechInfo, err := os.Stat(speechClip)
+	if err != nil {
+		t.Fatalf("stat speech clip: %v", err)
+	}
+
+	const (
+		maxSineBytes   = 15 << 20
+		maxSpeechBytes = 10 << 20
+	)
+	t.Logf("45-min mono Opus ASR clip sizes: worst_case_sine=%d bytes (%.2f MiB, gate <= 15 MiB), speech_pattern=%d bytes (%.2f MiB, gate <= 10 MiB)",
+		sineInfo.Size(), float64(sineInfo.Size())/(1024*1024),
+		speechInfo.Size(), float64(speechInfo.Size())/(1024*1024))
+	if sineInfo.Size() > maxSineBytes {
+		t.Fatalf("45-min sine Opus clip size %d > %d bytes", sineInfo.Size(), maxSineBytes)
+	}
+	if speechInfo.Size() > maxSpeechBytes {
+		t.Fatalf("45-min speech Opus clip size %d > %d bytes", speechInfo.Size(), maxSpeechBytes)
 	}
 }

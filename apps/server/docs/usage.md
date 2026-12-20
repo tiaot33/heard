@@ -8,7 +8,7 @@
 
 ### 使用 `config.yaml` 启动（推荐）
 
-需要本机已安装 Go `1.27.3+`；如需处理电脑双轨拆声道、非 WAV 容器探测或 `ffmpeg` 静音切分回退，需安装 `ffmpeg` 与 `ffprobe`。
+需要本机已安装 Go `1.27.3+`；如需处理外部 `.wav` 入库自动转 Ogg Opus、电脑双轨拆声道、长录音单区间截取、非 WAV 容器探测或 `ffmpeg` 静音切分回退，需安装 `ffmpeg` 与 `ffprobe`。
 
 ```bash
 cd apps/server
@@ -122,7 +122,7 @@ docker run -d \
 
 ## 3. 接入各类音频来源
 
-所有音频最终走同一套归档与幂等去重逻辑（基于音频 SHA-256，重复提交返回 `200 OK` 且 `deduplicated: true`，不会重复扣云端转写费）。
+所有音频最终走同一套归档与幂等去重逻辑（基于原件音频 SHA-256 幂等去重，重复提交返回 `200 OK` 且 `deduplicated: true`，不会重复扣云端转写费；外部导入的 `.wav` 会在归档前自动转码为紧凑 Ogg Opus 落盘，并通过独立的 `archive_sha256` 校验磁盘完整性）。
 
 ### 3.1 电脑双轨采集器（`apps/recorder` / `apps/desktop`）
 

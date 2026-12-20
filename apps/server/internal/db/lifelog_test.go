@@ -354,3 +354,78 @@ func TestOpenExistingDBWithLegacyExtraAssetColumn(t *testing.T) {
 		t.Fatalf("ListSessionAudioAssets = (%+v, %v)", list, err)
 	}
 }
+
+func TestArchiveSHA256MigrationAndSlicePropagation(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "archive_sha_migration.db")
+	store, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	t0 := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	ts := FormatTimestamp(t0)
+	origSHA := "1111111111111111111111111111111111111111111111111111111111111111"
+	archSHA := "2222222222222222222222222222222222222222222222222222222222222222"
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO raw_recordings (
+			id, sha256, archive_sha256, storage_path, byte_size, original_filename,
+			source_type, channel_layout, codec, started_at, ended_at, duration_ms,
+			meta_json, timestamp_trusted, status, created_at, updated_at
+		) VALUES ('raw-transcoded', ?, ?, 'archive/2026/12/raw.ogg', 4096, 'raw.wav', 'offline_bean', 'mono_mixed', 'ogg_opus', ?, ?, 3600000, '{}', 1, 'queued', ?, ?)
+	`, origSHA, archSHA, ts, FormatTimestamp(t0.Add(time.Hour)), ts, ts); err != nil {
+		t.Fatalf("seed transcoded raw recording: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO jobs (id, session_id, asset_id, raw_recording_id, job_type, status, stage, created_at, updated_at)
+		VALUES ('job-transcoded', NULL, NULL, 'raw-transcoded', 'slice', 'queued', 'ingested', ?, ?)
+	`, ts, ts); err != nil {
+		t.Fatalf("seed slice job: %v", err)
+	}
+
+	rr, err := store.GetRawRecording(ctx, "raw-transcoded")
+	if err != nil {
+		t.Fatalf("GetRawRecording: %v", err)
+	}
+	if rr.SHA256 != origSHA || rr.ArchiveSHA256 != archSHA || rr.EffectiveArchiveSHA256() != archSHA {
+		t.Fatalf("unexpected raw recording hashes: %+v", rr)
+	}
+
+	j, ok, err := store.ClaimNextSliceJob(ctx, t0.Add(time.Second), 5*time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("ClaimNextSliceJob = (%v, %v)", ok, err)
+	}
+	if err := store.CompleteSliceJob(ctx, SliceCompletion{
+		JobID:          j.ID,
+		LeaseToken:     j.LeaseToken,
+		RawRecordingID: "raw-transcoded",
+		Episodes: []SlicedEpisodeInsert{{
+			Kind:           SessionKindConversation,
+			StartedAt:      FormatTimestamp(t0.Add(5 * time.Minute)),
+			EndedAt:        FormatTimestamp(t0.Add(15 * time.Minute)),
+			DurationMs:     600000,
+			SourceOffsetMs: 300000,
+			SourceEndMs:    900000,
+		}},
+		Now: t0.Add(2 * time.Second),
+	}); err != nil {
+		t.Fatalf("CompleteSliceJob: %v", err)
+	}
+
+	var assetID string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT primary_asset_id FROM sessions WHERE source_recording_id = 'raw-transcoded'`).Scan(&assetID); err != nil {
+		t.Fatalf("query sliced asset id: %v", err)
+	}
+	asset, err := store.GetAudioAsset(ctx, assetID)
+	if err != nil {
+		t.Fatalf("GetAudioAsset: %v", err)
+	}
+	if asset.ArchiveSHA256 != archSHA || asset.EffectiveArchiveSHA256() != archSHA {
+		t.Fatalf("sliced asset ArchiveSHA256 = %q, want %q", asset.ArchiveSHA256, archSHA)
+	}
+	if asset.SHA256 == archSHA || asset.SHA256 == origSHA {
+		t.Fatalf("sliced asset SHA256 = %q should be derived per-window hash", asset.SHA256)
+	}
+}

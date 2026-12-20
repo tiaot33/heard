@@ -109,7 +109,7 @@ flowchart TD
 |---|---|---|
 | `src/config.rs` | 合并 CLI > `LOCAL_INFER_*` > YAML > 默认值；`deny_unknown_fields` 与数值有限性校验，错误统一返回退出码 `2` | `Config::load` / `Config::from_sources` |
 | `src/server.rs` | HTTP/1.1 服务、Bearer SHA-256 常量时间鉴权、`FifoLimiter` 准入与排队、流式落盘、非阻塞 TCP `peek` 断连探针、`InstanceTempRoot` / `RequestTempDir` | `build_router` / `serve_with_shutdown` / `FifoLimiter` |
-| `src/audio.rs` | 6 种音频扩展名与 MIME 双校验；16 kHz PCM16（单/双声道及 `WAVE_FORMAT_EXTENSIBLE`）纯 Rust 直读；可取消异步 `ffmpeg` 回退；6 小时样本上限与 `peak < 1e-6` 静音标记 | `validate_media_type` / `decode_audio_16k_mono_async` |
+| `src/audio.rs` | 7 种音频扩展名与 MIME 双校验（含 `.webm` / `audio/webm`）；16 kHz PCM16（单/双声道及 `WAVE_FORMAT_EXTENSIBLE`）纯 Rust 直读；可取消异步 `ffmpeg` 回退；6 小时样本上限与 `peak < 1e-6` 静音标记 | `validate_media_type` / `decode_audio_16k_mono_async` |
 | `src/hotwords.rs` | 多语种分隔符切分、剥离控制字符与 `<\|...\|>` 特殊标记、ASCII 忽略大小写 / CJK 精确去重、`<= 50` 词且 `<= 800` 字符截断 | `parse_hotwords` |
 | `src/engine.rs` | `InferenceService` 实现（`GpuWorkerEngine`）、同二进制 `--internal-worker` 生命周期管理、`HLIF` IPC 与 `TranscribeCppRuntime`（`BackendRuntime` 实现） | `InferenceService` / `GpuWorkerEngine` / `run_internal_worker_stdio` |
 | `src/pipeline.rs` | 静音短路、VAD 有界分块打包、重叠文本去重、Nemotron 10ms 帧网格归属、跨说话人直切重转写与最终 JSON 规范化 | `BackendRuntime` / `run_transcription_pipeline` |

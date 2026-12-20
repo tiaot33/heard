@@ -52,7 +52,22 @@ func synthesizeStereoToneWAV(t *testing.T, dstPath string, sampleRate int, durat
 	}
 }
 
-func TestSplitDualTrackWAVRealFFmpeg(t *testing.T) {
+func decodeAudioToMonoPCM16WAV(t *testing.T, srcPath string) string {
+	t.Helper()
+	dstPath := srcPath + ".decoded.wav"
+	cmd := exec.CommandContext(t.Context(), "ffmpeg",
+		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+		"-i", srcPath,
+		"-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+		dstPath,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("decode %s to wav failed: %v (%s)", srcPath, err, bytes.TrimSpace(out))
+	}
+	return dstPath
+}
+
+func TestSplitDualTrackOpusRealFFmpeg(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg not found in PATH")
 	}
@@ -66,33 +81,54 @@ func TestSplitDualTrackWAVRealFFmpeg(t *testing.T) {
 		t.Fatalf("mkdir outDir: %v", err)
 	}
 
-	leftPath, rightPath, err := SplitDualTrackWAV(ctx, "ffmpeg", stereoPath, outDir)
+	splitRes, err := SplitDualTrackOpus(ctx, "ffmpeg", stereoPath, outDir)
 	if err != nil {
-		t.Fatalf("SplitDualTrackWAV: %v", err)
+		t.Fatalf("SplitDualTrackOpus: %v", err)
+	}
+	if splitRes.LeftSilent {
+		t.Fatal("expected LeftSilent=false when left channel has 440Hz tone")
+	}
+	if filepath.Ext(splitRes.LeftPath) != ".ogg" || filepath.Ext(splitRes.RightPath) != ".ogg" {
+		t.Fatalf("expected .ogg split outputs, got left=%q right=%q", splitRes.LeftPath, splitRes.RightPath)
 	}
 
-	leftProbe, err := ingest.ProbeAudio(ctx, leftPath)
+	leftProbe, err := ingest.ProbeAudio(ctx, splitRes.LeftPath)
 	if err != nil {
 		t.Fatalf("probe left: %v", err)
 	}
-	rightProbe, err := ingest.ProbeAudio(ctx, rightPath)
+	rightProbe, err := ingest.ProbeAudio(ctx, splitRes.RightPath)
 	if err != nil {
 		t.Fatalf("probe right: %v", err)
 	}
 
 	for name, p := range map[string]ingest.AudioProbe{"left": leftProbe, "right": rightProbe} {
-		if p.Channels != 1 || p.SampleRateHz != 16000 {
-			t.Errorf("%s probe = %+v, want 1ch 16000Hz", name, p)
+		if p.Channels != 1 {
+			t.Errorf("%s probe = %+v, want 1ch", name, p)
 		}
-		if p.DurationMs < 1400 || p.DurationMs > 1600 {
+		if p.DurationMs < 1350 || p.DurationMs > 1650 {
 			t.Errorf("%s duration = %dms, want ~1500ms", name, p.DurationMs)
 		}
 	}
 
-	leftRaw, _ := os.ReadFile(leftPath)
-	rightRaw, _ := os.ReadFile(rightPath)
+	leftRaw, _ := os.ReadFile(decodeAudioToMonoPCM16WAV(t, splitRes.LeftPath))
+	rightRaw, _ := os.ReadFile(decodeAudioToMonoPCM16WAV(t, splitRes.RightPath))
 	if bytes.Equal(leftRaw[44:], rightRaw[44:]) {
 		t.Fatal("expected distinct PCM payloads for left tone vs right silence")
+	}
+
+	// Verify pure-silence left track with active right channel marks LeftSilent=true.
+	silentLeftPath := filepath.Join(tmpDir, "silent-left.wav")
+	synthesizeStereoToneWAV(t, silentLeftPath, 48000, 1.5, 0, 440)
+	silentOutDir := filepath.Join(tmpDir, "split-silent-left")
+	if err := os.MkdirAll(silentOutDir, 0o755); err != nil {
+		t.Fatalf("mkdir silentOutDir: %v", err)
+	}
+	silentSplit, err := SplitDualTrackOpus(ctx, "ffmpeg", silentLeftPath, silentOutDir)
+	if err != nil {
+		t.Fatalf("SplitDualTrackOpus(silent left): %v", err)
+	}
+	if !silentSplit.LeftSilent {
+		t.Fatal("expected LeftSilent=true when left channel is pure silence")
 	}
 }
 
@@ -160,19 +196,23 @@ func TestSplitDualTrackOggOpusRealFFmpeg(t *testing.T) {
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		t.Fatalf("mkdir outDir: %v", err)
 	}
-	leftPath, rightPath, err := SplitDualTrackWAV(ctx, "ffmpeg", oggPath, outDir)
+	splitRes, err := SplitDualTrackOpus(ctx, "ffmpeg", oggPath, outDir)
 	if err != nil {
-		t.Fatalf("SplitDualTrackWAV(ogg): %v", err)
+		t.Fatalf("SplitDualTrackOpus(ogg): %v", err)
+	}
+	if splitRes.LeftSilent {
+		t.Fatal("expected LeftSilent=false on left 440Hz tone Ogg Opus")
 	}
 
-	rms := func(path string) float64 {
-		raw, readErr := os.ReadFile(path)
+	rms := func(oggFile string) float64 {
+		wavFile := decodeAudioToMonoPCM16WAV(t, oggFile)
+		raw, readErr := os.ReadFile(wavFile)
 		if readErr != nil {
-			t.Fatalf("read %s: %v", path, readErr)
+			t.Fatalf("read %s: %v", wavFile, readErr)
 		}
 		dataIdx := bytes.Index(raw, []byte("data"))
 		if dataIdx < 0 || dataIdx+8 > len(raw) {
-			t.Fatalf("wav %s missing data chunk", path)
+			t.Fatalf("wav %s missing data chunk", wavFile)
 		}
 		dataLen := int(binary.LittleEndian.Uint32(raw[dataIdx+4 : dataIdx+8]))
 		pcm := raw[dataIdx+8 : min(dataIdx+8+dataLen, len(raw))]
@@ -185,8 +225,8 @@ func TestSplitDualTrackOggOpusRealFFmpeg(t *testing.T) {
 		return math.Sqrt(sumSq / float64(max(n, 1)))
 	}
 
-	leftRMS := rms(leftPath)
-	rightRMS := rms(rightPath)
+	leftRMS := rms(splitRes.LeftPath)
+	rightRMS := rms(splitRes.RightPath)
 	if leftRMS < 4000 {
 		t.Fatalf("expected strong left channel tone, got RMS %.2f", leftRMS)
 	}
@@ -325,6 +365,10 @@ func firstToneOnsetMs(t *testing.T, wavPath string, threshold int16) float64 {
 }
 
 func TestBuildExtractSpeechClipArgs(t *testing.T) {
+	opusTail := []string{
+		"-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "24k",
+		"-vbr", "on", "-application", "audio", "-compression_level", "0", "-frame_duration", "60", "out.ogg",
+	}
 	tests := []struct {
 		name     string
 		offsetMs int64
@@ -335,72 +379,66 @@ func TestBuildExtractSpeechClipArgs(t *testing.T) {
 			name:     "zero_no_end",
 			offsetMs: 0,
 			endMs:    0,
-			want: []string{
+			want: append([]string{
 				"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
 				"-i", "in.ogg", "-vn",
-				"-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "out.wav",
-			},
+			}, opusTail...),
 		},
 		{
 			name:     "negative_offset_clamped",
 			offsetMs: -250,
 			endMs:    3_000,
-			want: []string{
+			want: append([]string{
 				"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
 				"-i", "in.ogg", "-vn",
 				"-t", "3.000",
-				"-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "out.wav",
-			},
+			}, opusTail...),
 		},
 		{
 			name:     "small_offset_output_seek_only",
 			offsetMs: 2_500,
 			endMs:    7_000,
-			want: []string{
+			want: append([]string{
 				"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
 				"-i", "in.ogg", "-vn",
 				"-ss", "2.500", "-t", "4.500",
-				"-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "out.wav",
-			},
+			}, opusTail...),
 		},
 		{
 			name:     "exact_5s_boundary_output_seek_only",
 			offsetMs: 5_000,
 			endMs:    12_000,
-			want: []string{
+			want: append([]string{
 				"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
 				"-i", "in.ogg", "-vn",
 				"-ss", "5.000", "-t", "7.000",
-				"-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "out.wav",
-			},
+			}, opusTail...),
 		},
 		{
 			name:     "just_above_5s_hybrid_seek",
 			offsetMs: 5_001,
 			endMs:    12_000,
-			want: []string{
+			want: append([]string{
 				"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
 				"-ss", "0.001", "-i", "in.ogg", "-vn",
 				"-ss", "5.000", "-t", "6.999",
-				"-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "out.wav",
-			},
+			}, opusTail...),
 		},
 		{
 			name:     "large_25m_offset_hybrid_seek",
 			offsetMs: 1_497_500,
 			endMs:    1_504_500,
-			want: []string{
+			want: append([]string{
 				"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
 				"-ss", "1492.500", "-i", "in.ogg", "-vn",
 				"-ss", "5.000", "-t", "7.000",
-				"-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "out.wav",
-			},
+			}, opusTail...),
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := buildExtractSpeechClipArgs("in.ogg", "out.wav", tc.offsetMs, tc.endMs)
+			got := buildExtractSpeechClipArgs("in.ogg", "out.ogg", tc.offsetMs, tc.endMs)
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("buildExtractSpeechClipArgs(%d, %d)\n got: %v\nwant: %v", tc.offsetMs, tc.endMs, got, tc.want)
 			}
@@ -408,7 +446,7 @@ func TestBuildExtractSpeechClipArgs(t *testing.T) {
 	}
 }
 
-func TestExtractSpeechClipWAVCompressedOggSeekAccuracy(t *testing.T) {
+func TestExtractSpeechClipOpusCompressedOggSeekAccuracy(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg not found in PATH")
 	}
@@ -429,7 +467,7 @@ func TestExtractSpeechClipWAVCompressedOggSeekAccuracy(t *testing.T) {
 		"-f", "lavfi", "-i", "sine=f=1000:r=16000:d=2",
 		"-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=296",
 		"-filter_complex", "[0:a][1:a][2:a][3:a][4:a][5:a][6:a]concat=n=7:v=0:a=1[a]",
-		"-map", "[a]", "-c:a", "libopus", "-b:a", "24k",
+		"-map", "[a]", "-c:a", "libopus", "-b:a", "24k", "-compression_level", "0", "-frame_duration", "60",
 		oggPath,
 	)
 	if out, err := encCmd.CombinedOutput(); err != nil {
@@ -456,20 +494,20 @@ func TestExtractSpeechClipWAVCompressedOggSeekAccuracy(t *testing.T) {
 		t.Fatalf("eps[1] = [%d, %d], want [1497500, 1504500]", eps[1].StartMs, eps[1].EndMs)
 	}
 
-	ep1Clip := filepath.Join(tmpDir, "ep1.wav")
-	if err := ExtractSpeechClipWAV(ctx, "ffmpeg", oggPath, ep1Clip, eps[0].StartMs, eps[0].EndMs); err != nil {
-		t.Fatalf("ExtractSpeechClipWAV ep1: %v", err)
+	ep1Clip := filepath.Join(tmpDir, "ep1.ogg")
+	if err := ExtractSpeechClipOpus(ctx, "ffmpeg", oggPath, ep1Clip, eps[0].StartMs, eps[0].EndMs); err != nil {
+		t.Fatalf("ExtractSpeechClipOpus ep1: %v", err)
 	}
-	ep1Onset := firstToneOnsetMs(t, ep1Clip, 2000)
+	ep1Onset := firstToneOnsetMs(t, decodeAudioToMonoPCM16WAV(t, ep1Clip), 2000)
 	if drift := math.Abs(ep1Onset - 500.0); drift >= 50.0 {
 		t.Fatalf("ep1 tone onset = %.2f ms (drift %.2f ms >= 50 ms)", ep1Onset, drift)
 	}
 
-	ep2Clip := filepath.Join(tmpDir, "ep2.wav")
-	if err := ExtractSpeechClipWAV(ctx, "ffmpeg", oggPath, ep2Clip, eps[1].StartMs, eps[1].EndMs); err != nil {
-		t.Fatalf("ExtractSpeechClipWAV ep2: %v", err)
+	ep2Clip := filepath.Join(tmpDir, "ep2.ogg")
+	if err := ExtractSpeechClipOpus(ctx, "ffmpeg", oggPath, ep2Clip, eps[1].StartMs, eps[1].EndMs); err != nil {
+		t.Fatalf("ExtractSpeechClipOpus ep2: %v", err)
 	}
-	ep2Onset := firstToneOnsetMs(t, ep2Clip, 2000)
+	ep2Onset := firstToneOnsetMs(t, decodeAudioToMonoPCM16WAV(t, ep2Clip), 2000)
 	if drift := math.Abs(ep2Onset - 500.0); drift >= 50.0 {
 		t.Fatalf("ep2 tone onset at 25m = %.2f ms (drift %.2f ms >= 50 ms)", ep2Onset, drift)
 	}
@@ -477,7 +515,7 @@ func TestExtractSpeechClipWAVCompressedOggSeekAccuracy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProbeAudio ep2: %v", err)
 	}
-	if math.Abs(float64(ep2Probe.DurationMs-7000)) > 100 {
+	if math.Abs(float64(ep2Probe.DurationMs-7000)) > 150 {
 		t.Fatalf("ep2 duration = %d ms, want ~7000 ms (continuous interval without silence excision)", ep2Probe.DurationMs)
 	}
 }

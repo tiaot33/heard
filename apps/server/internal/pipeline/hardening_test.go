@@ -150,7 +150,7 @@ func TestMultiChunkSessionSerialAndConcurrentConsistency(t *testing.T) {
 		Store:   store,
 		DataDir: dataDir,
 		ASR: fakeASR{fn: func(_ context.Context, req provider.ASRRequest) ([]provider.ASRSegment, error) {
-			if filepath.Base(req.AudioPath) == "left.wav" {
+			if filepath.Base(req.AudioPath) == "left.ogg" {
 				if leftCount.Add(1) == 1 {
 					return []provider.ASRSegment{{StartMs: 100, EndMs: 900, Text: "第一分钟"}}, nil
 				}
@@ -229,7 +229,7 @@ func TestMultiChunkSessionSerialAndConcurrentConsistency(t *testing.T) {
 		Store:   store2,
 		DataDir: dataDir2,
 		ASR: fakeASR{fn: func(_ context.Context, req provider.ASRRequest) ([]provider.ASRSegment, error) {
-			if filepath.Base(req.AudioPath) == "left.wav" {
+			if filepath.Base(req.AudioPath) == "left.ogg" {
 				if asrLeft2.Add(1) == 1 {
 					return []provider.ASRSegment{{StartMs: 100, EndMs: 900, Text: "第一分钟"}}, nil
 				}
@@ -324,10 +324,10 @@ func TestDemotedBackupJobCannotOverwritePromotedDualPrimary(t *testing.T) {
 		Store:   store,
 		DataDir: dataDir,
 		ASR: fakeASR{fn: func(_ context.Context, req provider.ASRRequest) ([]provider.ASRSegment, error) {
-			if filepath.Base(req.AudioPath) == "left.wav" {
+			if filepath.Base(req.AudioPath) == "left.ogg" {
 				return []provider.ASRSegment{{StartMs: 0, EndMs: 2000, Text: "双轨本人主录音"}}, nil
 			}
-			if filepath.Base(req.AudioPath) == "right.wav" {
+			if filepath.Base(req.AudioPath) == "right.ogg" {
 				return []provider.ASRSegment{{StartMs: 2500, EndMs: 4000, Speaker: "A", Text: "双轨远端主录音"}}, nil
 			}
 			close(monoStarted)
@@ -470,8 +470,8 @@ func TestMonoFileMislabeledAsDualFallsBackToSingleMixedASR(t *testing.T) {
 		DurationMs:    new(int64(1500)),
 	})
 
-	if _, _, err := SplitDualTrackWAV(ctx, "ffmpeg", monoWAV, t.TempDir()); err == nil {
-		t.Fatal("expected SplitDualTrackWAV to reject mono WAV")
+	if _, err := SplitDualTrackOpus(ctx, "ffmpeg", monoWAV, t.TempDir()); err == nil {
+		t.Fatal("expected SplitDualTrackOpus to reject mono WAV")
 	}
 
 	var asrCalls atomic.Int32
@@ -506,7 +506,7 @@ func TestRightTrackPermanentErrorNotMaskedByLeftCancel(t *testing.T) {
 		Store:   store,
 		DataDir: dataDir,
 		ASR: fakeASR{fn: func(c context.Context, req provider.ASRRequest) ([]provider.ASRSegment, error) {
-			if filepath.Base(req.AudioPath) == "left.wav" {
+			if filepath.Base(req.AudioPath) == "left.ogg" {
 				<-c.Done()
 				return nil, c.Err()
 			}

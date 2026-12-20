@@ -1029,3 +1029,76 @@ models:
         let _ = ff_shut_tx.send(());
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn webm_opus_upload_decodes_and_transcribes() {
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        eprintln!("skipping webm opus integration test: ffmpeg not in PATH");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let wav_path = dir.path().join("src.wav");
+    let webm_path = dir.path().join("clip.webm");
+    let samples: Vec<i16> = (0..16_000)
+        .map(|i| if (i / 32) % 2 == 0 { 2400 } else { -2400 })
+        .collect();
+    write_pcm16_mono_wav_16k(&wav_path, &samples).unwrap();
+
+    let enc = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-y",
+            "-i",
+        ])
+        .arg(&wav_path)
+        .args(["-c:a", "libopus", "-b:a", "24k", "-f", "webm"])
+        .arg(&webm_path)
+        .output()
+        .unwrap();
+    assert!(
+        enc.status.success(),
+        "ffmpeg webm opus encode failed: {}",
+        String::from_utf8_lossy(&enc.stderr)
+    );
+    let webm_bytes = fs::read(&webm_path).unwrap();
+
+    let srv = start_test_server(dir.path(), 1024 * 1024, 30, false).await;
+    let (st, _, ok_body) = post_multipart(
+        srv.addr,
+        Some("Bearer test-secret-token"),
+        "clip.webm",
+        "audio/webm; codecs=opus",
+        &webm_bytes,
+        &[
+            ("model", "local-asr-diarize"),
+            ("response_format", "diarized_json"),
+        ],
+    );
+    assert_eq!(st, 200, "unexpected webm response body: {ok_body}");
+    let parsed: TranscriptionResponse = serde_json::from_str(&ok_body).unwrap();
+    assert!(
+        (parsed.duration - 1.0).abs() < 0.15,
+        "decoded webm duration = {}, want ~1.0s",
+        parsed.duration
+    );
+    assert_eq!(parsed.segments.len(), 1);
+    assert_eq!(parsed.segments[0].speaker.as_deref(), Some("spk_0"));
+
+    // Extension/MIME conflict with .webm must still return 415.
+    let (st_bad, _, _) = post_multipart(
+        srv.addr,
+        Some("Bearer test-secret-token"),
+        "clip.webm",
+        "video/webm",
+        &webm_bytes,
+        &[("model", "local-asr-diarize")],
+    );
+    assert_eq!(st_bad, 415);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_no_leftover_req_dirs(&srv.temp_dir);
+}

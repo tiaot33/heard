@@ -71,7 +71,7 @@ func TestContinuousLongMonoRoutesToRawRecordingAndDeduplicates(t *testing.T) {
 		t.Fatalf("unexpected slice job: %+v", job)
 	}
 
-	archivePath := filepath.Join(dataDir, "archive", "2026", "12", hash+".wav")
+	archivePath := filepath.Join(dataDir, "archive", "2026", "12", hash+".ogg")
 	if err := os.Remove(archivePath); err != nil {
 		t.Fatalf("remove archive: %v", err)
 	}
@@ -84,6 +84,10 @@ func TestContinuousLongMonoRoutesToRawRecordingAndDeduplicates(t *testing.T) {
 	}
 	if _, err := os.Stat(archivePath); err != nil {
 		t.Fatalf("expected archive healed: %v", err)
+	}
+	intactAfterHeal, err := svc.IsRawRecordingArchiveIntact(ctx, res1.RawRecordingID)
+	if err != nil || !intactAfterHeal {
+		t.Fatalf("IsRawRecordingArchiveIntact after heal = (%v, %v), want (true, nil)", intactAfterHeal, err)
 	}
 }
 

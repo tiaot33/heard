@@ -326,6 +326,8 @@ func contentTypeForAudio(audioPath string) string {
 		return "audio/mp4"
 	case ".ogg", ".opus":
 		return "audio/ogg"
+	case ".webm":
+		return "audio/webm"
 	case ".flac":
 		return "audio/flac"
 	default:

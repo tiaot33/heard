@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -246,6 +247,32 @@ func TestDeleteSessionRefusesSymlinkedArchiveDir(t *testing.T) {
 	}
 }
 
+func makeMinimalTestWAV(channels uint16, sampleRate uint32, durationMs int, seed byte) []byte {
+	bitsPerSample := uint16(16)
+	blockAlign := channels * (bitsPerSample / 8)
+	byteRate := sampleRate * uint32(blockAlign)
+	numSamples := max(1, int(uint64(sampleRate)*uint64(durationMs)/1000))
+	dataSize := uint32(numSamples) * uint32(blockAlign)
+
+	buf := new(bytes.Buffer)
+	buf.WriteString("RIFF")
+	_ = binary.Write(buf, binary.LittleEndian, uint32(36)+dataSize)
+	buf.WriteString("WAVE")
+	buf.WriteString("fmt ")
+	_ = binary.Write(buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(buf, binary.LittleEndian, channels)
+	_ = binary.Write(buf, binary.LittleEndian, sampleRate)
+	_ = binary.Write(buf, binary.LittleEndian, byteRate)
+	_ = binary.Write(buf, binary.LittleEndian, blockAlign)
+	_ = binary.Write(buf, binary.LittleEndian, bitsPerSample)
+	buf.WriteString("data")
+	_ = binary.Write(buf, binary.LittleEndian, dataSize)
+	payload := bytes.Repeat([]byte{seed, seed ^ 0x55}, int(dataSize)/2+1)
+	buf.Write(payload[:dataSize])
+	return buf.Bytes()
+}
+
 func TestDeleteSessionConcurrentReingestPreservesLiveArchiveFile(t *testing.T) {
 	ctx := t.Context()
 	svc, store, dataDir := setupServiceTest(t)
@@ -257,7 +284,7 @@ func TestDeleteSessionConcurrentReingestPreservesLiveArchiveFile(t *testing.T) {
 		t.Fatalf("ingest.NewService: %v", err)
 	}
 
-	audioBytes := []byte("RIFF-CONCURRENT-REINGEST-WAV-PAYLOAD-0123456789ABCDEF")
+	audioBytes := makeMinimalTestWAV(1, 16000, 100, 0x61)
 	sum := sha256.Sum256(audioBytes)
 	hashHex := hex.EncodeToString(sum[:])
 	startedAt := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)

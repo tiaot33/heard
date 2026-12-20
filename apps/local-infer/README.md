@@ -23,7 +23,7 @@
 
 ### 1. 构建并启动 `heard-local-infer`
 
-需本机已安装 Rust（`1.89+`）与 `ffmpeg`（16 kHz 16-bit PCM WAV 走内置纯 Rust 直读，Ogg Opus / M4A / MP3 / FLAC 与非 16 kHz WAV 需 `ffmpeg` 解码）。默认采用按需懒加载：首次收到非静音转写请求时自动通过纯 HTTP 下载缺失的 `libtranscribe` 与 3 个 GGUF 模型到 `~/.cache/heard-local-infer/`（也可加 `--preload` 在启动时预热；国内网络可设 `HF_ENDPOINT=https://hf-mirror.com`）：
+需本机已安装 Rust（`1.89+`）与 `ffmpeg`（16 kHz 16-bit PCM WAV 走内置纯 Rust 直读，Ogg Opus / WebM Opus / M4A / MP3 / FLAC 与非 16 kHz WAV 需 `ffmpeg` 解码）。默认采用按需懒加载：首次收到非静音转写请求时自动通过纯 HTTP 下载缺失的 `libtranscribe` 与 3 个 GGUF 模型到 `~/.cache/heard-local-infer/`（也可加 `--preload` 在启动时预热；国内网络可设 `HF_ENDPOINT=https://hf-mirror.com`）：
 
 ```bash
 cargo build --manifest-path apps/local-infer/Cargo.toml --release
