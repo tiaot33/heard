@@ -84,6 +84,9 @@ pub fn classify_safe_error_summary(raw: &str) -> String {
         || lower.contains("broken pipe")
         || lower.contains("tls")
         || lower.contains("dns")
+        || lower.contains("transport error")
+        || lower.contains("host not found")
+        || lower.contains("unreachable")
     {
         return "network_or_io_error".to_owned();
     }
@@ -192,6 +195,8 @@ pub struct FlushReport {
     pub retryable_failed: usize,
     pub permanent_failed: usize,
     pub remaining_pending: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_kind: Option<String>,
     #[serde(skip)]
     pub uploaded_destinations: BTreeMap<String, Option<PathBuf>>,
 }
@@ -564,6 +569,7 @@ impl Uploader {
                         );
                     }
                     report.retryable_failed += 1;
+                    report.last_error_kind = Some(classify_safe_error_summary(&message));
                     eprintln!(
                         "uploader: retryable failure for {} (status={:?}, attempt={}, retry_in={}s): {}",
                         entry.session_client_id,
@@ -586,6 +592,7 @@ impl Uploader {
                         );
                     }
                     report.permanent_failed += 1;
+                    report.last_error_kind = Some(classify_safe_error_summary(&message));
                     eprintln!(
                         "uploader: permanent failure for {} (status={:?}): {}",
                         entry.session_client_id, http_status, message

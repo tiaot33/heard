@@ -475,6 +475,16 @@ impl Outbox {
 
             let final_dest = if primary_dest.exists() {
                 if uploaded_copy_matches_sha(&primary_dest, audio_file_name, &entry.meta.sha256) {
+                    if let Err(err) =
+                        remove_file_if_exists(&primary_dest.join(UPLOAD_STATE_FILE_NAME))
+                    {
+                        eprintln!(
+                            "outbox: warning: failed to remove stale {} in {}: {err:#}",
+                            UPLOAD_STATE_FILE_NAME,
+                            primary_dest.display()
+                        );
+                    }
+                    sync_dir(&primary_dest);
                     remove_confirmed_entry_files(entry)?;
                     sync_dir(&self.root());
                     return Ok(Some(primary_dest));
@@ -501,6 +511,13 @@ impl Outbox {
                 )
             })?;
             let _ = fs::remove_file(final_dest.join(LEGACY_UPLOAD_LOCK_FILE_NAME));
+            if let Err(err) = remove_file_if_exists(&final_dest.join(UPLOAD_STATE_FILE_NAME)) {
+                eprintln!(
+                    "outbox: warning: failed to remove stale {} in {}: {err:#}",
+                    UPLOAD_STATE_FILE_NAME,
+                    final_dest.display()
+                );
+            }
             sync_dir(&final_dest);
             sync_dir(&uploaded_dir);
             sync_dir(&self.root());
@@ -817,6 +834,98 @@ mod tests {
             stray_wav_bytes
         );
         assert!(outbox.list().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn complete_upload_retain_uploaded_cleans_stale_upload_state_json() {
+        use crate::meta::SealedSessionMetaParams;
+
+        let dir = std::env::temp_dir().join(format!(
+            "heard-outbox-retain-clean-state-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let outbox = Outbox::new(dir.clone());
+        let sid = "550e8400-e29b-41d4-a716-446655440904".to_owned();
+        let entry_dir = outbox.root().join(&sid);
+        fs::create_dir_all(&entry_dir).unwrap();
+
+        let ogg_bytes = b"OggS-retained-session-payload";
+        let ogg_sha = hex_encode_lower(&Sha256::digest(ogg_bytes));
+        let now = now_utc();
+        let meta = IngestMeta::for_sealed_desktop_session(SealedSessionMetaParams {
+            session_client_id: sid.clone(),
+            source_app: "zoom".to_owned(),
+            sample_rate_hz: 48_000,
+            started_at: now - time::Duration::seconds(5),
+            ended_at: now,
+            duration_ms: 5_000,
+            sha256: ogg_sha,
+            title_hint: None,
+            tags: Vec::new(),
+        })
+        .unwrap();
+        fs::write(entry_dir.join("audio.ogg"), ogg_bytes).unwrap();
+        fs::write(
+            entry_dir.join("meta.json"),
+            meta.to_validated_json_bytes().unwrap(),
+        )
+        .unwrap();
+
+        let mut stale_failure = UploadState::new_pending();
+        stale_failure
+            .record_retryable_failure(
+                now,
+                "transport error: connection refused (os error 10061)",
+                Duration::from_secs(5),
+                Duration::from_secs(300),
+            )
+            .unwrap();
+        fs::write(
+            entry_dir.join("upload_state.json"),
+            serde_json::to_vec_pretty(&stale_failure).unwrap(),
+        )
+        .unwrap();
+
+        let entry = outbox.reload_entry(&entry_dir).unwrap().expect("loaded");
+        let dest = outbox
+            .complete_upload(&entry, true)
+            .unwrap()
+            .expect("retained destination");
+        assert!(dest.join("audio.ogg").is_file());
+        assert!(dest.join("meta.json").is_file());
+        assert!(
+            !dest.join("upload_state.json").exists(),
+            "retained uploaded directory must not preserve stale pending upload_state.json"
+        );
+        assert!(outbox.list().unwrap().is_empty());
+
+        // Deduplicated re-completion against an existing retained dir that still has a legacy
+        // upload_state.json must also clean it up.
+        fs::write(
+            dest.join("upload_state.json"),
+            serde_json::to_vec_pretty(&stale_failure).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(&entry_dir).unwrap();
+        fs::write(entry_dir.join("audio.ogg"), ogg_bytes).unwrap();
+        fs::write(
+            entry_dir.join("meta.json"),
+            meta.to_validated_json_bytes().unwrap(),
+        )
+        .unwrap();
+        let entry2 = outbox.reload_entry(&entry_dir).unwrap().expect("loaded");
+        let dest2 = outbox
+            .complete_upload(&entry2, true)
+            .unwrap()
+            .expect("retained dedup destination");
+        assert_eq!(dest2, dest);
+        assert!(
+            !dest2.join("upload_state.json").exists(),
+            "dedup retained directory must also remove stale upload_state.json"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
