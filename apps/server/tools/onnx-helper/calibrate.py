@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage 0 offline calibration CLI comparing candidate ONNX voiceprint models."""
+"""Stage 0 offline calibration CLI comparing candidate Apache-2.0 ONNX voiceprint models."""
 
 from __future__ import annotations
 
@@ -9,18 +9,18 @@ import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
+from heard_onnx_helper.cli import enforce_thread_env
 
-from heard_onnx_helper.audio import load_audio_16k_mono
-from heard_onnx_helper.embed import OnnxSpeakerEmbedder, build_vad_runner, process_slice_waveform
+if TYPE_CHECKING:
+    import numpy as np
 
 SUPPORTED_CANDIDATES = (
-    "CAM++",
-    "ERes2NetV2",
-    "WeSpeaker",
-    "ReDimNet",
+    "WeSpeaker-CN-Celeb-ResNet34-LM",
+    "WeSpeaker-SimAM-ResNet100",
+    "WeSpeaker-ResNet293-LM",
+    "ReDimNet2",
     "TitaNet-Large",
 )
 
@@ -36,6 +36,8 @@ class SampleItem:
 def summarize_scores(scores: list[float]) -> dict[str, float | int]:
     if not scores:
         return {"count": 0, "min": 0.0, "p10": 0.0, "median": 0.0, "p90": 0.0, "max": 0.0}
+    import numpy as np
+
     arr = np.asarray(scores, dtype=np.float64)
     return {
         "count": int(arr.size),
@@ -51,6 +53,8 @@ def compute_eer(target_scores: list[float], imposter_scores: list[float]) -> tup
     """Compute Equal Error Rate (EER) and its operating threshold, or (None, None) if data is insufficient."""
     if not target_scores or not imposter_scores:
         return None, None
+    import numpy as np
+
     pos = np.asarray(target_scores, dtype=np.float64)
     neg = np.asarray(imposter_scores, dtype=np.float64)
     thresholds = np.unique(np.concatenate([pos, neg]))
@@ -77,6 +81,8 @@ def recommend_thresholds(
     positives = same_device + cross_device
     if not positives or not imposter:
         return None
+    import numpy as np
+
     imp_p95 = float(np.percentile(imposter, 95))
     imp_max = float(np.max(imposter))
     pos_p10 = float(np.percentile(positives, 10))
@@ -94,6 +100,8 @@ def evaluate_embeddings(
     samples: list[SampleItem],
     vectors: dict[str, np.ndarray],
 ) -> dict[str, Any]:
+    import numpy as np
+
     same_device: list[float] = []
     cross_device: list[float] = []
     imposter: list[float] = []
@@ -130,9 +138,14 @@ def benchmark_model(
     name: str,
     model_path: str,
     samples: list[SampleItem],
-    vad_model_path: str = "",
+    vad_model_path: str,
     threads: int = 1,
 ) -> dict[str, Any]:
+    import numpy as np
+
+    from heard_onnx_helper.audio import load_audio_16k_mono
+    from heard_onnx_helper.embed import OnnxSpeakerEmbedder, build_vad_runner, process_slice_waveform
+
     embedder = OnnxSpeakerEmbedder(model_path, model_id=name, threads=threads)
     vad = build_vad_runner(vad_model_path, threads=threads)
     vectors: dict[str, np.ndarray] = {}
@@ -160,7 +173,7 @@ def benchmark_model(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Stage 0 offline calibration for ONNX voiceprint models "
+        description="Stage 0 offline calibration for Apache-2.0 ONNX voiceprint models "
         f"(candidates: {', '.join(SUPPORTED_CANDIDATES)})"
     )
     parser.add_argument(
@@ -173,11 +186,12 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         required=True,
         metavar="NAME=PATH",
-        help="Candidate model specification (repeatable), e.g. CAM++=/models/campplus.onnx",
+        help="Candidate model specification (repeatable), e.g. WeSpeaker=/models/cnceleb_resnet34_LM.onnx",
     )
-    parser.add_argument("--vad-model", default="", help="Optional path to silero_vad.onnx")
+    parser.add_argument("--vad-model", required=True, help="Path to silero_vad.onnx")
     parser.add_argument("--threads", type=int, default=1, help="Single-thread benchmark default (1)")
     args = parser.parse_args(argv)
+    enforce_thread_env(args.threads)
 
     raw_items = json.loads(Path(args.dataset).read_text(encoding="utf-8"))
     samples = [

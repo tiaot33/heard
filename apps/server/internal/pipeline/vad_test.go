@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"io"
 	"log/slog"
 	"math"
@@ -254,6 +255,61 @@ echo '{"segments":[{"start":0.5,"end":2.25},{"start":5.0,"end":7.5}]}'
 		if _, err := strictDet.DetectSpeech(ctx, wavPath, 6000); err == nil {
 			t.Fatal("expected strict silero mode to return error without fallback")
 		}
+	}
+}
+
+func TestSileroCLIVADTimeoutAndCancelNoGoroutineLeak(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script fixture")
+	}
+	tmpDir := t.TempDir()
+	// Grandchild inherits stdout pipe FD to verify context.AfterFunc pipe close + WaitDelay prevents deadlock.
+	hangScript := filepath.Join(tmpDir, "hang-silero.sh")
+	if err := os.WriteFile(hangScript, []byte("#!/bin/sh\nsleep 30 &\nsleep 30\n"), 0o755); err != nil {
+		t.Fatalf("write hangScript: %v", err)
+	}
+
+	// Let any background runtime goroutines settle before taking baseline.
+	runtime.GC()
+	time.Sleep(20 * time.Millisecond)
+	beforeGoroutines := runtime.NumGoroutine()
+
+	t.Run("parent_context_cancel", func(t *testing.T) {
+		cancelCtx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err := (&SileroCLIVAD{Bin: hangScript}).DetectSpeech(cancelCtx, "/tmp/audio.wav", 10000)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed > 4*time.Second {
+			t.Fatalf("hanging SileroCLIVAD stalled context cancellation for %v", elapsed)
+		}
+	})
+
+	t.Run("per_command_timeout", func(t *testing.T) {
+		start := time.Now()
+		_, err := (&SileroCLIVAD{
+			Bin:     hangScript,
+			Timeout: 150 * time.Millisecond,
+		}).DetectSpeech(t.Context(), "/tmp/audio.wav", 10000)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed > 4*time.Second {
+			t.Fatalf("hanging SileroCLIVAD stalled per-command timeout for %v", elapsed)
+		}
+	})
+
+	deadline := time.Now().Add(1 * time.Second)
+	for runtime.NumGoroutine() > beforeGoroutines && time.Now().Before(deadline) {
+		runtime.GC()
+		time.Sleep(25 * time.Millisecond)
+	}
+	if after := runtime.NumGoroutine(); after > beforeGoroutines {
+		t.Fatalf("goroutine leak detected after hanging SileroCLIVAD cancellations: before=%d after=%d", beforeGoroutines, after)
 	}
 }
 

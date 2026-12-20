@@ -39,11 +39,18 @@ RUN python3 -m venv /opt/heard-onnx-helper \
     && ln -s /opt/heard-onnx-helper/bin/heard-onnx-helper /usr/local/bin/heard-onnx-helper \
     && rm -rf /opt/src/onnx-helper
 
+# Conventional auto-probed model paths under /models (mount read-only):
+#   /models/silero_vad.onnx              (MIT Silero VAD)
+#   /models/cnceleb_resnet34_LM.onnx     (Apache-2.0 WeSpeaker default)
 ENV HEARD_DEFAULT_LISTEN_ADDR=0.0.0.0:8080 \
     HEARD_DEFAULT_DATA_DIR=/data \
     TZ=UTC \
     GOMEMLIMIT=400MiB \
     OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    NUMEXPR_NUM_THREADS=1 \
+    VECLIB_MAXIMUM_THREADS=1 \
     ORT_INTRA_OP_NUM_THREADS=1 \
     ORT_INTER_OP_NUM_THREADS=1
 

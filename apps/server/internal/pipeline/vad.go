@@ -30,6 +30,8 @@ const (
 	minFFmpegSilenceDuration     = 100 * time.Millisecond
 	maxSileroStdoutBytes         = 16 << 20
 	maxVADStderrTailLines        = 20
+	defaultSileroVADTimeout      = 10 * time.Minute
+	defaultSileroVADWaitDelay    = 2 * time.Second
 )
 
 type SpeechSegment = db.SpeechSegment
@@ -185,6 +187,7 @@ type SileroCLIVAD struct {
 	Bin       string
 	Model     string
 	Threshold float64
+	Timeout   time.Duration
 }
 
 func (v *SileroCLIVAD) DetectSpeech(ctx context.Context, audioPath string, totalDurationMs int64) ([]SpeechSegment, error) {
@@ -197,6 +200,13 @@ func (v *SileroCLIVAD) DetectSpeech(ctx context.Context, audioPath string, total
 		threshold = defaultVADSileroThreshold
 	}
 
+	timeout := v.Timeout
+	if timeout <= 0 {
+		timeout = defaultSileroVADTimeout
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	args := []string{"--input", audioPath}
 	if model := strings.TrimSpace(v.Model); model != "" {
 		args = append(args, "--model", model)
@@ -206,9 +216,14 @@ func (v *SileroCLIVAD) DetectSpeech(ctx context.Context, audioPath string, total
 		"--threads", "1",
 	)
 
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd := exec.CommandContext(runCtx, bin, args...)
+	cmd.WaitDelay = defaultSileroVADWaitDelay
 	cmd.Env = append(os.Environ(),
 		"OMP_NUM_THREADS=1",
+		"OPENBLAS_NUM_THREADS=1",
+		"MKL_NUM_THREADS=1",
+		"NUMEXPR_NUM_THREADS=1",
+		"VECLIB_MAXIMUM_THREADS=1",
 		"ORT_INTRA_OP_NUM_THREADS=1",
 		"ORT_INTER_OP_NUM_THREADS=1",
 	)
@@ -227,6 +242,10 @@ func (v *SileroCLIVAD) DetectSpeech(ctx context.Context, audioPath string, total
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start silero VAD %q: %w", bin, err)
 	}
+	stopPipeClose := context.AfterFunc(runCtx, func() {
+		_ = stdoutPipe.Close()
+	})
+	defer stopPipeClose()
 
 	raw, readErr := io.ReadAll(io.LimitReader(stdoutPipe, maxSileroStdoutBytes+1))
 	if len(raw) > maxSileroStdoutBytes {
@@ -238,6 +257,9 @@ func (v *SileroCLIVAD) DetectSpeech(ctx context.Context, audioPath string, total
 		return nil, fmt.Errorf("silero VAD output exceeds %d bytes limit", maxSileroStdoutBytes)
 	}
 	waitErr := cmd.Wait()
+	if runCtx.Err() != nil {
+		return nil, fmt.Errorf("silero VAD canceled: %w", runCtx.Err())
+	}
 	if readErr != nil {
 		return nil, fmt.Errorf("read silero VAD output: %w", readErr)
 	}
