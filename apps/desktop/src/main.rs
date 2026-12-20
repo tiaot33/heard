@@ -3,9 +3,10 @@
 use heard_desktop::i18n::{DesktopPrefs, LanguagePreference, Locale};
 use heard_desktop::model::{
     AppRuleMembership, ConnectionTestState, ConnectionTestTone, DEFAULT_END_GRACE_PLACEHOLDER,
-    DEFAULT_WHITELIST_HOLD_PLACEHOLDER, OnboardingChecklistState, OutboxFlushTone,
-    OutboxFlushTransition, OutboxFlushUiState, ProbeContext, QuickStartDraft, SaveDoneOutcome,
-    SaveRequest, SettingsDraft, SettingsFormState, StatusTone, SummaryReadyNotifierState,
+    DEFAULT_WHITELIST_HOLD_PLACEHOLDER, EchoTipEvent, EchoTipNotifierState,
+    OnboardingChecklistState, OutboxFlushTone, OutboxFlushTransition, OutboxFlushUiState,
+    ProbeContext, QuickStartDraft, SaveDoneOutcome, SaveRequest, SettingsDraft, SettingsFormState,
+    StatusTone, SummaryReadyNotifierState,
     TokenEditAction, TrayPresentation, active_audio_app_rule_membership, app_rule_membership,
     auto_detect_card_presentation, blocked_meeting_app_names, count_matching_installed_apps,
     draft_uses_discovered_loopback_token, effective_server_url_for_ui, exclusion_added_feedback,
@@ -111,6 +112,7 @@ enum FeedbackSource {
     StartRecording,
     MissingMic,
     StopRecording,
+    EchoTip,
 }
 
 impl FeedbackSource {
@@ -123,6 +125,7 @@ impl FeedbackSource {
             Self::StartRecording => "start_recording",
             Self::MissingMic => "missing_mic",
             Self::StopRecording => "stop_recording",
+            Self::EchoTip => "echo_tip",
         }
     }
 
@@ -134,6 +137,7 @@ impl FeedbackSource {
             "start_recording" => Self::StartRecording,
             "missing_mic" => Self::MissingMic,
             "stop_recording" => Self::StopRecording,
+            "echo_tip" => Self::EchoTip,
             _ => Self::Other,
         }
     }
@@ -282,6 +286,28 @@ fn should_update_bottom_bar_for_outbox_flush(
     owns_bottom_bar && current_source == FeedbackSource::OutboxFlush
 }
 
+fn should_surface_echo_tip_in_bottom_bar(
+    current_tone: FeedbackTone,
+    current_source: FeedbackSource,
+    outbox_flush_active: bool,
+    conn_test_active: bool,
+    revert_confirm_active: bool,
+) -> bool {
+    if current_tone == FeedbackTone::Error || revert_confirm_active {
+        return false;
+    }
+    if current_source == FeedbackSource::OutboxFlush && outbox_flush_active {
+        return false;
+    }
+    if current_source == FeedbackSource::ConnTest && conn_test_active {
+        return false;
+    }
+    if current_tone == FeedbackTone::Warning && current_source != FeedbackSource::EchoTip {
+        return false;
+    }
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutboxTrayErrorAction {
     None,
@@ -366,7 +392,8 @@ fn feedback_superseded_by_status(
         FeedbackSource::Other
         | FeedbackSource::ConnTest
         | FeedbackSource::OutboxFlush
-        | FeedbackSource::Validation => false,
+        | FeedbackSource::Validation
+        | FeedbackSource::EchoTip => false,
     }
 }
 
@@ -1118,6 +1145,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     let feedback_msg = signal(None::<String>);
     let feedback_tone = signal(FeedbackTone::Normal);
     let feedback_source = signal(FeedbackSource::Other);
+    let active_echo_tip = signal(None::<EchoTipEvent>);
     let last_tray_error = signal(None::<String>);
     let last_tray_error_source = signal(FeedbackSource::Other);
     let carried_save_warnings = signal(Vec::<ConfigApplyWarning>::new());
@@ -1785,6 +1813,39 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         .unwrap_or_else(|e| e.into_inner()) = Some(ev.session_id.clone());
                 }
                 runtime_summary.mark_summary_notified(ev.session_id);
+            }
+        });
+    }
+
+    let echo_tip_notifier: Rc<RefCell<EchoTipNotifierState>> =
+        Rc::new(RefCell::new(EchoTipNotifierState::default()));
+    {
+        let echo_tip_notifier_effect = Rc::clone(&echo_tip_notifier);
+        let runtime_echo = g.runtime.clone();
+        effect(move || {
+            let status = status_sig.get();
+            if let Some(ev) = echo_tip_notifier_effect.borrow_mut().observe(&status) {
+                let locale = locale_sig.get_untracked();
+                drop(show_notification(Notification::new(
+                    "heard-echo-headphone-tip",
+                    locale.t().echo_tip_title,
+                    locale.t().echo_tip_message,
+                )));
+                active_echo_tip.set(Some(ev.clone()));
+                if should_surface_echo_tip_in_bottom_bar(
+                    feedback_tone.get_untracked(),
+                    feedback_source.get_untracked(),
+                    flush_ui_sig.get_untracked().is_active(),
+                    conn_test_sig.get_untracked().is_testing(),
+                    revert_confirm.get_untracked(),
+                ) {
+                    set_feedback_tone(
+                        FeedbackTone::Warning,
+                        FeedbackSource::EchoTip,
+                        Some(locale.t().echo_tip_message.to_owned()),
+                    );
+                }
+                runtime_echo.mark_echo_tip_notified(ev.session_id);
             }
         });
     }
@@ -3172,6 +3233,71 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 ))
                                         },
                                     ))
+                            },
+                        ))
+                        .child(when(
+                            move || active_echo_tip.get().is_some(),
+                            move || {
+                                view()
+                                    .p(px(12.0))
+                                    .gap(px(4.0))
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .bg(move || theme().card)
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                text(move || {
+                                                    locale_sig.get().t().echo_tip_title
+                                                })
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(move || theme().foreground),
+                                            )
+                                            .child(secondary_button(
+                                                move || locale_sig.get().t().dismiss,
+                                                move || {
+                                                    active_echo_tip.set(None);
+                                                    if feedback_source.get_untracked()
+                                                        == FeedbackSource::EchoTip
+                                                    {
+                                                        set_feedback_tone(
+                                                            FeedbackTone::Normal,
+                                                            FeedbackSource::Other,
+                                                            None,
+                                                        );
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            locale_sig.get().t().echo_tip_message
+                                        })
+                                        .text_size(px(11.5))
+                                        .text_color(move || theme().foreground),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            let locale = locale_sig.get();
+                                            active_echo_tip
+                                                .get()
+                                                .map(|ev| {
+                                                    locale.fmt_echo_tip_detail(
+                                                        &ev.title,
+                                                        ev.echo_segments_removed,
+                                                        ev.echo_bleed_ratio,
+                                                    )
+                                                })
+                                                .unwrap_or_default()
+                                        })
+                                        .text_size(px(11.0))
+                                        .text_color(move || theme().muted_foreground),
+                                    )
                             },
                         ))
                         .child(when(
@@ -6340,6 +6466,15 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             if revert_confirm.get() {
                                 return locale.t().confirm_discard.to_owned();
                             }
+                            if feedback_source.get() == FeedbackSource::EchoTip {
+                                let dirty = form_sig.get().is_dirty();
+                                let msg = locale.t().echo_tip_message;
+                                return if dirty {
+                                    format!("{} · {msg}", locale.t().unsaved_changes)
+                                } else {
+                                    msg.to_owned()
+                                };
+                            }
                             let dirty = form_sig.get().is_dirty();
                             let tone = feedback_tone.get();
                             match feedback_msg.get() {
@@ -7358,5 +7493,95 @@ mod tests {
                 OutboxTrayErrorAction::Clear
             );
         }
+    }
+
+    #[test]
+    fn echo_tip_bottom_bar_never_clobbers_unresolved_error_or_active_operations() {
+        // Unresolved Error on the bottom bar must NEVER be clobbered by a gentle echo tip.
+        for src in [
+            FeedbackSource::Other,
+            FeedbackSource::Validation,
+            FeedbackSource::StartRecording,
+            FeedbackSource::StopRecording,
+            FeedbackSource::OutboxFlush,
+            FeedbackSource::ConnTest,
+            FeedbackSource::MissingMic,
+        ] {
+            assert!(
+                !should_surface_echo_tip_in_bottom_bar(
+                    FeedbackTone::Error,
+                    src,
+                    false,
+                    false,
+                    false
+                ),
+                "echo tip must never clobber unresolved Error for source {src:?}"
+            );
+        }
+
+        // Unrelated active Warning, revert confirm, active outbox flush, or active conn test
+        // must also remain undisturbed.
+        assert!(!should_surface_echo_tip_in_bottom_bar(
+            FeedbackTone::Warning,
+            FeedbackSource::MissingMic,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_surface_echo_tip_in_bottom_bar(
+            FeedbackTone::Warning,
+            FeedbackSource::OutboxFlush,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_surface_echo_tip_in_bottom_bar(
+            FeedbackTone::Normal,
+            FeedbackSource::OutboxFlush,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_surface_echo_tip_in_bottom_bar(
+            FeedbackTone::Normal,
+            FeedbackSource::ConnTest,
+            false,
+            true,
+            false
+        ));
+        assert!(!should_surface_echo_tip_in_bottom_bar(
+            FeedbackTone::Normal,
+            FeedbackSource::Other,
+            false,
+            false,
+            true
+        ));
+
+        // Idle/normal bottom bar (or replacing a prior EchoTip) allows surfacing the gentle tip.
+        assert!(should_surface_echo_tip_in_bottom_bar(
+            FeedbackTone::Normal,
+            FeedbackSource::Other,
+            false,
+            false,
+            false
+        ));
+        assert!(should_surface_echo_tip_in_bottom_bar(
+            FeedbackTone::Warning,
+            FeedbackSource::EchoTip,
+            false,
+            false,
+            false
+        ));
+
+        // FeedbackSource::EchoTip serialization and non-superseding invariants.
+        assert_eq!(
+            FeedbackSource::from_str(FeedbackSource::EchoTip.as_str()),
+            FeedbackSource::EchoTip
+        );
+        assert!(!feedback_superseded_by_status(
+            FeedbackSource::EchoTip,
+            "recording",
+            false
+        ));
     }
 }

@@ -2975,6 +2975,54 @@ impl SummaryReadyNotifierState {
     }
 }
 
+/// Tracks which completed sessions have already triggered the gentle headphone echo tip so
+/// repeated status ticks or polls never re-fire the same tip for the same session.
+#[derive(Debug, Default, Clone)]
+pub struct EchoTipNotifierState {
+    notified_session_ids: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EchoTipEvent {
+    pub session_id: String,
+    pub title: String,
+    pub echo_segments_removed: u32,
+    pub echo_bleed_ratio: f64,
+}
+
+impl EchoTipNotifierState {
+    pub fn observe(&mut self, status: &RuntimeStatusSnapshot) -> Option<EchoTipEvent> {
+        for rec in &status.recent_uploads {
+            if matches!(rec.job_status.as_str(), "done" | "done_empty")
+                && rec.echo_detected
+                && !rec.echo_tip_notified
+                && !rec.session_id.trim().is_empty()
+                && !self.notified_session_ids.contains(&rec.session_id)
+            {
+                self.notified_session_ids.insert(rec.session_id.clone());
+                let title = rec
+                    .summary_title
+                    .as_deref()
+                    .or(rec.title_hint.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&rec.source_app)
+                    .to_owned();
+                return Some(EchoTipEvent {
+                    session_id: rec.session_id.clone(),
+                    title,
+                    echo_segments_removed: rec.echo_segments_removed,
+                    echo_bleed_ratio: rec.echo_bleed_ratio,
+                });
+            }
+        }
+        None
+    }
+
+    pub fn has_notified(&self, session_id: &str) -> bool {
+        self.notified_session_ids.contains(session_id)
+    }
+}
+
 pub fn latest_ready_summary_for_status(
     status: &RuntimeStatusSnapshot,
 ) -> Option<SummaryReadyEvent> {
@@ -6851,7 +6899,9 @@ mod tests {
             summary_title: None,
             summary_ready_notified: false,
             echo_detected: false,
-            echo_warning: None,
+            echo_segments_removed: 0,
+            echo_bleed_ratio: 0.0,
+            echo_tip_notified: false,
         }];
         assert_eq!(notifier.observe(&status), None);
         assert_eq!(latest_ready_summary_for_status(&status), None);
@@ -6980,5 +7030,106 @@ mod tests {
         assert!(delta.blacklist.removed_apps.is_empty());
         assert_eq!(delta.whitelist.added_apps, vec!["com.meet.b".to_owned()]);
         assert_eq!(delta.whitelist.removed_apps, vec!["com.meet.a".to_owned()]);
+    }
+
+    #[test]
+    fn echo_tip_notifier_strictly_deduplicates_and_formats_en_zh_copy() {
+        let mut notifier = EchoTipNotifierState::default();
+        let startup = RuntimeStartupArgs::new(PathBuf::from("/tmp/heard-echo-tip-notifier-test"));
+        let mut status = RuntimeStatusSnapshot::initial(&startup, &RecorderConfig::default(), true);
+
+        let make_rec = |sid: &str, job_status: &str, echo: bool, notified: bool| {
+            heard_recorder::outbox::UploadedSessionRecord {
+                session_client_id: format!("client-{sid}"),
+                server_url: "https://heard.example.com".to_owned(),
+                session_id: sid.to_owned(),
+                job_id: format!("job-{sid}"),
+                source_app: "zoom".to_owned(),
+                title_hint: Some("Weekly Sync".to_owned()),
+                tags: Vec::new(),
+                ended_at: None,
+                uploaded_at: "2026-12-20T10:00:00Z".to_owned(),
+                deduplicated: false,
+                job_status: job_status.to_owned(),
+                job_stage: Some(job_status.to_owned()),
+                failed_stage: None,
+                summary_title: Some("Q4 Roadmap Sync".to_owned()),
+                summary_ready_notified: false,
+                echo_detected: echo,
+                echo_segments_removed: if echo { 6 } else { 0 },
+                echo_bleed_ratio: if echo { 0.42 } else { 0.0 },
+                echo_tip_notified: notified,
+            }
+        };
+
+        // 1. In-progress job with echo_detected=true must wait until completed.
+        status.recent_uploads = vec![make_rec("sess_running", "running", true, false)];
+        assert_eq!(notifier.observe(&status), None);
+
+        // 2. Failed job with echo_detected=true must not fire tip.
+        status.recent_uploads = vec![make_rec("sess_failed", "failed", true, false)];
+        assert_eq!(notifier.observe(&status), None);
+
+        // 3. Completed clean session (echo_detected=false) must not fire tip.
+        status.recent_uploads = vec![make_rec("sess_clean", "done", false, false)];
+        assert_eq!(notifier.observe(&status), None);
+
+        // 4. Completed echo session fires ONCE, then deduplicates across repeated ticks/polls.
+        status.recent_uploads = vec![make_rec("sess_echo_1", "done", true, false)];
+        let ev = notifier
+            .observe(&status)
+            .expect("must emit gentle echo headphone tip once when completed");
+        assert_eq!(ev.session_id, "sess_echo_1");
+        assert_eq!(ev.title, "Q4 Roadmap Sync");
+        assert_eq!(ev.echo_segments_removed, 6);
+        assert!((ev.echo_bleed_ratio - 0.42).abs() < 1e-6);
+        assert!(notifier.has_notified("sess_echo_1"));
+
+        // Repeated status ticks (even with changing duration/outbox fields) NEVER re-fire.
+        for tick in 1..=5 {
+            status.recording_duration_sec = tick as f64;
+            status.outbox_pending = tick % 2;
+            assert_eq!(
+                notifier.observe(&status),
+                None,
+                "tick {tick} must not re-fire echo tip for already-notified session"
+            );
+        }
+
+        // 5. Persisted echo_tip_notified=true prevents re-firing across app restarts.
+        let mut restarted_notifier = EchoTipNotifierState::default();
+        status.recent_uploads = vec![make_rec("sess_echo_1", "done", true, true)];
+        assert_eq!(restarted_notifier.observe(&status), None);
+
+        // 6. A new distinct completed echo session fires once and then deduplicates.
+        status.recent_uploads.insert(0, make_rec("sess_echo_2", "done", true, false));
+        let ev2 = notifier
+            .observe(&status)
+            .expect("distinct completed echo session should surface tip once");
+        assert_eq!(ev2.session_id, "sess_echo_2");
+        assert_eq!(notifier.observe(&status), None);
+
+        // 7. Verify gentle EN and ZH tip copy + detail formatting.
+        let en = Locale::En;
+        let zh = Locale::ZhCn;
+        assert!(en.t().echo_tip_title.contains("Headphone"));
+        assert!(
+            en.t().echo_tip_message.contains("speakerphone echo")
+                && en.t().echo_tip_message.contains("headphones"),
+            "unexpected EN copy: {}",
+            en.t().echo_tip_message
+        );
+        assert!(zh.t().echo_tip_title.contains("耳机"));
+        assert!(
+            zh.t().echo_tip_message.contains("外放回声串轨")
+                && zh.t().echo_tip_message.contains("佩戴耳机"),
+            "unexpected ZH copy: {}",
+            zh.t().echo_tip_message
+        );
+
+        let en_detail = en.fmt_echo_tip_detail(&ev.title, ev.echo_segments_removed, ev.echo_bleed_ratio);
+        assert!(en_detail.contains("Q4 Roadmap Sync") && en_detail.contains("6") && en_detail.contains("42%"));
+        let zh_detail = zh.fmt_echo_tip_detail(&ev.title, ev.echo_segments_removed, ev.echo_bleed_ratio);
+        assert!(zh_detail.contains("Q4 Roadmap Sync") && zh_detail.contains("6") && zh_detail.contains("42%"));
     }
 }

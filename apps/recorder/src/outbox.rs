@@ -303,7 +303,7 @@ pub struct UploadReceipt {
     pub deduplicated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UploadedSessionRecord {
     pub session_client_id: String,
     pub server_url: String,
@@ -330,8 +330,12 @@ pub struct UploadedSessionRecord {
     pub summary_ready_notified: bool,
     #[serde(default)]
     pub echo_detected: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub echo_warning: Option<String>,
+    #[serde(default)]
+    pub echo_segments_removed: u32,
+    #[serde(default)]
+    pub echo_bleed_ratio: f64,
+    #[serde(default)]
+    pub echo_tip_notified: bool,
 }
 
 impl UploadedSessionRecord {

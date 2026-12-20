@@ -504,6 +504,10 @@ pub struct Strings {
     pub feedback_quick_note_saved_local: &'static str,
     pub feedback_quick_note_saved_remote: &'static str,
     pub feedback_quick_note_no_session: &'static str,
+
+    // PR-17 / #63 gentle echo-crosstalk headphone tip
+    pub echo_tip_title: &'static str,
+    pub echo_tip_message: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -784,6 +788,9 @@ const EN: Strings = Strings {
     feedback_quick_note_saved_local: "Meeting title and tags saved locally",
     feedback_quick_note_saved_remote: "Meeting title and tags updated on server",
     feedback_quick_note_no_session: "No active or recent meeting session to annotate yet",
+
+    echo_tip_title: "Headphone Tip",
+    echo_tip_message: "Detected speakerphone echo in your recent meeting — wearing headphones next time will keep transcripts cleaner.",
 };
 
 const ZH_CN: Strings = Strings {
@@ -1064,6 +1071,9 @@ const ZH_CN: Strings = Strings {
     feedback_quick_note_saved_local: "已保存本机会议主题与标签",
     feedback_quick_note_saved_remote: "已同步更新服务端会议主题与标签",
     feedback_quick_note_no_session: "当前没有正在进行或刚结束的会议可补充备注",
+
+    echo_tip_title: "佩戴耳机建议",
+    echo_tip_message: "检测到刚完成的会议存在较明显外放回声串轨，下次会议建议佩戴耳机，可让逐字稿与发言统计更准确。",
 };
 
 impl Locale {
@@ -2248,6 +2258,41 @@ impl Locale {
         match self {
             Self::En => format!("{count} field(s) need fixing — see the boxes marked in red"),
             Self::ZhCn => format!("有 {count} 项填写有误，请看标红的输入框"),
+        }
+    }
+
+    pub fn fmt_echo_tip_detail(
+        self,
+        title: &str,
+        segments_removed: u32,
+        bleed_ratio: f64,
+    ) -> String {
+        let pct = if bleed_ratio.is_finite() && bleed_ratio > 0.0 {
+            Some((bleed_ratio.clamp(0.0, 1.0) * 100.0).round() as u32)
+        } else {
+            None
+        };
+        match (self, segments_removed > 0, pct) {
+            (Self::En, true, Some(p)) => format!(
+                "Recent meeting “{title}” · {segments_removed} echo segment(s) cleaned (~{p}% bleed)"
+            ),
+            (Self::En, true, None) => {
+                format!("Recent meeting “{title}” · {segments_removed} echo segment(s) cleaned")
+            }
+            (Self::En, false, Some(p)) => {
+                format!("Recent meeting “{title}” · ~{p}% speakerphone bleed")
+            }
+            (Self::En, false, None) => format!("Recent meeting “{title}”"),
+            (Self::ZhCn, true, Some(p)) => format!(
+                "最近会议「{title}」· 已自动清理 {segments_removed} 条回声片段（约 {p}% 串轨）"
+            ),
+            (Self::ZhCn, true, None) => {
+                format!("最近会议「{title}」· 已自动清理 {segments_removed} 条回声片段")
+            }
+            (Self::ZhCn, false, Some(p)) => {
+                format!("最近会议「{title}」· 约 {p}% 外放串轨")
+            }
+            (Self::ZhCn, false, None) => format!("最近会议「{title}」"),
         }
     }
 

@@ -197,7 +197,12 @@ pub struct ActiveUploadProgress {
 
 pub type UploadProgressCallback = Arc<dyn Fn(ActiveUploadProgress) + Send + Sync>;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn sanitize_echo_bleed_ratio(raw: Option<f64>) -> Option<f64> {
+    raw.filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(0.0, 1.0))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PolledJobStatus {
     #[serde(alias = "id")]
     pub job_id: String,
@@ -214,16 +219,28 @@ pub struct PolledJobStatus {
     #[serde(default)]
     pub echo_detected: Option<bool>,
     #[serde(default)]
-    pub echo_warning: Option<String>,
+    pub echo_segments_removed: Option<u32>,
+    #[serde(default)]
+    pub echo_bleed_ratio: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl PolledJobStatus {
+    pub fn has_echo_bleed(&self) -> bool {
+        self.echo_detected.unwrap_or(false)
+    }
+
+    pub fn sanitized_echo_bleed_ratio(&self) -> Option<f64> {
+        sanitize_echo_bleed_ratio(self.echo_bleed_ratio)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum PollJobOutcome {
     Found(PolledJobStatus),
     NotFound,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PolledSessionDetail {
     #[serde(default)]
     pub session_id: String,
@@ -232,13 +249,11 @@ pub struct PolledSessionDetail {
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
-    pub summary: Option<String>,
-    #[serde(default)]
     pub echo_detected: Option<bool>,
     #[serde(default)]
-    pub echo_bleed_detected: Option<bool>,
+    pub echo_segments_removed: Option<u32>,
     #[serde(default)]
-    pub echo_warning: Option<String>,
+    pub echo_bleed_ratio: Option<f64>,
     #[serde(default)]
     pub job: Option<PolledJobStatus>,
 }
@@ -246,19 +261,29 @@ pub struct PolledSessionDetail {
 impl PolledSessionDetail {
     pub fn has_echo_bleed(&self) -> bool {
         self.echo_detected.unwrap_or(false)
-            || self.echo_bleed_detected.unwrap_or(false)
             || self
                 .job
                 .as_ref()
-                .and_then(|j| j.echo_detected)
-                .unwrap_or(false)
+                .is_some_and(PolledJobStatus::has_echo_bleed)
     }
 
-    pub fn resolved_echo_warning(&self) -> Option<String> {
-        self.echo_warning
-            .clone()
-            .or_else(|| self.job.as_ref().and_then(|j| j.echo_warning.clone()))
-            .filter(|s| !s.trim().is_empty())
+    pub fn resolved_echo_segments_removed(&self) -> Option<u32> {
+        self.echo_segments_removed
+            .filter(|n| *n > 0)
+            .or_else(|| {
+                self.job
+                    .as_ref()
+                    .and_then(|j| j.echo_segments_removed)
+                    .filter(|n| *n > 0)
+            })
+    }
+
+    pub fn resolved_echo_bleed_ratio(&self) -> Option<f64> {
+        sanitize_echo_bleed_ratio(self.echo_bleed_ratio).or_else(|| {
+            self.job
+                .as_ref()
+                .and_then(PolledJobStatus::sanitized_echo_bleed_ratio)
+        })
     }
 }
 
@@ -931,7 +956,9 @@ impl Uploader {
                         summary_title: None,
                         summary_ready_notified: false,
                         echo_detected: false,
-                        echo_warning: None,
+                        echo_segments_removed: 0,
+                        echo_bleed_ratio: 0.0,
+                        echo_tip_notified: false,
                     };
                     if let Err(err) = recent_store.record_upload(record) {
                         eprintln!(
@@ -1083,7 +1110,9 @@ impl Uploader {
                         summary_title: None,
                         summary_ready_notified: false,
                         echo_detected: false,
-                        echo_warning: None,
+                        echo_segments_removed: 0,
+                        echo_bleed_ratio: 0.0,
+                        echo_tip_notified: false,
                     };
                     let _ = recent_store.record_upload(record);
                     report
@@ -3172,12 +3201,12 @@ mod tests {
                 } else if req_line.starts_with("GET /api/v1/jobs/job_01") {
                     (
                         "HTTP/1.1 200 OK",
-                        r#"{"job_id":"job_01","session_id":"sess_01","status":"done","stage":"done"}"#,
+                        r#"{"job_id":"job_01","session_id":"sess_01","status":"done","stage":"done","echo_detected":true,"echo_segments_removed":6,"echo_bleed_ratio":0.42}"#,
                     )
                 } else if req_line.starts_with("GET /api/v1/sessions/sess_01") {
                     (
                         "HTTP/1.1 200 OK",
-                        r#"{"session_id":"sess_01","title":"Weekly Architecture Sync","status":"done","echo_detected":true,"echo_warning":"speaker echo detected"}"#,
+                        r#"{"session_id":"sess_01","title":"Weekly Architecture Sync","status":"done","echo_detected":true,"echo_segments_removed":6,"echo_bleed_ratio":0.42}"#,
                     )
                 } else if req_line.starts_with("PATCH /api/v1/sessions/sess_01") {
                     *patched_body_bg.lock().unwrap() = String::from_utf8_lossy(&body).into_owned();
@@ -3224,15 +3253,19 @@ mod tests {
         assert_eq!(recent[0].session_id, "sess_01");
         assert_eq!(recent[0].job_id, "job_01");
 
-        let job = uploader.poll_job_status("job_01").unwrap();
-        assert!(matches!(job, PollJobOutcome::Found(ref j) if j.status == "done"));
+        let job = match uploader.poll_job_status("job_01").unwrap() {
+            PollJobOutcome::Found(j) => j,
+            PollJobOutcome::NotFound => panic!("expected PollJobOutcome::Found"),
+        };
+        assert_eq!(job.status, "done");
+        assert!(job.has_echo_bleed());
+        assert_eq!(job.echo_segments_removed, Some(6));
+        assert!((job.sanitized_echo_bleed_ratio().unwrap() - 0.42).abs() < 1e-6);
         let detail = uploader.fetch_session_detail("sess_01").unwrap();
         assert_eq!(detail.title.as_deref(), Some("Weekly Architecture Sync"));
         assert!(detail.has_echo_bleed());
-        assert_eq!(
-            detail.resolved_echo_warning().as_deref(),
-            Some("speaker echo detected")
-        );
+        assert_eq!(detail.resolved_echo_segments_removed(), Some(6));
+        assert!((detail.resolved_echo_bleed_ratio().unwrap() - 0.42).abs() < 1e-6);
 
         let tags = vec!["roadmap".to_owned(), "q1".to_owned()];
         uploader
@@ -3246,5 +3279,81 @@ mod tests {
         assert_eq!(patch_json["tags"], serde_json::json!(["roadmap", "q1"]));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn polled_job_and_session_parse_exact_server_echo_fields_and_omitzero_defaults() {
+        // Exact PR-16 GET /api/v1/jobs/{job_id} response when echo_detected is true.
+        let job_with_echo: PolledJobStatus = serde_json::from_str(
+            r#"{
+                "job_id": "job_echo_1",
+                "session_id": "sess_echo_1",
+                "asset_id": "asset_1",
+                "job_type": "transcribe_session",
+                "status": "done",
+                "stage": "done",
+                "attempts": 1,
+                "max_attempts": 10,
+                "echo_detected": true,
+                "echo_segments_removed": 6,
+                "echo_bleed_ratio": 0.42,
+                "created_at": "2026-12-20T10:00:00Z",
+                "updated_at": "2026-12-20T10:02:00Z"
+            }"#,
+        )
+        .unwrap();
+        assert!(job_with_echo.has_echo_bleed());
+        assert_eq!(job_with_echo.echo_segments_removed, Some(6));
+        assert!((job_with_echo.sanitized_echo_bleed_ratio().unwrap() - 0.42).abs() < 1e-6);
+
+        // Exact PR-16 GET /api/v1/jobs/{job_id} response with Go omitzero (no echo).
+        let job_clean: PolledJobStatus = serde_json::from_str(
+            r#"{
+                "job_id": "job_clean_1",
+                "session_id": "sess_clean_1",
+                "status": "done",
+                "stage": "done"
+            }"#,
+        )
+        .unwrap();
+        assert!(!job_clean.has_echo_bleed());
+        assert_eq!(job_clean.echo_segments_removed, None);
+        assert_eq!(job_clean.sanitized_echo_bleed_ratio(), None);
+
+        // Exact PR-16 GET /api/v1/sessions/{session_id} response with top-level echo fields
+        // and fallback to nested job object.
+        let detail_from_job: PolledSessionDetail = serde_json::from_str(
+            r#"{
+                "session_id": "sess_nested",
+                "title": "Nested Echo",
+                "status": "done",
+                "job": {
+                    "job_id": "job_nested",
+                    "session_id": "sess_nested",
+                    "status": "done",
+                    "stage": "done",
+                    "echo_detected": true,
+                    "echo_segments_removed": 4,
+                    "echo_bleed_ratio": 0.55
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(detail_from_job.has_echo_bleed());
+        assert_eq!(detail_from_job.resolved_echo_segments_removed(), Some(4));
+        assert!((detail_from_job.resolved_echo_bleed_ratio().unwrap() - 0.55).abs() < 1e-6);
+
+        // Out-of-range / non-positive bleed ratios are sanitized cleanly.
+        let job_clamped: PolledJobStatus = serde_json::from_str(
+            r#"{"job_id":"j2","status":"done","echo_detected":true,"echo_bleed_ratio":1.75}"#,
+        )
+        .unwrap();
+        assert_eq!(job_clamped.sanitized_echo_bleed_ratio(), Some(1.0));
+
+        let job_negative: PolledJobStatus = serde_json::from_str(
+            r#"{"job_id":"j3","status":"done","echo_detected":true,"echo_bleed_ratio":-0.25}"#,
+        )
+        .unwrap();
+        assert_eq!(job_negative.sanitized_echo_bleed_ratio(), None);
     }
 }
