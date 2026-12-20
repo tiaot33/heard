@@ -302,6 +302,11 @@ enum MixerControlMsg {
         cancel_flag: Option<Arc<AtomicBool>>,
         ack: SyncSender<Result<Option<u64>>>,
     },
+    UpdateSessionMetadata {
+        title_hint: Option<String>,
+        tags: Option<Vec<String>>,
+        ack: SyncSender<Result<bool>>,
+    },
 }
 
 pub struct AudioMixerHandle {
@@ -498,6 +503,24 @@ impl AudioMixerHandle {
         }
     }
 
+    pub fn update_session_metadata(
+        &self,
+        title_hint: Option<String>,
+        tags: Option<Vec<String>>,
+    ) -> Result<bool> {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.ctrl_tx
+            .send(MixerControlMsg::UpdateSessionMetadata {
+                title_hint,
+                tags,
+                ack: ack_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("mixer thread has exited"))?;
+        ack_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| anyhow::anyhow!("timed out updating active recording metadata"))?
+    }
+
     pub fn is_finished(&self) -> bool {
         self.join_handle
             .as_ref()
@@ -648,6 +671,18 @@ impl<'a> MixerState<'a> {
         if let Some(counter) = self.frames_written_live {
             counter.store(self.frames_written, Ordering::Relaxed);
         }
+    }
+
+    fn update_session_metadata(
+        &mut self,
+        title_hint: Option<String>,
+        tags: Option<Vec<String>>,
+    ) -> Result<bool> {
+        let MixerSink::Recording(RecordingSink::Chunked(ref mut writer)) = self.sink else {
+            return Ok(false);
+        };
+        writer.update_metadata(title_hint, tags)?;
+        Ok(true)
     }
 
     fn promote_to_recording(
@@ -1274,6 +1309,18 @@ fn run_mixer_loop_with_context(
                             }
                         }
                     }
+                    MixerControlMsg::UpdateSessionMetadata { .. } => {
+                        let Some(MixerControlMsg::UpdateSessionMetadata {
+                            title_hint,
+                            tags,
+                            ack,
+                        }) = pending_ctrl.pop_front()
+                        else {
+                            break;
+                        };
+                        handled_stream_ctrl = true;
+                        let _ = ack.send(state.update_session_metadata(title_hint, tags));
+                    }
                 }
             }
 
@@ -1357,6 +1404,13 @@ fn run_mixer_loop_with_context(
                         }
                         Some(MixerControlMsg::PromoteToRecording { ack, .. }) => {
                             let _ = ack.send(Ok(None));
+                        }
+                        Some(MixerControlMsg::UpdateSessionMetadata {
+                            title_hint,
+                            tags,
+                            ack,
+                        }) => {
+                            let _ = ack.send(state.update_session_metadata(title_hint, tags));
                         }
                         None => break,
                     }

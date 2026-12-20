@@ -5,12 +5,13 @@ use heard_desktop::model::{
     AppRuleMembership, ConnectionTestState, ConnectionTestTone, DEFAULT_END_GRACE_PLACEHOLDER,
     DEFAULT_WHITELIST_HOLD_PLACEHOLDER, OnboardingChecklistState, OutboxFlushTone,
     OutboxFlushTransition, OutboxFlushUiState, ProbeContext, QuickStartDraft, SaveDoneOutcome,
-    SaveRequest, SettingsDraft, SettingsFormState, StatusTone, TokenEditAction, TrayPresentation,
-    active_audio_app_rule_membership, app_rule_membership, auto_detect_card_presentation,
-    blocked_meeting_app_names, count_matching_installed_apps, draft_uses_discovered_loopback_token,
-    effective_server_url_for_ui, exclusion_added_feedback, filter_active_audio_apps,
-    filter_builtin_blacklist_entries, filter_builtin_meeting_apps, filter_installed_apps,
-    format_active_audio_row_title, localized_alert_display_for_status,
+    SaveRequest, SettingsDraft, SettingsFormState, StatusTone, SummaryReadyNotifierState,
+    TokenEditAction, TrayPresentation, active_audio_app_rule_membership, app_rule_membership,
+    auto_detect_card_presentation, blocked_meeting_app_names, count_matching_installed_apps,
+    draft_uses_discovered_loopback_token, effective_server_url_for_ui, exclusion_added_feedback,
+    filter_active_audio_apps, filter_builtin_blacklist_entries, filter_builtin_meeting_apps,
+    filter_installed_apps, format_active_audio_row_title, format_bytes_human,
+    latest_ready_summary_for_status, localized_alert_display_for_status,
     merge_config_apply_warnings, missing_mic_settings_pane, onboarding_auto_step_desc,
     primary_alert, resolve_clear_explicitly_probe_token, should_open_settings_on_launch,
     truncate_display_text, validated_web_console_url_for_settings,
@@ -18,16 +19,21 @@ use heard_desktop::model::{
 };
 use heard_desktop::platform::{
     InstalledApp, SystemSettingsPane, detect_system_locale, discover_installed_apps,
-    open_directory, open_http_url, open_system_settings, request_microphone_access,
+    open_directory, open_http_url, open_session_detail_url, open_system_settings,
+    request_microphone_access, show_native_notice_dialog,
 };
 use heard_desktop::tray::{TrayActions, mount_tray};
-use heard_recorder::cli::{DEFAULT_SERVER_URL, RecorderConfig, SettingsSaveDelta};
+use heard_recorder::cli::{
+    ControlRequest, DEFAULT_SERVER_URL, RecorderConfig, SettingsSaveDelta,
+    is_already_running_error, try_send_control_request,
+};
 use heard_recorder::current_rss_mb;
 use heard_recorder::meta::default_data_dir;
 use heard_recorder::runtime::{
     ActiveAudioAppSnapshot, CaptureAvailability, ConfigApplyWarning, ConfigApplyWarningKind,
     PlatformAlert, PlatformAlertKind, RecorderRuntime, RecorderRuntimeHandle, RetryCaptureOutcome,
-    RuntimeStartupArgs, RuntimeStatusSnapshot, install_termination_handler,
+    RuntimeStartupArgs, RuntimeStatusSnapshot, SessionMetadataUpdateTarget,
+    install_termination_handler,
 };
 use heard_recorder::uploader::{ServerConnectionReport, probe_server_connection};
 use nsh_base::{button, switch, theme};
@@ -832,6 +838,7 @@ enum ActiveWindowMode {
     Hidden,
     Settings,
     QuickStart,
+    QuickNote,
 }
 
 const DEFAULT_SETTINGS_SIZE: (f32, f32) = (820.0, 820.0);
@@ -1061,7 +1068,9 @@ impl SettingsPlacementMemory {
 pub fn HeardDesktopApp() -> impl IntoElement {
     let g = Arc::clone(globals());
     let initial_status = g.runtime.status_snapshot();
-    let initial_form = SettingsFormState::from_load_result(RecorderConfig::load(&g.data_dir));
+    let initial_config_revision = initial_status.config_revision;
+    let initial_form =
+        SettingsFormState::from_load_result(RecorderConfig::load_locked(&g.data_dir));
     let initial_prefs = DesktopPrefs::load_or_default(&g.data_dir);
     let language_pref_sig = signal(initial_prefs.language);
     let locale_sig = signal(initial_prefs.language.resolve(detect_system_locale()));
@@ -1102,6 +1111,8 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     let conn_test_sig = signal(ConnectionTestState::default());
     let flush_ui_sig = signal(OutboxFlushUiState::default());
     let quick_dialog_draft_sig = signal(QuickStartDraft::default());
+    let quick_note_draft_sig = signal(QuickStartDraft::default());
+    let quick_note_target_sid = signal(None::<String>);
     let settings_quick_draft_sig = signal(QuickStartDraft::default());
 
     let feedback_msg = signal(None::<String>);
@@ -1226,7 +1237,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             let currently_visible = window_mode.get_untracked() == ActiveWindowMode::Settings;
             let currently_dirty = form_sig.with_untracked(SettingsFormState::is_dirty);
             if force_reload || (!currently_visible && !currently_dirty) {
-                let res = RecorderConfig::load(&g_open.data_dir);
+                let res = RecorderConfig::load_locked(&g_open.data_dir);
                 form_sig.update(|f| f.reload_from_disk(res));
                 if force_reload {
                     carried_save_warnings.set(Vec::new());
@@ -1255,12 +1266,44 @@ pub fn HeardDesktopApp() -> impl IntoElement {
 
     let open_quick_start = move || {
         let current_mode = window_mode.get_untracked();
-        if current_mode != ActiveWindowMode::QuickStart {
+        if current_mode != ActiveWindowMode::QuickStart
+            && current_mode != ActiveWindowMode::QuickNote
+        {
             quick_start_returns_to_settings.set(current_mode == ActiveWindowMode::Settings);
         }
         window_mounted.set(true);
         window_mode.set(ActiveWindowMode::QuickStart);
         window_focus_tick.update(|n| *n = n.wrapping_add(1));
+    };
+    let open_quick_note = {
+        let host_note = g.host.clone();
+        move || {
+            let st = status_sig.get_untracked();
+            let locale = locale_sig.get_untracked();
+            let Some(ref recent) = st.recent_session else {
+                emit_feedback(
+                    &host_note,
+                    true,
+                    true,
+                    locale.t().feedback_quick_note_no_session,
+                );
+                return;
+            };
+            quick_note_target_sid.set(Some(recent.session_client_id.clone()));
+            quick_note_draft_sig.set(QuickStartDraft {
+                title_hint: recent.title_hint.clone().unwrap_or_default(),
+                tags_input: recent.tags.join(", "),
+            });
+            let current_mode = window_mode.get_untracked();
+            if current_mode != ActiveWindowMode::QuickStart
+                && current_mode != ActiveWindowMode::QuickNote
+            {
+                quick_start_returns_to_settings.set(current_mode == ActiveWindowMode::Settings);
+            }
+            window_mounted.set(true);
+            window_mode.set(ActiveWindowMode::QuickNote);
+            window_focus_tick.update(|n| *n = n.wrapping_add(1));
+        }
     };
     let leave_quick_start = move || {
         window_mode.set(if quick_start_returns_to_settings.get_untracked() {
@@ -1295,6 +1338,28 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             tel_win
                 .quick_start_open
                 .store(mode == ActiveWindowMode::QuickStart, Ordering::Release);
+            tel_win
+                .quick_note_open
+                .store(mode == ActiveWindowMode::QuickNote, Ordering::Release);
+        });
+        let tel_form = Arc::clone(&g.telemetry);
+        effect(move || {
+            let form = form_sig.get();
+            let snap = serde_json::json!({
+                "auto_detect": form.draft.auto_detect,
+                "retain_uploaded": form.draft.retain_uploaded,
+                "preroll_secs": form.draft.preroll_secs,
+                "end_grace_secs": form.draft.end_grace_secs,
+                "chunk_secs": form.draft.chunk_secs,
+                "capture_meeting_window_title": form.draft.capture_meeting_window_title,
+                "custom_blacklist": form.draft.custom_blacklist,
+                "meeting_whitelist": form.draft.meeting_whitelist,
+                "auth_token_input_empty": form.draft.auth_token_input.is_empty(),
+            });
+            *tel_form
+                .non_credential_form_snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(snap);
         });
     }
 
@@ -1469,22 +1534,132 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         }
     };
 
-    on_host_event("status_update", move |val| {
-        if let Ok(json_val) = serde_json::to_value(val)
-            && let Ok(snap) = serde_json::from_value::<RuntimeStatusSnapshot>(json_val)
-        {
-            status_sig.set(snap.clone());
-            reconcile_conn_test_context();
+    let trigger_retry_failed_outbox = {
+        let runtime_for_retry = g.runtime.clone();
+        let host_for_retry = g.host.clone();
+        move |from_tray: bool| {
+            let st = status_sig.get_untracked();
             let locale = locale_sig.get_untracked();
-            let mut transition = None;
-            flush_ui_sig.update(|f| {
-                transition = f.reconcile_status(&snap, locale);
-            });
-            if let Some(tr) = transition {
-                apply_flush_transition(tr);
+            if !st.server_configured {
+                if from_tray {
+                    emit_feedback_with_source(
+                        &host_for_retry,
+                        true,
+                        true,
+                        FeedbackSource::OutboxFlush,
+                        locale.t().outbox_no_server_hint,
+                    );
+                } else {
+                    set_feedback_with_source(
+                        true,
+                        FeedbackSource::OutboxFlush,
+                        Some(locale.t().outbox_no_server_hint.to_owned()),
+                    );
+                }
+                return;
             }
+            if st.outbox_failed == 0 {
+                let msg = locale.t().feedback_no_failed_uploads;
+                if from_tray {
+                    emit_feedback_with_source(
+                        &host_for_retry,
+                        false,
+                        true,
+                        FeedbackSource::OutboxFlush,
+                        msg,
+                    );
+                } else {
+                    set_feedback_with_source(
+                        false,
+                        FeedbackSource::OutboxFlush,
+                        Some(msg.to_owned()),
+                    );
+                }
+                return;
+            }
+            let mut started_id = None;
+            flush_ui_sig.update(|f| {
+                started_id = f.begin_request(from_tray);
+            });
+            set_feedback_tone(
+                FeedbackTone::Normal,
+                FeedbackSource::OutboxFlush,
+                Some(locale.t().feedback_retrying_failed_uploads.to_owned()),
+            );
+            let Some(ui_request_id) = started_id else {
+                return;
+            };
+            let runtime = runtime_for_retry.clone();
+            let host = host_for_retry.clone();
+            let _ = thread::spawn(move || match runtime.retry_failed_outbox() {
+                Ok(outcome) => {
+                    if let Some(trigger_seq) = outcome.trigger_seq {
+                        emit_outbox_flush_accepted(&host, ui_request_id, trigger_seq);
+                    } else {
+                        emit_outbox_flush_failed(
+                            &host,
+                            ui_request_id,
+                            locale.t().feedback_no_failed_uploads.to_owned(),
+                        );
+                    }
+                }
+                Err(err) => emit_outbox_flush_failed(&host, ui_request_id, format!("{err:#}")),
+            });
         }
-    });
+    };
+
+    {
+        let g_sync = Arc::clone(&g);
+        let last_config_rev: Rc<RefCell<u64>> = Rc::new(RefCell::new(initial_config_revision));
+        on_host_event("status_update", move |val| {
+            if let Ok(json_val) = serde_json::to_value(val)
+                && let Ok(snap) = serde_json::from_value::<RuntimeStatusSnapshot>(json_val)
+            {
+                status_sig.set(snap.clone());
+                reconcile_conn_test_context();
+
+                let mut prev_rev = last_config_rev.borrow_mut();
+                if snap.config_revision != *prev_rev {
+                    *prev_rev = snap.config_revision;
+                    if window_mode.get_untracked() == ActiveWindowMode::Settings
+                        && !form_sig.get_untracked().is_save_in_flight()
+                    {
+                        let res = RecorderConfig::load_locked(&g_sync.data_dir);
+                        let mut refreshed = false;
+                        form_sig.update(|f| {
+                            refreshed = f.merge_external_non_credential_reload(res);
+                        });
+                        if refreshed
+                            && feedback_tone.get_untracked() == FeedbackTone::Normal
+                            && feedback_source.get_untracked() != FeedbackSource::OutboxFlush
+                        {
+                            set_feedback(
+                                false,
+                                false,
+                                Some(
+                                    locale_sig
+                                        .get_untracked()
+                                        .t()
+                                        .feedback_external_config_refreshed
+                                        .to_owned(),
+                                ),
+                            );
+                        }
+                    }
+                }
+                drop(prev_rev);
+
+                let locale = locale_sig.get_untracked();
+                let mut transition = None;
+                flush_ui_sig.update(|f| {
+                    transition = f.reconcile_status(&snap, locale);
+                });
+                if let Some(tr) = transition {
+                    apply_flush_transition(tr);
+                }
+            }
+        });
+    }
 
     on_host_event("outbox_flush_result", move |val| {
         if let Ok(json_val) = serde_json::to_value(val)
@@ -1586,6 +1761,34 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         });
     }
 
+    let summary_notifier: Rc<RefCell<SummaryReadyNotifierState>> =
+        Rc::new(RefCell::new(SummaryReadyNotifierState::default()));
+    {
+        let summary_notifier_effect = Rc::clone(&summary_notifier);
+        let runtime_summary = g.runtime.clone();
+        #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
+        let tel_summary = Arc::clone(&g.telemetry);
+        effect(move || {
+            let status = status_sig.get();
+            if let Some(ev) = summary_notifier_effect.borrow_mut().observe(&status) {
+                let locale = locale_sig.get_untracked();
+                drop(show_notification(Notification::new(
+                    "heard-summary-ready",
+                    locale.t().notification_summary_ready_title,
+                    locale.fmt_notification_summary_ready_body(&ev.title),
+                )));
+                #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
+                {
+                    *tel_summary
+                        .last_summary_notified_session
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(ev.session_id.clone());
+                }
+                runtime_summary.mark_summary_notified(ev.session_id);
+            }
+        });
+    }
+
     on_host_event("ui_feedback", move |val| {
         if let Ok(json_val) = serde_json::to_value(val) {
             let tone = FeedbackTone::from_json(&json_val);
@@ -1644,7 +1847,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 .cloned()
                 .and_then(|w| serde_json::from_value(w).ok())
                 .unwrap_or_default();
-            let res = RecorderConfig::load(&g_sd.data_dir);
+            let res = RecorderConfig::load_locked(&g_sd.data_dir);
             let mut outcome = SaveDoneOutcome::Ignored;
             form_sig.update(|f| {
                 outcome = f.apply_save_done(seq, res);
@@ -1824,8 +2027,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
 
     {
         let g_cmd = Arc::clone(&g);
-        #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
         let open_for_cmd = open_or_focus_settings.clone();
+        #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
+        let open_note_for_cmd = open_quick_note.clone();
         on_host_event("desktop_cmd", move |val| {
             if let Some(cmd) = val.as_str() {
                 match cmd {
@@ -1834,6 +2038,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     }
                     "final_quit" => {
                         nsh_quit();
+                    }
+                    "focus_settings" => {
+                        open_for_cmd(false);
                     }
                     #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
                     "open_settings" => {
@@ -1850,8 +2057,15 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         open_quick_start();
                     }
                     #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
+                    "open_quick_note" => {
+                        open_note_for_cmd();
+                    }
+                    #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
                     "close_quick_start" => {
-                        if window_mode.get_untracked() == ActiveWindowMode::QuickStart {
+                        if matches!(
+                            window_mode.get_untracked(),
+                            ActiveWindowMode::QuickStart | ActiveWindowMode::QuickNote
+                        ) {
                             window_mode.set(ActiveWindowMode::Hidden);
                         }
                     }
@@ -1869,6 +2083,8 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         let g_rec = Arc::clone(&g);
         let g_ad = Arc::clone(&g);
         let trigger_flush_tray = trigger_outbox_flush.clone();
+        let trigger_retry_failed_tray = trigger_retry_failed_outbox.clone();
+        let open_note_tray = open_quick_note.clone();
         let g_retry_tray = Arc::clone(&g);
         let g_quit = Arc::clone(&g);
         let open_set = open_or_focus_settings.clone();
@@ -1941,6 +2157,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 on_open_quick_start: Box::new(move || {
                     open_quick_start();
                 }),
+                on_open_quick_note: Box::new(move || {
+                    open_note_tray();
+                }),
                 on_toggle_auto_detect: Box::new(move |next| {
                     spawn_set_auto_detect(
                         g_ad.runtime.clone(),
@@ -1952,6 +2171,29 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                 }),
                 on_flush_outbox: Box::new(move || {
                     trigger_flush_tray(true);
+                }),
+                on_retry_failed_outbox: Box::new(move || {
+                    trigger_retry_failed_tray(true);
+                }),
+                on_open_latest_summary: Box::new({
+                    let host_sum = g.host.clone();
+                    move |server_url, session_id| {
+                        let locale = locale_sig.get_untracked();
+                        match open_session_detail_url(&server_url, &session_id) {
+                            Ok(()) => emit_feedback(
+                                &host_sum,
+                                false,
+                                true,
+                                locale.t().feedback_opened_session_summary,
+                            ),
+                            Err(err) => emit_feedback(
+                                &host_sum,
+                                true,
+                                true,
+                                locale.fmt_open_web_console_failed(&err),
+                            ),
+                        }
+                    }
                 }),
                 on_open_web_console: Box::new({
                     let host_web = g.host.clone();
@@ -2027,12 +2269,14 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     let scan_apps_win = trigger_installed_apps_scan.clone();
     let apply_lang_win = apply_language_pref.clone();
     let trigger_flush_win = trigger_outbox_flush.clone();
+    let trigger_retry_failed_win = trigger_retry_failed_outbox.clone();
     let heard_window: Window = app_window()
         .id("settings")
         .title(move || {
             let t = locale_sig.get().t();
             match window_mode.get() {
                 ActiveWindowMode::QuickStart => t.window_title_quick_start.to_owned(),
+                ActiveWindowMode::QuickNote => t.window_title_quick_note.to_owned(),
                 ActiveWindowMode::Settings | ActiveWindowMode::Hidden => {
                     t.window_title_settings.to_owned()
                 }
@@ -2045,7 +2289,10 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         .attributes(hide_on_close_attrs())
         .open(window_mounted)
         .on_close_press(move |_| {
-            if window_mode.get_untracked() == ActiveWindowMode::QuickStart {
+            if matches!(
+                window_mode.get_untracked(),
+                ActiveWindowMode::QuickStart | ActiveWindowMode::QuickNote
+            ) {
                 leave_quick_start();
             } else {
                 window_mode.set(ActiveWindowMode::Hidden);
@@ -2106,7 +2353,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             }
                         }
                     }
-                    ActiveWindowMode::QuickStart => {
+                    ActiveWindowMode::QuickStart | ActiveWindowMode::QuickNote => {
                         let current_state = nsh_core::element::untracked(|| win.state());
                         if let Some(cmd) = settings_placement
                             .borrow_mut()
@@ -2120,12 +2367,14 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             });
 
             let g_qs = Arc::clone(&g_win);
+            let g_qn = Arc::clone(&g_win);
             let g_settings = Arc::clone(&g_win);
             let alert_notifier_settings = Rc::clone(&alert_notifier_win);
             let open_reload_settings = open_reload_btn.clone();
             let scan_apps_settings = scan_apps_win.clone();
             let apply_lang_settings = apply_lang_win.clone();
             let trigger_flush_settings_outer = trigger_flush_win.clone();
+            let trigger_retry_failed_settings_outer = trigger_retry_failed_win.clone();
 
             view()
                 .flex_1()
@@ -2298,12 +2547,171 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                     },
                 ))
                 .child(when(
-                    move || window_mode.get() != ActiveWindowMode::QuickStart,
+                    move || window_mode.get() == ActiveWindowMode::QuickNote,
+                    move || {
+                        let g_note = Arc::clone(&g_qn);
+                        view()
+                            .flex_1()
+                            .p(px(24.0))
+                            .gap(px(12.0))
+                            .bg(move || theme().background)
+                            .child(
+                                text(move || {
+                                    let t = locale_sig.get().t();
+                                    let is_rec = status_sig
+                                        .get()
+                                        .recent_session
+                                        .as_ref()
+                                        .is_some_and(|r| r.is_recording);
+                                    if is_rec {
+                                        t.quick_note_heading_current
+                                    } else {
+                                        t.quick_note_heading_recent
+                                    }
+                                })
+                                .text_size(px(16.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().foreground),
+                            )
+                            .child(
+                                text(move || {
+                                    let t = locale_sig.get().t();
+                                    let is_remote = status_sig
+                                        .get()
+                                        .recent_session
+                                        .as_ref()
+                                        .is_some_and(|r| r.server_session_id.is_some());
+                                    if is_remote {
+                                        t.quick_note_desc_remote
+                                    } else {
+                                        t.quick_note_desc_local
+                                    }
+                                })
+                                .text_size(px(12.0))
+                                .text_color(move || theme().muted_foreground),
+                            )
+                            .child(
+                                view()
+                                    .gap(px(4.0))
+                                    .child(
+                                        text(move || locale_sig.get().t().meeting_title_optional)
+                                            .text_size(px(12.0))
+                                            .text_color(move || theme().foreground),
+                                    )
+                                    .child(styled_input(
+                                        move || quick_note_draft_sig.get().title_hint,
+                                        move |next| {
+                                            quick_note_draft_sig
+                                                .update(|d| d.title_hint = next.to_owned());
+                                        },
+                                        move || locale_sig.get().t().meeting_title_placeholder,
+                                        false,
+                                    )),
+                            )
+                            .child(
+                                view()
+                                    .gap(px(4.0))
+                                    .child(
+                                        text(move || locale_sig.get().t().tags_optional)
+                                            .text_size(px(12.0))
+                                            .text_color(move || theme().foreground),
+                                    )
+                                    .child(styled_input(
+                                        move || quick_note_draft_sig.get().tags_input,
+                                        move |next| {
+                                            quick_note_draft_sig
+                                                .update(|d| d.tags_input = next.to_owned());
+                                        },
+                                        move || locale_sig.get().t().tags_placeholder,
+                                        false,
+                                    )),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .justify_end()
+                                    .gap(px(8.0))
+                                    .pt(px(8.0))
+                                    .child(secondary_button(
+                                        move || locale_sig.get().t().cancel,
+                                        move || {
+                                            leave_quick_start();
+                                        },
+                                    ))
+                                    .child(
+                                        button()
+                                            .on_press(move || {
+                                                let locale = locale_sig.get_untracked();
+                                                let (title_hint, tags) =
+                                                    quick_note_draft_sig.get().into_start_args();
+                                                let target_sid =
+                                                    quick_note_target_sid.get_untracked();
+                                                leave_quick_start();
+                                                let runtime = g_note.runtime.clone();
+                                                let host = g_note.host.clone();
+                                                let _ = thread::spawn(move || {
+                                                    match runtime.update_session_metadata(
+                                                        target_sid,
+                                                        title_hint,
+                                                        Some(tags),
+                                                    ) {
+                                                        Ok(outcome) => {
+                                                            let msg = if outcome.target
+                                                                == SessionMetadataUpdateTarget::RemoteServer
+                                                            {
+                                                                locale
+                                                                    .t()
+                                                                    .feedback_quick_note_saved_remote
+                                                            } else {
+                                                                locale
+                                                                    .t()
+                                                                    .feedback_quick_note_saved_local
+                                                            };
+                                                            emit_feedback(&host, false, true, msg);
+                                                        }
+                                                        Err(err) => {
+                                                            emit_feedback(
+                                                                &host,
+                                                                true,
+                                                                true,
+                                                                locale.fmt_quick_note_failed(
+                                                                    &format!("{err:#}"),
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                });
+                                            })
+                                            .px(px(14.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(move || theme().primary)
+                                            .child(
+                                                text(move || {
+                                                    locale_sig.get().t().quick_note_save_btn
+                                                })
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || theme().primary_foreground),
+                                            ),
+                                    ),
+                            )
+                    },
+                ))
+                .child(when(
+                    move || {
+                        !matches!(
+                            window_mode.get(),
+                            ActiveWindowMode::QuickStart | ActiveWindowMode::QuickNote
+                        )
+                    },
                     move || {
                         let g_save = Arc::clone(&g_settings);
                         let g_test_btn = Arc::clone(&g_settings);
                         let g_rec_btn = Arc::clone(&g_settings);
                         let trigger_flush_settings = trigger_flush_settings_outer.clone();
+                        let trigger_retry_failed_settings =
+                            trigger_retry_failed_settings_outer.clone();
                         let g_tcc_btn = Arc::clone(&g_settings);
                         let g_dismiss = Arc::clone(&g_settings);
                         let alert_notifier_dismiss = Rc::clone(&alert_notifier_settings);
@@ -2945,6 +3353,50 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         }
                                     }),
                                 )
+                                .child(
+                                    view()
+                                        .pt(px(6.0))
+                                        .gap(px(4.0))
+                                        .child(
+                                            switch()
+                                                .checked(move || {
+                                                    form_sig
+                                                        .get()
+                                                        .draft
+                                                        .capture_meeting_window_title
+                                                })
+                                                .on_change(move |&v: &bool| {
+                                                    form_sig.update(|f| {
+                                                        f.edit_capture_meeting_window_title(v)
+                                                    });
+                                                })
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .track_class(
+                                                    "w-9 rounded-full bg-muted p-0.5 checked:bg-primary",
+                                                )
+                                                .thumb_class(
+                                                    "size-4 rounded-full bg-background checked:translate-x-4",
+                                                )
+                                                .child(
+                                                    text(move || {
+                                                        locale_sig
+                                                            .get()
+                                                            .t()
+                                                            .capture_meeting_window_title_label
+                                                    })
+                                                    .text_size(px(12.0))
+                                                    .text_color(move || theme().foreground),
+                                                ),
+                                        )
+                                        .child(hint_text(move || {
+                                            locale_sig
+                                                .get()
+                                                .t()
+                                                .capture_meeting_window_title_hint
+                                        })),
+                                )
                                 .child(when(
                                     move || {
                                         auto_detect_card_presentation(
@@ -3463,11 +3915,162 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                 status_sig.get().background_sealing_count.to_string()
                                             },
                                         ))
+                                        .child(when(
+                                            move || status_sig.get().active_upload.is_some(),
+                                            move || {
+                                                kv_row(
+                                                    move || locale_sig.get().t().kv_active_upload,
+                                                    move || {
+                                                        status_sig
+                                                            .get()
+                                                            .active_upload
+                                                            .map(|u| {
+                                                                format!(
+                                                                    "{} · {}% ({} / {})",
+                                                                    u.file_name,
+                                                                    u.percent,
+                                                                    format_bytes_human(u.bytes_sent),
+                                                                    format_bytes_human(u.total_bytes),
+                                                                )
+                                                            })
+                                                            .unwrap_or_else(|| "—".to_owned())
+                                                    },
+                                                )
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || status_sig.get().outbox_last_error.is_some(),
+                                            move || {
+                                                kv_row(
+                                                    move || {
+                                                        locale_sig.get().t().kv_outbox_last_error
+                                                    },
+                                                    move || {
+                                                        status_sig
+                                                            .get()
+                                                            .outbox_last_error
+                                                            .unwrap_or_else(|| "—".to_owned())
+                                                    },
+                                                )
+                                            },
+                                        ))
+                                        .child(when(
+                                            move || !status_sig.get().recent_uploads.is_empty(),
+                                            move || {
+                                                kv_row(
+                                                    move || locale_sig.get().t().kv_latest_upload,
+                                                    move || {
+                                                        let locale = locale_sig.get();
+                                                        status_sig
+                                                            .get()
+                                                            .recent_uploads
+                                                            .first()
+                                                            .map(|r| {
+                                                                let title = r
+                                                                    .summary_title
+                                                                    .as_deref()
+                                                                    .or(r.title_hint.as_deref())
+                                                                    .filter(|s| !s.trim().is_empty())
+                                                                    .unwrap_or(&r.source_app);
+                                                                locale.fmt_latest_upload_summary(
+                                                                    title,
+                                                                    &r.job_status,
+                                                                    r.failed_stage.as_deref(),
+                                                                )
+                                                            })
+                                                            .unwrap_or_else(|| "—".to_owned())
+                                                    },
+                                                )
+                                            },
+                                        ))
                                         .child(
                                             view()
                                                 .flex_row()
                                                 .justify_end()
+                                                .gap(px(6.0))
                                                 .pt(px(4.0))
+                                                .child(when(
+                                                    move || {
+                                                        latest_ready_summary_for_status(
+                                                            &status_sig.get(),
+                                                        )
+                                                        .is_some()
+                                                    },
+                                                    move || {
+                                                        secondary_button(
+                                                            move || {
+                                                                locale_sig
+                                                                    .get()
+                                                                    .t()
+                                                                    .open_latest_summary
+                                                            },
+                                                            move || {
+                                                                let locale =
+                                                                    locale_sig.get_untracked();
+                                                                if let Some(ready) =
+                                                                    latest_ready_summary_for_status(
+                                                                        &status_sig.get_untracked(),
+                                                                    )
+                                                                {
+                                                                    match open_session_detail_url(
+                                                                        &ready.server_url,
+                                                                        &ready.session_id,
+                                                                    ) {
+                                                                        Ok(()) => set_feedback(
+                                                                            false,
+                                                                            false,
+                                                                            Some(
+                                                                                locale
+                                                                                    .t()
+                                                                                    .feedback_opened_session_summary
+                                                                                    .to_owned(),
+                                                                            ),
+                                                                        ),
+                                                                        Err(err) => set_feedback(
+                                                                            true,
+                                                                            false,
+                                                                            Some(
+                                                                                locale
+                                                                                    .fmt_open_web_console_failed(
+                                                                                        &err,
+                                                                                    ),
+                                                                            ),
+                                                                        ),
+                                                                    }
+                                                                }
+                                                            },
+                                                        )
+                                                    },
+                                                ))
+                                                .child(when(
+                                                    move || status_sig.get().outbox_failed > 0,
+                                                    move || {
+                                                        let retry_failed_btn =
+                                                            trigger_retry_failed_settings.clone();
+                                                        secondary_button(
+                                                            move || {
+                                                                locale_sig
+                                                                    .get()
+                                                                    .t()
+                                                                    .retry_failed_uploads
+                                                            },
+                                                            move || {
+                                                                retry_failed_btn(false);
+                                                            },
+                                                        )
+                                                        .opacity(move || {
+                                                            let st = status_sig.get();
+                                                            if st.server_configured
+                                                                && st.outbox_failed > 0
+                                                                && !st.outbox_flushing
+                                                            {
+                                                                1.0_f32
+                                                            } else {
+                                                                0.45_f32
+                                                            }
+                                                        })
+                                                    },
+                                                ))
                                                 .child(
                                                     secondary_button(
                                                         move || {
@@ -5876,11 +6479,20 @@ fn main() -> std::process::ExitCode {
         }
     }
 
+    let host = HostChannel::new();
+    let host_for_focus = host.clone();
+
     let mut startup = RuntimeStartupArgs::new(data_dir.clone());
     startup.server_url = parse_arg(&args, "--server-url");
     startup.auth_token = parse_arg(&args, "--auth-token");
     startup.install_signal_handler = false;
     startup.external_stop_flag = Some(Arc::clone(&early_stop));
+    startup.focus_window_callback = Some(Arc::new(move || {
+        let _ = host_for_focus.send(
+            "desktop_cmd",
+            JsonValue::String("focus_settings".to_owned()),
+        );
+    }));
 
     let runtime = match RecorderRuntime::spawn(startup) {
         Ok(rt) => rt,
@@ -5888,12 +6500,36 @@ fn main() -> std::process::ExitCode {
             if early_stop.load(Ordering::Acquire) {
                 return std::process::ExitCode::SUCCESS;
             }
+            if is_already_running_error(&err) {
+                match try_send_control_request(&data_dir, &ControlRequest::FocusSettings) {
+                    Ok(Some(resp)) if resp.ok => {
+                        eprintln!(
+                            "heard-desktop: focused already-running instance for {}",
+                            data_dir.display()
+                        );
+                        return std::process::ExitCode::SUCCESS;
+                    }
+                    _ => {
+                        let prefs = DesktopPrefs::load_or_default(&data_dir);
+                        let locale = prefs.language.resolve(detect_system_locale());
+                        let t = locale.t();
+                        eprintln!(
+                            "heard-desktop: {}: {}",
+                            t.duplicate_launch_title, t.duplicate_launch_headless_message
+                        );
+                        show_native_notice_dialog(
+                            t.duplicate_launch_title,
+                            t.duplicate_launch_headless_message,
+                        );
+                        return std::process::ExitCode::FAILURE;
+                    }
+                }
+            }
             eprintln!("heard-desktop: failed to start RecorderRuntime: {err:#}");
             return std::process::ExitCode::FAILURE;
         }
     };
 
-    let host = HostChannel::new();
     let host_for_updates = host.clone();
     runtime.subscribe_status(Arc::new(move |snap| {
         if let Ok(json_val) = serde_json::to_value(snap)

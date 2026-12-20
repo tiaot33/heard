@@ -57,6 +57,10 @@ pub struct IngestMeta {
     pub title_hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
 }
 
 pub struct SealedSessionMetaParams {
@@ -114,6 +118,8 @@ impl IngestMeta {
             sha256: params.sha256,
             title_hint,
             tags,
+            external_source: None,
+            external_id: None,
         };
         meta.validate()?;
         Ok(meta)
@@ -153,10 +159,16 @@ impl IngestMeta {
         {
             bail!("title_hint must be omitted instead of empty");
         }
-        if let Some(ref tags) = self.tags
-            && tags.is_empty()
+        if let Some(ref ext_id) = self.external_id
+            && !ext_id.is_empty()
         {
-            bail!("tags must be omitted instead of empty");
+            let has_non_blank_source = self
+                .external_source
+                .as_deref()
+                .is_some_and(|src| !src.trim().is_empty());
+            if !has_non_blank_source {
+                bail!("external_source must be non-empty when external_id is present");
+            }
         }
 
         let start = parse_strict_rfc3339(&self.started_at)
@@ -445,6 +457,181 @@ pub fn default_data_dir() -> PathBuf {
     }
 }
 
+#[cfg(windows)]
+mod windows_acl {
+    use anyhow::{Context, Result, bail};
+    use std::ffi::{OsStr, c_void};
+    use std::fs::File;
+    use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use std::path::Path;
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_INSUFFICIENT_BUFFER, GENERIC_WRITE, HANDLE, HLOCAL,
+        INVALID_HANDLE_VALUE, LocalFree,
+    };
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{
+        GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER, TokenUser,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_core::{PCWSTR, PWSTR};
+
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.0` is an owned Win32 kernel handle.
+                let _ = unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    struct OwnedLocalMem(*mut c_void);
+    impl Drop for OwnedLocalMem {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by a Win32 API requiring `LocalFree`.
+                let _ = unsafe { LocalFree(Some(HLOCAL(self.0))) };
+            }
+        }
+    }
+
+    fn wide_nul(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn current_user_sid_string() -> Result<String> {
+        let mut raw_token = HANDLE::default();
+        // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle and
+        // `OpenProcessToken` opens a read-only `TOKEN_QUERY` handle into `raw_token`.
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) }
+            .context("OpenProcessToken(TOKEN_QUERY) failed")?;
+        if raw_token.is_invalid() || raw_token == INVALID_HANDLE_VALUE {
+            bail!("OpenProcessToken returned invalid handle");
+        }
+        let token = OwnedHandle(raw_token);
+
+        let mut needed = 0u32;
+        // SAFETY: First call queries required buffer size for `TokenUser`.
+        let first = unsafe { GetTokenInformation(token.0, TokenUser, None, 0, &mut needed) };
+        if let Err(err) = first
+            && err.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult()
+        {
+            return Err(err).context("GetTokenInformation(TokenUser) size query failed");
+        }
+        if needed < size_of::<TOKEN_USER>() as u32 {
+            bail!("GetTokenInformation(TokenUser) returned invalid length {needed}");
+        }
+        let mut buf = vec![0u8; needed as usize];
+        // SAFETY: `buf` has `needed` writable bytes for `TOKEN_USER` + backing SID bytes.
+        unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenUser,
+                Some(buf.as_mut_ptr().cast()),
+                needed,
+                &mut needed,
+            )
+        }
+        .context("GetTokenInformation(TokenUser) failed")?;
+
+        // SAFETY: `buf` was populated by `GetTokenInformation(TokenUser)` and is at least
+        // `size_of::<TOKEN_USER>()` bytes long.
+        let sid: PSID = unsafe { (*(buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+        let mut raw_str = PWSTR::null();
+        // SAFETY: `sid` is a valid SID backed by `buf`; `ConvertSidToStringSidW` allocates a
+        // UTF-16 string with `LocalAlloc` freed by `OwnedLocalMem`.
+        unsafe { ConvertSidToStringSidW(sid, &mut raw_str) }
+            .context("ConvertSidToStringSidW failed")?;
+        let _guard = OwnedLocalMem(raw_str.0.cast());
+        // SAFETY: `raw_str` is a valid NUL-terminated UTF-16 string from `ConvertSidToStringSidW`.
+        let sid_str = unsafe { raw_str.to_string() }.context("failed to decode user SID string")?;
+        if sid_str.trim().is_empty() {
+            bail!("current Windows user SID is empty");
+        }
+        Ok(sid_str)
+    }
+
+    pub fn create_owner_only_temp_file(path: &Path) -> Result<File> {
+        let user_sid = current_user_sid_string()?;
+        // Protected DACL (P blocks inherited ACEs) granting FILE_ALL_ACCESS (FA)
+        // exclusively to the current user SID (matching server auth_token_windows.go).
+        let sddl = format!("D:P(A;;FA;;;{user_sid})");
+        let sddl_wide = wide_nul(OsStr::new(&sddl));
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `sddl_wide` is NUL-terminated UTF-16 SDDL; returned descriptor is `LocalAlloc`'d.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl_wide.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+        }
+        .context("ConvertStringSecurityDescriptorToSecurityDescriptorW failed for owner-only file DACL")?;
+        let _sd_guard = OwnedLocalMem(sd.0);
+
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        let path_wide = wide_nul(path.as_os_str());
+        // SAFETY: `path_wide` is NUL-terminated UTF-16 and `sa` points to the live `sd` guard.
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(path_wide.as_ptr()),
+                GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                Some(&sa),
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }
+        .with_context(|| format!("failed to create owner-only temp file {}", path.display()))?;
+        // SAFETY: `handle` is a newly created valid Win32 file handle owned exclusively here.
+        Ok(unsafe { File::from_raw_handle(handle.0) })
+    }
+}
+
+/// Reads a file with bounded retries on Windows when concurrent `MoveFileExW` atomic renames
+/// briefly trigger `ERROR_SHARING_VIOLATION` (32) / `ERROR_ACCESS_DENIED` (5).
+pub fn read_file_retry_windows(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        const MAX_ATTEMPTS: usize = 12;
+        for attempt in 0..MAX_ATTEMPTS {
+            match fs::read(path) {
+                Ok(bytes) => return Ok(bytes),
+                Err(err)
+                    if attempt + 1 < MAX_ATTEMPTS
+                        && matches!(
+                            err.raw_os_error(),
+                            Some(5 | 32 | 33) // ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION
+                        ) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10 * (attempt as u64 + 1)));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        fs::read(path)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::read(path)
+    }
+}
+
 pub fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<()> {
     write_atomic_file_with_mode(path, bytes, None)
 }
@@ -467,31 +654,45 @@ pub fn write_atomic_file_with_mode(path: &Path, bytes: &[u8], unix_mode: Option<
     let tmp_path = parent.join(format!(".tmp-{file_name}-{}-{seq}", std::process::id()));
 
     let write_res = (|| -> Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        if let Some(mode) = unix_mode {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(mode);
-        }
-        #[cfg(not(unix))]
-        let _ = unix_mode;
+        #[cfg(windows)]
+        let mut f = if unix_mode.is_some() {
+            windows_acl::create_owner_only_temp_file(&tmp_path)?
+        } else {
+            OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_path)
+                .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?
+        };
+        #[cfg(not(windows))]
+        let mut f = {
+            let mut opts = OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            if let Some(mode) = unix_mode {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(mode);
+            }
+            #[cfg(not(unix))]
+            let _ = unix_mode;
 
-        let mut f = opts
-            .open(&tmp_path)
-            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
-        #[cfg(unix)]
-        if let Some(mode) = unix_mode {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(fs::Permissions::from_mode(mode))
-                .with_context(|| {
-                    format!(
-                        "failed to set mode {:o} on temp file {}",
-                        mode,
-                        tmp_path.display()
-                    )
-                })?;
-        }
+            let f = opts
+                .open(&tmp_path)
+                .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
+            #[cfg(unix)]
+            if let Some(mode) = unix_mode {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(fs::Permissions::from_mode(mode))
+                    .with_context(|| {
+                        format!(
+                            "failed to set mode {:o} on temp file {}",
+                            mode,
+                            tmp_path.display()
+                        )
+                    })?;
+            }
+            f
+        };
         f.write_all(bytes)
             .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
         f.sync_all()
@@ -504,7 +705,38 @@ pub fn write_atomic_file_with_mode(path: &Path, bytes: &[u8], unix_mode: Option<
         return Err(err);
     }
 
-    if let Err(err) = fs::rename(&tmp_path, path) {
+    #[cfg(windows)]
+    let rename_res = {
+        const MAX_RENAME_ATTEMPTS: usize = 12;
+        let mut last_err = None;
+        for attempt in 0..MAX_RENAME_ATTEMPTS {
+            match fs::rename(&tmp_path, path) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err)
+                    if attempt + 1 < MAX_RENAME_ATTEMPTS
+                        && matches!(err.raw_os_error(), Some(5 | 32 | 33)) =>
+                {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(10 * (attempt as u64 + 1)));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    break;
+                }
+            }
+        }
+        match last_err {
+            None => Ok(()),
+            Some(err) => Err(err),
+        }
+    };
+    #[cfg(not(windows))]
+    let rename_res = fs::rename(&tmp_path, path);
+
+    if let Err(err) = rename_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err).with_context(|| {
             format!(
@@ -731,5 +963,58 @@ mod tests {
             resolve_windows_data_dir(None, None, None, tmp),
             tmp.join("heard-recorder")
         );
+    }
+
+    #[test]
+    fn ingest_meta_supports_external_source_id_and_empty_tags_matching_json_schema() {
+        let valid_json = serde_json::json!({
+            "schema_version": "1.0",
+            "source_type": "offline_bean",
+            "channel_layout": "mono_mixed",
+            "started_at": "2026-12-12T10:00:00Z",
+            "sha256": valid_sha(),
+            "tags": [],
+            "external_source": "plaud",
+            "external_id": "plaud-rec-123"
+        });
+        let bytes = serde_json::to_vec(&valid_json).unwrap();
+        let parsed = IngestMeta::from_json_strict(&bytes).unwrap();
+        assert_eq!(parsed.tags, Some(Vec::new()));
+        assert_eq!(parsed.external_source.as_deref(), Some("plaud"));
+        assert_eq!(parsed.external_id.as_deref(), Some("plaud-rec-123"));
+
+        // external_id without external_source must fail (matches schema if/then)
+        let missing_source = serde_json::json!({
+            "schema_version": "1.0",
+            "source_type": "offline_bean",
+            "channel_layout": "mono_mixed",
+            "started_at": "2026-12-12T10:00:00Z",
+            "sha256": valid_sha(),
+            "external_id": "plaud-rec-123"
+        });
+        assert!(IngestMeta::from_json_strict(&serde_json::to_vec(&missing_source).unwrap()).is_err());
+
+        // external_id with whitespace-only external_source must fail (matches pattern \S)
+        let blank_source = serde_json::json!({
+            "schema_version": "1.0",
+            "source_type": "offline_bean",
+            "channel_layout": "mono_mixed",
+            "started_at": "2026-12-12T10:00:00Z",
+            "sha256": valid_sha(),
+            "external_source": "   ",
+            "external_id": "plaud-rec-123"
+        });
+        assert!(IngestMeta::from_json_strict(&serde_json::to_vec(&blank_source).unwrap()).is_err());
+
+        // external_source alone without external_id is valid
+        let source_only = serde_json::json!({
+            "schema_version": "1.0",
+            "source_type": "offline_bean",
+            "channel_layout": "mono_mixed",
+            "started_at": "2026-12-12T10:00:00Z",
+            "sha256": valid_sha(),
+            "external_source": "anker_work"
+        });
+        assert!(IngestMeta::from_json_strict(&serde_json::to_vec(&source_only).unwrap()).is_ok());
     }
 }

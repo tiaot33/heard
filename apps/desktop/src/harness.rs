@@ -18,9 +18,12 @@ const HARNESS_IO_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct HarnessTelemetry {
     pub window_open: AtomicBool,
     pub quick_start_open: AtomicBool,
+    pub quick_note_open: AtomicBool,
     pub open_started_at: Mutex<Option<Instant>>,
     pub last_open_latency_ms: Mutex<Option<f64>>,
     pub ready_count: AtomicU64,
+    pub last_summary_notified_session: Mutex<Option<String>>,
+    pub non_credential_form_snapshot: Mutex<Option<serde_json::Value>>,
 }
 
 impl Default for HarnessTelemetry {
@@ -28,9 +31,12 @@ impl Default for HarnessTelemetry {
         Self {
             window_open: AtomicBool::new(false),
             quick_start_open: AtomicBool::new(false),
+            quick_note_open: AtomicBool::new(false),
             open_started_at: Mutex::new(None),
             last_open_latency_ms: Mutex::new(None),
             ready_count: AtomicU64::new(0),
+            last_summary_notified_session: Mutex::new(None),
+            non_credential_form_snapshot: Mutex::new(None),
         }
     }
 }
@@ -210,10 +216,26 @@ pub fn spawn_harness_socket(
                                     "rss_mb": current_rss_mb(),
                                     "window_open": telemetry.window_open.load(Ordering::Acquire),
                                     "quick_start_open": telemetry.quick_start_open.load(Ordering::Acquire),
+                                    "quick_note_open": telemetry.quick_note_open.load(Ordering::Acquire),
                                     "ready_count": telemetry.ready_count.load(Ordering::Acquire),
                                     "last_open_latency_ms": *telemetry.last_open_latency_ms.lock().unwrap_or_else(|e| e.into_inner()),
+                                    "last_summary_notified_session": *telemetry.last_summary_notified_session.lock().unwrap_or_else(|e| e.into_inner()),
+                                    "form_non_credentials": *telemetry.non_credential_form_snapshot.lock().unwrap_or_else(|e| e.into_inner()),
                                     "status": status,
                                 })
+                            }
+                            "open_quick_note" => {
+                                let _ = host.send(
+                                    "desktop_cmd",
+                                    JsonValue::String("open_quick_note".to_owned()),
+                                );
+                                serde_json::json!({"ok": true})
+                            }
+                            "retry_failed_outbox" => {
+                                match runtime.retry_failed_outbox() {
+                                    Ok(out) => serde_json::json!({"ok": true, "outcome": out}),
+                                    Err(err) => serde_json::json!({"ok": false, "error": format!("{err:#}")}),
+                                }
                             }
                             "open_settings" => {
                                 *telemetry

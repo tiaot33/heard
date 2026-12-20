@@ -7,10 +7,14 @@ use crate::detect::rules::{
     DEFAULT_ENTERTAINMENT_BLACKLIST, DEFAULT_WHITELIST_TRIGGER_HOLD_SECS, DetectorConfig,
     MAX_WHITELIST_TRIGGER_HOLD_SECS, builtin_meeting_app_keys, normalize_process_identifier,
 };
-use crate::meta::{default_data_dir, hex_encode_lower, write_atomic_file_with_mode};
-use crate::outbox::Outbox;
+use crate::meta::{
+    default_data_dir, hex_encode_lower, read_file_retry_windows, write_atomic_file_with_mode,
+};
+use crate::outbox::{Outbox, RecentUploadsStore};
 use crate::preroll::DEFAULT_PREROLL_SECS;
-use crate::uploader::{FlushReport, Uploader, UploaderConfig, classify_safe_error_summary};
+use crate::uploader::{
+    ActiveUploadProgress, FlushReport, Uploader, UploaderConfig, classify_safe_error_summary,
+};
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -42,6 +46,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 
 const CONFIG_FILE_NAME: &str = "config.json";
 const CONFIG_LOCK_FILE_NAME: &str = ".config.lock";
+#[cfg(unix)]
+const CONTROL_LOCK_FILE_NAME: &str = ".control.lock";
 const CONTROL_SOCKET_NAME: &str = "control.sock";
 pub const MAX_IPC_MESSAGE_BYTES: usize = 1024 * 1024;
 /// Safe upper bound for serialized `ConfigGet` / `ConfigSet` IPC responses so combined
@@ -444,6 +450,8 @@ pub struct RecorderConfig {
     pub end_grace_secs: f64,
     #[serde(default = "default_chunk_secs")]
     pub chunk_secs: u32,
+    #[serde(default)]
+    pub capture_meeting_window_title: bool,
 }
 
 impl fmt::Debug for RecorderConfig {
@@ -472,6 +480,10 @@ impl fmt::Debug for RecorderConfig {
             .field("preroll_secs", &self.preroll_secs)
             .field("end_grace_secs", &self.end_grace_secs)
             .field("chunk_secs", &self.chunk_secs)
+            .field(
+                "capture_meeting_window_title",
+                &self.capture_meeting_window_title,
+            )
             .finish()
     }
 }
@@ -493,6 +505,7 @@ impl Default for RecorderConfig {
             preroll_secs: DEFAULT_PREROLL_SECS,
             end_grace_secs: DEFAULT_END_GRACE_SECS,
             chunk_secs: DEFAULT_CHUNK_SECS,
+            capture_meeting_window_title: false,
         }
     }
 }
@@ -519,6 +532,8 @@ pub struct ConfigSnapshot {
     pub preroll_secs: u32,
     pub end_grace_secs: f64,
     pub chunk_secs: u32,
+    #[serde(default)]
+    pub capture_meeting_window_title: bool,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -546,6 +561,8 @@ pub struct ConfigPatch {
     pub use_builtin_meeting_apps: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whitelist_trigger_hold_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_meeting_window_title: Option<bool>,
 }
 
 impl fmt::Debug for ConfigPatch {
@@ -565,6 +582,10 @@ impl fmt::Debug for ConfigPatch {
                 "whitelist_trigger_hold_secs",
                 &self.whitelist_trigger_hold_secs,
             )
+            .field(
+                "capture_meeting_window_title",
+                &self.capture_meeting_window_title,
+            )
             .finish()
     }
 }
@@ -582,6 +603,7 @@ impl ConfigPatch {
             && self.chunk_secs.is_none()
             && self.use_builtin_meeting_apps.is_none()
             && self.whitelist_trigger_hold_secs.is_none()
+            && self.capture_meeting_window_title.is_none()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1384,7 +1406,7 @@ pub fn validate_builtin_blacklist_keys(keys: &[String]) -> Result<Vec<String>> {
 impl RecorderConfig {
     pub fn load_unvalidated(data_dir: &Path) -> Result<Self> {
         let path = config_file_path(data_dir);
-        let bytes = match fs::read(&path) {
+        let bytes = match read_file_retry_windows(&path) {
             Ok(b) => b,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(err) => {
@@ -1403,6 +1425,14 @@ impl RecorderConfig {
         cfg.validate()
             .with_context(|| format!("invalid configuration in {}", path.display()))?;
         Ok(cfg)
+    }
+
+    /// Acquires `ConfigDirLock` before reading `config.json` so concurrent atomic renames
+    /// (`MoveFileExW` on Windows or `rename` on Unix) from external CLI or runtime saves never
+    /// race with callers that do not already hold `ConfigDirLock`.
+    pub fn load_locked(data_dir: &Path) -> Result<Self> {
+        let _lock = ConfigDirLock::acquire(data_dir)?;
+        Self::load(data_dir)
     }
 
     pub fn save(&self, data_dir: &Path) -> Result<()> {
@@ -1549,6 +1579,9 @@ impl RecorderConfig {
         if let Some(whitelist_trigger_hold_secs) = patch.whitelist_trigger_hold_secs {
             candidate.whitelist_trigger_hold_secs = whitelist_trigger_hold_secs;
         }
+        if let Some(capture_meeting_window_title) = patch.capture_meeting_window_title {
+            candidate.capture_meeting_window_title = capture_meeting_window_title;
+        }
         candidate.normalize();
         candidate.validate()?;
         *self = candidate;
@@ -1651,6 +1684,7 @@ impl RecorderConfig {
             preroll_secs: self.preroll_secs,
             end_grace_secs: self.end_grace_secs,
             chunk_secs: self.chunk_secs,
+            capture_meeting_window_title: self.capture_meeting_window_title,
         }
     }
 
@@ -1837,6 +1871,14 @@ pub struct RecorderStatus {
     pub outbox_pending: usize,
     pub outbox_failed: usize,
     pub server_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_upload: Option<ActiveUploadProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbox_last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_uploaded_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_uploaded_job_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1850,6 +1892,16 @@ pub enum ControlRequest {
         tags: Vec<String>,
     },
     Stop,
+    FocusSettings,
+    RetryFailedOutbox,
+    UpdateSessionMetadata {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_client_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title_hint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tags: Option<Vec<String>>,
+    },
     BlacklistGet,
     BlacklistSet {
         apps: Vec<String>,
@@ -1874,10 +1926,17 @@ pub enum ControlRequest {
     ConfigSet(ConfigPatch),
 }
 
+pub fn is_already_running_error(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}");
+    text.contains("another heard-recorder daemon is already listening")
+}
+
 pub fn is_mutating_control_request(req: &ControlRequest) -> bool {
     matches!(
         req,
         ControlRequest::Start { .. }
+            | ControlRequest::RetryFailedOutbox
+            | ControlRequest::UpdateSessionMetadata { .. }
             | ControlRequest::ConfigSet(_)
             | ControlRequest::BlacklistSet { .. }
             | ControlRequest::BlacklistPatch(_)
@@ -1984,16 +2043,50 @@ pub struct ControlServer {
     req_rx: mpsc::Receiver<PendingControlRequest>,
     shutdown: Arc<AtomicBool>,
     accept_handle: Option<JoinHandle<()>>,
+    /// Held for the entire lifetime of `ControlServer` (dropped AFTER `Drop::drop` removes
+    /// `socket_path`) to eliminate any TOCTOU race between two daemons binding `control.sock`.
+    #[cfg(unix)]
+    _lock_file: fs::File,
 }
 
 #[cfg(unix)]
 impl ControlServer {
     pub fn bind(data_dir: &Path) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
         fs::create_dir_all(data_dir)
             .with_context(|| format!("failed to create data dir {}", data_dir.display()))?;
         let _ = fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700));
 
         let socket_path = control_socket_path(data_dir);
+        let lock_path = data_dir.join(CONTROL_LOCK_FILE_NAME);
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .with_context(|| format!("failed to open control lock {}", lock_path.display()))?;
+        // SAFETY: `lock_file.as_raw_fd()` is a valid open file descriptor owned by `lock_file`.
+        let flock_rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if flock_rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+                || err.raw_os_error() == Some(libc::EAGAIN)
+            {
+                bail!(
+                    "another heard-recorder daemon is already listening on {}",
+                    socket_path.display()
+                );
+            }
+            return Err(err).with_context(|| {
+                format!("failed to acquire exclusive control lock {}", lock_path.display())
+            });
+        }
+
         if socket_path.exists() {
             match UnixStream::connect(&socket_path) {
                 Ok(_) => {
@@ -2087,6 +2180,7 @@ impl ControlServer {
             req_rx,
             shutdown,
             accept_handle: Some(accept_handle),
+            _lock_file: lock_file,
         })
     }
 }
@@ -3394,6 +3488,9 @@ pub enum ConfigAction {
         /// Hold duration in seconds before a custom whitelisted app triggers auto-recording (0..=60).
         #[arg(long)]
         whitelist_hold_secs: Option<u64>,
+        /// Optional zero-OAuth capture of active meeting window title as title_hint.
+        #[arg(long)]
+        capture_meeting_window_title: Option<bool>,
     },
 }
 
@@ -3494,6 +3591,15 @@ pub enum OutboxAction {
         /// Respect next_retry_at backoff timestamps instead of retrying immediately.
         #[arg(long, default_value_t = false)]
         respect_backoff: bool,
+    },
+    /// Reset FailedPermanent outbox entries back to Pending and trigger upload retry.
+    RetryFailed {
+        /// Retain uploaded sessions under <data_dir>/uploaded instead of deleting them.
+        #[arg(long, default_value_t = false)]
+        retain_uploaded: bool,
+        /// Only reset FailedPermanent entries to Pending without immediately flushing.
+        #[arg(long, default_value_t = false)]
+        no_flush: bool,
     },
 }
 
@@ -3639,6 +3745,21 @@ pub fn cmd_status(runtime: &ResolvedRuntimeArgs) -> Result<()> {
         println!("outbox_pending: {}", status.outbox_pending);
         println!("outbox_failed: {}", status.outbox_failed);
         println!("server_configured: {}", status.server_configured);
+        if let Some(ref up) = status.active_upload {
+            println!(
+                "active_upload: {} ({}/{} bytes, {}%)",
+                up.file_name, up.bytes_sent, up.total_bytes, up.percent
+            );
+        }
+        if let Some(ref err) = status.outbox_last_error {
+            println!("outbox_last_error: {err}");
+        }
+        if let Some(ref sid) = status.last_uploaded_session_id {
+            println!("last_uploaded_session_id: {sid}");
+        }
+        if let Some(ref jid) = status.last_uploaded_job_id {
+            println!("last_uploaded_job_id: {jid}");
+        }
     }
     Ok(())
 }
@@ -3659,6 +3780,10 @@ pub fn resolve_status(runtime: &ResolvedRuntimeArgs) -> Result<RecorderStatus> {
 
     let outbox = Outbox::new(runtime.data_dir.clone());
     let summary = outbox.summary()?;
+    let latest_upload = RecentUploadsStore::new(&runtime.data_dir)
+        .load()
+        .into_iter()
+        .next();
     Ok(RecorderStatus {
         state: "stopped".to_owned(),
         active_meeting_app: None,
@@ -3666,6 +3791,10 @@ pub fn resolve_status(runtime: &ResolvedRuntimeArgs) -> Result<RecorderStatus> {
         outbox_pending: summary.pending,
         outbox_failed: summary.failed_permanent,
         server_configured: runtime.server_url.is_some(),
+        active_upload: None,
+        outbox_last_error: summary.last_error,
+        last_uploaded_session_id: latest_upload.as_ref().map(|r| r.session_id.clone()),
+        last_uploaded_job_id: latest_upload.map(|r| r.job_id),
     })
 }
 
@@ -4302,6 +4431,7 @@ fn cmd_config_with_writers<WOut: Write, WErr: Write>(
             chunk_secs,
             use_builtin_meeting_apps,
             whitelist_hold_secs,
+            capture_meeting_window_title,
         } => {
             let patch = ConfigPatch {
                 server_url,
@@ -4315,6 +4445,7 @@ fn cmd_config_with_writers<WOut: Write, WErr: Write>(
                 chunk_secs,
                 use_builtin_meeting_apps,
                 whitelist_trigger_hold_secs: whitelist_hold_secs,
+                capture_meeting_window_title,
             };
             if patch.is_empty() {
                 bail!("no configuration options provided; pass at least one flag to update");
@@ -4379,6 +4510,11 @@ fn cmd_config_with_writers<WOut: Write, WErr: Write>(
             out,
             "whitelist_trigger_hold_secs: {}",
             snapshot.whitelist_trigger_hold_secs
+        )?;
+        writeln!(
+            out,
+            "capture_meeting_window_title: {}",
+            snapshot.capture_meeting_window_title
         )?;
     }
     Ok(())
@@ -4466,6 +4602,66 @@ pub fn cmd_outbox(runtime: &ResolvedRuntimeArgs, action: OutboxAction) -> Result
                 println!("retryable_failed: {}", flush.retryable_failed);
                 println!("permanent_failed: {}", flush.permanent_failed);
                 println!("remaining_pending: {}", flush.remaining_pending);
+            }
+            Ok(())
+        }
+        OutboxAction::RetryFailed {
+            retain_uploaded,
+            no_flush,
+        } => {
+            if !no_flush
+                && let Some(resp) =
+                    try_send_control_request(&runtime.data_dir, &ControlRequest::RetryFailedOutbox)?
+            {
+                if !resp.ok {
+                    bail!(
+                        "{}",
+                        resp.error
+                            .unwrap_or_else(|| "daemon retry_failed_outbox failed".to_owned())
+                    );
+                }
+                if runtime.json {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                } else {
+                    println!(
+                        "{}",
+                        resp.message
+                            .as_deref()
+                            .unwrap_or("requeued permanently failed outbox entries")
+                    );
+                }
+                return Ok(());
+            }
+
+            let reset_count = outbox.reset_failed_permanent()?;
+            let flush = if !no_flush && let Some(server_url) = runtime.server_url.clone() {
+                let auth_token = runtime.auth_token.clone().unwrap_or_default();
+                let mut cfg = UploaderConfig::new(server_url, auth_token);
+                cfg.retain_uploaded = retain_uploaded || runtime.persisted_config.retain_uploaded;
+                cfg.loopback_token_data_dir = Some(runtime.data_dir.clone());
+                let uploader = Uploader::new(cfg)?;
+                Some(uploader.flush_outbox(&outbox, true)?)
+            } else {
+                None
+            };
+
+            if runtime.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "reset_count": reset_count,
+                        "flush": flush,
+                    }))?
+                );
+            } else {
+                println!("reset_failed_permanent: {reset_count}");
+                if let Some(ref f) = flush {
+                    println!("attempted: {}", f.attempted);
+                    println!("uploaded: {}", f.uploaded);
+                    println!("retryable_failed: {}", f.retryable_failed);
+                    println!("permanent_failed: {}", f.permanent_failed);
+                    println!("remaining_pending: {}", f.remaining_pending);
+                }
             }
             Ok(())
         }
@@ -4630,6 +4826,10 @@ mod tests {
                             outbox_pending: 0,
                             outbox_failed: 0,
                             server_configured: true,
+                            active_upload: None,
+                            outbox_last_error: None,
+                            last_uploaded_session_id: None,
+                            last_uploaded_job_id: None,
                         }),
                         blacklist: None,
                         whitelist: None,
@@ -4808,6 +5008,11 @@ mod tests {
                         }
                         Err(err) => ControlResponse::err(format!("{err:#}")),
                     },
+                    ControlRequest::FocusSettings
+                    | ControlRequest::RetryFailedOutbox
+                    | ControlRequest::UpdateSessionMetadata { .. } => {
+                        ControlResponse::err("unsupported in mock test server")
+                    }
                 });
                 thread::sleep(Duration::from_millis(5));
             }
@@ -5100,6 +5305,10 @@ mod tests {
                             outbox_pending: 0,
                             outbox_failed: 0,
                             server_configured: false,
+                            active_upload: None,
+                            outbox_last_error: None,
+                            last_uploaded_session_id: None,
+                            last_uploaded_job_id: None,
                         }),
                         blacklist: None,
                         whitelist: None,
@@ -6003,6 +6212,10 @@ mod tests {
                             outbox_pending: 0,
                             outbox_failed: 0,
                             server_configured: runtime_cfg.effective.server_url.is_some(),
+                            active_upload: None,
+                            outbox_last_error: None,
+                            last_uploaded_session_id: None,
+                            last_uploaded_job_id: None,
                         }),
                         blacklist: None,
                         whitelist: None,
@@ -6399,6 +6612,10 @@ mod tests {
                         outbox_pending: 0,
                         outbox_failed: 0,
                         server_configured: false,
+                        active_upload: None,
+                        outbox_last_error: None,
+                        last_uploaded_session_id: None,
+                        last_uploaded_job_id: None,
                     }),
                     blacklist: None,
                     whitelist: None,
@@ -6785,6 +7002,7 @@ mod tests {
                 chunk_secs: None,
                 use_builtin_meeting_apps: None,
                 whitelist_hold_secs: None,
+                capture_meeting_window_title: None,
             },
             None,
             None,
@@ -6870,6 +7088,47 @@ mod tests {
             })
         ));
 
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_control_server_flock_prevents_double_bind_and_releases_on_drop() {
+        let data_dir = temp_data_dir("control-flock");
+        let server1 = ControlServer::bind(&data_dir).expect("first bind must succeed");
+        let err = ControlServer::bind(&data_dir)
+            .err()
+            .expect("second concurrent bind must fail via flock");
+        assert!(
+            is_already_running_error(&err),
+            "expected already-running error, got: {err:#}"
+        );
+        drop(server1);
+
+        let server2 =
+            ControlServer::bind(&data_dir).expect("re-bind after clean drop must succeed");
+        drop(server2);
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn capture_meeting_window_title_and_load_locked_roundtrip() {
+        let data_dir = temp_data_dir("window-title-cfg");
+        let initial = RecorderConfig::load_locked(&data_dir).unwrap();
+        assert!(!initial.capture_meeting_window_title);
+
+        let (snap, _warn) = apply_config_set_with_warning(
+            &data_dir,
+            ConfigPatch {
+                capture_meeting_window_title: Some(true),
+                ..ConfigPatch::default()
+            },
+        )
+        .unwrap();
+        assert!(snap.capture_meeting_window_title);
+
+        let reloaded = RecorderConfig::load_locked(&data_dir).unwrap();
+        assert!(reloaded.capture_meeting_window_title);
         let _ = fs::remove_dir_all(&data_dir);
     }
 }

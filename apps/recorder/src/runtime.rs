@@ -25,11 +25,11 @@ use crate::detect::rules::{BlacklistConfig, DetectorConfig};
 use crate::detect::rules::MeetingDetector;
 #[cfg(target_os = "macos")]
 use crate::detect::rules::build_active_audio_apps_snapshot;
-use crate::outbox::Outbox;
+use crate::outbox::{Outbox, RecentUploadsStore, UploadedSessionRecord};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-use crate::meta::{format_rfc3339_utc, now_utc};
+use crate::meta::{format_rfc3339_utc, now_utc, parse_strict_rfc3339};
 use crate::state::RecorderState;
-use crate::uploader::{Uploader, UploaderConfig};
+use crate::uploader::{ActiveUploadProgress, Uploader, UploaderConfig};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::uploader::{
     ConnectionCheckStatus, ServerConnectionReport, classify_safe_error_summary,
@@ -37,12 +37,16 @@ use crate::uploader::{
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::time::SystemTime;
 
 #[cfg(target_os = "macos")]
 use crate::capture::{self, TrackMetrics, create_ring_buffer, mic};
@@ -70,6 +74,12 @@ const EXCLUSION_RETRY_BASE: Duration = Duration::from_millis(500);
 const EXCLUSION_RETRY_MAX: Duration = Duration::from_secs(4);
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const DAEMON_UPLOAD_POLL_INTERVAL: Duration = Duration::from_secs(5);
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const JOB_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const MAX_ACTIVE_JOB_POLLS_PER_TICK: usize = 3;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const MAX_JOB_POLL_AGE_SECS: i64 = 6 * 3600;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const OUTBOX_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -161,6 +171,45 @@ pub enum PlatformAlertKind {
     MacosTapAllZeroWarning,
     MicrophoneUnavailable,
     CaptureWarning,
+    UploadAuthFailed,
+    UploadServerOffline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentSessionRef {
+    pub session_client_id: String,
+    pub source_app: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_session_id: Option<String>,
+    #[serde(default)]
+    pub is_recording: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMetadataUpdateTarget {
+    ActiveRecording,
+    PendingSealing,
+    LocalOutbox,
+    RemoteServer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMetadataUpdateOutcome {
+    pub target: SessionMetadataUpdateTarget,
+    pub session_client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetryFailedOutboxOutcome {
+    pub reset_count: usize,
+    pub trigger_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,7 +298,17 @@ pub struct RuntimeStatusSnapshot {
     #[serde(default)]
     pub outbox_flushing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_upload: Option<ActiveUploadProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbox_last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_outbox_flush: Option<OutboxFlushSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_uploads: Vec<UploadedSessionRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_session: Option<RecentSessionRef>,
+    #[serde(default)]
+    pub config_revision: u64,
     pub server_configured: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_url: Option<String>,
@@ -319,7 +378,16 @@ impl RuntimeStatusSnapshot {
             outbox_pending: 0,
             outbox_failed: 0,
             outbox_flushing: false,
+            active_upload: None,
+            outbox_last_error: None,
             last_outbox_flush: None,
+            recent_uploads: RecentUploadsStore::new(&startup.data_dir)
+                .load()
+                .into_iter()
+                .take(5)
+                .collect(),
+            recent_session: None,
+            config_revision: 1,
             server_configured: effective_server_url.is_some(),
             server_url: effective_server_url,
             server_url_override_active: startup_server_url_configured,
@@ -371,6 +439,8 @@ pub struct RuntimeStartupArgs {
     /// Optional caller-owned stop flag checked from the start of initialization so early
     /// termination signals abort startup before binding or leaving control endpoints behind.
     pub external_stop_flag: Option<Arc<AtomicBool>>,
+    /// Optional GUI callback invoked when a duplicate desktop launch sends `FocusSettings`.
+    pub focus_window_callback: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl fmt::Debug for RuntimeStartupArgs {
@@ -404,6 +474,7 @@ impl RuntimeStartupArgs {
             overrides: DaemonCliOverrides::default(),
             install_signal_handler: false,
             external_stop_flag: None,
+            focus_window_callback: None,
         }
     }
 }
@@ -419,6 +490,10 @@ struct DaemonOptions {
     no_default_blacklist: bool,
     detector_config: DetectorConfig,
     runtime_cfg: DaemonRuntimeConfig,
+    config_revision: u64,
+    focus_window_callback: Option<Arc<dyn Fn() + Send + Sync>>,
+    active_recording_title: Option<String>,
+    active_recording_tags: Vec<String>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -477,6 +552,20 @@ enum RuntimeCommand {
         ignore_backoff: bool,
         meta: CommandMeta,
         reply: mpsc::SyncSender<Result<u64>>,
+    },
+    RetryFailedOutbox {
+        meta: CommandMeta,
+        reply: mpsc::SyncSender<Result<RetryFailedOutboxOutcome>>,
+    },
+    UpdateSessionMetadata {
+        session_client_id: Option<String>,
+        title_hint: Option<String>,
+        tags: Option<Vec<String>>,
+        meta: CommandMeta,
+        reply: mpsc::SyncSender<Result<SessionMetadataUpdateOutcome>>,
+    },
+    MarkSummaryNotified {
+        session_id: String,
     },
     RefreshTcc {
         meta: CommandMeta,
@@ -739,6 +828,46 @@ impl RecorderRuntimeHandle {
             })
             .map_err(|_| anyhow::anyhow!("recorder runtime is not running"))?;
         Self::wait_reply(rx, cancelled, INTERNAL_CMD_TIMEOUT, "flush_outbox")
+    }
+
+    pub fn retry_failed_outbox(&self) -> Result<RetryFailedOutboxOutcome> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        let (meta, cancelled) = CommandMeta::new(INTERNAL_CMD_TIMEOUT);
+        self.cmd_tx
+            .send(RuntimeCommand::RetryFailedOutbox { meta, reply })
+            .map_err(|_| anyhow::anyhow!("recorder runtime is not running"))?;
+        Self::wait_reply(rx, cancelled, INTERNAL_CMD_TIMEOUT, "retry_failed_outbox")
+    }
+
+    pub fn update_session_metadata(
+        &self,
+        session_client_id: Option<String>,
+        title_hint: Option<String>,
+        tags: Option<Vec<String>>,
+    ) -> Result<SessionMetadataUpdateOutcome> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        let (meta, cancelled) = CommandMeta::new(INTERNAL_CMD_TIMEOUT);
+        self.cmd_tx
+            .send(RuntimeCommand::UpdateSessionMetadata {
+                session_client_id,
+                title_hint,
+                tags,
+                meta,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("recorder runtime is not running"))?;
+        Self::wait_reply(
+            rx,
+            cancelled,
+            INTERNAL_CMD_TIMEOUT,
+            "update_session_metadata",
+        )
+    }
+
+    pub fn mark_summary_notified(&self, session_id: String) {
+        let _ = self
+            .cmd_tx
+            .send(RuntimeCommand::MarkSummaryNotified { session_id });
     }
 
     pub fn refresh_tcc(&self) -> Result<Option<MacosTccReadiness>> {
@@ -1544,6 +1673,16 @@ pub(crate) enum UploaderCommand {
         ignore_backoff: bool,
         trigger_seq: u64,
     },
+    MarkSummaryNotified {
+        session_id: String,
+    },
+    PatchRemoteSessionMetadata {
+        session_id: String,
+        title_hint: Option<String>,
+        tags: Option<Vec<String>>,
+        reply: mpsc::SyncSender<Result<()>>,
+    },
+    RefreshRecentUploads,
     Shutdown,
 }
 
@@ -1551,7 +1690,101 @@ pub(crate) enum UploaderCommand {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct UploaderStatusSnapshot {
     pub flushing: bool,
+    pub active_upload: Option<ActiveUploadProgress>,
     pub last_flush: Option<OutboxFlushSnapshot>,
+    pub recent_uploads: Vec<UploadedSessionRecord>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn poll_active_recent_jobs(
+    uploader: &Uploader,
+    recent_store: &RecentUploadsStore,
+    stop_flag: &AtomicBool,
+) -> Option<Vec<UploadedSessionRecord>> {
+    let mut records = recent_store.load();
+    if records.is_empty() {
+        return None;
+    }
+    let current_server_key = normalized_server_url_key(uploader.server_url());
+    let now = now_utc();
+    let mut polled = 0usize;
+    let mut changed = false;
+
+    for rec in &mut records {
+        if stop_flag.load(Ordering::Acquire) || polled >= MAX_ACTIVE_JOB_POLLS_PER_TICK {
+            break;
+        }
+        if rec.is_terminal_job_status() {
+            continue;
+        }
+        if normalized_server_url_key(&rec.server_url) != current_server_key {
+            continue;
+        }
+        if let Ok(uploaded_dt) = parse_strict_rfc3339(&rec.uploaded_at)
+            && (now - uploaded_dt).whole_seconds() > MAX_JOB_POLL_AGE_SECS
+        {
+            continue;
+        }
+        polled += 1;
+        let Ok(job) = uploader.poll_job_status(&rec.job_id) else {
+            continue;
+        };
+        let next_status = job.status.trim().to_owned();
+        if !next_status.is_empty() && next_status != rec.job_status {
+            rec.job_status = next_status;
+            changed = true;
+        }
+        let next_stage = (!job.stage.trim().is_empty()).then(|| job.stage.trim().to_owned());
+        if next_stage != rec.job_stage {
+            rec.job_stage = next_stage;
+            changed = true;
+        }
+        if job.failed_stage != rec.failed_stage {
+            rec.failed_stage = job.failed_stage;
+            changed = true;
+        }
+        if job.echo_detected.unwrap_or(false) && !rec.echo_detected {
+            rec.echo_detected = true;
+            changed = true;
+        }
+        if job.echo_warning.is_some() && job.echo_warning != rec.echo_warning {
+            rec.echo_warning = job.echo_warning;
+            changed = true;
+        }
+        if rec.job_status == "done"
+            && let Ok(detail) = uploader.fetch_session_detail(&rec.session_id)
+        {
+            if let Some(title) = detail
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && rec.summary_title.as_deref() != Some(title)
+            {
+                rec.summary_title = Some(title.to_owned());
+                changed = true;
+            }
+            if detail.has_echo_bleed() && !rec.echo_detected {
+                rec.echo_detected = true;
+                changed = true;
+            }
+            if let Some(warn) = detail.resolved_echo_warning()
+                && rec.echo_warning.as_deref() != Some(warn.as_str())
+            {
+                rec.echo_warning = Some(warn);
+                changed = true;
+            }
+        }
+    }
+
+    if changed {
+        if let Err(err) = recent_store.save(&records) {
+            eprintln!("daemon: warning: failed to save polled recent_uploads.json: {err:#}");
+        }
+        Some(records.into_iter().take(5).collect())
+    } else {
+        None
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1577,7 +1810,17 @@ impl UploaderHandle {
         let reconfig_abort = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
         let done = Arc::new((Mutex::new(false), Condvar::new()));
-        let status = Arc::new(Mutex::new(UploaderStatusSnapshot::default()));
+        let initial_recent: Vec<UploadedSessionRecord> = RecentUploadsStore::new(&data_dir)
+            .load()
+            .into_iter()
+            .take(5)
+            .collect();
+        let status = Arc::new(Mutex::new(UploaderStatusSnapshot {
+            flushing: false,
+            active_upload: None,
+            last_flush: None,
+            recent_uploads: initial_recent,
+        }));
         let state_version = Arc::new(AtomicU64::new(0));
 
         let generation_bg = Arc::clone(&generation);
@@ -1590,51 +1833,144 @@ impl UploaderHandle {
         let handle = thread::Builder::new()
             .name("heard-outbox-uploader".to_owned())
             .spawn(move || {
-                let outbox = Outbox::new(data_dir);
+                let outbox = Outbox::new(data_dir.clone());
+                let recent_store = RecentUploadsStore::new(&data_dir);
                 let mut current_uploader = initial_uploader;
                 let mut current_gen = 0u64;
                 let mut next_ignore_backoff = false;
                 let mut pending_trigger_seq = 0u64;
                 let mut flush_seq = 0u64;
                 let mut acked_trigger_seq = 0u64;
+                let mut last_job_poll = Instant::now()
+                    .checked_sub(JOB_STATUS_POLL_INTERVAL)
+                    .unwrap_or_else(Instant::now);
 
                 let set_flushing = |flushing: bool| {
                     let mut guard = status_bg.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.flushing != flushing {
+                    if guard.flushing != flushing || (!flushing && guard.active_upload.is_some()) {
                         guard.flushing = flushing;
+                        if !flushing {
+                            guard.active_upload = None;
+                        }
                         state_version_bg.fetch_add(1, Ordering::AcqRel);
                     }
                 };
-                let finish_flush = |snapshot: OutboxFlushSnapshot| {
+                let set_recent = |recent: Vec<UploadedSessionRecord>| {
                     let mut guard = status_bg.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.flushing = false;
-                    guard.last_flush = Some(snapshot);
-                    state_version_bg.fetch_add(1, Ordering::AcqRel);
+                    if guard.recent_uploads != recent {
+                        guard.recent_uploads = recent;
+                        state_version_bg.fetch_add(1, Ordering::AcqRel);
+                    }
+                };
+                let finish_flush =
+                    |snapshot: OutboxFlushSnapshot, recent: Option<Vec<UploadedSessionRecord>>| {
+                        let mut guard = status_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.flushing = false;
+                        guard.active_upload = None;
+                        guard.last_flush = Some(snapshot);
+                        if let Some(rec) = recent {
+                            guard.recent_uploads = rec;
+                        }
+                        state_version_bg.fetch_add(1, Ordering::AcqRel);
+                    };
+
+                let handle_side_command = |cmd: UploaderCommand,
+                                           current_uploader: &mut Option<Uploader>,
+                                           current_gen: &mut u64,
+                                           next_ignore_backoff: &mut bool,
+                                           pending_trigger_seq: &mut u64|
+                 -> bool {
+                    match cmd {
+                        UploaderCommand::Reconfigure {
+                            uploader,
+                            generation,
+                        } => {
+                            *current_uploader = uploader.map(|u| *u);
+                            *current_gen = generation;
+                            false
+                        }
+                        UploaderCommand::Trigger {
+                            ignore_backoff,
+                            trigger_seq,
+                        } => {
+                            *next_ignore_backoff |= ignore_backoff;
+                            *pending_trigger_seq = (*pending_trigger_seq).max(trigger_seq);
+                            false
+                        }
+                        UploaderCommand::MarkSummaryNotified { session_id } => {
+                            if let Ok(true) = recent_store.update_by_session_id(&session_id, |r| {
+                                r.summary_ready_notified = true;
+                            }) {
+                                set_recent(recent_store.load().into_iter().take(5).collect());
+                            }
+                            false
+                        }
+                        UploaderCommand::PatchRemoteSessionMetadata {
+                            session_id,
+                            title_hint,
+                            tags,
+                            reply,
+                        } => {
+                            let res = match current_uploader.as_ref() {
+                                Some(up) => {
+                                    let r = up.patch_session_metadata(
+                                        &session_id,
+                                        title_hint.as_deref(),
+                                        tags.as_deref(),
+                                    );
+                                    if r.is_ok() {
+                                        let _ = recent_store.update_by_session_id(&session_id, |rec| {
+                                            if let Some(ref t) = title_hint {
+                                                let trimmed = t.trim().to_owned();
+                                                if !trimmed.is_empty() {
+                                                    rec.title_hint = Some(trimmed.clone());
+                                                    rec.summary_title = Some(trimmed);
+                                                }
+                                            }
+                                            if let Some(ref tag_list) = tags {
+                                                rec.tags = tag_list
+                                                    .iter()
+                                                    .map(|s| s.trim().to_owned())
+                                                    .filter(|s| !s.is_empty())
+                                                    .collect();
+                                            }
+                                        });
+                                        set_recent(recent_store.load().into_iter().take(5).collect());
+                                    }
+                                    r
+                                }
+                                None => Err(anyhow::anyhow!(
+                                    "server_url is not configured; cannot update remote session metadata"
+                                )),
+                            };
+                            let _ = reply.send(res);
+                            false
+                        }
+                        UploaderCommand::RefreshRecentUploads => {
+                            set_recent(recent_store.load().into_iter().take(5).collect());
+                            false
+                        }
+                        UploaderCommand::Shutdown => true,
+                    }
                 };
 
                 while !shutdown_bg.load(Ordering::Acquire) {
                     loop {
                         match rx.try_recv() {
-                            Ok(UploaderCommand::Reconfigure {
-                                uploader,
-                                generation,
-                            }) => {
-                                current_uploader = uploader.map(|u| *u);
-                                current_gen = generation;
-                            }
-                            Ok(UploaderCommand::Trigger {
-                                ignore_backoff,
-                                trigger_seq,
-                            }) => {
-                                next_ignore_backoff |= ignore_backoff;
-                                pending_trigger_seq = pending_trigger_seq.max(trigger_seq);
-                            }
-                            Ok(UploaderCommand::Shutdown) => {
-                                set_flushing(false);
-                                let (lock, cvar) = &*done_bg;
-                                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-                                cvar.notify_all();
-                                return;
+                            Ok(cmd) => {
+                                if handle_side_command(
+                                    cmd,
+                                    &mut current_uploader,
+                                    &mut current_gen,
+                                    &mut next_ignore_backoff,
+                                    &mut pending_trigger_seq,
+                                ) {
+                                    set_flushing(false);
+                                    let (lock, cvar) = &*done_bg;
+                                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                                    cvar.notify_all();
+                                    return;
+                                }
                             }
                             Err(mpsc::TryRecvError::Empty) => break,
                             Err(mpsc::TryRecvError::Disconnected) => {
@@ -1670,10 +2006,23 @@ impl UploaderHandle {
 
                         if should_run {
                             set_flushing(true);
-                            let flush_res = uploader.flush_outbox_cancellable(
+                            let status_for_progress = Arc::clone(&status_bg);
+                            let version_for_progress = Arc::clone(&state_version_bg);
+                            let progress_cb: crate::uploader::UploadProgressCallback =
+                                Arc::new(move |prog| {
+                                    let mut guard = status_for_progress
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if guard.active_upload.as_ref() != Some(&prog) {
+                                        guard.active_upload = Some(prog);
+                                        version_for_progress.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                });
+                            let flush_res = uploader.flush_outbox_with_progress(
                                 &outbox,
                                 ignore_backoff,
                                 Some(&reconfig_abort_bg),
+                                Some(progress_cb),
                             );
                             if shutdown_bg.load(Ordering::Acquire) {
                                 set_flushing(false);
@@ -1695,44 +2044,70 @@ impl UploaderHandle {
                             acked_trigger_seq = acked_trigger_seq.max(batch_trigger_seq);
                             let completed_at =
                                 format_rfc3339_utc(now_utc()).unwrap_or_default();
+                            let recent_now = recent_store.load().into_iter().take(5).collect();
                             match flush_res {
                                 Ok(report) => {
-                                    finish_flush(OutboxFlushSnapshot {
-                                        seq: flush_seq,
-                                        trigger_seq: acked_trigger_seq,
-                                        ignore_backoff,
-                                        attempted: report.attempted,
-                                        uploaded: report.uploaded,
-                                        deduplicated: report.deduplicated,
-                                        retryable_failed: report.retryable_failed,
-                                        permanent_failed: report.permanent_failed,
-                                        remaining_pending: summary.pending,
-                                        remaining_failed: summary.failed_permanent,
-                                        completed_at,
-                                        last_error_kind: report.last_error_kind,
-                                        error: None,
-                                    });
+                                    let uploaded_any = report.uploaded > 0;
+                                    finish_flush(
+                                        OutboxFlushSnapshot {
+                                            seq: flush_seq,
+                                            trigger_seq: acked_trigger_seq,
+                                            ignore_backoff,
+                                            attempted: report.attempted,
+                                            uploaded: report.uploaded,
+                                            deduplicated: report.deduplicated,
+                                            retryable_failed: report.retryable_failed,
+                                            permanent_failed: report.permanent_failed,
+                                            remaining_pending: summary.pending,
+                                            remaining_failed: summary.failed_permanent,
+                                            completed_at,
+                                            last_error_kind: report.last_error_kind,
+                                            error: None,
+                                        },
+                                        Some(recent_now),
+                                    );
+                                    if uploaded_any {
+                                        // Allow an earlier job-status check right after upload.
+                                        last_job_poll = Instant::now()
+                                            .checked_sub(JOB_STATUS_POLL_INTERVAL)
+                                            .unwrap_or_else(Instant::now);
+                                    }
                                 }
                                 Err(err) => {
                                     eprintln!("daemon: outbox uploader error: {err:#}");
                                     let safe_err =
                                         classify_safe_error_summary(&format!("{err:#}"));
-                                    finish_flush(OutboxFlushSnapshot {
-                                        seq: flush_seq,
-                                        trigger_seq: acked_trigger_seq,
-                                        ignore_backoff,
-                                        attempted: 0,
-                                        uploaded: 0,
-                                        deduplicated: 0,
-                                        retryable_failed: 0,
-                                        permanent_failed: 0,
-                                        remaining_pending: summary.pending,
-                                        remaining_failed: summary.failed_permanent,
-                                        completed_at,
-                                        last_error_kind: Some(safe_err.clone()),
-                                        error: Some(safe_err),
-                                    });
+                                    finish_flush(
+                                        OutboxFlushSnapshot {
+                                            seq: flush_seq,
+                                            trigger_seq: acked_trigger_seq,
+                                            ignore_backoff,
+                                            attempted: 0,
+                                            uploaded: 0,
+                                            deduplicated: 0,
+                                            retryable_failed: 0,
+                                            permanent_failed: 0,
+                                            remaining_pending: summary.pending,
+                                            remaining_failed: summary.failed_permanent,
+                                            completed_at,
+                                            last_error_kind: Some(safe_err.clone()),
+                                            error: Some(safe_err),
+                                        },
+                                        Some(recent_now),
+                                    );
                                 }
+                            }
+                        }
+
+                        if !shutdown_bg.load(Ordering::Acquire)
+                            && current_gen == generation_bg.load(Ordering::Acquire)
+                            && last_job_poll.elapsed() >= JOB_STATUS_POLL_INTERVAL
+                        {
+                            last_job_poll = Instant::now();
+                            if let Some(updated_recent) =
+                                poll_active_recent_jobs(uploader, &recent_store, &reconfig_abort_bg)
+                            {
+                                set_recent(updated_recent);
                             }
                         }
                     } else if is_manual_trigger {
@@ -1740,21 +2115,24 @@ impl UploaderHandle {
                         flush_seq = flush_seq.saturating_add(1);
                         acked_trigger_seq = acked_trigger_seq.max(batch_trigger_seq);
                         let completed_at = format_rfc3339_utc(now_utc()).unwrap_or_default();
-                        finish_flush(OutboxFlushSnapshot {
-                            seq: flush_seq,
-                            trigger_seq: acked_trigger_seq,
-                            ignore_backoff,
-                            attempted: 0,
-                            uploaded: 0,
-                            deduplicated: 0,
-                            retryable_failed: 0,
-                            permanent_failed: 0,
-                            remaining_pending: summary.pending,
-                            remaining_failed: summary.failed_permanent,
-                            completed_at,
-                            last_error_kind: None,
-                            error: Some("server_not_configured".to_owned()),
-                        });
+                        finish_flush(
+                            OutboxFlushSnapshot {
+                                seq: flush_seq,
+                                trigger_seq: acked_trigger_seq,
+                                ignore_backoff,
+                                attempted: 0,
+                                uploaded: 0,
+                                deduplicated: 0,
+                                retryable_failed: 0,
+                                permanent_failed: 0,
+                                remaining_pending: summary.pending,
+                                remaining_failed: summary.failed_permanent,
+                                completed_at,
+                                last_error_kind: None,
+                                error: Some("server_not_configured".to_owned()),
+                            },
+                            None,
+                        );
                     } else {
                         set_flushing(false);
                     }
@@ -1772,21 +2150,17 @@ impl UploaderHandle {
                         rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
                     };
                     match wait_res {
-                        Ok(UploaderCommand::Reconfigure {
-                            uploader,
-                            generation,
-                        }) => {
-                            current_uploader = uploader.map(|u| *u);
-                            current_gen = generation;
+                        Ok(cmd) => {
+                            if handle_side_command(
+                                cmd,
+                                &mut current_uploader,
+                                &mut current_gen,
+                                &mut next_ignore_backoff,
+                                &mut pending_trigger_seq,
+                            ) {
+                                break;
+                            }
                         }
-                        Ok(UploaderCommand::Trigger {
-                            ignore_backoff,
-                            trigger_seq,
-                        }) => {
-                            next_ignore_backoff |= ignore_backoff;
-                            pending_trigger_seq = pending_trigger_seq.max(trigger_seq);
-                        }
-                        Ok(UploaderCommand::Shutdown) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
@@ -1811,6 +2185,35 @@ impl UploaderHandle {
             active,
             handle: Some(handle),
         })
+    }
+
+    pub(crate) fn mark_summary_notified(&self, session_id: String) {
+        let _ = self
+            .tx
+            .send(UploaderCommand::MarkSummaryNotified { session_id });
+    }
+
+    pub(crate) fn patch_remote_session_metadata(
+        &self,
+        session_id: String,
+        title_hint: Option<String>,
+        tags: Option<Vec<String>>,
+    ) -> Result<()> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(UploaderCommand::PatchRemoteSessionMetadata {
+                session_id,
+                title_hint,
+                tags,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("background uploader thread is not running"))?;
+        rx.recv_timeout(Duration::from_secs(12))
+            .map_err(|_| anyhow::anyhow!("timed out updating remote session metadata"))?
+    }
+
+    pub(crate) fn refresh_recent_uploads(&self) {
+        let _ = self.tx.send(UploaderCommand::RefreshRecentUploads);
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -1965,26 +2368,83 @@ pub(crate) fn should_evaluate_meeting_detector(
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+type PendingMetadataPatch = (Option<String>, Option<Vec<String>>);
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) struct SealingHandle {
     tx: Option<mpsc::Sender<StagedSessionForSeal>>,
     pending_count: Arc<AtomicUsize>,
+    in_flight_ids: Arc<Mutex<Vec<String>>>,
+    pending_metadata: Arc<Mutex<HashMap<String, PendingMetadataPatch>>>,
+    last_sealed: Arc<Mutex<Option<RecentSessionRef>>>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 impl SealingHandle {
-    pub(crate) fn spawn(uploader_tx: mpsc::Sender<UploaderCommand>) -> Result<Self> {
+    pub(crate) fn spawn(
+        data_dir: PathBuf,
+        uploader_tx: mpsc::Sender<UploaderCommand>,
+    ) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<StagedSessionForSeal>();
         let pending_count = Arc::new(AtomicUsize::new(0));
+        let in_flight_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let pending_metadata: Arc<Mutex<HashMap<String, PendingMetadataPatch>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let last_sealed: Arc<Mutex<Option<RecentSessionRef>>> = Arc::new(Mutex::new(None));
+
         let pending_bg = Arc::clone(&pending_count);
+        let in_flight_bg = Arc::clone(&in_flight_ids);
+        let pending_meta_bg = Arc::clone(&pending_metadata);
+        let last_sealed_bg = Arc::clone(&last_sealed);
 
         let handle = thread::Builder::new()
             .name("heard-sealer".to_owned())
             .spawn(move || {
+                let outbox = Outbox::new(data_dir);
                 while let Ok(staged) = rx.recv() {
                     let sid = staged.session_client_id().to_owned();
                     match staged.seal() {
-                        Ok(Some(sealed)) => {
+                        Ok(Some(mut sealed)) => {
+                            if let Some((title_hint, tags)) = pending_meta_bg
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&sealed.session_client_id)
+                                && outbox
+                                    .update_entry_metadata(
+                                        &sealed.session_client_id,
+                                        title_hint.clone(),
+                                        tags.clone(),
+                                    )
+                                    .unwrap_or(false)
+                            {
+                                if let Some(t) = title_hint {
+                                    let trimmed = t.trim().to_owned();
+                                    sealed.meta.title_hint =
+                                        (!trimmed.is_empty()).then_some(trimmed);
+                                }
+                                if let Some(tl) = tags {
+                                    let cleaned: Vec<String> = tl
+                                        .into_iter()
+                                        .map(|s| s.trim().to_owned())
+                                        .filter(|s| !s.is_empty())
+                                        .collect();
+                                    sealed.meta.tags = (!cleaned.is_empty()).then_some(cleaned);
+                                }
+                            }
+                            *last_sealed_bg.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(RecentSessionRef {
+                                    session_client_id: sealed.session_client_id.clone(),
+                                    source_app: sealed
+                                        .meta
+                                        .source_app
+                                        .clone()
+                                        .unwrap_or_else(|| "unknown".to_owned()),
+                                    title_hint: sealed.meta.title_hint.clone(),
+                                    tags: sealed.meta.tags.clone().unwrap_or_default(),
+                                    server_session_id: None,
+                                    is_recording: false,
+                                });
                             eprintln!(
                                 "daemon: background sealed session_client_id={} codec=ogg_opus frames={} path={}",
                                 sealed.session_client_id,
@@ -1997,6 +2457,10 @@ impl SealingHandle {
                             });
                         }
                         Ok(None) => {
+                            pending_meta_bg
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&sid);
                             eprintln!(
                                 "daemon: background seal discarded empty session_client_id={sid}"
                             );
@@ -2007,6 +2471,10 @@ impl SealingHandle {
                             );
                         }
                     }
+                    in_flight_bg
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|id| id != &sid);
                     pending_bg.fetch_sub(1, Ordering::AcqRel);
                 }
             })
@@ -2015,16 +2483,81 @@ impl SealingHandle {
         Ok(Self {
             tx: Some(tx),
             pending_count,
+            in_flight_ids,
+            pending_metadata,
+            last_sealed,
             handle: Some(handle),
         })
     }
 
+    pub(crate) fn queue_metadata_patch(
+        &self,
+        session_client_id: &str,
+        title_hint: Option<String>,
+        tags: Option<Vec<String>>,
+    ) -> bool {
+        let is_in_flight = self
+            .in_flight_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|id| id == session_client_id);
+        if !is_in_flight {
+            return false;
+        }
+        self.pending_metadata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_client_id.to_owned(), (title_hint, tags));
+        true
+    }
+
+    pub(crate) fn last_sealed(&self) -> Option<RecentSessionRef> {
+        self.last_sealed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn update_last_sealed_metadata(
+        &self,
+        session_client_id: &str,
+        title_hint: Option<&str>,
+        tags: Option<&[String]>,
+    ) {
+        let mut guard = self.last_sealed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut rec) = *guard
+            && rec.session_client_id == session_client_id
+        {
+            if let Some(t) = title_hint {
+                let trimmed = t.trim().to_owned();
+                rec.title_hint = (!trimmed.is_empty()).then_some(trimmed);
+            }
+            if let Some(tl) = tags {
+                rec.tags = tl
+                    .iter()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+        }
+    }
+
     pub(crate) fn enqueue(&self, staged: StagedSessionForSeal) -> Result<bool> {
         if let Some(ref tx) = self.tx {
+            let sid = staged.session_client_id().to_owned();
             self.pending_count.fetch_add(1, Ordering::AcqRel);
+            self.in_flight_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(sid.clone());
             match tx.send(staged) {
                 Ok(()) => return Ok(true),
                 Err(send_err) => {
+                    self.in_flight_ids
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|id| id != &sid);
                     self.pending_count.fetch_sub(1, Ordering::AcqRel);
                     let fallback = send_err.0;
                     eprintln!(
@@ -2050,6 +2583,268 @@ impl SealingHandle {
             let _ = handle.join();
         }
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn read_config_file_stamp(data_dir: &std::path::Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(crate::cli::config_file_path(data_dir)).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn sync_upload_alerts(
+    alerts: &mut Vec<PlatformAlert>,
+    outbox_summary: &crate::outbox::OutboxSummary,
+    last_flush: Option<&OutboxFlushSnapshot>,
+) {
+    let has_unsent = outbox_summary.pending > 0 || outbox_summary.failed_permanent > 0;
+    let flush_auth_err = last_flush.is_some_and(|f| {
+        matches!(
+            f.last_error_kind.as_deref(),
+            Some("http_401_unauthorized" | "http_403_forbidden")
+        )
+    });
+    let flush_offline_err = last_flush.is_some_and(|f| {
+        matches!(
+            f.last_error_kind.as_deref(),
+            Some("network_or_io_error" | "http_5xx_server_error" | "http_408_request_timeout")
+        )
+    });
+
+    if has_unsent && (outbox_summary.auth_failed || flush_auth_err) {
+        alerts.retain(|a| {
+            a.kind != PlatformAlertKind::UploadAuthFailed
+                && a.kind != PlatformAlertKind::UploadServerOffline
+        });
+        alerts.push(PlatformAlert {
+            kind: PlatformAlertKind::UploadAuthFailed,
+            title: "Server Authentication Failed (401)".to_owned(),
+            message: "The server rejected your auth token. Update the Auth Token in Settings, then click Upload Now or Retry Failed Uploads. Your recordings remain safely stored locally.".to_owned(),
+            silent_secs: None,
+        });
+    } else if has_unsent && (outbox_summary.server_offline || flush_offline_err) {
+        alerts.retain(|a| {
+            a.kind != PlatformAlertKind::UploadAuthFailed
+                && a.kind != PlatformAlertKind::UploadServerOffline
+        });
+        alerts.push(PlatformAlert {
+            kind: PlatformAlertKind::UploadServerOffline,
+            title: "Heard Server Offline".to_owned(),
+            message: "Unable to reach the configured Heard server. Recordings remain queued in the local outbox and will retry automatically when the server is back online.".to_owned(),
+            silent_secs: None,
+        });
+    } else if !has_unsent
+        || last_flush.is_some_and(|f| f.uploaded > 0 && f.retryable_failed == 0 && f.permanent_failed == 0)
+    {
+        alerts.retain(|a| {
+            a.kind != PlatformAlertKind::UploadAuthFailed
+                && a.kind != PlatformAlertKind::UploadServerOffline
+        });
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn resolve_auto_title_hint(
+    opts: &DaemonOptions,
+    snapshots: &[crate::detect::AudioProcessSnapshot],
+    target_bundle_id: Option<&str>,
+    app_name_hint: Option<&str>,
+) -> Option<String> {
+    if !opts.runtime_cfg.effective.capture_meeting_window_title {
+        return None;
+    }
+    let mut pids = Vec::new();
+    for snap in snapshots {
+        if snap.is_self || !snap.is_running {
+            continue;
+        }
+        let matches_target = match target_bundle_id {
+            Some(bundle) => {
+                snap.attributed.bundle_id.eq_ignore_ascii_case(bundle)
+                    || snap
+                        .raw_bundle_id
+                        .as_deref()
+                        .is_some_and(|b| b.eq_ignore_ascii_case(bundle))
+            }
+            None => opts.detector_config.classify_snapshot_match(snap).is_some(),
+        };
+        if matches_target {
+            if snap.pid > 0 && !pids.contains(&snap.pid) {
+                pids.push(snap.pid);
+            }
+            if snap.attributed.pid > 0 && !pids.contains(&snap.attributed.pid) {
+                pids.push(snap.attributed.pid);
+            }
+        }
+    }
+    crate::detect::window_title::capture_meeting_window_title(&pids, app_name_hint)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn resolve_recent_session_ref(
+    opts: &DaemonOptions,
+    active_session_id: Option<&str>,
+    active_app: Option<&str>,
+    outbox: &Outbox,
+    sealer: &SealingHandle,
+    recent_uploads: &[UploadedSessionRecord],
+) -> Option<RecentSessionRef> {
+    if let Some(sid) = active_session_id {
+        return Some(RecentSessionRef {
+            session_client_id: sid.to_owned(),
+            source_app: active_app.unwrap_or("unknown").to_owned(),
+            title_hint: opts.active_recording_title.clone(),
+            tags: opts.active_recording_tags.clone(),
+            server_session_id: None,
+            is_recording: true,
+        });
+    }
+    if let Ok(entries) = outbox.list()
+        && let Some(latest) = entries.last()
+    {
+        return Some(RecentSessionRef {
+            session_client_id: latest.session_client_id.clone(),
+            source_app: latest
+                .meta
+                .source_app
+                .clone()
+                .unwrap_or_else(|| "unknown".to_owned()),
+            title_hint: latest.meta.title_hint.clone(),
+            tags: latest.meta.tags.clone().unwrap_or_default(),
+            server_session_id: None,
+            is_recording: false,
+        });
+    }
+    if let Some(sealed) = sealer.last_sealed() {
+        if let Some(up) = recent_uploads
+            .iter()
+            .find(|r| r.session_client_id == sealed.session_client_id)
+        {
+            return Some(RecentSessionRef {
+                session_client_id: up.session_client_id.clone(),
+                source_app: up.source_app.clone(),
+                title_hint: up.summary_title.clone().or_else(|| up.title_hint.clone()),
+                tags: up.tags.clone(),
+                server_session_id: Some(up.session_id.clone()),
+                is_recording: false,
+            });
+        }
+        return Some(sealed);
+    }
+    recent_uploads.first().map(|up| RecentSessionRef {
+        session_client_id: up.session_client_id.clone(),
+        source_app: up.source_app.clone(),
+        title_hint: up.summary_title.clone().or_else(|| up.title_hint.clone()),
+        tags: up.tags.clone(),
+        server_session_id: Some(up.session_id.clone()),
+        is_recording: false,
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn apply_non_recording_session_metadata_update(
+    target_session_client_id: Option<&str>,
+    title_hint: Option<String>,
+    tags: Option<Vec<String>>,
+    outbox: &Outbox,
+    sealer: &SealingHandle,
+    uploader: &UploaderHandle,
+) -> Result<SessionMetadataUpdateOutcome> {
+    let clean_title = title_hint
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let clean_tags = tags.map(|list| {
+        list.into_iter()
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+    });
+
+    if let Some(target_sid) = target_session_client_id {
+        if sealer.queue_metadata_patch(target_sid, clean_title.clone(), clean_tags.clone()) {
+            return Ok(SessionMetadataUpdateOutcome {
+                target: SessionMetadataUpdateTarget::PendingSealing,
+                session_client_id: target_sid.to_owned(),
+                server_session_id: None,
+            });
+        }
+        if outbox.update_entry_metadata(target_sid, clean_title.clone(), clean_tags.clone())? {
+            sealer.update_last_sealed_metadata(
+                target_sid,
+                clean_title.as_deref(),
+                clean_tags.as_deref(),
+            );
+            return Ok(SessionMetadataUpdateOutcome {
+                target: SessionMetadataUpdateTarget::LocalOutbox,
+                session_client_id: target_sid.to_owned(),
+                server_session_id: None,
+            });
+        }
+        let recent = RecentUploadsStore::new(outbox.data_dir()).load();
+        if let Some(rec) = recent.iter().find(|r| r.session_client_id == target_sid) {
+            uploader.patch_remote_session_metadata(
+                rec.session_id.clone(),
+                clean_title,
+                clean_tags,
+            )?;
+            return Ok(SessionMetadataUpdateOutcome {
+                target: SessionMetadataUpdateTarget::RemoteServer,
+                session_client_id: rec.session_client_id.clone(),
+                server_session_id: Some(rec.session_id.clone()),
+            });
+        }
+        bail!("session {target_sid} not found in active recording, outbox, or recent uploads");
+    }
+
+    if let Ok(entries) = outbox.list()
+        && let Some(latest) = entries.last()
+        && outbox.update_entry_metadata(
+            &latest.session_client_id,
+            clean_title.clone(),
+            clean_tags.clone(),
+        )?
+    {
+        sealer.update_last_sealed_metadata(
+            &latest.session_client_id,
+            clean_title.as_deref(),
+            clean_tags.as_deref(),
+        );
+        return Ok(SessionMetadataUpdateOutcome {
+            target: SessionMetadataUpdateTarget::LocalOutbox,
+            session_client_id: latest.session_client_id.clone(),
+            server_session_id: None,
+        });
+    }
+
+    if let Some(sealed) = sealer.last_sealed()
+        && sealer.queue_metadata_patch(
+            &sealed.session_client_id,
+            clean_title.clone(),
+            clean_tags.clone(),
+        )
+    {
+        return Ok(SessionMetadataUpdateOutcome {
+            target: SessionMetadataUpdateTarget::PendingSealing,
+            session_client_id: sealed.session_client_id,
+            server_session_id: None,
+        });
+    }
+
+    let recent = RecentUploadsStore::new(outbox.data_dir()).load();
+    if let Some(latest_up) = recent.first() {
+        uploader.patch_remote_session_metadata(
+            latest_up.session_id.clone(),
+            clean_title,
+            clean_tags,
+        )?;
+        return Ok(SessionMetadataUpdateOutcome {
+            target: SessionMetadataUpdateTarget::RemoteServer,
+            session_client_id: latest_up.session_client_id.clone(),
+            server_session_id: Some(latest_up.session_id.clone()),
+        });
+    }
+
+    bail!("no active or recent meeting session available to annotate")
 }
 
 #[cfg(target_os = "macos")]
@@ -2764,6 +3559,7 @@ where
     } else {
         ctx.opts.runtime_cfg.apply_prepared_in_memory(prepared)
     };
+    ctx.opts.config_revision = ctx.opts.config_revision.wrapping_add(1);
 
     let mut warnings = Vec::new();
 
@@ -2959,6 +3755,8 @@ fn handle_macos_control_request(
     match req {
         ControlRequest::Status => {
             let summary = ctx.outbox.summary().unwrap_or_default();
+            let uploader_status = ctx.uploader.status_snapshot();
+            let latest_upload = uploader_status.recent_uploads.first();
             let (active_app, dur_sec) = match ctx.active_capture.as_ref() {
                 Some(cap)
                     if matches!(
@@ -2980,6 +3778,10 @@ fn handle_macos_control_request(
                     outbox_pending: summary.pending,
                     outbox_failed: summary.failed_permanent,
                     server_configured: ctx.opts.runtime_cfg.effective.server_url.is_some(),
+                    active_upload: uploader_status.active_upload,
+                    outbox_last_error: summary.last_error,
+                    last_uploaded_session_id: latest_upload.map(|r| r.session_id.clone()),
+                    last_uploaded_job_id: latest_upload.map(|r| r.job_id.clone()),
                 }),
                 blacklist: None,
                 whitelist: None,
@@ -2996,15 +3798,28 @@ fn handle_macos_control_request(
             ) {
                 return ControlResponse::err("recorder is already recording");
             }
+            let effective_title = title_hint
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    resolve_auto_title_hint(
+                        ctx.opts,
+                        ctx.process_watcher.latest_snapshots(),
+                        None,
+                        None,
+                    )
+                });
             let mut chunk_cfg = ChunkedSessionConfig::new(
                 ctx.opts.data_dir.clone(),
                 "unknown",
                 ctx.opts.sample_rate,
                 ctx.opts.runtime_cfg.effective.chunk_secs,
             );
-            chunk_cfg.title_hint = title_hint;
-            chunk_cfg.tags = tags;
+            chunk_cfg.title_hint = effective_title.clone();
+            chunk_cfg.tags = tags.clone();
             let sid = chunk_cfg.session_client_id.clone();
+            ctx.opts.active_recording_title = effective_title;
+            ctx.opts.active_recording_tags = tags;
 
             if ctx.state_machine.state() == RecorderState::StandbyPreRoll
                 && let Some(ref mut cap) = *ctx.active_capture
@@ -3159,6 +3974,64 @@ fn handle_macos_control_request(
                     }
                 }
                 Err(err) => ControlResponse::err(format!("failed to seal recording: {err:#}")),
+            }
+        }
+        ControlRequest::FocusSettings => {
+            if let Some(ref cb) = ctx.opts.focus_window_callback {
+                cb();
+                ControlResponse {
+                    ok: true,
+                    error: None,
+                    status: None,
+                    blacklist: None,
+                    whitelist: None,
+                    config: None,
+                    session_client_id: None,
+                    message: Some("focused existing heard-desktop window".to_owned()),
+                    warnings: Vec::new(),
+                }
+            } else {
+                ControlResponse::err("headless heard-recorder daemon has no GUI window")
+            }
+        }
+        ControlRequest::RetryFailedOutbox => match ctx.outbox.reset_failed_permanent() {
+            Ok(reset_count) => {
+                if reset_count > 0 {
+                    let _ = ctx.uploader.try_trigger_with_options(true);
+                }
+                ControlResponse {
+                    ok: true,
+                    error: None,
+                    status: None,
+                    blacklist: None,
+                    whitelist: None,
+                    config: None,
+                    session_client_id: None,
+                    message: Some(format!("requeued {reset_count} failed outbox entries")),
+                    warnings: Vec::new(),
+                }
+            }
+            Err(err) => ControlResponse::err(format!("failed to requeue outbox entries: {err:#}")),
+        },
+        ControlRequest::UpdateSessionMetadata {
+            session_client_id,
+            title_hint,
+            tags,
+        } => {
+            let res = update_macos_session_metadata(ctx, session_client_id, title_hint, tags);
+            match res {
+                Ok(outcome) => ControlResponse {
+                    ok: true,
+                    error: None,
+                    status: None,
+                    blacklist: None,
+                    whitelist: None,
+                    config: None,
+                    session_client_id: Some(outcome.session_client_id),
+                    message: Some("session metadata updated".to_owned()),
+                    warnings: Vec::new(),
+                },
+                Err(err) => ControlResponse::err(format!("{err:#}")),
             }
         }
         ControlRequest::BlacklistGet => ControlResponse {
@@ -3535,6 +4408,51 @@ fn dispatch_macos_runtime_command(
             let _ = reply.send(res);
             false
         }
+        RuntimeCommand::RetryFailedOutbox { meta, reply } => {
+            if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                let _ = reply.send(Err(anyhow::anyhow!(
+                    "retry_failed_outbox expired or cancelled"
+                )));
+                return false;
+            }
+            let res = (|| {
+                let reset_count = ctx.outbox.reset_failed_permanent()?;
+                let trigger_seq = if reset_count > 0 {
+                    ctx.uploader.try_trigger_with_options(true)
+                } else {
+                    None
+                };
+                Ok(RetryFailedOutboxOutcome {
+                    reset_count,
+                    trigger_seq,
+                })
+            })();
+            *cached_outbox = ctx.outbox.summary().unwrap_or_default();
+            *last_outbox_refresh = Instant::now();
+            let _ = reply.send(res);
+            false
+        }
+        RuntimeCommand::UpdateSessionMetadata {
+            session_client_id,
+            title_hint,
+            tags,
+            meta,
+            reply,
+        } => {
+            if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                let _ = reply.send(Err(anyhow::anyhow!(
+                    "update_session_metadata expired or cancelled"
+                )));
+                return false;
+            }
+            let res = update_macos_session_metadata(ctx, session_client_id, title_hint, tags);
+            let _ = reply.send(res);
+            false
+        }
+        RuntimeCommand::MarkSummaryNotified { session_id } => {
+            ctx.uploader.mark_summary_notified(session_id);
+            false
+        }
         RuntimeCommand::RefreshTcc { meta, reply } => {
             if !meta.is_expired_or_cancelled(ctx.stop_requested) {
                 let was_ready = macos_auto_capture_ready(
@@ -3802,6 +4720,7 @@ where
         return ControlResponse::err(format!("failed to persist config.json: {err:#}"));
     }
     opts.runtime_cfg.sync_blacklist(&disk_cfg);
+    opts.config_revision = opts.config_revision.wrapping_add(1);
     *blacklist = opts
         .runtime_cfg
         .persisted
@@ -3901,6 +4820,7 @@ where
         return ControlResponse::err(format!("failed to persist config.json: {err:#}"));
     }
     opts.runtime_cfg.sync_whitelist(&disk_cfg);
+    opts.config_revision = opts.config_revision.wrapping_add(1);
     let dur = Duration::from_secs_f64(opts.runtime_cfg.effective.end_grace_secs);
     let next_detector_cfg = opts
         .runtime_cfg
@@ -3955,14 +4875,66 @@ fn resolve_probe_token_for_url(opts: &DaemonOptions, target_url: &str) -> Option
 }
 
 #[cfg(target_os = "macos")]
+fn update_macos_session_metadata(
+    ctx: &mut MacosDaemonControlState<'_>,
+    session_client_id: Option<String>,
+    title_hint: Option<String>,
+    tags: Option<Vec<String>>,
+) -> Result<SessionMetadataUpdateOutcome> {
+    let is_recording = matches!(
+        ctx.state_machine.state(),
+        RecorderState::Recording | RecorderState::RecoveringTap
+    );
+    if is_recording
+        && let Some(ref cap) = *ctx.active_capture
+        && let Some(ref active_sid) = cap.session_client_id
+        && session_client_id
+            .as_deref()
+            .is_none_or(|target| target == active_sid)
+        && cap
+            .mixer_handle
+            .update_session_metadata(title_hint.clone(), tags.clone())?
+    {
+        if let Some(ref t) = title_hint {
+            let trimmed = t.trim().to_owned();
+            ctx.opts.active_recording_title = (!trimmed.is_empty()).then_some(trimmed);
+        }
+        if let Some(ref tl) = tags {
+            ctx.opts.active_recording_tags = tl
+                .iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        return Ok(SessionMetadataUpdateOutcome {
+            target: SessionMetadataUpdateTarget::ActiveRecording,
+            session_client_id: active_sid.clone(),
+            server_session_id: None,
+        });
+    }
+    let outcome = apply_non_recording_session_metadata_update(
+        session_client_id.as_deref(),
+        title_hint,
+        tags,
+        ctx.outbox,
+        ctx.sealer,
+        ctx.uploader,
+    )?;
+    ctx.uploader.refresh_recent_uploads();
+    Ok(outcome)
+}
+
+#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn build_macos_status_snapshot(
     opts: &DaemonOptions,
     state_machine: &StateMachine,
     active_capture: &Option<ActiveDaemonCapture>,
+    outbox: &Outbox,
     outbox_summary: &crate::outbox::OutboxSummary,
     uploader_status: &UploaderStatusSnapshot,
     sealer_pending: usize,
+    sealer: Option<&SealingHandle>,
     audio_snapshots: &[crate::detect::AudioProcessSnapshot],
     blacklist: &BlacklistConfig,
     ipc_endpoint: &str,
@@ -3997,6 +4969,26 @@ fn build_macos_status_snapshot(
     let explicit_or_persisted_token =
         auth_token_is_configured(opts.runtime_cfg.effective.auth_token.as_deref());
     let effective_loopback_discovered = !explicit_or_persisted_token && loopback_token_discovered;
+    let recent_session = sealer.and_then(|s| {
+        resolve_recent_session_ref(
+            opts,
+            active_session_id.as_deref(),
+            active_app.as_deref(),
+            outbox,
+            s,
+            &uploader_status.recent_uploads,
+        )
+    });
+    let outbox_last_error = outbox_summary.last_error.clone().or_else(|| {
+        if outbox_summary.pending > 0 || outbox_summary.failed_permanent > 0 {
+            uploader_status
+                .last_flush
+                .as_ref()
+                .and_then(|f| f.last_error_kind.clone())
+        } else {
+            None
+        }
+    });
     RuntimeStatusSnapshot {
         state: state_machine.state().to_string(),
         active_meeting_app: active_app,
@@ -4004,7 +4996,12 @@ fn build_macos_status_snapshot(
         outbox_pending: outbox_summary.pending,
         outbox_failed: outbox_summary.failed_permanent,
         outbox_flushing: uploader_status.flushing,
+        active_upload: uploader_status.active_upload.clone(),
+        outbox_last_error,
         last_outbox_flush: uploader_status.last_flush.clone(),
+        recent_uploads: uploader_status.recent_uploads.clone(),
+        recent_session,
+        config_revision: opts.config_revision,
         server_configured: opts.runtime_cfg.effective.server_url.is_some(),
         server_url: opts.runtime_cfg.effective.server_url.clone(),
         server_url_override_active: opts.runtime_cfg.server_url_override_active,
@@ -4050,6 +5047,9 @@ fn run_macos_daemon_loop(
         if stop_requested.load(Ordering::Acquire) {
             bail!("startup cancelled by termination signal");
         }
+        // Acquire exclusive control lock and bind ControlServer BEFORE running crash recovery
+        // so duplicate daemon launches fail fast without racing on staging/outbox files.
+        let control_server = ControlServer::bind(&startup.data_dir)?;
         let recovery = recover_incomplete_sessions(&startup.data_dir)?;
         log_recovery_report(&recovery);
 
@@ -4071,7 +5071,6 @@ fn run_macos_daemon_loop(
         if stop_requested.load(Ordering::Acquire) {
             bail!("startup cancelled by termination signal");
         }
-        let control_server = ControlServer::bind(&startup.data_dir)?;
         let end_grace_period =
             validate_positive_duration("end_grace_secs", runtime_cfg.effective.end_grace_secs)?;
         let blacklist = runtime_cfg
@@ -4089,6 +5088,10 @@ fn run_macos_daemon_loop(
             no_default_blacklist: startup.no_default_blacklist,
             detector_config,
             runtime_cfg,
+            config_revision: 1,
+            focus_window_callback: startup.focus_window_callback,
+            active_recording_title: None,
+            active_recording_tags: Vec::new(),
         };
 
         let outbox = Outbox::new(opts.data_dir.clone());
@@ -4096,7 +5099,7 @@ fn run_macos_daemon_loop(
         let initial_uploader =
             build_uploader_for_config(&opts.runtime_cfg.effective, &opts.data_dir)?;
         let uploader = UploaderHandle::spawn(opts.data_dir.clone(), initial_uploader)?;
-        let sealer = SealingHandle::spawn(uploader.trigger_sender())?;
+        let sealer = SealingHandle::spawn(opts.data_dir.clone(), uploader.trigger_sender())?;
         if !recovery.recovered.is_empty() {
             uploader.trigger();
         }
@@ -4191,6 +5194,8 @@ fn run_macos_daemon_loop(
     let mut last_snapshot_publish = Instant::now();
     let mut last_sealing_count = sealer.pending_count();
     let mut last_uploader_state_version = uploader.state_version();
+    let mut last_config_stamp = read_config_file_stamp(&opts.data_dir);
+    sync_upload_alerts(&mut alerts, &cached_outbox, None);
 
     if let Some(ref sh) = shared {
         let uploader_status = uploader.status_snapshot();
@@ -4198,9 +5203,11 @@ fn run_macos_daemon_loop(
             &opts,
             &state_machine,
             &active_capture,
+            &outbox,
             &cached_outbox,
             &uploader_status,
             sealer.pending_count(),
+            Some(&sealer),
             process_watcher.latest_snapshots(),
             &blacklist,
             &ipc_endpoint,
@@ -4380,12 +5387,29 @@ fn run_macos_daemon_loop(
                     if opts.runtime_cfg.effective.auto_detect =>
                 {
                     let app_label = ev.source_app_label();
-                    let chunk_cfg = ChunkedSessionConfig::new(
+                    let (target_bundle, app_name_hint) = match ev {
+                        MeetingEvent::MeetingStarted {
+                            bundle_id,
+                            app_name,
+                            ..
+                        } => (Some(bundle_id.as_str()), Some(app_name.as_str())),
+                        _ => (None, None),
+                    };
+                    let auto_title = resolve_auto_title_hint(
+                        &opts,
+                        process_watcher.latest_snapshots(),
+                        target_bundle,
+                        app_name_hint,
+                    );
+                    let mut chunk_cfg = ChunkedSessionConfig::new(
                         opts.data_dir.clone(),
                         &app_label,
                         opts.sample_rate,
                         opts.runtime_cfg.effective.chunk_secs,
                     );
+                    chunk_cfg.title_hint = auto_title.clone();
+                    opts.active_recording_title = auto_title;
+                    opts.active_recording_tags.clear();
                     let sid = chunk_cfg.session_client_id.clone();
                     if state_machine.state() == RecorderState::StandbyPreRoll
                         && let Some(ref mut cap) = active_capture
@@ -4611,6 +5635,8 @@ fn run_macos_daemon_loop(
                 last_sealing_count = sealing_now;
                 last_uploader_state_version = uploader_state_version;
                 cached_outbox = outbox.summary().unwrap_or_default();
+                let up_snap = uploader.status_snapshot();
+                sync_upload_alerts(&mut alerts, &cached_outbox, up_snap.last_flush.as_ref());
                 last_outbox_refresh = now;
                 force_publish = true;
             } else if now.saturating_duration_since(last_outbox_refresh) >= OUTBOX_REFRESH_INTERVAL
@@ -4620,6 +5646,41 @@ fn run_macos_daemon_loop(
                 if next_discovered != cached_loopback_token_discovered {
                     cached_loopback_token_discovered = next_discovered;
                     force_publish = true;
+                }
+                let next_config_stamp = read_config_file_stamp(&opts.data_dir);
+                if next_config_stamp != last_config_stamp {
+                    last_config_stamp = next_config_stamp;
+                    if let Ok(_lock) = ConfigDirLock::acquire_cancellable(
+                        &opts.data_dir,
+                        Instant::now() + Duration::from_millis(250),
+                        &stop_requested,
+                        None,
+                    ) && let Ok(prepared) = opts.runtime_cfg.prepare_disk_reload(
+                        &opts.data_dir,
+                        &opts.extra_exclude_apps,
+                        opts.no_default_blacklist,
+                    ) {
+                        let mut ctx = MacosDaemonControlState {
+                            opts: &mut opts,
+                            outbox: &outbox,
+                            blacklist: &mut blacklist,
+                            uploader: &mut uploader,
+                            sealer: &sealer,
+                            process_watcher: &process_watcher,
+                            meeting_detector: &mut meeting_detector,
+                            state_machine: &mut state_machine,
+                            active_capture: &mut active_capture,
+                            stop_requested: &stop_requested,
+                            alerts: &mut alerts,
+                            capture_availability: &mut capture_availability,
+                            failed_auto_start_target: &mut failed_auto_start_target,
+                            cached_tcc: &mut cached_tcc,
+                            #[cfg(test)]
+                            hooks: hooks.as_ref(),
+                        };
+                        let _ = apply_macos_prepared_reload(&mut ctx, prepared, false, None);
+                        force_publish = true;
+                    }
                 }
                 last_outbox_refresh = now;
             }
@@ -4640,9 +5701,11 @@ fn run_macos_daemon_loop(
                     &opts,
                     &state_machine,
                     &active_capture,
+                    &outbox,
                     &cached_outbox,
                     &uploader_status,
                     sealing_now,
+                    Some(&sealer),
                     process_watcher.latest_snapshots(),
                     &blacklist,
                     &ipc_endpoint,
@@ -4694,6 +5757,7 @@ fn run_macos_daemon_loop(
                     #[cfg(test)]
                     hooks.as_ref(),
                 );
+                last_config_stamp = read_config_file_stamp(&opts.data_dir);
                 cached_loopback_token_discovered = is_loopback_token_discovered(&opts);
                 if let Some(ref sh) = shared {
                     let uploader_status = uploader.status_snapshot();
@@ -4701,9 +5765,11 @@ fn run_macos_daemon_loop(
                         &opts,
                         &state_machine,
                         &active_capture,
+                        &outbox,
                         &cached_outbox,
                         &uploader_status,
                         sealer.pending_count(),
+                        Some(&sealer),
                         process_watcher.latest_snapshots(),
                         &blacklist,
                         &ipc_endpoint,
@@ -4747,6 +5813,7 @@ fn run_macos_daemon_loop(
                     #[cfg(test)]
                     hooks.as_ref(),
                 );
+                last_config_stamp = read_config_file_stamp(&opts.data_dir);
                 cached_loopback_token_discovered = is_loopback_token_discovered(&opts);
                 if let Some(ref sh) = shared {
                     let uploader_status = uploader.status_snapshot();
@@ -4754,9 +5821,11 @@ fn run_macos_daemon_loop(
                         &opts,
                         &state_machine,
                         &active_capture,
+                        &outbox,
                         &cached_outbox,
                         &uploader_status,
                         sealer.pending_count(),
+                        Some(&sealer),
                         process_watcher.latest_snapshots(),
                         &blacklist,
                         &ipc_endpoint,
@@ -4801,9 +5870,11 @@ fn run_macos_daemon_loop(
             &opts,
             &state_machine,
             &active_capture,
+            &outbox,
             &outbox.summary().unwrap_or_default(),
             &final_uploader_status,
             0,
+            None,
             &[],
             &blacklist,
             &ipc_endpoint,
@@ -4824,16 +5895,18 @@ pub mod windows_runtime {
     use super::{
         CaptureAvailability, CommandMeta, ConfigApplyOutcome, ConfigApplyWarning,
         ConfigApplyWarningKind, DaemonOptions, OUTBOX_REFRESH_INTERVAL, PlatformAlert,
-        PlatformAlertKind, RING_BUFFER_CAPACITY, RetryCaptureOutcome, RuntimeCommand,
-        RuntimeShared, RuntimeStartupArgs, RuntimeStatusSnapshot, SNAPSHOT_IDLE_REFRESH_INTERVAL,
-        SNAPSHOT_RECORDING_REFRESH_INTERVAL, SealingHandle, UPLOADER_SHUTDOWN_GRACE,
-        UploaderHandle, UploaderStatusSnapshot, build_uploader_for_config,
-        classify_capture_start_error, clear_alert,
-        is_loopback_token_discovered, log_recovery_report, record_background_capture_failure,
-        record_capture_ready,
+        PlatformAlertKind, RING_BUFFER_CAPACITY, RetryCaptureOutcome, RetryFailedOutboxOutcome,
+        RuntimeCommand, RuntimeShared, RuntimeStartupArgs, RuntimeStatusSnapshot,
+        SNAPSHOT_IDLE_REFRESH_INTERVAL, SNAPSHOT_RECORDING_REFRESH_INTERVAL, SealingHandle,
+        SessionMetadataUpdateOutcome, SessionMetadataUpdateTarget, UPLOADER_SHUTDOWN_GRACE,
+        UploaderHandle, UploaderStatusSnapshot, apply_non_recording_session_metadata_update,
+        build_uploader_for_config, classify_capture_start_error, clear_alert,
+        is_loopback_token_discovered, log_recovery_report, read_config_file_stamp,
+        record_background_capture_failure, record_capture_ready,
         record_capture_ready_and_reconcile_auto_start, record_capture_start_failure,
-        record_input_endpoint_detected_and_reconcile_auto_start, resolve_probe_token_for_url,
-        should_evaluate_meeting_detector, upsert_alert, validate_positive_duration,
+        record_input_endpoint_detected_and_reconcile_auto_start, resolve_auto_title_hint,
+        resolve_probe_token_for_url, resolve_recent_session_ref, should_evaluate_meeting_detector,
+        sync_upload_alerts, upsert_alert, validate_positive_duration,
     };
     use crate::capture::mic::is_no_input_device_error;
     use crate::capture::windows_fallback::{
@@ -5641,6 +6714,7 @@ pub mod windows_runtime {
         } else {
             ctx.opts.runtime_cfg.apply_prepared_in_memory(prepared)
         };
+        ctx.opts.config_revision = ctx.opts.config_revision.wrapping_add(1);
 
         let mut warnings = Vec::new();
 
@@ -5856,6 +6930,8 @@ pub mod windows_runtime {
         match req {
             ControlRequest::Status => {
                 let summary = ctx.outbox.summary().unwrap_or_default();
+                let uploader_status = ctx.uploader.status_snapshot();
+                let latest_upload = uploader_status.recent_uploads.first();
                 let (active_app, dur_sec) = match ctx.active_capture.as_ref() {
                     Some(cap)
                         if matches!(
@@ -5877,6 +6953,10 @@ pub mod windows_runtime {
                         outbox_pending: summary.pending,
                         outbox_failed: summary.failed_permanent,
                         server_configured: ctx.opts.runtime_cfg.effective.server_url.is_some(),
+                        active_upload: uploader_status.active_upload,
+                        outbox_last_error: summary.last_error,
+                        last_uploaded_session_id: latest_upload.map(|r| r.session_id.clone()),
+                        last_uploaded_job_id: latest_upload.map(|r| r.job_id.clone()),
                     }),
                     blacklist: None,
                     whitelist: None,
@@ -5893,15 +6973,28 @@ pub mod windows_runtime {
                 ) {
                     return ControlResponse::err("recorder is already recording");
                 }
+                let effective_title = title_hint
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        resolve_auto_title_hint(
+                            ctx.opts,
+                            ctx.process_watcher.latest_snapshots(),
+                            None,
+                            None,
+                        )
+                    });
                 let mut chunk_cfg = ChunkedSessionConfig::new(
                     ctx.opts.data_dir.clone(),
                     "unknown",
                     ctx.opts.sample_rate,
                     ctx.opts.runtime_cfg.effective.chunk_secs,
                 );
-                chunk_cfg.title_hint = title_hint;
-                chunk_cfg.tags = tags;
+                chunk_cfg.title_hint = effective_title.clone();
+                chunk_cfg.tags = tags.clone();
                 let sid = chunk_cfg.session_client_id.clone();
+                ctx.opts.active_recording_title = effective_title;
+                ctx.opts.active_recording_tags = tags;
 
                 if ctx.state_machine.state() == RecorderState::StandbyPreRoll
                     && let Some(ref mut cap) = *ctx.active_capture
@@ -6116,6 +7209,67 @@ pub mod windows_runtime {
                         }
                     }
                     Err(err) => ControlResponse::err(format!("failed to seal recording: {err:#}")),
+                }
+            }
+            ControlRequest::FocusSettings => {
+                if let Some(ref cb) = ctx.opts.focus_window_callback {
+                    cb();
+                    ControlResponse {
+                        ok: true,
+                        error: None,
+                        status: None,
+                        blacklist: None,
+                        whitelist: None,
+                        config: None,
+                        session_client_id: None,
+                        message: Some("focused existing heard-desktop window".to_owned()),
+                        warnings: Vec::new(),
+                    }
+                } else {
+                    ControlResponse::err("headless heard-recorder daemon has no GUI window")
+                }
+            }
+            ControlRequest::RetryFailedOutbox => match ctx.outbox.reset_failed_permanent() {
+                Ok(reset_count) => {
+                    if reset_count > 0 {
+                        let _ = ctx.uploader.try_trigger_with_options(true);
+                    }
+                    ControlResponse {
+                        ok: true,
+                        error: None,
+                        status: None,
+                        blacklist: None,
+                        whitelist: None,
+                        config: None,
+                        session_client_id: None,
+                        message: Some(format!("requeued {reset_count} failed outbox entries")),
+                        warnings: Vec::new(),
+                    }
+                }
+                Err(err) => {
+                    ControlResponse::err(format!("failed to requeue outbox entries: {err:#}"))
+                }
+            },
+            ControlRequest::UpdateSessionMetadata {
+                session_client_id,
+                title_hint,
+                tags,
+            } => {
+                let res =
+                    update_windows_session_metadata(ctx, session_client_id, title_hint, tags);
+                match res {
+                    Ok(outcome) => ControlResponse {
+                        ok: true,
+                        error: None,
+                        status: None,
+                        blacklist: None,
+                        whitelist: None,
+                        config: None,
+                        session_client_id: Some(outcome.session_client_id),
+                        message: Some("session metadata updated".to_owned()),
+                        warnings: Vec::new(),
+                    },
+                    Err(err) => ControlResponse::err(format!("{err:#}")),
                 }
             }
             ControlRequest::BlacklistGet => ControlResponse {
@@ -6453,6 +7607,52 @@ pub mod windows_runtime {
                 let _ = reply.send(res);
                 false
             }
+            RuntimeCommand::RetryFailedOutbox { meta, reply } => {
+                if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                    let _ = reply.send(Err(anyhow::anyhow!(
+                        "retry_failed_outbox expired or cancelled"
+                    )));
+                    return false;
+                }
+                let res = (|| {
+                    let reset_count = ctx.outbox.reset_failed_permanent()?;
+                    let trigger_seq = if reset_count > 0 {
+                        ctx.uploader.try_trigger_with_options(true)
+                    } else {
+                        None
+                    };
+                    Ok(RetryFailedOutboxOutcome {
+                        reset_count,
+                        trigger_seq,
+                    })
+                })();
+                *cached_outbox = ctx.outbox.summary().unwrap_or_default();
+                *last_outbox_refresh = Instant::now();
+                let _ = reply.send(res);
+                false
+            }
+            RuntimeCommand::UpdateSessionMetadata {
+                session_client_id,
+                title_hint,
+                tags,
+                meta,
+                reply,
+            } => {
+                if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                    let _ = reply.send(Err(anyhow::anyhow!(
+                        "update_session_metadata expired or cancelled"
+                    )));
+                    return false;
+                }
+                let res =
+                    update_windows_session_metadata(ctx, session_client_id, title_hint, tags);
+                let _ = reply.send(res);
+                false
+            }
+            RuntimeCommand::MarkSummaryNotified { session_id } => {
+                ctx.uploader.mark_summary_notified(session_id);
+                false
+            }
             RuntimeCommand::RefreshTcc { meta, reply } => {
                 if !meta.is_expired_or_cancelled(ctx.stop_requested) {
                     let _ = reply.send(None);
@@ -6629,14 +7829,65 @@ pub mod windows_runtime {
         }
     }
 
+    fn update_windows_session_metadata(
+        ctx: &mut WindowsDaemonControlState<'_>,
+        session_client_id: Option<String>,
+        title_hint: Option<String>,
+        tags: Option<Vec<String>>,
+    ) -> Result<SessionMetadataUpdateOutcome> {
+        let is_recording = matches!(
+            ctx.state_machine.state(),
+            RecorderState::Recording | RecorderState::RecoveringTap
+        );
+        if is_recording
+            && let Some(ref cap) = *ctx.active_capture
+            && let Some(ref active_sid) = cap.session_client_id
+            && session_client_id
+                .as_deref()
+                .is_none_or(|target| target == active_sid)
+            && cap
+                .mixer_handle
+                .update_session_metadata(title_hint.clone(), tags.clone())?
+        {
+            if let Some(ref t) = title_hint {
+                let trimmed = t.trim().to_owned();
+                ctx.opts.active_recording_title = (!trimmed.is_empty()).then_some(trimmed);
+            }
+            if let Some(ref tl) = tags {
+                ctx.opts.active_recording_tags = tl
+                    .iter()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            return Ok(SessionMetadataUpdateOutcome {
+                target: SessionMetadataUpdateTarget::ActiveRecording,
+                session_client_id: active_sid.clone(),
+                server_session_id: None,
+            });
+        }
+        let outcome = apply_non_recording_session_metadata_update(
+            session_client_id.as_deref(),
+            title_hint,
+            tags,
+            ctx.outbox,
+            ctx.sealer,
+            ctx.uploader,
+        )?;
+        ctx.uploader.refresh_recent_uploads();
+        Ok(outcome)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_windows_status_snapshot(
         opts: &DaemonOptions,
         state_machine: &StateMachine,
         active_capture: &Option<ActiveWindowsCapture>,
+        outbox: &Outbox,
         outbox_summary: &crate::outbox::OutboxSummary,
         uploader_status: &UploaderStatusSnapshot,
         sealer_pending: usize,
+        sealer: Option<&SealingHandle>,
         audio_snapshots: &[crate::detect::AudioProcessSnapshot],
         blacklist: &BlacklistConfig,
         ipc_endpoint: &str,
@@ -6679,6 +7930,26 @@ pub mod windows_runtime {
             super::auth_token_is_configured(opts.runtime_cfg.effective.auth_token.as_deref());
         let effective_loopback_discovered =
             !explicit_or_persisted_token && loopback_token_discovered;
+        let recent_session = sealer.and_then(|s| {
+            resolve_recent_session_ref(
+                opts,
+                active_session_id.as_deref(),
+                active_app.as_deref(),
+                outbox,
+                s,
+                &uploader_status.recent_uploads,
+            )
+        });
+        let outbox_last_error = outbox_summary.last_error.clone().or_else(|| {
+            if outbox_summary.pending > 0 || outbox_summary.failed_permanent > 0 {
+                uploader_status
+                    .last_flush
+                    .as_ref()
+                    .and_then(|f| f.last_error_kind.clone())
+            } else {
+                None
+            }
+        });
         RuntimeStatusSnapshot {
             state: state_machine.state().to_string(),
             active_meeting_app: active_app,
@@ -6686,7 +7957,12 @@ pub mod windows_runtime {
             outbox_pending: outbox_summary.pending,
             outbox_failed: outbox_summary.failed_permanent,
             outbox_flushing: uploader_status.flushing,
+            active_upload: uploader_status.active_upload.clone(),
+            outbox_last_error,
             last_outbox_flush: uploader_status.last_flush.clone(),
+            recent_uploads: uploader_status.recent_uploads.clone(),
+            recent_session,
+            config_revision: opts.config_revision,
             server_configured: opts.runtime_cfg.effective.server_url.is_some(),
             server_url: opts.runtime_cfg.effective.server_url.clone(),
             server_url_override_active: opts.runtime_cfg.server_url_override_active,
@@ -6726,6 +8002,9 @@ pub mod windows_runtime {
             if stop_requested.load(Ordering::Acquire) {
                 bail!("startup cancelled by termination signal");
             }
+            // Acquire exclusive control pipe BEFORE running crash recovery so duplicate
+            // daemon launches fail fast without racing on staging/outbox files.
+            let control_server = ControlServer::bind(&startup.data_dir)?;
             let recovery = recover_incomplete_sessions(&startup.data_dir)?;
             log_recovery_report(&recovery);
 
@@ -6747,7 +8026,6 @@ pub mod windows_runtime {
             if stop_requested.load(Ordering::Acquire) {
                 bail!("startup cancelled by termination signal");
             }
-            let control_server = ControlServer::bind(&startup.data_dir)?;
             let end_grace_period =
                 validate_positive_duration("end_grace_secs", runtime_cfg.effective.end_grace_secs)?;
             let blacklist = runtime_cfg
@@ -6765,6 +8043,10 @@ pub mod windows_runtime {
                 no_default_blacklist: startup.no_default_blacklist,
                 detector_config,
                 runtime_cfg,
+                config_revision: 1,
+                focus_window_callback: startup.focus_window_callback,
+                active_recording_title: None,
+                active_recording_tags: Vec::new(),
             };
 
             let outbox = Outbox::new(opts.data_dir.clone());
@@ -6772,7 +8054,7 @@ pub mod windows_runtime {
             let initial_uploader =
                 build_uploader_for_config(&opts.runtime_cfg.effective, &opts.data_dir)?;
             let uploader = UploaderHandle::spawn(opts.data_dir.clone(), initial_uploader)?;
-            let sealer = SealingHandle::spawn(uploader.trigger_sender())?;
+            let sealer = SealingHandle::spawn(opts.data_dir.clone(), uploader.trigger_sender())?;
             if !recovery.recovered.is_empty() {
                 uploader.trigger();
             }
@@ -6870,6 +8152,8 @@ pub mod windows_runtime {
         let mut last_snapshot_publish = Instant::now();
         let mut last_sealing_count = sealer.pending_count();
         let mut last_uploader_state_version = uploader.state_version();
+        let mut last_config_stamp = read_config_file_stamp(&opts.data_dir);
+        sync_upload_alerts(&mut alerts, &cached_outbox, None);
 
         if let Some(ref sh) = shared {
             let uploader_status = uploader.status_snapshot();
@@ -6877,9 +8161,11 @@ pub mod windows_runtime {
                 &opts,
                 &state_machine,
                 &active_capture,
+                &outbox,
                 &cached_outbox,
                 &uploader_status,
                 sealer.pending_count(),
+                Some(&sealer),
                 process_watcher.latest_snapshots(),
                 &blacklist,
                 &ipc_endpoint,
@@ -7006,12 +8292,29 @@ pub mod windows_runtime {
                         if opts.runtime_cfg.effective.auto_detect =>
                     {
                         let app_label = ev.source_app_label();
-                        let chunk_cfg = ChunkedSessionConfig::new(
+                        let (target_bundle, app_name_hint) = match ev {
+                            MeetingEvent::MeetingStarted {
+                                bundle_id,
+                                app_name,
+                                ..
+                            } => (Some(bundle_id.as_str()), Some(app_name.as_str())),
+                            _ => (None, None),
+                        };
+                        let auto_title = resolve_auto_title_hint(
+                            &opts,
+                            process_watcher.latest_snapshots(),
+                            target_bundle,
+                            app_name_hint,
+                        );
+                        let mut chunk_cfg = ChunkedSessionConfig::new(
                             opts.data_dir.clone(),
                             &app_label,
                             opts.sample_rate,
                             opts.runtime_cfg.effective.chunk_secs,
                         );
+                        chunk_cfg.title_hint = auto_title.clone();
+                        opts.active_recording_title = auto_title;
+                        opts.active_recording_tags.clear();
                         let sid = chunk_cfg.session_client_id.clone();
                         if state_machine.state() == RecorderState::StandbyPreRoll
                             && let Some(ref mut cap) = active_capture
@@ -7315,6 +8618,8 @@ pub mod windows_runtime {
                     last_sealing_count = sealing_now;
                     last_uploader_state_version = uploader_state_version;
                     cached_outbox = outbox.summary().unwrap_or_default();
+                    let up_snap = uploader.status_snapshot();
+                    sync_upload_alerts(&mut alerts, &cached_outbox, up_snap.last_flush.as_ref());
                     last_outbox_refresh = now;
                     force_publish = true;
                 } else if now.saturating_duration_since(last_outbox_refresh)
@@ -7325,6 +8630,39 @@ pub mod windows_runtime {
                     if next_discovered != cached_loopback_token_discovered {
                         cached_loopback_token_discovered = next_discovered;
                         force_publish = true;
+                    }
+                    let next_config_stamp = read_config_file_stamp(&opts.data_dir);
+                    if next_config_stamp != last_config_stamp {
+                        last_config_stamp = next_config_stamp;
+                        if let Ok(_lock) = ConfigDirLock::acquire_cancellable(
+                            &opts.data_dir,
+                            Instant::now() + Duration::from_millis(250),
+                            &stop_requested,
+                            None,
+                        ) && let Ok(prepared) = opts.runtime_cfg.prepare_disk_reload(
+                            &opts.data_dir,
+                            &opts.extra_exclude_apps,
+                            opts.no_default_blacklist,
+                        ) {
+                            let mut ctx = WindowsDaemonControlState {
+                                opts: &mut opts,
+                                outbox: &outbox,
+                                blacklist: &mut blacklist,
+                                uploader: &mut uploader,
+                                sealer: &sealer,
+                                process_watcher: &process_watcher,
+                                meeting_detector: &mut meeting_detector,
+                                state_machine: &mut state_machine,
+                                active_capture: &mut active_capture,
+                                stop_requested: &stop_requested,
+                                alerts: &mut alerts,
+                                capture_availability: &mut capture_availability,
+                                mic_alert_dismissed: &mut mic_alert_dismissed,
+                                failed_auto_start_target: &mut failed_auto_start_target,
+                            };
+                            let _ = apply_windows_prepared_reload(&mut ctx, prepared, false, None);
+                            force_publish = true;
+                        }
                     }
                     last_outbox_refresh = now;
                 }
@@ -7345,9 +8683,11 @@ pub mod windows_runtime {
                         &opts,
                         &state_machine,
                         &active_capture,
+                        &outbox,
                         &cached_outbox,
                         &uploader_status,
                         sealing_now,
+                        Some(&sealer),
                         process_watcher.latest_snapshots(),
                         &blacklist,
                         &ipc_endpoint,
@@ -7391,6 +8731,7 @@ pub mod windows_runtime {
                     },
                 );
                 if handled_ipc {
+                    last_config_stamp = read_config_file_stamp(&opts.data_dir);
                     cached_loopback_token_discovered = is_loopback_token_discovered(&opts);
                     if let Some(ref sh) = shared {
                         let uploader_status = uploader.status_snapshot();
@@ -7398,9 +8739,11 @@ pub mod windows_runtime {
                             &opts,
                             &state_machine,
                             &active_capture,
+                            &outbox,
                             &cached_outbox,
                             &uploader_status,
                             sealer.pending_count(),
+                            Some(&sealer),
                             process_watcher.latest_snapshots(),
                             &blacklist,
                             &ipc_endpoint,
@@ -7436,6 +8779,7 @@ pub mod windows_runtime {
                         &mut cached_outbox,
                         &mut last_outbox_refresh,
                     );
+                    last_config_stamp = read_config_file_stamp(&opts.data_dir);
                     cached_loopback_token_discovered = is_loopback_token_discovered(&opts);
                     if let Some(ref sh) = shared {
                         let uploader_status = uploader.status_snapshot();
@@ -7443,9 +8787,11 @@ pub mod windows_runtime {
                             &opts,
                             &state_machine,
                             &active_capture,
+                            &outbox,
                             &cached_outbox,
                             &uploader_status,
                             sealer.pending_count(),
+                            Some(&sealer),
                             process_watcher.latest_snapshots(),
                             &blacklist,
                             &ipc_endpoint,
@@ -7489,9 +8835,11 @@ pub mod windows_runtime {
                 &opts,
                 &state_machine,
                 &active_capture,
+                &outbox,
                 &outbox.summary().unwrap_or_default(),
                 &final_uploader_status,
                 0,
+                None,
                 &[],
                 &blacklist,
                 &ipc_endpoint,
@@ -7740,7 +9088,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (upload_tx, upload_rx) = mpsc::channel::<UploaderCommand>();
-        let sealer = SealingHandle::spawn(upload_tx).unwrap();
+        let sealer = SealingHandle::spawn(dir.clone(), upload_tx).unwrap();
         assert_eq!(sealer.pending_count(), 0);
 
         let sr = 48_000u32;
@@ -9199,10 +10547,14 @@ mod tests {
             no_default_blacklist: false,
             detector_config: detector_config.clone(),
             runtime_cfg,
+            config_revision: 1,
+            focus_window_callback: None,
+            active_recording_title: None,
+            active_recording_tags: Vec::new(),
         };
         let outbox = Outbox::new(dir.clone());
         let mut uploader = UploaderHandle::spawn(dir.clone(), None).unwrap();
-        let sealer = SealingHandle::spawn(uploader.trigger_sender()).unwrap();
+        let sealer = SealingHandle::spawn(dir.clone(), uploader.trigger_sender()).unwrap();
         let process_watcher =
             crate::detect::macos_procs::MacosAudioProcessWatcher::start(DEFAULT_HAL_DEBOUNCE)
                 .unwrap();
@@ -9363,10 +10715,14 @@ mod tests {
             no_default_blacklist: false,
             detector_config: detector_config.clone(),
             runtime_cfg,
+            config_revision: 1,
+            focus_window_callback: None,
+            active_recording_title: None,
+            active_recording_tags: Vec::new(),
         };
         let outbox = Outbox::new(dir.clone());
         let mut uploader = UploaderHandle::spawn(dir.clone(), None).unwrap();
-        let sealer = SealingHandle::spawn(uploader.trigger_sender()).unwrap();
+        let sealer = SealingHandle::spawn(dir.clone(), uploader.trigger_sender()).unwrap();
         let _ = uploader.tx.send(UploaderCommand::Shutdown);
         if let Some(handle) = uploader.handle.take() {
             let _ = handle.join();
@@ -10035,10 +11391,14 @@ mod tests {
             no_default_blacklist: false,
             detector_config: detector_config.clone(),
             runtime_cfg,
+            config_revision: 1,
+            focus_window_callback: None,
+            active_recording_title: None,
+            active_recording_tags: Vec::new(),
         };
         let outbox = Outbox::new(dir.clone());
         let mut uploader = UploaderHandle::spawn(dir.clone(), None).unwrap();
-        let sealer = SealingHandle::spawn(uploader.trigger_sender()).unwrap();
+        let sealer = SealingHandle::spawn(dir.clone(), uploader.trigger_sender()).unwrap();
         let process_watcher =
             crate::detect::macos_procs::MacosAudioProcessWatcher::start(DEFAULT_HAL_DEBOUNCE)
                 .unwrap();

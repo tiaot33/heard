@@ -1,5 +1,8 @@
 use crate::i18n::Locale;
-use crate::model::{TrayPresentation, TrayRenderKey, validated_web_console_url_for_status};
+use crate::model::{
+    TrayPresentation, TrayRenderKey, latest_ready_summary_for_status,
+    validated_web_console_url_for_status,
+};
 use heard_recorder::runtime::RuntimeStatusSnapshot;
 use nsh_core::color::rgb;
 use nsh_core::desktop::TrayTitleRun;
@@ -11,8 +14,11 @@ use std::rc::Rc;
 pub struct TrayActions {
     pub on_toggle_recording: Box<dyn Fn(bool)>,
     pub on_open_quick_start: Box<dyn Fn()>,
+    pub on_open_quick_note: Box<dyn Fn()>,
     pub on_toggle_auto_detect: Box<dyn Fn(bool)>,
     pub on_flush_outbox: Box<dyn Fn()>,
+    pub on_retry_failed_outbox: Box<dyn Fn()>,
+    pub on_open_latest_summary: Box<dyn Fn(String, String)>,
     pub on_open_web_console: Box<dyn Fn()>,
     pub on_toggle_settings: Box<dyn Fn()>,
     pub on_open_alert_details: Box<dyn Fn()>,
@@ -104,6 +110,24 @@ fn build_live_menu_items(
         );
     }
 
+    {
+        let can_annotate = is_rec || status.recent_session.is_some();
+        let note_label = if is_rec {
+            t.tray_add_note_current
+        } else {
+            t.tray_add_note_recent
+        };
+        let item = MenuItem::new(note_label).disabled(!can_annotate);
+        items.push(if can_annotate {
+            let a = Rc::clone(actions);
+            item.on_select(move || {
+                (a.on_open_quick_note)();
+            })
+        } else {
+            item
+        });
+    }
+
     items.push(MenuItem::separator());
 
     {
@@ -136,7 +160,32 @@ fn build_live_menu_items(
         });
     }
 
+    if status.outbox_failed > 0 {
+        let can_retry = status.server_configured && !status.outbox_flushing;
+        let label = format!("{} ({})", t.tray_retry_failed_uploads, status.outbox_failed);
+        let item = MenuItem::new(label).disabled(!can_retry);
+        items.push(if can_retry {
+            let a = Rc::clone(actions);
+            item.on_select(move || {
+                (a.on_retry_failed_outbox)();
+            })
+        } else {
+            item
+        });
+    }
+
     items.push(MenuItem::separator());
+
+    if let Some(ready) = latest_ready_summary_for_status(status) {
+        let a = Rc::clone(actions);
+        let url = ready.server_url;
+        let sid = ready.session_id;
+        items.push(
+            MenuItem::new(locale.fmt_tray_open_latest_summary(&ready.title)).on_select(move || {
+                (a.on_open_latest_summary)(url.clone(), sid.clone());
+            }),
+        );
+    }
 
     {
         let has_web_console = validated_web_console_url_for_status(status).is_some();
@@ -219,6 +268,14 @@ pub fn mount_tray(
                     }),
                 );
             }
+            {
+                let a = Rc::clone(&actions);
+                static_items.push(
+                    MenuItem::new(t.tray_add_note_recent).on_select(move || {
+                        (a.on_open_quick_note)();
+                    }),
+                );
+            }
             static_items.push(MenuItem::separator());
             {
                 let a = Rc::clone(&actions);
@@ -234,6 +291,14 @@ pub fn mount_tray(
                 static_items.push(MenuItem::new(t.tray_flush_outbox).on_select(move || {
                     (a.on_flush_outbox)();
                 }));
+            }
+            {
+                let a = Rc::clone(&actions);
+                static_items.push(
+                    MenuItem::new(t.tray_retry_failed_uploads).on_select(move || {
+                        (a.on_retry_failed_outbox)();
+                    }),
+                );
             }
             static_items.push(MenuItem::separator());
             {
@@ -412,8 +477,11 @@ mod tests {
                     stop_called.store(true, Ordering::Release);
                 }),
                 on_open_quick_start: Box::new(|| {}),
+                on_open_quick_note: Box::new(|| {}),
                 on_toggle_auto_detect: Box::new(|_| {}),
                 on_flush_outbox: Box::new(|| {}),
+                on_retry_failed_outbox: Box::new(|| {}),
+                on_open_latest_summary: Box::new(|_, _| {}),
                 on_open_web_console: Box::new(move || {
                     web_console_called.store(true, Ordering::Release);
                 }),
@@ -1355,5 +1423,81 @@ mod tests {
                 "uploading indicator must clear once flush finishes ({locale:?}): {items_drained:?}"
             );
         }
+    }
+
+    #[test]
+    fn tray_exposes_quick_note_retry_failed_and_open_latest_summary_items() {
+        let stop_called = Arc::new(AtomicBool::new(false));
+        let quit_called = Arc::new(AtomicBool::new(false));
+        let saw_recording = Arc::new(AtomicBool::new(false));
+        let web_console_called = Arc::new(AtomicBool::new(false));
+        TEST_HOOKS.with(|s| {
+            *s.borrow_mut() = Some(TestHooks {
+                stop_called: Arc::clone(&stop_called),
+                quit_called: Arc::clone(&quit_called),
+                saw_recording: Arc::clone(&saw_recording),
+                web_console_called: Arc::clone(&web_console_called),
+                retry_capture_called: Arc::new(AtomicBool::new(false)),
+            })
+        });
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(800.0), Points(600.0)));
+        core.set_environment(Environment {
+            os: Os::MacOs,
+            ..Default::default()
+        });
+        core.mount_root(&Root::of::<TrayTestRoot>());
+        let _ = core.commit();
+
+        let mut snap = base_status();
+        snap.server_configured = true;
+        snap.server_url = Some("https://heard.example.com".to_owned());
+        snap.outbox_failed = 2;
+        snap.outbox_last_error = Some("http_401_unauthorized".to_owned());
+        snap.recent_session = Some(heard_recorder::runtime::RecentSessionRef {
+            session_client_id: "client-99".to_owned(),
+            source_app: "zoom".to_owned(),
+            title_hint: Some("Design Sync".to_owned()),
+            tags: vec!["product".to_owned()],
+            server_session_id: Some("sess_42".to_owned()),
+            is_recording: false,
+        });
+        snap.recent_uploads = vec![heard_recorder::outbox::UploadedSessionRecord {
+            session_client_id: "client-99".to_owned(),
+            server_url: "https://heard.example.com".to_owned(),
+            session_id: "sess_42".to_owned(),
+            job_id: "job_42".to_owned(),
+            source_app: "zoom".to_owned(),
+            title_hint: Some("Design Sync".to_owned()),
+            tags: vec!["product".to_owned()],
+            uploaded_at: "2026-12-20T10:00:00Z".to_owned(),
+            deduplicated: false,
+            job_status: "done".to_owned(),
+            job_stage: Some("done".to_owned()),
+            failed_stage: None,
+            summary_title: Some("Design Sync Summary".to_owned()),
+            summary_ready_notified: false,
+            echo_detected: false,
+            echo_warning: None,
+        }];
+        push_status(&mut core, &snap);
+        let trays = extract_set_tray_menus(core.commit());
+        let (_, items) = trays.last().expect("tray emitted");
+
+        assert!(items.iter().any(|(l, _, enabled)| {
+            l == Locale::En.t().tray_add_note_recent && *enabled
+        }));
+        assert!(items.iter().any(|(l, _, enabled)| {
+            l.contains("Retry Failed Uploads (2)") && *enabled
+        }));
+        assert!(items.iter().any(|(l, _, enabled)| {
+            l.contains("Open Latest Summary: Design Sync Summary") && *enabled
+        }));
+        assert!(
+            items
+                .iter()
+                .any(|(l, _, _)| l.contains("http_401_unauthorized")),
+            "redacted last_error must be shown on outbox queue line: {items:?}"
+        );
     }
 }
