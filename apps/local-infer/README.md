@@ -28,8 +28,8 @@
 ```bash
 cargo build --manifest-path apps/local-infer/Cargo.toml --release
 
-LOCAL_INFER_API_KEY="replace-with-local-infer-secret" \
-  ./apps/local-infer/target/release/heard-local-infer
+# 同机回环零配置直接启动（默认监听 127.0.0.1:8090，无需 api_key 与配置文件）：
+./apps/local-infer/target/release/heard-local-infer
 ```
 
 ### 2. 验证健康检查与转写接口
@@ -38,30 +38,26 @@ LOCAL_INFER_API_KEY="replace-with-local-infer-secret" \
 curl -fsS http://127.0.0.1:8090/healthz
 
 curl -fsS http://127.0.0.1:8090/v1/audio/transcriptions \
-  -H "Authorization: Bearer replace-with-local-infer-secret" \
-  -F "file=@/path/to/sample.wav" \
-  -F "model=local-asr-diarize" \
+  -F "file=@/path/to/sample.ogg" \
+  -F "model=heard-local-infer" \
   -F "response_format=diarized_json" \
   -F "language=zh" \
   -F "prompt=CoreAudio, Tailscale, Silero"
 ```
 
-### 3. 零代码接入 `apps/server`
+### 3. 零配置 / 极简接入 `apps/server`
 
-保持上面 `heard-local-infer` 运行，然后修改**服务端**的 `apps/server/config.yaml` 中的 `asr` 段指向本节点地址与密钥并重启 `apps/server`（无需改动任何 Go 代码）：
+- **同机（场景 1）**：保持 `heard-local-infer` 运行并直接启动 `heard serve`，服务端自动安全探测 `http://127.0.0.1:8090/healthz` 接入，**无需写任何配置**。
+- **跨机（场景 2：公网 VPS + 家里 Mac）**：在推理节点把 `server.listen_addr` 绑到 Tailscale IP（如 `100.x.y.z:8090`）并设 `auth.api_key`，然后在**服务端** `apps/server/config.yaml` 中填写顶层 `local_infer:` 块并重启即可：
 
 ```yaml
 # 文件位置：apps/server/config.yaml（服务端配置，不是 local-infer 的配置）
-asr:
-  provider: "openai_compat"
-  base_url: "http://127.0.0.1:8090/v1" # 跨机填推理节点的 Tailscale/WireGuard 地址 http://100.x.y.z:8090/v1
+local_infer:
+  url: "http://100.x.y.z:8090"
   api_key: "replace-with-local-infer-secret"
-  # 命名须含 "diarize"（触发 diarized_json），且不以 "gpt-4o-transcribe-diarize" 开头（保留热词 prompt 透传）
-  model: "local-asr-diarize"
-  language: "zh"
 ```
 
-> 跨机部署时需把推理节点 `heard-local-infer` 自己配置中的 `server.host` 绑定到本机 Tailscale / WireGuard 虚拟网卡 IP（切勿裸露在公网），详见 [docs/usage.md](docs/usage.md)。
+> 跨机部署时需把推理节点 `heard-local-infer` 自己配置中的 `server.listen_addr` 绑定到本机 Tailscale / WireGuard 虚拟网卡 IP（切勿裸露在公网），详见 [docs/usage.md](docs/usage.md)。
 
 ---
 

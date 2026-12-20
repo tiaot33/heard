@@ -59,7 +59,6 @@ pullsync:
   plaud:
     enabled: true
     poll_interval: "7m"
-    max_file_bytes: 1048576
   anker_lark:
     enabled: true
     filter_mode: "audio_only"
@@ -129,11 +128,11 @@ pullsync:
 	if cfg.InboxPollInterval != 9*time.Second {
 		t.Errorf("InboxPollInterval = %v, want 9s", cfg.InboxPollInterval)
 	}
-	if !cfg.CorrectionEnabled || cfg.CorrectionMaxWindowTokens != 64000 {
-		t.Errorf("Correction clobbered: enabled=%v max_window=%d", cfg.CorrectionEnabled, cfg.CorrectionMaxWindowTokens)
+	if !cfg.CorrectionActive() || cfg.CorrectionMaxWindowTokens != 64000 {
+		t.Errorf("Correction clobbered: active=%v max_window=%d", cfg.CorrectionActive(), cfg.CorrectionMaxWindowTokens)
 	}
-	if !cfg.PlaudEnabled || cfg.PlaudMaxFileBytes != 1048576 {
-		t.Errorf("Plaud clobbered: enabled=%v max_file_bytes=%d", cfg.PlaudEnabled, cfg.PlaudMaxFileBytes)
+	if !cfg.PlaudEnabled {
+		t.Errorf("Plaud clobbered: enabled=%v", cfg.PlaudEnabled)
 	}
 	if !cfg.AnkerLarkEnabled || cfg.AnkerLarkFilterMode != "audio_only" || cfg.AnkerLarkPollInterval != 6*time.Minute || cfg.AnkerLarkCommandTimeout != 45*time.Second {
 		t.Errorf("AnkerLark clobbered: %+v", cfg)
@@ -153,9 +152,9 @@ pullsync:
 	if err != nil {
 		t.Fatalf("LoadLookup explicit disable failed: %v", err)
 	}
-	if disabledCfg.CorrectionEnabled || disabledCfg.PlaudEnabled || disabledCfg.AnkerLarkEnabled {
+	if disabledCfg.CorrectionActive() || disabledCfg.PlaudEnabled || disabledCfg.AnkerLarkEnabled {
 		t.Fatalf("expected explicit false overrides to disable booleans: corr=%v plaud=%v anker=%v",
-			disabledCfg.CorrectionEnabled, disabledCfg.PlaudEnabled, disabledCfg.AnkerLarkEnabled)
+			disabledCfg.CorrectionActive(), disabledCfg.PlaudEnabled, disabledCfg.AnkerLarkEnabled)
 	}
 }
 
@@ -443,24 +442,26 @@ func TestLoadConfigExampleYAMLValidAndAllFieldsRoundTrip(t *testing.T) {
 		cfg.FFmpegBin != DefaultFFmpegBin ||
 		cfg.PlaudAPIBaseURL != DefaultPlaudAPIBaseURL ||
 		cfg.PlaudPollInterval != DefaultPlaudPollInterval ||
-		cfg.PlaudMaxFileBytes != DefaultPlaudMaxFileBytes ||
 		cfg.AnkerLarkBin != DefaultAnkerLarkBin ||
 		cfg.AnkerLarkOwnerIDs != DefaultAnkerLarkOwnerIDs ||
 		cfg.AnkerLarkFilterMode != DefaultAnkerLarkFilterMode ||
 		cfg.AnkerLarkPollInterval != DefaultAnkerLarkPollInterval ||
-		cfg.AnkerLarkCommandTimeout != DefaultAnkerLarkCommandTimeout ||
-		cfg.AnkerLarkMaxFileBytes != DefaultAnkerLarkMaxFileBytes {
+		cfg.AnkerLarkCommandTimeout != DefaultAnkerLarkCommandTimeout {
 		t.Fatalf("config.example.yaml defaults mismatch: %+v", cfg)
 	}
 
-	// Now verify ALL 42 Config fields round-trip with non-default values from YAML.
+	// Now verify all Config fields round-trip with non-default values from YAML.
 	dir := t.TempDir()
 	fullPath := writeTestConfigFile(t, dir, "full.yaml", `
 server:
   listen_addr: "0.0.0.0:18080"
   data_dir: "/srv/heard/data"
+  timezone: "Asia/Shanghai"
   auth_token: "full-auth-secret"
   max_upload_bytes: 104857600
+local_infer:
+  url: "http://100.64.0.10:8090"
+  api_key: "li-secret"
 inbox:
   dir: "/srv/heard/custom-inbox"
   poll_interval: "500ms"
@@ -470,6 +471,8 @@ asr:
   api_key: "dg-secret"
   model: "nova-3"
   language: "en-US"
+  response_format: "diarized_json"
+  timeout: "8m"
 embedding:
   base_url: "https://emb.example/v1"
   api_key: "emb-secret"
@@ -489,6 +492,10 @@ pipeline:
   lease_ttl: "3m"
   poll_interval: "1500ms"
   ffmpeg_bin: "/opt/bin/ffmpeg"
+onnx:
+  bin: "/usr/local/bin/heard-onnx-helper"
+  vad_model: "/models/silero_vad.onnx"
+  speaker_model: "/models/cnceleb_resnet34_LM.onnx"
 pullsync:
   plaud:
     enabled: true
@@ -498,7 +505,6 @@ pullsync:
     token_file: "/srv/heard/plaud.json"
     client_id: "plaud-cid"
     poll_interval: "4m"
-    max_file_bytes: 67108864
   anker_lark:
     enabled: true
     bin: "/opt/bin/lark-cli"
@@ -507,7 +513,6 @@ pullsync:
     filter_mode: "all"
     poll_interval: "6m"
     command_timeout: "20s"
-    max_file_bytes: 33554432
 `, 0o600)
 
 	full, err := LoadLookup([]string{"--config", fullPath}, mapLookup(nil))
@@ -516,8 +521,11 @@ pullsync:
 	}
 	if full.ListenAddr != "0.0.0.0:18080" ||
 		full.DataDir != "/srv/heard/data" ||
+		full.Timezone != "Asia/Shanghai" ||
 		full.AuthToken != "full-auth-secret" ||
 		full.MaxUploadBytes != 104857600 ||
+		full.LocalInferURL != "http://100.64.0.10:8090" ||
+		full.LocalInferAPIKey != "li-secret" ||
 		full.InboxDir != "/srv/heard/custom-inbox" ||
 		full.InboxPollInterval != 500*time.Millisecond ||
 		full.ASRProvider != "deepgram" ||
@@ -525,13 +533,15 @@ pullsync:
 		full.ASRAPIKey != "dg-secret" ||
 		full.ASRModel != "nova-3" ||
 		full.ASRLanguage != "en-US" ||
+		full.ASRResponseFormat != "diarized_json" ||
+		full.ASRTimeout != 8*time.Minute ||
 		full.EmbeddingBaseURL != "https://emb.example/v1" ||
 		full.EmbeddingAPIKey != "emb-secret" ||
 		full.EmbeddingModel != "text-embedding-3-large" ||
 		full.LLMBaseURL != "https://llm.example/v1" ||
 		full.LLMAPIKey != "llm-secret" ||
 		full.LLMModel != "gpt-4o" ||
-		!full.CorrectionEnabled ||
+		!full.CorrectionActive() ||
 		full.CorrectionBaseURL != "https://corr.example/v1" ||
 		full.CorrectionAPIKey != "corr-secret" ||
 		full.CorrectionModel != "gpt-4o-mini" ||
@@ -540,6 +550,9 @@ pullsync:
 		full.PipelineLeaseTTL != 3*time.Minute ||
 		full.PipelinePollInterval != 1500*time.Millisecond ||
 		full.FFmpegBin != "/opt/bin/ffmpeg" ||
+		full.ONNXBin != "/usr/local/bin/heard-onnx-helper" ||
+		full.ONNXVADModel != "/models/silero_vad.onnx" ||
+		full.ONNXSpeakerModel != "/models/cnceleb_resnet34_LM.onnx" ||
 		!full.PlaudEnabled ||
 		full.PlaudAPIBaseURL != "https://platform.plaud.cn/developer/api" ||
 		full.PlaudReadAPIBaseURL != "https://mcp.plaud.cn" ||
@@ -547,15 +560,13 @@ pullsync:
 		full.PlaudTokenFile != "/srv/heard/plaud.json" ||
 		full.PlaudClientID != "plaud-cid" ||
 		full.PlaudPollInterval != 4*time.Minute ||
-		full.PlaudMaxFileBytes != 67108864 ||
 		!full.AnkerLarkEnabled ||
 		full.AnkerLarkBin != "/opt/bin/lark-cli" ||
 		full.AnkerLarkProfile != "work" ||
 		full.AnkerLarkOwnerIDs != "ou_1,ou_2" ||
 		full.AnkerLarkFilterMode != "all" ||
 		full.AnkerLarkPollInterval != 6*time.Minute ||
-		full.AnkerLarkCommandTimeout != 20*time.Second ||
-		full.AnkerLarkMaxFileBytes != 33554432 {
+		full.AnkerLarkCommandTimeout != 20*time.Second {
 		t.Fatalf("full YAML round-trip mismatch: %+v", full)
 	}
 }

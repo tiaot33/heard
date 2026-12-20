@@ -27,7 +27,6 @@ import (
 
 const (
 	rolePrimary             = "primary"
-	roleBackup              = "backup"
 	roleRaw                 = "raw"
 	layoutDualMeRemote      = "dual_me_remote"
 	staleTempFileAge        = time.Hour
@@ -94,6 +93,14 @@ func WithFFmpegBin(bin string) ServiceOption {
 	}
 }
 
+func WithLocation(loc *time.Location) ServiceOption {
+	return func(s *Service) {
+		if loc != nil {
+			s.location = loc
+		}
+	}
+}
+
 type IngestOptions struct {
 	TimestampUntrusted bool
 	PullSyncSource     string
@@ -121,6 +128,7 @@ type Service struct {
 	archiveDir string
 	tmpDir     string
 	ffmpegBin  string
+	location   *time.Location
 	logger     *slog.Logger
 	now        func() time.Time
 	continuous ContinuousAudioConfig
@@ -537,7 +545,7 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 
 	probedChannels := 0
 	if isWAV || (meta.EndedAt == "" && (meta.DurationMs == nil || *meta.DurationMs == 0)) || meta.SampleRateHz == nil {
-		if probe, probeErr := ProbeAudio(ctx, staged.TempPath); probeErr == nil {
+		if probe, probeErr := ProbeAudioInLocation(ctx, staged.TempPath, s.location); probeErr == nil {
 			if probe.Channels > 0 {
 				probedChannels = probe.Channels
 			}
@@ -1453,9 +1461,6 @@ func (s *Service) lookupExistingReadOnly(ctx context.Context, hash string) (Resu
 	}
 
 	preferredAssetID := assetID
-	if role == roleBackup && primaryAssetID != "" {
-		preferredAssetID = primaryAssetID
-	}
 
 	var jobID, status string
 	err = s.store.Reader().QueryRowContext(ctx, `
@@ -1479,10 +1484,7 @@ func (s *Service) lookupExistingReadOnly(ctx context.Context, hash string) (Resu
 	}, true, nil
 }
 
-func lookupJobForAsset(ctx context.Context, tx *sql.Tx, sessionID, assetID, role, primaryAssetID string) (string, string, error) {
-	if role == roleBackup && primaryAssetID != "" {
-		return lookupSessionPrimaryJob(ctx, tx, sessionID, primaryAssetID)
-	}
+func lookupJobForAsset(ctx context.Context, tx *sql.Tx, sessionID, assetID, _ string, primaryAssetID string) (string, string, error) {
 	var jobID, status string
 	err := tx.QueryRowContext(ctx, `
 		SELECT id, status FROM jobs

@@ -1,163 +1,147 @@
-# heard 服务端静态配置文件示例（方案 A：纯只读，修改后需重启生效）
+# heard 服务端静态配置文件示例（纯只读，修改后重启生效）
+#
+# 快速开始：
+#   - 场景 1（单机全本地）：无需本文件！直接运行 `heard-local-infer` + `heard serve`，
+#     服务端自动在 <data-dir>/auth_token 生成 0600 密钥，并自动探测本机 127.0.0.1:8090。
+#   - 场景 2（公网 VPS + 家里 Mac local-infer，主力推荐）：只需填写下方 server 与 local_infer（4 行必填）。
+#   - 场景 3（公网 VPS + 纯云端 API）：留空 local_infer，仅填 asr.{base_url,api_key,model}。
 #
 # 使用方式：
 #   cp config.example.yaml ./data/config.yaml
 #   chmod 600 ./data/config.yaml
 #
 # 优先级（高 -> 低）：
-#   CLI 参数 (--listen 等) > 环境变量 (HEARD_*) > config.yaml > 默认值
+#   CLI 参数 (--listen 等) > 环境变量 (HEARD_*) > config.yaml > 容器默认 (HEARD_DEFAULT_* / TZ) > 内置默认值
 #
 # 注意：
 #   - 启用严格解析（KnownFields），任何未知或拼写错误的键都会导致启动失败。
 #   - 未显式指定 --config / HEARD_CONFIG 时，会自动探测 <data-dir>/config.yaml。
 #   - 时长字段使用 Go duration 字符串，例如 "500ms"、"2s"、"30s"、"5m"。
 
+# ==============================================================================
+# 第一层：最小必填 / 常用配置（3 种场景覆盖 95% 使用需求）
+# ==============================================================================
+
 server:
-  # HTTP 监听地址；容器默认 0.0.0.0:8080，宿主机默认 127.0.0.1:8080
+  # HTTP 监听地址；宿主机默认 127.0.0.1:8080，容器默认 0.0.0.0:8080
   listen_addr: "127.0.0.1:8080"
-  # SQLite 数据库与音频归档根目录；容器默认 /data，宿主机默认 ./data
+  # SQLite 数据库与音频归档根目录；宿主机默认 ./data，容器默认 /data
   data_dir: "./data"
-  # Bearer 鉴权密钥（必填；如在 config.yaml 中填写密钥，请确保文件权限为 0600）
+  # 服务端默认时区（IANA 名称如 "Asia/Shanghai" 或 ±HH:MM；留空则取系统本地时区 / TZ）
+  timezone: ""
+  # Bearer 鉴权密钥；监听非回环地址（如 0.0.0.0）时必填；
+  # 仅监听回环地址且留空时，启动自动在 <data-dir>/auth_token 生成 0600 随机密钥。
   auth_token: "replace-with-strong-secret"
-  # HTTP 单次上传最大字节数（默认 512 MiB = 536870912）
+  # HTTP 上传与 pullsync 拉取共享的单文件上限（默认 512 MiB = 536870912）
   max_upload_bytes: 536870912
 
-inbox:
-  # 监听目录；留空时默认使用 <server.data_dir>/inbox
-  dir: ""
-  # 收件箱目录轮询间隔
-  poll_interval: "2s"
+# 场景 2：连接家里 Mac / GPU 机器上的 heard-local-infer（一键接管本地 ASR + 分离 + 声纹）
+# 场景 1（同机）可完全省略此块，heard serve 会自动安全探测 http://127.0.0.1:8090/healthz。
+local_infer:
+  url: ""
+  api_key: ""
 
+# 场景 3：纯云端 ASR（留空 local_infer 时生效；按 base_url 自动识别 Deepgram 或 OpenAI 兼容，无需手选 provider）
 asr:
-  # 云端转写提供方：disabled | openai_compat | deepgram
-  provider: "disabled"
-  # 当 provider != disabled 时，base_url / api_key / model 均为必填
   base_url: ""
   api_key: ""
   model: ""
-  # ASR 识别语言代码（默认 zh）
   language: "zh"
 
-embedding:
-  # 可选云端向量模型（用于语义混合检索；三项需同时配置或同时留空）
-  base_url: ""
-  api_key: ""
-  model: ""
-
+# 可选：补齐即自动点亮「AI 纪要 + 关键结论 + LLM 错字校对」（错字校对随 llm 默认开启）
 llm:
-  # 可选云端大模型（用于 AI 纪要、关键结论与说话人姓名推断；三项需同时配置或同时留空）
   base_url: ""
   api_key: ""
   model: ""
 
-correction:
-  # 可选 LLM 稀疏词级错字校对（仅写 corrected_text，不改写原始逐字稿）
-  enabled: false
-  # 以下三项留空时默认复用 llm.*（注意：若 base_url 与 llm.base_url 跨源，必须显式填写 api_key）
-  base_url: ""
-  api_key: ""
+# 可选：语义向量检索（仅填 model 时自动复用 llm.base_url 与同源 llm.api_key）
+embedding:
   model: ""
-  # 单个错字校对窗口的最大估算 Prompt Token 数（默认 32000）
-  max_window_tokens: 32000
 
-pipeline:
-  # 并发处理 Worker 数量（低配 1C1G VPS 建议保持 1）
-  workers: 1
-  # 任务租约有效期（最小 10ms）
-  lease_ttl: "5m"
-  # 任务队列轮询间隔
-  poll_interval: "2s"
-  # ffmpeg 可执行文件路径（用于双轨拆声道、长录音切分回退与轻量转码）
-  ffmpeg_bin: "ffmpeg"
-  # 短片段轻量化处理上限（不超过该时长的独立片段走轻量路径，默认 60s）
-  short_episode_max_duration: "60s"
+# ==============================================================================
+# 第二层：高阶微调与按需覆盖（均具开箱默认值，按需取消注释）
+# ==============================================================================
 
-vad:
-  # 长单轨录音自动 VAD 切分模式：auto | silero | ffmpeg | disabled
-  # auto 模式下若配置了 silero_bin 则优先调用 Silero VAD CLI，否则自动回退到 ffmpeg
-  mode: "auto"
-  # 触发自动 VAD 切分的最短原始单轨时长（低于此值直接作为单个会话处理）
-  min_duration: "20m"
-  # 可选轻量本地 Silero VAD CLI 可执行文件路径
-  # 调用约定：<bin> --input <path> [--model <path>] --threshold <float> --threads 1
-  # 标准输出 JSON：[{"start_ms":...,"end_ms":...}] 或 {"segments":[{"start_ms":...,"end_ms":...}]}
-  silero_bin: ""
-  # 可选 Silero VAD 模型文件路径（非空时以 --model 传给 silero_bin）
-  silero_model: ""
-  # Silero VAD 人声检测阈值（默认 0.5）
-  silero_threshold: 0.5
-  # 切分相邻独立逻辑片段（episode）的最小静音间隔
-  min_gap: "3m"
-  # 单个逻辑片段的最大时长上限（超长连续对话按此切段）
-  max_episode_duration: "45m"
-  # 视为有效语音的最短持续时长（过滤极短杂音）
-  min_speech_duration: "2s"
-  # 有效语音前后保留的缓冲时长（避免切掉首尾音节）
-  padding: "500ms"
-  # ffmpeg silencedetect 回退模式的静音阈值（单位 dB，默认 -35）
-  ffmpeg_noise_db: -35
+# inbox:
+#   # 监听目录；留空默认 <server.data_dir>/inbox
+#   dir: ""
+#   # 收件箱轮询间隔
+#   poll_interval: "2s"
 
-voiceprint:
-  # 是否启用服务端内置跨场声纹识别（默认关闭；关闭时零额外依赖与内存开销）
-  enabled: false
-  # 声纹向量提取模式：disabled | cli | http
-  # cli 模式按需拉起单线程短命 ONNX Helper 子进程，算完即退；http 模式调用同机 Sidecar
-  mode: "disabled"
-  # CLI 模式下的 ONNX Helper 可执行文件路径
-  bin: ""
-  # HTTP Sidecar 模式下的本地回环地址，例如 http://127.0.0.1:8091
-  endpoint: ""
-  # 当前激活声纹模型的稳定标识符（更换模型时需更新此值并触发历史回填）
-  model_id: ""
-  # CLI 模式下的声纹 ONNX 模型文件路径（如 CAM++ / ERes2NetV2）
-  model_path: ""
-  # 可选：Silero VAD ONNX 模型文件路径（用于去静音净化代表语音切片）
-  vad_model_path: ""
-  # 高置信余弦相似度阈值（默认 0.72；正式上线前建议用阶段 0 标定脚本实测调整）
-  high_threshold: 0.72
-  # 中置信余弦相似度下限（默认 0.55；低于此值保留原 spk_X）
-  low_threshold: 0.55
-  # Top-1 与 Top-2 候选人最小余弦差值（默认 0.08）
-  margin: 0.08
-  # 单轨录音高置信命中本人时是否自动预绑定到规范「我」（不自动置 verified=1，随时可人工撤销）
-  auto_bind_self: true
-  # 每位说话人同一 model_id 下最多保留的已确认样本数（按质量分与时间淘汰）
-  max_samples_per_speaker: 20
-  # 单场会议批量提取声纹向量超时时间
-  timeout: "2m"
+# asr:
+#   # 可选显式覆盖（local_infer | openai_compat | deepgram | disabled）；默认按配置自动推断
+#   provider: ""
+#   # 可选 OpenAI 兼容响应格式覆盖（verbose_json | diarized_json | json）
+#   response_format: ""
+#   # 可选单次 ASR 请求超时覆盖（默认 5m）
+#   timeout: "5m"
 
-pullsync:
-  plaud:
-    # 启用 Plaud V2 增量拉取同步（令牌通过 POST /api/v1/pullsync/plaud/token 安全导入）
-    enabled: false
-    api_base: "https://platform.plaud.ai/developer/api"
-    # 可选只读 API 地址覆盖（如私有/区域端点）
-    read_api_base: ""
-    # 可选 OAuth 刷新地址覆盖
-    refresh_url: ""
-    # Plaud OAuth 令牌文件路径（0600）；留空时默认 <server.data_dir>/plaud-tokens.json
-    token_file: ""
-    # 可选 OAuth2 client_id（当令牌文件不含 client_id 时用于自动刷新）
-    client_id: ""
-    # Plaud 独立轮询间隔
-    poll_interval: "5m"
-    # 允许拉取的单文件最大字节数（1 ~ 536870912）
-    max_file_bytes: 536870912
+# embedding:
+#   # 仅在 Embedding 使用独立端点或独立密钥时填写（跨源 base_url 必须显式填 api_key）
+#   base_url: ""
+#   api_key: ""
 
-  anker_lark:
-    # 启用安克录音豆（经由本地已授权 lark-cli）增量拉取同步
-    enabled: false
-    # lark-cli 可执行文件路径
-    bin: "lark-cli"
-    # 可选 lark-cli profile 名称
-    profile: ""
-    # 逗号分隔的飞书妙记所有者 ID（默认 me）
-    owner_ids: "me"
-    # 筛选模式：anker | audio_only | all
-    filter_mode: "anker"
-    # 安克飞书妙记独立轮询间隔
-    poll_interval: "5m"
-    # 单次 lark-cli 命令及媒体 HEAD 请求超时
-    command_timeout: "30s"
-    # 允许下载的单文件最大字节数（1 ~ 536870912）
-    max_file_bytes: 536870912
+# correction:
+#   # 错字校对默认随 llm 开启；设为 false 可显式关闭
+#   enabled: true
+#   # 留空自动复用 llm.*；跨源 base_url 必须显式填写 api_key
+#   base_url: ""
+#   api_key: ""
+#   model: ""
+#   max_window_tokens: 32000
+
+# pipeline:
+#   workers: 1
+#   lease_ttl: "5m"
+#   poll_interval: "2s"
+#   ffmpeg_bin: "ffmpeg"
+#   short_episode_max_duration: "60s"
+
+# # 统一本地 ONNX 路径（Silero VAD 与同机跨场声纹共用；留空时自动探测 /opt/heard-onnx-helper、/models 与 <data-dir>/models）
+# onnx:
+#   bin: ""
+#   vad_model: ""
+#   speaker_model: ""
+
+# vad:
+#   # auto | silero | ffmpeg | disabled
+#   mode: "auto"
+#   min_duration: "20m"
+#   silero_threshold: 0.5
+#   min_gap: "3m"
+#   max_episode_duration: "45m"
+#   min_speech_duration: "2s"
+#   padding: "500ms"
+#   ffmpeg_noise_db: -35
+
+# voiceprint:
+#   # auto（默认：存在 local_infer 或本地 onnx-helper+模型时自动启用）| cli | http | disabled
+#   mode: "auto"
+#   # 仅独立 HTTP Sidecar 模式需要填写
+#   endpoint: ""
+#   # 可选覆盖模型 ID（留空时自动从本地模型文件名或远端提取服务读取）
+#   model_id: ""
+#   high_threshold: 0.72
+#   low_threshold: 0.55
+#   margin: 0.08
+#   auto_bind_self: true
+#   max_samples_per_speaker: 20
+#   timeout: "2m"
+
+# pullsync:
+#   plaud:
+#     enabled: false
+#     api_base: "https://platform.plaud.ai/developer/api"
+#     read_api_base: ""
+#     refresh_url: ""
+#     token_file: ""
+#     client_id: ""
+#     poll_interval: "5m"
+#   anker_lark:
+#     enabled: false
+#     bin: "lark-cli"
+#     profile: ""
+#     owner_ids: "me"
+#     filter_mode: "anker"
+#     poll_interval: "5m"
+#     command_timeout: "30s"

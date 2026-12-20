@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,10 +19,7 @@ func TestVoiceprintConfigDefaultsAndYAML(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load default: %v", err)
 	}
-	if cfg.VoiceprintEnabled {
-		t.Fatal("expected voiceprint disabled by default")
-	}
-	if cfg.VoiceprintMode != "disabled" || cfg.VoiceprintHighThreshold != 0.72 || cfg.VoiceprintLowThreshold != 0.55 || cfg.VoiceprintMargin != 0.08 || !cfg.VoiceprintAutoBindSelf || cfg.VoiceprintMaxSamplesPerSpeaker != 20 || cfg.VoiceprintTimeout != 2*time.Minute {
+	if cfg.VoiceprintMode != "auto" || cfg.VoiceprintHighThreshold != 0.72 || cfg.VoiceprintLowThreshold != 0.55 || cfg.VoiceprintMargin != 0.08 || !cfg.VoiceprintAutoBindSelf || cfg.VoiceprintMaxSamplesPerSpeaker != 20 || cfg.VoiceprintTimeout != 2*time.Minute {
 		t.Fatalf("unexpected voiceprint defaults: %+v", cfg)
 	}
 
@@ -30,13 +28,13 @@ func TestVoiceprintConfigDefaultsAndYAML(t *testing.T) {
 	yamlContent := `
 server:
   auth_token: "yaml-secret"
-voiceprint:
-  enabled: true
-  mode: "cli"
+onnx:
   bin: "/usr/local/bin/heard-onnx-helper"
-  model_id: "3dspeaker-campplus-zh-en-onnx-v1"
-  model_path: "/models/campplus.onnx"
-  vad_model_path: "/models/silero_vad.onnx"
+  vad_model: "/models/silero_vad.onnx"
+  speaker_model: "/models/cnceleb_resnet34_LM.onnx"
+voiceprint:
+  mode: "cli"
+  model_id: "wespeaker-cnceleb-resnet34-lm-v1"
   high_threshold: 0.76
   low_threshold: 0.58
   margin: 0.10
@@ -51,8 +49,45 @@ voiceprint:
 	if err != nil {
 		t.Fatalf("Load yaml: %v", err)
 	}
-	if !cfg.VoiceprintEnabled || cfg.VoiceprintMode != "cli" || cfg.VoiceprintBin != "/usr/local/bin/heard-onnx-helper" || cfg.VoiceprintModelID != "3dspeaker-campplus-zh-en-onnx-v1" || cfg.VoiceprintModelPath != "/models/campplus.onnx" || cfg.VoiceprintVADModelPath != "/models/silero_vad.onnx" || cfg.VoiceprintHighThreshold != 0.76 || cfg.VoiceprintLowThreshold != 0.58 || cfg.VoiceprintMargin != 0.10 || cfg.VoiceprintAutoBindSelf || cfg.VoiceprintMaxSamplesPerSpeaker != 15 || cfg.VoiceprintTimeout != 90*time.Second {
+	if cfg.VoiceprintMode != "cli" || cfg.ONNXBin != "/usr/local/bin/heard-onnx-helper" || cfg.VoiceprintModelID != "wespeaker-cnceleb-resnet34-lm-v1" || cfg.ONNXSpeakerModel != "/models/cnceleb_resnet34_LM.onnx" || cfg.ONNXVADModel != "/models/silero_vad.onnx" || cfg.VoiceprintHighThreshold != 0.76 || cfg.VoiceprintLowThreshold != 0.58 || cfg.VoiceprintMargin != 0.10 || cfg.VoiceprintAutoBindSelf || cfg.VoiceprintMaxSamplesPerSpeaker != 15 || cfg.VoiceprintTimeout != 90*time.Second {
 		t.Fatalf("unexpected yaml voiceprint config: %+v", cfg)
+	}
+}
+
+func TestVoiceprintAutoDetectionAndONNXConsolidation(t *testing.T) {
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "heard-onnx-helper")
+	modelsDir := filepath.Join(dir, "models")
+	if err := os.MkdirAll(modelsDir, 0o755); err != nil {
+		t.Fatalf("mkdir models: %v", err)
+	}
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write fake bin: %v", err)
+	}
+	vadPath := filepath.Join(modelsDir, "silero_vad.onnx")
+	spkPath := filepath.Join(modelsDir, "cnceleb_resnet34_LM.onnx")
+	if err := os.WriteFile(vadPath, []byte("vad"), 0o600); err != nil {
+		t.Fatalf("write vad: %v", err)
+	}
+	if err := os.WriteFile(spkPath, []byte("spk"), 0o600); err != nil {
+		t.Fatalf("write spk: %v", err)
+	}
+
+	cfg := defaultConfig()
+	resolved := resolveONNXWithProbes(cfg, []string{fakeBin}, []string{modelsDir}, func(string) (string, error) {
+		return "", errors.New("not in PATH")
+	})
+	if resolved.Bin != fakeBin || resolved.VADModel != vadPath || resolved.SpeakerModel != spkPath {
+		t.Fatalf("unexpected auto-probed ONNX paths: %+v", resolved)
+	}
+	if mode := cfg.EffectiveVoiceprintMode(resolved); mode != "cli" {
+		t.Fatalf("EffectiveVoiceprintMode(local ONNX) = %q, want cli", mode)
+	}
+	if mode := cfg.EffectiveVoiceprintMode(ResolvedONNX{}); mode != "disabled" {
+		t.Fatalf("EffectiveVoiceprintMode(neither) = %q, want disabled", mode)
+	}
+	if gotID := DeriveVoiceprintModelID("", "", spkPath); gotID != "cnceleb_resnet34_LM" {
+		t.Fatalf("DeriveVoiceprintModelID = %q, want cnceleb_resnet34_LM", gotID)
 	}
 }
 
@@ -63,34 +98,29 @@ func TestVoiceprintConfigValidation(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name: "enabled cli missing bin and model",
+			name: "cli missing bin and model",
 			env: map[string]string{
-				"HEARD_AUTH_TOKEN":         "tok",
-				"HEARD_VOICEPRINT_ENABLED": "true",
-				"HEARD_VOICEPRINT_MODE":    "cli",
+				"HEARD_AUTH_TOKEN":      "tok",
+				"HEARD_VOICEPRINT_MODE": "cli",
 			},
-			wantErr: "HEARD_VOICEPRINT_MODEL_ID",
+			wantErr: "HEARD_ONNX_BIN",
 		},
 		{
-			name: "enabled http invalid endpoint",
+			name: "http invalid endpoint",
 			env: map[string]string{
 				"HEARD_AUTH_TOKEN":          "tok",
-				"HEARD_VOICEPRINT_ENABLED":  "true",
 				"HEARD_VOICEPRINT_MODE":     "http",
-				"HEARD_VOICEPRINT_MODEL_ID": "m1",
 				"HEARD_VOICEPRINT_ENDPOINT": "not-a-url",
 			},
 			wantErr: "HEARD_VOICEPRINT_ENDPOINT",
 		},
 		{
-			name: "enabled disabled mode",
+			name: "unsupported mode",
 			env: map[string]string{
-				"HEARD_AUTH_TOKEN":          "tok",
-				"HEARD_VOICEPRINT_ENABLED":  "true",
-				"HEARD_VOICEPRINT_MODE":     "disabled",
-				"HEARD_VOICEPRINT_MODEL_ID": "m1",
+				"HEARD_AUTH_TOKEN":      "tok",
+				"HEARD_VOICEPRINT_MODE": "grpc",
 			},
-			wantErr: "HEARD_VOICEPRINT_MODE must be cli or http",
+			wantErr: "HEARD_VOICEPRINT_MODE",
 		},
 		{
 			name: "low >= high threshold",
@@ -112,20 +142,19 @@ func TestVoiceprintConfigValidation(t *testing.T) {
 		})
 	}
 
+	// HTTP mode does not require hand-filling model_id.
 	cfg, err := Load(nil, func(k string) string {
 		m := map[string]string{
 			"HEARD_AUTH_TOKEN":          "tok",
-			"HEARD_VOICEPRINT_ENABLED":  "true",
 			"HEARD_VOICEPRINT_MODE":     "http",
 			"HEARD_VOICEPRINT_ENDPOINT": "http://127.0.0.1:8091",
-			"HEARD_VOICEPRINT_MODEL_ID": "campplus-v1",
 		}
 		return m[k]
 	})
 	if err != nil {
 		t.Fatalf("valid HTTP voiceprint config failed: %v", err)
 	}
-	if !cfg.VoiceprintEnabled || cfg.VoiceprintMode != "http" || cfg.VoiceprintEndpoint != "http://127.0.0.1:8091" {
+	if cfg.VoiceprintMode != "http" || cfg.VoiceprintEndpoint != "http://127.0.0.1:8091" {
 		t.Fatalf("unexpected HTTP config: %+v", cfg)
 	}
 }

@@ -404,6 +404,28 @@
     }
   }
 
+  function renderCapabilitiesBanner(caps) {
+    const banner = $("asr-unconfigured-banner");
+    if (!banner) return;
+    if (!caps || caps.asr_configured) {
+      banner.classList.add("hidden");
+      banner.textContent = "";
+      return;
+    }
+    banner.textContent = "未配置转写服务（ASR）：当前录音和收件箱音频仍会正常归档排队。启动本机 heard-local-infer 或在 config.yaml 中配置 local_infer / asr 后将自动开始转写。";
+    banner.classList.remove("hidden");
+  }
+
+  async function loadCapabilities() {
+    try {
+      const caps = await apiFetch("/api/v1/capabilities");
+      state.capabilities = caps || null;
+      renderCapabilitiesBanner(state.capabilities);
+    } catch {
+      renderCapabilitiesBanner(null);
+    }
+  }
+
   async function connectWithToken(token) {
     const trimmed = (token || "").trim();
     if (!trimmed) {
@@ -426,7 +448,7 @@
         sessionStorage.setItem(AUDIO_SESSION_ID_KEY, state.audioSessionId);
       }
       setConnectedUI(true);
-      await Promise.all([refreshPendingCount(), loadSpeakersDirectory({ silent: true }), loadActiveTab()]);
+      await Promise.all([loadCapabilities(), refreshPendingCount(), loadSpeakersDirectory({ silent: true }), loadActiveTab()]);
     } catch (err) {
       state.token = prevToken;
       if (!prevToken) {
@@ -440,6 +462,8 @@
 
   async function disconnect() {
     showAlert("");
+    renderCapabilitiesBanner(null);
+    state.capabilities = null;
     cancelActiveUpload();
     resetInlinePreviewAudios();
     state.statsReqSeq += 1;
@@ -1158,38 +1182,29 @@
     const rawAssets = Array.isArray(detail && detail.audio_assets) ? detail.audio_assets : [];
     const sessionStartMs = Date.parse(detail && detail.started_at);
     const hasSessionStart = Number.isFinite(sessionStartMs);
-    let cumulativePrimaryMs = 0;
-    let cumulativeBackupMs = 0;
-    let primaryOrdinal = 0;
-    let backupOrdinal = 0;
+    let cumulativeMs = 0;
+    let ordinal = 0;
 
     return rawAssets.map((a) => {
-      const isPrimary = a.role === "primary";
       const durationMs = Number.isFinite(a.duration_ms) && a.duration_ms > 0 ? a.duration_ms : 0;
       const assetStartMs = Date.parse(a.started_at);
       let offsetMs;
       if (hasSessionStart && Number.isFinite(assetStartMs)) {
         offsetMs = Math.max(0, assetStartMs - sessionStartMs);
       } else {
-        offsetMs = isPrimary ? cumulativePrimaryMs : cumulativeBackupMs;
+        offsetMs = cumulativeMs;
       }
-      if (isPrimary) {
-        primaryOrdinal += 1;
-        cumulativePrimaryMs = offsetMs + durationMs;
-      } else {
-        backupOrdinal += 1;
-        cumulativeBackupMs = offsetMs + durationMs;
-      }
+      ordinal += 1;
+      cumulativeMs = offsetMs + durationMs;
       const sourceOffsetMs = Number.isFinite(a.source_offset_ms) && a.source_offset_ms > 0 ? a.source_offset_ms : 0;
       const sourceEndMs = Number.isFinite(a.source_end_ms) && a.source_end_ms > 0 ? a.source_end_ms : 0;
       return {
         ...a,
-        isPrimary,
         offsetMs,
         durationMs,
         sourceOffsetMs,
         sourceEndMs,
-        ordinal: isPrimary ? primaryOrdinal : backupOrdinal,
+        ordinal,
       };
     });
   }
@@ -1213,17 +1228,10 @@
     return `${formatTimestampMs(asset.offsetMs)}+`;
   }
 
-  function formatAudioAssetOptionLabel(asset, primaryCount, backupCount) {
-    let prefix;
-    if (asset.isPrimary) {
-      prefix = primaryCount > 1
-        ? `[主轨 #${asset.ordinal} ${formatAssetRangeText(asset)}]`
-        : "[主轨]";
-    } else {
-      prefix = backupCount > 1
-        ? `[备轨 #${asset.ordinal} ${formatAssetRangeText(asset)}]`
-        : "[备轨]";
-    }
+  function formatAudioAssetOptionLabel(asset, totalCount) {
+    const prefix = totalCount > 1
+      ? `[主轨 #${asset.ordinal} ${formatAssetRangeText(asset)}]`
+      : "[主轨]";
     return `${prefix} ${asset.original_filename || asset.asset_id} (${asset.codec || "audio"})`;
   }
 
@@ -1270,8 +1278,6 @@
 
     const assets = buildAudioAssetTimeline(detail);
     state.selectedAudioAssets = assets;
-    const primaryCount = assets.filter((a) => a.isPrimary).length;
-    const backupCount = assets.length - primaryCount;
     const audioEl = $("detail-audio");
     const audioEmpty = $("detail-audio-empty");
     const assetSelect = $("detail-asset-select");
@@ -1294,7 +1300,7 @@
       if (assets.length > 1) {
         assetSelect.classList.remove("hidden");
         assets.forEach((a) => {
-          const opt = el("option", "", formatAudioAssetOptionLabel(a, primaryCount, backupCount));
+          const opt = el("option", "", formatAudioAssetOptionLabel(a, assets.length));
           opt.value = a.asset_id;
           assetSelect.appendChild(opt);
         });
@@ -1817,10 +1823,10 @@
       assetSelect.value = asset.asset_id;
     }
     const assetInfo = $("detail-asset-info");
-    const primaryCount = state.selectedAudioAssets.filter((a) => a.isPrimary).length;
-    const roleLabel = asset.isPrimary
-      ? (primaryCount > 1 ? `主轨 #${asset.ordinal} (${formatAssetRangeText(asset)})` : "主轨")
-      : "备轨";
+    const assetCount = state.selectedAudioAssets.length;
+    const roleLabel = assetCount > 1
+      ? `主轨 #${asset.ordinal} (${formatAssetRangeText(asset)})`
+      : "主轨";
     const layoutText = CHANNEL_LAYOUT_LABELS[asset.channel_layout] || asset.channel_layout || "";
     const sliceText = formatAssetSliceText(asset);
     const parts = [
@@ -2104,9 +2110,7 @@
   }
 
   function findAudioAssetInList(assets, sessionMs) {
-    const list = Array.isArray(assets) ? assets : [];
-    const primaries = list.filter((a) => a.isPrimary);
-    const candidates = primaries.length > 0 ? primaries : list;
+    const candidates = Array.isArray(assets) ? assets : [];
     if (candidates.length === 0) return null;
     const ms = Math.max(0, Number(sessionMs) || 0);
     for (const chunk of candidates) {
@@ -3712,9 +3716,6 @@
       } else if (isRawUpload) {
         progressMsg = "上传成功，已进入 VAD 切段队列";
         headingMsg = "上传成功，已作为原始连续录音入库并排队切段：";
-      } else if (res && res.role === "backup") {
-        progressMsg = "上传成功，已作为备轨并入现有会话";
-        headingMsg = "上传成功，已作为备轨并入现有会话（未重复创建转写任务）：";
       } else if (res && res.job_id) {
         progressMsg = "上传成功，已进入处理队列";
         headingMsg = "上传成功，已入库并排队处理：";
@@ -3740,9 +3741,9 @@
           sessBtn.addEventListener("click", () => jumpToSession(res.session_id));
           infoList.appendChild(sessBtn);
         }
-        infoList.appendChild(el("span", "", `角色: ${res && res.role === "backup" ? "备轨 (backup)" : "主轨 (primary)"}`));
+        infoList.appendChild(el("span", "", "角色: 主轨 (primary)"));
         infoList.appendChild(el("span", "", `任务 ID: ${(res && res.job_id) || "无"}`));
-        infoList.appendChild(el("span", "", `状态: ${STATUS_LABELS[jobStatus] || jobStatus || (res && res.role === "backup" ? "已归档" : "—")}`));
+        infoList.appendChild(el("span", "", `状态: ${STATUS_LABELS[jobStatus] || jobStatus || "—"}`));
       }
       resultEl.appendChild(infoList);
       resultEl.classList.remove("hidden");
@@ -3887,10 +3888,10 @@
     const audioEl = $("detail-audio");
     const advanceNextPrimaryChunk = () => {
       if (!state.selectedSessionId || !state.selectedAssetId) return false;
-      const primaries = state.selectedAudioAssets.filter((a) => a.isPrimary);
-      const idx = primaries.findIndex((a) => a.asset_id === state.selectedAssetId);
-      if (idx >= 0 && idx + 1 < primaries.length) {
-        const nextChunk = primaries[idx + 1];
+      const assets = state.selectedAudioAssets;
+      const idx = assets.findIndex((a) => a.asset_id === state.selectedAssetId);
+      if (idx >= 0 && idx + 1 < assets.length) {
+        const nextChunk = assets[idx + 1];
         state.pendingSeek = { assetId: nextChunk.asset_id, sec: (nextChunk.sourceOffsetMs || 0) / 1000, autoplay: true };
         bindAudioAsset(state.selectedSessionId, nextChunk, { keepPendingSeek: true });
         return true;

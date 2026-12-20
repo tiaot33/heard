@@ -59,6 +59,26 @@ func WithWebHandler(webHandler *web.Handler) HandlerOption {
 	}
 }
 
+type Capabilities struct {
+	Version             string `json:"version"`
+	MaxUploadBytes      int64  `json:"max_upload_bytes"`
+	Timezone            string `json:"timezone"`
+	ASRConfigured       bool   `json:"asr_configured"`
+	ASRBackend          string `json:"asr_backend"`
+	LocalInferActive    bool   `json:"local_infer_active"`
+	LocalInferOnline    bool   `json:"local_infer_online"`
+	LLMConfigured       bool   `json:"llm_configured"`
+	CorrectionEnabled   bool   `json:"correction_enabled"`
+	EmbeddingConfigured bool   `json:"embedding_configured"`
+	VoiceprintEnabled   bool   `json:"voiceprint_enabled"`
+}
+
+func WithCapabilities(fn func() Capabilities) HandlerOption {
+	return func(h *Handler) {
+		h.capabilitiesFn = fn
+	}
+}
+
 func WithPullSync(mgr *pullsync.Manager) HandlerOption {
 	return func(h *Handler) {
 		h.pullSync = mgr
@@ -69,6 +89,7 @@ type Handler struct {
 	svc            *ingest.Service
 	appSvc         *service.Service
 	pullSync       *pullsync.Manager
+	capabilitiesFn func() Capabilities
 	webArchiveDir  string
 	webHandler     *web.Handler
 	authToken      []byte
@@ -95,6 +116,7 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		}
 	}
 	h.mux.HandleFunc("GET /healthz", h.handleHealthz)
+	h.mux.HandleFunc("GET /api/v1/capabilities", h.requireAuth(h.handleCapabilities))
 	h.mux.HandleFunc("POST /api/v1/ingest/upload", h.requireAuth(h.handleUpload))
 	h.mux.HandleFunc("GET /api/v1/jobs/{job_id}", h.requireAuth(h.handleGetJob))
 	if h.appSvc != nil {
@@ -185,6 +207,29 @@ func (h *Handler) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 
 func (h *Handler) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (h *Handler) handleCapabilities(w http.ResponseWriter, _ *http.Request) {
+	var caps Capabilities
+	if h.capabilitiesFn != nil {
+		caps = h.capabilitiesFn()
+	} else {
+		caps = Capabilities{
+			Version:        mcp.ServerVersion,
+			MaxUploadBytes: h.maxUploadBytes,
+			Timezone:       time.Local.String(),
+		}
+	}
+	if caps.Version == "" {
+		caps.Version = mcp.ServerVersion
+	}
+	if caps.MaxUploadBytes <= 0 {
+		caps.MaxUploadBytes = h.maxUploadBytes
+	}
+	if caps.Timezone == "" {
+		caps.Timezone = time.Local.String()
+	}
+	writeJSON(w, http.StatusOK, caps)
 }
 
 func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {

@@ -98,7 +98,7 @@ func newTestFixture(t *testing.T) *testFixture {
 	if _, err := store.Writer().ExecContext(ctx, `
 		INSERT INTO audio_assets (id, session_id, chunk_index, is_final_chunk, role, source_type, source_app, channel_layout, sample_rate_hz, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, original_filename, meta_json, created_at)
 		VALUES
-			('asset-backup', 'sess-1', 0, 1, 'backup', 'offline_bean', '', 'mono_mixed', 16000, 'm4a', ?, ?, 3600000, ?, ?, 'archive/2026/12/backup.m4a', 'bean.m4a', '{}', ?),
+			('asset-secondary', 'sess-1', 1, 1, 'primary', 'offline_bean', '', 'mono_mixed', 16000, 'm4a', ?, ?, 3600000, ?, ?, 'archive/2026/12/backup.m4a', 'bean.m4a', '{}', ?),
 			('asset-primary', 'sess-1', 0, 1, 'primary', 'desktop_macos', 'feishu', 'dual_me_remote', 48000, 'wav', ?, ?, 3600000, ?, ?, 'archive/2026/12/primary.wav', 'meeting.wav', '{}', ?),
 			('asset-other', 'sess-2', 0, 1, 'primary', 'phone_memo', '', 'mono_mixed', 16000, 'ogg_opus', ?, ?, 1800000, ?, ?, 'archive/2026/12/other.ogg', 'memo.ogg', '{}', ?)
 	`, st, et, hex.EncodeToString(bHash[:]), len(backupData), et,
@@ -270,7 +270,7 @@ func TestWebAPIAuthAndReadEndpoints(t *testing.T) {
 	if detailOut.Title != "架构评审" || len(detailOut.AudioAssets) != 2 {
 		t.Fatalf("unexpected detail: %+v", detailOut)
 	}
-	if detailOut.AudioAssets[0].AssetID != "asset-primary" || detailOut.AudioAssets[1].AssetID != "asset-backup" {
+	if detailOut.AudioAssets[0].AssetID != "asset-primary" || detailOut.AudioAssets[1].AssetID != "asset-secondary" {
 		t.Fatalf("expected primary asset first, got %+v", detailOut.AudioAssets)
 	}
 
@@ -406,7 +406,7 @@ func TestScopedAudioCookieAndRangeStreaming(t *testing.T) {
 		t.Fatalf("invalid range status = %d, want 416", badRangeResp.StatusCode)
 	}
 
-	backupReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, fx.ts.URL+"/api/v1/sessions/sess-1/audio?asset_id=asset-backup", nil)
+	backupReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, fx.ts.URL+"/api/v1/sessions/sess-1/audio?asset_id=asset-secondary", nil)
 	backupReq.AddCookie(audioCookie)
 	backupResp, err := http.DefaultClient.Do(backupReq)
 	if err != nil {
@@ -501,7 +501,7 @@ func TestArchiveConfinementRejectsTraversalAbsoluteAndSymlinks(t *testing.T) {
 		h := sha256.Sum256([]byte(assetID))
 		if _, err := fx.store.Writer().ExecContext(ctx, `
 			INSERT INTO audio_assets (id, session_id, chunk_index, is_final_chunk, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, original_filename, meta_json, created_at)
-			VALUES (?, 'sess-1', 0, 1, 'backup', 'manual_import', 'mono_mixed', 'wav', '2026-12-12T08:00:00Z', '2026-12-12T08:01:00Z', 60000, ?, 128, ?, 'bad.wav', '{}', '2026-12-12T08:01:00Z')
+			VALUES (?, 'sess-1', 0, 1, 'primary', 'manual_import', 'mono_mixed', 'wav', '2026-12-12T08:00:00Z', '2026-12-12T08:01:00Z', 60000, ?, 128, ?, 'bad.wav', '{}', '2026-12-12T08:01:00Z')
 		`, assetID, hex.EncodeToString(h[:]), tc.storagePath); err != nil {
 			t.Fatalf("insert bad asset %s: %v", tc.name, err)
 		}
@@ -591,7 +591,6 @@ func TestMultiChunkAudioAssetsOrderingAndChunkIndex(t *testing.T) {
 		endedAt    string
 		createdAt  string
 	}{
-		{"mc-b0", 0, "backup", c0, c3, c0},
 		{"mc-p2", 2, "primary", c2, c3, c0},
 		{"mc-p0", 0, "primary", c0, c1, c3},
 		{"mc-p1", 1, "primary", c1, c2, c2},
@@ -621,8 +620,8 @@ func TestMultiChunkAudioAssetsOrderingAndChunkIndex(t *testing.T) {
 	if err := json.Unmarshal(raw, &detail); err != nil {
 		t.Fatalf("unmarshal detail: %v", err)
 	}
-	wantIDs := []string{"mc-p0", "mc-p1", "mc-p2", "mc-b0"}
-	wantIdx := []int{0, 1, 2, 0}
+	wantIDs := []string{"mc-p0", "mc-p1", "mc-p2"}
+	wantIdx := []int{0, 1, 2}
 	if len(detail.AudioAssets) != len(wantIDs) {
 		t.Fatalf("len(audio_assets) = %d, want %d", len(detail.AudioAssets), len(wantIDs))
 	}
@@ -857,7 +856,7 @@ func TestAudioStreamingHardening(t *testing.T) {
 	sum := sha256.Sum256(opusData)
 	if _, err := fx.store.Writer().ExecContext(ctx, `
 		INSERT INTO audio_assets (id, session_id, chunk_index, is_final_chunk, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, original_filename, meta_json, created_at)
-		VALUES ('asset-opus', 'sess-1', 0, 1, 'backup', 'manual_import', 'mono_mixed', 'opus', '2026-12-12T08:00:00Z', '2026-12-12T08:01:00Z', 60000, ?, ?, 'archive/2026/12/voice.opus', ?, '{}', '2026-12-12T08:01:00Z')
+		VALUES ('asset-opus', 'sess-1', 0, 1, 'primary', 'manual_import', 'mono_mixed', 'opus', '2026-12-12T08:00:00Z', '2026-12-12T08:01:00Z', 60000, ?, ?, 'archive/2026/12/voice.opus', ?, '{}', '2026-12-12T08:01:00Z')
 	`, hex.EncodeToString(sum[:]), len(opusData), "..\\dir\\bad\r\nname.opus"); err != nil {
 		t.Fatalf("insert opus asset: %v", err)
 	}
@@ -1221,5 +1220,21 @@ func TestLegacyWAVHealMigratesPathCodecAndWebServesAudioOgg(t *testing.T) {
 	}
 	if len(body) <= 28 || string(body[:4]) != "OggS" || !bytes.Equal(body, healedBytes) {
 		t.Fatalf("web audio response does not match migrated Ogg Opus bytes (len=%d)", len(body))
+	}
+}
+
+func TestEmbeddedAppJSNoLegacyPrimaryBackupRefs(t *testing.T) {
+	raw, err := staticEmbedFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("read embedded static/app.js: %v", err)
+	}
+	src := string(raw)
+	legacyProp := strings.Join([]string{"is", "Primary"}, "")
+	if strings.Contains(src, legacyProp) {
+		t.Fatalf("embedded app.js still contains broken %s references", legacyProp)
+	}
+	legacyRole := `role === "` + strings.Join([]string{"back", "up"}, "") + `"`
+	if strings.Contains(src, legacyRole) {
+		t.Fatalf("embedded app.js still contains legacy %s branch", legacyRole)
 	}
 }

@@ -5,7 +5,10 @@
 
   Install:
     1. Copy binary to /usr/local/bin/heard-local-infer (and optional libtranscribe bundle to /usr/local/lib/heard-local-infer/).
-    2. Copy config.example.yaml to ~/.config/heard-local-infer/config.yaml and set a strong auth.api_key (chmod 600).
+    2. For same-machine loopback (127.0.0.1:8090), no config file is required.
+       For cross-host (Tailscale / LAN), create ~/.config/heard-local-infer/config.yaml (chmod 600)
+       with server.listen_addr (e.g. "100.x.y.z:8090") and a strong auth.api_key — heard-local-infer
+       auto-discovers ~/.config/heard-local-infer/config.yaml automatically.
     3. Replace /Users/YOUR_USERNAME below, copy this plist to ~/Library/LaunchAgents/app.heard.local-infer.plist, then run:
          launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/app.heard.local-infer.plist
          launchctl kickstart -k gui/$(id -u)/app.heard.local-infer
@@ -18,8 +21,6 @@
     <key>ProgramArguments</key>
     <array>
         <string>/usr/local/bin/heard-local-infer</string>
-        <string>--config</string>
-        <string>/Users/YOUR_USERNAME/.config/heard-local-infer/config.yaml</string>
     </array>
 
     <key>EnvironmentVariables</key>

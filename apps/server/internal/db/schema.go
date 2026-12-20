@@ -70,7 +70,7 @@ CREATE TABLE IF NOT EXISTS audio_assets (
 	session_client_id TEXT,
 	chunk_index INTEGER NOT NULL DEFAULT 0,
 	is_final_chunk INTEGER NOT NULL DEFAULT 1,
-	role TEXT NOT NULL CHECK (role IN ('primary', 'backup')),
+	role TEXT NOT NULL CHECK (role IN ('primary')),
 	source_type TEXT NOT NULL,
 	source_app TEXT NOT NULL DEFAULT '',
 	device_name TEXT NOT NULL DEFAULT '',
@@ -377,6 +377,10 @@ func InitSchema(ctx context.Context, db *sql.DB) error {
 	}
 	if err := migrateLegacyVoiceprintData(ctx, conn); err != nil {
 		return err
+	}
+
+	if _, err := conn.ExecContext(ctx, `DELETE FROM audio_assets WHERE role != 'primary'`); err != nil {
+		return fmt.Errorf("cleanup non-primary legacy audio assets: %w", err)
 	}
 
 	if _, err := conn.ExecContext(ctx, schemaIndexesSQL); err != nil {

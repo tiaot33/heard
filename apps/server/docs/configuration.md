@@ -42,36 +42,46 @@
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
 | `server.listen_addr` | `HEARD_LISTEN_ADDR` | `--listen` | `string` | `"127.0.0.1:8080"`（容器 `0.0.0.0:8080`） | 必填非空；HTTP 监听地址 |
-| `server.data_dir` | `HEARD_DATA_DIR` | `--data-dir` | `string` | `"./data"`（容器 `/data`） | 必填非空；存放 `heard.db`、`archive/`、默认 `inbox/` 与默认 `plaud-tokens.json` |
-| `server.auth_token` | `HEARD_AUTH_TOKEN` | `--auth-token` | `string` | 无（**必填**） | Bearer 鉴权密钥，用于所有受保护 HTTP API、Web 连接与 `/mcp` |
-| `server.max_upload_bytes` | `HEARD_MAX_UPLOAD_BYTES` | `--max-upload-bytes` | `int64` | `536870912`（512 MiB） | 须 `> 0`；HTTP 单次上传请求体上限（字节） |
+| `server.data_dir` | `HEARD_DATA_DIR` | `--data-dir` | `string` | `"./data"`（容器 `/data`） | 必填非空；存放 `heard.db`、`archive/`、默认 `inbox/`、回环 `auth_token` 与默认 `plaud-tokens.json` |
+| `server.timezone` | `HEARD_TIMEZONE`（回退 `TZ`） | `--timezone` | `string` | `""`（系统本地时区） | IANA 时区名（如 `"Asia/Shanghai"`）或 `±HH:MM`；贯穿 `inbox/` 文件名/容器时间、`pullsync` 与 `get_voice_stats` |
+| `server.auth_token` | `HEARD_AUTH_TOKEN` | `--auth-token` | `string` | `""`（回环自动生成） | 监听非回环地址（如 `0.0.0.0`）时**必填**；仅监听回环且留空时，启动自动在 `<data-dir>/auth_token` 生成 `0600` 随机密钥并复用 |
+| `server.max_upload_bytes` | `HEARD_MAX_UPLOAD_BYTES` | `--max-upload-bytes` | `int64` | `536870912`（512 MiB） | 须 `> 0`；HTTP 上传与 `pullsync`（Plaud / Anker）共享的单文件上限（字节） |
 
-### 2.3 `inbox`（同步目录监听）
+### 2.3 `local_infer`（本地重算力推理节点，顶层联动块）
+
+| YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
+|---|---|---|---|---|---|
+| `local_infer.url` | `HEARD_LOCAL_INFER_URL` | `--local-infer-url` | `string` | `""` | 合法 `http(s)` 根地址（如 `http://100.x.y.z:8090`，无需手拼 `/v1`）；未配置且未填 `asr.*` 时，后台安全探测 `http://127.0.0.1:8090/healthz`（校验 `"service":"heard-local-infer"`）自动接入 |
+| `local_infer.api_key` | `HEARD_LOCAL_INFER_API_KEY` | `--local-infer-api-key` | `string` | `""` | 同机回环可留空；跨机部署时填 `heard-local-infer` 的 `auth.api_key` |
+
+### 2.4 `inbox`（同步目录监听）
 
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
 | `inbox.dir` | `HEARD_INBOX_DIR` | `--inbox-dir` | `string` | `<server.data_dir>/inbox` | 留空时自动派生；同时监听根目录及 `plaud/`、`anker/` 子目录 |
 | `inbox.poll_interval` | `HEARD_INBOX_POLL_INTERVAL` | `--inbox-poll-interval` | `duration` | `"2s"` | 须 `> 0`；目录扫描轮询周期 |
 
-### 2.4 `asr`（转写提供方）
+### 2.5 `asr`（转写提供方，支持自动推断）
 
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
-| `asr.provider` | `HEARD_ASR_PROVIDER` | `--asr-provider` | `string` | `""` / `"disabled"` | 可选 `disabled`、`openai_compat`、`deepgram`（不区分大小写） |
-| `asr.base_url` | `HEARD_ASR_BASE_URL` | `--asr-base-url` | `string` | `""` | `provider != disabled` 时必填合法 `http(s)` URL（无 fragment） |
-| `asr.api_key` | `HEARD_ASR_API_KEY` | `--asr-api-key` | `string` | `""` | `provider != disabled` 时必填非空 |
-| `asr.model` | `HEARD_ASR_MODEL` | `--asr-model` | `string` | `""` | `provider != disabled` 时必填非空；`openai_compat` 下含 `diarize` 触发 `diarized_json`，非 `gpt-4o-transcribe-diarize*` 保留热词 `prompt` |
+| `asr.provider` | `HEARD_ASR_PROVIDER` | `--asr-provider` | `string` | `""`（自动推断） | 可选显式覆盖：`local_infer`、`openai_compat`、`deepgram`、`disabled`。留空时按优先级自动推断：`local_infer` 激活 → `local_infer`；填了云端 `asr.*` 且 `base_url` 含 `deepgram` → `deepgram`，否则 `openai_compat`；均未配则安全探测本机 `127.0.0.1:8090` 并在 Web 顶部提示 |
+| `asr.base_url` | `HEARD_ASR_BASE_URL` | `--asr-base-url` | `string` | `""` | 使用云端 ASR 时必填合法 `http(s)` URL（无 fragment） |
+| `asr.api_key` | `HEARD_ASR_API_KEY` | `--asr-api-key` | `string` | `""` | 使用云端 ASR 时必填非空 |
+| `asr.model` | `HEARD_ASR_MODEL` | `--asr-model` | `string` | `""` | 使用云端 ASR 时必填非空；走 `local_infer` 时免填（默认 `"heard-local-infer"` 且自动启用 `diarized_json`，无需 `"diarize"` 魔术名） |
 | `asr.language` | `HEARD_ASR_LANGUAGE` | `--asr-language` | `string` | `"zh"` | 透传给 ASR 的语言代码 |
+| `asr.response_format` | `HEARD_ASR_RESPONSE_FORMAT` | `--asr-response-format` | `string` | `""`（自动选择） | 可选 `openai_compat` 覆盖：`verbose_json`、`diarized_json`、`json` |
+| `asr.timeout` | `HEARD_ASR_TIMEOUT` | `--asr-timeout` | `duration` | `"0s"`（默认 `5m`） | 须 `>= 0`；可选单次 `openai_compat` ASR 请求超时覆盖 |
 
-### 2.5 `embedding`（语义向量提供方）
+### 2.6 `embedding`（语义向量提供方）
 
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
-| `embedding.base_url` | `HEARD_EMBEDDING_BASE_URL` | `--embedding-base-url` | `string` | `""` | 三项须**同时配置或同时留空**；配置时须为合法 `http(s)` URL（请求拼接 `/embeddings`） |
-| `embedding.api_key` | `HEARD_EMBEDDING_API_KEY` | `--embedding-api-key` | `string` | `""` | 启用向量化时必填 |
-| `embedding.model` | `HEARD_EMBEDDING_MODEL` | `--embedding-model` | `string` | `""` | 启用向量化时必填 |
+| `embedding.base_url` | `HEARD_EMBEDDING_BASE_URL` | `--embedding-base-url` | `string` | 留空继承 `llm.base_url` | 仅填 `embedding.model` 时自动复用 `llm.base_url`（请求拼接 `/embeddings`） |
+| `embedding.api_key` | `HEARD_EMBEDDING_API_KEY` | `--embedding-api-key` | `string` | 同源时继承 `llm.api_key` | **跨源保护**：`embedding.base_url` 留空或与 `llm.base_url` 同源时自动复用 `llm.api_key`，跨源须显式填写 |
+| `embedding.model` | `HEARD_EMBEDDING_MODEL` | `--embedding-model` | `string` | `""` | 启用语义向量检索时必填 |
 
-### 2.6 `llm`（摘要与说话人推断模型）
+### 2.7 `llm`（摘要与说话人推断模型）
 
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
@@ -79,17 +89,17 @@
 | `llm.api_key` | `HEARD_LLM_API_KEY` | `--llm-api-key` | `string` | `""` | 启用 LLM 时必填 |
 | `llm.model` | `HEARD_LLM_MODEL` | `--llm-model` | `string` | `""` | 启用 LLM 时必填 |
 
-### 2.7 `correction`（可选 LLM 稀疏词级错字校对）
+### 2.8 `correction`（LLM 稀疏词级错字校对，随 `llm` 默认开启）
 
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
-| `correction.enabled` | `HEARD_CORRECTION_ENABLED` | `--correction-enabled` | `bool` | `false` | 开启后逐窗口输出稀疏词级补丁写入 `corrected_text` |
+| `correction.enabled` | `HEARD_CORRECTION_ENABLED` | `--correction-enabled` | `*bool`（三态） | 随 `llm` 默认 `true` | 配置了 `llm` 时自动开启并复用 `llm.*`；仅显式设为 `false` 关闭 |
 | `correction.base_url` | `HEARD_LLM_CORRECT_BASE_URL` | `--llm-correct-base-url` | `string` | 留空复用 `llm.base_url` | 启用校对时最终有效值须为合法 `http(s)` URL |
-| `correction.api_key` | `HEARD_LLM_CORRECT_API_KEY` | `--llm-correct-api-key` | `string` | 同源时复用 `llm.api_key` | **跨源保护**：若 `correction.base_url` 与 `llm.base_url` 不同源（scheme/host/port 不同），不会自动继承 `llm.api_key`，必须显式填写 |
+| `correction.api_key` | `HEARD_LLM_CORRECT_API_KEY` | `--llm-correct-api-key` | `string` | 同源时复用 `llm.api_key` | **跨源保护**：若 `correction.base_url` 与 `llm.base_url` 不同源，不会自动继承 `llm.api_key`，必须显式填写 |
 | `correction.model` | `HEARD_LLM_CORRECT_MODEL` | `--llm-correct-model` | `string` | 留空复用 `llm.model` | 启用校对时最终有效值须非空 |
 | `correction.max_window_tokens` | `HEARD_CORRECTION_MAX_WINDOW_TOKENS` | `--correction-max-window-tokens` | `int` | `32000` | 须 `> 0`；单次校对窗口估算 Prompt Token 上限 |
 
-### 2.8 `pipeline`（后台流水线调度）
+### 2.9 `pipeline`（后台流水线调度）
 
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
@@ -99,14 +109,22 @@
 | `pipeline.ffmpeg_bin` | `HEARD_FFMPEG_BIN` | `--ffmpeg-bin` | `string` | `"ffmpeg"` | 须非空；用于外部 WAV 入库自动转 Ogg Opus、双轨拆道（含左轨静音检测）、长录音单区间 Opus 截取、`ffmpeg` VAD 回退与声纹切片 |
 | `pipeline.short_episode_max_duration` | `HEARD_SHORT_EPISODE_MAX_DURATION` | `--short-episode-max-duration` | `duration` | `"60s"` | 须 `>= 0`；音频总时长与实际发言时长均 `<=` 该值时走轻量摘要（不调 LLM），设为 `"0s"` 禁用 |
 
-### 2.9 `vad`（长单轨连续录音自动切分）
+### 2.10 `onnx`（统一本地 ONNX Helper 与模型路径）
+
+Silero VAD 与同机跨场声纹共享同一组约定路径（留空时自动探测 `/opt/heard-onnx-helper/bin/heard-onnx-helper`、`/usr/local/bin/heard-onnx-helper`、`PATH` 中的 `heard-onnx-helper`，以及 `/models` 与 `<data-dir>/models` 下的 `silero_vad.onnx` 与声纹 `.onnx` 模型）：
 
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
-| `vad.mode` | `HEARD_VAD_MODE` | `--vad-mode` | `string` | `"auto"` | 可选 `auto`、`silero`、`ffmpeg`、`disabled`；`auto` 优先 `silero_bin` 并可自动回退 `ffmpeg` |
+| `onnx.bin` | `HEARD_ONNX_BIN` | `--onnx-bin` | `string` | `""`（自动探测） | 本地 `heard-onnx-helper` 可执行文件路径 |
+| `onnx.vad_model` | `HEARD_ONNX_VAD_MODEL` | `--onnx-vad-model` | `string` | `""`（自动探测） | Silero VAD ONNX 模型路径（如 `/models/silero_vad.onnx`） |
+| `onnx.speaker_model` | `HEARD_ONNX_SPEAKER_MODEL` | `--onnx-speaker-model` | `string` | `""`（自动探测） | 声纹 ONNX 模型路径（如 Apache-2.0 WeSpeaker `/models/cnceleb_resnet34_LM.onnx`） |
+
+### 2.11 `vad`（长单轨连续录音自动切分）
+
+| YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
+|---|---|---|---|---|---|
+| `vad.mode` | `HEARD_VAD_MODE` | `--vad-mode` | `string` | `"auto"` | 可选 `auto`、`silero`、`ffmpeg`、`disabled`；`auto` 优先使用 `onnx.bin`（含自动探测）并自动回退 `ffmpeg` |
 | `vad.min_duration` | `HEARD_VAD_MIN_DURATION` | `--vad-min-duration` | `duration` | `"20m"` | 须 `> 0`；触发 `raw_recordings` + 异步 `slice` 的最短原始单轨时长 |
-| `vad.silero_bin` | `HEARD_VAD_SILERO_BIN` | `--vad-silero-bin` | `string` | `""` | `vad.mode == "silero"` 时必填；外部 Silero VAD CLI 路径 |
-| `vad.silero_model` | `HEARD_VAD_SILERO_MODEL` | `--vad-silero-model` | `string` | `""` | 非空时作为 `--model` 传给 `silero_bin` |
 | `vad.silero_threshold` | `HEARD_VAD_SILERO_THRESHOLD` | `--vad-silero-threshold` | `float64` | `0.5` | 须严格在 `(0, 1)` 之间；Silero 语音概率阈值 |
 | `vad.min_gap` | `HEARD_VAD_MIN_GAP` | `--vad-min-gap` | `duration` | `"3m"` | 须 `> 0`；切分相邻独立会话的最小连续静音间隔 |
 | `vad.max_episode_duration` | `HEARD_VAD_MAX_EPISODE_DURATION` | `--vad-max-episode-duration` | `duration` | `"45m"` | 须 `> 0`；单个切分会话的最大时长上限 |
@@ -114,17 +132,13 @@
 | `vad.padding` | `HEARD_VAD_PADDING` | `--vad-padding` | `duration` | `"500ms"` | 须 `>= 0`；有效语音段前后保留的缓冲时长 |
 | `vad.ffmpeg_noise_db` | `HEARD_VAD_FFMPEG_NOISE_DB` | `--vad-ffmpeg-noise-db` | `float64` | `-35` | 须在 `[-90, -5]` 之间；`ffmpeg silencedetect` 静音门限（dB） |
 
-### 2.10 `voiceprint`（自闭环跨场声纹识别）
+### 2.12 `voiceprint`（自闭环跨场声纹识别，按环境自动开启）
 
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
-| `voiceprint.enabled` | `HEARD_VOICEPRINT_ENABLED` | `--voiceprint-enabled` | `bool` | `false` | 启用后自动派发异步 `voiceprint` 任务 |
-| `voiceprint.mode` | `HEARD_VOICEPRINT_MODE` | `--voiceprint-mode` | `string` | `"disabled"` | 可选 `disabled`、`cli`、`http`；`enabled=true` 时须为 `cli` 或 `http` |
-| `voiceprint.bin` | `HEARD_VOICEPRINT_BIN` | `--voiceprint-bin` | `string` | `""` | `enabled=true` 且 `mode=cli` 时必填；ONNX Helper 可执行文件路径 |
-| `voiceprint.endpoint` | `HEARD_VOICEPRINT_ENDPOINT` | `--voiceprint-endpoint` | `string` | `""` | `enabled=true` 且 `mode=http` 时必填合法 `http(s)` URL（无 query/fragment/userinfo） |
-| `voiceprint.model_id` | `HEARD_VOICEPRINT_MODEL_ID` | `--voiceprint-model-id` | `string` | `""` | `enabled=true` 时必填；当前声纹模型稳定标识，更换模型时须更新 |
-| `voiceprint.model_path` | `HEARD_VOICEPRINT_MODEL_PATH` | `--voiceprint-model-path` | `string` | `""` | `enabled=true` 且 `mode=cli` 时必填；声纹 `.onnx` 模型文件路径 |
-| `voiceprint.vad_model_path` | `HEARD_VOICEPRINT_VAD_MODEL_PATH` | `--voiceprint-vad-model-path` | `string` | `""` | 可选；`cli` 模式下传给 `--vad-model` 用于语音净化 |
+| `voiceprint.mode` | `HEARD_VOICEPRINT_MODE` | `--voiceprint-mode` | `string` | `"auto"` | 可选 `auto`、`cli`、`http`、`disabled`；`auto` 下存在显式 `voiceprint.endpoint` 或探测到本地 `onnx.bin` + `onnx.speaker_model` 时自动启用，均无时静默跳过 |
+| `voiceprint.endpoint` | `HEARD_VOICEPRINT_ENDPOINT` | `--voiceprint-endpoint` | `string` | `""` | 独立 HTTP Sidecar 模式必填合法 `http(s)` URL（无 query/fragment/userinfo） |
+| `voiceprint.model_id` | `HEARD_VOICEPRINT_MODEL_ID` | `--voiceprint-model-id` | `string` | `""`（自动派生/回报） | 可选覆盖标识；留空时由本地模型文件名或远端提取服务自动回报 |
 | `voiceprint.high_threshold` | `HEARD_VOICEPRINT_HIGH_THRESHOLD` | `--voiceprint-high-threshold` | `float64` | `0.72` | 须在 `(0, 1]` 之间；高置信余弦相似度阈值 |
 | `voiceprint.low_threshold` | `HEARD_VOICEPRINT_LOW_THRESHOLD` | `--voiceprint-low-threshold` | `float64` | `0.55` | 须 `> 0` 且 `< high_threshold`；中置信下限 |
 | `voiceprint.margin` | `HEARD_VOICEPRINT_MARGIN` | `--voiceprint-margin` | `float64` | `0.08` | 须在 `[0, 1)` 之间；Top-1 与 Top-2 候选最小余弦差值 |
@@ -132,7 +146,7 @@
 | `voiceprint.max_samples_per_speaker` | `HEARD_VOICEPRINT_MAX_SAMPLES_PER_SPEAKER` | `--voiceprint-max-samples-per-speaker` | `int` | `20` | 须 `> 0`；每人每 `model_id` 最多保留的已确认多原型样本数 |
 | `voiceprint.timeout` | `HEARD_VOICEPRINT_TIMEOUT` | `--voiceprint-timeout` | `duration` | `"2m"` | 须 `> 0`；单场会议声纹批量提取超时 |
 
-### 2.11 `pullsync.plaud`（Plaud V2 拉取同步）
+### 2.13 `pullsync.plaud`（Plaud V2 拉取同步，复用 `server.max_upload_bytes`）
 
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
@@ -143,9 +157,8 @@
 | `pullsync.plaud.token_file` | `HEARD_PLAUD_TOKEN_FILE` | `--plaud-token-file` | `string` | `<server.data_dir>/plaud-tokens.json` | 启用时须非空；OAuth 凭证文件（严格 `0600`，禁止软链接） |
 | `pullsync.plaud.client_id` | `HEARD_PLAUD_CLIENT_ID` | `--plaud-client-id` | `string` | `""` | 可选 OAuth2 `client_id`，用于令牌文件不含 `client_id` 时自动刷新 |
 | `pullsync.plaud.poll_interval` | `HEARD_PLAUD_POLL_INTERVAL` | `--plaud-poll-interval` | `duration` | `"5m"` | 须 `> 0`；独立轮询间隔 |
-| `pullsync.plaud.max_file_bytes` | `HEARD_PLAUD_MAX_FILE_BYTES` | `--plaud-max-file-bytes` | `int64` | `536870912`（512 MiB） | 范围 `1 .. 536870912`；单文件下载上限（字节） |
 
-### 2.12 `pullsync.anker_lark`（安克录音豆 `lark-cli` 拉取同步）
+### 2.14 `pullsync.anker_lark`（安克录音豆 `lark-cli` 拉取同步，复用 `server.max_upload_bytes`）
 
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
@@ -156,18 +169,17 @@
 | `pullsync.anker_lark.filter_mode` | `HEARD_ANKER_LARK_FILTER_MODE` | `--anker-lark-filter-mode` | `string` | `"anker"` | 可选 `anker`、`audio_only`、`all` |
 | `pullsync.anker_lark.poll_interval` | `HEARD_ANKER_LARK_POLL_INTERVAL` | `--anker-lark-poll-interval` | `duration` | `"5m"` | 须 `> 0`；独立轮询间隔 |
 | `pullsync.anker_lark.command_timeout` | `HEARD_ANKER_LARK_COMMAND_TIMEOUT` | `--anker-lark-command-timeout` | `duration` | `"30s"` | 须 `> 0`；单次 `lark-cli` 命令与媒体 HEAD 请求超时 |
-| `pullsync.anker_lark.max_file_bytes` | `HEARD_ANKER_LARK_MAX_FILE_BYTES` | `--anker-lark-max-file-bytes` | `int64` | `536870912`（512 MiB） | 范围 `1 .. 536870912`；单文件下载上限（字节） |
 
 ---
 
 ## 3. 外部工具契约（Silero VAD CLI 与 ONNX Helper）
 
-### 3.1 Silero VAD CLI 契约（`vad.silero_bin`）
+### 3.1 Silero VAD CLI 契约（`onnx.bin`）
 
 调用命令固定为：
 
 ```bash
-<silero_bin> --input <audio_path> [--model <silero_model>] --threshold <silero_threshold> --threads 1
+<onnx.bin> --input <audio_path> [--model <onnx.vad_model>] --threshold <vad.silero_threshold> --threads 1
 ```
 
 - 注入环境变量：`OMP_NUM_THREADS=1`、`ORT_INTRA_OP_NUM_THREADS=1`、`ORT_INTER_OP_NUM_THREADS=1`。
@@ -187,11 +199,11 @@
 **CLI 模式调用约定**：
 
 ```bash
-<voiceprint.bin> embed \
+<onnx.bin> embed \
   --manifest <temp_manifest.json> \
-  --model <voiceprint.model_path> \
+  --model <onnx.speaker_model> \
   [--model-id <voiceprint.model_id>] \
-  [--vad-model <voiceprint.vad_model_path>] \
+  [--vad-model <onnx.vad_model>] \
   --threads 1
 ```
 
@@ -243,6 +255,7 @@
 | 方法与路径 | 鉴权 | 参数 / 请求体 | 响应与说明 |
 |---|---|---|---|
 | `GET /healthz` | 公开 | 无 | `200` `{"status":"ok"}` |
+| `GET /api/v1/capabilities` | Bearer | 无 | 返回服务端版本、`max_upload_bytes`、`timezone` 及实时功能状态（`asr_configured`、`asr_backend`、`local_infer_active`、`local_infer_online`、`llm_configured`、`correction_enabled`、`embedding_configured`、`voiceprint_enabled`） |
 | `GET /` | 公开 | 无 | 内嵌离线 Web 管理台首页（`index.html`，带严格 CSP 与 `nosniff` 头） |
 | `GET /assets/{file...}` | 公开 | 单层文件名（禁子目录与 `index.html`） | 内嵌静态资源（`app.css`、`app.js`） |
 | `POST /api/v1/web/audio-session` | Bearer | 空或 `{}` | 签发 HttpOnly/SameSite=Strict Cookie `heard_audio_session`（Path `/api/v1/`，TTL 24 小时，最多 64 个活跃会话），返回 `{"ok":true,"session_id":"...","expires_in_seconds":86400}` |

@@ -55,10 +55,11 @@ func validationErrorf(format string, args ...any) error {
 }
 
 type Service struct {
-	store    *db.Store
-	searcher *search.Searcher
-	vp       VoiceprintConfig
-	now      func() time.Time
+	store      *db.Store
+	searcher   *search.Searcher
+	vp         VoiceprintConfig
+	defaultLoc *time.Location
+	now        func() time.Time
 }
 
 func New(store *db.Store, embedder provider.EmbeddingProvider, opts ...Option) (*Service, error) {
@@ -66,8 +67,9 @@ func New(store *db.Store, embedder provider.EmbeddingProvider, opts ...Option) (
 		return nil, errors.New("store is required")
 	}
 	svc := &Service{
-		store:    store,
-		searcher: search.NewSearcher(store, embedder),
+		store:      store,
+		searcher:   search.NewSearcher(store, embedder),
+		defaultLoc: time.UTC,
 		vp: VoiceprintConfig{
 			Mode:                 "disabled",
 			Thresholds:           voiceprint.DefaultMatchThresholds(),
@@ -81,6 +83,13 @@ func New(store *db.Store, embedder provider.EmbeddingProvider, opts ...Option) (
 		}
 	}
 	return svc, nil
+}
+
+func (s *Service) defaultLocation() *time.Location {
+	if s != nil && s.defaultLoc != nil {
+		return s.defaultLoc
+	}
+	return time.UTC
 }
 
 type SearchMemoriesInput struct {
@@ -113,7 +122,7 @@ func (s *Service) SearchMemories(ctx context.Context, in SearchMemoriesInput) (S
 		if strings.TrimSpace(in.From) != "" || strings.TrimSpace(in.To) != "" {
 			return SearchMemoriesOutput{}, validationErrorf("cannot combine date with from or to")
 		}
-		dayFrom, nextDayStart, err := resolveDayWindow(in.Date, in.Timezone)
+		dayFrom, nextDayStart, err := resolveDayWindowInLocation(in.Date, in.Timezone, s.defaultLocation())
 		if err != nil {
 			return SearchMemoriesOutput{}, err
 		}
@@ -263,7 +272,7 @@ func (s *Service) ListSessions(ctx context.Context, in ListSessionsInput) (ListS
 			return ListSessionsOutput{}, validationErrorf("cannot combine date with from or to")
 		}
 		var err error
-		fromTime, toTime, err = resolveDayWindow(in.Date, in.Timezone)
+		fromTime, toTime, err = resolveDayWindowInLocation(in.Date, in.Timezone, s.defaultLocation())
 		if err != nil {
 			return ListSessionsOutput{}, err
 		}
@@ -1262,8 +1271,9 @@ func (s *Service) GetTranscriptPage(ctx context.Context, in GetTranscriptPageInp
 
 type GetVoiceStatsInput struct {
 	Period            string `json:"period" jsonschema:"Aggregation period: day, week, month, or custom"`
+	Timezone          string `json:"timezone,omitempty" jsonschema:"Optional IANA timezone (e.g. Asia/Shanghai) or ±HH:MM offset (defaults to server timezone)"`
 	From              string `json:"from,omitempty" jsonschema:"Optional RFC 3339 start timestamp (required for custom period)"`
-	To                string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp (defaults to current UTC time)"`
+	To                string `json:"to,omitempty" jsonschema:"Optional RFC 3339 end timestamp (defaults to current time)"`
 	IncludeNoise      bool   `json:"include_noise,omitzero" jsonschema:"Include media_or_noise sessions in aggregated statistics (excluded by default)"`
 	IncludeDuplicates bool   `json:"include_duplicates,omitzero" jsonschema:"Include folded duplicate sessions in aggregated statistics (excluded by default)"`
 }
@@ -1350,12 +1360,20 @@ func (s *Service) GetVoiceStats(ctx context.Context, in GetVoiceStatsInput) (Voi
 		fromTime = toTime.Add(-window)
 	}
 
+	loc := s.defaultLocation()
+	if strings.TrimSpace(in.Timezone) != "" {
+		loc, err = parseTimezoneLocation(in.Timezone)
+		if err != nil {
+			return VoiceStatsOutput{}, err
+		}
+	}
+
 	if fromTime.After(toTime) {
 		return VoiceStatsOutput{}, validationErrorf("from must be <= to")
 	}
 
-	fromISO := fromTime.UTC().Format(time.RFC3339Nano)
-	toISO := toTime.UTC().Format(time.RFC3339Nano)
+	fromISO := fromTime.In(loc).Format(time.RFC3339Nano)
+	toISO := toTime.In(loc).Format(time.RFC3339Nano)
 
 	tx, err := s.store.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -2422,13 +2440,25 @@ func startOfLocalDay(year int, month time.Month, day int, loc *time.Location) ti
 }
 
 func resolveDayWindow(dateStr, tzStr string) (time.Time, time.Time, error) {
+	return resolveDayWindowInLocation(dateStr, tzStr, time.UTC)
+}
+
+func resolveDayWindowInLocation(dateStr, tzStr string, defaultLoc *time.Location) (time.Time, time.Time, error) {
 	trimmed := strings.TrimSpace(dateStr)
 	if len(trimmed) != 10 {
 		return time.Time{}, time.Time{}, validationErrorf("invalid date %q (expected YYYY-MM-DD)", dateStr)
 	}
-	loc, err := parseTimezoneLocation(tzStr)
-	if err != nil {
-		return time.Time{}, time.Time{}, err
+	var (
+		loc *time.Location
+		err error
+	)
+	if strings.TrimSpace(tzStr) == "" && defaultLoc != nil {
+		loc = defaultLoc
+	} else {
+		loc, err = parseTimezoneLocation(tzStr)
+		if err != nil {
+			return time.Time{}, time.Time{}, err
+		}
 	}
 	d, err := time.ParseInLocation("2006-01-02", trimmed, time.UTC)
 	if err != nil {

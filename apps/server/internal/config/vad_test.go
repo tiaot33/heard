@@ -15,8 +15,8 @@ func TestVADAndShortEpisodeDefaultsPrecedenceAndValidation(t *testing.T) {
 	}
 	if cfg.VADMode != "auto" ||
 		cfg.VADMinDuration != 20*time.Minute ||
-		cfg.VADSileroBin != "" ||
-		cfg.VADSileroModel != "" ||
+		cfg.ONNXBin != "" ||
+		cfg.ONNXVADModel != "" ||
 		cfg.VADSileroThreshold != 0.5 ||
 		cfg.VADMinGap != 3*time.Minute ||
 		cfg.VADMaxEpisodeDuration != 45*time.Minute ||
@@ -34,11 +34,12 @@ server:
   auth_token: "yaml-tok"
 pipeline:
   short_episode_max_duration: "45s"
+onnx:
+  bin: "/usr/local/bin/heard-onnx-helper"
+  vad_model: "/models/silero_vad.onnx"
 vad:
   mode: "ffmpeg"
   min_duration: "30m"
-  silero_bin: "/usr/local/bin/silero-vad"
-  silero_model: "/models/silero.onnx"
   silero_threshold: 0.65
   min_gap: "4m"
   max_episode_duration: "50m"
@@ -70,8 +71,8 @@ vad:
 		t.Fatalf("env overrides failed: %+v", cfg2)
 	}
 	if cfg2.VADMinDuration != 30*time.Minute ||
-		cfg2.VADSileroBin != "/usr/local/bin/silero-vad" ||
-		cfg2.VADSileroModel != "/models/silero.onnx" ||
+		cfg2.ONNXBin != "/usr/local/bin/heard-onnx-helper" ||
+		cfg2.ONNXVADModel != "/models/silero_vad.onnx" ||
 		cfg2.VADMaxEpisodeDuration != 50*time.Minute ||
 		cfg2.VADMinSpeechDuration != 3*time.Second ||
 		cfg2.VADPadding != 400*time.Millisecond {
@@ -92,7 +93,7 @@ vad:
 		want string
 	}{
 		{"bad_mode", map[string]string{"HEARD_VAD_MODE": "webrtc"}, "HEARD_VAD_MODE"},
-		{"silero_missing_bin", map[string]string{"HEARD_VAD_MODE": "silero"}, "HEARD_VAD_SILERO_BIN"},
+		{"silero_missing_bin", map[string]string{"HEARD_VAD_MODE": "silero"}, "HEARD_ONNX_BIN"},
 		{"threshold_zero", map[string]string{"HEARD_VAD_SILERO_THRESHOLD": "0"}, "HEARD_VAD_SILERO_THRESHOLD"},
 		{"threshold_one", map[string]string{"HEARD_VAD_SILERO_THRESHOLD": "1"}, "HEARD_VAD_SILERO_THRESHOLD"},
 		{"min_duration_zero", map[string]string{"HEARD_VAD_MIN_DURATION": "0s"}, "HEARD_VAD_MIN_DURATION"},

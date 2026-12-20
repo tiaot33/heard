@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/voiceprint"
@@ -24,6 +25,14 @@ type VoiceprintConfig struct {
 }
 
 type Option func(*Service)
+
+func WithLocation(loc *time.Location) Option {
+	return func(s *Service) {
+		if loc != nil {
+			s.defaultLoc = loc
+		}
+	}
+}
 
 func WithVoiceprint(cfg VoiceprintConfig) Option {
 	return func(s *Service) {

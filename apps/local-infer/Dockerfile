@@ -59,8 +59,7 @@ COPY config.example.yaml /etc/heard-local-infer/config.example.yaml
 USER localinfer
 WORKDIR /var/lib/heard-local-infer
 
-ENV LOCAL_INFER_HOST=0.0.0.0 \
-    LOCAL_INFER_PORT=8090 \
+ENV LOCAL_INFER_LISTEN_ADDR=0.0.0.0:8090 \
     LOCAL_INFER_CACHE_DIR=/var/lib/heard-local-infer/models \
     LOCAL_INFER_TEMP_DIR=/var/lib/heard-local-infer/tmp \
     LOCAL_INFER_NATIVE_LIB_DIR=/usr/local/lib/heard-local-infer

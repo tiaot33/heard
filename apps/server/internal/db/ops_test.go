@@ -125,7 +125,7 @@ func TestDeleteSessionExclusivePathsAndFTSConsistency(t *testing.T) {
 		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
 		VALUES
 			('a-excl', 's-del', 'primary', 'manual_import', 'mono_mixed', 'wav', ?, ?, 60000, 'sha-1', 100, 'archive/2026/12/excl.wav', '{}', ?),
-			('a-shared-1', 's-del', 'backup', 'manual_import', 'mono_mixed', 'wav', ?, ?, 60000, 'sha-2', 100, 'archive/2026/12/shared.wav', '{}', ?),
+			('a-shared-1', 's-del', 'primary', 'manual_import', 'mono_mixed', 'wav', ?, ?, 60000, 'sha-2', 100, 'archive/2026/12/shared.wav', '{}', ?),
 			('a-shared-2', 's-keep', 'primary', 'manual_import', 'mono_mixed', 'wav', ?, ?, 60000, 'sha-3', 100, 'archive/2026/12/shared.wav', '{}', ?)
 	`, ts, ts, ts, ts, ts, ts, ts, ts, ts); err != nil {
 		t.Fatalf("seed assets: %v", err)

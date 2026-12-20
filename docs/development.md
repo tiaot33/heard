@@ -78,16 +78,14 @@ cargo clippy --manifest-path apps/local-infer/Cargo.toml --locked --all-targets 
 
 在本地同时联调 **`apps/local-infer` + `apps/server` + `apps/desktop`（或 `apps/recorder`）** 时，使用独立的 `/tmp/heard-e2e/` 数据目录与测试密钥，完全隔离日常数据：
 
-### 终端 1：启动本地推理节点（可选，替代云端 ASR）
+### 终端 1：启动本地推理节点（可选，回环零配置免密）
 
 ```bash
-LOCAL_INFER_API_KEY="dev-local-infer-key" \
-LOCAL_INFER_HOST="127.0.0.1" \
-LOCAL_INFER_PORT="8090" \
+LOCAL_INFER_LISTEN_ADDR="127.0.0.1:8090" \
   cargo run --manifest-path apps/local-infer/Cargo.toml --release
 ```
 
-### 终端 2：启动 Go 服务端并指向本地推理节点
+### 终端 2：启动 Go 服务端（同机自动探测本机 `local-infer`，或显式设 `HEARD_LOCAL_INFER_URL`）
 
 ```bash
 mkdir -p /tmp/heard-e2e/server-data
@@ -96,11 +94,6 @@ mkdir -p /tmp/heard-e2e/server-data
   HEARD_AUTH_TOKEN="dev-server-token" \
   HEARD_LISTEN_ADDR="127.0.0.1:8080" \
   HEARD_DATA_DIR="/tmp/heard-e2e/server-data" \
-  HEARD_ASR_PROVIDER="openai_compat" \
-  HEARD_ASR_BASE_URL="http://127.0.0.1:8090/v1" \
-  HEARD_ASR_API_KEY="dev-local-infer-key" \
-  HEARD_ASR_MODEL="local-asr-diarize" \
-  HEARD_ASR_LANGUAGE="zh" \
     go run ./cmd/heard
 )
 ```
