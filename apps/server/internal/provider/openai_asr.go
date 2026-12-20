@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -93,6 +94,33 @@ func FormatOpenAIHotwordPromptForModel(model, basePrompt string, hotwords []stri
 	return formatOpenAIHotwordPromptBounded(basePrompt, hotwords, maxOpenAIHotwordPromptRunes, 0)
 }
 
+func needsHotwordQuoting(term string) bool {
+	return strings.ContainsAny(term, ",，、;；\"\\")
+}
+
+func formatOpenAIHotwordTerm(term string) string {
+	cleaned := strings.ReplaceAll(term, "\r", " ")
+	cleaned = strings.ReplaceAll(cleaned, "\n", " ")
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" {
+		return ""
+	}
+	if !needsHotwordQuoting(cleaned) {
+		return cleaned
+	}
+	var b strings.Builder
+	b.Grow(len(cleaned) + 4)
+	b.WriteByte('"')
+	for _, r := range cleaned {
+		if r == '\\' || r == '"' {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
 func formatOpenAIHotwordPromptBounded(basePrompt string, hotwords []string, maxRunes, maxTokens int) string {
 	base := strings.TrimSpace(basePrompt)
 	terms := dedupeTrimmedHotwords(hotwords)
@@ -116,7 +144,11 @@ func formatOpenAIHotwordPromptBounded(basePrompt string, hotwords []string, maxR
 		usedRunes = baseRunes
 		usedTokens = baseTokens
 	}
-	for _, term := range terms {
+	for _, rawTerm := range terms {
+		term := formatOpenAIHotwordTerm(rawTerm)
+		if term == "" {
+			continue
+		}
 		sep := ""
 		sepRunes := 0
 		sepTokens := 0
@@ -249,8 +281,14 @@ func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASR
 	pr, pw := io.Pipe()
 	bw := bufio.NewWriterSize(pw, 256*1024)
 	mw := multipart.NewWriter(bw)
+	contentType := mw.FormDataContentType()
 
-	go func() {
+	var (
+		pipeErr   error
+		pipeWG    sync.WaitGroup
+		closeOnce sync.Once
+	)
+	pipeWG.Go(func() {
 		writeErr := func() error {
 			part, err := mw.CreateFormFile("file", filepath.Base(req.AudioPath))
 			if err != nil {
@@ -280,21 +318,33 @@ func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASR
 			}
 			return bw.Flush()
 		}()
+		pipeErr = writeErr
 		_ = pw.CloseWithError(writeErr)
-	}()
+	})
+	closePipe := func() {
+		closeOnce.Do(func() {
+			_ = pr.Close()
+			pipeWG.Wait()
+		})
+	}
+	defer closePipe()
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, pr)
 	if err != nil {
-		_ = pr.Close()
+		closePipe()
 		return nil, fmt.Errorf("build openai_compat ASR request: %w", err)
 	}
 	if c.apiKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 	}
-	httpReq.Header.Set("Content-Type", mw.FormDataContentType())
+	httpReq.Header.Set("Content-Type", contentType)
 
 	resp, err := c.client.Do(httpReq)
+	closePipe()
 	if err != nil {
+		if pipeErr != nil && !errors.Is(pipeErr, io.ErrClosedPipe) && ctx.Err() == nil {
+			return nil, fmt.Errorf("openai_compat ASR stream failed: %w", pipeErr)
+		}
 		return nil, fmt.Errorf("openai_compat ASR request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -304,6 +354,7 @@ func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASR
 			Provider:   "openai_compat_asr",
 			StatusCode: resp.StatusCode,
 			Body:       readErrorBody(resp.Body),
+			RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After")),
 		}
 	}
 

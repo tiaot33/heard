@@ -1238,3 +1238,27 @@ func TestEmbeddedAppJSNoLegacyPrimaryBackupRefs(t *testing.T) {
 		t.Fatalf("embedded app.js still contains legacy %s branch", legacyRole)
 	}
 }
+
+func TestEmbeddedOpsContainsComputeNodeAndBulkRetryUI(t *testing.T) {
+	htmlRaw, err := staticEmbedFS.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatalf("read embedded static/index.html: %v", err)
+	}
+	html := string(htmlRaw)
+	for _, needle := range []string{"compute-node-ops-card", "compute-node-refresh-btn", "jobs-retry-failed-btn"} {
+		if !strings.Contains(html, needle) {
+			t.Fatalf("embedded index.html missing expected Ops element %q", needle)
+		}
+	}
+
+	jsRaw, err := staticEmbedFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("read embedded static/app.js: %v", err)
+	}
+	js := string(jsRaw)
+	for _, needle := range []string{"/api/v1/ops/status", "/api/v1/jobs/retry-failed", "loadOpsStatus", "retryAllFailedJobs"} {
+		if !strings.Contains(js, needle) {
+			t.Fatalf("embedded app.js missing expected Ops wiring %q", needle)
+		}
+	}
+}

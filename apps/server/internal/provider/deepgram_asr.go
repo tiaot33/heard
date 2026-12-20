@@ -249,6 +249,7 @@ func (c *DeepgramASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegm
 			Provider:   "deepgram_asr",
 			StatusCode: resp.StatusCode,
 			Body:       readErrorBody(resp.Body),
+			RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After")),
 		}
 	}
 

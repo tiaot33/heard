@@ -406,7 +406,8 @@ func TestWorkerCrashRecoveryBackoffAndMaxAttemptsFailure(t *testing.T) {
 		t.Fatalf("expected attempt 2 retryable failure, got processed=%v err=%v", processed, err)
 	}
 	job, _ := store.GetJob(ctx, ing.JobID)
-	if job.Status != "queued" || job.Attempts != 2 || !strings.Contains(job.LastError, "503") {
+	// HTTP 503 defers the job with backoff without burning the permanent-failure attempts counter (stays 1).
+	if job.Status != "queued" || job.Attempts != 1 || !strings.Contains(job.LastError, "503") {
 		t.Fatalf("unexpected job after retryable failure: %+v", job)
 	}
 

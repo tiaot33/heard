@@ -27,6 +27,8 @@ const (
 type VoiceprintConfig struct {
 	Enabled              bool
 	ModelID              string
+	ModelIDFunc          func() string
+	Ready                func() bool
 	Extractor            voiceprint.Extractor
 	Thresholds           voiceprint.MatchThresholds
 	MaxSamplesPerSpeaker int
@@ -44,8 +46,28 @@ func normalizeVoiceprintConfig(cfg VoiceprintConfig) VoiceprintConfig {
 	return cfg
 }
 
+func (w *Worker) effectiveVoiceprintModelID() string {
+	if id := strings.TrimSpace(w.voiceprint.ModelID); id != "" {
+		return id
+	}
+	if w.voiceprint.ModelIDFunc != nil {
+		return strings.TrimSpace(w.voiceprint.ModelIDFunc())
+	}
+	return ""
+}
+
 func (w *Worker) voiceprintEnabled() bool {
-	return w.voiceprint.Enabled && w.voiceprint.Extractor != nil && w.voiceprint.ModelID != ""
+	return w.voiceprint.Enabled && w.voiceprint.Extractor != nil && w.effectiveVoiceprintModelID() != ""
+}
+
+func (w *Worker) voiceprintReady() bool {
+	if !w.voiceprintEnabled() {
+		return false
+	}
+	if w.voiceprint.Ready != nil && !w.voiceprint.Ready() {
+		return false
+	}
+	return true
 }
 
 func (w *Worker) enqueuePostCompleteVoiceprintJobs(ctx context.Context, sessionID string) {
@@ -74,6 +96,7 @@ func (w *Worker) enqueuePostCompleteVoiceprintJobs(ctx context.Context, sessionI
 }
 
 func (w *Worker) enqueueFoldedDuplicateColdStartJobs(ctx context.Context, primaryDualSessionID string) {
+	vpModelID := w.effectiveVoiceprintModelID()
 	rows, err := w.store.Reader().QueryContext(ctx, `
 		SELECT s.id, COALESCE(s.primary_asset_id, '')
 		FROM sessions s
@@ -92,7 +115,7 @@ func (w *Worker) enqueueFoldedDuplicateColdStartJobs(ctx context.Context, primar
 		        AND e.verified = 1
 		        AND spk.is_self = 1
 		  )
-	`, primaryDualSessionID, db.SessionKindMediaOrNoise, w.voiceprint.ModelID, w.voiceprint.ModelID)
+	`, primaryDualSessionID, db.SessionKindMediaOrNoise, vpModelID, vpModelID)
 	if err != nil {
 		w.logger.Warn("query folded duplicates for cold-start voiceprint failed", "primary_session_id", primaryDualSessionID, "err", err)
 		return
@@ -218,11 +241,12 @@ func (w *Worker) runFoldedDuplicateColdStart(
 	prepByLabel := map[string]voiceprint.PreparedSlice{
 		alignedSlice.SpeakerLabel: alignedSlice,
 	}
-	if err := validateExtractResponse(resp, w.voiceprint.ModelID, prepByLabel); err != nil {
+	vpModelID := w.effectiveVoiceprintModelID()
+	if err := validateExtractResponse(resp, vpModelID, prepByLabel); err != nil {
 		return fmt.Errorf("invalid cold-start extractor response for %s: %w", sess.ID, err)
 	}
 
-	effModelID := cmp.Or(strings.TrimSpace(resp.ModelID), w.voiceprint.ModelID)
+	effModelID := cmp.Or(strings.TrimSpace(resp.ModelID), vpModelID)
 
 	return w.store.CommitVoiceprintJob(ctx, job.ID, job.LeaseToken, w.now(), func(tx *sql.Tx, curSess db.Session, nowStr string) (string, string, error) {
 		if curSess.Status != "done" || curSess.Kind == db.SessionKindMediaOrNoise {
@@ -436,7 +460,8 @@ func (w *Worker) runNormalSessionVoiceprint(
 	if err != nil {
 		return fmt.Errorf("extract voiceprint embeddings for %s: %w", sess.ID, err)
 	}
-	if err := validateExtractResponse(resp, w.voiceprint.ModelID, prepByLabel); err != nil {
+	vpModelID := w.effectiveVoiceprintModelID()
+	if err := validateExtractResponse(resp, vpModelID, prepByLabel); err != nil {
 		return fmt.Errorf("invalid extractor response for %s: %w", sess.ID, err)
 	}
 
@@ -444,7 +469,7 @@ func (w *Worker) runNormalSessionVoiceprint(
 		return err
 	}
 
-	effModelID := cmp.Or(strings.TrimSpace(resp.ModelID), w.voiceprint.ModelID)
+	effModelID := cmp.Or(strings.TrimSpace(resp.ModelID), vpModelID)
 
 	return w.store.CommitVoiceprintJob(ctx, job.ID, job.LeaseToken, w.now(), func(tx *sql.Tx, curSess db.Session, nowStr string) (string, string, error) {
 		if curSess.Status != "done" || curSess.Kind == db.SessionKindMediaOrNoise {

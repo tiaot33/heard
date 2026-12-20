@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS audio_assets (
 	original_filename TEXT NOT NULL DEFAULT '',
 	meta_json TEXT NOT NULL,
 	asr_done INTEGER NOT NULL DEFAULT 0,
+	asr_tracks_done TEXT NOT NULL DEFAULT '',
 	correction_done INTEGER NOT NULL DEFAULT 0,
 	external_source TEXT NOT NULL DEFAULT '',
 	external_id TEXT NOT NULL DEFAULT '',
@@ -193,6 +194,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 	failed_stage TEXT NOT NULL DEFAULT '',
 	attempts INTEGER NOT NULL DEFAULT 0,
 	max_attempts INTEGER NOT NULL DEFAULT 3,
+	defer_count INTEGER NOT NULL DEFAULT 0,
 	lease_until TEXT,
 	lease_token TEXT NOT NULL DEFAULT '',
 	last_error TEXT NOT NULL DEFAULT '',
@@ -409,13 +411,13 @@ func InitSchema(ctx context.Context, db *sql.DB) error {
 	if err := ensureAudioAssetsColumns(ctx, conn); err != nil {
 		return err
 	}
+	if err := ensureJobsColumns(ctx, conn); err != nil {
+		return err
+	}
 	if err := ensureSessionSpeakersColumns(ctx, conn); err != nil {
 		return err
 	}
 	if err := ensureSpeakerEmbeddingsColumns(ctx, conn); err != nil {
-		return err
-	}
-	if err := ensureJobsColumns(ctx, conn); err != nil {
 		return err
 	}
 	if err := ensurePullSyncItemsSchema(ctx, conn); err != nil {
@@ -557,6 +559,26 @@ func ensureAudioAssetsColumns(ctx context.Context, conn *sql.Conn) error {
 			name: "archive_sha256",
 			ddl:  `ALTER TABLE audio_assets ADD COLUMN archive_sha256 TEXT NOT NULL DEFAULT ''`,
 		},
+		{
+			name: "asr_tracks_done",
+			ddl:  `ALTER TABLE audio_assets ADD COLUMN asr_tracks_done TEXT NOT NULL DEFAULT ''`,
+		},
+	})
+}
+
+func ensureJobsColumns(ctx context.Context, conn *sql.Conn) error {
+	return ensureTableColumns(ctx, conn, "jobs", []struct {
+		name string
+		ddl  string
+	}{
+		{
+			name: "defer_count",
+			ddl:  `ALTER TABLE jobs ADD COLUMN defer_count INTEGER NOT NULL DEFAULT 0`,
+		},
+		{
+			name: "failed_stage",
+			ddl:  `ALTER TABLE jobs ADD COLUMN failed_stage TEXT NOT NULL DEFAULT ''`,
+		},
 	})
 }
 
@@ -592,18 +614,6 @@ func ensureSpeakerEmbeddingsColumns(ctx context.Context, conn *sql.Conn) error {
 		{
 			name: "sample_end_ms",
 			ddl:  `ALTER TABLE speaker_embeddings ADD COLUMN sample_end_ms INTEGER NOT NULL DEFAULT 0`,
-		},
-	})
-}
-
-func ensureJobsColumns(ctx context.Context, conn *sql.Conn) error {
-	return ensureTableColumns(ctx, conn, "jobs", []struct {
-		name string
-		ddl  string
-	}{
-		{
-			name: "failed_stage",
-			ddl:  `ALTER TABLE jobs ADD COLUMN failed_stage TEXT NOT NULL DEFAULT ''`,
 		},
 	})
 }

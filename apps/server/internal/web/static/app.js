@@ -169,6 +169,7 @@
     expandedSpeakerEmbeddings: {},
     speakerEmbeddingsById: {},
     voiceprintStatus: null,
+    opsStatus: null,
     hotwords: [],
     jobStatusFilter: "",
     jobs: [],
@@ -194,6 +195,7 @@
     speakerEmbeddingsReqSeq: 0,
     inlinePreviewReqSeq: 0,
     voiceprintStatusReqSeq: 0,
+    opsStatusReqSeq: 0,
     hotwordsReqSeq: 0,
     jobsReqSeq: 0,
     rawRecordingsReqSeq: 0,
@@ -567,6 +569,7 @@
       if (!state.token) return;
       if (state.activeTab === "ops") {
         await Promise.all([
+          loadOpsStatus({ silent: true }),
           loadJobs({ silent: true }),
           loadRawRecordings({ silent: true }),
           loadInboxFailed({ silent: true }),
@@ -702,6 +705,7 @@
     state.speakerEmbeddingsReqSeq += 1;
     state.inlinePreviewReqSeq += 1;
     state.voiceprintStatusReqSeq += 1;
+    state.opsStatusReqSeq += 1;
     state.hotwordsReqSeq += 1;
     state.jobsReqSeq += 1;
     state.rawRecordingsReqSeq += 1;
@@ -750,6 +754,7 @@
     state.expandedSpeakerEmbeddings = {};
     state.speakerEmbeddingsById = {};
     state.voiceprintStatus = null;
+    state.opsStatus = null;
     state.hotwords = [];
     updateSpeakersDatalist();
     state.jobs = [];
@@ -882,7 +887,7 @@
     } else if (state.activeTab === "hotwords") {
       await loadHotwords();
     } else if (state.activeTab === "ops") {
-      await Promise.all([loadJobs(), loadRawRecordings(), loadInboxFailed(), loadVoiceprintStatus(), loadPullSyncStatus()]);
+      await Promise.all([loadOpsStatus(), loadJobs(), loadRawRecordings(), loadInboxFailed(), loadVoiceprintStatus(), loadPullSyncStatus()]);
     }
     scheduleLiveRefresh();
   }
@@ -3304,6 +3309,79 @@
     }
   }
 
+  async function loadOpsStatus({ silent = false } = {}) {
+    if (!state.token) return;
+    const seq = ++state.opsStatusReqSeq;
+    const container = $("compute-node-ops-card");
+    if (!container) return;
+    try {
+      const data = await apiFetch("/api/v1/ops/status");
+      if (seq !== state.opsStatusReqSeq || !state.token) return;
+      state.opsStatus = data;
+      renderComputeNodeStatus();
+    } catch (err) {
+      if (seq !== state.opsStatusReqSeq || !state.token) return;
+      if (!silent) {
+        container.replaceChildren();
+        container.appendChild(el("div", "draft-error", `加载算力节点状态失败：${err.message}`));
+      }
+    }
+  }
+
+  function renderComputeNodeStatus() {
+    const container = $("compute-node-ops-card");
+    if (!container) return;
+    container.replaceChildren();
+    const st = state.opsStatus;
+    if (!st) {
+      container.appendChild(el("div", "muted", "暂无算力节点状态"));
+      return;
+    }
+
+    const li = st.local_infer || null;
+    const head = el("div", "pullsync-card-head");
+    const badges = el("div", "toolbar");
+    if (!li || (!li.configured && !li.active)) {
+      badges.appendChild(el("span", "badge badge-muted", "未接入 local-infer"));
+      if (st.asr_backend) {
+        badges.appendChild(el("span", "badge badge-muted", `ASR 后端: ${st.asr_backend}`));
+      }
+      head.appendChild(badges);
+      container.appendChild(head);
+      container.appendChild(el("div", "muted compute-node-note", "当前运行在纯云端或未配置 local-infer 模式；若在本机 127.0.0.1:8090 或配置中启用 heard-local-infer，此处将自动展示在线状态与模型负载。"));
+      return;
+    }
+
+    badges.appendChild(el("span", li.online ? "badge badge-ok" : "badge badge-err", li.online ? "在线" : "离线（等待自动唤醒）"));
+    badges.appendChild(el("span", "badge badge-muted", li.configured ? "显式配置" : "本机自动发现"));
+    badges.appendChild(el("span", li.models_loaded ? "badge badge-ok" : "badge badge-muted", li.models_loaded ? "模型已常驻" : "模型待按需加载"));
+    if (li.voiceprint_model_id) {
+      const dimLabel = li.voiceprint_dim ? ` (${li.voiceprint_dim}d)` : "";
+      badges.appendChild(el("span", "badge badge-vp", `声纹: ${li.voiceprint_model_id}${dimLabel}`));
+    }
+    head.appendChild(badges);
+    container.appendChild(head);
+
+    const grid = el("div", "vp-ops-grid");
+    const queueSummary = `${li.active_jobs || 0} 运行 / ${li.queued_jobs ?? li.queue_depth ?? 0} 排队${li.max_queue_size ? ` (上限 ${li.max_queue_size})` : ""}`;
+    for (const [label, val] of [
+      ["节点地址", li.url || "—"],
+      ["推理设备", li.device || "—"],
+      ["当前负载", queueSummary],
+      ["最近探活时间", li.last_checked_at ? formatDateTime(li.last_checked_at) : "—"],
+    ]) {
+      const m = el("div", "vp-ops-metric");
+      m.appendChild(el("div", "vp-ops-metric-label", label));
+      m.appendChild(el("div", "vp-ops-metric-val compute-node-metric-val", String(val)));
+      grid.appendChild(m);
+    }
+    container.appendChild(grid);
+
+    if (!li.online && li.last_error) {
+      container.appendChild(el("div", "draft-error compute-node-err", `最近探活错误：${li.last_error}`));
+    }
+  }
+
   async function loadJobs({ silent = false } = {}) {
     if (!state.token) return;
     const seq = ++state.jobsReqSeq;
@@ -3378,7 +3456,10 @@
         ? `${job.failed_stage} (failed)`
         : (job.stage || "—");
       tr.appendChild(el("td", "", stageLabel));
-      tr.appendChild(el("td", "", `${job.attempts || 0} / ${job.max_attempts || 0}`));
+      const attemptsText = job.status === "queued" && job.next_retry_at
+        ? `${job.attempts || 0} / ${job.max_attempts || 0}（下次重试 ${formatDateTime(job.next_retry_at)}）`
+        : `${job.attempts || 0} / ${job.max_attempts || 0}`;
+      tr.appendChild(el("td", "", attemptsText));
       tr.appendChild(el("td", "", formatDateTime(job.updated_at || job.created_at)));
       tr.appendChild(el("td", "job-error-cell", job.last_error || "—"));
 
@@ -3418,6 +3499,44 @@
       showAlert(`重试任务失败：${err.message}`);
       btn.disabled = false;
       btn.textContent = "重试";
+    }
+  }
+
+  async function retryAllFailedJobs() {
+    if (!state.token) return;
+    const btn = $("jobs-retry-failed-btn");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "批量重试中...";
+    }
+    showAlert("");
+    try {
+      const res = await apiFetch("/api/v1/jobs/retry-failed", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const retried = Number(res && res.retried_count) || 0;
+      const skipped = Number(res && res.skipped_count) || 0;
+      if (retried > 0) {
+        state.liveRefreshBoostUntil = Date.now() + 60_000;
+      }
+      if (retried === 0 && skipped === 0) {
+        showAlert("当前没有需要重试的失败任务。", "success");
+      } else if (skipped > 0) {
+        showAlert(`已批量重新入队 ${retried} 个失败任务（跳过 ${skipped} 个已有活跃声纹任务的会话）。`, "success");
+      } else {
+        showAlert(`已批量重新入队 ${retried} 个失败任务。`, "success");
+      }
+      await Promise.all([loadJobs(), loadRawRecordings(), loadVoiceprintStatus()]);
+      scheduleLiveRefresh();
+    } catch (err) {
+      showAlert(`批量重试失败任务出错：${err.message}`);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "批量重试失败任务";
+      }
     }
   }
 
@@ -4563,6 +4682,10 @@
         loadJobs();
       });
     });
+    const computeNodeRefreshBtn = $("compute-node-refresh-btn");
+    if (computeNodeRefreshBtn) computeNodeRefreshBtn.addEventListener("click", () => loadOpsStatus());
+    const jobsRetryFailedBtn = $("jobs-retry-failed-btn");
+    if (jobsRetryFailedBtn) jobsRetryFailedBtn.addEventListener("click", retryAllFailedJobs);
     $("jobs-refresh-btn").addEventListener("click", () => loadJobs());
 
     document.querySelectorAll("[data-raw-status]").forEach((btn) => {

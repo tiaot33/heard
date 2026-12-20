@@ -376,6 +376,16 @@
       <section id="panel-ops" class="panel hidden" data-panel="ops">
         <div class="ops-section">
           <div class="panel-header">
+            <h2>推理算力节点 (local-infer)</h2>
+            <div class="toolbar">
+              <button id="compute-node-refresh-btn" class="btn btn-ghost btn-sm" type="button">刷新状态</button>
+            </div>
+          </div>
+          <div id="compute-node-ops-card" class="card"></div>
+        </div>
+
+        <div class="ops-section">
+          <div class="panel-header">
             <div class="toolbar">
               <h2>处理队列任务</h2>
               <span id="ops-live-badge" class="badge badge-ok hidden">自动刷新中</span>
@@ -388,6 +398,7 @@
                 <button class="seg-btn" data-job-status="processing" type="button">处理中</button>
                 <button class="seg-btn" data-job-status="done" type="button">已完成</button>
               </div>
+              <button id="jobs-retry-failed-btn" class="btn btn-primary btn-sm" type="button">批量重试失败任务</button>
               <button id="jobs-refresh-btn" class="btn btn-ghost" type="button">刷新</button>
             </div>
           </div>

@@ -134,6 +134,7 @@ type APIError struct {
 	Provider   string
 	StatusCode int
 	Body       string
+	RetryAfter time.Duration
 }
 
 func (e *APIError) Error() string {
@@ -144,9 +145,52 @@ func (e *APIError) Error() string {
 }
 
 func (e *APIError) IsRetryable() bool {
+	if e == nil {
+		return false
+	}
 	return e.StatusCode == http.StatusRequestTimeout ||
 		e.StatusCode == http.StatusTooManyRequests ||
 		e.StatusCode >= 500
+}
+
+// IsBackendUnavailable reports whether the HTTP status indicates a transiently
+// unavailable or overloaded compute backend (as opposed to permanent data/auth
+// errors like 400/401/403/413/415/422 or internal 500 bugs).
+func (e *APIError) IsBackendUnavailable() bool {
+	if e == nil {
+		return false
+	}
+	switch e.StatusCode {
+	case http.StatusRequestTimeout,
+		http.StatusTooManyRequests,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseRetryAfter parses an HTTP Retry-After header value in either
+// delta-seconds or HTTP-date format. Returns 0 when absent, invalid, or in the past.
+func ParseRetryAfter(raw string) time.Duration {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(trimmed); err == nil {
+		if secs > 0 {
+			return time.Duration(secs) * time.Second
+		}
+		return 0
+	}
+	if ts, err := http.ParseTime(trimmed); err == nil {
+		if d := time.Until(ts); d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 func readErrorBody(r io.Reader) string {

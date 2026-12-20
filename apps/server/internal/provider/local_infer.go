@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	json "encoding/json/v2"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -13,10 +15,10 @@ import (
 )
 
 const (
-	LocalInferServiceIdentity         = "heard-local-infer"
-	DefaultLocalInferProbeTimeout     = 150 * time.Millisecond
+	LocalInferServiceIdentity          = "heard-local-infer"
+	DefaultLocalInferProbeTimeout      = 150 * time.Millisecond
 	DefaultLocalInferDiscoveryInterval = 3 * time.Second
-	maxLocalInferHealthBytes          = 32 << 10
+	maxLocalInferHealthBytes           = 32 << 10
 )
 
 type LocalInferHealth struct {
@@ -28,6 +30,7 @@ type LocalInferHealth struct {
 	QueuedJobs        int    `json:"queued_jobs"`
 	MaxQueueSize      int    `json:"max_queue_size"`
 	VoiceprintModelID string `json:"voiceprint_model_id,omitempty"`
+	VoiceprintDim     int    `json:"voiceprint_dim,omitzero"`
 }
 
 type LocalInferStatus struct {
@@ -36,16 +39,31 @@ type LocalInferStatus struct {
 	Discovered        bool
 	Active            bool
 	Online            bool
+	Device            string
 	ModelsLoaded      bool
+	ActiveJobs        int
+	QueuedJobs        int
+	MaxQueueSize      int
+	QueueDepth        int
 	VoiceprintModelID string
+	VoiceprintDim     int
+	LastCheckedAt     time.Time
+	LastError         string
 }
 
 // ProbeLocalInferHealth checks <rootURL>/healthz and returns true ONLY when the endpoint responds
 // with HTTP 200 JSON carrying status=="ok" and service=="heard-local-infer".
 func ProbeLocalInferHealth(ctx context.Context, rootURL string, client *http.Client) (LocalInferHealth, bool) {
+	health, err := ProbeLocalInferHealthDetail(ctx, rootURL, client)
+	return health, err == nil
+}
+
+// ProbeLocalInferHealthDetail checks <rootURL>/healthz and returns the parsed health
+// payload or a descriptive error explaining why the node is considered offline.
+func ProbeLocalInferHealthDetail(ctx context.Context, rootURL string, client *http.Client) (LocalInferHealth, error) {
 	base := strings.TrimRight(strings.TrimSpace(rootURL), "/")
 	if base == "" {
-		return LocalInferHealth{}, false
+		return LocalInferHealth{}, errors.New("local_infer URL is empty")
 	}
 	if lower := strings.ToLower(base); strings.HasSuffix(lower, "/v1") {
 		base = strings.TrimRight(base[:len(base)-3], "/")
@@ -55,34 +73,38 @@ func ProbeLocalInferHealth(ctx context.Context, rootURL string, client *http.Cli
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/healthz", nil)
 	if err != nil {
-		return LocalInferHealth{}, false
+		return LocalInferHealth{}, fmt.Errorf("build healthz request: %w", err)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return LocalInferHealth{}, false
+		return LocalInferHealth{}, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxLocalInferHealthBytes))
-		return LocalInferHealth{}, false
+		body := readErrorBody(resp.Body)
+		if body != "" {
+			return LocalInferHealth{}, fmt.Errorf("healthz returned HTTP %d: %s", resp.StatusCode, body)
+		}
+		return LocalInferHealth{}, fmt.Errorf("healthz returned HTTP %d", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxLocalInferHealthBytes))
 	if err != nil {
-		return LocalInferHealth{}, false
+		return LocalInferHealth{}, fmt.Errorf("read healthz response: %w", err)
 	}
 	var health LocalInferHealth
 	if err := json.Unmarshal(raw, &health); err != nil {
-		return LocalInferHealth{}, false
+		return LocalInferHealth{}, fmt.Errorf("decode healthz JSON: %w", err)
 	}
 	if !strings.EqualFold(strings.TrimSpace(health.Status), "ok") {
-		return LocalInferHealth{}, false
+		return LocalInferHealth{}, fmt.Errorf("healthz status %q is not ok", strings.TrimSpace(health.Status))
 	}
 	if strings.TrimSpace(health.Service) != LocalInferServiceIdentity {
-		return LocalInferHealth{}, false
+		return LocalInferHealth{}, fmt.Errorf("unexpected service identity %q", strings.TrimSpace(health.Service))
 	}
+	health.Device = strings.TrimSpace(health.Device)
 	health.VoiceprintModelID = strings.TrimSpace(health.VoiceprintModelID)
-	return health, true
+	return health, nil
 }
 
 type LocalInferMonitorConfig struct {
@@ -92,6 +114,7 @@ type LocalInferMonitorConfig struct {
 	PollInterval time.Duration
 	HTTPClient   *http.Client
 	Logger       *slog.Logger
+	OnOnline     func(LocalInferStatus)
 }
 
 type LocalInferMonitor struct {
@@ -103,10 +126,18 @@ type LocalInferMonitor struct {
 	logger       *slog.Logger
 
 	mu                sync.RWMutex
+	onOnline          func(LocalInferStatus)
 	discovered        bool
 	online            bool
+	device            string
 	modelsLoaded      bool
+	activeJobs        int
+	queuedJobs        int
+	maxQueueSize      int
 	voiceprintModelID string
+	voiceprintDim     int
+	lastCheckedAt     time.Time
+	lastError         string
 }
 
 func NewLocalInferMonitor(cfg LocalInferMonitorConfig) *LocalInferMonitor {
@@ -138,30 +169,55 @@ func NewLocalInferMonitor(cfg LocalInferMonitorConfig) *LocalInferMonitor {
 		pollInterval: pollInterval,
 		client:       client,
 		logger:       logger,
+		onOnline:     cfg.OnOnline,
 	}
+}
+
+func (m *LocalInferMonitor) SetOnOnline(fn func(LocalInferStatus)) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.onOnline = fn
+	m.mu.Unlock()
 }
 
 func (m *LocalInferMonitor) ProbeOnce(ctx context.Context) LocalInferStatus {
 	probeCtx, cancel := context.WithTimeout(ctx, m.probeTimeout)
 	defer cancel()
 
-	health, ok := ProbeLocalInferHealth(probeCtx, m.url, m.client)
+	health, probeErr := ProbeLocalInferHealthDetail(probeCtx, m.url, m.client)
+	ok := probeErr == nil
+	checkedAt := time.Now().UTC()
 
 	m.mu.Lock()
 	wasOnline := m.online
 	wasDiscovered := m.discovered
+	onOnline := m.onOnline
+	m.lastCheckedAt = checkedAt
 	if ok {
 		m.online = true
+		m.device = health.Device
 		m.modelsLoaded = health.ModelsLoaded
+		m.activeJobs = health.ActiveJobs
+		m.queuedJobs = health.QueuedJobs
+		m.maxQueueSize = health.MaxQueueSize
 		if health.VoiceprintModelID != "" {
 			m.voiceprintModelID = health.VoiceprintModelID
 		}
+		if health.VoiceprintDim > 0 {
+			m.voiceprintDim = health.VoiceprintDim
+		}
+		m.lastError = ""
 		if !m.configured {
 			m.discovered = true
 		}
 	} else {
 		m.online = false
 		m.modelsLoaded = false
+		m.activeJobs = 0
+		m.queuedJobs = 0
+		m.lastError = probeErr.Error()
 	}
 	st := m.statusLocked()
 	m.mu.Unlock()
@@ -175,7 +231,10 @@ func (m *LocalInferMonitor) ProbeOnce(ctx context.Context) LocalInferStatus {
 	} else if ok && !wasOnline && (m.configured || wasDiscovered) {
 		m.logger.Info("heard-local-infer online", "url", m.url)
 	} else if !ok && wasOnline {
-		m.logger.Warn("heard-local-infer went offline", "url", m.url)
+		m.logger.Warn("heard-local-infer went offline", "url", m.url, "err", probeErr)
+	}
+	if ok && !wasOnline && onOnline != nil {
+		onOnline(st)
 	}
 	return st
 }
@@ -218,7 +277,15 @@ func (m *LocalInferMonitor) statusLocked() LocalInferStatus {
 		Discovered:        m.discovered,
 		Active:            m.configured || m.discovered,
 		Online:            m.online,
+		Device:            m.device,
 		ModelsLoaded:      m.modelsLoaded,
+		ActiveJobs:        m.activeJobs,
+		QueuedJobs:        m.queuedJobs,
+		MaxQueueSize:      m.maxQueueSize,
+		QueueDepth:        m.queuedJobs,
 		VoiceprintModelID: m.voiceprintModelID,
+		VoiceprintDim:     m.voiceprintDim,
+		LastCheckedAt:     m.lastCheckedAt,
+		LastError:         m.lastError,
 	}
 }

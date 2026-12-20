@@ -7,18 +7,24 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math"
+	"mime/multipart"
+	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
+	"github.com/tiaot33/heard/apps/server/internal/provider"
 )
 
 const (
@@ -32,6 +38,8 @@ const (
 	maxVADStderrTailLines        = 20
 	defaultSileroVADTimeout      = 10 * time.Minute
 	defaultSileroVADWaitDelay    = 2 * time.Second
+	defaultLocalInferVADTimeout  = 10 * time.Minute
+	maxLocalInferVADErrorBytes   = 4 << 10
 )
 
 type SpeechSegment = db.SpeechSegment
@@ -53,6 +61,10 @@ type VADConfig struct {
 	MinSpeechDuration  time.Duration
 	Padding            time.Duration
 	FFmpegNoiseDB      float64
+	LocalInferURL      string
+	LocalInferAPIKey   string
+	LocalInferActive   func() bool
+	LocalInferTimeout  time.Duration
 }
 
 func DefaultVADConfig() VADConfig {
@@ -74,6 +86,8 @@ func normalizeVADConfig(cfg VADConfig) VADConfig {
 	}
 	cfg.SileroBin = strings.TrimSpace(cfg.SileroBin)
 	cfg.SileroModel = strings.TrimSpace(cfg.SileroModel)
+	cfg.LocalInferURL = strings.TrimRight(strings.TrimSpace(cfg.LocalInferURL), "/")
+	cfg.LocalInferAPIKey = strings.TrimSpace(cfg.LocalInferAPIKey)
 	if cfg.SileroThreshold <= 0 || cfg.SileroThreshold >= 1 || math.IsNaN(cfg.SileroThreshold) || math.IsInf(cfg.SileroThreshold, 0) {
 		cfg.SileroThreshold = defaultVADSileroThreshold
 	}
@@ -133,6 +147,19 @@ func (d *fallbackVADDetector) DetectSpeech(ctx context.Context, audioPath string
 	return d.fallback.DetectSpeech(ctx, audioPath, totalDurationMs)
 }
 
+type dynamicLocalInferVAD struct {
+	local    VADDetector
+	fallback VADDetector
+	active   func() bool
+}
+
+func (d *dynamicLocalInferVAD) DetectSpeech(ctx context.Context, audioPath string, totalDurationMs int64) ([]SpeechSegment, error) {
+	if d.active != nil && d.active() {
+		return d.local.DetectSpeech(ctx, audioPath, totalDurationMs)
+	}
+	return d.fallback.DetectSpeech(ctx, audioPath, totalDurationMs)
+}
+
 func NewVADDetector(cfg VADConfig, ffmpegBin string, loggers ...*slog.Logger) (VADDetector, error) {
 	cfg = normalizeVADConfig(cfg)
 	ffmpegBin = cmp.Or(strings.TrimSpace(ffmpegBin), "ffmpeg")
@@ -149,7 +176,34 @@ func NewVADDetector(cfg VADConfig, ffmpegBin string, loggers ...*slog.Logger) (V
 		MinSilenceDuration: computeFFmpegSilenceDuration(cfg),
 	}
 
+	buildLocalFallback := func() VADDetector {
+		if cfg.SileroBin != "" {
+			if _, err := exec.LookPath(cfg.SileroBin); err == nil {
+				return &fallbackVADDetector{
+					primary: &SileroCLIVAD{
+						Bin:       cfg.SileroBin,
+						Model:     cfg.SileroModel,
+						Threshold: cfg.SileroThreshold,
+					},
+					fallback: ffmpegDetector,
+					logger:   logger,
+				}
+			}
+		}
+		return ffmpegDetector
+	}
+
 	switch cfg.Mode {
+	case "local_infer":
+		if cfg.LocalInferURL == "" {
+			return nil, permanentErrorf("local_infer VAD mode requires local_infer.url")
+		}
+		return &LocalInferVAD{
+			BaseURL:   cfg.LocalInferURL,
+			APIKey:    cfg.LocalInferAPIKey,
+			Threshold: cfg.SileroThreshold,
+			Timeout:   cfg.LocalInferTimeout,
+		}, nil
 	case "silero":
 		if cfg.SileroBin == "" {
 			return nil, permanentErrorf("silero VAD mode requires vad.silero_bin")
@@ -162,25 +216,150 @@ func NewVADDetector(cfg VADConfig, ffmpegBin string, loggers ...*slog.Logger) (V
 	case "ffmpeg":
 		return ffmpegDetector, nil
 	case "auto":
-		if cfg.SileroBin != "" {
-			if _, err := exec.LookPath(cfg.SileroBin); err == nil {
-				return &fallbackVADDetector{
-					primary: &SileroCLIVAD{
-						Bin:       cfg.SileroBin,
-						Model:     cfg.SileroModel,
-						Threshold: cfg.SileroThreshold,
-					},
-					fallback: ffmpegDetector,
-					logger:   logger,
-				}, nil
+		localFallback := buildLocalFallback()
+		if cfg.LocalInferURL != "" {
+			liDetector := &LocalInferVAD{
+				BaseURL:   cfg.LocalInferURL,
+				APIKey:    cfg.LocalInferAPIKey,
+				Threshold: cfg.SileroThreshold,
+				Timeout:   cfg.LocalInferTimeout,
 			}
+			if cfg.LocalInferActive == nil {
+				return liDetector, nil
+			}
+			return &dynamicLocalInferVAD{
+				local:    liDetector,
+				fallback: localFallback,
+				active:   cfg.LocalInferActive,
+			}, nil
 		}
-		return ffmpegDetector, nil
+		return localFallback, nil
 	case "disabled":
 		return nil, permanentErrorf("VAD slicing is disabled")
 	default:
 		return nil, permanentErrorf("unsupported VAD mode %q", cfg.Mode)
 	}
+}
+
+type LocalInferVAD struct {
+	BaseURL    string
+	APIKey     string
+	Threshold  float64
+	Timeout    time.Duration
+	HTTPClient *http.Client
+}
+
+func (v *LocalInferVAD) DetectSpeech(ctx context.Context, audioPath string, totalDurationMs int64) ([]SpeechSegment, error) {
+	base := strings.TrimRight(strings.TrimSpace(v.BaseURL), "/")
+	if base == "" {
+		return nil, permanentErrorf("local_infer VAD base URL is not configured")
+	}
+	if lower := strings.ToLower(base); strings.HasSuffix(lower, "/v1") {
+		base = strings.TrimRight(base[:len(base)-3], "/")
+	}
+	endpoint := base + "/v1/audio/vad"
+
+	audioFile, err := os.Open(audioPath)
+	if err != nil {
+		return nil, fmt.Errorf("open audio file for local_infer VAD: %w", err)
+	}
+	defer audioFile.Close()
+
+	threshold := v.Threshold
+	if threshold <= 0 || threshold >= 1 || math.IsNaN(threshold) || math.IsInf(threshold, 0) {
+		threshold = defaultVADSileroThreshold
+	}
+
+	timeout := v.Timeout
+	if timeout <= 0 {
+		timeout = defaultLocalInferVADTimeout
+	}
+	client := v.HTTPClient
+	if client == nil {
+		client = &http.Client{
+			Timeout: timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("local_infer VAD redirects are not allowed")
+			},
+		}
+	}
+
+	pr, pw := io.Pipe()
+	bw := bufio.NewWriterSize(pw, 256*1024)
+	mw := multipart.NewWriter(bw)
+	contentType := mw.FormDataContentType()
+
+	var (
+		pipeErr   error
+		pipeWG    sync.WaitGroup
+		closeOnce sync.Once
+	)
+	pipeWG.Go(func() {
+		writeErr := func() error {
+			part, err := mw.CreateFormFile("file", filepath.Base(audioPath))
+			if err != nil {
+				return err
+			}
+			if _, err := io.Copy(part, audioFile); err != nil {
+				return err
+			}
+			if err := mw.WriteField("threshold", strconv.FormatFloat(threshold, 'f', -1, 64)); err != nil {
+				return err
+			}
+			if err := mw.Close(); err != nil {
+				return err
+			}
+			return bw.Flush()
+		}()
+		pipeErr = writeErr
+		_ = pw.CloseWithError(writeErr)
+	})
+	closePipe := func() {
+		closeOnce.Do(func() {
+			_ = pr.Close()
+			pipeWG.Wait()
+		})
+	}
+	defer closePipe()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, pr)
+	if err != nil {
+		closePipe()
+		return nil, fmt.Errorf("build local_infer VAD request: %w", err)
+	}
+	req.Header.Set("Content-Type", contentType)
+	if key := strings.TrimSpace(v.APIKey); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+
+	resp, err := client.Do(req)
+	closePipe()
+	if err != nil {
+		if pipeErr != nil && !errors.Is(pipeErr, io.ErrClosedPipe) && ctx.Err() == nil {
+			return nil, fmt.Errorf("local_infer VAD stream failed: %w", pipeErr)
+		}
+		return nil, fmt.Errorf("local_infer VAD request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, maxLocalInferVADErrorBytes))
+		return nil, &provider.APIError{
+			Provider:   "local_infer_vad",
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(rawErr)),
+			RetryAfter: provider.ParseRetryAfter(resp.Header.Get("Retry-After")),
+		}
+	}
+
+	rawOut, err := io.ReadAll(io.LimitReader(resp.Body, maxSileroStdoutBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read local_infer VAD response: %w", err)
+	}
+	if len(rawOut) > maxSileroStdoutBytes {
+		return nil, fmt.Errorf("local_infer VAD output exceeds %d bytes limit", maxSileroStdoutBytes)
+	}
+	return parseSileroVADOutput(rawOut, totalDurationMs)
 }
 
 type SileroCLIVAD struct {
@@ -694,6 +873,115 @@ func splitGroupByMaxDuration(segs []SpeechSegment, maxEpMs int64) [][]SpeechSegm
 		}
 		out = append(out, left)
 		rem = right
+	}
+	return out
+}
+
+// buildTrackASRWindows partitions a long single-track audio stream into
+// silence-aligned windows each <= maxWindowMs so long meetings do not hit
+// single-ASR request timeouts.
+func buildTrackASRWindows(speech []SpeechSegment, totalDurationMs, maxWindowMs, paddingMs int64) []SpeechSegment {
+	if maxWindowMs <= 0 {
+		if totalDurationMs <= 0 {
+			return nil
+		}
+		return []SpeechSegment{{StartMs: 0, EndMs: totalDurationMs}}
+	}
+
+	raw := make([]SpeechSegment, 0, len(speech))
+	for _, seg := range speech {
+		s := max(int64(0), seg.StartMs)
+		e := seg.EndMs
+		if totalDurationMs > 0 && e > totalDurationMs {
+			e = totalDurationMs
+		}
+		if e <= s {
+			continue
+		}
+		raw = append(raw, SpeechSegment{StartMs: s, EndMs: e})
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+
+	slices.SortFunc(raw, func(a, b SpeechSegment) int {
+		if c := cmp.Compare(a.StartMs, b.StartMs); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.EndMs, b.EndMs)
+	})
+
+	merged := make([]SpeechSegment, 0, len(raw))
+	for _, seg := range raw {
+		if len(merged) == 0 || seg.StartMs > merged[len(merged)-1].EndMs {
+			merged = append(merged, seg)
+		} else if seg.EndMs > merged[len(merged)-1].EndMs {
+			merged[len(merged)-1].EndMs = seg.EndMs
+		}
+	}
+
+	groups := splitGroupByMaxDuration(merged, maxWindowMs)
+	if len(groups) == 0 {
+		return nil
+	}
+
+	paddingMs = max(int64(0), paddingMs)
+	windows := make([]SpeechSegment, 0, len(groups))
+	for i, g := range groups {
+		if len(g) == 0 {
+			continue
+		}
+		rawStart := g[0].StartMs
+		rawEnd := g[len(g)-1].EndMs
+
+		loBound := int64(0)
+		if i > 0 {
+			prevEnd := groups[i-1][len(groups[i-1])-1].EndMs
+			if gap := rawStart - prevEnd; gap > 0 {
+				loBound = prevEnd + (gap+1)/2
+			} else {
+				loBound = rawStart
+			}
+		}
+		hiBound := rawEnd
+		if totalDurationMs > 0 {
+			hiBound = totalDurationMs
+		} else {
+			hiBound = rawEnd + paddingMs
+		}
+		if i+1 < len(groups) {
+			nextStart := groups[i+1][0].StartMs
+			if gap := nextStart - rawEnd; gap > 0 {
+				hiBound = min(hiBound, rawEnd+(gap-1)/2)
+			} else {
+				hiBound = min(hiBound, rawEnd)
+			}
+		}
+
+		winStart := min(rawStart, max(loBound, rawStart-paddingMs))
+		winEnd := max(rawEnd, min(hiBound, rawEnd+paddingMs))
+		if winEnd-winStart > maxWindowMs {
+			winStart = rawStart
+			winEnd = min(rawEnd, winStart+maxWindowMs)
+		}
+		if winEnd <= winStart {
+			continue
+		}
+		windows = append(windows, SpeechSegment{StartMs: winStart, EndMs: winEnd})
+	}
+	return windows
+}
+
+func buildUniformASRWindows(totalDurationMs, maxWindowMs int64) []SpeechSegment {
+	if totalDurationMs <= 0 || maxWindowMs <= 0 {
+		return nil
+	}
+	var out []SpeechSegment
+	for start := int64(0); start < totalDurationMs; start += maxWindowMs {
+		end := min(totalDurationMs, start+maxWindowMs)
+		if end > start {
+			out = append(out, SpeechSegment{StartMs: start, EndMs: end})
+		}
 	}
 	return out
 }

@@ -547,6 +547,7 @@ type JobItem struct {
 	FailedStage    string `json:"failed_stage,omitempty"`
 	Attempts       int    `json:"attempts"`
 	MaxAttempts    int    `json:"max_attempts"`
+	NextRetryAt    string `json:"next_retry_at,omitempty"`
 	LastError      string `json:"last_error,omitempty"`
 	CreatedAt      string `json:"created_at"`
 	UpdatedAt      string `json:"updated_at"`
@@ -570,6 +571,10 @@ type ListJobsInput struct {
 }
 
 func toJobItem(j db.Job) JobItem {
+	var nextRetryAt string
+	if j.Status == "queued" && strings.TrimSpace(j.LeaseUntil) != "" {
+		nextRetryAt = j.LeaseUntil
+	}
 	return JobItem{
 		JobID:          j.ID,
 		SessionID:      j.SessionID,
@@ -581,6 +586,7 @@ func toJobItem(j db.Job) JobItem {
 		FailedStage:    j.FailedStage,
 		Attempts:       j.Attempts,
 		MaxAttempts:    j.MaxAttempts,
+		NextRetryAt:    nextRetryAt,
 		LastError:      j.LastError,
 		CreatedAt:      j.CreatedAt,
 		UpdatedAt:      j.UpdatedAt,
@@ -720,4 +726,26 @@ func (s *Service) RetryJob(ctx context.Context, jobID string) (JobItem, error) {
 		return JobItem{}, fmt.Errorf("retry job: %w", err)
 	}
 	return toJobItem(job), nil
+}
+
+type RetryAllFailedJobsOutput struct {
+	RetriedCount int      `json:"retried_count"`
+	SkippedCount int      `json:"skipped_count,omitzero"`
+	JobIDs       []string `json:"job_ids"`
+}
+
+func (s *Service) RetryAllFailedJobs(ctx context.Context) (RetryAllFailedJobsOutput, error) {
+	res, err := s.store.RetryAllFailedJobs(ctx, s.now())
+	if err != nil {
+		return RetryAllFailedJobsOutput{}, fmt.Errorf("retry all failed jobs: %w", err)
+	}
+	ids := res.JobIDs
+	if ids == nil {
+		ids = []string{}
+	}
+	return RetryAllFailedJobsOutput{
+		RetriedCount: res.RetriedCount,
+		SkippedCount: res.SkippedCount,
+		JobIDs:       ids,
+	}, nil
 }

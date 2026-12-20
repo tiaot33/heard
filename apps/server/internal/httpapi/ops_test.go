@@ -489,3 +489,114 @@ func TestJobsListAndRetryAPI(t *testing.T) {
 		t.Fatalf("POST retry missing status = %d, want 404", missResp.StatusCode)
 	}
 }
+
+func TestOpsStatusAndBulkRetryFailedJobsAPI(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ingSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), nil)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+	appSvc, err := service.New(store, nil)
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	const tsTime = "2026-12-20T12:00:00Z"
+	for _, stmt := range []string{
+		`INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		 VALUES ('s-b1', 'Fail 1', 'desktop_macos', '` + tsTime + `', '` + tsTime + `', 5000, 'failed', '` + tsTime + `', '` + tsTime + `'),
+		        ('s-b2', 'Fail 2', 'desktop_macos', '` + tsTime + `', '` + tsTime + `', 5000, 'failed', '` + tsTime + `', '` + tsTime + `')`,
+		`INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+		 VALUES ('a-b1', 's-b1', 'primary', 'desktop_macos', 'mono_mixed', '` + tsTime + `', '` + tsTime + `', 5000, 'sha-b1', 100, 'archive/2026/12/b1.ogg', '{}', '` + tsTime + `'),
+		        ('a-b2', 's-b2', 'primary', 'desktop_macos', 'mono_mixed', '` + tsTime + `', '` + tsTime + `', 5000, 'sha-b2', 100, 'archive/2026/12/b2.ogg', '{}', '` + tsTime + `')`,
+		`INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, last_error, created_at, updated_at)
+		 VALUES ('j-b1', 's-b1', 'a-b1', 'transcribe', 'failed', 'failed', 3, 3, 'err 1', '` + tsTime + `', '` + tsTime + `'),
+		        ('j-b2', 's-b2', 'a-b2', 'transcribe', 'failed', 'failed', 3, 3, 'err 2', '` + tsTime + `', '` + tsTime + `')`,
+	} {
+		if _, err := store.Writer().ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("seed failed jobs: %v", err)
+		}
+	}
+
+	wokeCount := 0
+	h := NewHandler(
+		ingSvc,
+		"ops-secret",
+		10<<20,
+		nil,
+		WithService(appSvc),
+		WithJobsWake(func() { wokeCount++ }),
+		WithCapabilities(func() Capabilities {
+			return Capabilities{
+				Version:           "test",
+				ASRConfigured:     true,
+				ASRBackend:        "local_infer",
+				LocalInferActive:  true,
+				LocalInferOnline:  true,
+				VoiceprintEnabled: true,
+				LocalInfer: &LocalInferNodeStatus{
+					Configured:        true,
+					Active:            true,
+					Online:            true,
+					URL:               "http://100.64.0.10:8090",
+					Device:            "metal",
+					ModelsLoaded:      true,
+					ActiveJobs:        1,
+					QueuedJobs:        0,
+					MaxQueueSize:      1,
+					QueueDepth:        0,
+					VoiceprintModelID: "wespeaker_cnceleb_resnet34_lm",
+					VoiceprintDim:     256,
+					LastCheckedAt:     tsTime,
+				},
+			}
+		}),
+	)
+
+	// GET /api/v1/ops/status requires auth.
+	unauthReq := httptest.NewRequest(http.MethodGet, "/api/v1/ops/status", nil)
+	unauthRec := httptest.NewRecorder()
+	h.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth ops/status = %d, want 401", unauthRec.Code)
+	}
+
+	// Authenticated GET /api/v1/ops/status returns live node snapshot.
+	opsReq := httptest.NewRequest(http.MethodGet, "/api/v1/ops/status", nil)
+	opsReq.Header.Set("Authorization", "Bearer ops-secret")
+	opsRec := httptest.NewRecorder()
+	h.ServeHTTP(opsRec, opsReq)
+	if opsRec.Code != http.StatusOK {
+		t.Fatalf("ops/status = %d, want 200; body=%s", opsRec.Code, opsRec.Body.String())
+	}
+	var opsSt OpsStatus
+	if err := json.Unmarshal(opsRec.Body.Bytes(), &opsSt); err != nil {
+		t.Fatalf("decode ops/status: %v", err)
+	}
+	if opsSt.LocalInfer == nil || !opsSt.LocalInfer.Online || opsSt.LocalInfer.VoiceprintDim != 256 || opsSt.LocalInfer.Device != "metal" || opsSt.LocalInfer.ActiveJobs != 1 {
+		t.Fatalf("unexpected ops/status payload: %+v", opsSt)
+	}
+
+	// POST /api/v1/jobs/retry-failed requeues both failed jobs and wakes worker.
+	bulkReq := httptest.NewRequest(http.MethodPost, "/api/v1/jobs/retry-failed", strings.NewReader(`{}`))
+	bulkReq.Header.Set("Authorization", "Bearer ops-secret")
+	bulkRec := httptest.NewRecorder()
+	h.ServeHTTP(bulkRec, bulkReq)
+	if bulkRec.Code != http.StatusOK {
+		t.Fatalf("retry-failed status = %d, want 200; body=%s", bulkRec.Code, bulkRec.Body.String())
+	}
+	var bulkOut service.RetryAllFailedJobsOutput
+	if err := json.Unmarshal(bulkRec.Body.Bytes(), &bulkOut); err != nil {
+		t.Fatalf("decode retry-failed: %v", err)
+	}
+	if bulkOut.RetriedCount != 2 || len(bulkOut.JobIDs) != 2 || wokeCount != 1 {
+		t.Fatalf("unexpected retry-failed output: %+v (wokeCount=%d)", bulkOut, wokeCount)
+	}
+}

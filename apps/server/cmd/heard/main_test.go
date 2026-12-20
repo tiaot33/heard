@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -432,21 +434,85 @@ func TestCapabilitiesVoiceprintMatchesActiveWorkerExtractor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("config.Load: %v", err)
 	}
-	// Without local ONNX helper or explicit voiceprint.endpoint, PR-06 must NOT falsely enable
-	// voiceprint against local_infer /embed (which does not exist until PR-08/PR-11).
-	vpResolved, err := resolveVoiceprint(t.Context(), cfg, config.ResolvedONNX{})
+	// When local_infer is offline and has not yet reported a voiceprint_model_id,
+	// voiceprint stays inactive until local_infer reports one via /healthz.
+	mon := buildLocalInferMonitor(cfg, nil)
+	vpResolved, err := resolveVoiceprint(t.Context(), cfg, config.ResolvedONNX{}, mon)
 	if err != nil {
 		t.Fatalf("resolveVoiceprint: %v", err)
 	}
 	if vpResolved.active() {
-		t.Fatalf("expected voiceprint inactive without ONNX helper/endpoint, got %+v", vpResolved)
+		t.Fatalf("expected voiceprint inactive before local_infer reports voiceprint_model_id, got %+v", vpResolved)
 	}
-	mon := buildLocalInferMonitor(cfg, nil)
-	caps := buildCapabilitiesSnapshot(cfg, mon, vpResolved.active())
+	caps := buildCapabilitiesSnapshot(cfg, mon, vpResolved)
 	if !caps.LocalInferActive || caps.ASRBackend != "local_infer" || !caps.ASRConfigured {
 		t.Fatalf("unexpected local_infer capabilities: %+v", caps)
 	}
 	if caps.VoiceprintEnabled {
-		t.Fatalf("expected VoiceprintEnabled=false when worker has no extractor, got %+v", caps)
+		t.Fatalf("expected VoiceprintEnabled=false before local_infer reports voiceprint_model_id, got %+v", caps)
+	}
+}
+
+func TestLocalInferVoiceprintWiringAndLateStartActivation(t *testing.T) {
+	online := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !online {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"service":"heard-local-infer",
+			"status":"ok",
+			"device":"metal",
+			"models_loaded":true,
+			"active_jobs":0,
+			"queued_jobs":0,
+			"max_queue_size":1,
+			"voiceprint_model_id":"wespeaker_cnceleb_resnet34_lm",
+			"voiceprint_dim":256
+		}`))
+	}))
+	defer srv.Close()
+
+	cfg, err := config.Load(nil, func(k string) string {
+		switch k {
+		case "HEARD_AUTH_TOKEN":
+			return "tok"
+		case "HEARD_DATA_DIR":
+			return t.TempDir()
+		case "HEARD_LOCAL_INFER_URL":
+			return srv.URL
+		case "HEARD_LOCAL_INFER_API_KEY":
+			return "mac-secret"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	mon := buildLocalInferMonitor(cfg, nil)
+	mon.ProbeOnce(t.Context())
+	vpResolved, err := resolveVoiceprint(t.Context(), cfg, config.ResolvedONNX{}, mon)
+	if err != nil {
+		t.Fatalf("resolveVoiceprint: %v", err)
+	}
+	if !vpResolved.viaLocalInfer || vpResolved.extractor == nil {
+		t.Fatalf("expected HTTPExtractor wired via local_infer, got %+v", vpResolved)
+	}
+	// Offline initially -> VoiceprintEnabled is false until /healthz reports voiceprint_model_id.
+	capsOff := buildCapabilitiesSnapshot(cfg, mon, vpResolved)
+	if capsOff.VoiceprintEnabled || capsOff.LocalInfer == nil || capsOff.LocalInfer.Online {
+		t.Fatalf("unexpected offline capabilities: %+v", capsOff)
+	}
+
+	// Late-start: local-infer comes online reporting voiceprint_model_id + dim.
+	online = true
+	mon.ProbeOnce(t.Context())
+	capsOn := buildCapabilitiesSnapshot(cfg, mon, vpResolved)
+	if !capsOn.VoiceprintEnabled || capsOn.LocalInfer == nil || !capsOn.LocalInfer.Online || capsOn.LocalInfer.VoiceprintModelID != "wespeaker_cnceleb_resnet34_lm" || capsOn.LocalInfer.VoiceprintDim != 256 {
+		t.Fatalf("expected late-start voiceprint + node status active, got %+v", capsOn)
 	}
 }

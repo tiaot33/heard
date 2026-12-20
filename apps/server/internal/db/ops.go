@@ -126,6 +126,7 @@ func (s *Store) RetryFailedJob(ctx context.Context, jobID string, now time.Time)
 			    stage = 'queued',
 			    failed_stage = '',
 			    attempts = 0,
+			    defer_count = 0,
 			    lease_until = NULL,
 			    lease_token = '',
 			    last_error = '',
@@ -180,6 +181,129 @@ func (s *Store) RetryFailedJob(ctx context.Context, jobID string, now time.Time)
 		return Job{}, err
 	}
 	return updated, nil
+}
+
+type RetryAllFailedJobsResult struct {
+	RetriedCount int
+	SkippedCount int
+	JobIDs       []string
+}
+
+func (s *Store) RetryAllFailedJobs(ctx context.Context, now time.Time) (RetryAllFailedJobsResult, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowStr := FormatTimestamp(now.UTC())
+	result := RetryAllFailedJobsResult{
+		JobIDs: []string{},
+	}
+
+	err := s.WriteTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, COALESCE(session_id, ''), COALESCE(raw_recording_id, ''), job_type
+			FROM jobs
+			WHERE status = 'failed'
+			ORDER BY created_at ASC, id ASC
+		`)
+		if err != nil {
+			return fmt.Errorf("list failed jobs for bulk retry: %w", err)
+		}
+		type failedJob struct {
+			id             string
+			sessionID      string
+			rawRecordingID string
+			jobType        string
+		}
+		var failed []failedJob
+		for rows.Next() {
+			var fj failedJob
+			if err := rows.Scan(&fj.id, &fj.sessionID, &fj.rawRecordingID, &fj.jobType); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan failed job for bulk retry: %w", err)
+			}
+			failed = append(failed, fj)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("iterate failed jobs for bulk retry: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close failed jobs for bulk retry: %w", err)
+		}
+
+		retriedVPSessions := make(map[string]bool)
+		for _, fj := range failed {
+			if fj.jobType == "voiceprint" && fj.sessionID != "" {
+				if retriedVPSessions[fj.sessionID] {
+					result.SkippedCount++
+					continue
+				}
+				var hasActiveVP bool
+				if err := tx.QueryRowContext(ctx, `
+					SELECT EXISTS(
+						SELECT 1 FROM jobs
+						WHERE session_id = ?
+						  AND job_type = 'voiceprint'
+						  AND status IN ('queued', 'processing')
+					)
+				`, fj.sessionID).Scan(&hasActiveVP); err != nil {
+					return fmt.Errorf("check active voiceprint job for bulk retry %s: %w", fj.sessionID, err)
+				}
+				if hasActiveVP {
+					result.SkippedCount++
+					continue
+				}
+				retriedVPSessions[fj.sessionID] = true
+			}
+
+			res, err := tx.ExecContext(ctx, `
+				UPDATE jobs
+				SET status = 'queued',
+				    stage = 'queued',
+				    failed_stage = '',
+				    attempts = 0,
+				    defer_count = 0,
+				    lease_until = NULL,
+				    lease_token = '',
+				    last_error = '',
+				    updated_at = ?
+				WHERE id = ? AND status = 'failed'
+			`, nowStr, fj.id)
+			if err != nil {
+				return fmt.Errorf("reset failed job %s: %w", fj.id, err)
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				result.SkippedCount++
+				continue
+			}
+
+			if fj.jobType == "slice" && fj.rawRecordingID != "" {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE raw_recordings
+					SET status = 'queued', updated_at = ?
+					WHERE id = ? AND status = 'failed'
+				`, nowStr, fj.rawRecordingID); err != nil {
+					return fmt.Errorf("requeue raw recording %s: %w", fj.rawRecordingID, err)
+				}
+			} else if fj.jobType == "transcribe" && fj.sessionID != "" {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE sessions
+					SET status = 'queued', updated_at = ?
+					WHERE id = ? AND status = 'failed'
+				`, nowStr, fj.sessionID); err != nil {
+					return fmt.Errorf("requeue session %s: %w", fj.sessionID, err)
+				}
+			}
+
+			result.RetriedCount++
+			result.JobIDs = append(result.JobIDs, fj.id)
+		}
+		return nil
+	})
+	if err != nil {
+		return RetryAllFailedJobsResult{}, err
+	}
+	return result, nil
 }
 
 // DeleteSession deletes the session and all dependent rows atomically and returns
