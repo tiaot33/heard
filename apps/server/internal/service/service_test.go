@@ -1499,3 +1499,31 @@ func TestVoiceStatsCalendarEdgeCases(t *testing.T) {
 		t.Fatalf("midnight month To = %+v", toMidnightMonth)
 	}
 }
+
+func TestGetPipelineStatusRecentFailedPreservesFailedStage(t *testing.T) {
+	ctx := t.Context()
+	svc, store, _ := setupServiceTest(t)
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions(id, source_type, started_at, ended_at, status, created_at, updated_at)
+		VALUES ('fs-s', 'manual_import', '2026-12-20T10:00:00Z', '2026-12-20T10:01:00Z', 'failed', '2026-12-20T10:00:00Z', '2026-12-20T10:01:00Z');
+		INSERT INTO audio_assets(id, session_id, role, source_type, channel_layout, started_at, ended_at, sha256, byte_size, storage_path, meta_json, created_at)
+		VALUES ('fs-a', 'fs-s', 'primary', 'manual_import', 'mono_mixed', '2026-12-20T10:00:00Z', '2026-12-20T10:01:00Z', 'fs-sha', 100, 'archive/a.ogg', '{}', '2026-12-20T10:00:00Z');
+		INSERT INTO jobs(id, session_id, asset_id, job_type, status, stage, failed_stage, attempts, max_attempts, last_error, created_at, updated_at)
+		VALUES ('fs-j', 'fs-s', 'fs-a', 'transcribe', 'failed', 'failed', 'embedding', 3, 3, 'HTTP 500', '2026-12-20T10:00:00Z', '2026-12-20T10:01:00Z');
+	`); err != nil {
+		t.Fatalf("seed failed job: %v", err)
+	}
+
+	out, err := svc.GetPipelineStatus(ctx, GetPipelineStatusInput{})
+	if err != nil {
+		t.Fatalf("GetPipelineStatus: %v", err)
+	}
+	if len(out.RecentFailed) != 1 {
+		t.Fatalf("expected 1 failed job, got %+v", out.RecentFailed)
+	}
+	got := out.RecentFailed[0]
+	if got.Stage != "embedding" || got.FailedStage != "embedding" {
+		t.Fatalf("expected failed stage 'embedding', got Stage=%q FailedStage=%q", got.Stage, got.FailedStage)
+	}
+}

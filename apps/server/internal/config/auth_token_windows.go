@@ -21,6 +21,7 @@ const (
 	winSEFileObject                     uint32 = 1
 	winDACLSecurityInformation          uint32 = 0x00000004
 	winProtectedDACLSecurityInformation uint32 = 0x80000000
+	winMoveFileReplaceExisting          uint32 = 0x00000001
 )
 
 var (
@@ -251,6 +252,29 @@ func publishTokenFile(tmpPath, tokenPath string) error {
 		uintptr(unsafe.Pointer(srcPtr)),
 		uintptr(unsafe.Pointer(dstPtr)),
 		0,
+	)
+	if r1 == 0 {
+		if callErr == nil || callErr == syscall.Errno(0) {
+			callErr = syscall.EINVAL
+		}
+		return &os.LinkError{Op: "rename", Old: tmpPath, New: tokenPath, Err: callErr}
+	}
+	return nil
+}
+
+func replaceTokenFile(tmpPath, tokenPath string) error {
+	srcPtr, err := syscall.UTF16PtrFromString(tmpPath)
+	if err != nil {
+		return &os.PathError{Op: "rename", Path: tmpPath, Err: err}
+	}
+	dstPtr, err := syscall.UTF16PtrFromString(tokenPath)
+	if err != nil {
+		return &os.PathError{Op: "rename", Path: tokenPath, Err: err}
+	}
+	r1, _, callErr := procMoveFileExW.Call(
+		uintptr(unsafe.Pointer(srcPtr)),
+		uintptr(unsafe.Pointer(dstPtr)),
+		uintptr(winMoveFileReplaceExisting),
 	)
 	if r1 == 0 {
 		if callErr == nil || callErr == syscall.Errno(0) {

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -155,6 +156,7 @@ type Config struct {
 	ConfigFile                    string
 	ConfigFilePerm                os.FileMode
 	ConfigFilePermissionsInsecure bool
+	DataDirExplicit               bool
 }
 
 func (c Config) DBPath() string {
@@ -606,6 +608,137 @@ func EnsureLoopbackAuthToken(dataDir string) (token string, tokenPath string, cr
 
 var publishTokenFileFn = publishTokenFile
 
+// UserLoopbackDataDir returns the platform user-level discovery directory matching
+// apps/recorder's default_local_server_data_dir() so zero-config loopback launches can
+// discover the auto-generated auth_token across different working directories.
+func UserLoopbackDataDir(lookupEnv func(string) (string, bool)) (string, bool) {
+	return userLoopbackDataDirForOS(runtime.GOOS, lookupEnv)
+}
+
+func userLoopbackDataDirForOS(goos string, lookupEnv func(string) (string, bool)) (string, bool) {
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
+	switch goos {
+	case "darwin":
+		if home, ok := lookupNonEmptyEnv(lookupEnv, "HOME"); ok {
+			return filepath.Join(home, "Library", "Application Support", "heard"), true
+		}
+		return "", false
+	case "windows":
+		for _, key := range []string{"APPDATA", "LOCALAPPDATA"} {
+			if val, ok := lookupNonEmptyEnv(lookupEnv, key); ok {
+				return filepath.Join(val, "heard"), true
+			}
+		}
+		if profile, ok := lookupNonEmptyEnv(lookupEnv, "USERPROFILE"); ok {
+			return filepath.Join(profile, "AppData", "Roaming", "heard"), true
+		}
+		return "", false
+	default:
+		if home, ok := lookupNonEmptyEnv(lookupEnv, "HOME"); ok {
+			return filepath.Join(home, ".local", "share", "heard"), true
+		}
+		return "", false
+	}
+}
+
+func sameDirectory(a, b string) bool {
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
+	fiA, errA := os.Stat(a)
+	fiB, errB := os.Stat(b)
+	if errA == nil && errB == nil && os.SameFile(fiA, fiB) {
+		return true
+	}
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	return errA == nil && errB == nil && filepath.Clean(absA) == filepath.Clean(absB)
+}
+
+// MirrorLoopbackAuthToken atomically mirrors an already-validated loopback auth token into
+// mirrorDir/auth_token with 0600 (Unix) / owner-only protected DACL (Windows) permissions.
+// Symlinks, FIFOs, and non-regular files at mirrorDir or mirrorDir/auth_token are rejected
+// without blocking or following. If primaryDataDir resolves to mirrorDir, it is a no-op.
+func MirrorLoopbackAuthToken(token, primaryDataDir, mirrorDir string) (mirrorPath string, mirrored bool, err error) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", false, errors.New("auth token must not be empty")
+	}
+	if strings.TrimSpace(mirrorDir) == "" {
+		return "", false, errors.New("mirror directory must not be empty")
+	}
+	if sameDirectory(primaryDataDir, mirrorDir) {
+		return filepath.Join(mirrorDir, "auth_token"), false, nil
+	}
+
+	if err := os.MkdirAll(mirrorDir, 0o700); err != nil {
+		return "", false, fmt.Errorf("create user discovery directory %q: %w", mirrorDir, err)
+	}
+	dirInfo, err := os.Lstat(mirrorDir)
+	if err != nil {
+		return "", false, fmt.Errorf("stat user discovery directory %q: %w", mirrorDir, err)
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return "", false, fmt.Errorf("user discovery directory %q must be a real directory, not a symlink", mirrorDir)
+	}
+
+	mirrorPath = filepath.Join(mirrorDir, "auth_token")
+	if lfi, lstatErr := os.Lstat(mirrorPath); lstatErr == nil {
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			return "", false, fmt.Errorf("auth token mirror path %q must not be a symlink", mirrorPath)
+		}
+		if !lfi.Mode().IsRegular() {
+			return "", false, fmt.Errorf("auth token mirror path %q must be a regular file", mirrorPath)
+		}
+		if existing, readErr := readVerifiedTokenFile(mirrorPath); readErr == nil && existing == token {
+			return mirrorPath, false, nil
+		} else if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+			if !strings.Contains(readErr.Error(), "is empty") && !strings.Contains(readErr.Error(), "exceeds") {
+				return "", false, readErr
+			}
+		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return "", false, fmt.Errorf("stat auth token mirror path %q: %w", mirrorPath, lstatErr)
+	}
+
+	tmpFile, err := createTempTokenFile(mirrorDir)
+	if err != nil {
+		return "", false, fmt.Errorf("create temp mirror auth token file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer func() {
+		_ = os.Remove(tmpPath)
+	}()
+
+	tmpFI, err := tmpFile.Stat()
+	if err != nil {
+		_ = tmpFile.Close()
+		return "", false, fmt.Errorf("stat temp mirror auth token file: %w", err)
+	}
+	if err := enforceTokenFileMode(tmpFile, tmpFI); err != nil {
+		_ = tmpFile.Close()
+		return "", false, fmt.Errorf("enforce permissions on temp mirror auth token file: %w", err)
+	}
+	if _, err := tmpFile.WriteString(token + "\n"); err != nil {
+		_ = tmpFile.Close()
+		return "", false, fmt.Errorf("write mirror auth token file: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return "", false, fmt.Errorf("sync mirror auth token file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return "", false, fmt.Errorf("close mirror auth token file: %w", err)
+	}
+
+	if err := replaceTokenFile(tmpPath, mirrorPath); err != nil {
+		return "", false, fmt.Errorf("publish mirror auth token file %q: %w", mirrorPath, err)
+	}
+	return mirrorPath, true, nil
+}
+
 func LoadTimezone(raw string) (*time.Location, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.EqualFold(trimmed, "Local") {
@@ -1041,6 +1174,7 @@ func LoadLookup(args []string, lookupEnv func(string) (string, bool)) (Config, e
 	}
 	if v, ok := lookupNonEmptyEnv(lookupEnv, "HEARD_DEFAULT_DATA_DIR"); ok {
 		cfg.DataDir = v
+		cfg.DataDirExplicit = true
 	}
 	if v, ok := lookupNonEmptyEnv(lookupEnv, "TZ"); ok {
 		cfg.Timezone = v
@@ -1187,7 +1321,10 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 	}
 
 	applyEnvString("HEARD_LISTEN_ADDR", &cfg.ListenAddr)
-	applyEnvString("HEARD_DATA_DIR", &cfg.DataDir)
+	if v, ok := lookupNonEmptyEnv(lookupEnv, "HEARD_DATA_DIR"); ok {
+		cfg.DataDir = v
+		cfg.DataDirExplicit = true
+	}
 	applyEnvString("HEARD_TIMEZONE", &cfg.Timezone)
 	applyEnvString("HEARD_INBOX_DIR", &cfg.InboxDir)
 	if err := applyEnvDuration("HEARD_INBOX_POLL_INTERVAL", &cfg.InboxPollInterval); err != nil {
@@ -1325,6 +1462,7 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, flagCorrectionEnabled bool, 
 			cfg.ListenAddr = flagCfg.ListenAddr
 		case "data-dir":
 			cfg.DataDir = flagCfg.DataDir
+			cfg.DataDirExplicit = true
 		case "timezone":
 			cfg.Timezone = flagCfg.Timezone
 		case "inbox-dir":

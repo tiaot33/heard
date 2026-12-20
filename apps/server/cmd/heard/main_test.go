@@ -2,14 +2,19 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -19,6 +24,7 @@ import (
 
 	"github.com/tiaot33/heard/apps/server/internal/config"
 	"github.com/tiaot33/heard/apps/server/internal/db"
+	"github.com/tiaot33/heard/apps/server/internal/httpapi"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
 	"github.com/tiaot33/heard/apps/server/internal/provider"
 	"github.com/tiaot33/heard/apps/server/internal/pullsync"
@@ -740,5 +746,275 @@ func TestLateStartLocalInferActivatesServiceVoiceprint(t *testing.T) {
 	}
 	if vpJobs != 1 {
 		t.Fatalf("expected voiceprint job enqueued on undeduplicate after late-start, got %d", vpJobs)
+	}
+}
+
+func TestEnsureServeLoopbackAuthTokenMirroringDefaultVsExplicit(t *testing.T) {
+	// 1. Default data_dir (DataDirExplicit=false) mirrors token to user discovery path across CWDs.
+	base := t.TempDir()
+	fakeHome := filepath.Join(base, "home")
+	serverCWD := filepath.Join(base, "server-cwd")
+	if err := os.MkdirAll(fakeHome, 0o700); err != nil {
+		t.Fatalf("mkdir fakeHome: %v", err)
+	}
+	if err := os.MkdirAll(serverCWD, 0o700); err != nil {
+		t.Fatalf("mkdir serverCWD: %v", err)
+	}
+	t.Chdir(serverCWD)
+
+	envLookup := func(k string) (string, bool) {
+		switch k {
+		case "HOME", "APPDATA", "USERPROFILE":
+			return fakeHome, true
+		default:
+			return "", false
+		}
+	}
+	defaultCfg, err := config.LoadLookup(nil, envLookup)
+	if err != nil {
+		t.Fatalf("LoadLookup default: %v", err)
+	}
+	if defaultCfg.DataDirExplicit {
+		t.Fatal("expected DataDirExplicit=false for default config")
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := ensureServeLoopbackAuthToken(&defaultCfg, envLookup, logger); err != nil {
+		t.Fatalf("ensureServeLoopbackAuthToken(default): %v", err)
+	}
+	if defaultCfg.AuthToken == "" {
+		t.Fatal("expected generated AuthToken")
+	}
+
+	// Primary ./data/auth_token exists in server CWD.
+	primaryBytes, err := os.ReadFile(filepath.Join(serverCWD, "data", "auth_token"))
+	if err != nil {
+		t.Fatalf("read primary ./data/auth_token: %v", err)
+	}
+	if strings.TrimSpace(string(primaryBytes)) != defaultCfg.AuthToken {
+		t.Fatalf("primary token mismatch: got %q, want %q", strings.TrimSpace(string(primaryBytes)), defaultCfg.AuthToken)
+	}
+
+	// User-level mirror path also holds the exact same 0600 token.
+	mirrorDir, ok := config.UserLoopbackDataDir(envLookup)
+	if !ok {
+		t.Fatal("UserLoopbackDataDir returned ok=false")
+	}
+	mirrorPath := filepath.Join(mirrorDir, "auth_token")
+	mirrorBytes, err := os.ReadFile(mirrorPath)
+	if err != nil {
+		t.Fatalf("read mirrored auth_token at %s: %v", mirrorPath, err)
+	}
+	if strings.TrimSpace(string(mirrorBytes)) != defaultCfg.AuthToken {
+		t.Fatalf("mirrored token mismatch: got %q, want %q", strings.TrimSpace(string(mirrorBytes)), defaultCfg.AuthToken)
+	}
+
+	// 2. Explicit --data-dir MUST NOT mirror into $HOME.
+	isolatedHome := filepath.Join(base, "isolated-home")
+	if err := os.MkdirAll(isolatedHome, 0o700); err != nil {
+		t.Fatalf("mkdir isolatedHome: %v", err)
+	}
+	isolatedEnv := func(k string) (string, bool) {
+		switch k {
+		case "HOME", "APPDATA", "USERPROFILE":
+			return isolatedHome, true
+		default:
+			return "", false
+		}
+	}
+	explicitDataDir := filepath.Join(base, "explicit-data")
+	explicitCfg, err := config.LoadLookup([]string{"--data-dir", explicitDataDir}, isolatedEnv)
+	if err != nil {
+		t.Fatalf("LoadLookup --data-dir: %v", err)
+	}
+	if !explicitCfg.DataDirExplicit {
+		t.Fatal("expected DataDirExplicit=true for --data-dir")
+	}
+	if err := ensureServeLoopbackAuthToken(&explicitCfg, isolatedEnv, logger); err != nil {
+		t.Fatalf("ensureServeLoopbackAuthToken(explicit): %v", err)
+	}
+	isoMirrorDir, _ := config.UserLoopbackDataDir(isolatedEnv)
+	if _, statErr := os.Lstat(filepath.Join(isoMirrorDir, "auth_token")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("explicit --data-dir must not touch user discovery path, got stat err=%v", statErr)
+	}
+
+	// 3. Unwritable user discovery dir logs a non-fatal warning and still succeeds.
+	if runtime.GOOS != "windows" {
+		blockedHomeFile := filepath.Join(base, "blocked-home-file")
+		if err := os.WriteFile(blockedHomeFile, []byte("not-a-dir"), 0o600); err != nil {
+			t.Fatalf("write blockedHomeFile: %v", err)
+		}
+		blockedEnv := func(k string) (string, bool) {
+			if k == "HOME" {
+				return blockedHomeFile, true
+			}
+			return "", false
+		}
+		nonFatalCfg, err := config.LoadLookup(nil, blockedEnv)
+		if err != nil {
+			t.Fatalf("LoadLookup blockedHome: %v", err)
+		}
+		logBuf.Reset()
+		if err := ensureServeLoopbackAuthToken(&nonFatalCfg, blockedEnv, logger); err != nil {
+			t.Fatalf("unwritable user discovery dir must be non-fatal, got err: %v", err)
+		}
+		if nonFatalCfg.AuthToken != defaultCfg.AuthToken {
+			t.Fatalf("expected reused primary token %q, got %q", defaultCfg.AuthToken, nonFatalCfg.AuthToken)
+		}
+		if !strings.Contains(logBuf.String(), "WARN") {
+			t.Fatalf("expected non-fatal WARN log when mirror dir is unwritable, got:\n%s", logBuf.String())
+		}
+	}
+}
+
+func TestWireLocalInferOnlineWakeOnStartupWhenAlreadyOnline(t *testing.T) {
+	ctx := t.Context()
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok","service":"heard-local-infer"}`))
+	}))
+	defer node.Close()
+
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Now().UTC()
+	ts := db.FormatTimestamp(now)
+	futureLease := db.FormatTimestamp(now.Add(20 * time.Minute))
+	_, err = store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions(id, source_type, started_at, ended_at, status, created_at, updated_at)
+		VALUES('s-wake', 'manual_import', ?, ?, 'queued', ?, ?);
+		INSERT INTO audio_assets(id, session_id, role, source_type, channel_layout, started_at, ended_at, sha256, byte_size, storage_path, meta_json, created_at)
+		VALUES('a-wake', 's-wake', 'primary', 'manual_import', 'mono_mixed', ?, ?, 'wake-sha', 100, 'archive/a.ogg', '{}', ?);
+		INSERT INTO jobs(id, session_id, asset_id, job_type, status, stage, defer_count, lease_until, created_at, updated_at)
+		VALUES('j-wake', 's-wake', 'a-wake', 'transcribe', 'queued', 'transcribing', 8, ?, ?, ?);
+	`, ts, ts, ts, ts, ts, ts, ts, futureLease, ts, ts)
+	if err != nil {
+		t.Fatalf("seed deferred job: %v", err)
+	}
+
+	// Exact runServe startup order: ProbeOnce runs BEFORE store/pipelineWorker and SetOnOnline.
+	mon := provider.NewLocalInferMonitor(provider.LocalInferMonitorConfig{
+		URL:        node.URL,
+		Configured: true,
+	})
+	if !mon.ProbeOnce(ctx).Online {
+		t.Fatal("expected local-infer fixture online at startup")
+	}
+
+	var wakeCalls atomic.Int32
+	wireLocalInferOnlineWake(ctx, mon, store, func() {
+		wakeCalls.Add(1)
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	if wakeCalls.Load() != 1 {
+		t.Fatalf("expected immediate wake call when local-infer is already online at startup, got %d", wakeCalls.Load())
+	}
+
+	claimedJob, claimed, err := store.ClaimNextJob(ctx, time.Now().UTC().Add(2*time.Second), 5*time.Minute)
+	if err != nil {
+		t.Fatalf("ClaimNextJob: %v", err)
+	}
+	if !claimed || claimedJob.ID != "j-wake" {
+		t.Fatalf("expected persisted 20m deferred job to wake and be claimable immediately, got claimed=%v job=%+v", claimed, claimedJob)
+	}
+}
+
+func TestHTTPUploadRF64Valid201AndCorrupt422ZeroRows(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ingestSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+	const token = "rf64-http-test-token"
+	ts := httptest.NewServer(httpapi.NewHandler(ingestSvc, token, 4<<20, logger))
+	defer ts.Close()
+
+	upload := func(filename string, payload []byte, metaJSON string) (int, string) {
+		t.Helper()
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		if err := mw.WriteField("meta", metaJSON); err != nil {
+			t.Fatalf("WriteField meta: %v", err)
+		}
+		fw, err := mw.CreateFormFile("audio", filename)
+		if err != nil {
+			t.Fatalf("CreateFormFile: %v", err)
+		}
+		if _, err := fw.Write(payload); err != nil {
+			t.Fatalf("write audio: %v", err)
+		}
+		if err := mw.Close(); err != nil {
+			t.Fatalf("close multipart: %v", err)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/ingest/upload", &body)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("HTTP upload: %v", err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(raw)
+	}
+
+	// 1. Corrupt / truncated RF64 upload returns HTTP 422 with ZERO DB rows.
+	corruptRF64 := []byte("RF64\xff\xff\xff\xffWAVEnot_ds64_garbage_payload")
+	corruptSum := sha256.Sum256(corruptRF64)
+	corruptMeta := fmt.Sprintf(`{"schema_version":"1.0","source_type":"manual_import","channel_layout":"mono_mixed","codec":"wav","started_at":"2026-12-20T10:00:00Z","duration_ms":1000,"sha256":"%s"}`, hex.EncodeToString(corruptSum[:]))
+	code, respBody := upload("corrupt-rf64.wav", corruptRF64, corruptMeta)
+	if code != http.StatusUnprocessableEntity {
+		t.Fatalf("corrupt RF64 upload status = %d body=%s, want 422", code, respBody)
+	}
+	for _, tbl := range []string{"sessions", "audio_assets", "jobs"} {
+		var cnt int
+		if err := store.Reader().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+tbl).Scan(&cnt); err != nil {
+			t.Fatalf("count %s: %v", tbl, err)
+		}
+		if cnt != 0 {
+			t.Fatalf("table %s has %d rows after corrupt RF64 422, want 0", tbl, cnt)
+		}
+	}
+
+	// 2. Real ffmpeg -rf64 always valid WAV upload returns HTTP 201 Created.
+	rf64Path := filepath.Join(t.TempDir(), "valid-rf64.wav")
+	cmd := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=1",
+		"-rf64", "always",
+		rf64Path,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg generate RF64: %v (%s)", err, string(out))
+	}
+	validRF64, err := os.ReadFile(rf64Path)
+	if err != nil {
+		t.Fatalf("read valid RF64: %v", err)
+	}
+	validSum := sha256.Sum256(validRF64)
+	validMeta := fmt.Sprintf(`{"schema_version":"1.0","source_type":"manual_import","channel_layout":"mono_mixed","codec":"wav","started_at":"2026-12-20T10:05:00Z","duration_ms":1000,"sha256":"%s"}`, hex.EncodeToString(validSum[:]))
+	code, respBody = upload("valid-rf64.wav", validRF64, validMeta)
+	if code != http.StatusCreated {
+		t.Fatalf("valid RF64 upload status = %d body=%s, want 201", code, respBody)
 	}
 }

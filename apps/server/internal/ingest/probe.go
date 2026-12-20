@@ -18,9 +18,10 @@ import (
 )
 
 const (
-	wavUnknownChunkSize uint32 = 0xFFFFFFFF
-	minRecordingYear           = 2000
-	maxRecordingYear           = 2100
+	wavUnknownChunkSize   uint32 = 0xFFFFFFFF
+	wavUnknownChunkSize64 uint64 = 0xFFFFFFFFFFFFFFFF
+	minRecordingYear             = 2000
+	maxRecordingYear             = 2100
 )
 
 type AudioProbe struct {
@@ -81,12 +82,22 @@ func probeWAVFile(f *os.File) (wavProbeResult, error) {
 		}
 		return wavProbeResult{}, err
 	}
-	if string(header[0:4]) != "RIFF" || string(header[8:12]) != "WAVE" {
+	if len(header) < 12 {
 		return wavProbeResult{}, errors.New("not a RIFF/WAVE file")
 	}
-	riffSize := binary.LittleEndian.Uint32(header[4:8])
+	magic := string(header[0:4])
+	isRF64 := magic == "RF64"
+	if (magic != "RIFF" && !isRF64) || string(header[8:12]) != "WAVE" {
+		return wavProbeResult{}, errors.New("not a RIFF/WAVE file")
+	}
+	riffSize32 := binary.LittleEndian.Uint32(header[4:8])
 
 	var (
+		riffSize64         uint64
+		hasRiffSize64      bool
+		hasDS64            bool
+		ds64DataSize       uint64
+		ds64ChunkSizes     map[string]uint64
 		hasFmt             bool
 		hasData            bool
 		incomplete         bool
@@ -95,11 +106,28 @@ func probeWAVFile(f *os.File) (wavProbeResult, error) {
 		byteRate           uint32
 		effectiveDataBytes int64
 	)
+	if !isRF64 && riffSize32 != wavUnknownChunkSize {
+		riffSize64 = uint64(riffSize32)
+		hasRiffSize64 = true
+	}
 
-	var chunkHdr [8]byte
+	containerIncomplete := func() bool {
+		return hasRiffSize64 && (riffSize64 > uint64(fileSize) || riffSize64+8 > uint64(fileSize))
+	}
+
+	const maxDS64TableEntries = 4096
+
+	var (
+		chunkHdr   [8]byte
+		firstChunk = true
+	)
 	for {
-		if _, err := io.ReadFull(f, chunkHdr[:]); err != nil {
+		nChunk, err := io.ReadFull(f, chunkHdr[:])
+		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				if errors.Is(err, io.ErrUnexpectedEOF) && nChunk > 0 && (containerIncomplete() || (isRF64 && !hasDS64)) {
+					incomplete = true
+				}
 				break
 			}
 			return wavProbeResult{}, err
@@ -107,15 +135,83 @@ func probeWAVFile(f *os.File) (wavProbeResult, error) {
 		chunkID := string(chunkHdr[0:4])
 		chunkSize := binary.LittleEndian.Uint32(chunkHdr[4:8])
 
+		if isRF64 && firstChunk && chunkID != "ds64" {
+			return wavProbeResult{}, errors.New("rf64 wav missing leading ds64 chunk")
+		}
+		firstChunk = false
+
 		switch chunkID {
+		case "ds64":
+			if chunkSize < 28 {
+				return wavProbeResult{}, errors.New("rf64 ds64 chunk too short")
+			}
+			var ds64Buf [28]byte
+			if _, err := io.ReadFull(f, ds64Buf[:]); err != nil {
+				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+					return wavProbeResult{Incomplete: true}, err
+				}
+				return wavProbeResult{}, err
+			}
+			riff64 := binary.LittleEndian.Uint64(ds64Buf[0:8])
+			data64 := binary.LittleEndian.Uint64(ds64Buf[8:16])
+			tableLen := binary.LittleEndian.Uint32(ds64Buf[24:28])
+			tableBytes := uint64(tableLen) * 12
+			if uint64(chunkSize) < 28+tableBytes {
+				return wavProbeResult{}, errors.New("rf64 ds64 chunk size table exceeds chunk size")
+			}
+
+			var consumed int64 = 28
+			if tableLen > 0 {
+				entriesToRead := min(uint64(tableLen), maxDS64TableEntries)
+				ds64ChunkSizes = make(map[string]uint64, entriesToRead)
+				var entryBuf [12]byte
+				for range entriesToRead {
+					if _, err := io.ReadFull(f, entryBuf[:]); err != nil {
+						if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+							return wavProbeResult{Incomplete: true}, err
+						}
+						return wavProbeResult{}, err
+					}
+					consumed += 12
+					ds64ChunkSizes[string(entryBuf[0:4])] = binary.LittleEndian.Uint64(entryBuf[4:12])
+				}
+			}
+
+			remaining := int64(chunkSize) - consumed
+			if chunkSize%2 == 1 {
+				remaining++
+			}
+			if remaining > 0 {
+				curPos, posErr := f.Seek(0, io.SeekCurrent)
+				if posErr != nil {
+					return wavProbeResult{}, posErr
+				}
+				if curPos+remaining > fileSize {
+					return wavProbeResult{Incomplete: true}, io.ErrUnexpectedEOF
+				}
+				if _, err := f.Seek(remaining, io.SeekCurrent); err != nil {
+					return wavProbeResult{}, err
+				}
+			}
+
+			hasDS64 = true
+			ds64DataSize = data64
+			if riff64 != wavUnknownChunkSize64 {
+				riffSize64 = riff64
+				hasRiffSize64 = true
+			} else if riffSize32 != wavUnknownChunkSize {
+				riffSize64 = uint64(riffSize32)
+				hasRiffSize64 = true
+			}
+
 		case "fmt ":
-			if chunkSize < 16 {
-				return wavProbeResult{}, errors.New("wav fmt chunk too short")
+			if chunkSize < 16 || chunkSize == wavUnknownChunkSize {
+				return wavProbeResult{}, errors.New("wav fmt chunk too short or invalid")
 			}
 			var fmtBuf [16]byte
 			if _, err := io.ReadFull(f, fmtBuf[:]); err != nil {
 				if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-					incomplete = riffSize != wavUnknownChunkSize && int64(riffSize)+8 > fileSize
+					incomplete = containerIncomplete()
 					return wavProbeResult{Incomplete: incomplete}, err
 				}
 				return wavProbeResult{}, err
@@ -134,6 +230,7 @@ func probeWAVFile(f *os.File) (wavProbeResult, error) {
 					return wavProbeResult{}, err
 				}
 			}
+
 		case "data":
 			dataOffset, err := f.Seek(0, io.SeekCurrent)
 			if err != nil {
@@ -142,32 +239,57 @@ func probeWAVFile(f *os.File) (wavProbeResult, error) {
 			availableBytes := max(int64(0), fileSize-dataOffset)
 			hasData = true
 
+			var (
+				declaredDataSize uint64
+				knownDataSize    bool
+			)
+			if chunkSize == wavUnknownChunkSize {
+				if isRF64 && hasDS64 && ds64DataSize != wavUnknownChunkSize64 {
+					declaredDataSize = ds64DataSize
+					knownDataSize = true
+				}
+			} else {
+				declaredDataSize = uint64(chunkSize)
+				knownDataSize = true
+			}
+
 			switch {
-			case chunkSize == wavUnknownChunkSize:
+			case !knownDataSize:
 				effectiveDataBytes = availableBytes
-			case int64(chunkSize) > availableBytes:
+			case declaredDataSize > uint64(availableBytes):
 				effectiveDataBytes = availableBytes
 				incomplete = true
 			default:
-				effectiveDataBytes = int64(chunkSize)
+				effectiveDataBytes = int64(declaredDataSize)
 			}
 
-			if hasFmt || chunkSize == wavUnknownChunkSize {
+			if hasFmt || !knownDataSize {
 				goto done
 			}
-			skip := int64(chunkSize)
-			if chunkSize%2 == 1 {
+			if declaredDataSize > math.MaxInt64-1 {
+				incomplete = true
+				goto done
+			}
+			skip := int64(declaredDataSize)
+			if skip%2 == 1 {
 				skip++
 			}
 			if _, err := f.Seek(skip, io.SeekCurrent); err != nil {
 				return wavProbeResult{}, err
 			}
+
 		default:
+			var skip int64
 			if chunkSize == wavUnknownChunkSize {
-				goto done
+				if sz, ok := ds64ChunkSizes[chunkID]; ok && sz != wavUnknownChunkSize64 && sz <= math.MaxInt64-1 {
+					skip = int64(sz)
+				} else {
+					goto done
+				}
+			} else {
+				skip = int64(chunkSize)
 			}
-			skip := int64(chunkSize)
-			if chunkSize%2 == 1 {
+			if skip%2 == 1 {
 				skip++
 			}
 			if _, err := f.Seek(skip, io.SeekCurrent); err != nil {
@@ -177,11 +299,20 @@ func probeWAVFile(f *os.File) (wavProbeResult, error) {
 	}
 
 done:
-	if !hasData && riffSize != wavUnknownChunkSize && int64(riffSize)+8 > fileSize {
+	if isRF64 && !hasDS64 {
+		if fileSize <= 12 {
+			incomplete = true
+		}
+		return wavProbeResult{Incomplete: incomplete}, errors.New("rf64 wav missing ds64 chunk")
+	}
+	if !hasData && containerIncomplete() {
 		incomplete = true
 	}
 	if !hasFmt {
 		return wavProbeResult{Incomplete: incomplete}, errors.New("wav missing fmt chunk")
+	}
+	if !hasData {
+		return wavProbeResult{Incomplete: incomplete}, errors.New("wav missing data chunk")
 	}
 
 	var durationMs int64
@@ -906,8 +1037,9 @@ func isWAVHeaderPrefix(b []byte) bool {
 	if len(b) == 0 {
 		return false
 	}
-	riffLen := min(len(b), 4)
-	if !bytes.Equal(b[:riffLen], []byte("RIFF")[:riffLen]) {
+	magicLen := min(len(b), 4)
+	if !bytes.Equal(b[:magicLen], []byte("RIFF")[:magicLen]) &&
+		!bytes.Equal(b[:magicLen], []byte("RF64")[:magicLen]) {
 		return false
 	}
 	if len(b) > 8 {

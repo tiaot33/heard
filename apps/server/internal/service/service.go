@@ -1796,6 +1796,7 @@ type PipelineFailedJob struct {
 	RawRecordingID string `json:"raw_recording_id,omitempty"`
 	JobType        string `json:"job_type"`
 	Stage          string `json:"stage"`
+	FailedStage    string `json:"failed_stage,omitempty"`
 	Attempts       int    `json:"attempts"`
 	MaxAttempts    int    `json:"max_attempts"`
 	ErrorSummary   string `json:"error_summary"`
@@ -1897,7 +1898,10 @@ func (s *Service) GetPipelineStatus(ctx context.Context, in GetPipelineStatusInp
 
 	recentFailed := []PipelineFailedJob{}
 	failedRows, err := tx.QueryContext(ctx, `
-		SELECT id, COALESCE(session_id, ''), COALESCE(raw_recording_id, ''), job_type, stage, attempts, max_attempts, last_error, updated_at
+		SELECT id, COALESCE(session_id, ''), COALESCE(raw_recording_id, ''), job_type,
+		       COALESCE(NULLIF(failed_stage, ''), stage),
+		       COALESCE(failed_stage, ''),
+		       attempts, max_attempts, last_error, updated_at
 		FROM jobs
 		WHERE status = 'failed'
 		ORDER BY updated_at DESC, id DESC
@@ -1908,12 +1912,12 @@ func (s *Service) GetPipelineStatus(ctx context.Context, in GetPipelineStatusInp
 	}
 	for failedRows.Next() {
 		var (
-			item    PipelineFailedJob
-			rawErr  string
+			item   PipelineFailedJob
+			rawErr string
 		)
 		if err := failedRows.Scan(
 			&item.JobID, &item.SessionID, &item.RawRecordingID, &item.JobType,
-			&item.Stage, &item.Attempts, &item.MaxAttempts, &rawErr, &item.UpdatedAt,
+			&item.Stage, &item.FailedStage, &item.Attempts, &item.MaxAttempts, &rawErr, &item.UpdatedAt,
 		); err != nil {
 			_ = failedRows.Close()
 			return PipelineStatusOutput{}, fmt.Errorf("scan failed pipeline job: %w", err)
