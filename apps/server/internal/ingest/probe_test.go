@@ -2,6 +2,8 @@ package ingest
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -548,6 +550,123 @@ func TestPerfInbox20FilesPollOnce(t *testing.T) {
 		}
 		if peakRSSMB > 120.0 {
 			t.Fatalf("peak RSS %.2f MB exceeded 120 MB gate", peakRSSMB)
+		}
+	}
+}
+
+func TestRF64WAVValidIngestAndCorruptRejected(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+
+	ctx := t.Context()
+	store, svc, dir := newTestEnv(t)
+
+	// 1. Real ffmpeg -rf64 always valid WAV must probe, validate, and ingest cleanly (transcoding to Ogg Opus).
+	rf64Path := filepath.Join(dir, "valid-rf64.wav")
+	cmd := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=1",
+		"-rf64", "always",
+		rf64Path,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg generate RF64 WAV: %v (%s)", err, string(out))
+	}
+	validData, err := os.ReadFile(rf64Path)
+	if err != nil {
+		t.Fatalf("read RF64 WAV: %v", err)
+	}
+	if len(validData) < 12 || string(validData[:4]) != "RF64" || string(validData[8:12]) != "WAVE" {
+		t.Fatalf("expected RF64/WAVE fixture, got header %q", string(validData[:min(12, len(validData))]))
+	}
+
+	probe, err := ProbeAudio(ctx, rf64Path)
+	if err != nil {
+		t.Fatalf("ProbeAudio(valid RF64): %v", err)
+	}
+	if probe.Channels != 1 || probe.SampleRateHz != 16000 || probe.DurationMs != 1000 || probe.Incomplete {
+		t.Fatalf("ProbeAudio(valid RF64) = %+v, want channels=1 sr=16000 dur=1000 incomplete=false", probe)
+	}
+
+	res, err := svc.IngestStream(ctx, Meta{
+		SchemaVersion: SchemaVersion,
+		SourceType:    "manual_import",
+		ChannelLayout: "mono_mixed",
+		Codec:         "wav",
+		SampleRateHz:  new(16000),
+		StartedAt:     "2026-12-20T10:00:00Z",
+		DurationMs:    new(int64(1000)),
+		SHA256:        sha256Hex(validData),
+	}, "valid-rf64.wav", bytes.NewReader(validData))
+	if err != nil {
+		t.Fatalf("IngestStream(valid RF64) failed: %v", err)
+	}
+	if res.SessionID == "" || res.AssetID == "" {
+		t.Fatalf("IngestStream(valid RF64) returned empty IDs: %+v", res)
+	}
+	var storedCodec string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT codec FROM audio_assets WHERE id = ?`, res.AssetID).Scan(&storedCodec); err != nil {
+		t.Fatalf("query stored codec: %v", err)
+	}
+	if storedCodec != "ogg_opus" {
+		t.Fatalf("expected RF64 WAV to transcode to ogg_opus, got %q", storedCodec)
+	}
+
+	// 2. Corrupt / forged / truncated RF64 variants must fail with *AudioValidationError and write zero DB rows.
+	_, corruptSvc, _ := newTestEnv(t)
+	corruptStore := corruptSvc.Store()
+
+	var forgedNoData bytes.Buffer
+	forgedNoData.WriteString("RF64")
+	_ = binary.Write(&forgedNoData, binary.LittleEndian, uint32(0xFFFFFFFF))
+	forgedNoData.WriteString("WAVE")
+	forgedNoData.WriteString("ds64")
+	_ = binary.Write(&forgedNoData, binary.LittleEndian, uint32(28))
+	_ = binary.Write(&forgedNoData, binary.LittleEndian, uint64(64)) // riffSize
+	_ = binary.Write(&forgedNoData, binary.LittleEndian, uint64(0))  // dataSize
+	_ = binary.Write(&forgedNoData, binary.LittleEndian, uint64(0))  // sampleCount
+	_ = binary.Write(&forgedNoData, binary.LittleEndian, uint32(0))  // tableLen
+	forgedNoData.WriteString("fmt ")
+	_ = binary.Write(&forgedNoData, binary.LittleEndian, uint32(16))
+	_ = binary.Write(&forgedNoData, binary.LittleEndian, uint16(1))     // PCM
+	_ = binary.Write(&forgedNoData, binary.LittleEndian, uint16(1))     // 1 ch
+	_ = binary.Write(&forgedNoData, binary.LittleEndian, uint32(16000)) // sr
+	_ = binary.Write(&forgedNoData, binary.LittleEndian, uint32(32000)) // byteRate
+	_ = binary.Write(&forgedNoData, binary.LittleEndian, uint16(2))     // blockAlign
+	_ = binary.Write(&forgedNoData, binary.LittleEndian, uint16(16))    // bitsPerSample
+
+	badCases := []struct {
+		name string
+		data []byte
+	}{
+		{name: "header_only_12b", data: []byte("RF64\xff\xff\xff\xffWAVE")},
+		{name: "missing_ds64_chunk", data: append([]byte("RF64\xff\xff\xff\xffWAVE"), []byte("fmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00")...)},
+		{name: "truncated_ds64", data: append([]byte("RF64\xff\xff\xff\xffWAVEds64\x1c\x00\x00\x00"), make([]byte, 10)...)},
+		{name: "truncated_data", data: validData[:len(validData)-512]},
+		{name: "missing_data_chunk", data: forgedNoData.Bytes()},
+	}
+	for i, tc := range badCases {
+		_, err := corruptSvc.IngestStream(ctx, Meta{
+			SchemaVersion: SchemaVersion,
+			SourceType:    "manual_import",
+			ChannelLayout: "mono_mixed",
+			Codec:         "wav",
+			StartedAt:     time.Date(2026, 12, 20, 11, i, 0, 0, time.UTC).Format(time.RFC3339),
+			SHA256:        sha256Hex(tc.data),
+		}, tc.name+".wav", bytes.NewReader(tc.data))
+		if _, ok := errors.AsType[*AudioValidationError](err); !ok {
+			t.Fatalf("case %s: expected *AudioValidationError, got %T: %v", tc.name, err, err)
+		}
+	}
+
+	for _, tbl := range []string{"sessions", "audio_assets", "raw_recordings", "jobs"} {
+		var cnt int
+		if err := corruptStore.Reader().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+tbl).Scan(&cnt); err != nil {
+			t.Fatalf("count %s: %v", tbl, err)
+		}
+		if cnt != 0 {
+			t.Fatalf("table %s has %d rows after corrupt RF64 uploads, want 0", tbl, cnt)
 		}
 	}
 }

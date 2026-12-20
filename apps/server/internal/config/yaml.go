@@ -201,7 +201,10 @@ func (f *fileConfig) apply(cfg *Config) {
 	}
 	if s := f.Server; s != nil {
 		applyString(&cfg.ListenAddr, s.ListenAddr)
-		applyString(&cfg.DataDir, s.DataDir)
+		if s.DataDir != nil {
+			cfg.DataDir = strings.TrimSpace(*s.DataDir)
+			cfg.DataDirExplicit = true
+		}
 		applyString(&cfg.Timezone, s.Timezone)
 		applyString(&cfg.AuthToken, s.AuthToken)
 		applyValue(&cfg.MaxUploadBytes, s.MaxUploadBytes)

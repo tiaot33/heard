@@ -358,6 +358,10 @@ func (r *Runner) recordError(ctx context.Context, sourceName string, expectedVer
 	}
 }
 
+func isPermanentAudioSizeError(err error) bool {
+	return errors.Is(err, ErrPlaudFileTooLarge)
+}
+
 func (r *Runner) ingestItem(ctx context.Context, sourceName, extID string, item PulledRecording) (ingest.Result, error) {
 	if item.OpenAudio == nil {
 		return ingest.Result{}, errors.New("item OpenAudio callback is nil")
@@ -372,7 +376,7 @@ func (r *Runner) ingestItem(ctx context.Context, sourceName, extID string, item 
 
 	rc, err := item.OpenAudio(itemCtx)
 	if err != nil {
-		if errors.Is(err, ErrPlaudFileTooLarge) {
+		if isPermanentAudioSizeError(err) {
 			return ingest.Result{}, &permanentItemError{err: fmt.Errorf("open audio stream: %w", err)}
 		}
 		return ingest.Result{}, fmt.Errorf("open audio stream: %w", err)
@@ -404,11 +408,17 @@ func (r *Runner) ingestItem(ctx context.Context, sourceName, extID string, item 
 		if itemCtx.Err() != nil {
 			return ingest.Result{}, itemCtx.Err()
 		}
+		if isPermanentAudioSizeError(err) {
+			return ingest.Result{}, &permanentItemError{err: fmt.Errorf("stage audio stream: %w", err)}
+		}
 		return ingest.Result{}, fmt.Errorf("stage audio stream: %w", err)
 	}
 	defer staged.Cleanup()
 
 	if streamCloseErr != nil {
+		if isPermanentAudioSizeError(streamCloseErr) {
+			return ingest.Result{}, &permanentItemError{err: fmt.Errorf("close audio stream: %w", streamCloseErr)}
+		}
 		return ingest.Result{}, fmt.Errorf("close audio stream: %w", streamCloseErr)
 	}
 

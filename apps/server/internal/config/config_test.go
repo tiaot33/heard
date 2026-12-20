@@ -876,3 +876,168 @@ func TestEnsureLoopbackAuthTokenPublishErrorFailsWithoutFallback(t *testing.T) {
 		t.Fatalf("expected clean dataDir after publish failure, found %d entries", len(entries))
 	}
 }
+
+func TestDataDirExplicitTrackingAndUserLoopbackDataDir(t *testing.T) {
+	emptyEnv := func(string) (string, bool) { return "", false }
+
+	defaultCfg, err := LoadLookup(nil, emptyEnv)
+	if err != nil {
+		t.Fatalf("LoadLookup default: %v", err)
+	}
+	if defaultCfg.DataDirExplicit {
+		t.Fatalf("default config should have DataDirExplicit=false, got true (DataDir=%q)", defaultCfg.DataDir)
+	}
+
+	flagCfg, err := LoadLookup([]string{"--data-dir", t.TempDir()}, emptyEnv)
+	if err != nil {
+		t.Fatalf("LoadLookup --data-dir: %v", err)
+	}
+	if !flagCfg.DataDirExplicit {
+		t.Fatal("expected DataDirExplicit=true when --data-dir flag is set")
+	}
+
+	envCfg, err := LoadLookup(nil, func(k string) (string, bool) {
+		if k == "HEARD_DATA_DIR" {
+			return t.TempDir(), true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatalf("LoadLookup HEARD_DATA_DIR: %v", err)
+	}
+	if !envCfg.DataDirExplicit {
+		t.Fatal("expected DataDirExplicit=true when HEARD_DATA_DIR is set")
+	}
+
+	defaultEnvCfg, err := LoadLookup(nil, func(k string) (string, bool) {
+		if k == "HEARD_DEFAULT_DATA_DIR" {
+			return t.TempDir(), true
+		}
+		return "", false
+	})
+	if err != nil {
+		t.Fatalf("LoadLookup HEARD_DEFAULT_DATA_DIR: %v", err)
+	}
+	if !defaultEnvCfg.DataDirExplicit {
+		t.Fatal("expected DataDirExplicit=true when HEARD_DEFAULT_DATA_DIR is set")
+	}
+
+	yamlPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(yamlPath, []byte("server:\n  data_dir: "+t.TempDir()+"\n"), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+	yamlCfg, err := LoadLookup([]string{"--config", yamlPath}, emptyEnv)
+	if err != nil {
+		t.Fatalf("LoadLookup yaml server.data_dir: %v", err)
+	}
+	if !yamlCfg.DataDirExplicit {
+		t.Fatal("expected DataDirExplicit=true when server.data_dir is set in YAML")
+	}
+
+	// Verify platform user-level discovery paths match apps/recorder's default_local_server_data_dir().
+	macDir, ok := userLoopbackDataDirForOS("darwin", func(k string) (string, bool) {
+		if k == "HOME" {
+			return "/Users/alice", true
+		}
+		return "", false
+	})
+	if !ok || macDir != filepath.Join("/Users/alice", "Library", "Application Support", "heard") {
+		t.Fatalf("darwin user dir = (%q, %v)", macDir, ok)
+	}
+	linuxDir, ok := userLoopbackDataDirForOS("linux", func(k string) (string, bool) {
+		if k == "HOME" {
+			return "/home/alice", true
+		}
+		return "", false
+	})
+	if !ok || linuxDir != filepath.Join("/home/alice", ".local", "share", "heard") {
+		t.Fatalf("linux user dir = (%q, %v)", linuxDir, ok)
+	}
+	winDir, ok := userLoopbackDataDirForOS("windows", func(k string) (string, bool) {
+		if k == "APPDATA" {
+			return `C:\Users\alice\AppData\Roaming`, true
+		}
+		return "", false
+	})
+	if !ok || winDir != filepath.Join(`C:\Users\alice\AppData\Roaming`, "heard") {
+		t.Fatalf("windows APPDATA dir = (%q, %v)", winDir, ok)
+	}
+}
+
+func TestMirrorLoopbackAuthTokenAtomicUpdateAndSafety(t *testing.T) {
+	primaryDir := t.TempDir()
+	mirrorDir := filepath.Join(t.TempDir(), "user-heard")
+
+	tok1, _, _, err := EnsureLoopbackAuthToken(primaryDir)
+	if err != nil {
+		t.Fatalf("EnsureLoopbackAuthToken: %v", err)
+	}
+
+	// First mirror writes the token atomically with 0600 permissions.
+	mirrorPath, mirrored, err := MirrorLoopbackAuthToken(tok1, primaryDir, mirrorDir)
+	if err != nil || !mirrored {
+		t.Fatalf("MirrorLoopbackAuthToken(first) = (%q, %v, %v), want mirrored=true err=nil", mirrorPath, mirrored, err)
+	}
+	got, err := readVerifiedTokenFile(mirrorPath)
+	if err != nil || got != tok1 {
+		t.Fatalf("readVerifiedTokenFile(mirror) = (%q, %v), want %q", got, err, tok1)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Lstat(mirrorPath)
+		if err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("mirror perm = %04o err=%v, want 0600", fi.Mode().Perm(), err)
+		}
+	}
+
+	// Second mirror with identical token is an idempotent no-op.
+	_, mirroredAgain, err := MirrorLoopbackAuthToken(tok1, primaryDir, mirrorDir)
+	if err != nil || mirroredAgain {
+		t.Fatalf("MirrorLoopbackAuthToken(idempotent) = (mirrored=%v, err=%v), want (false, nil)", mirroredAgain, err)
+	}
+
+	// Mirroring a new token atomically updates the mirrored file.
+	tok2 := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	_, mirroredUpdated, err := MirrorLoopbackAuthToken(tok2, primaryDir, mirrorDir)
+	if err != nil || !mirroredUpdated {
+		t.Fatalf("MirrorLoopbackAuthToken(update) = (mirrored=%v, err=%v), want (true, nil)", mirroredUpdated, err)
+	}
+	got2, err := readVerifiedTokenFile(mirrorPath)
+	if err != nil || got2 != tok2 {
+		t.Fatalf("readVerifiedTokenFile(updated mirror) = (%q, %v), want %q", got2, err, tok2)
+	}
+
+	// Same directory is a no-op.
+	_, sameMirrored, err := MirrorLoopbackAuthToken(tok1, primaryDir, primaryDir)
+	if err != nil || sameMirrored {
+		t.Fatalf("MirrorLoopbackAuthToken(same dir) = (mirrored=%v, err=%v), want (false, nil)", sameMirrored, err)
+	}
+
+	if runtime.GOOS != "windows" {
+		// Reject symlink at mirror target.
+		symMirrorDir := t.TempDir()
+		secretTarget := filepath.Join(t.TempDir(), "do-not-touch")
+		if err := os.WriteFile(secretTarget, []byte("keep\n"), 0o600); err != nil {
+			t.Fatalf("write secretTarget: %v", err)
+		}
+		if err := os.Symlink(secretTarget, filepath.Join(symMirrorDir, "auth_token")); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+		if _, _, err := MirrorLoopbackAuthToken(tok1, primaryDir, symMirrorDir); err == nil {
+			t.Fatal("expected MirrorLoopbackAuthToken to reject symlink auth_token")
+		}
+		raw, _ := os.ReadFile(secretTarget)
+		if string(raw) != "keep\n" {
+			t.Fatalf("symlink target modified: %q", string(raw))
+		}
+
+		// Reject symlinked mirror directory itself.
+		realDir := t.TempDir()
+		linkDir := filepath.Join(t.TempDir(), "heard-link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatalf("Symlink dir: %v", err)
+		}
+		if _, _, err := MirrorLoopbackAuthToken(tok1, primaryDir, linkDir); err == nil {
+			t.Fatal("expected MirrorLoopbackAuthToken to reject symlink mirror directory")
+		}
+	}
+}

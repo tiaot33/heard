@@ -67,7 +67,7 @@ func run(args []string, stdout io.Writer, lookupEnv func(string) (string, bool))
 		}
 		return err
 	}
-	return runServe(cfg)
+	return runServeWithEnv(cfg, lookupEnv)
 }
 
 func parseServeArgs(args []string) (serveArgs []string, showHelp bool, showVersion bool, err error) {
@@ -362,25 +362,87 @@ func buildCapabilitiesSnapshot(cfg config.Config, monitor *provider.LocalInferMo
 	}
 }
 
+func ensureServeLoopbackAuthToken(cfg *config.Config, lookupEnv func(string) (string, bool), logger *slog.Logger) error {
+	if cfg == nil || cfg.AuthToken != "" {
+		return nil
+	}
+	if !config.IsLoopbackListenAddr(cfg.ListenAddr) {
+		return errors.New("HEARD_AUTH_TOKEN is required when listening on a non-loopback address")
+	}
+	token, tokenPath, created, err := config.EnsureLoopbackAuthToken(cfg.DataDir)
+	if err != nil {
+		return fmt.Errorf("ensure loopback auth token: %w", err)
+	}
+	cfg.AuthToken = token
+	if created {
+		if logger != nil {
+			logger.Info("generated loopback auth token", "token_file", tokenPath, "mode", "0600")
+		}
+		fmt.Fprintf(os.Stderr, "heard: generated loopback auth token (0600) at %s\nheard: Bearer token: %s\n", tokenPath, token)
+	} else if logger != nil {
+		logger.Info("loaded loopback auth token", "token_file", tokenPath)
+	}
+
+	// Only mirror into the platform user-level discovery directory when running with the
+	// default data directory so isolated --data-dir / HEARD_DATA_DIR / YAML runs stay hermetic.
+	if !cfg.DataDirExplicit {
+		if mirrorDir, ok := config.UserLoopbackDataDir(lookupEnv); ok {
+			mirrorPath, mirrored, mirrorErr := config.MirrorLoopbackAuthToken(token, cfg.DataDir, mirrorDir)
+			if mirrorErr != nil {
+				if logger != nil {
+					logger.Warn("mirror loopback auth token to user discovery path failed",
+						"mirror_dir", mirrorDir,
+						"err", mirrorErr,
+					)
+				}
+			} else if mirrored && logger != nil {
+				logger.Info("mirrored loopback auth token for cross-directory discovery", "mirror_file", mirrorPath)
+			}
+		}
+	}
+	return nil
+}
+
+func wireLocalInferOnlineWake(
+	ctx context.Context,
+	monitor *provider.LocalInferMonitor,
+	store *db.Store,
+	wakeWorker func(),
+	logger *slog.Logger,
+) {
+	if monitor == nil || store == nil {
+		return
+	}
+	onOnline := func(st provider.LocalInferStatus) {
+		wakeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if woken, wakeErr := store.WakeDeferredJobs(wakeCtx, time.Now().UTC()); wakeErr != nil {
+			if logger != nil {
+				logger.Warn("wake deferred jobs on local_infer online failed", "url", st.URL, "err", wakeErr)
+			}
+		} else if woken > 0 && logger != nil {
+			logger.Info("woke deferred jobs after local_infer recovery", "url", st.URL, "woken_jobs", woken)
+		}
+		if wakeWorker != nil {
+			wakeWorker()
+		}
+	}
+	monitor.SetOnOnline(onOnline)
+	if st := monitor.Status(); st.Online {
+		onOnline(st)
+	}
+}
+
 func runServe(cfg config.Config) error {
+	return runServeWithEnv(cfg, os.LookupEnv)
+}
+
+func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) error {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	logStartupConfig(logger, cfg)
 
-	if cfg.AuthToken == "" {
-		if !config.IsLoopbackListenAddr(cfg.ListenAddr) {
-			return errors.New("HEARD_AUTH_TOKEN is required when listening on a non-loopback address")
-		}
-		token, tokenPath, created, err := config.EnsureLoopbackAuthToken(cfg.DataDir)
-		if err != nil {
-			return fmt.Errorf("ensure loopback auth token: %w", err)
-		}
-		cfg.AuthToken = token
-		if created {
-			logger.Info("generated loopback auth token", "token_file", tokenPath, "mode", "0600")
-			fmt.Fprintf(os.Stderr, "heard: generated loopback auth token (0600) at %s\nheard: Bearer token: %s\n", tokenPath, token)
-		} else {
-			logger.Info("loaded loopback auth token", "token_file", tokenPath)
-		}
+	if err := ensureServeLoopbackAuthToken(&cfg, lookupEnv, logger); err != nil {
+		return err
 	}
 
 	loc, err := cfg.Location()
@@ -477,16 +539,7 @@ func runServe(cfg config.Config) error {
 	}
 
 	if localInferMonitor != nil && pipelineWorker != nil {
-		localInferMonitor.SetOnOnline(func(st provider.LocalInferStatus) {
-			wakeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-			if woken, wakeErr := store.WakeDeferredJobs(wakeCtx, time.Now().UTC()); wakeErr != nil {
-				logger.Warn("wake deferred jobs on local_infer online failed", "url", st.URL, "err", wakeErr)
-			} else if woken > 0 {
-				logger.Info("woke deferred jobs after local_infer recovery", "url", st.URL, "woken_jobs", woken)
-			}
-			pipelineWorker.Wake()
-		})
+		wireLocalInferOnlineWake(ctx, localInferMonitor, store, pipelineWorker.Wake, logger)
 	}
 
 	pullMgr, err := buildPullSyncManager(cfg, store, ingestSvc, loc, logger)

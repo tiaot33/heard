@@ -8,7 +8,7 @@ import (
 )
 
 func openTokenFileNoFollow(path string, flags int, perm os.FileMode) (*os.File, error) {
-	return os.OpenFile(path, flags|syscall.O_NOFOLLOW, perm)
+	return os.OpenFile(path, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, perm)
 }
 
 func enforceTokenFileMode(f *os.File, fi os.FileInfo) error {
@@ -20,4 +20,8 @@ func enforceTokenFileMode(f *os.File, fi os.FileInfo) error {
 
 func publishTokenFile(tmpPath, tokenPath string) error {
 	return os.Link(tmpPath, tokenPath)
+}
+
+func replaceTokenFile(tmpPath, tokenPath string) error {
+	return os.Rename(tmpPath, tokenPath)
 }

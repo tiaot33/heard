@@ -223,7 +223,8 @@ pub fn read_verified_loopback_token_file(path: &Path) -> Option<String> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
         let mut opts = fs::OpenOptions::new();
-        opts.read(true).custom_flags(libc::O_NOFOLLOW);
+        opts.read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let file = opts.open(path).ok()?;
         let meta = file.metadata().ok()?;
         if !meta.is_file() || meta.len() > MAX_LOOPBACK_TOKEN_FILE_BYTES as u64 {
@@ -5469,7 +5470,98 @@ mod tests {
                 None,
                 "symlink token file must be rejected"
             );
+
+            // Reject a writerless FIFO immediately (< 200ms) without blocking.
+            let fifo_dir = dir.join("fifo-server-data");
+            fs::create_dir_all(&fifo_dir).unwrap();
+            let fifo_path = fifo_dir.join(LOOPBACK_TOKEN_FILE_NAME);
+            let fifo_cstr = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes())
+                .expect("fifo path without interior NUL");
+            // SAFETY: `fifo_cstr` is a valid NUL-terminated path for POSIX `mkfifo`.
+            let rc = unsafe { libc::mkfifo(fifo_cstr.as_ptr(), 0o600) };
+            assert_eq!(
+                rc,
+                0,
+                "mkfifo failed: {}",
+                io::Error::last_os_error()
+            );
+
+            let t0 = Instant::now();
+            assert_eq!(
+                read_verified_loopback_token_file(&fifo_path),
+                None,
+                "FIFO token file must be rejected"
+            );
+            assert!(
+                t0.elapsed() < Duration::from_millis(200),
+                "read_verified_loopback_token_file blocked on FIFO for {:?}",
+                t0.elapsed()
+            );
+
+            // Ensure discovery skips a FIFO candidate and falls through to a valid token immediately.
+            let fifo_env = fifo_dir.display().to_string();
+            let fallback_recorder_dir = dir.join("fifo-fallback-recorder");
+            fs::create_dir_all(&fallback_recorder_dir).unwrap();
+            write_atomic_file_with_mode(
+                &fallback_recorder_dir.join(LOOPBACK_TOKEN_FILE_NAME),
+                b"fallback-after-fifo-tok\n",
+                Some(0o600),
+            )
+            .unwrap();
+            let t1 = Instant::now();
+            assert_eq!(
+                discover_loopback_auth_token_with_env(
+                    "http://127.0.0.1:8080",
+                    &fallback_recorder_dir,
+                    |k| (k == "HEARD_DATA_DIR").then(|| fifo_env.clone()),
+                )
+                .as_deref(),
+                Some("fallback-after-fifo-tok")
+            );
+            assert!(
+                t1.elapsed() < Duration::from_millis(200),
+                "discover_loopback_auth_token_with_env blocked on FIFO for {:?}",
+                t1.elapsed()
+            );
         }
+
+        // Cross-CWD discovery: server launched from another directory writes its own ./data/auth_token
+        // and mirrors it to default_local_server_data_dir; recorder launched from a different CWD
+        // (with no local ./data/auth_token) automatically discovers the mirrored token.
+        let cross_home = dir.join("cross-cwd-home");
+        let cross_server_cwd = dir.join("cross-server-cwd");
+        fs::create_dir_all(cross_server_cwd.join("data")).unwrap();
+        write_atomic_file_with_mode(
+            &cross_server_cwd.join("data").join(LOOPBACK_TOKEN_FILE_NAME),
+            b"cross-cwd-mirrored-token\n",
+            Some(0o600),
+        )
+        .unwrap();
+        let cross_env = |k: &str| match k {
+            "HOME" | "APPDATA" | "USERPROFILE" => Some(cross_home.display().to_string()),
+            _ => None,
+        };
+        let cross_recorder_dir =
+            default_recorder_data_dir_with_env(&cross_env).expect("cross recorder dir");
+        let cross_mirror_dir =
+            default_local_server_data_dir(&cross_env).expect("cross mirror dir");
+        fs::create_dir_all(&cross_recorder_dir).unwrap();
+        fs::create_dir_all(&cross_mirror_dir).unwrap();
+        write_atomic_file_with_mode(
+            &cross_mirror_dir.join(LOOPBACK_TOKEN_FILE_NAME),
+            b"cross-cwd-mirrored-token\n",
+            Some(0o600),
+        )
+        .unwrap();
+        assert_eq!(
+            discover_loopback_auth_token_with_env(
+                "http://127.0.0.1:8080",
+                &cross_recorder_dir,
+                cross_env,
+            )
+            .as_deref(),
+            Some("cross-cwd-mirrored-token")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

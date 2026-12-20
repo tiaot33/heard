@@ -3,6 +3,7 @@ package pullsync
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"testing"
@@ -133,5 +134,117 @@ func TestIssue61PoisonPillQuarantinedWithoutBlockingCursorAndTombstoneClear(t *t
 	}
 	if stats2.Ingested != 1 || stats2.Skipped != 2 || poisonOpens != 1 {
 		t.Fatalf("after tombstone clear: stats2=%+v poisonOpens=%d, want Ingested=1 Skipped=2 poisonOpens=1", stats2, poisonOpens)
+	}
+}
+
+type failingReadCloser struct {
+	err error
+}
+
+func (f *failingReadCloser) Read([]byte) (int, error) { return 0, f.err }
+func (f *failingReadCloser) Close() error             { return nil }
+
+func TestStreamingPlaudFileTooLargeQuarantinesWithoutStallingPageAndTransientStillRetries(t *testing.T) {
+	ctx := t.Context()
+	store, ingestSvc := newTestEnv(t)
+
+	runner, err := NewRunner(RunnerConfig{
+		Store:  store,
+		Ingest: ingestSvc,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+
+	good := makeSyntheticOggOpus(1, 48000, 2000, 0x8888)
+	t0 := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+
+	adapter := &fakeAdapter{
+		name: PlaudSourceName,
+		pollFn: func(context.Context, string) (PollResult, error) {
+			return PollResult{
+				Items: []PulledRecording{
+					{
+						ExternalID:       "rec-stream-oversize",
+						DeviceName:       "plaud",
+						SourceApp:        "plaud",
+						Codec:            "ogg_opus",
+						OriginalFilename: "oversize.ogg",
+						StartedAt:        t0,
+						OpenAudio: func(context.Context) (io.ReadCloser, error) {
+							return &limitedAudioReadCloser{
+								rc:                 io.NopCloser(bytes.NewReader([]byte("12345678"))),
+								limit:              4,
+								expectedObjSize:    -1,
+								expectedContentLen: -1,
+							}, nil
+						},
+					},
+					{
+						ExternalID:       "rec-good-after-oversize",
+						DeviceName:       "plaud",
+						SourceApp:        "plaud",
+						Codec:            "ogg_opus",
+						OriginalFilename: "good.ogg",
+						StartedAt:        t0.Add(5 * time.Minute),
+						OpenAudio: func(context.Context) (io.ReadCloser, error) {
+							return io.NopCloser(bytes.NewReader(good)), nil
+						},
+					},
+				},
+				NextCursor: "cursor-after-oversize-page",
+			}, nil
+		},
+	}
+
+	stats, err := runner.SyncOnce(ctx, adapter)
+	if err != nil {
+		t.Fatalf("SyncOnce with streaming oversize item: %v", err)
+	}
+	if stats.Pages != 1 || stats.Ingested != 1 || stats.Failed != 1 || stats.Cursor != "cursor-after-oversize-page" {
+		t.Fatalf("stats = %+v, want Pages=1 Ingested=1 Failed=1 Cursor=cursor-after-oversize-page", stats)
+	}
+
+	failedItem, ok, err := store.GetPullSyncItem(ctx, PlaudSourceName, "rec-stream-oversize")
+	if err != nil || !ok || failedItem.Status != db.PullSyncItemStatusFailed {
+		t.Fatalf("oversized item = (%+v, %v, %v), want status=failed", failedItem, ok, err)
+	}
+	goodItem, ok, err := store.GetPullSyncItem(ctx, PlaudSourceName, "rec-good-after-oversize")
+	if err != nil || !ok || goodItem.SessionID == "" {
+		t.Fatalf("good item = (%+v, %v, %v), want ingested session", goodItem, ok, err)
+	}
+
+	// Normal transient network/IO read error during StageStream must remain retryable (abort page, do NOT quarantine or advance cursor).
+	transientAdapter := &fakeAdapter{
+		name: PlaudSourceName,
+		pollFn: func(context.Context, string) (PollResult, error) {
+			return PollResult{
+				Items: []PulledRecording{
+					{
+						ExternalID:       "rec-transient-io",
+						DeviceName:       "plaud",
+						SourceApp:        "plaud",
+						Codec:            "ogg_opus",
+						OriginalFilename: "transient.ogg",
+						StartedAt:        t0.Add(10 * time.Minute),
+						OpenAudio: func(context.Context) (io.ReadCloser, error) {
+							return &failingReadCloser{err: errors.New("connection reset by peer")}, nil
+						},
+					},
+				},
+				NextCursor: "cursor-must-not-advance",
+			}, nil
+		},
+	}
+	stats2, err := runner.SyncOnce(ctx, transientAdapter)
+	if err == nil {
+		t.Fatalf("expected transient stream read error to fail SyncOnce, got stats=%+v", stats2)
+	}
+	if stats2.Cursor != "cursor-after-oversize-page" {
+		t.Fatalf("transient error must preserve previous cursor, got %q", stats2.Cursor)
+	}
+	if _, seen, err := store.GetPullSyncItem(ctx, PlaudSourceName, "rec-transient-io"); err != nil || seen {
+		t.Fatalf("transient error must not quarantine item, got seen=%v err=%v", seen, err)
 	}
 }

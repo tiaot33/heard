@@ -532,10 +532,10 @@ func TestMCPNewToolsStrictSchemaTimezoneAndErrorSanitization(t *testing.T) {
 		VALUES
 			('s-today', '[我]', 'spk-me', '我', 900000, 4, 0.5, ?),
 			('s-today', 'spk_1', 'spk-li', '李四', 900000, 4, 0.5, ?);
-		INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, last_error, created_at, updated_at)
+		INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, failed_stage, attempts, max_attempts, last_error, created_at, updated_at)
 		VALUES
-			('job-run', 's-queued', 'a-q', 'process', 'processing', 'transcribing', 1, 3, '', ?, ?),
-			('job-fail', 's-queued', 'a-q', 'voiceprint', 'failed', 'extracting', 3, 3, 'sqlite error: no such column at /tmp/secret.db', ?, ?);
+			('job-run', 's-queued', 'a-q', 'process', 'processing', 'transcribing', '', 1, 3, '', ?, ?),
+			('job-fail', 's-queued', 'a-q', 'voiceprint', 'failed', 'failed', 'embedding', 3, 3, 'sqlite error: no such column at /tmp/secret.db', ?, ?);
 	`, inTodayStart, inTodayEnd, inTodayEnd, inTodayEnd,
 		prevDayStart, prevDayEnd, prevDayEnd, prevDayEnd,
 		inTodayStart, inTodayEnd, inTodayEnd, inTodayEnd,
@@ -628,6 +628,9 @@ func TestMCPNewToolsStrictSchemaTimezoneAndErrorSanitization(t *testing.T) {
 	}
 	if len(pipeOut.RecentFailed) != 1 || strings.Contains(strings.ToLower(pipeOut.RecentFailed[0].ErrorSummary), "sqlite") {
 		t.Fatalf("failed job error leaked sqlite details: %+v", pipeOut.RecentFailed)
+	}
+	if pipeOut.RecentFailed[0].Stage != "embedding" || pipeOut.RecentFailed[0].FailedStage != "embedding" {
+		t.Fatalf("expected get_pipeline_status recent_failed to report real failed_stage 'embedding', got %+v", pipeOut.RecentFailed[0])
 	}
 
 	// 4. propose_edit schema validation rejects unknown fields & invalid kind before applying.
