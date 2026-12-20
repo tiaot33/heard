@@ -121,7 +121,7 @@ func RunRetroactiveMatchTx(
 			continue
 		}
 
-		draftState, err := inspectRetroactiveDraftStateTx(ctx, tx, u.SessionID, u.SpeakerLabel, selfSpeakerID, selfDisplayName)
+		draftState, err := inspectRetroactiveDraftStateTx(ctx, tx, u.SessionID, u.SpeakerLabel, selfSpeakerID, selfDisplayName, th)
 		if err != nil {
 			return created, err
 		}
@@ -150,10 +150,10 @@ func RunRetroactiveMatchTx(
 		}
 
 		// If a pending voiceprint/hybrid draft already exists, only replace it when
-		// upgrading a low-confidence (or conflicted) pending draft to high-confidence.
+		// upgrading a non-high-confidence (low-score, low-margin, short-speech, or conflicted)
+		// pending draft to high-confidence.
 		if draftState.hasVoiceprintPending {
-			canUpgrade := decision.HighConfidence &&
-				(draftState.voiceprintMaxConfidence < th.HighThreshold || draftState.voiceprintHasConflict)
+			canUpgrade := decision.HighConfidence && draftState.voiceprintNeedsUpgrade
 			if !canUpgrade {
 				continue
 			}
@@ -180,6 +180,7 @@ func RunRetroactiveMatchTx(
 			DisplayName:    decision.Best.DisplayName,
 			SpeakerID:      decision.Best.SpeakerID,
 			Confidence:     decision.Best.Score,
+			Margin:         decision.Margin,
 			SpeechMs:       u.SpeechMs,
 			Attribution:    source,
 			Conflict:       decision.Conflict,
@@ -222,16 +223,36 @@ func RunRetroactiveMatchTx(
 }
 
 type retroactiveDraftState struct {
-	hasExternalPending      bool
-	hasVoiceprintPending    bool
-	voiceprintDraftIDs      []string
-	voiceprintMaxConfidence float64
-	voiceprintHasConflict   bool
-	pipelineDraftIDs        []string
-	llmHint                 *LLMHint
-	rejectedSpeakerIDs      map[string]bool
-	rejectedNames           map[string]bool
-	rejectedSelf            bool
+	hasExternalPending     bool
+	hasVoiceprintPending   bool
+	voiceprintDraftIDs     []string
+	voiceprintNeedsUpgrade bool
+	pipelineDraftIDs       []string
+	llmHint                *LLMHint
+	rejectedSpeakerIDs     map[string]bool
+	rejectedNames          map[string]bool
+	rejectedSelf           bool
+}
+
+func isPendingVoiceprintDraftHighConfidence(p RenameSpeakerDraftPayload, th MatchThresholds) bool {
+	if p.Conflict {
+		return false
+	}
+	if p.Confidence < th.HighThreshold {
+		return false
+	}
+	if p.SpeechMs > 0 && p.SpeechMs < MinEnrollableMs {
+		return false
+	}
+	if len(p.Candidates) >= 2 {
+		margin := p.Candidates[0].Score - p.Candidates[1].Score
+		if margin+1e-9 < th.MinMargin {
+			return false
+		}
+	} else if p.Margin > 0 && p.Margin+1e-9 < th.MinMargin {
+		return false
+	}
+	return true
 }
 
 func (st retroactiveDraftState) isRejectedCandidate(cand MatchCandidate) bool {
@@ -251,6 +272,7 @@ func inspectRetroactiveDraftStateTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	sessionID, speakerLabel, selfSpeakerID, selfDisplayName string,
+	th MatchThresholds,
 ) (retroactiveDraftState, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, status, source, payload_json, reason
@@ -267,6 +289,7 @@ func inspectRetroactiveDraftStateTx(
 		rejectedSpeakerIDs: make(map[string]bool),
 		rejectedNames:      make(map[string]bool),
 	}
+	hasHighConfVoiceprint := false
 	for rows.Next() {
 		var id, status, source, payloadJSON, reason string
 		if err := rows.Scan(&id, &status, &source, &payloadJSON, &reason); err != nil {
@@ -304,15 +327,15 @@ func inspectRetroactiveDraftStateTx(
 		case "voiceprint", "hybrid":
 			st.hasVoiceprintPending = true
 			st.voiceprintDraftIDs = append(st.voiceprintDraftIDs, id)
-			if p.Confidence > st.voiceprintMaxConfidence {
-				st.voiceprintMaxConfidence = p.Confidence
-			}
-			if p.Conflict {
-				st.voiceprintHasConflict = true
+			if isPendingVoiceprintDraftHighConfidence(p, th) {
+				hasHighConfVoiceprint = true
 			}
 		default:
 			st.hasExternalPending = true
 		}
+	}
+	if st.hasVoiceprintPending && !hasHighConfVoiceprint {
+		st.voiceprintNeedsUpgrade = true
 	}
 	return st, rows.Err()
 }

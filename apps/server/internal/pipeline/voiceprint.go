@@ -80,9 +80,14 @@ func (w *Worker) runPreSummarizeVoiceprintMatch(
 		displayNames: make(map[string]string),
 	}
 
+	dismissedLabels := make(map[string]bool)
 	if existingSpeakers, err := loadSessionSpeakerState(ctx, w.store.Reader(), sess.ID); err == nil {
 		for lbl, st := range existingSpeakers {
-			if st.displayName != "" && st.resolutionSource != "dismissed" {
+			if st.resolutionSource == "dismissed" {
+				dismissedLabels[lbl] = true
+				continue
+			}
+			if st.displayName != "" {
 				out.displayNames[lbl] = st.displayName
 			}
 			if st.isSelf && lbl != stats.SelfSpeakerLabel {
@@ -133,7 +138,7 @@ func (w *Worker) runPreSummarizeVoiceprintMatch(
 	seenLabel := make(map[string]bool)
 	for _, seg := range segments {
 		lbl := strings.TrimSpace(seg.SpeakerLabel)
-		if lbl == "" || lbl == stats.SelfSpeakerLabel || seenLabel[lbl] {
+		if lbl == "" || lbl == stats.SelfSpeakerLabel || seenLabel[lbl] || dismissedLabels[lbl] {
 			continue
 		}
 		seenLabel[lbl] = true
@@ -144,6 +149,15 @@ func (w *Worker) runPreSummarizeVoiceprintMatch(
 	}
 	if len(targetLabels) == 0 {
 		return out
+	}
+
+	selfSpeakerID, selfDisplayName := loadSelfSpeakerInfo(preCtx, w.store.Reader())
+	draftCtx, draftErr := loadRenameDraftContext(preCtx, w.store.Reader(), sess.ID, selfSpeakerID, selfDisplayName)
+	if draftErr != nil {
+		w.logger.Warn("load rename draft context for pre-summarize voiceprint failed",
+			"session_id", sess.ID,
+			"err", draftErr,
+		)
 	}
 
 	isDual := hasPrimaryDualTrackAsset(assets)
@@ -226,8 +240,14 @@ func (w *Worker) runPreSummarizeVoiceprintMatch(
 		if len(effGallery) == 0 {
 			continue
 		}
+		if dismissedLabels[r.SpeakerLabel] {
+			continue
+		}
 		decision := voiceprint.EvaluateMatch(r.Vector, sess.SourceType, r.SpeechMs, effGallery, nil, th)
 		if !decision.HighConfidence || decision.Best == nil {
+			continue
+		}
+		if draftErr == nil && draftCtx.isRejectedCandidate(r.SpeakerLabel, *decision.Best) {
 			continue
 		}
 		name := strings.TrimSpace(decision.Best.DisplayName)
@@ -1447,6 +1467,7 @@ func upsertVoiceprintRenameDraftTx(
 		DisplayName:    decision.Best.DisplayName,
 		SpeakerID:      decision.Best.SpeakerID,
 		Confidence:     decision.Best.Score,
+		Margin:         decision.Margin,
 		SpeechMs:       speechMs,
 		Attribution:    decision.Attribution,
 		Conflict:       decision.Conflict,

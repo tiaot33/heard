@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -1016,5 +1017,98 @@ func TestHTTPUploadRF64Valid201AndCorrupt422ZeroRows(t *testing.T) {
 	code, respBody = upload("valid-rf64.wav", validRF64, validMeta)
 	if code != http.StatusCreated {
 		t.Fatalf("valid RF64 upload status = %d body=%s, want 201", code, respBody)
+	}
+}
+
+func TestBuildPipelineWorkerCognitiveRerunWithoutASR(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"choices": [{
+				"message": {
+					"content": "{\"kind\":\"meeting\",\"title_suggestion\":\"无ASR重跑摘要\",\"summary\":\"成功重跑了历史会话摘要。\",\"key_conclusions\":[\"结论1\"],\"tags\":[\"复盘\"],\"speaker_hints\":[]}"
+				}
+			}]
+		}`))
+	}))
+	defer llmSrv.Close()
+
+	cfg, err := config.Load(nil, func(k string) string {
+		switch k {
+		case "HEARD_AUTH_TOKEN":
+			return "tok"
+		case "HEARD_DATA_DIR":
+			return dataDir
+		case "HEARD_ASR_PROVIDER":
+			return "disabled"
+		case "HEARD_VAD_MODE":
+			return "disabled"
+		case "HEARD_VOICEPRINT_MODE":
+			return "disabled"
+		case "HEARD_LLM_BASE_URL":
+			return llmSrv.URL + "/v1"
+		case "HEARD_LLM_API_KEY":
+			return "sk-test"
+		case "HEARD_LLM_MODEL":
+			return "gpt-4o-mini"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	w, err := buildPipelineWorker(cfg, store, nil, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("buildPipelineWorker without ASR: %v", err)
+	}
+	if w == nil {
+		t.Fatal("expected non-nil cognitive rerun worker when ASR/VAD/voiceprint are disabled but LLM is configured")
+	}
+
+	ts := "2026-12-15T10:00:00Z"
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES ('s-no-asr', '历史会议', 'meeting', 'offline_bean', ?, ?, 60000, 'done', ?, ?)
+		`, ts, ts, ts, ts); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, created_at)
+			VALUES ('a-no-asr', 's-no-asr', 'primary', 'offline_bean', 'mono_mixed', 'sha-no-asr', 1024, 'archive/no-asr.ogg', '{}', ?, ?, 60000, ?)
+		`, ts, ts, ts); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+			VALUES ('s-no-asr', 'a-no-asr', 0, 'spk_0', 'mixed', 0, 5000, '回顾本季度交付指标与风险。', 1.0, ?)
+		`, ts)
+		return err
+	}); err != nil {
+		t.Fatalf("seed done session: %v", err)
+	}
+
+	if _, err := store.EnqueueSessionStageRerun(ctx, "s-no-asr", "summarize", time.Now().UTC()); err != nil {
+		t.Fatalf("EnqueueSessionStageRerun summarize: %v", err)
+	}
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext rerun_summarize without ASR = (%v, %v)", ok, err)
+	}
+	sess, err := store.GetSession(ctx, "s-no-asr")
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if sess.Summary != "成功重跑了历史会话摘要。" {
+		t.Fatalf("expected updated summary from cognitive-only worker, got %q", sess.Summary)
 	}
 }

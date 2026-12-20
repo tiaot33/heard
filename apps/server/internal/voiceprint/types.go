@@ -58,6 +58,7 @@ type RenameSpeakerDraftPayload struct {
 	DisplayName    string           `json:"display_name"`
 	SpeakerID      string           `json:"speaker_id,omitempty"`
 	Confidence     float64          `json:"confidence,omitzero"`
+	Margin         float64          `json:"margin,omitzero"`
 	SpeechMs       int64            `json:"speech_ms,omitzero"`
 	Attribution    string           `json:"attribution,omitempty"`
 	Conflict       bool             `json:"conflict,omitzero"`

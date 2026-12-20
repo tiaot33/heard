@@ -1418,3 +1418,129 @@ func TestZeroResultVoiceprintBackfillTerminates(t *testing.T) {
 		t.Fatalf("PendingBackfillSessions after zero-result backfill = %d, want 0 (infinite backfill loop!)", statsAfter.PendingBackfillSessions)
 	}
 }
+
+func TestPreSummarizeVoiceprintRespectsDismissedAndRejectedSpeakerID(t *testing.T) {
+	ffmpegBin, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+
+	t0 := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	nowStr := t0.Format(time.RFC3339)
+	aliceVec := []float32{1, 0, 0, 0}
+	aliceBlob := voiceprint.EncodeVectorBlob(aliceVec)
+
+	for _, tc := range []struct {
+		name string
+		seed func(ctx context.Context, tx *sql.Tx) error
+	}{
+		{
+			name: "dismissed",
+			seed: func(ctx context.Context, tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, `
+					INSERT INTO session_speakers (session_id, speaker_label, speaker_id, display_name, talk_duration_ms, turn_count, talk_ratio, resolution_source, confidence, confirmed_at, updated_at)
+					VALUES ('s-target', 'spk_0', NULL, '', 6000, 1, 1.0, 'dismissed', 0, '', ?)
+				`, nowStr)
+				return err
+			},
+		},
+		{
+			name: "rejected-speaker-id",
+			seed: func(ctx context.Context, tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, `
+					INSERT INTO edit_drafts (id, session_id, edit_type, payload_json, diff_preview, reason, status, source, base_snapshot, created_at, reviewed_at)
+					VALUES ('d-rej', 's-target', 'rename_speaker', '{"speaker_label":"spk_0","display_name":"OldAlice","speaker_id":"spk-alice"}', 'spk_0 -> OldAlice', 'vp', 'rejected', 'voiceprint', '{"display_name":""}', ?, ?)
+				`, nowStr, nowStr)
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			tmpDir := t.TempDir()
+			store, err := db.Open(ctx, filepath.Join(tmpDir, "prematch-human.db"))
+			if err != nil {
+				t.Fatalf("db.Open: %v", err)
+			}
+			defer store.Close()
+
+			relPath := "archive/2026/12/prematch-human.wav"
+			writeSyntheticWAV(t, ffmpegBin, filepath.Join(tmpDir, relPath), false, "8")
+
+			if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO speakers (id, display_name, is_self, created_at, updated_at)
+					VALUES ('spk-alice', 'Alice', 1, ?, ?)
+				`, nowStr, nowStr); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+					VALUES
+						('s-gal', 'gallery', 'offline_bean', ?, ?, 8000, 'done', ?, ?),
+						('s-target', 'target', 'offline_bean', ?, ?, 8000, 'done', ?, ?)
+				`, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, created_at)
+					VALUES ('a-target', 's-target', 'primary', 'offline_bean', 'mono_mixed', 'sha-target', 1024, ?, '{}', ?, ?, 8000, ?)
+				`, relPath, nowStr, nowStr, nowStr); err != nil {
+					return err
+				}
+				if err := db.UpsertSpeakerEmbeddingTx(ctx, tx, db.SpeakerEmbedding{
+					ID: "e-gal-alice", SessionID: "s-gal", SpeakerID: "spk-alice", SpeakerLabel: "spk_0",
+					SourceType: "offline_bean", ModelID: "m1", Dim: 4, VectorBlob: aliceBlob,
+					SpeechMs: 8000, QualityScore: 0.95, Verified: true, CreatedAt: nowStr,
+				}, 0); err != nil {
+					return err
+				}
+				return tc.seed(ctx, tx)
+			}); err != nil {
+				t.Fatalf("seed %s: %v", tc.name, err)
+			}
+
+			ext := &stubVPExtractor{
+				modelID: "m1",
+				vectors: map[string][]float32{
+					"spk_0": aliceVec,
+				},
+			}
+			w, err := NewWorker(WorkerConfig{
+				Store:     store,
+				DataDir:   tmpDir,
+				FFmpegBin: ffmpegBin,
+				Voiceprint: VoiceprintConfig{
+					Enabled:              true,
+					ModelID:              "m1",
+					Extractor:            ext,
+					Thresholds:           voiceprint.DefaultMatchThresholds(),
+					MaxSamplesPerSpeaker: 20,
+					PreMatchTimeout:      5 * time.Second,
+					Timeout:              30 * time.Second,
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewWorker: %v", err)
+			}
+			sess, err := store.GetSession(ctx, "s-target")
+			if err != nil {
+				t.Fatalf("GetSession: %v", err)
+			}
+			assets, err := store.ListSessionAudioAssets(ctx, "s-target")
+			if err != nil {
+				t.Fatalf("ListSessionAudioAssets: %v", err)
+			}
+			segs := []db.TranscriptSegment{{
+				SessionID: "s-target", AssetID: "a-target", Seq: 0,
+				SpeakerLabel: "spk_0", Channel: "mixed", StartMs: 0, EndMs: 6000,
+				Text: "大家好，开始今天的同步会。",
+			}}
+
+			res := w.runPreSummarizeVoiceprintMatch(ctx, sess, assets, segs)
+			if len(res.displayNames) != 0 || res.hasSelf {
+				t.Fatalf("%s: pre-match bypassed human decision: displayNames=%v hasSelf=%v", tc.name, res.displayNames, res.hasSelf)
+			}
+		})
+	}
+}

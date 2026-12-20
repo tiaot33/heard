@@ -1356,3 +1356,105 @@ func TestRunRetroactiveMatchTxDismissedUpgradeSelfExcludeAndSpeakerIDRejection(t
 		t.Fatalf("expected low-confidence draft to be upgraded to high confidence (>=%.2f), got %+v", DefaultMatchThresholds().HighThreshold, p)
 	}
 }
+
+func TestRetroactiveMatchUpgradesLowMarginPendingDraft(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "retro-margin.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	nowStr := "2026-12-15T10:00:00Z"
+	aliceVec := EncodeVectorBlob([]float32{1, 0, 0, 0})
+
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO speakers (id, display_name, is_self, created_at, updated_at)
+			VALUES ('spk-alice', 'Alice', 0, ?, ?)
+		`, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES
+				('s-gal', 'gallery', 'offline_bean', ?, ?, 10000, 'done', ?, ?),
+				('s-low-margin', 'ambiguous', 'offline_bean', ?, ?, 10000, 'done', ?, ?),
+				('s-high-margin', 'decisive', 'offline_bean', ?, ?, 10000, 'done', ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO session_speakers (session_id, speaker_label, speaker_id, display_name, talk_duration_ms, turn_count, talk_ratio, resolution_source, confidence, confirmed_at, updated_at)
+			VALUES
+				('s-low-margin', 'spk_0', NULL, '', 8000, 1, 1.0, '', 0, '', ?),
+				('s-high-margin', 'spk_0', NULL, '', 8000, 1, 1.0, '', 0, '', ?)
+		`, nowStr, nowStr); err != nil {
+			return err
+		}
+		for _, e := range []db.SpeakerEmbedding{
+			{ID: "e-gal", SessionID: "s-gal", SpeakerID: "spk-alice", SpeakerLabel: "spk_0", SourceType: "offline_bean", ModelID: "m1", Dim: 4, VectorBlob: aliceVec, SpeechMs: 8000, QualityScore: 0.95, Verified: true, CreatedAt: nowStr},
+			{ID: "e-low-m", SessionID: "s-low-margin", SpeakerLabel: "spk_0", SourceType: "offline_bean", ModelID: "m1", Dim: 4, VectorBlob: aliceVec, SpeechMs: 8000, QualityScore: 0.95, Verified: false, CreatedAt: nowStr},
+			{ID: "e-high-m", SessionID: "s-high-margin", SpeakerLabel: "spk_0", SourceType: "offline_bean", ModelID: "m1", Dim: 4, VectorBlob: aliceVec, SpeechMs: 8000, QualityScore: 0.95, Verified: false, CreatedAt: nowStr},
+		} {
+			if err := db.UpsertSpeakerEmbeddingTx(ctx, tx, e, 0); err != nil {
+				return err
+			}
+		}
+
+		// s-low-margin has score 0.85 >= HighThreshold(0.72), but margin 0.85-0.84=0.01 < MinMargin(0.08).
+		// s-high-margin has score 0.90 and margin 0.90-0.60=0.30 >= MinMargin(0.08) -> must NOT be churned.
+		lowMarginPayload := `{"speaker_label":"spk_0","display_name":"Alice","speaker_id":"spk-alice","confidence":0.85,"speech_ms":8000,"candidates":[{"speaker_id":"spk-alice","display_name":"Alice","score":0.85},{"speaker_id":"spk-bob","display_name":"Bob","score":0.84}]}`
+		highMarginPayload := `{"speaker_label":"spk_0","display_name":"Alice","speaker_id":"spk-alice","confidence":0.90,"speech_ms":8000,"candidates":[{"speaker_id":"spk-alice","display_name":"Alice","score":0.90},{"speaker_id":"spk-bob","display_name":"Bob","score":0.60}]}`
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO edit_drafts (id, session_id, edit_type, payload_json, diff_preview, reason, status, source, base_snapshot, created_at)
+			VALUES
+				('d-low-margin', 's-low-margin', 'rename_speaker', ?, 'spk_0 -> Alice', 'low margin', 'pending_review', 'voiceprint', '{"display_name":""}', ?),
+				('d-high-margin', 's-high-margin', 'rename_speaker', ?, 'spk_0 -> Alice', 'high margin', 'pending_review', 'voiceprint', '{"display_name":""}', ?)
+		`, lowMarginPayload, nowStr, highMarginPayload, nowStr); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed low-margin retro test: %v", err)
+	}
+
+	var created int
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		created, err = RunRetroactiveMatchTx(ctx, tx, "m1", DefaultMatchThresholds(), nowStr)
+		return err
+	}); err != nil {
+		t.Fatalf("RunRetroactiveMatchTx: %v", err)
+	}
+	if created != 1 {
+		t.Fatalf("expected exactly 1 upgraded draft (s-low-margin), got created=%d", created)
+	}
+
+	var lowID, lowPayload string
+	if err := store.Reader().QueryRowContext(ctx, `
+		SELECT id, payload_json FROM edit_drafts WHERE session_id = 's-low-margin' AND status = 'pending_review'
+	`).Scan(&lowID, &lowPayload); err != nil {
+		t.Fatalf("query upgraded low-margin draft: %v", err)
+	}
+	if lowID == "d-low-margin" {
+		t.Fatalf("low-margin draft was not replaced")
+	}
+	var p RenameSpeakerDraftPayload
+	if err := json.Unmarshal([]byte(lowPayload), &p); err != nil {
+		t.Fatalf("unmarshal upgraded payload: %v", err)
+	}
+	if p.Confidence < 0.99 || p.Margin < DefaultMatchThresholds().MinMargin {
+		t.Fatalf("expected upgraded decisive payload, got %+v", p)
+	}
+
+	var highID string
+	if err := store.Reader().QueryRowContext(ctx, `
+		SELECT id FROM edit_drafts WHERE session_id = 's-high-margin' AND status = 'pending_review'
+	`).Scan(&highID); err != nil {
+		t.Fatalf("query high-margin draft: %v", err)
+	}
+	if highID != "d-high-margin" {
+		t.Fatalf("already high-confidence high-margin draft should not be churned, got id=%q", highID)
+	}
+}

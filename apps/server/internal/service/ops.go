@@ -825,6 +825,23 @@ func (s *Service) RerunSessionStage(ctx context.Context, sessionID, stage string
 	if stage == "" {
 		return JobItem{}, validationErrorf("stage is required (correct, summarize, or embed)")
 	}
+	if s.runtimeStatusFn != nil {
+		st := s.runtimeStatusFn()
+		switch stage {
+		case "correct":
+			if !st.CorrectionEnabled {
+				return JobItem{}, fmt.Errorf("transcript correction provider is not configured; cannot rerun correct: %w", ErrConflict)
+			}
+		case "summarize":
+			if !st.LLMConfigured {
+				return JobItem{}, fmt.Errorf("LLM provider is not configured; cannot rerun summarize: %w", ErrConflict)
+			}
+		case "embed":
+			if !st.EmbeddingConfigured {
+				return JobItem{}, fmt.Errorf("embedding provider is not configured; cannot rerun embed: %w", ErrConflict)
+			}
+		}
+	}
 	job, err := s.store.EnqueueSessionStageRerun(ctx, sessionID, stage, s.now())
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	json "encoding/json/v2"
@@ -2504,5 +2505,337 @@ func TestWorkerDoneSessionStageRerun(t *testing.T) {
 	// rerun_correct cascades summarize+embed, rerun_summarize adds 1 summarize, rerun_embed adds 1 embed.
 	if corrCalls != 2 || sumCalls != 3 || embedCalls != 3 {
 		t.Fatalf("expected rerun stage counts corr=2 sum=3 embed=3, got corr=%d sum=%d embed=%d", corrCalls, sumCalls, embedCalls)
+	}
+}
+
+func TestCorrectRerunPreservesPreviousCorrectionOnFailure(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	store, dataDir, ing := setupPipelineTestEnv(t, "mono_mixed", "", nil)
+
+	failNext := false
+	corrReplacement := "Tauri"
+	w, err := NewWorker(WorkerConfig{
+		Store:   store,
+		DataDir: dataDir,
+		ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
+			return []provider.ASRSegment{{
+				Speaker: "spk_0", StartMs: 0, EndMs: 5000,
+				Text: "我们今天讨论太瑞方案与后续项目交付。",
+			}}, nil
+		}},
+		Corrector: fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+			if failNext {
+				return provider.CorrectTranscriptResult{}, errors.New("temporary llm outage")
+			}
+			// Verify rerun prompt receives raw ASR text ("太瑞"), not already-corrected text.
+			if len(req.Window) == 0 || !strings.Contains(req.Window[0].Text, "太瑞") {
+				return provider.CorrectTranscriptResult{}, fmt.Errorf("expected raw text containing 太瑞, got %+v", req.Window)
+			}
+			return provider.CorrectTranscriptResult{
+				Edits: []provider.CorrectionEdit{{Seq: req.Window[0].Seq, From: "太瑞", To: corrReplacement}},
+			}, nil
+		}},
+		LLM: fakeLLM{fn: func(_ context.Context, _ provider.SummarizeRequest) (provider.SummarizeResult, error) {
+			return provider.SummarizeResult{TitleSuggestion: "技术评审", Summary: "讨论方案。"}, nil
+		}},
+		Embedding: fakeEmbedding{fn: func(_ context.Context, texts []string) (provider.EmbeddingResult, error) {
+			vecs := make([][]float32, len(texts))
+			for i := range texts {
+				vecs[i] = []float32{1, 0, 0, 0}
+			}
+			return provider.EmbeddingResult{Model: "text-embedding-3-small", Vectors: vecs}, nil
+		}},
+		BaseBackoff: time.Millisecond,
+		MaxBackoff:  time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("initial ProcessNext = (%v, %v)", ok, err)
+	}
+	segsBefore, _ := store.ListTranscriptSegments(ctx, ing.SessionID)
+	if len(segsBefore) != 1 || segsBefore[0].CorrectedText != "我们今天讨论Tauri方案与后续项目交付。" {
+		t.Fatalf("unexpected initial corrected text: %+v", segsBefore)
+	}
+
+	// Enqueue rerun_correct and force corrector to fail: previous corrected_text MUST stay intact and job MUST NOT become done!
+	failNext = true
+	now := time.Now().UTC()
+	rerunJob, err := store.EnqueueSessionStageRerun(ctx, ing.SessionID, "correct", now)
+	if err != nil {
+		t.Fatalf("EnqueueSessionStageRerun: %v", err)
+	}
+	if ok, err := w.ProcessNext(ctx); !ok || err == nil {
+		t.Fatalf("ProcessNext failing rerun_correct = (%v, %v), want (true, non-nil err)", ok, err)
+	}
+
+	var jobStatus string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT status FROM jobs WHERE id = ?`, rerunJob.ID).Scan(&jobStatus); err != nil {
+		t.Fatalf("query rerun job status: %v", err)
+	}
+	if jobStatus == "done" {
+		t.Fatalf("failing rerun_correct must NOT be marked done")
+	}
+	segsAfterFail, _ := store.ListTranscriptSegments(ctx, ing.SessionID)
+	if len(segsAfterFail) != 1 || segsAfterFail[0].CorrectedText != "我们今天讨论Tauri方案与后续项目交付。" {
+		t.Fatalf("failing rerun_correct destroyed previous corrected_text: got %q", segsAfterFail[0].CorrectedText)
+	}
+
+	// Let retry succeed with a new correction; atomic replace should update corrected_text and mark done.
+	failNext = false
+	corrReplacement = "Tauri2"
+	time.Sleep(5 * time.Millisecond)
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext retry rerun_correct = (%v, %v)", ok, err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT status FROM jobs WHERE id = ?`, rerunJob.ID).Scan(&jobStatus); err != nil {
+		t.Fatalf("query rerun job status after retry: %v", err)
+	}
+	if jobStatus != "done" {
+		t.Fatalf("retried rerun_correct status = %q, want done", jobStatus)
+	}
+	segsAfterSuccess, _ := store.ListTranscriptSegments(ctx, ing.SessionID)
+	if len(segsAfterSuccess) != 1 || segsAfterSuccess[0].CorrectedText != "我们今天讨论Tauri2方案与后续项目交付。" {
+		t.Fatalf("successful rerun_correct did not atomically replace corrected_text: got %q", segsAfterSuccess[0].CorrectedText)
+	}
+}
+
+func TestRerunEmbedConcurrentSpeakerRenamePreserved(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	store, dataDir, ing := setupPipelineTestEnv(t, "mono_mixed", "", nil)
+
+	var embedCalls int
+	var embedTexts [][]string
+	renameOnCall := 0
+
+	w, err := NewWorker(WorkerConfig{
+		Store:   store,
+		DataDir: dataDir,
+		ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
+			return []provider.ASRSegment{{
+				Speaker: "spk_0", StartMs: 0, EndMs: 5000, Text: "确认下季度上线计划。",
+			}}, nil
+		}},
+		Embedding: fakeEmbedding{fn: func(cbCtx context.Context, texts []string) (provider.EmbeddingResult, error) {
+			embedCalls++
+			embedTexts = append(embedTexts, append([]string(nil), texts...))
+			if renameOnCall > 0 && embedCalls == renameOnCall {
+				// Simulate concurrent human rename Alice -> Bob while embedding is in flight.
+				if err := store.WriteTx(cbCtx, func(tx *sql.Tx) error {
+					if _, err := tx.ExecContext(cbCtx, `
+						UPDATE session_speakers
+						SET display_name = 'Bob', resolution_source = 'manual', confirmed_at = '2026-12-15T11:00:00Z'
+						WHERE session_id = ? AND speaker_label = 'spk_0'
+					`, ing.SessionID); err != nil {
+						return err
+					}
+					return db.RefreshSessionSemanticChunkSpeakerNameTx(cbCtx, tx, ing.SessionID, "spk_0", "Alice", "Bob")
+				}); err != nil {
+					return provider.EmbeddingResult{}, err
+				}
+			}
+			vecs := make([][]float32, len(texts))
+			for i := range texts {
+				vecs[i] = []float32{0.5, 0.5, 0, 0}
+			}
+			return provider.EmbeddingResult{Model: "text-embedding-3-small", Vectors: vecs}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	// Complete initial pipeline and bind spk_0 to Alice.
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("initial ProcessNext = (%v, %v)", ok, err)
+	}
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE session_speakers
+			SET display_name = 'Alice', resolution_source = 'manual', confirmed_at = '2026-12-15T10:10:00Z'
+			WHERE session_id = ? AND speaker_label = 'spk_0'
+		`, ing.SessionID); err != nil {
+			return err
+		}
+		return db.RefreshSessionSemanticChunkSpeakerNameTx(ctx, tx, ing.SessionID, "spk_0", "spk_0", "Alice")
+	}); err != nil {
+		t.Fatalf("seed Alice: %v", err)
+	}
+
+	// Trigger rerun_embed; rename Alice -> Bob happens mid-flight during embed call #2.
+	renameOnCall = 2
+	if _, err := store.EnqueueSessionStageRerun(ctx, ing.SessionID, "embed", time.Now().UTC()); err != nil {
+		t.Fatalf("EnqueueSessionStageRerun embed: %v", err)
+	}
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext rerun_embed = (%v, %v)", ok, err)
+	}
+	// Must have retried embedding with Bob after detecting stale speaker snapshot!
+	if embedCalls != 3 {
+		t.Fatalf("expected 3 total embed calls (1 initial + 1 stale Alice + 1 fresh Bob), got %d (%v)", embedCalls, embedTexts)
+	}
+	if !strings.Contains(embedTexts[2][0], "Bob:") {
+		t.Fatalf("retry embedding did not use Bob: %q", embedTexts[2][0])
+	}
+	var chunkText string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT text FROM semantic_chunks WHERE session_id = ? LIMIT 1`, ing.SessionID).Scan(&chunkText); err != nil {
+		t.Fatalf("query semantic_chunks: %v", err)
+	}
+	if !strings.Contains(chunkText, "Bob:") || strings.Contains(chunkText, "Alice:") {
+		t.Fatalf("concurrent human rename overwritten by stale rerun_embed: chunkText=%q", chunkText)
+	}
+}
+
+func TestEmbedRerunWithoutEmbeddingProviderPreservesVectors(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	store, dataDir, ing := setupPipelineTestEnv(t, "mono_mixed", "", nil)
+
+	// First complete with an embedding provider so semantic_chunks has a valid 16-byte vector.
+	wFull, err := NewWorker(WorkerConfig{
+		Store:   store,
+		DataDir: dataDir,
+		ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
+			return []provider.ASRSegment{{Speaker: "spk_0", StartMs: 0, EndMs: 5000, Text: "保留向量索引测试。"}}, nil
+		}},
+		Embedding: fakeEmbedding{fn: func(_ context.Context, texts []string) (provider.EmbeddingResult, error) {
+			vecs := make([][]float32, len(texts))
+			for i := range texts {
+				vecs[i] = []float32{1, 2, 3, 4}
+			}
+			return provider.EmbeddingResult{Model: "text-embedding-3-small", Vectors: vecs}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker full: %v", err)
+	}
+	if ok, err := wFull.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("initial ProcessNext = (%v, %v)", ok, err)
+	}
+
+	var bytesBefore int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT LENGTH(embedding_blob) FROM semantic_chunks WHERE session_id = ? LIMIT 1`, ing.SessionID).Scan(&bytesBefore); err != nil {
+		t.Fatalf("query embedding_blob before: %v", err)
+	}
+	if bytesBefore != 16 {
+		t.Fatalf("embedding_blob before = %d bytes, want 16", bytesBefore)
+	}
+
+	// Now create a worker WITHOUT an embedding provider and enqueue rerun_embed.
+	wNoEmb, err := NewWorker(WorkerConfig{
+		Store:   store,
+		DataDir: dataDir,
+		ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
+			return nil, errors.New("should not call ASR")
+		}},
+		LLM: fakeLLM{fn: func(_ context.Context, _ provider.SummarizeRequest) (provider.SummarizeResult, error) {
+			return provider.SummarizeResult{}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker without embedding: %v", err)
+	}
+
+	job, err := store.EnqueueSessionStageRerun(ctx, ing.SessionID, "embed", time.Now().UTC())
+	if err != nil {
+		t.Fatalf("EnqueueSessionStageRerun embed: %v", err)
+	}
+	// Worker without embedding provider must NOT claim rerun_embed.
+	if ok, err := wNoEmb.ProcessNext(ctx); err != nil || ok {
+		t.Fatalf("worker without embedding provider must not claim rerun_embed: ok=%v err=%v", ok, err)
+	}
+	// Defense in depth: direct runStageRerunEmbed must return PermanentError and preserve vectors.
+	if err := wNoEmb.runStageRerunEmbed(ctx, job); err == nil {
+		t.Fatalf("direct runStageRerunEmbed without embedding provider should fail")
+	} else if _, perm := errors.AsType[*PermanentError](err); !perm {
+		t.Fatalf("expected PermanentError from runStageRerunEmbed without embedding, got %T: %v", err, err)
+	}
+
+	var bytesAfter int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT LENGTH(embedding_blob) FROM semantic_chunks WHERE session_id = ? LIMIT 1`, ing.SessionID).Scan(&bytesAfter); err != nil {
+		t.Fatalf("query embedding_blob after: %v", err)
+	}
+	if bytesAfter != 16 {
+		t.Fatalf("embedding_blob wiped without embedding provider: before=%d after=%d", bytesBefore, bytesAfter)
+	}
+}
+
+func TestSummarizeRerunSuppressesRejectedDraftsAndDismissedSpeakers(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	store, dataDir, ing := setupPipelineTestEnv(t, "mono_mixed", "", nil)
+
+	w, err := NewWorker(WorkerConfig{
+		Store:   store,
+		DataDir: dataDir,
+		ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
+			return []provider.ASRSegment{
+				{Speaker: "spk_0", StartMs: 0, EndMs: 5000, Text: "大家好，我是Alice，今天评审方案。"},
+				{Speaker: "spk_1", StartMs: 5000, EndMs: 10000, Text: "好的，我来补充实现细节。"},
+			}, nil
+		}},
+		LLM: fakeLLM{fn: func(_ context.Context, _ provider.SummarizeRequest) (provider.SummarizeResult, error) {
+			return provider.SummarizeResult{
+				TitleSuggestion: "旧建议标题",
+				Summary:         "完成方案评审。",
+				SpeakerHints: []provider.SpeakerHint{
+					{SpeakerLabel: "spk_0", DisplayName: "Alice", Confidence: 0.9, Reason: "自称Alice"},
+					{SpeakerLabel: "spk_1", DisplayName: "Bob", Confidence: 0.9, Reason: "自称Bob"},
+				},
+			}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("initial ProcessNext = (%v, %v)", ok, err)
+	}
+
+	// Reject all initial pending drafts and mark spk_1 as dismissed.
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE edit_drafts SET status = 'rejected', reviewed_at = '2026-12-15T10:15:00Z'
+			WHERE session_id = ? AND status = 'pending_review'
+		`, ing.SessionID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			UPDATE session_speakers SET resolution_source = 'dismissed', display_name = ''
+			WHERE session_id = ? AND speaker_label = 'spk_1'
+		`, ing.SessionID)
+		return err
+	}); err != nil {
+		t.Fatalf("reject initial drafts: %v", err)
+	}
+
+	// Rerun summarize with identical LLM proposals -> zero pending drafts may be resurrected!
+	if _, err := store.EnqueueSessionStageRerun(ctx, ing.SessionID, "summarize", time.Now().UTC()); err != nil {
+		t.Fatalf("EnqueueSessionStageRerun summarize: %v", err)
+	}
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext rerun_summarize = (%v, %v)", ok, err)
+	}
+
+	var pendingCount int
+	if err := store.Reader().QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM edit_drafts WHERE session_id = ? AND status = 'pending_review'
+	`, ing.SessionID).Scan(&pendingCount); err != nil {
+		t.Fatalf("count pending drafts after rerun_summarize: %v", err)
+	}
+	if pendingCount != 0 {
+		t.Fatalf("rerun_summarize resurrected %d rejected/dismissed drafts, want 0", pendingCount)
 	}
 }

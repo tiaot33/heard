@@ -756,7 +756,7 @@ func RefreshSessionSemanticChunkSpeakerNameTx(
 	}
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, speaker_labels_json, text
+		SELECT id, start_ms, end_ms, speaker_labels_json, text
 		FROM semantic_chunks
 		WHERE session_id = ?
 	`, sessionID)
@@ -764,16 +764,19 @@ func RefreshSessionSemanticChunkSpeakerNameTx(
 		return fmt.Errorf("query semantic_chunks for speaker refresh (%s): %w", sessionID, err)
 	}
 	type chunkRow struct {
-		id     string
-		labels []string
-		text   string
+		id      string
+		startMs int64
+		endMs   int64
+		labels  []string
+		text    string
 	}
 	var chunks []chunkRow
 	for rows.Next() {
 		var (
 			id, labelsJSON, text string
+			startMs, endMs       int64
 		)
-		if err := rows.Scan(&id, &labelsJSON, &text); err != nil {
+		if err := rows.Scan(&id, &startMs, &endMs, &labelsJSON, &text); err != nil {
 			_ = rows.Close()
 			return fmt.Errorf("scan semantic_chunk for speaker refresh: %w", err)
 		}
@@ -784,7 +787,7 @@ func RefreshSessionSemanticChunkSpeakerNameTx(
 		if len(labels) > 0 && !slices.Contains(labels, speakerLabel) {
 			continue
 		}
-		chunks = append(chunks, chunkRow{id: id, labels: labels, text: text})
+		chunks = append(chunks, chunkRow{id: id, startMs: startMs, endMs: endMs, labels: labels, text: text})
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -794,22 +797,35 @@ func RefreshSessionSemanticChunkSpeakerNameTx(
 		return fmt.Errorf("close semantic_chunks for speaker refresh: %w", err)
 	}
 
-	// Load transcript segment effective texts for this session so multi-speaker chunks
-	// that already received a pre-matched voiceprint display name (differing from
-	// session_speakers.display_name) are still accurately refreshed by speaker_label.
+	// Load transcript segment effective texts and time ranges for this session so
+	// multi-speaker chunks with pre-matched voiceprint display names (including long
+	// >500-rune segments split across multiple chunks) are accurately refreshed.
+	type segEntry struct {
+		startMs int64
+		endMs   int64
+		text    string
+	}
 	targetSegTexts := make(map[string]bool)
 	otherSegTexts := make(map[string]bool)
+	var (
+		targetSegs []segEntry
+		otherSegs  []segEntry
+	)
 	segRows, err := tx.QueryContext(ctx, `
-		SELECT speaker_label, COALESCE(NULLIF(corrected_text, ''), text)
+		SELECT speaker_label, start_ms, end_ms, COALESCE(NULLIF(corrected_text, ''), text)
 		FROM transcript_segments
 		WHERE session_id = ?
+		ORDER BY seq ASC
 	`, sessionID)
 	if err != nil {
 		return fmt.Errorf("query transcript_segments for speaker refresh (%s): %w", sessionID, err)
 	}
 	for segRows.Next() {
-		var lbl, txt string
-		if err := segRows.Scan(&lbl, &txt); err != nil {
+		var (
+			lbl, txt       string
+			startMs, endMs int64
+		)
+		if err := segRows.Scan(&lbl, &startMs, &endMs, &txt); err != nil {
 			_ = segRows.Close()
 			return fmt.Errorf("scan transcript_segment for speaker refresh: %w", err)
 		}
@@ -819,8 +835,10 @@ func RefreshSessionSemanticChunkSpeakerNameTx(
 		}
 		if lbl == speakerLabel {
 			targetSegTexts[trimmed] = true
+			targetSegs = append(targetSegs, segEntry{startMs: startMs, endMs: endMs, text: trimmed})
 		} else {
 			otherSegTexts[trimmed] = true
+			otherSegs = append(otherSegs, segEntry{startMs: startMs, endMs: endMs, text: trimmed})
 		}
 	}
 	if err := segRows.Err(); err != nil {
@@ -850,6 +868,25 @@ func RefreshSessionSemanticChunkSpeakerNameTx(
 		return tsPrefix, sp, r, true
 	}
 
+	matchesSegmentSubstring := func(segs []segEntry, ch chunkRow, fragment string, requireOverlap bool) bool {
+		if fragment == "" {
+			return false
+		}
+		for _, seg := range segs {
+			if requireOverlap {
+				segEnd := max(seg.startMs, seg.endMs)
+				chEnd := max(ch.startMs, ch.endMs)
+				if segEnd < ch.startMs || seg.startMs > chEnd {
+					continue
+				}
+			}
+			if strings.Contains(seg.text, fragment) {
+				return true
+			}
+		}
+		return false
+	}
+
 	for _, ch := range chunks {
 		onlyTargetSpeaker := len(ch.labels) == 1 && ch.labels[0] == speakerLabel
 		lines := strings.Split(ch.text, "\n")
@@ -864,6 +901,17 @@ func RefreshSessionSemanticChunkSpeakerNameTx(
 				trimmedRest := strings.TrimSpace(rest)
 				if targetSegTexts[trimmedRest] && !otherSegTexts[trimmedRest] {
 					shouldReplace = true
+				} else if trimmedRest != "" {
+					inTargetOverlap := matchesSegmentSubstring(targetSegs, ch, trimmedRest, true)
+					inOtherOverlap := matchesSegmentSubstring(otherSegs, ch, trimmedRest, true)
+					if inTargetOverlap && !inOtherOverlap {
+						shouldReplace = true
+					} else if !inTargetOverlap && !inOtherOverlap {
+						if matchesSegmentSubstring(targetSegs, ch, trimmedRest, false) &&
+							!matchesSegmentSubstring(otherSegs, ch, trimmedRest, false) {
+							shouldReplace = true
+						}
+					}
 				}
 			}
 			if shouldReplace {

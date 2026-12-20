@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
 	"github.com/tiaot33/heard/apps/server/internal/voiceprint"
 )
@@ -575,5 +576,49 @@ func TestGetVoiceStatsOnlyCountsDoneSessions(t *testing.T) {
 	}
 	if out.SelfTalkDurationMs != 30000 || out.SelfTalkRatio < 0.49 || out.SelfTalkRatio > 0.51 {
 		t.Fatalf("GetVoiceStats talk ratio distorted by non-done sessions: my_ms=%d ratio=%.4f", out.SelfTalkDurationMs, out.SelfTalkRatio)
+	}
+}
+
+func TestRerunSessionStageRejectsUnconfiguredProvider(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "rerun-cap.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	svc, err := New(store, nil, WithRuntimeStatus(func() PipelineRuntimeStatus {
+		return PipelineRuntimeStatus{
+			LLMConfigured:       true,
+			CorrectionEnabled:   false,
+			EmbeddingConfigured: false,
+		}
+	}))
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	ts := "2026-12-15T10:00:00Z"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('s-cap', '已完成', 'meeting', 'offline_bean', ?, ?, 60000, 'done', ?, ?)
+	`, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, created_at)
+		VALUES ('a-cap', 's-cap', 'primary', 'offline_bean', 'mono_mixed', 'sha-cap', 1024, 'archive/cap.ogg', '{}', ?, ?, 60000, ?)
+	`, ts, ts, ts); err != nil {
+		t.Fatalf("seed asset: %v", err)
+	}
+
+	if _, err := svc.RerunSessionStage(ctx, "s-cap", "embed"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("RerunSessionStage(embed) without embedding provider = %v, want ErrConflict", err)
+	}
+	if _, err := svc.RerunSessionStage(ctx, "s-cap", "correct"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("RerunSessionStage(correct) without correction provider = %v, want ErrConflict", err)
+	}
+	if job, err := svc.RerunSessionStage(ctx, "s-cap", "summarize"); err != nil || job.JobType != "rerun_summarize" {
+		t.Fatalf("RerunSessionStage(summarize) with LLM configured = (%+v, %v)", job, err)
 	}
 }

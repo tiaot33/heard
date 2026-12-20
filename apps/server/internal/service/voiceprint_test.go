@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
+	"github.com/tiaot33/heard/apps/server/internal/pipeline"
 	"github.com/tiaot33/heard/apps/server/internal/voiceprint"
 )
 
@@ -781,5 +782,117 @@ func TestSpeakerRenameApprovalMergeRefreshChunksCleanupDraftsAndCustomSelf(t *te
 	_ = store.Reader().QueryRowContext(ctx, `SELECT text FROM semantic_chunks WHERE id = 'c-merge'`).Scan(&mergeChunkText)
 	if !strings.Contains(mergeChunkText, "张三:") {
 		t.Fatalf("MergeSpeakers did not synchronously refresh semantic_chunks.text: %q", mergeChunkText)
+	}
+}
+
+func TestRenameSpeakerRefreshesSplitLongPrematchedChunks(t *testing.T) {
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "split-prematch.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	svc, err := New(store, nil)
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	nowStr := "2026-12-15T10:00:00Z"
+	// Build a >500-rune segment for spk_0 so BuildSemanticChunksWithDisplayNames splits it across
+	// chunk 0 (only spk_0) and chunk 1 (tail of spk_0 + spk_1).
+	longText := strings.Repeat("这是项目复盘与架构演进的详细说明内容，", 35) + "尾部收束结论。"
+	otherText := "收到，我来跟进下半周的联调排期。"
+
+	segs := []db.TranscriptSegment{
+		{SessionID: "s-split", AssetID: "a-split", Seq: 0, SpeakerLabel: "spk_0", Channel: "mixed", StartMs: 0, EndMs: 60000, Text: longText, CreatedAt: nowStr},
+		{SessionID: "s-split", AssetID: "a-split", Seq: 1, SpeakerLabel: "spk_1", Channel: "mixed", StartMs: 60000, EndMs: 65000, Text: otherText, CreatedAt: nowStr},
+	}
+	chunks := pipeline.BuildSemanticChunksWithDisplayNames(
+		"s-split",
+		segs,
+		map[string]string{"spk_0": "Alice"},
+		pipeline.DefaultMinChunkRunes,
+		pipeline.DefaultMaxChunkRunes,
+		nowStr,
+	)
+	if len(chunks) < 2 {
+		t.Fatalf("expected long segment to split into >=2 chunks, got %d", len(chunks))
+	}
+
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES ('s-split', '长发言切块测试', 'offline_bean', ?, ?, 65000, 'done', ?, ?)
+		`, nowStr, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, created_at)
+			VALUES ('a-split', 's-split', 'primary', 'offline_bean', 'mono_mixed', 'sha-split', 1024, 'archive/a.ogg', '{}', ?, ?, 65000, ?)
+		`, nowStr, nowStr, nowStr); err != nil {
+			return err
+		}
+		for _, seg := range segs {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1.0, ?)
+			`, seg.SessionID, seg.AssetID, seg.Seq, seg.SpeakerLabel, seg.Channel, seg.StartMs, seg.EndMs, seg.Text, seg.CreatedAt); err != nil {
+				return err
+			}
+		}
+		// Pre-match wrote "Alice: " into semantic_chunks while session_speakers.display_name is still empty.
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO session_speakers (session_id, speaker_label, display_name, talk_duration_ms, turn_count, talk_ratio, updated_at)
+			VALUES
+				('s-split', 'spk_0', '', 60000, 1, 0.92, ?),
+				('s-split', 'spk_1', '', 5000, 1, 0.08, ?)
+		`, nowStr, nowStr); err != nil {
+			return err
+		}
+		for _, ch := range chunks {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, created_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			`, ch.ID, ch.SessionID, ch.ChunkIndex, ch.StartMs, ch.EndMs, ch.SpeakerLabelsJSON, ch.Text, ch.CreatedAt); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed split chunk test: %v", err)
+	}
+
+	if _, err := svc.RenameSessionSpeaker(ctx, "s-split", "spk_0", "Bob"); err != nil {
+		t.Fatalf("RenameSessionSpeaker spk_0 -> Bob: %v", err)
+	}
+
+	rows, err := store.Reader().QueryContext(ctx, `
+		SELECT chunk_index, text FROM semantic_chunks WHERE session_id = 's-split' ORDER BY chunk_index ASC
+	`)
+	if err != nil {
+		t.Fatalf("query chunks after rename: %v", err)
+	}
+	defer rows.Close()
+
+	var sawMixedTail bool
+	for rows.Next() {
+		var idx int
+		var txt string
+		if err := rows.Scan(&idx, &txt); err != nil {
+			t.Fatalf("scan chunk: %v", err)
+		}
+		if strings.Contains(txt, "Alice:") {
+			t.Fatalf("chunk %d retained stale pre-matched prefix Alice after rename to Bob: %q", idx, txt)
+		}
+		if strings.Contains(txt, "尾部收束结论") {
+			sawMixedTail = true
+			if !strings.Contains(txt, "Bob: ") || !strings.Contains(txt, "spk_1: "+otherText) {
+				t.Fatalf("mixed tail chunk %d unexpected text: %q", idx, txt)
+			}
+		}
+	}
+	if !sawMixedTail {
+		t.Fatal("expected to inspect mixed tail chunk containing 尾部收束结论")
 	}
 }

@@ -744,25 +744,76 @@ func buildPipelineWorkerWithDeps(
 		}
 	}
 
+	var err error
+	if emb == nil && cfg.EmbeddingEnabled() {
+		emb, err = buildEmbeddingProvider(cfg)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var (
+		llmClient *provider.OpenAICompatLLM
+		llm       provider.LLMProvider
+	)
+	if cfg.LLMEnabled() {
+		llmClient, err = provider.NewOpenAICompatLLM(provider.OpenAICompatLLMConfig{
+			BaseURL: cfg.LLMBaseURL,
+			APIKey:  cfg.LLMAPIKey,
+			Model:   cfg.LLMModel,
+		})
+		if err != nil {
+			return nil, err
+		}
+		llm = llmClient
+	}
+
+	var corrector provider.TranscriptCorrector
+	if cfg.CorrectionActive() {
+		corrBaseURL := cfg.EffectiveCorrectionBaseURL()
+		corrAPIKey := cfg.EffectiveCorrectionAPIKey()
+		corrModel := cfg.EffectiveCorrectionModel()
+		if llmClient != nil &&
+			corrBaseURL == strings.TrimSpace(cfg.LLMBaseURL) &&
+			corrAPIKey == strings.TrimSpace(cfg.LLMAPIKey) &&
+			corrModel == strings.TrimSpace(cfg.LLMModel) {
+			corrector = llmClient
+		} else {
+			corrector, err = provider.NewOpenAICompatLLM(provider.OpenAICompatLLMConfig{
+				BaseURL: corrBaseURL,
+				APIKey:  corrAPIKey,
+				Model:   corrModel,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("init transcript corrector: %w", err)
+			}
+		}
+	}
+	hasCognitive := emb != nil || llm != nil || corrector != nil
+
 	effASR := cfg.EffectiveASRProvider()
 	autoDiscoverLocalInfer := effASR == "" && localInferMonitor != nil
 
 	if effASR == "" && !autoDiscoverLocalInfer || effASR == "disabled" {
-		if !cfg.VADEnabled() && !vpCfg.Enabled {
+		if !cfg.VADEnabled() && !vpCfg.Enabled && !hasCognitive {
 			return nil, nil
 		}
 		return pipeline.NewWorker(pipeline.WorkerConfig{
-			Store:                   store,
-			DataDir:                 cfg.DataDir,
-			SliceOnly:               true,
-			FFmpegBin:               cfg.FFmpegBin,
-			VAD:                     vadCfg,
-			Voiceprint:              vpCfg,
-			ShortEpisodeMaxDuration: cfg.ShortEpisodeMaxDuration,
-			Workers:                 cfg.PipelineWorkers,
-			LeaseTTL:                cfg.PipelineLeaseTTL,
-			PollInterval:            cfg.PipelinePollInterval,
-			Logger:                  logger,
+			Store:                     store,
+			DataDir:                   cfg.DataDir,
+			SliceOnly:                 true,
+			Embedding:                 emb,
+			LLM:                       llm,
+			Corrector:                 corrector,
+			CorrectionMaxWindowTokens: cfg.CorrectionMaxWindowTokens,
+			FFmpegBin:                 cfg.FFmpegBin,
+			VAD:                       vadCfg,
+			Voiceprint:                vpCfg,
+			ShortEpisodeMaxDuration:   cfg.ShortEpisodeMaxDuration,
+			Workers:                   cfg.PipelineWorkers,
+			LeaseTTL:                  cfg.PipelineLeaseTTL,
+			PollInterval:              cfg.PipelinePollInterval,
+			Logger:                    logger,
 		})
 	}
 
@@ -771,7 +822,6 @@ func buildPipelineWorkerWithDeps(
 		asrReady           func() bool
 		sliceReady         func() bool
 		serializeDualTrack bool
-		err                error
 	)
 	switch {
 	case effASR == "local_infer" || autoDiscoverLocalInfer:
@@ -832,51 +882,6 @@ func buildPipelineWorkerWithDeps(
 	}
 	if err != nil {
 		return nil, err
-	}
-
-	if emb == nil && cfg.EmbeddingEnabled() {
-		emb, err = buildEmbeddingProvider(cfg)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	var (
-		llmClient *provider.OpenAICompatLLM
-		llm       provider.LLMProvider
-	)
-	if cfg.LLMEnabled() {
-		llmClient, err = provider.NewOpenAICompatLLM(provider.OpenAICompatLLMConfig{
-			BaseURL: cfg.LLMBaseURL,
-			APIKey:  cfg.LLMAPIKey,
-			Model:   cfg.LLMModel,
-		})
-		if err != nil {
-			return nil, err
-		}
-		llm = llmClient
-	}
-
-	var corrector provider.TranscriptCorrector
-	if cfg.CorrectionActive() {
-		corrBaseURL := cfg.EffectiveCorrectionBaseURL()
-		corrAPIKey := cfg.EffectiveCorrectionAPIKey()
-		corrModel := cfg.EffectiveCorrectionModel()
-		if llmClient != nil &&
-			corrBaseURL == strings.TrimSpace(cfg.LLMBaseURL) &&
-			corrAPIKey == strings.TrimSpace(cfg.LLMAPIKey) &&
-			corrModel == strings.TrimSpace(cfg.LLMModel) {
-			corrector = llmClient
-		} else {
-			corrector, err = provider.NewOpenAICompatLLM(provider.OpenAICompatLLMConfig{
-				BaseURL: corrBaseURL,
-				APIKey:  corrAPIKey,
-				Model:   corrModel,
-			})
-			if err != nil {
-				return nil, fmt.Errorf("init transcript corrector: %w", err)
-			}
-		}
 	}
 
 	return pipeline.NewWorker(pipeline.WorkerConfig{
