@@ -34,7 +34,90 @@ const (
 	maxTranscodeStderrBytes = 8 << 10
 )
 
-var errNeedsWAVTranscode = errors.New("needs wav transcode")
+var (
+	errNeedsWAVTranscode          = errors.New("needs wav transcode")
+	errNeedsArchiveIntegrityCheck = errors.New("needs archive integrity check outside write tx")
+)
+
+type archiveIntegritySnapshot struct {
+	expectedSHA256 string
+	expectedSize   int64
+	info           os.FileInfo
+	intact         bool
+}
+
+type archiveCheckRequest struct {
+	diskPath       string
+	expectedSHA256 string
+	expectedSize   int64
+}
+
+type archiveIntegrityCache struct {
+	entries map[string]archiveIntegritySnapshot
+	pending *archiveCheckRequest
+}
+
+func newArchiveIntegrityCache() *archiveIntegrityCache {
+	return &archiveIntegrityCache{
+		entries: make(map[string]archiveIntegritySnapshot),
+	}
+}
+
+// checkOutsideTx hashes diskPath OUTSIDE any SQLite WriteTx and caches the file's
+// inode/size/mtime along with its integrity verdict.
+func (c *archiveIntegrityCache) checkOutsideTx(diskPath, expectedSHA256 string, expectedSize int64) bool {
+	info, err := os.Stat(diskPath)
+	if err != nil || !info.Mode().IsRegular() {
+		delete(c.entries, diskPath)
+		return false
+	}
+	if expectedSize > 0 && info.Size() != expectedSize {
+		c.entries[diskPath] = archiveIntegritySnapshot{
+			expectedSHA256: expectedSHA256,
+			expectedSize:   expectedSize,
+			info:           info,
+			intact:         false,
+		}
+		return false
+	}
+	gotHash, err := hashFileSHA256(diskPath)
+	intact := err == nil && gotHash == expectedSHA256
+	c.entries[diskPath] = archiveIntegritySnapshot{
+		expectedSHA256: expectedSHA256,
+		expectedSize:   expectedSize,
+		info:           info,
+		intact:         intact,
+	}
+	return intact
+}
+
+// checkInsideTx verifies file integrity using ONLY os.Stat + cached verdict from outside WriteTx.
+// It NEVER hashes a file while holding SQLite's write lock; if a file on disk wasn't pre-hashed
+// (or changed concurrently), it records c.pending and returns errNeedsArchiveIntegrityCheck.
+func (c *archiveIntegrityCache) checkInsideTx(diskPath, expectedSHA256 string, expectedSize int64) (bool, error) {
+	info, err := os.Stat(diskPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return false, nil
+	}
+	if expectedSize > 0 && info.Size() != expectedSize {
+		return false, nil
+	}
+	if snap, ok := c.entries[diskPath]; ok &&
+		snap.expectedSHA256 == expectedSHA256 &&
+		snap.expectedSize == expectedSize &&
+		snap.info != nil &&
+		os.SameFile(snap.info, info) &&
+		snap.info.Size() == info.Size() &&
+		snap.info.ModTime().Equal(info.ModTime()) {
+		return snap.intact, nil
+	}
+	c.pending = &archiveCheckRequest{
+		diskPath:       diskPath,
+		expectedSHA256: expectedSHA256,
+		expectedSize:   expectedSize,
+	}
+	return false, errNeedsArchiveIntegrityCheck
+}
 
 var allowedExtensions = map[string]string{
 	".wav":  "wav",
@@ -460,26 +543,68 @@ func (w *limitedBytesWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (s *Service) hasIntactExisting(ctx context.Context, hash, pullSyncSource, pullSyncExternalID string) bool {
-	if pullSyncSource != "" && pullSyncExternalID != "" {
+func (s *Service) precheckExistingIntegrity(ctx context.Context, cache *archiveIntegrityCache, hash, extSource, extID, finalDiskPath, expectedArchiveSHA string, expectedArchiveSize int64, honorDeletedTombstone bool) bool {
+	hasIntact := false
+
+	checkStoragePath := func(storagePath, archiveSHA string, byteSize int64) bool {
+		diskPath, err := s.diskPathForStoragePath(storagePath)
+		if err != nil {
+			return false
+		}
+		return cache.checkOutsideTx(diskPath, archiveSHA, byteSize)
+	}
+
+	if extSource != "" && extID != "" {
 		var status, assetID, rawID string
 		err := s.store.Reader().QueryRowContext(ctx, `
 			SELECT status, asset_id, raw_recording_id
 			FROM pull_sync_items
 			WHERE source_name = ? AND external_id = ?
-		`, pullSyncSource, pullSyncExternalID).Scan(&status, &assetID, &rawID)
+		`, extSource, extID).Scan(&status, &assetID, &rawID)
 		if err == nil {
-			if status == db.PullSyncItemStatusDeleted {
+			if status == db.PullSyncItemStatusDeleted && honorDeletedTombstone {
 				return true
 			}
 			if rawID != "" {
-				if intact, checkErr := s.IsRawRecordingArchiveIntact(ctx, rawID); checkErr == nil && intact {
-					return true
+				var storagePath, archiveSHA string
+				var byteSize int64
+				if err := s.store.Reader().QueryRowContext(ctx, `
+					SELECT storage_path, COALESCE(NULLIF(archive_sha256, ''), sha256), byte_size
+					FROM raw_recordings WHERE id = ?
+				`, rawID).Scan(&storagePath, &archiveSHA, &byteSize); err == nil {
+					if checkStoragePath(storagePath, archiveSHA, byteSize) {
+						hasIntact = true
+					}
 				}
 			}
 			if assetID != "" {
-				if intact, checkErr := s.IsAssetArchiveIntact(ctx, assetID); checkErr == nil && intact {
-					return true
+				var storagePath, archiveSHA string
+				var byteSize int64
+				if err := s.store.Reader().QueryRowContext(ctx, `
+					SELECT storage_path, COALESCE(NULLIF(archive_sha256, ''), sha256), byte_size
+					FROM audio_assets WHERE id = ?
+				`, assetID).Scan(&storagePath, &archiveSHA, &byteSize); err == nil {
+					if checkStoragePath(storagePath, archiveSHA, byteSize) {
+						hasIntact = true
+					}
+				}
+			}
+		} else {
+			var storagePath, archiveSHA string
+			var byteSize int64
+			if err := s.store.Reader().QueryRowContext(ctx, `
+				SELECT storage_path, COALESCE(NULLIF(archive_sha256, ''), sha256), byte_size
+				FROM raw_recordings WHERE external_source = ? AND external_id = ?
+			`, extSource, extID).Scan(&storagePath, &archiveSHA, &byteSize); err == nil {
+				if checkStoragePath(storagePath, archiveSHA, byteSize) {
+					hasIntact = true
+				}
+			} else if err := s.store.Reader().QueryRowContext(ctx, `
+				SELECT storage_path, COALESCE(NULLIF(archive_sha256, ''), sha256), byte_size
+				FROM audio_assets WHERE external_source = ? AND external_id = ?
+			`, extSource, extID).Scan(&storagePath, &archiveSHA, &byteSize); err == nil {
+				if checkStoragePath(storagePath, archiveSHA, byteSize) {
+					hasIntact = true
 				}
 			}
 		}
@@ -495,22 +620,26 @@ func (s *Service) hasIntactExisting(ctx context.Context, hash, pullSyncSource, p
 		FROM raw_recordings
 		WHERE sha256 = ?
 	`, hash).Scan(&storagePath, &archiveSHA256, &expectedByteSize); err == nil {
-		if diskPath, pathErr := s.diskPathForStoragePath(storagePath); pathErr == nil {
-			return isArchiveFileIntact(diskPath, archiveSHA256, expectedByteSize)
+		if checkStoragePath(storagePath, archiveSHA256, expectedByteSize) {
+			hasIntact = true
 		}
-		return false
-	}
-
-	if err := s.store.Reader().QueryRowContext(ctx, `
+	} else if err := s.store.Reader().QueryRowContext(ctx, `
 		SELECT storage_path, COALESCE(NULLIF(archive_sha256, ''), sha256), byte_size
 		FROM audio_assets
 		WHERE sha256 = ?
 	`, hash).Scan(&storagePath, &archiveSHA256, &expectedByteSize); err == nil {
-		if diskPath, pathErr := s.diskPathForStoragePath(storagePath); pathErr == nil {
-			return isArchiveFileIntact(diskPath, archiveSHA256, expectedByteSize)
+		if checkStoragePath(storagePath, archiveSHA256, expectedByteSize) {
+			hasIntact = true
 		}
 	}
-	return false
+
+	if finalDiskPath != "" && expectedArchiveSHA != "" {
+		if _, statErr := os.Stat(finalDiskPath); statErr == nil {
+			cache.checkOutsideTx(finalDiskPath, expectedArchiveSHA, expectedArchiveSize)
+		}
+	}
+
+	return hasIntact
 }
 
 func (s *Service) IngestStaged(ctx context.Context, meta Meta, staged *StagedFile) (Result, error) {
@@ -525,17 +654,16 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 		return Result{}, validationErrorf("audio payload is required")
 	}
 	if staged.ByteSize <= 0 {
-		return Result{}, validationErrorf("audio payload must not be empty")
+		return Result{}, audioValidationErrorf("audio payload must not be empty")
 	}
 	if staged.SHA256 != meta.SHA256 {
 		return Result{}, validationErrorf("sha256 mismatch: audio content does not match meta.sha256")
 	}
 
-	ext, codec, err := resolveSafeExtension(staged.OriginalFilename, meta.Codec)
+	ext, declaredCodec, err := resolveSafeExtension(staged.OriginalFilename, meta.Codec)
 	if err != nil {
 		return Result{}, err
 	}
-	isWAV := codec == "wav" || isRIFFWaveFile(staged.TempPath)
 
 	startTime, err := parseStrictRFC3339(meta.StartedAt)
 	if err != nil {
@@ -543,18 +671,41 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 	}
 	startTime = startTime.UTC()
 
-	probedChannels := 0
-	if isWAV || (meta.EndedAt == "" && (meta.DurationMs == nil || *meta.DurationMs == 0)) || meta.SampleRateHz == nil {
-		if probe, probeErr := ProbeAudioInLocation(ctx, staged.TempPath, s.location); probeErr == nil {
-			if probe.Channels > 0 {
-				probedChannels = probe.Channels
-			}
-			if meta.EndedAt == "" && (meta.DurationMs == nil || *meta.DurationMs == 0) && probe.DurationMs > 0 && probe.DurationMs <= maxDurationMs {
-				meta.DurationMs = new(probe.DurationMs)
-			}
-			if meta.SampleRateHz == nil && probe.SampleRateHz >= 8000 {
-				meta.SampleRateHz = new(probe.SampleRateHz)
-			}
+	// Always validate audio magic bytes, container headers, codec consistency, and channel legality
+	// BEFORE touching DB or archive (even when meta already supplies duration/sample_rate/codec).
+	needProbeMeta := (meta.EndedAt == "" && (meta.DurationMs == nil || *meta.DurationMs == 0)) || meta.SampleRateHz == nil
+	explicitCodec := meta.Codec
+	containerInfo, err := ValidateAudioContainer(ctx, staged.TempPath, explicitCodec, meta.ChannelLayout, s.location, needProbeMeta)
+	if err != nil {
+		return Result{}, err
+	}
+	codec := cmp.Or(containerInfo.Codec, declaredCodec)
+	if mappedExt, ok := codecToExtension[codec]; ok && meta.Codec == "" {
+		ext = mappedExt
+	}
+	isWAV := codec == "wav"
+	probedChannels := containerInfo.Channels
+	if meta.EndedAt == "" && (meta.DurationMs == nil || *meta.DurationMs == 0) && containerInfo.DurationMs > 0 && containerInfo.DurationMs <= maxDurationMs {
+		meta.DurationMs = new(containerInfo.DurationMs)
+	}
+	if meta.SampleRateHz == nil && containerInfo.SampleRateHz >= 8000 {
+		meta.SampleRateHz = new(containerInfo.SampleRateHz)
+	}
+
+	// Normalize hardware device_name and source_app across inbox/ and pullsync paths.
+	meta.DeviceName, meta.SourceApp = NormalizeDeviceAndSourceApp(meta.SourceType, meta.DeviceName, meta.SourceApp)
+
+	// Unify external_source + external_id across HTTP, inbox/, and pullsync.
+	isPullSync := strings.TrimSpace(opts.PullSyncSource) != "" && strings.TrimSpace(opts.PullSyncExternalID) != ""
+	extSource := cmp.Or(strings.TrimSpace(opts.PullSyncSource), strings.TrimSpace(meta.ExternalSource))
+	extID := cmp.Or(opts.PullSyncExternalID, meta.ExternalID)
+	trackExternal := extSource != "" && strings.TrimSpace(extID) != ""
+	if trackExternal {
+		if strings.TrimSpace(meta.ExternalSource) == "" {
+			meta.ExternalSource = extSource
+		}
+		if strings.TrimSpace(meta.ExternalID) == "" {
+			meta.ExternalID = extID
 		}
 	}
 
@@ -602,10 +753,6 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 	finalDiskPath := filepath.Join(s.archiveDir, yyyy, mm, archiveFilename)
 	storagePath := path.Join("archive", yyyy, mm, archiveFilename)
 
-	trackPullSync := strings.TrimSpace(opts.PullSyncSource) != "" && strings.TrimSpace(opts.PullSyncExternalID) != ""
-	pullSyncSource := strings.TrimSpace(opts.PullSyncSource)
-	pullSyncExternalID := opts.PullSyncExternalID
-
 	var (
 		archiveFile      = staged
 		transcodedStaged *StagedFile
@@ -632,29 +779,36 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 		return nil
 	}
 
-	if isWAV && !s.hasIntactExisting(ctx, meta.SHA256, pullSyncSource, pullSyncExternalID) {
+	integrityCache := newArchiveIntegrityCache()
+	hasIntact := s.precheckExistingIntegrity(ctx, integrityCache, meta.SHA256, extSource, extID, finalDiskPath, archiveFile.SHA256, archiveFile.ByteSize, isPullSync)
+	if isWAV && !hasIntact {
 		if err := ensureTranscoded(); err != nil {
 			return Result{}, err
+		}
+		// Precheck finalDiskPath with the transcoded archive hash if an orphan file exists.
+		if _, statErr := os.Stat(finalDiskPath); statErr == nil {
+			integrityCache.checkOutsideTx(finalDiskPath, archiveFile.SHA256, archiveFile.ByteSize)
 		}
 	}
 
 	var (
-		res           Result
-		placedNew     bool
-		cleanupPath   = storagePath
-		cleanupDisk   = finalDiskPath
+		res         Result
+		placedNew   bool
+		cleanupPath = storagePath
+		cleanupDisk = finalDiskPath
 	)
 
-	for range 2 {
+	for range 6 {
 		placedNew = false
 		cleanupPath = storagePath
 		cleanupDisk = finalDiskPath
+		integrityCache.pending = nil
 		needsTranscode := isWAV && !transcoded
 		err = s.store.WriteTx(ctx, func(tx *sql.Tx) error {
 			nowStr := s.now().UTC().Format(time.RFC3339)
 
-			if trackPullSync {
-				if existing, ok, healedPath, healedDisk, err := s.lookupAndHealExistingPullSyncItem(ctx, tx, pullSyncSource, pullSyncExternalID, archiveFile, needsTranscode, transcoded); err != nil {
+			if trackExternal {
+				if existing, ok, healedPath, healedDisk, err := s.lookupAndHealExistingExternalItem(ctx, tx, extSource, extID, archiveFile, needsTranscode, transcoded, isPullSync, integrityCache, nowStr); err != nil {
 					return err
 				} else if ok {
 					if healedPath != "" {
@@ -667,7 +821,7 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 				}
 			}
 
-			if existing, ok, healedPath, healedDisk, err := s.lookupAndHealExistingBySHA256(ctx, tx, meta.SHA256, archiveFile, needsTranscode, transcoded); err != nil {
+			if existing, ok, healedPath, healedDisk, err := s.lookupAndHealExistingBySHA256(ctx, tx, meta.SHA256, archiveFile, needsTranscode, transcoded, integrityCache, nowStr); err != nil {
 				return err
 			} else if ok {
 				if healedPath != "" {
@@ -675,8 +829,8 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 					cleanupPath = healedPath
 					cleanupDisk = healedDisk
 				}
-				if trackPullSync {
-					if err := upsertPullSyncItemTx(ctx, tx, pullSyncSource, pullSyncExternalID, existing.AssetID, existing.SessionID, existing.RawRecordingID, meta.SHA256, nowStr); err != nil {
+				if trackExternal {
+					if err := upsertPullSyncItemTx(ctx, tx, extSource, extID, existing.AssetID, existing.SessionID, existing.RawRecordingID, meta.SHA256, nowStr, !isPullSync); err != nil {
 						return err
 					}
 				}
@@ -717,8 +871,8 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 					return err
 				}
 
-				if trackPullSync {
-					if err := upsertPullSyncItemTx(ctx, tx, pullSyncSource, pullSyncExternalID, "", "", rawID, meta.SHA256, nowStr); err != nil {
+				if trackExternal {
+					if err := upsertPullSyncItemTx(ctx, tx, extSource, extID, "", "", rawID, meta.SHA256, nowStr, !isPullSync); err != nil {
 						return err
 					}
 				}
@@ -726,7 +880,7 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				moved, err := placeArchiveFile(archiveFile.TempPath, finalDiskPath, archiveFile.SHA256, archiveFile.ByteSize)
+				moved, err := placeArchiveFile(archiveFile.TempPath, finalDiskPath, archiveFile.SHA256, archiveFile.ByteSize, integrityCache)
 				if err != nil {
 					return err
 				}
@@ -812,8 +966,8 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 					return err
 				}
 
-				if trackPullSync {
-					if err := upsertPullSyncItemTx(ctx, tx, pullSyncSource, pullSyncExternalID, assetID, sessionID, "", meta.SHA256, nowStr); err != nil {
+				if trackExternal {
+					if err := upsertPullSyncItemTx(ctx, tx, extSource, extID, assetID, sessionID, "", meta.SHA256, nowStr, !isPullSync); err != nil {
 						return err
 					}
 				}
@@ -821,7 +975,7 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				moved, err := placeArchiveFile(archiveFile.TempPath, finalDiskPath, archiveFile.SHA256, archiveFile.ByteSize)
+				moved, err := placeArchiveFile(archiveFile.TempPath, finalDiskPath, archiveFile.SHA256, archiveFile.ByteSize, integrityCache)
 				if err != nil {
 					return err
 				}
@@ -913,8 +1067,8 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 				return err
 			}
 
-			if trackPullSync {
-				if err := upsertPullSyncItemTx(ctx, tx, pullSyncSource, pullSyncExternalID, assetID, target.ID, "", meta.SHA256, nowStr); err != nil {
+			if trackExternal {
+				if err := upsertPullSyncItemTx(ctx, tx, extSource, extID, assetID, target.ID, "", meta.SHA256, nowStr, !isPullSync); err != nil {
 					return err
 				}
 			}
@@ -922,7 +1076,7 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			moved, err := placeArchiveFile(archiveFile.TempPath, finalDiskPath, archiveFile.SHA256, archiveFile.ByteSize)
+			moved, err := placeArchiveFile(archiveFile.TempPath, finalDiskPath, archiveFile.SHA256, archiveFile.ByteSize, integrityCache)
 			if err != nil {
 				return err
 			}
@@ -940,9 +1094,18 @@ func (s *Service) IngestStagedWithOptions(ctx context.Context, meta Meta, staged
 			return nil
 		})
 
+		if errors.Is(err, errNeedsArchiveIntegrityCheck) && integrityCache.pending != nil {
+			req := integrityCache.pending
+			integrityCache.pending = nil
+			integrityCache.checkOutsideTx(req.diskPath, req.expectedSHA256, req.expectedSize)
+			continue
+		}
 		if errors.Is(err, errNeedsWAVTranscode) {
 			if trErr := ensureTranscoded(); trErr != nil {
 				return Result{}, trErr
+			}
+			if _, statErr := os.Stat(finalDiskPath); statErr == nil {
+				integrityCache.checkOutsideTx(finalDiskPath, archiveFile.SHA256, archiveFile.ByteSize)
 			}
 			continue
 		}
@@ -1131,37 +1294,73 @@ func insertSliceJob(ctx context.Context, tx *sql.Tx, rawRecordingID, nowStr stri
 	return jobID, nil
 }
 
-func upsertPullSyncItemTx(ctx context.Context, tx *sql.Tx, sourceName, externalID, assetID, sessionID, rawRecordingID, hash, createdAt string) error {
-	_, err := tx.ExecContext(ctx, `
-		INSERT INTO pull_sync_items (source_name, external_id, asset_id, session_id, raw_recording_id, sha256, status, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(source_name, external_id) DO UPDATE SET
-			asset_id = excluded.asset_id,
-			session_id = excluded.session_id,
-			raw_recording_id = excluded.raw_recording_id,
-			sha256 = excluded.sha256
-		WHERE pull_sync_items.status != ?
-		  AND (
-			(pull_sync_items.asset_id = '' AND pull_sync_items.raw_recording_id = '')
-			OR (
+func upsertPullSyncItemTx(ctx context.Context, tx *sql.Tx, sourceName, externalID, assetID, sessionID, rawRecordingID, hash, nowStr string, allowReviveDeleted bool) error {
+	var err error
+	if allowReviveDeleted {
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO pull_sync_items (source_name, external_id, asset_id, session_id, raw_recording_id, sha256, status, last_error, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+			ON CONFLICT(source_name, external_id) DO UPDATE SET
+				asset_id = excluded.asset_id,
+				session_id = excluded.session_id,
+				raw_recording_id = excluded.raw_recording_id,
+				sha256 = excluded.sha256,
+				status = ?,
+				last_error = '',
+				updated_at = excluded.updated_at
+			WHERE pull_sync_items.status IN (?, ?)
+			   OR (pull_sync_items.asset_id = '' AND pull_sync_items.raw_recording_id = '')
+			   OR (
 				(pull_sync_items.asset_id = '' OR NOT EXISTS (SELECT 1 FROM audio_assets WHERE id = pull_sync_items.asset_id))
 				AND (pull_sync_items.raw_recording_id = '' OR NOT EXISTS (SELECT 1 FROM raw_recordings WHERE id = pull_sync_items.raw_recording_id))
-			)
-		  )
-	`, sourceName, externalID, assetID, sessionID, rawRecordingID, hash, db.PullSyncItemStatusSynced, createdAt, db.PullSyncItemStatusDeleted)
+			   )
+		`, sourceName, externalID, assetID, sessionID, rawRecordingID, hash, db.PullSyncItemStatusSynced, nowStr, nowStr,
+			db.PullSyncItemStatusSynced, db.PullSyncItemStatusDeleted, db.PullSyncItemStatusFailed)
+	} else {
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO pull_sync_items (source_name, external_id, asset_id, session_id, raw_recording_id, sha256, status, last_error, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?)
+			ON CONFLICT(source_name, external_id) DO UPDATE SET
+				asset_id = excluded.asset_id,
+				session_id = excluded.session_id,
+				raw_recording_id = excluded.raw_recording_id,
+				sha256 = excluded.sha256,
+				status = ?,
+				last_error = '',
+				updated_at = excluded.updated_at
+			WHERE pull_sync_items.status != ?
+			  AND (
+				pull_sync_items.status = ?
+				OR (pull_sync_items.asset_id = '' AND pull_sync_items.raw_recording_id = '')
+				OR (
+					(pull_sync_items.asset_id = '' OR NOT EXISTS (SELECT 1 FROM audio_assets WHERE id = pull_sync_items.asset_id))
+					AND (pull_sync_items.raw_recording_id = '' OR NOT EXISTS (SELECT 1 FROM raw_recordings WHERE id = pull_sync_items.raw_recording_id))
+				)
+			  )
+		`, sourceName, externalID, assetID, sessionID, rawRecordingID, hash, db.PullSyncItemStatusSynced, nowStr, nowStr,
+			db.PullSyncItemStatusSynced, db.PullSyncItemStatusDeleted, db.PullSyncItemStatusFailed)
+	}
 	if err != nil {
 		return fmt.Errorf("upsert pull_sync_items for %q: %w", sourceName, err)
 	}
 	return nil
 }
 
-func (s *Service) lookupAndHealExistingPullSyncItem(ctx context.Context, tx *sql.Tx, sourceName, externalID string, archiveFile *StagedFile, needsTranscode, transcoded bool) (Result, bool, string, string, error) {
+func (s *Service) lookupAndHealExistingExternalItem(
+	ctx context.Context,
+	tx *sql.Tx,
+	sourceName, externalID string,
+	archiveFile *StagedFile,
+	needsTranscode, transcoded, honorDeletedTombstone bool,
+	integrityCache *archiveIntegrityCache,
+	nowStr string,
+) (Result, bool, string, string, error) {
 	var itemStatus string
 	if err := tx.QueryRowContext(ctx, `
 		SELECT status FROM pull_sync_items
 		WHERE source_name = ? AND external_id = ?
 	`, sourceName, externalID).Scan(&itemStatus); err == nil {
-		if itemStatus == db.PullSyncItemStatusDeleted {
+		if itemStatus == db.PullSyncItemStatusDeleted && honorDeletedTombstone {
 			return Result{
 				Deduplicated: true,
 				Status:       db.PullSyncItemStatusDeleted,
@@ -1174,18 +1373,21 @@ func (s *Service) lookupAndHealExistingPullSyncItem(ctx context.Context, tx *sql
 	var (
 		assetID, sessionID, role string
 		primaryAssetID           string
+		sessionStatus            string
 		storagePath              string
 		storedCodec              string
 		expectedArchiveSHA256    string
 		expectedByteSize         int64
+		assetSHA256              string
 	)
 	err := tx.QueryRowContext(ctx, `
-		SELECT a.id, a.session_id, a.role, COALESCE(s.primary_asset_id, ''), a.storage_path, a.codec, COALESCE(NULLIF(a.archive_sha256, ''), a.sha256), a.byte_size
+		SELECT a.id, a.session_id, a.role, COALESCE(s.primary_asset_id, ''), s.status, a.storage_path, a.codec,
+		       COALESCE(NULLIF(a.archive_sha256, ''), a.sha256), a.byte_size, a.sha256
 		FROM pull_sync_items p
 		JOIN audio_assets a ON a.id = p.asset_id
 		JOIN sessions s ON s.id = a.session_id
 		WHERE p.source_name = ? AND p.external_id = ?
-	`, sourceName, externalID).Scan(&assetID, &sessionID, &role, &primaryAssetID, &storagePath, &storedCodec, &expectedArchiveSHA256, &expectedByteSize)
+	`, sourceName, externalID).Scan(&assetID, &sessionID, &role, &primaryAssetID, &sessionStatus, &storagePath, &storedCodec, &expectedArchiveSHA256, &expectedByteSize, &assetSHA256)
 	if errors.Is(err, sql.ErrNoRows) {
 		var (
 			rawID         string
@@ -1194,37 +1396,88 @@ func (s *Service) lookupAndHealExistingPullSyncItem(ctx context.Context, tx *sql
 			rawArchiveSHA string
 			rawByteSize   int64
 			rawStatus     string
+			rawSHA256     string
 		)
 		rawErr := tx.QueryRowContext(ctx, `
-			SELECT r.id, r.storage_path, r.codec, COALESCE(NULLIF(r.archive_sha256, ''), r.sha256), r.byte_size, r.status
+			SELECT r.id, r.storage_path, r.codec, COALESCE(NULLIF(r.archive_sha256, ''), r.sha256), r.byte_size, r.status, r.sha256
 			FROM pull_sync_items p
 			JOIN raw_recordings r ON r.id = p.raw_recording_id
 			WHERE p.source_name = ? AND p.external_id = ?
-		`, sourceName, externalID).Scan(&rawID, &rawPath, &rawCodec, &rawArchiveSHA, &rawByteSize, &rawStatus)
+		`, sourceName, externalID).Scan(&rawID, &rawPath, &rawCodec, &rawArchiveSHA, &rawByteSize, &rawStatus, &rawSHA256)
 		if errors.Is(rawErr, sql.ErrNoRows) {
-			return Result{}, false, "", "", nil
-		}
-		if rawErr != nil {
+			// Fallback to direct external_source/external_id match on raw_recordings or audio_assets
+			// (e.g. legacy rows ingested before pull_sync_items unification).
+			rawDirectErr := tx.QueryRowContext(ctx, `
+				SELECT id, storage_path, codec, COALESCE(NULLIF(archive_sha256, ''), sha256), byte_size, status, sha256
+				FROM raw_recordings
+				WHERE external_source = ? AND external_id = ?
+				ORDER BY created_at ASC
+				LIMIT 1
+			`, sourceName, externalID).Scan(&rawID, &rawPath, &rawCodec, &rawArchiveSHA, &rawByteSize, &rawStatus, &rawSHA256)
+			if rawDirectErr == nil {
+				if err := upsertPullSyncItemTx(ctx, tx, sourceName, externalID, "", "", rawID, rawSHA256, nowStr, !honorDeletedTombstone); err != nil {
+					return Result{}, false, "", "", err
+				}
+				healedPath, healedDisk, err := s.healArchiveFileIfNeeded(ctx, tx, rawPath, rawCodec, rawArchiveSHA, rawByteSize, archiveFile, needsTranscode, transcoded, integrityCache)
+				if err != nil {
+					return Result{}, false, "", "", err
+				}
+				jobID, jobStatus, err := ensureSliceJobForRaw(ctx, tx, rawID, rawStatus, nowStr)
+				if err != nil {
+					return Result{}, false, healedPath, healedDisk, err
+				}
+				return Result{
+					JobID:          jobID,
+					RawRecordingID: rawID,
+					AssetID:        "",
+					Role:           roleRaw,
+					Deduplicated:   true,
+					Status:         jobStatus,
+				}, true, healedPath, healedDisk, nil
+			}
+			if !errors.Is(rawDirectErr, sql.ErrNoRows) {
+				return Result{}, false, "", "", fmt.Errorf("lookup raw recording by external id for %q: %w", sourceName, rawDirectErr)
+			}
+
+			assetDirectErr := tx.QueryRowContext(ctx, `
+				SELECT a.id, a.session_id, a.role, COALESCE(s.primary_asset_id, ''), s.status, a.storage_path, a.codec,
+				       COALESCE(NULLIF(a.archive_sha256, ''), a.sha256), a.byte_size, a.sha256
+				FROM audio_assets a
+				JOIN sessions s ON s.id = a.session_id
+				WHERE a.external_source = ? AND a.external_id = ?
+				ORDER BY a.created_at ASC
+				LIMIT 1
+			`, sourceName, externalID).Scan(&assetID, &sessionID, &role, &primaryAssetID, &sessionStatus, &storagePath, &storedCodec, &expectedArchiveSHA256, &expectedByteSize, &assetSHA256)
+			if errors.Is(assetDirectErr, sql.ErrNoRows) {
+				return Result{}, false, "", "", nil
+			}
+			if assetDirectErr != nil {
+				return Result{}, false, "", "", fmt.Errorf("lookup audio asset by external id for %q: %w", sourceName, assetDirectErr)
+			}
+			if err := upsertPullSyncItemTx(ctx, tx, sourceName, externalID, assetID, sessionID, "", assetSHA256, nowStr, !honorDeletedTombstone); err != nil {
+				return Result{}, false, "", "", err
+			}
+		} else if rawErr != nil {
 			return Result{}, false, "", "", fmt.Errorf("lookup existing pull sync raw recording for %q: %w", sourceName, rawErr)
+		} else {
+			healedPath, healedDisk, err := s.healArchiveFileIfNeeded(ctx, tx, rawPath, rawCodec, rawArchiveSHA, rawByteSize, archiveFile, needsTranscode, transcoded, integrityCache)
+			if err != nil {
+				return Result{}, false, "", "", err
+			}
+			jobID, jobStatus, err := ensureSliceJobForRaw(ctx, tx, rawID, rawStatus, nowStr)
+			if err != nil {
+				return Result{}, false, healedPath, healedDisk, err
+			}
+			return Result{
+				JobID:          jobID,
+				RawRecordingID: rawID,
+				AssetID:        "",
+				Role:           roleRaw,
+				Deduplicated:   true,
+				Status:         jobStatus,
+			}, true, healedPath, healedDisk, nil
 		}
-		healedPath, healedDisk, err := s.healArchiveFileIfNeeded(ctx, tx, rawPath, rawCodec, rawArchiveSHA, rawByteSize, archiveFile, needsTranscode, transcoded)
-		if err != nil {
-			return Result{}, false, "", "", err
-		}
-		jobID, jobStatus, err := lookupSliceJobForRaw(ctx, tx, rawID, rawStatus)
-		if err != nil {
-			return Result{}, false, healedPath, healedDisk, err
-		}
-		return Result{
-			JobID:          jobID,
-			RawRecordingID: rawID,
-			AssetID:        "",
-			Role:           roleRaw,
-			Deduplicated:   true,
-			Status:         jobStatus,
-		}, true, healedPath, healedDisk, nil
-	}
-	if err != nil {
+	} else if err != nil {
 		return Result{}, false, "", "", fmt.Errorf("lookup existing pull sync item for %q: %w", sourceName, err)
 	}
 
@@ -1236,12 +1489,12 @@ func (s *Service) lookupAndHealExistingPullSyncItem(ctx context.Context, tx *sql
 		return Result{}, false, "", "", fmt.Errorf("sync pull_sync_items session_id: %w", err)
 	}
 
-	healedPath, healedDisk, err := s.healArchiveFileIfNeeded(ctx, tx, storagePath, storedCodec, expectedArchiveSHA256, expectedByteSize, archiveFile, needsTranscode, transcoded)
+	healedPath, healedDisk, err := s.healArchiveFileIfNeeded(ctx, tx, storagePath, storedCodec, expectedArchiveSHA256, expectedByteSize, archiveFile, needsTranscode, transcoded, integrityCache)
 	if err != nil {
 		return Result{}, false, "", "", err
 	}
 
-	jobID, status, err := lookupJobForAsset(ctx, tx, sessionID, assetID, role, primaryAssetID)
+	jobID, status, err := ensureJobForAsset(ctx, tx, sessionID, assetID, primaryAssetID, sessionStatus, nowStr)
 	if err != nil {
 		return Result{}, false, healedPath, healedDisk, err
 	}
@@ -1255,12 +1508,24 @@ func (s *Service) lookupAndHealExistingPullSyncItem(ctx context.Context, tx *sql
 	}, true, healedPath, healedDisk, nil
 }
 
-func (s *Service) healArchiveFileIfNeeded(ctx context.Context, tx *sql.Tx, storagePath, storedCodec, expectedArchiveSHA256 string, expectedByteSize int64, archiveFile *StagedFile, needsTranscode, transcoded bool) (string, string, error) {
+func (s *Service) healArchiveFileIfNeeded(
+	ctx context.Context,
+	tx *sql.Tx,
+	storagePath, storedCodec, expectedArchiveSHA256 string,
+	expectedByteSize int64,
+	archiveFile *StagedFile,
+	needsTranscode, transcoded bool,
+	integrityCache *archiveIntegrityCache,
+) (string, string, error) {
 	oldDiskPath, err := s.diskPathForStoragePath(storagePath)
 	if err != nil {
 		return "", "", err
 	}
-	if isArchiveFileIntact(oldDiskPath, expectedArchiveSHA256, expectedByteSize) {
+	intact, err := integrityCache.checkInsideTx(oldDiskPath, expectedArchiveSHA256, expectedByteSize)
+	if err != nil {
+		return "", "", err
+	}
+	if intact {
 		return "", "", nil
 	}
 	if needsTranscode {
@@ -1322,7 +1587,7 @@ func (s *Service) healArchiveFileIfNeeded(ctx context.Context, tx *sql.Tx, stora
 	return targetStoragePath, targetDiskPath, nil
 }
 
-func lookupSliceJobForRaw(ctx context.Context, tx *sql.Tx, rawID, fallbackStatus string) (string, string, error) {
+func ensureSliceJobForRaw(ctx context.Context, tx *sql.Tx, rawID, fallbackStatus, nowStr string) (string, string, error) {
 	var jobID, status string
 	err := tx.QueryRowContext(ctx, `
 		SELECT id, status FROM jobs
@@ -1330,16 +1595,45 @@ func lookupSliceJobForRaw(ctx context.Context, tx *sql.Tx, rawID, fallbackStatus
 		ORDER BY created_at DESC
 		LIMIT 1
 	`, rawID).Scan(&jobID, &status)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", cmp.Or(fallbackStatus, "queued"), nil
+	if err == nil && jobID != "" {
+		return jobID, status, nil
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", "", fmt.Errorf("lookup slice job for raw recording %s: %w", rawID, err)
 	}
-	return jobID, status, nil
+	targetStatus := cmp.Or(strings.TrimSpace(fallbackStatus), "queued")
+	switch targetStatus {
+	case "queued", "processing", "done", "failed":
+	default:
+		targetStatus = "queued"
+	}
+	stage := "ingested"
+	if targetStatus == "done" {
+		stage = "done"
+	} else if targetStatus == "failed" {
+		stage = "failed"
+	}
+	newJobID := uuid.NewV7().String()
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO jobs (
+			id, session_id, asset_id, raw_recording_id, job_type, status, stage,
+			attempts, max_attempts, created_at, updated_at
+		) VALUES (?, NULL, NULL, ?, 'slice', ?, ?, 0, 3, ?, ?)
+	`, newJobID, rawID, targetStatus, stage, nowStr, nowStr); err != nil {
+		return "", "", fmt.Errorf("backfill slice job for raw recording %s: %w", rawID, err)
+	}
+	return newJobID, targetStatus, nil
 }
 
-func (s *Service) lookupAndHealExistingBySHA256(ctx context.Context, tx *sql.Tx, hash string, archiveFile *StagedFile, needsTranscode, transcoded bool) (Result, bool, string, string, error) {
+func (s *Service) lookupAndHealExistingBySHA256(
+	ctx context.Context,
+	tx *sql.Tx,
+	hash string,
+	archiveFile *StagedFile,
+	needsTranscode, transcoded bool,
+	integrityCache *archiveIntegrityCache,
+	nowStr string,
+) (Result, bool, string, string, error) {
 	var (
 		rawID         string
 		rawPath       string
@@ -1354,11 +1648,11 @@ func (s *Service) lookupAndHealExistingBySHA256(ctx context.Context, tx *sql.Tx,
 		WHERE sha256 = ?
 	`, hash).Scan(&rawID, &rawPath, &rawCodec, &rawArchiveSHA, &rawByteSize, &rawStatus)
 	if rawErr == nil {
-		healedPath, healedDisk, err := s.healArchiveFileIfNeeded(ctx, tx, rawPath, rawCodec, rawArchiveSHA, rawByteSize, archiveFile, needsTranscode, transcoded)
+		healedPath, healedDisk, err := s.healArchiveFileIfNeeded(ctx, tx, rawPath, rawCodec, rawArchiveSHA, rawByteSize, archiveFile, needsTranscode, transcoded, integrityCache)
 		if err != nil {
 			return Result{}, false, "", "", err
 		}
-		jobID, status, err := lookupSliceJobForRaw(ctx, tx, rawID, rawStatus)
+		jobID, status, err := ensureSliceJobForRaw(ctx, tx, rawID, rawStatus, nowStr)
 		if err != nil {
 			return Result{}, false, healedPath, healedDisk, err
 		}
@@ -1378,17 +1672,19 @@ func (s *Service) lookupAndHealExistingBySHA256(ctx context.Context, tx *sql.Tx,
 	var (
 		assetID, sessionID, role string
 		primaryAssetID           string
+		sessionStatus            string
 		storagePath              string
 		storedCodec              string
 		expectedArchiveSHA256    string
 		expectedByteSize         int64
 	)
 	err := tx.QueryRowContext(ctx, `
-		SELECT a.id, a.session_id, a.role, COALESCE(s.primary_asset_id, ''), a.storage_path, a.codec, COALESCE(NULLIF(a.archive_sha256, ''), a.sha256), a.byte_size
+		SELECT a.id, a.session_id, a.role, COALESCE(s.primary_asset_id, ''), s.status, a.storage_path, a.codec,
+		       COALESCE(NULLIF(a.archive_sha256, ''), a.sha256), a.byte_size
 		FROM audio_assets a
 		JOIN sessions s ON s.id = a.session_id
 		WHERE a.sha256 = ?
-	`, hash).Scan(&assetID, &sessionID, &role, &primaryAssetID, &storagePath, &storedCodec, &expectedArchiveSHA256, &expectedByteSize)
+	`, hash).Scan(&assetID, &sessionID, &role, &primaryAssetID, &sessionStatus, &storagePath, &storedCodec, &expectedArchiveSHA256, &expectedByteSize)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Result{}, false, "", "", nil
 	}
@@ -1396,12 +1692,12 @@ func (s *Service) lookupAndHealExistingBySHA256(ctx context.Context, tx *sql.Tx,
 		return Result{}, false, "", "", fmt.Errorf("lookup existing asset by sha256: %w", err)
 	}
 
-	healedPath, healedDisk, err := s.healArchiveFileIfNeeded(ctx, tx, storagePath, storedCodec, expectedArchiveSHA256, expectedByteSize, archiveFile, needsTranscode, transcoded)
+	healedPath, healedDisk, err := s.healArchiveFileIfNeeded(ctx, tx, storagePath, storedCodec, expectedArchiveSHA256, expectedByteSize, archiveFile, needsTranscode, transcoded, integrityCache)
 	if err != nil {
 		return Result{}, false, "", "", err
 	}
 
-	jobID, status, err := lookupJobForAsset(ctx, tx, sessionID, assetID, role, primaryAssetID)
+	jobID, status, err := ensureJobForAsset(ctx, tx, sessionID, assetID, primaryAssetID, sessionStatus, nowStr)
 	if err != nil {
 		return Result{}, false, healedPath, healedDisk, err
 	}
@@ -1426,7 +1722,12 @@ func (s *Service) lookupExistingReadOnly(ctx context.Context, hash string) (Resu
 			SELECT id, status FROM jobs WHERE raw_recording_id = ? AND job_type = 'slice' ORDER BY created_at DESC LIMIT 1
 		`, rawID).Scan(&jobID, &status)
 		if errors.Is(err, sql.ErrNoRows) {
-			status = cmp.Or(rawStatus, "queued")
+			nowStr := s.now().UTC().Format(time.RFC3339)
+			_ = s.store.WriteTx(ctx, func(tx *sql.Tx) error {
+				var ensureErr error
+				jobID, status, ensureErr = ensureSliceJobForRaw(ctx, tx, rawID, rawStatus, nowStr)
+				return ensureErr
+			})
 		} else if err != nil {
 			return Result{}, false, err
 		}
@@ -1436,7 +1737,7 @@ func (s *Service) lookupExistingReadOnly(ctx context.Context, hash string) (Resu
 			AssetID:        "",
 			Role:           roleRaw,
 			Deduplicated:   true,
-			Status:         status,
+			Status:         cmp.Or(status, rawStatus, "queued"),
 		}, true, nil
 	}
 	if !errors.Is(rawErr, sql.ErrNoRows) {
@@ -1446,13 +1747,14 @@ func (s *Service) lookupExistingReadOnly(ctx context.Context, hash string) (Resu
 	var (
 		assetID, sessionID, role string
 		primaryAssetID           string
+		sessionStatus            string
 	)
 	err := s.store.Reader().QueryRowContext(ctx, `
-		SELECT a.id, a.session_id, a.role, COALESCE(s.primary_asset_id, '')
+		SELECT a.id, a.session_id, a.role, COALESCE(s.primary_asset_id, ''), s.status
 		FROM audio_assets a
 		JOIN sessions s ON s.id = a.session_id
 		WHERE a.sha256 = ?
-	`, hash).Scan(&assetID, &sessionID, &role, &primaryAssetID)
+	`, hash).Scan(&assetID, &sessionID, &role, &primaryAssetID, &sessionStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Result{}, false, nil
 	}
@@ -1460,17 +1762,20 @@ func (s *Service) lookupExistingReadOnly(ctx context.Context, hash string) (Resu
 		return Result{}, false, err
 	}
 
-	preferredAssetID := assetID
-
 	var jobID, status string
 	err = s.store.Reader().QueryRowContext(ctx, `
 		SELECT id, status FROM jobs
-		WHERE (asset_id = ? OR asset_id = ?) AND job_type = 'transcribe'
-		ORDER BY CASE WHEN asset_id = ? THEN 0 ELSE 1 END, created_at DESC
+		WHERE session_id = ?
+		ORDER BY CASE WHEN asset_id = ? AND job_type = 'transcribe' THEN 0 WHEN asset_id = ? AND job_type = 'transcribe' THEN 1 WHEN job_type = 'transcribe' THEN 2 ELSE 3 END, created_at DESC
 		LIMIT 1
-	`, preferredAssetID, primaryAssetID, preferredAssetID).Scan(&jobID, &status)
+	`, sessionID, assetID, primaryAssetID).Scan(&jobID, &status)
 	if errors.Is(err, sql.ErrNoRows) {
-		status = "queued"
+		nowStr := s.now().UTC().Format(time.RFC3339)
+		_ = s.store.WriteTx(ctx, func(tx *sql.Tx) error {
+			var ensureErr error
+			jobID, status, ensureErr = ensureJobForAsset(ctx, tx, sessionID, assetID, primaryAssetID, sessionStatus, nowStr)
+			return ensureErr
+		})
 	} else if err != nil {
 		return Result{}, false, err
 	}
@@ -1480,42 +1785,44 @@ func (s *Service) lookupExistingReadOnly(ctx context.Context, hash string) (Resu
 		AssetID:      assetID,
 		Role:         role,
 		Deduplicated: true,
-		Status:       status,
+		Status:       cmp.Or(status, sessionStatus, "queued"),
 	}, true, nil
 }
 
-func lookupJobForAsset(ctx context.Context, tx *sql.Tx, sessionID, assetID, _ string, primaryAssetID string) (string, string, error) {
+func ensureJobForAsset(ctx context.Context, tx *sql.Tx, sessionID, assetID, primaryAssetID, sessionStatus, nowStr string) (string, string, error) {
 	var jobID, status string
 	err := tx.QueryRowContext(ctx, `
 		SELECT id, status FROM jobs
-		WHERE asset_id = ? AND job_type = 'transcribe'
-		ORDER BY created_at DESC
+		WHERE session_id = ?
+		ORDER BY CASE WHEN asset_id = ? AND job_type = 'transcribe' THEN 0 WHEN asset_id = ? AND job_type = 'transcribe' THEN 1 WHEN job_type = 'transcribe' THEN 2 ELSE 3 END, created_at DESC
 		LIMIT 1
-	`, assetID).Scan(&jobID, &status)
-	if err == nil {
+	`, sessionID, assetID, primaryAssetID).Scan(&jobID, &status)
+	if err == nil && jobID != "" {
 		return jobID, status, nil
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return "", "", fmt.Errorf("lookup job by asset id: %w", err)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", "", fmt.Errorf("lookup job for session %s: %w", sessionID, err)
 	}
-	return lookupSessionPrimaryJob(ctx, tx, sessionID, primaryAssetID)
-}
 
-func lookupSessionPrimaryJob(ctx context.Context, tx *sql.Tx, sessionID, primaryAssetID string) (string, string, error) {
-	var jobID, status string
-	err := tx.QueryRowContext(ctx, `
-		SELECT id, status FROM jobs
-		WHERE session_id = ? AND job_type = 'transcribe' AND (? = '' OR asset_id = ?)
-		ORDER BY created_at DESC
-		LIMIT 1
-	`, sessionID, primaryAssetID, primaryAssetID).Scan(&jobID, &status)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", "queued", nil
+	targetStatus := "queued"
+	stage := "ingested"
+	if sessionStatus == "done" {
+		targetStatus = "done"
+		stage = "done"
+	} else if sessionStatus == "failed" {
+		targetStatus = "failed"
+		stage = "failed"
 	}
-	if err != nil {
-		return "", "", fmt.Errorf("lookup session primary job: %w", err)
+	newJobID := uuid.NewV7().String()
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO jobs (
+			id, session_id, asset_id, raw_recording_id, job_type, status, stage,
+			attempts, max_attempts, created_at, updated_at
+		) VALUES (?, ?, ?, NULL, 'transcribe', ?, ?, 0, 3, ?, ?)
+	`, newJobID, sessionID, assetID, targetStatus, stage, nowStr, nowStr); err != nil {
+		return "", "", fmt.Errorf("backfill job for asset %s: %w", assetID, err)
 	}
-	return jobID, status, nil
+	return newJobID, targetStatus, nil
 }
 
 func (s *Service) diskPathForStoragePath(storagePath string) (string, error) {
@@ -1545,12 +1852,16 @@ func isArchiveFileIntact(diskPath, expectedSHA256 string, expectedSize int64) bo
 	return gotHash == expectedSHA256
 }
 
-func placeArchiveFile(src, dst, expectedSHA256 string, expectedSize int64) (bool, error) {
+func placeArchiveFile(src, dst, expectedSHA256 string, expectedSize int64, integrityCache *archiveIntegrityCache) (bool, error) {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return false, fmt.Errorf("create archive partition dir: %w", err)
 	}
 	if _, err := os.Stat(dst); err == nil {
-		if isArchiveFileIntact(dst, expectedSHA256, expectedSize) {
+		intact, checkErr := integrityCache.checkInsideTx(dst, expectedSHA256, expectedSize)
+		if checkErr != nil {
+			return false, checkErr
+		}
+		if intact {
 			_ = os.Remove(src)
 			return false, nil
 		}

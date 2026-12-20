@@ -25,6 +25,10 @@
           spellcheck="false"
           aria-label="Bearer Token"
         >
+        <label id="remember-token-wrap" class="remember-toggle">
+          <input id="remember-token-checkbox" type="checkbox">
+          <span>记住本机</span>
+        </label>
         <button id="connect-btn" class="btn btn-primary" type="submit">连接</button>
         <button id="disconnect-btn" class="btn btn-ghost hidden" type="button">断开</button>
       </form>
@@ -64,7 +68,7 @@
 
     <section id="empty-auth-state" class="card empty-auth">
       <h1>连接到 heard 服务端</h1>
-      <p>在顶部输入 <code>HEARD_AUTH_TOKEN</code> 建立会话。Token 仅保存在当前浏览器标签页的 <code>sessionStorage</code> 中，不会出现在 URL 中。</p>
+      <p>在顶部输入 <code>HEARD_AUTH_TOKEN</code> 建立会话。默认仅保存在当前标签页的 <code>sessionStorage</code> 中；勾选「记住本机」可将 Token 持久化到本机 <code>localStorage</code>，不会出现在 URL 中。</p>
     </section>
 
     <div id="workspace" class="hidden">
@@ -247,6 +251,7 @@
                     <button id="detail-undeduplicate-btn" class="btn btn-primary btn-sm" type="button">取消折叠</button>
                   </div>
                 </div>
+                <div id="detail-job-banner" class="job-status-banner hidden"></div>
                 <div id="detail-tags" class="tag-cloud"></div>
 
                 <div class="audio-box">
@@ -371,7 +376,10 @@
       <section id="panel-ops" class="panel hidden" data-panel="ops">
         <div class="ops-section">
           <div class="panel-header">
-            <h2>处理队列任务</h2>
+            <div class="toolbar">
+              <h2>处理队列任务</h2>
+              <span id="ops-live-badge" class="badge badge-ok hidden">自动刷新中</span>
+            </div>
             <div class="toolbar">
               <div class="segmented" role="group" aria-label="任务状态">
                 <button class="seg-btn active" data-job-status="" type="button">全部</button>
@@ -385,6 +393,39 @@
           </div>
           <div class="card table-card">
             <div id="jobs-list"></div>
+          </div>
+        </div>
+
+        <div class="ops-section">
+          <div class="panel-header">
+            <h2>原始连续录音 (raw_recordings)</h2>
+            <div class="toolbar">
+              <div class="segmented" role="group" aria-label="原始录音状态">
+                <button class="seg-btn active" data-raw-status="" type="button">全部</button>
+                <button class="seg-btn" data-raw-status="queued" type="button">排队中</button>
+                <button class="seg-btn" data-raw-status="processing" type="button">切段中</button>
+                <button class="seg-btn" data-raw-status="done" type="button">已完成</button>
+                <button class="seg-btn" data-raw-status="done_empty" type="button">无有效语音</button>
+                <button class="seg-btn" data-raw-status="failed" type="button">失败</button>
+              </div>
+              <button id="raw-recordings-refresh-btn" class="btn btn-ghost" type="button">刷新</button>
+            </div>
+          </div>
+          <div class="card table-card">
+            <div id="raw-recordings-list"></div>
+          </div>
+        </div>
+
+        <div class="ops-section">
+          <div class="panel-header">
+            <div class="toolbar">
+              <h2>收件箱失败文件 (inbox/.failed)</h2>
+              <span id="inbox-failed-count" class="badge badge-muted">0 个</span>
+            </div>
+            <button id="inbox-failed-refresh-btn" class="btn btn-ghost" type="button">刷新</button>
+          </div>
+          <div class="card table-card">
+            <div id="inbox-failed-list"></div>
           </div>
         </div>
 

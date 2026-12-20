@@ -56,6 +56,59 @@ func validationErrorf(format string, args ...any) error {
 	return &ValidationError{Msg: fmt.Sprintf(format, args...)}
 }
 
+// AudioValidationError indicates the uploaded/ingested audio container, magic bytes,
+// codec, or channel count is corrupt, forged, or incompatible (HTTP 422).
+type AudioValidationError struct {
+	Msg        string
+	Incomplete bool
+}
+
+func (e *AudioValidationError) Error() string {
+	return e.Msg
+}
+
+func audioValidationErrorf(format string, args ...any) error {
+	return &AudioValidationError{Msg: fmt.Sprintf(format, args...)}
+}
+
+// NormalizeDeviceAndSourceApp canonicalizes hardware device_name and source_app
+// across inbox/ and pullsync ingest paths so stats and voiceprint grouping stay unified.
+func NormalizeDeviceAndSourceApp(sourceType, deviceName, sourceApp string) (string, string) {
+	dev := strings.TrimSpace(deviceName)
+	app := strings.TrimSpace(sourceApp)
+	devLower := strings.ToLower(dev)
+	appLower := strings.ToLower(app)
+
+	switch devLower {
+	case "plaud":
+		if app == "" || appLower == "plaud" {
+			return "plaud", "plaud"
+		}
+		return "plaud", app
+	case "anker", "anker_work", "anker_bean", "anker_lark":
+		if app == "" || appLower == "anker" || appLower == "anker_work" || appLower == "anker_bean" || appLower == "anker_lark" || appLower == "feishu_minutes" {
+			return "anker_work", "anker_work"
+		}
+		return "anker_work", app
+	}
+
+	if sourceType == "offline_bean" {
+		switch appLower {
+		case "plaud":
+			if dev == "" {
+				return "plaud", "plaud"
+			}
+		case "anker", "anker_work", "anker_bean", "anker_lark":
+			if dev == "" {
+				return "anker_work", "anker_work"
+			}
+			return dev, "anker_work"
+		}
+	}
+
+	return dev, app
+}
+
 type Meta struct {
 	SchemaVersion   string   `json:"schema_version"`
 	SessionClientID string   `json:"session_client_id,omitempty"`

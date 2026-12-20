@@ -48,8 +48,18 @@ type SourceStatus struct {
 	Running             bool                   `json:"running"`
 	ConsecutiveFailures int                    `json:"consecutive_failures"`
 	NextAttemptAt       string                 `json:"next_attempt_at,omitempty"`
+	DeletedCount        int                    `json:"deleted_count,omitzero"`
+	FailedCount         int                    `json:"failed_count,omitzero"`
 	Token               *PlaudTokenStatus      `json:"token,omitempty"`
 	Binary              *AnkerLarkBinaryStatus `json:"binary,omitempty"`
+}
+
+type ClearTombstonesResult struct {
+	Source      string `json:"source"`
+	Status      string `json:"status"`
+	ExternalID  string `json:"external_id,omitempty"`
+	Cleared     int64  `json:"cleared"`
+	CursorReset bool   `json:"cursor_reset,omitzero"`
 }
 
 type Manager struct {
@@ -170,6 +180,10 @@ func (m *Manager) Status(ctx context.Context) (StatusResponse, error) {
 				st.NextAttemptAt = next.UTC().Format(time.RFC3339)
 			}
 		}
+		if delCnt, failCnt, cntErr := m.store.CountPullSyncItemsByStatus(ctx, name); cntErr == nil {
+			st.DeletedCount = delCnt
+			st.FailedCount = failCnt
+		}
 
 		switch name {
 		case PlaudSourceName:
@@ -234,4 +248,49 @@ func (m *Manager) ImportPlaudToken(ctx context.Context, raw []byte) (PlaudTokenS
 		m.scheduler.ResetBackoff(PlaudSourceName)
 	}
 	return summary.toStatus(), nil
+}
+
+func (m *Manager) ListItems(ctx context.Context, source, status string, limit int) ([]db.PullSyncItem, error) {
+	name := strings.TrimSpace(source)
+	if _, ok := m.sources[name]; !ok {
+		return nil, fmt.Errorf("%w: %s", ErrUnknownSource, safeLogIdentifier(name))
+	}
+	return m.store.ListPullSyncItems(ctx, name, status, limit)
+}
+
+func (m *Manager) ClearTombstones(ctx context.Context, source, externalID, status string, resetCursor bool) (ClearTombstonesResult, error) {
+	name := strings.TrimSpace(source)
+	if _, ok := m.sources[name]; !ok {
+		return ClearTombstonesResult{}, fmt.Errorf("%w: %s", ErrUnknownSource, safeLogIdentifier(name))
+	}
+	targetStatus := cmp.Or(strings.TrimSpace(status), db.PullSyncItemStatusDeleted)
+	cleared, err := m.store.ClearPullSyncItems(ctx, name, externalID, targetStatus)
+	if err != nil {
+		return ClearTombstonesResult{}, err
+	}
+	cursorWasReset := false
+	if resetCursor {
+		var unlock func()
+		if m.runner != nil {
+			u, lockErr := m.runner.LockSource(ctx, name)
+			if lockErr != nil {
+				return ClearTombstonesResult{}, lockErr
+			}
+			unlock = u
+		}
+		if unlock != nil {
+			defer unlock()
+		}
+		if err := m.store.SavePullSyncCursorSuccess(ctx, name, "", m.now().UTC()); err != nil {
+			return ClearTombstonesResult{}, err
+		}
+		cursorWasReset = true
+	}
+	return ClearTombstonesResult{
+		Source:      name,
+		Status:      targetStatus,
+		ExternalID:  externalID,
+		Cleared:     cleared,
+		CursorReset: cursorWasReset,
+	}, nil
 }

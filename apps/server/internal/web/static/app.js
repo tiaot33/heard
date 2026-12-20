@@ -2,9 +2,38 @@
   "use strict";
 
   const TOKEN_STORAGE_KEY = "heard_bearer_token";
+  const REMEMBER_TOKEN_KEY = "heard_remember_token";
   const AUDIO_SESSION_ID_KEY = "heard_audio_session_id";
   const SUBTLE_SHA256_MAX_BYTES = 64 * 1024 * 1024;
   const SHA256_CHUNK_BYTES = 1024 * 1024;
+  const LIVE_REFRESH_ACTIVE_MS = 3000;
+  const LIVE_REFRESH_IDLE_MS = 15000;
+  const AUDIO_SESSION_RENEW_MARGIN_MS = 5 * 60 * 1000;
+
+  function safeLocalStorageGet(key) {
+    try {
+      if (typeof localStorage === "undefined" || !localStorage) return "";
+      return localStorage.getItem(key) || "";
+    } catch {
+      return "";
+    }
+  }
+
+  function safeLocalStorageSet(key, val) {
+    try {
+      if (typeof localStorage === "undefined" || !localStorage) return;
+      localStorage.setItem(key, val);
+    } catch {
+    }
+  }
+
+  function safeLocalStorageRemove(key) {
+    try {
+      if (typeof localStorage === "undefined" || !localStorage) return;
+      localStorage.removeItem(key);
+    } catch {
+    }
+  }
 
   const SOURCE_TYPE_LABELS = {
     desktop_macos: "macOS 电脑",
@@ -25,6 +54,7 @@
     queued: "排队中",
     processing: "处理中",
     done: "已完成",
+    done_empty: "无有效语音 (done_empty)",
     failed: "失败",
   };
 
@@ -92,7 +122,13 @@
 
   const state = {
     token: "",
+    rememberToken: false,
     audioSessionId: "",
+    audioSessionExpiresAt: 0,
+    audioRenewTimer: null,
+    liveRefreshTimer: null,
+    liveRefreshInFlight: false,
+    liveRefreshBoostUntil: 0,
     activeTab: "stats",
     granularity: "week",
     sessions: [],
@@ -136,6 +172,9 @@
     hotwords: [],
     jobStatusFilter: "",
     jobs: [],
+    rawStatusFilter: "",
+    rawRecordings: [],
+    inboxFailedItems: [],
     pullSyncSources: [],
     pullSyncInFlight: {},
     selectedFile: null,
@@ -157,6 +196,8 @@
     voiceprintStatusReqSeq: 0,
     hotwordsReqSeq: 0,
     jobsReqSeq: 0,
+    rawRecordingsReqSeq: 0,
+    inboxFailedReqSeq: 0,
     pullSyncReqSeq: 0,
   };
 
@@ -365,6 +406,7 @@
   function setConnectedUI(connected) {
     const badge = $("conn-badge");
     const tokenInput = $("token-input");
+    const rememberWrap = $("remember-token-wrap");
     const connectBtn = $("connect-btn");
     const disconnectBtn = $("disconnect-btn");
     const emptyAuth = $("empty-auth-state");
@@ -375,6 +417,7 @@
       badge.className = "badge badge-ok";
       tokenInput.value = "";
       tokenInput.classList.add("hidden");
+      if (rememberWrap) rememberWrap.classList.add("hidden");
       connectBtn.classList.add("hidden");
       disconnectBtn.classList.remove("hidden");
       emptyAuth.classList.add("hidden");
@@ -383,6 +426,7 @@
       badge.textContent = "未连接";
       badge.className = "badge badge-muted";
       tokenInput.classList.remove("hidden");
+      if (rememberWrap) rememberWrap.classList.remove("hidden");
       connectBtn.classList.remove("hidden");
       disconnectBtn.classList.add("hidden");
       emptyAuth.classList.remove("hidden");
@@ -426,13 +470,177 @@
     }
   }
 
-  async function connectWithToken(token) {
+  function stopAudioSessionRenewal() {
+    if (state.audioRenewTimer) {
+      clearTimeout(state.audioRenewTimer);
+      state.audioRenewTimer = null;
+    }
+  }
+
+  function scheduleAudioSessionRenewal(expiresInSeconds) {
+    stopAudioSessionRenewal();
+    if (!state.token || typeof setTimeout !== "function") return;
+    const ttlSec = Number(expiresInSeconds) > 0 ? Number(expiresInSeconds) : 86400;
+    state.audioSessionExpiresAt = Date.now() + ttlSec * 1000;
+    const renewDelayMs = Math.max(30_000, Math.min(Math.floor(ttlSec * 750), 2_147_483_000));
+    state.audioRenewTimer = setTimeout(async () => {
+      state.audioRenewTimer = null;
+      if (!state.token) return;
+      try {
+        await ensureAudioSessionCookie({ silent: true });
+      } catch {
+        if (state.token) {
+          state.audioRenewTimer = setTimeout(() => {
+            if (state.token) {
+              ensureAudioSessionCookie({ silent: true }).catch(() => {});
+            }
+          }, 60_000);
+          if (state.audioRenewTimer && typeof state.audioRenewTimer.unref === "function") {
+            state.audioRenewTimer.unref();
+          }
+        }
+      }
+    }, renewDelayMs);
+    if (state.audioRenewTimer && typeof state.audioRenewTimer.unref === "function") {
+      state.audioRenewTimer.unref();
+    }
+  }
+
+  function isTabVisible() {
+    return typeof document.visibilityState !== "string" || document.visibilityState === "visible";
+  }
+
+  function hasActivePipelineWork() {
+    if (state.liveRefreshBoostUntil > Date.now()) return true;
+    if ((state.jobs || []).some((j) => j.status === "queued" || j.status === "processing")) return true;
+    if ((state.rawRecordings || []).some((r) => r.status === "queued" || r.status === "processing")) return true;
+    if ((state.sessions || []).some((s) => s.status === "queued" || s.status === "processing")) return true;
+    const d = state.selectedSessionDetail;
+    if (d && (d.status === "queued" || d.status === "processing" || (d.job && (d.job.status === "queued" || d.job.status === "processing")))) {
+      return true;
+    }
+    if ((state.pullSyncSources || []).some((s) => s.running)) return true;
+    return false;
+  }
+
+  function updateOpsLiveBadge() {
+    const badge = $("ops-live-badge");
+    if (!badge) return;
+    if (state.token && hasActivePipelineWork()) {
+      badge.classList.remove("hidden");
+    } else {
+      badge.classList.add("hidden");
+    }
+  }
+
+  function stopLiveRefresh() {
+    if (state.liveRefreshTimer) {
+      clearTimeout(state.liveRefreshTimer);
+      state.liveRefreshTimer = null;
+    }
+    updateOpsLiveBadge();
+  }
+
+  function scheduleLiveRefresh() {
+    if (state.liveRefreshTimer) {
+      clearTimeout(state.liveRefreshTimer);
+      state.liveRefreshTimer = null;
+    }
+    updateOpsLiveBadge();
+    if (!state.token || !isTabVisible() || typeof setTimeout !== "function") return;
+    const delay = hasActivePipelineWork() ? LIVE_REFRESH_ACTIVE_MS : LIVE_REFRESH_IDLE_MS;
+    state.liveRefreshTimer = setTimeout(async () => {
+      state.liveRefreshTimer = null;
+      await runLiveRefreshTick();
+      scheduleLiveRefresh();
+    }, delay);
+    if (state.liveRefreshTimer && typeof state.liveRefreshTimer.unref === "function") {
+      state.liveRefreshTimer.unref();
+    }
+  }
+
+  async function runLiveRefreshTick() {
+    if (!state.token || !isTabVisible() || state.liveRefreshInFlight) return;
+    state.liveRefreshInFlight = true;
+    try {
+      await refreshPendingCount();
+      if (!state.token) return;
+      if (state.activeTab === "ops") {
+        await Promise.all([
+          loadJobs({ silent: true }),
+          loadRawRecordings({ silent: true }),
+          loadInboxFailed({ silent: true }),
+          loadPullSyncStatus({ silent: true }),
+        ]);
+      } else if (state.activeTab === "sessions" && !state.searchMode) {
+        const hasActiveSession =
+          (state.sessions || []).some((s) => s.status === "queued" || s.status === "processing") ||
+          (state.selectedSessionDetail &&
+            (state.selectedSessionDetail.status === "queued" ||
+              state.selectedSessionDetail.status === "processing" ||
+              (state.selectedSessionDetail.job &&
+                (state.selectedSessionDetail.job.status === "queued" || state.selectedSessionDetail.job.status === "processing")))) ||
+          state.liveRefreshBoostUntil > Date.now();
+        if (hasActiveSession) {
+          await loadSessions(false, { silent: true });
+          const cur = state.selectedSessionDetail;
+          const editForm = $("detail-edit-form");
+          const delConfirm = $("detail-delete-confirm");
+          const isEditing =
+            (editForm && !editForm.classList.contains("hidden")) ||
+            (delConfirm && !delConfirm.classList.contains("hidden")) ||
+            Boolean(state.editingSpeakerLabel);
+          if (cur && cur.session_id === state.selectedSessionId && !isEditing) {
+            await refreshSelectedSessionSilently(cur.session_id);
+          }
+        }
+      }
+    } catch {
+    } finally {
+      state.liveRefreshInFlight = false;
+      updateOpsLiveBadge();
+    }
+  }
+
+  async function refreshSelectedSessionSilently(sessionId) {
+    if (!state.token || !sessionId || state.selectedSessionId !== sessionId) return;
+    try {
+      const detail = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}`);
+      if (!state.token || state.selectedSessionId !== sessionId) return;
+      const prev = state.selectedSessionDetail;
+      const prevStatus = prev ? prev.status : "";
+      const prevJobStatus = prev && prev.job ? prev.job.status : "";
+      const prevJobStage = prev && prev.job ? prev.job.stage : "";
+      const nextJobStatus = detail && detail.job ? detail.job.status : "";
+      const nextJobStage = detail && detail.job ? detail.job.stage : "";
+      state.selectedSessionDetail = detail;
+      if (
+        prevStatus !== detail.status ||
+        prevJobStatus !== nextJobStatus ||
+        prevJobStage !== nextJobStage ||
+        (prev && prev.summary !== detail.summary)
+      ) {
+        renderSessionDetail(detail, { preserveAudio: true });
+        if (prevStatus !== "done" && detail.status === "done") {
+          await loadTranscriptPage(sessionId, state.transcriptPage || 1);
+        }
+      }
+    } catch {
+    }
+  }
+
+  async function connectWithToken(token, options = {}) {
     const trimmed = (token || "").trim();
     if (!trimmed) {
       showAlert("请输入 Bearer Token。");
       return;
     }
     showAlert("");
+    const rememberCheckbox = $("remember-token-checkbox");
+    const remember =
+      typeof options.remember === "boolean"
+        ? options.remember
+        : Boolean(rememberCheckbox && rememberCheckbox.checked);
     const prevToken = state.token;
     state.token = trimmed;
     try {
@@ -443,17 +651,31 @@
         body: "{}",
       });
       state.audioSessionId = (audioRes && audioRes.session_id) || "";
+      state.rememberToken = remember;
+      scheduleAudioSessionRenewal(audioRes && audioRes.expires_in_seconds);
       sessionStorage.setItem(TOKEN_STORAGE_KEY, state.token);
+      if (remember) {
+        safeLocalStorageSet(TOKEN_STORAGE_KEY, state.token);
+        safeLocalStorageSet(REMEMBER_TOKEN_KEY, "1");
+      } else {
+        safeLocalStorageRemove(TOKEN_STORAGE_KEY);
+        safeLocalStorageRemove(REMEMBER_TOKEN_KEY);
+      }
       if (state.audioSessionId) {
         sessionStorage.setItem(AUDIO_SESSION_ID_KEY, state.audioSessionId);
       }
       setConnectedUI(true);
       await Promise.all([loadCapabilities(), refreshPendingCount(), loadSpeakersDirectory({ silent: true }), loadActiveTab()]);
+      scheduleLiveRefresh();
     } catch (err) {
       state.token = prevToken;
       if (!prevToken) {
+        stopAudioSessionRenewal();
+        stopLiveRefresh();
         sessionStorage.removeItem(TOKEN_STORAGE_KEY);
         sessionStorage.removeItem(AUDIO_SESSION_ID_KEY);
+        safeLocalStorageRemove(TOKEN_STORAGE_KEY);
+        safeLocalStorageRemove(REMEMBER_TOKEN_KEY);
         setConnectedUI(false);
       }
       showAlert(`连接失败：${err.message}`);
@@ -464,6 +686,8 @@
     showAlert("");
     renderCapabilitiesBanner(null);
     state.capabilities = null;
+    stopAudioSessionRenewal();
+    stopLiveRefresh();
     cancelActiveUpload();
     resetInlinePreviewAudios();
     state.statsReqSeq += 1;
@@ -480,6 +704,8 @@
     state.voiceprintStatusReqSeq += 1;
     state.hotwordsReqSeq += 1;
     state.jobsReqSeq += 1;
+    state.rawRecordingsReqSeq += 1;
+    state.inboxFailedReqSeq += 1;
     state.pullSyncReqSeq += 1;
 
     const sid = state.audioSessionId || sessionStorage.getItem(AUDIO_SESSION_ID_KEY) || "";
@@ -489,7 +715,10 @@
     } catch {
     }
     state.token = "";
+    state.rememberToken = false;
     state.audioSessionId = "";
+    state.audioSessionExpiresAt = 0;
+    state.liveRefreshBoostUntil = 0;
     state.sessions = [];
     state.sessionsNextCursor = "";
     state.sessionsHasMore = false;
@@ -524,6 +753,8 @@
     state.hotwords = [];
     updateSpeakersDatalist();
     state.jobs = [];
+    state.rawRecordings = [];
+    state.inboxFailedItems = [];
     state.pullSyncSources = [];
     state.pullSyncInFlight = {};
     updateTranscriptDiffToggle();
@@ -531,6 +762,10 @@
     updateFoldControls();
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     sessionStorage.removeItem(AUDIO_SESSION_ID_KEY);
+    safeLocalStorageRemove(TOKEN_STORAGE_KEY);
+    safeLocalStorageRemove(REMEMBER_TOKEN_KEY);
+    const rememberCheckbox = $("remember-token-checkbox");
+    if (rememberCheckbox) rememberCheckbox.checked = false;
     resetAudioPlayer();
     clearVisibleSessionDetail();
     $("plaud-token-input").value = "";
@@ -546,6 +781,11 @@
     $("detail-delete-confirm").classList.add("hidden");
     const dupBanner = $("detail-duplicate-banner");
     if (dupBanner) dupBanner.classList.add("hidden");
+    const jobBanner = $("detail-job-banner");
+    if (jobBanner) {
+      jobBanner.classList.add("hidden");
+      jobBanner.replaceChildren();
+    }
     const dupSec = $("detail-duplicate-sessions-section");
     if (dupSec) dupSec.classList.add("hidden");
     const dupList = $("detail-duplicate-sessions");
@@ -642,17 +882,21 @@
     } else if (state.activeTab === "hotwords") {
       await loadHotwords();
     } else if (state.activeTab === "ops") {
-      await Promise.all([loadJobs(), loadVoiceprintStatus(), loadPullSyncStatus()]);
+      await Promise.all([loadJobs(), loadRawRecordings(), loadInboxFailed(), loadVoiceprintStatus(), loadPullSyncStatus()]);
     }
+    scheduleLiveRefresh();
   }
 
   async function refreshPendingCount() {
     if (!state.token) return 0;
     const seq = ++state.pendingCountReqSeq;
     try {
-      const data = await apiFetch("/api/v1/drafts?status=pending_review");
+      const data = await apiFetch("/api/v1/drafts/count?status=pending_review");
       if (seq !== state.pendingCountReqSeq || !state.token) return 0;
-      const count = Array.isArray(data && data.drafts) ? data.drafts.length : 0;
+      const count =
+        data && typeof data.count === "number"
+          ? data.count
+          : (Array.isArray(data && data.drafts) ? data.drafts.length : 0);
       updatePendingBadge(count);
       return count;
     } catch {
@@ -667,7 +911,7 @@
     try {
       const [stats, draftsData] = await Promise.all([
         apiFetch(`/api/v1/stats?granularity=${encodeURIComponent(state.granularity)}`),
-        apiFetch("/api/v1/drafts?status=pending_review"),
+        apiFetch("/api/v1/drafts/count?status=pending_review"),
       ]);
       if (seq !== state.statsReqSeq || !state.token) return;
 
@@ -683,7 +927,10 @@
       $("kpi-self-ratio").textContent = formatPercent(stats.self_talk_ratio);
       $("kpi-talk-split").textContent = `我 ${formatDuration(stats.self_talk_duration_ms)} / 远端 ${formatDuration(stats.remote_talk_duration_ms)}`;
 
-      const pendingCount = Array.isArray(draftsData && draftsData.drafts) ? draftsData.drafts.length : 0;
+      const pendingCount =
+        draftsData && typeof draftsData.count === "number"
+          ? draftsData.count
+          : (Array.isArray(draftsData && draftsData.drafts) ? draftsData.drafts.length : 0);
       state.pendingCountReqSeq += 1;
       updatePendingBadge(pendingCount);
 
@@ -803,14 +1050,14 @@
     }
   }
 
-  async function loadSessions(append = false) {
+  async function loadSessions(append = false, { silent = false } = {}) {
     if (!state.token) return;
     if (append) {
       if (state.sessionsLoadingMore || !state.sessionsHasMore || !state.sessionsNextCursor) return;
       state.sessionsLoadingMore = true;
       $("sessions-load-more").disabled = true;
     }
-    showAlert("");
+    if (!silent) showAlert("");
     const seq = ++state.sessionQuerySeq;
     const params = new URLSearchParams();
     params.set("limit", "20");
@@ -847,7 +1094,7 @@
       renderSessionList();
     } catch (err) {
       if (seq !== state.sessionQuerySeq || !state.token) return;
-      showAlert(`加载会话列表失败：${err.message}`);
+      if (!silent) showAlert(`加载会话列表失败：${err.message}`);
     } finally {
       if (append) {
         state.sessionsLoadingMore = false;
@@ -1235,7 +1482,58 @@
     return `${prefix} ${asset.original_filename || asset.asset_id} (${asset.codec || "audio"})`;
   }
 
-  function renderSessionDetail(detail) {
+  function renderDetailJobBanner(detail) {
+    const banner = $("detail-job-banner");
+    if (!banner) return;
+    banner.replaceChildren();
+    const job = detail && detail.job;
+    if (!job || !job.job_id || job.status === "done") {
+      banner.classList.add("hidden");
+      return;
+    }
+    banner.className = `job-status-banner${job.status === "failed" ? " job-status-banner-failed" : ""}`;
+    const meta = el("div", "job-status-banner-meta");
+    meta.appendChild(el("span", statusBadgeClass(job.status), STATUS_LABELS[job.status] || job.status));
+    const stageText = job.status === "failed" && job.failed_stage
+      ? `失败阶段: ${job.failed_stage}`
+      : `当前阶段: ${job.stage || "—"}`;
+    meta.appendChild(el("span", "", stageText));
+    if (job.max_attempts > 0) {
+      meta.appendChild(el("span", "muted", `尝试 ${job.attempts || 0}/${job.max_attempts}`));
+    }
+    if (job.error_message) {
+      meta.appendChild(el("span", "draft-error", job.error_message));
+    }
+    banner.appendChild(meta);
+
+    if (job.status === "failed") {
+      const retryBtn = el("button", "btn btn-primary btn-sm", "重试任务");
+      retryBtn.type = "button";
+      retryBtn.addEventListener("click", async () => {
+        retryBtn.disabled = true;
+        retryBtn.textContent = "重试中...";
+        try {
+          await apiFetch(`/api/v1/jobs/${encodeURIComponent(job.job_id)}/retry`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+          });
+          state.liveRefreshBoostUntil = Date.now() + 60_000;
+          showAlert(`任务 ${job.job_id} 已重新入队。`, "success");
+          await selectSession(detail.session_id);
+          scheduleLiveRefresh();
+        } catch (err) {
+          showAlert(`重试任务失败：${err.message}`);
+          retryBtn.disabled = false;
+          retryBtn.textContent = "重试任务";
+        }
+      });
+      banner.appendChild(retryBtn);
+    }
+    banner.classList.remove("hidden");
+  }
+
+  function renderSessionDetail(detail, options = {}) {
     $("session-detail-empty").classList.add("hidden");
     $("session-detail-content").classList.remove("hidden");
 
@@ -1269,6 +1567,7 @@
     }
 
     renderDetailDuplicateInfo(detail);
+    renderDetailJobBanner(detail);
 
     const tagsEl = $("detail-tags");
     tagsEl.replaceChildren();
@@ -1277,37 +1576,43 @@
     }
 
     const assets = buildAudioAssetTimeline(detail);
-    state.selectedAudioAssets = assets;
-    const audioEl = $("detail-audio");
-    const audioEmpty = $("detail-audio-empty");
-    const assetSelect = $("detail-asset-select");
-    const assetInfo = $("detail-asset-info");
+    const sameAssetList =
+      options.preserveAudio &&
+      state.selectedAudioAssets.length === assets.length &&
+      assets.every((a, idx) => state.selectedAudioAssets[idx] && state.selectedAudioAssets[idx].asset_id === a.asset_id);
+    if (!sameAssetList) {
+      state.selectedAudioAssets = assets;
+      const audioEl = $("detail-audio");
+      const audioEmpty = $("detail-audio-empty");
+      const assetSelect = $("detail-asset-select");
+      const assetInfo = $("detail-asset-info");
 
-    assetSelect.replaceChildren();
-    if (assets.length === 0) {
-      state.selectedAssetId = "";
-      state.pendingSeek = null;
-      state.audioRetriedSrc = "";
-      audioEl.classList.add("hidden");
-      audioEl.removeAttribute("src");
-      audioEl.load();
-      assetSelect.classList.add("hidden");
-      assetInfo.textContent = "";
-      audioEmpty.classList.remove("hidden");
-    } else {
-      audioEmpty.classList.add("hidden");
-      audioEl.classList.remove("hidden");
-      if (assets.length > 1) {
-        assetSelect.classList.remove("hidden");
-        assets.forEach((a) => {
-          const opt = el("option", "", formatAudioAssetOptionLabel(a, assets.length));
-          opt.value = a.asset_id;
-          assetSelect.appendChild(opt);
-        });
-      } else {
+      assetSelect.replaceChildren();
+      if (assets.length === 0) {
+        state.selectedAssetId = "";
+        state.pendingSeek = null;
+        state.audioRetriedSrc = "";
+        audioEl.classList.add("hidden");
+        audioEl.removeAttribute("src");
+        audioEl.load();
         assetSelect.classList.add("hidden");
+        assetInfo.textContent = "";
+        audioEmpty.classList.remove("hidden");
+      } else {
+        audioEmpty.classList.add("hidden");
+        audioEl.classList.remove("hidden");
+        if (assets.length > 1) {
+          assetSelect.classList.remove("hidden");
+          assets.forEach((a) => {
+            const opt = el("option", "", formatAudioAssetOptionLabel(a, assets.length));
+            opt.value = a.asset_id;
+            assetSelect.appendChild(opt);
+          });
+        } else {
+          assetSelect.classList.add("hidden");
+        }
+        bindAudioAsset(detail.session_id, assets[0]);
       }
-      bindAudioAsset(detail.session_id, assets[0]);
     }
 
     $("detail-summary").textContent = detail.summary || "暂无 AI 摘要";
@@ -1837,8 +2142,17 @@
       sliceText,
     ].filter(Boolean);
     assetInfo.textContent = parts.join(" · ");
-    audioEl.src = `/api/v1/sessions/${encodeURIComponent(sessionId)}/audio?asset_id=${encodeURIComponent(asset.asset_id)}`;
-    audioEl.load();
+    const targetSrc = `/api/v1/sessions/${encodeURIComponent(sessionId)}/audio?asset_id=${encodeURIComponent(asset.asset_id)}`;
+    const applySrc = () => {
+      if (state.selectedSessionId !== sessionId || state.selectedAssetId !== asset.asset_id) return;
+      audioEl.src = targetSrc;
+      audioEl.load();
+    };
+    if (needsAudioSessionRenewal()) {
+      ensureAudioSessionCookie({ silent: true }).finally(applySrc);
+    } else {
+      applySrc();
+    }
   }
 
   function computeInlineDiffOps(rawText, correctedText) {
@@ -2176,16 +2490,19 @@
     showAlert("");
     const seq = ++state.draftsReqSeq;
     const statusFilter = state.draftStatus;
-    const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : "";
+    const params = new URLSearchParams();
+    if (statusFilter) params.set("status", statusFilter);
+    params.set("limit", "100");
     try {
-      const data = await apiFetch(`/api/v1/drafts${qs}`);
+      const data = await apiFetch(`/api/v1/drafts?${params.toString()}`);
       if (seq !== state.draftsReqSeq || !state.token) return;
       const drafts = Array.isArray(data && data.drafts) ? data.drafts : [];
       state.drafts = drafts;
       state.selectedDraftIds = {};
       if (statusFilter === "pending_review") {
         state.pendingCountReqSeq += 1;
-        updatePendingBadge(drafts.length);
+        const total = data && typeof data.total === "number" ? data.total : drafts.length;
+        updatePendingBadge(total);
       } else {
         refreshPendingCount();
       }
@@ -2289,16 +2606,29 @@
     }
   }
 
-  async function ensureAudioSessionCookie() {
+  function needsAudioSessionRenewal() {
+    if (!state.audioSessionId) return true;
+    if (state.audioSessionExpiresAt > 0 && Date.now() >= state.audioSessionExpiresAt - AUDIO_SESSION_RENEW_MARGIN_MS) {
+      return true;
+    }
+    return false;
+  }
+
+  async function ensureAudioSessionCookie({ silent = false } = {}) {
     if (!state.token) return;
-    const res = await apiFetch("/api/v1/web/audio-session", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: "{}",
-    });
-    if (res && res.session_id) {
-      state.audioSessionId = res.session_id;
-      sessionStorage.setItem(AUDIO_SESSION_ID_KEY, state.audioSessionId);
+    try {
+      const res = await apiFetch("/api/v1/web/audio-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      if (res && res.session_id) {
+        state.audioSessionId = res.session_id;
+        sessionStorage.setItem(AUDIO_SESSION_ID_KEY, state.audioSessionId);
+      }
+      scheduleAudioSessionRenewal(res && res.expires_in_seconds);
+    } catch (err) {
+      if (!silent) throw err;
     }
   }
 
@@ -2322,7 +2652,7 @@
     }
     activeInlinePreviewAudios.add(audio);
     try {
-      if (!state.audioSessionId) {
+      if (needsAudioSessionRenewal()) {
         await ensureAudioSessionCookie();
       }
       if (seq !== state.inlinePreviewReqSeq || !state.token || !container.isConnected) return;
@@ -2974,7 +3304,7 @@
     }
   }
 
-  async function loadJobs() {
+  async function loadJobs({ silent = false } = {}) {
     if (!state.token) return;
     const seq = ++state.jobsReqSeq;
     const params = new URLSearchParams();
@@ -2987,9 +3317,10 @@
       if (seq !== state.jobsReqSeq || !state.token) return;
       state.jobs = Array.isArray(data && data.jobs) ? data.jobs : [];
       renderJobs();
+      updateOpsLiveBadge();
     } catch (err) {
       if (seq !== state.jobsReqSeq || !state.token) return;
-      showAlert(`加载任务列表失败：${err.message}`);
+      if (!silent) showAlert(`加载任务列表失败：${err.message}`);
     }
   }
 
@@ -3043,7 +3374,10 @@
       statusCell.appendChild(el("span", statusBadgeClass(job.status), STATUS_LABELS[job.status] || job.status));
       tr.appendChild(statusCell);
 
-      tr.appendChild(el("td", "", job.stage || "—"));
+      const stageLabel = job.status === "failed" && job.failed_stage
+        ? `${job.failed_stage} (failed)`
+        : (job.stage || "—");
+      tr.appendChild(el("td", "", stageLabel));
       tr.appendChild(el("td", "", `${job.attempts || 0} / ${job.max_attempts || 0}`));
       tr.appendChild(el("td", "", formatDateTime(job.updated_at || job.created_at)));
       tr.appendChild(el("td", "job-error-cell", job.last_error || "—"));
@@ -3076,8 +3410,10 @@
         headers: { "Content-Type": "application/json" },
         body: "{}",
       });
+      state.liveRefreshBoostUntil = Date.now() + 60_000;
       showAlert(`任务 ${jobId} 已重新入队。`, "success");
       await loadJobs();
+      scheduleLiveRefresh();
     } catch (err) {
       showAlert(`重试任务失败：${err.message}`);
       btn.disabled = false;
@@ -3085,7 +3421,139 @@
     }
   }
 
-  async function loadPullSyncStatus() {
+  async function loadRawRecordings({ silent = false } = {}) {
+    if (!state.token) return;
+    const container = $("raw-recordings-list");
+    if (!container) return;
+    const seq = ++state.rawRecordingsReqSeq;
+    const params = new URLSearchParams();
+    params.set("limit", "100");
+    if (state.rawStatusFilter) {
+      params.set("status", state.rawStatusFilter);
+    }
+    try {
+      const data = await apiFetch(`/api/v1/raw-recordings?${params.toString()}`);
+      if (seq !== state.rawRecordingsReqSeq || !state.token) return;
+      state.rawRecordings = Array.isArray(data && data.raw_recordings) ? data.raw_recordings : [];
+      renderRawRecordings();
+      updateOpsLiveBadge();
+    } catch (err) {
+      if (seq !== state.rawRecordingsReqSeq || !state.token) return;
+      if (!silent) {
+        container.replaceChildren(el("div", "muted-box", `加载原始连续录音失败：${err.message}`));
+      }
+    }
+  }
+
+  function renderRawRecordings() {
+    const container = $("raw-recordings-list");
+    if (!container) return;
+    container.replaceChildren();
+    if (state.rawRecordings.length === 0) {
+      container.appendChild(el("div", "muted-box", "当前筛选条件下没有原始连续录音记录。"));
+      return;
+    }
+
+    const table = el("table", "data-table");
+    const thead = el("thead");
+    const headRow = el("tr");
+    for (const label of ["原始录音 ID", "文件名", "来源 / 设备", "时长", "状态", "切出片段", "切片阶段 / 错误", "更新时间"]) {
+      headRow.appendChild(el("th", "", label));
+    }
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    const tbody = el("tbody");
+    for (const raw of state.rawRecordings) {
+      const tr = el("tr");
+      tr.appendChild(el("td", "mono-cell", raw.raw_recording_id || "—"));
+      tr.appendChild(el("td", "", raw.original_filename || "—"));
+      const srcParts = [SOURCE_TYPE_LABELS[raw.source_type] || raw.source_type || "—"];
+      if (raw.device_name) srcParts.push(raw.device_name);
+      tr.appendChild(el("td", "", srcParts.join(" / ")));
+      tr.appendChild(el("td", "", formatDuration(raw.duration_ms)));
+
+      const effStatus = raw.effective_status || (raw.done_empty ? "done_empty" : raw.status);
+      const stCell = el("td");
+      const badgeCls = effStatus === "done_empty" ? "badge badge-muted" : statusBadgeClass(effStatus);
+      stCell.appendChild(el("span", badgeCls, STATUS_LABELS[effStatus] || effStatus));
+      tr.appendChild(stCell);
+
+      tr.appendChild(el("td", "", String(raw.episode_count ?? 0)));
+
+      const detailParts = [];
+      if (raw.latest_job_failed_stage) {
+        detailParts.push(`失败于 ${raw.latest_job_failed_stage}`);
+      } else if (raw.latest_job_stage) {
+        detailParts.push(raw.latest_job_stage);
+      }
+      if (raw.latest_job_error) {
+        detailParts.push(raw.latest_job_error);
+      }
+      tr.appendChild(el("td", raw.latest_job_error ? "job-error-cell" : "", detailParts.join(" · ") || "—"));
+      tr.appendChild(el("td", "", formatDateTime(raw.updated_at || raw.created_at)));
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    container.appendChild(table);
+  }
+
+  async function loadInboxFailed({ silent = false } = {}) {
+    if (!state.token) return;
+    const container = $("inbox-failed-list");
+    if (!container) return;
+    const seq = ++state.inboxFailedReqSeq;
+    try {
+      const data = await apiFetch("/api/v1/inbox/failed");
+      if (seq !== state.inboxFailedReqSeq || !state.token) return;
+      state.inboxFailedItems = Array.isArray(data && data.items) ? data.items : [];
+      renderInboxFailed();
+    } catch (err) {
+      if (seq !== state.inboxFailedReqSeq || !state.token) return;
+      if (!silent) {
+        container.replaceChildren(el("div", "muted-box", `加载收件箱失败文件列表失败：${err.message}`));
+      }
+    }
+  }
+
+  function renderInboxFailed() {
+    const container = $("inbox-failed-list");
+    const countBadge = $("inbox-failed-count");
+    if (countBadge) {
+      countBadge.textContent = `${state.inboxFailedItems.length} 个`;
+      countBadge.className = state.inboxFailedItems.length > 0 ? "badge badge-err" : "badge badge-muted";
+    }
+    if (!container) return;
+    container.replaceChildren();
+    if (state.inboxFailedItems.length === 0) {
+      container.appendChild(el("div", "muted-box", "收件箱 .failed 目录当前为空。"));
+      return;
+    }
+
+    const table = el("table", "data-table");
+    const thead = el("thead");
+    const headRow = el("tr");
+    for (const label of ["相对路径", "子目录", "大小", "附带元数据", "修改时间"]) {
+      headRow.appendChild(el("th", "", label));
+    }
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    const tbody = el("tbody");
+    for (const item of state.inboxFailedItems) {
+      const tr = el("tr");
+      tr.appendChild(el("td", "mono-cell", item.path || item.name));
+      tr.appendChild(el("td", "", item.subdir || "(根目录)"));
+      tr.appendChild(el("td", "", formatBytes(item.byte_size)));
+      tr.appendChild(el("td", "", item.has_sidecar ? "有 (.meta.json)" : "无"));
+      tr.appendChild(el("td", "", formatDateTime(item.modified_at)));
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    container.appendChild(table);
+  }
+
+  async function loadPullSyncStatus({ silent = false } = {}) {
     if (!state.token) return;
     const seq = ++state.pullSyncReqSeq;
     const container = $("pullsync-sources");
@@ -3094,8 +3562,10 @@
       if (seq !== state.pullSyncReqSeq || !state.token) return;
       state.pullSyncSources = Array.isArray(data && data.sources) ? data.sources : [];
       renderPullSyncSources();
+      updateOpsLiveBadge();
     } catch (err) {
       if (seq !== state.pullSyncReqSeq || !state.token) return;
+      if (silent) return;
       container.replaceChildren();
       if (err && err.status === 404) {
         container.appendChild(el("div", "card muted-box", "当前服务端未启用 PullSync 管理接口。"));
@@ -3186,12 +3656,55 @@
         addRow("lark-cli", binText, bin.available ? "" : "draft-error");
       }
 
+      if (src.deleted_count > 0) {
+        addRow("已删墓碑", `${src.deleted_count} 条（已抑制重复拉取）`);
+      }
+      if (src.failed_count > 0) {
+        addRow("隔离坏文件", `${src.failed_count} 条（已跳过不阻塞游标）`, "draft-error");
+      }
+
       if (src.last_error) {
         addRow("最近错误", src.last_error, "draft-error");
       }
 
       card.appendChild(kv);
+
+      if (src.deleted_count > 0 || src.failed_count > 0) {
+        const actions = el("div", "pullsync-card-actions");
+        if (src.deleted_count > 0) {
+          const clearDelBtn = el("button", "btn btn-ghost btn-sm", `清除删除墓碑 (${src.deleted_count})`);
+          clearDelBtn.type = "button";
+          clearDelBtn.addEventListener("click", () => clearPullSyncTombstones(src.source, "deleted", clearDelBtn));
+          actions.appendChild(clearDelBtn);
+        }
+        if (src.failed_count > 0) {
+          const clearFailBtn = el("button", "btn btn-ghost btn-sm", `清除隔离项 (${src.failed_count})`);
+          clearFailBtn.type = "button";
+          clearFailBtn.addEventListener("click", () => clearPullSyncTombstones(src.source, "failed", clearFailBtn));
+          actions.appendChild(clearFailBtn);
+        }
+        card.appendChild(actions);
+      }
+
       container.appendChild(card);
+    }
+  }
+
+  async function clearPullSyncTombstones(source, status, btn) {
+    if (!state.token || !source) return;
+    if (btn) btn.disabled = true;
+    showAlert("");
+    try {
+      const res = await apiFetch(
+        `/api/v1/pullsync/${encodeURIComponent(source)}/tombstones?status=${encodeURIComponent(status)}&reset_cursor=true`,
+        { method: "DELETE" }
+      );
+      const label = status === "failed" ? "隔离项" : "删除墓碑";
+      showAlert(`已清除 ${source} 的 ${res.cleared || 0} 条${label}，可点击「立即同步」重新拉取。`, "success");
+      await loadPullSyncStatus();
+    } catch (err) {
+      showAlert(`清除失败：${err.message}`);
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -3706,7 +4219,7 @@
         return;
       }
 
-      const jobStatus = (res && (res.job_status || res.status)) || "";
+      const jobStatus = (res && res.status) || "";
       const isRawUpload = Boolean(res && (res.role === "raw" || (!res.session_id && res.raw_recording_id)));
       let progressMsg = "上传完成";
       let headingMsg = "上传成功，已入库：";
@@ -3748,11 +4261,13 @@
       resultEl.appendChild(infoList);
       resultEl.classList.remove("hidden");
 
+      state.liveRefreshBoostUntil = Date.now() + 60_000;
       const refreshTasks = [loadSessions(false), loadStats()];
       if (res && res.session_id && res.session_id === state.selectedSessionId) {
         refreshTasks.push(selectSession(res.session_id));
       }
       await Promise.all(refreshTasks);
+      scheduleLiveRefresh();
     } catch (err) {
       setUploadProgress(false, 0, "");
       if (!err || !err.aborted) {
@@ -3905,6 +4420,9 @@
       state.pendingSeek = null;
       applyAudioSeekNow(audioEl, pending.sec, pending.autoplay);
     });
+    audioEl.addEventListener("canplay", () => {
+      state.audioRetriedSrc = "";
+    });
     audioEl.addEventListener("play", () => {
       if (!state.selectedAssetId) return;
       const asset = state.selectedAudioAssets.find((a) => a.asset_id === state.selectedAssetId);
@@ -3962,17 +4480,9 @@
       state.audioRetriedSrc = currentSrc;
       state.audioRefreshing = true;
       try {
-        const audioRes = await apiFetch("/api/v1/web/audio-session", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: "{}",
-        });
+        await ensureAudioSessionCookie();
         if (!state.token || audioEl.getAttribute("src") !== currentSrc) {
           return;
-        }
-        if (audioRes && audioRes.session_id) {
-          state.audioSessionId = audioRes.session_id;
-          sessionStorage.setItem(AUDIO_SESSION_ID_KEY, state.audioSessionId);
         }
         if (!state.pendingSeek || state.pendingSeek.assetId !== assetId) {
           state.pendingSeek = { assetId, sec: resumeSec, autoplay: wasPlaying };
@@ -4053,9 +4563,38 @@
         loadJobs();
       });
     });
-    $("jobs-refresh-btn").addEventListener("click", loadJobs);
-    $("pullsync-refresh-btn").addEventListener("click", loadPullSyncStatus);
+    $("jobs-refresh-btn").addEventListener("click", () => loadJobs());
+
+    document.querySelectorAll("[data-raw-status]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.rawStatusFilter = btn.dataset.rawStatus;
+        document.querySelectorAll("[data-raw-status]").forEach((b) => {
+          b.classList.toggle("active", b === btn);
+        });
+        loadRawRecordings();
+      });
+    });
+    const rawRefreshBtn = $("raw-recordings-refresh-btn");
+    if (rawRefreshBtn) rawRefreshBtn.addEventListener("click", () => loadRawRecordings());
+    const inboxFailedRefreshBtn = $("inbox-failed-refresh-btn");
+    if (inboxFailedRefreshBtn) inboxFailedRefreshBtn.addEventListener("click", () => loadInboxFailed());
+
+    $("pullsync-refresh-btn").addEventListener("click", () => loadPullSyncStatus());
     $("plaud-token-form").addEventListener("submit", handlePlaudTokenSubmit);
+
+    if (typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", () => {
+        if (!state.token) return;
+        if (isTabVisible()) {
+          if (needsAudioSessionRenewal()) {
+            ensureAudioSessionCookie({ silent: true }).catch(() => {});
+          }
+          runLiveRefreshTick().finally(scheduleLiveRefresh);
+        } else {
+          stopLiveRefresh();
+        }
+      });
+    }
 
     const dropzone = $("dropzone");
     const fileInput = $("file-input");
@@ -4103,9 +4642,14 @@
     bindEvents();
     updateTimelineControlsUI();
     updateFoldControls();
-    const saved = sessionStorage.getItem(TOKEN_STORAGE_KEY);
+    const sessionSaved = sessionStorage.getItem(TOKEN_STORAGE_KEY);
+    const localSaved = safeLocalStorageGet(TOKEN_STORAGE_KEY);
+    const saved = sessionSaved || localSaved;
+    const remembered = Boolean(localSaved) || safeLocalStorageGet(REMEMBER_TOKEN_KEY) === "1";
+    const rememberCheckbox = $("remember-token-checkbox");
+    if (rememberCheckbox) rememberCheckbox.checked = remembered;
     if (saved) {
-      connectWithToken(saved);
+      connectWithToken(saved, { remember: remembered });
     } else {
       setConnectedUI(false);
     }

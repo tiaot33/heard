@@ -167,7 +167,7 @@ exit 1
 	if title != "日常闲聊及多事项内容讨论" {
 		t.Fatalf("title_hint = %q, want 日常闲聊及多事项内容讨论", title)
 	}
-	if rawExtSource != AnkerLarkSourceName || rawExtID != "obcn1" || rawDevice != "anker_bean" || rawCodec != "ogg_opus" || rawBytes <= 28 || rawBytes >= int64(len(wavBytes)) {
+	if rawExtSource != AnkerLarkSourceName || rawExtID != "obcn1" || rawDevice != "anker_work" || rawCodec != "ogg_opus" || rawBytes <= 28 || rawBytes >= int64(len(wavBytes)) {
 		t.Fatalf("unexpected raw_recording row: source=%q id=%q device=%q codec=%q bytes=%d (wav=%d)", rawExtSource, rawExtID, rawDevice, rawCodec, rawBytes, len(wavBytes))
 	}
 
@@ -1161,9 +1161,12 @@ wait`, done))
 func TestAnkerLarkFilterModesUnsupportedAudioAndApplicationOgg(t *testing.T) {
 	ctx := t.Context()
 	wavBytes := makeTestWAV(1, 16000, 500, 0x66)
+	oggAppBytes := makeSyntheticOggOpus(1, 16000, 500, 0x11111111)
+	oggOctetBytes := makeSyntheticOggOpus(1, 16000, 500, 0x22222222)
 
 	var amrGets atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		payload := wavBytes
 		switch r.URL.Path {
 		case "/media/obcn_amr":
 			w.Header().Set("Content-Type", "audio/amr")
@@ -1175,16 +1178,18 @@ func TestAnkerLarkFilterModesUnsupportedAudioAndApplicationOgg(t *testing.T) {
 			w.Header().Set("Content-Type", "audio/wav")
 			w.Header().Set("Content-Disposition", `attachment; filename="1797080348_BB23E22D-5E3E-49C0-A3FD-1EE82F128677.wav"`)
 		case "/media/obcn_app_ogg":
+			payload = oggAppBytes
 			w.Header().Set("Content-Type", "application/ogg")
 			w.Header().Set("Content-Disposition", `attachment; filename="1797080348_BB23E22D-5E3E-49C0-A3FD-1EE82F128677.ogg"`)
 		case "/media/obcn_octet_ogg":
+			payload = oggOctetBytes
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.Header().Set("Content-Disposition", `attachment; filename="1797080349_BB23E22D-5E3E-49C0-A3FD-1EE82F128677.ogg"`)
 		}
-		w.Header().Set("Content-Length", strconv.Itoa(len(wavBytes)))
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
 		w.WriteHeader(http.StatusOK)
 		if r.Method != http.MethodHead {
-			_, _ = w.Write(wavBytes)
+			_, _ = w.Write(payload)
 		}
 	}))
 	defer srv.Close()

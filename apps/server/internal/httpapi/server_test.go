@@ -282,7 +282,7 @@ func TestEmptyAuthTokenFailsClosed(t *testing.T) {
 	}
 }
 
-func TestTruncatedMultipartRejectedWith400(t *testing.T) {
+func TestTruncatedMultipartRejectedWith408(t *testing.T) {
 	ts, token := setupTestServer(t, 10<<20)
 
 	audio := bytes.Repeat([]byte("abcd"), 128)
@@ -339,8 +339,8 @@ func TestTruncatedMultipartRejectedWith400(t *testing.T) {
 			}
 			raw, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
-			if resp.StatusCode != http.StatusBadRequest {
-				t.Fatalf("%s status = %d, want 400; body=%s", tc.name, resp.StatusCode, raw)
+			if resp.StatusCode != http.StatusRequestTimeout {
+				t.Fatalf("%s status = %d, want 408; body=%s", tc.name, resp.StatusCode, raw)
 			}
 		})
 	}

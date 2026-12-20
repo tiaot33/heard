@@ -164,6 +164,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 	job_type TEXT NOT NULL,
 	status TEXT NOT NULL CHECK (status IN ('queued', 'processing', 'done', 'failed')),
 	stage TEXT NOT NULL DEFAULT '',
+	failed_stage TEXT NOT NULL DEFAULT '',
 	attempts INTEGER NOT NULL DEFAULT 0,
 	max_attempts INTEGER NOT NULL DEFAULT 3,
 	lease_until TEXT,
@@ -306,8 +307,10 @@ CREATE TABLE IF NOT EXISTS pull_sync_items (
 	session_id TEXT NOT NULL DEFAULT '',
 	raw_recording_id TEXT NOT NULL DEFAULT '',
 	sha256 TEXT NOT NULL DEFAULT '',
-	status TEXT NOT NULL DEFAULT 'synced' CHECK (status IN ('synced', 'deleted')),
+	status TEXT NOT NULL DEFAULT 'synced' CHECK (status IN ('synced', 'deleted', 'failed')),
+	last_error TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (source_name, external_id)
 );
 
@@ -373,6 +376,12 @@ func InitSchema(ctx context.Context, db *sql.DB) error {
 		return err
 	}
 	if err := ensureSpeakerEmbeddingsColumns(ctx, conn); err != nil {
+		return err
+	}
+	if err := ensureJobsColumns(ctx, conn); err != nil {
+		return err
+	}
+	if err := ensurePullSyncItemsSchema(ctx, conn); err != nil {
 		return err
 	}
 	if err := migrateLegacyVoiceprintData(ctx, conn); err != nil {
@@ -548,6 +557,79 @@ func ensureSpeakerEmbeddingsColumns(ctx context.Context, conn *sql.Conn) error {
 			ddl:  `ALTER TABLE speaker_embeddings ADD COLUMN sample_end_ms INTEGER NOT NULL DEFAULT 0`,
 		},
 	})
+}
+
+func ensureJobsColumns(ctx context.Context, conn *sql.Conn) error {
+	return ensureTableColumns(ctx, conn, "jobs", []struct {
+		name string
+		ddl  string
+	}{
+		{
+			name: "failed_stage",
+			ddl:  `ALTER TABLE jobs ADD COLUMN failed_stage TEXT NOT NULL DEFAULT ''`,
+		},
+	})
+}
+
+func ensurePullSyncItemsSchema(ctx context.Context, conn *sql.Conn) error {
+	var ddl string
+	if err := conn.QueryRowContext(ctx, `
+		SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pull_sync_items'
+	`).Scan(&ddl); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("inspect pull_sync_items schema: %w", err)
+	}
+	hasFailedCheck := strings.Contains(ddl, "'failed'")
+	hasLastError := strings.Contains(ddl, "last_error")
+	hasUpdatedAt := strings.Contains(ddl, "updated_at")
+	if hasFailedCheck && hasLastError && hasUpdatedAt {
+		return nil
+	}
+
+	lastErrorExpr := "''"
+	if hasLastError {
+		lastErrorExpr = "last_error"
+	}
+	updatedAtExpr := "created_at"
+	if hasUpdatedAt {
+		updatedAtExpr = "COALESCE(NULLIF(updated_at, ''), created_at)"
+	}
+
+	if _, err := conn.ExecContext(ctx, `
+		CREATE TABLE pull_sync_items_migrated (
+			source_name TEXT NOT NULL,
+			external_id TEXT NOT NULL,
+			asset_id TEXT NOT NULL DEFAULT '',
+			session_id TEXT NOT NULL DEFAULT '',
+			raw_recording_id TEXT NOT NULL DEFAULT '',
+			sha256 TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'synced' CHECK (status IN ('synced', 'deleted', 'failed')),
+			last_error TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (source_name, external_id)
+		)
+	`); err != nil {
+		return fmt.Errorf("create migrated pull_sync_items table: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`
+		INSERT INTO pull_sync_items_migrated (
+			source_name, external_id, asset_id, session_id, raw_recording_id, sha256, status, last_error, created_at, updated_at
+		)
+		SELECT source_name, external_id, asset_id, session_id, raw_recording_id, sha256, status, %s, created_at, %s
+		FROM pull_sync_items
+	`, lastErrorExpr, updatedAtExpr)); err != nil {
+		return fmt.Errorf("copy pull_sync_items rows during migration: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `DROP TABLE pull_sync_items`); err != nil {
+		return fmt.Errorf("drop legacy pull_sync_items table: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE pull_sync_items_migrated RENAME TO pull_sync_items`); err != nil {
+		return fmt.Errorf("rename migrated pull_sync_items table: %w", err)
+	}
+	return nil
 }
 
 func migrateLegacyVoiceprintData(ctx context.Context, conn *sql.Conn) error {

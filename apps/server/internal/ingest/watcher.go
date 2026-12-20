@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +25,7 @@ import (
 const (
 	posixNameMax        = 255
 	sidecarExtSuffix    = ".meta.json"
+	claimManifestSuffix = ".claim.json"
 	maxSidecarReadBytes = 1 << 20
 )
 
@@ -56,12 +58,19 @@ type inboxSourceProfile struct {
 	subdir     string
 	sourceType string
 	deviceName string
+	sourceApp  string
 }
 
 var inboxScanProfiles = []inboxSourceProfile{
-	{subdir: "", sourceType: "manual_import", deviceName: ""},
-	{subdir: "plaud", sourceType: "offline_bean", deviceName: "plaud"},
-	{subdir: "anker", sourceType: "offline_bean", deviceName: "anker_work"},
+	{subdir: "", sourceType: "manual_import", deviceName: "", sourceApp: ""},
+	{subdir: "plaud", sourceType: "offline_bean", deviceName: "plaud", sourceApp: "plaud"},
+	{subdir: "anker", sourceType: "offline_bean", deviceName: "anker_work", sourceApp: "anker_work"},
+}
+
+type processingClaimManifest struct {
+	Subdir            string       `json:"subdir,omitempty"`
+	OriginalAudioName string       `json:"original_audio_name"`
+	SidecarStyle      sidecarStyle `json:"sidecar_style,omitzero"`
 }
 
 type Watcher struct {
@@ -125,6 +134,8 @@ func (w *Watcher) SetLocation(loc *time.Location) {
 }
 
 func (w *Watcher) Run(ctx context.Context) {
+	w.RecoverProcessing(ctx)
+
 	ticker := time.NewTicker(w.pollInterval)
 	defer ticker.Stop()
 
@@ -137,6 +148,162 @@ func (w *Watcher) Run(ctx context.Context) {
 			w.PollOnce(ctx)
 		}
 	}
+}
+
+// RecoverProcessing sweeps files left stranded in inbox/.processing/ after an abrupt
+// crash (e.g. SIGKILL) and restores them to their original inbox directory for clean re-ingest.
+func (w *Watcher) RecoverProcessing(ctx context.Context) int {
+	w.pollMu.Lock()
+	defer w.pollMu.Unlock()
+
+	if ctx.Err() != nil {
+		return 0
+	}
+	root, err := os.OpenRoot(w.inboxDir)
+	if err != nil {
+		w.logger.Error("open inbox root for .processing recovery failed", "dir", w.inboxDir, "err", err)
+		return 0
+	}
+	defer root.Close()
+
+	if _, err := validateRealDirPath(root, ".processing"); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			w.logger.Error("inbox .processing directory invalid during recovery", "err", err)
+		}
+		return 0
+	}
+
+	procRoot, err := root.OpenRoot(".processing")
+	if err != nil {
+		w.logger.Error("open inbox .processing subdir failed", "err", err)
+		return 0
+	}
+	defer procRoot.Close()
+
+	entries, err := readRootDirEntries(procRoot)
+	if err != nil {
+		w.logger.Error("read inbox .processing directory failed", "err", err)
+		return 0
+	}
+
+	manifests := make(map[string]processingClaimManifest)
+	manifestFiles := make([]string, 0)
+	regularFiles := make(map[string]os.FileInfo)
+	for _, entry := range entries {
+		name := entry.Name()
+		info, lstatErr := procRoot.Lstat(name)
+		if lstatErr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if stem, ok := strings.CutSuffix(name, claimManifestSuffix); ok {
+			manifestFiles = append(manifestFiles, name)
+			raw, readErr := readRegularRootFile(procRoot, name, 64<<10)
+			if readErr == nil {
+				var m processingClaimManifest
+				if json.Unmarshal(raw, &m) == nil && m.OriginalAudioName != "" {
+					manifests[stem] = m
+				}
+			}
+			continue
+		}
+		regularFiles[name] = info
+	}
+
+	recovered := 0
+	handled := make(map[string]bool)
+
+	// 1. Recover claimed files with known manifests first (preserving subdir & original filename).
+	for _, mFile := range manifestFiles {
+		claimID := strings.TrimSuffix(mFile, claimManifestSuffix)
+		manifest, hasManifest := manifests[claimID]
+		if !hasManifest {
+			_ = procRoot.Remove(mFile)
+			continue
+		}
+		origName := filepath.Base(strings.TrimSpace(manifest.OriginalAudioName))
+		if origName == "" || origName == "." || origName == "/" {
+			_ = procRoot.Remove(mFile)
+			continue
+		}
+		subdir := sanitizeRecoverySubdir(manifest.Subdir)
+		ext := filepath.Ext(origName)
+		audioName := claimID + ext
+		sidecarName := claimID + sidecarExtSuffix
+
+		_, hasAudio := regularFiles[audioName]
+		_, hasSidecar := regularFiles[sidecarName]
+		if hasAudio {
+			claimedAudio := path.Join(".processing", audioName)
+			claimedSidecar := ""
+			scStyle := sidecarNone
+			if hasSidecar {
+				claimedSidecar = path.Join(".processing", sidecarName)
+				scStyle = manifest.SidecarStyle
+				if scStyle == sidecarNone {
+					scStyle = sidecarDirect
+				}
+			}
+			w.restorePair(root, subdir, claimedAudio, claimedSidecar, origName, scStyle)
+			handled[audioName] = true
+			if hasSidecar {
+				handled[sidecarName] = true
+			}
+			recovered++
+		} else if hasSidecar {
+			_ = procRoot.Remove(sidecarName)
+			handled[sidecarName] = true
+		}
+		_ = procRoot.Remove(mFile)
+	}
+
+	// 2. Recover any remaining stranded audio files in .processing/ without a manifest.
+	names := make([]string, 0, len(regularFiles))
+	for name := range regularFiles {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	for _, name := range names {
+		if handled[name] || strings.HasSuffix(strings.ToLower(name), sidecarExtSuffix) {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(name))
+		if _, ok := allowedExtensions[ext]; !ok {
+			continue
+		}
+		claimedAudio := path.Join(".processing", name)
+		claimedSidecar := ""
+		scStyle := sidecarNone
+		directSC := name + sidecarExtSuffix
+		stemSC := strings.TrimSuffix(name, filepath.Ext(name)) + sidecarExtSuffix
+		if _, ok := regularFiles[directSC]; ok && !handled[directSC] {
+			claimedSidecar = path.Join(".processing", directSC)
+			scStyle = sidecarDirect
+			handled[directSC] = true
+		} else if _, ok := regularFiles[stemSC]; ok && !handled[stemSC] {
+			claimedSidecar = path.Join(".processing", stemSC)
+			scStyle = sidecarStem
+			handled[stemSC] = true
+		}
+		w.restorePair(root, "", claimedAudio, claimedSidecar, name, scStyle)
+		handled[name] = true
+		recovered++
+	}
+
+	if recovered > 0 {
+		w.logger.Info("recovered stranded files from inbox/.processing", "count", recovered)
+	}
+	return recovered
+}
+
+func sanitizeRecoverySubdir(subdir string) string {
+	cleaned := strings.TrimSpace(subdir)
+	for _, p := range inboxScanProfiles {
+		if p.subdir == cleaned {
+			return cleaned
+		}
+	}
+	return ""
 }
 
 func (w *Watcher) PollOnce(ctx context.Context) {
@@ -378,12 +545,21 @@ func (w *Watcher) processFile(
 	claimID := uuid.NewV7().String()
 	ext := filepath.Ext(audioBaseName)
 	claimedAudio := path.Join(".processing", claimID+ext)
+	claimedManifest := path.Join(".processing", claimID+claimManifestSuffix)
 	if err := root.Rename(relAudio, claimedAudio); err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			w.logger.Error("claim inbox audio failed", "file", relAudio, "err", err)
 		}
 		return
 	}
+	w.writeClaimManifest(root, claimedManifest, processingClaimManifest{
+		Subdir:            profile.subdir,
+		OriginalAudioName: audioBaseName,
+		SidecarStyle:      scStyle,
+	})
+	defer func() {
+		_ = root.Remove(claimedManifest)
+	}()
 
 	claimedInfo, err := root.Lstat(claimedAudio)
 	if err != nil || !claimedInfo.Mode().IsRegular() {
@@ -435,8 +611,9 @@ func (w *Watcher) processFile(
 	defer staged.Cleanup()
 
 	var (
-		meta    Meta
-		metaErr error
+		meta             Meta
+		metaErr          error
+		timestampTrusted = true
 	)
 	if claimedSidecar != "" {
 		raw, readErr := readRegularRootFile(root, claimedSidecar, maxSidecarReadBytes+1)
@@ -452,7 +629,7 @@ func (w *Watcher) processFile(
 		}
 	} else {
 		var incompleteWAV bool
-		meta, incompleteWAV, metaErr = buildAutoMetaFromStaged(ctx, staged, audioBaseName, claimedInfo, profile, w.location)
+		meta, incompleteWAV, timestampTrusted, metaErr = buildAutoMetaFromStaged(ctx, staged, audioBaseName, claimedInfo, profile, w.location)
 		if incompleteWAV {
 			w.logger.Warn("staged inbox WAV is incomplete; restoring for retry", "file", relAudio)
 			w.restorePair(root, profile.subdir, claimedAudio, claimedSidecar, audioBaseName, scStyle)
@@ -466,15 +643,32 @@ func (w *Watcher) processFile(
 			w.movePairToDir(root, profile.subdir, srcDirInfo, claimedAudio, claimedSidecar, audioBaseName, scStyle, ".failed")
 			return
 		}
+		if audioVal, isAudioVal := errors.AsType[*AudioValidationError](metaErr); isAudioVal && !audioVal.Incomplete {
+			w.logger.Warn("inbox file failed audio validation; moving to .failed", "file", relAudio, "err", metaErr)
+			w.movePairToDir(root, profile.subdir, srcDirInfo, claimedAudio, claimedSidecar, audioBaseName, scStyle, ".failed")
+			return
+		}
 		w.logger.Error("inbox file meta preparation failed", "file", relAudio, "err", metaErr)
 		w.restorePair(root, profile.subdir, claimedAudio, claimedSidecar, audioBaseName, scStyle)
 		return
 	}
 
-	res, ingestErr := w.svc.IngestStaged(ctx, meta, staged)
+	res, ingestErr := w.svc.IngestStagedWithOptions(ctx, meta, staged, IngestOptions{
+		TimestampUntrusted: !timestampTrusted,
+	})
 	if ingestErr != nil {
 		if _, isVal := errors.AsType[*ValidationError](ingestErr); isVal {
 			w.logger.Warn("inbox file rejected during ingest; moving to .failed", "file", relAudio, "err", ingestErr)
+			w.movePairToDir(root, profile.subdir, srcDirInfo, claimedAudio, claimedSidecar, audioBaseName, scStyle, ".failed")
+			return
+		}
+		if audioVal, isAudioVal := errors.AsType[*AudioValidationError](ingestErr); isAudioVal {
+			if audioVal.Incomplete {
+				w.logger.Warn("inbox audio appears incomplete; restoring for retry", "file", relAudio, "err", ingestErr)
+				w.restorePair(root, profile.subdir, claimedAudio, claimedSidecar, audioBaseName, scStyle)
+				return
+			}
+			w.logger.Warn("inbox audio rejected as corrupt/invalid; moving to .failed", "file", relAudio, "err", ingestErr)
 			w.movePairToDir(root, profile.subdir, srcDirInfo, claimedAudio, claimedSidecar, audioBaseName, scStyle, ".failed")
 			return
 		}
@@ -493,6 +687,19 @@ func (w *Watcher) processFile(
 		"deduplicated", res.Deduplicated,
 	)
 	w.movePairToDir(root, profile.subdir, srcDirInfo, claimedAudio, claimedSidecar, audioBaseName, scStyle, ".processed")
+}
+
+func (w *Watcher) writeClaimManifest(root *os.Root, relPath string, manifest processingClaimManifest) {
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		return
+	}
+	f, err := root.OpenFile(relPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = f.Write(raw)
+	_ = f.Close()
 }
 
 func matchesExpectedFile(expected, actual os.FileInfo) bool {
@@ -755,15 +962,15 @@ func shouldIgnoreInboxFile(name string) bool {
 	return !supported
 }
 
-func buildAutoMetaFromStaged(ctx context.Context, staged *StagedFile, originalName string, info os.FileInfo, profile inboxSourceProfile, loc *time.Location) (Meta, bool, error) {
+func buildAutoMetaFromStaged(ctx context.Context, staged *StagedFile, originalName string, info os.FileInfo, profile inboxSourceProfile, loc *time.Location) (Meta, bool, bool, error) {
 	if staged.ByteSize <= 0 {
-		return Meta{}, false, validationErrorf("inbox audio file is empty")
+		return Meta{}, false, false, validationErrorf("inbox audio file is empty")
 	}
 
 	ext := strings.ToLower(filepath.Ext(originalName))
 	codec, ok := allowedExtensions[ext]
 	if !ok {
-		return Meta{}, false, validationErrorf("unsupported audio extension %q", ext)
+		return Meta{}, false, false, validationErrorf("unsupported audio extension %q", ext)
 	}
 
 	channelLayout := "mono_mixed"
@@ -774,20 +981,32 @@ func buildAutoMetaFromStaged(ctx context.Context, staged *StagedFile, originalNa
 	)
 
 	probe, probeErr := ProbeAudioInLocation(ctx, staged.TempPath, loc)
-	if probe.Incomplete || (codec == "wav" && probeErr != nil) {
-		return Meta{}, true, nil
+	if probe.Incomplete {
+		return Meta{}, true, false, nil
+	}
+	if codec == "wav" && probeErr != nil {
+		// Distinguish truncated WAV prefix (retryable) from non-WAV corrupt bytes (.failed).
+		if f, openErr := os.Open(staged.TempPath); openErr == nil {
+			var hdr [12]byte
+			n, _ := io.ReadFull(f, hdr[:])
+			_ = f.Close()
+			if n > 0 && isWAVHeaderPrefix(hdr[:n]) {
+				return Meta{}, true, false, nil
+			}
+		}
+		return Meta{}, false, false, audioValidationErrorf("invalid WAV file: %v", probeErr)
 	}
 	if probeErr != nil && !errors.Is(probeErr, exec.ErrNotFound) && ctx.Err() == nil {
 		if retryProbe, retryErr := ProbeAudioInLocation(ctx, staged.TempPath, loc); retryErr == nil {
 			probe = retryProbe
 			probeErr = nil
 		} else if retryProbe.Incomplete {
-			return Meta{}, true, nil
+			return Meta{}, true, false, nil
 		}
 	}
 	if probeErr == nil {
 		if probe.Incomplete {
-			return Meta{}, true, nil
+			return Meta{}, true, false, nil
 		}
 		if probe.Channels >= 2 {
 			channelLayout = "stereo_mixed"
@@ -802,12 +1021,14 @@ func buildAutoMetaFromStaged(ctx context.Context, staged *StagedFile, originalNa
 	}
 
 	var (
-		startTime time.Time
-		endedAt   string
+		startTime        time.Time
+		endedAt          string
+		timestampTrusted bool
 	)
 	switch {
 	case creationTime != nil:
 		startTime = creationTime.UTC()
+		timestampTrusted = true
 		if durationPtr != nil && *durationPtr > 0 && *durationPtr <= maxDurationMs {
 			endTime := startTime.Add(time.Duration(*durationPtr) * time.Millisecond)
 			if endTime.After(startTime) && endTime.Year() <= 9999 {
@@ -817,6 +1038,7 @@ func buildAutoMetaFromStaged(ctx context.Context, staged *StagedFile, originalNa
 	default:
 		if fnTime, ok := ParseRecordingTimestampFromFilename(originalName, loc); ok {
 			startTime = fnTime.UTC()
+			timestampTrusted = true
 			if durationPtr != nil && *durationPtr > 0 && *durationPtr <= maxDurationMs {
 				endTime := startTime.Add(time.Duration(*durationPtr) * time.Millisecond)
 				if endTime.After(startTime) && endTime.Year() <= 9999 {
@@ -824,6 +1046,8 @@ func buildAutoMetaFromStaged(ctx context.Context, staged *StagedFile, originalNa
 				}
 			}
 		} else {
+			// Fallback to filesystem ModTime is untrusted (file copy/export time != recording time).
+			timestampTrusted = false
 			endTime := info.ModTime().UTC()
 			startTime = endTime
 			if durationPtr != nil && *durationPtr > 0 && *durationPtr <= maxDurationMs {
@@ -839,6 +1063,7 @@ func buildAutoMetaFromStaged(ctx context.Context, staged *StagedFile, originalNa
 		SchemaVersion: SchemaVersion,
 		IsFinalChunk:  new(true),
 		SourceType:    sourceType,
+		SourceApp:     profile.sourceApp,
 		DeviceName:    profile.deviceName,
 		ChannelLayout: channelLayout,
 		SampleRateHz:  sampleRatePtr,
@@ -847,7 +1072,7 @@ func buildAutoMetaFromStaged(ctx context.Context, staged *StagedFile, originalNa
 		EndedAt:       endedAt,
 		DurationMs:    durationPtr,
 		SHA256:        staged.SHA256,
-	}, false, nil
+	}, false, timestampTrusted, nil
 }
 
 func hashFileSHA256(path string) (string, error) {

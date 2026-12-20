@@ -291,7 +291,7 @@ func (s *Store) ClaimNextJobOfTypes(ctx context.Context, now time.Time, leaseTTL
 
 		rows, err := tx.QueryContext(ctx, `
 			SELECT j.id, COALESCE(j.session_id, ''), COALESCE(j.asset_id, ''), COALESCE(j.raw_recording_id, ''),
-			       j.job_type, j.status, j.stage,
+			       j.job_type, j.status, j.stage, j.failed_stage,
 			       j.attempts, j.max_attempts, j.lease_until, j.last_error, j.created_at, j.updated_at,
 			       COALESCE(a.role, ''), COALESCE(a.session_id, '')
 			FROM jobs j
@@ -322,7 +322,7 @@ func (s *Store) ClaimNextJobOfTypes(ctx context.Context, now time.Time, leaseTTL
 			)
 			if err := rows.Scan(
 				&cand.ID, &cand.SessionID, &cand.AssetID, &cand.RawRecordingID,
-				&cand.JobType, &cand.Status, &cand.Stage,
+				&cand.JobType, &cand.Status, &cand.Stage, &cand.FailedStage,
 				&cand.Attempts, &cand.MaxAttempts, &leaseUntil, &cand.LastError, &cand.CreatedAt, &cand.UpdatedAt,
 				&role, &aSessID,
 			); err != nil {
@@ -467,6 +467,7 @@ func failExhaustedExpiredJobs(ctx context.Context, tx *sql.Tx, now time.Time, no
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE jobs
 				SET status = 'failed',
+				    failed_stage = CASE WHEN stage NOT IN ('', 'failed') THEN stage ELSE failed_stage END,
 				    stage = 'failed',
 				    lease_until = NULL,
 				    lease_token = '',
@@ -489,6 +490,7 @@ func failExhaustedExpiredJobs(ctx context.Context, tx *sql.Tx, now time.Time, no
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE jobs
 				SET status = 'failed',
+				    failed_stage = CASE WHEN stage NOT IN ('', 'failed') THEN stage ELSE failed_stage END,
 				    stage = 'failed',
 				    lease_until = NULL,
 				    lease_token = '',
@@ -518,6 +520,7 @@ func failExhaustedExpiredJobs(ctx context.Context, tx *sql.Tx, now time.Time, no
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE jobs
 			SET status = 'failed',
+			    failed_stage = CASE WHEN stage NOT IN ('', 'failed') THEN stage ELSE failed_stage END,
 			    stage = 'failed',
 			    lease_until = NULL,
 			    lease_token = '',
@@ -742,6 +745,7 @@ func (s *Store) FailJob(ctx context.Context, jobID, leaseToken, lastErr string, 
 		res, err := tx.ExecContext(ctx, `
 			UPDATE jobs
 			SET status = 'failed',
+			    failed_stage = CASE WHEN stage NOT IN ('', 'failed') THEN stage ELSE failed_stage END,
 			    stage = 'failed',
 			    lease_until = NULL,
 			    lease_token = '',

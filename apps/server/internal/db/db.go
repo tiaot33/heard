@@ -240,13 +240,14 @@ func ComputeWallClockRFC3339(sessionStartedAt string, offsetMs int64) string {
 }
 
 type Job struct {
-	ID             string `json:"id"`
+	ID             string `json:"job_id"`
 	SessionID      string `json:"session_id"`
 	AssetID        string `json:"asset_id"`
 	RawRecordingID string `json:"raw_recording_id,omitempty"`
 	JobType        string `json:"job_type"`
 	Status         string `json:"status"`
 	Stage          string `json:"stage"`
+	FailedStage    string `json:"failed_stage,omitempty"`
 	Attempts       int    `json:"attempts"`
 	MaxAttempts    int    `json:"max_attempts"`
 	LeaseUntil     string `json:"lease_until,omitempty"`
@@ -263,13 +264,13 @@ func (s *Store) GetJob(ctx context.Context, jobID string) (Job, error) {
 	)
 	err := s.reader.QueryRowContext(ctx, `
 		SELECT id, COALESCE(session_id, ''), COALESCE(asset_id, ''), COALESCE(raw_recording_id, ''),
-		       job_type, status, stage,
+		       job_type, status, stage, failed_stage,
 		       attempts, max_attempts, lease_until, lease_token, last_error, created_at, updated_at
 		FROM jobs
 		WHERE id = ?
 	`, jobID).Scan(
 		&j.ID, &j.SessionID, &j.AssetID, &j.RawRecordingID,
-		&j.JobType, &j.Status, &j.Stage,
+		&j.JobType, &j.Status, &j.Stage, &j.FailedStage,
 		&j.Attempts, &j.MaxAttempts, &leaseUntil, &j.LeaseToken, &j.LastError, &j.CreatedAt, &j.UpdatedAt,
 	)
 	if err != nil {
