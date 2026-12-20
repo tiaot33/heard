@@ -54,6 +54,7 @@ type fileConfig struct {
 	VAD        *vadFileConfig        `yaml:"vad"`
 	Voiceprint *voiceprintFileConfig `yaml:"voiceprint"`
 	PullSync   *pullSyncFileConfig   `yaml:"pullsync"`
+	Storage    *storageFileConfig    `yaml:"storage"`
 }
 
 type serverFileConfig struct {
@@ -164,6 +165,14 @@ type ankerLarkFileConfig struct {
 	FilterMode     *string   `yaml:"filter_mode"`
 	PollInterval   *Duration `yaml:"poll_interval"`
 	CommandTimeout *Duration `yaml:"command_timeout"`
+}
+
+type storageFileConfig struct {
+	PruneNoiseAfterDays      *int    `yaml:"prune_noise_after_days"`
+	PruneDuplicatesAfterDays *int    `yaml:"prune_duplicates_after_days"`
+	BackupDir                *string `yaml:"backup_dir"`
+	BackupIntervalHours      *int    `yaml:"backup_interval_hours"`
+	BackupKeepCount          *int    `yaml:"backup_keep_count"`
 }
 
 func (f *fileConfig) hasSecrets() bool {
@@ -297,6 +306,13 @@ func (f *fileConfig) apply(cfg *Config) {
 			applyDuration(&cfg.AnkerLarkPollInterval, al.PollInterval)
 			applyDuration(&cfg.AnkerLarkCommandTimeout, al.CommandTimeout)
 		}
+	}
+	if st := f.Storage; st != nil {
+		applyValue(&cfg.StoragePruneNoiseAfterDays, st.PruneNoiseAfterDays)
+		applyValue(&cfg.StoragePruneDuplicatesAfterDays, st.PruneDuplicatesAfterDays)
+		applyString(&cfg.StorageBackupDir, st.BackupDir)
+		applyValue(&cfg.StorageBackupIntervalHours, st.BackupIntervalHours)
+		applyValue(&cfg.StorageBackupKeepCount, st.BackupKeepCount)
 	}
 }
 

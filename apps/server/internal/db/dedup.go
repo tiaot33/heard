@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/dedup"
@@ -17,10 +18,15 @@ type dedupSessionMeta struct {
 	kind             string
 	startedAt        time.Time
 	endedAt          time.Time
+	durationMs       int64
 	status           string
 	timestampTrusted bool
 	duplicateOf      string
 	dedupDismissed   bool
+}
+
+func (m dedupSessionMeta) eligibleForDedup() bool {
+	return m.status == "done" && m.kind != SessionKindMediaOrNoise && !m.dedupDismissed && m.timestampTrusted
 }
 
 func ReconcileSessionDuplicatesTx(ctx context.Context, tx *sql.Tx, sessionID, nowStr string) error {
@@ -37,75 +43,330 @@ func ReconcileSessionDuplicatesTx(ctx context.Context, tx *sql.Tx, sessionID, no
 		return err
 	}
 
+	// Collect the initial seed set of non-dual sessions that may be affected by target:
+	// - target itself (if non-dual)
+	// - any direct duplicate children of target
+	// - target's current parent (if non-dual)
+	// - any non-dual sessions overlapping target's ±dedupCandidateMargin window
+	byID := make(map[string]dedupSessionMeta)
+	minStart := target.startedAt
+	maxEnd := target.endedAt
+	addSeed := func(m dedupSessionMeta) {
+		if _, exists := byID[m.id]; exists {
+			return
+		}
+		byID[m.id] = m
+		if m.startedAt.Before(minStart) {
+			minStart = m.startedAt
+		}
+		if m.endedAt.After(maxEnd) {
+			maxEnd = m.endedAt
+		}
+	}
+
 	if !isDual {
-		return reconcileExternalSessionTx(ctx, tx, target, nowStr)
+		addSeed(target)
+	}
+	if target.duplicateOf != "" {
+		parentDual, err := sessionIsDualTrackTx(ctx, tx, target.duplicateOf)
+		if err != nil {
+			return err
+		}
+		if !parentDual {
+			if parent, ok, err := loadDedupSessionMetaTx(ctx, tx, target.duplicateOf); err != nil {
+				return err
+			} else if ok {
+				addSeed(parent)
+			}
+		}
 	}
 
-	canServePrimary := target.status == "done" && target.kind != SessionKindMediaOrNoise && target.timestampTrusted
-	winStart := FormatTimestamp(target.startedAt.Add(-dedupCandidateMargin))
-	winEnd := FormatTimestamp(target.endedAt.Add(dedupCandidateMargin))
-
-	var rows *sql.Rows
-	if canServePrimary {
-		rows, err = tx.QueryContext(ctx, `
-			SELECT s.id, s.kind, s.started_at, s.ended_at, s.duration_ms, s.status,
-			       s.timestamp_trusted, s.duplicate_of_session_id, s.dedup_dismissed
-			FROM sessions s
-			WHERE s.id != ?
-			  AND (
-			      s.duplicate_of_session_id = ?
-			      OR (
-			          s.status = 'done'
-			          AND s.timestamp_trusted = 1
-			          AND s.kind != ?
-			          AND s.dedup_dismissed = 0
-			          AND NOT EXISTS (
-			              SELECT 1 FROM audio_assets a
-			              WHERE a.session_id = s.id AND a.role = 'primary' AND a.channel_layout = 'dual_me_remote'
-			          )
-			          AND unixepoch(s.ended_at, 'subsec') >= unixepoch(?, 'subsec')
-			          AND unixepoch(s.started_at, 'subsec') <= unixepoch(?, 'subsec')
-			      )
-			  )
-			ORDER BY unixepoch(s.started_at, 'subsec') ASC, s.id ASC
-		`, sessionID, sessionID, SessionKindMediaOrNoise, winStart, winEnd)
-	} else {
-		rows, err = tx.QueryContext(ctx, `
-			SELECT s.id, s.kind, s.started_at, s.ended_at, s.duration_ms, s.status,
-			       s.timestamp_trusted, s.duplicate_of_session_id, s.dedup_dismissed
-			FROM sessions s
-			WHERE s.id != ?
-			  AND (
-			      s.duplicate_of_session_id = ?
-			      OR (
-			          s.status = 'done'
-			          AND s.duplicate_of_session_id != ''
-			          AND NOT EXISTS (
-			              SELECT 1 FROM audio_assets a
-			              WHERE a.session_id = s.id AND a.role = 'primary' AND a.channel_layout = 'dual_me_remote'
-			          )
-			          AND unixepoch(s.ended_at, 'subsec') >= unixepoch(?, 'subsec')
-			          AND unixepoch(s.started_at, 'subsec') <= unixepoch(?, 'subsec')
-			      )
-			  )
-			ORDER BY unixepoch(s.started_at, 'subsec') ASC, s.id ASC
-		`, sessionID, sessionID, winStart, winEnd)
-	}
+	// Direct duplicate children of target (regardless of window, e.g. if timestamps changed)
+	childRows, err := tx.QueryContext(ctx, `
+		SELECT s.id, s.kind, s.started_at, s.ended_at, s.duration_ms, s.status,
+		       s.timestamp_trusted, s.duplicate_of_session_id, s.dedup_dismissed
+		FROM sessions s
+		WHERE s.duplicate_of_session_id = ?
+		  AND NOT EXISTS (
+		      SELECT 1 FROM audio_assets a
+		      WHERE a.session_id = s.id AND a.role = 'primary' AND a.channel_layout = 'dual_me_remote'
+		  )
+		ORDER BY unixepoch(s.started_at, 'subsec') ASC, s.id ASC
+	`, sessionID)
 	if err != nil {
-		return fmt.Errorf("query candidate external sessions for dedup: %w", err)
+		return fmt.Errorf("query direct duplicate children for %s: %w", sessionID, err)
 	}
-
-	externals, err := collectDedupSessionMetas(rows)
+	children, err := collectDedupSessionMetas(childRows)
 	if err != nil {
 		return err
 	}
+	for _, ch := range children {
+		addSeed(ch)
+	}
 
-	for _, ext := range externals {
-		if err := reconcileExternalSessionTx(ctx, tx, ext, nowStr); err != nil {
-			return err
+	// Query overlapping non-dual sessions around [minStart - margin, maxEnd + margin].
+	if err := loadOverlappingNonDualIntoMapTx(ctx, tx, minStart, maxEnd, byID, &minStart, &maxEnd); err != nil {
+		return err
+	}
+
+	// One additional expansion pass so peers of newly added siblings are reconciled together.
+	if err := loadOverlappingNonDualIntoMapTx(ctx, tx, minStart, maxEnd, byID, &minStart, &maxEnd); err != nil {
+		return err
+	}
+
+	if len(byID) == 0 {
+		return nil
+	}
+
+	nonDuals := make([]dedupSessionMeta, 0, len(byID))
+	for _, m := range byID {
+		nonDuals = append(nonDuals, m)
+	}
+	slices.SortFunc(nonDuals, func(a, b dedupSessionMeta) int {
+		if c := a.startedAt.Compare(b.startedAt); c != 0 {
+			return c
+		}
+		if a.id < b.id {
+			return -1
+		}
+		if a.id > b.id {
+			return 1
+		}
+		return 0
+	})
+
+	return reconcileNonDualGroupTx(ctx, tx, nonDuals, nowStr)
+}
+
+// ReconcileWindowNonDualDuplicatesTx reconciles all non-dual sessions overlapping
+// [startedAt - margin, endedAt + margin], used e.g. after deleting a session.
+func ReconcileWindowNonDualDuplicatesTx(ctx context.Context, tx *sql.Tx, startedAt, endedAt time.Time, nowStr string) error {
+	byID := make(map[string]dedupSessionMeta)
+	minStart := startedAt
+	maxEnd := endedAt
+	if err := loadOverlappingNonDualIntoMapTx(ctx, tx, minStart, maxEnd, byID, &minStart, &maxEnd); err != nil {
+		return err
+	}
+	if len(byID) == 0 {
+		return nil
+	}
+	nonDuals := make([]dedupSessionMeta, 0, len(byID))
+	for _, m := range byID {
+		nonDuals = append(nonDuals, m)
+	}
+	slices.SortFunc(nonDuals, func(a, b dedupSessionMeta) int {
+		if c := a.startedAt.Compare(b.startedAt); c != 0 {
+			return c
+		}
+		if a.id < b.id {
+			return -1
+		}
+		if a.id > b.id {
+			return 1
+		}
+		return 0
+	})
+	return reconcileNonDualGroupTx(ctx, tx, nonDuals, nowStr)
+}
+
+func loadOverlappingNonDualIntoMapTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	windowStart, windowEnd time.Time,
+	byID map[string]dedupSessionMeta,
+	minStart, maxEnd *time.Time,
+) error {
+	winStart := FormatTimestamp(windowStart.Add(-dedupCandidateMargin))
+	winEnd := FormatTimestamp(windowEnd.Add(dedupCandidateMargin))
+	rows, err := tx.QueryContext(ctx, `
+		SELECT s.id, s.kind, s.started_at, s.ended_at, s.duration_ms, s.status,
+		       s.timestamp_trusted, s.duplicate_of_session_id, s.dedup_dismissed
+		FROM sessions s
+		WHERE NOT EXISTS (
+		      SELECT 1 FROM audio_assets a
+		      WHERE a.session_id = s.id AND a.role = 'primary' AND a.channel_layout = 'dual_me_remote'
+		  )
+		  AND (
+		      (s.status = 'done' AND s.timestamp_trusted = 1 AND s.kind != ? AND s.dedup_dismissed = 0)
+		      OR s.duplicate_of_session_id != ''
+		  )
+		  AND unixepoch(s.ended_at, 'subsec') >= unixepoch(?, 'subsec')
+		  AND unixepoch(s.started_at, 'subsec') <= unixepoch(?, 'subsec')
+		ORDER BY unixepoch(s.started_at, 'subsec') ASC, s.id ASC
+	`, SessionKindMediaOrNoise, winStart, winEnd)
+	if err != nil {
+		return fmt.Errorf("query overlapping non-dual sessions for dedup: %w", err)
+	}
+	metas, err := collectDedupSessionMetas(rows)
+	if err != nil {
+		return err
+	}
+	for _, m := range metas {
+		if _, exists := byID[m.id]; exists {
+			continue
+		}
+		byID[m.id] = m
+		if m.startedAt.Before(*minStart) {
+			*minStart = m.startedAt
+		}
+		if m.endedAt.After(*maxEnd) {
+			*maxEnd = m.endedAt
 		}
 	}
 	return nil
+}
+
+func reconcileNonDualGroupTx(ctx context.Context, tx *sql.Tx, nonDuals []dedupSessionMeta, nowStr string) error {
+	segCache := make(map[string][]dedup.Segment, len(nonDuals))
+	loadSegs := func(sid string) ([]dedup.Segment, error) {
+		if cached, ok := segCache[sid]; ok {
+			return cached, nil
+		}
+		segs, err := loadDedupSegmentsTx(ctx, tx, sid)
+		if err != nil {
+			return nil, err
+		}
+		segCache[sid] = segs
+		return segs, nil
+	}
+
+	desiredDupOf := make(map[string]string, len(nonDuals))
+	var tier2Pool []dedup.CrossSourceCandidate
+
+	// Tier 1: Dual-track sessions always beat non-dual sessions.
+	for _, ext := range nonDuals {
+		if !ext.eligibleForDedup() {
+			desiredDupOf[ext.id] = ""
+			continue
+		}
+
+		dualPrimary, err := matchDualTrackPrimaryTx(ctx, tx, ext, loadSegs)
+		if err != nil {
+			return err
+		}
+		if dualPrimary != "" {
+			desiredDupOf[ext.id] = dualPrimary
+			continue
+		}
+
+		// Not covered by any dual-track session -> eligible for Tier 2 non-dual cross-source dedup.
+		extSegs, err := loadSegs(ext.id)
+		if err != nil {
+			return err
+		}
+		desiredDupOf[ext.id] = ""
+		if len(extSegs) > 0 {
+			tier2Pool = append(tier2Pool, dedup.CrossSourceCandidate{
+				Input: dedup.SessionInput{
+					SessionID: ext.id,
+					StartedAt: ext.startedAt,
+					EndedAt:   ext.endedAt,
+					Segments:  extSegs,
+				},
+				DurationMs:       ext.durationMs,
+				TimestampTrusted: ext.timestampTrusted,
+				SpeakerCount:     dedup.CountDistinctSpeakers(extSegs),
+				EffectiveChars:   dedup.ComputeEffectiveChars(extSegs),
+			})
+		}
+	}
+
+	// Tier 2: Non-dual vs non-dual cross-source deduplication (e.g. Plaud + Anker).
+	if len(tier2Pool) >= 2 {
+		folded := dedup.ResolveNonDualDuplicates(tier2Pool, dedup.DefaultOptions())
+		for dupID, primaryID := range folded {
+			desiredDupOf[dupID] = primaryID
+		}
+	}
+
+	for _, ext := range nonDuals {
+		newDupOf := desiredDupOf[ext.id]
+		if newDupOf != ext.duplicateOf {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE sessions
+				SET duplicate_of_session_id = ?, updated_at = ?
+				WHERE id = ?
+			`, newDupOf, nowStr, ext.id); err != nil {
+				return fmt.Errorf("update duplicate_of_session_id for %s: %w", ext.id, err)
+			}
+		}
+	}
+	return nil
+}
+
+func matchDualTrackPrimaryTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	ext dedupSessionMeta,
+	loadSegs func(string) ([]dedup.Segment, error),
+) (string, error) {
+	winStart := FormatTimestamp(ext.startedAt.Add(-dedupCandidateMargin))
+	winEnd := FormatTimestamp(ext.endedAt.Add(dedupCandidateMargin))
+	rows, err := tx.QueryContext(ctx, `
+		SELECT s.id, s.kind, s.started_at, s.ended_at, s.duration_ms, s.status,
+		       s.timestamp_trusted, s.duplicate_of_session_id, s.dedup_dismissed
+		FROM sessions s
+		WHERE s.id != ?
+		  AND s.status = 'done'
+		  AND s.timestamp_trusted = 1
+		  AND s.kind != ?
+		  AND EXISTS (
+		      SELECT 1 FROM audio_assets a
+		      WHERE a.session_id = s.id AND a.role = 'primary' AND a.channel_layout = 'dual_me_remote'
+		  )
+		  AND unixepoch(s.ended_at, 'subsec') >= unixepoch(?, 'subsec')
+		  AND unixepoch(s.started_at, 'subsec') <= unixepoch(?, 'subsec')
+		ORDER BY unixepoch(s.started_at, 'subsec') ASC, s.id ASC
+	`, ext.id, SessionKindMediaOrNoise, winStart, winEnd)
+	if err != nil {
+		return "", fmt.Errorf("query candidate dual sessions for %s: %w", ext.id, err)
+	}
+	dualMetas, err := collectDedupSessionMetas(rows)
+	if err != nil {
+		return "", err
+	}
+	if len(dualMetas) == 0 {
+		return "", nil
+	}
+
+	extSegs, err := loadSegs(ext.id)
+	if err != nil {
+		return "", err
+	}
+	if len(extSegs) == 0 {
+		return "", nil
+	}
+
+	dualInputs := make([]dedup.SessionInput, 0, len(dualMetas))
+	for _, dm := range dualMetas {
+		dSegs, err := loadSegs(dm.id)
+		if err != nil {
+			return "", err
+		}
+		if len(dSegs) == 0 {
+			continue
+		}
+		dualInputs = append(dualInputs, dedup.SessionInput{
+			SessionID: dm.id,
+			StartedAt: dm.startedAt,
+			EndedAt:   dm.endedAt,
+			Segments:  dSegs,
+		})
+	}
+	if len(dualInputs) == 0 {
+		return "", nil
+	}
+
+	res := dedup.Analyze(dedup.SessionInput{
+		SessionID: ext.id,
+		StartedAt: ext.startedAt,
+		EndedAt:   ext.endedAt,
+		Segments:  extSegs,
+	}, dualInputs, dedup.DefaultOptions())
+	if res.IsDuplicate {
+		return res.PrimaryDualSessionID, nil
+	}
+	return "", nil
 }
 
 func collectDedupSessionMetas(rows *sql.Rows) ([]dedupSessionMeta, error) {
@@ -128,108 +389,6 @@ func collectDedupSessionMetas(rows *sql.Rows) ([]dedupSessionMeta, error) {
 		return nil, fmt.Errorf("close candidate sessions: %w", err)
 	}
 	return out, nil
-}
-
-func reconcileExternalSessionTx(ctx context.Context, tx *sql.Tx, ext dedupSessionMeta, nowStr string) error {
-	if ext.status != "done" || ext.kind == SessionKindMediaOrNoise || ext.dedupDismissed || !ext.timestampTrusted {
-		if ext.duplicateOf != "" {
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE sessions SET duplicate_of_session_id = '', updated_at = ? WHERE id = ?
-			`, nowStr, ext.id); err != nil {
-				return fmt.Errorf("clear duplicate_of_session_id for %s: %w", ext.id, err)
-			}
-		}
-		return nil
-	}
-
-	winStart := FormatTimestamp(ext.startedAt.Add(-dedupCandidateMargin))
-	winEnd := FormatTimestamp(ext.endedAt.Add(dedupCandidateMargin))
-	rows, err := tx.QueryContext(ctx, `
-		SELECT s.id, s.kind, s.started_at, s.ended_at, s.duration_ms, s.status,
-		       s.timestamp_trusted, s.duplicate_of_session_id, s.dedup_dismissed
-		FROM sessions s
-		WHERE s.id != ?
-		  AND s.status = 'done'
-		  AND s.timestamp_trusted = 1
-		  AND s.kind != ?
-		  AND EXISTS (
-		      SELECT 1 FROM audio_assets a
-		      WHERE a.session_id = s.id AND a.role = 'primary' AND a.channel_layout = 'dual_me_remote'
-		  )
-		  AND unixepoch(s.ended_at, 'subsec') >= unixepoch(?, 'subsec')
-		  AND unixepoch(s.started_at, 'subsec') <= unixepoch(?, 'subsec')
-		ORDER BY unixepoch(s.started_at, 'subsec') ASC, s.id ASC
-	`, ext.id, SessionKindMediaOrNoise, winStart, winEnd)
-	if err != nil {
-		return fmt.Errorf("query candidate dual sessions for %s: %w", ext.id, err)
-	}
-
-	var dualMetas []dedupSessionMeta
-	for rows.Next() {
-		meta, valid, scanErr := scanDedupSessionMeta(rows)
-		if scanErr != nil {
-			_ = rows.Close()
-			return fmt.Errorf("scan candidate dual session: %w", scanErr)
-		}
-		if valid {
-			dualMetas = append(dualMetas, meta)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return fmt.Errorf("iterate candidate dual sessions: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("close candidate dual sessions: %w", err)
-	}
-
-	var newDupOf string
-	if len(dualMetas) > 0 {
-		extSegs, err := loadDedupSegmentsTx(ctx, tx, ext.id)
-		if err != nil {
-			return err
-		}
-		if len(extSegs) > 0 {
-			dualInputs := make([]dedup.SessionInput, 0, len(dualMetas))
-			for _, dm := range dualMetas {
-				dSegs, err := loadDedupSegmentsTx(ctx, tx, dm.id)
-				if err != nil {
-					return err
-				}
-				if len(dSegs) == 0 {
-					continue
-				}
-				dualInputs = append(dualInputs, dedup.SessionInput{
-					SessionID: dm.id,
-					StartedAt: dm.startedAt,
-					EndedAt:   dm.endedAt,
-					Segments:  dSegs,
-				})
-			}
-			if len(dualInputs) > 0 {
-				res := dedup.Analyze(dedup.SessionInput{
-					SessionID: ext.id,
-					StartedAt: ext.startedAt,
-					EndedAt:   ext.endedAt,
-					Segments:  extSegs,
-				}, dualInputs, dedup.DefaultOptions())
-				if res.IsDuplicate {
-					newDupOf = res.PrimaryDualSessionID
-				}
-			}
-		}
-	}
-
-	if newDupOf != ext.duplicateOf {
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE sessions
-			SET duplicate_of_session_id = ?, updated_at = ?
-			WHERE id = ?
-		`, newDupOf, nowStr, ext.id); err != nil {
-			return fmt.Errorf("update duplicate_of_session_id for %s: %w", ext.id, err)
-		}
-	}
-	return nil
 }
 
 func sessionIsDualTrackTx(ctx context.Context, tx *sql.Tx, sessionID string) (bool, error) {
@@ -291,6 +450,10 @@ func scanDedupSessionMeta(scanner interface{ Scan(...any) error }) (dedupSession
 	}
 	meta.startedAt = st
 	meta.endedAt = et
+	meta.durationMs = durationMs
+	if meta.durationMs <= 0 {
+		meta.durationMs = et.Sub(st).Milliseconds()
+	}
 	meta.timestampTrusted = tsTrustedInt != 0
 	meta.dedupDismissed = dedupDismissInt != 0
 	return meta, true, nil

@@ -1,14 +1,17 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"uuid"
@@ -740,5 +743,200 @@ func TestEditDraftsSchemaMigrationAddsKindAndTags(t *testing.T) {
 		VALUES ('d-invalid', 's-draft-mig', 'update_todos', '{}', 'pending_review', ?)
 	`, now); err == nil {
 		t.Fatal("expected CHECK constraint to still reject invalid edit_type")
+	}
+}
+
+func TestStoreBackupToIntegrityPermissionsAndGuards(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "heard.db")
+	store, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	now := FormatTimestamp(time.Now().UTC())
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, source_type, started_at, ended_at, status, created_at, updated_at)
+		VALUES ('sess-bak-1', '热备份校验会话', 'manual_import', ?, ?, 'done', ?, ?)
+	`, now, now, now, now); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	if err := store.BackupTo(ctx, dbPath); err == nil {
+		t.Fatal("expected BackupTo to reject overwriting live database")
+	}
+
+	if runtime.GOOS != "windows" {
+		linkTarget := filepath.Join(dir, "outside.db")
+		linkPath := filepath.Join(dir, "link.db")
+		if err := os.Symlink(linkTarget, linkPath); err == nil {
+			if err := store.BackupTo(ctx, linkPath); err == nil {
+				t.Fatal("expected BackupTo to reject symlink destination")
+			}
+		}
+	}
+
+	destPath := filepath.Join(dir, "backups", "heard-backup-test.db")
+	if err := store.BackupTo(ctx, destPath); err != nil {
+		t.Fatalf("BackupTo: %v", err)
+	}
+
+	info, err := os.Stat(destPath)
+	if err != nil {
+		t.Fatalf("stat backup: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("backup file mode = %04o, want 0600", info.Mode().Perm())
+	}
+
+	checkDB, err := sql.Open("sqlite", buildDSN(destPath, false))
+	if err != nil {
+		t.Fatalf("open backup db: %v", err)
+	}
+	defer checkDB.Close()
+
+	var integrity string
+	if err := checkDB.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&integrity); err != nil {
+		t.Fatalf("PRAGMA integrity_check: %v", err)
+	}
+	if !strings.EqualFold(integrity, "ok") {
+		t.Fatalf("PRAGMA integrity_check = %q, want ok", integrity)
+	}
+
+	var title string
+	if err := checkDB.QueryRowContext(ctx, `SELECT title FROM sessions WHERE id = 'sess-bak-1'`).Scan(&title); err != nil {
+		t.Fatalf("read backed-up session: %v", err)
+	}
+	if title != "热备份校验会话" {
+		t.Fatalf("backed-up title = %q, want 热备份校验会话", title)
+	}
+}
+
+func TestPerfBackupToConcurrentReadersP95LatencyAndIntegrity(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	store, err := Open(ctx, filepath.Join(dir, "perf-backup.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	now := FormatTimestamp(time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC))
+	blob := make([]byte, 512*4)
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		for s := range 80 {
+			sid := fmt.Sprintf("perf-s-%03d", s)
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, summary, created_at, updated_at)
+				VALUES (?, ?, 'desktop_macos', ?, ?, 1800000, 'done', '性能压测摘要内容', ?, ?)
+			`, sid, fmt.Sprintf("周会 #%d", s), now, now, now, now); err != nil {
+				return err
+			}
+			for i := range 40 {
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+					VALUES (?, '', ?, 'spk_0', 'mixed', ?, ?, '讨论低配小盘服务端在线热备份与并发读延迟优化方案。', 0.95, ?)
+				`, sid, i, i*5000, (i+1)*5000, now); err != nil {
+					return err
+				}
+			}
+			for c := range 4 {
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, embedding_model, embedding_dim, embedding_blob, created_at)
+					VALUES (?, ?, ?, ?, ?, '["spk_0"]', '并发热备份压测语义块', 'emb-test', 512, ?, ?)
+				`, fmt.Sprintf("ch-%03d-%d", s, c), sid, c, c*30000, (c+1)*30000, blob, now); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed perf db: %v", err)
+	}
+
+	stopLoad := make(chan struct{})
+	var (
+		latMu     sync.Mutex
+		latencies []time.Duration
+		readErrs  atomic.Int64
+		wg        sync.WaitGroup
+	)
+
+	for r := range 4 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stopLoad:
+					return
+				default:
+				}
+				sid := fmt.Sprintf("perf-s-%03d", (worker*17+i)%80)
+				start := time.Now()
+				var cnt int
+				err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM transcript_segments WHERE session_id = ?`, sid).Scan(&cnt)
+				d := time.Since(start)
+				if err != nil {
+					readErrs.Add(1)
+					continue
+				}
+				latMu.Lock()
+				latencies = append(latencies, d)
+				latMu.Unlock()
+			}
+		}(r)
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopLoad:
+				return
+			default:
+			}
+			_ = store.WriteTx(ctx, func(tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, `UPDATE sessions SET updated_at = ? WHERE id = 'perf-s-000'`, FormatTimestamp(time.Now().UTC()))
+				return err
+			})
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	backupPath := filepath.Join(dir, "backups", "perf-hot-backup.db")
+	backupStart := time.Now()
+	backupErr := store.BackupTo(ctx, backupPath)
+	backupElapsed := time.Since(backupStart)
+
+	close(stopLoad)
+	wg.Wait()
+
+	if backupErr != nil {
+		t.Fatalf("BackupTo under concurrent load failed: %v", backupErr)
+	}
+	if errs := readErrs.Load(); errs > 0 {
+		t.Fatalf("concurrent reader encountered %d errors during BackupTo", errs)
+	}
+	if len(latencies) == 0 {
+		t.Fatal("expected concurrent reader latency samples")
+	}
+
+	slices.Sort(latencies)
+	p95Idx := min(len(latencies)-1, int(float64(len(latencies))*0.95))
+	p95 := latencies[p95Idx]
+	t.Logf("VACUUM INTO hot backup: backup_elapsed=%v, reader_samples=%d, concurrent_read_p95=%v (gate < 50ms)",
+		backupElapsed, len(latencies), p95)
+
+	if p95 >= 50*time.Millisecond {
+		t.Fatalf("concurrent reader p95 latency %v >= 50ms during VACUUM INTO", p95)
+	}
+
+	if err := verifySQLiteIntegrity(context.Background(), backupPath); err != nil {
+		t.Fatalf("backup integrity check failed: %v", err)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	_ "time/tzdata"
 	"unicode"
@@ -47,6 +48,7 @@ const (
 var (
 	ErrNotFound = errors.New("not found")
 	ErrConflict = errors.New("conflict")
+	ErrGone     = errors.New("gone")
 )
 
 type ValidationError struct {
@@ -65,6 +67,8 @@ type Service struct {
 	store           *db.Store
 	searcher        *search.Searcher
 	vp              VoiceprintConfig
+	storageCfg      StorageOpsConfig
+	backupMu        sync.Mutex
 	defaultLoc      *time.Location
 	runtimeStatusFn func() PipelineRuntimeStatus
 	now             func() time.Time
@@ -551,6 +555,10 @@ type SessionOverview struct {
 	Tags                 []string              `json:"tags"`
 	Speakers             []SpeakerOverview     `json:"speakers"`
 	Stats                stats.SessionStats    `json:"stats"`
+	EchoDetected         bool                  `json:"echo_detected,omitzero"`
+	EchoSegmentsRemoved  int                   `json:"echo_segments_removed,omitzero"`
+	EchoBleedRatio       float64               `json:"echo_bleed_ratio,omitzero"`
+	AudioPruned          bool                  `json:"audio_pruned,omitzero"`
 	TranscriptTotalPages int                   `json:"transcript_total_pages"`
 	PendingDrafts        []PendingDraftSummary `json:"pending_drafts"`
 	PendingDraftsCount   int                   `json:"pending_drafts_count"`
@@ -652,6 +660,11 @@ func (s *Service) GetSessionOverview(ctx context.Context, sessionID string) (Ses
 	}
 	sessStats = stats.ApplySelfStatsFromSessionSpeakers(sessStats, dbSpeakers)
 
+	qFlags, err := s.store.GetSessionQualityFlags(ctx, sessionID)
+	if err != nil {
+		return SessionOverview{}, fmt.Errorf("get session quality flags: %w", err)
+	}
+
 	return SessionOverview{
 		SessionID:            sess.ID,
 		Title:                sess.Title,
@@ -670,6 +683,10 @@ func (s *Service) GetSessionOverview(ctx context.Context, sessionID string) (Ses
 		Tags:                 parseNormalizedTagsJSON(sess.TagsJSON),
 		Speakers:             speakers,
 		Stats:                sessStats,
+		EchoDetected:         qFlags.EchoDetected,
+		EchoSegmentsRemoved:  qFlags.EchoSegmentsRemoved,
+		EchoBleedRatio:       qFlags.EchoBleedRatio,
+		AudioPruned:          qFlags.AudioPruned,
 		TranscriptTotalPages: len(pages),
 		PendingDrafts:        pendingDrafts,
 		PendingDraftsCount:   pendingCount,
@@ -691,6 +708,7 @@ type SessionAudioAsset struct {
 	EndedAt          string `json:"ended_at"`
 	SourceOffsetMs   int64  `json:"source_offset_ms,omitzero"`
 	SourceEndMs      int64  `json:"source_end_ms,omitzero"`
+	AudioPruned      bool   `json:"audio_pruned,omitzero"`
 }
 
 func (s *Service) ListSessionAudioAssets(ctx context.Context, sessionID string) ([]SessionAudioAsset, error) {
@@ -709,6 +727,10 @@ func (s *Service) ListSessionAudioAssets(ctx context.Context, sessionID string) 
 	if err != nil {
 		return nil, fmt.Errorf("list session audio assets: %w", err)
 	}
+	prunedMap, err := s.store.GetAudioAssetPrunedMap(ctx, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("get audio asset pruned flags: %w", err)
+	}
 	out := make([]SessionAudioAsset, len(assets))
 	for i, a := range assets {
 		out[i] = SessionAudioAsset{
@@ -726,6 +748,7 @@ func (s *Service) ListSessionAudioAssets(ctx context.Context, sessionID string) 
 			EndedAt:          a.EndedAt,
 			SourceOffsetMs:   a.SourceOffsetMs,
 			SourceEndMs:      a.SourceEndMs,
+			AudioPruned:      prunedMap[a.ID],
 		}
 	}
 	return out, nil
@@ -749,6 +772,9 @@ func (s *Service) ResolveSessionAudioAsset(ctx context.Context, sessionID, asset
 		if asset.SessionID != sessionID {
 			return db.AudioAsset{}, fmt.Errorf("audio asset %q for session %q: %w", assetID, sessionID, ErrNotFound)
 		}
+		if pruned, pErr := s.store.IsAudioAssetPruned(ctx, asset.ID); pErr == nil && pruned {
+			return db.AudioAsset{}, fmt.Errorf("audio for session %q has been pruned; transcript remains intact: %w", sessionID, ErrGone)
+		}
 		return asset, nil
 	}
 
@@ -758,6 +784,9 @@ func (s *Service) ResolveSessionAudioAsset(ctx context.Context, sessionID, asset
 		}
 		return db.AudioAsset{}, fmt.Errorf("get session: %w", err)
 	}
+	if qFlags, qErr := s.store.GetSessionQualityFlags(ctx, sessionID); qErr == nil && qFlags.AudioPruned {
+		return db.AudioAsset{}, fmt.Errorf("audio for session %q has been pruned; transcript remains intact: %w", sessionID, ErrGone)
+	}
 
 	assets, err := s.store.ListSessionAudioAssets(ctx, sessionID)
 	if err != nil {
@@ -765,6 +794,9 @@ func (s *Service) ResolveSessionAudioAsset(ctx context.Context, sessionID, asset
 	}
 	if len(assets) == 0 {
 		return db.AudioAsset{}, fmt.Errorf("audio assets for session %q: %w", sessionID, ErrNotFound)
+	}
+	if pruned, pErr := s.store.IsAudioAssetPruned(ctx, assets[0].ID); pErr == nil && pruned {
+		return db.AudioAsset{}, fmt.Errorf("audio for session %q has been pruned; transcript remains intact: %w", sessionID, ErrGone)
 	}
 	return assets[0], nil
 }

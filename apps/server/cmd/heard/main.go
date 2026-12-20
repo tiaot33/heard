@@ -514,6 +514,11 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 		store,
 		emb,
 		service.WithLocation(loc),
+		service.WithStorageOps(service.StorageOpsConfig{
+			ArchiveDir:      cfg.ArchiveDir(),
+			BackupDir:       cfg.BackupDir(),
+			BackupKeepCount: cfg.StorageBackupKeepCount,
+		}),
 		service.WithVoiceprint(buildServiceVoiceprintConfig(cfg, vpResolved, vpThresholds, localInferMonitor)),
 		service.WithRuntimeStatus(func() service.PipelineRuntimeStatus {
 			caps := buildCapabilitiesSnapshot(cfg, localInferMonitor, vpResolved)
@@ -629,6 +634,27 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 		)
 		wg.Go(func() {
 			pullScheduler.Run(ctx)
+		})
+	}
+	if cfg.StoragePruneNoiseAfterDays > 0 || cfg.StoragePruneDuplicatesAfterDays > 0 || cfg.StorageBackupIntervalHours > 0 {
+		maintCfg := service.StorageMaintenanceConfig{
+			ArchiveDir:              cfg.ArchiveDir(),
+			PruneNoiseAfterDays:     cfg.StoragePruneNoiseAfterDays,
+			PruneDuplicatesAfterDay: cfg.StoragePruneDuplicatesAfterDays,
+			BackupDir:               cfg.BackupDir(),
+			BackupInterval:          time.Duration(cfg.StorageBackupIntervalHours) * time.Hour,
+			BackupKeepCount:         cfg.StorageBackupKeepCount,
+			Logger:                  logger,
+		}
+		logger.Info("storage maintenance scheduler enabled",
+			"prune_noise_after_days", cfg.StoragePruneNoiseAfterDays,
+			"prune_duplicates_after_days", cfg.StoragePruneDuplicatesAfterDays,
+			"backup_interval_hours", cfg.StorageBackupIntervalHours,
+			"backup_keep_count", cfg.StorageBackupKeepCount,
+			"backup_dir", cfg.BackupDir(),
+		)
+		wg.Go(func() {
+			appSvc.RunStorageMaintenance(ctx, maintCfg)
 		})
 	}
 

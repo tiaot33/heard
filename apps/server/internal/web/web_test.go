@@ -1262,3 +1262,59 @@ func TestEmbeddedOpsContainsComputeNodeAndBulkRetryUI(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamAudioReturns410GoneWhenPrunedWhileTranscriptRemains200(t *testing.T) {
+	ctx := t.Context()
+	fx := newTestFixture(t)
+
+	ts := "2026-12-20T10:00:00Z"
+	if _, err := fx.store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, summary, audio_pruned, created_at, updated_at)
+		VALUES ('sess-pruned', '已瘦身噪声会话', 'media_or_noise', 'offline_bean', ?, ?, 60000, 'asset-pruned', 'done', '摘要保留', 1, ?, ?)
+	`, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed pruned session: %v", err)
+	}
+	if _, err := fx.store.Writer().ExecContext(ctx, `
+		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, audio_pruned, created_at)
+		VALUES ('asset-pruned', 'sess-pruned', 'primary', 'offline_bean', 'mono_mixed', 'ogg_opus', ?, ?, 60000, 'sha-pruned', 1024, 'archive/2026/12/pruned.ogg', '{}', 1, ?)
+	`, ts, ts, ts); err != nil {
+		t.Fatalf("seed pruned asset: %v", err)
+	}
+	if _, err := fx.store.Writer().ExecContext(ctx, `
+		INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+		VALUES ('sess-pruned', 'asset-pruned', 0, 'spk_0', 'mixed', 0, 5000, '音频清理后逐字稿仍可正常查看。', 0.9, ?)
+	`, ts); err != nil {
+		t.Fatalf("seed transcript segment: %v", err)
+	}
+
+	// Audio streaming returns 410 Gone with clear JSON body.
+	audioReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, fx.ts.URL+"/api/v1/sessions/sess-pruned/audio", nil)
+	audioReq.Header.Set("Authorization", "Bearer "+fx.token)
+	audioResp, err := http.DefaultClient.Do(audioReq)
+	if err != nil {
+		t.Fatalf("GET pruned audio: %v", err)
+	}
+	audioBody, _ := io.ReadAll(audioResp.Body)
+	_ = audioResp.Body.Close()
+	if audioResp.StatusCode != http.StatusGone {
+		t.Fatalf("GET pruned audio status = %d, want 410; body=%s", audioResp.StatusCode, audioBody)
+	}
+	if !strings.Contains(string(audioBody), "pruned") {
+		t.Fatalf("expected 410 body to explain audio was pruned, got %s", audioBody)
+	}
+
+	// Session detail and transcript still return 200 OK.
+	for _, path := range []string{"/api/v1/sessions/sess-pruned", "/api/v1/sessions/sess-pruned/transcript"} {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fx.ts.URL+path, nil)
+		req.Header.Set("Authorization", "Bearer "+fx.token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200; body=%s", path, resp.StatusCode, body)
+		}
+	}
+}

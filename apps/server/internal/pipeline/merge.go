@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
+	"github.com/tiaot33/heard/apps/server/internal/dedup"
 	"github.com/tiaot33/heard/apps/server/internal/provider"
 	"github.com/tiaot33/heard/apps/server/internal/stats"
 )
@@ -19,9 +20,65 @@ const (
 )
 
 func MergeDualTrackSegments(sessionID string, left, right []provider.ASRSegment, createdAt string) []db.TranscriptSegment {
-	merged := make([]db.TranscriptSegment, 0, len(left)+len(right))
+	merged, _ := MergeDualTrackSegmentsWithEchoDedup(sessionID, left, right, createdAt)
+	return merged
+}
 
-	for _, seg := range left {
+func MergeDualTrackSegmentsWithEchoDedup(sessionID string, left, right []provider.ASRSegment, createdAt string) ([]db.TranscriptSegment, dedup.EchoAnalysis) {
+	var (
+		leftDedup  = make([]dedup.Segment, 0, len(left))
+		rightDedup = make([]dedup.Segment, 0, len(right))
+		leftOrig   = make([]int, 0, len(left))
+	)
+	for i, seg := range left {
+		text := strings.TrimSpace(seg.Text)
+		if text == "" {
+			continue
+		}
+		startMs := max(int64(0), seg.StartMs)
+		endMs := max(startMs, seg.EndMs)
+		leftDedup = append(leftDedup, dedup.Segment{
+			ID:           int64(i + 1),
+			SpeakerLabel: stats.SelfSpeakerLabel,
+			Channel:      ChannelLeft,
+			StartMs:      startMs,
+			EndMs:        endMs,
+			Text:         text,
+		})
+		leftOrig = append(leftOrig, i)
+	}
+	remoteNorm := normalizeSpeakerLabels(right)
+	for i, seg := range right {
+		text := strings.TrimSpace(seg.Text)
+		if text == "" {
+			continue
+		}
+		startMs := max(int64(0), seg.StartMs)
+		endMs := max(startMs, seg.EndMs)
+		rightDedup = append(rightDedup, dedup.Segment{
+			ID:           int64(i + 1),
+			SpeakerLabel: remoteNorm[i],
+			Channel:      ChannelRight,
+			StartMs:      startMs,
+			EndMs:        endMs,
+			Text:         text,
+		})
+	}
+
+	echoRes := dedup.AnalyzeDualTrackEcho(leftDedup, rightDedup, dedup.DefaultEchoOptions())
+	removedOrig := make(map[int]bool, len(echoRes.RemovedLeftIndices))
+	for _, idx := range echoRes.RemovedLeftIndices {
+		if idx >= 0 && idx < len(leftOrig) {
+			removedOrig[leftOrig[idx]] = true
+		}
+	}
+
+	merged := make([]db.TranscriptSegment, 0, len(left)+len(right)-len(removedOrig))
+
+	for i, seg := range left {
+		if removedOrig[i] {
+			continue
+		}
 		text := strings.TrimSpace(seg.Text)
 		if text == "" {
 			continue
@@ -40,7 +97,6 @@ func MergeDualTrackSegments(sessionID string, left, right []provider.ASRSegment,
 		})
 	}
 
-	remoteNorm := normalizeSpeakerLabels(right)
 	for i, seg := range right {
 		text := strings.TrimSpace(seg.Text)
 		if text == "" {
@@ -73,7 +129,7 @@ func MergeDualTrackSegments(sessionID string, left, right []provider.ASRSegment,
 	for i := range merged {
 		merged[i].Seq = i
 	}
-	return merged
+	return merged, echoRes
 }
 
 func NormalizeMixedSegments(sessionID string, segs []provider.ASRSegment, createdAt string) []db.TranscriptSegment {

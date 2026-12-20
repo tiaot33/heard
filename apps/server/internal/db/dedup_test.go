@@ -523,3 +523,129 @@ func TestFailedOrInvalidatedDualReevaluatesFoldedChildren(t *testing.T) {
 		t.Fatalf("bean-f must resurface when failed dual-f is marked media_or_noise, got (%+v, %v)", beanAfterNoise, err)
 	}
 }
+
+func TestNonDualCrossSourceDedupPlaudAndAnkerConvergenceAndPromotion(t *testing.T) {
+	ctx := t.Context()
+	base := time.Date(2026, 12, 18, 14, 0, 0, 0, time.UTC)
+
+	plaudSegs := []TranscriptSegment{
+		{SpeakerLabel: "spk_0", Channel: "mixed", StartMs: 2_000, EndMs: 12_000, Text: "我们今天在咖啡馆同步一下个人语音记忆系统的跨源去重实现方案。"},
+		{SpeakerLabel: "spk_1", Channel: "mixed", StartMs: 14_000, EndMs: 26_000, Text: "如果同时带了 Plaud 和安克录音豆，应该自动选信息更完整的为主会话。"},
+		{SpeakerLabel: "spk_0", Channel: "mixed", StartMs: 28_000, EndMs: 40_000, Text: "并且用户随时可以在管理台一键取消折叠，不能丢失任何原始转写记录。"},
+	}
+	ankerSegs := []TranscriptSegment{
+		{SpeakerLabel: "spk_0", Channel: "mixed", StartMs: 2_000, EndMs: 12_000, Text: "我们今天在咖啡馆同步一下个人语音记忆系统的跨源去重实现方案"},
+		{SpeakerLabel: "spk_1", Channel: "mixed", StartMs: 14_000, EndMs: 26_000, Text: "如果同时带了 Plaud 和安克录音豆，应该自动选信息更完整的为主会话"},
+	}
+
+	for _, plaudFirst := range []bool{true, false} {
+		name := "anker_first"
+		if plaudFirst {
+			name = "plaud_first"
+		}
+		t.Run(name, func(t *testing.T) {
+			store, err := Open(ctx, filepath.Join(t.TempDir(), name+".db"))
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer store.Close()
+
+			plaudLease := seedSessionForDedupTest(t, store, "plaud-1", "a-plaud", "j-plaud", "mono_mixed", SessionKindConversation,
+				base, base.Add(10*time.Minute), true, plaudSegs)
+			ankerLease := seedSessionForDedupTest(t, store, "anker-1", "a-anker", "j-anker", "mono_mixed", SessionKindConversation,
+				base.Add(30*time.Second), base.Add(9*time.Minute+30*time.Second), true, ankerSegs)
+
+			completePlaud := func() {
+				if err := store.CompletePipelineJob(ctx, PipelineCompletion{
+					JobID: "j-plaud", LeaseToken: plaudLease, SessionID: "plaud-1", StatsJSON: "{}", Now: base.Add(time.Minute),
+				}); err != nil {
+					t.Fatalf("complete plaud: %v", err)
+				}
+			}
+			completeAnker := func() {
+				if err := store.CompletePipelineJob(ctx, PipelineCompletion{
+					JobID: "j-anker", LeaseToken: ankerLease, SessionID: "anker-1", StatsJSON: "{}", Now: base.Add(time.Minute),
+				}); err != nil {
+					t.Fatalf("complete anker: %v", err)
+				}
+			}
+
+			if plaudFirst {
+				completePlaud()
+				completeAnker()
+			} else {
+				completeAnker()
+				completePlaud()
+			}
+
+			plaudSess, err := store.GetSession(ctx, "plaud-1")
+			if err != nil {
+				t.Fatalf("GetSession plaud: %v", err)
+			}
+			ankerSess, err := store.GetSession(ctx, "anker-1")
+			if err != nil {
+				t.Fatalf("GetSession anker: %v", err)
+			}
+			if plaudSess.DuplicateOfSessionID != "" {
+				t.Fatalf("plaud-1 should be elected primary, got duplicate_of=%q", plaudSess.DuplicateOfSessionID)
+			}
+			if ankerSess.DuplicateOfSessionID != "plaud-1" {
+				t.Fatalf("anker-1 duplicate_of_session_id = %q, want plaud-1", ankerSess.DuplicateOfSessionID)
+			}
+
+			// Manual unfold (dedup_dismissed = 1) keeps both sessions independent even after re-reconciliation.
+			if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+				if _, err := tx.ExecContext(ctx, `UPDATE sessions SET duplicate_of_session_id = '', dedup_dismissed = 1 WHERE id = 'anker-1'`); err != nil {
+					return err
+				}
+				return ReconcileSessionDuplicatesTx(ctx, tx, "plaud-1", FormatTimestamp(base.Add(2*time.Minute)))
+			}); err != nil {
+				t.Fatalf("reconcile after unfold: %v", err)
+			}
+			plaudAfterUnfold, _ := store.GetSession(ctx, "plaud-1")
+			ankerAfterUnfold, _ := store.GetSession(ctx, "anker-1")
+			if plaudAfterUnfold.DuplicateOfSessionID != "" || ankerAfterUnfold.DuplicateOfSessionID != "" {
+				t.Fatalf("after manual unfold both must remain independent: plaud=%q anker=%q",
+					plaudAfterUnfold.DuplicateOfSessionID, ankerAfterUnfold.DuplicateOfSessionID)
+			}
+
+			// Re-enable dedup on anker-1 and add a dual-track session -> dual-track beats both!
+			if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET dedup_dismissed = 0 WHERE id = 'anker-1'`); err != nil {
+				t.Fatalf("reset dedup_dismissed: %v", err)
+			}
+			dualLease := seedSessionForDedupTest(t, store, "dual-win", "a-dual-win", "j-dual-win", "dual_me_remote", SessionKindMeeting,
+				base, base.Add(10*time.Minute), true, plaudSegs)
+			if err := store.CompletePipelineJob(ctx, PipelineCompletion{
+				JobID: "j-dual-win", LeaseToken: dualLease, SessionID: "dual-win", StatsJSON: "{}", Now: base.Add(3 * time.Minute),
+			}); err != nil {
+				t.Fatalf("complete dual-win: %v", err)
+			}
+			plaudUnderDual, _ := store.GetSession(ctx, "plaud-1")
+			ankerUnderDual, _ := store.GetSession(ctx, "anker-1")
+			if plaudUnderDual.DuplicateOfSessionID != "dual-win" || ankerUnderDual.DuplicateOfSessionID != "dual-win" {
+				t.Fatalf("dual-track must beat both non-duals: plaud=%q anker=%q",
+					plaudUnderDual.DuplicateOfSessionID, ankerUnderDual.DuplicateOfSessionID)
+			}
+
+			// Delete dual-win -> plaud-1 promoted back to primary, anker-1 folds back to plaud-1!
+			if _, err := store.DeleteSession(ctx, "dual-win"); err != nil {
+				t.Fatalf("DeleteSession dual-win: %v", err)
+			}
+			plaudPromoted, _ := store.GetSession(ctx, "plaud-1")
+			ankerRefolded, _ := store.GetSession(ctx, "anker-1")
+			if plaudPromoted.DuplicateOfSessionID != "" || ankerRefolded.DuplicateOfSessionID != "plaud-1" {
+				t.Fatalf("after deleting dual-win: plaud=%q (want ''), anker=%q (want plaud-1)",
+					plaudPromoted.DuplicateOfSessionID, ankerRefolded.DuplicateOfSessionID)
+			}
+
+			// Delete primary plaud-1 -> anker-1 promoted to primary!
+			if _, err := store.DeleteSession(ctx, "plaud-1"); err != nil {
+				t.Fatalf("DeleteSession plaud-1: %v", err)
+			}
+			ankerPromoted, _ := store.GetSession(ctx, "anker-1")
+			if ankerPromoted.DuplicateOfSessionID != "" {
+				t.Fatalf("after deleting plaud-1, anker-1 must become primary, got duplicate_of=%q", ankerPromoted.DuplicateOfSessionID)
+			}
+		})
+	}
+}

@@ -622,3 +622,178 @@ func TestRerunSessionStageRejectsUnconfiguredProvider(t *testing.T) {
 		t.Fatalf("RerunSessionStage(summarize) with LLM configured = (%+v, %v)", job, err)
 	}
 }
+
+func TestStorageBreakdownPruneAndScheduledRetention(t *testing.T) {
+	ctx := t.Context()
+	svc, store, _ := setupServiceTest(t)
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return now }
+
+	archiveDir := filepath.Join(t.TempDir(), "archive")
+	writeArchive := func(rel string, size int) string {
+		t.Helper()
+		sub := strings.TrimPrefix(rel, "archive/")
+		full := filepath.Join(archiveDir, filepath.FromSlash(sub))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir archive subdir: %v", err)
+		}
+		if err := os.WriteFile(full, bytes.Repeat([]byte("O"), size), 0o644); err != nil {
+			t.Fatalf("write archive file %s: %v", rel, err)
+		}
+		return full
+	}
+
+	normalFile := writeArchive("archive/2026/12/normal.ogg", 4000)
+	noiseOldFile := writeArchive("archive/2026/12/noise-old.ogg", 2500)
+	noiseRecentFile := writeArchive("archive/2026/12/noise-recent.ogg", 1500)
+	dupFile := writeArchive("archive/2026/12/dup.ogg", 3000)
+	sharedFile := writeArchive("archive/2026/12/shared.ogg", 5000)
+
+	seed := func(sid, aid, kind, dupOf, storagePath string, byteSize int, endedAt time.Time) {
+		t.Helper()
+		ts := db.FormatTimestamp(endedAt)
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, duplicate_of_session_id, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, summary, created_at, updated_at)
+			VALUES (?, ?, ?, ?, 'offline_bean', ?, ?, 60000, ?, 'done', '保留的AI摘要', ?, ?)
+		`, sid, sid, kind, dupOf, ts, ts, aid, ts, ts); err != nil {
+			t.Fatalf("seed session %s: %v", sid, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, asr_done, correction_done, created_at)
+			VALUES (?, ?, 'primary', 'offline_bean', 'mono_mixed', 'ogg_opus', ?, ?, 60000, ?, ?, ?, '{}', 1, 1, ?)
+		`, aid, sid, ts, ts, "sha-"+aid, byteSize, storagePath, ts); err != nil {
+			t.Fatalf("seed asset %s: %v", aid, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+			VALUES (?, ?, 0, 'spk_0', 'mixed', 0, 5000, '逐字稿在清理音频后必须完整保留。', 0.95, ?)
+		`, sid, aid, ts); err != nil {
+			t.Fatalf("seed segment %s: %v", sid, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO semantic_chunks (id, session_id, chunk_index, start_ms, end_ms, speaker_labels_json, text, created_at)
+			VALUES (?, ?, 0, 0, 5000, '["spk_0"]', '逐字稿在清理音频后必须完整保留。', ?)
+		`, "ch-"+sid, sid, ts); err != nil {
+			t.Fatalf("seed chunk %s: %v", sid, err)
+		}
+	}
+
+	seed("s-normal", "a-normal", db.SessionKindMeeting, "", "archive/2026/12/normal.ogg", 4000, now.Add(-60*24*time.Hour))
+	seed("s-noise-old", "a-noise-old", db.SessionKindMediaOrNoise, "", "archive/2026/12/noise-old.ogg", 2500, now.Add(-45*24*time.Hour))
+	seed("s-noise-recent", "a-noise-recent", db.SessionKindMediaOrNoise, "", "archive/2026/12/noise-recent.ogg", 1500, now.Add(-2*24*time.Hour))
+	seed("s-dup", "a-dup", db.SessionKindConversation, "s-normal", "archive/2026/12/dup.ogg", 3000, now.Add(-20*24*time.Hour))
+	// Shared raw file referenced by both a normal episode and a noise episode -> physical file must stay protected!
+	seed("s-shared-normal", "a-shared-normal", db.SessionKindMeeting, "", "archive/2026/12/shared.ogg", 5000, now.Add(-45*24*time.Hour))
+	seed("s-shared-noise", "a-shared-noise", db.SessionKindMediaOrNoise, "", "archive/2026/12/shared.ogg", 5000, now.Add(-45*24*time.Hour))
+
+	bd, err := svc.GetStorageBreakdown(ctx, archiveDir)
+	if err != nil {
+		t.Fatalf("GetStorageBreakdown: %v", err)
+	}
+	if bd.TotalFiles != 5 || bd.TotalBytes != 16000 || bd.PrunedSessions != 0 {
+		t.Fatalf("unexpected breakdown totals: %+v", bd)
+	}
+	if bd.Categories[db.StorageCategoryNormal].Bytes != 9000 || bd.Categories[db.StorageCategoryNormal].Files != 2 {
+		t.Fatalf("normal category = %+v, want files=2 bytes=9000", bd.Categories[db.StorageCategoryNormal])
+	}
+	if bd.Categories[db.StorageCategoryMediaOrNoise].Bytes != 4000 || bd.Categories[db.StorageCategoryMediaOrNoise].Files != 2 {
+		t.Fatalf("noise category = %+v, want files=2 bytes=4000", bd.Categories[db.StorageCategoryMediaOrNoise])
+	}
+	if bd.Categories[db.StorageCategoryFoldedDuplicate].Bytes != 3000 || bd.Categories[db.StorageCategoryFoldedDuplicate].Files != 1 {
+		t.Fatalf("dup category = %+v, want files=1 bytes=3000", bd.Categories[db.StorageCategoryFoldedDuplicate])
+	}
+
+	// Reject pruning normal category.
+	if _, err := svc.PruneStorage(ctx, archiveDir, PruneStorageInput{Categories: []string{db.StorageCategoryNormal}}); err == nil {
+		t.Fatal("expected PruneStorage to reject normal category")
+	}
+
+	// Scheduled prune: noise older than 30 days -> prunes s-noise-old (deletes file) & s-shared-noise (keeps shared.ogg!).
+	schedRes, err := svc.RunScheduledPruneOnce(ctx, archiveDir, 30, 0)
+	if err != nil {
+		t.Fatalf("RunScheduledPruneOnce: %v", err)
+	}
+	if schedRes.SessionsPruned != 2 || schedRes.FilesDeleted != 1 || schedRes.BytesFreed != 2500 {
+		t.Fatalf("unexpected scheduled prune result: %+v", schedRes)
+	}
+	if _, err := os.Stat(noiseOldFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected noise-old.ogg deleted, stat err=%v", err)
+	}
+	if _, err := os.Stat(noiseRecentFile); err != nil {
+		t.Fatalf("expected noise-recent.ogg preserved (newer than 30d): %v", err)
+	}
+	if _, err := os.Stat(sharedFile); err != nil {
+		t.Fatalf("expected shared.ogg preserved (still referenced by s-shared-normal): %v", err)
+	}
+	if _, err := os.Stat(normalFile); err != nil {
+		t.Fatalf("expected normal.ogg preserved: %v", err)
+	}
+
+	// Verify pruned session retains overview, transcript, semantic_chunks, and ResolveSessionAudioAsset returns ErrGone.
+	ov, err := svc.GetSessionOverview(ctx, "s-noise-old")
+	if err != nil || !ov.AudioPruned || ov.Summary != "保留的AI摘要" {
+		t.Fatalf("GetSessionOverview after prune = (%+v, %v)", ov, err)
+	}
+	page, err := svc.GetTranscriptPage(ctx, GetTranscriptPageInput{SessionID: "s-noise-old"})
+	if err != nil || len(page.Entries) != 1 {
+		t.Fatalf("GetTranscriptPage after prune = (%+v, %v)", page, err)
+	}
+	chunks, err := store.ListSemanticChunks(ctx, "s-noise-old")
+	if err != nil || len(chunks) != 1 {
+		t.Fatalf("ListSemanticChunks after prune = (%d, %v)", len(chunks), err)
+	}
+	if _, err := svc.ResolveSessionAudioAsset(ctx, "s-noise-old", ""); !errors.Is(err, ErrGone) {
+		t.Fatalf("ResolveSessionAudioAsset on pruned session err = %v, want ErrGone", err)
+	}
+
+	// Manual prune of folded_duplicate -> deletes dup.ogg.
+	dupRes, err := svc.PruneStorage(ctx, archiveDir, PruneStorageInput{Categories: []string{db.StorageCategoryFoldedDuplicate}})
+	if err != nil {
+		t.Fatalf("PruneStorage folded_duplicate: %v", err)
+	}
+	if dupRes.SessionsPruned != 1 || dupRes.FilesDeleted != 1 || dupRes.BytesFreed != 3000 {
+		t.Fatalf("unexpected dup prune result: %+v", dupRes)
+	}
+	if _, err := os.Stat(dupFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected dup.ogg deleted, stat err=%v", err)
+	}
+}
+
+func TestCreateBackupAndNCopyRotation(t *testing.T) {
+	ctx := t.Context()
+	svc, _, _ := setupServiceTest(t)
+	backupDir := filepath.Join(t.TempDir(), "backups")
+	base := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+
+	var createdNames []string
+	for i := range 5 {
+		step := i
+		svc.now = func() time.Time { return base.Add(time.Duration(step) * time.Minute) }
+		res, err := svc.CreateBackup(ctx, backupDir, 3)
+		if err != nil {
+			t.Fatalf("CreateBackup #%d: %v", i+1, err)
+		}
+		if !res.IntegrityOK || res.Backup.ByteSize <= 0 {
+			t.Fatalf("unexpected backup #%d result: %+v", i+1, res)
+		}
+		createdNames = append(createdNames, res.Backup.Filename)
+		if i >= 3 && res.PrunedOldBackups != 1 {
+			t.Fatalf("backup #%d expected PrunedOldBackups=1, got %d", i+1, res.PrunedOldBackups)
+		}
+	}
+
+	listed, err := svc.ListBackups(ctx, backupDir)
+	if err != nil {
+		t.Fatalf("ListBackups: %v", err)
+	}
+	if len(listed) != 3 {
+		t.Fatalf("len(listed) = %d, want 3 (%+v)", len(listed), listed)
+	}
+	// Newest 3 should remain in descending order.
+	wantOrder := []string{createdNames[4], createdNames[3], createdNames[2]}
+	for i, want := range wantOrder {
+		if listed[i].Filename != want {
+			t.Fatalf("listed[%d] = %q, want %q (all=%+v)", i, listed[i].Filename, want, listed)
+		}
+	}
+}

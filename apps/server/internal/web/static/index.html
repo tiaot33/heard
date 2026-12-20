@@ -260,6 +260,9 @@
                     <button id="rerun-embed-btn" class="btn btn-ghost btn-sm" data-rerun-stage="embed" type="button">重跑向量</button>
                   </div>
                 </div>
+                <div id="detail-echo-banner" class="echo-banner hidden" role="status">
+                  <span id="detail-echo-banner-text"></span>
+                </div>
                 <div id="detail-tags" class="tag-cloud"></div>
 
                 <div class="audio-box">
@@ -454,6 +457,43 @@
           </div>
           <div class="card table-card">
             <div id="inbox-failed-list"></div>
+          </div>
+        </div>
+
+        <div class="ops-section">
+          <div class="panel-header">
+            <h2>存储瘦身与 SQLite 热备份</h2>
+            <div class="toolbar">
+              <button id="storage-refresh-btn" class="btn btn-ghost btn-sm" type="button">刷新占用</button>
+              <button id="backup-now-btn" class="btn btn-primary btn-sm" type="button">立即热备份</button>
+              <button id="backups-refresh-btn" class="btn btn-ghost btn-sm" type="button">刷新备份</button>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head-row">
+                <h3>归档磁盘占用分布</h3>
+                <span id="storage-total-badge" class="badge badge-muted">—</span>
+              </div>
+              <div id="storage-breakdown" class="storage-breakdown"></div>
+              <div id="storage-prune-confirm" class="confirm-bar hidden">
+                <span id="storage-prune-confirm-text"></span>
+                <div class="toolbar">
+                  <button id="storage-prune-confirm-btn" class="btn btn-danger btn-sm" type="button">确认清理音频</button>
+                  <button id="storage-prune-cancel-btn" class="btn btn-ghost btn-sm" type="button">取消</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head-row">
+                <h3>SQLite 在线热备份</h3>
+                <span id="backups-count-badge" class="badge badge-muted">0 份</span>
+              </div>
+              <p class="muted">基于 WAL 模式 <code>VACUUM INTO</code> 不停服生成一致性快照，便于宿主机搭配 <code>rclone</code> 或 NAS 归档。</p>
+              <div id="backups-list" class="backups-list"></div>
+            </div>
           </div>
         </div>
 

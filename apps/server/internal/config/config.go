@@ -55,9 +55,10 @@ const (
 	DefaultVoiceprintHighThreshold   = 0.72
 	DefaultVoiceprintLowThreshold    = 0.55
 	DefaultVoiceprintMargin          = 0.08
-	DefaultVoiceprintAutoBindSelf    = true
+	DefaultVoiceprintAutoBindSelf     = true
 	DefaultVoiceprintMaxSamplesPerSpk = 20
-	DefaultVoiceprintTimeout         = 2 * time.Minute
+	DefaultVoiceprintTimeout          = 2 * time.Minute
+	DefaultStorageBackupKeepCount     = 7
 )
 
 var (
@@ -153,6 +154,12 @@ type Config struct {
 	VoiceprintMaxSamplesPerSpeaker int
 	VoiceprintTimeout              time.Duration
 
+	StoragePruneNoiseAfterDays      int
+	StoragePruneDuplicatesAfterDays int
+	StorageBackupDir                string
+	StorageBackupIntervalHours      int
+	StorageBackupKeepCount          int
+
 	ConfigFile                    string
 	ConfigFilePerm                os.FileMode
 	ConfigFilePermissionsInsecure bool
@@ -165,6 +172,13 @@ func (c Config) DBPath() string {
 
 func (c Config) ArchiveDir() string {
 	return filepath.Join(c.DataDir, "archive")
+}
+
+func (c Config) BackupDir() string {
+	if d := strings.TrimSpace(c.StorageBackupDir); d != "" {
+		return d
+	}
+	return filepath.Join(c.DataDir, "backups")
 }
 
 func (c Config) DefaultPlaudTokenFile() string {
@@ -999,6 +1013,19 @@ func (c Config) Validate() error {
 		}
 	}
 
+	if c.StoragePruneNoiseAfterDays < 0 {
+		errs = append(errs, errors.New("HEARD_STORAGE_PRUNE_NOISE_AFTER_DAYS must be >= 0"))
+	}
+	if c.StoragePruneDuplicatesAfterDays < 0 {
+		errs = append(errs, errors.New("HEARD_STORAGE_PRUNE_DUPLICATES_AFTER_DAYS must be >= 0"))
+	}
+	if c.StorageBackupIntervalHours < 0 {
+		errs = append(errs, errors.New("HEARD_STORAGE_BACKUP_INTERVAL_HOURS must be >= 0"))
+	}
+	if c.StorageBackupKeepCount < 0 {
+		errs = append(errs, errors.New("HEARD_STORAGE_BACKUP_KEEP_COUNT must be >= 0"))
+	}
+
 	return errors.Join(errs...)
 }
 
@@ -1129,6 +1156,7 @@ func defaultConfig() Config {
 		VoiceprintAutoBindSelf:         DefaultVoiceprintAutoBindSelf,
 		VoiceprintMaxSamplesPerSpeaker: DefaultVoiceprintMaxSamplesPerSpk,
 		VoiceprintTimeout:              DefaultVoiceprintTimeout,
+		StorageBackupKeepCount:         DefaultStorageBackupKeepCount,
 	}
 }
 
@@ -1451,6 +1479,20 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 		return err
 	}
 
+	if err := applyEnvInt("HEARD_STORAGE_PRUNE_NOISE_AFTER_DAYS", &cfg.StoragePruneNoiseAfterDays); err != nil {
+		return err
+	}
+	if err := applyEnvInt("HEARD_STORAGE_PRUNE_DUPLICATES_AFTER_DAYS", &cfg.StoragePruneDuplicatesAfterDays); err != nil {
+		return err
+	}
+	applyEnvString("HEARD_STORAGE_BACKUP_DIR", &cfg.StorageBackupDir)
+	if err := applyEnvInt("HEARD_STORAGE_BACKUP_INTERVAL_HOURS", &cfg.StorageBackupIntervalHours); err != nil {
+		return err
+	}
+	if err := applyEnvInt("HEARD_STORAGE_BACKUP_KEEP_COUNT", &cfg.StorageBackupKeepCount); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -1591,6 +1633,16 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, flagCorrectionEnabled bool, 
 			cfg.VoiceprintMaxSamplesPerSpeaker = flagCfg.VoiceprintMaxSamplesPerSpeaker
 		case "voiceprint-timeout":
 			cfg.VoiceprintTimeout = flagCfg.VoiceprintTimeout
+		case "storage-prune-noise-after-days":
+			cfg.StoragePruneNoiseAfterDays = flagCfg.StoragePruneNoiseAfterDays
+		case "storage-prune-duplicates-after-days":
+			cfg.StoragePruneDuplicatesAfterDays = flagCfg.StoragePruneDuplicatesAfterDays
+		case "storage-backup-dir":
+			cfg.StorageBackupDir = flagCfg.StorageBackupDir
+		case "storage-backup-interval-hours":
+			cfg.StorageBackupIntervalHours = flagCfg.StorageBackupIntervalHours
+		case "storage-backup-keep-count":
+			cfg.StorageBackupKeepCount = flagCfg.StorageBackupKeepCount
 		}
 	}
 }
@@ -1638,6 +1690,7 @@ func normalizeConfig(cfg *Config) {
 	}
 	cfg.VoiceprintEndpoint = strings.TrimSpace(cfg.VoiceprintEndpoint)
 	cfg.VoiceprintModelID = strings.TrimSpace(cfg.VoiceprintModelID)
+	cfg.StorageBackupDir = strings.TrimSpace(cfg.StorageBackupDir)
 
 	if cfg.EmbeddingEnabled() {
 		effEmbAPIKey := cfg.EffectiveEmbeddingAPIKey()
@@ -1737,4 +1790,9 @@ func bindFlags(fs *flag.FlagSet, cfg *Config, configPath *string, correctionEnab
 	fs.BoolVar(&cfg.VoiceprintAutoBindSelf, "voiceprint-auto-bind-self", cfg.VoiceprintAutoBindSelf, "Automatically pre-bind high-confidence self matches on single-track recordings")
 	fs.IntVar(&cfg.VoiceprintMaxSamplesPerSpeaker, "voiceprint-max-samples-per-speaker", cfg.VoiceprintMaxSamplesPerSpeaker, "Maximum verified voiceprint embeddings retained per speaker per model")
 	fs.DurationVar(&cfg.VoiceprintTimeout, "voiceprint-timeout", cfg.VoiceprintTimeout, "Timeout for each voiceprint extraction batch")
+	fs.IntVar(&cfg.StoragePruneNoiseAfterDays, "storage-prune-noise-after-days", cfg.StoragePruneNoiseAfterDays, "Auto-prune archived audio for media_or_noise sessions older than N days (0 disables)")
+	fs.IntVar(&cfg.StoragePruneDuplicatesAfterDays, "storage-prune-duplicates-after-days", cfg.StoragePruneDuplicatesAfterDays, "Auto-prune archived audio for folded duplicate sessions older than N days (0 disables)")
+	fs.StringVar(&cfg.StorageBackupDir, "storage-backup-dir", cfg.StorageBackupDir, "Directory for SQLite VACUUM INTO hot backups (default: <data-dir>/backups)")
+	fs.IntVar(&cfg.StorageBackupIntervalHours, "storage-backup-interval-hours", cfg.StorageBackupIntervalHours, "Scheduled SQLite hot backup interval in hours (0 disables scheduled backups)")
+	fs.IntVar(&cfg.StorageBackupKeepCount, "storage-backup-keep-count", cfg.StorageBackupKeepCount, "Maximum number of rolling SQLite hot backup snapshots to keep (0 keeps all)")
 }

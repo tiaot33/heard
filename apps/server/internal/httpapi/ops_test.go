@@ -600,3 +600,159 @@ func TestOpsStatusAndBulkRetryFailedJobsAPI(t *testing.T) {
 		t.Fatalf("unexpected retry-failed output: %+v (wokeCount=%d)", bulkOut, wokeCount)
 	}
 }
+
+func TestOpsStoragePruneBackupAndJobEchoEndpoints(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	archiveDir := filepath.Join(dataDir, "archive")
+	backupDir := filepath.Join(dataDir, "backups")
+
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ingestSvc, err := ingest.NewService(store, archiveDir, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+	appSvc, err := service.New(store, nil, service.WithStorageOps(service.StorageOpsConfig{
+		ArchiveDir:      archiveDir,
+		BackupDir:       backupDir,
+		BackupKeepCount: 2,
+	}))
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	const token = "ops-storage-secret"
+	handler := NewHandler(ingestSvc, token, 10<<20, slog.New(slog.DiscardHandler),
+		WithService(appSvc),
+		WithWebUI(archiveDir),
+	)
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	// Seed a noise session with a real file and a normal session with echo metrics + job.
+	noiseAbs := filepath.Join(archiveDir, "2026", "12", "noise.ogg")
+	if err := os.MkdirAll(filepath.Dir(noiseAbs), 0o755); err != nil {
+		t.Fatalf("mkdir archive: %v", err)
+	}
+	if err := os.WriteFile(noiseAbs, []byte("OggS-fake-noise-audio-payload"), 0o644); err != nil {
+		t.Fatalf("write noise file: %v", err)
+	}
+	now := "2026-12-20T09:00:00Z"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, echo_detected, echo_segments_removed, echo_bleed_ratio, created_at, updated_at)
+		VALUES
+			('s-echo', '外放会议', 'meeting', 'desktop_macos', ?, ?, 60000, 'a-echo', 'done', 1, 4, 0.5, ?, ?),
+			('s-noise', '电视背景音', 'media_or_noise', 'offline_bean', ?, ?, 60000, 'a-noise', 'done', 0, 0, 0, ?, ?)
+	`, now, now, now, now, now, now, now, now); err != nil {
+		t.Fatalf("seed sessions: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+		VALUES
+			('a-echo', 's-echo', 'primary', 'desktop_macos', 'dual_me_remote', 'ogg_opus', ?, ?, 60000, 'sha-e', 100, '', '{}', ?),
+			('a-noise', 's-noise', 'primary', 'offline_bean', 'mono_mixed', 'ogg_opus', ?, ?, 60000, 'sha-n', 29, 'archive/2026/12/noise.ogg', '{}', ?)
+	`, now, now, now, now, now, now); err != nil {
+		t.Fatalf("seed assets: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO jobs (id, session_id, asset_id, job_type, status, stage, attempts, max_attempts, created_at, updated_at)
+		VALUES ('job-echo', 's-echo', 'a-echo', 'transcribe', 'done', 'done', 1, 3, ?, ?)
+	`, now, now); err != nil {
+		t.Fatalf("seed job: %v", err)
+	}
+
+	doJSON := func(method, path, body string) (*http.Response, []byte) {
+		t.Helper()
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req, _ := http.NewRequestWithContext(ctx, method, ts.URL+path, r)
+		req.Header.Set("Authorization", "Bearer "+token)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp, raw
+	}
+
+	// 1. GET /api/v1/jobs/job-echo exposes echo metrics.
+	jobResp, jobBody := doJSON(http.MethodGet, "/api/v1/jobs/job-echo", "")
+	if jobResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET job status=%d body=%s", jobResp.StatusCode, jobBody)
+	}
+	var jobPayload db.Job
+	if err := json.Unmarshal(jobBody, &jobPayload); err != nil {
+		t.Fatalf("decode job: %v", err)
+	}
+	if !jobPayload.EchoDetected || jobPayload.EchoSegmentsRemoved != 4 || jobPayload.EchoBleedRatio != 0.5 {
+		t.Fatalf("job echo fields mismatch: %+v", jobPayload)
+	}
+
+	// 2. GET /api/v1/ops/storage reports media_or_noise bytes.
+	stResp, stBody := doJSON(http.MethodGet, "/api/v1/ops/storage", "")
+	if stResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET storage status=%d body=%s", stResp.StatusCode, stBody)
+	}
+	var bd service.StorageBreakdown
+	if err := json.Unmarshal(stBody, &bd); err != nil {
+		t.Fatalf("decode storage breakdown: %v", err)
+	}
+	if bd.Categories[db.StorageCategoryMediaOrNoise].Files != 1 || bd.Categories[db.StorageCategoryMediaOrNoise].Bytes != 29 {
+		t.Fatalf("unexpected noise storage breakdown: %+v", bd)
+	}
+
+	// 3. POST /api/v1/ops/storage/prune rejects normal, succeeds for media_or_noise.
+	badPrune, _ := doJSON(http.MethodPost, "/api/v1/ops/storage/prune", `{"categories":["normal"]}`)
+	if badPrune.StatusCode != http.StatusBadRequest {
+		t.Fatalf("prune normal status=%d, want 400", badPrune.StatusCode)
+	}
+	pruneResp, pruneBody := doJSON(http.MethodPost, "/api/v1/ops/storage/prune", `{"categories":["media_or_noise"]}`)
+	if pruneResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST prune status=%d body=%s", pruneResp.StatusCode, pruneBody)
+	}
+	var pr service.PruneStorageOutput
+	if err := json.Unmarshal(pruneBody, &pr); err != nil {
+		t.Fatalf("decode prune response: %v", err)
+	}
+	if pr.SessionsPruned != 1 || pr.FilesDeleted != 1 || pr.BytesFreed != 29 {
+		t.Fatalf("unexpected prune result: %+v", pr)
+	}
+
+	// 4. Streaming pruned audio returns 410 Gone.
+	audioResp, _ := doJSON(http.MethodGet, "/api/v1/sessions/s-noise/audio", "")
+	if audioResp.StatusCode != http.StatusGone {
+		t.Fatalf("GET pruned audio status=%d, want 410", audioResp.StatusCode)
+	}
+
+	// 5. POST /api/v1/ops/backup + GET /api/v1/ops/backups with rotation.
+	for range 3 {
+		bResp, bBody := doJSON(http.MethodPost, "/api/v1/ops/backup", `{}`)
+		if bResp.StatusCode != http.StatusOK {
+			t.Fatalf("POST backup status=%d body=%s", bResp.StatusCode, bBody)
+		}
+	}
+	listResp, listBody := doJSON(http.MethodGet, "/api/v1/ops/backups", "")
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET backups status=%d body=%s", listResp.StatusCode, listBody)
+	}
+	var listPayload struct {
+		Backups []service.BackupInfo `json:"backups"`
+	}
+	if err := json.Unmarshal(listBody, &listPayload); err != nil {
+		t.Fatalf("decode backups list: %v", err)
+	}
+	if len(listPayload.Backups) != 2 {
+		t.Fatalf("len(backups) = %d, want 2 after keep_count=2 rotation", len(listPayload.Backups))
+	}
+}
