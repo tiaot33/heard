@@ -391,18 +391,29 @@ func TestNoLLMPipelinePreservesHumanApprovedSummaryAndBackfillsDuration(t *testi
 	if err != nil {
 		t.Fatalf("ingest.NewService: %v", err)
 	}
-	audioBytes := []byte("fake-mp3-audio-payload-without-duration-hint")
+	audioBytes := makeMinimalTestWAV(1, 16000, 100, 0x91)
 	sum := sha256.Sum256(audioBytes)
 	ingestOut, err := ingestSvc.IngestStream(ctx, ingest.Meta{
 		SchemaVersion: ingest.SchemaVersion,
 		SourceType:    "phone_memo",
 		ChannelLayout: "mono_mixed",
-		Codec:         "mp3",
+		Codec:         "wav",
 		StartedAt:     "2026-12-12T10:00:00Z",
 		SHA256:        hex.EncodeToString(sum[:]),
-	}, "no-hint.mp3", bytes.NewReader(audioBytes))
+	}, "no-hint.wav", bytes.NewReader(audioBytes))
 	if err != nil {
 		t.Fatalf("IngestStream: %v", err)
+	}
+	// Simulate an asset ingested without a known duration so the worker must backfill duration from ASR segments.
+	if _, err := store.Writer().ExecContext(ctx, `
+		UPDATE sessions SET duration_ms = 0, ended_at = started_at WHERE id = ?
+	`, ingestOut.SessionID); err != nil {
+		t.Fatalf("clear session duration: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		UPDATE audio_assets SET duration_ms = 0, ended_at = started_at WHERE id = ?
+	`, ingestOut.AssetID); err != nil {
+		t.Fatalf("clear asset duration: %v", err)
 	}
 
 	sumDraft, err := svc.ProposeEditRawPayload(ctx, ingestOut.SessionID, "update_summary", []byte(`{

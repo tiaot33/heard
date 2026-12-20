@@ -18,6 +18,7 @@ pub enum MediaFormat {
     Wav,
     Ogg,
     Opus,
+    Webm,
     M4a,
     Mp3,
     Flac,
@@ -29,6 +30,7 @@ impl MediaFormat {
             Self::Wav => "wav",
             Self::Ogg => "ogg",
             Self::Opus => "opus",
+            Self::Webm => "webm",
             Self::M4a => "m4a",
             Self::Mp3 => "mp3",
             Self::Flac => "flac",
@@ -45,6 +47,7 @@ impl MediaFormat {
             "wav" => Some(Self::Wav),
             "ogg" => Some(Self::Ogg),
             "opus" => Some(Self::Opus),
+            "webm" => Some(Self::Webm),
             "m4a" => Some(Self::M4a),
             "mp3" => Some(Self::Mp3),
             "flac" => Some(Self::Flac),
@@ -57,6 +60,7 @@ impl MediaFormat {
             "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => Some(Self::Wav),
             "audio/ogg" | "application/ogg" => Some(Self::Ogg),
             "audio/opus" | "audio/x-opus+ogg" => Some(Self::Opus),
+            "audio/webm" => Some(Self::Webm),
             "audio/mp4" | "audio/x-m4a" | "audio/m4a" => Some(Self::M4a),
             "audio/mpeg" | "audio/mp3" | "audio/x-mp3" | "audio/mpeg3" => Some(Self::Mp3),
             "audio/flac" | "audio/x-flac" => Some(Self::Flac),
@@ -110,7 +114,7 @@ pub fn validate_media_type(
     let ext_fmt = match ext_raw.as_deref() {
         Some(ext) => Some(MediaFormat::from_extension(ext).ok_or_else(|| {
             AudioError::UnsupportedMediaType(format!(
-                "unsupported file extension .{ext}; supported: wav, ogg, opus, m4a, mp3, flac"
+                "unsupported file extension .{ext}; supported: wav, ogg, opus, webm, m4a, mp3, flac"
             ))
         })?),
         None => None,
@@ -130,7 +134,7 @@ pub fn validate_media_type(
         None | Some("application/octet-stream") => None,
         Some(mime) => Some(MediaFormat::from_mime(mime).ok_or_else(|| {
             AudioError::UnsupportedMediaType(format!(
-                "unsupported Content-Type {mime:?}; supported audio types: wav, ogg, opus, m4a, mp3, flac"
+                "unsupported Content-Type {mime:?}; supported audio types: wav, ogg, opus, webm, m4a, mp3, flac"
             ))
         })?),
     };
@@ -161,7 +165,10 @@ fn formats_compatible(a: MediaFormat, b: MediaFormat) -> bool {
     }
     matches!(
         (a, b),
-        (MediaFormat::Ogg, MediaFormat::Opus) | (MediaFormat::Opus, MediaFormat::Ogg)
+        (MediaFormat::Ogg, MediaFormat::Opus)
+            | (MediaFormat::Opus, MediaFormat::Ogg)
+            | (MediaFormat::Webm, MediaFormat::Opus)
+            | (MediaFormat::Opus, MediaFormat::Webm)
     )
 }
 
@@ -758,6 +765,10 @@ mod tests {
             ("a.WAV", Some("audio/wav"), MediaFormat::Wav),
             ("a.ogg", Some("audio/ogg; codecs=opus"), MediaFormat::Ogg),
             ("a.opus", None, MediaFormat::Opus),
+            ("a.webm", Some("audio/webm"), MediaFormat::Webm),
+            ("a.webm", Some("audio/webm; codecs=opus"), MediaFormat::Webm),
+            ("a.webm", Some("application/octet-stream"), MediaFormat::Webm),
+            ("a.webm", None, MediaFormat::Webm),
             ("a.m4a", Some("audio/mp4"), MediaFormat::M4a),
             ("a.mp3", Some("audio/mpeg"), MediaFormat::Mp3),
             ("a.flac", Some("audio/flac"), MediaFormat::Flac),
@@ -767,8 +778,9 @@ mod tests {
 
         for (file, mime) in [
             (Some("a.txt"), Some("text/plain")),
-            (Some("a.webm"), Some("audio/webm")),
             (Some("a.mp4"), Some("video/mp4")),
+            (Some("a.webm"), Some("video/webm")),
+            (Some("a.webm"), Some("audio/mpeg")),
             (Some("a.wav"), Some("text/plain")),
             (Some("a.wav"), Some("audio/mpeg")),
             (Some("no_ext"), Some("application/octet-stream")),

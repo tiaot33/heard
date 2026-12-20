@@ -122,7 +122,7 @@ func TestWorkerEndToEndDualTrackAndTranscriptImmutability(t *testing.T) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			if fh.Filename == "left.wav" {
+			if fh.Filename == "left.ogg" {
 				_, _ = w.Write([]byte(`{
 					"segments": [
 						{"start": 0.0, "end": 4.0, "text": "张总下午好，今天过一下语音记忆系统的云端流水线进度。", "confidence": 0.98},
@@ -615,11 +615,11 @@ func TestWorkerForwardsHotwordsDualAndSingleTrack(t *testing.T) {
 		if processed, err := worker.ProcessNext(ctx); err != nil || !processed {
 			t.Fatalf("ProcessNext = (%v, %v)", processed, err)
 		}
-		if !slices.Equal(captured["left.wav"], want) {
-			t.Fatalf("left.wav hotwords = %v, want %v", captured["left.wav"], want)
+		if !slices.Equal(captured["left.ogg"], want) {
+			t.Fatalf("left.ogg hotwords = %v, want %v", captured["left.ogg"], want)
 		}
-		if !slices.Equal(captured["right.wav"], want) {
-			t.Fatalf("right.wav hotwords = %v, want %v", captured["right.wav"], want)
+		if !slices.Equal(captured["right.ogg"], want) {
+			t.Fatalf("right.ogg hotwords = %v, want %v", captured["right.ogg"], want)
 		}
 	})
 }
@@ -1696,5 +1696,401 @@ func TestWorkerClipExtractClampsOutOfBoundsASRTimestamps(t *testing.T) {
 			t.Fatalf("seg[%d] = [%d, %d] %q, want [%d, %d] %q",
 				i, segs[i].StartMs, segs[i].EndMs, segs[i].Text, w.start, w.end, w.text)
 		}
+	}
+}
+
+func TestDualTrackSilentLeftSkipsLeftASR(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	svc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), nil)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+
+	wavPath := filepath.Join(t.TempDir(), "silent-left.wav")
+	synthesizeStereoToneWAV(t, wavPath, 48000, 1.5, 0, 440)
+	oggPath := filepath.Join(t.TempDir(), "silent-left.ogg")
+	encCmd := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+		"-i", wavPath,
+		"-c:a", "libopus", "-b:a", "48k", "-vbr", "on", "-application", "audio", "-compression_level", "0",
+		oggPath,
+	)
+	if out, err := encCmd.CombinedOutput(); err != nil {
+		t.Skipf("ffmpeg libopus unavailable: %v (%s)", err, bytes.TrimSpace(out))
+	}
+	raw, err := os.ReadFile(oggPath)
+	if err != nil {
+		t.Fatalf("read ogg: %v", err)
+	}
+	sum := sha256.Sum256(raw)
+
+	ing, err := svc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "desktop_macos",
+		SourceApp:     "feishu",
+		ChannelLayout: "dual_me_remote",
+		Codec:         "ogg_opus",
+		StartedAt:     "2026-12-12T10:00:00Z",
+		DurationMs:    new(int64(1500)),
+		SHA256:        hex.EncodeToString(sum[:]),
+	}, "silent-left.ogg", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("IngestStream: %v", err)
+	}
+
+	var mu sync.Mutex
+	var requestedFiles []string
+	worker, err := NewWorker(WorkerConfig{
+		Store:   store,
+		DataDir: dataDir,
+		ASR: fakeASR{fn: func(_ context.Context, req provider.ASRRequest) ([]provider.ASRSegment, error) {
+			mu.Lock()
+			requestedFiles = append(requestedFiles, filepath.Base(req.AudioPath))
+			mu.Unlock()
+			return []provider.ASRSegment{
+				{StartMs: 100, EndMs: 1400, Speaker: "spk_0", Text: "远端单人发言测试。", Confidence: 0.96},
+			}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+	if processed, err := worker.ProcessNext(ctx); err != nil || !processed {
+		t.Fatalf("ProcessNext = (%v, %v)", processed, err)
+	}
+
+	if !slices.Equal(requestedFiles, []string{"right.ogg"}) {
+		t.Fatalf("ASR requested files = %v, want [right.ogg] (0 requests for silent left track)", requestedFiles)
+	}
+	segs, err := store.ListTranscriptSegments(ctx, ing.SessionID)
+	if err != nil || len(segs) != 1 || segs[0].Channel != ChannelRight {
+		t.Fatalf("unexpected segments after silent-left skip: segs=%+v err=%v", segs, err)
+	}
+}
+
+func TestMonoOpusUnder20MinPassthroughZeroFFmpeg(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	svc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), nil)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+
+	oggPath := filepath.Join(t.TempDir(), "memo-short.ogg")
+	encCmd := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+		"-f", "lavfi", "-i", "sine=f=440:r=16000:d=2",
+		"-ac", "1", "-c:a", "libopus", "-b:a", "24k", "-vbr", "on", "-application", "audio", "-compression_level", "0",
+		oggPath,
+	)
+	if out, err := encCmd.CombinedOutput(); err != nil {
+		t.Skipf("ffmpeg libopus unavailable: %v (%s)", err, bytes.TrimSpace(out))
+	}
+	raw, err := os.ReadFile(oggPath)
+	if err != nil {
+		t.Fatalf("read ogg: %v", err)
+	}
+	sum := sha256.Sum256(raw)
+
+	ing, err := svc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "phone_memo",
+		ChannelLayout: "mono_mixed",
+		Codec:         "ogg_opus",
+		StartedAt:     "2026-12-12T10:00:00Z",
+		DurationMs:    new(int64(10 * 60 * 1000)),
+		SHA256:        hex.EncodeToString(sum[:]),
+	}, "memo-short.ogg", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("IngestStream: %v", err)
+	}
+
+	asset, err := store.GetAudioAsset(ctx, ing.AssetID)
+	if err != nil {
+		t.Fatalf("GetAudioAsset: %v", err)
+	}
+	wantArchivedPath, err := ResolveArchivedAudioPath(dataDir, asset.StoragePath)
+	if err != nil {
+		t.Fatalf("ResolveArchivedAudioPath: %v", err)
+	}
+
+	var gotASRPath string
+	worker, err := NewWorker(WorkerConfig{
+		Store:     store,
+		DataDir:   dataDir,
+		FFmpegBin: "/nonexistent/ffmpeg-must-not-be-invoked-for-passthrough",
+		ASR: fakeASR{fn: func(_ context.Context, req provider.ASRRequest) ([]provider.ASRSegment, error) {
+			gotASRPath = req.AudioPath
+			return []provider.ASRSegment{
+				{StartMs: 0, EndMs: 2000, Speaker: "spk_0", Text: "短语音原件直发测试。", Confidence: 0.97},
+			}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+	if processed, err := worker.ProcessNext(ctx); err != nil || !processed {
+		t.Fatalf("ProcessNext = (%v, %v)", processed, err)
+	}
+	if gotASRPath != wantArchivedPath {
+		t.Fatalf("ASR path = %q, want direct archived path %q with 0 ffmpeg invocations", gotASRPath, wantArchivedPath)
+	}
+}
+
+func TestStereoMixedUnder20MinDoesNotPassthroughAndDownmixesToMonoOpus(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	svc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), nil)
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+
+	wavPath := filepath.Join(t.TempDir(), "stereo.wav")
+	synthesizeStereoToneWAV(t, wavPath, 48000, 1.5, 440, 660)
+	oggPath := filepath.Join(t.TempDir(), "stereo.ogg")
+	encCmd := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+		"-i", wavPath,
+		"-ac", "2", "-c:a", "libopus", "-b:a", "48k", "-vbr", "on", "-application", "audio", "-compression_level", "0",
+		oggPath,
+	)
+	if out, err := encCmd.CombinedOutput(); err != nil {
+		t.Skipf("ffmpeg libopus unavailable: %v (%s)", err, bytes.TrimSpace(out))
+	}
+	raw, err := os.ReadFile(oggPath)
+	if err != nil {
+		t.Fatalf("read stereo ogg: %v", err)
+	}
+	sum := sha256.Sum256(raw)
+
+	ing, err := svc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "manual_import",
+		ChannelLayout: "stereo_mixed",
+		Codec:         "ogg_opus",
+		StartedAt:     "2026-12-12T10:00:00Z",
+		DurationMs:    new(int64(5 * 60 * 1000)),
+		SHA256:        hex.EncodeToString(sum[:]),
+	}, "stereo.ogg", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("IngestStream: %v", err)
+	}
+	asset, err := store.GetAudioAsset(ctx, ing.AssetID)
+	if err != nil {
+		t.Fatalf("GetAudioAsset: %v", err)
+	}
+	archivedPath, err := ResolveArchivedAudioPath(dataDir, asset.StoragePath)
+	if err != nil {
+		t.Fatalf("ResolveArchivedAudioPath: %v", err)
+	}
+
+	var (
+		gotASRPath     string
+		gotASRChannels int
+		gotASRMagic    string
+	)
+	worker, err := NewWorker(WorkerConfig{
+		Store:   store,
+		DataDir: dataDir,
+		ASR: fakeASR{fn: func(asrCtx context.Context, req provider.ASRRequest) ([]provider.ASRSegment, error) {
+			gotASRPath = req.AudioPath
+			if probe, pErr := ingest.ProbeAudio(asrCtx, req.AudioPath); pErr == nil {
+				gotASRChannels = probe.Channels
+			}
+			if b, rErr := os.ReadFile(req.AudioPath); rErr == nil && len(b) >= 4 {
+				gotASRMagic = string(b[:4])
+			}
+			return []provider.ASRSegment{
+				{StartMs: 0, EndMs: 1500, Speaker: "spk_0", Text: "立体声转单声道测试。", Confidence: 0.96},
+			}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+	if processed, err := worker.ProcessNext(ctx); err != nil || !processed {
+		t.Fatalf("ProcessNext = (%v, %v)", processed, err)
+	}
+	if gotASRPath == archivedPath {
+		t.Fatalf("stereo_mixed <20m .ogg unexpectedly bypassed ffmpeg passthrough: path=%q", gotASRPath)
+	}
+	if filepath.Base(gotASRPath) != "clip.ogg" || gotASRMagic != "OggS" || gotASRChannels != 1 {
+		t.Fatalf("expected converted mono OggS clip.ogg, got base=%q magic=%q channels=%d",
+			filepath.Base(gotASRPath), gotASRMagic, gotASRChannels)
+	}
+}
+
+func TestNonPassthroughNonDualAssetsTranscodeToMonoOpus(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	tmpFixtures := t.TempDir()
+
+	genFixture := func(name string, args ...string) []byte {
+		t.Helper()
+		dst := filepath.Join(tmpFixtures, name)
+		fullArgs := append([]string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "lavfi", "-i", "sine=f=440:r=16000:d=1.5"}, args...)
+		fullArgs = append(fullArgs, dst)
+		if out, err := exec.CommandContext(ctx, "ffmpeg", fullArgs...).CombinedOutput(); err != nil {
+			t.Skipf("ffmpeg cannot generate %s: %v (%s)", name, err, bytes.TrimSpace(out))
+		}
+		b, err := os.ReadFile(dst)
+		if err != nil {
+			t.Fatalf("read fixture %s: %v", name, err)
+		}
+		return b
+	}
+
+	oggBytes := genFixture("mono.ogg", "-ac", "1", "-c:a", "libopus", "-b:a", "24k", "-compression_level", "0")
+	mp3Bytes := genFixture("mono.mp3", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "64k")
+	m4aBytes := genFixture("mono.m4a", "-ac", "1", "-c:a", "aac", "-b:a", "64k")
+
+	cases := []struct {
+		name       string
+		codec      string
+		filename   string
+		payload    []byte
+		durationMs int64
+		clearDur   bool
+	}{
+		{
+			name:       "duration_zero_ogg",
+			codec:      "ogg_opus",
+			filename:   "dur0.ogg",
+			payload:    oggBytes,
+			durationMs: 1500,
+			clearDur:   true,
+		},
+		{
+			name:       "exact_20m_ogg",
+			codec:      "ogg_opus",
+			filename:   "exact20m.ogg",
+			payload:    oggBytes,
+			durationMs: 20 * 60 * 1000,
+		},
+		{
+			name:       "mp3_under_20m",
+			codec:      "mp3",
+			filename:   "note.mp3",
+			payload:    mp3Bytes,
+			durationMs: 5 * 60 * 1000,
+		},
+		{
+			name:       "m4a_under_20m",
+			codec:      "m4a",
+			filename:   "note.m4a",
+			payload:    m4aBytes,
+			durationMs: 5 * 60 * 1000,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+			if err != nil {
+				t.Fatalf("db.Open: %v", err)
+			}
+			defer store.Close()
+
+			svc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), nil,
+				ingest.WithContinuousAudio(ingest.ContinuousAudioConfig{Enabled: false}))
+			if err != nil {
+				t.Fatalf("ingest.NewService: %v", err)
+			}
+
+			sum := sha256.Sum256(tc.payload)
+			ing, err := svc.IngestStream(ctx, ingest.Meta{
+				SchemaVersion: ingest.SchemaVersion,
+				SourceType:    "phone_memo",
+				ChannelLayout: "mono_mixed",
+				Codec:         tc.codec,
+				StartedAt:     "2026-12-12T10:00:00Z",
+				DurationMs:    new(tc.durationMs),
+				SHA256:        hex.EncodeToString(sum[:]),
+			}, tc.filename, bytes.NewReader(tc.payload))
+			if err != nil {
+				t.Fatalf("IngestStream: %v", err)
+			}
+			if tc.clearDur {
+				if _, err := store.Writer().ExecContext(ctx, `UPDATE audio_assets SET duration_ms = 0 WHERE id = ?`, ing.AssetID); err != nil {
+					t.Fatalf("clear duration_ms: %v", err)
+				}
+			}
+
+			asset, err := store.GetAudioAsset(ctx, ing.AssetID)
+			if err != nil {
+				t.Fatalf("GetAudioAsset: %v", err)
+			}
+			archivedPath, err := ResolveArchivedAudioPath(dataDir, asset.StoragePath)
+			if err != nil {
+				t.Fatalf("ResolveArchivedAudioPath: %v", err)
+			}
+
+			var (
+				gotASRPath     string
+				gotASRMagic    string
+				gotASRChannels int
+			)
+			worker, err := NewWorker(WorkerConfig{
+				Store:   store,
+				DataDir: dataDir,
+				ASR: fakeASR{fn: func(asrCtx context.Context, req provider.ASRRequest) ([]provider.ASRSegment, error) {
+					gotASRPath = req.AudioPath
+					if b, rErr := os.ReadFile(req.AudioPath); rErr == nil && len(b) >= 4 {
+						gotASRMagic = string(b[:4])
+					}
+					if probe, pErr := ingest.ProbeAudio(asrCtx, req.AudioPath); pErr == nil {
+						gotASRChannels = probe.Channels
+					}
+					return []provider.ASRSegment{
+						{StartMs: 0, EndMs: 1200, Speaker: "spk_0", Text: "非直通统一转单声道Opus。", Confidence: 0.95},
+					}, nil
+				}},
+			})
+			if err != nil {
+				t.Fatalf("NewWorker: %v", err)
+			}
+			if processed, err := worker.ProcessNext(ctx); err != nil || !processed {
+				t.Fatalf("ProcessNext = (%v, %v)", processed, err)
+			}
+
+			if gotASRPath == archivedPath {
+				t.Fatalf("%s unexpectedly sent raw archived file %q directly to ASR", tc.name, archivedPath)
+			}
+			if filepath.Base(gotASRPath) != "clip.ogg" || gotASRMagic != "OggS" || gotASRChannels != 1 {
+				t.Fatalf("%s expected transcoded mono OggS clip.ogg, got base=%q magic=%q channels=%d",
+					tc.name, filepath.Base(gotASRPath), gotASRMagic, gotASRChannels)
+			}
+		})
 	}
 }

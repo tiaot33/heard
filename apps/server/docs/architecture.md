@@ -115,7 +115,7 @@ flowchart TB
 
 ```mermaid
 flowchart TD
-    In["音频进入\nHTTP 上传 / inbox 监听 / pullsync 拉取"] --> Hash["1. 流式暂存与 SHA-256 幂等去重\n单份写入 archive/YYYY/MM/{sha256}.{ext}"]
+    In["音频进入\nHTTP 上传 / inbox 监听 / pullsync 拉取"] --> Hash["1. 流式暂存、外部 WAV 自动转 Ogg Opus 与去重\n原件 sha256 幂等去重；archive_sha256 校验落盘\n单份写入 archive/YYYY/MM/{sha256}.{ext} (全库零 WAV 归档)"]
 
     Hash --> Route{"单轨长录音?\n(offline_bean / phone_memo / manual_import\n且时长 >= vad.min_duration)"}
 
@@ -125,7 +125,7 @@ flowchart TD
 
     Route -->|"否 (含电脑双轨与常规单轨)"| TransJob
 
-    TransJob --> ASR["3. 异步 transcribe 任务\n双轨: ffmpeg 拆左 [我] + 右远端并行 ASR\n单轨/切片: 常规单轨原件直发；长录音按 [source_offset_ms, source_end_ms] 精确截取后 ASR\n透传热词表 (OpenAI prompt / Deepgram keyterm)"]
+    TransJob --> ASR["3. 异步 transcribe 任务\n双轨: ffmpeg 拆单声道 Ogg Opus (纯静音左轨跳过 ASR)\n单轨/切片: <20m 单轨 Opus 0-ffmpeg 原件直发；长录音按 [source_offset_ms, source_end_ms] 截取单声道 Opus\n透传热词表 (OpenAI prompt / Deepgram keyterm)"]
     ASR --> Corr["可选 LLM 稀疏词级校对\n仅写 corrected_text (单窗失败降级跳过)"]
     Corr --> Post["4. 终结阶段 (全部主切片完成后)\n语义切块 (300~500 字) -> Embedding 向量化\n统计聚合 -> 短片段轻量摘要 或 LLM 摘要与草稿"]
     Post --> DedupTx["5. 写事务内跨设备去重\n±5m 宽窗口混合词元锚点投票估计 Δt\n时间单调覆盖 + 窗外对话保护 + 左右轨竞争归属\n完全覆盖则标记 duplicate_of_session_id 无损折叠"]
@@ -140,7 +140,7 @@ flowchart TD
 
 ### 关键流转规则说明
 
-1. **长录音零磁盘复制**：8~24 小时全天单轨录音只保留一份 `archive/` 原件。`slice` 任务仅为每个切出的 `sessions` 记录 `source_offset_ms` 与 `source_end_ms`；送 ASR 前按单一连续区间 `[source_offset_ms, source_end_ms]` 精确截取临时片段（常规 `< 20m` 单轨则直接原件送检，0 次 `ffmpeg`），转写时间戳直接对应原录音偏移与绝对壁钟时间（RFC 3339）。
+1. **全链路统一 Opus 与长录音零磁盘复制**：外部通道（HTTP / `inbox/` / Web / `pullsync`）导入的 `.wav` 会在入库归档前自动转码为紧凑 Ogg Opus（`.ogg`，24 kbps 单声道 / 48 kbps 双声道）落盘，数据库以原件 `sha256` 幂等去重、以 `archive_sha256` 校验归档文件完整性，实现全库零 WAV 归档与零 WAV 网络转写传输。8~24 小时全天单轨录音只保留一份 `archive/` 原件，`slice` 任务仅为每个切出的 `sessions` 记录 `source_offset_ms` 与 `source_end_ms`；送 ASR 前按单一连续区间 `[source_offset_ms, source_end_ms]` 精确截出单声道 Ogg Opus（`< 20m` 单轨 Opus 直接原件送检，0 次 `ffmpeg`），双轨拆轨则检测左轨 `[我]` 音量，纯静音左轨直接跳过 ASR。
 2. **多切片会话聚合**：同一场电脑内录产生的多个切片通过 `session_client_id` 聚合到同一条 `sessions` 记录；单个切片转写完成后仅标记 `asr_done=1`，待该会话全部主切片均完成（`AllPrimaryDone`）后统一执行切块、向量化、统计、摘要与去重。
 3. **转写后去重与双向收敛**：`db.ReconcileSessionDuplicatesTx` 在会话完成、删除或变更 `kind` 的同一个 SQLite 写事务内执行。若外部录音包含双轨时间窗外的独立对话，或存在未被双轨覆盖的实质文本，则保持独立会话不被折叠；若主双轨会话后续被删除或标记为杂音，则自动重新评估并解绑。
 4. **跨场声纹防污染与三区间决策**：

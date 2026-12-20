@@ -145,7 +145,7 @@
 
   | 字段名 | 必填 | 说明 |
   |---|---|---|
-  | `file` | 是 | 音频二进制流（不可重复提交、不可为 0 字节）。支持 6 种格式：`wav`、`ogg`、`opus`、`m4a`、`mp3`、`flac`（同时校验扩展名与 MIME；兼容 Go 标准库默认的 `application/octet-stream` 或省略 MIME + 合法扩展名；`ogg` 与 `opus` 扩展名/MIME 互认，其他冲突返回 `415`） |
+  | `file` | 是 | 音频二进制流（不可重复提交、不可为 0 字节）。支持 7 种格式：`wav`、`ogg`、`opus`、`webm`、`m4a`、`mp3`、`flac`（同时校验扩展名与 MIME；兼容 Go 标准库默认的 `application/octet-stream` 或省略 MIME + 合法扩展名；`ogg`/`webm` 与 `opus` 扩展名/MIME 互认，其他冲突返回 `415`） |
   | `model` | 是 | 非空字符串。本节点仅校验非空并始终使用已配置的三模型流水线（接入 `apps/server` 时推荐填 `local-asr-diarize`，该命名规则由 `apps/server` 侧消费） |
   | `response_format` | 否 | **仅支持两种值**：`verbose_json`（留空或省略时的默认值，跳过说话人分离，响应省略 `segments[].speaker`）或 `diarized_json`（运行场内说话人分离并输出 `spk_0`、`spk_1`……）。传 `json`、`text`、`srt`、`vtt` 等其他非空值均返回 `400` |
   | `language` | 否 | 语言代码（如 `zh`、`en`，内部将 `_` 规范化为 `-`）；留空或传 `auto` 表示自动检测 |
@@ -202,7 +202,7 @@
   | `401 Unauthorized` | `authentication_error` | 缺少 `Authorization` 头、非 `Bearer` 方案或密钥不匹配 | — | `false`（不重试） |
   | `408 Request Timeout` | `request_timeout` | multipart 上传流总耗时超过 `server.upload_timeout_sec` | — | `true`（可重试） |
   | `413 Payload Too Large` | `invalid_request_error` | `Content-Length` 或实际流式字节数超过 `server.max_upload_bytes`，**或解码后的 16 kHz PCM 时长超过 6 小时硬上限** | — | `false`（不重试） |
-  | `415 Unsupported Media Type` | `invalid_request_error` | 请求 `Content-Type` 非 `multipart/form-data`，或上传文件扩展名 / MIME 不属于 6 种支持格式或彼此冲突 | — | `false`（不重试） |
+  | `415 Unsupported Media Type` | `invalid_request_error` | 请求 `Content-Type` 非 `multipart/form-data`，或上传文件扩展名 / MIME 不属于 7 种支持格式或彼此冲突 | — | `false`（不重试） |
   | `499 Client Closed Request` | `client_closed_request` | 客户端在上传途中、FIFO 排队中、队列刚晋升瞬间、异步 `ffmpeg` 解码中或 GPU 推理中途断开 TCP 连接（或服务收到关闭信号） | — | 客户端已断连 |
   | `500 Internal Server Error` | `server_error` | 缺少 `ffmpeg`、异步 `ffmpeg` 解码超时、原生库或模型下载/加载失败、子进程异常退出或底层推理错误 | — | `true`（退避重试） |
   | `503 Service Unavailable` | `server_busy` | 已达前置总准入上限（`max_concurrency + max_queue_size`） | `Retry-After: 5` | `true`（退避重试） |

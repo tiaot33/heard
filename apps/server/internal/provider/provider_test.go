@@ -1237,3 +1237,22 @@ func TestOpenAICompatLLMCorrectTranscriptRejectsMissingNullBlankFields(t *testin
 		}
 	}
 }
+
+func TestDeepgramContentTypeForAudioIncludesWebM(t *testing.T) {
+	cases := map[string]string{
+		"clip.ogg":  "audio/ogg",
+		"clip.opus": "audio/ogg",
+		"clip.webm": "audio/webm",
+		"clip.WEBM": "audio/webm",
+		"clip.wav":  "audio/wav",
+		"clip.m4a":  "audio/mp4",
+		"clip.mp3":  "audio/mpeg",
+		"clip.flac": "audio/flac",
+		"clip.bin":  "application/octet-stream",
+	}
+	for path, want := range cases {
+		if got := contentTypeForAudio(path); got != want {
+			t.Errorf("contentTypeForAudio(%q) = %q, want %q", path, got, want)
+		}
+	}
+}

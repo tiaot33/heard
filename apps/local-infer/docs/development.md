@@ -7,7 +7,7 @@
 ## 开发环境要求
 
 - **Rust 工具链**：`1.89+`（`Cargo.toml` 声明 `edition = "2024"`、`rust-version = "1.89"`）。
-- **`ffmpeg`**（可选但推荐）：用于压缩音频（Ogg Opus / M4A / MP3 / FLAC）和非 16 kHz WAV 的解码测试。
+- **`ffmpeg`**（可选但推荐）：用于压缩音频（Ogg Opus / WebM Opus / M4A / MP3 / FLAC）和非 16 kHz WAV 的解码测试。
 - **Go 工具链**（可选）：运行 `tests/go_compat.rs` 与 `apps/server/internal/provider/openai_asr.go` 做端到端协议兼容测试时需要 `go` 在 `PATH` 中；未安装时该测试会自动跳过。
 
 ---
@@ -92,20 +92,20 @@ LOCAL_INFER_AUTO_DOWNLOAD="false" \
 
 ## 测试套件与验证命令
 
-当前套件共 **30 项测试**，均可在无真实模型/无 GPU 环境下跑通（依赖 Mock 后端与本地临时目录）：
+当前套件共 **31 项测试**，均可在无真实模型/无 GPU 环境下跑通（依赖 Mock 后端与本地临时目录）：
 
 | 测试模块 | 数量 | 覆盖范围 |
 |---|---:|---|
-| 单元测试（`src/*.rs`） | 22 | 配置优先级与校验、`config.example.yaml` 零未知键、6 格式校验与原生 WAV 解码、热词清洗与 50 词 / 800 字截断、纯 HTTP 下载与 206/损坏回滚、`HLIF` IPC 帧编解码、`contract.json` 校验、VAD 分块打包/滑窗去重/10ms 轮次对齐重转写与回退、`FifoLimiter` 防泄漏 |
-| `tests/http_integration.rs` | 6 | 退出码 `2`、鉴权（401）、格式（415）、空/损坏文件（400）、`Content-Length` 与 chunked 限额（413）、慢速上传超时（408）、双轨 FIFO 排队与第 3 路 `503 + Retry-After: 5`、`/healthz` 非阻塞、上传/排队/晋升竞态/推理/异步 `ffmpeg` 中途断连即时取消与零残留、多实例共享 `temp_dir` 锁隔离 |
-| `tests/go_compat.rs` | 2 | 在临时目录拷贝运行未修改的 `apps/server/internal/provider/*.go`，验证双轨并发（`verbose_json` + `diarized_json`）、热词透传、静音、401/415/400/503 `IsRetryable()`；以及实机 Metal 二进制重命名 + 懒加载/空闲卸载/重载验证 |
+| 单元测试（`src/*.rs`） | 22 | 配置优先级与校验、`config.example.yaml` 零未知键、7 格式校验（含 `.webm`）与原生 WAV 解码、热词清洗与 50 词 / 800 字截断、纯 HTTP 下载与 206/损坏回滚、`HLIF` IPC 帧编解码、`contract.json` 校验、VAD 分块打包/滑窗去重/10ms 轮次对齐重转写与回退、`FifoLimiter` 防泄漏 |
+| `tests/http_integration.rs` | 7 | 退出码 `2`、鉴权（401）、格式（415）、空/损坏文件（400）、`Content-Length` 与 chunked 限额（413）、慢速上传超时（408）、双轨 FIFO 排队与第 3 路 `503 + Retry-After: 5`、`/healthz` 非阻塞、上传/排队/晋升竞态/推理/异步 `ffmpeg` 中途断连即时取消与零残留、多实例共享 `temp_dir` 锁隔离、`.webm` Opus 上传解码转写 |
+| `tests/go_compat.rs` | 2 | 在临时目录拷贝运行未修改的 `apps/server/internal/provider/*.go`，验证双轨并发（`verbose_json` + `diarized_json`）、`.webm` Opus 上传、热词透传、静音、401/415/400/503 `IsRetryable()`；以及实机 Metal 二进制重命名 + 懒加载/空闲卸载/重载验证 |
 
 > **关于实机 Metal 测试**：`ffi::tests::loads_local_metal_libtranscribe_when_present` 与 `go_compat::go_openai_asr_against_live_transcribe_cpp_metal_binary_when_models_cached` 会在本机未找到预置原生库或 `~/.cache/huggingface/hub` 模型缓存时自动跳过，不影响 CI 与常规开发机测试通过。
 
 在仓库根目录执行验证：
 
 ```bash
-# 运行全部 30 项单元、HTTP 集成与 Go 兼容测试
+# 运行全部 31 项单元、HTTP 集成与 Go 兼容测试
 cargo test --manifest-path apps/local-infer/Cargo.toml
 
 # 仅运行 HTTP 集成测试

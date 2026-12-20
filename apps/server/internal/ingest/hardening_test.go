@@ -91,13 +91,13 @@ func TestCanceledIngestDoesNotDeleteRetryArchive(t *testing.T) {
 		t.Fatalf("expected canceled A to fail")
 	}
 
-	archivePath := filepath.Join(dataDir, "archive", "2026", "12", hash+".wav")
+	archivePath := filepath.Join(dataDir, "archive", "2026", "12", hash+".ogg")
 	got, err := os.ReadFile(archivePath)
 	if err != nil {
 		t.Fatalf("archive missing after canceled A resumed: %v", err)
 	}
-	if !bytes.Equal(got, wav) {
-		t.Fatalf("archive contents corrupted")
+	if len(got) <= 28 || string(got[:4]) != "OggS" {
+		t.Fatalf("archive contents corrupted (len=%d)", len(got))
 	}
 
 	resC, err := svc.IngestStream(ctx, meta, "meeting.wav", bytes.NewReader(wav))
@@ -134,7 +134,11 @@ func TestDedupHealsMissingArchiveAndReplacesCorruptOrphan(t *testing.T) {
 	if _, err := svc.IngestStream(ctx, meta1, "m1.wav", bytes.NewReader(wav1)); err != nil {
 		t.Fatalf("initial ingest failed: %v", err)
 	}
-	archive1 := filepath.Join(dataDir, "archive", "2026", "12", hash1+".wav")
+	archive1 := filepath.Join(dataDir, "archive", "2026", "12", hash1+".ogg")
+	origArchived1, err := os.ReadFile(archive1)
+	if err != nil {
+		t.Fatalf("read initial transcoded archive1: %v", err)
+	}
 	if err := os.Remove(archive1); err != nil {
 		t.Fatalf("remove archive to simulate loss: %v", err)
 	}
@@ -149,13 +153,17 @@ func TestDedupHealsMissingArchiveAndReplacesCorruptOrphan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("healed archive missing: %v", err)
 	}
-	if !bytes.Equal(healed, wav1) {
+	if !bytes.Equal(healed, origArchived1) {
 		t.Fatalf("healed archive content mismatch")
+	}
+	intact1, err := svc.IsAssetArchiveIntact(ctx, res1.AssetID)
+	if err != nil || !intact1 {
+		t.Fatalf("IsAssetArchiveIntact after heal = (%v, %v), want (true, nil)", intact1, err)
 	}
 
 	wav2 := makeTestWAV(1, 8000, 1000, 0x63)
 	hash2 := sha256Hex(wav2)
-	archive2 := filepath.Join(dataDir, "archive", "2026", "12", hash2+".wav")
+	archive2 := filepath.Join(dataDir, "archive", "2026", "12", hash2+".ogg")
 	if err := os.MkdirAll(filepath.Dir(archive2), 0o755); err != nil {
 		t.Fatalf("mkdir archive2: %v", err)
 	}
@@ -171,15 +179,20 @@ func TestDedupHealsMissingArchiveAndReplacesCorruptOrphan(t *testing.T) {
 		DurationMs:    new(int64(1000)),
 		SHA256:        hash2,
 	}
-	if _, err := svc.IngestStream(ctx, meta2, "m2.wav", bytes.NewReader(wav2)); err != nil {
+	res2, err := svc.IngestStream(ctx, meta2, "m2.wav", bytes.NewReader(wav2))
+	if err != nil {
 		t.Fatalf("ingest over corrupt orphan failed: %v", err)
 	}
 	got2, err := os.ReadFile(archive2)
 	if err != nil {
 		t.Fatalf("read archive2: %v", err)
 	}
-	if !bytes.Equal(got2, wav2) {
-		t.Fatalf("corrupt orphan was not replaced: got %d bytes, want %d", len(got2), len(wav2))
+	if len(got2) <= 28 || string(got2[:4]) != "OggS" {
+		t.Fatalf("corrupt orphan was not replaced with valid Ogg Opus: got %d bytes", len(got2))
+	}
+	intact2, err := svc.IsAssetArchiveIntact(ctx, res2.AssetID)
+	if err != nil || !intact2 {
+		t.Fatalf("IsAssetArchiveIntact after replacing orphan = (%v, %v), want (true, nil)", intact2, err)
 	}
 }
 
@@ -437,12 +450,15 @@ func TestWatcherWaitsForPausedWAVWriter(t *testing.T) {
 	watcher.PollOnce(ctx)
 
 	var byteSize int64
-	var sha string
-	if err := store.Reader().QueryRowContext(ctx, `SELECT byte_size, sha256 FROM audio_assets`).Scan(&byteSize, &sha); err != nil {
+	var sha, archiveSHA, codec, storagePath string
+	if err := store.Reader().QueryRowContext(ctx, `
+		SELECT byte_size, sha256, archive_sha256, codec, storage_path FROM audio_assets
+	`).Scan(&byteSize, &sha, &archiveSHA, &codec, &storagePath); err != nil {
 		t.Fatalf("query completed WAV asset: %v", err)
 	}
-	if byteSize != int64(len(fullWAV)) || sha != sha256Hex(fullWAV) {
-		t.Fatalf("byteSize=%d sha=%s, want %d %s", byteSize, sha, len(fullWAV), sha256Hex(fullWAV))
+	if sha != sha256Hex(fullWAV) || codec != "ogg_opus" || !strings.HasSuffix(storagePath, ".ogg") || byteSize <= 28 || byteSize >= int64(len(fullWAV)) || archiveSHA == "" {
+		t.Fatalf("unexpected transcoded asset: byteSize=%d (wav=%d) sha=%s archiveSHA=%s codec=%q path=%q",
+			byteSize, len(fullWAV), sha, archiveSHA, codec, storagePath)
 	}
 }
 
@@ -1091,11 +1107,12 @@ func TestWatcherSubdirAutoTaggingTimestampPriorityAndSymlinkRejection(t *testing
 		watcher.PollOnce(ctx)
 
 		var byteSize int64
-		if err := store.Reader().QueryRowContext(ctx, `SELECT byte_size FROM audio_assets`).Scan(&byteSize); err != nil {
+		var sha, codec, storagePath string
+		if err := store.Reader().QueryRowContext(ctx, `SELECT byte_size, sha256, codec, storage_path FROM audio_assets`).Scan(&byteSize, &sha, &codec, &storagePath); err != nil {
 			t.Fatalf("query completed wav: %v", err)
 		}
-		if byteSize != int64(len(fullWAV)) {
-			t.Fatalf("byte_size = %d, want %d", byteSize, len(fullWAV))
+		if sha != sha256Hex(fullWAV) || codec != "ogg_opus" || !strings.HasSuffix(storagePath, ".ogg") || byteSize <= 28 || byteSize >= int64(len(fullWAV)) {
+			t.Fatalf("unexpected transcoded asset: byte_size=%d (wav=%d) sha=%q codec=%q path=%q", byteSize, len(fullWAV), sha, codec, storagePath)
 		}
 	})
 }

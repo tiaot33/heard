@@ -388,7 +388,7 @@ func TestGetJobStatus(t *testing.T) {
 		t.Fatalf("ingest.NewService: %v", err)
 	}
 
-	audioBytes := []byte("RIFF-fake-wav-content-for-service-test")
+	audioBytes := makeMinimalTestWAV(1, 16000, 100, 0x71)
 	sum := sha256.Sum256(audioBytes)
 	res1, err := ingestSvc.IngestStream(ctx, ingest.Meta{
 		SchemaVersion: ingest.SchemaVersion,
@@ -810,7 +810,7 @@ func TestLiveEndToEnd40SegmentsCorrectionSearchAndTranscript(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ingest.NewService: %v", err)
 	}
-	audioBytes := []byte("RIFF-live-e2e-40-segments-audio-fixture")
+	audioBytes := makeMinimalTestWAV(1, 16000, 100, 0x72)
 	sum := sha256.Sum256(audioBytes)
 	ing, err := ingestSvc.IngestStream(ctx, ingest.Meta{
 		SchemaVersion: ingest.SchemaVersion,

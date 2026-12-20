@@ -9,7 +9,7 @@
 | 依赖 | 版本要求 | 用途与说明 |
 |---|---|---|
 | **Go** | **`1.27.3` 及以上**（见 [go.mod](../go.mod)） | 源码使用了 Go 1.27 标准库特性：`encoding/json/v2`、`encoding/json/jsontext`、`uuid`（UUIDv7）、`errors.AsType`、`sync.WaitGroup.Go`、`new(expr)`、`os.OpenRoot` |
-| **`ffmpeg` / `ffprobe`** | 推荐系统安装 | 双轨拆声道、长录音静音裁剪、`ffmpeg` VAD 回退、非 WAV 容器元信息探测与声纹切片提取（核心单测中涉及 `ffmpeg` 的用例在缺失时会自动跳过或按条件校验） |
+| **`ffmpeg` / `ffprobe`** | 推荐系统安装 | 外部 WAV 自动转 Ogg Opus、双轨拆道（含左轨静音检测）、长录音单区间 Opus 截取、`ffmpeg` VAD 回退、非 WAV 容器元信息探测与声纹切片提取（核心单测中涉及 `ffmpeg` 的用例在缺失时会自动跳过或按条件校验） |
 | **Python + `uv`** | Python `>= 3.10`（可选） | 仅开发/测试 `tools/onnx-helper` 时需要 |
 | **Docker** | 可选 | 构建 Alpine 生产镜像（[Dockerfile](../Dockerfile)）或 Debian glibc ONNX 镜像（[Dockerfile.onnx](../Dockerfile.onnx)） |
 

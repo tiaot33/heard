@@ -43,6 +43,7 @@ type AudioAsset struct {
 	EndedAt          string
 	DurationMs       int64
 	SHA256           string
+	ArchiveSHA256    string
 	ByteSize         int64
 	StoragePath      string
 	OriginalFilename string
@@ -81,6 +82,7 @@ type Session struct {
 type RawRecording struct {
 	ID               string
 	SHA256           string
+	ArchiveSHA256    string
 	StoragePath      string
 	ByteSize         int64
 	OriginalFilename string
@@ -841,6 +843,14 @@ func syncPendingSessionStatusTx(ctx context.Context, tx *sql.Tx, sessionID, excl
 	return nil
 }
 
+func (a AudioAsset) EffectiveArchiveSHA256() string {
+	return cmp.Or(a.ArchiveSHA256, a.SHA256)
+}
+
+func (r RawRecording) EffectiveArchiveSHA256() string {
+	return cmp.Or(r.ArchiveSHA256, r.SHA256)
+}
+
 func (s *Store) GetAudioAsset(ctx context.Context, assetID string) (AudioAsset, error) {
 	var (
 		a                 AudioAsset
@@ -852,14 +862,14 @@ func (s *Store) GetAudioAsset(ctx context.Context, assetID string) (AudioAsset, 
 	err := s.reader.QueryRowContext(ctx, `
 		SELECT id, session_id, session_client_id, chunk_index, is_final_chunk, role, asr_done, correction_done,
 		       source_type, source_app, device_name, channel_layout, sample_rate_hz, codec,
-		       started_at, ended_at, duration_ms, sha256, byte_size, storage_path,
+		       started_at, ended_at, duration_ms, sha256, archive_sha256, byte_size, storage_path,
 		       original_filename, meta_json, source_offset_ms, source_end_ms, active_spans_json, raw_recording_id, created_at
 		FROM audio_assets
 		WHERE id = ?
 	`, assetID).Scan(
 		&a.ID, &a.SessionID, &clientID, &a.ChunkIndex, &isFinalInt, &a.Role, &asrDoneInt, &correctionDoneInt,
 		&a.SourceType, &a.SourceApp, &a.DeviceName, &a.ChannelLayout, &a.SampleRateHz, &a.Codec,
-		&a.StartedAt, &a.EndedAt, &a.DurationMs, &a.SHA256, &a.ByteSize, &a.StoragePath,
+		&a.StartedAt, &a.EndedAt, &a.DurationMs, &a.SHA256, &a.ArchiveSHA256, &a.ByteSize, &a.StoragePath,
 		&a.OriginalFilename, &a.MetaJSON, &a.SourceOffsetMs, &a.SourceEndMs, &a.ActiveSpansJSON, &a.RawRecordingID, &a.CreatedAt,
 	)
 	if err != nil {
@@ -878,7 +888,7 @@ func (s *Store) ListSessionAudioAssets(ctx context.Context, sessionID string) ([
 	rows, err := s.reader.QueryContext(ctx, `
 		SELECT id, session_id, session_client_id, chunk_index, is_final_chunk, role, asr_done, correction_done,
 		       source_type, source_app, device_name, channel_layout, sample_rate_hz, codec,
-		       started_at, ended_at, duration_ms, sha256, byte_size, storage_path,
+		       started_at, ended_at, duration_ms, sha256, archive_sha256, byte_size, storage_path,
 		       original_filename, meta_json, source_offset_ms, source_end_ms, active_spans_json, raw_recording_id, created_at
 		FROM audio_assets
 		WHERE session_id = ?
@@ -901,7 +911,7 @@ func (s *Store) ListSessionAudioAssets(ctx context.Context, sessionID string) ([
 		if err := rows.Scan(
 			&a.ID, &a.SessionID, &clientID, &a.ChunkIndex, &isFinalInt, &a.Role, &asrDoneInt, &correctionDoneInt,
 			&a.SourceType, &a.SourceApp, &a.DeviceName, &a.ChannelLayout, &a.SampleRateHz, &a.Codec,
-			&a.StartedAt, &a.EndedAt, &a.DurationMs, &a.SHA256, &a.ByteSize, &a.StoragePath,
+			&a.StartedAt, &a.EndedAt, &a.DurationMs, &a.SHA256, &a.ArchiveSHA256, &a.ByteSize, &a.StoragePath,
 			&a.OriginalFilename, &a.MetaJSON, &a.SourceOffsetMs, &a.SourceEndMs, &a.ActiveSpansJSON, &a.RawRecordingID, &a.CreatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan session audio asset: %w", err)
@@ -974,7 +984,7 @@ func scanSession(row interface{ Scan(...any) error }) (Session, error) {
 
 func (s *Store) GetRawRecording(ctx context.Context, rawID string) (RawRecording, error) {
 	return scanRawRecording(s.reader.QueryRowContext(ctx, `
-		SELECT id, sha256, storage_path, byte_size, original_filename,
+		SELECT id, sha256, archive_sha256, storage_path, byte_size, original_filename,
 		       source_type, source_app, device_name, channel_layout, sample_rate_hz, codec,
 		       started_at, ended_at, duration_ms, title_hint, tags_json, meta_json,
 		       external_source, external_id, timestamp_trusted, status, episode_count,
@@ -990,7 +1000,7 @@ func scanRawRecording(row interface{ Scan(...any) error }) (RawRecording, error)
 		tsTrusted int
 	)
 	err := row.Scan(
-		&rr.ID, &rr.SHA256, &rr.StoragePath, &rr.ByteSize, &rr.OriginalFilename,
+		&rr.ID, &rr.SHA256, &rr.ArchiveSHA256, &rr.StoragePath, &rr.ByteSize, &rr.OriginalFilename,
 		&rr.SourceType, &rr.SourceApp, &rr.DeviceName, &rr.ChannelLayout, &rr.SampleRateHz, &rr.Codec,
 		&rr.StartedAt, &rr.EndedAt, &rr.DurationMs, &rr.TitleHint, &rr.TagsJSON, &rr.MetaJSON,
 		&rr.ExternalSource, &rr.ExternalID, &tsTrusted, &rr.Status, &rr.EpisodeCount,
@@ -1022,7 +1032,7 @@ func (s *Store) CompleteSliceJob(ctx context.Context, p SliceCompletion) error {
 		}
 
 		raw, err := scanRawRecording(tx.QueryRowContext(ctx, `
-			SELECT id, sha256, storage_path, byte_size, original_filename,
+			SELECT id, sha256, archive_sha256, storage_path, byte_size, original_filename,
 			       source_type, source_app, device_name, channel_layout, sample_rate_hz, codec,
 			       started_at, ended_at, duration_ms, title_hint, tags_json, meta_json,
 			       external_source, external_id, timestamp_trusted, status, episode_count,
@@ -1079,14 +1089,14 @@ func (s *Store) CompleteSliceJob(ctx context.Context, p SliceCompletion) error {
 				INSERT INTO audio_assets (
 					id, session_id, chunk_index, is_final_chunk, role,
 					source_type, source_app, device_name, channel_layout, sample_rate_hz, codec,
-					started_at, ended_at, duration_ms, sha256, byte_size, storage_path,
+					started_at, ended_at, duration_ms, sha256, archive_sha256, byte_size, storage_path,
 					original_filename, meta_json, external_source, external_id,
 					source_offset_ms, source_end_ms, active_spans_json, raw_recording_id, created_at
-				) VALUES (?, ?, 0, 1, 'primary', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				) VALUES (?, ?, 0, 1, 'primary', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`,
 				assetID, sessionID,
 				raw.SourceType, raw.SourceApp, raw.DeviceName, raw.ChannelLayout, raw.SampleRateHz, raw.Codec,
-				ep.StartedAt, ep.EndedAt, ep.DurationMs, derivedSHA, raw.ByteSize, raw.StoragePath,
+				ep.StartedAt, ep.EndedAt, ep.DurationMs, derivedSHA, raw.EffectiveArchiveSHA256(), raw.ByteSize, raw.StoragePath,
 				raw.OriginalFilename, raw.MetaJSON, raw.ExternalSource, raw.ExternalID,
 				ep.SourceOffsetMs, ep.SourceEndMs, ep.ActiveSpansJSON, raw.ID, nowStr,
 			); err != nil {

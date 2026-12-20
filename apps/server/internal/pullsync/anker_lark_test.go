@@ -167,8 +167,8 @@ exit 1
 	if title != "日常闲聊及多事项内容讨论" {
 		t.Fatalf("title_hint = %q, want 日常闲聊及多事项内容讨论", title)
 	}
-	if rawExtSource != AnkerLarkSourceName || rawExtID != "obcn1" || rawDevice != "anker_bean" || rawCodec != "wav" || rawBytes != int64(len(wavBytes)) {
-		t.Fatalf("unexpected raw_recording row: source=%q id=%q device=%q codec=%q bytes=%d", rawExtSource, rawExtID, rawDevice, rawCodec, rawBytes)
+	if rawExtSource != AnkerLarkSourceName || rawExtID != "obcn1" || rawDevice != "anker_bean" || rawCodec != "ogg_opus" || rawBytes <= 28 || rawBytes >= int64(len(wavBytes)) {
+		t.Fatalf("unexpected raw_recording row: source=%q id=%q device=%q codec=%q bytes=%d (wav=%d)", rawExtSource, rawExtID, rawDevice, rawCodec, rawBytes, len(wavBytes))
 	}
 
 	// Clear log before Sync #2 to verify steady-state empty poll makes ONLY 1 CLI call.
@@ -1113,11 +1113,12 @@ esac`, srv.URL+"/gzip"))
 			t.Fatalf("gzip media should succeed without size mismatch: st=%+v err=%v", st, err)
 		}
 		var gzStoredBytes int64
-		if err := storeGz.Reader().QueryRowContext(ctx, `SELECT byte_size FROM audio_assets`).Scan(&gzStoredBytes); err != nil {
+		var gzCodec, gzSHA string
+		if err := storeGz.Reader().QueryRowContext(ctx, `SELECT byte_size, codec, sha256 FROM audio_assets`).Scan(&gzStoredBytes, &gzCodec, &gzSHA); err != nil {
 			t.Fatalf("query gzip asset byte_size: %v", err)
 		}
-		if gzStoredBytes != int64(len(rawWAV)) {
-			t.Fatalf("gzip asset stored %d bytes, want uncompressed raw WAV %d bytes", gzStoredBytes, len(rawWAV))
+		if gzCodec != "ogg_opus" || gzSHA != sha256HexBytes(rawWAV) || gzStoredBytes <= 28 || gzStoredBytes >= int64(len(rawWAV)) {
+			t.Fatalf("gzip asset stored codec=%q sha=%q bytes=%d, want transcoded ogg_opus from uncompressed raw WAV %d bytes", gzCodec, gzSHA, gzStoredBytes, len(rawWAV))
 		}
 	})
 }
@@ -1863,11 +1864,12 @@ exit 1
 	}
 
 	var storedBytes int64
-	if err := store.Reader().QueryRowContext(ctx, `SELECT byte_size FROM audio_assets`).Scan(&storedBytes); err != nil {
+	var storedCodec string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT byte_size, codec FROM audio_assets`).Scan(&storedBytes, &storedCodec); err != nil {
 		t.Fatalf("query byte_size: %v", err)
 	}
-	if storedBytes != totalBytes {
-		t.Fatalf("stored byte_size = %d, want %d", storedBytes, totalBytes)
+	if storedCodec != "ogg_opus" || storedBytes <= 28 || storedBytes >= totalBytes {
+		t.Fatalf("stored codec=%q byte_size = %d, want transcoded ogg_opus < %d", storedCodec, storedBytes, totalBytes)
 	}
 	t.Logf("PERF 30-MIN STREAMING PULL: bytes=%d (%.1f MiB) elapsed=%v", storedBytes, float64(storedBytes)/(1024*1024), elapsed.Round(time.Millisecond))
 }

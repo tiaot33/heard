@@ -236,6 +236,22 @@ models:
     let bad_ext = dir.path().join("notes.txt");
     fs::write(&bad_ext, b"hello world").unwrap();
 
+    let speech_webm = dir.path().join("speech.webm");
+    let has_webm_fixture = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-y",
+            "-i",
+        ])
+        .arg(&speech_wav)
+        .args(["-c:a", "libopus", "-b:a", "24k", "-f", "webm"])
+        .arg(&speech_webm)
+        .output()
+        .is_ok_and(|o| o.status.success());
+
     let go_test_src = r#"package provider
 
 import (
@@ -250,6 +266,7 @@ import (
 func TestLocalInferOpenAICompatE2E(t *testing.T) {
 	baseURL := os.Getenv("TEST_LOCAL_INFER_BASE_URL")
 	speechWav := os.Getenv("TEST_SPEECH_WAV")
+	speechWebm := os.Getenv("TEST_SPEECH_WEBM")
 	silenceWav := os.Getenv("TEST_SILENCE_WAV")
 	corruptWav := os.Getenv("TEST_CORRUPT_WAV")
 	badExt := os.Getenv("TEST_BAD_EXT")
@@ -319,6 +336,21 @@ func TestLocalInferOpenAICompatE2E(t *testing.T) {
 		t.Fatalf("expected 0 segments on silence, got: %+v", silSegs)
 	}
 
+	// 2b. WebM Opus upload via Go OpenAICompatASR:
+	if speechWebm != "" {
+		webmSegs, err := client.Transcribe(ctx, ASRRequest{
+			AudioPath: speechWebm,
+			Diarize:   true,
+			Hotwords:  hotwords,
+		})
+		if err != nil {
+			t.Fatalf("webm transcribe failed: %v", err)
+		}
+		if len(webmSegs) != 2 || webmSegs[0].Speaker != "spk_0" || webmSegs[1].Speaker != "spk_1" {
+			t.Fatalf("expected 2 diarized webm segments, got: %+v", webmSegs)
+		}
+	}
+
 	// 3. Error codes & IsRetryable() semantics:
 	badAuthClient, err := NewOpenAICompatASR(OpenAICompatASRConfig{
 		BaseURL: baseURL,
@@ -376,6 +408,11 @@ func TestLocalInferOpenAICompat503Retryable(t *testing.T) {
     let harness_p1 = harness_dir.clone();
     let base_p1 = base_url.clone();
     let sw_p1 = speech_wav.clone();
+    let webm_p1 = if has_webm_fixture {
+        speech_webm.to_string_lossy().into_owned()
+    } else {
+        String::new()
+    };
     let sil_p1 = silence_wav.clone();
     let cor_p1 = corrupt_wav.clone();
     let bad_p1 = bad_ext.clone();
@@ -389,6 +426,7 @@ func TestLocalInferOpenAICompat503Retryable(t *testing.T) {
             .current_dir(&harness_p1)
             .env("TEST_LOCAL_INFER_BASE_URL", &base_p1)
             .env("TEST_SPEECH_WAV", &sw_p1)
+            .env("TEST_SPEECH_WEBM", &webm_p1)
             .env("TEST_SILENCE_WAV", &sil_p1)
             .env("TEST_CORRUPT_WAV", &cor_p1)
             .env("TEST_BAD_EXT", &bad_p1)

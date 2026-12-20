@@ -277,13 +277,32 @@ func TestIngestSequentialAndConcurrentDeduplication(t *testing.T) {
 		}
 	}
 
-	expectedArchive := filepath.Join(dataDir, "archive", "2026", "12", hash+".wav")
+	expectedArchive := filepath.Join(dataDir, "archive", "2026", "12", hash+".ogg")
 	archivedBytes, err := os.ReadFile(expectedArchive)
 	if err != nil {
-		t.Fatalf("read archived file: %v", err)
+		t.Fatalf("read archived ogg file: %v", err)
 	}
-	if !bytes.Equal(archivedBytes, wav) {
-		t.Fatal("archived audio content mismatch")
+	if len(archivedBytes) <= 28 || string(archivedBytes[:4]) != "OggS" {
+		t.Fatalf("expected valid Ogg Opus archive, got %d bytes", len(archivedBytes))
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "archive", "2026", "12", hash+".wav")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected zero .wav files in archive/, stat err = %v", err)
+	}
+
+	var storedCodec, storedSHA, storedArchiveSHA string
+	var storedByteSize int64
+	if err := store.Reader().QueryRowContext(ctx, `
+		SELECT codec, sha256, archive_sha256, byte_size FROM audio_assets WHERE id = ?
+	`, firstAsset).Scan(&storedCodec, &storedSHA, &storedArchiveSHA, &storedByteSize); err != nil {
+		t.Fatalf("query transcoded asset metadata: %v", err)
+	}
+	if storedCodec != "ogg_opus" || storedSHA != hash || storedArchiveSHA != sha256Hex(archivedBytes) || storedByteSize != int64(len(archivedBytes)) {
+		t.Fatalf("unexpected transcoded asset row: codec=%q sha=%q archive_sha=%q bytes=%d (ogg_len=%d)",
+			storedCodec, storedSHA, storedArchiveSHA, storedByteSize, len(archivedBytes))
+	}
+	intact, err := svc.IsAssetArchiveIntact(ctx, firstAsset)
+	if err != nil || !intact {
+		t.Fatalf("IsAssetArchiveIntact = (%v, %v), want (true, nil)", intact, err)
 	}
 
 	tmpEntries, err := os.ReadDir(filepath.Join(dataDir, "archive", ".tmp"))
@@ -712,5 +731,172 @@ func TestIngestSHA256DedupIgnoresFailedVoiceprintJob(t *testing.T) {
 	ro, ok, err := svc.lookupExistingReadOnly(ctx, meta.SHA256)
 	if err != nil || !ok || ro.JobID != res1.JobID || ro.Status != "done" {
 		t.Fatalf("lookupExistingReadOnly returned wrong job: got (%+v, %v, %v), want transcribe job %q status done", ro, ok, err, res1.JobID)
+	}
+}
+
+func TestExternalWAVAutoTranscodeDedupAndArchiveIntegrity(t *testing.T) {
+	ctx := t.Context()
+	store, svc, dataDir := newTestEnv(t)
+
+	wav := makeTestWAV(1, 16000, 3000, 0x39)
+	origSHA := sha256Hex(wav)
+	meta := Meta{
+		SchemaVersion: SchemaVersion,
+		SourceType:    "manual_import",
+		ChannelLayout: "mono_mixed",
+		Codec:         "wav",
+		StartedAt:     "2026-12-15T10:00:00Z",
+		DurationMs:    new(int64(3000)),
+		SHA256:        origSHA,
+	}
+
+	res1, err := svc.IngestStream(ctx, meta, "external-recording.wav", bytes.NewReader(wav))
+	if err != nil {
+		t.Fatalf("first WAV ingest: %v", err)
+	}
+	if res1.Deduplicated {
+		t.Fatalf("first ingest unexpectedly marked deduplicated: %+v", res1)
+	}
+
+	// Verify zero .wav files exist anywhere under archive/.
+	var wavFiles, oggFiles []string
+	if err := filepath.WalkDir(filepath.Join(dataDir, "archive"), func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return walkErr
+		}
+		switch strings.ToLower(filepath.Ext(p)) {
+		case ".wav":
+			wavFiles = append(wavFiles, p)
+		case ".ogg":
+			oggFiles = append(oggFiles, p)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("walk archive: %v", err)
+	}
+	if len(wavFiles) != 0 {
+		t.Fatalf("expected 0 .wav files in archive/, found: %v", wavFiles)
+	}
+	if len(oggFiles) != 1 {
+		t.Fatalf("expected 1 .ogg file in archive/, found: %v", oggFiles)
+	}
+
+	asset, err := store.GetAudioAsset(ctx, res1.AssetID)
+	if err != nil {
+		t.Fatalf("GetAudioAsset: %v", err)
+	}
+	oggBytes, err := os.ReadFile(oggFiles[0])
+	if err != nil {
+		t.Fatalf("read archived ogg: %v", err)
+	}
+	oggSHA := sha256Hex(oggBytes)
+	if asset.Codec != "ogg_opus" {
+		t.Fatalf("asset.Codec = %q, want ogg_opus", asset.Codec)
+	}
+	if asset.SHA256 != origSHA {
+		t.Fatalf("asset.SHA256 = %q, want original wav sha256 %q", asset.SHA256, origSHA)
+	}
+	if asset.ArchiveSHA256 != oggSHA || asset.ArchiveSHA256 == origSHA {
+		t.Fatalf("asset.ArchiveSHA256 = %q, want distinct ogg sha256 %q", asset.ArchiveSHA256, oggSHA)
+	}
+	if asset.ByteSize != int64(len(oggBytes)) || asset.ByteSize >= int64(len(wav)) {
+		t.Fatalf("asset.ByteSize = %d, want transcoded ogg size %d (< wav %d)", asset.ByteSize, len(oggBytes), len(wav))
+	}
+
+	intact, err := svc.IsAssetArchiveIntact(ctx, res1.AssetID)
+	if err != nil || !intact {
+		t.Fatalf("IsAssetArchiveIntact = (%v, %v), want (true, nil)", intact, err)
+	}
+
+	// Second upload of the same WAV must deduplicate without invoking ffmpeg.
+	svcNoFFmpeg, err := NewService(store, filepath.Join(dataDir, "archive"), slog.New(slog.NewTextHandler(io.Discard, nil)), WithFFmpegBin("/nonexistent/ffmpeg-dedup-fast-path"))
+	if err != nil {
+		t.Fatalf("NewService(no-ffmpeg): %v", err)
+	}
+	res2, err := svcNoFFmpeg.IngestStream(ctx, meta, "external-recording.wav", bytes.NewReader(wav))
+	if err != nil {
+		t.Fatalf("second WAV ingest dedup: %v", err)
+	}
+	if !res2.Deduplicated || res2.AssetID != res1.AssetID || res2.SessionID != res1.SessionID || res2.JobID != res1.JobID {
+		t.Fatalf("second WAV ingest = %+v, want deduplicated match for %+v", res2, res1)
+	}
+
+	// Corrupting the archived .ogg breaks integrity; re-uploading original WAV heals it.
+	if err := os.WriteFile(oggFiles[0], []byte("corrupt"), 0o644); err != nil {
+		t.Fatalf("corrupt archived ogg: %v", err)
+	}
+	intactCorrupt, err := svc.IsAssetArchiveIntact(ctx, res1.AssetID)
+	if err != nil || intactCorrupt {
+		t.Fatalf("IsAssetArchiveIntact(corrupt) = (%v, %v), want (false, nil)", intactCorrupt, err)
+	}
+	res3, err := svc.IngestStream(ctx, meta, "external-recording.wav", bytes.NewReader(wav))
+	if err != nil || !res3.Deduplicated {
+		t.Fatalf("heal re-upload = (%+v, %v), want deduplicated heal", res3, err)
+	}
+	intactHealed, err := svc.IsAssetArchiveIntact(ctx, res1.AssetID)
+	if err != nil || !intactHealed {
+		t.Fatalf("IsAssetArchiveIntact(healed) = (%v, %v), want (true, nil)", intactHealed, err)
+	}
+}
+
+func TestSniffedRIFFWaveWithOpusMetaForcesTranscode(t *testing.T) {
+	ctx := t.Context()
+	store, svc, dataDir := newTestEnv(t)
+
+	wav := makeTestWAV(1, 16000, 1500, 0x42)
+	origSHA := sha256Hex(wav)
+	res, err := svc.IngestStream(ctx, Meta{
+		SchemaVersion: SchemaVersion,
+		SourceType:    "manual_import",
+		ChannelLayout: "mono_mixed",
+		Codec:         "ogg_opus",
+		StartedAt:     "2026-12-15T11:00:00Z",
+		DurationMs:    new(int64(1500)),
+		SHA256:        origSHA,
+	}, "disguised.ogg", bytes.NewReader(wav))
+	if err != nil {
+		t.Fatalf("IngestStream disguised WAV: %v", err)
+	}
+
+	asset, err := store.GetAudioAsset(ctx, res.AssetID)
+	if err != nil {
+		t.Fatalf("GetAudioAsset: %v", err)
+	}
+	if asset.Codec != "ogg_opus" || !strings.HasSuffix(asset.StoragePath, ".ogg") {
+		t.Fatalf("asset codec=%q path=%q, want ogg_opus/.ogg", asset.Codec, asset.StoragePath)
+	}
+	if asset.SHA256 != origSHA {
+		t.Fatalf("asset.SHA256 = %q, want original wav sha %q", asset.SHA256, origSHA)
+	}
+
+	diskPath := filepath.Join(dataDir, filepath.FromSlash(asset.StoragePath))
+	archived, err := os.ReadFile(diskPath)
+	if err != nil {
+		t.Fatalf("read archived ogg: %v", err)
+	}
+	if len(archived) <= 28 || string(archived[:4]) != "OggS" {
+		t.Fatalf("expected transcoded OggS magic on disk, got len=%d magic=%q", len(archived), string(archived[:min(4, len(archived))]))
+	}
+	if bytes.Equal(archived, wav) || asset.ArchiveSHA256 == origSHA || asset.ArchiveSHA256 != sha256Hex(archived) {
+		t.Fatalf("raw WAV bytes slipped into archive: archive_sha=%q orig_sha=%q disk_sha=%q", asset.ArchiveSHA256, origSHA, sha256Hex(archived))
+	}
+
+	intact, err := svc.IsAssetArchiveIntact(ctx, res.AssetID)
+	if err != nil || !intact {
+		t.Fatalf("IsAssetArchiveIntact = (%v, %v), want (true, nil)", intact, err)
+	}
+
+	// Re-uploading the same disguised WAV deduplicates cleanly.
+	res2, err := svc.IngestStream(ctx, Meta{
+		SchemaVersion: SchemaVersion,
+		SourceType:    "manual_import",
+		ChannelLayout: "mono_mixed",
+		Codec:         "ogg_opus",
+		StartedAt:     "2026-12-15T11:00:00Z",
+		DurationMs:    new(int64(1500)),
+		SHA256:        origSHA,
+	}, "disguised.ogg", bytes.NewReader(wav))
+	if err != nil || !res2.Deduplicated || res2.AssetID != res.AssetID {
+		t.Fatalf("re-upload disguised WAV = (%+v, %v), want deduplicated match", res2, err)
 	}
 }

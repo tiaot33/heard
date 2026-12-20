@@ -136,6 +136,7 @@ func runServe(cfg config.Config) error {
 		store,
 		cfg.ArchiveDir(),
 		logger,
+		ingest.WithFFmpegBin(cfg.FFmpegBin),
 		ingest.WithContinuousAudio(ingest.ContinuousAudioConfig{
 			Enabled:           cfg.VADEnabled(),
 			MinDuration:       cfg.VADMinDuration,

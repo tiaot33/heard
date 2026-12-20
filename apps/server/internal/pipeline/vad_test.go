@@ -257,7 +257,7 @@ echo '{"segments":[{"start":0.5,"end":2.25},{"start":5.0,"end":7.5}]}'
 	}
 }
 
-func TestFFmpegSilenceVADAndExtractSpeechClipWAV(t *testing.T) {
+func TestFFmpegSilenceVADAndExtractSpeechClipOpus(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg not found in PATH")
 	}
@@ -299,9 +299,9 @@ func TestFFmpegSilenceVADAndExtractSpeechClipWAV(t *testing.T) {
 		t.Fatalf("expected 2 episodes split across 4s silence, got %+v", eps)
 	}
 
-	clipPath := filepath.Join(tmpDir, "clip.wav")
-	if err := ExtractSpeechClipWAV(ctx, "ffmpeg", wavPath, clipPath, eps[1].StartMs, eps[1].EndMs); err != nil {
-		t.Fatalf("ExtractSpeechClipWAV: %v", err)
+	clipPath := filepath.Join(tmpDir, "clip.ogg")
+	if err := ExtractSpeechClipOpus(ctx, "ffmpeg", wavPath, clipPath, eps[1].StartMs, eps[1].EndMs); err != nil {
+		t.Fatalf("ExtractSpeechClipOpus: %v", err)
 	}
 	probe, err := ingest.ProbeAudio(ctx, clipPath)
 	if err != nil {

@@ -96,7 +96,7 @@
 | `pipeline.workers` | `HEARD_PIPELINE_WORKERS` | `--pipeline-workers` | `int` | `1` | 须 `> 0`；并发 Worker 数（1C1G VPS 建议保持 `1`） |
 | `pipeline.lease_ttl` | `HEARD_PIPELINE_LEASE_TTL` | `--pipeline-lease-ttl` | `duration` | `"5m"` | 须 `>= 10ms`；任务租约时长（每 `lease_ttl/3` 心跳续期） |
 | `pipeline.poll_interval` | `HEARD_PIPELINE_POLL_INTERVAL` | `--pipeline-poll-interval` | `duration` | `"2s"` | 须 `> 0`；队列空闲轮询间隔 |
-| `pipeline.ffmpeg_bin` | `HEARD_FFMPEG_BIN` | `--ffmpeg-bin` | `string` | `"ffmpeg"` | 须非空；用于双轨拆道、长录音切片裁剪、`ffmpeg` VAD 回退与声纹切片 |
+| `pipeline.ffmpeg_bin` | `HEARD_FFMPEG_BIN` | `--ffmpeg-bin` | `string` | `"ffmpeg"` | 须非空；用于外部 WAV 入库自动转 Ogg Opus、双轨拆道（含左轨静音检测）、长录音单区间 Opus 截取、`ffmpeg` VAD 回退与声纹切片 |
 | `pipeline.short_episode_max_duration` | `HEARD_SHORT_EPISODE_MAX_DURATION` | `--short-episode-max-duration` | `duration` | `"60s"` | 须 `>= 0`；音频总时长与实际发言时长均 `<=` 该值时走轻量摘要（不调 LLM），设为 `"0s"` 禁用 |
 
 ### 2.9 `vad`（长单轨连续录音自动切分）

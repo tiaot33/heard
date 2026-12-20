@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS raw_recordings (
 	id TEXT PRIMARY KEY,
 	sha256 TEXT NOT NULL UNIQUE,
+	archive_sha256 TEXT NOT NULL DEFAULT '',
 	storage_path TEXT NOT NULL,
 	byte_size INTEGER NOT NULL,
 	original_filename TEXT NOT NULL DEFAULT '',
@@ -80,6 +81,7 @@ CREATE TABLE IF NOT EXISTS audio_assets (
 	ended_at TEXT NOT NULL,
 	duration_ms INTEGER NOT NULL DEFAULT 0,
 	sha256 TEXT NOT NULL UNIQUE,
+	archive_sha256 TEXT NOT NULL DEFAULT '',
 	byte_size INTEGER NOT NULL,
 	storage_path TEXT NOT NULL,
 	original_filename TEXT NOT NULL DEFAULT '',
@@ -361,6 +363,12 @@ func InitSchema(ctx context.Context, db *sql.DB) error {
 	if err := ensureSessionsColumns(ctx, conn); err != nil {
 		return err
 	}
+	if err := ensureRawRecordingsColumns(ctx, conn); err != nil {
+		return err
+	}
+	if err := ensureAudioAssetsColumns(ctx, conn); err != nil {
+		return err
+	}
 	if err := ensureSessionSpeakersColumns(ctx, conn); err != nil {
 		return err
 	}
@@ -476,6 +484,30 @@ func ensureTableColumns(ctx context.Context, conn *sql.Conn, table string, addit
 		}
 	}
 	return nil
+}
+
+func ensureRawRecordingsColumns(ctx context.Context, conn *sql.Conn) error {
+	return ensureTableColumns(ctx, conn, "raw_recordings", []struct {
+		name string
+		ddl  string
+	}{
+		{
+			name: "archive_sha256",
+			ddl:  `ALTER TABLE raw_recordings ADD COLUMN archive_sha256 TEXT NOT NULL DEFAULT ''`,
+		},
+	})
+}
+
+func ensureAudioAssetsColumns(ctx context.Context, conn *sql.Conn) error {
+	return ensureTableColumns(ctx, conn, "audio_assets", []struct {
+		name string
+		ddl  string
+	}{
+		{
+			name: "archive_sha256",
+			ddl:  `ALTER TABLE audio_assets ADD COLUMN archive_sha256 TEXT NOT NULL DEFAULT ''`,
+		},
+	})
 }
 
 func ensureSessionSpeakersColumns(ctx context.Context, conn *sql.Conn) error {
