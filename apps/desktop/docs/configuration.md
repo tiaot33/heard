@@ -81,10 +81,9 @@
 | `auth_token` | 连接服务端 → 访问 Token | `string \| null` | `null` | 对应 `apps/server` 的 `HEARD_AUTH_TOKEN` / `server.auth_token`。清空 `server_url` 时不允许同时提交新 Token；修改 `server_url` 时不允许沿用旧 Token。 |
 | `retain_uploaded` | 连接服务端 → 上传成功后在本机保留一份录音 | `bool` | `false` | `true` 时上传成功后移动到 `<data_dir>/uploaded/`；`false` 时删除本地 outbox 副本。 |
 | `auto_detect` | 自动录音 → 开会时自动录音 | `bool` | `false` | 切换此开关会**立即生效并落盘**，无需点击「保存设置」。 |
-| `audio_codec` | 高级设置与诊断 → 录音文件格式 | `"wav" \| "ogg_opus"` | `"wav"` | `"wav"` 为无损双轨 PCM16 WAV；`"ogg_opus"` 为 BSD 协议纯 Rust 编码的 48 kbps 独立双轨 Ogg Opus（体积约小 30 倍）。 |
 | `preroll_secs` | 高级设置与诊断 → 会议开始前预录（秒） | `u32` | `10` | 范围 `0..=60` 整数；设为 `0` 关闭预录缓冲。 |
 | `end_grace_secs` | 高级设置与诊断 → 会议结束后再录（秒） | `f64` | `15` | 必须为大于 `0` 的有限浮点数（且不超出系统计时器可表示范围）。 |
-| `chunk_secs` | 高级设置与诊断 → 防断电分段（秒） | `u32` | `60` | 范围 `1..=22369` 整数（上限保证单分段 WAV 不超过 RIFF 4 GiB 容量限制）。 |
+| `chunk_secs` | 高级设置与诊断 → 防断电分段（秒） | `u32` | `60` | 范围 `1..=22369` 整数（上限保证单分段暂存 WAV 不超过 RIFF 4 GiB 容量限制；封存统一为 48 kbps 独立双轨 Ogg Opus）。 |
 | `whitelist_trigger_hold_secs` | 高级设置与诊断 → 自定义会议应用持续多久才开始录（秒） | `u64` | `1` | 范围 `0..=60` 整数；控制自定义白名单应用发声/用麦持续多久才触发自动录音。 |
 | `use_builtin_meeting_apps` | 会议应用 → 使用内置会议应用列表 | `bool` | `true` | 总开关，控制是否启用内置 13 类会议应用识别规则。 |
 | `disabled_builtin_meeting_apps` | 会议应用 → 内置列表单条开关 | `string[]` | `[]` | 存放用户单独禁用的内置会议应用 key（如 `"wechat"`、`"browser"`），单条上限 `256` 字节。 |

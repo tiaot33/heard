@@ -64,7 +64,8 @@
     },
     "codec": {
       "type": "string",
-      "enum": ["wav", "opus", "ogg_opus", "m4a", "mp3", "flac"]
+      "enum": ["wav", "opus", "ogg_opus", "m4a", "mp3", "flac"],
+      "description": "Audio payload codec. Desktop recorders (apps/recorder & apps/desktop) always seal and upload 'ogg_opus'; external server imports may still supply other formats such as 'wav'."
     },
     "started_at": {
       "type": "string",

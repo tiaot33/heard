@@ -66,7 +66,7 @@ flowchart TD
     L2 -->|"驱动混流线程 / 切换采样率与输入流 / 触发待命转正"| L4
     L2 -->|"启动崩溃恢复 / 提交后台异步封存 / 唤醒上传线程"| L5
     L3 -->|"SPSC 无锁环形缓冲推送单声道 f32 样本"| L4
-    L4 -->|"写入 60s WAV 切片 / 封存 WAV 或 Ogg Opus"| L5
+    L4 -->|"写入瞬态 60s WAV 切片 / 封存 Ogg Opus"| L5
 ```
 
 **图 2：`apps/recorder` 逻辑分层与依赖图（容器内模块层级）**
@@ -75,7 +75,7 @@ flowchart TD
 - **音频采集线程 / 回调**：macOS CoreAudio IOProc 与 `cpal` 麦克风回调；Windows 独立 `heard-win-mic`、`heard-win-process_loopback`（或 `heard-win-device_loopback`）及可选 `heard-win-silent-keepalive` 线程。实时路径**零磁盘 I/O、零动态锁竞争**，只写入 `ringbuf` 无锁 SPSC 队列与原子指标。
 - **`heard-runtime` 主控线程**：轮询进程感知、运行会议打分状态机、监控 Watchdog（macOS）或降级状态机（Windows）、调度本机 IPC 与桌面宿主命令。
 - **`heard-mixer-writer` 混流写盘线程**：消费双轨环形缓冲、动态重采样、双轨对齐与墙钟补零、写入内存预录环或 60 秒 PCM16 WAV 切片。
-- **`heard-sealer` 后台封存线程**：在停录返回后异步把 `staging/` 切片流式合并为 `audio.wav` 或压缩为 `audio.ogg`、计算 SHA-256 并原子发布到 `outbox/`，不阻塞下一次录制的快速启动。
+- **`heard-sealer` 后台封存线程**：在停录返回后异步把 `staging/` 瞬态切片流式压缩为独立双轨 `audio.ogg`、计算 SHA-256、原子发布到 `outbox/` 并立即清理暂存切片，不阻塞下一次录制的快速启动。
 - **`heard-outbox-uploader` 后台上传线程**：被封存事件唤醒或每 5 秒轮询 `outbox/`，持会话锁流式上传并按指数退避重试。
 - **`heard-ipc-accept` 与 `heard-ipc-client` 线程**：受理 Unix Socket / Named Pipe 连接（上限 32 并发、64 排队）。
 
@@ -97,7 +97,7 @@ flowchart LR
     PRE -->|"检测到会议: 刷出预录帧"| STG["staging/{uuid}/chunk_000000.wav (60s PCM16 WAV + 每秒 flush + 轮转 fsync)"]
     SYNC -->|"Recording"| STG
 
-    STG -->|"停录 / 崩溃恢复: heard-sealer 流式封存"| OUT["outbox/{uuid}/ (audio.wav 或 audio.ogg + meta.json + upload_state.json)"]
+    STG -->|"停录 / 崩溃恢复: heard-sealer 流式封存并清理暂存"| OUT["outbox/{uuid}/ (audio.ogg + meta.json + upload_state.json)"]
     OUT -->|"heard-outbox-uploader 流式 multipart"| SRV["POST /api/v1/ingest/upload"]
 ```
 
@@ -131,14 +131,14 @@ stateDiagram-v2
     Idle --> Recording: "手动 start 或非自动模式 record"
     Recording --> RecoveringTap: "Watchdog 触发 Tap 重建 / Windows 切换采集流"
     RecoveringTap --> Recording: "新流就绪并切换到混流线程"
-    Recording --> Sealing: "手动 stop / 会议结束 / 时长到 / 达到 4 GiB RIFF 上限"
+    Recording --> Sealing: "手动 stop / 会议结束 / 时长到"
     RecoveringTap --> Sealing: "重建期间收到停止或结束事件"
     Sealing --> Idle: "当前切片封口完成 (重封存交由 heard-sealer 异步执行)"
 ```
 
 **图 4：录制器主状态机（`RecorderState`）**
 
-> 说明：在 `daemon` 模式下，`Sealing -> Idle` 仅等待当前活跃切片 WAV 头写回与 `session.json` 落盘（毫秒级），重型的合并/Opus 压缩转交 `heard-sealer` 线程后台完成，同时保持 `staging/<uuid>/.lock` 独占锁直至发布到 `outbox/`，因此如果启用了 `auto_detect`，主循环可立即重新进入 `StandbyPreRoll` 准备下一场会议。
+> 说明：在 `daemon` 模式下，`Sealing -> Idle` 仅等待当前活跃暂存切片 WAV 头写回与 `session.json` 落盘（毫秒级），重型的 Ogg Opus 压缩转交 `heard-sealer` 线程后台完成，同时保持 `staging/<uuid>/.lock` 独占锁直至发布到 `outbox/`，因此如果启用了 `auto_detect`，主循环可立即重新进入 `StandbyPreRoll` 准备下一场会议。
 
 ### 5.2 会议检测状态机（`detect/rules.rs`）
 
@@ -190,7 +190,7 @@ stateDiagram-v2
 
 - **回应关注点**：异常断电/崩溃零丢稿、上传带宽与磁盘占用控制、双轨说话人分离不串扰、开源许可证合规。
 - **核心设计**：
-  - **采集态无损切片**：录制中每 60 秒落盘一个独立 PCM16 WAV 切片（每秒刷 OS 缓冲，轮转和结束时回写 RIFF 头并 `fsync`），即使进程被 `SIGKILL` 或断电，重启时 `recover_incomplete_sessions` 可依据文件实际字节数恢复残缺切片并重建 `session.json`（若恢复重建时总 PCM 超过 WAV 4 GiB RIFF 上限，自动升级为 `ogg_opus` 避免截断）。
+  - **采集态瞬态无损切片**：录制中每 60 秒落盘一个独立 PCM16 WAV 切片（每秒刷 OS 缓冲，轮转和结束时回写 RIFF 头并 `fsync`），仅作本机崩溃恢复瞬态中间文件；停录封存为 `audio.ogg` 后立即清理。即使进程被 `SIGKILL` 或断电，重启时 `recover_incomplete_sessions` 仍可依据文件实际字节数恢复残缺切片、重建 `session.json` 并统一封存为 `audio.ogg`。
   - **原子发布与损坏隔离**：封存先写入 `outbox/.tmp-<id>-<pid>-<seq>/`，全文件 `fsync` 后通过原子 `rename` 成为 `outbox/<id>/`；若发现已有同名损坏目录，重命名为 `.corrupt-*` 隔离保留而非删除。
   - **独立双轨 Ogg Opus（`opus-pure`，BSD-3-Clause）**：采用纯 Rust 零 C/FFI 实现，固定 48 kbps（每声道 24 kbps VBR），内部实例化**两个完全独立的单声道 CELT 编码器**（`Application::RestrictedLowDelay`），封装为 RFC 7845 `mapping_family = 1, streams = 2, coupled = 0, mapping = [0, 1]`。相比标准耦合立体声，数学上彻底杜绝左右声道（“我”与“远端”）能量串扰；相比 MP3（LAME），规避 LGPL 传染风险。
 
@@ -218,7 +218,7 @@ stateDiagram-v2
 | 内存预录缓冲（`PreRollBuffer`） | 硬上限 **4 MiB**（每帧 5 字节，48 kHz 最多约 17.47 秒） | `src/preroll.rs` |
 | 单轨无锁环形缓冲 | `192,000` 个 `f32`（约 750 KiB，48 kHz 下约 4 秒抗抖动余量） | `src/runtime.rs` |
 | 封存与上传内存复杂度 | **O(1)** 流式处理（64 KiB 拷贝块 + 流式 `MultipartUploadReader`） | `src/chunker.rs`, `src/uploader.rs` |
-| 单会话 WAV 体积上限 | `4 GiB` RIFF 32-bit 上限（48 kHz 立体声 PCM16 约 6.2 小时）；`ogg_opus` 无此限制 | `src/chunker.rs`, `src/mixer.rs` |
+| 单段暂存 WAV 上限 | 单个暂存切片受 `4 GiB` RIFF 32-bit 上限约束（`chunk_secs <= 22369`）；封存产物为 `ogg_opus`，会话总时长无 WAV 4 GiB 限制 | `src/chunker.rs`, `src/mixer.rs` |
 | IPC 消息 / 并发上限 | 单条消息 `1 MiB`（配置快照 `768 KiB`）、`32` 并发连接、`64` 排队请求、`5 s` 超时 | `src/cli.rs` |
 
 ### 已知系统盲区与待实测项

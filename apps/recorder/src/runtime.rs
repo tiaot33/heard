@@ -2,7 +2,7 @@ use crate::capture::watchdog::WatchdogConfig;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::chunker::{self, StagedSessionForSeal};
 #[cfg(target_os = "macos")]
-use crate::chunker::{ChunkedSessionConfig, RiffCapacityLimitError, recover_incomplete_sessions};
+use crate::chunker::{ChunkedSessionConfig, recover_incomplete_sessions};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::cli::{
     ConfigDirLock, ControlRequestMeta, ControlResponse, validate_combined_config_ipc_bounds,
@@ -13,8 +13,8 @@ use crate::cli::{
     ResolvedRuntimeArgs, validate_builtin_blacklist_keys, validate_builtin_meeting_keys,
 };
 use crate::cli::{
-    AudioCodec, ConfigSnapshot, DaemonCliOverrides, DaemonRuntimeConfig, RecorderConfig,
-    SettingsSaveDelta, control_endpoint_display,
+    ConfigSnapshot, DaemonCliOverrides, DaemonRuntimeConfig, RecorderConfig, SettingsSaveDelta,
+    control_endpoint_display,
 };
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::cli::{normalize_server_url, normalized_server_url_key};
@@ -182,7 +182,6 @@ pub struct RuntimeStatusSnapshot {
     #[serde(default)]
     pub auth_token_revision: u64,
     pub auto_detect: bool,
-    pub audio_codec: AudioCodec,
     pub data_dir: PathBuf,
     pub ipc_endpoint: String,
     pub ipc_listening: bool,
@@ -238,7 +237,6 @@ impl RuntimeStatusSnapshot {
             auth_token_override_active: startup_auth_token_configured,
             auth_token_revision: u64::from(effective_auth_token_configured),
             auto_detect: cfg.auto_detect,
-            audio_codec: cfg.audio_codec,
             data_dir: startup.data_dir.clone(),
             ipc_endpoint: control_endpoint_display(&startup.data_dir),
             ipc_listening,
@@ -1483,13 +1481,11 @@ impl SealingHandle {
             .spawn(move || {
                 while let Ok(staged) = rx.recv() {
                     let sid = staged.session_client_id().to_owned();
-                    let codec = staged.audio_codec();
                     match staged.seal() {
                         Ok(Some(sealed)) => {
                             eprintln!(
-                                "daemon: background sealed session_client_id={} codec={} frames={} path={}",
+                                "daemon: background sealed session_client_id={} codec=ogg_opus frames={} path={}",
                                 sealed.session_client_id,
-                                codec,
                                 sealed.frames_written,
                                 sealed.audio_path.display()
                             );
@@ -2306,7 +2302,6 @@ fn handle_macos_control_request(
                 ctx.opts.sample_rate,
                 ctx.opts.runtime_cfg.effective.chunk_secs,
             );
-            chunk_cfg.audio_codec = ctx.opts.runtime_cfg.effective.audio_codec;
             chunk_cfg.title_hint = title_hint;
             chunk_cfg.tags = tags;
             let sid = chunk_cfg.session_client_id.clone();
@@ -3158,7 +3153,6 @@ fn build_macos_status_snapshot(
         auth_token_override_active: opts.runtime_cfg.auth_token_override_active,
         auth_token_revision: opts.runtime_cfg.auth_token_revision,
         auto_detect: opts.runtime_cfg.effective.auto_detect,
-        audio_codec: opts.runtime_cfg.effective.audio_codec,
         data_dir: opts.data_dir.clone(),
         ipc_endpoint: ipc_endpoint.to_owned(),
         ipc_listening,
@@ -3348,13 +3342,12 @@ fn run_macos_daemon_loop(
     }
 
     eprintln!(
-        "daemon started: data_dir={} socket={} state={} auto_detect={} chunk_secs={} audio_codec={} server_configured={}",
+        "daemon started: data_dir={} socket={} state={} auto_detect={} chunk_secs={} server_configured={}",
         opts.data_dir.display(),
         control_server.socket_path().display(),
         state_machine.state(),
         opts.runtime_cfg.effective.auto_detect,
         opts.runtime_cfg.effective.chunk_secs,
-        opts.runtime_cfg.effective.audio_codec,
         opts.runtime_cfg.effective.server_url.is_some(),
     );
 
@@ -3451,13 +3444,12 @@ fn run_macos_daemon_loop(
                     if opts.runtime_cfg.effective.auto_detect =>
                 {
                     let app_label = ev.source_app_label();
-                    let mut chunk_cfg = ChunkedSessionConfig::new(
+                    let chunk_cfg = ChunkedSessionConfig::new(
                         opts.data_dir.clone(),
                         &app_label,
                         opts.sample_rate,
                         opts.runtime_cfg.effective.chunk_secs,
                     );
-                    chunk_cfg.audio_codec = opts.runtime_cfg.effective.audio_codec;
                     let sid = chunk_cfg.session_client_id.clone();
                     if state_machine.state() == RecorderState::StandbyPreRoll
                         && let Some(ref mut cap) = active_capture
@@ -3609,12 +3601,6 @@ fn run_macos_daemon_loop(
                     let sealed_for_upload =
                         match finished_cap.stop_and_queue_seal(&mut state_machine, &sealer) {
                             Ok((_, enqueued_background)) => !enqueued_background,
-                            Err(err) if err.downcast_ref::<RiffCapacityLimitError>().is_some() => {
-                                eprintln!(
-                                    "daemon: recording reached 4 GiB RIFF limit and was sealed to outbox"
-                                );
-                                true
-                            }
                             Err(err) => {
                                 eprintln!("daemon: mixer exited unexpectedly: {err:#}");
                                 false
@@ -3852,9 +3838,7 @@ pub mod windows_runtime {
         WindowsLoopbackCapture, WindowsLoopbackConfig, WindowsMicCapture,
     };
     use crate::capture::{TrackMetrics, create_ring_buffer};
-    use crate::chunker::{
-        ChunkedSessionConfig, RiffCapacityLimitError, recover_incomplete_sessions,
-    };
+    use crate::chunker::{ChunkedSessionConfig, recover_incomplete_sessions};
     use crate::cli::{
         self, ConfigDirLock, ConfigPatch, ConfigReloadEffects, ControlRequest,
         ControlRequestMeta, ControlResponse, ControlServer, DaemonRuntimeConfig,
@@ -4690,7 +4674,6 @@ pub mod windows_runtime {
                     ctx.opts.sample_rate,
                     ctx.opts.runtime_cfg.effective.chunk_secs,
                 );
-                chunk_cfg.audio_codec = ctx.opts.runtime_cfg.effective.audio_codec;
                 chunk_cfg.title_hint = title_hint;
                 chunk_cfg.tags = tags;
                 let sid = chunk_cfg.session_client_id.clone();
@@ -5292,7 +5275,6 @@ pub mod windows_runtime {
             auth_token_override_active: opts.runtime_cfg.auth_token_override_active,
             auth_token_revision: opts.runtime_cfg.auth_token_revision,
             auto_detect: opts.runtime_cfg.effective.auto_detect,
-            audio_codec: opts.runtime_cfg.effective.audio_codec,
             data_dir: opts.data_dir.clone(),
             ipc_endpoint: ipc_endpoint.to_owned(),
             ipc_listening,
@@ -5466,13 +5448,12 @@ pub mod windows_runtime {
         }
 
         eprintln!(
-            "daemon started (windows): data_dir={} pipe={} state={} auto_detect={} chunk_secs={} audio_codec={} server_configured={}",
+            "daemon started (windows): data_dir={} pipe={} state={} auto_detect={} chunk_secs={} server_configured={}",
             opts.data_dir.display(),
             control_server.socket_path().display(),
             state_machine.state(),
             opts.runtime_cfg.effective.auto_detect,
             opts.runtime_cfg.effective.chunk_secs,
-            opts.runtime_cfg.effective.audio_codec,
             opts.runtime_cfg.effective.server_url.is_some(),
         );
 
@@ -5573,13 +5554,12 @@ pub mod windows_runtime {
                         if opts.runtime_cfg.effective.auto_detect =>
                     {
                         let app_label = ev.source_app_label();
-                        let mut chunk_cfg = ChunkedSessionConfig::new(
+                        let chunk_cfg = ChunkedSessionConfig::new(
                             opts.data_dir.clone(),
                             &app_label,
                             opts.sample_rate,
                             opts.runtime_cfg.effective.chunk_secs,
                         );
-                        chunk_cfg.audio_codec = opts.runtime_cfg.effective.audio_codec;
                         let sid = chunk_cfg.session_client_id.clone();
                         if state_machine.state() == RecorderState::StandbyPreRoll
                             && let Some(ref mut cap) = active_capture
@@ -5734,12 +5714,6 @@ pub mod windows_runtime {
                         let sealed_for_upload =
                             match finished_cap.stop_and_queue_seal(&mut state_machine, &sealer) {
                                 Ok((_, enqueued_background)) => !enqueued_background,
-                                Err(err) if err.downcast_ref::<RiffCapacityLimitError>().is_some() => {
-                                    eprintln!(
-                                        "daemon: recording reached 4 GiB RIFF limit and was sealed to outbox"
-                                    );
-                                    true
-                                }
                                 Err(err) => {
                                     eprintln!("daemon: mixer exited unexpectedly: {err:#}");
                                     false
@@ -6195,8 +6169,7 @@ mod tests {
         assert_eq!(mic_tx.push_slice(&left), frames);
         assert_eq!(sys_tx.push_slice(&right), frames);
 
-        let mut cfg1 = ChunkedSessionConfig::new(dir.clone(), "zoom", sr, 60);
-        cfg1.audio_codec = AudioCodec::OggOpus;
+        let cfg1 = ChunkedSessionConfig::new(dir.clone(), "zoom", sr, 60);
         let sid1 = cfg1.session_client_id.clone();
 
         let armed1 = Arc::new(AtomicBool::new(true));
@@ -6227,8 +6200,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
 
-        let mut cfg2 = ChunkedSessionConfig::new(dir.clone(), "feishu", sr, 60);
-        cfg2.audio_codec = AudioCodec::OggOpus;
+        let cfg2 = ChunkedSessionConfig::new(dir.clone(), "feishu", sr, 60);
         let sid2 = cfg2.session_client_id.clone();
         let mut w2 = chunker::ChunkedSessionWriter::create(cfg2).unwrap();
         for i in 0..4_800i16 {
@@ -6275,7 +6247,6 @@ mod tests {
             auth_token: Some("disk-token-old".to_owned()),
             retain_uploaded: false,
             auto_detect: false,
-            audio_codec: AudioCodec::Wav,
             ..RecorderConfig::default()
         };
         initial_disk.save(&dir).unwrap();
@@ -6339,16 +6310,19 @@ mod tests {
         .unwrap();
         assert!(cli_bl.ok);
 
-        let stale_codec_delta = SettingsSaveDelta {
+        let stale_non_cred_delta = SettingsSaveDelta {
             patch: ConfigPatch {
-                audio_codec: Some(AudioCodec::OggOpus),
+                preroll_secs: Some(15),
                 ..ConfigPatch::default()
             },
             expected_credential_fingerprint: Some(initial_fp.clone()),
             ..SettingsSaveDelta::default()
         };
-        let after_stale = handle.apply_settings_delta(stale_codec_delta).unwrap().snapshot;
-        assert_eq!(after_stale.audio_codec, AudioCodec::OggOpus);
+        let after_stale = handle
+            .apply_settings_delta(stale_non_cred_delta)
+            .unwrap()
+            .snapshot;
+        assert_eq!(after_stale.preroll_secs, 15);
         assert_eq!(after_stale.server_url, None);
         assert!(!after_stale.auth_token_configured);
         assert!(after_stale.retain_uploaded);

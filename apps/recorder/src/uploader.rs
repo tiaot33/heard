@@ -1,4 +1,4 @@
-use crate::encoder::audio_upload_part_metadata;
+use crate::encoder::{AUDIO_FILE_OGG, AUDIO_MIME_OGG};
 use crate::meta::now_utc;
 use crate::outbox::{Outbox, OutboxEntry, OutboxSessionLock, UploadStatus};
 use anyhow::{Context, Result, bail};
@@ -218,7 +218,8 @@ impl MultipartUploadReader {
             .len();
 
         let boundary = format!("heard-boundary-{}", Uuid::new_v4().simple());
-        let (upload_filename, audio_content_type) = audio_upload_part_metadata(audio_path);
+        let upload_filename = AUDIO_FILE_OGG;
+        let audio_content_type = AUDIO_MIME_OGG;
 
         let mut prefix = Vec::with_capacity(meta_json_bytes.len() + 256);
         prefix.extend_from_slice(b"--");
@@ -855,8 +856,10 @@ pub fn probe_server_connection_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunker::{ChunkedSessionConfig, ChunkedSessionWriter, encode_stereo_pcm16_wav_header};
-    use crate::cli::AudioCodec;
+    use crate::chunker::{ChunkedSessionConfig, ChunkedSessionWriter};
+    use crate::encoder::{
+        DEFAULT_OPUS_BITRATE_BPS, HashingWriter, OggOpusStreamEncoder, validate_ogg_opus_file,
+    };
     use crate::meta::{IngestMeta, SealedSessionMetaParams, hex_encode_lower};
     use crate::outbox::{UploadState, UploadStatus};
     use sha2::{Digest, Sha256};
@@ -1165,8 +1168,8 @@ mod tests {
     }
 
     #[test]
-    fn thirty_minute_wav_streaming_upload_matches_sha256_and_stays_under_100mb_rss() {
-        let data_dir = temp_dir("large-30min-stream");
+    fn thirty_minute_opus_streaming_upload_matches_sha256_and_stays_under_100mb_rss() {
+        let data_dir = temp_dir("large-30min-opus-stream");
         let outbox = Outbox::new(data_dir.clone());
         let session_id = Uuid::new_v4().to_string();
         let entry_dir = outbox.root().join(&session_id);
@@ -1174,36 +1177,61 @@ mod tests {
 
         let sample_rate = 48_000u32;
         let duration_secs = 30u64 * 60;
-        let total_frames = u64::from(sample_rate) * duration_secs;
-        let data_bytes = total_frames * 4;
-        let audio_path = entry_dir.join("audio.wav");
+        let audio_path = entry_dir.join("audio.ogg");
 
-        let mut hasher = Sha256::new();
-        {
-            let mut f = File::create(&audio_path).unwrap();
-            let header = encode_stereo_pcm16_wav_header(sample_rate, data_bytes as u32);
-            hasher.update(header);
-            f.write_all(&header).unwrap();
-
-            let mut pattern = vec![0u8; 64 * 1024];
-            for (idx, chunk) in pattern.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let l = ((idx % 1024) as i16).wrapping_mul(17);
-                let r = -l;
-                chunk[0..2].copy_from_slice(&l.to_le_bytes());
-                chunk[2..4].copy_from_slice(&r.to_le_bytes());
+        let (head, one_sec_packets) = {
+            let mut one_sec_stereo = vec![0i16; (sample_rate as usize) * 2];
+            for i in 0..(sample_rate as usize) {
+                let t = i as f64 / f64::from(sample_rate);
+                let l = ((std::f64::consts::TAU * 330.0 * t).sin() * 12_000.0).round() as i16;
+                let r = ((std::f64::consts::TAU * 520.0 * t).sin() * 10_000.0).round() as i16;
+                one_sec_stereo[i * 2] = l;
+                one_sec_stereo[i * 2 + 1] = r;
             }
-
-            let mut remaining = data_bytes;
-            while remaining > 0 {
-                let to_write = (remaining as usize).min(pattern.len());
-                hasher.update(&pattern[..to_write]);
-                f.write_all(&pattern[..to_write]).unwrap();
-                remaining -= to_write as u64;
+            let mut enc =
+                OggOpusStreamEncoder::new(Vec::new(), sample_rate, DEFAULT_OPUS_BITRATE_BPS)
+                    .unwrap();
+            enc.write_interleaved_i16(&one_sec_stereo).unwrap();
+            let (ogg_bytes, _stats) = enc.finish().unwrap();
+            let mut reader = opus_pure::OggOpusReader::new(Cursor::new(ogg_bytes)).unwrap();
+            let head = reader.head().clone();
+            let mut packets = Vec::with_capacity(50);
+            while let Some(pkt) = reader.read_packet().unwrap() {
+                packets.push(pkt.data);
+                if packets.len() == 50 {
+                    break;
+                }
             }
-            f.sync_all().unwrap();
-        }
-        let expected_sha = hex_encode_lower(&hasher.finalize());
-        let expected_file_len = 44 + data_bytes;
+            assert_eq!(packets.len(), 50);
+            (head, packets)
+        };
+
+        let expected_sha = {
+            let file = File::create(&audio_path).unwrap();
+            let buffered = std::io::BufWriter::with_capacity(64 * 1024, file);
+            let hashing = HashingWriter::new(buffered);
+            let mut tags = opus_pure::OpusTags::new();
+            tags.vendor = "heard-recorder".to_owned();
+            let mut ogg_writer = opus_pure::OggOpusWriter::with_tags(hashing, head, tags).unwrap();
+            for _ in 0..duration_secs {
+                for pkt in &one_sec_packets {
+                    ogg_writer.write_packet_with_duration(pkt, 960).unwrap();
+                }
+            }
+            let hashing = ogg_writer.finish().unwrap();
+            let (buffered, sha) = hashing.into_inner_and_sha256().unwrap();
+            let file = buffered.into_inner().unwrap();
+            file.sync_all().unwrap();
+            sha
+        };
+
+        validate_ogg_opus_file(&audio_path).unwrap();
+        let expected_file_len = fs::metadata(&audio_path).unwrap().len();
+        assert!(
+            expected_file_len <= 15 * 1024 * 1024,
+            "expected 30-min dual-track Ogg Opus <= 15 MiB, got {:.2} MiB",
+            expected_file_len as f64 / (1024.0 * 1024.0)
+        );
 
         let started = now_utc() - time::Duration::seconds(duration_secs as i64);
         let ended = now_utc();
@@ -1211,12 +1239,11 @@ mod tests {
             session_client_id: session_id.clone(),
             source_app: "zoom".to_owned(),
             sample_rate_hz: sample_rate,
-            codec: AudioCodec::Wav,
             started_at: started,
             ended_at: ended,
             duration_ms: duration_secs * 1_000,
             sha256: expected_sha.clone(),
-            title_hint: Some("30-Minute Streaming Benchmark".to_owned()),
+            title_hint: Some("30-Minute Opus Streaming Benchmark".to_owned()),
             tags: vec!["perf".to_owned()],
         })
         .unwrap();
@@ -1242,7 +1269,7 @@ mod tests {
 
         let rss_mb = crate::current_rss_mb();
         eprintln!(
-            "benchmark: 30-min WAV ({:.1} MiB) streamed upload verified; process RSS = {:.2} MB",
+            "benchmark: 30-min Ogg Opus ({:.2} MiB) streamed upload verified; process RSS = {:.2} MB",
             expected_file_len as f64 / (1024.0 * 1024.0),
             rss_mb
         );
@@ -1254,9 +1281,11 @@ mod tests {
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].audio_bytes, expected_file_len);
         assert_eq!(captured[0].audio_sha256, expected_sha);
+        assert!(captured[0].audio_part_headers.contains("filename=\"audio.ogg\""));
+        assert!(captured[0].audio_part_headers.contains("Content-Type: audio/ogg"));
         assert!(
             rss_mb < 100.0,
-            "expected peak RSS < 100 MB during 345 MB streaming upload, got {rss_mb:.2} MB"
+            "expected peak RSS < 100 MB during 30-min Ogg Opus streaming upload, got {rss_mb:.2} MB"
         );
 
         let _ = fs::remove_dir_all(&data_dir);
@@ -1320,14 +1349,14 @@ mod tests {
             .get(&sid)
             .and_then(|d| d.as_ref())
             .expect("retained destination recorded");
-        assert!(retained_dir.join("audio.wav").is_file());
+        assert!(retained_dir.join("audio.ogg").is_file());
         assert!(retained_dir.join("meta.json").is_file());
 
         let _ = fs::remove_dir_all(&data_dir);
     }
 
     #[test]
-    fn contradictory_http_200_201_responses_preserve_local_wav() {
+    fn contradictory_http_200_201_responses_preserve_local_audio() {
         let data_dir = temp_dir("strict-200-201");
         let outbox = Outbox::new(data_dir.clone());
         let sid = seed_small_outbox_session(&data_dir, "feishu");
@@ -1358,8 +1387,8 @@ mod tests {
             assert_eq!(report.uploaded, 0);
             assert_eq!(report.retryable_failed, 1);
             assert!(
-                outbox.root().join(&sid).join("audio.wav").is_file(),
-                "local WAV must be preserved on contradictory/incomplete 200/201 JSON"
+                outbox.root().join(&sid).join("audio.ogg").is_file(),
+                "local audio must be preserved on contradictory/incomplete 200/201 JSON"
             );
         }
         server_handle.join().unwrap();
@@ -1381,7 +1410,7 @@ mod tests {
         let r1 = uploader.flush_outbox(&outbox, true).unwrap();
         assert_eq!(r1.permanent_failed, 1);
         assert_eq!(r1.remaining_pending, 0);
-        assert!(outbox.root().join(&sid_415).join("audio.wav").is_file());
+        assert!(outbox.root().join(&sid_415).join("audio.ogg").is_file());
         let r2 = uploader.flush_outbox(&outbox, true).unwrap();
         assert_eq!(r2.attempted, 0);
         server_handle.join().unwrap();
@@ -1404,7 +1433,7 @@ mod tests {
             assert_eq!(report.permanent_failed, 1);
             assert_eq!(report.uploaded, 0);
             assert!(
-                outbox.root().join(&sid).join("audio.wav").is_file(),
+                outbox.root().join(&sid).join("audio.ogg").is_file(),
                 "audio must stay intact when desktop invariant fails for {field}"
             );
             let entry = outbox
@@ -1428,16 +1457,13 @@ mod tests {
         fs::create_dir_all(&entry_dir).unwrap();
 
         let sample_rate = 48_000u32;
-        let data_bytes = 4 * 1024 * 1024u32;
-        let audio_path = entry_dir.join("audio.wav");
+        let data_bytes = 4 * 1024 * 1024usize;
+        let audio_path = entry_dir.join("audio.ogg");
         let mut hasher = Sha256::new();
         {
             let mut f = File::create(&audio_path).unwrap();
-            let hdr = encode_stereo_pcm16_wav_header(sample_rate, data_bytes);
-            hasher.update(hdr);
-            f.write_all(&hdr).unwrap();
             let block = vec![0x11u8; 64 * 1024];
-            let mut rem = data_bytes as usize;
+            let mut rem = data_bytes;
             while rem > 0 {
                 let n = rem.min(block.len());
                 hasher.update(&block[..n]);
@@ -1452,7 +1478,6 @@ mod tests {
             session_client_id: sid.clone(),
             source_app: "zoom".to_owned(),
             sample_rate_hz: sample_rate,
-            codec: AudioCodec::Wav,
             started_at: now - time::Duration::seconds(20),
             ended_at: now,
             duration_ms: 20_000,
@@ -1626,7 +1651,7 @@ mod tests {
         thread::sleep(Duration::from_millis(10));
         let good_sid = seed_small_outbox_session(&data_dir, "feishu");
 
-        let bad_audio = outbox.root().join(&bad_sid).join("audio.wav");
+        let bad_audio = outbox.root().join(&bad_sid).join("audio.ogg");
         fs::set_permissions(&bad_audio, fs::Permissions::from_mode(0o000)).unwrap();
 
         let (server_url, received, server_handle) = spawn_mock_server(vec![MockServerResponse {
@@ -1654,8 +1679,7 @@ mod tests {
         let data_dir = temp_dir("ogg-opus-upload");
         let outbox = Outbox::new(data_dir.clone());
 
-        let mut cfg = ChunkedSessionConfig::new(data_dir.clone(), "feishu", 48_000, 60);
-        cfg.audio_codec = AudioCodec::OggOpus;
+        let cfg = ChunkedSessionConfig::new(data_dir.clone(), "feishu", 48_000, 60);
         let sid = cfg.session_client_id.clone();
         let mut writer = ChunkedSessionWriter::create(cfg).unwrap();
         for i in 0..24_000i16 {

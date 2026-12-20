@@ -1,5 +1,5 @@
 use crate::chunker::outbox_root;
-use crate::encoder::{AUDIO_FILE_OGG, AUDIO_FILE_WAV, audio_file_name_for_meta_codec};
+use crate::encoder::{AUDIO_FILE_OGG, CODEC_OGG_OPUS};
 use crate::meta::{
     IngestMeta, format_rfc3339_utc, hex_encode_lower, now_utc, parse_strict_rfc3339, sync_dir,
     write_atomic_file,
@@ -19,14 +19,6 @@ const UPLOAD_STATE_FILE_NAME: &str = "upload_state.json";
 const LEGACY_UPLOAD_LOCK_FILE_NAME: &str = ".upload.lock";
 const SESSION_LOCKS_DIR_NAME: &str = ".locks";
 const UPLOADED_DIR_NAME: &str = "uploaded";
-
-fn has_any_outbox_audio(dir: &Path) -> bool {
-    dir.join(AUDIO_FILE_OGG).is_file() || dir.join(AUDIO_FILE_WAV).is_file()
-}
-
-pub(crate) fn has_ambiguous_dual_audio(dir: &Path) -> bool {
-    dir.join(AUDIO_FILE_OGG).is_file() && dir.join(AUDIO_FILE_WAV).is_file()
-}
 
 fn path_identity(path: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
@@ -125,10 +117,7 @@ impl OutboxSessionLock {
         let Some(lock) = Self::try_acquire_session(parent, session_id)? else {
             return Ok(None);
         };
-        if has_ambiguous_dual_audio(entry_dir)
-            || !has_any_outbox_audio(entry_dir)
-            || !entry_dir.join(META_FILE_NAME).is_file()
-        {
+        if !entry_dir.join(AUDIO_FILE_OGG).is_file() || !entry_dir.join(META_FILE_NAME).is_file() {
             return Ok(None);
         }
         Ok(Some(lock))
@@ -347,15 +336,8 @@ impl Outbox {
     fn load_entry_from_dir(&self, dir: &Path, fallback_name: &str) -> Result<Option<OutboxEntry>> {
         let meta_path = dir.join(META_FILE_NAME);
         let state_path = dir.join(UPLOAD_STATE_FILE_NAME);
-        if has_ambiguous_dual_audio(dir) {
-            anyhow::bail!(
-                "outbox session {} contains both {} and {}; refusing ambiguous upload and preserving both files",
-                dir.display(),
-                AUDIO_FILE_OGG,
-                AUDIO_FILE_WAV
-            );
-        }
-        if !meta_path.is_file() || !has_any_outbox_audio(dir) {
+        let audio_path = dir.join(AUDIO_FILE_OGG);
+        if !meta_path.is_file() || !audio_path.is_file() {
             return Ok(None);
         }
 
@@ -370,23 +352,19 @@ impl Outbox {
         };
         let meta = IngestMeta::from_json_strict(&meta_bytes)
             .with_context(|| format!("invalid meta.json in {}", dir.display()))?;
+        if meta.codec.as_deref() != Some(CODEC_OGG_OPUS) {
+            anyhow::bail!(
+                "outbox session {} meta.json declares unsupported desktop codec {:?}; expected {:?}",
+                dir.display(),
+                meta.codec,
+                CODEC_OGG_OPUS
+            );
+        }
 
-        let audio_file_name = audio_file_name_for_meta_codec(meta.codec.as_deref());
-        let audio_path = dir.join(audio_file_name);
         let audio_meta = match fs::metadata(&audio_path) {
             Ok(m) if m.is_file() => m,
             Ok(_) => return Ok(None),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                if !dir.is_dir() || !meta_path.is_file() || !has_any_outbox_audio(dir) {
-                    return Ok(None);
-                }
-                anyhow::bail!(
-                    "outbox session {} meta.json declares codec {:?} but {} is missing",
-                    dir.display(),
-                    meta.codec,
-                    audio_file_name
-                );
-            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => {
                 return Err(err)
                     .with_context(|| format!("failed to stat {}", audio_path.display()));
@@ -493,11 +471,11 @@ impl Outbox {
                 .audio_path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or(AUDIO_FILE_WAV);
+                .unwrap_or(AUDIO_FILE_OGG);
 
             let final_dest = if primary_dest.exists() {
                 if uploaded_copy_matches_sha(&primary_dest, audio_file_name, &entry.meta.sha256) {
-                    remove_dir_if_exists(&entry.dir)?;
+                    remove_confirmed_entry_files(entry)?;
                     sync_dir(&self.root());
                     return Ok(Some(primary_dest));
                 }
@@ -528,7 +506,7 @@ impl Outbox {
             sync_dir(&self.root());
             Ok(Some(final_dest))
         } else {
-            remove_dir_if_exists(&entry.dir)?;
+            remove_confirmed_entry_files(entry)?;
             sync_dir(&self.root());
             Ok(None)
         }
@@ -536,10 +514,7 @@ impl Outbox {
 }
 
 fn entry_still_matches_disk(entry: &OutboxEntry, verify_audio_sha: bool) -> bool {
-    if !entry.dir.is_dir()
-        || !entry.audio_path.is_file()
-        || has_ambiguous_dual_audio(&entry.dir)
-    {
+    if !entry.dir.is_dir() || !entry.audio_path.is_file() {
         return false;
     }
     if let Some(expected_dir_id) = entry.dir_identity
@@ -588,13 +563,34 @@ fn uploaded_copy_matches_sha(dir: &Path, audio_file_name: &str, expected_sha256:
     file_matches_sha(&dir.join(audio_file_name), expected_sha256)
 }
 
-fn remove_dir_if_exists(path: &Path) -> Result<()> {
-    match fs::remove_dir_all(path) {
+fn remove_file_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => {
-            Err(err).with_context(|| format!("failed to remove outbox directory {}", path.display()))
+            Err(err).with_context(|| format!("failed to remove outbox file {}", path.display()))
         }
+    }
+}
+
+fn remove_confirmed_entry_files(entry: &OutboxEntry) -> Result<()> {
+    remove_file_if_exists(&entry.audio_path)?;
+    remove_file_if_exists(&entry.dir.join(META_FILE_NAME))?;
+    remove_file_if_exists(&entry.state_path)?;
+    remove_file_if_exists(&entry.dir.join(LEGACY_UPLOAD_LOCK_FILE_NAME))?;
+
+    match fs::remove_dir(&entry.dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {
+            eprintln!(
+                "outbox: warning: preserving unexpected file(s) remaining in {} after cleaning confirmed upload",
+                entry.dir.display()
+            );
+            Ok(())
+        }
+        Err(err) => Err(err)
+            .with_context(|| format!("failed to remove outbox directory {}", entry.dir.display())),
     }
 }
 
@@ -644,8 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn load_entry_distinguishes_concurrent_disappearance_from_codec_mismatch() {
-        use crate::cli::AudioCodec;
+    fn load_entry_distinguishes_missing_audio_from_unsupported_codec() {
         use crate::meta::SealedSessionMetaParams;
 
         let dir = std::env::temp_dir().join(format!("heard-outbox-race-test-{}", std::process::id()));
@@ -657,11 +652,10 @@ mod tests {
         fs::create_dir_all(&entry_dir).unwrap();
 
         let now = now_utc();
-        let meta = IngestMeta::for_sealed_desktop_session(SealedSessionMetaParams {
+        let mut meta = IngestMeta::for_sealed_desktop_session(SealedSessionMetaParams {
             session_client_id: sid.clone(),
             source_app: "zoom".to_owned(),
             sample_rate_hz: 48_000,
-            codec: AudioCodec::OggOpus,
             started_at: now - time::Duration::seconds(5),
             ended_at: now,
             duration_ms: 5_000,
@@ -678,7 +672,15 @@ mod tests {
 
         assert!(outbox.reload_entry(&entry_dir).unwrap().is_none());
 
-        fs::write(entry_dir.join("audio.wav"), b"RIFF0000WAVE").unwrap();
+        fs::write(entry_dir.join("audio.ogg"), b"OggS-dummy").unwrap();
+        assert!(outbox.reload_entry(&entry_dir).unwrap().is_some());
+
+        meta.codec = Some("wav".to_owned());
+        fs::write(
+            entry_dir.join("meta.json"),
+            meta.to_validated_json_bytes().unwrap(),
+        )
+        .unwrap();
         assert!(outbox.reload_entry(&entry_dir).is_err());
 
         fs::remove_dir_all(&entry_dir).unwrap();
@@ -688,12 +690,11 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_dual_audio_is_rejected_preserving_both_files_and_stale_receipt_cannot_delete_replacement() {
-        use crate::cli::AudioCodec;
+    fn stale_receipt_cannot_delete_replacement_ogg_session() {
         use crate::meta::SealedSessionMetaParams;
 
         let dir = std::env::temp_dir().join(format!(
-            "heard-outbox-dual-and-stale-test-{}",
+            "heard-outbox-stale-test-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -709,7 +710,6 @@ mod tests {
             session_client_id: sid.clone(),
             source_app: "zoom".to_owned(),
             sample_rate_hz: 48_000,
-            codec: AudioCodec::OggOpus,
             started_at: now - time::Duration::seconds(5),
             ended_at: now,
             duration_ms: 5_000,
@@ -725,14 +725,6 @@ mod tests {
         )
         .unwrap();
 
-        fs::write(entry_dir.join("audio.wav"), b"RIFF0000WAVE").unwrap();
-        assert!(outbox.reload_entry(&entry_dir).is_err());
-        assert!(OutboxSessionLock::try_acquire(&entry_dir).unwrap().is_none());
-        assert!(outbox.list().unwrap().is_empty());
-        assert!(entry_dir.join("audio.ogg").is_file());
-        assert!(entry_dir.join("audio.wav").is_file());
-
-        fs::remove_file(entry_dir.join("audio.wav")).unwrap();
         let stale_entry = outbox.reload_entry(&entry_dir).unwrap().expect("loaded");
 
         fs::remove_dir_all(&entry_dir).unwrap();
@@ -743,7 +735,6 @@ mod tests {
             session_client_id: sid.clone(),
             source_app: "zoom".to_owned(),
             sample_rate_hz: 48_000,
-            codec: AudioCodec::OggOpus,
             started_at: now - time::Duration::seconds(5),
             ended_at: now,
             duration_ms: 5_000,
@@ -767,6 +758,65 @@ mod tests {
         failed_state.record_permanent_failure("stale error");
         outbox.save_state(&stale_entry, &failed_state).unwrap();
         assert!(!entry_dir.join("upload_state.json").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn complete_upload_preserves_unexpected_files_when_not_retaining() {
+        use crate::meta::SealedSessionMetaParams;
+
+        let dir = std::env::temp_dir().join(format!(
+            "heard-outbox-preserve-extra-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let outbox = Outbox::new(dir.clone());
+        let sid = "550e8400-e29b-41d4-a716-446655440903".to_owned();
+        let entry_dir = outbox.root().join(&sid);
+        fs::create_dir_all(&entry_dir).unwrap();
+
+        let ogg_bytes = b"confirmed-ogg-payload";
+        let ogg_sha = hex_encode_lower(&Sha256::digest(ogg_bytes));
+        let now = now_utc();
+        let meta = IngestMeta::for_sealed_desktop_session(SealedSessionMetaParams {
+            session_client_id: sid.clone(),
+            source_app: "zoom".to_owned(),
+            sample_rate_hz: 48_000,
+            started_at: now - time::Duration::seconds(5),
+            ended_at: now,
+            duration_ms: 5_000,
+            sha256: ogg_sha,
+            title_hint: None,
+            tags: Vec::new(),
+        })
+        .unwrap();
+        fs::write(entry_dir.join("audio.ogg"), ogg_bytes).unwrap();
+        fs::write(
+            entry_dir.join("meta.json"),
+            meta.to_validated_json_bytes().unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            entry_dir.join("upload_state.json"),
+            serde_json::to_vec_pretty(&UploadState::new_pending()).unwrap(),
+        )
+        .unwrap();
+        let stray_wav_bytes = b"RIFF0000WAVE-stray-un-uploaded";
+        fs::write(entry_dir.join("audio.wav"), stray_wav_bytes).unwrap();
+
+        let entry = outbox.reload_entry(&entry_dir).unwrap().expect("loaded");
+        assert!(outbox.complete_upload(&entry, false).unwrap().is_none());
+
+        assert!(!entry_dir.join("audio.ogg").exists());
+        assert!(!entry_dir.join("meta.json").exists());
+        assert!(!entry_dir.join("upload_state.json").exists());
+        assert!(entry_dir.join("audio.wav").is_file());
+        assert_eq!(
+            fs::read(entry_dir.join("audio.wav")).unwrap(),
+            stray_wav_bytes
+        );
+        assert!(outbox.list().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

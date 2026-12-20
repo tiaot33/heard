@@ -1,10 +1,8 @@
 use crate::capture::SampleConsumer;
 use crate::capture::resampler::{MonoResampler, sanitize_sample};
 use crate::chunker::{
-    ChunkedSessionConfig, ChunkedSessionWriter, RiffCapacityLimitError, SealedSession,
-    StagedSessionForSeal,
+    ChunkedSessionConfig, ChunkedSessionWriter, SealedSession, StagedSessionForSeal,
 };
-use crate::cli::AudioCodec;
 use crate::meta::now_utc;
 use crate::preroll::PreRollBuffer;
 use anyhow::{Context, Result};
@@ -26,7 +24,7 @@ const CONTROL_CHANNEL_CAPACITY: usize = 256;
 pub(crate) const DEFAULT_MAX_SKEW_MS: u32 = 100;
 const DEFAULT_WALL_CLOCK_LAG_THRESHOLD: Duration = Duration::from_millis(500);
 const DEFAULT_SLEEP_JUMP_THRESHOLD: Duration = Duration::from_secs(5);
-const MAX_RIFF_PCM_FRAMES: u64 = (u32::MAX as u64 - 36) / 4;
+const SINGLE_FILE_WAV_MAX_FRAMES: u64 = (u32::MAX as u64 - 36) / 4;
 
 #[derive(Debug, Clone, Copy)]
 pub struct MixerConfig {
@@ -57,7 +55,7 @@ impl MixerConfig {
 pub struct MixerStats {
     pub frames_written: u64,
     pub preroll_frames_flushed: u64,
-    pub wav_created: bool,
+    pub audio_created: bool,
     pub mic_rms_db: f64,
     pub sys_rms_db: f64,
     pub mic_zero_filled_frames: u64,
@@ -517,10 +515,10 @@ impl AudioMixerHandle {
             .map_err(|_| anyhow::anyhow!("AudioMixerWriter thread panicked"))?
     }
 
-    /// Stops the mixer thread and finalizes only the active staging chunk WAV
-    /// and `session.json`, returning [`MixerStats::pending_seal`] so heavy
-    /// WAV merge or Ogg Opus compression can run on a background thread without
-    /// blocking the daemon control loop or standby pre-roll restart.
+    /// Stops the mixer thread and finalizes only the active transient staging WAV
+    /// chunk and `session.json`, returning [`MixerStats::pending_seal`] so Ogg Opus
+    /// compression and atomic outbox publishing can run on a background thread
+    /// without blocking the daemon control loop or standby pre-roll restart.
     pub fn stop_and_join_deferred(self) -> Result<MixerStats> {
         self.defer_seal.store(true, Ordering::Release);
         self.stop_and_join()
@@ -573,11 +571,8 @@ impl RecordingSink {
 
     fn max_frames(&self) -> u64 {
         match self {
-            Self::SingleFile(_) => MAX_RIFF_PCM_FRAMES,
-            Self::Chunked(chunker) => match chunker.audio_codec() {
-                AudioCodec::Wav => MAX_RIFF_PCM_FRAMES,
-                AudioCodec::OggOpus => u64::MAX,
-            },
+            Self::SingleFile(_) => SINGLE_FILE_WAV_MAX_FRAMES,
+            Self::Chunked(_) => u64::MAX,
         }
     }
 
@@ -605,7 +600,7 @@ enum MixerSink {
 impl MixerSink {
     fn max_frames(&self) -> u64 {
         match self {
-            Self::Standby(_) => MAX_RIFF_PCM_FRAMES,
+            Self::Standby(_) => u64::MAX,
             Self::Recording(sink) => sink.max_frames(),
         }
     }
@@ -692,7 +687,7 @@ impl<'a> MixerState<'a> {
 
         preroll.drain_into_with_flags(|left_i16, right_i16, mic_zero, sys_zero| -> Result<()> {
             if *frames_written >= max_frames {
-                return Err(anyhow::Error::new(RiffCapacityLimitError));
+                anyhow::bail!("single-file WAV 4 GiB RIFF size limit reached");
             }
             writer
                 .write_stereo_frame(left_i16, right_i16)
@@ -741,7 +736,7 @@ impl<'a> MixerState<'a> {
                 }
                 MixerSink::Recording(writer) => {
                     if self.frames_written >= self.max_frames {
-                        return Err(anyhow::Error::new(RiffCapacityLimitError));
+                        anyhow::bail!("single-file WAV 4 GiB RIFF size limit reached");
                     }
                     if mic_zero {
                         self.mic_zero_filled_frames += 1;
@@ -770,7 +765,7 @@ impl<'a> MixerState<'a> {
             MixerSink::Recording(writer) => {
                 for _ in 0..count {
                     if self.frames_written >= self.max_frames {
-                        return Err(anyhow::Error::new(RiffCapacityLimitError));
+                        anyhow::bail!("single-file WAV 4 GiB RIFF size limit reached");
                     }
                     self.mic_zero_filled_frames += 1;
                     self.sys_zero_filled_frames += 1;
@@ -798,7 +793,7 @@ impl<'a> MixerState<'a> {
                 Ok(MixerStats {
                     frames_written: self.frames_written,
                     preroll_frames_flushed: self.preroll_frames_flushed,
-                    wav_created: true,
+                    audio_created: true,
                     mic_rms_db: compute_rms_db(self.mic_sum_sq, self.frames_written),
                     sys_rms_db: compute_rms_db(self.sys_sum_sq, self.frames_written),
                     mic_zero_filled_frames: self.mic_zero_filled_frames,
@@ -817,7 +812,7 @@ impl<'a> MixerState<'a> {
                     Ok(MixerStats {
                         frames_written: self.frames_written,
                         preroll_frames_flushed: self.preroll_frames_flushed,
-                        wav_created: self.frames_written > 0,
+                        audio_created: self.frames_written > 0,
                         mic_rms_db: compute_rms_db(self.mic_sum_sq, self.frames_written),
                         sys_rms_db: compute_rms_db(self.sys_sum_sq, self.frames_written),
                         mic_zero_filled_frames: self.mic_zero_filled_frames,
@@ -831,11 +826,11 @@ impl<'a> MixerState<'a> {
                     let sealed = chunker
                         .finish_and_seal()
                         .context("failed to seal chunked recording session")?;
-                    let wav_created = sealed.is_some();
+                    let audio_created = sealed.is_some();
                     Ok(MixerStats {
                         frames_written: self.frames_written,
                         preroll_frames_flushed: self.preroll_frames_flushed,
-                        wav_created,
+                        audio_created,
                         mic_rms_db: compute_rms_db(self.mic_sum_sq, self.frames_written),
                         sys_rms_db: compute_rms_db(self.sys_sum_sq, self.frames_written),
                         mic_zero_filled_frames: self.mic_zero_filled_frames,
@@ -852,7 +847,7 @@ impl<'a> MixerState<'a> {
                 Ok(MixerStats {
                     frames_written: 0,
                     preroll_frames_flushed: 0,
-                    wav_created: false,
+                    audio_created: false,
                     mic_rms_db: f64::NEG_INFINITY,
                     sys_rms_db: f64::NEG_INFINITY,
                     mic_zero_filled_frames: 0,
@@ -866,21 +861,13 @@ impl<'a> MixerState<'a> {
         }
     }
 
-    fn finalize_best_effort(self, seal_chunked: bool) {
+    fn finalize_best_effort(self) {
         match self.sink {
             MixerSink::Recording(RecordingSink::SingleFile(writer)) => {
                 let _ = writer.finalize();
             }
             MixerSink::Recording(RecordingSink::Chunked(chunker)) => {
-                if seal_chunked {
-                    if let Err(err) = chunker.finish_and_seal() {
-                        eprintln!(
-                            "mixer: warning: failed to seal chunked session at RIFF capacity limit: {err:#}"
-                        );
-                    }
-                } else {
-                    chunker.finalize_best_effort();
-                }
+                chunker.finalize_best_effort();
             }
             MixerSink::Standby(_) => {}
         }
@@ -1403,8 +1390,7 @@ fn run_mixer_loop_with_context(
             ctx.defer_seal.is_some_and(|f| f.load(Ordering::Acquire)),
         ),
         Err(err) => {
-            let seal_chunked = err.downcast_ref::<RiffCapacityLimitError>().is_some();
-            state.finalize_best_effort(seal_chunked);
+            state.finalize_best_effort();
             Err(err)
         }
     }
@@ -1836,7 +1822,7 @@ mod tests {
         assert_eq!(spec.channels, 2);
         assert_eq!(left.len(), 100);
         assert_eq!(right.len(), 100);
-        assert_eq!(MAX_RIFF_PCM_FRAMES, (u32::MAX as u64 - 36) / 4);
+        assert_eq!(SINGLE_FILE_WAV_MAX_FRAMES, (u32::MAX as u64 - 36) / 4);
     }
 
     #[test]
@@ -1915,7 +1901,7 @@ mod tests {
                 stop_flag: &stop_flag,
                 defer_seal: None,
                 frames_written_live: None,
-                max_frames: MAX_RIFF_PCM_FRAMES,
+                max_frames: SINGLE_FILE_WAV_MAX_FRAMES,
             },
         )
         .unwrap();
@@ -2198,7 +2184,7 @@ mod tests {
         let (spec, left, right) = read_stereo_wav(&path);
         let _ = std::fs::remove_file(&path);
 
-        assert!(stats.wav_created);
+        assert!(stats.audio_created);
         assert_eq!(stats.preroll_frames_flushed, ring_frames as u64);
         let expected_len = ring_frames + (total_frames - pre_frames);
         assert_eq!(spec.sample_rate, sr);
@@ -2238,7 +2224,7 @@ mod tests {
         thread::sleep(Duration::from_millis(30));
 
         let stats = handle.stop_and_join().unwrap();
-        assert!(!stats.wav_created);
+        assert!(!stats.audio_created);
         assert_eq!(stats.frames_written, 0);
         assert_eq!(stats.preroll_frames_flushed, 0);
         assert!(!path.exists(), "stopping in StandbyPreRoll must not create any WAV file");
@@ -2272,7 +2258,7 @@ mod tests {
         );
 
         let stats = handle.stop_and_join().unwrap();
-        assert!(!stats.wav_created);
+        assert!(!stats.audio_created);
         assert_eq!(stats.frames_written, 0);
         assert!(!path.exists());
 
@@ -2301,12 +2287,12 @@ mod tests {
                 stop_flag: &stop_flag,
                 defer_seal: None,
                 frames_written_live: None,
-                max_frames: MAX_RIFF_PCM_FRAMES,
+                max_frames: SINGLE_FILE_WAV_MAX_FRAMES,
             },
         )
         .unwrap();
         assert_eq!(ack_rx.recv().unwrap().unwrap(), None);
-        assert!(!stats2.wav_created);
+        assert!(!stats2.audio_created);
         assert!(!path2.exists());
     }
 
@@ -2466,6 +2452,7 @@ mod tests {
         cfg.wall_clock_lag_threshold = Duration::from_secs(60);
 
         let session_cfg = ChunkedSessionConfig::new(data_dir.clone(), "feishu", sr, chunk_secs);
+        let sid = session_cfg.session_client_id.clone();
         let handle =
             AudioMixerHandle::spawn_chunked(session_cfg, cfg, mic_rx, sys_rx, armed).unwrap();
 
@@ -2481,19 +2468,33 @@ mod tests {
             offset = end;
         }
 
-        let stats = handle.stop_and_join().unwrap();
-        let sealed = stats.sealed_session.expect("expected sealed session");
+        let mut stats = handle.stop_and_join_deferred().unwrap();
         assert_eq!(stats.frames_written, total_frames as u64);
+
+        let stage_dir = crate::chunker::staging_root(&data_dir).join(&sid);
+        let mut staged_left = Vec::with_capacity(total_frames);
+        let mut staged_right = Vec::with_capacity(total_frames);
+        for idx in 0..5u32 {
+            let chunk_path = stage_dir.join(format!("chunk_{idx:06}.wav"));
+            let (_spec, l, r) = read_stereo_wav(&chunk_path);
+            staged_left.extend(l);
+            staged_right.extend(r);
+        }
+        assert_eq!(staged_left.len(), total_frames);
+        assert_eq!(staged_right.len(), total_frames);
+        for i in 0..total_frames {
+            assert_eq!(staged_left[i], f32_to_i16(mic_tone[i]), "left mismatch at {i}");
+            assert_eq!(staged_right[i], f32_to_i16(sys_tone[i]), "right mismatch at {i}");
+        }
+
+        let staged = stats.pending_seal.take().expect("expected staged session");
+        let sealed = staged.seal().unwrap().expect("expected sealed session");
         assert_eq!(sealed.frames_written, total_frames as u64);
         assert_eq!(sealed.chunks_merged, 5);
-
-        let (_spec, left, right) = read_stereo_wav(&sealed.audio_path);
-        assert_eq!(left.len(), total_frames);
-        assert_eq!(right.len(), total_frames);
-        for i in 0..total_frames {
-            assert_eq!(left[i], f32_to_i16(mic_tone[i]), "left mismatch at {i}");
-            assert_eq!(right[i], f32_to_i16(sys_tone[i]), "right mismatch at {i}");
-        }
+        assert_eq!(sealed.meta.codec.as_deref(), Some("ogg_opus"));
+        assert!(sealed.audio_path.ends_with("audio.ogg"));
+        assert!(!stage_dir.exists(), "staging dir must be deleted after seal");
+        crate::encoder::validate_ogg_opus_file(&sealed.audio_path).unwrap();
 
         let _ = std::fs::remove_dir_all(&data_dir);
     }
@@ -2558,81 +2559,17 @@ mod tests {
     }
 
     #[test]
-    fn chunked_riff_capacity_guard_seals_session_into_outbox_instead_of_stranding_staging() {
-        use crate::chunker::staging_root;
-        use crate::outbox::Outbox;
-
-        let data_dir = temp_wav_path("chunked-riff-limit").with_extension("dir");
-        let _ = std::fs::remove_dir_all(&data_dir);
-        std::fs::create_dir_all(&data_dir).unwrap();
-
-        let (mut mic_tx, mic_rx) = create_ring_buffer(4_096);
-        let (mut sys_tx, sys_rx) = create_ring_buffer(4_096);
-
-        let tone = sine_wave(440.0, 48_000, 250, 0.5);
-        assert_eq!(mic_tx.push_slice(&tone), 250);
-        assert_eq!(sys_tx.push_slice(&tone), 250);
-
-        let cfg = MixerConfig::new(48_000, 48_000, 48_000);
-        let session_cfg = ChunkedSessionConfig::new(data_dir.clone(), "zoom", 48_000, 60);
-        let sid = session_cfg.session_client_id.clone();
-        let writer = ChunkedSessionWriter::create(session_cfg).unwrap();
-
-        let armed = AtomicBool::new(true);
-        let (_ctrl_tx, ctrl_rx) = mpsc::sync_channel(CONTROL_CHANNEL_CAPACITY);
-        let stop_flag = AtomicBool::new(true);
-        let err = run_mixer_loop_with_context(
-            MixerSink::Recording(RecordingSink::Chunked(Box::new(writer))),
-            mic_rx,
-            sys_rx,
-            MixerLoopContext {
-                config: cfg,
-                capture_armed: &armed,
-                ctrl_rx,
-                stop_flag: &stop_flag,
-                defer_seal: None,
-                frames_written_live: None,
-                max_frames: 100,
-            },
-        )
-        .expect_err("expected RIFF capacity limit error");
-        assert!(err.downcast_ref::<RiffCapacityLimitError>().is_some());
-
-        assert!(
-            !staging_root(&data_dir).join(&sid).exists(),
-            "staging dir must not remain stranded after RIFF limit seal"
-        );
-        let outbox = Outbox::new(data_dir.clone());
-        let entries = outbox.list().unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].session_client_id, sid);
-        let (spec, left, right) = read_stereo_wav(&entries[0].audio_path);
-        assert_eq!(spec.channels, 2);
-        assert_eq!(left.len(), 100);
-        assert_eq!(right.len(), 100);
-
-        let _ = std::fs::remove_dir_all(&data_dir);
-    }
-
-    #[test]
     fn ogg_opus_chunked_recording_and_standby_promotion_are_not_capped_at_wav_riff_limit() {
         let data_dir = temp_wav_path("ogg-opus-no-riff-cap").with_extension("dir");
         let _ = std::fs::remove_dir_all(&data_dir);
         std::fs::create_dir_all(&data_dir).unwrap();
-        let mut ogg_cfg = ChunkedSessionConfig::new(data_dir.clone(), "zoom", 48_000, 60);
-        ogg_cfg.audio_codec = AudioCodec::OggOpus;
-        let ogg_writer = ChunkedSessionWriter::create(ogg_cfg.clone()).unwrap();
+        let ogg_cfg = ChunkedSessionConfig::new(data_dir.clone(), "zoom", 48_000, 60);
+        let ogg_writer = ChunkedSessionWriter::create(ogg_cfg).unwrap();
         let ogg_sink = MixerSink::Recording(RecordingSink::Chunked(Box::new(ogg_writer)));
         assert_eq!(ogg_sink.max_frames(), u64::MAX);
         drop(ogg_sink);
         let _ = std::fs::remove_dir_all(&data_dir);
         std::fs::create_dir_all(&data_dir).unwrap();
-
-        let wav_cfg = ChunkedSessionConfig::new(data_dir.clone(), "zoom", 48_000, 60);
-        let wav_writer = ChunkedSessionWriter::create(wav_cfg).unwrap();
-        let wav_sink = MixerSink::Recording(RecordingSink::Chunked(Box::new(wav_writer)));
-        assert_eq!(wav_sink.max_frames(), MAX_RIFF_PCM_FRAMES);
-        drop(wav_sink);
 
         let (mut mic_tx, mic_rx) = create_ring_buffer(4_096);
         let (mut sys_tx, sys_rx) = create_ring_buffer(4_096);
@@ -2645,8 +2582,7 @@ mod tests {
         let (ctrl_tx, ctrl_rx) = mpsc::sync_channel(CONTROL_CHANNEL_CAPACITY);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
-        let mut promote_cfg = ChunkedSessionConfig::new(data_dir.clone(), "feishu", 48_000, 60);
-        promote_cfg.audio_codec = AudioCodec::OggOpus;
+        let promote_cfg = ChunkedSessionConfig::new(data_dir.clone(), "feishu", 48_000, 60);
 
         let handle = thread::spawn(move || {
             run_mixer_loop_with_context(

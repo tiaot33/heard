@@ -82,17 +82,16 @@ open -W -n ./apps/recorder/target/macos/HeardRecorder.app \
 
 停止后会在终端打印采样率、时长、左右轨音量（`mic_rms_db` / `sys_rms_db`）、丢帧数与内存占用。
 
-> **注意**：`-o / --output` 只能写入 `.wav`，不能与 `--chunk-secs`、`--outbox-dir` 或 `--audio-codec ogg_opus` 同用。
+> **注意**：`-o / --output` 仅用于本地调试试录，只能写入 `.wav`，不能与 `--chunk-secs` 或 `--outbox-dir` 同用。
 
 ### 3.2 防断电切片录制并封存到 `outbox/`
 
-省略 `-o`，即自动按 60 秒切片落盘并在结束时封存成完整文件与 `meta.json`；若配置了服务端地址，结束时会自动尝试上传：
+省略 `-o`，即自动按 60 秒暂存 PCM16 WAV 切片并在结束时封存成独立双轨 Ogg Opus（`audio.ogg`，封存后立即清理暂存切片）与 `meta.json`；若配置了服务端地址，结束时会自动尝试上传：
 
 ```bash
-# 以 Ogg Opus 压缩封存并附带标题提示和标签
+# 防断电切片录制，封存为独立双轨 Ogg Opus 并附带标题提示和标签
 open -W -n ./apps/recorder/target/macos/HeardRecorder.app \
   --args record \
-  --audio-codec ogg_opus \
   --title-hint "产品周会" \
   --tag 周会 --tag 评审
 ```
@@ -101,7 +100,7 @@ open -W -n ./apps/recorder/target/macos/HeardRecorder.app \
 
 ```bash
 open -W -n ./apps/recorder/target/macos/HeardRecorder.app \
-  --args record --auto-detect --audio-codec ogg_opus
+  --args record --auto-detect
 ```
 
 ---
@@ -116,8 +115,7 @@ open -W -n ./apps/recorder/target/macos/HeardRecorder.app \
    $REC config set \
      --server-url http://127.0.0.1:8080 \
      --auth-token replace-with-strong-secret \
-     --auto-detect true \
-     --audio-codec ogg_opus
+     --auto-detect true
    ```
 
    核对生效配置（令牌不会回显明文，仅显示 `auth_token_configured: true`）：
@@ -208,10 +206,6 @@ $REC config set --whitelist-hold-secs 3
 ### 5.4 运行中热更新配置
 
 ```bash
-# 切换编码格式为无损 WAV 或 Ogg Opus（对下一次新会话生效）
-$REC config set --audio-codec wav
-$REC config set --audio-codec ogg_opus
-
 # 开关自动检测或调整预录与结束宽限时常
 $REC config set --auto-detect false
 $REC config set --preroll-secs 15 --end-grace-secs 20
@@ -281,13 +275,8 @@ $REC config set --retain-uploaded true
   - 程序会自动检测 Teams / WhatsApp / 8x8 或持续 3 秒静音，自动降级为设备级 Loopback。
   - 若降级后仍持续 5 秒静音，终端和运行状态会弹出 `WindowsExtremeLoopbackConflict` 告警。按提示**改用浏览器版会议（Chrome / Edge）**或**换用有线/USB 耳机**即可恢复采集。
 
-### 报错 `cannot combine -o/--output ... with --audio-codec ogg_opus`
-
-- **原因**：`-o / --output` 仅支持单文件 WAV 输出。
-- **处理**：省略 `-o`，让录音走切片封存模式写入 `<data_dir>/outbox/<session_id>/audio.ogg`，或改用 `.wav` 扩展名且不传 `--audio-codec ogg_opus`。
-
 ### 上传持续失败（`outbox list` 显示错误）
 
 - `http_401_unauthorized` / `http_403_forbidden`：令牌错误或过期。音频会安全留在 `outbox/` 中不会删除。用 `$REC config set --auth-token <正确令牌>` 更新后，执行 `$REC outbox flush` 即可补传。
-- `http_413_payload_too_large`：录音文件超出服务端单次上传上限，已被标记为永久失败（`failed_permanent`）。可调大 `apps/server` 的上传大小限制，或开启 `--audio-codec ogg_opus`（48 kbps，约为 48 kHz WAV 体积的 1/32）。
+- `http_413_payload_too_large`：录音文件超出服务端单次上传上限，已被标记为永久失败（`failed_permanent`）。由于桌面端统一封存为 48 kbps 独立双轨 Ogg Opus（约 21.6 MB/小时），仅在极长连续录制（如超过服务端默认 512 MiB 对应的 ~23 小时）或服务端限制调得很小时才会触发；需调大 `apps/server` 的上传大小限制后手动补传。
 - `network_or_io_error` / `http_5xx_server_error`：网络或服务端临时异常，`daemon` 会按 5 秒至 300 秒指数退避自动重试，也可在网络恢复后运行 `$REC outbox flush` 立即重试。

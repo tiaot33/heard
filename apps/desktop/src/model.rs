@@ -1,8 +1,8 @@
 use crate::i18n::{IdentifierSetKind, Locale};
 use crate::platform::InstalledApp;
 use heard_recorder::cli::{
-    AudioCodec, BlacklistDelta, ConfigPatch, MAX_BLACKLIST_ENTRY_BYTES, MAX_CHUNK_SECS,
-    MAX_PREROLL_SECS, RecorderConfig, SettingsSaveDelta, WhitelistDelta, credential_fingerprint,
+    BlacklistDelta, ConfigPatch, MAX_BLACKLIST_ENTRY_BYTES, MAX_CHUNK_SECS, MAX_PREROLL_SECS,
+    RecorderConfig, SettingsSaveDelta, WhitelistDelta, credential_fingerprint,
 };
 use heard_recorder::detect::rules::{
     BUILTIN_BLACKLIST_ENTRIES, BUILTIN_MEETING_APPS, BlacklistConfig, BlacklistMatchKind,
@@ -49,7 +49,6 @@ pub struct SettingsBaseline {
     pub disk_credential_fingerprint: String,
     pub retain_uploaded: bool,
     pub auto_detect: bool,
-    pub audio_codec: AudioCodec,
     pub preroll_secs: u32,
     pub end_grace_secs: f64,
     pub chunk_secs: u32,
@@ -77,7 +76,6 @@ impl SettingsBaseline {
             disk_credential_fingerprint,
             retain_uploaded: normalized.retain_uploaded,
             auto_detect: normalized.auto_detect,
-            audio_codec: normalized.audio_codec,
             preroll_secs: normalized.preroll_secs,
             end_grace_secs: normalized.end_grace_secs,
             chunk_secs: normalized.chunk_secs,
@@ -158,7 +156,6 @@ pub struct SettingsDraft {
     pub clear_auth_token: bool,
     pub retain_uploaded: bool,
     pub auto_detect: bool,
-    pub audio_codec: AudioCodec,
     pub preroll_secs: String,
     pub end_grace_secs: String,
     pub chunk_secs: String,
@@ -189,7 +186,6 @@ impl fmt::Debug for SettingsDraft {
             .field("clear_auth_token", &self.clear_auth_token)
             .field("retain_uploaded", &self.retain_uploaded)
             .field("auto_detect", &self.auto_detect)
-            .field("audio_codec", &self.audio_codec)
             .field("preroll_secs", &self.preroll_secs)
             .field("end_grace_secs", &self.end_grace_secs)
             .field("chunk_secs", &self.chunk_secs)
@@ -229,7 +225,6 @@ impl SettingsDraft {
             clear_auth_token: false,
             retain_uploaded: normalized.retain_uploaded,
             auto_detect: normalized.auto_detect,
-            audio_codec: normalized.audio_codec,
             preroll_secs: normalized.preroll_secs.to_string(),
             end_grace_secs: format_grace_secs(normalized.end_grace_secs),
             chunk_secs: normalized.chunk_secs.to_string(),
@@ -515,7 +510,6 @@ impl SettingsDraft {
             preroll_secs: (preroll_secs != baseline.preroll_secs).then_some(preroll_secs),
             end_grace_secs: grace_changed.then_some(end_grace_secs),
             chunk_secs: (chunk_secs != baseline.chunk_secs).then_some(chunk_secs),
-            audio_codec: (self.audio_codec != baseline.audio_codec).then_some(self.audio_codec),
             use_builtin_meeting_apps: None,
             whitelist_trigger_hold_secs: (whitelist_trigger_hold_secs
                 != baseline.whitelist_trigger_hold_secs)
@@ -533,7 +527,6 @@ impl SettingsDraft {
             preroll_secs: baseline.preroll_secs,
             end_grace_secs: baseline.end_grace_secs,
             chunk_secs: baseline.chunk_secs,
-            audio_codec: baseline.audio_codec,
             use_default_blacklist: baseline.use_default_blacklist,
             disabled_builtin_blacklist: baseline.disabled_builtin_blacklist.clone(),
             custom_blacklist: baseline.custom_blacklist.clone(),
@@ -618,7 +611,6 @@ impl SettingsDraft {
             || self.clear_auth_token
             || self.retain_uploaded != baseline.retain_uploaded
             || self.auto_detect != baseline.auto_detect
-            || self.audio_codec != baseline.audio_codec
             || self.preroll_secs.trim() != baseline.preroll_secs.to_string()
             || self.end_grace_secs.trim() != format_grace_secs(baseline.end_grace_secs)
             || self.chunk_secs.trim() != baseline.chunk_secs.to_string()
@@ -681,7 +673,6 @@ pub struct FieldRevisions {
     pub auth_token: u64,
     pub retain_uploaded: u64,
     pub auto_detect: u64,
-    pub audio_codec: u64,
     pub preroll_secs: u64,
     pub end_grace_secs: u64,
     pub chunk_secs: u64,
@@ -930,9 +921,6 @@ fn replay_scalar_edits(
     if to_revs.auto_detect != from_revs.auto_detect {
         target.auto_detect = source.auto_detect;
     }
-    if to_revs.audio_codec != from_revs.audio_codec {
-        target.audio_codec = source.audio_codec;
-    }
     if to_revs.preroll_secs != from_revs.preroll_secs {
         target.preroll_secs = source.preroll_secs.clone();
     }
@@ -1077,11 +1065,6 @@ impl SettingsFormState {
     pub fn edit_auto_detect(&mut self, next: bool) {
         self.draft.auto_detect = next;
         self.revs.auto_detect = self.revs.auto_detect.wrapping_add(1);
-    }
-
-    pub fn edit_audio_codec(&mut self, next: AudioCodec) {
-        self.draft.audio_codec = next;
-        self.revs.audio_codec = self.revs.audio_codec.wrapping_add(1);
     }
 
     pub fn edit_preroll_secs(&mut self, next: String) {
@@ -2455,7 +2438,6 @@ mod tests {
             auth_token: Some("secret-token-123".to_owned()),
             retain_uploaded: false,
             auto_detect: false,
-            audio_codec: AudioCodec::Wav,
             ..RecorderConfig::default()
         };
 
@@ -2465,7 +2447,6 @@ mod tests {
         assert_eq!(draft.token_action(), TokenEditAction::KeepExisting);
         assert!(!draft.is_dirty(&baseline));
 
-        draft.audio_codec = AudioCodec::OggOpus;
         draft.retain_uploaded = true;
         assert!(draft.is_dirty(&baseline));
 
@@ -2474,7 +2455,6 @@ mod tests {
         assert!(!delta.patch.clear_server_url);
         assert_eq!(delta.patch.auth_token, None);
         assert!(!delta.patch.clear_auth_token);
-        assert_eq!(delta.patch.audio_codec, Some(AudioCodec::OggOpus));
         assert_eq!(delta.patch.retain_uploaded, Some(true));
         assert_eq!(delta.patch.chunk_secs, None);
     }
@@ -2925,7 +2905,6 @@ mod tests {
         let mut form = SettingsFormState::from_load_result(RecorderConfig::load(&dir));
         form.edit_server_url("http://127.0.0.1:19876".to_owned());
         form.edit_auth_token_input("desktop-secret-token".to_owned());
-        form.edit_audio_codec(AudioCodec::OggOpus);
         form.edit_retain_uploaded(true);
         form.edit_chunk_secs("45".to_owned());
         form.edit_blacklist_input("com.spotify.client".to_owned());
@@ -2940,7 +2919,6 @@ mod tests {
             form.apply_save_done(seq1, RecorderConfig::load(&dir)),
             SaveDoneOutcome::Idle
         );
-        assert_eq!(saved_snap.audio_codec, AudioCodec::OggOpus);
         assert!(saved_snap.auth_token_configured);
         assert!(saved_snap.retain_uploaded);
         assert_eq!(saved_snap.chunk_secs, 45);
@@ -2949,7 +2927,6 @@ mod tests {
         let mut reopened = SettingsFormState::from_load_result(RecorderConfig::load(&dir));
         assert!(reopened.draft.auth_token_configured);
         assert_eq!(reopened.draft.server_url, "http://127.0.0.1:19876");
-        assert_eq!(reopened.draft.audio_codec, AudioCodec::OggOpus);
         assert!(reopened.draft.retain_uploaded);
         assert_eq!(reopened.draft.chunk_secs, "45");
         assert_eq!(reopened.draft.custom_blacklist, vec!["com.spotify.client"]);
@@ -2970,7 +2947,6 @@ mod tests {
 
         let live_status = runtime.status_snapshot();
         assert!(live_status.server_configured);
-        assert_eq!(live_status.audio_codec, AudioCodec::OggOpus);
         assert!(live_status.ipc_listening);
 
         runtime.shutdown_and_join();
