@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::future::Future;
 use std::io::ErrorKind;
@@ -25,13 +25,21 @@ use tokio::task::JoinSet;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use crate::audio::{self, AudioError, MediaFormat};
+use crate::audio::{
+    self, AudioError, DecodedAudio, MAX_VOICEPRINT_SLICE_SAMPLES, MediaFormat, TARGET_SAMPLE_RATE,
+    VAD_CHUNK_OVERLAP_SAMPLES, VAD_CHUNK_SAMPLES,
+};
 use crate::config::{Config, SERVICE_IDENTITY};
-use crate::engine::{InferenceService, TranscribeJob};
+use crate::engine::{
+    InferenceService, SpeakerEmbeddingsJob, SpeakerSlicePcm, TranscribeJob, VadChunkJob,
+    VadResponse, stitch_vad_segments,
+};
 use crate::hotwords::parse_hotwords;
 use crate::pipeline::{EngineError, ResponseFormat};
+use crate::voiceprint::{MAX_SPEAKER_SLICES, SpeakerSlicesMeta, resolve_voiceprint_model_id};
 
 const MAX_TEXT_FIELD_BYTES: usize = 64 * 1024;
+const MAX_META_FIELD_BYTES: usize = 256 * 1024;
 const DISCONNECT_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const RETRY_AFTER_SECONDS: &str = "5";
 
@@ -83,10 +91,29 @@ fn clone_nonblocking_probe_socket(stream: &TcpStream) -> Option<std::net::TcpStr
     }
 }
 
-async fn wait_for_disconnect_or_shutdown(probe: &DisconnectProbe, shutdown: &AtomicBool) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterruptReason {
+    ServerShutdown,
+    ClientDisconnected,
+}
+
+fn check_interrupt_now(probe: &DisconnectProbe, shutdown: &AtomicBool) -> Option<InterruptReason> {
+    if shutdown.load(Ordering::Acquire) {
+        Some(InterruptReason::ServerShutdown)
+    } else if probe.is_disconnected_now() {
+        Some(InterruptReason::ClientDisconnected)
+    } else {
+        None
+    }
+}
+
+async fn wait_for_disconnect_or_shutdown(
+    probe: &DisconnectProbe,
+    shutdown: &AtomicBool,
+) -> InterruptReason {
     loop {
-        if shutdown.load(Ordering::Acquire) || probe.is_disconnected_now() {
-            return;
+        if let Some(reason) = check_interrupt_now(probe, shutdown) {
+            return reason;
         }
         tokio::time::sleep(DISCONNECT_POLL_INTERVAL).await;
     }
@@ -96,6 +123,7 @@ async fn wait_for_disconnect_or_shutdown(probe: &DisconnectProbe, shutdown: &Ato
 pub enum AcquireError {
     QueueFull,
     ClientDisconnected,
+    ServerShutdown,
 }
 
 struct PromotedSlotGuard {
@@ -216,8 +244,11 @@ impl FifoLimiter {
         probe: &DisconnectProbe,
         shutdown: &AtomicBool,
     ) -> Result<ActivePermit, AcquireError> {
-        if shutdown.load(Ordering::Acquire) || probe.is_disconnected_now() {
-            return Err(AcquireError::ClientDisconnected);
+        if let Some(reason) = check_interrupt_now(probe, shutdown) {
+            return Err(match reason {
+                InterruptReason::ServerShutdown => AcquireError::ServerShutdown,
+                InterruptReason::ClientDisconnected => AcquireError::ClientDisconnected,
+            });
         }
 
         let (mut rx, mut waiter_guard) = {
@@ -225,9 +256,12 @@ impl FifoLimiter {
             if guard.active < self.max_active {
                 guard.active += 1;
                 drop(guard);
-                if shutdown.load(Ordering::Acquire) || probe.is_disconnected_now() {
+                if let Some(reason) = check_interrupt_now(probe, shutdown) {
                     self.release_one();
-                    return Err(AcquireError::ClientDisconnected);
+                    return Err(match reason {
+                        InterruptReason::ServerShutdown => AcquireError::ServerShutdown,
+                        InterruptReason::ClientDisconnected => AcquireError::ClientDisconnected,
+                    });
                 }
                 return Ok(ActivePermit {
                     limiter: Some(Arc::clone(self)),
@@ -254,15 +288,24 @@ impl FifoLimiter {
 
         let mut slot_guard = tokio::select! {
             biased;
-            _ = wait_for_disconnect_or_shutdown(probe, shutdown) => {
+            reason = wait_for_disconnect_or_shutdown(probe, shutdown) => {
                 // If `release_one` already placed a `PromotedSlotGuard` into `rx`, dropping `rx`
                 // on return automatically invokes `PromotedSlotGuard::drop` -> `release_one()`.
-                return Err(AcquireError::ClientDisconnected);
+                return Err(match reason {
+                    InterruptReason::ServerShutdown => AcquireError::ServerShutdown,
+                    InterruptReason::ClientDisconnected => AcquireError::ClientDisconnected,
+                });
             }
             res = &mut rx => {
                 match res {
                     Ok(g) => g,
-                    Err(_) => return Err(AcquireError::ClientDisconnected),
+                    Err(_) => {
+                        return Err(if shutdown.load(Ordering::Acquire) {
+                            AcquireError::ServerShutdown
+                        } else {
+                            AcquireError::ClientDisconnected
+                        });
+                    }
                 }
             }
         };
@@ -276,9 +319,12 @@ impl FifoLimiter {
         // Yield once and synchronously peek the socket to close the exact post-promotion race window:
         // never run inference for a client that disconnected right as its queue slot was promoted!
         tokio::task::yield_now().await;
-        if shutdown.load(Ordering::Acquire) || probe.is_disconnected_now() {
+        if let Some(reason) = check_interrupt_now(probe, shutdown) {
             drop(permit);
-            return Err(AcquireError::ClientDisconnected);
+            return Err(match reason {
+                InterruptReason::ServerShutdown => AcquireError::ServerShutdown,
+                InterruptReason::ClientDisconnected => AcquireError::ClientDisconnected,
+            });
         }
 
         Ok(permit)
@@ -312,8 +358,6 @@ impl FifoLimiter {
                     match tx.send(guard) {
                         Ok(()) => return,
                         Err(mut unreceived) => {
-                            // Receiver already dropped before send: disarm Drop without `mem::forget`
-                            // so `Arc<FifoLimiter>` releases cleanly while we try the next waiter.
                             unreceived.limiter = None;
                             continue;
                         }
@@ -440,7 +484,7 @@ pub struct InstanceTempRoot {
 }
 
 impl InstanceTempRoot {
-    fn initialize(base_temp_root: &Path) -> Result<Self, std::io::Error> {
+    pub fn initialize(base_temp_root: &Path) -> Result<Self, std::io::Error> {
         let base_existed = base_temp_root.exists();
         fs::create_dir_all(base_temp_root)?;
         if !base_existed {
@@ -451,7 +495,6 @@ impl InstanceTempRoot {
             }
         }
 
-        // Sweep orphaned `inst-*` directories from crashed instances ONLY when their `.lock` is unlocked.
         let mut live_peer_detected = false;
         if let Ok(entries) = fs::read_dir(base_temp_root) {
             for entry in entries.flatten() {
@@ -473,7 +516,6 @@ impl InstanceTempRoot {
             }
         }
 
-        // Sweep legacy top-level `req-*` leftovers only when no live peer instance shares this root.
         if !live_peer_detected && let Ok(entries) = fs::read_dir(base_temp_root) {
             for entry in entries.flatten() {
                 if entry.file_name().to_string_lossy().starts_with("req-") {
@@ -516,7 +558,9 @@ impl Drop for InstanceTempRoot {
 pub struct AppState {
     pub api_key: String,
     pub allow_unauthenticated_loopback: bool,
-    pub voiceprint_model_id: String,
+    pub voiceprint_model_id: Option<String>,
+    pub default_vad_threshold: f64,
+    pub vad_min_silence_ms: i32,
     pub temp_dir: PathBuf,
     pub instance_temp: InstanceTempRoot,
     pub max_upload_bytes: u64,
@@ -533,10 +577,25 @@ impl AppState {
         engine: Arc<dyn InferenceService>,
     ) -> Result<Arc<Self>, std::io::Error> {
         let instance_temp = InstanceTempRoot::initialize(&cfg.server.temp_dir)?;
-        Ok(Arc::new(Self {
+        Ok(Self::new_with_temp_root(cfg, engine, instance_temp))
+    }
+
+    pub fn new_with_temp_root(
+        cfg: &Config,
+        engine: Arc<dyn InferenceService>,
+        instance_temp: InstanceTempRoot,
+    ) -> Arc<Self> {
+        let voiceprint_model_id = resolve_voiceprint_model_id(
+            &cfg.models.voiceprint_model_id,
+            cfg.models.voiceprint_path.as_deref(),
+            &cfg.models.voiceprint_file,
+        );
+        Arc::new(Self {
             api_key: cfg.auth.api_key.clone(),
             allow_unauthenticated_loopback: cfg.is_loopback_no_key(),
-            voiceprint_model_id: cfg.models.voiceprint_model_id.clone(),
+            voiceprint_model_id,
+            default_vad_threshold: cfg.pipeline.vad_threshold,
+            vad_min_silence_ms: cfg.pipeline.vad_min_silence_ms,
             temp_dir: cfg.server.temp_dir.clone(),
             instance_temp,
             max_upload_bytes: cfg.server.max_upload_bytes,
@@ -545,7 +604,7 @@ impl AppState {
             limiter: FifoLimiter::new(1, cfg.server.max_queue_size),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             engine,
-        }))
+        })
     }
 }
 
@@ -554,6 +613,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(handle_healthz))
         .route("/v1/audio/transcriptions", post(handle_transcriptions))
+        .route("/v1/audio/vad", post(handle_vad))
+        .route(
+            "/v1/audio/speaker-embeddings",
+            post(handle_speaker_embeddings),
+        )
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
 }
@@ -646,13 +710,15 @@ pub struct HealthResponse {
     pub max_queue_size: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voiceprint_model_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voiceprint_dim: Option<usize>,
 }
 
 async fn handle_healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let snap = state.engine.health_snapshot();
     let (active_jobs, queued_jobs) = state.limiter.counts();
-    let voiceprint_model_id = (!state.voiceprint_model_id.is_empty())
-        .then(|| state.voiceprint_model_id.clone());
+    let voiceprint_model_id = state.voiceprint_model_id.clone();
+    let voiceprint_dim = voiceprint_model_id.as_ref().and(snap.voiceprint_dim);
     let body = HealthResponse {
         service: SERVICE_IDENTITY.to_owned(),
         status: "ok".to_owned(),
@@ -665,6 +731,7 @@ async fn handle_healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse
         queued_jobs,
         max_queue_size: state.limiter.max_queue_size(),
         voiceprint_model_id,
+        voiceprint_dim,
     };
     (StatusCode::OK, axum::Json(body))
 }
@@ -708,9 +775,39 @@ fn busy_503_response() -> Response {
     resp
 }
 
+fn shutting_down_503_response() -> Response {
+    let mut resp = error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "server_shutting_down",
+        "server is shutting down; retry after backoff",
+    );
+    resp.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from_static(RETRY_AFTER_SECONDS),
+    );
+    resp.headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    resp
+}
+
 fn client_closed_499_response() -> Response {
     let status = StatusCode::from_u16(499).unwrap_or(StatusCode::BAD_REQUEST);
     error_response(status, "client_closed_request", "client disconnected")
+}
+
+fn interrupt_response(reason: InterruptReason) -> Response {
+    match reason {
+        InterruptReason::ServerShutdown => shutting_down_503_response(),
+        InterruptReason::ClientDisconnected => client_closed_499_response(),
+    }
+}
+
+fn acquire_error_response(err: AcquireError) -> Response {
+    match err {
+        AcquireError::QueueFull => busy_503_response(),
+        AcquireError::ServerShutdown => shutting_down_503_response(),
+        AcquireError::ClientDisconnected => client_closed_499_response(),
+    }
 }
 
 /// Constant-time Bearer token comparison over SHA-256 digests so neither token contents nor
@@ -744,6 +841,223 @@ pub fn verify_bearer_token(headers: &HeaderMap, expected_api_key: &str) -> bool 
     std::hint::black_box(diff) == 0
 }
 
+struct PreflightContext {
+    probe: DisconnectProbe,
+    peer: Option<SocketAddr>,
+    admission: AdmissionPermit,
+    req_temp_dir: RequestTempDir,
+    multipart: Multipart,
+}
+
+async fn preflight_multipart_request(
+    state: &Arc<AppState>,
+    req: Request<axum::body::Body>,
+) -> Result<PreflightContext, Response> {
+    let probe = req
+        .extensions()
+        .get::<DisconnectProbe>()
+        .cloned()
+        .unwrap_or_default();
+    let peer = req.extensions().get::<SocketAddr>().copied();
+
+    // 1. Constant-time Bearer token check BEFORE touching disk, body, or queue.
+    if !(state.allow_unauthenticated_loopback && state.api_key.is_empty())
+        && !verify_bearer_token(req.headers(), &state.api_key)
+    {
+        return Err(error_response(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "missing or invalid Authorization Bearer token",
+        ));
+    }
+
+    // 2. Reject immediately with retryable 503 if server is shutting down.
+    if state.shutdown_flag.load(Ordering::Acquire) {
+        return Err(shutting_down_503_response());
+    }
+
+    // 3. Early Content-Length check against max_upload_bytes.
+    if let Some(cl_val) = req.headers().get(header::CONTENT_LENGTH) {
+        match cl_val
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        {
+            Some(cl) if cl > state.max_upload_bytes => {
+                return Err(error_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "invalid_request_error",
+                    format!(
+                        "upload Content-Length {cl} exceeds max_upload_bytes ({})",
+                        state.max_upload_bytes
+                    ),
+                ));
+            }
+            None => {
+                return Err(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "malformed Content-Length header",
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    // 4. Validate Content-Type is multipart/form-data before extracting Multipart.
+    let is_multipart = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("multipart/form-data")
+        });
+    if !is_multipart {
+        return Err(error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "invalid_request_error",
+            "Content-Type must be multipart/form-data",
+        ));
+    }
+
+    // 5. Reserve bounded server admission capacity (`1 + max_queue_size`).
+    let admission = state
+        .limiter
+        .try_admit()
+        .map_err(acquire_error_response)?;
+
+    // 6. Create isolated per-request directory under instance temp root.
+    let req_temp_dir = RequestTempDir::create(state.instance_temp.path()).map_err(|err| {
+        tracing::error!("failed to create request temp dir: {err}");
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "failed to initialize temporary upload storage",
+        )
+    })?;
+
+    let multipart = Multipart::from_request(req, state).await.map_err(|rej| {
+        if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            return error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                format!(
+                    "upload exceeds max_upload_bytes ({} bytes)",
+                    state.max_upload_bytes
+                ),
+            );
+        }
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("invalid multipart request: {}", rej.body_text()),
+        )
+    })?;
+
+    Ok(PreflightContext {
+        probe,
+        peer,
+        admission,
+        req_temp_dir,
+        multipart,
+    })
+}
+
+fn audio_error_response(err: AudioError, shutdown: &AtomicBool) -> Response {
+    match err {
+        AudioError::Cancelled => {
+            if shutdown.load(Ordering::Acquire) {
+                shutting_down_503_response()
+            } else {
+                client_closed_499_response()
+            }
+        }
+        AudioError::UnsupportedMediaType(msg) => error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "invalid_request_error",
+            msg,
+        ),
+        AudioError::PayloadTooLarge(msg) => {
+            error_response(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error", msg)
+        }
+        AudioError::InvalidAudio(msg) => {
+            error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
+        }
+        AudioError::DecodeTimeout(msg)
+        | AudioError::DecoderUnavailable(msg)
+        | AudioError::StorageIo(msg) => {
+            tracing::error!("{msg}");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg)
+        }
+    }
+}
+
+fn embeddings_audio_error_response(err: AudioError, shutdown: &AtomicBool) -> Response {
+    match err {
+        AudioError::Cancelled => {
+            if shutdown.load(Ordering::Acquire) {
+                shutting_down_503_response()
+            } else {
+                client_closed_499_response()
+            }
+        }
+        AudioError::UnsupportedMediaType(msg) => error_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "invalid_request_error",
+            msg,
+        ),
+        AudioError::InvalidAudio(msg) | AudioError::PayloadTooLarge(msg) => error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unprocessable_audio",
+            msg,
+        ),
+        AudioError::DecodeTimeout(msg)
+        | AudioError::DecoderUnavailable(msg)
+        | AudioError::StorageIo(msg) => {
+            tracing::error!("{msg}");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg)
+        }
+    }
+}
+
+async fn next_multipart_field_interruptible<'a>(
+    multipart: &'a mut Multipart,
+    max_upload_bytes: u64,
+    probe: &DisconnectProbe,
+    shutdown: &AtomicBool,
+) -> Result<Option<axum::extract::multipart::Field<'a>>, Response> {
+    tokio::select! {
+        biased;
+        reason = wait_for_disconnect_or_shutdown(probe, shutdown) => {
+            Err(interrupt_response(reason))
+        }
+        res = multipart.next_field() => match res {
+            Ok(opt) => Ok(opt),
+            Err(err) => Err(classify_multipart_err(&err, max_upload_bytes, probe, shutdown)),
+        }
+    }
+}
+
+async fn next_field_chunk_interruptible(
+    field: &mut axum::extract::multipart::Field<'_>,
+    max_upload_bytes: u64,
+    probe: &DisconnectProbe,
+    shutdown: &AtomicBool,
+) -> Result<Option<axum::body::Bytes>, Response> {
+    tokio::select! {
+        biased;
+        reason = wait_for_disconnect_or_shutdown(probe, shutdown) => {
+            Err(interrupt_response(reason))
+        }
+        res = field.chunk() => match res {
+            Ok(opt) => Ok(opt),
+            Err(err) => Err(classify_multipart_err(&err, max_upload_bytes, probe, shutdown)),
+        }
+    }
+}
+
 struct ParsedUpload {
     file_path: PathBuf,
     media_format: MediaFormat,
@@ -757,114 +1071,17 @@ async fn handle_transcriptions(
     req: Request<axum::body::Body>,
 ) -> Response {
     let t_req = Instant::now();
-    let probe = req
-        .extensions()
-        .get::<DisconnectProbe>()
-        .cloned()
-        .unwrap_or_default();
-    let peer = req.extensions().get::<SocketAddr>().copied();
-
-    // 1. Constant-time Bearer token check BEFORE touching disk, body, or queue.
-    //    Skipped ONLY when loopback zero-config mode is active (loopback listen_addr + empty api_key).
-    if !(state.allow_unauthenticated_loopback && state.api_key.is_empty())
-        && !verify_bearer_token(req.headers(), &state.api_key)
-    {
-        return error_response(
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "missing or invalid Authorization Bearer token",
-        );
-    }
-
-    // 2. Early Content-Length check against max_upload_bytes.
-    if let Some(cl_val) = req.headers().get(header::CONTENT_LENGTH) {
-        match cl_val
-            .to_str()
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-        {
-            Some(cl) if cl > state.max_upload_bytes => {
-                return error_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "invalid_request_error",
-                    format!(
-                        "upload Content-Length {cl} exceeds max_upload_bytes ({})",
-                        state.max_upload_bytes
-                    ),
-                );
-            }
-            None => {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    "malformed Content-Length header",
-                );
-            }
-            _ => {}
-        }
-    }
-
-    // 3. Validate Content-Type is multipart/form-data before extracting Multipart.
-    let is_multipart = req
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| {
-            ct.trim_start()
-                .to_ascii_lowercase()
-                .starts_with("multipart/form-data")
-        });
-    if !is_multipart {
-        return error_response(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "invalid_request_error",
-            "Content-Type must be multipart/form-data",
-        );
-    }
-
-    // 4. Reserve bounded server admission capacity (`1 + max_queue_size`) BEFORE
-    //    creating temp dirs or streaming uploads so excess concurrent callers get immediate 503.
-    let admission = match state.limiter.try_admit() {
-        Ok(adm) => adm,
-        Err(AcquireError::QueueFull) => return busy_503_response(),
-        Err(AcquireError::ClientDisconnected) => return client_closed_499_response(),
+    let PreflightContext {
+        probe,
+        peer,
+        admission,
+        mut req_temp_dir,
+        multipart,
+    } = match preflight_multipart_request(&state, req).await {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
     };
 
-    // 5. Create isolated per-request directory under instance temp root (unconditionally deleted on drop).
-    let mut req_temp_dir = match RequestTempDir::create(state.instance_temp.path()) {
-        Ok(d) => d,
-        Err(err) => {
-            tracing::error!("failed to create request temp dir: {err}");
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "failed to initialize temporary upload storage",
-            );
-        }
-    };
-
-    let multipart = match Multipart::from_request(req, &state).await {
-        Ok(mp) => mp,
-        Err(rej) => {
-            if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                return error_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "invalid_request_error",
-                    format!(
-                        "upload exceeds max_upload_bytes ({} bytes)",
-                        state.max_upload_bytes
-                    ),
-                );
-            }
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                format!("invalid multipart request: {}", rej.body_text()),
-            );
-        }
-    };
-
-    // 6. Stream multipart upload directly to disk with upload_timeout_sec & max_upload_bytes bounds.
     let upload_outcome = tokio::time::timeout(
         state.upload_timeout,
         stream_multipart_to_disk(
@@ -893,37 +1110,33 @@ async fn handle_transcriptions(
         Ok(Ok(p)) => p,
     };
 
-    if state.shutdown_flag.load(Ordering::Acquire) || probe.is_disconnected_now() {
-        tracing::info!(?peer, "client disconnected immediately after upload");
-        return client_closed_499_response();
+    if let Some(reason) = check_interrupt_now(&probe, &state.shutdown_flag) {
+        tracing::info!(?peer, ?reason, "aborted transcription immediately after upload");
+        return interrupt_response(reason);
     }
 
-    // 7. Acquire active execution slot (or wait in FIFO queue).
     let permit = match state
         .limiter
         .acquire_active(admission, &probe, &state.shutdown_flag)
         .await
     {
         Ok(permit) => permit,
-        Err(AcquireError::QueueFull) => return busy_503_response(),
-        Err(AcquireError::ClientDisconnected) => {
-            tracing::info!(
-                ?peer,
-                "client disconnected while waiting in inference queue"
-            );
-            return client_closed_499_response();
+        Err(err) => {
+            tracing::info!(?peer, ?err, "failed to acquire active slot for transcription");
+            return acquire_error_response(err);
         }
     };
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancel_flag));
 
-    // 8. Decode audio to 16 kHz mono f32 PCM via cancellable async decoder while holding `permit`
-    //    and `req_temp_dir`, killing & reaping `ffmpeg` before releasing either on disconnect.
+    // Decode directly to private PCM `.f32` file so parent holds ~64 KiB RAM instead of a full Vec<f32>.
+    let pcm_path = req_temp_dir.path().join("pcm.f32");
     let decode_res = {
-        let decode_fut = audio::decode_audio_16k_mono_async(
+        let decode_fut = audio::decode_audio_16k_mono_to_file_async(
             &parsed.file_path,
             parsed.media_format,
+            &pcm_path,
             &state.ffmpeg_bin,
             &cancel_flag,
             state.upload_timeout,
@@ -931,93 +1144,95 @@ async fn handle_transcriptions(
         tokio::pin!(decode_fut);
         tokio::select! {
             biased;
-            _ = wait_for_disconnect_or_shutdown(&probe, &state.shutdown_flag) => {
+            reason = wait_for_disconnect_or_shutdown(&probe, &state.shutdown_flag) => {
                 cancel_flag.store(true, Ordering::Release);
                 let _ = (&mut decode_fut).await;
                 req_temp_dir.cleanup_now();
                 cancel_guard.disarm();
-                tracing::info!(?peer, "aborted in-flight audio decode due to disconnect/shutdown");
-                return client_closed_499_response();
+                tracing::info!(?peer, ?reason, "aborted in-flight audio decode");
+                return interrupt_response(reason);
             }
             r = &mut decode_fut => r,
         }
     };
 
-    // Zero retention: remove uploaded file from disk immediately once decoded (Drop is also armed as backup).
-    req_temp_dir.cleanup_now();
+    // Zero retention: remove uploaded compressed file immediately once decoded.
+    let _ = fs::remove_file(&parsed.file_path);
 
-    let decoded_audio = match decode_res {
-        Err(AudioError::Cancelled) => {
+    let decoded_file = match decode_res {
+        Err(err) => {
+            req_temp_dir.cleanup_now();
             cancel_guard.disarm();
-            return client_closed_499_response();
+            return audio_error_response(err, &state.shutdown_flag);
         }
-        Err(AudioError::UnsupportedMediaType(msg)) => {
-            cancel_guard.disarm();
-            return error_response(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "invalid_request_error",
-                msg,
-            );
-        }
-        Err(AudioError::PayloadTooLarge(msg)) => {
-            cancel_guard.disarm();
-            return error_response(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error", msg);
-        }
-        Err(AudioError::InvalidAudio(msg)) => {
-            cancel_guard.disarm();
-            return error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
-        }
-        Err(AudioError::DecodeTimeout(msg))
-        | Err(AudioError::DecoderUnavailable(msg))
-        | Err(AudioError::StorageIo(msg)) => {
-            cancel_guard.disarm();
-            tracing::error!("{msg}");
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg);
-        }
-        Ok(audio) => audio,
+        Ok(d) => d,
     };
 
-    if state.shutdown_flag.load(Ordering::Acquire) || probe.is_disconnected_now() {
+    if let Some(reason) = check_interrupt_now(&probe, &state.shutdown_flag) {
+        req_temp_dir.cleanup_now();
         cancel_guard.disarm();
-        tracing::info!(?peer, "client disconnected before inference dispatch");
-        return client_closed_499_response();
+        tracing::info!(?peer, ?reason, "aborted transcription before inference dispatch");
+        return interrupt_response(reason);
     }
 
     let hotwords = parse_hotwords(parsed.prompt.as_deref());
-    let audio_dur = decoded_audio.duration_sec;
+    let audio_dur = decoded_file.duration_sec;
     let resp_fmt = parsed.response_format;
-    // Move `permit` into `TranscribeJob` so the concurrency slot is held until the GPU worker
-    // genuinely finishes (or finishes aborting/killing child if the client disconnects).
+    let pcm_file_opt = (!decoded_file.is_silent).then_some(decoded_file.path);
+    let sample_count = decoded_file.sample_count;
+    let decoded_audio = DecodedAudio {
+        samples: Vec::new(),
+        duration_sec: decoded_file.duration_sec,
+        peak: decoded_file.peak,
+        is_silent: decoded_file.is_silent,
+    };
+
+    // Move `permit` and `req_temp_dir` into `TranscribeJob` so both stay alive until the worker
+    // finishes (or finishes unwinding/killing) and are unconditionally released/deleted on drop.
     let mut gpu_rx = state.engine.transcribe(TranscribeJob {
         audio: decoded_audio,
+        pcm_file: pcm_file_opt,
+        sample_count,
         format: resp_fmt,
         language: parsed.language,
         hotwords,
         cancel: Arc::clone(&cancel_flag),
         permit: Some(permit),
+        temp_guard: Some(Box::new(req_temp_dir)),
     });
 
-    // 9. Monitor client disconnect or server shutdown while GPU inference runs.
     let infer_result = tokio::select! {
         biased;
-        _ = wait_for_disconnect_or_shutdown(&probe, &state.shutdown_flag) => {
+        reason = wait_for_disconnect_or_shutdown(&probe, &state.shutdown_flag) => {
             cancel_flag.store(true, Ordering::Release);
             let _ = (&mut gpu_rx).await;
             cancel_guard.disarm();
-            tracing::info!(?peer, "aborted in-flight inference due to client disconnect/shutdown (499)");
-            return client_closed_499_response();
+            tracing::info!(?peer, ?reason, "aborted in-flight transcription");
+            return interrupt_response(reason);
         }
         res = &mut gpu_rx => res,
     };
     cancel_guard.disarm();
 
     match infer_result {
-        Err(_) => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "inference worker dropped response channel",
-        ),
-        Ok(Err(EngineError::Cancelled)) => client_closed_499_response(),
+        Err(_) => {
+            if state.shutdown_flag.load(Ordering::Acquire) {
+                shutting_down_503_response()
+            } else {
+                error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "inference worker dropped response channel",
+                )
+            }
+        }
+        Ok(Err(EngineError::Cancelled)) => {
+            if state.shutdown_flag.load(Ordering::Acquire) {
+                shutting_down_503_response()
+            } else {
+                client_closed_499_response()
+            }
+        }
         Ok(Err(EngineError::UnsupportedLanguage(lang))) => error_response(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -1053,6 +1268,518 @@ async fn handle_transcriptions(
     }
 }
 
+struct ParsedVadUpload {
+    file_path: PathBuf,
+    media_format: MediaFormat,
+    threshold: Option<f64>,
+}
+
+async fn handle_vad(
+    State(state): State<Arc<AppState>>,
+    req: Request<axum::body::Body>,
+) -> Response {
+    let t_req = Instant::now();
+    let PreflightContext {
+        probe,
+        peer,
+        admission,
+        mut req_temp_dir,
+        multipart,
+    } = match preflight_multipart_request(&state, req).await {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+
+    let upload_outcome = tokio::time::timeout(
+        state.upload_timeout,
+        stream_vad_multipart_to_disk(
+            multipart,
+            req_temp_dir.path(),
+            state.max_upload_bytes,
+            &probe,
+            &state.shutdown_flag,
+        ),
+    )
+    .await;
+
+    let parsed = match upload_outcome {
+        Err(_) => {
+            tracing::warn!(?peer, "VAD multipart upload timed out");
+            return error_response(
+                StatusCode::REQUEST_TIMEOUT,
+                "request_timeout",
+                format!(
+                    "upload exceeded upload_timeout_sec ({}s)",
+                    state.upload_timeout.as_secs()
+                ),
+            );
+        }
+        Ok(Err(resp)) => return resp,
+        Ok(Ok(p)) => p,
+    };
+
+    if let Some(reason) = check_interrupt_now(&probe, &state.shutdown_flag) {
+        return interrupt_response(reason);
+    }
+
+    let _permit = match state
+        .limiter
+        .acquire_active(admission, &probe, &state.shutdown_flag)
+        .await
+    {
+        Ok(permit) => permit,
+        Err(err) => return acquire_error_response(err),
+    };
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancel_flag));
+
+    let chunk_pcm_path = req_temp_dir.path().join("vad_chunk.f32");
+    let raw_spans_ms: Arc<Mutex<Vec<(i64, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let threshold = parsed.threshold;
+    let engine = Arc::clone(&state.engine);
+    let probe_ref = &probe;
+    let shutdown_ref = &state.shutdown_flag;
+    let cancel_ref = &cancel_flag;
+
+    let stream_res = {
+        let spans_sink = Arc::clone(&raw_spans_ms);
+        let vad_fut = audio::stream_audio_16k_chunks_async(
+            &parsed.file_path,
+            parsed.media_format,
+            &state.ffmpeg_bin,
+            VAD_CHUNK_SAMPLES,
+            VAD_CHUNK_OVERLAP_SAMPLES,
+            cancel_ref,
+            state.upload_timeout,
+            move |chunk_start_sample, chunk_samples, is_silent| {
+                let engine = Arc::clone(&engine);
+                let spans_sink = Arc::clone(&spans_sink);
+                let chunk_pcm_path = chunk_pcm_path.clone();
+                let cancel_clone = Arc::clone(cancel_ref);
+                let sample_count = chunk_samples.len();
+                let write_res = if is_silent {
+                    Ok(())
+                } else {
+                    audio::write_pcm_f32_file(&chunk_pcm_path, chunk_samples).map_err(|e| {
+                        AudioError::StorageIo(format!("failed writing VAD chunk PCM: {e}"))
+                    })
+                };
+                async move {
+                    if is_silent {
+                        return Ok(());
+                    }
+                    write_res?;
+                    let mut rx = engine.run_vad_chunk(VadChunkJob {
+                        pcm_file: chunk_pcm_path.clone(),
+                        sample_count,
+                        threshold,
+                        cancel: Arc::clone(&cancel_clone),
+                    });
+                    let chunk_res = tokio::select! {
+                        biased;
+                        _ = wait_for_disconnect_or_shutdown(probe_ref, shutdown_ref) => {
+                            cancel_clone.store(true, Ordering::Release);
+                            let _ = (&mut rx).await;
+                            return Err(AudioError::Cancelled);
+                        }
+                        r = &mut rx => r,
+                    };
+                    let spans = match chunk_res {
+                        Ok(Ok(spans)) => spans,
+                        Ok(Err(EngineError::Cancelled)) => return Err(AudioError::Cancelled),
+                        Ok(Err(EngineError::Internal(msg))) => {
+                            return Err(AudioError::DecoderUnavailable(msg));
+                        }
+                        Ok(Err(EngineError::UnsupportedLanguage(l))) => {
+                            return Err(AudioError::InvalidAudio(l));
+                        }
+                        Err(_) => {
+                            return Err(if shutdown_ref.load(Ordering::Acquire) {
+                                AudioError::Cancelled
+                            } else {
+                                AudioError::DecoderUnavailable(
+                                    "inference worker dropped VAD response channel".to_owned(),
+                                )
+                            });
+                        }
+                    };
+                    if let Ok(mut sink) = spans_sink.lock() {
+                        for sp in spans {
+                            let s_global = chunk_start_sample.saturating_add(sp.start_sample as u64);
+                            let e_global = chunk_start_sample.saturating_add(sp.end_sample as u64);
+                            let start_ms =
+                                ((s_global * 1000) / u64::from(TARGET_SAMPLE_RATE)) as i64;
+                            let end_ms = ((e_global * 1000).div_ceil(u64::from(TARGET_SAMPLE_RATE)))
+                                as i64;
+                            if end_ms > start_ms {
+                                sink.push((start_ms, end_ms));
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            },
+        );
+        tokio::pin!(vad_fut);
+        tokio::select! {
+            biased;
+            reason = wait_for_disconnect_or_shutdown(&probe, &state.shutdown_flag) => {
+                cancel_flag.store(true, Ordering::Release);
+                let _ = (&mut vad_fut).await;
+                req_temp_dir.cleanup_now();
+                cancel_guard.disarm();
+                tracing::info!(?peer, ?reason, "aborted in-flight VAD");
+                return interrupt_response(reason);
+            }
+            r = &mut vad_fut => r,
+        }
+    };
+
+    req_temp_dir.cleanup_now();
+    cancel_guard.disarm();
+
+    let total_samples = match stream_res {
+        Ok(n) => n,
+        Err(err) => return audio_error_response(err, &state.shutdown_flag),
+    };
+
+    let collected = raw_spans_ms
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    let segments = stitch_vad_segments(collected, i64::from(state.vad_min_silence_ms));
+
+    tracing::info!(
+        audio_sec = format!("{:.2}", total_samples as f64 / f64::from(TARGET_SAMPLE_RATE)),
+        total_sec = format!("{:.3}", t_req.elapsed().as_secs_f64()),
+        segments = segments.len(),
+        "completed chunked VAD"
+    );
+
+    (StatusCode::OK, axum::Json(VadResponse { segments })).into_response()
+}
+
+struct ParsedEmbeddingsUpload {
+    slices: Vec<(String, PathBuf, MediaFormat)>,
+    vad_threshold: f64,
+}
+
+async fn handle_speaker_embeddings(
+    State(state): State<Arc<AppState>>,
+    req: Request<axum::body::Body>,
+) -> Response {
+    let t_req = Instant::now();
+    let PreflightContext {
+        probe,
+        peer,
+        admission,
+        mut req_temp_dir,
+        multipart,
+    } = match preflight_multipart_request(&state, req).await {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+
+    let upload_outcome = tokio::time::timeout(
+        state.upload_timeout,
+        stream_embeddings_multipart_to_disk(
+            multipart,
+            req_temp_dir.path(),
+            state.max_upload_bytes,
+            state.default_vad_threshold,
+            &probe,
+            &state.shutdown_flag,
+        ),
+    )
+    .await;
+
+    let parsed = match upload_outcome {
+        Err(_) => {
+            tracing::warn!(?peer, "speaker-embeddings multipart upload timed out");
+            return error_response(
+                StatusCode::REQUEST_TIMEOUT,
+                "request_timeout",
+                format!(
+                    "upload exceeded upload_timeout_sec ({}s)",
+                    state.upload_timeout.as_secs()
+                ),
+            );
+        }
+        Ok(Err(resp)) => return resp,
+        Ok(Ok(p)) => p,
+    };
+
+    if let Some(reason) = check_interrupt_now(&probe, &state.shutdown_flag) {
+        return interrupt_response(reason);
+    }
+
+    let permit = match state
+        .limiter
+        .acquire_active(admission, &probe, &state.shutdown_flag)
+        .await
+    {
+        Ok(permit) => permit,
+        Err(err) => return acquire_error_response(err),
+    };
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancel_flag));
+
+    // Decode each audio slice sequentially into its own private `.f32` PCM file and immediately
+    // delete the compressed upload part to keep disk and RAM footprint bounded.
+    let mut decoded_slices = Vec::with_capacity(parsed.slices.len());
+    for (idx, (speaker_label, part_path, media_format)) in parsed.slices.into_iter().enumerate() {
+        if let Some(reason) = check_interrupt_now(&probe, &state.shutdown_flag) {
+            req_temp_dir.cleanup_now();
+            cancel_guard.disarm();
+            return interrupt_response(reason);
+        }
+        let pcm_path = req_temp_dir.path().join(format!("slice_{idx}.f32"));
+        let decode_res = {
+            let decode_fut = audio::decode_audio_16k_mono_to_file_bounded_async(
+                &part_path,
+                media_format,
+                &pcm_path,
+                &state.ffmpeg_bin,
+                MAX_VOICEPRINT_SLICE_SAMPLES,
+                &cancel_flag,
+                state.upload_timeout,
+            );
+            tokio::pin!(decode_fut);
+            tokio::select! {
+                biased;
+                reason = wait_for_disconnect_or_shutdown(&probe, &state.shutdown_flag) => {
+                    cancel_flag.store(true, Ordering::Release);
+                    let _ = (&mut decode_fut).await;
+                    req_temp_dir.cleanup_now();
+                    cancel_guard.disarm();
+                    return interrupt_response(reason);
+                }
+                r = &mut decode_fut => r,
+            }
+        };
+        let _ = fs::remove_file(&part_path);
+        let decoded = match decode_res {
+            Ok(d) => d,
+            Err(err) => {
+                req_temp_dir.cleanup_now();
+                cancel_guard.disarm();
+                return embeddings_audio_error_response(err, &state.shutdown_flag);
+            }
+        };
+        decoded_slices.push(SpeakerSlicePcm {
+            speaker_label,
+            pcm_file: decoded.path,
+            sample_count: decoded.sample_count,
+            is_silent: decoded.is_silent,
+        });
+    }
+
+    if let Some(reason) = check_interrupt_now(&probe, &state.shutdown_flag) {
+        req_temp_dir.cleanup_now();
+        cancel_guard.disarm();
+        return interrupt_response(reason);
+    }
+
+    let slice_count = decoded_slices.len();
+    let mut gpu_rx = state
+        .engine
+        .extract_speaker_embeddings(SpeakerEmbeddingsJob {
+            slices: decoded_slices,
+            vad_threshold: parsed.vad_threshold,
+            cancel: Arc::clone(&cancel_flag),
+            permit: Some(permit),
+            temp_guard: Some(Box::new(req_temp_dir)),
+        });
+
+    let infer_result = tokio::select! {
+        biased;
+        reason = wait_for_disconnect_or_shutdown(&probe, &state.shutdown_flag) => {
+            cancel_flag.store(true, Ordering::Release);
+            let _ = (&mut gpu_rx).await;
+            cancel_guard.disarm();
+            tracing::info!(?peer, ?reason, "aborted in-flight speaker-embeddings extraction");
+            return interrupt_response(reason);
+        }
+        res = &mut gpu_rx => res,
+    };
+    cancel_guard.disarm();
+
+    match infer_result {
+        Err(_) => {
+            if state.shutdown_flag.load(Ordering::Acquire) {
+                shutting_down_503_response()
+            } else {
+                error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "inference worker dropped speaker-embeddings response channel",
+                )
+            }
+        }
+        Ok(Err(EngineError::Cancelled)) => {
+            if state.shutdown_flag.load(Ordering::Acquire) {
+                shutting_down_503_response()
+            } else {
+                client_closed_499_response()
+            }
+        }
+        Ok(Err(EngineError::UnsupportedLanguage(msg))) => {
+            error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
+        }
+        Ok(Err(EngineError::Internal(msg))) => {
+            tracing::error!("speaker-embeddings extraction failed: {msg}");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg)
+        }
+        Ok(Ok(resp)) => {
+            tracing::info!(
+                model_id = %resp.model_id,
+                dim = resp.dim,
+                slices = slice_count,
+                total_sec = format!("{:.3}", t_req.elapsed().as_secs_f64()),
+                "completed speaker-embeddings extraction"
+            );
+            (StatusCode::OK, axum::Json(resp)).into_response()
+        }
+    }
+}
+
+async fn await_disk_io_interruptible<T, Fut>(
+    op: Fut,
+    probe: &DisconnectProbe,
+    shutdown: &AtomicBool,
+    log_label: &str,
+    client_msg: &str,
+) -> Result<T, Response>
+where
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    tokio::select! {
+        biased;
+        reason = wait_for_disconnect_or_shutdown(probe, shutdown) => {
+            Err(interrupt_response(reason))
+        }
+        res = op => res.map_err(|e| {
+            if shutdown.load(Ordering::Acquire) {
+                shutting_down_503_response()
+            } else if probe.is_disconnected_now() {
+                client_closed_499_response()
+            } else {
+                tracing::error!("{log_label}: {e}");
+                error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    client_msg,
+                )
+            }
+        }),
+    }
+}
+
+async fn stream_file_field_to_disk(
+    field: &mut axum::extract::multipart::Field<'_>,
+    dest_path: &Path,
+    max_upload_bytes: u64,
+    total_streamed_bytes: &mut u64,
+    probe: &DisconnectProbe,
+    shutdown: &AtomicBool,
+) -> Result<u64, Response> {
+    let out_file = await_disk_io_interruptible(
+        tokio::fs::File::create(dest_path),
+        probe,
+        shutdown,
+        "failed to create temp upload file",
+        "failed to write temporary upload file",
+    )
+    .await?;
+    let mut writer = BufWriter::with_capacity(128 * 1024, out_file);
+    let mut file_bytes = 0u64;
+
+    loop {
+        let Some(chunk) = next_field_chunk_interruptible(
+            field,
+            max_upload_bytes,
+            probe,
+            shutdown,
+        )
+        .await?
+        else {
+            break;
+        };
+        let len = chunk.len() as u64;
+        *total_streamed_bytes = total_streamed_bytes.saturating_add(len);
+        file_bytes = file_bytes.saturating_add(len);
+        if *total_streamed_bytes > max_upload_bytes {
+            return Err(error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                format!("upload exceeds max_upload_bytes ({max_upload_bytes} bytes)"),
+            ));
+        }
+        await_disk_io_interruptible(
+            writer.write_all(&chunk),
+            probe,
+            shutdown,
+            "disk write failed during upload",
+            "disk write error during upload",
+        )
+        .await?;
+    }
+
+    await_disk_io_interruptible(
+        writer.flush(),
+        probe,
+        shutdown,
+        "disk flush failed during upload",
+        "disk flush error during upload",
+    )
+    .await?;
+
+    Ok(file_bytes)
+}
+
+async fn read_text_field(
+    field: &mut axum::extract::multipart::Field<'_>,
+    field_name: &str,
+    max_field_bytes: usize,
+    max_upload_bytes: u64,
+    total_streamed_bytes: &mut u64,
+    probe: &DisconnectProbe,
+    shutdown: &AtomicBool,
+) -> Result<String, Response> {
+    let mut field_buf = Vec::new();
+    loop {
+        let Some(chunk) = next_field_chunk_interruptible(
+            field,
+            max_upload_bytes,
+            probe,
+            shutdown,
+        )
+        .await?
+        else {
+            break;
+        };
+        *total_streamed_bytes = total_streamed_bytes.saturating_add(chunk.len() as u64);
+        if *total_streamed_bytes > max_upload_bytes {
+            return Err(error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                format!("upload exceeds max_upload_bytes ({max_upload_bytes} bytes)"),
+            ));
+        }
+        if field_buf.len() + chunk.len() > max_field_bytes {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("form field {field_name:?} exceeds {max_field_bytes}-byte limit"),
+            ));
+        }
+        field_buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&field_buf).into_owned())
+}
+
 async fn stream_multipart_to_disk(
     mut multipart: Multipart,
     temp_dir: &Path,
@@ -1068,23 +1795,14 @@ async fn stream_multipart_to_disk(
     let mut prompt: Option<String> = None;
 
     loop {
-        if shutdown.load(Ordering::Acquire) || probe.is_disconnected_now() {
-            return Err(client_closed_499_response());
-        }
-
-        let field_opt = match multipart.next_field().await {
-            Ok(opt) => opt,
-            Err(err) => {
-                return Err(classify_multipart_err(
-                    &err,
-                    max_upload_bytes,
-                    probe,
-                    shutdown,
-                ));
-            }
-        };
-
-        let Some(mut field) = field_opt else {
+        let Some(mut field) = next_multipart_field_interruptible(
+            &mut multipart,
+            max_upload_bytes,
+            probe,
+            shutdown,
+        )
+        .await?
+        else {
             break;
         };
 
@@ -1120,61 +1838,15 @@ async fn stream_multipart_to_disk(
                 };
 
             let dest_path = temp_dir.join(format!("upload.{}", media_fmt.extension()));
-            let out_file = tokio::fs::File::create(&dest_path).await.map_err(|e| {
-                tracing::error!("failed to create temp upload file: {e}");
-                error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "server_error",
-                    "failed to write temporary upload file",
-                )
-            })?;
-            let mut writer = BufWriter::with_capacity(128 * 1024, out_file);
-            let mut file_bytes = 0u64;
-
-            loop {
-                match field.chunk().await {
-                    Ok(Some(chunk)) => {
-                        let len = chunk.len() as u64;
-                        total_streamed_bytes = total_streamed_bytes.saturating_add(len);
-                        file_bytes = file_bytes.saturating_add(len);
-                        if total_streamed_bytes > max_upload_bytes {
-                            return Err(error_response(
-                                StatusCode::PAYLOAD_TOO_LARGE,
-                                "invalid_request_error",
-                                format!(
-                                    "upload exceeds max_upload_bytes ({max_upload_bytes} bytes)"
-                                ),
-                            ));
-                        }
-                        writer.write_all(&chunk).await.map_err(|e| {
-                            tracing::error!("disk write failed during upload: {e}");
-                            error_response(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "server_error",
-                                "disk write error during upload",
-                            )
-                        })?;
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        return Err(classify_multipart_err(
-                            &err,
-                            max_upload_bytes,
-                            probe,
-                            shutdown,
-                        ));
-                    }
-                }
-            }
-
-            writer.flush().await.map_err(|e| {
-                tracing::error!("disk flush failed during upload: {e}");
-                error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "server_error",
-                    "disk flush error during upload",
-                )
-            })?;
+            let file_bytes = stream_file_field_to_disk(
+                &mut field,
+                &dest_path,
+                max_upload_bytes,
+                &mut total_streamed_bytes,
+                probe,
+                shutdown,
+            )
+            .await?;
 
             if file_bytes == 0 {
                 return Err(error_response(
@@ -1185,45 +1857,16 @@ async fn stream_multipart_to_disk(
             }
             saved_file = Some((dest_path, media_fmt, file_bytes));
         } else {
-            let mut field_buf = Vec::new();
-            loop {
-                match field.chunk().await {
-                    Ok(Some(chunk)) => {
-                        total_streamed_bytes =
-                            total_streamed_bytes.saturating_add(chunk.len() as u64);
-                        if total_streamed_bytes > max_upload_bytes {
-                            return Err(error_response(
-                                StatusCode::PAYLOAD_TOO_LARGE,
-                                "invalid_request_error",
-                                format!(
-                                    "upload exceeds max_upload_bytes ({max_upload_bytes} bytes)"
-                                ),
-                            ));
-                        }
-                        if field_buf.len() + chunk.len() > MAX_TEXT_FIELD_BYTES {
-                            return Err(error_response(
-                                StatusCode::BAD_REQUEST,
-                                "invalid_request_error",
-                                format!(
-                                    "form field {field_name:?} exceeds {MAX_TEXT_FIELD_BYTES}-byte limit"
-                                ),
-                            ));
-                        }
-                        field_buf.extend_from_slice(&chunk);
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        return Err(classify_multipart_err(
-                            &err,
-                            max_upload_bytes,
-                            probe,
-                            shutdown,
-                        ));
-                    }
-                }
-            }
-
-            let val = String::from_utf8_lossy(&field_buf).into_owned();
+            let val = read_text_field(
+                &mut field,
+                &field_name,
+                MAX_TEXT_FIELD_BYTES,
+                max_upload_bytes,
+                &mut total_streamed_bytes,
+                probe,
+                shutdown,
+            )
+            .await?;
             match field_name.as_str() {
                 "model" => model = Some(val),
                 "response_format" => response_format_raw = Some(val),
@@ -1271,6 +1914,380 @@ async fn stream_multipart_to_disk(
     })
 }
 
+fn parse_optional_threshold(raw: Option<&str>) -> Result<Option<f64>, Response> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let val = text.parse::<f64>().map_err(|_| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("invalid threshold {text:?}: expected float in (0, 1)"),
+        )
+    })?;
+    if !val.is_finite() || val <= 0.0 || val >= 1.0 {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("threshold {val} out of range: must be strictly within (0, 1)"),
+        ));
+    }
+    Ok(Some(val))
+}
+
+async fn stream_vad_multipart_to_disk(
+    mut multipart: Multipart,
+    temp_dir: &Path,
+    max_upload_bytes: u64,
+    probe: &DisconnectProbe,
+    shutdown: &AtomicBool,
+) -> Result<ParsedVadUpload, Response> {
+    let mut total_streamed_bytes = 0u64;
+    let mut saved_file: Option<(PathBuf, MediaFormat)> = None;
+    let mut threshold_raw: Option<String> = None;
+
+    loop {
+        let Some(mut field) = next_multipart_field_interruptible(
+            &mut multipart,
+            max_upload_bytes,
+            probe,
+            shutdown,
+        )
+        .await?
+        else {
+            break;
+        };
+
+        let field_name = field.name().unwrap_or("").to_owned();
+        if field_name == "file" {
+            if saved_file.is_some() {
+                return Err(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "duplicate 'file' field in multipart form",
+                ));
+            }
+
+            let file_name = field.file_name().map(ToOwned::to_owned);
+            let content_type = field.content_type().map(ToOwned::to_owned);
+            let media_fmt =
+                match audio::validate_media_type(file_name.as_deref(), content_type.as_deref()) {
+                    Ok(fmt) => fmt,
+                    Err(AudioError::UnsupportedMediaType(msg)) => {
+                        return Err(error_response(
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                            "invalid_request_error",
+                            msg,
+                        ));
+                    }
+                    Err(other) => {
+                        return Err(error_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            other.to_string(),
+                        ));
+                    }
+                };
+
+            let dest_path = temp_dir.join(format!("vad_upload.{}", media_fmt.extension()));
+            let file_bytes = stream_file_field_to_disk(
+                &mut field,
+                &dest_path,
+                max_upload_bytes,
+                &mut total_streamed_bytes,
+                probe,
+                shutdown,
+            )
+            .await?;
+
+            if file_bytes == 0 {
+                return Err(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "uploaded audio file is empty (0 bytes)",
+                ));
+            }
+            saved_file = Some((dest_path, media_fmt));
+        } else {
+            let val = read_text_field(
+                &mut field,
+                &field_name,
+                MAX_TEXT_FIELD_BYTES,
+                max_upload_bytes,
+                &mut total_streamed_bytes,
+                probe,
+                shutdown,
+            )
+            .await?;
+            if field_name == "threshold" {
+                threshold_raw = Some(val);
+            }
+        }
+    }
+
+    let Some((file_path, media_format)) = saved_file else {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing required 'file' field in multipart form",
+        ));
+    };
+
+    let threshold = parse_optional_threshold(threshold_raw.as_deref())?;
+
+    Ok(ParsedVadUpload {
+        file_path,
+        media_format,
+        threshold,
+    })
+}
+
+fn is_valid_slice_part_name(name: &str) -> bool {
+    name.strip_prefix("file_")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+async fn stream_embeddings_multipart_to_disk(
+    mut multipart: Multipart,
+    temp_dir: &Path,
+    max_upload_bytes: u64,
+    default_vad_threshold: f64,
+    probe: &DisconnectProbe,
+    shutdown: &AtomicBool,
+) -> Result<ParsedEmbeddingsUpload, Response> {
+    let mut total_streamed_bytes = 0u64;
+    let mut meta_raw: Option<String> = None;
+    let mut threshold_raw: Option<String> = None;
+    let mut parts: HashMap<String, (PathBuf, MediaFormat)> = HashMap::new();
+    let mut part_idx = 0usize;
+
+    loop {
+        let Some(mut field) = next_multipart_field_interruptible(
+            &mut multipart,
+            max_upload_bytes,
+            probe,
+            shutdown,
+        )
+        .await?
+        else {
+            break;
+        };
+
+        let field_name = field.name().unwrap_or("").to_owned();
+        if field_name == "meta" {
+            if meta_raw.is_some() {
+                return Err(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "duplicate 'meta' field in multipart form",
+                ));
+            }
+            meta_raw = Some(
+                read_text_field(
+                    &mut field,
+                    "meta",
+                    MAX_META_FIELD_BYTES,
+                    max_upload_bytes,
+                    &mut total_streamed_bytes,
+                    probe,
+                    shutdown,
+                )
+                .await?,
+            );
+        } else if field_name == "threshold" || field_name == "vad_threshold" {
+            threshold_raw = Some(
+                read_text_field(
+                    &mut field,
+                    &field_name,
+                    MAX_TEXT_FIELD_BYTES,
+                    max_upload_bytes,
+                    &mut total_streamed_bytes,
+                    probe,
+                    shutdown,
+                )
+                .await?,
+            );
+        } else {
+            if !is_valid_slice_part_name(&field_name) {
+                return Err(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    format!(
+                        "unexpected multipart field {field_name:?}; expected 'meta', 'threshold', or 'file_<index>'"
+                    ),
+                ));
+            }
+            if parts.len() >= MAX_SPEAKER_SLICES {
+                return Err(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    format!("too many audio slice parts: maximum is {MAX_SPEAKER_SLICES}"),
+                ));
+            }
+            if parts.contains_key(&field_name) {
+                return Err(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    format!("duplicate slice part field {field_name:?}"),
+                ));
+            }
+
+            let file_name = field.file_name().map(ToOwned::to_owned);
+            let content_type = field.content_type().map(ToOwned::to_owned);
+            let media_fmt =
+                match audio::validate_media_type(file_name.as_deref(), content_type.as_deref()) {
+                    Ok(fmt) => fmt,
+                    Err(AudioError::UnsupportedMediaType(msg)) => {
+                        return Err(error_response(
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                            "invalid_request_error",
+                            msg,
+                        ));
+                    }
+                    Err(other) => {
+                        return Err(error_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            other.to_string(),
+                        ));
+                    }
+                };
+
+            let dest_path = temp_dir.join(format!("part_{part_idx}.{}", media_fmt.extension()));
+            part_idx += 1;
+            let file_bytes = stream_file_field_to_disk(
+                &mut field,
+                &dest_path,
+                max_upload_bytes,
+                &mut total_streamed_bytes,
+                probe,
+                shutdown,
+            )
+            .await?;
+
+            if file_bytes == 0 {
+                return Err(error_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "unprocessable_audio",
+                    format!("uploaded audio slice {field_name:?} is empty (0 bytes)"),
+                ));
+            }
+            parts.insert(field_name, (dest_path, media_fmt));
+        }
+    }
+
+    let Some(meta_text) = meta_raw else {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing required 'meta' JSON field in multipart form",
+        ));
+    };
+
+    let meta: SpeakerSlicesMeta = serde_json::from_str(&meta_text).map_err(|e| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("invalid 'meta' JSON: {e}"),
+        )
+    })?;
+
+    if meta.slices.is_empty() {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "'meta.slices' must not be empty",
+        ));
+    }
+    if meta.slices.len() > MAX_SPEAKER_SLICES {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!(
+                "'meta.slices' count {} exceeds maximum of {MAX_SPEAKER_SLICES}",
+                meta.slices.len()
+            ),
+        ));
+    }
+
+    let vad_threshold = if let Some(t) = parse_optional_threshold(threshold_raw.as_deref())? {
+        t
+    } else if let Some(t) = meta.vad_threshold {
+        if !t.is_finite() || t <= 0.0 || t >= 1.0 {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("meta.vad_threshold {t} out of range: must be strictly within (0, 1)"),
+            ));
+        }
+        t
+    } else {
+        default_vad_threshold
+    };
+
+    let mut ordered_slices = Vec::with_capacity(meta.slices.len());
+    let mut seen_labels: HashSet<String> = HashSet::with_capacity(meta.slices.len());
+    let mut seen_fields: HashSet<String> = HashSet::with_capacity(meta.slices.len());
+    for item in meta.slices {
+        let label = item.speaker_label.trim().to_owned();
+        let field = item.field.trim().to_owned();
+        if label.is_empty() || field.is_empty() {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "each slice in 'meta.slices' requires non-empty 'speaker_label' and 'field'",
+            ));
+        }
+        if !is_valid_slice_part_name(&field) {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("slice field {field:?} must match 'file_<index>'"),
+            ));
+        }
+        if !seen_labels.insert(label.clone()) {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("duplicate speaker_label {label:?} in 'meta.slices'"),
+            ));
+        }
+        if !seen_fields.insert(field.clone()) {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("duplicate slice field {field:?} in 'meta.slices'"),
+            ));
+        }
+        let Some((path, fmt)) = parts.remove(&field) else {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("referenced slice part {field:?} not found in multipart form"),
+            ));
+        };
+        ordered_slices.push((label, path, fmt));
+    }
+
+    if !parts.is_empty() {
+        let mut extra: Vec<String> = parts.into_keys().collect();
+        extra.sort();
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!(
+                "unreferenced audio slice part(s) in multipart form: {}",
+                extra.join(", ")
+            ),
+        ));
+    }
+
+    Ok(ParsedEmbeddingsUpload {
+        slices: ordered_slices,
+        vad_threshold,
+    })
+}
+
 fn classify_multipart_err(
     err: &axum::extract::multipart::MultipartError,
     max_upload_bytes: u64,
@@ -1284,10 +2301,10 @@ fn classify_multipart_err(
             format!("upload exceeds max_upload_bytes ({max_upload_bytes} bytes)"),
         );
     }
-    if shutdown.load(Ordering::Acquire)
-        || probe.is_disconnected_now()
-        || is_transport_disconnect_err(err)
-    {
+    if shutdown.load(Ordering::Acquire) {
+        return shutting_down_503_response();
+    }
+    if probe.is_disconnected_now() || is_transport_disconnect_err(err) {
         return client_closed_499_response();
     }
     error_response(
@@ -1318,7 +2335,6 @@ mod tests {
         let adm2 = limiter.try_admit().unwrap();
         assert!(matches!(limiter.try_admit(), Err(AcquireError::QueueFull)));
 
-        // Simulate active slot held + a queued waiter whose receiver was already dropped before promotion:
         let (tx_dead, rx_dead) = oneshot::channel::<PromotedSlotGuard>();
         drop(rx_dead);
         {
@@ -1337,5 +2353,65 @@ mod tests {
         assert_eq!(Arc::strong_count(&limiter), 1);
         drop(limiter);
         assert!(weak.upgrade().is_none(), "FifoLimiter Arc leaked");
+    }
+
+    #[tokio::test]
+    async fn fifo_limiter_returns_server_shutdown_separately_from_client_disconnect() {
+        let limiter = FifoLimiter::new(1, 1);
+        let adm = limiter.try_admit().unwrap();
+        let probe = DisconnectProbe::default();
+        let shutdown = AtomicBool::new(true);
+
+        let err = limiter
+            .acquire_active(adm, &probe, &shutdown)
+            .await
+            .err()
+            .expect("must fail when shutting down");
+        assert_eq!(err, AcquireError::ServerShutdown);
+    }
+
+    #[tokio::test]
+    async fn disk_io_interruptible_returns_503_with_retry_after_on_shutdown() {
+        let probe = DisconnectProbe::default();
+        let shutdown = AtomicBool::new(true);
+
+        // 1. Stalled disk I/O (e.g. create/write/flush) immediately yields 503 + Retry-After on shutdown.
+        let stalled_resp = await_disk_io_interruptible(
+            std::future::pending::<std::io::Result<()>>(),
+            &probe,
+            &shutdown,
+            "stalled write",
+            "disk write error",
+        )
+        .await
+        .expect_err("stalled write must abort with 503 on shutdown");
+        assert_eq!(stalled_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(stalled_resp.headers().contains_key(header::RETRY_AFTER));
+
+        // 2. Ready I/O error while shutting down also yields 503 + Retry-After rather than 500.
+        let err_during_shutdown = await_disk_io_interruptible(
+            async { Err::<(), _>(std::io::Error::other("simulated disk failure")) },
+            &probe,
+            &shutdown,
+            "failed write",
+            "disk write error",
+        )
+        .await
+        .expect_err("error during shutdown must return 503");
+        assert_eq!(err_during_shutdown.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(err_during_shutdown.headers().contains_key(header::RETRY_AFTER));
+
+        // 3. Normal I/O error without shutdown returns 500 Internal Server Error.
+        shutdown.store(false, Ordering::Release);
+        let normal_err = await_disk_io_interruptible(
+            async { Err::<(), _>(std::io::Error::other("simulated disk failure")) },
+            &probe,
+            &shutdown,
+            "failed write",
+            "disk write error",
+        )
+        .await
+        .expect_err("normal disk error must return 500");
+        assert_eq!(normal_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

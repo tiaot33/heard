@@ -78,6 +78,8 @@
 | —（仅环境变量） | `HF_ENDPOINT` | `string` | `"https://huggingface.co"` | GGUF 下载源地址，必须以 `http://` 或 `https://` 开头；当以 `https://` 开头时会先探测本地 HF 缓存（`HF_HUB_CACHE` → `$HF_HOME/hub` → `~/.cache/huggingface/hub`）复用 |
 | —（仅环境变量） | `HF_TOKEN` | `string?` | `null` | 可选 HuggingFace Bearer 访问令牌 |
 | —（仅环境变量） | `LOCAL_INFER_NATIVE_RELEASE_BASE_URL` | `string` | `https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0` | 可选；覆盖自动下载 `libtranscribe` 预编译压缩包的基址（便于内网或镜像托管） |
+| —（仅环境变量） | `ORT_DYLIB_PATH` | `path?` | `null` | 可选；显式指定 `libonnxruntime.{dylib,so}` / `onnxruntime.dll` 路径（未设时自动搜索 `native_lib_dir`、`<exe>/lib`、`<cache_dir>/../native/onnxruntime-*` 与系统路径，缺失且 `auto_download=true` 时在 macOS/Linux 自动拉取官方 MIT ONNX Runtime `v1.22.0`） |
+| —（仅环境变量） | `LOCAL_INFER_ORT_RELEASE_BASE_URL` | `string` | `https://github.com/microsoft/onnxruntime/releases/download/v1.22.0` | 可选；覆盖自动下载 ONNX Runtime 共享库压缩包的基址 |
 | `models.backend` | `LOCAL_INFER_BACKEND` | `string` | `"auto"` | `auto` \| `metal`（别名 `mps`）\| `cuda` \| `vulkan` \| `cpu` \| `cpu_accel`（别名 `cpu-accel`） |
 | `models.threads` | `LOCAL_INFER_THREADS` | `i32` | `0` | `>= 0`；`0` 使用 `transcribe.cpp` 默认线程数 |
 | `models.vad_repo` | — | `string` | `"handy-computer/silero-vad-v6.2-gguf"` | Silero VAD GGUF 仓库 |
@@ -130,7 +132,8 @@
     "active_jobs": 0,
     "queued_jobs": 0,
     "max_queue_size": 1,
-    "voiceprint_model_id": "wespeaker-cnceleb-resnet34-lm-v1"
+    "voiceprint_model_id": "wespeaker-cnceleb-resnet34-lm-v1",
+    "voiceprint_dim": 256
   }
   ```
 - **字段说明**：
@@ -138,7 +141,7 @@
   - `models_loaded`：`--internal-worker` 子进程是否处于活跃已加载状态；
   - `device`：模型加载前为初始推测值（Apple Silicon macOS 下 `backend=auto` 为 `"metal"`，其余平台为 `"auto"` 或所配置的 `models.backend`）；子进程完成加载后更新为实际绑定的归一化设备名（`metal` / `cuda` / `vulkan` / `rocm` / `cpu`）；
   - `active_jobs` / `queued_jobs`：当前正在执行与在 FIFO 队列中等待的请求数；
-  - `voiceprint_model_id`：当前配置的声纹模型标识（可选，供 `apps/server` 同步）。
+  - `voiceprint_model_id` / `voiceprint_dim`：当前配置的声纹模型标识与向量维度（配置/加载可用时返回，供 `apps/server` 校验同步）。
 
 ---
 
@@ -153,7 +156,7 @@
   | `model` | 是 | 非空字符串。本节点仅校验非空并始终使用已配置的三模型流水线（接入 `apps/server` 时推荐填 `local-asr-diarize`，该命名规则由 `apps/server` 侧消费） |
   | `response_format` | 否 | **仅支持两种值**：`verbose_json`（留空或省略时的默认值，跳过说话人分离，响应省略 `segments[].speaker`）或 `diarized_json`（运行场内说话人分离并输出 `spk_0`、`spk_1`……）。传 `json`、`text`、`srt`、`vtt` 等其他非空值均返回 `400` |
   | `language` | 否 | 语言代码（如 `zh`、`en`，内部将 `_` 规范化为 `-`）；留空或传 `auto` 表示自动检测 |
-  | `prompt` | 否 | 热词提示串。按 `,` `，` `、` `;` `；` `\r` `\n` 切分，剥离控制字符、`<\|...\|>` 特殊标记、列表符号与引号，ASCII 大小写不敏感 / CJK 精确去重，硬限制在 **≤ 50 个词且拼接后 ≤ 800 字符**；畸形输入优雅降级为空列表 |
+  | `prompt` | 否 | 热词提示串。多行（`>= 2` 非空行）时按行切分，保留词内 `,` / `;`；单行时按未加引号且未转义的 `,` `，` `、` `;` `；` 切分（支持 `"Acme, Inc."` 引号与 `\,` / `\;` 转义）；剥离控制字符与 `<\|...\|>` 特殊标记，ASCII 忽略大小写 / CJK 精确去重，上限 **≤ 256 词且 ≤ 4096 字符**；畸形输入优雅降级为空列表 |
 
   未列出的其他表单字段会被忽略（仍受单字段 64 KiB 与总请求 `max_upload_bytes` 约束）。
 
@@ -207,6 +210,56 @@
   | `408 Request Timeout` | `request_timeout` | multipart 上传流总耗时超过 `server.upload_timeout_sec` | — | `true`（可重试） |
   | `413 Payload Too Large` | `invalid_request_error` | `Content-Length` 或实际流式字节数超过 `server.max_upload_bytes`，**或解码后的 16 kHz PCM 时长超过 6 小时硬上限** | — | `false`（不重试） |
   | `415 Unsupported Media Type` | `invalid_request_error` | 请求 `Content-Type` 非 `multipart/form-data`，或上传文件扩展名 / MIME 不属于 7 种支持格式或彼此冲突 | — | `false`（不重试） |
-  | `499 Client Closed Request` | `client_closed_request` | 客户端在上传途中、FIFO 排队中、队列刚晋升瞬间、异步 `ffmpeg` 解码中或 GPU 推理中途断开 TCP 连接（或服务收到关闭信号） | — | 客户端已断连 |
+  | `499 Client Closed Request` | `client_closed_request` | 仅当客户端在上传、FIFO 排队、晋升瞬间、异步 `ffmpeg` 解码或推理途中主动断开 TCP 连接时返回 | — | 客户端已断连 |
   | `500 Internal Server Error` | `server_error` | 缺少 `ffmpeg`、异步 `ffmpeg` 解码超时、原生库或模型下载/加载失败、子进程异常退出或底层推理错误 | — | `true`（退避重试） |
-  | `503 Service Unavailable` | `server_busy` | 已达前置总准入上限（`1 + max_queue_size`） | `Retry-After: 5` | `true`（退避重试） |
+  | `503 Service Unavailable` | `server_busy` / `server_shutting_down` | 已达前置总准入上限（`1 + max_queue_size`），**或服务正在优雅停机（`SIGTERM`/Ctrl-C，绝不返回 `499`）** | `Retry-After: 5` | `true`（退避重试） |
+
+---
+
+### `POST /v1/audio/vad`
+
+复用原生 C++ `Silero VAD v6.2` 提供常驻内存受控（5 分钟窗口 + 2 秒重叠流式分块解码，绕过 6 小时单次上限，8–24 小时 `.ogg` 峰值 RSS `< 256 MiB`）的长录音人声区间检测。
+
+- **鉴权**：与 `/v1/audio/transcriptions` 一致（非回环模式校验 `Authorization: Bearer <auth.api_key>`，回环免密模式跳过）。
+- **请求体**：`Content-Type: multipart/form-data`：
+  - `file`（必填）：待检测音频文件（支持 `wav`/`ogg`/`opus`/`webm`/`m4a`/`mp3`/`flac`）；
+  - `threshold`（可选）：有限浮点数，严格位于 `(0, 1)`，缺省使用 `pipeline.vad_threshold`（非法值返回 `400`）。
+- **响应（`200 OK`，`application/json`）**：
+  ```json
+  {
+    "segments": [
+      { "start_ms": 0, "end_ms": 1250 },
+      { "start_ms": 4820, "end_ms": 9610 }
+    ]
+  }
+  ```
+
+---
+
+### `POST /v1/audio/speaker-embeddings`
+
+基于 Rust 原生 `ort`（`load-dynamic` 动态加载 ONNX Runtime）+ Apache-2.0 `WeSpeaker` ONNX 模型提供无状态声纹向量提取，与 `apps/server` 的 `HTTPExtractor` 共享同一 multipart 字节流契约。首次请求按需原子下载并懒加载，随 `server.idle_unload_sec` 退出子进程自动卸载。
+
+- **鉴权**：与 `/v1/audio/transcriptions` 一致。
+- **请求体**：`Content-Type: multipart/form-data`：
+  - `meta`（必填，JSON，上限 `256 KiB`）：`{"slices":[{"speaker_label":"spk_0","field":"file_0","source_type":"desktop_macos"}]}`（最多 `64` 条；`0` 条、`> 64` 条或格式非法返回 `400`）；
+  - `file_0`, `file_1`, ...（必填二进制分片）：与 `meta.slices[].field` 一一对应的音频切片字节流（`.ogg`/`.wav`/`.webm` 等，经 `ffmpeg` 或原生 WAV 解码为 16 kHz mono）。
+- **处理流水线**：自动识别 ONNX 输入维度（3D Kaldi 80 维 Fbank `[1, T, 80]` / `[1, 80, T]` 或 2D 原始 16 kHz 波形 `[1, N]`）→ 复用原生 Silero VAD 提纯人声 → `> 12s` 拆 `3..5` 个 `6..10s` 子窗 → 离群窗剔除 → L2 归一化与质量分。
+- **响应（`200 OK`，`application/json`）**：
+  ```json
+  {
+    "model_id": "wespeaker-cnceleb-resnet34-lm-v1",
+    "dim": 256,
+    "results": [
+      {
+        "speaker_label": "spk_0",
+        "status": "ok",
+        "vector_f32_b64": "<little-endian f32 base64>",
+        "speech_ms": 12000,
+        "window_count": 3,
+        "dropped_outliers": 0,
+        "quality_score": 0.85
+      }
+    ]
+  }
+  ```

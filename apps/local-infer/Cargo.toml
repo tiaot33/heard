@@ -2,7 +2,7 @@
 name = "heard-local-infer"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.92"
 license = "MIT OR Apache-2.0"
 description = "Stateless OpenAI-compatible local ASR + within-session speaker diarization service backed by transcribe.cpp"
 
@@ -16,11 +16,13 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "multipart", "tokio"] }
+base64 = "0.23"
 clap = { version = "4.6.10", features = ["derive"] }
 flate2 = "1.1.11"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server"] }
 libloading = "0.9.1"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml_ng = "0.10.0"

@@ -35,6 +35,9 @@
 | 前置 VAD | `handy-computer/silero-vad-v6.2-gguf` | `silero-vad-v6.2-F32.gguf` | 1.2 MB |
 | 主转写 ASR | `handy-computer/qwen3-asr-1.7b-gguf` | `Qwen3-ASR-1.7B-Q8_0.gguf` | 2.19 GB |
 | 场内说话人分离 | `handy-computer/Nemotron-3-Diarization-gguf` | `Nemotron-3-Diarization-BF16.gguf` | 199 MB |
+| 声纹向量提取（按需） | `Wespeaker/wespeaker-cnceleb-resnet34-LM` | `cnceleb_resnet34_LM.onnx` | 25.3 MB |
+
+> `cnceleb_resnet34_LM.onnx` 为纯 Apache-2.0 权重，仅在收到 `POST /v1/audio/speaker-embeddings` 请求时按需下载并随 `idle_unload_sec` 自动卸载；所需 MIT 许可的 `libonnxruntime` 共享库在 macOS / Linux 下支持自动拉取（也可通过 `ORT_DYLIB_PATH` 或 `models.native_lib_dir` 指定，Docker 镜像已预置）。启动时会自动清扫 `cache_dir` 下遗留的 `.part.*` 半截下载文件。
 
 - **使用国内镜像自动下载**：
   在运行环境中设置 `HF_ENDPOINT=https://hf-mirror.com`（macOS `launchd` 后台运行可在 `app.heard.local-infer.plist` 的 `EnvironmentVariables` 中取消对应注释）。首次收到非静音转写请求，或手动加 `--preload` 启动验证时会自动走纯 HTTP 直链下载并校验落盘。

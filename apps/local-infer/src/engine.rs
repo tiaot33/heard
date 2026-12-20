@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_int, c_void};
+use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -11,10 +12,17 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
+use uuid::Uuid;
 
-use crate::audio::DecodedAudio;
-use crate::config::{BackendPreference, Config, ModelsConfig, PipelineConfig};
-use crate::download::resolve_all_assets;
+use crate::audio::{self, DecodedAudio, MAX_VOICEPRINT_SLICE_SAMPLES};
+use crate::config::{
+    BackendPreference, Config, DEFAULT_VOICEPRINT_FILE, DEFAULT_VOICEPRINT_MODEL_ID,
+    DEFAULT_VOICEPRINT_REPO, ModelsConfig, PipelineConfig,
+};
+use crate::download::{
+    ensure_onnxruntime_library, ensure_voiceprint_onnx, resolve_asr_diar_assets,
+    resolve_vad_assets,
+};
 use crate::ffi::{
     self, TRANSCRIBE_BACKEND_AUTO, TRANSCRIBE_ERR_ABORTED, TRANSCRIBE_ERR_INVALID_ARG,
     TRANSCRIBE_ERR_OUTPUT_REPETITION, TRANSCRIBE_ERR_OUTPUT_TRUNCATED,
@@ -32,6 +40,10 @@ use crate::pipeline::{
     SampleSpan, TranscriptionResponse, VadParams, run_transcription_pipeline,
 };
 use crate::server::ActivePermit;
+use crate::voiceprint::{
+    DEFAULT_VOICEPRINT_DIM, EmbeddingBackend, OnnxSpeakerEmbedder, SpeakerEmbeddingResult,
+    SpeakerEmbeddingsResponse, process_slice_waveform,
+};
 
 #[derive(Debug, Clone)]
 pub struct HealthEngineSnapshot {
@@ -40,15 +52,56 @@ pub struct HealthEngineSnapshot {
     pub diarizer_backend: String,
     pub vad_backend: String,
     pub models_loaded: bool,
+    pub voiceprint_dim: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VadSegment {
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VadResponse {
+    pub segments: Vec<VadSegment>,
 }
 
 pub struct TranscribeJob {
     pub audio: DecodedAudio,
+    /// Optional private raw little-endian `f32` PCM file path (16 kHz mono).
+    /// When set, the HTTP parent holds zero PCM samples in memory and `--internal-worker` reads
+    /// directly from disk, eliminating the 2x parent+child PCM IPC memory spike.
+    pub pcm_file: Option<PathBuf>,
+    pub sample_count: usize,
     pub format: ResponseFormat,
     pub language: Option<String>,
     pub hotwords: Vec<String>,
     pub cancel: Arc<AtomicBool>,
     pub permit: Option<ActivePermit>,
+    pub temp_guard: Option<Box<dyn Send + Sync>>,
+}
+
+pub struct VadChunkJob {
+    pub pcm_file: PathBuf,
+    pub sample_count: usize,
+    pub threshold: Option<f64>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerSlicePcm {
+    pub speaker_label: String,
+    pub pcm_file: PathBuf,
+    pub sample_count: usize,
+    pub is_silent: bool,
+}
+
+pub struct SpeakerEmbeddingsJob {
+    pub slices: Vec<SpeakerSlicePcm>,
+    pub vad_threshold: f64,
+    pub cancel: Arc<AtomicBool>,
+    pub permit: Option<ActivePermit>,
+    pub temp_guard: Option<Box<dyn Send + Sync>>,
 }
 
 pub trait InferenceService: Send + Sync + 'static {
@@ -59,10 +112,58 @@ pub trait InferenceService: Send + Sync + 'static {
         job: TranscribeJob,
     ) -> oneshot::Receiver<Result<(TranscriptionResponse, PipelineMetrics), EngineError>>;
 
+    fn run_vad_chunk(
+        &self,
+        _job: VadChunkJob,
+    ) -> oneshot::Receiver<Result<Vec<SampleSpan>, EngineError>> {
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Err(EngineError::Internal(
+            "VAD endpoint not supported by this inference service".to_owned(),
+        )));
+        rx
+    }
+
+    fn extract_speaker_embeddings(
+        &self,
+        _job: SpeakerEmbeddingsJob,
+    ) -> oneshot::Receiver<Result<SpeakerEmbeddingsResponse, EngineError>> {
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Err(EngineError::Internal(
+            "speaker-embeddings endpoint not supported by this inference service".to_owned(),
+        )));
+        rx
+    }
+
     fn signal_shutdown(&self) {}
 }
 
+/// Stitches chunk-level millisecond speech spans (from overlapping chunked VAD) into sorted,
+/// non-overlapping spans, merging across chunk boundaries when gap <= `min_silence_ms`.
+pub fn stitch_vad_segments(mut spans_ms: Vec<(i64, i64)>, min_silence_ms: i64) -> Vec<VadSegment> {
+    spans_ms.retain(|&(s, e)| s >= 0 && e > s);
+    if spans_ms.is_empty() {
+        return Vec::new();
+    }
+    spans_ms.sort_by_key(|&(s, e)| (s, e));
+    let merge_gap = min_silence_ms.max(0);
+    let mut out: Vec<VadSegment> = Vec::with_capacity(spans_ms.len());
+    for (s, e) in spans_ms {
+        if let Some(prev) = out.last_mut()
+            && s <= prev.end_ms.saturating_add(merge_gap)
+        {
+            prev.end_ms = prev.end_ms.max(e);
+        } else {
+            out.push(VadSegment {
+                start_ms: s,
+                end_ms: e,
+            });
+        }
+    }
+    out
+}
+
 pub struct TranscribeCppRuntime {
+    models_cfg: ModelsConfig,
     vad_session: *mut transcribe_vad_session,
     asr_session: *mut transcribe_session,
     diar_session: *mut transcribe_diarize_session,
@@ -72,35 +173,39 @@ pub struct TranscribeCppRuntime {
     supports_vocab: bool,
     supports_prompt: bool,
     pub active_device: String,
-    lib: TranscribeLib,
+    lib: Option<TranscribeLib>,
+    voiceprint: Option<OnnxSpeakerEmbedder>,
 }
 
 impl Drop for TranscribeCppRuntime {
     fn drop(&mut self) {
-        unsafe {
-            if !self.vad_session.is_null() {
-                (self.lib.fns.transcribe_vad_session_free)(self.vad_session);
-                self.vad_session = std::ptr::null_mut();
-            }
-            if !self.asr_session.is_null() {
-                (self.lib.fns.transcribe_session_free)(self.asr_session);
-                self.asr_session = std::ptr::null_mut();
-            }
-            if !self.diar_session.is_null() {
-                (self.lib.fns.transcribe_diarize_session_free)(self.diar_session);
-                self.diar_session = std::ptr::null_mut();
-            }
-            if !self.vad_model.is_null() {
-                (self.lib.fns.transcribe_model_free)(self.vad_model);
-                self.vad_model = std::ptr::null_mut();
-            }
-            if !self.asr_model.is_null() {
-                (self.lib.fns.transcribe_model_free)(self.asr_model);
-                self.asr_model = std::ptr::null_mut();
-            }
-            if !self.diar_model.is_null() {
-                (self.lib.fns.transcribe_model_free)(self.diar_model);
-                self.diar_model = std::ptr::null_mut();
+        self.voiceprint = None;
+        if let Some(lib) = &self.lib {
+            unsafe {
+                if !self.vad_session.is_null() {
+                    (lib.fns.transcribe_vad_session_free)(self.vad_session);
+                    self.vad_session = std::ptr::null_mut();
+                }
+                if !self.asr_session.is_null() {
+                    (lib.fns.transcribe_session_free)(self.asr_session);
+                    self.asr_session = std::ptr::null_mut();
+                }
+                if !self.diar_session.is_null() {
+                    (lib.fns.transcribe_diarize_session_free)(self.diar_session);
+                    self.diar_session = std::ptr::null_mut();
+                }
+                if !self.vad_model.is_null() {
+                    (lib.fns.transcribe_model_free)(self.vad_model);
+                    self.vad_model = std::ptr::null_mut();
+                }
+                if !self.asr_model.is_null() {
+                    (lib.fns.transcribe_model_free)(self.asr_model);
+                    self.asr_model = std::ptr::null_mut();
+                }
+                if !self.diar_model.is_null() {
+                    (lib.fns.transcribe_model_free)(self.diar_model);
+                    self.diar_model = std::ptr::null_mut();
+                }
             }
         }
     }
@@ -114,14 +219,136 @@ unsafe extern "C" fn abort_trampoline(user_data: *mut c_void) -> bool {
     flag.load(Ordering::Relaxed)
 }
 
-impl TranscribeCppRuntime {
-    pub fn load(cfg: &ModelsConfig) -> Result<Self, String> {
-        let t0 = Instant::now();
-        let assets = resolve_all_assets(cfg).map_err(|e| e.to_string())?;
-        let lib =
-            TranscribeLib::load_from_path(&assets.native_lib_path).map_err(|e| e.to_string())?;
+struct RawModelGuard<'a> {
+    free_fn: unsafe extern "C" fn(*mut transcribe_model),
+    ptr: *mut transcribe_model,
+    _marker: std::marker::PhantomData<&'a TranscribeLib>,
+}
 
-        let mut rt = Self {
+impl<'a> RawModelGuard<'a> {
+    fn new(lib: &'a TranscribeLib, ptr: *mut transcribe_model) -> Self {
+        Self {
+            free_fn: lib.fns.transcribe_model_free,
+            ptr,
+            _marker: std::marker::PhantomData,
+        }
+    }
+    fn ptr(&self) -> *mut transcribe_model {
+        self.ptr
+    }
+    fn into_raw(mut self) -> *mut transcribe_model {
+        let p = self.ptr;
+        self.ptr = std::ptr::null_mut();
+        p
+    }
+}
+
+impl Drop for RawModelGuard<'_> {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.free_fn)(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+struct RawVadSessionGuard<'a> {
+    free_fn: unsafe extern "C" fn(*mut transcribe_vad_session),
+    ptr: *mut transcribe_vad_session,
+    _marker: std::marker::PhantomData<&'a TranscribeLib>,
+}
+
+impl<'a> RawVadSessionGuard<'a> {
+    fn new(lib: &'a TranscribeLib, ptr: *mut transcribe_vad_session) -> Self {
+        Self {
+            free_fn: lib.fns.transcribe_vad_session_free,
+            ptr,
+            _marker: std::marker::PhantomData,
+        }
+    }
+    fn into_raw(mut self) -> *mut transcribe_vad_session {
+        let p = self.ptr;
+        self.ptr = std::ptr::null_mut();
+        p
+    }
+}
+
+impl Drop for RawVadSessionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.free_fn)(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+struct RawAsrSessionGuard<'a> {
+    free_fn: unsafe extern "C" fn(*mut transcribe_session),
+    ptr: *mut transcribe_session,
+    _marker: std::marker::PhantomData<&'a TranscribeLib>,
+}
+
+impl<'a> RawAsrSessionGuard<'a> {
+    fn new(lib: &'a TranscribeLib, ptr: *mut transcribe_session) -> Self {
+        Self {
+            free_fn: lib.fns.transcribe_session_free,
+            ptr,
+            _marker: std::marker::PhantomData,
+        }
+    }
+    fn into_raw(mut self) -> *mut transcribe_session {
+        let p = self.ptr;
+        self.ptr = std::ptr::null_mut();
+        p
+    }
+}
+
+impl Drop for RawAsrSessionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.free_fn)(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+struct RawDiarSessionGuard<'a> {
+    free_fn: unsafe extern "C" fn(*mut transcribe_diarize_session),
+    ptr: *mut transcribe_diarize_session,
+    _marker: std::marker::PhantomData<&'a TranscribeLib>,
+}
+
+impl<'a> RawDiarSessionGuard<'a> {
+    fn new(lib: &'a TranscribeLib, ptr: *mut transcribe_diarize_session) -> Self {
+        Self {
+            free_fn: lib.fns.transcribe_diarize_session_free,
+            ptr,
+            _marker: std::marker::PhantomData,
+        }
+    }
+    fn into_raw(mut self) -> *mut transcribe_diarize_session {
+        let p = self.ptr;
+        self.ptr = std::ptr::null_mut();
+        p
+    }
+}
+
+impl Drop for RawDiarSessionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.free_fn)(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+impl TranscribeCppRuntime {
+    /// Creates an empty lazy runtime inside `--internal-worker` so VAD-only or voiceprint-only
+    /// requests never pay the memory/download cost of 2.4 GB Qwen3-ASR + Nemotron weights.
+    pub fn new_lazy(cfg: ModelsConfig) -> Self {
+        let active_device = initial_device_guess(cfg.backend);
+        Self {
+            models_cfg: cfg,
             vad_session: std::ptr::null_mut(),
             asr_session: std::ptr::null_mut(),
             diar_session: std::ptr::null_mut(),
@@ -130,64 +357,158 @@ impl TranscribeCppRuntime {
             diar_model: std::ptr::null_mut(),
             supports_vocab: false,
             supports_prompt: false,
-            active_device: lib.detected_primary_device(cfg.backend),
-            lib,
-        };
+            active_device,
+            lib: None,
+            voiceprint: None,
+        }
+    }
 
-        // 1. Load Silero VAD (AUTO selects CPU F32 for reference fidelity).
-        rt.vad_model = load_raw_model(&rt.lib, &assets.vad_model_path, TRANSCRIBE_BACKEND_AUTO)?;
-        let vad_roles = unsafe { (rt.lib.fns.transcribe_model_roles)(rt.vad_model) };
+    pub fn has_loaded_models(&self) -> bool {
+        !self.vad_session.is_null()
+            || !self.asr_session.is_null()
+            || !self.diar_session.is_null()
+            || self.voiceprint.is_some()
+    }
+
+    pub fn load(cfg: &ModelsConfig) -> Result<Self, String> {
+        let mut rt = Self::new_lazy(cfg.clone());
+        rt.ensure_vad_loaded()?;
+        rt.ensure_asr_loaded()?;
+        rt.ensure_diar_loaded()?;
+        Ok(rt)
+    }
+
+    pub fn ensure_vad_loaded(&mut self) -> Result<(), String> {
+        if !self.vad_session.is_null() {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let vad_assets = resolve_vad_assets(&self.models_cfg).map_err(|e| e.to_string())?;
+        if self.lib.is_none() {
+            let lib = TranscribeLib::load_from_path(&vad_assets.native_lib_path)
+                .map_err(|e| e.to_string())?;
+            self.active_device = lib.detected_primary_device(self.models_cfg.backend);
+            self.lib = Some(lib);
+        }
+        let lib = self.lib.as_ref().expect("libtranscribe loaded");
+
+        // Silero VAD (AUTO selects CPU F32 for reference fidelity).
+        // Hold pointers in local RAII guards until role checks + session init succeed.
+        let model_guard = RawModelGuard::new(
+            lib,
+            load_raw_model(lib, &vad_assets.vad_model_path, TRANSCRIBE_BACKEND_AUTO)?,
+        );
+        let vad_roles = unsafe { (lib.fns.transcribe_model_roles)(model_guard.ptr()) };
         if (vad_roles & TRANSCRIBE_ROLE_VAD) == 0 {
             return Err(format!(
                 "VAD model {} does not serve TRANSCRIBE_ROLE_VAD (roles=0x{vad_roles:x})",
-                assets.vad_model_path.display()
+                vad_assets.vad_model_path.display()
             ));
         }
         let mut vad_sp: transcribe_vad_session_params = unsafe { std::mem::zeroed() };
-        unsafe { (rt.lib.fns.transcribe_vad_session_params_init)(&mut vad_sp) };
-        vad_sp.n_threads = cfg.threads;
+        unsafe { (lib.fns.transcribe_vad_session_params_init)(&mut vad_sp) };
+        vad_sp.n_threads = self.models_cfg.threads;
+        let mut raw_session: *mut transcribe_vad_session = std::ptr::null_mut();
         let st = unsafe {
-            (rt.lib.fns.transcribe_vad_session_init)(rt.vad_model, &vad_sp, &mut rt.vad_session)
+            (lib.fns.transcribe_vad_session_init)(model_guard.ptr(), &vad_sp, &mut raw_session)
         };
-        rt.lib
-            .check_status("vad_session_init", st)
+        let session_guard = RawVadSessionGuard::new(lib, raw_session);
+        lib.check_status("vad_session_init", st)
             .map_err(|e| e.to_string())?;
+        if raw_session.is_null() {
+            return Err("transcribe_vad_session_init returned NULL".to_owned());
+        }
 
-        // 2. Load Qwen3-ASR 1.7B Q8_0 on configured hardware backend.
-        let requested_backend = backend_pref_to_raw(cfg.backend);
-        rt.asr_model = load_raw_model(&rt.lib, &assets.asr_model_path, requested_backend)?;
-        let asr_roles = unsafe { (rt.lib.fns.transcribe_model_roles)(rt.asr_model) };
+        self.vad_model = model_guard.into_raw();
+        self.vad_session = session_guard.into_raw();
+
+        tracing::info!(
+            load_sec = format!("{:.3}", t0.elapsed().as_secs_f64()),
+            "loaded Silero VAD v6.2 (transcribe.cpp)"
+        );
+        Ok(())
+    }
+
+    pub fn ensure_asr_loaded(&mut self) -> Result<(), String> {
+        if !self.asr_session.is_null() {
+            return Ok(());
+        }
+        self.ensure_vad_loaded()?;
+        let t0 = Instant::now();
+        let assets = resolve_asr_diar_assets(&self.models_cfg).map_err(|e| e.to_string())?;
+        let lib = self.lib.as_ref().expect("libtranscribe loaded");
+
+        let requested_backend = backend_pref_to_raw(self.models_cfg.backend);
+        let model_guard = RawModelGuard::new(
+            lib,
+            load_raw_model(lib, &assets.asr_model_path, requested_backend)?,
+        );
+        let asr_roles = unsafe { (lib.fns.transcribe_model_roles)(model_guard.ptr()) };
         if (asr_roles & TRANSCRIBE_ROLE_ASR) == 0 {
             return Err(format!(
                 "ASR model {} does not serve TRANSCRIBE_ROLE_ASR (roles=0x{asr_roles:x})",
                 assets.asr_model_path.display()
             ));
         }
-        rt.supports_vocab = unsafe {
-            (rt.lib.fns.transcribe_model_supports)(rt.asr_model, TRANSCRIBE_FEATURE_VOCABULARY)
+        let supports_vocab = unsafe {
+            (lib.fns.transcribe_model_supports)(model_guard.ptr(), TRANSCRIBE_FEATURE_VOCABULARY)
         };
-        rt.supports_prompt = unsafe {
-            (rt.lib.fns.transcribe_model_supports)(rt.asr_model, TRANSCRIBE_FEATURE_CONTEXT_PROMPT)
+        let supports_prompt = unsafe {
+            (lib.fns.transcribe_model_supports)(
+                model_guard.ptr(),
+                TRANSCRIBE_FEATURE_CONTEXT_PROMPT,
+            )
         };
         let bound_backend =
-            unsafe { cstr_to_string((rt.lib.fns.transcribe_model_backend)(rt.asr_model)) };
-        if !bound_backend.is_empty() {
-            rt.active_device = normalize_device_kind(&bound_backend);
-        }
+            unsafe { cstr_to_string((lib.fns.transcribe_model_backend)(model_guard.ptr())) };
 
         let mut asr_sp: transcribe_session_params = unsafe { std::mem::zeroed() };
-        unsafe { (rt.lib.fns.transcribe_session_params_init)(&mut asr_sp) };
-        asr_sp.n_threads = cfg.threads;
+        unsafe { (lib.fns.transcribe_session_params_init)(&mut asr_sp) };
+        asr_sp.n_threads = self.models_cfg.threads;
+        let mut raw_session: *mut transcribe_session = std::ptr::null_mut();
         let st = unsafe {
-            (rt.lib.fns.transcribe_session_init)(rt.asr_model, &asr_sp, &mut rt.asr_session)
+            (lib.fns.transcribe_session_init)(model_guard.ptr(), &asr_sp, &mut raw_session)
         };
-        rt.lib
-            .check_status("asr_session_init", st)
+        let session_guard = RawAsrSessionGuard::new(lib, raw_session);
+        lib.check_status("asr_session_init", st)
             .map_err(|e| e.to_string())?;
+        if raw_session.is_null() {
+            return Err("transcribe_session_init returned NULL".to_owned());
+        }
 
-        // 3. Load Nemotron 3 Diarization on configured hardware backend.
-        rt.diar_model = load_raw_model(&rt.lib, &assets.diar_model_path, requested_backend)?;
-        let diar_roles = unsafe { (rt.lib.fns.transcribe_model_roles)(rt.diar_model) };
+        self.supports_vocab = supports_vocab;
+        self.supports_prompt = supports_prompt;
+        if !bound_backend.is_empty() {
+            self.active_device = normalize_device_kind(&bound_backend);
+        }
+        self.asr_model = model_guard.into_raw();
+        self.asr_session = session_guard.into_raw();
+
+        tracing::info!(
+            device = %self.active_device,
+            load_sec = format!("{:.3}", t0.elapsed().as_secs_f64()),
+            supports_vocab = self.supports_vocab,
+            supports_prompt = self.supports_prompt,
+            "loaded Qwen3-ASR (transcribe.cpp)"
+        );
+        Ok(())
+    }
+
+    pub fn ensure_diar_loaded(&mut self) -> Result<(), String> {
+        if !self.diar_session.is_null() {
+            return Ok(());
+        }
+        self.ensure_vad_loaded()?;
+        let t0 = Instant::now();
+        let assets = resolve_asr_diar_assets(&self.models_cfg).map_err(|e| e.to_string())?;
+        let lib = self.lib.as_ref().expect("libtranscribe loaded");
+
+        let requested_backend = backend_pref_to_raw(self.models_cfg.backend);
+        let model_guard = RawModelGuard::new(
+            lib,
+            load_raw_model(lib, &assets.diar_model_path, requested_backend)?,
+        );
+        let diar_roles = unsafe { (lib.fns.transcribe_model_roles)(model_guard.ptr()) };
         if (diar_roles & TRANSCRIBE_ROLE_DIARIZE) == 0 {
             return Err(format!(
                 "Diarization model {} does not serve TRANSCRIBE_ROLE_DIARIZE (roles=0x{diar_roles:x})",
@@ -195,27 +516,128 @@ impl TranscribeCppRuntime {
             ));
         }
         let mut diar_sp: transcribe_diarize_session_params = unsafe { std::mem::zeroed() };
-        unsafe { (rt.lib.fns.transcribe_diarize_session_params_init)(&mut diar_sp) };
-        diar_sp.n_threads = cfg.threads;
+        unsafe { (lib.fns.transcribe_diarize_session_params_init)(&mut diar_sp) };
+        diar_sp.n_threads = self.models_cfg.threads;
+        let mut raw_session: *mut transcribe_diarize_session = std::ptr::null_mut();
         let st = unsafe {
-            (rt.lib.fns.transcribe_diarize_session_init)(
-                rt.diar_model,
+            (lib.fns.transcribe_diarize_session_init)(
+                model_guard.ptr(),
                 &diar_sp,
-                &mut rt.diar_session,
+                &mut raw_session,
             )
         };
-        rt.lib
-            .check_status("diarize_session_init", st)
+        let session_guard = RawDiarSessionGuard::new(lib, raw_session);
+        lib.check_status("diarize_session_init", st)
             .map_err(|e| e.to_string())?;
+        if raw_session.is_null() {
+            return Err("transcribe_diarize_session_init returned NULL".to_owned());
+        }
+
+        self.diar_model = model_guard.into_raw();
+        self.diar_session = session_guard.into_raw();
 
         tracing::info!(
-            device = %rt.active_device,
+            device = %self.active_device,
             load_sec = format!("{:.3}", t0.elapsed().as_secs_f64()),
-            supports_vocab = rt.supports_vocab,
-            supports_prompt = rt.supports_prompt,
-            "loaded 3-model transcribe.cpp pipeline (VAD + Qwen3-ASR + Nemotron-3-Diarization)"
+            "loaded Nemotron-3-Diarization (transcribe.cpp)"
         );
-        Ok(rt)
+        Ok(())
+    }
+
+    pub fn ensure_voiceprint_loaded(&mut self, cancel: &AtomicBool) -> Result<(), String> {
+        if self.voiceprint.is_some() {
+            return Ok(());
+        }
+        let dylib_path =
+            ensure_onnxruntime_library(&self.models_cfg).map_err(|e| e.to_string())?;
+        let model_path = ensure_voiceprint_onnx(&self.models_cfg, Some(cancel))
+            .map_err(|e| e.to_string())?;
+        let embedder = OnnxSpeakerEmbedder::load(
+            &dylib_path,
+            &model_path,
+            &self.models_cfg.voiceprint_model_id,
+            self.models_cfg.threads,
+        )?;
+        self.voiceprint = Some(embedder);
+        Ok(())
+    }
+
+    pub fn run_speaker_embeddings(
+        &mut self,
+        slices: &[SpeakerSlicePcm],
+        vad_threshold: f64,
+        pipeline_cfg: &PipelineConfig,
+        cancel: &AtomicBool,
+    ) -> Result<SpeakerEmbeddingsResponse, EngineError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(EngineError::Cancelled);
+        }
+        self.ensure_vad_loaded().map_err(EngineError::Internal)?;
+        self.ensure_voiceprint_loaded(cancel).map_err(|msg| {
+            if cancel.load(Ordering::Acquire) {
+                EngineError::Cancelled
+            } else {
+                EngineError::Internal(msg)
+            }
+        })?;
+
+        let mut vad_params = VadParams {
+            threshold: vad_threshold,
+            min_speech_ms: pipeline_cfg.vad_min_speech_ms,
+            min_silence_ms: pipeline_cfg.vad_min_silence_ms,
+            speech_pad_ms: pipeline_cfg.vad_speech_pad_ms,
+            max_speech_ms: 0,
+        };
+        if !vad_params.threshold.is_finite() || vad_params.threshold <= 0.0 || vad_params.threshold >= 1.0 {
+            vad_params.threshold = pipeline_cfg.vad_threshold;
+        }
+
+        let mut results: Vec<SpeakerEmbeddingResult> = Vec::with_capacity(slices.len());
+        for slice in slices {
+            if cancel.load(Ordering::Acquire) {
+                return Err(EngineError::Cancelled);
+            }
+            if slice.is_silent || slice.sample_count == 0 {
+                results.push(SpeakerEmbeddingResult {
+                    speaker_label: slice.speaker_label.clone(),
+                    status: "insufficient_speech".to_owned(),
+                    vector_f32_b64: None,
+                    speech_ms: 0,
+                    window_count: 0,
+                    dropped_outliers: 0,
+                    quality_score: 0.0,
+                });
+                continue;
+            }
+            let pcm = audio::read_pcm_f32_file_bounded(
+                &slice.pcm_file,
+                Some(slice.sample_count),
+                MAX_VOICEPRINT_SLICE_SAMPLES,
+            )
+            .map_err(|e| EngineError::Internal(format!("failed reading slice PCM: {e}")))?;
+            let spans = self.run_vad(&pcm, &vad_params, cancel)?;
+            let embedder = self
+                .voiceprint
+                .as_mut()
+                .ok_or_else(|| EngineError::Internal("voiceprint embedder not loaded".to_owned()))?;
+            let res = process_slice_waveform(&slice.speaker_label, &pcm, &spans, embedder)
+                .map_err(EngineError::Internal)?;
+            results.push(res);
+        }
+
+        let embedder = self
+            .voiceprint
+            .as_ref()
+            .ok_or_else(|| EngineError::Internal("voiceprint embedder not loaded".to_owned()))?;
+        // Never fabricate a hardcoded 256 dim for custom dynamic-output ONNX models; report the
+        // true output dimension (0 if a dynamic model only received silent slices).
+        let dim = embedder.dim();
+
+        Ok(SpeakerEmbeddingsResponse {
+            model_id: embedder.model_id().to_owned(),
+            dim,
+            results,
+        })
     }
 
     fn execute_asr_call(
@@ -226,8 +648,13 @@ impl TranscribeCppRuntime {
         hotwords: &[String],
         cancel: &AtomicBool,
     ) -> Result<u32, EngineError> {
+        let lib = self
+            .lib
+            .as_ref()
+            .ok_or_else(|| EngineError::Internal("libtranscribe not loaded".to_owned()))?;
+
         let mut params: transcribe_run_params = unsafe { std::mem::zeroed() };
-        unsafe { (self.lib.fns.transcribe_run_params_init)(&mut params) };
+        unsafe { (lib.fns.transcribe_run_params_init)(&mut params) };
 
         params.language = lang_cstr.map_or(std::ptr::null(), |c| c.as_ptr());
 
@@ -276,20 +703,20 @@ impl TranscribeCppRuntime {
 
         let userdata = (cancel as *const AtomicBool).cast_mut().cast::<c_void>();
         unsafe {
-            (self.lib.fns.transcribe_set_abort_callback)(
+            (lib.fns.transcribe_set_abort_callback)(
                 self.asr_session,
                 Some(abort_trampoline),
                 userdata,
             );
         }
         let _guard = VadOrAsrAbortClear {
-            clear_fn: self.lib.fns.transcribe_set_abort_callback,
+            clear_fn: lib.fns.transcribe_set_abort_callback,
             session: self.asr_session,
             _marker: std::marker::PhantomData,
         };
 
         let status = unsafe {
-            (self.lib.fns.transcribe_run)(self.asr_session, pcm.as_ptr(), n_samples, &params)
+            (lib.fns.transcribe_run)(self.asr_session, pcm.as_ptr(), n_samples, &params)
         };
         Ok(status)
     }
@@ -360,19 +787,27 @@ impl BackendRuntime for TranscribeCppRuntime {
         if cancel.load(Ordering::Relaxed) {
             return Err(EngineError::Cancelled);
         }
+        self.ensure_vad_loaded().map_err(EngineError::Internal)?;
         let n_samples = i32::try_from(pcm.len())
             .map_err(|_| EngineError::Internal("PCM buffer exceeds i32::MAX samples".to_owned()))?;
         if n_samples <= 0 {
             return Ok(Vec::new());
         }
 
+        let lib = self
+            .lib
+            .as_ref()
+            .ok_or_else(|| EngineError::Internal("libtranscribe not loaded".to_owned()))?;
+
         let mut vp: transcribe_vad_params = unsafe { std::mem::zeroed() };
-        unsafe { (self.lib.fns.transcribe_vad_params_init)(&mut vp) };
+        unsafe { (lib.fns.transcribe_vad_params_init)(&mut vp) };
         vp.threshold = params.threshold;
         vp.min_speech_ms = params.min_speech_ms;
         vp.min_silence_ms = params.min_silence_ms;
         vp.speech_pad_ms = params.speech_pad_ms;
-        vp.max_speech_ms = params.max_speech_ms;
+        if params.max_speech_ms > 0 {
+            vp.max_speech_ms = params.max_speech_ms;
+        }
 
         struct VadAbortClear<'a> {
             clear_fn:
@@ -388,42 +823,38 @@ impl BackendRuntime for TranscribeCppRuntime {
 
         let userdata = (cancel as *const AtomicBool).cast_mut().cast::<c_void>();
         unsafe {
-            (self.lib.fns.transcribe_vad_set_abort_callback)(
+            (lib.fns.transcribe_vad_set_abort_callback)(
                 self.vad_session,
                 Some(abort_trampoline),
                 userdata,
             );
         }
         let _guard = VadAbortClear {
-            clear_fn: self.lib.fns.transcribe_vad_set_abort_callback,
+            clear_fn: lib.fns.transcribe_vad_set_abort_callback,
             session: self.vad_session,
             _marker: std::marker::PhantomData,
         };
 
         let st = unsafe {
-            (self.lib.fns.transcribe_vad_run)(self.vad_session, pcm.as_ptr(), n_samples, &vp)
+            (lib.fns.transcribe_vad_run)(self.vad_session, pcm.as_ptr(), n_samples, &vp)
         };
         if st == TRANSCRIBE_ERR_ABORTED || cancel.load(Ordering::Relaxed) {
             return Err(EngineError::Cancelled);
         }
-        self.lib
-            .check_status("vad_run", st)
+        lib.check_status("vad_run", st)
             .map_err(|e| EngineError::Internal(e.to_string()))?;
 
         let mut res: transcribe_vad_result = unsafe { std::mem::zeroed() };
-        unsafe { (self.lib.fns.transcribe_vad_result_init)(&mut res) };
-        let st_res =
-            unsafe { (self.lib.fns.transcribe_vad_get_result)(self.vad_session, &mut res) };
-        self.lib
-            .check_status("vad_get_result", st_res)
+        unsafe { (lib.fns.transcribe_vad_result_init)(&mut res) };
+        let st_res = unsafe { (lib.fns.transcribe_vad_get_result)(self.vad_session, &mut res) };
+        lib.check_status("vad_get_result", st_res)
             .map_err(|e| EngineError::Internal(e.to_string()))?;
 
         let mut spans = Vec::with_capacity(res.n_segments.max(0) as usize);
         for i in 0..res.n_segments {
             let mut seg: transcribe_vad_segment = unsafe { std::mem::zeroed() };
-            unsafe { (self.lib.fns.transcribe_vad_segment_init)(&mut seg) };
-            let _ =
-                unsafe { (self.lib.fns.transcribe_vad_get_segment)(self.vad_session, i, &mut seg) };
+            unsafe { (lib.fns.transcribe_vad_segment_init)(&mut seg) };
+            let _ = unsafe { (lib.fns.transcribe_vad_get_segment)(self.vad_session, i, &mut seg) };
             let start = usize::try_from(seg.start_sample.max(0)).unwrap_or(0);
             let end = usize::try_from(seg.end_sample.max(0)).unwrap_or(0);
             if end > start {
@@ -446,6 +877,7 @@ impl BackendRuntime for TranscribeCppRuntime {
         if cancel.load(Ordering::Relaxed) {
             return Err(EngineError::Cancelled);
         }
+        self.ensure_asr_loaded().map_err(EngineError::Internal)?;
         let n_samples = i32::try_from(pcm.len())
             .map_err(|_| EngineError::Internal("PCM slice exceeds i32::MAX samples".to_owned()))?;
         if n_samples <= 0 {
@@ -475,6 +907,12 @@ impl BackendRuntime for TranscribeCppRuntime {
                 language.unwrap_or_default().to_owned(),
             ));
         }
+
+        let lib = self
+            .lib
+            .as_ref()
+            .ok_or_else(|| EngineError::Internal("libtranscribe not loaded".to_owned()))?;
+
         if status == TRANSCRIBE_ERR_OUTPUT_TRUNCATED || status == TRANSCRIBE_ERR_OUTPUT_REPETITION {
             tracing::warn!(
                 code = status,
@@ -482,21 +920,20 @@ impl BackendRuntime for TranscribeCppRuntime {
             );
         } else if status != TRANSCRIBE_OK {
             return Err(EngineError::Internal(
-                self.lib
-                    .check_status("transcribe_run", status)
+                lib.check_status("transcribe_run", status)
                     .unwrap_err()
                     .to_string(),
             ));
         }
 
-        let text = unsafe { cstr_to_string((self.lib.fns.transcribe_full_text)(self.asr_session)) };
-        let n_tok = unsafe { (self.lib.fns.transcribe_n_tokens)(self.asr_session) };
+        let text = unsafe { cstr_to_string((lib.fns.transcribe_full_text)(self.asr_session)) };
+        let n_tok = unsafe { (lib.fns.transcribe_n_tokens)(self.asr_session) };
         let mut prob_sum = 0.0_f64;
         let mut prob_count = 0usize;
         for i in 0..n_tok {
             let mut tok: transcribe_token = unsafe { std::mem::zeroed() };
-            unsafe { (self.lib.fns.transcribe_token_init)(&mut tok) };
-            let _ = unsafe { (self.lib.fns.transcribe_get_token)(self.asr_session, i, &mut tok) };
+            unsafe { (lib.fns.transcribe_token_init)(&mut tok) };
+            let _ = unsafe { (lib.fns.transcribe_get_token)(self.asr_session, i, &mut tok) };
             if !tok.text.is_null() && tok.p.is_finite() && (0.0..=1.0).contains(&tok.p) {
                 prob_sum += f64::from(tok.p);
                 prob_count += 1;
@@ -515,14 +952,20 @@ impl BackendRuntime for TranscribeCppRuntime {
         if cancel.load(Ordering::Relaxed) {
             return Err(EngineError::Cancelled);
         }
+        self.ensure_diar_loaded().map_err(EngineError::Internal)?;
         let n_samples = i32::try_from(pcm.len())
             .map_err(|_| EngineError::Internal("PCM buffer exceeds i32::MAX samples".to_owned()))?;
         if n_samples < 160 {
             return Ok(Vec::new());
         }
 
+        let lib = self
+            .lib
+            .as_ref()
+            .ok_or_else(|| EngineError::Internal("libtranscribe not loaded".to_owned()))?;
+
         let mut dp: transcribe_diarize_params = unsafe { std::mem::zeroed() };
-        unsafe { (self.lib.fns.transcribe_diarize_params_init)(&mut dp) };
+        unsafe { (lib.fns.transcribe_diarize_params_init)(&mut dp) };
 
         struct DiarAbortClear<'a> {
             clear_fn: unsafe extern "C" fn(
@@ -541,36 +984,34 @@ impl BackendRuntime for TranscribeCppRuntime {
 
         let userdata = (cancel as *const AtomicBool).cast_mut().cast::<c_void>();
         unsafe {
-            (self.lib.fns.transcribe_diarize_set_abort_callback)(
+            (lib.fns.transcribe_diarize_set_abort_callback)(
                 self.diar_session,
                 Some(abort_trampoline),
                 userdata,
             );
         }
         let _guard = DiarAbortClear {
-            clear_fn: self.lib.fns.transcribe_diarize_set_abort_callback,
+            clear_fn: lib.fns.transcribe_diarize_set_abort_callback,
             session: self.diar_session,
             _marker: std::marker::PhantomData,
         };
 
         let st = unsafe {
-            (self.lib.fns.transcribe_diarize_run)(self.diar_session, pcm.as_ptr(), n_samples, &dp)
+            (lib.fns.transcribe_diarize_run)(self.diar_session, pcm.as_ptr(), n_samples, &dp)
         };
         if st == TRANSCRIBE_ERR_ABORTED || cancel.load(Ordering::Relaxed) {
             return Err(EngineError::Cancelled);
         }
-        self.lib
-            .check_status("diarize_run", st)
+        lib.check_status("diarize_run", st)
             .map_err(|e| EngineError::Internal(e.to_string()))?;
 
-        let count = unsafe { (self.lib.fns.transcribe_diarize_n_segments)(self.diar_session) };
+        let count = unsafe { (lib.fns.transcribe_diarize_n_segments)(self.diar_session) };
         let mut turns = Vec::with_capacity(count.max(0) as usize);
         for i in 0..count {
             let mut raw: transcribe_speaker_segment = unsafe { std::mem::zeroed() };
-            unsafe { (self.lib.fns.transcribe_speaker_segment_init)(&mut raw) };
-            let _ = unsafe {
-                (self.lib.fns.transcribe_diarize_get_segment)(self.diar_session, i, &mut raw)
-            };
+            unsafe { (lib.fns.transcribe_speaker_segment_init)(&mut raw) };
+            let _ =
+                unsafe { (lib.fns.transcribe_diarize_get_segment)(self.diar_session, i, &mut raw) };
             if raw.speaker_id > 0 && raw.t1_ms > raw.t0_ms {
                 turns.push(RawSpeakerTurn {
                     start_ms: raw.t0_ms,
@@ -605,6 +1046,7 @@ enum WorkerWireReq {
         models: Box<ModelsConfig>,
         pipeline: PipelineConfig,
         log_level: String,
+        preload: bool,
     },
     Job {
         job_id: u64,
@@ -613,6 +1055,19 @@ enum WorkerWireReq {
         hotwords: Vec<String>,
         duration_sec: f64,
         peak: f32,
+        pcm_path: Option<PathBuf>,
+        sample_count: usize,
+    },
+    VadChunk {
+        job_id: u64,
+        pcm_path: PathBuf,
+        sample_count: usize,
+        threshold: Option<f64>,
+    },
+    SpeakerEmbeddings {
+        job_id: u64,
+        slices: Vec<SpeakerSlicePcm>,
+        vad_threshold: f64,
     },
     Cancel {
         job_id: u64,
@@ -624,24 +1079,40 @@ enum WorkerWireReq {
 enum WorkerWireResp {
     InitOk {
         active_device: String,
+        models_loaded: bool,
     },
     InitErr {
         message: String,
     },
     JobOk {
         job_id: u64,
+        active_device: String,
+        models_loaded: bool,
         response: TranscriptionResponse,
         metrics: PipelineMetrics,
     },
+    VadOk {
+        job_id: u64,
+        models_loaded: bool,
+        spans: Vec<SampleSpan>,
+    },
+    SpeakerEmbeddingsOk {
+        job_id: u64,
+        models_loaded: bool,
+        response: SpeakerEmbeddingsResponse,
+    },
     JobCancelled {
         job_id: u64,
+        models_loaded: bool,
     },
     JobUnsupportedLanguage {
         job_id: u64,
+        models_loaded: bool,
         language: String,
     },
     JobErr {
         job_id: u64,
+        models_loaded: bool,
         message: String,
     },
 }
@@ -732,20 +1203,37 @@ fn read_ipc_frame<R: Read, T: DeserializeOwned>(r: &mut R) -> io::Result<Option<
     Ok(Some((parsed, pcm)))
 }
 
-struct QueuedChildJob {
-    job_id: u64,
-    format: ResponseFormat,
-    language: Option<String>,
-    hotwords: Vec<String>,
-    duration_sec: f64,
-    peak: f32,
-    pcm: Vec<f32>,
-    cancel: Arc<AtomicBool>,
+enum QueuedChildTask {
+    Transcribe {
+        job_id: u64,
+        format: ResponseFormat,
+        language: Option<String>,
+        hotwords: Vec<String>,
+        duration_sec: f64,
+        peak: f32,
+        pcm_path: Option<PathBuf>,
+        sample_count: usize,
+        inline_pcm: Vec<f32>,
+        cancel: Arc<AtomicBool>,
+    },
+    VadChunk {
+        job_id: u64,
+        pcm_path: PathBuf,
+        sample_count: usize,
+        threshold: Option<f64>,
+        cancel: Arc<AtomicBool>,
+    },
+    SpeakerEmbeddings {
+        job_id: u64,
+        slices: Vec<SpeakerSlicePcm>,
+        vad_threshold: f64,
+        cancel: Arc<AtomicBool>,
+    },
 }
 
-/// Entrypoint for `heard-local-infer --internal-worker`: loads `transcribe.cpp` and all 3 GGUF
-/// models in an isolated child process so terminating the child on idle returns 100% of GPU/driver,
-/// Metal/CUDA shader pipeline, and `libmalloc` memory back to the OS.
+/// Entrypoint for `heard-local-infer --internal-worker`: loads `transcribe.cpp` (Silero VAD,
+/// Qwen3-ASR, Nemotron Diarization) and ONNX Runtime WeSpeaker lazily in an isolated child process
+/// so terminating the child on idle returns 100% of GPU/driver and model RAM back to the OS.
 pub fn run_internal_worker_stdio() -> Result<(), String> {
     #[cfg(unix)]
     let ipc_out_raw: Box<dyn Write + Send> = unsafe {
@@ -778,12 +1266,13 @@ pub fn run_internal_worker_stdio() -> Result<(), String> {
         return Ok(());
     };
 
-    let (models_cfg, pipeline_cfg, log_level) = match first_msg {
+    let (models_cfg, pipeline_cfg, log_level, preload) = match first_msg {
         WorkerWireReq::Init {
             models,
             pipeline,
             log_level,
-        } => (*models, pipeline, log_level),
+            preload,
+        } => (*models, pipeline, log_level, preload),
         WorkerWireReq::Shutdown => return Ok(()),
         other => {
             return Err(format!(
@@ -800,18 +1289,23 @@ pub fn run_internal_worker_stdio() -> Result<(), String> {
         .with_target(false)
         .try_init();
 
-    let mut runtime = match TranscribeCppRuntime::load(&models_cfg) {
-        Ok(rt) => rt,
-        Err(message) => {
-            let _ = write_ipc_frame(&mut ipc_out, &WorkerWireResp::InitErr { message }, &[]);
-            return Ok(());
+    let mut runtime = if preload {
+        match TranscribeCppRuntime::load(&models_cfg) {
+            Ok(rt) => rt,
+            Err(message) => {
+                let _ = write_ipc_frame(&mut ipc_out, &WorkerWireResp::InitErr { message }, &[]);
+                return Ok(());
+            }
         }
+    } else {
+        TranscribeCppRuntime::new_lazy(models_cfg)
     };
 
     write_ipc_frame(
         &mut ipc_out,
         &WorkerWireResp::InitOk {
             active_device: runtime.active_device.clone(),
+            models_loaded: runtime.has_loaded_models(),
         },
         &[],
     )
@@ -820,7 +1314,7 @@ pub fn run_internal_worker_stdio() -> Result<(), String> {
     let cancel_map: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let cancel_map_reader = Arc::clone(&cancel_map);
-    let (job_tx, job_rx) = mpsc::channel::<QueuedChildJob>();
+    let (job_tx, job_rx) = mpsc::channel::<QueuedChildTask>();
 
     let reader_handle = thread::Builder::new()
         .name("worker-ipc-in".to_owned())
@@ -834,20 +1328,68 @@ pub fn run_internal_worker_stdio() -> Result<(), String> {
                         hotwords,
                         duration_sec,
                         peak,
+                        pcm_path,
+                        sample_count,
                     } => {
                         let cancel = Arc::new(AtomicBool::new(false));
                         if let Ok(mut map) = cancel_map_reader.lock() {
                             map.insert(job_id, Arc::clone(&cancel));
                         }
                         if job_tx
-                            .send(QueuedChildJob {
+                            .send(QueuedChildTask::Transcribe {
                                 job_id,
                                 format,
                                 language,
                                 hotwords,
                                 duration_sec,
                                 peak,
-                                pcm,
+                                pcm_path,
+                                sample_count,
+                                inline_pcm: pcm,
+                                cancel,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WorkerWireReq::VadChunk {
+                        job_id,
+                        pcm_path,
+                        sample_count,
+                        threshold,
+                    } => {
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        if let Ok(mut map) = cancel_map_reader.lock() {
+                            map.insert(job_id, Arc::clone(&cancel));
+                        }
+                        if job_tx
+                            .send(QueuedChildTask::VadChunk {
+                                job_id,
+                                pcm_path,
+                                sample_count,
+                                threshold,
+                                cancel,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WorkerWireReq::SpeakerEmbeddings {
+                        job_id,
+                        slices,
+                        vad_threshold,
+                    } => {
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        if let Ok(mut map) = cancel_map_reader.lock() {
+                            map.insert(job_id, Arc::clone(&cancel));
+                        }
+                        if job_tx
+                            .send(QueuedChildTask::SpeakerEmbeddings {
+                                job_id,
+                                slices,
+                                vad_threshold,
                                 cancel,
                             })
                             .is_err()
@@ -866,7 +1408,7 @@ pub fn run_internal_worker_stdio() -> Result<(), String> {
                     WorkerWireReq::Init { .. } => {}
                 }
             }
-            // Parent closed pipe or requested shutdown: abort any active GPU decode immediately.
+            // Parent closed pipe or requested shutdown: abort any active decode immediately.
             if let Ok(map) = cancel_map_reader.lock() {
                 for flag in map.values() {
                     flag.store(true, Ordering::Release);
@@ -875,43 +1417,161 @@ pub fn run_internal_worker_stdio() -> Result<(), String> {
         })
         .map_err(|e| format!("failed to spawn worker stdin reader: {e}"))?;
 
-    while let Ok(job) = job_rx.recv() {
-        let audio = DecodedAudio {
-            samples: job.pcm,
-            duration_sec: job.duration_sec,
-            peak: job.peak,
-            is_silent: false,
-        };
-        let res = run_transcription_pipeline(
-            &mut runtime,
-            &audio,
-            &pipeline_cfg,
-            job.format,
-            job.language.as_deref(),
-            &job.hotwords,
-            &job.cancel,
-        );
-        if let Ok(mut map) = cancel_map.lock() {
-            map.remove(&job.job_id);
-        }
-
-        let resp = match res {
-            Ok((response, metrics)) => WorkerWireResp::JobOk {
-                job_id: job.job_id,
-                response,
-                metrics,
-            },
-            Err(EngineError::Cancelled) => WorkerWireResp::JobCancelled { job_id: job.job_id },
-            Err(EngineError::UnsupportedLanguage(language)) => {
-                WorkerWireResp::JobUnsupportedLanguage {
-                    job_id: job.job_id,
-                    language,
+    while let Ok(task) = job_rx.recv() {
+        let resp = match task {
+            QueuedChildTask::Transcribe {
+                job_id,
+                format,
+                language,
+                hotwords,
+                duration_sec,
+                peak,
+                pcm_path,
+                sample_count,
+                inline_pcm,
+                cancel,
+            } => {
+                let pcm_res = match pcm_path {
+                    Some(path) => audio::read_pcm_f32_file(&path, Some(sample_count))
+                        .map_err(|e| EngineError::Internal(format!("failed reading PCM IPC file: {e}"))),
+                    None => Ok(inline_pcm),
+                };
+                let res = match pcm_res {
+                    Ok(samples) => {
+                        let audio = DecodedAudio {
+                            samples,
+                            duration_sec,
+                            peak,
+                            is_silent: false,
+                        };
+                        run_transcription_pipeline(
+                            &mut runtime,
+                            &audio,
+                            &pipeline_cfg,
+                            format,
+                            language.as_deref(),
+                            &hotwords,
+                            &cancel,
+                        )
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Ok(mut map) = cancel_map.lock() {
+                    map.remove(&job_id);
+                }
+                let loaded = runtime.has_loaded_models();
+                match res {
+                    Ok((response, metrics)) => WorkerWireResp::JobOk {
+                        job_id,
+                        active_device: runtime.active_device.clone(),
+                        models_loaded: loaded,
+                        response,
+                        metrics,
+                    },
+                    Err(EngineError::Cancelled) => WorkerWireResp::JobCancelled {
+                        job_id,
+                        models_loaded: loaded,
+                    },
+                    Err(EngineError::UnsupportedLanguage(language)) => {
+                        WorkerWireResp::JobUnsupportedLanguage {
+                            job_id,
+                            models_loaded: loaded,
+                            language,
+                        }
+                    }
+                    Err(EngineError::Internal(message)) => WorkerWireResp::JobErr {
+                        job_id,
+                        models_loaded: loaded,
+                        message,
+                    },
                 }
             }
-            Err(EngineError::Internal(message)) => WorkerWireResp::JobErr {
-                job_id: job.job_id,
-                message,
-            },
+            QueuedChildTask::VadChunk {
+                job_id,
+                pcm_path,
+                sample_count,
+                threshold,
+                cancel,
+            } => {
+                let res = match audio::read_pcm_f32_file(&pcm_path, Some(sample_count)) {
+                    Ok(samples) => {
+                        let vad_params = VadParams {
+                            threshold: threshold.unwrap_or(pipeline_cfg.vad_threshold),
+                            min_speech_ms: pipeline_cfg.vad_min_speech_ms,
+                            min_silence_ms: pipeline_cfg.vad_min_silence_ms,
+                            speech_pad_ms: pipeline_cfg.vad_speech_pad_ms,
+                            max_speech_ms: 0,
+                        };
+                        runtime.run_vad(&samples, &vad_params, &cancel)
+                    }
+                    Err(e) => Err(EngineError::Internal(format!(
+                        "failed reading VAD chunk PCM file: {e}"
+                    ))),
+                };
+                if let Ok(mut map) = cancel_map.lock() {
+                    map.remove(&job_id);
+                }
+                let loaded = runtime.has_loaded_models();
+                match res {
+                    Ok(spans) => WorkerWireResp::VadOk {
+                        job_id,
+                        models_loaded: loaded,
+                        spans,
+                    },
+                    Err(EngineError::Cancelled) => WorkerWireResp::JobCancelled {
+                        job_id,
+                        models_loaded: loaded,
+                    },
+                    Err(EngineError::UnsupportedLanguage(language)) => {
+                        WorkerWireResp::JobUnsupportedLanguage {
+                            job_id,
+                            models_loaded: loaded,
+                            language,
+                        }
+                    }
+                    Err(EngineError::Internal(message)) => WorkerWireResp::JobErr {
+                        job_id,
+                        models_loaded: loaded,
+                        message,
+                    },
+                }
+            }
+            QueuedChildTask::SpeakerEmbeddings {
+                job_id,
+                slices,
+                vad_threshold,
+                cancel,
+            } => {
+                let res =
+                    runtime.run_speaker_embeddings(&slices, vad_threshold, &pipeline_cfg, &cancel);
+                if let Ok(mut map) = cancel_map.lock() {
+                    map.remove(&job_id);
+                }
+                let loaded = runtime.has_loaded_models();
+                match res {
+                    Ok(response) => WorkerWireResp::SpeakerEmbeddingsOk {
+                        job_id,
+                        models_loaded: loaded,
+                        response,
+                    },
+                    Err(EngineError::Cancelled) => WorkerWireResp::JobCancelled {
+                        job_id,
+                        models_loaded: loaded,
+                    },
+                    Err(EngineError::UnsupportedLanguage(language)) => {
+                        WorkerWireResp::JobUnsupportedLanguage {
+                            job_id,
+                            models_loaded: loaded,
+                            language,
+                        }
+                    }
+                    Err(EngineError::Internal(message)) => WorkerWireResp::JobErr {
+                        job_id,
+                        models_loaded: loaded,
+                        message,
+                    },
+                }
+            }
         };
 
         if write_ipc_frame(&mut ipc_out, &resp, &[]).is_err() {
@@ -941,7 +1601,6 @@ fn resolve_worker_executable() -> Result<PathBuf, String> {
     {
         return Ok(exe);
     }
-    // Fallback only when GpuWorkerEngine is instantiated directly inside a `cargo test` harness:
     if let Some(parent) = exe.parent() {
         let sibling = parent.join(bin_name);
         if sibling.is_file() {
@@ -960,8 +1619,17 @@ fn resolve_worker_executable() -> Result<PathBuf, String> {
     ))
 }
 
+struct EphemeralPcmGuard(Option<PathBuf>);
+
+impl Drop for EphemeralPcmGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 enum OutboundFrame {
-    Job { req: WorkerWireReq, pcm: Vec<f32> },
     Control(WorkerWireReq),
 }
 
@@ -983,14 +1651,17 @@ struct ChildWorker {
     reply_rx: mpsc::Receiver<io::Result<WorkerWireResp>>,
     reader_handle: Option<JoinHandle<()>>,
     active_device: String,
+    models_loaded: bool,
 }
 
 impl ChildWorker {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         worker_gen: u64,
         models: &ModelsConfig,
         pipeline: &PipelineConfig,
         log_level: &str,
+        preload: bool,
         coord_tx: mpsc::Sender<WorkerCmd>,
         cancel: Option<&AtomicBool>,
         shutdown_flag: &AtomicBool,
@@ -1018,8 +1689,6 @@ impl ChildWorker {
             .take()
             .ok_or_else(|| WorkerSpawnError::Fatal("worker stdout pipe unavailable".to_owned()))?;
 
-        // Dedicated non-blocking pipe writer thread so even a paused/wedged child with a full pipe
-        // can never block the coordinator from observing client disconnect or SIGTERM.
         let (writer_tx, writer_rx) = mpsc::channel::<OutboundFrame>();
         let writer_handle = thread::Builder::new()
             .name("worker-ipc-write".to_owned())
@@ -1027,7 +1696,6 @@ impl ChildWorker {
                 let mut writer = BufWriter::new(child_stdin);
                 while let Ok(item) = writer_rx.recv() {
                     let res = match item {
-                        OutboundFrame::Job { req, pcm } => write_ipc_frame(&mut writer, &req, &pcm),
                         OutboundFrame::Control(req) => write_ipc_frame(&mut writer, &req, &[]),
                     };
                     if res.is_err() {
@@ -1058,8 +1726,6 @@ impl ChildWorker {
                         }
                     }
                 }
-                // Notify coordinator immediately if the child process exits while idle so zombies
-                // are reaped and `/healthz` `models_loaded` refreshes without waiting for a request.
                 let _ = coord_tx.send(WorkerCmd::ChildExited { worker_gen });
             })
             .map_err(|e| {
@@ -1074,12 +1740,14 @@ impl ChildWorker {
             reply_rx,
             reader_handle: Some(reader_handle),
             active_device: initial_device_guess(models.backend),
+            models_loaded: false,
         };
 
         let init_req = WorkerWireReq::Init {
             models: Box::new(models.clone()),
             pipeline: pipeline.clone(),
             log_level: log_level.to_owned(),
+            preload,
         };
         if let Some(tx) = worker.writer_tx.as_ref() {
             tx.send(OutboundFrame::Control(init_req)).map_err(|_| {
@@ -1095,8 +1763,12 @@ impl ChildWorker {
                 return Err(WorkerSpawnError::Cancelled);
             }
             match worker.reply_rx.recv_timeout(Duration::from_millis(20)) {
-                Ok(Ok(WorkerWireResp::InitOk { active_device })) => {
+                Ok(Ok(WorkerWireResp::InitOk {
+                    active_device,
+                    models_loaded,
+                })) => {
                     worker.active_device = active_device;
+                    worker.models_loaded = models_loaded;
                     return Ok(worker);
                 }
                 Ok(Ok(WorkerWireResp::InitErr { message })) => {
@@ -1130,28 +1802,20 @@ impl ChildWorker {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    fn run_job(
+    fn send_and_wait_reply(
         &mut self,
         job_id: u64,
-        job: &mut TranscribeJob,
+        req: WorkerWireReq,
+        cancel: &AtomicBool,
         shutdown_flag: &AtomicBool,
-    ) -> Result<Result<(TranscriptionResponse, PipelineMetrics), EngineError>, WorkerRunError> {
-        let req = WorkerWireReq::Job {
-            job_id,
-            format: job.format,
-            language: job.language.clone(),
-            hotwords: job.hotwords.clone(),
-            duration_sec: job.audio.duration_sec,
-            peak: job.audio.peak,
-        };
-        let pcm = std::mem::take(&mut job.audio.samples);
+    ) -> Result<WorkerWireResp, WorkerRunError> {
         {
             let tx = self
                 .writer_tx
                 .as_ref()
                 .ok_or_else(|| WorkerRunError::Fatal("worker stdin closed".to_owned()))?;
-            tx.send(OutboundFrame::Job { req, pcm }).map_err(|_| {
-                WorkerRunError::Fatal("failed to queue audio to worker process".to_owned())
+            tx.send(OutboundFrame::Control(req)).map_err(|_| {
+                WorkerRunError::Fatal("failed to queue request to worker process".to_owned())
             })?;
         }
 
@@ -1160,7 +1824,7 @@ impl ChildWorker {
             if shutdown_flag.load(Ordering::Acquire) {
                 return Err(WorkerRunError::CancelledForceKill);
             }
-            if cancel_deadline.is_none() && job.cancel.load(Ordering::Acquire) {
+            if cancel_deadline.is_none() && cancel.load(Ordering::Acquire) {
                 if let Some(tx) = self.writer_tx.as_ref() {
                     let _ = tx.send(OutboundFrame::Control(WorkerWireReq::Cancel { job_id }));
                 }
@@ -1173,29 +1837,20 @@ impl ChildWorker {
             }
 
             match self.reply_rx.recv_timeout(Duration::from_millis(15)) {
-                Ok(Ok(resp)) => match resp {
-                    WorkerWireResp::JobOk {
-                        job_id: id,
-                        response,
-                        metrics,
-                    } if id == job_id => return Ok(Ok((response, metrics))),
-                    WorkerWireResp::JobCancelled { job_id: id } if id == job_id => {
-                        return Ok(Err(EngineError::Cancelled));
+                Ok(Ok(resp)) => {
+                    let matches_id = match &resp {
+                        WorkerWireResp::JobOk { job_id: id, .. }
+                        | WorkerWireResp::VadOk { job_id: id, .. }
+                        | WorkerWireResp::SpeakerEmbeddingsOk { job_id: id, .. }
+                        | WorkerWireResp::JobCancelled { job_id: id, .. }
+                        | WorkerWireResp::JobUnsupportedLanguage { job_id: id, .. }
+                        | WorkerWireResp::JobErr { job_id: id, .. } => *id == job_id,
+                        WorkerWireResp::InitOk { .. } | WorkerWireResp::InitErr { .. } => false,
+                    };
+                    if matches_id {
+                        return Ok(resp);
                     }
-                    WorkerWireResp::JobUnsupportedLanguage {
-                        job_id: id,
-                        language,
-                    } if id == job_id => {
-                        return Ok(Err(EngineError::UnsupportedLanguage(language)));
-                    }
-                    WorkerWireResp::JobErr {
-                        job_id: id,
-                        message,
-                    } if id == job_id => {
-                        return Ok(Err(EngineError::Internal(message)));
-                    }
-                    _ => continue,
-                },
+                }
                 Ok(Err(io_err)) => {
                     return Err(WorkerRunError::Fatal(format!(
                         "worker IPC read failed: {io_err}"
@@ -1203,7 +1858,7 @@ impl ChildWorker {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if cancel_deadline.is_some() || job.cancel.load(Ordering::Acquire) {
+                    if cancel_deadline.is_some() || cancel.load(Ordering::Acquire) {
                         return Err(WorkerRunError::CancelledForceKill);
                     }
                     return Err(WorkerRunError::Fatal(
@@ -1211,6 +1866,164 @@ impl ChildWorker {
                     ));
                 }
             }
+        }
+    }
+
+    fn run_job(
+        &mut self,
+        job_id: u64,
+        job: &mut TranscribeJob,
+        ipc_temp_dir: &Path,
+        shutdown_flag: &AtomicBool,
+    ) -> Result<Result<(TranscriptionResponse, PipelineMetrics), EngineError>, WorkerRunError> {
+        // Pass PCM via private temp file path so parent and child NEVER hold raw Vec<f32> simultaneously.
+        let mut _ephemeral = EphemeralPcmGuard(None);
+        let (pcm_path, sample_count) = if let Some(path) = job.pcm_file.clone() {
+            (path, job.sample_count)
+        } else {
+            let pcm = std::mem::take(&mut job.audio.samples);
+            let count = pcm.len();
+            let _ = fs::create_dir_all(ipc_temp_dir);
+            let tmp_path = ipc_temp_dir.join(format!("ipc-pcm-{}.f32", Uuid::new_v4().simple()));
+            // Bind cleanup guard BEFORE writing so disk-full or I/O errors never leak temp files.
+            _ephemeral.0 = Some(tmp_path.clone());
+            if let Err(e) = audio::write_pcm_f32_file_atomic(&tmp_path, &pcm) {
+                return Err(WorkerRunError::Fatal(format!(
+                    "failed writing PCM IPC temp file: {e}"
+                )));
+            }
+            drop(pcm); // Release parent Vec<f32> BEFORE child reads it!
+            (tmp_path, count)
+        };
+
+        let req = WorkerWireReq::Job {
+            job_id,
+            format: job.format,
+            language: job.language.clone(),
+            hotwords: job.hotwords.clone(),
+            duration_sec: job.audio.duration_sec,
+            peak: job.audio.peak,
+            pcm_path: Some(pcm_path),
+            sample_count,
+        };
+
+        let resp = self.send_and_wait_reply(job_id, req, &job.cancel, shutdown_flag)?;
+        match resp {
+            WorkerWireResp::JobOk {
+                active_device,
+                models_loaded,
+                response,
+                metrics,
+                ..
+            } => {
+                if !active_device.is_empty() {
+                    self.active_device = active_device;
+                }
+                self.models_loaded = models_loaded;
+                Ok(Ok((response, metrics)))
+            }
+            WorkerWireResp::JobCancelled { models_loaded, .. } => {
+                self.models_loaded = models_loaded;
+                Ok(Err(EngineError::Cancelled))
+            }
+            WorkerWireResp::JobUnsupportedLanguage {
+                models_loaded,
+                language,
+                ..
+            } => {
+                self.models_loaded = models_loaded;
+                Ok(Err(EngineError::UnsupportedLanguage(language)))
+            }
+            WorkerWireResp::JobErr {
+                models_loaded,
+                message,
+                ..
+            } => {
+                self.models_loaded = models_loaded;
+                Ok(Err(EngineError::Internal(message)))
+            }
+            other => Err(WorkerRunError::Fatal(format!(
+                "unexpected worker reply for Transcribe job: {other:?}"
+            ))),
+        }
+    }
+
+    fn run_vad_chunk(
+        &mut self,
+        job_id: u64,
+        job: &VadChunkJob,
+        shutdown_flag: &AtomicBool,
+    ) -> Result<Result<Vec<SampleSpan>, EngineError>, WorkerRunError> {
+        let req = WorkerWireReq::VadChunk {
+            job_id,
+            pcm_path: job.pcm_file.clone(),
+            sample_count: job.sample_count,
+            threshold: job.threshold,
+        };
+        let resp = self.send_and_wait_reply(job_id, req, &job.cancel, shutdown_flag)?;
+        match resp {
+            WorkerWireResp::VadOk {
+                models_loaded,
+                spans,
+                ..
+            } => {
+                self.models_loaded = models_loaded;
+                Ok(Ok(spans))
+            }
+            WorkerWireResp::JobCancelled { models_loaded, .. } => {
+                self.models_loaded = models_loaded;
+                Ok(Err(EngineError::Cancelled))
+            }
+            WorkerWireResp::JobErr {
+                models_loaded,
+                message,
+                ..
+            } => {
+                self.models_loaded = models_loaded;
+                Ok(Err(EngineError::Internal(message)))
+            }
+            other => Err(WorkerRunError::Fatal(format!(
+                "unexpected worker reply for VadChunk job: {other:?}"
+            ))),
+        }
+    }
+
+    fn run_speaker_embeddings(
+        &mut self,
+        job_id: u64,
+        job: &SpeakerEmbeddingsJob,
+        shutdown_flag: &AtomicBool,
+    ) -> Result<Result<SpeakerEmbeddingsResponse, EngineError>, WorkerRunError> {
+        let req = WorkerWireReq::SpeakerEmbeddings {
+            job_id,
+            slices: job.slices.clone(),
+            vad_threshold: job.vad_threshold,
+        };
+        let resp = self.send_and_wait_reply(job_id, req, &job.cancel, shutdown_flag)?;
+        match resp {
+            WorkerWireResp::SpeakerEmbeddingsOk {
+                models_loaded,
+                response,
+                ..
+            } => {
+                self.models_loaded = models_loaded;
+                Ok(Ok(response))
+            }
+            WorkerWireResp::JobCancelled { models_loaded, .. } => {
+                self.models_loaded = models_loaded;
+                Ok(Err(EngineError::Cancelled))
+            }
+            WorkerWireResp::JobErr {
+                models_loaded,
+                message,
+                ..
+            } => {
+                self.models_loaded = models_loaded;
+                Ok(Err(EngineError::Internal(message)))
+            }
+            other => Err(WorkerRunError::Fatal(format!(
+                "unexpected worker reply for SpeakerEmbeddings job: {other:?}"
+            ))),
         }
     }
 
@@ -1268,16 +2081,24 @@ enum WorkerCmd {
         job: TranscribeJob,
         reply: oneshot::Sender<Result<(TranscriptionResponse, PipelineMetrics), EngineError>>,
     },
+    VadChunk {
+        job: VadChunkJob,
+        reply: oneshot::Sender<Result<Vec<SampleSpan>, EngineError>>,
+    },
+    SpeakerEmbeddings {
+        job: SpeakerEmbeddingsJob,
+        reply: oneshot::Sender<Result<SpeakerEmbeddingsResponse, EngineError>>,
+    },
     ChildExited {
         worker_gen: u64,
     },
     Shutdown,
 }
 
-/// Process-isolated GPU inference coordinator: the HTTP daemon itself never loads `libtranscribe`,
-/// Metal, CUDA, or Vulkan. Instead, a single serialized `--internal-worker` child process is
-/// spawned on demand and cleanly terminated after `idle_unload_sec` so idle RAM drops strictly back
-/// to the ~7 MB HTTP baseline.
+/// Process-isolated GPU/ONNX inference coordinator: the HTTP daemon itself never loads
+/// `libtranscribe`, `libonnxruntime`, Metal, CUDA, or Vulkan. Instead, a single serialized
+/// `--internal-worker` child process is spawned on demand and cleanly terminated after
+/// `idle_unload_sec` so idle RAM drops strictly back to the ~7 MB HTTP baseline.
 pub struct GpuWorkerEngine {
     tx: mpsc::Sender<WorkerCmd>,
     health: Arc<RwLock<HealthEngineSnapshot>>,
@@ -1296,23 +2117,50 @@ fn initial_device_guess(pref: BackendPreference) -> String {
     }
 }
 
-fn is_trivially_silent(audio: &DecodedAudio) -> bool {
-    audio.is_silent
-        || audio.samples.is_empty()
-        || !audio.duration_sec.is_finite()
-        || audio.duration_sec <= 0.0
+fn initial_voiceprint_dim(models: &ModelsConfig) -> Option<usize> {
+    if models.voiceprint_path.is_none()
+        && models.voiceprint_model_id.trim() == DEFAULT_VOICEPRINT_MODEL_ID
+        && models.voiceprint_repo.trim() == DEFAULT_VOICEPRINT_REPO
+        && models.voiceprint_file.trim() == DEFAULT_VOICEPRINT_FILE
+    {
+        Some(DEFAULT_VOICEPRINT_DIM)
+    } else {
+        None
+    }
+}
+
+fn is_trivially_silent(job: &TranscribeJob) -> bool {
+    job.audio.is_silent
+        || (job.pcm_file.is_none() && job.audio.samples.is_empty())
+        || (job.pcm_file.is_some() && job.sample_count == 0)
+        || !job.audio.duration_sec.is_finite()
+        || job.audio.duration_sec <= 0.0
 }
 
 impl GpuWorkerEngine {
     pub fn spawn(cfg: &Config) -> Result<Arc<Self>, String> {
         let idle_unload = (cfg.server.idle_unload_sec > 0)
             .then(|| Duration::from_secs(cfg.server.idle_unload_sec));
-        Self::spawn_with_idle_timeout(cfg, idle_unload)
+        Self::spawn_with_options(cfg, idle_unload, cfg.server.temp_dir.clone())
+    }
+
+    pub fn spawn_with_temp_dir(cfg: &Config, ipc_temp_dir: PathBuf) -> Result<Arc<Self>, String> {
+        let idle_unload = (cfg.server.idle_unload_sec > 0)
+            .then(|| Duration::from_secs(cfg.server.idle_unload_sec));
+        Self::spawn_with_options(cfg, idle_unload, ipc_temp_dir)
     }
 
     pub fn spawn_with_idle_timeout(
         cfg: &Config,
         idle_unload: Option<Duration>,
+    ) -> Result<Arc<Self>, String> {
+        Self::spawn_with_options(cfg, idle_unload, cfg.server.temp_dir.clone())
+    }
+
+    pub fn spawn_with_options(
+        cfg: &Config,
+        idle_unload: Option<Duration>,
+        ipc_temp_dir: PathBuf,
     ) -> Result<Arc<Self>, String> {
         let models_cfg = cfg.models.clone();
         let pipeline_cfg: PipelineConfig = cfg.pipeline.clone();
@@ -1323,6 +2171,7 @@ impl GpuWorkerEngine {
             diarizer_backend: format!("transcribe.cpp/{}", models_cfg.diar_file),
             vad_backend: format!("transcribe.cpp/{}", models_cfg.vad_file),
             models_loaded: false,
+            voiceprint_dim: initial_voiceprint_dim(&models_cfg),
         }));
 
         let (tx, rx) = mpsc::channel::<WorkerCmd>();
@@ -1341,6 +2190,7 @@ impl GpuWorkerEngine {
 
                 let ensure_worker = |slot: &mut Option<ChildWorker>,
                                      gen_counter: &mut u64,
+                                     preload: bool,
                                      cancel: Option<&AtomicBool>|
                  -> Result<(), WorkerSpawnError> {
                     if let Some(existing) = slot.as_mut()
@@ -1361,13 +2211,14 @@ impl GpuWorkerEngine {
                             &models_cfg,
                             &pipeline_cfg,
                             &log_level,
+                            preload,
                             coord_tx.clone(),
                             cancel,
                             &shutdown_worker,
                         )?;
                         if let Ok(mut snap) = health_worker.write() {
                             snap.device = spawned.active_device.clone();
-                            snap.models_loaded = true;
+                            snap.models_loaded = spawned.models_loaded;
                         }
                         *slot = Some(spawned);
                     }
@@ -1415,7 +2266,7 @@ impl GpuWorkerEngine {
 
                     match cmd {
                         WorkerCmd::Preload { reply } => {
-                            let res = ensure_worker(&mut worker, &mut next_worker_gen, None)
+                            let res = ensure_worker(&mut worker, &mut next_worker_gen, true, None)
                                 .map_err(|e| match e {
                                     WorkerSpawnError::Cancelled => {
                                         "preload cancelled by shutdown".to_owned()
@@ -1448,9 +2299,7 @@ impl GpuWorkerEngine {
                                 let _ = reply.send(Err(EngineError::Cancelled));
                                 continue;
                             }
-                            // Pure-zero / empty audio short-circuits in the HTTP parent without
-                            // spawning a worker process or loading 2.4 GB of models.
-                            if is_trivially_silent(&job.audio) {
+                            if is_trivially_silent(&job) {
                                 let duration = if job.audio.duration_sec.is_finite()
                                     && job.audio.duration_sec > 0.0
                                 {
@@ -1471,6 +2320,7 @@ impl GpuWorkerEngine {
                             match ensure_worker(
                                 &mut worker,
                                 &mut next_worker_gen,
+                                false,
                                 Some(&job.cancel),
                             ) {
                                 Ok(()) => {}
@@ -1494,8 +2344,127 @@ impl GpuWorkerEngine {
                             let job_id = next_job_id;
                             next_job_id = next_job_id.wrapping_add(1);
                             let w = worker.as_mut().expect("worker spawned");
-                            match w.run_job(job_id, &mut job, &shutdown_worker) {
+                            match w.run_job(job_id, &mut job, &ipc_temp_dir, &shutdown_worker) {
                                 Ok(res) => {
+                                    if let Ok(mut snap) = health_worker.write() {
+                                        snap.device = w.active_device.clone();
+                                        snap.models_loaded = w.models_loaded;
+                                    }
+                                    last_used = Instant::now();
+                                    let _ = reply.send(res);
+                                }
+                                Err(WorkerRunError::CancelledForceKill) => {
+                                    if let Some(mut stuck) = worker.take() {
+                                        stuck.force_kill_and_reap();
+                                    }
+                                    if let Ok(mut snap) = health_worker.write() {
+                                        snap.models_loaded = false;
+                                    }
+                                    let _ = reply.send(Err(EngineError::Cancelled));
+                                }
+                                Err(WorkerRunError::Fatal(crash_msg)) => {
+                                    tracing::error!("{crash_msg}");
+                                    if let Some(mut dead) = worker.take() {
+                                        dead.force_kill_and_reap();
+                                    }
+                                    if let Ok(mut snap) = health_worker.write() {
+                                        snap.models_loaded = false;
+                                    }
+                                    let _ = reply.send(Err(EngineError::Internal(crash_msg)));
+                                }
+                            }
+                        }
+                        WorkerCmd::VadChunk { job, reply } => {
+                            if job.cancel.load(Ordering::Acquire)
+                                || shutdown_worker.load(Ordering::Acquire)
+                            {
+                                let _ = reply.send(Err(EngineError::Cancelled));
+                                continue;
+                            }
+                            match ensure_worker(
+                                &mut worker,
+                                &mut next_worker_gen,
+                                false,
+                                Some(&job.cancel),
+                            ) {
+                                Ok(()) => {}
+                                Err(WorkerSpawnError::Cancelled) => {
+                                    let _ = reply.send(Err(EngineError::Cancelled));
+                                    continue;
+                                }
+                                Err(WorkerSpawnError::Fatal(err)) => {
+                                    let _ = reply.send(Err(EngineError::Internal(err)));
+                                    continue;
+                                }
+                            }
+                            let job_id = next_job_id;
+                            next_job_id = next_job_id.wrapping_add(1);
+                            let w = worker.as_mut().expect("worker spawned");
+                            match w.run_vad_chunk(job_id, &job, &shutdown_worker) {
+                                Ok(res) => {
+                                    if let Ok(mut snap) = health_worker.write() {
+                                        snap.models_loaded = w.models_loaded;
+                                    }
+                                    last_used = Instant::now();
+                                    let _ = reply.send(res);
+                                }
+                                Err(WorkerRunError::CancelledForceKill) => {
+                                    if let Some(mut stuck) = worker.take() {
+                                        stuck.force_kill_and_reap();
+                                    }
+                                    if let Ok(mut snap) = health_worker.write() {
+                                        snap.models_loaded = false;
+                                    }
+                                    let _ = reply.send(Err(EngineError::Cancelled));
+                                }
+                                Err(WorkerRunError::Fatal(crash_msg)) => {
+                                    tracing::error!("{crash_msg}");
+                                    if let Some(mut dead) = worker.take() {
+                                        dead.force_kill_and_reap();
+                                    }
+                                    if let Ok(mut snap) = health_worker.write() {
+                                        snap.models_loaded = false;
+                                    }
+                                    let _ = reply.send(Err(EngineError::Internal(crash_msg)));
+                                }
+                            }
+                        }
+                        WorkerCmd::SpeakerEmbeddings { job, reply } => {
+                            if job.cancel.load(Ordering::Acquire)
+                                || shutdown_worker.load(Ordering::Acquire)
+                            {
+                                let _ = reply.send(Err(EngineError::Cancelled));
+                                continue;
+                            }
+                            match ensure_worker(
+                                &mut worker,
+                                &mut next_worker_gen,
+                                false,
+                                Some(&job.cancel),
+                            ) {
+                                Ok(()) => {}
+                                Err(WorkerSpawnError::Cancelled) => {
+                                    let _ = reply.send(Err(EngineError::Cancelled));
+                                    continue;
+                                }
+                                Err(WorkerSpawnError::Fatal(err)) => {
+                                    let _ = reply.send(Err(EngineError::Internal(err)));
+                                    continue;
+                                }
+                            }
+                            let job_id = next_job_id;
+                            next_job_id = next_job_id.wrapping_add(1);
+                            let w = worker.as_mut().expect("worker spawned");
+                            match w.run_speaker_embeddings(job_id, &job, &shutdown_worker) {
+                                Ok(res) => {
+                                    if let Ok(mut snap) = health_worker.write() {
+                                        snap.models_loaded = w.models_loaded;
+                                        if let Ok(ref ok_resp) = res
+                                            && ok_resp.dim > 0
+                                        {
+                                            snap.voiceprint_dim = Some(ok_resp.dim);
+                                        }
+                                    }
                                     last_used = Instant::now();
                                     let _ = reply.send(res);
                                 }
@@ -1601,6 +2570,44 @@ impl InferenceService for GpuWorkerEngine {
         }
         rx
     }
+
+    fn run_vad_chunk(
+        &self,
+        job: VadChunkJob,
+    ) -> oneshot::Receiver<Result<Vec<SampleSpan>, EngineError>> {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(WorkerCmd::VadChunk { job, reply: tx })
+            .is_err()
+        {
+            let (err_tx, err_rx) = oneshot::channel();
+            let _ = err_tx.send(Err(EngineError::Internal(
+                "GPU inference worker thread is unavailable".to_owned(),
+            )));
+            return err_rx;
+        }
+        rx
+    }
+
+    fn extract_speaker_embeddings(
+        &self,
+        job: SpeakerEmbeddingsJob,
+    ) -> oneshot::Receiver<Result<SpeakerEmbeddingsResponse, EngineError>> {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(WorkerCmd::SpeakerEmbeddings { job, reply: tx })
+            .is_err()
+        {
+            let (err_tx, err_rx) = oneshot::channel();
+            let _ = err_tx.send(Err(EngineError::Internal(
+                "GPU inference worker thread is unavailable".to_owned(),
+            )));
+            return err_rx;
+        }
+        rx
+    }
 }
 
 #[cfg(test)]
@@ -1608,7 +2615,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ipc_frame_roundtrips_control_and_raw_pcm_and_handles_clean_eof() {
+    fn ipc_frame_roundtrips_control_and_pcm_path_and_handles_clean_eof() {
         let mut pipe_buf = Vec::new();
         let req = WorkerWireReq::Job {
             job_id: 42,
@@ -1617,9 +2624,10 @@ mod tests {
             hotwords: vec!["CoreAudio".to_owned(), "Tailscale".to_owned()],
             duration_sec: 1.5,
             peak: 0.42,
+            pcm_path: Some(PathBuf::from("/tmp/req-1/pcm.f32")),
+            sample_count: 24_000,
         };
-        let samples = vec![-0.42_f32, 0.0, 0.125, 0.42];
-        write_ipc_frame(&mut pipe_buf, &req, &samples).unwrap();
+        write_ipc_frame(&mut pipe_buf, &req, &[]).unwrap();
         write_ipc_frame(&mut pipe_buf, &WorkerWireReq::Cancel { job_id: 42 }, &[]).unwrap();
 
         let mut cursor = io::Cursor::new(pipe_buf);
@@ -1634,6 +2642,8 @@ mod tests {
                 hotwords,
                 duration_sec,
                 peak,
+                pcm_path,
+                sample_count,
             } => {
                 assert_eq!(job_id, 42);
                 assert_eq!(format, ResponseFormat::DiarizedJson);
@@ -1641,10 +2651,12 @@ mod tests {
                 assert_eq!(hotwords.len(), 2);
                 assert!((duration_sec - 1.5).abs() < 1e-9);
                 assert!((peak - 0.42).abs() < 1e-6);
+                assert_eq!(pcm_path, Some(PathBuf::from("/tmp/req-1/pcm.f32")));
+                assert_eq!(sample_count, 24_000);
             }
             other => panic!("unexpected frame 1: {other:?}"),
         }
-        assert_eq!(pcm1, samples);
+        assert!(pcm1.is_empty());
 
         let (decoded2, pcm2) = read_ipc_frame::<_, WorkerWireReq>(&mut cursor)
             .unwrap()
@@ -1654,5 +2666,65 @@ mod tests {
 
         let eof = read_ipc_frame::<_, WorkerWireReq>(&mut cursor).unwrap();
         assert!(eof.is_none());
+    }
+
+    #[test]
+    fn stitches_overlapping_and_adjacent_vad_segments_across_chunk_boundaries() {
+        let raw = vec![
+            (500, 1200),
+            (298_500, 300_000), // chunk 0 tail
+            (298_000, 305_200), // chunk 1 overlap
+            (305_500, 309_000), // gap 300ms <= 800ms -> merges
+            (315_000, 318_000), // gap 6000ms > 800ms -> distinct
+        ];
+        let stitched = stitch_vad_segments(raw, 800);
+        assert_eq!(
+            stitched,
+            vec![
+                VadSegment {
+                    start_ms: 500,
+                    end_ms: 1200,
+                },
+                VadSegment {
+                    start_ms: 298_000,
+                    end_ms: 309_000,
+                },
+                VadSegment {
+                    start_ms: 315_000,
+                    end_ms: 318_000,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn initial_voiceprint_dim_only_prefills_default_model_and_lazy_runtime_starts_unloaded() {
+        let default_cfg = Config::from_sources(
+            &crate::config::CliArgs::default(),
+            None,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap()
+        .models;
+        assert_eq!(initial_voiceprint_dim(&default_cfg), Some(256));
+
+        let mut custom_path_cfg = default_cfg.clone();
+        custom_path_cfg.voiceprint_path = Some(PathBuf::from("/tmp/custom.onnx"));
+        assert_eq!(initial_voiceprint_dim(&custom_path_cfg), None);
+
+        let mut custom_file_cfg = default_cfg.clone();
+        custom_file_cfg.voiceprint_file = "other_encoder.onnx".to_owned();
+        assert_eq!(initial_voiceprint_dim(&custom_file_cfg), None);
+
+        let mut custom_repo_cfg = default_cfg.clone();
+        custom_repo_cfg.voiceprint_repo = "Org/custom-speaker".to_owned();
+        assert_eq!(initial_voiceprint_dim(&custom_repo_cfg), None);
+
+        let mut custom_id_cfg = default_cfg.clone();
+        custom_id_cfg.voiceprint_model_id = "custom-id".to_owned();
+        assert_eq!(initial_voiceprint_dim(&custom_id_cfg), None);
+
+        let lazy_rt = TranscribeCppRuntime::new_lazy(default_cfg);
+        assert!(!lazy_rt.has_loaded_models());
     }
 }
