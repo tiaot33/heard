@@ -7,10 +7,11 @@
 # Build (NVIDIA CUDA 12 on linux/amd64):
 #   docker build --build-arg NATIVE_LANE=cuda -t heard-local-infer:cuda apps/local-infer
 
-FROM rust:1.89-bookworm AS builder
+FROM rust:1.92-bookworm AS builder
 
 ARG TARGETARCH
 ARG TRANSCRIBE_CPP_VERSION=0.6.0
+ARG ONNXRUNTIME_VERSION=1.22.0
 # NATIVE_LANE: "cpu-vulkan" (default, amd64 & arm64) or "cuda" (amd64 only)
 ARG NATIVE_LANE=cpu-vulkan
 
@@ -22,8 +23,8 @@ RUN cargo build --release --locked
 
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
-      amd64) TCPP_ARCH="x86_64" ;; \
-      arm64) TCPP_ARCH="aarch64" ;; \
+      amd64) TCPP_ARCH="x86_64"; ORT_ARCH="x64" ;; \
+      arm64) TCPP_ARCH="aarch64"; ORT_ARCH="aarch64" ;; \
       *) echo "Unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     if [ "${NATIVE_LANE}" = "cuda" ] && [ "${TCPP_ARCH}" != "x86_64" ]; then \
@@ -31,13 +32,19 @@ RUN set -eux; \
     fi; \
     TARBALL="transcribe-native-${TRANSCRIBE_CPP_VERSION}-linux-${TCPP_ARCH}-${NATIVE_LANE}.tar.gz"; \
     URL="https://github.com/handy-computer/transcribe.cpp/releases/download/v${TRANSCRIBE_CPP_VERSION}/${TARBALL}"; \
-    mkdir -p /out/native; \
+    mkdir -p /out/native /tmp/ort; \
     curl -fsSL "${URL}" | tar -xz -C /out/native; \
     if [ ! -f /out/native/libtranscribe.so ]; then \
       SUBDIR="$(find /out/native -maxdepth 2 -name libtranscribe.so -exec dirname {} \; | head -n 1)"; \
       cp -a "${SUBDIR}/." /out/native/; \
     fi; \
-    test -f /out/native/libtranscribe.so
+    test -f /out/native/libtranscribe.so; \
+    ORT_TARBALL="onnxruntime-linux-${ORT_ARCH}-${ONNXRUNTIME_VERSION}.tgz"; \
+    ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ONNXRUNTIME_VERSION}/${ORT_TARBALL}"; \
+    curl -fsSL "${ORT_URL}" | tar -xz -C /tmp/ort; \
+    cp -a /tmp/ort/onnxruntime-*/lib/libonnxruntime.so* /out/native/; \
+    rm -rf /tmp/ort; \
+    test -f /out/native/libonnxruntime.so
 
 FROM debian:bookworm-slim
 

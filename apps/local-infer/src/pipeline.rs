@@ -30,7 +30,7 @@ impl ResponseFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SampleSpan {
     pub start_sample: usize,
     pub end_sample: usize,
@@ -693,9 +693,11 @@ fn align_and_retranscribe_turns(
 
         // >= 2 distinct speaker turns overlap this ASR segment!
         // Partition [seg.start, seg.end] along turn midpoints and re-transcribe directly WITHOUT VAD re-gating.
-        // All-or-nothing commit: if any qualifying turn slice fails or decodes empty, fall back the
-        // entire segment to the intact initial ASR transcript under the dominant speaker so we never
-        // silently drop an utterance while returning HTTP 200.
+        // Skip individual micro-short turns (<= 300ms, e.g. a 0.15s breath/pause detected by Nemotron)
+        // that decode to empty text so they never collapse an entire 28s multi-speaker chunk onto
+        // `dominant_speaker`. For longer turns (> 300ms) that decode empty or any ASR error, fall
+        // back to the intact initial segment so real speech is never silently dropped.
+        const MAX_EMPTY_MICRO_TURN_SAMPLES: usize = 4_800; // 300 ms @ 16 kHz
         let mut sub_segments = Vec::with_capacity(clipped.len());
         let mut retranscribe_incomplete = false;
         for i in 0..clipped.len() {
@@ -713,7 +715,8 @@ fn align_and_retranscribe_turns(
 
             let s0 = ((slice_start * SAMPLE_RATE_F64).round() as usize).min(pcm.len());
             let s1 = ((slice_end * SAMPLE_RATE_F64).round() as usize).min(pcm.len());
-            if s1.saturating_sub(s0) < min_slice_samples {
+            let slice_samples = s1.saturating_sub(s0);
+            if slice_samples < min_slice_samples {
                 continue;
             }
             let exact_start = s0 as f64 / SAMPLE_RATE_F64;
@@ -725,6 +728,13 @@ fn align_and_retranscribe_turns(
                 Ok(sub_out) => {
                     let trimmed = sub_out.text.trim().to_owned();
                     if trimmed.is_empty() {
+                        if slice_samples <= MAX_EMPTY_MICRO_TURN_SAMPLES {
+                            tracing::debug!(
+                                "skipping empty micro-short turn slice on [{exact_start:.2}s..{exact_end:.2}s] (speaker={})",
+                                clipped[i].speaker_id
+                            );
+                            continue;
+                        }
                         tracing::warn!(
                             "turn-slice re-transcription produced empty text on [{exact_start:.2}s..{exact_end:.2}s]; falling back to intact initial segment"
                         );
@@ -1184,8 +1194,72 @@ mod tests {
             assert_eq!(resp.text, "alpha beta gamma");
         }
 
-        // 2) If middle turn B decodes empty (or errors), fall back intact segment rather than losing "beta"!
-        let mut rt_partial_empty = FakeRuntime {
+        // 2) An empty short turn (e.g. 0.15s breath/pause inside a 28s multi-speaker chunk)
+        //    is skipped instead of collapsing the entire chunk onto `dominant_speaker`!
+        let audio_28s = tagged_audio(28);
+        let mut rt_empty_short_turn = FakeRuntime {
+            vad_calls: 0,
+            asr_calls: Vec::new(),
+            diar_calls: 0,
+            vad_spans: vec![SampleSpan {
+                start_sample: 0,
+                end_sample: 28 * 16_000,
+            }],
+            diar_result: Ok(vec![
+                RawSpeakerTurn {
+                    start_ms: 0,
+                    end_ms: 12_000,
+                    speaker_id: 1,
+                    confidence: 0.92,
+                },
+                RawSpeakerTurn {
+                    start_ms: 12_000,
+                    end_ms: 12_150, // 0.15s short breath/pause
+                    speaker_id: 2,
+                    confidence: 0.65,
+                },
+                RawSpeakerTurn {
+                    start_ms: 12_150,
+                    end_ms: 28_000,
+                    speaker_id: 3,
+                    confidence: 0.93,
+                },
+            ]),
+            asr_fn: Box::new(|start_sample, len| {
+                let text = if start_sample == 0 && len == 28 * 16_000 {
+                    "first speaker talk second speaker reply"
+                } else if start_sample == 0 {
+                    "first speaker talk"
+                } else if start_sample < 12_150 * 16 {
+                    "" // 0.15s turn decodes empty
+                } else {
+                    "second speaker reply"
+                };
+                AsrChunkOutput {
+                    text: text.into(),
+                    confidence: Some(0.9),
+                }
+            }),
+        };
+        let (multi_resp, _) = run_transcription_pipeline(
+            &mut rt_empty_short_turn,
+            &audio_28s,
+            &cfg,
+            ResponseFormat::DiarizedJson,
+            Some("en"),
+            &[],
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(multi_resp.segments.len(), 2);
+        assert_eq!(multi_resp.segments[0].speaker.as_deref(), Some("spk_0"));
+        assert_eq!(multi_resp.segments[0].text, "first speaker talk");
+        assert_eq!(multi_resp.segments[1].speaker.as_deref(), Some("spk_1"));
+        assert_eq!(multi_resp.segments[1].text, "second speaker reply");
+
+        // 3) For a longer turn (> 300ms, e.g. 0.5s middle turn B) that decodes empty, fall back
+        //    to the intact initial segment so real speech ("beta") is NEVER silently dropped!
+        let mut rt_long_empty = FakeRuntime {
             vad_calls: 0,
             asr_calls: Vec::new(),
             diar_calls: 0,
@@ -1202,7 +1276,7 @@ mod tests {
                 },
                 RawSpeakerTurn {
                     start_ms: 1000,
-                    end_ms: 1500,
+                    end_ms: 1500, // 0.5s > 300ms
                     speaker_id: 2,
                     confidence: 0.9,
                 },
@@ -1219,7 +1293,7 @@ mod tests {
                 } else if start_sample == 0 {
                     "alpha"
                 } else if start_sample < 1500 * 16 {
-                    "" // simulated lost utterance on tight slice
+                    "" // simulated lost speech on 0.5s slice
                 } else {
                     "gamma"
                 };
@@ -1230,7 +1304,7 @@ mod tests {
             }),
         };
         let (fallback_resp, _) = run_transcription_pipeline(
-            &mut rt_partial_empty,
+            &mut rt_long_empty,
             &audio,
             &cfg,
             ResponseFormat::DiarizedJson,

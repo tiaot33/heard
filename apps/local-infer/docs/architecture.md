@@ -44,10 +44,11 @@ flowchart LR
 ### 职责边界
 
 - **负责**：
-  1. **前置语音活动检测（VAD）与有界切块**：使用 `silero-vad-v6.2-F32.gguf` 压制静音和环境底噪幻觉，并将连续语音打包为有界分块。
-  2. **双语热词转写**：使用 `Qwen3-ASR-1.7B-Q8_0.gguf` 输出带标点与大小写的中文/中英混说逐字稿，并将客户端透传的热词清洗后注入模型词表。
-  3. **场内说话人分离与轮次对齐**：仅在 `response_format=diarized_json` 时运行 `Nemotron-3-Diarization-BF16.gguf`（最多 8 人），输出按首次出场顺序编号的匿名角色 `spk_0 / spk_1 / ...`。
-  4. **资源治理与零留存**：按需懒加载、空闲彻底释放 GPU/内存、有界并发排队、客户端断连即时中止，以及请求级临时文件无条件删除。
+  1. **前置语音活动检测（VAD）与有界切块**：使用 `silero-vad-v6.2-F32.gguf` 压制静音和环境底噪幻觉，对外开放常驻内存受控（5 分钟窗 + 2 秒重叠，支持 8–24 小时 `.ogg`）的 `POST /v1/audio/vad`，并将转写语音打包为有界分块。
+  2. **双语热词转写**：使用 `Qwen3-ASR-1.7B-Q8_0.gguf` 输出带标点与大小写的中文/中英混说逐字稿，并将客户端透传的热词清洗后注入模型词表（支持多行/引号/转义保留 `,`/`;`，上限 256 词 / 4096 字符）。
+  3. **场内说话人分离与轮次对齐**：仅在 `response_format=diarized_json` 时运行 `Nemotron 3 Diarization BF16`（最多 8 人），对跨说话人分段按 10ms 轮次中点直切重转写（跳过极短空切片不坍缩整段），输出按首次出场顺序编号的匿名角色 `spk_0 / spk_1 / ...`。
+  4. **无状态声纹向量提取**：通过 `POST /v1/audio/speaker-embeddings` 使用 Rust 原生 `ort`（`load-dynamic`）加载纯 Apache-2.0 `WeSpeaker` ONNX 模型（自动适配 3D Kaldi 80 维 Fbank / 2D 原始波形），复用原生 Silero VAD 提纯与子窗离群过滤输出 L2 归一化向量（不维护声纹底库）。
+  5. **资源治理、优雅停机与零留存**：按需分模块懒加载（VAD/声纹不拉起 2.4 GB ASR 权重）、父子进程私有 PCM 临时文件传递消除 2× 内存峰值、空闲彻底退出子进程归还 GPU/RAM、优雅停机统一返回可重试 `503 + Retry-After`（绝不返回 `499`）、启动清扫孤立 `.part.*` 文件及请求级临时目录无条件删除。
 - **明确不负责**：
   - 不主动连接 `apps/server`，不拉取任务队列；
   - 不读写 `apps/server` 的 SQLite 数据库，不落盘保存任何用户音频或逐字稿；
@@ -82,9 +83,9 @@ flowchart TD
     Main --> Coord
     Srv --> Tmp
     Srv --> AudioMod
-    AudioMod -->|"16kHz mono f32 PCM + 元数据"| Coord
-    Coord -->|"stdin 匿名管道 (HLIF 二进制帧: Init / Job+PCM / Cancel / Shutdown)"| WorkerLoop
-    WorkerLoop -->|"stdout 匿名管道 (HLIF 二进制帧: InitOk / JobOk / JobCancelled / Err)"| Coord
+    AudioMod -->|"私有 0600 PCM 临时文件路径 + 元数据"| Coord
+    Coord -->|"stdin 匿名管道 (HLIF 控制帧: Init / Job+pcm_path / VadChunk / SpeakerEmbeddings / Cancel / Shutdown)"| WorkerLoop
+    WorkerLoop -->|"stdout 匿名管道 (HLIF 控制帧: InitOk / JobOk / VadOk / SpeakerEmbeddingsOk / JobCancelled / Err)"| Coord
     WorkerLoop --> PipeMod
     PipeMod --> Rt
     Rt --> Dl
@@ -92,29 +93,30 @@ flowchart TD
 
 ### 进程间通信与隔离关键设计
 
-1. **零污染二进制 IPC 协议（`HLIF` 帧）**：
-   - 父子进程间通过标准匿名管道（`stdin` / `stdout`）交换自定义帧：`4 字节魔数 "HLIF"` + `u32 JSON 控制帧长度`（上限 32 MiB）+ `u32 PCM 样本数`（上限 6 小时 `345,600,000` 样本）+ `JSON 元数据` + `原始 f32 PCM 字节流`（同架构同二进制零额外编码开销）。
+1. **零污染二进制 IPC 协议（`HLIF` 帧）与私有临时文件 PCM 交接**：
+   - 父子进程间通过标准匿名管道（`stdin` / `stdout`）交换控制帧（`4 字节魔数 "HLIF"` + `u32 JSON 长度` + `u32 附带样本数` + `JSON 元数据`）。大段 16 kHz f32 PCM 通过 `inst-<uuid>/req-<uuid>/` 下的私有 `0600` 临时文件交接，父进程仅持 ~64 KiB 流式缓冲，子进程按需一次读入，彻底消除父进程 + 管道 + 子进程的 2× 内存峰值。
    - 在 Unix 平台上，子进程启动后立即用 `dup(STDOUT_FILENO)` 保存 IPC 管道句柄，再将 `fd 1` 重定向到 `STDERR_FILENO`（`dup2`），防止底层 C++ 推理库或 GPU 驱动偶发 `printf` 输出污染二进制帧流。
 2. **专用非阻塞写线程与异常收尸**：
    - 父进程为子进程 `stdin` 配备独立写线程（`worker-ipc-write`），即使子进程卡死导致管道缓冲区写满，协调线程仍可即时响应客户端断连或 `SIGTERM` 并强杀子进程。
    - 独立读线程（`worker-ipc-out`）在子进程异常退出时主动向协调线程发送 `ChildExited`，确保空闲期也能立即回收僵尸进程并将 `/healthz` 的 `models_loaded` 重置为 `false`。
 3. **无锁阻塞的 `/healthz` 快照**：
-   - `GpuWorkerEngine` 用独立的 `RwLock<HealthEngineSnapshot>` 缓存设备类型、模型文件名与 `models_loaded` 状态；`/healthz` 只读该快照和 `FifoLimiter` 计数，永远不等待 GPU 推理锁。
-4. **启动顺序保护**：
-   - `main.rs` 严格按「校验配置 → **先绑定 TCP 监听端口** → 启动引擎 → 初始化临时目录」的顺序执行。若同一端口已有实例运行，重复启动会在触碰临时目录或加载模型前立即退出，避免干扰在跑实例。
+   - `GpuWorkerEngine` 用独立的 `RwLock<HealthEngineSnapshot>` 缓存设备类型、模型文件名、`voiceprint_dim` 与真实加载态 `models_loaded`（空懒加载子进程不虚报 `true`）；`/healthz` 只读该快照和 `FifoLimiter` 计数，永远不等待 GPU 推理锁。
+4. **启动顺序保护与锁感知清扫**：
+   - `main.rs` 严格按「校验配置 → **先绑定 TCP 监听端口** → 锁感知清扫 `cache_dir` 孤立 `.part.<32-hex>` → 初始化 `InstanceTempRoot` → 启动引擎」的顺序执行。若同一端口已有实例运行，重复启动会在触碰临时目录或加载模型前立即退出，避免干扰在跑实例。
 
 ### 代码模块与职责接缝
 
 | 模块 | 核心职责 | 公开抽象/接缝 |
 |---|---|---|
 | `src/config.rs` | 合并 CLI > `LOCAL_INFER_*` > YAML > 默认值；`deny_unknown_fields` 与数值有限性校验，错误统一返回退出码 `2` | `Config::load` / `Config::from_sources` |
-| `src/server.rs` | HTTP/1.1 服务、Bearer SHA-256 常量时间鉴权、`FifoLimiter` 准入与排队、流式落盘、非阻塞 TCP `peek` 断连探针、`InstanceTempRoot` / `RequestTempDir` | `build_router` / `serve_with_shutdown` / `FifoLimiter` |
-| `src/audio.rs` | 7 种音频扩展名与 MIME 双校验（含 `.webm` / `audio/webm`）；16 kHz PCM16（单/双声道及 `WAVE_FORMAT_EXTENSIBLE`）纯 Rust 直读；可取消异步 `ffmpeg` 回退；6 小时样本上限与 `peak < 1e-6` 静音标记 | `validate_media_type` / `decode_audio_16k_mono_async` |
-| `src/hotwords.rs` | 多语种分隔符切分、剥离控制字符与 `<\|...\|>` 特殊标记、ASCII 忽略大小写 / CJK 精确去重、`<= 50` 词且 `<= 800` 字符截断 | `parse_hotwords` |
-| `src/engine.rs` | `InferenceService` 实现（`GpuWorkerEngine`）、同二进制 `--internal-worker` 生命周期管理、`HLIF` IPC 与 `TranscribeCppRuntime`（`BackendRuntime` 实现） | `InferenceService` / `GpuWorkerEngine` / `run_internal_worker_stdio` |
-| `src/pipeline.rs` | 静音短路、VAD 有界分块打包、重叠文本去重、Nemotron 10ms 帧网格归属、跨说话人直切重转写与最终 JSON 规范化 | `BackendRuntime` / `run_transcription_pipeline` |
+| `src/server.rs` | HTTP/1.1 服务、Bearer SHA-256 常量时间鉴权、`FifoLimiter` 准入与排队、可中断流式落盘、非阻塞 TCP `peek` 断连探针、`503` 优雅停机、`/v1/audio/{transcriptions,vad,speaker-embeddings}` | `build_router` / `serve_with_shutdown` / `FifoLimiter` |
+| `src/audio.rs` | 7 种音频扩展名与 MIME 双校验（含 `.webm` / `audio/webm`）；16 kHz PCM16 纯 Rust 直读与流式落盘；可取消异步 `ffmpeg` 回退；5 分钟分块 VAD 流式解码（绕过 6 小时上限）；声纹切片 120s 上限与 `peak < 1e-6` 静音标记 | `validate_media_type` / `decode_audio_16k_mono_to_file_bounded_async` / `stream_audio_16k_chunks_async` |
+| `src/hotwords.rs` | 多行/引号/转义感知热词切分、剥离控制字符与 `<\|...\|>` 特殊标记、ASCII 忽略大小写 / CJK 精确去重、`<= 256` 词且 `<= 4096` 字符截断 | `parse_hotwords` |
+| `src/engine.rs` | `InferenceService` 实现（`GpuWorkerEngine`）、同二进制 `--internal-worker` 生命周期管理、私有 PCM 文件 IPC 与按需分模块懒加载 `TranscribeCppRuntime` | `InferenceService` / `GpuWorkerEngine` / `run_internal_worker_stdio` |
+| `src/voiceprint.rs` | Kaldi 80 维 Fbank、`ort`（`load-dynamic`）Apache-2.0 `WeSpeaker` 推理（2D/3D 自动前端）、Silero VAD 提纯、子窗离群过滤、L2 归一化与质量分 | `OnnxSpeakerEmbedder` / `compute_fbank_80` / `process_slice_waveform` |
+| `src/pipeline.rs` | 静音短路、VAD 有界分块打包、重叠文本去重、Nemotron 10ms 帧网格归属、跨说话人直切重转写（跳过 `<= 300ms` 空微片段）与最终 JSON 规范化 | `BackendRuntime` / `run_transcription_pipeline` |
 | `src/ffi.rs` | `libloading` 运行期加载 `libtranscribe`、`contract.json` 校验、12 个 C 结构体 size/align 校验与 `transcribe_init_backends` | `TranscribeLib::load_from_path` |
-| `src/download.rs` | 复用本地 HuggingFace 缓存（`HF_HUB_CACHE` / `HF_HOME` / `~/.cache/huggingface/hub`）、纯 HTTP 直链下载 GGUF 与原生库压缩包、临时文件原子重命名与 GGUF 魔数检验 | `resolve_all_assets` / `ensure_model_gguf` |
+| `src/download.rs` | 锁感知 `.part.<32-hex>` 启动清扫、本地 HF 缓存探测、GGUF/ONNX/ONNX Runtime 原子下载与默认 WeSpeaker 固定 SHA-256 校验 | `sweep_orphan_part_files` / `resolve_vad_assets` / `ensure_voiceprint_onnx` / `ensure_onnxruntime_library` |
 
 ---
 
@@ -126,13 +128,13 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    In["已落盘上传音频 + 请求参数\n(response_format / language / prompt)"] --> Decode["1. 音频解码与标准化 (audio.rs)\n16kHz PCM16 WAV 纯 Rust 直读\n其他格式经可取消 ffmpeg 转 16kHz mono f32\n(解码完成立即删磁盘临时目录; >6h 返 413)"]
+    In["已落盘上传音频 + 请求参数\n(response_format / language / prompt)"] --> Decode["1. 流式音频解码落盘 (audio.rs)\n16kHz PCM16 WAV 纯 Rust 直写 / 其他经可取消 ffmpeg\n直接写入私有 0600 pcm.f32 并立即删上传原件\n(父进程仅占 ~64 KiB; /transcriptions >6h 返 413,\n/vad 支持 8–24h 分块流式, /speaker-embeddings 单片 <=120s 返 422)"]
     Decode --> Gate{"2. 静音门控\n(peak < 1e-6 或含非有限值?)"}
     Gate -->|"是（纯零/异常静音）"| Empty["在父进程直接短路返回\nsegments: [] (不拉起推理子进程)"]
-    Gate -->|"否（有效音频）"| Worker["3. 按需拉起/复用 --internal-worker\n加载 3 套 GGUF (mmap, ~0.25~0.36s)"]
+    Gate -->|"否（有效音频）"| Worker["3. 按需拉起/复用 --internal-worker\n按能力懒加载 GGUF (mmap, ~0.25~0.36s)"]
     Worker --> VAD["4. Silero VAD v6.2 + 有界分块打包\n• VAD 语音检测 (上限 max_chunk_sec=28s)\n• 合并间隔 <= 3.0s 的相邻语音段\n• 超长连续独白按 28s 窗 + 1.5s 重叠切分"]
     VAD -->|"0 个语音块"| Empty2["直接返回 segments: []"]
-    VAD -->|"N 个语音块"| ASR1["5. 初遍 Qwen3-ASR 1.7B 转写\n• 注入 <=50 热词 (INVALID_ARG 自动无热词重试)\n• 滑窗重叠区执行词边界后缀-前缀去重"]
+    VAD -->|"N 个语音块"| ASR1["5. 初遍 Qwen3-ASR 1.7B 转写\n• 注入 <=256 热词 / <=4096 字符 (INVALID_ARG 自动无热词重试)\n• 滑窗重叠区执行词边界后缀-前缀去重"]
     ASR1 --> Mode{"6. 按 response_format 分流"}
 
     Mode -->|"verbose_json (默认)\n如电脑双轨左轨 [我]"| Final["8. 输出净化与规范化\n• 合并 <=0.8s 同说话人短停顿 (上限 30s)\n• ASCII 感知中英空格拼接\n• 钳位时间戳 (ms 精度) 与有限置信度\n• diarized_json 按首次出场编为 spk_0/spk_1"]
@@ -140,7 +142,7 @@ flowchart TD
     Mode -->|"diarized_json\n如录音豆单轨 / 双轨右轨"| Diar["7A. Nemotron 3 场内说话人分离 (最多 8 人)\n• 投射到 10ms 帧网格解决重叠说话\n• 重叠处优先保留较短轮次 (保护短插话)\n• 异常或 0 轮次时降级为 spk_0 保留初稿"]
     Diar --> Split{"7B. 检查每条初遍分段内\n有效说话人轮次数 (重叠 >= 0.10s)"}
     Split -->|"仅 1 位说话人"| Direct["直接赋予该说话人\n无需重转写"]
-    Split -->|"含 >= 2 位说话人"| ReASR["7C. 轮次中点直切 PCM 重转写\n• 按相邻轮次中点切 16kHz PCM (跳过 <0.08s)\n• 直接调用 Qwen3-ASR (严禁二次过 Silero VAD)\n• 全有或全无提交: 任一子片为空/失败\n  则整段回退为初稿 + 主导说话人"]
+    Split -->|"含 >= 2 位说话人"| ReASR["7C. 轮次中点直切 PCM 重转写\n• 按相邻轮次中点切 16kHz PCM (跳过 <0.08s)\n• 直接调用 Qwen3-ASR (严禁二次过 Silero VAD)\n• 跳过 <=300ms 空微片段防 28s 多人坍缩\n• >300ms 空片或报错则整段回退为初稿 + 主导说话人"]
     Direct --> Final
     ReASR --> Final
 ```
@@ -151,9 +153,9 @@ flowchart TD
    - `peak < 1e-6` 或含 `NaN/Inf` 的异常音频在父进程 `GpuWorkerEngine` 阶段直接返回空结果，不会触发 `--internal-worker` 拉起或模型下载/加载。而有低电平环境底噪（如 `-54 dBFS` 60 Hz 交流声）的音频会交由 Silero VAD 过滤，同样输出 `segments: []`（零幻觉）。
 2. **滑窗去重防误删否定词**：
    - 当超长连续独白触发 `1.5s` 滑窗重叠时，`dedupe_overlap_text` 按 ASCII 整词与 CJK 单字切分匹配单元，只在完整边界去重（不会把 `test` 和 `testing` 切碎）。仅当硬切窗把首个 ASCII 词截成后缀残片（如 `... MLX Whisper` + `X Whisper ...`）且后续至少匹配 2 个单元时才跳过该残片，避免误删“同意 / 不同意”“do it / never do it”这类前缀否定词。
-3. **跨说话人重转写严禁二次 VAD 与“全有或全无”提交**：
+3. **跨说话人重转写严禁二次 VAD 与微片段保护**：
    - Nemotron 已经确认有人的轮次切片常见 `0.4s ~ 0.9s`（如“同意。”“好的。”），直接送入 `run_asr` 绝不重跑 Silero VAD，防止因缺乏前后文静音窗口而吞掉短插话。
-   - 若某条跨说话人分段切出的任意一个有效子片重转写为空或报错，流水线立即放弃该分段的拆分结果，整段回退到初遍完整转写并标为主导说话人，确保返回 `200 OK` 时绝不静默丢字。
+   - 若极短微片段（`<= 300ms`，如 `0.15s` 喘息/停顿）重转写为空，仅跳过该微片段而不坍缩整段 28s 多人对话；若较长轮次（`> 300ms`）解码为空、全部子片均为空或触发 ASR 报错，则整段回退到初遍完整转写并标为主导说话人，确保返回 `200 OK` 时绝不静默丢字。
 4. **热词与异常输出降级**：
    - 若 Qwen3-ASR 因生僻热词返回 `INVALID_ARG`，运行时自动去掉热词对该分块重试一次；若命中截断或复读保护码（`OUTPUT_TRUNCATED` / `OUTPUT_REPETITION`），记录告警并保留已产出的部分文本，不让整场长录音失败。
 
@@ -161,9 +163,9 @@ flowchart TD
 
 ## 4. 并发控制、排队与取消机制
 
-底层 `transcribe.cpp` `v0.6.0` 的同一模型/后端实例不支持多线程并发计算。服务通过两层协同实现「**吸收电脑双轨并发、拒绝超载堆积、断连立即止损、临时文件零残留**」。
+底层 `transcribe.cpp` `v0.6.0` 的同一模型/后端实例不支持多线程并发计算。服务通过两层协同实现「**吸收电脑双轨并发、拒绝超载堆积、断连立即止损、优雅停机返回可重试 `503`、临时文件零残留**」。
 
-### 图 4：并发准入、FIFO 排队与全链路断连取消时序图
+### 图 4：并发准入、FIFO 排队与全链路断连/停机取消时序图
 
 ```mermaid
 sequenceDiagram
@@ -174,33 +176,35 @@ sequenceDiagram
     participant E as GpuWorkerEngine (父协调线程)
     participant W as --internal-worker (子进程)
 
-    C->>H: POST /v1/audio/transcriptions
-    H->>H: 1. 鉴权 (401) -> Content-Length (413) -> multipart (415)
+    C->>H: POST /v1/audio/transcriptions (或 /vad, /speaker-embeddings)
+    H->>H: 1. 鉴权 (401) -> 停机检查 (503) -> Content-Length (413) -> multipart (415)
     H->>L: 2. try_admit() 前置总准入 (上限 1 + max_queue_size)
     alt 已达总容量上限 (例如第 3 路并发)
         L-->>H: QueueFull
         H-->>C: 503 Service Unavailable + Retry-After: 5 (不建临时目录/不收流)
     else 准入通过 (持 AdmissionPermit)
-        H->>H: 3. 建 req-uuid 临时目录并流式落盘 (受 upload_timeout_sec / max_upload_bytes 限制)
+        H->>H: 3. 建 req-uuid 临时目录并可中断流式落盘 (停机即时返 503 + Retry-After)
         H->>L: 4. acquire_active() 获取执行槽位或进入 FIFO 队列
-        Note over H,L: 排队期间音频仅在磁盘，不解码不占大内存；每 15ms 非阻塞 TCP peek 探测断连
-        alt 排队途中或刚晋升瞬间客户端断连
-            L-->>H: ClientDisconnected (立即退队或归还晋升槽，绝不派发推理)
-            H-->>C: 499 Client Closed Request (Drop 自动删 req-uuid)
+        Note over H,L: 排队期间音频仅在磁盘，不解码不占大内存；每 15ms 监测 shutdown_flag 与 TCP peek
+        alt 排队途中或晋升瞬间触发停机 / 客户端断连
+            L-->>H: ServerShutdown -> 503 + Retry-After: 5 / ClientDisconnected -> 499
+            H-->>C: 503 (停机) 或 499 (客户端断连)，Drop 自动删 req-uuid
         else 获得 ActivePermit
-            H->>D: 5. 异步解码为 16kHz f32 PCM (解码完毕立即删除磁盘 req-uuid)
-            Note over H,D: 若解码途中客户端断连，立即 kill & reap ffmpeg 后再释放 ActivePermit
-            H->>E: 6. 提交 TranscribeJob (将 ActivePermit 移交至 Job)
-            E->>W: 7. 通过 HLIF 管道派发 Job + PCM
-            alt 推理途中客户端断连或收到 SIGTERM
+            H->>D: 5. 流式解码写入私有 pcm.f32 (立即删上传原件; 断连/停机即时 kill & reap ffmpeg)
+            H->>E: 6. 提交 Job (移交 ActivePermit 与 RequestTempDir 守卫)
+            E->>W: 7. 通过 HLIF 管道发送控制帧 + pcm_path
+            alt 推理途中收到 SIGTERM 优雅停机
+                H->>E: 置位 shutdown_flag + cancel
+                E->>W: 发送 Cancel / 强杀回收子进程
+                E-->>H: 释放 ActivePermit 并清理 req-uuid
+                H-->>C: 503 Service Unavailable + Retry-After: 5 + Connection: close
+            else 推理途中客户端主动断连
                 H->>E: 置位 cancel AtomicBool
-                E->>W: 发送 Cancel 帧 (触发 transcribe_*_set_abort_callback)
-                Note over E,W: 等待最多 800ms 宽限期；若未退出则 force_kill_and_reap 子进程
-                W-->>E: JobCancelled 或进程退出
-                E-->>H: 释放 ActivePermit (保证底层 unwind 完成才放行下一任务)
+                E->>W: 发送 Cancel 帧 (800ms 宽限期后 force_kill_and_reap)
+                E-->>H: 释放 ActivePermit 并清理 req-uuid
                 H-->>C: 499 Client Closed Request
             else 推理完成
-                W-->>E: JobOk (TranscriptionResponse + PipelineMetrics)
+                W-->>E: JobOk (响应 + 真实 models_loaded 状态)
                 E-->>H: 返回结果并释放 ActivePermit
                 H-->>C: 200 OK JSON
             end
@@ -273,6 +277,6 @@ sequenceDiagram
 ### 已知限制与未实测项
 
 - **单子进程 GPU 串行**：底层推理始终在唯一 `--internal-worker` 子进程内单槽串行执行，避免多任务重叠争抢 GPU 命令缓冲。
-- **场内人数与音频时长上限**：Nemotron 3 Diarization 最多支持 8 位场内说话人；单次请求上传上限默认 512 MiB，且解码后 16 kHz PCM 硬上限为 **6 小时**（超限返回 `413`）。
+- **场内人数与音频时长上限**：Nemotron 3 Diarization 最多支持 8 位场内说话人；单次请求上传上限默认 512 MiB。解码时长上限按接口区分：`/v1/audio/transcriptions` 的解码后 16 kHz PCM 硬上限为 **6 小时**（超限返回 `413`）；`/v1/audio/vad` 走有界分块流式解码，支持 **8–24 小时**超长录音常驻内存处理；`/v1/audio/speaker-embeddings` 每片解码硬上限为 **120 秒**（超限返回 `422`）。
 - **输出格式收敛**：`response_format` 仅支持 `verbose_json` 与 `diarized_json`，不支持 Whisper 生态的 `text` / `json` / `srt` / `vtt`。
 - **尚未完成真机吞吐基准的平台**：Linux NVIDIA CUDA 12、Linux Vulkan/CPU 与 Windows CUDA/Vulkan 节点已完成代码适配与容器/动态库加载实现，但**尚未在这些平台上跑完与 M1 Max 同规格的长录音实机基准**。

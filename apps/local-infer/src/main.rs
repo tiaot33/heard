@@ -4,7 +4,7 @@ use tracing_subscriber::EnvFilter;
 
 use heard_local_infer::config::{CliArgs, Config, EXIT_CODE_CONFIG_ERROR};
 use heard_local_infer::engine::GpuWorkerEngine;
-use heard_local_infer::server::{AppState, serve_with_shutdown};
+use heard_local_infer::server::{AppState, InstanceTempRoot, serve_with_shutdown};
 
 fn main() {
     heard_local_infer::engine::register_current_exe_as_worker();
@@ -62,16 +62,12 @@ async fn run_http_server(cfg: Config) {
         .map(|a| a.to_string())
         .unwrap_or(bind_addr);
 
-    let engine = match GpuWorkerEngine::spawn(&cfg) {
-        Ok(engine) => engine,
-        Err(err) => {
-            tracing::error!("failed to initialize GPU inference engine: {err}");
-            std::process::exit(1);
-        }
-    };
+    // Sweep orphaned partial model downloads left behind by prior crashes/SIGKILLs
+    // ONLY after binding the TCP port so duplicate launches never touch an active instance's cache.
+    heard_local_infer::download::sweep_orphan_part_files(&cfg.models.cache_dir);
 
-    let state = match AppState::new(&cfg, engine) {
-        Ok(state) => state,
+    let instance_temp = match InstanceTempRoot::initialize(&cfg.server.temp_dir) {
+        Ok(root) => root,
         Err(err) => {
             tracing::error!(
                 "failed to initialize temporary storage {}: {err}",
@@ -80,6 +76,17 @@ async fn run_http_server(cfg: Config) {
             std::process::exit(1);
         }
     };
+
+    let engine = match GpuWorkerEngine::spawn_with_temp_dir(&cfg, instance_temp.path().to_path_buf())
+    {
+        Ok(engine) => engine,
+        Err(err) => {
+            tracing::error!("failed to initialize GPU inference engine: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    let state = AppState::new_with_temp_root(&cfg, engine, instance_temp);
 
     tracing::info!(
         listen = %local_addr,

@@ -11,18 +11,26 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, oneshot};
 
-use heard_local_infer::audio::write_pcm16_mono_wav_16k;
+use heard_local_infer::audio::{read_pcm_f32_file, write_pcm16_mono_wav_16k};
 use heard_local_infer::config::{CliArgs, Config, EXIT_CODE_CONFIG_ERROR};
-use heard_local_infer::engine::{HealthEngineSnapshot, InferenceService, TranscribeJob};
+use heard_local_infer::engine::{
+    HealthEngineSnapshot, InferenceService, SpeakerEmbeddingsJob, TranscribeJob, VadChunkJob,
+    VadResponse,
+};
 use heard_local_infer::pipeline::{
-    EngineError, PipelineMetrics, ResponseFormat, TranscriptSegment, TranscriptionResponse,
+    EngineError, PipelineMetrics, ResponseFormat, SampleSpan, TranscriptSegment,
+    TranscriptionResponse,
 };
 use heard_local_infer::server::{AppState, HealthResponse, serve_with_shutdown};
+use heard_local_infer::voiceprint::{
+    EmbeddingBackend, SpeakerEmbeddingsResponse, process_slice_waveform,
+};
 
 struct ControllableMockEngine {
     calls: AtomicUsize,
     cancelled_calls: Arc<AtomicUsize>,
     hold_active: Arc<AtomicBool>,
+    fail_embeddings: Arc<AtomicBool>,
     started_notify: Notify,
     release_notify: Arc<Notify>,
 }
@@ -33,6 +41,7 @@ impl ControllableMockEngine {
             calls: AtomicUsize::new(0),
             cancelled_calls: Arc::new(AtomicUsize::new(0)),
             hold_active: Arc::new(AtomicBool::new(hold_active)),
+            fail_embeddings: Arc::new(AtomicBool::new(false)),
             started_notify: Notify::new(),
             release_notify: Arc::new(Notify::new()),
         })
@@ -47,7 +56,144 @@ impl InferenceService for ControllableMockEngine {
             diarizer_backend: "transcribe.cpp/Nemotron-3-Diarization-BF16.gguf".to_owned(),
             vad_backend: "transcribe.cpp/silero-vad-v6.2-F32.gguf".to_owned(),
             models_loaded: true,
+            voiceprint_dim: Some(256),
         }
+    }
+
+    fn run_vad_chunk(
+        &self,
+        job: VadChunkJob,
+    ) -> oneshot::Receiver<Result<Vec<SampleSpan>, EngineError>> {
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            if job.cancel.load(Ordering::Acquire) {
+                let _ = tx.send(Err(EngineError::Cancelled));
+                return;
+            }
+            let pcm = match read_pcm_f32_file(&job.pcm_file, Some(job.sample_count)) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(Err(EngineError::Internal(e.to_string())));
+                    return;
+                }
+            };
+            // Simple threshold energy detector for mock VAD tests.
+            let thresh = (job.threshold.unwrap_or(0.5) as f32 * 0.05).max(0.005);
+            let mut spans = Vec::new();
+            let mut in_speech: Option<usize> = None;
+            for (idx, &s) in pcm.iter().enumerate() {
+                if s.abs() >= thresh {
+                    if in_speech.is_none() {
+                        in_speech = Some(idx);
+                    }
+                } else if let Some(start) = in_speech.take()
+                    && idx - start >= 160
+                {
+                    spans.push(SampleSpan {
+                        start_sample: start,
+                        end_sample: idx,
+                    });
+                }
+            }
+            if let Some(start) = in_speech
+                && pcm.len() - start >= 160
+            {
+                spans.push(SampleSpan {
+                    start_sample: start,
+                    end_sample: pcm.len(),
+                });
+            }
+            let _ = tx.send(Ok(spans));
+        });
+        rx
+    }
+
+    fn extract_speaker_embeddings(
+        &self,
+        job: SpeakerEmbeddingsJob,
+    ) -> oneshot::Receiver<Result<SpeakerEmbeddingsResponse, EngineError>> {
+        struct DeterministicMockEmbedder;
+        impl EmbeddingBackend for DeterministicMockEmbedder {
+            fn model_id(&self) -> &str {
+                "wespeaker-cnceleb-resnet34-lm-v1"
+            }
+            fn dim(&self) -> usize {
+                256
+            }
+            fn embed_window(&mut self, speech_16k: &[f32]) -> Result<Vec<f32>, String> {
+                let mut v = vec![0.0_f32; 256];
+                let mean_abs: f32 = speech_16k.iter().map(|s| s.abs()).sum::<f32>()
+                    / (speech_16k.len().max(1) as f32);
+                v[0] = 1.0;
+                v[1] = mean_abs;
+                Ok(v)
+            }
+        }
+
+        let hold = Arc::clone(&self.hold_active);
+        let fail_embeddings = Arc::clone(&self.fail_embeddings);
+        let release = Arc::clone(&self.release_notify);
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _permit = job.permit;
+            let _temp_guard = job.temp_guard;
+            while hold.load(Ordering::SeqCst) {
+                if job.cancel.load(Ordering::Acquire) {
+                    let _ = tx.send(Err(EngineError::Cancelled));
+                    return;
+                }
+                tokio::select! {
+                    _ = release.notified() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+            if job.cancel.load(Ordering::Acquire) {
+                let _ = tx.send(Err(EngineError::Cancelled));
+                return;
+            }
+            if fail_embeddings.load(Ordering::SeqCst) {
+                let _ = tx.send(Err(EngineError::Internal(
+                    "mock ORT runtime failure".to_owned(),
+                )));
+                return;
+            }
+            let mut embedder = DeterministicMockEmbedder;
+            let mut results = Vec::with_capacity(job.slices.len());
+            for slice in &job.slices {
+                let pcm = if slice.is_silent {
+                    Vec::new()
+                } else {
+                    match read_pcm_f32_file(&slice.pcm_file, Some(slice.sample_count)) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let _ = tx.send(Err(EngineError::Internal(e.to_string())));
+                            return;
+                        }
+                    }
+                };
+                let spans = if pcm.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![SampleSpan {
+                        start_sample: 0,
+                        end_sample: pcm.len(),
+                    }]
+                };
+                match process_slice_waveform(&slice.speaker_label, &pcm, &spans, &mut embedder) {
+                    Ok(r) => results.push(r),
+                    Err(e) => {
+                        let _ = tx.send(Err(EngineError::Internal(e)));
+                        return;
+                    }
+                }
+            }
+            let _ = tx.send(Ok(SpeakerEmbeddingsResponse {
+                model_id: embedder.model_id().to_owned(),
+                dim: embedder.dim(),
+                results,
+            }));
+        });
+        rx
     }
 
     fn transcribe(
@@ -64,6 +210,7 @@ impl InferenceService for ControllableMockEngine {
 
         tokio::spawn(async move {
             let _hold_permit_until_unwind = job.permit;
+            let _hold_temp_until_unwind = job.temp_guard;
             while hold.load(Ordering::SeqCst) {
                 if job.cancel.load(Ordering::Acquire) {
                     cancelled.fetch_add(1, Ordering::SeqCst);
@@ -1151,5 +1298,412 @@ models:
         ],
     );
     assert_eq!(st, 200, "body={ok_body}");
+    assert_eq!(health.voiceprint_dim, Some(256));
     let _ = shutdown_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn graceful_shutdown_returns_503_with_retry_after_never_499() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut srv = start_test_server(dir.path(), 1024 * 1024, 30, true).await;
+    let addr = srv.addr;
+    let wav = make_speech_wav_bytes(1600);
+
+    // 1. Send in-flight transcription request (held inside mock engine).
+    let wav1 = wav.clone();
+    let req1 = tokio::task::spawn_blocking(move || {
+        post_multipart(
+            addr,
+            Some("Bearer test-secret-token"),
+            "inflight.wav",
+            "audio/wav",
+            &wav1,
+            &[("model", "local-asr-diarize")],
+        )
+    });
+
+    // Wait until request 1 enters the active engine slot.
+    srv.engine.started_notify.notified().await;
+
+    // 2. Send a second request that waits in the FIFO queue behind request 1.
+    let wav2 = wav.clone();
+    let req2 = tokio::task::spawn_blocking(move || {
+        post_multipart(
+            addr,
+            Some("Bearer test-secret-token"),
+            "queued.wav",
+            "audio/wav",
+            &wav2,
+            &[("model", "local-asr-diarize")],
+        )
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 3. Trigger graceful server shutdown while both requests are live!
+    if let Some(tx) = srv.shutdown_tx.take() {
+        let _ = tx.send(());
+    }
+
+    let (st1, hdr1, body1) = req1.await.unwrap();
+    let (st2, hdr2, body2) = req2.await.unwrap();
+
+    assert_eq!(
+        st1, 503,
+        "in-flight request during shutdown must return 503 (never 499): hdr={hdr1}, body={body1}"
+    );
+    assert!(
+        hdr1.to_ascii_lowercase().contains("retry-after:"),
+        "in-flight shutdown 503 must include Retry-After header: {hdr1}"
+    );
+    assert_eq!(
+        st2, 503,
+        "queued request during shutdown must return 503 (never 499): hdr={hdr2}, body={body2}"
+    );
+    assert!(
+        hdr2.to_ascii_lowercase().contains("retry-after:"),
+        "queued shutdown 503 must include Retry-After header: {hdr2}"
+    );
+    assert_no_leftover_req_dirs(&srv.temp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vad_endpoint_detects_speech_and_validates_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start_test_server(dir.path(), 4 * 1024 * 1024, 30, false).await;
+    let addr = srv.addr;
+
+    // Construct a 3-second 16kHz WAV: [0..0.5s silence] [0.5..1.5s tone] [1.5..2.5s silence] [2.5..3.0s tone]
+    let mut samples = vec![0i16; 16_000 * 3];
+    for s in &mut samples[8_000..24_000] {
+        *s = 6000;
+    }
+    for s in &mut samples[40_000..48_000] {
+        *s = -6000;
+    }
+    let wav_path = dir.path().join("vad_test.wav");
+    write_pcm16_mono_wav_16k(&wav_path, &samples).unwrap();
+    let wav_bytes = fs::read(&wav_path).unwrap();
+
+    let post_vad = |auth: Option<&str>, bytes: &[u8], fields: &[(&str, &str)]| {
+        let boundary = "vad-boundary-42";
+        let body = build_multipart_body(boundary, "vad_test.wav", "audio/wav", bytes, fields);
+        let auth_hdr = auth
+            .map(|a| format!("Authorization: {a}\r\n"))
+            .unwrap_or_default();
+        let head = format!(
+            "POST /v1/audio/vad HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Content-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        send_raw_http(addr, &head, &body)
+    };
+
+    // Auth required
+    let (st_unauth, _, _) = post_vad(None, &wav_bytes, &[]);
+    assert_eq!(st_unauth, 401);
+
+    // Invalid threshold rejected with 400
+    for bad in ["0.0", "1.0", "-0.2", "NaN", "abc"] {
+        let (st_bad, _, _) = post_vad(
+            Some("Bearer test-secret-token"),
+            &wav_bytes,
+            &[("threshold", bad)],
+        );
+        assert_eq!(st_bad, 400, "threshold={bad} must return 400");
+    }
+
+    // Valid request returns stitched millisecond segments
+    let (st_ok, _, body_ok) = post_vad(
+        Some("Bearer test-secret-token"),
+        &wav_bytes,
+        &[("threshold", "0.5")],
+    );
+    assert_eq!(st_ok, 200, "body={body_ok}");
+    let parsed: VadResponse = serde_json::from_str(&body_ok).unwrap();
+    assert_eq!(parsed.segments.len(), 2, "segments={:?}", parsed.segments);
+    assert!((parsed.segments[0].start_ms - 500).abs() <= 5);
+    assert!((parsed.segments[0].end_ms - 1500).abs() <= 5);
+    assert!((parsed.segments[1].start_ms - 2500).abs() <= 5);
+    assert!((parsed.segments[1].end_ms - 3000).abs() <= 5);
+
+    // Pure silence returns empty segments array
+    let silent_path = dir.path().join("silent_vad.wav");
+    write_pcm16_mono_wav_16k(&silent_path, &vec![0i16; 16_000 * 2]).unwrap();
+    let silent_bytes = fs::read(&silent_path).unwrap();
+    let (st_sil, _, body_sil) = post_vad(Some("Bearer test-secret-token"), &silent_bytes, &[]);
+    assert_eq!(st_sil, 200);
+    let sil_parsed: VadResponse = serde_json::from_str(&body_sil).unwrap();
+    assert!(sil_parsed.segments.is_empty());
+
+    assert_no_leftover_req_dirs(&srv.temp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn speaker_embeddings_endpoint_contract_and_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = start_test_server(dir.path(), 8 * 1024 * 1024, 30, false).await;
+    let addr = srv.addr;
+
+    let speech_2s = make_speech_wav_bytes(16_000 * 2);
+    let speech_half_s = make_speech_wav_bytes(8_000);
+
+    let send_emb = |auth: Option<&str>, meta_json: &str, parts: &[(&str, &str, &[u8])]| {
+        let boundary = "emb-boundary-77";
+        let mut body = Vec::new();
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"meta\"\r\n\r\n{meta_json}\r\n")
+                .as_bytes(),
+        );
+        for (field, filename, data) in parts {
+            body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            body.extend_from_slice(
+                format!(
+                    "Content-Disposition: form-data; name=\"{field}\"; filename=\"{filename}\"\r\nContent-Type: audio/wav\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(data);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        let auth_hdr = auth
+            .map(|a| format!("Authorization: {a}\r\n"))
+            .unwrap_or_default();
+        let head = format!(
+            "POST /v1/audio/speaker-embeddings HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Content-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        send_raw_http(addr, &head, &body)
+    };
+
+    let valid_meta = r#"{"slices":[{"speaker_label":"spk_0","field":"file_0","source_type":"desktop_macos"},{"speaker_label":"spk_1","field":"file_1","source_type":"desktop_macos"}]}"#;
+
+    // 1. Auth required -> 401
+    let (st_unauth, _, _) = send_emb(
+        None,
+        valid_meta,
+        &[
+            ("file_0", "s0.wav", &speech_2s),
+            ("file_1", "s1.wav", &speech_half_s),
+        ],
+    );
+    assert_eq!(st_unauth, 401);
+
+    // 2. Valid 2-slice extraction -> 200 OK with exact frozen wire shape
+    let (st_ok, _, body_ok) = send_emb(
+        Some("Bearer test-secret-token"),
+        valid_meta,
+        &[
+            ("file_0", "s0.wav", &speech_2s),
+            ("file_1", "s1.wav", &speech_half_s),
+        ],
+    );
+    assert_eq!(st_ok, 200, "body={body_ok}");
+    let resp: SpeakerEmbeddingsResponse = serde_json::from_str(&body_ok).unwrap();
+    assert_eq!(resp.model_id, "wespeaker-cnceleb-resnet34-lm-v1");
+    assert_eq!(resp.dim, 256);
+    assert_eq!(resp.results.len(), 2);
+    assert_eq!(resp.results[0].speaker_label, "spk_0");
+    assert_eq!(resp.results[0].status, "ok");
+    assert!(resp.results[0].vector_f32_b64.is_some());
+    assert_eq!(resp.results[0].speech_ms, 2000);
+    assert_eq!(resp.results[0].window_count, 1);
+    assert_eq!(resp.results[0].dropped_outliers, 0);
+    assert!(resp.results[0].quality_score > 0.0);
+
+    assert_eq!(resp.results[1].speaker_label, "spk_1");
+    assert_eq!(resp.results[1].status, "insufficient_speech");
+    assert!(resp.results[1].vector_f32_b64.is_none());
+    assert_eq!(resp.results[1].speech_ms, 500);
+
+    // 3. > 64 slices rejected with 400
+    let over_64_slices: Vec<String> = (0..65)
+        .map(|i| format!(r#"{{"speaker_label":"spk_{i}","field":"file_{i}"}}"#))
+        .collect();
+    let over_64_meta = format!(r#"{{"slices":[{}]}}"#, over_64_slices.join(","));
+    let (st_over, _, _) = send_emb(Some("Bearer test-secret-token"), &over_64_meta, &[]);
+    assert_eq!(st_over, 400);
+
+    // 4. Malformed meta JSON rejected with 400
+    let (st_bad_json, _, _) = send_emb(Some("Bearer test-secret-token"), "{not-json", &[]);
+    assert_eq!(st_bad_json, 400);
+
+    // 5. Missing referenced slice part rejected with 400
+    let (st_missing_part, _, _) = send_emb(
+        Some("Bearer test-secret-token"),
+        valid_meta,
+        &[("file_0", "s0.wav", &speech_2s)],
+    );
+    assert_eq!(st_missing_part, 400);
+
+    // 6. Duplicate speaker_label rejected with 400
+    let dup_label_meta = r#"{"slices":[{"speaker_label":"spk_0","field":"file_0"},{"speaker_label":"spk_0","field":"file_1"}]}"#;
+    let (st_dup_label, _, _) = send_emb(
+        Some("Bearer test-secret-token"),
+        dup_label_meta,
+        &[
+            ("file_0", "s0.wav", &speech_2s),
+            ("file_1", "s1.wav", &speech_2s),
+        ],
+    );
+    assert_eq!(st_dup_label, 400);
+
+    // 7. Duplicate referenced field rejected with 400
+    let dup_field_meta = r#"{"slices":[{"speaker_label":"spk_0","field":"file_0"},{"speaker_label":"spk_1","field":"file_0"}]}"#;
+    let (st_dup_field, _, _) = send_emb(
+        Some("Bearer test-secret-token"),
+        dup_field_meta,
+        &[("file_0", "s0.wav", &speech_2s)],
+    );
+    assert_eq!(st_dup_field, 400);
+
+    // 8. Non-file_i unexpected multipart field rejected with 400
+    let single_meta = r#"{"slices":[{"speaker_label":"spk_0","field":"file_0"}]}"#;
+    let (st_extra_non_file, _, _) = send_emb(
+        Some("Bearer test-secret-token"),
+        single_meta,
+        &[
+            ("file_0", "s0.wav", &speech_2s),
+            ("unexpected_part", "s1.wav", &speech_2s),
+        ],
+    );
+    assert_eq!(st_extra_non_file, 400);
+
+    // 9. Duplicate multipart part name rejected with 400
+    let (st_dup_part, _, _) = send_emb(
+        Some("Bearer test-secret-token"),
+        single_meta,
+        &[
+            ("file_0", "s0.wav", &speech_2s),
+            ("file_0", "s0_dup.wav", &speech_2s),
+        ],
+    );
+    assert_eq!(st_dup_part, 400);
+
+    // 10. Extra unreferenced file_1 part rejected with 400
+    let (st_unref_part, _, _) = send_emb(
+        Some("Bearer test-secret-token"),
+        single_meta,
+        &[
+            ("file_0", "s0.wav", &speech_2s),
+            ("file_1", "s1.wav", &speech_2s),
+        ],
+    );
+    assert_eq!(st_unref_part, 400);
+
+    // 11. Empty uploaded slice -> 422 Unprocessable Entity
+    let (st_empty_slice, _, _) = send_emb(
+        Some("Bearer test-secret-token"),
+        single_meta,
+        &[("file_0", "empty.wav", b"")],
+    );
+    assert_eq!(st_empty_slice, 422);
+
+    // 12. Corrupt slice audio -> 422 Unprocessable Entity
+    let (st_corrupt_slice, _, _) = send_emb(
+        Some("Bearer test-secret-token"),
+        single_meta,
+        &[(
+            "file_0",
+            "corrupt.wav",
+            b"NOT_A_VALID_WAV_HEADER_012345678901234567890123456789",
+        )],
+    );
+    assert_eq!(st_corrupt_slice, 422);
+
+    // 13. Oversized slice duration (> 120s per-slice cap, 121s 16kHz PCM16 WAV = ~3.87 MiB < 8 MiB upload limit) -> 422
+    let oversized_121s = make_speech_wav_bytes(16_000 * 121);
+    let (st_oversized_slice, _, body_oversized) = send_emb(
+        Some("Bearer test-secret-token"),
+        single_meta,
+        &[("file_0", "too_long.wav", &oversized_121s)],
+    );
+    assert_eq!(
+        st_oversized_slice, 422,
+        "121s slice must exceed 120s voiceprint cap with 422, got {st_oversized_slice}: {body_oversized}"
+    );
+
+    // 14. Runtime / ORT failure -> 500 Internal Server Error
+    srv.engine.fail_embeddings.store(true, Ordering::SeqCst);
+    let (st_runtime_err, _, body_runtime_err) = send_emb(
+        Some("Bearer test-secret-token"),
+        single_meta,
+        &[("file_0", "s0.wav", &speech_2s)],
+    );
+    assert_eq!(
+        st_runtime_err, 500,
+        "runtime/ORT failure must return 500, got {st_runtime_err}: {body_runtime_err}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_no_leftover_req_dirs(&srv.temp_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn graceful_shutdown_during_multipart_upload_returns_503_with_retry_after() {
+    for endpoint in [
+        "/v1/audio/transcriptions",
+        "/v1/audio/vad",
+        "/v1/audio/speaker-embeddings",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut srv = start_test_server(dir.path(), 4 * 1024 * 1024, 30, false).await;
+        let addr = srv.addr;
+        let endpoint_owned = endpoint.to_owned();
+
+        let client = tokio::task::spawn_blocking(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let head = format!(
+                "POST {endpoint_owned} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer test-secret-token\r\nContent-Type: multipart/form-data; boundary=shutmp\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            let partial = if endpoint_owned.ends_with("speaker-embeddings") {
+                b"--shutmp\r\nContent-Disposition: form-data; name=\"file_0\"; filename=\"part.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF".as_slice()
+            } else {
+                b"--shutmp\r\nContent-Disposition: form-data; name=\"file\"; filename=\"part.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF".as_slice()
+            };
+            s.write_all(format!("{:X}\r\n", partial.len()).as_bytes())
+                .unwrap();
+            s.write_all(partial).unwrap();
+            s.write_all(b"\r\n").unwrap();
+            s.flush().unwrap();
+
+            let mut raw = Vec::new();
+            let _ = s.read_to_end(&mut raw);
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let (hdr, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+            let code = hdr
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0);
+            (code, hdr.to_owned(), body.to_owned())
+        });
+
+        // Give the handler time to enter multipart chunk reading.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let t_shut = Instant::now();
+        if let Some(tx) = srv.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+
+        let (st, hdr, body) = client.await.unwrap();
+        assert!(
+            t_shut.elapsed() < Duration::from_secs(2),
+            "shutdown during multipart upload on {endpoint} stalled: {:?}",
+            t_shut.elapsed()
+        );
+        assert_eq!(
+            st, 503,
+            "shutdown during multipart upload on {endpoint} must return 503 (never 499): hdr={hdr}, body={body}"
+        );
+        assert!(
+            hdr.to_ascii_lowercase().contains("retry-after:"),
+            "shutdown 503 on {endpoint} must include Retry-After: {hdr}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_no_leftover_req_dirs(&srv.temp_dir);
+    }
 }

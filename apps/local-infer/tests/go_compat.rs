@@ -45,6 +45,7 @@ impl InferenceService for GoCompatMockEngine {
             diarizer_backend: "transcribe.cpp/Nemotron-3-Diarization-BF16.gguf".to_owned(),
             vad_backend: "transcribe.cpp/silero-vad-v6.2-F32.gguf".to_owned(),
             models_loaded: true,
+            voiceprint_dim: Some(256),
         }
     }
 
@@ -60,6 +61,7 @@ impl InferenceService for GoCompatMockEngine {
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
             let _permit = job.permit;
+            let _temp_guard = job.temp_guard;
             if should_gate {
                 release.notified().await;
             }

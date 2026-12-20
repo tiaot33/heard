@@ -6,7 +6,7 @@
 
 ## 开发环境要求
 
-- **Rust 工具链**：`1.89+`（`Cargo.toml` 声明 `edition = "2024"`、`rust-version = "1.89"`）。
+- **Rust 工具链**：`1.92+`（`Cargo.toml` 声明 `edition = "2024"`、`rust-version = "1.92"`）。
 - **`ffmpeg`**（可选但推荐）：用于压缩音频（Ogg Opus / WebM Opus / M4A / MP3 / FLAC）和非 16 kHz WAV 的解码测试。
 - **Go 工具链**（可选）：运行 `tests/go_compat.rs` 与 `apps/server/internal/provider/openai_asr.go` 做端到端协议兼容测试时需要 `go` 在 `PATH` 中；未安装时该测试会自动跳过。
 
@@ -24,12 +24,13 @@ apps/local-infer/
 │   ├── main.rs                  # 入口：--internal-worker 分发、配置加载、先绑端口再启引擎
 │   ├── config.rs                # CLI / ENV / YAML 合并与 Fail-Fast 校验（退出码 2）
 │   ├── server.rs                # Axum/Hyper HTTP 服务、FifoLimiter、断连探针、临时目录锁
-│   ├── audio.rs                 # 格式校验、纯 Rust WAV 直读、可取消异步 ffmpeg 解码
-│   ├── hotwords.rs              # 多语种热词切分、清洗与 50 词 / 800 字预算截断
-│   ├── engine.rs                # GpuWorkerEngine、HLIF 管道 IPC、TranscribeCppRuntime
+│   ├── audio.rs                 # 格式校验、纯 Rust WAV 直读、流式 PCM 落盘与分块 VAD 解码
+│   ├── hotwords.rs              # 多语种/多行/引号转义热词解析与 256 词 / 4096 字预算截断
+│   ├── engine.rs                # GpuWorkerEngine、私有 PCM 文件 IPC、懒加载 TranscribeCppRuntime
+│   ├── voiceprint.rs            # Rust Kaldi 80 维 Fbank + ort(load-dynamic) WeSpeaker 声纹提取
 │   ├── pipeline.rs              # VAD 分块、滑窗去重、Nemotron 10ms 轮次对齐重转写
 │   ├── ffi.rs                   # libloading 动态加载、contract.json 与 12 结构体 ABI 校验
-│   └── download.rs              # 本地 HF 缓存探测、纯 HTTP 直链下载与原子落盘
+│   └── download.rs              # 启动 .part.* 清扫、本地 HF 缓存探测、GGUF/ONNX/ORT 原子下载
 └── tests/
     ├── http_integration.rs      # HTTP 边界、队列、503、499 断连与临时目录隔离集成测试
     └── go_compat.rs             # 调用未修改的 apps/server Go 客户端做端到端兼容验证
