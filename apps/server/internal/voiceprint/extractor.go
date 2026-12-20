@@ -16,12 +16,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/tiaot33/heard/apps/server/internal/provider"
 )
 
 const (
@@ -540,6 +541,10 @@ func (e *HTTPExtractor) extractBatch(ctx context.Context, batch []SliceInput, ex
 		bodyStr := readErrorBodySnippet(ctx, resp.Body, maxVoiceprintStderrBytes, errorBodyReadTimeout)
 		switch {
 		case statusCode == http.StatusBadRequest ||
+			statusCode == http.StatusUnauthorized ||
+			statusCode == http.StatusForbidden ||
+			statusCode == http.StatusNotFound ||
+			statusCode == http.StatusRequestEntityTooLarge ||
 			statusCode == http.StatusUnsupportedMediaType ||
 			statusCode == http.StatusUnprocessableEntity:
 			return ExtractResponse{}, &PermanentError{
@@ -685,22 +690,7 @@ func writeMultipartBatch(mw *multipart.Writer, metaBytes []byte, batch []prepare
 }
 
 func parseRetryAfter(raw string) time.Duration {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return 0
-	}
-	if secs, err := strconv.Atoi(trimmed); err == nil {
-		if secs > 0 {
-			return time.Duration(secs) * time.Second
-		}
-		return 0
-	}
-	if ts, err := http.ParseTime(trimmed); err == nil {
-		if d := time.Until(ts); d > 0 {
-			return d
-		}
-	}
-	return 0
+	return provider.ParseRetryAfter(raw)
 }
 
 func (e *HTTPExtractor) Health(ctx context.Context) HealthStatus {

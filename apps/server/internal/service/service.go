@@ -2687,12 +2687,13 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 			}
 
 			if s.voiceprintEnabled() {
-				promotedModels, err := db.PromoteSpeakerEmbeddingTx(ctx, tx, d.SessionID, p.SpeakerLabel, speakerID, s.vp.ModelID, s.maxSamplesPerSpeaker())
+				vpModelID := s.voiceprintModelID()
+				promotedModels, err := db.PromoteSpeakerEmbeddingTx(ctx, tx, d.SessionID, p.SpeakerLabel, speakerID, vpModelID, s.maxSamplesPerSpeaker())
 				if err != nil {
 					return err
 				}
 				if len(promotedModels) > 0 {
-					retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, s.vp.ModelID, s.vp.Thresholds, nowStr)
+					retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, vpModelID, s.vp.Thresholds, nowStr)
 					if err != nil {
 						return err
 					}

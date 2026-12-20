@@ -95,7 +95,7 @@ func FormatOpenAIHotwordPromptForModel(model, basePrompt string, hotwords []stri
 }
 
 func needsHotwordQuoting(term string) bool {
-	return strings.ContainsAny(term, ",，、;；\"\\")
+	return strings.ContainsAny(term, ",，、;；\"\\'`“”‘’")
 }
 
 func formatOpenAIHotwordTerm(term string) string {

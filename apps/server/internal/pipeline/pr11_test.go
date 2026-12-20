@@ -122,14 +122,29 @@ func TestWorkerComputeOfflineBackoffRetryAfterAndVoiceprintErrors(t *testing.T) 
 		t.Fatalf("expected done after recovery, got %+v", jDone)
 	}
 
-	// Verify voiceprint.PermanentError fails immediately and voiceprint.RetryableHTTPError defers with RetryAfter.
-	clsPerm, _ := classifyJobError(fmt.Errorf("extract: %w", &voiceprint.PermanentError{StatusCode: 422, Err: errors.New("bad audio")}))
-	if clsPerm != jobErrorPermanent {
-		t.Fatalf("voiceprint.PermanentError class = %v, want permanent", clsPerm)
+	// Verify voiceprint HTTP status classification:
+	// - PermanentError (401/403/404/413/422) -> permanent (no retry)
+	// - RetryableHTTPError 408/429/502/503/504 -> computeUnavailable (defers without burning attempts)
+	// - RetryableHTTPError 500 -> retryable (burns attempts instead of infinite deferral)
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity} {
+		clsPerm, _ := classifyJobError(fmt.Errorf("extract: %w", &voiceprint.PermanentError{StatusCode: code, Err: errors.New("perm")}))
+		if clsPerm != jobErrorPermanent {
+			t.Fatalf("voiceprint.PermanentError(%d) class = %v, want permanent", code, clsPerm)
+		}
 	}
-	clsRetry, ra := classifyJobError(fmt.Errorf("extract: %w", &voiceprint.RetryableHTTPError{StatusCode: 503, Body: "busy", RetryAfter: 11 * time.Second}))
-	if clsRetry != jobErrorComputeUnavailable || ra != 11*time.Second {
-		t.Fatalf("voiceprint.RetryableHTTPError = (%v, %v), want (computeUnavailable, 11s)", clsRetry, ra)
+	for _, code := range []int{http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
+		clsRetry, ra := classifyJobError(fmt.Errorf("extract: %w", &voiceprint.RetryableHTTPError{StatusCode: code, Body: "busy", RetryAfter: 11 * time.Second}))
+		if clsRetry != jobErrorComputeUnavailable || ra != 11*time.Second {
+			t.Fatalf("voiceprint.RetryableHTTPError(%d) = (%v, %v), want (computeUnavailable, 11s)", code, clsRetry, ra)
+		}
+	}
+	clsVP500, _ := classifyJobError(fmt.Errorf("extract: %w", &voiceprint.RetryableHTTPError{StatusCode: http.StatusInternalServerError, Body: "onnx bug"}))
+	if clsVP500 != jobErrorRetryable {
+		t.Fatalf("voiceprint.RetryableHTTPError(500) class = %v, want jobErrorRetryable", clsVP500)
+	}
+	// Verify computeDeferBackoff enforces >= 1s lower floor even for tiny sub-second Retry-After.
+	if d := worker.computeDeferBackoff(1, 5*time.Millisecond); d < time.Second {
+		t.Fatalf("computeDeferBackoff(5ms) = %v, want >= 1s floor", d)
 	}
 	cls401, _ := classifyJobError(&provider.APIError{Provider: "openai_compat_asr", StatusCode: 401, Body: "unauthorized"})
 	if cls401 != jobErrorPermanent {
@@ -318,8 +333,10 @@ func TestWorkerDualTrackLongSilenceWindowingShiftsTimestamps(t *testing.T) {
 	if len(segs) != 4 {
 		t.Fatalf("segments = %d, want 4", len(segs))
 	}
-	// Verify second window segments were shifted past 4000ms.
+	// Verify second window segments were shifted past 4000ms AND right-track windows
+	// received distinct speaker labels so independent per-window spk_0 outputs never collide.
 	var hasEarly, hasLate bool
+	rightSpeakers := make(map[string]bool)
 	for _, s := range segs {
 		if s.StartMs < 1000 {
 			hasEarly = true
@@ -327,9 +344,15 @@ func TestWorkerDualTrackLongSilenceWindowingShiftsTimestamps(t *testing.T) {
 		if s.StartMs >= 4100 {
 			hasLate = true
 		}
+		if s.Channel == ChannelRight {
+			rightSpeakers[s.SpeakerLabel] = true
+		}
 	}
 	if !hasEarly || !hasLate {
 		t.Fatalf("expected shifted timestamps across both windows, got %+v", segs)
+	}
+	if len(rightSpeakers) != 2 {
+		t.Fatalf("expected 2 distinct right-track speaker labels across 2 windows (no spk_0 collision), got %v (%+v)", rightSpeakers, segs)
 	}
 }
 

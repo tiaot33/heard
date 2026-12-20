@@ -8,18 +8,39 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	LocalInferServiceIdentity          = "heard-local-infer"
-	DefaultLocalInferProbeTimeout      = 150 * time.Millisecond
-	DefaultLocalInferDiscoveryInterval = 3 * time.Second
-	maxLocalInferHealthBytes           = 32 << 10
+	LocalInferServiceIdentity           = "heard-local-infer"
+	DefaultLocalInferProbeTimeout       = 150 * time.Millisecond
+	DefaultLocalInferRemoteProbeTimeout = 5 * time.Second
+	DefaultLocalInferDiscoveryInterval  = 3 * time.Second
+	maxLocalInferHealthBytes            = 32 << 10
 )
+
+func isLoopbackURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
 
 type LocalInferHealth struct {
 	Service           string `json:"service"`
@@ -141,9 +162,14 @@ type LocalInferMonitor struct {
 }
 
 func NewLocalInferMonitor(cfg LocalInferMonitorConfig) *LocalInferMonitor {
+	trimmedURL := strings.TrimRight(strings.TrimSpace(cfg.URL), "/")
 	probeTimeout := cfg.ProbeTimeout
 	if probeTimeout <= 0 {
-		probeTimeout = DefaultLocalInferProbeTimeout
+		if cfg.Configured || !isLoopbackURL(trimmedURL) {
+			probeTimeout = DefaultLocalInferRemoteProbeTimeout
+		} else {
+			probeTimeout = DefaultLocalInferProbeTimeout
+		}
 	}
 	pollInterval := cfg.PollInterval
 	if pollInterval <= 0 {
@@ -163,7 +189,7 @@ func NewLocalInferMonitor(cfg LocalInferMonitorConfig) *LocalInferMonitor {
 		logger = slog.Default()
 	}
 	return &LocalInferMonitor{
-		url:          strings.TrimRight(strings.TrimSpace(cfg.URL), "/"),
+		url:          trimmedURL,
 		configured:   cfg.Configured,
 		probeTimeout: probeTimeout,
 		pollInterval: pollInterval,
@@ -171,6 +197,13 @@ func NewLocalInferMonitor(cfg LocalInferMonitorConfig) *LocalInferMonitor {
 		logger:       logger,
 		onOnline:     cfg.OnOnline,
 	}
+}
+
+func (m *LocalInferMonitor) ProbeTimeout() time.Duration {
+	if m == nil {
+		return 0
+	}
+	return m.probeTimeout
 }
 
 func (m *LocalInferMonitor) SetOnOnline(fn func(LocalInferStatus)) {

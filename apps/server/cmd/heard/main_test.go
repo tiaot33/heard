@@ -2,21 +2,28 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/config"
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
+	"github.com/tiaot33/heard/apps/server/internal/provider"
 	"github.com/tiaot33/heard/apps/server/internal/pullsync"
+	"github.com/tiaot33/heard/apps/server/internal/service"
+	"github.com/tiaot33/heard/apps/server/internal/voiceprint"
 )
 
 func TestRunHelpVersionAndUnknownSubcommand(t *testing.T) {
@@ -514,5 +521,224 @@ func TestLocalInferVoiceprintWiringAndLateStartActivation(t *testing.T) {
 	capsOn := buildCapabilitiesSnapshot(cfg, mon, vpResolved)
 	if !capsOn.VoiceprintEnabled || capsOn.LocalInfer == nil || !capsOn.LocalInfer.Online || capsOn.LocalInfer.VoiceprintModelID != "wespeaker_cnceleb_resnet34_lm" || capsOn.LocalInfer.VoiceprintDim != 256 {
 		t.Fatalf("expected late-start voiceprint + node status active, got %+v", capsOn)
+	}
+}
+
+func TestBuildLocalInferMonitorCrossRegionProbeTimeoutAndOriginCheck(t *testing.T) {
+	// Simulate a cross-region Tailscale /healthz taking 250ms (> 150ms loopback discovery timeout).
+	var probeDelay atomic.Int64
+	probeDelay.Store(int64(250 * time.Millisecond))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(time.Duration(probeDelay.Load()))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","models_loaded":true}`))
+	}))
+	defer srv.Close()
+
+	cfgConfigured, err := config.Load(nil, func(k string) string {
+		switch k {
+		case "HEARD_AUTH_TOKEN":
+			return "tok"
+		case "HEARD_DATA_DIR":
+			return t.TempDir()
+		case "HEARD_LOCAL_INFER_URL":
+			return srv.URL
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("config.Load configured: %v", err)
+	}
+	monCfg := buildLocalInferMonitor(cfgConfigured, nil)
+	if monCfg.ProbeTimeout() != provider.DefaultLocalInferRemoteProbeTimeout {
+		t.Fatalf("configured monitor ProbeTimeout = %v, want %v", monCfg.ProbeTimeout(), provider.DefaultLocalInferRemoteProbeTimeout)
+	}
+	if st := monCfg.ProbeOnce(t.Context()); !st.Online {
+		t.Fatalf("expected configured monitor to succeed with 250ms WAN RTT, got %+v", st)
+	}
+
+	cfgAuto, err := config.Load(nil, func(k string) string {
+		switch k {
+		case "HEARD_AUTH_TOKEN":
+			return "tok"
+		case "HEARD_DATA_DIR":
+			return t.TempDir()
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("config.Load auto: %v", err)
+	}
+	monAuto := buildLocalInferMonitor(cfgAuto, nil)
+	if monAuto == nil || monAuto.ProbeTimeout() != provider.DefaultLocalInferProbeTimeout {
+		t.Fatalf("unconfigured loopback monitor ProbeTimeout = %v, want %v", monAuto.ProbeTimeout(), provider.DefaultLocalInferProbeTimeout)
+	}
+
+	// Verify strict origin matching before forwarding LocalInferAPIKey.
+	if !sameURLOrigin("http://10.0.0.1:8090", "http://10.0.0.1:8090/v1/audio/speaker-embeddings") {
+		t.Fatal("expected identical origin to match")
+	}
+	if !sameURLOrigin("http://example.com", "http://example.com:80/embed") {
+		t.Fatal("expected default http port 80 to match")
+	}
+	for _, bad := range []string{
+		"http://10.0.0.1:80909",
+		"http://10.0.0.1:8090.other.lan",
+		"https://10.0.0.1:8090",
+		"http://10.0.0.2:8090",
+	} {
+		if sameURLOrigin("http://10.0.0.1:8090", bad) {
+			t.Fatalf("expected sameURLOrigin(http://10.0.0.1:8090, %q) = false", bad)
+		}
+	}
+}
+
+func TestLateStartLocalInferActivatesServiceVoiceprint(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	var online atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !online.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"service":"heard-local-infer",
+			"status":"ok",
+			"models_loaded":true,
+			"voiceprint_model_id":"wespeaker_cnceleb_resnet34_lm",
+			"voiceprint_dim":4
+		}`))
+	}))
+	defer srv.Close()
+
+	cfg, err := config.Load(nil, func(k string) string {
+		switch k {
+		case "HEARD_AUTH_TOKEN":
+			return "tok"
+		case "HEARD_DATA_DIR":
+			return dataDir
+		case "HEARD_LOCAL_INFER_URL":
+			return srv.URL
+		case "HEARD_LOCAL_INFER_API_KEY":
+			return "late-secret"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	mon := buildLocalInferMonitor(cfg, nil)
+	mon.ProbeOnce(ctx)
+	vpResolved, err := resolveVoiceprint(ctx, cfg, config.ResolvedONNX{}, mon)
+	if err != nil {
+		t.Fatalf("resolveVoiceprint: %v", err)
+	}
+
+	vpThresholds := voiceprint.DefaultMatchThresholds()
+	appSvc, err := service.New(
+		store,
+		nil,
+		service.WithVoiceprint(buildServiceVoiceprintConfig(cfg, vpResolved, vpThresholds, mon)),
+	)
+	if err != nil {
+		t.Fatalf("service.New: %v", err)
+	}
+
+	// Seed a completed session with an unverified embedding + pending rename draft + duplicate session.
+	nowStr := "2026-12-20T18:00:00Z"
+	vecBlob := make([]byte, 16)
+	binary.LittleEndian.PutUint32(vecBlob[0:], math.Float32bits(1.0))
+	for _, stmt := range []string{
+		`INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, created_at, updated_at)
+		 VALUES ('s-late', 'Late VP Session', 'meeting', 'desktop_macos', '` + nowStr + `', '` + nowStr + `', 10000, 'a-late', 'done', '` + nowStr + `', '` + nowStr + `'),
+		        ('s-dup', 'Dup Session', 'meeting', 'offline_bean', '` + nowStr + `', '` + nowStr + `', 10000, 'a-dup', 'done', '` + nowStr + `', '` + nowStr + `')`,
+		`UPDATE sessions SET duplicate_of_session_id = 's-late' WHERE id = 's-dup'`,
+		`INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, started_at, ended_at, duration_ms, sha256, byte_size, storage_path, meta_json, created_at)
+		 VALUES ('a-late', 's-late', 'primary', 'desktop_macos', 'dual_me_remote', '` + nowStr + `', '` + nowStr + `', 10000, 'sha-late', 100, 'archive/2026/12/late.ogg', '{}', '` + nowStr + `'),
+		        ('a-dup', 's-dup', 'primary', 'offline_bean', 'mono_mixed', '` + nowStr + `', '` + nowStr + `', 10000, 'sha-dup', 100, 'archive/2026/12/dup.ogg', '{}', '` + nowStr + `')`,
+		`INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, created_at)
+		 VALUES ('s-late', 'a-late', 0, 'spk_0', 'right', 0, 5000, '测试延迟启动声纹激活', '` + nowStr + `')`,
+		`INSERT INTO session_speakers (session_id, speaker_label, talk_duration_ms, turn_count, talk_ratio, updated_at)
+		 VALUES ('s-late', 'spk_0', 5000, 1, 1.0, '` + nowStr + `')`,
+	} {
+		if _, err := store.Writer().ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("seed late-start session: %v", err)
+		}
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO speaker_embeddings (id, session_id, speaker_label, source_type, model_id, dim, vector_blob, speech_ms, quality_score, verified, created_at)
+		VALUES ('emb-late', 's-late', 'spk_0', 'desktop_macos', 'wespeaker_cnceleb_resnet34_lm', 4, ?, 5000, 0.9, 0, ?)
+	`, vecBlob, nowStr); err != nil {
+		t.Fatalf("seed embedding: %v", err)
+	}
+
+	// 1. Before local-infer starts: appSvc voiceprint is disabled.
+	stOff, err := appSvc.GetVoiceprintStatus(ctx)
+	if err != nil {
+		t.Fatalf("GetVoiceprintStatus offline: %v", err)
+	}
+	if stOff.Enabled || stOff.ModelID != "" {
+		t.Fatalf("expected voiceprint disabled before local-infer starts, got %+v", stOff)
+	}
+	if _, err := appSvc.TriggerVoiceprintBackfill(ctx, false); !errors.Is(err, service.ErrConflict) {
+		t.Fatalf("expected ErrConflict on backfill while disabled, got %v", err)
+	}
+
+	// 2. Late-start local-infer -> appSvc activates dynamically without restart!
+	online.Store(true)
+	mon.ProbeOnce(ctx)
+
+	stOn, err := appSvc.GetVoiceprintStatus(ctx)
+	if err != nil {
+		t.Fatalf("GetVoiceprintStatus online: %v", err)
+	}
+	if !stOn.Enabled || stOn.ModelID != "wespeaker_cnceleb_resnet34_lm" || !stOn.Health.OK {
+		t.Fatalf("expected late-start GetVoiceprintStatus enabled+healthy, got %+v", stOn)
+	}
+
+	// Backfill succeeds with late-discovered model_id.
+	bf, err := appSvc.TriggerVoiceprintBackfill(ctx, true)
+	if err != nil {
+		t.Fatalf("TriggerVoiceprintBackfill after late-start: %v", err)
+	}
+	if bf.ModelID != "wespeaker_cnceleb_resnet34_lm" || bf.EnqueuedCount < 1 {
+		t.Fatalf("unexpected backfill output: %+v", bf)
+	}
+
+	// Speaker confirmation promotes the unverified embedding into verified gallery!
+	if _, err := appSvc.RenameSessionSpeaker(ctx, "s-late", "spk_0", "张三"); err != nil {
+		t.Fatalf("RenameSessionSpeaker after late-start: %v", err)
+	}
+	var verified int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT verified FROM speaker_embeddings WHERE id = 'emb-late'`).Scan(&verified); err != nil {
+		t.Fatalf("query promoted embedding: %v", err)
+	}
+	if verified != 1 {
+		t.Fatalf("expected speaker embedding promoted to verified=1 after late-start rename, got %d", verified)
+	}
+
+	// Undeduplicate enqueues voiceprint job cleanly.
+	undup := true
+	if _, err := appSvc.UpdateSession(ctx, "s-dup", service.UpdateSessionInput{Undeduplicate: &undup}); err != nil {
+		t.Fatalf("UpdateSession undeduplicate: %v", err)
+	}
+	var vpJobs int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE session_id = 's-dup' AND job_type = 'voiceprint'`).Scan(&vpJobs); err != nil {
+		t.Fatalf("count undeduplicate voiceprint jobs: %v", err)
+	}
+	if vpJobs != 1 {
+		t.Fatalf("expected voiceprint job enqueued on undeduplicate after late-start, got %d", vpJobs)
 	}
 }

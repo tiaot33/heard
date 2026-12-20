@@ -194,16 +194,6 @@ func NewVADDetector(cfg VADConfig, ffmpegBin string, loggers ...*slog.Logger) (V
 	}
 
 	switch cfg.Mode {
-	case "local_infer":
-		if cfg.LocalInferURL == "" {
-			return nil, permanentErrorf("local_infer VAD mode requires local_infer.url")
-		}
-		return &LocalInferVAD{
-			BaseURL:   cfg.LocalInferURL,
-			APIKey:    cfg.LocalInferAPIKey,
-			Threshold: cfg.SileroThreshold,
-			Timeout:   cfg.LocalInferTimeout,
-		}, nil
 	case "silero":
 		if cfg.SileroBin == "" {
 			return nil, permanentErrorf("silero VAD mode requires vad.silero_bin")

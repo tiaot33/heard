@@ -331,12 +331,13 @@ func (s *Service) AssignSessionSpeaker(ctx context.Context, sessionID, speakerLa
 
 		var retroCreated int
 		if s.voiceprintEnabled() {
-			promotedModels, err := db.PromoteSpeakerEmbeddingTx(ctx, tx, sessionID, speakerLabel, speakerID, s.vp.ModelID, s.maxSamplesPerSpeaker())
+			vpModelID := s.voiceprintModelID()
+			promotedModels, err := db.PromoteSpeakerEmbeddingTx(ctx, tx, sessionID, speakerLabel, speakerID, vpModelID, s.maxSamplesPerSpeaker())
 			if err != nil {
 				return err
 			}
 			if len(promotedModels) > 0 {
-				retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, s.vp.ModelID, s.vp.Thresholds, nowStr)
+				retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, vpModelID, s.vp.Thresholds, nowStr)
 				if err != nil {
 					return err
 				}

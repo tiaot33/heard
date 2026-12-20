@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1201,6 +1202,11 @@ func (w *Worker) transcribeSingleTrack(ctx context.Context, trackPath string, tr
 			e := min(max(s, seg.EndMs), winDurMs)
 			seg.StartMs = win.StartMs + s
 			seg.EndMs = win.StartMs + e
+			if diarize && len(windows) > 1 {
+				if spk := strings.TrimSpace(seg.Speaker); spk != "" {
+					seg.Speaker = fmt.Sprintf("w%d_%s", i, spk)
+				}
+			}
 			combined = append(combined, seg)
 		}
 	}
@@ -1362,8 +1368,9 @@ func (w *Worker) computeBackoff(attempt int) time.Duration {
 }
 
 func (w *Worker) computeDeferBackoff(deferCount int, retryAfter time.Duration) time.Duration {
+	floor := min(time.Second, w.computeMaxBackoff)
 	if retryAfter > 0 {
-		return min(retryAfter, w.computeMaxBackoff)
+		return min(max(floor, retryAfter), w.computeMaxBackoff)
 	}
 	shift := max(0, deferCount-1)
 	if shift > 10 {
@@ -1373,7 +1380,7 @@ func (w *Worker) computeDeferBackoff(deferCount int, retryAfter time.Duration) t
 	if d <= 0 || d > w.computeMaxBackoff {
 		return w.computeMaxBackoff
 	}
-	return d
+	return max(floor, d)
 }
 
 type jobErrorClass int
@@ -1395,7 +1402,16 @@ func classifyJobError(err error) (jobErrorClass, time.Duration) {
 		return jobErrorPermanent, 0
 	}
 	if vpRetry, ok := errors.AsType[*voiceprint.RetryableHTTPError](err); ok {
-		return jobErrorComputeUnavailable, vpRetry.RetryAfter
+		switch vpRetry.StatusCode {
+		case http.StatusRequestTimeout,
+			http.StatusTooManyRequests,
+			http.StatusBadGateway,
+			http.StatusServiceUnavailable,
+			http.StatusGatewayTimeout:
+			return jobErrorComputeUnavailable, vpRetry.RetryAfter
+		default:
+			return jobErrorRetryable, vpRetry.RetryAfter
+		}
 	}
 	if apiErr, ok := errors.AsType[*provider.APIError](err); ok {
 		if !apiErr.IsRetryable() {

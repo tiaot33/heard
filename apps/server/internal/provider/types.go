@@ -172,23 +172,46 @@ func (e *APIError) IsBackendUnavailable() bool {
 	}
 }
 
+const (
+	minRetryAfter = time.Second
+	maxRetryAfter = 24 * time.Hour
+)
+
 // ParseRetryAfter parses an HTTP Retry-After header value in either
-// delta-seconds or HTTP-date format. Returns 0 when absent, invalid, or in the past.
+// delta-seconds or HTTP-date format. Returns 0 when absent, invalid, or in the past;
+// valid positive values are overflow-safe and clamped to [1s, 24h].
 func ParseRetryAfter(raw string) time.Duration {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return 0
 	}
-	if secs, err := strconv.Atoi(trimmed); err == nil {
-		if secs > 0 {
-			return time.Duration(secs) * time.Second
+	if secs, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
 		}
-		return 0
+		maxSecs := int64(maxRetryAfter / time.Second)
+		if secs > maxSecs {
+			return maxRetryAfter
+		}
+		return time.Duration(secs) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) {
+		if strings.HasPrefix(trimmed, "-") {
+			return 0
+		}
+		return maxRetryAfter
 	}
 	if ts, err := http.ParseTime(trimmed); err == nil {
-		if d := time.Until(ts); d > 0 {
-			return d
+		d := time.Until(ts)
+		if d <= 0 {
+			return 0
 		}
+		if d < minRetryAfter {
+			return minRetryAfter
+		}
+		if d > maxRetryAfter {
+			return maxRetryAfter
+		}
+		return d
 	}
 	return 0
 }

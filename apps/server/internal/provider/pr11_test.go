@@ -114,6 +114,20 @@ func TestParseRetryAfterAndErrorClassification(t *testing.T) {
 	if got := ParseRetryAfter(pastDate); got != 0 {
 		t.Fatalf("past HTTP-date Retry-After = %v, want 0", got)
 	}
+	// Overflow protection (13-digit Unix ms & > int64) and [1s, 24h] clamping.
+	if got := ParseRetryAfter("1766240000000"); got != 24*time.Hour {
+		t.Fatalf("13-digit ms Retry-After = %v, want 24h clamp", got)
+	}
+	if got := ParseRetryAfter("999999999999999999999999999"); got != 24*time.Hour {
+		t.Fatalf("huge positive Retry-After = %v, want 24h clamp", got)
+	}
+	if got := ParseRetryAfter("-999999999999999999999999999"); got != 0 {
+		t.Fatalf("huge negative Retry-After = %v, want 0", got)
+	}
+	farFutureDate := time.Now().UTC().Add(72 * time.Hour).Format(http.TimeFormat)
+	if got := ParseRetryAfter(farFutureDate); got != 24*time.Hour {
+		t.Fatalf("far-future HTTP-date Retry-After = %v, want 24h clamp", got)
+	}
 
 	// Deepgram Retry-After propagation
 	dgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -167,13 +181,50 @@ func TestOpenAIHotwordQuotingPreservesCommasAndSemicolons(t *testing.T) {
 		"CoreAudio",
 		"Acme, Inc.",
 		"Smith; Jones",
+		"'90s",
+		"`backtick`",
+		"“curly”",
 		"O'Reilly",
 		"华为，深圳",
 		`Say "Hi", Inc.`,
 	})
-	want := `CoreAudio, "Acme, Inc.", "Smith; Jones", O'Reilly, "华为，深圳", "Say \"Hi\", Inc."`
+	want := `CoreAudio, "Acme, Inc.", "Smith; Jones", "'90s", "` + "`backtick`" + `", "“curly”", "O'Reilly", "华为，深圳", "Say \"Hi\", Inc."`
 	if got != want {
 		t.Fatalf("FormatOpenAIHotwordPrompt:\n got: %s\nwant: %s", got, want)
+	}
+}
+
+func TestLocalInferMonitorProbeTimeoutDefaults(t *testing.T) {
+	monRemoteCfg := NewLocalInferMonitor(LocalInferMonitorConfig{
+		URL:        "http://100.64.0.10:8090",
+		Configured: true,
+	})
+	if monRemoteCfg.ProbeTimeout() != DefaultLocalInferRemoteProbeTimeout {
+		t.Fatalf("configured remote ProbeTimeout = %v, want %v", monRemoteCfg.ProbeTimeout(), DefaultLocalInferRemoteProbeTimeout)
+	}
+
+	monLoopbackCfg := NewLocalInferMonitor(LocalInferMonitorConfig{
+		URL:        "http://127.0.0.1:8090",
+		Configured: true,
+	})
+	if monLoopbackCfg.ProbeTimeout() != DefaultLocalInferRemoteProbeTimeout {
+		t.Fatalf("configured loopback ProbeTimeout = %v, want %v", monLoopbackCfg.ProbeTimeout(), DefaultLocalInferRemoteProbeTimeout)
+	}
+
+	monRemoteUnconfigured := NewLocalInferMonitor(LocalInferMonitorConfig{
+		URL:        "http://100.64.0.10:8090",
+		Configured: false,
+	})
+	if monRemoteUnconfigured.ProbeTimeout() != DefaultLocalInferRemoteProbeTimeout {
+		t.Fatalf("unconfigured remote ProbeTimeout = %v, want %v", monRemoteUnconfigured.ProbeTimeout(), DefaultLocalInferRemoteProbeTimeout)
+	}
+
+	monAutoDiscover := NewLocalInferMonitor(LocalInferMonitorConfig{
+		URL:        "http://127.0.0.1:8090",
+		Configured: false,
+	})
+	if monAutoDiscover.ProbeTimeout() != DefaultLocalInferProbeTimeout {
+		t.Fatalf("unconfigured loopback ProbeTimeout = %v, want %v", monAutoDiscover.ProbeTimeout(), DefaultLocalInferProbeTimeout)
 	}
 }
 
