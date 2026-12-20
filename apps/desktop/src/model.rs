@@ -59,6 +59,7 @@ pub struct SettingsBaseline {
     pub disabled_builtin_meeting_apps: Vec<String>,
     pub meeting_whitelist: Vec<String>,
     pub whitelist_trigger_hold_secs: u64,
+    pub capture_meeting_window_title: bool,
     pub load_error: Option<String>,
 }
 
@@ -86,6 +87,7 @@ impl SettingsBaseline {
             disabled_builtin_meeting_apps: normalized.disabled_builtin_meeting_apps,
             meeting_whitelist: normalized.meeting_whitelist,
             whitelist_trigger_hold_secs: normalized.whitelist_trigger_hold_secs,
+            capture_meeting_window_title: normalized.capture_meeting_window_title,
             load_error: None,
         }
     }
@@ -168,6 +170,7 @@ pub struct SettingsDraft {
     pub meeting_whitelist: Vec<String>,
     pub whitelist_trigger_hold_secs: String,
     pub whitelist_input: String,
+    pub capture_meeting_window_title: bool,
 }
 
 impl fmt::Debug for SettingsDraft {
@@ -207,6 +210,10 @@ impl fmt::Debug for SettingsDraft {
                 &self.whitelist_trigger_hold_secs,
             )
             .field("whitelist_input", &self.whitelist_input)
+            .field(
+                "capture_meeting_window_title",
+                &self.capture_meeting_window_title,
+            )
             .finish()
     }
 }
@@ -237,6 +244,7 @@ impl SettingsDraft {
             meeting_whitelist: normalized.meeting_whitelist,
             whitelist_trigger_hold_secs: normalized.whitelist_trigger_hold_secs.to_string(),
             whitelist_input: String::new(),
+            capture_meeting_window_title: normalized.capture_meeting_window_title,
         }
     }
 
@@ -535,6 +543,9 @@ impl SettingsDraft {
             whitelist_trigger_hold_secs: (whitelist_trigger_hold_secs
                 != baseline.whitelist_trigger_hold_secs)
                 .then_some(whitelist_trigger_hold_secs),
+            capture_meeting_window_title: (self.capture_meeting_window_title
+                != baseline.capture_meeting_window_title)
+                .then_some(self.capture_meeting_window_title),
         };
         patch.validate().map_err(|e| e.to_string())?;
 
@@ -555,6 +566,7 @@ impl SettingsDraft {
             disabled_builtin_meeting_apps: baseline.disabled_builtin_meeting_apps.clone(),
             meeting_whitelist: baseline.meeting_whitelist.clone(),
             whitelist_trigger_hold_secs: baseline.whitelist_trigger_hold_secs,
+            capture_meeting_window_title: baseline.capture_meeting_window_title,
         };
         preview.apply_patch(&patch).map_err(|e| {
             let msg = e.to_string();
@@ -643,6 +655,7 @@ impl SettingsDraft {
             || self.meeting_whitelist != baseline.meeting_whitelist
             || self.whitelist_trigger_hold_secs.trim()
                 != baseline.whitelist_trigger_hold_secs.to_string()
+            || self.capture_meeting_window_title != baseline.capture_meeting_window_title
     }
 }
 
@@ -704,6 +717,7 @@ pub struct FieldRevisions {
     pub disabled_builtin_meeting_apps: u64,
     pub meeting_whitelist: u64,
     pub whitelist_trigger_hold_secs: u64,
+    pub capture_meeting_window_title: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -964,6 +978,9 @@ fn replay_scalar_edits(
     if to_revs.whitelist_trigger_hold_secs != from_revs.whitelist_trigger_hold_secs {
         target.whitelist_trigger_hold_secs = source.whitelist_trigger_hold_secs.clone();
     }
+    if to_revs.capture_meeting_window_title != from_revs.capture_meeting_window_title {
+        target.capture_meeting_window_title = source.capture_meeting_window_title;
+    }
 }
 
 /// Manages the Settings baseline, editable draft, per-field revision counters, and serialized
@@ -1129,6 +1146,106 @@ impl SettingsFormState {
 
     pub fn edit_whitelist_input(&mut self, next: String) {
         self.draft.whitelist_input = next;
+    }
+
+    pub fn edit_capture_meeting_window_title(&mut self, next: bool) {
+        self.draft.capture_meeting_window_title = next;
+        self.revs.capture_meeting_window_title =
+            self.revs.capture_meeting_window_title.wrapping_add(1);
+    }
+
+    /// Merges externally modified non-credential fields from `config.json` while the Settings
+    /// window is open, preserving any unsaved user edits on individual fields and never touching
+    /// or leaking credential fields (`server_url`, `auth_token_input`, `clear_auth_token`, or
+    /// `disk_credential_fingerprint`). Returns `true` if any visible non-credential field changed.
+    pub fn merge_external_non_credential_reload(
+        &mut self,
+        res: anyhow::Result<RecorderConfig>,
+    ) -> bool {
+        if self.is_save_in_flight() {
+            return false;
+        }
+        let Ok(cfg) = res else {
+            return false;
+        };
+        let next_base = SettingsBaseline::from_config(&cfg);
+        let next_draft = SettingsDraft::from_config(&cfg);
+        let mut changed = false;
+
+        macro_rules! merge_eq_field {
+            ($field:ident) => {
+                if self.baseline.$field != next_base.$field {
+                    let user_dirty = self.draft.$field != self.baseline.$field;
+                    self.baseline.$field = next_base.$field.clone();
+                    if !user_dirty {
+                        self.draft.$field = next_draft.$field.clone();
+                        changed = true;
+                    }
+                }
+            };
+        }
+
+        macro_rules! merge_str_field {
+            ($field:ident, $base_str:expr) => {
+                if self.baseline.$field != next_base.$field {
+                    let user_dirty = self.draft.$field.trim() != $base_str;
+                    self.baseline.$field = next_base.$field;
+                    if !user_dirty {
+                        self.draft.$field = next_draft.$field.clone();
+                        changed = true;
+                    }
+                }
+            };
+        }
+
+        macro_rules! merge_set_field {
+            ($field:ident) => {
+                if self.baseline.$field != next_base.$field {
+                    let old_base_set: BTreeSet<String> =
+                        self.baseline.$field.iter().cloned().collect();
+                    let old_draft_set: BTreeSet<String> =
+                        self.draft.$field.iter().cloned().collect();
+                    let user_added: BTreeSet<String> =
+                        old_draft_set.difference(&old_base_set).cloned().collect();
+                    let user_removed: BTreeSet<String> =
+                        old_base_set.difference(&old_draft_set).cloned().collect();
+                    let mut merged = next_base.$field.clone();
+                    replay_set_edits(&mut merged, &user_added, &user_removed);
+                    self.baseline.$field = next_base.$field.clone();
+                    if self.draft.$field != merged {
+                        self.draft.$field = merged;
+                        changed = true;
+                    }
+                }
+            };
+        }
+
+        merge_eq_field!(retain_uploaded);
+        merge_eq_field!(auto_detect);
+        merge_str_field!(preroll_secs, self.baseline.preroll_secs.to_string());
+        if self.baseline.end_grace_secs.to_bits() != next_base.end_grace_secs.to_bits() {
+            let user_dirty =
+                self.draft.end_grace_secs.trim() != format_grace_secs(self.baseline.end_grace_secs);
+            self.baseline.end_grace_secs = next_base.end_grace_secs;
+            if !user_dirty {
+                self.draft.end_grace_secs = next_draft.end_grace_secs.clone();
+                changed = true;
+            }
+        }
+        merge_str_field!(chunk_secs, self.baseline.chunk_secs.to_string());
+        merge_eq_field!(use_default_blacklist);
+        merge_set_field!(disabled_builtin_blacklist);
+        merge_set_field!(custom_blacklist);
+        merge_eq_field!(use_builtin_meeting_apps);
+        merge_set_field!(disabled_builtin_meeting_apps);
+        merge_set_field!(meeting_whitelist);
+        merge_str_field!(
+            whitelist_trigger_hold_secs,
+            self.baseline.whitelist_trigger_hold_secs.to_string()
+        );
+        merge_eq_field!(capture_meeting_window_title);
+
+        changed
     }
 
     fn record_bl_custom_added(&mut self, app: &str) {
@@ -1895,6 +2012,18 @@ pub struct QuickStartDraft {
 }
 
 impl QuickStartDraft {
+    fn parsed_tags(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut tags = Vec::new();
+        for raw in self.tags_input.split([',', ';', '，']) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                tags.push(trimmed.to_owned());
+            }
+        }
+        tags
+    }
+
     pub fn into_start_args(&self) -> (Option<String>, Vec<String>) {
         let title_hint = {
             let t = self.title_hint.trim();
@@ -1904,15 +2033,14 @@ impl QuickStartDraft {
                 Some(t.to_owned())
             }
         };
-        let mut seen = BTreeSet::new();
-        let mut tags = Vec::new();
-        for raw in self.tags_input.split([',', ';', '，']) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
-                tags.push(trimmed.to_owned());
-            }
-        }
-        (title_hint, tags)
+        (title_hint, self.parsed_tags())
+    }
+
+    /// Converts the draft into arguments for Quick Note metadata updates, preserving `Some("")`
+    /// when the title field is blank so an unwanted/auto-captured local `title_hint` can be
+    /// explicitly cleared instead of silently keeping the previous value.
+    pub fn into_quick_note_args(&self) -> (Option<String>, Vec<String>) {
+        (Some(self.title_hint.trim().to_owned()), self.parsed_tags())
     }
 }
 
@@ -2807,6 +2935,80 @@ pub fn auto_detect_card_presentation(
     }
 }
 
+/// Tracks which uploaded sessions have already triggered a summary-ready desktop notification
+/// so the user is notified gently once per completed session without duplicates across polls.
+#[derive(Debug, Default, Clone)]
+pub struct SummaryReadyNotifierState {
+    notified_session_ids: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryReadyEvent {
+    pub session_id: String,
+    pub server_url: String,
+    pub title: String,
+}
+
+impl SummaryReadyNotifierState {
+    pub fn observe(&mut self, status: &RuntimeStatusSnapshot) -> Option<SummaryReadyEvent> {
+        for rec in &status.recent_uploads {
+            if rec.job_status == "done"
+                && !rec.summary_ready_notified
+                && !self.notified_session_ids.contains(&rec.session_id)
+            {
+                self.notified_session_ids.insert(rec.session_id.clone());
+                let title = rec
+                    .summary_title
+                    .as_deref()
+                    .or(rec.title_hint.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&rec.source_app)
+                    .to_owned();
+                return Some(SummaryReadyEvent {
+                    session_id: rec.session_id.clone(),
+                    server_url: rec.server_url.clone(),
+                    title,
+                });
+            }
+        }
+        None
+    }
+}
+
+pub fn latest_ready_summary_for_status(
+    status: &RuntimeStatusSnapshot,
+) -> Option<SummaryReadyEvent> {
+    let rec = status
+        .recent_uploads
+        .iter()
+        .find(|r| r.job_status == "done")?;
+    let valid_url = crate::platform::validate_http_url(&rec.server_url).ok()?;
+    let title = rec
+        .summary_title
+        .as_deref()
+        .or(rec.title_hint.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&rec.source_app)
+        .to_owned();
+    Some(SummaryReadyEvent {
+        session_id: rec.session_id.clone(),
+        server_url: valid_url,
+        title,
+    })
+}
+
+pub fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if (bytes as f64) >= MIB {
+        format!("{:.1} MB", (bytes as f64) / MIB)
+    } else if (bytes as f64) >= KIB {
+        format!("{:.0} KB", (bytes as f64) / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Structural deduplication key for macOS `set_tray(...)` updates.
 /// Used inside `computed(...)` so unchanged ticks never trigger reactive `effect` cleanup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2818,6 +3020,11 @@ pub struct TrayRenderKey {
     pub outbox_pending: usize,
     pub outbox_failed: usize,
     pub outbox_flushing: bool,
+    pub active_upload_percent: Option<u8>,
+    pub outbox_last_error: Option<String>,
+    pub latest_ready_session_id: Option<String>,
+    pub latest_ready_title: Option<String>,
+    pub has_recent_session: bool,
     pub background_sealing_count: usize,
     pub auto_detect: bool,
     pub capture_unavailable: bool,
@@ -2851,6 +3058,7 @@ impl TrayRenderKey {
         } else {
             None
         };
+        let ready_summary = latest_ready_summary_for_status(status);
         Self {
             locale,
             state: status.state.clone(),
@@ -2859,6 +3067,11 @@ impl TrayRenderKey {
             outbox_pending: status.outbox_pending,
             outbox_failed: status.outbox_failed,
             outbox_flushing: status.outbox_flushing,
+            active_upload_percent: status.active_upload.as_ref().map(|u| u.percent),
+            outbox_last_error: status.outbox_last_error.clone(),
+            latest_ready_session_id: ready_summary.as_ref().map(|s| s.session_id.clone()),
+            latest_ready_title: ready_summary.map(|s| s.title),
+            has_recent_session: status.recent_session.is_some(),
             background_sealing_count: status.background_sealing_count,
             auto_detect: status.auto_detect,
             capture_unavailable: status.is_microphone_unavailable(),
@@ -2924,6 +3137,16 @@ pub fn primary_alert(alerts: &[PlatformAlert]) -> Option<&PlatformAlert> {
                 .iter()
                 .find(|a| a.kind == PlatformAlertKind::MicrophoneUnavailable)
         })
+        .or_else(|| {
+            alerts
+                .iter()
+                .find(|a| a.kind == PlatformAlertKind::UploadAuthFailed)
+        })
+        .or_else(|| {
+            alerts
+                .iter()
+                .find(|a| a.kind == PlatformAlertKind::UploadServerOffline)
+        })
         .or_else(|| alerts.first())
 }
 
@@ -2935,6 +3158,14 @@ pub fn localized_alert_display(alert: &PlatformAlert, locale: Locale) -> (String
         PlatformAlertKind::MicrophoneUnavailable => (
             t.alert_mic_unavailable_title.to_owned(),
             t.alert_mic_unavailable_message.to_owned(),
+        ),
+        PlatformAlertKind::UploadAuthFailed => (
+            t.alert_upload_auth_failed_title.to_owned(),
+            t.alert_upload_auth_failed_message.to_owned(),
+        ),
+        PlatformAlertKind::UploadServerOffline => (
+            t.alert_upload_server_offline_title.to_owned(),
+            t.alert_upload_server_offline_message.to_owned(),
         ),
         _ => match locale {
             Locale::En => (alert.title.clone(), alert.message.clone()),
@@ -2950,6 +3181,14 @@ pub fn localized_alert_display(alert: &PlatformAlert, locale: Locale) -> (String
                 PlatformAlertKind::MicrophoneUnavailable => (
                     t.alert_mic_unavailable_title.to_owned(),
                     t.alert_mic_unavailable_message.to_owned(),
+                ),
+                PlatformAlertKind::UploadAuthFailed => (
+                    t.alert_upload_auth_failed_title.to_owned(),
+                    t.alert_upload_auth_failed_message.to_owned(),
+                ),
+                PlatformAlertKind::UploadServerOffline => (
+                    t.alert_upload_server_offline_title.to_owned(),
+                    t.alert_upload_server_offline_message.to_owned(),
                 ),
                 PlatformAlertKind::CaptureWarning => {
                     let title = match alert.title.as_str() {
@@ -3061,11 +3300,13 @@ impl TrayPresentation {
             t.tray_status_idle_auto_off.to_owned()
         };
 
-        let outbox_menu_label = locale.fmt_tray_outbox_status(
+        let outbox_menu_label = locale.fmt_tray_outbox_telemetry(
             status.outbox_pending,
             status.outbox_failed,
             status.background_sealing_count,
             status.outbox_flushing,
+            status.active_upload.as_ref().map(|u| u.percent),
+            status.outbox_last_error.as_deref(),
         );
 
         let alert_menu_label = top_alert_title
@@ -6537,5 +6778,207 @@ mod tests {
 
         runtime.shutdown_and_join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_cli_config_refresh_updates_non_credential_fields_without_clobbering_edits_or_leaking_credentials()
+    {
+        let initial = RecorderConfig {
+            server_url: Some("https://old.example.com".to_owned()),
+            auth_token: Some("old-secret-token".to_owned()),
+            preroll_secs: 10,
+            chunk_secs: 60,
+            capture_meeting_window_title: false,
+            ..RecorderConfig::default()
+        };
+
+        let mut form = SettingsFormState::from_load_result(Ok(initial));
+        let original_fp = form.baseline.disk_credential_fingerprint.clone();
+
+        // User has unsaved edits on `chunk_secs` and `auth_token_input`, while `preroll_secs`
+        // and `capture_meeting_window_title` are untouched.
+        form.edit_chunk_secs("120".to_owned());
+        form.edit_auth_token_input("user-typing-new-token".to_owned());
+
+        let external_disk = RecorderConfig {
+            server_url: Some("https://cli-changed.example.com".to_owned()),
+            auth_token: Some("cli-secret-token".to_owned()),
+            preroll_secs: 25,
+            chunk_secs: 45,
+            capture_meeting_window_title: true,
+            custom_blacklist: vec!["com.spotify.client".to_owned()],
+            ..RecorderConfig::default()
+        };
+
+        let changed = form.merge_external_non_credential_reload(Ok(external_disk));
+        assert!(changed);
+
+        // Untouched non-credential fields refreshed cleanly:
+        assert_eq!(form.draft.preroll_secs, "25");
+        assert!(form.draft.capture_meeting_window_title);
+        assert_eq!(form.draft.custom_blacklist, vec!["com.spotify.client"]);
+
+        // User's unsaved edit on `chunk_secs` is preserved (not clobbered):
+        assert_eq!(form.draft.chunk_secs, "120");
+        assert_eq!(form.baseline.chunk_secs, 45);
+
+        // Credential fields & stale-credential guard fingerprint are untouched and never leaked:
+        assert_eq!(form.draft.server_url, "https://old.example.com");
+        assert_eq!(form.draft.auth_token_input, "user-typing-new-token");
+        assert!(!form.draft.auth_token_input.contains("cli-secret-token"));
+        assert_eq!(form.baseline.disk_credential_fingerprint, original_fp);
+    }
+
+    #[test]
+    fn summary_ready_notifier_fires_once_and_builds_canonical_detail_url() {
+        let mut notifier = SummaryReadyNotifierState::default();
+        let startup = RuntimeStartupArgs::new(PathBuf::from("/tmp/heard-summary-notifier-test"));
+        let mut status = RuntimeStatusSnapshot::initial(&startup, &RecorderConfig::default(), true);
+        status.recent_uploads = vec![heard_recorder::outbox::UploadedSessionRecord {
+            session_client_id: "client-1".to_owned(),
+            server_url: "https://heard.example.com/".to_owned(),
+            session_id: "sess_99".to_owned(),
+            job_id: "job_99".to_owned(),
+            source_app: "zoom".to_owned(),
+            title_hint: Some("Sprint Review".to_owned()),
+            tags: vec!["eng".to_owned()],
+            ended_at: None,
+            uploaded_at: "2026-12-20T10:00:00Z".to_owned(),
+            deduplicated: false,
+            job_status: "running".to_owned(),
+            job_stage: Some("summarizing".to_owned()),
+            failed_stage: None,
+            summary_title: None,
+            summary_ready_notified: false,
+            echo_detected: false,
+            echo_warning: None,
+        }];
+        assert_eq!(notifier.observe(&status), None);
+        assert_eq!(latest_ready_summary_for_status(&status), None);
+
+        status.recent_uploads[0].job_status = "done".to_owned();
+        status.recent_uploads[0].summary_title = Some("Q4 Sprint Review".to_owned());
+
+        let ev = notifier
+            .observe(&status)
+            .expect("must emit summary-ready event once when job reaches done");
+        assert_eq!(ev.session_id, "sess_99");
+        assert_eq!(ev.title, "Q4 Sprint Review");
+        assert_eq!(
+            notifier.observe(&status),
+            None,
+            "must not emit duplicate notification for the same session"
+        );
+
+        let ready = latest_ready_summary_for_status(&status).expect("latest ready summary");
+        assert_eq!(
+            crate::platform::build_session_detail_url(&ready.server_url, &ready.session_id)
+                .unwrap(),
+            "https://heard.example.com/#session=sess_99"
+        );
+    }
+
+    #[test]
+    fn upload_auth_failed_and_offline_alerts_localize_in_en_and_zh() {
+        let auth_alert = PlatformAlert {
+            kind: PlatformAlertKind::UploadAuthFailed,
+            title: "Server Authentication Failed (401)".to_owned(),
+            message: "401".to_owned(),
+            silent_secs: None,
+        };
+        let offline_alert = PlatformAlert {
+            kind: PlatformAlertKind::UploadServerOffline,
+            title: "Offline".to_owned(),
+            message: "offline".to_owned(),
+            silent_secs: None,
+        };
+        let (en_auth_t, _) = localized_alert_display(&auth_alert, Locale::En);
+        let (zh_auth_t, _) = localized_alert_display(&auth_alert, Locale::ZhCn);
+        assert!(en_auth_t.contains("401"));
+        assert!(zh_auth_t.contains("401"));
+
+        let (en_off_t, _) = localized_alert_display(&offline_alert, Locale::En);
+        let (zh_off_t, _) = localized_alert_display(&offline_alert, Locale::ZhCn);
+        assert!(en_off_t.contains("Unreachable"));
+        assert!(zh_off_t.contains("不可达"));
+
+        let alerts = [offline_alert, auth_alert];
+        let picked = primary_alert(&alerts).unwrap();
+        assert_eq!(picked.kind, PlatformAlertKind::UploadAuthFailed);
+    }
+
+    #[test]
+    fn quick_note_draft_into_quick_note_args_preserves_empty_title_for_clearing() {
+        let cleared = QuickStartDraft {
+            title_hint: "   ".to_owned(),
+            tags_input: "eng, review".to_owned(),
+        };
+        assert_eq!(
+            cleared.into_start_args(),
+            (None, vec!["eng".to_owned(), "review".to_owned()])
+        );
+        assert_eq!(
+            cleared.into_quick_note_args(),
+            (Some(String::new()), vec!["eng".to_owned(), "review".to_owned()])
+        );
+    }
+
+    #[test]
+    fn merge_external_non_credential_reload_three_way_merges_set_fields() {
+        let initial_disk = RecorderConfig {
+            custom_blacklist: vec!["com.a".to_owned()],
+            disabled_builtin_blacklist: vec!["spotify".to_owned()],
+            meeting_whitelist: vec!["com.meet.a".to_owned()],
+            disabled_builtin_meeting_apps: vec!["zoom".to_owned()],
+            ..RecorderConfig::default()
+        };
+        let mut form = SettingsFormState::from_load_result(Ok(initial_disk.clone()));
+
+        // User makes unsaved edits: adds `com.b` to custom_blacklist, removes `com.meet.a` and
+        // adds `com.meet.b` in meeting_whitelist.
+        form.draft.custom_blacklist = vec!["com.a".to_owned(), "com.b".to_owned()];
+        form.draft.meeting_whitelist = vec!["com.meet.b".to_owned()];
+
+        // Meanwhile an external CLI adds `com.cli` to custom_blacklist and `com.meet.cli` to
+        // meeting_whitelist.
+        let external_disk = RecorderConfig {
+            custom_blacklist: vec!["com.a".to_owned(), "com.cli".to_owned()],
+            disabled_builtin_blacklist: vec!["spotify".to_owned(), "music".to_owned()],
+            meeting_whitelist: vec!["com.meet.a".to_owned(), "com.meet.cli".to_owned()],
+            disabled_builtin_meeting_apps: vec!["zoom".to_owned()],
+            ..initial_disk
+        };
+
+        assert!(form.merge_external_non_credential_reload(Ok(external_disk)));
+        assert_eq!(
+            form.baseline.custom_blacklist,
+            vec!["com.a".to_owned(), "com.cli".to_owned()]
+        );
+        assert_eq!(
+            form.draft.custom_blacklist,
+            vec!["com.a".to_owned(), "com.b".to_owned(), "com.cli".to_owned()]
+        );
+        assert_eq!(
+            form.draft.disabled_builtin_blacklist,
+            vec!["music".to_owned(), "spotify".to_owned()]
+        );
+        assert_eq!(
+            form.baseline.meeting_whitelist,
+            vec!["com.meet.a".to_owned(), "com.meet.cli".to_owned()]
+        );
+        assert_eq!(
+            form.draft.meeting_whitelist,
+            vec!["com.meet.b".to_owned(), "com.meet.cli".to_owned()]
+        );
+
+        // Saving must emit ONLY the user's delta and NEVER revert the external CLI's additions.
+        let delta = form
+            .draft
+            .build_save_delta(&form.baseline, Locale::En)
+            .expect("valid delta");
+        assert_eq!(delta.blacklist.added_apps, vec!["com.b".to_owned()]);
+        assert!(delta.blacklist.removed_apps.is_empty());
+        assert_eq!(delta.whitelist.added_apps, vec!["com.meet.b".to_owned()]);
+        assert_eq!(delta.whitelist.removed_apps, vec!["com.meet.a".to_owned()]);
     }
 }

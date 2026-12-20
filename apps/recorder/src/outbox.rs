@@ -1,9 +1,10 @@
 use crate::chunker::outbox_root;
 use crate::encoder::{AUDIO_FILE_OGG, CODEC_OGG_OPUS};
 use crate::meta::{
-    IngestMeta, format_rfc3339_utc, hex_encode_lower, now_utc, parse_strict_rfc3339, sync_dir,
-    write_atomic_file,
+    IngestMeta, format_rfc3339_utc, hex_encode_lower, now_utc, parse_strict_rfc3339,
+    read_file_retry_windows, sync_dir, write_atomic_file, write_atomic_file_with_mode,
 };
+use crate::uploader::classify_safe_error_summary;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,6 +17,9 @@ use time::OffsetDateTime;
 
 const META_FILE_NAME: &str = "meta.json";
 const UPLOAD_STATE_FILE_NAME: &str = "upload_state.json";
+const UPLOAD_RECEIPT_FILE_NAME: &str = "upload_receipt.json";
+const RECENT_UPLOADS_FILE_NAME: &str = "recent_uploads.json";
+const MAX_RECENT_UPLOADS: usize = 20;
 const LEGACY_UPLOAD_LOCK_FILE_NAME: &str = ".upload.lock";
 const SESSION_LOCKS_DIR_NAME: &str = ".locks";
 const UPLOADED_DIR_NAME: &str = "uploaded";
@@ -33,6 +37,19 @@ fn path_identity(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
+fn validate_session_client_id(session_id: &str) -> Result<()> {
+    if session_id.is_empty()
+        || session_id.starts_with('.')
+        || session_id.contains('/')
+        || session_id.contains('\\')
+        || session_id.contains("..")
+        || session_id.contains('\0')
+    {
+        anyhow::bail!("invalid outbox session_id: {:?}", session_id);
+    }
+    Ok(())
+}
+
 pub struct OutboxSessionLock {
     _file: File,
 }
@@ -42,14 +59,7 @@ impl OutboxSessionLock {
     /// Shared by both the uploader and crash recovery so an outbox directory cannot be
     /// quarantined or replaced while an upload of the same session is in flight.
     pub fn try_acquire_session(outbox_root: &Path, session_id: &str) -> Result<Option<Self>> {
-        if session_id.is_empty()
-            || session_id.starts_with('.')
-            || session_id.contains('/')
-            || session_id.contains('\\')
-            || session_id.contains("..")
-        {
-            anyhow::bail!("invalid outbox session_id for lock: {:?}", session_id);
-        }
+        validate_session_client_id(session_id)?;
 
         let locks_dir = outbox_root.join(SESSION_LOCKS_DIR_NAME);
         fs::create_dir_all(&locks_dir)
@@ -98,6 +108,38 @@ impl OutboxSessionLock {
             };
             if fd_meta.dev() != path_meta.dev() || fd_meta.ino() != path_meta.ino() {
                 return Ok(None);
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
+            use windows::Win32::Storage::FileSystem::{
+                LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+            };
+            use windows::Win32::System::IO::OVERLAPPED;
+
+            let mut overlapped = OVERLAPPED::default();
+            // SAFETY: `file.as_raw_handle()` is a valid open Win32 file handle owned by `file`,
+            // and `overlapped` is zero-initialized on the stack.
+            let res = unsafe {
+                LockFileEx(
+                    HANDLE(file.as_raw_handle()),
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    Some(0),
+                    1,
+                    0,
+                    &mut overlapped,
+                )
+            };
+            if let Err(err) = res {
+                if err.code() == ERROR_LOCK_VIOLATION.to_hresult() {
+                    return Ok(None);
+                }
+                return Err(err).with_context(|| {
+                    format!("failed to acquire LockFileEx on {}", lock_path.display())
+                });
             }
         }
 
@@ -239,11 +281,145 @@ impl OutboxEntry {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxSummary {
     pub pending: usize,
     pub failed_permanent: usize,
     pub total: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub auth_failed: bool,
+    #[serde(default)]
+    pub server_offline: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadReceipt {
+    pub session_client_id: String,
+    pub session_id: String,
+    pub job_id: String,
+    pub uploaded_at: String,
+    pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadedSessionRecord {
+    pub session_client_id: String,
+    pub server_url: String,
+    pub session_id: String,
+    pub job_id: String,
+    pub source_app: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    pub uploaded_at: String,
+    pub deduplicated: bool,
+    #[serde(default)]
+    pub job_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_title: Option<String>,
+    #[serde(default)]
+    pub summary_ready_notified: bool,
+    #[serde(default)]
+    pub echo_detected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub echo_warning: Option<String>,
+}
+
+impl UploadedSessionRecord {
+    pub fn is_terminal_job_status(&self) -> bool {
+        matches!(
+            self.job_status.as_str(),
+            "done" | "done_empty" | "failed" | "cancelled" | "not_found"
+        )
+    }
+
+    pub fn session_timestamp(&self) -> &str {
+        self.ended_at.as_deref().unwrap_or(&self.uploaded_at)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RecentUploadsStore {
+    path: PathBuf,
+}
+
+impl RecentUploadsStore {
+    pub fn new(data_dir: &Path) -> Self {
+        Self {
+            path: data_dir.join(RECENT_UPLOADS_FILE_NAME),
+        }
+    }
+
+    pub fn load(&self) -> Vec<UploadedSessionRecord> {
+        let Ok(bytes) = read_file_retry_windows(&self.path) else {
+            return Vec::new();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    pub fn save(&self, records: &[UploadedSessionRecord]) -> Result<()> {
+        let capped: Vec<&UploadedSessionRecord> =
+            records.iter().take(MAX_RECENT_UPLOADS).collect();
+        let bytes = serde_json::to_vec_pretty(&capped)
+            .context("failed to serialize recent_uploads.json")?;
+        write_atomic_file_with_mode(&self.path, &bytes, Some(0o600))
+    }
+
+    pub fn record_upload(&self, record: UploadedSessionRecord) -> Result<Vec<UploadedSessionRecord>> {
+        let mut records = self.load();
+        records.retain(|r| {
+            r.session_client_id != record.session_client_id && r.session_id != record.session_id
+        });
+        records.insert(0, record);
+        records.truncate(MAX_RECENT_UPLOADS);
+        self.save(&records)?;
+        Ok(records)
+    }
+
+    pub fn update_by_session_id<F>(&self, session_id: &str, mut f: F) -> Result<bool>
+    where
+        F: FnMut(&mut UploadedSessionRecord),
+    {
+        let mut records = self.load();
+        let mut updated = false;
+        for rec in &mut records {
+            if rec.session_id == session_id {
+                f(rec);
+                updated = true;
+            }
+        }
+        if updated {
+            self.save(&records)?;
+        }
+        Ok(updated)
+    }
+
+    pub fn update_by_job_id<F>(&self, job_id: &str, mut f: F) -> Result<bool>
+    where
+        F: FnMut(&mut UploadedSessionRecord),
+    {
+        let mut records = self.load();
+        let mut updated = false;
+        for rec in &mut records {
+            if rec.job_id == job_id {
+                f(rec);
+                updated = true;
+            }
+        }
+        if updated {
+            self.save(&records)?;
+        }
+        Ok(updated)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -254,6 +430,10 @@ pub struct Outbox {
 impl Outbox {
     pub fn new(data_dir: PathBuf) -> Self {
         Self { data_dir }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     pub fn root(&self) -> PathBuf {
@@ -410,13 +590,97 @@ impl Outbox {
             total: entries.len(),
             ..OutboxSummary::default()
         };
+        let mut latest_err: Option<String> = None;
         for entry in entries {
             match entry.state.status {
                 UploadStatus::Pending => summary.pending += 1,
                 UploadStatus::FailedPermanent => summary.failed_permanent += 1,
             }
+            if let Some(ref raw_err) = entry.state.last_error {
+                let safe = classify_safe_error_summary(raw_err);
+                if matches!(
+                    safe.as_str(),
+                    "http_401_unauthorized" | "http_403_forbidden"
+                ) {
+                    summary.auth_failed = true;
+                } else if matches!(
+                    safe.as_str(),
+                    "network_or_io_error" | "http_5xx_server_error" | "http_408_request_timeout"
+                ) {
+                    summary.server_offline = true;
+                }
+                latest_err = Some(safe);
+            }
         }
+        summary.last_error = latest_err;
         Ok(summary)
+    }
+
+    pub fn reset_failed_permanent(&self) -> Result<usize> {
+        let entries = self.list()?;
+        let mut reset_count = 0usize;
+        for candidate in entries {
+            if candidate.state.status != UploadStatus::FailedPermanent {
+                continue;
+            }
+            let Some(_lock) = OutboxSessionLock::try_acquire(&candidate.dir)? else {
+                continue;
+            };
+            let Some(reloaded) = self.reload_entry(&candidate.dir)? else {
+                continue;
+            };
+            if reloaded.state.status != UploadStatus::FailedPermanent {
+                continue;
+            }
+            self.save_state(&reloaded, &UploadState::new_pending())?;
+            reset_count += 1;
+        }
+        Ok(reset_count)
+    }
+
+    pub fn update_entry_metadata(
+        &self,
+        session_client_id: &str,
+        title_hint: Option<String>,
+        tags: Option<Vec<String>>,
+    ) -> Result<bool> {
+        validate_session_client_id(session_client_id)?;
+        let entry_dir = self.root().join(session_client_id);
+        let Some(_lock) = OutboxSessionLock::try_acquire(&entry_dir)? else {
+            return Ok(false);
+        };
+        let Some(mut entry) = self.reload_entry(&entry_dir)? else {
+            return Ok(false);
+        };
+        if let Some(raw_title) = title_hint {
+            let trimmed = raw_title.trim().to_owned();
+            entry.meta.title_hint = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        if let Some(raw_tags) = tags {
+            let cleaned: Vec<String> = raw_tags
+                .into_iter()
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty())
+                .collect();
+            entry.meta.tags = if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned)
+            };
+        }
+        let bytes = entry.meta.to_validated_json_bytes()?;
+        write_atomic_file(&entry.dir.join(META_FILE_NAME), &bytes)?;
+        Ok(true)
+    }
+
+    pub fn write_upload_receipt(&self, dest_dir: &Path, receipt: &UploadReceipt) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(receipt)
+            .context("failed to serialize upload_receipt.json")?;
+        write_atomic_file(&dest_dir.join(UPLOAD_RECEIPT_FILE_NAME), &bytes)
     }
 
     pub fn due_entries(&self, now: OffsetDateTime, ignore_backoff: bool) -> Result<Vec<OutboxEntry>> {
@@ -926,6 +1190,157 @@ mod tests {
             !dest2.join("upload_state.json").exists(),
             "dedup retained directory must also remove stale upload_state.json"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_failed_permanent_summary_classification_and_metadata_update_work() {
+        use crate::meta::SealedSessionMetaParams;
+
+        let dir = std::env::temp_dir().join(format!(
+            "heard-outbox-retry-meta-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let outbox = Outbox::new(dir.clone());
+        let sid = "550e8400-e29b-41d4-a716-446655440955".to_owned();
+        let entry_dir = outbox.root().join(&sid);
+        fs::create_dir_all(&entry_dir).unwrap();
+
+        let ogg_bytes = b"ogg-payload-for-retry-test";
+        let ogg_sha = hex_encode_lower(&Sha256::digest(ogg_bytes));
+        let now = now_utc();
+        let meta = IngestMeta::for_sealed_desktop_session(SealedSessionMetaParams {
+            session_client_id: sid.clone(),
+            source_app: "feishu".to_owned(),
+            sample_rate_hz: 48_000,
+            started_at: now - time::Duration::seconds(10),
+            ended_at: now,
+            duration_ms: 10_000,
+            sha256: ogg_sha,
+            title_hint: None,
+            tags: Vec::new(),
+        })
+        .unwrap();
+        fs::write(entry_dir.join("audio.ogg"), ogg_bytes).unwrap();
+        fs::write(
+            entry_dir.join("meta.json"),
+            meta.to_validated_json_bytes().unwrap(),
+        )
+        .unwrap();
+
+        let entry = outbox.reload_entry(&entry_dir).unwrap().unwrap();
+        let mut perm = UploadState::new_pending();
+        perm.record_permanent_failure("authentication error (HTTP 401): secret-token-leaked");
+        outbox.save_state(&entry, &perm).unwrap();
+
+        let summary = outbox.summary().unwrap();
+        assert_eq!(summary.failed_permanent, 1);
+        assert!(summary.auth_failed);
+        assert_eq!(summary.last_error.as_deref(), Some("http_401_unauthorized"));
+        assert!(
+            !summary
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("secret-token-leaked")
+        );
+
+        assert!(
+            outbox
+                .update_entry_metadata(
+                    &sid,
+                    Some("Design Review".to_owned()),
+                    Some(vec!["arch".to_owned(), "  ".to_owned(), "v2".to_owned()]),
+                )
+                .unwrap()
+        );
+        let updated = outbox.reload_entry(&entry_dir).unwrap().unwrap();
+        assert_eq!(updated.meta.title_hint.as_deref(), Some("Design Review"));
+        assert_eq!(
+            updated.meta.tags,
+            Some(vec!["arch".to_owned(), "v2".to_owned()])
+        );
+
+        let reset = outbox.reset_failed_permanent().unwrap();
+        assert_eq!(reset, 1);
+        let after = outbox.summary().unwrap();
+        assert_eq!(after.failed_permanent, 0);
+        assert_eq!(after.pending, 1);
+        assert!(!after.auth_failed);
+        assert_eq!(after.last_error, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_entry_metadata_rejects_path_traversal_and_clears_title_hint() {
+        use crate::meta::SealedSessionMetaParams;
+
+        let dir = std::env::temp_dir().join(format!(
+            "heard-outbox-meta-hardening-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let outbox = Outbox::new(dir.clone());
+        let sid = "550e8400-e29b-41d4-a716-446655440998".to_owned();
+        let entry_dir = outbox.root().join(&sid);
+        fs::create_dir_all(&entry_dir).unwrap();
+
+        let bytes = b"ogg-bytes";
+        let sha = hex_encode_lower(&Sha256::digest(bytes));
+        let now = now_utc();
+        let meta = IngestMeta::for_sealed_desktop_session(SealedSessionMetaParams {
+            session_client_id: sid.clone(),
+            source_app: "zoom".to_owned(),
+            sample_rate_hz: 48_000,
+            started_at: now - time::Duration::seconds(5),
+            ended_at: now,
+            duration_ms: 5_000,
+            sha256: sha,
+            title_hint: Some("Auto Captured Window".to_owned()),
+            tags: vec!["sync".to_owned()],
+        })
+        .unwrap();
+        fs::write(entry_dir.join("audio.ogg"), bytes).unwrap();
+        fs::write(
+            entry_dir.join("meta.json"),
+            meta.to_validated_json_bytes().unwrap(),
+        )
+        .unwrap();
+
+        // P3 #6: Path traversal or separator characters must be rejected before joining.
+        for bad_id in ["", ".", "..", ".hidden", "../uploaded/abc", "a/b", "a\\b", "abc\0def"] {
+            assert!(
+                outbox
+                    .update_entry_metadata(bad_id, Some("Title".to_owned()), None)
+                    .is_err(),
+                "expected invalid session_client_id `{bad_id:?}` to error"
+            );
+        }
+
+        // P2 #2: `None` leaves title_hint unchanged; `Some("")` explicitly clears it.
+        assert!(
+            outbox
+                .update_entry_metadata(&sid, None, Some(vec!["updated".to_owned()]))
+                .unwrap()
+        );
+        let preserved = outbox.reload_entry(&entry_dir).unwrap().unwrap();
+        assert_eq!(
+            preserved.meta.title_hint.as_deref(),
+            Some("Auto Captured Window")
+        );
+        assert_eq!(preserved.meta.tags, Some(vec!["updated".to_owned()]));
+
+        assert!(
+            outbox
+                .update_entry_metadata(&sid, Some("   ".to_owned()), None)
+                .unwrap()
+        );
+        let cleared = outbox.reload_entry(&entry_dir).unwrap().unwrap();
+        assert_eq!(cleared.meta.title_hint, None);
+        assert_eq!(cleared.meta.tags, Some(vec!["updated".to_owned()]));
 
         let _ = fs::remove_dir_all(&dir);
     }

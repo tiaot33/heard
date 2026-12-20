@@ -1,5 +1,6 @@
 pub mod macos_procs;
 pub mod rules;
+pub mod window_title;
 #[cfg(target_os = "windows")]
 pub mod windows_procs;
 

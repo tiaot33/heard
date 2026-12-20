@@ -1,6 +1,9 @@
 use crate::encoder::{AUDIO_FILE_OGG, AUDIO_MIME_OGG};
-use crate::meta::now_utc;
-use crate::outbox::{Outbox, OutboxEntry, OutboxSessionLock, UploadStatus};
+use crate::meta::{format_rfc3339_utc, now_utc};
+use crate::outbox::{
+    Outbox, OutboxEntry, OutboxSessionLock, RecentUploadsStore, UploadReceipt, UploadStatus,
+    UploadedSessionRecord,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -8,18 +11,23 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use uuid::Uuid;
 
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = DEFAULT_IDLE_TIMEOUT;
 pub const DEFAULT_AWAIT_100_TIMEOUT: Duration = Duration::from_millis(500);
 pub const DEFAULT_BASE_BACKOFF: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(300);
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ERROR_BODY_BYTES: usize = 4 * 1024;
+const MAX_POLL_BODY_BYTES: usize = 256 * 1024;
 const MAX_PROBE_AUTH_BODY_BYTES: usize = 1024 * 1024;
 const MAX_SERVER_ID_BYTES: usize = 128;
 
@@ -62,6 +70,9 @@ pub fn classify_safe_error_summary(raw: &str) -> String {
     }
     if lower.contains("408") || lower.contains("request timeout") {
         return "http_408_request_timeout".to_owned();
+    }
+    if lower.contains("redirect") || lower.contains("http 3") {
+        return "http_3xx_redirect".to_owned();
     }
     if lower.contains("429") || lower.contains("too many requests") {
         return "http_429_too_many_requests".to_owned();
@@ -113,6 +124,8 @@ pub struct UploaderConfig {
     pub retain_uploaded: bool,
     pub loopback_token_data_dir: Option<PathBuf>,
     pub connect_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub response_timeout: Duration,
     pub request_timeout: Duration,
     pub await_100_timeout: Duration,
     pub base_backoff: Duration,
@@ -134,6 +147,8 @@ impl fmt::Debug for UploaderConfig {
             .field("retain_uploaded", &self.retain_uploaded)
             .field("loopback_token_data_dir", &self.loopback_token_data_dir)
             .field("connect_timeout", &self.connect_timeout)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("response_timeout", &self.response_timeout)
             .field("request_timeout", &self.request_timeout)
             .field("await_100_timeout", &self.await_100_timeout)
             .field("base_backoff", &self.base_backoff)
@@ -150,6 +165,8 @@ impl UploaderConfig {
             retain_uploaded: false,
             loopback_token_data_dir: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            response_timeout: DEFAULT_RESPONSE_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             await_100_timeout: DEFAULT_AWAIT_100_TIMEOUT,
             base_backoff: DEFAULT_BASE_BACKOFF,
@@ -162,6 +179,86 @@ impl UploaderConfig {
             "{}/api/v1/ingest/upload",
             self.server_url.trim().trim_end_matches('/')
         )
+    }
+
+    pub fn base_url(&self) -> String {
+        self.server_url.trim().trim_end_matches('/').to_owned()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveUploadProgress {
+    pub session_client_id: String,
+    pub file_name: String,
+    pub bytes_sent: u64,
+    pub total_bytes: u64,
+    pub percent: u8,
+}
+
+pub type UploadProgressCallback = Arc<dyn Fn(ActiveUploadProgress) + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolledJobStatus {
+    #[serde(alias = "id")]
+    pub job_id: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub stage: String,
+    #[serde(default)]
+    pub failed_stage: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub echo_detected: Option<bool>,
+    #[serde(default)]
+    pub echo_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollJobOutcome {
+    Found(PolledJobStatus),
+    NotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolledSessionDetail {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub echo_detected: Option<bool>,
+    #[serde(default)]
+    pub echo_bleed_detected: Option<bool>,
+    #[serde(default)]
+    pub echo_warning: Option<String>,
+    #[serde(default)]
+    pub job: Option<PolledJobStatus>,
+}
+
+impl PolledSessionDetail {
+    pub fn has_echo_bleed(&self) -> bool {
+        self.echo_detected.unwrap_or(false)
+            || self.echo_bleed_detected.unwrap_or(false)
+            || self
+                .job
+                .as_ref()
+                .and_then(|j| j.echo_detected)
+                .unwrap_or(false)
+    }
+
+    pub fn resolved_echo_warning(&self) -> Option<String> {
+        self.echo_warning
+            .clone()
+            .or_else(|| self.job.as_ref().and_then(|j| j.echo_warning.clone()))
+            .filter(|s| !s.trim().is_empty())
     }
 }
 
@@ -199,6 +296,8 @@ pub struct FlushReport {
     pub last_error_kind: Option<String>,
     #[serde(skip)]
     pub uploaded_destinations: BTreeMap<String, Option<PathBuf>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uploaded_receipts: Vec<UploadReceipt>,
 }
 
 enum MultipartStage {
@@ -208,16 +307,63 @@ enum MultipartStage {
     Done,
 }
 
+struct ProgressTracker {
+    session_client_id: String,
+    file_name: String,
+    total_bytes: u64,
+    bytes_sent: AtomicU64,
+    last_reported_percent: AtomicU64,
+    callback: UploadProgressCallback,
+}
+
+impl ProgressTracker {
+    fn record_bytes(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let sent = self
+            .bytes_sent
+            .fetch_add(n as u64, Ordering::Relaxed)
+            .saturating_add(n as u64)
+            .min(self.total_bytes);
+        let pct = sent
+            .saturating_mul(100)
+            .checked_div(self.total_bytes)
+            .map_or(100, |v| v.min(100)) as u8;
+        let prev = self.last_reported_percent.load(Ordering::Relaxed);
+        if u64::from(pct) != prev || sent == self.total_bytes {
+            self.last_reported_percent
+                .store(u64::from(pct), Ordering::Relaxed);
+            (self.callback)(ActiveUploadProgress {
+                session_client_id: self.session_client_id.clone(),
+                file_name: self.file_name.clone(),
+                bytes_sent: sent,
+                total_bytes: self.total_bytes,
+                percent: pct,
+            });
+        }
+    }
+}
+
 pub struct MultipartUploadReader {
     boundary: String,
     total_len: u64,
     stage: MultipartStage,
     audio_file: Option<(File, u64)>,
     suffix_bytes: Option<Vec<u8>>,
+    progress: Option<ProgressTracker>,
 }
 
 impl MultipartUploadReader {
     pub fn new(meta_json_bytes: &[u8], audio_path: &Path) -> Result<Self> {
+        Self::new_with_progress(meta_json_bytes, audio_path, None)
+    }
+
+    pub fn new_with_progress(
+        meta_json_bytes: &[u8],
+        audio_path: &Path,
+        progress: Option<(String, String, UploadProgressCallback)>,
+    ) -> Result<Self> {
         let audio_file = File::open(audio_path)
             .with_context(|| format!("failed to open audio file {}", audio_path.display()))?;
         let audio_len = audio_file
@@ -257,12 +403,31 @@ impl MultipartUploadReader {
             .and_then(|v| v.checked_add(suffix.len() as u64))
             .context("multipart body length overflow")?;
 
+        let tracker = progress.map(|(session_client_id, file_name, callback)| {
+            callback(ActiveUploadProgress {
+                session_client_id: session_client_id.clone(),
+                file_name: file_name.clone(),
+                bytes_sent: 0,
+                total_bytes: total_len,
+                percent: 0,
+            });
+            ProgressTracker {
+                session_client_id,
+                file_name,
+                total_bytes: total_len,
+                bytes_sent: AtomicU64::new(0),
+                last_reported_percent: AtomicU64::new(0),
+                callback,
+            }
+        });
+
         Ok(Self {
             boundary,
             total_len,
             stage: MultipartStage::Prefix(Cursor::new(prefix)),
             audio_file: Some((audio_file, audio_len)),
             suffix_bytes: Some(suffix),
+            progress: tracker,
         })
     }
 
@@ -285,6 +450,9 @@ impl Read for MultipartUploadReader {
                 MultipartStage::Prefix(cursor) => {
                     let n = cursor.read(buf)?;
                     if n > 0 {
+                        if let Some(ref tracker) = self.progress {
+                            tracker.record_bytes(n);
+                        }
                         return Ok(n);
                     }
                     let (file, remaining) = self
@@ -311,11 +479,17 @@ impl Read for MultipartUploadReader {
                         ));
                     }
                     *remaining -= n as u64;
+                    if let Some(ref tracker) = self.progress {
+                        tracker.record_bytes(n);
+                    }
                     return Ok(n);
                 }
                 MultipartStage::Suffix(cursor) => {
                     let n = cursor.read(buf)?;
                     if n > 0 {
+                        if let Some(ref tracker) = self.progress {
+                            tracker.record_bytes(n);
+                        }
                         return Ok(n);
                     }
                     self.stage = MultipartStage::Done;
@@ -329,6 +503,7 @@ impl Read for MultipartUploadReader {
 pub struct Uploader {
     config: UploaderConfig,
     agent: ureq::Agent,
+    api_agent: ureq::Agent,
 }
 
 impl Uploader {
@@ -336,22 +511,71 @@ impl Uploader {
         if config.server_url.trim().is_empty() {
             bail!("server_url must not be empty");
         }
+        let effective_idle = config.idle_timeout.min(config.request_timeout);
+        let effective_response = if config.request_timeout != DEFAULT_REQUEST_TIMEOUT {
+            config.response_timeout.min(config.request_timeout)
+        } else {
+            config.response_timeout
+        };
         let tls = TlsConfig::builder()
             .provider(TlsProvider::NativeTls)
             .root_certs(RootCerts::PlatformVerifier)
             .build();
+        // Progress/idle-aware timeouts without a rigid 300s global ceiling so slow large uploads
+        // making steady progress succeed while stalled connections abort cleanly; redirects are
+        // strictly disabled (`max_redirects(0)`) so Bearer credentials are never forwarded.
         let agent_cfg = ureq::Agent::config_builder()
-            .tls_config(tls)
+            .tls_config(tls.clone())
             .http_status_as_error(false)
+            .max_redirects(0)
             .timeout_connect(Some(config.connect_timeout))
-            .timeout_global(Some(config.request_timeout))
+            .timeout_per_write(Some(effective_idle))
+            .timeout_per_read(Some(effective_idle))
+            .timeout_recv_response(Some(effective_response))
+            .timeout_recv_body(Some(effective_idle))
             .timeout_await_100(Some(config.await_100_timeout))
             .build();
         let agent = ureq::Agent::new_with_config(agent_cfg);
-        Ok(Self { config, agent })
+
+        let api_cfg = ureq::Agent::config_builder()
+            .tls_config(tls)
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .timeout_connect(Some(config.connect_timeout.min(DEFAULT_POLL_TIMEOUT)))
+            .timeout_global(Some(DEFAULT_POLL_TIMEOUT))
+            .build();
+        let api_agent = ureq::Agent::new_with_config(api_cfg);
+
+        Ok(Self {
+            config,
+            agent,
+            api_agent,
+        })
+    }
+
+    pub fn server_url(&self) -> &str {
+        &self.config.server_url
+    }
+
+    fn effective_auth_token(&self) -> Option<String> {
+        if !self.config.auth_token.is_empty() {
+            Some(self.config.auth_token.clone())
+        } else if let Some(ref data_dir) = self.config.loopback_token_data_dir {
+            crate::cli::discover_loopback_auth_token(&self.config.server_url, data_dir)
+        } else {
+            None
+        }
     }
 
     pub fn upload_entry(&self, entry: &OutboxEntry) -> Result<UploadAttemptOutcome> {
+        self.upload_entry_with_progress(entry, None)
+    }
+
+    pub fn upload_entry_with_progress(
+        &self,
+        entry: &OutboxEntry,
+        progress_cb: Option<UploadProgressCallback>,
+    ) -> Result<UploadAttemptOutcome> {
         if let Err(err) = entry.meta.validate_desktop_outbox_invariants() {
             return Ok(UploadAttemptOutcome::PermanentError {
                 http_status: None,
@@ -371,7 +595,17 @@ impl Uploader {
                 });
             }
         };
-        let reader = match MultipartUploadReader::new(&meta_bytes, &entry.audio_path) {
+        let file_name = entry
+            .audio_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(AUDIO_FILE_OGG)
+            .to_owned();
+        let reader = match MultipartUploadReader::new_with_progress(
+            &meta_bytes,
+            &entry.audio_path,
+            progress_cb.map(|cb| (entry.session_client_id.clone(), file_name, cb)),
+        ) {
             Ok(r) => r,
             Err(err) => {
                 return Ok(UploadAttemptOutcome::RetryableError {
@@ -390,19 +624,19 @@ impl Uploader {
             .header("Content-Type", &content_type)
             .header("Content-Length", &content_length)
             .header("Expect", "100-continue");
-        let effective_token = if !self.config.auth_token.is_empty() {
-            Some(self.config.auth_token.clone())
-        } else if let Some(ref data_dir) = self.config.loopback_token_data_dir {
-            crate::cli::discover_loopback_auth_token(&self.config.server_url, data_dir)
-        } else {
-            None
-        };
-        if let Some(ref tok) = effective_token {
+        if let Some(ref tok) = self.effective_auth_token() {
             req = req.header("Authorization", &format!("Bearer {tok}"));
         }
 
         let response = match req.send(ureq::SendBody::from_owned_reader(reader)) {
             Ok(resp) => resp,
+            Err(ureq::Error::TooManyRedirects) => {
+                return Ok(UploadAttemptOutcome::RetryableError {
+                    http_status: None,
+                    message: "unexpected HTTP redirect (redirects disabled to protect credentials)"
+                        .to_owned(),
+                });
+            }
             Err(err) => {
                 return Ok(UploadAttemptOutcome::RetryableError {
                     http_status: None,
@@ -451,6 +685,12 @@ impl Uploader {
                     ),
                 }),
             },
+            300..=399 => Ok(UploadAttemptOutcome::RetryableError {
+                http_status: Some(status),
+                message: format!(
+                    "unexpected redirect (HTTP {status}); redirects disabled to protect credentials"
+                ),
+            }),
             400 | 413 | 415 | 422 => Ok(UploadAttemptOutcome::PermanentError {
                 http_status: Some(status),
                 message: match status {
@@ -485,8 +725,103 @@ impl Uploader {
         }
     }
 
+    pub fn poll_job_status(&self, job_id: &str) -> Result<PollJobOutcome> {
+        let clean_id = validate_server_id(job_id)?;
+        let url = format!("{}/api/v1/jobs/{clean_id}", self.config.base_url());
+        let mut req = self.api_agent.get(&url);
+        if let Some(ref tok) = self.effective_auth_token() {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let resp = req
+            .call()
+            .map_err(|e| anyhow::anyhow!("job status request failed: {}", describe_probe_transport_error(&e)))?;
+        let status = resp.status().as_u16();
+        if status == 404 {
+            return Ok(PollJobOutcome::NotFound);
+        }
+        if status != 200 {
+            bail!("job status returned HTTP {status}");
+        }
+        let (body, truncated) = read_bounded_body(resp.into_body().into_reader(), MAX_POLL_BODY_BYTES)
+            .context("failed to read job status body")?;
+        if truncated {
+            bail!("job status response exceeded size limit");
+        }
+        let parsed: PolledJobStatus =
+            serde_json::from_slice(&body).context("failed to parse job status JSON")?;
+        Ok(PollJobOutcome::Found(parsed))
+    }
+
+    pub fn fetch_session_detail(&self, session_id: &str) -> Result<PolledSessionDetail> {
+        let clean_id = validate_server_id(session_id)?;
+        let url = format!("{}/api/v1/sessions/{clean_id}", self.config.base_url());
+        let mut req = self.api_agent.get(&url);
+        if let Some(ref tok) = self.effective_auth_token() {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let resp = req
+            .call()
+            .map_err(|e| anyhow::anyhow!("session detail request failed: {}", describe_probe_transport_error(&e)))?;
+        let status = resp.status().as_u16();
+        if status != 200 {
+            bail!("session detail returned HTTP {status}");
+        }
+        let (body, truncated) = read_bounded_body(resp.into_body().into_reader(), MAX_POLL_BODY_BYTES)
+            .context("failed to read session detail body")?;
+        if truncated {
+            bail!("session detail response exceeded size limit");
+        }
+        serde_json::from_slice(&body).context("failed to parse session detail JSON")
+    }
+
+    pub fn patch_session_metadata(
+        &self,
+        session_id: &str,
+        title: Option<&str>,
+        tags: Option<&[String]>,
+    ) -> Result<()> {
+        let clean_id = validate_server_id(session_id)?;
+        let mut payload = serde_json::Map::new();
+        if let Some(t) = title {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                payload.insert("title".to_owned(), serde_json::Value::String(trimmed.to_owned()));
+            }
+        }
+        if let Some(tag_list) = tags {
+            let cleaned: Vec<serde_json::Value> = tag_list
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| serde_json::Value::String(s.to_owned()))
+                .collect();
+            payload.insert("tags".to_owned(), serde_json::Value::Array(cleaned));
+        }
+        if payload.is_empty() {
+            return Ok(());
+        }
+        let body = serde_json::to_vec(&serde_json::Value::Object(payload))
+            .context("failed to serialize PATCH session metadata payload")?;
+        let url = format!("{}/api/v1/sessions/{clean_id}", self.config.base_url());
+        let mut req = self
+            .api_agent
+            .patch(&url)
+            .header("Content-Type", "application/json");
+        if let Some(ref tok) = self.effective_auth_token() {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let resp = req
+            .send(body)
+            .map_err(|e| anyhow::anyhow!("PATCH session metadata failed: {}", describe_probe_transport_error(&e)))?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            bail!("server rejected session metadata update (HTTP {status})");
+        }
+        Ok(())
+    }
+
     pub fn flush_outbox(&self, outbox: &Outbox, ignore_backoff: bool) -> Result<FlushReport> {
-        self.flush_outbox_cancellable(outbox, ignore_backoff, None)
+        self.flush_outbox_with_progress(outbox, ignore_backoff, None, None)
     }
 
     pub fn flush_outbox_cancellable(
@@ -495,7 +830,18 @@ impl Uploader {
         ignore_backoff: bool,
         stop_flag: Option<&AtomicBool>,
     ) -> Result<FlushReport> {
+        self.flush_outbox_with_progress(outbox, ignore_backoff, stop_flag, None)
+    }
+
+    pub fn flush_outbox_with_progress(
+        &self,
+        outbox: &Outbox,
+        ignore_backoff: bool,
+        stop_flag: Option<&AtomicBool>,
+        progress_cb: Option<UploadProgressCallback>,
+    ) -> Result<FlushReport> {
         let due = outbox.due_entries(now_utc(), ignore_backoff)?;
+        let recent_store = RecentUploadsStore::new(outbox.data_dir());
         let mut report = FlushReport::default();
 
         for candidate in due {
@@ -536,12 +882,67 @@ impl Uploader {
             }
 
             report.attempted += 1;
-            match self.upload_entry(&entry)? {
+            match self.upload_entry_with_progress(&entry, progress_cb.clone())? {
                 UploadAttemptOutcome::Uploaded(resp) => {
+                    let uploaded_at = format_rfc3339_utc(now_utc()).unwrap_or_default();
                     let final_dir = outbox.complete_upload(&entry, self.config.retain_uploaded)?;
+                    let receipt = UploadReceipt {
+                        session_client_id: entry.session_client_id.clone(),
+                        session_id: resp.session_id.clone(),
+                        job_id: resp.job_id.clone(),
+                        uploaded_at: uploaded_at.clone(),
+                        deduplicated: resp.deduplicated,
+                    };
+                    if let Some(ref retained_dir) = final_dir
+                        && let Err(err) = outbox.write_upload_receipt(retained_dir, &receipt)
+                    {
+                        eprintln!(
+                            "uploader: warning: failed to persist upload_receipt.json for {}: {err:#}",
+                            entry.session_client_id
+                        );
+                    }
+                    let job_status = if resp.status.trim().is_empty() {
+                        "queued".to_owned()
+                    } else {
+                        resp.status.trim().to_owned()
+                    };
+                    let record = UploadedSessionRecord {
+                        session_client_id: entry.session_client_id.clone(),
+                        server_url: self.config.base_url(),
+                        session_id: resp.session_id.clone(),
+                        job_id: resp.job_id.clone(),
+                        source_app: entry
+                            .meta
+                            .source_app
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_owned()),
+                        title_hint: entry.meta.title_hint.clone(),
+                        tags: entry.meta.tags.clone().unwrap_or_default(),
+                        ended_at: entry
+                            .meta
+                            .ended_at
+                            .clone()
+                            .or_else(|| Some(entry.meta.started_at.clone())),
+                        uploaded_at,
+                        deduplicated: resp.deduplicated,
+                        job_status,
+                        job_stage: None,
+                        failed_stage: None,
+                        summary_title: None,
+                        summary_ready_notified: false,
+                        echo_detected: false,
+                        echo_warning: None,
+                    };
+                    if let Err(err) = recent_store.record_upload(record) {
+                        eprintln!(
+                            "uploader: warning: failed to persist recent_uploads.json for {}: {err:#}",
+                            entry.session_client_id
+                        );
+                    }
                     report
                         .uploaded_destinations
                         .insert(entry.session_client_id.clone(), final_dir);
+                    report.uploaded_receipts.push(receipt);
                     report.uploaded += 1;
                     if resp.deduplicated {
                         report.deduplicated += 1;
@@ -603,6 +1004,121 @@ impl Uploader {
 
         report.remaining_pending = outbox.summary()?.pending;
         Ok(report)
+    }
+
+    /// Directly retries `FailedPermanent` entries while holding `OutboxSessionLock` throughout
+    /// each upload so a running daemon with different settings (e.g. `retain_uploaded: false`)
+    /// cannot race to steal and delete the entry before this CLI upload finishes.
+    pub fn retry_failed_permanent_outbox(&self, outbox: &Outbox) -> Result<(usize, FlushReport)> {
+        let entries = outbox.list()?;
+        let recent_store = RecentUploadsStore::new(outbox.data_dir());
+        let mut reset_count = 0usize;
+        let mut report = FlushReport::default();
+
+        for candidate in entries {
+            if candidate.state.status != UploadStatus::FailedPermanent {
+                continue;
+            }
+            let _session_lock = match OutboxSessionLock::try_acquire(&candidate.dir) {
+                Ok(Some(lock)) => lock,
+                Ok(None) => continue,
+                Err(err) => {
+                    eprintln!(
+                        "uploader: warning: failed to lock failed outbox session {}: {err:#}",
+                        candidate.dir.display()
+                    );
+                    report.retryable_failed += 1;
+                    continue;
+                }
+            };
+            let Some(entry) = outbox.reload_entry(&candidate.dir)? else {
+                continue;
+            };
+            if entry.state.status != UploadStatus::FailedPermanent {
+                continue;
+            }
+            reset_count += 1;
+            report.attempted += 1;
+            match self.upload_entry_with_progress(&entry, None)? {
+                UploadAttemptOutcome::Uploaded(resp) => {
+                    let uploaded_at = format_rfc3339_utc(now_utc()).unwrap_or_default();
+                    let final_dir = outbox.complete_upload(&entry, self.config.retain_uploaded)?;
+                    let receipt = UploadReceipt {
+                        session_client_id: entry.session_client_id.clone(),
+                        session_id: resp.session_id.clone(),
+                        job_id: resp.job_id.clone(),
+                        uploaded_at: uploaded_at.clone(),
+                        deduplicated: resp.deduplicated,
+                    };
+                    if let Some(ref retained_dir) = final_dir {
+                        let _ = outbox.write_upload_receipt(retained_dir, &receipt);
+                    }
+                    let job_status = if resp.status.trim().is_empty() {
+                        "queued".to_owned()
+                    } else {
+                        resp.status.trim().to_owned()
+                    };
+                    let record = UploadedSessionRecord {
+                        session_client_id: entry.session_client_id.clone(),
+                        server_url: self.config.base_url(),
+                        session_id: resp.session_id.clone(),
+                        job_id: resp.job_id.clone(),
+                        source_app: entry
+                            .meta
+                            .source_app
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_owned()),
+                        title_hint: entry.meta.title_hint.clone(),
+                        tags: entry.meta.tags.clone().unwrap_or_default(),
+                        ended_at: entry
+                            .meta
+                            .ended_at
+                            .clone()
+                            .or_else(|| Some(entry.meta.started_at.clone())),
+                        uploaded_at,
+                        deduplicated: resp.deduplicated,
+                        job_status,
+                        job_stage: None,
+                        failed_stage: None,
+                        summary_title: None,
+                        summary_ready_notified: false,
+                        echo_detected: false,
+                        echo_warning: None,
+                    };
+                    let _ = recent_store.record_upload(record);
+                    report
+                        .uploaded_destinations
+                        .insert(entry.session_client_id.clone(), final_dir);
+                    report.uploaded_receipts.push(receipt);
+                    report.uploaded += 1;
+                    if resp.deduplicated {
+                        report.deduplicated += 1;
+                    }
+                }
+                UploadAttemptOutcome::RetryableError { message, .. } => {
+                    let mut next_state = crate::outbox::UploadState::new_pending();
+                    let _ = next_state.record_retryable_failure(
+                        now_utc(),
+                        message.clone(),
+                        self.config.base_backoff,
+                        self.config.max_backoff,
+                    )?;
+                    let _ = outbox.save_state(&entry, &next_state);
+                    report.retryable_failed += 1;
+                    report.last_error_kind = Some(classify_safe_error_summary(&message));
+                }
+                UploadAttemptOutcome::PermanentError { message, .. } => {
+                    let mut next_state = entry.state.clone();
+                    next_state.record_permanent_failure(message.clone());
+                    let _ = outbox.save_state(&entry, &next_state);
+                    report.permanent_failed += 1;
+                    report.last_error_kind = Some(classify_safe_error_summary(&message));
+                }
+            }
+        }
+
+        report.remaining_pending = outbox.summary()?.pending;
+        Ok((reset_count, report))
     }
 }
 
@@ -2551,5 +3067,184 @@ mod tests {
             "200 /api/v1/hotwords body read timeout must be classified as Unreachable, got {r_timeout:?}"
         );
         h2.join().unwrap();
+    }
+
+    #[test]
+    fn uploader_disables_redirects_and_never_forwards_authorization_header() {
+        let dir = temp_dir("no-redirect");
+        let _sid = seed_small_outbox_session(&dir, "zoom");
+        let entry = Outbox::new(dir.clone()).list().unwrap().pop().unwrap();
+
+        // Second server that MUST NOT receive any request or Authorization header.
+        let sink = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+        sink.set_nonblocking(true).unwrap();
+
+        let redirector = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redir_addr = redirector.local_addr().unwrap();
+        let h = thread::spawn(move || {
+            let (mut s, _) = redirector.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap() == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{sink_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+        });
+
+        let uploader = Uploader::new(UploaderConfig::new(
+            format!("http://{redir_addr}"),
+            "super-secret-token",
+        ))
+        .unwrap();
+        let outcome = uploader.upload_entry(&entry).unwrap();
+        match outcome {
+            UploadAttemptOutcome::RetryableError { message, .. } => {
+                assert!(
+                    message.to_ascii_lowercase().contains("redirect"),
+                    "expected redirect error message, got: {message}"
+                );
+                assert!(!message.contains("super-secret-token"));
+            }
+            other => panic!("expected RetryableError on 302 redirect, got {other:?}"),
+        }
+        h.join().unwrap();
+        assert!(
+            matches!(sink.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+            "redirect target must NEVER receive a forwarded request or Bearer token"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uploader_persists_recent_upload_ids_tracks_progress_and_polls_job_session_patch() {
+        let dir = temp_dir("telemetry-poll-patch");
+        let _sid = seed_small_outbox_session(&dir, "zoom");
+        let outbox = Outbox::new(dir.clone());
+        let entry = outbox.list().unwrap().pop().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let patched_body = Arc::new(std::sync::Mutex::new(String::new()));
+        let patched_body_bg = Arc::clone(&patched_body);
+
+        let srv = thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut req_line = String::new();
+                r.read_line(&mut req_line).unwrap();
+                let mut content_len = 0usize;
+                let mut expect_100 = false;
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap() == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(rest) = lower.strip_prefix("content-length:") {
+                        content_len = rest.trim().parse().unwrap_or(0);
+                    }
+                    if lower.contains("expect:") && lower.contains("100-continue") {
+                        expect_100 = true;
+                    }
+                }
+                if expect_100 {
+                    let _ = s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                    let _ = s.flush();
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    r.read_exact(&mut body).unwrap();
+                }
+                let (status_line, resp_body) = if req_line.starts_with("POST /api/v1/ingest/upload")
+                {
+                    (
+                        "HTTP/1.1 201 Created",
+                        r#"{"session_id":"sess_01","job_id":"job_01","deduplicated":false,"status":"queued"}"#,
+                    )
+                } else if req_line.starts_with("GET /api/v1/jobs/job_01") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"job_id":"job_01","session_id":"sess_01","status":"done","stage":"done"}"#,
+                    )
+                } else if req_line.starts_with("GET /api/v1/sessions/sess_01") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"session_id":"sess_01","title":"Weekly Architecture Sync","status":"done","echo_detected":true,"echo_warning":"speaker echo detected"}"#,
+                    )
+                } else if req_line.starts_with("PATCH /api/v1/sessions/sess_01") {
+                    *patched_body_bg.lock().unwrap() = String::from_utf8_lossy(&body).into_owned();
+                    ("HTTP/1.1 200 OK", r#"{"session_id":"sess_01"}"#)
+                } else {
+                    ("HTTP/1.1 404 Not Found", r#"{"error":"not found"}"#)
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let uploader = Uploader::new(UploaderConfig::new(
+            format!("http://{addr}"),
+            "tok-test",
+        ))
+        .unwrap();
+        let max_pct = Arc::new(AtomicU64::new(0));
+        let max_pct_cb = Arc::clone(&max_pct);
+        let report = uploader
+            .flush_outbox_with_progress(
+                &outbox,
+                true,
+                None,
+                Some(Arc::new(move |p| {
+                    max_pct_cb.fetch_max(u64::from(p.percent), Ordering::Relaxed);
+                })),
+            )
+            .unwrap();
+        assert_eq!(report.uploaded, 1);
+        assert_eq!(report.uploaded_receipts.len(), 1);
+        assert_eq!(report.uploaded_receipts[0].session_id, "sess_01");
+        assert_eq!(report.uploaded_receipts[0].job_id, "job_01");
+        assert_eq!(max_pct.load(Ordering::Relaxed), 100);
+
+        // Verify persistence survives fresh store load.
+        let recent = RecentUploadsStore::new(&dir).load();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].session_client_id, entry.session_client_id);
+        assert_eq!(recent[0].session_id, "sess_01");
+        assert_eq!(recent[0].job_id, "job_01");
+
+        let job = uploader.poll_job_status("job_01").unwrap();
+        assert!(matches!(job, PollJobOutcome::Found(ref j) if j.status == "done"));
+        let detail = uploader.fetch_session_detail("sess_01").unwrap();
+        assert_eq!(detail.title.as_deref(), Some("Weekly Architecture Sync"));
+        assert!(detail.has_echo_bleed());
+        assert_eq!(
+            detail.resolved_echo_warning().as_deref(),
+            Some("speaker echo detected")
+        );
+
+        let tags = vec!["roadmap".to_owned(), "q1".to_owned()];
+        uploader
+            .patch_session_metadata("sess_01", Some("Updated Sync"), Some(&tags))
+            .unwrap();
+        srv.join().unwrap();
+
+        let patch_json: serde_json::Value =
+            serde_json::from_str(&patched_body.lock().unwrap()).unwrap();
+        assert_eq!(patch_json["title"], "Updated Sync");
+        assert_eq!(patch_json["tags"], serde_json::json!(["roadmap", "q1"]));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

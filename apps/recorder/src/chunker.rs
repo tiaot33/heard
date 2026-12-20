@@ -111,6 +111,38 @@ impl StagingLock {
             }
         }
 
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
+            use windows::Win32::Storage::FileSystem::{
+                LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+            };
+            use windows::Win32::System::IO::OVERLAPPED;
+
+            let mut overlapped = OVERLAPPED::default();
+            // SAFETY: `file.as_raw_handle()` is a valid open Win32 file handle owned by `file`,
+            // and `overlapped` is zero-initialized on the stack.
+            let res = unsafe {
+                LockFileEx(
+                    HANDLE(file.as_raw_handle()),
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    Some(0),
+                    1,
+                    0,
+                    &mut overlapped,
+                )
+            };
+            if let Err(err) = res {
+                if err.code() == ERROR_LOCK_VIOLATION.to_hresult() {
+                    return Ok(None);
+                }
+                return Err(err).with_context(|| {
+                    format!("failed to acquire LockFileEx on {}", lock_path.display())
+                });
+            }
+        }
+
         Ok(Some(Self { _file: file }))
     }
 }
@@ -191,6 +223,23 @@ pub struct StagedSessionForSeal {
 impl StagedSessionForSeal {
     pub fn session_client_id(&self) -> &str {
         &self.state.session_client_id
+    }
+
+    pub fn source_app(&self) -> &str {
+        &self.state.source_app
+    }
+
+    pub fn title_hint(&self) -> Option<&str> {
+        self.state.title_hint.as_deref()
+    }
+
+    pub fn tags(&self) -> &[String] {
+        &self.state.tags
+    }
+
+    pub fn ended_at_rfc3339(&self) -> String {
+        format_rfc3339_utc(self.ended_at)
+            .unwrap_or_else(|_| self.state.last_updated_at.clone())
     }
 
     pub fn seal(self) -> Result<Option<SealedSession>> {
@@ -315,6 +364,30 @@ impl ChunkedSessionWriter {
             frames_since_flush: 0,
             total_frames: 0,
         })
+    }
+
+    pub fn update_metadata(
+        &mut self,
+        title_hint: Option<String>,
+        tags: Option<Vec<String>>,
+    ) -> Result<()> {
+        if let Some(raw_title) = title_hint {
+            let trimmed = raw_title.trim().to_owned();
+            self.state.title_hint = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        if let Some(raw_tags) = tags {
+            self.state.tags = raw_tags
+                .into_iter()
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty())
+                .collect();
+        }
+        self.state.last_updated_at = format_rfc3339_utc(now_utc())?;
+        persist_session_state(&self.staging_dir, &self.state)
     }
 
     pub fn write_frame(&mut self, left: i16, right: i16) -> Result<()> {
@@ -750,7 +823,39 @@ fn is_process_alive(pid: u32) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn is_process_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    };
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` is read-only.
+    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(handle) => {
+            if handle.is_invalid() || handle == INVALID_HANDLE_VALUE {
+                return false;
+            }
+            let mut exit_code = 0u32;
+            // SAFETY: `handle` is a valid open process handle and `exit_code` is a valid out-pointer.
+            let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) }.is_ok();
+            // SAFETY: `handle` is owned exclusively by this function and closed exactly once.
+            let _ = unsafe { CloseHandle(handle) };
+            ok && exit_code == STILL_ACTIVE.0 as u32
+        }
+        Err(err) => err.code() == ERROR_ACCESS_DENIED.to_hresult(),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn is_process_alive(pid: u32) -> bool {
     pid == std::process::id()
 }

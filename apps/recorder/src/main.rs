@@ -192,6 +192,7 @@ fn main() -> Result<()> {
             },
             install_signal_handler: true,
             external_stop_flag: None,
+            focus_window_callback: None,
         });
     }
 

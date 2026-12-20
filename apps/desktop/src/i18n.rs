@@ -472,6 +472,38 @@ pub struct Strings {
     pub feedback_mic_detected: &'static str,
     pub feedback_retrying_mic: &'static str,
     pub err_chunk_secs_positive: &'static str,
+
+    // PR-13 / #61 client telemetry, retry failed, duplicate launch, window title, quick note
+    pub duplicate_launch_title: &'static str,
+    pub duplicate_launch_headless_message: &'static str,
+    pub alert_upload_auth_failed_title: &'static str,
+    pub alert_upload_auth_failed_message: &'static str,
+    pub alert_upload_server_offline_title: &'static str,
+    pub alert_upload_server_offline_message: &'static str,
+    pub kv_active_upload: &'static str,
+    pub kv_outbox_last_error: &'static str,
+    pub kv_latest_upload: &'static str,
+    pub retry_failed_uploads: &'static str,
+    pub tray_retry_failed_uploads: &'static str,
+    pub open_latest_summary: &'static str,
+    pub notification_summary_ready_title: &'static str,
+    pub feedback_retrying_failed_uploads: &'static str,
+    pub feedback_no_failed_uploads: &'static str,
+    pub feedback_opened_session_summary: &'static str,
+    pub feedback_external_config_refreshed: &'static str,
+    pub capture_meeting_window_title_label: &'static str,
+    pub capture_meeting_window_title_hint: &'static str,
+    pub window_title_quick_note: &'static str,
+    pub tray_add_note_current: &'static str,
+    pub tray_add_note_recent: &'static str,
+    pub quick_note_heading_current: &'static str,
+    pub quick_note_heading_recent: &'static str,
+    pub quick_note_desc_local: &'static str,
+    pub quick_note_desc_remote: &'static str,
+    pub quick_note_save_btn: &'static str,
+    pub feedback_quick_note_saved_local: &'static str,
+    pub feedback_quick_note_saved_remote: &'static str,
+    pub feedback_quick_note_no_session: &'static str,
 }
 
 const EN: Strings = Strings {
@@ -721,6 +753,37 @@ const EN: Strings = Strings {
     feedback_mic_detected: "Input device detected. Full capture will start when recording begins.",
     feedback_retrying_mic: "Checking microphone...",
     err_chunk_secs_positive: "Enter a whole number greater than 0",
+
+    duplicate_launch_title: "Heard Is Already Running",
+    duplicate_launch_headless_message: "Another Heard recorder daemon is already running for this data directory. Stop it first before launching Heard Desktop.",
+    alert_upload_auth_failed_title: "Server Authentication Failed (401)",
+    alert_upload_auth_failed_message: "The server rejected your access token. Update the Auth Token under Server & Upload, then click Upload Now or Retry Failed Uploads. Your recordings remain safely stored on this computer.",
+    alert_upload_server_offline_title: "Heard Server Unreachable",
+    alert_upload_server_offline_message: "Couldn't reach your heard server. Recordings remain safely queued locally and will upload automatically when the server is back online.",
+    kv_active_upload: "Uploading now",
+    kv_outbox_last_error: "Last upload error",
+    kv_latest_upload: "Latest upload",
+    retry_failed_uploads: "Retry Failed",
+    tray_retry_failed_uploads: "Retry Failed Uploads",
+    open_latest_summary: "Open Summary",
+    notification_summary_ready_title: "Meeting Summary Ready",
+    feedback_retrying_failed_uploads: "Retrying permanently failed uploads…",
+    feedback_no_failed_uploads: "No permanently failed uploads to retry",
+    feedback_opened_session_summary: "Opened session summary in browser",
+    feedback_external_config_refreshed: "Refreshed non-credential settings updated externally",
+    capture_meeting_window_title_label: "Capture meeting window title as title hint (no OAuth)",
+    capture_meeting_window_title_hint: "Optional: reads the active meeting window title locally when recording starts and uses it as the default title if none was entered.",
+    window_title_quick_note: "Meeting Title & Tags",
+    tray_add_note_current: "Add Title / Tags to Current Meeting...",
+    tray_add_note_recent: "Add Title / Tags to Recent Meeting...",
+    quick_note_heading_current: "Add title or tags to the current recording",
+    quick_note_heading_recent: "Add title or tags to your recent meeting",
+    quick_note_desc_local: "Updates the local recording metadata before it uploads to your heard server.",
+    quick_note_desc_remote: "Already uploaded — saving updates the session title and tags directly on your heard server.",
+    quick_note_save_btn: "Save Title / Tags",
+    feedback_quick_note_saved_local: "Meeting title and tags saved locally",
+    feedback_quick_note_saved_remote: "Meeting title and tags updated on server",
+    feedback_quick_note_no_session: "No active or recent meeting session to annotate yet",
 };
 
 const ZH_CN: Strings = Strings {
@@ -970,6 +1033,37 @@ const ZH_CN: Strings = Strings {
     feedback_mic_detected: "已检测到可用输入设备，开始录音时将启动完整采集。",
     feedback_retrying_mic: "正在检测麦克风…",
     err_chunk_secs_positive: "请输入大于 0 的整数",
+
+    duplicate_launch_title: "Heard 已在运行",
+    duplicate_launch_headless_message: "当前数据目录已有 heard-recorder 后台守护进程在运行。请先停止该进程，再启动 Heard 桌面端。",
+    alert_upload_auth_failed_title: "服务端鉴权失败 (401)",
+    alert_upload_auth_failed_message: "服务端拒绝了当前访问 Token。请在「服务端与上传」中更新 Token，再点击「立即上传」或「重试失败项」。你的录音已安全保留在本机。",
+    alert_upload_server_offline_title: "服务端暂不可达",
+    alert_upload_server_offline_message: "暂时无法连接到 heard 服务端。录音已安全保留在本地队列中，服务端恢复后会自动重试上传。",
+    kv_active_upload: "当前上传进度",
+    kv_outbox_last_error: "最近上传错误",
+    kv_latest_upload: "最近上传任务",
+    retry_failed_uploads: "重试失败项",
+    tray_retry_failed_uploads: "重试永久失败上传",
+    open_latest_summary: "打开纪要详情",
+    notification_summary_ready_title: "会议纪要已就绪",
+    feedback_retrying_failed_uploads: "正在重试永久失败的上传项…",
+    feedback_no_failed_uploads: "当前没有需要重试的永久失败上传项",
+    feedback_opened_session_summary: "已在浏览器打开会议纪要详情",
+    feedback_external_config_refreshed: "已自动同步外部修改的非凭据设置",
+    capture_meeting_window_title_label: "捕获活跃会议窗口标题作为主题提示（无需 OAuth）",
+    capture_meeting_window_title_hint: "可选开关：开始录音时仅在本地读取活跃会议窗口标题，并在未手动填写主题时自动作为 title_hint。",
+    window_title_quick_note: "补充会议主题与标签",
+    tray_add_note_current: "给当前会议补主题或标签...",
+    tray_add_note_recent: "给刚结束会议补主题或标签...",
+    quick_note_heading_current: "给当前正在录制的会议补主题或标签",
+    quick_note_heading_recent: "给刚结束的会议补主题或标签",
+    quick_note_desc_local: "将直接写入本机录音元数据，随录音一起上传到 heard 服务端。",
+    quick_note_desc_remote: "该会议已上传，保存后会直接同步更新服务端上的会议标题与标签。",
+    quick_note_save_btn: "保存主题与标签",
+    feedback_quick_note_saved_local: "已保存本机会议主题与标签",
+    feedback_quick_note_saved_remote: "已同步更新服务端会议主题与标签",
+    feedback_quick_note_no_session: "当前没有正在进行或刚结束的会议可补充备注",
 };
 
 impl Locale {
@@ -1144,30 +1238,130 @@ impl Locale {
         sealing: usize,
         flushing: bool,
     ) -> String {
-        match self {
-            Self::En => match (flushing, sealing > 0) {
-                (true, true) => format!(
+        self.fmt_tray_outbox_telemetry(pending, failed, sealing, flushing, None, None)
+    }
+
+    pub fn fmt_tray_outbox_telemetry(
+        self,
+        pending: usize,
+        failed: usize,
+        sealing: usize,
+        flushing: bool,
+        active_upload_pct: Option<u8>,
+        last_error: Option<&str>,
+    ) -> String {
+        let base = match self {
+            Self::En => match (flushing, active_upload_pct, sealing > 0) {
+                (true, Some(pct), true) => format!(
+                    "Upload queue: {pending} waiting · {failed} failed (uploading {pct}%, {sealing} finishing)"
+                ),
+                (true, Some(pct), false) => {
+                    format!("Upload queue: {pending} waiting · {failed} failed (uploading {pct}%)")
+                }
+                (true, None, true) => format!(
                     "Upload queue: {pending} waiting · {failed} failed (uploading…, {sealing} finishing)"
                 ),
-                (true, false) => {
+                (true, None, false) => {
                     format!("Upload queue: {pending} waiting · {failed} failed (uploading…)")
                 }
-                (false, true) => {
+                (false, _, true) => {
                     format!("Upload queue: {pending} waiting · {failed} failed ({sealing} finishing)")
                 }
-                (false, false) => format!("Upload queue: {pending} waiting · {failed} failed"),
+                (false, _, false) => format!("Upload queue: {pending} waiting · {failed} failed"),
             },
-            Self::ZhCn => match (flushing, sealing > 0) {
-                (true, true) => {
+            Self::ZhCn => match (flushing, active_upload_pct, sealing > 0) {
+                (true, Some(pct), true) => {
+                    format!("上传队列：{pending} 等待 · {failed} 失败（正在上传 {pct}%，{sealing} 整理中）")
+                }
+                (true, Some(pct), false) => {
+                    format!("上传队列：{pending} 等待 · {failed} 失败（正在上传 {pct}%）")
+                }
+                (true, None, true) => {
                     format!("上传队列：{pending} 等待 · {failed} 失败（正在上传…，{sealing} 整理中）")
                 }
-                (true, false) => {
+                (true, None, false) => {
                     format!("上传队列：{pending} 等待 · {failed} 失败（正在上传…）")
                 }
-                (false, true) => {
+                (false, _, true) => {
                     format!("上传队列：{pending} 等待 · {failed} 失败（{sealing} 整理中）")
                 }
-                (false, false) => format!("上传队列：{pending} 等待 · {failed} 失败"),
+                (false, _, false) => format!("上传队列：{pending} 等待 · {failed} 失败"),
+            },
+        };
+        if let Some(err) = last_error.filter(|e| !e.is_empty())
+            && (pending > 0 || failed > 0)
+        {
+            format!("{base} · {err}")
+        } else {
+            base
+        }
+    }
+
+    pub fn fmt_tray_open_latest_summary(self, title: &str) -> String {
+        let short: String = title.chars().take(36).collect();
+        let display = if title.chars().count() > 36 {
+            format!("{short}…")
+        } else {
+            short
+        };
+        match self {
+            Self::En => format!("Open Latest Summary: {display}"),
+            Self::ZhCn => format!("打开最新纪要：{display}"),
+        }
+    }
+
+    pub fn fmt_notification_summary_ready_body(self, title: &str) -> String {
+        match self {
+            Self::En => format!("“{title}” has finished processing. Click Open Summary in Settings or the tray menu to view it."),
+            Self::ZhCn => format!("「{title}」已完成转写与纪要生成，可在托盘菜单或设置页一键打开详情。"),
+        }
+    }
+
+    pub fn fmt_quick_note_failed(self, err: &str) -> String {
+        let err = self.localize_runtime_error(err);
+        match self {
+            Self::En => format!("Couldn't save meeting title/tags: {err}"),
+            Self::ZhCn => format!("保存会议主题与标签失败：{err}"),
+        }
+    }
+
+    pub fn fmt_retry_failed_uploads_count(self, count: usize) -> String {
+        match self {
+            Self::En => format!("Requeued {count} failed upload(s); uploading now…"),
+            Self::ZhCn => format!("已重新入队 {count} 条永久失败录音，正在上传…"),
+        }
+    }
+
+    pub fn fmt_latest_upload_summary(
+        self,
+        title: &str,
+        job_status: &str,
+        failed_stage: Option<&str>,
+    ) -> String {
+        match self {
+            Self::En => match job_status {
+                "done" => format!("{title} · Summary ready"),
+                "done_empty" => format!("{title} · No speech detected"),
+                "failed" => match failed_stage {
+                    Some(st) if !st.is_empty() => format!("{title} · Failed ({st})"),
+                    _ => format!("{title} · Failed"),
+                },
+                "processing" | "running" => format!("{title} · Processing…"),
+                "cancelled" => format!("{title} · Cancelled"),
+                "not_found" => format!("{title} · Removed on server"),
+                _ => format!("{title} · Queued"),
+            },
+            Self::ZhCn => match job_status {
+                "done" => format!("{title} · 纪要已就绪"),
+                "done_empty" => format!("{title} · 未检测到人声"),
+                "failed" => match failed_stage {
+                    Some(st) if !st.is_empty() => format!("{title} · 处理失败（{st}）"),
+                    _ => format!("{title} · 处理失败"),
+                },
+                "processing" | "running" => format!("{title} · 处理中…"),
+                "cancelled" => format!("{title} · 已取消"),
+                "not_found" => format!("{title} · 服务端已删除"),
+                _ => format!("{title} · 排队中"),
             },
         }
     }
@@ -2279,6 +2473,34 @@ mod tests {
         assert!(
             en.contains("microphone permission") && en.contains("System Settings"),
             "expected en localization, got: {en}"
+        );
+    }
+
+    #[test]
+    fn fmt_latest_upload_summary_maps_processing_and_running_statuses() {
+        assert_eq!(
+            Locale::En.fmt_latest_upload_summary("Weekly", "processing", None),
+            "Weekly · Processing…"
+        );
+        assert_eq!(
+            Locale::En.fmt_latest_upload_summary("Weekly", "running", None),
+            "Weekly · Processing…"
+        );
+        assert_eq!(
+            Locale::ZhCn.fmt_latest_upload_summary("周会", "processing", None),
+            "周会 · 处理中…"
+        );
+        assert_eq!(
+            Locale::ZhCn.fmt_latest_upload_summary("周会", "running", None),
+            "周会 · 处理中…"
+        );
+        assert_eq!(
+            Locale::En.fmt_latest_upload_summary("Weekly", "not_found", None),
+            "Weekly · Removed on server"
+        );
+        assert_eq!(
+            Locale::ZhCn.fmt_latest_upload_summary("周会", "done_empty", None),
+            "周会 · 未检测到人声"
         );
     }
 }

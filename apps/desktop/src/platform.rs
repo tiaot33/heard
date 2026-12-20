@@ -690,11 +690,40 @@ pub fn normalize_user_http_url(raw: &str) -> std::result::Result<String, String>
 /// invoking a shell or appending credentials.
 pub fn open_http_url(url: &str) -> std::result::Result<(), String> {
     let normalized = validate_http_url(url)?;
+    launch_validated_browser_url(&normalized)
+}
 
+/// Builds and validates a canonical Web detail URL (`{server_url}/#session={session_id}`)
+/// without allowing shell metacharacters, credentials, or invalid session IDs.
+pub fn build_session_detail_url(
+    server_url: &str,
+    session_id: &str,
+) -> std::result::Result<String, String> {
+    let base = validate_http_url(server_url)?;
+    let clean_sid = session_id.trim();
+    if clean_sid.is_empty()
+        || clean_sid.len() > 128
+        || !clean_sid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("invalid session_id".to_owned());
+    }
+    Ok(format!("{base}/#session={clean_sid}"))
+}
+
+/// Opens a validated session detail URL (`{server_url}/#session={session_id}`) in the default
+/// browser without invoking a shell or appending credentials.
+pub fn open_session_detail_url(server_url: &str, session_id: &str) -> std::result::Result<(), String> {
+    let url = build_session_detail_url(server_url, session_id)?;
+    launch_validated_browser_url(&url)
+}
+
+fn launch_validated_browser_url(url: &str) -> std::result::Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         Command::new("/usr/bin/open")
-            .arg(&normalized)
+            .arg(url)
             .spawn()
             .map_err(|err| format!("failed to launch browser via /usr/bin/open: {err}"))?;
         Ok(())
@@ -707,12 +736,12 @@ pub fn open_http_url(url: &str) -> std::result::Result<(), String> {
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
         use windows_core::{PCWSTR, w};
 
-        let wide_url: Vec<u16> = OsStr::new(&normalized)
+        let wide_url: Vec<u16> = OsStr::new(url)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
         // SAFETY: `w!("open")` and `wide_url` are valid NUL-terminated UTF-16 strings
-        // that outlive `ShellExecuteW`, and `normalized` has been validated as http(s) only.
+        // that outlive `ShellExecuteW`, and `url` has been validated as http(s) only.
         let res = unsafe {
             ShellExecuteW(
                 None,
@@ -733,8 +762,124 @@ pub fn open_http_url(url: &str) -> std::result::Result<(), String> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = normalized;
+        let _ = url;
         Err("opening browser URLs is unsupported on this platform".to_owned())
+    }
+}
+
+/// Displays a native informational dialog for early startup notices (such as duplicate launch
+/// conflicts) without requiring an active nsh window. Skipped when `HEARD_DESKTOP_NO_DIALOG=1`.
+pub fn show_native_notice_dialog(title: &str, message: &str) {
+    if std::env::var("HEARD_DESKTOP_NO_DIALOG")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{CString, c_char, c_void};
+
+        const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+        const K_CF_USER_NOTIFICATION_NOTE_ALERT_LEVEL: usize = 1;
+
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFStringCreateWithCString(
+                alloc: *const c_void,
+                c_str: *const c_char,
+                encoding: u32,
+            ) -> *const c_void;
+            fn CFUserNotificationDisplayAlert(
+                timeout: f64,
+                flags: usize,
+                icon_url: *const c_void,
+                sound_url: *const c_void,
+                localization_url: *const c_void,
+                alert_header: *const c_void,
+                alert_message: *const c_void,
+                default_button_title: *const c_void,
+                alternate_button_title: *const c_void,
+                other_button_title: *const c_void,
+                response_flags: *mut usize,
+            ) -> i32;
+            fn CFRelease(cf: *const c_void);
+        }
+
+        let Ok(c_title) = CString::new(title) else {
+            return;
+        };
+        let Ok(c_msg) = CString::new(message) else {
+            return;
+        };
+        // SAFETY: `c_title` and `c_msg` are valid NUL-terminated UTF-8 strings; both CFStrings
+        // are released immediately after `CFUserNotificationDisplayAlert` returns.
+        unsafe {
+            let cf_title = CFStringCreateWithCString(
+                std::ptr::null(),
+                c_title.as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            let cf_msg = CFStringCreateWithCString(
+                std::ptr::null(),
+                c_msg.as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            if !cf_title.is_null() && !cf_msg.is_null() {
+                let mut flags: usize = 0;
+                let _ = CFUserNotificationDisplayAlert(
+                    30.0,
+                    K_CF_USER_NOTIFICATION_NOTE_ALERT_LEVEL,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cf_title,
+                    cf_msg,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut flags,
+                );
+            }
+            if !cf_title.is_null() {
+                CFRelease(cf_title);
+            }
+            if !cf_msg.is_null() {
+                CFRelease(cf_msg);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
+        use windows_core::PCWSTR;
+
+        let wide_title: Vec<u16> = OsStr::new(title)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let wide_msg: Vec<u16> = OsStr::new(message)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide_title` and `wide_msg` are valid NUL-terminated UTF-16 strings that
+        // outlive `MessageBoxW`.
+        unsafe {
+            let _ = MessageBoxW(
+                None,
+                PCWSTR(wide_msg.as_ptr()),
+                PCWSTR(wide_title.as_ptr()),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (title, message);
     }
 }
 
