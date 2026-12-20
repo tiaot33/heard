@@ -2124,17 +2124,20 @@ pub struct OnboardingChecklistState {
     pub server_done: bool,
     pub mic_done: bool,
     pub mic_denied: bool,
+    pub mic_unavailable: bool,
     pub auto_done: bool,
 }
 
 impl OnboardingChecklistState {
     pub fn from_status(status: &RuntimeStatusSnapshot) -> Self {
         let server_done = server_setup_complete(status);
-        let mic_done = status
-            .macos_tcc
-            .as_ref()
-            .map(|t| t.microphone_authorized)
-            .unwrap_or(true);
+        let mic_unavailable = status.is_microphone_unavailable();
+        let mic_done = !mic_unavailable
+            && status
+                .macos_tcc
+                .as_ref()
+                .map(|t| t.microphone_authorized)
+                .unwrap_or(true);
         let mic_denied = status
             .macos_tcc
             .as_ref()
@@ -2144,12 +2147,91 @@ impl OnboardingChecklistState {
             server_done,
             mic_done,
             mic_denied,
+            mic_unavailable,
             auto_done,
         }
     }
 
     pub fn is_complete(self) -> bool {
         self.server_done && self.mic_done && self.auto_done
+    }
+}
+
+pub fn onboarding_auto_step_desc(
+    status: &RuntimeStatusSnapshot,
+    locale: Locale,
+) -> &'static str {
+    let t = locale.t();
+    if status.is_microphone_unavailable() {
+        if status.auto_detect {
+            t.setup_step_auto_paused_desc
+        } else {
+            t.setup_step_auto_unavailable_desc
+        }
+    } else {
+        t.setup_step_auto_desc
+    }
+}
+
+pub fn missing_mic_settings_pane(
+    status: &RuntimeStatusSnapshot,
+) -> crate::platform::SystemSettingsPane {
+    if status.macos_tcc.is_none() {
+        crate::platform::SystemSettingsPane::SystemAudioRecording
+    } else {
+        crate::platform::SystemSettingsPane::Microphone
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoDetectCardPresentation {
+    pub description: &'static str,
+    pub is_warning: bool,
+    pub show_mic_recovery_actions: bool,
+}
+
+pub fn auto_detect_card_presentation(
+    status: &RuntimeStatusSnapshot,
+    locale: Locale,
+) -> AutoDetectCardPresentation {
+    let t = locale.t();
+    let is_recording = matches!(status.state.as_str(), "recording" | "recovering_tap");
+    if status.is_microphone_unavailable() {
+        if is_recording {
+            return AutoDetectCardPresentation {
+                description: t.auto_record_recording_mic_interrupted_desc,
+                is_warning: true,
+                show_mic_recovery_actions: true,
+            };
+        }
+        return AutoDetectCardPresentation {
+            description: if status.auto_detect {
+                t.auto_record_on_mic_unavailable_desc
+            } else {
+                t.auto_record_off_mic_unavailable_desc
+            },
+            is_warning: true,
+            show_mic_recovery_actions: true,
+        };
+    }
+    if status.auto_detect {
+        AutoDetectCardPresentation {
+            description: t.auto_record_on_desc,
+            is_warning: false,
+            show_mic_recovery_actions: false,
+        }
+    } else if is_recording {
+        AutoDetectCardPresentation {
+            description: t.auto_record_off_while_recording_desc,
+            is_warning: true,
+            show_mic_recovery_actions: false,
+        }
+    } else {
+        AutoDetectCardPresentation {
+            description: t.auto_record_off_desc,
+            is_warning: true,
+            show_mic_recovery_actions: false,
+        }
     }
 }
 
@@ -2165,6 +2247,7 @@ pub struct TrayRenderKey {
     pub outbox_failed: usize,
     pub background_sealing_count: usize,
     pub auto_detect: bool,
+    pub capture_unavailable: bool,
     pub server_configured: bool,
     pub auth_token_configured: bool,
     pub web_console_available: bool,
@@ -2203,12 +2286,13 @@ impl TrayRenderKey {
             outbox_failed: status.outbox_failed,
             background_sealing_count: status.background_sealing_count,
             auto_detect: status.auto_detect,
+            capture_unavailable: status.is_microphone_unavailable(),
             server_configured: status.server_configured,
             auth_token_configured: status.auth_token_configured,
             web_console_available: validated_web_console_url_for_status(status).is_some(),
             settings_open,
             primary_alert_title: primary_alert(&status.alerts)
-                .map(|a| localized_alert_display(a, locale).0),
+                .map(|a| localized_alert_display_for_status(a, status, locale).0),
             tray_error: tray_error.map(truncate_tray_error),
         }
     }
@@ -2218,6 +2302,7 @@ impl TrayRenderKey {
 pub struct TrayPresentation {
     pub is_recording: bool,
     pub needs_server_setup: bool,
+    pub capture_unavailable: bool,
     pub is_standby: bool,
     pub is_sealing: bool,
     pub title_runs: Vec<(String, Option<u32>)>,
@@ -2257,36 +2342,71 @@ pub fn primary_alert(alerts: &[PlatformAlert]) -> Option<&PlatformAlert> {
     alerts
         .iter()
         .find(|a| a.kind == PlatformAlertKind::WindowsExtremeLoopbackConflict)
+        .or_else(|| {
+            alerts
+                .iter()
+                .find(|a| a.kind == PlatformAlertKind::MicrophoneUnavailable)
+        })
         .or_else(|| alerts.first())
 }
 
 /// Returns `(localized_title, localized_message)` for a recorder platform alert while keeping
 /// raw low-level system/driver diagnostic error text intact for `CaptureWarning`.
 pub fn localized_alert_display(alert: &PlatformAlert, locale: Locale) -> (String, String) {
-    match locale {
-        Locale::En => (alert.title.clone(), alert.message.clone()),
-        Locale::ZhCn => match alert.kind {
-            PlatformAlertKind::WindowsExtremeLoopbackConflict => (
-                "Windows 录不到对方的声音".to_owned(),
-                "会议正在进行，但两种采集方式都录不到对方的声音（通常是蓝牙耳机切到通话模式导致的）。请改用网页版会议（Chrome / Edge），或换成有线 / USB 耳机。".to_owned(),
-            ),
-            PlatformAlertKind::MacosTapAllZeroWarning => (
-                "录不到对方的声音".to_owned(),
-                "你的麦克风正常，但系统音频一直是静音，多次重试也没有恢复。请到「系统设置 → 隐私与安全性 → 录屏与系统录音」允许 Heard 录制系统音频，或检查会议软件的声音输出。".to_owned(),
-            ),
-            PlatformAlertKind::CaptureWarning => {
-                let title = match alert.title.as_str() {
-                    "Recording Start Failed" => "开始录音失败".to_owned(),
-                    "Capture Start Failed" => "启动音频采集失败".to_owned(),
-                    "Standby Pre-Roll Unavailable" => "会议前预录暂不可用".to_owned(),
-                    "Auto-Record Promotion Failed" => "自动开始录音失败".to_owned(),
-                    "Auto-Record Failed" => "自动录音失败".to_owned(),
-                    other => other.to_owned(),
-                };
-                (title, alert.message.clone())
-            }
+    let t = locale.t();
+    match alert.kind {
+        PlatformAlertKind::MicrophoneUnavailable => (
+            t.alert_mic_unavailable_title.to_owned(),
+            t.alert_mic_unavailable_message.to_owned(),
+        ),
+        _ => match locale {
+            Locale::En => (alert.title.clone(), alert.message.clone()),
+            Locale::ZhCn => match alert.kind {
+                PlatformAlertKind::WindowsExtremeLoopbackConflict => (
+                    "Windows 录不到对方的声音".to_owned(),
+                    "会议正在进行，但两种采集方式都录不到对方的声音（通常是蓝牙耳机切到通话模式导致的）。请改用网页版会议（Chrome / Edge），或换成有线 / USB 耳机。".to_owned(),
+                ),
+                PlatformAlertKind::MacosTapAllZeroWarning => (
+                    "录不到对方的声音".to_owned(),
+                    "你的麦克风正常，但系统音频一直是静音，多次重试也没有恢复。请到「系统设置 → 隐私与安全性 → 录屏与系统录音」允许 Heard 录制系统音频，或检查会议软件的声音输出。".to_owned(),
+                ),
+                PlatformAlertKind::MicrophoneUnavailable => (
+                    t.alert_mic_unavailable_title.to_owned(),
+                    t.alert_mic_unavailable_message.to_owned(),
+                ),
+                PlatformAlertKind::CaptureWarning => {
+                    let title = match alert.title.as_str() {
+                        "Recording Start Failed" => "开始录音失败".to_owned(),
+                        "Capture Start Failed" => "启动音频采集失败".to_owned(),
+                        "Standby Pre-Roll Unavailable" => "会议前预录暂不可用".to_owned(),
+                        "Auto-Record Promotion Failed" => "自动开始录音失败".to_owned(),
+                        "Auto-Record Failed" => "自动录音失败".to_owned(),
+                        other => other.to_owned(),
+                    };
+                    (title, alert.message.clone())
+                }
+            },
         },
     }
+}
+
+/// Status-aware variant of `localized_alert_display`: when `MicrophoneUnavailable` occurs during
+/// an active recording (`recording` / `recovering_tap`), surfaces local-mic-interrupted copy
+/// instead of "recording can't start".
+pub fn localized_alert_display_for_status(
+    alert: &PlatformAlert,
+    status: &RuntimeStatusSnapshot,
+    locale: Locale,
+) -> (String, String) {
+    let is_recording = matches!(status.state.as_str(), "recording" | "recovering_tap");
+    if alert.kind == PlatformAlertKind::MicrophoneUnavailable && is_recording {
+        let t = locale.t();
+        return (
+            t.alert_mic_interrupted_title.to_owned(),
+            t.auto_record_recording_mic_interrupted_desc.to_owned(),
+        );
+    }
+    localized_alert_display(alert, locale)
 }
 
 impl TrayPresentation {
@@ -2305,19 +2425,32 @@ impl TrayPresentation {
         let is_recording = matches!(state, "recording" | "recovering_tap");
         let is_standby = state == "standby_preroll";
         let is_sealing = state == "sealing";
+        let mic_unavailable = status.is_microphone_unavailable();
+        let capture_unavailable = mic_unavailable;
         let elapsed = format_elapsed_mmss(status.recording_duration_sec);
         let top_alert = primary_alert(&status.alerts);
-        let top_alert_title = top_alert.map(|a| localized_alert_display(a, locale).0);
+        let top_alert_title = top_alert
+            .map(|a| localized_alert_display_for_status(a, status, locale).0)
+            .or_else(|| {
+                mic_unavailable.then(|| {
+                    if is_recording {
+                        t.alert_mic_interrupted_title.to_owned()
+                    } else {
+                        t.alert_mic_unavailable_title.to_owned()
+                    }
+                })
+            });
+        let has_warning = top_alert.is_some() || mic_unavailable;
 
         let title_runs = if is_recording {
             if is_windows {
-                locale.fmt_tray_title_recording_windows(top_alert.is_some())
+                locale.fmt_tray_title_recording_windows(has_warning)
             } else {
-                locale.fmt_tray_title_recording_macos(&elapsed, top_alert.is_some())
+                locale.fmt_tray_title_recording_macos(&elapsed, has_warning)
             }
         } else if is_sealing {
             vec![(t.tray_title_sealing.to_owned(), None)]
-        } else if top_alert.is_some() {
+        } else if has_warning {
             vec![
                 ("⚠ ".to_owned(), Some(TRAY_AMBER_HEX)),
                 ("Heard".to_owned(), None),
@@ -2332,10 +2465,16 @@ impl TrayPresentation {
                 &elapsed,
                 status.active_meeting_app.as_deref(),
             )
-        } else if is_standby {
-            t.tray_status_standby.to_owned()
         } else if is_sealing {
             t.tray_status_sealing.to_owned()
+        } else if mic_unavailable {
+            if status.auto_detect {
+                t.tray_status_mic_unavailable_auto_on.to_owned()
+            } else {
+                t.tray_status_mic_unavailable_auto_off.to_owned()
+            }
+        } else if is_standby {
+            t.tray_status_standby.to_owned()
         } else if status.auto_detect {
             t.tray_status_idle.to_owned()
         } else {
@@ -2365,13 +2504,15 @@ impl TrayPresentation {
             let label = locale.fmt_badge_recording(
                 &elapsed,
                 status.active_meeting_app.as_deref(),
-                top_alert.is_some(),
+                has_warning,
             );
-            if top_alert.is_some() {
+            if has_warning {
                 (label, StatusTone::Warning)
             } else {
                 (label, StatusTone::Recording)
             }
+        } else if mic_unavailable {
+            (t.badge_mic_unavailable.to_owned(), StatusTone::Warning)
         } else if top_alert.is_some() {
             (t.badge_attention_needed.to_owned(), StatusTone::Warning)
         } else if is_standby {
@@ -2385,6 +2526,7 @@ impl TrayPresentation {
         Self {
             is_recording,
             needs_server_setup: !server_setup_complete(status),
+            capture_unavailable,
             is_standby,
             is_sealing,
             title_runs,
@@ -4542,5 +4684,204 @@ mod tests {
                 heard_recorder::cli::credential_fingerprint(&disk_after_warned_commit).as_str()
             )
         );
+    }
+
+    #[test]
+    fn windows_missing_mic_renders_unavailable_guidance_in_en_and_zh_and_clears_on_recovery() {
+        use heard_recorder::runtime::CaptureAvailability;
+
+        // Simulated Windows status with server configured, auto_detect saved as true,
+        // macos_tcc = None, and missing microphone alert + CaptureAvailability::NoInputDevice.
+        let mut status = sample_status();
+        status.server_configured = true;
+        status.server_url = Some("https://heard.example.com".to_owned());
+        status.auth_token_configured = true;
+        status.auto_detect = true;
+        status.macos_tcc = None;
+        status.capture_availability = CaptureAvailability::NoInputDevice;
+        status.alerts.push(PlatformAlert {
+            kind: PlatformAlertKind::MicrophoneUnavailable,
+            title: "No Microphone Detected".to_owned(),
+            message: "raw".to_owned(),
+            silent_secs: None,
+        });
+
+        // 1. Onboarding checklist on Windows MUST reflect missing mic instead of blindly true.
+        let checklist = OnboardingChecklistState::from_status(&status);
+        assert!(checklist.server_done);
+        assert!(checklist.auto_done);
+        assert!(!checklist.mic_done, "Windows missing mic must mark mic_done=false");
+        assert!(checklist.mic_unavailable);
+        assert!(!checklist.is_complete());
+
+        // 2. Settings auto-detect card MUST NOT claim auto-record is active in either EN or ZH.
+        let card_en = auto_detect_card_presentation(&status, Locale::En);
+        assert!(card_en.is_warning);
+        assert!(card_en.show_mic_recovery_actions);
+        assert_ne!(card_en.description, Locale::En.t().auto_record_on_desc);
+        assert!(
+            card_en.description.contains("Preference saved (On)")
+                && card_en.description.contains("no active microphone"),
+            "EN card desc: {}",
+            card_en.description
+        );
+
+        let card_zh = auto_detect_card_presentation(&status, Locale::ZhCn);
+        assert!(card_zh.is_warning);
+        assert!(card_zh.show_mic_recovery_actions);
+        assert_ne!(card_zh.description, Locale::ZhCn.t().auto_record_on_desc);
+        assert!(
+            card_zh.description.contains("已保留开启偏好")
+                && card_zh.description.contains("未检测到可用麦克风"),
+            "ZH card desc: {}",
+            card_zh.description
+        );
+
+        // 3. Alert display & tray presentation in EN and ZH.
+        let (alert_title_en, alert_msg_en) = localized_alert_display(&status.alerts[0], Locale::En);
+        assert_eq!(alert_title_en, "No Microphone Detected");
+        assert!(alert_msg_en.contains("Connect a microphone"));
+
+        let (alert_title_zh, alert_msg_zh) =
+            localized_alert_display(&status.alerts[0], Locale::ZhCn);
+        assert_eq!(alert_title_zh, "未检测到可用麦克风");
+        assert!(alert_msg_zh.contains("连接麦克风") && alert_msg_zh.contains("默认输入设备"));
+
+        let tray_en = TrayPresentation::from_status_for_os(&status, true, None, Locale::En);
+        assert!(tray_en.capture_unavailable);
+        assert_eq!(tray_en.badge_tone, StatusTone::Warning);
+        assert_eq!(tray_en.badge_text, "⚠ No Microphone");
+        assert!(tray_en.status_menu_label.contains("Recording unavailable"));
+        assert_eq!(
+            tray_en.alert_menu_label.as_deref(),
+            Some("⚠ No Microphone Detected")
+        );
+
+        let tray_zh = TrayPresentation::from_status_for_os(&status, true, None, Locale::ZhCn);
+        assert!(tray_zh.capture_unavailable);
+        assert_eq!(tray_zh.badge_tone, StatusTone::Warning);
+        assert_eq!(tray_zh.badge_text, "⚠ 缺少麦克风");
+        assert!(tray_zh.status_menu_label.contains("无法录音"));
+        assert_eq!(
+            tray_zh.alert_menu_label.as_deref(),
+            Some("⚠ 未检测到可用麦克风")
+        );
+
+        // 4. Raw 0x80070490 runtime error localizes cleanly in both EN and ZH.
+        let raw_hresult = "failed to start Windows raw WASAPI microphone capture: failed to open default Windows audio endpoint: Windows returned an error: 找不到元素。 (0x80070490)";
+        let localized_en = Locale::En.fmt_start_failed(raw_hresult);
+        assert!(
+            !localized_en.contains("0x80070490") && localized_en.contains("Connect a microphone"),
+            "EN localized start error: {localized_en}"
+        );
+        let localized_zh = Locale::ZhCn.fmt_start_failed(raw_hresult);
+        assert!(
+            !localized_zh.contains("0x80070490") && localized_zh.contains("连接麦克风"),
+            "ZH localized start error: {localized_zh}"
+        );
+
+        // 5. Key changes and UI recovers immediately upon receiving a healthy snapshot.
+        let key_unavail = TrayRenderKey::from_state(&status, false, None, false, Locale::En);
+        status.capture_availability = CaptureAvailability::Ready;
+        status.alerts.clear();
+        status.state = "standby_preroll".to_owned();
+
+        let key_ready = TrayRenderKey::from_state(&status, false, None, false, Locale::En);
+        assert_ne!(key_unavail, key_ready);
+
+        let recovered_checklist = OnboardingChecklistState::from_status(&status);
+        assert!(recovered_checklist.mic_done);
+        assert!(!recovered_checklist.mic_unavailable);
+        assert!(recovered_checklist.is_complete());
+
+        let recovered_card_en = auto_detect_card_presentation(&status, Locale::En);
+        assert!(!recovered_card_en.is_warning);
+        assert!(!recovered_card_en.show_mic_recovery_actions);
+        assert_eq!(
+            recovered_card_en.description,
+            Locale::En.t().auto_record_on_desc
+        );
+
+        let recovered_tray_zh =
+            TrayPresentation::from_status_for_os(&status, true, None, Locale::ZhCn);
+        assert!(!recovered_tray_zh.capture_unavailable);
+        assert_eq!(recovered_tray_zh.badge_tone, StatusTone::Standby);
+        assert_eq!(recovered_tray_zh.alert_menu_label, None);
+
+        // 6. Standby unplug prioritizes NoInputDevice over standby in TrayPresentation, and
+        // mid-recording mic drop surfaces local-mic-interrupted warning in the card.
+        status.state = "standby_preroll".to_owned();
+        status.capture_availability = CaptureAvailability::NoInputDevice;
+        let standby_unplug_en =
+            TrayPresentation::from_status_for_os(&status, true, None, Locale::En);
+        assert!(standby_unplug_en.capture_unavailable);
+        assert_eq!(standby_unplug_en.badge_tone, StatusTone::Warning);
+        assert!(
+            standby_unplug_en
+                .status_menu_label
+                .contains("Recording unavailable"),
+            "NoInputDevice must override standby label: {}",
+            standby_unplug_en.status_menu_label
+        );
+
+        status.state = "recording".to_owned();
+        let rec_drop_en = auto_detect_card_presentation(&status, Locale::En);
+        assert!(rec_drop_en.is_warning);
+        assert!(rec_drop_en.show_mic_recovery_actions);
+        assert!(
+            rec_drop_en.description.contains("Microphone disconnected"),
+            "expected mid-recording disconnect warning: {}",
+            rec_drop_en.description
+        );
+        let rec_drop_zh = auto_detect_card_presentation(&status, Locale::ZhCn);
+        assert!(rec_drop_zh.is_warning);
+        assert!(rec_drop_zh.description.contains("麦克风已断开"));
+        let rec_tray_en = TrayPresentation::from_status_for_os(&status, true, None, Locale::En);
+        assert!(rec_tray_en.capture_unavailable);
+        assert_eq!(rec_tray_en.badge_tone, StatusTone::Warning);
+        assert_eq!(
+            rec_tray_en.alert_menu_label.as_deref(),
+            Some("⚠ Microphone Disconnected")
+        );
+
+        let rec_mic_alert = PlatformAlert {
+            kind: PlatformAlertKind::MicrophoneUnavailable,
+            title: "No Microphone Detected".to_owned(),
+            message: "raw".to_owned(),
+            silent_secs: None,
+        };
+        let (rec_alert_title_en, rec_alert_msg_en) =
+            localized_alert_display_for_status(&rec_mic_alert, &status, Locale::En);
+        assert_eq!(rec_alert_title_en, "Microphone Disconnected");
+        assert_eq!(
+            rec_alert_msg_en,
+            Locale::En.t().auto_record_recording_mic_interrupted_desc
+        );
+        let (rec_alert_title_zh, rec_alert_msg_zh) =
+            localized_alert_display_for_status(&rec_mic_alert, &status, Locale::ZhCn);
+        assert_eq!(rec_alert_title_zh, "录音中麦克风已断开");
+        assert_eq!(
+            rec_alert_msg_zh,
+            Locale::ZhCn.t().auto_record_recording_mic_interrupted_desc
+        );
+
+        // 7. Onboarding auto step copy and Windows Sound settings pane routing.
+        assert_eq!(
+            missing_mic_settings_pane(&status),
+            crate::platform::SystemSettingsPane::SystemAudioRecording
+        );
+        assert_eq!(
+            onboarding_auto_step_desc(&status, Locale::En),
+            Locale::En.t().setup_step_auto_paused_desc
+        );
+        assert_eq!(
+            onboarding_auto_step_desc(&status, Locale::ZhCn),
+            Locale::ZhCn.t().setup_step_auto_paused_desc
+        );
+
+        // 8. Render/output 0x80070490 text is NOT localized as missing-mic error.
+        let render_err = "failed to start Windows Device Loopback fallback: failed to open default Windows audio endpoint: Windows returned an error: 找不到元素。 (0x80070490)";
+        assert_eq!(Locale::En.localize_runtime_error(render_err), render_err);
+        assert_eq!(Locale::ZhCn.localize_runtime_error(render_err), render_err);
     }
 }

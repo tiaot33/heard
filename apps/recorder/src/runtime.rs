@@ -20,7 +20,9 @@ use crate::cli::{
 use crate::cli::{normalize_server_url, normalized_server_url_key};
 pub use crate::detect::rules::{ActiveAudioAppSnapshot, AudioAppClassification};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-use crate::detect::rules::{BlacklistConfig, DetectorConfig, MeetingDetector};
+use crate::detect::rules::{BlacklistConfig, DetectorConfig};
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+use crate::detect::rules::MeetingDetector;
 #[cfg(target_os = "macos")]
 use crate::detect::rules::build_active_audio_apps_snapshot;
 use crate::outbox::Outbox;
@@ -132,11 +134,29 @@ impl ConfigApplyOutcome {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureAvailability {
+    #[default]
+    Ready,
+    NoInputDevice,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryCaptureOutcome {
+    /// A live capture stream (standby pre-roll or active recording) was verified or rebuilt.
+    CaptureReady,
+    /// Only a default input endpoint probe ran (`auto_detect` off or `pre_roll_secs == 0`);
+    /// an input device was detected without starting a full capture stream.
+    InputDeviceDetected,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlatformAlertKind {
     WindowsExtremeLoopbackConflict,
     MacosTapAllZeroWarning,
+    MicrophoneUnavailable,
     CaptureWarning,
 }
 
@@ -147,6 +167,28 @@ pub struct PlatformAlert {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silent_secs: Option<u64>,
+}
+
+/// Classifies a capture-start failure into a structured `PlatformAlert`. Missing-microphone errors
+/// (such as Windows WASAPI `0x80070490` / zero active input endpoints or missing default mic) map
+/// to `PlatformAlertKind::MicrophoneUnavailable` with actionable guidance instead of an opaque
+/// driver HRESULT.
+pub fn classify_capture_start_error(err: &anyhow::Error, fallback_title: &str) -> PlatformAlert {
+    if crate::capture::mic::is_no_input_device_error(err) {
+        PlatformAlert {
+            kind: PlatformAlertKind::MicrophoneUnavailable,
+            title: "No Microphone Detected".to_owned(),
+            message: "Recording can't start because no active microphone or default input device was found. Connect a microphone or choose a default input device in System Settings, then retry.".to_owned(),
+            silent_secs: None,
+        }
+    } else {
+        PlatformAlert {
+            kind: PlatformAlertKind::CaptureWarning,
+            title: fallback_title.to_owned(),
+            message: format!("{err:#}"),
+            silent_secs: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +241,8 @@ pub struct RuntimeStatusSnapshot {
     pub windows_excluded_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alerts: Vec<PlatformAlert>,
+    #[serde(default)]
+    pub capture_availability: CaptureAvailability,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_tcc: Option<MacosTccReadiness>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -250,9 +294,18 @@ impl RuntimeStatusSnapshot {
             windows_loopback_mode: None,
             windows_excluded_pid: None,
             alerts: Vec::new(),
+            capture_availability: CaptureAvailability::Ready,
             macos_tcc: None,
             active_audio_apps: Vec::new(),
         }
+    }
+
+    pub fn is_microphone_unavailable(&self) -> bool {
+        self.capture_availability == CaptureAvailability::NoInputDevice
+            || self
+                .alerts
+                .iter()
+                .any(|a| a.kind == PlatformAlertKind::MicrophoneUnavailable)
     }
 }
 
@@ -381,6 +434,10 @@ enum RuntimeCommand {
     RefreshTcc {
         meta: CommandMeta,
         reply: mpsc::SyncSender<Option<MacosTccReadiness>>,
+    },
+    RetryCapture {
+        meta: CommandMeta,
+        reply: mpsc::SyncSender<Result<RetryCaptureOutcome>>,
     },
     ResolveProbeToken {
         target_url: String,
@@ -651,6 +708,19 @@ impl RecorderRuntimeHandle {
         let _ = self.cmd_tx.send(RuntimeCommand::DismissAlerts);
     }
 
+    /// Re-checks capture readiness (and resumes standby pre-roll when `auto_detect` is on with
+    /// non-zero pre-roll) off the UI thread. Full capture recovery clears both
+    /// `MicrophoneUnavailable` and `CaptureWarning`; an endpoint-only probe (`auto_detect` off or
+    /// `pre_roll_secs == 0`) clears only `NoInputDevice` / `MicrophoneUnavailable`.
+    pub fn retry_capture(&self) -> Result<RetryCaptureOutcome> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        let (meta, cancelled) = CommandMeta::new(INTERNAL_CMD_TIMEOUT);
+        self.cmd_tx
+            .send(RuntimeCommand::RetryCapture { meta, reply })
+            .map_err(|_| anyhow::anyhow!("recorder runtime is not running"))?;
+        Self::wait_reply(rx, cancelled, INTERNAL_CMD_TIMEOUT, "retry_capture")
+    }
+
     /// Probes `server_url` reachability and Bearer auth without returning any raw token to callers.
     /// When `auth_token_draft` is `None` or blank, resolves the effective configured token inside
     /// the runtime (only when `server_url` matches the configured server URL).
@@ -759,6 +829,7 @@ struct MacosTestHooks {
     tcc_probe: Arc<dyn Fn(usize) -> Option<MacosTccReadiness> + Send + Sync>,
     mic_status_probe: Arc<dyn Fn() -> (String, bool) + Send + Sync>,
     on_capture_start: Arc<dyn Fn() -> anyhow::Error + Send + Sync>,
+    input_device_probe: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
 }
 
 impl RecorderRuntime {
@@ -1087,7 +1158,7 @@ fn query_macos_mic_authorization_status() -> (String, bool) {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn upsert_alert(alerts: &mut Vec<PlatformAlert>, alert: PlatformAlert) {
     if let Some(existing) = alerts.iter_mut().find(|a| a.kind == alert.kind) {
         *existing = alert;
@@ -1096,9 +1167,203 @@ fn upsert_alert(alerts: &mut Vec<PlatformAlert>, alert: PlatformAlert) {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn clear_alert(alerts: &mut Vec<PlatformAlert>, kind: PlatformAlertKind) {
     alerts.retain(|a| a.kind != kind);
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn record_capture_start_failure(
+    alerts: &mut Vec<PlatformAlert>,
+    capture_availability: &mut CaptureAvailability,
+    err: &anyhow::Error,
+    fallback_title: &str,
+) {
+    let alert = classify_capture_start_error(err, fallback_title);
+    if alert.kind == PlatformAlertKind::MicrophoneUnavailable {
+        *capture_availability = CaptureAvailability::NoInputDevice;
+        clear_alert(alerts, PlatformAlertKind::CaptureWarning);
+    } else {
+        *capture_availability = CaptureAvailability::Ready;
+        clear_alert(alerts, PlatformAlertKind::MicrophoneUnavailable);
+    }
+    upsert_alert(alerts, alert);
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn record_background_capture_failure(
+    alerts: &mut Vec<PlatformAlert>,
+    capture_availability: &mut CaptureAvailability,
+    mic_alert_dismissed: &mut bool,
+    err: &anyhow::Error,
+    fallback_title: &str,
+) {
+    let alert = classify_capture_start_error(err, fallback_title);
+    if alert.kind == PlatformAlertKind::MicrophoneUnavailable {
+        *capture_availability = CaptureAvailability::NoInputDevice;
+        clear_alert(alerts, PlatformAlertKind::CaptureWarning);
+        if !*mic_alert_dismissed {
+            upsert_alert(alerts, alert);
+        }
+    } else {
+        *capture_availability = CaptureAvailability::Ready;
+        *mic_alert_dismissed = false;
+        clear_alert(alerts, PlatformAlertKind::MicrophoneUnavailable);
+        upsert_alert(alerts, alert);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn record_capture_ready(
+    alerts: &mut Vec<PlatformAlert>,
+    capture_availability: &mut CaptureAvailability,
+) {
+    *capture_availability = CaptureAvailability::Ready;
+    clear_alert(alerts, PlatformAlertKind::MicrophoneUnavailable);
+    clear_alert(alerts, PlatformAlertKind::CaptureWarning);
+}
+
+/// Clears only `NoInputDevice` / `MicrophoneUnavailable` after an endpoint-only probe
+/// (`auto_detect` off or `pre_roll_secs == 0`), preserving any unrelated `CaptureWarning`
+/// (such as device-in-use or loopback failures) because a full capture stream was not verified.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn record_input_endpoint_detected(
+    alerts: &mut Vec<PlatformAlert>,
+    capture_availability: &mut CaptureAvailability,
+) {
+    *capture_availability = CaptureAvailability::Ready;
+    clear_alert(alerts, PlatformAlertKind::MicrophoneUnavailable);
+}
+
+/// Compares two `ActiveMeetingTarget`s by the same meeting-group semantics used by
+/// `MeetingDetector` (`GroupKey`), so process switches within one meeting (such as Windows
+/// `cpthost.exe` <-> `zoom.exe`, browser helper <-> browser main, or custom whitelist children)
+/// still match on recovery.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn meeting_targets_share_group(
+    a: &crate::detect::rules::ActiveMeetingTarget,
+    b: &crate::detect::rules::ActiveMeetingTarget,
+    detector_config: &crate::detect::rules::DetectorConfig,
+) -> bool {
+    use crate::detect::rules::{
+        MeetingAppId, builtin_meeting_app_spec, normalize_process_identifier,
+        strip_helper_suffixes,
+    };
+
+    if a.app_id != b.app_id {
+        return false;
+    }
+    match a.app_id {
+        MeetingAppId::Browser => {
+            let browser_family = |raw: &str| -> String {
+                let norm = normalize_process_identifier(raw);
+                let stripped = strip_helper_suffixes(&norm);
+                if let Some(spec) = builtin_meeting_app_spec("browser") {
+                    for &base in spec.identifiers {
+                        if norm == base
+                            || stripped == base
+                            || norm
+                                .strip_prefix(base)
+                                .is_some_and(|rest| rest.starts_with('.'))
+                            || stripped
+                                .strip_prefix(base)
+                                .is_some_and(|rest| rest.starts_with('.'))
+                        {
+                            return base.to_owned();
+                        }
+                    }
+                }
+                stripped.to_owned()
+            };
+            browser_family(&a.bundle_id) == browser_family(&b.bundle_id)
+        }
+        MeetingAppId::Custom => {
+            let a_norm = normalize_process_identifier(&a.bundle_id);
+            let b_norm = normalize_process_identifier(&b.bundle_id);
+            if let (Some(a_rule), Some(b_rule)) = (
+                detector_config.match_custom_whitelist_identifier(&a_norm),
+                detector_config.match_custom_whitelist_identifier(&b_norm),
+            ) {
+                a_rule == b_rule
+            } else {
+                a_norm == b_norm
+            }
+        }
+        // Built-in non-browser apps (Zoom, Teams, Feishu, etc.) share `GroupKey::App(app_id)`.
+        _ => true,
+    }
+}
+
+/// If a meeting auto-start previously failed due to a missing microphone and that exact meeting
+/// group is still latched as active in `meeting_detector`, reset the detector so the next loop
+/// tick re-emits `MeetingStarted` and begins recording. Manually stopped meetings never populate
+/// `failed_auto_start_target`, so manual-stop suppression stays intact.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn reconcile_failed_auto_start_on_mic_recovery(
+    auto_detect: bool,
+    state: RecorderState,
+    meeting_detector: &mut MeetingDetector,
+    failed_auto_start_target: &mut Option<crate::detect::rules::ActiveMeetingTarget>,
+) -> bool {
+    let Some(failed_target) = failed_auto_start_target.take() else {
+        return false;
+    };
+    if !auto_detect || !matches!(state, RecorderState::Idle | RecorderState::StandbyPreRoll) {
+        return false;
+    }
+    if meeting_detector
+        .active_target()
+        .as_ref()
+        .is_some_and(|active| {
+            meeting_targets_share_group(active, &failed_target, meeting_detector.config())
+        })
+    {
+        meeting_detector.reset();
+        return true;
+    }
+    false
+}
+
+/// Unified capture-recovery transition used across explicit `retry_capture`, config save/reload,
+/// and standby auto-recovery so `NoInputDevice` clears and any failed auto-start meeting is
+/// consistently re-evaluated while preserving manual-stop suppression (`failed_auto_start_target == None`).
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn record_capture_ready_and_reconcile_auto_start(
+    alerts: &mut Vec<PlatformAlert>,
+    capture_availability: &mut CaptureAvailability,
+    auto_detect: bool,
+    state: RecorderState,
+    meeting_detector: &mut MeetingDetector,
+    failed_auto_start_target: &mut Option<crate::detect::rules::ActiveMeetingTarget>,
+) -> bool {
+    record_capture_ready(alerts, capture_availability);
+    reconcile_failed_auto_start_on_mic_recovery(
+        auto_detect,
+        state,
+        meeting_detector,
+        failed_auto_start_target,
+    )
+}
+
+/// Endpoint-only recovery transition used when `auto_detect` is off or `pre_roll_secs == 0`.
+/// Clears only `NoInputDevice` / `MicrophoneUnavailable` (preserving unrelated `CaptureWarning`)
+/// and still re-evaluates a failed auto-start meeting if one was waiting on a microphone.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn record_input_endpoint_detected_and_reconcile_auto_start(
+    alerts: &mut Vec<PlatformAlert>,
+    capture_availability: &mut CaptureAvailability,
+    auto_detect: bool,
+    state: RecorderState,
+    meeting_detector: &mut MeetingDetector,
+    failed_auto_start_target: &mut Option<crate::detect::rules::ActiveMeetingTarget>,
+) -> bool {
+    record_input_endpoint_detected(alerts, capture_availability);
+    reconcile_failed_auto_start_on_mic_recovery(
+        auto_detect,
+        state,
+        meeting_detector,
+        failed_auto_start_target,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -2017,6 +2282,24 @@ fn query_macos_mic_status_with_hooks(#[cfg(test)] hooks: Option<&MacosTestHooks>
 }
 
 #[cfg(target_os = "macos")]
+fn probe_macos_default_input_with_hooks(#[cfg(test)] hooks: Option<&MacosTestHooks>) -> Result<()> {
+    #[cfg(test)]
+    if let Some(h) = hooks
+        && let Some(ref probe) = h.input_device_probe
+    {
+        return probe();
+    }
+    use cpal::traits::HostTrait;
+    if cpal::default_host().default_input_device().is_some() {
+        Ok(())
+    } else {
+        Err(anyhow::Error::new(
+            crate::capture::mic::NoInputDeviceError::new("no default input audio device found"),
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn refresh_cached_macos_tcc(
     cached_tcc: &mut Option<MacosTccReadiness>,
     audio_process_count: usize,
@@ -2088,6 +2371,8 @@ struct MacosDaemonControlState<'a> {
     active_capture: &'a mut Option<ActiveDaemonCapture>,
     stop_requested: &'a Arc<AtomicBool>,
     alerts: &'a mut Vec<PlatformAlert>,
+    capture_availability: &'a mut CaptureAvailability,
+    failed_auto_start_target: &'a mut Option<crate::detect::rules::ActiveMeetingTarget>,
     cached_tcc: &'a mut Option<MacosTccReadiness>,
     #[cfg(test)]
     hooks: Option<&'a MacosTestHooks>,
@@ -2197,6 +2482,7 @@ where
         .is_some_and(|cap| !cap.manual_recording);
     if !ctx.opts.runtime_cfg.effective.auto_detect && !in_auto_recording {
         ctx.meeting_detector.reset();
+        *ctx.failed_auto_start_target = None;
     }
 
     let needs_standby_sync = effects.standby_changed
@@ -2217,6 +2503,16 @@ where
                     let _ = cap.stop_and_seal(ctx.state_machine);
                 }
                 if let Err(err) = start_standby(ctx) {
+                    if crate::capture::mic::is_no_input_device_error(&err)
+                        || *ctx.capture_availability == CaptureAvailability::NoInputDevice
+                    {
+                        record_capture_start_failure(
+                            ctx.alerts,
+                            ctx.capture_availability,
+                            &err,
+                            "Standby Pre-Roll Unavailable",
+                        );
+                    }
                     let detail = format!("{err:#}");
                     eprintln!(
                         "daemon: warning: config committed, but failed to restart standby pre-roll capture: {detail}"
@@ -2225,10 +2521,29 @@ where
                         kind: ConfigApplyWarningKind::StandbyPreRollRestartFailed,
                         detail,
                     });
+                } else if ctx.active_capture.is_some() {
+                    record_capture_ready_and_reconcile_auto_start(
+                        ctx.alerts,
+                        ctx.capture_availability,
+                        ctx.opts.runtime_cfg.effective.auto_detect,
+                        ctx.state_machine.state(),
+                        ctx.meeting_detector,
+                        ctx.failed_auto_start_target,
+                    );
                 }
             }
             RecorderState::Idle => {
                 if let Err(err) = start_standby(ctx) {
+                    if crate::capture::mic::is_no_input_device_error(&err)
+                        || *ctx.capture_availability == CaptureAvailability::NoInputDevice
+                    {
+                        record_capture_start_failure(
+                            ctx.alerts,
+                            ctx.capture_availability,
+                            &err,
+                            "Standby Pre-Roll Unavailable",
+                        );
+                    }
                     let detail = format!("{err:#}");
                     eprintln!(
                         "daemon: warning: config committed, but failed to start standby pre-roll capture: {detail}"
@@ -2237,9 +2552,53 @@ where
                         kind: ConfigApplyWarningKind::StandbyPreRollStartFailed,
                         detail,
                     });
+                } else if ctx.active_capture.is_some() {
+                    record_capture_ready_and_reconcile_auto_start(
+                        ctx.alerts,
+                        ctx.capture_availability,
+                        ctx.opts.runtime_cfg.effective.auto_detect,
+                        ctx.state_machine.state(),
+                        ctx.meeting_detector,
+                        ctx.failed_auto_start_target,
+                    );
                 }
             }
             RecorderState::Recording | RecorderState::RecoveringTap | RecorderState::Sealing => {}
+        }
+    }
+
+    if ctx.opts.runtime_cfg.effective.auto_detect
+        && ctx.opts.runtime_cfg.effective.preroll_secs == 0
+        && ctx.state_machine.state() == RecorderState::Idle
+        && ctx.active_capture.is_none()
+    {
+        match probe_macos_default_input_with_hooks(
+            #[cfg(test)]
+            ctx.hooks,
+        ) {
+            Ok(()) => {
+                record_input_endpoint_detected_and_reconcile_auto_start(
+                    ctx.alerts,
+                    ctx.capture_availability,
+                    ctx.opts.runtime_cfg.effective.auto_detect,
+                    ctx.state_machine.state(),
+                    ctx.meeting_detector,
+                    ctx.failed_auto_start_target,
+                );
+            }
+            Err(err) => {
+                let detail = format!("{err:#}");
+                record_capture_start_failure(
+                    ctx.alerts,
+                    ctx.capture_availability,
+                    &err,
+                    "Standby Pre-Roll Unavailable",
+                );
+                warnings.push(ConfigApplyWarning {
+                    kind: ConfigApplyWarningKind::StandbyPreRollStartFailed,
+                    detail,
+                });
+            }
         }
     }
 
@@ -2324,7 +2683,8 @@ fn handle_macos_control_request(
                         cap.session_client_id = Some(sid.clone());
                         cap.active_meeting_app = Some("manual".to_owned());
                         cap.manual_recording = true;
-                        clear_alert(ctx.alerts, PlatformAlertKind::CaptureWarning);
+                        *ctx.failed_auto_start_target = None;
+                        record_capture_ready(ctx.alerts, ctx.capture_availability);
                         return ControlResponse {
                             ok: true,
                             error: None,
@@ -2339,14 +2699,11 @@ fn handle_macos_control_request(
                     }
                     Ok(None) => return ControlResponse::err("start cancelled during shutdown"),
                     Err(err) => {
-                        upsert_alert(
+                        record_capture_start_failure(
                             ctx.alerts,
-                            PlatformAlert {
-                                kind: PlatformAlertKind::CaptureWarning,
-                                title: "Recording Start Failed".to_owned(),
-                                message: format!("{err:#}"),
-                                silent_secs: None,
-                            },
+                            ctx.capture_availability,
+                            &err,
+                            "Recording Start Failed",
                         );
                         return ControlResponse::err(format!("failed to promote: {err:#}"));
                     }
@@ -2375,7 +2732,8 @@ fn handle_macos_control_request(
                 Ok(cap) => {
                     let _ = ctx.state_machine.start_recording();
                     *ctx.active_capture = Some(cap);
-                    clear_alert(ctx.alerts, PlatformAlertKind::CaptureWarning);
+                    *ctx.failed_auto_start_target = None;
+                    record_capture_ready(ctx.alerts, ctx.capture_availability);
                     clear_alert(ctx.alerts, PlatformAlertKind::MacosTapAllZeroWarning);
                     ControlResponse {
                         ok: true,
@@ -2390,14 +2748,11 @@ fn handle_macos_control_request(
                     }
                 }
                 Err(err) => {
-                    upsert_alert(
+                    record_capture_start_failure(
                         ctx.alerts,
-                        PlatformAlert {
-                            kind: PlatformAlertKind::CaptureWarning,
-                            title: "Capture Start Failed".to_owned(),
-                            message: format!("{err:#}"),
-                            silent_secs: None,
-                        },
+                        ctx.capture_availability,
+                        &err,
+                        "Capture Start Failed",
                     );
                     ControlResponse::err(format!("failed to start capture: {err:#}"))
                 }
@@ -2416,6 +2771,7 @@ fn handle_macos_control_request(
             let sid = cap.session_client_id.clone();
             match cap.stop_and_queue_seal(ctx.state_machine, ctx.sealer) {
                 Ok((stats, enqueued_background)) => {
+                    *ctx.failed_auto_start_target = None;
                     if !ctx.opts.runtime_cfg.effective.auto_detect {
                         ctx.meeting_detector.reset();
                     }
@@ -2857,6 +3213,108 @@ fn dispatch_macos_runtime_command(
             }
             false
         }
+        RuntimeCommand::RetryCapture { meta, reply } => {
+            if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                let _ = reply.send(Err(anyhow::anyhow!("retry_capture expired or cancelled")));
+                return false;
+            }
+            let count = ctx.process_watcher.latest_snapshots().len();
+            if ctx.cached_tcc.is_some() {
+                refresh_cached_macos_tcc(
+                    ctx.cached_tcc,
+                    count,
+                    #[cfg(test)]
+                    ctx.hooks,
+                );
+            }
+            let res = if let Some(ref cap) = *ctx.active_capture {
+                if cap.mixer_handle.is_finished() {
+                    Err(anyhow::anyhow!("active capture mixer is no longer running"))
+                } else {
+                    record_capture_ready_and_reconcile_auto_start(
+                        ctx.alerts,
+                        ctx.capture_availability,
+                        ctx.opts.runtime_cfg.effective.auto_detect,
+                        ctx.state_machine.state(),
+                        ctx.meeting_detector,
+                        ctx.failed_auto_start_target,
+                    );
+                    Ok(RetryCaptureOutcome::CaptureReady)
+                }
+            } else if ctx.opts.runtime_cfg.effective.auto_detect
+                && ctx.opts.runtime_cfg.effective.preroll_secs > 0
+            {
+                match maybe_start_standby_capture(
+                    ctx.opts,
+                    ctx.blacklist,
+                    ctx.process_watcher.latest_snapshots(),
+                    ctx.state_machine,
+                    ctx.active_capture,
+                    ctx.cached_tcc,
+                    #[cfg(test)]
+                    ctx.hooks,
+                ) {
+                    Ok(()) => {
+                        if ctx
+                            .active_capture
+                            .as_ref()
+                            .is_some_and(|cap| !cap.mixer_handle.is_finished())
+                        {
+                            record_capture_ready_and_reconcile_auto_start(
+                                ctx.alerts,
+                                ctx.capture_availability,
+                                ctx.opts.runtime_cfg.effective.auto_detect,
+                                ctx.state_machine.state(),
+                                ctx.meeting_detector,
+                                ctx.failed_auto_start_target,
+                            );
+                            Ok(RetryCaptureOutcome::CaptureReady)
+                        } else {
+                            Err(anyhow::anyhow!(
+                                "standby capture did not establish an active microphone stream"
+                            ))
+                        }
+                    }
+                    Err(err) => {
+                        record_capture_start_failure(
+                            ctx.alerts,
+                            ctx.capture_availability,
+                            &err,
+                            "Standby Pre-Roll Unavailable",
+                        );
+                        Err(err)
+                    }
+                }
+            } else {
+                match probe_macos_default_input_with_hooks(
+                    #[cfg(test)]
+                    ctx.hooks,
+                ) {
+                    Ok(()) => {
+                        record_input_endpoint_detected_and_reconcile_auto_start(
+                            ctx.alerts,
+                            ctx.capture_availability,
+                            ctx.opts.runtime_cfg.effective.auto_detect,
+                            ctx.state_machine.state(),
+                            ctx.meeting_detector,
+                            ctx.failed_auto_start_target,
+                        );
+                        Ok(RetryCaptureOutcome::InputDeviceDetected)
+                    }
+                    Err(err) => {
+                        record_capture_start_failure(
+                            ctx.alerts,
+                            ctx.capture_availability,
+                            &err,
+                            "Capture Start Failed",
+                        );
+                        Err(err)
+                    }
+                }
+            };
+            let _ = reply.send(res);
+            false
+        }
         RuntimeCommand::ResolveProbeToken {
             target_url,
             meta,
@@ -3114,6 +3572,7 @@ fn build_macos_status_snapshot(
     ipc_endpoint: &str,
     ipc_listening: bool,
     alerts: &[PlatformAlert],
+    capture_availability: CaptureAvailability,
     macos_tcc: &Option<MacosTccReadiness>,
 ) -> RuntimeStatusSnapshot {
     let audio_process_count = audio_snapshots.len();
@@ -3166,6 +3625,7 @@ fn build_macos_status_snapshot(
         windows_loopback_mode: None,
         windows_excluded_pid: None,
         alerts: alerts.to_vec(),
+        capture_availability,
         macos_tcc: tcc,
         active_audio_apps,
     }
@@ -3278,6 +3738,8 @@ fn run_macos_daemon_loop(
 
     let mut active_capture: Option<ActiveDaemonCapture> = None;
     let mut alerts: Vec<PlatformAlert> = Vec::new();
+    let mut capture_availability = CaptureAvailability::Ready;
+    let mut failed_auto_start_target: Option<crate::detect::rules::ActiveMeetingTarget> = None;
     let ipc_endpoint = control_server.socket_path().display().to_string();
 
     if let Err(err) = maybe_start_standby_capture(
@@ -3293,14 +3755,11 @@ fn run_macos_daemon_loop(
         eprintln!(
             "daemon: warning: failed to start standby pre-roll capture: {err:#}; continuing in idle state"
         );
-        upsert_alert(
+        record_capture_start_failure(
             &mut alerts,
-            PlatformAlert {
-                kind: PlatformAlertKind::CaptureWarning,
-                title: "Standby Pre-Roll Unavailable".to_owned(),
-                message: format!("{err:#}"),
-                silent_secs: None,
-            },
+            &mut capture_availability,
+            &err,
+            "Standby Pre-Roll Unavailable",
         );
     }
 
@@ -3334,6 +3793,7 @@ fn run_macos_daemon_loop(
             &ipc_endpoint,
             true,
             &alerts,
+            capture_availability,
             &cached_tcc,
         ));
     }
@@ -3383,6 +3843,8 @@ fn run_macos_daemon_loop(
                 active_capture: &mut active_capture,
                 stop_requested: &stop_requested,
                 alerts: &mut alerts,
+                capture_availability: &mut capture_availability,
+                failed_auto_start_target: &mut failed_auto_start_target,
                 cached_tcc: &mut cached_tcc,
                 #[cfg(test)]
                 hooks: hooks.as_ref(),
@@ -3415,6 +3877,8 @@ fn run_macos_daemon_loop(
                 active_capture: &mut active_capture,
                 stop_requested: &stop_requested,
                 alerts: &mut alerts,
+                capture_availability: &mut capture_availability,
+                failed_auto_start_target: &mut failed_auto_start_target,
                 cached_tcc: &mut cached_tcc,
                 #[cfg(test)]
                 hooks: hooks.as_ref(),
@@ -3469,7 +3933,8 @@ fn run_macos_daemon_loop(
                                 cap.session_client_id = Some(sid.clone());
                                 cap.active_meeting_app = Some(app_label.clone());
                                 cap.manual_recording = false;
-                                clear_alert(&mut alerts, PlatformAlertKind::CaptureWarning);
+                                failed_auto_start_target = None;
+                                record_capture_ready(&mut alerts, &mut capture_availability);
                                 force_publish = true;
                                 eprintln!(
                                     "daemon: auto-detect promoted standby -> recording (app={app_label}, session={sid}, preroll_frames={flushed})"
@@ -3480,14 +3945,14 @@ fn run_macos_daemon_loop(
                                 eprintln!(
                                     "daemon: failed to promote standby pre-roll for {app_label}: {err:#}"
                                 );
-                                upsert_alert(
+                                if crate::capture::mic::is_no_input_device_error(&err) {
+                                    failed_auto_start_target = ev.active_target();
+                                }
+                                record_capture_start_failure(
                                     &mut alerts,
-                                    PlatformAlert {
-                                        kind: PlatformAlertKind::CaptureWarning,
-                                        title: "Auto-Record Promotion Failed".to_owned(),
-                                        message: format!("{err:#}"),
-                                        silent_secs: None,
-                                    },
+                                    &mut capture_availability,
+                                    &err,
+                                    "Auto-Record Promotion Failed",
                                 );
                                 force_publish = true;
                             }
@@ -3514,7 +3979,8 @@ fn run_macos_daemon_loop(
                             Ok(cap) => {
                                 let _ = state_machine.start_recording();
                                 active_capture = Some(cap);
-                                clear_alert(&mut alerts, PlatformAlertKind::CaptureWarning);
+                                failed_auto_start_target = None;
+                                record_capture_ready(&mut alerts, &mut capture_availability);
                                 force_publish = true;
                                 eprintln!(
                                     "daemon: auto-detect started recording (app={app_label}, session={sid})"
@@ -3524,14 +3990,14 @@ fn run_macos_daemon_loop(
                                 eprintln!(
                                     "daemon: failed to start auto-detected recording: {err:#}"
                                 );
-                                upsert_alert(
+                                if crate::capture::mic::is_no_input_device_error(&err) {
+                                    failed_auto_start_target = ev.active_target();
+                                }
+                                record_capture_start_failure(
                                     &mut alerts,
-                                    PlatformAlert {
-                                        kind: PlatformAlertKind::CaptureWarning,
-                                        title: "Auto-Record Failed".to_owned(),
-                                        message: format!("{err:#}"),
-                                        silent_secs: None,
-                                    },
+                                    &mut capture_availability,
+                                    &err,
+                                    "Auto-Record Failed",
                                 );
                                 force_publish = true;
                             }
@@ -3540,6 +4006,7 @@ fn run_macos_daemon_loop(
                 }
                 Some(MeetingEvent::MeetingStarted { .. }) => {}
                 Some(MeetingEvent::MeetingEnded { app_id, .. }) => {
+                    failed_auto_start_target = None;
                     let should_auto_stop = active_capture
                         .as_ref()
                         .is_some_and(|cap| !cap.manual_recording)
@@ -3679,6 +4146,7 @@ fn run_macos_daemon_loop(
                     &ipc_endpoint,
                     true,
                     &alerts,
+                    capture_availability,
                     &cached_tcc,
                 ));
                 last_snapshot_publish = now;
@@ -3708,6 +4176,8 @@ fn run_macos_daemon_loop(
                         active_capture: &mut active_capture,
                         stop_requested: &stop_requested,
                         alerts: &mut alerts,
+                        capture_availability: &mut capture_availability,
+                        failed_auto_start_target: &mut failed_auto_start_target,
                         cached_tcc: &mut cached_tcc,
                         #[cfg(test)]
                         hooks: hooks.as_ref(),
@@ -3728,6 +4198,7 @@ fn run_macos_daemon_loop(
                         &ipc_endpoint,
                         true,
                         &alerts,
+                        capture_availability,
                         &cached_tcc,
                     ));
                     last_snapshot_publish = Instant::now();
@@ -3747,6 +4218,8 @@ fn run_macos_daemon_loop(
                     active_capture: &mut active_capture,
                     stop_requested: &stop_requested,
                     alerts: &mut alerts,
+                    capture_availability: &mut capture_availability,
+                    failed_auto_start_target: &mut failed_auto_start_target,
                     cached_tcc: &mut cached_tcc,
                     #[cfg(test)]
                     hooks: hooks.as_ref(),
@@ -3769,6 +4242,7 @@ fn run_macos_daemon_loop(
                         &ipc_endpoint,
                         true,
                         &alerts,
+                        capture_availability,
                         &cached_tcc,
                     ));
                 }
@@ -3811,6 +4285,7 @@ fn run_macos_daemon_loop(
             &ipc_endpoint,
             false,
             &alerts,
+            capture_availability,
             &cached_tcc,
         ));
     }
@@ -3822,20 +4297,25 @@ fn run_macos_daemon_loop(
 #[cfg(target_os = "windows")]
 pub mod windows_runtime {
     use super::{
-        CommandMeta, ConfigApplyOutcome, ConfigApplyWarning, ConfigApplyWarningKind, DaemonOptions,
-        OUTBOX_REFRESH_INTERVAL, PlatformAlert, PlatformAlertKind, RING_BUFFER_CAPACITY,
-        RuntimeCommand, RuntimeShared, RuntimeStartupArgs, RuntimeStatusSnapshot,
-        SNAPSHOT_IDLE_REFRESH_INTERVAL, SNAPSHOT_RECORDING_REFRESH_INTERVAL, SealingHandle,
-        UPLOADER_SHUTDOWN_GRACE, UploaderHandle, build_uploader_for_config, clear_alert,
-        log_recovery_report, resolve_probe_token_for_url, should_evaluate_meeting_detector,
-        upsert_alert, validate_positive_duration,
+        CaptureAvailability, CommandMeta, ConfigApplyOutcome, ConfigApplyWarning,
+        ConfigApplyWarningKind, DaemonOptions, OUTBOX_REFRESH_INTERVAL, PlatformAlert,
+        PlatformAlertKind, RING_BUFFER_CAPACITY, RetryCaptureOutcome, RuntimeCommand,
+        RuntimeShared, RuntimeStartupArgs, RuntimeStatusSnapshot, SNAPSHOT_IDLE_REFRESH_INTERVAL,
+        SNAPSHOT_RECORDING_REFRESH_INTERVAL, SealingHandle, UPLOADER_SHUTDOWN_GRACE,
+        UploaderHandle, build_uploader_for_config, classify_capture_start_error, clear_alert,
+        log_recovery_report, record_background_capture_failure, record_capture_ready,
+        record_capture_ready_and_reconcile_auto_start, record_capture_start_failure,
+        record_input_endpoint_detected_and_reconcile_auto_start, resolve_probe_token_for_url,
+        should_evaluate_meeting_detector, upsert_alert, validate_positive_duration,
     };
+    use crate::capture::mic::is_no_input_device_error;
     use crate::capture::windows_fallback::{
         EXTREME_CONFLICT_WARNING_GUIDANCE, FallbackConfig, FallbackDecision, FallbackObservation,
         WindowsLoopbackFallbackMachine, WindowsLoopbackMode, select_process_loopback_excluded_pid,
     };
     use crate::capture::windows_wasapi::{
         WindowsLoopbackCapture, WindowsLoopbackConfig, WindowsMicCapture,
+        probe_default_input_device,
     };
     use crate::capture::{TrackMetrics, create_ring_buffer};
     use crate::chunker::{ChunkedSessionConfig, recover_incomplete_sessions};
@@ -4032,12 +4512,40 @@ pub mod windows_runtime {
             self.mixer_handle.frames_written() as f64 / f64::from(self.target_sample_rate.max(1))
         }
 
+        pub fn has_live_mic_stream(&self) -> bool {
+            self.mic_capture
+                .as_ref()
+                .is_some_and(|mic| !mic.is_invalidated())
+        }
+
+        fn ensure_live_mic_before_promote(
+            &mut self,
+            now: Instant,
+            summary: &WindowsAudioSessionSummary,
+        ) -> Result<()> {
+            if self.mixer_handle.is_finished() {
+                bail!("standby capture mixer is no longer running");
+            }
+            if self.has_live_mic_stream() {
+                return Ok(());
+            }
+            self.rebuild_mic_stream(
+                now,
+                summary.active_meeting_capture_device_id.clone(),
+                "pre_promote_check",
+            )?;
+            if !self.has_live_mic_stream() {
+                bail!("microphone stream was invalidated immediately after rebuild");
+            }
+            Ok(())
+        }
+
         fn rebuild_mic_stream(
             &mut self,
             now: Instant,
             target_endpoint: Option<String>,
             reason: &str,
-        ) {
+        ) -> Result<()> {
             drop(self.mic_capture.take());
             let (new_tx, new_rx) = create_ring_buffer(RING_BUFFER_CAPACITY);
             match WindowsMicCapture::start_with_shared(
@@ -4056,6 +4564,7 @@ pub mod windows_runtime {
                     self.applied_mic_endpoint_id = target_endpoint;
                     self.next_mic_retry_at = None;
                     self.mic_capture = Some(new_mic);
+                    Ok(())
                 }
                 Err(err) => {
                     eprintln!(
@@ -4063,6 +4572,7 @@ pub mod windows_runtime {
                         STREAM_REBUILD_RETRY_INTERVAL.as_secs_f64()
                     );
                     self.next_mic_retry_at = Some(now + STREAM_REBUILD_RETRY_INTERVAL);
+                    Err(err)
                 }
             }
         }
@@ -4142,10 +4652,44 @@ pub mod windows_runtime {
             state_machine: &mut StateMachine,
             stop_requested: &Arc<AtomicBool>,
         ) -> Result<()> {
-            self.fallback_machine.reset_for_recording();
-            self.sync_streams(now, summary, blacklist, state_machine, stop_requested)
+            self.on_promote_to_recording_with_status(
+                now,
+                summary,
+                blacklist,
+                state_machine,
+                stop_requested,
+                None,
+                None,
+                None,
+            )
         }
 
+        #[allow(clippy::too_many_arguments)]
+        fn on_promote_to_recording_with_status(
+            &mut self,
+            now: Instant,
+            summary: &WindowsAudioSessionSummary,
+            blacklist: &BlacklistConfig,
+            state_machine: &mut StateMachine,
+            stop_requested: &Arc<AtomicBool>,
+            alerts: Option<&mut Vec<PlatformAlert>>,
+            capture_availability: Option<&mut CaptureAvailability>,
+            mic_alert_dismissed: Option<&mut bool>,
+        ) -> Result<()> {
+            self.fallback_machine.reset_for_recording();
+            self.sync_streams(
+                now,
+                summary,
+                blacklist,
+                state_machine,
+                stop_requested,
+                alerts,
+                capture_availability,
+                mic_alert_dismissed,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
         fn sync_streams(
             &mut self,
             now: Instant,
@@ -4153,6 +4697,9 @@ pub mod windows_runtime {
             blacklist: &BlacklistConfig,
             state_machine: &mut StateMachine,
             stop_requested: &Arc<AtomicBool>,
+            alerts: Option<&mut Vec<PlatformAlert>>,
+            capture_availability: Option<&mut CaptureAvailability>,
+            mic_alert_dismissed: Option<&mut bool>,
         ) -> Result<()> {
             let mic_invalidated = self
                 .mic_capture
@@ -4162,24 +4709,56 @@ pub mod windows_runtime {
                 && self.next_mic_retry_at.is_none_or(|t| now >= t);
             let mic_endpoint_changed = summary.active_meeting_capture_device_id.is_some()
                 && summary.active_meeting_capture_device_id != self.applied_mic_endpoint_id;
-            if mic_invalidated {
-                self.rebuild_mic_stream(
+            let mic_rebuild_res = if mic_invalidated {
+                Some(self.rebuild_mic_stream(
                     now,
                     summary.active_meeting_capture_device_id.clone(),
                     "device_invalidated",
-                );
+                ))
             } else if mic_missing_and_due {
-                self.rebuild_mic_stream(
+                Some(self.rebuild_mic_stream(
                     now,
                     summary.active_meeting_capture_device_id.clone(),
                     "retry",
-                );
+                ))
             } else if mic_endpoint_changed {
-                self.rebuild_mic_stream(
+                Some(self.rebuild_mic_stream(
                     now,
                     summary.active_meeting_capture_device_id.clone(),
                     "auto_follow_mic",
-                );
+                ))
+            } else {
+                None
+            };
+            if let Some(res) = mic_rebuild_res
+                && let (Some(alert_list), Some(avail)) = (alerts, capture_availability)
+            {
+                match res {
+                    Ok(()) => {
+                        record_capture_ready(alert_list, avail);
+                        if let Some(dismissed) = mic_alert_dismissed {
+                            *dismissed = false;
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(dismissed) = mic_alert_dismissed {
+                            record_background_capture_failure(
+                                alert_list,
+                                avail,
+                                dismissed,
+                                &err,
+                                "Microphone Interrupted",
+                            );
+                        } else {
+                            record_capture_start_failure(
+                                alert_list,
+                                avail,
+                                &err,
+                                "Microphone Interrupted",
+                            );
+                        }
+                    }
+                }
             }
 
             let desired_excluded_pid = select_process_loopback_excluded_pid(
@@ -4262,7 +4841,40 @@ pub mod windows_runtime {
             stop_requested: &Arc<AtomicBool>,
             alerts: Option<&mut Vec<PlatformAlert>>,
         ) -> Result<()> {
-            self.sync_streams(now, summary, blacklist, state_machine, stop_requested)?;
+            self.tick_with_status(
+                now,
+                summary,
+                blacklist,
+                state_machine,
+                stop_requested,
+                alerts,
+                None,
+                None,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn tick_with_status(
+            &mut self,
+            now: Instant,
+            summary: &WindowsAudioSessionSummary,
+            blacklist: &BlacklistConfig,
+            state_machine: &mut StateMachine,
+            stop_requested: &Arc<AtomicBool>,
+            mut alerts: Option<&mut Vec<PlatformAlert>>,
+            capture_availability: Option<&mut CaptureAvailability>,
+            mic_alert_dismissed: Option<&mut bool>,
+        ) -> Result<()> {
+            self.sync_streams(
+                now,
+                summary,
+                blacklist,
+                state_machine,
+                stop_requested,
+                alerts.as_deref_mut(),
+                capture_availability,
+                mic_alert_dismissed,
+            )?;
 
             if state_machine.state() == RecorderState::StandbyPreRoll {
                 let _ = self.mic_metrics.take_activity_levels();
@@ -4441,6 +5053,9 @@ pub mod windows_runtime {
         active_capture: &'a mut Option<ActiveWindowsCapture>,
         stop_requested: &'a Arc<AtomicBool>,
         alerts: &'a mut Vec<PlatformAlert>,
+        capture_availability: &'a mut CaptureAvailability,
+        mic_alert_dismissed: &'a mut bool,
+        failed_auto_start_target: &'a mut Option<crate::detect::rules::ActiveMeetingTarget>,
     }
 
     fn apply_windows_prepared_reload(
@@ -4543,6 +5158,7 @@ pub mod windows_runtime {
             .is_some_and(|cap| !cap.manual_recording);
         if !ctx.opts.runtime_cfg.effective.auto_detect && !in_auto_recording {
             ctx.meeting_detector.reset();
+            *ctx.failed_auto_start_target = None;
         }
 
         let snapshot = ctx.opts.runtime_cfg.snapshot_with_blacklist_overrides(
@@ -4575,6 +5191,16 @@ pub mod windows_runtime {
                         ctx.state_machine,
                         ctx.active_capture,
                     ) {
+                        if is_no_input_device_error(&err)
+                            || *ctx.capture_availability == CaptureAvailability::NoInputDevice
+                        {
+                            record_capture_start_failure(
+                                ctx.alerts,
+                                ctx.capture_availability,
+                                &err,
+                                "Standby Pre-Roll Unavailable",
+                            );
+                        }
                         let detail = format!("{err:#}");
                         eprintln!(
                             "daemon: warning: config committed, but failed to restart standby pre-roll capture: {detail}"
@@ -4583,6 +5209,19 @@ pub mod windows_runtime {
                             kind: ConfigApplyWarningKind::StandbyPreRollRestartFailed,
                             detail,
                         });
+                    } else if ctx
+                        .active_capture
+                        .as_ref()
+                        .is_some_and(ActiveWindowsCapture::has_live_mic_stream)
+                    {
+                        record_capture_ready_and_reconcile_auto_start(
+                            ctx.alerts,
+                            ctx.capture_availability,
+                            ctx.opts.runtime_cfg.effective.auto_detect,
+                            ctx.state_machine.state(),
+                            ctx.meeting_detector,
+                            ctx.failed_auto_start_target,
+                        );
                     }
                 }
                 RecorderState::Idle => {
@@ -4600,6 +5239,16 @@ pub mod windows_runtime {
                         ctx.state_machine,
                         ctx.active_capture,
                     ) {
+                        if is_no_input_device_error(&err)
+                            || *ctx.capture_availability == CaptureAvailability::NoInputDevice
+                        {
+                            record_capture_start_failure(
+                                ctx.alerts,
+                                ctx.capture_availability,
+                                &err,
+                                "Standby Pre-Roll Unavailable",
+                            );
+                        }
                         let detail = format!("{err:#}");
                         eprintln!(
                             "daemon: warning: config committed, but failed to start standby pre-roll capture: {detail}"
@@ -4608,12 +5257,61 @@ pub mod windows_runtime {
                             kind: ConfigApplyWarningKind::StandbyPreRollStartFailed,
                             detail,
                         });
+                    } else if ctx
+                        .active_capture
+                        .as_ref()
+                        .is_some_and(ActiveWindowsCapture::has_live_mic_stream)
+                    {
+                        record_capture_ready_and_reconcile_auto_start(
+                            ctx.alerts,
+                            ctx.capture_availability,
+                            ctx.opts.runtime_cfg.effective.auto_detect,
+                            ctx.state_machine.state(),
+                            ctx.meeting_detector,
+                            ctx.failed_auto_start_target,
+                        );
                     }
                 }
                 RecorderState::Recording
                 | RecorderState::RecoveringTap
                 | RecorderState::Sealing => {}
             }
+        }
+
+        if ctx.opts.runtime_cfg.effective.auto_detect
+            && ctx.opts.runtime_cfg.effective.preroll_secs == 0
+            && ctx.state_machine.state() == RecorderState::Idle
+            && ctx.active_capture.is_none()
+        {
+            match probe_default_input_device() {
+                Ok(()) => {
+                    record_input_endpoint_detected_and_reconcile_auto_start(
+                        ctx.alerts,
+                        ctx.capture_availability,
+                        ctx.opts.runtime_cfg.effective.auto_detect,
+                        ctx.state_machine.state(),
+                        ctx.meeting_detector,
+                        ctx.failed_auto_start_target,
+                    );
+                    *ctx.mic_alert_dismissed = false;
+                }
+                Err(err) => {
+                    let detail = format!("{err:#}");
+                    record_capture_start_failure(
+                        ctx.alerts,
+                        ctx.capture_availability,
+                        &err,
+                        "Standby Pre-Roll Unavailable",
+                    );
+                    warnings.push(ConfigApplyWarning {
+                        kind: ConfigApplyWarningKind::StandbyPreRollStartFailed,
+                        detail,
+                    });
+                }
+            }
+        }
+        if *ctx.capture_availability == CaptureAvailability::Ready {
+            *ctx.mic_alert_dismissed = false;
         }
 
         Ok(ConfigApplyOutcome { snapshot, warnings })
@@ -4681,6 +5379,22 @@ pub mod windows_runtime {
                 if ctx.state_machine.state() == RecorderState::StandbyPreRoll
                     && let Some(ref mut cap) = *ctx.active_capture
                 {
+                    let summary = ctx
+                        .process_watcher
+                        .latest_summary()
+                        .resolved_for_detector(
+                            ctx.meeting_detector.config(),
+                            ctx.meeting_detector.active_target().as_ref(),
+                        );
+                    if let Err(err) = cap.ensure_live_mic_before_promote(Instant::now(), &summary) {
+                        record_capture_start_failure(
+                            ctx.alerts,
+                            ctx.capture_availability,
+                            &err,
+                            "Recording Start Failed",
+                        );
+                        return ControlResponse::err(format!("failed to start capture: {err:#}"));
+                    }
                     match cap
                         .mixer_handle
                         .promote_to_chunked_cancellable(chunk_cfg, Arc::clone(ctx.stop_requested))
@@ -4690,24 +5404,22 @@ pub mod windows_runtime {
                             cap.session_client_id = Some(sid.clone());
                             cap.active_meeting_app = Some("manual".to_owned());
                             cap.manual_recording = true;
-                            clear_alert(ctx.alerts, PlatformAlertKind::CaptureWarning);
+                            *ctx.failed_auto_start_target = None;
+                            record_capture_ready(ctx.alerts, ctx.capture_availability);
+                            *ctx.mic_alert_dismissed = false;
                             clear_alert(
                                 ctx.alerts,
                                 PlatformAlertKind::WindowsExtremeLoopbackConflict,
                             );
-                            let summary = ctx
-                                .process_watcher
-                                .latest_summary()
-                                .resolved_for_detector(
-                                    ctx.meeting_detector.config(),
-                                    ctx.meeting_detector.active_target().as_ref(),
-                                );
-                            let _ = cap.on_promote_to_recording(
+                            let _ = cap.on_promote_to_recording_with_status(
                                 Instant::now(),
                                 &summary,
                                 ctx.blacklist,
                                 ctx.state_machine,
                                 ctx.stop_requested,
+                                Some(ctx.alerts),
+                                Some(ctx.capture_availability),
+                                Some(ctx.mic_alert_dismissed),
                             );
                             return ControlResponse {
                                 ok: true,
@@ -4723,14 +5435,11 @@ pub mod windows_runtime {
                         }
                         Ok(None) => return ControlResponse::err("start cancelled during shutdown"),
                         Err(err) => {
-                            upsert_alert(
+                            record_capture_start_failure(
                                 ctx.alerts,
-                                PlatformAlert {
-                                    kind: PlatformAlertKind::CaptureWarning,
-                                    title: "Recording Start Failed".to_owned(),
-                                    message: format!("{err:#}"),
-                                    silent_secs: None,
-                                },
+                                ctx.capture_availability,
+                                &err,
+                                "Recording Start Failed",
                             );
                             return ControlResponse::err(format!("failed to promote: {err:#}"));
                         }
@@ -4760,7 +5469,9 @@ pub mod windows_runtime {
                     Ok(cap) => {
                         let _ = ctx.state_machine.start_recording();
                         *ctx.active_capture = Some(cap);
-                        clear_alert(ctx.alerts, PlatformAlertKind::CaptureWarning);
+                        *ctx.failed_auto_start_target = None;
+                        record_capture_ready(ctx.alerts, ctx.capture_availability);
+                        *ctx.mic_alert_dismissed = false;
                         clear_alert(
                             ctx.alerts,
                             PlatformAlertKind::WindowsExtremeLoopbackConflict,
@@ -4778,14 +5489,11 @@ pub mod windows_runtime {
                         }
                     }
                     Err(err) => {
-                        upsert_alert(
+                        record_capture_start_failure(
                             ctx.alerts,
-                            PlatformAlert {
-                                kind: PlatformAlertKind::CaptureWarning,
-                                title: "Capture Start Failed".to_owned(),
-                                message: format!("{err:#}"),
-                                silent_secs: None,
-                            },
+                            ctx.capture_availability,
+                            &err,
+                            "Capture Start Failed",
                         );
                         ControlResponse::err(format!("failed to start capture: {err:#}"))
                     }
@@ -4804,6 +5512,7 @@ pub mod windows_runtime {
                 let sid = cap.session_client_id.clone();
                 match cap.stop_and_queue_seal(ctx.state_machine, ctx.sealer) {
                     Ok((stats, enqueued_background)) => {
+                        *ctx.failed_auto_start_target = None;
                         if !ctx.opts.runtime_cfg.effective.auto_detect {
                             ctx.meeting_detector.reset();
                         }
@@ -4827,6 +5536,32 @@ pub mod windows_runtime {
                             eprintln!(
                                 "daemon: warning: failed to re-enter standby pre-roll after stop: {err:#}"
                             );
+                            if is_no_input_device_error(&err)
+                                || *ctx.capture_availability == CaptureAvailability::NoInputDevice
+                            {
+                                record_capture_start_failure(
+                                    ctx.alerts,
+                                    ctx.capture_availability,
+                                    &err,
+                                    "Standby Pre-Roll Unavailable",
+                                );
+                            }
+                        } else if ctx
+                            .active_capture
+                            .as_ref()
+                            .is_some_and(ActiveWindowsCapture::has_live_mic_stream)
+                        {
+                            record_capture_ready_and_reconcile_auto_start(
+                                ctx.alerts,
+                                ctx.capture_availability,
+                                ctx.opts.runtime_cfg.effective.auto_detect,
+                                ctx.state_machine.state(),
+                                ctx.meeting_detector,
+                                ctx.failed_auto_start_target,
+                            );
+                        }
+                        if *ctx.capture_availability == CaptureAvailability::Ready {
+                            *ctx.mic_alert_dismissed = false;
                         }
                         let sealed_id = stats
                             .sealed_session
@@ -5195,6 +5930,151 @@ pub mod windows_runtime {
                 }
                 false
             }
+            RuntimeCommand::RetryCapture { meta, reply } => {
+                if meta.is_expired_or_cancelled(ctx.stop_requested) {
+                    let _ = reply.send(Err(anyhow::anyhow!("retry_capture expired or cancelled")));
+                    return false;
+                }
+                let res = if let Some(ref mut cap) = *ctx.active_capture {
+                    if cap.mixer_handle.is_finished() {
+                        Err(anyhow::anyhow!("active capture mixer is no longer running"))
+                    } else if !cap.has_live_mic_stream() {
+                        let summary = ctx
+                            .process_watcher
+                            .latest_summary()
+                            .resolved_for_detector(
+                                ctx.meeting_detector.config(),
+                                ctx.meeting_detector.active_target().as_ref(),
+                            );
+                        match cap.rebuild_mic_stream(
+                            Instant::now(),
+                            summary.active_meeting_capture_device_id.clone(),
+                            "manual_retry",
+                        ) {
+                            Ok(()) if cap.has_live_mic_stream() => {
+                                record_capture_ready_and_reconcile_auto_start(
+                                    ctx.alerts,
+                                    ctx.capture_availability,
+                                    ctx.opts.runtime_cfg.effective.auto_detect,
+                                    ctx.state_machine.state(),
+                                    ctx.meeting_detector,
+                                    ctx.failed_auto_start_target,
+                                );
+                                *ctx.mic_alert_dismissed = false;
+                                Ok(RetryCaptureOutcome::CaptureReady)
+                            }
+                            Ok(()) => {
+                                let err = anyhow::anyhow!(
+                                    "microphone stream was invalidated immediately after rebuild"
+                                );
+                                record_capture_start_failure(
+                                    ctx.alerts,
+                                    ctx.capture_availability,
+                                    &err,
+                                    "Capture Start Failed",
+                                );
+                                Err(err)
+                            }
+                            Err(err) => {
+                                record_capture_start_failure(
+                                    ctx.alerts,
+                                    ctx.capture_availability,
+                                    &err,
+                                    "Capture Start Failed",
+                                );
+                                Err(err)
+                            }
+                        }
+                    } else {
+                        record_capture_ready_and_reconcile_auto_start(
+                            ctx.alerts,
+                            ctx.capture_availability,
+                            ctx.opts.runtime_cfg.effective.auto_detect,
+                            ctx.state_machine.state(),
+                            ctx.meeting_detector,
+                            ctx.failed_auto_start_target,
+                        );
+                        *ctx.mic_alert_dismissed = false;
+                        Ok(RetryCaptureOutcome::CaptureReady)
+                    }
+                } else if ctx.opts.runtime_cfg.effective.auto_detect
+                    && ctx.opts.runtime_cfg.effective.preroll_secs > 0
+                {
+                    let summary = ctx
+                        .process_watcher
+                        .latest_summary()
+                        .resolved_for_detector(
+                            ctx.meeting_detector.config(),
+                            ctx.meeting_detector.active_target().as_ref(),
+                        );
+                    match maybe_start_standby_capture(
+                        ctx.opts,
+                        ctx.blacklist,
+                        &summary,
+                        ctx.state_machine,
+                        ctx.active_capture,
+                    ) {
+                        Ok(()) => {
+                            if ctx.active_capture.as_ref().is_some_and(|cap| {
+                                cap.has_live_mic_stream() && !cap.mixer_handle.is_finished()
+                            }) {
+                                record_capture_ready_and_reconcile_auto_start(
+                                    ctx.alerts,
+                                    ctx.capture_availability,
+                                    ctx.opts.runtime_cfg.effective.auto_detect,
+                                    ctx.state_machine.state(),
+                                    ctx.meeting_detector,
+                                    ctx.failed_auto_start_target,
+                                );
+                                *ctx.mic_alert_dismissed = false;
+                                Ok(RetryCaptureOutcome::CaptureReady)
+                            } else {
+                                Err(anyhow::anyhow!(
+                                    "standby capture did not establish a live microphone stream"
+                                ))
+                            }
+                        }
+                        Err(err) => {
+                            record_capture_start_failure(
+                                ctx.alerts,
+                                ctx.capture_availability,
+                                &err,
+                                "Standby Pre-Roll Unavailable",
+                            );
+                            Err(err)
+                        }
+                    }
+                } else {
+                    match probe_default_input_device() {
+                        Ok(()) => {
+                            record_input_endpoint_detected_and_reconcile_auto_start(
+                                ctx.alerts,
+                                ctx.capture_availability,
+                                ctx.opts.runtime_cfg.effective.auto_detect,
+                                ctx.state_machine.state(),
+                                ctx.meeting_detector,
+                                ctx.failed_auto_start_target,
+                            );
+                            *ctx.mic_alert_dismissed = false;
+                            Ok(RetryCaptureOutcome::InputDeviceDetected)
+                        }
+                        Err(err) => {
+                            record_capture_start_failure(
+                                ctx.alerts,
+                                ctx.capture_availability,
+                                &err,
+                                "Capture Start Failed",
+                            );
+                            Err(err)
+                        }
+                    }
+                };
+                if *ctx.capture_availability == CaptureAvailability::Ready {
+                    *ctx.mic_alert_dismissed = false;
+                }
+                let _ = reply.send(res);
+                false
+            }
             RuntimeCommand::ResolveProbeToken {
                 target_url,
                 meta,
@@ -5208,6 +6088,9 @@ pub mod windows_runtime {
             }
             RuntimeCommand::DismissAlerts => {
                 ctx.alerts.clear();
+                if *ctx.capture_availability == CaptureAvailability::NoInputDevice {
+                    *ctx.mic_alert_dismissed = true;
+                }
                 false
             }
             RuntimeCommand::Shutdown => {
@@ -5229,6 +6112,7 @@ pub mod windows_runtime {
         ipc_endpoint: &str,
         ipc_listening: bool,
         alerts: &[PlatformAlert],
+        capture_availability: CaptureAvailability,
     ) -> RuntimeStatusSnapshot {
         let audio_process_count = audio_snapshots.len();
         let active_audio_apps =
@@ -5288,6 +6172,7 @@ pub mod windows_runtime {
             windows_loopback_mode: loopback_mode,
             windows_excluded_pid: excluded_pid,
             alerts: alerts.to_vec(),
+            capture_availability,
             macos_tcc: None,
             active_audio_apps,
         }
@@ -5394,30 +6279,48 @@ pub mod windows_runtime {
 
         let mut active_capture: Option<ActiveWindowsCapture> = None;
         let mut alerts: Vec<PlatformAlert> = Vec::new();
+        let mut capture_availability = CaptureAvailability::Ready;
+        let mut mic_alert_dismissed = false;
+        let mut failed_auto_start_target: Option<crate::detect::rules::ActiveMeetingTarget> = None;
         let ipc_endpoint = control_server.socket_path().display().to_string();
 
         let initial_summary = process_watcher
             .latest_summary()
             .resolved_for_detector(meeting_detector.config(), None);
-        if let Err(err) = maybe_start_standby_capture(
-            &opts,
-            &blacklist,
-            &initial_summary,
-            &mut state_machine,
-            &mut active_capture,
-        ) {
-            eprintln!(
-                "daemon: warning: failed to start standby pre-roll capture: {err:#}; continuing in idle state"
-            );
-            upsert_alert(
-                &mut alerts,
-                PlatformAlert {
-                    kind: PlatformAlertKind::CaptureWarning,
-                    title: "Standby Pre-Roll Unavailable".to_owned(),
-                    message: format!("{err:#}"),
-                    silent_secs: None,
-                },
-            );
+        if opts.runtime_cfg.effective.auto_detect && opts.runtime_cfg.effective.preroll_secs > 0 {
+            if let Err(err) = maybe_start_standby_capture(
+                &opts,
+                &blacklist,
+                &initial_summary,
+                &mut state_machine,
+                &mut active_capture,
+            ) {
+                eprintln!(
+                    "daemon: warning: failed to start standby pre-roll capture: {err:#}; continuing in idle state"
+                );
+                record_capture_start_failure(
+                    &mut alerts,
+                    &mut capture_availability,
+                    &err,
+                    "Standby Pre-Roll Unavailable",
+                );
+            } else {
+                record_capture_ready(&mut alerts, &mut capture_availability);
+            }
+        } else {
+            match probe_default_input_device() {
+                Ok(()) => capture_availability = CaptureAvailability::Ready,
+                Err(err) if is_no_input_device_error(&err) => {
+                    capture_availability = CaptureAvailability::NoInputDevice;
+                    if opts.runtime_cfg.effective.auto_detect {
+                        upsert_alert(
+                            &mut alerts,
+                            classify_capture_start_error(&err, "Standby Pre-Roll Unavailable"),
+                        );
+                    }
+                }
+                Err(_) => {}
+            }
         }
 
         let mut cached_outbox = if shared.is_some() {
@@ -5441,6 +6344,7 @@ pub mod windows_runtime {
                 &ipc_endpoint,
                 true,
                 &alerts,
+                capture_availability,
             ));
         }
         if let Some(tx) = ready_tx.take() {
@@ -5484,6 +6388,9 @@ pub mod windows_runtime {
                     active_capture: &mut active_capture,
                     stop_requested: &stop_requested,
                     alerts: &mut alerts,
+                    capture_availability: &mut capture_availability,
+                    mic_alert_dismissed: &mut mic_alert_dismissed,
+                    failed_auto_start_target: &mut failed_auto_start_target,
                 };
                 if dispatch_windows_runtime_command(
                     cmd,
@@ -5513,6 +6420,9 @@ pub mod windows_runtime {
                     active_capture: &mut active_capture,
                     stop_requested: &stop_requested,
                     alerts: &mut alerts,
+                    capture_availability: &mut capture_availability,
+                    mic_alert_dismissed: &mut mic_alert_dismissed,
+                    failed_auto_start_target: &mut failed_auto_start_target,
                 };
                 handle_windows_daemon_control_request(req, &mut ctx, Some(&meta))
             });
@@ -5564,47 +6474,71 @@ pub mod windows_runtime {
                         if state_machine.state() == RecorderState::StandbyPreRoll
                             && let Some(ref mut cap) = active_capture
                         {
-                            match cap
-                                .mixer_handle
-                                .promote_to_chunked_cancellable(chunk_cfg, Arc::clone(&stop_requested))
-                            {
-                                Ok(Some(flushed)) => {
-                                    let _ = state_machine.promote_to_recording();
-                                    cap.session_client_id = Some(sid.clone());
-                                    cap.active_meeting_app = Some(app_label.clone());
-                                    cap.manual_recording = false;
-                                    clear_alert(&mut alerts, PlatformAlertKind::CaptureWarning);
-                                    clear_alert(
-                                        &mut alerts,
-                                        PlatformAlertKind::WindowsExtremeLoopbackConflict,
-                                    );
-                                    let _ = cap.on_promote_to_recording(
-                                        now,
-                                        &summary,
-                                        &blacklist,
-                                        &mut state_machine,
-                                        &stop_requested,
-                                    );
-                                    force_publish = true;
-                                    eprintln!(
-                                        "daemon: auto-detect promoted standby -> recording (app={app_label}, session={sid}, preroll_frames={flushed})"
-                                    );
+                            if let Err(err) = cap.ensure_live_mic_before_promote(now, &summary) {
+                                eprintln!(
+                                    "daemon: cannot promote standby pre-roll for {app_label} without a live microphone: {err:#}"
+                                );
+                                if is_no_input_device_error(&err) {
+                                    failed_auto_start_target = ev.active_target();
                                 }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    eprintln!(
-                                        "daemon: failed to promote standby pre-roll for {app_label}: {err:#}"
-                                    );
-                                    upsert_alert(
-                                        &mut alerts,
-                                        PlatformAlert {
-                                            kind: PlatformAlertKind::CaptureWarning,
-                                            title: "Auto-Record Promotion Failed".to_owned(),
-                                            message: format!("{err:#}"),
-                                            silent_secs: None,
-                                        },
-                                    );
-                                    force_publish = true;
+                                record_capture_start_failure(
+                                    &mut alerts,
+                                    &mut capture_availability,
+                                    &err,
+                                    "Auto-Record Promotion Failed",
+                                );
+                                force_publish = true;
+                            } else {
+                                match cap.mixer_handle.promote_to_chunked_cancellable(
+                                    chunk_cfg,
+                                    Arc::clone(&stop_requested),
+                                ) {
+                                    Ok(Some(flushed)) => {
+                                        let _ = state_machine.promote_to_recording();
+                                        cap.session_client_id = Some(sid.clone());
+                                        cap.active_meeting_app = Some(app_label.clone());
+                                        cap.manual_recording = false;
+                                        failed_auto_start_target = None;
+                                        record_capture_ready(
+                                            &mut alerts,
+                                            &mut capture_availability,
+                                        );
+                                        mic_alert_dismissed = false;
+                                        clear_alert(
+                                            &mut alerts,
+                                            PlatformAlertKind::WindowsExtremeLoopbackConflict,
+                                        );
+                                        let _ = cap.on_promote_to_recording_with_status(
+                                            now,
+                                            &summary,
+                                            &blacklist,
+                                            &mut state_machine,
+                                            &stop_requested,
+                                            Some(&mut alerts),
+                                            Some(&mut capture_availability),
+                                            Some(&mut mic_alert_dismissed),
+                                        );
+                                        force_publish = true;
+                                        eprintln!(
+                                            "daemon: auto-detect promoted standby -> recording (app={app_label}, session={sid}, preroll_frames={flushed})"
+                                        );
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        eprintln!(
+                                            "daemon: failed to promote standby pre-roll for {app_label}: {err:#}"
+                                        );
+                                        if is_no_input_device_error(&err) {
+                                            failed_auto_start_target = ev.active_target();
+                                        }
+                                        record_capture_start_failure(
+                                            &mut alerts,
+                                            &mut capture_availability,
+                                            &err,
+                                            "Auto-Record Promotion Failed",
+                                        );
+                                        force_publish = true;
+                                    }
                                 }
                             }
                         } else if state_machine.state() == RecorderState::Idle {
@@ -5624,7 +6558,9 @@ pub mod windows_runtime {
                                 Ok(cap) => {
                                     let _ = state_machine.start_recording();
                                     active_capture = Some(cap);
-                                    clear_alert(&mut alerts, PlatformAlertKind::CaptureWarning);
+                                    failed_auto_start_target = None;
+                                    record_capture_ready(&mut alerts, &mut capture_availability);
+                                    mic_alert_dismissed = false;
                                     clear_alert(
                                         &mut alerts,
                                         PlatformAlertKind::WindowsExtremeLoopbackConflict,
@@ -5638,14 +6574,14 @@ pub mod windows_runtime {
                                     eprintln!(
                                         "daemon: failed to start auto-detected recording: {err:#}"
                                     );
-                                    upsert_alert(
+                                    if is_no_input_device_error(&err) {
+                                        failed_auto_start_target = ev.active_target();
+                                    }
+                                    record_capture_start_failure(
                                         &mut alerts,
-                                        PlatformAlert {
-                                            kind: PlatformAlertKind::CaptureWarning,
-                                            title: "Auto-Record Failed".to_owned(),
-                                            message: format!("{err:#}"),
-                                            silent_secs: None,
-                                        },
+                                        &mut capture_availability,
+                                        &err,
+                                        "Auto-Record Failed",
                                     );
                                     force_publish = true;
                                 }
@@ -5654,6 +6590,7 @@ pub mod windows_runtime {
                     }
                     Some(MeetingEvent::MeetingStarted { .. }) => {}
                     Some(MeetingEvent::MeetingEnded { app_id, .. }) => {
+                        failed_auto_start_target = None;
                         let should_auto_stop = active_capture
                             .as_ref()
                             .is_some_and(|cap| !cap.manual_recording)
@@ -5689,6 +6626,30 @@ pub mod windows_runtime {
                                         eprintln!(
                                             "daemon: warning: failed to re-enter standby pre-roll: {err:#}"
                                         );
+                                        if is_no_input_device_error(&err)
+                                            || capture_availability
+                                                == CaptureAvailability::NoInputDevice
+                                        {
+                                            record_capture_start_failure(
+                                                &mut alerts,
+                                                &mut capture_availability,
+                                                &err,
+                                                "Standby Pre-Roll Unavailable",
+                                            );
+                                        }
+                                    } else if active_capture
+                                        .as_ref()
+                                        .is_some_and(ActiveWindowsCapture::has_live_mic_stream)
+                                    {
+                                        record_capture_ready_and_reconcile_auto_start(
+                                            &mut alerts,
+                                            &mut capture_availability,
+                                            opts.runtime_cfg.effective.auto_detect,
+                                            state_machine.state(),
+                                            &mut meeting_detector,
+                                            &mut failed_auto_start_target,
+                                        );
+                                        mic_alert_dismissed = false;
                                     }
                                     if shared.is_some() {
                                         cached_outbox = outbox.summary().unwrap_or_default();
@@ -5725,13 +6686,40 @@ pub mod windows_runtime {
                         if sealed_for_upload {
                             uploader.trigger();
                         }
-                        let _ = maybe_start_standby_capture(
+                        if let Err(err) = maybe_start_standby_capture(
                             &opts,
                             &blacklist,
                             &summary,
                             &mut state_machine,
                             &mut active_capture,
-                        );
+                        ) {
+                            eprintln!(
+                                "daemon: warning: failed to re-enter standby pre-roll after mixer exit: {err:#}"
+                            );
+                            if is_no_input_device_error(&err)
+                                || capture_availability == CaptureAvailability::NoInputDevice
+                            {
+                                record_capture_start_failure(
+                                    &mut alerts,
+                                    &mut capture_availability,
+                                    &err,
+                                    "Standby Pre-Roll Unavailable",
+                                );
+                            }
+                        } else if active_capture
+                            .as_ref()
+                            .is_some_and(ActiveWindowsCapture::has_live_mic_stream)
+                        {
+                            record_capture_ready_and_reconcile_auto_start(
+                                &mut alerts,
+                                &mut capture_availability,
+                                opts.runtime_cfg.effective.auto_detect,
+                                state_machine.state(),
+                                &mut meeting_detector,
+                                &mut failed_auto_start_target,
+                            );
+                            mic_alert_dismissed = false;
+                        }
                         if shared.is_some() {
                             cached_outbox = outbox.summary().unwrap_or_default();
                             last_outbox_refresh = Instant::now();
@@ -5740,17 +6728,36 @@ pub mod windows_runtime {
                     }
                 } else {
                     let prev_alerts = alerts.clone();
-                    if let Err(err) = cap.tick(
+                    let prev_avail = capture_availability;
+                    if let Err(err) = cap.tick_with_status(
                         now,
                         &summary,
                         &blacklist,
                         &mut state_machine,
                         &stop_requested,
                         Some(&mut alerts),
+                        Some(&mut capture_availability),
+                        Some(&mut mic_alert_dismissed),
                     ) {
                         eprintln!("daemon: Windows capture tick warning: {err:#}");
                     }
-                    if alerts != prev_alerts {
+                    if cap.has_live_mic_stream()
+                        && (capture_availability == CaptureAvailability::NoInputDevice
+                            || failed_auto_start_target.is_some())
+                    {
+                        record_capture_ready_and_reconcile_auto_start(
+                            &mut alerts,
+                            &mut capture_availability,
+                            opts.runtime_cfg.effective.auto_detect,
+                            state_machine.state(),
+                            &mut meeting_detector,
+                            &mut failed_auto_start_target,
+                        );
+                    }
+                    if capture_availability == CaptureAvailability::Ready {
+                        mic_alert_dismissed = false;
+                    }
+                    if alerts != prev_alerts || capture_availability != prev_avail {
                         force_publish = true;
                     }
                 }
@@ -5793,6 +6800,7 @@ pub mod windows_runtime {
                         &ipc_endpoint,
                         true,
                         &alerts,
+                        capture_availability,
                     ));
                     last_snapshot_publish = now;
                 }
@@ -5821,6 +6829,9 @@ pub mod windows_runtime {
                             active_capture: &mut active_capture,
                             stop_requested: &stop_requested,
                             alerts: &mut alerts,
+                            capture_availability: &mut capture_availability,
+                            mic_alert_dismissed: &mut mic_alert_dismissed,
+                            failed_auto_start_target: &mut failed_auto_start_target,
                         };
                         handle_windows_daemon_control_request(req, &mut ctx, Some(&meta))
                     },
@@ -5838,6 +6849,7 @@ pub mod windows_runtime {
                             &ipc_endpoint,
                             true,
                             &alerts,
+                            capture_availability,
                         ));
                         last_snapshot_publish = Instant::now();
                     }
@@ -5856,6 +6868,9 @@ pub mod windows_runtime {
                         active_capture: &mut active_capture,
                         stop_requested: &stop_requested,
                         alerts: &mut alerts,
+                        capture_availability: &mut capture_availability,
+                        mic_alert_dismissed: &mut mic_alert_dismissed,
+                        failed_auto_start_target: &mut failed_auto_start_target,
                     };
                     let should_break = dispatch_windows_runtime_command(
                         cmd,
@@ -5875,6 +6890,7 @@ pub mod windows_runtime {
                             &ipc_endpoint,
                             true,
                             &alerts,
+                            capture_availability,
                         ));
                     }
                     if should_break {
@@ -5916,6 +6932,7 @@ pub mod windows_runtime {
                 &ipc_endpoint,
                 false,
                 &alerts,
+                capture_availability,
             ));
         }
 
@@ -7300,6 +8317,7 @@ mod tests {
                 start_flag.store(true, Ordering::Release);
                 anyhow::anyhow!("simulated capture start after TCC prompt")
             }),
+            input_device_probe: None,
         };
 
         let mut startup = RuntimeStartupArgs::new(dir.clone());
@@ -7432,6 +8450,8 @@ mod tests {
         let mut active_capture = None;
         let stop_requested = Arc::new(AtomicBool::new(false));
         let mut alerts = Vec::new();
+        let mut capture_availability = CaptureAvailability::Ready;
+        let mut failed_auto_start_target = None;
         let mut cached_tcc = None;
 
         let mut ctx = MacosDaemonControlState {
@@ -7446,6 +8466,8 @@ mod tests {
             active_capture: &mut active_capture,
             stop_requested: &stop_requested,
             alerts: &mut alerts,
+            capture_availability: &mut capture_availability,
+            failed_auto_start_target: &mut failed_auto_start_target,
             cached_tcc: &mut cached_tcc,
             hooks: None,
         };
@@ -7620,5 +8642,703 @@ mod tests {
 
         sealer.shutdown_and_join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_capture_start_error_requires_typed_no_mic_and_never_misclassifies_render_hresult() {
+        let typed_err = anyhow::Error::new(crate::capture::mic::NoInputDeviceError::new(
+            "active_inputs=Some(0), cause=Windows returned an error: 找不到元素。 (0x80070490)",
+        ))
+        .context("failed to start Windows raw WASAPI microphone capture");
+        let typed_alert = classify_capture_start_error(&typed_err, "Standby Pre-Roll Unavailable");
+        assert_eq!(typed_alert.kind, PlatformAlertKind::MicrophoneUnavailable);
+        assert_eq!(typed_alert.title, "No Microphone Detected");
+        assert!(
+            !typed_alert.message.contains("0x80070490"),
+            "structured alert message should give user guidance instead of raw HRESULT: {}",
+            typed_alert.message
+        );
+
+        // A Render / Device Loopback 0x80070490 error must NOT be misclassified as missing mic.
+        let render_hresult_err = anyhow::anyhow!(
+            "failed to start Windows Device Loopback fallback: failed to open default Windows audio endpoint: Windows returned an error: 找不到元素。 (0x80070490)"
+        );
+        let render_alert =
+            classify_capture_start_error(&render_hresult_err, "Capture Start Failed");
+        assert_eq!(render_alert.kind, PlatformAlertKind::CaptureWarning);
+        assert_eq!(render_alert.title, "Capture Start Failed");
+        assert!(render_alert.message.contains("0x80070490"));
+
+        let other_err = anyhow::anyhow!("CoreAudio error -10851");
+        let other_alert = classify_capture_start_error(&other_err, "Capture Start Failed");
+        assert_eq!(other_alert.kind, PlatformAlertKind::CaptureWarning);
+        assert_eq!(other_alert.title, "Capture Start Failed");
+        assert!(other_alert.message.contains("-10851"));
+    }
+
+    #[test]
+    fn record_capture_start_failure_clears_stale_no_input_device_when_different_error_occurs() {
+        let mut alerts = Vec::new();
+        let mut avail = CaptureAvailability::Ready;
+
+        // First failure: missing microphone sets NoInputDevice + MicrophoneUnavailable.
+        let no_mic = anyhow::Error::new(crate::capture::mic::NoInputDeviceError::new(
+            "active_inputs=Some(0)",
+        ));
+        record_capture_start_failure(&mut alerts, &mut avail, &no_mic, "Capture Start Failed");
+        assert_eq!(avail, CaptureAvailability::NoInputDevice);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].kind, PlatformAlertKind::MicrophoneUnavailable);
+
+        // User plugs in a mic, then hits a different failure (device-in-use / loopback failure):
+        // stale NoInputDevice / MicrophoneUnavailable MUST clear so the new error is surfaced.
+        let device_in_use = anyhow::anyhow!("AUDCLNT_E_DEVICE_IN_USE (0x8889000A)");
+        record_capture_start_failure(
+            &mut alerts,
+            &mut avail,
+            &device_in_use,
+            "Capture Start Failed",
+        );
+        assert_eq!(avail, CaptureAvailability::Ready);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].kind, PlatformAlertKind::CaptureWarning);
+        assert!(alerts[0].message.contains("AUDCLNT_E_DEVICE_IN_USE"));
+    }
+
+    #[test]
+    fn failed_auto_start_re_triggers_after_mic_recovery_while_manual_stop_stays_suppressed() {
+        use crate::detect::rules::{ActiveMeetingTarget, DetectorConfig, MeetingAppId, MeetingEvent};
+        use crate::detect::{AttributedApp, AttributionSource, AudioProcessSnapshot};
+
+        let make_snap = |pid: i32, obj_id: u32, bundle: &str, name: &str| AudioProcessSnapshot {
+            audio_object_id: obj_id,
+            pid,
+            raw_bundle_id: Some(bundle.to_owned()),
+            attributed: AttributedApp {
+                bundle_id: bundle.to_owned(),
+                app_name: name.to_owned(),
+                pid,
+                audio_object_id: obj_id,
+                attribution_source: AttributionSource::OutermostAppBundle,
+            },
+            is_running: true,
+            is_running_input: true,
+            is_running_output: true,
+            is_self: false,
+        };
+        let cpthost_snap = || make_snap(4242, 1, "cpthost.exe", "cpthost");
+        let zoom_exe_snap = || make_snap(4243, 2, "zoom.exe", "Zoom");
+
+        let mut detector = MeetingDetector::new(DetectorConfig::default());
+        let t0 = Instant::now();
+        // Start on Zoom screen-share/audio host `cpthost.exe`.
+        let ev1 = detector.evaluate(t0, &[cpthost_snap()], false);
+        let started_target = match ev1.event {
+            Some(ref ev @ MeetingEvent::MeetingStarted { .. }) => ev.active_target(),
+            other => panic!("expected initial MeetingStarted for cpthost.exe, got {other:?}"),
+        };
+        assert_eq!(
+            started_target.as_ref().map(|t| (t.app_id, t.bundle_id.as_str())),
+            Some((MeetingAppId::Zoom, "cpthost.exe"))
+        );
+
+        // Process switches within the same Zoom meeting (`cpthost.exe` -> `zoom.exe`) while latched:
+        // no duplicate MeetingStarted is emitted, and `active_target` now reports `zoom.exe`.
+        let ev_switched = detector.evaluate(t0 + Duration::from_secs(1), &[zoom_exe_snap()], false);
+        assert!(ev_switched.event.is_none());
+        assert_eq!(
+            detector.active_target().as_ref().map(|t| t.bundle_id.as_str()),
+            Some("zoom.exe")
+        );
+
+        // Case 1: Auto-start failed on `cpthost.exe`, process switched to `zoom.exe`, then mic
+        // recovers via unified recovery helper -> group match succeeds and detector re-emits
+        // MeetingStarted for the ongoing Zoom meeting.
+        let mut alerts = vec![PlatformAlert {
+            kind: PlatformAlertKind::MicrophoneUnavailable,
+            title: "No Microphone Detected".to_owned(),
+            message: "connect mic".to_owned(),
+            silent_secs: None,
+        }];
+        let mut avail = CaptureAvailability::NoInputDevice;
+        let mut failed_target = started_target;
+        assert!(record_capture_ready_and_reconcile_auto_start(
+            &mut alerts,
+            &mut avail,
+            true,
+            RecorderState::StandbyPreRoll,
+            &mut detector,
+            &mut failed_target,
+        ));
+        assert_eq!(avail, CaptureAvailability::Ready);
+        assert!(alerts.is_empty());
+        assert!(failed_target.is_none());
+        let ev_recovered =
+            detector.evaluate(t0 + Duration::from_secs(2), &[zoom_exe_snap()], false);
+        assert!(
+            matches!(ev_recovered.event, Some(MeetingEvent::MeetingStarted { .. })),
+            "active Zoom meeting must re-trigger after cpthost.exe -> zoom.exe process switch on recovery, got {:?}",
+            ev_recovered.event
+        );
+
+        // Browser helper <-> main matches within the same browser family, while distinct browsers
+        // or distinct apps do NOT match.
+        let cfg = DetectorConfig::default();
+        assert!(meeting_targets_share_group(
+            &ActiveMeetingTarget {
+                app_id: MeetingAppId::Browser,
+                bundle_id: "com.google.chrome.helper".to_owned(),
+            },
+            &ActiveMeetingTarget {
+                app_id: MeetingAppId::Browser,
+                bundle_id: "com.google.chrome".to_owned(),
+            },
+            &cfg,
+        ));
+        assert!(!meeting_targets_share_group(
+            &ActiveMeetingTarget {
+                app_id: MeetingAppId::Browser,
+                bundle_id: "com.google.chrome".to_owned(),
+            },
+            &ActiveMeetingTarget {
+                app_id: MeetingAppId::Browser,
+                bundle_id: "com.apple.safari".to_owned(),
+            },
+            &cfg,
+        ));
+        assert!(!meeting_targets_share_group(
+            &ActiveMeetingTarget {
+                app_id: MeetingAppId::Zoom,
+                bundle_id: "zoom.exe".to_owned(),
+            },
+            &ActiveMeetingTarget {
+                app_id: MeetingAppId::Teams,
+                bundle_id: "ms-teams.exe".to_owned(),
+            },
+            &cfg,
+        ));
+
+        // Case 2: Meeting was manually stopped (failed_target == None) -> recovery runs ->
+        // detector MUST stay latched so manually stopped meeting does NOT restart.
+        let mut manual_stop_failed_target = None;
+        assert!(!record_capture_ready_and_reconcile_auto_start(
+            &mut alerts,
+            &mut avail,
+            true,
+            RecorderState::StandbyPreRoll,
+            &mut detector,
+            &mut manual_stop_failed_target,
+        ));
+        let ev_after_manual_stop =
+            detector.evaluate(t0 + Duration::from_secs(3), &[zoom_exe_snap()], false);
+        assert!(
+            ev_after_manual_stop.event.is_none(),
+            "manually stopped meeting must stay stopped after recovery, got {:?}",
+            ev_after_manual_stop.event
+        );
+    }
+
+    #[test]
+    fn status_snapshot_capture_availability_defaults_ready_and_tracks_missing_mic() {
+        let startup = RuntimeStartupArgs::new(PathBuf::from("/tmp/heard-avail-test"));
+        let cfg = RecorderConfig::default();
+        let mut snap = RuntimeStatusSnapshot::initial(&startup, &cfg, true);
+        assert_eq!(snap.capture_availability, CaptureAvailability::Ready);
+        assert!(!snap.is_microphone_unavailable());
+
+        // Legacy snapshot JSON without capture_availability deserializes as Ready.
+        let mut val = serde_json::to_value(&snap).unwrap();
+        val.as_object_mut().unwrap().remove("capture_availability");
+        let parsed: RuntimeStatusSnapshot = serde_json::from_value(val).unwrap();
+        assert_eq!(parsed.capture_availability, CaptureAvailability::Ready);
+        assert!(!parsed.is_microphone_unavailable());
+
+        // Setting CaptureAvailability::NoInputDevice marks microphone unavailable even without alerts.
+        snap.capture_availability = CaptureAvailability::NoInputDevice;
+        assert!(snap.is_microphone_unavailable());
+
+        // Recovery clears both capture_availability and MicrophoneUnavailable alert.
+        let mut alerts = vec![PlatformAlert {
+            kind: PlatformAlertKind::MicrophoneUnavailable,
+            title: "No Microphone Detected".to_owned(),
+            message: "connect mic".to_owned(),
+            silent_secs: None,
+        }];
+        let mut avail = CaptureAvailability::NoInputDevice;
+        record_capture_ready(&mut alerts, &mut avail);
+        assert_eq!(avail, CaptureAvailability::Ready);
+        assert!(alerts.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn missing_mic_preserves_auto_detect_preference_persists_across_restart_and_clears_on_recovery() {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("hr-no-mic-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mic_present = Arc::new(AtomicBool::new(false));
+        let make_hooks = |mic_flag: Arc<AtomicBool>| {
+            let probe_flag = Arc::clone(&mic_flag);
+            MacosTestHooks {
+                tcc_probe: Arc::new(|audio_process_count| {
+                    Some(MacosTccReadiness {
+                        microphone_status: "Authorized".to_owned(),
+                        microphone_authorized: true,
+                        tap_api_supported: true,
+                        tap_bundle_id_filter_supported: false,
+                        system_audio_permission_note: String::new(),
+                        bundle_id: "app.heard.desktop".to_owned(),
+                        signing_status: "signed".to_owned(),
+                        usage_descriptions_present: true,
+                        audio_process_count,
+                    })
+                }),
+                mic_status_probe: Arc::new(|| ("Authorized".to_owned(), true)),
+                on_capture_start: Arc::new(|| {
+                    anyhow::Error::new(crate::capture::mic::NoInputDeviceError::new(
+                        "Windows returned an error: 找不到元素。 (0x80070490)",
+                    ))
+                    .context("failed to start Windows raw WASAPI microphone capture")
+                }),
+                input_device_probe: Some(Arc::new(move || {
+                    if probe_flag.load(Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        Err(anyhow::Error::new(
+                            crate::capture::mic::NoInputDeviceError::new(
+                                "Windows returned an error: 找不到元素。 (0x80070490)",
+                            ),
+                        ))
+                    }
+                })),
+            }
+        };
+
+        let mut startup = RuntimeStartupArgs::new(dir.clone());
+        startup.server_url = Some(String::new());
+        startup.auth_token = Some(String::new());
+        let handle = RecorderRuntime::spawn_with_macos_test_hooks(
+            startup.clone(),
+            make_hooks(Arc::clone(&mic_present)),
+        )
+        .unwrap();
+
+        // Enable auto_detect while no input device is present: preference MUST stay saved,
+        // and structured missing-mic state + alert MUST be populated immediately.
+        let outcome = handle.set_auto_detect(true).unwrap();
+        assert!(outcome.snapshot.auto_detect);
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.kind == ConfigApplyWarningKind::StandbyPreRollStartFailed)
+        );
+        let persisted = RecorderConfig::load(&dir).unwrap();
+        assert!(persisted.auto_detect, "auto_detect preference must stay persisted");
+
+        let wait_snapshot =
+            |h: &RecorderRuntimeHandle, pred: &dyn Fn(&RuntimeStatusSnapshot) -> bool, label: &str| {
+                let deadline = Instant::now() + Duration::from_secs(1);
+                loop {
+                    let snap = h.status_snapshot();
+                    if pred(&snap) {
+                        return snap;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for snapshot condition ({label}); latest={snap:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+
+        let snap = wait_snapshot(
+            &handle,
+            &|s| {
+                s.auto_detect
+                    && s.capture_availability == CaptureAvailability::NoInputDevice
+                    && s.alerts
+                        .iter()
+                        .any(|a| a.kind == PlatformAlertKind::MicrophoneUnavailable)
+            },
+            "MicrophoneUnavailable alert after enabling auto_detect",
+        );
+        assert!(snap.is_microphone_unavailable());
+
+        // Dismissing alerts clears transient banner but keeps capture_availability honest.
+        handle.dismiss_alerts();
+        let after_dismiss = wait_snapshot(
+            &handle,
+            &|s| s.alerts.is_empty(),
+            "alerts cleared after dismiss",
+        );
+        assert_eq!(
+            after_dismiss.capture_availability,
+            CaptureAvailability::NoInputDevice
+        );
+        assert!(after_dismiss.is_microphone_unavailable());
+
+        handle.shutdown_and_join();
+
+        // Restarting with persisted auto_detect=true MUST consistently re-populate the alert.
+        let restarted = RecorderRuntime::spawn_with_macos_test_hooks(
+            startup.clone(),
+            make_hooks(Arc::clone(&mic_present)),
+        )
+        .unwrap();
+        let restart_snap = restarted.status_snapshot();
+        assert!(restart_snap.auto_detect);
+        assert_eq!(
+            restart_snap.capture_availability,
+            CaptureAvailability::NoInputDevice
+        );
+        assert!(
+            restart_snap
+                .alerts
+                .iter()
+                .any(|a| a.kind == PlatformAlertKind::MicrophoneUnavailable),
+            "expected MicrophoneUnavailable alert after restart, got: {:?}",
+            restart_snap.alerts
+        );
+
+        // Retrying while still missing returns Err and preserves the alert cleanly.
+        assert!(restarted.retry_capture().is_err());
+        assert!(restarted.status_snapshot().is_microphone_unavailable());
+
+        // Switching to preroll_secs == 0 and toggling auto_detect off/on still probes input
+        // availability independently of standby_changed, populating NoInputDevice immediately.
+        let disable_preroll = SettingsSaveDelta {
+            patch: ConfigPatch {
+                preroll_secs: Some(0),
+                auto_detect: Some(false),
+                ..ConfigPatch::default()
+            },
+            ..SettingsSaveDelta::default()
+        };
+        restarted.apply_settings_delta(disable_preroll).unwrap();
+        restarted.dismiss_alerts();
+        let _ = wait_snapshot(
+            &restarted,
+            &|s| !s.auto_detect && s.alerts.is_empty(),
+            "alerts dismissed with auto_detect=false",
+        );
+        let reenable = restarted.set_auto_detect(true).unwrap();
+        assert!(reenable.snapshot.auto_detect);
+        assert!(
+            reenable.has_warnings()
+                && reenable
+                    .warnings
+                    .iter()
+                    .any(|w| w.kind == ConfigApplyWarningKind::StandbyPreRollStartFailed),
+            "zero-preroll auto_detect toggle with missing mic must return a warning so desktop does not report plain enabled: {:?}",
+            reenable.warnings
+        );
+        let zero_preroll_snap = wait_snapshot(
+            &restarted,
+            &|s| {
+                s.auto_detect
+                    && s.capture_availability == CaptureAvailability::NoInputDevice
+                    && s.alerts
+                        .iter()
+                        .any(|a| a.kind == PlatformAlertKind::MicrophoneUnavailable)
+            },
+            "auto_detect toggle with preroll_secs=0 must still probe input availability",
+        );
+        assert!(zero_preroll_snap.is_microphone_unavailable());
+
+        // Connecting a microphone and calling retry_capture (with preroll_secs == 0, endpoint-only
+        // probe) returns InputDeviceDetected and clears stale missing-mic state!
+        mic_present.store(true, Ordering::Release);
+        let retry_outcome = restarted
+            .retry_capture()
+            .expect("retry_capture must succeed once input device is available");
+        assert_eq!(retry_outcome, RetryCaptureOutcome::InputDeviceDetected);
+        let recovered_snap = wait_snapshot(
+            &restarted,
+            &|s| s.capture_availability == CaptureAvailability::Ready && s.alerts.is_empty(),
+            "stale missing-mic alert must clear immediately after successful retry_capture",
+        );
+        assert!(recovered_snap.auto_detect);
+        assert!(!recovered_snap.is_microphone_unavailable());
+
+        restarted.shutdown_and_join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn config_save_recovery_re_evaluates_failed_auto_start_while_preserving_manual_stop() {
+        use crate::detect::rules::MeetingEvent;
+        use crate::detect::{AttributedApp, AttributionSource, AudioProcessSnapshot};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("hr-cfg-save-rec-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let initial_disk = RecorderConfig {
+            auto_detect: true,
+            preroll_secs: 0,
+            ..RecorderConfig::default()
+        };
+        initial_disk.save(&dir).unwrap();
+
+        let resolved =
+            ResolvedRuntimeArgs::from_cli(Some(dir.clone()), None, None, false).unwrap();
+        let runtime_cfg =
+            DaemonRuntimeConfig::from_runtime(&resolved, DaemonCliOverrides::default()).unwrap();
+        let mut blacklist = runtime_cfg.persisted.to_blacklist_config(&[], false);
+        let detector_config = runtime_cfg.effective.to_detector_config(
+            Duration::from_secs_f64(runtime_cfg.effective.end_grace_secs),
+            &blacklist,
+        );
+        let mut opts = DaemonOptions {
+            data_dir: dir.clone(),
+            sample_rate: 48_000,
+            drift_compensation: false,
+            watchdog_config: WatchdogConfig::default(),
+            extra_exclude_apps: Vec::new(),
+            no_default_blacklist: false,
+            detector_config: detector_config.clone(),
+            runtime_cfg,
+        };
+        let outbox = Outbox::new(dir.clone());
+        let mut uploader = UploaderHandle::spawn(dir.clone(), None).unwrap();
+        let sealer = SealingHandle::spawn(uploader.trigger_sender()).unwrap();
+        let process_watcher =
+            crate::detect::macos_procs::MacosAudioProcessWatcher::start(DEFAULT_HAL_DEBOUNCE)
+                .unwrap();
+        let mut meeting_detector = MeetingDetector::new(detector_config);
+        let mut state_machine = StateMachine::new();
+        let mut active_capture = None;
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let mut alerts = vec![PlatformAlert {
+            kind: PlatformAlertKind::MicrophoneUnavailable,
+            title: "No Microphone Detected".to_owned(),
+            message: "connect mic".to_owned(),
+            silent_secs: None,
+        }];
+        let mut capture_availability = CaptureAvailability::NoInputDevice;
+        let mut cached_tcc = None;
+
+        let zoom_snap = AudioProcessSnapshot {
+            audio_object_id: 7,
+            pid: 7777,
+            raw_bundle_id: Some("zoom.exe".to_owned()),
+            attributed: AttributedApp {
+                bundle_id: "zoom.exe".to_owned(),
+                app_name: "Zoom".to_owned(),
+                pid: 7777,
+                audio_object_id: 7,
+                attribution_source: AttributionSource::OutermostAppBundle,
+            },
+            is_running: true,
+            is_running_input: true,
+            is_running_output: true,
+            is_self: false,
+        };
+        let t0 = Instant::now();
+        let ev1 = meeting_detector.evaluate(t0, std::slice::from_ref(&zoom_snap), false);
+        let mut failed_auto_start_target = match ev1.event {
+            Some(ref ev @ MeetingEvent::MeetingStarted { .. }) => ev.active_target(),
+            other => panic!("expected MeetingStarted, got {other:?}"),
+        };
+        assert!(failed_auto_start_target.is_some());
+
+        let hooks = MacosTestHooks {
+            tcc_probe: Arc::new(|_| None),
+            mic_status_probe: Arc::new(|| ("Authorized".to_owned(), true)),
+            on_capture_start: Arc::new(|| anyhow::anyhow!("unused")),
+            input_device_probe: Some(Arc::new(|| Ok(()))),
+        };
+        let mut ctx = MacosDaemonControlState {
+            opts: &mut opts,
+            outbox: &outbox,
+            blacklist: &mut blacklist,
+            uploader: &mut uploader,
+            sealer: &sealer,
+            process_watcher: &process_watcher,
+            meeting_detector: &mut meeting_detector,
+            state_machine: &mut state_machine,
+            active_capture: &mut active_capture,
+            stop_requested: &stop_requested,
+            alerts: &mut alerts,
+            capture_availability: &mut capture_availability,
+            failed_auto_start_target: &mut failed_auto_start_target,
+            cached_tcc: &mut cached_tcc,
+            hooks: Some(&hooks),
+        };
+
+        // Saving config after plugging in a mic recovers Ready AND resets meeting_detector so the
+        // ongoing Zoom meeting immediately re-emits MeetingStarted.
+        let save_delta = SettingsSaveDelta {
+            patch: ConfigPatch {
+                retain_uploaded: Some(true),
+                ..ConfigPatch::default()
+            },
+            ..SettingsSaveDelta::default()
+        };
+        let prepared = ctx
+            .opts
+            .runtime_cfg
+            .prepare_settings_delta(&dir, &save_delta, &[], false)
+            .unwrap();
+        let outcome =
+            apply_macos_prepared_reload_with(&mut ctx, prepared, true, None, |_| Ok(())).unwrap();
+        assert!(!outcome.has_warnings());
+        assert_eq!(*ctx.capture_availability, CaptureAvailability::Ready);
+        assert!(ctx.alerts.is_empty());
+        assert!(ctx.failed_auto_start_target.is_none());
+
+        let ev_after_save =
+            ctx.meeting_detector
+                .evaluate(t0 + Duration::from_secs(1), std::slice::from_ref(&zoom_snap), false);
+        assert!(
+            matches!(ev_after_save.event, Some(MeetingEvent::MeetingStarted { .. })),
+            "config-save recovery must re-trigger failed auto-start meeting: {:?}",
+            ev_after_save.event
+        );
+
+        // Now simulate manual stop (failed_auto_start_target remains None) and save config again:
+        // meeting_detector MUST stay latched so the manually stopped meeting does not restart.
+        let save_delta2 = SettingsSaveDelta {
+            patch: ConfigPatch {
+                retain_uploaded: Some(false),
+                ..ConfigPatch::default()
+            },
+            ..SettingsSaveDelta::default()
+        };
+        let prepared2 = ctx
+            .opts
+            .runtime_cfg
+            .prepare_settings_delta(&dir, &save_delta2, &[], false)
+            .unwrap();
+        apply_macos_prepared_reload_with(&mut ctx, prepared2, true, None, |_| Ok(())).unwrap();
+        let ev_manual_stop =
+            ctx.meeting_detector
+                .evaluate(t0 + Duration::from_secs(2), std::slice::from_ref(&zoom_snap), false);
+        assert!(
+            ev_manual_stop.event.is_none(),
+            "config save after manual stop must keep meeting suppressed: {:?}",
+            ev_manual_stop.event
+        );
+
+        sealer.shutdown_and_join();
+        uploader.shutdown_and_join_bounded(Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn endpoint_only_probe_clears_only_missing_mic_and_preserves_capture_warning() {
+        let mut alerts = vec![
+            PlatformAlert {
+                kind: PlatformAlertKind::MicrophoneUnavailable,
+                title: "No Microphone Detected".to_owned(),
+                message: "no mic".to_owned(),
+                silent_secs: None,
+            },
+            PlatformAlert {
+                kind: PlatformAlertKind::CaptureWarning,
+                title: "Capture Start Failed".to_owned(),
+                message: "AUDCLNT_E_DEVICE_IN_USE".to_owned(),
+                silent_secs: None,
+            },
+        ];
+        let mut avail = CaptureAvailability::NoInputDevice;
+
+        record_input_endpoint_detected(&mut alerts, &mut avail);
+
+        assert_eq!(avail, CaptureAvailability::Ready);
+        assert!(
+            !alerts
+                .iter()
+                .any(|a| a.kind == PlatformAlertKind::MicrophoneUnavailable),
+            "endpoint-only probe must clear MicrophoneUnavailable"
+        );
+        assert!(
+            alerts.iter().any(|a| {
+                a.kind == PlatformAlertKind::CaptureWarning
+                    && a.message.contains("AUDCLNT_E_DEVICE_IN_USE")
+            }),
+            "endpoint-only probe must NOT clear an unrelated CaptureWarning: {alerts:?}"
+        );
+
+        // Full capture recovery still clears CaptureWarning once a stream is actually verified.
+        record_capture_ready(&mut alerts, &mut avail);
+        assert!(alerts.is_empty());
+    }
+
+    #[test]
+    fn background_capture_failure_suppresses_re_alert_while_dismissed_and_resets_on_recovery() {
+        let mut alerts = Vec::new();
+        let mut avail = CaptureAvailability::Ready;
+        let mut dismissed = false;
+
+        let no_mic_err: anyhow::Error =
+            crate::capture::mic::NoInputDeviceError::new("0x80070490").into();
+
+        // Initial background disconnect populates alert and NoInputDevice.
+        record_background_capture_failure(
+            &mut alerts,
+            &mut avail,
+            &mut dismissed,
+            &no_mic_err,
+            "Microphone Interrupted",
+        );
+        assert_eq!(avail, CaptureAvailability::NoInputDevice);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].kind, PlatformAlertKind::MicrophoneUnavailable);
+
+        // User dismisses alert during the disconnect episode.
+        alerts.clear();
+        dismissed = true;
+
+        // Repeated background rebuild retries fail with the same missing-mic error:
+        // capture_availability stays NoInputDevice, but banner is NOT re-added.
+        record_background_capture_failure(
+            &mut alerts,
+            &mut avail,
+            &mut dismissed,
+            &no_mic_err,
+            "Microphone Interrupted",
+        );
+        assert_eq!(avail, CaptureAvailability::NoInputDevice);
+        assert!(
+            alerts.is_empty(),
+            "background retry must not re-populate dismissed MicrophoneUnavailable during same episode"
+        );
+
+        // If a different error (e.g. device-in-use) occurs, it clears dismissal latch and surfaces.
+        let busy_err = anyhow::anyhow!("AUDCLNT_E_DEVICE_IN_USE");
+        record_background_capture_failure(
+            &mut alerts,
+            &mut avail,
+            &mut dismissed,
+            &busy_err,
+            "Microphone Interrupted",
+        );
+        assert_eq!(avail, CaptureAvailability::Ready);
+        assert!(!dismissed);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].kind, PlatformAlertKind::CaptureWarning);
+
+        // Recovering capture resets dismissal latch so a future disconnect episode alerts again.
+        record_capture_ready(&mut alerts, &mut avail);
+        dismissed = false;
+        record_background_capture_failure(
+            &mut alerts,
+            &mut avail,
+            &mut dismissed,
+            &no_mic_err,
+            "Microphone Interrupted",
+        );
+        assert_eq!(avail, CaptureAvailability::NoInputDevice);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].kind, PlatformAlertKind::MicrophoneUnavailable);
     }
 }

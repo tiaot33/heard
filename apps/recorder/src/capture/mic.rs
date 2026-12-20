@@ -9,6 +9,51 @@ use std::time::Instant;
 
 const SCRATCH_LEN: usize = 512;
 
+/// Win32 `HRESULT_FROM_WIN32(ERROR_NOT_FOUND)` (`0x80070490`), returned by WASAPI
+/// `IMMDeviceEnumerator::GetDefaultAudioEndpoint` when no active input endpoint exists.
+pub const WINDOWS_HRESULT_NOT_FOUND: i32 = 0x8007_0490_u32 as i32;
+
+/// Typed error indicating that no active microphone or default OS input endpoint is available.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("no active microphone or default audio input device available: {detail}")]
+pub struct NoInputDeviceError {
+    pub detail: String,
+}
+
+impl NoInputDeviceError {
+    pub fn new(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+        }
+    }
+}
+
+pub fn is_windows_not_found_hresult_code(code: i32) -> bool {
+    code == WINDOWS_HRESULT_NOT_FOUND
+}
+
+pub fn error_text_indicates_no_input_device(err_text: &str) -> bool {
+    let lower = err_text.to_ascii_lowercase();
+    if lower.contains("no default input audio device found")
+        || lower.contains("no active microphone or default audio input device available")
+    {
+        return true;
+    }
+    let has_mic_context = lower.contains("microphone")
+        || lower.contains("capture endpoint")
+        || lower.contains("input device")
+        || lower.contains("input endpoint");
+    let is_render_error = lower.contains("render device")
+        || lower.contains("loopback")
+        || lower.contains("keepalive");
+    lower.contains("0x80070490") && has_mic_context && !is_render_error
+}
+
+pub fn is_no_input_device_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<NoInputDeviceError>().is_some())
+}
+
 pub struct MicCapture {
     _stream: Stream,
     pub device_name: String,
@@ -85,9 +130,11 @@ pub fn list_host_devices() -> Result<HostDevicesReport> {
 impl MicCapture {
     pub fn start(mut producer: SampleProducer, armed: Arc<AtomicBool>) -> Result<Self> {
         let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .context("no default input audio device found")?;
+        let device = host.default_input_device().ok_or_else(|| {
+            anyhow::Error::new(NoInputDeviceError::new(
+                "no default input audio device found",
+            ))
+        })?;
         let device_name = device
             .description()
             .map(|d| d.name().to_owned())
@@ -327,5 +374,43 @@ mod tests {
         assert_eq!(stopped_snap.callbacks, 1);
         assert_eq!(stopped_snap.samples_pushed, 3);
         assert_eq!(stopped_snap.nonzero_samples, 1);
+    }
+
+    #[test]
+    fn missing_input_device_classifier_recognizes_typed_mic_errors_and_rejects_render_hresult() {
+        assert!(is_windows_not_found_hresult_code(0x8007_0490_u32 as i32));
+        assert!(!is_windows_not_found_hresult_code(0));
+
+        let typed = anyhow::Error::new(NoInputDeviceError::new("zero capture endpoints"))
+            .context("failed to start Windows raw WASAPI microphone capture");
+        assert!(is_no_input_device_error(&typed));
+
+        // Runtime error classification strictly requires typed `NoInputDeviceError` so Render /
+        // output 0x80070490 errors are never misclassified as missing-mic.
+        let render_hresult = anyhow::anyhow!(
+            "failed to start Windows Device Loopback fallback: failed to open default Windows audio endpoint: Windows returned an error: 找不到元素。 (0x80070490)"
+        );
+        assert!(!is_no_input_device_error(&render_hresult));
+        assert!(!error_text_indicates_no_input_device(&format!(
+            "{render_hresult:#}"
+        )));
+
+        let bare_hresult = anyhow::anyhow!(
+            "failed to open default Windows audio endpoint: Windows returned an error: (0x80070490)"
+        );
+        assert!(!is_no_input_device_error(&bare_hresult));
+        assert!(!error_text_indicates_no_input_device(&format!(
+            "{bare_hresult:#}"
+        )));
+
+        // Text fallback for serialized IPC/UI strings still matches microphone-scoped 0x80070490.
+        let mic_hresult_text = "failed to start Windows raw WASAPI microphone capture: failed to open default Windows audio endpoint: Windows returned an error: 找不到元素。 (0x80070490)";
+        assert!(error_text_indicates_no_input_device(mic_hresult_text));
+
+        let unrelated = anyhow::anyhow!("CoreAudio error -10851");
+        assert!(!is_no_input_device_error(&unrelated));
+        assert!(!error_text_indicates_no_input_device(&format!(
+            "{unrelated:#}"
+        )));
     }
 }
