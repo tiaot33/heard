@@ -15,7 +15,7 @@ import (
 
 const (
 	ServerName    = "heard"
-	ServerVersion = "0.1.0"
+	ServerVersion = "0.1.1"
 )
 
 type getSessionOverviewArgs struct {

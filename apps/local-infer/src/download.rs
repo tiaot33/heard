@@ -804,7 +804,7 @@ where
     let agent = build_http_agent();
     let mut req = agent
         .get(url)
-        .header("User-Agent", "heard-local-infer/0.1.0");
+        .header("User-Agent", concat!("heard-local-infer/", env!("CARGO_PKG_VERSION")));
     if let Ok(token) = env::var("HF_TOKEN")
         && !token.trim().is_empty()
     {
@@ -992,7 +992,7 @@ fn download_and_extract_native_tarball(
     let agent = build_http_agent();
     let resp = agent
         .get(url)
-        .header("User-Agent", "heard-local-infer/0.1.0")
+        .header("User-Agent", concat!("heard-local-infer/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| DownloadError::Http {
             url: url.to_owned(),
@@ -1309,7 +1309,7 @@ fn download_and_extract_ort_tarball(
     let agent = build_http_agent();
     let resp = agent
         .get(url)
-        .header("User-Agent", "heard-local-infer/0.1.0")
+        .header("User-Agent", concat!("heard-local-infer/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| DownloadError::Http {
             url: url.to_owned(),
