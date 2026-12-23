@@ -1050,6 +1050,379 @@ fn detect_windows_user_locale_name() -> Option<String> {
     (!tag.is_empty()).then_some(tag)
 }
 
+/// Applies Heard's native Retina menu bar icon (`22×16 pt` @2x) directly to the process's
+/// `NSStatusBarButton` on macOS so idle state uses AppKit's native `isTemplate = true` tinting
+/// (automatically matching dark/light wallpapers even in Light Mode) and recording state matches
+/// the status bar button's actual `effectiveAppearance`.
+#[cfg(target_os = "macos")]
+pub fn sync_macos_tray_icon(recording: bool) {
+    #[cfg(test)]
+    {
+        let _ = recording;
+        return;
+    }
+
+    #[cfg(not(test))]
+    macos_tray_icon::schedule_sync(recording);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn sync_macos_tray_icon(_recording: bool) {}
+
+#[cfg(all(target_os = "macos", not(test)))]
+mod macos_tray_icon {
+    use crate::icons::{MACOS_TRAY_ICON_SIZE_PT, macos_tray_icon_png};
+    use std::cell::Cell;
+    use std::ffi::{c_char, c_void};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NsSize {
+        width: f64,
+        height: f64,
+    }
+
+    const DISPATCH_TIME_NOW: u64 = 0;
+    const INITIAL_RETRIES: usize = 6;
+    const RETRY_DELAY_NS: i64 = 50_000_000;
+
+    static DESIRED_RECORDING: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct AppliedState {
+        button_ptr: usize,
+        image_ptr: usize,
+        recording: bool,
+        is_dark_menu_bar: bool,
+    }
+
+    thread_local! {
+        static LAST_APPLIED: Cell<Option<AppliedState>> = const { Cell::new(None) };
+    }
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    #[link(name = "System")]
+    unsafe extern "C" {
+        static _dispatch_main_q: u8;
+        fn dispatch_async_f(
+            queue: *mut c_void,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void),
+        );
+        fn dispatch_after_f(
+            when: u64,
+            queue: *mut c_void,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void),
+        );
+        fn dispatch_time(when: u64, delta: i64) -> u64;
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {
+        static NSAppearanceNameAqua: *mut c_void;
+        static NSAppearanceNameDarkAqua: *mut c_void;
+    }
+
+    struct AutoreleasePool(*mut c_void);
+    impl AutoreleasePool {
+        fn push() -> Self {
+            // SAFETY: Paired with `objc_autoreleasePoolPop` in `Drop`.
+            Self(unsafe { objc_autoreleasePoolPush() })
+        }
+    }
+    impl Drop for AutoreleasePool {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was returned by `objc_autoreleasePoolPush`.
+                unsafe { objc_autoreleasePoolPop(self.0) };
+            }
+        }
+    }
+
+    unsafe fn msg_ptr0(obj: *mut c_void, sel: *mut c_void) -> *mut c_void {
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, sel) }
+    }
+
+    unsafe fn msg_usize0(obj: *mut c_void, sel: *mut c_void) -> usize {
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, sel) }
+    }
+
+    unsafe fn msg_ptr1_usize(obj: *mut c_void, sel: *mut c_void, idx: usize) -> *mut c_void {
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, sel, idx) }
+    }
+
+    unsafe fn msg_ptr1_ptr(obj: *mut c_void, sel: *mut c_void, arg: *mut c_void) -> *mut c_void {
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, sel, arg) }
+    }
+
+    unsafe fn msg_bool1_ptr(obj: *mut c_void, sel: *mut c_void, arg: *mut c_void) -> bool {
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> i8 =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, sel, arg) != 0 }
+    }
+
+    unsafe fn msg_void0(obj: *mut c_void, sel: *mut c_void) {
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, sel) }
+    }
+
+    unsafe fn msg_void1_ptr(obj: *mut c_void, sel: *mut c_void, arg: *mut c_void) {
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, sel, arg) }
+    }
+
+    unsafe fn msg_void1_bool(obj: *mut c_void, sel: *mut c_void, flag: bool) {
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, sel, i8::from(flag)) }
+    }
+
+    unsafe fn msg_void1_size(obj: *mut c_void, sel: *mut c_void, sz: NsSize) {
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, NsSize) =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, sel, sz) }
+    }
+
+    unsafe fn find_status_bar_button_in_view(
+        view: *mut c_void,
+        button_cls: *mut c_void,
+        sel_is_kind: *mut c_void,
+        sel_subviews: *mut c_void,
+        sel_count: *mut c_void,
+        sel_object_at: *mut c_void,
+    ) -> *mut c_void {
+        if view.is_null() {
+            return std::ptr::null_mut();
+        }
+        if unsafe { msg_bool1_ptr(view, sel_is_kind, button_cls) } {
+            return view;
+        }
+        let subviews = unsafe { msg_ptr0(view, sel_subviews) };
+        if subviews.is_null() {
+            return std::ptr::null_mut();
+        }
+        let count = unsafe { msg_usize0(subviews, sel_count) };
+        for i in 0..count {
+            let sub = unsafe { msg_ptr1_usize(subviews, sel_object_at, i) };
+            let found = unsafe {
+                find_status_bar_button_in_view(
+                    sub,
+                    button_cls,
+                    sel_is_kind,
+                    sel_subviews,
+                    sel_count,
+                    sel_object_at,
+                )
+            };
+            if !found.is_null() {
+                return found;
+            }
+        }
+        std::ptr::null_mut()
+    }
+
+    unsafe fn find_status_bar_button() -> *mut c_void {
+        let ns_app_cls = unsafe { objc_getClass(c"NSApplication".as_ptr()) };
+        let button_cls = unsafe { objc_getClass(c"NSStatusBarButton".as_ptr()) };
+        if ns_app_cls.is_null() || button_cls.is_null() {
+            return std::ptr::null_mut();
+        }
+        let sel_shared = unsafe { sel_registerName(c"sharedApplication".as_ptr()) };
+        let app = unsafe { msg_ptr0(ns_app_cls, sel_shared) };
+        if app.is_null() {
+            return std::ptr::null_mut();
+        }
+        let sel_windows = unsafe { sel_registerName(c"windows".as_ptr()) };
+        let windows = unsafe { msg_ptr0(app, sel_windows) };
+        if windows.is_null() {
+            return std::ptr::null_mut();
+        }
+        let sel_count = unsafe { sel_registerName(c"count".as_ptr()) };
+        let sel_object_at = unsafe { sel_registerName(c"objectAtIndex:".as_ptr()) };
+        let sel_content_view = unsafe { sel_registerName(c"contentView".as_ptr()) };
+        let sel_is_kind = unsafe { sel_registerName(c"isKindOfClass:".as_ptr()) };
+        let sel_subviews = unsafe { sel_registerName(c"subviews".as_ptr()) };
+
+        let count = unsafe { msg_usize0(windows, sel_count) };
+        for i in 0..count {
+            let win = unsafe { msg_ptr1_usize(windows, sel_object_at, i) };
+            if win.is_null() {
+                continue;
+            }
+            let content_view = unsafe { msg_ptr0(win, sel_content_view) };
+            let found = unsafe {
+                find_status_bar_button_in_view(
+                    content_view,
+                    button_cls,
+                    sel_is_kind,
+                    sel_subviews,
+                    sel_count,
+                    sel_object_at,
+                )
+            };
+            if !found.is_null() {
+                return found;
+            }
+        }
+        std::ptr::null_mut()
+    }
+
+    unsafe fn button_uses_dark_menu_bar(button: *mut c_void) -> bool {
+        let sel_effective = unsafe { sel_registerName(c"effectiveAppearance".as_ptr()) };
+        let appearance = unsafe { msg_ptr0(button, sel_effective) };
+        if appearance.is_null() {
+            return false;
+        }
+        let ns_array_cls = unsafe { objc_getClass(c"NSArray".as_ptr()) };
+        if ns_array_cls.is_null() {
+            return false;
+        }
+        let aqua = unsafe { NSAppearanceNameAqua };
+        let dark_aqua = unsafe { NSAppearanceNameDarkAqua };
+        if aqua.is_null() || dark_aqua.is_null() {
+            return false;
+        }
+        let names = [aqua, dark_aqua];
+        let sel_array_with = unsafe { sel_registerName(c"arrayWithObjects:count:".as_ptr()) };
+        let array_fn: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *const *mut c_void,
+            usize,
+        ) -> *mut c_void = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        let arr = unsafe { array_fn(ns_array_cls, sel_array_with, names.as_ptr(), names.len()) };
+        if arr.is_null() {
+            return false;
+        }
+        let sel_best_match =
+            unsafe { sel_registerName(c"bestMatchFromAppearancesWithNames:".as_ptr()) };
+        let best = unsafe { msg_ptr1_ptr(appearance, sel_best_match, arr) };
+        if best.is_null() {
+            return false;
+        }
+        let sel_is_equal = unsafe { sel_registerName(c"isEqualToString:".as_ptr()) };
+        unsafe { msg_bool1_ptr(best, sel_is_equal, dark_aqua) }
+    }
+
+    unsafe extern "C" fn apply_trampoline(ctx: *mut c_void) {
+        let retries_left = ctx as usize;
+        let _pool = AutoreleasePool::push();
+
+        let button = unsafe { find_status_bar_button() };
+        if button.is_null() {
+            if retries_left > 0 {
+                let main_q = (&raw const _dispatch_main_q).cast::<c_void>().cast_mut();
+                let when = unsafe { dispatch_time(DISPATCH_TIME_NOW, RETRY_DELAY_NS) };
+                unsafe {
+                    dispatch_after_f(
+                        when,
+                        main_q,
+                        (retries_left - 1) as *mut c_void,
+                        apply_trampoline,
+                    );
+                }
+            }
+            return;
+        }
+
+        let recording = DESIRED_RECORDING.load(Ordering::Acquire);
+        let is_dark_menu_bar = unsafe { button_uses_dark_menu_bar(button) };
+
+        let sel_image = unsafe { sel_registerName(c"image".as_ptr()) };
+        let cur_image = unsafe { msg_ptr0(button, sel_image) };
+        if let Some(prev) = LAST_APPLIED.get()
+            && prev.button_ptr == button as usize
+            && prev.image_ptr == cur_image as usize
+            && prev.recording == recording
+            && (!recording || prev.is_dark_menu_bar == is_dark_menu_bar)
+        {
+            return;
+        }
+
+        let (png_bytes, is_template) = macos_tray_icon_png(is_dark_menu_bar, recording);
+        let ns_data_cls = unsafe { objc_getClass(c"NSData".as_ptr()) };
+        let ns_image_cls = unsafe { objc_getClass(c"NSImage".as_ptr()) };
+        if ns_data_cls.is_null() || ns_image_cls.is_null() {
+            return;
+        }
+        let sel_data_with = unsafe { sel_registerName(c"dataWithBytes:length:".as_ptr()) };
+        let data_fn: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+            usize,
+        ) -> *mut c_void = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        let ns_data = unsafe {
+            data_fn(
+                ns_data_cls,
+                sel_data_with,
+                png_bytes.as_ptr().cast::<c_void>(),
+                png_bytes.len(),
+            )
+        };
+        if ns_data.is_null() {
+            return;
+        }
+
+        let sel_alloc = unsafe { sel_registerName(c"alloc".as_ptr()) };
+        let sel_init_with_data = unsafe { sel_registerName(c"initWithData:".as_ptr()) };
+        let raw_img = unsafe { msg_ptr0(ns_image_cls, sel_alloc) };
+        let ns_image = unsafe { msg_ptr1_ptr(raw_img, sel_init_with_data, ns_data) };
+        if ns_image.is_null() {
+            return;
+        }
+
+        let sel_set_size = unsafe { sel_registerName(c"setSize:".as_ptr()) };
+        let sel_set_template = unsafe { sel_registerName(c"setTemplate:".as_ptr()) };
+        let sel_set_image = unsafe { sel_registerName(c"setImage:".as_ptr()) };
+        let sel_release = unsafe { sel_registerName(c"release".as_ptr()) };
+
+        let (w, h) = MACOS_TRAY_ICON_SIZE_PT;
+        unsafe {
+            msg_void1_size(ns_image, sel_set_size, NsSize { width: w, height: h });
+            msg_void1_bool(ns_image, sel_set_template, is_template);
+            msg_void1_ptr(button, sel_set_image, ns_image);
+            LAST_APPLIED.set(Some(AppliedState {
+                button_ptr: button as usize,
+                image_ptr: ns_image as usize,
+                recording,
+                is_dark_menu_bar,
+            }));
+            msg_void0(ns_image, sel_release);
+        }
+    }
+
+    pub fn schedule_sync(recording: bool) {
+        DESIRED_RECORDING.store(recording, Ordering::Release);
+        let main_q = (&raw const _dispatch_main_q).cast::<c_void>().cast_mut();
+        // SAFETY: `main_q` is libdispatch's static main serial queue and `apply_trampoline`
+        // runs exclusively on the main thread with a small integer retry count encoded in `ctx`.
+        unsafe {
+            dispatch_async_f(main_q, INITIAL_RETRIES as *mut c_void, apply_trampoline);
+        }
+    }
+}
+
 /// Detects the OS preferred UI language, falling back to `LC_ALL` / `LC_MESSAGES` / `LANG`.
 pub fn detect_system_locale() -> Locale {
     #[cfg(target_os = "macos")]

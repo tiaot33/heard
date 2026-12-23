@@ -4,6 +4,7 @@ use crate::model::{
     TrayPresentation, TrayRenderKey, latest_ready_summary_for_status,
     validated_web_console_url_for_status,
 };
+use crate::platform::sync_macos_tray_icon;
 use heard_recorder::runtime::RuntimeStatusSnapshot;
 use nsh_core::color::rgb;
 use nsh_core::desktop::TrayTitleRun;
@@ -376,7 +377,7 @@ pub fn mount_tray(
     });
 
     effect(move || {
-        let (_key, is_dark) = tray_key.get();
+        let (_key, _is_dark) = tray_key.get();
         let status = status_sig.get_untracked();
         let is_open = settings_visible.get_untracked();
         let tray_err = last_tray_error.get_untracked();
@@ -399,11 +400,11 @@ pub fn mount_tray(
 
         set_tray(
             tray()
-                .icon(tray_icon_data_uri(is_dark, pres.is_recording))
                 .tooltip(pres.tooltip)
                 .title(title_runs)
                 .menu(items),
         );
+        sync_macos_tray_icon(pres.is_recording);
     });
 }
 
@@ -1612,16 +1613,16 @@ mod tests {
         core.mount_root(&Root::of::<TrayTestRoot>());
         let light_idle = extract_set_tray_visuals(core.commit());
         let (light_idle_icon, light_idle_title) = light_idle.last().expect("initial light tray");
-        let light_idle_icon = light_idle_icon
-            .as_deref()
-            .expect("macOS tray must carry embedded PNG icon");
-        assert!(light_idle_icon.starts_with("data:image/png;nsh-key="));
+        assert!(
+            light_idle_icon.is_none(),
+            "macOS tray leaves nsh icon unset so AppKit native template image owns NSStatusBarButton"
+        );
         assert!(
             light_idle_title.is_empty(),
             "idle macOS tray must omit Heard text, got {light_idle_title:?}"
         );
 
-        // Switching to Dark Mode swaps to the dark monochrome tray icon.
+        // Switching to Dark Mode re-emits the tray effect while keeping idle title empty.
         core.set_environment(Environment {
             os: Os::MacOs,
             dark: true,
@@ -1629,29 +1630,17 @@ mod tests {
         });
         let dark_idle = extract_set_tray_visuals(core.commit());
         let (dark_idle_icon, dark_idle_title) = dark_idle.last().expect("dark mode tray update");
-        let dark_idle_icon = dark_idle_icon
-            .as_deref()
-            .expect("dark macOS tray must carry embedded PNG icon");
-        assert_ne!(
-            light_idle_icon, dark_idle_icon,
-            "dark mode switch must swap to the dark-theme tray icon"
-        );
+        assert!(dark_idle_icon.is_none());
         assert!(dark_idle_title.is_empty());
 
-        // Entering recording switches to the recording icon variant and shows compact timer text.
+        // Entering recording keeps the native icon hook and shows compact timer text.
         let mut snap = base_status();
         snap.state = "recording".to_owned();
         snap.recording_duration_sec = 75.0;
         push_status(&mut core, &snap);
         let dark_rec = extract_set_tray_visuals(core.commit());
         let (dark_rec_icon, dark_rec_title) = dark_rec.last().expect("recording tray update");
-        let dark_rec_icon = dark_rec_icon
-            .as_deref()
-            .expect("recording tray must carry icon");
-        assert_ne!(
-            dark_idle_icon, dark_rec_icon,
-            "recording state must swap to the recording tray icon"
-        );
+        assert!(dark_rec_icon.is_none());
         assert!(
             dark_rec_title.iter().any(|t| t.contains("01:15")),
             "recording state must show elapsed timer, got {dark_rec_title:?}"

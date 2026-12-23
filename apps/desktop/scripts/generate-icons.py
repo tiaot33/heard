@@ -5,10 +5,13 @@ Produces:
 - apps/desktop/assets/AppIcon.icns           (macOS bundle icon, 16..1024px @1x/@2x)
 - apps/desktop/assets/AppIcon-1024.png       (1024px master preview PNG)
 - apps/desktop/assets/heard.ico              (Windows multi-size 16..256px RGBA ICO)
-- apps/desktop/assets/tray-light.png         (36x36 @2x macOS/Windows light-bar idle)
-- apps/desktop/assets/tray-dark.png          (36x36 @2x macOS/Windows dark-bar idle)
-- apps/desktop/assets/tray-light-rec.png     (36x36 @2x macOS/Windows light-bar recording)
-- apps/desktop/assets/tray-dark-rec.png      (36x36 @2x macOS/Windows dark-bar recording)
+- apps/desktop/assets/tray-light.png         (36x36 @2x Windows light-bar idle)
+- apps/desktop/assets/tray-dark.png          (36x36 @2x Windows dark-bar idle)
+- apps/desktop/assets/tray-light-rec.png     (36x36 @2x Windows light-bar recording)
+- apps/desktop/assets/tray-dark-rec.png      (36x36 @2x Windows dark-bar recording)
+- apps/desktop/assets/tray-macos-template.png  (44x32 @2x macOS template idle, 22x16pt)
+- apps/desktop/assets/tray-macos-light-rec.png (44x32 @2x macOS light-bar recording, 22x16pt)
+- apps/desktop/assets/tray-macos-dark-rec.png  (44x32 @2x macOS dark-bar recording, 22x16pt)
 - apps/desktop/assets/app-icon.svg           (vector source for Obsidian Dual-Reel Capsule)
 - apps/server/internal/web/static/favicon.svg (matching Web console favicon)
 
@@ -51,14 +54,14 @@ struct Color {
     }
 }
 
-func makeContext(size: Int) -> CGContext {
+func makeContext(width: Int, height: Int) -> CGContext {
     let cs = CGColorSpace(name: CGColorSpace.sRGB)!
     let ctx = CGContext(
         data: nil,
-        width: size,
-        height: size,
+        width: width,
+        height: height,
         bitsPerComponent: 8,
-        bytesPerRow: size * 4,
+        bytesPerRow: width * 4,
         space: cs,
         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
     )!
@@ -66,9 +69,13 @@ func makeContext(size: Int) -> CGContext {
     ctx.setShouldAntialias(true)
     ctx.interpolationQuality = .high
     // Flip to top-left origin so coordinates match SVG / design grid.
-    ctx.translateBy(x: 0, y: CGFloat(size))
+    ctx.translateBy(x: 0, y: CGFloat(height))
     ctx.scaleBy(x: 1, y: -1)
     return ctx
+}
+
+func makeContext(size: Int) -> CGContext {
+    makeContext(width: size, height: size)
 }
 
 func savePNG(_ ctx: CGContext, to path: String) {
@@ -226,26 +233,53 @@ func renderAppIcon(size: Int, marginRatio: CGFloat, includeShadow: Bool, outPath
 }
 
 func renderTrayIcon(size: Int, fgHex: UInt32, rightReelHex: UInt32, outPath: String) {
-    // Engineered on a 36x36 pixel grid (18x18pt @2x Retina) for razor-sharp pixel snapping.
+    // Engineered on a 36x36 pixel grid (18x18pt @2x) for crisp Windows system tray rendering.
     let ctx = makeContext(size: size)
     let scale = CGFloat(size) / 36.0
 
     let fg = Color(hex: fgHex)
     let rightFg = Color(hex: rightReelHex)
 
-    // Capsule outline: x 3.5..32.5 (w=29), y 8.5..27.5 (h=19), rx=6.5, stroke=3.0
-    // Outer bounds land cleanly at [2..34] x [7..29] on 36x36!
-    let capRect = CGRect(x: 3.5 * scale, y: 8.5 * scale, width: 29.0 * scale, height: 19.0 * scale)
-    let capPath = CGPath(roundedRect: capRect, cornerWidth: 6.5 * scale, cornerHeight: 6.5 * scale, transform: nil)
+    // Capsule outline: outer bounds land at [1..35] x [6..30] (34x24px) on 36x36.
+    let capRect = CGRect(x: 2.7 * scale, y: 7.7 * scale, width: 30.6 * scale, height: 20.6 * scale)
+    let capPath = CGPath(roundedRect: capRect, cornerWidth: 7.2 * scale, cornerHeight: 7.2 * scale, transform: nil)
     ctx.addPath(capPath)
     ctx.setStrokeColor(fg.cg)
-    ctx.setLineWidth(3.0 * scale)
+    ctx.setLineWidth(3.4 * scale)
     ctx.strokePath()
 
     // Left reel (me) & right reel (remote / turns vermilion when recording)
-    let reelR = 3.5 * scale
-    let leftCenter = CGPoint(x: 12.5 * scale, y: 18.0 * scale)
-    let rightCenter = CGPoint(x: 23.5 * scale, y: 18.0 * scale)
+    let reelR = 3.8 * scale
+    let leftCenter = CGPoint(x: 12.2 * scale, y: 18.0 * scale)
+    let rightCenter = CGPoint(x: 23.8 * scale, y: 18.0 * scale)
+
+    ctx.setFillColor(fg.cg)
+    ctx.fillEllipse(in: CGRect(x: leftCenter.x - reelR, y: leftCenter.y - reelR, width: reelR * 2, height: reelR * 2))
+
+    ctx.setFillColor(rightFg.cg)
+    ctx.fillEllipse(in: CGRect(x: rightCenter.x - reelR, y: rightCenter.y - reelR, width: reelR * 2, height: reelR * 2))
+
+    savePNG(ctx, to: outPath)
+}
+
+func renderMacOSTrayIcon(fgHex: UInt32, rightReelHex: UInt32, outPath: String) {
+    // Engineered on a 44x32 pixel grid (22x16pt @2x Retina) to optically match native
+    // macOS menu bar items (outer capsule bounds snap to [1..43] x [2..30] = 21x14pt).
+    let ctx = makeContext(width: 44, height: 32)
+
+    let fg = Color(hex: fgHex)
+    let rightFg = Color(hex: rightReelHex)
+
+    let capRect = CGRect(x: 3.0, y: 4.0, width: 38.0, height: 24.0)
+    let capPath = CGPath(roundedRect: capRect, cornerWidth: 8.5, cornerHeight: 8.5, transform: nil)
+    ctx.addPath(capPath)
+    ctx.setStrokeColor(fg.cg)
+    ctx.setLineWidth(4.0)
+    ctx.strokePath()
+
+    let reelR: CGFloat = 4.5
+    let leftCenter = CGPoint(x: 14.5, y: 16.0)
+    let rightCenter = CGPoint(x: 29.5, y: 16.0)
 
     ctx.setFillColor(fg.cg)
     ctx.fillEllipse(in: CGRect(x: leftCenter.x - reelR, y: leftCenter.y - reelR, width: reelR * 2, height: reelR * 2))
@@ -290,11 +324,14 @@ for px in [16, 24, 32, 48, 64, 128, 256] {
     renderAppIcon(size: px, marginRatio: 0.055, includeShadow: false, outPath: (icoDir as NSString).appendingPathComponent("win_\(px).png"))
 }
 
-// 3. Status bar / system tray PNGs (36x36 @2x Retina)
+// 3. Status bar / system tray PNGs (36x36 @2x for Windows; 44x32 @2x = 22x16pt for macOS)
 renderTrayIcon(size: 36, fgHex: 0x14171D, rightReelHex: 0x14171D, outPath: (outDir as NSString).appendingPathComponent("tray-light.png"))
 renderTrayIcon(size: 36, fgHex: 0xF5F7FA, rightReelHex: 0xF5F7FA, outPath: (outDir as NSString).appendingPathComponent("tray-dark.png"))
 renderTrayIcon(size: 36, fgHex: 0x14171D, rightReelHex: 0xDC4437, outPath: (outDir as NSString).appendingPathComponent("tray-light-rec.png"))
 renderTrayIcon(size: 36, fgHex: 0xF5F7FA, rightReelHex: 0xEF4444, outPath: (outDir as NSString).appendingPathComponent("tray-dark-rec.png"))
+renderMacOSTrayIcon(fgHex: 0x000000, rightReelHex: 0x000000, outPath: (outDir as NSString).appendingPathComponent("tray-macos-template.png"))
+renderMacOSTrayIcon(fgHex: 0x14171D, rightReelHex: 0xDC4437, outPath: (outDir as NSString).appendingPathComponent("tray-macos-light-rec.png"))
+renderMacOSTrayIcon(fgHex: 0xFFFFFF, rightReelHex: 0xFF453A, outPath: (outDir as NSString).appendingPathComponent("tray-macos-dark-rec.png"))
 """
 
 APP_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
@@ -378,7 +415,15 @@ def main() -> None:
         win_layers = [(sz, win_dir / f"win_{sz}.png") for sz in (16, 24, 32, 48, 64, 128, 256)]
         pack_ico(win_layers, DESKTOP_ASSETS / "heard.ico")
 
-        for name in ("tray-light.png", "tray-dark.png", "tray-light-rec.png", "tray-dark-rec.png"):
+        for name in (
+            "tray-light.png",
+            "tray-dark.png",
+            "tray-light-rec.png",
+            "tray-dark-rec.png",
+            "tray-macos-template.png",
+            "tray-macos-light-rec.png",
+            "tray-macos-dark-rec.png",
+        ):
             shutil.copy2(tmp_dir / name, DESKTOP_ASSETS / name)
 
     (DESKTOP_ASSETS / "app-icon.svg").write_text(APP_ICON_SVG, encoding="utf-8")

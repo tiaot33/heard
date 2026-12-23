@@ -1,11 +1,12 @@
-//! Embedded Dual-Reel Capsule tray icons (36×36 px @2x Retina PNGs).
+//! Embedded Dual-Reel Capsule tray icons.
 //!
 //! `nsh` 0.9.0's SVG feature pulls `resvg` (MPL-2.0), which violates this
 //! repository's permissive-license policy (`scripts/check-licenses.py`).
-//! Instead, pre-rendered monochrome PNGs are embedded via `include_bytes!` and
-//! exposed as stable `data:image/png;base64,...` URIs so `nsh-core` decodes and
-//! caches each variant once (ImageIO on macOS, WIC on Windows) with zero extra
-//! dependencies.
+//! Instead, pre-rendered PNGs are embedded via `include_bytes!`:
+//! - Windows uses 36×36 px @2x square PNGs exposed as stable `data:image/png;base64,...` URIs.
+//! - macOS uses 44×32 px @2x Retina PNGs (22×16 pt logical size) applied natively to
+//!   `NSStatusBarButton` with `isTemplate = true` while idle so AppKit automatically tints the
+//!   icon for the menu bar's true background appearance (including dark wallpapers in Light Mode).
 
 use std::sync::OnceLock;
 
@@ -14,10 +15,32 @@ const TRAY_DARK_PNG: &[u8] = include_bytes!("../assets/tray-dark.png");
 const TRAY_LIGHT_REC_PNG: &[u8] = include_bytes!("../assets/tray-light-rec.png");
 const TRAY_DARK_REC_PNG: &[u8] = include_bytes!("../assets/tray-dark-rec.png");
 
+const TRAY_MACOS_TEMPLATE_PNG: &[u8] = include_bytes!("../assets/tray-macos-template.png");
+const TRAY_MACOS_LIGHT_REC_PNG: &[u8] = include_bytes!("../assets/tray-macos-light-rec.png");
+const TRAY_MACOS_DARK_REC_PNG: &[u8] = include_bytes!("../assets/tray-macos-dark-rec.png");
+
+/// Logical size in points for the macOS menu bar status item (`44×32 px` @2x Retina).
+pub const MACOS_TRAY_ICON_SIZE_PT: (f64, f64) = (22.0, 16.0);
+
 static TRAY_LIGHT_URI: OnceLock<String> = OnceLock::new();
 static TRAY_DARK_URI: OnceLock<String> = OnceLock::new();
 static TRAY_LIGHT_REC_URI: OnceLock<String> = OnceLock::new();
 static TRAY_DARK_REC_URI: OnceLock<String> = OnceLock::new();
+
+/// Returns `(png_bytes, is_template)` for the macOS menu bar icon.
+///
+/// While idle, returns the monochrome template image (`is_template = true`) so AppKit dynamically
+/// matches both system Light/Dark Mode and wallpaper-driven menu bar contrast. While recording,
+/// returns a full-color PNG with a red right reel matched to the button's `effectiveAppearance`.
+pub fn macos_tray_icon_png(is_dark_menu_bar: bool, recording: bool) -> (&'static [u8], bool) {
+    if !recording {
+        (TRAY_MACOS_TEMPLATE_PNG, true)
+    } else if is_dark_menu_bar {
+        (TRAY_MACOS_DARK_REC_PNG, false)
+    } else {
+        (TRAY_MACOS_LIGHT_REC_PNG, false)
+    }
+}
 
 /// Returns a stable `data:image/png;base64,...` URI for the system tray / menu
 /// bar icon matching the current OS theme (`dark_mode`) and recording state.
@@ -99,6 +122,31 @@ mod tests {
             for j in (i + 1)..variants.len() {
                 assert_ne!(variants[i], variants[j]);
             }
+        }
+    }
+
+    #[test]
+    fn macos_tray_icon_variants_are_valid_44x32_pngs_with_template_flag() {
+        let (tpl_light, is_tpl_light) = macos_tray_icon_png(false, false);
+        let (tpl_dark, is_tpl_dark) = macos_tray_icon_png(true, false);
+        assert!(is_tpl_light && is_tpl_dark);
+        assert_eq!(tpl_light, tpl_dark);
+
+        let (rec_light, is_tpl_rec_light) = macos_tray_icon_png(false, true);
+        let (rec_dark, is_tpl_rec_dark) = macos_tray_icon_png(true, true);
+        assert!(!is_tpl_rec_light && !is_tpl_rec_dark);
+        assert_ne!(rec_light, rec_dark);
+        assert_ne!(tpl_light, rec_light);
+        assert_ne!(tpl_light, rec_dark);
+
+        for bytes in [tpl_light, rec_light, rec_dark] {
+            assert!(
+                bytes.len() > 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "embedded macOS tray icon must be a valid PNG"
+            );
+            let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+            let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+            assert_eq!((width, height), (44, 32));
         }
     }
 }
