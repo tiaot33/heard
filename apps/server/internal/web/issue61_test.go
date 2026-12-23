@@ -3,7 +3,9 @@ package web
 import (
 	"bytes"
 	"io/fs"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -47,6 +49,7 @@ func TestIssue61WebStaticNoLegacyJobStatusAndPersistentLoginNodeVM(t *testing.T)
 
 	script := `
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const vm = require("node:vm");
 
 function makeClassList(initial = []) {
@@ -165,7 +168,7 @@ const ctx = {
   console,
 };
 vm.createContext(ctx);
-vm.runInContext(process.env.APP_JS, ctx);
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
 
 (async () => {
   await new Promise((r) => setTimeout(r, 40));
@@ -182,8 +185,11 @@ vm.runInContext(process.env.APP_JS, ctx);
   console.log("ISSUE61_WEB_VM_OK");
 })().catch((e) => { console.error(e); process.exit(1); });
 `
-	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", script)
-	cmd.Env = append(cmd.Environ(), "APP_JS="+string(jsRaw))
+	appJSPath := filepath.Join(t.TempDir(), "app.js")
+	if err := os.WriteFile(appJSPath, jsRaw, 0o600); err != nil {
+		t.Fatalf("write temp app.js: %v", err)
+	}
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", script, appJSPath)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("Issue #61 Web VM test failed: %v\noutput:\n%s", err, string(out))
