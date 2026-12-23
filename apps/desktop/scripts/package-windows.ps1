@@ -291,6 +291,10 @@ if ($Installer) {
     }
 
     Write-Host "Building per-user installer via Inno Setup ($IsccPath)..."
+    $IconPath = Join-Path $DesktopDir "assets\heard.ico"
+    if (-not (Test-Path -LiteralPath $IconPath -PathType Leaf)) {
+        throw "Windows icon not found at $IconPath"
+    }
     & $IsccPath `
         "/Q" `
         "/DAppVersion=$Version" `
@@ -298,6 +302,7 @@ if ($Installer) {
         "/DOutputDir=$ResolvedOutputDir" `
         "/DOutputBaseFilename=$SetupBaseName" `
         "/DArchTag=$ArchTag" `
+        "/DIconPath=$IconPath" `
         $IssPath
     if ($LASTEXITCODE -ne 0) {
         throw "ISCC.exe failed with exit code $LASTEXITCODE"

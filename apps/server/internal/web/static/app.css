@@ -68,8 +68,11 @@ body {
 }
 
 .brand-mark {
-  color: var(--primary);
-  font-size: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text);
+  line-height: 0;
 }
 
 .brand-name {

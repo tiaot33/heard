@@ -6,6 +6,7 @@ DESKTOP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 MANIFEST_PATH="$DESKTOP_DIR/Cargo.toml"
 OUTPUT_DIR="$DESKTOP_DIR/dist"
 ENTITLEMENTS_PATH="$DESKTOP_DIR/macos/entitlements.plist"
+ICON_PATH="$DESKTOP_DIR/assets/AppIcon.icns"
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 SKIP_BUILD=0
 BUILD_DMG=0
@@ -271,9 +272,15 @@ TEMP_PATHS+=("$STAGING_DIR")
 STAGED_APP="$STAGING_DIR/Heard.app"
 mkdir -p "$STAGED_APP/Contents/MacOS" "$STAGED_APP/Contents/Resources"
 
+if [[ ! -f "$ICON_PATH" ]]; then
+  echo "App icon not found at: $ICON_PATH (run apps/desktop/scripts/generate-icons.py)" >&2
+  exit 1
+fi
+
 cp "$UNSTRIPPED_BIN" "$STAGED_APP/Contents/MacOS/heard-desktop"
 chmod +x "$STAGED_APP/Contents/MacOS/heard-desktop"
 strip -x "$STAGED_APP/Contents/MacOS/heard-desktop" 2>/dev/null || strip "$STAGED_APP/Contents/MacOS/heard-desktop"
+cp "$ICON_PATH" "$STAGED_APP/Contents/Resources/AppIcon.icns"
 
 cat > "$STAGED_APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -292,6 +299,8 @@ cat > "$STAGED_APP/Contents/Info.plist" <<PLIST
   <string>${VERSION}</string>
   <key>CFBundleExecutable</key>
   <string>heard-desktop</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleDevelopmentRegion</key>

@@ -1,4 +1,5 @@
 use crate::i18n::Locale;
+use crate::icons::tray_icon_data_uri;
 use crate::model::{
     TrayPresentation, TrayRenderKey, latest_ready_summary_for_status,
     validated_web_console_url_for_status,
@@ -245,6 +246,7 @@ pub fn mount_tray(
     if os() == Os::Windows {
         effect(move || {
             let locale = locale_sig.get();
+            let is_dark = dark();
             let t = locale.t();
             let mut static_items: Vec<MenuItem> = Vec::new();
             {
@@ -338,6 +340,7 @@ pub fn mount_tray(
             let actions_click = Rc::clone(&actions);
             set_tray(
                 tray()
+                    .icon(tray_icon_data_uri(is_dark, false))
                     .tooltip(t.tray_windows_tooltip)
                     .menu(static_items)
                     .on_click(move |_| {
@@ -365,11 +368,15 @@ pub fn mount_tray(
         let is_open = settings_visible.get();
         let tray_err = last_tray_error.get();
         let locale = locale_sig.get();
-        TrayRenderKey::from_state(&status, is_open, tray_err.as_deref(), false, locale)
+        let is_dark = dark();
+        (
+            TrayRenderKey::from_state(&status, is_open, tray_err.as_deref(), false, locale),
+            is_dark,
+        )
     });
 
     effect(move || {
-        let _key = tray_key.get();
+        let (_key, is_dark) = tray_key.get();
         let status = status_sig.get_untracked();
         let is_open = settings_visible.get_untracked();
         let tray_err = last_tray_error.get_untracked();
@@ -392,6 +399,7 @@ pub fn mount_tray(
 
         set_tray(
             tray()
+                .icon(tray_icon_data_uri(is_dark, pres.is_recording))
                 .tooltip(pres.tooltip)
                 .title(title_runs)
                 .menu(items),
@@ -1560,6 +1568,93 @@ mod tests {
         assert!(
             !items.iter().any(|(l, _, _)| l.contains("Open Details")),
             "gentle echo tip must not create a blocking platform alert in tray: {items:?}"
+        );
+    }
+
+    fn extract_set_tray_visuals(
+        batch: Option<nsh_core::MountBatch>,
+    ) -> Vec<(Option<String>, Vec<String>)> {
+        let mut out = Vec::new();
+        let Some(batch) = batch else { return out };
+        for item in batch.items {
+            if let MountItem::Command {
+                command: Command::Desktop(desktop),
+                ..
+            } = item
+                && let DesktopCommand::SetTray(Some(t)) = *desktop
+            {
+                let icon_uri = t.icon.as_ref().map(|src| src.uri.to_string());
+                let title: Vec<String> = t.title.iter().map(|r| r.text.clone()).collect();
+                out.push((icon_uri, title));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn macos_tray_sets_theme_and_recording_icons_and_omits_idle_title() {
+        TEST_HOOKS.with(|s| {
+            *s.borrow_mut() = Some(TestHooks {
+                stop_called: Arc::new(AtomicBool::new(false)),
+                quit_called: Arc::new(AtomicBool::new(false)),
+                saw_recording: Arc::new(AtomicBool::new(false)),
+                web_console_called: Arc::new(AtomicBool::new(false)),
+                retry_capture_called: Arc::new(AtomicBool::new(false)),
+            })
+        });
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(800.0), Points(600.0)));
+        core.set_environment(Environment {
+            os: Os::MacOs,
+            dark: false,
+            ..Default::default()
+        });
+        core.mount_root(&Root::of::<TrayTestRoot>());
+        let light_idle = extract_set_tray_visuals(core.commit());
+        let (light_idle_icon, light_idle_title) = light_idle.last().expect("initial light tray");
+        let light_idle_icon = light_idle_icon
+            .as_deref()
+            .expect("macOS tray must carry embedded PNG icon");
+        assert!(light_idle_icon.starts_with("data:image/png;nsh-key="));
+        assert!(
+            light_idle_title.is_empty(),
+            "idle macOS tray must omit Heard text, got {light_idle_title:?}"
+        );
+
+        // Switching to Dark Mode swaps to the dark monochrome tray icon.
+        core.set_environment(Environment {
+            os: Os::MacOs,
+            dark: true,
+            ..Default::default()
+        });
+        let dark_idle = extract_set_tray_visuals(core.commit());
+        let (dark_idle_icon, dark_idle_title) = dark_idle.last().expect("dark mode tray update");
+        let dark_idle_icon = dark_idle_icon
+            .as_deref()
+            .expect("dark macOS tray must carry embedded PNG icon");
+        assert_ne!(
+            light_idle_icon, dark_idle_icon,
+            "dark mode switch must swap to the dark-theme tray icon"
+        );
+        assert!(dark_idle_title.is_empty());
+
+        // Entering recording switches to the recording icon variant and shows compact timer text.
+        let mut snap = base_status();
+        snap.state = "recording".to_owned();
+        snap.recording_duration_sec = 75.0;
+        push_status(&mut core, &snap);
+        let dark_rec = extract_set_tray_visuals(core.commit());
+        let (dark_rec_icon, dark_rec_title) = dark_rec.last().expect("recording tray update");
+        let dark_rec_icon = dark_rec_icon
+            .as_deref()
+            .expect("recording tray must carry icon");
+        assert_ne!(
+            dark_idle_icon, dark_rec_icon,
+            "recording state must swap to the recording tray icon"
+        );
+        assert!(
+            dark_rec_title.iter().any(|t| t.contains("01:15")),
+            "recording state must show elapsed timer, got {dark_rec_title:?}"
         );
     }
 }

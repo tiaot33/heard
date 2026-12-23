@@ -16,6 +16,9 @@
 #ifndef ArchTag
   #define ArchTag "x64"
 #endif
+#ifndef IconPath
+  #define IconPath "..\assets\heard.ico"
+#endif
 
 [Setup]
 ; Fixed GUID so upgrades cleanly replace previous installations without duplicate uninstall entries.
@@ -54,6 +57,7 @@ CloseApplicationsFilter=*.exe
 RestartApplications=no
 UninstallDisplayName=Heard
 UninstallDisplayIcon={app}\heard-desktop.exe
+SetupIconFile={#IconPath}
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

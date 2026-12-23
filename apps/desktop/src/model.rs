@@ -3316,12 +3316,9 @@ impl TrayPresentation {
         } else if is_sealing {
             vec![(t.tray_title_sealing.to_owned(), None)]
         } else if has_warning {
-            vec![
-                ("⚠ ".to_owned(), Some(TRAY_AMBER_HEX)),
-                ("Heard".to_owned(), None),
-            ]
+            vec![("⚠".to_owned(), Some(TRAY_AMBER_HEX))]
         } else {
-            vec![("Heard".to_owned(), None)]
+            Vec::new()
         };
 
         let status_menu_label = if is_recording {
@@ -3799,7 +3796,7 @@ mod tests {
         let mut status = sample_status();
         let idle_default = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
         assert!(!idle_default.is_recording);
-        assert_eq!(idle_default.title_runs, vec![("Heard".to_owned(), None)]);
+        assert!(idle_default.title_runs.is_empty());
         assert_eq!(idle_default.status_menu_label, "Status: Idle");
         assert!(idle_default.needs_server_setup);
 
@@ -3816,7 +3813,7 @@ mod tests {
         status.state = "standby_preroll".to_owned();
         let standby = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
         assert!(standby.is_standby);
-        assert_eq!(standby.title_runs, vec![("Heard".to_owned(), None)]);
+        assert!(standby.title_runs.is_empty());
         assert_eq!(
             standby.status_menu_label,
             "Status: Standing by — meetings are recorded automatically"
@@ -3854,10 +3851,7 @@ mod tests {
         assert_eq!(alerted.badge_tone, StatusTone::Warning);
         assert_eq!(
             alerted.title_runs,
-            vec![
-                ("⚠ ".to_owned(), Some(TRAY_AMBER_HEX)),
-                ("Heard".to_owned(), None),
-            ]
+            vec![("⚠".to_owned(), Some(TRAY_AMBER_HEX))]
         );
     }
 
@@ -4664,7 +4658,7 @@ mod tests {
 
         status.state = "standby_preroll".to_owned();
         let standby_zh = TrayPresentation::from_status_for_os(&status, false, None, Locale::ZhCn);
-        assert_eq!(standby_zh.title_runs, vec![("Heard".to_owned(), None)]);
+        assert!(standby_zh.title_runs.is_empty());
         assert_eq!(standby_zh.status_menu_label, "状态：待命 · 开会时会自动录音");
         assert_eq!(standby_zh.badge_text, "待命中");
 
@@ -5977,10 +5971,7 @@ mod tests {
         assert!(pres_en.waiting_for_macos_tcc);
         assert_eq!(
             pres_en.title_runs,
-            vec![
-                ("⚠ ".to_owned(), Some(TRAY_AMBER_HEX)),
-                ("Heard".to_owned(), None)
-            ]
+            vec![("⚠".to_owned(), Some(TRAY_AMBER_HEX))]
         );
         assert_eq!(pres_en.status_menu_label, Locale::En.t().tray_status_waiting_tcc);
         assert_eq!(pres_en.badge_text, Locale::En.t().badge_waiting_tcc);
@@ -6001,7 +5992,7 @@ mod tests {
 
         let pres_ready = TrayPresentation::from_status_for_os(&status, false, None, Locale::En);
         assert!(!pres_ready.waiting_for_macos_tcc);
-        assert_eq!(pres_ready.title_runs, vec![("Heard".to_owned(), None)]);
+        assert!(pres_ready.title_runs.is_empty());
         assert_eq!(pres_ready.badge_tone, StatusTone::Idle);
     }
 
