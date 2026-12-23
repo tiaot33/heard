@@ -112,7 +112,7 @@
 | `--server-url <URL>` | `String` | 无 | 指定服务端基址（在 `config set` 中用作写入值，在其他子命令中覆盖运行时地址） |
 | `--auth-token <TOKEN>` | `String` | 无 | 指定 Bearer 令牌（同上） |
 | `-h, --help` | flag | — | 打印帮助信息 |
-| `-V, --version` | flag | — | 打印版本号（当前 `0.1.2`） |
+| `-V, --version` | flag | — | 打印版本号（当前 `0.1.3`） |
 
 ### 4.1 `devices`
 
