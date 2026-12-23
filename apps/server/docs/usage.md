@@ -28,7 +28,7 @@ go run ./cmd/heard
 验证服务已就绪：
 
 ```bash
-curl -fsS http://127.0.0.1:8080/healthz
+curl -fsS http://127.0.0.1:4327/healthz
 # 预期输出：{"status":"ok"}
 ```
 
@@ -39,7 +39,7 @@ curl -fsS http://127.0.0.1:8080/healthz
 ```bash
 cd apps/server
 export HEARD_AUTH_TOKEN="replace-with-strong-secret"
-go run ./cmd/heard serve --listen 127.0.0.1:8080 --data-dir ./data
+go run ./cmd/heard serve --listen 127.0.0.1:4327 --data-dir ./data
 ```
 
 显式指定外部配置文件并临时覆盖个别参数：
@@ -61,7 +61,7 @@ go run ./cmd/heard --version
 
 ## 2. 在低配 VPS 上通过 Docker 部署
 
-`apps/server` 提供两套多阶段构建镜像，均以非 root 用户 `heard`（UID/GID `10001`）运行，并预设 `GOMEMLIMIT=400MiB`、`HEARD_DEFAULT_LISTEN_ADDR=0.0.0.0:8080` 与 `HEARD_DEFAULT_DATA_DIR=/data`。
+`apps/server` 提供两套多架构镜像（均由 `.github/workflows/server-release.yml` 自动构建并推送到 GHCR `ghcr.io/tiaot33/heard-server`，支持 `linux/amd64` 与 `linux/arm64`），以非 root 用户 `heard`（UID/GID `10001`）运行，并预设 `GOMEMLIMIT=400MiB`、`HEARD_DEFAULT_LISTEN_ADDR=0.0.0.0:4327` 与 `HEARD_DEFAULT_DATA_DIR=/data`。
 
 ### 路径 A：标准 Alpine 镜像（默认，不启用容器内声纹）
 
@@ -73,27 +73,28 @@ mkdir -p data
 cp config.example.yaml data/config.yaml
 # 编辑 data/config.yaml：
 # 1. 设置 server.auth_token
-# 2. 将 server.listen_addr 改为 "0.0.0.0:8080"、server.data_dir 改为 "/data"（或删除这两行沿用容器默认值）
+# 2. 将 server.listen_addr 改为 "0.0.0.0:4327"、server.data_dir 改为 "/data"（或删除这两行沿用容器默认值）
 chmod 600 data/config.yaml
 sudo chown -R 10001:10001 data
 
-docker compose up -d --build
+# 推荐：直接拉取 GHCR 预构建镜像
+docker compose pull && docker compose up -d
+# 或本地从源码构建：
+# docker compose up -d --build
 ```
 
-`docker-compose.yml` 默认将容器 `8080` 端口映射到宿主机 `127.0.0.1:8080`，内存上限设为 `512m`。验证健康状态：
+`docker-compose.yml` 默认拉取 `ghcr.io/tiaot33/heard-server:latest`，将容器 `4327` 端口映射到宿主机 `127.0.0.1:4327`，内存上限设为 `512m`。验证健康状态：
 
 ```bash
-curl -fsS http://127.0.0.1:8080/healthz
+curl -fsS http://127.0.0.1:4327/healthz
 ```
 
 ### 路径 B：开启跨场声纹识别的 glibc 镜像（`Dockerfile.onnx`）
 
-`onnxruntime` 需要 glibc 环境。需在容器内运行 `heard-onnx-helper`（`cli` 短命子进程或 `http` Sidecar）时，使用基于 `debian:bookworm-slim` 的 [Dockerfile.onnx](../Dockerfile.onnx)，镜像内已安装 `ffmpeg` 与 `/usr/local/bin/heard-onnx-helper`（零 PyTorch），并锁定单线程环境变量：
+`onnxruntime` 需要 glibc 环境。需在容器内运行 `heard-onnx-helper`（`cli` 短命子进程或 `http` Sidecar）时，直接使用 GHCR 预构建的 `ghcr.io/tiaot33/heard-server:onnx`（或在本地通过 [Dockerfile.onnx](../Dockerfile.onnx) 构建），镜像内已安装 `ffmpeg` 与 `/usr/local/bin/heard-onnx-helper`（零 PyTorch），并锁定单线程环境变量：
 
 ```bash
 cd apps/server
-docker build -f Dockerfile.onnx -t heard-server:onnx .
-
 mkdir -p data models
 # 将下载好的 .onnx 声纹模型（及可选 silero_vad.onnx）放入 ./models
 sudo chown -R 10001:10001 data models
@@ -102,17 +103,17 @@ docker run -d \
   --name heard \
   --restart unless-stopped \
   --memory 512m \
-  -p 127.0.0.1:8080:8080 \
+  -p 127.0.0.1:4327:4327 \
   -v "$(pwd)/data:/data" \
   -v "$(pwd)/models:/models:ro" \
-  heard-server:onnx
+  ghcr.io/tiaot33/heard-server:onnx
 ```
 
 `Dockerfile.onnx` 内已预装 `/usr/local/bin/heard-onnx-helper`；只需把声纹 `.onnx` 模型（及可选 `silero_vad.onnx`）挂载到 `/models`（或 `/data/models`），启动时会自动探测并开启跨场声纹与 Silero VAD，无需手填 `onnx.*` / `voiceprint.*`（详见第 5 节）。
 
 ### 配置 HTTPS 反向代理（推荐）
 
-不要把 `8080` 端口直接裸露到公网。建议在宿主机用 Caddy 或 Nginx 反代到 `127.0.0.1:8080`：
+不要把 `4327` 端口直接裸露到公网。建议在宿主机用 Caddy 或 Nginx 反代到 `127.0.0.1:4327`：
 
 - 反代须向后端透传 `X-Forwarded-Proto: https`（仅来自回环或私网反代地址的请求会被信任）；
 - 服务端识别为 HTTPS 后，Web 管理台原声播放使用的 `heard_audio_session` Cookie 会自动加上 `Secure` 标志；
@@ -126,7 +127,7 @@ docker run -d \
 
 ### 3.1 电脑双轨采集器（`apps/recorder` / `apps/desktop`）
 
-在电脑端配置中将服务端根地址（`server_url`）设为 `https://<你的域名>`（或本机 `http://127.0.0.1:8080`，采集端会自动拼接 `/api/v1/ingest/upload`、`/healthz` 等路径），鉴权令牌填写 `server.auth_token`。
+在电脑端配置中将服务端根地址（`server_url`）设为 `https://<你的域名>`（或本机 `http://127.0.0.1:4327`，采集端会自动拼接 `/api/v1/ingest/upload`、`/healthz` 等路径），鉴权令牌填写 `server.auth_token`。
 
 也可以用 `curl` 手动模拟一次上传（`meta` 字段需满足 [contracts/ingest-meta.schema.json](../../../contracts/ingest-meta.schema.json)）：
 
@@ -145,7 +146,7 @@ META=$(cat <<EOF
 EOF
 )
 
-curl -fsS -X POST "http://127.0.0.1:8080/api/v1/ingest/upload" \
+curl -fsS -X POST "http://127.0.0.1:4327/api/v1/ingest/upload" \
   -H "Authorization: Bearer ${HEARD_AUTH_TOKEN}" \
   -F "meta=${META}" \
   -F "audio=@${FILE}"
@@ -167,7 +168,7 @@ curl -fsS -X POST "http://127.0.0.1:8080/api/v1/ingest/upload" \
 
 ### 3.3 Web 管理台拖拽上传
 
-打开 `http://127.0.0.1:8080/`，切换到 **手动上传** 标签页，拖入或选择音频文件。浏览器会在本地计算 SHA-256 后直接调用 `POST /api/v1/ingest/upload`，可补充标题提示、来源类型、声道布局、标签与开始时间。
+打开 `http://127.0.0.1:4327/`，切换到 **手动上传** 标签页，拖入或选择音频文件。浏览器会在本地计算 SHA-256 后直接调用 `POST /api/v1/ingest/upload`，可补充标题提示、来源类型、声道布局、标签与开始时间。
 
 ### 3.4 安克录音豆（`anker_lark` 飞书妙记自动拉取）
 
@@ -216,7 +217,7 @@ npx @plaud-ai/cli@latest login
 3. 通过 HTTP 接口或 Web 管理台的 **任务与同步 → 导入 Plaud OAuth Token** 将凭证导入服务端（服务端校验后以 `0600` 权限原子写入 `pullsync.plaud.token_file`，默认 `<data-dir>/plaud-tokens.json`）：
 
 ```bash
-curl -fsS -X POST "http://127.0.0.1:8080/api/v1/pullsync/plaud/token" \
+curl -fsS -X POST "http://127.0.0.1:4327/api/v1/pullsync/plaud/token" \
   -H "Authorization: Bearer ${HEARD_AUTH_TOKEN}" \
   -H "Content-Type: application/json" \
   --data-binary "@${HOME}/.plaud/tokens-identity.json"
@@ -225,10 +226,10 @@ curl -fsS -X POST "http://127.0.0.1:8080/api/v1/pullsync/plaud/token" \
 4. 检查状态并手动触发一次同步：
 
 ```bash
-curl -fsS "http://127.0.0.1:8080/api/v1/pullsync/status" \
+curl -fsS "http://127.0.0.1:4327/api/v1/pullsync/status" \
   -H "Authorization: Bearer ${HEARD_AUTH_TOKEN}"
 
-curl -fsS -X POST "http://127.0.0.1:8080/api/v1/pullsync/plaud/sync" \
+curl -fsS -X POST "http://127.0.0.1:4327/api/v1/pullsync/plaud/sync" \
   -H "Authorization: Bearer ${HEARD_AUTH_TOKEN}"
 ```
 
@@ -390,7 +391,7 @@ voiceprint:
 重启 `apps/server` 后检查声纹引擎健康度：
 
 ```bash
-curl -fsS "http://127.0.0.1:8080/api/v1/voiceprint/status" \
+curl -fsS "http://127.0.0.1:4327/api/v1/voiceprint/status" \
   -H "Authorization: Bearer ${HEARD_AUTH_TOKEN}"
 ```
 
@@ -398,13 +399,13 @@ curl -fsS "http://127.0.0.1:8080/api/v1/voiceprint/status" \
 
 ```bash
 # 仅回填当前 model_id 下尚未提取声纹的历史会话
-curl -fsS -X POST "http://127.0.0.1:8080/api/v1/voiceprint/backfill" \
+curl -fsS -X POST "http://127.0.0.1:4327/api/v1/voiceprint/backfill" \
   -H "Authorization: Bearer ${HEARD_AUTH_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{}'
 
 # 强制重算全部历史已完成非杂音会话
-curl -fsS -X POST "http://127.0.0.1:8080/api/v1/voiceprint/backfill" \
+curl -fsS -X POST "http://127.0.0.1:4327/api/v1/voiceprint/backfill" \
   -H "Authorization: Bearer ${HEARD_AUTH_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{"force": true}'
@@ -417,7 +418,7 @@ curl -fsS -X POST "http://127.0.0.1:8080/api/v1/voiceprint/backfill" \
 ## 6. 接入外部 AI 客户端（MCP + `SKILL.md`）
 
 1. 在支持 Streamable HTTP MCP 的 AI 客户端（如 Claude、Cursor、Codex、Antigravity 或自建 Agent）中添加远程 MCP 服务：
-   - **URL**：`http://127.0.0.1:8080/mcp`（公网部署请使用 `https://<你的域名>/mcp`）
+   - **URL**：`http://127.0.0.1:4327/mcp`（公网部署请使用 `https://<你的域名>/mcp`）
    - **Header**：`Authorization: Bearer <你的 server.auth_token>`
 2. 将仓库中的 [packages/skill/SKILL.md](../../../packages/skill/SKILL.md) 加载到你的 AI 客户端，使 Agent 遵循“先看时间轴/统计/概览、再分页拉逐字稿、不篡改原始逐字稿、高频专有名词错字主动维护热词表”的规范。
 
@@ -425,7 +426,7 @@ curl -fsS -X POST "http://127.0.0.1:8080/api/v1/voiceprint/backfill" \
 
 ## 7. Web 管理台日常操作
 
-浏览器打开 `http://127.0.0.1:8080/`，在顶部输入 `server.auth_token` 点击 **连接**（Token 仅存在当前标签页 `sessionStorage`，不会出现在 URL）。顶部 7 个标签页对应日常全部人工操作：
+浏览器打开 `http://127.0.0.1:4327/`，在顶部输入 `server.auth_token` 点击 **连接**（Token 仅存在当前标签页 `sessionStorage`，不会出现在 URL）。顶部 7 个标签页对应日常全部人工操作：
 
 - **统计看板**：按近 24 小时 / 近 7 天 / 近 30 天查看总时长、会话数、本人发言占比（兼容单轨已确认本人）、来源类型/软件/片段类型分布与高频标签。
 - **会话与时间线**：

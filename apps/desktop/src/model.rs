@@ -4274,14 +4274,14 @@ mod tests {
     fn effective_server_url_for_ui_prefers_draft_and_respects_cli_override() {
         let mut status = sample_status();
         let mut draft = SettingsDraft::from_config(&RecorderConfig::default());
-        // Zero-choice default prefills http://127.0.0.1:8080.
+        // Zero-choice default prefills http://127.0.0.1:4327.
         assert_eq!(
             effective_server_url_for_ui(&draft, &status).as_deref(),
-            Some("http://127.0.0.1:8080")
+            Some("http://127.0.0.1:4327")
         );
         assert_eq!(
             validated_web_console_url_for_settings(&draft, &status).as_deref(),
-            Some("http://127.0.0.1:8080")
+            Some("http://127.0.0.1:4327")
         );
 
         // Clearing draft without CLI override yields None.
@@ -4289,15 +4289,15 @@ mod tests {
         assert_eq!(effective_server_url_for_ui(&draft, &status), None);
         assert_eq!(validated_web_console_url_for_settings(&draft, &status), None);
 
-        status.server_url = Some("http://127.0.0.1:8080/".to_owned());
+        status.server_url = Some("http://127.0.0.1:4327/".to_owned());
         status.server_url_override_active = true;
         assert_eq!(
             effective_server_url_for_ui(&draft, &status).as_deref(),
-            Some("http://127.0.0.1:8080/")
+            Some("http://127.0.0.1:4327/")
         );
         assert_eq!(
             validated_web_console_url_for_settings(&draft, &status).as_deref(),
-            Some("http://127.0.0.1:8080")
+            Some("http://127.0.0.1:4327")
         );
 
         // User explicitly typed an unsaved invalid draft URL -> disabled for Open Web Console.
@@ -5793,9 +5793,9 @@ mod tests {
         use heard_recorder::runtime::MacosTccReadiness;
         use heard_recorder::uploader::ServerCapabilities;
 
-        // 1. Default SettingsDraft prefills http://127.0.0.1:8080 and auto_detect=true.
+        // 1. Default SettingsDraft prefills http://127.0.0.1:4327 and auto_detect=true.
         let draft = SettingsDraft::from_config(&RecorderConfig::default());
-        assert_eq!(draft.server_url, "http://127.0.0.1:8080");
+        assert_eq!(draft.server_url, "http://127.0.0.1:4327");
         assert!(draft.auto_detect);
 
         // 2. Scenario 1 loopback auto-discovered token marks server setup complete and uses clear
@@ -6000,7 +6000,7 @@ mod tests {
     fn draft_uses_discovered_loopback_token_gates_on_draft_server_url() {
         let mut status = sample_status();
         status.server_configured = true;
-        status.server_url = Some("http://127.0.0.1:8080".to_owned());
+        status.server_url = Some("http://127.0.0.1:4327".to_owned());
         status.auth_token_configured = true;
         status.loopback_token_discovered = true;
 

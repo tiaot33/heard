@@ -87,7 +87,7 @@
 | `disabled_builtin_meeting_apps` | `string[]` | `[]` | 每项须属于 13 个内置会议家族键名，单条 ≤ 256 字节 | 立即更新会议检测器规则 |
 | `meeting_whitelist` | `string[]` | `[]` | 单条 ≤ 256 字节 | 立即更新会议检测器规则 |
 | `whitelist_trigger_hold_secs` | `u64` | `1` | `0..=60`（秒） | 立即更新会议检测器持续触发阈值 |
-| `server_url` | `string \| null` | `"http://127.0.0.1:8080"` | `http://` 或 `https://`，≤ 2048 字节，禁止空白/控制字符、`?`、`#` 及 `user:pass@` 内嵌凭证；显式清空后序列化为 `null` | 立即重构后台上传线程（中断在途旧批次后按新地址重试） |
+| `server_url` | `string \| null` | `"http://127.0.0.1:4327"` | `http://` 或 `https://`，≤ 2048 字节，禁止空白/控制字符、`?`、`#` 及 `user:pass@` 内嵌凭证；显式清空后序列化为 `null` | 立即重构后台上传线程（中断在途旧批次后按新地址重试） |
 | `auth_token` | `string \| null` | `null`（回环地址自动发现本机 `0600` 密钥） | 非空字符串；日志与 `config get` 输出均脱敏；仅在 `server_url` 指向 `127.0.0.1` / `::1` / `localhost` 且未显式配置时，安全校验并读取常规 `0600` 文件（拒绝软链接与宽权限） | 立即重构后台上传线程 |
 | `retain_uploaded` | `bool` | `false` | — | 立即重构后台上传线程 |
 | `auto_detect` | `bool` | `true` | — | `Idle` / `StandbyPreRoll` 时立即切换待命预录状态（macOS 须先授予麦克风权限且支持 Process Tap 才会自动启动采集，未授权时保持 `Idle` 不报错循环）；录制中不中断当前会话，停录后按新值决定是否回到待命 |

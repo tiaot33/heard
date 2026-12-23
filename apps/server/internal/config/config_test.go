@@ -12,7 +12,7 @@ import (
 )
 
 func TestLoadRequiresAuthTokenOnNonLoopbackAndAllowsLoopbackZeroConfig(t *testing.T) {
-	// Loopback default (127.0.0.1:8080) allows empty auth_token (auto-generated at startup).
+	// Loopback default (127.0.0.1:4327) allows empty auth_token (auto-generated at startup).
 	cfg, err := Load(nil, func(string) string { return "" })
 	if err != nil {
 		t.Fatalf("expected loopback empty auth_token to succeed, got: %v", err)
@@ -22,7 +22,7 @@ func TestLoadRequiresAuthTokenOnNonLoopbackAndAllowsLoopbackZeroConfig(t *testin
 	}
 
 	// Non-loopback without auth_token MUST fail fast.
-	for _, listen := range []string{"0.0.0.0:8080", "[::]:8080", "100.64.0.1:8080"} {
+	for _, listen := range []string{"0.0.0.0:4327", "[::]:4327", "100.64.0.1:4327"} {
 		_, err := Load([]string{"--listen", listen}, func(string) string { return "" })
 		if err == nil || !strings.Contains(err.Error(), "HEARD_AUTH_TOKEN") {
 			t.Fatalf("listen=%s expected HEARD_AUTH_TOKEN error, got %v", listen, err)

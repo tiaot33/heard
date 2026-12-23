@@ -23,18 +23,18 @@ RUN apk add --no-cache ffmpeg ca-certificates tzdata \
 
 COPY --from=builder /out/heard /usr/local/bin/heard
 
-ENV HEARD_DEFAULT_LISTEN_ADDR=0.0.0.0:8080 \
+ENV HEARD_DEFAULT_LISTEN_ADDR=0.0.0.0:4327 \
     HEARD_DEFAULT_DATA_DIR=/data \
     TZ=UTC \
     GOMEMLIMIT=400MiB
 
-EXPOSE 8080
+EXPOSE 4327
 VOLUME ["/data"]
 
 USER 10001:10001
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD wget -Y off -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1
+    CMD wget -Y off -qO- http://127.0.0.1:4327/healthz >/dev/null 2>&1 || exit 1
 
 ENTRYPOINT ["/usr/local/bin/heard"]
 CMD ["serve"]

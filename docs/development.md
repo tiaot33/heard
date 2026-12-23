@@ -33,7 +33,7 @@ heard/
 ├── contracts/                 # 跨组件强契约（ingest-meta.schema.json、mcp-tools.md）
 ├── docs/                      # 整仓核心 4 篇文档（usage/configuration/development/architecture）+ 专题/ADR/调研档案
 ├── packages/skill/            # 外部 AI Agent 规范（SKILL.md）
-├── .github/workflows/         # 桌面端 CI（desktop-ci.yml）与双端发布流水线（desktop-release.yml）
+├── .github/workflows/         # 桌面端 CI/发布（desktop-*.yml）与服务端 GHCR 发布（server-release.yml）
 └── apps/
     ├── recorder/              # 独立 Rust crate（heard-recorder CLI + heard_recorder 库）
     ├── desktop/               # 独立 Rust workspace（单向依赖 ../recorder + nsh =0.9.0）
@@ -92,7 +92,7 @@ mkdir -p /tmp/heard-e2e/server-data
 (
   cd apps/server
   HEARD_AUTH_TOKEN="dev-server-token" \
-  HEARD_LISTEN_ADDR="127.0.0.1:8080" \
+  HEARD_LISTEN_ADDR="127.0.0.1:4327" \
   HEARD_DATA_DIR="/tmp/heard-e2e/server-data" \
     go run ./cmd/heard
 )
@@ -103,7 +103,7 @@ mkdir -p /tmp/heard-e2e/server-data
 ```bash
 cargo run --manifest-path apps/desktop/Cargo.toml -- \
   --data-dir /tmp/heard-e2e/desktop-data \
-  --server-url http://127.0.0.1:8080 \
+  --server-url http://127.0.0.1:4327 \
   --auth-token dev-server-token \
   --open-settings
 ```
@@ -111,8 +111,8 @@ cargo run --manifest-path apps/desktop/Cargo.toml -- \
 联调闭环验收：
 1. 在桌面端点击 **「测试连接」** 确认返回已连接，录制 10~15 秒测试音频后停止；
 2. 观察 `apps/server` 日志自动拉取并调用 `127.0.0.1:8090/v1/audio/transcriptions`；
-3. 打开 `http://127.0.0.1:8080/` 输入 `dev-server-token`，验证会话、逐字稿与原声播放均正常；
-4. 用 MCP 客户端或 `curl` 请求 `POST http://127.0.0.1:8080/mcp` 验证检索与分页。
+3. 打开 `http://127.0.0.1:4327/` 输入 `dev-server-token`，验证会话、逐字稿与原声播放均正常；
+4. 用 MCP 客户端或 `curl` 请求 `POST http://127.0.0.1:4327/mcp` 验证检索与分页。
 
 ---
 
@@ -142,5 +142,5 @@ cargo run --manifest-path apps/desktop/Cargo.toml -- \
 | --- | --- | --- | --- |
 | **`apps/desktop`** | `Heard-<ver>-macos-arm64.dmg`、`Heard-<ver>-windows-x64-setup.exe`、`Heard-<ver>-windows-x64-portable.zip`、`SHA256SUMS.txt` | 更新 `apps/desktop/Cargo.toml` 版本并推送 `v<ver>` Tag 触发 `.github/workflows/desktop-release.yml`（支持 `workflow_dispatch` 试跑） | [`apps/desktop/docs/development.md`](../apps/desktop/docs/development.md#6-github-actions-ci-与发版流程) |
 | **`apps/recorder`** | 无头二进制 `heard-recorder` / macOS `HeardRecorder.app` | `cargo build --release` 或 `./apps/recorder/scripts/bundle-macos-app.sh` | [`apps/recorder/docs/development.md`](../apps/recorder/docs/development.md) |
-| **`apps/server`** | 多架构 `CGO_ENABLED=0` 静态二进制、Alpine Docker 镜像、Debian glibc `Dockerfile.onnx` 镜像 | `apps/server/Makefile`（`make build-linux-amd64` 等）与 `docker build` / `docker compose` | [`apps/server/docs/development.md`](../apps/server/docs/development.md) |
+| **`apps/server`** | 多架构 `CGO_ENABLED=0` 静态二进制、GHCR 多架构镜像（`ghcr.io/tiaot33/heard-server:latest` / `:onnx`） | 推送 `v*` Tag 或手动触发 `.github/workflows/server-release.yml` 自动推 GHCR；本地可用 `apps/server/Makefile` 与 `docker compose up -d --build` | [`apps/server/docs/development.md`](../apps/server/docs/development.md) |
 | **`apps/local-infer`** | 单二进制 `heard-local-infer`、macOS LaunchAgent、Linux CPU/Vulkan/CUDA Docker 镜像 | `cargo build --release` 与 `apps/local-infer/Dockerfile`（`NATIVE_LANE=cpu-vulkan\|cuda`） | [`apps/local-infer/docs/development.md`](../apps/local-infer/docs/development.md) |

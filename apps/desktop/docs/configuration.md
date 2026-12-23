@@ -78,7 +78,7 @@
 
 | `config.json` 字段 | 设置页位置 | 类型 | 默认值 | 校验规则与说明 |
 | --- | --- | --- | --- | --- |
-| `server_url` | 连接服务端 → 服务端地址 | `string \| null` | `"http://127.0.0.1:8080"` | 必须为 `http://` 或 `https://` 开头；最长 `2048` 字节；禁止空白字符、控制字符、内嵌账密（`user:pass@`）、查询串 `?` 和片段 `#`；支持 IPv4、域名与 `[IPv6]:port`；显式清空后落盘为 `null`。 |
+| `server_url` | 连接服务端 → 服务端地址 | `string \| null` | `"http://127.0.0.1:4327"` | 必须为 `http://` 或 `https://` 开头；最长 `2048` 字节；禁止空白字符、控制字符、内嵌账密（`user:pass@`）、查询串 `?` 和片段 `#`；支持 IPv4、域名与 `[IPv6]:port`；显式清空后落盘为 `null`。 |
 | `auth_token` | 连接服务端 → 访问 Token | `string \| null` | `null`（回环地址自动发现本机 `0600` 密钥） | 对应 `apps/server` 的 `HEARD_AUTH_TOKEN` / `server.auth_token`。清空 `server_url` 时不允许同时提交新 Token；修改 `server_url` 时不允许沿用旧 Token。 |
 | `retain_uploaded` | 连接服务端 → 上传成功后在本机保留一份录音 | `bool` | `false` | `true` 时上传成功后移动到 `<data_dir>/uploaded/`；`false` 时删除本地 outbox 副本。 |
 | `auto_detect` | 自动录音 → 开会时自动录音 | `bool` | `true` | 切换此开关会**立即生效并落盘**，无需点击「保存设置」。macOS 仅在授予录音权限后自动启动采集，未授权时保持等待状态不弹出告警循环。 |

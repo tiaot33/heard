@@ -64,11 +64,11 @@ go run ./cmd/heard
 验证服务已启动：
 
 ```bash
-curl -fsS http://127.0.0.1:8080/healthz
+curl -fsS http://127.0.0.1:4327/healthz
 # 预期输出：{"status":"ok"}
 ```
 
-浏览器打开 `http://127.0.0.1:8080/`，填入 `server.auth_token` 即可进入 Web 管理台。
+浏览器打开 `http://127.0.0.1:4327/`，填入 `server.auth_token` 即可进入 Web 管理台。
 
 ### 2. 启动桌面采集端并连接服务端（`apps/desktop`）
 
@@ -79,14 +79,14 @@ curl -fsS http://127.0.0.1:8080/healthz
 open /tmp/heard-dist/Heard.app
 ```
 
-首次启动会自动弹出设置窗口：在「连接服务端」中填入 `apps/server` 根地址（如 `http://127.0.0.1:8080`）和 `server.auth_token`，授予麦克风与系统音频权限即可开始自动或手动双轨录会。
+首次启动会自动弹出设置窗口：在「连接服务端」中填入 `apps/server` 根地址（如 `http://127.0.0.1:4327`）和 `server.auth_token`，授予麦克风与系统音频权限即可开始自动或手动双轨录会。
 
 > 如只需无头命令行录制与后台守护，请见 [`apps/recorder/docs/usage.md`](apps/recorder/docs/usage.md)。
 
 ### 3. 接入你的 AI 助手
 
 在支持 Streamable HTTP MCP 的 AI 客户端（Claude、Cursor、Codex、Antigravity 等）中配置：
-- **MCP 端点**：`http://127.0.0.1:8080/mcp`（公网部署请经 HTTPS 反代后使用 `https://<你的域名>/mcp`）
+- **MCP 端点**：`http://127.0.0.1:4327/mcp`（公网部署请经 HTTPS 反代后使用 `https://<你的域名>/mcp`）
 - **鉴权头**：`Authorization: Bearer <你的 server.auth_token>`
 - **Agent 规范**：加载 [`packages/skill/SKILL.md`](packages/skill/SKILL.md)
 
@@ -122,6 +122,7 @@ open /tmp/heard-dist/Heard.app
 
 | 文档 | 说明 |
 | --- | --- |
+| [docs/multi-component-synergy-adr.md](docs/multi-component-synergy-adr.md) | 多组件协同优化架构决策基线（`#58`~`#64`：3 场景零选择默认联动、去 WAV 统一 Opus、算力归口与 `WeSpeaker` 选型） |
 | [docs/local-infer-architecture.md](docs/local-infer-architecture.md) | 服务端自闭环跨场声纹识别与可选本地推理端（`apps/local-infer`）边界专题设计 |
 | [docs/desktop-gui-adr.md](docs/desktop-gui-adr.md) | 桌面端壳 4 套候选方案实测基准与 `longbridge/nsh` 0.9.0 架构决策记录（ADR） |
 | [docs/background-handoff.md](docs/background-handoff.md) | 项目起源、历史背景与核心决策演进归档 |

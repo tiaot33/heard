@@ -34,14 +34,14 @@
 | 环境变量 | CLI 参数 | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
 | `HEARD_CONFIG` | `--config` | `string` | 空（自动探测 `<data-dir>/config.yaml`） | 显式指定 YAML 配置文件路径；显式指定时文件必须存在 |
-| `HEARD_DEFAULT_LISTEN_ADDR` | 无 | `string` | 无（容器镜像设为 `0.0.0.0:8080`） | 位于 `config.yaml` 之下的部署默认监听地址 |
+| `HEARD_DEFAULT_LISTEN_ADDR` | 无 | `string` | 无（容器镜像设为 `0.0.0.0:4327`） | 位于 `config.yaml` 之下的部署默认监听地址 |
 | `HEARD_DEFAULT_DATA_DIR` | 无 | `string` | 无（容器镜像设为 `/data`） | 位于 `config.yaml` 之下的部署默认数据目录 |
 
 ### 2.2 `server`（服务基础配置）
 
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
-| `server.listen_addr` | `HEARD_LISTEN_ADDR` | `--listen` | `string` | `"127.0.0.1:8080"`（容器 `0.0.0.0:8080`） | 必填非空；HTTP 监听地址 |
+| `server.listen_addr` | `HEARD_LISTEN_ADDR` | `--listen` | `string` | `"127.0.0.1:4327"`（容器 `0.0.0.0:4327`） | 必填非空；HTTP 监听地址 |
 | `server.data_dir` | `HEARD_DATA_DIR` | `--data-dir` | `string` | `"./data"`（容器 `/data`） | 必填非空；存放 `heard.db`、`archive/`、默认 `inbox/`、回环 `auth_token` 与默认 `plaud-tokens.json` |
 | `server.timezone` | `HEARD_TIMEZONE`（回退 `TZ`） | `--timezone` | `string` | `""`（系统本地时区） | IANA 时区名（如 `"Asia/Shanghai"`）或 `±HH:MM`；贯穿 `inbox/` 文件名/容器时间、`pullsync` 与 `get_voice_stats` |
 | `server.auth_token` | `HEARD_AUTH_TOKEN` | `--auth-token` | `string` | `""`（回环自动生成） | 监听非回环地址（如 `0.0.0.0`）时**必填**；仅监听回环且留空时，启动自动在 `<data-dir>/auth_token` 生成 `0600` 随机密钥并复用 |

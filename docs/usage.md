@@ -52,7 +52,7 @@ chmod 600 data/config.yaml
 go run ./cmd/heard
 
 # 另开终端验证
-curl -fsS http://127.0.0.1:8080/healthz
+curl -fsS http://127.0.0.1:4327/healthz
 # 预期输出：{"status":"ok"}
 ```
 
@@ -64,15 +64,19 @@ mkdir -p data
 cp config.example.yaml data/config.yaml
 # 编辑 data/config.yaml：
 # 1. 设置高强度 server.auth_token 及云端 API（或稍后配置 local-infer）
-# 2. 将 server.listen_addr 改为 "0.0.0.0:8080"、server.data_dir 改为 "/data"（或删除这两行以沿用容器默认值）
+# 2. 将 server.listen_addr 改为 "0.0.0.0:4327"、server.data_dir 改为 "/data"（或删除这两行以沿用容器默认值）
 chmod 600 data/config.yaml
 sudo chown -R 10001:10001 data
 
-docker compose up -d --build
-curl -fsS http://127.0.0.1:8080/healthz
+# 直接拉取 GHCR 多架构预构建镜像（推荐）：
+docker compose pull && docker compose up -d
+# 或本地源码构建：
+# docker compose up -d --build
+
+curl -fsS http://127.0.0.1:4327/healthz
 ```
 
-> **公网安全要求**：不要把 `8080` 直接裸露在公网。在宿主机通过 Caddy 或 Nginx 反代到 `127.0.0.1:8080` 并开启 HTTPS：
+> **公网安全要求**：不要把 `4327` 直接裸露在公网。在宿主机通过 Caddy 或 Nginx 反代到 `127.0.0.1:4327` 并开启 HTTPS：
 > - 反代透传 `X-Forwarded-Proto: https`（服务端据此给 Web 原声播放 Cookie 加上 `Secure` 属性）；
 > - 将反代单请求体大小上限放宽至至少 `512m`（与 `server.max_upload_bytes` 一致），避免长录音上传被截断。
 
@@ -94,7 +98,7 @@ curl -fsS http://127.0.0.1:8080/healthz
    - **Windows (x64, Win10 22H2+ / Win11，尚未真机实测)**：运行用户级安装器 `Heard-<version>-windows-x64-setup.exe`（免管理员、零 UAC）或解压便携包运行 `heard-desktop.exe`。
 2. **连接 `apps/server`**：
    - 首次启动会自动弹出「Heard 设置」窗口。
-   - **服务端地址**：填 `apps/server` 的**根地址**（本机填 `http://127.0.0.1:8080`，公网 VPS 填 `https://<你的域名>`；**不要**在末尾拼 `/api/v1/ingest/upload`）。
+   - **服务端地址**：填 `apps/server` 的**根地址**（本机填 `http://127.0.0.1:4327`，公网 VPS 填 `https://<你的域名>`；**不要**在末尾拼 `/api/v1/ingest/upload`）。
    - **访问 Token**：填第 2 步设置的 `server.auth_token`。
    - 点击 **「测试连接」** 确认显示绿色「已连接」，点击 **「保存设置」**。
 3. **授予录音权限并开启自动录会**：
@@ -178,7 +182,7 @@ local_infer:
 ### 接入 Streamable HTTP MCP + `SKILL.md`
 
 1. 在支持 Streamable HTTP MCP 的 AI 客户端（Claude、Cursor、Codex、Antigravity 等）添加远程 MCP：
-   - **URL**：`https://<你的域名>/mcp`（或本机 `http://127.0.0.1:8080/mcp`）
+   - **URL**：`https://<你的域名>/mcp`（或本机 `http://127.0.0.1:4327/mcp`）
    - **请求头**：`Authorization: Bearer <apps/server 的 server.auth_token>`
 2. 加载仓库中的 [`packages/skill/SKILL.md`](../packages/skill/SKILL.md)，让 AI 遵守“先看单日时间轴/统计/概览、再分页拉原文、不篡改原始逐字稿、发现高频专有名词错字主动维护热词表”的守则。
 

@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	DefaultListenAddr                = "127.0.0.1:8080"
+	DefaultListenAddr                = "127.0.0.1:4327"
 	DefaultDataDir                   = "./data"
 	DefaultInboxPollInterval         = 2 * time.Second
 	DefaultMaxUploadBytes            = int64(512 << 20)

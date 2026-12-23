@@ -107,7 +107,7 @@ open -W -n ./apps/recorder/target/macos/HeardRecorder.app \
 
 ## 4. 启动后台守护进程（`daemon`）实现自动录会议与上传
 
-`heard-recorder` 开箱即带零选择默认值：默认连接本机 `http://127.0.0.1:8080`、默认开启自动会议检测（`auto_detect: true`，macOS 仅在授予录音权限后自动触发采集），并自动发现本机 `apps/server` 生成的 `0600` 回环密钥文件（`<HEARD_DATA_DIR>/auth_token`、共享 `<data_dir>/auth_token` 或默认 `./data/auth_token`）。
+`heard-recorder` 开箱即带零选择默认值：默认连接本机 `http://127.0.0.1:4327`、默认开启自动会议检测（`auto_detect: true`，macOS 仅在授予录音权限后自动触发采集），并自动发现本机 `apps/server` 生成的 `0600` 回环密钥文件（`<HEARD_DATA_DIR>/auth_token`、共享 `<data_dir>/auth_token` 或默认 `./data/auth_token`）。
 
 1. **场景 1（本机直通）**：直接启动本机 `heard serve` 与 `daemon`，无需先写配置文件。
 2. **场景 2 / 3（连接远程 VPS）**：只需写入远程服务端地址与认证令牌（`config.json` 自动设为 `0600` 权限）：

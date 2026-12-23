@@ -70,7 +70,7 @@ pullsync:
 	// Unset CLI flags (e.g. --correction-enabled=false default, --plaud-enabled=false default,
 	// --anker-lark-enabled=false default) must NOT clobber true/non-zero YAML values.
 	env := map[string]string{
-		"HEARD_DEFAULT_LISTEN_ADDR": "0.0.0.0:8080",
+		"HEARD_DEFAULT_LISTEN_ADDR": "0.0.0.0:4327",
 		"HEARD_DEFAULT_DATA_DIR":    "/container-default-data",
 		"HEARD_CONFIG":              yamlPath,
 		// Explicit env overrides YAML:
@@ -163,14 +163,14 @@ func TestLoadDockerDefaultEnvSitsBelowYAML(t *testing.T) {
 
 	// Without config.yaml, HEARD_DEFAULT_* provides container defaults.
 	pureEnvCfg, err := LoadLookup(nil, mapLookup(map[string]string{
-		"HEARD_DEFAULT_LISTEN_ADDR": "0.0.0.0:8080",
+		"HEARD_DEFAULT_LISTEN_ADDR": "0.0.0.0:4327",
 		"HEARD_DEFAULT_DATA_DIR":    dataDir,
 		"HEARD_AUTH_TOKEN":          "env-tok",
 	}))
 	if err != nil {
 		t.Fatalf("LoadLookup without yaml failed: %v", err)
 	}
-	if pureEnvCfg.ListenAddr != "0.0.0.0:8080" || pureEnvCfg.DataDir != dataDir || pureEnvCfg.ConfigFile != "" {
+	if pureEnvCfg.ListenAddr != "0.0.0.0:4327" || pureEnvCfg.DataDir != dataDir || pureEnvCfg.ConfigFile != "" {
 		t.Fatalf("unexpected container default config: listen=%q data=%q cfg=%q",
 			pureEnvCfg.ListenAddr, pureEnvCfg.DataDir, pureEnvCfg.ConfigFile)
 	}
@@ -185,7 +185,7 @@ server:
 `, 0o600)
 
 	yamlCfg, err := LoadLookup(nil, mapLookup(map[string]string{
-		"HEARD_DEFAULT_LISTEN_ADDR": "0.0.0.0:8080",
+		"HEARD_DEFAULT_LISTEN_ADDR": "0.0.0.0:4327",
 		"HEARD_DEFAULT_DATA_DIR":    dataDir,
 	}))
 	if err != nil {

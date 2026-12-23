@@ -750,7 +750,7 @@ mod tests {
             .expect("Open Web Console menu item present");
         assert!(
             *initially_enabled,
-            "Open Web Console must be enabled by default with http://127.0.0.1:8080"
+            "Open Web Console must be enabled by default with http://127.0.0.1:4327"
         );
         assert!(
             initial_items
@@ -886,7 +886,7 @@ mod tests {
             .map(|(_, id, _)| *id)
             .expect("Quit Heard item");
 
-        // Primary click with default server_url (http://127.0.0.1:8080) -> live popup enables Open Web Console.
+        // Primary click with default server_url (http://127.0.0.1:4327) -> live popup enables Open Web Console.
         assert!(dispatch_menu_id(&mut core, *click_id));
         let popups_default = extract_popup_menus(core.commit());
         let popup_default = popups_default.last().expect("live popup emitted");

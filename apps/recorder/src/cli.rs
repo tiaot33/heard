@@ -66,7 +66,7 @@ const IPC_QUEUE_CAPACITY: usize = 64;
 
 pub const MAX_PREROLL_SECS: u32 = 60;
 pub const DEFAULT_END_GRACE_SECS: f64 = DEFAULT_END_GRACE_PERIOD.as_secs_f64();
-pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8080";
+pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:4327";
 const LOOPBACK_TOKEN_FILE_NAME: &str = "auth_token";
 const MAX_LOOPBACK_TOKEN_FILE_BYTES: usize = 4096;
 
@@ -3293,7 +3293,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub data_dir: Option<PathBuf>,
 
-    /// Target heard server base URL (e.g. http://127.0.0.1:8080).
+    /// Target heard server base URL (e.g. http://127.0.0.1:4327).
     #[arg(long, global = true)]
     pub server_url: Option<String>,
 

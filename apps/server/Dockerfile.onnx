@@ -42,7 +42,7 @@ RUN python3 -m venv /opt/heard-onnx-helper \
 # Conventional auto-probed model paths under /models (mount read-only):
 #   /models/silero_vad.onnx              (MIT Silero VAD)
 #   /models/cnceleb_resnet34_LM.onnx     (Apache-2.0 WeSpeaker default)
-ENV HEARD_DEFAULT_LISTEN_ADDR=0.0.0.0:8080 \
+ENV HEARD_DEFAULT_LISTEN_ADDR=0.0.0.0:4327 \
     HEARD_DEFAULT_DATA_DIR=/data \
     TZ=UTC \
     GOMEMLIMIT=400MiB \
@@ -54,13 +54,13 @@ ENV HEARD_DEFAULT_LISTEN_ADDR=0.0.0.0:8080 \
     ORT_INTRA_OP_NUM_THREADS=1 \
     ORT_INTER_OP_NUM_THREADS=1
 
-EXPOSE 8080
+EXPOSE 4327
 VOLUME ["/data"]
 
 USER 10001:10001
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8080/healthz >/dev/null || exit 1
+    CMD curl -fsS http://127.0.0.1:4327/healthz >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/heard"]
 CMD ["serve"]

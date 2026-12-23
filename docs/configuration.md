@@ -27,7 +27,7 @@
 
 | 联调关系 | 发起方配置（谁去连） | 接收方配置（谁在监听 / 校验） | 对齐规则与常见易错点 |
 | --- | --- | --- | --- |
-| **电脑端 → 服务端地址** | `apps/desktop` 或 `apps/recorder`：`config.json` 的 `server_url`（或 `HEARD_SERVER_URL`） | `apps/server`：`config.yaml` 的 `server.listen_addr`（经反代时为公网 HTTPS 根地址） | 采集端必须填**根地址**（如 `http://127.0.0.1:8080` 或 `https://heard.example.com`），不要拼 `/api/v1/ingest/upload`；禁止 `?`、`#` 与内嵌账密 |
+| **电脑端 → 服务端地址** | `apps/desktop` 或 `apps/recorder`：`config.json` 的 `server_url`（或 `HEARD_SERVER_URL`） | `apps/server`：`config.yaml` 的 `server.listen_addr`（经反代时为公网 HTTPS 根地址） | 采集端必须填**根地址**（如 `http://127.0.0.1:4327` 或 `https://heard.example.com`），不要拼 `/api/v1/ingest/upload`；禁止 `?`、`#` 与内嵌账密 |
 | **电脑端 / Web / MCP → 服务端密钥** | 采集端 `auth_token`（`HEARD_AUTH_TOKEN`）<br>Web 管理台顶部连接框<br>MCP 请求头 `Authorization: Bearer ...` | `apps/server`：`config.yaml` 的 `server.auth_token`（或 `HEARD_AUTH_TOKEN`，回环模式自动写入 `<data_dir>/auth_token`） | 三处共用同一把高强度随机密钥；采集端更换 `server_url` 时拒绝复用旧地址绑定的 Token |
 | **服务端 → 本地推理端地址** | `apps/server`：`config.yaml` 的顶层 `local_infer.url`（根地址如 `http://100.x.y.z:8090`，同机零配置自动探测 `127.0.0.1:8090`） | `apps/local-infer`：自身 `config.yaml` 的 `server.listen_addr`（默认 `127.0.0.1:8090`） | **`local-infer` 的 `server.listen_addr` 是它自己的监听地址**，不是 `apps/server` 的地址；跨机部署仅绑定推理节点本机的 Tailscale / WireGuard IP |
 | **服务端 → 本地推理端密钥** | `apps/server`：`config.yaml` 的 `local_infer.api_key`（或 `HEARD_LOCAL_INFER_API_KEY`） | `apps/local-infer`：`config.yaml` 的 `auth.api_key`（或 `LOCAL_INFER_API_KEY`） | 同机回环双端均可留空；跨机部署时两侧严格一致，并与 `server.auth_token` 独立 |
@@ -40,7 +40,7 @@
 
 | 组件 | 监听地址 / 端点 | 协议 | 默认值 | 允许的调用方 | 安全要求 |
 | --- | --- | --- | --- | --- | --- |
-| **`apps/server`** | `server.listen_addr` | HTTP/1.1（Web / REST API / Streamable HTTP MCP） | 本地 `127.0.0.1:8080`<br>容器 `0.0.0.0:8080`（compose 映射到宿主机 `127.0.0.1:8080`） | 采集端、个人浏览器、外部 AI 客户端 | 公网部署必须前置 HTTPS 反向代理并透传 `X-Forwarded-Proto: https` |
+| **`apps/server`** | `server.listen_addr` | HTTP/1.1（Web / REST API / Streamable HTTP MCP） | 本地 `127.0.0.1:4327`<br>容器 `0.0.0.0:4327`（compose 映射到宿主机 `127.0.0.1:4327`） | 采集端、个人浏览器、外部 AI 客户端 | 公网部署必须前置 HTTPS 反向代理并透传 `X-Forwarded-Proto: https` |
 | **`apps/local-infer`** | `server.listen_addr` | HTTP/1.1（OpenAI 兼容 `/v1/audio/transcriptions` 与 `/healthz`） | `127.0.0.1:8090` | `apps/server`、运维健康探针 | **严禁暴露公网**；跨机仅绑定局域网或 Tailscale / WireGuard 虚拟网卡且强制校验 `auth.api_key` |
 | **`tools/onnx-helper`（可选 Sidecar）** | `--host:--port` | HTTP/1.1（`/embed`、`/healthz`） | `127.0.0.1:8091` | 同机 `apps/server` | 强制仅监听本机回环地址，不对外开放 |
 | **`apps/recorder` / `apps/desktop`（本机控录）** | macOS：`<data_dir>/control.sock`<br>Windows：`\\.\pipe\heard-recorder-<sha256前16字节>` | 本地单行 JSON IPC（消息上限 1 MiB） | 同 `<data_dir>` | 本机 `heard-recorder` CLI / 控录脚本 | Unix `0600` 仅限同用户；Windows 按数据目录哈希隔离 |

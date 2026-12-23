@@ -10207,7 +10207,7 @@ mod tests {
         let mut startup = RuntimeStartupArgs::new(PathBuf::from("/tmp/heard-auth-snap-test"));
         let mut cfg = RecorderConfig::default();
 
-        // Zero-choice defaults prefill http://127.0.0.1:8080 and auto_detect=true.
+        // Zero-choice defaults prefill http://127.0.0.1:4327 and auto_detect=true.
         let defaults = RuntimeStatusSnapshot::initial(&startup, &cfg, false);
         assert!(defaults.server_configured);
         assert_eq!(
@@ -10574,7 +10574,7 @@ mod tests {
             input_device_probe: None,
         };
 
-        // Zero-config startup: default auto_detect=true, server_url=http://127.0.0.1:8080.
+        // Zero-config startup: default auto_detect=true, server_url=http://127.0.0.1:4327.
         let startup = RuntimeStartupArgs::new(dir.clone());
         let handle = RecorderRuntime::spawn_with_macos_test_hooks(startup, hooks).unwrap();
 

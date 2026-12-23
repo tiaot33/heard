@@ -1,13 +1,17 @@
 services:
   heard:
+    # Default pulls prebuilt multi-arch Alpine image from GHCR.
+    # For in-container cross-session voiceprint / Silero VAD, set:
+    #   HEARD_IMAGE=ghcr.io/tiaot33/heard-server:onnx
+    # To build locally from source instead, run `docker compose up -d --build`.
+    image: ${HEARD_IMAGE:-ghcr.io/tiaot33/heard-server:latest}
     build:
       context: .
       dockerfile: Dockerfile
-    image: heard-server:local
     restart: unless-stopped
     mem_limit: 512m
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:4327:4327"
     volumes:
       # Put config.yaml inside ./data/config.yaml (copy from config.example.yaml, chmod 600);
       # heard auto-discovers /data/config.yaml when --config / HEARD_CONFIG is not set.

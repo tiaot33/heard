@@ -45,28 +45,32 @@ go run ./cmd/heard
 启动成功后验证服务状态：
 
 ```bash
-curl -fsS http://127.0.0.1:8080/healthz
+curl -fsS http://127.0.0.1:4327/healthz
 # 预期输出：{"status":"ok"}
 ```
 
-浏览器访问 `http://127.0.0.1:8080/`，在顶部输入 `server.auth_token` 即可进入 Web 管理台。
+浏览器访问 `http://127.0.0.1:4327/`，在顶部输入 `server.auth_token` 即可进入 Web 管理台。
 
-### 方式二：低配 VPS Docker 运行（标准 Alpine 版）
+### 方式二：低配 VPS Docker 运行（GHCR 预构建或本地构建）
 
 ```bash
 cd apps/server
 mkdir -p data
 cp config.example.yaml data/config.yaml
 # 编辑 data/config.yaml：设置 server.auth_token；
-# 将 server.listen_addr 改为 "0.0.0.0:8080"、server.data_dir 改为 "/data"（或删除这两行以沿用容器默认值）
+# 将 server.listen_addr 改为 "0.0.0.0:4327"、server.data_dir 改为 "/data"（或删除这两行以沿用容器默认值）
 chmod 600 data/config.yaml
 sudo chown -R 10001:10001 data
 
-docker compose up -d --build
-curl -fsS http://127.0.0.1:8080/healthz
+# 直接拉取 GHCR 多架构预构建镜像（推荐）：
+docker compose pull && docker compose up -d
+# 或本地源码构建：
+# docker compose up -d --build
+
+curl -fsS http://127.0.0.1:4327/healthz
 ```
 
-容器内需启用声纹识别时，请改用基于 Debian glibc 的 [Dockerfile.onnx](Dockerfile.onnx)，详细步骤见 [使用与部署操作指南](docs/usage.md)。
+容器内需启用声纹识别时，请改用 `HEARD_IMAGE=ghcr.io/tiaot33/heard-server:onnx` 或基于 Debian glibc 的 [Dockerfile.onnx](Dockerfile.onnx)，详细步骤见 [使用与部署操作指南](docs/usage.md)。
 
 ---
 
