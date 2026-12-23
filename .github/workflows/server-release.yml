@@ -10,6 +10,11 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      version:
+        description: "Optional SemVer tag override (e.g. 0.1.3) for manual GHCR publish"
+        required: false
+        type: string
+        default: ""
       publish_latest:
         description: "Also update :latest and :onnx tags on GHCR"
         required: true
@@ -36,9 +41,61 @@ jobs:
   test:
     name: Test Server & ONNX Helper
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.meta.outputs.matrix }}
+      version: ${{ steps.meta.outputs.version }}
+      minor_version: ${{ steps.meta.outputs.minor_version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Resolve build matrix and optional version metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD_ONNX: ${{ inputs.build_onnx }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+
+          event = os.environ["EVENT_NAME"]
+          build_onnx = True
+          if event == "workflow_dispatch":
+              build_onnx = os.environ.get("INPUT_BUILD_ONNX", "true").lower() == "true"
+
+          include = [
+              {
+                  "variant": "alpine",
+                  "dockerfile": "apps/server/Dockerfile",
+                  "suffix": "",
+                  "latest_tag": "latest",
+              }
+          ]
+          if build_onnx:
+              include.append(
+                  {
+                      "variant": "onnx",
+                      "dockerfile": "apps/server/Dockerfile.onnx",
+                      "suffix": "-onnx",
+                      "latest_tag": "onnx",
+                  }
+              )
+
+          version = os.environ.get("INPUT_VERSION", "").strip().lstrip("v")
+          minor_version = ""
+          if version:
+              m = re.match(r"^([0-9]+)\.([0-9]+)\.[0-9]+(-[0-9A-Za-z.-]+)?$", version)
+              if not m:
+                  sys.exit(f"Invalid SemVer version input: {version!r}")
+              if not m.group(3):
+                  minor_version = f"{m.group(1)}.{m.group(2)}"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={json.dumps({'include': include}, separators=(',', ':'))}\n")
+              fh.write(f"version={version}\n")
+              fh.write(f"minor_version={minor_version}\n")
+          PY
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -77,20 +134,7 @@ jobs:
       packages: write
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - variant: alpine
-            dockerfile: apps/server/Dockerfile
-            suffix: ""
-            latest_tag: latest
-          - variant: onnx
-            dockerfile: apps/server/Dockerfile.onnx
-            suffix: "-onnx"
-            latest_tag: onnx
-    if: >-
-      matrix.variant == 'alpine' ||
-      github.event_name != 'workflow_dispatch' ||
-      inputs.build_onnx
+      matrix: ${{ fromJSON(needs.test.outputs.matrix) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -121,6 +165,8 @@ jobs:
             type=semver,pattern={{version}}${{ matrix.suffix }}
             type=semver,pattern={{major}}.{{minor}}${{ matrix.suffix }}
             type=sha,prefix=sha-,suffix=${{ matrix.suffix }}
+            type=raw,value=${{ needs.test.outputs.version }}${{ matrix.suffix }},enable=${{ github.event_name == 'workflow_dispatch' && needs.test.outputs.version != '' }}
+            type=raw,value=${{ needs.test.outputs.minor_version }}${{ matrix.suffix }},enable=${{ github.event_name == 'workflow_dispatch' && needs.test.outputs.minor_version != '' }}
             type=raw,value=main${{ matrix.suffix }},enable=${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
             type=raw,value=${{ matrix.latest_tag }},enable=${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && inputs.publish_latest) }}
 
