@@ -330,7 +330,7 @@ Silero VAD 与同机跨场声纹共享同一组约定路径（留空时自动探
 ## 5. Streamable HTTP MCP 端点与工具速查
 
 - **端点**：`/mcp`（标准 Streamable HTTP 协议，支持 `POST` / `GET` / `DELETE`），强制 `Authorization: Bearer <server.auth_token>`。
-- **实现信息**：`ServerName: "heard"`，`ServerVersion: "0.1.1"`，会话超时 `30m`，已关闭本地 Host 限制以适配反代与容器访问。
+- **实现信息**：`ServerName: "heard"`，`ServerVersion: "0.1.2"`，会话超时 `30m`，已关闭本地 Host 限制以适配反代与容器访问。
 - **内置 7 个工具**（详细字段与 `propose_edit` payload 约束见 [contracts/mcp-tools.md](../../../contracts/mcp-tools.md)）：
 
 | 工具名 | 只读 | 说明与关键参数 |
