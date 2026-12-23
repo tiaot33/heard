@@ -1059,7 +1059,6 @@ pub fn sync_macos_tray_icon(recording: bool) {
     #[cfg(test)]
     {
         let _ = recording;
-        return;
     }
 
     #[cfg(not(test))]
