@@ -1562,6 +1562,19 @@ func TestPlaudConcurrentRefreshCoalescingCancelAndImportRace(t *testing.T) {
 		})
 	}
 	<-started
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		aFail.refreshMu.Lock()
+		waiters := 0
+		if aFail.refreshFlight != nil {
+			waiters = aFail.refreshFlight.waiters
+		}
+		aFail.refreshMu.Unlock()
+		if waiters >= 5 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()

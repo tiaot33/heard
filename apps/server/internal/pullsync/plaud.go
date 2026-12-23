@@ -699,9 +699,10 @@ type PlaudAdapterConfig struct {
 }
 
 type plaudRefreshFlight struct {
-	done chan struct{}
-	tok  PlaudTokenSet
-	err  error
+	done    chan struct{}
+	waiters int
+	tok     PlaudTokenSet
+	err     error
 }
 
 type cachedPlaudDownload struct {
@@ -1670,6 +1671,7 @@ func (a *PlaudAdapter) getAccessToken(ctx context.Context, failedToken string) (
 
 		a.refreshMu.Lock()
 		if f := a.refreshFlight; f != nil {
+			f.waiters++
 			a.refreshMu.Unlock()
 			select {
 			case <-ctx.Done():
