@@ -351,9 +351,12 @@ vm.runInNewContext(code, sandbox);
   assert.equal(rerunPayloads.length, 1);
   assert.equal(rerunPayloads[0].stage, "correct");
 
-  // Legacy cloud ASR (openai_compat) must NOT be flipped to disabled when editing LLM and saving.
+  // Inferred legacy cloud ASR (openai_compat) with default local_infer.url must NOT
+  // flip to disabled OR local_infer when editing LLM and saving.
   settingsSnapshot.asr_mode = "openai_compat";
-  settingsSnapshot.asr_mode_source = "yaml";
+  settingsSnapshot.asr_mode_source = "default";
+  settingsSnapshot.local_infer.url = "http://127.0.0.1:8090";
+  settingsSnapshot.local_infer.url_source = "default";
   settingsSnapshot.readiness.asr_backend = "openai_compat";
   tabSettings.listeners.click[0]();
   await new Promise((r) => setImmediate(r));
@@ -368,8 +371,17 @@ vm.runInNewContext(code, sandbox);
   await getEl("pipeline-settings-form").listeners.submit[0]({ preventDefault() {} });
   await new Promise((r) => setImmediate(r));
   assert.equal(putPayloads.length, 2);
-  assert.equal(putPayloads[1].asr_mode, undefined, "saving LLM while on legacy openai_compat must omit asr_mode instead of sending disabled");
+  assert.equal(putPayloads[1].asr_mode, undefined, "saving LLM while on inferred legacy openai_compat must omit asr_mode");
+  assert.equal(putPayloads[1].local_infer, undefined, "saving LLM while local_infer.url_source is default must omit default local_infer.url");
   assert.equal(putPayloads[1].llm.model, "gpt-4o");
+
+  // Explicitly selecting Tier 2 (local_infer) MUST include local_infer.url even when url_source is default.
+  getEl("tier-radio-local").checked = true;
+  await getEl("pipeline-settings-form").listeners.submit[0]({ preventDefault() {} });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(putPayloads.length, 3);
+  assert.equal(putPayloads[2].asr_mode, "local_infer");
+  assert.equal(putPayloads[2].local_infer.url, "http://127.0.0.1:8090");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

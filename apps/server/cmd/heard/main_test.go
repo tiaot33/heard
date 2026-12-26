@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/httpapi"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
+	"github.com/tiaot33/heard/apps/server/internal/pipeline"
 	"github.com/tiaot33/heard/apps/server/internal/provider"
 	"github.com/tiaot33/heard/apps/server/internal/pullsync"
 	"github.com/tiaot33/heard/apps/server/internal/service"
@@ -1674,5 +1676,209 @@ func TestResolveVoiceprintPrefersUpdatedLocalInferURLOnHotSwap(t *testing.T) {
 	}
 	if resp.ModelID != "vp-new" || gotNewAuth != "Bearer new-li-secret" {
 		t.Fatalf("swapped Extract got model=%q auth=%q, want (vp-new, Bearer new-li-secret)", resp.ModelID, gotNewAuth)
+	}
+}
+
+func TestResolveVoiceprintSameOriginDifferentPathDoesNotReuseStaleModelID(t *testing.T) {
+	ctx := t.Context()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/old/healthz":
+			_, _ = w.Write([]byte(`{"status":"ok","service":"heard-local-infer","voiceprint_model_id":"vp-old"}`))
+		case "/new/healthz":
+			_, _ = w.Write([]byte(`{"status":"ok","service":"heard-local-infer","voiceprint_model_id":"vp-new"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer proxy.Close()
+
+	mon := provider.NewLocalInferMonitor(provider.LocalInferMonitorConfig{
+		URL:        proxy.URL + "/old",
+		Configured: true,
+	})
+	if st := mon.ProbeOnce(ctx); !st.Online || st.VoiceprintModelID != "vp-old" {
+		t.Fatalf("initial probe = %+v, want online vp-old", st)
+	}
+
+	nextCfg := config.Config{
+		ASRProvider:       "local_infer",
+		LocalInferURL:     proxy.URL + "/new",
+		VoiceprintMode:    "auto",
+		VoiceprintTimeout: 5 * time.Second,
+	}
+	vpResolved, err := resolveVoiceprint(ctx, nextCfg, config.ResolvedONNX{}, mon)
+	if err != nil {
+		t.Fatalf("resolveVoiceprint: %v", err)
+	}
+	if vpResolved.modelID != "" {
+		t.Fatalf("same-origin /old -> /new must NOT reuse stale vp-old modelID, got %q", vpResolved.modelID)
+	}
+
+	workerVP := buildWorkerVoiceprintConfig(nextCfg, vpResolved, voiceprint.MatchThresholds{}, mon)
+	if workerVP.ModelIDFunc() != "" {
+		t.Fatalf("new runtime ModelIDFunc must not read old /old monitor modelID, got %q", workerVP.ModelIDFunc())
+	}
+	if workerVP.Ready() {
+		t.Fatal("new runtime Ready must be false while monitor still points at /old")
+	}
+
+	// Once monitor reconfigures and probes /new, new runtime picks up vp-new cleanly.
+	mon.Reconfigure(proxy.URL+"/new", true)
+	if st := mon.ProbeOnce(ctx); !st.Online || st.VoiceprintModelID != "vp-new" {
+		t.Fatalf("reconfigured probe = %+v, want online vp-new", st)
+	}
+	if !workerVP.Ready() || workerVP.ModelIDFunc() != "vp-new" {
+		t.Fatalf("expected Ready=true and modelID=vp-new after monitor switches to /new, got ready=%v model=%q",
+			workerVP.Ready(), workerVP.ModelIDFunc())
+	}
+}
+
+func TestInFlightVoiceprintJobSurvivesSwapToNewNodeWithDifferentModelID(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	// Create a valid 5-second mono WAV asset so voiceprint slicing + extraction runs end-to-end.
+	archiveRel := filepath.Join("archive", "2026", "12", "vp-flight.wav")
+	archiveAbs := filepath.Join(dataDir, archiveRel)
+	if err := os.MkdirAll(filepath.Dir(archiveAbs), 0o755); err != nil {
+		t.Fatalf("mkdir archive: %v", err)
+	}
+	ffCmd := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=5",
+		"-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", archiveAbs,
+	)
+	if out, err := ffCmd.CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg generate wav: %v (%s)", err, string(out))
+	}
+
+	startedCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	var startOnce sync.Once
+
+	nodeA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/audio/speaker-embeddings" {
+			startOnce.Do(func() { close(startedCh) })
+			<-releaseCh
+			_, _ = w.Write([]byte(`{"model_id":"vp-a","dim":2,"results":[{"speaker_label":"spk_0","status":"ok","speech_ms":4500,"quality_score":0.9,"vector":[0.6,0.8]}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"ok","service":"heard-local-infer","voiceprint_model_id":"vp-a"}`))
+	}))
+	defer nodeA.Close()
+
+	nodeB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok","service":"heard-local-infer","voiceprint_model_id":"vp-b"}`))
+	}))
+	defer nodeB.Close()
+
+	mon := provider.NewLocalInferMonitor(provider.LocalInferMonitorConfig{
+		URL:        nodeA.URL,
+		Configured: true,
+	})
+	// Resolve BEFORE initial probe so vpResolvedA has modelID="" and relies on ModelIDFunc.
+	cfgA := config.Config{
+		DataDir:           dataDir,
+		ASRProvider:       "local_infer",
+		LocalInferURL:     nodeA.URL,
+		VoiceprintMode:    "auto",
+		VoiceprintTimeout: 10 * time.Second,
+		PipelineWorkers:   1,
+		PipelineLeaseTTL:  time.Minute,
+	}
+	vpResolvedA, err := resolveVoiceprint(ctx, cfgA, config.ResolvedONNX{}, mon)
+	if err != nil {
+		t.Fatalf("resolveVoiceprint A: %v", err)
+	}
+	if vpResolvedA.modelID != "" {
+		t.Fatalf("expected empty static modelID on vpResolvedA before probe, got %q", vpResolvedA.modelID)
+	}
+	// Now Node A comes online reporting vp-a.
+	if st := mon.ProbeOnce(ctx); !st.Online || st.VoiceprintModelID != "vp-a" {
+		t.Fatalf("probe nodeA = %+v", st)
+	}
+
+	worker, err := buildManagedPipelineWorker(cfgA, store, nil, vpResolvedA, voiceprint.MatchThresholds{}, config.ResolvedONNX{}, mon, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("buildManagedPipelineWorker: %v", err)
+	}
+
+	ts := "2026-12-27T02:00:00Z"
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, primary_asset_id, status, created_at, updated_at)
+			VALUES ('s-vp-flight', '声纹热切测试', 'meeting', 'manual_import', ?, ?, 5000, 'a-vp-flight', 'done', ?, ?)
+		`, ts, ts, ts, ts); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, created_at)
+			VALUES ('a-vp-flight', 's-vp-flight', 'primary', 'manual_import', 'mono_mixed', 'wav', 'sha-vp-flight', 160044, ?, '{}', ?, ?, 5000, ?)
+		`, archiveRel, ts, ts, ts); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+			VALUES ('s-vp-flight', 'a-vp-flight', 0, 'spk_0', 'mixed', 0, 5000, '测试运行中声纹任务在节点热切换时不串模型。', 1.0, ?)
+		`, ts); err != nil {
+			return err
+		}
+		_, _, err := db.EnqueueVoiceprintJobTx(ctx, tx, "s-vp-flight", "a-vp-flight", "queued", ts)
+		return err
+	}); err != nil {
+		t.Fatalf("seed voiceprint job: %v", err)
+	}
+
+	var jobErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, jobErr = worker.ProcessNext(ctx)
+	})
+
+	<-startedCh
+
+	// While Node A's extraction is in flight, hot-swap monitor + worker runtime to Node B (vp-b).
+	cfgB := cfgA
+	cfgB.LocalInferURL = nodeB.URL
+	vpResolvedB, err := resolveVoiceprint(ctx, cfgB, config.ResolvedONNX{}, mon)
+	if err != nil {
+		t.Fatalf("resolveVoiceprint B: %v", err)
+	}
+	vpCfgB := buildWorkerVoiceprintConfig(cfgB, vpResolvedB, voiceprint.MatchThresholds{}, mon)
+	mon.Reconfigure(nodeB.URL, true)
+	if st := mon.ProbeOnce(ctx); !st.Online || st.VoiceprintModelID != "vp-b" {
+		t.Fatalf("probe nodeB = %+v", st)
+	}
+	worker.SwapRuntime(pipeline.RuntimeProviders{
+		SliceOnly:  true,
+		Voiceprint: &vpCfgB,
+	})
+
+	// Release Node A's extraction; it must succeed cleanly against pinned vp-a!
+	close(releaseCh)
+	wg.Wait()
+	if jobErr != nil {
+		t.Fatalf("in-flight voiceprint job failed after swap to Node B: %v", jobErr)
+	}
+
+	var attemptModel, attemptStage string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT model_id, stage FROM voiceprint_attempts WHERE session_id = 's-vp-flight'`).Scan(&attemptModel, &attemptStage); err != nil {
+		t.Fatalf("query voiceprint_attempts: %v", err)
+	}
+	if attemptModel != "vp-a" || attemptStage != "done" {
+		t.Fatalf("voiceprint attempt = (%q, %q), want (vp-a, done)", attemptModel, attemptStage)
 	}
 }

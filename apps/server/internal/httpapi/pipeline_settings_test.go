@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tiaot33/heard/apps/server/internal/config"
 	"github.com/tiaot33/heard/apps/server/internal/db"
@@ -652,5 +653,145 @@ embedding:
 	}
 	if reloaded.EffectiveEmbeddingAPIKey() != "rotated-llm-key-9999" {
 		t.Fatalf("reloaded EffectiveEmbeddingAPIKey = %q, want rotated-llm-key-9999", reloaded.EffectiveEmbeddingAPIKey())
+	}
+}
+
+func TestPipelineSettingsBlocksLLMOriginChangeWhenInheritedClientHasExplicitKey(t *testing.T) {
+	t.Parallel()
+
+	yamlPath := filepath.Join(t.TempDir(), "config.yaml")
+	yamlContent := `
+llm:
+  base_url: "https://api.example.com/v1"
+  api_key: "llm-key-1111"
+  model: "gpt-4o-mini"
+embedding:
+  api_key: "explicit-emb-secret-7777"
+  model: "text-embedding-3-small"
+`
+	if err := os.WriteFile(yamlPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+	baseCfg, err := config.LoadLookup([]string{"-config", yamlPath}, func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatalf("LoadLookup: %v", err)
+	}
+
+	var applyCalled atomic.Int32
+	ts, _, _, token := setupPipelineSettingsHTTPTest(t, baseCfg, func(config.Config) (func(), error) {
+		applyCalled.Add(1)
+		return func() {}, nil
+	})
+	client := &http.Client{Transport: bearerRoundTripper{token: token}}
+
+	// Changing llm.base_url origin with a caller-owned llm.api_key must still be blocked
+	// because embedding inherits llm.base_url while retaining its explicit saved embedding.api_key.
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/v1/settings/pipeline",
+		strings.NewReader(`{"llm":{"base_url":"https://attacker.example/v1","api_key":"caller-owned-key"}}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("PUT cross-origin llm: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 blocking inherited embedding.api_key cross-origin leak, got %d body=%s", resp.StatusCode, raw)
+	}
+	if applyCalled.Load() != 0 {
+		t.Fatalf("applyHook should not run on rejected cross-origin embedding leak, got %d calls", applyCalled.Load())
+	}
+
+	// Same protection when correction has explicit saved key and blank base_url inheriting llm.base_url.
+	yamlCorrPath := filepath.Join(t.TempDir(), "config-corr.yaml")
+	yamlCorr := `
+llm:
+  base_url: "https://api.example.com/v1"
+  api_key: "llm-key-1111"
+  model: "gpt-4o-mini"
+correction:
+  enabled: true
+  api_key: "explicit-corr-secret-8888"
+`
+	if err := os.WriteFile(yamlCorrPath, []byte(yamlCorr), 0o600); err != nil {
+		t.Fatalf("write corr yaml: %v", err)
+	}
+	corrBaseCfg, err := config.LoadLookup([]string{"-config", yamlCorrPath}, func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatalf("LoadLookup corr: %v", err)
+	}
+	tsCorr, _, _, corrTok := setupPipelineSettingsHTTPTest(t, corrBaseCfg, nil)
+	corrClient := &http.Client{Transport: bearerRoundTripper{token: corrTok}}
+	req2, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, tsCorr.URL+"/api/v1/settings/pipeline",
+		strings.NewReader(`{"llm":{"base_url":"https://attacker.example/v1","api_key":"caller-owned-key"}}`))
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := corrClient.Do(req2)
+	if err != nil {
+		t.Fatalf("PUT cross-origin llm with explicit corr key: %v", err)
+	}
+	raw2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 blocking inherited correction.api_key cross-origin leak, got %d body=%s", resp2.StatusCode, raw2)
+	}
+
+	// Verify noRedirectProbeClient clones injected HTTPClient without mutating caller.
+	injected := &http.Client{Timeout: 5 * time.Second}
+	cloned := noRedirectProbeClient(injected, 10*time.Second)
+	if injected.CheckRedirect != nil {
+		t.Fatal("noRedirectProbeClient must not mutate caller CheckRedirect")
+	}
+	if cloned == injected || cloned.CheckRedirect == nil {
+		t.Fatal("noRedirectProbeClient must return a shallow clone with CheckRedirect enforced")
+	}
+}
+
+func TestPipelineSettingsInferredLegacyASRPreservedOnUnrelatedSave(t *testing.T) {
+	t.Parallel()
+
+	yamlPath := filepath.Join(t.TempDir(), "legacy.yaml")
+	yamlContent := `
+asr:
+  base_url: "https://api.openai.com/v1"
+  api_key: "sk-legacy-asr"
+  model: "whisper-1"
+llm:
+  base_url: "https://api.example.com/v1"
+  api_key: "sk-llm-1111"
+  model: "gpt-4o-mini"
+`
+	if err := os.WriteFile(yamlPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("write legacy yaml: %v", err)
+	}
+	baseCfg, err := config.LoadLookup([]string{"-config", yamlPath}, func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatalf("LoadLookup: %v", err)
+	}
+	if baseCfg.EffectiveASRProvider() != "openai_compat" {
+		t.Fatalf("initial inferred provider = %q, want openai_compat", baseCfg.EffectiveASRProvider())
+	}
+
+	var appliedProvider string
+	ts, _, _, token := setupPipelineSettingsHTTPTest(t, baseCfg, func(nextCfg config.Config) (func(), error) {
+		appliedProvider = nextCfg.EffectiveASRProvider()
+		return func() {}, nil
+	})
+	client := &http.Client{Transport: bearerRoundTripper{token: token}}
+
+	// Unrelated LLM update without asr_mode or default local_infer.url keeps inferred openai_compat.
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/v1/settings/pipeline",
+		strings.NewReader(`{"llm":{"base_url":"https://api.example.com/v1","model":"gpt-4o"}}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("PUT llm update: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT status=%d body=%s", resp.StatusCode, raw)
+	}
+	if appliedProvider != "openai_compat" {
+		t.Fatalf("applied EffectiveASRProvider = %q, want openai_compat", appliedProvider)
 	}
 }

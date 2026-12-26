@@ -4438,8 +4438,8 @@
     const isLocked = (src) => !forTest && src === "env_locked";
 
     const payload = {};
+    const selectedMode = getSelectedASRModeFromForm();
     if (!forTest && !isLocked(ps.asr_mode_source)) {
-      const selectedMode = getSelectedASRModeFromForm();
       if (selectedMode) {
         payload.asr_mode = selectedMode;
       }
@@ -4460,7 +4460,12 @@
     const li = ps.local_infer || {};
     const liOut = {};
     if (!isLocked(li.url_source) && $("cfg-local-url")) {
-      liOut.url = $("cfg-local-url").value.trim();
+      const liVal = $("cfg-local-url").value.trim();
+      const liInitial = (li.url || "").trim();
+      const includeLocalURL = forTest || selectedMode === "local_infer" || li.url_source !== "default" || liVal !== liInitial;
+      if (includeLocalURL) {
+        liOut.url = liVal;
+      }
     }
     const liKey = ($("cfg-local-api-key") && $("cfg-local-api-key").value.trim()) || "";
     if (liKey && !isLocked(li.api_key_source)) liOut.api_key = liKey;

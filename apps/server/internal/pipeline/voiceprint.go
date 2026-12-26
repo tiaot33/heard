@@ -453,7 +453,8 @@ func (w *Worker) runVoiceprintJob(ctx context.Context, rt *workerRuntime, job db
 	if rt == nil {
 		rt = w.runtime.Load()
 	}
-	if !rt.voiceprintEnabled() {
+	vpModelID := rt.effectiveVoiceprintModelID()
+	if !rt.voiceprint.Enabled || rt.voiceprint.Extractor == nil || vpModelID == "" {
 		return permanentErrorf("voiceprint extractor is disabled or not configured")
 	}
 
@@ -474,7 +475,6 @@ func (w *Worker) runVoiceprintJob(ctx context.Context, rt *workerRuntime, job db
 		return fmt.Errorf("list transcript segments for voiceprint %s: %w", sess.ID, err)
 	}
 	if len(segments) == 0 || len(assets) == 0 {
-		vpModelID := rt.effectiveVoiceprintModelID()
 		return w.store.CommitVoiceprintJob(ctx, job.ID, job.LeaseToken, w.now(), func(tx *sql.Tx, curSess db.Session, nowStr string) (string, string, error) {
 			if err := db.RecordVoiceprintAttemptTx(ctx, tx, curSess.ID, vpModelID, "done_empty", nowStr); err != nil {
 				return "", "", err
@@ -490,15 +490,16 @@ func (w *Worker) runVoiceprintJob(ctx context.Context, rt *workerRuntime, job db
 	defer os.RemoveAll(tmpDir)
 
 	if sess.DuplicateOfSessionID != "" {
-		return w.runFoldedDuplicateColdStart(ctx, rt, job, sess, assets, segments, tmpDir)
+		return w.runFoldedDuplicateColdStart(ctx, rt, vpModelID, job, sess, assets, segments, tmpDir)
 	}
 
-	return w.runNormalSessionVoiceprint(ctx, rt, job, sess, assets, segments, tmpDir)
+	return w.runNormalSessionVoiceprint(ctx, rt, vpModelID, job, sess, assets, segments, tmpDir)
 }
 
 func (w *Worker) runFoldedDuplicateColdStart(
 	ctx context.Context,
 	rt *workerRuntime,
+	vpModelID string,
 	job db.Job,
 	sess db.Session,
 	assets []db.AudioAsset,
@@ -514,13 +515,13 @@ func (w *Worker) runFoldedDuplicateColdStart(
 		return fmt.Errorf("load dedup inputs for cold start %s: %w", sess.ID, err)
 	}
 	if len(dualIns) == 0 || len(extIn.Segments) == 0 {
-		return w.settleColdStartSkipped(ctx, rt, job, "skipped_duplicate")
+		return w.settleColdStartSkipped(ctx, vpModelID, job, "skipped_duplicate")
 	}
 
 	analysis := dedup.Analyze(extIn, dualIns, dedup.DefaultOptions())
 	selfMatch, ok := selectStrongSelfSpeakerMatch(analysis.SelfSpeakerMatches)
 	if !ok {
-		return w.settleColdStartSkipped(ctx, rt, job, "skipped_duplicate")
+		return w.settleColdStartSkipped(ctx, vpModelID, job, "skipped_duplicate")
 	}
 
 	preSpeakers, err := loadSessionSpeakerState(ctx, w.store.Reader(), sess.ID)
@@ -533,7 +534,7 @@ func (w *Worker) runFoldedDuplicateColdStart(
 		return fmt.Errorf("load pre-slice rename draft context for %s: %w", sess.ID, err)
 	}
 	if cur, exists := preSpeakers[selfMatch.SpeakerLabel]; (exists && ((cur.confirmedAt != "" && cur.speakerID != "" && !cur.isSelf) || cur.resolutionSource == "dismissed")) || preDraftCtx.rejectedSelf[selfMatch.SpeakerLabel] {
-		return w.settleColdStartSkipped(ctx, rt, job, "done")
+		return w.settleColdStartSkipped(ctx, vpModelID, job, "done")
 	}
 
 	alignedSlice, slicedOK, err := voiceprint.ExtractAlignedSpeakerSlice(
@@ -543,7 +544,7 @@ func (w *Worker) runFoldedDuplicateColdStart(
 		return fmt.Errorf("slice cold-start aligned speaker %s: %w", selfMatch.SpeakerLabel, err)
 	}
 	if !slicedOK {
-		return w.settleColdStartSkipped(ctx, rt, job, "done_empty")
+		return w.settleColdStartSkipped(ctx, vpModelID, job, "done_empty")
 	}
 
 	vpCfg := rt.voiceprint
@@ -561,7 +562,6 @@ func (w *Worker) runFoldedDuplicateColdStart(
 	prepByLabel := map[string]voiceprint.PreparedSlice{
 		alignedSlice.SpeakerLabel: alignedSlice,
 	}
-	vpModelID := rt.effectiveVoiceprintModelID()
 	if err := validateExtractResponse(resp, vpModelID, prepByLabel); err != nil {
 		return fmt.Errorf("invalid cold-start extractor response for %s: %w", sess.ID, err)
 	}
@@ -665,8 +665,7 @@ func (w *Worker) runFoldedDuplicateColdStart(
 	})
 }
 
-func (w *Worker) settleColdStartSkipped(ctx context.Context, rt *workerRuntime, job db.Job, stage string) error {
-	vpModelID := rt.effectiveVoiceprintModelID()
+func (w *Worker) settleColdStartSkipped(ctx context.Context, vpModelID string, job db.Job, stage string) error {
 	return w.store.CommitVoiceprintJob(ctx, job.ID, job.LeaseToken, w.now(), func(tx *sql.Tx, curSess db.Session, nowStr string) (string, string, error) {
 		if curSess.Status != "done" || curSess.Kind == db.SessionKindMediaOrNoise {
 			return "skipped_noise", "", nil
@@ -684,6 +683,7 @@ func (w *Worker) settleColdStartSkipped(ctx context.Context, rt *workerRuntime, 
 func (w *Worker) runNormalSessionVoiceprint(
 	ctx context.Context,
 	rt *workerRuntime,
+	vpModelID string,
 	job db.Job,
 	sess db.Session,
 	assets []db.AudioAsset,
@@ -768,7 +768,6 @@ func (w *Worker) runNormalSessionVoiceprint(
 	}
 
 	if len(prepared) == 0 {
-		vpModelID := rt.effectiveVoiceprintModelID()
 		return w.store.CommitVoiceprintJob(ctx, job.ID, job.LeaseToken, w.now(), func(tx *sql.Tx, curSess db.Session, nowStr string) (string, string, error) {
 			if curSess.Status != "done" || curSess.Kind == db.SessionKindMediaOrNoise {
 				return "skipped_noise", "", nil
@@ -806,7 +805,6 @@ func (w *Worker) runNormalSessionVoiceprint(
 	if err != nil {
 		return fmt.Errorf("extract voiceprint embeddings for %s: %w", sess.ID, err)
 	}
-	vpModelID := rt.effectiveVoiceprintModelID()
 	if err := validateExtractResponse(resp, vpModelID, prepByLabel); err != nil {
 		return fmt.Errorf("invalid extractor response for %s: %w", sess.ID, err)
 	}

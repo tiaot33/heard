@@ -586,14 +586,17 @@ func sameOriginURL(aRaw, bRaw string) bool {
 }
 
 func noRedirectProbeClient(client *http.Client, timeout time.Duration) *http.Client {
+	noRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	if client != nil {
-		return client
+		cloned := *client
+		cloned.CheckRedirect = noRedirect
+		return &cloned
 	}
 	return &http.Client{
-		Timeout: timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+		Timeout:       timeout,
+		CheckRedirect: noRedirect,
 	}
 }
 
@@ -936,6 +939,14 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 		strings.TrimSpace(nextEffective.EffectiveCorrectionBaseURL()) != "" && !corrKeyProvided {
 		if !sameOriginURL(curEff.EffectiveCorrectionBaseURL(), nextEffective.EffectiveCorrectionBaseURL()) {
 			return PipelineSettingsResponse{}, validationErr("修改精校模型源站时必须同时重新填写 correction.api_key，禁止跨源复用已保存密钥")
+		}
+	}
+
+	if (curEff.EmbeddingEnabled() || nextEffective.EmbeddingEnabled()) && strings.TrimSpace(curEff.RawEmbeddingAPIKey) != "" &&
+		strings.TrimSpace(curEff.EffectiveEmbeddingBaseURL()) != "" &&
+		strings.TrimSpace(nextEffective.EffectiveEmbeddingBaseURL()) != "" {
+		if !sameOriginURL(curEff.EffectiveEmbeddingBaseURL(), nextEffective.EffectiveEmbeddingBaseURL()) {
+			return PipelineSettingsResponse{}, validationErr("当前 Embedding 继承基础 LLM 地址且使用独立配置的 embedding.api_key，修改 llm.base_url 的源站前请先在配置文件中显式固定 embedding.base_url，禁止跨源复用已保存密钥")
 		}
 	}
 
