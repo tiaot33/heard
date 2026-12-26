@@ -1151,7 +1151,173 @@ impl Uploader {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn deserialize_non_empty_opt_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(raw
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty()))
+}
+
+fn eq_f64_total(a: f64, b: f64) -> bool {
+    if a == 0.0 && b == 0.0 {
+        true
+    } else {
+        a.to_bits() == b.to_bits()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalInferRuntimeParams {
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub threads: i32,
+    #[serde(default)]
+    pub preload: bool,
+    #[serde(default)]
+    pub idle_unload_sec: u64,
+    #[serde(default)]
+    pub max_upload_bytes: u64,
+    #[serde(default)]
+    pub upload_timeout_sec: u64,
+    #[serde(default)]
+    pub auto_download: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalInferPipelineParams {
+    #[serde(default)]
+    pub vad_threshold: f64,
+    #[serde(default)]
+    pub vad_min_speech_ms: i32,
+    #[serde(default)]
+    pub vad_min_silence_ms: i32,
+    #[serde(default)]
+    pub vad_speech_pad_ms: i32,
+    #[serde(default)]
+    pub max_chunk_sec: f64,
+    #[serde(default)]
+    pub merge_gap_sec: f64,
+    #[serde(default)]
+    pub overlap_sec: f64,
+    #[serde(default)]
+    pub turn_min_overlap_sec: f64,
+    #[serde(default)]
+    pub turn_min_slice_sec: f64,
+    #[serde(default)]
+    pub merge_pause_sec: f64,
+    #[serde(default)]
+    pub max_merged_sec: f64,
+}
+
+impl PartialEq for LocalInferPipelineParams {
+    fn eq(&self, other: &Self) -> bool {
+        eq_f64_total(self.vad_threshold, other.vad_threshold)
+            && self.vad_min_speech_ms == other.vad_min_speech_ms
+            && self.vad_min_silence_ms == other.vad_min_silence_ms
+            && self.vad_speech_pad_ms == other.vad_speech_pad_ms
+            && eq_f64_total(self.max_chunk_sec, other.max_chunk_sec)
+            && eq_f64_total(self.merge_gap_sec, other.merge_gap_sec)
+            && eq_f64_total(self.overlap_sec, other.overlap_sec)
+            && eq_f64_total(self.turn_min_overlap_sec, other.turn_min_overlap_sec)
+            && eq_f64_total(self.turn_min_slice_sec, other.turn_min_slice_sec)
+            && eq_f64_total(self.merge_pause_sec, other.merge_pause_sec)
+            && eq_f64_total(self.max_merged_sec, other.max_merged_sec)
+    }
+}
+
+impl Eq for LocalInferPipelineParams {}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalInferNodeStatus {
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default)]
+    pub discovered: bool,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_empty_opt_string"
+    )]
+    pub url: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_empty_opt_string"
+    )]
+    pub device: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_empty_opt_string"
+    )]
+    pub vad_backend: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_empty_opt_string"
+    )]
+    pub asr_backend: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_empty_opt_string"
+    )]
+    pub diarizer_backend: Option<String>,
+    #[serde(default)]
+    pub models_loaded: bool,
+    #[serde(default)]
+    pub active_jobs: usize,
+    #[serde(default)]
+    pub queued_jobs: usize,
+    #[serde(default)]
+    pub max_queue_size: usize,
+    #[serde(default)]
+    pub queue_depth: usize,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_empty_opt_string"
+    )]
+    pub voiceprint_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voiceprint_dim: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<LocalInferRuntimeParams>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline: Option<LocalInferPipelineParams>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_empty_opt_string"
+    )]
+    pub last_checked_at: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_empty_opt_string"
+    )]
+    pub last_error: Option<String>,
+    /// True when synthesized from a legacy `/api/v1/capabilities` payload that exposed only
+    /// `local_infer_active`/`local_infer_online` without the nested `local_infer` object.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub legacy_summary_only: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerCapabilities {
     pub version: String,
     pub max_upload_bytes: u64,
@@ -1165,6 +1331,8 @@ pub struct ServerCapabilities {
     pub local_infer_active: bool,
     #[serde(default)]
     pub local_infer_online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_infer: Option<LocalInferNodeStatus>,
     #[serde(default)]
     pub llm_configured: bool,
     #[serde(default)]
@@ -1173,6 +1341,58 @@ pub struct ServerCapabilities {
     pub embedding_configured: bool,
     #[serde(default)]
     pub voiceprint_enabled: bool,
+}
+
+impl ServerCapabilities {
+    pub fn to_ops_status(&self) -> ServerOpsStatus {
+        let local_infer = self.local_infer.clone().or_else(|| {
+            if self.local_infer_active || self.local_infer_online {
+                Some(LocalInferNodeStatus {
+                    active: self.local_infer_active,
+                    online: self.local_infer_online,
+                    legacy_summary_only: true,
+                    ..LocalInferNodeStatus::default()
+                })
+            } else {
+                None
+            }
+        });
+        ServerOpsStatus {
+            asr_configured: self.asr_configured,
+            asr_backend: self.asr_backend.clone(),
+            voiceprint_enabled: self.voiceprint_enabled,
+            local_infer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerOpsStatus {
+    #[serde(default)]
+    pub asr_configured: bool,
+    #[serde(default)]
+    pub asr_backend: String,
+    #[serde(default)]
+    pub voiceprint_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_infer: Option<LocalInferNodeStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ServerOpsOutcome {
+    Available { status: Box<ServerOpsStatus> },
+    LegacyServer,
+    AuthFailed { status: u16 },
+    NotHeardServer { status: u16, detail: String },
+    Unreachable { detail: String },
+    InvalidConfig { detail: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerOpsReport {
+    pub normalized_url: Option<String>,
+    pub outcome: ServerOpsOutcome,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1273,6 +1493,39 @@ fn parse_capabilities_body(body: &[u8]) -> Option<ServerCapabilities> {
     Some(caps)
 }
 
+fn parse_ops_status_body(body: &[u8]) -> Option<ServerOpsStatus> {
+    let val = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let obj = val.as_object()?;
+    if !obj.contains_key("asr_configured")
+        && !obj.contains_key("asr_backend")
+        && !obj.contains_key("local_infer")
+    {
+        return None;
+    }
+    if let Some(li) = obj.get("local_infer")
+        && !li.is_null()
+        && !li.is_object()
+    {
+        return None;
+    }
+    serde_json::from_value(val).ok()
+}
+
+fn build_probe_agent(timeout: Duration) -> ureq::Agent {
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .build();
+    let agent_cfg = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_connect(Some(timeout))
+        .timeout_global(Some(timeout))
+        .build();
+    ureq::Agent::new_with_config(agent_cfg)
+}
+
 /// Probes whether `server_url` is a reachable `heard` server, whether `auth_token`
 /// (if provided) passes Bearer authentication on `GET /api/v1/capabilities` (degrading cleanly
 /// to `GET /api/v1/hotwords` on older servers), and returns discovered server capabilities.
@@ -1325,18 +1578,7 @@ pub fn probe_server_connection_with_timeout(
         None => None,
     };
 
-    let tls = TlsConfig::builder()
-        .provider(TlsProvider::NativeTls)
-        .root_certs(RootCerts::PlatformVerifier)
-        .build();
-    let agent_cfg = ureq::Agent::config_builder()
-        .tls_config(tls)
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .timeout_connect(Some(timeout))
-        .timeout_global(Some(timeout))
-        .build();
-    let agent = ureq::Agent::new_with_config(agent_cfg);
+    let agent = build_probe_agent(timeout);
 
     let started = Instant::now();
 
@@ -1562,6 +1804,324 @@ pub fn probe_server_connection_with_timeout(
         normalized_url: Some(normalized_url),
         status,
         capabilities: None,
+    }
+}
+
+/// Fetches the lightweight `GET /api/v1/ops/status` snapshot from `apps/server` (appending
+/// `?probe=1` when `force_probe` is `true` for manual refresh clicks).
+///
+/// Degrades gracefully against older Heard servers:
+/// - If `/api/v1/ops/status` returns 404/405/501, falls back to `GET /api/v1/capabilities`.
+/// - If `/api/v1/capabilities` also returns 404/405/501, verifies `/healthz` + `/api/v1/hotwords`
+///   and returns [`ServerOpsOutcome::LegacyServer`].
+pub fn fetch_server_ops_status(
+    server_url: &str,
+    auth_token: Option<&str>,
+    force_probe: bool,
+) -> ServerOpsReport {
+    fetch_server_ops_status_with_timeout(server_url, auth_token, force_probe, DEFAULT_PROBE_TIMEOUT)
+}
+
+pub fn fetch_server_ops_status_with_timeout(
+    server_url: &str,
+    auth_token: Option<&str>,
+    force_probe: bool,
+    timeout: Duration,
+) -> ServerOpsReport {
+    let normalized_url = match crate::cli::normalize_server_url(server_url) {
+        Ok(url) => url,
+        Err(err) => {
+            return ServerOpsReport {
+                normalized_url: None,
+                outcome: ServerOpsOutcome::InvalidConfig {
+                    detail: err.to_string(),
+                },
+            };
+        }
+    };
+
+    let clean_token = match auth_token {
+        Some(raw) => {
+            if raw.chars().any(char::is_control) {
+                return ServerOpsReport {
+                    normalized_url: Some(normalized_url),
+                    outcome: ServerOpsOutcome::InvalidConfig {
+                        detail: "auth token contains invalid control characters".to_owned(),
+                    },
+                };
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        None => None,
+    };
+
+    let agent = build_probe_agent(timeout);
+
+    // Step 1: Lightweight GET /api/v1/ops/status (single roundtrip on modern servers).
+    let ops_url = if force_probe {
+        format!("{normalized_url}/api/v1/ops/status?probe=1")
+    } else {
+        format!("{normalized_url}/api/v1/ops/status")
+    };
+    let mut ops_req = agent.get(&ops_url);
+    if let Some(tok) = clean_token {
+        ops_req = ops_req.header("Authorization", &format!("Bearer {tok}"));
+    }
+    let ops_resp = match ops_req.call() {
+        Ok(resp) => resp,
+        Err(err) => {
+            return ServerOpsReport {
+                normalized_url: Some(normalized_url),
+                outcome: ServerOpsOutcome::Unreachable {
+                    detail: describe_probe_transport_error(&err),
+                },
+            };
+        }
+    };
+    let ops_status = ops_resp.status().as_u16();
+    match ops_status {
+        200 => {
+            return match read_bounded_body(
+                ops_resp.into_body().into_reader(),
+                MAX_PROBE_AUTH_BODY_BYTES,
+            ) {
+                Err(io_err) => ServerOpsReport {
+                    normalized_url: Some(normalized_url),
+                    outcome: ServerOpsOutcome::Unreachable {
+                        detail: describe_probe_io_error(&io_err),
+                    },
+                },
+                Ok((_, true)) => ServerOpsReport {
+                    normalized_url: Some(normalized_url),
+                    outcome: ServerOpsOutcome::NotHeardServer {
+                        status: ops_status,
+                        detail: "/api/v1/ops/status response exceeded 1 MiB limit".to_owned(),
+                    },
+                },
+                Ok((body, false)) => match parse_ops_status_body(&body) {
+                    Some(status) => ServerOpsReport {
+                        normalized_url: Some(normalized_url),
+                        outcome: ServerOpsOutcome::Available {
+                            status: Box::new(status),
+                        },
+                    },
+                    None => ServerOpsReport {
+                        normalized_url: Some(normalized_url),
+                        outcome: ServerOpsOutcome::NotHeardServer {
+                            status: ops_status,
+                            detail: "/api/v1/ops/status did not return expected Heard JSON"
+                                .to_owned(),
+                        },
+                    },
+                },
+            };
+        }
+        401 | 403 => {
+            return ServerOpsReport {
+                normalized_url: Some(normalized_url),
+                outcome: ServerOpsOutcome::AuthFailed { status: ops_status },
+            };
+        }
+        300..=399 => {
+            return ServerOpsReport {
+                normalized_url: Some(normalized_url),
+                outcome: ServerOpsOutcome::NotHeardServer {
+                    status: ops_status,
+                    detail: format!("unexpected redirect (HTTP {ops_status}) from /api/v1/ops/status"),
+                },
+            };
+        }
+        404 | 405 | 501 => {}
+        other => {
+            return ServerOpsReport {
+                normalized_url: Some(normalized_url),
+                outcome: ServerOpsOutcome::NotHeardServer {
+                    status: other,
+                    detail: format!("/api/v1/ops/status returned HTTP {other}"),
+                },
+            };
+        }
+    }
+
+    // Step 2 (fallback): Older Heard servers with GET /api/v1/capabilities.
+    let caps_url = format!("{normalized_url}/api/v1/capabilities");
+    let mut caps_req = agent.get(&caps_url);
+    if let Some(tok) = clean_token {
+        caps_req = caps_req.header("Authorization", &format!("Bearer {tok}"));
+    }
+    let caps_resp = match caps_req.call() {
+        Ok(resp) => resp,
+        Err(err) => {
+            return ServerOpsReport {
+                normalized_url: Some(normalized_url),
+                outcome: ServerOpsOutcome::Unreachable {
+                    detail: describe_probe_transport_error(&err),
+                },
+            };
+        }
+    };
+    let caps_status = caps_resp.status().as_u16();
+    match caps_status {
+        200 => {
+            return match read_bounded_body(
+                caps_resp.into_body().into_reader(),
+                MAX_PROBE_AUTH_BODY_BYTES,
+            ) {
+                Err(io_err) => ServerOpsReport {
+                    normalized_url: Some(normalized_url),
+                    outcome: ServerOpsOutcome::Unreachable {
+                        detail: describe_probe_io_error(&io_err),
+                    },
+                },
+                Ok((_, true)) => ServerOpsReport {
+                    normalized_url: Some(normalized_url),
+                    outcome: ServerOpsOutcome::NotHeardServer {
+                        status: caps_status,
+                        detail: "/api/v1/capabilities response exceeded 1 MiB limit".to_owned(),
+                    },
+                },
+                Ok((body, false)) => match parse_capabilities_body(&body) {
+                    Some(caps) => ServerOpsReport {
+                        normalized_url: Some(normalized_url),
+                        outcome: ServerOpsOutcome::Available {
+                            status: Box::new(caps.to_ops_status()),
+                        },
+                    },
+                    None => ServerOpsReport {
+                        normalized_url: Some(normalized_url),
+                        outcome: ServerOpsOutcome::NotHeardServer {
+                            status: caps_status,
+                            detail: "/api/v1/capabilities did not return expected Heard JSON"
+                                .to_owned(),
+                        },
+                    },
+                },
+            };
+        }
+        401 | 403 => {
+            return ServerOpsReport {
+                normalized_url: Some(normalized_url),
+                outcome: ServerOpsOutcome::AuthFailed {
+                    status: caps_status,
+                },
+            };
+        }
+        300..=399 => {
+            return ServerOpsReport {
+                normalized_url: Some(normalized_url),
+                outcome: ServerOpsOutcome::NotHeardServer {
+                    status: caps_status,
+                    detail: format!(
+                        "unexpected redirect (HTTP {caps_status}) from /api/v1/capabilities"
+                    ),
+                },
+            };
+        }
+        404 | 405 | 501 => {}
+        other => {
+            return ServerOpsReport {
+                normalized_url: Some(normalized_url),
+                outcome: ServerOpsOutcome::NotHeardServer {
+                    status: other,
+                    detail: format!("/api/v1/capabilities returned HTTP {other}"),
+                },
+            };
+        }
+    }
+
+    // Step 3 (legacy fallback): Verify unauthenticated /healthz + authenticated /api/v1/hotwords.
+    let health_url = format!("{normalized_url}/healthz");
+    let health_resp = match agent.get(&health_url).call() {
+        Ok(resp) => resp,
+        Err(err) => {
+            return ServerOpsReport {
+                normalized_url: Some(normalized_url),
+                outcome: ServerOpsOutcome::Unreachable {
+                    detail: describe_probe_transport_error(&err),
+                },
+            };
+        }
+    };
+    let health_status = health_resp.status().as_u16();
+    if health_status != 200 {
+        return ServerOpsReport {
+            normalized_url: Some(normalized_url),
+            outcome: ServerOpsOutcome::NotHeardServer {
+                status: health_status,
+                detail: format!("/healthz returned HTTP {health_status}"),
+            },
+        };
+    }
+    match read_bounded_body(health_resp.into_body().into_reader(), MAX_ERROR_BODY_BYTES) {
+        Ok((hb, false)) if is_valid_healthz_body(&hb) => {}
+        Ok(_) => {
+            return ServerOpsReport {
+                normalized_url: Some(normalized_url),
+                outcome: ServerOpsOutcome::NotHeardServer {
+                    status: 200,
+                    detail: "/healthz did not return expected Heard health JSON".to_owned(),
+                },
+            };
+        }
+        Err(io_err) => {
+            return ServerOpsReport {
+                normalized_url: Some(normalized_url),
+                outcome: ServerOpsOutcome::Unreachable {
+                    detail: describe_probe_io_error(&io_err),
+                },
+            };
+        }
+    }
+
+    let hotwords_url = format!("{normalized_url}/api/v1/hotwords");
+    let mut hw_req = agent.get(&hotwords_url);
+    if let Some(tok) = clean_token {
+        hw_req = hw_req.header("Authorization", &format!("Bearer {tok}"));
+    }
+    let hw_resp = match hw_req.call() {
+        Ok(resp) => resp,
+        Err(err) => {
+            return ServerOpsReport {
+                normalized_url: Some(normalized_url),
+                outcome: ServerOpsOutcome::Unreachable {
+                    detail: describe_probe_transport_error(&err),
+                },
+            };
+        }
+    };
+    let hw_status = hw_resp.status().as_u16();
+    let outcome = match hw_status {
+        200 => match read_bounded_body(
+            hw_resp.into_body().into_reader(),
+            MAX_PROBE_AUTH_BODY_BYTES,
+        ) {
+            Ok((body, false)) if is_valid_hotwords_body(&body) => ServerOpsOutcome::LegacyServer,
+            Ok((_, true)) => ServerOpsOutcome::NotHeardServer {
+                status: 200,
+                detail: "/api/v1/hotwords response exceeded 1 MiB limit".to_owned(),
+            },
+            Ok(_) => ServerOpsOutcome::NotHeardServer {
+                status: 200,
+                detail: "/api/v1/hotwords did not return expected Heard JSON".to_owned(),
+            },
+            Err(io_err) => ServerOpsOutcome::Unreachable {
+                detail: describe_probe_io_error(&io_err),
+            },
+        },
+        401 | 403 => ServerOpsOutcome::AuthFailed { status: hw_status },
+        other => ServerOpsOutcome::NotHeardServer {
+            status: other,
+            detail: format!("/api/v1/hotwords returned HTTP {other}"),
+        },
+    };
+    ServerOpsReport {
+        normalized_url: Some(normalized_url),
+        outcome,
     }
 }
 
@@ -3355,5 +3915,221 @@ mod tests {
         )
         .unwrap();
         assert_eq!(job_negative.sanitized_echo_bleed_ratio(), None);
+    }
+
+    #[test]
+    fn capabilities_parses_nested_local_infer_node_runtime_and_pipeline() {
+        let raw = br#"{
+            "version": "0.1.3",
+            "max_upload_bytes": 536870912,
+            "timezone": "Asia/Shanghai",
+            "asr_configured": true,
+            "asr_backend": "local_infer",
+            "local_infer_active": true,
+            "local_infer_online": true,
+            "local_infer": {
+                "configured": true,
+                "discovered": false,
+                "active": true,
+                "online": true,
+                "url": "http://100.64.0.10:8090",
+                "device": "metal",
+                "vad_backend": "transcribe.cpp/silero-vad-v6.2-F32.gguf",
+                "asr_backend": "transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf",
+                "diarizer_backend": "transcribe.cpp/Nemotron-3-Diarization-BF16.gguf",
+                "models_loaded": true,
+                "active_jobs": 1,
+                "queued_jobs": 0,
+                "max_queue_size": 1,
+                "queue_depth": 0,
+                "voiceprint_model_id": "wespeaker-cnceleb-resnet34-lm-v1",
+                "voiceprint_dim": 256,
+                "runtime": {
+                    "backend": "auto",
+                    "threads": 0,
+                    "preload": false,
+                    "idle_unload_sec": 180,
+                    "max_upload_bytes": 536870912,
+                    "upload_timeout_sec": 120,
+                    "auto_download": true
+                },
+                "pipeline": {
+                    "vad_threshold": 0.5,
+                    "vad_min_speech_ms": 150,
+                    "vad_min_silence_ms": 800,
+                    "vad_speech_pad_ms": 200,
+                    "max_chunk_sec": 28.0,
+                    "merge_gap_sec": 3.0,
+                    "overlap_sec": 1.5,
+                    "turn_min_overlap_sec": 0.1,
+                    "turn_min_slice_sec": 0.08,
+                    "merge_pause_sec": 0.8,
+                    "max_merged_sec": 30.0
+                },
+                "last_checked_at": "2026-12-26T04:56:40Z",
+                "last_error": "   "
+            },
+            "llm_configured": true,
+            "correction_enabled": true,
+            "embedding_configured": true,
+            "voiceprint_enabled": true
+        }"#;
+
+        let caps = parse_capabilities_body(raw).expect("valid capabilities JSON");
+        let node = caps.local_infer.as_ref().expect("nested local_infer");
+        assert!(node.configured && node.active && node.online && node.models_loaded);
+        assert_eq!(node.url.as_deref(), Some("http://100.64.0.10:8090"));
+        assert_eq!(node.device.as_deref(), Some("metal"));
+        assert_eq!(
+            node.vad_backend.as_deref(),
+            Some("transcribe.cpp/silero-vad-v6.2-F32.gguf")
+        );
+        assert_eq!(
+            node.asr_backend.as_deref(),
+            Some("transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf")
+        );
+        assert_eq!(
+            node.diarizer_backend.as_deref(),
+            Some("transcribe.cpp/Nemotron-3-Diarization-BF16.gguf")
+        );
+        assert_eq!(node.voiceprint_dim, Some(256));
+        // Whitespace-only optional strings normalize cleanly to None.
+        assert_eq!(node.last_error, None);
+
+        let rt = node.runtime.as_ref().expect("runtime snapshot");
+        assert_eq!(rt.backend, "auto");
+        assert_eq!(rt.threads, 0);
+        assert!(!rt.preload);
+        assert_eq!(rt.idle_unload_sec, 180);
+        assert_eq!(rt.max_upload_bytes, 536_870_912);
+        assert_eq!(rt.upload_timeout_sec, 120);
+        assert!(rt.auto_download);
+
+        let pl = node.pipeline.as_ref().expect("pipeline snapshot");
+        assert_eq!(pl.vad_min_speech_ms, 150);
+        assert_eq!(pl.vad_min_silence_ms, 800);
+        assert_eq!(pl.vad_speech_pad_ms, 200);
+        assert!((pl.max_chunk_sec - 28.0).abs() < 1e-9);
+        assert!((pl.max_merged_sec - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fetch_server_ops_status_handles_modern_capabilities_fallback_and_legacy_degradation() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let mode = Arc::new(AtomicUsize::new(0));
+        let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let mode_srv = Arc::clone(&mode);
+        let seen_srv = Arc::clone(&seen_paths);
+        let srv = thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = req_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut auth = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("authorization")
+                    {
+                        auth = v.trim().to_owned();
+                    }
+                }
+                seen_srv.lock().unwrap().push(path.clone());
+
+                let cur_mode = mode_srv.load(Ordering::SeqCst);
+                let (status, body) = if path == "/healthz" {
+                    ("200 OK", r#"{"status":"ok"}"#.to_owned())
+                } else if auth != "Bearer ops-tok" {
+                    ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_owned())
+                } else {
+                    match (cur_mode, path.as_str()) {
+                        // Mode 0: modern server supporting /api/v1/ops/status(?probe=1)
+                        (0, "/api/v1/ops/status" | "/api/v1/ops/status?probe=1") => (
+                            "200 OK",
+                            r#"{"asr_configured":true,"asr_backend":"local_infer","voiceprint_enabled":true,"local_infer":{"configured":false,"discovered":true,"active":true,"online":true,"url":"http://127.0.0.1:8090","device":"metal","models_loaded":false,"active_jobs":0,"queued_jobs":0,"max_queue_size":1}}"#
+                                .to_owned(),
+                        ),
+                        // Mode 1: semi-old server (404 on ops/status, 200 on capabilities)
+                        (1, "/api/v1/ops/status") => ("404 Not Found", "not found".to_owned()),
+                        (1, "/api/v1/capabilities") => (
+                            "200 OK",
+                            r#"{"version":"0.1.1","max_upload_bytes":10485760,"asr_configured":true,"asr_backend":"openai_compat","local_infer_active":false,"local_infer_online":false}"#
+                                .to_owned(),
+                        ),
+                        // Mode 2: very old server (404 on ops/status & capabilities, 200 on hotwords)
+                        (2, "/api/v1/ops/status" | "/api/v1/capabilities") => {
+                            ("404 Not Found", "not found".to_owned())
+                        }
+                        (2, "/api/v1/hotwords") => ("200 OK", r#"{"hotwords":[]}"#.to_owned()),
+                        _ => ("404 Not Found", "not found".to_owned()),
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        // 1. Modern server with force_probe=true hits /api/v1/ops/status?probe=1 in 1 roundtrip.
+        let r0 = fetch_server_ops_status(&base_url, Some("ops-tok"), true);
+        match r0.outcome {
+            ServerOpsOutcome::Available { status } => {
+                assert_eq!(status.asr_backend, "local_infer");
+                let li = status.local_infer.expect("local_infer");
+                assert!(li.discovered && li.active && li.online && !li.models_loaded);
+                assert_eq!(li.device.as_deref(), Some("metal"));
+            }
+            other => panic!("expected Available, got {other:?}"),
+        }
+
+        // 2. Wrong token returns AuthFailed(401).
+        let r_auth = fetch_server_ops_status(&base_url, Some("wrong-tok"), false);
+        assert_eq!(
+            r_auth.outcome,
+            ServerOpsOutcome::AuthFailed { status: 401 }
+        );
+
+        // 3. Semi-old server falls back from 404 /ops/status to /capabilities.
+        mode.store(1, Ordering::SeqCst);
+        let r1 = fetch_server_ops_status(&base_url, Some("ops-tok"), false);
+        match r1.outcome {
+            ServerOpsOutcome::Available { status } => {
+                assert!(status.asr_configured);
+                assert_eq!(status.asr_backend, "openai_compat");
+                assert!(status.local_infer.is_none());
+            }
+            other => panic!("expected Available via capabilities fallback, got {other:?}"),
+        }
+
+        // 4. Pre-capabilities legacy server degrades cleanly to LegacyServer.
+        mode.store(2, Ordering::SeqCst);
+        let r2 = fetch_server_ops_status(&base_url, Some("ops-tok"), false);
+        assert_eq!(r2.outcome, ServerOpsOutcome::LegacyServer);
+
+        drop(srv);
+        assert!(
+            seen_paths
+                .lock()
+                .unwrap()
+                .contains(&"/api/v1/ops/status?probe=1".to_owned())
+        );
     }
 }

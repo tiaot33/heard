@@ -13,7 +13,10 @@ use heard_recorder::runtime::{
     ActiveAudioAppSnapshot, ConfigApplyWarning, OutboxFlushSnapshot, PlatformAlert,
     PlatformAlertKind, RuntimeStatusSnapshot,
 };
-use heard_recorder::uploader::{ConnectionCheckStatus, ServerConnectionReport};
+use heard_recorder::uploader::{
+    ConnectionCheckStatus, LocalInferNodeStatus, LocalInferPipelineParams, LocalInferRuntimeParams,
+    ServerConnectionReport, ServerOpsOutcome, ServerOpsReport, ServerOpsStatus,
+};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -2131,7 +2134,7 @@ impl ProbeContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ConnectionTestOutcome {
     Testing,
-    Finished(ServerConnectionReport),
+    Finished(Box<ServerConnectionReport>),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2197,7 +2200,7 @@ impl ConnectionTestState {
         }
         let display = ConnectionTestDisplay::from_report(report, locale);
         self.displayed_ctx = Some(current_ctx.clone());
-        self.outcome = Some(ConnectionTestOutcome::Finished(report.clone()));
+        self.outcome = Some(ConnectionTestOutcome::Finished(Box::new(report.clone())));
         Some(display)
     }
 
@@ -2228,6 +2231,1171 @@ impl ConnectionTestState {
             self.invalidate()
         } else {
             false
+        }
+    }
+}
+
+/// Returns `true` when the user has unsaved edits to the Server URL or Auth Token fields in the
+/// Settings draft compared against the persisted baseline.
+pub fn draft_has_unsaved_credential_edits(form: &SettingsFormState) -> bool {
+    let draft_url = form.draft.server_url.trim();
+    let baseline_url = form
+        .baseline
+        .disk_server_url
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    draft_url != baseline_url
+        || !form.draft.auth_token_input.trim().is_empty()
+        || form.draft.clear_auth_token
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalInferPillTone {
+    Ok,
+    Warn,
+    Error,
+    Sleep,
+    Neutral,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalInferVisualMode {
+    OnlineSaturated,
+    OnlineInferring,
+    OnlineLoaded,
+    OnlineSleeping,
+    Offline,
+    CloudOnly,
+    ServerUnconfigured,
+    UnsavedCredentials,
+    CheckingInitial,
+    LegacyServer,
+    ServerAuthError,
+    ServerUnreachable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalInferStageState {
+    Loaded,
+    Sleeping,
+    Offline,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalInferSlotCell {
+    Empty,
+    Active,
+    Queued,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalInferStageBadge {
+    pub head_title: &'static str,
+    pub head_badge: String,
+    pub model_label: String,
+    pub sub_label: Option<String>,
+    pub state: LocalInferStageState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalInferRuntimeView {
+    pub checked_short: Option<String>,
+    pub url: String,
+    pub backend_to_device: String,
+    pub load_policy: String,
+    pub idle_unload: String,
+    pub threads: String,
+    pub concurrency: String,
+    pub max_upload: String,
+    pub upload_timeout: String,
+    pub auto_download: String,
+    pub last_checked: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalInferModelsView {
+    pub vp_dim_badge: Option<String>,
+    pub vad: String,
+    pub asr: String,
+    pub diarizer: String,
+    pub voiceprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalInferPipelineView {
+    pub vad_threshold: String,
+    pub vad_min_speech_ms: String,
+    pub vad_min_silence_ms: String,
+    pub vad_speech_pad_ms: String,
+    pub max_chunk_sec: String,
+    pub merge_gap_sec: String,
+    pub overlap_sec: String,
+    pub turn_min_overlap_sec: String,
+    pub turn_min_slice_sec: String,
+    pub merge_pause_sec: String,
+    pub max_merged_sec: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalInferDrawerView {
+    pub runtime: LocalInferRuntimeView,
+    pub models: LocalInferModelsView,
+    pub pipeline: Option<LocalInferPipelineView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalInferCardPresentation {
+    pub mode: LocalInferVisualMode,
+    pub pill_tone: LocalInferPillTone,
+    pub pill_has_dot: bool,
+    pub status_pill_text: String,
+    pub device_badge: Option<String>,
+    pub source_badge: Option<&'static str>,
+    pub cloud_asr_badge: Option<String>,
+    pub slot_cells: Vec<LocalInferSlotCell>,
+    pub slot_summary: Option<String>,
+    pub slot_saturated: bool,
+    pub checked_short: Option<String>,
+    pub refresh_button_label: &'static str,
+    pub refresh_enabled: bool,
+    pub can_expand: bool,
+    pub expanded: bool,
+    pub toggle_expand_label: &'static str,
+    pub stages: Vec<LocalInferStageBadge>,
+    pub offline_error_title: Option<String>,
+    pub offline_error_detail: Option<String>,
+    pub offline_reassurance: Option<&'static str>,
+    pub info_title: Option<String>,
+    pub info_hint: Option<String>,
+    pub is_error_card: bool,
+    pub drawer: Option<LocalInferDrawerView>,
+}
+
+pub fn format_device_badge(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = match trimmed.to_ascii_lowercase().as_str() {
+        "metal" | "mps" => "Metal".to_owned(),
+        "cuda" => "CUDA".to_owned(),
+        "vulkan" => "Vulkan".to_owned(),
+        "cpu" => "CPU".to_owned(),
+        "cpu_accel" | "cpu-accel" => "CPU Accel".to_owned(),
+        "auto" => "Auto".to_owned(),
+        _ => trimmed.to_owned(),
+    };
+    Some(normalized)
+}
+
+fn format_checked_timestamps(raw: Option<&str>) -> (Option<String>, String) {
+    let Some(ts) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, "—".to_owned());
+    };
+    if let Some((date_part, rest)) = ts.split_once('T') {
+        let time_core = rest
+            .trim_end_matches('Z')
+            .split(['+', '-'])
+            .next()
+            .unwrap_or(rest);
+        let hhmmss = time_core.split('.').next().unwrap_or(time_core).trim();
+        if !date_part.is_empty() && !hhmmss.is_empty() {
+            let suffix = if ts.ends_with('Z') { " UTC" } else { "" };
+            return (
+                Some(format!("{hhmmss}{suffix}")),
+                format!("{date_part} {hhmmss}{suffix}"),
+            );
+        }
+    }
+    (Some(ts.to_owned()), ts.to_owned())
+}
+
+fn strip_backend_filename(raw: &str) -> &str {
+    let after_slash = raw.rsplit('/').next().unwrap_or(raw).trim();
+    after_slash
+        .strip_suffix(".gguf")
+        .or_else(|| after_slash.strip_suffix(".GGUF"))
+        .or_else(|| after_slash.strip_suffix(".onnx"))
+        .or_else(|| after_slash.strip_suffix(".ONNX"))
+        .unwrap_or(after_slash)
+}
+
+fn parse_vad_model_short(vad_backend: Option<&str>) -> String {
+    let Some(raw) = vad_backend.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "Silero v6.2".to_owned();
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("silero") {
+        if lower.contains("v6.2") {
+            "Silero v6.2".to_owned()
+        } else {
+            "Silero VAD".to_owned()
+        }
+    } else {
+        strip_backend_filename(raw).to_owned()
+    }
+}
+
+fn parse_asr_model_short(asr_backend: Option<&str>) -> (String, Option<String>) {
+    let Some(raw) = asr_backend.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ("Qwen3-ASR 1.7B".to_owned(), Some("Q8_0".to_owned()));
+    };
+    let stem = strip_backend_filename(raw);
+    let upper = stem.to_ascii_uppercase();
+    let quant = [
+        "Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "Q4_0", "BF16", "F16", "FP16", "F32",
+    ]
+    .into_iter()
+    .find(|q| upper.ends_with(q) || upper.contains(&format!("-{q}")))
+    .map(str::to_owned);
+
+    let lower = stem.to_ascii_lowercase();
+    let label = if lower.contains("qwen3-asr") {
+        if lower.contains("1.7b") {
+            "Qwen3-ASR 1.7B".to_owned()
+        } else if lower.contains("0.6b") {
+            "Qwen3-ASR 0.6B".to_owned()
+        } else {
+            "Qwen3-ASR".to_owned()
+        }
+    } else {
+        stem.to_owned()
+    };
+    (label, quant)
+}
+
+fn parse_diar_model_short(diar_backend: Option<&str>) -> (String, Option<String>) {
+    let Some(raw) = diar_backend.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ("Nemotron 3".to_owned(), Some("BF16".to_owned()));
+    };
+    let stem = strip_backend_filename(raw);
+    let upper = stem.to_ascii_uppercase();
+    let prec = ["BF16", "F16", "FP16", "F32", "Q8_0", "Q4_K_M"]
+        .into_iter()
+        .find(|p| upper.ends_with(p) || upper.contains(&format!("-{p}")))
+        .map(str::to_owned);
+
+    let lower = stem.to_ascii_lowercase();
+    let label = if lower.contains("nemotron-3") || lower.contains("nemotron_3") {
+        "Nemotron 3".to_owned()
+    } else if lower.contains("nemotron") {
+        "Nemotron".to_owned()
+    } else {
+        stem.to_owned()
+    };
+    (label, prec)
+}
+
+fn parse_vp_model_short(vp_id: Option<&str>) -> (String, String) {
+    let Some(raw) = vp_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ("WeSpeaker".to_owned(), "ResNet34-LM · ONNX".to_owned());
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("wespeaker") {
+        let sub = if lower.contains("resnet34") {
+            "ResNet34-LM · ONNX".to_owned()
+        } else {
+            "ONNX".to_owned()
+        };
+        ("WeSpeaker".to_owned(), sub)
+    } else {
+        (strip_backend_filename(raw).to_owned(), "ONNX".to_owned())
+    }
+}
+
+fn format_max_upload_mib_or_human(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GIB && bytes.is_multiple_of(GIB) {
+        format!("{} GiB", bytes / GIB)
+    } else if bytes >= MIB && bytes.is_multiple_of(MIB) {
+        format!("{} MiB", bytes / MIB)
+    } else {
+        format_bytes_human(bytes)
+    }
+}
+
+fn build_pipeline_view(p: &LocalInferPipelineParams) -> LocalInferPipelineView {
+    LocalInferPipelineView {
+        vad_threshold: format!("{:.2}", p.vad_threshold),
+        vad_min_speech_ms: format!("{} ms", p.vad_min_speech_ms),
+        vad_min_silence_ms: format!("{} ms", p.vad_min_silence_ms),
+        vad_speech_pad_ms: format!("{} ms", p.vad_speech_pad_ms),
+        max_chunk_sec: format!("{:.1} s", p.max_chunk_sec),
+        merge_gap_sec: format!("{:.1} s", p.merge_gap_sec),
+        overlap_sec: format!("{:.2} s", p.overlap_sec),
+        turn_min_overlap_sec: format!("{:.2} s", p.turn_min_overlap_sec),
+        turn_min_slice_sec: format!("{:.2} s", p.turn_min_slice_sec),
+        merge_pause_sec: format!("{:.2} s", p.merge_pause_sec),
+        max_merged_sec: format!("{:.1} s", p.max_merged_sec),
+    }
+}
+
+fn build_drawer_view(node: &LocalInferNodeStatus, locale: Locale) -> LocalInferDrawerView {
+    let (checked_short, last_checked) = format_checked_timestamps(node.last_checked_at.as_deref());
+    let url = node.url.clone().unwrap_or_else(|| "—".to_owned());
+    let backend_to_device = match (
+        node.runtime
+            .as_ref()
+            .map(|r| r.backend.trim())
+            .filter(|b| !b.is_empty()),
+        node.device.as_deref(),
+    ) {
+        (Some(b), Some(d)) => format!("{b} → {d}"),
+        (Some(b), None) => b.to_owned(),
+        (None, Some(d)) => d.to_owned(),
+        (None, None) => "—".to_owned(),
+    };
+    let rt: Option<&LocalInferRuntimeParams> = node.runtime.as_ref();
+    let load_policy = locale.fmt_li_load_policy(
+        rt.map(|r| r.preload),
+        node.models_loaded,
+        node.online,
+    );
+    let idle_unload = rt
+        .map(|r| locale.fmt_li_idle_unload(r.idle_unload_sec))
+        .unwrap_or_else(|| "—".to_owned());
+    let threads = rt
+        .map(|r| locale.fmt_li_threads(r.threads))
+        .unwrap_or_else(|| "—".to_owned());
+    let concurrency = locale.fmt_li_concurrency_cap(node.max_queue_size);
+    let max_upload = rt
+        .filter(|r| r.max_upload_bytes > 0)
+        .map(|r| format_max_upload_mib_or_human(r.max_upload_bytes))
+        .unwrap_or_else(|| "—".to_owned());
+    let upload_timeout = rt
+        .filter(|r| r.upload_timeout_sec > 0)
+        .map(|r| format!("{} s", r.upload_timeout_sec))
+        .unwrap_or_else(|| "—".to_owned());
+    let auto_download = rt
+        .map(|r| locale.fmt_li_auto_download(r.auto_download))
+        .unwrap_or_else(|| "—".to_owned());
+
+    let vp_dim_badge = node.voiceprint_dim.map(|d| locale.fmt_li_vp_dim_badge(d));
+    let voiceprint = match (node.voiceprint_model_id.as_deref(), node.voiceprint_dim) {
+        (Some(id), Some(dim)) => format!("{id} ({dim}d)"),
+        (Some(id), None) => id.to_owned(),
+        (None, _) => "—".to_owned(),
+    };
+
+    LocalInferDrawerView {
+        runtime: LocalInferRuntimeView {
+            checked_short,
+            url,
+            backend_to_device,
+            load_policy,
+            idle_unload,
+            threads,
+            concurrency,
+            max_upload,
+            upload_timeout,
+            auto_download,
+            last_checked,
+        },
+        models: LocalInferModelsView {
+            vp_dim_badge,
+            vad: node.vad_backend.clone().unwrap_or_else(|| "—".to_owned()),
+            asr: node.asr_backend.clone().unwrap_or_else(|| "—".to_owned()),
+            diarizer: node
+                .diarizer_backend
+                .clone()
+                .unwrap_or_else(|| "—".to_owned()),
+            voiceprint,
+        },
+        pipeline: node.pipeline.as_ref().map(build_pipeline_view),
+    }
+}
+
+fn build_stages_for_node(node: &LocalInferNodeStatus, locale: Locale) -> Vec<LocalInferStageBadge> {
+    let t = locale.t();
+    let vad_model = parse_vad_model_short(node.vad_backend.as_deref());
+    let (asr_model, asr_quant) = parse_asr_model_short(node.asr_backend.as_deref());
+    let (diar_model, diar_prec) = parse_diar_model_short(node.diarizer_backend.as_deref());
+    let (vp_model, vp_sub) = parse_vp_model_short(node.voiceprint_model_id.as_deref());
+
+    if !node.online {
+        let offline_vp = match node.voiceprint_dim {
+            Some(d) => format!("{vp_model} {d}d"),
+            None => vp_model,
+        };
+        return vec![
+            LocalInferStageBadge {
+                head_title: t.local_infer_stage_vad,
+                head_badge: t.local_infer_stage_badge_offline.to_owned(),
+                model_label: vad_model,
+                sub_label: None,
+                state: LocalInferStageState::Offline,
+            },
+            LocalInferStageBadge {
+                head_title: t.local_infer_stage_asr,
+                head_badge: t.local_infer_stage_badge_offline.to_owned(),
+                model_label: asr_model,
+                sub_label: None,
+                state: LocalInferStageState::Offline,
+            },
+            LocalInferStageBadge {
+                head_title: t.local_infer_stage_diar,
+                head_badge: t.local_infer_stage_badge_offline.to_owned(),
+                model_label: diar_model,
+                sub_label: None,
+                state: LocalInferStageState::Offline,
+            },
+            LocalInferStageBadge {
+                head_title: t.local_infer_stage_vp,
+                head_badge: t.local_infer_stage_badge_offline.to_owned(),
+                model_label: offline_vp,
+                sub_label: None,
+                state: LocalInferStageState::Offline,
+            },
+        ];
+    }
+
+    let is_resident = node.models_loaded || node.active_jobs > 0;
+    let core_state = if is_resident {
+        LocalInferStageState::Loaded
+    } else {
+        LocalInferStageState::Sleeping
+    };
+    let core_badge = if is_resident {
+        t.local_infer_stage_badge_loaded.to_owned()
+    } else {
+        t.local_infer_stage_badge_sleep.to_owned()
+    };
+
+    let vad_sub = node
+        .pipeline
+        .as_ref()
+        .map(|p| locale.fmt_li_stage_vad_sub(p.vad_threshold, p.vad_min_silence_ms))
+        .or_else(|| Some("F32 · GGUF".to_owned()));
+    let asr_sub = Some(locale.fmt_li_stage_asr_sub(
+        asr_quant.as_deref(),
+        node.pipeline.as_ref().map(|p| p.max_chunk_sec),
+    ));
+    let diar_sub = Some(locale.fmt_li_stage_diar_sub(
+        diar_prec.as_deref(),
+        node.pipeline.as_ref().map(|p| p.turn_min_overlap_sec),
+    ));
+
+    let (vp_state, vp_badge, vp_sub_opt) = if node.voiceprint_model_id.is_none()
+        && node.voiceprint_dim.is_none()
+    {
+        (
+            LocalInferStageState::Disabled,
+            t.local_infer_stage_badge_disabled.to_owned(),
+            None,
+        )
+    } else {
+        (
+            core_state,
+            locale.fmt_li_stage_vp_badge(is_resident, node.voiceprint_dim),
+            Some(vp_sub),
+        )
+    };
+
+    vec![
+        LocalInferStageBadge {
+            head_title: t.local_infer_stage_vad,
+            head_badge: core_badge.clone(),
+            model_label: vad_model,
+            sub_label: vad_sub,
+            state: core_state,
+        },
+        LocalInferStageBadge {
+            head_title: t.local_infer_stage_asr,
+            head_badge: core_badge.clone(),
+            model_label: asr_model,
+            sub_label: asr_sub,
+            state: core_state,
+        },
+        LocalInferStageBadge {
+            head_title: t.local_infer_stage_diar,
+            head_badge: core_badge,
+            model_label: diar_model,
+            sub_label: diar_sub,
+            state: core_state,
+        },
+        LocalInferStageBadge {
+            head_title: t.local_infer_stage_vp,
+            head_badge: vp_badge,
+            model_label: vp_model,
+            sub_label: vp_sub_opt,
+            state: vp_state,
+        },
+    ]
+}
+
+fn build_slot_cells(active_jobs: usize, queued_jobs: usize, max_queue_size: usize) -> Vec<LocalInferSlotCell> {
+    let mut cells = Vec::with_capacity(1 + max_queue_size.min(4));
+    cells.push(if active_jobs > 0 {
+        LocalInferSlotCell::Active
+    } else {
+        LocalInferSlotCell::Empty
+    });
+    let shown_queue_cells = max_queue_size.min(4);
+    for idx in 0..shown_queue_cells {
+        cells.push(if idx < queued_jobs {
+            LocalInferSlotCell::Queued
+        } else {
+            LocalInferSlotCell::Empty
+        });
+    }
+    cells
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalInferPanelState {
+    expanded: bool,
+    next_seq: u64,
+    active_seq: Option<u64>,
+    active_stale: bool,
+    active_manual: bool,
+    active_ctx: Option<ProbeContext>,
+    displayed_ctx: Option<ProbeContext>,
+    snapshot: Option<ServerOpsOutcome>,
+}
+
+impl LocalInferPanelState {
+    pub fn is_expanded(&self) -> bool {
+        self.expanded
+    }
+
+    pub fn set_expanded(&mut self, expanded: bool) {
+        self.expanded = expanded;
+    }
+
+    pub fn toggle_expanded(&mut self) {
+        self.expanded = !self.expanded;
+    }
+
+    pub fn is_refreshing(&self) -> bool {
+        self.active_seq.is_some()
+    }
+
+    pub fn is_manual_refreshing(&self) -> bool {
+        self.active_seq.is_some() && self.active_manual
+    }
+
+    pub fn begin_refresh(&mut self, ctx: ProbeContext, manual: bool) -> Option<u64> {
+        if self.active_seq.is_some() {
+            return None;
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.active_seq = Some(seq);
+        self.active_stale = false;
+        self.active_manual = manual;
+        self.active_ctx = Some(ctx);
+        Some(seq)
+    }
+
+    pub fn finish_refresh(
+        &mut self,
+        seq: u64,
+        current_ctx: &ProbeContext,
+        report: &ServerOpsReport,
+    ) -> bool {
+        if self.active_seq != Some(seq) {
+            return false;
+        }
+        self.active_seq = None;
+        self.active_manual = false;
+        let probe_ctx = self.active_ctx.take();
+        let was_stale = std::mem::replace(&mut self.active_stale, false);
+        if was_stale || probe_ctx.as_ref() != Some(current_ctx) {
+            return false;
+        }
+        self.displayed_ctx = Some(current_ctx.clone());
+        self.snapshot = Some(report.outcome.clone());
+        true
+    }
+
+    /// Hydrates the panel directly from a completed `Test Connection` report so the card updates
+    /// immediately without an extra HTTP roundtrip.
+    pub fn apply_connection_report(
+        &mut self,
+        current_ctx: &ProbeContext,
+        report: &ServerConnectionReport,
+    ) {
+        let outcome = match &report.status {
+            ConnectionCheckStatus::Connected { .. } => match report.capabilities.as_ref() {
+                Some(caps) => ServerOpsOutcome::Available {
+                    status: Box::new(caps.to_ops_status()),
+                },
+                None => ServerOpsOutcome::LegacyServer,
+            },
+            ConnectionCheckStatus::AuthFailed { status } => {
+                ServerOpsOutcome::AuthFailed { status: *status }
+            }
+            ConnectionCheckStatus::NotHeardServer { status, detail } => {
+                ServerOpsOutcome::NotHeardServer {
+                    status: *status,
+                    detail: detail.clone(),
+                }
+            }
+            ConnectionCheckStatus::Unreachable { detail } => ServerOpsOutcome::Unreachable {
+                detail: detail.clone(),
+            },
+            ConnectionCheckStatus::InvalidConfig { detail } => ServerOpsOutcome::InvalidConfig {
+                detail: detail.clone(),
+            },
+        };
+        if self.active_seq.is_some() {
+            self.active_stale = true;
+        }
+        self.displayed_ctx = Some(current_ctx.clone());
+        self.snapshot = Some(outcome);
+    }
+
+    pub fn invalidate(&mut self) -> bool {
+        let had_snapshot = self.snapshot.take().is_some();
+        self.displayed_ctx = None;
+        let had_valid_active = self.active_seq.is_some() && !self.active_stale;
+        if self.active_seq.is_some() {
+            self.active_stale = true;
+        }
+        had_snapshot || had_valid_active
+    }
+
+    pub fn reconcile_context(&mut self, current_ctx: &ProbeContext) -> bool {
+        let active_mismatch = self.active_seq.is_some()
+            && !self.active_stale
+            && self.active_ctx.as_ref() != Some(current_ctx);
+        let display_mismatch =
+            self.snapshot.is_some() && self.displayed_ctx.as_ref() != Some(current_ctx);
+        if active_mismatch || display_mismatch {
+            self.invalidate()
+        } else {
+            false
+        }
+    }
+
+    /// Automatic background polling is strictly gated on clean, saved server credentials so typing
+    /// in the Server URL or Token inputs never sends background requests to an unconfirmed host.
+    pub fn should_auto_poll(
+        &self,
+        form: &SettingsFormState,
+        status: &RuntimeStatusSnapshot,
+    ) -> bool {
+        !self.is_refreshing()
+            && !draft_has_unsaved_credential_edits(form)
+            && effective_server_url_for_ui(&form.draft, status).is_some()
+    }
+
+    pub fn presentation(
+        &self,
+        form: &SettingsFormState,
+        status: &RuntimeStatusSnapshot,
+        locale: Locale,
+    ) -> LocalInferCardPresentation {
+        let t = locale.t();
+        let has_url = effective_server_url_for_ui(&form.draft, status).is_some();
+        let toggle_expand_label = if self.expanded {
+            t.local_infer_collapse_params
+        } else {
+            t.local_infer_expand_params
+        };
+        let busy_btn = self.is_manual_refreshing();
+
+        if !has_url {
+            return LocalInferCardPresentation {
+                mode: LocalInferVisualMode::ServerUnconfigured,
+                pill_tone: LocalInferPillTone::Neutral,
+                pill_has_dot: false,
+                status_pill_text: t.local_infer_pill_no_server.to_owned(),
+                device_badge: None,
+                source_badge: None,
+                cloud_asr_badge: None,
+                slot_cells: Vec::new(),
+                slot_summary: None,
+                slot_saturated: false,
+                checked_short: None,
+                refresh_button_label: t.local_infer_refresh,
+                refresh_enabled: false,
+                can_expand: false,
+                expanded: false,
+                toggle_expand_label,
+                stages: Vec::new(),
+                offline_error_title: None,
+                offline_error_detail: None,
+                offline_reassurance: None,
+                info_title: Some(t.local_infer_no_server_hint.to_owned()),
+                info_hint: None,
+                is_error_card: false,
+                drawer: None,
+            };
+        }
+
+        let Some(ref outcome) = self.snapshot else {
+            if self.is_refreshing() {
+                return LocalInferCardPresentation {
+                    mode: LocalInferVisualMode::CheckingInitial,
+                    pill_tone: LocalInferPillTone::Neutral,
+                    pill_has_dot: false,
+                    status_pill_text: t.local_infer_pill_checking.to_owned(),
+                    device_badge: None,
+                    source_badge: None,
+                    cloud_asr_badge: None,
+                    slot_cells: Vec::new(),
+                    slot_summary: None,
+                    slot_saturated: false,
+                    checked_short: None,
+                    refresh_button_label: t.local_infer_refreshing,
+                    refresh_enabled: false,
+                    can_expand: false,
+                    expanded: false,
+                    toggle_expand_label,
+                    stages: Vec::new(),
+                    offline_error_title: None,
+                    offline_error_detail: None,
+                    offline_reassurance: None,
+                    info_title: Some(t.local_infer_checking_hint.to_owned()),
+                    info_hint: None,
+                    is_error_card: false,
+                    drawer: None,
+                };
+            }
+            if draft_has_unsaved_credential_edits(form) {
+                return LocalInferCardPresentation {
+                    mode: LocalInferVisualMode::UnsavedCredentials,
+                    pill_tone: LocalInferPillTone::Neutral,
+                    pill_has_dot: false,
+                    status_pill_text: t.local_infer_pill_unsaved.to_owned(),
+                    device_badge: None,
+                    source_badge: None,
+                    cloud_asr_badge: None,
+                    slot_cells: Vec::new(),
+                    slot_summary: None,
+                    slot_saturated: false,
+                    checked_short: None,
+                    refresh_button_label: t.local_infer_refresh,
+                    refresh_enabled: true,
+                    can_expand: false,
+                    expanded: false,
+                    toggle_expand_label,
+                    stages: Vec::new(),
+                    offline_error_title: None,
+                    offline_error_detail: None,
+                    offline_reassurance: None,
+                    info_title: Some(t.local_infer_unsaved_creds_hint.to_owned()),
+                    info_hint: None,
+                    is_error_card: false,
+                    drawer: None,
+                };
+            }
+            return LocalInferCardPresentation {
+                mode: LocalInferVisualMode::CheckingInitial,
+                pill_tone: LocalInferPillTone::Neutral,
+                pill_has_dot: false,
+                status_pill_text: t.local_infer_pill_checking.to_owned(),
+                device_badge: None,
+                source_badge: None,
+                cloud_asr_badge: None,
+                slot_cells: Vec::new(),
+                slot_summary: None,
+                slot_saturated: false,
+                checked_short: None,
+                refresh_button_label: t.local_infer_refresh,
+                refresh_enabled: true,
+                can_expand: false,
+                expanded: false,
+                toggle_expand_label,
+                stages: Vec::new(),
+                offline_error_title: None,
+                offline_error_detail: None,
+                offline_reassurance: None,
+                info_title: Some(t.local_infer_checking_hint.to_owned()),
+                info_hint: None,
+                is_error_card: false,
+                drawer: None,
+            };
+        };
+
+        match outcome {
+            ServerOpsOutcome::Available { status: ops } => {
+                Self::present_ops_status(ops, self.expanded, busy_btn, !self.is_refreshing(), locale)
+            }
+            ServerOpsOutcome::LegacyServer => LocalInferCardPresentation {
+                mode: LocalInferVisualMode::LegacyServer,
+                pill_tone: LocalInferPillTone::Neutral,
+                pill_has_dot: false,
+                status_pill_text: t.local_infer_pill_legacy.to_owned(),
+                device_badge: None,
+                source_badge: None,
+                cloud_asr_badge: None,
+                slot_cells: Vec::new(),
+                slot_summary: None,
+                slot_saturated: false,
+                checked_short: None,
+                refresh_button_label: if busy_btn {
+                    t.local_infer_refreshing
+                } else {
+                    t.local_infer_refresh
+                },
+                refresh_enabled: !self.is_refreshing(),
+                can_expand: false,
+                expanded: false,
+                toggle_expand_label,
+                stages: Vec::new(),
+                offline_error_title: None,
+                offline_error_detail: None,
+                offline_reassurance: None,
+                info_title: Some(t.local_infer_legacy_hint.to_owned()),
+                info_hint: None,
+                is_error_card: false,
+                drawer: None,
+            },
+            ServerOpsOutcome::AuthFailed { status: code } => LocalInferCardPresentation {
+                mode: LocalInferVisualMode::ServerAuthError,
+                pill_tone: LocalInferPillTone::Warn,
+                pill_has_dot: true,
+                status_pill_text: t.local_infer_pill_auth_err.to_owned(),
+                device_badge: None,
+                source_badge: None,
+                cloud_asr_badge: None,
+                slot_cells: Vec::new(),
+                slot_summary: None,
+                slot_saturated: false,
+                checked_short: None,
+                refresh_button_label: if busy_btn {
+                    t.local_infer_refreshing
+                } else {
+                    t.local_infer_retry_probe
+                },
+                refresh_enabled: !self.is_refreshing(),
+                can_expand: false,
+                expanded: false,
+                toggle_expand_label,
+                stages: Vec::new(),
+                offline_error_title: None,
+                offline_error_detail: None,
+                offline_reassurance: None,
+                info_title: Some(locale.fmt_conn_auth_failed(*code)),
+                info_hint: None,
+                is_error_card: false,
+                drawer: None,
+            },
+            ServerOpsOutcome::Unreachable { detail } => LocalInferCardPresentation {
+                mode: LocalInferVisualMode::ServerUnreachable,
+                pill_tone: LocalInferPillTone::Warn,
+                pill_has_dot: true,
+                status_pill_text: t.local_infer_pill_server_err.to_owned(),
+                device_badge: None,
+                source_badge: None,
+                cloud_asr_badge: None,
+                slot_cells: Vec::new(),
+                slot_summary: None,
+                slot_saturated: false,
+                checked_short: None,
+                refresh_button_label: if busy_btn {
+                    t.local_infer_refreshing
+                } else {
+                    t.local_infer_retry_probe
+                },
+                refresh_enabled: !self.is_refreshing(),
+                can_expand: false,
+                expanded: false,
+                toggle_expand_label,
+                stages: Vec::new(),
+                offline_error_title: None,
+                offline_error_detail: None,
+                offline_reassurance: None,
+                info_title: Some(locale.fmt_conn_unreachable(detail)),
+                info_hint: None,
+                is_error_card: false,
+                drawer: None,
+            },
+            ServerOpsOutcome::NotHeardServer { status: code, detail } => {
+                let msg = if (500..600).contains(code) {
+                    locale.fmt_conn_server_error(*code, detail)
+                } else {
+                    locale.fmt_conn_not_heard_server(*code, detail)
+                };
+                LocalInferCardPresentation {
+                    mode: LocalInferVisualMode::ServerUnreachable,
+                    pill_tone: LocalInferPillTone::Warn,
+                    pill_has_dot: true,
+                    status_pill_text: t.local_infer_pill_server_err.to_owned(),
+                    device_badge: None,
+                    source_badge: None,
+                    cloud_asr_badge: None,
+                    slot_cells: Vec::new(),
+                    slot_summary: None,
+                    slot_saturated: false,
+                    checked_short: None,
+                    refresh_button_label: if busy_btn {
+                        t.local_infer_refreshing
+                    } else {
+                        t.local_infer_retry_probe
+                    },
+                    refresh_enabled: !self.is_refreshing(),
+                    can_expand: false,
+                    expanded: false,
+                    toggle_expand_label,
+                    stages: Vec::new(),
+                    offline_error_title: None,
+                    offline_error_detail: None,
+                    offline_reassurance: None,
+                    info_title: Some(msg),
+                    info_hint: None,
+                    is_error_card: false,
+                    drawer: None,
+                }
+            }
+            ServerOpsOutcome::InvalidConfig { detail } => LocalInferCardPresentation {
+                mode: LocalInferVisualMode::ServerUnreachable,
+                pill_tone: LocalInferPillTone::Warn,
+                pill_has_dot: true,
+                status_pill_text: t.local_infer_pill_no_server.to_owned(),
+                device_badge: None,
+                source_badge: None,
+                cloud_asr_badge: None,
+                slot_cells: Vec::new(),
+                slot_summary: None,
+                slot_saturated: false,
+                checked_short: None,
+                refresh_button_label: if busy_btn {
+                    t.local_infer_refreshing
+                } else {
+                    t.local_infer_refresh
+                },
+                refresh_enabled: !self.is_refreshing(),
+                can_expand: false,
+                expanded: false,
+                toggle_expand_label,
+                stages: Vec::new(),
+                offline_error_title: None,
+                offline_error_detail: None,
+                offline_reassurance: None,
+                info_title: Some(locale.fmt_conn_invalid_url(detail)),
+                info_hint: None,
+                is_error_card: false,
+                drawer: None,
+            },
+        }
+    }
+
+    fn present_ops_status(
+        ops: &ServerOpsStatus,
+        expanded: bool,
+        busy_btn: bool,
+        refresh_enabled: bool,
+        locale: Locale,
+    ) -> LocalInferCardPresentation {
+        let t = locale.t();
+        let toggle_expand_label = if expanded {
+            t.local_infer_collapse_params
+        } else {
+            t.local_infer_expand_params
+        };
+
+        let Some(node) = ops.local_infer.as_ref().filter(|n| n.active) else {
+            let info_title = if ops.asr_configured && !ops.asr_backend.trim().is_empty() {
+                t.local_infer_cloud_title
+            } else {
+                t.local_infer_no_asr_title
+            };
+            return LocalInferCardPresentation {
+                mode: LocalInferVisualMode::CloudOnly,
+                pill_tone: LocalInferPillTone::Neutral,
+                pill_has_dot: false,
+                status_pill_text: t.local_infer_pill_cloud.to_owned(),
+                device_badge: None,
+                source_badge: None,
+                cloud_asr_badge: Some(
+                    locale.fmt_li_cloud_asr_badge(ops.asr_configured, &ops.asr_backend),
+                ),
+                slot_cells: Vec::new(),
+                slot_summary: None,
+                slot_saturated: false,
+                checked_short: None,
+                refresh_button_label: if busy_btn {
+                    t.local_infer_refreshing
+                } else {
+                    t.local_infer_reprobe
+                },
+                refresh_enabled,
+                can_expand: false,
+                expanded: false,
+                toggle_expand_label,
+                stages: Vec::new(),
+                offline_error_title: None,
+                offline_error_detail: None,
+                offline_reassurance: None,
+                info_title: Some(info_title.to_owned()),
+                info_hint: Some(t.local_infer_cloud_hint.to_owned()),
+                is_error_card: false,
+                drawer: None,
+            };
+        };
+
+        if node.legacy_summary_only {
+            let (mode, pill_tone, pill_text, is_error_card) = if node.online {
+                (
+                    LocalInferVisualMode::LegacyServer,
+                    LocalInferPillTone::Ok,
+                    t.local_infer_pill_legacy_online,
+                    false,
+                )
+            } else {
+                (
+                    LocalInferVisualMode::Offline,
+                    LocalInferPillTone::Error,
+                    t.local_infer_pill_offline,
+                    true,
+                )
+            };
+            return LocalInferCardPresentation {
+                mode,
+                pill_tone,
+                pill_has_dot: true,
+                status_pill_text: pill_text.to_owned(),
+                device_badge: None,
+                source_badge: None,
+                cloud_asr_badge: None,
+                slot_cells: Vec::new(),
+                slot_summary: None,
+                slot_saturated: false,
+                checked_short: None,
+                refresh_button_label: if busy_btn {
+                    t.local_infer_refreshing
+                } else {
+                    t.local_infer_refresh
+                },
+                refresh_enabled,
+                can_expand: false,
+                expanded: false,
+                toggle_expand_label,
+                stages: Vec::new(),
+                offline_error_title: None,
+                offline_error_detail: None,
+                offline_reassurance: (!node.online).then_some(t.local_infer_offline_reassurance),
+                info_title: Some(t.local_infer_legacy_hint.to_owned()),
+                info_hint: None,
+                is_error_card,
+                drawer: None,
+            };
+        }
+
+        let source_badge = Some(if node.configured {
+            t.local_infer_source_configured
+        } else {
+            t.local_infer_source_discovered
+        });
+        let drawer = build_drawer_view(node, locale);
+        let checked_short = drawer
+            .runtime
+            .checked_short
+            .as_deref()
+            .map(|short| locale.fmt_li_checked_short(short));
+        let stages = build_stages_for_node(node, locale);
+
+        if !node.online {
+            let err_detail = truncate_display_text(
+                node.last_error
+                    .as_deref()
+                    .unwrap_or("healthz unreachable"),
+                240,
+            );
+            return LocalInferCardPresentation {
+                mode: LocalInferVisualMode::Offline,
+                pill_tone: LocalInferPillTone::Error,
+                pill_has_dot: true,
+                status_pill_text: t.local_infer_pill_offline.to_owned(),
+                device_badge: node.device.as_deref().and_then(format_device_badge),
+                source_badge,
+                cloud_asr_badge: None,
+                slot_cells: Vec::new(),
+                slot_summary: None,
+                slot_saturated: false,
+                checked_short,
+                refresh_button_label: if busy_btn {
+                    t.local_infer_refreshing
+                } else {
+                    t.local_infer_retry_probe
+                },
+                refresh_enabled,
+                can_expand: true,
+                expanded,
+                toggle_expand_label,
+                stages,
+                offline_error_title: Some(locale.fmt_li_offline_error_title(node.url.as_deref())),
+                offline_error_detail: Some(err_detail),
+                offline_reassurance: Some(t.local_infer_offline_reassurance),
+                info_title: None,
+                info_hint: None,
+                is_error_card: true,
+                drawer: expanded.then_some(drawer),
+            };
+        }
+
+        let saturated = node.active_jobs > 0
+            && node.max_queue_size > 0
+            && node.queued_jobs >= node.max_queue_size;
+        let (mode, pill_tone, pill_text) = if saturated {
+            (
+                LocalInferVisualMode::OnlineSaturated,
+                LocalInferPillTone::Warn,
+                t.local_infer_pill_saturated,
+            )
+        } else if node.active_jobs > 0 {
+            (
+                LocalInferVisualMode::OnlineInferring,
+                LocalInferPillTone::Ok,
+                t.local_infer_pill_inferring,
+            )
+        } else if node.models_loaded {
+            (
+                LocalInferVisualMode::OnlineLoaded,
+                LocalInferPillTone::Ok,
+                t.local_infer_pill_loaded,
+            )
+        } else {
+            (
+                LocalInferVisualMode::OnlineSleeping,
+                LocalInferPillTone::Sleep,
+                t.local_infer_pill_sleeping,
+            )
+        };
+
+        let slot_cells = build_slot_cells(node.active_jobs, node.queued_jobs, node.max_queue_size);
+        let slot_summary = Some(locale.fmt_li_slot_summary(
+            node.active_jobs,
+            node.queued_jobs,
+            node.max_queue_size,
+            saturated,
+        ));
+
+        LocalInferCardPresentation {
+            mode,
+            pill_tone,
+            pill_has_dot: true,
+            status_pill_text: pill_text.to_owned(),
+            device_badge: node.device.as_deref().and_then(format_device_badge),
+            source_badge,
+            cloud_asr_badge: None,
+            slot_cells,
+            slot_summary,
+            slot_saturated: saturated,
+            checked_short,
+            refresh_button_label: if busy_btn {
+                t.local_infer_refreshing
+            } else {
+                t.local_infer_refresh
+            },
+            refresh_enabled,
+            can_expand: true,
+            expanded,
+            toggle_expand_label,
+            stages,
+            offline_error_title: None,
+            offline_error_detail: None,
+            offline_reassurance: None,
+            info_title: None,
+            info_hint: None,
+            is_error_card: false,
+            drawer: expanded.then_some(drawer),
         }
     }
 }
@@ -5866,6 +7034,7 @@ mod tests {
                 asr_backend: "local_infer".to_owned(),
                 local_infer_active: true,
                 local_infer_online: true,
+                local_infer: None,
                 llm_configured: false,
                 correction_enabled: false,
                 embedding_configured: false,
@@ -5892,6 +7061,7 @@ mod tests {
                 asr_backend: String::new(),
                 local_infer_active: false,
                 local_infer_online: false,
+                local_infer: None,
                 llm_configured: false,
                 correction_enabled: false,
                 embedding_configured: false,
@@ -7128,5 +8298,291 @@ mod tests {
         assert!(en_detail.contains("Q4 Roadmap Sync") && en_detail.contains("6") && en_detail.contains("42%"));
         let zh_detail = zh.fmt_echo_tip_detail(&ev.title, ev.echo_segments_removed, ev.echo_bleed_ratio);
         assert!(zh_detail.contains("Q4 Roadmap Sync") && zh_detail.contains("6") && zh_detail.contains("42%"));
+    }
+
+    fn sample_full_local_infer_node() -> LocalInferNodeStatus {
+        LocalInferNodeStatus {
+            configured: true,
+            discovered: false,
+            active: true,
+            online: true,
+            url: Some("http://100.64.0.10:8090".to_owned()),
+            device: Some("metal".to_owned()),
+            vad_backend: Some("transcribe.cpp/silero-vad-v6.2-F32.gguf".to_owned()),
+            asr_backend: Some("transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf".to_owned()),
+            diarizer_backend: Some("transcribe.cpp/Nemotron-3-Diarization-BF16.gguf".to_owned()),
+            models_loaded: true,
+            active_jobs: 1,
+            queued_jobs: 0,
+            max_queue_size: 1,
+            queue_depth: 0,
+            voiceprint_model_id: Some("wespeaker-cnceleb-resnet34-lm-v1".to_owned()),
+            voiceprint_dim: Some(256),
+            runtime: Some(LocalInferRuntimeParams {
+                backend: "auto".to_owned(),
+                threads: 0,
+                preload: false,
+                idle_unload_sec: 180,
+                max_upload_bytes: 512 * 1024 * 1024,
+                upload_timeout_sec: 120,
+                auto_download: true,
+            }),
+            pipeline: Some(LocalInferPipelineParams {
+                vad_threshold: 0.5,
+                vad_min_speech_ms: 150,
+                vad_min_silence_ms: 800,
+                vad_speech_pad_ms: 200,
+                max_chunk_sec: 28.0,
+                merge_gap_sec: 3.0,
+                overlap_sec: 1.5,
+                turn_min_overlap_sec: 0.10,
+                turn_min_slice_sec: 0.08,
+                merge_pause_sec: 0.8,
+                max_merged_sec: 30.0,
+            }),
+            last_checked_at: Some("2026-12-26T04:56:40Z".to_owned()),
+            last_error: None,
+            legacy_summary_only: false,
+        }
+    }
+
+    #[test]
+    fn local_infer_panel_renders_all_four_states_and_11_pipeline_params_in_zh_and_en() {
+        let cfg = RecorderConfig {
+            server_url: Some("http://127.0.0.1:4327".to_owned()),
+            ..Default::default()
+        };
+        let mut form = SettingsFormState::from_load_result(Ok(cfg));
+        let mut status = sample_status();
+        status.server_configured = true;
+        status.server_url = Some("http://127.0.0.1:4327".to_owned());
+
+        let mut panel = LocalInferPanelState::default();
+        assert!(!panel.is_expanded(), "card starts in compact mode by default");
+        assert!(panel.should_auto_poll(&form, &status));
+
+        let ctx = ProbeContext::from_state(&form, &status);
+
+        // State 1a: Online · Inferring (1 active, 0/1 queued) + expand full parameters.
+        let seq = panel.begin_refresh(ctx.clone(), true).expect("begin refresh");
+        assert!(!panel.should_auto_poll(&form, &status), "no overlapping polls");
+        let node_inferring = sample_full_local_infer_node();
+        assert!(panel.finish_refresh(
+            seq,
+            &ctx,
+            &ServerOpsReport {
+                normalized_url: Some("http://127.0.0.1:4327".to_owned()),
+                outcome: ServerOpsOutcome::Available {
+                    status: Box::new(ServerOpsStatus {
+                        asr_configured: true,
+                        asr_backend: "local_infer".to_owned(),
+                        voiceprint_enabled: true,
+                        local_infer: Some(node_inferring.clone()),
+                    }),
+                },
+            }
+        ));
+
+        let compact_zh = panel.presentation(&form, &status, Locale::ZhCn);
+        assert_eq!(compact_zh.mode, LocalInferVisualMode::OnlineInferring);
+        assert_eq!(compact_zh.status_pill_text, "在线 · 推理中");
+        assert_eq!(compact_zh.device_badge.as_deref(), Some("Metal"));
+        assert_eq!(compact_zh.source_badge, Some("显式配置"));
+        assert_eq!(
+            compact_zh.slot_cells,
+            vec![LocalInferSlotCell::Active, LocalInferSlotCell::Empty]
+        );
+        assert_eq!(compact_zh.stages.len(), 4);
+        assert!(compact_zh.stages.iter().all(|s| s.state == LocalInferStageState::Loaded));
+        assert!(compact_zh.stages[3].head_badge.contains("256d"));
+        assert!(compact_zh.drawer.is_none(), "compact mode hides drawer");
+
+        panel.toggle_expanded();
+        let expanded_zh = panel.presentation(&form, &status, Locale::ZhCn);
+        let drawer_zh = expanded_zh.drawer.expect("expanded drawer");
+        assert_eq!(drawer_zh.runtime.url, "http://100.64.0.10:8090");
+        assert_eq!(drawer_zh.runtime.backend_to_device, "auto → metal");
+        assert!(drawer_zh.runtime.load_policy.contains("preload: false"));
+        assert!(drawer_zh.runtime.idle_unload.contains("180 s"));
+        assert_eq!(drawer_zh.runtime.threads, "0（自动）");
+        assert!(drawer_zh.runtime.concurrency.contains("1 执行 + 1 排队"));
+        assert_eq!(drawer_zh.runtime.max_upload, "512 MiB");
+        assert_eq!(drawer_zh.runtime.upload_timeout, "120 s");
+        assert_eq!(drawer_zh.runtime.auto_download, "开启 (true)");
+        assert!(drawer_zh.runtime.last_checked.contains("2026-12-26 04:56:40 UTC"));
+        assert_eq!(drawer_zh.models.vp_dim_badge.as_deref(), Some("声纹 256d"));
+        let pl = drawer_zh.pipeline.expect("11 pipeline params");
+        assert_eq!(pl.vad_threshold, "0.50");
+        assert_eq!(pl.vad_min_speech_ms, "150 ms");
+        assert_eq!(pl.vad_min_silence_ms, "800 ms");
+        assert_eq!(pl.vad_speech_pad_ms, "200 ms");
+        assert_eq!(pl.max_chunk_sec, "28.0 s");
+        assert_eq!(pl.merge_gap_sec, "3.0 s");
+        assert_eq!(pl.overlap_sec, "1.50 s");
+        assert_eq!(pl.turn_min_overlap_sec, "0.10 s");
+        assert_eq!(pl.turn_min_slice_sec, "0.08 s");
+        assert_eq!(pl.merge_pause_sec, "0.80 s");
+        assert_eq!(pl.max_merged_sec, "30.0 s");
+
+        // State 1b: Saturated (1 active, 1/1 queued).
+        let mut node_sat = node_inferring;
+        node_sat.queued_jobs = 1;
+        let seq_sat = panel.begin_refresh(ctx.clone(), false).unwrap();
+        panel.finish_refresh(
+            seq_sat,
+            &ctx,
+            &ServerOpsReport {
+                normalized_url: Some("http://127.0.0.1:4327".to_owned()),
+                outcome: ServerOpsOutcome::Available {
+                    status: Box::new(ServerOpsStatus {
+                        asr_configured: true,
+                        asr_backend: "local_infer".to_owned(),
+                        voiceprint_enabled: true,
+                        local_infer: Some(node_sat),
+                    }),
+                },
+            },
+        );
+        let sat_en = panel.presentation(&form, &status, Locale::En);
+        assert_eq!(sat_en.mode, LocalInferVisualMode::OnlineSaturated);
+        assert_eq!(sat_en.pill_tone, LocalInferPillTone::Warn);
+        assert_eq!(sat_en.status_pill_text, "Busy · Queue Full");
+        assert!(sat_en.slot_saturated);
+
+        // State 2: Online · On-Demand Sleep (discovered loopback, models_loaded=false, 0 active).
+        let mut node_sleep = sample_full_local_infer_node();
+        node_sleep.configured = false;
+        node_sleep.discovered = true;
+        node_sleep.models_loaded = false;
+        node_sleep.active_jobs = 0;
+        let seq_sl = panel.begin_refresh(ctx.clone(), false).unwrap();
+        panel.finish_refresh(
+            seq_sl,
+            &ctx,
+            &ServerOpsReport {
+                normalized_url: Some("http://127.0.0.1:4327".to_owned()),
+                outcome: ServerOpsOutcome::Available {
+                    status: Box::new(ServerOpsStatus {
+                        asr_configured: true,
+                        asr_backend: "local_infer".to_owned(),
+                        voiceprint_enabled: true,
+                        local_infer: Some(node_sleep),
+                    }),
+                },
+            },
+        );
+        let sleep_zh = panel.presentation(&form, &status, Locale::ZhCn);
+        assert_eq!(sleep_zh.mode, LocalInferVisualMode::OnlineSleeping);
+        assert_eq!(sleep_zh.pill_tone, LocalInferPillTone::Sleep);
+        assert_eq!(sleep_zh.source_badge, Some("本机自动发现"));
+        assert!(sleep_zh.stages.iter().all(|s| s.state == LocalInferStageState::Sleeping));
+
+        // State 3: Offline / probe error with safe queue reassurance.
+        let mut node_off = sample_full_local_infer_node();
+        node_off.online = false;
+        node_off.models_loaded = false;
+        node_off.active_jobs = 0;
+        node_off.last_error =
+            Some("dial tcp 100.64.0.10:8090: connect: connection refused".to_owned());
+        let seq_off = panel.begin_refresh(ctx.clone(), false).unwrap();
+        panel.finish_refresh(
+            seq_off,
+            &ctx,
+            &ServerOpsReport {
+                normalized_url: Some("http://100.64.0.10:4327".to_owned()),
+                outcome: ServerOpsOutcome::Available {
+                    status: Box::new(ServerOpsStatus {
+                        asr_configured: true,
+                        asr_backend: "local_infer".to_owned(),
+                        voiceprint_enabled: true,
+                        local_infer: Some(node_off),
+                    }),
+                },
+            },
+        );
+        let off_zh = panel.presentation(&form, &status, Locale::ZhCn);
+        assert_eq!(off_zh.mode, LocalInferVisualMode::Offline);
+        assert!(off_zh.is_error_card);
+        assert_eq!(off_zh.refresh_button_label, "重试探测");
+        assert!(
+            off_zh
+                .offline_error_detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("connection refused")
+        );
+        assert!(off_zh.offline_reassurance.unwrap_or("").contains("自动续转"));
+        assert!(off_zh.stages.iter().all(|s| s.state == LocalInferStageState::Offline));
+
+        // State 4: Pure cloud mode (local_infer not active).
+        let seq_cloud = panel.begin_refresh(ctx.clone(), false).unwrap();
+        panel.finish_refresh(
+            seq_cloud,
+            &ctx,
+            &ServerOpsReport {
+                normalized_url: Some("http://127.0.0.1:4327".to_owned()),
+                outcome: ServerOpsOutcome::Available {
+                    status: Box::new(ServerOpsStatus {
+                        asr_configured: true,
+                        asr_backend: "openai_compat".to_owned(),
+                        voiceprint_enabled: false,
+                        local_infer: None,
+                    }),
+                },
+            },
+        );
+        let cloud_en = panel.presentation(&form, &status, Locale::En);
+        assert_eq!(cloud_en.mode, LocalInferVisualMode::CloudOnly);
+        assert_eq!(
+            cloud_en.cloud_asr_badge.as_deref(),
+            Some("Current ASR: openai_compat (Cloud)")
+        );
+        assert!(!cloud_en.can_expand);
+
+        // Legacy capabilities without nested `local_infer` object must NOT fabricate sleep or
+        // disabled voiceprint states; it shows a clean basic status + upgrade hint instead.
+        let legacy_caps = heard_recorder::uploader::ServerCapabilities {
+            version: "0.1.3".to_owned(),
+            max_upload_bytes: 536_870_912,
+            timezone: "Asia/Shanghai".to_owned(),
+            asr_configured: true,
+            asr_backend: "local_infer".to_owned(),
+            local_infer_active: true,
+            local_infer_online: true,
+            local_infer: None,
+            llm_configured: false,
+            correction_enabled: false,
+            embedding_configured: false,
+            voiceprint_enabled: true,
+        };
+        let legacy_ops = legacy_caps.to_ops_status();
+        assert!(legacy_ops.local_infer.as_ref().unwrap().legacy_summary_only);
+        let seq_legacy = panel.begin_refresh(ctx.clone(), false).unwrap();
+        panel.finish_refresh(
+            seq_legacy,
+            &ctx,
+            &ServerOpsReport {
+                normalized_url: Some("http://127.0.0.1:4327".to_owned()),
+                outcome: ServerOpsOutcome::Available {
+                    status: Box::new(legacy_ops),
+                },
+            },
+        );
+        let legacy_zh = panel.presentation(&form, &status, Locale::ZhCn);
+        assert_eq!(legacy_zh.mode, LocalInferVisualMode::LegacyServer);
+        assert_eq!(legacy_zh.pill_tone, LocalInferPillTone::Ok);
+        assert!(legacy_zh.stages.is_empty());
+        assert!(!legacy_zh.can_expand);
+        assert!(legacy_zh.drawer.is_none());
+
+        // Editing Server URL invalidates displayed snapshot and pauses auto-polling.
+        form.edit_server_url("https://new.example.com".to_owned());
+        let next_ctx = ProbeContext::from_state(&form, &status);
+        assert!(panel.reconcile_context(&next_ctx));
+        assert!(!panel.should_auto_poll(&form, &status));
+        assert_eq!(
+            panel.presentation(&form, &status, Locale::ZhCn).mode,
+            LocalInferVisualMode::UnsavedCredentials
+        );
     }
 }

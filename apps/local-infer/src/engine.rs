@@ -2117,6 +2117,24 @@ fn initial_device_guess(pref: BackendPreference) -> String {
     }
 }
 
+fn safe_model_filename(explicit_path: Option<&Path>, configured_file: &str) -> String {
+    if let Some(name) = explicit_path
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_owned();
+    }
+    Path::new(configured_file)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("custom-model")
+        .to_owned()
+}
+
 fn initial_voiceprint_dim(models: &ModelsConfig) -> Option<usize> {
     if models.voiceprint_path.is_none()
         && models.voiceprint_model_id.trim() == DEFAULT_VOICEPRINT_MODEL_ID
@@ -2167,9 +2185,18 @@ impl GpuWorkerEngine {
         let log_level = cfg.server.log_level.clone();
         let health = Arc::new(RwLock::new(HealthEngineSnapshot {
             device: initial_device_guess(models_cfg.backend),
-            asr_backend: format!("transcribe.cpp/{}", models_cfg.asr_file),
-            diarizer_backend: format!("transcribe.cpp/{}", models_cfg.diar_file),
-            vad_backend: format!("transcribe.cpp/{}", models_cfg.vad_file),
+            asr_backend: format!(
+                "transcribe.cpp/{}",
+                safe_model_filename(models_cfg.asr_path.as_deref(), &models_cfg.asr_file)
+            ),
+            diarizer_backend: format!(
+                "transcribe.cpp/{}",
+                safe_model_filename(models_cfg.diar_path.as_deref(), &models_cfg.diar_file)
+            ),
+            vad_backend: format!(
+                "transcribe.cpp/{}",
+                safe_model_filename(models_cfg.vad_path.as_deref(), &models_cfg.vad_file)
+            ),
             models_loaded: false,
             voiceprint_dim: initial_voiceprint_dim(&models_cfg),
         }));
@@ -2726,5 +2753,32 @@ mod tests {
 
         let lazy_rt = TranscribeCppRuntime::new_lazy(default_cfg);
         assert!(!lazy_rt.has_loaded_models());
+    }
+
+    #[test]
+    fn safe_model_filename_strips_absolute_directory_paths() {
+        assert_eq!(
+            safe_model_filename(
+                Some(Path::new("/Users/secret/models/custom-asr.gguf")),
+                "Qwen3-ASR-1.7B-Q8_0.gguf"
+            ),
+            "custom-asr.gguf"
+        );
+        assert_eq!(
+            safe_model_filename(None, "/var/data/private/silero-vad-v6.2-F32.gguf"),
+            "silero-vad-v6.2-F32.gguf"
+        );
+        assert_eq!(
+            safe_model_filename(None, "Nemotron-3-Diarization-BF16.gguf"),
+            "Nemotron-3-Diarization-BF16.gguf"
+        );
+        assert_eq!(
+            safe_model_filename(None, "/Users/alice/models/.."),
+            "custom-model"
+        );
+        assert_eq!(
+            safe_model_filename(Some(Path::new("/")), "/Users/alice/models/.."),
+            "custom-model"
+        );
     }
 }

@@ -526,6 +526,8 @@ func TestOpsStatusAndBulkRetryFailedJobsAPI(t *testing.T) {
 	}
 
 	wokeCount := 0
+	probedCount := 0
+	legacyNodeMode := false
 	h := NewHandler(
 		ingSvc,
 		"ops-secret",
@@ -533,7 +535,50 @@ func TestOpsStatusAndBulkRetryFailedJobsAPI(t *testing.T) {
 		nil,
 		WithService(appSvc),
 		WithJobsWake(func() { wokeCount++ }),
+		WithLocalInferProbe(func(context.Context) { probedCount++ }),
 		WithCapabilities(func() Capabilities {
+			node := &LocalInferNodeStatus{
+				Configured:        true,
+				Active:            true,
+				Online:            true,
+				URL:               "http://100.64.0.10:8090",
+				Device:            "metal",
+				ModelsLoaded:      true,
+				ActiveJobs:        1,
+				QueuedJobs:        0,
+				MaxQueueSize:      1,
+				QueueDepth:        0,
+				VoiceprintModelID: "wespeaker_cnceleb_resnet34_lm",
+				VoiceprintDim:     256,
+				LastCheckedAt:     tsTime,
+			}
+			if !legacyNodeMode {
+				node.VADBackend = "transcribe.cpp/silero-vad-v6.2-F32.gguf"
+				node.ASRBackend = "transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf"
+				node.DiarizerBackend = "transcribe.cpp/Nemotron-3-Diarization-BF16.gguf"
+				node.Runtime = &LocalInferRuntimeStatus{
+					Backend:          "auto",
+					Threads:          0,
+					Preload:          false,
+					IdleUnloadSec:    180,
+					MaxUploadBytes:   512 << 20,
+					UploadTimeoutSec: 120,
+					AutoDownload:     true,
+				}
+				node.Pipeline = &LocalInferPipelineStatus{
+					VADThreshold:      0.5,
+					VADMinSpeechMs:    150,
+					VADMinSilenceMs:   800,
+					VADSpeechPadMs:    200,
+					MaxChunkSec:       28.0,
+					MergeGapSec:       3.0,
+					OverlapSec:        1.5,
+					TurnMinOverlapSec: 0.10,
+					TurnMinSliceSec:   0.08,
+					MergePauseSec:     0.8,
+					MaxMergedSec:      30.0,
+				}
+			}
 			return Capabilities{
 				Version:           "test",
 				ASRConfigured:     true,
@@ -541,21 +586,7 @@ func TestOpsStatusAndBulkRetryFailedJobsAPI(t *testing.T) {
 				LocalInferActive:  true,
 				LocalInferOnline:  true,
 				VoiceprintEnabled: true,
-				LocalInfer: &LocalInferNodeStatus{
-					Configured:        true,
-					Active:            true,
-					Online:            true,
-					URL:               "http://100.64.0.10:8090",
-					Device:            "metal",
-					ModelsLoaded:      true,
-					ActiveJobs:        1,
-					QueuedJobs:        0,
-					MaxQueueSize:      1,
-					QueueDepth:        0,
-					VoiceprintModelID: "wespeaker_cnceleb_resnet34_lm",
-					VoiceprintDim:     256,
-					LastCheckedAt:     tsTime,
-				},
+				LocalInfer:        node,
 			}
 		}),
 	)
@@ -568,7 +599,7 @@ func TestOpsStatusAndBulkRetryFailedJobsAPI(t *testing.T) {
 		t.Fatalf("unauth ops/status = %d, want 401", unauthRec.Code)
 	}
 
-	// Authenticated GET /api/v1/ops/status returns live node snapshot.
+	// Authenticated GET /api/v1/ops/status returns live node snapshot including runtime & pipeline.
 	opsReq := httptest.NewRequest(http.MethodGet, "/api/v1/ops/status", nil)
 	opsReq.Header.Set("Authorization", "Bearer ops-secret")
 	opsRec := httptest.NewRecorder()
@@ -582,6 +613,33 @@ func TestOpsStatusAndBulkRetryFailedJobsAPI(t *testing.T) {
 	}
 	if opsSt.LocalInfer == nil || !opsSt.LocalInfer.Online || opsSt.LocalInfer.VoiceprintDim != 256 || opsSt.LocalInfer.Device != "metal" || opsSt.LocalInfer.ActiveJobs != 1 {
 		t.Fatalf("unexpected ops/status payload: %+v", opsSt)
+	}
+	if opsSt.LocalInfer.Runtime == nil || opsSt.LocalInfer.Runtime.Backend != "auto" || opsSt.LocalInfer.Runtime.IdleUnloadSec != 180 || opsSt.LocalInfer.Pipeline == nil || opsSt.LocalInfer.Pipeline.MaxChunkSec != 28.0 {
+		t.Fatalf("expected runtime & pipeline passthrough in ops/status, got %+v", opsSt.LocalInfer)
+	}
+	if probedCount != 0 {
+		t.Fatalf("plain ops/status should not trigger on-demand probe, probedCount=%d", probedCount)
+	}
+
+	// Explicit probe=1 triggers on-demand health check hook; legacy local-infer omits absent fields cleanly.
+	legacyNodeMode = true
+	probeReq := httptest.NewRequest(http.MethodGet, "/api/v1/ops/status?probe=1", nil)
+	probeReq.Header.Set("Authorization", "Bearer ops-secret")
+	probeRec := httptest.NewRecorder()
+	h.ServeHTTP(probeRec, probeReq)
+	if probeRec.Code != http.StatusOK || probedCount != 1 {
+		t.Fatalf("ops/status?probe=1 status=%d probedCount=%d", probeRec.Code, probedCount)
+	}
+	var rawEnvelope struct {
+		LocalInfer map[string]any `json:"local_infer"`
+	}
+	if err := json.Unmarshal(probeRec.Body.Bytes(), &rawEnvelope); err != nil {
+		t.Fatalf("decode raw ops/status envelope: %v", err)
+	}
+	for _, omittedKey := range []string{"runtime", "pipeline", "vad_backend", "asr_backend", "diarizer_backend"} {
+		if _, exists := rawEnvelope.LocalInfer[omittedKey]; exists {
+			t.Fatalf("legacy local-infer ops/status must omit local_infer.%s, body=%s", omittedKey, probeRec.Body.String())
+		}
 	}
 
 	// POST /api/v1/jobs/retry-failed requeues both failed jobs and wakes worker.

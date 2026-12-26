@@ -449,6 +449,10 @@ fn binary_fails_fast_with_exit_code_2_on_invalid_configs() {
     // 1. Non-loopback bind with empty api_key must fail fast with exit code 2
     let out1 = Command::new(bin)
         .args(["--listen-addr", "0.0.0.0:18090"])
+        .env("HOME", dir.path())
+        .env("USERPROFILE", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("APPDATA", dir.path())
         .env_remove("LOCAL_INFER_API_KEY")
         .env_remove("LOCAL_INFER_CONFIG")
         .current_dir(dir.path())

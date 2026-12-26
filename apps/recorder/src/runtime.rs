@@ -32,8 +32,8 @@ use crate::state::RecorderState;
 use crate::uploader::{ActiveUploadProgress, Uploader, UploaderConfig};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::uploader::{
-    ConnectionCheckStatus, PollJobOutcome, ServerConnectionReport, classify_safe_error_summary,
-    probe_server_connection,
+    ConnectionCheckStatus, PollJobOutcome, ServerConnectionReport, ServerOpsOutcome,
+    ServerOpsReport, classify_safe_error_summary, fetch_server_ops_status, probe_server_connection,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -930,6 +930,57 @@ impl RecorderRuntimeHandle {
         )
     }
 
+    /// Fetches the lightweight `GET /api/v1/ops/status` snapshot (degrading cleanly to
+    /// `/api/v1/capabilities` or `LegacyServer` on older Heard servers) without returning any raw
+    /// token to callers.
+    pub fn fetch_server_ops_status(
+        &self,
+        server_url: &str,
+        auth_token_draft: Option<&str>,
+        force_probe: bool,
+    ) -> ServerOpsReport {
+        self.fetch_server_ops_status_with_lookup_timeout(
+            server_url,
+            auth_token_draft,
+            force_probe,
+            INTERNAL_CMD_TIMEOUT,
+        )
+    }
+
+    fn resolve_saved_probe_token(
+        &self,
+        normalized_url: &str,
+        lookup_timeout: Duration,
+    ) -> std::result::Result<Option<String>, String> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        let (meta, cancelled) = CommandMeta::new(lookup_timeout);
+        if self
+            .cmd_tx
+            .send(RuntimeCommand::ResolveProbeToken {
+                target_url: normalized_url.to_owned(),
+                meta,
+                reply,
+            })
+            .is_err()
+        {
+            return Err(
+                "recorder runtime is offline; could not resolve saved auth token".to_owned(),
+            );
+        }
+
+        match rx.recv_timeout(lookup_timeout) {
+            Ok(tok) => Ok(tok),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                cancelled.store(true, Ordering::Release);
+                Err("timed out resolving saved auth token from recorder runtime".to_owned())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                cancelled.store(true, Ordering::Release);
+                Err("recorder runtime stopped while resolving saved auth token".to_owned())
+            }
+        }
+    }
+
     fn test_server_connection_with_lookup_timeout(
         &self,
         server_url: &str,
@@ -955,54 +1006,52 @@ impl RecorderRuntimeHandle {
             return probe_server_connection(&normalized_url, auth_token_draft);
         }
 
-        let (reply, rx) = mpsc::sync_channel(1);
-        let (meta, cancelled) = CommandMeta::new(lookup_timeout);
-        if self
-            .cmd_tx
-            .send(RuntimeCommand::ResolveProbeToken {
-                target_url: normalized_url.clone(),
-                meta,
-                reply,
-            })
-            .is_err()
-        {
-            return ServerConnectionReport {
-                normalized_url: Some(normalized_url),
-                status: ConnectionCheckStatus::Unreachable {
-                    detail: "recorder runtime is offline; could not resolve saved auth token"
-                        .to_owned(),
-                },
-                capabilities: None,
-            };
-        }
-
-        let resolved_token = match rx.recv_timeout(lookup_timeout) {
-            Ok(tok) => tok,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                cancelled.store(true, Ordering::Release);
-                return ServerConnectionReport {
-                    normalized_url: Some(normalized_url),
-                    status: ConnectionCheckStatus::Unreachable {
-                        detail: "timed out resolving saved auth token from recorder runtime"
-                            .to_owned(),
-                    },
-                    capabilities: None,
-                };
+        match self.resolve_saved_probe_token(&normalized_url, lookup_timeout) {
+            Ok(resolved_token) => {
+                probe_server_connection(&normalized_url, resolved_token.as_deref())
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                cancelled.store(true, Ordering::Release);
-                return ServerConnectionReport {
-                    normalized_url: Some(normalized_url),
-                    status: ConnectionCheckStatus::Unreachable {
-                        detail: "recorder runtime stopped while resolving saved auth token"
-                            .to_owned(),
+            Err(detail) => ServerConnectionReport {
+                normalized_url: Some(normalized_url),
+                status: ConnectionCheckStatus::Unreachable { detail },
+                capabilities: None,
+            },
+        }
+    }
+
+    fn fetch_server_ops_status_with_lookup_timeout(
+        &self,
+        server_url: &str,
+        auth_token_draft: Option<&str>,
+        force_probe: bool,
+        lookup_timeout: Duration,
+    ) -> ServerOpsReport {
+        let normalized_url = match normalize_server_url(server_url) {
+            Ok(url) => url,
+            Err(err) => {
+                return ServerOpsReport {
+                    normalized_url: None,
+                    outcome: ServerOpsOutcome::InvalidConfig {
+                        detail: err.to_string(),
                     },
-                    capabilities: None,
                 };
             }
         };
 
-        probe_server_connection(&normalized_url, resolved_token.as_deref())
+        if auth_token_draft
+            .is_some_and(|raw| !raw.trim().is_empty() || raw.chars().any(char::is_control))
+        {
+            return fetch_server_ops_status(&normalized_url, auth_token_draft, force_probe);
+        }
+
+        match self.resolve_saved_probe_token(&normalized_url, lookup_timeout) {
+            Ok(resolved_token) => {
+                fetch_server_ops_status(&normalized_url, resolved_token.as_deref(), force_probe)
+            }
+            Err(detail) => ServerOpsReport {
+                normalized_url: Some(normalized_url),
+                outcome: ServerOpsOutcome::Unreachable { detail },
+            },
+        }
     }
 
     pub fn shutdown(&self) {

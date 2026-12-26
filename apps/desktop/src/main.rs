@@ -4,10 +4,10 @@ use heard_desktop::i18n::{DesktopPrefs, LanguagePreference, Locale};
 use heard_desktop::model::{
     AppRuleMembership, ConnectionTestState, ConnectionTestTone, DEFAULT_END_GRACE_PLACEHOLDER,
     DEFAULT_PREROLL_PLACEHOLDER, DEFAULT_WHITELIST_HOLD_PLACEHOLDER, EchoTipEvent,
-    EchoTipNotifierState,
-    OnboardingChecklistState, OutboxFlushTone, OutboxFlushTransition, OutboxFlushUiState,
-    ProbeContext, QuickStartDraft, SaveDoneOutcome, SaveRequest, SettingsDraft, SettingsFormState,
-    StatusTone, SummaryReadyNotifierState,
+    EchoTipNotifierState, LocalInferCardPresentation, LocalInferPanelState, LocalInferPillTone,
+    LocalInferSlotCell, LocalInferStageState, OnboardingChecklistState, OutboxFlushTone,
+    OutboxFlushTransition, OutboxFlushUiState, ProbeContext, QuickStartDraft, SaveDoneOutcome,
+    SaveRequest, SettingsDraft, SettingsFormState, StatusTone, SummaryReadyNotifierState,
     TokenEditAction, TrayPresentation, active_audio_app_rule_membership, app_rule_membership,
     auto_detect_card_presentation, blocked_meeting_app_names, count_matching_installed_apps,
     draft_uses_discovered_loopback_token, effective_server_url_for_ui, exclusion_added_feedback,
@@ -37,15 +37,17 @@ use heard_recorder::runtime::{
     RuntimeStartupArgs, RuntimeStatusSnapshot, SessionMetadataUpdateTarget,
     install_termination_handler,
 };
-use heard_recorder::uploader::{ServerConnectionReport, probe_server_connection};
+use heard_recorder::uploader::{
+    ServerConnectionReport, ServerOpsReport, fetch_server_ops_status, probe_server_connection,
+};
 use nsh_base::{button, switch, theme};
-use nsh_core::color::rgb;
+use nsh_core::color::{rgb, rgba};
 use nsh_core::desktop::{WindowAttributes, WindowFrame, WindowMode, WindowPlacement, WindowState};
 use nsh_core::element::desktop::{
     Window, WindowRef, current_window, on_quit_request, on_reopen, quit as nsh_quit, set_tray,
     window as app_window,
 };
-use nsh_core::element::{Input, on_host_event, show_notification};
+use nsh_core::element::{AdaptiveColor, Input, on_host_event, show_notification};
 use nsh_core::geometry::{Bounds, Point, Points, Size, px, size};
 use nsh_core::notifications::Notification;
 use nsh_core::prelude::*;
@@ -79,6 +81,7 @@ struct AppGlobals {
     runtime: RecorderRuntimeHandle,
     host: HostChannel,
     open_settings_on_launch: bool,
+    settings_open: AtomicBool,
     shutting_down: AtomicBool,
     #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
     telemetry: Arc<HarnessTelemetry>,
@@ -94,6 +97,7 @@ fn trigger_clean_quit(g: &Arc<AppGlobals>) {
     if g.shutting_down.swap(true, Ordering::AcqRel) {
         return;
     }
+    g.settings_open.store(false, Ordering::Release);
     let runtime = g.runtime.clone();
     let host = g.host.clone();
     let _ = thread::Builder::new()
@@ -623,6 +627,1117 @@ fn emit_connection_test_done(host: &HostChannel, seq: u64, report: &ServerConnec
     }
 }
 
+fn emit_local_infer_ops_done(host: &HostChannel, seq: u64, report: &ServerOpsReport) {
+    let payload = serde_json::json!({
+        "seq": seq,
+        "report": report,
+    });
+    if let Ok(json_val) = serde_json::from_value::<JsonValue>(payload) {
+        let _ = host.send("local_infer_ops_done", json_val);
+    }
+}
+
+fn li_pill_fg(tone: LocalInferPillTone) -> AdaptiveColor {
+    match tone {
+        LocalInferPillTone::Ok => AdaptiveColor::rgb(0x15803d, 0x4ade80),
+        LocalInferPillTone::Warn => AdaptiveColor::rgb(0xb45309, 0xfbbf24),
+        LocalInferPillTone::Error => AdaptiveColor::rgb(0xb91c1c, 0xf87171),
+        LocalInferPillTone::Sleep => AdaptiveColor::rgb(0x475569, 0x94a3b8),
+        LocalInferPillTone::Neutral => theme().muted_foreground,
+    }
+}
+
+fn li_pill_dot(tone: LocalInferPillTone) -> AdaptiveColor {
+    match tone {
+        LocalInferPillTone::Ok => AdaptiveColor::rgb(0x22c55e, 0x22c55e),
+        LocalInferPillTone::Warn => AdaptiveColor::rgb(0xf59e0b, 0xf59e0b),
+        LocalInferPillTone::Error => AdaptiveColor::rgb(0xef4444, 0xef4444),
+        LocalInferPillTone::Sleep => AdaptiveColor::rgb(0x94a3b8, 0x64748b),
+        LocalInferPillTone::Neutral => theme().muted_foreground,
+    }
+}
+
+fn li_pill_bg(tone: LocalInferPillTone) -> AdaptiveColor {
+    match tone {
+        LocalInferPillTone::Ok => AdaptiveColor::new(rgb(0xf0fdf4), rgba(0x22c55e22)),
+        LocalInferPillTone::Warn => AdaptiveColor::new(rgb(0xfffbeb), rgba(0xf59e0b24)),
+        LocalInferPillTone::Error => AdaptiveColor::new(rgb(0xfef2f2), rgba(0xef444424)),
+        LocalInferPillTone::Sleep => AdaptiveColor::new(rgb(0xf8fafc), rgba(0x94a3b81f)),
+        LocalInferPillTone::Neutral => AdaptiveColor::rgb(0xf8f9fb, 0x262932),
+    }
+}
+
+fn li_pill_border(tone: LocalInferPillTone) -> AdaptiveColor {
+    match tone {
+        LocalInferPillTone::Ok => AdaptiveColor::new(rgb(0xbbf7d0), rgba(0x4ade8052)),
+        LocalInferPillTone::Warn => AdaptiveColor::new(rgb(0xfde68a), rgba(0xfbbf2452)),
+        LocalInferPillTone::Error => AdaptiveColor::new(rgb(0xfecaca), rgba(0xf8717152)),
+        LocalInferPillTone::Sleep => AdaptiveColor::new(rgb(0xcbd5e1), rgba(0x94a3b847)),
+        LocalInferPillTone::Neutral => theme().border,
+    }
+}
+
+fn li_subtle_surface() -> AdaptiveColor {
+    AdaptiveColor::rgb(0xf8f9fb, 0x262932)
+}
+
+fn li_mono_kv_row(
+    label: impl Fn() -> &'static str + 'static,
+    value: impl Fn() -> String + 'static,
+    mono: bool,
+) -> nsh_core::element::View {
+    let val_el = if mono {
+        text(value)
+            .flex_1()
+            .flex_shrink(1.0)
+            .text_right()
+            .truncate()
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .app_class("font-mono")
+            .tabular_nums()
+            .text_color(move || theme().foreground)
+    } else {
+        text(value)
+            .flex_1()
+            .flex_shrink(1.0)
+            .text_right()
+            .truncate()
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .tabular_nums()
+            .text_color(move || theme().foreground)
+    };
+    view()
+        .flex_1()
+        .flex_row()
+        .justify_between()
+        .items_center()
+        .overflow_hidden()
+        .py(px(2.0))
+        .gap(px(8.0))
+        .child(
+            text(label)
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .text_color(move || theme().muted_foreground),
+        )
+        .child(val_el)
+}
+
+fn render_local_infer_stage_cell(
+    pres_sig: Memo<LocalInferCardPresentation>,
+    idx: usize,
+) -> nsh_core::element::View {
+    let stage_state = move || {
+        pres_sig
+            .get()
+            .stages
+            .get(idx)
+            .map(|s| s.state)
+            .unwrap_or(LocalInferStageState::Disabled)
+    };
+    view()
+        .flex_1()
+        .overflow_hidden()
+        .p(px(7.0))
+        .gap(px(2.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || match stage_state() {
+            LocalInferStageState::Loaded => {
+                AdaptiveColor::new(rgb(0xbbf7d0), rgba(0x4ade8052))
+            }
+            LocalInferStageState::Sleeping => AdaptiveColor::rgb(0xcfd5e0, 0x434a5b),
+            LocalInferStageState::Offline => {
+                AdaptiveColor::new(rgb(0xfecaca), rgba(0xf8717152))
+            }
+            LocalInferStageState::Disabled => theme().border,
+        })
+        .bg(move || match stage_state() {
+            LocalInferStageState::Loaded => {
+                AdaptiveColor::new(rgb(0xf0fdf4), rgba(0x22c55e22))
+            }
+            LocalInferStageState::Sleeping | LocalInferStageState::Disabled => li_subtle_surface(),
+            LocalInferStageState::Offline => {
+                AdaptiveColor::new(rgb(0xfef2f2), rgba(0xef444424))
+            }
+        })
+        .child(
+            view()
+                .flex_row()
+                .justify_between()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    text(move || {
+                        pres_sig
+                            .get()
+                            .stages
+                            .get(idx)
+                            .map(|s| s.head_title)
+                            .unwrap_or("")
+                    })
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || match stage_state() {
+                        LocalInferStageState::Loaded => AdaptiveColor::rgb(0x15803d, 0x4ade80),
+                        LocalInferStageState::Offline => AdaptiveColor::rgb(0xb91c1c, 0xf87171),
+                        LocalInferStageState::Sleeping | LocalInferStageState::Disabled => {
+                            theme().muted_foreground
+                        }
+                    }),
+                )
+                .child(
+                    text(move || {
+                        pres_sig
+                            .get()
+                            .stages
+                            .get(idx)
+                            .map(|s| s.head_badge.clone())
+                            .unwrap_or_default()
+                    })
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .tabular_nums()
+                    .text_color(move || match stage_state() {
+                        LocalInferStageState::Loaded => AdaptiveColor::rgb(0x15803d, 0x4ade80),
+                        LocalInferStageState::Offline => AdaptiveColor::rgb(0xb91c1c, 0xf87171),
+                        LocalInferStageState::Sleeping | LocalInferStageState::Disabled => {
+                            theme().muted_foreground
+                        }
+                    }),
+                ),
+        )
+        .child(
+            text(move || {
+                pres_sig
+                    .get()
+                    .stages
+                    .get(idx)
+                    .map(|s| s.model_label.clone())
+                    .unwrap_or_default()
+            })
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .app_class("font-mono")
+            .truncate()
+            .text_color(move || theme().foreground),
+        )
+        .child(when(
+            move || {
+                pres_sig
+                    .get()
+                    .stages
+                    .get(idx)
+                    .and_then(|s| s.sub_label.as_ref())
+                    .is_some()
+            },
+            move || {
+                text(move || {
+                    pres_sig
+                        .get()
+                        .stages
+                        .get(idx)
+                        .and_then(|s| s.sub_label.clone())
+                        .unwrap_or_default()
+                })
+                .text_size(px(10.0))
+                .tabular_nums()
+                .truncate()
+                .text_color(move || theme().muted_foreground)
+            },
+        ))
+}
+
+fn render_local_infer_card(
+    pres_sig: Memo<LocalInferCardPresentation>,
+    locale_sig: Signal<Locale>,
+    on_refresh: impl Fn() + 'static,
+    on_toggle_expand: impl Fn() + Clone + 'static,
+) -> nsh_core::element::View {
+    view()
+        .p(px(12.0))
+        .gap(px(8.0))
+        .bg(move || theme().card)
+        .border_1()
+        .border_color(move || {
+            if pres_sig.get().is_error_card {
+                AdaptiveColor::new(rgb(0xfecaca), rgba(0xf8717152))
+            } else {
+                theme().border
+            }
+        })
+        .rounded(px(10.0))
+        // Top header row: Title + Status capsule + Hardware badge + Source/Cloud badge | Slots + Refresh + Expand
+        .child(
+            view()
+                .flex_row()
+                .justify_between()
+                .items_center()
+                .flex_wrap()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(
+                            text(move || locale_sig.get().t().section_local_infer)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || theme().foreground),
+                        )
+                        // Status capsule
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .border_1()
+                                .border_color(move || li_pill_border(pres_sig.get().pill_tone))
+                                .bg(move || li_pill_bg(pres_sig.get().pill_tone))
+                                .child(when(
+                                    move || pres_sig.get().pill_has_dot,
+                                    move || {
+                                        view()
+                                            .w(px(7.0))
+                                            .h(px(7.0))
+                                            .rounded(px(999.0))
+                                            .bg(move || li_pill_dot(pres_sig.get().pill_tone))
+                                    },
+                                ))
+                                .child(
+                                    text(move || pres_sig.get().status_pill_text)
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || li_pill_fg(pres_sig.get().pill_tone)),
+                                ),
+                        )
+                        // Hardware device badge (Metal / CUDA / CPU)
+                        .child(when(
+                            move || pres_sig.get().device_badge.is_some(),
+                            move || {
+                                text(move || {
+                                    pres_sig.get().device_badge.unwrap_or_default()
+                                })
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .border_1()
+                                .border_color(move || {
+                                    AdaptiveColor::new(rgb(0xbfdbfe), rgba(0x60a5fa59))
+                                })
+                                .bg(move || {
+                                    AdaptiveColor::new(rgb(0xeff6ff), rgba(0x3b82f629))
+                                })
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || AdaptiveColor::rgb(0x2563eb, 0x60a5fa))
+                            },
+                        ))
+                        // Source badge (Configured / Auto-discovered)
+                        .child(when(
+                            move || pres_sig.get().source_badge.is_some(),
+                            move || {
+                                text(move || pres_sig.get().source_badge.unwrap_or(""))
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .bg(li_subtle_surface)
+                                    .text_size(px(11.0))
+                                    .text_color(move || theme().muted_foreground)
+                            },
+                        ))
+                        // Pure-cloud current ASR badge
+                        .child(when(
+                            move || pres_sig.get().cloud_asr_badge.is_some(),
+                            move || {
+                                text(move || {
+                                    pres_sig.get().cloud_asr_badge.unwrap_or_default()
+                                })
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .bg(li_subtle_surface)
+                                .text_size(px(11.0))
+                                .text_color(move || theme().muted_foreground)
+                            },
+                        )),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        // Offline short probe time
+                        .child(when(
+                            move || {
+                                pres_sig.get().is_error_card
+                                    && pres_sig.get().checked_short.is_some()
+                            },
+                            move || {
+                                text(move || pres_sig.get().checked_short.unwrap_or_default())
+                                    .text_size(px(11.0))
+                                    .tabular_nums()
+                                    .text_color(move || theme().muted_foreground)
+                            },
+                        ))
+                        // Concurrency slot bar
+                        .child(when(
+                            move || pres_sig.get().slot_summary.is_some(),
+                            move || {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .bg(li_subtle_surface)
+                                    .child(
+                                        text(move || locale_sig.get().t().local_infer_slots_label)
+                                            .text_size(px(11.0))
+                                            .text_color(move || theme().muted_foreground),
+                                    )
+                                    .child(each(
+                                        move || {
+                                            pres_sig
+                                                .get()
+                                                .slot_cells
+                                                .into_iter()
+                                                .enumerate()
+                                                .collect::<Vec<(usize, LocalInferSlotCell)>>()
+                                        },
+                                        |(i, _)| *i,
+                                        move |cell_sig, _| {
+                                            view()
+                                                .w(px(9.0))
+                                                .h(px(9.0))
+                                                .rounded(px(2.0))
+                                                .border_1()
+                                                .border_color(move || match cell_sig.get().1 {
+                                                    LocalInferSlotCell::Active => {
+                                                        AdaptiveColor::rgb(0x15803d, 0x4ade80)
+                                                    }
+                                                    LocalInferSlotCell::Queued => {
+                                                        AdaptiveColor::rgb(0xb45309, 0xfbbf24)
+                                                    }
+                                                    LocalInferSlotCell::Empty => {
+                                                        AdaptiveColor::rgb(0xcfd5e0, 0x434a5b)
+                                                    }
+                                                })
+                                                .bg(move || match cell_sig.get().1 {
+                                                    LocalInferSlotCell::Active => {
+                                                        AdaptiveColor::rgb(0x22c55e, 0x22c55e)
+                                                    }
+                                                    LocalInferSlotCell::Queued => {
+                                                        AdaptiveColor::rgb(0xf59e0b, 0xf59e0b)
+                                                    }
+                                                    LocalInferSlotCell::Empty => {
+                                                        AdaptiveColor::TRANSPARENT
+                                                    }
+                                                })
+                                        },
+                                    ))
+                                    .child(
+                                        text(move || {
+                                            pres_sig.get().slot_summary.unwrap_or_default()
+                                        })
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .tabular_nums()
+                                        .text_color(move || {
+                                            if pres_sig.get().slot_saturated {
+                                                AdaptiveColor::rgb(0xb45309, 0xfbbf24)
+                                            } else {
+                                                theme().foreground
+                                            }
+                                        }),
+                                    )
+                            },
+                        ))
+                        // Refresh / Retry Probe / Re-probe button
+                        .child(
+                            button()
+                                .disabled(move || !pres_sig.get().refresh_enabled)
+                                .on_press(on_refresh)
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(move || theme().border)
+                                .bg(move || theme().background)
+                                .child(
+                                    text(move || pres_sig.get().refresh_button_label)
+                                        .text_size(px(11.5))
+                                        .text_color(move || {
+                                            if pres_sig.get().refresh_enabled {
+                                                theme().foreground
+                                            } else {
+                                                theme().muted_foreground
+                                            }
+                                        }),
+                                ),
+                        )
+                        // Expand / Collapse all parameters button
+                        .child(when(
+                            move || pres_sig.get().can_expand,
+                            move || {
+                                button()
+                                    .on_press(on_toggle_expand.clone())
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(move || theme().border)
+                                    .bg(move || theme().background)
+                                    .child(
+                                        text(move || pres_sig.get().toggle_expand_label)
+                                            .text_size(px(11.5))
+                                            .text_color(move || theme().foreground),
+                                    )
+                            },
+                        )),
+                ),
+        )
+        // Offline probe error box (when node is active & offline)
+        .child(when(
+            move || pres_sig.get().offline_error_detail.is_some(),
+            move || {
+                view()
+                    .p(px(8.0))
+                    .gap(px(3.0))
+                    .rounded(px(6.0))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(move || AdaptiveColor::new(rgb(0xfecaca), rgba(0xf8717152)))
+                    .bg(move || AdaptiveColor::new(rgb(0xfef2f2), rgba(0xef444424)))
+                    .child(
+                        text(move || {
+                            pres_sig
+                                .get()
+                                .offline_error_title
+                                .unwrap_or_default()
+                        })
+                        .whitespace_normal()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || AdaptiveColor::rgb(0xb91c1c, 0xf87171)),
+                    )
+                    .child(
+                        text(move || {
+                            pres_sig
+                                .get()
+                                .offline_error_detail
+                                .unwrap_or_default()
+                        })
+                        .whitespace_normal()
+                        .text_size(px(11.0))
+                        .app_class("font-mono")
+                        .text_color(move || AdaptiveColor::rgb(0xb91c1c, 0xf87171)),
+                    )
+            },
+        ))
+        // 4-stage pipeline ribbon (VAD -> ASR -> Diarize -> Voiceprint)
+        .child(when(
+            move || pres_sig.get().stages.len() == 4,
+            move || {
+                view()
+                    .flex_row()
+                    .gap(px(6.0))
+                    .child(render_local_infer_stage_cell(pres_sig, 0))
+                    .child(render_local_infer_stage_cell(pres_sig, 1))
+                    .child(render_local_infer_stage_cell(pres_sig, 2))
+                    .child(render_local_infer_stage_cell(pres_sig, 3))
+            },
+        ))
+        // Offline safe-queue reassurance line
+        .child(when(
+            move || pres_sig.get().offline_reassurance.is_some(),
+            move || {
+                text(move || pres_sig.get().offline_reassurance.unwrap_or(""))
+                    .text_size(px(11.0))
+                    .text_color(move || theme().muted_foreground)
+            },
+        ))
+        // Info box (pure-cloud mode / unconfigured server / checking / legacy)
+        .child(when(
+            move || pres_sig.get().info_title.is_some(),
+            move || {
+                view()
+                    .p(px(8.0))
+                    .gap(px(3.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(move || theme().border)
+                    .bg(li_subtle_surface)
+                    .child(
+                        text(move || pres_sig.get().info_title.unwrap_or_default())
+                            .text_size(px(11.5))
+                            .text_color(move || theme().foreground),
+                    )
+                    .child(when(
+                        move || pres_sig.get().info_hint.is_some(),
+                        move || {
+                            text(move || pres_sig.get().info_hint.unwrap_or_default())
+                                .text_size(px(11.0))
+                                .text_color(move || theme().muted_foreground)
+                        },
+                    ))
+            },
+        ))
+        // Expandable full parameter drawer (Runtime + Models + 11-item Pipeline)
+        .child(when(
+            move || pres_sig.get().drawer.is_some(),
+            move || {
+                view()
+                    .pt(px(8.0))
+                    .gap(px(8.0))
+                    .border_t_1()
+                    .border_color(move || theme().border)
+                    // Group 1: Runtime Governance (5 rows x 2 cols = 10 items)
+                    .child(
+                        view()
+                            .p(px(10.0))
+                            .gap(px(4.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .bg(li_subtle_surface)
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .justify_between()
+                                    .items_center()
+                                    .pb(px(2.0))
+                                    .child(section_title(move || {
+                                        locale_sig.get().t().local_infer_group_runtime
+                                    }))
+                                    .child(when(
+                                        move || pres_sig.get().checked_short.is_some(),
+                                        move || {
+                                            text(move || {
+                                                pres_sig.get().checked_short.unwrap_or_default()
+                                            })
+                                            .text_size(px(11.0))
+                                            .tabular_nums()
+                                            .text_color(move || theme().muted_foreground)
+                                        },
+                                    )),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .gap(px(16.0))
+                                    .child(li_mono_kv_row(
+                                        move || locale_sig.get().t().li_kv_url,
+                                        move || {
+                                            pres_sig
+                                                .get()
+                                                .drawer
+                                                .map(|d| d.runtime.url)
+                                                .unwrap_or_default()
+                                        },
+                                        true,
+                                    ))
+                                    .child(li_mono_kv_row(
+                                        move || locale_sig.get().t().li_kv_backend_device,
+                                        move || {
+                                            pres_sig
+                                                .get()
+                                                .drawer
+                                                .map(|d| d.runtime.backend_to_device)
+                                                .unwrap_or_default()
+                                        },
+                                        true,
+                                    )),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .gap(px(16.0))
+                                    .child(li_mono_kv_row(
+                                        move || locale_sig.get().t().li_kv_load_policy,
+                                        move || {
+                                            pres_sig
+                                                .get()
+                                                .drawer
+                                                .map(|d| d.runtime.load_policy)
+                                                .unwrap_or_default()
+                                        },
+                                        false,
+                                    ))
+                                    .child(li_mono_kv_row(
+                                        move || locale_sig.get().t().li_kv_idle_unload,
+                                        move || {
+                                            pres_sig
+                                                .get()
+                                                .drawer
+                                                .map(|d| d.runtime.idle_unload)
+                                                .unwrap_or_default()
+                                        },
+                                        false,
+                                    )),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .gap(px(16.0))
+                                    .child(li_mono_kv_row(
+                                        move || locale_sig.get().t().li_kv_threads,
+                                        move || {
+                                            pres_sig
+                                                .get()
+                                                .drawer
+                                                .map(|d| d.runtime.threads)
+                                                .unwrap_or_default()
+                                        },
+                                        false,
+                                    ))
+                                    .child(li_mono_kv_row(
+                                        move || locale_sig.get().t().li_kv_concurrency,
+                                        move || {
+                                            pres_sig
+                                                .get()
+                                                .drawer
+                                                .map(|d| d.runtime.concurrency)
+                                                .unwrap_or_default()
+                                        },
+                                        false,
+                                    )),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .gap(px(16.0))
+                                    .child(li_mono_kv_row(
+                                        move || locale_sig.get().t().li_kv_max_upload,
+                                        move || {
+                                            pres_sig
+                                                .get()
+                                                .drawer
+                                                .map(|d| d.runtime.max_upload)
+                                                .unwrap_or_default()
+                                        },
+                                        true,
+                                    ))
+                                    .child(li_mono_kv_row(
+                                        move || locale_sig.get().t().li_kv_upload_timeout,
+                                        move || {
+                                            pres_sig
+                                                .get()
+                                                .drawer
+                                                .map(|d| d.runtime.upload_timeout)
+                                                .unwrap_or_default()
+                                        },
+                                        true,
+                                    )),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .gap(px(16.0))
+                                    .child(li_mono_kv_row(
+                                        move || locale_sig.get().t().li_kv_auto_download,
+                                        move || {
+                                            pres_sig
+                                                .get()
+                                                .drawer
+                                                .map(|d| d.runtime.auto_download)
+                                                .unwrap_or_default()
+                                        },
+                                        false,
+                                    ))
+                                    .child(li_mono_kv_row(
+                                        move || locale_sig.get().t().li_kv_last_checked,
+                                        move || {
+                                            pres_sig
+                                                .get()
+                                                .drawer
+                                                .map(|d| d.runtime.last_checked)
+                                                .unwrap_or_default()
+                                        },
+                                        true,
+                                    )),
+                            ),
+                    )
+                    // Group 2: Four-Stage Models (2 rows x 2 cols = 4 items)
+                    .child(
+                        view()
+                            .p(px(10.0))
+                            .gap(px(4.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .bg(li_subtle_surface)
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .justify_between()
+                                    .items_center()
+                                    .pb(px(2.0))
+                                    .child(section_title(move || {
+                                        locale_sig.get().t().local_infer_group_models
+                                    }))
+                                    .child(when(
+                                        move || {
+                                            pres_sig
+                                                .get()
+                                                .drawer
+                                                .and_then(|d| d.models.vp_dim_badge)
+                                                .is_some()
+                                        },
+                                        move || {
+                                            text(move || {
+                                                pres_sig
+                                                    .get()
+                                                    .drawer
+                                                    .and_then(|d| d.models.vp_dim_badge)
+                                                    .unwrap_or_default()
+                                            })
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(999.0))
+                                            .border_1()
+                                            .border_color(move || {
+                                                AdaptiveColor::new(
+                                                    rgb(0xddd6fe),
+                                                    rgba(0xa78bfa57),
+                                                )
+                                            })
+                                            .bg(move || {
+                                                AdaptiveColor::new(
+                                                    rgb(0xf5f3ff),
+                                                    rgba(0x8b5cf629),
+                                                )
+                                            })
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .tabular_nums()
+                                            .text_color(move || {
+                                                AdaptiveColor::rgb(0x6d28d9, 0xc4b5fd)
+                                            })
+                                        },
+                                    )),
+                            )
+                            .child(li_mono_kv_row(
+                                move || locale_sig.get().t().li_kv_model_vad,
+                                move || {
+                                    pres_sig
+                                        .get()
+                                        .drawer
+                                        .map(|d| d.models.vad)
+                                        .unwrap_or_default()
+                                },
+                                true,
+                            ))
+                            .child(li_mono_kv_row(
+                                move || locale_sig.get().t().li_kv_model_asr,
+                                move || {
+                                    pres_sig
+                                        .get()
+                                        .drawer
+                                        .map(|d| d.models.asr)
+                                        .unwrap_or_default()
+                                },
+                                true,
+                            ))
+                            .child(li_mono_kv_row(
+                                move || locale_sig.get().t().li_kv_model_diar,
+                                move || {
+                                    pres_sig
+                                        .get()
+                                        .drawer
+                                        .map(|d| d.models.diarizer)
+                                        .unwrap_or_default()
+                                },
+                                true,
+                            ))
+                            .child(li_mono_kv_row(
+                                move || locale_sig.get().t().li_kv_model_vp,
+                                move || {
+                                    pres_sig
+                                        .get()
+                                        .drawer
+                                        .map(|d| d.models.voiceprint)
+                                        .unwrap_or_default()
+                                },
+                                true,
+                            )),
+                    )
+                    // Group 3: Pipeline Parameters (11 Read-Only Items in 3 Sub-Cards)
+                    .child(
+                        view()
+                            .p(px(10.0))
+                            .gap(px(6.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(move || theme().border)
+                            .bg(li_subtle_surface)
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(section_title(move || {
+                                        locale_sig.get().t().local_infer_group_pipeline
+                                    }))
+                                    .child(hint_text(move || {
+                                        locale_sig.get().t().local_infer_pipeline_readonly_hint
+                                    })),
+                            )
+                            .child(when(
+                                move || {
+                                    pres_sig
+                                        .get()
+                                        .drawer
+                                        .and_then(|d| d.pipeline)
+                                        .is_none()
+                                },
+                                move || {
+                                    hint_text(move || {
+                                        locale_sig.get().t().local_infer_pipeline_missing_hint
+                                    })
+                                },
+                            ))
+                            .child(when(
+                                move || {
+                                    pres_sig
+                                        .get()
+                                        .drawer
+                                        .and_then(|d| d.pipeline)
+                                        .is_some()
+                                },
+                                move || {
+                                    view()
+                                        .flex_row()
+                                        .gap(px(8.0))
+                                        // Sub-card 1: VAD (4 items)
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .p(px(8.0))
+                                                .gap(px(2.0))
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(move || theme().border)
+                                                .bg(move || theme().card)
+                                                .child(
+                                                    text(move || {
+                                                        locale_sig.get().t().li_pipe_group_vad
+                                                    })
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .pb(px(2.0))
+                                                    .text_color(move || theme().foreground),
+                                                )
+                                                .child(li_mono_kv_row(
+                                                    move || {
+                                                        locale_sig.get().t().li_p_vad_threshold
+                                                    },
+                                                    move || {
+                                                        pres_sig
+                                                            .get()
+                                                            .drawer
+                                                            .and_then(|d| d.pipeline)
+                                                            .map(|p| p.vad_threshold)
+                                                            .unwrap_or_default()
+                                                    },
+                                                    true,
+                                                ))
+                                                .child(li_mono_kv_row(
+                                                    move || {
+                                                        locale_sig.get().t().li_p_vad_min_speech
+                                                    },
+                                                    move || {
+                                                        pres_sig
+                                                            .get()
+                                                            .drawer
+                                                            .and_then(|d| d.pipeline)
+                                                            .map(|p| p.vad_min_speech_ms)
+                                                            .unwrap_or_default()
+                                                    },
+                                                    true,
+                                                ))
+                                                .child(li_mono_kv_row(
+                                                    move || {
+                                                        locale_sig.get().t().li_p_vad_min_silence
+                                                    },
+                                                    move || {
+                                                        pres_sig
+                                                            .get()
+                                                            .drawer
+                                                            .and_then(|d| d.pipeline)
+                                                            .map(|p| p.vad_min_silence_ms)
+                                                            .unwrap_or_default()
+                                                    },
+                                                    true,
+                                                ))
+                                                .child(li_mono_kv_row(
+                                                    move || {
+                                                        locale_sig.get().t().li_p_vad_speech_pad
+                                                    },
+                                                    move || {
+                                                        pres_sig
+                                                            .get()
+                                                            .drawer
+                                                            .and_then(|d| d.pipeline)
+                                                            .map(|p| p.vad_speech_pad_ms)
+                                                            .unwrap_or_default()
+                                                    },
+                                                    true,
+                                                )),
+                                        )
+                                        // Sub-card 2: ASR Chunking (3 items)
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .p(px(8.0))
+                                                .gap(px(2.0))
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(move || theme().border)
+                                                .bg(move || theme().card)
+                                                .child(
+                                                    text(move || {
+                                                        locale_sig.get().t().li_pipe_group_asr
+                                                    })
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .pb(px(2.0))
+                                                    .text_color(move || theme().foreground),
+                                                )
+                                                .child(li_mono_kv_row(
+                                                    move || locale_sig.get().t().li_p_max_chunk,
+                                                    move || {
+                                                        pres_sig
+                                                            .get()
+                                                            .drawer
+                                                            .and_then(|d| d.pipeline)
+                                                            .map(|p| p.max_chunk_sec)
+                                                            .unwrap_or_default()
+                                                    },
+                                                    true,
+                                                ))
+                                                .child(li_mono_kv_row(
+                                                    move || locale_sig.get().t().li_p_merge_gap,
+                                                    move || {
+                                                        pres_sig
+                                                            .get()
+                                                            .drawer
+                                                            .and_then(|d| d.pipeline)
+                                                            .map(|p| p.merge_gap_sec)
+                                                            .unwrap_or_default()
+                                                    },
+                                                    true,
+                                                ))
+                                                .child(li_mono_kv_row(
+                                                    move || locale_sig.get().t().li_p_overlap,
+                                                    move || {
+                                                        pres_sig
+                                                            .get()
+                                                            .drawer
+                                                            .and_then(|d| d.pipeline)
+                                                            .map(|p| p.overlap_sec)
+                                                            .unwrap_or_default()
+                                                    },
+                                                    true,
+                                                )),
+                                        )
+                                        // Sub-card 3: Speaker Turn & Merge (4 items)
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .p(px(8.0))
+                                                .gap(px(2.0))
+                                                .rounded(px(6.0))
+                                                .border_1()
+                                                .border_color(move || theme().border)
+                                                .bg(move || theme().card)
+                                                .child(
+                                                    text(move || {
+                                                        locale_sig.get().t().li_pipe_group_turn
+                                                    })
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .pb(px(2.0))
+                                                    .text_color(move || theme().foreground),
+                                                )
+                                                .child(li_mono_kv_row(
+                                                    move || {
+                                                        locale_sig.get().t().li_p_turn_min_overlap
+                                                    },
+                                                    move || {
+                                                        pres_sig
+                                                            .get()
+                                                            .drawer
+                                                            .and_then(|d| d.pipeline)
+                                                            .map(|p| p.turn_min_overlap_sec)
+                                                            .unwrap_or_default()
+                                                    },
+                                                    true,
+                                                ))
+                                                .child(li_mono_kv_row(
+                                                    move || {
+                                                        locale_sig.get().t().li_p_turn_min_slice
+                                                    },
+                                                    move || {
+                                                        pres_sig
+                                                            .get()
+                                                            .drawer
+                                                            .and_then(|d| d.pipeline)
+                                                            .map(|p| p.turn_min_slice_sec)
+                                                            .unwrap_or_default()
+                                                    },
+                                                    true,
+                                                ))
+                                                .child(li_mono_kv_row(
+                                                    move || locale_sig.get().t().li_p_merge_pause,
+                                                    move || {
+                                                        pres_sig
+                                                            .get()
+                                                            .drawer
+                                                            .and_then(|d| d.pipeline)
+                                                            .map(|p| p.merge_pause_sec)
+                                                            .unwrap_or_default()
+                                                    },
+                                                    true,
+                                                ))
+                                                .child(li_mono_kv_row(
+                                                    move || locale_sig.get().t().li_p_max_merged,
+                                                    move || {
+                                                        pres_sig
+                                                            .get()
+                                                            .drawer
+                                                            .and_then(|d| d.pipeline)
+                                                            .map(|p| p.max_merged_sec)
+                                                            .unwrap_or_default()
+                                                    },
+                                                    true,
+                                                )),
+                                        )
+                                },
+                            )),
+                    )
+            },
+        ))
+}
+
 fn emit_installed_apps_loaded(host: &HostChannel, apps: &[InstalledApp]) {
     if let Ok(payload) = serde_json::to_value(apps)
         && let Ok(json_val) = serde_json::from_value::<JsonValue>(payload)
@@ -1137,6 +2252,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
 
     let form_sig = signal(initial_form);
     let conn_test_sig = signal(ConnectionTestState::default());
+    let local_infer_sig = signal(LocalInferPanelState::default());
     let flush_ui_sig = signal(OutboxFlushUiState::default());
     let quick_dialog_draft_sig = signal(QuickStartDraft::default());
     let quick_note_draft_sig = signal(QuickStartDraft::default());
@@ -1219,6 +2335,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         conn_test_sig.update(|st| {
             st.invalidate();
         });
+        local_infer_sig.update(|st| {
+            st.invalidate();
+        });
         if feedback_source.get_untracked() == FeedbackSource::ConnTest {
             set_feedback(false, false, None);
         }
@@ -1230,14 +2349,67 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         conn_test_sig.update(|st| {
             invalidated = st.reconcile_context(&ctx);
         });
+        local_infer_sig.update(|st| {
+            st.reconcile_context(&ctx);
+        });
         if invalidated && feedback_source.get_untracked() == FeedbackSource::ConnTest {
             set_feedback(false, false, None);
         }
     };
 
-    effect(move || {
-        settings_visible.set(window_mode.get() == ActiveWindowMode::Settings);
-    });
+    let trigger_local_infer_refresh = {
+        let g_li = Arc::clone(&g);
+        move |manual: bool| {
+            let form = form_sig.get_untracked();
+            let status = status_sig.get_untracked();
+            if !manual && !local_infer_sig.with_untracked(|s| s.should_auto_poll(&form, &status)) {
+                return;
+            }
+            let Some(raw_url) = effective_server_url_for_ui(&form.draft, &status) else {
+                return;
+            };
+            let probe_ctx = ProbeContext::from_state(&form, &status);
+            let mut started_seq = None;
+            local_infer_sig.update(|st| {
+                started_seq = st.begin_refresh(probe_ctx, manual);
+            });
+            let Some(seq) = started_seq else {
+                return;
+            };
+            let token_action = form.draft.token_action();
+            let runtime = g_li.runtime.clone();
+            let host = g_li.host.clone();
+            let data_dir = g_li.data_dir.clone();
+            let _ = thread::spawn(move || {
+                let report = match token_action {
+                    TokenEditAction::KeepExisting => {
+                        runtime.fetch_server_ops_status(&raw_url, None, manual)
+                    }
+                    TokenEditAction::SetNew(tok) => {
+                        runtime.fetch_server_ops_status(&raw_url, Some(&tok), manual)
+                    }
+                    TokenEditAction::ClearExplicitly => {
+                        let discovered = resolve_clear_explicitly_probe_token(&raw_url, &data_dir);
+                        fetch_server_ops_status(&raw_url, discovered.as_deref(), manual)
+                    }
+                };
+                emit_local_infer_ops_done(&host, seq, &report);
+            });
+        }
+    };
+
+    if open_on_launch {
+        trigger_local_infer_refresh(false);
+    }
+
+    {
+        let g_vis = Arc::clone(&g);
+        effect(move || {
+            let is_settings = window_mode.get() == ActiveWindowMode::Settings;
+            settings_visible.set(is_settings);
+            g_vis.settings_open.store(is_settings, Ordering::Release);
+        });
+    }
 
     let trigger_installed_apps_scan = {
         let host_scan = g.host.clone();
@@ -1262,6 +2434,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     let open_or_focus_settings = {
         let g_open = Arc::clone(&g);
         let scan_apps = trigger_installed_apps_scan.clone();
+        let refresh_li_open = trigger_local_infer_refresh.clone();
         move |force_reload: bool| {
             let currently_visible = window_mode.get_untracked() == ActiveWindowMode::Settings;
             let currently_dirty = form_sig.with_untracked(SettingsFormState::is_dirty);
@@ -1290,6 +2463,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             window_mounted.set(true);
             window_mode.set(ActiveWindowMode::Settings);
             window_focus_tick.update(|n| *n = n.wrapping_add(1));
+            refresh_li_open(false);
         }
     };
 
@@ -1897,6 +3071,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
 
     {
         let g_sd = Arc::clone(&g);
+        let refresh_li_after_save = trigger_local_infer_refresh.clone();
         on_host_event("save_done", move |val| {
             let Ok(json_val) = serde_json::to_value(val) else {
                 return;
@@ -1937,6 +3112,9 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                             warnings_feedback_source(&merged_warnings),
                             Some(locale.fmt_save_committed_with_warnings(&merged_warnings)),
                         );
+                    }
+                    if window_mode.get_untracked() == ActiveWindowMode::Settings {
+                        refresh_li_after_save(false);
                     }
                 }
                 SaveDoneOutcome::DispatchNext {
@@ -2064,28 +3242,67 @@ pub fn HeardDesktopApp() -> impl IntoElement {
         installed_apps_loading.set(false);
     });
 
-    on_host_event("connection_test_done", move |val| {
+    {
+        let refresh_li_on_conn = trigger_local_infer_refresh.clone();
+        on_host_event("connection_test_done", move |val| {
+            if let Ok(json_val) = serde_json::to_value(val)
+                && let Some(seq) = json_val.get("seq").and_then(|v| v.as_u64())
+                && let Some(report_val) = json_val.get("report").cloned()
+                && let Ok(report) = serde_json::from_value::<ServerConnectionReport>(report_val)
+            {
+                let current_ctx = ProbeContext::from_state(
+                    &form_sig.get_untracked(),
+                    &status_sig.get_untracked(),
+                );
+                let locale = locale_sig.get_untracked();
+                let mut finished = None;
+                conn_test_sig.update(|st| {
+                    finished = st.finish(seq, &current_ctx, &report, locale);
+                });
+                if let Some(display) = finished {
+                    local_infer_sig.update(|st| {
+                        st.apply_connection_report(&current_ctx, &report);
+                    });
+                    if report.is_connected()
+                        && report
+                            .capabilities
+                            .as_ref()
+                            .is_some_and(|c| c.local_infer.is_none())
+                    {
+                        refresh_li_on_conn(false);
+                    }
+                    set_feedback(
+                        display.tone == ConnectionTestTone::Error,
+                        true,
+                        Some(display.message),
+                    );
+                }
+            }
+        });
+    }
+
+    on_host_event("local_infer_ops_done", move |val| {
         if let Ok(json_val) = serde_json::to_value(val)
             && let Some(seq) = json_val.get("seq").and_then(|v| v.as_u64())
             && let Some(report_val) = json_val.get("report").cloned()
-            && let Ok(report) = serde_json::from_value::<ServerConnectionReport>(report_val)
+            && let Ok(report) = serde_json::from_value::<ServerOpsReport>(report_val)
         {
             let current_ctx =
                 ProbeContext::from_state(&form_sig.get_untracked(), &status_sig.get_untracked());
-            let locale = locale_sig.get_untracked();
-            let mut finished = None;
-            conn_test_sig.update(|st| {
-                finished = st.finish(seq, &current_ctx, &report, locale);
+            local_infer_sig.update(|st| {
+                st.finish_refresh(seq, &current_ctx, &report);
             });
-            if let Some(display) = finished {
-                set_feedback(
-                    display.tone == ConnectionTestTone::Error,
-                    true,
-                    Some(display.message),
-                );
-            }
         }
     });
+
+    {
+        let refresh_li_tick = trigger_local_infer_refresh.clone();
+        on_host_event("local_infer_poll_tick", move |_| {
+            if window_mode.get_untracked() == ActiveWindowMode::Settings {
+                refresh_li_tick(false);
+            }
+        });
+    }
 
     {
         let g_cmd = Arc::clone(&g);
@@ -2332,6 +3549,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
     let apply_lang_win = apply_language_pref.clone();
     let trigger_flush_win = trigger_outbox_flush.clone();
     let trigger_retry_failed_win = trigger_retry_failed_outbox.clone();
+    let trigger_li_refresh_win = trigger_local_infer_refresh.clone();
     let heard_window: Window = app_window()
         .id("settings")
         .title(move || {
@@ -2437,6 +3655,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
             let apply_lang_settings = apply_lang_win.clone();
             let trigger_flush_settings_outer = trigger_flush_win.clone();
             let trigger_retry_failed_settings_outer = trigger_retry_failed_win.clone();
+            let trigger_li_refresh_outer = trigger_li_refresh_win.clone();
 
             view()
                 .flex_1()
@@ -2775,6 +3994,14 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                         let trigger_flush_settings = trigger_flush_settings_outer.clone();
                         let trigger_retry_failed_settings =
                             trigger_retry_failed_settings_outer.clone();
+                        let trigger_li_refresh_btn = trigger_li_refresh_outer.clone();
+                        let local_infer_pres_sig = computed(move || {
+                            local_infer_sig.get().presentation(
+                                &form_sig.get(),
+                                &status_sig.get(),
+                                locale_sig.get(),
+                            )
+                        });
                         let g_tcc_btn = Arc::clone(&g_settings);
                         let g_dismiss = Arc::clone(&g_settings);
                         let alert_notifier_dismiss = Rc::clone(&alert_notifier_settings);
@@ -4246,6 +5473,16 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                         )),
                                 ),
                         )
+                        .child(render_local_infer_card(
+                            local_infer_pres_sig,
+                            locale_sig,
+                            move || {
+                                trigger_li_refresh_btn(true);
+                            },
+                            move || {
+                                local_infer_sig.update(LocalInferPanelState::toggle_expanded);
+                            },
+                        ))
                         .child(
                             view()
                                 .flex_row()
@@ -6696,11 +7933,36 @@ fn main() -> std::process::ExitCode {
         runtime: runtime.clone(),
         host: host.clone(),
         open_settings_on_launch,
+        settings_open: AtomicBool::new(open_settings_on_launch),
         shutting_down: AtomicBool::new(false),
         #[cfg(all(unix, debug_assertions, feature = "test-harness"))]
         telemetry,
     });
     let _ = GLOBALS.set(Arc::clone(&globals_arc));
+
+    {
+        let g_poll = Arc::clone(&globals_arc);
+        let _ = thread::Builder::new()
+            .name("heard-local-infer-poll".to_owned())
+            .spawn(move || {
+                let mut sub_ticks: u8 = 0;
+                while !g_poll.shutting_down.load(Ordering::Acquire) {
+                    thread::sleep(std::time::Duration::from_millis(250));
+                    if g_poll.shutting_down.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !g_poll.settings_open.load(Ordering::Acquire) {
+                        sub_ticks = 0;
+                        continue;
+                    }
+                    sub_ticks = sub_ticks.saturating_add(1);
+                    if sub_ticks >= 16 {
+                        sub_ticks = 0;
+                        let _ = g_poll.host.send("local_infer_poll_tick", JsonValue::Null);
+                    }
+                }
+            });
+    }
 
     if early_stop.load(Ordering::Acquire) {
         runtime.shutdown_and_join();

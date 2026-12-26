@@ -41,6 +41,73 @@ func TestProbeLocalInferHealthValidatesServiceIdentity(t *testing.T) {
 	if h.Service != LocalInferServiceIdentity || !h.ModelsLoaded || h.VoiceprintModelID != "wespeaker-cnceleb-resnet34-lm-v1" {
 		t.Fatalf("unexpected health payload: %+v", h)
 	}
+	if h.Runtime != nil || h.Pipeline != nil || h.VADBackend != "" || h.ASRBackend != "" || h.DiarizerBackend != "" {
+		t.Fatalf("expected legacy health payload without optional fields to stay zero/nil, got %+v", h)
+	}
+
+	// 3. Full /healthz payload with 4-model backends, runtime governance, and 11-item pipeline snapshot.
+	fullNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"service":"heard-local-infer",
+			"status":"ok",
+			"device":"metal",
+			"vad_backend":"transcribe.cpp/silero-vad-v6.2-F32.gguf",
+			"asr_backend":"transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf",
+			"diarizer_backend":"transcribe.cpp/Nemotron-3-Diarization-BF16.gguf",
+			"models_loaded":false,
+			"active_jobs":0,
+			"queued_jobs":0,
+			"max_queue_size":1,
+			"voiceprint_model_id":"wespeaker-cnceleb-resnet34-lm-v1",
+			"voiceprint_dim":256,
+			"runtime":{
+				"backend":"auto",
+				"threads":0,
+				"preload":false,
+				"idle_unload_sec":180,
+				"max_upload_bytes":536870912,
+				"upload_timeout_sec":120,
+				"auto_download":true
+			},
+			"pipeline":{
+				"vad_threshold":0.5,
+				"vad_min_speech_ms":150,
+				"vad_min_silence_ms":800,
+				"vad_speech_pad_ms":200,
+				"max_chunk_sec":28.0,
+				"merge_gap_sec":3.0,
+				"overlap_sec":1.5,
+				"turn_min_overlap_sec":0.10,
+				"turn_min_slice_sec":0.08,
+				"merge_pause_sec":0.8,
+				"max_merged_sec":30.0
+			}
+		}`))
+	}))
+	defer fullNode.Close()
+
+	mon := NewLocalInferMonitor(LocalInferMonitorConfig{
+		URL:          fullNode.URL,
+		Configured:   true,
+		ProbeTimeout: time.Second,
+	})
+	st := mon.ProbeOnce(t.Context())
+	if !st.Online || st.VADBackend != "transcribe.cpp/silero-vad-v6.2-F32.gguf" || st.ASRBackend != "transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf" || st.DiarizerBackend != "transcribe.cpp/Nemotron-3-Diarization-BF16.gguf" {
+		t.Fatalf("unexpected model backends in status: %+v", st)
+	}
+	if st.Runtime == nil || st.Runtime.Backend != "auto" || st.Runtime.Threads != 0 || st.Runtime.Preload || st.Runtime.IdleUnloadSec != 180 || st.Runtime.MaxUploadBytes != 536870912 || st.Runtime.UploadTimeoutSec != 120 || !st.Runtime.AutoDownload {
+		t.Fatalf("unexpected runtime snapshot: %+v", st.Runtime)
+	}
+	if st.Pipeline == nil || st.Pipeline.VADThreshold != 0.5 || st.Pipeline.VADMinSpeechMs != 150 || st.Pipeline.VADMinSilenceMs != 800 || st.Pipeline.VADSpeechPadMs != 200 || st.Pipeline.MaxChunkSec != 28.0 || st.Pipeline.MergeGapSec != 3.0 || st.Pipeline.OverlapSec != 1.5 || st.Pipeline.TurnMinOverlapSec != 0.10 || st.Pipeline.TurnMinSliceSec != 0.08 || st.Pipeline.MergePauseSec != 0.8 || st.Pipeline.MaxMergedSec != 30.0 {
+		t.Fatalf("unexpected pipeline snapshot: %+v", st.Pipeline)
+	}
+	// Mutating returned pointer must not mutate monitor's internal state.
+	st.Runtime.Threads = 99
+	st.Pipeline.MaxChunkSec = 999
+	if fresh := mon.Status(); fresh.Runtime.Threads != 0 || fresh.Pipeline.MaxChunkSec != 28.0 {
+		t.Fatalf("monitor status pointers leaked mutable internal state: %+v / %+v", fresh.Runtime, fresh.Pipeline)
+	}
 }
 
 func TestLocalInferMonitorLateStartDiscoveryAndReconnect(t *testing.T) {
@@ -149,5 +216,75 @@ func TestOpenAICompatASRAllowEmptyKeyAndAlwaysDiarizeAndTimeout(t *testing.T) {
 	}
 	if len(segs) != 1 || segs[0].Speaker != "spk_0" {
 		t.Fatalf("unexpected segments: %+v", segs)
+	}
+}
+
+func TestLocalInferMonitorCoalescesProbesAndIgnoresCallerCancelAndSanitizesErrors(t *testing.T) {
+	var hits atomic.Int32
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		if n == 1 {
+			started <- struct{}{}
+			<-release
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","device":"metal","models_loaded":true}`))
+	}))
+	defer srv.Close()
+
+	mon := NewLocalInferMonitor(LocalInferMonitorConfig{
+		URL:          srv.URL,
+		Configured:   true,
+		ProbeTimeout: 2 * time.Second,
+	})
+
+	// Seed healthy state via an initial probe? No, let caller A cancel while probe 1 is in flight.
+	callerCtx, callerCancel := context.WithCancel(t.Context())
+	doneA := make(chan LocalInferStatus, 1)
+	go func() {
+		doneA <- mon.ProbeOnce(callerCtx)
+	}()
+
+	<-started
+	// Start a second concurrent probe; it must coalesce onto the same singleflight HTTP call.
+	doneB := make(chan LocalInferStatus, 1)
+	go func() {
+		doneB <- mon.ProbeOnce(t.Context())
+	}()
+
+	// Cancel caller A immediately: must not abort the shared probe or mark node offline.
+	callerCancel()
+	<-doneA
+
+	// Let the singleflight probe finish cleanly.
+	close(release)
+	stB := <-doneB
+	if !stB.Online || stB.LastError != "" {
+		t.Fatalf("expected coalesced probe to succeed despite caller A cancel, got %+v", stB)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected 1 coalesced HTTP probe, got %d", got)
+	}
+
+	// Non-200 error body (e.g., reverse proxy HTML with secrets) must never leak into LastError.
+	badProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`<html><body>secret_token=abc123 /Users/alice/private</body></html>`))
+	}))
+	defer badProxy.Close()
+
+	monBad := NewLocalInferMonitor(LocalInferMonitorConfig{
+		URL:          badProxy.URL,
+		Configured:   true,
+		ProbeTimeout: time.Second,
+	})
+	stBad := monBad.ProbeOnce(t.Context())
+	if stBad.Online {
+		t.Fatalf("expected offline on 502, got %+v", stBad)
+	}
+	if stBad.LastError != "healthz returned HTTP 502" {
+		t.Fatalf("expected sanitized HTTP status error without body leakage, got %q", stBad.LastError)
 	}
 }

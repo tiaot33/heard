@@ -559,6 +559,8 @@ pub struct AppState {
     pub api_key: String,
     pub allow_unauthenticated_loopback: bool,
     pub voiceprint_model_id: Option<String>,
+    pub runtime_snapshot: HealthRuntimeSnapshot,
+    pub pipeline_snapshot: HealthPipelineSnapshot,
     pub default_vad_threshold: f64,
     pub vad_min_silence_ms: i32,
     pub temp_dir: PathBuf,
@@ -594,6 +596,8 @@ impl AppState {
             api_key: cfg.auth.api_key.clone(),
             allow_unauthenticated_loopback: cfg.is_loopback_no_key(),
             voiceprint_model_id,
+            runtime_snapshot: HealthRuntimeSnapshot::from_config(cfg),
+            pipeline_snapshot: HealthPipelineSnapshot::from_config(&cfg.pipeline),
             default_vad_threshold: cfg.pipeline.vad_threshold,
             vad_min_silence_ms: cfg.pipeline.vad_min_silence_ms,
             temp_dir: cfg.server.temp_dir.clone(),
@@ -696,6 +700,64 @@ where
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthRuntimeSnapshot {
+    pub backend: String,
+    pub threads: i32,
+    pub preload: bool,
+    pub idle_unload_sec: u64,
+    pub max_upload_bytes: u64,
+    pub upload_timeout_sec: u64,
+    pub auto_download: bool,
+}
+
+impl HealthRuntimeSnapshot {
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            backend: cfg.models.backend.as_str().to_owned(),
+            threads: cfg.models.threads,
+            preload: cfg.server.preload,
+            idle_unload_sec: cfg.server.idle_unload_sec,
+            max_upload_bytes: cfg.server.max_upload_bytes,
+            upload_timeout_sec: cfg.server.upload_timeout_sec,
+            auto_download: cfg.models.auto_download,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HealthPipelineSnapshot {
+    pub vad_threshold: f64,
+    pub vad_min_speech_ms: i32,
+    pub vad_min_silence_ms: i32,
+    pub vad_speech_pad_ms: i32,
+    pub max_chunk_sec: f64,
+    pub merge_gap_sec: f64,
+    pub overlap_sec: f64,
+    pub turn_min_overlap_sec: f64,
+    pub turn_min_slice_sec: f64,
+    pub merge_pause_sec: f64,
+    pub max_merged_sec: f64,
+}
+
+impl HealthPipelineSnapshot {
+    pub fn from_config(p: &crate::config::PipelineConfig) -> Self {
+        Self {
+            vad_threshold: p.vad_threshold,
+            vad_min_speech_ms: p.vad_min_speech_ms,
+            vad_min_silence_ms: p.vad_min_silence_ms,
+            vad_speech_pad_ms: p.vad_speech_pad_ms,
+            max_chunk_sec: p.max_chunk_sec,
+            merge_gap_sec: p.merge_gap_sec,
+            overlap_sec: p.overlap_sec,
+            turn_min_overlap_sec: p.turn_min_overlap_sec,
+            turn_min_slice_sec: p.turn_min_slice_sec,
+            merge_pause_sec: p.merge_pause_sec,
+            max_merged_sec: p.max_merged_sec,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthResponse {
     pub service: String,
@@ -712,6 +774,10 @@ pub struct HealthResponse {
     pub voiceprint_model_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voiceprint_dim: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<HealthRuntimeSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline: Option<HealthPipelineSnapshot>,
 }
 
 async fn handle_healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -732,6 +798,8 @@ async fn handle_healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse
         max_queue_size: state.limiter.max_queue_size(),
         voiceprint_model_id,
         voiceprint_dim,
+        runtime: Some(state.runtime_snapshot.clone()),
+        pipeline: Some(state.pipeline_snapshot.clone()),
     };
     (StatusCode::OK, axum::Json(body))
 }
@@ -2413,5 +2481,159 @@ mod tests {
         .await
         .expect_err("normal disk error must return 500");
         assert_eq!(normal_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    struct HealthTestEngine;
+
+    impl InferenceService for HealthTestEngine {
+        fn health_snapshot(&self) -> crate::engine::HealthEngineSnapshot {
+            crate::engine::HealthEngineSnapshot {
+                device: "metal".to_owned(),
+                asr_backend: "transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf".to_owned(),
+                diarizer_backend: "transcribe.cpp/Nemotron-3-Diarization-BF16.gguf".to_owned(),
+                vad_backend: "transcribe.cpp/silero-vad-v6.2-F32.gguf".to_owned(),
+                models_loaded: false,
+                voiceprint_dim: Some(256),
+            }
+        }
+
+        fn transcribe(
+            &self,
+            _job: TranscribeJob,
+        ) -> oneshot::Receiver<
+            Result<(crate::pipeline::TranscriptionResponse, crate::pipeline::PipelineMetrics), EngineError>,
+        > {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Err(EngineError::Internal("unused".to_owned())));
+            rx
+        }
+    }
+
+    #[tokio::test]
+    async fn healthz_exposes_readonly_runtime_and_pipeline_snapshots_without_secrets_or_paths() {
+        let secret_api_key = "sk-top-secret-local-infer-9912";
+        let secret_hf_token = "hf_SuperSecretTokenValue12345";
+        let temp_base = std::env::temp_dir().join(format!(
+            "heard-local-infer-healthz-test-{}",
+            Uuid::new_v4()
+        ));
+        let yaml = format!(
+            r#"
+server:
+  listen_addr: "0.0.0.0:8090"
+  temp_dir: "{}"
+  max_upload_bytes: 268435456
+  upload_timeout_sec: 90
+  max_queue_size: 2
+  preload: false
+  idle_unload_sec: 240
+auth:
+  api_key: "{}"
+models:
+  cache_dir: "/Users/secret_user/.cache/private_models"
+  native_lib_dir: "/Users/secret_user/opt/private_libs"
+  auto_download: false
+  backend: "metal"
+  threads: 4
+  vad_path: "/Users/secret_user/models/silero-vad-v6.2-F32.gguf"
+  asr_path: "/Users/secret_user/models/Qwen3-ASR-1.7B-Q8_0.gguf"
+  diar_path: "/Users/secret_user/models/Nemotron-3-Diarization-BF16.gguf"
+  voiceprint_model_id: ""
+  voiceprint_path: "/Users/secret_user/models/cnceleb_resnet34_LM.onnx"
+pipeline:
+  vad_threshold: 0.55
+  vad_min_speech_ms: 180
+  vad_min_silence_ms: 750
+  vad_speech_pad_ms: 220
+  max_chunk_sec: 24.0
+  merge_gap_sec: 2.5
+  overlap_sec: 1.25
+  turn_min_overlap_sec: 0.12
+  turn_min_slice_sec: 0.09
+  merge_pause_sec: 0.7
+  max_merged_sec: 25.0
+"#,
+            temp_base.display(),
+            secret_api_key
+        );
+        let mut env_map = HashMap::new();
+        env_map.insert("HF_TOKEN".to_owned(), secret_hf_token.to_owned());
+
+        let cfg = Config::from_sources(&crate::config::CliArgs::default(), Some(&yaml), &env_map)
+            .expect("valid test config");
+        let state = AppState::new(&cfg, Arc::new(HealthTestEngine)).expect("AppState");
+        let router = build_router(state);
+
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/healthz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("healthz response");
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("healthz body");
+        let raw_json = String::from_utf8(bytes.to_vec()).expect("utf8 json");
+
+        // Strictly zero secrets or local directory paths in /healthz output.
+        for forbidden in [
+            secret_api_key,
+            secret_hf_token,
+            "secret_user",
+            "private_models",
+            "private_libs",
+            &temp_base.to_string_lossy(),
+        ] {
+            assert!(
+                !raw_json.contains(forbidden),
+                "healthz leaked sensitive substring {forbidden:?} in {raw_json}"
+            );
+        }
+
+        let parsed: HealthResponse = serde_json::from_str(&raw_json).expect("HealthResponse");
+        assert_eq!(parsed.service, SERVICE_IDENTITY);
+        assert_eq!(parsed.status, "ok");
+        assert_eq!(parsed.device, "metal");
+        assert_eq!(parsed.max_queue_size, 2);
+        assert_eq!(
+            parsed.voiceprint_model_id.as_deref(),
+            Some("cnceleb_resnet34_LM")
+        );
+        assert_eq!(
+            parsed.runtime,
+            Some(HealthRuntimeSnapshot {
+                backend: "metal".to_owned(),
+                threads: 4,
+                preload: false,
+                idle_unload_sec: 240,
+                max_upload_bytes: 268_435_456,
+                upload_timeout_sec: 90,
+                auto_download: false,
+            })
+        );
+        assert_eq!(
+            parsed.pipeline,
+            Some(HealthPipelineSnapshot {
+                vad_threshold: 0.55,
+                vad_min_speech_ms: 180,
+                vad_min_silence_ms: 750,
+                vad_speech_pad_ms: 220,
+                max_chunk_sec: 24.0,
+                merge_gap_sec: 2.5,
+                overlap_sec: 1.25,
+                turn_min_overlap_sec: 0.12,
+                turn_min_slice_sec: 0.09,
+                merge_pause_sec: 0.7,
+                max_merged_sec: 25.0,
+            })
+        );
+
+        let _ = fs::remove_dir_all(&temp_base);
     }
 }

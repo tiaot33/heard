@@ -67,22 +67,51 @@ func WithWebHandler(webHandler *web.Handler) HandlerOption {
 	}
 }
 
+type LocalInferRuntimeStatus struct {
+	Backend          string `json:"backend,omitempty"`
+	Threads          int    `json:"threads"`
+	Preload          bool   `json:"preload"`
+	IdleUnloadSec    uint64 `json:"idle_unload_sec"`
+	MaxUploadBytes   uint64 `json:"max_upload_bytes"`
+	UploadTimeoutSec uint64 `json:"upload_timeout_sec"`
+	AutoDownload     bool   `json:"auto_download"`
+}
+
+type LocalInferPipelineStatus struct {
+	VADThreshold      float64 `json:"vad_threshold"`
+	VADMinSpeechMs    int     `json:"vad_min_speech_ms"`
+	VADMinSilenceMs   int     `json:"vad_min_silence_ms"`
+	VADSpeechPadMs    int     `json:"vad_speech_pad_ms"`
+	MaxChunkSec       float64 `json:"max_chunk_sec"`
+	MergeGapSec       float64 `json:"merge_gap_sec"`
+	OverlapSec        float64 `json:"overlap_sec"`
+	TurnMinOverlapSec float64 `json:"turn_min_overlap_sec"`
+	TurnMinSliceSec   float64 `json:"turn_min_slice_sec"`
+	MergePauseSec     float64 `json:"merge_pause_sec"`
+	MaxMergedSec      float64 `json:"max_merged_sec"`
+}
+
 type LocalInferNodeStatus struct {
-	Configured        bool   `json:"configured"`
-	Discovered        bool   `json:"discovered"`
-	Active            bool   `json:"active"`
-	Online            bool   `json:"online"`
-	URL               string `json:"url,omitempty"`
-	Device            string `json:"device,omitempty"`
-	ModelsLoaded      bool   `json:"models_loaded"`
-	ActiveJobs        int    `json:"active_jobs"`
-	QueuedJobs        int    `json:"queued_jobs"`
-	MaxQueueSize      int    `json:"max_queue_size"`
-	QueueDepth        int    `json:"queue_depth"`
-	VoiceprintModelID string `json:"voiceprint_model_id,omitempty"`
-	VoiceprintDim     int    `json:"voiceprint_dim,omitzero"`
-	LastCheckedAt     string `json:"last_checked_at,omitempty"`
-	LastError         string `json:"last_error,omitempty"`
+	Configured        bool                      `json:"configured"`
+	Discovered        bool                      `json:"discovered"`
+	Active            bool                      `json:"active"`
+	Online            bool                      `json:"online"`
+	URL               string                    `json:"url,omitempty"`
+	Device            string                    `json:"device,omitempty"`
+	VADBackend        string                    `json:"vad_backend,omitempty"`
+	ASRBackend        string                    `json:"asr_backend,omitempty"`
+	DiarizerBackend   string                    `json:"diarizer_backend,omitempty"`
+	ModelsLoaded      bool                      `json:"models_loaded"`
+	ActiveJobs        int                       `json:"active_jobs"`
+	QueuedJobs        int                       `json:"queued_jobs"`
+	MaxQueueSize      int                       `json:"max_queue_size"`
+	QueueDepth        int                       `json:"queue_depth"`
+	VoiceprintModelID string                    `json:"voiceprint_model_id,omitempty"`
+	VoiceprintDim     int                       `json:"voiceprint_dim,omitzero"`
+	Runtime           *LocalInferRuntimeStatus  `json:"runtime,omitempty"`
+	Pipeline          *LocalInferPipelineStatus `json:"pipeline,omitempty"`
+	LastCheckedAt     string                    `json:"last_checked_at,omitempty"`
+	LastError         string                    `json:"last_error,omitempty"`
 }
 
 type Capabilities struct {
@@ -110,6 +139,12 @@ type OpsStatus struct {
 func WithCapabilities(fn func() Capabilities) HandlerOption {
 	return func(h *Handler) {
 		h.capabilitiesFn = fn
+	}
+}
+
+func WithLocalInferProbe(fn func(context.Context)) HandlerOption {
+	return func(h *Handler) {
+		h.localInferProbeFn = fn
 	}
 }
 
@@ -144,6 +179,7 @@ type Handler struct {
 	appSvc                *service.Service
 	pullSync              *pullsync.Manager
 	capabilitiesFn        func() Capabilities
+	localInferProbeFn     func(context.Context)
 	jobsWakeFn            func()
 	webArchiveDir         string
 	inboxDir              string
@@ -310,7 +346,10 @@ func (h *Handler) handleCapabilities(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, h.currentCapabilities())
 }
 
-func (h *Handler) handleOpsStatus(w http.ResponseWriter, _ *http.Request) {
+func (h *Handler) handleOpsStatus(w http.ResponseWriter, r *http.Request) {
+	if r != nil && r.URL.Query().Get("probe") == "1" && h.localInferProbeFn != nil {
+		h.localInferProbeFn(r.Context())
+	}
 	caps := h.currentCapabilities()
 	node := caps.LocalInfer
 	if node == nil {

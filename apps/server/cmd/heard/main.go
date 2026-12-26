@@ -320,6 +320,34 @@ func toLocalInferNodeStatus(monitor *provider.LocalInferMonitor) *httpapi.LocalI
 	if !li.LastCheckedAt.IsZero() {
 		checkedAt = li.LastCheckedAt.UTC().Format(time.RFC3339)
 	}
+	var rt *httpapi.LocalInferRuntimeStatus
+	if li.Runtime != nil {
+		rt = &httpapi.LocalInferRuntimeStatus{
+			Backend:          li.Runtime.Backend,
+			Threads:          li.Runtime.Threads,
+			Preload:          li.Runtime.Preload,
+			IdleUnloadSec:    li.Runtime.IdleUnloadSec,
+			MaxUploadBytes:   li.Runtime.MaxUploadBytes,
+			UploadTimeoutSec: li.Runtime.UploadTimeoutSec,
+			AutoDownload:     li.Runtime.AutoDownload,
+		}
+	}
+	var pl *httpapi.LocalInferPipelineStatus
+	if li.Pipeline != nil {
+		pl = &httpapi.LocalInferPipelineStatus{
+			VADThreshold:      li.Pipeline.VADThreshold,
+			VADMinSpeechMs:    li.Pipeline.VADMinSpeechMs,
+			VADMinSilenceMs:   li.Pipeline.VADMinSilenceMs,
+			VADSpeechPadMs:    li.Pipeline.VADSpeechPadMs,
+			MaxChunkSec:       li.Pipeline.MaxChunkSec,
+			MergeGapSec:       li.Pipeline.MergeGapSec,
+			OverlapSec:        li.Pipeline.OverlapSec,
+			TurnMinOverlapSec: li.Pipeline.TurnMinOverlapSec,
+			TurnMinSliceSec:   li.Pipeline.TurnMinSliceSec,
+			MergePauseSec:     li.Pipeline.MergePauseSec,
+			MaxMergedSec:      li.Pipeline.MaxMergedSec,
+		}
+	}
 	return &httpapi.LocalInferNodeStatus{
 		Configured:        li.Configured,
 		Discovered:        li.Discovered,
@@ -327,6 +355,9 @@ func toLocalInferNodeStatus(monitor *provider.LocalInferMonitor) *httpapi.LocalI
 		Online:            li.Online,
 		URL:               li.URL,
 		Device:            li.Device,
+		VADBackend:        li.VADBackend,
+		ASRBackend:        li.ASRBackend,
+		DiarizerBackend:   li.DiarizerBackend,
 		ModelsLoaded:      li.ModelsLoaded,
 		ActiveJobs:        li.ActiveJobs,
 		QueuedJobs:        li.QueuedJobs,
@@ -334,6 +365,8 @@ func toLocalInferNodeStatus(monitor *provider.LocalInferMonitor) *httpapi.LocalI
 		QueueDepth:        li.QueueDepth,
 		VoiceprintModelID: li.VoiceprintModelID,
 		VoiceprintDim:     li.VoiceprintDim,
+		Runtime:           rt,
+		Pipeline:          pl,
 		LastCheckedAt:     checkedAt,
 		LastError:         li.LastError,
 	}
@@ -575,6 +608,14 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 		httpapi.WithWebHandler(webHandler),
 		httpapi.WithCapabilities(func() httpapi.Capabilities {
 			return buildCapabilitiesSnapshot(cfg, localInferMonitor, vpResolved)
+		}),
+		httpapi.WithLocalInferProbe(func(probeCtx context.Context) {
+			if localInferMonitor != nil {
+				st := localInferMonitor.Status()
+				if st.LastCheckedAt.IsZero() || time.Since(st.LastCheckedAt) >= 200*time.Millisecond {
+					localInferMonitor.ProbeOnce(probeCtx)
+				}
+			}
 		}),
 	}
 	if pipelineWorker != nil {
