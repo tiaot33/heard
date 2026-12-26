@@ -1638,9 +1638,18 @@ func TestWorkerClipExtractClampsOutOfBoundsASRTimestamps(t *testing.T) {
 		DataDir: dataDir,
 		ASR: stubStaticASR{
 			segs: []provider.ASRSegment{
-				{StartMs: -200, EndMs: 900, Speaker: "spk_0", Text: "开头正常内容。", Confidence: 0.95},
-				{StartMs: 3200, EndMs: 5000, Speaker: "spk_1", Text: "结尾超时但文字保留。", Confidence: 0.93},
-				{StartMs: 4700, EndMs: 5200, Speaker: "spk_0", Text: "完全超出片段尾部。", Confidence: 0.91},
+				{
+					StartMs: -200, EndMs: 900, Speaker: "spk_0", Text: "开头正常内容。", Confidence: 0.95,
+					Words: []provider.ASRWord{{Text: "开头", StartMs: -150, EndMs: 300}, {Text: "正常内容", StartMs: 320, EndMs: 880}},
+				},
+				{
+					StartMs: 3200, EndMs: 5000, Speaker: "spk_1", Text: "结尾超时但文字保留。", Confidence: 0.93,
+					Words: []provider.ASRWord{{Text: "结尾", StartMs: 3250, EndMs: 4950}},
+				},
+				{
+					StartMs: 4700, EndMs: 5200, Speaker: "spk_0", Text: "完全超出片段尾部。", Confidence: 0.91,
+					Words: []provider.ASRWord{{Text: "超出", StartMs: 4750, EndMs: 5150}},
+				},
 			},
 		},
 		VAD: VADConfig{
@@ -1700,6 +1709,21 @@ func TestWorkerClipExtractClampsOutOfBoundsASRTimestamps(t *testing.T) {
 		if segs[i].StartMs != w.start || segs[i].EndMs != w.end || segs[i].Text != w.text {
 			t.Fatalf("seg[%d] = [%d, %d] %q, want [%d, %d] %q",
 				i, segs[i].StartMs, segs[i].EndMs, segs[i].Text, w.start, w.end, w.text)
+		}
+	}
+
+	withWords, err := store.ListTranscriptSegmentsWithWords(ctx, sessID)
+	if err != nil || len(withWords) != 3 {
+		t.Fatalf("ListTranscriptSegmentsWithWords = (%d, %v), want 3", len(withWords), err)
+	}
+	wantWordBounds := [][2]int64{{0, 300}, {3250, 4500}, {4500, 4500}}
+	for i, wb := range wantWordBounds {
+		var words []provider.ASRWord
+		if err := json.Unmarshal([]byte(withWords[i].WordsJSON), &words); err != nil || len(words) == 0 {
+			t.Fatalf("seg[%d] unmarshal words_json %q: %v", i, withWords[i].WordsJSON, err)
+		}
+		if words[0].StartMs != wb[0] || words[0].EndMs != wb[1] {
+			t.Fatalf("seg[%d] word[0] = [%d, %d], want clamped [%d, %d]", i, words[0].StartMs, words[0].EndMs, wb[0], wb[1])
 		}
 	}
 }
