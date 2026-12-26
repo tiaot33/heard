@@ -3791,4 +3791,20 @@ func TestWorkerSingleTrackWindowReuseAndSeedASRErrorClassification(t *testing.T)
 	if err := json.Unmarshal([]byte(segs[1].WordsJSON), &w2); err != nil || len(w2) != 1 || w2[0].StartMs < 3000 {
 		t.Fatalf("expected second window word timestamp shifted to >=3000ms, got %+v (raw=%q err=%v)", w2, segs[1].WordsJSON, err)
 	}
+
+	// 3. Verify ASRMaxRawBytes proportionally caps window duration when file exceeds byte budget.
+	bigFile := filepath.Join(t.TempDir(), "oversized.ogg")
+	if err := os.WriteFile(bigFile, make([]byte, 2000), 0o600); err != nil {
+		t.Fatalf("write bigFile: %v", err)
+	}
+	const trackDurMs int64 = 100 * 60 * 1000 // 100 min
+	const maxWinMs int64 = 230 * 60 * 1000   // 230 min
+	if got := effectiveTrackMaxWindowMs(bigFile, trackDurMs, maxWinMs, 2000); got != maxWinMs {
+		t.Fatalf("file at exact byte budget should keep maxWinMs=%d, got %d", maxWinMs, got)
+	}
+	gotCapped := effectiveTrackMaxWindowMs(bigFile, trackDurMs, maxWinMs, 1000)
+	wantCapped := int64(float64(trackDurMs) * 0.5 * 0.90) // 45 min
+	if gotCapped != wantCapped {
+		t.Fatalf("oversized file expected byte-budget window=%d, got %d", wantCapped, gotCapped)
+	}
 }

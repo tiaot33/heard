@@ -129,12 +129,22 @@ func NewSeedASR(cfg SeedASRConfig) (*SeedASR, error) {
 		maxRetries = 0
 	}
 
-	client := cfg.HTTPClient
-	if client == nil {
+	var client *http.Client
+	if cfg.HTTPClient != nil {
+		// Shallow-copy caller's client so we never mutate it while enforcing a
+		// strict no-redirect guard that protects custom secret headers (X-Api-Key /
+		// X-Api-Access-Key) and prevents replaying large Base64 audio bodies.
+		copied := *cfg.HTTPClient
+		copied.CheckRedirect = blockSeedRedirects
+		client = &copied
+	} else {
 		// Individual HTTP calls are bounded by per-request context timeouts and
 		// the overall job deadline, so the client itself should not impose a
 		// shorter timeout than a large Base64 upload.
-		client = &http.Client{Timeout: max(defaultSeedRequestTimeout, timeout)}
+		client = &http.Client{
+			Timeout:       max(defaultSeedRequestTimeout, timeout),
+			CheckRedirect: blockSeedRedirects,
+		}
 	}
 
 	return &SeedASR{
@@ -240,15 +250,15 @@ func (c *SeedASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegment,
 		return nil, err
 	}
 
-	reqID, silent, err := c.submitWithRetry(jobCtx, payload)
+	outcome, err := c.submitWithRetry(jobCtx, payload, req.Diarize)
 	if err != nil {
 		return nil, err
 	}
-	if silent {
-		return []ASRSegment{}, nil
+	if outcome.done {
+		return outcome.segments, nil
 	}
 
-	return c.pollResult(jobCtx, reqID, req.Diarize)
+	return c.pollResult(jobCtx, outcome.reqID, req.Diarize)
 }
 
 func isSeedNativeCompressedAudio(audioPath string) bool {
@@ -403,6 +413,20 @@ func buildSeedCorpusContext(prompt string, hotwords []string) string {
 	return string(b)
 }
 
+// normalizeSeedLanguage maps req.Language into Volcano Engine's optional
+// audio.language field. Empty, "auto", and bare "zh" (heard's default) are
+// omitted so Seed-ASR 2.0 keeps its native Chinese+English+dialect mode;
+// explicit locales such as "ja-JP", "de-DE", "en-US", or "zh-CN" are forwarded.
+func normalizeSeedLanguage(lang string) string {
+	trimmed := strings.TrimSpace(lang)
+	switch strings.ToLower(trimmed) {
+	case "", "auto", "zh":
+		return ""
+	default:
+		return trimmed
+	}
+}
+
 func buildSeedSubmitPayload(audioPath string, req ASRRequest) ([]byte, error) {
 	f, err := os.Open(audioPath)
 	if err != nil {
@@ -430,9 +454,17 @@ func buildSeedSubmitPayload(audioPath string, req ASRRequest) ([]byte, error) {
 		return nil, fmt.Errorf("marshal seed_asr request options: %w", err)
 	}
 
+	mid := `"},"request":`
+	if audioLang := normalizeSeedLanguage(req.Language); audioLang != "" {
+		langJSON, err := json.Marshal(audioLang)
+		if err != nil {
+			return nil, fmt.Errorf("marshal seed_asr language: %w", err)
+		}
+		mid = `","language":` + string(langJSON) + `},"request":`
+	}
+
 	// Pre-size buffer to stream Base64 directly without duplicating large audio slices.
 	const prefix = `{"user":{"uid":"heard"},"audio":{"data":"`
-	const mid = `"},"request":`
 	const suffix = `}`
 	b64Len := base64.StdEncoding.EncodedLen(int(info.Size()))
 	var buf bytes.Buffer
@@ -451,6 +483,10 @@ func buildSeedSubmitPayload(audioPath string, req ASRRequest) ([]byte, error) {
 	buf.Write(reqOptsJSON)
 	buf.WriteString(suffix)
 	return buf.Bytes(), nil
+}
+
+func blockSeedRedirects(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 func (c *SeedASR) setHeaders(h http.Header, reqID string) {
@@ -527,6 +563,14 @@ func (c *SeedASR) sanitizeSecret(s string) string {
 }
 
 func (c *SeedASR) seedStatusToAPIError(httpStatus int, apiCode, apiMsg string, retryAfter time.Duration, rawBody []byte) *APIError {
+	if httpStatus >= 300 && httpStatus < 400 {
+		return &APIError{
+			Provider:   "seed_asr",
+			StatusCode: httpStatus,
+			Body:       "unexpected HTTP redirect blocked",
+		}
+	}
+
 	mappedStatus := httpStatus
 	switch {
 	case apiCode == "45000010":
@@ -583,42 +627,128 @@ func isRetryableSeedErr(err error) (bool, time.Duration) {
 	return true, 0
 }
 
-func (c *SeedASR) submitWithRetry(ctx context.Context, payload []byte) (string, bool, error) {
+type seedSubmitOutcome struct {
+	reqID    string
+	done     bool
+	segments []ASRSegment
+}
+
+type seedQueryProbeResult int
+
+const (
+	seedProbeUnknown seedQueryProbeResult = iota
+	seedProbeNotFound
+	seedProbeAccepted
+	seedProbeDone
+)
+
+func isAmbiguousSubmitFailure(doErr error, httpStatus int, apiCode string) bool {
+	if doErr != nil {
+		return true
+	}
+	// Explicit 429 rate-limit or 55000031 server-busy rejections did not accept the task.
+	if httpStatus == http.StatusTooManyRequests || apiCode == "55000031" {
+		return false
+	}
+	return httpStatus == http.StatusRequestTimeout || httpStatus >= 500 || strings.HasPrefix(apiCode, "55")
+}
+
+func (c *SeedASR) probeSubmittedTask(ctx context.Context, reqID string, diarize bool) (seedQueryProbeResult, []ASRSegment, error) {
+	httpStatus, apiCode, _, _, rawBody, err := c.doRequest(ctx, c.queryURL, reqID, []byte("{}"))
+	if err != nil {
+		return seedProbeUnknown, nil, nil
+	}
+	if httpStatus >= 200 && httpStatus < 300 {
+		switch apiCode {
+		case "20000000":
+			segs, parseErr := parseSeedQueryResponse(rawBody, diarize)
+			return seedProbeDone, segs, parseErr
+		case "20000003":
+			return seedProbeDone, []ASRSegment{}, nil
+		case "20000001", "20000002":
+			return seedProbeAccepted, nil, nil
+		}
+	}
+	if strings.HasPrefix(apiCode, "45") {
+		return seedProbeNotFound, nil, nil
+	}
+	return seedProbeUnknown, nil, nil
+}
+
+func (c *SeedASR) submitWithRetry(ctx context.Context, payload []byte, diarize bool) (seedSubmitOutcome, error) {
 	var lastErr error
 	delay := c.pollInterval
+	reqID := newUUIDv4()
 
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
 		if ctx.Err() != nil {
-			return "", false, context.Cause(ctx)
+			return seedSubmitOutcome{}, context.Cause(ctx)
 		}
-		reqID := newUUIDv4()
-		httpStatus, apiCode, apiMsg, retryAfter, rawBody, err := c.doRequest(ctx, c.submitURL, reqID, payload)
+		httpStatus, apiCode, apiMsg, retryAfter, rawBody, doErr := c.doRequest(ctx, c.submitURL, reqID, payload)
+		err := doErr
 		if err == nil {
 			if httpStatus >= 200 && httpStatus < 300 {
 				switch apiCode {
 				case "20000000":
-					return reqID, false, nil
+					return seedSubmitOutcome{reqID: reqID}, nil
 				case "20000003":
-					return reqID, true, nil
+					return seedSubmitOutcome{reqID: reqID, done: true, segments: []ASRSegment{}}, nil
 				}
 			}
 			err = c.seedStatusToAPIError(httpStatus, apiCode, apiMsg, retryAfter, rawBody)
 		}
 		lastErr = err
 		retryable, errRetryAfter := isRetryableSeedErr(err)
-		if !retryable || attempt == c.maxRetries {
-			return "", false, lastErr
+		if !retryable {
+			return seedSubmitOutcome{}, lastErr
 		}
+
 		wait := delay
 		if errRetryAfter > wait {
 			wait = min(errRetryAfter, c.maxPollInterval)
 		}
-		if err := sleepWithContext(ctx, wait); err != nil {
-			return "", false, err
+
+		// When /submit fails ambiguously (disconnect, truncated body, 5xx/timeout),
+		// probe /query with the SAME X-Api-Request-Id before creating a second job
+		// so we never double-bill an already-accepted recording.
+		if isAmbiguousSubmitFailure(doErr, httpStatus, apiCode) {
+			if sleepErr := sleepWithContext(ctx, wait); sleepErr != nil {
+				return seedSubmitOutcome{}, sleepErr
+			}
+			probeState, segs, probeErr := c.probeSubmittedTask(ctx, reqID, diarize)
+			if ctx.Err() != nil {
+				return seedSubmitOutcome{}, context.Cause(ctx)
+			}
+			switch probeState {
+			case seedProbeDone:
+				return seedSubmitOutcome{reqID: reqID, done: true, segments: segs}, probeErr
+			case seedProbeAccepted:
+				return seedSubmitOutcome{reqID: reqID}, nil
+			case seedProbeNotFound:
+				if attempt == c.maxRetries {
+					return seedSubmitOutcome{}, lastErr
+				}
+				// Confirmed never accepted: safe to allocate a fresh request ID.
+				reqID = newUUIDv4()
+			default:
+				if attempt == c.maxRetries {
+					return seedSubmitOutcome{}, lastErr
+				}
+			}
+			delay = min(delay*2, c.maxPollInterval)
+			continue
 		}
+
+		if attempt == c.maxRetries {
+			return seedSubmitOutcome{}, lastErr
+		}
+		if sleepErr := sleepWithContext(ctx, wait); sleepErr != nil {
+			return seedSubmitOutcome{}, sleepErr
+		}
+		reqID = newUUIDv4()
 		delay = min(delay*2, c.maxPollInterval)
 	}
-	return "", false, lastErr
+	return seedSubmitOutcome{}, lastErr
 }
 
 func (c *SeedASR) pollResult(ctx context.Context, reqID string, diarize bool) ([]ASRSegment, error) {
@@ -791,7 +921,9 @@ func parseSeedWords(rawWords []seedWordRaw, speaker string) []ASRWord {
 
 func newUUIDv4() string {
 	var b [16]byte
-	_, _ = rand.Read(b[:])
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Sprintf("seed_asr: crypto/rand failed: %v", err))
+	}
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
