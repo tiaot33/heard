@@ -29,6 +29,8 @@ const (
 	DefaultLocalInferLoopbackURL     = "http://127.0.0.1:8090"
 	DefaultLocalInferModel           = "heard-local-infer"
 	DefaultASRLanguage               = "zh"
+	DefaultSeedASRBaseURL            = "https://openspeech.bytedance.com/api/v3/auc/bigmodel"
+	DefaultSeedASRResourceID         = "volc.seedasr.auc"
 	DefaultPipelineWorkers           = 1
 	DefaultPipelineLeaseTTL          = 5 * time.Minute
 	MinPipelineLeaseTTL              = 10 * time.Millisecond
@@ -134,6 +136,10 @@ type Config struct {
 	ASRLanguage               string
 	ASRResponseFormat         string
 	ASRTimeout                time.Duration
+	ASRSeedAPIKey             string
+	ASRSeedResourceID         string
+	ASRSeedBaseURL            string
+	ASRSeedTimeout            time.Duration
 	EmbeddingBaseURL          string
 	EmbeddingAPIKey           string
 	EmbeddingModel            string
@@ -263,14 +269,16 @@ func (c Config) NormalizedLocalInferURL() string {
 func (c Config) hasCloudASRFields() bool {
 	return strings.TrimSpace(c.ASRBaseURL) != "" ||
 		strings.TrimSpace(c.ASRAPIKey) != "" ||
-		strings.TrimSpace(c.ASRModel) != ""
+		strings.TrimSpace(c.ASRModel) != "" ||
+		strings.TrimSpace(c.ASRSeedAPIKey) != "" ||
+		strings.TrimSpace(c.ASRSeedBaseURL) != ""
 }
 
 // ShouldAutoDiscoverLocalInfer returns true when neither local_infer.url nor cloud ASR
 // settings are configured and asr.provider was not explicitly disabled.
 func (c Config) ShouldAutoDiscoverLocalInfer() bool {
 	p := strings.ToLower(strings.TrimSpace(c.ASRProvider))
-	if p == "disabled" || p == "openai_compat" || p == "deepgram" {
+	if p == "disabled" || p == "openai_compat" || p == "deepgram" || p == "seed_asr" {
 		return false
 	}
 	if c.LocalInferConfigured() {
@@ -284,13 +292,16 @@ func (c Config) ShouldAutoDiscoverLocalInfer() bool {
 func (c Config) EffectiveASRProvider() string {
 	p := strings.ToLower(strings.TrimSpace(c.ASRProvider))
 	switch p {
-	case "disabled", "openai_compat", "deepgram", "local_infer":
+	case "disabled", "openai_compat", "deepgram", "local_infer", "seed_asr":
 		return p
 	case "":
 		if c.LocalInferConfigured() {
 			return "local_infer"
 		}
 		if c.hasCloudASRFields() {
+			if strings.TrimSpace(c.ASRSeedAPIKey) != "" || strings.TrimSpace(c.ASRSeedBaseURL) != "" {
+				return "seed_asr"
+			}
 			if strings.Contains(strings.ToLower(c.ASRBaseURL), "deepgram") {
 				return "deepgram"
 			}
@@ -300,6 +311,25 @@ func (c Config) EffectiveASRProvider() string {
 	default:
 		return p
 	}
+}
+
+func (c Config) EffectiveSeedASRAPIKey() string {
+	return cmp.Or(strings.TrimSpace(c.ASRSeedAPIKey), strings.TrimSpace(c.ASRAPIKey))
+}
+
+func (c Config) EffectiveSeedASRBaseURL() string {
+	return cmp.Or(strings.TrimSpace(c.ASRSeedBaseURL), DefaultSeedASRBaseURL)
+}
+
+func (c Config) EffectiveSeedASRResourceID() string {
+	return cmp.Or(strings.TrimSpace(c.ASRSeedResourceID), DefaultSeedASRResourceID)
+}
+
+func (c Config) EffectiveSeedASRTimeout() time.Duration {
+	if c.ASRSeedTimeout > 0 {
+		return c.ASRSeedTimeout
+	}
+	return c.ASRTimeout
 }
 
 func (c Config) PipelineEnabled() bool {
@@ -1013,9 +1043,9 @@ func (c Config) Validate() error {
 
 	asrProvider := strings.ToLower(strings.TrimSpace(c.ASRProvider))
 	switch asrProvider {
-	case "", "disabled", "local_infer", "openai_compat", "deepgram":
+	case "", "disabled", "local_infer", "openai_compat", "deepgram", "seed_asr":
 	default:
-		errs = append(errs, fmt.Errorf("unsupported HEARD_ASR_PROVIDER %q (expected disabled, local_infer, openai_compat, or deepgram)", c.ASRProvider))
+		errs = append(errs, fmt.Errorf("unsupported HEARD_ASR_PROVIDER %q (expected disabled, local_infer, openai_compat, deepgram, or seed_asr)", c.ASRProvider))
 	}
 
 	effASR := c.EffectiveASRProvider()
@@ -1030,6 +1060,15 @@ func (c Config) Validate() error {
 		if strings.TrimSpace(c.ASRModel) == "" {
 			errs = append(errs, errors.New("HEARD_ASR_MODEL is required when cloud ASR is configured"))
 		}
+	case "seed_asr":
+		if c.EffectiveSeedASRAPIKey() == "" {
+			errs = append(errs, errors.New("HEARD_ASR_SEED_API_KEY is required when seed_asr is configured"))
+		}
+		if strings.TrimSpace(c.ASRSeedBaseURL) != "" {
+			if err := validateHTTPURL("HEARD_ASR_SEED_BASE_URL", c.ASRSeedBaseURL); err != nil {
+				errs = append(errs, err)
+			}
+		}
 	}
 
 	switch strings.ToLower(strings.TrimSpace(c.ASRResponseFormat)) {
@@ -1039,6 +1078,9 @@ func (c Config) Validate() error {
 	}
 	if c.ASRTimeout < 0 {
 		errs = append(errs, errors.New("HEARD_ASR_TIMEOUT must be >= 0"))
+	}
+	if c.ASRSeedTimeout < 0 {
+		errs = append(errs, errors.New("HEARD_ASR_SEED_TIMEOUT must be >= 0"))
 	}
 
 	if c.EmbeddingEnabled() {
@@ -1734,6 +1776,12 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 	if err := applyEnvDuration("HEARD_ASR_TIMEOUT", &cfg.ASRTimeout); err != nil {
 		return err
 	}
+	applyEnvString("HEARD_ASR_SEED_API_KEY", &cfg.ASRSeedAPIKey)
+	applyEnvString("HEARD_ASR_SEED_RESOURCE_ID", &cfg.ASRSeedResourceID)
+	applyEnvString("HEARD_ASR_SEED_BASE_URL", &cfg.ASRSeedBaseURL)
+	if err := applyEnvDuration("HEARD_ASR_SEED_TIMEOUT", &cfg.ASRSeedTimeout); err != nil {
+		return err
+	}
 	applyEnvString("HEARD_EMBEDDING_BASE_URL", &cfg.EmbeddingBaseURL)
 	applyEnvString("HEARD_EMBEDDING_API_KEY", &cfg.EmbeddingAPIKey)
 	applyEnvString("HEARD_EMBEDDING_MODEL", &cfg.EmbeddingModel)
@@ -1937,6 +1985,14 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, ov flagOverrides, visited ma
 			cfg.ASRResponseFormat = flagCfg.ASRResponseFormat
 		case "asr-timeout":
 			cfg.ASRTimeout = flagCfg.ASRTimeout
+		case "asr-seed-api-key":
+			cfg.ASRSeedAPIKey = flagCfg.ASRSeedAPIKey
+		case "asr-seed-resource-id":
+			cfg.ASRSeedResourceID = flagCfg.ASRSeedResourceID
+		case "asr-seed-base-url":
+			cfg.ASRSeedBaseURL = flagCfg.ASRSeedBaseURL
+		case "asr-seed-timeout":
+			cfg.ASRSeedTimeout = flagCfg.ASRSeedTimeout
 		case "embedding-base-url":
 			cfg.EmbeddingBaseURL = flagCfg.EmbeddingBaseURL
 		case "embedding-api-key":
@@ -2124,6 +2180,9 @@ func normalizeConfig(cfg *Config) {
 	cfg.ASRModel = strings.TrimSpace(cfg.ASRModel)
 	cfg.ASRLanguage = strings.TrimSpace(cfg.ASRLanguage)
 	cfg.ASRResponseFormat = strings.ToLower(strings.TrimSpace(cfg.ASRResponseFormat))
+	cfg.ASRSeedAPIKey = strings.TrimSpace(cfg.ASRSeedAPIKey)
+	cfg.ASRSeedResourceID = strings.TrimSpace(cfg.ASRSeedResourceID)
+	cfg.ASRSeedBaseURL = strings.TrimSpace(cfg.ASRSeedBaseURL)
 	cfg.EmbeddingBaseURL = strings.TrimSpace(cfg.EmbeddingBaseURL)
 	cfg.EmbeddingAPIKey = strings.TrimSpace(cfg.EmbeddingAPIKey)
 	cfg.EmbeddingModel = strings.TrimSpace(cfg.EmbeddingModel)
@@ -2200,13 +2259,17 @@ func bindFlags(fs *flag.FlagSet, cfg *Config, ov *flagOverrides) {
 	fs.Int64Var(&cfg.MaxUploadBytes, "max-upload-bytes", cfg.MaxUploadBytes, "Maximum allowed HTTP upload and pull-sync file size in bytes")
 	fs.StringVar(&cfg.LocalInferURL, "local-infer-url", cfg.LocalInferURL, "Optional heard-local-infer base URL (e.g. http://100.x.y.z:8090)")
 	fs.StringVar(&cfg.LocalInferAPIKey, "local-infer-api-key", cfg.LocalInferAPIKey, "Optional Bearer API key for heard-local-infer")
-	fs.StringVar(&cfg.ASRProvider, "asr-provider", cfg.ASRProvider, "Optional ASR provider override (local_infer, openai_compat, deepgram, disabled)")
+	fs.StringVar(&cfg.ASRProvider, "asr-provider", cfg.ASRProvider, "Optional ASR provider override (local_infer, openai_compat, deepgram, seed_asr, disabled)")
 	fs.StringVar(&cfg.ASRBaseURL, "asr-base-url", cfg.ASRBaseURL, "Cloud ASR base URL")
 	fs.StringVar(&cfg.ASRAPIKey, "asr-api-key", cfg.ASRAPIKey, "Cloud ASR API key")
 	fs.StringVar(&cfg.ASRModel, "asr-model", cfg.ASRModel, "Cloud ASR model")
 	fs.StringVar(&cfg.ASRLanguage, "asr-language", cfg.ASRLanguage, "ASR language code")
 	fs.StringVar(&cfg.ASRResponseFormat, "asr-response-format", cfg.ASRResponseFormat, "Optional OpenAI-compatible ASR response_format override (verbose_json, diarized_json, json)")
 	fs.DurationVar(&cfg.ASRTimeout, "asr-timeout", cfg.ASRTimeout, "Optional ASR request timeout override (e.g. 10m; 0 uses default 5m)")
+	fs.StringVar(&cfg.ASRSeedAPIKey, "asr-seed-api-key", cfg.ASRSeedAPIKey, "Volcano Engine Seed-ASR 2.0 X-Api-Key")
+	fs.StringVar(&cfg.ASRSeedResourceID, "asr-seed-resource-id", cfg.ASRSeedResourceID, "Optional Volcano Engine Seed-ASR X-Api-Resource-Id override (default volc.seedasr.auc)")
+	fs.StringVar(&cfg.ASRSeedBaseURL, "asr-seed-base-url", cfg.ASRSeedBaseURL, "Optional Volcano Engine Seed-ASR base URL override")
+	fs.DurationVar(&cfg.ASRSeedTimeout, "asr-seed-timeout", cfg.ASRSeedTimeout, "Optional Volcano Engine Seed-ASR job timeout override (e.g. 10m; 0 uses default 10m)")
 	fs.StringVar(&cfg.EmbeddingBaseURL, "embedding-base-url", cfg.EmbeddingBaseURL, "Cloud embedding base URL (inherits llm.base_url when omitted)")
 	fs.StringVar(&cfg.EmbeddingAPIKey, "embedding-api-key", cfg.EmbeddingAPIKey, "Cloud embedding API key (inherits llm.api_key when same-origin)")
 	fs.StringVar(&cfg.EmbeddingModel, "embedding-model", cfg.EmbeddingModel, "Cloud embedding model")

@@ -832,3 +832,31 @@ correction:
 		t.Fatal("expected validation error for invalid YAML correction.audio_mode")
 	}
 }
+
+func TestYAMLSeedASRConfigAndSecretPermissionWarning(t *testing.T) {
+	dir := t.TempDir()
+	yamlText := `
+server:
+  data_dir: "` + dir + `"
+asr:
+  provider: "seed_asr"
+  seed_api_key: "yaml-seed-key"
+  seed_resource_id: "volc.seedasr.auc"
+  seed_base_url: "https://openspeech.bytedance.com/api/v3/auc/bigmodel"
+  seed_timeout: "15m"
+`
+	p := writeTestConfigFile(t, dir, "seed.yaml", yamlText, 0o644)
+	cfg, err := LoadLookup([]string{"--config", p}, mapLookup(nil))
+	if err != nil {
+		t.Fatalf("LoadLookup seed.yaml: %v", err)
+	}
+	if cfg.EffectiveASRProvider() != "seed_asr" ||
+		cfg.EffectiveSeedASRAPIKey() != "yaml-seed-key" ||
+		cfg.EffectiveSeedASRResourceID() != "volc.seedasr.auc" ||
+		cfg.EffectiveSeedASRTimeout() != 15*time.Minute {
+		t.Fatalf("unexpected YAML seed_asr config: %+v", cfg)
+	}
+	if runtime.GOOS != "windows" && !cfg.ConfigFilePermissionsInsecure {
+		t.Fatalf("expected ConfigFilePermissionsInsecure=true for 0644 file with asr.seed_api_key")
+	}
+}

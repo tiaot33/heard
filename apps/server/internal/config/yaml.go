@@ -156,6 +156,10 @@ type asrFileConfig struct {
 	Language       *string   `yaml:"language"`
 	ResponseFormat *string   `yaml:"response_format"`
 	Timeout        *Duration `yaml:"timeout"`
+	SeedAPIKey     *string   `yaml:"seed_api_key"`
+	SeedResourceID *string   `yaml:"seed_resource_id"`
+	SeedBaseURL    *string   `yaml:"seed_base_url"`
+	SeedTimeout    *Duration `yaml:"seed_timeout"`
 }
 
 type embeddingFileConfig struct {
@@ -275,7 +279,7 @@ func (f *fileConfig) hasSecrets() bool {
 	if f.LocalInfer != nil && nonEmptyStringPtr(f.LocalInfer.APIKey) {
 		return true
 	}
-	if f.ASR != nil && nonEmptyStringPtr(f.ASR.APIKey) {
+	if f.ASR != nil && (nonEmptyStringPtr(f.ASR.APIKey) || nonEmptyStringPtr(f.ASR.SeedAPIKey)) {
 		return true
 	}
 	if f.Embedding != nil && nonEmptyStringPtr(f.Embedding.APIKey) {
@@ -324,6 +328,10 @@ func (f *fileConfig) apply(cfg *Config) {
 		applyString(&cfg.ASRLanguage, a.Language)
 		applyString(&cfg.ASRResponseFormat, a.ResponseFormat)
 		applyDuration(&cfg.ASRTimeout, a.Timeout)
+		applyString(&cfg.ASRSeedAPIKey, a.SeedAPIKey)
+		applyString(&cfg.ASRSeedResourceID, a.SeedResourceID)
+		applyString(&cfg.ASRSeedBaseURL, a.SeedBaseURL)
+		applyDuration(&cfg.ASRSeedTimeout, a.SeedTimeout)
 	}
 	if e := f.Embedding; e != nil {
 		applyString(&cfg.EmbeddingBaseURL, e.BaseURL)

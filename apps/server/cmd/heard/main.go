@@ -945,10 +945,13 @@ func buildPipelineWorkerWithDeps(
 	}
 
 	var (
-		asr                provider.ASRProvider
-		asrReady           func() bool
-		sliceReady         func() bool
-		serializeDualTrack bool
+		asr                  provider.ASRProvider
+		asrReady             func() bool
+		sliceReady           func() bool
+		serializeDualTrack   bool
+		dualTrackMaxWindow   time.Duration
+		singleTrackMaxWindow time.Duration
+		asrMaxRawBytes       int64
 	)
 	switch {
 	case effASR == "local_infer" || autoDiscoverLocalInfer:
@@ -1005,6 +1008,17 @@ func buildPipelineWorkerWithDeps(
 			Model:    cfg.ASRModel,
 			Language: cfg.ASRLanguage,
 		})
+	case effASR == "seed_asr":
+		asr, err = provider.NewSeedASR(provider.SeedASRConfig{
+			BaseURL:    cfg.EffectiveSeedASRBaseURL(),
+			APIKey:     cfg.EffectiveSeedASRAPIKey(),
+			ResourceID: cfg.EffectiveSeedASRResourceID(),
+			Timeout:    cfg.EffectiveSeedASRTimeout(),
+			FFmpegBin:  cfg.FFmpegBin,
+		})
+		dualTrackMaxWindow = provider.SeedASRMaxWindowDuration
+		singleTrackMaxWindow = provider.SeedASRMaxWindowDuration
+		asrMaxRawBytes = provider.SeedASRMaxRawAudioBytes
 	default:
 		return nil, fmt.Errorf("unsupported ASR provider %q", effASR)
 	}
@@ -1019,6 +1033,9 @@ func buildPipelineWorkerWithDeps(
 		ASRReady:                  asrReady,
 		SliceReady:                sliceReady,
 		SerializeDualTrack:        serializeDualTrack,
+		DualTrackMaxWindow:        dualTrackMaxWindow,
+		SingleTrackMaxWindow:      singleTrackMaxWindow,
+		ASRMaxRawBytes:            asrMaxRawBytes,
 		Embedding:                 emb,
 		LLM:                       llm,
 		Corrector:                 corrector,

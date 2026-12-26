@@ -44,7 +44,7 @@ chmod 600 data/config.yaml
 
 编辑 `apps/server/data/config.yaml`：
 1. 将 `server.auth_token` 改为高强度随机密钥（记下它，后续电脑端、Web 管理台和 MCP 客户端都要填同一把密钥）。
-2. 如走云端转写与摘要，按 `config.example.yaml` 注释填写 `asr`、`embedding`、`llm`（如计划改用第 5 步的本地推理节点，可先留空 `asr`，待第 5 步再配）。
+2. 如走云端转写与摘要，按 `config.example.yaml` 注释填写 `asr`（**云端主力推荐**仅填 `asr.seed_api_key` 启用火山引擎 Seed-ASR 2.0 `volc.seedasr.auc`：国内直连免代理、原生支持中英混说 + 场内说话人分离 + 词级时间戳 + 热词、直接发送 Base64 音频无需公网 URL；也兼容 OpenAI / Deepgram）、`embedding`、`llm`（如计划改用第 5 步的本地推理节点，可先留空 `asr`，待第 5 步再配）。
 
 启动并验证：
 

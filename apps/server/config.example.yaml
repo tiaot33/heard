@@ -4,7 +4,7 @@
 #   - 场景 1（单机全本地）：无需本文件！直接运行 `heard-local-infer` + `heard serve`，
 #     服务端自动在 <data-dir>/auth_token 生成 0600 密钥，并自动探测本机 127.0.0.1:8090。
 #   - 场景 2（公网 VPS + 家里 Mac local-infer，主力推荐）：只需填写下方 server 与 local_infer（4 行必填）。
-#   - 场景 3（公网 VPS + 纯云端 API）：留空 local_infer，仅填 asr.{base_url,api_key,model}。
+#   - 场景 3（公网 VPS + 纯云端 API）：留空 local_infer，推荐仅填 asr.seed_api_key（火山引擎 Seed-ASR 2.0，自动启用），或填 asr.{base_url,api_key,model}。
 #
 # 使用方式：
 #   cp config.example.yaml ./data/config.yaml
@@ -41,8 +41,11 @@ local_infer:
   url: ""
   api_key: ""
 
-# 场景 3：纯云端 ASR（留空 local_infer 时生效；按 base_url 自动识别 Deepgram 或 OpenAI 兼容，无需手选 provider）
+# 场景 3：纯云端 ASR（留空 local_infer 时生效）
+# 推荐：仅填 seed_api_key 即自动启用火山引擎 Seed-ASR 2.0（volc.seedasr.auc，支持中英混说、场内说话人分离、词级时间戳与热词）；
+# 或留空 seed_api_key 并填 base_url/api_key/model 走 OpenAI 兼容 / Deepgram。
 asr:
+  seed_api_key: ""
   base_url: ""
   api_key: ""
   model: ""
@@ -69,8 +72,12 @@ embedding:
 #   poll_interval: "2s"
 
 # asr:
-#   # 可选显式覆盖（local_infer | openai_compat | deepgram | disabled）；默认按配置自动推断
+#   # 可选显式覆盖（local_infer | seed_asr | openai_compat | deepgram | disabled）；默认按配置自动推断
 #   provider: ""
+#   # 火山引擎 Seed-ASR 2.0 可选高阶覆盖（默认 resource_id=volc.seedasr.auc，timeout=10m）
+#   seed_resource_id: ""
+#   seed_base_url: ""
+#   seed_timeout: "10m"
 #   # 可选 OpenAI 兼容响应格式覆盖（verbose_json | diarized_json | json）
 #   response_format: ""
 #   # 可选单次 ASR 请求超时覆盖（默认 5m）

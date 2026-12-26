@@ -189,6 +189,40 @@ func TestBuildPipelineWorkerDisabledAndEnabled(t *testing.T) {
 			t.Fatalf("buildPipelineWorker(%s) = (%v, %v), want non-nil worker", prov, worker, err)
 		}
 	}
+
+	// Verify seed_asr explicit and auto-inferred wiring.
+	for _, tc := range []struct {
+		name     string
+		provider string
+	}{
+		{name: "explicit_seed_asr", provider: "seed_asr"},
+		{name: "inferred_seed_asr", provider: ""},
+	} {
+		seedCfg, err := config.Load(nil, func(k string) string {
+			switch k {
+			case "HEARD_AUTH_TOKEN":
+				return "tok"
+			case "HEARD_DATA_DIR":
+				return dataDir
+			case "HEARD_ASR_PROVIDER":
+				return tc.provider
+			case "HEARD_ASR_SEED_API_KEY":
+				return "seed-key"
+			default:
+				return ""
+			}
+		})
+		if err != nil {
+			t.Fatalf("Load %s: %v", tc.name, err)
+		}
+		if seedCfg.EffectiveASRProvider() != "seed_asr" {
+			t.Fatalf("%s EffectiveASRProvider = %q, want seed_asr", tc.name, seedCfg.EffectiveASRProvider())
+		}
+		seedWorker, err := buildPipelineWorker(seedCfg, store, nil, nil)
+		if err != nil || seedWorker == nil {
+			t.Fatalf("buildPipelineWorker(%s) = (%v, %v), want non-nil worker", tc.name, seedWorker, err)
+		}
+	}
 }
 
 func TestBuildPullSyncSchedulerDisabledAndEnabled(t *testing.T) {
