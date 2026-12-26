@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 
-pub const DEFAULT_PREROLL_SECS: u32 = 10;
+pub const DEFAULT_PREROLL_SECS: u32 = 0;
 pub const MAX_PREROLL_MEMORY_BYTES: usize = 4 * 1024 * 1024;
 const BYTES_PER_STEREO_I16_FRAME: usize = std::mem::size_of::<i16>() * 2;
 const BYTES_PER_ZERO_FILL_FLAG: usize = std::mem::size_of::<u8>();
@@ -192,8 +192,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_ten_second_48khz_buffer_stays_strictly_under_4mb() {
+    fn default_preroll_disabled_allocates_zero_frames() {
+        assert_eq!(DEFAULT_PREROLL_SECS, 0);
         let buf = PreRollBuffer::for_duration(48_000, DEFAULT_PREROLL_SECS);
+        assert_eq!(buf.capacity_frames(), 0);
+        assert_eq!(buf.frame_count(), 0);
+        assert_eq!(buf.memory_bytes(), 0);
+    }
+
+    #[test]
+    fn ten_second_48khz_buffer_stays_strictly_under_4mb() {
+        let buf = PreRollBuffer::for_duration(48_000, 10);
         assert_eq!(buf.capacity_frames(), 480_000);
         assert_eq!(buf.frame_count(), 0);
         assert_eq!(buf.memory_bytes(), 2_400_000);

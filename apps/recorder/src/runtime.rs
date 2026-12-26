@@ -3585,6 +3585,33 @@ fn handle_macos_tcc_ready_transition(
                 );
             }
         }
+    } else if opts.runtime_cfg.effective.preroll_secs == 0
+        && state_machine.state() == RecorderState::Idle
+        && active_capture.is_none()
+    {
+        match probe_macos_default_input_with_hooks(
+            #[cfg(test)]
+            hooks,
+        ) {
+            Ok(()) => {
+                record_input_endpoint_detected_and_reconcile_auto_start(
+                    alerts,
+                    capture_availability,
+                    opts.runtime_cfg.effective.auto_detect,
+                    state_machine.state(),
+                    meeting_detector,
+                    failed_auto_start_target,
+                );
+            }
+            Err(err) => {
+                record_capture_start_failure(
+                    alerts,
+                    capture_availability,
+                    &err,
+                    "Standby Pre-Roll Unavailable",
+                );
+            }
+        }
     }
 }
 
@@ -5335,6 +5362,26 @@ fn run_macos_daemon_loop(
         eprintln!(
             "daemon: warning: failed to start standby pre-roll capture: {err:#}; continuing in idle state"
         );
+        record_capture_start_failure(
+            &mut alerts,
+            &mut capture_availability,
+            &err,
+            "Standby Pre-Roll Unavailable",
+        );
+    } else if opts.runtime_cfg.effective.auto_detect
+        && opts.runtime_cfg.effective.preroll_secs == 0
+        && state_machine.state() == RecorderState::Idle
+        && active_capture.is_none()
+        && macos_auto_capture_ready(
+            &cached_tcc,
+            #[cfg(test)]
+            hooks.as_ref(),
+        )
+        && let Err(err) = probe_macos_default_input_with_hooks(
+            #[cfg(test)]
+            hooks.as_ref(),
+        )
+    {
         record_capture_start_failure(
             &mut alerts,
             &mut capture_availability,
@@ -10592,14 +10639,31 @@ mod tests {
             "first launch before TCC authorization must not invoke capture start"
         );
 
-        // Once macOS TCC is authorized and refresh_tcc is called, standby capture is attempted.
+        // Once macOS TCC is authorized and refresh_tcc is called, default preroll_secs=0 stays
+        // idle without opening a persistent microphone stream (so the macOS orange mic indicator
+        // does not stay on). Enabling preroll_secs > 0 explicitly starts standby capture.
         mic_granted.store(true, Ordering::Release);
         let tcc = handle.refresh_tcc().unwrap().expect("tcc present");
         assert!(tcc.is_auto_capture_ready());
         assert_eq!(
             capture_starts.load(Ordering::Acquire),
+            0,
+            "default preroll_secs=0 must stay idle after TCC authorization without holding mic open"
+        );
+        assert_eq!(handle.status_snapshot().state, "idle");
+
+        let enable_preroll = SettingsSaveDelta {
+            patch: ConfigPatch {
+                preroll_secs: Some(10),
+                ..ConfigPatch::default()
+            },
+            ..SettingsSaveDelta::default()
+        };
+        let _ = handle.apply_settings_delta(enable_preroll).unwrap();
+        assert_eq!(
+            capture_starts.load(Ordering::Acquire),
             1,
-            "refresh_tcc transition to ready must trigger standby capture"
+            "explicit preroll_secs > 0 must trigger standby capture once TCC is ready"
         );
 
         handle.shutdown_and_join();
@@ -10652,6 +10716,7 @@ mod tests {
         let mut startup = RuntimeStartupArgs::new(dir.clone());
         startup.server_url = Some(String::new());
         startup.auth_token = Some(String::new());
+        startup.overrides.preroll_secs = Some(10);
         let handle = RecorderRuntime::spawn_with_macos_test_hooks(startup, hooks).unwrap();
 
         let initial = handle.status_snapshot();

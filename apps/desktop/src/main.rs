@@ -3,7 +3,8 @@
 use heard_desktop::i18n::{DesktopPrefs, LanguagePreference, Locale};
 use heard_desktop::model::{
     AppRuleMembership, ConnectionTestState, ConnectionTestTone, DEFAULT_END_GRACE_PLACEHOLDER,
-    DEFAULT_WHITELIST_HOLD_PLACEHOLDER, EchoTipEvent, EchoTipNotifierState,
+    DEFAULT_PREROLL_PLACEHOLDER, DEFAULT_WHITELIST_HOLD_PLACEHOLDER, EchoTipEvent,
+    EchoTipNotifierState,
     OnboardingChecklistState, OutboxFlushTone, OutboxFlushTransition, OutboxFlushUiState,
     ProbeContext, QuickStartDraft, SaveDoneOutcome, SaveRequest, SettingsDraft, SettingsFormState,
     StatusTone, SummaryReadyNotifierState,
@@ -6173,7 +6174,7 @@ pub fn HeardDesktopApp() -> impl IntoElement {
                                                         move || locale_sig.get().t().preroll_secs,
                                                         move || form_sig.get().draft.preroll_secs,
                                                         move |next| form_sig.update(|f| f.edit_preroll_secs(next.to_owned())),
-                                                        "10",
+                                                        DEFAULT_PREROLL_PLACEHOLDER,
                                                         move || form_sig.get().draft.field_errors(locale_sig.get()).preroll_secs,
                                                     ))
                                                     .child(number_field(

@@ -135,7 +135,7 @@ open -W -n ./apps/recorder/target/macos/HeardRecorder.app \
      .\heard-recorder.exe daemon
      ```
 
-   启动后会先恢复此前因断电或崩溃遗留在 `staging/` 中的未封存录音，再监听本机控制端（macOS 为 `control.sock`，Windows 为 Named Pipe）。默认 `auto_detect = true` 在权限与输入设备就绪后自动进入待命预录（`standby_preroll`），仅在检测到会议时落盘，会议结束静默 15 秒后自动封存并后台上传；macOS 尚未授权录音权限时会静默保持 `idle`，不会反复弹出采集报错。
+   启动后会先恢复此前因断电或崩溃遗留在 `staging/` 中的未封存录音，再监听本机控制端（macOS 为 `control.sock`，Windows 为 Named Pipe）。默认 `auto_detect = true` 且 `preroll_secs = 0`，平时保持 `idle` 不常驻占用麦克风（避免常亮系统录音指示灯），仅在检测到会议时按需启动采集并落盘，会议结束静默 15 秒后自动封存并后台上传；若需保留会前预录，可将 `preroll_secs` 设为正数进入 `standby_preroll`。macOS 尚未授权录音权限时会静默保持 `idle`，不会反复弹出采集报错。
 
 4. 同一数据目录同时只允许运行一个 `daemon` 实例。若需启动独立测试实例，用 `--data-dir <目录>` 或环境变量 `HEARD_RECORDER_DATA_DIR` 隔离。
 

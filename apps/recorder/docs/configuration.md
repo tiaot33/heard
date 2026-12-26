@@ -90,8 +90,8 @@
 | `server_url` | `string \| null` | `"http://127.0.0.1:4327"` | `http://` 或 `https://`，≤ 2048 字节，禁止空白/控制字符、`?`、`#` 及 `user:pass@` 内嵌凭证；显式清空后序列化为 `null` | 立即重构后台上传线程（中断在途旧批次后按新地址重试） |
 | `auth_token` | `string \| null` | `null`（回环地址自动发现本机 `0600` 密钥） | 非空字符串；日志与 `config get` 输出均脱敏；仅在 `server_url` 指向 `127.0.0.1` / `::1` / `localhost` 且未显式配置时，安全校验并读取常规 `0600` 文件（拒绝软链接与宽权限） | 立即重构后台上传线程 |
 | `retain_uploaded` | `bool` | `false` | — | 立即重构后台上传线程 |
-| `auto_detect` | `bool` | `true` | — | `Idle` / `StandbyPreRoll` 时立即切换待命预录状态（macOS 须先授予麦克风权限且支持 Process Tap 才会自动启动采集，未授权时保持 `Idle` 不报错循环）；录制中不中断当前会话，停录后按新值决定是否回到待命 |
-| `preroll_secs` | `u32` | `10` | `0..=60`（秒）；实际内存受 4 MiB 硬上限截断（48 kHz 下最多约 17.47 秒） | `Idle` / `StandbyPreRoll` 时立即重启待命预录缓冲；录制中下次待命生效 |
+| `auto_detect` | `bool` | `true` | — | `Idle` / `StandbyPreRoll` 时立即更新自动检测状态（macOS 须先授予麦克风权限且支持 Process Tap 才会自动启动采集，未授权时保持 `Idle` 不报错循环；仅在 `preroll_secs > 0` 时进入常驻待命预录）；录制中不中断当前会话，停录后按新值决定是否回到待命 |
+| `preroll_secs` | `u32` | `0` | `0..=60`（秒）；默认 `0`（不常驻占用麦克风，仅在检测到会议时按需启动采集）；设为正数时开启内存预录缓冲，实际内存受 4 MiB 硬上限截断（48 kHz 下最多约 17.47 秒） | `Idle` / `StandbyPreRoll` 时立即生效（切换是否常驻待命预录）；录制中下次待命生效 |
 | `end_grace_secs` | `f64` | `15.0` | 正有限浮点数（`> 0`） | 立即更新会议检测器结束宽限时常 |
 | `chunk_secs` | `u32` | `60` | `1..=22369`（单段暂存 WAV 的 48 kHz RIFF 4 GiB 上限） | 对**下一次新录制会话**生效 |
 
@@ -146,7 +146,7 @@
 | `--exclude-app <ID>` | `String`（可重复） | `[]` | 临时追加黑名单标识符 |
 | `--no-default-blacklist` | flag | `false` | 本次禁用内置娱乐黑名单 |
 | `--auto-detect` | flag | `false` | 启动进入待命预录，检测到会议才开始落盘并在会议结束后自动停止 |
-| `--preroll-secs <SECS>` | `u32` | `10` | `--auto-detect` 内存预录时长（受 4 MiB 硬上限截断） |
+| `--preroll-secs <SECS>` | `u32` | `0` | `--auto-detect` 内存预录时长（受 4 MiB 硬上限截断） |
 | `--end-grace-secs <SECS>` | `f64` | `15.0` | `--auto-detect` 会议静默宽限秒数（须 `> 0`） |
 | `--chunk-secs <SECS>` | `u32` | `60` | 切片轮转秒数（须 `>= 1` 且不超 RIFF 4 GiB 上限）；与 `-o` 互斥 |
 | `--outbox-dir <DIR>` | `PathBuf` | `<data_dir>` | 覆盖本次切片/封存目录（等价覆盖 `--data-dir`）；与 `-o` 互斥 |
@@ -169,7 +169,7 @@
 | `--exclude-app <ID>` | `String`（可重复） | `[]` | 启动追加黑名单（不覆写 `config.json`） |
 | `--no-default-blacklist` | flag | `false` | 启动时强制禁用内置娱乐黑名单 |
 | `--auto-detect [BOOL]` | `Option<bool>` | 继承 `config.json`（`true`） | 可直接写 `--auto-detect`（等价 `true`）或 `--auto-detect false` |
-| `--preroll-secs <SECS>` | `u32` | 继承 `config.json`（`10`） | 覆盖预录时长（`0..=60`） |
+| `--preroll-secs <SECS>` | `u32` | 继承 `config.json`（`0`） | 覆盖预录时长（`0..=60`） |
 | `--end-grace-secs <SECS>` | `f64` | 继承 `config.json`（`15.0`） | 覆盖会议结束宽限秒数（`> 0`） |
 | `--retain-uploaded [BOOL]` | `Option<bool>` | 继承 `config.json`（`false`） | 可直接写 `--retain-uploaded`（等价 `true`）或传布尔值 |
 

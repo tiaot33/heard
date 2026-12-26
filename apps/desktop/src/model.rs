@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 pub const TRAY_RED_HEX: u32 = 0xdc4437;
 pub const TRAY_AMBER_HEX: u32 = 0xd97706;
+pub const DEFAULT_PREROLL_PLACEHOLDER: &str = "0";
 pub const DEFAULT_END_GRACE_PLACEHOLDER: &str = "15";
 pub const DEFAULT_WHITELIST_HOLD_PLACEHOLDER: &str = "1";
 
@@ -4340,8 +4341,13 @@ mod tests {
     }
 
     #[test]
-    fn end_grace_and_whitelist_hold_placeholders_match_recorder_defaults() {
+    fn preroll_end_grace_and_whitelist_hold_placeholders_match_recorder_defaults() {
         let defaults = RecorderConfig::default();
+        assert_eq!(
+            DEFAULT_PREROLL_PLACEHOLDER,
+            defaults.preroll_secs.to_string()
+        );
+        assert_eq!(DEFAULT_PREROLL_PLACEHOLDER, "0");
         assert_eq!(
             DEFAULT_END_GRACE_PLACEHOLDER,
             format_grace_secs(defaults.end_grace_secs)
