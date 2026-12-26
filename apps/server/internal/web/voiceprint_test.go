@@ -568,3 +568,313 @@ const flush = async () => {
 		t.Fatalf("Web UI voiceprint regression Node VM test failed: %v\noutput:\n%s", err, string(out))
 	}
 }
+
+func TestWebVoiceprintUnnamedClustersAndDetailPreviewNodeVM(t *testing.T) {
+	fx := newTestFixture(t)
+
+	indexResp, err := http.Get(fx.ts.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	indexHTML, _ := io.ReadAll(indexResp.Body)
+	_ = indexResp.Body.Close()
+	for _, token := range []string{
+		`id="speakers-badge"`,
+		`id="unmatched-clusters-section"`,
+	} {
+		if !strings.Contains(string(indexHTML), token) {
+			t.Fatalf("index.html missing %q", token)
+		}
+	}
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	appJSPath, err := filepath.Abs("static/app.js")
+	if err != nil {
+		t.Fatalf("abs app.js: %v", err)
+	}
+
+	script := `
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const appSource = fs.readFileSync(process.argv[1], "utf8");
+
+function makeClassList(initial = "") {
+  const set = new Set(String(initial).split(/\s+/).filter(Boolean));
+  return {
+    add(...cls) { cls.forEach((c) => set.add(c)); },
+    remove(...cls) { cls.forEach((c) => set.delete(c)); },
+    toggle(c, force) {
+      if (force === undefined) {
+        if (set.has(c)) { set.delete(c); return false; }
+        set.add(c); return true;
+      }
+      if (force) set.add(c); else set.delete(c);
+      return Boolean(force);
+    },
+    contains(c) { return set.has(c); },
+    toString() { return Array.from(set).join(" "); },
+  };
+}
+
+function makeEl(tag, id = "") {
+  const listeners = new Map();
+  let _classList = makeClassList("");
+  const attrs = new Map();
+  const node = {
+    tagName: String(tag).toUpperCase(),
+    id,
+    value: "",
+    checked: false,
+    disabled: false,
+    textContent: "",
+    title: "",
+    dataset: {},
+    style: {},
+    children: [],
+    isConnected: true,
+    readyState: 4,
+    networkState: 1,
+    currentTime: 0,
+    get src() { return attrs.get("src") || ""; },
+    set src(v) { attrs.set("src", String(v)); },
+    get className() { return _classList.toString(); },
+    set className(v) { _classList = makeClassList(v); },
+    get classList() { return _classList; },
+    appendChild(child) { child.isConnected = true; this.children.push(child); return child; },
+    replaceChildren(...items) {
+      for (const prev of this.children) prev.isConnected = false;
+      this.children = [...items];
+      for (const it of items) it.isConnected = true;
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    querySelector(sel) {
+      if (sel === "audio.inline-preview-audio") {
+        return this.children.find((c) => c.tagName === "AUDIO") || null;
+      }
+      return null;
+    },
+    focus() {},
+    pause() {},
+    play() { return Promise.resolve(); },
+    load() {},
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    async dispatch(type, evt = {}) {
+      const e = { preventDefault() {}, target: node, ...evt };
+      for (const fn of listeners.get(type) || []) {
+        await fn(e);
+      }
+    },
+  };
+  return node;
+}
+
+const byId = new Map();
+function getEl(id) {
+  if (!byId.has(id)) byId.set(id, makeEl("div", id));
+  return byId.get(id);
+}
+
+const tabNames = ["stats", "sessions", "drafts", "speakers", "hotwords", "ops", "upload"];
+const tabBtns = tabNames.map((t) => { const b = makeEl("button"); b.dataset.tab = t; return b; });
+const panels = tabNames.map((t) => { const p = makeEl("section"); p.dataset.panel = t; return p; });
+
+const storage = new Map();
+const sessionStorage = {
+  getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+  setItem: (k, v) => storage.set(k, String(v)),
+  removeItem: (k) => storage.delete(k),
+};
+
+function jsonResp(obj, status = 200) {
+  return { ok: status >= 200 && status < 300, status, text: async () => JSON.stringify(obj) };
+}
+
+let labeled = false;
+let putCalls = [];
+let fetchHandler = async (url, opts) => {
+  const method = (opts && opts.method) || "GET";
+  if (url.startsWith("/api/v1/stats")) return jsonResp({ total_duration_ms: 0, session_count: 0, total_turns: 0 });
+  if (url === "/api/v1/capabilities") return jsonResp({ asr_configured: true });
+  if (url === "/api/v1/web/audio-session") return jsonResp({ session_id: "as-cl" });
+  if (url.startsWith("/api/v1/drafts/count")) return jsonResp({ count: labeled ? 5 : 0 });
+  if (url.startsWith("/api/v1/drafts")) return jsonResp({ drafts: [], total: labeled ? 5 : 0 });
+  if (url === "/api/v1/speakers") {
+    return jsonResp({
+      speakers: labeled
+        ? [{ speaker_id: "spk-self", display_name: "我", is_self: true, session_count: 1, verified_embedding_count: 1, embeddings_by_source_type: { offline_bean: 1 } }]
+        : [],
+    });
+  }
+  if (url === "/api/v1/voiceprint/clusters") {
+    if (labeled) {
+      return jsonResp({
+        enabled: true, model_id: "wespeaker-v1", threshold: 0.55,
+        total_unmatched: 1, pending_draft_samples: 5, multi_session_clusters: 0, singleton_clusters: 1,
+        clusters: [
+          {
+            cluster_id: "cluster-single", session_count: 1, total_speech_ms: 8000, source_types: { offline_bean: 1 },
+            representative: { embedding_id: "e-single", session_id: "s-3", session_title: "s-3", speaker_label: "spk_2", source_type: "offline_bean", speech_ms: 8000, quality_score: 0.85, sample_start_ms: 1000, sample_end_ms: 6000, similarity: 1 },
+            members: [{ embedding_id: "e-single", session_id: "s-3", session_title: "s-3", speaker_label: "spk_2", source_type: "offline_bean", speech_ms: 8000, quality_score: 0.85, sample_start_ms: 1000, sample_end_ms: 6000, similarity: 1 }],
+          },
+        ],
+      });
+    }
+    return jsonResp({
+      enabled: true, model_id: "wespeaker-v1", threshold: 0.55,
+      total_unmatched: 7, pending_draft_samples: 0, multi_session_clusters: 1, singleton_clusters: 1,
+      clusters: [
+        {
+          cluster_id: "cluster-main", session_count: 6, total_speech_ms: 180000, source_types: { offline_bean: 6 },
+          representative: { embedding_id: "e-1", session_id: "s-1", session_title: "早会", session_started_at: "2026-12-18T02:00:00Z", speaker_label: "spk_0", source_type: "offline_bean", speech_ms: 30000, quality_score: 0.95, sample_start_ms: 2000, sample_end_ms: 9000, similarity: 1 },
+          members: [
+            { embedding_id: "e-1", session_id: "s-1", session_title: "早会", session_started_at: "2026-12-18T02:00:00Z", speaker_label: "spk_0", source_type: "offline_bean", speech_ms: 30000, quality_score: 0.95, sample_start_ms: 2000, sample_end_ms: 9000, similarity: 1 },
+            { embedding_id: "e-2", session_id: "s-2", session_title: "复盘", session_started_at: "2026-12-18T04:00:00Z", speaker_label: "spk_1", source_type: "offline_bean", speech_ms: 25000, quality_score: 0.90, sample_start_ms: 5000, sample_end_ms: 12000, similarity: 0.88 },
+          ],
+        },
+        {
+          cluster_id: "cluster-single", session_count: 1, total_speech_ms: 8000, source_types: { offline_bean: 1 },
+          representative: { embedding_id: "e-single", session_id: "s-3", session_title: "s-3", speaker_label: "spk_2", source_type: "offline_bean", speech_ms: 8000, quality_score: 0.85, sample_start_ms: 1000, sample_end_ms: 6000, similarity: 1 },
+          members: [{ embedding_id: "e-single", session_id: "s-3", session_title: "s-3", speaker_label: "spk_2", source_type: "offline_bean", speech_ms: 8000, quality_score: 0.85, sample_start_ms: 1000, sample_end_ms: 6000, similarity: 1 }],
+        },
+      ],
+    });
+  }
+  if (method === "PUT" && url === "/api/v1/sessions/s-1/speakers/spk_0") {
+    labeled = true;
+    putCalls.push(JSON.parse(opts.body));
+    return jsonResp({ session_id: "s-1", speaker_label: "spk_0", speaker_id: "spk-self", display_name: "我", is_self: true, retroactive_drafts_created: 5 });
+  }
+  if (url.startsWith("/api/v1/sessions?")) {
+    return jsonResp({ sessions: [{ session_id: "s-1", title: "早会", kind: "conversation", status: "done", started_at: "2026-12-18T02:00:00Z", duration_ms: 30000 }] });
+  }
+  if (url === "/api/v1/sessions/s-1" || url === "/api/v1/sessions/s-2") {
+    return jsonResp({
+      session_id: url.endsWith("s-1") ? "s-1" : "s-2",
+      title: "早会", kind: "conversation", status: "done",
+      started_at: "2026-12-18T02:00:00Z", duration_ms: 30000, tags: [], key_conclusions: [],
+      audio_assets: [{ asset_id: "a-1", role: "primary", started_at: "2026-12-18T02:00:00Z", duration_ms: 30000 }],
+      speakers: [
+        { speaker_label: "spk_0", talk_duration_ms: 15000, turn_count: 4, talk_ratio: 0.5, sample_start_ms: 2000, sample_end_ms: 9000 },
+      ],
+    });
+  }
+  if (url.startsWith("/api/v1/sessions/s-1/transcript")) return jsonResp({ entries: [], total_pages: 1, started_at: "2026-12-18T02:00:00Z" });
+  return jsonResp({});
+};
+
+const ctx = {
+  console, setTimeout, clearTimeout, URLSearchParams, Headers, Date, Intl,
+  Number, String, Boolean, Array, Object, Math, JSON, Promise, Error, RegExp, Set, Map,
+  HTMLMediaElement: { NETWORK_LOADING: 2 },
+  sessionStorage,
+  window: {},
+  document: {
+    readyState: "complete",
+    getElementById: (id) => getEl(id),
+    createElement: (tag) => makeEl(tag),
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
+    querySelectorAll: (sel) => {
+      if (sel === ".tab") return tabBtns;
+      if (sel === ".panel") return panels;
+      return [];
+    },
+    addEventListener() {},
+  },
+  fetch: (url, opts) => fetchHandler(url, opts || {}),
+};
+ctx.window = ctx;
+
+function findButtons(node, out = []) {
+  if (!node) return out;
+  if (node.tagName === "BUTTON") out.push(node);
+  for (const ch of node.children || []) findButtons(ch, out);
+  return out;
+}
+
+function collectTexts(node, out = []) {
+  if (!node) return out;
+  if (node.textContent) out.push(node.textContent);
+  for (const ch of node.children || []) collectTexts(ch, out);
+  return out;
+}
+
+const flush = async () => {
+  for (let i = 0; i < 6; i++) await new Promise((r) => setTimeout(r, 0));
+};
+
+(async () => {
+  vm.runInNewContext(appSource, ctx);
+  getEl("token-input").value = "tok-clusters";
+  await getEl("auth-form").dispatch("submit");
+  await flush();
+
+  // Badge immediately surfaces recurring unnamed voices on connect.
+  const spkBadge = getEl("speakers-badge");
+  assert.strictEqual(spkBadge.textContent, "1", "speakers-badge should show 1 recurring cluster");
+  assert.strictEqual(spkBadge.classList.contains("hidden"), false, "speakers-badge should be visible");
+
+  // Switch to Speakers tab -> recurring cluster rendered, singleton collapsed behind toggle.
+  await tabBtns.find((b) => b.dataset.tab === "speakers").dispatch("click");
+  await flush();
+  const clusterTexts = collectTexts(getEl("unmatched-clusters-section")).join(" ");
+  assert.ok(clusterTexts.includes("待认领的未命名声音"), "unnamed clusters header rendered");
+  assert.ok(clusterTexts.includes("常出现未命名声音 #1"), "recurring cluster card rendered");
+  assert.ok(!clusterTexts.includes("零散未命名声音 #1"), "singleton cluster collapsed by default");
+
+  // Clicking "换一段听" cycles sample index.
+  const nextBtn = findButtons(getEl("unmatched-clusters-section")).find((b) => b.textContent === "换一段听");
+  assert.ok(nextBtn, "next sample preview button rendered");
+  await nextBtn.dispatch("click");
+  await flush();
+  const playBtn = findButtons(getEl("unmatched-clusters-section")).find((b) => b.textContent.includes("试听代表片段"));
+  assert.ok(playBtn.textContent.includes("(2/2)"), "next button advanced clip counter to 2/2");
+
+  // Clicking "标为我" labels representative, updates badge, and shows clickable jump-to-drafts CTA.
+  const markSelfBtn = findButtons(getEl("unmatched-clusters-section")).find((b) => b.textContent === "标为我");
+  assert.ok(markSelfBtn, "mark-self quick button rendered");
+  await markSelfBtn.dispatch("click");
+  await flush();
+  assert.strictEqual(putCalls.length, 1);
+  assert.strictEqual(putCalls[0].mark_self, true);
+  assert.strictEqual(spkBadge.classList.contains("hidden"), true, "speakers-badge hides once recurring clusters are cleared and self speaker exists");
+
+  const alertBtns = findButtons(getEl("global-alert"));
+  const jumpDraftBtn = alertBtns.find((b) => b.textContent.includes("立即审阅 5 条草稿"));
+  assert.ok(jumpDraftBtn, "global alert should include clickable jump-to-drafts CTA");
+  await jumpDraftBtn.dispatch("click");
+  await flush();
+  assert.strictEqual(tabBtns.find((b) => b.dataset.tab === "drafts").classList.contains("active"), true, "CTA switches to drafts tab");
+
+  // Session detail renders inline ▶ 试听 button next to speakers with sample span.
+  await tabBtns.find((b) => b.dataset.tab === "sessions").dispatch("click");
+  await flush();
+  const sessItem = findButtons(getEl("sessions-list"))[0];
+  assert.ok(sessItem, "session list item rendered");
+  await sessItem.dispatch("click");
+  await flush();
+  const detailPreviewBtn = findButtons(getEl("detail-speakers")).find((b) => b.textContent.includes("试听"));
+  assert.ok(detailPreviewBtn, "session detail speaker row should include ▶ 试听 button");
+  await detailPreviewBtn.dispatch("click");
+  await flush();
+  assert.ok(getEl("detail-audio").currentTime >= 2, "clicking detail speaker preview seeks detail-audio to sample_start_ms");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	cmd := exec.CommandContext(t.Context(), nodeBin, "-e", script, appJSPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Web UI unnamed clusters & detail preview Node VM test failed: %v\noutput:\n%s", err, string(out))
+	}
+}

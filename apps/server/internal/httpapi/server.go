@@ -203,6 +203,7 @@ func NewHandler(svc *ingest.Service, authToken string, maxUploadBytes int64, log
 		h.mux.HandleFunc("POST /api/v1/speakers/{speaker_id}/merge", h.requireAuth(h.handleMergeSpeakers))
 		h.mux.HandleFunc("GET /api/v1/speakers/{speaker_id}/embeddings", h.requireAuth(h.handleListSpeakerEmbeddings))
 		h.mux.HandleFunc("DELETE /api/v1/voiceprint/embeddings/{embedding_id}", h.requireAuth(h.handleDeleteVoiceprintEmbedding))
+		h.mux.HandleFunc("GET /api/v1/voiceprint/clusters", h.requireAuth(h.handleListVoiceprintClusters))
 		h.mux.HandleFunc("GET /api/v1/voiceprint/status", h.requireAuth(h.handleVoiceprintStatus))
 		h.mux.HandleFunc("POST /api/v1/voiceprint/backfill", h.requireAuth(h.handleVoiceprintBackfill))
 		h.mux.HandleFunc("GET /api/v1/jobs", h.requireAuth(h.handleListJobs))
@@ -1238,6 +1239,15 @@ func (h *Handler) handleDeleteVoiceprintEmbedding(w http.ResponseWriter, r *http
 	out, err := h.appSvc.DeleteVoiceprintEmbedding(r.Context(), embeddingID)
 	if err != nil {
 		h.writeServiceError(w, "delete voiceprint embedding", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (h *Handler) handleListVoiceprintClusters(w http.ResponseWriter, r *http.Request) {
+	out, err := h.appSvc.ListUnmatchedVoiceprintClusters(r.Context())
+	if err != nil {
+		h.writeServiceError(w, "list voiceprint clusters", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, out)

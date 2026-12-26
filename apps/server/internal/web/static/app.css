@@ -1458,6 +1458,68 @@ body {
   gap: 10px;
 }
 
+.alert-with-action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.unmatched-clusters-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.unmatched-clusters-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cluster-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-left: 3px solid var(--accent, #2563eb);
+}
+
+.cluster-card-singleton {
+  border-left-color: var(--border-strong, #cbd5e1);
+}
+
+.cluster-preview-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cluster-members-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.cluster-singletons-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.speaker-preview-btn {
+  padding: 2px 7px;
+  font-size: 12px;
+  line-height: 1.3;
+}
+
 .speaker-card-self {
   border-color: #9be9a8;
 }

@@ -29,23 +29,24 @@ type Speaker struct {
 }
 
 type SpeakerEmbedding struct {
-	ID            string
-	SpeakerID     string
-	DisplayName   string
-	IsSelf        bool
-	SessionID     string
-	SessionTitle  string
-	SpeakerLabel  string
-	SourceType    string
-	ModelID       string
-	Dim           int
-	VectorBlob    []byte
-	SpeechMs      int64
-	QualityScore  float64
-	Verified      bool
-	SampleStartMs int64
-	SampleEndMs   int64
-	CreatedAt     string
+	ID               string
+	SpeakerID        string
+	DisplayName      string
+	IsSelf           bool
+	SessionID        string
+	SessionTitle     string
+	SessionStartedAt string
+	SpeakerLabel     string
+	SourceType       string
+	ModelID          string
+	Dim              int
+	VectorBlob       []byte
+	SpeechMs         int64
+	QualityScore     float64
+	Verified         bool
+	SampleStartMs    int64
+	SampleEndMs      int64
+	CreatedAt        string
 }
 
 type VoiceprintCounts struct {
@@ -646,7 +647,7 @@ func queryVerifiedEmbeddings(ctx context.Context, q queryContexter, modelID stri
 
 func ListUnmatchedEmbeddingsTx(ctx context.Context, tx *sql.Tx, modelID string) ([]SpeakerEmbedding, error) {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT e.id, e.session_id, s.title, e.speaker_label, e.source_type, e.model_id,
+		SELECT e.id, e.session_id, s.title, s.started_at, e.speaker_label, e.source_type, e.model_id,
 		       e.dim, e.vector_blob, e.speech_ms, e.quality_score,
 		       e.sample_start_ms, e.sample_end_ms, e.created_at
 		FROM speaker_embeddings e
@@ -668,7 +669,7 @@ func ListUnmatchedEmbeddingsTx(ctx context.Context, tx *sql.Tx, modelID string) 
 	for rows.Next() {
 		var e SpeakerEmbedding
 		if err := rows.Scan(
-			&e.ID, &e.SessionID, &e.SessionTitle, &e.SpeakerLabel, &e.SourceType, &e.ModelID,
+			&e.ID, &e.SessionID, &e.SessionTitle, &e.SessionStartedAt, &e.SpeakerLabel, &e.SourceType, &e.ModelID,
 			&e.Dim, &e.VectorBlob, &e.SpeechMs, &e.QualityScore,
 			&e.SampleStartMs, &e.SampleEndMs, &e.CreatedAt,
 		); err != nil {
@@ -677,6 +678,78 @@ func ListUnmatchedEmbeddingsTx(ctx context.Context, tx *sql.Tx, modelID string) 
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) ListUnmatchedEmbeddingsForClustering(ctx context.Context, modelID string) ([]SpeakerEmbedding, error) {
+	if strings.TrimSpace(modelID) == "" {
+		return nil, nil
+	}
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT e.id, e.session_id, s.title, s.started_at, e.speaker_label, e.source_type, e.model_id,
+		       e.dim, e.vector_blob, e.speech_ms, e.quality_score,
+		       e.sample_start_ms, e.sample_end_ms, e.created_at
+		FROM speaker_embeddings e
+		JOIN sessions s ON s.id = e.session_id
+		LEFT JOIN session_speakers ss
+		       ON ss.session_id = e.session_id AND ss.speaker_label = e.speaker_label
+		WHERE e.model_id = ?
+		  AND e.verified = 0
+		  AND e.speaker_id IS NULL
+		  AND e.speaker_label != ?
+		  AND s.status = 'done'
+		  AND s.kind != ?
+		  AND s.duplicate_of_session_id = ''
+		  AND COALESCE(ss.speaker_id, '') = ''
+		  AND COALESCE(ss.confirmed_at, '') = ''
+		  AND COALESCE(ss.resolution_source, '') != 'dismissed'
+		ORDER BY e.created_at DESC, e.id DESC
+	`, modelID, SelfSpeakerLabel, SessionKindMediaOrNoise)
+	if err != nil {
+		return nil, fmt.Errorf("list unmatched embeddings for clustering (%q): %w", modelID, err)
+	}
+	defer rows.Close()
+
+	var out []SpeakerEmbedding
+	for rows.Next() {
+		var e SpeakerEmbedding
+		if err := rows.Scan(
+			&e.ID, &e.SessionID, &e.SessionTitle, &e.SessionStartedAt, &e.SpeakerLabel, &e.SourceType, &e.ModelID,
+			&e.Dim, &e.VectorBlob, &e.SpeechMs, &e.QualityScore,
+			&e.SampleStartMs, &e.SampleEndMs, &e.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan unmatched embedding for clustering: %w", err)
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListSessionSpeakerSampleSpans(ctx context.Context, sessionID, preferredModelID string) (map[string][2]int64, error) {
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT speaker_label, sample_start_ms, sample_end_ms
+		FROM speaker_embeddings
+		WHERE session_id = ? AND sample_end_ms > sample_start_ms
+		ORDER BY CASE WHEN model_id = ? THEN 0 ELSE 1 END, verified DESC, quality_score DESC, created_at DESC, id DESC
+	`, sessionID, strings.TrimSpace(preferredModelID))
+	if err != nil {
+		return nil, fmt.Errorf("list session speaker sample spans (%s): %w", sessionID, err)
+	}
+	defer rows.Close()
+
+	spans := make(map[string][2]int64)
+	for rows.Next() {
+		var (
+			label          string
+			startMs, endMs int64
+		)
+		if err := rows.Scan(&label, &startMs, &endMs); err != nil {
+			return nil, fmt.Errorf("scan session speaker sample span: %w", err)
+		}
+		if _, exists := spans[label]; !exists && endMs > startMs {
+			spans[label] = [2]int64{startMs, endMs}
+		}
+	}
+	return spans, rows.Err()
 }
 
 func (s *Store) CountVoiceprintStats(ctx context.Context, modelID string) (VoiceprintCounts, error) {

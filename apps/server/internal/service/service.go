@@ -516,6 +516,8 @@ type SpeakerOverview struct {
 	ResolutionSource string  `json:"resolution_source,omitempty"`
 	Confidence       float64 `json:"confidence,omitzero"`
 	ConfirmedAt      string  `json:"confirmed_at,omitempty"`
+	SampleStartMs    int64   `json:"sample_start_ms,omitzero"`
+	SampleEndMs      int64   `json:"sample_end_ms,omitzero"`
 }
 
 type PendingDraftSummary struct {
@@ -603,6 +605,50 @@ func (s *Service) GetSessionOverview(ctx context.Context, sessionID string) (Ses
 		return SessionOverview{}, fmt.Errorf("list session segments: %w", err)
 	}
 	_, pages := paginateSegments(segs, DefaultTranscriptPageRunes)
+
+	if len(speakers) > 0 {
+		sampleSpans, spanErr := s.store.ListSessionSpeakerSampleSpans(ctx, sessionID, s.voiceprintModelID())
+		if spanErr != nil {
+			sampleSpans = nil
+		}
+		var missingLabels []string
+		for i := range speakers {
+			if span, ok := sampleSpans[speakers[i].SpeakerLabel]; ok && span[1] > span[0] {
+				speakers[i].SampleStartMs = span[0]
+				speakers[i].SampleEndMs = span[1]
+			} else {
+				missingLabels = append(missingLabels, speakers[i].SpeakerLabel)
+			}
+		}
+		if len(missingLabels) > 0 && len(segs) > 0 {
+			cleanSpans := voiceprint.SelectCleanSpans(segs, missingLabels)
+			for i := range speakers {
+				if speakers[i].SampleEndMs > speakers[i].SampleStartMs {
+					continue
+				}
+				if sel, ok := cleanSpans[speakers[i].SpeakerLabel]; ok && sel.SampleEndMs > sel.SampleStartMs {
+					speakers[i].SampleStartMs = sel.SampleStartMs
+					speakers[i].SampleEndMs = sel.SampleEndMs
+					continue
+				}
+				var bestStart, bestEnd int64
+				for _, seg := range segs {
+					if strings.TrimSpace(seg.SpeakerLabel) != speakers[i].SpeakerLabel {
+						continue
+					}
+					st := max(int64(0), seg.StartMs)
+					if seg.EndMs-st > bestEnd-bestStart {
+						bestStart = st
+						bestEnd = seg.EndMs
+					}
+				}
+				if bestEnd > bestStart {
+					speakers[i].SampleStartMs = bestStart
+					speakers[i].SampleEndMs = bestEnd
+				}
+			}
+		}
+	}
 
 	draftRows, err := s.store.Reader().QueryContext(ctx, `
 		SELECT id, edit_type, diff_preview, reason, source, created_at, COUNT(*) OVER() AS total_count

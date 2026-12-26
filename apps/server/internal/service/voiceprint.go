@@ -155,6 +155,108 @@ type VoiceprintStatusOutput struct {
 	FailedJobs              int                     `json:"failed_jobs"`
 }
 
+type UnmatchedClustersOutput struct {
+	Enabled              bool                          `json:"enabled"`
+	ModelID              string                        `json:"model_id,omitempty"`
+	Threshold            float64                       `json:"threshold"`
+	TotalUnmatched       int                           `json:"total_unmatched"`
+	PendingDraftSamples  int                           `json:"pending_draft_samples"`
+	MultiSessionClusters int                           `json:"multi_session_clusters"`
+	SingletonClusters    int                           `json:"singleton_clusters"`
+	Clusters             []voiceprint.UnmatchedCluster `json:"clusters"`
+}
+
+func (s *Service) ListUnmatchedVoiceprintClusters(ctx context.Context) (UnmatchedClustersOutput, error) {
+	vpModelID := s.voiceprintModelID()
+	vpEnabled := s.voiceprintEnabled()
+	if !vpEnabled || vpModelID == "" {
+		return UnmatchedClustersOutput{
+			Enabled:  vpEnabled,
+			ModelID:  vpModelID,
+			Clusters: []voiceprint.UnmatchedCluster{},
+		}, nil
+	}
+
+	rows, err := s.store.ListUnmatchedEmbeddingsForClustering(ctx, vpModelID)
+	if err != nil {
+		return UnmatchedClustersOutput{}, err
+	}
+
+	// Exclude (session_id, speaker_label) pairs that already have a pending_review
+	// rename_speaker draft so newly generated retroactive drafts immediately leave
+	// the "needs labeling" queue and flow into the Drafts tab.
+	pendingByKey := make(map[[2]string]bool)
+	dRows, err := s.store.Reader().QueryContext(ctx, `
+		SELECT session_id, payload_json
+		FROM edit_drafts
+		WHERE edit_type = 'rename_speaker' AND status = 'pending_review'
+	`)
+	if err != nil {
+		return UnmatchedClustersOutput{}, fmt.Errorf("query pending rename drafts for clusters: %w", err)
+	}
+	for dRows.Next() {
+		var sessID, payloadJSON string
+		if err := dRows.Scan(&sessID, &payloadJSON); err != nil {
+			_ = dRows.Close()
+			return UnmatchedClustersOutput{}, fmt.Errorf("scan pending rename draft for clusters: %w", err)
+		}
+		var p voiceprint.RenameSpeakerDraftPayload
+		if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
+			continue
+		}
+		lbl := strings.TrimSpace(p.SpeakerLabel)
+		if sessID != "" && lbl != "" {
+			pendingByKey[[2]string{sessID, lbl}] = true
+		}
+	}
+	if err := dRows.Err(); err != nil {
+		_ = dRows.Close()
+		return UnmatchedClustersOutput{}, fmt.Errorf("iterate pending rename drafts for clusters: %w", err)
+	}
+	if err := dRows.Close(); err != nil {
+		return UnmatchedClustersOutput{}, fmt.Errorf("close pending rename drafts for clusters: %w", err)
+	}
+
+	samples := make([]voiceprint.UnmatchedSample, 0, len(rows))
+	pendingDraftSamples := 0
+	for _, r := range rows {
+		if pendingByKey[[2]string{r.SessionID, strings.TrimSpace(r.SpeakerLabel)}] {
+			pendingDraftSamples++
+			continue
+		}
+		vec, decErr := voiceprint.DecodeVectorBlob(r.VectorBlob, r.Dim)
+		if decErr != nil {
+			continue
+		}
+		samples = append(samples, voiceprint.UnmatchedSample{
+			EmbeddingID:      r.ID,
+			SessionID:        r.SessionID,
+			SessionTitle:     r.SessionTitle,
+			SessionStartedAt: r.SessionStartedAt,
+			SpeakerLabel:     r.SpeakerLabel,
+			SourceType:       r.SourceType,
+			SpeechMs:         r.SpeechMs,
+			QualityScore:     r.QualityScore,
+			SampleStartMs:    r.SampleStartMs,
+			SampleEndMs:      r.SampleEndMs,
+			CreatedAt:        r.CreatedAt,
+			Vector:           vec,
+		})
+	}
+
+	summary := voiceprint.ClusterUnmatchedSamples(samples, s.vp.Thresholds)
+	return UnmatchedClustersOutput{
+		Enabled:              true,
+		ModelID:              vpModelID,
+		Threshold:            summary.Threshold,
+		TotalUnmatched:       summary.TotalSamples,
+		PendingDraftSamples:  pendingDraftSamples,
+		MultiSessionClusters: summary.MultiSessionClusters,
+		SingletonClusters:    summary.SingletonClusters,
+		Clusters:             summary.Clusters,
+	}, nil
+}
+
 type VoiceprintBackfillOutput struct {
 	EnqueuedCount int    `json:"enqueued_count"`
 	SkippedCount  int    `json:"skipped_count"`
