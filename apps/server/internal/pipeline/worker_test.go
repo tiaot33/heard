@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	json "encoding/json/v2"
@@ -2984,5 +2985,697 @@ func TestWorkerShortMonoOpusPassthroughAndWordsJSON(t *testing.T) {
 	}
 	if len(decodedWords) != 3 || decodedWords[1].Text != "飞数妙计" || decodedWords[1].StartMs != 950 || decodedWords[1].EndMs != 2400 {
 		t.Fatalf("persisted words_json must stay bound to raw text, got %+v", decodedWords)
+	}
+}
+
+func ingestMonoTestWAV(t *testing.T, store *db.Store, dataDir string, durationSec float64) ingest.Result {
+	t.Helper()
+	ctx := t.Context()
+	tmpWav := filepath.Join(t.TempDir(), "mono.wav")
+	// Synthesize mono PCM16 WAV (16kHz).
+	const sampleRate = 16000
+	numSamples := int(float64(sampleRate) * durationSec)
+	dataSize := numSamples * 2
+	buf := bytes.NewBuffer(make([]byte, 0, 44+dataSize))
+	buf.WriteString("RIFF")
+	_ = binary.Write(buf, binary.LittleEndian, uint32(36+dataSize))
+	buf.WriteString("WAVE")
+	buf.WriteString("fmt ")
+	_ = binary.Write(buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(buf, binary.LittleEndian, uint32(sampleRate))
+	_ = binary.Write(buf, binary.LittleEndian, uint32(sampleRate*2))
+	_ = binary.Write(buf, binary.LittleEndian, uint16(2))
+	_ = binary.Write(buf, binary.LittleEndian, uint16(16))
+	buf.WriteString("data")
+	_ = binary.Write(buf, binary.LittleEndian, uint32(dataSize))
+	for i := range numSamples {
+		s := int16(8000 * math.Sin(2*math.Pi*440*float64(i)/float64(sampleRate)))
+		_ = binary.Write(buf, binary.LittleEndian, s)
+	}
+	rawBytes := buf.Bytes()
+	if err := os.WriteFile(tmpWav, rawBytes, 0o644); err != nil {
+		t.Fatalf("write mono wav: %v", err)
+	}
+	sum := sha256.Sum256(rawBytes)
+
+	ingSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+	f, err := os.Open(tmpWav)
+	if err != nil {
+		t.Fatalf("open mono wav: %v", err)
+	}
+	defer f.Close()
+	durMs := int64(durationSec * 1000)
+	res, err := ingSvc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "offline_bean",
+		ChannelLayout: "mono_mixed",
+		Codec:         "wav",
+		StartedAt:     "2026-12-26T10:00:00Z",
+		EndedAt:       time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC).Add(time.Duration(durMs) * time.Millisecond).Format(time.RFC3339),
+		DurationMs:    new(durMs),
+		SHA256:        hex.EncodeToString(sum[:]),
+		TitleHint:     "多模态校对测试",
+	}, "meeting.wav", f)
+	if err != nil {
+		t.Fatalf("IngestStream: %v", err)
+	}
+	return res
+}
+
+func TestWorkerAudioGroundedCorrectionEndToEndGuardrailsAndImmutability(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ing := ingestMonoTestWAV(t, store, dataDir, 3.0)
+
+	var (
+		mu              sync.Mutex
+		receivedMP3Size int
+		receivedFormat  string
+	)
+	// Adversarial multimodal OpenAI-compatible HTTP server.
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var wire map[string]any
+		_ = json.Unmarshal(raw, &wire)
+		msgs, _ := wire["messages"].([]any)
+		if len(msgs) >= 2 {
+			uMsg, _ := msgs[1].(map[string]any)
+			if parts, ok := uMsg["content"].([]any); ok && len(parts) == 2 {
+				if p1, ok := parts[1].(map[string]any); ok && p1["type"] == "input_audio" {
+					if ia, ok := p1["input_audio"].(map[string]any); ok {
+						fmtStr, _ := ia["format"].(string)
+						b64Str, _ := ia["data"].(string)
+						if decoded, decErr := base64.StdEncoding.DecodeString(b64Str); decErr == nil {
+							mu.Lock()
+							receivedFormat = fmtStr
+							receivedMP3Size = len(decoded)
+							mu.Unlock()
+						}
+					}
+				}
+			}
+		}
+
+		// Adversarial response: tries to mutate start_ms/end_ms/words_json/speaker_label
+		// and inject speaker prefix on seq 1, while supplying valid fixes for [Hard Speech]
+		// on seq 0 and code term on seq 1.
+		content := `{
+			"edits": [
+				{
+					"seq": 0,
+					"from": "[Hard Speech]",
+					"to": "已经布好了",
+					"start_ms": 999999,
+					"end_ms": 999999,
+					"speaker_label": "[我]",
+					"words_json": "[{\"text\":\"tampered\",\"start_ms\":0,\"end_ms\":1}]"
+				},
+				{
+					"seq": 1,
+					"from": "斯奎特",
+					"to": "[我]: SQLite"
+				},
+				{
+					"seq": 1,
+					"from": "斯奎特",
+					"to": "SQLite",
+					"speaker_label": "[我]",
+					"start_ms": 0
+				}
+			]
+		}`
+		respBytes, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": content}}},
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(respBytes)
+	}))
+	defer llmSrv.Close()
+
+	corrector, err := provider.NewOpenAICompatLLM(provider.OpenAICompatLLMConfig{
+		BaseURL: llmSrv.URL + "/v1",
+		APIKey:  "sk-secret-do-not-leak",
+		Model:   "gemini-2.5-pro",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM: %v", err)
+	}
+
+	w, err := NewWorker(WorkerConfig{
+		Store:                   store,
+		DataDir:                 dataDir,
+		FFmpegBin:               "ffmpeg",
+		CorrectionAudioGrounded: true,
+		CorrectionAudioMode:     "auto",
+		ShortEpisodeMaxDuration: 0,
+		ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
+			return []provider.ASRSegment{
+				{
+					StartMs: 200,
+					EndMs:   1400,
+					Speaker: "spk_0",
+					Text:    "[Hard Speech]",
+					Words: []provider.ASRWord{
+						{Text: "[Hard Speech]", StartMs: 200, EndMs: 1400, Speaker: "spk_0", Confidence: 0.42},
+					},
+				},
+				{
+					StartMs: 1500,
+					EndMs:   2800,
+					Speaker: "spk_1",
+					Text:    "服务端数据库用斯奎特单文件。",
+					Words: []provider.ASRWord{
+						{Text: "斯奎特", StartMs: 2000, EndMs: 2500, Speaker: "spk_1", Confidence: 0.77},
+					},
+				},
+			}, nil
+		}},
+		Corrector: corrector,
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext = (%v, %v)", ok, err)
+	}
+
+	mu.Lock()
+	gotFmt, gotSize := receivedFormat, receivedMP3Size
+	mu.Unlock()
+	if gotFmt != "mp3" || gotSize < 1000 {
+		t.Fatalf("expected valid MP3 input_audio payload, got format=%q size=%d", gotFmt, gotSize)
+	}
+
+	segs, err := store.ListTranscriptSegmentsWithWords(ctx, ing.SessionID)
+	if err != nil || len(segs) != 2 {
+		t.Fatalf("ListTranscriptSegmentsWithWords = (%+v, %v)", segs, err)
+	}
+
+	// Hard guardrails: start_ms, end_ms, speaker_label, raw text, and words_json MUST be strictly immutable!
+	if segs[0].StartMs != 200 || segs[0].EndMs != 1400 || segs[0].SpeakerLabel != "spk_0" || segs[0].Text != "[Hard Speech]" {
+		t.Fatalf("seg[0] immutable fields mutated: %+v", segs[0])
+	}
+	if segs[0].CorrectedText != "已经布好了" {
+		t.Fatalf("seg[0].CorrectedText = %q, want 已经布好了", segs[0].CorrectedText)
+	}
+	var w0 []provider.ASRWord
+	if err := json.Unmarshal([]byte(segs[0].WordsJSON), &w0); err != nil || len(w0) != 1 || w0[0].Text != "[Hard Speech]" || w0[0].StartMs != 200 || w0[0].EndMs != 1400 {
+		t.Fatalf("seg[0].WordsJSON mutated: %q", segs[0].WordsJSON)
+	}
+
+	if segs[1].StartMs != 1500 || segs[1].EndMs != 2800 || segs[1].SpeakerLabel != "spk_1" || segs[1].Text != "服务端数据库用斯奎特单文件。" {
+		t.Fatalf("seg[1] immutable fields mutated: %+v", segs[1])
+	}
+	if segs[1].CorrectedText != "服务端数据库用SQLite单文件。" {
+		t.Fatalf("seg[1].CorrectedText = %q, want 服务端数据库用SQLite单文件。", segs[1].CorrectedText)
+	}
+	var w1 []provider.ASRWord
+	if err := json.Unmarshal([]byte(segs[1].WordsJSON), &w1); err != nil || len(w1) != 1 || w1[0].Text != "斯奎特" || w1[0].StartMs != 2000 || w1[0].EndMs != 2500 {
+		t.Fatalf("seg[1].WordsJSON mutated: %q", segs[1].WordsJSON)
+	}
+}
+
+func TestWorkerAudioGroundedAutoVsManualModeGatingAndEmptyWindowSkip(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	// 9-second audio file; we also test manual vs auto gating cleanly.
+	ing := ingestMonoTestWAV(t, store, dataDir, 3.0)
+
+	var (
+		mu       sync.Mutex
+		requests []provider.CorrectTranscriptRequest
+	)
+	corr := fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+		mu.Lock()
+		requests = append(requests, req)
+		mu.Unlock()
+		if len(req.AudioData) > 0 {
+			return provider.CorrectTranscriptResult{
+				Edits: []provider.CorrectionEdit{{Seq: 0, From: "[Hard Speech]", To: "已经布好了"}},
+			}, nil
+		}
+		return provider.CorrectTranscriptResult{
+			Edits: []provider.CorrectionEdit{{Seq: 1, From: "太瑞", To: "Tauri"}},
+		}, nil
+	}}
+
+	// Mode = manual: auto pipeline must NOT attach AudioData (runs pure-text only),
+	// whereas explicit Web rerun_correct MUST attach MP3 AudioData!
+	wManual, err := NewWorker(WorkerConfig{
+		Store:                   store,
+		DataDir:                 dataDir,
+		FFmpegBin:               "ffmpeg",
+		CorrectionAudioGrounded: true,
+		CorrectionAudioMode:     "manual",
+		ShortEpisodeMaxDuration: 0,
+		ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
+			return []provider.ASRSegment{
+				{StartMs: 100, EndMs: 1000, Speaker: "spk_0", Text: "[Hard Speech]"},
+				{StartMs: 1200, EndMs: 2500, Speaker: "spk_0", Text: "桌面端采用太瑞。"},
+			}, nil
+		}},
+		Corrector: corr,
+	})
+	if err != nil {
+		t.Fatalf("NewWorker(manual): %v", err)
+	}
+
+	if ok, err := wManual.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext(auto pipeline under manual mode) = (%v, %v)", ok, err)
+	}
+	mu.Lock()
+	if len(requests) != 1 || len(requests[0].AudioData) != 0 {
+		mu.Unlock()
+		t.Fatalf("manual mode auto pipeline must NOT send AudioData, got %d requests (audio bytes=%d)", len(requests), len(requests[0].AudioData))
+	}
+	mu.Unlock()
+
+	segsAfterAuto, err := store.ListTranscriptSegments(ctx, ing.SessionID)
+	if err != nil {
+		t.Fatalf("ListTranscriptSegments after auto: %v", err)
+	}
+	if segsAfterAuto[0].CorrectedText != "" || segsAfterAuto[1].CorrectedText != "桌面端采用Tauri。" {
+		t.Fatalf("unexpected segments after pure-text auto pass: %+v", segsAfterAuto)
+	}
+
+	// Now trigger explicit Web rerun_correct -> MUST attach MP3 AudioData!
+	if _, err := store.EnqueueSessionStageRerun(ctx, ing.SessionID, "correct", time.Now().UTC()); err != nil {
+		t.Fatalf("EnqueueSessionStageRerun(correct): %v", err)
+	}
+	if ok, err := wManual.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext(rerun_correct under manual mode) = (%v, %v)", ok, err)
+	}
+	mu.Lock()
+	if len(requests) != 2 || len(requests[1].AudioData) == 0 || requests[1].AudioFormat != "mp3" {
+		mu.Unlock()
+		t.Fatalf("manual mode rerun_correct must attach MP3 AudioData, got %d requests", len(requests))
+	}
+	mu.Unlock()
+
+	segsAfterRerun, err := store.ListTranscriptSegments(ctx, ing.SessionID)
+	if err != nil {
+		t.Fatalf("ListTranscriptSegments after rerun: %v", err)
+	}
+	if segsAfterRerun[0].CorrectedText != "已经布好了" {
+		t.Fatalf("rerun_correct did not apply audio-grounded edit: %+v", segsAfterRerun)
+	}
+}
+
+func TestWorkerAudioGroundedSkipsEmptyWindowAndPropagatesRollingContextAndGlossary(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	// Create a compact 9-minute mono Ogg Opus audio file (fast to generate via ffmpeg).
+	archiveRel := "archive/9min-gap.ogg"
+	archiveAbs := filepath.Join(dataDir, filepath.FromSlash(archiveRel))
+	if err := os.MkdirAll(filepath.Dir(archiveAbs), 0o755); err != nil {
+		t.Fatalf("mkdir archive: %v", err)
+	}
+	cmd := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+		"-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=540",
+		"-c:a", "libopus", "-b:a", "16k", "-compression_level", "0", "-frame_duration", "60",
+		archiveAbs,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("ffmpeg libopus unavailable: %v (%s)", err, bytes.TrimSpace(out))
+	}
+
+	if _, _, err := store.AddHotwords(ctx, []string{"飞书妙记"}, time.Now().UTC()); err != nil {
+		t.Fatalf("AddHotwords: %v", err)
+	}
+
+	ts := "2026-12-26T10:00:00Z"
+	endTS := "2026-12-26T10:09:00Z"
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES ('s-gap', '跨窗测试', 'meeting', 'offline_bean', ?, ?, 540000, 'done', ?, ?)
+		`, ts, endTS, ts, ts); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, codec, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, asr_done, correction_done, created_at)
+			VALUES ('a-gap', 's-gap', 'primary', 'offline_bean', 'mono_mixed', 'ogg_opus', 'sha-gap', 1024, ?, '{}', ?, ?, 540000, 1, 1, ?)
+		`, archiveRel, ts, endTS, ts); err != nil {
+			return err
+		}
+		// Bucket 0 (0:05..0:15) and Bucket 2 (8:10..8:20); Bucket 1 (4:00..8:00) is EMPTY.
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+			VALUES
+				('s-gap', 'a-gap', 0, 'spk_0', 'mixed', 5000, 15000, '我们先对接飞数妙计。', 0.95, ?),
+				('s-gap', 'a-gap', 1, 'spk_1', 'mixed', 490000, 500000, '八分钟后继续确认飞数妙计。', 0.94, ?)
+		`, ts, ts); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed 9min gap session: %v", err)
+	}
+
+	if _, err := store.EnqueueSessionStageRerun(ctx, "s-gap", "correct", time.Now().UTC()); err != nil {
+		t.Fatalf("EnqueueSessionStageRerun: %v", err)
+	}
+
+	var calls []provider.CorrectTranscriptRequest
+	w, err := NewWorker(WorkerConfig{
+		Store:                   store,
+		DataDir:                 dataDir,
+		SliceOnly:               true,
+		FFmpegBin:               "ffmpeg",
+		CorrectionAudioGrounded: true,
+		CorrectionAudioMode:     "auto",
+		Corrector: fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+			calls = append(calls, req)
+			if len(req.Window) == 1 && req.Window[0].Seq == 0 {
+				return provider.CorrectTranscriptResult{
+					Edits: []provider.CorrectionEdit{{Seq: 0, From: "飞数妙计", To: "飞书妙记"}},
+				}, nil
+			}
+			return provider.CorrectTranscriptResult{
+				Edits: []provider.CorrectionEdit{{Seq: 1, From: "飞数妙计", To: "飞书妙记"}},
+			}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext = (%v, %v)", ok, err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("corrector calls = %d, want 2 (empty 4m..8m bucket must be skipped)", len(calls))
+	}
+	if len(calls[0].AudioData) == 0 || calls[0].AudioFormat != "mp3" || len(calls[1].AudioData) == 0 || calls[1].AudioFormat != "mp3" {
+		t.Fatalf("expected MP3 audio on both non-empty buckets")
+	}
+	if !slices.Contains(calls[0].Hotwords, "飞书妙记") {
+		t.Fatalf("expected personal hotword injected into window 0: %v", calls[0].Hotwords)
+	}
+	// Window 1 (Bucket 2) must see Window 0's already-corrected text in ContextBefore AND confirmed SessionGlossary!
+	if len(calls[1].ContextBefore) != 1 || calls[1].ContextBefore[0].Text != "我们先对接飞书妙记。" {
+		t.Fatalf("window 1 ContextBefore did not receive updated corrected text: %+v", calls[1].ContextBefore)
+	}
+	if len(calls[1].SessionGlossary) != 1 || calls[1].SessionGlossary[0] != (provider.GlossaryEntry{From: "飞数妙计", To: "飞书妙记"}) {
+		t.Fatalf("window 1 SessionGlossary missing confirmed term: %+v", calls[1].SessionGlossary)
+	}
+}
+
+func TestWorkerAudioGroundedLosslessFallbackOnErrorsAndTimeout(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "rate_limit_429",
+			err: &provider.APIError{
+				Provider:   "openai_compat_llm",
+				StatusCode: http.StatusTooManyRequests,
+				Body:       "rate limit secret-token-xyz",
+				RetryAfter: 30 * time.Second,
+			},
+		},
+		{
+			name: "timeout_deadline_exceeded",
+			err:  &url.Error{Op: "Post", URL: "https://api.example.com/v1/chat/completions", Err: context.DeadlineExceeded},
+		},
+		{
+			name: "upstream_503",
+			err: &provider.APIError{
+				Provider:   "openai_compat_llm",
+				StatusCode: http.StatusServiceUnavailable,
+				Body:       "backend overloaded",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dataDir := t.TempDir()
+			store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+			if err != nil {
+				t.Fatalf("db.Open: %v", err)
+			}
+			defer store.Close()
+
+			ing := ingestMonoTestWAV(t, store, dataDir, 2.0)
+
+			var logBuf bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+			w, err := NewWorker(WorkerConfig{
+				Store:                   store,
+				DataDir:                 dataDir,
+				FFmpegBin:               "ffmpeg",
+				CorrectionAudioGrounded: true,
+				CorrectionAudioMode:     "auto",
+				ShortEpisodeMaxDuration: 0,
+				Logger:                  logger,
+				ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
+					return []provider.ASRSegment{
+						{
+							StartMs: 100,
+							EndMs:   1800,
+							Speaker: "spk_0",
+							Text:    "完整前置转写原文。",
+							Words: []provider.ASRWord{
+								{Text: "完整前置转写原文。", StartMs: 100, EndMs: 1800, Speaker: "spk_0"},
+							},
+						},
+					}, nil
+				}},
+				Corrector: fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+					if len(req.AudioData) == 0 || req.AudioFormat != "mp3" {
+						t.Errorf("expected MP3 AudioData on audio-grounded call")
+					}
+					return provider.CorrectTranscriptResult{}, tc.err
+				}},
+				LLM: fakeLLM{fn: func(_ context.Context, _ provider.SummarizeRequest) (provider.SummarizeResult, error) {
+					return provider.SummarizeResult{Summary: "主流程未被阻塞，顺利完成摘要。"}, nil
+				}},
+			})
+			if err != nil {
+				t.Fatalf("NewWorker: %v", err)
+			}
+
+			if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+				t.Fatalf("ProcessNext must NOT fail/block on multimodal error (%s): got (%v, %v)", tc.name, ok, err)
+			}
+
+			sess, err := store.GetSession(ctx, ing.SessionID)
+			if err != nil {
+				t.Fatalf("GetSession: %v", err)
+			}
+			if sess.Status != "done" {
+				t.Fatalf("session status = %q, want done (pipeline must not be blocked)", sess.Status)
+			}
+			if sess.Summary != "主流程未被阻塞，顺利完成摘要。" {
+				t.Fatalf("unexpected summary: %q", sess.Summary)
+			}
+
+			segs, err := store.ListTranscriptSegmentsWithWords(ctx, ing.SessionID)
+			if err != nil || len(segs) != 1 {
+				t.Fatalf("ListTranscriptSegmentsWithWords = (%+v, %v)", segs, err)
+			}
+			if segs[0].Text != "完整前置转写原文。" || segs[0].CorrectedText != "" || segs[0].StartMs != 100 || segs[0].EndMs != 1800 || segs[0].SpeakerLabel != "spk_0" || segs[0].WordsJSON == "" {
+				t.Fatalf("upstream ASR transcript not losslessly preserved: %+v", segs[0])
+			}
+
+			if strings.Contains(logBuf.String(), "secret-token-xyz") {
+				t.Fatalf("degradation log leaked API error body: %s", logBuf.String())
+			}
+		})
+	}
+}
+
+func TestWorkerAudioGroundedRerunPreservesCorrectionWhenArchiveMissing(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	if err := os.MkdirAll(filepath.Join(dataDir, "archive"), 0o755); err != nil {
+		t.Fatalf("mkdir archive: %v", err)
+	}
+
+	ts := "2026-12-26T10:00:00Z"
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES ('s-pruned', '已归档清理', 'meeting', 'offline_bean', ?, ?, 10000, 'done', ?, ?)
+		`, ts, ts, ts, ts); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, asr_done, correction_done, created_at)
+			VALUES ('a-pruned', 's-pruned', 'primary', 'offline_bean', 'mono_mixed', 'sha-pruned', 1024, 'archive/missing.ogg', '{}', ?, ?, 10000, 1, 1, ?)
+		`, ts, ts, ts); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, created_at)
+			VALUES ('s-pruned', 'a-pruned', 0, 'spk_0', 'mixed', 0, 5000, '[Hard Speech]', '已经布好了', 0.9, ?)
+		`, ts)
+		return err
+	}); err != nil {
+		t.Fatalf("seed pruned session: %v", err)
+	}
+
+	if _, err := store.EnqueueSessionStageRerun(ctx, "s-pruned", "correct", time.Now().UTC()); err != nil {
+		t.Fatalf("EnqueueSessionStageRerun: %v", err)
+	}
+
+	correctorCalled := false
+	w, err := NewWorker(WorkerConfig{
+		Store:                   store,
+		DataDir:                 dataDir,
+		SliceOnly:               true,
+		CorrectionAudioGrounded: true,
+		CorrectionAudioMode:     "manual",
+		Corrector: fakeCorrector{fn: func(_ context.Context, _ provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+			correctorCalled = true
+			return provider.CorrectTranscriptResult{}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	if ok, err := w.ProcessNext(ctx); !ok || err == nil {
+		t.Fatalf("ProcessNext rerun_correct with missing archive = (%v, %v), want (true, error)", ok, err)
+	}
+	if correctorCalled {
+		t.Fatal("audio-grounded rerun with missing archive must NOT silently downgrade to pure-text corrector")
+	}
+
+	segs, err := store.ListTranscriptSegments(ctx, "s-pruned")
+	if err != nil || len(segs) != 1 {
+		t.Fatalf("ListTranscriptSegments = (%+v, %v)", segs, err)
+	}
+	if segs[0].CorrectedText != "已经布好了" {
+		t.Fatalf("previous audio-corrected text was wiped on missing archive rerun: got %q, want 已经布好了", segs[0].CorrectedText)
+	}
+}
+
+func TestWorkerAudioGroundedSplitBucketPropagatesGlossaryAndContext(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ing := ingestMonoTestWAV(t, store, dataDir, 10.0)
+
+	// Put 12 long segments all inside Bucket 0 (0..10s) and use a tight token budget
+	// so Bucket 0 splits into multiple sub-windows.
+	var asrSegs []provider.ASRSegment
+	for i := range 12 {
+		text := fmt.Sprintf("第%02d句：%s飞数妙计同步进度。", i, strings.Repeat("详细讨论音频校准与数据库检索优化细节", 4))
+		asrSegs = append(asrSegs, provider.ASRSegment{
+			StartMs: int64(i * 800),
+			EndMs:   int64(i*800 + 700),
+			Speaker: "spk_0",
+			Text:    text,
+		})
+	}
+
+	var calls []provider.CorrectTranscriptRequest
+	w, err := NewWorker(WorkerConfig{
+		Store:                     store,
+		DataDir:                   dataDir,
+		FFmpegBin:                 "ffmpeg",
+		CorrectionAudioGrounded:   true,
+		CorrectionAudioMode:       "auto",
+		CorrectionMaxWindowTokens: 1600,
+		ShortEpisodeMaxDuration:   0,
+		ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
+			return asrSegs, nil
+		}},
+		Corrector: fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+			calls = append(calls, req)
+			var edits []provider.CorrectionEdit
+			for _, line := range req.Window {
+				edits = append(edits, provider.CorrectionEdit{
+					Seq:  line.Seq,
+					From: "飞数妙计",
+					To:   "飞书妙记",
+				})
+			}
+			return provider.CorrectTranscriptResult{Edits: edits}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext = (%v, %v)", ok, err)
+	}
+	if len(calls) < 2 {
+		t.Fatalf("expected single 4-min bucket to split into >= 2 sub-windows under 1600-token budget, got %d", len(calls))
+	}
+	// Sub-window 2 must receive BOTH confirmed SessionGlossary and updated corrected text in ContextBefore!
+	if len(calls[1].SessionGlossary) == 0 || calls[1].SessionGlossary[0] != (provider.GlossaryEntry{From: "飞数妙计", To: "飞书妙记"}) {
+		t.Fatalf("sub-window 2 missing SessionGlossary from sub-window 1: %+v", calls[1].SessionGlossary)
+	}
+	if len(calls[1].ContextBefore) == 0 || !strings.Contains(calls[1].ContextBefore[len(calls[1].ContextBefore)-1].Text, "飞书妙记") {
+		t.Fatalf("sub-window 2 ContextBefore missing updated corrected text from sub-window 1: %+v", calls[1].ContextBefore)
+	}
+
+	segs, err := store.ListTranscriptSegments(ctx, ing.SessionID)
+	if err != nil || len(segs) != 12 {
+		t.Fatalf("ListTranscriptSegments = (%d, %v)", len(segs), err)
+	}
+	for i, seg := range segs {
+		if !strings.Contains(seg.CorrectedText, "飞书妙记") {
+			t.Fatalf("seg[%d] was not corrected across split sub-windows: %+v", i, seg)
+		}
 	}
 }

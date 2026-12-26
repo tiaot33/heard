@@ -25,6 +25,8 @@ const (
 	leftTrackSilentMaxVolumeDB = -65.0
 	minValidOggOpusBytes       = 28
 	asrOpusBitrate             = "40k"
+	correctionAudioMP3Bitrate  = "32k"
+	minValidMP3Bytes           = 16
 )
 
 type DualTrackSplitResult struct {
@@ -264,7 +266,7 @@ func runFFmpeg(ctx context.Context, ffmpegBin string, args []string, op string) 
 
 const hybridAccurateSeekTailMs int64 = 5_000
 
-func buildExtractSpeechClipArgs(inputPath, outPath string, sourceOffsetMs, sourceEndMs int64) []string {
+func buildHybridSeekInputArgs(inputPath string, sourceOffsetMs, sourceEndMs int64) []string {
 	if sourceOffsetMs < 0 {
 		sourceOffsetMs = 0
 	}
@@ -291,7 +293,11 @@ func buildExtractSpeechClipArgs(inputPath, outPath string, sourceOffsetMs, sourc
 	if sourceEndMs > sourceOffsetMs {
 		args = append(args, "-t", formatFFmpegSeconds(sourceEndMs-sourceOffsetMs))
 	}
-	return append(args,
+	return args
+}
+
+func buildExtractSpeechClipArgs(inputPath, outPath string, sourceOffsetMs, sourceEndMs int64) []string {
+	return append(buildHybridSeekInputArgs(inputPath, sourceOffsetMs, sourceEndMs),
 		"-ac", "1",
 		"-ar", "16000",
 		"-c:a", "libopus",
@@ -311,6 +317,57 @@ func ExtractSpeechClipOpus(ctx context.Context, ffmpegBin, inputPath, outPath st
 
 	if err := verifyOggOpusFile(outPath); err != nil {
 		return fmt.Errorf("ffmpeg produced invalid speech clip %s: %w", filepath.Base(outPath), err)
+	}
+	return nil
+}
+
+func buildExtractAudioClipMP3Args(inputPath, outPath string, sourceOffsetMs, sourceEndMs int64) []string {
+	return append(buildHybridSeekInputArgs(inputPath, sourceOffsetMs, sourceEndMs),
+		"-ac", "1",
+		"-ar", "16000",
+		"-c:a", "libmp3lame",
+		"-b:a", correctionAudioMP3Bitrate,
+		"-f", "mp3",
+		outPath,
+	)
+}
+
+func verifyMP3File(p string) error {
+	info, err := os.Stat(p)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() < minValidMP3Bytes {
+		return fmt.Errorf("file size %d too small", info.Size())
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var magic [3]byte
+	if _, err := io.ReadFull(f, magic[:]); err != nil {
+		return err
+	}
+	isID3 := magic[0] == 'I' && magic[1] == 'D' && magic[2] == '3'
+	isMPEGFrameSync := magic[0] == 0xFF && (magic[1]&0xE0) == 0xE0
+	if !isID3 && !isMPEGFrameSync {
+		return fmt.Errorf("unexpected MP3 header bytes %x", magic[:])
+	}
+	return nil
+}
+
+// ExtractAudioClipMP3 slices a contiguous interval [sourceOffsetMs, sourceEndMs) using
+// hybrid exact -ss seeking (never atrim+concat silence splicing) and encodes it as
+// 16kHz mono 32kbps MP3 for OpenAI-compatible multimodal input_audio requests.
+func ExtractAudioClipMP3(ctx context.Context, ffmpegBin, inputPath, outPath string, sourceOffsetMs, sourceEndMs int64) error {
+	ffmpegBin = cmp.Or(strings.TrimSpace(ffmpegBin), "ffmpeg")
+	args := buildExtractAudioClipMP3Args(inputPath, outPath, sourceOffsetMs, sourceEndMs)
+	if err := runFFmpeg(ctx, ffmpegBin, args, "ffmpeg extract mp3 clip"); err != nil {
+		return err
+	}
+	if err := verifyMP3File(outPath); err != nil {
+		return fmt.Errorf("ffmpeg produced invalid MP3 clip %s: %w", filepath.Base(outPath), err)
 	}
 	return nil
 }

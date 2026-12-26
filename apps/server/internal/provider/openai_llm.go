@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
@@ -51,6 +52,19 @@ const (
 4. from 必须是对应 seq 原文中精确连续出现的短词组（优先使用 2~6 字的局部词组，避免单个模糊汉字，不要输出整句），to 为对应的修正词组。
 5. 如提供了记录元信息、个人热词词表或本段前序已确认术语，请结合其保持全程人名、项目名与专有名词拼写一致。
 6. 严禁润色口语风格、改写句式、合并或拆分句子，严禁编造事实。`
+	CorrectAudioSystemPrompt = `你是一个极度克制的中文与中英混排多模态语音转写错别字校正助手。你会同时收到本窗口对应的连续原声音频与前置 ASR 逐字稿，请边听原声边对照“待校正窗口”的逐字稿，输出一个合法的 JSON 对象（不要输出任何额外说明或 Markdown 代码块），字段结构如下：
+{
+  "edits": [
+    {"seq": 12, "from": "原文中的错别字词组", "to": "修正后的词组"}
+  ]
+}
+硬性规则（严禁违反）：
+1. 锁定时间戳：严禁修改、重算或输出任何 segment 的 start_ms、end_ms 或词级时间戳（words_json），仅输出针对原有 seq 的稀疏文本替换（from -> to）。
+2. 严禁擅改说话人：说话人归属权完全归前置 ASR 与声纹系统，严禁修改、猜测或覆写任何 speaker_label（如 [我]、spk_0、spk_1），严禁在 to 中加入说话人前缀（如 “[我]: ”、“spk_0: ”）或 “[seq=...]”。
+3. 仅允许针对“待校正窗口”中的 seq 修正听错文字、同音错词、专有名词、热词、英文/代码术语，以及结合原声还原 [Hard Speech] 或远场含糊口语中的明显错漏；前文与后文上下文仅供理解语义，严禁修改。
+4. 如果当前窗口没有需要纠正的错误，或原声确实模糊无法确定，必须保持原文不要编造，无修改时返回 {"edits": []}。
+5. from 必须是对应 seq 原文中精确连续出现的短词组（优先使用 2~6 字的局部词组，必要时可整体替换 [Hard Speech] 占位符，避免单个模糊汉字，不要整句改写），to 为对应的修正词组。
+6. 如提供了记录元信息、个人热词词表或本段前序已确认术语，请结合其保持全程人名、项目名与专有名词拼写一致；严禁润色口语风格、改写句式、合并或拆分句子。`
 	CorrectContextBeforeHeader = "前文上下文（仅供理解，禁止修改）：\n"
 	CorrectContextAfterHeader  = "\n后文上下文（仅供理解，禁止修改）：\n"
 )
@@ -198,9 +212,71 @@ type openAIResponseFmt struct {
 	Type string `json:"type"`
 }
 
+type openAIChatInputAudio struct {
+	Data   string `json:"data"`
+	Format string `json:"format"`
+}
+
+type openAIChatContentPart struct {
+	Type       string                `json:"type"`
+	Text       string                `json:"text,omitempty"`
+	InputAudio *openAIChatInputAudio `json:"input_audio,omitempty"`
+}
+
 type openAIChatMessage struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role    string                  `json:"role"`
+	Content string                  `json:"content"`
+	Parts   []openAIChatContentPart `json:"-"`
+}
+
+func (m openAIChatMessage) MarshalJSON() ([]byte, error) {
+	if len(m.Parts) > 0 {
+		return json.Marshal(struct {
+			Role    string                  `json:"role"`
+			Content []openAIChatContentPart `json:"content"`
+		}{
+			Role:    m.Role,
+			Content: m.Parts,
+		})
+	}
+	return json.Marshal(struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	}{
+		Role:    m.Role,
+		Content: m.Content,
+	})
+}
+
+func (m *openAIChatMessage) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Role    string         `json:"role"`
+		Content jsontext.Value `json:"content"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	m.Role = raw.Role
+	m.Content = ""
+	m.Parts = nil
+	trimmed := bytes.TrimSpace(raw.Content)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if trimmed[0] == '[' {
+		var parts []openAIChatContentPart
+		if err := json.Unmarshal(trimmed, &parts); err != nil {
+			return err
+		}
+		m.Parts = parts
+		return nil
+	}
+	var text string
+	if err := json.Unmarshal(trimmed, &text); err != nil {
+		return err
+	}
+	m.Content = text
+	return nil
 }
 
 type openAIChatResponse struct {
@@ -217,7 +293,11 @@ func (c *OpenAICompatLLM) Summarize(ctx context.Context, req SummarizeRequest) (
 		return SummarizeResult{}, nil
 	}
 
-	rawJSON, err := c.chatCompletionJSON(ctx, summarizeSystemPrompt, buildSummarizeUserPrompt(req), 0.2)
+	userMsg := openAIChatMessage{
+		Role:    "user",
+		Content: buildSummarizeUserPrompt(req),
+	}
+	rawJSON, err := c.chatCompletionJSON(ctx, summarizeSystemPrompt, userMsg, 0.2)
 	if err != nil {
 		return SummarizeResult{}, err
 	}
@@ -238,7 +318,34 @@ func (c *OpenAICompatLLM) CorrectTranscript(ctx context.Context, req CorrectTran
 		return CorrectTranscriptResult{}, nil
 	}
 
-	rawJSON, err := c.chatCompletionJSON(ctx, CorrectSystemPrompt, BuildCorrectUserPrompt(req), 0)
+	sysPrompt := CorrectSystemPrompt
+	userPrompt := BuildCorrectUserPrompt(req)
+	userMsg := openAIChatMessage{
+		Role:    "user",
+		Content: userPrompt,
+	}
+	if len(req.AudioData) > 0 {
+		sysPrompt = CorrectAudioSystemPrompt
+		audioFormat := cmp.Or(strings.ToLower(strings.TrimSpace(req.AudioFormat)), "mp3")
+		userMsg = openAIChatMessage{
+			Role: "user",
+			Parts: []openAIChatContentPart{
+				{
+					Type: "text",
+					Text: userPrompt,
+				},
+				{
+					Type: "input_audio",
+					InputAudio: &openAIChatInputAudio{
+						Data:   base64.StdEncoding.EncodeToString(req.AudioData),
+						Format: audioFormat,
+					},
+				},
+			},
+		}
+	}
+
+	rawJSON, err := c.chatCompletionJSON(ctx, sysPrompt, userMsg, 0)
 	if err != nil {
 		return CorrectTranscriptResult{}, err
 	}
@@ -335,16 +442,16 @@ func isUnsupportedTemperatureError(body string) bool {
 		strings.Contains(lower, "only the default"))
 }
 
-func (c *OpenAICompatLLM) chatCompletionJSON(ctx context.Context, systemPrompt, userPrompt string, defaultTemp float64) (string, error) {
+func (c *OpenAICompatLLM) chatCompletionJSON(ctx context.Context, systemPrompt string, userMsg openAIChatMessage, defaultTemp float64) (string, error) {
 	temp, autoTemp := c.resolveTemperature(defaultTemp)
-	rawJSON, apiErr, err := c.doChatCompletionJSON(ctx, systemPrompt, userPrompt, temp)
+	rawJSON, apiErr, err := c.doChatCompletionJSON(ctx, systemPrompt, userMsg, temp)
 	if err != nil {
 		return "", err
 	}
 	if apiErr != nil {
 		if autoTemp && apiErr.StatusCode == http.StatusBadRequest && isUnsupportedTemperatureError(apiErr.Body) {
 			c.omitAutoTemp.Store(true)
-			retryJSON, retryAPIErr, retryErr := c.doChatCompletionJSON(ctx, systemPrompt, userPrompt, nil)
+			retryJSON, retryAPIErr, retryErr := c.doChatCompletionJSON(ctx, systemPrompt, userMsg, nil)
 			if retryErr != nil {
 				return "", retryErr
 			}
@@ -358,7 +465,7 @@ func (c *OpenAICompatLLM) chatCompletionJSON(ctx context.Context, systemPrompt, 
 	return rawJSON, nil
 }
 
-func (c *OpenAICompatLLM) doChatCompletionJSON(ctx context.Context, systemPrompt, userPrompt string, temperature *float64) (string, *APIError, error) {
+func (c *OpenAICompatLLM) doChatCompletionJSON(ctx context.Context, systemPrompt string, userMsg openAIChatMessage, temperature *float64) (string, *APIError, error) {
 	payload, err := json.Marshal(openAIChatRequest{
 		Model:               c.model,
 		ReasoningEffort:     c.reasoningEffort,
@@ -372,7 +479,7 @@ func (c *OpenAICompatLLM) doChatCompletionJSON(ctx context.Context, systemPrompt
 		},
 		Messages: []openAIChatMessage{
 			{Role: "system", Content: systemPrompt},
-			{Role: "user", Content: userPrompt},
+			userMsg,
 		},
 	})
 	if err != nil {

@@ -1,7 +1,9 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -1768,5 +1770,188 @@ func TestOpenAICompatASRSegmentWordsPassthrough(t *testing.T) {
 	}
 	if segs[1].Words != nil {
 		t.Fatalf("expected segs[1].Words == nil when absent upstream, got %+v", segs[1].Words)
+	}
+}
+
+func TestOpenAICompatLLMCorrectTranscriptAudioGroundedInputAudio(t *testing.T) {
+	ctx := t.Context()
+
+	sampleMP3 := []byte("ID3\x03\x00\x00\x00\x00\x00\x00\xff\xf3\x48\xc4sample-mp3-frame-payload")
+	var (
+		gotRawBody []byte
+		gotReq     openAIChatRequest
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		gotRawBody, _ = io.ReadAll(r.Body)
+		_ = json.Unmarshal(gotRawBody, &gotReq)
+
+		// Adversarial LLM returns extra fields attempting to mutate start_ms, end_ms,
+		// words_json, and speaker_label alongside valid sparse edits.
+		content := `{
+			"edits": [
+				{
+					"seq": 3,
+					"from": "[Hard Speech]",
+					"to": "已经布好了",
+					"start_ms": 99999,
+					"end_ms": 123456,
+					"speaker": "[我]",
+					"speaker_label": "[我]",
+					"words_json": "[]"
+				},
+				{
+					"seq": 4,
+					"from": "挂了",
+					"to": "不喊了"
+				}
+			]
+		}`
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": content}}},
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b)
+	}))
+	defer srv.Close()
+
+	llm, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  "sk-multimodal",
+		Model:   "gemini-2.5-pro",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM: %v", err)
+	}
+
+	res, err := llm.CorrectTranscript(ctx, CorrectTranscriptRequest{
+		SessionTitle: "现场联调",
+		Speakers:     []string{"[我]", "spk_0"},
+		Hotwords:     []string{"Seed-ASR"},
+		Window: []CorrectionLine{
+			{Seq: 3, Speaker: "spk_0", Text: "[Hard Speech]"},
+			{Seq: 4, Speaker: "spk_0", Text: "前面说挂了。"},
+		},
+		AudioData:   sampleMP3,
+		AudioFormat: "", // should default to "mp3"
+	})
+	if err != nil {
+		t.Fatalf("CorrectTranscript(audio): %v", err)
+	}
+
+	if len(gotReq.Messages) != 2 {
+		t.Fatalf("message count = %d, want 2", len(gotReq.Messages))
+	}
+	sysPrompt := gotReq.Messages[0].Content
+	for _, needle := range []string{"锁定时间戳", "start_ms", "words_json", "严禁擅改说话人", "speaker_label", "[Hard Speech]"} {
+		if !strings.Contains(sysPrompt, needle) {
+			t.Errorf("audio system prompt missing hard guardrail %q:\n%s", needle, sysPrompt)
+		}
+	}
+
+	userMsg := gotReq.Messages[1]
+	if userMsg.Content != "" {
+		t.Fatalf("multimodal user message must serialize content as array parts, not string: %q", userMsg.Content)
+	}
+	if len(userMsg.Parts) != 2 {
+		t.Fatalf("user content parts = %d, want 2: %+v", len(userMsg.Parts), userMsg.Parts)
+	}
+	if userMsg.Parts[0].Type != "text" || !strings.Contains(userMsg.Parts[0].Text, "[seq=3] spk_0: [Hard Speech]") {
+		t.Fatalf("unexpected text content part: %+v", userMsg.Parts[0])
+	}
+	if userMsg.Parts[1].Type != "input_audio" || userMsg.Parts[1].InputAudio == nil {
+		t.Fatalf("expected input_audio content part, got %+v", userMsg.Parts[1])
+	}
+	if userMsg.Parts[1].InputAudio.Format != "mp3" {
+		t.Fatalf("input_audio.format = %q, want mp3", userMsg.Parts[1].InputAudio.Format)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(userMsg.Parts[1].InputAudio.Data)
+	if err != nil {
+		t.Fatalf("decode input_audio.data base64: %v", err)
+	}
+	if !bytes.Equal(decoded, sampleMP3) {
+		t.Fatalf("decoded MP3 bytes mismatch: got %x, want %x", decoded, sampleMP3)
+	}
+
+	// Verify wire JSON strictly matches OpenAI input_audio schema.
+	var wire map[string]any
+	if err := json.Unmarshal(gotRawBody, &wire); err != nil {
+		t.Fatalf("unmarshal raw wire JSON: %v", err)
+	}
+	msgs, _ := wire["messages"].([]any)
+	userWire, _ := msgs[1].(map[string]any)
+	partsWire, ok := userWire["content"].([]any)
+	if !ok || len(partsWire) != 2 {
+		t.Fatalf("wire user content is not 2-element array: %#v", userWire["content"])
+	}
+	audioPart, _ := partsWire[1].(map[string]any)
+	if audioPart["type"] != "input_audio" {
+		t.Fatalf("wire part[1].type = %#v, want input_audio", audioPart["type"])
+	}
+	ia, _ := audioPart["input_audio"].(map[string]any)
+	if ia["format"] != "mp3" || ia["data"] != base64.StdEncoding.EncodeToString(sampleMP3) {
+		t.Fatalf("wire input_audio = %#v", ia)
+	}
+
+	// Verify parsed edits contain only seq/from/to (extra fields ignored).
+	if len(res.Edits) != 2 ||
+		res.Edits[0] != (CorrectionEdit{Seq: 3, From: "[Hard Speech]", To: "已经布好了"}) ||
+		res.Edits[1] != (CorrectionEdit{Seq: 4, From: "挂了", To: "不喊了"}) {
+		t.Fatalf("unexpected edits: %+v", res.Edits)
+	}
+}
+
+func TestOpenAICompatLLMCorrectTranscriptAudioUnsupportedTemperatureRetry(t *testing.T) {
+	ctx := t.Context()
+	var calls atomic.Int32
+	var sawInputAudioOnRetry atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		var wire map[string]any
+		_ = json.Unmarshal(raw, &wire)
+		if n == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"param":"temperature","code":"unsupported_value","message":"temperature is not supported"}}`))
+			return
+		}
+		if _, hasTemp := wire["temperature"]; hasTemp {
+			http.Error(w, "temperature should be omitted on retry", http.StatusBadRequest)
+			return
+		}
+		var req openAIChatRequest
+		_ = json.Unmarshal(raw, &req)
+		if len(req.Messages) == 2 && len(req.Messages[1].Parts) == 2 && req.Messages[1].Parts[1].Type == "input_audio" {
+			sawInputAudioOnRetry.Store(true)
+		}
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": `{"edits":[]}`}}},
+		})
+		_, _ = w.Write(b)
+	}))
+	defer srv.Close()
+
+	llm, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  "sk-test",
+		Model:   "custom-multimodal-model",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM: %v", err)
+	}
+	if _, err := llm.CorrectTranscript(ctx, CorrectTranscriptRequest{
+		Window:      []CorrectionLine{{Seq: 0, Speaker: "spk_0", Text: "测试"}},
+		AudioData:   []byte("ID3\x03\x00\x00\x00\x00\x00\x00\xff\xf3\x48\xc4payload"),
+		AudioFormat: "mp3",
+	}); err != nil {
+		t.Fatalf("CorrectTranscript retry: %v", err)
+	}
+	if calls.Load() != 2 || !sawInputAudioOnRetry.Load() {
+		t.Fatalf("expected 2 calls with input_audio preserved on retry, got calls=%d sawAudio=%v", calls.Load(), sawInputAudioOnRetry.Load())
 	}
 }

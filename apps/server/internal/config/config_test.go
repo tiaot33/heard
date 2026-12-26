@@ -1194,3 +1194,80 @@ func TestLoadLLMAndCorrectionParamsEnvFlagsInheritanceAndValidation(t *testing.T
 		})
 	}
 }
+
+func TestLoadCorrectionAudioGroundedAndModeConfig(t *testing.T) {
+	baseEnv := func(extra map[string]string) func(string) string {
+		m := map[string]string{
+			"HEARD_AUTH_TOKEN":   "tok",
+			"HEARD_LLM_BASE_URL": "https://api.example.com/v1",
+			"HEARD_LLM_API_KEY":  "sk-llm",
+			"HEARD_LLM_MODEL":    "gemini-2.5-pro",
+		}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return func(k string) string { return m[k] }
+	}
+
+	// 1. Defaults: audio_grounded=false, audio_mode=auto.
+	defCfg, err := Load(nil, baseEnv(nil))
+	if err != nil {
+		t.Fatalf("Load default: %v", err)
+	}
+	if defCfg.CorrectionAudioGrounded {
+		t.Fatal("default CorrectionAudioGrounded = true, want false")
+	}
+	if defCfg.CorrectionAudioMode != "auto" || defCfg.EffectiveCorrectionAudioMode() != "auto" {
+		t.Fatalf("default CorrectionAudioMode = %q, want auto", defCfg.CorrectionAudioMode)
+	}
+
+	// 2. Env overrides and case normalization.
+	envCfg, err := Load(nil, baseEnv(map[string]string{
+		"HEARD_CORRECTION_AUDIO_GROUNDED": "true",
+		"HEARD_CORRECTION_AUDIO_MODE":     "  MANUAL ",
+	}))
+	if err != nil {
+		t.Fatalf("Load env audio correction: %v", err)
+	}
+	if !envCfg.CorrectionAudioGrounded {
+		t.Fatal("expected CorrectionAudioGrounded=true from env")
+	}
+	if envCfg.CorrectionAudioMode != "manual" || envCfg.EffectiveCorrectionAudioMode() != "manual" {
+		t.Fatalf("CorrectionAudioMode = %q, want manual", envCfg.CorrectionAudioMode)
+	}
+
+	// 3. CLI flags override env.
+	cliCfg, err := Load(
+		[]string{"--correction-audio-grounded=false", "--correction-audio-mode=auto"},
+		baseEnv(map[string]string{
+			"HEARD_CORRECTION_AUDIO_GROUNDED": "true",
+			"HEARD_CORRECTION_AUDIO_MODE":     "manual",
+		}),
+	)
+	if err != nil {
+		t.Fatalf("Load CLI override: %v", err)
+	}
+	if cliCfg.CorrectionAudioGrounded {
+		t.Fatal("expected CLI --correction-audio-grounded=false to override env")
+	}
+	if cliCfg.CorrectionAudioMode != "auto" {
+		t.Fatalf("expected CLI --correction-audio-mode=auto to override env, got %q", cliCfg.CorrectionAudioMode)
+	}
+
+	// 4. Validation rejects invalid audio_mode and invalid audio_grounded bool.
+	for _, tc := range []struct {
+		name string
+		args []string
+		env  map[string]string
+	}{
+		{name: "invalid env audio_mode", env: map[string]string{"HEARD_CORRECTION_AUDIO_MODE": "always"}},
+		{name: "invalid flag audio_mode", args: []string{"--correction-audio-mode", "on_demand"}},
+		{name: "invalid env audio_grounded", env: map[string]string{"HEARD_CORRECTION_AUDIO_GROUNDED": "maybe"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Load(tc.args, baseEnv(tc.env)); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}

@@ -124,6 +124,8 @@ type CorrectTranscriptRequest struct {
 	ContextBefore   []CorrectionLine
 	Window          []CorrectionLine
 	ContextAfter    []CorrectionLine
+	AudioData       []byte
+	AudioFormat     string
 }
 
 type CorrectionEdit struct {

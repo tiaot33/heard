@@ -371,7 +371,7 @@ func TestApplySparseCorrectionsMultiOccurrenceGuards(t *testing.T) {
 		{Seq: 5, From: "在", To: "再"},
 	}
 
-	applied, confirmed, rejected := applySparseCorrectionsWithGlossary(window, edits)
+	applied, confirmed, rejected := applySparseCorrectionsWithGlossary(window, edits, false)
 	if got := applied[1]; got != "我们用飞书同步文档，然后用飞书发通知，最后再看飞书日历。" {
 		t.Fatalf("applied[1] = %q", got)
 	}
@@ -640,5 +640,187 @@ func TestApplySparseCorrectionsShortUtteranceAndContextBeforeEffectiveText(t *te
 	lines := toCorrectionLines(prevSegs)
 	if len(lines) != 1 || lines[0].Text != "我们用Tauri开发桌面端" {
 		t.Fatalf("toCorrectionLines did not use EffectiveText: %+v", lines)
+	}
+}
+
+func TestBuildAudioCorrectionWindows4MinContiguousAndEmptySkipping(t *testing.T) {
+	if AudioCorrectionWindowDuration != 4*time.Minute {
+		t.Fatalf("AudioCorrectionWindowDuration = %v, want 4m", AudioCorrectionWindowDuration)
+	}
+	if got := BuildAudioCorrectionBuckets(nil, 0, 0); got != nil {
+		t.Fatalf("empty segments = %+v, want nil", got)
+	}
+
+	// 12m30s recording with:
+	// - Bucket 0 [0:00..4:00): seq 0 (0:10..0:25), seq 1 straddling boundary (3:58..4:05)
+	// - Bucket 1 [4:00..8:00): ZERO segments -> MUST BE SKIPPED!
+	// - Bucket 2 [8:00..12:00): seq 2 (8:10..8:20), seq 3 (11:40..11:55)
+	// - Bucket 3 [12:00..12:30): seq 4 (12:05..12:20), clamped to assetDurationMs=750_000
+	segs := []db.TranscriptSegment{
+		{Seq: 0, SpeakerLabel: "[我]", StartMs: 10_000, EndMs: 25_000, Text: "开场讨论飞数妙计。"},
+		{Seq: 1, SpeakerLabel: "spk_0", StartMs: 238_000, EndMs: 245_000, Text: "这里跨了四分钟边界。"},
+		{Seq: 2, SpeakerLabel: "spk_0", StartMs: 490_000, EndMs: 500_000, Text: "[Hard Speech]"},
+		{Seq: 3, SpeakerLabel: "[我]", StartMs: 700_000, EndMs: 715_000, Text: "确认接入太瑞框架。"},
+		{Seq: 4, SpeakerLabel: "spk_0", StartMs: 725_000, EndMs: 740_000, Text: "最后收尾总结。"},
+	}
+
+	wins := BuildAudioCorrectionWindows(segs, 0, 750_000, CorrectionWindowOptions{
+		PromptOverhead: provider.CorrectTranscriptRequest{
+			SessionTitle: "架构同步",
+			Hotwords:     []string{"飞书妙记", "Tauri"},
+			SessionGlossary: []provider.GlossaryEntry{
+				{From: "太瑞", To: "Tauri"},
+			},
+		},
+	})
+	if len(wins) != 3 {
+		t.Fatalf("len(wins) = %d, want 3 (bucket 1 empty must be skipped): %+v", len(wins), wins)
+	}
+
+	// Window 0: [0, 245_000] (extended to cover straddling seq 1 end)
+	if wins[0].AudioStartMs != 0 || wins[0].AudioEndMs != 245_000 {
+		t.Fatalf("win[0] audio = [%d, %d], want [0, 245000]", wins[0].AudioStartMs, wins[0].AudioEndMs)
+	}
+	if len(wins[0].Segments) != 2 || wins[0].Segments[0].Seq != 0 || wins[0].Segments[1].Seq != 1 {
+		t.Fatalf("win[0] segments = %+v", wins[0].Segments)
+	}
+	if len(wins[0].ContextBefore) != 0 || len(wins[0].ContextAfter) != 3 || wins[0].ContextAfter[0].Seq != 2 {
+		t.Fatalf("win[0] context mismatch: before=%d after=%d", len(wins[0].ContextBefore), len(wins[0].ContextAfter))
+	}
+
+	// Window 1 (Bucket 2): [480_000, 720_000]
+	if wins[1].AudioStartMs != 480_000 || wins[1].AudioEndMs != 720_000 {
+		t.Fatalf("win[1] audio = [%d, %d], want [480000, 720000]", wins[1].AudioStartMs, wins[1].AudioEndMs)
+	}
+	if len(wins[1].Segments) != 2 || wins[1].Segments[0].Seq != 2 || wins[1].Segments[1].Seq != 3 {
+		t.Fatalf("win[1] segments = %+v", wins[1].Segments)
+	}
+	if len(wins[1].ContextBefore) != 2 || wins[1].ContextBefore[1].Seq != 1 {
+		t.Fatalf("win[1] ContextBefore mismatch: %+v", wins[1].ContextBefore)
+	}
+	if len(wins[1].ContextAfter) != 1 || wins[1].ContextAfter[0].Seq != 4 {
+		t.Fatalf("win[1] ContextAfter mismatch: %+v", wins[1].ContextAfter)
+	}
+	if len(wins[1].Hotwords) != 2 || len(wins[1].SessionGlossary) != 1 {
+		t.Fatalf("win[1] hotwords/glossary not injected: hw=%v gl=%v", wins[1].Hotwords, wins[1].SessionGlossary)
+	}
+
+	// Window 2 (Bucket 3): [720_000, 750_000] (clamped to assetDurationMs)
+	if wins[2].AudioStartMs != 720_000 || wins[2].AudioEndMs != 750_000 {
+		t.Fatalf("win[2] audio = [%d, %d], want [720000, 750000]", wins[2].AudioStartMs, wins[2].AudioEndMs)
+	}
+	if len(wins[2].Segments) != 1 || wins[2].Segments[0].Seq != 4 {
+		t.Fatalf("win[2] segments = %+v", wins[2].Segments)
+	}
+	if len(wins[2].ContextAfter) != 0 || len(wins[2].ContextBefore) != 4 {
+		t.Fatalf("win[2] context mismatch: before=%d after=%d", len(wins[2].ContextBefore), len(wins[2].ContextAfter))
+	}
+
+	// Multi-chunk assetOffsetMs shift: chunk 1 starts at 5m (300_000ms) with duration 60s.
+	chunkSegs := []db.TranscriptSegment{
+		{Seq: 10, SpeakerLabel: "spk_0", StartMs: 305_000, EndMs: 312_000, Text: "第二分片内容。"},
+	}
+	chunkBuckets := BuildAudioCorrectionBuckets(chunkSegs, 300_000, 60_000)
+	if len(chunkBuckets) != 1 || chunkBuckets[0].AudioStartMs != 0 || chunkBuckets[0].AudioEndMs != 60_000 {
+		t.Fatalf("multi-chunk bucket = %+v, want [0, 60000]", chunkBuckets)
+	}
+}
+
+func TestApplySparseCorrectionsHardSpeechAndSpeakerPrefixGuardrails(t *testing.T) {
+	window := []db.TranscriptSegment{
+		{Seq: 0, SpeakerLabel: "spk_0", StartMs: 1000, EndMs: 4000, Text: "[Hard Speech]"},
+		{Seq: 1, SpeakerLabel: "spk_1", StartMs: 5000, EndMs: 9000, Text: "他刚才说[Hard Speech]就挂了。"},
+		{Seq: 2, SpeakerLabel: "spk_0", StartMs: 10000, EndMs: 14000, Text: "[Hard Speech] 然后又 [Hard Speech]"},
+		{Seq: 3, SpeakerLabel: "spk_1", StartMs: 15000, EndMs: 19000, Text: "我们接入了飞数妙计并看地址 http://old.local 的状态。"},
+		{Seq: 4, SpeakerLabel: "张三", StartMs: 20000, EndMs: 24000, Text: "时间改成九点半处理太瑞框架问题。"},
+		{Seq: 5, SpeakerLabel: "spk_0", StartMs: 25000, EndMs: 31000, Text: "[Hard Speech]"},
+		{Seq: 6, SpeakerLabel: "spk_1", StartMs: 32000, EndMs: 35000, Text: "确认一下这个方案。"},
+		{Seq: 7, SpeakerLabel: "张三", StartMs: 36000, EndMs: 39000, Text: "昨天讨论得非常清楚。"},
+	}
+
+	// Finding 2 regression: pure-text mode (audioAttached=false) MUST reject [Hard Speech]
+	// placeholder expansion so an LLM without audio cannot invent speech.
+	pureApplied, pureRejected := ApplySparseCorrections(window[:2], []provider.CorrectionEdit{
+		{Seq: 0, From: "[Hard Speech]", To: "已经布好了"},
+		{Seq: 1, From: "[Hard Speech]", To: "已经布好了"},
+	})
+	if len(pureApplied) != 0 || pureRejected != 2 {
+		t.Fatalf("pure-text [Hard Speech] edits must be rejected: applied=%+v rejected=%d", pureApplied, pureRejected)
+	}
+
+	englishRestore := "We should restart the deployment now before the release"
+	overlongRestore := strings.Repeat("a", maxHardSpeechAudioRestoreRunes+1)
+
+	edits := []provider.CorrectionEdit{
+		// Valid standalone [Hard Speech] restoration in audio-grounded mode
+		{Seq: 0, From: "[Hard Speech]", To: "已经布好了"},
+		// Valid inline [Hard Speech] restoration in audio-grounded mode
+		{Seq: 1, From: "[Hard Speech]", To: "已经布好了"},
+		// Ambiguous duplicate [Hard Speech] in same segment -> REJECT
+		{Seq: 2, From: "[Hard Speech]", To: "不确定"},
+		// Adversarial speaker-label prefix injections (colon, colonless, quoted, seq) -> REJECT
+		{Seq: 3, From: "飞数妙计", To: "[我]: 飞书妙记"},
+		{Seq: 3, From: "飞数妙计", To: "spk_0: 飞书妙记"},
+		{Seq: 3, From: "飞数妙计", To: "c1_spk_0：飞书妙记"},
+		{Seq: 3, From: "飞数妙计", To: "[seq=3] 飞书妙记"},
+		{Seq: 3, From: "飞数妙计", To: "[我] 飞书妙记"},
+		{Seq: 3, From: "飞数妙计", To: "spk_0 飞书妙记"},
+		{Seq: 3, From: "飞数妙计", To: "\"[我]：飞书妙记\""},
+		{Seq: 3, From: "飞数妙计", To: "'[我]': 飞书妙记"},
+		{Seq: 3, From: "飞数妙计", To: "“[我] 飞书妙记”"},
+		{Seq: 3, From: "飞数妙计", To: "[我]飞书妙记"},
+		{Seq: 3, From: "飞数妙计", To: "[spk_0]飞书妙记"},
+		// Legitimate URL with colon -> ALLOW
+		{Seq: 3, From: "http://old.local", To: "https://new.local"},
+		// Adversarial named window speaker prefix injection (colon & quoted colon) -> REJECT
+		{Seq: 4, From: "太瑞", To: "张三：Tauri"},
+		{Seq: 4, From: "太瑞", To: "「张三」：Tauri"},
+		// Legitimate time with colon -> ALLOW
+		{Seq: 4, From: "九点半", To: "10:30"},
+		// Finding 5: English [Hard Speech] > 32 runes within audio restore cap -> ALLOW
+		{Seq: 5, From: "[Hard Speech]", To: englishRestore},
+		// Overlong [Hard Speech] exceeding 160-rune cap -> REJECT
+		{Seq: 0, From: "[Hard Speech]", To: overlongRestore},
+		// Finding 3: colonless speaker prefix at segment start -> REJECT
+		{Seq: 6, From: "确认", To: "[我] 确认"},
+		// Non-colon prose mentioning a speaker name at segment start -> ALLOW (no false positive)
+		{Seq: 7, From: "昨天", To: "张三 昨天"},
+	}
+
+	applied, confirmed, rejected := applySparseCorrectionsWithGlossary(window, edits, true)
+
+	if applied[0] != "已经布好了" {
+		t.Fatalf("applied[0] = %q, want 已经布好了", applied[0])
+	}
+	if applied[1] != "他刚才说已经布好了就挂了。" {
+		t.Fatalf("applied[1] = %q, want 他刚才说已经布好了就挂了。", applied[1])
+	}
+	if _, ok := applied[2]; ok {
+		t.Fatalf("duplicate [Hard Speech] on seq 2 must be rejected, got %q", applied[2])
+	}
+	if applied[3] != "我们接入了飞数妙计并看地址 https://new.local 的状态。" {
+		t.Fatalf("applied[3] = %q", applied[3])
+	}
+	if applied[4] != "时间改成10:30处理太瑞框架问题。" {
+		t.Fatalf("applied[4] = %q", applied[4])
+	}
+	if applied[5] != englishRestore {
+		t.Fatalf("applied[5] = %q, want %q", applied[5], englishRestore)
+	}
+	if _, ok := applied[6]; ok {
+		t.Fatalf("colonless [我] prefix at segment start on seq 6 must be rejected, got %q", applied[6])
+	}
+	if applied[7] != "张三 昨天讨论得非常清楚。" {
+		t.Fatalf("normal prose with speaker name without colon should not be false-positively rejected, got %q", applied[7])
+	}
+	// Rejected: seq 2 (1) + seq 3 adversarial (11) + seq 4 adversarial (2) + seq 0 overlong (1) + seq 6 (1) = 16.
+	if rejected != 16 {
+		t.Fatalf("rejected = %d, want 16", rejected)
+	}
+	// [Hard Speech] MUST NOT pollute SessionGlossary!
+	for _, entry := range confirmed {
+		if strings.EqualFold(entry.From, "[hard speech]") {
+			t.Fatalf("[Hard Speech] must never be recorded in session glossary: %+v", confirmed)
+		}
 	}
 }

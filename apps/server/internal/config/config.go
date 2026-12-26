@@ -35,6 +35,7 @@ const (
 	DefaultPipelinePollInterval      = 2 * time.Second
 	DefaultFFmpegBin                 = "ffmpeg"
 	DefaultCorrectionMaxWindowTokens = 32000
+	DefaultCorrectionAudioMode       = "auto"
 	DefaultVADMode                   = "auto"
 	DefaultVADMinDuration            = 20 * time.Minute
 	DefaultVADSileroThreshold        = 0.5
@@ -158,6 +159,8 @@ type Config struct {
 	CorrectionSeed                OptionalInt
 	CorrectionTimeout             *time.Duration
 	CorrectionMaxWindowTokens     int
+	CorrectionAudioGrounded       bool
+	CorrectionAudioMode           string
 	PipelineWorkers           int
 	PipelineLeaseTTL          time.Duration
 	PipelinePollInterval      time.Duration
@@ -513,6 +516,13 @@ func (c Config) EffectiveCorrectionTimeout() time.Duration {
 		return *c.CorrectionTimeout
 	}
 	return c.LLMTimeout
+}
+
+func (c Config) EffectiveCorrectionAudioMode() string {
+	if strings.EqualFold(strings.TrimSpace(c.CorrectionAudioMode), "manual") {
+		return "manual"
+	}
+	return DefaultCorrectionAudioMode
 }
 
 // ResolveONNX resolves explicit onnx.* settings or probes conventional installation paths
@@ -1112,6 +1122,11 @@ func (c Config) Validate() error {
 	if c.CorrectionMaxWindowTokens <= 0 {
 		errs = append(errs, errors.New("HEARD_CORRECTION_MAX_WINDOW_TOKENS must be positive"))
 	}
+	switch strings.ToLower(strings.TrimSpace(c.CorrectionAudioMode)) {
+	case "", "auto", "manual":
+	default:
+		errs = append(errs, fmt.Errorf("unsupported HEARD_CORRECTION_AUDIO_MODE %q (expected auto or manual)", c.CorrectionAudioMode))
+	}
 
 	if c.PipelineWorkers <= 0 {
 		errs = append(errs, errors.New("HEARD_PIPELINE_WORKERS must be positive"))
@@ -1414,6 +1429,7 @@ func defaultConfig() Config {
 		MaxUploadBytes:                 DefaultMaxUploadBytes,
 		ASRLanguage:                    DefaultASRLanguage,
 		CorrectionMaxWindowTokens:      DefaultCorrectionMaxWindowTokens,
+		CorrectionAudioMode:            DefaultCorrectionAudioMode,
 		PipelineWorkers:                DefaultPipelineWorkers,
 		PipelineLeaseTTL:               DefaultPipelineLeaseTTL,
 		PipelinePollInterval:           DefaultPipelinePollInterval,
@@ -1771,6 +1787,10 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 	if err := applyEnvInt("HEARD_CORRECTION_MAX_WINDOW_TOKENS", &cfg.CorrectionMaxWindowTokens); err != nil {
 		return err
 	}
+	if err := applyEnvBool("HEARD_CORRECTION_AUDIO_GROUNDED", &cfg.CorrectionAudioGrounded); err != nil {
+		return err
+	}
+	applyEnvString("HEARD_CORRECTION_AUDIO_MODE", &cfg.CorrectionAudioMode)
 	if err := applyEnvInt("HEARD_PIPELINE_WORKERS", &cfg.PipelineWorkers); err != nil {
 		return err
 	}
@@ -1991,6 +2011,10 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, ov flagOverrides, visited ma
 			cfg.CorrectionTimeout = new(ov.corrTimeout)
 		case "correction-max-window-tokens":
 			cfg.CorrectionMaxWindowTokens = flagCfg.CorrectionMaxWindowTokens
+		case "correction-audio-grounded":
+			cfg.CorrectionAudioGrounded = flagCfg.CorrectionAudioGrounded
+		case "correction-audio-mode":
+			cfg.CorrectionAudioMode = flagCfg.CorrectionAudioMode
 		case "pipeline-workers":
 			cfg.PipelineWorkers = flagCfg.PipelineWorkers
 		case "pipeline-lease-ttl":
@@ -2111,6 +2135,10 @@ func normalizeConfig(cfg *Config) {
 	cfg.CorrectionAPIKey = strings.TrimSpace(cfg.CorrectionAPIKey)
 	cfg.CorrectionModel = strings.TrimSpace(cfg.CorrectionModel)
 	cfg.CorrectionReasoningEffort = strings.ToLower(strings.TrimSpace(cfg.CorrectionReasoningEffort))
+	cfg.CorrectionAudioMode = strings.ToLower(strings.TrimSpace(cfg.CorrectionAudioMode))
+	if cfg.CorrectionAudioMode == "" {
+		cfg.CorrectionAudioMode = DefaultCorrectionAudioMode
+	}
 	cfg.FFmpegBin = strings.TrimSpace(cfg.FFmpegBin)
 	cfg.ONNXBin = strings.TrimSpace(cfg.ONNXBin)
 	cfg.ONNXVADModel = strings.TrimSpace(cfg.ONNXVADModel)
@@ -2204,6 +2232,8 @@ func bindFlags(fs *flag.FlagSet, cfg *Config, ov *flagOverrides) {
 	fs.StringVar(&ov.corrSeed, "llm-correct-seed", "", "Optional correction integer seed override (or \"omit\"; inherits llm.seed)")
 	fs.DurationVar(&ov.corrTimeout, "llm-correct-timeout", 0, "Optional correction request timeout override (inherits llm.timeout; 0s uses default 3m)")
 	fs.IntVar(&cfg.CorrectionMaxWindowTokens, "correction-max-window-tokens", cfg.CorrectionMaxWindowTokens, "Maximum estimated prompt tokens per LLM transcript correction window")
+	fs.BoolVar(&cfg.CorrectionAudioGrounded, "correction-audio-grounded", cfg.CorrectionAudioGrounded, "Attach 4-minute 16kHz mono 32kbps MP3 audio windows to LLM transcript correction (requires multimodal model)")
+	fs.StringVar(&cfg.CorrectionAudioMode, "correction-audio-mode", cfg.CorrectionAudioMode, "Audio-grounded correction trigger mode (auto: automatic on sessions, manual: only on Web rerun correction)")
 	fs.IntVar(&cfg.PipelineWorkers, "pipeline-workers", cfg.PipelineWorkers, "Number of concurrent pipeline workers")
 	fs.DurationVar(&cfg.PipelineLeaseTTL, "pipeline-lease-ttl", cfg.PipelineLeaseTTL, "Lease TTL for claimed pipeline jobs")
 	fs.DurationVar(&cfg.PipelinePollInterval, "pipeline-poll-interval", cfg.PipelinePollInterval, "Pipeline job polling interval")
