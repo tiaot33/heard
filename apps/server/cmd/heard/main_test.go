@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -1110,5 +1111,138 @@ func TestBuildPipelineWorkerCognitiveRerunWithoutASR(t *testing.T) {
 	}
 	if sess.Summary != "成功重跑了历史会话摘要。" {
 		t.Fatalf("expected updated summary from cognitive-only worker, got %q", sess.Summary)
+	}
+}
+
+func TestBuildPipelineWorkerLLMAndCorrectionReasoningParamWiring(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	var (
+		sumPayload  map[string]any
+		corrPayload map[string]any
+	)
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var decoded map[string]any
+		_ = json.Unmarshal(raw, &decoded)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(string(raw), "待校正窗口") {
+			corrPayload = decoded
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"edits\":[{\"seq\":0,\"from\":\"思快莱特\",\"to\":\"SQLite\"}]}"}}]}`))
+			return
+		}
+		sumPayload = decoded
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"title_suggestion\":\"推理模型评审\",\"kind\":\"meeting\",\"summary\":\"使用 gpt-6.1-terra 完成摘要。\",\"key_conclusions\":[],\"tags\":[\"LLM\"]}"}}]}`))
+	}))
+	defer llmSrv.Close()
+
+	cfg, err := config.Load(nil, func(k string) string {
+		switch k {
+		case "HEARD_AUTH_TOKEN":
+			return "tok"
+		case "HEARD_DATA_DIR":
+			return dataDir
+		case "HEARD_ASR_PROVIDER":
+			return "disabled"
+		case "HEARD_VAD_MODE":
+			return "disabled"
+		case "HEARD_VOICEPRINT_MODE":
+			return "disabled"
+		case "HEARD_LLM_BASE_URL":
+			return llmSrv.URL + "/v1"
+		case "HEARD_LLM_API_KEY":
+			return "sk-terra"
+		case "HEARD_LLM_MODEL":
+			return "gpt-6.1-terra"
+		case "HEARD_LLM_REASONING_EFFORT":
+			return "medium"
+		case "HEARD_LLM_MAX_COMPLETION_TOKENS":
+			return "8192"
+		case "HEARD_LLM_TIMEOUT":
+			return "5m"
+		case "HEARD_LLM_CORRECT_REASONING_EFFORT":
+			return "low"
+		case "HEARD_LLM_CORRECT_MAX_COMPLETION_TOKENS":
+			return "2048"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	if sameLLMProviderConfig(buildLLMProviderConfig(cfg), buildCorrectionProviderConfig(cfg)) {
+		t.Fatal("expected distinct LLM and correction configs when correction overrides reasoning_effort and max_completion_tokens")
+	}
+
+	w, err := buildPipelineWorker(cfg, store, nil, slog.New(slog.DiscardHandler))
+	if err != nil || w == nil {
+		t.Fatalf("buildPipelineWorker = (%v, %v)", w, err)
+	}
+
+	ts := "2026-12-26T10:00:00Z"
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES ('s-terra', '测试会话', 'meeting', 'offline_bean', ?, ?, 120000, 'done', ?, ?)
+		`, ts, ts, ts, ts); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, created_at)
+			VALUES ('a-terra', 's-terra', 'primary', 'offline_bean', 'mono_mixed', 'sha-terra', 1024, 'archive/terra.ogg', '{}', ?, ?, 120000, ?)
+		`, ts, ts, ts); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+			VALUES ('s-terra', 'a-terra', 0, 'spk_0', 'mixed', 0, 120000, '我们服务端底层采用思快莱特单文件数据库来存储记忆。', 1.0, ?)
+		`, ts)
+		return err
+	}); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	if _, err := store.EnqueueSessionStageRerun(ctx, "s-terra", "correct", time.Now().UTC()); err != nil {
+		t.Fatalf("EnqueueSessionStageRerun correct: %v", err)
+	}
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext rerun_correct = (%v, %v)", ok, err)
+	}
+	if corrPayload == nil {
+		t.Fatal("expected correction HTTP payload")
+	}
+	if corrPayload["model"] != "gpt-6.1-terra" || corrPayload["reasoning_effort"] != "low" || corrPayload["max_completion_tokens"] != float64(2048) {
+		t.Fatalf("unexpected correction payload: %v", corrPayload)
+	}
+	if _, hasTemp := corrPayload["temperature"]; hasTemp {
+		t.Fatalf("correction payload for gpt-6.1-terra must omit temperature: %v", corrPayload)
+	}
+
+	if _, err := store.EnqueueSessionStageRerun(ctx, "s-terra", "summarize", time.Now().UTC()); err != nil {
+		t.Fatalf("EnqueueSessionStageRerun summarize: %v", err)
+	}
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext rerun_summarize = (%v, %v)", ok, err)
+	}
+	if sumPayload == nil {
+		t.Fatal("expected summarize HTTP payload")
+	}
+	if sumPayload["model"] != "gpt-6.1-terra" || sumPayload["reasoning_effort"] != "medium" || sumPayload["max_completion_tokens"] != float64(8192) {
+		t.Fatalf("unexpected summarize payload: %v", sumPayload)
+	}
+	if _, hasTemp := sumPayload["temperature"]; hasTemp {
+		t.Fatalf("summarize payload for gpt-6.1-terra must omit temperature: %v", sumPayload)
 	}
 }

@@ -81,6 +81,22 @@ embedding:
 #   base_url: ""
 #   api_key: ""
 
+# llm:
+#   # 可选推理强度（none | minimal | low | medium | high | xhigh | max | omit）；留空时不传
+#   reasoning_effort: ""
+#   # 可选采样温度（0..2，或 "omit" 显式不传）；留空时对推理模型（如 gpt-6.1-terra / gpt-5.x / o1 / o3 / o4）及非 none reasoning_effort 自动省略，普通模型默认摘要 0.2 / 校对 0
+#   temperature: ""
+#   # 可选核采样概率（0..1，或 "omit" 显式不传）；留空时不传
+#   top_p: ""
+#   # 可选最大补全 Token 数（OpenAI 推理模型及新版接口推荐；与 max_tokens 互斥；0 表示不传）
+#   max_completion_tokens: 0
+#   # 可选旧版 OpenAI 兼容网关 max_tokens（与 max_completion_tokens 互斥；0 表示不传）
+#   max_tokens: 0
+#   # 可选随机种子（整数，或 "omit" 显式不传）；留空时不传
+#   seed: ""
+#   # 可选单次 LLM 请求超时覆盖（默认 3m；推理模型建议调大至 5m~10m）
+#   timeout: "3m"
+
 # correction:
 #   # 错字校对默认随 llm 开启；设为 false 可显式关闭
 #   enabled: true
@@ -88,6 +104,14 @@ embedding:
 #   base_url: ""
 #   api_key: ""
 #   model: ""
+#   # 以下模型参数留空时自动继承 llm.*；显式设置即覆盖（"omit" 可清除继承值；max_completion_tokens / max_tokens 设 0 表示不传）
+#   reasoning_effort: ""
+#   temperature: ""
+#   top_p: ""
+#   # max_completion_tokens: 4096
+#   # max_tokens: 0
+#   seed: ""
+#   # timeout: "5m"
 #   max_window_tokens: 32000
 
 # pipeline:

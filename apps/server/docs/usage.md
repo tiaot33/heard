@@ -307,6 +307,22 @@ correction:
 - 配置 `llm` 后自动启用错字校对并复用 `llm` 凭据（仅显式设 `correction.enabled: false` 时关闭）；错字校对只写入 `corrected_text` 字段，**原始 `text` 永不修改**；单个窗口调用失败会降级跳过，不阻断整条会话完成。
 - 配置 `embedding.model` 且留空 `embedding.base_url`/`api_key` 时，自动继承 `llm.base_url` 与同源 `llm.api_key`。
 - 不超过 `pipeline.short_episode_max_duration`（默认 `60s`）的短片段走轻量化摘要路径，不调用 LLM（设为 `"0s"` 可关闭该优化）。
+- **OpenAI 推理模型（如 `gpt-6.1-terra`、`gpt-6.x`、`gpt-5.x`、`o1`/`o3`/`o4`）兼容配置示例**：默认识别推理模型或非 `none` `reasoning_effort` 时自动省略 `temperature`（避免 HTTP 400），并可按需设置 `reasoning_effort`、`max_completion_tokens` 与更长的 `timeout`；`correction` 可按需单独降档推理强度以降低延迟与成本：
+
+```yaml
+llm:
+  base_url: "https://api.openai.com/v1"
+  api_key: "sk-..."
+  model: "gpt-6.1-terra"
+  reasoning_effort: "medium"     # none | minimal | low | medium | high | xhigh | max
+  max_completion_tokens: 8192
+  timeout: "5m"
+
+correction:
+  enabled: true
+  # 继承 llm 的 base_url / api_key / model / timeout，仅降低推理强度加速错字校对
+  reasoning_effort: "low"
+```
 
 ---
 

@@ -85,9 +85,16 @@
 
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
-| `llm.base_url` | `HEARD_LLM_BASE_URL` | `--llm-base-url` | `string` | `""` | 三项须**同时配置或同时留空**；配置时须为合法 `http(s)` URL（请求拼接 `/chat/completions`） |
+| `llm.base_url` | `HEARD_LLM_BASE_URL` | `--llm-base-url` | `string` | `""` | 与 `api_key`/`model` 三项须**同时配置或同时留空**；配置时须为合法 `http(s)` URL（请求拼接 `/chat/completions`） |
 | `llm.api_key` | `HEARD_LLM_API_KEY` | `--llm-api-key` | `string` | `""` | 启用 LLM 时必填 |
 | `llm.model` | `HEARD_LLM_MODEL` | `--llm-model` | `string` | `""` | 启用 LLM 时必填 |
+| `llm.reasoning_effort` | `HEARD_LLM_REASONING_EFFORT` | `--llm-reasoning-effort` | `string` | `""`（不传） | 可选 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，或 `omit` / `default`（显式不传）；留空时不向请求体写入 `reasoning_effort` |
+| `llm.temperature` | `HEARD_LLM_TEMPERATURE` | `--llm-temperature` | `float64 \| "omit"` | 自动策略 | 范围 `[0, 2]`，或填 `"omit"` / `"none"` / `"off"` / `"default"` 显式省略不传（环境变量/CLI 亦支持 `"auto"` 恢复自动）。留空时：对 OpenAI 推理模型（`gpt-6*` / `gpt-5*` / `o1*` / `o3*` / `o4*`，兼容 `provider/model` 前缀）或非 `none` 的 `reasoning_effort` 默认**省略不传**；其余普通模型（或 `reasoning_effort: "none"`）沿用摘要 `0.2` / 校对 `0`，若遭遇网关返回 `temperature` `unsupported_value` 400 会自动去参重试一次并记忆 |
+| `llm.top_p` | `HEARD_LLM_TOP_P` | `--llm-top-p` | `float64 \| "omit"` | 留空不传 | 范围 `[0, 1]`，或 `"omit"` 显式不传；留空时省略 |
+| `llm.max_completion_tokens` | `HEARD_LLM_MAX_COMPLETION_TOKENS` | `--llm-max-completion-tokens` | `int` | `0`（不传） | 须 `>= 0`；OpenAI 推理模型与新版接口推荐，与 `llm.max_tokens` 互斥（不可同时 `> 0`）；`0` 表示省略 |
+| `llm.max_tokens` | `HEARD_LLM_MAX_TOKENS` | `--llm-max-tokens` | `int` | `0`（不传） | 须 `>= 0`；兼容旧版 OpenAI 兼容网关，与 `llm.max_completion_tokens` 互斥；`0` 表示省略 |
+| `llm.seed` | `HEARD_LLM_SEED` | `--llm-seed` | `int \| "omit"` | 留空不传 | 可选随机种子整数（允许 `0`），或 `"omit"` 显式不传 |
+| `llm.timeout` | `HEARD_LLM_TIMEOUT` | `--llm-timeout` | `duration` | `"0s"`（默认 `3m`） | 须 `>= 0`；单次 LLM 请求超时覆盖，推理模型建议调大至 `"5m"`~`"10m"` |
 
 ### 2.8 `correction`（LLM 稀疏词级错字校对，随 `llm` 默认开启）
 
@@ -97,6 +104,13 @@
 | `correction.base_url` | `HEARD_LLM_CORRECT_BASE_URL` | `--llm-correct-base-url` | `string` | 留空复用 `llm.base_url` | 启用校对时最终有效值须为合法 `http(s)` URL |
 | `correction.api_key` | `HEARD_LLM_CORRECT_API_KEY` | `--llm-correct-api-key` | `string` | 同源时复用 `llm.api_key` | **跨源保护**：若 `correction.base_url` 与 `llm.base_url` 不同源，不会自动继承 `llm.api_key`，必须显式填写 |
 | `correction.model` | `HEARD_LLM_CORRECT_MODEL` | `--llm-correct-model` | `string` | 留空复用 `llm.model` | 启用校对时最终有效值须非空 |
+| `correction.reasoning_effort` | `HEARD_LLM_CORRECT_REASONING_EFFORT` | `--llm-correct-reasoning-effort` | `string` | 留空继承 `llm.reasoning_effort` | 取值同 `llm.reasoning_effort`；若 `llm` 配置了推理强度但校对切换为非推理模型，可填 `"omit"` 清除继承值不发送该字段 |
+| `correction.temperature` | `HEARD_LLM_CORRECT_TEMPERATURE` | `--llm-correct-temperature` | `float64 \| "omit"` | 留空继承 `llm.temperature` | 取值与自动策略同 `llm.temperature`；显式设置数值或 `"omit"` 时覆盖继承值 |
+| `correction.top_p` | `HEARD_LLM_CORRECT_TOP_P` | `--llm-correct-top-p` | `float64 \| "omit"` | 留空继承 `llm.top_p` | 取值同 `llm.top_p`；填 `"omit"` 可清除从 `llm.top_p` 继承的值 |
+| `correction.max_completion_tokens` | `HEARD_LLM_CORRECT_MAX_COMPLETION_TOKENS` | `--llm-correct-max-completion-tokens` | `int` | 留空继承 `llm.max_completion_tokens` | 须 `>= 0`；与 `correction.max_tokens` 互斥；显式设为 `0` 表示不限制且不继承 `llm` 上限；若仅显式设置 `correction.max_tokens` 则自动忽略继承的 `llm.max_completion_tokens` |
+| `correction.max_tokens` | `HEARD_LLM_CORRECT_MAX_TOKENS` | `--llm-correct-max-tokens` | `int` | 留空继承 `llm.max_tokens` | 须 `>= 0`；与 `correction.max_completion_tokens` 互斥；若仅显式设置 `correction.max_completion_tokens` 则自动忽略继承的 `llm.max_tokens` |
+| `correction.seed` | `HEARD_LLM_CORRECT_SEED` | `--llm-correct-seed` | `int \| "omit"` | 留空继承 `llm.seed` | 取值同 `llm.seed`；填 `"omit"` 可清除继承值 |
+| `correction.timeout` | `HEARD_LLM_CORRECT_TIMEOUT` | `--llm-correct-timeout` | `duration` | 留空继承 `llm.timeout` | 须 `>= 0`；显式设为 `"0s"` 表示回退默认 `3m` |
 | `correction.max_window_tokens` | `HEARD_CORRECTION_MAX_WINDOW_TOKENS` | `--correction-max-window-tokens` | `int` | `32000` | 须 `> 0`；单次校对窗口估算 Prompt Token 上限 |
 
 ### 2.9 `pipeline`（后台流水线调度）

@@ -2,14 +2,17 @@ package provider
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -53,17 +56,60 @@ const (
 )
 
 type OpenAICompatLLMConfig struct {
-	BaseURL    string
-	APIKey     string
-	Model      string
-	HTTPClient *http.Client
+	BaseURL             string
+	APIKey              string
+	Model               string
+	ReasoningEffort     string
+	Temperature         *float64
+	OmitTemperature     bool
+	TopP                *float64
+	MaxCompletionTokens int
+	MaxTokens           int
+	Seed                *int
+	Timeout             time.Duration
+	HTTPClient          *http.Client
 }
 
 type OpenAICompatLLM struct {
-	endpoint string
-	apiKey   string
-	model    string
-	client   *http.Client
+	endpoint            string
+	apiKey              string
+	model               string
+	reasoningEffort     string
+	temperature         *float64
+	omitTemperature     bool
+	topP                *float64
+	maxCompletionTokens int
+	maxTokens           int
+	seed                *int
+	omitAutoTemp        atomic.Bool
+	client              *http.Client
+}
+
+func IsValidReasoningEffort(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "none", "minimal", "low", "medium", "high", "xhigh", "max":
+		return true
+	default:
+		return false
+	}
+}
+
+func isOpenAIReasoningModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if idx := strings.LastIndexByte(m, '/'); idx >= 0 {
+		m = m[idx+1:]
+	}
+	for _, prefix := range []string{"gpt-6", "gpt-5"} {
+		if m == prefix || strings.HasPrefix(m, prefix+"-") || strings.HasPrefix(m, prefix+".") {
+			return true
+		}
+	}
+	for _, prefix := range []string{"o1", "o3", "o4"} {
+		if m == prefix || strings.HasPrefix(m, prefix+"-") {
+			return true
+		}
+	}
+	return false
 }
 
 func NewOpenAICompatLLM(cfg OpenAICompatLLMConfig) (*OpenAICompatLLM, error) {
@@ -77,23 +123,75 @@ func NewOpenAICompatLLM(cfg OpenAICompatLLMConfig) (*OpenAICompatLLM, error) {
 	if strings.TrimSpace(cfg.Model) == "" {
 		return nil, errors.New("openai_compat LLM model is required")
 	}
+	reasoningEffort := strings.ToLower(strings.TrimSpace(cfg.ReasoningEffort))
+	if !IsValidReasoningEffort(reasoningEffort) {
+		return nil, fmt.Errorf("openai_compat LLM unsupported reasoning_effort %q (expected none, minimal, low, medium, high, xhigh, or max)", cfg.ReasoningEffort)
+	}
+	if cfg.OmitTemperature && cfg.Temperature != nil {
+		return nil, errors.New("openai_compat LLM cannot set both Temperature and OmitTemperature")
+	}
+	var temperature *float64
+	if cfg.Temperature != nil {
+		t := *cfg.Temperature
+		if math.IsNaN(t) || math.IsInf(t, 0) || t < 0 || t > 2 {
+			return nil, fmt.Errorf("openai_compat LLM temperature must be between 0 and 2, got %v", t)
+		}
+		temperature = new(t)
+	}
+	var topP *float64
+	if cfg.TopP != nil {
+		p := *cfg.TopP
+		if math.IsNaN(p) || math.IsInf(p, 0) || p < 0 || p > 1 {
+			return nil, fmt.Errorf("openai_compat LLM top_p must be between 0 and 1, got %v", p)
+		}
+		topP = new(p)
+	}
+	if cfg.MaxCompletionTokens < 0 {
+		return nil, errors.New("openai_compat LLM max_completion_tokens must be >= 0")
+	}
+	if cfg.MaxTokens < 0 {
+		return nil, errors.New("openai_compat LLM max_tokens must be >= 0")
+	}
+	if cfg.MaxCompletionTokens > 0 && cfg.MaxTokens > 0 {
+		return nil, errors.New("openai_compat LLM cannot set both max_completion_tokens and max_tokens")
+	}
+	if cfg.Timeout < 0 {
+		return nil, errors.New("openai_compat LLM timeout must be >= 0")
+	}
+	var seed *int
+	if cfg.Seed != nil {
+		seed = new(*cfg.Seed)
+	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: defaultLLMTimeout}
+		timeout := cmp.Or(cfg.Timeout, defaultLLMTimeout)
+		client = &http.Client{Timeout: timeout}
 	}
 	return &OpenAICompatLLM{
-		endpoint: endpointURL.String(),
-		apiKey:   strings.TrimSpace(cfg.APIKey),
-		model:    strings.TrimSpace(cfg.Model),
-		client:   client,
+		endpoint:            endpointURL.String(),
+		apiKey:              strings.TrimSpace(cfg.APIKey),
+		model:               strings.TrimSpace(cfg.Model),
+		reasoningEffort:     reasoningEffort,
+		temperature:         temperature,
+		omitTemperature:     cfg.OmitTemperature,
+		topP:                topP,
+		maxCompletionTokens: cfg.MaxCompletionTokens,
+		maxTokens:           cfg.MaxTokens,
+		seed:                seed,
+		client:              client,
 	}, nil
 }
 
 type openAIChatRequest struct {
-	Model          string              `json:"model"`
-	Temperature    float64             `json:"temperature"`
-	ResponseFormat openAIResponseFmt   `json:"response_format"`
-	Messages       []openAIChatMessage `json:"messages"`
+	Model               string              `json:"model"`
+	ReasoningEffort     string              `json:"reasoning_effort,omitempty"`
+	Temperature         *float64            `json:"temperature,omitzero"`
+	TopP                *float64            `json:"top_p,omitzero"`
+	MaxCompletionTokens int                 `json:"max_completion_tokens,omitzero"`
+	MaxTokens           int                 `json:"max_tokens,omitzero"`
+	Seed                *int                `json:"seed,omitzero"`
+	ResponseFormat      openAIResponseFmt   `json:"response_format"`
+	Messages            []openAIChatMessage `json:"messages"`
 }
 
 type openAIResponseFmt struct {
@@ -185,10 +283,90 @@ func (c *OpenAICompatLLM) CorrectTranscript(ctx context.Context, req CorrectTran
 	return CorrectTranscriptResult{Edits: edits}, nil
 }
 
-func (c *OpenAICompatLLM) chatCompletionJSON(ctx context.Context, systemPrompt, userPrompt string, temperature float64) (string, error) {
+func (c *OpenAICompatLLM) resolveTemperature(defaultTemp float64) (*float64, bool) {
+	if c.omitTemperature {
+		return nil, false
+	}
+	if c.temperature != nil {
+		return new(*c.temperature), false
+	}
+	if c.omitAutoTemp.Load() {
+		return nil, false
+	}
+	if c.reasoningEffort != "" && c.reasoningEffort != "none" {
+		return nil, false
+	}
+	if c.reasoningEffort == "" && isOpenAIReasoningModel(c.model) {
+		return nil, false
+	}
+	return new(defaultTemp), true
+}
+
+func isUnsupportedTemperatureError(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return false
+	}
+	var envelope struct {
+		Error struct {
+			Param   string `json:"param"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &envelope); err == nil {
+		param := strings.ToLower(strings.TrimSpace(envelope.Error.Param))
+		code := strings.ToLower(strings.TrimSpace(envelope.Error.Code))
+		msg := strings.ToLower(envelope.Error.Message)
+		if param == "temperature" {
+			if code == "unsupported_value" || code == "unsupported_parameter" ||
+				strings.Contains(msg, "does not support") ||
+				strings.Contains(msg, "not supported") ||
+				strings.Contains(msg, "only the default") {
+				return true
+			}
+		}
+	}
+	lower := strings.ToLower(trimmed)
+	return strings.Contains(lower, "temperature") && (strings.Contains(lower, "unsupported_value") ||
+		strings.Contains(lower, "unsupported_parameter") ||
+		strings.Contains(lower, "does not support") ||
+		strings.Contains(lower, "is not supported") ||
+		strings.Contains(lower, "only the default"))
+}
+
+func (c *OpenAICompatLLM) chatCompletionJSON(ctx context.Context, systemPrompt, userPrompt string, defaultTemp float64) (string, error) {
+	temp, autoTemp := c.resolveTemperature(defaultTemp)
+	rawJSON, apiErr, err := c.doChatCompletionJSON(ctx, systemPrompt, userPrompt, temp)
+	if err != nil {
+		return "", err
+	}
+	if apiErr != nil {
+		if autoTemp && apiErr.StatusCode == http.StatusBadRequest && isUnsupportedTemperatureError(apiErr.Body) {
+			c.omitAutoTemp.Store(true)
+			retryJSON, retryAPIErr, retryErr := c.doChatCompletionJSON(ctx, systemPrompt, userPrompt, nil)
+			if retryErr != nil {
+				return "", retryErr
+			}
+			if retryAPIErr != nil {
+				return "", retryAPIErr
+			}
+			return retryJSON, nil
+		}
+		return "", apiErr
+	}
+	return rawJSON, nil
+}
+
+func (c *OpenAICompatLLM) doChatCompletionJSON(ctx context.Context, systemPrompt, userPrompt string, temperature *float64) (string, *APIError, error) {
 	payload, err := json.Marshal(openAIChatRequest{
-		Model:       c.model,
-		Temperature: temperature,
+		Model:               c.model,
+		ReasoningEffort:     c.reasoningEffort,
+		Temperature:         temperature,
+		TopP:                c.topP,
+		MaxCompletionTokens: c.maxCompletionTokens,
+		MaxTokens:           c.maxTokens,
+		Seed:                c.seed,
 		ResponseFormat: openAIResponseFmt{
 			Type: "json_object",
 		},
@@ -198,19 +376,19 @@ func (c *OpenAICompatLLM) chatCompletionJSON(ctx context.Context, systemPrompt, 
 		},
 	})
 	if err != nil {
-		return "", fmt.Errorf("marshal LLM request: %w", err)
+		return "", nil, fmt.Errorf("marshal LLM request: %w", err)
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return "", fmt.Errorf("build LLM request: %w", err)
+		return "", nil, fmt.Errorf("build LLM request: %w", err)
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 	httpReq.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.client.Do(httpReq)
 	if err != nil {
-		return "", fmt.Errorf("openai_compat LLM request failed: %w", err)
+		return "", nil, fmt.Errorf("openai_compat LLM request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -219,37 +397,38 @@ func (c *OpenAICompatLLM) chatCompletionJSON(ctx context.Context, systemPrompt, 
 			Provider:   "openai_compat_llm",
 			StatusCode: resp.StatusCode,
 			Body:       readErrorBody(resp.Body),
-		}
+			RetryAfter: ParseRetryAfter(resp.Header.Get("Retry-After")),
+		}, nil
 	}
 
 	body, err := readBoundedBody(resp.Body)
 	if err != nil {
-		return "", fmt.Errorf("read LLM response: %w", err)
+		return "", nil, fmt.Errorf("read LLM response: %w", err)
 	}
 
 	if !isJSONObject(body) {
-		return "", errors.New("decode LLM response: expected JSON object")
+		return "", nil, errors.New("decode LLM response: expected JSON object")
 	}
 
 	var parsed openAIChatResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return "", fmt.Errorf("decode LLM response: %w", err)
+		return "", nil, fmt.Errorf("decode LLM response: %w", err)
 	}
 	if hasNonNullJSONValue(parsed.Error) {
-		return "", fmt.Errorf("openai_compat LLM response error: %s", string(bytes.TrimSpace(parsed.Error)))
+		return "", nil, fmt.Errorf("openai_compat LLM response error: %s", string(bytes.TrimSpace(parsed.Error)))
 	}
 	if len(parsed.Choices) == 0 {
-		return "", errors.New("LLM response contained no choices")
+		return "", nil, errors.New("LLM response contained no choices")
 	}
 
 	rawJSON := stripCodeFences(parsed.Choices[0].Message.Content)
 	if rawJSON == "" {
-		return "", errors.New("LLM response content is empty")
+		return "", nil, errors.New("LLM response content is empty")
 	}
 	if !isJSONObject([]byte(rawJSON)) {
-		return "", errors.New("LLM response content must be a JSON object")
+		return "", nil, errors.New("LLM response content must be a JSON object")
 	}
-	return rawJSON, nil
+	return rawJSON, nil, nil
 }
 
 func FormatCorrectionLine(line CorrectionLine) string {

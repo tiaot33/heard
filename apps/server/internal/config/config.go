@@ -80,6 +80,40 @@ type ResolvedONNX struct {
 	SpeakerModel string
 }
 
+// OptionalFloat represents an optional floating-point LLM parameter with three states:
+//   - unset (Set == false): use default behavior or inherit from llm.*
+//   - omitted (Set == true, Omit == true): explicitly omit from API requests
+//   - explicit value (Set == true, Omit == false): send Value in API requests
+type OptionalFloat struct {
+	Set   bool
+	Omit  bool
+	Value float64
+}
+
+func (o OptionalFloat) FloatPtr() *float64 {
+	if !o.Set || o.Omit {
+		return nil
+	}
+	return new(o.Value)
+}
+
+// OptionalInt represents an optional integer LLM parameter with three states:
+//   - unset (Set == false): omit by default or inherit from llm.*
+//   - omitted (Set == true, Omit == true): explicitly omit from API requests
+//   - explicit value (Set == true, Omit == false): send Value in API requests
+type OptionalInt struct {
+	Set   bool
+	Omit  bool
+	Value int
+}
+
+func (o OptionalInt) IntPtr() *int {
+	if !o.Set || o.Omit {
+		return nil
+	}
+	return new(o.Value)
+}
+
 type Config struct {
 	ListenAddr        string
 	DataDir           string
@@ -102,14 +136,28 @@ type Config struct {
 	EmbeddingBaseURL          string
 	EmbeddingAPIKey           string
 	EmbeddingModel            string
-	LLMBaseURL                string
-	LLMAPIKey                 string
-	LLMModel                  string
-	CorrectionEnabled         *bool
-	CorrectionBaseURL         string
-	CorrectionAPIKey          string
-	CorrectionModel           string
-	CorrectionMaxWindowTokens int
+	LLMBaseURL                    string
+	LLMAPIKey                     string
+	LLMModel                      string
+	LLMReasoningEffort            string
+	LLMTemperature                OptionalFloat
+	LLMTopP                       OptionalFloat
+	LLMMaxCompletionTokens        *int
+	LLMMaxTokens                  *int
+	LLMSeed                       OptionalInt
+	LLMTimeout                    time.Duration
+	CorrectionEnabled             *bool
+	CorrectionBaseURL             string
+	CorrectionAPIKey              string
+	CorrectionModel               string
+	CorrectionReasoningEffort     string
+	CorrectionTemperature         OptionalFloat
+	CorrectionTopP                OptionalFloat
+	CorrectionMaxCompletionTokens *int
+	CorrectionMaxTokens           *int
+	CorrectionSeed                OptionalInt
+	CorrectionTimeout             *time.Duration
+	CorrectionMaxWindowTokens     int
 	PipelineWorkers           int
 	PipelineLeaseTTL          time.Duration
 	PipelinePollInterval      time.Duration
@@ -322,6 +370,107 @@ func (c Config) EffectiveCorrectionAPIKey() string {
 
 func (c Config) EffectiveCorrectionModel() string {
 	return cmp.Or(strings.TrimSpace(c.CorrectionModel), strings.TrimSpace(c.LLMModel))
+}
+
+func normalizeReasoningEffortWire(raw string) string {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "omit" || v == "default" {
+		return ""
+	}
+	return v
+}
+
+func (c Config) EffectiveLLMReasoningEffort() string {
+	return normalizeReasoningEffortWire(c.LLMReasoningEffort)
+}
+
+func (c Config) EffectiveLLMTemperature() OptionalFloat {
+	return c.LLMTemperature
+}
+
+func (c Config) EffectiveLLMTopP() OptionalFloat {
+	return c.LLMTopP
+}
+
+func (c Config) EffectiveLLMMaxCompletionTokens() int {
+	if c.LLMMaxCompletionTokens != nil {
+		return *c.LLMMaxCompletionTokens
+	}
+	return 0
+}
+
+func (c Config) EffectiveLLMMaxTokens() int {
+	if c.LLMMaxTokens != nil {
+		return *c.LLMMaxTokens
+	}
+	return 0
+}
+
+func (c Config) EffectiveLLMSeed() OptionalInt {
+	return c.LLMSeed
+}
+
+func (c Config) EffectiveLLMTimeout() time.Duration {
+	return c.LLMTimeout
+}
+
+func (c Config) EffectiveCorrectionReasoningEffort() string {
+	v := strings.ToLower(strings.TrimSpace(c.CorrectionReasoningEffort))
+	if v == "omit" || v == "default" {
+		return ""
+	}
+	if v != "" {
+		return v
+	}
+	return c.EffectiveLLMReasoningEffort()
+}
+
+func (c Config) EffectiveCorrectionTemperature() OptionalFloat {
+	if c.CorrectionTemperature.Set {
+		return c.CorrectionTemperature
+	}
+	return c.LLMTemperature
+}
+
+func (c Config) EffectiveCorrectionTopP() OptionalFloat {
+	if c.CorrectionTopP.Set {
+		return c.CorrectionTopP
+	}
+	return c.LLMTopP
+}
+
+func (c Config) EffectiveCorrectionMaxCompletionTokens() int {
+	if c.CorrectionMaxCompletionTokens != nil {
+		return *c.CorrectionMaxCompletionTokens
+	}
+	if c.CorrectionMaxTokens != nil {
+		return 0
+	}
+	return c.EffectiveLLMMaxCompletionTokens()
+}
+
+func (c Config) EffectiveCorrectionMaxTokens() int {
+	if c.CorrectionMaxTokens != nil {
+		return *c.CorrectionMaxTokens
+	}
+	if c.CorrectionMaxCompletionTokens != nil {
+		return 0
+	}
+	return c.EffectiveLLMMaxTokens()
+}
+
+func (c Config) EffectiveCorrectionSeed() OptionalInt {
+	if c.CorrectionSeed.Set {
+		return c.CorrectionSeed
+	}
+	return c.LLMSeed
+}
+
+func (c Config) EffectiveCorrectionTimeout() time.Duration {
+	if c.CorrectionTimeout != nil {
+		return *c.CorrectionTimeout
+	}
+	return c.LLMTimeout
 }
 
 // ResolveONNX resolves explicit onnx.* settings or probes conventional installation paths
@@ -863,6 +1012,27 @@ func (c Config) Validate() error {
 			errs = append(errs, errors.New("HEARD_LLM_MODEL is required when LLM provider is configured"))
 		}
 	}
+	if err := validateReasoningEffort("HEARD_LLM_REASONING_EFFORT", c.LLMReasoningEffort); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateOptionalFloatRange("HEARD_LLM_TEMPERATURE", c.LLMTemperature, 0, 2); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateOptionalFloatRange("HEARD_LLM_TOP_P", c.LLMTopP, 0, 1); err != nil {
+		errs = append(errs, err)
+	}
+	if c.LLMMaxCompletionTokens != nil && *c.LLMMaxCompletionTokens < 0 {
+		errs = append(errs, errors.New("HEARD_LLM_MAX_COMPLETION_TOKENS must be >= 0"))
+	}
+	if c.LLMMaxTokens != nil && *c.LLMMaxTokens < 0 {
+		errs = append(errs, errors.New("HEARD_LLM_MAX_TOKENS must be >= 0"))
+	}
+	if c.EffectiveLLMMaxCompletionTokens() > 0 && c.EffectiveLLMMaxTokens() > 0 {
+		errs = append(errs, errors.New("HEARD_LLM_MAX_COMPLETION_TOKENS and HEARD_LLM_MAX_TOKENS cannot both be > 0"))
+	}
+	if c.LLMTimeout < 0 {
+		errs = append(errs, errors.New("HEARD_LLM_TIMEOUT must be >= 0"))
+	}
 
 	if c.CorrectionActive() {
 		if err := validateHTTPURL("HEARD_LLM_CORRECT_BASE_URL", c.EffectiveCorrectionBaseURL()); err != nil {
@@ -874,6 +1044,27 @@ func (c Config) Validate() error {
 		if c.EffectiveCorrectionModel() == "" {
 			errs = append(errs, errors.New("HEARD_LLM_CORRECT_MODEL (or HEARD_LLM_MODEL) is required when correction is enabled"))
 		}
+	}
+	if err := validateReasoningEffort("HEARD_LLM_CORRECT_REASONING_EFFORT", c.CorrectionReasoningEffort); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateOptionalFloatRange("HEARD_LLM_CORRECT_TEMPERATURE", c.CorrectionTemperature, 0, 2); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateOptionalFloatRange("HEARD_LLM_CORRECT_TOP_P", c.CorrectionTopP, 0, 1); err != nil {
+		errs = append(errs, err)
+	}
+	if c.CorrectionMaxCompletionTokens != nil && *c.CorrectionMaxCompletionTokens < 0 {
+		errs = append(errs, errors.New("HEARD_LLM_CORRECT_MAX_COMPLETION_TOKENS must be >= 0"))
+	}
+	if c.CorrectionMaxTokens != nil && *c.CorrectionMaxTokens < 0 {
+		errs = append(errs, errors.New("HEARD_LLM_CORRECT_MAX_TOKENS must be >= 0"))
+	}
+	if c.CorrectionMaxCompletionTokens != nil && *c.CorrectionMaxCompletionTokens > 0 && c.CorrectionMaxTokens != nil && *c.CorrectionMaxTokens > 0 {
+		errs = append(errs, errors.New("HEARD_LLM_CORRECT_MAX_COMPLETION_TOKENS and HEARD_LLM_CORRECT_MAX_TOKENS cannot both be > 0"))
+	}
+	if c.CorrectionTimeout != nil && *c.CorrectionTimeout < 0 {
+		errs = append(errs, errors.New("HEARD_LLM_CORRECT_TIMEOUT must be >= 0"))
 	}
 
 	if c.CorrectionMaxWindowTokens <= 0 {
@@ -1030,6 +1221,57 @@ func (c Config) Validate() error {
 	return errors.Join(errs...)
 }
 
+func validateReasoningEffort(name, raw string) error {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "none", "minimal", "low", "medium", "high", "xhigh", "max", "omit", "default":
+		return nil
+	default:
+		return fmt.Errorf("unsupported %s %q (expected none, minimal, low, medium, high, xhigh, max, omit, or default)", name, raw)
+	}
+}
+
+func validateOptionalFloatRange(name string, opt OptionalFloat, minV, maxV float64) error {
+	if !opt.Set || opt.Omit {
+		return nil
+	}
+	if math.IsNaN(opt.Value) || math.IsInf(opt.Value, 0) || opt.Value < minV || opt.Value > maxV {
+		return fmt.Errorf("%s must be between %g and %g", name, minV, maxV)
+	}
+	return nil
+}
+
+func parseOptionalFloatValue(name, raw string) (OptionalFloat, error) {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "", "auto":
+		return OptionalFloat{}, nil
+	case "omit", "none", "off", "default":
+		return OptionalFloat{Set: true, Omit: true}, nil
+	default:
+		f, err := strconv.ParseFloat(trimmed, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return OptionalFloat{}, fmt.Errorf("invalid %s %q (expected number or \"omit\")", name, raw)
+		}
+		return OptionalFloat{Set: true, Value: f}, nil
+	}
+}
+
+func parseOptionalIntValue(name, raw string) (OptionalInt, error) {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "", "auto":
+		return OptionalInt{}, nil
+	case "omit", "none", "off", "default":
+		return OptionalInt{Set: true, Omit: true}, nil
+	default:
+		n, err := strconv.Atoi(trimmed)
+		if err != nil {
+			return OptionalInt{}, fmt.Errorf("invalid %s %q (expected integer or \"omit\")", name, raw)
+		}
+		return OptionalInt{Set: true, Value: n}, nil
+	}
+}
+
 func validatePlaudConfigURL(envName, raw string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -1174,15 +1416,30 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 	})
 }
 
+type flagOverrides struct {
+	configPath              string
+	correctionEnabled       bool
+	llmTemperature          string
+	llmTopP                 string
+	llmMaxCompletionTokens  int
+	llmMaxTokens            int
+	llmSeed                 string
+	corrTemperature         string
+	corrTopP                string
+	corrMaxCompletionTokens int
+	corrMaxTokens           int
+	corrSeed                string
+	corrTimeout             time.Duration
+}
+
 func LoadLookup(args []string, lookupEnv func(string) (string, bool)) (Config, error) {
 	var (
-		flagCfg               = defaultConfig()
-		flagConfigPath        string
-		flagCorrectionEnabled bool
+		flagCfg = defaultConfig()
+		ov      flagOverrides
 	)
 	fs := flag.NewFlagSet("heard", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	bindFlags(fs, &flagCfg, &flagConfigPath, &flagCorrectionEnabled)
+	bindFlags(fs, &flagCfg, &ov)
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, fmt.Errorf("parse flags: %w", err)
@@ -1215,7 +1472,7 @@ func LoadLookup(args []string, lookupEnv func(string) (string, bool)) (Config, e
 		explicitConfigPath bool
 	)
 	if visited["config"] {
-		configPath = strings.TrimSpace(flagConfigPath)
+		configPath = strings.TrimSpace(ov.configPath)
 		if configPath == "" {
 			return Config{}, errors.New("--config path must not be empty")
 		}
@@ -1257,7 +1514,9 @@ func LoadLookup(args []string, lookupEnv func(string) (string, bool)) (Config, e
 	}
 
 	// Layer 4: explicit CLI flags only (unset flags never clobber YAML or Env values).
-	applyVisitedFlags(&cfg, flagCfg, flagCorrectionEnabled, visited)
+	if err := applyVisitedFlags(&cfg, flagCfg, ov, visited); err != nil {
+		return Config{}, err
+	}
 
 	normalizeConfig(&cfg)
 
@@ -1348,6 +1607,46 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 		}
 		return nil
 	}
+	applyEnvIntPtr := func(key string, dst **int) error {
+		if v, ok := lookupNonEmptyEnv(lookupEnv, key); ok {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return fmt.Errorf("invalid %s %q: %w", key, v, err)
+			}
+			*dst = new(n)
+		}
+		return nil
+	}
+	applyEnvDurationPtr := func(key string, dst **time.Duration) error {
+		if v, ok := lookupNonEmptyEnv(lookupEnv, key); ok {
+			d, err := time.ParseDuration(v)
+			if err != nil {
+				return fmt.Errorf("invalid %s %q: %w", key, v, err)
+			}
+			*dst = new(d)
+		}
+		return nil
+	}
+	applyEnvOptionalFloat := func(key string, dst *OptionalFloat) error {
+		if v, ok := lookupNonEmptyEnv(lookupEnv, key); ok {
+			parsed, err := parseOptionalFloatValue(key, v)
+			if err != nil {
+				return err
+			}
+			*dst = parsed
+		}
+		return nil
+	}
+	applyEnvOptionalInt := func(key string, dst *OptionalInt) error {
+		if v, ok := lookupNonEmptyEnv(lookupEnv, key); ok {
+			parsed, err := parseOptionalIntValue(key, v)
+			if err != nil {
+				return err
+			}
+			*dst = parsed
+		}
+		return nil
+	}
 
 	applyEnvString("HEARD_LISTEN_ADDR", &cfg.ListenAddr)
 	if v, ok := lookupNonEmptyEnv(lookupEnv, "HEARD_DATA_DIR"); ok {
@@ -1382,12 +1681,50 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 	applyEnvString("HEARD_LLM_BASE_URL", &cfg.LLMBaseURL)
 	applyEnvString("HEARD_LLM_API_KEY", &cfg.LLMAPIKey)
 	applyEnvString("HEARD_LLM_MODEL", &cfg.LLMModel)
+	applyEnvString("HEARD_LLM_REASONING_EFFORT", &cfg.LLMReasoningEffort)
+	if err := applyEnvOptionalFloat("HEARD_LLM_TEMPERATURE", &cfg.LLMTemperature); err != nil {
+		return err
+	}
+	if err := applyEnvOptionalFloat("HEARD_LLM_TOP_P", &cfg.LLMTopP); err != nil {
+		return err
+	}
+	if err := applyEnvIntPtr("HEARD_LLM_MAX_COMPLETION_TOKENS", &cfg.LLMMaxCompletionTokens); err != nil {
+		return err
+	}
+	if err := applyEnvIntPtr("HEARD_LLM_MAX_TOKENS", &cfg.LLMMaxTokens); err != nil {
+		return err
+	}
+	if err := applyEnvOptionalInt("HEARD_LLM_SEED", &cfg.LLMSeed); err != nil {
+		return err
+	}
+	if err := applyEnvDuration("HEARD_LLM_TIMEOUT", &cfg.LLMTimeout); err != nil {
+		return err
+	}
 	if err := applyEnvBoolPtr("HEARD_CORRECTION_ENABLED", &cfg.CorrectionEnabled); err != nil {
 		return err
 	}
 	applyEnvString("HEARD_LLM_CORRECT_BASE_URL", &cfg.CorrectionBaseURL)
 	applyEnvString("HEARD_LLM_CORRECT_API_KEY", &cfg.CorrectionAPIKey)
 	applyEnvString("HEARD_LLM_CORRECT_MODEL", &cfg.CorrectionModel)
+	applyEnvString("HEARD_LLM_CORRECT_REASONING_EFFORT", &cfg.CorrectionReasoningEffort)
+	if err := applyEnvOptionalFloat("HEARD_LLM_CORRECT_TEMPERATURE", &cfg.CorrectionTemperature); err != nil {
+		return err
+	}
+	if err := applyEnvOptionalFloat("HEARD_LLM_CORRECT_TOP_P", &cfg.CorrectionTopP); err != nil {
+		return err
+	}
+	if err := applyEnvIntPtr("HEARD_LLM_CORRECT_MAX_COMPLETION_TOKENS", &cfg.CorrectionMaxCompletionTokens); err != nil {
+		return err
+	}
+	if err := applyEnvIntPtr("HEARD_LLM_CORRECT_MAX_TOKENS", &cfg.CorrectionMaxTokens); err != nil {
+		return err
+	}
+	if err := applyEnvOptionalInt("HEARD_LLM_CORRECT_SEED", &cfg.CorrectionSeed); err != nil {
+		return err
+	}
+	if err := applyEnvDurationPtr("HEARD_LLM_CORRECT_TIMEOUT", &cfg.CorrectionTimeout); err != nil {
+		return err
+	}
 	if err := applyEnvInt("HEARD_CORRECTION_MAX_WINDOW_TOKENS", &cfg.CorrectionMaxWindowTokens); err != nil {
 		return err
 	}
@@ -1497,7 +1834,7 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 	return nil
 }
 
-func applyVisitedFlags(cfg *Config, flagCfg Config, flagCorrectionEnabled bool, visited map[string]bool) {
+func applyVisitedFlags(cfg *Config, flagCfg Config, ov flagOverrides, visited map[string]bool) error {
 	for name := range visited {
 		switch name {
 		case "config":
@@ -1546,14 +1883,66 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, flagCorrectionEnabled bool, 
 			cfg.LLMAPIKey = flagCfg.LLMAPIKey
 		case "llm-model":
 			cfg.LLMModel = flagCfg.LLMModel
+		case "llm-reasoning-effort":
+			cfg.LLMReasoningEffort = flagCfg.LLMReasoningEffort
+		case "llm-temperature":
+			parsed, err := parseOptionalFloatValue("--llm-temperature", ov.llmTemperature)
+			if err != nil {
+				return err
+			}
+			cfg.LLMTemperature = parsed
+		case "llm-top-p":
+			parsed, err := parseOptionalFloatValue("--llm-top-p", ov.llmTopP)
+			if err != nil {
+				return err
+			}
+			cfg.LLMTopP = parsed
+		case "llm-max-completion-tokens":
+			cfg.LLMMaxCompletionTokens = new(ov.llmMaxCompletionTokens)
+		case "llm-max-tokens":
+			cfg.LLMMaxTokens = new(ov.llmMaxTokens)
+		case "llm-seed":
+			parsed, err := parseOptionalIntValue("--llm-seed", ov.llmSeed)
+			if err != nil {
+				return err
+			}
+			cfg.LLMSeed = parsed
+		case "llm-timeout":
+			cfg.LLMTimeout = flagCfg.LLMTimeout
 		case "correction-enabled":
-			cfg.CorrectionEnabled = new(flagCorrectionEnabled)
+			cfg.CorrectionEnabled = new(ov.correctionEnabled)
 		case "llm-correct-base-url":
 			cfg.CorrectionBaseURL = flagCfg.CorrectionBaseURL
 		case "llm-correct-api-key":
 			cfg.CorrectionAPIKey = flagCfg.CorrectionAPIKey
 		case "llm-correct-model":
 			cfg.CorrectionModel = flagCfg.CorrectionModel
+		case "llm-correct-reasoning-effort":
+			cfg.CorrectionReasoningEffort = flagCfg.CorrectionReasoningEffort
+		case "llm-correct-temperature":
+			parsed, err := parseOptionalFloatValue("--llm-correct-temperature", ov.corrTemperature)
+			if err != nil {
+				return err
+			}
+			cfg.CorrectionTemperature = parsed
+		case "llm-correct-top-p":
+			parsed, err := parseOptionalFloatValue("--llm-correct-top-p", ov.corrTopP)
+			if err != nil {
+				return err
+			}
+			cfg.CorrectionTopP = parsed
+		case "llm-correct-max-completion-tokens":
+			cfg.CorrectionMaxCompletionTokens = new(ov.corrMaxCompletionTokens)
+		case "llm-correct-max-tokens":
+			cfg.CorrectionMaxTokens = new(ov.corrMaxTokens)
+		case "llm-correct-seed":
+			parsed, err := parseOptionalIntValue("--llm-correct-seed", ov.corrSeed)
+			if err != nil {
+				return err
+			}
+			cfg.CorrectionSeed = parsed
+		case "llm-correct-timeout":
+			cfg.CorrectionTimeout = new(ov.corrTimeout)
 		case "correction-max-window-tokens":
 			cfg.CorrectionMaxWindowTokens = flagCfg.CorrectionMaxWindowTokens
 		case "pipeline-workers":
@@ -1646,6 +2035,7 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, flagCorrectionEnabled bool, 
 			cfg.StorageBackupKeepCount = flagCfg.StorageBackupKeepCount
 		}
 	}
+	return nil
 }
 
 func normalizeConfig(cfg *Config) {
@@ -1668,9 +2058,11 @@ func normalizeConfig(cfg *Config) {
 	cfg.LLMBaseURL = strings.TrimSpace(cfg.LLMBaseURL)
 	cfg.LLMAPIKey = strings.TrimSpace(cfg.LLMAPIKey)
 	cfg.LLMModel = strings.TrimSpace(cfg.LLMModel)
+	cfg.LLMReasoningEffort = strings.ToLower(strings.TrimSpace(cfg.LLMReasoningEffort))
 	cfg.CorrectionBaseURL = strings.TrimSpace(cfg.CorrectionBaseURL)
 	cfg.CorrectionAPIKey = strings.TrimSpace(cfg.CorrectionAPIKey)
 	cfg.CorrectionModel = strings.TrimSpace(cfg.CorrectionModel)
+	cfg.CorrectionReasoningEffort = strings.ToLower(strings.TrimSpace(cfg.CorrectionReasoningEffort))
 	cfg.FFmpegBin = strings.TrimSpace(cfg.FFmpegBin)
 	cfg.ONNXBin = strings.TrimSpace(cfg.ONNXBin)
 	cfg.ONNXVADModel = strings.TrimSpace(cfg.ONNXVADModel)
@@ -1713,18 +2105,15 @@ func normalizeConfig(cfg *Config) {
 
 func WriteFlagDefaults(w io.Writer) {
 	cfg := defaultConfig()
-	var (
-		configPath        string
-		correctionEnabled bool
-	)
+	var ov flagOverrides
 	fs := flag.NewFlagSet("heard", flag.ContinueOnError)
 	fs.SetOutput(w)
-	bindFlags(fs, &cfg, &configPath, &correctionEnabled)
+	bindFlags(fs, &cfg, &ov)
 	fs.PrintDefaults()
 }
 
-func bindFlags(fs *flag.FlagSet, cfg *Config, configPath *string, correctionEnabled *bool) {
-	fs.StringVar(configPath, "config", "", "Path to YAML config file (default: <data-dir>/config.yaml if present)")
+func bindFlags(fs *flag.FlagSet, cfg *Config, ov *flagOverrides) {
+	fs.StringVar(&ov.configPath, "config", "", "Path to YAML config file (default: <data-dir>/config.yaml if present)")
 	fs.StringVar(&cfg.ListenAddr, "listen", cfg.ListenAddr, "HTTP listen address")
 	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "Data directory for SQLite DB and archives")
 	fs.StringVar(&cfg.Timezone, "timezone", cfg.Timezone, "IANA timezone or ±HH:MM offset (default: OS local timezone)")
@@ -1747,10 +2136,24 @@ func bindFlags(fs *flag.FlagSet, cfg *Config, configPath *string, correctionEnab
 	fs.StringVar(&cfg.LLMBaseURL, "llm-base-url", cfg.LLMBaseURL, "Cloud LLM base URL")
 	fs.StringVar(&cfg.LLMAPIKey, "llm-api-key", cfg.LLMAPIKey, "Cloud LLM API key")
 	fs.StringVar(&cfg.LLMModel, "llm-model", cfg.LLMModel, "Cloud LLM model")
-	fs.BoolVar(correctionEnabled, "correction-enabled", false, "Enable or disable LLM sparse transcript typo correction (defaults to true when llm is configured)")
+	fs.StringVar(&cfg.LLMReasoningEffort, "llm-reasoning-effort", cfg.LLMReasoningEffort, "Optional LLM reasoning_effort (none, minimal, low, medium, high, xhigh, max, omit)")
+	fs.StringVar(&ov.llmTemperature, "llm-temperature", "", "Optional LLM temperature (0..2, or \"omit\" to suppress sending temperature)")
+	fs.StringVar(&ov.llmTopP, "llm-top-p", "", "Optional LLM top_p (0..1, or \"omit\" to suppress)")
+	fs.IntVar(&ov.llmMaxCompletionTokens, "llm-max-completion-tokens", 0, "Optional LLM max_completion_tokens (0 omits)")
+	fs.IntVar(&ov.llmMaxTokens, "llm-max-tokens", 0, "Optional legacy LLM max_tokens (mutually exclusive with max_completion_tokens; 0 omits)")
+	fs.StringVar(&ov.llmSeed, "llm-seed", "", "Optional LLM integer seed (or \"omit\" to suppress)")
+	fs.DurationVar(&cfg.LLMTimeout, "llm-timeout", cfg.LLMTimeout, "Optional LLM request timeout override (e.g. 5m; 0 uses default 3m)")
+	fs.BoolVar(&ov.correctionEnabled, "correction-enabled", false, "Enable or disable LLM sparse transcript typo correction (defaults to true when llm is configured)")
 	fs.StringVar(&cfg.CorrectionBaseURL, "llm-correct-base-url", cfg.CorrectionBaseURL, "Cloud LLM base URL for transcript correction")
 	fs.StringVar(&cfg.CorrectionAPIKey, "llm-correct-api-key", cfg.CorrectionAPIKey, "Cloud LLM API key for transcript correction")
 	fs.StringVar(&cfg.CorrectionModel, "llm-correct-model", cfg.CorrectionModel, "Cloud LLM model for transcript correction")
+	fs.StringVar(&cfg.CorrectionReasoningEffort, "llm-correct-reasoning-effort", cfg.CorrectionReasoningEffort, "Optional correction reasoning_effort override (inherits llm.reasoning_effort; \"omit\" clears)")
+	fs.StringVar(&ov.corrTemperature, "llm-correct-temperature", "", "Optional correction temperature override (0..2 or \"omit\"; inherits llm.temperature)")
+	fs.StringVar(&ov.corrTopP, "llm-correct-top-p", "", "Optional correction top_p override (0..1 or \"omit\"; inherits llm.top_p)")
+	fs.IntVar(&ov.corrMaxCompletionTokens, "llm-correct-max-completion-tokens", 0, "Optional correction max_completion_tokens override (inherits llm.max_completion_tokens; 0 omits)")
+	fs.IntVar(&ov.corrMaxTokens, "llm-correct-max-tokens", 0, "Optional legacy correction max_tokens override (inherits llm.max_tokens; 0 omits)")
+	fs.StringVar(&ov.corrSeed, "llm-correct-seed", "", "Optional correction integer seed override (or \"omit\"; inherits llm.seed)")
+	fs.DurationVar(&ov.corrTimeout, "llm-correct-timeout", 0, "Optional correction request timeout override (inherits llm.timeout; 0s uses default 3m)")
 	fs.IntVar(&cfg.CorrectionMaxWindowTokens, "correction-max-window-tokens", cfg.CorrectionMaxWindowTokens, "Maximum estimated prompt tokens per LLM transcript correction window")
 	fs.IntVar(&cfg.PipelineWorkers, "pipeline-workers", cfg.PipelineWorkers, "Number of concurrent pipeline workers")
 	fs.DurationVar(&cfg.PipelineLeaseTTL, "pipeline-lease-ttl", cfg.PipelineLeaseTTL, "Lease TTL for claimed pipeline jobs")

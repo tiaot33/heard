@@ -1110,7 +1110,7 @@ func TestOpenAICompatLLMCorrectTranscript(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CorrectTranscript: %v", err)
 	}
-	if gotReq.ResponseFormat.Type != "json_object" || gotReq.Temperature != 0 {
+	if gotReq.ResponseFormat.Type != "json_object" || gotReq.Temperature == nil || *gotReq.Temperature != 0 {
 		t.Fatalf("unexpected chat request options: %+v", gotReq)
 	}
 	if len(gotReq.Messages) != 2 {
@@ -1254,5 +1254,410 @@ func TestDeepgramContentTypeForAudioIncludesWebM(t *testing.T) {
 		if got := contentTypeForAudio(path); got != want {
 			t.Errorf("contentTypeForAudio(%q) = %q, want %q", path, got, want)
 		}
+	}
+}
+
+func TestOpenAICompatLLMReasoningModelsAndParamSerialization(t *testing.T) {
+	ctx := t.Context()
+
+	var lastPayload map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		lastPayload = nil
+		if err := json.Unmarshal(raw, &lastPayload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		var content string
+		if strings.Contains(string(raw), "待校正窗口") {
+			content = `{"edits":[]}`
+		} else {
+			content = `{"summary":"推理模型摘要成功"}`
+		}
+		b, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": content}}},
+		})
+		_, _ = w.Write(b)
+	}))
+	defer srv.Close()
+
+	// 1. Known OpenAI reasoning models omit temperature automatically for both Summarize and CorrectTranscript.
+	for _, model := range []string{
+		"gpt-6.1-terra",
+		"gpt-6.3-astra",
+		"gpt-6.2-astra",
+		"gpt-6-luna",
+		"gpt-5.6-luna",
+		"gpt-5.5",
+		"gpt-5",
+		"gpt-5-mini",
+		"o1",
+		"o1-mini",
+		"o3",
+		"o3-mini",
+		"o4-mini",
+		"openai/gpt-6.1-terra",
+	} {
+		llm, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+			BaseURL: srv.URL + "/v1",
+			APIKey:  "sk-test",
+			Model:   model,
+		})
+		if err != nil {
+			t.Fatalf("NewOpenAICompatLLM(%s): %v", model, err)
+		}
+		if _, err := llm.Summarize(ctx, SummarizeRequest{
+			Lines: []TranscriptLine{{Speaker: "spk_0", Text: "讨论推理模型兼容性。"}},
+		}); err != nil {
+			t.Fatalf("Summarize(%s): %v", model, err)
+		}
+		for _, omitted := range []string{"temperature", "reasoning_effort", "top_p", "max_completion_tokens", "max_tokens", "seed"} {
+			if _, exists := lastPayload[omitted]; exists {
+				t.Fatalf("Summarize(%s) must omit %q by default, payload=%v", model, omitted, lastPayload)
+			}
+		}
+
+		if _, err := llm.CorrectTranscript(ctx, CorrectTranscriptRequest{
+			Window: []CorrectionLine{{Seq: 0, Speaker: "spk_0", Text: "讨论推理模型兼容性。"}},
+		}); err != nil {
+			t.Fatalf("CorrectTranscript(%s): %v", model, err)
+		}
+		if _, exists := lastPayload["temperature"]; exists {
+			t.Fatalf("CorrectTranscript(%s) must omit temperature by default, payload=%v", model, lastPayload)
+		}
+	}
+
+	// 2. Non-reasoning models retain default temperatures (0.2 for Summarize, 0 for CorrectTranscript) and omit optional params.
+	for _, model := range []string{"gpt-4o-mini", "gpt-4.1", "deepseek-chat", "qwen-plus"} {
+		llm, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+			BaseURL: srv.URL + "/v1",
+			APIKey:  "sk-test",
+			Model:   model,
+		})
+		if err != nil {
+			t.Fatalf("NewOpenAICompatLLM(%s): %v", model, err)
+		}
+		if _, err := llm.Summarize(ctx, SummarizeRequest{
+			Lines: []TranscriptLine{{Speaker: "spk_0", Text: "普通模型摘要。"}},
+		}); err != nil {
+			t.Fatalf("Summarize(%s): %v", model, err)
+		}
+		if gotTemp, ok := lastPayload["temperature"].(float64); !ok || gotTemp != 0.2 {
+			t.Fatalf("Summarize(%s) temperature = %#v, want 0.2", model, lastPayload["temperature"])
+		}
+		for _, omitted := range []string{"reasoning_effort", "top_p", "max_completion_tokens", "max_tokens", "seed"} {
+			if _, exists := lastPayload[omitted]; exists {
+				t.Fatalf("Summarize(%s) should omit %q, payload=%v", model, omitted, lastPayload)
+			}
+		}
+
+		if _, err := llm.CorrectTranscript(ctx, CorrectTranscriptRequest{
+			Window: []CorrectionLine{{Seq: 0, Speaker: "spk_0", Text: "普通模型校对。"}},
+		}); err != nil {
+			t.Fatalf("CorrectTranscript(%s): %v", model, err)
+		}
+		if gotTemp, ok := lastPayload["temperature"].(float64); !ok || gotTemp != 0 {
+			t.Fatalf("CorrectTranscript(%s) temperature = %#v, want 0", model, lastPayload["temperature"])
+		}
+	}
+
+	// 3. Reasoning model with explicit reasoning_effort=medium + max_completion_tokens + seed=0.
+	llmReason, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+		BaseURL:             srv.URL + "/v1",
+		APIKey:              "sk-test",
+		Model:               "gpt-6.1-terra",
+		ReasoningEffort:     "MEDIUM",
+		MaxCompletionTokens: 8192,
+		Seed:                new(0),
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM reasoning: %v", err)
+	}
+	if _, err := llmReason.Summarize(ctx, SummarizeRequest{
+		Lines: []TranscriptLine{{Speaker: "spk_0", Text: "测试推理参数。"}},
+	}); err != nil {
+		t.Fatalf("Summarize reasoning: %v", err)
+	}
+	if lastPayload["reasoning_effort"] != "medium" {
+		t.Fatalf("reasoning_effort = %#v, want medium", lastPayload["reasoning_effort"])
+	}
+	if lastPayload["max_completion_tokens"] != float64(8192) {
+		t.Fatalf("max_completion_tokens = %#v, want 8192", lastPayload["max_completion_tokens"])
+	}
+	if gotSeed, ok := lastPayload["seed"].(float64); !ok || gotSeed != 0 {
+		t.Fatalf("seed = %#v, want explicit 0", lastPayload["seed"])
+	}
+	for _, omitted := range []string{"temperature", "top_p", "max_tokens"} {
+		if _, exists := lastPayload[omitted]; exists {
+			t.Fatalf("expected %q omitted, payload=%v", omitted, lastPayload)
+		}
+	}
+
+	// 4. Reasoning model with reasoning_effort=none allows default and explicit temperature/top_p.
+	llmNoReason, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+		BaseURL:         srv.URL + "/v1",
+		APIKey:          "sk-test",
+		Model:           "gpt-6.1-terra",
+		ReasoningEffort: "none",
+		TopP:            new(0.9),
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM reasoning_effort=none: %v", err)
+	}
+	if _, err := llmNoReason.Summarize(ctx, SummarizeRequest{
+		Lines: []TranscriptLine{{Speaker: "spk_0", Text: "关闭思考模式。"}},
+	}); err != nil {
+		t.Fatalf("Summarize reasoning_effort=none: %v", err)
+	}
+	if lastPayload["reasoning_effort"] != "none" || lastPayload["temperature"] != 0.2 || lastPayload["top_p"] != 0.9 {
+		t.Fatalf("unexpected payload for reasoning_effort=none: %v", lastPayload)
+	}
+
+	// 5. Explicit OmitTemperature suppresses temperature even on non-reasoning models; non-none reasoning_effort suppresses default temperature on any model name.
+	llmOmit, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+		BaseURL:         srv.URL + "/v1",
+		APIKey:          "sk-test",
+		Model:           "gpt-4o-mini",
+		OmitTemperature: true,
+		MaxTokens:       2048,
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM omit temp: %v", err)
+	}
+	if _, err := llmOmit.Summarize(ctx, SummarizeRequest{
+		Lines: []TranscriptLine{{Speaker: "spk_0", Text: "显式省略温度。"}},
+	}); err != nil {
+		t.Fatalf("Summarize omit temp: %v", err)
+	}
+	if _, exists := lastPayload["temperature"]; exists {
+		t.Fatalf("OmitTemperature must omit temperature, payload=%v", lastPayload)
+	}
+	if lastPayload["max_tokens"] != float64(2048) {
+		t.Fatalf("max_tokens = %#v, want 2048", lastPayload["max_tokens"])
+	}
+	if _, exists := lastPayload["max_completion_tokens"]; exists {
+		t.Fatalf("max_completion_tokens should be omitted when only MaxTokens is set, payload=%v", lastPayload)
+	}
+
+	llmEffortOnAlias, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+		BaseURL:         srv.URL + "/v1",
+		APIKey:          "sk-test",
+		Model:           "my-custom-alias",
+		ReasoningEffort: "low",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM alias with effort: %v", err)
+	}
+	if _, err := llmEffortOnAlias.CorrectTranscript(ctx, CorrectTranscriptRequest{
+		Window: []CorrectionLine{{Seq: 0, Speaker: "spk_0", Text: "测试别名推理强度。"}},
+	}); err != nil {
+		t.Fatalf("CorrectTranscript alias with effort: %v", err)
+	}
+	if _, exists := lastPayload["temperature"]; exists {
+		t.Fatalf("non-none reasoning_effort must omit default temperature, payload=%v", lastPayload)
+	}
+	if lastPayload["reasoning_effort"] != "low" {
+		t.Fatalf("reasoning_effort = %#v, want low", lastPayload["reasoning_effort"])
+	}
+
+	// 6. Explicit zero values for temperature=0, top_p=0, seed=0 must be serialized (not dropped by omitzero).
+	llmZeros, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+		BaseURL:     srv.URL + "/v1",
+		APIKey:      "sk-test",
+		Model:       "gpt-4o-mini",
+		Temperature: new(0.0),
+		TopP:        new(0.0),
+		Seed:        new(0),
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM explicit zeros: %v", err)
+	}
+	if _, err := llmZeros.Summarize(ctx, SummarizeRequest{
+		Lines: []TranscriptLine{{Speaker: "spk_0", Text: "显式零值序列化。"}},
+	}); err != nil {
+		t.Fatalf("Summarize explicit zeros: %v", err)
+	}
+	for _, key := range []string{"temperature", "top_p", "seed"} {
+		val, exists := lastPayload[key]
+		if !exists || val != float64(0) {
+			t.Fatalf("expected explicit 0 for %q, got exists=%v val=%#v", key, exists, val)
+		}
+	}
+}
+
+func TestOpenAICompatLLMUnsupportedTemperatureFallbackAndLatch(t *testing.T) {
+	ctx := t.Context()
+
+	var (
+		calls         atomic.Int32
+		rejectMessage = `{"error":{"message":"Unsupported value: 'temperature' does not support 0 with this model. Only the default (1) value is supported.","type":"invalid_request_error","param":"temperature","code":"unsupported_value"}}`
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		w.Header().Set("Content-Type", "application/json")
+		if _, hasTemp := body["temperature"]; hasTemp {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(rejectMessage))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"summary\":\"降级重试成功\"}"}}]}`))
+	}))
+	defer srv.Close()
+
+	// 1. Unrecognized deployment alias with auto temperature hits 400 once, retries without temperature, and latches.
+	aliasLLM, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  "sk-test",
+		Model:   "my-azure-reasoning-deployment",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM alias: %v", err)
+	}
+	res1, err := aliasLLM.Summarize(ctx, SummarizeRequest{
+		Lines: []TranscriptLine{{Speaker: "spk_0", Text: "第一次调用触发自动降级。"}},
+	})
+	if err != nil {
+		t.Fatalf("first Summarize with fallback failed: %v", err)
+	}
+	if res1.Summary != "降级重试成功" || calls.Load() != 2 {
+		t.Fatalf("first Summarize = (%q, calls=%d), want (降级重试成功, 2)", res1.Summary, calls.Load())
+	}
+
+	// Second call skips temperature immediately -> only 1 HTTP call (total 3).
+	res2, err := aliasLLM.Summarize(ctx, SummarizeRequest{
+		Lines: []TranscriptLine{{Speaker: "spk_0", Text: "第二次调用已记忆省略温度。"}},
+	})
+	if err != nil {
+		t.Fatalf("second Summarize after latch failed: %v", err)
+	}
+	if res2.Summary != "降级重试成功" || calls.Load() != 3 {
+		t.Fatalf("second Summarize = (%q, calls=%d), want (降级重试成功, 3)", res2.Summary, calls.Load())
+	}
+
+	// 2. Explicit user-configured temperature must NOT be silently stripped on 400.
+	calls.Store(0)
+	explicitLLM, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+		BaseURL:     srv.URL + "/v1",
+		APIKey:      "sk-test",
+		Model:       "my-azure-reasoning-deployment",
+		Temperature: new(0.2),
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM explicit temp: %v", err)
+	}
+	_, err = explicitLLM.Summarize(ctx, SummarizeRequest{
+		Lines: []TranscriptLine{{Speaker: "spk_0", Text: "用户显式温度报错不应静默吞掉。"}},
+	})
+	apiErr, ok := errors.AsType[*APIError](err)
+	if !ok || apiErr.StatusCode != http.StatusBadRequest || calls.Load() != 1 {
+		t.Fatalf("explicit temperature 400 = (err=%v, calls=%d), want single 400 *APIError", err, calls.Load())
+	}
+
+	// 3. Unrelated 400 error must NOT trigger retry even when temperature was auto-selected.
+	calls.Store(0)
+	rejectMessage = `{"error":{"message":"Model not found","type":"invalid_request_error","param":"model","code":"model_not_found"}}`
+	otherErrLLM, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  "sk-test",
+		Model:   "non-existent-model",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM unrelated 400: %v", err)
+	}
+	_, err = otherErrLLM.Summarize(ctx, SummarizeRequest{
+		Lines: []TranscriptLine{{Speaker: "spk_0", Text: "无关错误不重试。"}},
+	})
+	if err == nil || calls.Load() != 1 {
+		t.Fatalf("unrelated 400 = (err=%v, calls=%d), want single error call", err, calls.Load())
+	}
+}
+
+func TestOpenAICompatLLMConfigValidationAndTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  OpenAICompatLLMConfig
+	}{
+		{
+			name: "invalid reasoning_effort",
+			cfg:  OpenAICompatLLMConfig{BaseURL: "https://api.example.com/v1", APIKey: "k", Model: "m", ReasoningEffort: "turbo"},
+		},
+		{
+			name: "both Temperature and OmitTemperature",
+			cfg:  OpenAICompatLLMConfig{BaseURL: "https://api.example.com/v1", APIKey: "k", Model: "m", Temperature: new(0.5), OmitTemperature: true},
+		},
+		{
+			name: "temperature below 0",
+			cfg:  OpenAICompatLLMConfig{BaseURL: "https://api.example.com/v1", APIKey: "k", Model: "m", Temperature: new(-0.1)},
+		},
+		{
+			name: "temperature above 2",
+			cfg:  OpenAICompatLLMConfig{BaseURL: "https://api.example.com/v1", APIKey: "k", Model: "m", Temperature: new(2.1)},
+		},
+		{
+			name: "top_p below 0",
+			cfg:  OpenAICompatLLMConfig{BaseURL: "https://api.example.com/v1", APIKey: "k", Model: "m", TopP: new(-0.1)},
+		},
+		{
+			name: "top_p above 1",
+			cfg:  OpenAICompatLLMConfig{BaseURL: "https://api.example.com/v1", APIKey: "k", Model: "m", TopP: new(1.1)},
+		},
+		{
+			name: "negative max_completion_tokens",
+			cfg:  OpenAICompatLLMConfig{BaseURL: "https://api.example.com/v1", APIKey: "k", Model: "m", MaxCompletionTokens: -1},
+		},
+		{
+			name: "negative max_tokens",
+			cfg:  OpenAICompatLLMConfig{BaseURL: "https://api.example.com/v1", APIKey: "k", Model: "m", MaxTokens: -1},
+		},
+		{
+			name: "both max_completion_tokens and max_tokens",
+			cfg:  OpenAICompatLLMConfig{BaseURL: "https://api.example.com/v1", APIKey: "k", Model: "m", MaxCompletionTokens: 1024, MaxTokens: 512},
+		},
+		{
+			name: "negative timeout",
+			cfg:  OpenAICompatLLMConfig{BaseURL: "https://api.example.com/v1", APIKey: "k", Model: "m", Timeout: -time.Second},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := NewOpenAICompatLLM(tc.cfg); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+
+	block := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-block:
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(block)
+		srv.Close()
+	}()
+
+	llm, err := NewOpenAICompatLLM(OpenAICompatLLMConfig{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  "k",
+		Model:   "gpt-6.1-terra",
+		Timeout: 40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatLLM timeout: %v", err)
+	}
+	_, err = llm.Summarize(t.Context(), SummarizeRequest{
+		Lines: []TranscriptLine{{Speaker: "spk_0", Text: "超时测试"}},
+	})
+	if err == nil {
+		t.Fatal("expected timeout error from custom LLM Timeout")
+	}
+	urlErr, ok := errors.AsType[*url.Error](err)
+	if !ok || !urlErr.Timeout() {
+		t.Fatalf("expected *url.Error Timeout()=true, got %T (%v)", err, err)
 	}
 }

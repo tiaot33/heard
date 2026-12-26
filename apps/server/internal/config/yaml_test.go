@@ -665,3 +665,121 @@ storage:
 		t.Fatal("expected negative backup_keep_count to fail validation")
 	}
 }
+
+func TestLoadLLMAndCorrectionParamsYAMLPrecedenceAndSanitization(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := writeTestConfigFile(t, dir, "llm-reasoning.yaml", `
+server:
+  auth_token: "tok-yaml"
+llm:
+  base_url: "https://api.openai.com/v1"
+  api_key: "sk-llm-yaml"
+  model: "gpt-6.1-terra"
+  reasoning_effort: "medium"
+  temperature: "omit"
+  top_p: ""
+  max_completion_tokens: 8192
+  seed: 0
+  timeout: "6m"
+correction:
+  enabled: true
+  reasoning_effort: "low"
+  temperature: 0
+  max_completion_tokens: 4096
+  seed: "omit"
+  timeout: "4m"
+`, 0o600)
+
+	cfg, err := LoadLookup([]string{"--config", cfgPath}, mapLookup(nil))
+	if err != nil {
+		t.Fatalf("LoadLookup llm-reasoning.yaml: %v", err)
+	}
+	if cfg.EffectiveLLMReasoningEffort() != "medium" ||
+		!cfg.EffectiveLLMTemperature().Set || !cfg.EffectiveLLMTemperature().Omit ||
+		cfg.EffectiveLLMTopP().Set ||
+		cfg.EffectiveLLMMaxCompletionTokens() != 8192 ||
+		cfg.EffectiveLLMSeed().IntPtr() == nil || *cfg.EffectiveLLMSeed().IntPtr() != 0 ||
+		cfg.EffectiveLLMTimeout() != 6*time.Minute {
+		t.Fatalf("unexpected YAML llm params: %+v", cfg)
+	}
+	if cfg.EffectiveCorrectionReasoningEffort() != "low" ||
+		cfg.EffectiveCorrectionTemperature().FloatPtr() == nil || *cfg.EffectiveCorrectionTemperature().FloatPtr() != 0 ||
+		cfg.EffectiveCorrectionMaxCompletionTokens() != 4096 ||
+		!cfg.EffectiveCorrectionSeed().Omit || cfg.EffectiveCorrectionSeed().IntPtr() != nil ||
+		cfg.EffectiveCorrectionTimeout() != 4*time.Minute {
+		t.Fatalf("unexpected YAML correction params: %+v", cfg)
+	}
+
+	// Precedence: CLI > Env > YAML, and unset CLI flags must not clobber YAML values.
+	over, err := LoadLookup([]string{
+		"--config", cfgPath,
+		"--llm-reasoning-effort", "high",
+		"--llm-temperature", "auto",
+	}, mapLookup(map[string]string{
+		"HEARD_LLM_REASONING_EFFORT":         "xhigh",
+		"HEARD_LLM_CORRECT_REASONING_EFFORT": "none",
+		"HEARD_LLM_TIMEOUT":                  "9m",
+		"HEARD_LLM_TEMPERATURE":              "",
+	}))
+	if err != nil {
+		t.Fatalf("LoadLookup precedence: %v", err)
+	}
+	if over.EffectiveLLMReasoningEffort() != "high" {
+		t.Fatalf("CLI flag did not override env/YAML reasoning_effort: %q", over.EffectiveLLMReasoningEffort())
+	}
+	if over.EffectiveLLMTemperature().Set {
+		t.Fatalf("CLI --llm-temperature=auto should reset YAML omit back to auto, got %+v", over.EffectiveLLMTemperature())
+	}
+	if over.EffectiveLLMTimeout() != 9*time.Minute {
+		t.Fatalf("Env HEARD_LLM_TIMEOUT did not override YAML: %v", over.EffectiveLLMTimeout())
+	}
+	if over.EffectiveCorrectionReasoningEffort() != "none" || over.EffectiveCorrectionMaxCompletionTokens() != 4096 {
+		t.Fatalf("Env/YAML merge on correction mismatch: effort=%q max_comp=%d",
+			over.EffectiveCorrectionReasoningEffort(), over.EffectiveCorrectionMaxCompletionTokens())
+	}
+
+	// Secret sanitization on invalid optional float / optional int YAML scalars.
+	for _, tc := range []struct {
+		name      string
+		yaml      string
+		wantSub   string
+		forbidSub string
+	}{
+		{
+			name: "invalid temperature scalar does not leak secret",
+			yaml: `
+server:
+  auth_token: "tok"
+llm:
+  temperature: "SECRET_TEMP_TOKEN_111"
+`,
+			wantSub:   "invalid numeric option",
+			forbidSub: "SECRET_TEMP_TOKEN_111",
+		},
+		{
+			name: "invalid seed scalar does not leak secret",
+			yaml: `
+server:
+  auth_token: "tok"
+correction:
+  seed: "SECRET_SEED_TOKEN_222"
+`,
+			wantSub:   "invalid integer option",
+			forbidSub: "SECRET_SEED_TOKEN_222",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeTestConfigFile(t, dir, strings.ReplaceAll(tc.name, " ", "_")+".yaml", tc.yaml, 0o600)
+			_, err := LoadLookup([]string{"--config", p}, mapLookup(nil))
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("error = %q, want %q", err.Error(), tc.wantSub)
+			}
+			if strings.Contains(err.Error(), tc.forbidSub) {
+				t.Errorf("error leaked secret %q: %v", tc.forbidSub, err)
+			}
+		})
+	}
+}

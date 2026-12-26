@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"runtime"
 	"strconv"
@@ -39,6 +40,78 @@ func (d *Duration) UnmarshalYAML(node *yaml.Node) error {
 	}
 	*d = Duration(parsed)
 	return nil
+}
+
+type yamlOptionalFloat struct {
+	OptionalFloat
+}
+
+func (f *yamlOptionalFloat) UnmarshalYAML(node *yaml.Node) error {
+	if node == nil || node.Tag == "!!null" {
+		*f = yamlOptionalFloat{}
+		return nil
+	}
+	if node.Kind != yaml.ScalarNode {
+		return fmt.Errorf("line %d: invalid optional float (expected number or \"omit\")", node.Line)
+	}
+	switch node.Tag {
+	case "!!int", "!!float":
+		v, err := strconv.ParseFloat(strings.TrimSpace(node.Value), 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("line %d: invalid optional float (expected number or \"omit\")", node.Line)
+		}
+		*f = yamlOptionalFloat{OptionalFloat: OptionalFloat{Set: true, Value: v}}
+		return nil
+	case "!!str":
+		switch strings.ToLower(strings.TrimSpace(node.Value)) {
+		case "", "auto":
+			*f = yamlOptionalFloat{}
+			return nil
+		case "omit", "none", "off", "default":
+			*f = yamlOptionalFloat{OptionalFloat: OptionalFloat{Set: true, Omit: true}}
+			return nil
+		default:
+			return fmt.Errorf("line %d: invalid optional float (expected number or \"omit\")", node.Line)
+		}
+	default:
+		return fmt.Errorf("line %d: invalid optional float (expected number or \"omit\")", node.Line)
+	}
+}
+
+type yamlOptionalInt struct {
+	OptionalInt
+}
+
+func (n *yamlOptionalInt) UnmarshalYAML(node *yaml.Node) error {
+	if node == nil || node.Tag == "!!null" {
+		*n = yamlOptionalInt{}
+		return nil
+	}
+	if node.Kind != yaml.ScalarNode {
+		return fmt.Errorf("line %d: invalid optional int (expected integer or \"omit\")", node.Line)
+	}
+	switch node.Tag {
+	case "!!int":
+		v, err := strconv.Atoi(strings.TrimSpace(node.Value))
+		if err != nil {
+			return fmt.Errorf("line %d: invalid optional int (expected integer or \"omit\")", node.Line)
+		}
+		*n = yamlOptionalInt{OptionalInt: OptionalInt{Set: true, Value: v}}
+		return nil
+	case "!!str":
+		switch strings.ToLower(strings.TrimSpace(node.Value)) {
+		case "", "auto":
+			*n = yamlOptionalInt{}
+			return nil
+		case "omit", "none", "off", "default":
+			*n = yamlOptionalInt{OptionalInt: OptionalInt{Set: true, Omit: true}}
+			return nil
+		default:
+			return fmt.Errorf("line %d: invalid optional int (expected integer or \"omit\")", node.Line)
+		}
+	default:
+		return fmt.Errorf("line %d: invalid optional int (expected integer or \"omit\")", node.Line)
+	}
 }
 
 type fileConfig struct {
@@ -92,17 +165,31 @@ type embeddingFileConfig struct {
 }
 
 type llmFileConfig struct {
-	BaseURL *string `yaml:"base_url"`
-	APIKey  *string `yaml:"api_key"`
-	Model   *string `yaml:"model"`
+	BaseURL             *string            `yaml:"base_url"`
+	APIKey              *string            `yaml:"api_key"`
+	Model               *string            `yaml:"model"`
+	ReasoningEffort     *string            `yaml:"reasoning_effort"`
+	Temperature         *yamlOptionalFloat `yaml:"temperature"`
+	TopP                *yamlOptionalFloat `yaml:"top_p"`
+	MaxCompletionTokens *int               `yaml:"max_completion_tokens"`
+	MaxTokens           *int               `yaml:"max_tokens"`
+	Seed                *yamlOptionalInt   `yaml:"seed"`
+	Timeout             *Duration          `yaml:"timeout"`
 }
 
 type correctionFileConfig struct {
-	Enabled         *bool   `yaml:"enabled"`
-	BaseURL         *string `yaml:"base_url"`
-	APIKey          *string `yaml:"api_key"`
-	Model           *string `yaml:"model"`
-	MaxWindowTokens *int    `yaml:"max_window_tokens"`
+	Enabled             *bool              `yaml:"enabled"`
+	BaseURL             *string            `yaml:"base_url"`
+	APIKey              *string            `yaml:"api_key"`
+	Model               *string            `yaml:"model"`
+	ReasoningEffort     *string            `yaml:"reasoning_effort"`
+	Temperature         *yamlOptionalFloat `yaml:"temperature"`
+	TopP                *yamlOptionalFloat `yaml:"top_p"`
+	MaxCompletionTokens *int               `yaml:"max_completion_tokens"`
+	MaxTokens           *int               `yaml:"max_tokens"`
+	Seed                *yamlOptionalInt   `yaml:"seed"`
+	Timeout             *Duration          `yaml:"timeout"`
+	MaxWindowTokens     *int               `yaml:"max_window_tokens"`
 }
 
 type pipelineFileConfig struct {
@@ -244,6 +331,13 @@ func (f *fileConfig) apply(cfg *Config) {
 		applyString(&cfg.LLMBaseURL, l.BaseURL)
 		applyString(&cfg.LLMAPIKey, l.APIKey)
 		applyString(&cfg.LLMModel, l.Model)
+		applyString(&cfg.LLMReasoningEffort, l.ReasoningEffort)
+		applyOptionalFloat(&cfg.LLMTemperature, l.Temperature)
+		applyOptionalFloat(&cfg.LLMTopP, l.TopP)
+		applyIntPtr(&cfg.LLMMaxCompletionTokens, l.MaxCompletionTokens)
+		applyIntPtr(&cfg.LLMMaxTokens, l.MaxTokens)
+		applyOptionalInt(&cfg.LLMSeed, l.Seed)
+		applyDuration(&cfg.LLMTimeout, l.Timeout)
 	}
 	if c := f.Correction; c != nil {
 		if c.Enabled != nil {
@@ -252,6 +346,13 @@ func (f *fileConfig) apply(cfg *Config) {
 		applyString(&cfg.CorrectionBaseURL, c.BaseURL)
 		applyString(&cfg.CorrectionAPIKey, c.APIKey)
 		applyString(&cfg.CorrectionModel, c.Model)
+		applyString(&cfg.CorrectionReasoningEffort, c.ReasoningEffort)
+		applyOptionalFloat(&cfg.CorrectionTemperature, c.Temperature)
+		applyOptionalFloat(&cfg.CorrectionTopP, c.TopP)
+		applyIntPtr(&cfg.CorrectionMaxCompletionTokens, c.MaxCompletionTokens)
+		applyIntPtr(&cfg.CorrectionMaxTokens, c.MaxTokens)
+		applyOptionalInt(&cfg.CorrectionSeed, c.Seed)
+		applyDurationPtr(&cfg.CorrectionTimeout, c.Timeout)
 		applyValue(&cfg.CorrectionMaxWindowTokens, c.MaxWindowTokens)
 	}
 	if p := f.Pipeline; p != nil {
@@ -331,6 +432,30 @@ func applyValue[T any](dst, src *T) {
 func applyDuration(dst *time.Duration, src *Duration) {
 	if src != nil {
 		*dst = time.Duration(*src)
+	}
+}
+
+func applyDurationPtr(dst **time.Duration, src *Duration) {
+	if src != nil {
+		*dst = new(time.Duration(*src))
+	}
+}
+
+func applyIntPtr(dst **int, src *int) {
+	if src != nil {
+		*dst = new(*src)
+	}
+}
+
+func applyOptionalFloat(dst *OptionalFloat, src *yamlOptionalFloat) {
+	if src != nil && src.Set {
+		*dst = src.OptionalFloat
+	}
+}
+
+func applyOptionalInt(dst *OptionalInt, src *yamlOptionalInt) {
+	if src != nil && src.Set {
+		*dst = src.OptionalInt
 	}
 }
 
@@ -429,6 +554,10 @@ func classifyYAMLError(msg string) string {
 		return "invalid duration (expected Go duration string like \"5m\" or \"30s\")"
 	case strings.Contains(msg, "duration must not be negative"):
 		return "duration must not be negative"
+	case strings.Contains(msg, "invalid optional float"):
+		return "invalid numeric option (expected number or \"omit\")"
+	case strings.Contains(msg, "invalid optional int"):
+		return "invalid integer option (expected integer or \"omit\")"
 	case strings.Contains(msg, "unknown anchor"):
 		return "unknown YAML anchor"
 	case strings.Contains(msg, "cannot unmarshal"):

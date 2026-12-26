@@ -1041,3 +1041,156 @@ func TestMirrorLoopbackAuthTokenAtomicUpdateAndSafety(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadLLMAndCorrectionParamsEnvFlagsInheritanceAndValidation(t *testing.T) {
+	baseEnv := func(overrides map[string]string) func(string) string {
+		return func(k string) string {
+			if v, ok := overrides[k]; ok {
+				return v
+			}
+			if k == "HEARD_AUTH_TOKEN" {
+				return "secret"
+			}
+			return ""
+		}
+	}
+
+	// 1. Correction inherits all new LLM params when unset.
+	inherited, err := Load(nil, baseEnv(map[string]string{
+		"HEARD_LLM_BASE_URL":              "https://api.openai.com/v1",
+		"HEARD_LLM_API_KEY":               "sk-llm",
+		"HEARD_LLM_MODEL":                 "gpt-6.1-terra",
+		"HEARD_LLM_REASONING_EFFORT":      "MEDIUM",
+		"HEARD_LLM_TEMPERATURE":           "omit",
+		"HEARD_LLM_TOP_P":                 "0.9",
+		"HEARD_LLM_MAX_COMPLETION_TOKENS": "8192",
+		"HEARD_LLM_SEED":                  "0",
+		"HEARD_LLM_TIMEOUT":               "8m",
+	}))
+	if err != nil {
+		t.Fatalf("Load inherited LLM params: %v", err)
+	}
+	if inherited.EffectiveLLMReasoningEffort() != "medium" || inherited.EffectiveCorrectionReasoningEffort() != "medium" {
+		t.Fatalf("reasoning_effort mismatch: llm=%q corr=%q", inherited.EffectiveLLMReasoningEffort(), inherited.EffectiveCorrectionReasoningEffort())
+	}
+	if !inherited.EffectiveLLMTemperature().Set || !inherited.EffectiveLLMTemperature().Omit ||
+		!inherited.EffectiveCorrectionTemperature().Set || !inherited.EffectiveCorrectionTemperature().Omit {
+		t.Fatalf("temperature omit inheritance mismatch: llm=%+v corr=%+v", inherited.EffectiveLLMTemperature(), inherited.EffectiveCorrectionTemperature())
+	}
+	if p := inherited.EffectiveCorrectionTopP().FloatPtr(); p == nil || *p != 0.9 {
+		t.Fatalf("top_p inheritance mismatch: %+v", inherited.EffectiveCorrectionTopP())
+	}
+	if inherited.EffectiveLLMMaxCompletionTokens() != 8192 || inherited.EffectiveCorrectionMaxCompletionTokens() != 8192 || inherited.EffectiveCorrectionMaxTokens() != 0 {
+		t.Fatalf("max_completion_tokens inheritance mismatch: llm=%d corr=%d corrMaxTok=%d",
+			inherited.EffectiveLLMMaxCompletionTokens(), inherited.EffectiveCorrectionMaxCompletionTokens(), inherited.EffectiveCorrectionMaxTokens())
+	}
+	if s := inherited.EffectiveCorrectionSeed().IntPtr(); s == nil || *s != 0 {
+		t.Fatalf("seed=0 inheritance mismatch: %+v", inherited.EffectiveCorrectionSeed())
+	}
+	if inherited.EffectiveLLMTimeout() != 8*time.Minute || inherited.EffectiveCorrectionTimeout() != 8*time.Minute {
+		t.Fatalf("timeout inheritance mismatch: llm=%v corr=%v", inherited.EffectiveLLMTimeout(), inherited.EffectiveCorrectionTimeout())
+	}
+
+	// 2. Correction overrides with explicit values, "omit", 0 token cap, max_tokens switch, and 0s timeout via env + CLI flags.
+	overridden, err := Load([]string{
+		"--llm-correct-reasoning-effort", "omit",
+		"--llm-correct-temperature", "0",
+		"--llm-correct-top-p", "omit",
+		"--llm-correct-max-tokens", "2048",
+		"--llm-correct-seed", "omit",
+		"--llm-correct-timeout", "0s",
+	}, baseEnv(map[string]string{
+		"HEARD_LLM_BASE_URL":              "https://api.openai.com/v1",
+		"HEARD_LLM_API_KEY":               "sk-llm",
+		"HEARD_LLM_MODEL":                 "gpt-6.1-terra",
+		"HEARD_LLM_REASONING_EFFORT":      "high",
+		"HEARD_LLM_TEMPERATURE":           "0.4",
+		"HEARD_LLM_TOP_P":                 "0.8",
+		"HEARD_LLM_MAX_COMPLETION_TOKENS": "8192",
+		"HEARD_LLM_SEED":                  "42",
+		"HEARD_LLM_TIMEOUT":               "10m",
+		"HEARD_LLM_CORRECT_MODEL":         "gpt-4o-mini",
+	}))
+	if err != nil {
+		t.Fatalf("Load overridden correction params: %v", err)
+	}
+	if overridden.EffectiveLLMReasoningEffort() != "high" || overridden.EffectiveCorrectionReasoningEffort() != "" {
+		t.Fatalf("correction omit reasoning_effort failed: llm=%q corr=%q", overridden.EffectiveLLMReasoningEffort(), overridden.EffectiveCorrectionReasoningEffort())
+	}
+	if tp := overridden.EffectiveCorrectionTemperature().FloatPtr(); tp == nil || *tp != 0 {
+		t.Fatalf("correction explicit temperature=0 failed: %+v", overridden.EffectiveCorrectionTemperature())
+	}
+	if overridden.EffectiveCorrectionTopP().FloatPtr() != nil || !overridden.EffectiveCorrectionTopP().Omit {
+		t.Fatalf("correction omit top_p failed: %+v", overridden.EffectiveCorrectionTopP())
+	}
+	if overridden.EffectiveCorrectionMaxCompletionTokens() != 0 || overridden.EffectiveCorrectionMaxTokens() != 2048 {
+		t.Fatalf("correction switch to max_tokens failed: max_completion=%d max_tokens=%d",
+			overridden.EffectiveCorrectionMaxCompletionTokens(), overridden.EffectiveCorrectionMaxTokens())
+	}
+	if overridden.EffectiveCorrectionSeed().IntPtr() != nil || !overridden.EffectiveCorrectionSeed().Omit {
+		t.Fatalf("correction omit seed failed: %+v", overridden.EffectiveCorrectionSeed())
+	}
+	if overridden.EffectiveCorrectionTimeout() != 0 || overridden.EffectiveLLMTimeout() != 10*time.Minute {
+		t.Fatalf("correction 0s timeout override failed: llm=%v corr=%v", overridden.EffectiveLLMTimeout(), overridden.EffectiveCorrectionTimeout())
+	}
+
+	// 3. Explicit correction max_completion_tokens=0 clears inherited cap.
+	clearedCap, err := Load(nil, baseEnv(map[string]string{
+		"HEARD_LLM_BASE_URL":                      "https://api.openai.com/v1",
+		"HEARD_LLM_API_KEY":                       "sk-llm",
+		"HEARD_LLM_MODEL":                         "gpt-6.1-terra",
+		"HEARD_LLM_MAX_COMPLETION_TOKENS":         "4096",
+		"HEARD_LLM_CORRECT_MAX_COMPLETION_TOKENS": "0",
+		"HEARD_LLM_CORRECT_REASONING_EFFORT":      "none",
+	}))
+	if err != nil {
+		t.Fatalf("Load clearedCap: %v", err)
+	}
+	if clearedCap.EffectiveLLMMaxCompletionTokens() != 4096 || clearedCap.EffectiveCorrectionMaxCompletionTokens() != 0 {
+		t.Fatalf("clearedCap mismatch: llm=%d corr=%d", clearedCap.EffectiveLLMMaxCompletionTokens(), clearedCap.EffectiveCorrectionMaxCompletionTokens())
+	}
+	if clearedCap.EffectiveCorrectionReasoningEffort() != "none" {
+		t.Fatalf("correction reasoning_effort = %q, want none", clearedCap.EffectiveCorrectionReasoningEffort())
+	}
+
+	// 4. All valid reasoning_effort values accepted.
+	for _, eff := range []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "omit", "default"} {
+		if _, err := Load(nil, baseEnv(map[string]string{
+			"HEARD_LLM_REASONING_EFFORT":         eff,
+			"HEARD_LLM_CORRECT_REASONING_EFFORT": eff,
+		})); err != nil {
+			t.Fatalf("expected reasoning_effort=%q to be valid, got %v", eff, err)
+		}
+	}
+
+	// 5. Validation failures.
+	for _, tc := range []struct {
+		name string
+		args []string
+		env  map[string]string
+	}{
+		{name: "invalid llm reasoning_effort", env: map[string]string{"HEARD_LLM_REASONING_EFFORT": "ultra"}},
+		{name: "invalid corr reasoning_effort", env: map[string]string{"HEARD_LLM_CORRECT_REASONING_EFFORT": "ultra"}},
+		{name: "invalid llm temperature syntax", env: map[string]string{"HEARD_LLM_TEMPERATURE": "warm"}},
+		{name: "llm temperature > 2", env: map[string]string{"HEARD_LLM_TEMPERATURE": "2.5"}},
+		{name: "llm temperature < 0", env: map[string]string{"HEARD_LLM_TEMPERATURE": "-0.1"}},
+		{name: "corr temperature flag invalid", args: []string{"--llm-correct-temperature", "bad"}},
+		{name: "llm top_p > 1", env: map[string]string{"HEARD_LLM_TOP_P": "1.2"}},
+		{name: "corr top_p < 0", env: map[string]string{"HEARD_LLM_CORRECT_TOP_P": "-0.2"}},
+		{name: "negative llm max_completion_tokens", env: map[string]string{"HEARD_LLM_MAX_COMPLETION_TOKENS": "-1"}},
+		{name: "negative llm max_tokens", env: map[string]string{"HEARD_LLM_MAX_TOKENS": "-1"}},
+		{name: "both llm max_completion_tokens and max_tokens", env: map[string]string{"HEARD_LLM_MAX_COMPLETION_TOKENS": "1024", "HEARD_LLM_MAX_TOKENS": "512"}},
+		{name: "both corr max_completion_tokens and max_tokens", env: map[string]string{"HEARD_LLM_CORRECT_MAX_COMPLETION_TOKENS": "1024", "HEARD_LLM_CORRECT_MAX_TOKENS": "512"}},
+		{name: "invalid llm seed", env: map[string]string{"HEARD_LLM_SEED": "not-int"}},
+		{name: "invalid corr seed flag", args: []string{"--llm-correct-seed", "1.5"}},
+		{name: "negative llm timeout", env: map[string]string{"HEARD_LLM_TIMEOUT": "-1s"}},
+		{name: "invalid corr timeout", env: map[string]string{"HEARD_LLM_CORRECT_TIMEOUT": "forever"}},
+		{name: "negative corr timeout flag", args: []string{"--llm-correct-timeout", "-5s"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Load(tc.args, baseEnv(tc.env)); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}

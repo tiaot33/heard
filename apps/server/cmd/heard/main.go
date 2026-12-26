@@ -750,6 +750,72 @@ func buildEmbeddingProvider(cfg config.Config) (provider.EmbeddingProvider, erro
 	})
 }
 
+func buildLLMProviderConfig(cfg config.Config) provider.OpenAICompatLLMConfig {
+	temp := cfg.EffectiveLLMTemperature()
+	topP := cfg.EffectiveLLMTopP()
+	seed := cfg.EffectiveLLMSeed()
+	return provider.OpenAICompatLLMConfig{
+		BaseURL:             strings.TrimSpace(cfg.LLMBaseURL),
+		APIKey:              strings.TrimSpace(cfg.LLMAPIKey),
+		Model:               strings.TrimSpace(cfg.LLMModel),
+		ReasoningEffort:     cfg.EffectiveLLMReasoningEffort(),
+		Temperature:         temp.FloatPtr(),
+		OmitTemperature:     temp.Set && temp.Omit,
+		TopP:                topP.FloatPtr(),
+		MaxCompletionTokens: cfg.EffectiveLLMMaxCompletionTokens(),
+		MaxTokens:           cfg.EffectiveLLMMaxTokens(),
+		Seed:                seed.IntPtr(),
+		Timeout:             cfg.EffectiveLLMTimeout(),
+	}
+}
+
+func buildCorrectionProviderConfig(cfg config.Config) provider.OpenAICompatLLMConfig {
+	temp := cfg.EffectiveCorrectionTemperature()
+	topP := cfg.EffectiveCorrectionTopP()
+	seed := cfg.EffectiveCorrectionSeed()
+	return provider.OpenAICompatLLMConfig{
+		BaseURL:             cfg.EffectiveCorrectionBaseURL(),
+		APIKey:              cfg.EffectiveCorrectionAPIKey(),
+		Model:               cfg.EffectiveCorrectionModel(),
+		ReasoningEffort:     cfg.EffectiveCorrectionReasoningEffort(),
+		Temperature:         temp.FloatPtr(),
+		OmitTemperature:     temp.Set && temp.Omit,
+		TopP:                topP.FloatPtr(),
+		MaxCompletionTokens: cfg.EffectiveCorrectionMaxCompletionTokens(),
+		MaxTokens:           cfg.EffectiveCorrectionMaxTokens(),
+		Seed:                seed.IntPtr(),
+		Timeout:             cfg.EffectiveCorrectionTimeout(),
+	}
+}
+
+func equalFloatPtr(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func equalIntPtr(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func sameLLMProviderConfig(a, b provider.OpenAICompatLLMConfig) bool {
+	return a.BaseURL == b.BaseURL &&
+		a.APIKey == b.APIKey &&
+		a.Model == b.Model &&
+		a.ReasoningEffort == b.ReasoningEffort &&
+		a.OmitTemperature == b.OmitTemperature &&
+		equalFloatPtr(a.Temperature, b.Temperature) &&
+		equalFloatPtr(a.TopP, b.TopP) &&
+		a.MaxCompletionTokens == b.MaxCompletionTokens &&
+		a.MaxTokens == b.MaxTokens &&
+		equalIntPtr(a.Seed, b.Seed) &&
+		a.Timeout == b.Timeout
+}
+
 func buildPipelineWorker(cfg config.Config, store *db.Store, emb provider.EmbeddingProvider, logger *slog.Logger) (*pipeline.Worker, error) {
 	resolvedONNX := cfg.ResolveONNX()
 	var monitor *provider.LocalInferMonitor
@@ -821,14 +887,12 @@ func buildPipelineWorkerWithDeps(
 
 	var (
 		llmClient *provider.OpenAICompatLLM
+		llmCfg    provider.OpenAICompatLLMConfig
 		llm       provider.LLMProvider
 	)
 	if cfg.LLMEnabled() {
-		llmClient, err = provider.NewOpenAICompatLLM(provider.OpenAICompatLLMConfig{
-			BaseURL: cfg.LLMBaseURL,
-			APIKey:  cfg.LLMAPIKey,
-			Model:   cfg.LLMModel,
-		})
+		llmCfg = buildLLMProviderConfig(cfg)
+		llmClient, err = provider.NewOpenAICompatLLM(llmCfg)
 		if err != nil {
 			return nil, err
 		}
@@ -837,20 +901,11 @@ func buildPipelineWorkerWithDeps(
 
 	var corrector provider.TranscriptCorrector
 	if cfg.CorrectionActive() {
-		corrBaseURL := cfg.EffectiveCorrectionBaseURL()
-		corrAPIKey := cfg.EffectiveCorrectionAPIKey()
-		corrModel := cfg.EffectiveCorrectionModel()
-		if llmClient != nil &&
-			corrBaseURL == strings.TrimSpace(cfg.LLMBaseURL) &&
-			corrAPIKey == strings.TrimSpace(cfg.LLMAPIKey) &&
-			corrModel == strings.TrimSpace(cfg.LLMModel) {
+		corrCfg := buildCorrectionProviderConfig(cfg)
+		if llmClient != nil && sameLLMProviderConfig(llmCfg, corrCfg) {
 			corrector = llmClient
 		} else {
-			corrector, err = provider.NewOpenAICompatLLM(provider.OpenAICompatLLMConfig{
-				BaseURL: corrBaseURL,
-				APIKey:  corrAPIKey,
-				Model:   corrModel,
-			})
+			corrector, err = provider.NewOpenAICompatLLM(corrCfg)
 			if err != nil {
 				return nil, fmt.Errorf("init transcript corrector: %w", err)
 			}
