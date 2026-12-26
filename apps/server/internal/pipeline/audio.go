@@ -24,6 +24,7 @@ const (
 	maxFFmpegStderrBytes       = 8 << 10
 	leftTrackSilentMaxVolumeDB = -65.0
 	minValidOggOpusBytes       = 28
+	asrOpusBitrate             = "40k"
 )
 
 type DualTrackSplitResult struct {
@@ -102,6 +103,20 @@ func SplitDualTrackOpus(ctx context.Context, ffmpegBin, inputPath, outDir string
 	return splitDualTrackOpus(ctx, ffmpegBin, inputPath, outDir, false)
 }
 
+func buildSplitDualTrackArgs(inputPath, leftPath, rightPath string) []string {
+	return []string{
+		"-hide_banner",
+		"-nostats",
+		"-loglevel", "info",
+		"-nostdin",
+		"-y",
+		"-i", inputPath,
+		"-filter_complex", "aresample=16000,channelsplit=channel_layout=stereo[l][r];[l]volumedetect[lout]",
+		"-map", "[lout]", "-ac", "1", "-c:a", "libopus", "-b:a", asrOpusBitrate, "-vbr", "on", "-application", "audio", leftPath,
+		"-map", "[r]", "-ac", "1", "-c:a", "libopus", "-b:a", asrOpusBitrate, "-vbr", "on", "-application", "audio", rightPath,
+	}
+}
+
 func splitDualTrackOpus(ctx context.Context, ffmpegBin, inputPath, outDir string, channelsVerified bool) (DualTrackSplitResult, error) {
 	if !channelsVerified {
 		if probe, probeErr := ingest.ProbeAudio(ctx, inputPath); probeErr == nil && probe.Channels > 0 && probe.Channels != 2 {
@@ -113,17 +128,7 @@ func splitDualTrackOpus(ctx context.Context, ffmpegBin, inputPath, outDir string
 	leftPath := filepath.Join(outDir, "left.ogg")
 	rightPath := filepath.Join(outDir, "right.ogg")
 
-	cmd := exec.CommandContext(ctx, ffmpegBin,
-		"-hide_banner",
-		"-nostats",
-		"-loglevel", "info",
-		"-nostdin",
-		"-y",
-		"-i", inputPath,
-		"-filter_complex", "aresample=16000,channelsplit=channel_layout=stereo[l][r];[l]volumedetect[lout]",
-		"-map", "[lout]", "-ac", "1", "-c:a", "libopus", "-b:a", "24k", "-vbr", "on", "-application", "audio", "-compression_level", "0", "-frame_duration", "60", leftPath,
-		"-map", "[r]", "-ac", "1", "-c:a", "libopus", "-b:a", "24k", "-vbr", "on", "-application", "audio", "-compression_level", "0", "-frame_duration", "60", rightPath,
-	)
+	cmd := exec.CommandContext(ctx, ffmpegBin, buildSplitDualTrackArgs(inputPath, leftPath, rightPath)...)
 
 	stderr := newVolumeDetectStderrWriter(maxFFmpegStderrBytes)
 	cmd.Stderr = stderr
@@ -290,11 +295,9 @@ func buildExtractSpeechClipArgs(inputPath, outPath string, sourceOffsetMs, sourc
 		"-ac", "1",
 		"-ar", "16000",
 		"-c:a", "libopus",
-		"-b:a", "24k",
+		"-b:a", asrOpusBitrate,
 		"-vbr", "on",
 		"-application", "audio",
-		"-compression_level", "0",
-		"-frame_duration", "60",
 		outPath,
 	)
 }

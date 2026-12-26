@@ -366,8 +366,8 @@ func firstToneOnsetMs(t *testing.T, wavPath string, threshold int16) float64 {
 
 func TestBuildExtractSpeechClipArgs(t *testing.T) {
 	opusTail := []string{
-		"-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "24k",
-		"-vbr", "on", "-application", "audio", "-compression_level", "0", "-frame_duration", "60", "out.ogg",
+		"-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "40k",
+		"-vbr", "on", "-application", "audio", "out.ogg",
 	}
 	tests := []struct {
 		name     string
@@ -442,7 +442,29 @@ func TestBuildExtractSpeechClipArgs(t *testing.T) {
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("buildExtractSpeechClipArgs(%d, %d)\n got: %v\nwant: %v", tc.offsetMs, tc.endMs, got, tc.want)
 			}
+			if slices.Contains(got, "-compression_level") {
+				t.Fatalf("buildExtractSpeechClipArgs must not force -compression_level 0: %v", got)
+			}
 		})
+	}
+}
+
+func TestBuildSplitDualTrackArgsOpusQuality(t *testing.T) {
+	args := buildSplitDualTrackArgs("dual.wav", "left.ogg", "right.ogg")
+	if slices.Contains(args, "-compression_level") {
+		t.Fatalf("buildSplitDualTrackArgs must not force -compression_level 0: %v", args)
+	}
+	if slices.Contains(args, "24k") {
+		t.Fatalf("buildSplitDualTrackArgs must not use 24k bitrate: %v", args)
+	}
+	bitrateCount := 0
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "-b:a" && args[i+1] == "40k" {
+			bitrateCount++
+		}
+	}
+	if bitrateCount != 2 {
+		t.Fatalf("expected 40k bitrate for both left and right outputs, got count=%d in %v", bitrateCount, args)
 	}
 }
 

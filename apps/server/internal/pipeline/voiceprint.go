@@ -162,6 +162,11 @@ func (w *Worker) runPreSummarizeVoiceprintMatch(
 
 	isDual := hasPrimaryDualTrackAsset(assets)
 
+	sliceSegments := segments
+	if withWords, loadErr := w.store.ListTranscriptSegmentsWithWords(preCtx, sess.ID); loadErr == nil && len(withWords) > 0 {
+		sliceSegments = withWords
+	}
+
 	type extractOutcome struct {
 		prepByLabel map[string]voiceprint.PreparedSlice
 		resp        voiceprint.ExtractResponse
@@ -177,7 +182,7 @@ func (w *Worker) runPreSummarizeVoiceprintMatch(
 		defer os.RemoveAll(tmpDir)
 
 		prepared, sliceErr := voiceprint.ExtractSpeakerSlices(
-			preCtx, w.ffmpegBin, w.dataDir, sess, assets, segments, targetLabels, tmpDir,
+			preCtx, w.ffmpegBin, w.dataDir, sess, assets, sliceSegments, targetLabels, tmpDir,
 		)
 		if sliceErr != nil || len(prepared) == 0 {
 			resCh <- extractOutcome{err: sliceErr}
@@ -429,7 +434,7 @@ func (w *Worker) runVoiceprintJob(ctx context.Context, job db.Job) error {
 	if err != nil {
 		return fmt.Errorf("list session assets for voiceprint %s: %w", sess.ID, err)
 	}
-	segments, err := w.store.ListTranscriptSegments(ctx, sess.ID)
+	segments, err := w.store.ListTranscriptSegmentsWithWords(ctx, sess.ID)
 	if err != nil {
 		return fmt.Errorf("list transcript segments for voiceprint %s: %w", sess.ID, err)
 	}

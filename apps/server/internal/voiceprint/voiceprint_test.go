@@ -553,10 +553,10 @@ func TestSelectCleanSpansOverlapRemovalAndFiltering(t *testing.T) {
 	if !ok {
 		t.Fatal("missing spk_0 selection")
 	}
-	if len(s0.Spans) != 2 || s0.TotalMs != 8000 {
-		t.Fatalf("spk_0 spans = %+v, total = %d, want 2 spans totaling 8000ms", s0.Spans, s0.TotalMs)
+	if len(s0.Spans) != 2 || s0.TotalMs != 7400 {
+		t.Fatalf("spk_0 spans = %+v, total = %d, want 2 spans totaling 7400ms", s0.Spans, s0.TotalMs)
 	}
-	if s0.Spans[0].SessionStartMs != 0 || s0.Spans[0].SessionEndMs != 4000 || s0.Spans[1].SessionStartMs != 6000 || s0.Spans[1].SessionEndMs != 10000 {
+	if s0.Spans[0].SessionStartMs != 150 || s0.Spans[0].SessionEndMs != 3850 || s0.Spans[1].SessionStartMs != 6150 || s0.Spans[1].SessionEndMs != 9850 {
 		t.Fatalf("unexpected spk_0 clean spans: %+v", s0.Spans)
 	}
 
@@ -564,7 +564,7 @@ func TestSelectCleanSpansOverlapRemovalAndFiltering(t *testing.T) {
 	if !ok {
 		t.Fatal("missing spk_1 selection")
 	}
-	if len(s1.Spans) != 1 || s1.TotalMs != 10000 || s1.SampleStartMs != 15000 || s1.SampleEndMs != 25000 {
+	if len(s1.Spans) != 1 || s1.TotalMs != 9700 || s1.SampleStartMs != 15150 || s1.SampleEndMs != 24850 {
 		t.Fatalf("unexpected spk_1 selection: %+v", s1)
 	}
 }
@@ -637,14 +637,14 @@ func TestExtractSpeakerSlicesRawRecordingOffsetAndDualTrack(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExtractSpeakerSlices raw offset: %v", err)
 	}
-	if len(slices) != 1 || slices[0].SpeakerLabel != "spk_0" || slices[0].SelectedMs != 5000 {
+	if len(slices) != 1 || slices[0].SpeakerLabel != "spk_0" || slices[0].SelectedMs != 4400 {
 		t.Fatalf("unexpected raw offset slices: %+v", slices)
 	}
 	probe, err := ingest.ProbeAudio(t.Context(), slices[0].AudioPath)
 	if err != nil {
 		t.Fatalf("probe rendered slice: %v", err)
 	}
-	if probe.Channels != 1 || probe.SampleRateHz != 16000 || probe.DurationMs < 4500 || probe.DurationMs > 5500 {
+	if probe.Channels != 1 || probe.SampleRateHz != 16000 || probe.DurationMs < 4000 || probe.DurationMs > 4900 {
 		t.Fatalf("unexpected rendered slice probe: %+v", probe)
 	}
 
@@ -699,7 +699,7 @@ func TestExtractSpeakerSlicesRawRecordingOffsetAndDualTrack(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ExtractSpeakerSlices ogg: %v", err)
 		}
-		if len(oggSlices) != 1 || oggSlices[0].SelectedMs != 4000 {
+		if len(oggSlices) != 1 || oggSlices[0].SelectedMs != 3700 {
 			t.Fatalf("unexpected ogg slices: %+v", oggSlices)
 		}
 		rawWav, err := os.ReadFile(oggSlices[0].AudioPath)
@@ -719,8 +719,8 @@ func TestExtractSpeakerSlicesRawRecordingOffsetAndDualTrack(t *testing.T) {
 				break
 			}
 		}
-		if onsetMs < 0 || math.Abs(onsetMs-1000.0) >= 50.0 {
-			t.Fatalf("ogg voiceprint slice tone onset = %.2f ms, want 1000 ms (<50ms drift)", onsetMs)
+		if onsetMs < 0 || math.Abs(onsetMs-850.0) >= 50.0 {
+			t.Fatalf("ogg voiceprint slice tone onset = %.2f ms, want 850 ms (<50ms drift)", onsetMs)
 		}
 	})
 
@@ -788,9 +788,9 @@ func TestSelectCleanSpansForAlignedExcludesUnalignedSegments(t *testing.T) {
 		{ExternalSegmentID: 2, ExternalStartMs: 2000, ExternalEndMs: 8000},
 	})
 	if !ok {
-		t.Fatal("expected aligned span after overlap subtraction (4000..8000 = 4000ms) to succeed")
+		t.Fatal("expected aligned span after overlap subtraction + 150ms inward shrink (4150..7850 = 3700ms) to succeed")
 	}
-	if sel.TotalMs != 4000 || len(sel.Spans) != 1 || sel.Spans[0].SessionStartMs != 4000 || sel.Spans[0].SessionEndMs != 8000 {
+	if sel.TotalMs != 3700 || len(sel.Spans) != 1 || sel.Spans[0].SessionStartMs != 4150 || sel.Spans[0].SessionEndMs != 7850 {
 		t.Fatalf("unexpected aligned selection: %+v", sel)
 	}
 }
@@ -1215,17 +1215,17 @@ func TestSelectCleanSpansChannelIsolation(t *testing.T) {
 
 	selected := SelectCleanSpans(segs, []string{"[我]", "spk_0"})
 	selMe, ok := selected["[我]"]
-	if !ok || selMe.TotalMs != 10000 {
+	if !ok || selMe.TotalMs != 9700 {
 		t.Fatalf("left [我] must not be subtracted by right channel: ok=%v sel=%+v", ok, selMe)
 	}
 
 	selRemote, ok := selected["spk_0"]
-	if !ok || selRemote.TotalMs != 8000 {
-		t.Fatalf("right spk_0 should only subtract same-channel spk_1 (4..6s -> 8000ms), got ok=%v sel=%+v", ok, selRemote)
+	if !ok || selRemote.TotalMs != 7400 {
+		t.Fatalf("right spk_0 should only subtract same-channel spk_1 (150..3850 + 6150..9850 = 7400ms), got ok=%v sel=%+v", ok, selRemote)
 	}
 	if len(selRemote.Spans) != 2 ||
-		selRemote.Spans[0].SessionStartMs != 0 || selRemote.Spans[0].SessionEndMs != 4000 ||
-		selRemote.Spans[1].SessionStartMs != 6000 || selRemote.Spans[1].SessionEndMs != 10000 {
+		selRemote.Spans[0].SessionStartMs != 150 || selRemote.Spans[0].SessionEndMs != 3850 ||
+		selRemote.Spans[1].SessionStartMs != 6150 || selRemote.Spans[1].SessionEndMs != 9850 {
 		t.Fatalf("unexpected right spk_0 clean spans: %+v", selRemote.Spans)
 	}
 }
@@ -1457,4 +1457,81 @@ func TestRetroactiveMatchUpgradesLowMarginPendingDraft(t *testing.T) {
 	if highID != "d-high-margin" {
 		t.Fatalf("already high-confidence high-margin draft should not be churned, got id=%q", highID)
 	}
+}
+
+func TestSelectCleanSpansInwardShrinkWordSnapAndMinDuration(t *testing.T) {
+	t.Run("filters_sub_2s_after_150ms_shrink", func(t *testing.T) {
+		segs := []db.TranscriptSegment{
+			// 2299ms raw -> 1999ms after 150ms inward shrink on both ends (< 2000ms) -> filtered out.
+			{SpeakerLabel: "spk_short", StartMs: 0, EndMs: 2299},
+			// 2300ms raw -> 2000ms after 150ms inward shrink on both ends (>= 2000ms) -> kept.
+			{SpeakerLabel: "spk_exact", StartMs: 5000, EndMs: 7300},
+		}
+		sel := SelectCleanSpans(segs, nil)
+		if _, ok := sel["spk_short"]; ok {
+			t.Fatalf("expected <2.0s post-shrink fragment to be filtered out, got %+v", sel["spk_short"])
+		}
+		got, ok := sel["spk_exact"]
+		if !ok || len(got.Spans) != 1 || got.Spans[0].SessionStartMs != 5150 || got.Spans[0].SessionEndMs != 7150 || got.TotalMs != 2000 {
+			t.Fatalf("unexpected spk_exact selection: ok=%v sel=%+v", ok, got)
+		}
+	})
+
+	t.Run("snaps_to_word_boundaries_trimming_leading_trailing_noise", func(t *testing.T) {
+		segs := []db.TranscriptSegment{
+			// Leading silence 1000..1400 and trailing silence 5500..6000 -> trims cleanly to [1400, 5500].
+			{
+				SpeakerLabel: "spk_silence",
+				StartMs:      1000,
+				EndMs:        6000,
+				WordsJSON:    `[{"text":"今天","start_ms":1400,"end_ms":2100},{"text":"我们","start_ms":2200,"end_ms":3500},{"text":"开会","start_ms":3600,"end_ms":5500}]`,
+			},
+			// Edge words straddling 150ms margin (1000..1300 and 5650..6000) -> snaps inward to [1320, 5600].
+			{
+				SpeakerLabel: "spk_edge_words",
+				StartMs:      10000,
+				EndMs:        15000,
+				WordsJSON:    `[{"text":"嗯","start_ms":10000,"end_ms":10300},{"text":"方案","start_ms":10320,"end_ms":11500},{"text":"确认","start_ms":11600,"end_ms":14600},{"text":"啊","start_ms":14650,"end_ms":15000}]`,
+			},
+			// Long phrase words straddling margins -> preserves speech with 150ms margin [20150, 24850] instead of discarding.
+			{
+				SpeakerLabel: "spk_long_words",
+				StartMs:      20000,
+				EndMs:        25000,
+				WordsJSON:    `[{"text":"第一段长句","start_ms":20000,"end_ms":22500},{"text":"第二段长句","start_ms":22550,"end_ms":25000}]`,
+			},
+			// Words only at noisy edges, no words inside safe window -> dropped.
+			{
+				SpeakerLabel: "spk_only_noise",
+				StartMs:      30000,
+				EndMs:        34000,
+				WordsJSON:    `[{"text":"咳","start_ms":30000,"end_ms":30100},{"text":"嗯","start_ms":33900,"end_ms":34000}]`,
+			},
+			// Malformed words_json -> graceful fallback to 150ms inward shrink.
+			{
+				SpeakerLabel: "spk_bad_json",
+				StartMs:      40000,
+				EndMs:        44000,
+				WordsJSON:    `not-valid-json`,
+			},
+		}
+
+		sel := SelectCleanSpans(segs, nil)
+
+		if got, ok := sel["spk_silence"]; !ok || len(got.Spans) != 1 || got.Spans[0].SessionStartMs != 1400 || got.Spans[0].SessionEndMs != 5500 {
+			t.Fatalf("spk_silence = (%v, %+v), want [1400, 5500]", ok, got)
+		}
+		if got, ok := sel["spk_edge_words"]; !ok || len(got.Spans) != 1 || got.Spans[0].SessionStartMs != 10320 || got.Spans[0].SessionEndMs != 14600 {
+			t.Fatalf("spk_edge_words = (%v, %+v), want [10320, 14600]", ok, got)
+		}
+		if got, ok := sel["spk_long_words"]; !ok || len(got.Spans) != 1 || got.Spans[0].SessionStartMs != 20150 || got.Spans[0].SessionEndMs != 24850 {
+			t.Fatalf("spk_long_words = (%v, %+v), want [20150, 24850]", ok, got)
+		}
+		if _, ok := sel["spk_only_noise"]; ok {
+			t.Fatalf("expected spk_only_noise to be filtered out, got %+v", sel["spk_only_noise"])
+		}
+		if got, ok := sel["spk_bad_json"]; !ok || len(got.Spans) != 1 || got.Spans[0].SessionStartMs != 40150 || got.Spans[0].SessionEndMs != 43850 {
+			t.Fatalf("spk_bad_json = (%v, %+v), want fallback [40150, 43850]", ok, got)
+		}
+	})
 }

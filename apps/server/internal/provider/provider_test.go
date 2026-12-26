@@ -1661,3 +1661,112 @@ func TestOpenAICompatLLMConfigValidationAndTimeout(t *testing.T) {
 		t.Fatalf("expected *url.Error Timeout()=true, got %T (%v)", err, err)
 	}
 }
+
+func TestASRSegmentWordsJSONSerialization(t *testing.T) {
+	segWithWords := ASRSegment{
+		StartMs:    1000,
+		EndMs:      4200,
+		Speaker:    "spk_0",
+		Text:       "hello world",
+		Confidence: 0.95,
+		Words: []ASRWord{
+			{Text: "hello", StartMs: 1120, EndMs: 1800, Speaker: "spk_0", Confidence: 0.97},
+			{Text: "world", StartMs: 1900, EndMs: 3950},
+		},
+	}
+
+	raw, err := json.Marshal(segWithWords)
+	if err != nil {
+		t.Fatalf("json.Marshal(segWithWords): %v", err)
+	}
+	jsonStr := string(raw)
+	for _, want := range []string{`"words":[`, `"text":"hello"`, `"start_ms":1120`, `"end_ms":1800`, `"speaker":"spk_0"`, `"confidence":0.97`} {
+		if !strings.Contains(jsonStr, want) {
+			t.Fatalf("marshaled ASRSegment %s missing %s", jsonStr, want)
+		}
+	}
+
+	var decoded ASRSegment
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal(segWithWords): %v", err)
+	}
+	if len(decoded.Words) != 2 {
+		t.Fatalf("len(decoded.Words) = %d, want 2", len(decoded.Words))
+	}
+	if decoded.Words[0] != segWithWords.Words[0] || decoded.Words[1] != segWithWords.Words[1] {
+		t.Fatalf("decoded.Words = %+v, want %+v", decoded.Words, segWithWords.Words)
+	}
+
+	segWithoutWords := ASRSegment{StartMs: 0, EndMs: 1000, Text: "plain"}
+	rawPlain, err := json.Marshal(segWithoutWords)
+	if err != nil {
+		t.Fatalf("json.Marshal(segWithoutWords): %v", err)
+	}
+	if strings.Contains(string(rawPlain), `"words"`) {
+		t.Fatalf("expected empty Words to be omitted, got %s", string(rawPlain))
+	}
+}
+
+func TestOpenAICompatASRSegmentWordsPassthrough(t *testing.T) {
+	ctx := t.Context()
+	audioPath := writeTempAudioFile(t, "words.wav", []byte("RIFFfakewavpayload"))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"segments": [
+				{
+					"start": 1.0,
+					"end": 4.5,
+					"speaker": "spk_0",
+					"text": "hello world",
+					"confidence": 0.93,
+					"words": [
+						{"word": "hello", "start": 1.15, "end": 1.80, "speaker": "spk_0", "probability": 0.98},
+						{"word": "   ", "start": 1.80, "end": 1.90},
+						{"word": "missing_ts"},
+						{"text": "world", "start_ms": 2050, "end_ms": 4200, "speaker": "spk_0", "confidence": 0.91}
+					]
+				},
+				{
+					"start": 5.0,
+					"end": 7.0,
+					"speaker": "spk_1",
+					"text": "no words here"
+				}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	asr, err := NewOpenAICompatASR(OpenAICompatASRConfig{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  "sk-words",
+		Model:   "whisper-1",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatASR: %v", err)
+	}
+
+	segs, err := asr.Transcribe(ctx, ASRRequest{AudioPath: audioPath, Diarize: true})
+	if err != nil {
+		t.Fatalf("Transcribe: %v", err)
+	}
+	if len(segs) != 2 {
+		t.Fatalf("len(segs) = %d, want 2", len(segs))
+	}
+	if len(segs[0].Words) != 2 {
+		t.Fatalf("len(segs[0].Words) = %d, want 2: %+v", len(segs[0].Words), segs[0].Words)
+	}
+	w0 := segs[0].Words[0]
+	if w0.Text != "hello" || w0.StartMs != 1150 || w0.EndMs != 1800 || w0.Speaker != "spk_0" || w0.Confidence != 0.98 {
+		t.Fatalf("unexpected word[0]: %+v", w0)
+	}
+	w1 := segs[0].Words[1]
+	if w1.Text != "world" || w1.StartMs != 2050 || w1.EndMs != 4200 || w1.Speaker != "spk_0" || w1.Confidence != 0.91 {
+		t.Fatalf("unexpected word[1]: %+v", w1)
+	}
+	if segs[1].Words != nil {
+		t.Fatalf("expected segs[1].Words == nil when absent upstream, got %+v", segs[1].Words)
+	}
+}

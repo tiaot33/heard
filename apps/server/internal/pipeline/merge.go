@@ -2,7 +2,9 @@ package pipeline
 
 import (
 	"cmp"
+	json "encoding/json/v2"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -93,6 +95,7 @@ func MergeDualTrackSegmentsWithEchoDedup(sessionID string, left, right []provide
 			EndMs:        endMs,
 			Text:         text,
 			Confidence:   seg.Confidence,
+			WordsJSON:    encodeASRWordsJSON(seg.Words),
 			CreatedAt:    createdAt,
 		})
 	}
@@ -112,6 +115,7 @@ func MergeDualTrackSegmentsWithEchoDedup(sessionID string, left, right []provide
 			EndMs:        endMs,
 			Text:         text,
 			Confidence:   seg.Confidence,
+			WordsJSON:    encodeASRWordsJSON(seg.Words),
 			CreatedAt:    createdAt,
 		})
 	}
@@ -151,6 +155,7 @@ func NormalizeMixedSegments(sessionID string, segs []provider.ASRSegment, create
 			EndMs:        endMs,
 			Text:         text,
 			Confidence:   seg.Confidence,
+			WordsJSON:    encodeASRWordsJSON(seg.Words),
 			CreatedAt:    createdAt,
 		})
 	}
@@ -215,4 +220,59 @@ func isCanonicalSpeakerLabel(s string) bool {
 	}
 	n, err := strconv.Atoi(rest)
 	return err == nil && n >= 0 && strconv.Itoa(n) == rest
+}
+
+func encodeASRWordsJSON(words []provider.ASRWord) string {
+	if len(words) == 0 {
+		return ""
+	}
+	cleaned := make([]provider.ASRWord, 0, len(words))
+	for _, w := range words {
+		text := strings.TrimSpace(w.Text)
+		if text == "" {
+			continue
+		}
+		startMs := max(int64(0), w.StartMs)
+		endMs := max(startMs, w.EndMs)
+		conf := w.Confidence
+		if math.IsNaN(conf) || math.IsInf(conf, 0) || conf < 0 {
+			conf = 0
+		} else if conf > 1 {
+			conf = 1
+		}
+		cleaned = append(cleaned, provider.ASRWord{
+			Text:       text,
+			StartMs:    startMs,
+			EndMs:      endMs,
+			Speaker:    strings.TrimSpace(w.Speaker),
+			Confidence: conf,
+		})
+	}
+	if len(cleaned) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(cleaned)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func shiftWordsJSON(wordsJSON string, offsetMs int64) string {
+	if offsetMs == 0 || strings.TrimSpace(wordsJSON) == "" {
+		return wordsJSON
+	}
+	var words []provider.ASRWord
+	if err := json.Unmarshal([]byte(wordsJSON), &words); err != nil || len(words) == 0 {
+		return wordsJSON
+	}
+	for i := range words {
+		words[i].StartMs = max(int64(0), words[i].StartMs+offsetMs)
+		words[i].EndMs = max(words[i].StartMs, words[i].EndMs+offsetMs)
+	}
+	b, err := json.Marshal(words)
+	if err != nil {
+		return wordsJSON
+	}
+	return string(b)
 }

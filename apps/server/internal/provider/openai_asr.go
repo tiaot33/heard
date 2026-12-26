@@ -251,13 +251,88 @@ type openAIASRResponse struct {
 	Segments *[]openAIASRSegRaw `json:"segments"`
 }
 
+type openAIASRWordRaw struct {
+	Text        string   `json:"text"`
+	Word        string   `json:"word"`
+	Start       *float64 `json:"start"`
+	End         *float64 `json:"end"`
+	StartMs     *int64   `json:"start_ms"`
+	EndMs       *int64   `json:"end_ms"`
+	Speaker     string   `json:"speaker"`
+	Confidence  *float64 `json:"confidence"`
+	Probability *float64 `json:"probability"`
+	Score       *float64 `json:"score"`
+}
+
 type openAIASRSegRaw struct {
-	Start      float64  `json:"start"`
-	End        float64  `json:"end"`
-	Text       string   `json:"text"`
-	Speaker    string   `json:"speaker"`
-	AvgLogprob *float64 `json:"avg_logprob"`
-	Confidence *float64 `json:"confidence"`
+	Start      float64            `json:"start"`
+	End        float64            `json:"end"`
+	Text       string             `json:"text"`
+	Speaker    string             `json:"speaker"`
+	AvgLogprob *float64           `json:"avg_logprob"`
+	Confidence *float64           `json:"confidence"`
+	Words      []openAIASRWordRaw `json:"words"`
+}
+
+func parseOpenAIASRWords(rawWords []openAIASRWordRaw) []ASRWord {
+	if len(rawWords) == 0 {
+		return nil
+	}
+	words := make([]ASRWord, 0, len(rawWords))
+	for _, rw := range rawWords {
+		wordText := strings.TrimSpace(rw.Text)
+		if wordText == "" {
+			wordText = strings.TrimSpace(rw.Word)
+		}
+		if wordText == "" {
+			continue
+		}
+		var startMs int64
+		switch {
+		case rw.StartMs != nil:
+			startMs = max(int64(0), *rw.StartMs)
+		case rw.Start != nil:
+			if math.IsNaN(*rw.Start) || math.IsInf(*rw.Start, 0) {
+				continue
+			}
+			startMs = secondsToMs(*rw.Start)
+		default:
+			continue
+		}
+		var endMs int64
+		switch {
+		case rw.EndMs != nil:
+			endMs = max(startMs, *rw.EndMs)
+		case rw.End != nil:
+			if math.IsNaN(*rw.End) || math.IsInf(*rw.End, 0) {
+				endMs = startMs
+			} else {
+				endMs = max(startMs, secondsToMs(*rw.End))
+			}
+		default:
+			endMs = startMs
+		}
+		var conf float64
+		switch {
+		case rw.Confidence != nil:
+			conf = clampConfidence(*rw.Confidence)
+		case rw.Probability != nil:
+			conf = clampConfidence(*rw.Probability)
+		case rw.Score != nil:
+			conf = clampConfidence(*rw.Score)
+		}
+		words = append(words, ASRWord{
+			Text:       wordText,
+			StartMs:    startMs,
+			EndMs:      endMs,
+			Speaker:    strings.TrimSpace(rw.Speaker),
+			Confidence: conf,
+		})
+	}
+	if len(words) == 0 {
+		return nil
+	}
+	return words
 }
 
 func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASRSegment, error) {
@@ -427,6 +502,7 @@ func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASR
 			Speaker:    strings.TrimSpace(raw.Speaker),
 			Text:       text,
 			Confidence: conf,
+			Words:      parseOpenAIASRWords(raw.Words),
 		})
 	}
 	return segments, nil
