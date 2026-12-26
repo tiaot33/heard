@@ -734,9 +734,135 @@ func TestSeedASR_AmbiguousSubmitProbesQueryNoDuplicateBilling(t *testing.T) {
 			t.Fatalf("unexpected segs: %+v", segs)
 		}
 	})
+
+	t.Run("submit EOF then probe 503 stays in query polling with same ID and never resubmits", func(t *testing.T) {
+		t.Parallel()
+		var (
+			submits     atomic.Int32
+			queries     atomic.Int32
+			submitReqID string
+			queryReqIDs []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/submit") {
+				submits.Add(1)
+				submitReqID = r.Header.Get("X-Api-Request-Id")
+				if hj, ok := w.(http.Hijacker); ok {
+					conn, _, err := hj.Hijack()
+					if err == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			n := queries.Add(1)
+			queryReqIDs = append(queryReqIDs, r.Header.Get("X-Api-Request-Id"))
+			if n <= 2 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":"temporary 503 during probe"}`))
+				return
+			}
+			w.Header().Set("X-Api-Status-Code", "20000000")
+			_, _ = w.Write([]byte(`{"audio_info":{"duration":1000},"result":{"text":"探针503后恢复","utterances":[{"start_time":0,"end_time":1000,"text":"探针503后恢复"}]}}`))
+		}))
+		defer srv.Close()
+
+		asr, err := NewSeedASR(SeedASRConfig{
+			BaseURL:         srv.URL,
+			APIKey:          "k",
+			MaxRetries:      2,
+			PollInterval:    time.Millisecond,
+			MaxPollInterval: 2 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewSeedASR: %v", err)
+		}
+
+		segs, err := asr.Transcribe(t.Context(), ASRRequest{AudioPath: audioPath})
+		if err != nil {
+			t.Fatalf("Transcribe: %v", err)
+		}
+		if submits.Load() != 1 {
+			t.Fatalf("expected exactly 1 submit call (never re-enter /submit on probe 503), got %d", submits.Load())
+		}
+		if queries.Load() != 3 || len(segs) != 1 || segs[0].Text != "探针503后恢复" {
+			t.Fatalf("unexpected probe recovery: queries=%d segs=%+v", queries.Load(), segs)
+		}
+		for i, qid := range queryReqIDs {
+			if qid != submitReqID {
+				t.Fatalf("query[%d] X-Api-Request-Id = %q, want %q", i, qid, submitReqID)
+			}
+		}
+	})
+
+	t.Run("probe permanent error fails immediately without second submit", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name       string
+			httpStatus int
+			apiStatus  string
+			apiMsg     string
+			wantStatus int
+		}{
+			{
+				name:       "45000151_decode_error",
+				httpStatus: http.StatusOK,
+				apiStatus:  "45000151",
+				apiMsg:     "The audio could not be decoded.",
+				wantStatus: http.StatusBadRequest,
+			},
+			{
+				name:       "45000030_not_granted",
+				httpStatus: http.StatusForbidden,
+				apiStatus:  "45000030",
+				apiMsg:     "requested resource not granted",
+				wantStatus: http.StatusForbidden,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var submits, queries atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasSuffix(r.URL.Path, "/submit") {
+						submits.Add(1)
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
+					queries.Add(1)
+					w.Header().Set("X-Api-Status-Code", tc.apiStatus)
+					w.Header().Set("X-Api-Message", tc.apiMsg)
+					w.WriteHeader(tc.httpStatus)
+					_, _ = w.Write([]byte(`{}`))
+				}))
+				defer srv.Close()
+
+				asr, err := NewSeedASR(SeedASRConfig{
+					BaseURL:         srv.URL,
+					APIKey:          "k",
+					MaxRetries:      2,
+					PollInterval:    time.Millisecond,
+					MaxPollInterval: 2 * time.Millisecond,
+				})
+				if err != nil {
+					t.Fatalf("NewSeedASR: %v", err)
+				}
+
+				_, err = asr.Transcribe(t.Context(), ASRRequest{AudioPath: audioPath})
+				apiErr, ok := errors.AsType[*APIError](err)
+				if !ok || apiErr.StatusCode != tc.wantStatus || apiErr.IsRetryable() {
+					t.Fatalf("expected non-retryable %d *APIError, got %T: %v", tc.wantStatus, err, err)
+				}
+				if submits.Load() != 1 || queries.Load() != 1 {
+					t.Fatalf("expected 1 submit and 1 query probe with NO second submit, got submits=%d queries=%d", submits.Load(), queries.Load())
+				}
+			})
+		}
+	})
 }
 
-func TestSeedASR_ConsecutiveQuery503Exhausted(t *testing.T) {
+func TestSeedASR_QueryKeepsPollingThroughConsecutive503UntilSuccessOrTimeout(t *testing.T) {
 	t.Parallel()
 
 	audioPath := filepath.Join(t.TempDir(), "sample.ogg")
@@ -744,39 +870,92 @@ func TestSeedASR_ConsecutiveQuery503Exhausted(t *testing.T) {
 		t.Fatalf("write ogg: %v", err)
 	}
 
-	var submits, queries atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/submit") {
-			submits.Add(1)
+	t.Run("recovers after more than 3 consecutive 503s on same request ID", func(t *testing.T) {
+		t.Parallel()
+		var (
+			submits     atomic.Int32
+			queries     atomic.Int32
+			submitReqID string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/submit") {
+				submits.Add(1)
+				submitReqID = r.Header.Get("X-Api-Request-Id")
+				w.Header().Set("X-Api-Status-Code", "20000000")
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			if r.Header.Get("X-Api-Request-Id") != submitReqID {
+				t.Errorf("query X-Api-Request-Id = %q, want %q", r.Header.Get("X-Api-Request-Id"), submitReqID)
+			}
+			n := queries.Add(1)
+			if n <= 5 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":"upstream overloaded"}`))
+				return
+			}
 			w.Header().Set("X-Api-Status-Code", "20000000")
-			_, _ = w.Write([]byte(`{}`))
-			return
+			_, _ = w.Write([]byte(`{"audio_info":{"duration":1000},"result":{"text":"长503后成功","utterances":[{"start_time":0,"end_time":1000,"text":"长503后成功"}]}}`))
+		}))
+		defer srv.Close()
+
+		asr, err := NewSeedASR(SeedASRConfig{
+			BaseURL:         srv.URL,
+			APIKey:          "k",
+			MaxRetries:      2,
+			Timeout:         2 * time.Second,
+			PollInterval:    time.Millisecond,
+			MaxPollInterval: 2 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewSeedASR: %v", err)
 		}
-		queries.Add(1)
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"error":"upstream overloaded"}`))
-	}))
-	defer srv.Close()
 
-	asr, err := NewSeedASR(SeedASRConfig{
-		BaseURL:         srv.URL,
-		APIKey:          "k",
-		MaxRetries:      2,
-		PollInterval:    time.Millisecond,
-		MaxPollInterval: 2 * time.Millisecond,
+		segs, err := asr.Transcribe(t.Context(), ASRRequest{AudioPath: audioPath})
+		if err != nil {
+			t.Fatalf("Transcribe: %v", err)
+		}
+		if submits.Load() != 1 || queries.Load() != 6 || len(segs) != 1 || segs[0].Text != "长503后成功" {
+			t.Fatalf("expected 1 submit and 6 query attempts succeeding, got submits=%d queries=%d segs=%+v", submits.Load(), queries.Load(), segs)
+		}
 	})
-	if err != nil {
-		t.Fatalf("NewSeedASR: %v", err)
-	}
 
-	_, err = asr.Transcribe(t.Context(), ASRRequest{AudioPath: audioPath})
-	apiErr, ok := errors.AsType[*APIError](err)
-	if !ok || apiErr.StatusCode != http.StatusServiceUnavailable || !apiErr.IsRetryable() || !apiErr.IsBackendUnavailable() {
-		t.Fatalf("expected retryable 503 *APIError, got %T: %v", err, err)
-	}
-	if submits.Load() != 1 || queries.Load() != 3 {
-		t.Fatalf("expected 1 submit and 3 query attempts (1+2 retries), got submits=%d queries=%d", submits.Load(), queries.Load())
-	}
+	t.Run("persistent 503s stop only when seed_timeout expires", func(t *testing.T) {
+		t.Parallel()
+		var submits, queries atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/submit") {
+				submits.Add(1)
+				w.Header().Set("X-Api-Status-Code", "20000000")
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			queries.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"still overloaded"}`))
+		}))
+		defer srv.Close()
+
+		asr, err := NewSeedASR(SeedASRConfig{
+			BaseURL:         srv.URL,
+			APIKey:          "k",
+			MaxRetries:      2,
+			Timeout:         30 * time.Millisecond,
+			PollInterval:    2 * time.Millisecond,
+			MaxPollInterval: 4 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewSeedASR: %v", err)
+		}
+
+		_, err = asr.Transcribe(t.Context(), ASRRequest{AudioPath: audioPath})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %T: %v", err, err)
+		}
+		if submits.Load() != 1 || queries.Load() < 4 {
+			t.Fatalf("expected 1 submit and >=4 query polls before timeout, got submits=%d queries=%d", submits.Load(), queries.Load())
+		}
+	})
 }
 
 func TestSeedASR_RedirectBlockedNoSecretLeak(t *testing.T) {

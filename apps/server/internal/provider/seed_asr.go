@@ -640,6 +640,7 @@ const (
 	seedProbeNotFound
 	seedProbeAccepted
 	seedProbeDone
+	seedProbePermanentErr
 )
 
 func isAmbiguousSubmitFailure(doErr error, httpStatus int, apiCode string) bool {
@@ -653,8 +654,24 @@ func isAmbiguousSubmitFailure(doErr error, httpStatus int, apiCode string) bool 
 	return httpStatus == http.StatusRequestTimeout || httpStatus >= 500 || strings.HasPrefix(apiCode, "55")
 }
 
+func isSeedTaskNotFound(httpStatus int, apiCode, apiMsg string) bool {
+	if httpStatus == http.StatusNotFound {
+		return true
+	}
+	if apiCode != "45000001" && apiCode != "45000000" {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(apiMsg))
+	return strings.Contains(lower, "not found") ||
+		strings.Contains(lower, "not exist") ||
+		strings.Contains(lower, "non-existent") ||
+		strings.Contains(lower, "no such") ||
+		strings.Contains(lower, "unknown task") ||
+		strings.Contains(lower, "invalid request id")
+}
+
 func (c *SeedASR) probeSubmittedTask(ctx context.Context, reqID string, diarize bool) (seedQueryProbeResult, []ASRSegment, error) {
-	httpStatus, apiCode, _, _, rawBody, err := c.doRequest(ctx, c.queryURL, reqID, []byte("{}"))
+	httpStatus, apiCode, apiMsg, retryAfter, rawBody, err := c.doRequest(ctx, c.queryURL, reqID, []byte("{}"))
 	if err != nil {
 		return seedProbeUnknown, nil, nil
 	}
@@ -669,8 +686,12 @@ func (c *SeedASR) probeSubmittedTask(ctx context.Context, reqID string, diarize 
 			return seedProbeAccepted, nil, nil
 		}
 	}
-	if strings.HasPrefix(apiCode, "45") {
+	if isSeedTaskNotFound(httpStatus, apiCode, apiMsg) {
 		return seedProbeNotFound, nil, nil
+	}
+	apiErr := c.seedStatusToAPIError(httpStatus, apiCode, apiMsg, retryAfter, rawBody)
+	if !apiErr.IsRetryable() {
+		return seedProbePermanentErr, nil, apiErr
 	}
 	return seedProbeUnknown, nil, nil
 }
@@ -709,32 +730,38 @@ func (c *SeedASR) submitWithRetry(ctx context.Context, payload []byte, diarize b
 		}
 
 		// When /submit fails ambiguously (disconnect, truncated body, 5xx/timeout),
-		// probe /query with the SAME X-Api-Request-Id before creating a second job
-		// so we never double-bill an already-accepted recording.
+		// keep probing /query with the SAME X-Api-Request-Id until the server confirms
+		// accepted/done/not-found/permanent or ctx expires — NEVER re-enter /submit
+		// while acceptance is unknown (prevents duplicate billing and ID collision).
 		if isAmbiguousSubmitFailure(doErr, httpStatus, apiCode) {
-			if sleepErr := sleepWithContext(ctx, wait); sleepErr != nil {
-				return seedSubmitOutcome{}, sleepErr
-			}
-			probeState, segs, probeErr := c.probeSubmittedTask(ctx, reqID, diarize)
-			if ctx.Err() != nil {
-				return seedSubmitOutcome{}, context.Cause(ctx)
-			}
-			switch probeState {
-			case seedProbeDone:
-				return seedSubmitOutcome{reqID: reqID, done: true, segments: segs}, probeErr
-			case seedProbeAccepted:
-				return seedSubmitOutcome{reqID: reqID}, nil
-			case seedProbeNotFound:
-				if attempt == c.maxRetries {
-					return seedSubmitOutcome{}, lastErr
+			probeWait := wait
+			confirmedNotFound := false
+			for !confirmedNotFound {
+				if sleepErr := sleepWithContext(ctx, probeWait); sleepErr != nil {
+					return seedSubmitOutcome{}, sleepErr
 				}
-				// Confirmed never accepted: safe to allocate a fresh request ID.
-				reqID = newUUIDv4()
-			default:
-				if attempt == c.maxRetries {
-					return seedSubmitOutcome{}, lastErr
+				probeState, segs, probeErr := c.probeSubmittedTask(ctx, reqID, diarize)
+				if ctx.Err() != nil {
+					return seedSubmitOutcome{}, context.Cause(ctx)
+				}
+				switch probeState {
+				case seedProbeDone:
+					return seedSubmitOutcome{reqID: reqID, done: true, segments: segs}, probeErr
+				case seedProbeAccepted:
+					return seedSubmitOutcome{reqID: reqID}, nil
+				case seedProbePermanentErr:
+					return seedSubmitOutcome{}, probeErr
+				case seedProbeNotFound:
+					confirmedNotFound = true
+				case seedProbeUnknown:
+					probeWait = nextPollDelay(probeWait, c.maxPollInterval)
 				}
 			}
+			if attempt == c.maxRetries {
+				return seedSubmitOutcome{}, lastErr
+			}
+			// Confirmed never accepted: safe to allocate a fresh request ID.
+			reqID = newUUIDv4()
 			delay = min(delay*2, c.maxPollInterval)
 			continue
 		}
@@ -754,7 +781,6 @@ func (c *SeedASR) submitWithRetry(ctx context.Context, payload []byte, diarize b
 func (c *SeedASR) pollResult(ctx context.Context, reqID string, diarize bool) ([]ASRSegment, error) {
 	queryBody := []byte("{}")
 	delay := c.pollInterval
-	transientErrs := 0
 
 	for {
 		if err := sleepWithContext(ctx, delay); err != nil {
@@ -772,7 +798,6 @@ func (c *SeedASR) pollResult(ctx context.Context, reqID string, diarize bool) ([
 					return []ASRSegment{}, nil
 				case "20000001", "20000002":
 					// Processing / queued: continue polling with gentle backoff.
-					transientErrs = 0
 					delay = nextPollDelay(delay, c.maxPollInterval)
 					continue
 				}
@@ -784,10 +809,9 @@ func (c *SeedASR) pollResult(ctx context.Context, reqID string, diarize bool) ([
 		if !retryable {
 			return nil, err
 		}
-		transientErrs++
-		if transientErrs > c.maxRetries {
-			return nil, err
-		}
+		// Once a job is accepted, keep retrying transient /query failures with backoff
+		// on the SAME X-Api-Request-Id until ctx / overall seed_timeout expires so we
+		// never abandon a running billable job and trigger a duplicate /submit.
 		if errRetryAfter > delay {
 			delay = min(errRetryAfter, c.maxPollInterval)
 		} else {
