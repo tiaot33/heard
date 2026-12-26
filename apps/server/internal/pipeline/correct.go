@@ -20,6 +20,7 @@ const (
 	MaxCorrectionContextSegments     = 20
 	maxSessionGlossaryEntries        = 100
 	maxCorrectionEditRunes           = 32
+	maxHardSpeechAudioRestoreRunes   = 160
 	minRewriteGuardRunes             = 12
 	maxShortUtteranceRunes           = 8
 	maxShortSegmentNetGrowth         = 6
@@ -178,51 +179,51 @@ func BuildAudioCorrectionWindows(segments []db.TranscriptSegment, assetOffsetMs,
 	buckets := BuildAudioCorrectionBuckets(segments, assetOffsetMs, assetDurationMs)
 	windows := make([]AudioCorrectionWindow, 0, len(buckets))
 	for _, bucket := range buckets {
-		windows = append(windows, buildAudioCorrectionWindowsForBucket(segments, segTenths, bucket, assetOffsetMs, opts)...)
+		for start := bucket.StartIdx; start < bucket.EndIdx; {
+			win, nextStart := nextAudioCorrectionWindowInBucket(segments, segTenths, start, bucket, assetOffsetMs, opts)
+			windows = append(windows, win)
+			start = nextStart
+		}
 	}
 	return windows
 }
 
-func buildAudioCorrectionWindowsForBucket(
+func nextAudioCorrectionWindowInBucket(
 	segments []db.TranscriptSegment,
 	segTenths []int64,
+	startIdx int,
 	bucket AudioCorrectionBucket,
 	assetOffsetMs int64,
 	opts CorrectionWindowOptions,
-) []AudioCorrectionWindow {
-	var out []AudioCorrectionWindow
-	for start := bucket.StartIdx; start < bucket.EndIdx; {
-		win, nextStart := nextBoundedCorrectionWindow(segments, segTenths, start, bucket.EndIdx, opts, provider.CorrectAudioSystemPrompt)
-		audioStart := bucket.AudioStartMs
-		audioEnd := bucket.AudioEndMs
-		if start > bucket.StartIdx || nextStart < bucket.EndIdx {
-			subStart := max(int64(0), segments[start].StartMs-assetOffsetMs)
-			subEnd := max(subStart, segments[start].EndMs-assetOffsetMs)
-			for idx := start + 1; idx < nextStart; idx++ {
-				s := max(int64(0), segments[idx].StartMs-assetOffsetMs)
-				e := max(s, segments[idx].EndMs-assetOffsetMs)
-				if s < subStart {
-					subStart = s
-				}
-				if e > subEnd {
-					subEnd = e
-				}
+) (AudioCorrectionWindow, int) {
+	win, nextStart := nextBoundedCorrectionWindow(segments, segTenths, startIdx, bucket.EndIdx, opts, provider.CorrectAudioSystemPrompt)
+	audioStart := bucket.AudioStartMs
+	audioEnd := bucket.AudioEndMs
+	if startIdx > bucket.StartIdx || nextStart < bucket.EndIdx {
+		subStart := max(int64(0), segments[startIdx].StartMs-assetOffsetMs)
+		subEnd := max(subStart, segments[startIdx].EndMs-assetOffsetMs)
+		for idx := startIdx + 1; idx < nextStart; idx++ {
+			s := max(int64(0), segments[idx].StartMs-assetOffsetMs)
+			e := max(s, segments[idx].EndMs-assetOffsetMs)
+			if s < subStart {
+				subStart = s
 			}
-			audioStart = max(bucket.AudioStartMs, subStart)
-			audioEnd = min(bucket.AudioEndMs, max(audioStart+1000, subEnd))
-			if audioEnd <= audioStart {
-				audioStart = bucket.AudioStartMs
-				audioEnd = bucket.AudioEndMs
+			if e > subEnd {
+				subEnd = e
 			}
 		}
-		out = append(out, AudioCorrectionWindow{
-			CorrectionWindow: win,
-			AudioStartMs:     audioStart,
-			AudioEndMs:       audioEnd,
-		})
-		start = nextStart
+		audioStart = max(bucket.AudioStartMs, subStart)
+		audioEnd = min(bucket.AudioEndMs, max(audioStart+1000, subEnd))
+		if audioEnd <= audioStart {
+			audioStart = bucket.AudioStartMs
+			audioEnd = bucket.AudioEndMs
+		}
 	}
-	return out
+	return AudioCorrectionWindow{
+		CorrectionWindow: win,
+		AudioStartMs:     audioStart,
+		AudioEndMs:       audioEnd,
+	}, nextStart
 }
 
 func nextCorrectionWindow(segments []db.TranscriptSegment, segTenths []int64, startIdx int, opts CorrectionWindowOptions) (CorrectionWindow, int) {
@@ -495,11 +496,16 @@ type correctionSpan struct {
 }
 
 func ApplySparseCorrections(window []db.TranscriptSegment, edits []provider.CorrectionEdit) (applied map[int]string, rejected int) {
-	applied, _, rejected = applySparseCorrectionsWithGlossary(window, edits)
+	applied, _, rejected = applySparseCorrectionsWithGlossary(window, edits, false)
 	return applied, rejected
 }
 
-func applySparseCorrectionsWithGlossary(window []db.TranscriptSegment, edits []provider.CorrectionEdit) (applied map[int]string, confirmed []provider.GlossaryEntry, rejected int) {
+func ApplyAudioSparseCorrections(window []db.TranscriptSegment, edits []provider.CorrectionEdit) (applied map[int]string, rejected int) {
+	applied, _, rejected = applySparseCorrectionsWithGlossary(window, edits, true)
+	return applied, rejected
+}
+
+func applySparseCorrectionsWithGlossary(window []db.TranscriptSegment, edits []provider.CorrectionEdit, audioAttached bool) (applied map[int]string, confirmed []provider.GlossaryEntry, rejected int) {
 	if len(edits) == 0 {
 		return nil, nil, 0
 	}
@@ -524,9 +530,14 @@ func applySparseCorrectionsWithGlossary(window []db.TranscriptSegment, edits []p
 			rejected++
 			continue
 		}
+		hardSpeech := audioAttached && isHardSpeechPlaceholder(edit.From)
 		fromRunes := utf8.RuneCountInString(edit.From)
 		toRunes := utf8.RuneCountInString(edit.To)
-		if fromRunes > maxCorrectionEditRunes || toRunes > maxCorrectionEditRunes {
+		maxToRunes := maxCorrectionEditRunes
+		if hardSpeech {
+			maxToRunes = maxHardSpeechAudioRestoreRunes
+		}
+		if fromRunes > maxCorrectionEditRunes || toRunes > maxToRunes {
 			rejected++
 			continue
 		}
@@ -545,7 +556,6 @@ func applySparseCorrectionsWithGlossary(window []db.TranscriptSegment, edits []p
 			rejected++
 			continue
 		}
-		hardSpeech := isHardSpeechPlaceholder(edit.From)
 		if hardSpeech && len(starts) != 1 {
 			rejected++
 			continue
@@ -647,6 +657,10 @@ func applySparseCorrectionsWithGlossary(window []db.TranscriptSegment, edits []p
 			rejected += len(survivingEdits)
 			continue
 		}
+		if introducesSpeakerOrSeqPrefix(segText, corrected, windowSpeakers) {
+			rejected += len(survivingEdits)
+			continue
+		}
 		if applied == nil {
 			applied = make(map[int]string)
 		}
@@ -688,17 +702,53 @@ func introducesSpeakerOrSeqPrefix(from, to string, windowSpeakers map[string]str
 	if strings.Contains(lowerTo, "[seq=") && !strings.Contains(lowerFrom, "[seq=") {
 		return true
 	}
-	prefix, ok := extractLeadingColonPrefix(to)
+	toLabel, ok := detectLeadingSpeakerPrefix(to, windowSpeakers)
 	if !ok {
 		return false
 	}
-	if fromPrefix, fromHasPrefix := extractLeadingColonPrefix(from); fromHasPrefix && strings.EqualFold(prefix, fromPrefix) {
+	if fromLabel, fromHasPrefix := detectLeadingSpeakerPrefix(from, windowSpeakers); fromHasPrefix && strings.EqualFold(toLabel, fromLabel) {
 		return false
 	}
-	if _, known := windowSpeakers[prefix]; known {
-		return true
+	return true
+}
+
+func stripLeadingQuoteWrappers(s string) string {
+	return strings.TrimLeftFunc(s, func(r rune) bool {
+		if unicode.IsSpace(r) {
+			return true
+		}
+		switch r {
+		case '"', '\'', '“', '”', '‘', '’', '「', '『', '（', '(':
+			return true
+		default:
+			return false
+		}
+	})
+}
+
+func detectLeadingSpeakerPrefix(s string, windowSpeakers map[string]struct{}) (string, bool) {
+	trimmed := stripLeadingQuoteWrappers(s)
+	if trimmed == "" {
+		return "", false
 	}
-	return isStandardSpeakerLabel(prefix)
+	if prefix, ok := extractLeadingColonPrefix(trimmed); ok {
+		cleanPrefix := strings.TrimRight(prefix, `"”’」』)）`)
+		if _, known := windowSpeakers[cleanPrefix]; known {
+			return cleanPrefix, true
+		}
+		if isStandardSpeakerLabel(cleanPrefix) {
+			return cleanPrefix, true
+		}
+	}
+	// Also catch whitespace-separated synthetic speaker labels without a colon
+	// (e.g. "[我] 已经布好了", "spk_0 已经布好了", "\"[我] 已经布好了\"").
+	if idx := strings.IndexFunc(trimmed, unicode.IsSpace); idx > 0 {
+		tok := strings.TrimRight(trimmed[:idx], `"”’」』)）`)
+		if isStandardSpeakerLabel(tok) && strings.TrimSpace(trimmed[idx:]) != "" {
+			return tok, true
+		}
+	}
+	return "", false
 }
 
 func extractLeadingColonPrefix(s string) (string, bool) {

@@ -371,7 +371,7 @@ func TestApplySparseCorrectionsMultiOccurrenceGuards(t *testing.T) {
 		{Seq: 5, From: "在", To: "再"},
 	}
 
-	applied, confirmed, rejected := applySparseCorrectionsWithGlossary(window, edits)
+	applied, confirmed, rejected := applySparseCorrectionsWithGlossary(window, edits, false)
 	if got := applied[1]; got != "我们用飞书同步文档，然后用飞书发通知，最后再看飞书日历。" {
 		t.Fatalf("applied[1] = %q", got)
 	}
@@ -733,29 +733,58 @@ func TestApplySparseCorrectionsHardSpeechAndSpeakerPrefixGuardrails(t *testing.T
 		{Seq: 2, SpeakerLabel: "spk_0", StartMs: 10000, EndMs: 14000, Text: "[Hard Speech] 然后又 [Hard Speech]"},
 		{Seq: 3, SpeakerLabel: "spk_1", StartMs: 15000, EndMs: 19000, Text: "我们接入了飞数妙计并看地址 http://old.local 的状态。"},
 		{Seq: 4, SpeakerLabel: "张三", StartMs: 20000, EndMs: 24000, Text: "时间改成九点半处理太瑞框架问题。"},
+		{Seq: 5, SpeakerLabel: "spk_0", StartMs: 25000, EndMs: 31000, Text: "[Hard Speech]"},
+		{Seq: 6, SpeakerLabel: "spk_1", StartMs: 32000, EndMs: 35000, Text: "确认一下这个方案。"},
+		{Seq: 7, SpeakerLabel: "张三", StartMs: 36000, EndMs: 39000, Text: "昨天讨论得非常清楚。"},
 	}
 
-	edits := []provider.CorrectionEdit{
-		// Valid standalone [Hard Speech] restoration (13 runes -> 5 runes)
+	// Finding 2 regression: pure-text mode (audioAttached=false) MUST reject [Hard Speech]
+	// placeholder expansion so an LLM without audio cannot invent speech.
+	pureApplied, pureRejected := ApplySparseCorrections(window[:2], []provider.CorrectionEdit{
 		{Seq: 0, From: "[Hard Speech]", To: "已经布好了"},
-		// Valid inline [Hard Speech] restoration
+		{Seq: 1, From: "[Hard Speech]", To: "已经布好了"},
+	})
+	if len(pureApplied) != 0 || pureRejected != 2 {
+		t.Fatalf("pure-text [Hard Speech] edits must be rejected: applied=%+v rejected=%d", pureApplied, pureRejected)
+	}
+
+	englishRestore := "We should restart the deployment now before the release"
+	overlongRestore := strings.Repeat("a", maxHardSpeechAudioRestoreRunes+1)
+
+	edits := []provider.CorrectionEdit{
+		// Valid standalone [Hard Speech] restoration in audio-grounded mode
+		{Seq: 0, From: "[Hard Speech]", To: "已经布好了"},
+		// Valid inline [Hard Speech] restoration in audio-grounded mode
 		{Seq: 1, From: "[Hard Speech]", To: "已经布好了"},
 		// Ambiguous duplicate [Hard Speech] in same segment -> REJECT
 		{Seq: 2, From: "[Hard Speech]", To: "不确定"},
-		// Adversarial speaker-label prefix injection -> REJECT
+		// Adversarial speaker-label prefix injections (colon, colonless, quoted, seq) -> REJECT
 		{Seq: 3, From: "飞数妙计", To: "[我]: 飞书妙记"},
 		{Seq: 3, From: "飞数妙计", To: "spk_0: 飞书妙记"},
 		{Seq: 3, From: "飞数妙计", To: "c1_spk_0：飞书妙记"},
 		{Seq: 3, From: "飞数妙计", To: "[seq=3] 飞书妙记"},
+		{Seq: 3, From: "飞数妙计", To: "[我] 飞书妙记"},
+		{Seq: 3, From: "飞数妙计", To: "spk_0 飞书妙记"},
+		{Seq: 3, From: "飞数妙计", To: "\"[我]：飞书妙记\""},
+		{Seq: 3, From: "飞数妙计", To: "“[我] 飞书妙记”"},
 		// Legitimate URL with colon -> ALLOW
 		{Seq: 3, From: "http://old.local", To: "https://new.local"},
-		// Adversarial named window speaker prefix injection -> REJECT
+		// Adversarial named window speaker prefix injection (colon & quoted colon) -> REJECT
 		{Seq: 4, From: "太瑞", To: "张三：Tauri"},
+		{Seq: 4, From: "太瑞", To: "「张三」：Tauri"},
 		// Legitimate time with colon -> ALLOW
 		{Seq: 4, From: "九点半", To: "10:30"},
+		// Finding 5: English [Hard Speech] > 32 runes within audio restore cap -> ALLOW
+		{Seq: 5, From: "[Hard Speech]", To: englishRestore},
+		// Overlong [Hard Speech] exceeding 160-rune cap -> REJECT
+		{Seq: 0, From: "[Hard Speech]", To: overlongRestore},
+		// Finding 3: colonless speaker prefix at segment start -> REJECT
+		{Seq: 6, From: "确认", To: "[我] 确认"},
+		// Non-colon prose mentioning a speaker name at segment start -> ALLOW (no false positive)
+		{Seq: 7, From: "昨天", To: "张三 昨天"},
 	}
 
-	applied, confirmed, rejected := applySparseCorrectionsWithGlossary(window, edits)
+	applied, confirmed, rejected := applySparseCorrectionsWithGlossary(window, edits, true)
 
 	if applied[0] != "已经布好了" {
 		t.Fatalf("applied[0] = %q, want 已经布好了", applied[0])
@@ -772,9 +801,18 @@ func TestApplySparseCorrectionsHardSpeechAndSpeakerPrefixGuardrails(t *testing.T
 	if applied[4] != "时间改成10:30处理太瑞框架问题。" {
 		t.Fatalf("applied[4] = %q", applied[4])
 	}
-	// Rejected: seq 2 (1) + seq 3 adversarial (4) + seq 4 adversarial (1) = 6.
-	if rejected != 6 {
-		t.Fatalf("rejected = %d, want 6", rejected)
+	if applied[5] != englishRestore {
+		t.Fatalf("applied[5] = %q, want %q", applied[5], englishRestore)
+	}
+	if _, ok := applied[6]; ok {
+		t.Fatalf("colonless [我] prefix at segment start on seq 6 must be rejected, got %q", applied[6])
+	}
+	if applied[7] != "张三 昨天讨论得非常清楚。" {
+		t.Fatalf("normal prose with speaker name without colon should not be false-positively rejected, got %q", applied[7])
+	}
+	// Rejected: seq 2 (1) + seq 3 adversarial (8) + seq 4 adversarial (2) + seq 0 overlong (1) + seq 6 (1) = 13.
+	if rejected != 13 {
+		t.Fatalf("rejected = %d, want 13", rejected)
 	}
 	// [Hard Speech] MUST NOT pollute SessionGlossary!
 	for _, entry := range confirmed {

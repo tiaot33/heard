@@ -3526,3 +3526,156 @@ func TestWorkerAudioGroundedLosslessFallbackOnErrorsAndTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkerAudioGroundedRerunPreservesCorrectionWhenArchiveMissing(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	if err := os.MkdirAll(filepath.Join(dataDir, "archive"), 0o755); err != nil {
+		t.Fatalf("mkdir archive: %v", err)
+	}
+
+	ts := "2026-12-26T10:00:00Z"
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES ('s-pruned', '已归档清理', 'meeting', 'offline_bean', ?, ?, 10000, 'done', ?, ?)
+		`, ts, ts, ts, ts); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, asr_done, correction_done, created_at)
+			VALUES ('a-pruned', 's-pruned', 'primary', 'offline_bean', 'mono_mixed', 'sha-pruned', 1024, 'archive/missing.ogg', '{}', ?, ?, 10000, 1, 1, ?)
+		`, ts, ts, ts); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, created_at)
+			VALUES ('s-pruned', 'a-pruned', 0, 'spk_0', 'mixed', 0, 5000, '[Hard Speech]', '已经布好了', 0.9, ?)
+		`, ts)
+		return err
+	}); err != nil {
+		t.Fatalf("seed pruned session: %v", err)
+	}
+
+	if _, err := store.EnqueueSessionStageRerun(ctx, "s-pruned", "correct", time.Now().UTC()); err != nil {
+		t.Fatalf("EnqueueSessionStageRerun: %v", err)
+	}
+
+	correctorCalled := false
+	w, err := NewWorker(WorkerConfig{
+		Store:                   store,
+		DataDir:                 dataDir,
+		SliceOnly:               true,
+		CorrectionAudioGrounded: true,
+		CorrectionAudioMode:     "manual",
+		Corrector: fakeCorrector{fn: func(_ context.Context, _ provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+			correctorCalled = true
+			return provider.CorrectTranscriptResult{}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	if ok, err := w.ProcessNext(ctx); !ok || err == nil {
+		t.Fatalf("ProcessNext rerun_correct with missing archive = (%v, %v), want (true, error)", ok, err)
+	}
+	if correctorCalled {
+		t.Fatal("audio-grounded rerun with missing archive must NOT silently downgrade to pure-text corrector")
+	}
+
+	segs, err := store.ListTranscriptSegments(ctx, "s-pruned")
+	if err != nil || len(segs) != 1 {
+		t.Fatalf("ListTranscriptSegments = (%+v, %v)", segs, err)
+	}
+	if segs[0].CorrectedText != "已经布好了" {
+		t.Fatalf("previous audio-corrected text was wiped on missing archive rerun: got %q, want 已经布好了", segs[0].CorrectedText)
+	}
+}
+
+func TestWorkerAudioGroundedSplitBucketPropagatesGlossaryAndContext(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ing := ingestMonoTestWAV(t, store, dataDir, 10.0)
+
+	// Put 12 long segments all inside Bucket 0 (0..10s) and use a tight token budget
+	// so Bucket 0 splits into multiple sub-windows.
+	var asrSegs []provider.ASRSegment
+	for i := range 12 {
+		text := fmt.Sprintf("第%02d句：%s飞数妙计同步进度。", i, strings.Repeat("详细讨论音频校准与数据库检索优化细节", 4))
+		asrSegs = append(asrSegs, provider.ASRSegment{
+			StartMs: int64(i * 800),
+			EndMs:   int64(i*800 + 700),
+			Speaker: "spk_0",
+			Text:    text,
+		})
+	}
+
+	var calls []provider.CorrectTranscriptRequest
+	w, err := NewWorker(WorkerConfig{
+		Store:                     store,
+		DataDir:                   dataDir,
+		FFmpegBin:                 "ffmpeg",
+		CorrectionAudioGrounded:   true,
+		CorrectionAudioMode:       "auto",
+		CorrectionMaxWindowTokens: 1600,
+		ShortEpisodeMaxDuration:   0,
+		ASR: fakeASR{fn: func(_ context.Context, _ provider.ASRRequest) ([]provider.ASRSegment, error) {
+			return asrSegs, nil
+		}},
+		Corrector: fakeCorrector{fn: func(_ context.Context, req provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+			calls = append(calls, req)
+			var edits []provider.CorrectionEdit
+			for _, line := range req.Window {
+				edits = append(edits, provider.CorrectionEdit{
+					Seq:  line.Seq,
+					From: "飞数妙计",
+					To:   "飞书妙记",
+				})
+			}
+			return provider.CorrectTranscriptResult{Edits: edits}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext = (%v, %v)", ok, err)
+	}
+	if len(calls) < 2 {
+		t.Fatalf("expected single 4-min bucket to split into >= 2 sub-windows under 1600-token budget, got %d", len(calls))
+	}
+	// Sub-window 2 must receive BOTH confirmed SessionGlossary and updated corrected text in ContextBefore!
+	if len(calls[1].SessionGlossary) == 0 || calls[1].SessionGlossary[0] != (provider.GlossaryEntry{From: "飞数妙计", To: "飞书妙记"}) {
+		t.Fatalf("sub-window 2 missing SessionGlossary from sub-window 1: %+v", calls[1].SessionGlossary)
+	}
+	if len(calls[1].ContextBefore) == 0 || !strings.Contains(calls[1].ContextBefore[len(calls[1].ContextBefore)-1].Text, "飞书妙记") {
+		t.Fatalf("sub-window 2 ContextBefore missing updated corrected text from sub-window 1: %+v", calls[1].ContextBefore)
+	}
+
+	segs, err := store.ListTranscriptSegments(ctx, ing.SessionID)
+	if err != nil || len(segs) != 12 {
+		t.Fatalf("ListTranscriptSegments = (%d, %v)", len(segs), err)
+	}
+	for i, seg := range segs {
+		if !strings.Contains(seg.CorrectedText, "飞书妙记") {
+			t.Fatalf("seg[%d] was not corrected across split sub-windows: %+v", i, seg)
+		}
+	}
+}
