@@ -1067,3 +1067,91 @@ func TestSeedASR_AudioLanguageMapping(t *testing.T) {
 		})
 	}
 }
+
+func TestSeedASR_ProbeAuthRejectsPlain404AndAuthErrors(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		httpStatus int
+		apiStatus  string
+		apiMsg     string
+		body       string
+		wantOK     bool
+	}{
+		{
+			name:       "verified_task_not_found_ok",
+			httpStatus: http.StatusOK,
+			apiStatus:  "45000001",
+			apiMsg:     "task not found",
+			body:       `{}`,
+			wantOK:     true,
+		},
+		{
+			name:       "plain_http_404_rejected",
+			httpStatus: http.StatusNotFound,
+			body:       `404 page not found`,
+			wantOK:     false,
+		},
+		{
+			name:       "http_403_with_45000001_rejected",
+			httpStatus: http.StatusForbidden,
+			apiStatus:  "45000001",
+			apiMsg:     "task not found",
+			body:       `{"error":"forbidden"}`,
+			wantOK:     false,
+		},
+		{
+			name:       "http_401_rejected",
+			httpStatus: http.StatusUnauthorized,
+			body:       `{"error":"unauthorized"}`,
+			wantOK:     false,
+		},
+		{
+			name:       "volc_45000030_not_granted_rejected",
+			httpStatus: http.StatusOK,
+			apiStatus:  "45000030",
+			apiMsg:     "requested resource not granted",
+			body:       `{}`,
+			wantOK:     false,
+		},
+		{
+			name:       "volc_45000001_non_not_found_message_rejected",
+			httpStatus: http.StatusOK,
+			apiStatus:  "45000001",
+			apiMsg:     "invalid signature",
+			body:       `{}`,
+			wantOK:     false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.apiStatus != "" {
+					w.Header().Set("X-Api-Status-Code", tc.apiStatus)
+				}
+				if tc.apiMsg != "" {
+					w.Header().Set("X-Api-Message", tc.apiMsg)
+				}
+				w.WriteHeader(tc.httpStatus)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			asr, err := NewSeedASR(SeedASRConfig{
+				BaseURL: srv.URL,
+				APIKey:  "probe-key",
+			})
+			if err != nil {
+				t.Fatalf("NewSeedASR: %v", err)
+			}
+			err = asr.ProbeAuth(t.Context())
+			if tc.wantOK && err != nil {
+				t.Fatalf("ProbeAuth unexpected error: %v", err)
+			}
+			if !tc.wantOK && err == nil {
+				t.Fatalf("ProbeAuth expected failure, got nil")
+			}
+		})
+	}
+}

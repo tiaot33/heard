@@ -405,7 +405,7 @@ func (s *Service) AssignSessionSpeaker(ctx context.Context, sessionID, speakerLa
 				return err
 			}
 			if len(promotedModels) > 0 {
-				retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, vpModelID, s.vp.Thresholds, nowStr)
+				retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, vpModelID, s.voiceprintConfig().Thresholds, nowStr)
 				if err != nil {
 					return err
 				}

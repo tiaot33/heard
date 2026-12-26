@@ -77,6 +77,8 @@ type Session struct {
 	StatsJSON            string
 	DuplicateOfSessionID string
 	DedupDismissed       bool
+	ASRProvider          string
+	CorrectionMode       string
 	CreatedAt            string
 	UpdatedAt            string
 }
@@ -1053,6 +1055,7 @@ func (s *Store) GetSession(ctx context.Context, sessionID string) (Session, erro
 		       started_at, ended_at, duration_ms, primary_asset_id, status,
 		       summary, key_conclusions_json, tags_json, stats_json,
 		       duplicate_of_session_id, dedup_dismissed,
+		       asr_provider, correction_mode,
 		       created_at, updated_at
 		FROM sessions
 		WHERE id = ?
@@ -1065,6 +1068,7 @@ func getSessionTx(ctx context.Context, tx *sql.Tx, sessionID string) (Session, e
 		       started_at, ended_at, duration_ms, primary_asset_id, status,
 		       summary, key_conclusions_json, tags_json, stats_json,
 		       duplicate_of_session_id, dedup_dismissed,
+		       asr_provider, correction_mode,
 		       created_at, updated_at
 		FROM sessions
 		WHERE id = ?
@@ -1084,6 +1088,7 @@ func scanSession(row interface{ Scan(...any) error }) (Session, error) {
 		&sess.StartedAt, &sess.EndedAt, &sess.DurationMs, &primaryAssetID, &sess.Status,
 		&sess.Summary, &sess.KeyConclusionsJSON, &sess.TagsJSON, &sess.StatsJSON,
 		&sess.DuplicateOfSessionID, &dedupDismissed,
+		&sess.ASRProvider, &sess.CorrectionMode,
 		&sess.CreatedAt, &sess.UpdatedAt,
 	)
 	if err != nil {
@@ -1097,6 +1102,34 @@ func scanSession(row interface{ Scan(...any) error }) (Session, error) {
 	}
 	sess.DedupDismissed = dedupDismissed != 0
 	return sess, nil
+}
+
+// UpdateSessionProcessingMetadata records the effective ASR backend and/or correction mode
+// used to produce a session's transcript (empty arguments leave existing column unchanged).
+func (s *Store) UpdateSessionProcessingMetadata(ctx context.Context, sessionID, asrProvider, correctionMode string, now time.Time) error {
+	sessionID = strings.TrimSpace(sessionID)
+	asrProvider = strings.TrimSpace(asrProvider)
+	correctionMode = strings.TrimSpace(correctionMode)
+	if sessionID == "" || (asrProvider == "" && correctionMode == "") {
+		return nil
+	}
+	nowStr := FormatTimestamp(now.UTC())
+	return s.WriteTx(ctx, func(tx *sql.Tx) error {
+		var clauses []string
+		var args []any
+		if asrProvider != "" {
+			clauses = append(clauses, "asr_provider = ?")
+			args = append(args, asrProvider)
+		}
+		if correctionMode != "" {
+			clauses = append(clauses, "correction_mode = ?")
+			args = append(args, correctionMode)
+		}
+		clauses = append(clauses, "updated_at = ?")
+		args = append(args, nowStr, sessionID)
+		_, err := tx.ExecContext(ctx, "UPDATE sessions SET "+strings.Join(clauses, ", ")+" WHERE id = ?", args...)
+		return err
+	})
 }
 
 func (s *Store) GetRawRecording(ctx context.Context, rawID string) (RawRecording, error) {

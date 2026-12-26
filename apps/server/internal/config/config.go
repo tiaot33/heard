@@ -222,6 +222,40 @@ type Config struct {
 	ConfigFilePerm                os.FileMode
 	ConfigFilePermissionsInsecure bool
 	DataDirExplicit               bool
+
+	// FieldSources records the cold-start source ("yaml" or "env_locked") of runtime-configurable
+	// pipeline fields so Web/API settings can enforce env/CLI lock precedence and show field origins.
+	FieldSources         map[string]string
+	RawEmbeddingBaseURL  string
+	RawEmbeddingAPIKey   string
+	RawCorrectionBaseURL string
+	RawCorrectionAPIKey  string
+	RawCorrectionModel   string
+}
+
+func (c *Config) setFieldSource(key, source string) {
+	if c == nil || key == "" || source == "" {
+		return
+	}
+	if c.FieldSources == nil {
+		c.FieldSources = make(map[string]string)
+	}
+	c.FieldSources[key] = source
+}
+
+// FieldSource returns "env_locked", "yaml", or "default" for a runtime-configurable pipeline field.
+func (c Config) FieldSource(key string) string {
+	if c.FieldSources != nil {
+		if src := c.FieldSources[key]; src != "" {
+			return src
+		}
+	}
+	return "default"
+}
+
+// IsFieldLocked reports whether key was set via environment variable or CLI flag.
+func (c Config) IsFieldLocked(key string) bool {
+	return c.FieldSource(key) == "env_locked"
 }
 
 func (c Config) DBPath() string {
@@ -1011,7 +1045,9 @@ func LoadTimezone(raw string) (*time.Location, error) {
 	return loc, nil
 }
 
-func (c Config) Validate() error {
+// ValidateBootstrap validates the minimal server settings required before opening
+// SQLite and merging persisted runtime_settings overrides.
+func (c Config) ValidateBootstrap() error {
 	var errs []error
 	if strings.TrimSpace(c.ListenAddr) == "" {
 		errs = append(errs, errors.New("listen address must not be empty"))
@@ -1033,6 +1069,14 @@ func (c Config) Validate() error {
 	}
 	if c.MaxUploadBytes <= 0 {
 		errs = append(errs, errors.New("max upload bytes must be positive"))
+	}
+	return errors.Join(errs...)
+}
+
+func (c Config) Validate() error {
+	var errs []error
+	if err := c.ValidateBootstrap(); err != nil {
+		errs = append(errs, err)
 	}
 
 	if strings.TrimSpace(c.LocalInferURL) != "" {
@@ -1534,6 +1578,20 @@ type flagOverrides struct {
 }
 
 func LoadLookup(args []string, lookupEnv func(string) (string, bool)) (Config, error) {
+	cfg, err := LoadLookupUnvalidated(args, lookupEnv)
+	if err != nil {
+		return Config{}, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// LoadLookupUnvalidated loads defaults, static YAML, env vars, and CLI flags with full
+// field-source tracking without running cross-field pipeline validation yet. Servers
+// call ValidateBootstrap(), open SQLite, merge runtime_settings, and then call Validate().
+func LoadLookupUnvalidated(args []string, lookupEnv func(string) (string, bool)) (Config, error) {
 	var (
 		flagCfg = defaultConfig()
 		ov      flagOverrides
@@ -1620,10 +1678,6 @@ func LoadLookup(args []string, lookupEnv func(string) (string, bool)) (Config, e
 	}
 
 	normalizeConfig(&cfg)
-
-	if err := cfg.Validate(); err != nil {
-		return Config{}, err
-	}
 	return cfg, nil
 }
 
@@ -1685,16 +1739,6 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 				return fmt.Errorf("invalid %s %q: %w", key, v, err)
 			}
 			*dst = b
-		}
-		return nil
-	}
-	applyEnvBoolPtr := func(key string, dst **bool) error {
-		if v, ok := lookupNonEmptyEnv(lookupEnv, key); ok {
-			b, err := strconv.ParseBool(v)
-			if err != nil {
-				return fmt.Errorf("invalid %s %q: %w", key, v, err)
-			}
-			*dst = new(b)
 		}
 		return nil
 	}
@@ -1764,10 +1808,17 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 		return err
 	}
 
-	applyEnvString("HEARD_LOCAL_INFER_URL", &cfg.LocalInferURL)
-	applyEnvString("HEARD_LOCAL_INFER_API_KEY", &cfg.LocalInferAPIKey)
+	applyEnvStringLocked := func(envKey, fieldKey string, dst *string) {
+		if v, ok := lookupNonEmptyEnv(lookupEnv, envKey); ok {
+			*dst = v
+			cfg.setFieldSource(fieldKey, "env_locked")
+		}
+	}
 
-	applyEnvString("HEARD_ASR_PROVIDER", &cfg.ASRProvider)
+	applyEnvStringLocked("HEARD_LOCAL_INFER_URL", "local_infer.url", &cfg.LocalInferURL)
+	applyEnvStringLocked("HEARD_LOCAL_INFER_API_KEY", "local_infer.api_key", &cfg.LocalInferAPIKey)
+
+	applyEnvStringLocked("HEARD_ASR_PROVIDER", "asr_mode", &cfg.ASRProvider)
 	applyEnvString("HEARD_ASR_BASE_URL", &cfg.ASRBaseURL)
 	applyEnvString("HEARD_ASR_API_KEY", &cfg.ASRAPIKey)
 	applyEnvString("HEARD_ASR_MODEL", &cfg.ASRModel)
@@ -1776,19 +1827,19 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 	if err := applyEnvDuration("HEARD_ASR_TIMEOUT", &cfg.ASRTimeout); err != nil {
 		return err
 	}
-	applyEnvString("HEARD_ASR_SEED_API_KEY", &cfg.ASRSeedAPIKey)
-	applyEnvString("HEARD_ASR_SEED_RESOURCE_ID", &cfg.ASRSeedResourceID)
-	applyEnvString("HEARD_ASR_SEED_BASE_URL", &cfg.ASRSeedBaseURL)
+	applyEnvStringLocked("HEARD_ASR_SEED_API_KEY", "seed_asr.api_key", &cfg.ASRSeedAPIKey)
+	applyEnvStringLocked("HEARD_ASR_SEED_RESOURCE_ID", "seed_asr.resource_id", &cfg.ASRSeedResourceID)
+	applyEnvStringLocked("HEARD_ASR_SEED_BASE_URL", "seed_asr.base_url", &cfg.ASRSeedBaseURL)
 	if err := applyEnvDuration("HEARD_ASR_SEED_TIMEOUT", &cfg.ASRSeedTimeout); err != nil {
 		return err
 	}
 	applyEnvString("HEARD_EMBEDDING_BASE_URL", &cfg.EmbeddingBaseURL)
 	applyEnvString("HEARD_EMBEDDING_API_KEY", &cfg.EmbeddingAPIKey)
 	applyEnvString("HEARD_EMBEDDING_MODEL", &cfg.EmbeddingModel)
-	applyEnvString("HEARD_LLM_BASE_URL", &cfg.LLMBaseURL)
-	applyEnvString("HEARD_LLM_API_KEY", &cfg.LLMAPIKey)
-	applyEnvString("HEARD_LLM_MODEL", &cfg.LLMModel)
-	applyEnvString("HEARD_LLM_REASONING_EFFORT", &cfg.LLMReasoningEffort)
+	applyEnvStringLocked("HEARD_LLM_BASE_URL", "llm.base_url", &cfg.LLMBaseURL)
+	applyEnvStringLocked("HEARD_LLM_API_KEY", "llm.api_key", &cfg.LLMAPIKey)
+	applyEnvStringLocked("HEARD_LLM_MODEL", "llm.model", &cfg.LLMModel)
+	applyEnvStringLocked("HEARD_LLM_REASONING_EFFORT", "llm.reasoning_effort", &cfg.LLMReasoningEffort)
 	if err := applyEnvOptionalFloat("HEARD_LLM_TEMPERATURE", &cfg.LLMTemperature); err != nil {
 		return err
 	}
@@ -1807,13 +1858,18 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 	if err := applyEnvDuration("HEARD_LLM_TIMEOUT", &cfg.LLMTimeout); err != nil {
 		return err
 	}
-	if err := applyEnvBoolPtr("HEARD_CORRECTION_ENABLED", &cfg.CorrectionEnabled); err != nil {
-		return err
+	if v, ok := lookupNonEmptyEnv(lookupEnv, "HEARD_CORRECTION_ENABLED"); ok {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid HEARD_CORRECTION_ENABLED %q: %w", v, err)
+		}
+		cfg.CorrectionEnabled = new(b)
+		cfg.setFieldSource("correction.enabled", "env_locked")
 	}
-	applyEnvString("HEARD_LLM_CORRECT_BASE_URL", &cfg.CorrectionBaseURL)
-	applyEnvString("HEARD_LLM_CORRECT_API_KEY", &cfg.CorrectionAPIKey)
-	applyEnvString("HEARD_LLM_CORRECT_MODEL", &cfg.CorrectionModel)
-	applyEnvString("HEARD_LLM_CORRECT_REASONING_EFFORT", &cfg.CorrectionReasoningEffort)
+	applyEnvStringLocked("HEARD_LLM_CORRECT_BASE_URL", "correction.base_url", &cfg.CorrectionBaseURL)
+	applyEnvStringLocked("HEARD_LLM_CORRECT_API_KEY", "correction.api_key", &cfg.CorrectionAPIKey)
+	applyEnvStringLocked("HEARD_LLM_CORRECT_MODEL", "correction.model", &cfg.CorrectionModel)
+	applyEnvStringLocked("HEARD_LLM_CORRECT_REASONING_EFFORT", "correction.reasoning_effort", &cfg.CorrectionReasoningEffort)
 	if err := applyEnvOptionalFloat("HEARD_LLM_CORRECT_TEMPERATURE", &cfg.CorrectionTemperature); err != nil {
 		return err
 	}
@@ -1835,10 +1891,15 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 	if err := applyEnvInt("HEARD_CORRECTION_MAX_WINDOW_TOKENS", &cfg.CorrectionMaxWindowTokens); err != nil {
 		return err
 	}
-	if err := applyEnvBool("HEARD_CORRECTION_AUDIO_GROUNDED", &cfg.CorrectionAudioGrounded); err != nil {
-		return err
+	if v, ok := lookupNonEmptyEnv(lookupEnv, "HEARD_CORRECTION_AUDIO_GROUNDED"); ok {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("invalid HEARD_CORRECTION_AUDIO_GROUNDED %q: %w", v, err)
+		}
+		cfg.CorrectionAudioGrounded = b
+		cfg.setFieldSource("correction.audio_grounded", "env_locked")
 	}
-	applyEnvString("HEARD_CORRECTION_AUDIO_MODE", &cfg.CorrectionAudioMode)
+	applyEnvStringLocked("HEARD_CORRECTION_AUDIO_MODE", "correction.audio_mode", &cfg.CorrectionAudioMode)
 	if err := applyEnvInt("HEARD_PIPELINE_WORKERS", &cfg.PipelineWorkers); err != nil {
 		return err
 	}
@@ -1969,10 +2030,13 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, ov flagOverrides, visited ma
 			cfg.MaxUploadBytes = flagCfg.MaxUploadBytes
 		case "local-infer-url":
 			cfg.LocalInferURL = flagCfg.LocalInferURL
+			cfg.setFieldSource("local_infer.url", "env_locked")
 		case "local-infer-api-key":
 			cfg.LocalInferAPIKey = flagCfg.LocalInferAPIKey
+			cfg.setFieldSource("local_infer.api_key", "env_locked")
 		case "asr-provider":
 			cfg.ASRProvider = flagCfg.ASRProvider
+			cfg.setFieldSource("asr_mode", "env_locked")
 		case "asr-base-url":
 			cfg.ASRBaseURL = flagCfg.ASRBaseURL
 		case "asr-api-key":
@@ -1987,10 +2051,13 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, ov flagOverrides, visited ma
 			cfg.ASRTimeout = flagCfg.ASRTimeout
 		case "asr-seed-api-key":
 			cfg.ASRSeedAPIKey = flagCfg.ASRSeedAPIKey
+			cfg.setFieldSource("seed_asr.api_key", "env_locked")
 		case "asr-seed-resource-id":
 			cfg.ASRSeedResourceID = flagCfg.ASRSeedResourceID
+			cfg.setFieldSource("seed_asr.resource_id", "env_locked")
 		case "asr-seed-base-url":
 			cfg.ASRSeedBaseURL = flagCfg.ASRSeedBaseURL
+			cfg.setFieldSource("seed_asr.base_url", "env_locked")
 		case "asr-seed-timeout":
 			cfg.ASRSeedTimeout = flagCfg.ASRSeedTimeout
 		case "embedding-base-url":
@@ -2001,12 +2068,16 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, ov flagOverrides, visited ma
 			cfg.EmbeddingModel = flagCfg.EmbeddingModel
 		case "llm-base-url":
 			cfg.LLMBaseURL = flagCfg.LLMBaseURL
+			cfg.setFieldSource("llm.base_url", "env_locked")
 		case "llm-api-key":
 			cfg.LLMAPIKey = flagCfg.LLMAPIKey
+			cfg.setFieldSource("llm.api_key", "env_locked")
 		case "llm-model":
 			cfg.LLMModel = flagCfg.LLMModel
+			cfg.setFieldSource("llm.model", "env_locked")
 		case "llm-reasoning-effort":
 			cfg.LLMReasoningEffort = flagCfg.LLMReasoningEffort
+			cfg.setFieldSource("llm.reasoning_effort", "env_locked")
 		case "llm-temperature":
 			parsed, err := parseOptionalFloatValue("--llm-temperature", ov.llmTemperature)
 			if err != nil {
@@ -2033,14 +2104,19 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, ov flagOverrides, visited ma
 			cfg.LLMTimeout = flagCfg.LLMTimeout
 		case "correction-enabled":
 			cfg.CorrectionEnabled = new(ov.correctionEnabled)
+			cfg.setFieldSource("correction.enabled", "env_locked")
 		case "llm-correct-base-url":
 			cfg.CorrectionBaseURL = flagCfg.CorrectionBaseURL
+			cfg.setFieldSource("correction.base_url", "env_locked")
 		case "llm-correct-api-key":
 			cfg.CorrectionAPIKey = flagCfg.CorrectionAPIKey
+			cfg.setFieldSource("correction.api_key", "env_locked")
 		case "llm-correct-model":
 			cfg.CorrectionModel = flagCfg.CorrectionModel
+			cfg.setFieldSource("correction.model", "env_locked")
 		case "llm-correct-reasoning-effort":
 			cfg.CorrectionReasoningEffort = flagCfg.CorrectionReasoningEffort
+			cfg.setFieldSource("correction.reasoning_effort", "env_locked")
 		case "llm-correct-temperature":
 			parsed, err := parseOptionalFloatValue("--llm-correct-temperature", ov.corrTemperature)
 			if err != nil {
@@ -2069,8 +2145,10 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, ov flagOverrides, visited ma
 			cfg.CorrectionMaxWindowTokens = flagCfg.CorrectionMaxWindowTokens
 		case "correction-audio-grounded":
 			cfg.CorrectionAudioGrounded = flagCfg.CorrectionAudioGrounded
+			cfg.setFieldSource("correction.audio_grounded", "env_locked")
 		case "correction-audio-mode":
 			cfg.CorrectionAudioMode = flagCfg.CorrectionAudioMode
+			cfg.setFieldSource("correction.audio_mode", "env_locked")
 		case "pipeline-workers":
 			cfg.PipelineWorkers = flagCfg.PipelineWorkers
 		case "pipeline-lease-ttl":
@@ -2221,11 +2299,17 @@ func normalizeConfig(cfg *Config) {
 	cfg.VoiceprintModelID = strings.TrimSpace(cfg.VoiceprintModelID)
 	cfg.StorageBackupDir = strings.TrimSpace(cfg.StorageBackupDir)
 
+	cfg.RawEmbeddingBaseURL = cfg.EmbeddingBaseURL
+	cfg.RawEmbeddingAPIKey = cfg.EmbeddingAPIKey
 	if cfg.EmbeddingEnabled() {
 		effEmbAPIKey := cfg.EffectiveEmbeddingAPIKey()
 		cfg.EmbeddingBaseURL = cfg.EffectiveEmbeddingBaseURL()
 		cfg.EmbeddingAPIKey = effEmbAPIKey
 	}
+
+	cfg.RawCorrectionBaseURL = cfg.CorrectionBaseURL
+	cfg.RawCorrectionAPIKey = cfg.CorrectionAPIKey
+	cfg.RawCorrectionModel = cfg.CorrectionModel
 
 	effCorrAPIKey := cfg.EffectiveCorrectionAPIKey()
 	cfg.CorrectionBaseURL = cfg.EffectiveCorrectionBaseURL()

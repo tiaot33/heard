@@ -36,42 +36,72 @@ func WithLocation(loc *time.Location) Option {
 	}
 }
 
+func normalizeServiceVoiceprintConfig(cfg VoiceprintConfig) VoiceprintConfig {
+	if cfg.MaxSamplesPerSpeaker <= 0 {
+		cfg.MaxSamplesPerSpeaker = voiceprint.DefaultMaxPerSpk
+	}
+	cfg.Mode = strings.ToLower(strings.TrimSpace(cfg.Mode))
+	if cfg.Mode == "" {
+		cfg.Mode = "disabled"
+	}
+	cfg.ModelID = strings.TrimSpace(cfg.ModelID)
+	return cfg
+}
+
 func WithVoiceprint(cfg VoiceprintConfig) Option {
 	return func(s *Service) {
-		if cfg.MaxSamplesPerSpeaker <= 0 {
-			cfg.MaxSamplesPerSpeaker = voiceprint.DefaultMaxPerSpk
-		}
-		cfg.Mode = strings.ToLower(strings.TrimSpace(cfg.Mode))
-		if cfg.Mode == "" {
-			cfg.Mode = "disabled"
-		}
-		cfg.ModelID = strings.TrimSpace(cfg.ModelID)
-		s.vp = cfg
+		s.vp = normalizeServiceVoiceprintConfig(cfg)
 	}
+}
+
+func (s *Service) UpdateVoiceprint(cfg VoiceprintConfig) {
+	if s == nil {
+		return
+	}
+	norm := normalizeServiceVoiceprintConfig(cfg)
+	s.vpMu.Lock()
+	s.vp = norm
+	s.vpMu.Unlock()
+}
+
+func (s *Service) voiceprintConfig() VoiceprintConfig {
+	s.vpMu.RLock()
+	cfg := s.vp
+	s.vpMu.RUnlock()
+	return cfg
 }
 
 func (s *Service) voiceprintModelID() string {
-	if s.vp.ModelIDFunc != nil {
-		if id := strings.TrimSpace(s.vp.ModelIDFunc()); id != "" {
+	vp := s.voiceprintConfig()
+	if vp.ModelIDFunc != nil {
+		if id := strings.TrimSpace(vp.ModelIDFunc()); id != "" {
 			return id
 		}
 	}
-	return strings.TrimSpace(s.vp.ModelID)
+	return strings.TrimSpace(vp.ModelID)
 }
 
 func (s *Service) voiceprintEnabled() bool {
-	if s.voiceprintModelID() == "" {
+	vp := s.voiceprintConfig()
+	modelID := strings.TrimSpace(vp.ModelID)
+	if vp.ModelIDFunc != nil {
+		if id := strings.TrimSpace(vp.ModelIDFunc()); id != "" {
+			modelID = id
+		}
+	}
+	if modelID == "" {
 		return false
 	}
-	if s.vp.EnabledFunc != nil {
-		return s.vp.EnabledFunc()
+	if vp.EnabledFunc != nil {
+		return vp.EnabledFunc()
 	}
-	return s.vp.Enabled
+	return vp.Enabled
 }
 
 func (s *Service) maxSamplesPerSpeaker() int {
-	if s.vp.MaxSamplesPerSpeaker > 0 {
-		return s.vp.MaxSamplesPerSpeaker
+	vp := s.voiceprintConfig()
+	if vp.MaxSamplesPerSpeaker > 0 {
+		return vp.MaxSamplesPerSpeaker
 	}
 	return voiceprint.DefaultMaxPerSpk
 }
@@ -244,7 +274,7 @@ func (s *Service) ListUnmatchedVoiceprintClusters(ctx context.Context) (Unmatche
 		})
 	}
 
-	summary := voiceprint.ClusterUnmatchedSamples(samples, s.vp.Thresholds)
+	summary := voiceprint.ClusterUnmatchedSamples(samples, s.voiceprintConfig().Thresholds)
 	return UnmatchedClustersOutput{
 		Enabled:              true,
 		ModelID:              vpModelID,
@@ -689,7 +719,7 @@ func (s *Service) MergeSpeakers(ctx context.Context, targetSpeakerID, sourceSpea
 
 		var retroCreated int
 		if s.voiceprintEnabled() && reboundEmbs > 0 {
-			retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, s.voiceprintModelID(), s.vp.Thresholds, nowStr)
+			retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, s.voiceprintModelID(), s.voiceprintConfig().Thresholds, nowStr)
 			if err != nil {
 				return err
 			}
@@ -795,14 +825,23 @@ func (s *Service) DeleteVoiceprintEmbedding(ctx context.Context, embeddingID str
 }
 
 func (s *Service) GetVoiceprintStatus(ctx context.Context) (VoiceprintStatusOutput, error) {
-	vpModelID := s.voiceprintModelID()
-	vpEnabled := s.voiceprintEnabled()
+	vp := s.voiceprintConfig()
+	vpModelID := strings.TrimSpace(vp.ModelID)
+	if vp.ModelIDFunc != nil {
+		if id := strings.TrimSpace(vp.ModelIDFunc()); id != "" {
+			vpModelID = id
+		}
+	}
+	vpEnabled := vpModelID != "" && vp.Enabled
+	if vpModelID != "" && vp.EnabledFunc != nil {
+		vpEnabled = vp.EnabledFunc()
+	}
 	counts, err := s.store.CountVoiceprintStats(ctx, vpModelID)
 	if err != nil {
 		return VoiceprintStatusOutput{}, err
 	}
 
-	mode := cmp.Or(s.vp.Mode, "disabled")
+	mode := cmp.Or(vp.Mode, "disabled")
 	health := voiceprint.HealthStatus{
 		OK:      false,
 		Mode:    mode,
@@ -810,8 +849,8 @@ func (s *Service) GetVoiceprintStatus(ctx context.Context) (VoiceprintStatusOutp
 		Message: "voiceprint disabled",
 	}
 	if vpEnabled {
-		if s.vp.Extractor != nil {
-			health = s.vp.Extractor.Health(ctx)
+		if vp.Extractor != nil {
+			health = vp.Extractor.Health(ctx)
 		} else {
 			health.Message = "voiceprint extractor not initialized"
 		}
