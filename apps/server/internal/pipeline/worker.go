@@ -49,6 +49,8 @@ type WorkerConfig struct {
 	SliceReady                func() bool
 	SerializeDualTrack        bool
 	DualTrackMaxWindow        time.Duration
+	SingleTrackMaxWindow      time.Duration
+	ASRMaxRawBytes            int64
 	Embedding                 provider.EmbeddingProvider
 	LLM                       provider.LLMProvider
 	Corrector                 provider.TranscriptCorrector
@@ -83,6 +85,8 @@ type Worker struct {
 	serializeDualTrack        bool
 	asrSem                    chan struct{}
 	dualTrackMaxWindow        time.Duration
+	singleTrackMaxWindow      time.Duration
+	asrMaxRawBytes            int64
 	embedding                 provider.EmbeddingProvider
 	llm                       provider.LLMProvider
 	corrector                 provider.TranscriptCorrector
@@ -223,6 +227,8 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		serializeDualTrack:        cfg.SerializeDualTrack,
 		asrSem:                    asrSem,
 		dualTrackMaxWindow:        dualTrackMaxWindow,
+		singleTrackMaxWindow:      cfg.SingleTrackMaxWindow,
+		asrMaxRawBytes:            cfg.ASRMaxRawBytes,
 		embedding:                 cfg.Embedding,
 		llm:                       cfg.LLM,
 		corrector:                 cfg.Corrector,
@@ -721,14 +727,12 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 				if needsOpusPrep {
 					asrPath = clipPath
 				}
+				clipDurMs := asset.DurationMs
+				if useClipExtract {
+					clipDurMs = asset.SourceEndMs - max(int64(0), asset.SourceOffsetMs)
+				}
 				nearfieldFilter := !originallyDualTrack && asset.ChannelLayout != "dual_me_remote" && w.vad.ShouldNearfieldFilter(sess.SourceType)
-				rawSegs, err := w.transcribeWithGate(ctx, provider.ASRRequest{
-					AudioPath:       asrPath,
-					Language:        w.asrLanguage,
-					Diarize:         true,
-					NearfieldFilter: nearfieldFilter,
-					Hotwords:        hotwords,
-				})
+				rawSegs, err := w.transcribeTrackWithWindows(ctx, asrPath, clipDurMs, w.singleTrackMaxWindow, true, nearfieldFilter, hotwords, tmpDir)
 				if err != nil {
 					return fmt.Errorf("transcribe mixed audio: %w", err)
 				}
@@ -1660,7 +1664,10 @@ func (w *Worker) transcribeWithGate(ctx context.Context, req provider.ASRRequest
 }
 
 func (w *Worker) planDualTrackWindows(ctx context.Context, trackPath string, trackDurMs int64) ([]SpeechSegment, error) {
-	maxWinMs := w.dualTrackMaxWindow.Milliseconds()
+	return w.planTrackWindows(ctx, trackPath, trackDurMs, w.dualTrackMaxWindow.Milliseconds())
+}
+
+func (w *Worker) planTrackWindows(ctx context.Context, trackPath string, trackDurMs, maxWinMs int64) ([]SpeechSegment, error) {
 	if maxWinMs <= 0 || trackDurMs <= maxWinMs {
 		return []SpeechSegment{{StartMs: 0, EndMs: trackDurMs}}, nil
 	}
@@ -1688,7 +1695,7 @@ func (w *Worker) planDualTrackWindows(ctx context.Context, trackPath string, tra
 		if errClass == jobErrorComputeUnavailable {
 			return nil, err
 		}
-		w.logger.Warn("dual-track silence windowing VAD failed; falling back to uniform windows",
+		w.logger.Warn("track silence windowing VAD failed; falling back to uniform windows",
 			"track", filepath.Base(trackPath),
 			"duration_ms", trackDurMs,
 			"err", err,
@@ -1701,23 +1708,46 @@ func (w *Worker) planDualTrackWindows(ctx context.Context, trackPath string, tra
 	return buildTrackASRWindows(speech, trackDurMs, maxWinMs, w.vad.Padding.Milliseconds()), nil
 }
 
+const minByteBudgetWindowMs int64 = 60_000
+
+func effectiveTrackMaxWindowMs(trackPath string, trackDurMs, maxWinMs, maxBytes int64) int64 {
+	effMaxWinMs := maxWinMs
+	if maxBytes > 0 && trackDurMs > 0 {
+		if info, err := os.Stat(trackPath); err == nil && info.Size() > maxBytes {
+			// Scale window duration proportionally to fit within the payload byte budget
+			// with a 10% safety margin so buildTrackASRWindows cuts the fewest windows.
+			ratio := float64(maxBytes) / float64(info.Size()) * 0.90
+			sizeCappedMs := max(minByteBudgetWindowMs, int64(float64(trackDurMs)*ratio))
+			if effMaxWinMs <= 0 || sizeCappedMs < effMaxWinMs {
+				effMaxWinMs = sizeCappedMs
+			}
+		}
+	}
+	return effMaxWinMs
+}
+
 func (w *Worker) transcribeSingleTrack(ctx context.Context, trackPath string, trackDurMs int64, diarize bool, hotwords []string, tmpDir string) ([]provider.ASRSegment, error) {
-	if trackDurMs <= 0 && w.dualTrackMaxWindow > 0 {
+	return w.transcribeTrackWithWindows(ctx, trackPath, trackDurMs, w.dualTrackMaxWindow, diarize, false, hotwords, tmpDir)
+}
+
+func (w *Worker) transcribeTrackWithWindows(ctx context.Context, trackPath string, trackDurMs int64, maxWindow time.Duration, diarize, nearfieldFilter bool, hotwords []string, tmpDir string) ([]provider.ASRSegment, error) {
+	if trackDurMs <= 0 && (maxWindow > 0 || w.asrMaxRawBytes > 0) {
 		if probe, err := ingest.ProbeAudio(ctx, trackPath); err == nil && probe.DurationMs > 0 {
 			trackDurMs = probe.DurationMs
 		}
 	}
-	maxWinMs := w.dualTrackMaxWindow.Milliseconds()
+	maxWinMs := effectiveTrackMaxWindowMs(trackPath, trackDurMs, maxWindow.Milliseconds(), w.asrMaxRawBytes)
 	if maxWinMs <= 0 || trackDurMs <= maxWinMs {
 		return w.transcribeWithGate(ctx, provider.ASRRequest{
-			AudioPath: trackPath,
-			Language:  w.asrLanguage,
-			Diarize:   diarize,
-			Hotwords:  hotwords,
+			AudioPath:       trackPath,
+			Language:        w.asrLanguage,
+			Diarize:         diarize,
+			NearfieldFilter: nearfieldFilter,
+			Hotwords:        hotwords,
 		})
 	}
 
-	windows, err := w.planDualTrackWindows(ctx, trackPath, trackDurMs)
+	windows, err := w.planTrackWindows(ctx, trackPath, trackDurMs, maxWinMs)
 	if err != nil {
 		return nil, err
 	}
@@ -1726,11 +1756,21 @@ func (w *Worker) transcribeSingleTrack(ctx context.Context, trackPath string, tr
 	}
 	if len(windows) == 1 && windows[0].StartMs == 0 && windows[0].EndMs >= trackDurMs {
 		return w.transcribeWithGate(ctx, provider.ASRRequest{
-			AudioPath: trackPath,
-			Language:  w.asrLanguage,
-			Diarize:   diarize,
-			Hotwords:  hotwords,
+			AudioPath:       trackPath,
+			Language:        w.asrLanguage,
+			Diarize:         diarize,
+			NearfieldFilter: nearfieldFilter,
+			Hotwords:        hotwords,
 		})
+	}
+
+	if tmpDir == "" {
+		var err error
+		tmpDir, err = os.MkdirTemp("", "heard-asr-win-*")
+		if err != nil {
+			return nil, fmt.Errorf("create track window temp dir: %w", err)
+		}
+		defer os.RemoveAll(tmpDir)
 	}
 
 	var combined []provider.ASRSegment
@@ -1741,13 +1781,14 @@ func (w *Worker) transcribeSingleTrack(ctx context.Context, trackPath string, tr
 		}
 		winPath := filepath.Join(tmpDir, fmt.Sprintf("%s-win-%03d.ogg", baseName, i))
 		if err := ExtractSpeechClipOpus(ctx, w.ffmpegBin, trackPath, winPath, win.StartMs, win.EndMs); err != nil {
-			return nil, fmt.Errorf("extract dual-track window %d [%d..%d]: %w", i, win.StartMs, win.EndMs, err)
+			return nil, fmt.Errorf("extract track window %d [%d..%d]: %w", i, win.StartMs, win.EndMs, err)
 		}
 		segs, asrErr := w.transcribeWithGate(ctx, provider.ASRRequest{
-			AudioPath: winPath,
-			Language:  w.asrLanguage,
-			Diarize:   diarize,
-			Hotwords:  hotwords,
+			AudioPath:       winPath,
+			Language:        w.asrLanguage,
+			Diarize:         diarize,
+			NearfieldFilter: nearfieldFilter,
+			Hotwords:        hotwords,
 		})
 		_ = os.Remove(winPath)
 		if asrErr != nil {

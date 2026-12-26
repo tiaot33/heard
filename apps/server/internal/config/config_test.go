@@ -1271,3 +1271,78 @@ func TestLoadCorrectionAudioGroundedAndModeConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestSeedASRConfigEnvFlagsAndValidation(t *testing.T) {
+	dataDir := t.TempDir()
+	envWith := func(extra map[string]string) func(string) string {
+		m := map[string]string{
+			"HEARD_AUTH_TOKEN": "tok",
+			"HEARD_DATA_DIR":   dataDir,
+		}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return func(k string) string { return m[k] }
+	}
+
+	// Auto-inference from HEARD_ASR_SEED_API_KEY alone.
+	inferred, err := Load(nil, envWith(map[string]string{
+		"HEARD_ASR_SEED_API_KEY": "seed-key-1",
+	}))
+	if err != nil {
+		t.Fatalf("Load inferred seed_asr: %v", err)
+	}
+	if inferred.EffectiveASRProvider() != "seed_asr" {
+		t.Fatalf("EffectiveASRProvider = %q, want seed_asr", inferred.EffectiveASRProvider())
+	}
+	if inferred.ShouldAutoDiscoverLocalInfer() {
+		t.Fatalf("ShouldAutoDiscoverLocalInfer = true, want false when seed_asr configured")
+	}
+	if inferred.EffectiveSeedASRBaseURL() != DefaultSeedASRBaseURL {
+		t.Fatalf("EffectiveSeedASRBaseURL = %q, want %q", inferred.EffectiveSeedASRBaseURL(), DefaultSeedASRBaseURL)
+	}
+	if inferred.EffectiveSeedASRResourceID() != DefaultSeedASRResourceID {
+		t.Fatalf("EffectiveSeedASRResourceID = %q, want %q", inferred.EffectiveSeedASRResourceID(), DefaultSeedASRResourceID)
+	}
+	if inferred.EffectiveSeedASRAPIKey() != "seed-key-1" {
+		t.Fatalf("EffectiveSeedASRAPIKey mismatch")
+	}
+
+	// CLI flags override env vars cleanly.
+	overridden, err := Load([]string{
+		"--asr-provider", "seed_asr",
+		"--asr-seed-api-key", "flag-key",
+		"--asr-seed-resource-id", "volc.bigasr.auc_turbo",
+		"--asr-seed-base-url", "https://seed-proxy.example.com/api/v3/auc/bigmodel",
+		"--asr-seed-timeout", "12m",
+	}, envWith(map[string]string{
+		"HEARD_ASR_SEED_API_KEY":     "env-key",
+		"HEARD_ASR_SEED_RESOURCE_ID": "volc.seedasr.auc",
+		"HEARD_ASR_SEED_TIMEOUT":     "8m",
+	}))
+	if err != nil {
+		t.Fatalf("Load overridden seed_asr: %v", err)
+	}
+	if overridden.EffectiveSeedASRAPIKey() != "flag-key" ||
+		overridden.EffectiveSeedASRResourceID() != "volc.bigasr.auc_turbo" ||
+		overridden.EffectiveSeedASRBaseURL() != "https://seed-proxy.example.com/api/v3/auc/bigmodel" ||
+		overridden.EffectiveSeedASRTimeout() != 12*time.Minute {
+		t.Fatalf("unexpected CLI overrides: %+v", overridden)
+	}
+
+	// Validation errors.
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+	}{
+		{name: "missing seed_api_key", env: map[string]string{"HEARD_ASR_PROVIDER": "seed_asr"}},
+		{name: "invalid seed_base_url", env: map[string]string{"HEARD_ASR_PROVIDER": "seed_asr", "HEARD_ASR_SEED_API_KEY": "k", "HEARD_ASR_SEED_BASE_URL": "ftp://bad"}},
+		{name: "negative seed_timeout", env: map[string]string{"HEARD_ASR_PROVIDER": "seed_asr", "HEARD_ASR_SEED_API_KEY": "k", "HEARD_ASR_SEED_TIMEOUT": "-1s"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Load(nil, envWith(tc.env)); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}

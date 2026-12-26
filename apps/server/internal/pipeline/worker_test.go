@@ -3679,3 +3679,132 @@ func TestWorkerAudioGroundedSplitBucketPropagatesGlossaryAndContext(t *testing.T
 		}
 	}
 }
+
+func TestWorkerSingleTrackWindowReuseAndSeedASRErrorClassification(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+
+	// 1. Verify Seed-ASR error classification in worker: 4xx permanent vs 503/55000031 compute unavailable.
+	if cls, _ := classifyJobError(&provider.APIError{Provider: "seed_asr", StatusCode: http.StatusBadRequest, Body: "status_code=45000001"}); cls != jobErrorPermanent {
+		t.Fatalf("classifyJobError(45000001) = %v, want jobErrorPermanent", cls)
+	}
+	if cls, _ := classifyJobError(&provider.APIError{Provider: "seed_asr", StatusCode: http.StatusForbidden, Body: "status_code=45000030"}); cls != jobErrorPermanent {
+		t.Fatalf("classifyJobError(45000030) = %v, want jobErrorPermanent", cls)
+	}
+	if cls, _ := classifyJobError(&provider.APIError{Provider: "seed_asr", StatusCode: http.StatusServiceUnavailable, Body: "status_code=55000031"}); cls != jobErrorComputeUnavailable {
+		t.Fatalf("classifyJobError(55000031) = %v, want jobErrorComputeUnavailable", cls)
+	}
+
+	// 2. Single-track exceeding SingleTrackMaxWindow reuses buildTrackASRWindows, shifts words, and keeps NearfieldFilter.
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ingSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), nil,
+		ingest.WithContinuousAudio(ingest.ContinuousAudioConfig{Enabled: false}))
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+
+	wavPath := filepath.Join(t.TempDir(), "long_mono.wav")
+	synthesizeMonoToneWAV(t, wavPath, 16000, 6.0, 440)
+	wavBytes, err := os.ReadFile(wavPath)
+	if err != nil {
+		t.Fatalf("read wav: %v", err)
+	}
+	sum := sha256.Sum256(wavBytes)
+	durMs := int64(6000)
+
+	ing, err := ingSvc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "offline_bean",
+		ChannelLayout: "mono_mixed",
+		Codec:         "wav",
+		StartedAt:     "2026-06-01T10:00:00Z",
+		DurationMs:    &durMs,
+		SHA256:        hex.EncodeToString(sum[:]),
+	}, "long_mono.wav", bytes.NewReader(wavBytes))
+	if err != nil {
+		t.Fatalf("IngestStream: %v", err)
+	}
+
+	var (
+		callCount int
+		gotNF     []bool
+	)
+	w, err := NewWorker(WorkerConfig{
+		Store:                store,
+		DataDir:              dataDir,
+		FFmpegBin:            "ffmpeg",
+		SingleTrackMaxWindow: 3500 * time.Millisecond,
+		DualTrackMaxWindow:   provider.SeedASRMaxWindowDuration,
+		VAD: VADConfig{
+			Mode:                   "disabled",
+			Padding:                100 * time.Millisecond,
+			NearfieldFilterSources: []string{"offline_bean"},
+		},
+		VADDetector: stubVADDetector{segments: []SpeechSegment{
+			{StartMs: 200, EndMs: 2400},
+			{StartMs: 3800, EndMs: 5800},
+		}},
+		ASR: fakeASR{fn: func(_ context.Context, req provider.ASRRequest) ([]provider.ASRSegment, error) {
+			callCount++
+			gotNF = append(gotNF, req.NearfieldFilter)
+			return []provider.ASRSegment{{
+				StartMs: 100,
+				EndMs:   1000,
+				Speaker: "spk_1",
+				Text:    fmt.Sprintf("win-%d", callCount),
+				Words:   []provider.ASRWord{{Text: "词", StartMs: 100, EndMs: 400, Speaker: "spk_1"}},
+			}}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext = (%v, %v)", ok, err)
+	}
+	if callCount != 2 {
+		t.Fatalf("expected 2 silence-aligned single-track windows, got %d", callCount)
+	}
+	if len(gotNF) != 2 || !gotNF[0] || !gotNF[1] {
+		t.Fatalf("expected NearfieldFilter=true on both windows, got %v", gotNF)
+	}
+
+	segs, err := store.ListTranscriptSegmentsWithWords(ctx, ing.SessionID)
+	if err != nil || len(segs) != 2 {
+		t.Fatalf("ListTranscriptSegmentsWithWords = (%+v, %v)", segs, err)
+	}
+	if segs[1].StartMs <= segs[0].EndMs {
+		t.Fatalf("expected second window segment shifted past first: %+v vs %+v", segs[0], segs[1])
+	}
+	if segs[0].SpeakerLabel == segs[1].SpeakerLabel {
+		t.Fatalf("expected distinct namespaced speakers across multi-window split: %q vs %q", segs[0].SpeakerLabel, segs[1].SpeakerLabel)
+	}
+	var w2 []provider.ASRWord
+	if err := json.Unmarshal([]byte(segs[1].WordsJSON), &w2); err != nil || len(w2) != 1 || w2[0].StartMs < 3000 {
+		t.Fatalf("expected second window word timestamp shifted to >=3000ms, got %+v (raw=%q err=%v)", w2, segs[1].WordsJSON, err)
+	}
+
+	// 3. Verify ASRMaxRawBytes proportionally caps window duration when file exceeds byte budget.
+	bigFile := filepath.Join(t.TempDir(), "oversized.ogg")
+	if err := os.WriteFile(bigFile, make([]byte, 2000), 0o600); err != nil {
+		t.Fatalf("write bigFile: %v", err)
+	}
+	const trackDurMs int64 = 100 * 60 * 1000 // 100 min
+	const maxWinMs int64 = 230 * 60 * 1000   // 230 min
+	if got := effectiveTrackMaxWindowMs(bigFile, trackDurMs, maxWinMs, 2000); got != maxWinMs {
+		t.Fatalf("file at exact byte budget should keep maxWinMs=%d, got %d", maxWinMs, got)
+	}
+	gotCapped := effectiveTrackMaxWindowMs(bigFile, trackDurMs, maxWinMs, 1000)
+	wantCapped := int64(float64(trackDurMs) * 0.5 * 0.90) // 45 min
+	if gotCapped != wantCapped {
+		t.Fatalf("oversized file expected byte-budget window=%d, got %d", wantCapped, gotCapped)
+	}
+}

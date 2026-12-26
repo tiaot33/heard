@@ -23,7 +23,7 @@
 - `config.yaml` 必须是普通文件，**禁止软链接（symlink）**，最大 `1 MiB`（`1048576` 字节），不支持多文档 YAML。
 - 启用严格解析 `KnownFields(true)`，任何未知键、重复键或类型不匹配都会阻断启动；解析错误经过脱敏处理，**不会在日志中回显密钥值**。
 - 所有时长字段在 YAML 中必须是 Go duration 字符串（如 `"500ms"`、`"2s"`、`"5m"`），不得为负数或纯数字。
-- 非 Windows 平台上，若 `config.yaml` 中包含任意非空密钥字段（`server.auth_token` 或 `asr`/`embedding`/`llm`/`correction` 的 `api_key`）且文件权限宽于 `0600`（`perm & 0o077 != 0`），启动日志会输出 `WARN` 提示收紧权限。
+- 非 Windows 平台上，若 `config.yaml` 中包含任意非空密钥字段（`server.auth_token` 或 `asr`/`embedding`/`llm`/`correction` 的 `api_key`、`asr.seed_api_key`）且文件权限宽于 `0600`（`perm & 0o077 != 0`），启动日志会输出 `WARN` 提示收紧权限。
 
 ---
 
@@ -65,10 +65,14 @@
 
 | YAML 路径 | 环境变量 | CLI 参数 | 类型 | 默认值 | 校验与说明 |
 |---|---|---|---|---|---|
-| `asr.provider` | `HEARD_ASR_PROVIDER` | `--asr-provider` | `string` | `""`（自动推断） | 可选显式覆盖：`local_infer`、`openai_compat`、`deepgram`、`disabled`。留空时按优先级自动推断：`local_infer` 激活 → `local_infer`；填了云端 `asr.*` 且 `base_url` 含 `deepgram` → `deepgram`，否则 `openai_compat`；均未配则安全探测本机 `127.0.0.1:8090` 并在 Web 顶部提示 |
-| `asr.base_url` | `HEARD_ASR_BASE_URL` | `--asr-base-url` | `string` | `""` | 使用云端 ASR 时必填合法 `http(s)` URL（无 fragment） |
-| `asr.api_key` | `HEARD_ASR_API_KEY` | `--asr-api-key` | `string` | `""` | 使用云端 ASR 时必填非空 |
-| `asr.model` | `HEARD_ASR_MODEL` | `--asr-model` | `string` | `""` | 使用云端 ASR 时必填非空；走 `local_infer` 时免填（默认 `"heard-local-infer"` 且自动启用 `diarized_json`，无需 `"diarize"` 魔术名） |
+| `asr.provider` | `HEARD_ASR_PROVIDER` | `--asr-provider` | `string` | `""`（自动推断） | 可选显式覆盖：`local_infer`、`seed_asr`、`openai_compat`、`deepgram`、`disabled`。留空时按优先级自动推断：`local_infer` 激活 → `local_infer`；填了 `asr.seed_api_key` 或 `asr.seed_base_url` → `seed_asr`；填了通用云端 `asr.*` 且 `base_url` 含 `deepgram` → `deepgram`，否则 `openai_compat`；均未配则安全探测本机 `127.0.0.1:8090` 并在 Web 顶部提示 |
+| `asr.seed_api_key` | `HEARD_ASR_SEED_API_KEY` | `--asr-seed-api-key` | `string` | `""` | 火山引擎 Seed-ASR 2.0（`volc.seedasr.auc`）鉴权密钥（`X-Api-Key`）；使用 `seed_asr` 时必填（未填时可回退复用 `asr.api_key`）；走单路径 `/submit` + `/query` 直传 Base64 音频（原生支持 Ogg Opus / MP3 / M4A，无需公网音频 URL），仅在未压缩 WAV 或超体积时自动用 `ffmpeg` 转单声道 48 kbps MP3 |
+| `asr.seed_resource_id` | `HEARD_ASR_SEED_RESOURCE_ID` | `--asr-seed-resource-id` | `string` | `"volc.seedasr.auc"` | 可选覆盖火山引擎 `X-Api-Resource-Id`（如切换其他兼容异步录音文件资源 ID） |
+| `asr.seed_base_url` | `HEARD_ASR_SEED_BASE_URL` | `--asr-seed-base-url` | `string` | `"https://openspeech.bytedance.com/api/v3/auc/bigmodel"` | 可选合法 `http(s)` 根地址覆盖（自动拼接 `/submit` 与 `/query`） |
+| `asr.seed_timeout` | `HEARD_ASR_SEED_TIMEOUT` | `--asr-seed-timeout` | `duration` | `"0s"`（回退 `asr.timeout`，默认 `10m`） | 须 `>= 0`；单次 Seed-ASR 提交与轮询总超时上限；超过 230 分钟或 60 MiB 体积上限时自动复用静音切窗（单轨/双轨一致） |
+| `asr.base_url` | `HEARD_ASR_BASE_URL` | `--asr-base-url` | `string` | `""` | 使用 `openai_compat` / `deepgram` 云端 ASR 时必填合法 `http(s)` URL（无 fragment） |
+| `asr.api_key` | `HEARD_ASR_API_KEY` | `--asr-api-key` | `string` | `""` | 使用 `openai_compat` / `deepgram` 时必填非空 |
+| `asr.model` | `HEARD_ASR_MODEL` | `--asr-model` | `string` | `""` | 使用 `openai_compat` / `deepgram` 时必填非空；走 `seed_asr` 或 `local_infer` 时免填 |
 | `asr.language` | `HEARD_ASR_LANGUAGE` | `--asr-language` | `string` | `"zh"` | 透传给 ASR 的语言代码 |
 | `asr.response_format` | `HEARD_ASR_RESPONSE_FORMAT` | `--asr-response-format` | `string` | `""`（自动选择） | 可选 `openai_compat` 覆盖：`verbose_json`、`diarized_json`、`json` |
 | `asr.timeout` | `HEARD_ASR_TIMEOUT` | `--asr-timeout` | `duration` | `"0s"`（默认 `5m`） | 须 `>= 0`；可选单次 `openai_compat` ASR 请求超时覆盖 |
