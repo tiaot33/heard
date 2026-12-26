@@ -53,6 +53,8 @@ type WorkerConfig struct {
 	LLM                       provider.LLMProvider
 	Corrector                 provider.TranscriptCorrector
 	CorrectionMaxWindowTokens int
+	CorrectionAudioGrounded   bool
+	CorrectionAudioMode       string
 	ASRLanguage               string
 	FFmpegBin                 string
 	VAD                       VADConfig
@@ -85,6 +87,8 @@ type Worker struct {
 	llm                       provider.LLMProvider
 	corrector                 provider.TranscriptCorrector
 	correctionMaxWindowTokens int
+	correctionAudioGrounded   bool
+	correctionAudioMode       string
 	asrLanguage               string
 	ffmpegBin                 string
 	vad                       VADConfig
@@ -204,6 +208,10 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	if corrMaxWindowTokens <= 0 {
 		corrMaxWindowTokens = DefaultCorrectionMaxWindowTokens
 	}
+	corrAudioMode := strings.ToLower(strings.TrimSpace(cfg.CorrectionAudioMode))
+	if corrAudioMode != "manual" {
+		corrAudioMode = "auto"
+	}
 	return &Worker{
 		store:                     cfg.Store,
 		dataDir:                   cfg.DataDir,
@@ -219,6 +227,8 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		llm:                       cfg.LLM,
 		corrector:                 cfg.Corrector,
 		correctionMaxWindowTokens: corrMaxWindowTokens,
+		correctionAudioGrounded:   cfg.CorrectionAudioGrounded,
+		correctionAudioMode:       corrAudioMode,
 		asrLanguage:               cmp.Or(strings.TrimSpace(cfg.ASRLanguage), "zh"),
 		ffmpegBin:                 cmp.Or(strings.TrimSpace(cfg.FFmpegBin), "ffmpeg"),
 		vad:                       vadCfg,
@@ -765,7 +775,7 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 
 	if w.corrector != nil && !asset.CorrectionDone {
 		var corrDone bool
-		snap, corrDone, err = w.correctAssetTranscript(ctx, job, asset.ID, snap)
+		snap, corrDone, err = w.correctAssetTranscript(ctx, job, asset, snap)
 		if err != nil {
 			return err
 		}
@@ -915,11 +925,22 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 	return nil
 }
 
-func (w *Worker) correctAssetTranscript(ctx context.Context, job db.Job, assetID string, snap db.SessionTranscriptSnapshot) (db.SessionTranscriptSnapshot, bool, error) {
-	return w.correctAssetTranscriptWithMode(ctx, job, assetID, snap, false)
+func (w *Worker) shouldUseAudioGroundedCorrection(rerunMode bool) bool {
+	if !w.correctionAudioGrounded {
+		return false
+	}
+	if w.correctionAudioMode == "manual" {
+		return rerunMode
+	}
+	return true
 }
 
-func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, job db.Job, assetID string, snap db.SessionTranscriptSnapshot, rerunMode bool) (db.SessionTranscriptSnapshot, bool, error) {
+func (w *Worker) correctAssetTranscript(ctx context.Context, job db.Job, asset db.AudioAsset, snap db.SessionTranscriptSnapshot) (db.SessionTranscriptSnapshot, bool, error) {
+	return w.correctAssetTranscriptWithMode(ctx, job, asset, snap, false)
+}
+
+func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, job db.Job, asset db.AudioAsset, snap db.SessionTranscriptSnapshot, rerunMode bool) (db.SessionTranscriptSnapshot, bool, error) {
+	assetID := asset.ID
 	if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "correcting", w.now()); err != nil {
 		return db.SessionTranscriptSnapshot{}, false, err
 	}
@@ -980,110 +1001,275 @@ func (w *Worker) correctAssetTranscriptWithMode(ctx context.Context, job db.Job,
 		totalWindows   int
 	)
 
-	for start := 0; start < len(assetSegments); {
-		if ctx.Err() != nil {
-			return db.SessionTranscriptSnapshot{}, false, context.Cause(ctx)
-		}
-
-		metaReq := provider.CorrectTranscriptRequest{
-			SessionTitle:    snap.Session.Title,
-			SourceType:      snap.Session.SourceType,
-			SourceApp:       snap.Session.SourceApp,
-			Tags:            tags,
-			Speakers:        speakers,
-			Hotwords:        hotwords,
-			SessionGlossary: glossary,
-		}
-		win, nextStart := nextCorrectionWindow(assetSegments, segTenths, start, CorrectionWindowOptions{
-			MaxWindowTokens: w.correctionMaxWindowTokens,
-			ContextTokens:   DefaultCorrectionContextTokens,
-			PromptOverhead:  metaReq,
-		})
-
-		req := metaReq
-		req.Hotwords = win.Hotwords
-		req.SessionGlossary = win.SessionGlossary
-		req.ContextBefore = toCorrectionLines(win.ContextBefore)
-		req.Window = toCorrectionLines(win.Segments)
-		req.ContextAfter = toCorrectionLines(win.ContextAfter)
-
-		if estTokens := EstimateCorrectionPromptTokens(req); estTokens > w.correctionMaxWindowTokens {
-			failedWindows++
-			w.logger.Warn("transcript correction window exceeds token budget; skipping window",
+	applyWindowResult := func(winSegments []db.TranscriptSegment, res provider.CorrectTranscriptResult, winIdx int) {
+		applied, confirmed, rejected := applySparseCorrectionsWithGlossary(winSegments, res.Edits)
+		if rejected > 0 {
+			w.logger.Warn("rejected unsafe transcript correction edits",
 				"job_id", job.ID,
 				"session_id", job.SessionID,
 				"asset_id", assetID,
-				"window_index", totalWindows,
-				"estimated_tokens", estTokens,
-				"max_window_tokens", w.correctionMaxWindowTokens,
+				"window_index", winIdx,
+				"applied", len(applied),
+				"rejected", rejected,
 			)
-			start = nextStart
-			totalWindows++
-			continue
 		}
+		for seq, corrected := range applied {
+			if segID, ok := idBySeq[seq]; ok {
+				updatesByID[segID] = corrected
+			}
+			// Update in-memory CorrectedText so subsequent windows receive
+			// already-corrected text in ContextBefore.
+			if idx, ok := idxBySeq[seq]; ok {
+				assetSegments[idx].CorrectedText = corrected
+				segTenths[idx] = estimateTokenTenths(provider.FormatCorrectionLine(provider.CorrectionLine{
+					Seq:     assetSegments[idx].Seq,
+					Speaker: assetSegments[idx].SpeakerLabel,
+					Text:    corrected,
+				}))
+			}
+		}
+		for _, entry := range confirmed {
+			normFrom := strings.TrimSpace(entry.From)
+			normTo := strings.TrimSpace(entry.To)
+			if normFrom == "" || normTo == "" || normFrom == normTo {
+				continue
+			}
+			glossaryCounts[glossaryPair{from: normFrom, to: normTo}]++
+			if _, exists := glossarySeen[normFrom]; !exists && len(glossary) < maxSessionGlossaryEntries {
+				glossarySeen[normFrom] = struct{}{}
+				glossary = append(glossary, provider.GlossaryEntry{
+					From: normFrom,
+					To:   normTo,
+				})
+			}
+		}
+	}
 
-		res, err := w.corrector.CorrectTranscript(ctx, req)
-		if err != nil {
+	useAudio := w.shouldUseAudioGroundedCorrection(rerunMode)
+	var audioPath string
+	if useAudio {
+		resolvedPath, resolveErr := ResolveArchivedAudioPath(w.dataDir, asset.StoragePath)
+		if resolveErr != nil {
+			w.logger.Warn("audio-grounded correction unavailable; archived audio inaccessible; falling back to pure-text correction",
+				"job_id", job.ID,
+				"session_id", job.SessionID,
+				"asset_id", assetID,
+				"err", resolveErr,
+			)
+			useAudio = false
+		} else {
+			audioPath = resolvedPath
+		}
+	}
+
+	if useAudio {
+		tmpDir, tmpErr := os.MkdirTemp("", "heard-corr-audio-*")
+		if tmpErr != nil {
+			w.logger.Warn("create temp dir for audio-grounded correction failed; falling back to pure-text correction",
+				"job_id", job.ID,
+				"session_id", job.SessionID,
+				"asset_id", assetID,
+				"err", tmpErr,
+			)
+			useAudio = false
+		} else {
+			defer os.RemoveAll(tmpDir)
+
+			assetOffsetMs := computeAssetOffsetMs(snap.Session.StartedAt, asset.StartedAt)
+			assetDurMs := asset.DurationMs
+			if asset.SourceEndMs > asset.SourceOffsetMs {
+				assetDurMs = asset.SourceEndMs - max(int64(0), asset.SourceOffsetMs)
+			}
+			buckets := BuildAudioCorrectionBuckets(assetSegments, assetOffsetMs, assetDurMs)
+			baseFileOffsetMs := max(int64(0), asset.SourceOffsetMs)
+
+			for _, bucket := range buckets {
+				if ctx.Err() != nil {
+					return db.SessionTranscriptSnapshot{}, false, context.Cause(ctx)
+				}
+				metaReq := provider.CorrectTranscriptRequest{
+					SessionTitle:    snap.Session.Title,
+					SourceType:      snap.Session.SourceType,
+					SourceApp:       snap.Session.SourceApp,
+					Tags:            tags,
+					Speakers:        speakers,
+					Hotwords:        hotwords,
+					SessionGlossary: glossary,
+				}
+				audioWins := buildAudioCorrectionWindowsForBucket(assetSegments, segTenths, bucket, assetOffsetMs, CorrectionWindowOptions{
+					MaxWindowTokens: w.correctionMaxWindowTokens,
+					ContextTokens:   DefaultCorrectionContextTokens,
+					PromptOverhead:  metaReq,
+				})
+				for _, win := range audioWins {
+					if ctx.Err() != nil {
+						return db.SessionTranscriptSnapshot{}, false, context.Cause(ctx)
+					}
+					winIdx := totalWindows
+					totalWindows++
+
+					req := metaReq
+					req.Hotwords = win.Hotwords
+					req.SessionGlossary = win.SessionGlossary
+					req.ContextBefore = toCorrectionLines(win.ContextBefore)
+					req.Window = toCorrectionLines(win.Segments)
+					req.ContextAfter = toCorrectionLines(win.ContextAfter)
+					req.AudioFormat = "mp3"
+
+					if estTokens := EstimateCorrectionPromptTokens(req); estTokens > w.correctionMaxWindowTokens {
+						failedWindows++
+						w.logger.Warn("audio-grounded correction window exceeds token budget; skipping window",
+							"job_id", job.ID,
+							"session_id", job.SessionID,
+							"asset_id", assetID,
+							"window_index", winIdx,
+							"estimated_tokens", estTokens,
+							"max_window_tokens", w.correctionMaxWindowTokens,
+						)
+						continue
+					}
+
+					fileStartMs := baseFileOffsetMs + win.AudioStartMs
+					fileEndMs := baseFileOffsetMs + win.AudioEndMs
+					if asset.SourceEndMs > asset.SourceOffsetMs {
+						if fileStartMs >= asset.SourceEndMs {
+							failedWindows++
+							w.logger.Warn("audio-grounded correction window outside episode bounds; skipping window",
+								"job_id", job.ID,
+								"session_id", job.SessionID,
+								"asset_id", assetID,
+								"window_index", winIdx,
+							)
+							continue
+						}
+						fileEndMs = min(fileEndMs, asset.SourceEndMs)
+					}
+					if fileEndMs <= fileStartMs {
+						failedWindows++
+						continue
+					}
+
+					mp3Path := filepath.Join(tmpDir, fmt.Sprintf("win-%04d.mp3", winIdx))
+					if extErr := ExtractAudioClipMP3(ctx, w.ffmpegBin, audioPath, mp3Path, fileStartMs, fileEndMs); extErr != nil {
+						_ = os.Remove(mp3Path)
+						if ctx.Err() != nil {
+							return db.SessionTranscriptSnapshot{}, false, context.Cause(ctx)
+						}
+						failedWindows++
+						w.logger.Warn("audio-grounded correction MP3 extraction failed; degrading gracefully",
+							"job_id", job.ID,
+							"session_id", job.SessionID,
+							"asset_id", assetID,
+							"window_index", winIdx,
+							"err", extErr,
+						)
+						continue
+					}
+					mp3Bytes, readErr := os.ReadFile(mp3Path)
+					_ = os.Remove(mp3Path)
+					if readErr != nil {
+						failedWindows++
+						w.logger.Warn("read extracted MP3 window failed; degrading gracefully",
+							"job_id", job.ID,
+							"session_id", job.SessionID,
+							"asset_id", assetID,
+							"window_index", winIdx,
+							"err", readErr,
+						)
+						continue
+					}
+					req.AudioData = mp3Bytes
+
+					res, corrErr := w.corrector.CorrectTranscript(ctx, req)
+					if corrErr != nil {
+						if ctx.Err() != nil {
+							return db.SessionTranscriptSnapshot{}, false, context.Cause(ctx)
+						}
+						failedWindows++
+						provName, statusCode, errCategory := classifyCorrectionWindowError(corrErr)
+						w.logger.Warn("audio-grounded transcript correction window failed; degrading gracefully",
+							"job_id", job.ID,
+							"session_id", job.SessionID,
+							"asset_id", assetID,
+							"window_index", winIdx,
+							"provider", provName,
+							"status_code", statusCode,
+							"error_category", errCategory,
+						)
+						continue
+					}
+					applyWindowResult(win.Segments, res, winIdx)
+				}
+			}
+		}
+	}
+
+	if !useAudio {
+		for start := 0; start < len(assetSegments); {
 			if ctx.Err() != nil {
 				return db.SessionTranscriptSnapshot{}, false, context.Cause(ctx)
 			}
-			failedWindows++
-			provName, statusCode, errCategory := classifyCorrectionWindowError(err)
-			w.logger.Warn("transcript correction window failed; degrading gracefully",
-				"job_id", job.ID,
-				"session_id", job.SessionID,
-				"asset_id", assetID,
-				"window_index", totalWindows,
-				"provider", provName,
-				"status_code", statusCode,
-				"error_category", errCategory,
-			)
-		} else {
-			applied, confirmed, rejected := applySparseCorrectionsWithGlossary(win.Segments, res.Edits)
-			if rejected > 0 {
-				w.logger.Warn("rejected unsafe transcript correction edits",
+
+			metaReq := provider.CorrectTranscriptRequest{
+				SessionTitle:    snap.Session.Title,
+				SourceType:      snap.Session.SourceType,
+				SourceApp:       snap.Session.SourceApp,
+				Tags:            tags,
+				Speakers:        speakers,
+				Hotwords:        hotwords,
+				SessionGlossary: glossary,
+			}
+			win, nextStart := nextCorrectionWindow(assetSegments, segTenths, start, CorrectionWindowOptions{
+				MaxWindowTokens: w.correctionMaxWindowTokens,
+				ContextTokens:   DefaultCorrectionContextTokens,
+				PromptOverhead:  metaReq,
+			})
+
+			req := metaReq
+			req.Hotwords = win.Hotwords
+			req.SessionGlossary = win.SessionGlossary
+			req.ContextBefore = toCorrectionLines(win.ContextBefore)
+			req.Window = toCorrectionLines(win.Segments)
+			req.ContextAfter = toCorrectionLines(win.ContextAfter)
+
+			if estTokens := EstimateCorrectionPromptTokens(req); estTokens > w.correctionMaxWindowTokens {
+				failedWindows++
+				w.logger.Warn("transcript correction window exceeds token budget; skipping window",
 					"job_id", job.ID,
 					"session_id", job.SessionID,
 					"asset_id", assetID,
 					"window_index", totalWindows,
-					"applied", len(applied),
-					"rejected", rejected,
+					"estimated_tokens", estTokens,
+					"max_window_tokens", w.correctionMaxWindowTokens,
 				)
+				start = nextStart
+				totalWindows++
+				continue
 			}
-			for seq, corrected := range applied {
-				if segID, ok := idBySeq[seq]; ok {
-					updatesByID[segID] = corrected
-				}
-				// Update in-memory CorrectedText so subsequent windows receive
-				// already-corrected text in ContextBefore.
-				if idx, ok := idxBySeq[seq]; ok {
-					assetSegments[idx].CorrectedText = corrected
-					segTenths[idx] = estimateTokenTenths(provider.FormatCorrectionLine(provider.CorrectionLine{
-						Seq:     assetSegments[idx].Seq,
-						Speaker: assetSegments[idx].SpeakerLabel,
-						Text:    corrected,
-					}))
-				}
-			}
-			for _, entry := range confirmed {
-				normFrom := strings.TrimSpace(entry.From)
-				normTo := strings.TrimSpace(entry.To)
-				if normFrom == "" || normTo == "" || normFrom == normTo {
-					continue
-				}
-				glossaryCounts[glossaryPair{from: normFrom, to: normTo}]++
-				if _, exists := glossarySeen[normFrom]; !exists && len(glossary) < maxSessionGlossaryEntries {
-					glossarySeen[normFrom] = struct{}{}
-					glossary = append(glossary, provider.GlossaryEntry{
-						From: normFrom,
-						To:   normTo,
-					})
-				}
-			}
-		}
 
-		start = nextStart
-		totalWindows++
+			res, err := w.corrector.CorrectTranscript(ctx, req)
+			if err != nil {
+				if ctx.Err() != nil {
+					return db.SessionTranscriptSnapshot{}, false, context.Cause(ctx)
+				}
+				failedWindows++
+				provName, statusCode, errCategory := classifyCorrectionWindowError(err)
+				w.logger.Warn("transcript correction window failed; degrading gracefully",
+					"job_id", job.ID,
+					"session_id", job.SessionID,
+					"asset_id", assetID,
+					"window_index", totalWindows,
+					"provider", provName,
+					"status_code", statusCode,
+					"error_category", errCategory,
+				)
+			} else {
+				applyWindowResult(win.Segments, res, totalWindows)
+			}
+
+			start = nextStart
+			totalWindows++
+		}
 	}
 
 	if ctx.Err() != nil {
@@ -1288,7 +1474,7 @@ func (w *Worker) runStageRerunCorrect(ctx context.Context, job db.Job) error {
 			return err
 		}
 		var corrDone bool
-		snap, corrDone, err = w.correctAssetTranscriptWithMode(ctx, job, a.ID, snap, true)
+		snap, corrDone, err = w.correctAssetTranscriptWithMode(ctx, job, a, snap, true)
 		if err != nil {
 			return err
 		}

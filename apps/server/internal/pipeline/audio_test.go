@@ -541,3 +541,103 @@ func TestExtractSpeechClipOpusCompressedOggSeekAccuracy(t *testing.T) {
 		t.Fatalf("ep2 duration = %d ms, want ~7000 ms (continuous interval without silence excision)", ep2Probe.DurationMs)
 	}
 }
+
+func TestBuildExtractAudioClipMP3Args(t *testing.T) {
+	mp3Tail := []string{
+		"-ac", "1", "-ar", "16000", "-c:a", "libmp3lame", "-b:a", "32k", "-f", "mp3", "win.mp3",
+	}
+	tests := []struct {
+		name     string
+		offsetMs int64
+		endMs    int64
+		want     []string
+	}{
+		{
+			name:     "small_offset_output_seek",
+			offsetMs: 2_000,
+			endMs:    240_000,
+			want: append([]string{
+				"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+				"-i", "in.ogg", "-vn",
+				"-ss", "2.000", "-t", "238.000",
+			}, mp3Tail...),
+		},
+		{
+			name:     "hybrid_seek_for_4min_window",
+			offsetMs: 240_000,
+			endMs:    480_000,
+			want: append([]string{
+				"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+				"-ss", "235.000", "-i", "in.ogg", "-vn",
+				"-ss", "5.000", "-t", "240.000",
+			}, mp3Tail...),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildExtractAudioClipMP3Args("in.ogg", "win.mp3", tc.offsetMs, tc.endMs)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("buildExtractAudioClipMP3Args(%d, %d)\n got: %v\nwant: %v", tc.offsetMs, tc.endMs, got, tc.want)
+			}
+			// Strict #64 red line: never use atrim+concat silence splicing.
+			for _, arg := range got {
+				if arg == "-filter_complex" || arg == "-af" {
+					t.Fatalf("MP3 window extraction must not use filter graphs: %v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestExtractAudioClipMP3RealFFmpeg(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	wavPath := filepath.Join(tmpDir, "stereo-12s.wav")
+	// 12-second stereo WAV to exercise both direct seek (<5s) and hybrid seek (>5s).
+	synthesizeStereoToneWAV(t, wavPath, 48000, 12.0, 440, 880)
+
+	out1 := filepath.Join(tmpDir, "win1.mp3")
+	if err := ExtractAudioClipMP3(ctx, "ffmpeg", wavPath, out1, 1_000, 5_000); err != nil {
+		t.Fatalf("ExtractAudioClipMP3(1s..5s): %v", err)
+	}
+	if err := verifyMP3File(out1); err != nil {
+		t.Fatalf("verifyMP3File(win1): %v", err)
+	}
+	p1, err := ingest.ProbeAudio(ctx, out1)
+	if err != nil {
+		t.Fatalf("ProbeAudio(win1): %v", err)
+	}
+	if p1.Channels != 1 || p1.SampleRateHz != 16000 {
+		t.Fatalf("win1 probe = %+v, want 1ch 16000Hz", p1)
+	}
+	if math.Abs(float64(p1.DurationMs-4000)) > 200 {
+		t.Fatalf("win1 duration = %d ms, want ~4000 ms", p1.DurationMs)
+	}
+	// 4s @ 32kbps ≈ 16 KB (+ small ID3/Xing overhead); sanity check compact size.
+	fi1, err := os.Stat(out1)
+	if err != nil {
+		t.Fatalf("stat win1: %v", err)
+	}
+	if fi1.Size() < 8_000 || fi1.Size() > 32_000 {
+		t.Fatalf("win1 MP3 size = %d bytes, want ~16KB for 4s@32kbps", fi1.Size())
+	}
+
+	out2 := filepath.Join(tmpDir, "win2.mp3")
+	if err := ExtractAudioClipMP3(ctx, "ffmpeg", wavPath, out2, 6_500, 10_500); err != nil {
+		t.Fatalf("ExtractAudioClipMP3(6.5s..10.5s hybrid seek): %v", err)
+	}
+	p2, err := ingest.ProbeAudio(ctx, out2)
+	if err != nil {
+		t.Fatalf("ProbeAudio(win2): %v", err)
+	}
+	if p2.Channels != 1 || p2.SampleRateHz != 16000 {
+		t.Fatalf("win2 probe = %+v, want 1ch 16000Hz", p2)
+	}
+	if math.Abs(float64(p2.DurationMs-4000)) > 200 {
+		t.Fatalf("win2 duration = %d ms, want ~4000 ms", p2.DurationMs)
+	}
+}

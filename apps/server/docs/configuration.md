@@ -112,6 +112,8 @@
 | `correction.seed` | `HEARD_LLM_CORRECT_SEED` | `--llm-correct-seed` | `int \| "omit"` | 留空继承 `llm.seed` | 取值同 `llm.seed`；填 `"omit"` 可清除继承值 |
 | `correction.timeout` | `HEARD_LLM_CORRECT_TIMEOUT` | `--llm-correct-timeout` | `duration` | 留空继承 `llm.timeout` | 须 `>= 0`；显式设为 `"0s"` 表示回退默认 `3m` |
 | `correction.max_window_tokens` | `HEARD_CORRECTION_MAX_WINDOW_TOKENS` | `--correction-max-window-tokens` | `int` | `32000` | 须 `> 0`；单次校对窗口估算 Prompt Token 上限 |
+| `correction.audio_grounded` | `HEARD_CORRECTION_AUDIO_GROUNDED` | `--correction-audio-grounded` | `bool` | `false` | 开启后按固定 4 分钟连续窗口将原声编码为 16kHz 单声道 32kbps MP3 并通过 OpenAI 兼容 `input_audio` 块送入校对模型（模型/密钥/推理参数直接沿用 `correction.*` / `llm.*`）；锁定时间轴与说话人 ID，仅写 `corrected_text`，请求失败时无损保留上游 ASR 逐字稿 |
+| `correction.audio_mode` | `HEARD_CORRECTION_AUDIO_MODE` | `--correction-audio-mode` | `string` | `"auto"` | 可选 `auto` \| `manual`；仅在 `correction.audio_grounded: true` 时生效：`auto` 对所有会话自动附带音频校准，`manual` 在自动流水线中保持纯文本校对，仅在 Web 管理台点击「重跑校对」时按需附带音频触发 |
 
 ### 2.9 `pipeline`（后台流水线调度）
 

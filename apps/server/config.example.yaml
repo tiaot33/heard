@@ -113,6 +113,10 @@ embedding:
 #   seed: ""
 #   # timeout: "5m"
 #   max_window_tokens: 32000
+#   # 可选多模态带音频稀疏校准（需校对模型支持 OpenAI 兼容 input_audio）；默认 false 保持纯文本校对
+#   audio_grounded: false
+#   # auto（自动对所有会话生效）| manual（仅在 Web 管理台点击「重跑校对」时按需附带音频触发，自动流水线保持纯文本校对）
+#   audio_mode: "auto"
 
 # pipeline:
 #   workers: 1

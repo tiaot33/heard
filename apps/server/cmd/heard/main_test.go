@@ -1362,3 +1362,128 @@ func TestBuildPipelineWorkerNearfieldFilterWiredForLocalInferAndBlockedForCloud(
 		t.Fatal("expected cloud openai_compat worker to NEVER send nearfield_filter")
 	}
 }
+
+func TestBuildPipelineWorkerWiresAudioGroundedCorrection(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	// Create a valid archived WAV file so ffmpeg MP3 extraction runs during rerun_correct.
+	archiveRel := "archive/audio-corr-wire.wav"
+	archiveAbs := filepath.Join(dataDir, filepath.FromSlash(archiveRel))
+	if err := os.MkdirAll(filepath.Dir(archiveAbs), 0o755); err != nil {
+		t.Fatalf("mkdir archive: %v", err)
+	}
+	cmd := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+		"-f", "lavfi", "-i", "sine=f=440:r=16000:d=2",
+		"-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+		archiveAbs,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("generate test wav: %v (%s)", err, string(out))
+	}
+
+	var sawInputAudio bool
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var wire map[string]any
+		_ = json.Unmarshal(raw, &wire)
+		isAudioCorrect := false
+		if msgs, ok := wire["messages"].([]any); ok && len(msgs) >= 2 {
+			if uMsg, ok := msgs[1].(map[string]any); ok {
+				if parts, ok := uMsg["content"].([]any); ok && len(parts) == 2 {
+					if p1, ok := parts[1].(map[string]any); ok && p1["type"] == "input_audio" {
+						sawInputAudio = true
+						isAudioCorrect = true
+					}
+				}
+			}
+		}
+		content := `{"summary":"多模态校对后摘要。"}`
+		if isAudioCorrect {
+			content = `{"edits":[{"seq":0,"from":"[Hard Speech]","to":"已经布好了"}]}`
+		}
+		respBytes, _ := json.Marshal(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": content}}},
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(respBytes)
+	}))
+	defer llmSrv.Close()
+
+	cfg, err := config.Load(nil, func(k string) string {
+		switch k {
+		case "HEARD_AUTH_TOKEN":
+			return "tok"
+		case "HEARD_DATA_DIR":
+			return dataDir
+		case "HEARD_ASR_PROVIDER":
+			return "disabled"
+		case "HEARD_VAD_MODE":
+			return "disabled"
+		case "HEARD_VOICEPRINT_MODE":
+			return "disabled"
+		case "HEARD_LLM_BASE_URL":
+			return llmSrv.URL + "/v1"
+		case "HEARD_LLM_API_KEY":
+			return "sk-mm"
+		case "HEARD_LLM_MODEL":
+			return "gemini-2.5-pro"
+		case "HEARD_CORRECTION_AUDIO_GROUNDED":
+			return "true"
+		case "HEARD_CORRECTION_AUDIO_MODE":
+			return "manual"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	w, err := buildPipelineWorker(cfg, store, nil, slog.New(slog.DiscardHandler))
+	if err != nil || w == nil {
+		t.Fatalf("buildPipelineWorker = (%v, %v)", w, err)
+	}
+
+	ts := "2026-12-26T10:00:00Z"
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+			VALUES ('s-mm', '多模态', 'meeting', 'offline_bean', ?, ?, 2000, 'done', ?, ?)
+		`, ts, ts, ts, ts); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, created_at)
+			VALUES ('a-mm', 's-mm', 'primary', 'offline_bean', 'mono_mixed', 'sha-mm', 1024, ?, '{}', ?, ?, 2000, ?)
+		`, archiveRel, ts, ts, ts); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+			VALUES ('s-mm', 'a-mm', 0, 'spk_0', 'mixed', 0, 2000, '[Hard Speech]', 1.0, ?)
+		`, ts)
+		return err
+	}); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	if _, err := store.EnqueueSessionStageRerun(ctx, "s-mm", "correct", time.Now().UTC()); err != nil {
+		t.Fatalf("EnqueueSessionStageRerun: %v", err)
+	}
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext rerun_correct = (%v, %v)", ok, err)
+	}
+	if !sawInputAudio {
+		t.Fatal("expected wired slice-only worker to send input_audio during manual rerun_correct")
+	}
+}

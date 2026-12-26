@@ -190,6 +190,8 @@ type correctionFileConfig struct {
 	Seed                *yamlOptionalInt   `yaml:"seed"`
 	Timeout             *Duration          `yaml:"timeout"`
 	MaxWindowTokens     *int               `yaml:"max_window_tokens"`
+	AudioGrounded       *bool              `yaml:"audio_grounded"`
+	AudioMode           *string            `yaml:"audio_mode"`
 }
 
 type pipelineFileConfig struct {
@@ -355,6 +357,8 @@ func (f *fileConfig) apply(cfg *Config) {
 		applyOptionalInt(&cfg.CorrectionSeed, c.Seed)
 		applyDurationPtr(&cfg.CorrectionTimeout, c.Timeout)
 		applyValue(&cfg.CorrectionMaxWindowTokens, c.MaxWindowTokens)
+		applyValue(&cfg.CorrectionAudioGrounded, c.AudioGrounded)
+		applyString(&cfg.CorrectionAudioMode, c.AudioMode)
 	}
 	if p := f.Pipeline; p != nil {
 		applyValue(&cfg.PipelineWorkers, p.Workers)

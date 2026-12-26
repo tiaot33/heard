@@ -783,3 +783,52 @@ correction:
 		})
 	}
 }
+
+func TestLoadCorrectionAudioGroundedYAMLAndPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := writeTestConfigFile(t, dir, "audio_correct.yaml", `
+server:
+  auth_token: "tok"
+llm:
+  base_url: "https://api.example.com/v1"
+  api_key: "sk-llm"
+  model: "gemini-2.5-pro"
+correction:
+  audio_grounded: true
+  audio_mode: "manual"
+`, 0o600)
+
+	cfg, err := LoadLookup([]string{"--config", cfgPath}, mapLookup(nil))
+	if err != nil {
+		t.Fatalf("LoadLookup YAML audio correction: %v", err)
+	}
+	if !cfg.CorrectionAudioGrounded {
+		t.Fatal("expected CorrectionAudioGrounded=true from YAML")
+	}
+	if cfg.CorrectionAudioMode != "manual" {
+		t.Fatalf("CorrectionAudioMode = %q, want manual", cfg.CorrectionAudioMode)
+	}
+
+	// Env overrides YAML.
+	cfgEnv, err := LoadLookup([]string{"--config", cfgPath}, mapLookup(map[string]string{
+		"HEARD_CORRECTION_AUDIO_MODE": "auto",
+	}))
+	if err != nil {
+		t.Fatalf("LoadLookup env override: %v", err)
+	}
+	if !cfgEnv.CorrectionAudioGrounded || cfgEnv.CorrectionAudioMode != "auto" {
+		t.Fatalf("unexpected env override result: grounded=%v mode=%q", cfgEnv.CorrectionAudioGrounded, cfgEnv.CorrectionAudioMode)
+	}
+
+	// Invalid YAML audio_mode fails validation.
+	badPath := writeTestConfigFile(t, dir, "bad_audio_mode.yaml", `
+server:
+  auth_token: "tok"
+correction:
+  audio_grounded: true
+  audio_mode: "bogus"
+`, 0o600)
+	if _, err := LoadLookup([]string{"--config", badPath}, mapLookup(nil)); err == nil {
+		t.Fatal("expected validation error for invalid YAML correction.audio_mode")
+	}
+}
