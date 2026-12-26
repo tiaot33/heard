@@ -766,7 +766,10 @@ func TestApplySparseCorrectionsHardSpeechAndSpeakerPrefixGuardrails(t *testing.T
 		{Seq: 3, From: "飞数妙计", To: "[我] 飞书妙记"},
 		{Seq: 3, From: "飞数妙计", To: "spk_0 飞书妙记"},
 		{Seq: 3, From: "飞数妙计", To: "\"[我]：飞书妙记\""},
+		{Seq: 3, From: "飞数妙计", To: "'[我]': 飞书妙记"},
 		{Seq: 3, From: "飞数妙计", To: "“[我] 飞书妙记”"},
+		{Seq: 3, From: "飞数妙计", To: "[我]飞书妙记"},
+		{Seq: 3, From: "飞数妙计", To: "[spk_0]飞书妙记"},
 		// Legitimate URL with colon -> ALLOW
 		{Seq: 3, From: "http://old.local", To: "https://new.local"},
 		// Adversarial named window speaker prefix injection (colon & quoted colon) -> REJECT
@@ -810,9 +813,9 @@ func TestApplySparseCorrectionsHardSpeechAndSpeakerPrefixGuardrails(t *testing.T
 	if applied[7] != "张三 昨天讨论得非常清楚。" {
 		t.Fatalf("normal prose with speaker name without colon should not be false-positively rejected, got %q", applied[7])
 	}
-	// Rejected: seq 2 (1) + seq 3 adversarial (8) + seq 4 adversarial (2) + seq 0 overlong (1) + seq 6 (1) = 13.
-	if rejected != 13 {
-		t.Fatalf("rejected = %d, want 13", rejected)
+	// Rejected: seq 2 (1) + seq 3 adversarial (11) + seq 4 adversarial (2) + seq 0 overlong (1) + seq 6 (1) = 16.
+	if rejected != 16 {
+		t.Fatalf("rejected = %d, want 16", rejected)
 	}
 	// [Hard Speech] MUST NOT pollute SessionGlossary!
 	for _, entry := range confirmed {

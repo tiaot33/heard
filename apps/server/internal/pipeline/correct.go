@@ -726,13 +726,15 @@ func stripLeadingQuoteWrappers(s string) string {
 	})
 }
 
+const trailingQuoteWrappers = "\"'”’」』)）"
+
 func detectLeadingSpeakerPrefix(s string, windowSpeakers map[string]struct{}) (string, bool) {
 	trimmed := stripLeadingQuoteWrappers(s)
 	if trimmed == "" {
 		return "", false
 	}
 	if prefix, ok := extractLeadingColonPrefix(trimmed); ok {
-		cleanPrefix := strings.TrimRight(prefix, `"”’」』)）`)
+		cleanPrefix := strings.TrimRight(prefix, trailingQuoteWrappers)
 		if _, known := windowSpeakers[cleanPrefix]; known {
 			return cleanPrefix, true
 		}
@@ -743,9 +745,20 @@ func detectLeadingSpeakerPrefix(s string, windowSpeakers map[string]struct{}) (s
 	// Also catch whitespace-separated synthetic speaker labels without a colon
 	// (e.g. "[我] 已经布好了", "spk_0 已经布好了", "\"[我] 已经布好了\"").
 	if idx := strings.IndexFunc(trimmed, unicode.IsSpace); idx > 0 {
-		tok := strings.TrimRight(trimmed[:idx], `"”’」』)）`)
+		tok := strings.TrimRight(trimmed[:idx], trailingQuoteWrappers)
 		if isStandardSpeakerLabel(tok) && strings.TrimSpace(trimmed[idx:]) != "" {
 			return tok, true
+		}
+	}
+	// Catch bracket-bounded canonical speaker labels immediately followed by text
+	// without colon or whitespace (e.g. "[我]已经布好了", "[spk_0]已经布好了").
+	if strings.HasPrefix(trimmed, "[") {
+		if closeIdx := strings.IndexByte(trimmed, ']'); closeIdx > 1 && closeIdx <= 24 {
+			bracketed := trimmed[:closeIdx+1]
+			inner := trimmed[1:closeIdx]
+			if strings.TrimSpace(trimmed[closeIdx+1:]) != "" && (isStandardSpeakerLabel(bracketed) || isStandardSpeakerLabel(inner)) {
+				return bracketed, true
+			}
 		}
 	}
 	return "", false
