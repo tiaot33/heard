@@ -623,7 +623,7 @@ struct LengthInputSpec {
 
 static ORT_ENV: OnceLock<Arc<Environment>> = OnceLock::new();
 
-fn get_or_init_ort_env(dylib_path: &Path) -> Result<Arc<Environment>, String> {
+pub(crate) fn get_or_init_ort_env(dylib_path: &Path) -> Result<Arc<Environment>, String> {
     if let Some(existing) = ORT_ENV.get() {
         return Ok(Arc::clone(existing));
     }

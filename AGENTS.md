@@ -2,7 +2,7 @@
 
 `heard` 是一套**个人全场景语音记忆系统**：用极简电脑双轨内录器采集会议声音，经由统一音频收件箱汇聚到轻量 Go 服务端完成云端转写、说话人归类、统计分析与 AI 纪要，最终通过 Streamable HTTP MCP + `SKILL.md` 开放给个人 AI 使用，并通过内置 Web 管理台承接人工审阅与日常操作。
 
-> **项目现状与交接必读**：本项目从 `/Users/dur/code/airpods-record` 的路线 B 方案独立拆出（不含硬件录音豆研发）。当前仓库已包含完整可运行的核心模块：跨平台双轨采集器 `apps/recorder`（macOS CoreAudio Process Tap + Windows WASAPI Process Loopback/自动降级 + 无损 WAV / BSD Ogg Opus 编码 + `config.json` 热更新）、原生桌面托盘与设置端 `apps/desktop`（`longbridge/nsh` 0.9.0，单进程内嵌 `heard_recorder`）、Go 服务端 `apps/server`（纯启停服务进程、统一收件箱、`inbox/plaud` 与 `inbox/anker` 时间提取、安克录音豆 `lark-cli` 与纯 Go Plaud V2 拉取适配器、个人热词表与 LLM 稀疏词级错字校对、SQLite 混合检索、Streamable HTTP MCP 与离线 Web 管理台）以及 `packages/skill`。尚未在真实外部硬件环境实测的项为 Windows 真机录制/桌面端验证与已绑定设备的 Plaud 账号实测；`apps/server` 内置跨场声纹自闭环与可选本地重算力节点 `apps/local-infer`（Rust + `transcribe.cpp` 本地 ASR + 场内说话人分离）均已实现，归档静态加密增强暂缓。开始修改代码前，请先阅读 [docs/architecture.md](docs/architecture.md)、[docs/background-handoff.md](docs/background-handoff.md)、[docs/desktop-gui-adr.md](docs/desktop-gui-adr.md) 与 [docs/local-infer-architecture.md](docs/local-infer-architecture.md)。
+> **项目现状与交接必读**：本项目从 `/Users/dur/code/airpods-record` 的路线 B 方案独立拆出（不含硬件录音豆研发）。当前仓库已包含完整可运行的核心模块：跨平台双轨采集器 `apps/recorder`（macOS CoreAudio Process Tap + Windows WASAPI Process Loopback/自动降级 + 无损 WAV / BSD Ogg Opus 编码 + `config.json` 热更新）、原生桌面托盘与设置端 `apps/desktop`（`longbridge/nsh` 0.9.0，单进程内嵌 `heard_recorder`）、Go 服务端 `apps/server`（纯启停服务进程、统一收件箱、`inbox/plaud` 与 `inbox/anker` 时间提取、安克录音豆 `lark-cli` 与纯 Go Plaud V2 拉取适配器、个人热词表与 LLM 稀疏词级错字校对、SQLite 混合检索、Streamable HTTP MCP 与离线 Web 管理台）以及 `packages/skill`。尚未在真实外部硬件环境实测的项为 Windows 真机录制/桌面端验证与已绑定设备的 Plaud 账号实测；`apps/server` 内置跨场声纹自闭环与可选本地重算力节点 `apps/local-infer`（Rust 薄守护进程 + 托管官方预编译 `CrispASR` `v0.8.61` 子进程）均已实现，归档静态加密增强暂缓。开始修改代码前，请先阅读 [docs/architecture.md](docs/architecture.md)、[docs/background-handoff.md](docs/background-handoff.md)、[docs/desktop-gui-adr.md](docs/desktop-gui-adr.md) 与 [docs/local-infer-architecture.md](docs/local-infer-architecture.md)。
 
 ---
 
@@ -34,7 +34,7 @@
   - 单文件 SQLite（优先纯 Go `modernc.org/sqlite` 避免跨平台 CGO 负担，确认启用 FTS5）
   - 可选依赖系统 `ffmpeg` 用于立体声拆单声道/轻量转码，以及轻量 ONNX Helper（短命子进程 / 同机 Sidecar，承载 Silero VAD 与跨场声纹向量提取，Go 主进程保持零 CGO）
   - Streamable HTTP MCP（`POST /mcp`）+ HTTP API + 极薄 Web 管理台
-- **可选本地重算力推理端 (`apps/local-infer`)**：**Rust** 单二进制 + **`handy-computer/transcribe.cpp` `v0.6.0`**（MIT，`ggml` + GGUF 固定三模型栈：`Silero VAD v6.2` + `Qwen3-ASR 1.7B Q8_0` + `Nemotron 3 Diarization BF16`），运行于自有 Mac / GPU 机器，专注**本地 ASR + 场内说话人分离（Diarization，吐 `spk_0 / spk_1`）**，对外暴露 OpenAI 兼容 `/v1/audio/transcriptions`（`diarized_json` / `verbose_json`）接口，不维护声纹底库与业务数据库
+- **可选本地重算力推理端 (`apps/local-infer`)**：**Rust** 薄守护进程 + 托管官方预编译 **`CrispStrobe/CrispASR` `v0.8.61`** 子进程（MIT、C++/`ggml`、零 Python、零 C-ABI FFI），默认推荐栈为 `VibeVoice-ASR` GGUF（MIT，默认 `Q4_K_M` ~4.59 GB / 可选 `Q8_0` ~9.01 GB，内置说话人分离）+ `Qwen3-ForcedAligner-0.6B`（Apache-2.0，~504 MB，仅对非占位洁净段调用 `--align-only` 产出词级时间戳并支持 `RC=10` 无损降级）+ `Silero VAD` ONNX（MIT）与无状态 `WeSpeaker` 256 维 ONNX 声纹提取；备选通用 16 kHz 栈通过托管 `crispasr --server` 运行并可配 `--diarize-method foxnose`（CC-BY-4.0 权重）或 `sortformer`（OpenMDW-1.1 权重），闲置触发 `idle_unload_sec` 直接 `kill` 子进程 100% 归还内存。对外暴露 OpenAI 兼容 `/v1/audio/transcriptions`（`diarized_json` / `verbose_json`，含段内 `words` 词级时间戳）、`/v1/audio/vad`、`/v1/audio/speaker-embeddings` 与 `/healthz`，不维护声纹底库与业务数据库
 - **开源许可证红线**：全栈坚持商用友好的 **MIT / Apache-2.0 / BSD**，严禁引入 GPL-3.0 强传染依赖（如 `librepods`、`MagicPodsCore`）或 LGPL 编码器。
 
 ---
@@ -70,7 +70,7 @@
 - `apps/recorder/`：Rust 电脑极简双轨内录器（无头 CLI / `daemon` 与可复用核心库 `heard_recorder`；内置 `docs/{usage,configuration,development,architecture}.md`）。
 - `apps/desktop/`：Rust 跨平台（macOS / Windows）原生菜单栏/托盘与配置界面（基于 `nsh` 0.9.0 内嵌 `heard_recorder`；内置 `docs/{usage,configuration,development,architecture}.md`）。
 - `apps/server/`：Go 纯服务进程（统一收件箱、云端转写/校对/纪要流水线、Pull 同步底座、SQLite 记忆与统计库、Streamable HTTP MCP 与极薄 Web 管理台；内置 `docs/{usage,configuration,development,architecture}.md`）。
-- `apps/local-infer/`：Rust + `transcribe.cpp` 可选本地重算力推理端（本地 ASR + 场内说话人分离，被动监听端口暴露 OpenAI 兼容 `diarized_json` 接口；内置 `docs/{usage,configuration,development,architecture}.md`）。
+- `apps/local-infer/`：Rust 薄守护进程 + 托管官方预编译 `CrispASR` 子进程可选本地重算力推理端（本地 ASR、场内说话人分离与词级时间戳对齐，被动监听端口暴露 OpenAI 兼容 `diarized_json` 接口；内置 `docs/{usage,configuration,development,architecture}.md`）。
 - `packages/skill/`：供外部 AI Agent 加载的 `SKILL.md`。
 
 ---

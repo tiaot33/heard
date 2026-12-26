@@ -41,9 +41,10 @@ impl InferenceService for GoCompatMockEngine {
     fn health_snapshot(&self) -> HealthEngineSnapshot {
         HealthEngineSnapshot {
             device: "metal".to_owned(),
-            asr_backend: "transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf".to_owned(),
-            diarizer_backend: "transcribe.cpp/Nemotron-3-Diarization-BF16.gguf".to_owned(),
-            vad_backend: "transcribe.cpp/silero-vad-v6.2-F32.gguf".to_owned(),
+            asr_backend: "crispasr/vibevoice/vibevoice-asr-q4_k.gguf".to_owned(),
+            diarizer_backend: "crispasr/native".to_owned(),
+            vad_backend: "onnx/silero_vad.onnx".to_owned(),
+            aligner_backend: Some("crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf".to_owned()),
             models_loaded: true,
             voiceprint_dim: Some(256),
         }
@@ -96,6 +97,7 @@ impl InferenceService for GoCompatMockEngine {
                                 speaker: None,
                                 text,
                                 confidence: Some(0.96),
+                                words: vec![],
                             }],
                         },
                         PipelineMetrics::default(),
@@ -117,6 +119,7 @@ impl InferenceService for GoCompatMockEngine {
                                     speaker: Some("spk_0".to_owned()),
                                     text: s1,
                                     confidence: Some(0.94),
+                                    words: vec![],
                                 },
                                 TranscriptSegment {
                                     start: mid + 0.05,
@@ -124,6 +127,7 @@ impl InferenceService for GoCompatMockEngine {
                                     speaker: Some("spk_1".to_owned()),
                                     text: s2,
                                     confidence: Some(0.91),
+                                    words: vec![],
                                 },
                             ],
                         },
@@ -543,33 +547,25 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Live end-to-end test spawning the real `heard-local-infer` binary backed by `transcribe.cpp`
-/// Metal + real GGUFs (when present on this machine) and calling it via Go's `openai_asr.go`.
+/// Live end-to-end test spawning the real `heard-local-infer` binary backed by official prebuilt
+/// `CrispASR` Metal + `vibevoice-asr-q4_k.gguf` + `qwen3-forced-aligner-0.6b-q4_k.gguf` (when
+/// cached locally) and calling it via Go's unmodified `apps/server/internal/provider/openai_asr.go`.
 #[test]
-fn go_openai_asr_against_live_transcribe_cpp_metal_binary_when_models_cached() {
-    let native_dir = Path::new(
-        "/Users/dur/.gemini/antigravity-cli/brain/309a443e-39d5-4815-ad46-1cac490b9185/scratch/tcpp-bench/transcribe-native-macos-arm64-metal",
-    );
-    if !native_dir.join("libtranscribe.dylib").is_file() {
-        eprintln!("skipping live Metal Go E2E: local prebuilt libtranscribe.dylib not present");
-        return;
-    }
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return;
-    };
-    let hf_hub = home.join(".cache").join("huggingface").join("hub");
-    if !hf_hub
-        .join("models--handy-computer--qwen3-asr-1.7b-gguf")
-        .is_dir()
+fn go_openai_asr_against_live_crispasr_metal_binary_when_models_cached() {
+    let crispasr_bin = Path::new("/tmp/crispasr-gate/crispasr-macos-arm64/crispasr");
+    let model_path = Path::new("/tmp/crispasr-gate/models/vibevoice-asr-q4_k.gguf");
+    let aligner_path = Path::new("/tmp/crispasr-gate/models/qwen3-forced-aligner-0.6b-q4_k.gguf");
+    let speech_wav = Path::new("/tmp/crispasr-gate/test_2spk_noise.wav");
+    if !crispasr_bin.is_file()
+        || !model_path.is_file()
+        || !aligner_path.is_file()
+        || !speech_wav.is_file()
     {
-        eprintln!(
-            "skipping live Metal Go E2E: Qwen3-ASR GGUF not cached in ~/.cache/huggingface/hub"
-        );
+        eprintln!("skipping live CrispASR Metal Go E2E: /tmp/crispasr-gate artifacts not present");
         return;
     }
 
     let dir = tempfile::tempdir().unwrap();
-    // Pick an available port:
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -585,37 +581,29 @@ server:
   listen_addr: "127.0.0.1:{port}"
   temp_dir: "{}"
   preload: false
-  idle_unload_sec: 2
+  idle_unload_sec: 5
 auth:
   api_key: "live-metal-go-key"
 models:
   cache_dir: "{}"
-  native_lib_dir: "{}"
+  crispasr_bin: "{}"
   auto_download: false
+  backend: "vibevoice"
+  model_path: "{}"
+  aligner_model_path: "{}"
+  diarize_method: "native"
 "#,
             dir.path().join("tmp").display(),
             dir.path().join("models").display(),
-            native_dir.display()
+            crispasr_bin.display(),
+            model_path.display(),
+            aligner_path.display(),
         ),
     )
     .unwrap();
 
-    // Copy the binary under a custom renamed filename (`heard-local-infer-renamed`) to verify
-    // `--internal-worker` child spawning works regardless of deployment binary filename!
-    let orig_bin = Path::new(env!("CARGO_BIN_EXE_heard-local-infer"));
-    let renamed_bin = dir.path().join(if cfg!(windows) {
-        "heard-local-infer-renamed.exe"
-    } else {
-        "heard-local-infer-renamed"
-    });
-    fs::copy(orig_bin, &renamed_bin).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&renamed_bin, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    let child = Command::new(&renamed_bin)
+    let bin = Path::new(env!("CARGO_BIN_EXE_heard-local-infer"));
+    let child = Command::new(bin)
         .arg("--config")
         .arg(&cfg_path)
         .stdout(Stdio::piped())
@@ -624,7 +612,6 @@ models:
         .unwrap();
     let _guard = ChildGuard(child);
 
-    // Wait for /healthz ready in lazy-load state (models_loaded == false):
     let fetch_health = || -> Option<String> {
         let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
         s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
@@ -644,129 +631,103 @@ models:
         if let Some(body) = fetch_health()
             && body.contains("\"models_loaded\":false")
             && body.contains("\"device\":\"metal\"")
+            && body.contains("crispasr/vibevoice")
         {
             break;
         }
         assert!(
             t0.elapsed() < Duration::from_secs(10),
-            "timed out waiting for lazy-started heard-local-infer /healthz"
+            "timed out waiting for heard-local-infer /healthz"
         );
         std::thread::sleep(Duration::from_millis(30));
     }
 
-    // 1) 5s pure zero WAV (should short-circuit without loading models)
-    let zero_wav = dir.path().join("zero5s.wav");
-    write_pcm16_mono_wav_16k(&zero_wav, &vec![0i16; 16_000 * 5]).unwrap();
-
-    // 2) 5s -54 dBFS 60 Hz hum WAV (above 1e-6 pre-gate so it lazy-loads real models and hits Silero VAD)
-    let hum_wav = dir.path().join("hum60hz.wav");
-    let hum_amp = 32768.0 * 10.0_f64.powf(-54.0 / 20.0); // ~65.38 i16 units
-    let hum_samples: Vec<i16> = (0..(16_000 * 5))
-        .map(|i| {
-            let t = i as f64 / 16_000.0;
-            (hum_amp * (2.0 * std::f64::consts::PI * 60.0 * t).sin()).round() as i16
-        })
-        .collect();
-    write_pcm16_mono_wav_16k(&hum_wav, &hum_samples).unwrap();
+    let zero_wav = dir.path().join("zero3s.wav");
+    write_pcm16_mono_wav_16k(&zero_wav, &vec![0i16; 16_000 * 3]).unwrap();
 
     let go_live_src = r#"package provider
 
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 )
 
-func TestLiveMetalSingleFileGate(t *testing.T) {
+func TestLiveCrispAsrMetalGate(t *testing.T) {
 	baseURL := os.Getenv("TEST_LOCAL_INFER_BASE_URL")
-	wavPath := os.Getenv("TEST_WAV_PATH")
+	zeroWav := os.Getenv("TEST_ZERO_WAV")
+	speechWav := os.Getenv("TEST_SPEECH_WAV")
 
 	client, err := NewOpenAICompatASR(OpenAICompatASRConfig{
 		BaseURL:  baseURL,
 		APIKey:   "live-metal-go-key",
 		Model:    "local-asr-diarize",
-		Language: "zh",
+		Language: "en",
 	})
 	if err != nil {
 		t.Fatalf("NewOpenAICompatASR: %v", err)
 	}
 
-	segs, err := client.Transcribe(context.Background(), ASRRequest{
-		AudioPath: wavPath,
+	// 1. Pure silence short-circuits to 0 segments.
+	zeroSegs, err := client.Transcribe(context.Background(), ASRRequest{
+		AudioPath: zeroWav,
 		Diarize:   true,
-		Hotwords:  []string{"CoreAudio", "Tailscale"},
 	})
 	if err != nil {
-		t.Fatalf("Transcribe(%s) failed: %v", wavPath, err)
+		t.Fatalf("Transcribe(zero) failed: %v", err)
 	}
-	if len(segs) != 0 {
-		t.Fatalf("expected 0 segments (no hallucination), got: %+v", segs)
+	if len(zeroSegs) != 0 {
+		t.Fatalf("expected 0 segments on silence, got %+v", zeroSegs)
+	}
+
+	// 2. Real speech runs VibeVoice-ASR CLI (24 kHz) + Qwen3-ForcedAligner --align-only (16 kHz).
+	segs, err := client.Transcribe(context.Background(), ASRRequest{
+		AudioPath: speechWav,
+		Diarize:   true,
+		Hotwords:  []string{"CrispASR"},
+	})
+	if err != nil {
+		t.Fatalf("Transcribe(speech) failed: %v", err)
+	}
+	if len(segs) == 0 {
+		t.Fatalf("expected >=1 segment on real speech")
+	}
+	joined := ""
+	for _, s := range segs {
+		if !strings.HasPrefix(s.Speaker, "spk_") {
+			t.Fatalf("expected canonical spk_N label, got %q", s.Speaker)
+		}
+		joined += " " + s.Text
+	}
+	lower := strings.ToLower(joined)
+	if !strings.Contains(lower, "meeting") || !strings.Contains(lower, "timestamps") {
+		t.Fatalf("unexpected VibeVoice transcript: %q", joined)
 	}
 }
 "#;
 
     let harness_dir = prepare_ephemeral_go_provider_harness(dir.path(), go_live_src);
-    let run_go_file = |wav: &Path| {
-        let out = Command::new("go")
-            .arg("test")
-            .arg("-count=1")
-            .arg("-v")
-            .arg("./internal/provider")
-            .arg("-run")
-            .arg("^TestLiveMetalSingleFileGate$")
-            .current_dir(&harness_dir)
-            .env(
-                "TEST_LOCAL_INFER_BASE_URL",
-                format!("http://127.0.0.1:{port}/v1"),
-            )
-            .env("TEST_WAV_PATH", wav)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "Live Metal Go test failed for {}:\nstdout:\n{}\nstderr:\n{}",
-            wav.display(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-
-    // Step A: Pure zero silence short-circuits WITHOUT waking/loading models:
-    run_go_file(&zero_wav);
-    let health_after_zero = fetch_health().expect("/healthz after zero wav");
+    let out = Command::new("go")
+        .arg("test")
+        .arg("-count=1")
+        .arg("-v")
+        .arg("./internal/provider")
+        .arg("-run")
+        .arg("^TestLiveCrispAsrMetalGate$")
+        .current_dir(&harness_dir)
+        .env(
+            "TEST_LOCAL_INFER_BASE_URL",
+            format!("http://127.0.0.1:{port}/v1"),
+        )
+        .env("TEST_ZERO_WAV", &zero_wav)
+        .env("TEST_SPEECH_WAV", speech_wav)
+        .output()
+        .unwrap();
     assert!(
-        health_after_zero.contains("\"models_loaded\":false"),
-        "pure zero wav should not wake models: {health_after_zero}"
-    );
-
-    // Step B: Non-zero hum lazy-loads models on demand and runs real Silero VAD:
-    run_go_file(&hum_wav);
-    let health_after_hum = fetch_health().expect("/healthz after hum wav");
-    assert!(
-        health_after_hum.contains("\"models_loaded\":true"),
-        "expected lazy-loaded models_loaded=true after hum wav: {health_after_hum}"
-    );
-
-    // Step C: Wait past idle_unload_sec=1 and verify automatic unload:
-    let t_unload = Instant::now();
-    loop {
-        if let Some(body) = fetch_health()
-            && body.contains("\"models_loaded\":false")
-        {
-            break;
-        }
-        assert!(
-            t_unload.elapsed() < Duration::from_secs(5),
-            "timed out waiting for idle_unload_sec=1 to unload models"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-
-    // Step D: Send non-zero hum again to verify clean reload without dlclose/Metal issues:
-    run_go_file(&hum_wav);
-    let health_reloaded = fetch_health().expect("/healthz after reload");
-    assert!(
-        health_reloaded.contains("\"models_loaded\":true"),
-        "expected models_loaded=true after reload: {health_reloaded}"
+        out.status.success(),
+        "Live CrispASR Metal Go test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
 }

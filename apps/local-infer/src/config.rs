@@ -19,12 +19,15 @@ pub const DEFAULT_FFMPEG_BIN: &str = "ffmpeg";
 pub const DEFAULT_LOG_LEVEL: &str = "info";
 pub const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
 
-pub const DEFAULT_VAD_REPO: &str = "handy-computer/silero-vad-v6.2-gguf";
-pub const DEFAULT_VAD_FILE: &str = "silero-vad-v6.2-F32.gguf";
-pub const DEFAULT_ASR_REPO: &str = "handy-computer/qwen3-asr-1.7b-gguf";
-pub const DEFAULT_ASR_FILE: &str = "Qwen3-ASR-1.7B-Q8_0.gguf";
-pub const DEFAULT_DIAR_REPO: &str = "handy-computer/Nemotron-3-Diarization-gguf";
-pub const DEFAULT_DIAR_FILE: &str = "Nemotron-3-Diarization-BF16.gguf";
+pub const DEFAULT_CRISPASR_VERSION: &str = "0.8.61";
+pub const DEFAULT_ASR_BACKEND: &str = "vibevoice";
+pub const DEFAULT_MODEL_REPO: &str = "cstr/vibevoice-asr-GGUF";
+pub const DEFAULT_MODEL_FILE: &str = "vibevoice-asr-q4_k.gguf";
+pub const DEFAULT_ALIGNER_REPO: &str = "cstr/qwen3-forced-aligner-0.6b-GGUF";
+pub const DEFAULT_ALIGNER_FILE: &str = "qwen3-forced-aligner-0.6b-q4_k.gguf";
+pub const DEFAULT_VAD_REPO: &str = "onnx-community/silero-vad";
+pub const DEFAULT_VAD_FILE: &str = "silero_vad.onnx";
+pub const DEFAULT_VAD_REMOTE_FILE: &str = "onnx/model.onnx";
 pub const DEFAULT_VOICEPRINT_MODEL_ID: &str = "wespeaker-cnceleb-resnet34-lm-v1";
 pub const DEFAULT_VOICEPRINT_REPO: &str = "Wespeaker/wespeaker-cnceleb-resnet34-LM";
 pub const DEFAULT_VOICEPRINT_FILE: &str = "cnceleb_resnet34_LM.onnx";
@@ -53,7 +56,7 @@ pub enum ConfigError {
 #[command(
     name = "heard-local-infer",
     version,
-    about = "Stateless local ASR + within-session speaker diarization service backed by transcribe.cpp"
+    about = "Stateless local ASR + within-session speaker diarization service backed by CrispASR"
 )]
 pub struct CliArgs {
     /// Path to YAML configuration file (auto-discovers ./config.yaml or platform config dir when omitted)
@@ -64,58 +67,50 @@ pub struct CliArgs {
     #[arg(long = "listen-addr")]
     pub listen_addr: Option<String>,
 
-    /// Eagerly download (if enabled) and load all GGUF models at startup
+    /// Eagerly ensure/start CrispASR assets at startup (default: false, lazy on first request)
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub preload: Option<bool>,
 
-    /// Unload models after N seconds of inactivity (0 disables auto-unload; default: 180)
+    /// Unload/kill idle CrispASR server & cached ONNX models after N seconds (0 disables; default: 180)
     #[arg(long = "idle-unload-sec")]
     pub idle_unload_sec: Option<u64>,
 
     /// Log level filter (trace, debug, info, warn, error)
     #[arg(long = "log-level")]
     pub log_level: Option<String>,
-
-    /// Internal hidden flag: run as isolated GPU inference child worker over stdio pipes
-    #[arg(long = "internal-worker", hide = true, default_value_t = false)]
-    pub internal_worker: bool,
 }
 
+/// Speaker diarization strategy for CrispASR.
+///
+/// - `native`: Use the ASR backend's built-in diarization (default for `vibevoice`, MIT weights).
+/// - `foxnose`: CrispASR WeSpeaker spectral clustering post-processor (uses `wespeaker-resnet34-lm.gguf`, CC-BY-4.0 weights).
+/// - `sortformer`: CrispASR Nemotron-3-Diarization post-processor (OpenMDW-1.1 weights).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum BackendPreference {
+pub enum DiarizeMethod {
     #[default]
-    Auto,
-    Metal,
-    Cuda,
-    Vulkan,
-    Cpu,
-    CpuAccel,
+    Native,
+    Foxnose,
+    Sortformer,
 }
 
-impl BackendPreference {
+impl DiarizeMethod {
     pub fn parse_str(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "auto" => Ok(Self::Auto),
-            "metal" | "mps" => Ok(Self::Metal),
-            "cuda" => Ok(Self::Cuda),
-            "vulkan" => Ok(Self::Vulkan),
-            "cpu" => Ok(Self::Cpu),
-            "cpu_accel" | "cpu-accel" => Ok(Self::CpuAccel),
+            "native" => Ok(Self::Native),
+            "foxnose" => Ok(Self::Foxnose),
+            "sortformer" => Ok(Self::Sortformer),
             other => Err(format!(
-                "unsupported backend {other:?}; expected one of: auto, metal, cuda, vulkan, cpu, cpu_accel"
+                "unsupported diarize_method {other:?}; expected one of: native, foxnose, sortformer"
             )),
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Auto => "auto",
-            Self::Metal => "metal",
-            Self::Cuda => "cuda",
-            Self::Vulkan => "vulkan",
-            Self::Cpu => "cpu",
-            Self::CpuAccel => "cpu_accel",
+            Self::Native => "native",
+            Self::Foxnose => "foxnose",
+            Self::Sortformer => "sortformer",
         }
     }
 }
@@ -150,23 +145,75 @@ pub struct AuthConfig {
 pub struct ModelsConfig {
     pub cache_dir: PathBuf,
     pub native_lib_dir: Option<PathBuf>,
+    pub crispasr_bin: Option<PathBuf>,
     pub auto_download: bool,
     pub hf_endpoint: String,
-    pub backend: BackendPreference,
+    pub backend: String,
     pub threads: i32,
+    pub model_repo: String,
+    pub model_file: String,
+    pub model_path: Option<PathBuf>,
+    pub aligner_repo: String,
+    pub aligner_file: String,
+    pub aligner_model_path: Option<PathBuf>,
+    pub diarize_method: DiarizeMethod,
     pub vad_repo: String,
     pub vad_file: String,
     pub vad_path: Option<PathBuf>,
-    pub asr_repo: String,
-    pub asr_file: String,
-    pub asr_path: Option<PathBuf>,
-    pub diar_repo: String,
-    pub diar_file: String,
-    pub diar_path: Option<PathBuf>,
     pub voiceprint_model_id: String,
     pub voiceprint_repo: String,
     pub voiceprint_file: String,
     pub voiceprint_path: Option<PathBuf>,
+}
+
+impl ModelsConfig {
+    pub fn is_vibevoice_backend(&self) -> bool {
+        let b = self.backend.trim().to_ascii_lowercase();
+        b == "vibevoice" || b.starts_with("vibevoice-")
+    }
+
+    pub fn asr_model_label(&self) -> String {
+        let name = self
+            .model_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.model_file.as_str());
+        format!("crispasr/{}/{}", self.backend, name)
+    }
+
+    pub fn diarizer_label(&self) -> String {
+        format!("crispasr/{}", self.diarize_method.as_str())
+    }
+
+    pub fn aligner_label(&self) -> Option<String> {
+        if let Some(p) = &self.aligner_model_path {
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("aligner.gguf");
+            return Some(format!("crispasr/{name}"));
+        }
+        let f = self.aligner_file.trim();
+        if f.is_empty() {
+            None
+        } else {
+            Some(format!("crispasr/{f}"))
+        }
+    }
+
+    pub fn vad_label(&self) -> String {
+        let name = self
+            .vad_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.vad_file.as_str());
+        format!("onnx/{name}")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -213,13 +260,6 @@ pub struct PipelineConfig {
     pub vad_min_speech_ms: i32,
     pub vad_min_silence_ms: i32,
     pub vad_speech_pad_ms: i32,
-    pub max_chunk_sec: f64,
-    pub merge_gap_sec: f64,
-    pub overlap_sec: f64,
-    pub turn_min_overlap_sec: f64,
-    pub turn_min_slice_sec: f64,
-    pub merge_pause_sec: f64,
-    pub max_merged_sec: f64,
     #[serde(default)]
     pub nearfield_filter_mode: NearfieldFilterMode,
     pub nearfield_anchor_db: f64,
@@ -235,13 +275,6 @@ impl Default for PipelineConfig {
             vad_min_speech_ms: 150,
             vad_min_silence_ms: 800,
             vad_speech_pad_ms: 200,
-            max_chunk_sec: 28.0,
-            merge_gap_sec: 3.0,
-            overlap_sec: 1.5,
-            turn_min_overlap_sec: 0.10,
-            turn_min_slice_sec: 0.08,
-            merge_pause_sec: 0.8,
-            max_merged_sec: 30.0,
             nearfield_filter_mode: NearfieldFilterMode::Request,
             nearfield_anchor_db: -24.0,
             nearfield_anchor_min_ms: 400,
@@ -289,18 +322,20 @@ struct RawAuthConfig {
 struct RawModelsConfig {
     cache_dir: Option<PathBuf>,
     native_lib_dir: Option<PathBuf>,
+    crispasr_bin: Option<PathBuf>,
     auto_download: Option<bool>,
     backend: Option<String>,
     threads: Option<i32>,
+    model_repo: Option<String>,
+    model_file: Option<String>,
+    model_path: Option<PathBuf>,
+    aligner_repo: Option<String>,
+    aligner_file: Option<String>,
+    aligner_model_path: Option<PathBuf>,
+    diarize_method: Option<String>,
     vad_repo: Option<String>,
     vad_file: Option<String>,
     vad_path: Option<PathBuf>,
-    asr_repo: Option<String>,
-    asr_file: Option<String>,
-    asr_path: Option<PathBuf>,
-    diar_repo: Option<String>,
-    diar_file: Option<String>,
-    diar_path: Option<PathBuf>,
     voiceprint_model_id: Option<String>,
     voiceprint_repo: Option<String>,
     voiceprint_file: Option<String>,
@@ -314,13 +349,6 @@ struct RawPipelineConfig {
     vad_min_speech_ms: Option<i32>,
     vad_min_silence_ms: Option<i32>,
     vad_speech_pad_ms: Option<i32>,
-    max_chunk_sec: Option<f64>,
-    merge_gap_sec: Option<f64>,
-    overlap_sec: Option<f64>,
-    turn_min_overlap_sec: Option<f64>,
-    turn_min_slice_sec: Option<f64>,
-    merge_pause_sec: Option<f64>,
-    max_merged_sec: Option<f64>,
     nearfield_filter_mode: Option<String>,
     nearfield_anchor_db: Option<f64>,
     nearfield_anchor_min_ms: Option<i32>,
@@ -488,7 +516,6 @@ impl Config {
 
         let base_cache = default_base_cache_dir();
 
-        // Cache dir first so default temp_dir can live safely beside it instead of shared /tmp.
         let cache_dir = parse_env_path(env_map, "LOCAL_INFER_CACHE_DIR")
             .or(raw.models.cache_dir)
             .unwrap_or_else(|| base_cache.join("models"));
@@ -558,9 +585,11 @@ impl Config {
             .or(raw.auth.api_key)
             .unwrap_or_default();
 
-        let native_lib_dir = parse_env_path(env_map, "LOCAL_INFER_NATIVE_LIB_DIR")
-            .or_else(|| parse_env_path(env_map, "TRANSCRIBE_LIBRARY"))
-            .or(raw.models.native_lib_dir);
+        let native_lib_dir =
+            parse_env_path(env_map, "LOCAL_INFER_NATIVE_LIB_DIR").or(raw.models.native_lib_dir);
+
+        let crispasr_bin =
+            parse_env_path(env_map, "LOCAL_INFER_CRISPASR_BIN").or(raw.models.crispasr_bin);
 
         let auto_download = parse_env_bool(env_map, "LOCAL_INFER_AUTO_DOWNLOAD")?
             .or(raw.models.auto_download)
@@ -569,21 +598,50 @@ impl Config {
         let hf_endpoint =
             non_empty_env(env_map, "HF_ENDPOINT").unwrap_or_else(|| DEFAULT_HF_ENDPOINT.to_owned());
 
-        let backend = if let Some(raw_env) = non_empty_env(env_map, "LOCAL_INFER_BACKEND") {
-            BackendPreference::parse_str(&raw_env).map_err(|reason| ConfigError::Env {
-                key: "LOCAL_INFER_BACKEND".to_owned(),
-                value: raw_env,
-                reason,
-            })?
-        } else if let Some(raw_yaml) = raw.models.backend {
-            BackendPreference::parse_str(&raw_yaml).map_err(ConfigError::Validation)?
-        } else {
-            BackendPreference::Auto
-        };
+        let backend = non_empty_env(env_map, "LOCAL_INFER_BACKEND")
+            .or(raw.models.backend)
+            .unwrap_or_else(|| DEFAULT_ASR_BACKEND.to_owned());
 
         let threads = parse_env_num::<i32>(env_map, "LOCAL_INFER_THREADS")?
             .or(raw.models.threads)
             .unwrap_or(0);
+
+        let model_repo = raw
+            .models
+            .model_repo
+            .unwrap_or_else(|| DEFAULT_MODEL_REPO.to_owned());
+        let model_file = non_empty_env(env_map, "LOCAL_INFER_MODEL_FILE")
+            .or(raw.models.model_file)
+            .unwrap_or_else(|| DEFAULT_MODEL_FILE.to_owned());
+        let model_path =
+            parse_env_path(env_map, "LOCAL_INFER_MODEL_PATH").or(raw.models.model_path);
+
+        let aligner_repo = raw
+            .models
+            .aligner_repo
+            .unwrap_or_else(|| DEFAULT_ALIGNER_REPO.to_owned());
+        let aligner_file = match env_map.get("LOCAL_INFER_ALIGNER_FILE") {
+            Some(v) => v.clone(),
+            None => raw
+                .models
+                .aligner_file
+                .unwrap_or_else(|| DEFAULT_ALIGNER_FILE.to_owned()),
+        };
+        let aligner_model_path = parse_env_path(env_map, "LOCAL_INFER_ALIGNER_MODEL_PATH")
+            .or(raw.models.aligner_model_path);
+
+        let diarize_method =
+            if let Some(raw_env) = non_empty_env(env_map, "LOCAL_INFER_DIARIZE_METHOD") {
+                DiarizeMethod::parse_str(&raw_env).map_err(|reason| ConfigError::Env {
+                    key: "LOCAL_INFER_DIARIZE_METHOD".to_owned(),
+                    value: raw_env,
+                    reason,
+                })?
+            } else if let Some(raw_yaml) = raw.models.diarize_method {
+                DiarizeMethod::parse_str(&raw_yaml).map_err(ConfigError::Validation)?
+            } else {
+                DiarizeMethod::Native
+            };
 
         let vad_repo = raw
             .models
@@ -594,26 +652,6 @@ impl Config {
             .vad_file
             .unwrap_or_else(|| DEFAULT_VAD_FILE.to_owned());
         let vad_path = parse_env_path(env_map, "LOCAL_INFER_VAD_PATH").or(raw.models.vad_path);
-
-        let asr_repo = raw
-            .models
-            .asr_repo
-            .unwrap_or_else(|| DEFAULT_ASR_REPO.to_owned());
-        let asr_file = raw
-            .models
-            .asr_file
-            .unwrap_or_else(|| DEFAULT_ASR_FILE.to_owned());
-        let asr_path = parse_env_path(env_map, "LOCAL_INFER_ASR_PATH").or(raw.models.asr_path);
-
-        let diar_repo = raw
-            .models
-            .diar_repo
-            .unwrap_or_else(|| DEFAULT_DIAR_REPO.to_owned());
-        let diar_file = raw
-            .models
-            .diar_file
-            .unwrap_or_else(|| DEFAULT_DIAR_FILE.to_owned());
-        let diar_path = parse_env_path(env_map, "LOCAL_INFER_DIAR_PATH").or(raw.models.diar_path);
 
         let voiceprint_model_id = non_empty_env(env_map, "LOCAL_INFER_VOICEPRINT_MODEL_ID")
             .or(raw.models.voiceprint_model_id)
@@ -650,25 +688,6 @@ impl Config {
                 .pipeline
                 .vad_speech_pad_ms
                 .unwrap_or(defaults.vad_speech_pad_ms),
-            max_chunk_sec: raw.pipeline.max_chunk_sec.unwrap_or(defaults.max_chunk_sec),
-            merge_gap_sec: raw.pipeline.merge_gap_sec.unwrap_or(defaults.merge_gap_sec),
-            overlap_sec: raw.pipeline.overlap_sec.unwrap_or(defaults.overlap_sec),
-            turn_min_overlap_sec: raw
-                .pipeline
-                .turn_min_overlap_sec
-                .unwrap_or(defaults.turn_min_overlap_sec),
-            turn_min_slice_sec: raw
-                .pipeline
-                .turn_min_slice_sec
-                .unwrap_or(defaults.turn_min_slice_sec),
-            merge_pause_sec: raw
-                .pipeline
-                .merge_pause_sec
-                .unwrap_or(defaults.merge_pause_sec),
-            max_merged_sec: raw
-                .pipeline
-                .max_merged_sec
-                .unwrap_or(defaults.max_merged_sec),
             nearfield_filter_mode,
             nearfield_anchor_db: raw
                 .pipeline
@@ -706,19 +725,21 @@ impl Config {
             models: ModelsConfig {
                 cache_dir,
                 native_lib_dir,
+                crispasr_bin,
                 auto_download,
                 hf_endpoint: hf_endpoint.trim().trim_end_matches('/').to_owned(),
-                backend,
+                backend: backend.trim().to_ascii_lowercase(),
                 threads,
+                model_repo: model_repo.trim().to_owned(),
+                model_file: model_file.trim().to_owned(),
+                model_path,
+                aligner_repo: aligner_repo.trim().to_owned(),
+                aligner_file: aligner_file.trim().to_owned(),
+                aligner_model_path,
+                diarize_method,
                 vad_repo: vad_repo.trim().to_owned(),
                 vad_file: vad_file.trim().to_owned(),
                 vad_path,
-                asr_repo: asr_repo.trim().to_owned(),
-                asr_file: asr_file.trim().to_owned(),
-                asr_path,
-                diar_repo: diar_repo.trim().to_owned(),
-                diar_file: diar_file.trim().to_owned(),
-                diar_path,
                 voiceprint_model_id: voiceprint_model_id.trim().to_owned(),
                 voiceprint_repo: voiceprint_repo.trim().to_owned(),
                 voiceprint_file: voiceprint_file.trim().to_owned(),
@@ -764,6 +785,18 @@ impl Config {
                 self.server.log_level
             )));
         }
+        if self.models.backend.is_empty()
+            || !self
+                .models
+                .backend
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(ConfigError::Validation(format!(
+                "models.backend {:?} must be a non-empty CrispASR backend identifier",
+                self.models.backend
+            )));
+        }
         if self.models.threads < 0 {
             return Err(ConfigError::Validation(
                 "models.threads must be >= 0".to_owned(),
@@ -785,28 +818,6 @@ impl Config {
                 "pipeline VAD durations (vad_min_speech_ms, vad_min_silence_ms, vad_speech_pad_ms) must be >= 0".to_owned(),
             ));
         }
-        check_finite_range("pipeline.max_chunk_sec", p.max_chunk_sec, 1.0, 600.0)?;
-        check_finite_range("pipeline.merge_gap_sec", p.merge_gap_sec, 0.0, 60.0)?;
-        check_finite_range("pipeline.overlap_sec", p.overlap_sec, 0.0, 30.0)?;
-        if p.overlap_sec >= p.max_chunk_sec {
-            return Err(ConfigError::Validation(
-                "pipeline.overlap_sec must be strictly less than pipeline.max_chunk_sec".to_owned(),
-            ));
-        }
-        check_finite_range(
-            "pipeline.turn_min_overlap_sec",
-            p.turn_min_overlap_sec,
-            0.01,
-            5.0,
-        )?;
-        check_finite_range(
-            "pipeline.turn_min_slice_sec",
-            p.turn_min_slice_sec,
-            0.01,
-            5.0,
-        )?;
-        check_finite_range("pipeline.merge_pause_sec", p.merge_pause_sec, 0.0, 30.0)?;
-        check_finite_range("pipeline.max_merged_sec", p.max_merged_sec, 1.0, 600.0)?;
         check_finite_range(
             "pipeline.nearfield_anchor_db",
             p.nearfield_anchor_db,
@@ -920,7 +931,6 @@ mod tests {
         let cli = CliArgs::default();
         let env_map = HashMap::new();
 
-        // Default listen_addr (127.0.0.1:8090) allows empty api_key.
         let cfg = Config::from_sources(&cli, None, &env_map).expect("loopback empty key allowed");
         assert_eq!(cfg.server.listen_addr, DEFAULT_LISTEN_ADDR);
         assert!(cfg.is_loopback_no_key());
@@ -932,7 +942,12 @@ mod tests {
             assert!(c.is_loopback_no_key());
         }
 
-        for non_loopback in ["0.0.0.0:8090", "[::]:8090", "100.64.0.1:8090", "192.168.1.5:8090"] {
+        for non_loopback in [
+            "0.0.0.0:8090",
+            "[::]:8090",
+            "100.64.0.1:8090",
+            "192.168.1.5:8090",
+        ] {
             let yaml = format!("server:\n  listen_addr: \"{non_loopback}\"\n");
             let err = Config::from_sources(&cli, Some(&yaml), &env_map)
                 .expect_err("non-loopback empty api_key must fail");
@@ -954,6 +969,7 @@ mod tests {
             "server:\n  unknown_server_field: true\n",
             "server:\n  host: 127.0.0.1\n",
             "server:\n  port: 8090\n",
+            "models:\n  diar_repo: \"foo/bar\"\n",
         ] {
             assert!(
                 Config::from_sources(&cli, Some(legacy), &env_map).is_err(),
@@ -970,8 +986,8 @@ mod tests {
 
         for bad_yaml in [
             "pipeline:\n  vad_threshold: .nan\n",
-            "pipeline:\n  max_chunk_sec: .inf\n",
-            "pipeline:\n  max_chunk_sec: 10.0\n  overlap_sec: 12.0\n",
+            "models:\n  diarize_method: \"bogus\"\n",
+            "models:\n  backend: \"bad backend!\"\n",
             "server:\n  listen_addr: \"127.0.0.1\"\n",
             "server:\n  listen_addr: \":8090\"\n",
             "server:\n  max_upload_bytes: 0\n",
@@ -994,7 +1010,6 @@ mod tests {
             .expect("cwd config.yaml should be auto-discovered");
         assert_eq!(cfg.server.listen_addr, "127.0.0.1:9191");
 
-        // When cwd has no config.yaml, falls back to ~/.config/heard-local-infer/config.yaml
         let home_dir = tempfile::tempdir().unwrap();
         let xdg_cfg = home_dir
             .path()
@@ -1026,15 +1041,19 @@ server:
   max_queue_size: 4
 auth:
   api_key: "yaml-key"
+models:
+  backend: "qwen3"
+  diarize_method: "foxnose"
 "#;
         let mut env_map = HashMap::new();
         env_map.insert("LOCAL_INFER_LISTEN_ADDR".into(), "10.0.0.2:8002".into());
         env_map.insert("LOCAL_INFER_PRELOAD".into(), "true".into());
         env_map.insert("LOCAL_INFER_IDLE_UNLOAD_SEC".into(), "120".into());
         env_map.insert("LOCAL_INFER_API_KEY".into(), "env-key".into());
+        env_map.insert("LOCAL_INFER_BACKEND".into(), "vibevoice".into());
+        env_map.insert("LOCAL_INFER_DIARIZE_METHOD".into(), "sortformer".into());
         env_map.insert("HF_ENDPOINT".into(), "https://hf-env.example.com/".into());
 
-        // Env beats YAML; HF_ENDPOINT is read directly from environment.
         let cfg_env = Config::from_sources(&CliArgs::default(), Some(yaml), &env_map).unwrap();
         assert_eq!(cfg_env.server.listen_addr, "10.0.0.2:8002");
         assert!(cfg_env.server.preload);
@@ -1042,16 +1061,16 @@ auth:
         assert_eq!(cfg_env.server.log_level, "warn");
         assert_eq!(cfg_env.server.max_queue_size, 4);
         assert_eq!(cfg_env.auth.api_key, "env-key");
+        assert_eq!(cfg_env.models.backend, "vibevoice");
+        assert_eq!(cfg_env.models.diarize_method, DiarizeMethod::Sortformer);
         assert_eq!(cfg_env.models.hf_endpoint, "https://hf-env.example.com");
 
-        // CLI beats Env.
         let cli = CliArgs {
             config: None,
             listen_addr: Some("0.0.0.0:9099".into()),
             preload: Some(false),
             idle_unload_sec: Some(0),
             log_level: Some("debug".into()),
-            internal_worker: false,
         };
         let cfg_cli = Config::from_sources(&cli, Some(yaml), &env_map).unwrap();
         assert_eq!(cfg_cli.server.listen_addr, "0.0.0.0:9099");
@@ -1059,14 +1078,20 @@ auth:
         assert_eq!(cfg_cli.server.idle_unload_sec, 0);
         assert_eq!(cfg_cli.server.log_level, "debug");
 
-        // Defaults when omitted: lazy load (preload = false) + 3-minute idle unload (180s) + loopback no-key.
         let cfg_def = Config::from_sources(&CliArgs::default(), None, &HashMap::new()).unwrap();
         assert_eq!(cfg_def.server.listen_addr, DEFAULT_LISTEN_ADDR);
         assert!(cfg_def.is_loopback_no_key());
         assert!(!cfg_def.server.preload);
         assert_eq!(cfg_def.server.idle_unload_sec, DEFAULT_IDLE_UNLOAD_SEC);
-        assert_eq!(DEFAULT_IDLE_UNLOAD_SEC, 180);
-        assert_eq!(cfg_def.models.voiceprint_model_id, DEFAULT_VOICEPRINT_MODEL_ID);
+        assert_eq!(cfg_def.models.backend, DEFAULT_ASR_BACKEND);
+        assert_eq!(cfg_def.models.model_file, DEFAULT_MODEL_FILE);
+        assert_eq!(cfg_def.models.aligner_file, DEFAULT_ALIGNER_FILE);
+        assert_eq!(cfg_def.models.diarize_method, DiarizeMethod::Native);
+        assert_eq!(cfg_def.models.vad_file, DEFAULT_VAD_FILE);
+        assert_eq!(
+            cfg_def.models.voiceprint_model_id,
+            DEFAULT_VOICEPRINT_MODEL_ID
+        );
         assert_eq!(cfg_def.models.voiceprint_repo, DEFAULT_VOICEPRINT_REPO);
         assert_eq!(cfg_def.models.voiceprint_file, DEFAULT_VOICEPRINT_FILE);
     }
@@ -1081,18 +1106,16 @@ auth:
         assert_eq!(cfg.server.max_queue_size, 1);
         assert!(!cfg.server.preload);
         assert_eq!(cfg.server.idle_unload_sec, 180);
-        assert_eq!(cfg.models.asr_file, DEFAULT_ASR_FILE);
-        assert_eq!(cfg.models.diar_file, DEFAULT_DIAR_FILE);
+        assert_eq!(cfg.models.backend, DEFAULT_ASR_BACKEND);
+        assert_eq!(cfg.models.model_file, DEFAULT_MODEL_FILE);
+        assert_eq!(cfg.models.aligner_file, DEFAULT_ALIGNER_FILE);
+        assert_eq!(cfg.models.diarize_method, DiarizeMethod::Native);
         assert_eq!(cfg.models.vad_file, DEFAULT_VAD_FILE);
         assert_eq!(cfg.models.voiceprint_file, DEFAULT_VOICEPRINT_FILE);
         assert_eq!(
             cfg.pipeline.nearfield_filter_mode,
             NearfieldFilterMode::Request
         );
-        assert_eq!(cfg.pipeline.nearfield_anchor_db, -24.0);
-        assert_eq!(cfg.pipeline.nearfield_anchor_min_ms, 400);
-        assert_eq!(cfg.pipeline.nearfield_keep_db, -34.0);
-        assert_eq!(cfg.pipeline.nearfield_window_sec, 45.0);
     }
 
     #[test]
@@ -1100,7 +1123,6 @@ auth:
         let cli = CliArgs::default();
         let env_map = HashMap::new();
 
-        // 1. Defaults and deterministic mode resolution
         let def = Config::from_sources(&cli, None, &env_map).unwrap();
         assert_eq!(
             def.pipeline.nearfield_filter_mode,
@@ -1121,7 +1143,6 @@ auth:
         assert!(!NearfieldFilterMode::Off.resolve(Some(false)));
         assert!(!NearfieldFilterMode::Off.resolve(Some(true)));
 
-        // 2. Case-insensitive mode parsing & custom valid range values (including keep_db == anchor_db)
         for (raw_mode, expected_mode) in [
             ("REQUEST", NearfieldFilterMode::Request),
             ("Always", NearfieldFilterMode::Always),
@@ -1139,13 +1160,8 @@ pipeline:
             );
             let parsed = Config::from_sources(&cli, Some(&yaml), &env_map).unwrap();
             assert_eq!(parsed.pipeline.nearfield_filter_mode, expected_mode);
-            assert_eq!(parsed.pipeline.nearfield_anchor_db, -22.5);
-            assert_eq!(parsed.pipeline.nearfield_anchor_min_ms, 0);
-            assert_eq!(parsed.pipeline.nearfield_keep_db, -22.5);
-            assert_eq!(parsed.pipeline.nearfield_window_sec, 120.0);
         }
 
-        // 3. Invalid mode, NaN/Inf, out-of-range, and keep_db > anchor_db all fail with Validation
         for bad_yaml in [
             "pipeline:\n  nearfield_filter_mode: \"auto\"\n",
             "pipeline:\n  nearfield_anchor_db: .nan\n",

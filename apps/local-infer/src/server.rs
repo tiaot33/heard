@@ -718,7 +718,7 @@ pub struct HealthRuntimeSnapshot {
 impl HealthRuntimeSnapshot {
     pub fn from_config(cfg: &Config) -> Self {
         Self {
-            backend: cfg.models.backend.as_str().to_owned(),
+            backend: cfg.models.backend.clone(),
             threads: cfg.models.threads,
             preload: cfg.server.preload,
             idle_unload_sec: cfg.server.idle_unload_sec,
@@ -735,13 +735,6 @@ pub struct HealthPipelineSnapshot {
     pub vad_min_speech_ms: i32,
     pub vad_min_silence_ms: i32,
     pub vad_speech_pad_ms: i32,
-    pub max_chunk_sec: f64,
-    pub merge_gap_sec: f64,
-    pub overlap_sec: f64,
-    pub turn_min_overlap_sec: f64,
-    pub turn_min_slice_sec: f64,
-    pub merge_pause_sec: f64,
-    pub max_merged_sec: f64,
 }
 
 impl HealthPipelineSnapshot {
@@ -751,13 +744,6 @@ impl HealthPipelineSnapshot {
             vad_min_speech_ms: p.vad_min_speech_ms,
             vad_min_silence_ms: p.vad_min_silence_ms,
             vad_speech_pad_ms: p.vad_speech_pad_ms,
-            max_chunk_sec: p.max_chunk_sec,
-            merge_gap_sec: p.merge_gap_sec,
-            overlap_sec: p.overlap_sec,
-            turn_min_overlap_sec: p.turn_min_overlap_sec,
-            turn_min_slice_sec: p.turn_min_slice_sec,
-            merge_pause_sec: p.merge_pause_sec,
-            max_merged_sec: p.max_merged_sec,
         }
     }
 }
@@ -770,6 +756,8 @@ pub struct HealthResponse {
     pub asr_backend: String,
     pub diarizer_backend: String,
     pub vad_backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aligner_backend: Option<String>,
     pub models_loaded: bool,
     pub active_jobs: usize,
     pub queued_jobs: usize,
@@ -796,6 +784,7 @@ async fn handle_healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse
         asr_backend: snap.asr_backend,
         diarizer_backend: snap.diarizer_backend,
         vad_backend: snap.vad_backend,
+        aligner_backend: snap.aligner_backend,
         models_loaded: snap.models_loaded,
         active_jobs,
         queued_jobs,
@@ -1336,8 +1325,8 @@ async fn handle_transcriptions(
                 asr_ms = format!("{:.1}", metrics.asr_ms),
                 diar_ms = format!("{:.1}", metrics.diar_ms),
                 align_ms = format!("{:.1}", metrics.align_ms),
-                chunks = metrics.vad_chunks,
-                retranscribed = metrics.retranscribed_slices,
+                aligned_segments = metrics.aligned_segments,
+                fallback_segments = metrics.fallback_segments,
                 segments = transcript.segments.len(),
                 "completed transcription"
             );
@@ -1414,7 +1403,8 @@ async fn handle_vad(
     let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancel_flag));
 
     let chunk_pcm_path = req_temp_dir.path().join("vad_chunk.f32");
-    let raw_spans_ms: Arc<Mutex<Vec<(i64, i64, f64, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+    type NearfieldSpanEntry = (i64, i64, f64, i64);
+    let raw_spans_ms: Arc<Mutex<Vec<NearfieldSpanEntry>>> = Arc::new(Mutex::new(Vec::new()));
     let threshold = parsed.threshold;
     let nearfield_filter = state
         .pipeline_cfg
@@ -2563,9 +2553,10 @@ mod tests {
         fn health_snapshot(&self) -> crate::engine::HealthEngineSnapshot {
             crate::engine::HealthEngineSnapshot {
                 device: "metal".to_owned(),
-                asr_backend: "transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf".to_owned(),
-                diarizer_backend: "transcribe.cpp/Nemotron-3-Diarization-BF16.gguf".to_owned(),
-                vad_backend: "transcribe.cpp/silero-vad-v6.2-F32.gguf".to_owned(),
+                asr_backend: "crispasr/vibevoice/vibevoice-asr-q4_k.gguf".to_owned(),
+                diarizer_backend: "crispasr/native".to_owned(),
+                vad_backend: "onnx/silero_vad.onnx".to_owned(),
+                aligner_backend: Some("crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf".to_owned()),
                 models_loaded: false,
                 voiceprint_dim: Some(256),
             }
@@ -2606,12 +2597,14 @@ auth:
 models:
   cache_dir: "/Users/secret_user/.cache/private_models"
   native_lib_dir: "/Users/secret_user/opt/private_libs"
+  crispasr_bin: "/Users/secret_user/bin/crispasr"
   auto_download: false
-  backend: "metal"
+  backend: "vibevoice"
   threads: 4
-  vad_path: "/Users/secret_user/models/silero-vad-v6.2-F32.gguf"
-  asr_path: "/Users/secret_user/models/Qwen3-ASR-1.7B-Q8_0.gguf"
-  diar_path: "/Users/secret_user/models/Nemotron-3-Diarization-BF16.gguf"
+  vad_path: "/Users/secret_user/models/silero_vad.onnx"
+  model_path: "/Users/secret_user/models/vibevoice-asr-q4_k.gguf"
+  aligner_model_path: "/Users/secret_user/models/qwen3-forced-aligner-0.6b-q4_k.gguf"
+  diarize_method: "native"
   voiceprint_model_id: ""
   voiceprint_path: "/Users/secret_user/models/cnceleb_resnet34_LM.onnx"
 pipeline:
@@ -2619,13 +2612,6 @@ pipeline:
   vad_min_speech_ms: 180
   vad_min_silence_ms: 750
   vad_speech_pad_ms: 220
-  max_chunk_sec: 24.0
-  merge_gap_sec: 2.5
-  overlap_sec: 1.25
-  turn_min_overlap_sec: 0.12
-  turn_min_slice_sec: 0.09
-  merge_pause_sec: 0.7
-  max_merged_sec: 25.0
 "#,
             temp_base.display(),
             secret_api_key
@@ -2682,7 +2668,7 @@ pipeline:
         assert_eq!(
             parsed.runtime,
             Some(HealthRuntimeSnapshot {
-                backend: "metal".to_owned(),
+                backend: "vibevoice".to_owned(),
                 threads: 4,
                 preload: false,
                 idle_unload_sec: 240,
@@ -2698,13 +2684,6 @@ pipeline:
                 vad_min_speech_ms: 180,
                 vad_min_silence_ms: 750,
                 vad_speech_pad_ms: 220,
-                max_chunk_sec: 24.0,
-                merge_gap_sec: 2.5,
-                overlap_sec: 1.25,
-                turn_min_overlap_sec: 0.12,
-                turn_min_slice_sec: 0.09,
-                merge_pause_sec: 0.7,
-                max_merged_sec: 25.0,
             })
         );
 
