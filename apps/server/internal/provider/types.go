@@ -33,12 +33,21 @@ type ASRRequest struct {
 	Hotwords        []string
 }
 
-type ASRSegment struct {
+type ASRWord struct {
+	Text       string  `json:"text"`
 	StartMs    int64   `json:"start_ms"`
 	EndMs      int64   `json:"end_ms"`
 	Speaker    string  `json:"speaker,omitempty"`
-	Text       string  `json:"text"`
 	Confidence float64 `json:"confidence,omitzero"`
+}
+
+type ASRSegment struct {
+	StartMs    int64     `json:"start_ms"`
+	EndMs      int64     `json:"end_ms"`
+	Speaker    string    `json:"speaker,omitempty"`
+	Text       string    `json:"text"`
+	Confidence float64   `json:"confidence,omitzero"`
+	Words      []ASRWord `json:"words,omitempty"`
 }
 
 type ASRProvider interface {

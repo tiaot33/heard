@@ -182,13 +182,19 @@ func TestWorkerDualTrackSerialGatingAndTrackCheckpoint(t *testing.T) {
 
 			if !req.Diarize {
 				leftCalls.Add(1)
-				return []provider.ASRSegment{{StartMs: 200, EndMs: 900, Text: "这是左轨我的发言"}}, nil
+				return []provider.ASRSegment{{
+					StartMs: 200, EndMs: 900, Text: "这是左轨我的发言",
+					Words: []provider.ASRWord{{Text: "左轨", StartMs: 250, EndMs: 850}},
+				}}, nil
 			}
 			rc := rightCalls.Add(1)
 			if rc == 1 {
 				return nil, &provider.APIError{Provider: "local_infer", StatusCode: http.StatusServiceUnavailable, Body: "node went offline", RetryAfter: 5 * time.Second}
 			}
-			return []provider.ASRSegment{{StartMs: 500, EndMs: 1100, Speaker: "spk_0", Text: "这是右轨远端发言"}}, nil
+			return []provider.ASRSegment{{
+				StartMs: 500, EndMs: 1100, Speaker: "spk_0", Text: "这是右轨远端发言",
+				Words: []provider.ASRWord{{Text: "右轨", StartMs: 550, EndMs: 1050, Speaker: "spk_0"}},
+			}}, nil
 		}},
 	})
 	if err != nil {
@@ -240,6 +246,18 @@ func TestWorkerDualTrackSerialGatingAndTrackCheckpoint(t *testing.T) {
 	}
 	if segs[0].Channel != "left" || segs[0].Text != "这是左轨我的发言" || segs[1].Channel != "right" || segs[1].Text != "这是右轨远端发言" {
 		t.Fatalf("unexpected merged segments: %+v", segs)
+	}
+
+	withWords, err := store.ListTranscriptSegmentsWithWords(ctx, ing.SessionID)
+	if err != nil || len(withWords) != 2 {
+		t.Fatalf("ListTranscriptSegmentsWithWords = (%d, %v), want 2", len(withWords), err)
+	}
+	var leftWords, rightWords []provider.ASRWord
+	if err := json.Unmarshal([]byte(withWords[0].WordsJSON), &leftWords); err != nil || len(leftWords) != 1 || leftWords[0].Text != "左轨" || leftWords[0].StartMs != 250 {
+		t.Fatalf("checkpointed left track words_json lost/corrupted: %q (err=%v)", withWords[0].WordsJSON, err)
+	}
+	if err := json.Unmarshal([]byte(withWords[1].WordsJSON), &rightWords); err != nil || len(rightWords) != 1 || rightWords[0].Text != "右轨" || rightWords[0].StartMs != 550 {
+		t.Fatalf("right track words_json unexpected: %q (err=%v)", withWords[1].WordsJSON, err)
 	}
 }
 
@@ -311,6 +329,12 @@ func TestWorkerDualTrackLongSilenceWindowingShiftsTimestamps(t *testing.T) {
 				EndMs:   600,
 				Speaker: "spk_0",
 				Text:    fmt.Sprintf("window-%d", idx),
+				Words: []provider.ASRWord{{
+					Text:    fmt.Sprintf("w%d", idx),
+					StartMs: 120,
+					EndMs:   580,
+					Speaker: "spk_0",
+				}},
 			}}, nil
 		}},
 	})
@@ -353,6 +377,34 @@ func TestWorkerDualTrackLongSilenceWindowingShiftsTimestamps(t *testing.T) {
 	}
 	if len(rightSpeakers) != 2 {
 		t.Fatalf("expected 2 distinct right-track speaker labels across 2 windows (no spk_0 collision), got %v (%+v)", rightSpeakers, segs)
+	}
+
+	withWords, err := store.ListTranscriptSegmentsWithWords(ctx, ing.SessionID)
+	if err != nil || len(withWords) != 4 {
+		t.Fatalf("ListTranscriptSegmentsWithWords = (%d, %v), want 4", len(withWords), err)
+	}
+	var hasEarlyWord, hasLateWord, hasWindowNamespacedWordSpeaker bool
+	for _, s := range withWords {
+		var words []provider.ASRWord
+		if err := json.Unmarshal([]byte(s.WordsJSON), &words); err != nil || len(words) != 1 {
+			t.Fatalf("windowed segment %+v missing words_json (err=%v)", s, err)
+		}
+		if words[0].StartMs != s.StartMs+20 || words[0].EndMs != s.EndMs-20 {
+			t.Fatalf("windowed word bounds [%d, %d] out of sync with segment [%d, %d]", words[0].StartMs, words[0].EndMs, s.StartMs, s.EndMs)
+		}
+		if words[0].StartMs < 1000 {
+			hasEarlyWord = true
+		}
+		if words[0].StartMs >= 4120 {
+			hasLateWord = true
+		}
+		if s.Channel == ChannelRight && words[0].Speaker == "w1_spk_0" {
+			hasWindowNamespacedWordSpeaker = true
+		}
+	}
+	if !hasEarlyWord || !hasLateWord || !hasWindowNamespacedWordSpeaker {
+		t.Fatalf("expected shifted early/late words and namespaced window speaker, got early=%v late=%v namespaced=%v",
+			hasEarlyWord, hasLateWord, hasWindowNamespacedWordSpeaker)
 	}
 }
 

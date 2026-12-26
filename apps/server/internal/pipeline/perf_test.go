@@ -301,14 +301,16 @@ func TestPerf30MinDualTrackPipeline(t *testing.T) {
 	sorted := slices.Clone(durations)
 	slices.Sort(sorted)
 	median := sorted[len(sorted)/2]
-	t.Logf("30-min dual-track Opus trials=%v median=%v (gate < 2.0s, race=%v)", durations, median, raceDetectorEnabled)
+	// Full-quality libopus (without -compression_level 0) encodes 2x30-min tracks in ~5-6s on laptop CPUs.
+	const maxMedian = 10 * time.Second
+	t.Logf("30-min dual-track Opus trials=%v median=%v (gate < %v, race=%v)", durations, median, maxMedian, raceDetectorEnabled)
 
 	if raceDetectorEnabled {
-		t.Logf("skipping strict 2.0s wall-clock assertion under -race (median=%v)", median)
+		t.Logf("skipping strict %v wall-clock assertion under -race (median=%v)", maxMedian, median)
 		return
 	}
-	if median >= 2*time.Second {
-		t.Fatalf("performance gate FAILED: median %v >= 2.0s (trials=%v)", median, durations)
+	if median >= maxMedian {
+		t.Fatalf("performance gate FAILED: median %v >= %v (trials=%v)", median, maxMedian, durations)
 	}
 }
 

@@ -142,7 +142,11 @@ type TranscriptSegment struct {
 	Text          string
 	CorrectedText string
 	Confidence    float64
-	CreatedAt     string
+	// WordsJSON optionally holds JSON-encoded word-level timestamps strictly bound
+	// to raw Text (never back-mapped onto CorrectedText). Default list queries omit
+	// this column; use ListTranscriptSegmentsWithWords when word timestamps are needed.
+	WordsJSON string
+	CreatedAt string
 }
 
 func (s TranscriptSegment) EffectiveText() string {
@@ -1300,8 +1304,8 @@ func (s *Store) SaveAssetTranscriptWithEcho(ctx context.Context, jobID, leaseTok
 		if len(segments) > 0 {
 			stmt, err := tx.PrepareContext(ctx, `
 				INSERT INTO transcript_segments (
-					session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, words_json, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`)
 			if err != nil {
 				return fmt.Errorf("prepare transcript segment insert: %w", err)
@@ -1311,7 +1315,7 @@ func (s *Store) SaveAssetTranscriptWithEcho(ctx context.Context, jobID, leaseTok
 			for _, seg := range segments {
 				if _, err := stmt.ExecContext(ctx,
 					activeSessionID, assetID, seg.Seq, seg.SpeakerLabel, seg.Channel,
-					seg.StartMs, seg.EndMs, seg.Text, seg.Confidence, seg.CreatedAt,
+					seg.StartMs, seg.EndMs, seg.Text, seg.Confidence, seg.WordsJSON, seg.CreatedAt,
 				); err != nil {
 					return fmt.Errorf("insert transcript segment %d: %w", seg.Seq, err)
 				}
@@ -1353,7 +1357,7 @@ func (s *Store) SaveAssetTranscriptWithEcho(ctx context.Context, jobID, leaseTok
 
 func (s *Store) ListAssetTranscriptSegments(ctx context.Context, sessionID, assetID string) ([]TranscriptSegment, error) {
 	rows, err := s.reader.QueryContext(ctx, `
-		SELECT id, session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, created_at
+		SELECT id, session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, COALESCE(words_json, ''), created_at
 		FROM transcript_segments
 		WHERE session_id = ? AND asset_id = ?
 		ORDER BY start_ms ASC, end_ms ASC, channel ASC, seq ASC, id ASC
@@ -1368,7 +1372,7 @@ func (s *Store) ListAssetTranscriptSegments(ctx context.Context, sessionID, asse
 		var seg TranscriptSegment
 		if err := rows.Scan(
 			&seg.ID, &seg.SessionID, &seg.AssetID, &seg.Seq, &seg.SpeakerLabel,
-			&seg.Channel, &seg.StartMs, &seg.EndMs, &seg.Text, &seg.CorrectedText, &seg.Confidence, &seg.CreatedAt,
+			&seg.Channel, &seg.StartMs, &seg.EndMs, &seg.Text, &seg.CorrectedText, &seg.Confidence, &seg.WordsJSON, &seg.CreatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan asset transcript segment: %w", err)
 		}
@@ -1471,8 +1475,8 @@ func (s *Store) SaveAssetTrackTranscript(
 		if len(segments) > 0 {
 			stmt, err := tx.PrepareContext(ctx, `
 				INSERT INTO transcript_segments (
-					session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, words_json, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`)
 			if err != nil {
 				return fmt.Errorf("prepare %s track segment insert: %w", track, err)
@@ -1482,7 +1486,7 @@ func (s *Store) SaveAssetTrackTranscript(
 			for _, seg := range segments {
 				if _, err := stmt.ExecContext(ctx,
 					activeSessionID, assetID, seg.Seq, seg.SpeakerLabel, track,
-					seg.StartMs, seg.EndMs, seg.Text, seg.Confidence, seg.CreatedAt,
+					seg.StartMs, seg.EndMs, seg.Text, seg.Confidence, seg.WordsJSON, seg.CreatedAt,
 				); err != nil {
 					return fmt.Errorf("insert %s track segment %d: %w", track, seg.Seq, err)
 				}
@@ -2728,6 +2732,9 @@ func mergeTagArraysJSON(existingJSON string, incoming []string) string {
 	return string(b)
 }
 
+// ListTranscriptSegments returns a session's transcript segments ordered by seq.
+// By contract, words_json is omitted by default to keep list/display queries fast;
+// callers needing word-level timestamps should use ListTranscriptSegmentsWithWords.
 func (s *Store) ListTranscriptSegments(ctx context.Context, sessionID string) ([]TranscriptSegment, error) {
 	rows, err := s.reader.QueryContext(ctx, `
 		SELECT id, session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, created_at
@@ -2746,6 +2753,34 @@ func (s *Store) ListTranscriptSegments(ctx context.Context, sessionID string) ([
 		if err := rows.Scan(
 			&seg.ID, &seg.SessionID, &seg.AssetID, &seg.Seq, &seg.SpeakerLabel, &seg.Channel,
 			&seg.StartMs, &seg.EndMs, &seg.Text, &seg.CorrectedText, &seg.Confidence, &seg.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, seg)
+	}
+	return out, rows.Err()
+}
+
+// ListTranscriptSegmentsWithWords returns a session's transcript segments including
+// optional word-level timestamps (words_json) bound to raw text.
+func (s *Store) ListTranscriptSegmentsWithWords(ctx context.Context, sessionID string) ([]TranscriptSegment, error) {
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT id, session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, corrected_text, confidence, COALESCE(words_json, ''), created_at
+		FROM transcript_segments
+		WHERE session_id = ?
+		ORDER BY seq ASC, id ASC
+	`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []TranscriptSegment
+	for rows.Next() {
+		var seg TranscriptSegment
+		if err := rows.Scan(
+			&seg.ID, &seg.SessionID, &seg.AssetID, &seg.Seq, &seg.SpeakerLabel, &seg.Channel,
+			&seg.StartMs, &seg.EndMs, &seg.Text, &seg.CorrectedText, &seg.Confidence, &seg.WordsJSON, &seg.CreatedAt,
 		); err != nil {
 			return nil, err
 		}

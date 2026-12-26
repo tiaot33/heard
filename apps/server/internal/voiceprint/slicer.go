@@ -3,6 +3,7 @@ package voiceprint
 import (
 	"cmp"
 	"context"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
@@ -17,7 +18,14 @@ import (
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/dedup"
 	"github.com/tiaot33/heard/apps/server/internal/ingest"
+	"github.com/tiaot33/heard/apps/server/internal/provider"
 	"github.com/tiaot33/heard/apps/server/internal/stats"
+)
+
+const (
+	SpanBoundaryMarginMs  int64 = 150
+	MinCleanSpanMs        int64 = 2000
+	maxWordBoundarySnapMs int64 = 500
 )
 
 type CleanSpan struct {
@@ -123,16 +131,18 @@ func SelectCleanSpans(segments []db.TranscriptSegment, targetLabels []string) ma
 		var clean []CleanSpan
 		for _, seg := range bySpeaker[lbl] {
 			others := getOthersForChannel(seg.Channel)
+			words := parseSegmentWords(seg.WordsJSON)
 			pieces := subtractIntervals(interval{start: seg.StartMs, end: seg.EndMs}, others)
 			for _, p := range pieces {
-				if p.end-p.start < MinUsableSpeechMs {
+				trimmed, ok := trimCleanSpan(p, words)
+				if !ok {
 					continue
 				}
 				clean = append(clean, CleanSpan{
 					AssetID:        seg.AssetID,
 					Channel:        seg.Channel,
-					SessionStartMs: p.start,
-					SessionEndMs:   p.end,
+					SessionStartMs: trimmed.start,
+					SessionEndMs:   trimmed.end,
 				})
 			}
 		}
@@ -216,26 +226,139 @@ func SelectCleanSpansForAligned(
 	var clean []CleanSpan
 	for _, seg := range targetSegs {
 		others := getOthersForChannel(seg.Channel)
+		words := parseSegmentWords(seg.WordsJSON)
 		clipped := intersectIntervals(interval{start: seg.StartMs, end: seg.EndMs}, alignedIvs)
 		for _, piece := range clipped {
 			for _, p := range subtractIntervals(piece, others) {
-				if p.end-p.start < MinUsableSpeechMs {
+				trimmed, ok := trimCleanSpan(p, words)
+				if !ok {
 					continue
 				}
 				clean = append(clean, CleanSpan{
 					AssetID:        seg.AssetID,
 					Channel:        seg.Channel,
-					SessionStartMs: p.start,
-					SessionEndMs:   p.end,
+					SessionStartMs: trimmed.start,
+					SessionEndMs:   trimmed.end,
 				})
 			}
 		}
 	}
 	sel, ok := buildCleanSelection(targetLabel, clean)
-	if !ok || sel.TotalMs < MinUsableSpeechMs {
+	if !ok || sel.TotalMs < MinCleanSpanMs {
 		return CleanSelection{}, false
 	}
 	return sel, true
+}
+
+func parseSegmentWords(wordsJSON string) []provider.ASRWord {
+	trimmed := strings.TrimSpace(wordsJSON)
+	if trimmed == "" {
+		return nil
+	}
+	var raw []provider.ASRWord
+	if err := json.Unmarshal([]byte(trimmed), &raw); err != nil || len(raw) == 0 {
+		return nil
+	}
+	words := make([]provider.ASRWord, 0, len(raw))
+	for _, w := range raw {
+		if w.EndMs <= w.StartMs || w.EndMs <= 0 {
+			continue
+		}
+		if w.StartMs < 0 {
+			w.StartMs = 0
+		}
+		words = append(words, w)
+	}
+	if len(words) == 0 {
+		return nil
+	}
+	return words
+}
+
+// trimCleanSpan shrinks a non-overlapping segment piece inward by SpanBoundaryMarginMs
+// on both edges to avoid speaker-transition bleed and leading/trailing noise. When valid
+// word-level timestamps are present, it prefers snapping boundaries inward to word edges
+// (trimming leading/trailing silence and short straddling edge words) while always
+// enforcing the safe margin and rejecting fragments shorter than MinCleanSpanMs.
+func trimCleanSpan(piece interval, words []provider.ASRWord) (interval, bool) {
+	safeStart := piece.start + SpanBoundaryMarginMs
+	safeEnd := piece.end - SpanBoundaryMarginMs
+	if safeEnd-safeStart < MinCleanSpanMs {
+		return interval{}, false
+	}
+	if len(words) == 0 {
+		return interval{start: safeStart, end: safeEnd}, true
+	}
+
+	hasPieceOverlap := false
+	var (
+		hasSafeOverlap bool
+		overlapStart   int64
+		overlapEnd     int64
+
+		hasSnapStart bool
+		snapStart    int64
+
+		hasSnapEnd bool
+		snapEnd    int64
+	)
+	for _, w := range words {
+		if w.EndMs <= w.StartMs {
+			continue
+		}
+		if w.EndMs > piece.start && w.StartMs < piece.end {
+			hasPieceOverlap = true
+		}
+		if w.EndMs <= safeStart || w.StartMs >= safeEnd {
+			continue
+		}
+		if !hasSafeOverlap {
+			hasSafeOverlap = true
+			overlapStart = w.StartMs
+			overlapEnd = w.EndMs
+		} else {
+			if w.StartMs < overlapStart {
+				overlapStart = w.StartMs
+			}
+			if w.EndMs > overlapEnd {
+				overlapEnd = w.EndMs
+			}
+		}
+		if w.StartMs >= safeStart && (!hasSnapStart || w.StartMs < snapStart) {
+			hasSnapStart = true
+			snapStart = w.StartMs
+		}
+		if w.EndMs <= safeEnd && (!hasSnapEnd || w.EndMs > snapEnd) {
+			hasSnapEnd = true
+			snapEnd = w.EndMs
+		}
+	}
+
+	if !hasPieceOverlap {
+		return interval{start: safeStart, end: safeEnd}, true
+	}
+	if !hasSafeOverlap {
+		return interval{}, false
+	}
+
+	clampedStart := max(safeStart, overlapStart)
+	clampedEnd := min(safeEnd, overlapEnd)
+	if clampedEnd-clampedStart < MinCleanSpanMs {
+		return interval{}, false
+	}
+
+	start := clampedStart
+	if overlapStart < safeStart && hasSnapStart && snapStart-clampedStart <= maxWordBoundarySnapMs {
+		start = snapStart
+	}
+	end := clampedEnd
+	if overlapEnd > safeEnd && hasSnapEnd && clampedEnd-snapEnd <= maxWordBoundarySnapMs {
+		end = snapEnd
+	}
+	if end-start >= MinCleanSpanMs {
+		return interval{start: start, end: end}, true
+	}
+	return interval{start: clampedStart, end: clampedEnd}, true
 }
 
 func buildCleanSelection(lbl string, clean []CleanSpan) (CleanSelection, bool) {
@@ -270,7 +393,7 @@ func buildCleanSelection(lbl string, clean []CleanSpan) (CleanSelection, bool) {
 		dur := sp.SessionEndMs - sp.SessionStartMs
 		remain := TargetSliceMaxMs - totalMs
 		if dur > remain {
-			if remain < MinUsableSpeechMs {
+			if remain < MinCleanSpanMs {
 				if totalMs >= TargetSliceMinMs {
 					break
 				}

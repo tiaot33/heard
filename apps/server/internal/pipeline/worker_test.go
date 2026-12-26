@@ -1638,9 +1638,18 @@ func TestWorkerClipExtractClampsOutOfBoundsASRTimestamps(t *testing.T) {
 		DataDir: dataDir,
 		ASR: stubStaticASR{
 			segs: []provider.ASRSegment{
-				{StartMs: -200, EndMs: 900, Speaker: "spk_0", Text: "开头正常内容。", Confidence: 0.95},
-				{StartMs: 3200, EndMs: 5000, Speaker: "spk_1", Text: "结尾超时但文字保留。", Confidence: 0.93},
-				{StartMs: 4700, EndMs: 5200, Speaker: "spk_0", Text: "完全超出片段尾部。", Confidence: 0.91},
+				{
+					StartMs: -200, EndMs: 900, Speaker: "spk_0", Text: "开头正常内容。", Confidence: 0.95,
+					Words: []provider.ASRWord{{Text: "开头", StartMs: -150, EndMs: 300}, {Text: "正常内容", StartMs: 320, EndMs: 880}},
+				},
+				{
+					StartMs: 3200, EndMs: 5000, Speaker: "spk_1", Text: "结尾超时但文字保留。", Confidence: 0.93,
+					Words: []provider.ASRWord{{Text: "结尾", StartMs: 3250, EndMs: 4950}},
+				},
+				{
+					StartMs: 4700, EndMs: 5200, Speaker: "spk_0", Text: "完全超出片段尾部。", Confidence: 0.91,
+					Words: []provider.ASRWord{{Text: "超出", StartMs: 4750, EndMs: 5150}},
+				},
 			},
 		},
 		VAD: VADConfig{
@@ -1700,6 +1709,21 @@ func TestWorkerClipExtractClampsOutOfBoundsASRTimestamps(t *testing.T) {
 		if segs[i].StartMs != w.start || segs[i].EndMs != w.end || segs[i].Text != w.text {
 			t.Fatalf("seg[%d] = [%d, %d] %q, want [%d, %d] %q",
 				i, segs[i].StartMs, segs[i].EndMs, segs[i].Text, w.start, w.end, w.text)
+		}
+	}
+
+	withWords, err := store.ListTranscriptSegmentsWithWords(ctx, sessID)
+	if err != nil || len(withWords) != 3 {
+		t.Fatalf("ListTranscriptSegmentsWithWords = (%d, %v), want 3", len(withWords), err)
+	}
+	wantWordBounds := [][2]int64{{0, 300}, {3250, 4500}, {4500, 4500}}
+	for i, wb := range wantWordBounds {
+		var words []provider.ASRWord
+		if err := json.Unmarshal([]byte(withWords[i].WordsJSON), &words); err != nil || len(words) == 0 {
+			t.Fatalf("seg[%d] unmarshal words_json %q: %v", i, withWords[i].WordsJSON, err)
+		}
+		if words[0].StartMs != wb[0] || words[0].EndMs != wb[1] {
+			t.Fatalf("seg[%d] word[0] = [%d, %d], want clamped [%d, %d]", i, words[0].StartMs, words[0].EndMs, wb[0], wb[1])
 		}
 	}
 }
@@ -2837,5 +2861,128 @@ func TestSummarizeRerunSuppressesRejectedDraftsAndDismissedSpeakers(t *testing.T
 	}
 	if pendingCount != 0 {
 		t.Fatalf("rerun_summarize resurrected %d rejected/dismissed drafts, want 0", pendingCount)
+	}
+}
+
+func TestWorkerShortMonoOpusPassthroughAndWordsJSON(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+
+	tmpDir := t.TempDir()
+	oggPath := filepath.Join(tmpDir, "short-mono.ogg")
+	if out, err := exec.CommandContext(ctx, "ffmpeg",
+		"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+		"-f", "lavfi", "-i", "sine=f=440:r=16000:d=4",
+		"-ac", "1", "-c:a", "libopus", "-b:a", "48k",
+		oggPath,
+	).CombinedOutput(); err != nil {
+		t.Skipf("ffmpeg libopus unavailable: %v (%s)", err, bytes.TrimSpace(out))
+	}
+	oggBytes, err := os.ReadFile(oggPath)
+	if err != nil {
+		t.Fatalf("read short mono ogg: %v", err)
+	}
+
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	svc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), nil,
+		ingest.WithContinuousAudio(ingest.ContinuousAudioConfig{Enabled: false}))
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+	sum := sha256.Sum256(oggBytes)
+	durMs := int64(4000)
+	ing, err := svc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "phone_memo",
+		ChannelLayout: "mono_mixed",
+		Codec:         "ogg_opus",
+		StartedAt:     "2026-12-15T10:00:00Z",
+		DurationMs:    &durMs,
+		SHA256:        hex.EncodeToString(sum[:]),
+	}, "short-mono.ogg", bytes.NewReader(oggBytes))
+	if err != nil {
+		t.Fatalf("IngestStream: %v", err)
+	}
+
+	asset, err := store.GetAudioAsset(ctx, ing.AssetID)
+	if err != nil {
+		t.Fatalf("GetAudioAsset: %v", err)
+	}
+	archivedPath, err := ResolveArchivedAudioPath(dataDir, asset.StoragePath)
+	if err != nil {
+		t.Fatalf("ResolveArchivedAudioPath: %v", err)
+	}
+
+	var gotASRPath string
+	w, err := NewWorker(WorkerConfig{
+		Store:   store,
+		DataDir: dataDir,
+		// Non-existent ffmpeg proves short single-track mono Opus takes the 0-reencode passthrough path.
+		FFmpegBin: filepath.Join(tmpDir, "missing-ffmpeg-must-not-run"),
+		ASR: fakeASR{fn: func(_ context.Context, req provider.ASRRequest) ([]provider.ASRSegment, error) {
+			gotASRPath = req.AudioPath
+			return []provider.ASRSegment{
+				{
+					StartMs:    0,
+					EndMs:      4000,
+					Speaker:    "spk_0",
+					Text:       "今天飞数妙计同步。",
+					Confidence: 0.96,
+					Words: []provider.ASRWord{
+						{Text: "今天", StartMs: 300, EndMs: 900, Speaker: "spk_0", Confidence: 0.97},
+						{Text: "飞数妙计", StartMs: 950, EndMs: 2400, Speaker: "spk_0", Confidence: 0.92},
+						{Text: "同步", StartMs: 2500, EndMs: 3600, Speaker: "spk_0", Confidence: 0.98},
+					},
+				},
+			}, nil
+		}},
+		Corrector: fakeCorrector{fn: func(_ context.Context, _ provider.CorrectTranscriptRequest) (provider.CorrectTranscriptResult, error) {
+			return provider.CorrectTranscriptResult{
+				Edits: []provider.CorrectionEdit{{Seq: 0, From: "飞数妙计", To: "飞书妙记"}},
+			}, nil
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+	if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext = (%v, %v)", ok, err)
+	}
+
+	if gotASRPath != archivedPath {
+		t.Fatalf("short mono Opus passthrough expected archived path %q (0 re-encodings), got %q", archivedPath, gotASRPath)
+	}
+
+	// Default list query omits words_json.
+	listSegs, err := store.ListTranscriptSegments(ctx, ing.SessionID)
+	if err != nil || len(listSegs) != 1 {
+		t.Fatalf("ListTranscriptSegments = (%+v, %v)", listSegs, err)
+	}
+	if listSegs[0].WordsJSON != "" {
+		t.Fatalf("ListTranscriptSegments must omit words_json, got %q", listSegs[0].WordsJSON)
+	}
+	if listSegs[0].Text != "今天飞数妙计同步。" || listSegs[0].CorrectedText != "今天飞书妙记同步。" {
+		t.Fatalf("unexpected raw/corrected text: %+v", listSegs[0])
+	}
+
+	// Opt-in query returns words_json bound strictly to raw text (unchanged by correction).
+	withWords, err := store.ListTranscriptSegmentsWithWords(ctx, ing.SessionID)
+	if err != nil || len(withWords) != 1 {
+		t.Fatalf("ListTranscriptSegmentsWithWords = (%+v, %v)", withWords, err)
+	}
+	var decodedWords []provider.ASRWord
+	if err := json.Unmarshal([]byte(withWords[0].WordsJSON), &decodedWords); err != nil {
+		t.Fatalf("unmarshal persisted words_json: %v", err)
+	}
+	if len(decodedWords) != 3 || decodedWords[1].Text != "飞数妙计" || decodedWords[1].StartMs != 950 || decodedWords[1].EndMs != 2400 {
+		t.Fatalf("persisted words_json must stay bound to raw text, got %+v", decodedWords)
 	}
 }

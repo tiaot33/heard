@@ -119,6 +119,7 @@ CREATE TABLE IF NOT EXISTS transcript_segments (
 	text TEXT NOT NULL,
 	corrected_text TEXT NOT NULL DEFAULT '',
 	confidence REAL NOT NULL DEFAULT 0,
+	words_json TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL
 );
 
@@ -443,6 +444,9 @@ func InitSchema(ctx context.Context, db *sql.DB) error {
 	if err := ensureAudioAssetsColumns(ctx, conn); err != nil {
 		return err
 	}
+	if err := ensureTranscriptSegmentsColumns(ctx, conn); err != nil {
+		return err
+	}
 	if err := ensureJobsColumns(ctx, conn); err != nil {
 		return err
 	}
@@ -630,6 +634,18 @@ func ensureAudioAssetsColumns(ctx context.Context, conn *sql.Conn) error {
 		{
 			name: "echo_bleed_ratio",
 			ddl:  `ALTER TABLE audio_assets ADD COLUMN echo_bleed_ratio REAL NOT NULL DEFAULT 0`,
+		},
+	})
+}
+
+func ensureTranscriptSegmentsColumns(ctx context.Context, conn *sql.Conn) error {
+	return ensureTableColumns(ctx, conn, "transcript_segments", []struct {
+		name string
+		ddl  string
+	}{
+		{
+			name: "words_json",
+			ddl:  `ALTER TABLE transcript_segments ADD COLUMN words_json TEXT NOT NULL DEFAULT ''`,
 		},
 	})
 }

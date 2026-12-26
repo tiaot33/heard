@@ -424,3 +424,138 @@ func TestSaveAssetCorrectionsRejectsLeaseExpiredDuringWriteLockWait(t *testing.T
 		t.Fatalf("corrected_text must stay empty after ErrLeaseLost, got %+v err=%v", segs, err)
 	}
 }
+
+func TestTranscriptSegmentsWordsJSONMigrationAndReadWrite(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "legacy-words.db")
+
+	// Simulate a pre-#83 database without the words_json column on transcript_segments.
+	legacyDB, err := sql.Open("sqlite", buildDSN(dbPath, true))
+	if err != nil {
+		t.Fatalf("open legacy sqlite: %v", err)
+	}
+	legacyDDL := `
+		CREATE TABLE sessions (
+			id TEXT PRIMARY KEY,
+			session_client_id TEXT,
+			title TEXT NOT NULL DEFAULT '',
+			kind TEXT NOT NULL DEFAULT 'meeting',
+			source_recording_id TEXT NOT NULL DEFAULT '',
+			source_type TEXT NOT NULL,
+			source_app TEXT NOT NULL DEFAULT '',
+			device_name TEXT NOT NULL DEFAULT '',
+			started_at TEXT NOT NULL,
+			ended_at TEXT NOT NULL,
+			duration_ms INTEGER NOT NULL DEFAULT 0,
+			primary_asset_id TEXT,
+			status TEXT NOT NULL DEFAULT 'done',
+			summary TEXT NOT NULL DEFAULT '',
+			key_conclusions_json TEXT NOT NULL DEFAULT '[]',
+			tags_json TEXT NOT NULL DEFAULT '[]',
+			stats_json TEXT NOT NULL DEFAULT '{}',
+			timestamp_trusted INTEGER NOT NULL DEFAULT 1,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+		CREATE TABLE transcript_segments (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+			asset_id TEXT NOT NULL DEFAULT '',
+			seq INTEGER NOT NULL,
+			speaker_label TEXT NOT NULL DEFAULT '',
+			channel TEXT NOT NULL DEFAULT '',
+			start_ms INTEGER NOT NULL,
+			end_ms INTEGER NOT NULL,
+			text TEXT NOT NULL,
+			corrected_text TEXT NOT NULL DEFAULT '',
+			confidence REAL NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL
+		);
+		INSERT INTO sessions (id, title, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('s-legacy', '历史会话', 'offline_bean', '2026-12-01T10:00:00Z', '2026-12-01T10:05:00Z', 300000, 'done', '2026-12-01T10:00:00Z', '2026-12-01T10:05:00Z');
+		INSERT INTO transcript_segments (session_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+		VALUES ('s-legacy', 0, 'spk_0', 'mixed', 0, 4000, '历史无词级数据逐字稿', 0.9, '2026-12-01T10:00:00Z');
+	`
+	if _, err := legacyDB.ExecContext(ctx, legacyDDL); err != nil {
+		_ = legacyDB.Close()
+		t.Fatalf("seed legacy schema: %v", err)
+	}
+	if err := legacyDB.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	// Open via Store -> InitSchema must migrate transcript_segments to add words_json.
+	store, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	defer store.Close()
+
+	legacySegs, err := store.ListTranscriptSegmentsWithWords(ctx, "s-legacy")
+	if err != nil {
+		t.Fatalf("ListTranscriptSegmentsWithWords(s-legacy): %v", err)
+	}
+	if len(legacySegs) != 1 || legacySegs[0].Text != "历史无词级数据逐字稿" || legacySegs[0].WordsJSON != "" {
+		t.Fatalf("unexpected migrated legacy segments: %+v", legacySegs)
+	}
+
+	// Write new segments with words_json via SaveAssetTranscript and SaveAssetTrackTranscript.
+	sessID, assetID, jobID := seedTestJob(t, store, 3)
+	now := time.Now().UTC()
+	job, ok, err := store.ClaimNextJob(ctx, now, time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("ClaimNextJob = (%+v, %v, %v)", job, ok, err)
+	}
+
+	wordsJSON := `[{"text":"飞数","start_ms":200,"end_ms":900,"speaker":"[我]","confidence":0.95},{"text":"妙计","start_ms":950,"end_ms":1800,"speaker":"[我]","confidence":0.94}]`
+	if _, err := store.SaveAssetTrackTranscript(ctx, jobID, job.LeaseToken, sessID, assetID, "left", []TranscriptSegment{
+		{Seq: 0, SpeakerLabel: "[我]", Channel: "left", StartMs: 0, EndMs: 2500, Text: "飞数妙计", Confidence: 0.95, WordsJSON: wordsJSON, CreatedAt: FormatTimestamp(now)},
+	}, false, now); err != nil {
+		t.Fatalf("SaveAssetTrackTranscript: %v", err)
+	}
+
+	assetSegs, err := store.ListAssetTranscriptSegments(ctx, sessID, assetID)
+	if err != nil || len(assetSegs) != 1 || assetSegs[0].WordsJSON != wordsJSON {
+		t.Fatalf("ListAssetTranscriptSegments must preserve words_json, got %+v err=%v", assetSegs, err)
+	}
+
+	snap, err := store.SaveAssetTranscript(ctx, jobID, job.LeaseToken, sessID, assetID, assetSegs, now)
+	if err != nil {
+		t.Fatalf("SaveAssetTranscript: %v", err)
+	}
+	if len(snap.Segments) != 1 {
+		t.Fatalf("len(snap.Segments) = %d, want 1", len(snap.Segments))
+	}
+
+	// Default list query MUST omit words_json to avoid payload/IO overhead.
+	defaultSegs, err := store.ListTranscriptSegments(ctx, sessID)
+	if err != nil {
+		t.Fatalf("ListTranscriptSegments: %v", err)
+	}
+	if len(defaultSegs) != 1 || defaultSegs[0].WordsJSON != "" {
+		t.Fatalf("ListTranscriptSegments must omit words_json by default, got %q", defaultSegs[0].WordsJSON)
+	}
+
+	// Opt-in query MUST return stored words_json.
+	withWords, err := store.ListTranscriptSegmentsWithWords(ctx, sessID)
+	if err != nil {
+		t.Fatalf("ListTranscriptSegmentsWithWords: %v", err)
+	}
+	if len(withWords) != 1 || withWords[0].WordsJSON != wordsJSON {
+		t.Fatalf("ListTranscriptSegmentsWithWords = %+v, want WordsJSON=%q", withWords, wordsJSON)
+	}
+
+	// Strict contract: updating corrected_text MUST NOT mutate raw text or words_json.
+	if _, err := store.SaveAssetCorrections(ctx, jobID, job.LeaseToken, sessID, assetID, map[int64]string{
+		withWords[0].ID: "飞书妙记",
+	}, now); err != nil {
+		t.Fatalf("SaveAssetCorrections: %v", err)
+	}
+	afterCorr, err := store.ListTranscriptSegmentsWithWords(ctx, sessID)
+	if err != nil {
+		t.Fatalf("ListTranscriptSegmentsWithWords after correction: %v", err)
+	}
+	if len(afterCorr) != 1 || afterCorr[0].Text != "飞数妙计" || afterCorr[0].CorrectedText != "飞书妙记" || afterCorr[0].WordsJSON != wordsJSON {
+		t.Fatalf("correction mutated raw text or words_json: %+v", afterCorr)
+	}
+}

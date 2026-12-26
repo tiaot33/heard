@@ -729,6 +729,17 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 						e := min(max(s, rawSegs[i].EndMs), clipMaxMs)
 						rawSegs[i].StartMs = s
 						rawSegs[i].EndMs = e
+						if len(rawSegs[i].Words) > 0 {
+							clamped := make([]provider.ASRWord, len(rawSegs[i].Words))
+							for wi, w := range rawSegs[i].Words {
+								ws := min(max(int64(0), w.StartMs), clipMaxMs)
+								we := min(max(ws, w.EndMs), clipMaxMs)
+								w.StartMs = ws
+								w.EndMs = we
+								clamped[wi] = w
+							}
+							rawSegs[i].Words = clamped
+						}
 					}
 				}
 				assetSegments := NormalizeMixedSegments(job.SessionID, rawSegs, nowStr)
@@ -736,6 +747,9 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 					assetSegments[i].AssetID = asset.ID
 					assetSegments[i].StartMs += offsetMs
 					assetSegments[i].EndMs += offsetMs
+					if offsetMs != 0 && assetSegments[i].WordsJSON != "" {
+						assetSegments[i].WordsJSON = shiftWordsJSON(assetSegments[i].WordsJSON, offsetMs)
+					}
 					assetSegments[i].SpeakerLabel = namespaceChunkSpeakerLabel(asset.ChunkIndex, assetSegments[i].SpeakerLabel)
 				}
 
@@ -1595,6 +1609,22 @@ func (w *Worker) transcribeSingleTrack(ctx context.Context, trackPath string, tr
 			e := min(max(s, seg.EndMs), winDurMs)
 			seg.StartMs = win.StartMs + s
 			seg.EndMs = win.StartMs + e
+			if len(seg.Words) > 0 {
+				shifted := make([]provider.ASRWord, len(seg.Words))
+				for wi, w := range seg.Words {
+					ws := min(max(int64(0), w.StartMs), winDurMs)
+					we := min(max(ws, w.EndMs), winDurMs)
+					w.StartMs = win.StartMs + ws
+					w.EndMs = win.StartMs + we
+					if diarize && len(windows) > 1 {
+						if spk := strings.TrimSpace(w.Speaker); spk != "" {
+							w.Speaker = fmt.Sprintf("w%d_%s", i, spk)
+						}
+					}
+					shifted[wi] = w
+				}
+				seg.Words = shifted
+			}
 			if diarize && len(windows) > 1 {
 				if spk := strings.TrimSpace(seg.Speaker); spk != "" {
 					seg.Speaker = fmt.Sprintf("w%d_%s", i, spk)
@@ -1617,6 +1647,9 @@ func formatTrackDBSegmentsWithEchoDedup(sessionID, assetID string, chunkIndex in
 		segs[i].AssetID = assetID
 		segs[i].StartMs += offsetMs
 		segs[i].EndMs += offsetMs
+		if offsetMs != 0 && segs[i].WordsJSON != "" {
+			segs[i].WordsJSON = shiftWordsJSON(segs[i].WordsJSON, offsetMs)
+		}
 		segs[i].SpeakerLabel = namespaceChunkSpeakerLabel(chunkIndex, segs[i].SpeakerLabel)
 	}
 	return segs, echoRes
