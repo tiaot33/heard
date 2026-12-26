@@ -3,19 +3,11 @@ use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 use heard_local_infer::config::{CliArgs, Config, EXIT_CODE_CONFIG_ERROR};
-use heard_local_infer::engine::GpuWorkerEngine;
+use heard_local_infer::engine::CrispAsrEngine;
 use heard_local_infer::server::{AppState, InstanceTempRoot, serve_with_shutdown};
 
 fn main() {
-    heard_local_infer::engine::register_current_exe_as_worker();
     let cli = CliArgs::parse();
-    if cli.internal_worker {
-        if let Err(err) = heard_local_infer::engine::run_internal_worker_stdio() {
-            eprintln!("heard-local-infer worker error: {err}");
-            std::process::exit(1);
-        }
-        return;
-    }
 
     let cfg = match Config::load(&cli) {
         Ok(cfg) => cfg,
@@ -77,11 +69,11 @@ async fn run_http_server(cfg: Config) {
         }
     };
 
-    let engine = match GpuWorkerEngine::spawn_with_temp_dir(&cfg, instance_temp.path().to_path_buf())
+    let engine = match CrispAsrEngine::spawn_with_temp_dir(&cfg, instance_temp.path().to_path_buf())
     {
         Ok(engine) => engine,
         Err(err) => {
-            tracing::error!("failed to initialize GPU inference engine: {err}");
+            tracing::error!("failed to initialize CrispASR inference engine: {err}");
             std::process::exit(1);
         }
     };
@@ -91,6 +83,8 @@ async fn run_http_server(cfg: Config) {
     tracing::info!(
         listen = %local_addr,
         auth_mode = if cfg.is_loopback_no_key() { "loopback_no_key" } else { "bearer" },
+        asr_backend = %cfg.models.backend,
+        diarize_method = cfg.models.diarize_method.as_str(),
         max_queue_size = cfg.server.max_queue_size,
         max_upload_bytes = cfg.server.max_upload_bytes,
         preload = cfg.server.preload,

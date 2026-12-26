@@ -1,19 +1,19 @@
 # syntax=docker/dockerfile:1
-# Lightweight Linux Dockerfile for heard-local-infer (Rust + transcribe.cpp v0.6.0)
+# Lightweight Linux Dockerfile for heard-local-infer (Rust + official prebuilt CrispASR v0.8.61, zero Python)
 #
-# Build (CPU / Vulkan default, works on linux/amd64 and linux/arm64):
+# Build (CPU default, works on linux/amd64 and linux/arm64):
 #   docker build -t heard-local-infer:latest apps/local-infer
 #
-# Build (NVIDIA CUDA 12 on linux/amd64):
-#   docker build --build-arg NATIVE_LANE=cuda -t heard-local-infer:cuda apps/local-infer
+# Build (NVIDIA CUDA on linux/amd64):
+#   docker build --build-arg CRISPASR_LANE=cuda -t heard-local-infer:cuda apps/local-infer
 
 FROM rust:1.92-bookworm AS builder
 
 ARG TARGETARCH
-ARG TRANSCRIBE_CPP_VERSION=0.6.0
+ARG CRISPASR_VERSION=0.8.61
 ARG ONNXRUNTIME_VERSION=1.22.0
-# NATIVE_LANE: "cpu-vulkan" (default, amd64 & arm64) or "cuda" (amd64 only)
-ARG NATIVE_LANE=cpu-vulkan
+# CRISPASR_LANE: "cpu" (default, amd64 & arm64) or "cuda" (amd64 only)
+ARG CRISPASR_LANE=cpu
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -23,22 +23,27 @@ RUN cargo build --release --locked
 
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
-      amd64) TCPP_ARCH="x86_64"; ORT_ARCH="x64" ;; \
-      arm64) TCPP_ARCH="aarch64"; ORT_ARCH="aarch64" ;; \
+      amd64) CASR_ARCH="x86_64"; ORT_ARCH="x64" ;; \
+      arm64) CASR_ARCH="arm64"; ORT_ARCH="aarch64" ;; \
       *) echo "Unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    if [ "${NATIVE_LANE}" = "cuda" ] && [ "${TCPP_ARCH}" != "x86_64" ]; then \
-      echo "CUDA prebuilt bundle is only published for linux-x86_64" >&2; exit 1; \
+    if [ "${CRISPASR_LANE}" = "cuda" ] && [ "${CASR_ARCH}" != "x86_64" ]; then \
+      echo "CUDA prebuilt CrispASR bundle is only published for linux-x86_64" >&2; exit 1; \
     fi; \
-    TARBALL="transcribe-native-${TRANSCRIBE_CPP_VERSION}-linux-${TCPP_ARCH}-${NATIVE_LANE}.tar.gz"; \
-    URL="https://github.com/handy-computer/transcribe.cpp/releases/download/v${TRANSCRIBE_CPP_VERSION}/${TARBALL}"; \
-    mkdir -p /out/native /tmp/ort; \
-    curl -fsSL "${URL}" | tar -xz -C /out/native; \
-    if [ ! -f /out/native/libtranscribe.so ]; then \
-      SUBDIR="$(find /out/native -maxdepth 2 -name libtranscribe.so -exec dirname {} \; | head -n 1)"; \
-      cp -a "${SUBDIR}/." /out/native/; \
+    if [ "${CRISPASR_LANE}" = "cuda" ]; then \
+      TARBALL="crispasr-linux-x86_64-cuda.tar.gz"; \
+    else \
+      TARBALL="crispasr-linux-${CASR_ARCH}.tar.gz"; \
     fi; \
-    test -f /out/native/libtranscribe.so; \
+    URL="https://github.com/CrispStrobe/CrispASR/releases/download/v${CRISPASR_VERSION}/${TARBALL}"; \
+    mkdir -p /out/crispasr /out/native /tmp/ort; \
+    curl -fsSL "${URL}" | tar -xz -C /out/crispasr; \
+    if [ ! -f /out/crispasr/crispasr ]; then \
+      SUBDIR="$(find /out/crispasr -maxdepth 2 -name crispasr -type f -exec dirname {} \; | head -n 1)"; \
+      cp -a "${SUBDIR}/." /out/crispasr/; \
+    fi; \
+    chmod +x /out/crispasr/crispasr; \
+    test -x /out/crispasr/crispasr; \
     ORT_TARBALL="onnxruntime-linux-${ORT_ARCH}-${ONNXRUNTIME_VERSION}.tgz"; \
     ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ONNXRUNTIME_VERSION}/${ORT_TARBALL}"; \
     curl -fsSL "${ORT_URL}" | tar -xz -C /tmp/ort; \
@@ -53,13 +58,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       curl \
       ffmpeg \
       libgomp1 \
-      libvulkan1 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --home-dir /var/lib/heard-local-infer --uid 10001 --shell /usr/sbin/nologin localinfer \
-    && mkdir -p /var/lib/heard-local-infer/models /var/lib/heard-local-infer/tmp /usr/local/lib/heard-local-infer \
+    && mkdir -p /var/lib/heard-local-infer/models /var/lib/heard-local-infer/tmp /usr/local/lib/heard-local-infer /opt/crispasr \
     && chown -R localinfer:localinfer /var/lib/heard-local-infer
 
 COPY --from=builder /src/target/release/heard-local-infer /usr/local/bin/heard-local-infer
+COPY --from=builder /out/crispasr/ /opt/crispasr/
 COPY --from=builder /out/native/ /usr/local/lib/heard-local-infer/
 COPY config.example.yaml /etc/heard-local-infer/config.example.yaml
 
@@ -69,7 +74,8 @@ WORKDIR /var/lib/heard-local-infer
 ENV LOCAL_INFER_LISTEN_ADDR=0.0.0.0:8090 \
     LOCAL_INFER_CACHE_DIR=/var/lib/heard-local-infer/models \
     LOCAL_INFER_TEMP_DIR=/var/lib/heard-local-infer/tmp \
-    LOCAL_INFER_NATIVE_LIB_DIR=/usr/local/lib/heard-local-infer
+    LOCAL_INFER_NATIVE_LIB_DIR=/usr/local/lib/heard-local-infer \
+    LOCAL_INFER_CRISPASR_BIN=/opt/crispasr/crispasr
 
 EXPOSE 8090
 

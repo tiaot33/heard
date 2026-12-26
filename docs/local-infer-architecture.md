@@ -2,7 +2,7 @@
 
 > **核心定位与落地现状**：
 > * **跨场声纹识别归属 `apps/server` 自闭环（已落地，`voiceprint.mode: "auto"` 按环境自动开启）**：轻量的声纹向量提取、多原型底库存储、余弦匹配、规范本人（`is_self = 1`）单双轨统一归口、跨设备 `[我]` 冷启动、LLM 交叉印证、历史追认、离线 Web 管理台声纹治理、`apps/server/tools/onnx-helper`（含 `vad` / `embed` / `serve` 与离线标定脚本 `calibrate.py`）及 glibc 镜像 `apps/server/Dockerfile.onnx` 均已在 `apps/server` 完成实现（Go 主进程保持 `CGO_ENABLED=0` 零 CGO）。**即使完全不部署 `apps/local-infer`，单靠 `apps/server` + 云端 ASR 也能实现全功能 7×24 自闭环**（含录音豆单轨跨场认出 `[我]` 与常联系人物）。详细组件架构见 [`apps/server/docs/architecture.md`](../apps/server/docs/architecture.md)。
-> * **可选 `apps/local-infer` 专注重算力替代云端 ASR（已落地，Rust + `transcribe.cpp` `v0.6.0`）**：作为完全可选、被动监听 HTTP 端口的本地重算力推理节点，采用单一固定的 `Silero VAD v6.2 F32` + `Qwen3-ASR 1.7B Q8_0` + `Nemotron 3 Diarization BF16` GGUF 栈承接 **本地 ASR + 场内说话人分离（统一输出带时间戳的文字与匿名 `spk_0 / spk_1`）**，由 `apps/server` 通过标准 OpenAI 兼容转写协议（`diarized_json` / `verbose_json`）零代码主动调用，不碰数据库、不维护声纹底库。详细组件架构与使用请见 [`apps/local-infer/docs/architecture.md`](../apps/local-infer/docs/architecture.md) 与 [`apps/local-infer/docs/usage.md`](../apps/local-infer/docs/usage.md)。
+> * **可选 `apps/local-infer` 专注重算力替代云端 ASR（已落地，Rust 薄守护进程 + 托管官方预编译 `CrispStrobe/CrispASR` `v0.8.61`，零 Python、零 C-ABI FFI）**：作为完全可选、被动监听 HTTP 端口的本地重算力推理节点，默认采用 `VibeVoice-ASR`（MIT，默认 `Q4_K_M` ~4.59 GB / 可选 `Q8_0` ~9.01 GB，通过 CLI 子进程原生 24 kHz 解码规避 `v0.8.61 --server` 16 kHz→24 kHz 升速缺陷）+ `Qwen3-ForcedAligner-0.6B`（Apache-2.0，~504 MB，对洁净非占位段调用 `--align-only` 输出词级时间戳并在 `RC=10` 时无损降级为段级时间轴）+ `Silero VAD` ONNX（MIT）与无状态 `WeSpeaker` 256 维 ONNX 声纹提取；也支持 16 kHz 通用后端走托管 `crispasr --server`（含 `idle_unload_sec` 直接 `kill` 归还 100% 内存，及可选 `foxnose` CC-BY-4.0 / `sortformer` OpenMDW-1.1 后处理分离）。由 `apps/server` 通过标准 OpenAI 兼容转写协议（`diarized_json` / `verbose_json`，含段内 `words`）零代码主动调用，不碰数据库、不维护声纹底库。详细组件架构与使用请见 [`apps/local-infer/docs/architecture.md`](../apps/local-infer/docs/architecture.md) 与 [`apps/local-infer/docs/usage.md`](../apps/local-infer/docs/usage.md)。
 
 ---
 
@@ -367,14 +367,14 @@ local_infer:
   * `apps/server` 当前默认单次 ASR HTTP 超时为 **5 分钟**（`defaultASRTimeout`），而单条长录音切片上限默认 **45 分钟**（`vad.max_episode_duration`）。
   * 因此本地推理目标吞吐为综合 **RTF ≤ 0.10x**（45 分钟音频 ≤ 4.5 分钟完成，包含 ASR + Diarization）。Apple M1 Max（Metal）实测运行 `Silero VAD v6.2` + `Qwen3-ASR 1.7B Q8_0` + `Nemotron 3 Diarization BF16` 处理 24 分钟真实会议长录音的综合吞吐达 **RTF ≈ 0.026x**（约 38.6× 实时倍速），远优于 5 分钟超时门槛；若在较慢纯 CPU 设备上运行，应将 `apps/server` 的 `vad.max_episode_duration` 调小（如 `15m~20m`）以留足超时余量。
 
-### 4.3 落地推理栈与前期候选对比（全宽松商用友好许可证）
+### 4.3 落地推理栈与历史演进对照（默认全宽松商用友好许可证）
 
-`apps/local-infer` 最终锁定 **Rust 单二进制 + [`handy-computer/transcribe.cpp`](https://github.com/handy-computer/transcribe.cpp) `v0.6.0`（MIT，`ggml` + GGUF）固定三模型栈**（详见 [apps/local-infer/README.md](../apps/local-infer/README.md)）：
-* **前置 VAD**：`silero-vad-v6.2-F32.gguf`（1.2 MB，MIT）—— 压制静音及环境底噪幻觉，按最长停顿切分 `<= 28s` 语音块。
-* **主转写 ASR**：`Qwen3-ASR-1.7B-Q8_0.gguf`（2.19 GB，Apache-2.0）—— 中文与中英混说准确率高、原生带标点大小写、支持热词词表注入（Apple M1 Max 实测热词命中率 `2/7 → 7/7`）。
-* **场内说话人分离**：`Nemotron-3-Diarization-BF16.gguf`（199 MB，OpenMDW-1.1）—— 端到端 10ms 分辨率（支持最多 8 人），无需 HuggingFace 门禁协议，配合 10ms 轮次对齐重转写消除外挂词级对齐器开销（M1 Max 24 分钟真实会议录音综合 **RTF ≈ 0.026x**）。
+`apps/local-infer` 当前采用 **Rust 薄守护进程 + 托管官方预编译 [`CrispStrobe/CrispASR`](https://github.com/CrispStrobe/CrispASR) `v0.8.61` 子进程（MIT、`ggml`、零 Python、零 C-ABI FFI）**，详见 [apps/local-infer/README.md](../apps/local-infer/README.md) 与 [apps/local-infer/docs/architecture.md](../apps/local-infer/docs/architecture.md)：
+* **主转写 + 原生场内说话人分离**：默认 `VibeVoice-ASR` GGUF（`Q4_K_M` ~4.59 GB / 可选 `Q8_0`，MIT）—— 走 CLI 子进程 24 kHz 单遍转写并原生输出场内说话人边界，请求结束即退出归还 100% 内存；可选 16 kHz 通用后端走托管 `crispasr --server` 并支持 `idle_unload_sec` 强杀回收，可选分离器 `foxnose`（CC-BY-4.0）或 `sortformer`（OpenMDW-1.1）。
+* **可选词级对齐**：`Qwen3-ForcedAligner-0.6B` GGUF（~504 MB，Apache-2.0）—— 仅对干净非占位符分段按 `<= 110 s` 16 kHz WAV 窗口运行 `--align-only`，遇占位符、`RC=10` 或超时/启动失败无损降级为段级时间戳。
+* **前置 VAD 与无状态声纹**：Rust 进程内通过 `ort` 动态加载 MIT `ONNX Runtime` 运行 MIT `Silero VAD ONNX`（5 分钟重叠流式 + 双门限近场过滤）与 Apache-2.0 `WeSpeaker` 256 维声纹提取。
 
-> **前期调研淘汰或归档备选记录**（保留供背景对照）：`FunASR SeACo-Paraformer` / `3D-Speaker` / `pyannote` 依赖庞大 Python + PyTorch 运行时或门禁 Token；`whisper.cpp` / `mlx-whisper` 在中文热词引导与长静音幻觉控制上弱于 `Silero VAD + Qwen3-ASR`；双插件动态路由在无真实第二套引擎需求前属于冗余抽象，因此收敛为单一固定 GGUF 三模型栈。
+> **历史演进与淘汰备选记录**（保留供背景对照）：早期第一版曾采用 `handy-computer/transcribe.cpp v0.6.0` C-ABI 动态库固定三模型栈（`silero-vad-v6.2-F32.gguf` + `Qwen3-ASR-1.7B-Q8_0.gguf` + `Nemotron-3-Diarization-BF16.gguf` + 10ms 轮次切片重转写），现已由托管 `CrispASR` 子进程栈替代以消除脆弱的 C-ABI 绑定与短切片重转写；`FunASR` / `3D-Speaker` / `pyannote` 因依赖 Python + PyTorch 运行时或门禁 Token 未采用。
 
 ### 4.4 部署拓扑与故障降级矩阵
 

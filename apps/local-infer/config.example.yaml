@@ -25,7 +25,7 @@ auth:
   api_key: ""
 
 # ==============================================================================
-# Advanced tuning (optional; defaults are tuned for 1-slot GPU serialization)
+# Advanced tuning (optional; defaults use CrispASR v0.8.61 + VibeVoice-ASR Q4_K_M)
 # ==============================================================================
 #
 # server:
@@ -36,60 +36,66 @@ auth:
 #   upload_timeout_sec: 120        # Aborts stalled uploads with 408 Request Timeout
 #   max_queue_size: 1              # FIFO queue absorbing burst requests; overflow -> 503 + Retry-After: 5
 #   ffmpeg_bin: "ffmpeg"           # Fallback decoder for Ogg/WebM/Opus/M4A/MP3/FLAC & non-16kHz WAV
-#   preload: false                 # Default false: lazy-load models on first non-silent request (~0.25s on SSD)
-#   idle_unload_sec: 180           # Unload idle models after 180s (3m) to free GPU/RAM; set 0 to keep resident
+#   preload: false                 # Default false: lazy-load/spawn on first non-silent request
+#   idle_unload_sec: 180           # Kill idle crispasr --server & drop cached ONNX sessions after 180s (0 disables)
 #   log_level: "info"              # trace | debug | info | warn | error
 #
 # models:
-#   # Directory storing downloaded weights (defaults to ~/.cache/heard-local-infer/models).
+#   # Directory storing downloaded GGUF/ONNX weights (defaults to ~/.cache/heard-local-infer/models).
 #   cache_dir: "/Users/you/.cache/heard-local-infer/models"
-#   # Optional directory (or file path) containing prebuilt libtranscribe.{dylib,so} / transcribe.dll.
-#   # When omitted, searches ./lib, ./transcribe-native, cache_dir/../native, and /usr/local/lib/heard-local-infer.
+#   # Optional directory containing prebuilt libonnxruntime.{dylib,so} / onnxruntime.dll.
 #   native_lib_dir: "/usr/local/lib/heard-local-infer"
+#   # Optional explicit path to the official prebuilt CrispASR v0.8.61 binary (MIT, zero Python).
+#   # When omitted, searches cache_dir/../crispasr/v0.8.61, PATH, /usr/local/bin, or auto-downloads.
+#   crispasr_bin: "/usr/local/bin/crispasr"
 #   auto_download: true
-#   # Model downloads read standard HF_ENDPOINT (default https://huggingface.co) and optional HF_TOKEN from system env.
-#   # Compute backend preference: auto | metal | cuda | vulkan | cpu | cpu_accel
-#   backend: "auto"
-#   # CPU worker threads for CPU-bound ops (0 = transcribe.cpp library default).
+#   # Model downloads read standard HF_ENDPOINT (default https://huggingface.co) and optional HF_TOKEN from env.
+#
+#   # CrispASR ASR backend:
+#   #   - "vibevoice" (default): runs via CLI subprocess (24 kHz native decode; avoids v0.8.61 --server 16k->24k bug)
+#   #   - 16 kHz backends (e.g. "qwen3", "qwen3-1.7b", "firered-asr", "parakeet"): runs via managed `crispasr --server`
+#   backend: "vibevoice"
+#   # CPU worker threads passed to CrispASR / ONNX Runtime (0 = runtime default).
 #   threads: 0
 #
-#   # Fixed 3-model ASR + diarization pipeline (transcribe.cpp v0.6.0):
-#   vad_repo: "handy-computer/silero-vad-v6.2-gguf"
-#   vad_file: "silero-vad-v6.2-F32.gguf"
-#   vad_path: "/optional/local/override/silero-vad-v6.2-F32.gguf"
+#   # Default MIT VibeVoice-ASR GGUF (Q4_K_M ~4.59 GB default; set model_file: "vibevoice-asr-q8_0.gguf" for ~9.01 GB Q8_0):
+#   model_repo: "cstr/vibevoice-asr-GGUF"
+#   model_file: "vibevoice-asr-q4_k.gguf"
+#   model_path: "/optional/local/override/vibevoice-asr-q4_k.gguf"
 #
-#   asr_repo: "handy-computer/qwen3-asr-1.7b-gguf"
-#   asr_file: "Qwen3-ASR-1.7B-Q8_0.gguf"
-#   asr_path: "/optional/local/override/Qwen3-ASR-1.7B-Q8_0.gguf"
+#   # Default Apache-2.0 Qwen3-ForcedAligner-0.6B GGUF (~504 MB) invoked via `--align-only` on clean
+#   # non-placeholder segments (with lossless fallback to segment timestamps on RC=10).
+#   # Set aligner_file: "" (and omit aligner_model_path) to disable word-level forced alignment.
+#   aligner_repo: "cstr/qwen3-forced-aligner-0.6b-GGUF"
+#   aligner_file: "qwen3-forced-aligner-0.6b-q4_k.gguf"
+#   aligner_model_path: "/optional/local/override/qwen3-forced-aligner-0.6b-q4_k.gguf"
 #
-#   diar_repo: "handy-computer/Nemotron-3-Diarization-gguf"
-#   diar_file: "Nemotron-3-Diarization-BF16.gguf"
-#   diar_path: "/optional/local/override/Nemotron-3-Diarization-BF16.gguf"
+#   # Diarization strategy:
+#   #   - "native"     (default): VibeVoice-ASR built-in diarization (MIT weights)
+#   #   - "foxnose"    : CrispASR WeSpeaker spectral clustering (uses wespeaker-resnet34-lm.gguf, CC-BY-4.0 weights)
+#   #   - "sortformer" : CrispASR Nemotron-3-Diarization post-processor (OpenMDW-1.1 weights)
+#   diarize_method: "native"
 #
-#   # Default Apache-2.0 WeSpeaker voiceprint ONNX model (used by speaker-embeddings endpoint):
+#   # MIT Silero VAD ONNX model (used by POST /v1/audio/vad, nearfield_filter, and voiceprint speech purification):
+#   vad_repo: "onnx-community/silero-vad"
+#   vad_file: "silero_vad.onnx"
+#   vad_path: "/optional/local/override/silero_vad.onnx"
+#
+#   # Default WeSpeaker voiceprint ONNX model (used by POST /v1/audio/speaker-embeddings):
 #   voiceprint_model_id: "wespeaker-cnceleb-resnet34-lm-v1"
 #   voiceprint_repo: "Wespeaker/wespeaker-cnceleb-resnet34-LM"
 #   voiceprint_file: "cnceleb_resnet34_LM.onnx"
 #   voiceprint_path: "/optional/local/override/cnceleb_resnet34_LM.onnx"
 #
 # pipeline:
-#   # Silero VAD v6.2 parameters:
+#   # Silero VAD parameters:
 #   vad_threshold: 0.5
 #   vad_min_speech_ms: 150
 #   vad_min_silence_ms: 800
 #   vad_speech_pad_ms: 200
-#   # Bounded VAD chunk packing & exact sample-index windowing:
-#   max_chunk_sec: 28.0
-#   merge_gap_sec: 3.0
-#   overlap_sec: 1.5
-#   # Nemotron 10ms turn-aligned re-transcription & post-alignment merging:
-#   turn_min_overlap_sec: 0.10
-#   turn_min_slice_sec: 0.08
-#   merge_pause_sec: 0.8
-#   max_merged_sec: 30.0
 #   # Acoustic dual-threshold near-field anchor filter (suppresses distant background office speech):
 #   nearfield_filter_mode: "request"  # request (follow form nearfield_filter; default false) | always | off
 #   nearfield_anchor_db: -24.0        # High threshold (50ms P90 dBFS) for near-field anchor speech [-80.0, 0.0]
-#   nearfield_anchor_min_ms: 400      # Minimum cumulative loud frame duration >= anchor_db (ms >= 0, excludes silence padding) to open ±window
+#   nearfield_anchor_min_ms: 400      # Minimum cumulative loud frame duration >= anchor_db (ms >= 0) to open ±window
 #   nearfield_keep_db: -34.0          # Low threshold (50ms P90 dBFS <= anchor_db) retained inside ±window [-90.0, 0.0]
 #   nearfield_window_sec: 45.0        # Bidirectional conversation activation window (±seconds) around anchors [0.0, 600.0]

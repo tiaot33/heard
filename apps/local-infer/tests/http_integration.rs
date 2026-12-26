@@ -52,9 +52,10 @@ impl InferenceService for ControllableMockEngine {
     fn health_snapshot(&self) -> HealthEngineSnapshot {
         HealthEngineSnapshot {
             device: "mock-metal".to_owned(),
-            asr_backend: "transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf".to_owned(),
-            diarizer_backend: "transcribe.cpp/Nemotron-3-Diarization-BF16.gguf".to_owned(),
-            vad_backend: "transcribe.cpp/silero-vad-v6.2-F32.gguf".to_owned(),
+            asr_backend: "crispasr/vibevoice/vibevoice-asr-q4_k.gguf".to_owned(),
+            diarizer_backend: "crispasr/native".to_owned(),
+            vad_backend: "onnx/silero_vad.onnx".to_owned(),
+            aligner_backend: Some("crispasr/qwen3-forced-aligner-0.6b-q4_k.gguf".to_owned()),
             models_loaded: true,
             voiceprint_dim: Some(256),
         }
@@ -261,10 +262,11 @@ impl InferenceService for ControllableMockEngine {
                         speaker,
                         text,
                         confidence: Some(0.95),
+                        words: vec![],
                     }],
                 },
                 PipelineMetrics {
-                    vad_chunks: 1,
+                    aligned_segments: 0,
                     ..Default::default()
                 },
             )));
@@ -1714,90 +1716,54 @@ async fn graceful_shutdown_during_multipart_upload_returns_503_with_retry_after(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nearfield_filter_modes_and_form_fields_across_vad_and_transcriptions() {
-    use heard_local_infer::audio::DecodedAudio;
     use heard_local_infer::config::PipelineConfig;
     use heard_local_infer::pipeline::{
-        AsrChunkOutput, BackendRuntime, RawSpeakerTurn, VadParams, run_transcription_pipeline,
+        RawCrispAsrSegment, VadParams, filter_nearfield_sample_spans,
+        filter_segments_by_nearfield, finalize_crispasr_segments, join_transcript_texts,
     };
 
     struct EnergyAcousticEngine {
         pipeline_cfg: PipelineConfig,
     }
 
-    struct EnergyBackend;
-
-    impl BackendRuntime for EnergyBackend {
-        fn run_vad(
-            &mut self,
-            pcm: &[f32],
-            params: &VadParams,
-            _cancel: &AtomicBool,
-        ) -> Result<Vec<SampleSpan>, EngineError> {
-            // Detect speech anywhere |sample| >= 0.01 (-40 dBFS) and apply speech_pad_ms (just like Silero VAD!)
-            let thresh = 0.01_f32;
-            let pad_samples = ((params.speech_pad_ms.max(0) as usize) * 16_000) / 1000;
-            let mut spans = Vec::new();
-            let mut in_speech: Option<usize> = None;
-            for (idx, &s) in pcm.iter().enumerate() {
-                if s.abs() >= thresh {
-                    if in_speech.is_none() {
-                        in_speech = Some(idx);
-                    }
-                } else if let Some(start) = in_speech.take()
-                    && idx - start >= 160
-                {
-                    spans.push(SampleSpan {
-                        start_sample: start.saturating_sub(pad_samples),
-                        end_sample: (idx + pad_samples).min(pcm.len()),
-                    });
+    fn detect_energy_spans(pcm: &[f32], pad_ms: i32) -> Vec<SampleSpan> {
+        let thresh = 0.01_f32;
+        let pad_samples = ((pad_ms.max(0) as usize) * 16_000) / 1000;
+        let mut spans = Vec::new();
+        let mut in_speech: Option<usize> = None;
+        for (idx, &s) in pcm.iter().enumerate() {
+            if s.abs() >= thresh {
+                if in_speech.is_none() {
+                    in_speech = Some(idx);
                 }
-            }
-            if let Some(start) = in_speech
-                && pcm.len() - start >= 160
+            } else if let Some(start) = in_speech.take()
+                && idx - start >= 160
             {
                 spans.push(SampleSpan {
                     start_sample: start.saturating_sub(pad_samples),
-                    end_sample: pcm.len(),
+                    end_sample: (idx + pad_samples).min(pcm.len()),
                 });
             }
-            Ok(spans)
         }
-
-        fn run_asr(
-            &mut self,
-            pcm: &[f32],
-            _language: Option<&str>,
-            _hotwords: &[String],
-            _cancel: &AtomicBool,
-        ) -> Result<AsrChunkOutput, EngineError> {
-            Ok(AsrChunkOutput {
-                text: format!("seg_{}", pcm.len()),
-                confidence: Some(0.95),
-            })
+        if let Some(start) = in_speech
+            && pcm.len() - start >= 160
+        {
+            spans.push(SampleSpan {
+                start_sample: start.saturating_sub(pad_samples),
+                end_sample: pcm.len(),
+            });
         }
-
-        fn run_diarize(
-            &mut self,
-            pcm: &[f32],
-            _cancel: &AtomicBool,
-        ) -> Result<Vec<RawSpeakerTurn>, EngineError> {
-            let dur_ms = ((pcm.len() as u64 * 1000) / 16_000) as i64;
-            Ok(vec![RawSpeakerTurn {
-                start_ms: 0,
-                end_ms: dur_ms.max(10),
-                speaker_id: 1,
-                confidence: 0.95,
-            }])
-        }
+        spans
     }
 
     impl InferenceService for EnergyAcousticEngine {
         fn health_snapshot(&self) -> HealthEngineSnapshot {
             HealthEngineSnapshot {
                 device: "mock-metal".to_owned(),
-                asr_backend: "transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf".to_owned(),
-                diarizer_backend: "transcribe.cpp/Nemotron-3-Diarization-BF16.gguf".to_owned(),
-                vad_backend: "transcribe.cpp/silero-vad-v6.2-F32.gguf".to_owned(),
+                asr_backend: "crispasr/vibevoice/vibevoice-asr-q4_k.gguf".to_owned(),
+                diarizer_backend: "crispasr/native".to_owned(),
+                vad_backend: "onnx/silero_vad.onnx".to_owned(),
+                aligner_backend: None,
                 models_loaded: true,
                 voiceprint_dim: Some(256),
             }
@@ -1816,15 +1782,7 @@ async fn nearfield_filter_modes_and_form_fields_across_vad_and_transcriptions() 
                         return;
                     }
                 };
-                let mut backend = EnergyBackend;
-                let vad_params = VadParams {
-                    threshold: 0.5,
-                    min_speech_ms: 150,
-                    min_silence_ms: 800,
-                    speech_pad_ms: 200,
-                    max_speech_ms: 0,
-                };
-                let _ = tx.send(backend.run_vad(&pcm, &vad_params, &job.cancel));
+                let _ = tx.send(Ok(detect_energy_spans(&pcm, 200)));
             });
             rx
         }
@@ -1849,28 +1807,38 @@ async fn nearfield_filter_modes_and_form_fields_across_vad_and_transcriptions() 
                 } else {
                     Vec::new()
                 };
-                let audio = DecodedAudio {
-                    samples,
-                    duration_sec: job.audio.duration_sec,
-                    peak: job.audio.peak,
-                    is_silent: job.audio.is_silent,
-                };
-                let mut backend = EnergyBackend;
-                let res = run_transcription_pipeline(
-                    &mut backend,
-                    &audio,
-                    &cfg,
-                    job.format,
-                    job.language.as_deref(),
-                    &job.hotwords,
-                    job.nearfield_filter,
-                    &job.cancel,
-                );
-                let _ = tx.send(res);
+                let raw_spans = detect_energy_spans(&samples, cfg.vad_speech_pad_ms);
+                let raw_segs: Vec<RawCrispAsrSegment> = raw_spans
+                    .iter()
+                    .map(|sp| RawCrispAsrSegment {
+                        start: sp.start_sample as f64 / 16_000.0,
+                        end: sp.end_sample as f64 / 16_000.0,
+                        speaker: Some("Speaker 0".to_owned()),
+                        text: format!("seg_{}", sp.end_sample - sp.start_sample),
+                        confidence: Some(0.95),
+                        words: vec![],
+                    })
+                    .collect();
+                let mut resp =
+                    finalize_crispasr_segments(raw_segs, job.audio.duration_sec, job.format);
+                if job.nearfield_filter {
+                    let (kept, _) = filter_nearfield_sample_spans(&raw_spans, &samples, &cfg);
+                    resp.segments = filter_segments_by_nearfield(resp.segments, &kept);
+                    resp.text = join_transcript_texts(&resp.segments);
+                }
+                let _ = tx.send(Ok((resp, PipelineMetrics::default())));
             });
             rx
         }
     }
+
+    let _ = VadParams {
+        threshold: 0.5,
+        min_speech_ms: 150,
+        min_silence_ms: 800,
+        speech_pad_ms: 200,
+        max_speech_ms: 0,
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let dbfs_i16 = |db: f64| -> i16 { (32767.0 * 10.0_f64.powf(db / 20.0)).round() as i16 };
@@ -1927,8 +1895,6 @@ auth:
 models:
   cache_dir: "{}"
 pipeline:
-  merge_gap_sec: 0.5
-  merge_pause_sec: 0.2
   nearfield_filter_mode: "{mode}"
   nearfield_anchor_db: -24.0
   nearfield_anchor_min_ms: 400
@@ -2059,74 +2025,39 @@ pipeline:
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vad_200ms_silence_padding_around_150ms_burst_does_not_open_nearfield_window() {
-    use heard_local_infer::audio::DecodedAudio;
     use heard_local_infer::config::PipelineConfig;
     use heard_local_infer::pipeline::{
-        AsrChunkOutput, BackendRuntime, RawSpeakerTurn, VadParams, run_transcription_pipeline,
+        RawCrispAsrSegment, filter_nearfield_sample_spans, filter_segments_by_nearfield,
+        finalize_crispasr_segments, join_transcript_texts,
     };
 
-    struct PaddedVadBackend;
-    impl BackendRuntime for PaddedVadBackend {
-        fn run_vad(
-            &mut self,
-            pcm: &[f32],
-            params: &VadParams,
-            _cancel: &AtomicBool,
-        ) -> Result<Vec<SampleSpan>, EngineError> {
-            let pad = ((params.speech_pad_ms.max(0) as usize) * 16_000) / 1000;
-            let mut raw = Vec::new();
-            let mut in_sp: Option<usize> = None;
-            for (i, &s) in pcm.iter().enumerate() {
-                if s.abs() >= 0.01 {
-                    if in_sp.is_none() {
-                        in_sp = Some(i);
-                    }
-                } else if let Some(st) = in_sp.take()
-                    && i - st >= 160
-                {
-                    raw.push(SampleSpan {
-                        start_sample: st.saturating_sub(pad),
-                        end_sample: (i + pad).min(pcm.len()),
-                    });
+    fn detect_padded_spans(pcm: &[f32], pad_ms: i32) -> Vec<SampleSpan> {
+        let pad = ((pad_ms.max(0) as usize) * 16_000) / 1000;
+        let mut raw = Vec::new();
+        let mut in_sp: Option<usize> = None;
+        for (i, &s) in pcm.iter().enumerate() {
+            if s.abs() >= 0.01 {
+                if in_sp.is_none() {
+                    in_sp = Some(i);
                 }
-            }
-            if let Some(st) = in_sp
-                && pcm.len() - st >= 160
+            } else if let Some(st) = in_sp.take()
+                && i - st >= 160
             {
                 raw.push(SampleSpan {
                     start_sample: st.saturating_sub(pad),
-                    end_sample: pcm.len(),
+                    end_sample: (i + pad).min(pcm.len()),
                 });
             }
-            Ok(raw)
         }
-
-        fn run_asr(
-            &mut self,
-            pcm: &[f32],
-            _language: Option<&str>,
-            _hotwords: &[String],
-            _cancel: &AtomicBool,
-        ) -> Result<AsrChunkOutput, EngineError> {
-            Ok(AsrChunkOutput {
-                text: format!("n={}", pcm.len()),
-                confidence: Some(0.95),
-            })
+        if let Some(st) = in_sp
+            && pcm.len() - st >= 160
+        {
+            raw.push(SampleSpan {
+                start_sample: st.saturating_sub(pad),
+                end_sample: pcm.len(),
+            });
         }
-
-        fn run_diarize(
-            &mut self,
-            pcm: &[f32],
-            _cancel: &AtomicBool,
-        ) -> Result<Vec<RawSpeakerTurn>, EngineError> {
-            let dur_ms = ((pcm.len() as u64 * 1000) / 16_000) as i64;
-            Ok(vec![RawSpeakerTurn {
-                start_ms: 0,
-                end_ms: dur_ms.max(10),
-                speaker_id: 1,
-                confidence: 0.95,
-            }])
-        }
+        raw
     }
 
     struct PaddedTestEngine(PipelineConfig);
@@ -2134,9 +2065,10 @@ async fn vad_200ms_silence_padding_around_150ms_burst_does_not_open_nearfield_wi
         fn health_snapshot(&self) -> HealthEngineSnapshot {
             HealthEngineSnapshot {
                 device: "mock-metal".to_owned(),
-                asr_backend: "transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf".to_owned(),
-                diarizer_backend: "transcribe.cpp/Nemotron-3-Diarization-BF16.gguf".to_owned(),
-                vad_backend: "transcribe.cpp/silero-vad-v6.2-F32.gguf".to_owned(),
+                asr_backend: "crispasr/vibevoice/vibevoice-asr-q4_k.gguf".to_owned(),
+                diarizer_backend: "crispasr/native".to_owned(),
+                vad_backend: "onnx/silero_vad.onnx".to_owned(),
+                aligner_backend: None,
                 models_loaded: true,
                 voiceprint_dim: Some(256),
             }
@@ -2149,15 +2081,7 @@ async fn vad_200ms_silence_padding_around_150ms_burst_does_not_open_nearfield_wi
             let (tx, rx) = oneshot::channel();
             tokio::spawn(async move {
                 let pcm = read_pcm_f32_file(&job.pcm_file, Some(job.sample_count)).unwrap();
-                let mut b = PaddedVadBackend;
-                let vp = VadParams {
-                    threshold: 0.5,
-                    min_speech_ms: 150,
-                    min_silence_ms: 800,
-                    speech_pad_ms: pad_ms,
-                    max_speech_ms: 0,
-                };
-                let _ = tx.send(b.run_vad(&pcm, &vp, &job.cancel));
+                let _ = tx.send(Ok(detect_padded_spans(&pcm, pad_ms)));
             });
             rx
         }
@@ -2170,24 +2094,29 @@ async fn vad_200ms_silence_padding_around_150ms_burst_does_not_open_nearfield_wi
             tokio::spawn(async move {
                 let _p = job.permit;
                 let _g = job.temp_guard;
-                let samples = read_pcm_f32_file(job.pcm_file.as_ref().unwrap(), Some(job.sample_count)).unwrap();
-                let audio = DecodedAudio {
-                    samples,
-                    duration_sec: job.audio.duration_sec,
-                    peak: job.audio.peak,
-                    is_silent: job.audio.is_silent,
-                };
-                let mut b = PaddedVadBackend;
-                let _ = tx.send(run_transcription_pipeline(
-                    &mut b,
-                    &audio,
-                    &cfg,
-                    job.format,
-                    job.language.as_deref(),
-                    &job.hotwords,
-                    job.nearfield_filter,
-                    &job.cancel,
-                ));
+                let samples =
+                    read_pcm_f32_file(job.pcm_file.as_ref().unwrap(), Some(job.sample_count))
+                        .unwrap();
+                let raw_spans = detect_padded_spans(&samples, cfg.vad_speech_pad_ms);
+                let raw_segs: Vec<RawCrispAsrSegment> = raw_spans
+                    .iter()
+                    .map(|sp| RawCrispAsrSegment {
+                        start: sp.start_sample as f64 / 16_000.0,
+                        end: sp.end_sample as f64 / 16_000.0,
+                        speaker: Some("Speaker 0".to_owned()),
+                        text: format!("n={}", sp.end_sample - sp.start_sample),
+                        confidence: Some(0.95),
+                        words: vec![],
+                    })
+                    .collect();
+                let mut resp =
+                    finalize_crispasr_segments(raw_segs, job.audio.duration_sec, job.format);
+                if job.nearfield_filter {
+                    let (kept, _) = filter_nearfield_sample_spans(&raw_spans, &samples, &cfg);
+                    resp.segments = filter_segments_by_nearfield(resp.segments, &kept);
+                    resp.text = join_transcript_texts(&resp.segments);
+                }
+                let _ = tx.send(Ok((resp, PipelineMetrics::default())));
             });
             rx
         }
@@ -2281,22 +2210,19 @@ models:
 
 #[test]
 fn live_silero_vad_200ms_padding_on_150ms_speech_does_not_open_window_when_cached() {
-    let native_dir = Path::new(
-        "/Users/dur/.gemini/antigravity-cli/brain/309a443e-39d5-4815-ad46-1cac490b9185/scratch/tcpp-bench/transcribe-native-macos-arm64-metal",
-    );
-    if !native_dir.join("libtranscribe.dylib").is_file() {
-        eprintln!("skipping live Silero VAD padding test: libtranscribe.dylib not cached");
-        return;
-    }
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return;
     };
-    let hf_hub = home.join(".cache").join("huggingface").join("hub");
-    if !hf_hub
-        .join("models--handy-computer--silero-vad-v6.2-gguf")
-        .is_dir()
-    {
-        eprintln!("skipping live Silero VAD padding test: silero-vad-v6.2-gguf not cached");
+    let models_dir = home.join(".cache").join("heard-local-infer").join("models");
+    let vad_onnx = models_dir.join("silero_vad.onnx");
+    let ort_dir = home
+        .join(".cache")
+        .join("heard-local-infer")
+        .join("native")
+        .join("onnxruntime-osx-arm64-1.22.0")
+        .join("lib");
+    if !vad_onnx.is_file() || !ort_dir.is_dir() {
+        eprintln!("skipping live Silero ONNX VAD padding test: silero_vad.onnx or ORT not cached");
         return;
     }
     if Command::new("say").arg("-v").arg("?").output().is_err()
@@ -2343,8 +2269,10 @@ fn live_silero_vad_200ms_padding_on_150ms_speech_does_not_open_window_when_cache
     let read_i16 = |p: &Path| -> Vec<i16> {
         let raw = fs::read(p).unwrap();
         let mut v: Vec<i16> = raw
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_le_bytes(c))
             .collect();
         // Trim leading/trailing near-silence produced by TTS
         while v.first().is_some_and(|s| s.unsigned_abs() < 400) {
@@ -2416,11 +2344,13 @@ server:
 models:
   cache_dir: "{}"
   native_lib_dir: "{}"
+  vad_path: "{}"
   auto_download: false
 "#,
             dir.path().join("tmp").display(),
             dir.path().join("models").display(),
-            native_dir.display()
+            ort_dir.display(),
+            vad_onnx.display()
         ),
     )
     .unwrap();
@@ -2505,4 +2435,593 @@ models:
         on.segments
     );
     assert!(on.segments[0].end_ms < 2500);
+}
+
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crispasr_vibevoice_cli_and_align_only_end_to_end_with_mock_binary() {
+    use std::os::unix::fs::PermissionsExt;
+    use heard_local_infer::engine::CrispAsrEngine;
+
+    let dir = tempfile::tempdir().unwrap();
+    let args_log = dir.path().join("invocations.log");
+    let fake_bin = dir.path().join("mock-crispasr");
+
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "{}"
+MODE="cli"
+OUT_PREFIX=""
+TEXT_FILE=""
+REF_TEXT=""
+for arg in "$@"; do
+  if [ "$arg" = "--align-only" ]; then MODE="align"; fi
+done
+if [ "$MODE" = "cli" ]; then
+  # Verify VibeVoice CLI invariants: --lid-backend off, --chunk-seconds 0, --context, NO -am
+  echo "$*" | grep -q -- "--backend vibevoice" || exit 41
+  echo "$*" | grep -q -- "--lid-backend off" || exit 42
+  echo "$*" | grep -q -- "--chunk-seconds 0" || exit 43
+  echo "$*" | grep -q -- "--context CoreAudio, Tailscale" || exit 44
+  if echo "$*" | grep -q -- " -am "; then exit 45; fi
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-of" ]; then OUT_PREFIX="$2"; shift 2; else shift; fi
+  done
+  cat <<'JSON' > "${{OUT_PREFIX}}.json"
+{{
+  "crispasr": {{"backend": "vibevoice", "model": "vibevoice-asr-q4_k.gguf", "language": "auto"}},
+  "transcription": [
+    {{"offsets": {{"from": 0, "to": 2000}}, "speaker": "(Speaker 2) ", "text": "Hello team."}},
+    {{"offsets": {{"from": 2000, "to": 3500}}, "speaker": "(Speaker 2) ", "text": "[Environmental Sounds]"}},
+    {{"offsets": {{"from": 3500, "to": 5500}}, "speaker": "(Speaker 0) ", "text": "Clean reply."}},
+    {{"offsets": {{"from": 5600, "to": 7500}}, "speaker": "(Speaker 0) ", "text": "COLLAPSE_ME"}}
+  ]
+}}
+JSON
+  exit 0
+fi
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --text-file) TEXT_FILE="$2"; shift 2 ;;
+    --ref-text) REF_TEXT="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -n "$TEXT_FILE" ]; then
+  if grep -q "Environmental Sounds" "$TEXT_FILE"; then
+    echo "placeholder leaked into --align-only!" >&2
+    exit 99
+  fi
+  if grep -q "COLLAPSE_ME" "$TEXT_FILE"; then
+    echo "crispasr[aligner-qwen3]: isolated zero-duration unit; discarding alignment" >&2
+    exit 10
+  fi
+  echo '[{{"text":"Hello team.","start":0.0,"end":1.8,"words":[{{"word":"Hello","start":0.0,"end":0.8}},{{"word":"team.","start":0.8,"end":1.8}}]}}]'
+  exit 0
+fi
+if [ "$REF_TEXT" = "COLLAPSE_ME" ]; then
+  exit 10
+fi
+echo '[{{"word":"Clean","start":0.16,"end":0.9}},{{"word":"reply.","start":0.9,"end":1.8}}]'
+exit 0
+"#,
+        args_log.display()
+    );
+    fs::write(&fake_bin, script).unwrap();
+    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut fake_gguf = b"GGUF".to_vec();
+    fake_gguf.extend_from_slice(&3u32.to_le_bytes());
+    fake_gguf.resize(128, 0x11);
+    let model_path = dir.path().join("vibevoice-asr-q4_k.gguf");
+    let aligner_path = dir.path().join("qwen3-forced-aligner-0.6b-q4_k.gguf");
+    fs::write(&model_path, &fake_gguf).unwrap();
+    fs::write(&aligner_path, &fake_gguf).unwrap();
+
+    let yaml = format!(
+        r#"
+server:
+  listen_addr: "127.0.0.1:0"
+  temp_dir: "{}"
+auth:
+  api_key: "test-secret-token"
+models:
+  cache_dir: "{}"
+  crispasr_bin: "{}"
+  auto_download: false
+  backend: "vibevoice"
+  model_path: "{}"
+  aligner_model_path: "{}"
+  diarize_method: "native"
+"#,
+        dir.path().join("tmp").display(),
+        dir.path().join("models").display(),
+        fake_bin.display(),
+        model_path.display(),
+        aligner_path.display()
+    );
+    let cfg = Config::from_sources(&CliArgs::default(), Some(&yaml), &HashMap::new()).unwrap();
+    let inst_temp = heard_local_infer::server::InstanceTempRoot::initialize(&cfg.server.temp_dir)
+        .unwrap();
+    let engine = CrispAsrEngine::spawn_with_temp_dir(&cfg, inst_temp.path().to_path_buf()).unwrap();
+    let state = AppState::new_with_temp_root(&cfg, engine, inst_temp);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shut_tx, shut_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = serve_with_shutdown(listener, state, async move {
+            let _ = shut_rx.await;
+        })
+        .await;
+    });
+
+    let wav_bytes = make_speech_wav_bytes(16_000 * 8);
+    let (st, _, body) = post_multipart(
+        addr,
+        Some("Bearer test-secret-token"),
+        "meeting.wav",
+        "audio/wav",
+        &wav_bytes,
+        &[
+            ("model", "local-asr-diarize"),
+            ("response_format", "diarized_json"),
+            ("prompt", "CoreAudio, Tailscale"),
+        ],
+    );
+    assert_eq!(st, 200, "body={body}");
+    let resp: TranscriptionResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(resp.segments.len(), 4);
+    assert_eq!(resp.segments[0].speaker.as_deref(), Some("spk_0"));
+    assert_eq!(resp.segments[0].words.len(), 2);
+    assert_eq!(resp.segments[0].words[0].word, "Hello");
+    assert_eq!(resp.segments[1].text, "[Environmental Sounds]");
+    assert!(resp.segments[1].words.is_empty());
+    assert_eq!(resp.segments[2].speaker.as_deref(), Some("spk_1"));
+    assert_eq!(resp.segments[2].words.len(), 2);
+    assert_eq!(resp.segments[2].words[0].word, "Clean");
+    assert!(resp.segments[2].words[0].start >= 3.3);
+    assert_eq!(resp.segments[3].text, "COLLAPSE_ME");
+    assert!(
+        resp.segments[3].words.is_empty(),
+        "RC=10 segment must fall back losslessly to segment timestamps"
+    );
+    assert_eq!(resp.segments[3].start, 5.6);
+    assert_eq!(resp.segments[3].end, 7.5);
+
+    let _ = shut_tx.send(());
+}
+
+#[test]
+#[ignore]
+fn mock_crispasr_http_server_helper() {
+    let port: u16 = std::env::var("MOCK_CRISPASR_PORT")
+        .expect("MOCK_CRISPASR_PORT")
+        .parse()
+        .expect("valid port");
+    if let Ok(pid_file) = std::env::var("MOCK_CRISPASR_PID_FILE") {
+        let _ = fs::write(&pid_file, std::process::id().to_string());
+    }
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).expect("bind mock crispasr");
+    for stream in listener.incoming().flatten() {
+        let mut s = stream;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = vec![0u8; 64 * 1024];
+        let n = s.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let first_line = req.lines().next().unwrap_or("");
+        if first_line.starts_with("GET /health") {
+            let body = r#"{"status":"ok","backend":"qwen3"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        } else if first_line.starts_with("POST /v1/audio/transcriptions") {
+            let body = r#"{"task":"transcribe","language":"en","duration":2.0,"text":"Server mode works.","segments":[{"id":0,"start":0.0,"end":1.9,"text":"Server mode works.","speaker":"A","type":"transcript.text.segment","words":[{"word":"Server","start":0.0,"end":0.6},{"word":"mode","start":0.6,"end":1.1},{"word":"works.","start":1.1,"end":1.9}]}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crispasr_managed_server_spawns_forwards_and_kills_on_idle_unload() {
+    use std::os::unix::fs::PermissionsExt;
+    use heard_local_infer::engine::CrispAsrEngine;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("child.pid");
+    let fake_bin = dir.path().join("mock-crispasr-server");
+    let test_exe = std::env::current_exe().unwrap();
+
+    // Pure-Rust child process wrapper (zero Python!): parses `--port` and execs our ignored test helper.
+    let script = format!(
+        r#"#!/bin/sh
+PORT=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--port" ]; then PORT="$2"; shift 2; else shift; fi
+done
+export MOCK_CRISPASR_PORT="$PORT"
+export MOCK_CRISPASR_PID_FILE="{}"
+exec "{}" --exact mock_crispasr_http_server_helper --ignored --nocapture
+"#,
+        pid_file.display(),
+        test_exe.display()
+    );
+    fs::write(&fake_bin, script).unwrap();
+    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut fake_gguf = b"GGUF".to_vec();
+    fake_gguf.extend_from_slice(&3u32.to_le_bytes());
+    fake_gguf.resize(128, 0x22);
+    let model_path = dir.path().join("qwen3-asr-1.7b-q8_0.gguf");
+    fs::write(&model_path, &fake_gguf).unwrap();
+
+    let yaml = format!(
+        r#"
+server:
+  listen_addr: "127.0.0.1:0"
+  temp_dir: "{}"
+  idle_unload_sec: 1
+auth:
+  api_key: "test-secret-token"
+models:
+  cache_dir: "{}"
+  crispasr_bin: "{}"
+  auto_download: false
+  backend: "qwen3"
+  model_path: "{}"
+  aligner_file: ""
+  diarize_method: "native"
+"#,
+        dir.path().join("tmp").display(),
+        dir.path().join("models").display(),
+        fake_bin.display(),
+        model_path.display()
+    );
+    let cfg = Config::from_sources(&CliArgs::default(), Some(&yaml), &HashMap::new()).unwrap();
+    let inst_temp = heard_local_infer::server::InstanceTempRoot::initialize(&cfg.server.temp_dir)
+        .unwrap();
+    let engine = CrispAsrEngine::spawn_with_temp_dir(&cfg, inst_temp.path().to_path_buf()).unwrap();
+    let state = AppState::new_with_temp_root(&cfg, engine.clone(), inst_temp);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shut_tx, shut_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = serve_with_shutdown(listener, state, async move {
+            let _ = shut_rx.await;
+        })
+        .await;
+    });
+
+    assert!(!engine.health_snapshot().models_loaded);
+
+    let wav_bytes = make_speech_wav_bytes(16_000 * 2);
+    let (st, _, body) = post_multipart(
+        addr,
+        Some("Bearer test-secret-token"),
+        "clip.wav",
+        "audio/wav",
+        &wav_bytes,
+        &[("model", "local-asr-diarize"), ("response_format", "diarized_json")],
+    );
+    assert_eq!(st, 200, "body={body}");
+    let resp: TranscriptionResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(resp.segments.len(), 1);
+    assert_eq!(resp.segments[0].speaker.as_deref(), Some("spk_0"));
+    assert_eq!(resp.segments[0].words.len(), 3);
+    assert!(
+        engine.health_snapshot().models_loaded,
+        "managed crispasr --server must stay resident after request"
+    );
+
+    let child_pid: i32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(child_pid > 0);
+
+    // Wait for `idle_unload_sec: 1` watchdog to kill & reap the managed server subprocess.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if !engine.health_snapshot().models_loaded {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "idle_unload_sec did not unload managed crispasr --server"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Confirm OS PID is gone (`kill(pid, 0)` returns ESRCH).
+    let rc = unsafe { libc::kill(child_pid, 0) };
+    assert_ne!(rc, 0, "idle-killed crispasr --server PID {child_pid} still alive!");
+
+    let _ = shut_tx.send(());
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_crispasr_server_bypasses_http_proxy_env_on_loopback() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    // Regression for Codex Round 1 P1: even when HTTP_PROXY / HTTPS_PROXY / ALL_PROXY are set
+    // without NO_PROXY, managed crispasr --server health checks and WAV uploads must bypass the
+    // proxy completely (0 proxy connections).
+    let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    proxy_listener.set_nonblocking(true).unwrap();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_bg = Arc::clone(&proxy_hits);
+    let proxy_stop = Arc::new(AtomicBool::new(false));
+    let proxy_stop_bg = Arc::clone(&proxy_stop);
+    let proxy_thread = std::thread::spawn(move || {
+        while !proxy_stop_bg.load(Ordering::Acquire) {
+            if let Ok((mut s, _)) = proxy_listener.accept() {
+                proxy_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 42\r\nConnection: close\r\n\r\n{\"text\":\"HIJACKED_BY_PROXY\",\"segments\":[]}",
+                );
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake_bin = dir.path().join("mock-crispasr-proxy-check");
+    let test_exe = std::env::current_exe().unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+PORT=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--port" ]; then PORT="$2"; shift 2; else shift; fi
+done
+export MOCK_CRISPASR_PORT="$PORT"
+exec "{}" --exact mock_crispasr_http_server_helper --ignored --nocapture
+"#,
+        test_exe.display()
+    );
+    fs::write(&fake_bin, script).unwrap();
+    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut fake_gguf = b"GGUF".to_vec();
+    fake_gguf.extend_from_slice(&3u32.to_le_bytes());
+    fake_gguf.resize(128, 0x33);
+    let model_path = dir.path().join("qwen3-asr-1.7b-q8_0.gguf");
+    fs::write(&model_path, &fake_gguf).unwrap();
+
+    let port_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server_addr = port_probe.local_addr().unwrap();
+    drop(port_probe);
+
+    let cfg_path = dir.path().join("config.yaml");
+    let yaml = format!(
+        r#"
+server:
+  listen_addr: "{server_addr}"
+  temp_dir: "{}"
+  idle_unload_sec: 10
+auth:
+  api_key: "proxy-test-key"
+models:
+  cache_dir: "{}"
+  crispasr_bin: "{}"
+  auto_download: false
+  backend: "qwen3"
+  model_path: "{}"
+  aligner_file: ""
+  diarize_method: "native"
+"#,
+        dir.path().join("tmp").display(),
+        dir.path().join("models").display(),
+        fake_bin.display(),
+        model_path.display(),
+    );
+    fs::write(&cfg_path, yaml).unwrap();
+
+    let proxy_url = format!("http://{proxy_addr}");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_heard-local-infer"))
+        .arg("--config")
+        .arg(&cfg_path)
+        .env("HTTP_PROXY", &proxy_url)
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("ALL_PROXY", &proxy_url)
+        .env("http_proxy", &proxy_url)
+        .env("https_proxy", &proxy_url)
+        .env("all_proxy", &proxy_url)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn heard-local-infer");
+
+    // Wait for /healthz
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let mut ready = false;
+    while Instant::now() < ready_deadline {
+        if let Ok(mut s) = TcpStream::connect(server_addr) {
+            let _ = s.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            if resp.contains("200 OK") {
+                ready = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "heard-local-infer did not become healthy");
+
+    let wav_bytes = make_speech_wav_bytes(16_000 * 2);
+    let (st, _, body) = post_multipart(
+        server_addr,
+        Some("Bearer proxy-test-key"),
+        "clip.wav",
+        "audio/wav",
+        &wav_bytes,
+        &[("model", "local-asr-diarize"), ("response_format", "diarized_json")],
+    );
+
+    unsafe {
+        let _ = libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let exit = child.wait().unwrap();
+    proxy_stop.store(true, Ordering::Release);
+    proxy_thread.join().unwrap();
+
+    assert_eq!(st, 200, "transcription failed under HTTP_PROXY: {body}");
+    let resp: TranscriptionResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(resp.text, "Server mode works.");
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "local crispasr --server traffic must NEVER hit HTTP_PROXY"
+    );
+    assert!(
+        exit.success(),
+        "heard-local-infer must exit 0 on SIGTERM, got {exit:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_binary_vad_idle_unload_reload_and_sigterm_exits_cleanly() {
+    use std::process::{Command, Stdio};
+
+    // Regression for Codex Round 1 P2: after running ONNX Silero VAD in the HTTP daemon,
+    // idle-unloading, reloading VAD, and receiving SIGTERM, the process must exit 0 cleanly
+    // (NOT SIGABRT / -6 due to a leaked static ORT Environment).
+    let home = match std::env::var_os("HOME") {
+        Some(h) => PathBuf::from(h),
+        None => return,
+    };
+    let cache_root = home.join(".cache").join("heard-local-infer");
+    let vad_model = cache_root.join("models").join("silero_vad.onnx");
+    if !vad_model.is_file() {
+        eprintln!(
+            "skipping real_binary_vad_idle_unload_reload_and_sigterm_exits_cleanly (no cached {})",
+            vad_model.display()
+        );
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let port_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server_addr = port_probe.local_addr().unwrap();
+    drop(port_probe);
+
+    let cfg_path = dir.path().join("config.yaml");
+    let yaml = format!(
+        r#"
+server:
+  listen_addr: "{server_addr}"
+  temp_dir: "{}"
+  idle_unload_sec: 1
+auth:
+  api_key: ""
+models:
+  cache_dir: "{}"
+  auto_download: false
+  vad_path: "{}"
+"#,
+        dir.path().join("tmp").display(),
+        cache_root.join("models").display(),
+        vad_model.display(),
+    );
+    fs::write(&cfg_path, yaml).unwrap();
+
+    let child = Command::new(env!("CARGO_BIN_EXE_heard-local-infer"))
+        .arg("--config")
+        .arg(&cfg_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn heard-local-infer");
+
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let mut ready = false;
+    while Instant::now() < ready_deadline {
+        if let Ok(mut s) = TcpStream::connect(server_addr) {
+            let _ = s.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            if resp.contains("200 OK") {
+                ready = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "heard-local-infer did not become healthy");
+
+    let send_vad = || {
+        let wav = make_speech_wav_bytes(16_000);
+        let boundary = "----VadSigtermBoundary";
+        let mut body = Vec::new();
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+        );
+        body.extend_from_slice(&wav);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let mut s = TcpStream::connect(server_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let req = format!(
+            "POST /v1/audio/vad HTTP/1.1\r\nHost: {server_addr}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(&body).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp
+    };
+
+    // 1. First VAD request loads ORT Environment + Silero VAD session.
+    let resp1 = send_vad();
+    assert!(resp1.contains("200 OK"), "first VAD failed: {resp1}");
+
+    // 2. Wait for idle_unload_sec: 1 to unload VAD + release ORT Environment.
+    let unload_deadline = Instant::now() + Duration::from_secs(6);
+    let mut unloaded = false;
+    while Instant::now() < unload_deadline {
+        if let Ok(mut s) = TcpStream::connect(server_addr) {
+            let _ = s.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            if resp.contains("\"models_loaded\":false") {
+                unloaded = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(unloaded, "VAD session did not unload after idle_unload_sec");
+
+    // 3. Second VAD request proves ORT Environment re-initializes cleanly after drop.
+    let resp2 = send_vad();
+    assert!(resp2.contains("200 OK"), "reloaded VAD failed: {resp2}");
+
+    // 4. Send SIGTERM and assert clean exit 0 (NOT SIGABRT / -6).
+    unsafe {
+        let _ = libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "heard-local-infer must exit 0 on SIGTERM after VAD (no SIGABRT!), got {:?}; stderr={stderr}",
+        output.status
+    );
 }

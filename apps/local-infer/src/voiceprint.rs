@@ -1,6 +1,6 @@
 use std::f64::consts::PI;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -621,11 +621,20 @@ struct LengthInputSpec {
     dtype: LengthDtype,
 }
 
-static ORT_ENV: OnceLock<Arc<Environment>> = OnceLock::new();
+static ORT_ENV: Mutex<Option<Weak<Environment>>> = Mutex::new(None);
 
-fn get_or_init_ort_env(dylib_path: &Path) -> Result<Arc<Environment>, String> {
-    if let Some(existing) = ORT_ENV.get() {
-        return Ok(Arc::clone(existing));
+/// Returns a shared, ref-counted ONNX Runtime `Environment`.
+///
+/// Storing only a `Weak<Environment>` in the process-wide slot ensures the `OrtEnv` is
+/// released cleanly as soon as the last `SileroOnnxVad` / `OnnxSpeakerEmbedder` session
+/// drops (both on idle unload and on graceful `SIGTERM` shutdown), avoiding macOS ORT C++
+/// static-destructor `SIGABRT` (`mutex lock failed: Invalid argument`) at process exit.
+pub(crate) fn get_or_init_ort_env(dylib_path: &Path) -> Result<Arc<Environment>, String> {
+    let mut guard = ORT_ENV
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = guard.as_ref().and_then(Weak::upgrade) {
+        return Ok(existing);
     }
     let env = ort::init_from(dylib_path)
         .map_err(|e| {
@@ -638,8 +647,8 @@ fn get_or_init_ort_env(dylib_path: &Path) -> Result<Arc<Environment>, String> {
         .build()
         .map_err(|e| format!("failed to initialize ONNX Runtime environment: {e}"))?;
     let arc = Arc::new(env);
-    let _ = ORT_ENV.set(Arc::clone(&arc));
-    Ok(ORT_ENV.get().map(Arc::clone).unwrap_or(arc))
+    *guard = Some(Arc::downgrade(&arc));
+    Ok(arc)
 }
 
 pub struct OnnxSpeakerEmbedder {
@@ -649,6 +658,8 @@ pub struct OnnxSpeakerEmbedder {
     input_name: String,
     layout: PrimaryInputLayout,
     length_input: Option<LengthInputSpec>,
+    // Declared after `session` so Rust drops the ORT `Session` before releasing `Environment`.
+    _ort_env: Arc<Environment>,
 }
 
 impl OnnxSpeakerEmbedder {
@@ -789,6 +800,7 @@ impl OnnxSpeakerEmbedder {
             input_name,
             layout,
             length_input,
+            _ort_env: env,
         })
     }
 }
