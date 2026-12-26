@@ -252,11 +252,16 @@ func TestLocalInferMonitorDetailsAndOnlineRecoveryEdge(t *testing.T) {
 	defer srv.Close()
 
 	var onlineCallbacks atomic.Int32
-	mon := NewLocalInferMonitor(LocalInferMonitorConfig{
+	var mon *LocalInferMonitor
+	mon = NewLocalInferMonitor(LocalInferMonitorConfig{
 		URL:          srv.URL,
 		Configured:   true,
 		ProbeTimeout: 500 * time.Millisecond,
 		OnOnline: func(_ LocalInferStatus) {
+			// Verify callback runs with monitor mutex unlocked (no deadlock on Status).
+			if !mon.Status().Online {
+				t.Errorf("expected monitor Status().Online == true inside OnOnline callback")
+			}
 			onlineCallbacks.Add(1)
 		},
 	})

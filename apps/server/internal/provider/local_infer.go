@@ -391,8 +391,11 @@ func (m *LocalInferMonitor) ProbeOnce(ctx context.Context) LocalInferStatus {
 		st := m.statusLocked()
 		flight.st = st
 		m.probeFlight = nil
-		close(flight.done)
 		m.mu.Unlock()
+
+		// Close flight.done after logging and onOnline complete (with m.mu already unlocked)
+		// so ProbeOnce callers observe completed recovery callbacks without risk of deadlock.
+		defer close(flight.done)
 
 		if ok && !m.configured && !wasDiscovered {
 			m.logger.Info("discovered local heard-local-infer service",
