@@ -817,6 +817,41 @@ pub fn read_pcm_f32_file(path: &Path, expected_samples: Option<usize>) -> std::i
     read_pcm_f32_file_bounded(path, expected_samples, MAX_AUDIO_SAMPLES)
 }
 
+/// Reads a bounded sub-slice `[start_sample..end_sample]` from a raw little-endian `f32` PCM file.
+pub fn read_pcm_f32_range(
+    path: &Path,
+    start_sample: usize,
+    end_sample: usize,
+) -> std::io::Result<Vec<f32>> {
+    use std::io::{Seek, SeekFrom};
+    if end_sample <= start_sample {
+        return Ok(Vec::new());
+    }
+    let count = end_sample - start_sample;
+    if count > MAX_AUDIO_SAMPLES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("PCM slice count {count} exceeds maximum {MAX_AUDIO_SAMPLES}"),
+        ));
+    }
+    let mut f = File::open(path)?;
+    f.seek(SeekFrom::Start((start_sample as u64).saturating_mul(4)))?;
+    let mut out = vec![0.0_f32; count];
+    let mut r = BufReader::with_capacity(64 * 1024, f);
+    let mut buf = [0u8; 64 * 1024];
+    let mut offset = 0usize;
+    while offset < count {
+        let need_bytes = ((count - offset) * 4).min(buf.len());
+        let read_bytes = need_bytes - (need_bytes % 4);
+        r.read_exact(&mut buf[..read_bytes])?;
+        for &chunk in buf[..read_bytes].as_chunks::<4>().0 {
+            out[offset] = f32::from_le_bytes(chunk);
+            offset += 1;
+        }
+    }
+    Ok(out)
+}
+
 pub fn read_pcm_f32_file_bounded(
     path: &Path,
     expected_samples: Option<usize>,

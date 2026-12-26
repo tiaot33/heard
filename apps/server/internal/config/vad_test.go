@@ -118,3 +118,103 @@ vad:
 		})
 	}
 }
+
+func TestVADNearfieldFilterSourcesParsingPrecedenceAndMatching(t *testing.T) {
+	baseEnv := map[string]string{"HEARD_AUTH_TOKEN": "tok"}
+
+	// 1. Default: empty slice, zero breaking change.
+	defCfg, err := LoadLookup(nil, mapLookup(baseEnv))
+	if err != nil {
+		t.Fatalf("LoadLookup defaults: %v", err)
+	}
+	if len(defCfg.VADNearfieldFilterSources) != 0 {
+		t.Fatalf("default VADNearfieldFilterSources = %v, want empty", defCfg.VADNearfieldFilterSources)
+	}
+	if defCfg.ShouldNearfieldFilter("offline_bean") || defCfg.ShouldNearfieldFilter("") {
+		t.Fatal("default ShouldNearfieldFilter must be false")
+	}
+
+	// 2. YAML parsing, normalization, and case-insensitive / trimmed matching.
+	dir := t.TempDir()
+	yamlPath := writeTestConfigFile(t, dir, "config.yaml", `
+server:
+  auth_token: "yaml-tok"
+vad:
+  nearfield_filter_sources:
+    - " Offline_Bean "
+    - "PHONE_MEMO"
+    - "offline_bean"
+    - "   "
+`, 0o600)
+
+	yamlCfg, err := LoadLookup([]string{"--config", yamlPath}, mapLookup(nil))
+	if err != nil {
+		t.Fatalf("LoadLookup yaml: %v", err)
+	}
+	if len(yamlCfg.VADNearfieldFilterSources) != 2 ||
+		yamlCfg.VADNearfieldFilterSources[0] != "offline_bean" ||
+		yamlCfg.VADNearfieldFilterSources[1] != "phone_memo" {
+		t.Fatalf("VADNearfieldFilterSources = %v, want [offline_bean phone_memo]", yamlCfg.VADNearfieldFilterSources)
+	}
+	if !yamlCfg.ShouldNearfieldFilter("offline_bean") ||
+		!yamlCfg.ShouldNearfieldFilter("  OFFLINE_BEAN ") ||
+		!yamlCfg.ShouldNearfieldFilter("Phone_Memo") {
+		t.Fatal("expected ShouldNearfieldFilter true for configured sources")
+	}
+	if yamlCfg.ShouldNearfieldFilter("desktop_macos") ||
+		yamlCfg.ShouldNearfieldFilter("desktop_windows") ||
+		yamlCfg.ShouldNearfieldFilter("   ") {
+		t.Fatal("expected ShouldNearfieldFilter false for unconfigured/empty sources")
+	}
+
+	// 3. Env comma-separated list overrides YAML; empty env does not clobber YAML.
+	emptyEnvCfg, err := LoadLookup([]string{"--config", yamlPath}, mapLookup(map[string]string{
+		"HEARD_VAD_NEARFIELD_FILTER_SOURCES": "   ",
+	}))
+	if err != nil {
+		t.Fatalf("LoadLookup empty env: %v", err)
+	}
+	if len(emptyEnvCfg.VADNearfieldFilterSources) != 2 {
+		t.Fatalf("empty env clobbered YAML: %v", emptyEnvCfg.VADNearfieldFilterSources)
+	}
+
+	envCfg, err := LoadLookup([]string{"--config", yamlPath}, mapLookup(map[string]string{
+		"HEARD_VAD_NEARFIELD_FILTER_SOURCES": " offline_bean , , MANUAL_IMPORT ",
+	}))
+	if err != nil {
+		t.Fatalf("LoadLookup env: %v", err)
+	}
+	if len(envCfg.VADNearfieldFilterSources) != 2 ||
+		envCfg.VADNearfieldFilterSources[0] != "offline_bean" ||
+		envCfg.VADNearfieldFilterSources[1] != "manual_import" {
+		t.Fatalf("env VADNearfieldFilterSources = %v, want [offline_bean manual_import]", envCfg.VADNearfieldFilterSources)
+	}
+	if envCfg.ShouldNearfieldFilter("phone_memo") || !envCfg.ShouldNearfieldFilter("manual_import") {
+		t.Fatalf("env override matching mismatch: %v", envCfg.VADNearfieldFilterSources)
+	}
+
+	// 4. CLI flag overrides Env (and explicit empty CLI flag clears list).
+	cliCfg, err := LoadLookup([]string{
+		"--config", yamlPath,
+		"--vad-nearfield-filter-sources", "OFFLINE_BEAN",
+	}, mapLookup(map[string]string{
+		"HEARD_VAD_NEARFIELD_FILTER_SOURCES": "manual_import",
+	}))
+	if err != nil {
+		t.Fatalf("LoadLookup cli: %v", err)
+	}
+	if len(cliCfg.VADNearfieldFilterSources) != 1 || cliCfg.VADNearfieldFilterSources[0] != "offline_bean" {
+		t.Fatalf("cli VADNearfieldFilterSources = %v, want [offline_bean]", cliCfg.VADNearfieldFilterSources)
+	}
+
+	clearedCfg, err := LoadLookup([]string{
+		"--config", yamlPath,
+		"--vad-nearfield-filter-sources=",
+	}, mapLookup(nil))
+	if err != nil {
+		t.Fatalf("LoadLookup cli clear: %v", err)
+	}
+	if len(clearedCfg.VADNearfieldFilterSources) != 0 || clearedCfg.ShouldNearfieldFilter("offline_bean") {
+		t.Fatalf("explicit empty CLI flag should clear sources, got %v", clearedCfg.VADNearfieldFilterSources)
+	}
+}

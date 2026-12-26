@@ -76,6 +76,7 @@ pub struct TranscribeJob {
     pub format: ResponseFormat,
     pub language: Option<String>,
     pub hotwords: Vec<String>,
+    pub nearfield_filter: bool,
     pub cancel: Arc<AtomicBool>,
     pub permit: Option<ActivePermit>,
     pub temp_guard: Option<Box<dyn Send + Sync>>,
@@ -1053,6 +1054,8 @@ enum WorkerWireReq {
         format: ResponseFormat,
         language: Option<String>,
         hotwords: Vec<String>,
+        #[serde(default)]
+        nearfield_filter: bool,
         duration_sec: f64,
         peak: f32,
         pcm_path: Option<PathBuf>,
@@ -1209,6 +1212,7 @@ enum QueuedChildTask {
         format: ResponseFormat,
         language: Option<String>,
         hotwords: Vec<String>,
+        nearfield_filter: bool,
         duration_sec: f64,
         peak: f32,
         pcm_path: Option<PathBuf>,
@@ -1326,6 +1330,7 @@ pub fn run_internal_worker_stdio() -> Result<(), String> {
                         format,
                         language,
                         hotwords,
+                        nearfield_filter,
                         duration_sec,
                         peak,
                         pcm_path,
@@ -1341,6 +1346,7 @@ pub fn run_internal_worker_stdio() -> Result<(), String> {
                                 format,
                                 language,
                                 hotwords,
+                                nearfield_filter,
                                 duration_sec,
                                 peak,
                                 pcm_path,
@@ -1424,6 +1430,7 @@ pub fn run_internal_worker_stdio() -> Result<(), String> {
                 format,
                 language,
                 hotwords,
+                nearfield_filter,
                 duration_sec,
                 peak,
                 pcm_path,
@@ -1451,6 +1458,7 @@ pub fn run_internal_worker_stdio() -> Result<(), String> {
                             format,
                             language.as_deref(),
                             &hotwords,
+                            nearfield_filter,
                             &cancel,
                         )
                     }
@@ -1901,6 +1909,7 @@ impl ChildWorker {
             format: job.format,
             language: job.language.clone(),
             hotwords: job.hotwords.clone(),
+            nearfield_filter: job.nearfield_filter,
             duration_sec: job.audio.duration_sec,
             peak: job.audio.peak,
             pcm_path: Some(pcm_path),
@@ -2649,6 +2658,7 @@ mod tests {
             format: ResponseFormat::DiarizedJson,
             language: Some("zh".to_owned()),
             hotwords: vec!["CoreAudio".to_owned(), "Tailscale".to_owned()],
+            nearfield_filter: true,
             duration_sec: 1.5,
             peak: 0.42,
             pcm_path: Some(PathBuf::from("/tmp/req-1/pcm.f32")),
@@ -2667,6 +2677,7 @@ mod tests {
                 format,
                 language,
                 hotwords,
+                nearfield_filter,
                 duration_sec,
                 peak,
                 pcm_path,
@@ -2676,6 +2687,7 @@ mod tests {
                 assert_eq!(format, ResponseFormat::DiarizedJson);
                 assert_eq!(language.as_deref(), Some("zh"));
                 assert_eq!(hotwords.len(), 2);
+                assert!(nearfield_filter);
                 assert!((duration_sec - 1.5).abs() < 1e-9);
                 assert!((peak - 0.42).abs() < 1e-6);
                 assert_eq!(pcm_path, Some(PathBuf::from("/tmp/req-1/pcm.f32")));

@@ -1711,3 +1711,798 @@ async fn graceful_shutdown_during_multipart_upload_returns_503_with_retry_after(
         assert_no_leftover_req_dirs(&srv.temp_dir);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nearfield_filter_modes_and_form_fields_across_vad_and_transcriptions() {
+    use heard_local_infer::audio::DecodedAudio;
+    use heard_local_infer::config::PipelineConfig;
+    use heard_local_infer::pipeline::{
+        AsrChunkOutput, BackendRuntime, RawSpeakerTurn, VadParams, run_transcription_pipeline,
+    };
+
+    struct EnergyAcousticEngine {
+        pipeline_cfg: PipelineConfig,
+    }
+
+    struct EnergyBackend;
+
+    impl BackendRuntime for EnergyBackend {
+        fn run_vad(
+            &mut self,
+            pcm: &[f32],
+            params: &VadParams,
+            _cancel: &AtomicBool,
+        ) -> Result<Vec<SampleSpan>, EngineError> {
+            // Detect speech anywhere |sample| >= 0.01 (-40 dBFS) and apply speech_pad_ms (just like Silero VAD!)
+            let thresh = 0.01_f32;
+            let pad_samples = ((params.speech_pad_ms.max(0) as usize) * 16_000) / 1000;
+            let mut spans = Vec::new();
+            let mut in_speech: Option<usize> = None;
+            for (idx, &s) in pcm.iter().enumerate() {
+                if s.abs() >= thresh {
+                    if in_speech.is_none() {
+                        in_speech = Some(idx);
+                    }
+                } else if let Some(start) = in_speech.take()
+                    && idx - start >= 160
+                {
+                    spans.push(SampleSpan {
+                        start_sample: start.saturating_sub(pad_samples),
+                        end_sample: (idx + pad_samples).min(pcm.len()),
+                    });
+                }
+            }
+            if let Some(start) = in_speech
+                && pcm.len() - start >= 160
+            {
+                spans.push(SampleSpan {
+                    start_sample: start.saturating_sub(pad_samples),
+                    end_sample: pcm.len(),
+                });
+            }
+            Ok(spans)
+        }
+
+        fn run_asr(
+            &mut self,
+            pcm: &[f32],
+            _language: Option<&str>,
+            _hotwords: &[String],
+            _cancel: &AtomicBool,
+        ) -> Result<AsrChunkOutput, EngineError> {
+            Ok(AsrChunkOutput {
+                text: format!("seg_{}", pcm.len()),
+                confidence: Some(0.95),
+            })
+        }
+
+        fn run_diarize(
+            &mut self,
+            pcm: &[f32],
+            _cancel: &AtomicBool,
+        ) -> Result<Vec<RawSpeakerTurn>, EngineError> {
+            let dur_ms = ((pcm.len() as u64 * 1000) / 16_000) as i64;
+            Ok(vec![RawSpeakerTurn {
+                start_ms: 0,
+                end_ms: dur_ms.max(10),
+                speaker_id: 1,
+                confidence: 0.95,
+            }])
+        }
+    }
+
+    impl InferenceService for EnergyAcousticEngine {
+        fn health_snapshot(&self) -> HealthEngineSnapshot {
+            HealthEngineSnapshot {
+                device: "mock-metal".to_owned(),
+                asr_backend: "transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf".to_owned(),
+                diarizer_backend: "transcribe.cpp/Nemotron-3-Diarization-BF16.gguf".to_owned(),
+                vad_backend: "transcribe.cpp/silero-vad-v6.2-F32.gguf".to_owned(),
+                models_loaded: true,
+                voiceprint_dim: Some(256),
+            }
+        }
+
+        fn run_vad_chunk(
+            &self,
+            job: VadChunkJob,
+        ) -> oneshot::Receiver<Result<Vec<SampleSpan>, EngineError>> {
+            let (tx, rx) = oneshot::channel();
+            tokio::spawn(async move {
+                let pcm = match read_pcm_f32_file(&job.pcm_file, Some(job.sample_count)) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = tx.send(Err(EngineError::Internal(e.to_string())));
+                        return;
+                    }
+                };
+                let mut backend = EnergyBackend;
+                let vad_params = VadParams {
+                    threshold: 0.5,
+                    min_speech_ms: 150,
+                    min_silence_ms: 800,
+                    speech_pad_ms: 200,
+                    max_speech_ms: 0,
+                };
+                let _ = tx.send(backend.run_vad(&pcm, &vad_params, &job.cancel));
+            });
+            rx
+        }
+
+        fn transcribe(
+            &self,
+            job: TranscribeJob,
+        ) -> oneshot::Receiver<Result<(TranscriptionResponse, PipelineMetrics), EngineError>> {
+            let cfg = self.pipeline_cfg.clone();
+            let (tx, rx) = oneshot::channel();
+            tokio::spawn(async move {
+                let _permit = job.permit;
+                let _temp_guard = job.temp_guard;
+                let samples = if let Some(ref path) = job.pcm_file {
+                    match read_pcm_f32_file(path, Some(job.sample_count)) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = tx.send(Err(EngineError::Internal(e.to_string())));
+                            return;
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+                let audio = DecodedAudio {
+                    samples,
+                    duration_sec: job.audio.duration_sec,
+                    peak: job.audio.peak,
+                    is_silent: job.audio.is_silent,
+                };
+                let mut backend = EnergyBackend;
+                let res = run_transcription_pipeline(
+                    &mut backend,
+                    &audio,
+                    &cfg,
+                    job.format,
+                    job.language.as_deref(),
+                    &job.hotwords,
+                    job.nearfield_filter,
+                    &job.cancel,
+                );
+                let _ = tx.send(res);
+            });
+            rx
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let dbfs_i16 = |db: f64| -> i16 { (32767.0 * 10.0_f64.powf(db / 20.0)).round() as i16 };
+
+    // Fixture 1: Far-field only WAV (3s total: [0.5s..1.5s] at -35 dBFS -> |s| ≈ 0.0178 >= 0.01 VAD, < -24 dB anchor)
+    let mut far_samples = vec![0i16; 16_000 * 3];
+    let amp_far = dbfs_i16(-35.0);
+    for (i, s) in far_samples[8_000..24_000].iter_mut().enumerate() {
+        *s = if (i / 20) % 2 == 0 { amp_far } else { -amp_far };
+    }
+    let far_wav_path = dir.path().join("far_only.wav");
+    write_pcm16_mono_wav_16k(&far_wav_path, &far_samples).unwrap();
+    let far_wav_bytes = fs::read(&far_wav_path).unwrap();
+
+    // Fixture 2: Mixed WAV (10s total, tested with nearfield_window_sec = 3.0s, merge_gap_sec = 0.5s):
+    //   [0.5..1.2s] = -18 dBFS anchor (700ms >= 400ms, padded [0.3..1.4s]) -> opens window [0..4.4s]
+    //   [2.7..3.4s] = -30 dBFS colleague reply (padded [2.5..3.6s], gap 1.1s > 800ms min_silence, inside 3s window) -> KEPT
+    //   [7.5..8.5s] = -30 dBFS distant talk (padded [7.3..8.7s], outside 3s window, < -24 dB) -> FILTERED OUT
+    let mut mixed_samples = vec![0i16; 16_000 * 10];
+    let amp_anchor = dbfs_i16(-18.0);
+    let amp_reply = dbfs_i16(-30.0);
+    for (i, s) in mixed_samples[8_000..19_200].iter_mut().enumerate() {
+        *s = if (i / 20) % 2 == 0 { amp_anchor } else { -amp_anchor };
+    }
+    for (i, s) in mixed_samples[43_200..54_400].iter_mut().enumerate() {
+        *s = if (i / 20) % 2 == 0 { amp_reply } else { -amp_reply };
+    }
+    for (i, s) in mixed_samples[120_000..136_000].iter_mut().enumerate() {
+        *s = if (i / 20) % 2 == 0 { amp_reply } else { -amp_reply };
+    }
+    let mixed_wav_path = dir.path().join("mixed.wav");
+    write_pcm16_mono_wav_16k(&mixed_wav_path, &mixed_samples).unwrap();
+    let mixed_wav_bytes = fs::read(&mixed_wav_path).unwrap();
+
+    let post_endpoint = |addr: SocketAddr, endpoint: &str, bytes: &[u8], fields: &[(&str, &str)]| {
+        let boundary = "nf-test-boundary-88";
+        let body = build_multipart_body(boundary, "clip.wav", "audio/wav", bytes, fields);
+        let head = format!(
+            "POST {endpoint} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer test-secret-token\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        send_raw_http(addr, &head, &body)
+    };
+
+    for mode in ["request", "always", "off"] {
+        let mode_dir = dir.path().join(format!("mode-{mode}"));
+        let yaml = format!(
+            r#"
+server:
+  listen_addr: "127.0.0.1:0"
+  temp_dir: "{}"
+auth:
+  api_key: "test-secret-token"
+models:
+  cache_dir: "{}"
+pipeline:
+  merge_gap_sec: 0.5
+  merge_pause_sec: 0.2
+  nearfield_filter_mode: "{mode}"
+  nearfield_anchor_db: -24.0
+  nearfield_anchor_min_ms: 400
+  nearfield_keep_db: -34.0
+  nearfield_window_sec: 3.0
+"#,
+            mode_dir.join("tmp").display(),
+            mode_dir.join("models").display()
+        );
+        let cfg = Config::from_sources(&CliArgs::default(), Some(&yaml), &HashMap::new()).unwrap();
+        let engine = Arc::new(EnergyAcousticEngine {
+            pipeline_cfg: cfg.pipeline.clone(),
+        });
+        let state = AppState::new(&cfg, engine).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shut_tx, shut_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = serve_with_shutdown(listener, state, async move {
+                let _ = shut_rx.await;
+            })
+            .await;
+        });
+
+        // 1. Invalid non-empty `nearfield_filter` value -> 400 invalid_request_error on BOTH endpoints regardless of mode!
+        for bad_val in ["invalid", "2", "maybe"] {
+            let (st_v, _, body_v) = post_endpoint(
+                addr,
+                "/v1/audio/vad",
+                &far_wav_bytes,
+                &[("nearfield_filter", bad_val)],
+            );
+            assert_eq!(st_v, 400, "mode={mode} vad bad_val={bad_val}: {body_v}");
+            assert!(body_v.contains("invalid_request_error"), "body={body_v}");
+
+            let (st_t, _, body_t) = post_endpoint(
+                addr,
+                "/v1/audio/transcriptions",
+                &far_wav_bytes,
+                &[("model", "local-asr"), ("nearfield_filter", bad_val)],
+            );
+            assert_eq!(st_t, 400, "mode={mode} asr bad_val={bad_val}: {body_t}");
+            assert!(body_t.contains("invalid_request_error"), "body={body_t}");
+        }
+
+        // 2. Test omitted, empty "", true variants, and false variants across both endpoints:
+        let cases: &[(&str, Option<&str>, bool)] = &[
+            ("omitted", None, mode == "always"),
+            ("empty", Some("   "), mode == "always"),
+            ("true", Some("true"), mode != "off"),
+            ("YES", Some("YES"), mode != "off"),
+            ("1", Some("1"), mode != "off"),
+            ("On", Some("On"), mode != "off"),
+            ("false", Some("false"), mode == "always"),
+            ("NO", Some("NO"), mode == "always"),
+            ("0", Some("0"), mode == "always"),
+            ("Off", Some("Off"), mode == "always"),
+        ];
+
+        for &(label, field_opt, expect_filtered) in cases {
+            let mut vad_fields = Vec::new();
+            let mut asr_fields = vec![("model", "local-asr"), ("response_format", "diarized_json")];
+            if let Some(v) = field_opt {
+                vad_fields.push(("nearfield_filter", v));
+                asr_fields.push(("nearfield_filter", v));
+            }
+
+            // Far-only WAV: 0 segments when filtered, 1 segment when unfiltered
+            let (st_vf, _, body_vf) =
+                post_endpoint(addr, "/v1/audio/vad", &far_wav_bytes, &vad_fields);
+            assert_eq!(st_vf, 200, "mode={mode} case={label} vad far: {body_vf}");
+            let vad_far: VadResponse = serde_json::from_str(&body_vf).unwrap();
+            let expected_far_len = if expect_filtered { 0 } else { 1 };
+            assert_eq!(
+                vad_far.segments.len(),
+                expected_far_len,
+                "mode={mode} case={label} vad far segments={:?}",
+                vad_far.segments
+            );
+
+            let (st_tf, _, body_tf) = post_endpoint(
+                addr,
+                "/v1/audio/transcriptions",
+                &far_wav_bytes,
+                &asr_fields,
+            );
+            assert_eq!(st_tf, 200, "mode={mode} case={label} asr far: {body_tf}");
+            let tr_far: TranscriptionResponse = serde_json::from_str(&body_tf).unwrap();
+            assert_eq!(
+                tr_far.segments.len(),
+                expected_far_len,
+                "mode={mode} case={label} asr far segments={:?}",
+                tr_far.segments
+            );
+
+            // Mixed WAV: 2 segments when filtered (anchor + in-window reply), 3 segments when unfiltered
+            let (st_vm, _, body_vm) =
+                post_endpoint(addr, "/v1/audio/vad", &mixed_wav_bytes, &vad_fields);
+            assert_eq!(st_vm, 200);
+            let vad_mix: VadResponse = serde_json::from_str(&body_vm).unwrap();
+            let expected_mix_len = if expect_filtered { 2 } else { 3 };
+            assert_eq!(
+                vad_mix.segments.len(),
+                expected_mix_len,
+                "mode={mode} case={label} vad mix segments={:?}",
+                vad_mix.segments
+            );
+
+            let (st_tm, _, body_tm) = post_endpoint(
+                addr,
+                "/v1/audio/transcriptions",
+                &mixed_wav_bytes,
+                &asr_fields,
+            );
+            assert_eq!(st_tm, 200);
+            let tr_mix: TranscriptionResponse = serde_json::from_str(&body_tm).unwrap();
+            assert_eq!(
+                tr_mix.segments.len(),
+                expected_mix_len,
+                "mode={mode} case={label} asr mix segments={:?}",
+                tr_mix.segments
+            );
+        }
+
+        let _ = shut_tx.send(());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vad_200ms_silence_padding_around_150ms_burst_does_not_open_nearfield_window() {
+    use heard_local_infer::audio::DecodedAudio;
+    use heard_local_infer::config::PipelineConfig;
+    use heard_local_infer::pipeline::{
+        AsrChunkOutput, BackendRuntime, RawSpeakerTurn, VadParams, run_transcription_pipeline,
+    };
+
+    struct PaddedVadBackend;
+    impl BackendRuntime for PaddedVadBackend {
+        fn run_vad(
+            &mut self,
+            pcm: &[f32],
+            params: &VadParams,
+            _cancel: &AtomicBool,
+        ) -> Result<Vec<SampleSpan>, EngineError> {
+            let pad = ((params.speech_pad_ms.max(0) as usize) * 16_000) / 1000;
+            let mut raw = Vec::new();
+            let mut in_sp: Option<usize> = None;
+            for (i, &s) in pcm.iter().enumerate() {
+                if s.abs() >= 0.01 {
+                    if in_sp.is_none() {
+                        in_sp = Some(i);
+                    }
+                } else if let Some(st) = in_sp.take()
+                    && i - st >= 160
+                {
+                    raw.push(SampleSpan {
+                        start_sample: st.saturating_sub(pad),
+                        end_sample: (i + pad).min(pcm.len()),
+                    });
+                }
+            }
+            if let Some(st) = in_sp
+                && pcm.len() - st >= 160
+            {
+                raw.push(SampleSpan {
+                    start_sample: st.saturating_sub(pad),
+                    end_sample: pcm.len(),
+                });
+            }
+            Ok(raw)
+        }
+
+        fn run_asr(
+            &mut self,
+            pcm: &[f32],
+            _language: Option<&str>,
+            _hotwords: &[String],
+            _cancel: &AtomicBool,
+        ) -> Result<AsrChunkOutput, EngineError> {
+            Ok(AsrChunkOutput {
+                text: format!("n={}", pcm.len()),
+                confidence: Some(0.95),
+            })
+        }
+
+        fn run_diarize(
+            &mut self,
+            pcm: &[f32],
+            _cancel: &AtomicBool,
+        ) -> Result<Vec<RawSpeakerTurn>, EngineError> {
+            let dur_ms = ((pcm.len() as u64 * 1000) / 16_000) as i64;
+            Ok(vec![RawSpeakerTurn {
+                start_ms: 0,
+                end_ms: dur_ms.max(10),
+                speaker_id: 1,
+                confidence: 0.95,
+            }])
+        }
+    }
+
+    struct PaddedTestEngine(PipelineConfig);
+    impl InferenceService for PaddedTestEngine {
+        fn health_snapshot(&self) -> HealthEngineSnapshot {
+            HealthEngineSnapshot {
+                device: "mock-metal".to_owned(),
+                asr_backend: "transcribe.cpp/Qwen3-ASR-1.7B-Q8_0.gguf".to_owned(),
+                diarizer_backend: "transcribe.cpp/Nemotron-3-Diarization-BF16.gguf".to_owned(),
+                vad_backend: "transcribe.cpp/silero-vad-v6.2-F32.gguf".to_owned(),
+                models_loaded: true,
+                voiceprint_dim: Some(256),
+            }
+        }
+        fn run_vad_chunk(
+            &self,
+            job: VadChunkJob,
+        ) -> oneshot::Receiver<Result<Vec<SampleSpan>, EngineError>> {
+            let pad_ms = self.0.vad_speech_pad_ms;
+            let (tx, rx) = oneshot::channel();
+            tokio::spawn(async move {
+                let pcm = read_pcm_f32_file(&job.pcm_file, Some(job.sample_count)).unwrap();
+                let mut b = PaddedVadBackend;
+                let vp = VadParams {
+                    threshold: 0.5,
+                    min_speech_ms: 150,
+                    min_silence_ms: 800,
+                    speech_pad_ms: pad_ms,
+                    max_speech_ms: 0,
+                };
+                let _ = tx.send(b.run_vad(&pcm, &vp, &job.cancel));
+            });
+            rx
+        }
+        fn transcribe(
+            &self,
+            job: TranscribeJob,
+        ) -> oneshot::Receiver<Result<(TranscriptionResponse, PipelineMetrics), EngineError>> {
+            let cfg = self.0.clone();
+            let (tx, rx) = oneshot::channel();
+            tokio::spawn(async move {
+                let _p = job.permit;
+                let _g = job.temp_guard;
+                let samples = read_pcm_f32_file(job.pcm_file.as_ref().unwrap(), Some(job.sample_count)).unwrap();
+                let audio = DecodedAudio {
+                    samples,
+                    duration_sec: job.audio.duration_sec,
+                    peak: job.audio.peak,
+                    is_silent: job.audio.is_silent,
+                };
+                let mut b = PaddedVadBackend;
+                let _ = tx.send(run_transcription_pipeline(
+                    &mut b,
+                    &audio,
+                    &cfg,
+                    job.format,
+                    job.language.as_deref(),
+                    &job.hotwords,
+                    job.nearfield_filter,
+                    &job.cancel,
+                ));
+            });
+            rx
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = format!(
+        r#"
+server:
+  listen_addr: "127.0.0.1:0"
+  temp_dir: "{}"
+auth:
+  api_key: "test-secret-token"
+models:
+  cache_dir: "{}"
+"#,
+        dir.path().join("tmp").display(),
+        dir.path().join("models").display()
+    );
+    let cfg = Config::from_sources(&CliArgs::default(), Some(&yaml), &HashMap::new()).unwrap();
+    assert_eq!(cfg.pipeline.vad_speech_pad_ms, 200);
+    assert_eq!(cfg.pipeline.nearfield_anchor_min_ms, 400);
+
+    let state = AppState::new(&cfg, Arc::new(PaddedTestEngine(cfg.pipeline.clone()))).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shut_tx, shut_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = serve_with_shutdown(listener, state, async move {
+            let _ = shut_rx.await;
+        })
+        .await;
+    });
+
+    // 14s WAV: [1.20s..1.35s] = 150ms @ -18 dBFS (padded by ±200ms -> [1.00s..1.55s] = 550ms total!)
+    //          [10.0s..11.5s] = 1.5s @ -30 dBFS background colleague (within ±45s if window opened!)
+    let mut samples = vec![0i16; 16_000 * 14];
+    let amp_loud = (32767.0 * 10.0_f64.powf(-18.0 / 20.0)).round() as i16;
+    let amp_bg = (32767.0 * 10.0_f64.powf(-30.0 / 20.0)).round() as i16;
+    for (i, s) in samples[19_200..21_600].iter_mut().enumerate() {
+        *s = if (i / 20) % 2 == 0 { amp_loud } else { -amp_loud };
+    }
+    for (i, s) in samples[160_000..184_000].iter_mut().enumerate() {
+        *s = if (i / 20) % 2 == 0 { amp_bg } else { -amp_bg };
+    }
+    let wav_path = dir.path().join("padded_150ms.wav");
+    write_pcm16_mono_wav_16k(&wav_path, &samples).unwrap();
+    let wav_bytes = fs::read(&wav_path).unwrap();
+
+    // 1. /v1/audio/vad with nearfield_filter=true keeps ONLY the 550ms padded burst, drops 10s background!
+    let boundary = "pad-test-bound";
+    let vad_body = build_multipart_body(
+        boundary,
+        "padded.wav",
+        "audio/wav",
+        &wav_bytes,
+        &[("nearfield_filter", "true")],
+    );
+    let vad_head = format!(
+        "POST /v1/audio/vad HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer test-secret-token\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        vad_body.len()
+    );
+    let (st_v, _, body_v) = send_raw_http(addr, &vad_head, &vad_body);
+    assert_eq!(st_v, 200, "body={body_v}");
+    let vad_resp: VadResponse = serde_json::from_str(&body_v).unwrap();
+    assert_eq!(
+        vad_resp.segments.len(),
+        1,
+        "150ms burst padded to 550ms must NOT open window for 10s background: {:?}",
+        vad_resp.segments
+    );
+    assert!((vad_resp.segments[0].start_ms - 1000).abs() <= 5);
+    assert!((vad_resp.segments[0].end_ms - 1550).abs() <= 5);
+
+    // 2. /v1/audio/transcriptions with nearfield_filter=true also keeps ONLY the short burst!
+    let (st_t, _, body_t) = post_multipart(
+        addr,
+        Some("Bearer test-secret-token"),
+        "padded.wav",
+        "audio/wav",
+        &wav_bytes,
+        &[("model", "local-asr"), ("nearfield_filter", "true")],
+    );
+    assert_eq!(st_t, 200, "body={body_t}");
+    let tr_resp: TranscriptionResponse = serde_json::from_str(&body_t).unwrap();
+    assert_eq!(tr_resp.segments.len(), 1);
+    assert!(tr_resp.segments[0].end < 2.0);
+
+    let _ = shut_tx.send(());
+}
+
+#[test]
+fn live_silero_vad_200ms_padding_on_150ms_speech_does_not_open_window_when_cached() {
+    let native_dir = Path::new(
+        "/Users/dur/.gemini/antigravity-cli/brain/309a443e-39d5-4815-ad46-1cac490b9185/scratch/tcpp-bench/transcribe-native-macos-arm64-metal",
+    );
+    if !native_dir.join("libtranscribe.dylib").is_file() {
+        eprintln!("skipping live Silero VAD padding test: libtranscribe.dylib not cached");
+        return;
+    }
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    let hf_hub = home.join(".cache").join("huggingface").join("hub");
+    if !hf_hub
+        .join("models--handy-computer--silero-vad-v6.2-gguf")
+        .is_dir()
+    {
+        eprintln!("skipping live Silero VAD padding test: silero-vad-v6.2-gguf not cached");
+        return;
+    }
+    if Command::new("say").arg("-v").arg("?").output().is_err()
+        || Command::new("ffmpeg").arg("-version").output().is_err()
+    {
+        eprintln!("skipping live Silero VAD padding test: say or ffmpeg unavailable");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let short_aiff = dir.path().join("short.aiff");
+    let bg_aiff = dir.path().join("bg.aiff");
+    let short_pcm = dir.path().join("short.s16");
+    let bg_pcm = dir.path().join("bg.s16");
+
+    if !Command::new("say")
+        .args(["-o"])
+        .arg(&short_aiff)
+        .arg("好")
+        .status()
+        .is_ok_and(|s| s.success())
+        || !Command::new("say")
+            .args(["-o"])
+            .arg(&bg_aiff)
+            .arg("我们今天下午再讨论一下这个接口方案")
+            .status()
+            .is_ok_and(|s| s.success())
+    {
+        eprintln!("skipping live Silero VAD padding test: say synthesis failed");
+        return;
+    }
+
+    for (src, dst) in [(&short_aiff, &short_pcm), (&bg_aiff, &bg_pcm)] {
+        let ok = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
+            .arg(src)
+            .args(["-ac", "1", "-ar", "16000", "-f", "s16le"])
+            .arg(dst)
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "ffmpeg s16le conversion failed");
+    }
+
+    let read_i16 = |p: &Path| -> Vec<i16> {
+        let raw = fs::read(p).unwrap();
+        let mut v: Vec<i16> = raw
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        // Trim leading/trailing near-silence produced by TTS
+        while v.first().is_some_and(|s| s.unsigned_abs() < 400) {
+            v.remove(0);
+        }
+        while v.last().is_some_and(|s| s.unsigned_abs() < 400) {
+            v.pop();
+        }
+        v
+    };
+
+    let scale_to_dbfs = |src: &[i16], target_dbfs: f64| -> Vec<i16> {
+        let sum_sq: f64 = src
+            .iter()
+            .map(|&x| {
+                let f = f64::from(x) / 32768.0;
+                f * f
+            })
+            .sum();
+        let rms = (sum_sq / (src.len().max(1) as f64)).sqrt().max(1e-6);
+        let target_rms = 10.0_f64.powf(target_dbfs / 20.0);
+        let gain = target_rms / rms;
+        src.iter()
+            .map(|&x| ((f64::from(x) * gain).round().clamp(-32767.0, 32767.0)) as i16)
+            .collect()
+    };
+
+    let mut short_active = read_i16(&short_pcm);
+    assert!(
+        short_active.len() >= 2400,
+        "TTS burst too short: {}",
+        short_active.len()
+    );
+    // Truncate strictly to 150ms (2400 samples @ 16 kHz) and normalize RMS to -16 dBFS (> -24 dB anchor!)
+    short_active.truncate(2400);
+    let short_scaled = scale_to_dbfs(&short_active, -16.0);
+
+    let bg_active = read_i16(&bg_pcm);
+    assert!(bg_active.len() >= 16_000);
+    // Normalize background colleague utterance to -30 dBFS (between -34 keep_db and -24 anchor_db!)
+    let bg_scaled = scale_to_dbfs(&bg_active, -30.0);
+
+    // Place 150ms loud burst at t=1.20s..1.35s, and -30 dBFS background speech at t=10.0s..
+    let total_len = 16_000 * 15;
+    let mut mix = vec![0i16; total_len];
+    mix[19_200..19_200 + short_scaled.len()].copy_from_slice(&short_scaled);
+    let bg_end = (160_000 + bg_scaled.len()).min(total_len - 8_000);
+    mix[160_000..bg_end].copy_from_slice(&bg_scaled[..bg_end - 160_000]);
+
+    let wav_path = dir.path().join("live_silero_pad.wav");
+    write_pcm16_mono_wav_16k(&wav_path, &mix).unwrap();
+    let wav_bytes = fs::read(&wav_path).unwrap();
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let cfg_path = dir.path().join("config.yaml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+server:
+  listen_addr: "127.0.0.1:{port}"
+  temp_dir: "{}"
+  preload: false
+  idle_unload_sec: 10
+models:
+  cache_dir: "{}"
+  native_lib_dir: "{}"
+  auto_download: false
+"#,
+            dir.path().join("tmp").display(),
+            dir.path().join("models").display(),
+            native_dir.display()
+        ),
+    )
+    .unwrap();
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let bin = env!("CARGO_BIN_EXE_heard-local-infer");
+    let child = Command::new(bin)
+        .arg("--config")
+        .arg(&cfg_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _guard = ChildGuard(child);
+
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let t0 = Instant::now();
+    loop {
+        if let Ok(mut s) = TcpStream::connect(addr) {
+            let _ = s.write_all(
+                format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            );
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            if resp.starts_with("HTTP/1.1 200") {
+                break;
+            }
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    let call_vad = |nf: &str| -> VadResponse {
+        let boundary = "live-silero-nf-bound";
+        let body = build_multipart_body(
+            boundary,
+            "live.wav",
+            "audio/wav",
+            &wav_bytes,
+            &[("nearfield_filter", nf)],
+        );
+        let head = format!(
+            "POST /v1/audio/vad HTTP/1.1\r\nHost: {addr}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let (st, _, resp_body) = send_raw_http(addr, &head, &body);
+        assert_eq!(st, 200, "nf={nf} body={resp_body}");
+        serde_json::from_str(&resp_body).unwrap()
+    };
+
+    // 1. With nearfield_filter=false: real Silero VAD v6.2 detects BOTH the 150ms burst (padded by
+    //    ±200ms to >= 400ms total span!) AND the -30 dBFS background speech at 10s!
+    let off = call_vad("false");
+    assert!(
+        off.segments.len() >= 2,
+        "expected real Silero VAD to detect both 150ms burst and 10s background, got {:?}",
+        off.segments
+    );
+    let padded_dur_ms = off.segments[0].end_ms - off.segments[0].start_ms;
+    assert!(
+        padded_dur_ms >= 400,
+        "expected real Silero VAD ±200ms pad to inflate 150ms burst to >= 400ms, got {padded_dur_ms}ms ({:?})",
+        off.segments[0]
+    );
+
+    // 2. With nearfield_filter=true: loud_ms (~150ms < 400ms) prevents the padded 500ms+ span from
+    //    opening a ±45s window, so ONLY the near-field burst is kept and the 10s background is dropped!
+    let on = call_vad("true");
+    assert_eq!(
+        on.segments.len(),
+        1,
+        "150ms burst padded by real Silero VAD must NOT open window for 10s background: off={:?}, on={:?}",
+        off.segments,
+        on.segments
+    );
+    assert!(on.segments[0].end_ms < 2500);
+}

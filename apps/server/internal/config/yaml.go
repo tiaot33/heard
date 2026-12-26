@@ -207,14 +207,15 @@ type onnxFileConfig struct {
 }
 
 type vadFileConfig struct {
-	Mode               *string   `yaml:"mode"`
-	MinDuration        *Duration `yaml:"min_duration"`
-	SileroThreshold    *float64  `yaml:"silero_threshold"`
-	MinGap             *Duration `yaml:"min_gap"`
-	MaxEpisodeDuration *Duration `yaml:"max_episode_duration"`
-	MinSpeechDuration  *Duration `yaml:"min_speech_duration"`
-	Padding            *Duration `yaml:"padding"`
-	FFmpegNoiseDB      *float64  `yaml:"ffmpeg_noise_db"`
+	Mode                   *string   `yaml:"mode"`
+	MinDuration            *Duration `yaml:"min_duration"`
+	SileroThreshold        *float64  `yaml:"silero_threshold"`
+	MinGap                 *Duration `yaml:"min_gap"`
+	MaxEpisodeDuration     *Duration `yaml:"max_episode_duration"`
+	MinSpeechDuration      *Duration `yaml:"min_speech_duration"`
+	Padding                *Duration `yaml:"padding"`
+	FFmpegNoiseDB          *float64  `yaml:"ffmpeg_noise_db"`
+	NearfieldFilterSources *[]string `yaml:"nearfield_filter_sources"`
 }
 
 type voiceprintFileConfig struct {
@@ -376,6 +377,9 @@ func (f *fileConfig) apply(cfg *Config) {
 		applyDuration(&cfg.VADMinSpeechDuration, v.MinSpeechDuration)
 		applyDuration(&cfg.VADPadding, v.Padding)
 		applyValue(&cfg.VADFFmpegNoiseDB, v.FFmpegNoiseDB)
+		if v.NearfieldFilterSources != nil {
+			cfg.VADNearfieldFilterSources = NormalizeSourceTypeList(*v.NearfieldFilterSources)
+		}
 	}
 	if vp := f.Voiceprint; vp != nil {
 		applyString(&cfg.VoiceprintMode, vp.Mode)

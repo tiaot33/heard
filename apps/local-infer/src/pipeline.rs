@@ -143,6 +143,7 @@ struct WorkingSegment {
     confidence: Option<f64>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_transcription_pipeline(
     runtime: &mut dyn BackendRuntime,
     audio: &DecodedAudio,
@@ -150,6 +151,7 @@ pub fn run_transcription_pipeline(
     format: ResponseFormat,
     language: Option<&str>,
     hotwords: &[String],
+    nearfield_filter: bool,
     cancel: &AtomicBool,
 ) -> Result<(TranscriptionResponse, PipelineMetrics), EngineError> {
     check_cancel(cancel)?;
@@ -182,7 +184,18 @@ pub fn run_transcription_pipeline(
     metrics.vad_ms = t_vad.elapsed().as_secs_f64() * 1000.0;
     check_cancel(cancel)?;
 
-    let chunks = pack_vad_intervals(&raw_vad_spans, audio.samples.len(), cfg);
+    let (effective_vad_spans, rejected_vad_spans) = if nearfield_filter {
+        filter_nearfield_sample_spans(&raw_vad_spans, &audio.samples, cfg)
+    } else {
+        (raw_vad_spans, Vec::new())
+    };
+
+    let chunks = pack_vad_intervals_with_barriers(
+        &effective_vad_spans,
+        &rejected_vad_spans,
+        audio.samples.len(),
+        cfg,
+    );
     metrics.vad_chunks = chunks.len();
 
     if chunks.is_empty() {
@@ -307,10 +320,238 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), EngineError> {
     }
 }
 
+const NEARFIELD_FRAME_SAMPLES: usize = 800; // 50 ms @ 16 kHz
+const NEARFIELD_MIN_TAIL_SAMPLES: usize = 200; // 12.5 ms @ 16 kHz
+
+fn compute_frame_dbfs(frame: &[f32]) -> f64 {
+    if frame.is_empty() {
+        return -100.0;
+    }
+    let sum_sq: f64 = frame
+        .iter()
+        .map(|&x| {
+            let v = f64::from(x);
+            if v.is_finite() { v * v } else { 0.0 }
+        })
+        .sum();
+    let rms = (sum_sq / (frame.len() as f64)).sqrt();
+    20.0 * rms.max(1e-10).log10()
+}
+
+/// Computes both the 90th-percentile 50 ms frame RMS loudness (`p90_db` in dBFS) and the
+/// cumulative duration (`loud_ms` in milliseconds) of evaluated frames reaching `>= anchor_db`
+/// across a 16 kHz mono PCM span.
+///
+/// - Frames are 800 samples (50 ms @ 16 kHz); a trailing tail with `>= 200` samples also counts as
+///   a frame; if the entire slice has `< 200` samples (and is non-empty), it counts as one frame.
+/// - Silence padding frames (e.g. Silero VAD's 200 ms pre/post pad) and weak background frames do
+///   not contribute to `loud_ms`, preventing padded short bursts from masquerading as `>= 400 ms`
+///   near-field anchors.
+/// - Empty slices return `(-100.0, 0)`.
+/// - Non-finite sample values are treated as `0.0`.
+pub fn compute_span_loudness(pcm: &[f32], anchor_db: f64) -> (f64, i64) {
+    if pcm.is_empty() {
+        return (-100.0, 0);
+    }
+    if pcm.len() < NEARFIELD_MIN_TAIL_SAMPLES {
+        let db = compute_frame_dbfs(pcm);
+        let loud_ms = if anchor_db.is_finite() && db.is_finite() && db >= anchor_db {
+            ((pcm.len() as f64 * 1000.0) / SAMPLE_RATE_F64).round() as i64
+        } else {
+            0
+        };
+        return (db, loud_ms);
+    }
+
+    let mut frame_dbs = Vec::with_capacity(pcm.len().div_ceil(NEARFIELD_FRAME_SAMPLES));
+    let mut loud_samples: usize = 0;
+    for chunk in pcm.chunks(NEARFIELD_FRAME_SAMPLES) {
+        if chunk.len() == NEARFIELD_FRAME_SAMPLES || chunk.len() >= NEARFIELD_MIN_TAIL_SAMPLES {
+            let db = compute_frame_dbfs(chunk);
+            if anchor_db.is_finite() && db.is_finite() && db >= anchor_db {
+                loud_samples += chunk.len();
+            }
+            frame_dbs.push(db);
+        }
+    }
+    if frame_dbs.is_empty() {
+        return (-100.0, 0);
+    }
+
+    frame_dbs.sort_by(f64::total_cmp);
+    let n = frame_dbs.len();
+    let p90_db = if n == 1 {
+        frame_dbs[0]
+    } else {
+        let idx = (n - 1) as f64 * 0.90;
+        let lo = idx.floor() as usize;
+        let hi = (lo + 1).min(n - 1);
+        let frac = idx - (lo as f64);
+        frame_dbs[lo] + frac * (frame_dbs[hi] - frame_dbs[lo])
+    };
+    let loud_ms = ((loud_samples as f64 * 1000.0) / SAMPLE_RATE_F64).round() as i64;
+    (p90_db, loud_ms)
+}
+
+/// Computes the 90th-percentile 50 ms frame RMS loudness (in dBFS) across a 16 kHz mono PCM span.
+pub fn compute_span_p90_dbfs(pcm: &[f32]) -> f64 {
+    compute_span_loudness(pcm, f64::INFINITY).0
+}
+
+fn compute_nearfield_retention_mask(
+    spans: &[(i64, i64, f64, i64)],
+    cfg: &PipelineConfig,
+) -> Vec<bool> {
+    let anchor_min_ms = i64::from(cfg.nearfield_anchor_min_ms.max(0));
+    let window_ms = (cfg.nearfield_window_sec.max(0.0) * 1000.0).round() as i64;
+
+    let mut raw_windows: Vec<(i64, i64)> = Vec::new();
+    for &(s, e, db, loud_ms) in spans {
+        if e > s && db.is_finite() && db >= cfg.nearfield_anchor_db && loud_ms >= anchor_min_ms {
+            let w_start = s.saturating_sub(window_ms).max(0);
+            let w_end = e.saturating_add(window_ms);
+            raw_windows.push((w_start, w_end));
+        }
+    }
+
+    raw_windows.sort_by_key(|&(ws, we)| (ws, we));
+    let mut windows: Vec<(i64, i64)> = Vec::with_capacity(raw_windows.len());
+    for (ws, we) in raw_windows {
+        if let Some(last) = windows.last_mut()
+            && ws <= last.1
+        {
+            last.1 = last.1.max(we);
+        } else {
+            windows.push((ws, we));
+        }
+    }
+
+    spans
+        .iter()
+        .map(|&(s, e, db, _)| {
+            if e <= s || !db.is_finite() {
+                return false;
+            }
+            if db >= cfg.nearfield_anchor_db {
+                return true;
+            }
+            db >= cfg.nearfield_keep_db && windows.iter().any(|&(ws, we)| s <= we && e >= ws)
+        })
+        .collect()
+}
+
+/// Dual-threshold near-field anchor filter over millisecond VAD spans
+/// `(start_ms, end_ms, p90_db, loud_ms)`.
+///
+/// - Each span is evaluated independently without pre-merging adjacent/overlapping spans so a
+///   short loud transient can never borrow duration from neighboring or overlapping weak background
+///   speech (2 s chunk overlap in `/v1/audio/vad` already preserves complete `<= 2 s` utterances).
+/// - Non-finite `p90_db` (`NaN` / `+Inf` / `-Inf`) is treated as invalid and never opens a window
+///   or survives filtering.
+/// - Spans with `p90_db >= nearfield_anchor_db` AND `loud_ms >= nearfield_anchor_min_ms` open a
+///   bidirectional `[start_ms - window, end_ms + window]` conversation activation window.
+/// - A span is retained iff `p90_db >= nearfield_anchor_db` (preserving short near-field
+///   backchannels without opening a window) OR (`p90_db >= nearfield_keep_db` AND it overlaps any
+///   merged activation window).
+pub fn filter_nearfield_spans_ms(
+    spans: &[(i64, i64, f64, i64)],
+    cfg: &PipelineConfig,
+) -> Vec<(i64, i64)> {
+    let mut cleaned: Vec<(i64, i64, f64, i64)> = spans
+        .iter()
+        .filter_map(|&(s, e, db, loud_ms)| {
+            let start = s.max(0);
+            if e <= start || !db.is_finite() {
+                return None;
+            }
+            Some((start, e, db, loud_ms.max(0)))
+        })
+        .collect();
+
+    if cleaned.is_empty() {
+        return Vec::new();
+    }
+
+    cleaned.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mask = compute_nearfield_retention_mask(&cleaned, cfg);
+
+    cleaned
+        .into_iter()
+        .zip(mask)
+        .filter_map(|((s, e, _, _), keep)| keep.then_some((s, e)))
+        .collect()
+}
+
+/// Sample-accurate near-field partitioner for full-clip 16 kHz PCM VAD spans, returning
+/// `(kept_spans, rejected_spans)` so downstream chunk packing never merges across rejected spans.
+pub fn filter_nearfield_sample_spans(
+    raw_spans: &[SampleSpan],
+    pcm: &[f32],
+    cfg: &PipelineConfig,
+) -> (Vec<SampleSpan>, Vec<SampleSpan>) {
+    if raw_spans.is_empty() || pcm.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let total_samples = pcm.len();
+    let mut cleaned: Vec<SampleSpan> = raw_spans
+        .iter()
+        .filter_map(|s| {
+            let start = s.start_sample.min(total_samples);
+            let end = s.end_sample.min(total_samples);
+            (end > start).then_some(SampleSpan {
+                start_sample: start,
+                end_sample: end,
+            })
+        })
+        .collect();
+
+    if cleaned.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    cleaned.sort_by_key(|s| (s.start_sample, s.end_sample));
+
+    let mut ms_entries: Vec<(i64, i64, f64, i64)> = Vec::with_capacity(cleaned.len());
+    for sp in &cleaned {
+        let (p90_db, loud_ms) =
+            compute_span_loudness(&pcm[sp.start_sample..sp.end_sample], cfg.nearfield_anchor_db);
+        let start_ms = ((sp.start_sample as u64 * 1000) / u64::from(TARGET_SAMPLE_RATE)) as i64;
+        let dur_ms =
+            (((sp.end_sample - sp.start_sample) as u64 * 1000) / u64::from(TARGET_SAMPLE_RATE))
+                as i64;
+        let end_ms = start_ms.saturating_add(dur_ms.max(1));
+        ms_entries.push((start_ms, end_ms, p90_db, loud_ms));
+    }
+
+    let mask = compute_nearfield_retention_mask(&ms_entries, cfg);
+    let mut kept = Vec::with_capacity(cleaned.len());
+    let mut rejected = Vec::new();
+    for (sp, keep) in cleaned.into_iter().zip(mask) {
+        if keep {
+            kept.push(sp);
+        } else {
+            rejected.push(sp);
+        }
+    }
+    (kept, rejected)
+}
+
 /// Packs discrete Silero VAD intervals into bounded chunks (`max_chunk_sec`, `merge_gap_sec`,
 /// `overlap_sec`) using exact sample indices.
 pub fn pack_vad_intervals(
     raw_spans: &[SampleSpan],
+    total_samples: usize,
+    cfg: &PipelineConfig,
+) -> Vec<PackedChunk> {
+    pack_vad_intervals_with_barriers(raw_spans, &[], total_samples, cfg)
+}
+
+/// Packs discrete VAD intervals into bounded chunks while refusing to greedily bridge any pause
+/// `[cur.end_sample, next.start_sample]` that overlaps a rejected VAD span in `rejected_spans`.
+pub fn pack_vad_intervals_with_barriers(
+    raw_spans: &[SampleSpan],
+    rejected_spans: &[SampleSpan],
     total_samples: usize,
     cfg: &PipelineConfig,
 ) -> Vec<PackedChunk> {
@@ -334,9 +575,21 @@ pub fn pack_vad_intervals(
         return Vec::new();
     }
 
+    let barriers: Vec<SampleSpan> = rejected_spans
+        .iter()
+        .filter_map(|s| {
+            let start = s.start_sample.min(total_samples);
+            let end = s.end_sample.min(total_samples);
+            (end > start).then_some(SampleSpan {
+                start_sample: start,
+                end_sample: end,
+            })
+        })
+        .collect();
+
     cleaned.sort_by_key(|s| (s.start_sample, s.end_sample));
 
-    // Merge overlapping or directly adjacent VAD spans first.
+    // Merge overlapping or directly adjacent kept VAD spans first.
     let mut coalesced: Vec<SampleSpan> = Vec::with_capacity(cleaned.len());
     for span in cleaned {
         if let Some(last) = coalesced.last_mut()
@@ -354,14 +607,22 @@ pub fn pack_vad_intervals(
         .min(max_samples.saturating_sub(160));
     let stride_samples = max_samples.saturating_sub(overlap_samples).max(160);
 
-    // Pack across pauses <= merge_gap_samples as long as total chunk <= max_samples.
+    // Pack across pauses <= merge_gap_samples as long as total chunk <= max_samples AND no
+    // rejected background VAD span falls inside the gap [cur.end_sample, span.start_sample].
     let mut grouped: Vec<SampleSpan> = Vec::with_capacity(coalesced.len());
     for span in coalesced {
         if let Some(cur) = grouped.last_mut() {
             let cur_len = cur.end_sample - cur.start_sample;
             let gap = span.start_sample.saturating_sub(cur.end_sample);
             let combined_len = span.end_sample - cur.start_sample;
-            if cur_len < max_samples && gap <= merge_gap_samples && combined_len <= max_samples {
+            let crosses_rejected = barriers
+                .iter()
+                .any(|rej| rej.start_sample < span.start_sample && rej.end_sample > cur.end_sample);
+            if !crosses_rejected
+                && cur_len < max_samples
+                && gap <= merge_gap_samples
+                && combined_len <= max_samples
+            {
                 cur.end_sample = span.end_sample;
                 continue;
             }
@@ -1186,6 +1447,7 @@ mod tests {
                 ResponseFormat::DiarizedJson,
                 Some("en"),
                 &[],
+                false,
                 &cancel,
             )
             .unwrap();
@@ -1248,6 +1510,7 @@ mod tests {
             ResponseFormat::DiarizedJson,
             Some("en"),
             &[],
+            false,
             &cancel,
         )
         .unwrap();
@@ -1310,6 +1573,7 @@ mod tests {
             ResponseFormat::DiarizedJson,
             Some("en"),
             &[],
+            false,
             &cancel,
         )
         .unwrap();
@@ -1388,6 +1652,7 @@ mod tests {
             ResponseFormat::DiarizedJson,
             Some("zh"),
             &hotwords,
+            false,
             &cancel,
         )
         .unwrap();
@@ -1438,6 +1703,7 @@ mod tests {
             ResponseFormat::VerboseJson,
             Some("zh"),
             &[],
+            false,
             &cancel,
         )
         .unwrap();
@@ -1458,6 +1724,7 @@ mod tests {
             ResponseFormat::DiarizedJson,
             Some("zh"),
             &[],
+            false,
             &cancel,
         )
         .unwrap();
@@ -1506,5 +1773,413 @@ mod tests {
         assert_eq!(resp.segments[0].speaker.as_deref(), Some("spk_0"));
         assert_eq!(resp.segments[0].text, "Hello, world!中文不加多余空格。");
         assert!(resp.segments[0].confidence.unwrap().is_finite());
+    }
+
+    fn const_dbfs_samples(dbfs: f64, count: usize) -> Vec<f32> {
+        let amp = (10.0_f64.powf(dbfs / 20.0)) as f32;
+        (0..count)
+            .map(|i| if i % 2 == 0 { amp } else { -amp })
+            .collect()
+    }
+
+    #[test]
+    fn compute_span_p90_dbfs_precision_and_edge_cases() {
+        // 1. Empty slice returns -100.0
+        assert_eq!(compute_span_p90_dbfs(&[]), -100.0);
+
+        // 2. Pure zero silence clamps RMS at 1e-10 (-200 dBFS)
+        assert!((compute_span_p90_dbfs(&[0.0_f32; 1600]) - (-200.0)).abs() < 1e-6);
+
+        // 3. Short slice (< 200 samples, non-empty) is evaluated as a single frame
+        let short_pcm = const_dbfs_samples(-20.0, 120);
+        assert!(
+            (compute_span_p90_dbfs(&short_pcm) - (-20.0)).abs() < 1e-3,
+            "got {}",
+            compute_span_p90_dbfs(&short_pcm)
+        );
+
+        // 4. Tail framing boundary: < 200 tail ignored vs >= 200 tail counted
+        let mut tail_199 = const_dbfs_samples(-30.0, 800);
+        tail_199.extend(const_dbfs_samples(-10.0, 199)); // < 200 samples -> ignored
+        assert!((compute_span_p90_dbfs(&tail_199) - (-30.0)).abs() < 1e-3);
+
+        let mut tail_200 = const_dbfs_samples(-30.0, 800);
+        tail_200.extend(const_dbfs_samples(-10.0, 200)); // >= 200 samples -> 2nd frame!
+        // Linear interpolation for [-30.0, -10.0] at idx = 1 * 0.90 = 0.9 -> -12.0 dB
+        assert!((compute_span_p90_dbfs(&tail_200) - (-12.0)).abs() < 1e-2);
+
+        // 5. Non-finite samples treated as 0.0 without NaN propagation
+        let mut with_nan = const_dbfs_samples(-20.0, 800);
+        with_nan[0] = f32::NAN;
+        with_nan[1] = f32::INFINITY;
+        with_nan[2] = f32::NEG_INFINITY;
+        let db_nan = compute_span_p90_dbfs(&with_nan);
+        assert!(db_nan.is_finite() && (db_nan - (-20.0)).abs() < 0.1);
+
+        // 6. Speech with internal pause: 10 frames @ -19 dB + 5 frames @ -55 dB -> P90 remains -19 dB
+        let mut with_pause = const_dbfs_samples(-19.0, 800 * 10);
+        with_pause.extend(const_dbfs_samples(-55.0, 800 * 5));
+        assert!((compute_span_p90_dbfs(&with_pause) - (-19.0)).abs() < 1e-2);
+
+        // 7. Far-field murmur with a single 50ms transient click: 19 frames @ -38 dB + 1 frame @ -12 dB
+        //    idx = 19 * 0.90 = 17.1 (frames 17 and 18 are both -38 dB) -> transient spike ignored!
+        let mut with_click = const_dbfs_samples(-38.0, 800 * 19);
+        with_click.extend(const_dbfs_samples(-12.0, 800));
+        assert!((compute_span_p90_dbfs(&with_click) - (-38.0)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn filter_nearfield_spans_ms_hysteresis_loud_ms_no_borrowing_and_non_finite_guard() {
+        let cfg = PipelineConfig::default(); // anchor=-24dB (loud_ms >= 400ms), keep=-34dB, window=±45s
+
+        // Case 1: Bidirectional ±45s window around a valid anchor [60_000..61_000] (-19 dB, loud_ms=800 >= 400)
+        let spans = vec![
+            (10_000, 12_000, -29.0, 0),    // 48s before anchor (> 45s) -> DROPPED
+            (20_000, 22_000, -30.5, 0),    // 38s before anchor (inside ±45s, >= -34 dB) -> KEPT
+            (60_000, 61_000, -19.0, 800),  // Valid anchor (>= -24 dB, loud_ms=800 >= 400ms) -> KEPT & opens [15s..106s]
+            (70_000, 72_000, -36.5, 0),    // Inside window, but < -34 dB keep threshold -> DROPPED
+            (100_000, 103_000, -33.2, 0),  // 39s after anchor (inside ±45s, >= -34 dB) -> KEPT
+            (120_000, 125_000, -28.0, 0),  // 59s after anchor (outside ±45s, < -24 dB) -> DROPPED
+            // Padded short burst: span is 550ms [200_000..200_550] due to ±200ms VAD silence pad,
+            // p90_db = -18 dB >= -24 dB, but loud_ms = 150ms < 400ms -> KEPT itself, NO window opened!
+            (200_000, 200_550, -18.0, 150),
+            (210_000, 212_000, -30.0, 0),  // 10s after padded short burst -> MUST BE DROPPED!
+        ];
+        let kept = filter_nearfield_spans_ms(&spans, &cfg);
+        assert_eq!(
+            kept,
+            vec![
+                (20_000, 22_000),
+                (60_000, 61_000),
+                (100_000, 103_000),
+                (200_000, 200_550),
+            ]
+        );
+
+        // Case 2a: Adjacent short loud transient + long weak background MUST NEVER merge/borrow duration!
+        let adjacent_borrow = vec![
+            (1_000, 1_250, -20.0, 250),
+            (1_250, 12_000, -40.0, 0),
+            (20_000, 21_000, -30.0, 0),
+        ];
+        assert_eq!(
+            filter_nearfield_spans_ms(&adjacent_borrow, &cfg),
+            vec![(1_000, 1_250)]
+        );
+
+        // Case 2b: Overlapping short loud transient + long weak background MUST NEVER merge/borrow duration!
+        let overlapping_borrow = vec![
+            (1_000, 1_250, -20.0, 250),
+            (1_100, 12_000, -40.0, 0),
+            (20_000, 21_000, -30.0, 0),
+        ];
+        assert_eq!(
+            filter_nearfield_spans_ms(&overlapping_borrow, &cfg),
+            vec![(1_000, 1_250)]
+        );
+
+        // Case 3: Non-finite p90_db (+Inf, -Inf, NaN) rejected even if loud_ms >= 400ms
+        let non_finite = vec![
+            (1_000, 3_000, f64::INFINITY, 2_000),
+            (4_000, 6_000, f64::NEG_INFINITY, 2_000),
+            (7_000, 9_000, f64::NAN, 2_000),
+            (10_000, 12_000, -30.0, 0), // would be kept if +Inf opened a window!
+        ];
+        assert!(filter_nearfield_spans_ms(&non_finite, &cfg).is_empty());
+
+        // Case 4: Entire 30-minute background discussion without wearers (-39 .. -32.5 dB) -> empty Vec!
+        let background_only = vec![
+            (5_000, 12_000, -35.2, 0),
+            (40_000, 55_000, -32.8, 0),
+            (600_000, 625_000, -38.4, 0),
+        ];
+        assert!(filter_nearfield_spans_ms(&background_only, &cfg).is_empty());
+    }
+
+    #[test]
+    fn padded_short_150ms_burst_keeps_itself_without_opening_window_in_pcm() {
+        let cfg = PipelineConfig::default(); // anchor=-24dB, anchor_min_ms=400, keep=-34dB, window=45s
+        let sr = 16_000usize;
+        let mut pcm = vec![0.0_f32; 15 * sr];
+
+        // Span 0: [1.00s..1.55s] (550ms total = 200ms silence + 150ms @ -18 dBFS + 200ms silence)
+        let burst_start = sr + (sr * 200) / 1000; // 1.20s
+        let burst_len = (sr * 150) / 1000; // 150ms = 2400 samples
+        pcm[burst_start..burst_start + burst_len]
+            .copy_from_slice(&const_dbfs_samples(-18.0, burst_len));
+
+        // Span 1: [10.0s..11.0s] (1000ms @ -30 dBFS background colleague)
+        pcm[10 * sr..11 * sr].copy_from_slice(&const_dbfs_samples(-30.0, sr));
+
+        let span0 = SampleSpan {
+            start_sample: sr,
+            end_sample: sr + (sr * 550) / 1000,
+        };
+        let span1 = SampleSpan {
+            start_sample: 10 * sr,
+            end_sample: 11 * sr,
+        };
+
+        let (p90_0, loud_ms_0) =
+            compute_span_loudness(&pcm[span0.start_sample..span0.end_sample], cfg.nearfield_anchor_db);
+        assert!(
+            (p90_0 - (-18.0)).abs() < 0.1,
+            "expected p90 ~ -18 dB on padded 150ms burst, got {p90_0}"
+        );
+        assert_eq!(
+            loud_ms_0, 150,
+            "silence padding frames must contribute 0ms to loud_ms"
+        );
+
+        let (kept, rejected) = filter_nearfield_sample_spans(&[span0, span1], &pcm, &cfg);
+        assert_eq!(kept, vec![span0]);
+        assert_eq!(rejected, vec![span1]);
+    }
+
+    #[test]
+    fn pack_barriers_prevent_rejected_background_span_from_reflowing_into_asr() {
+        let cfg = PipelineConfig::default(); // merge_gap_sec = 3.0s, anchor = -24dB, keep = -34dB
+        let cancel = AtomicBool::new(false);
+        let sr = 16_000usize;
+
+        // 5s audio:
+        // - [0.0..1.0s]: near-field anchor A (-18 dBFS)
+        // - [1.5..2.5s]: rejected far-field background (-40 dBFS < -34 dBFS keep_db, even inside window!)
+        // - [3.0..4.0s]: near-field anchor B (-18 dBFS)
+        // Note: gap between A.end (1.0s) and B.start (3.0s) is 2.0s <= merge_gap_sec (3.0s)!
+        // Without rejected-span barriers, pack_vad_intervals would merge [0..4s] and feed [1.5..2.5s] into ASR!
+        let mut samples = vec![0.0_f32; 5 * sr];
+        samples[0..sr].copy_from_slice(&const_dbfs_samples(-18.0, sr));
+        samples[(sr * 3) / 2..(sr * 5) / 2].copy_from_slice(&const_dbfs_samples(-40.0, sr));
+        samples[3 * sr..4 * sr].copy_from_slice(&const_dbfs_samples(-18.0, sr));
+
+        // Put distinct markers at sample 0 and sample 3*sr so FakeRuntime records exact slice ranges!
+        samples[0] = 0.000_001; // marker = 1
+        samples[3 * sr] = (3 * sr) as f32 / 1_000_000.0; // marker = 48_000
+
+        let audio = DecodedAudio {
+            samples,
+            duration_sec: 5.0,
+            peak: 0.2,
+            is_silent: false,
+        };
+
+        let span_a = SampleSpan {
+            start_sample: 0,
+            end_sample: sr,
+        };
+        let span_bg = SampleSpan {
+            start_sample: (sr * 3) / 2,
+            end_sample: (sr * 5) / 2,
+        };
+        let span_b = SampleSpan {
+            start_sample: 3 * sr,
+            end_sample: 4 * sr,
+        };
+
+        let mut rt = FakeRuntime {
+            vad_calls: 0,
+            asr_calls: Vec::new(),
+            diar_calls: 0,
+            vad_spans: vec![span_a, span_bg, span_b],
+            diar_result: Ok(vec![
+                RawSpeakerTurn {
+                    start_ms: 0,
+                    end_ms: 1000,
+                    speaker_id: 1,
+                    confidence: 0.95,
+                },
+                RawSpeakerTurn {
+                    start_ms: 1500,
+                    end_ms: 2500,
+                    speaker_id: 9, // Distant speaker in rejected gap!
+                    confidence: 0.95,
+                },
+                RawSpeakerTurn {
+                    start_ms: 3000,
+                    end_ms: 4000,
+                    speaker_id: 1,
+                    confidence: 0.95,
+                },
+            ]),
+            asr_fn: Box::new(|start_marker, len| {
+                // Assert ASR NEVER receives a slice overlapping [24_000..40_000] ([1.5..2.5s])!
+                let slice_start = if start_marker <= 1 { 0 } else { start_marker };
+                let slice_end = slice_start + len;
+                assert!(
+                    slice_end <= 24_000 || slice_start >= 40_000,
+                    "ASR received slice [{slice_start}..{slice_end}] overlapping rejected background [24000..40000]!"
+                );
+                AsrChunkOutput {
+                    text: format!("near_{slice_start}_{len}"),
+                    confidence: Some(0.95),
+                }
+            }),
+        };
+
+        let (resp, metrics) = run_transcription_pipeline(
+            &mut rt,
+            &audio,
+            &cfg,
+            ResponseFormat::DiarizedJson,
+            Some("zh"),
+            &[],
+            true,
+            &cancel,
+        )
+        .unwrap();
+
+        assert_eq!(
+            metrics.vad_chunks, 2,
+            "pack must split into 2 chunks across rejected middle span"
+        );
+        assert_eq!(rt.asr_calls.len(), 2);
+        assert_eq!(rt.asr_calls[0].1, sr);
+        assert_eq!(rt.asr_calls[1].0, 3 * sr);
+        assert_eq!(rt.asr_calls[1].1, sr);
+        assert_eq!(resp.segments.len(), 2);
+        assert!(resp.segments.iter().all(|s| s.speaker.as_deref() == Some("spk_0")));
+    }
+
+    #[test]
+    fn transcription_pipeline_nearfield_filter_excludes_distant_speech_from_asr_and_speakers() {
+        let cfg = PipelineConfig {
+            nearfield_window_sec: 10.0,
+            ..PipelineConfig::default()
+        };
+        let cancel = AtomicBool::new(false);
+
+        // Build a 30s 16 kHz buffer:
+        // - [1s..3s]: anchor speech at -18 dBFS (wearer)
+        // - [5s..7s]: reply speech at -30 dBFS (within 10s window -> kept)
+        // - [20s..24s]: distant office speech at -30 dBFS (outside 10s window -> filtered out!)
+        let sr = 16_000usize;
+        let mut samples = vec![0.0_f32; 30 * sr];
+        samples[sr..3 * sr].copy_from_slice(&const_dbfs_samples(-18.0, 2 * sr));
+        samples[5 * sr..7 * sr].copy_from_slice(&const_dbfs_samples(-30.0, 2 * sr));
+        samples[20 * sr..24 * sr].copy_from_slice(&const_dbfs_samples(-30.0, 4 * sr));
+
+        let audio = DecodedAudio {
+            samples,
+            duration_sec: 30.0,
+            peak: 0.2,
+            is_silent: false,
+        };
+
+        let make_rt = || FakeRuntime {
+            vad_calls: 0,
+            asr_calls: Vec::new(),
+            diar_calls: 0,
+            vad_spans: vec![
+                SampleSpan {
+                    start_sample: sr,
+                    end_sample: 3 * sr,
+                },
+                SampleSpan {
+                    start_sample: 5 * sr,
+                    end_sample: 7 * sr,
+                },
+                SampleSpan {
+                    start_sample: 20 * sr,
+                    end_sample: 24 * sr,
+                },
+            ],
+            diar_result: Ok(vec![
+                RawSpeakerTurn {
+                    start_ms: 1000,
+                    end_ms: 3000,
+                    speaker_id: 1,
+                    confidence: 0.95,
+                },
+                RawSpeakerTurn {
+                    start_ms: 5000,
+                    end_ms: 7000,
+                    speaker_id: 2,
+                    confidence: 0.93,
+                },
+                RawSpeakerTurn {
+                    start_ms: 20_000,
+                    end_ms: 24_000,
+                    speaker_id: 9, // Distant background speaker!
+                    confidence: 0.91,
+                },
+            ]),
+            asr_fn: Box::new(|_, len| AsrChunkOutput {
+                text: format!("len={len}"),
+                confidence: Some(0.9),
+            }),
+        };
+
+        // Without nearfield_filter: [1..7s] (packed together since gap=2s <= 3s) AND [20..24s] both run ASR, yielding 3 speakers!
+        let mut rt_off = make_rt();
+        let (resp_off, _) = run_transcription_pipeline(
+            &mut rt_off,
+            &audio,
+            &cfg,
+            ResponseFormat::DiarizedJson,
+            Some("zh"),
+            &[],
+            false,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(resp_off.segments.len(), 3);
+        assert_eq!(resp_off.segments[2].speaker.as_deref(), Some("spk_2"));
+
+        // With nearfield_filter: [20..24s] is dropped before pack_vad_intervals -> never enters ASR, spk_2 never appears!
+        let mut rt_on = make_rt();
+        let (resp_on, metrics_on) = run_transcription_pipeline(
+            &mut rt_on,
+            &audio,
+            &cfg,
+            ResponseFormat::DiarizedJson,
+            Some("zh"),
+            &[],
+            true,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(metrics_on.vad_chunks, 1);
+        assert_eq!(resp_on.segments.len(), 2);
+        assert_eq!(resp_on.segments[0].speaker.as_deref(), Some("spk_0"));
+        assert_eq!(resp_on.segments[1].speaker.as_deref(), Some("spk_1"));
+
+        // When all speech is far-field (-36 dBFS), nearfield_filter short-circuits before ASR & Diarizer!
+        let mut bg_samples = vec![0.0_f32; 10 * sr];
+        bg_samples[sr..5 * sr].copy_from_slice(&const_dbfs_samples(-36.0, 4 * sr));
+        let bg_audio = DecodedAudio {
+            samples: bg_samples,
+            duration_sec: 10.0,
+            peak: 0.05,
+            is_silent: false,
+        };
+        let mut rt_bg = FakeRuntime {
+            vad_calls: 0,
+            asr_calls: Vec::new(),
+            diar_calls: 0,
+            vad_spans: vec![SampleSpan {
+                start_sample: sr,
+                end_sample: 5 * sr,
+            }],
+            diar_result: Err("diarizer must not be called when all VAD spans filtered".into()),
+            asr_fn: Box::new(|_, _| panic!("ASR must not be called when all VAD spans filtered")),
+        };
+        let (resp_bg, metrics_bg) = run_transcription_pipeline(
+            &mut rt_bg,
+            &bg_audio,
+            &cfg,
+            ResponseFormat::DiarizedJson,
+            Some("zh"),
+            &[],
+            true,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(rt_bg.vad_calls, 1);
+        assert_eq!(rt_bg.asr_calls.len(), 0);
+        assert_eq!(rt_bg.diar_calls, 0);
+        assert_eq!(metrics_bg.vad_chunks, 0);
+        assert!(resp_bg.segments.is_empty());
+        assert_eq!(resp_bg.text, "");
     }
 }

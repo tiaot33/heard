@@ -111,6 +111,11 @@
 | `pipeline.turn_min_slice_sec` | `f64` | `0.08` | `[0.01, 5.0]` | 轮次重转写允许送入 ASR 的最短切片时长（秒） |
 | `pipeline.merge_pause_sec` | `f64` | `0.8` | `[0.0, 30.0]` | 最终输出中同说话人相邻短句合并的最大停顿（秒） |
 | `pipeline.max_merged_sec` | `f64` | `30.0` | `[1.0, 600.0]` | 同说话人合并后的单条分段最大时长（秒） |
+| `pipeline.nearfield_filter_mode` | `string` | `"request"` | `request` \| `always` \| `off`（不区分大小写） | 纯声学双门限近场锚定过滤模式：`request` 遵循请求表单 `nearfield_filter`（缺省关闭）；`always` 强制开启；`off` 强制关闭 |
+| `pipeline.nearfield_anchor_db` | `f64` | `-24.0` | `[-80.0, 0.0]` | 近场高阈值锚点线（50 ms 帧第 90 百分位响度 dBFS）；达到该响度的语音段直接保留 |
+| `pipeline.nearfield_anchor_min_ms` | `i32` | `400` | `>= 0` | 锚点触发对话激活窗口所需的累计达标（`frame_db >= nearfield_anchor_db`）帧时长（毫秒，不含静音 padding，防瞬态碰麦/衣领摩擦误开窗） |
+| `pipeline.nearfield_keep_db` | `f64` | `-34.0` | `[-90.0, 0.0]` 且 `<= nearfield_anchor_db` | 落在任一锚点激活窗口内的对话保留低阈值（50 ms 帧 P90 dBFS） |
+| `pipeline.nearfield_window_sec` | `f64` | `45.0` | `[0.0, 600.0]` | 每个合格近场锚点前后延展的对话激活窗口半径（`±秒`） |
 
 ---
 
@@ -157,6 +162,7 @@
   | `response_format` | 否 | **仅支持两种值**：`verbose_json`（留空或省略时的默认值，跳过说话人分离，响应省略 `segments[].speaker`）或 `diarized_json`（运行场内说话人分离并输出 `spk_0`、`spk_1`……）。传 `json`、`text`、`srt`、`vtt` 等其他非空值均返回 `400` |
   | `language` | 否 | 语言代码（如 `zh`、`en`，内部将 `_` 规范化为 `-`）；留空或传 `auto` 表示自动检测 |
   | `prompt` | 否 | 热词提示串。多行（`>= 2` 非空行）时按行切分，保留词内 `,` / `;`；单行时按未加引号且未转义的 `,` `，` `、` `;` `；` 切分（支持 `"Acme, Inc."` 引号与 `\,` / `\;` 转义）；剥离控制字符与 `<\|...\|>` 特殊标记，ASCII 忽略大小写 / CJK 精确去重，上限 **≤ 256 词且 ≤ 4096 字符**；畸形输入优雅降级为空列表 |
+  | `nearfield_filter` | 否 | 是否对本请求启用纯声学双门限近场锚定过滤（支持不区分大小写的 `true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`，留空视作未传，其他非空值返回 `400`）；在 `pipeline.nearfield_filter_mode = "request"` 时生效，在 VAD 之后、ASR 分块之前滤除无近场锚点支撑的远处背景人声 |
 
   未列出的其他表单字段会被忽略（仍受单字段 64 KiB 与总请求 `max_upload_bytes` 约束）。
 
@@ -223,7 +229,8 @@
 - **鉴权**：与 `/v1/audio/transcriptions` 一致（非回环模式校验 `Authorization: Bearer <auth.api_key>`，回环免密模式跳过）。
 - **请求体**：`Content-Type: multipart/form-data`：
   - `file`（必填）：待检测音频文件（支持 `wav`/`ogg`/`opus`/`webm`/`m4a`/`mp3`/`flac`）；
-  - `threshold`（可选）：有限浮点数，严格位于 `(0, 1)`，缺省使用 `pipeline.vad_threshold`（非法值返回 `400`）。
+  - `threshold`（可选）：有限浮点数，严格位于 `(0, 1)`，缺省使用 `pipeline.vad_threshold`（非法值返回 `400`）；
+  - `nearfield_filter`（可选）：布尔字符串（不区分大小写的 `true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`，留空视作未传，非法非空值返回 `400`）；启用时在 5 分钟流式分块回调内即时统计每段 `p90_db`，并在全片结束后跨分块边界统一执行双门限近场锚定过滤再拼接输出。
 - **响应（`200 OK`，`application/json`）**：
   ```json
   {

@@ -25,11 +25,12 @@ const (
 )
 
 type ASRRequest struct {
-	AudioPath string
-	Language  string
-	Diarize   bool
-	Prompt    string
-	Hotwords  []string
+	AudioPath       string
+	Language        string
+	Diarize         bool
+	NearfieldFilter bool
+	Prompt          string
+	Hotwords        []string
 }
 
 type ASRSegment struct {

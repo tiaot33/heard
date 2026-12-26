@@ -1246,3 +1246,119 @@ func TestBuildPipelineWorkerLLMAndCorrectionReasoningParamWiring(t *testing.T) {
 		t.Fatalf("summarize payload for gpt-6.1-terra must omit temperature: %v", sumPayload)
 	}
 }
+
+func TestBuildPipelineWorkerNearfieldFilterWiredForLocalInferAndBlockedForCloud(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+
+	runCase := func(t *testing.T, useLocalInfer bool) bool {
+		t.Helper()
+		var sawNearfield bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/healthz":
+				_, _ = w.Write([]byte(`{"service":"heard-local-infer","status":"ok","device":"metal"}`))
+			case "/v1/audio/transcriptions":
+				if err := r.ParseMultipartForm(4 << 20); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				_, ok := r.MultipartForm.Value["nearfield_filter"]
+				sawNearfield = ok && r.FormValue("nearfield_filter") == "true"
+				_, _ = w.Write([]byte(`{"text":"测试","segments":[{"start":0.1,"end":1.0,"speaker":"spk_0","text":"测试"}]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		dataDir := t.TempDir()
+		store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+		if err != nil {
+			t.Fatalf("db.Open: %v", err)
+		}
+		defer store.Close()
+
+		env := map[string]string{
+			"HEARD_AUTH_TOKEN":                   "tok",
+			"HEARD_DATA_DIR":                     dataDir,
+			"HEARD_VOICEPRINT_MODE":              "disabled",
+			"HEARD_VAD_NEARFIELD_FILTER_SOURCES": "offline_bean",
+		}
+		if useLocalInfer {
+			env["HEARD_LOCAL_INFER_URL"] = srv.URL
+		} else {
+			env["HEARD_ASR_BASE_URL"] = srv.URL + "/v1"
+			env["HEARD_ASR_API_KEY"] = "sk-cloud"
+			env["HEARD_ASR_MODEL"] = "gpt-4o-transcribe-diarize"
+		}
+		cfg, err := config.Load(nil, func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+
+		// Create a tiny 1s Ogg Opus clip via ffmpeg and ingest as offline_bean.
+		oggPath := filepath.Join(t.TempDir(), "bean.ogg")
+		cmd := exec.CommandContext(ctx, "ffmpeg",
+			"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+			"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=1",
+			"-c:a", "libopus", "-b:a", "24k",
+			oggPath,
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("ffmpeg ogg: %v (%s)", err, string(out))
+		}
+		raw, _ := os.ReadFile(oggPath)
+		sum := sha256.Sum256(raw)
+
+		ingSvc, err := ingest.NewService(store, cfg.ArchiveDir(), slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatalf("ingest.NewService: %v", err)
+		}
+		if _, err := ingSvc.IngestStream(ctx, ingest.Meta{
+			SchemaVersion: ingest.SchemaVersion,
+			SourceType:    "offline_bean",
+			ChannelLayout: "mono_mixed",
+			Codec:         "ogg_opus",
+			StartedAt:     "2026-12-26T09:00:00Z",
+			DurationMs:    new(int64(1000)),
+			SHA256:        hex.EncodeToString(sum[:]),
+		}, "bean.ogg", bytes.NewReader(raw)); err != nil {
+			t.Fatalf("IngestStream: %v", err)
+		}
+
+		resolvedONNX := cfg.ResolveONNX()
+		var mon *provider.LocalInferMonitor
+		if useLocalInfer {
+			mon = buildLocalInferMonitor(cfg, slog.New(slog.DiscardHandler))
+			mon.ProbeOnce(ctx)
+		}
+		w, err := buildPipelineWorkerWithDeps(
+			cfg,
+			store,
+			nil,
+			resolvedVoiceprint{},
+			voiceprint.MatchThresholds{},
+			resolvedONNX,
+			mon,
+			slog.New(slog.DiscardHandler),
+		)
+		if err != nil {
+			t.Fatalf("buildPipelineWorkerWithDeps: %v", err)
+		}
+		if ok, err := w.ProcessNext(ctx); err != nil || !ok {
+			t.Fatalf("ProcessNext = (%v, %v), want (true, nil)", ok, err)
+		}
+		return sawNearfield
+	}
+
+	if !runCase(t, true) {
+		t.Fatal("expected local_infer worker to send nearfield_filter=true for offline_bean")
+	}
+	if runCase(t, false) {
+		t.Fatal("expected cloud openai_compat worker to NEVER send nearfield_filter")
+	}
+}

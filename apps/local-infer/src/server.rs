@@ -29,13 +29,15 @@ use crate::audio::{
     self, AudioError, DecodedAudio, MAX_VOICEPRINT_SLICE_SAMPLES, MediaFormat, TARGET_SAMPLE_RATE,
     VAD_CHUNK_OVERLAP_SAMPLES, VAD_CHUNK_SAMPLES,
 };
-use crate::config::{Config, SERVICE_IDENTITY};
+use crate::config::{Config, PipelineConfig, SERVICE_IDENTITY};
 use crate::engine::{
     InferenceService, SpeakerEmbeddingsJob, SpeakerSlicePcm, TranscribeJob, VadChunkJob,
     VadResponse, stitch_vad_segments,
 };
 use crate::hotwords::parse_hotwords;
-use crate::pipeline::{EngineError, ResponseFormat};
+use crate::pipeline::{
+    EngineError, ResponseFormat, compute_span_loudness, filter_nearfield_spans_ms,
+};
 use crate::voiceprint::{MAX_SPEAKER_SLICES, SpeakerSlicesMeta, resolve_voiceprint_model_id};
 
 const MAX_TEXT_FIELD_BYTES: usize = 64 * 1024;
@@ -561,6 +563,7 @@ pub struct AppState {
     pub voiceprint_model_id: Option<String>,
     pub runtime_snapshot: HealthRuntimeSnapshot,
     pub pipeline_snapshot: HealthPipelineSnapshot,
+    pub pipeline_cfg: PipelineConfig,
     pub default_vad_threshold: f64,
     pub vad_min_silence_ms: i32,
     pub temp_dir: PathBuf,
@@ -598,6 +601,7 @@ impl AppState {
             voiceprint_model_id,
             runtime_snapshot: HealthRuntimeSnapshot::from_config(cfg),
             pipeline_snapshot: HealthPipelineSnapshot::from_config(&cfg.pipeline),
+            pipeline_cfg: cfg.pipeline.clone(),
             default_vad_threshold: cfg.pipeline.vad_threshold,
             vad_min_silence_ms: cfg.pipeline.vad_min_silence_ms,
             temp_dir: cfg.server.temp_dir.clone(),
@@ -1132,6 +1136,7 @@ struct ParsedUpload {
     response_format: ResponseFormat,
     language: Option<String>,
     prompt: Option<String>,
+    nearfield_filter: Option<bool>,
 }
 
 async fn handle_transcriptions(
@@ -1244,6 +1249,10 @@ async fn handle_transcriptions(
     }
 
     let hotwords = parse_hotwords(parsed.prompt.as_deref());
+    let nearfield_filter = state
+        .pipeline_cfg
+        .nearfield_filter_mode
+        .resolve(parsed.nearfield_filter);
     let audio_dur = decoded_file.duration_sec;
     let resp_fmt = parsed.response_format;
     let pcm_file_opt = (!decoded_file.is_silent).then_some(decoded_file.path);
@@ -1264,6 +1273,7 @@ async fn handle_transcriptions(
         format: resp_fmt,
         language: parsed.language,
         hotwords,
+        nearfield_filter,
         cancel: Arc::clone(&cancel_flag),
         permit: Some(permit),
         temp_guard: Some(Box::new(req_temp_dir)),
@@ -1340,6 +1350,7 @@ struct ParsedVadUpload {
     file_path: PathBuf,
     media_format: MediaFormat,
     threshold: Option<f64>,
+    nearfield_filter: Option<bool>,
 }
 
 async fn handle_vad(
@@ -1403,8 +1414,13 @@ async fn handle_vad(
     let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancel_flag));
 
     let chunk_pcm_path = req_temp_dir.path().join("vad_chunk.f32");
-    let raw_spans_ms: Arc<Mutex<Vec<(i64, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let raw_spans_ms: Arc<Mutex<Vec<(i64, i64, f64, i64)>>> = Arc::new(Mutex::new(Vec::new()));
     let threshold = parsed.threshold;
+    let nearfield_filter = state
+        .pipeline_cfg
+        .nearfield_filter_mode
+        .resolve(parsed.nearfield_filter);
+    let nearfield_anchor_db = state.pipeline_cfg.nearfield_anchor_db;
     let engine = Arc::clone(&state.engine);
     let probe_ref = &probe;
     let shutdown_ref = &state.shutdown_flag;
@@ -1472,18 +1488,39 @@ async fn handle_vad(
                             });
                         }
                     };
-                    if let Ok(mut sink) = spans_sink.lock() {
-                        for sp in spans {
-                            let s_global = chunk_start_sample.saturating_add(sp.start_sample as u64);
-                            let e_global = chunk_start_sample.saturating_add(sp.end_sample as u64);
-                            let start_ms =
-                                ((s_global * 1000) / u64::from(TARGET_SAMPLE_RATE)) as i64;
-                            let end_ms = ((e_global * 1000).div_ceil(u64::from(TARGET_SAMPLE_RATE)))
-                                as i64;
-                            if end_ms > start_ms {
-                                sink.push((start_ms, end_ms));
-                            }
+                    let mut chunk_entries = Vec::with_capacity(spans.len());
+                    for sp in spans {
+                        let s_local = sp.start_sample.min(sample_count);
+                        let e_local = sp.end_sample.min(sample_count);
+                        if e_local <= s_local {
+                            continue;
                         }
+                        let s_global = chunk_start_sample.saturating_add(s_local as u64);
+                        let e_global = chunk_start_sample.saturating_add(e_local as u64);
+                        let start_ms =
+                            ((s_global * 1000) / u64::from(TARGET_SAMPLE_RATE)) as i64;
+                        let end_ms = ((e_global * 1000).div_ceil(u64::from(TARGET_SAMPLE_RATE)))
+                            as i64;
+                        if end_ms > start_ms {
+                            let (p90_db, loud_ms) = if nearfield_filter {
+                                let span_pcm =
+                                    audio::read_pcm_f32_range(&chunk_pcm_path, s_local, e_local)
+                                        .map_err(|e| {
+                                            AudioError::StorageIo(format!(
+                                                "failed reading VAD span PCM: {e}"
+                                            ))
+                                        })?;
+                                compute_span_loudness(&span_pcm, nearfield_anchor_db)
+                            } else {
+                                (0.0, 0)
+                            };
+                            chunk_entries.push((start_ms, end_ms, p90_db, loud_ms));
+                        }
+                    }
+                    if !chunk_entries.is_empty()
+                        && let Ok(mut sink) = spans_sink.lock()
+                    {
+                        sink.extend(chunk_entries);
                     }
                     Ok(())
                 }
@@ -1516,7 +1553,12 @@ async fn handle_vad(
         .lock()
         .map(|mut g| std::mem::take(&mut *g))
         .unwrap_or_default();
-    let segments = stitch_vad_segments(collected, i64::from(state.vad_min_silence_ms));
+    let spans_for_stitch = if nearfield_filter {
+        filter_nearfield_spans_ms(&collected, &state.pipeline_cfg)
+    } else {
+        collected.into_iter().map(|(s, e, _, _)| (s, e)).collect()
+    };
+    let segments = stitch_vad_segments(spans_for_stitch, i64::from(state.vad_min_silence_ms));
 
     tracing::info!(
         audio_sec = format!("{:.2}", total_samples as f64 / f64::from(TARGET_SAMPLE_RATE)),
@@ -1848,6 +1890,23 @@ async fn read_text_field(
     Ok(String::from_utf8_lossy(&field_buf).into_owned())
 }
 
+fn parse_optional_bool_field(field_name: &str, raw: Option<&str>) -> Result<Option<bool>, Response> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match text.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(Some(true)),
+        "false" | "0" | "no" | "off" => Ok(Some(false)),
+        _ => Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!(
+                "invalid {field_name} {text:?}: expected boolean (true/false/1/0/yes/no/on/off)"
+            ),
+        )),
+    }
+}
+
 async fn stream_multipart_to_disk(
     mut multipart: Multipart,
     temp_dir: &Path,
@@ -1861,6 +1920,7 @@ async fn stream_multipart_to_disk(
     let mut response_format_raw: Option<String> = None;
     let mut language: Option<String> = None;
     let mut prompt: Option<String> = None;
+    let mut nearfield_filter: Option<bool> = None;
 
     loop {
         let Some(mut field) = next_multipart_field_interruptible(
@@ -1940,6 +2000,11 @@ async fn stream_multipart_to_disk(
                 "response_format" => response_format_raw = Some(val),
                 "language" => language = Some(val),
                 "prompt" => prompt = Some(val),
+                "nearfield_filter" => {
+                    if let Some(b) = parse_optional_bool_field("nearfield_filter", Some(&val))? {
+                        nearfield_filter = Some(b);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1979,6 +2044,7 @@ async fn stream_multipart_to_disk(
         response_format,
         language,
         prompt,
+        nearfield_filter,
     })
 }
 
@@ -2013,6 +2079,7 @@ async fn stream_vad_multipart_to_disk(
     let mut total_streamed_bytes = 0u64;
     let mut saved_file: Option<(PathBuf, MediaFormat)> = None;
     let mut threshold_raw: Option<String> = None;
+    let mut nearfield_filter: Option<bool> = None;
 
     loop {
         let Some(mut field) = next_multipart_field_interruptible(
@@ -2087,8 +2154,14 @@ async fn stream_vad_multipart_to_disk(
                 shutdown,
             )
             .await?;
-            if field_name == "threshold" {
-                threshold_raw = Some(val);
+            match field_name.as_str() {
+                "threshold" => threshold_raw = Some(val),
+                "nearfield_filter" => {
+                    if let Some(b) = parse_optional_bool_field("nearfield_filter", Some(&val))? {
+                        nearfield_filter = Some(b);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -2107,6 +2180,7 @@ async fn stream_vad_multipart_to_disk(
         file_path,
         media_format,
         threshold,
+        nearfield_filter,
     })
 }
 

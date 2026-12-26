@@ -193,25 +193,27 @@ func truncateTermToBudget(term string, maxRunes, maxTokens int) string {
 }
 
 type OpenAICompatASRConfig struct {
-	BaseURL          string
-	APIKey           string
-	AllowEmptyAPIKey bool
-	Model            string
-	Language         string
-	ResponseFormat   string
-	AlwaysDiarize    bool
-	Timeout          time.Duration
-	HTTPClient       *http.Client
+	BaseURL                 string
+	APIKey                  string
+	AllowEmptyAPIKey        bool
+	Model                   string
+	Language                string
+	ResponseFormat          string
+	AlwaysDiarize           bool
+	SupportsNearfieldFilter bool
+	Timeout                 time.Duration
+	HTTPClient              *http.Client
 }
 
 type OpenAICompatASR struct {
-	endpoint       string
-	apiKey         string
-	model          string
-	language       string
-	responseFormat string
-	alwaysDiarize  bool
-	client         *http.Client
+	endpoint                string
+	apiKey                  string
+	model                   string
+	language                string
+	responseFormat          string
+	alwaysDiarize           bool
+	supportsNearfieldFilter bool
+	client                  *http.Client
 }
 
 func NewOpenAICompatASR(cfg OpenAICompatASRConfig) (*OpenAICompatASR, error) {
@@ -231,13 +233,14 @@ func NewOpenAICompatASR(cfg OpenAICompatASRConfig) (*OpenAICompatASR, error) {
 		client = &http.Client{Timeout: timeout}
 	}
 	return &OpenAICompatASR{
-		endpoint:       endpointURL.String(),
-		apiKey:         strings.TrimSpace(cfg.APIKey),
-		model:          strings.TrimSpace(cfg.Model),
-		language:       strings.TrimSpace(cfg.Language),
-		responseFormat: strings.TrimSpace(cfg.ResponseFormat),
-		alwaysDiarize:  cfg.AlwaysDiarize,
-		client:         client,
+		endpoint:                endpointURL.String(),
+		apiKey:                  strings.TrimSpace(cfg.APIKey),
+		model:                   strings.TrimSpace(cfg.Model),
+		language:                strings.TrimSpace(cfg.Language),
+		responseFormat:          strings.TrimSpace(cfg.ResponseFormat),
+		alwaysDiarize:           cfg.AlwaysDiarize,
+		supportsNearfieldFilter: cfg.SupportsNearfieldFilter,
+		client:                  client,
 	}, nil
 }
 
@@ -277,6 +280,7 @@ func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASR
 	}
 	lang := cmp.Or(strings.TrimSpace(req.Language), c.language)
 	prompt := FormatOpenAIHotwordPromptForModel(c.model, req.Prompt, req.Hotwords)
+	sendNearfieldFilter := c.supportsNearfieldFilter && req.NearfieldFilter
 
 	pr, pw := io.Pipe()
 	bw := bufio.NewWriterSize(pw, 256*1024)
@@ -310,6 +314,11 @@ func (c *OpenAICompatASR) Transcribe(ctx context.Context, req ASRRequest) ([]ASR
 			}
 			if prompt != "" {
 				if err := mw.WriteField("prompt", prompt); err != nil {
+					return err
+				}
+			}
+			if sendNearfieldFilter {
+				if err := mw.WriteField("nearfield_filter", "true"); err != nil {
 					return err
 				}
 			}

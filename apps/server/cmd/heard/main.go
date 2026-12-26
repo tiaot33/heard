@@ -847,15 +847,16 @@ func buildPipelineWorkerWithDeps(
 	logger *slog.Logger,
 ) (*pipeline.Worker, error) {
 	vadCfg := pipeline.VADConfig{
-		Mode:               cfg.VADMode,
-		SileroBin:          resolvedONNX.Bin,
-		SileroModel:        resolvedONNX.VADModel,
-		SileroThreshold:    cfg.VADSileroThreshold,
-		MinGap:             cfg.VADMinGap,
-		MaxEpisodeDuration: cfg.VADMaxEpisodeDuration,
-		MinSpeechDuration:  cfg.VADMinSpeechDuration,
-		Padding:            cfg.VADPadding,
-		FFmpegNoiseDB:      cfg.VADFFmpegNoiseDB,
+		Mode:                   cfg.VADMode,
+		SileroBin:              resolvedONNX.Bin,
+		SileroModel:            resolvedONNX.VADModel,
+		SileroThreshold:        cfg.VADSileroThreshold,
+		MinGap:                 cfg.VADMinGap,
+		MaxEpisodeDuration:     cfg.VADMaxEpisodeDuration,
+		MinSpeechDuration:      cfg.VADMinSpeechDuration,
+		Padding:                cfg.VADPadding,
+		FFmpegNoiseDB:          cfg.VADFFmpegNoiseDB,
+		NearfieldFilterSources: cfg.VADNearfieldFilterSources,
 	}
 
 	vpCfg := pipeline.VoiceprintConfig{
@@ -952,14 +953,15 @@ func buildPipelineWorkerWithDeps(
 			rootURL = localInferMonitor.Status().URL
 		}
 		asr, err = provider.NewOpenAICompatASR(provider.OpenAICompatASRConfig{
-			BaseURL:          rootURL + "/v1",
-			APIKey:           cfg.LocalInferAPIKey,
-			AllowEmptyAPIKey: true,
-			Model:            cmp.Or(cfg.ASRModel, config.DefaultLocalInferModel),
-			Language:         cfg.ASRLanguage,
-			ResponseFormat:   cfg.ASRResponseFormat,
-			AlwaysDiarize:    true,
-			Timeout:          cfg.ASRTimeout,
+			BaseURL:                 rootURL + "/v1",
+			APIKey:                  cfg.LocalInferAPIKey,
+			AllowEmptyAPIKey:        true,
+			Model:                   cmp.Or(cfg.ASRModel, config.DefaultLocalInferModel),
+			Language:                cfg.ASRLanguage,
+			ResponseFormat:          cfg.ASRResponseFormat,
+			AlwaysDiarize:           true,
+			SupportsNearfieldFilter: true,
+			Timeout:                 cfg.ASRTimeout,
 		})
 		serializeDualTrack = true
 		vadCfg.LocalInferURL = rootURL

@@ -288,3 +288,87 @@ func TestLocalInferMonitorCoalescesProbesAndIgnoresCallerCancelAndSanitizesError
 		t.Fatalf("expected sanitized HTTP status error without body leakage, got %q", stBad.LastError)
 	}
 }
+
+func TestOpenAICompatASRNearfieldFilterGuardrail(t *testing.T) {
+	var (
+		hasNearfieldField atomic.Bool
+		gotNearfieldVal   atomic.Value
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		vals, ok := r.MultipartForm.Value["nearfield_filter"]
+		hasNearfieldField.Store(ok)
+		if ok && len(vals) > 0 {
+			gotNearfieldVal.Store(vals[0])
+		} else {
+			gotNearfieldVal.Store("")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"text":"ok","segments":[{"start":0,"end":1,"speaker":"spk_0","text":"ok"}]}`))
+	}))
+	defer srv.Close()
+
+	audioPath := filepath.Join(t.TempDir(), "bean.ogg")
+	if err := os.WriteFile(audioPath, []byte("OggS-test"), 0o600); err != nil {
+		t.Fatalf("write audio: %v", err)
+	}
+
+	// 1. Cloud OpenAI-compatible mode (SupportsNearfieldFilter=false by default):
+	//    MUST NEVER send nearfield_filter even when ASRRequest.NearfieldFilter=true!
+	cloudASR, err := NewOpenAICompatASR(OpenAICompatASRConfig{
+		BaseURL: srv.URL + "/v1",
+		APIKey:  "sk-cloud",
+		Model:   "gpt-4o-transcribe-diarize",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatASR cloud: %v", err)
+	}
+	if _, err := cloudASR.Transcribe(t.Context(), ASRRequest{
+		AudioPath:       audioPath,
+		Diarize:         true,
+		NearfieldFilter: true,
+	}); err != nil {
+		t.Fatalf("cloud Transcribe: %v", err)
+	}
+	if hasNearfieldField.Load() {
+		t.Fatalf("cloud OpenAICompatASR leaked non-standard nearfield_filter field: %v", gotNearfieldVal.Load())
+	}
+
+	// 2. local_infer mode (SupportsNearfieldFilter=true) with req.NearfieldFilter=false -> omitted!
+	localASR, err := NewOpenAICompatASR(OpenAICompatASRConfig{
+		BaseURL:                 srv.URL + "/v1",
+		AllowEmptyAPIKey:        true,
+		Model:                   "heard-local-infer",
+		AlwaysDiarize:           true,
+		SupportsNearfieldFilter: true,
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatASR local_infer: %v", err)
+	}
+	if _, err := localASR.Transcribe(t.Context(), ASRRequest{
+		AudioPath:       audioPath,
+		Diarize:         true,
+		NearfieldFilter: false,
+	}); err != nil {
+		t.Fatalf("local Transcribe(NearfieldFilter=false): %v", err)
+	}
+	if hasNearfieldField.Load() {
+		t.Fatalf("expected nearfield_filter omitted when req.NearfieldFilter=false, got %v", gotNearfieldVal.Load())
+	}
+
+	// 3. local_infer mode (SupportsNearfieldFilter=true) with req.NearfieldFilter=true -> sends nearfield_filter=true!
+	if _, err := localASR.Transcribe(t.Context(), ASRRequest{
+		AudioPath:       audioPath,
+		Diarize:         true,
+		NearfieldFilter: true,
+	}); err != nil {
+		t.Fatalf("local Transcribe(NearfieldFilter=true): %v", err)
+	}
+	if !hasNearfieldField.Load() || gotNearfieldVal.Load() != "true" {
+		t.Fatalf("expected nearfield_filter=true for local_infer, got present=%v val=%v",
+			hasNearfieldField.Load(), gotNearfieldVal.Load())
+	}
+}

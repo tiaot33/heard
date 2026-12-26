@@ -52,19 +52,20 @@ type EpisodeCandidate struct {
 }
 
 type VADConfig struct {
-	Mode               string
-	SileroBin          string
-	SileroModel        string
-	SileroThreshold    float64
-	MinGap             time.Duration
-	MaxEpisodeDuration time.Duration
-	MinSpeechDuration  time.Duration
-	Padding            time.Duration
-	FFmpegNoiseDB      float64
-	LocalInferURL      string
-	LocalInferAPIKey   string
-	LocalInferActive   func() bool
-	LocalInferTimeout  time.Duration
+	Mode                   string
+	SileroBin              string
+	SileroModel            string
+	SileroThreshold        float64
+	MinGap                 time.Duration
+	MaxEpisodeDuration     time.Duration
+	MinSpeechDuration      time.Duration
+	Padding                time.Duration
+	FFmpegNoiseDB          float64
+	NearfieldFilterSources []string
+	LocalInferURL          string
+	LocalInferAPIKey       string
+	LocalInferActive       func() bool
+	LocalInferTimeout      time.Duration
 }
 
 func DefaultVADConfig() VADConfig {
@@ -106,7 +107,67 @@ func normalizeVADConfig(cfg VADConfig) VADConfig {
 	if cfg.FFmpegNoiseDB == 0 || math.IsNaN(cfg.FFmpegNoiseDB) || math.IsInf(cfg.FFmpegNoiseDB, 0) {
 		cfg.FFmpegNoiseDB = defaultVADFFmpegNoiseDB
 	}
+	cfg.NearfieldFilterSources = normalizeNearfieldSources(cfg.NearfieldFilterSources)
 	return cfg
+}
+
+func normalizeNearfieldSources(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]struct{}, len(items))
+	for _, raw := range items {
+		for part := range strings.SplitSeq(raw, ",") {
+			norm := strings.ToLower(strings.TrimSpace(part))
+			if norm == "" {
+				continue
+			}
+			if _, ok := seen[norm]; ok {
+				continue
+			}
+			seen[norm] = struct{}{}
+			out = append(out, norm)
+		}
+	}
+	return out
+}
+
+// ShouldNearfieldFilter reports whether sourceType matches NearfieldFilterSources
+// (trimmed and case-insensitive).
+func (cfg VADConfig) ShouldNearfieldFilter(sourceType string) bool {
+	target := strings.ToLower(strings.TrimSpace(sourceType))
+	if target == "" {
+		return false
+	}
+	for _, raw := range cfg.NearfieldFilterSources {
+		for part := range strings.SplitSeq(raw, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), target) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type vadNearfieldFilterCtxKey struct{}
+
+// WithVADNearfieldFilter annotates ctx so LocalInferVAD sends nearfield_filter=true
+// on POST /v1/audio/vad without changing the VADDetector interface.
+func WithVADNearfieldFilter(ctx context.Context, enabled bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, vadNearfieldFilterCtxKey{}, enabled)
+}
+
+// VADNearfieldFilterFromContext reports whether near-field filtering was requested on ctx.
+func VADNearfieldFilterFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	enabled, _ := ctx.Value(vadNearfieldFilterCtxKey{}).(bool)
+	return enabled
 }
 
 type VADDetector interface {
@@ -278,6 +339,7 @@ func (v *LocalInferVAD) DetectSpeech(ctx context.Context, audioPath string, tota
 	bw := bufio.NewWriterSize(pw, 256*1024)
 	mw := multipart.NewWriter(bw)
 	contentType := mw.FormDataContentType()
+	nearfieldFilter := VADNearfieldFilterFromContext(ctx)
 
 	var (
 		pipeErr   error
@@ -295,6 +357,11 @@ func (v *LocalInferVAD) DetectSpeech(ctx context.Context, audioPath string, tota
 			}
 			if err := mw.WriteField("threshold", strconv.FormatFloat(threshold, 'f', -1, 64)); err != nil {
 				return err
+			}
+			if nearfieldFilter {
+				if err := mw.WriteField("nearfield_filter", "true"); err != nil {
+					return err
+				}
 			}
 			if err := mw.Close(); err != nil {
 				return err

@@ -145,6 +145,7 @@ Silero VAD 与同机跨场声纹共享同一组约定路径（留空时自动探
 | `vad.min_speech_duration` | `HEARD_VAD_MIN_SPEECH_DURATION` | `--vad-min-speech-duration` | `duration` | `"2s"` | 须 `>= 0`；保留片段所需的最短累计有效人声时长 |
 | `vad.padding` | `HEARD_VAD_PADDING` | `--vad-padding` | `duration` | `"500ms"` | 须 `>= 0`；有效语音段前后保留的缓冲时长 |
 | `vad.ffmpeg_noise_db` | `HEARD_VAD_FFMPEG_NOISE_DB` | `--vad-ffmpeg-noise-db` | `float64` | `-35` | 须在 `[-90, -5]` 之间；`ffmpeg silencedetect` 静音门限（dB） |
+| `vad.nearfield_filter_sources` | `HEARD_VAD_NEARFIELD_FILTER_SOURCES` | `--vad-nearfield-filter-sources` | `[]string`（环境变量/CLI 逗号分隔） | `[]` | 对命中的单轨 `source_type`（去空白、不区分大小写，如 `["offline_bean"]`）在调用 `local_infer` 的 `/v1/audio/vad` 与单轨 `/v1/audio/transcriptions` 时附带 `nearfield_filter=true`；电脑双轨（`dual_me_remote`）与云端 OpenAI/Deepgram ASR 绝不发送该字段 |
 
 ### 2.12 `voiceprint`（自闭环跨场声纹识别，按环境自动开启）
 

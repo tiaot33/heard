@@ -169,6 +169,44 @@ pub struct ModelsConfig {
     pub voiceprint_path: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NearfieldFilterMode {
+    #[default]
+    Request,
+    Always,
+    Off,
+}
+
+impl NearfieldFilterMode {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "request" => Ok(Self::Request),
+            "always" => Ok(Self::Always),
+            "off" => Ok(Self::Off),
+            other => Err(format!(
+                "unsupported pipeline.nearfield_filter_mode {other:?}; expected one of: request, always, off"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Always => "always",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn resolve(self, requested: Option<bool>) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Always => true,
+            Self::Request => requested.unwrap_or(false),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PipelineConfig {
     pub vad_threshold: f64,
@@ -182,6 +220,12 @@ pub struct PipelineConfig {
     pub turn_min_slice_sec: f64,
     pub merge_pause_sec: f64,
     pub max_merged_sec: f64,
+    #[serde(default)]
+    pub nearfield_filter_mode: NearfieldFilterMode,
+    pub nearfield_anchor_db: f64,
+    pub nearfield_anchor_min_ms: i32,
+    pub nearfield_keep_db: f64,
+    pub nearfield_window_sec: f64,
 }
 
 impl Default for PipelineConfig {
@@ -198,6 +242,11 @@ impl Default for PipelineConfig {
             turn_min_slice_sec: 0.08,
             merge_pause_sec: 0.8,
             max_merged_sec: 30.0,
+            nearfield_filter_mode: NearfieldFilterMode::Request,
+            nearfield_anchor_db: -24.0,
+            nearfield_anchor_min_ms: 400,
+            nearfield_keep_db: -34.0,
+            nearfield_window_sec: 45.0,
         }
     }
 }
@@ -272,6 +321,11 @@ struct RawPipelineConfig {
     turn_min_slice_sec: Option<f64>,
     merge_pause_sec: Option<f64>,
     max_merged_sec: Option<f64>,
+    nearfield_filter_mode: Option<String>,
+    nearfield_anchor_db: Option<f64>,
+    nearfield_anchor_min_ms: Option<i32>,
+    nearfield_keep_db: Option<f64>,
+    nearfield_window_sec: Option<f64>,
 }
 
 pub fn default_base_cache_dir() -> PathBuf {
@@ -576,6 +630,12 @@ impl Config {
             parse_env_path(env_map, "LOCAL_INFER_VOICEPRINT_PATH").or(raw.models.voiceprint_path);
 
         let defaults = PipelineConfig::default();
+        let nearfield_filter_mode = match raw.pipeline.nearfield_filter_mode {
+            Some(raw_mode) => {
+                NearfieldFilterMode::parse_str(&raw_mode).map_err(ConfigError::Validation)?
+            }
+            None => defaults.nearfield_filter_mode,
+        };
         let pipeline = PipelineConfig {
             vad_threshold: raw.pipeline.vad_threshold.unwrap_or(defaults.vad_threshold),
             vad_min_speech_ms: raw
@@ -609,6 +669,23 @@ impl Config {
                 .pipeline
                 .max_merged_sec
                 .unwrap_or(defaults.max_merged_sec),
+            nearfield_filter_mode,
+            nearfield_anchor_db: raw
+                .pipeline
+                .nearfield_anchor_db
+                .unwrap_or(defaults.nearfield_anchor_db),
+            nearfield_anchor_min_ms: raw
+                .pipeline
+                .nearfield_anchor_min_ms
+                .unwrap_or(defaults.nearfield_anchor_min_ms),
+            nearfield_keep_db: raw
+                .pipeline
+                .nearfield_keep_db
+                .unwrap_or(defaults.nearfield_keep_db),
+            nearfield_window_sec: raw
+                .pipeline
+                .nearfield_window_sec
+                .unwrap_or(defaults.nearfield_window_sec),
         };
 
         let cfg = Self {
@@ -730,6 +807,35 @@ impl Config {
         )?;
         check_finite_range("pipeline.merge_pause_sec", p.merge_pause_sec, 0.0, 30.0)?;
         check_finite_range("pipeline.max_merged_sec", p.max_merged_sec, 1.0, 600.0)?;
+        check_finite_range(
+            "pipeline.nearfield_anchor_db",
+            p.nearfield_anchor_db,
+            -80.0,
+            0.0,
+        )?;
+        if p.nearfield_anchor_min_ms < 0 {
+            return Err(ConfigError::Validation(
+                "pipeline.nearfield_anchor_min_ms must be >= 0".to_owned(),
+            ));
+        }
+        check_finite_range(
+            "pipeline.nearfield_keep_db",
+            p.nearfield_keep_db,
+            -90.0,
+            0.0,
+        )?;
+        if p.nearfield_keep_db > p.nearfield_anchor_db {
+            return Err(ConfigError::Validation(format!(
+                "pipeline.nearfield_keep_db ({}) must be <= pipeline.nearfield_anchor_db ({})",
+                p.nearfield_keep_db, p.nearfield_anchor_db
+            )));
+        }
+        check_finite_range(
+            "pipeline.nearfield_window_sec",
+            p.nearfield_window_sec,
+            0.0,
+            600.0,
+        )?;
 
         Ok(())
     }
@@ -979,5 +1085,87 @@ auth:
         assert_eq!(cfg.models.diar_file, DEFAULT_DIAR_FILE);
         assert_eq!(cfg.models.vad_file, DEFAULT_VAD_FILE);
         assert_eq!(cfg.models.voiceprint_file, DEFAULT_VOICEPRINT_FILE);
+        assert_eq!(
+            cfg.pipeline.nearfield_filter_mode,
+            NearfieldFilterMode::Request
+        );
+        assert_eq!(cfg.pipeline.nearfield_anchor_db, -24.0);
+        assert_eq!(cfg.pipeline.nearfield_anchor_min_ms, 400);
+        assert_eq!(cfg.pipeline.nearfield_keep_db, -34.0);
+        assert_eq!(cfg.pipeline.nearfield_window_sec, 45.0);
+    }
+
+    #[test]
+    fn nearfield_filter_config_defaults_parsing_mode_resolution_and_validation() {
+        let cli = CliArgs::default();
+        let env_map = HashMap::new();
+
+        // 1. Defaults and deterministic mode resolution
+        let def = Config::from_sources(&cli, None, &env_map).unwrap();
+        assert_eq!(
+            def.pipeline.nearfield_filter_mode,
+            NearfieldFilterMode::Request
+        );
+        assert_eq!(def.pipeline.nearfield_anchor_db, -24.0);
+        assert_eq!(def.pipeline.nearfield_anchor_min_ms, 400);
+        assert_eq!(def.pipeline.nearfield_keep_db, -34.0);
+        assert_eq!(def.pipeline.nearfield_window_sec, 45.0);
+
+        assert!(!NearfieldFilterMode::Request.resolve(None));
+        assert!(!NearfieldFilterMode::Request.resolve(Some(false)));
+        assert!(NearfieldFilterMode::Request.resolve(Some(true)));
+        assert!(NearfieldFilterMode::Always.resolve(None));
+        assert!(NearfieldFilterMode::Always.resolve(Some(false)));
+        assert!(NearfieldFilterMode::Always.resolve(Some(true)));
+        assert!(!NearfieldFilterMode::Off.resolve(None));
+        assert!(!NearfieldFilterMode::Off.resolve(Some(false)));
+        assert!(!NearfieldFilterMode::Off.resolve(Some(true)));
+
+        // 2. Case-insensitive mode parsing & custom valid range values (including keep_db == anchor_db)
+        for (raw_mode, expected_mode) in [
+            ("REQUEST", NearfieldFilterMode::Request),
+            ("Always", NearfieldFilterMode::Always),
+            ("  oFf ", NearfieldFilterMode::Off),
+        ] {
+            let yaml = format!(
+                r#"
+pipeline:
+  nearfield_filter_mode: "{raw_mode}"
+  nearfield_anchor_db: -22.5
+  nearfield_anchor_min_ms: 0
+  nearfield_keep_db: -22.5
+  nearfield_window_sec: 120.0
+"#
+            );
+            let parsed = Config::from_sources(&cli, Some(&yaml), &env_map).unwrap();
+            assert_eq!(parsed.pipeline.nearfield_filter_mode, expected_mode);
+            assert_eq!(parsed.pipeline.nearfield_anchor_db, -22.5);
+            assert_eq!(parsed.pipeline.nearfield_anchor_min_ms, 0);
+            assert_eq!(parsed.pipeline.nearfield_keep_db, -22.5);
+            assert_eq!(parsed.pipeline.nearfield_window_sec, 120.0);
+        }
+
+        // 3. Invalid mode, NaN/Inf, out-of-range, and keep_db > anchor_db all fail with Validation
+        for bad_yaml in [
+            "pipeline:\n  nearfield_filter_mode: \"auto\"\n",
+            "pipeline:\n  nearfield_anchor_db: .nan\n",
+            "pipeline:\n  nearfield_anchor_db: 0.1\n",
+            "pipeline:\n  nearfield_anchor_db: -80.1\n",
+            "pipeline:\n  nearfield_anchor_min_ms: -1\n",
+            "pipeline:\n  nearfield_keep_db: -.inf\n",
+            "pipeline:\n  nearfield_keep_db: 0.5\n",
+            "pipeline:\n  nearfield_keep_db: -90.1\n",
+            "pipeline:\n  nearfield_anchor_db: -25.0\n  nearfield_keep_db: -24.9\n",
+            "pipeline:\n  nearfield_window_sec: -0.01\n",
+            "pipeline:\n  nearfield_window_sec: 600.1\n",
+            "pipeline:\n  nearfield_window_sec: .inf\n",
+        ] {
+            let err = Config::from_sources(&cli, Some(bad_yaml), &env_map)
+                .expect_err(&format!("expected validation failure for:\n{bad_yaml}"));
+            assert!(
+                matches!(err, ConfigError::Validation(_)),
+                "expected ConfigError::Validation for:\n{bad_yaml}\ngot: {err:?}"
+            );
+        }
     }
 }

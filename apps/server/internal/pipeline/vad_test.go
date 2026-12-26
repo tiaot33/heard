@@ -10,6 +10,8 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -778,5 +780,329 @@ func TestSliceOnlyWorkerRunsWithoutASR(t *testing.T) {
 	}
 	if queuedTranscribe != 1 {
 		t.Fatalf("queued transcribe jobs = %d, want 1", queuedTranscribe)
+	}
+}
+
+func TestLocalInferVADNearfieldFilterMultipartPassthrough(t *testing.T) {
+	var (
+		hasNearfield atomic.Bool
+		nearfieldVal atomic.Value
+		thresholdVal atomic.Value
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/audio/vad" {
+			http.NotFound(w, r)
+			return
+		}
+		if err := r.ParseMultipartForm(2 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		thresholdVal.Store(r.FormValue("threshold"))
+		vals, ok := r.MultipartForm.Value["nearfield_filter"]
+		hasNearfield.Store(ok)
+		if ok && len(vals) > 0 {
+			nearfieldVal.Store(vals[0])
+		} else {
+			nearfieldVal.Store("")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"segments":[{"start_ms":1000,"end_ms":4000}]}`))
+	}))
+	defer srv.Close()
+
+	wavPath := filepath.Join(t.TempDir(), "bean.wav")
+	synthesizeMonoPatternWAV(t, wavPath, 16000, []struct {
+		durSec float64
+		freqHz float64
+	}{{2.0, 440}})
+
+	det := &LocalInferVAD{
+		BaseURL:   srv.URL,
+		Threshold: 0.55,
+	}
+
+	// 1. Default context -> nearfield_filter omitted.
+	segs, err := det.DetectSpeech(t.Context(), wavPath, 5000)
+	if err != nil || len(segs) != 1 {
+		t.Fatalf("DetectSpeech default = (%+v, %v)", segs, err)
+	}
+	if hasNearfield.Load() {
+		t.Fatalf("expected nearfield_filter omitted on default ctx, got %v", nearfieldVal.Load())
+	}
+	if thresholdVal.Load() != "0.55" {
+		t.Fatalf("threshold = %v, want 0.55", thresholdVal.Load())
+	}
+
+	// 2. WithVADNearfieldFilter(ctx, false) -> nearfield_filter omitted.
+	if _, err := det.DetectSpeech(WithVADNearfieldFilter(t.Context(), false), wavPath, 5000); err != nil {
+		t.Fatalf("DetectSpeech false: %v", err)
+	}
+	if hasNearfield.Load() {
+		t.Fatalf("expected nearfield_filter omitted when disabled, got %v", nearfieldVal.Load())
+	}
+
+	// 3. WithVADNearfieldFilter(ctx, true) -> sends nearfield_filter=true.
+	if _, err := det.DetectSpeech(WithVADNearfieldFilter(t.Context(), true), wavPath, 5000); err != nil {
+		t.Fatalf("DetectSpeech true: %v", err)
+	}
+	if !hasNearfield.Load() || nearfieldVal.Load() != "true" {
+		t.Fatalf("expected nearfield_filter=true, got present=%v val=%v", hasNearfield.Load(), nearfieldVal.Load())
+	}
+}
+
+func TestWorkerNearfieldFilterRoutingForOfflineBeanVsDesktopDualTrack(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not found in PATH")
+	}
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "nf_worker.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ingestSvc, err := ingest.NewService(store, filepath.Join(dataDir, "archive"), logger, ingest.WithContinuousAudio(ingest.ContinuousAudioConfig{
+		Enabled:     true,
+		MinDuration: 10 * time.Second,
+	}))
+	if err != nil {
+		t.Fatalf("ingest.NewService: %v", err)
+	}
+
+	var (
+		vadNearfieldFlags []bool
+		asrNearfieldFlags []bool
+	)
+	liSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/audio/vad":
+			if err := r.ParseMultipartForm(4 << 20); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			_, present := r.MultipartForm.Value["nearfield_filter"]
+			vadNearfieldFlags = append(vadNearfieldFlags, present && r.FormValue("nearfield_filter") == "true")
+			_, _ = w.Write([]byte(`{"segments":[{"start_ms":1000,"end_ms":5000}]}`))
+		case "/v1/audio/transcriptions":
+			if err := r.ParseMultipartForm(4 << 20); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			_, present := r.MultipartForm.Value["nearfield_filter"]
+			asrNearfieldFlags = append(asrNearfieldFlags, present && r.FormValue("nearfield_filter") == "true")
+			if r.FormValue("response_format") == "verbose_json" {
+				_, _ = w.Write([]byte(`{"text":"我方发言","segments":[{"start":0.2,"end":1.2,"text":"我方发言"}]}`))
+			} else {
+				_, _ = w.Write([]byte(`{"text":"正常讨论","segments":[{"start":0.2,"end":1.5,"speaker":"spk_0","text":"正常讨论"}]}`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer liSrv.Close()
+
+	asr, err := provider.NewOpenAICompatASR(provider.OpenAICompatASRConfig{
+		BaseURL:                 liSrv.URL + "/v1",
+		AllowEmptyAPIKey:        true,
+		Model:                   "heard-local-infer",
+		AlwaysDiarize:           true,
+		SupportsNearfieldFilter: true,
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatASR: %v", err)
+	}
+
+	worker, err := NewWorker(WorkerConfig{
+		Store:              store,
+		DataDir:            dataDir,
+		ASR:                asr,
+		SerializeDualTrack: true,
+		VAD: VADConfig{
+			Mode:                   "auto",
+			LocalInferURL:          liSrv.URL,
+			MinGap:                 3 * time.Second,
+			MinSpeechDuration:      1 * time.Second,
+			NearfieldFilterSources: []string{" Offline_Bean "},
+		},
+		Logger: logger,
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	drainAll := func() {
+		t.Helper()
+		for range 10 {
+			processed, err := worker.ProcessNext(ctx)
+			if err != nil {
+				t.Fatalf("ProcessNext: %v", err)
+			}
+			if !processed {
+				return
+			}
+		}
+	}
+
+	// 1. Long offline_bean mono recording -> slice VAD gets nearfield_filter=true AND sliced episode ASR gets nearfield_filter=true!
+	beanWav := filepath.Join(t.TempDir(), "bean.wav")
+	synthesizeMonoPatternWAV(t, beanWav, 16000, []struct {
+		durSec float64
+		freqHz float64
+	}{{12.0, 440}})
+	beanBytes, _ := os.ReadFile(beanWav)
+	beanSum := sha256.Sum256(beanBytes)
+	st0 := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	if _, err := ingestSvc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "offline_bean",
+		ChannelLayout: "mono_mixed",
+		Codec:         "wav",
+		StartedAt:     st0.Format(time.RFC3339),
+		EndedAt:       st0.Add(12 * time.Second).Format(time.RFC3339),
+		DurationMs:    new(int64(12_000)),
+		SHA256:        hex.EncodeToString(beanSum[:]),
+	}, "bean.wav", bytes.NewReader(beanBytes)); err != nil {
+		t.Fatalf("ingest offline_bean: %v", err)
+	}
+	drainAll()
+	if len(vadNearfieldFlags) != 1 || !vadNearfieldFlags[0] {
+		t.Fatalf("offline_bean VAD nearfield flags = %v, want [true]", vadNearfieldFlags)
+	}
+	if len(asrNearfieldFlags) != 1 || !asrNearfieldFlags[0] {
+		t.Fatalf("offline_bean ASR nearfield flags = %v, want [true]", asrNearfieldFlags)
+	}
+
+	// 2. Non-whitelisted phone_memo mono recording -> neither slice VAD nor ASR sends nearfield_filter!
+	vadNearfieldFlags = nil
+	asrNearfieldFlags = nil
+	memoWav := filepath.Join(t.TempDir(), "memo.wav")
+	synthesizeMonoPatternWAV(t, memoWav, 16000, []struct {
+		durSec float64
+		freqHz float64
+	}{{12.0, 520}})
+	memoBytes, _ := os.ReadFile(memoWav)
+	memoSum := sha256.Sum256(memoBytes)
+	st1 := st0.Add(time.Hour)
+	if _, err := ingestSvc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "phone_memo",
+		ChannelLayout: "mono_mixed",
+		Codec:         "wav",
+		StartedAt:     st1.Format(time.RFC3339),
+		EndedAt:       st1.Add(12 * time.Second).Format(time.RFC3339),
+		DurationMs:    new(int64(12_000)),
+		SHA256:        hex.EncodeToString(memoSum[:]),
+	}, "memo.wav", bytes.NewReader(memoBytes)); err != nil {
+		t.Fatalf("ingest phone_memo: %v", err)
+	}
+	drainAll()
+	if len(vadNearfieldFlags) != 1 || vadNearfieldFlags[0] {
+		t.Fatalf("phone_memo VAD nearfield flags = %v, want [false]", vadNearfieldFlags)
+	}
+	if len(asrNearfieldFlags) != 1 || asrNearfieldFlags[0] {
+		t.Fatalf("phone_memo ASR nearfield flags = %v, want [false]", asrNearfieldFlags)
+	}
+
+	// 3. Desktop dual-track (desktop_macos + dual_me_remote) -> NEVER sends nearfield_filter on either track,
+	//    even if desktop_macos were mistakenly added to NearfieldFilterSources!
+	workerDualGuard, err := NewWorker(WorkerConfig{
+		Store:              store,
+		DataDir:            dataDir,
+		ASR:                asr,
+		SerializeDualTrack: true,
+		VAD: VADConfig{
+			Mode:                   "auto",
+			LocalInferURL:          liSrv.URL,
+			NearfieldFilterSources: []string{"offline_bean", "desktop_macos"},
+		},
+		Logger: logger,
+	})
+	if err != nil {
+		t.Fatalf("NewWorker dual guard: %v", err)
+	}
+	vadNearfieldFlags = nil
+	asrNearfieldFlags = nil
+	dualWav := filepath.Join(t.TempDir(), "desktop.wav")
+	synthesizeStereoToneWAV(t, dualWav, 16000, 1.5, 440, 660)
+	dualBytes, _ := os.ReadFile(dualWav)
+	dualSum := sha256.Sum256(dualBytes)
+	st2 := st0.Add(2 * time.Hour)
+	if _, err := ingestSvc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "desktop_macos",
+		SourceApp:     "zoom",
+		ChannelLayout: "dual_me_remote",
+		Codec:         "wav",
+		StartedAt:     st2.Format(time.RFC3339),
+		EndedAt:       st2.Add(2 * time.Second).Format(time.RFC3339),
+		DurationMs:    new(int64(1500)),
+		SHA256:        hex.EncodeToString(dualSum[:]),
+	}, "desktop.wav", bytes.NewReader(dualBytes)); err != nil {
+		t.Fatalf("ingest desktop_macos: %v", err)
+	}
+	for range 5 {
+		processed, err := workerDualGuard.ProcessNext(ctx)
+		if err != nil {
+			t.Fatalf("workerDualGuard.ProcessNext: %v", err)
+		}
+		if !processed {
+			break
+		}
+	}
+	if len(vadNearfieldFlags) != 0 {
+		t.Fatalf("dual_me_remote should not run slice VAD, got %v", vadNearfieldFlags)
+	}
+	if len(asrNearfieldFlags) != 2 || asrNearfieldFlags[0] || asrNearfieldFlags[1] {
+		t.Fatalf("dual_me_remote ASR nearfield flags = %v, want [false false]", asrNearfieldFlags)
+	}
+
+	// 4. Desktop recording declared as dual_me_remote whose actual file has only 1 channel (degrades to mono_mixed)
+	//    -> MUST STILL NEVER send nearfield_filter=true even when desktop_macos is in NearfieldFilterSources!
+	vadNearfieldFlags = nil
+	asrNearfieldFlags = nil
+	degradedMonoWav := filepath.Join(t.TempDir(), "desktop_degraded_mono.wav")
+	synthesizeMonoPatternWAV(t, degradedMonoWav, 16000, []struct {
+		durSec float64
+		freqHz float64
+	}{{2.0, 440}})
+	degradedBytes, _ := os.ReadFile(degradedMonoWav)
+	degradedSum := sha256.Sum256(degradedBytes)
+	st3 := st0.Add(3 * time.Hour)
+	degradedRes, err := ingestSvc.IngestStream(ctx, ingest.Meta{
+		SchemaVersion: ingest.SchemaVersion,
+		SourceType:    "desktop_macos",
+		SourceApp:     "teams",
+		ChannelLayout: "dual_me_remote",
+		Codec:         "wav",
+		StartedAt:     st3.Format(time.RFC3339),
+		EndedAt:       st3.Add(2 * time.Second).Format(time.RFC3339),
+		DurationMs:    new(int64(2000)),
+		SHA256:        hex.EncodeToString(degradedSum[:]),
+	}, "desktop_degraded_mono.wav", bytes.NewReader(degradedBytes))
+	if err != nil {
+		t.Fatalf("ingest degraded mono desktop_macos: %v", err)
+	}
+	for range 5 {
+		processed, err := workerDualGuard.ProcessNext(ctx)
+		if err != nil {
+			t.Fatalf("workerDualGuard.ProcessNext degraded mono: %v", err)
+		}
+		if !processed {
+			break
+		}
+	}
+	degradedAsset, err := store.GetAudioAsset(ctx, degradedRes.AssetID)
+	if err != nil {
+		t.Fatalf("GetAudioAsset degraded: %v", err)
+	}
+	if degradedAsset.ChannelLayout != "mono_mixed" {
+		t.Fatalf("expected degraded asset ChannelLayout=mono_mixed, got %q", degradedAsset.ChannelLayout)
+	}
+	if len(asrNearfieldFlags) != 1 || asrNearfieldFlags[0] {
+		t.Fatalf("degraded dual_me_remote -> mono_mixed ASR nearfield flags = %v, want [false]", asrNearfieldFlags)
 	}
 }

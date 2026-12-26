@@ -87,3 +87,9 @@ auth:
 #   turn_min_slice_sec: 0.08
 #   merge_pause_sec: 0.8
 #   max_merged_sec: 30.0
+#   # Acoustic dual-threshold near-field anchor filter (suppresses distant background office speech):
+#   nearfield_filter_mode: "request"  # request (follow form nearfield_filter; default false) | always | off
+#   nearfield_anchor_db: -24.0        # High threshold (50ms P90 dBFS) for near-field anchor speech [-80.0, 0.0]
+#   nearfield_anchor_min_ms: 400      # Minimum cumulative loud frame duration >= anchor_db (ms >= 0, excludes silence padding) to open ±window
+#   nearfield_keep_db: -34.0          # Low threshold (50ms P90 dBFS <= anchor_db) retained inside ±window [-90.0, 0.0]
+#   nearfield_window_sec: 45.0        # Bidirectional conversation activation window (±seconds) around anchors [0.0, 600.0]

@@ -137,6 +137,8 @@ embedding:
 #   min_speech_duration: "2s"
 #   padding: "500ms"
 #   ffmpeg_noise_db: -35
+#   # 对指定单轨来源启用 local_infer 纯声学双门限近场锚定过滤（过滤录音豆录进来的远处背景讨论；默认空，不影响电脑双轨与云端 ASR）
+#   nearfield_filter_sources: ["offline_bean"]
 
 # voiceprint:
 #   # auto（默认：存在 local_infer 或本地 onnx-helper+模型时自动启用）| cli | http | disabled

@@ -509,7 +509,11 @@ func (w *Worker) runSliceJob(ctx context.Context, job db.Job) error {
 	if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "vad", w.now()); err != nil {
 		return err
 	}
-	speechSegs, err := detector.DetectSpeech(ctx, audioPath, totalDurMs)
+	vadCtx := ctx
+	if w.vad.ShouldNearfieldFilter(raw.SourceType) {
+		vadCtx = WithVADNearfieldFilter(ctx, true)
+	}
+	speechSegs, err := detector.DetectSpeech(vadCtx, audioPath, totalDurMs)
 	if err != nil {
 		return fmt.Errorf("detect speech for raw recording %s: %w", raw.ID, err)
 	}
@@ -597,7 +601,8 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 			return err
 		}
 
-		useDualSplit := asset.ChannelLayout == "dual_me_remote"
+		originallyDualTrack := asset.ChannelLayout == "dual_me_remote"
+		useDualSplit := originallyDualTrack
 		dualChannelsVerified := false
 		probedChannels := 0
 		probedDurationMs := int64(0)
@@ -706,11 +711,13 @@ func (w *Worker) runPipeline(ctx context.Context, job db.Job) error {
 				if needsOpusPrep {
 					asrPath = clipPath
 				}
+				nearfieldFilter := !originallyDualTrack && asset.ChannelLayout != "dual_me_remote" && w.vad.ShouldNearfieldFilter(sess.SourceType)
 				rawSegs, err := w.transcribeWithGate(ctx, provider.ASRRequest{
-					AudioPath: asrPath,
-					Language:  w.asrLanguage,
-					Diarize:   true,
-					Hotwords:  hotwords,
+					AudioPath:       asrPath,
+					Language:        w.asrLanguage,
+					Diarize:         true,
+					NearfieldFilter: nearfieldFilter,
+					Hotwords:        hotwords,
 				})
 				if err != nil {
 					return fmt.Errorf("transcribe mixed audio: %w", err)

@@ -168,14 +168,15 @@ type Config struct {
 	ONNXVADModel     string
 	ONNXSpeakerModel string
 
-	VADMode               string
-	VADMinDuration        time.Duration
-	VADSileroThreshold    float64
-	VADMinGap             time.Duration
-	VADMaxEpisodeDuration time.Duration
-	VADMinSpeechDuration  time.Duration
-	VADPadding            time.Duration
-	VADFFmpegNoiseDB      float64
+	VADMode                   string
+	VADMinDuration            time.Duration
+	VADSileroThreshold        float64
+	VADMinGap                 time.Duration
+	VADMaxEpisodeDuration     time.Duration
+	VADMinSpeechDuration      time.Duration
+	VADPadding                time.Duration
+	VADFFmpegNoiseDB          float64
+	VADNearfieldFilterSources []string
 
 	PlaudEnabled            bool
 	PlaudAPIBaseURL         string
@@ -305,6 +306,47 @@ func (c Config) PipelineEnabled() bool {
 
 func (c Config) VADEnabled() bool {
 	return strings.ToLower(strings.TrimSpace(c.VADMode)) != "disabled"
+}
+
+// NormalizeSourceTypeList splits comma-separated items, trims whitespace, lowercases,
+// drops empty tokens, and deduplicates while preserving order.
+func NormalizeSourceTypeList(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]struct{}, len(items))
+	for _, raw := range items {
+		for part := range strings.SplitSeq(raw, ",") {
+			norm := strings.ToLower(strings.TrimSpace(part))
+			if norm == "" {
+				continue
+			}
+			if _, ok := seen[norm]; ok {
+				continue
+			}
+			seen[norm] = struct{}{}
+			out = append(out, norm)
+		}
+	}
+	return out
+}
+
+// ShouldNearfieldFilter reports whether sourceType matches vad.nearfield_filter_sources
+// (trimmed and case-insensitive).
+func (c Config) ShouldNearfieldFilter(sourceType string) bool {
+	target := strings.ToLower(strings.TrimSpace(sourceType))
+	if target == "" {
+		return false
+	}
+	for _, raw := range c.VADNearfieldFilterSources {
+		for part := range strings.SplitSeq(raw, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), target) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (c Config) EmbeddingEnabled() bool {
@@ -1419,6 +1461,7 @@ func Load(args []string, getenv func(string) string) (Config, error) {
 type flagOverrides struct {
 	configPath              string
 	correctionEnabled       bool
+	vadNearfieldSources     string
 	llmTemperature          string
 	llmTopP                 string
 	llmMaxCompletionTokens  int
@@ -1768,6 +1811,9 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 	if err := applyEnvFloat64("HEARD_VAD_FFMPEG_NOISE_DB", &cfg.VADFFmpegNoiseDB); err != nil {
 		return err
 	}
+	if v, ok := lookupNonEmptyEnv(lookupEnv, "HEARD_VAD_NEARFIELD_FILTER_SOURCES"); ok {
+		cfg.VADNearfieldFilterSources = NormalizeSourceTypeList([]string{v})
+	}
 
 	if err := applyEnvBool("HEARD_PLAUD_ENABLED", &cfg.PlaudEnabled); err != nil {
 		return err
@@ -1977,6 +2023,8 @@ func applyVisitedFlags(cfg *Config, flagCfg Config, ov flagOverrides, visited ma
 			cfg.VADPadding = flagCfg.VADPadding
 		case "vad-ffmpeg-noise-db":
 			cfg.VADFFmpegNoiseDB = flagCfg.VADFFmpegNoiseDB
+		case "vad-nearfield-filter-sources":
+			cfg.VADNearfieldFilterSources = NormalizeSourceTypeList([]string{ov.vadNearfieldSources})
 		case "plaud-enabled":
 			cfg.PlaudEnabled = flagCfg.PlaudEnabled
 		case "plaud-api-base":
@@ -2068,6 +2116,7 @@ func normalizeConfig(cfg *Config) {
 	cfg.ONNXVADModel = strings.TrimSpace(cfg.ONNXVADModel)
 	cfg.ONNXSpeakerModel = strings.TrimSpace(cfg.ONNXSpeakerModel)
 	cfg.VADMode = strings.ToLower(strings.TrimSpace(cfg.VADMode))
+	cfg.VADNearfieldFilterSources = NormalizeSourceTypeList(cfg.VADNearfieldFilterSources)
 	cfg.PlaudAPIBaseURL = strings.TrimSpace(cfg.PlaudAPIBaseURL)
 	cfg.PlaudReadAPIBaseURL = strings.TrimSpace(cfg.PlaudReadAPIBaseURL)
 	cfg.PlaudRefreshURL = strings.TrimSpace(cfg.PlaudRefreshURL)
@@ -2171,6 +2220,7 @@ func bindFlags(fs *flag.FlagSet, cfg *Config, ov *flagOverrides) {
 	fs.DurationVar(&cfg.VADMinSpeechDuration, "vad-min-speech-duration", cfg.VADMinSpeechDuration, "Minimum active speech duration required to keep an episode")
 	fs.DurationVar(&cfg.VADPadding, "vad-padding", cfg.VADPadding, "Padding added around detected speech segments")
 	fs.Float64Var(&cfg.VADFFmpegNoiseDB, "vad-ffmpeg-noise-db", cfg.VADFFmpegNoiseDB, "FFmpeg silencedetect noise floor in dB (-90..-5)")
+	fs.StringVar(&ov.vadNearfieldSources, "vad-nearfield-filter-sources", "", "Comma-separated source_type list enabling local-infer acoustic near-field filtering (e.g. offline_bean)")
 	fs.BoolVar(&cfg.PlaudEnabled, "plaud-enabled", cfg.PlaudEnabled, "Enable Plaud V2 incremental pull sync")
 	fs.StringVar(&cfg.PlaudAPIBaseURL, "plaud-api-base", cfg.PlaudAPIBaseURL, "Plaud Developer API base URL")
 	fs.StringVar(&cfg.PlaudReadAPIBaseURL, "plaud-read-api-base", cfg.PlaudReadAPIBaseURL, "Optional Plaud V2 read API base URL override")
