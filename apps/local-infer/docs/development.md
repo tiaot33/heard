@@ -90,12 +90,12 @@ LOCAL_INFER_AUTO_DOWNLOAD="false" \
 
 ## 测试套件与验证命令
 
-当前套件共 **56 项有效测试**（不含 1 个供集成测试自调用的纯 Rust `#[ignore]` Mock 二进制入口），全部可在无真实模型/无 GPU 环境下零 Python 跑通：
+当前套件共 **64 项有效测试**（不含 1 个供集成测试自调用的纯 Rust `#[ignore]` Mock 二进制入口），全部可在无真实模型/无 GPU 环境下零 Python 跑通：
 
 | 测试模块 | 数量 | 覆盖范围 |
 |---|---:|---|
-| 单元测试（`src/*.rs`） | 37 | 配置优先级与 `DiarizeMethod` 校验、`config.example.yaml` 零未知键、7 格式校验与原生 WAV 解码、热词清洗、纯 HTTP 下载与 `.part.*` 锁清扫、CrispASR JSON 解析 / `Speaker N` 与 `A/B` 归一化 / 占位符过滤 / 单调词级校验 / `<=110s` 窗口切分 / `RC=10` 降级、Silero ONNX VAD 状态机、双门限近场过滤、`FifoLimiter` 防泄漏 |
-| `tests/http_integration.rs` | 17 | 退出码 `2`、鉴权（401）、格式（415）、空/损坏文件（400）、限额（413）、慢速上传超时（408）、FIFO 排队与 `503 + Retry-After: 5`、`/healthz` 非阻塞、全阶段断连 `499` 与零残留、多实例临时目录锁隔离、双门限近场过滤（含 Silero ONNX VAD padding 实测）、Mock `crispasr` VibeVoice CLI + `--align-only`（含占位符过滤与 `RC=10` 降级）、托管 `crispasr --server` 按需拉起 / 转发 / `idle_unload_sec` 强杀回收 |
+| 单元测试（`src/*.rs`） | 43 | 配置优先级与 `DiarizeMethod` 校验、`config.example.yaml` 零未知键、7 格式校验与原生 WAV 解码、热词清洗、纯 HTTP 下载 / `.part.*` 锁清扫 / 归档符号链接逃逸拦截、CrispASR JSON 解析 / `Speaker N` 与 `A/B` 归一化 / 占位符过滤 / 单调词级校验 / `<=110s` 与超 `110s` 跨窗偏移 / `RC=10` 及超时/启动失败无损降级 / 进程组强杀与有界管道排空 / 本地代理绕过、Silero ONNX VAD 上游等价滞回状态机、双门限近场过滤、`FifoLimiter` 防泄漏 |
+| `tests/http_integration.rs` | 19 | 退出码 `2`、鉴权（401）、格式（415）、空/损坏文件（400）、限额（413）、慢速上传超时（408）、FIFO 排队与 `503 + Retry-After: 5`、`/healthz` 非阻塞、全阶段断连 `499` 与零残留、多实例临时目录锁隔离、双门限近场过滤（含 Silero ONNX VAD padding 实测）、Mock `crispasr` VibeVoice CLI + `--align-only`（含占位符过滤与 `RC=10` 降级）、托管 `crispasr --server` 按需拉起 / 转发 / `idle_unload_sec` 强杀回收 / 环境变量 `HTTP_PROXY` 零流量绕过、真实二进制 VAD 闲置卸载重载 + `SIGTERM` 退出码 `0` 验证 |
 | `tests/go_compat.rs` | 2 | 在临时目录运行未修改的 `apps/server/internal/provider/*.go`，验证双轨并发（`verbose_json` + `diarized_json`）、`.webm` Opus 上传、热词透传、静音、401/415/400/503 `IsRetryable()`；以及缓存模型存在时的实机 Metal CrispASR 端到端兼容测试 |
 
 > **关于实机 Metal 测试**：`go_compat::go_openai_asr_against_live_crispasr_metal_binary_when_models_cached` 会探测 `/tmp/crispasr-gate/` 或本地缓存中的 `crispasr` 与 `vibevoice-asr-q4_k.gguf`，未找到时自动跳过，不影响 CI 与常规开发机测试通过。
@@ -106,7 +106,7 @@ LOCAL_INFER_AUTO_DOWNLOAD="false" \
 # Clippy 静态检查（零告警）
 cargo clippy --manifest-path apps/local-infer/Cargo.toml --all-targets -- -D warnings
 
-# 运行全部 56 项单元、HTTP 集成与 Go 兼容测试
+# 运行全部 64 项单元、HTTP 集成与 Go 兼容测试
 cargo test --manifest-path apps/local-infer/Cargo.toml
 
 # 仅运行 HTTP 集成测试

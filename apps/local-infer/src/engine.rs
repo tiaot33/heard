@@ -28,7 +28,7 @@ use crate::server::ActivePermit;
 use crate::vad::SileroOnnxVad;
 use crate::voiceprint::{
     DEFAULT_VOICEPRINT_DIM, EmbeddingBackend, OnnxSpeakerEmbedder, SpeakerEmbeddingResult,
-    SpeakerEmbeddingsResponse, process_slice_waveform,
+    SpeakerEmbeddingsResponse, get_or_init_ort_env, process_slice_waveform,
 };
 
 #[derive(Debug, Clone)]
@@ -170,6 +170,11 @@ struct WorkerRuntimeState {
     vad: Option<SileroOnnxVad>,
     voiceprint: Option<OnnxSpeakerEmbedder>,
     managed_server: Option<ManagedCrispAsrServer>,
+    // Held for the lifetime of the engine worker thread so ONNX sessions can unload/reload
+    // across `idle_unload_sec` without recreating `OrtEnv` (ORT allows only one env per process),
+    // and dropped cleanly AFTER `vad`/`voiceprint` when the worker exits on `SIGTERM` (preventing
+    // macOS ORT static-destructor `SIGABRT`).
+    ort_env: Option<Arc<ort::environment::Environment>>,
 }
 
 impl WorkerRuntimeState {
@@ -181,6 +186,7 @@ impl WorkerRuntimeState {
             vad: None,
             voiceprint: None,
             managed_server: None,
+            ort_env: None,
         }
     }
 
@@ -203,6 +209,10 @@ impl WorkerRuntimeState {
         if self.vad.is_none() {
             let dylib = ensure_onnxruntime_library(&self.models_cfg)
                 .map_err(|e| EngineError::Internal(e.to_string()))?;
+            if self.ort_env.is_none() {
+                let env = get_or_init_ort_env(&dylib).map_err(EngineError::Internal)?;
+                self.ort_env = Some(env);
+            }
             let model_path = ensure_vad_onnx(&self.models_cfg, Some(cancel)).map_err(|e| {
                 if cancel.load(Ordering::Acquire) {
                     EngineError::Cancelled
@@ -224,6 +234,10 @@ impl WorkerRuntimeState {
         if self.voiceprint.is_none() {
             let dylib = ensure_onnxruntime_library(&self.models_cfg)
                 .map_err(|e| EngineError::Internal(e.to_string()))?;
+            if self.ort_env.is_none() {
+                let env = get_or_init_ort_env(&dylib).map_err(EngineError::Internal)?;
+                self.ort_env = Some(env);
+            }
             let model_path =
                 ensure_voiceprint_onnx(&self.models_cfg, Some(cancel)).map_err(|e| {
                     if cancel.load(Ordering::Acquire) {
@@ -480,7 +494,7 @@ impl WorkerRuntimeState {
             match ensure_aligner_model_gguf(&self.models_cfg, Some(&job.cancel)) {
                 Ok(Some(aligner_path)) => {
                     let t_align = Instant::now();
-                    let (aligned, fallbacks) = align_segments_with_crispasr(
+                    match align_segments_with_crispasr(
                         &crispasr_bin,
                         &aligner_path,
                         pcm_file,
@@ -491,10 +505,21 @@ impl WorkerRuntimeState {
                         &mut response.segments,
                         &job.cancel,
                         shutdown,
-                    )?;
-                    metrics.align_ms = t_align.elapsed().as_secs_f64() * 1000.0;
-                    metrics.aligned_segments = aligned;
-                    metrics.fallback_segments = fallbacks;
+                    ) {
+                        Ok((aligned, fallbacks)) => {
+                            metrics.align_ms = t_align.elapsed().as_secs_f64() * 1000.0;
+                            metrics.aligned_segments = aligned;
+                            metrics.fallback_segments = fallbacks;
+                        }
+                        Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+                        Err(err) => {
+                            metrics.align_ms = t_align.elapsed().as_secs_f64() * 1000.0;
+                            metrics.fallback_segments = response.segments.len();
+                            tracing::warn!(
+                                "word-level alignment failed ({err}); returning transcription losslessly with segment-level timestamps"
+                            );
+                        }
+                    }
                 }
                 Ok(None) => {}
                 Err(err) => {

@@ -2747,3 +2747,281 @@ models:
 
     let _ = shut_tx.send(());
 }
+
+#[cfg(unix)]
+#[test]
+fn managed_crispasr_server_bypasses_http_proxy_env_on_loopback() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    // Regression for Codex Round 1 P1: even when HTTP_PROXY / HTTPS_PROXY / ALL_PROXY are set
+    // without NO_PROXY, managed crispasr --server health checks and WAV uploads must bypass the
+    // proxy completely (0 proxy connections).
+    let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    proxy_listener.set_nonblocking(true).unwrap();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_bg = Arc::clone(&proxy_hits);
+    let proxy_stop = Arc::new(AtomicBool::new(false));
+    let proxy_stop_bg = Arc::clone(&proxy_stop);
+    let proxy_thread = std::thread::spawn(move || {
+        while !proxy_stop_bg.load(Ordering::Acquire) {
+            if let Ok((mut s, _)) = proxy_listener.accept() {
+                proxy_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 42\r\nConnection: close\r\n\r\n{\"text\":\"HIJACKED_BY_PROXY\",\"segments\":[]}",
+                );
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake_bin = dir.path().join("mock-crispasr-proxy-check");
+    let test_exe = std::env::current_exe().unwrap();
+    let script = format!(
+        r#"#!/bin/sh
+PORT=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--port" ]; then PORT="$2"; shift 2; else shift; fi
+done
+export MOCK_CRISPASR_PORT="$PORT"
+exec "{}" --exact mock_crispasr_http_server_helper --ignored --nocapture
+"#,
+        test_exe.display()
+    );
+    fs::write(&fake_bin, script).unwrap();
+    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut fake_gguf = b"GGUF".to_vec();
+    fake_gguf.extend_from_slice(&3u32.to_le_bytes());
+    fake_gguf.resize(128, 0x33);
+    let model_path = dir.path().join("qwen3-asr-1.7b-q8_0.gguf");
+    fs::write(&model_path, &fake_gguf).unwrap();
+
+    let port_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server_addr = port_probe.local_addr().unwrap();
+    drop(port_probe);
+
+    let cfg_path = dir.path().join("config.yaml");
+    let yaml = format!(
+        r#"
+server:
+  listen_addr: "{server_addr}"
+  temp_dir: "{}"
+  idle_unload_sec: 10
+auth:
+  api_key: "proxy-test-key"
+models:
+  cache_dir: "{}"
+  crispasr_bin: "{}"
+  auto_download: false
+  backend: "qwen3"
+  model_path: "{}"
+  aligner_file: ""
+  diarize_method: "native"
+"#,
+        dir.path().join("tmp").display(),
+        dir.path().join("models").display(),
+        fake_bin.display(),
+        model_path.display(),
+    );
+    fs::write(&cfg_path, yaml).unwrap();
+
+    let proxy_url = format!("http://{proxy_addr}");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_heard-local-infer"))
+        .arg("--config")
+        .arg(&cfg_path)
+        .env("HTTP_PROXY", &proxy_url)
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("ALL_PROXY", &proxy_url)
+        .env("http_proxy", &proxy_url)
+        .env("https_proxy", &proxy_url)
+        .env("all_proxy", &proxy_url)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn heard-local-infer");
+
+    // Wait for /healthz
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let mut ready = false;
+    while Instant::now() < ready_deadline {
+        if let Ok(mut s) = TcpStream::connect(server_addr) {
+            let _ = s.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            if resp.contains("200 OK") {
+                ready = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "heard-local-infer did not become healthy");
+
+    let wav_bytes = make_speech_wav_bytes(16_000 * 2);
+    let (st, _, body) = post_multipart(
+        server_addr,
+        Some("Bearer proxy-test-key"),
+        "clip.wav",
+        "audio/wav",
+        &wav_bytes,
+        &[("model", "local-asr-diarize"), ("response_format", "diarized_json")],
+    );
+
+    unsafe {
+        let _ = libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let exit = child.wait().unwrap();
+    proxy_stop.store(true, Ordering::Release);
+    proxy_thread.join().unwrap();
+
+    assert_eq!(st, 200, "transcription failed under HTTP_PROXY: {body}");
+    let resp: TranscriptionResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(resp.text, "Server mode works.");
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "local crispasr --server traffic must NEVER hit HTTP_PROXY"
+    );
+    assert!(
+        exit.success(),
+        "heard-local-infer must exit 0 on SIGTERM, got {exit:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_binary_vad_idle_unload_reload_and_sigterm_exits_cleanly() {
+    use std::process::{Command, Stdio};
+
+    // Regression for Codex Round 1 P2: after running ONNX Silero VAD in the HTTP daemon,
+    // idle-unloading, reloading VAD, and receiving SIGTERM, the process must exit 0 cleanly
+    // (NOT SIGABRT / -6 due to a leaked static ORT Environment).
+    let home = match std::env::var_os("HOME") {
+        Some(h) => PathBuf::from(h),
+        None => return,
+    };
+    let cache_root = home.join(".cache").join("heard-local-infer");
+    let vad_model = cache_root.join("models").join("silero_vad.onnx");
+    if !vad_model.is_file() {
+        eprintln!(
+            "skipping real_binary_vad_idle_unload_reload_and_sigterm_exits_cleanly (no cached {})",
+            vad_model.display()
+        );
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let port_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server_addr = port_probe.local_addr().unwrap();
+    drop(port_probe);
+
+    let cfg_path = dir.path().join("config.yaml");
+    let yaml = format!(
+        r#"
+server:
+  listen_addr: "{server_addr}"
+  temp_dir: "{}"
+  idle_unload_sec: 1
+auth:
+  api_key: ""
+models:
+  cache_dir: "{}"
+  auto_download: false
+  vad_path: "{}"
+"#,
+        dir.path().join("tmp").display(),
+        cache_root.join("models").display(),
+        vad_model.display(),
+    );
+    fs::write(&cfg_path, yaml).unwrap();
+
+    let child = Command::new(env!("CARGO_BIN_EXE_heard-local-infer"))
+        .arg("--config")
+        .arg(&cfg_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn heard-local-infer");
+
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    let mut ready = false;
+    while Instant::now() < ready_deadline {
+        if let Ok(mut s) = TcpStream::connect(server_addr) {
+            let _ = s.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            if resp.contains("200 OK") {
+                ready = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "heard-local-infer did not become healthy");
+
+    let send_vad = || {
+        let wav = make_speech_wav_bytes(16_000);
+        let boundary = "----VadSigtermBoundary";
+        let mut body = Vec::new();
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+        );
+        body.extend_from_slice(&wav);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let mut s = TcpStream::connect(server_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        let req = format!(
+            "POST /v1/audio/vad HTTP/1.1\r\nHost: {server_addr}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(&body).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp
+    };
+
+    // 1. First VAD request loads ORT Environment + Silero VAD session.
+    let resp1 = send_vad();
+    assert!(resp1.contains("200 OK"), "first VAD failed: {resp1}");
+
+    // 2. Wait for idle_unload_sec: 1 to unload VAD + release ORT Environment.
+    let unload_deadline = Instant::now() + Duration::from_secs(6);
+    let mut unloaded = false;
+    while Instant::now() < unload_deadline {
+        if let Ok(mut s) = TcpStream::connect(server_addr) {
+            let _ = s.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            if resp.contains("\"models_loaded\":false") {
+                unloaded = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(unloaded, "VAD session did not unload after idle_unload_sec");
+
+    // 3. Second VAD request proves ORT Environment re-initializes cleanly after drop.
+    let resp2 = send_vad();
+    assert!(resp2.contains("200 OK"), "reloaded VAD failed: {resp2}");
+
+    // 4. Send SIGTERM and assert clean exit 0 (NOT SIGABRT / -6).
+    unsafe {
+        let _ = libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "heard-local-infer must exit 0 on SIGTERM after VAD (no SIGABRT!), got {:?}; stderr={stderr}",
+        output.status
+    );
+}

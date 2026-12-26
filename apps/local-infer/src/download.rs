@@ -650,27 +650,7 @@ fn download_and_extract_crispasr_tarball(
         if dest_rel.as_os_str().is_empty() {
             continue;
         }
-        let out_path = tmp_dir.join(&dest_rel);
-        let entry_type = entry.header().entry_type();
-        if entry_type.is_dir() {
-            fs::create_dir_all(&out_path).map_err(|source| DownloadError::Io {
-                path: out_path,
-                source,
-            })?;
-        } else if entry_type.is_file() || entry_type.is_symlink() {
-            if let Some(p) = out_path.parent() {
-                fs::create_dir_all(p).map_err(|source| DownloadError::Io {
-                    path: p.to_path_buf(),
-                    source,
-                })?;
-            }
-            entry
-                .unpack(&out_path)
-                .map_err(|source| DownloadError::Io {
-                    path: out_path.clone(),
-                    source,
-                })?;
-        }
+        safe_unpack_tar_entry(&mut entry, &tmp_dir, &dest_rel, url)?;
     }
 
     let expected_bin = tmp_dir.join(crispasr_binary_filename());
@@ -1515,27 +1495,7 @@ fn download_and_extract_ort_tarball(
         if !keep {
             continue;
         }
-        let out_path = tmp_dir.join(&dest_rel);
-        let entry_type = entry.header().entry_type();
-        if entry_type.is_dir() {
-            fs::create_dir_all(&out_path).map_err(|source| DownloadError::Io {
-                path: out_path,
-                source,
-            })?;
-        } else if entry_type.is_file() || entry_type.is_symlink() {
-            if let Some(p) = out_path.parent() {
-                fs::create_dir_all(p).map_err(|source| DownloadError::Io {
-                    path: p.to_path_buf(),
-                    source,
-                })?;
-            }
-            entry
-                .unpack(&out_path)
-                .map_err(|source| DownloadError::Io {
-                    path: out_path,
-                    source,
-                })?;
-        }
+        safe_unpack_tar_entry(&mut entry, &tmp_dir, &dest_rel, url)?;
     }
 
     if find_ort_lib_in_dir(&tmp_dir.join("lib")).is_none() {
@@ -1556,6 +1516,155 @@ fn download_and_extract_ort_tarball(
         source,
     })?;
     cleanup.disarm();
+    Ok(())
+}
+
+/// Rejects any archive entry whose relative path or existing parent components contain a symlink,
+/// preventing symlink-following writes outside `tmp_dir`.
+fn verify_no_symlink_ancestors(root: &Path, rel: &Path, url: &str) -> Result<(), DownloadError> {
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        let std::path::Component::Normal(part) = comp else {
+            return Err(DownloadError::Integrity {
+                url: url.to_owned(),
+                reason: format!(
+                    "archive entry path {} contains invalid component",
+                    rel.display()
+                ),
+            });
+        };
+        cur.push(part);
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(DownloadError::Integrity {
+                url: url.to_owned(),
+                reason: format!(
+                    "archive entry {} traverses symlink at {}",
+                    rel.display(),
+                    cur.display()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Ensures a symlink target inside an archive is relative and stays strictly within `tmp_dir`.
+fn validate_symlink_target_within_root(
+    dest_rel: &Path,
+    target: &Path,
+    url: &str,
+) -> Result<(), DownloadError> {
+    if target.is_absolute() {
+        return Err(DownloadError::Integrity {
+            url: url.to_owned(),
+            reason: format!(
+                "archive symlink {} points to absolute target {}",
+                dest_rel.display(),
+                target.display()
+            ),
+        });
+    }
+    let mut depth: usize = 0;
+    if let Some(parent) = dest_rel.parent() {
+        for c in parent.components() {
+            if matches!(c, std::path::Component::Normal(_)) {
+                depth += 1;
+            }
+        }
+    }
+    for c in target.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::ParentDir => {
+                if depth == 0 {
+                    return Err(DownloadError::Integrity {
+                        url: url.to_owned(),
+                        reason: format!(
+                            "archive symlink {} escapes extraction root via {}",
+                            dest_rel.display(),
+                            target.display()
+                        ),
+                    });
+                }
+                depth -= 1;
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(DownloadError::Integrity {
+                    url: url.to_owned(),
+                    reason: format!(
+                        "archive symlink {} has rooted target {}",
+                        dest_rel.display(),
+                        target.display()
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn safe_unpack_tar_entry<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    tmp_dir: &Path,
+    dest_rel: &Path,
+    url: &str,
+) -> Result<(), DownloadError> {
+    verify_no_symlink_ancestors(tmp_dir, dest_rel, url)?;
+    let out_path = tmp_dir.join(dest_rel);
+    let entry_type = entry.header().entry_type();
+
+    if entry_type.is_dir() {
+        fs::create_dir_all(&out_path).map_err(|source| DownloadError::Io {
+            path: out_path,
+            source,
+        })?;
+    } else if entry_type.is_symlink() {
+        let target = entry
+            .link_name()
+            .map_err(|e| DownloadError::Integrity {
+                url: url.to_owned(),
+                reason: format!("invalid symlink target for {}: {e}", dest_rel.display()),
+            })?
+            .ok_or_else(|| DownloadError::Integrity {
+                url: url.to_owned(),
+                reason: format!("missing symlink target for {}", dest_rel.display()),
+            })?
+            .into_owned();
+        validate_symlink_target_within_root(dest_rel, &target, url)?;
+        if let Some(p) = out_path.parent() {
+            fs::create_dir_all(p).map_err(|source| DownloadError::Io {
+                path: p.to_path_buf(),
+                source,
+            })?;
+        }
+        entry.unpack(&out_path).map_err(|source| DownloadError::Io {
+            path: out_path,
+            source,
+        })?;
+    } else if entry_type.is_file() {
+        if let Some(p) = out_path.parent() {
+            fs::create_dir_all(p).map_err(|source| DownloadError::Io {
+                path: p.to_path_buf(),
+                source,
+            })?;
+        }
+        let mut f = File::create(&out_path).map_err(|source| DownloadError::Io {
+            path: out_path.clone(),
+            source,
+        })?;
+        std::io::copy(entry, &mut f).map_err(|source| DownloadError::Io {
+            path: out_path.clone(),
+            source,
+        })?;
+        #[cfg(unix)]
+        if let Ok(mode) = entry.header().mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode & 0o777));
+        }
+    }
     Ok(())
 }
 
@@ -1835,5 +1944,58 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, DownloadError::Cancelled { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_extraction_rejects_symlink_traversal() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let extract_dir = root.path().join("extract");
+        fs::create_dir_all(&extract_dir).unwrap();
+
+        // Build an in-memory tar containing `escape -> <outside>` followed by `escape/proof`.
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut link_hdr = tar::Header::new_gnu();
+            link_hdr.set_entry_type(tar::EntryType::Symlink);
+            link_hdr.set_size(0);
+            link_hdr.set_mode(0o777);
+            builder
+                .append_link(&mut link_hdr, "escape", outside.path())
+                .unwrap();
+
+            let payload = b"escaped";
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_entry_type(tar::EntryType::Regular);
+            file_hdr.set_size(payload.len() as u64);
+            file_hdr.set_mode(0o644);
+            builder
+                .append_data(&mut file_hdr, "escape/proof", &payload[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+
+        let mut archive = Archive::new(&tar_bytes[..]);
+        let mut saw_integrity_err = false;
+        for entry_res in archive.entries().unwrap() {
+            let mut entry = entry_res.unwrap();
+            let rel = entry.path().unwrap().into_owned();
+            if let Err(DownloadError::Integrity { .. }) =
+                safe_unpack_tar_entry(&mut entry, &extract_dir, &rel, "http://test/evil.tar.gz")
+            {
+                saw_integrity_err = true;
+                break;
+            }
+        }
+        assert!(
+            saw_integrity_err,
+            "archive symlink escaping extraction root must be rejected"
+        );
+        assert!(
+            !outside.path().join("proof").exists(),
+            "symlink traversal must never write outside extraction root"
+        );
     }
 }

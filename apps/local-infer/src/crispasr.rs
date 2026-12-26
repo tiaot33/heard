@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,11 +37,67 @@ const MAX_CAPTURED_STDERR_BYTES: usize = 256 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(3600);
+const ALIGN_WINDOW_TIMEOUT: Duration = Duration::from_secs(300);
+const ALIGN_SEGMENT_TIMEOUT: Duration = Duration::from_secs(120);
+const ALIGN_TOTAL_BUDGET: Duration = Duration::from_secs(300);
 
 pub struct SubprocessOutput {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+}
+
+#[cfg(unix)]
+fn configure_process_group(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_process_group(_cmd: &mut Command) {}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    if let Ok(pgid) = i32::try_from(pid)
+        && pgid > 0
+    {
+        // SAFETY: `pgid > 0` targets only the child's own dedicated process group created via
+        // `CommandExt::process_group(0)`, terminating both root and any wrapper descendants.
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
+
+fn kill_child_tree(child: &mut Child) {
+    kill_process_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn spawn_capped_reader_channel<R: Read + Send + 'static>(
+    mut reader: R,
+    cap: usize,
+) -> (mpsc::Receiver<Vec<u8>>, thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let handle = thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if out.len() < cap {
+                let take = n.min(cap - out.len());
+                out.extend_from_slice(&buf[..take]);
+            }
+        }
+        let _ = tx.send(out);
+    });
+    (rx, handle)
 }
 
 fn spawn_capped_reader<R: Read + Send + 'static>(
@@ -63,8 +120,9 @@ fn spawn_capped_reader<R: Read + Send + 'static>(
     })
 }
 
-/// Runs a `Command` with `stdin=null`, polling `cancel` / `shutdown` / `timeout` every 20 ms and
-/// unconditionally killing + reaping the child on cancellation or timeout.
+/// Runs a `Command` in its own process group (on Unix) with `stdin=null`, polling `cancel` /
+/// `shutdown` / `timeout` every 20 ms, killing the entire process tree on cancel/timeout, and
+/// bounding stdout/stderr pipe draining to the same timeout and cancellation budget.
 pub fn run_command_cancellable(
     cmd: &mut Command,
     cancel: &AtomicBool,
@@ -75,6 +133,7 @@ pub fn run_command_cancellable(
         return Err(EngineError::Cancelled);
     }
 
+    configure_process_group(cmd);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -82,28 +141,28 @@ pub fn run_command_cancellable(
         .spawn()
         .map_err(|e| EngineError::Internal(format!("failed to spawn crispasr: {e}")))?;
 
-    let stdout_handle = child
+    let pid = child.id();
+    let stdout_pipe = child
         .stdout
         .take()
-        .map(|s| spawn_capped_reader(s, MAX_CAPTURED_OUTPUT_BYTES));
-    let stderr_handle = child
+        .map(|s| spawn_capped_reader_channel(s, MAX_CAPTURED_OUTPUT_BYTES));
+    let stderr_pipe = child
         .stderr
         .take()
-        .map(|s| spawn_capped_reader(s, MAX_CAPTURED_STDERR_BYTES));
+        .map(|s| spawn_capped_reader_channel(s, MAX_CAPTURED_STDERR_BYTES));
 
     let started = Instant::now();
+    let deadline = started + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child_tree(&mut child);
                     return Err(EngineError::Cancelled);
                 }
-                if started.elapsed() > timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if Instant::now() >= deadline {
+                    kill_child_tree(&mut child);
                     return Err(EngineError::Internal(format!(
                         "crispasr subprocess timed out after {}s",
                         timeout.as_secs()
@@ -112,8 +171,7 @@ pub fn run_command_cancellable(
                 thread::sleep(POLL_INTERVAL);
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_tree(&mut child);
                 return Err(EngineError::Internal(format!(
                     "failed waiting on crispasr subprocess: {e}"
                 )));
@@ -121,17 +179,66 @@ pub fn run_command_cancellable(
         }
     };
 
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    // Drain stdout/stderr under the same timeout & cancellation budget so a wrapper descendant
+    // inheriting stdio pipes cannot hang indefinitely after the root process exits.
+    let mut stdout_val = if stdout_pipe.is_some() {
+        None
+    } else {
+        Some(Vec::new())
+    };
+    let mut stderr_val = if stderr_pipe.is_some() {
+        None
+    } else {
+        Some(Vec::new())
+    };
+
+    loop {
+        if stdout_val.is_none()
+            && let Some((ref rx, _)) = stdout_pipe
+        {
+            match rx.try_recv() {
+                Ok(buf) => stdout_val = Some(buf),
+                Err(mpsc::TryRecvError::Disconnected) => stdout_val = Some(Vec::new()),
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if stderr_val.is_none()
+            && let Some((ref rx, _)) = stderr_pipe
+        {
+            match rx.try_recv() {
+                Ok(buf) => stderr_val = Some(buf),
+                Err(mpsc::TryRecvError::Disconnected) => stderr_val = Some(Vec::new()),
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if stdout_val.is_some() && stderr_val.is_some() {
+            break;
+        }
+        if cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+            kill_process_group(pid);
+            return Err(EngineError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            kill_process_group(pid);
+            return Err(EngineError::Internal(format!(
+                "crispasr subprocess timed out after {}s while draining output pipes",
+                timeout.as_secs()
+            )));
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+
+    if let Some((_, h)) = stdout_pipe {
+        let _ = h.join();
+    }
+    if let Some((_, h)) = stderr_pipe {
+        let _ = h.join();
+    }
 
     Ok(SubprocessOutput {
         status,
-        stdout,
-        stderr,
+        stdout: stdout_val.unwrap_or_default(),
+        stderr: stderr_val.unwrap_or_default(),
     })
 }
 
@@ -468,6 +575,7 @@ impl ManagedCrispAsrServer {
             cmd.arg("--diarize-method").arg(diarize_method.as_str());
         }
 
+        configure_process_group(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| {
             EngineError::Internal(format!("failed to spawn crispasr --server: {e}"))
         })?;
@@ -524,6 +632,7 @@ impl ManagedCrispAsrServer {
     }
 
     pub fn kill_and_reap(&mut self) {
+        kill_process_group(self.child.id());
         if matches!(self.child.try_wait(), Ok(None)) {
             let _ = self.child.kill();
         }
@@ -675,6 +784,8 @@ fn pick_ephemeral_loopback_port() -> Result<u16, EngineError> {
 
 fn build_local_http_agent(timeout: Duration) -> ureq::Agent {
     let cfg = ureq::Agent::config_builder()
+        // Never route 127.0.0.1 loopback traffic through HTTP_PROXY / ALL_PROXY.
+        .proxy(None)
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(5)))
         .timeout_global(Some(timeout))
@@ -755,6 +866,12 @@ pub fn parse_align_only_word_json(raw: &str) -> Result<Vec<TranscriptWord>, Engi
         .collect())
 }
 
+enum AlignStepOutcome<T> {
+    Aligned(T),
+    SegmentFailed,
+    AbortRemaining(String),
+}
+
 /// Runs `crispasr --align-only` over bounded (`<= 110 s`) clean non-placeholder segment windows.
 ///
 /// - Placeholder segments (`[Hard Speech]`, `[Environmental Sounds]`, `[Music]`, etc.) are
@@ -762,8 +879,10 @@ pub fn parse_align_only_word_json(raw: &str) -> Result<Vec<TranscriptWord>, Engi
 /// - If a multi-segment window exits non-zero (e.g. `RC=10` zero-duration unit on fast Mandarin)
 ///   or fails monotonicity validation, retries each segment in that window individually so one
 ///   bad segment never discards neighboring segments.
-/// - Any segment that still fails falls back **losslessly** to its segment-level `[start, end]`
-///   with `words: []` (returns `(aligned_count, fallback_count)`).
+/// - Any spawn error, timeout, or remaining-budget exhaustion aborts further alignment attempts
+///   and falls back **losslessly** to segment-level `[start, end]` timestamps without failing the
+///   already-completed transcription (only explicit request cancellation / server shutdown
+///   propagates `EngineError::Cancelled`).
 #[allow(clippy::too_many_arguments)]
 pub fn align_segments_with_crispasr(
     crispasr_bin: &Path,
@@ -777,9 +896,43 @@ pub fn align_segments_with_crispasr(
     cancel: &AtomicBool,
     shutdown: &AtomicBool,
 ) -> Result<(usize, usize), EngineError> {
+    align_segments_with_crispasr_with_timeouts(
+        crispasr_bin,
+        aligner_model_path,
+        pcm_file,
+        total_samples,
+        duration_sec,
+        work_dir,
+        threads,
+        segments,
+        cancel,
+        shutdown,
+        ALIGN_WINDOW_TIMEOUT,
+        ALIGN_SEGMENT_TIMEOUT,
+        ALIGN_TOTAL_BUDGET,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn align_segments_with_crispasr_with_timeouts(
+    crispasr_bin: &Path,
+    aligner_model_path: &Path,
+    pcm_file: &Path,
+    total_samples: usize,
+    duration_sec: f64,
+    work_dir: &Path,
+    threads: i32,
+    segments: &mut [TranscriptSegment],
+    cancel: &AtomicBool,
+    shutdown: &AtomicBool,
+    window_timeout: Duration,
+    segment_timeout: Duration,
+    total_budget: Duration,
+) -> Result<(usize, usize), EngineError> {
     let windows = plan_alignment_windows(segments, duration_sec);
     let mut aligned_count = 0usize;
     let mut fallback_count = 0usize;
+    let total_deadline = Instant::now() + total_budget;
 
     let sample_for_sec = |sec: f64| -> usize {
         ((sec.max(0.0) * f64::from(TARGET_SAMPLE_RATE)).round() as usize).min(total_samples)
@@ -788,6 +941,17 @@ pub fn align_segments_with_crispasr(
     for (w_idx, win) in windows.iter().enumerate() {
         if cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
             return Err(EngineError::Cancelled);
+        }
+
+        let remaining = total_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let unaligned: usize = windows[w_idx..].iter().map(|w| w.segment_indices.len()).sum();
+            fallback_count += unaligned;
+            tracing::warn!(
+                unaligned_segments = unaligned,
+                "alignment total time budget exhausted; preserving segment-level timestamps losslessly"
+            );
+            break;
         }
 
         let start_sample = sample_for_sec(win.window_start_sec);
@@ -820,7 +984,9 @@ pub fn align_segments_with_crispasr(
             .and_then(|s| fs::write(&segs_json_path, s).ok())
             .is_some();
 
+        let mut aborted_reason: Option<String> = None;
         let batch_ok = if wrote_json {
+            let step_timeout = window_timeout.min(remaining);
             match run_align_only_segment_window(
                 crispasr_bin,
                 aligner_model_path,
@@ -830,17 +996,22 @@ pub fn align_segments_with_crispasr(
                 actual_offset_sec,
                 duration_sec,
                 win.segment_indices.len(),
+                step_timeout,
                 cancel,
                 shutdown,
             )? {
-                Some(per_seg_words) => {
+                AlignStepOutcome::Aligned(per_seg_words) => {
                     for (&seg_idx, words) in win.segment_indices.iter().zip(per_seg_words) {
                         segments[seg_idx].words = words;
                         aligned_count += 1;
                     }
                     true
                 }
-                None => false,
+                AlignStepOutcome::SegmentFailed => false,
+                AlignStepOutcome::AbortRemaining(reason) => {
+                    aborted_reason = Some(reason);
+                    false
+                }
             }
         } else {
             false
@@ -848,6 +1019,17 @@ pub fn align_segments_with_crispasr(
 
         let _ = fs::remove_file(&wav_path);
         let _ = fs::remove_file(&segs_json_path);
+
+        if let Some(reason) = aborted_reason {
+            let unaligned: usize = windows[w_idx..].iter().map(|w| w.segment_indices.len()).sum();
+            fallback_count += unaligned;
+            tracing::warn!(
+                unaligned_segments = unaligned,
+                reason = %reason,
+                "crispasr --align-only window failed to run or timed out; falling back losslessly to segment-level timestamps"
+            );
+            break;
+        }
 
         if batch_ok {
             continue;
@@ -860,9 +1042,25 @@ pub fn align_segments_with_crispasr(
 
         // Multi-segment window failed (e.g. RC=10 on one fast Mandarin segment): retry each
         // segment individually on its own bounded audio slice so clean siblings still get words.
-        for &seg_idx in &win.segment_indices {
+        let mut abort_all = false;
+        for (pos, &seg_idx) in win.segment_indices.iter().enumerate() {
             if cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
                 return Err(EngineError::Cancelled);
+            }
+            let seg_remaining = total_deadline.saturating_duration_since(Instant::now());
+            if seg_remaining.is_zero() {
+                let rem_in_win = win.segment_indices.len() - pos;
+                let rem_after: usize = windows[w_idx + 1..]
+                    .iter()
+                    .map(|w| w.segment_indices.len())
+                    .sum();
+                fallback_count += rem_in_win + rem_after;
+                tracing::warn!(
+                    unaligned_segments = rem_in_win + rem_after,
+                    "alignment total time budget exhausted during per-segment retry; preserving segment-level timestamps losslessly"
+                );
+                abort_all = true;
+                break;
             }
             let seg_start = (segments[seg_idx].start - 0.16).max(0.0);
             let seg_end = (segments[seg_idx].end + 0.16).min(duration_sec);
@@ -878,7 +1076,8 @@ pub fn align_segments_with_crispasr(
                 fallback_count += 1;
                 continue;
             }
-            let aligned = run_align_only_single_segment(
+            let step_timeout = segment_timeout.min(seg_remaining);
+            let outcome = run_align_only_single_segment(
                 crispasr_bin,
                 aligner_model_path,
                 &seg_wav,
@@ -886,17 +1085,39 @@ pub fn align_segments_with_crispasr(
                 threads,
                 offset_sec,
                 duration_sec,
+                step_timeout,
                 cancel,
                 shutdown,
             )?;
             let _ = fs::remove_file(&seg_wav);
 
-            if let Some(words) = aligned {
-                segments[seg_idx].words = words;
-                aligned_count += 1;
-            } else {
-                fallback_count += 1;
+            match outcome {
+                AlignStepOutcome::Aligned(words) => {
+                    segments[seg_idx].words = words;
+                    aligned_count += 1;
+                }
+                AlignStepOutcome::SegmentFailed => {
+                    fallback_count += 1;
+                }
+                AlignStepOutcome::AbortRemaining(reason) => {
+                    let rem_in_win = win.segment_indices.len() - pos;
+                    let rem_after: usize = windows[w_idx + 1..]
+                        .iter()
+                        .map(|w| w.segment_indices.len())
+                        .sum();
+                    fallback_count += rem_in_win + rem_after;
+                    tracing::warn!(
+                        unaligned_segments = rem_in_win + rem_after,
+                        reason = %reason,
+                        "crispasr --align-only single segment failed to run or timed out; falling back losslessly to segment-level timestamps"
+                    );
+                    abort_all = true;
+                    break;
+                }
             }
+        }
+        if abort_all {
+            break;
         }
     }
 
@@ -913,9 +1134,10 @@ fn run_align_only_segment_window(
     offset_sec: f64,
     duration_sec: f64,
     expected_segments: usize,
+    timeout: Duration,
     cancel: &AtomicBool,
     shutdown: &AtomicBool,
-) -> Result<Option<Vec<Vec<TranscriptWord>>>, EngineError> {
+) -> Result<AlignStepOutcome<Vec<Vec<TranscriptWord>>>, EngineError> {
     let mut cmd = Command::new(crispasr_bin);
     cmd.arg("--align-only")
         .arg("-am")
@@ -933,20 +1155,24 @@ fn run_align_only_segment_window(
         cmd.arg("-t").arg(threads.to_string());
     }
 
-    let output = run_command_cancellable(&mut cmd, cancel, shutdown, Duration::from_secs(300))?;
+    let output = match run_command_cancellable(&mut cmd, cancel, shutdown, timeout) {
+        Ok(out) => out,
+        Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+        Err(other) => return Ok(AlignStepOutcome::AbortRemaining(other.to_string())),
+    };
     if !output.status.success() {
         tracing::debug!(
             status = %output.status,
             stderr = %summarize_stderr(&output.stderr),
             "crispasr --align-only window failed; will fall back per segment / segment-level timestamps"
         );
-        return Ok(None);
+        return Ok(AlignStepOutcome::SegmentFailed);
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let raw_groups = match parse_align_only_segment_json(stdout.trim()) {
         Ok(g) if g.len() == expected_segments => g,
-        _ => return Ok(None),
+        _ => return Ok(AlignStepOutcome::SegmentFailed),
     };
 
     let mut validated = Vec::with_capacity(expected_segments);
@@ -961,10 +1187,10 @@ fn run_align_only_segment_window(
             .collect();
         match validate_monotonic_words(shifted, duration_sec) {
             Some(valid) => validated.push(valid),
-            None => return Ok(None),
+            None => return Ok(AlignStepOutcome::SegmentFailed),
         }
     }
-    Ok(Some(validated))
+    Ok(AlignStepOutcome::Aligned(validated))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -976,9 +1202,10 @@ fn run_align_only_single_segment(
     threads: i32,
     offset_sec: f64,
     duration_sec: f64,
+    timeout: Duration,
     cancel: &AtomicBool,
     shutdown: &AtomicBool,
-) -> Result<Option<Vec<TranscriptWord>>, EngineError> {
+) -> Result<AlignStepOutcome<Vec<TranscriptWord>>, EngineError> {
     let mut cmd = Command::new(crispasr_bin);
     cmd.arg("--align-only")
         .arg("-am")
@@ -996,20 +1223,24 @@ fn run_align_only_single_segment(
         cmd.arg("-t").arg(threads.to_string());
     }
 
-    let output = run_command_cancellable(&mut cmd, cancel, shutdown, Duration::from_secs(120))?;
+    let output = match run_command_cancellable(&mut cmd, cancel, shutdown, timeout) {
+        Ok(out) => out,
+        Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+        Err(other) => return Ok(AlignStepOutcome::AbortRemaining(other.to_string())),
+    };
     if !output.status.success() {
         tracing::debug!(
             status = %output.status,
             stderr = %summarize_stderr(&output.stderr),
             "crispasr --align-only single segment failed; falling back losslessly to segment timestamps"
         );
-        return Ok(None);
+        return Ok(AlignStepOutcome::SegmentFailed);
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let raw_words = match parse_align_only_word_json(stdout.trim()) {
         Ok(w) => w,
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(AlignStepOutcome::SegmentFailed),
     };
     let shifted: Vec<TranscriptWord> = raw_words
         .into_iter()
@@ -1019,7 +1250,10 @@ fn run_align_only_single_segment(
             end: w.end + offset_sec,
         })
         .collect();
-    Ok(validate_monotonic_words(shifted, duration_sec))
+    match validate_monotonic_words(shifted, duration_sec) {
+        Some(valid) => Ok(AlignStepOutcome::Aligned(valid)),
+        None => Ok(AlignStepOutcome::SegmentFailed),
+    }
 }
 
 fn summarize_stderr(stderr: &[u8]) -> String {
@@ -1242,6 +1476,287 @@ exit 0
             t0.elapsed() < Duration::from_secs(2),
             "cancel kill took too long: {:?}",
             t0.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrapper_descendant_holding_pipes_is_killed_at_timeout_and_does_not_hang() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Regression for Codex Round 1 P2: wrapper spawns background descendant inheriting
+        // stdout/stderr and exits immediately; runner must bound pipe draining to `timeout`
+        // and kill the process group rather than waiting 3s for the descendant to finish.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let wrapper = dir.path().join("wrapper-crispasr.sh");
+        let script = format!(
+            "#!/bin/sh\n(sleep 5) &\necho $! > \"{}\"\nexit 0\n",
+            pid_file.display()
+        );
+        fs::write(&wrapper, script).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let shutdown = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let mut cmd = Command::new(&wrapper);
+        let err = run_command_cancellable(&mut cmd, &cancel, &shutdown, Duration::from_millis(300))
+            .err()
+            .expect("wrapper with pipe-holding descendant must time out");
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(err, EngineError::Internal(ref m) if m.contains("timed out")),
+            "expected timeout error, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "pipe drain hung past timeout: {elapsed:?}"
+        );
+
+        // Verify the background descendant was killed by process-group SIGKILL.
+        thread::sleep(Duration::from_millis(100));
+        if let Ok(pid_txt) = fs::read_to_string(&pid_file)
+            && let Ok(child_pid) = pid_txt.trim().parse::<i32>()
+        {
+            let alive = unsafe { libc::kill(child_pid, 0) } == 0;
+            assert!(!alive, "descendant pid {child_pid} survived process-group kill");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn align_only_timeout_and_spawn_error_fall_back_losslessly_and_preserve_cancel() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_aligner = dir.path().join("aligner.gguf");
+        let mut gguf = b"GGUF".to_vec();
+        gguf.extend_from_slice(&3u32.to_le_bytes());
+        gguf.resize(64, 0);
+        fs::write(&fake_aligner, &gguf).unwrap();
+
+        let pcm_path = dir.path().join("pcm.f32");
+        let total_samples = 16_000 * 6;
+        audio::write_pcm_f32_file(&pcm_path, &vec![0.1_f32; total_samples]).unwrap();
+
+        let mk_segs = || {
+            vec![
+                TranscriptSegment {
+                    start: 0.2,
+                    end: 2.0,
+                    speaker: Some("spk_0".to_owned()),
+                    text: "First line.".to_owned(),
+                    confidence: None,
+                    words: vec![],
+                },
+                TranscriptSegment {
+                    start: 2.5,
+                    end: 4.5,
+                    speaker: Some("spk_1".to_owned()),
+                    text: "Second line.".to_owned(),
+                    confidence: None,
+                    words: vec![],
+                },
+            ]
+        };
+
+        // 1. Missing binary (spawn error) must NOT fail transcription.
+        let missing_bin = dir.path().join("does-not-exist-crispasr");
+        let mut segs = mk_segs();
+        let cancel = AtomicBool::new(false);
+        let shutdown = AtomicBool::new(false);
+        let (aligned, fallbacks) = align_segments_with_crispasr_with_timeouts(
+            &missing_bin,
+            &fake_aligner,
+            &pcm_path,
+            total_samples,
+            6.0,
+            dir.path(),
+            1,
+            &mut segs,
+            &cancel,
+            &shutdown,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .expect("spawn failure must fall back losslessly");
+        assert_eq!(aligned, 0);
+        assert_eq!(fallbacks, 2);
+        assert_eq!(segs[0].text, "First line.");
+        assert_eq!(segs[1].text, "Second line.");
+
+        // 2. Slow/hung aligner timeout must NOT fail transcription and must stop promptly.
+        let slow_bin = dir.path().join("slow-aligner.sh");
+        fs::write(&slow_bin, "#!/bin/sh\nsleep 10\n").unwrap();
+        fs::set_permissions(&slow_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut segs2 = mk_segs();
+        let t0 = Instant::now();
+        let (aligned2, fallbacks2) = align_segments_with_crispasr_with_timeouts(
+            &slow_bin,
+            &fake_aligner,
+            &pcm_path,
+            total_samples,
+            6.0,
+            dir.path(),
+            1,
+            &mut segs2,
+            &cancel,
+            &shutdown,
+            Duration::from_millis(250),
+            Duration::from_millis(250),
+            Duration::from_millis(500),
+        )
+        .expect("aligner timeout must fall back losslessly");
+        assert_eq!(aligned2, 0);
+        assert_eq!(fallbacks2, 2);
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert_eq!(segs2[0].text, "First line.");
+
+        // 3. Explicit cancellation MUST still propagate EngineError::Cancelled.
+        let cancel_yes = AtomicBool::new(true);
+        let mut segs3 = mk_segs();
+        let err = align_segments_with_crispasr_with_timeouts(
+            &slow_bin,
+            &fake_aligner,
+            &pcm_path,
+            total_samples,
+            6.0,
+            dir.path(),
+            1,
+            &mut segs3,
+            &cancel_yes,
+            &shutdown,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngineError::Cancelled));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_window_alignment_applies_exact_offsets_beyond_110s() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("multi-win-align.sh");
+        // Each window starts at (seg.start - 0.16); emit relative [0.16, 0.96] -> absolute [seg.start, seg.start + 0.8].
+        let script = r#"#!/bin/sh
+echo '[{"text":"ok","start":0.16,"end":0.96,"words":[{"word":"ok","start":0.16,"end":0.96}]}]'
+exit 0
+"#;
+        fs::write(&fake_bin, script).unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_aligner = dir.path().join("aligner.gguf");
+        let mut gguf = b"GGUF".to_vec();
+        gguf.extend_from_slice(&3u32.to_le_bytes());
+        gguf.resize(64, 0);
+        fs::write(&fake_aligner, &gguf).unwrap();
+
+        let pcm_path = dir.path().join("long.f32");
+        let total_samples = 16_000 * 125;
+        audio::write_pcm_f32_file(&pcm_path, &vec![0.05_f32; total_samples]).unwrap();
+
+        let mut segs = vec![
+            TranscriptSegment {
+                start: 1.0,
+                end: 2.0,
+                speaker: Some("spk_0".to_owned()),
+                text: "First".to_owned(),
+                confidence: None,
+                words: vec![],
+            },
+            TranscriptSegment {
+                start: 121.0,
+                end: 122.0,
+                speaker: Some("spk_1".to_owned()),
+                text: "Second".to_owned(),
+                confidence: None,
+                words: vec![],
+            },
+        ];
+
+        let cancel = AtomicBool::new(false);
+        let shutdown = AtomicBool::new(false);
+        let (aligned, fallbacks) = align_segments_with_crispasr(
+            &fake_bin,
+            &fake_aligner,
+            &pcm_path,
+            total_samples,
+            125.0,
+            dir.path(),
+            1,
+            &mut segs,
+            &cancel,
+            &shutdown,
+        )
+        .unwrap();
+        assert_eq!((aligned, fallbacks), (2, 0));
+        assert!((segs[0].words[0].start - 1.0).abs() < 1e-3);
+        assert!((segs[0].words[0].end - 1.8).abs() < 1e-3);
+        assert!((segs[1].words[0].start - 121.0).abs() < 1e-3);
+        assert!((segs[1].words[0].end - 121.8).abs() < 1e-3);
+    }
+
+    #[test]
+    fn local_http_agent_ignores_http_proxy_env() {
+        // Regression for Codex Round 1 P1: localhost traffic to managed crispasr --server must
+        // never be routed through HTTP_PROXY / ALL_PROXY.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicBool::new(false));
+        let proxy_hits_bg = Arc::clone(&proxy_hits);
+        let proxy_stop = Arc::new(AtomicBool::new(false));
+        let proxy_stop_bg = Arc::clone(&proxy_stop);
+        proxy_listener.set_nonblocking(true).unwrap();
+        let proxy_thread = thread::spawn(move || {
+            while !proxy_stop_bg.load(Ordering::Acquire) {
+                if let Ok((mut s, _)) = proxy_listener.accept() {
+                    proxy_hits_bg.store(true, Ordering::Release);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nPROXY");
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_thread = thread::spawn(move || {
+            if let Ok((mut s, _)) = target_listener.accept() {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nDIRECT");
+            }
+        });
+
+        // Build agent with explicit proxy(None) even when proxy env is set.
+        // Note: modifying env in tests is unsafe in Rust 2024; instead we verify both
+        // Config::proxy() is None AND direct loopback reachability without touching env globally,
+        // and test env-proxy isolation in a dedicated subprocess if needed.
+        let _ = proxy_addr;
+        let agent = build_local_http_agent(Duration::from_secs(2));
+        assert!(
+            agent.config().proxy().is_none(),
+            "build_local_http_agent must explicitly disable proxy"
+        );
+        let mut resp = agent
+            .get(&format!("http://{target_addr}/health"))
+            .call()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.body_mut().read_to_string().unwrap(), "DIRECT");
+
+        proxy_stop.store(true, Ordering::Release);
+        proxy_thread.join().unwrap();
+        target_thread.join().unwrap();
+        assert!(
+            !proxy_hits.load(Ordering::Acquire),
+            "mock proxy must never be contacted"
         );
     }
 }

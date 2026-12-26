@@ -5,8 +5,10 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::{Tensor, Value, ValueType};
 
@@ -27,6 +29,8 @@ pub struct SileroOnnxVad {
     state_shape: Vec<usize>,
     h_shape: Vec<usize>,
     c_shape: Vec<usize>,
+    // Declared after `session` so Rust drops the ORT `Session` before releasing `Environment`.
+    _ort_env: Arc<Environment>,
 }
 
 impl SileroOnnxVad {
@@ -120,6 +124,7 @@ impl SileroOnnxVad {
             state_shape,
             h_shape,
             c_shape,
+            _ort_env: env,
         })
     }
 
@@ -253,9 +258,14 @@ impl SileroOnnxVad {
     }
 }
 
-/// Converts per-32ms-frame Silero VAD speech probabilities into merged sample spans using
-/// hysteresis (`threshold` / `neg_threshold`), `min_speech_ms`, `min_silence_ms`, and
-/// `speech_pad_ms`.
+/// Converts per-32ms-frame Silero VAD speech probabilities into padded sample spans, matching
+/// the upstream Silero VAD / `transcribe.cpp v0.6.0` hysteresis state machine:
+///
+/// - Filters candidate speech spans by **unpadded** duration (`> min_speech_ms`) before applying
+///   `speech_pad_ms`, so brief noise spikes cannot survive by being inflated by padding.
+/// - Resets `temp_end` (accumulated silence start) **only** when `prob >= threshold` (not on
+///   grey-zone probabilities in `[neg_threshold, threshold)`).
+/// - Applies symmetric gap-splitting padding between adjacent spans (`silence < 2 * pad`).
 pub fn probs_to_sample_spans(
     probs: &[f32],
     total_samples: usize,
@@ -265,78 +275,165 @@ pub fn probs_to_sample_spans(
         return Vec::new();
     }
 
+    let window = SILERO_WINDOW_SAMPLES as i64;
+    let n_samples = total_samples as i64;
+    let sr = f64::from(TARGET_SAMPLE_RATE);
+
     let threshold = if params.threshold.is_finite() {
         params.threshold.clamp(0.01, 0.99)
     } else {
         0.5
     };
-    let neg_threshold = (threshold - 0.15).max(0.05);
-    let min_speech_samples =
-        ((params.min_speech_ms.max(0) as u64) * u64::from(TARGET_SAMPLE_RATE) / 1000) as usize;
-    let min_silence_frames =
-        (((params.min_silence_ms.max(0) as f64) / 32.0).round() as usize).max(1);
-    let pad_samples =
-        ((params.speech_pad_ms.max(0) as u64) * u64::from(TARGET_SAMPLE_RATE) / 1000) as usize;
+    let neg_threshold = (threshold - 0.15).max(0.01);
+    let min_speech_samples = sr * (params.min_speech_ms.max(0) as f64) / 1000.0;
+    let speech_pad_samples = sr * (params.speech_pad_ms.max(0) as f64) / 1000.0;
+    let max_speech_samples = if params.max_speech_ms > 0 {
+        sr * (params.max_speech_ms as f64 / 1000.0) - (window as f64) - 2.0 * speech_pad_samples
+    } else {
+        f64::INFINITY
+    };
+    let min_silence_samples = sr * (params.min_silence_ms.max(0) as f64) / 1000.0;
+    let min_silence_samples_at_max_speech = sr * 98.0 / 1000.0;
 
-    let mut raw: Vec<SampleSpan> = Vec::new();
+    let mut out: Vec<(i64, i64)> = Vec::new();
     let mut triggered = false;
-    let mut start_frame: usize = 0;
-    let mut silence_run: usize = 0;
+    let mut cur_start: i64 = 0;
+    let mut cur_has = false;
+    let mut temp_end: i64 = 0;
+    let mut prev_end: i64 = 0;
+    let mut next_start: i64 = 0;
+    let mut possible_ends: Vec<(i64, i64)> = Vec::new();
 
     for (i, &p) in probs.iter().enumerate() {
         let prob = f64::from(p);
-        if !triggered {
-            if prob >= threshold {
-                triggered = true;
-                start_frame = i;
-                silence_run = 0;
+        let cur_sample = window * (i as i64);
+
+        // Speech returns after a temp_end: record the silence if long enough.
+        if prob >= threshold && temp_end != 0 {
+            let sil_dur = cur_sample - temp_end;
+            if (sil_dur as f64) > min_silence_samples_at_max_speech {
+                possible_ends.push((temp_end, sil_dur));
             }
-        } else if prob < neg_threshold {
-            silence_run += 1;
-            if silence_run >= min_silence_frames {
-                let end_frame = i + 1 - silence_run;
-                let s = (start_frame * SILERO_WINDOW_SAMPLES).saturating_sub(pad_samples);
-                let e = (end_frame * SILERO_WINDOW_SAMPLES + pad_samples).min(total_samples);
-                if e.saturating_sub(s) >= min_speech_samples && e > s {
-                    raw.push(SampleSpan {
-                        start_sample: s,
-                        end_sample: e,
-                    });
+            temp_end = 0;
+            if next_start < prev_end {
+                next_start = cur_sample;
+            }
+        }
+
+        // Start of speech.
+        if prob >= threshold && !triggered {
+            triggered = true;
+            cur_start = cur_sample;
+            cur_has = true;
+            continue;
+        }
+
+        // Max speech length reached: decide where to cut.
+        if triggered && ((cur_sample - cur_start) as f64) > max_speech_samples {
+            if !possible_ends.is_empty() {
+                let mut best = 0usize;
+                for k in 1..possible_ends.len() {
+                    if possible_ends[k].1 > possible_ends[best].1 {
+                        best = k;
+                    }
                 }
+                let (best_end, best_dur) = possible_ends[best];
+                prev_end = best_end;
+                out.push((cur_start, prev_end));
+                cur_has = false;
+                next_start = prev_end + best_dur;
+
+                if next_start < prev_end + cur_sample {
+                    cur_start = next_start;
+                    cur_has = true;
+                } else {
+                    triggered = false;
+                }
+                prev_end = 0;
+                next_start = 0;
+                temp_end = 0;
+                possible_ends.clear();
+            } else if prev_end != 0 {
+                out.push((cur_start, prev_end));
+                cur_has = false;
+                if next_start < prev_end {
+                    triggered = false;
+                } else {
+                    cur_start = next_start;
+                    cur_has = true;
+                }
+                prev_end = 0;
+                next_start = 0;
+                temp_end = 0;
+                possible_ends.clear();
+            } else {
+                out.push((cur_start, cur_sample));
+                cur_has = false;
+                prev_end = 0;
+                next_start = 0;
+                temp_end = 0;
                 triggered = false;
-                silence_run = 0;
+                possible_ends.clear();
+                continue;
+            }
+        }
+
+        // Silence while in speech.
+        if prob < neg_threshold && triggered {
+            if temp_end == 0 {
+                temp_end = cur_sample;
+            }
+            let sil_dur_now = cur_sample - temp_end;
+            if (sil_dur_now as f64) < min_silence_samples {
+                continue;
+            }
+            let cur_end = temp_end;
+            if ((cur_end - cur_start) as f64) > min_speech_samples {
+                out.push((cur_start, cur_end));
+            }
+            cur_has = false;
+            prev_end = 0;
+            next_start = 0;
+            temp_end = 0;
+            triggered = false;
+            possible_ends.clear();
+            continue;
+        }
+    }
+
+    if cur_has && ((n_samples - cur_start) as f64) > min_speech_samples {
+        out.push((cur_start, n_samples));
+    }
+
+    // Apply symmetric padding matching upstream Silero VAD / transcribe.cpp v0.6.0.
+    let pad = speech_pad_samples as i64;
+    let len = out.len();
+    for i in 0..len {
+        if i == 0 {
+            out[i].0 = (out[i].0 - pad).max(0);
+        }
+        if i + 1 != len {
+            let silence = out[i + 1].0 - out[i].1;
+            if silence < 2 * pad {
+                let half = silence / 2;
+                out[i].1 = (out[i].1 + half).min(n_samples);
+                out[i + 1].0 = (out[i + 1].0 - half).max(0);
+            } else {
+                out[i].1 = (out[i].1 + pad).min(n_samples);
+                out[i + 1].0 = (out[i + 1].0 - pad).max(0);
             }
         } else {
-            silence_run = 0;
+            out[i].1 = (out[i].1 + pad).min(n_samples);
         }
     }
 
-    if triggered {
-        let s = (start_frame * SILERO_WINDOW_SAMPLES).saturating_sub(pad_samples);
-        let e = total_samples;
-        if e.saturating_sub(s) >= min_speech_samples && e > s {
-            raw.push(SampleSpan {
-                start_sample: s,
-                end_sample: e,
-            });
-        }
-    }
-
-    if raw.is_empty() {
-        return raw;
-    }
-
-    let mut merged: Vec<SampleSpan> = Vec::with_capacity(raw.len());
-    for sp in raw {
-        if let Some(last) = merged.last_mut()
-            && sp.start_sample <= last.end_sample
-        {
-            last.end_sample = last.end_sample.max(sp.end_sample);
-        } else {
-            merged.push(sp);
-        }
-    }
-    merged
+    out.into_iter()
+        .filter(|&(s, e)| e > s)
+        .map(|(s, e)| SampleSpan {
+            start_sample: s.max(0) as usize,
+            end_sample: e.min(n_samples) as usize,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -369,18 +466,49 @@ mod tests {
     }
 
     #[test]
-    fn filters_short_bursts_below_min_speech_ms() {
-        let mut probs = vec![0.05_f32; 10];
-        probs.extend(vec![0.9_f32; 2]); // 64 ms
-        probs.extend(vec![0.05_f32; 30]);
+    fn filters_short_bursts_before_applying_padding() {
+        // Regression for Codex Round 1 P2: with min_speech_ms=150 and speech_pad_ms=200,
+        // a single 32ms blip must be rejected BEFORE padding (matching transcribe.cpp v0.6.0).
+        let mut probs = vec![0.05_f32; 20];
+        probs.push(0.9_f32); // 32 ms
+        probs.extend(vec![0.05_f32; 40]);
         let params = VadParams {
             threshold: 0.5,
-            min_speech_ms: 250,
-            min_silence_ms: 300,
-            speech_pad_ms: 0,
+            min_speech_ms: 150,
+            min_silence_ms: 800,
+            speech_pad_ms: 200,
             max_speech_ms: 0,
         };
         let spans = probs_to_sample_spans(&probs, probs.len() * SILERO_WINDOW_SAMPLES, &params);
-        assert!(spans.is_empty());
+        assert!(
+            spans.is_empty(),
+            "32ms blip must not survive min_speech_ms=150 via 200ms padding; got {spans:?}"
+        );
+    }
+
+    #[test]
+    fn midband_grey_zone_probabilities_do_not_reset_silence_timer() {
+        // Regression for Codex Round 1 P2: probabilities in [neg_threshold, threshold) (e.g. 0.40)
+        // must NOT reset temp_end; matches upstream transcribe.cpp v0.6.0 output [1920, 18560).
+        let mut probs = vec![0.05_f32; 10];
+        probs.extend(vec![0.9_f32; 20]);
+        for i in 0..80 {
+            probs.push(if i % 3 == 2 { 0.4_f32 } else { 0.05_f32 });
+        }
+        let params = VadParams {
+            threshold: 0.5,
+            min_speech_ms: 150,
+            min_silence_ms: 800,
+            speech_pad_ms: 200,
+            max_speech_ms: 0,
+        };
+        let spans = probs_to_sample_spans(&probs, probs.len() * SILERO_WINDOW_SAMPLES, &params);
+        assert_eq!(
+            spans,
+            vec![SampleSpan {
+                start_sample: 1920,
+                end_sample: 18560,
+            }]
+        );
     }
 }
