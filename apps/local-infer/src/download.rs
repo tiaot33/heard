@@ -653,12 +653,16 @@ fn download_and_extract_crispasr_tarball(
         safe_unpack_tar_entry(&mut entry, &tmp_dir, &dest_rel, url)?;
     }
 
+    verify_extracted_tree_within_root(&tmp_dir, url)?;
+
     let expected_bin = tmp_dir.join(crispasr_binary_filename());
-    if !expected_bin.is_file() {
+    let is_regular_bin = fs::symlink_metadata(&expected_bin)
+        .is_ok_and(|meta| meta.file_type().is_file());
+    if !is_regular_bin {
         return Err(DownloadError::Integrity {
             url: url.to_owned(),
             reason: format!(
-                "CrispASR archive did not contain {}",
+                "CrispASR archive did not contain regular executable file {}",
                 crispasr_binary_filename()
             ),
         });
@@ -1498,6 +1502,8 @@ fn download_and_extract_ort_tarball(
         safe_unpack_tar_entry(&mut entry, &tmp_dir, &dest_rel, url)?;
     }
 
+    verify_extracted_tree_within_root(&tmp_dir, url)?;
+
     if find_ort_lib_in_dir(&tmp_dir.join("lib")).is_none() {
         return Err(DownloadError::Integrity {
             url: url.to_owned(),
@@ -1663,6 +1669,69 @@ fn safe_unpack_tar_entry<R: Read>(
         if let Ok(mode) = entry.header().mode() {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode & 0o777));
+        }
+    }
+    Ok(())
+}
+
+/// Walks an extracted archive staging tree without following symlinked directories and verifies
+/// that every symlink resolves (via `fs::canonicalize`, covering arbitrarily deep symlink chains)
+/// to an existing non-directory entry strictly inside `fs::canonicalize(root)`.
+///
+/// Runs before any `chmod` or atomic `rename` into the cache directory.
+fn verify_extracted_tree_within_root(root: &Path, url: &str) -> Result<(), DownloadError> {
+    let canon_root = fs::canonicalize(root).map_err(|source| DownloadError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|source| DownloadError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|source| DownloadError::Io {
+                path: dir.clone(),
+                source,
+            })?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|source| DownloadError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                let canon_target = fs::canonicalize(&path).map_err(|e| DownloadError::Integrity {
+                    url: url.to_owned(),
+                    reason: format!(
+                        "archive symlink {} could not be resolved inside extraction root: {e}",
+                        path.display()
+                    ),
+                })?;
+                if !canon_target.starts_with(&canon_root) {
+                    return Err(DownloadError::Integrity {
+                        url: url.to_owned(),
+                        reason: format!(
+                            "archive symlink {} resolves outside extraction root ({})",
+                            path.display(),
+                            canon_target.display()
+                        ),
+                    });
+                }
+                if canon_target.is_dir() {
+                    return Err(DownloadError::Integrity {
+                        url: url.to_owned(),
+                        reason: format!(
+                            "archive symlink {} points to directory {} (directory symlinks disallowed)",
+                            path.display(),
+                            canon_target.display()
+                        ),
+                    });
+                }
+            } else if ft.is_dir() {
+                stack.push(path);
+            }
         }
     }
     Ok(())
@@ -1997,5 +2066,101 @@ mod tests {
             !outside.path().join("proof").exists(),
             "symlink traversal must never write outside extraction root"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_extraction_rejects_chained_symlink_escape_and_preserves_valid_lib_symlink() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::os::unix::fs::PermissionsExt;
+
+        // Regression for Codex Round 2 P2: two-hop relative symlink chain (`a/b -> ..` +
+        // `crispasr -> a/b/../victim`) passes naive lexical depth checks but resolves outside
+        // `tmp_dir`; full extractor must reject BEFORE `chmod 0755` or `rename`.
+        let root = tempfile::tempdir().unwrap();
+        let cache_root = root.path().join("cache");
+        fs::create_dir_all(&cache_root).unwrap();
+
+        let victim = cache_root.join("victim");
+        fs::write(&victim, b"secret-outside-file").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut gz_bytes = Vec::new();
+        {
+            let gz = GzEncoder::new(&mut gz_bytes, Compression::default());
+            let mut builder = tar::Builder::new(gz);
+
+            let mut link1 = tar::Header::new_gnu();
+            link1.set_entry_type(tar::EntryType::Symlink);
+            link1.set_size(0);
+            link1.set_mode(0o777);
+            builder
+                .append_link(&mut link1, "crispasr-test/a/b", "..")
+                .unwrap();
+
+            let mut link2 = tar::Header::new_gnu();
+            link2.set_entry_type(tar::EntryType::Symlink);
+            link2.set_size(0);
+            link2.set_mode(0o777);
+            builder
+                .append_link(
+                    &mut link2,
+                    format!("crispasr-test/{}", crispasr_binary_filename()),
+                    "a/b/../victim",
+                )
+                .unwrap();
+
+            let gz = builder.into_inner().unwrap();
+            gz.finish().unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = gz_bytes;
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 2048];
+            let _ = s.read(&mut req_buf);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            s.write_all(hdr.as_bytes()).unwrap();
+            s.write_all(&body).unwrap();
+        });
+
+        let target_dir = cache_root.join("v0.8.61");
+        let err = download_and_extract_crispasr_tarball(
+            &format!("http://{addr}/crispasr-chain.tar.gz"),
+            &cache_root,
+            &target_dir,
+            None,
+        )
+        .unwrap_err();
+        srv.join().unwrap();
+
+        assert!(
+            matches!(err, DownloadError::Integrity { .. }),
+            "chained symlink escape must fail with Integrity error, got {err:?}"
+        );
+        assert!(!target_dir.exists(), "target_dir must not be created on rejected archive");
+        let victim_mode = fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            victim_mode, 0o600,
+            "outside victim file mode must remain 0600 (never chmod 0755)"
+        );
+
+        // Positive check: legitimate versioned shared-library symlink inside extraction root passes.
+        let valid_root = root.path().join("valid-tree");
+        fs::create_dir_all(valid_root.join("lib")).unwrap();
+        fs::write(valid_root.join("lib/libonnxruntime.so.1.22.0"), b"elf").unwrap();
+        std::os::unix::fs::symlink(
+            "libonnxruntime.so.1.22.0",
+            valid_root.join("lib/libonnxruntime.so"),
+        )
+        .unwrap();
+        verify_extracted_tree_within_root(&valid_root, "http://test/valid.tgz")
+            .expect("same-dir versioned library symlink must be accepted");
     }
 }
