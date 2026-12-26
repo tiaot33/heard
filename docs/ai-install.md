@@ -317,7 +317,15 @@ ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i "sine=frequency=440:sample_rate=16000:duration=2" \
   -ac 1 -ar 16000 -c:a pcm_s16le "$TMP_WAV"
 
-SHA256="$(shasum -a 256 "$TMP_WAV" 2>/dev/null | awk '{print $1}' || sha256sum "$TMP_WAV" | awk '{print $1}')"
+if command -v shasum >/dev/null 2>&1; then
+  SHA256="$(shasum -a 256 "$TMP_WAV" | awk '{print $1}')"
+elif command -v sha256sum >/dev/null 2>&1; then
+  SHA256="$(sha256sum "$TMP_WAV" | awk '{print $1}')"
+else
+  echo "missing shasum/sha256sum" >&2
+  exit 1
+fi
+[ -n "$SHA256" ] || { echo "failed to compute SHA256" >&2; exit 1; }
 NOW_ISO="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
 META_JSON="{\"schema_version\":\"1.0\",\"source_type\":\"manual_import\",\"channel_layout\":\"mono_mixed\",\"codec\":\"wav\",\"started_at\":\"${NOW_ISO}\",\"duration_ms\":2000,\"title_hint\":\"heard-install-smoke\",\"sha256\":\"${SHA256}\"}"

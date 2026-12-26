@@ -226,6 +226,8 @@ type Config struct {
 	// FieldSources records the cold-start source ("yaml" or "env_locked") of runtime-configurable
 	// pipeline fields so Web/API settings can enforce env/CLI lock precedence and show field origins.
 	FieldSources         map[string]string
+	RawEmbeddingBaseURL  string
+	RawEmbeddingAPIKey   string
 	RawCorrectionBaseURL string
 	RawCorrectionAPIKey  string
 	RawCorrectionModel   string
@@ -1043,7 +1045,9 @@ func LoadTimezone(raw string) (*time.Location, error) {
 	return loc, nil
 }
 
-func (c Config) Validate() error {
+// ValidateBootstrap validates the minimal server settings required before opening
+// SQLite and merging persisted runtime_settings overrides.
+func (c Config) ValidateBootstrap() error {
 	var errs []error
 	if strings.TrimSpace(c.ListenAddr) == "" {
 		errs = append(errs, errors.New("listen address must not be empty"))
@@ -1065,6 +1069,14 @@ func (c Config) Validate() error {
 	}
 	if c.MaxUploadBytes <= 0 {
 		errs = append(errs, errors.New("max upload bytes must be positive"))
+	}
+	return errors.Join(errs...)
+}
+
+func (c Config) Validate() error {
+	var errs []error
+	if err := c.ValidateBootstrap(); err != nil {
+		errs = append(errs, err)
 	}
 
 	if strings.TrimSpace(c.LocalInferURL) != "" {
@@ -1566,6 +1578,20 @@ type flagOverrides struct {
 }
 
 func LoadLookup(args []string, lookupEnv func(string) (string, bool)) (Config, error) {
+	cfg, err := LoadLookupUnvalidated(args, lookupEnv)
+	if err != nil {
+		return Config{}, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// LoadLookupUnvalidated loads defaults, static YAML, env vars, and CLI flags with full
+// field-source tracking without running cross-field pipeline validation yet. Servers
+// call ValidateBootstrap(), open SQLite, merge runtime_settings, and then call Validate().
+func LoadLookupUnvalidated(args []string, lookupEnv func(string) (string, bool)) (Config, error) {
 	var (
 		flagCfg = defaultConfig()
 		ov      flagOverrides
@@ -1652,10 +1678,6 @@ func LoadLookup(args []string, lookupEnv func(string) (string, bool)) (Config, e
 	}
 
 	normalizeConfig(&cfg)
-
-	if err := cfg.Validate(); err != nil {
-		return Config{}, err
-	}
 	return cfg, nil
 }
 
@@ -2277,6 +2299,8 @@ func normalizeConfig(cfg *Config) {
 	cfg.VoiceprintModelID = strings.TrimSpace(cfg.VoiceprintModelID)
 	cfg.StorageBackupDir = strings.TrimSpace(cfg.StorageBackupDir)
 
+	cfg.RawEmbeddingBaseURL = cfg.EmbeddingBaseURL
+	cfg.RawEmbeddingAPIKey = cfg.EmbeddingAPIKey
 	if cfg.EmbeddingEnabled() {
 		effEmbAPIKey := cfg.EffectiveEmbeddingAPIKey()
 		cfg.EmbeddingBaseURL = cfg.EffectiveEmbeddingBaseURL()

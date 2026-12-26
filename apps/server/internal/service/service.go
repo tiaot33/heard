@@ -66,12 +66,21 @@ func validationErrorf(format string, args ...any) error {
 type Service struct {
 	store           *db.Store
 	searcher        *search.Searcher
+	vpMu            sync.RWMutex
 	vp              VoiceprintConfig
 	storageCfg      StorageOpsConfig
 	backupMu        sync.Mutex
 	defaultLoc      *time.Location
 	runtimeStatusFn func() PipelineRuntimeStatus
 	now             func() time.Time
+}
+
+// UpdateEmbedder atomically replaces the semantic search embedding provider after a runtime config hot-swap.
+func (s *Service) UpdateEmbedder(embedder provider.EmbeddingProvider) {
+	if s == nil || s.searcher == nil {
+		return
+	}
+	s.searcher.SetEmbedder(embedder)
 }
 
 func WithRuntimeStatus(fn func() PipelineRuntimeStatus) Option {
@@ -2780,7 +2789,7 @@ func (s *Service) ApproveDraftForSession(ctx context.Context, draftID, expectedS
 					return err
 				}
 				if len(promotedModels) > 0 {
-					retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, vpModelID, s.vp.Thresholds, nowStr)
+					retroCreated, err = voiceprint.RunRetroactiveMatchTx(ctx, tx, vpModelID, s.voiceprintConfig().Thresholds, nowStr)
 					if err != nil {
 						return err
 					}

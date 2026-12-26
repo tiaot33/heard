@@ -10,6 +10,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -89,6 +90,7 @@ type compiledFilter struct {
 
 type Searcher struct {
 	store    *db.Store
+	embMu    sync.RWMutex
 	embedder provider.EmbeddingProvider
 	vectors  vectorIndex
 }
@@ -98,6 +100,26 @@ func NewSearcher(store *db.Store, embedder provider.EmbeddingProvider) *Searcher
 		store:    store,
 		embedder: embedder,
 	}
+}
+
+// SetEmbedder atomically replaces the query embedding provider used by semantic search.
+func (s *Searcher) SetEmbedder(embedder provider.EmbeddingProvider) {
+	if s == nil {
+		return
+	}
+	s.embMu.Lock()
+	s.embedder = embedder
+	s.embMu.Unlock()
+}
+
+func (s *Searcher) currentEmbedder() provider.EmbeddingProvider {
+	if s == nil {
+		return nil
+	}
+	s.embMu.RLock()
+	emb := s.embedder
+	s.embMu.RUnlock()
+	return emb
 }
 
 type SearchResult struct {
@@ -147,13 +169,14 @@ func (s *Searcher) search(ctx context.Context, q Query, includeHiddenCounts bool
 		wantModel string
 		wantDim   int
 	)
-	if s.embedder != nil {
+	embedder := s.currentEmbedder()
+	if embedder != nil {
 		hasVecs, err := s.vectors.hasEmbeddedChunks(ctx, s.store)
 		if err != nil {
 			return SearchResult{}, err
 		}
 		if hasVecs {
-			embRes, embErr := s.embedder.Embed(ctx, []string{trimmedQuery})
+			embRes, embErr := embedder.Embed(ctx, []string{trimmedQuery})
 			if embErr != nil {
 				if ctx.Err() != nil {
 					return SearchResult{}, ctx.Err()

@@ -77,10 +77,11 @@ type WorkerConfig struct {
 	Now                       func() time.Time
 }
 
-// RuntimeProviders holds the hot-swappable ASR, LLM, Corrector, and VAD settings
-// for a running pipeline.Worker. Callers swap the entire bundle atomically via
-// Worker.SwapRuntime so in-flight jobs finish on their captured immutable snapshot
-// while newly claimed jobs immediately pick up the new providers.
+// RuntimeProviders holds the hot-swappable ASR, Embedding, LLM, Corrector, VAD,
+// and Voiceprint settings for a running pipeline.Worker. Callers swap the entire
+// bundle atomically via Worker.SwapRuntime so in-flight jobs finish on their
+// captured immutable snapshot while newly claimed jobs immediately pick up the
+// new providers.
 type RuntimeProviders struct {
 	SliceOnly               bool
 	ASRProviderName         string
@@ -91,11 +92,14 @@ type RuntimeProviders struct {
 	DualTrackMaxWindow      time.Duration
 	SingleTrackMaxWindow    time.Duration
 	ASRMaxRawBytes          int64
+	Embedding               provider.EmbeddingProvider
+	ReplaceEmbedding        bool
 	LLM                     provider.LLMProvider
 	Corrector               provider.TranscriptCorrector
 	CorrectionAudioGrounded bool
 	CorrectionAudioMode     string
 	VAD                     VADConfig
+	Voiceprint              *VoiceprintConfig
 }
 
 type workerRuntime struct {
@@ -110,23 +114,23 @@ type workerRuntime struct {
 	dualTrackMaxWindow      time.Duration
 	singleTrackMaxWindow    time.Duration
 	asrMaxRawBytes          int64
+	embedding               provider.EmbeddingProvider
 	llm                     provider.LLMProvider
 	corrector               provider.TranscriptCorrector
 	correctionAudioGrounded bool
 	correctionAudioMode     string
 	vad                     VADConfig
+	voiceprint              VoiceprintConfig
 }
 
 type Worker struct {
 	store                     *db.Store
 	dataDir                   string
 	runtime                   atomic.Pointer[workerRuntime]
-	embedding                 provider.EmbeddingProvider
 	correctionMaxWindowTokens int
 	asrLanguage               string
 	ffmpegBin                 string
 	vadDetector               VADDetector
-	voiceprint                VoiceprintConfig
 	shortEpisodeMaxDuration   time.Duration
 	workers                   int
 	leaseTTL                  time.Duration
@@ -143,9 +147,12 @@ type Worker struct {
 func buildWorkerRuntime(
 	rp RuntimeProviders,
 	hasVADDetector bool,
-	hasEmbedding bool,
-	vpConfigured bool,
+	emb provider.EmbeddingProvider,
+	vpCfg VoiceprintConfig,
 ) *workerRuntime {
+	vpCfg = normalizeVoiceprintConfig(vpCfg)
+	vpConfigured := vpCfg.Enabled && vpCfg.Extractor != nil && (vpCfg.ModelID != "" || vpCfg.ModelIDFunc != nil)
+	hasEmbedding := emb != nil
 	vadCfg := normalizeVADConfig(rp.VAD)
 	vadEnabled := vadCfg.Mode != "disabled" || hasVADDetector
 
@@ -202,11 +209,13 @@ func buildWorkerRuntime(
 		dualTrackMaxWindow:      dualTrackMaxWindow,
 		singleTrackMaxWindow:    rp.SingleTrackMaxWindow,
 		asrMaxRawBytes:          rp.ASRMaxRawBytes,
+		embedding:               emb,
 		llm:                     rp.LLM,
 		corrector:               rp.Corrector,
 		correctionAudioGrounded: rp.CorrectionAudioGrounded,
 		correctionAudioMode:     corrAudioMode,
 		vad:                     vadCfg,
+		voiceprint:              vpCfg,
 	}
 }
 
@@ -236,7 +245,7 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 		CorrectionAudioGrounded: cfg.CorrectionAudioGrounded,
 		CorrectionAudioMode:     cfg.CorrectionAudioMode,
 		VAD:                     cfg.VAD,
-	}, cfg.VADDetector != nil, cfg.Embedding != nil, vpConfigured)
+	}, cfg.VADDetector != nil, cfg.Embedding, vpCfg)
 
 	if !cfg.AllowIdle {
 		if cfg.SliceOnly {
@@ -294,12 +303,10 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	w := &Worker{
 		store:                     cfg.Store,
 		dataDir:                   cfg.DataDir,
-		embedding:                 cfg.Embedding,
 		correctionMaxWindowTokens: corrMaxWindowTokens,
 		asrLanguage:               cmp.Or(strings.TrimSpace(cfg.ASRLanguage), "zh"),
 		ffmpegBin:                 cmp.Or(strings.TrimSpace(cfg.FFmpegBin), "ffmpeg"),
 		vadDetector:               cfg.VADDetector,
-		voiceprint:                vpCfg,
 		shortEpisodeMaxDuration:   max(time.Duration(0), cfg.ShortEpisodeMaxDuration),
 		workers:                   workers,
 		leaseTTL:                  leaseTTL,
@@ -316,15 +323,30 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	return w, nil
 }
 
-// SwapRuntime atomically replaces the worker's ASR / LLM / Corrector / VAD runtime
-// snapshot and nudges idle poll loops. In-flight jobs continue safely on the snapshot
-// they captured at job start; newly claimed jobs immediately use the swapped providers.
+// SwapRuntime atomically replaces the worker's ASR / Embedding / LLM / Corrector /
+// VAD / Voiceprint runtime snapshot and nudges idle poll loops. In-flight jobs
+// continue safely on the snapshot they captured at job start; newly claimed jobs
+// immediately use the swapped providers.
 func (w *Worker) SwapRuntime(rp RuntimeProviders) {
 	if w == nil {
 		return
 	}
-	vpConfigured := w.voiceprint.Enabled && w.voiceprint.Extractor != nil && (w.voiceprint.ModelID != "" || w.voiceprint.ModelIDFunc != nil)
-	next := buildWorkerRuntime(rp, w.vadDetector != nil, w.embedding != nil, vpConfigured)
+	prev := w.runtime.Load()
+	var (
+		emb   provider.EmbeddingProvider
+		vpCfg VoiceprintConfig
+	)
+	if prev != nil {
+		emb = prev.embedding
+		vpCfg = prev.voiceprint
+	}
+	if rp.ReplaceEmbedding {
+		emb = rp.Embedding
+	}
+	if rp.Voiceprint != nil {
+		vpCfg = *rp.Voiceprint
+	}
+	next := buildWorkerRuntime(rp, w.vadDetector != nil, emb, vpCfg)
 	w.runtime.Store(next)
 	w.Wake()
 }
@@ -387,7 +409,7 @@ func (w *Worker) effectiveClaimTypes(rt *workerRuntime) []string {
 	}
 	asrOK := rt.asrReady == nil || rt.asrReady()
 	sliceOK := rt.sliceReady == nil || rt.sliceReady()
-	vpOK := w.voiceprintReady()
+	vpOK := rt.voiceprintReady()
 	filtered := make([]string, 0, len(rt.claimTypes))
 	for _, jt := range rt.claimTypes {
 		switch jt {
@@ -467,11 +489,11 @@ func (w *Worker) executeJob(ctx context.Context, rt *workerRuntime, job db.Job) 
 	case "slice":
 		err = w.runSliceJob(jobCtx, rt, job)
 	case "voiceprint":
-		err = w.runVoiceprintJob(jobCtx, job)
+		err = w.runVoiceprintJob(jobCtx, rt, job)
 	case "rerun_summarize":
 		err = w.runStageRerunSummarize(jobCtx, rt, job)
 	case "rerun_embed":
-		err = w.runStageRerunEmbed(jobCtx, job)
+		err = w.runStageRerunEmbedWithRuntime(jobCtx, rt, job)
 	case "rerun_correct":
 		err = w.runStageRerunCorrect(jobCtx, rt, job)
 	default:
@@ -890,7 +912,7 @@ func (w *Worker) runPipeline(ctx context.Context, rt *workerRuntime, job db.Job)
 		// Lightweight read-only voiceprint pre-match BEFORE chunking & summarizing
 		// (short non-blocking timeout; failure/timeout never blocks or fails the pipeline).
 		sessionAssets, _ := w.store.ListSessionAudioAssets(ctx, sess.ID)
-		preMatch := w.runPreSummarizeVoiceprintMatch(ctx, sess, sessionAssets, segments)
+		preMatch := w.runPreSummarizeVoiceprintMatchWithRuntime(ctx, rt, sess, sessionAssets, segments)
 		knownContacts, _ := w.store.ListSpeakerDirectoryNames(ctx)
 
 		if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "chunking", w.now()); err != nil {
@@ -910,12 +932,12 @@ func (w *Worker) runPipeline(ctx context.Context, rt *workerRuntime, job db.Job)
 			return err
 		}
 
-		if w.embedding != nil && len(chunks) > 0 {
+		if rt.embedding != nil && len(chunks) > 0 {
 			texts := make([]string, len(chunks))
 			for i, ch := range chunks {
 				texts[i] = ch.Text
 			}
-			embRes, err := w.embedding.Embed(ctx, texts)
+			embRes, err := rt.embedding.Embed(ctx, texts)
 			if err != nil {
 				return fmt.Errorf("embed semantic chunks: %w", err)
 			}
@@ -1408,7 +1430,7 @@ func (w *Worker) runStageRerunSummarize(ctx context.Context, rt *workerRuntime, 
 		return fmt.Errorf("list session assets for summarize rerun %s: %w", sess.ID, err)
 	}
 
-	preMatch := w.runPreSummarizeVoiceprintMatch(ctx, sess, assets, segments)
+	preMatch := w.runPreSummarizeVoiceprintMatchWithRuntime(ctx, rt, sess, assets, segments)
 	knownContacts, _ := w.store.ListSpeakerDirectoryNames(ctx)
 	_, speakerStats := stats.Aggregate(sess.DurationMs, segments)
 
@@ -1453,7 +1475,11 @@ func (w *Worker) runStageRerunSummarize(ctx context.Context, rt *workerRuntime, 
 }
 
 func (w *Worker) runStageRerunEmbed(ctx context.Context, job db.Job) error {
-	if w.embedding == nil {
+	return w.runStageRerunEmbedWithRuntime(ctx, w.runtime.Load(), job)
+}
+
+func (w *Worker) runStageRerunEmbedWithRuntime(ctx context.Context, rt *workerRuntime, job db.Job) error {
+	if rt == nil || rt.embedding == nil {
 		return permanentErrorf("embedding provider is not configured for embed rerun")
 	}
 	sess, err := w.store.GetSession(ctx, job.SessionID)
@@ -1474,7 +1500,7 @@ func (w *Worker) runStageRerunEmbed(ctx context.Context, job db.Job) error {
 		if err != nil {
 			return err
 		}
-		preMatch := w.runPreSummarizeVoiceprintMatch(ctx, sess, assets, segments)
+		preMatch := w.runPreSummarizeVoiceprintMatchWithRuntime(ctx, rt, sess, assets, segments)
 
 		if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "chunking", w.now()); err != nil {
 			return err
@@ -1489,7 +1515,7 @@ func (w *Worker) runStageRerunEmbed(ctx context.Context, job db.Job) error {
 			for i, ch := range chunks {
 				texts[i] = ch.Text
 			}
-			embRes, err := w.embedding.Embed(ctx, texts)
+			embRes, err := rt.embedding.Embed(ctx, texts)
 			if err != nil {
 				return fmt.Errorf("embed semantic chunks rerun: %w", err)
 			}
@@ -1558,7 +1584,7 @@ func (w *Worker) runStageRerunCorrect(ctx context.Context, rt *workerRuntime, jo
 		if err != nil {
 			return err
 		}
-		preMatch := w.runPreSummarizeVoiceprintMatch(ctx, sess, assets, segments)
+		preMatch := w.runPreSummarizeVoiceprintMatchWithRuntime(ctx, rt, sess, assets, segments)
 		knownContacts, _ := w.store.ListSpeakerDirectoryNames(ctx)
 
 		if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "chunking", w.now()); err != nil {
@@ -1574,12 +1600,12 @@ func (w *Worker) runStageRerunCorrect(ctx context.Context, rt *workerRuntime, jo
 		if err := w.store.UpdateJobStage(ctx, job.ID, job.LeaseToken, "embedding", w.now()); err != nil {
 			return err
 		}
-		if w.embedding != nil && len(chunks) > 0 {
+		if rt.embedding != nil && len(chunks) > 0 {
 			texts := make([]string, len(chunks))
 			for i, ch := range chunks {
 				texts[i] = ch.Text
 			}
-			embRes, err := w.embedding.Embed(ctx, texts)
+			embRes, err := rt.embedding.Embed(ctx, texts)
 			if err != nil {
 				return fmt.Errorf("embed semantic chunks after correct rerun: %w", err)
 			}

@@ -273,18 +273,23 @@ func (c *SeedASR) ProbeAuth(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Always fail on explicit HTTP or Volcano auth/entitlement errors first.
+	if httpStatus == http.StatusUnauthorized || httpStatus == http.StatusForbidden ||
+		apiCode == "45000010" || apiCode == "45000030" {
+		return c.seedStatusToAPIError(httpStatus, apiCode, apiMsg, retryAfter, rawBody)
+	}
 	if httpStatus >= 200 && httpStatus < 300 {
 		switch apiCode {
 		case "20000000", "20000001", "20000002", "20000003":
 			return nil
 		}
+		if (apiCode == "45000001" || apiCode == "45000000") && isSeedTaskNotFound(http.StatusOK, apiCode, apiMsg) {
+			return nil
+		}
 	}
-	if isSeedTaskNotFound(httpStatus, apiCode, apiMsg) {
-		return nil
-	}
-	// Volcano Engine /query returns 45000001 (missing/invalid task) or 45000000 after
-	// auth & resource checks pass when the synthetic reqID has no task record.
-	if apiCode == "45000001" && !strings.Contains(strings.ToLower(apiMsg), "auth") && !strings.Contains(strings.ToLower(apiMsg), "resource") {
+	// Require a verified Volcano task-not-found status code & message on 404; never treat
+	// arbitrary HTTP 404 responses (e.g. wrong base_url or proxy path) as authenticated.
+	if httpStatus == http.StatusNotFound && (apiCode == "45000001" || apiCode == "45000000") && isSeedTaskNotFound(http.StatusOK, apiCode, apiMsg) {
 		return nil
 	}
 	return c.seedStatusToAPIError(httpStatus, apiCode, apiMsg, retryAfter, rawBody)

@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	_ "time/tzdata"
@@ -59,12 +60,15 @@ func run(args []string, stdout io.Writer, lookupEnv func(string) (string, bool))
 		return nil
 	}
 
-	cfg, err := config.LoadLookup(serveArgs, lookupEnv)
+	cfg, err := config.LoadLookupUnvalidated(serveArgs, lookupEnv)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			writeUsage(stdout)
 			return nil
 		}
+		return err
+	}
+	if err := cfg.ValidateBootstrap(); err != nil {
 		return err
 	}
 	return runServeWithEnv(cfg, lookupEnv)
@@ -181,7 +185,7 @@ func resolveVoiceprint(ctx context.Context, cfg config.Config, onnx config.Resol
 	if (explicitMode == "" || explicitMode == "auto") && strings.TrimSpace(cfg.VoiceprintEndpoint) == "" && localInferMonitor != nil {
 		liConfigured := cfg.LocalInferConfigured() || cfg.EffectiveASRProvider() == "local_infer"
 		if liConfigured || liStatus.Online || (!hasLocalONNX && cfg.ShouldAutoDiscoverLocalInfer()) {
-			rootURL := cmp.Or(liStatus.URL, cfg.NormalizedLocalInferURL(), defaultLocalInferDiscoveryURL)
+			rootURL := cmp.Or(cfg.NormalizedLocalInferURL(), liStatus.URL, defaultLocalInferDiscoveryURL)
 			ext, err := voiceprint.NewHTTPExtractor(voiceprint.HTTPExtractorConfig{
 				Endpoint:  rootURL,
 				APIKey:    cfg.LocalInferAPIKey,
@@ -192,7 +196,10 @@ func resolveVoiceprint(ctx context.Context, cfg config.Config, onnx config.Resol
 			if err != nil {
 				return resolvedVoiceprint{}, err
 			}
-			modelID := cmp.Or(strings.TrimSpace(cfg.VoiceprintModelID), strings.TrimSpace(liStatus.VoiceprintModelID))
+			modelID := strings.TrimSpace(cfg.VoiceprintModelID)
+			if modelID == "" && liStatus.URL != "" && sameURLOrigin(rootURL, liStatus.URL) {
+				modelID = strings.TrimSpace(liStatus.VoiceprintModelID)
+			}
 			return resolvedVoiceprint{
 				enabled:       true,
 				mode:          "http",
@@ -228,11 +235,12 @@ func resolveVoiceprint(ctx context.Context, cfg config.Config, onnx config.Resol
 		endpoint := strings.TrimSpace(cfg.VoiceprintEndpoint)
 		viaLI := false
 		apiKey := ""
+		targetLIURL := cmp.Or(cfg.NormalizedLocalInferURL(), liStatus.URL)
 		if endpoint == "" && localInferMonitor != nil {
-			endpoint = cmp.Or(liStatus.URL, cfg.NormalizedLocalInferURL(), defaultLocalInferDiscoveryURL)
+			endpoint = cmp.Or(cfg.NormalizedLocalInferURL(), liStatus.URL, defaultLocalInferDiscoveryURL)
 			viaLI = true
 			apiKey = cfg.LocalInferAPIKey
-		} else if endpoint != "" && liStatus.URL != "" && sameURLOrigin(endpoint, liStatus.URL) {
+		} else if endpoint != "" && targetLIURL != "" && sameURLOrigin(endpoint, targetLIURL) {
 			viaLI = true
 			apiKey = cfg.LocalInferAPIKey
 		}
@@ -247,10 +255,10 @@ func resolveVoiceprint(ctx context.Context, cfg config.Config, onnx config.Resol
 			return resolvedVoiceprint{}, err
 		}
 		modelID := strings.TrimSpace(cfg.VoiceprintModelID)
-		if modelID == "" && viaLI {
+		if modelID == "" && viaLI && liStatus.URL != "" && sameURLOrigin(endpoint, liStatus.URL) {
 			modelID = strings.TrimSpace(liStatus.VoiceprintModelID)
 		}
-		if modelID == "" {
+		if modelID == "" && (!viaLI || localInferMonitor == nil) {
 			probeCtx, cancel := context.WithTimeout(ctx, provider.DefaultLocalInferRemoteProbeTimeout)
 			st := ext.Health(probeCtx)
 			cancel()
@@ -509,6 +517,9 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 	if err != nil {
 		return fmt.Errorf("load persisted pipeline settings: %w", err)
 	}
+	if err := effCfg.Validate(); err != nil {
+		return fmt.Errorf("validate effective config: %w", err)
+	}
 
 	localInferMonitor := buildManagedLocalInferMonitor(effCfg, logger)
 	settingsMgr.SetLocalInferMonitor(localInferMonitor)
@@ -550,6 +561,8 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 	if err != nil {
 		return fmt.Errorf("init voiceprint extractor: %w", err)
 	}
+	var currentVP atomic.Pointer[resolvedVoiceprint]
+	currentVP.Store(&vpResolved)
 	vpThresholds := voiceprint.MatchThresholds{
 		HighThreshold: effCfg.VoiceprintHighThreshold,
 		LowThreshold:  effCfg.VoiceprintLowThreshold,
@@ -570,7 +583,7 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 		service.WithVoiceprint(buildServiceVoiceprintConfig(effCfg, vpResolved, vpThresholds, localInferMonitor)),
 		service.WithRuntimeStatus(func() service.PipelineRuntimeStatus {
 			curCfg := settingsMgr.EffectiveConfig()
-			caps := buildCapabilitiesSnapshot(curCfg, localInferMonitor, vpResolved)
+			caps := buildCapabilitiesSnapshot(curCfg, localInferMonitor, *currentVP.Load())
 			return service.PipelineRuntimeStatus{
 				ASRConfigured:           caps.ASRConfigured,
 				ASRBackend:              caps.ASRBackend,
@@ -595,12 +608,31 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 	}
 
 	settingsMgr.SetApplyHook(func(nextCfg config.Config) (func(), error) {
+		nextEmb, err := buildEmbeddingProvider(nextCfg)
+		if err != nil {
+			return nil, fmt.Errorf("init embedding provider: %w", err)
+		}
+		nextVP, err := resolveVoiceprint(ctx, nextCfg, resolvedONNX, localInferMonitor)
+		if err != nil {
+			return nil, fmt.Errorf("init voiceprint extractor: %w", err)
+		}
+		nextWorkerVP := buildWorkerVoiceprintConfig(nextCfg, nextVP, vpThresholds, localInferMonitor)
+		nextSvcVP := buildServiceVoiceprintConfig(nextCfg, nextVP, vpThresholds, localInferMonitor)
+
 		rp, monURL, monConfigured, err := buildRuntimeProviders(nextCfg, resolvedONNX, localInferMonitor)
 		if err != nil {
 			return nil, err
 		}
+		rp.Embedding = nextEmb
+		rp.ReplaceEmbedding = true
+		rp.Voiceprint = &nextWorkerVP
+
 		return func() {
 			localInferMonitor.Reconfigure(monURL, monConfigured)
+			currentVP.Store(&nextVP)
+			appSvc.UpdateVoiceprint(nextSvcVP)
+			appSvc.UpdateEmbedder(nextEmb)
+			pipelineWorker.SwapRuntime(rp)
 			if monURL != "" {
 				go func() {
 					probeCtx, cancel := context.WithTimeout(ctx, provider.DefaultLocalInferRemoteProbeTimeout)
@@ -608,7 +640,6 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 					localInferMonitor.ProbeOnce(probeCtx)
 				}()
 			}
-			pipelineWorker.SwapRuntime(rp)
 			wakeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
 			if woken, wakeErr := store.WakeDeferredJobs(wakeCtx, time.Now().UTC()); wakeErr != nil {
@@ -650,7 +681,7 @@ func runServeWithEnv(cfg config.Config, lookupEnv func(string) (string, bool)) e
 		httpapi.WithInboxDir(effCfg.InboxDir),
 		httpapi.WithWebHandler(webHandler),
 		httpapi.WithCapabilities(func() httpapi.Capabilities {
-			return buildCapabilitiesSnapshot(settingsMgr.EffectiveConfig(), localInferMonitor, vpResolved)
+			return buildCapabilitiesSnapshot(settingsMgr.EffectiveConfig(), localInferMonitor, *currentVP.Load())
 		}),
 		httpapi.WithLocalInferProbe(func(probeCtx context.Context) {
 			if localInferMonitor != nil {
@@ -881,11 +912,8 @@ func buildPipelineWorker(cfg config.Config, store *db.Store, emb provider.Embedd
 }
 
 func resolveLocalInferMonitorTarget(cfg config.Config) (rootURL string, configured bool) {
-	if cfg.EffectiveASRProvider() == "local_infer" {
+	if cfg.EffectiveASRProvider() == "local_infer" || cfg.LocalInferConfigured() {
 		return cmp.Or(cfg.NormalizedLocalInferURL(), defaultLocalInferDiscoveryURL), true
-	}
-	if cfg.LocalInferConfigured() && cfg.EffectiveASRProvider() == "" {
-		return cfg.NormalizedLocalInferURL(), true
 	}
 	if cfg.ShouldAutoDiscoverLocalInfer() {
 		return defaultLocalInferDiscoveryURL, false
@@ -1058,16 +1086,12 @@ func buildRuntimeProviders(
 	return rp, monURL, monConfigured, nil
 }
 
-func buildManagedPipelineWorker(
+func buildWorkerVoiceprintConfig(
 	cfg config.Config,
-	store *db.Store,
-	emb provider.EmbeddingProvider,
 	vpResolved resolvedVoiceprint,
 	vpThresholds voiceprint.MatchThresholds,
-	resolvedONNX config.ResolvedONNX,
 	localInferMonitor *provider.LocalInferMonitor,
-	logger *slog.Logger,
-) (*pipeline.Worker, error) {
+) pipeline.VoiceprintConfig {
 	vpCfg := pipeline.VoiceprintConfig{
 		Enabled:              vpResolved.active(),
 		ModelID:              vpResolved.modelID,
@@ -1086,6 +1110,20 @@ func buildManagedPipelineWorker(
 			return st.Online && cmp.Or(strings.TrimSpace(vpResolved.modelID), st.VoiceprintModelID) != ""
 		}
 	}
+	return vpCfg
+}
+
+func buildManagedPipelineWorker(
+	cfg config.Config,
+	store *db.Store,
+	emb provider.EmbeddingProvider,
+	vpResolved resolvedVoiceprint,
+	vpThresholds voiceprint.MatchThresholds,
+	resolvedONNX config.ResolvedONNX,
+	localInferMonitor *provider.LocalInferMonitor,
+	logger *slog.Logger,
+) (*pipeline.Worker, error) {
+	vpCfg := buildWorkerVoiceprintConfig(cfg, vpResolved, vpThresholds, localInferMonitor)
 
 	rp, _, _, err := buildRuntimeProviders(cfg, resolvedONNX, localInferMonitor)
 	if err != nil {

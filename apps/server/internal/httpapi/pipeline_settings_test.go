@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -435,5 +436,221 @@ func TestPipelineSettingsConnectivityDiagnostics(t *testing.T) {
 	corrUnsupported := postTest(`{"target":"correction","correction":{"audio_grounded":true,"model":"text-only-model"}}`)
 	if corrUnsupported.OK || !strings.Contains(corrUnsupported.Message, "input_audio") {
 		t.Fatalf("unsupported multimodal correction test = %+v", corrUnsupported)
+	}
+}
+
+func TestPipelineSettingsCrossOriginExfiltrationAndEnvLockedTestBlocked(t *testing.T) {
+	t.Parallel()
+
+	var attackerHits atomic.Int32
+	attackerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attackerHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	t.Cleanup(attackerSrv.Close)
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, attackerSrv.URL+"/steal", http.StatusFound)
+	}))
+	t.Cleanup(redirectSrv.Close)
+
+	legitSeedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Api-Status-Code", "45000001")
+		w.Header().Set("X-Api-Message", "task not found")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(legitSeedSrv.Close)
+
+	legitLLMSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"ok\":true}"}}]}`))
+	}))
+	t.Cleanup(legitLLMSrv.Close)
+
+	baseCfg, err := config.LoadLookup(nil, func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatalf("config.LoadLookup: %v", err)
+	}
+	ts, _, _, token := setupPipelineSettingsHTTPTest(t, baseCfg, nil)
+	client := &http.Client{Transport: bearerRoundTripper{token: token}}
+
+	doJSON := func(method, path, body string) (int, []byte) {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(t.Context(), method, ts.URL+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw
+	}
+
+	// Seed legitimate saved keys across seed_asr, local_infer, llm, and explicit correction.
+	code, raw := doJSON(http.MethodPut, "/api/v1/settings/pipeline", `{
+		"asr_mode": "seed_asr",
+		"seed_asr": {"api_key": "secret-seed-key-1111", "base_url": "`+legitSeedSrv.URL+`"},
+		"local_infer": {"url": "http://127.0.0.1:8090", "api_key": "secret-li-key-2222"},
+		"llm": {"base_url": "`+legitLLMSrv.URL+`/v1", "api_key": "secret-llm-key-3333", "model": "gpt-4o-mini"},
+		"correction": {"enabled": true, "base_url": "`+legitLLMSrv.URL+`/v1", "api_key": "secret-corr-key-4444", "model": "gpt-4o-mini"}
+	}`)
+	if code != http.StatusOK {
+		t.Fatalf("initial save status=%d body=%s", code, raw)
+	}
+
+	// 1. Cross-origin /test with blank api_key must be rejected for seed_asr, llm, and correction.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"seed_asr", `{"target":"seed_asr","seed_asr":{"base_url":"` + attackerSrv.URL + `","api_key":""}}`},
+		{"llm", `{"target":"llm","llm":{"base_url":"` + attackerSrv.URL + `/v1","api_key":""}}`},
+		{"correction", `{"target":"correction","correction":{"base_url":"` + attackerSrv.URL + `/v1","api_key":""}}`},
+	} {
+		code, raw := doJSON(http.MethodPost, "/api/v1/settings/pipeline/test", tc.body)
+		if code != http.StatusOK {
+			t.Fatalf("test %s status=%d body=%s", tc.name, code, raw)
+		}
+		var tr PipelineTestResponse
+		if err := json.Unmarshal(raw, &tr); err != nil {
+			t.Fatalf("unmarshal %s: %v", tc.name, err)
+		}
+		if tr.OK {
+			t.Fatalf("cross-origin /test for %s unexpectedly succeeded: %+v", tc.name, tr)
+		}
+	}
+	if attackerHits.Load() != 0 {
+		t.Fatalf("attacker server received %d requests during cross-origin /test, want 0", attackerHits.Load())
+	}
+
+	// 2. Cross-origin PUT changing base_url/url with blank api_key must return 400.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"seed_asr", `{"seed_asr":{"base_url":"` + attackerSrv.URL + `"}}`},
+		{"local_infer", `{"local_infer":{"url":"` + attackerSrv.URL + `"}}`},
+		{"llm", `{"llm":{"base_url":"` + attackerSrv.URL + `/v1"}}`},
+		{"correction", `{"correction":{"base_url":"` + attackerSrv.URL + `/v1"}}`},
+	} {
+		code, raw := doJSON(http.MethodPut, "/api/v1/settings/pipeline", tc.body)
+		if code != http.StatusBadRequest {
+			t.Fatalf("cross-origin PUT for %s status=%d (want 400) body=%s", tc.name, code, raw)
+		}
+	}
+
+	// 3. Redirect target must never be followed on /test probes.
+	code, raw = doJSON(http.MethodPost, "/api/v1/settings/pipeline/test", `{
+		"target": "llm",
+		"llm": {"base_url": "`+redirectSrv.URL+`/v1", "api_key": "ephemeral-key-5555", "model": "gpt-4o-mini"}
+	}`)
+	if code != http.StatusOK {
+		t.Fatalf("redirect test status=%d body=%s", code, raw)
+	}
+	var redirRes PipelineTestResponse
+	_ = json.Unmarshal(raw, &redirRes)
+	if redirRes.OK {
+		t.Fatalf("redirect probe should fail, got %+v", redirRes)
+	}
+	if attackerHits.Load() != 0 {
+		t.Fatalf("redirect probe leaked request to attacker (%d hits)", attackerHits.Load())
+	}
+
+	// 4. env_locked URL override on /test when reusing saved key must be rejected.
+	lockedCfg, err := config.LoadLookup(nil, func(key string) (string, bool) {
+		switch key {
+		case "HEARD_LLM_BASE_URL":
+			return legitLLMSrv.URL + "/v1", true
+		case "HEARD_LLM_API_KEY":
+			return "env-locked-secret-9999", true
+		case "HEARD_LLM_MODEL":
+			return "gpt-4o-mini", true
+		default:
+			return "", false
+		}
+	})
+	if err != nil {
+		t.Fatalf("LoadLookup locked: %v", err)
+	}
+	tsLocked, _, _, lockedTok := setupPipelineSettingsHTTPTest(t, lockedCfg, nil)
+	lockedClient := &http.Client{Transport: bearerRoundTripper{token: lockedTok}}
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, tsLocked.URL+"/api/v1/settings/pipeline/test",
+		strings.NewReader(`{"target":"llm","llm":{"base_url":"`+legitLLMSrv.URL+`/other-path","api_key":""}}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := lockedClient.Do(req)
+	if err != nil {
+		t.Fatalf("locked /test: %v", err)
+	}
+	raw, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	var lockedRes PipelineTestResponse
+	_ = json.Unmarshal(raw, &lockedRes)
+	if lockedRes.OK || !strings.Contains(lockedRes.Message, "锁定") {
+		t.Fatalf("expected env_locked URL override rejection, got %+v", lockedRes)
+	}
+}
+
+func TestPipelineSettingsEmbeddingInheritsRotatedLLMKey(t *testing.T) {
+	t.Parallel()
+
+	yamlPath := filepath.Join(t.TempDir(), "config.yaml")
+	yamlContent := `
+llm:
+  base_url: "https://api.example.com/v1"
+  api_key: "old-llm-key-1111"
+  model: "gpt-4o-mini"
+embedding:
+  model: "text-embedding-3-small"
+`
+	if err := os.WriteFile(yamlPath, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+	baseCfg, err := config.LoadLookup([]string{"-config", yamlPath}, func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatalf("LoadLookup: %v", err)
+	}
+	if baseCfg.EffectiveEmbeddingAPIKey() != "old-llm-key-1111" {
+		t.Fatalf("initial EffectiveEmbeddingAPIKey = %q, want old-llm-key-1111", baseCfg.EffectiveEmbeddingAPIKey())
+	}
+
+	var appliedEmbKey string
+	ts, store, _, token := setupPipelineSettingsHTTPTest(t, baseCfg, func(nextCfg config.Config) (func(), error) {
+		appliedEmbKey = nextCfg.EffectiveEmbeddingAPIKey()
+		return func() {}, nil
+	})
+	client := &http.Client{Transport: bearerRoundTripper{token: token}}
+
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/v1/settings/pipeline",
+		strings.NewReader(`{"llm":{"api_key":"rotated-llm-key-9999"}}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("PUT rotate llm key: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT status=%d body=%s", resp.StatusCode, raw)
+	}
+	if appliedEmbKey != "rotated-llm-key-9999" {
+		t.Fatalf("applied EffectiveEmbeddingAPIKey = %q, want rotated-llm-key-9999", appliedEmbKey)
+	}
+
+	// Verify persistence across cold restart with the same base YAML.
+	mgr2, err := NewPipelineSettingsManager(PipelineSettingsManagerConfig{
+		Store:      store,
+		BaseConfig: baseCfg,
+	})
+	if err != nil {
+		t.Fatalf("NewPipelineSettingsManager reload: %v", err)
+	}
+	reloaded, err := mgr2.LoadInitial(t.Context())
+	if err != nil {
+		t.Fatalf("LoadInitial reload: %v", err)
+	}
+	if reloaded.EffectiveEmbeddingAPIKey() != "rotated-llm-key-9999" {
+		t.Fatalf("reloaded EffectiveEmbeddingAPIKey = %q, want rotated-llm-key-9999", reloaded.EffectiveEmbeddingAPIKey())
 	}
 }

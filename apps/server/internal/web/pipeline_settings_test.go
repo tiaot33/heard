@@ -350,6 +350,26 @@ vm.runInNewContext(code, sandbox);
   await new Promise((r) => setImmediate(r));
   assert.equal(rerunPayloads.length, 1);
   assert.equal(rerunPayloads[0].stage, "correct");
+
+  // Legacy cloud ASR (openai_compat) must NOT be flipped to disabled when editing LLM and saving.
+  settingsSnapshot.asr_mode = "openai_compat";
+  settingsSnapshot.asr_mode_source = "yaml";
+  settingsSnapshot.readiness.asr_backend = "openai_compat";
+  tabSettings.listeners.click[0]();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(getEl("tier-radio-seed").checked, false, "legacy mode must not check seed radio");
+  assert.equal(getEl("tier-radio-local").checked, false, "legacy mode must not check local radio");
+  assert.equal(getEl("tier-radio-disabled").checked, false, "legacy mode must not check disabled radio");
+  assert.equal(getEl("settings-legacy-asr-note").classList.contains("hidden"), false, "legacy note should be visible");
+
+  getEl("cfg-llm-model").value = "gpt-4o";
+  await getEl("pipeline-settings-form").listeners.submit[0]({ preventDefault() {} });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(putPayloads.length, 2);
+  assert.equal(putPayloads[1].asr_mode, undefined, "saving LLM while on legacy openai_compat must omit asr_mode instead of sending disabled");
+  assert.equal(putPayloads[1].llm.model, "gpt-4o");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

@@ -4124,7 +4124,7 @@
     if (seedR && seedR.checked) return "seed_asr";
     if (localR && localR.checked) return "local_infer";
     if (disabledR && disabledR.checked) return "disabled";
-    return (state.pipelineSettings && state.pipelineSettings.asr_mode) || "disabled";
+    return "";
   }
 
   function updateSettingsVisualState() {
@@ -4145,6 +4145,10 @@
     if (localBadge) {
       localBadge.textContent = mode === "local_infer" ? "当前选用" : "未选用";
       localBadge.className = mode === "local_infer" ? "badge badge-ok" : "badge badge-muted";
+    }
+    const legacyNote = $("settings-legacy-asr-note");
+    if (legacyNote && mode) {
+      legacyNote.classList.add("hidden");
     }
 
     const audioGroundedCb = $("cfg-corr-audio-grounded");
@@ -4237,6 +4241,7 @@
     }
 
     const mode = data.asr_mode || "disabled";
+    const isLegacyASR = mode !== "seed_asr" && mode !== "local_infer" && mode !== "disabled" && mode !== "";
     const asrModeLocked = data.asr_mode_source === "env_locked";
     const seedRadio = $("tier-radio-seed");
     const localRadio = $("tier-radio-local");
@@ -4250,8 +4255,19 @@
       localRadio.disabled = asrModeLocked;
     }
     if (disabledRadio) {
-      disabledRadio.checked = mode !== "seed_asr" && mode !== "local_infer";
+      disabledRadio.checked = mode === "disabled" || mode === "";
       disabledRadio.disabled = asrModeLocked;
+    }
+    const legacyNote = $("settings-legacy-asr-note");
+    if (legacyNote) {
+      if (isLegacyASR) {
+        const label = ASR_PROVIDER_LABELS[mode] || mode;
+        legacyNote.textContent = `当前正在使用既有云端转写后端（${label}）；未选择新档位时，保存其他设置将保留该后端不变。`;
+        legacyNote.classList.remove("hidden");
+      } else {
+        legacyNote.textContent = "";
+        legacyNote.classList.add("hidden");
+      }
     }
     renderSourceBadge("src-asr-mode", data.asr_mode_source);
 
@@ -4423,7 +4439,10 @@
 
     const payload = {};
     if (!forTest && !isLocked(ps.asr_mode_source)) {
-      payload.asr_mode = getSelectedASRModeFromForm();
+      const selectedMode = getSelectedASRModeFromForm();
+      if (selectedMode) {
+        payload.asr_mode = selectedMode;
+      }
     }
 
     const seed = ps.seed_asr || {};

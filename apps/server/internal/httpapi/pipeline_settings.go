@@ -363,6 +363,20 @@ func mergePipelineConfig(base config.Config, saved db.RuntimePipelineSettings) c
 	eff.CorrectionAPIKey = effCorrKey
 	eff.CorrectionModel = eff.EffectiveCorrectionModel()
 
+	// Recompute inherited embedding fields from raw overrides so rotating LLM
+	// URL/Key in SQLite runtime_settings propagates to Embedding.
+	rawEmbBase := strings.TrimSpace(base.RawEmbeddingBaseURL)
+	rawEmbKey := strings.TrimSpace(base.RawEmbeddingAPIKey)
+	eff.RawEmbeddingBaseURL = rawEmbBase
+	eff.RawEmbeddingAPIKey = rawEmbKey
+	eff.EmbeddingBaseURL = rawEmbBase
+	eff.EmbeddingAPIKey = rawEmbKey
+	if eff.EmbeddingEnabled() {
+		effEmbKey := eff.EffectiveEmbeddingAPIKey()
+		eff.EmbeddingBaseURL = eff.EffectiveEmbeddingBaseURL()
+		eff.EmbeddingAPIKey = effEmbKey
+	}
+
 	return eff
 }
 
@@ -540,6 +554,49 @@ func normalizeSubmittedLocalInferURL(raw string) string {
 	return config.NormalizeLocalInferRootURL(trimmed)
 }
 
+func sameOriginURL(aRaw, bRaw string) bool {
+	ua, errA := url.Parse(strings.TrimSpace(aRaw))
+	ub, errB := url.Parse(strings.TrimSpace(bRaw))
+	if errA != nil || errB != nil {
+		return false
+	}
+	if ua.User != nil || ub.User != nil {
+		return false
+	}
+	schemeA := strings.ToLower(strings.TrimSpace(ua.Scheme))
+	schemeB := strings.ToLower(strings.TrimSpace(ub.Scheme))
+	if (schemeA != "http" && schemeA != "https") || schemeA != schemeB {
+		return false
+	}
+	hostA := strings.ToLower(strings.TrimSpace(ua.Hostname()))
+	hostB := strings.ToLower(strings.TrimSpace(ub.Hostname()))
+	if hostA == "" || hostA != hostB {
+		return false
+	}
+	effectivePort := func(u *url.URL, scheme string) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if scheme == "https" {
+			return "443"
+		}
+		return "80"
+	}
+	return effectivePort(ua, schemeA) == effectivePort(ub, schemeB)
+}
+
+func noRedirectProbeClient(client *http.Client, timeout time.Duration) *http.Client {
+	if client != nil {
+		return client
+	}
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 func validateSettingsHTTPURL(label, raw string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -548,6 +605,9 @@ func validateSettingsHTTPURL(label, raw string) error {
 	u, err := url.Parse(trimmed)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("%s 必须是合法的 http(s) 地址", label)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%s 不能包含 URL 凭据信息", label)
 	}
 	if strings.TrimSpace(u.Hostname()) == "" || strings.HasSuffix(u.Host, ":") {
 		return fmt.Errorf("%s 缺少有效主机名", label)
@@ -844,6 +904,41 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 
 	nextEffective := mergePipelineConfig(base, nextSaved)
 
+	// Bind saved secrets to their original origin (scheme + host + port) so an
+	// authenticated PUT cannot redirect a previously saved key to another origin
+	// without explicitly supplying a new key.
+	seedKeyProvided := req.SeedASR != nil && req.SeedASR.APIKey != nil && strings.TrimSpace(*req.SeedASR.APIKey) != ""
+	if strings.TrimSpace(curEff.EffectiveSeedASRAPIKey()) != "" && !seedKeyProvided {
+		if !sameOriginURL(curEff.EffectiveSeedASRBaseURL(), nextEffective.EffectiveSeedASRBaseURL()) {
+			return PipelineSettingsResponse{}, validationErr("修改 seed_asr.base_url 的源站时必须同时重新填写 seed_asr.api_key，禁止跨源复用已保存密钥")
+		}
+	}
+
+	liKeyProvided := req.LocalInfer != nil && req.LocalInfer.APIKey != nil && strings.TrimSpace(*req.LocalInfer.APIKey) != ""
+	if strings.TrimSpace(curEff.LocalInferAPIKey) != "" && !liKeyProvided {
+		curLIURL := cmp.Or(curEff.NormalizedLocalInferURL(), config.DefaultLocalInferLoopbackURL)
+		nextLIURL := cmp.Or(nextEffective.NormalizedLocalInferURL(), config.DefaultLocalInferLoopbackURL)
+		if !sameOriginURL(curLIURL, nextLIURL) {
+			return PipelineSettingsResponse{}, validationErr("修改 local_infer.url 的源站时必须同时重新填写 local_infer.api_key，禁止跨源复用已保存密钥")
+		}
+	}
+
+	llmKeyProvided := req.LLM != nil && req.LLM.APIKey != nil && strings.TrimSpace(*req.LLM.APIKey) != ""
+	if strings.TrimSpace(curEff.LLMAPIKey) != "" && strings.TrimSpace(curEff.LLMBaseURL) != "" &&
+		strings.TrimSpace(nextEffective.LLMBaseURL) != "" && !llmKeyProvided {
+		if !sameOriginURL(curEff.LLMBaseURL, nextEffective.LLMBaseURL) {
+			return PipelineSettingsResponse{}, validationErr("修改 llm.base_url 的源站时必须同时重新填写 llm.api_key，禁止跨源复用已保存密钥")
+		}
+	}
+
+	corrKeyProvided := req.Correction != nil && req.Correction.APIKey != nil && strings.TrimSpace(*req.Correction.APIKey) != ""
+	if strings.TrimSpace(curEff.RawCorrectionAPIKey) != "" && strings.TrimSpace(curEff.EffectiveCorrectionBaseURL()) != "" &&
+		strings.TrimSpace(nextEffective.EffectiveCorrectionBaseURL()) != "" && !corrKeyProvided {
+		if !sameOriginURL(curEff.EffectiveCorrectionBaseURL(), nextEffective.EffectiveCorrectionBaseURL()) {
+			return PipelineSettingsResponse{}, validationErr("修改精校模型源站时必须同时重新填写 correction.api_key，禁止跨源复用已保存密钥")
+		}
+	}
+
 	// Cross-field validation on the effective merged config.
 	switch nextEffective.EffectiveASRProvider() {
 	case "seed_asr":
@@ -863,6 +958,13 @@ func (m *PipelineSettingsManager) Update(ctx context.Context, req PipelineSettin
 			strings.TrimSpace(nextEffective.LLMAPIKey) == "" ||
 			strings.TrimSpace(nextEffective.LLMModel) == "" {
 			return PipelineSettingsResponse{}, validationErr("配置 LLM 时需同时填写 Base URL、API Key 与 Model")
+		}
+	}
+
+	if nextEffective.EmbeddingEnabled() {
+		if strings.TrimSpace(nextEffective.EmbeddingBaseURL) == "" ||
+			strings.TrimSpace(nextEffective.EmbeddingAPIKey) == "" {
+			return PipelineSettingsResponse{}, validationErr("当前已启用 Embedding（%s），修改 LLM 配置后需保证 Embedding 仍有有效的 Base URL 与 API Key", nextEffective.EmbeddingModel)
 		}
 	}
 
@@ -942,7 +1044,7 @@ func (m *PipelineSettingsManager) TestConnectivity(ctx context.Context, req Pipe
 	case "local_infer":
 		return m.testLocalInfer(ctx, eff, req.LocalInfer, client, start), nil
 	case "seed_asr":
-		return m.testSeedASR(ctx, eff, req.SeedASR, client, start), nil
+		return m.testSeedASR(ctx, eff, base, req.SeedASR, client, start), nil
 	case "llm":
 		return m.testLLM(ctx, eff, base, req.LLM, client, start), nil
 	case "correction":
@@ -1017,23 +1119,28 @@ func (m *PipelineSettingsManager) testLocalInfer(
 func (m *PipelineSettingsManager) testSeedASR(
 	ctx context.Context,
 	eff config.Config,
+	base config.Config,
 	ov *SeedASRSettingsUpdate,
 	client *http.Client,
 	start time.Time,
 ) PipelineTestResponse {
-	apiKey := eff.EffectiveSeedASRAPIKey()
+	savedKey := strings.TrimSpace(eff.EffectiveSeedASRAPIKey())
+	savedURL := strings.TrimRight(strings.TrimSpace(eff.EffectiveSeedASRBaseURL()), "/")
+	apiKey := savedKey
 	resourceID := eff.EffectiveSeedASRResourceID()
-	baseURL := eff.EffectiveSeedASRBaseURL()
+	baseURL := savedURL
+	reusingSavedKey := savedKey != ""
 
 	if ov != nil {
 		if ov.APIKey != nil && strings.TrimSpace(*ov.APIKey) != "" {
 			apiKey = strings.TrimSpace(*ov.APIKey)
+			reusingSavedKey = false
 		}
 		if ov.ResourceID != nil && strings.TrimSpace(*ov.ResourceID) != "" {
 			resourceID = strings.TrimSpace(*ov.ResourceID)
 		}
 		if ov.BaseURL != nil && strings.TrimSpace(*ov.BaseURL) != "" {
-			baseURL = strings.TrimSpace(*ov.BaseURL)
+			baseURL = strings.TrimRight(strings.TrimSpace(*ov.BaseURL), "/")
 		}
 	}
 	if apiKey == "" {
@@ -1052,13 +1159,31 @@ func (m *PipelineSettingsManager) testSeedASR(
 			Message:   err.Error(),
 		}
 	}
+	if reusingSavedKey {
+		if base.IsFieldLocked("seed_asr.base_url") && baseURL != savedURL {
+			return PipelineTestResponse{
+				OK:        false,
+				Target:    "seed_asr",
+				LatencyMs: time.Since(start).Milliseconds(),
+				Message:   "seed_asr.base_url 已被环境变量锁定，复用已保存密钥时不允许覆盖测试地址。",
+			}
+		}
+		if !sameOriginURL(savedURL, baseURL) {
+			return PipelineTestResponse{
+				OK:        false,
+				Target:    "seed_asr",
+				LatencyMs: time.Since(start).Milliseconds(),
+				Message:   "跨源测试 seed_asr.base_url 时必须显式填写 API Key，禁止将已保存密钥发送到其他源站。",
+			}
+		}
+	}
 
 	seedClient, err := provider.NewSeedASR(provider.SeedASRConfig{
 		BaseURL:    baseURL,
 		APIKey:     apiKey,
 		ResourceID: resourceID,
 		Timeout:    15 * time.Second,
-		HTTPClient: client,
+		HTTPClient: noRedirectProbeClient(client, 15*time.Second),
 	})
 	if err != nil {
 		return PipelineTestResponse{
@@ -1100,10 +1225,13 @@ func (m *PipelineSettingsManager) testLLM(
 	client *http.Client,
 	start time.Time,
 ) PipelineTestResponse {
-	baseURL := strings.TrimSpace(eff.LLMBaseURL)
-	apiKey := strings.TrimSpace(eff.LLMAPIKey)
+	savedURL := strings.TrimSpace(eff.LLMBaseURL)
+	savedKey := strings.TrimSpace(eff.LLMAPIKey)
+	baseURL := savedURL
+	apiKey := savedKey
 	model := strings.TrimSpace(eff.LLMModel)
 	reasoningEffort := strings.TrimSpace(eff.LLMReasoningEffort)
+	reusingSavedKey := savedKey != ""
 
 	if ov != nil {
 		if ov.BaseURL != nil {
@@ -1111,6 +1239,7 @@ func (m *PipelineSettingsManager) testLLM(
 		}
 		if ov.APIKey != nil && strings.TrimSpace(*ov.APIKey) != "" {
 			apiKey = strings.TrimSpace(*ov.APIKey)
+			reusingSavedKey = false
 		}
 		if ov.Model != nil {
 			model = strings.TrimSpace(*ov.Model)
@@ -1135,6 +1264,24 @@ func (m *PipelineSettingsManager) testLLM(
 			Message:   err.Error(),
 		}
 	}
+	if reusingSavedKey {
+		if base.IsFieldLocked("llm.base_url") && baseURL != savedURL {
+			return PipelineTestResponse{
+				OK:        false,
+				Target:    "llm",
+				LatencyMs: time.Since(start).Milliseconds(),
+				Message:   "llm.base_url 已被环境变量锁定，复用已保存密钥时不允许覆盖测试地址。",
+			}
+		}
+		if savedURL != "" && !sameOriginURL(savedURL, baseURL) {
+			return PipelineTestResponse{
+				OK:        false,
+				Target:    "llm",
+				LatencyMs: time.Since(start).Milliseconds(),
+				Message:   "跨源测试 llm.base_url 时必须显式填写 API Key，禁止将已保存密钥发送到其他源站。",
+			}
+		}
+	}
 	if err := validateSettingsReasoningEffort("llm.reasoning_effort", reasoningEffort); err != nil {
 		return PipelineTestResponse{
 			OK:        false,
@@ -1149,7 +1296,6 @@ func (m *PipelineSettingsManager) testLLM(
 	probeCfg.LLMAPIKey = apiKey
 	probeCfg.LLMModel = model
 	probeCfg.LLMReasoningEffort = reasoningEffort
-	_ = base
 
 	llmClient, err := provider.NewOpenAICompatLLM(provider.OpenAICompatLLMConfig{
 		BaseURL:         baseURL,
@@ -1157,7 +1303,7 @@ func (m *PipelineSettingsManager) testLLM(
 		Model:           model,
 		ReasoningEffort: probeCfg.EffectiveLLMReasoningEffort(),
 		Timeout:         20 * time.Second,
-		HTTPClient:      client,
+		HTTPClient:      noRedirectProbeClient(client, 20*time.Second),
 	})
 	if err != nil {
 		return PipelineTestResponse{
@@ -1193,18 +1339,27 @@ func (m *PipelineSettingsManager) testLLM(
 func (m *PipelineSettingsManager) testCorrection(
 	ctx context.Context,
 	eff config.Config,
-	_ config.Config,
+	base config.Config,
 	llmOv *LLMSettingsUpdate,
 	corrOv *CorrectionSettingsUpdate,
 	client *http.Client,
 	start time.Time,
 ) PipelineTestResponse {
+	savedLLMURL := strings.TrimSpace(eff.LLMBaseURL)
+	savedLLMKey := strings.TrimSpace(eff.LLMAPIKey)
+	savedCorrRawURL := strings.TrimSpace(eff.RawCorrectionBaseURL)
+	savedCorrEffURL := strings.TrimSpace(eff.EffectiveCorrectionBaseURL())
+	savedCorrRawKey := strings.TrimSpace(eff.RawCorrectionAPIKey)
+
+	llmKeyProvided := llmOv != nil && llmOv.APIKey != nil && strings.TrimSpace(*llmOv.APIKey) != ""
+	corrKeyProvided := corrOv != nil && corrOv.APIKey != nil && strings.TrimSpace(*corrOv.APIKey) != ""
+
 	probeCfg := eff
 	if llmOv != nil {
 		if llmOv.BaseURL != nil {
 			probeCfg.LLMBaseURL = strings.TrimSpace(*llmOv.BaseURL)
 		}
-		if llmOv.APIKey != nil && strings.TrimSpace(*llmOv.APIKey) != "" {
+		if llmKeyProvided {
 			probeCfg.LLMAPIKey = strings.TrimSpace(*llmOv.APIKey)
 		}
 		if llmOv.Model != nil {
@@ -1215,8 +1370,8 @@ func (m *PipelineSettingsManager) testCorrection(
 		}
 	}
 
-	probeCfg.CorrectionBaseURL = strings.TrimSpace(eff.RawCorrectionBaseURL)
-	probeCfg.CorrectionAPIKey = strings.TrimSpace(eff.RawCorrectionAPIKey)
+	probeCfg.CorrectionBaseURL = savedCorrRawURL
+	probeCfg.CorrectionAPIKey = savedCorrRawKey
 	probeCfg.CorrectionModel = strings.TrimSpace(eff.RawCorrectionModel)
 
 	if corrOv != nil {
@@ -1226,7 +1381,7 @@ func (m *PipelineSettingsManager) testCorrection(
 		if corrOv.BaseURL != nil {
 			probeCfg.CorrectionBaseURL = strings.TrimSpace(*corrOv.BaseURL)
 		}
-		if corrOv.APIKey != nil && strings.TrimSpace(*corrOv.APIKey) != "" {
+		if corrKeyProvided {
 			probeCfg.CorrectionAPIKey = strings.TrimSpace(*corrOv.APIKey)
 		}
 		if corrOv.Model != nil {
@@ -1259,6 +1414,57 @@ func (m *PipelineSettingsManager) testCorrection(
 			Message:   err.Error(),
 		}
 	}
+
+	// Enforce origin binding & env_locked URL checks whenever a saved key (explicit
+	// correction key or inherited LLM key) is being reused for the probe.
+	if !corrKeyProvided {
+		reusingSavedExplicitCorrKey := savedCorrRawKey != ""
+		reusingSavedInheritedLLMKey := savedCorrRawKey == "" && !llmKeyProvided && savedLLMKey != ""
+		if reusingSavedExplicitCorrKey {
+			if base.IsFieldLocked("correction.base_url") && corrOv != nil && corrOv.BaseURL != nil && strings.TrimSpace(*corrOv.BaseURL) != savedCorrRawURL {
+				return PipelineTestResponse{
+					OK:        false,
+					Target:    "correction",
+					LatencyMs: time.Since(start).Milliseconds(),
+					Message:   "correction.base_url 已被环境变量锁定，复用已保存密钥时不允许覆盖测试地址。",
+				}
+			}
+			if savedCorrEffURL != "" && !sameOriginURL(savedCorrEffURL, baseURL) {
+				return PipelineTestResponse{
+					OK:        false,
+					Target:    "correction",
+					LatencyMs: time.Since(start).Milliseconds(),
+					Message:   "跨源测试精校模型时必须显式填写 correction.api_key，禁止将已保存密钥发送到其他源站。",
+				}
+			}
+		} else if reusingSavedInheritedLLMKey {
+			if base.IsFieldLocked("llm.base_url") && llmOv != nil && llmOv.BaseURL != nil && strings.TrimSpace(*llmOv.BaseURL) != savedLLMURL {
+				return PipelineTestResponse{
+					OK:        false,
+					Target:    "correction",
+					LatencyMs: time.Since(start).Milliseconds(),
+					Message:   "llm.base_url 已被环境变量锁定，复用已保存密钥时不允许覆盖测试地址。",
+				}
+			}
+			if base.IsFieldLocked("correction.base_url") && corrOv != nil && corrOv.BaseURL != nil && strings.TrimSpace(*corrOv.BaseURL) != savedCorrRawURL {
+				return PipelineTestResponse{
+					OK:        false,
+					Target:    "correction",
+					LatencyMs: time.Since(start).Milliseconds(),
+					Message:   "correction.base_url 已被环境变量锁定，复用已保存密钥时不允许覆盖测试地址。",
+				}
+			}
+			if savedLLMURL != "" && !sameOriginURL(savedLLMURL, baseURL) {
+				return PipelineTestResponse{
+					OK:        false,
+					Target:    "correction",
+					LatencyMs: time.Since(start).Milliseconds(),
+					Message:   "跨源测试精校模型时必须显式填写 API Key，禁止将已保存密钥发送到其他源站。",
+				}
+			}
+		}
+	}
+
 	if err := validateSettingsReasoningEffort("correction.reasoning_effort", probeCfg.CorrectionReasoningEffort); err != nil {
 		return PipelineTestResponse{
 			OK:        false,
@@ -1274,7 +1480,7 @@ func (m *PipelineSettingsManager) testCorrection(
 		Model:           model,
 		ReasoningEffort: reasoningEffort,
 		Timeout:         20 * time.Second,
-		HTTPClient:      client,
+		HTTPClient:      noRedirectProbeClient(client, 20*time.Second),
 	})
 	if err != nil {
 		return PipelineTestResponse{

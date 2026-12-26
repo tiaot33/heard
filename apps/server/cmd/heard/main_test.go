@@ -1521,3 +1521,158 @@ func TestBuildPipelineWorkerWiresAudioGroundedCorrection(t *testing.T) {
 		t.Fatal("expected wired slice-only worker to send input_audio during manual rerun_correct")
 	}
 }
+
+func TestResolveLocalInferMonitorTargetCloudASRWithExplicitURL(t *testing.T) {
+	cfg, err := config.Load(nil, func(k string) string {
+		switch k {
+		case "HEARD_AUTH_TOKEN":
+			return "tok"
+		case "HEARD_ASR_PROVIDER":
+			return "seed_asr"
+		case "HEARD_ASR_SEED_API_KEY":
+			return "seed-k"
+		case "HEARD_LOCAL_INFER_URL":
+			return "http://100.64.0.9:8090"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	gotURL, configured := resolveLocalInferMonitorTarget(cfg)
+	if !configured || gotURL != "http://100.64.0.9:8090" {
+		t.Fatalf("resolveLocalInferMonitorTarget = (%q, %v), want (http://100.64.0.9:8090, true)", gotURL, configured)
+	}
+}
+
+func TestColdStartValidatesAfterMergingDBRuntimeSettings(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	// Persist valid seed_asr API key & LLM credentials in SQLite runtime_settings.
+	if _, err := store.SaveRuntimePipelineSettings(ctx, db.RuntimePipelineSettings{
+		SeedASR: db.RuntimeSeedASRSettings{APIKey: "db-seed-key-1234"},
+		LLM:     db.RuntimeLLMSettings{BaseURL: "https://api.example.com/v1", APIKey: "db-llm-key-5678"},
+		ExplicitSet: map[string]bool{
+			"seed_asr.api_key": true,
+			"llm.base_url":     true,
+			"llm.api_key":      true,
+		},
+	}, time.Now().UTC()); err != nil {
+		t.Fatalf("SaveRuntimePipelineSettings: %v", err)
+	}
+
+	// Static env specifies seed_asr + llm.model WITHOUT static keys/URLs (would fail static Validate).
+	lookupEnv := func(k string) (string, bool) {
+		switch k {
+		case "HEARD_DATA_DIR":
+			return dataDir, true
+		case "HEARD_AUTH_TOKEN":
+			return "tok", true
+		case "HEARD_ASR_PROVIDER":
+			return "seed_asr", true
+		case "HEARD_LLM_MODEL":
+			return "gemini-2.5-flash", true
+		default:
+			return "", false
+		}
+	}
+
+	cfg, err := config.LoadLookupUnvalidated(nil, lookupEnv)
+	if err != nil {
+		t.Fatalf("LoadLookupUnvalidated: %v", err)
+	}
+	if err := cfg.ValidateBootstrap(); err != nil {
+		t.Fatalf("ValidateBootstrap should pass before DB merge: %v", err)
+	}
+
+	mgr, err := httpapi.NewPipelineSettingsManager(httpapi.PipelineSettingsManagerConfig{
+		Store:      store,
+		BaseConfig: cfg,
+	})
+	if err != nil {
+		t.Fatalf("NewPipelineSettingsManager: %v", err)
+	}
+	effCfg, err := mgr.LoadInitial(ctx)
+	if err != nil {
+		t.Fatalf("LoadInitial: %v", err)
+	}
+	if err := effCfg.Validate(); err != nil {
+		t.Fatalf("merged effective config Validate should succeed: %v", err)
+	}
+	if effCfg.EffectiveSeedASRAPIKey() != "db-seed-key-1234" || effCfg.LLMAPIKey != "db-llm-key-5678" {
+		t.Fatalf("unexpected merged keys: seed=%q llm=%q", effCfg.EffectiveSeedASRAPIKey(), effCfg.LLMAPIKey)
+	}
+}
+
+func TestResolveVoiceprintPrefersUpdatedLocalInferURLOnHotSwap(t *testing.T) {
+	ctx := t.Context()
+	var oldHits, newHits atomic.Int32
+	var gotNewAuth string
+
+	oldSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		oldHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok","service":"heard-local-infer","voiceprint_model_id":"vp-old"}`))
+	}))
+	defer oldSrv.Close()
+
+	newSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		newHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/audio/speaker-embeddings" {
+			gotNewAuth = r.Header.Get("Authorization")
+			_, _ = w.Write([]byte(`{"model_id":"vp-new","dim":2,"results":[{"speaker_label":"spk_0","status":"ok","speech_ms":3500,"quality_score":0.9,"vector":[0.6,0.8]}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"ok","service":"heard-local-infer","voiceprint_model_id":"vp-new"}`))
+	}))
+	defer newSrv.Close()
+
+	// Monitor is still pointing at oldSrv before commit() calls Reconfigure.
+	mon := provider.NewLocalInferMonitor(provider.LocalInferMonitorConfig{
+		URL:        oldSrv.URL,
+		Configured: true,
+	})
+	mon.ProbeOnce(ctx)
+
+	nextCfg := config.Config{
+		ASRProvider:       "local_infer",
+		LocalInferURL:     newSrv.URL,
+		LocalInferAPIKey:  "new-li-secret",
+		VoiceprintMode:    "auto",
+		VoiceprintTimeout: 5 * time.Second,
+	}
+	vpResolved, err := resolveVoiceprint(ctx, nextCfg, config.ResolvedONNX{}, mon)
+	if err != nil {
+		t.Fatalf("resolveVoiceprint: %v", err)
+	}
+	if !vpResolved.viaLocalInfer || vpResolved.extractor == nil {
+		t.Fatalf("expected viaLocalInfer HTTPExtractor, got %+v", vpResolved)
+	}
+	if vpResolved.modelID != "" {
+		t.Fatalf("modelID should NOT carry over stale vp-old from oldSrv, got %q", vpResolved.modelID)
+	}
+	st := vpResolved.extractor.Health(ctx)
+	if !st.OK || st.ModelID != "vp-new" || newHits.Load() == 0 {
+		t.Fatalf("new extractor did not hit newSrv: status=%+v newHits=%d oldHits=%d", st, newHits.Load(), oldHits.Load())
+	}
+
+	wavPath := filepath.Join(t.TempDir(), "slice.wav")
+	if err := os.WriteFile(wavPath, []byte("RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00"), 0o600); err != nil {
+		t.Fatalf("write tiny wav: %v", err)
+	}
+	resp, err := vpResolved.extractor.Extract(ctx, []voiceprint.SliceInput{{SpeakerLabel: "spk_0", AudioPath: wavPath, SourceType: "manual_import"}})
+	if err != nil {
+		t.Fatalf("Extract on swapped extractor: %v", err)
+	}
+	if resp.ModelID != "vp-new" || gotNewAuth != "Bearer new-li-secret" {
+		t.Fatalf("swapped Extract got model=%q auth=%q, want (vp-new, Bearer new-li-secret)", resp.ModelID, gotNewAuth)
+	}
+}

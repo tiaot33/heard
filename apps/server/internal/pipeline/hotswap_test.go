@@ -10,6 +10,7 @@ import (
 
 	"github.com/tiaot33/heard/apps/server/internal/db"
 	"github.com/tiaot33/heard/apps/server/internal/provider"
+	"github.com/tiaot33/heard/apps/server/internal/voiceprint"
 )
 
 type blockingASRProvider struct {
@@ -196,5 +197,103 @@ func TestWorkerConcurrentHotSwapSafetyAndMetadata(t *testing.T) {
 	processed, err = worker.ProcessNext(ctx)
 	if err != nil || processed {
 		t.Fatalf("idle worker should not claim transcribe job: processed=%v err=%v", processed, err)
+	}
+}
+
+type stubHotSwapEmbedder struct {
+	model string
+	calls int
+}
+
+func (e *stubHotSwapEmbedder) Embed(_ context.Context, texts []string) (provider.EmbeddingResult, error) {
+	e.calls++
+	vecs := make([][]float32, len(texts))
+	for i := range texts {
+		vecs[i] = []float32{0.5, 0.5}
+	}
+	return provider.EmbeddingResult{Model: e.model, Vectors: vecs}, nil
+}
+
+type stubHotSwapVPExtractor struct {
+	modelID string
+}
+
+func (e *stubHotSwapVPExtractor) Extract(_ context.Context, _ []voiceprint.SliceInput) (voiceprint.ExtractResponse, error) {
+	return voiceprint.ExtractResponse{ModelID: e.modelID}, nil
+}
+
+func (e *stubHotSwapVPExtractor) Health(_ context.Context) voiceprint.HealthStatus {
+	return voiceprint.HealthStatus{OK: true, ModelID: e.modelID}
+}
+
+func TestWorkerHotSwapEmbeddingAndVoiceprint(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "heard.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	emb1 := &stubHotSwapEmbedder{model: "emb-old"}
+	emb2 := &stubHotSwapEmbedder{model: "emb-new"}
+	vp1 := &stubHotSwapVPExtractor{modelID: "vp-old"}
+	vp2 := &stubHotSwapVPExtractor{modelID: "vp-new"}
+
+	worker, err := NewWorker(WorkerConfig{
+		Store:     store,
+		DataDir:   dataDir,
+		SliceOnly: true,
+		AllowIdle: true,
+		Embedding: emb1,
+		Voiceprint: VoiceprintConfig{
+			Enabled:   true,
+			ModelID:   "vp-old",
+			Extractor: vp1,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+	if got := worker.effectiveVoiceprintModelID(); got != "vp-old" {
+		t.Fatalf("initial voiceprint model = %q, want vp-old", got)
+	}
+
+	// Swap runtime with new embedding + new voiceprint extractor.
+	nextVP := VoiceprintConfig{
+		Enabled:   true,
+		ModelID:   "vp-new",
+		Extractor: vp2,
+	}
+	worker.SwapRuntime(RuntimeProviders{
+		SliceOnly:        true,
+		Embedding:        emb2,
+		ReplaceEmbedding: true,
+		Voiceprint:       &nextVP,
+	})
+	if got := worker.effectiveVoiceprintModelID(); got != "vp-new" {
+		t.Fatalf("swapped voiceprint model = %q, want vp-new", got)
+	}
+
+	// Seed a done session and trigger rerun_embed -> must call emb2 (not emb1).
+	ts := "2026-12-27T02:00:00Z"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions (id, title, kind, source_type, started_at, ended_at, duration_ms, status, created_at, updated_at)
+		VALUES ('s-emb-swap', '测试', 'meeting', 'manual_import', ?, ?, 2000, 'done', ?, ?);
+		INSERT INTO audio_assets (id, session_id, role, source_type, channel_layout, sha256, byte_size, storage_path, meta_json, started_at, ended_at, duration_ms, created_at)
+		VALUES ('a-emb-swap', 's-emb-swap', 'primary', 'manual_import', 'mono_mixed', 'sha-emb-swap', 128, 'archive/e.ogg', '{}', ?, ?, 2000, ?);
+		INSERT INTO transcript_segments (session_id, asset_id, seq, speaker_label, channel, start_ms, end_ms, text, confidence, created_at)
+		VALUES ('s-emb-swap', 'a-emb-swap', 0, 'spk_0', 'mixed', 0, 2000, '这是一段用于验证 Embedding 热切换的测试文本。', 1.0, ?);
+	`, ts, ts, ts, ts, ts, ts, ts, ts); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if _, err := store.EnqueueSessionStageRerun(ctx, "s-emb-swap", "embed", time.Now().UTC()); err != nil {
+		t.Fatalf("EnqueueSessionStageRerun: %v", err)
+	}
+	if ok, err := worker.ProcessNext(ctx); err != nil || !ok {
+		t.Fatalf("ProcessNext rerun_embed = (%v, %v)", ok, err)
+	}
+	if emb1.calls != 0 || emb2.calls != 1 {
+		t.Fatalf("embed calls: emb1=%d emb2=%d, want (0, 1)", emb1.calls, emb2.calls)
 	}
 }
